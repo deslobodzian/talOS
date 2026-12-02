@@ -281,10 +281,11 @@ TEST(HardwareNodeTest, ReportsLatestGatewayHealthAndConfiguredMotorFaults) {
 }
 
 // The RoboRIO's States each report one CAN bus, in turn; over the real link
-// /hw/status carries every configured bus's slot with the figures its last
-// report read, and alert_warning_can_bus_unread while one of them fails.
+// /hw/status carries each configured bus in the slot its State named, with
+// that report's reading. What the table keeps and alerts on is
+// CanBusTable's (talOS/hardware/can_buses_test.cc).
 // REQ-OPS-20
-TEST(HardwareNodeTest, PublishesEachCanBusSlotAndAlertsOnAFailingBus) {
+TEST(HardwareNodeTest, PublishesEachCanBusSlotFromTheStateThatReportedIt) {
   auto cfg = config::ParseRobotConfigString(kTrustToml);
   cfg.hardware.motors[1].bus = "Shooter";  // Slots: 0 "rio", 1 "Shooter".
   Link link;
@@ -304,18 +305,11 @@ TEST(HardwareNodeTest, PublishesEachCanBusSlotAndAlertsOnAFailingBus) {
 
   const auto status = node.Status(1'005'000);
   EXPECT_EQ(status.can_bus_count(), 2);
-  const auto& rio = *status.can_buses()->Get(0);
-  EXPECT_EQ(rio.read_state(), bridge::CanBusReadState::OK);
-  EXPECT_FLOAT_EQ(rio.utilization_frac(), 0.04F);
+  EXPECT_EQ(status.can_buses()->Get(0)->read_state(),
+            bridge::CanBusReadState::OK);
   const auto& shooter = *status.can_buses()->Get(1);
   EXPECT_EQ(shooter.read_state(), bridge::CanBusReadState::FAILED);
-  EXPECT_FLOAT_EQ(shooter.utilization_frac(), 0.16F);
   EXPECT_EQ(shooter.bus_off_count(), 2u);
-  EXPECT_EQ(shooter.transmit_buffer_full_count(), 5u);
-  EXPECT_EQ(shooter.receive_error_count(), 96);
-  EXPECT_EQ(shooter.transmit_error_count(), 130);
-  EXPECT_EQ(shooter.read_failure_count(), 3u);
-  EXPECT_TRUE(status.alert_warning_can_bus_unread());
 }
 
 // A gateway backend that configures as the RoboRIO's does, asynchronously:
