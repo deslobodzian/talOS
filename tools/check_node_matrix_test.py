@@ -21,6 +21,10 @@ SCAFFOLDS = (("gripper", "cpp", "velocity", False, "actuator"),
              ("py_localizer", "py", "estimator", False, "observer"))
 
 
+# A C++ test body that asserts, so the case it names counts as present.
+ASSERTS = "{ EXPECT_TRUE(Ok()); }"
+
+
 def scaffold(name, lang, kind, raw):
     """(node test text, [non-test sources]) of a generated package."""
     files = new_subsystem.package_files(name, lang, kind=kind, raw=raw)
@@ -117,7 +121,8 @@ class CheckNodeMatrixTest(unittest.TestCase):
 
     def test_not_applicable_needs_a_reason(self):
         names = check_node_matrix.CASES["observer"]
-        body = "".join(f"TEST(T, {names[case]}) {{}}\n" for case in (1, 3))
+        body = "".join(f"TEST(T, {names[case]}) {ASSERTS}\n"
+                       for case in (1, 3))
         _, result = check_node_matrix.check(
             body + "// matrix: n/a 9, 12 (reads no parameters)\n", "cpp",
             "observer")
@@ -136,7 +141,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
         # in the calling function first) and that test is not skipped;
         # otherwise the lint fails naming the case, so a case cannot be
         # dropped by a bare comment.
-        cpp = "TEST_F(ArmTest, StaleLaneGoesNeutral) {}\n"
+        cpp = "TEST_F(ArmTest, StaleLaneGoesNeutral) { EXPECT_TRUE(Ok()); }\n"
         run = ('SCENARIO = [\n    ("stale lane", wait(0.2)),\n]\n'
                "def test_parity():\n"
                "    parity.assert_same_behaviour(Cpp, Py, CONFIG, \"arm\",\n"
@@ -345,7 +350,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
         # which may only shrink: an unlisted missing case fails,
         # and so does a listed case that is present or a path that is gone.
         names = check_node_matrix.CASES["actuator"]
-        body = "".join(f"TEST(Arm, {names[case]}) {{}}\n"
+        body = "".join(f"TEST(Arm, {names[case]}) {ASSERTS}\n"
                        for case in range(1, 11))
         with tempfile.TemporaryDirectory() as root:
             for path, text in (
@@ -382,10 +387,10 @@ class CheckNodeMatrixTest(unittest.TestCase):
         # Commented-out and raw-string C++ tests do not count as present.
         cpp_commented = (
             "/*\n"
-            "TEST(Obs, PublishesFromALiveInput) {}\n"
+            "TEST(Obs, PublishesFromALiveInput) { EXPECT_TRUE(Ok()); }\n"
             "*/\n"
             'const char* s = R"(\n'
-            "TEST(Obs, StaleInputClearsValidity) {}\n"
+            "TEST(Obs, StaleInputClearsValidity) { EXPECT_TRUE(Ok()); }\n"
             ')";\n'
         )
         _, result = check_node_matrix.check(cpp_commented, "cpp", "observer")
@@ -403,7 +408,8 @@ class CheckNodeMatrixTest(unittest.TestCase):
             check_node_matrix.check(
                 claim + run, "py", "actuator",
                 lambda name: (
-                    "/*\nTEST_F(ArmTest, StaleLaneGoesNeutral) {}\n*/\n"
+                    f"/*\nTEST_F(ArmTest, StaleLaneGoesNeutral) {ASSERTS}\n"
+                    "*/\n"
                     if name == "node_test.cc" else None
                 ),
             )
@@ -495,7 +501,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
         _, result = check_node_matrix.check(py_raised, "py", "observer")
         self.assertEqual(sorted(missing(result)), [1, 3, 9])
 
-        cpp = "TEST_F(ArmTest, StaleLaneGoesNeutral) {}\n"
+        cpp = "TEST_F(ArmTest, StaleLaneGoesNeutral) { EXPECT_TRUE(Ok()); }\n"
         claim = '# matrix: parity 3 node_test.cc "stale lane"\n'
         base_run = (
             'SCENARIO = [("stale lane", wait(0.2))]\n'
@@ -524,7 +530,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
     # observer's four.
     def test_a_config_that_owns_an_output_makes_the_node_an_actuator(self):
         names = check_node_matrix.CASES["observer"]
-        observer_cases = "".join(f"TEST(Arm, {name}) {{}}\n"
+        observer_cases = "".join(f"TEST(Arm, {name}) {ASSERTS}\n"
                                  for name in names.values())
         manifest = ('[[subsystems]]\nname = "arm"\n'
                     'path = "subsystems/arm.toml"\n')
@@ -575,7 +581,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
     # that node an actuator.
     def test_the_node_is_resolved_the_way_config_load_resolves_it(self):
         names = check_node_matrix.CASES["observer"]
-        observer_cases = "".join(f"TEST(Arm, {name}) {{}}\n"
+        observer_cases = "".join(f"TEST(Arm, {name}) {ASSERTS}\n"
                                  for name in names.values())
         node = 'node = "//bot/arm:node"\n'
         motor = '[motors.lift]\ncan_id = 10\n'
@@ -637,18 +643,139 @@ class CheckNodeMatrixTest(unittest.TestCase):
     # under a condition, or a case declared n/a with its reason, stands.
     def test_a_cpp_test_that_always_skips_counts_as_missing(self):
         names = check_node_matrix.CASES["observer"]
-        rest = "".join(f"TEST(Obs, {names[case]}) {{}}\n" for case in (3, 9))
+        rest = "".join(f"TEST(Obs, {names[case]}) {ASSERTS}\n"
+                       for case in (3, 9))
         for first, expected in (
                 ("TEST_F(Obs, PublishesFromALiveInput) {\n"
                  "  GTEST_SKIP() << \"later\";\n}\n", [1, 12]),
                 ("TEST(Obs, PublishesFromALiveInput) { GTEST_SKIP(); }\n"
                  "// matrix: n/a 1 (publishes nothing of its own)\n", [12]),
                 ("TEST_P(Obs, PublishesFromALiveInput) {\n"
-                 "  if (!Supported()) GTEST_SKIP();\n  Run();\n}\n", [12])):
+                 "  if (!Supported()) GTEST_SKIP();\n"
+                 "  EXPECT_TRUE(Run());\n}\n", [12])):
             with self.subTest(first=first):
                 _, result = check_node_matrix.check(first + rest, "cpp",
                                                     "observer")
                 self.assertEqual(sorted(missing(result)), expected)
+
+    # REQ-SAFE-07: a C++ matrix case whose body is empty, or that skips
+    # after another statement, asserts nothing and is missing.
+    def test_an_empty_cpp_test_or_a_later_skip_counts_as_missing(self):
+        rest = "TEST(Obs, StaleInputClearsValidity) { EXPECT_TRUE(Ok()); }\n"
+        for first in (
+                "TEST(Obs, PublishesFromALiveInput) {}\n",
+                "TEST_F(Obs, PublishesFromALiveInput) {\n"
+                "  Enable();\n  GTEST_SKIP() << \"later\";\n"
+                "  EXPECT_TRUE(Ok());\n}\n"):
+            with self.subTest(first=first):
+                _, result = check_node_matrix.check(first + rest, "cpp",
+                                                    "observer")
+                self.assertEqual(sorted(missing(result)), [1, 9, 12])
+
+    # REQ-SAFE-07: a C++ matrix case counts only when the part of it that
+    # runs asserts, directly or through a function of the file, and nothing
+    # disables or always skips it; a conditional skip or an assertion in a
+    # helper (bench/main_processor/swerve_module's Driving()) stands.
+    def test_a_cpp_case_counts_only_when_it_runs_and_asserts(self):
+        rest = f"TEST(Obs, StaleInputClearsValidity) {ASSERTS}\n"
+        case = "PublishesFromALiveInput"
+        skipper = "void Later() { GTEST_SKIP() << \"later\"; }\n"
+        checker = ("void Inner() { ASSERT_TRUE(Ok()); }\n"
+                   "void Check() { Inner(); }\n")
+        fixture = ("class Obs : public ::testing::Test {{\n protected:\n"
+                   "  void SetUp() override {{ {} }}\n}};\n"
+                   "class Derived : public Obs {{}};\n")
+        for why, text, counts in (
+                ("comments only",
+                 f"TEST(Obs, {case}) {{\n  // later\n"
+                 "  /* EXPECT_TRUE(x); */\n}",
+                 False),
+                ("SUCCEED only", f"TEST(Obs, {case}) {{ SUCCEED(); }}", False),
+                ("a no-op", f"TEST(Obs, {case}) {{ (void)0; }}", False),
+                ("a declaration and a call that asserts nothing",
+                 f"TEST(Obs, {case}) {{ int x = 0; Run(x); }}", False),
+                ("a skip under a literal truth",
+                 f"TEST(Obs, {case}) {{ if (true) {{ GTEST_SKIP(); }}\n"
+                 "  EXPECT_TRUE(Ok()); }", False),
+                ("a skip in a bare block",
+                 f"TEST(Obs, {case}) {{ {{ GTEST_SKIP(); }}\n"
+                 "  EXPECT_TRUE(Ok()); }",
+                 False),
+                ("a helper that always skips, called first",
+                 skipper + f"TEST(Obs, {case}) {{ Later();\n"
+                 "  EXPECT_TRUE(Ok()); }",
+                 False),
+                ("a disabled test",
+                 f"TEST(Obs, DISABLED_{case}) {ASSERTS}", False),
+                ("a disabled suite", f"TEST(DISABLED_Obs, {case}) {ASSERTS}",
+                 False),
+                ("inside #if 0",
+                 f"#if 0\nTEST(Obs, {case}) {ASSERTS}\n#endif", False),
+                ("the #else of an #if 0",
+                 f"#if 0\n#else\nTEST(Obs, {case}) {ASSERTS}\n#endif", True),
+                ("assertions after a return",
+                 f"TEST(Obs, {case}) {{ return;\n"
+                 "  EXPECT_TRUE(Ok()); }", False),
+                ("a fixture whose SetUp always skips",
+                 fixture.format("GTEST_SKIP();")
+                 + f"TEST_F(Obs, {case}) {ASSERTS}", False),
+                ("a fixture derived from one whose SetUp always skips",
+                 fixture.format("GTEST_SKIP();")
+                 + f"TEST_F(Derived, {case}) {ASSERTS}", False),
+                ("a fixture whose SetUp skips under a condition",
+                 fixture.format("if (!Supported()) GTEST_SKIP();")
+                 + f"TEST_F(Obs, {case}) {ASSERTS}", True),
+                ("an assertion in a helper of the file, two calls deep",
+                 checker + f"TEST(Obs, {case}) {{ Enable(); Check(); }}",
+                 True),
+                ("an assertion in a lambda bound to a name",
+                 "const auto check = [](int x) { EXPECT_EQ(x, 1); };\n"
+                 f"TEST(Obs, {case}) {{ check(1); }}", True),
+                ("a skip in a lambda it does not call",
+                 f"TEST(Obs, {case}) {{ auto f = [] {{ GTEST_SKIP(); }};\n"
+                 "  EXPECT_TRUE(Ok()); }", True),
+                ("a return in a branch",
+                 f"TEST(Obs, {case}) {{ if (!Ok()) {{ return; }}\n"
+                 "  EXPECT_TRUE(Ok()); }", True)):
+            with self.subTest(why):
+                _, result = check_node_matrix.check(text + "\n" + rest,
+                                                    "cpp", "observer")
+                self.assertEqual(1 not in missing(result), counts)
+
+    # REQ-SAFE-07: a Python matrix case counts only when it asserts,
+    # directly or through a function of the file, and is not skipped.
+    def test_a_python_case_counts_only_when_it_runs_and_asserts(self):
+        head = ("import unittest\n"
+                "def check(sim):\n    helper(sim)\n"
+                "def helper(sim):\n    assert sim\n"
+                "def later(case):\n    case.skipTest('later')\n")
+        for why, body, counts in (
+                ("pass", "        pass\n", False),
+                ("a docstring", '        """Later."""\n', False),
+                ("return", "        return\n", False),
+                ("no assertion", "        self.sim.step(0.1)\n", False),
+                ("assertions after a return",
+                 "        return\n        self.assertTrue(True)\n", False),
+                ("a helper that skips",
+                 "        later(self)\n        self.assertTrue(True)\n",
+                 False),
+                ("an assert statement", "        assert self.sim\n", True),
+                ("a unittest assertion",
+                 "        self.assertEqual(1, 1)\n", True),
+                ("an assertion in a helper of the file, two calls deep",
+                 "        check(self.sim)\n", True)):
+            with self.subTest(why):
+                text = (head + "class ObsTest(unittest.TestCase):\n"
+                        "    def test_publishes_from_a_live_input(self):\n"
+                        + body)
+                _, result = check_node_matrix.check(text, "py", "observer")
+                self.assertEqual(1 not in missing(result), counts)
+        set_up = (head + "class ObsTest(unittest.TestCase):\n"
+                  "    def setUp(self):\n        later(self)\n"
+                  "    def test_publishes_from_a_live_input(self):\n"
+                  "        assert True\n")
+        _, result = check_node_matrix.check(set_up, "py", "observer")
+        self.assertIn(1, missing(result))
 
 
 if __name__ == "__main__":

@@ -15,9 +15,18 @@ BUILD file declares a node (talos_cc_node, talos_py_node,
 talos_cc_shared_node). Each of its test files in the language of its nodes (a
 Python test of a C++ node tests the binding), or each file given, is checked
 for the cases its role requires, by the matrix's names (Python:
-test_<snake_case>). A C++ test whose body starts with an unconditional
-`GTEST_SKIP` is not counted, as a skipped Python test is not. The role comes
-from the package's non-test sources and its configs, the stricter of the two:
+test_<snake_case>). A test counts only when it asserts and is not skipped:
+the part of it that runs (up to an unconditional return) holds an assertion
+(C++: an `EXPECT_*`/`ASSERT_*` macro, `FAIL`, `ADD_FAILURE`; Python: an
+`assert`, an `assert*` or `fail` call, `raises`) or calls a function defined
+in the same file that does, matched by name; and nothing disables it (C++:
+`DISABLED_`, `#if 0`) or always skips it (C++: a `GTEST_SKIP` in a statement
+that runs whenever the body does, directly, through a function of the file,
+or in its fixture's or a base fixture's SetUp; Python: a skip decorator on it
+or its class, or a skip in it, in a function of the file it calls, or in its
+class's setUp). Assertions only in another file's helpers are not seen. The
+role comes from the package's non-test sources and its configs, the stricter
+of the two:
 
 - actuator: a TOML config in the workspace runs the package's node with a
   motor, digital output or PWM output (`[motors.*]`, `[digital_outputs.*]`,
@@ -167,8 +176,39 @@ PARITY_CLAIM = re.compile(
 # boundary of the node's period) and at each step's end (talos.parity), not
 # a constructor or an allocation count.
 NOT_PARITY = {9: "construction", 12: "allocation"}
-CC_TEST = re.compile(r"^\s*TEST(?:_F|_P)?\(\s*\w+\s*,\s*(\w+)\s*\)"
-                     r"(\s*\{\s*GTEST_SKIP\s*\()?", re.MULTILINE)
+CC_TEST = re.compile(r"^\s*TEST(?:_F|_P)?\(\s*(\w+)\s*,\s*(\w+)\s*\)\s*\{",
+                     re.MULTILINE)
+# What makes a C++ test assert: a gtest assertion (EXPECT_EQ, ASSERT_THAT,
+# EXPECT_DEATH, ...) or an explicit failure.
+CC_ASSERTION = re.compile(r"\b(?:(?:EXPECT|ASSERT)_[A-Z_]+|FAIL|ADD_FAILURE"
+                          r"(?:_AT)?)\s*\(")
+CC_SKIP = re.compile(r"\bGTEST_SKIP\s*\(")
+CC_RETURN = re.compile(r"\breturn\b")
+CC_CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+# A function or member function defined in the file (its name, then its
+# parameter list, qualifiers and body), or a lambda bound to a name.
+CC_FUNCTION = re.compile(
+    r"\b([A-Za-z_]\w*)\s*\((?:[^(){};]|\([^(){};]*\))*\)"
+    r"(?:\s*(?:const|noexcept|override|final|&|&&))*"
+    r"(?:\s*->\s*[\w:<>,\s*&]+?)?\s*\{"
+    r"|\b([A-Za-z_]\w*)\s*=\s*\[[^\]]*\]\s*"
+    r"(?:\((?:[^(){};]|\([^(){};]*\))*\))?[^{;=]*\{")
+CC_CLASS = re.compile(r"\b(?:class|struct)\s+(\w+)\s*(?:final\s*)?"
+                      r"(?::\s*([^{;]*))?\{")
+CC_SET_UP = re.compile(r"\bSetUp(?:TestSuite|TestCase)?\s*\(\s*\)[^{;]*\{")
+CC_KEYWORDS = frozenset({"if", "for", "while", "switch", "catch", "return",
+                         "sizeof", "TEST", "TEST_F", "TEST_P"})
+# A statement that runs only under a condition starts with one of these.
+CC_CONDITIONAL = re.compile(r"^(?:if|else|for|while|switch|case|default|do)"
+                            r"\b")
+# ... unless the condition is a literal truth.
+CC_ALWAYS = re.compile(r"^if\s*(?:constexpr\s*)?\(\s*(?:true|1)\s*\)\s*$")
+CC_PREPROCESSOR = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|"
+                             r"endif)\b(.*)$")
+# A Python test asserts with an assert statement, a unittest assertion
+# (assertEqual, assertRaises, ...), talos.parity's assert_same_behaviour,
+# fail(), or pytest.raises.
+PY_ASSERTION_CALL = re.compile(r"^(?:assert\w*|fail|raises)$")
 PY_TEST = re.compile(r"^\s*def\s+(test_\w+)\s*\(", re.MULTILINE)
 
 
@@ -295,40 +335,257 @@ def _strip_cpp_comments_and_strings(text):
     return "".join(out)
 
 
+def _strip_dead_preprocessor(text):
+    """Blanks the lines an `#if 0` (or `#if false`) excludes, `#else`
+    branches kept, preserving newlines. Other conditions are kept whole:
+    which way they go depends on the build."""
+    out, stack = [], []  # stack: (this branch dead, the #if was dead)
+    for line in text.split("\n"):
+        directive = CC_PREPROCESSOR.match(line)
+        dead = any(branch for branch, _ in stack)
+        if directive:
+            kind, rest = directive.group(1), directive.group(2).strip()
+            if kind.startswith("if"):
+                never = kind == "if" and rest in ("0", "false")
+                stack.append((never, never))
+            elif stack and kind == "endif":
+                stack.pop()
+            elif stack:  # #else and #elif follow a dead #if 0 branch
+                _, never = stack[-1]
+                stack[-1] = (False if never else stack[-1][0], never)
+            out.append("")
+            continue
+        out.append("" if dead else line)
+    return "\n".join(out)
+
+
+def _block_end(text, start):
+    """The index just past the `}` closing the `{` at `start - 1`."""
+    depth, i = 1, start
+    while i < len(text) and depth:
+        depth += {"{": 1, "}": -1}.get(text[i], 0)
+        i += 1
+    return i
+
+
+def _unconditional(body, position):
+    """Whether the statement at `position` of a function `body` (the text
+    inside its braces) runs whenever the body runs: neither it nor a block
+    enclosing it is the branch of an if, loop or switch, a lambda's body or
+    a call's argument (`if (true)` counts as no condition)."""
+    def plain(prefix):
+        prefix = prefix.strip()
+        return not CC_CONDITIONAL.match(prefix) or bool(
+            CC_ALWAYS.match(prefix))
+
+    statement, parens, blocks = 0, 0, []
+    for i in range(position):
+        ch = body[i]
+        if ch == "(":
+            parens += 1
+        elif ch == ")":
+            parens -= 1
+        elif ch == "{":
+            # A bare block, `try` or `if (true)` always runs; any other
+            # (a branch, a loop, a lambda, an initializer) may not.
+            prefix = body[statement:i].strip()
+            blocks.append(parens == 0 and (
+                prefix in ("", "try") or bool(CC_ALWAYS.match(prefix))))
+            statement = i + 1
+        elif ch == "}":
+            if blocks:
+                blocks.pop()
+            statement = i + 1
+        elif ch == ";" and parens == 0:
+            statement = i + 1
+    return parens == 0 and all(blocks) and plain(body[statement:position])
+
+
+def _first_unconditional(body, pattern):
+    """The position of the first match of `pattern` in `body` that runs
+    whenever the body runs, or None."""
+    return next((m.start() for m in pattern.finditer(body)
+                 if _unconditional(body, m.start())), None)
+
+
+def _cpp_functions(text):
+    """{name: [body]} of the functions, member functions and named lambdas
+    `text` (comments and strings stripped) defines."""
+    functions = {}
+    for match in CC_FUNCTION.finditer(text):
+        name = match.group(1) or match.group(2)
+        if name in CC_KEYWORDS:
+            continue
+        functions.setdefault(name, []).append(
+            text[match.end():_block_end(text, match.end()) - 1])
+    return functions
+
+
+def _live(body):
+    """The part of `body` that runs: up to its first unconditional return."""
+    end = _first_unconditional(body, CC_RETURN)
+    return body if end is None else body[:end]
+
+
+def _cpp_skips_and_asserts(functions):
+    """({names that always skip}, {names that assert}) among `functions`:
+    a function skips when its body takes a GTEST_SKIP, or calls a function
+    that skips, unconditionally; it asserts when the part of it that runs
+    holds an assertion or a call of a function that asserts, by name, to a
+    fixed point."""
+    skips, asserts = set(), set()
+    changed = True
+    while changed:
+        changed = False
+        for name, bodies in functions.items():
+            for body in bodies:
+                if name not in skips and _skips(body, skips):
+                    skips.add(name)
+                    changed = True
+                if name not in asserts and _asserts(body, asserts):
+                    asserts.add(name)
+                    changed = True
+    return skips, asserts
+
+
+def _skips(body, skips):
+    if _first_unconditional(body, CC_SKIP) is not None:
+        return True
+    return any(m.group(1) in skips and _unconditional(body, m.start())
+               for m in CC_CALL.finditer(body))
+
+
+def _asserts(body, asserts):
+    body = _live(body)
+    return bool(CC_ASSERTION.search(body)) or any(
+        m.group(1) in asserts for m in CC_CALL.finditer(body))
+
+
+def _skipped_fixtures(text, skips):
+    """Fixture classes whose SetUp (or SetUpTestSuite) always skips, or
+    that derive from one that does: every TEST_F of theirs skips."""
+    bases, skipped = {}, set()
+    for match in CC_CLASS.finditer(text):
+        name = match.group(1)
+        bases[name] = re.findall(r"(\w+)\s*(?:<[^>]*>)?\s*(?:,|$)",
+                                 match.group(2) or "")
+        body = text[match.end():_block_end(text, match.end()) - 1]
+        for set_up in CC_SET_UP.finditer(body):
+            if _skips(body[set_up.end():
+                           _block_end(body, set_up.end()) - 1], skips):
+                skipped.add(name)
+    changed = True
+    while changed:
+        changed = False
+        for name, parents in bases.items():
+            if name not in skipped and skipped & set(parents):
+                skipped.add(name)
+                changed = True
+    return skipped
+
+
 def _cpp_test_names(text):
-    """The C++ tests `text` defines, less those whose body starts with an
-    unconditional GTEST_SKIP (it asserts nothing, as a skipped Python test
-    does not)."""
-    return {name for name, skipped in
-            CC_TEST.findall(_strip_cpp_comments_and_strings(text))
-            if not skipped}
+    """The C++ tests `text` defines that assert something: the part of the
+    body that runs holds a gtest assertion or calls a function of the file
+    that asserts (_cpp_skips_and_asserts). A test is not counted, as a
+    skipped Python test is not, when it is disabled (DISABLED_, or in an
+    `#if 0`), or always skips: its body takes a GTEST_SKIP, or calls a
+    function of the file that does, in a statement that runs whenever the
+    body runs, or its fixture's SetUp does."""
+    text = _strip_dead_preprocessor(_strip_cpp_comments_and_strings(text))
+    skips, asserts = _cpp_skips_and_asserts(_cpp_functions(text))
+    skipped_fixtures = _skipped_fixtures(text, skips)
+    names = set()
+    for match in CC_TEST.finditer(text):
+        suite, name = match.group(1), match.group(2)
+        body = text[match.end():_block_end(text, match.end()) - 1]
+        if (suite.startswith("DISABLED_") or name.startswith("DISABLED_")
+                or suite in skipped_fixtures or _skips(body, skips)
+                or not _asserts(body, asserts)):
+            continue
+        names.add(name)
+    return names
 
 
 def _python_test_names(text):
-    """Active (non-skipped, non-docstring) Python `test_*` functions/methods."""
+    """The Python `test_*` functions and methods `text` defines that assert
+    something and are not skipped. A test asserts when the part of it that
+    runs (up to a `return` among its own statements) holds an assert
+    statement, an assertion call (PY_ASSERTION_CALL) or a call of a function
+    of the file that asserts, by name, to a fixed point. It is skipped by a
+    skip decorator on it or its class, a skip call or `raise SkipTest` in
+    it or in a function of the file it calls, or in its class's setUp or
+    setUpClass. A def inside a docstring is no test."""
     text = text.removeprefix("\ufeff")
     try:
         tree = ast.parse(text)
     except SyntaxError as error:
         raise MatrixError(f"cannot parse the file: {error}") from error
+    functions = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions.setdefault(node.name, []).append(node)
+
+    def live(fn):
+        """Nodes of `fn` that run: its statements before its first
+        top-level return, outside nested functions and classes."""
+        for stmt in fn.body:
+            if isinstance(stmt, ast.Return):
+                break
+            yield stmt
+            if not isinstance(stmt, (*FUNCTION, ast.ClassDef)):
+                yield from own_nodes(stmt)
+
+    skips, asserts = set(), set()
+
+    def skipping(fn):
+        return any(_is_skip_node(n) or (isinstance(n, ast.Call)
+                                        and callee(n) in skips)
+                   for n in live(fn))
+
+    def asserting(fn):
+        return any(isinstance(n, ast.Assert) or (
+            isinstance(n, ast.Call) and (
+                PY_ASSERTION_CALL.match(callee(n) or "")
+                or callee(n) in asserts)) for n in live(fn))
+
+    changed = True
+    while changed:
+        changed = False
+        for name, fns in functions.items():
+            if name not in skips and any(skipping(fn) for fn in fns):
+                skips.add(name)
+                changed = True
+            if name not in asserts and any(asserting(fn) for fn in fns):
+                asserts.add(name)
+                changed = True
     names = set()
 
     def is_skipped_scope(node):
         return any(callee(d) in SKIPS for d in getattr(node, "decorator_list", ()))
 
+    def set_up_skips(cls):
+        return any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   and s.name in ("setUp", "setUpClass") and skipping(s)
+                   for s in cls.body)
+
     def has_skip_call(fn):
-        return any(_is_skip_node(n) for n in own_nodes(fn))
+        return any(_is_skip_node(n) or (isinstance(n, ast.Call)
+                                        and callee(n) in skips)
+                   for n in own_nodes(fn))
 
     def collect(body, class_skipped=False):
         for stmt in body:
             if isinstance(stmt, ast.ClassDef):
-                collect(stmt.body, class_skipped or is_skipped_scope(stmt))
+                collect(stmt.body, class_skipped or is_skipped_scope(stmt)
+                        or set_up_skips(stmt))
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if not stmt.name.startswith("test_"):
                     continue
                 if class_skipped or is_skipped_scope(stmt) or has_skip_call(stmt):
                     continue
-                names.add(stmt.name)
+                if asserting(stmt):
+                    names.add(stmt.name)
 
     collect(tree.body)
     return names

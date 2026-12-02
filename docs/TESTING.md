@@ -360,11 +360,20 @@ file naming the node in `[subsystem]` or at its top level; a robot config's
 sources construct a `Motor`, `DigitalOutput`, `PwmOutput` or a
 `talos::mechanisms` block owning a motor, however the namespace is spelled;
 else a producer when they hold a `TargetLane`, `OperatorArming` or
-`detail::TargetAccess`; else an observer. A C++ case whose body starts with
-an unconditional `GTEST_SKIP` is missing, as a skipped Python case is. A
+`detail::TargetAccess`; else an observer. A
 `// matrix: role <role> (reason)` comment overrides it, never away from
 actuator; a Python package that only wraps C++ nodes (`talos.cpp_node`) is
-checked in its C++ package. A package whose node rules all set
+checked in its C++ package. A case is present only when its test asserts
+and is never skipped: the part of it that runs (up to an unconditional
+`return`) holds an assertion (`EXPECT_*`, `ASSERT_*`, `FAIL`,
+`ADD_FAILURE`; in Python `assert`, an `assert*` or `fail` call, `raises`)
+or calls a function defined in the same file that does, and nothing
+disables it (`DISABLED_`, `#if 0`) or always skips it (a `GTEST_SKIP` in a
+statement that runs whenever the body does, directly, through a function of
+the file, or in its fixture's `SetUp`; in Python a skip decorator, or a skip
+in the test, a function of the file it calls or its class's `setUp`). An
+assertion made only in another file's helper is not seen: such a case is
+missing. A package whose node rules all set
 `testonly = True` is a test fixture, such as the bundle test's
 `bench/main_processor/bundle_testdata`: no robot's bundle can carry it
 (Bazel refuses a target that is not testonly depending on one, and
