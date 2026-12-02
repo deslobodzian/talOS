@@ -15,17 +15,23 @@ so this reads the codec sources instead:
 - In each codec file tools/wire_codecs.txt lists, outside comments and
   string literals, no construct that exposes or reorders an object's bytes:
   `memcpy`, `memmove`, `reinterpret_cast`, a pointer `static_cast` or a
-  C-style cast to a byte, char or void pointer (`(const uint8_t*)&h`),
-  `std::as_bytes`, `std::as_writable_bytes`, `start_lifetime_as`,
-  `union`, byte swaps (`byteswap`, `__builtin_bswap*`, `hton*`/`ntoh*`,
-  `htole*`, `be*toh`, ...), `std::endian`; and `std::bit_cast` only to a
-  16-, 32- or 64-bit integer, `float` or `double` (`bit_cast<uint64_t>` of
-  a double and back give the IEEE-754 bits as an integer value, which the
-  shifts then write: no byte order enters). The lint reads text, not
-  types, so a `bit_cast` to an integer from a struct of that size passes,
-  and so does a copy made through a helper defined outside the listed
-  files (`CopyObject(out, h)` wrapping `memcpy`), which only the list's
-  review sees.
+  C-style cast to a byte, char or void pointer (`(const uint8_t*)&h`,
+  `(const ::std::uint8_t* const)&h`, `(char8_t*)&h`, the cast broken
+  across lines, or through a byte or byte-pointer alias the same file
+  declares with `using` or `typedef`: `using Bytes = const uint8_t*;`
+  then `(Bytes)&h`), `std::as_bytes`, `std::as_writable_bytes`,
+  `start_lifetime_as`, `union`, byte swaps (`byteswap`,
+  `__builtin_bswap*`, `hton*`/`ntoh*`, `htole*`, `be*toh`, ...),
+  `std::endian`; and `std::bit_cast` only to a 16-, 32- or 64-bit
+  integer, `float` or `double` (`bit_cast<uint64_t>` of a double and back
+  give the IEEE-754 bits as an integer value, which the shifts then
+  write: no byte order enters). The lint reads text, not types, so it
+  does not see: a `bit_cast` to an integer from a struct of that size; a
+  cast through an alias declared in another file (a header the codec
+  includes); a cast written through a macro or a template parameter; and
+  a copy made through a helper defined outside the listed files
+  (`CopyObject(out, h)` wrapping `memcpy`). Only the list's review sees
+  those.
   A line the list exempts copies bytes that are already wire bytes (a
   string, a chunk of the serialized config, the persisted file's magic, the
   ACK's reason text), each with its reason and its exact number of hits; an
@@ -65,14 +71,16 @@ HOST_REPRESENTATION = re.compile(
     r"start_lifetime_as(?:_array)?|union|byteswap|__builtin_bswap\d*|"
     r"bswap_\d+|_byteswap_\w+|OSSwap\w+|"
     r"hton[ls]|ntoh[ls]|htobe\d+|htole\d+|be\d+toh|le\d+toh)\b"
-    r"|\bstd::endian\b"
-    # A C-style cast to a byte, char or void pointer: `(const uint8_t*)&h`.
-    r"|\(\s*(?:const\s+)?(?:volatile\s+)?"
-    r"(?:void|char|unsigned\s+char|signed\s+char|std::byte|u?int8_t|"
-    r"std::u?int8_t)\s*(?:const\s*)?\*\s*\)"
-    r"|\bstatic_cast\s*<\s*(?:const\s+)?(?:volatile\s+)?"
-    r"(?:void|char|unsigned\s+char|signed\s+char|std::byte|u?int8_t|"
-    r"std::u?int8_t)\s*(?:const\s*)?\*")
+    r"|\bstd::endian\b")
+# A byte, char or void type, with or without `std::` or a leading `::`.
+BYTE_TYPE = (r"(?:void|char8_t|char|unsigned\s+char|signed\s+char|"
+             r"(?:(?:::\s*)?std\s*::\s*)?byte|"
+             r"(?:(?:::\s*)?(?:std\s*::\s*)?)?u?int8_t)")
+QUALIFIERS = r"(?:(?:const|volatile)\b\s*)*"
+# `using Name = type;` and `typedef type Name;`.
+ALIAS = re.compile(
+    r"\busing\s+(?P<using>[A-Za-z_]\w*)\s*=\s*(?P<used>[^;{}()=]*?)\s*;"
+    r"|\btypedef\s+(?P<defined>[^;{}()]*?)\b(?P<typedef>[A-Za-z_]\w*)\s*;")
 BIT_CAST = re.compile(r"\bbit_cast\b")
 SCALARS = frozenset({
     "float", "double", "int16_t", "uint16_t", "int32_t", "uint32_t",
@@ -154,18 +162,72 @@ def bit_cast_target(line, pos):
     return "?"
 
 
+def _names(names):
+    return "|".join(re.escape(name) + r"\b"
+                    for name in sorted(names, key=len, reverse=True))
+
+
+def byte_aliases(code):
+    """({alias of a byte type}, {alias of a pointer to one}) that `code`
+    declares, an alias of an alias included."""
+    declared = []
+    for m in ALIAS.finditer(code):
+        name = m.group("using") or m.group("typedef")
+        declared.append((name, " ".join(
+            (m.group("used") or m.group("defined") or "").split())))
+    bytes_, pointers = set(), set()
+    while True:
+        types = BYTE_TYPE + (f"|{_names(bytes_)}" if bytes_ else "")
+        shape = re.compile(
+            rf"{QUALIFIERS}(?:{types})\s*{QUALIFIERS}(?P<pointer>\*)?"
+            rf"\s*{QUALIFIERS}")
+        grown = False
+        for name, type_ in declared:
+            m = shape.fullmatch(type_)
+            if m and name not in bytes_ | pointers:
+                (pointers if m.group("pointer") else bytes_).add(name)
+                grown = True
+        if not grown:
+            return bytes_, pointers
+
+
+def byte_pointer_casts(code):
+    """A regex for a C-style or static_cast to a pointer to a byte, char or
+    void type, or to such a type's alias that `code` declares; whitespace,
+    line breaks included, may fall anywhere a C++ token boundary allows."""
+    bytes_, pointers = byte_aliases(code)
+    types = BYTE_TYPE + (f"|{_names(bytes_)}" if bytes_ else "")
+    pointer = rf"{QUALIFIERS}(?:{types})\s*{QUALIFIERS}\*\s*{QUALIFIERS}"
+    patterns = [rf"\(\s*{pointer}\)",
+                rf"\bstatic_cast\s*<\s*{QUALIFIERS}(?:{types})\s*"
+                rf"{QUALIFIERS}\*"]
+    if pointers:
+        alias = rf"{QUALIFIERS}(?:{_names(pointers)})\s*{QUALIFIERS}"
+        # A cast has an operand after it; `void Put(Bytes);` does not.
+        patterns += [rf"\(\s*{alias}\)(?=\s*[\w&(*:+\-!~\"'])",
+                     rf"\bstatic_cast\s*<\s*{alias}>"]
+    return re.compile("|".join(patterns))
+
+
 def check_codec(path, text):
     """[(line number, collapsed code, finding)] for one codec file."""
+    lines = code_lines(text)
+    code = "\n".join(lines)
+    found = {}
+    for m in byte_pointer_casts(code).finditer(code):
+        number = code.count("\n", 0, m.start()) + 1
+        found.setdefault(number, []).append(" ".join(m.group(0).split()))
     hits = []
-    for number, line in enumerate(code_lines(text), 1):
+    for number, line in enumerate(lines, 1):
         collapsed = " ".join(line.split())
-        found = [m.group(0) for m in HOST_REPRESENTATION.finditer(line)]
+        line_found = [m.group(0) for m in HOST_REPRESENTATION.finditer(line)]
+        line_found += found.get(number, [])
         for m in BIT_CAST.finditer(line):
             target = bit_cast_target(line, m.end())
             if target not in SCALARS:
-                found.append(f"bit_cast<{target}>")
-        if found:
-            hits.append((number, collapsed, ", ".join(found)))
+                line_found.append(f"bit_cast<{target}>")
+        if line_found:
+            hits.append((number, collapsed, ", ".join(line_found)))
     return hits
 
 

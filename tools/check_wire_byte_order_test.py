@@ -64,6 +64,14 @@ class CheckWireByteOrderTest(unittest.TestCase):
             "Put((const void*)(&h), sizeof h);",
             "auto* p = (std::byte*)&h;",
             "auto bytes = std::as_writable_bytes(std::span{&h, 1});",
+            # Qualified, global-namespace and C++20 byte spellings.
+            "const auto* p = (const uint8_t* const)&h;",
+            "const auto* p = (const ::uint8_t*)&h;",
+            "const auto* p = (const ::std::uint8_t*)&h;",
+            "const auto* p = (volatile char8_t*)&h;",
+            "const auto* p = (uint8_t const* volatile)&h;",
+            "auto* p = static_cast<const ::uint8_t* const>(pointer);",
+            "auto* p = static_cast<char8_t*>(pointer);",
         ]
         for line in cases:
             with self.subTest(line=line):
@@ -71,6 +79,42 @@ class CheckWireByteOrderTest(unittest.TestCase):
                 self.assertEqual(len(problems), 1, problems)
                 self.assertTrue(problems[0].startswith(f"{CODEC}:12: "),
                                 problems[0])
+
+    # REQ-CONTRACT-03: the lint reads text, so a cast must not escape it by
+    # breaking across lines or by naming its byte type through an alias the
+    # file declares; each is reported on the line the cast starts.
+    def test_split_and_aliased_byte_casts_fail(self):
+        cases = [
+            "const auto* p = (const uint8_t\n*)&h;",
+            "const auto* p = (const\nchar*)\n&h;",
+            "auto* p = static_cast<\nconst std::byte*>(pointer);",
+            "using Bytes = const uint8_t*;\nPut((Bytes)&h, 8);",
+            "typedef unsigned char *Raw;\nPut((const Raw) &h, 8);",
+            "using B = ::std::uint8_t;\nPut((const B*)&h, 8);",
+            "typedef char8_t U8;\nusing P = const U8*;\nPut((P)(&h), 8);",
+            "using Bytes = const uint8_t*;\nPut(static_cast<Bytes>(v), 8);",
+        ]
+        for code in cases:
+            with self.subTest(code=code):
+                lines = code.splitlines()
+                cast_line = 12 + next(
+                    i for i, line in enumerate(lines)
+                    if not line.startswith(("using", "typedef")))
+                problems = run({CODEC: GOOD + code + "\n"})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(
+                    problems[0].startswith(f"{CODEC}:{cast_line}: "),
+                    problems[0])
+
+    # REQ-CONTRACT-03: an alias of a byte pointer used as a parameter or a
+    # declaration's type exposes nothing; only a cast through it does.
+    def test_byte_alias_outside_a_cast_passes(self):
+        code = ("using Bytes = const uint8_t*;\n"
+                "void Put(Bytes);\n"
+                "Bytes Begin(Bytes data) { return data; }\n"
+                "using Word = uint32_t;\n"
+                "auto w = (Word)value;\n")
+        self.assertEqual(run({CODEC: GOOD + code}), [])
 
     # REQ-CONTRACT-03
     def test_exemption_holds_its_exact_hit_count(self):
