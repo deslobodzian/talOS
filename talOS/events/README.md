@@ -292,10 +292,15 @@ period or phase, is rejected before any dispatch.
 The realtime loop runs that schedule from the moment `run()` starts: a timer
 armed for the origin plus 1 ms first comes due 1 ms into the run. Whatever ran
 between construction and `run()` (a node's config parsing, imports, device
-setup) is therefore not reported as the first dispatch's `latency()`, missed
-periods or `SourceCounters::max_latency_ns`. The log records each firing at
-the deadline the loop used, and replay takes firings from the log, so replay is
-unaffected.
+setup) is therefore not reported as a timer's first `latency()`, missed
+periods or `SourceCounters::max_latency_ns`. A message is: a prompt
+watcher's message published after the watcher attached, at registration,
+and before the run is drained when the run starts, and its `latency()`, and
+that watcher's `max_latency_ns`, count from its publication, construction
+included, as for any prompt message
+(`RealtimeEventLoop.QuietBacklogPreservesPublishEventTimeForConcurrentPromptBacklog`).
+The log records each firing at the deadline the loop used, and replay takes
+firings from the log, so replay is unaffected.
 
 After `run()` starts, `monotonic_now()` outside a dispatch returns the loop's
 current time instead, so a harness stepping a simulation sees time where it left

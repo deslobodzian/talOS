@@ -219,7 +219,9 @@ class RealtimeEventLoop
     // The schedule set up before the run counts from here rather than from
     // the origin: what ran between construction and run() (a node's config,
     // imports and device setup) is not lateness, and would otherwise be
-    // reported as the first dispatch's latency and missed periods. Firings
+    // reported as a timer's first latency and missed periods (a prompt
+    // message published during it still counts its latency from its
+    // publication, see drain_messages). Firings
     // are recorded at the deadlines used and replay takes them from the log,
     // so the manifest's origin-relative offsets and replay are unchanged.
     scheduler_.shift(now - this->start_time());
