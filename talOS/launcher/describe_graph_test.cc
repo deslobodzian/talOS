@@ -3,7 +3,6 @@
 #include "talOS/launcher/describe_graph.h"
 
 #include <gtest/gtest.h>
-#include <sys/stat.h>
 
 #include <algorithm>
 #include <chrono>
@@ -19,11 +18,17 @@
 #include "talOS/configuration/config_parser.h"
 #include "talOS/events/manifest.h"
 #include "talOS/introspection/names.h"
+#include "talOS/launcher/describe_graph_test_support.h"
 #include "talOS/launcher/roster.h"
 #include "talOS/schema/identity.h"
 
 namespace talos::launcher {
 namespace {
+
+using testing::DescribingStubAt;
+using testing::FindingAbout;
+using testing::StubSpec;
+using testing::WriteExecutableStub;
 
 const NodeSpec* FindSpec(const std::vector<NodeSpec>& specs,
                          std::string_view name) {
@@ -702,15 +707,6 @@ node = "//example/lift:node"
   EXPECT_TRUE(LintRemapEntries(cfg, {lift}).empty());
 }
 
-void WriteExecutableStub(const std::filesystem::path& path,
-                         std::string_view script) {
-  std::ofstream out{path, std::ios::binary | std::ios::trunc};
-  ASSERT_TRUE(out.is_open()) << path;
-  out << script;
-  out.close();
-  ASSERT_EQ(::chmod(path.c_str(), 0755), 0) << path;
-}
-
 // REQ-OPS-01, REQ-OPS-03: a Pass-2 --graph probe failure clears any Pass-1
 // declared.sources so stale topics never reach GraphToJson, topic counts,
 // session segments, or target-lane criticality checks.
@@ -814,44 +810,6 @@ TEST(DescribeGraphUnitTest,
   std::filesystem::remove_all(dir);
 }
 
-// A stub at `dir`/`file` that answers --describe as `name` of `target`,
-// declaring `sources`.
-std::string DescribingStubAt(const std::filesystem::path& dir,
-                             std::string_view file, std::string name,
-                             std::string target, std::string_view before = "",
-                             std::vector<naming::SourceShape> sources = {}) {
-  introspect::Description description;
-  description.name = std::move(name);
-  description.target = std::move(target);
-  description.sources = std::move(sources);
-  const std::filesystem::path path = dir / file;
-  WriteExecutableStub(path, "#!/bin/sh\n" + std::string{before} +
-                                "cat <<'TALOS_DESCRIBE'\n" +
-                                introspect::DescribeToJson(description) +
-                                "TALOS_DESCRIBE\nexit 0\n");
-  return path.string();
-}
-
-NodeSpec StubSpec(std::string name, std::string target, std::string binary) {
-  NodeSpec spec;
-  spec.name = std::move(name);
-  spec.target = std::move(target);
-  spec.binary_path = std::move(binary);
-  return spec;
-}
-
-// The finding about `subject` whose message contains `text`, if any.
-const naming::Diagnostic* FindingAbout(
-    const std::vector<naming::Diagnostic>& diagnostics,
-    std::string_view subject, std::string_view text) {
-  const auto it = std::find_if(
-      diagnostics.begin(), diagnostics.end(), [&](const auto& diagnostic) {
-        return diagnostic.subject == subject &&
-               diagnostic.message.find(text) != std::string::npos;
-      });
-  return it == diagnostics.end() ? nullptr : &*it;
-}
-
 // A subsystem whose binary describes itself by another name runs as that
 // name: without its subsystem's table, so without its target policy, and
 // target coverage, keyed by the subsystem, never judges it. Where coverage
@@ -941,64 +899,6 @@ TEST(DescribeGraphUnitTest, TheHwWriterExemptionFollowsTheRosterSlot) {
   ASSERT_TRUE(described[0].answered);
   EXPECT_TRUE(hw_writer_error(impostor_findings));
   EXPECT_NE(FindingAbout(impostor_findings, "alpha", "hardware_node"), nullptr);
-  std::filesystem::remove_all(dir);
-}
-
-// The Studio bridge, an observer, does not hold the roster's start on its
-// probe: one still running `studio_probe_grace` after the other members'
-// probes have returned is killed and left out (its one warning), while the
-// members are described; one that answers inside the grace is described
-// like any member. Both sides are judged by the probe's outcome, not by a
-// clock: the late bridge answers 10 s after it starts, a third of the 30 s
-// describe deadline, so a wait for anything but the 50 ms grace (the
-// deadline less a second, say) sees it answer; the prompt bridge answers
-// after 1.5 s, inside its 20 s grace, so a wait shorter than that (none, or
-// the production 1 s in place of the option) cuts it.
-// REQ-OPS-30
-TEST(DescribeGraphUnitTest, AStudioProbeIsCutAtItsGraceNotTheDeadline) {
-  const std::filesystem::path dir =
-      std::filesystem::path{::testing::TempDir()} / "describe_graph_studio";
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  NodeSpec alpha = StubSpec(
-      "alpha", "//example/alpha:node",
-      DescribingStubAt(dir, "alpha.sh", "alpha", "//example/alpha:node"));
-  const auto studio = [&](std::string_view file, std::string_view before) {
-    NodeSpec spec = StubSpec(
-        std::string{kStudioBridgeName}, "//studio/bridge:studio_bridge",
-        DescribingStubAt(dir, file, "studio_bridge",
-                         "//studio/bridge:studio_bridge", before));
-    spec.studio_bridge = true;
-    spec.critical = false;
-    return spec;
-  };
-  LauncherOptions options;
-  options.output_dir = dir.string();
-  options.describe_timeout_ms = 30000;
-
-  options.studio_probe_grace = std::chrono::milliseconds{50};
-  std::vector<NodeDescription> described;
-  const auto diagnostics = DescribeGraph(
-      {alpha, studio("late.sh", "sleep 10\n")}, options, described);
-  ASSERT_EQ(described.size(), 2u);
-  EXPECT_TRUE(described[0].answered) << described[0].error;
-  EXPECT_FALSE(described[1].answered)
-      << "the roster waited past the 50 ms grace for the Studio probe";
-  EXPECT_NE(described[1].error.find("no answer within 50 ms"),
-            std::string::npos)
-      << described[1].error;
-  EXPECT_FALSE(naming::HasError(diagnostics));
-  EXPECT_NE(FindingAbout(diagnostics, kStudioBridgeName, "without Studio"),
-            nullptr);
-
-  options.studio_probe_grace = std::chrono::milliseconds{20000};
-  DescribeGraph({alpha, studio("prompt.sh", "sleep 1.5\n")}, options,
-                described);
-  ASSERT_EQ(described.size(), 2u);
-  EXPECT_TRUE(described[0].answered) << described[0].error;
-  EXPECT_TRUE(described[1].answered)
-      << "a Studio probe answering inside its grace was cut: "
-      << described[1].error;
   std::filesystem::remove_all(dir);
 }
 
