@@ -67,8 +67,10 @@ thread_local const RecordedCameraSource* RecordedCameraSource::t_play_source =
 thread_local bool RecordedCameraSource::t_in_frame_callback = false;
 
 RecordedCameraSource::RecordedCameraSource(const CameraSourceConfig& config,
-                                           Pacing pacing)
-    : config_(config), pacing_(pacing) {
+                                           Pacing pacing, HostClock host_clock)
+    : config_(config),
+      pacing_(pacing),
+      host_clock_(host_clock ? std::move(host_clock) : HostClock(HostNowNs)) {
   config_.device_path = RecordingPath(config.device_path);
 }
 
@@ -295,7 +297,7 @@ bool RecordedCameraSource::Start() {
     stop_ = false;
     const std::uint64_t generation = ++generation_;
     if (pacing_ == Pacing::kRealtime) {
-      const auto start_ns = HostNowNs();
+      const auto start_ns = host_clock_();
       thread_ =
           std::thread([this, seq = std::move(shared_sequence), generation,
                        session, frame_width, frame_height, start_ns, end_ns] {
@@ -483,9 +485,9 @@ std::size_t RecordedCameraSource::DeliverUntil(std::int64_t now_ns) {
 bool RecordedCameraSource::WaitUntil(std::int64_t due_ns,
                                      std::uint64_t generation) {
   std::unique_lock lock(stop_mutex_);
-  for (auto now_ns = HostNowNs();
+  for (auto now_ns = host_clock_();
        !stop_ && generation_ == generation && now_ns < due_ns;
-       now_ns = HostNowNs()) {
+       now_ns = host_clock_()) {
     stop_cv_.wait_for(lock,
                       std::chrono::nanoseconds(WaitSliceNs(now_ns, due_ns)));
   }
@@ -519,7 +521,7 @@ void RecordedCameraSource::Play(
   for (std::size_t i = 0; i < sequence->size(); ++i) {
     if (IsCancelled(generation)) return;
     const auto due_ns = SaturatingAddNs(start_ns, (*sequence)[i].pts_ns);
-    if (i > 0 && HostNowNs() > SaturatingAddNs(due_ns, period)) {
+    if (i > 0 && host_clock_() > SaturatingAddNs(due_ns, period)) {
       dropped_.fetch_add(1, std::memory_order_relaxed);
       continue;
     }

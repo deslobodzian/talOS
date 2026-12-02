@@ -752,5 +752,109 @@ TEST(RecordedCameraSourceTest, FrameCallbackStopHaltsBeforeDecodingNextFrame) {
   }
 }
 
+// Realtime playback skips a frame whose time passed by more than one mean
+// frame period before its decode, and counts it dropped; one late by exactly
+// a period is still delivered, at its own time. Frames 0..3 at 0, 1, 2 and
+// 3 ms (period 1 ms) play on a test clock that frame 0's delivery moves
+// `late_ns` past the start, so frame 1 (due 1 ms) and, past 3 ms, frame 2
+// (due 2 ms) are late; frame 3's delivery moves the clock to the end.
+TEST(RecordedCameraSourceTest, RealtimeSkipsAFrameMoreThanOnePeriodLate) {
+  constexpr int kSmallW = 16;
+  constexpr int kSmallH = 16;
+  constexpr std::int64_t kStart = 7'000'000'000;
+  constexpr std::int64_t kPeriod = 1'000'000;
+  const auto dir = NewDirectory("realtime_late");
+  for (int i = 0; i < 4; ++i) {
+    WriteSolidGrayFrame(dir, std::to_string(i) + ".png", kSmallW, kSmallH,
+                        static_cast<std::uint8_t>(40 * i));
+  }
+  WriteTimeline(dir, "0.png,0\n1.png,1000000\n2.png,2000000\n3.png,3000000\n");
+  CameraSourceConfig config;
+  config.device_path = dir.string();
+  config.width = kSmallW;
+  config.height = kSmallH;
+
+  struct Row {
+    const char* name;
+    std::int64_t late_ns;
+    std::vector<std::uint64_t> delivered;
+    std::uint64_t dropped;
+  };
+  for (const Row& row : {
+           // Frame 2 is late by exactly one period: delivered.
+           Row{"clock at 3 ms", 3 * kPeriod, {0, 2, 3}, 1},
+           // One nanosecond more: frame 2 is skipped too.
+           Row{"clock at 3 ms + 1 ns", 3 * kPeriod + 1, {0, 3}, 2},
+       }) {
+    SCOPED_TRACE(row.name);
+    std::atomic<std::int64_t> now{kStart};
+    RecordedCameraSource source(config, RecordedCameraSource::Pacing::kRealtime,
+                                [&now] { return now.load(); });
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::uint64_t> delivered;
+    std::vector<std::int64_t> stamps;
+    bool ended = false;
+    source.SetFrameCallback([&](const Frame& frame) {
+      if (frame.sequence_number() == 0) now = kStart + row.late_ns;
+      if (frame.sequence_number() == 3) now = kStart + 4 * kPeriod;
+      std::lock_guard lock(mu);
+      delivered.push_back(frame.sequence_number());
+      stamps.push_back(frame.capture_timestamp_ns());
+    });
+    source.SetConnectionCallback([&](ConnectionState state, std::string_view) {
+      if (state != ConnectionState::kDisconnected) return;
+      {
+        std::lock_guard lock(mu);
+        ended = true;
+      }
+      cv.notify_one();
+    });
+    ASSERT_TRUE(source.Start());
+    {
+      std::unique_lock lock(mu);
+      // 10 s hang bound (docs/TESTING.md §6.3); the test clock sets every
+      // frame's time.
+      ASSERT_TRUE(
+          cv.wait_for(lock, std::chrono::seconds{10}, [&] { return ended; }));
+    }
+    source.Stop();
+    EXPECT_EQ(delivered, row.delivered);
+    EXPECT_EQ(source.dropped_frames(), row.dropped);
+    ASSERT_EQ(stamps.size(), delivered.size());
+    for (std::size_t i = 0; i < stamps.size(); ++i) {
+      EXPECT_EQ(stamps[i],
+                kStart + static_cast<std::int64_t>(delivered[i]) * kPeriod)
+          << "frame " << delivered[i];
+    }
+  }
+}
+
+// A frame that does not decode is not delivered and counts as dropped; the
+// frames around it play on.
+TEST(RecordedCameraSourceTest, UndecodableFrameIsSkippedAndCountedDropped) {
+  constexpr int kSmallW = 16;
+  constexpr int kSmallH = 16;
+  const auto dir = NewDirectory("undecodable_middle");
+  WriteSolidGrayFrame(dir, "0.png", kSmallW, kSmallH, 10);
+  std::ofstream(dir / "1.png") << "not a valid png";
+  WriteSolidGrayFrame(dir, "2.png", kSmallW, kSmallH, 30);
+  WriteTimeline(dir, "0.png,0\n1.png,10000000\n2.png,20000000\n");
+  CameraSourceConfig config;
+  config.device_path = dir.string();
+  config.width = kSmallW;
+  config.height = kSmallH;
+  RecordedCameraSource source(config, RecordedCameraSource::Pacing::kManual);
+  std::vector<std::uint64_t> delivered;
+  source.SetFrameCallback([&](const Frame& frame) {
+    delivered.push_back(frame.sequence_number());
+  });
+  ASSERT_TRUE(source.Start());
+  EXPECT_EQ(source.DeliverUntil(0), 1u);
+  EXPECT_EQ(source.DeliverUntil(20'000'000), 1u);
+  EXPECT_EQ(delivered, (std::vector<std::uint64_t>{0, 2}));
+  EXPECT_EQ(source.dropped_frames(), 1u);
+}
+
 }  // namespace
 }  // namespace talos::vision::playback

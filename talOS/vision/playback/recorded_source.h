@@ -56,13 +56,19 @@ class RecordedCameraSource final : public CameraSource {
     kManual,
   };
 
+  // The host monotonic clock, in nanoseconds, that kRealtime playback
+  // starts on, judges a frame late on and waits on.
+  using HostClock = std::function<std::int64_t()>;
+
   // `config.device_path` is the recording directory (any
   // kRecordingDevicePrefix removed); `config.fps` is its frame rate when it
   // has no timestamps.csv. A nonzero `config.width`/`height` must match the
   // recording's frames. The recording is indexed and checked in Start(),
   // never in the constructor, so a bad recording is reported as a failed
-  // start with its reason.
-  RecordedCameraSource(const CameraSourceConfig& config, Pacing pacing);
+  // start with its reason. `host_clock` replaces the host monotonic clock
+  // (tests); empty, the host's is used.
+  RecordedCameraSource(const CameraSourceConfig& config, Pacing pacing,
+                       HostClock host_clock = {});
   ~RecordedCameraSource() override;
 
   uint32_t camera_id() const override { return config_.camera_id; }
@@ -133,6 +139,7 @@ class RecordedCameraSource final : public CameraSource {
 
   CameraSourceConfig config_;
   Pacing pacing_;
+  HostClock host_clock_;
   mutable std::mutex lifecycle_mutex_;
   std::condition_variable lifecycle_cv_;
   std::size_t active_teardowns_ = 0;
