@@ -567,6 +567,71 @@ class CheckNodeMatrixTest(unittest.TestCase):
                     self.assertEqual(check_node_matrix.main(["bot"]),
                                      1 if role != "observer" else 0)
 
+    # REQ-SAFE-07: config load takes a subsystem's node from its file's
+    # [subsystem] header or top level, else from its defaults file (the
+    # entry's `defaults` replacing the header's), and an entry's `node` wins;
+    # a single-file config names it in [subsystems.<name>]. Whichever file
+    # names the node, a subsystem whose effective config owns a motor makes
+    # that node an actuator.
+    def test_the_node_is_resolved_the_way_config_load_resolves_it(self):
+        names = check_node_matrix.CASES["observer"]
+        observer_cases = "".join(f"TEST(Arm, {name}) {{}}\n"
+                                 for name in names.values())
+        node = 'node = "//bot/arm:node"\n'
+        motor = '[motors.lift]\ncan_id = 10\n'
+        defaults = ('[subsystem]\n' + node + 'period_us = 10000\n')
+        entry = ('[[subsystems]]\nname = "arm"\n'
+                 'path = "subsystems/arm.toml"\n')
+        for route, files in (
+                ("[subsystem] defaults names the node", {
+                    "robot.toml": entry,
+                    "subsystems/arm_defaults.toml": defaults,
+                    "subsystems/arm.toml":
+                        '[subsystem]\nname = "arm"\n'
+                        'defaults = "arm_defaults.toml"\n' + motor}),
+                ("the entry's defaults names the node", {
+                    "robot.toml": entry + 'defaults = "arm_defaults.toml"\n',
+                    "arm_defaults.toml": defaults,
+                    "subsystems/arm.toml":
+                        '[subsystem]\nname = "arm"\n' + motor}),
+                ("the defaults file's top level names the node", {
+                    "robot.toml": entry,
+                    "subsystems/arm_defaults.toml": node,
+                    "subsystems/arm.toml":
+                        '[subsystem]\nname = "arm"\n'
+                        'defaults = "arm_defaults.toml"\n' + motor}),
+                ("the subsystem file's top level names the node", {
+                    "robot.toml": entry,
+                    "subsystems/arm.toml":
+                        node + '[subsystem]\nname = "arm"\n' + motor}),
+                ("the entry's node overrides the file's", {
+                    "robot.toml": entry + node,
+                    "subsystems/arm.toml":
+                        '[subsystem]\nname = "arm"\n'
+                        'node = "//bot/other:node"\n' + motor}),
+                ("a single-file [subsystems.arm] table", {
+                    "robot.toml": '[subsystems.arm]\n' + node +
+                                  '[subsystems.arm.motors.lift]\n'
+                                  'can_id = 10\n'})):
+            with self.subTest(route=route), \
+                    tempfile.TemporaryDirectory() as root:
+                for path, text in (
+                        ("bot/arm/BUILD", 'talos_cc_node(name = "node")\n'),
+                        # Sources the scan reads as an observer's.
+                        ("bot/arm/arm.h",
+                         '#include "bot/common/held.h"\nHeld held_;\n'),
+                        ("bot/arm/node_test.cc", observer_cases)) + tuple(
+                            ("bot/config/" + name, text)
+                            for name, text in files.items()):
+                    os.makedirs(os.path.dirname(os.path.join(root, path)),
+                                exist_ok=True)
+                    with open(os.path.join(root, path), "w",
+                              encoding="utf-8") as f:
+                        f.write(text)
+                test = os.path.join(root, "bot", "arm", "node_test.cc")
+                self.assertEqual(check_node_matrix.targets(root, ["bot/arm"]),
+                                 [(test, "actuator")])
+
     # REQ-SAFE-07: a C++ matrix test that skips before it asserts anything
     # proves nothing, as a skipped Python test does not; a skip taken only
     # under a condition, or a case declared n/a with its reason, stands.

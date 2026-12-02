@@ -307,8 +307,10 @@ top-level directory other than `talOS` holding
 and any robot it generated), and every package their configs' manifests
 launch. A
 package is an actuator when any TOML config runs its node with a motor,
-digital output or PWM output (its subsystem file, that file's `defaults`,
-or a robot config's `[subsystems]` entry after its `include`s), or when its
+digital output or PWM output, resolving the node as config load does (its
+subsystem file merged over that file's `defaults`, or the entry's, either
+file naming the node in `[subsystem]` or at its top level; a robot config's
+`[subsystems]` entry after its `include`s, whose `node` wins), or when its
 sources construct a `Motor`, `DigitalOutput`, `PwmOutput` or a
 `talos::mechanisms` block owning a motor, however the namespace is spelled;
 else a producer when they hold a `TargetLane`, `OperatorArming` or

@@ -21,9 +21,11 @@ from the package's non-test sources and its configs, the stricter of the two:
 
 - actuator: a TOML config in the workspace runs the package's node with a
   motor, digital output or PWM output (`[motors.*]`, `[digital_outputs.*]`,
-  `[pwm_outputs.*]` in its subsystem file, that file's `defaults` file, a
-  `[subsystems.<name>]` table or a `[[subsystems]]` entry after the config's
-  `include`s), or its sources construct a Motor, DigitalOutput or
+  `[pwm_outputs.*]` in its subsystem file, that file's or the entry's
+  `defaults` file, a `[subsystems.<name>]` table or a `[[subsystems]]`
+  entry after the config's `include`s; the node resolved as config load
+  resolves it, from either file's `[subsystem]` header or top level, the
+  entry's `node` winning), or its sources construct a Motor, DigitalOutput or
   PwmOutput (`talos::`, `talos.`, `using namespace talos;`, a namespace
   alias of talos, `using talos::Motor;`), or a talOS/mechanisms block that
   owns a Motor (PositionMechanism, VelocityMechanism, RollerWithSensor);
@@ -728,21 +730,36 @@ class _Configs:
                 self.docs[path] = None
         return self.docs[path]
 
-    def subsystem_file(self, path, depth=0):
-        """(node or None, owns an output) of a subsystem file, its
-        `[subsystem] defaults` file's outputs included."""
+    def _own(self, path):
+        """(node or None, owns an output) of one subsystem file alone: its
+        `node` in its [subsystem] header or at its top level (config load
+        refuses both), and an output section in either."""
         doc = self.load(path)
-        if not isinstance(doc, dict) or depth > CONFIG_DEPTH:
+        if not isinstance(doc, dict):
             return None, False
         header = doc.get("subsystem")
         header = header if isinstance(header, dict) else {}
-        node = header.get("node") if isinstance(header.get("node"),
-                                                str) else None
-        owns = _owns_outputs(doc) or _owns_outputs(header)
-        defaults = header.get("defaults")
-        if not owns and isinstance(defaults, str):
-            owns = self.subsystem_file(
-                os.path.join(os.path.dirname(path), defaults), depth + 1)[1]
+        node = next((value for value in (header.get("node"), doc.get("node"))
+                     if isinstance(value, str)), None)
+        return node, _owns_outputs(doc) or _owns_outputs(header)
+
+    def subsystem_file(self, path, defaults=None):
+        """(node or None, owns an output) of a subsystem file merged over
+        its defaults file as config load merges them
+        (talOS/configuration/config_parser.cc): `defaults` (a
+        `[[subsystems]]` entry's) or else the file's `[subsystem] defaults`,
+        whose own defaults config load refuses; the file's node wins over
+        the defaults file's, and an output in either counts."""
+        node, owns = self._own(path)
+        doc = self.load(path)
+        header = doc.get("subsystem") if isinstance(doc, dict) else None
+        if defaults is None and isinstance(header, dict) and isinstance(
+                header.get("defaults"), str):
+            defaults = os.path.join(os.path.dirname(path), header["defaults"])
+        if defaults is not None:
+            base_node, base_owns = self._own(defaults)
+            node = node or base_node
+            owns = owns or base_owns
         return node, owns
 
     def robot_config(self, path, depth=0):
@@ -769,13 +786,12 @@ class _Configs:
             if not isinstance(entry, dict):
                 continue
             node, owns = entries.get(entry.get("name"), (None, False))
+            defaults = entry.get("defaults")
             if isinstance(entry.get("path"), str):
                 node, owns = self.subsystem_file(
-                    os.path.join(here, entry["path"]))
-            defaults = entry.get("defaults")
-            if isinstance(defaults, str):
-                owns = owns or self.subsystem_file(
-                    os.path.join(here, defaults))[1]
+                    os.path.join(here, entry["path"]),
+                    os.path.join(here, defaults)
+                    if isinstance(defaults, str) else None)
             owns = owns or _owns_outputs(entry)
             if isinstance(entry.get("node"), str):
                 node = entry["node"]
@@ -800,7 +816,8 @@ def output_owners(workspace, files=()):
     """{real path of a node package: True} for every package a subsystem
     in a TOML config (`files` when given, else every `.toml` under
     `workspace`) runs with a motor, digital output or PWM output: in a
-    subsystem file, its `[subsystem] defaults` file, a `[subsystems.<name>]`
+    subsystem file merged over its defaults file (`subsystem_file`: the node
+    and the outputs may each come from either), a `[subsystems.<name>]`
     table, or a `[[subsystems]]` entry (its `path`, `defaults` and `node`,
     after the config's `include`s). A label names a package of the
     config's own Bazel repository, or with `@talos//` of `workspace`."""
