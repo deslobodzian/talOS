@@ -6563,7 +6563,7 @@ TEST(LauncherTest, WriteFileAtomicallySyncsTempBeforeRenameAndDirAfterRename) {
   std::filesystem::remove_all(dir);
 }
 
-// REQ-OPS-08, REQ-OPS-33, REQ-OPS-11: when an exception escapes RunSession()
+// REQ-OPS-08, REQ-OPS-11: when an exception escapes RunSession()
 // while ManifestWriter's background thread is active, ManifestWriter must stop
 // and join before SessionDirectoryLock is released and before LauncherOutput is
 // torn down (preventing UAF/race on std::cerr and unlocked directory writes).

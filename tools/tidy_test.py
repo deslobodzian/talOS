@@ -302,7 +302,7 @@ class TidyFallbackTest(unittest.TestCase):
         self.assertIn("tidy: cannot run here:", out)
         self.assertFalse(os.path.exists(self.curl_log), out)
 
-    # REQ-OPS-33: macOS SDK paths with spaces are not word-split in probe/loop/
+    # macOS SDK paths with spaces are not word-split in probe/loop/
     # diagnostics, and $tmp/probe.cc: is matched as a literal prefix.
     def test_darwin_spaced_sdk_paths_and_literal_probe_prefix(self):
         dev = os.path.join(self.tmp, "Xcode 16.app", "Contents", "Developer")

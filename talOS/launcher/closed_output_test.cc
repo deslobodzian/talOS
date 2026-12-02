@@ -459,7 +459,6 @@ TEST(ClosedOutput, HangupStopsTheSessionUnlessIgnoredAtStart) {
   }
 }
 
-// REQ-OPS-33
 // A roster member's name is its output and event log file names. One named
 // `talos` would drain its output into talos.log, the launcher's own, and so
 // would `Talos` on a case-insensitive file system (macOS's default APFS).

@@ -719,7 +719,7 @@ class PrepushTest(unittest.TestCase):
         self.assertIn("prepush: source-lints SKIPPED (this commit has no "
                       "tools/source_lints.sh", out)
 
-    # REQ-OPS-33: deleting or omitting tools/check_robot_repo_scaffold.sh fails
+    # Deleting or omitting tools/check_robot_repo_scaffold.sh fails
     # closed on HEAD, and is skipped cleanly only on an older commit predating it.
     def test_missing_scaffold_script_fails_closed_unless_predated(self):
         self.commit("examples/robot_repo/MODULE.bazel", "robot_repo")

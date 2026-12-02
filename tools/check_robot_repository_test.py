@@ -231,7 +231,7 @@ class CheckRobotRepositoryTest(unittest.TestCase):
             for args in build_and_test:
                 self.assertIn(flag, args)
 
-    # REQ-OPS-33: two runs that both read a dead holder's pid must not both
+    # Two runs that both read a dead holder's pid must not both
     # remove and retake the copy lock; the retake is serialized via $lock.retake.
     def test_a_dead_holders_lock_is_retaken_by_one_run_only(self):
         lock = os.path.join(

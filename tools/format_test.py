@@ -135,7 +135,7 @@ class FormatTest(unittest.TestCase):
         self.assertEqual(listed, tracked, out)
         self.assertEqual(given, tracked, out)
 
-    # REQ-OPS-33: failing git diff / git ls-files must fail format.sh (not
+    # Failing git diff / git ls-files must fail format.sh (not
     # silently report "no C/C++ files to check") and clean up its temp file.
     def test_fails_when_git_listing_fails_and_cleans_up_temp_file(self):
         self.git("init", "-q", "-b", "main")
