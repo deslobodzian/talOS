@@ -112,8 +112,10 @@ Allowed dependencies:
   `//talOS/simulation/mujoco/fields/rebuilt_2026:rules`,
   `//talOS/vision/capture:avfoundation`) are non-public in Bazel, and internal
   transport/wire/access deps of `//talOS/node:node` and
-  `//talOS/devices:devices` live in `implementation_deps`, so robot node code
-  cannot include or link them (RULES.md 2). Two bench packages hold a grant,
+  `//talOS/devices:devices`, and of every other talOS library robot code may
+  depend on, live in `implementation_deps`, so robot node code cannot
+  include them (RULES.md 2; `tools/check_layers.py` walks those libraries'
+  `deps`). Two bench packages hold a grant,
   each for a program there that is no node: `//talOS/hardware:hardware` and
   `//talOS/ipc:ipc` to `//bench/main_processor/swerve_module` for
   `:send_target`, a CLI that writes a target lane by hand (only

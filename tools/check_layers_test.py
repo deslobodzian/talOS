@@ -2809,6 +2809,7 @@ cc_library(
         "//talOS/hardware",
         "//talOS/node:access",
     ],
+    visibility = ["//visibility:public"],
     deps = [
         ":target_detail",
         "//talOS/driver_station",
@@ -2834,13 +2835,14 @@ REACHED_BUILDS = {
 
 
 def run_public_library_deps(node_build=NODE_BUILD,
-                            devices_build=DEVICES_BUILD, **reached):
+                            devices_build=DEVICES_BUILD, extra=None,
+                            **reached):
     """`reached` replaces REACHED_BUILDS entries, keyed by package with `/`
-    as `_` (talOS_events)."""
+    as `_` (talOS_events); `extra` adds or replaces files by path."""
     builds = {"talOS/node/BUILD": node_build,
               "talOS/devices/BUILD": devices_build, **REACHED_BUILDS,
               **{f"{key.replace('_', '/', 1)}/BUILD": text
-                 for key, text in reached.items()}}
+                 for key, text in reached.items()}, **(extra or {})}
     out = io.StringIO()
     failures = check_layers.run_public_library_deps_checks(
         sorted(builds) + ["talOS/node/node.h"], builds.__getitem__, out=out)
@@ -3006,6 +3008,187 @@ class PublicLibraryDepsTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 1, out)
                 self.assertIn(said, out)
                 self.assertIn("fail closed", out)
+
+    # REQ-SAFE-27 (RULES.md 2): every talOS library robot code may depend
+    # on hands its `deps`' headers on, not only node's and devices'; a
+    # privileged target is visible to every talOS package, so any of them
+    # could wrap one.
+    def test_every_robot_visible_talos_library_is_walked(self):
+        for name, builds, said in (
+                ("public cc_library",
+                 {"talOS/mechanisms/BUILD":
+                  'cc_library(\n    name = "mechanisms",\n'
+                  '    visibility = ["//visibility:public"],\n'
+                  '    deps = ["//talOS/rtms"],\n)\n'},
+                 "//talOS/mechanisms:mechanisms lists the privileged "
+                 "//talOS/rtms in deps"),
+                ("public by the package default",
+                 {"talOS/vision/BUILD.bazel":
+                  'package(default_visibility = ["//visibility:public"])\n'
+                  'cc_library(name = "pipeline", deps = [":inner"])\n'
+                  'cc_library(\n    name = "inner",\n'
+                  '    visibility = ["//visibility:private"],\n'
+                  '    deps = ["//talOS/ipc"],\n)\n'},
+                 "//talOS/vision:pipeline -> //talOS/vision:inner -> "
+                 "//talOS/ipc:ipc"),
+                ("visible to one robot package",
+                 {"talOS/teleop/BUILD":
+                  'cc_library(\n    name = "deadband",\n'
+                  '    visibility = ["//bench/arm:__pkg__"],\n'
+                  '    deps = ["//talOS/teleop:teleop"],\n)\n'
+                  'cc_library(name = "teleop")\n'},
+                 "//talOS/teleop:deadband lists the privileged "
+                 "//talOS/teleop:teleop in deps")):
+            with self.subTest(name):
+                failures, out = run_public_library_deps(extra=builds)
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+
+    # REQ-SAFE-27: what robot code cannot depend on, or takes no header
+    # from, is no start: a library visible only inside the framework, a
+    # testonly one (only tests reach it), a privileged target itself (its
+    # visibility is the Bazel check's) and a binary. Each would fail if it
+    # were a start: its deps hold //talOS/rtms.
+    def test_what_robot_code_takes_no_headers_from_is_not_walked(self):
+        rtms = '    deps = ["//talOS/rtms"],\n)\n'
+        for name, build in (
+                ("private", 'cc_library(\n    name = "a",\n' + rtms),
+                ("framework only",
+                 'cc_library(\n    name = "a",\n    visibility = [\n'
+                 '        ":__pkg__",\n        "//controller_processor/rio:'
+                 '__pkg__",\n        "//studio:__subpackages__",\n'
+                 '        "//talOS:__subpackages__",\n'
+                 '        "//tools:__pkg__",\n    ],\n' + rtms),
+                ("testonly",
+                 'cc_library(\n    name = "a",\n    testonly = True,\n'
+                 '    visibility = ["//visibility:public"],\n' + rtms),
+                ("a privileged target",
+                 'cc_library(\n    name = "registry",\n'
+                 '    visibility = ["//bench:__pkg__"],\n' + rtms),
+                ("a binary",
+                 'cc_binary(\n    name = "a",\n'
+                 '    visibility = ["//visibility:public"],\n' + rtms)):
+            with self.subTest(name):
+                failures, out = run_public_library_deps(
+                    extra={"talOS/introspection/BUILD": build})
+                self.assertEqual(failures, 0, out)
+        failures, out = run_public_library_deps(
+            extra={"talOS/introspection/BUILD":
+                   'cc_library(\n    name = "a",\n'
+                   '    visibility = ["//tools:__subpackages__"],\n' + rtms})
+        self.assertEqual(failures, 1, out)
+        self.assertIn("//talOS/introspection:a lists the privileged", out)
+
+    # REQ-SAFE-27: the message macros are read as what they expand to:
+    # flatbuffer_cc_library hands on its deps, and talos_messages its deps
+    # plus the labels its definition adds, read from contract.bzl's body,
+    # under its own default visibility (public), not the package's.
+    def test_message_macros_are_read_as_their_expansion(self):
+        contract = (
+            'def talos_messages(name, srcs, deps = [],\n'
+            '                   visibility = ["//visibility:public"]):\n'
+            '    if not srcs:\n'
+            '        cc_library(name = name, deps = list(deps),\n'
+            '                   visibility = visibility)\n'
+            '        return\n'
+            '    fbs_name = name + "_fbs"\n'
+            '    flatbuffer_cc_library(name = fbs_name, srcs = srcs)\n'
+            '    cc_library(\n'
+            '        name = name,\n'
+            '        deps = [":" + fbs_name, '
+            'str(Label("//talOS/schema:descriptor"))] + list(deps),\n'
+            '        visibility = visibility,\n'
+            '    )\n')
+        messages = ('load("//talOS/build:contract.bzl", "talos_messages")\n'
+                    'package(default_visibility = ["//visibility:private"])\n'
+                    'talos_messages(name = "control", srcs = ["c.fbs"]{})\n')
+        schema = ('cc_library(name = "descriptor", '
+                  'visibility = ["//visibility:public"]{})\n')
+        flatbuffers = ('load("@flatbuffers//:build_defs.bzl", '
+                       '"flatbuffer_cc_library")\n'
+                       'flatbuffer_cc_library(name = "schema", srcs = '
+                       '["t.fbs"], visibility = ["//visibility:public"]{})\n')
+
+        def run(msgs="", desc="", flat="", bzl=contract):
+            return run_public_library_deps(extra={
+                "talOS/build/contract.bzl": bzl,
+                "talOS/build/BUILD": "",
+                "talOS/msgs/BUILD": messages.format(msgs),
+                "talOS/schema/BUILD": (REACHED_BUILDS["talOS/schema/BUILD"] +
+                                       schema.format(desc)),
+                "talOS/telemetry/BUILD": flatbuffers.format(flat)})
+
+        failures, out = run()
+        self.assertEqual(failures, 0, out)
+        for name, kwargs, said in (
+                ("talos_messages deps", {"msgs": ', deps = ["//talOS/rtms"]'},
+                 "//talOS/msgs:control lists the privileged //talOS/rtms"),
+                ("a label the macro adds",
+                 {"desc": ', deps = ["//talOS/ipc"]'},
+                 "//talOS/msgs:control -> //talOS/schema:descriptor -> "
+                 "//talOS/ipc:ipc"),
+                ("the macro adds a privileged label",
+                 {"bzl": contract.replace(
+                     '] + list(deps)', ', str(Label("//talOS/memory:'
+                     'shared_memory"))] + list(deps)')},
+                 "//talOS/msgs:control lists the privileged "
+                 "//talOS/memory:shared_memory"),
+                ("a target the macro makes",
+                 {"flat": ', deps = ["//talOS/msgs:control_fbs"]',
+                  "msgs": ', deps = ["//talOS/rtms"]'},
+                 "//talOS/rtms"),
+                ("flatbuffer_cc_library deps",
+                 {"flat": ', deps = [":inner"])\ncc_library(name = '
+                          '"inner", deps = ["//talOS/rtms"]'},
+                 "//talOS/telemetry:schema -> //talOS/telemetry:inner -> "
+                 "//talOS/rtms:rtms"),
+                ("a macro body it cannot read",
+                 {"bzl": contract.replace("list(deps)", "[d for d in deps]")},
+                 "is not the caller's deps, a target it makes or a label "
+                 "constant"),
+                ("no definition", {"bzl": "def other():\n    pass\n"},
+                 "0 definitions of talos_messages")):
+            with self.subTest(name):
+                failures, out = run(**kwargs)
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+
+    # REQ-SAFE-27: a talOS rule the check cannot classify fails closed even
+    # when private: a macro it does not know may make a public library, and
+    # a computed name or visibility hides whether robot code may depend on
+    # it. node and devices must be among the starts.
+    def test_a_rule_the_check_cannot_classify_fails_closed(self):
+        for name, build, said in (
+                ("unknown macro",
+                 'load("//talOS/build:x.bzl", "my_library")\n'
+                 'my_library(name = "a")\n', "`my_library` loaded from"),
+                ("a known kind loaded from elsewhere",
+                 'load("//talOS/build:x.bzl", "cc_binary")\n'
+                 'cc_binary(name = "a")\n', "`cc_binary` loaded from"),
+                ("computed visibility",
+                 'cc_library(name = "a", visibility = VIS)\n',
+                 "visibility is not a list of string constants"),
+                ("kwargs", 'cc_library(name = "a", **ARGS)\n',
+                 "visibility is not a list of string constants"),
+                ("computed package default",
+                 'package(default_visibility = VIS)\n'
+                 'cc_library(name = "a")\n',
+                 "visibility is not a list of string constants"),
+                ("computed name",
+                 '[cc_library(name = n) for n in ["a"]]\n',
+                 "whose name is not a string constant")):
+            with self.subTest(name):
+                failures, out = run_public_library_deps(
+                    extra={"talOS/process/BUILD": build})
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+                self.assertIn("fail closed", out)
+        failures, out = run_public_library_deps(
+            devices_build=DEVICES_BUILD.replace(
+                '    visibility = ["//visibility:public"],\n', ''))
+        self.assertEqual(failures, 1, out)
+        self.assertIn("//talOS/devices:devices is not among the libraries",
+                      out)
 
 
 if __name__ == "__main__":
