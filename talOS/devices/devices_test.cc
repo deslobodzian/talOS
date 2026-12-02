@@ -2754,7 +2754,7 @@ dio = 3
   EXPECT_TRUE(pilot.ds.teleop());
 }
 
-// REQ-SAFE-06: default-constructed device and DriverStation handles throw
+// Default-constructed device and DriverStation handles throw
 // std::logic_error instead of dereferencing a null
 // HardwareLink/DriverStationLink.
 TEST(Devices, DefaultConstructedHandlesThrowInsteadOfDereferencingNull) {
