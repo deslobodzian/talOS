@@ -545,9 +545,11 @@ TEST(Rebuilt2026Rules, GraceEndsThreeSecondsAfterAHubDeactivates) {
 
 // REQ-DEV-40: periods are half-open on the schedule clock: AUTO's last step
 // is the one before 20 s; a step exactly 10 s after TELEOP starts is SHIFT 1
-// and one exactly 140 s after is Ended; the time left counts down to the
-// last step. TELEOP starting 1 s after AUTO ends AUTO's assessment: a FUEL
-// 2 s after AUTO's end is a TELEOP point. An Ended match never restarts.
+// and one exactly 140 s after is Ended; every stage of TELEOP (TRANSITION
+// 10 s, SHIFTS 1 to 4 of 25 s, END GAME 30 s) has its last step 5 ms before
+// the next one's first; the time left counts down to the last step. TELEOP
+// starting 1 s after AUTO ends AUTO's assessment: a FUEL 2 s after AUTO's end
+// is a TELEOP point. An Ended match never restarts.
 TEST(Rebuilt2026Rules, PeriodBoundariesAndNoRestart) {
   Game game{.plant = Make("boundaries")};
   game.placer.Add(
@@ -576,6 +578,22 @@ TEST(Rebuilt2026Rules, PeriodBoundariesAndNoRestart) {
        130'005'000},
       {"SHIFT 1's first", Input(Mode::kTeleop, 31.0), P::Teleop, 1,
        130 * kSecondUs},
+      {"SHIFT 1's last step", Input(Mode::kTeleop, 55.995), P::Teleop, 1,
+       105'005'000},
+      {"SHIFT 2's first", Input(Mode::kTeleop, 56.0), P::Teleop, 2,
+       105 * kSecondUs},
+      {"SHIFT 2's last step", Input(Mode::kTeleop, 80.995), P::Teleop, 2,
+       80'005'000},
+      {"SHIFT 3's first", Input(Mode::kTeleop, 81.0), P::Teleop, 3,
+       80 * kSecondUs},
+      {"SHIFT 3's last step", Input(Mode::kTeleop, 105.995), P::Teleop, 3,
+       55'005'000},
+      {"SHIFT 4's first", Input(Mode::kTeleop, 106.0), P::Teleop, 4,
+       55 * kSecondUs},
+      {"SHIFT 4's last step", Input(Mode::kTeleop, 130.995), P::Teleop, 4,
+       30'005'000},
+      {"END GAME's first", Input(Mode::kTeleop, 131.0), P::Teleop, 5,
+       30 * kSecondUs},
       {"TELEOP's last step", Input(Mode::kTeleop, 160.995), P::Teleop, 5, 5000},
       {"Ended", Input(Mode::kTeleop, 161.0), P::Ended, 0, 0},
       {"AUTO again", Input(Mode::kAutonomous, 170.0), P::Ended, 0, 0},
