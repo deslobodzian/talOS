@@ -156,15 +156,21 @@ compiler) and all of talOS stay instrumented (`talos.bazelrc`).
 Tests loading native libraries into an uninstrumented Python process via ctypes
 carry `no_asan` and `no_tsan`, with the reason beside each BUILD tag.
 `no_macos_sanitizer`, with its reason beside each BUILD tag, marks a test the
-hosted macOS sanitizer runner cannot hold: tests that spawn many processes
-(`talOS/launcher` session tests, `//talOS/launcher:spawn_guardian_test`,
-`//studio/bridge:registration_test`), since under macOS ASan/TSan one `fork()`
-costs about 30/375 ms; `//studio/bridge:integration_test`, whose `vmmap` of
-the instrumented bridge outruns its bound; and every test gated on
-`//talOS/process:host_qualification`, which only tests may depend on, by
-rule ([TESTING.md §6.7](TESTING.md#6-time-and-determinism)). The nightly macOS sanitizer legs filter that tag (locally, add
-`--test_tag_filters=-no_asan,-no_macos_sanitizer` or the `tsan` equivalent);
-the Linux legs run them. No
+hosted macOS sanitizer runner cannot hold under either sanitizer: the
+`talOS/launcher` session tests, which spawn many processes, and every test
+gated on `//talOS/process:host_qualification`, which only tests may depend
+on, by rule ([TESTING.md §6.7](TESTING.md#6-time-and-determinism)).
+`no_macos_tsan` marks one GitHub's hosted macOS runner cannot hold under TSan
+only, where one `fork()` costs about 375 ms:
+`//talOS/launcher:spawn_guardian_test` (60 spawns took 49-55 s of its 60 s),
+`//studio/bridge:registration_test` (about 25 bridge spawns at 1.2-1.5 s) and
+`//studio/bridge:integration_test` (`vmmap` of the instrumented bridge
+outruns its 15 s bound). macOS ASan runs these three (15-20 s each), and a
+bare-metal Mac mini held the launcher's spawns under TSan (39 s). The nightly
+macOS legs filter `no_macos_sanitizer`, and the TSan leg also
+`no_macos_tsan` (locally, add `--test_tag_filters=-no_asan,-no_macos_sanitizer`
+or `-no_tsan,-no_macos_sanitizer,-no_macos_tsan`); the Linux legs run them
+all. No
 project-code sanitizer findings are suppressed. Linux `metal` tests exercise CPU
 fallback, not Apple Metal execution; GPU-only tests are skipped or compiled out.
 

@@ -32,9 +32,11 @@ jobs:
           # session cannot hold real time (the mujoco_rig shot session
           # dropped 19.2 s of 31 s of plant time; Driver Station gaps
           # reached 283 ms, above command_timeout_us, so OperatorArming
-          # disarmed and no shot was fired). Linux TSan runs e2e.
+          # disarmed and no shot was fired). Linux TSan runs e2e. It also
+          # leaves out no_macos_tsan: tests this runner cannot hold under
+          # TSan only (macOS ASan runs them).
           - sanitizer: tsan
-            extra_tag_filters: ',-e2e'
+            extra_tag_filters: ',-e2e,-no_macos_tsan'
     steps:
     - name: Checkout Repository
       uses: actions/checkout@v7

@@ -441,7 +441,9 @@ the host can run it. It is never noise.
    host, the host is unqualified for that test (§6.7).
 5. **A sanitizer changes time, not truth.** A test that fails only under a
    sanitizer by timeout either has a wall-clock wait (wrong tier) or needs
-   `no_asan`/`no_tsan`/`no_macos_sanitizer` with the reason on the same line.
+   `no_asan`/`no_tsan`/`no_macos_sanitizer`/`no_macos_tsan` with the reason
+   on the same line, the narrowest that holds (`no_macos_tsan` when only
+   GitHub's hosted macOS runner under TSan fails it).
    A host-gated test carries `no_macos_sanitizer` by rule (§6.7).
 
 ## 9. Lanes and CI
@@ -463,7 +465,8 @@ says otherwise; the soak is `manual`. Choose the tag from what the test does:
 waits on real time with real processes (integration), runs a whole robot graph
 through the launcher (e2e), CPU-bound calibration or render-and-detect
 (heavy), measures timing (perf). Other tags only exclude a target from a
-configuration (`manual`, `no_asan`, `no_tsan`, `no_macos_sanitizer`),
+configuration (`manual`, `no_asan`, `no_tsan`, `no_macos_sanitizer`,
+`no_macos_tsan`),
 serialize it (`exclusive`) or run it unsandboxed (`local`).
 
 Each lane has a config in [`talos.bazelrc`](../talos.bazelrc), which talOS's
@@ -509,11 +512,13 @@ CI policy:
   `--config=tsan` (including the pure-C++ full-graph simulation test
   `//bench/main_processor/simulation:cpp_full_graph_sim_test`); hosted macOS runs
   only the build and `--config=no_e2e` on each push; macOS sanitizers and the
-  multi-seed Linux and macOS soaks (seeds `0`, `1`, `2`) run nightly. The
-  nightly macOS TSan leg also leaves out the e2e lane: under TSan on the
-  hosted runner a full-graph session cannot hold real time (Driver Station
-  gaps reached 283 ms, above `command_timeout_us`), the reason the per-push
-  macOS job runs `--config=no_e2e`; Linux TSan runs it.
+  multi-seed Linux and macOS soaks (seeds `0`, `1`, `2`) run nightly. Both
+  nightly macOS sanitizer legs leave out `no_macos_sanitizer`. The TSan leg
+  also leaves out `no_macos_tsan` (tests GitHub's hosted macOS runner cannot
+  hold under TSan only, which the ASan leg runs) and the e2e lane: under
+  TSan on the hosted runner a full-graph session cannot hold real time
+  (Driver Station gaps reached 283 ms, above `command_timeout_us`), the
+  reason the per-push macOS job runs `--config=no_e2e`; Linux TSan runs it.
 - The Linux suite sets `TALOS_REQUIRE_NETNS=1` and
   `TALOS_REQUIRE_BROWSER=1`, so a test that would skip for want of a
   network namespace or a browser fails there instead.

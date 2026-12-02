@@ -1383,10 +1383,12 @@ cc_test(
     srcs = ["spawn_guardian_test.cc"],
     tags = [
         "integration",
-        # Under macOS TSan a fork costs about 375 ms: the 60 spawns took
-        # 49-55 s of the 60 s small limit on the hosted runner. The Linux
-        # sanitizer legs still run this test.
-        "no_macos_sanitizer",  # 60 spawns at ~375 ms per fork under macOS TSan
+        # On GitHub's hosted macOS runner under TSan a fork costs about
+        # 375 ms: the 60 spawns took 49-55 s of the 60 s small limit (a
+        # bare-metal Mac mini under TSan ran them, with the adversarial
+        # cases, in 39 s). macOS ASan runs it (16.4 s with those cases), as
+        # do the Linux sanitizer legs.
+        "no_macos_tsan",  # hosted macOS runner under TSan: ~375 ms per fork
     ],
     deps = [
         ":spawn",
