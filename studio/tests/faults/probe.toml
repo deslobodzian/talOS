@@ -1,0 +1,4 @@
+[subsystem]
+name = "probe"
+node = "//talOS/launcher:launcher"
+period_us = 10000

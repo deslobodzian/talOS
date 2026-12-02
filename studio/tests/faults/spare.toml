@@ -1,0 +1,5 @@
+[subsystem]
+name = "spare"
+node = "//talOS/launcher:launcher"
+critical = false
+period_us = 10000

@@ -2340,18 +2340,19 @@ to the envelope here fails the first; regenerate the golden with
 
 and fix the parser in the same commit, or the second fails.
 
-`studio/tests/launcher_graph.json` and `launcher_graph_faults.json` are a
-whole robot's graph, real output from
+`studio/tests/launcher_graph.json` and `launcher_graph_faults.json` are this
+launcher's `--describe-only` output, with `--session-id 1` and paths relative
+to the workspace, for the bench robot
+(`bench/main_processor/configuration/robot.toml`) and for
+`studio/tests/faults/robot.toml` (the bench robot with two nodes that do not
+answer `--describe`, one critical). `//studio:launcher_graph_test` runs the
+launcher on both configs and fails when a fixture differs from its output;
+regenerate both with
 
-    bazel run @talos//talOS/launcher:launcher -- --describe-only \
-      --config $PWD/main_processor/configuration/robot.toml
+    TALOS_UPDATE_GOLDEN=1 bazel run //studio:launcher_graph_test
 
-in the 2026 robot's repository, with `session_id` and `config_path` pinned,
-and `//studio:declared_test` parses both; nothing regenerates them, so they
-can lag the writer. A talOS type's schema hash and size
-can be refreshed from this repository's own `--describe-only` graph (the
-bench's); the robot-defined types come only from a run there (the header
-comment of `studio/tests/declared.test.ts`). The faults fixture is the same
-robot with `drivetrain` publishing the
-misspelled `/hw/req/drive` instead of `/hw/request/drivetrain`, which is where
-the diagnostic wording is pinned.
+A graph that changes with the bench robot (a node, topic or message of its)
+fails it too. `//studio:declared_test` parses the golden and both fixtures,
+and requires every key they carry to be read by the parser or named in the
+test's list of ignored keys, and every key the parser reads to be carried by
+one of them or named in the test's list of keys the launcher does not write.

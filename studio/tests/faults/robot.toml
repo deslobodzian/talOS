@@ -1,0 +1,17 @@
+# The graph studio/tests/launcher_graph_faults.json is the launcher's
+# --describe-only output for (//studio:launcher_graph_test): the bench
+# robot with two nodes that do not answer --describe, so Studio's reader is
+# tested on findings the launcher really writes. Both name the launcher's own
+# binary, which refuses the --describe flag: "probe", critical (the
+# default), is an error; "spare", not critical, a warning. Config load
+# refuses a nested include, so this file includes the bench's robot.toml
+# directly. Devices, CAN ids and buses are the bench's, unchanged.
+include = "../../../bench/main_processor/configuration/robot.toml"
+
+[[subsystems]]
+name = "probe"
+path = "probe.toml"
+
+[[subsystems]]
+name = "spare"
+path = "spare.toml"
