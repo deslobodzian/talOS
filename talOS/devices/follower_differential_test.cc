@@ -7,7 +7,32 @@
 // hardware::SimBackend, given the same command observing the same State,
 // apply the same motor requests and publish the same motor validity, the
 // same applied voltage for every motor, and the same motion for every motor
-// that drives.
+// that drives. Its motors read their rotors; remote-CANcoder followers are
+// simhardware_differential_test.cc's.
+//
+// Limit: both sides call the helpers below, so a bug inside one is the same
+// on both sides and invisible here (a follower keeping its own request
+// inside ResolveFollowers passes this test). Each is judged on its own
+// against hand-written values by the test named:
+// - hardware::ResolveFollowers:
+//   SimHardwareFollowers.AFollowerAppliesItsMastersModeNotItsOwn
+//   (testing_test.cc);
+// - hardware::FollowMasterSample: that test and
+//   FollowerFeedback.SimBackendReportsWhatTheRobotReports (its rotor rows,
+//   talOS/hardware/follower_feedback_test.cc);
+// - hardware::IdealAppliedVoltage:
+//   SimHardwareVoltage.AVoltageDemandReadsBackAsAppliedVoltage;
+// - hardware::MaskFollowersAndDriveCutoffs and MotorMayDrive:
+//   GateTest.MotorMayDriveChecksMasterRemoteCANcoderForRotorFollower
+//   (gate_test.cc) and
+//   Gateway.NeutralizedMasterAlsoNeutralizesFollowerRegardlessOfOrder
+//   (gateway_test.cc);
+// - hardware::MarkInvalid: Gateway.InvalidSamplesCarryZeroMeasurements;
+// - hardware::AnyFeedbackValid: Gateway.EveryDeviceAtTheTimeoutIsTotalLoss
+//   and Gateway.EverySampleMaskedIsTotalLoss;
+// - hardware::FeedbackFresh: GateTest.FeedbackFreshBoundary;
+// - hardware::ReplaceNonFinite:
+//   Messages.EncodeStateSanitizesEveryNonFiniteFieldAndPreservesFiniteBytes.
 //
 // Intended differences, not compared:
 // - supply current: SimBackend derives a placeholder from the applied
