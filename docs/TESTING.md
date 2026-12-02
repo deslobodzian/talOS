@@ -453,7 +453,10 @@ of `examples/robot_repo`), and in the repository
 `bazel run //tools:new_robot -- <name> --standalone DIR` makes of that
 fixture, which also fails when the fixture has a tracked file
 `new_robot`'s template does not place, and whose packages load with talOS
-held at `talos/` as its README's submodule would be **[enforced: CI's robot-repo job and
+held at `talos/` as its README's submodule would be; the same script runs
+`bazel run //tools:new_robot -- <name> --mechanism <mech> --lang cpp` in a
+copy of the talOS checkout and `bazel test //<name>/...` on what it wrote,
+its configuration `BUILD` included **[enforced: CI's robot-repo job and
 `tools/prepush.sh`]**.
 
 ## 8. Flakes

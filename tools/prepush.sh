@@ -48,7 +48,8 @@
 # dependent-robot_repo and dependent-wrist_repo (`bazel test //...
 # @talos//talOS/configuration:config_fuzz_test` inside examples/robot_repo
 # and examples/wrist_repo, the repositories that depend on talOS) and
-# scaffold-robot_repo (tools/check_robot_repo_scaffold.sh: a C++ and a
+# scaffold-robot_repo (tools/check_robot_repo_scaffold.sh: a robot
+# new_robot writes inside a copy of this checkout, `bazel test`ed; a C++ and a
 # Python subsystem scaffolded into a copy of examples/robot_repo, with and
 # without target coverage required, and into new_robot --standalone's copy
 # of it, then `bazel test //...` in each), robot-repository (when TALOS_ROBOT_REPOSITORY

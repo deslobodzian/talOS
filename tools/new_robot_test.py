@@ -6,7 +6,9 @@ With --standalone (RobotRepositoryTest), on a stand-in fixture: the
 repository is the fixture as TEMPLATE places it, a directory in talOS or
 already used is refused, and a fixture the template does not match refuses
 the copy. tools/check_robot_repo_scaffold.sh builds and tests what it makes
-of the real fixture, which a Bazel test cannot read (.bazelignore)."""
+of the real fixture, which a Bazel test cannot read (.bazelignore), and runs
+`bazel test` on a robot it writes inside a copy of talOS, whose
+configuration BUILD a test here cannot load."""
 
 import datetime
 import io

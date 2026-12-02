@@ -10,7 +10,14 @@
 #
 #   tools/check_robot_repo_scaffold.sh [BAZEL_FLAG...]
 #
-# Three variants run in one copy, reset between them:
+# First, in_tree: what `bazel run //tools:new_robot -- <name> --mechanism
+# <mech> --lang cpp` writes inside talOS, whose configuration BUILD no other
+# check loads (REQ-DEV-23). In a copy of this checkout's tracked files as
+# they are on disk, it runs new_robot for a robot with a C++ mechanism, then
+# `bazel test //<robot>/...`, as the robot's README says: its manifest
+# sync and graph tests, the mechanism's node test and its bundle, built.
+#
+# Then three variants run in one copy of the fixture, reset between them:
 #   plain      the fixture as it is (target coverage not required);
 #   coverage   [robot] require_target_coverage = true set before scaffolding,
 #              as a commissioned robot resolves it. The fixture's own
@@ -38,9 +45,10 @@
 # `bazel test` (tools/prepush.sh passes its --disk_cache and
 # --nocache_test_results; CI's disk cache comes from its bazelrc).
 #
-# The copy is ${TMPDIR:-/tmp}/talos-scaffold-check-<uid>, a fixed path so
-# that every run reuses one Bazel output base; one run holds it at a time.
-# On every exit its Bazel server is shut down and the copy removed. Each
+# The copies are ${TMPDIR:-/tmp}/talos-scaffold-check-<uid> and, for
+# in_tree, talos-scaffold-in-tree-<uid> beside it, fixed paths so that every
+# run reuses their Bazel output bases; one run holds them at a time. On
+# every exit their Bazel servers are shut down and the copies removed. Each
 # phase prints its time.
 #
 # Exit: 0 every variant passed, 1 a phase failed, 2 usage or setup error.
@@ -58,6 +66,7 @@ fixture="$talos/examples/robot_repo"
 tmp="$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)" ||
   die "TMPDIR is not a directory: ${TMPDIR:-/tmp}"
 copy="$tmp/talos-scaffold-check-$(id -u)"
+in_tree="$tmp/talos-scaffold-in-tree-$(id -u)"
 fresh="$tmp/talos-scaffold-new-$(id -u)"
 lock="$copy.lock"
 start=$SECONDS
@@ -71,10 +80,17 @@ mount_flag="$(sandbox_mount_talos "$talos")"
 
 bazel_started=0
 cleanup() {
-  if [ "$bazel_started" = 1 ] && [ -d "$copy" ]; then
-    (cd "$copy" && bazel shutdown >/dev/null 2>&1)
+  if [ "$bazel_started" = 1 ]; then
+    local dir
+    for dir in "$in_tree" "$copy"; do
+      [ -d "$dir" ] && (cd "$dir" && bazel shutdown >/dev/null 2>&1)
+    done
   fi
   remove_copy
+  if [ -e "$in_tree" ]; then
+    chmod -R u+w "$in_tree" 2>/dev/null
+    rm -rf "$in_tree"
+  fi
   rm -f "$copy".*.out
   rm -rf "$fresh"
   rm -rf "$lock"
@@ -83,14 +99,15 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# phase NAME COMMAND...: runs COMMAND in the copy, its output shown, and
-# prints its time; exits 1 when it fails.
+# phase NAME COMMAND...: runs COMMAND in $here (the copy it works on), its
+# output shown, and prints its time; exits 1 when it fails.
+here="$copy"
 phase() {
   local name="$1"
   shift
   local t0=$SECONDS
   echo "scaffold-check: $name"
-  if (cd "$copy" && "$@"); then
+  if (cd "$here" && "$@"); then
     echo "scaffold-check: $name ok ($((SECONDS - t0)) s)"
     return 0
   fi
@@ -191,6 +208,36 @@ append_sim() {
     { echo "no simulation block in $1's Next:, or no robot_sim.toml" >&2; return 1; }
   printf '%s\n' "$block" >> robot_sim.toml
 }
+
+# This checkout's tracked files, as they are on disk (a deleted one left
+# out), at $in_tree: a workspace new_robot can write into.
+copy_talos() {
+  if [ -e "$in_tree" ]; then
+    chmod -R u+w "$in_tree" 2>/dev/null
+    rm -rf "$in_tree" || return 1
+  fi
+  mkdir -p "$in_tree" &&
+    (cd "$talos" && git ls-files -z | while IFS= read -r -d '' file; do
+      if [ -e "$file" ] || [ -L "$file" ]; then printf '%s\0' "$file"; fi
+    done | tar -cf - --null -T -) | (cd "$in_tree" && tar -xf -) ||
+    return 1
+  # tools/prepush.sh checks a read-only worktree; the copy must be writable.
+  chmod -R u+w "$in_tree"
+}
+
+in_tree_robot=scaffold_bot
+here="$tmp"
+phase "in_tree: copy this checkout" copy_talos
+here="$in_tree"
+bazel_started=1
+phase "in_tree: new_robot $in_tree_robot --mechanism intake --lang cpp" \
+  bazel run ${bazel_flags[@]+"${bazel_flags[@]}"} //tools:new_robot -- \
+  "$in_tree_robot" --mechanism intake --lang cpp
+phase "in_tree: bazel test //$in_tree_robot/..." \
+  bazel test --test_output=errors ${bazel_flags[@]+"${bazel_flags[@]}"} \
+  "//$in_tree_robot/..."
+(cd "$in_tree" && bazel shutdown >/dev/null 2>&1)
+here="$copy"
 
 for variant in plain coverage new_robot; do
   reset_copy
