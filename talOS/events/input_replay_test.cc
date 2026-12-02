@@ -3955,7 +3955,8 @@ struct LiveDispatch {
 };
 
 // Writes `run` as Probe's live log in `dir`, as RealtimeEventLoop's
-// LogWriter does, then its EXIT 1 us after the last dispatch.
+// LogWriter does, then its EXIT 1 us after the last dispatch. A firing's
+// `sequence` is its cycles (0 is 1).
 void WriteProbeLog(const std::string& dir,
                    const std::vector<LiveDispatch>& run) {
   log::LogWriter writer{dir + "/probe.tlog", "probe",
@@ -3972,7 +3973,8 @@ void WriteProbeLog(const std::string& dir,
                 .event_time = live.event_time,
                 .now = live.now,
                 .publish_time = firing ? MonotonicTime{} : live.published,
-                .sequence = firing ? 1 : live.sequence},
+                .sequence = firing ? std::max<std::uint64_t>(live.sequence, 1)
+                                   : live.sequence},
         firing ? std::span<const std::byte>{}
                : std::as_bytes(std::span{&message, 1}));
   }
@@ -4678,6 +4680,106 @@ TEST(InputReplay, AFiringAfterADrainThatFeedsNothingIsStillJudged) {
   EXPECT_EQ(report.unmade_firings, 1U);
   ASSERT_TRUE(report.first_unmade_firing.has_value());
   EXPECT_EQ(report.first_unmade_firing->deadline, at(2500us));
+  std::filesystem::remove_all(dir);
+}
+
+// A firing the live loop made a period or more late coalesced the
+// deadlines it missed (cycles 2: 3 ms after the 2 ms firing). The replayed
+// loop makes every deadline: the program sees a tick at 3 ms it did not see
+// live, before the 4 ms timer pass's drain, and otherwise the recorded
+// order. Every recorded firing is made where it was recorded.
+// REQ-OPS-14
+TEST(InputReplay, ACoalescedFiringReplaysAtEveryDeadlineItCoalesced) {
+  const std::string dir = TempDir("coalesced");
+  const auto at = [](Duration offset) { return kOrigin + offset; };
+  WriteProbeLog(dir, {{0, at(1ms), at(1005us)},
+                      {0, at(2ms), at(3200us), MonotonicTime{}, 2},
+                      {3, at(4ms), at(4001us), at(3500us), 0, 5},
+                      {0, at(4ms), at(4002us)}});
+  const std::vector<ProbeSeen> live = ProbeLive(dir);
+  ASSERT_EQ(live.size(), 4U);
+  std::vector<ProbeSeen> expected = live;
+  expected.insert(expected.begin() + 2, ProbeSeen{0, at(3ms).nanos(), {}});
+
+  const RecordedSession session{dir, "probe"};
+  SimulationEnvironment environment;
+  SimulatedEventLoop<> loop{environment, SimulatedEventLoop<>::Options{
+                                             .delivery = Delivery::ON_PUBLISH,
+                                             .start = session.loop_start(),
+                                             .run_start = session.run_start()}};
+  Probe<SimulatedEventLoop<>> probe{loop};
+  loop.set_prompt(probe.prompt());
+  EXPECT_EQ(ReplayInputs(loop, environment, session).unmade_firings, 0U);
+  EXPECT_EQ(probe.seen, expected);
+  std::filesystem::remove_all(dir);
+}
+
+// A program that sends a topic and watches it: a 1 ms tick (source 0) that
+// sends 100 plus its count on /probe/echo (source 1), a quiet callback on
+// that topic (2) and one on /probe/quiet (3). It records each dispatch's
+// source, what it delivered (a message's sensor_id, a firing's count) and
+// its event_time.
+template <typename L>
+class Echo {
+ public:
+  explicit Echo(L& loop)
+      : tick_{make_timer<&Echo::on_tick>(loop, "tick", this)},
+        echo_{make_sender<EventsTest::SensorMessage>(loop, kProbeEcho)} {
+    watch<EventsTest::SensorMessage, &Echo::on_message>(loop, kProbeEcho, this);
+    watch<EventsTest::SensorMessage, &Echo::on_message>(loop, kProbeQuiet,
+                                                        this);
+    tick_.setup_periodic(loop.monotonic_now() + kProbePeriod, kProbePeriod);
+  }
+
+  std::vector<std::tuple<std::uint16_t, int, std::int64_t>> seen;
+
+ private:
+  static constexpr std::string_view kProbeEcho = "/probe/echo";
+
+  void on_tick(const Context& context) {
+    ++ticks_;
+    seen.emplace_back(context.source_id, ticks_, context.event_time.nanos());
+    echo_.send(EventsTest::SensorMessage{100 + ticks_, 0.0F, 0.0F});
+  }
+  void on_message(const Context& context,
+                  const EventsTest::SensorMessage& message) {
+    seen.emplace_back(context.source_id, message.sensor_id(),
+                      context.event_time.nanos());
+  }
+
+  Timer<L> tick_;
+  Sender<L, EventsTest::SensorMessage> echo_;
+  int ticks_{0};
+};
+
+// A topic the program both sends and watches is its own output, not fed
+// from the log: its watcher sees what the replayed program sends (here 101,
+// where the log recorded 555, as an earlier version of it sent), in the
+// first drain after the send, in registration order with the recorded
+// inputs of that drain; recorded inputs arrive as recorded.
+// REQ-OPS-14
+TEST(InputReplay, ATopicTheProgramSendsAndWatchesCarriesWhatItSendsNow) {
+  const std::string dir = TempDir("echo");
+  const auto at = [](Duration offset) { return kOrigin + offset; };
+  WriteLiveLog<Echo>(dir, {{0, at(1ms), at(1005us)},
+                           {2, at(2ms), at(2001us), at(1005us), 0, 555},
+                           {3, at(2ms), at(2002us), at(1500us), 0, 7},
+                           {0, at(2ms), at(2003us)}});
+  const RecordedSession session{dir, "probe"};
+  SimulationEnvironment environment;
+  SimulatedEventLoop<> loop{environment, SimulatedEventLoop<>::Options{
+                                             .delivery = Delivery::ON_PUBLISH,
+                                             .start = session.loop_start(),
+                                             .run_start = session.run_start()}};
+  Echo<SimulatedEventLoop<>> program{loop};
+  const InputReplayReport report = ReplayInputs(loop, environment, session);
+  EXPECT_EQ(report.fed.size(), 1U);  // /probe/quiet alone
+  const std::vector<std::tuple<std::uint16_t, int, std::int64_t>> expected = {
+      {0, 1, at(1ms).nanos()},
+      {2, 101, at(2ms).nanos()},
+      {3, 7, at(2ms).nanos()},
+      {0, 2, at(2ms).nanos()}};
+  EXPECT_EQ(program.seen, expected);
   std::filesystem::remove_all(dir);
 }
 
