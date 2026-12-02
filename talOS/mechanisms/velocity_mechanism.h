@@ -28,7 +28,9 @@
 // a request whose tick ended without update() is dropped. Call set_goal() only
 // with a live talos::Target. spin_down_rps2 limits how fast a *live* goal
 // winds down; losing the goal is neutral at once, and the first goal after a
-// tick that drove nothing winds down from the measured velocity if that
+// tick that drove nothing, or more than two node periods after the last
+// driving tick (a stalled node, which the bridge's owner timeout may have
+// sent neutral), winds down from the measured velocity if that
 // sample is finite and at most ReadinessAgeBound old at the tick (its
 // Motor::velocity_age plus HardwareLink::age); otherwise that tick drives
 // nothing (neutral) and the next tries again.
@@ -103,6 +105,11 @@ class VelocityMechanism {
   Motor motor_;
   const HardwareLink* link_;
   Duration velocity_age_bound_;  // ReadinessAgeBound of [robot] status_hz
+  // The longest gap since the last driving tick a spin-down ramp continues
+  // across: two of the node's periods, at most the bridge's owner timeout
+  // (command_timeout_us / 2 for every actuator owner the config accepts,
+  // whose period_us is at most a quarter of it).
+  Duration ramp_gap_;
 
   double max_rps_{0};
   double entry_rps_{0};

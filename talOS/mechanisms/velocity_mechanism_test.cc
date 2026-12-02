@@ -492,6 +492,85 @@ TEST_F(VelocityMechanismTest, SpinDownStartsOnlyFromASampleRecentAtTheTick) {
   }
 }
 
+// A stalled node (a paused process, a slow tick, a garbage-collection pause)
+// stops sending requests, and once its last one is older than the bridge's
+// owner timeout, max(2 x 5 ms, 100 ms / 2) = 50 ms here, the bridge sends the
+// wheel neutral and it slows: the last command no longer says where the
+// wheel is. A ramp continued from it on resume would spin a braking wheel
+// back up (here +69.5 commanded on a wheel at 40, for goal 0). So more than
+// two node periods since the last driving tick (10 ms; at most the owner
+// timeout in any valid config) count as a tick that drove nothing: the ramp
+// restarts from a recent measured velocity, else the tick sends neutral.
+// The wheel is commanded +80 and then 79.5 on goal 0 (one 5 ms step at
+// 100 rps/s) while it measures 60; the node then stalls for `stall`, and the
+// first tick after it reads the wheel at `wheel_rps`. A gap of exactly two
+// periods continues the ramp from 79.5 (10 ms: 78.5); one tick more
+// restarts it at the wheel. REQ-SAFE-37
+TEST_F(VelocityMechanismTest, SpinDownAfterANodeStallStartsAtTheWheel) {
+  hw.ideal_motors(false);
+  struct Row {
+    std::chrono::milliseconds stall;
+    double wheel_rps;
+    std::uint32_t velocity_age_us;
+    bool bridge_neutralizes;
+    bool drives;
+    double commanded_rps;
+  };
+  for (const Row& row : {
+           Row{0ms, 60.0, 0, false, true, 79.0},
+           Row{5ms, 60.0, 0, false, true, 79.0},
+           Row{10ms, 60.0, 0, false, true, 78.5},
+           Row{15ms, 60.0, 0, false, true, 60.0},
+           Row{100ms, 40.0, 0, true, true, 40.0},
+           Row{100ms, 40.0, 25'000, true, false, 0.0},
+       }) {
+    SCOPED_TRACE(::testing::Message()
+                 << "stall " << row.stall.count() << " ms, sample age "
+                 << row.velocity_age_us);
+    sim.step(110ms);  // the lane goes stale: neutral, no previous command
+    hw.set_motor("shooter", "flywheel", 0.0, 80.0);
+    sim.step(5ms);
+    Drive(80.0, 5ms);
+    ASSERT_DOUBLE_EQ(Applied().demand, 80.0);
+    hw.set_motor("shooter", "flywheel", 0.0, 60.0);
+    Drive(0.0, 5ms);
+    ASSERT_DOUBLE_EQ(Applied().demand, 79.5) << "a live drop ramps";
+
+    bool saw_neutral = false;
+    if (row.stall > 0ms) {
+      sim.pause("shooter", row.stall);
+      // The wheel as the first tick after the stall reads it.
+      hw.set_motor("shooter", "flywheel", 0.0, row.wheel_rps, 0,
+                   row.velocity_age_us);
+      for (auto t = 0ms; t < row.stall; t += 5ms) {
+        PublishTarget(sim, "shooter", "teleop",
+                      control::VelocityTarget{0.0, 0.0});
+        sim.step(5ms);
+        if (t + 5ms < row.stall && Applied().mode == Mode::kNeutral) {
+          saw_neutral = true;
+        }
+      }
+    } else {
+      Drive(0.0, 5ms);
+    }
+    EXPECT_EQ(saw_neutral, row.bridge_neutralizes);
+    ASSERT_TRUE(flywheel().connected());
+    if (row.drives) {
+      EXPECT_EQ(Applied().mode, Mode::kVelocity);
+      EXPECT_NEAR(Applied().demand, row.commanded_rps, 1e-9);
+      EXPECT_NEAR(flywheel().commanded_rps(), row.commanded_rps, 1e-9);
+      EXPECT_DOUBLE_EQ(flywheel().goal_rps(), 0.0);
+      Drive(0.0, 5ms);  // and ramps on from there
+      EXPECT_NEAR(Applied().demand, row.commanded_rps - 0.5, 1e-9);
+    } else {
+      EXPECT_EQ(Applied().mode, Mode::kNeutral)
+          << "demand " << Applied().demand;
+      EXPECT_FALSE(flywheel().driving());
+      EXPECT_DOUBLE_EQ(flywheel().commanded_rps(), 0.0);
+    }
+  }
+}
+
 // Without spin_down_rps2 there is no ramp and no start to measure: the first
 // goal after a tick that drove nothing is commanded at once, whatever the
 // sample's age, so a CAN or link gap below command_timeout_us costs no tick.

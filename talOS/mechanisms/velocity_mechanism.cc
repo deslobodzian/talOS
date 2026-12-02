@@ -58,6 +58,7 @@ VelocityMechanism::VelocityMechanism(Node& node, std::string_view name)
       motor_{node, name},
       link_{&node.extension<HardwareLink>()},
       velocity_age_bound_{ReadinessAgeBound(link_->config().hardware)},
+      ramp_gap_{2 * node.period()},
       max_rps_{MotorConfigOf(node, name).max_velocity_rps} {
   const Params params{node, name};
   entry_rps_ = params.positive("at_speed_entry_rps", 2.0);
@@ -101,7 +102,12 @@ void VelocityMechanism::update() {
   // Spin-down: a live goal smaller than (or opposite to) the last command is
   // approached at no more than spin_down_rps2. A tick that drove nothing
   // left the wheel spinning, so the first goal after it starts from the
-  // measured velocity, and only from a sample recent at this tick
+  // measured velocity. More than ramp_gap_ (two periods) since the last
+  // driving tick counts as such a tick: the node stalled, and once its last
+  // request was older than the bridge's owner timeout, which is at least
+  // two periods in any valid config, the bridge sent the wheel neutral and
+  // it slowed, so a ramp from the last command would spin it back up. The
+  // start is taken only from a sample recent at this tick
   // (ramp_start_recent): a CAN gap freezes the frame, and a link gap the
   // State, both valid until command_timeout_us, while a braking wheel slows
   // on, and a ramp from the old speed would spin the wheel back up toward
@@ -112,7 +118,7 @@ void VelocityMechanism::update() {
   std::optional<double> commanded;
   if (spin) {
     const double goal_rps = std::clamp(request_rps_, -max_rps_, max_rps_);
-    if (last_drive_) {
+    if (last_drive_ && now - *last_drive_ <= ramp_gap_) {
       commanded = detail::StepSpinDown(
           goal_rps, last_commanded_rps_, max_rps_, spin_down_rps2_,
           std::chrono::duration<double>(now - *last_drive_).count());

@@ -9,8 +9,9 @@ against Python mirrors tick-for-tick and byte-for-byte across:
 - SimHardware.reset_device / SimHardware.reboot,
 - all 3 talOS/mechanisms classes (PositionMechanism including hold(),
   limit-switch homing and every phase and fault; VelocityMechanism with
-  spin-down; RollerWithSensor), every field of their C ABI state struct
-  that Python reads taking distinct values, and each enum read by name.
+  spin-down, across a node stall too; RollerWithSensor), every field of
+  their C ABI state struct that Python reads taking distinct values, and
+  each enum read by name.
 
 REQ-CONTRACT-14
 """
@@ -181,6 +182,27 @@ def expect_velocity(phase, *, distinct=False):
         if distinct and (0.0 in speeds or len(set(speeds)) != 3):
             raise AssertionError(f"{rig.node}: velocity, goal and commanded "
                                  f"{speeds} are not distinct and nonzero")
+    return run
+
+
+def expect_commanded_below_wheel():
+    """A step action: the flywheel's commanded velocity is below its measured
+    one, so a spin-down ramp did not spin the wheel back up."""
+    def run(rig):
+        status = rig.sim.latest(PoseObservation, f"/{rig.node}/status")
+        measured, commanded = status.pose_x_m, status.pose_yaw_rad
+        if not 0.0 < commanded < measured:
+            raise AssertionError(f"{rig.node}: commanded {commanded} is not "
+                                 f"in (0, measured {measured})")
+    return run
+
+
+def stall(seconds, *, then):
+    """A step action: the node stalls (Sim.pause) for `seconds`, its peers and
+    clock running on, then runs `then` seconds more."""
+    def run(rig):
+        rig.sim.pause(rig.node, seconds)
+        rig.advance(seconds + then)
     return run
 
 
@@ -711,8 +733,9 @@ class DifferentialParityTest(unittest.TestCase):
 
     # REQ-CONTRACT-14: PositionMechanism (set_goal, set_goal_units, hold, stop,
     # stall fault + clear_fault), VelocityMechanism (spin-down, so goal,
-    # command and measured velocity differ), and RollerWithSensor match
-    # byte-for-byte between C++ and Python.
+    # command and measured velocity differ, and its restart after a node
+    # stall), and RollerWithSensor match byte-for-byte between C++ and
+    # Python.
     def test_mechanisms_parity_including_position_hold(self):
         pos_scenario = [
             ("disabled", parity.wait(0.02), parity.require_published()),
@@ -772,6 +795,13 @@ class DifferentialParityTest(unittest.TestCase):
              parity.send(VelocityTarget, "teleop", velocity_rps=40.0,
                          feedforward_v=0.5, then=0.03),
              expect_velocity(VelocityPhase.SPINNING_UP, distinct=True)),
+            ("a stall past the owner timeout restarts spin-down at the wheel",
+             parity.device("set_motor", "flywheel", 3.0, 30.0),
+             parity.send(VelocityTarget, "teleop", velocity_rps=20.0,
+                         feedforward_v=0.5, then=0.0),
+             stall(0.06, then=0.01),
+             expect_velocity(VelocityPhase.SPINNING_UP, distinct=True),
+             expect_commanded_below_wheel()),
             ("release stops flywheel",
              parity.release(VelocityTarget, "teleop", then=0.02),
              expect_velocity(VelocityPhase.STOPPED)),
