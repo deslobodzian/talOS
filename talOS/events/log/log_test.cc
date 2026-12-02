@@ -2763,6 +2763,7 @@ TEST(LogSummary, PeakMemoryDoesNotScaleWithTheLog) {
 // A capped log keeps the session's tail: past its cap the oldest segment
 // goes, every kept file still reads in full, the kept records run without a
 // gap to the last one written, and `<path>.capped` marks the missing head.
+// REQ-OPS-09
 TEST(LogCapture, ByteCapKeepsTheNewestRecords) {
   for (const bool background : {false, true}) {
     SCOPED_TRACE(background);
