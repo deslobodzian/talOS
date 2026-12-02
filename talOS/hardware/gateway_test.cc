@@ -4143,7 +4143,22 @@ TEST(Gateway, ASendFailureThatMasksTheLastValidSampleIsTotalLoss) {
   motor.can_id = 2;
   config.motors.push_back(motor);
   config.digital_outputs = {{21, "solenoid", 1}};
-  FakeBackend backend;
+  // Holds the solenoid as a backend does: as last applied, until Neutral
+  // turns every output off (the Backend contract).
+  class SolenoidBackend : public FakeBackend {
+   public:
+    bool ApplyOutputs(std::span<const DigitalOutputRequest> digital,
+                      std::span<const PwmRequest> pwm) override {
+      solenoid_on = !digital.empty() && digital[0].value;
+      return FakeBackend::ApplyOutputs(digital, pwm);
+    }
+    void Neutral() override {
+      solenoid_on = false;
+      FakeBackend::Neutral();
+    }
+    bool solenoid_on{false};
+  };
+  SolenoidBackend backend;
   Gateway g{config, backend, 1};
   const auto drive = [&g] {
     auto command = Request(g);
@@ -4155,6 +4170,7 @@ TEST(Gateway, ASendFailureThatMasksTheLastValidSampleIsTotalLoss) {
   };
   g.Tick(1000, true);
   ASSERT_TRUE(g.Accept(drive(), 1, 1000));
+  ASSERT_TRUE(backend.solenoid_on);
   backend.resets = {1};
   g.Tick(2000, true);
   ASSERT_FALSE(g.snapshot().motors[0].valid);
@@ -4170,6 +4186,7 @@ TEST(Gateway, ASendFailureThatMasksTheLastValidSampleIsTotalLoss) {
   EXPECT_FALSE(s.flags & kCommandActive);
   EXPECT_EQ(s.epoch, epoch + 1);
   EXPECT_GT(backend.neutral, neutrals);
+  EXPECT_FALSE(backend.solenoid_on);
 }
 
 // One master (id 1) and its follower (id 2), and nothing else.
