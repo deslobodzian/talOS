@@ -146,6 +146,9 @@ py_test(
     ],
 )
 
+# soak_test.py's SIGTERM cleanup under a fake launcher: a real SIGTERM to a
+# real child process that must unwind and kill a process group holding a
+# SIGSTOPped grandchild, so the integration lane (docs/TESTING.md §2, §9).
 py_test(
     name = "soak_sigterm_test",
     size = "small",
@@ -156,6 +159,7 @@ py_test(
     ],
     imports = ["."],
     main = "soak_sigterm_test.py",
+    tags = ["integration"],
     deps = [
         "//talOS/build:udp_ports",
         "//talOS/launcher:tlog_read",
