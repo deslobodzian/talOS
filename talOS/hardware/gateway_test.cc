@@ -4993,6 +4993,61 @@ TEST(Gateway, OneSendFailureLongAfterARecoveryRestoresAtOnce) {
   }
 }
 
+// A send-failed motor whose restore ended at R, with no driving send of it
+// out since, fails its next driving send at R + 2 s
+// (kRepeatSendFailureWindowUs) less one 5 ms tick or at exactly R + 2 s. The
+// window is half-open: the first is a repeat failure, whose restore waits
+// out its backoff (250 ms after the failure, not on the next tick); the
+// second is outside it, a first failure, restored on the next tick.
+// REQ-SAFE-23: a device-local apply failure neutralizes only its motor chain
+TEST(Gateway, RepeatSendFailureWindowEndsExactlyAtItsLength) {
+  for (const bool inside : {true, false}) {
+    SCOPED_TRACE(inside ? "one tick inside the window" : "at the window's end");
+    FakeBackend backend;
+    const auto config = SwerveConfig(true);
+    const uint16_t a = config.motors[0].id;
+    Gateway g{config, backend, 1};
+    uint64_t sequence = 0;
+    const auto drive_failing = [&](uint64_t now) {
+      auto c = Request(g);
+      for (std::size_t i = 0; i < c.count; ++i)
+        c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+      backend.failing_motors = {a};
+      const bool accepted = g.Accept(c, ++sequence, now);
+      backend.failing_motors.clear();
+      return accepted;
+    };
+    g.Tick(1000, true);
+    ASSERT_TRUE(drive_failing(1000));  // A first failure: restored at once.
+    g.Tick(6000, true);
+    ASSERT_EQ(g.restore_attempt_count(), 1u);
+    const uint64_t restored_at = 11000;
+    g.Tick(restored_at, true);  // The restore ends.
+    // The 2 s the README states, not the constant, so a changed window
+    // fails here.
+    const uint64_t failure_at = restored_at + 2000000 - (inside ? 5000 : 0);
+    uint64_t now = restored_at;
+    while (now < failure_at) {
+      now += 5000;
+      g.Tick(now, true);
+    }
+    ASSERT_EQ(now, failure_at);
+    ASSERT_TRUE(g.snapshot().motors[0].valid);
+    ASSERT_EQ(g.restore_attempt_count(), 1u);
+    ASSERT_TRUE(drive_failing(now));
+    EXPECT_FALSE(g.snapshot().motors[0].valid);
+    uint64_t restore_started = 0;
+    while (restore_started == 0 && now < failure_at + 1000000) {
+      now += 5000;
+      g.Tick(now, true);
+      if (g.restore_attempt_count() == 2) restore_started = now;
+    }
+    EXPECT_EQ(restore_started,
+              failure_at + (inside ? Gateway::kRestoreInitialBackoffUs : 5000));
+    EXPECT_EQ(backend.restoring_ids, std::vector<uint16_t>{a});
+  }
+}
+
 // Each device keeps its own restore backoff. With motor A's sends failing
 // and its restore backed off to 2 s (next due at 1771 ms), a CANcoder that
 // resets at 1001 ms is restored at once and alone; that restore fails and
