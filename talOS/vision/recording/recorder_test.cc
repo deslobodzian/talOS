@@ -9,6 +9,7 @@
 #include <unistd.h>
 #endif
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cfenv>
@@ -19,6 +20,8 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <opencv2/core.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <optional>
 #include <set>
 #include <string>
@@ -462,6 +465,100 @@ TEST_F(RecorderTest, RejectsFramesFailingHoldsImageCheck) {
   ASSERT_TRUE(valid_rgb.holds_image());
   EXPECT_TRUE(rec.Record(valid_rgb, MakeRecord(2, "sampled")));
   EXPECT_EQ(rec.recorded(), 1u);
+}
+
+// The recorded PNG is the frame's 8-bit gray, per format: Gray8 copied row by
+// row through its stride, YUYV's Y bytes (offset 2x of each row; U and V
+// ignored), and RGB, BGR and BGRA as (30 R + 59 G + 11 B) / 100, truncated
+// (recorder.cc ToGray). Every frame is 4x2 with a stride wider than its row
+// and padding bytes that differ from every pixel, so reading the padding
+// (stride ignored), a chroma byte for Y, or R and B swapped changes a value.
+// Expected values are worked by hand: pure red 7650 / 100 = 76, pure green
+// 15045 / 100 = 150, pure blue 2805 / 100 = 28, white 255, (100, 150, 200)
+// 14050 / 100 = 140, (10, 20, 30) 1810 / 100 = 18, (200, 100, 50)
+// 12450 / 100 = 124. R and B swapped gives red 28 and blue 76.
+TEST_F(RecorderTest, PngHoldsEachFormatsGrayThroughItsStride) {
+  struct Row {
+    const char* name;
+    PixelFormat format;
+    std::uint32_t stride;
+    std::vector<std::uint8_t> bytes;
+    std::array<int, 8> gray;
+  };
+  // Pixels of the colour rows, as (R, G, B): red, green, blue, white;
+  // (100, 150, 200), black, (10, 20, 30), (200, 100, 50).
+  const std::array<int, 8> colour_gray{76, 150, 28, 255, 140, 0, 18, 124};
+  const std::vector<Row> rows{
+      {"gray8, stride 6",
+       PixelFormat::kGray8,
+       6,
+       {10, 20, 30, 40, 251, 252,  //
+        50, 60, 70, 80, 253, 254},
+       {10, 20, 30, 40, 50, 60, 70, 80}},
+      {"yuyv, stride 10, extreme chroma",
+       PixelFormat::kYuyv,
+       10,
+       {16, 0,   235, 255, 100, 255, 50, 0, 251, 252,  //
+        1,  255, 2,   0,   3,   255, 4,  0, 253, 254},
+       {16, 235, 100, 50, 1, 2, 3, 4}},
+      {"rgb8, stride 15",
+       PixelFormat::kRgb8,
+       15,
+       {255, 0,   0,   0, 255, 0, 0,  0,  255, 255, 255, 255, 9, 9, 9,
+        100, 150, 200, 0, 0,   0, 10, 20, 30,  200, 100, 50,  9, 9, 9},
+       colour_gray},
+      {"bgr8, stride 15",
+       PixelFormat::kBgr8,
+       15,
+       {0,   0,   255, 0, 255, 0, 255, 0,  0,  255, 255, 255, 9, 9, 9,
+        200, 150, 100, 0, 0,   0, 30,  20, 10, 50,  100, 200, 9, 9, 9},
+       colour_gray},
+      {"bgra8, stride 20",
+       PixelFormat::kBgra8,
+       20,
+       {0,   0,   255, 7,   0,   255, 0, 7, 255, 0,
+        0,   7,   255, 255, 255, 7,   9, 9, 9,   9,  //
+        200, 150, 100, 7,   0,   0,   0, 7, 30,  20,
+        10,  7,   50,  100, 200, 7,   9, 9, 9,   9},
+       colour_gray},
+  };
+
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const Frame frame{0,
+                      0,
+                      0,
+                      MonotonicTime::from_nanos(0),
+                      4,
+                      2,
+                      rows[i].stride,
+                      rows[i].format,
+                      rows[i].bytes};
+    ASSERT_TRUE(frame.holds_image()) << rows[i].name;
+    FrameRecorder::Options opts;
+    opts.output_dir = dir_;
+    opts.context = MakeContext();
+    // One pair per recorder: its destructor finishes the pair in progress,
+    // so the PNG is on disk when it returns.
+    FrameRecorder rec{std::move(opts)};
+    ASSERT_TRUE(rec.Record(frame, MakeRecord(i, "sampled"))) << rows[i].name;
+  }
+
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    SCOPED_TRACE(rows[i].name);
+    const cv::Mat png =
+        cv::imread((dir_ / (RecordStem(i, "sampled") + ".png")).string(),
+                   cv::IMREAD_UNCHANGED);
+    ASSERT_EQ(png.type(), CV_8UC1);
+    ASSERT_EQ(png.cols, 4);
+    ASSERT_EQ(png.rows, 2);
+    std::array<int, 8> gray{};
+    for (int y = 0; y < 2; ++y) {
+      for (int x = 0; x < 4; ++x) {
+        gray[static_cast<std::size_t>(y * 4 + x)] = png.at<std::uint8_t>(y, x);
+      }
+    }
+    EXPECT_EQ(gray, rows[i].gray);
+  }
 }
 
 #if defined(__linux__)

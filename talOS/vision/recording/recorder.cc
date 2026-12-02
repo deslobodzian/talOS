@@ -95,6 +95,9 @@ ScopedFd OpenOutputDirNoFollow(const std::filesystem::path& dir) {
 
 // Converts `frame`'s pixels to 8-bit grayscale into `dst` (width*height
 // bytes). Reads the caller's frame once, writes the preallocated slot once.
+// YUYV keeps each pixel's Y byte; RGB, BGR and BGRA are
+// (30 R + 59 G + 11 B) / 100, truncated, which can differ by a gray level
+// from the OpenCV conversion the detector runs (compute_backend.cc).
 void ToGray(const Frame& frame, std::uint8_t* dst) {
   const std::uint32_t w = frame.width();
   const std::uint32_t h = frame.height();

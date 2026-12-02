@@ -65,6 +65,8 @@ cc_test(
         "//talOS/vision:frame",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
+        "@opencv//:core",
+        "@opencv//:imgcodecs",
     ],
 )
 
