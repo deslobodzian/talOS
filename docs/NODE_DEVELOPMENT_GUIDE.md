@@ -29,9 +29,19 @@ the constructor; `update()` runs every period.
 | `node.publish_bytes(topic, max_bytes, {.drop_newest, .external})` → `send(span<const byte>)` | `node.publish_bytes(topic, max_bytes, drop_newest=..., external=...)` → `send(bytes)` | variable-length feed outside the loop (not logged); used by telemetry |
 | `TALOS_NODE(Class)` in one `.cc` | `talos_py_node(class_name = ...)` | |
 
-Message, schema identity, relative topic and remapping contracts are in
-[Architecture: Topics and messages](../ARCHITECTURE.md#topics-and-messages)
-and [Configuration](../ARCHITECTURE.md#configuration).
+Message and schema identity contracts are in
+[Architecture: Topics and messages](../ARCHITECTURE.md#topics-and-messages).
+A relative topic (no leading `/`, such as `state` or `target/teleop`)
+expands to `/<node>/<topic>`. `[subsystems.<name>.remap]` redirects a topic
+the node opens: a key is the topic as the node opens it, or else its
+expanded name, and its value is a string topic, a relative one expanding
+against the node's name (`"target/teleop" = "/lift/target/teleop"`). It
+applies to every topic the node opens, its `Target` lanes and its Driver
+Station subscription included, and never to the hardware request the
+devices layer writes on `/hw/request/<node>`; `publish` and `publish_bytes`
+refuse a topic that resolves under `/hw/request`. A value that is not a
+string is refused when the node opens that topic, naming the node and the
+topic.
 
 ### Parameters
 
