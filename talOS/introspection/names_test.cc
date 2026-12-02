@@ -11,6 +11,7 @@
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -813,6 +814,40 @@ TEST(LintGraph, AFindingNamesANodeByItsRosterName) {
                                    std::string::npos;
                           }))
       << Describe(diagnostics);
+}
+
+// A node runs under the name its binary describes itself by, so a topic's
+// owner segment is judged against that name; one naming the subsystem key of
+// such a node is still warned, but the warning says whose key it is rather
+// than that no node of that name is in the session.
+// REQ-CONTRACT-09
+TEST(LintGraph, AnOwnerSegmentNamingASubsystemKeySaysWhoseItIs) {
+  NodeShape alpha{"beta",
+                  "//robot/beta:node",
+                  {Sender("/alpha/state"), Sender("/beta/status")}};
+  alpha.roster_name = "alpha";
+  const std::vector<NodeShape> nodes = {
+      alpha,
+      {"gamma",
+       "//robot/gamma:node",
+       {Watcher("/alpha/state"), Watcher("/beta/status")}},
+  };
+  const auto diagnostics = LintGraph(nodes);
+  const auto owner = [&diagnostics](std::string_view topic) {
+    for (const auto& d : About(diagnostics, topic))
+      if (d.message.find("owner segment") != std::string::npos)
+        return std::optional<Diagnostic>{d};
+    return std::optional<Diagnostic>{};
+  };
+  // The described name is the owner it runs as: no owner finding.
+  EXPECT_FALSE(owner("/beta/status").has_value()) << Describe(diagnostics);
+  const auto finding = owner("/alpha/state");
+  ASSERT_TRUE(finding.has_value()) << Describe(diagnostics);
+  EXPECT_EQ(finding->severity, Severity::WARNING);
+  EXPECT_EQ(finding->message.find("not a node in this session"),
+            std::string::npos)
+      << finding->message;
+  EXPECT_TRUE(Names(finding->message, "beta")) << finding->message;
 }
 
 // A node that writes its hardware request but reads no target lane never

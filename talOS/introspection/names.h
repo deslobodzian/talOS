@@ -872,11 +872,24 @@ inline std::vector<Diagnostic> LintGraph(
     const std::string owner{detail::Segments(topic.name)[0]};
     if (!detail::OneOf(kReservedOwners, owner) &&
         std::find(seen_names.begin(), seen_names.end(), owner) ==
-            seen_names.end())
+            seen_names.end()) {
+      // A node runs under the name its binary describes itself by, so the
+      // owner is judged against that; a subsystem key whose binary runs
+      // under another name is named as such, not as no node at all.
+      const auto keyed = std::find_if(
+          nodes.begin(), nodes.end(), [&owner](const NodeShape& node) {
+            return detail::RosterName(node) == owner;
+          });
       add(Severity::WARNING, topic.name,
-          "the owner segment names '" + owner +
-              "', which is not a node in this session and not a reserved "
-              "namespace");
+          keyed != nodes.end()
+              ? "the owner segment names '" + owner +
+                    "', a subsystem whose binary describes itself as '" +
+                    keyed->name + "' and runs under that name, so no " +
+                    "node in this session owns '/" + owner + "/...' topics"
+              : "the owner segment names '" + owner +
+                    "', which is not a node in this session and not a "
+                    "reserved namespace");
+    }
     if (owner == "test")
       add(Severity::ERROR, topic.name,
           "the 'test' namespace is for tests; a node in a session must not "
