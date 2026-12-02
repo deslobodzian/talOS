@@ -1,11 +1,16 @@
 # talOS Vision Testdata Manifest
 
 Photographic fixtures, canonical `tag36h11` samples and synthetic scenes for
-the AprilTag detector tests (CPU backend, Metal parity, sanitizer fixtures).
+the AprilTag detector tests: the CPU backend's, the Metal backend's against
+it (on macOS), the multithreaded detection and JPEG loading tests in
+`talOS/vision/sanitizer`, and the recorded-footage evaluation's.
 
 `2026-rebuilt-welded.json` is a copy of the field layout of the same name in
-the 2026 robot's repository (its vision node's data), exported so
-framework simulation tests do not depend on robot code.
+the 2026 robot's repository (its vision node's data), exported so talOS
+does not depend on robot code. It is not only test data: besides the
+`field_sim` tests, the MuJoCo field generator builds the 2026 field model
+and Studio's field GLB from it
+(`talOS/simulation/mujoco/fields/rebuilt_2026/BUILD`).
 
 ## 1. Photographic Fixtures
 
