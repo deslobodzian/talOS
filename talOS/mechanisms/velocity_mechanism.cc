@@ -58,6 +58,7 @@ VelocityMechanism::VelocityMechanism(Node& node, std::string_view name)
       motor_{node, name},
       link_{&node.extension<HardwareLink>()},
       velocity_age_bound_{ReadinessAgeBound(link_->config().hardware)},
+      period_{node.period()},
       ramp_gap_{2 * node.period()},
       max_rps_{MotorConfigOf(node, name).max_velocity_rps} {
   const Params params{node, name};
@@ -115,6 +116,15 @@ void VelocityMechanism::update() {
   // (commanding the goal at once could reverse a spinning wheel) and drives
   // nothing, and the next tick tries again. Without spin_down_rps2 the goal
   // is commanded at once.
+  //
+  // A restart after a stall still steps one period toward the goal from the
+  // measured velocity: a node whose ticks land persistently more than
+  // ramp_gap_ apart, yet within the owner timeout, restarts on every tick,
+  // and a restart that stepped nothing would command the measured speed
+  // each tick and hold the wheel there instead of winding it down. One
+  // period's step is a normal tick's; the real gap's could jump. After a
+  // tick that drove nothing the wheel was neutral, the next tick continues
+  // the ramp, so its restart steps nothing.
   std::optional<double> commanded;
   if (spin) {
     const double goal_rps = std::clamp(request_rps_, -max_rps_, max_rps_);
@@ -126,8 +136,10 @@ void VelocityMechanism::update() {
       commanded = goal_rps;
     } else if (const double measured_rps = motor_.velocity();
                ramp_start_recent() && std::isfinite(measured_rps)) {
+      const double step_s =
+          last_drive_ ? std::chrono::duration<double>(period_).count() : 0.0;
       commanded = detail::StepSpinDown(goal_rps, measured_rps, max_rps_,
-                                       spin_down_rps2_, /*dt_s=*/0.0);
+                                       spin_down_rps2_, step_s);
     }
     if (commanded) goal_rps_ = goal_rps;
   }

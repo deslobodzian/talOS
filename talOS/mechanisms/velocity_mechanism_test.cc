@@ -73,9 +73,12 @@ struct Shooter {
   explicit Shooter(Node& node)
       : flywheel{node, "flywheel"},
         target{node},
-        link{&node.extension<HardwareLink>()} {}
+        link{&node.extension<HardwareLink>()},
+        node{&node} {}
   void update() {
     link_age = link->age();  // the State this tick reads, for the tests
+    tick_gap = node->now() - last_tick;
+    last_tick = node->now();
     if (const control::VelocityTarget* t = target.get()) {
       flywheel.set_goal(t->velocity_rps(), t->feedforward_v());
     } else {
@@ -86,7 +89,10 @@ struct Shooter {
   VelocityMechanism flywheel;
   Target<control::VelocityTarget> target;
   const HardwareLink* link;
+  Node* node;
   Duration link_age{};
+  Time last_tick{};
+  Duration tick_gap{};  // since the previous update()
 };
 
 class VelocityMechanismTest : public ::testing::Test {
@@ -499,13 +505,15 @@ TEST_F(VelocityMechanismTest, SpinDownStartsOnlyFromASampleRecentAtTheTick) {
 // wheel is. A ramp continued from it on resume would spin a braking wheel
 // back up (here +69.5 commanded on a wheel at 40, for goal 0). So more than
 // two node periods since the last driving tick (10 ms; at most the owner
-// timeout in any valid config) count as a tick that drove nothing: the ramp
-// restarts from a recent measured velocity, else the tick sends neutral.
+// timeout in any valid config) restart the ramp from a recent measured
+// velocity, one period's step (0.5 rps) toward the goal, else the tick
+// sends neutral as one that drove nothing.
 // The wheel is commanded +80 and then 79.5 on goal 0 (one 5 ms step at
 // 100 rps/s) while it measures 60; the node then stalls for `stall`, and the
 // first tick after it reads the wheel at `wheel_rps`. A gap of exactly two
 // periods continues the ramp from 79.5 (10 ms: 78.5); one tick more
-// restarts it at the wheel. REQ-SAFE-37
+// restarts it one step below the wheel, however long the stall, and the
+// tick after ramps on from there by one step, not two. REQ-SAFE-37
 TEST_F(VelocityMechanismTest, SpinDownAfterANodeStallStartsAtTheWheel) {
   hw.ideal_motors(false);
   struct Row {
@@ -520,8 +528,8 @@ TEST_F(VelocityMechanismTest, SpinDownAfterANodeStallStartsAtTheWheel) {
            Row{0ms, 60.0, 0, false, true, 79.0},
            Row{5ms, 60.0, 0, false, true, 79.0},
            Row{10ms, 60.0, 0, false, true, 78.5},
-           Row{15ms, 60.0, 0, false, true, 60.0},
-           Row{100ms, 40.0, 0, true, true, 40.0},
+           Row{15ms, 60.0, 0, false, true, 59.5},
+           Row{100ms, 40.0, 0, true, true, 39.5},
            Row{100ms, 40.0, 25'000, true, false, 0.0},
        }) {
     SCOPED_TRACE(::testing::Message()
@@ -568,6 +576,70 @@ TEST_F(VelocityMechanismTest, SpinDownAfterANodeStallStartsAtTheWheel) {
       EXPECT_FALSE(flywheel().driving());
       EXPECT_DOUBLE_EQ(flywheel().commanded_rps(), 0.0);
     }
+  }
+}
+
+// A node whose ticks land persistently more than two periods apart but
+// within the bridge's owner timeout (an update() that overruns, ticks 15 ms
+// apart at period 5 ms; the owner timeout is 50 ms, so the bridge applies
+// every command) restarts the ramp on every tick. Each restart starts at
+// the measured wheel and still steps one period's worth toward the goal,
+// 0.5 rps at 100 rps/s, so the command approaches a lower goal on every
+// tick and reaches it within |wheel - goal| / 0.5 ticks: from 60 rps to 0,
+// 120. A restart that steps nothing would command the measured speed every
+// tick and hold the wheel there. The step is one period's, never the real
+// gap's (no jump), and a goal above the wheel is not ramped at all
+// (spin_down_rps2 limits only a winding down): commanded at once, never
+// past it. The motors are ideal, so the wheel measures the last command.
+// REQ-SAFE-37
+TEST_F(VelocityMechanismTest, SpinDownUnderPersistentTickGapsReachesTheGoal) {
+  hw.ideal_motors();
+  struct Row {
+    double wheel_rps;
+    double goal_rps;
+  };
+  for (const Row& row :
+       {Row{60.0, 0.0}, Row{-60.0, 0.0}, Row{60.0, 20.0}, Row{20.0, 60.0}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "wheel " << row.wheel_rps << " goal " << row.goal_rps);
+    sim.step(110ms);  // the lane goes stale: the next goal starts afresh
+    Drive(row.wheel_rps, 40ms);
+    ASSERT_NEAR(flywheel().velocity_rps(), row.wheel_rps, 1e-9);
+    const bool winding_down = std::abs(row.goal_rps) < std::abs(row.wheel_rps);
+    const int bound_ticks =
+        winding_down ? static_cast<int>(std::ceil(
+                           std::abs(row.wheel_rps - row.goal_rps) / 0.5 - 1e-9))
+                     : 1;
+    double previous_rps = row.wheel_rps;
+    int ticks = 0;
+    while (std::abs(previous_rps - row.goal_rps) > 1e-9 &&
+           ticks < bound_ticks + 5) {
+      sim.pause("shooter", 15ms);
+      for (int i = 0; i < 3; ++i) {
+        PublishTarget(sim, "shooter", "teleop",
+                      control::VelocityTarget{row.goal_rps, 0.0});
+        sim.step(5ms);
+      }
+      ++ticks;
+      ASSERT_EQ(shooter.tick_gap, 15ms);
+      ASSERT_EQ(Applied().mode, Mode::kVelocity) << "tick " << ticks;
+      const double measured_rps = previous_rps;  // ideal: the last command
+      const double commanded_rps = flywheel().commanded_rps();
+      EXPECT_DOUBLE_EQ(Applied().demand, commanded_rps);
+      if (winding_down) {
+        EXPECT_NEAR(std::abs(commanded_rps - measured_rps),
+                    std::min(0.5, std::abs(measured_rps - row.goal_rps)), 1e-9)
+            << "tick " << ticks << ": one period's step from the wheel";
+        ASSERT_LT(std::abs(commanded_rps - row.goal_rps),
+                  std::abs(measured_rps - row.goal_rps))
+            << "tick " << ticks << " did not approach the goal";
+      } else {
+        EXPECT_DOUBLE_EQ(commanded_rps, row.goal_rps);
+      }
+      previous_rps = commanded_rps;
+    }
+    EXPECT_NEAR(previous_rps, row.goal_rps, 1e-9);
+    EXPECT_LE(ticks, bound_ticks);
   }
 }
 

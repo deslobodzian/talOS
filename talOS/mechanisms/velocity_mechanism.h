@@ -33,7 +33,9 @@
 // sent neutral), winds down from the measured velocity if that
 // sample is finite and at most ReadinessAgeBound old at the tick (its
 // Motor::velocity_age plus HardwareLink::age); otherwise that tick drives
-// nothing (neutral) and the next tries again.
+// nothing (neutral) and the next tries again. After such a gap the tick
+// steps one node period's worth toward the goal from the measured velocity,
+// so a node whose ticks are persistently that far apart still winds down.
 
 #include <cstdint>
 #include <optional>
@@ -105,6 +107,7 @@ class VelocityMechanism {
   Motor motor_;
   const HardwareLink* link_;
   Duration velocity_age_bound_;  // ReadinessAgeBound of [robot] status_hz
+  Duration period_;              // the node's period: a restart's one step
   // The longest gap since the last driving tick a spin-down ramp continues
   // across: two of the node's periods, at most the bridge's owner timeout
   // (command_timeout_us / 2 for every actuator owner the config accepts,
