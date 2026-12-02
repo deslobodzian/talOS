@@ -120,6 +120,7 @@ bool write_all(int fd, const void* source, std::size_t size) {
   return true;
 }
 
+// REQ-OPS-17
 TEST_F(Registry, KilledInitializerIsRecoveredByTheNextWriter) {
   Children children;
   const pid_t pid = ::fork();
@@ -206,6 +207,7 @@ TEST_F(Registry, KilledClaimantDoesNotConsumeAnyOfThe32Slots) {
   EXPECT_EQ(reader->nodes().size(), kMaxNodes);
 }
 
+// REQ-OPS-17
 TEST_F(Registry, ConcurrentProcessesNeverReceiveTheSameSlot) {
   constexpr std::size_t kProcesses = 8;
   constexpr std::size_t kClaimsPerProcess = kMaxNodes / kProcesses;
@@ -329,6 +331,7 @@ TEST_F(Registry, ADeadClaimantsRowIsFreedByTheNextClaim) {
 // live node loses its row to every claim on the host. The node runs as pid 1
 // of a new pid namespace with its own /proc, as in a container; where this
 // process may not create one, the test is skipped.
+// REQ-OPS-17
 TEST_F(Registry, AClaimantInAnotherPidNamespaceKeepsItsRow) {
 #if !defined(__linux__)
   GTEST_SKIP() << "pid namespaces are Linux-only";

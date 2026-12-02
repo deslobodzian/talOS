@@ -74,6 +74,7 @@ struct Policy {
   std::vector<std::string> sources;
 };
 
+// REQ-OPS-18
 TEST_F(Registry, ATargetsSelectedSourceReadsBackAndClearsToNone) {
   NodeRegistration registration{{.name = "lift"}, path_};
   registration.publish(sample_manifest());
@@ -133,6 +134,7 @@ TEST_F(Registry, OutputsHeldSetsAndClearsWithoutTouchingTheOtherFlags) {
   EXPECT_EQ(row().flags, before);
 }
 
+// REQ-OPS-18
 TEST_F(Registry, SelectionsBeyondTheSlotAreCountedAndARecycledSlotHasNone) {
   std::size_t crowded = 0;
   {
@@ -403,6 +405,7 @@ TEST_F(Registry, AnUnwritableRegistryRefusesPreparation) {
   }
 }
 
+// REQ-OPS-17
 TEST_F(Registry, HeartbeatAndSweepUseHostMonotonicTime) {
   const auto before = monotonic_now_ns();
   NodeRegistration healthy{{.name = "healthy"}, path_};
@@ -459,7 +462,7 @@ TEST_F(Registry, SourcesBeyondCapacityAreCountedButNotStored) {
 // session_report, which read only the row: the tier, that it asked, and which
 // step the OS refused, beside the event log flags. A row whose node has not
 // asked yet reads as unreported, never as a full grant.
-// REQ-RT-09
+// REQ-RT-09, REQ-OPS-18
 TEST_F(Registry, ARefusedRealtimeGrantIsVisibleInTheRow) {
   NodeRegistration registration{{.name = "lift", .flags = kFlagSimulation},
                                 path_};
