@@ -1988,6 +1988,34 @@ TEST(PositionMechanism, MoveTimeoutFaults) {
   lift.ExpectNeutral();
 }
 
+// A fault drives nothing from the tick that raises it: kStall and
+// kMoveTimeout are found after the tick's goal went to the motor, and the
+// request that tick flushes is neutral, not one more push at the goal.
+// REQ-SAFE-36
+TEST(PositionMechanism, TheFaultingTickSendsNeutral) {
+  struct Case {
+    const char* name;
+    double velocity_rps;  // 0: stalls after 200 ms; 1: times out after 1 s
+    PositionFault fault;
+  };
+  for (const Case& c :
+       {Case{"stall", 0.0, PositionFault::kStall},
+        Case{"move timeout", 1.0, PositionFault::kMoveTimeout}}) {
+    SCOPED_TRACE(c.name);
+    Rig lift{"lift"};
+    lift.SetMotor(0.2, c.velocity_rps);
+    lift.Start();
+    for (int tick = 0; tick < 300; ++tick) {
+      lift.Drive(1.5, 5ms);
+      if (lift.mech().fault() != PositionFault::kNone) break;
+      ASSERT_EQ(lift.hw.motor_request("lift", "lift").mode, Mode::kMotionMagic)
+          << "tick " << tick;
+    }
+    ASSERT_EQ(lift.mech().fault(), c.fault);
+    EXPECT_EQ(lift.hw.motor_request("lift", "lift").mode, Mode::kNeutral);
+  }
+}
+
 // Holding at goal (via set_goal() or hold()) past move_timeout_us refreshes the
 // move timer while in tolerance: a bump past tolerance_rot does not fault on
 // the perturbation tick, recovers if returned within move_timeout_us, and still
