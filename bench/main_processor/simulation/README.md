@@ -88,8 +88,29 @@ the process that sent it and never by when the harness read its clock:
   component tier (`talOS/devices`, `talOS/bridge`, `talOS/hardware`) and are
   not re-asserted here.
 
-It prints each owner's request-gap p99 and maximum and the mode-handoff active
-request counts. Failure artifacts are retained in the test's undeclared outputs,
+Every one of those span bounds (a request gap, a resume, the restarted
+owner's output gap, the frozen target's age) is judged with the host in view
+([TESTING.md §6.7](../../../docs/TESTING.md#6-time-and-determinism)). A
+hosted VM can stop every process of the session at once for tens of
+milliseconds, and the bridge then rightly times the owners out. A harness
+thread, the host probe, wakes every 1 ms (on macOS in the time-constraint
+band with a 1 ms control loop's parameters, through `ctypes` on libSystem;
+on Linux at the default class, as nodes run under `--sim` there) and records
+each wake more than 10 ms late. Frozen time is where the probe stalled and
+no member's event log holds a record. A span over its limit is a product
+failure, and every owner's request gaps are listed together, unless taking
+the frozen time inside it out brings it back within the limit. Such a span
+is host-explained: once every other check has passed, the run fails with a
+message starting `[HOST_UNQUALIFIED]` that names each such span with its
+probe stalls and graph silences. It never passes. A probe refused its
+scheduling class, or one that took fewer than half its wakes, excuses
+nothing. Neither half alone excuses a span: the probe can be held by the
+harness itself, and a silence of the whole graph with the probe running
+could be a product defect that blocks every process at once.
+
+It prints the probe's scheduling class, wakes, stalls and longest stall, the
+session's graph silences and frozen spans, each owner's request-gap p99 and
+maximum and the mode-handoff active request counts. Failure artifacts are retained in the test's undeclared outputs,
 and a failure prints the tails of the launcher's and the Studio bridge's logs
 (the bridge's own exit reason is only in its log). The CI job also records the
 host once a second during the test (`vm_stat`/`vmstat`, `top`, and on macOS the

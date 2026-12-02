@@ -146,6 +146,24 @@ py_test(
     ],
 )
 
+# The soak's host attribution (REQ-SAFE-15, REQ-SAFE-31; docs/TESTING.md
+# §6.7): which spans over their limit the host explains, and the probe that
+# measures it, on synthetic spans and a clock the test owns.
+py_test(
+    name = "host_freezes_test",
+    size = "small",
+    srcs = [
+        "host_freezes_test.py",
+        "support.py",
+    ],
+    imports = ["."],
+    main = "host_freezes_test.py",
+    deps = [
+        "//talOS/build:udp_ports",
+        "//talOS/launcher:tlog_read",
+    ],
+)
+
 py_test(
     name = "soak_sigterm_test",
     size = "small",

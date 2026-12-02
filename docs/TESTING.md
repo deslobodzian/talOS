@@ -230,6 +230,17 @@ Where RULES.md 12 is read too broadly or too narrowly:
    the helper carries `no_macos_sanitizer` (its own unit test,
    `//talOS/process:host_qualification_test`, excepted); the Linux sanitizer
    legs and the per-push macOS job still run them.
+   The bench soak
+   ([`bench/main_processor/simulation`](../bench/main_processor/simulation/README.md))
+   qualifies its host per span instead: a span over its bound (an owner's
+   request gap, a resume) is host-explained only when, with the time in
+   which both its harness's realtime probe stalled and no graph member
+   recorded anything taken out, it is within the bound. The run then fails
+   as `[HOST_UNQUALIFIED]` once every other check has passed, and as a
+   product failure otherwise; an unqualified probe excuses nothing. It is
+   per span rather than a whole-run stall meter because the hosted macOS VM
+   freezes the whole graph several times in most runs, so a whole-run gate
+   would discard nearly every night's gap evidence.
    **[enforced: `tools/check_testing_rules.py` (CI lint job
    and `tools/prepush.sh` via `tools/source_lints.sh`) requires every
    `perf`-tagged C++ target to depend unconditionally on
