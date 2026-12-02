@@ -81,7 +81,7 @@ class SafetyAbiTest : public ::testing::Test {
   TalosSimHardware* hw_ = nullptr;
 };
 
-// REQ-SAFE-02: talos_publisher_send refuses to write directly to the devices
+// REQ-SAFE-27: talos_publisher_send refuses to write directly to the devices
 // layer's /hw/request/<node> publisher slot (RULES.md 2).
 TEST_F(SafetyAbiTest, PublisherSendRefusesHardwareRequestSlot) {
   ForgedWriter writer;

@@ -2837,7 +2837,7 @@ TEST(Devices, SampleTimeAndAgeBoundsGuardAgainstOverflow) {
   }
 }
 
-// REQ-SAFE-02: opening a node's first output device after start() fails
+// Opening a node's first output device after start() fails
 // atomically without leaking a half-registered /hw/request/<node> publisher.
 TEST(Devices, LateOutputDeviceFailsAtomicallyWithoutLeakingRequestTopic) {
   struct Empty {

@@ -2768,7 +2768,7 @@ TEST(HardwareNodeTrustTest, NextDutyAndPassGuardBackwardAndNearMaxClocks) {
 // freshness-gated alerts like hardware_fault and disabling link_ready_);
 // alert_error_link_lost must flip true at that exact same boundary so there is
 // no 1 us window where the link is stale yet link_lost is still false.
-// REQ-OPS-20, REQ-SAFE-02
+// REQ-OPS-20
 TEST(HardwareNodeTrustTest, LinkLostAlertMatchesStateFreshBoundary) {
   auto cfg = config::ParseRobotConfigString(kTrustToml);
   const uint64_t config_id = NodeConfigId(cfg);

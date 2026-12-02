@@ -1,7 +1,7 @@
 """Safety, lifetime, and C-ABI parity regression tests for talos Python bindings.
 
 Covers:
-- RULES.md 2 / REQ-SAFE-02: talos_publisher_send refuses /hw/request/<node>
+- RULES.md 2 / REQ-SAFE-27: talos_publisher_send refuses /hw/request/<node>
 - UAF prevention: failed Sim.add() and talos.run() invalidate Node._native
 - Subscription.fresh & HardwareLink.fresh: timedelta, NaN, negative, inf, huge
 - Sentinel-returning ABI getters propagate C errors via _abi.value()
@@ -77,7 +77,7 @@ eject_us = 100000
 
 
 class SafetyParityTest(unittest.TestCase):
-    # REQ-SAFE-02: Python/C-ABI cannot bypass the devices flush by calling
+    # REQ-SAFE-27: Python/C-ABI cannot bypass the devices flush by calling
     # talos_publisher_send on the devices layer's /hw/request/<node> slot.
     def test_publisher_send_refuses_hardware_request_slot(self):
         sim = Sim.from_toml(ROBOT_TOML)
