@@ -1181,7 +1181,7 @@ TEST(Binary, LiveRegistryRowCarriesUntargetedOutputsIffAllowed) {
     // sees the loop running, so the first ticks may precede them: tick until
     // the row carries the request. --duration-s only bounds a hang.
     const CapturedRun run = RunInProcess(
-        "--sim --duration-s 10 --log '" + log + "' " + ConfigFlag(),
+        "--sim --duration-s 5 --log '" + log + "' " + ConfigFlag(),
         [opt_out, &observed_flags,
          &read_live_request_flags](Node& node) -> detail::Instance {
           detail::NodeAccess::add_hardware_request(
@@ -1412,7 +1412,7 @@ TEST(Binary, OperatorArmingFlagsInDescribeRegistryAndLiveEnforcement) {
       // (it does so after the loop starts, unordered with the first tick);
       // --duration-s only bounds a hang.
       const CapturedRun run = RunInProcess(
-          "--sim --duration-s 10 --log '" + log + "' " + ConfigFlag(),
+          "--sim --duration-s 5 --log '" + log + "' " + ConfigFlag(),
           [explicit_ds, &observed, &find_source,
            &read_live_sources](Node& node) -> detail::Instance {
             detail::NodeAccess::add_internal_driver_station_subscription(
