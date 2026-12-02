@@ -637,9 +637,19 @@ export function parseDeclaredGraph(text: string): DeclaredGraph {
     if (root.kind !== undefined && root.kind !== DECLARED_KIND)
       fail('unexpected document kind');
 
+    // The launcher writes introspect::kDescribeVersion as `describe_version`.
+    // A graph of another version is refused rather than read as this one; a
+    // graph without the key is judged on its contents, as one without a kind.
+    const version = root.describe_version === undefined ?
+        DECLARED_VERSION :
+        num(root, 'describe_version');
+    if (version !== DECLARED_VERSION)
+      fail(`describe_version ${version} is not the describe_version ` +
+           `${DECLARED_VERSION} this Studio reads: open it with a Studio ` +
+           `built from the launcher's revision`);
+
     return {
-      version: root.version === undefined ? DECLARED_VERSION :
-                                            num(root, 'version'),
+      version,
       nodes: list(root, 'nodes', MAX_NODES)
                  .map((entry, i) => parseDeclaredNode(entry, `nodes[${i}]`)),
       // A launcher with nothing to report may leave the list out; absent and

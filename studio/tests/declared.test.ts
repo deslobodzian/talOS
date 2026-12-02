@@ -23,7 +23,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 
-import {declaredStatus, parseDeclaredGraph, parseSystemGraph} from '../src/system';
+import {DECLARED_VERSION, declaredStatus, parseDeclaredGraph, parseSystemGraph} from '../src/system';
 import {demoSystemGraph} from '../src/demo';
 
 const fixture = readFileSync(new URL('./launcher_graph.json', import.meta.url), 'utf8');
@@ -248,8 +248,8 @@ function keysWrittenAndRead(text: string) {
 // What the launcher writes and the parser leaves alone on purpose, by name.
 const IGNORED: Record<Level, string[]> = {
   // The session and config a graph came from: Studio shows the graph, and the
-  // session's manifest names both. `describe_version`: see READ_NOT_WRITTEN.
-  document: ['session_id', 'config_path', 'config_sha256', 'describe_version'],
+  // session's manifest names both.
+  document: ['session_id', 'config_path', 'config_sha256'],
   // A node that did not answer shows with no ends; the launcher's diagnostic
   // for it carries the same error.
   node: ['described', 'describe_error'],
@@ -261,10 +261,8 @@ const IGNORED: Record<Level, string[]> = {
 // What the parser looks up that the launcher never writes, by name.
 const READ_NOT_WRITTEN: Record<Level, string[]> = {
   // `kind` refuses a document that names itself something else (the live
-  // system graph carries one); the launcher's graph names nothing. `version`
-  // feeds the parser's version, which the launcher's graph never sets: it
-  // writes `describe_version`, so `version` always takes its default.
-  document: ['kind', 'version'],
+  // system graph carries one); the launcher's graph names nothing.
+  document: ['kind'],
   node: [],
   source: [],
   diagnostic: []
@@ -302,6 +300,19 @@ test('every key the launcher writes is read by the parser or ignored by name', (
     assert.deepEqual(IGNORED[level].filter(key => !written.get(level)!.has(key)),
                      [], `${level} keys listed as ignored that nothing writes`);
   }
+});
+
+// REQ-CONTRACT-29
+test('the graph\'s describe_version is the version Studio reads', () => {
+  const document = JSON.parse(fixture);
+  assert.equal(parseDeclaredGraph(fixture).version, document.describe_version);
+
+  // A graph from a launcher of another describe version is refused, naming
+  // both versions, rather than read as this one.
+  document.describe_version = DECLARED_VERSION + 1;
+  assert.throws(() => parseDeclaredGraph(JSON.stringify(document)),
+                (e: Error) => e.message.includes(`describe_version ${DECLARED_VERSION + 1}`) &&
+                    e.message.includes(`describe_version ${DECLARED_VERSION}`));
 });
 
 test('malformed and truncated declared graphs are rejected', () => {

@@ -1184,8 +1184,9 @@ endpoint attributes (`hardware_request`, `untargeted_outputs`,
 `operator_arming`, `internal_driver_station`) are in the probe and the
 [live endpoint comparison](#live-endpoints), not in `graph.json`. Studio's
 bridge serves it so a viewer can show the declared graph next to the live
-one, mark the difference, and label `/hw/status` CAN bus slots by bus name.
-It is written to a temporary file and renamed into place, as is the
+one, mark the difference, and label `/hw/status` CAN bus slots by bus name;
+Studio refuses one whose `describe_version` is not the one it reads, naming
+both, and reads one without the key as its own. It is written to a temporary file and renamed into place, as is the
 `declared_graph.json` beside it that graph-reading nodes are described and
 started with as `--graph`. A launch that cannot write either exits 1 before
 anything starts.
