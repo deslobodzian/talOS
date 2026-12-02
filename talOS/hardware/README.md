@@ -114,9 +114,11 @@ with no device at all, or no motor, is valid: a robot is brought up (link,
 Driver Station, telemetry) before its first mechanism, and with no motor or
 CAN sensor there is no feedback to lose, so no total-loss fault. Configuration
 validation rejects duplicate IDs/names/addresses, invalid numeric values,
-remote encoder references that do not exist on the motor's bus, and a
+remote encoder references that do not exist on the motor's bus, a
 `status_hz` giving fewer than four status periods per `command_timeout_us`
-(feedback that old is invalid; see "Fault scope" below).
+(feedback that old is invalid; see "Fault scope" below), and a
+`[robot] period_us` outside [1000, 20000] µs (the RoboRIO loop's period, which
+its watchdog deadline follows), naming the key and its value.
 
 Device tables reject unknown keys in both runtime parsing and manifest checking.
 CANcoder and Pigeon2 accept `type`, `bus`, `can_id`, `inverted`, and `offset_rot`.

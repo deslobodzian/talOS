@@ -324,6 +324,23 @@ TEST(ConfigTest, CommandTimeoutSpansTwoDriverStationPacketGaps) {
   EXPECT_NO_THROW(Parse(robot_toml(20000, 80000)));
 }
 
+// The RoboRIO loop ticks at [robot] period_us and arms its watchdog from it,
+// so a period past 20000 us would neutralize an expired command, or a stalled
+// loop, that much later; config load refuses a period outside
+// [1000, 20000] us, naming the key and the value. The timeout leaves both
+// the timeout and the actuator owner rules satisfied at every period here.
+// REQ-CONTRACT-17
+TEST(ConfigTest, GatewayPeriodIsBetweenOneAndTwentyMilliseconds) {
+  const auto robot_toml = [](int period_us) {
+    return "[robot]\nperiod_us = " + std::to_string(period_us) +
+           "\ncommand_timeout_us = 100000\n";
+  };
+  EXPECT_NO_THROW(Parse(robot_toml(1000)));
+  EXPECT_NO_THROW(Parse(robot_toml(20000)));
+  ExpectRejectedNaming(robot_toml(999), "period_us = 999");
+  ExpectRejectedNaming(robot_toml(20001), "period_us = 20001");
+}
+
 // The bridge holds an actuator owner's last request for at least two of its
 // periods and at least half the command timeout, and the gateway refuses a
 // merged command whose oldest observation is command_timeout_us old, so every

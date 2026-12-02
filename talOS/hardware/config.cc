@@ -5,6 +5,8 @@
 #include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -29,6 +31,26 @@ bool EqualIgnoringAsciiCase(std::string_view a, std::string_view b) noexcept {
 }
 
 bool Positive(double x) noexcept { return std::isfinite(x) && x > 0; }
+
+// `x` as the shorter of %.15g and %.17g that reads back as `x`, so a value
+// just past a bound is not printed as the bound.
+std::string FormatNumber(double x) {
+  std::array<char, 32> text{};
+  std::snprintf(text.data(), text.size(), "%.15g", x);
+  if (std::strtod(text.data(), nullptr) != x) {
+    std::snprintf(text.data(), text.size(), "%.17g", x);
+  }
+  return text.data();
+}
+
+// A refused key: "<what> <key> = <value> <rule>", <what> naming the device
+// ("motor 'lift'") or the table ("[robot]").
+[[noreturn]] void ThrowKey(std::string_view what, std::string_view key,
+                           double value, std::string_view rule) {
+  throw std::invalid_argument(std::string{what} + " " + std::string{key} +
+                              " = " + FormatNumber(value) + " " +
+                              std::string{rule});
+}
 
 struct Hash {
   uint64_t value{14695981039346656037ull};
@@ -127,8 +149,12 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
         c.pwm_outputs.size() <= kMaxPwmOutputs)) {
     return fail("invalid hardware device count");
   }
+  // The RoboRIO loop's period, which its watchdog deadline follows.
   if (!(c.period_us >= 1000 && c.period_us <= 20000)) {
-    return fail("invalid gateway period");
+    if (throw_on_error) {
+      ThrowKey("[robot]", "period_us", c.period_us, "is outside [1000, 20000]");
+    }
+    return false;
   }
   // Every node's Driver Station view expires at command_timeout_us. The
   // gateway sends a Driver Station packet on its first tick at least
