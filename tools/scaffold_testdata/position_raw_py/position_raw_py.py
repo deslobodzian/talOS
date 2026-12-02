@@ -102,7 +102,9 @@ class PositionRawPy:
         elif live and not on_switch:
             # The push is bounded: a switch that never closes (a cut wire
             # reads open) would otherwise push into the stop while the
-            # button is held.
+            # button is held. The bound counts every push since the last
+            # zero or disable, so releasing and pressing again does not
+            # start a new one.
             self.push_ticks += 1
             if self.push_ticks > MAX_PUSH_TICKS:
                 # Pushed long enough to cross the travel: no switch.

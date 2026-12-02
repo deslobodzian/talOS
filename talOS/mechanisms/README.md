@@ -268,7 +268,9 @@ placeholders sized for the simulation; set each for your mechanism:
   rotations to the switch in about half a second; `kMaxPushTicks` allows
   twice that. On your mechanism, time a push across the full travel at
   `kHomingVolts` and allow about twice that, in ticks of the subsystem's
-  `period_us`.
+  `period_us`. The bound counts every push since the last zero or
+  disable: releasing the button and pressing again does not start a new
+  one.
 - **A stuck switch is caught early.** A switch stuck or shorted closed
   with the arm mid-travel at power-on zeroes the arm there, and Motion
   Magic would then take it up to `kMaxRot` past the real top. So after
@@ -296,9 +298,11 @@ placeholders sized for the simulation; set each for your mechanism:
 The subsystem file has no `[arm]` table, and the `Next:` simulation block
 no `[subsystems.arm.arm]`: those keys are the library's parameters, and
 the launcher refuses a key no node reads. `node_test.cc` carries the node
-test matrix, with goals inside the travel, and five tests of the node's
+test matrix, with goals inside the travel, and six tests of the node's
 own homing and limits: `HomingThatNeverReachesTheSwitchFails`,
-`FailureLatchesUntilDisabled`, `StuckSwitchStopsWithinTheMargin`,
+`FailureLatchesUntilDisabled`, `ShortPressesShareOnePushBound` (five
+0.3 s presses push for at most `kMaxPushTicks` in all),
+`StuckSwitchStopsWithinTheMargin`,
 `GoalOutsideTheTravelClampsToIt` (goals of 5.0 and -1.0 demand 2.0 and 0)
 and `ZeroWaitsForRest` (no zero while the motor still moves on the
 switch). The

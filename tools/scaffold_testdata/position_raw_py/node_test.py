@@ -264,6 +264,25 @@ class PositionRawPyTest(unittest.TestCase):
         self.hold(1.0, 0.04)
         self.assertEqual(self.mode(), talos.Mode.VOLTAGE)
 
+    # REQ-DEV-01: the push bound counts every press since the last zero or
+    # disable. Short presses, each released before the bound, must not add
+    # up to more than MAX_PUSH_TICKS of pushing into the stop with a cut
+    # wire.
+    def test_short_presses_share_one_push_bound(self):
+        self.start_off_home()  # the switch never closes, as with a cut wire
+        self.teleop()
+        pushing_ticks = 0
+        for _ in range(5):
+            for _ in range(15):  # a 0.3 s press
+                self.hold(1.0, 0.02)
+                if self.mode() == talos.Mode.VOLTAGE:
+                    pushing_ticks += 1
+            self.sim.release_target(PositionRawPyTarget, "position_raw_py", "teleop")
+            self.sim.step(0.04)
+        # MAX_PUSH_TICKS, across all five presses.
+        self.assertLessEqual(pushing_ticks, 50)
+        self.assertEqual(self.state().homing, PositionRawPyHoming.FAILED)
+
     # REQ-DEV-01
     def test_stuck_switch_stops_within_the_margin(self):
         self.hw.ideal_motors()

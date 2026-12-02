@@ -322,6 +322,25 @@ TEST_F(PositionRawCppTest, FailureLatchesUntilDisabled) {
   EXPECT_EQ(Request(), Mode::kVoltage);
 }
 
+// REQ-DEV-01: the push bound counts every press since the last zero or
+// disable. Short presses, each released before the bound, must not add up
+// to more than kMaxPushTicks of pushing into the stop with a cut wire.
+TEST_F(PositionRawCppTest, ShortPressesShareOnePushBound) {
+  StartOffHome();  // the switch never closes, as with a cut wire
+  Teleop();
+  int pushing_ticks = 0;
+  for (int press = 0; press < 5; ++press) {
+    for (int tick = 0; tick < 15; ++tick) {  // a 0.3 s press
+      Hold(1.0, 20ms);
+      if (Request() == Mode::kVoltage) ++pushing_ticks;
+    }
+    ReleaseTarget<Target>(sim, "position_raw_cpp", "teleop");
+    sim.step(40ms);
+  }
+  EXPECT_LE(pushing_ticks, 50);  // kMaxPushTicks, across all five presses
+  EXPECT_EQ(Latest().homing(), PositionRawCppHoming::FAILED);
+}
+
 // REQ-DEV-01
 TEST_F(PositionRawCppTest, StuckSwitchStopsWithinTheMargin) {
   hw.ideal_motors();

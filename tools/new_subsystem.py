@@ -559,6 +559,8 @@ class @PASCAL@ {
     } else if (live && !on_switch) {
       // The push is bounded: a switch that never closes (a cut wire reads
       // open) would otherwise push into the stop while the button is held.
+      // The bound counts every push since the last zero or disable, so
+      // releasing and pressing again does not start a new one.
       if (++push_ticks_ > kMaxPushTicks) {
         failed_ = true;  // pushed long enough to cross the travel: no switch
       } else {
@@ -1030,6 +1032,25 @@ TEST_F(@PASCAL@Test, FailureLatchesUntilDisabled) {
   EXPECT_EQ(Request(), Mode::kVoltage);
 }
 
+// REQ-DEV-01: the push bound counts every press since the last zero or
+// disable. Short presses, each released before the bound, must not add up
+// to more than kMaxPushTicks of pushing into the stop with a cut wire.
+TEST_F(@PASCAL@Test, ShortPressesShareOnePushBound) {
+  StartOffHome();  // the switch never closes, as with a cut wire
+  Teleop();
+  int pushing_ticks = 0;
+  for (int press = 0; press < 5; ++press) {
+    for (int tick = 0; tick < 15; ++tick) {  // a 0.3 s press
+      Hold(1.0, 20ms);
+      if (Request() == Mode::kVoltage) ++pushing_ticks;
+    }
+    ReleaseTarget<Target>(sim, "@NAME@", "teleop");
+    sim.step(40ms);
+  }
+  EXPECT_LE(pushing_ticks, 50);  // kMaxPushTicks, across all five presses
+  EXPECT_EQ(Latest().homing(), @PASCAL@Homing::FAILED);
+}
+
 // REQ-DEV-01
 TEST_F(@PASCAL@Test, StuckSwitchStopsWithinTheMargin) {
   hw.ideal_motors();
@@ -1416,7 +1437,9 @@ class @PASCAL@:
         elif live and not on_switch:
             # The push is bounded: a switch that never closes (a cut wire
             # reads open) would otherwise push into the stop while the
-            # button is held.
+            # button is held. The bound counts every push since the last
+            # zero or disable, so releasing and pressing again does not
+            # start a new one.
             self.push_ticks += 1
             if self.push_ticks > MAX_PUSH_TICKS:
                 # Pushed long enough to cross the travel: no switch.
@@ -1781,6 +1804,25 @@ PY_POSITION_RAW_TESTS = '''
         self.teleop()  # enabled again: a new homing run
         self.hold(1.0, 0.04)
         self.assertEqual(self.mode(), talos.Mode.VOLTAGE)
+
+    # REQ-DEV-01: the push bound counts every press since the last zero or
+    # disable. Short presses, each released before the bound, must not add
+    # up to more than MAX_PUSH_TICKS of pushing into the stop with a cut
+    # wire.
+    def test_short_presses_share_one_push_bound(self):
+        self.start_off_home()  # the switch never closes, as with a cut wire
+        self.teleop()
+        pushing_ticks = 0
+        for _ in range(5):
+            for _ in range(15):  # a 0.3 s press
+                self.hold(1.0, 0.02)
+                if self.mode() == talos.Mode.VOLTAGE:
+                    pushing_ticks += 1
+            self.sim.release_target(@PASCAL@Target, "@NAME@", "teleop")
+            self.sim.step(0.04)
+        # MAX_PUSH_TICKS, across all five presses.
+        self.assertLessEqual(pushing_ticks, 50)
+        self.assertEqual(self.state().homing, @PASCAL@Homing.FAILED)
 
     # REQ-DEV-01
     def test_stuck_switch_stops_within_the_margin(self):
