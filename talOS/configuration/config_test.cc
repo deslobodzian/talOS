@@ -280,8 +280,21 @@ dio_b = 4
   ExpectRejected("[robot]\nperiod_us = 500\n");
   ExpectRejected(
       "[subsystems.test.sensors.s]\ncan_id = 20\noffset_rot = 0.5\n");
-  ExpectRejected(
-      "[subsystems.test.motors.m2]\ncan_id = 2\nslot0 = { p = -0.5 }\n");
+  // A refused gain names its motor, slot, key and value.
+  for (const auto& [body, named] :
+       {std::pair{"slot0 = { p = -0.5 }\n", "slot0.p = -0.5"},
+        std::pair{"slot2 = { g = -0.25 }\n", "slot2.g = -0.25"}}) {
+    const std::string config =
+        std::string("[subsystems.test.motors.m2]\ncan_id = 2\n") + body;
+    try {
+      static_cast<void>(Parse(config));
+      ADD_FAILURE() << "accepted:\n" << config;
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      EXPECT_NE(what.find("m2"), std::string::npos) << what;
+      EXPECT_NE(what.find(named), std::string::npos) << what;
+    }
+  }
   ExpectRejected(R"(
 [subsystems.test.sensors.imu]
 type = "Pigeon2"

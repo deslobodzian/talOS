@@ -4,6 +4,8 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -323,9 +325,21 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
           m.reverse_limit_switch <= LimitSwitch::kDisabled)) {
       return fail("unknown limit switch type");
     }
-    for (const auto& g : m.slots) {
-      for (double x : {g.p, g.i, g.d, g.s, g.v, g.a, g.g}) {
-        if (!(std::isfinite(x) && x >= 0)) return fail("invalid gain");
+    for (std::size_t slot = 0; slot < m.slots.size(); ++slot) {
+      const auto& g = m.slots[slot];
+      for (const auto& [key, x] :
+           {std::pair{'p', g.p}, std::pair{'i', g.i}, std::pair{'d', g.d},
+            std::pair{'s', g.s}, std::pair{'v', g.v}, std::pair{'a', g.a},
+            std::pair{'g', g.g}}) {
+        if (std::isfinite(x) && x >= 0) continue;
+        if (throw_on_error) {
+          std::ostringstream why;
+          why << "invalid gain for motor '" << m.name.str() << "': slot" << slot
+              << '.' << key << " = " << x
+              << " must be a finite number, 0 or more";
+          throw std::invalid_argument(why.str());
+        }
+        return false;
       }
       if (!(g.gravity_type <= GravityType::kArmCosine)) {
         return fail("unknown gravity type");
