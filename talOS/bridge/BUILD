@@ -145,7 +145,8 @@ cc_test(
 # Run() on real time and loopback UDP: the integration tier
 # (docs/TESTING.md §2), kept out of node_test's synthetic-time logic tests.
 # Its bounds are ratios of counts and event-driven waits; the wall-clock
-# StallMeter timing test lives in run_timing_test with `exclusive`.
+# bounds, host-qualified by StallMeter, live in run_timing_test with
+# `exclusive`.
 cc_test(
     name = "run_test",
     size = "medium",
@@ -178,6 +179,7 @@ cc_test(
         ":node_lib",
         ":node_test_support",
         "//talOS/hardware:merge",
+        "//talOS/introspection:registry",
         "//talOS/ipc",
         "//talOS/process",
         "//talOS/process:host_qualification",

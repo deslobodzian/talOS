@@ -27,8 +27,9 @@ talOS/bridge/hardware_node_test.cc clock 4 integration: the bridge over UDP loop
 talOS/bridge/hardware_node_test.cc sleep 1 integration: the bridge as a child process; State frames are resent 5 ms apart until it answers or exits
 talOS/bridge/node_test_support.h clock 6 integration helpers: the bridge over UDP loopback; kHangBound (10 s) deadlines only bound a hang
 talOS/bridge/node_test_support.h sleep 1 integration helpers: WaitFor polls 100 us apart a condition the bridge's Run() thread makes true without notifying the test
-talOS/bridge/run_test.cc clock 6 integration: Run() on the real clock; measures registry-progress gaps (stall timeout) and wakes per elapsed window (REQ-RT-20)
-talOS/bridge/run_test.cc sleep 1 integration: samples the registry row 1 ms apart for its gaps
+talOS/bridge/run_test.cc clock 2 integration: Run() on the real clock; counts wakes per elapsed window (REQ-RT-20)
+talOS/bridge/run_timing_test.cc clock 4 integration, host-qualified by StallMeter: Run() on the real clock; measures registry-progress gaps against the launcher's stall timeout (REQ-RT-18)
+talOS/bridge/run_timing_test.cc sleep 1 integration, host-qualified by StallMeter: samples the registry row 1 ms apart for its gaps
 talOS/events/log/log_kill_test.cc clock 2 integration: kills a writer process mid-stream and checks records committed > 100 ms before SIGKILL survived, with StallMeter host qualification (REQ-OPS-31)
 talOS/events/log/log_kill_test.cc sleep 2 integration: child paces 200 Hz records and parent polls with a 10 s hang bound before SIGKILL
 talOS/events/log/log_test.cc clock 4 integration: the writer thread; Eventually's 10 s deadline only bounds a hang, and UncreatableLogFailsWithoutThrowing needs its periodic sync due
