@@ -812,6 +812,64 @@ TEST_F(ManifestTest, RejectsUnknownDeviceKeysInDefaults) {
   EXPECT_THROW(ParseRobotConfig(Robot()), std::invalid_argument);
 }
 
+// tools/check_commissioning.py finds robot configs by the `.toml` suffix, so
+// a robot config, include, subsystem or defaults file of another name would
+// load with nothing judging a commit that commissions it. Each is refused
+// naming the file; the same layout with `.toml` names loads.
+// REQ-DEV-33
+TEST_F(ManifestTest, RefusesAConfigFileWhoseNameDoesNotEndInToml) {
+  const auto layout = [this](std::string_view ext) {
+    const std::string e(ext);
+    Write("robot" + e, "include = \"base" + e +
+                           "\"\n[[subsystems]]\nname = \"arm\"\n"
+                           "path = \"subsystems/arm" +
+                           e + "\"\n");
+    Write("base" + e, "[robot]\ncommissioned = false\n");
+    Write("subsystems/arm" + e, "[subsystem]\nname = \"arm\"\ndefaults = \"d" +
+                                    e + "\"\n[motors.m]\ncan_id = 1\n");
+    Write("subsystems/d" + e, "[motors.m]\ninverted = false\n");
+    return (dir_ / ("robot" + e)).string();
+  };
+  ParseRobotConfig(layout(".toml"));
+  const auto expect_refused = [](const std::string& config,
+                                 const std::string& file) {
+    try {
+      ParseRobotConfig(config);
+      ADD_FAILURE() << file << " was read";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      EXPECT_NE(what.find(file), std::string::npos) << what;
+      EXPECT_NE(what.find(".toml"), std::string::npos) << what;
+    }
+  };
+  for (const std::string ext : {".conf", ".toml.in", ".TOML", ""}) {
+    SCOPED_TRACE(ext);
+    expect_refused(layout(ext), "robot" + ext);
+  }
+  // Each file a .toml robot config points at, in turn.
+  const std::string robot = layout(".toml");
+  Write("robot.toml",
+        "include = \"base.inc\"\n[[subsystems]]\nname = \"arm\"\n"
+        "path = \"subsystems/arm.toml\"\n");
+  Write("base.inc", "[robot]\ncommissioned = false\n");
+  expect_refused(robot, "base.inc");
+  Write("robot.toml",
+        "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.conf\"\n");
+  Write("subsystems/arm.conf", "[subsystem]\nname = \"arm\"\n");
+  expect_refused(robot, "subsystems/arm.conf");
+  Write("robot.toml",
+        "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n"
+        "defaults = \"subsystems/d.txt\"\n");
+  Write("subsystems/d.txt", "[motors.m]\ninverted = false\n");
+  expect_refused(robot, "subsystems/d.txt");
+  Write("robot.toml",
+        "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n");
+  Write("subsystems/arm.toml",
+        "[subsystem]\nname = \"arm\"\ndefaults = \"d.txt\"\n"
+        "[motors.m]\ncan_id = 1\n");
+  expect_refused(robot, "subsystems/d.txt");
+}
+
 // `[target]` for `[targets]` would otherwise parse as a node parameter and
 // leave the subsystem on the default target policy.
 // REQ-CONTRACT-10
