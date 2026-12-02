@@ -53,6 +53,10 @@
 # Each lint runs whatever the others find and prints its own output, then
 # `source-lints: <lint> ok` or `source-lints: <lint> FAILED`.
 #
+# The lints run under $TALOS_PYTHON when it is set (an interpreter path:
+# //tools:source_lints_test passes the Python Bazel gave it, so the test
+# does not depend on the host's `python3`), else under `python3`.
+#
 # Exit: 0 every lint passed, 1 one failed, 2 a usage error or the workspace
 # is unreachable.
 set -uo pipefail
@@ -70,6 +74,7 @@ fi
 cd "$(dirname "${BASH_SOURCE[0]}")/.." ||
   { echo "source-lints: cannot enter the workspace" >&2; exit 2; }
 
+python="${TALOS_PYTHON:-python3}"
 failed=0
 lint() {  # lint NAME COMMAND...
   local name="$1"
@@ -82,17 +87,17 @@ lint() {  # lint NAME COMMAND...
   fi
 }
 
-lint test-time python3 tools/lint_test_time.py
-lint testing-rules python3 tools/check_testing_rules.py
-lint links python3 tools/check_links.py
-lint trace python3 tools/trace.py --check ${base:+--base "$base"}
-lint node-matrix python3 tools/check_node_matrix.py \
+lint test-time "$python" tools/lint_test_time.py
+lint testing-rules "$python" tools/check_testing_rules.py
+lint links "$python" tools/check_links.py
+lint trace "$python" tools/trace.py --check ${base:+--base "$base"}
+lint node-matrix "$python" tools/check_node_matrix.py \
   --baseline tools/check_node_matrix_baseline.txt
-lint deps python3 tools/check_deps_listed.py
-lint layers-src python3 tools/check_layers.py --source-only
-lint wire-byte-order python3 tools/check_wire_byte_order.py
+lint deps "$python" tools/check_deps_listed.py
+lint layers-src "$python" tools/check_layers.py --source-only
+lint wire-byte-order "$python" tools/check_wire_byte_order.py
 if [ -n "$base" ]; then
-  lint commissioning python3 tools/check_commissioning.py --base "$base"
+  lint commissioning "$python" tools/check_commissioning.py --base "$base"
 else
   echo "source-lints: commissioning not run (no --base)"
 fi

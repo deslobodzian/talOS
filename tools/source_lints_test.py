@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -107,6 +108,16 @@ class SourceLintsTest(unittest.TestCase):
             GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t",
             GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
             GIT_COMMITTER_EMAIL="t@example.com")
+        # The lints run under this test's own Python, not whatever
+        # `python3` the host has (macOS's is 3.9, without tomllib): a
+        # `python3` on PATH that refuses to run proves it.
+        stub = os.path.join(tmpl.name, "bin", "python3")
+        put(tmpl.name, "bin/python3",
+            "#!/bin/sh\necho 'host python3 used' >&2\nexit 97\n")
+        os.chmod(stub, 0o755)
+        cls.env["PATH"] = (os.path.dirname(stub) + os.pathsep +
+                           cls.env.get("PATH", ""))
+        cls.env["TALOS_PYTHON"] = sys.executable
         cls.template = os.path.join(os.path.realpath(tmpl.name), "repo")
         for tool in TOOLS:
             dest = os.path.join(cls.template, "tools", tool)
