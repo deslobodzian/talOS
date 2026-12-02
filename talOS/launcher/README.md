@@ -1002,9 +1002,9 @@ pass looks at every one.
 
 ### Restart latency
 
-No dated measurement of this path is recorded
-([BENCH_RESULTS.md](../../docs/BENCH_RESULTS.md#date-not-recorded) has only
-its macOS stalls under disk load, INC-3). What the code fixes is the
+Dated measurements of this path are in
+[BENCH_RESULTS.md](../../docs/BENCH_RESULTS.md#2026-11-22) (INC-3: the Mac
+mini's idle median and the stall under disk load). What the code fixes is the
 backoff before the `fork` ([restarts](#restarts): none for a critical member's
 first crash in the window, else 50 ms doubling to 1 s) and one `period_us`
 from the restarted run's `run()` to its first tick, whose flush sends the
