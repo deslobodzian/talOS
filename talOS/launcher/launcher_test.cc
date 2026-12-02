@@ -4249,9 +4249,10 @@ TEST(LauncherSessions, RetentionKeepsAnotherNamespacesRunningSession) {
   // one: its namespace's session lock, then its session directory, then an
   // unfinished manifest and an event log. A running one reports on `ready`,
   // then runs until `release` closes; the other dies at once, as a killed
-  // launcher does.
-  const std::string other_namespace =
-      "talos_launcher_test_other_" + std::to_string(::getpid());
+  // launcher does. The namespace is named under this run's TEST_TMPDIR, not
+  // after the pid: Bazel's sandbox gives each run its own pid namespace, where
+  // the pid repeats, while the namespace's lock lives in the host's /dev/shm.
+  const std::string other_namespace = TempPath("other_namespace");
   const auto launch = [&](int id, bool runs) {
     const pid_t child = ::fork();
     if (child != 0) return child;
