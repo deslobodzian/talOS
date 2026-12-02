@@ -18,7 +18,8 @@ Tables are built once (fixed-capacity storage, 32 rows for `ShotTable`);
 `ShotTable::at`, the `TargetSolver` solves and `ReadinessGate::Update`
 never allocate (the solves are checked with `AllocationProbe`) and never
 return NaN. Bad configuration throws `std::invalid_argument` from the constructor,
-naming the key or row.
+naming the key or the row at fault (a table with no rows or too many says so,
+with the count and the capacity).
 
 ## Frames, signs, units
 

@@ -48,8 +48,8 @@ constexpr std::string_view ToString(TableError error) {
   return "unknown";
 }
 
-// The first problem Validate found, and the index of the row it is in (0 for
-// kEmpty and kTooManyRows).
+// The first problem Validate found, and the index of the row it is in (0, and
+// meaningless, for kEmpty and kTooManyRows, which no row causes).
 struct TableCheck {
   TableError error = TableError::kNone;
   std::size_t row_index = 0;
@@ -96,13 +96,26 @@ class InterpolatingTable {
     return {};
   }
 
-  // Throws std::invalid_argument naming the row and the problem.
+  // Throws std::invalid_argument naming the problem: the row it is in, or,
+  // for no rows or too many, the row count (and the capacity).
   explicit InterpolatingTable(std::span<const Row> rows) {
     const TableCheck check = Validate(rows);
-    if (check.error != TableError::kNone) {
-      throw std::invalid_argument("interpolating table: row " +
-                                  std::to_string(check.row_index) + ": " +
-                                  std::string(ToString(check.error)));
+    switch (check.error) {
+      case TableError::kNone:
+        break;
+      case TableError::kEmpty:
+        throw std::invalid_argument("interpolating table: no rows");
+      case TableError::kTooManyRows:
+        throw std::invalid_argument(
+            "interpolating table: " + std::to_string(rows.size()) +
+            " rows where at most " + std::to_string(kCapacity) + " fit");
+      case TableError::kNonFiniteKey:
+      case TableError::kNonFiniteValue:
+      case TableError::kUnsorted:
+      case TableError::kDuplicateKey:
+        throw std::invalid_argument("interpolating table: row " +
+                                    std::to_string(check.row_index) + ": " +
+                                    std::string(ToString(check.error)));
     }
     std::copy(rows.begin(), rows.end(), rows_.begin());
     count_ = rows.size();
