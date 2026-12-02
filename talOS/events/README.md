@@ -425,11 +425,27 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   its timer's next deadline is on its live phase and the deadlines between
   never fire
   (`InputReplay.ALateFiringReplaysOnceWithItsCyclesOnItsPhase`).
-  A drain the program's loop cannot take whole (more than its
-  `max_messages_per_tick` of a topic, or two messages of a topic every
-  watcher reads latest-value only) is split over drains at its instant
-  where the live drain ended. So
-  each handler sees the values it saw live, and its `event_time` too,
+  A drain is split over drains at its instant by its receipts
+  (`RecordedDrain::receipts`): every readable `.tlog` version (7 and 8)
+  records each receipt as its own `MESSAGE` record naming its watcher,
+  sequence and dropped count, so the log always says which watcher took
+  what (a log that lost records ends the replay before the loss, below). A
+  replayed drain ends before a receipt that a latest-value watcher would
+  take again or a sequence watcher would take past the replayed loop's
+  `max_messages_per_tick`, and each message goes out before the drain
+  holding the first receipt of it or of a later message of its topic. So
+  where a topic's two watchers took different messages in one live drain (a
+  latest-value watcher a later one than its sequence watcher, stopped at
+  the cap, took), each takes there the message it took live, with its
+  sequence and dropped count, and the sequence watcher takes the rest in
+  the drains after, in the live order of their handlers. A live drain whose
+  every message went out with an earlier one (a watcher taking what another
+  took first) runs in its place too, and one the live loop made at once
+  after the drain before it (`RecordedDrain::follows`) runs at its own
+  instant with nothing between, since the replayed loop's dispatches take
+  no time and it would otherwise drain what was left out at the earlier
+  instant (`InputReplay.EachWatcherOfATopicWatchedTwiceTakesWhatItTookLive`).
+  So each handler sees the values it saw live, and its `event_time` too,
   except:
   - a message published during the wake-up latency past a deadline and
     drained live before that timer is published, and stamped, at the
@@ -445,13 +461,11 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
     periods it missed;
   - a watcher of a topic the program also sends sees what the replayed
     program sends, not what the log recorded;
-  - a topic watched twice whose sequence watcher stopped at its cap in a
-    drain in which its latest-value watcher took a later message replays
-    that drain split at the cap: its latest-value watcher takes the last
-    message the sequence watcher took there, not the later one it took
-    live (nor that one's sequence and dropped count), which reaches it in
-    another drain at that instant, and the drains after it hold other
-    counts;
+  - a message that became readable during a live drain, after a
+    latest-value watcher of its topic had its turn, and that a later
+    watcher of the topic took in that drain, reaches the latest-value
+    watcher in that replayed drain, in place of or after the message it
+    took live: the replayed loop's watchers of a topic share one channel;
   - the order holds only for each recorded firing the replayed loop makes at
     its recorded deadline: a timer a handler armed relative to its `now()`
     fires a dispatch latency earlier (below), and a restarted program's

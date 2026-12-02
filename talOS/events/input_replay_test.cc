@@ -3956,6 +3956,8 @@ struct LiveDispatch {
   int value{0};
   // A firing's send on the program's sender (WriteLiveLog), when not 0.
   int sent{0};
+  // A message's Context::dropped: what its watcher skipped before it.
+  std::uint64_t dropped{0};
 };
 
 // Writes `run` as Probe's live log in `dir`, as RealtimeEventLoop's
@@ -4129,7 +4131,8 @@ void WriteLiveLog(const std::string& dir, const std::vector<LiveDispatch>& run,
         .now = live.now,
         .publish_time = firing ? MonotonicTime{} : live.published,
         .sequence =
-            firing ? std::max<std::uint64_t>(live.sequence, 1) : live.sequence};
+            firing ? std::max<std::uint64_t>(live.sequence, 1) : live.sequence,
+        .dropped = firing ? 0 : live.dropped};
     writer.dispatch(context, firing ? std::span<const std::byte>{}
                                     : std::as_bytes(std::span{&message, 1}));
     if (live.sent != 0 && sender != manifest.end()) {
@@ -4329,18 +4332,22 @@ constexpr std::array<Duration, 2> kShapedPeriods = {1ms, 2ms};
 constexpr std::uint16_t kShapedTimers = 2;
 
 // One dispatch as a generated program saw it: what ProbeSeen holds, its
-// event_time (a firing's deadline; a message's drain) and a firing's
-// Context::sequence, the periods it counted (0 for a message).
+// event_time (a firing's deadline; a message's drain), a firing's
+// Context::sequence, the periods it counted (0 for a message), and a
+// message's Context::sequence and dropped (0 for a firing).
 struct ShapedSeen {
   ProbeSeen seen;
   std::int64_t event_ns{0};
   std::uint64_t cycles{0};
+  std::uint64_t sequence{0};
+  std::uint64_t dropped{0};
   bool operator==(const ShapedSeen&) const = default;
 };
 
 std::ostream& operator<<(std::ostream& out, const ShapedSeen& seen) {
   return out << seen.seen << " at " << seen.event_ns << " cycles "
-             << seen.cycles;
+             << seen.cycles << " sequence " << seen.sequence << " dropped "
+             << seen.dropped;
 }
 
 template <typename L, std::size_t kLayout>
@@ -4395,7 +4402,10 @@ class Shaped {
                   const EventsTest::SensorMessage& message) {
     values_.at(context.source_id - kShapedTimers) = message.sensor_id();
     seen.push_back({{context.source_id, message.sensor_id(), values_},
-                    context.event_time.nanos()});
+                    context.event_time.nanos(),
+                    0,
+                    context.sequence,
+                    context.dropped});
   }
 
   std::array<Timer<L>, 2> ticks_;
@@ -4551,10 +4561,11 @@ std::vector<ShapedLog> GenerateShapedRun(const Layout& layout, std::size_t cap,
             ++newest;
           }
           if (newest == unread) continue;
+          const std::uint64_t skipped = newest - 1 - unread;
           unread = newest;
           const Pending& message = topic[newest - 1];
           dispatch({source, tick, now, message.published, message.sequence,
-                    message.value});
+                    message.value, 0, skipped});
           continue;
         }
         const bool prompt = layout.at(w).reads == Reads::kPrompt;
@@ -4771,28 +4782,36 @@ void ExpectShapedRunsReplayAsRecorded(std::size_t layout, std::size_t small_cap,
     Mask(masked, live, replayed);
     const auto differs = std::mismatch(live.begin(), live.end(),
                                        replayed.begin(), replayed.end());
-    ASSERT_EQ(replayed, live) << "first difference at dispatch "
-                              << std::distance(live.begin(), differs.first);
+    const auto first = std::distance(live.begin(), differs.first);
+    std::ostringstream around;
+    for (auto k = std::max<std::ptrdiff_t>(first - 6, 0); k < first + 6; ++k) {
+      const auto at = static_cast<std::size_t>(k);
+      around << "\n  " << k << " live ";
+      if (at < live.size()) around << live[at];
+      around << " | replayed ";
+      if (at < replayed.size()) around << replayed[at];
+    }
+    ASSERT_EQ(replayed, live)
+        << "first difference at dispatch " << first << ":" << around.str();
   }
   std::filesystem::remove_all(dir);
 }
 
 // Generated realtime-shaped runs replay as recorded: every dispatch in its
 // recorded order, every watcher's value as its handler saw it, each
-// firing's cycles, and each dispatch's event_time but where replay runs a
-// drain before the deadline it ran after live. The runs hold drains that
-// stop at the cap, a latest-value topic twice in one recorded drain, a
-// topic watched twice, two timers due at one instant and backstop drains,
-// and, under POLL, poll ticks' drains; a topic the program sends and
-// watches, which replay does not feed but the program's own sends reach in
-// the recorded drains; a restarted program, which replays as one run on its
-// first run's timeline; and firings a period or more late, each made once,
-// as recorded, with the deadlines it coalesced made by none. The topic
-// watched twice runs on the cap of 64 only: where
-// its sequence watcher stops at a smaller cap in a drain in which its
-// latest-value watcher took a later message, replay splits the drain at
-// that cap counting every message of the topic, so the latest-value watcher
-// takes an earlier one than it did live (seed 1 at cap 2).
+// firing's cycles, each receipt's sequence and dropped count, and each
+// dispatch's event_time but where replay runs a drain before the deadline
+// it ran after live. The runs hold drains that stop at the cap, a
+// latest-value topic twice in one recorded drain, a topic watched twice
+// (at caps 2, 3 and 64: its sequence watcher stops at the cap in drains in
+// which its latest-value watcher takes a later message, and takes the rest
+// in the drains the live loop made at once after), two timers due at one
+// instant and backstop drains, and, under POLL, poll ticks' drains; a topic
+// the program sends and watches, which replay does not feed but the
+// program's own sends reach in the recorded drains; a restarted program,
+// which replays as one run on its first run's timeline; and firings a
+// period or more late, each made once, as recorded, with the deadlines it
+// coalesced made by none.
 // REQ-OPS-14
 TEST(InputReplay, GeneratedRunsOfEveryDrainShapeReplayAsRecorded) {
   {
@@ -4804,8 +4823,16 @@ TEST(InputReplay, GeneratedRunsOfEveryDrainShapeReplayAsRecorded) {
     ExpectShapedRunsReplayAsRecorded<LatestLast>(1, 2);
   }
   {
-    SCOPED_TRACE("a topic watched twice");
-    ExpectShapedRunsReplayAsRecorded<WatchedTwice>(2, 64);
+    SCOPED_TRACE("a topic watched twice, cap 2");
+    ExpectShapedRunsReplayAsRecorded<WatchedTwice>(2, 2);
+  }
+  {
+    SCOPED_TRACE("a topic watched twice, cap 3");
+    ExpectShapedRunsReplayAsRecorded<WatchedTwice>(2, 3);
+  }
+  {
+    SCOPED_TRACE("a topic watched twice after a quiet topic, cap 2");
+    ExpectShapedRunsReplayAsRecorded<QuietFirst>(3, 2);
   }
   {
     SCOPED_TRACE("latest, sequence, quiet, under POLL");
@@ -4837,7 +4864,7 @@ TEST(InputReplay, GeneratedRunsOfEveryDrainShapeReplayAsRecorded) {
   {
     SCOPED_TRACE("a topic watched twice, restarted, with late firings");
     ExpectShapedRunsReplayAsRecorded<WatchedTwice>(
-        2, 64, {.restart = true, .late = true});
+        2, 3, {.restart = true, .late = true});
   }
 }
 
@@ -4865,6 +4892,59 @@ TEST(InputReplay, ATopicWatchedTwiceKeepsTheDrainsOfOneTimerPassApart) {
   const std::vector<ShapedSeen> live = LiveOf<QuietFirst>(dir);
   ASSERT_EQ(live.size(), run.size());
   EXPECT_EQ(ReplayedOf<QuietFirst>(dir, 2), live);
+  std::filesystem::remove_all(dir);
+}
+
+// A topic watched twice, by a latest-value watcher (source 2) and a prompt
+// callback (3), on a cap of 2: in one drain the latest-value watcher takes
+// the fifth message, skipping four, before the callback takes the first
+// two; the callback takes the rest two at a time in the drains after. Rows:
+// a wake, followed at once by a drain in which the latest-value watcher
+// takes a sixth message published meanwhile, and the callback stops at the
+// cap again, the drain after it taking the rest; and one timer pass of
+// three drains. Replayed, each watcher sees the values, sequences and
+// dropped counts it saw live, in the live order of the two handlers.
+// REQ-OPS-14
+TEST(InputReplay, EachWatcherOfATopicWatchedTwiceTakesWhatItTookLive) {
+  const std::string dir = TempDir("watched_twice_capped");
+  const auto at = [](Duration offset) { return kOrigin + offset; };
+  struct Row {
+    const char* name;
+    std::vector<LiveDispatch> run;
+  };
+  const std::vector<Row> rows = {
+      {"a wake and the drains it made at once",
+       {{0, at(1ms), at(1005us)},
+        {2, at(1400us), at(1400us), at(1340us), 4, 5, 0, 4},
+        {3, at(1100us), at(1401us), at(1100us), 0, 1},
+        {3, at(1150us), at(1402us), at(1150us), 1, 2},
+        {2, at(1405us), at(1405us), at(1403us), 5, 6},
+        {3, at(1200us), at(1406us), at(1200us), 2, 3},
+        {3, at(1300us), at(1407us), at(1300us), 3, 4},
+        {3, at(1340us), at(1410us), at(1340us), 4, 5},
+        {3, at(1403us), at(1411us), at(1403us), 5, 6},
+        {0, at(2ms), at(2005us)},
+        {1, at(2ms), at(2006us)}}},
+      {"a timer pass",
+       {{0, at(1ms), at(1005us)},
+        {2, at(2ms), at(2001us), at(1340us), 4, 5, 0, 4},
+        {3, at(2ms), at(2002us), at(1100us), 0, 1},
+        {3, at(2ms), at(2003us), at(1150us), 1, 2},
+        {3, at(2ms), at(2004us), at(1200us), 2, 3},
+        {3, at(2ms), at(2005us), at(1300us), 3, 4},
+        {3, at(2ms), at(2006us), at(1340us), 4, 5},
+        {0, at(2ms), at(2008us)},
+        {1, at(2ms), at(2009us)}}},
+  };
+  for (const Row& row : rows) {
+    SCOPED_TRACE(row.name);
+    WriteLiveLog<WatchedTwice>(dir, row.run);
+    const std::vector<ShapedSeen> live = LiveOf<WatchedTwice>(dir);
+    ASSERT_EQ(live.size(), row.run.size());
+    ASSERT_EQ(live.at(1).seen.value, 5);
+    ASSERT_EQ(live.at(1).dropped, 4U);
+    EXPECT_EQ(ReplayedOf<WatchedTwice>(dir, 2), live);
+  }
   std::filesystem::remove_all(dir);
 }
 
@@ -4900,10 +4980,10 @@ TEST(InputReplay, CountsTheRecordedFiringsItCouldNotMake) {
 // with the message its latest-value watcher took in the first) does not
 // hold back the firings recorded after it: each is still made, or counted
 // when it cannot be, here an off-phase firing at 2.5 ms after the last
-// drain. Feeding nothing, such a drain dispatches nothing either way; what
-// it changes is whether the firings after it are made from the recording
-// or left to the loop's clock, which makes the same dispatches but cannot
-// tell a firing it did not make.
+// drain. Such a drain feeds nothing: it runs in its place, its callback
+// taking what went out before. Skipped, the firings after it would be left
+// to the loop's clock, which makes the same dispatches but cannot tell a
+// firing it did not make.
 // REQ-OPS-14
 TEST(InputReplay, AFiringAfterADrainThatFeedsNothingIsStillJudged) {
   const std::string dir = TempDir("empty_drain");
