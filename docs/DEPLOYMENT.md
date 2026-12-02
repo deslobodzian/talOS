@@ -68,7 +68,7 @@ It writes the bundle directory `bazel-bin/<package>/<name>/`
 | `lib/` | any shared libraries C++ nodes link, one copy per name; no C++ WPILib libraries are staged. `talos_cc_node` binaries carry the rpath `@loader_path/../lib` (macOS) or `$ORIGIN/../lib` (Linux) |
 | `studio/` | with `studio_bridge` and `studio_webroot` only: the bridge binary (`studio/studio_bridge`) and the site it serves (`studio/webroot/`) |
 | `config/` | the robot config and every file it reads (`include`, `path`, `defaults`), at the same paths relative to each other as in the source tree |
-| `bundle_manifest.toml` | node names, targets, binaries, each binary's SHA-256 (`binary_sha256`), languages, config SHA-256; in a stamped build `git_revision` and `git_dirty` (and, when a separate robot repository is built against a talOS git checkout, `talos_git_revision` and `talos_git_dirty`); from a `testonly` `talos_bundle`, `testonly = true` ([install](#on-the-main-processor) refuses it); with Studio, a `[studio]` table naming its bridge (path, SHA-256, label) and webroot |
+| `bundle_manifest.toml` | node names, targets, binaries, each binary's SHA-256 (`binary_sha256`), languages, config SHA-256; in a stamped build `git_revision` and `git_dirty` (and, when a separate robot repository is built against a talOS git checkout, `talos_git_revision` and `talos_git_dirty`); from a `testonly` `talos_bundle`, `testonly = true` ([install](#on-the-main-processor) refuses it); with Studio, a `[studio]` table with its bridge's path (`bridge`), SHA-256 (`bridge_sha256`) and label spellings (`targets`), and its `webroot` |
 
 The bundle holds no symlinks. Bazel may restore a tree artifact from its
 disk or remote cache with each symlink in it replaced by a copy of its
