@@ -123,6 +123,9 @@ A subsystem whose binary's `--describe` gives another name runs under that
 name, without its `[subsystems.<name>]` table or target policy: the launch
 warns naming the subsystem, and refuses it under
 `[robot] require_target_coverage`, whose coverage check it would escape.
+Every graph finding names such a node by its subsystem, followed by `(its
+binary describes itself as '<name>')`; the checks judge the name it runs
+under.
 
 Message types are PascalCase in the package's FlatBuffers namespace
 (`shooter::ShooterTarget`); fields are `snake_case` with the unit in the name

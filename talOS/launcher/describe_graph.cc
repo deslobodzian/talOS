@@ -1020,7 +1020,8 @@ std::vector<naming::Diagnostic> DescribeGraph(
         }
       }
       shapes.push_back({described.declared.name, described.declared.target,
-                        std::move(sources), spec.name == kHardwareNodeName});
+                        std::move(sources), spec.name == kHardwareNodeName,
+                        spec.name});
       if (described.declared.name != described.roster_name) {
         // A subsystem's node runs under the name it was built with, so it
         // reads another subsystem's table (none: not its period_us, params

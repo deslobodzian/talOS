@@ -898,6 +898,11 @@ TEST(DescribeGraphUnitTest, TheHwWriterExemptionFollowsTheRosterSlot) {
   ASSERT_EQ(described.size(), 1U);
   ASSERT_TRUE(described[0].answered);
   EXPECT_TRUE(hw_writer_error(impostor_findings));
+  // Named by its [subsystems.<name>] key, and by what it calls itself.
+  EXPECT_NE(FindingAbout(impostor_findings, "/hw/state",
+                         "is written by 'alpha' (its binary describes itself "
+                         "as 'hardware_node')"),
+            nullptr);
   EXPECT_NE(FindingAbout(impostor_findings, "alpha", "hardware_node"), nullptr);
   std::filesystem::remove_all(dir);
 }

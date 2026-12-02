@@ -761,6 +761,60 @@ TEST(LintGraph, UntargetedOutputsWarnAndErrorUnderTargetCoverage) {
   }
 }
 
+// A finding names a node by the roster's name for it, its [subsystems.<name>]
+// key, and adds the name its binary describes itself as when the two differ:
+// the user finds the first in the config, and the lint judged the second.
+// REQ-SAFE-27, REQ-CONTRACT-09
+TEST(LintGraph, AFindingNamesANodeByItsRosterName) {
+  NodeShape alpha{
+      "beta",
+      "//robot/beta:node",
+      {Sender("/hw/state"), Sender("/alpha/state"),
+       Sender(HardwareRequestTopic("beta"), 32,
+              kSourceFlagHardwareRequest | kSourceFlagUntargetedOutputs),
+       LaneRead("/lift/target/teleop")}};
+  alpha.roster_name = "alpha";
+  const std::vector<NodeShape> nodes = {
+      alpha,
+      {"gamma", "//robot/gamma:node", {Sender("/alpha/state")}},
+      {"hardware_node",
+       "//talOS/bridge:hardware_node",
+       {Watcher("/hw/state"), Watcher("/alpha/state"),
+        Watcher(HardwareRequestTopic("beta"))},
+       /*hardware_bridge=*/true},
+  };
+  const auto diagnostics = LintGraph(nodes);
+
+  const auto* hw = Find(diagnostics, Severity::ERROR, "/hw/state");
+  ASSERT_NE(hw, nullptr) << Describe(diagnostics);
+  EXPECT_TRUE(Names(hw->message, "alpha") && Names(hw->message, "beta"))
+      << Describe(diagnostics);
+  const auto state = About(diagnostics, "/alpha/state");
+  const auto finding = [&state](std::string_view words) {
+    const auto it =
+        std::find_if(state.begin(), state.end(), [&](const Diagnostic& d) {
+          return d.message.find(words) != std::string::npos;
+        });
+    return it == state.end() ? std::string{} : it->message;
+  };
+  const std::string writers = finding("writers");
+  EXPECT_TRUE(Names(writers, "alpha") && Names(writers, "beta") &&
+              Names(writers, "gamma"))
+      << Describe(diagnostics);
+  EXPECT_NE(finding("published by 'alpha'"), "") << Describe(diagnostics);
+  // A finding about the node is about its roster name, and the remap it
+  // names is that subsystem's table.
+  EXPECT_TRUE(About(diagnostics, "beta").empty()) << Describe(diagnostics);
+  const auto about_alpha = About(diagnostics, "alpha");
+  EXPECT_EQ(about_alpha.size(), 2U) << Describe(diagnostics);
+  EXPECT_TRUE(std::any_of(about_alpha.begin(), about_alpha.end(),
+                          [](const Diagnostic& d) {
+                            return d.message.find("[subsystems.alpha.remap]") !=
+                                   std::string::npos;
+                          }))
+      << Describe(diagnostics);
+}
+
 // A node that writes its hardware request but reads no target lane never
 // drives (the flush holds its outputs neutral without a live Target), so the
 // lint warns, naming it, before anyone enables. A lane reader of its own, even
