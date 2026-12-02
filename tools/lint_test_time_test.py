@@ -4,6 +4,7 @@ import io
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from tools import lint_test_time
 
@@ -107,9 +108,14 @@ PY_FROM_THREADING_LOCK = "from threading import " + "Lock\n"
 PY_FROM_THREADING_MULTI = "from threading import Event, " + "RLock\n"
 
 
-def lint(files, allowlist=""):
+def lint(files, allowlist="", frozen=None):
+    """Lints in-memory `files`; `frozen` stands in for the frozen baseline
+    (none frozen by default)."""
     out = io.StringIO()
-    failures = lint_test_time.lint(sorted(files), files.get, allowlist, out)
+    with mock.patch.object(lint_test_time, "FROZEN_BASELINE", frozen or {},
+                           create=True):
+        failures = lint_test_time.lint(sorted(files), files.get, allowlist,
+                                       out)
     return failures, out.getvalue()
 
 
@@ -319,7 +325,43 @@ class LintTestTimeTest(unittest.TestCase):
                  "beside a line with no count"),
                 (2, observed + observed, 1, "duplicate entry")):
             with self.subTest(hits=hits, allowlist=allowlist):
-                failures, out = lint({path: SLEEP * hits}, allowlist)
+                failures, out = lint({path: SLEEP * hits}, allowlist,
+                                     frozen={(path, "sleep"): 2})
+                self.assertEqual(failures, expected, out)
+                self.assertIn(said, out)
+
+    # AGENTS.md "Verification practice" 4 and 9: the baseline is closed. A
+    # new hit cannot be baselined, in a new file or by raising a frozen
+    # count; a baseline line may go, or become a reviewed line.
+    def test_the_baseline_only_shrinks_from_its_frozen_set(self):
+        path = "talOS/launcher/launcher_test.cc"
+        frozen = {(path, "sleep"): 2}
+        build = {"talOS/launcher/BUILD": (
+            'cc_test(\n    name = "launcher_test",\n'
+            '    srcs = ["launcher_test.cc"],\n'
+            '    tags = ["integration"],\n)\n')}
+        other = "talOS/launcher/other_test.cc"
+        for name, files, allowlist, expected, said in (
+                ("frozen count", {path: SLEEP * 2},
+                 f"{path} sleep 2 baseline: observed\n", 0, "no new"),
+                ("new file", {path: SLEEP * 2, other: SLEEP},
+                 f"{path} sleep 2 baseline: observed\n"
+                 f"{other} sleep 1 baseline: observed\n", 1,
+                 f"`{other} sleep` is no hit the baseline froze"),
+                ("new kind", {path: SLEEP * 2 + CLOCK},
+                 f"{path} sleep 2 baseline: observed\n"
+                 f"{path} clock 1 baseline: observed\n", 1,
+                 f"`{path} clock` is no hit the baseline froze"),
+                ("raised count", {path: SLEEP * 3},
+                 f"{path} sleep 3 baseline: observed\n", 1,
+                 "baseline 3 is above its frozen 2"),
+                ("lowered count", {path: SLEEP},
+                 f"{path} sleep 1 baseline: observed\n", 0, "no new"),
+                ("line removed", {path: ""}, "", 0, "no new"),
+                ("reviewed instead", {path: SLEEP * 2, **build},
+                 f"{path} sleep 2 integration: spawns\n", 0, "no new")):
+            with self.subTest(name):
+                failures, out = lint(files, allowlist, frozen=frozen)
                 self.assertEqual(failures, expected, out)
                 self.assertIn(said, out)
 

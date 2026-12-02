@@ -78,7 +78,9 @@ a listed (path, kind) with no hit left; with a count, so do more hits than
 it, or fewer (lower the count), so the list only shrinks. A line whose
 reason starts `baseline:` records, with its count, hits a pattern found when
 the lint learned it, observed rather than reviewed; it may sit beside one
-reviewed line of the same path and kind, and their counts add. A reason whose
+reviewed line of the same path and kind, and their counts add. The baseline
+is closed: a `baseline:` line fails unless FROZEN_BASELINE below holds its
+path and kind with a count at least its own. A reason whose
 first word is a lane (`integration: ...`; fast, heavy, integration, e2e,
 perf, soak) fails when a Bazel test rule whose own source the path is (its
 `main`, its `<name>.py`, else its `srcs`) carries tags that put it in
@@ -887,6 +889,27 @@ def _string_list(node):
 
 BASELINE = "baseline:"
 
+# The baseline is closed: every (path, kind) a `baseline:` line may name,
+# with the most hits it may hold. They are the hits each pattern already had
+# when the lint learned it (AGENTS.md "Verification practice" 9). A new hit
+# is fixed or reviewed with a lane and a reason, never baselined, so adding
+# a key or raising a count here loosens the judge (practice 4). A key whose
+# line is gone, or a line below its count, is the baseline shrinking.
+FROZEN_BASELINE = {
+    ("bench/main_processor/simulation/cpp_full_graph_sim_test.py", "clock"): 1,
+    ("bench/main_processor/simulation/soak_test.py", "clock"): 1,
+    ("examples/mujoco_rig/shot_test.py", "clock"): 1,
+    ("studio/bridge/bandwidth_test.py", "clock"): 2,
+    ("talOS/launcher/launcher_edge_test.cc", "sleep"): 3,
+    ("talOS/launcher/session_report_live_test.py", "clock"): 3,
+    ("talOS/mechanisms/stall_homing_sim_test.py", "clock"): 1,
+    ("talOS/rtms/test.cc", "clock"): 2,
+    ("talOS/simulation/bench_faults_test.py", "clock"): 1,
+    ("talOS/simulation/sim_gateway_test.py", "clock"): 2,
+    ("tools/scaffold_sim_test.py", "clock"): 1,
+    ("tools/test_rio_in_the_loop.py", "clock"): 4,
+}
+
 
 def parse_allowlist(text):
     """({(path, kind): count or None}, [errors], {(path, kind): reason},
@@ -941,6 +964,18 @@ def lint(files, read, allowlist_text, out=sys.stdout):
     for error in errors:
         print(error, file=out)
     failures = len(errors)
+    for (path, kind), count in sorted(baseline.items()):
+        frozen = FROZEN_BASELINE.get((path, kind))
+        if frozen is None:
+            failures += 1
+            print(f"{ALLOWLIST}: `{path} {kind}` is no hit the baseline "
+                  f"froze (FROZEN_BASELINE in tools/lint_test_time.py); a "
+                  f"new hit is removed, or reviewed above with its lane and "
+                  f"reason, not baselined", file=out)
+        elif count > frozen:
+            failures += 1
+            print(f"{ALLOWLIST}: `{path} {kind}` baseline {count} is above "
+                  f"its frozen {frozen}; the baseline only shrinks", file=out)
     owned = test_rule_lanes(files, read)
     for (path, kind), reason in sorted(reasons.items()):
         lane = claimed_lane(reason)

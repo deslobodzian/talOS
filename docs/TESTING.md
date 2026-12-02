@@ -200,7 +200,8 @@ Where RULES.md 12 is read too broadly or too narrowly:
    (`integration:`) must match the tags of the test rule whose own source
    the file is, and a `fast:` line is a fast-lane breach still open. Hits a
    widened pattern found are a `baseline:` section of that file, observed
-   and not yet reviewed. The lint does not see a timed wait on a
+   and not yet reviewed, and closed: the lint holds its keys and counts
+   (`FROZEN_BASELINE`), so a new hit cannot join it. The lint does not see a timed wait on a
    descriptor, a condition variable or a future (`poll`/`select`/
    `epoll_wait` on a descriptor, `wait_for`, `wait_until`,
    `Event.wait(t)`), a timeout argument (`subprocess`'s `timeout=`,
