@@ -253,9 +253,15 @@ class RobotModelTest : public ::testing::TestWithParam<Robot> {};
 
 // REQ-DEV-41: one model assembles on the flat carpet and on the 2026 field
 // (self-contained, the collision contract, names clear of the field's), and
-// every motor its parameter file names binds an actuator whose rotor inertia
-// is the model's armature, not the light free-flight value.
+// every motor its parameter file names binds an actuator that is not light,
+// whose inertia J_act (plant.h's Binding: free flight at the reference pose,
+// armature included) is the joint's inertia worked by hand (Motor: its parts
+// about the axis plus the armature, G² × rotor_inertia_kg_m2) and whose
+// J_rotor is J_act / G². On the welded rig the two are equal; a free
+// chassis's mobility lowers J_act, by at most kFreeChassisFraction (measured:
+// 5.1e-4 for the swerve example's flywheel, 1.1e-4 for its steering).
 TEST_P(RobotModelTest, AssemblesOnEveryWorldAndBindsEveryMotor) {
+  constexpr double kFreeChassisFraction = 1e-3;
   const Robot& robot = GetParam();
   const std::vector<PlantMotor> motors = Motors(robot);
   for (const std::string& field : {std::string(), Runfile("FIELD_XML")}) {
@@ -274,9 +280,16 @@ TEST_P(RobotModelTest, AssemblesOnEveryWorldAndBindsEveryMotor) {
     plant->AddRules(*shooters);
     ASSERT_EQ(plant->bindings().size(), motors.size());
     for (const MujocoPlant::Binding& binding : plant->bindings()) {
-      EXPECT_TRUE(std::isfinite(binding.rotor_inertia_kg_m2))
-          << motors[binding.motor].name;
-      EXPECT_FALSE(binding.light) << motors[binding.motor].name;
+      const Motor& motor = robot.motors[binding.motor];
+      SCOPED_TRACE(std::string(motor.name));
+      EXPECT_FALSE(binding.light);
+      const double hand = motor.joint_inertia_kg_m2;
+      EXPECT_LE(binding.inertia_kg_m2, hand * (1 + 1e-9));
+      EXPECT_GE(binding.inertia_kg_m2,
+                hand * (1 - (robot.free_root ? kFreeChassisFraction : 1e-9)));
+      EXPECT_NEAR(binding.rotor_inertia_kg_m2,
+                  binding.inertia_kg_m2 / (motor.gear * motor.gear),
+                  1e-12 * binding.inertia_kg_m2);
     }
     EXPECT_EQ(plant->chassis().has_value(), robot.free_root);
   }
