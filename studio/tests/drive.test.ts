@@ -2287,3 +2287,36 @@ test('checkPasses: each condition on both sides of its bound and at it', () => {
     assert.equal(checkPasses(h.model.latest, row.item), row.pass, row.name);
   }
 });
+
+// REQ-OPS-39: the field widget draws the robot at its pose in WPILib field
+// coordinates (blue origin, +x away from the blue wall, +y left, yaw
+// counter-clockwise from +x; the Field panel's convention) on an SVG whose y
+// points down, the same for either alliance: the heading's tip, 0.6 m along
+// the robot's +x, lands at (x + 0.6 cos yaw, y + 0.6 sin yaw) on the field,
+// so SVG's rotate, clockwise on screen, takes minus the yaw in degrees.
+test('the field widget draws the robot heading along its yaw, for either alliance', () => {
+  const poses = [
+    {x: 3.2, y: 4.1, yaw: Math.PI / 6, transform: 'translate(3.200 3.969) rotate(-30.0)'},
+    {x: 12.5, y: 1.7, yaw: -2 * Math.PI / 3,
+     transform: 'translate(12.500 6.369) rotate(120.0)'},
+  ];
+  for (const pose of poses) {
+    for (const alliance of [1, 2]) {  // red, blue
+      const h = connectWith({
+        'pose_estimator/state/pose/x_m': pose.x, 'pose_estimator/state/pose/y_m': pose.y,
+        'pose_estimator/state/pose/yaw_rad': pose.yaw, [DS('alliance')]: alliance
+      });
+      const html = renderWidget(widgetOf('field'), h.model, h.clock.now);
+      const what = `pose ${JSON.stringify(pose)}, alliance ${alliance}`;
+      const m = html.match(/<g transform="(translate\(([-\d.]+) ([-\d.]+)\) rotate\(([-\d.]+)\))">/);
+      assert.ok(m, `${what}: no robot in ${html}`);
+      assert.equal(m[1], pose.transform, what);
+      assert.match(html, /<path class="heading" d="M0 0 L0.6 0"\/>/);
+      const [tx, ty, rad] = [Number(m[2]), Number(m[3]), Number(m[4]) * Math.PI / 180];
+      const tip = {x: tx + 0.6 * Math.cos(rad), y: FIELD_HEIGHT_M - (ty + 0.6 * Math.sin(rad))};
+      assert.ok(Math.abs(tip.x - (pose.x + 0.6 * Math.cos(pose.yaw))) < 0.002 &&
+                    Math.abs(tip.y - (pose.y + 0.6 * Math.sin(pose.yaw))) < 0.002,
+                `${what}: heading tip drawn at field (${tip.x}, ${tip.y})`);
+    }
+  }
+});
