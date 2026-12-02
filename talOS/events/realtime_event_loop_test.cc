@@ -109,33 +109,43 @@ bool await(Ready ready) {
   return true;
 }
 
+// A periodic timer fires on its period's grid from its first deadline: each
+// firing carries the deadline it serves and how many periods it covers, so
+// the next one's deadline is exactly that many periods later, however late a
+// loaded host ran it.
+// REQ-RT-03
 TEST(RealtimeEventLoop, PeriodicTimerRunsAtRate) {
+  constexpr Duration kPeriod = 1ms;
+  constexpr std::size_t kFirings = 50;
   RealtimeEventLoop<> loop;
-
-  std::uint64_t fired = 0;
-  std::uint64_t total_cycles = 0;
-
-  auto handler = [&fired, &total_cycles](const Context& context) {
-    ++fired;
-    total_cycles += context.sequence;
+  std::vector<Context> ticks;
+  auto handler = [&](const Context& context) {
+    ticks.push_back(context);
+    if (ticks.size() == kFirings) loop.exit();
   };
 
   const std::uint16_t id = loop.register_timer("tick", make_thunk(&handler));
   Timer<RealtimeEventLoop<>> timer{&loop, id};
-  timer.setup_periodic(Poller::now() + 1ms, 1ms);
+  const MonotonicTime first = Poller::now() + kPeriod;
+  timer.setup_periodic(first, kPeriod);
 
-  loop.run_for(200ms);
+  loop.run_for(kHangBound);  // Bound only; exits after kFirings.
 
-  // A 1 kHz timer over 200 ms. Loaded CI can steal a lot of time, so assert
-  // the shape rather than an exact count: it must actually be periodic, and it
-  // must not fire more often than the period allows.
-  EXPECT_GT(fired, 50u);
-  EXPECT_LE(fired, 210u);
-
-  // Every period is accounted for, whether it was serviced on time or
-  // collapsed into an overrun.
-  EXPECT_GE(total_cycles, fired);
-  EXPECT_LE(total_cycles, 220u);
+  ASSERT_EQ(ticks.size(), kFirings);
+  EXPECT_GE(ticks[0].event_time, first);  // counted from the run's start
+  std::uint64_t missed = 0;
+  for (std::size_t i = 0; i < ticks.size(); ++i) {
+    SCOPED_TRACE("firing " + std::to_string(i));
+    ASSERT_GE(ticks[i].sequence, 1u);
+    EXPECT_GE(ticks[i].now, ticks[i].event_time);
+    missed += ticks[i].sequence - 1;
+    if (i + 1 < ticks.size()) {
+      EXPECT_EQ(ticks[i + 1].event_time,
+                ticks[i].event_time +
+                    kPeriod * static_cast<std::int64_t>(ticks[i].sequence));
+    }
+  }
+  EXPECT_EQ(loop.source_counters()[id].dropped.load(), missed);
 }
 
 // REQ-RT-03
