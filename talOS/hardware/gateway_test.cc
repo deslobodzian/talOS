@@ -2406,6 +2406,30 @@ TEST(Gateway, NeutralRefusedWhileConfiguringIsNotARejection) {
   EXPECT_EQ(backend.applied, 0);
 }
 
+// A gateway whose configure failed is unconfigured: enabled and
+// commissioned, it still takes no command, and every node flushes neutral.
+// A current all-neutral command is refused without counting; a command that
+// asks for output counts once. Neither drives: nothing reaches the backend,
+// no command is in force, and each tick sends neutral.
+// REQ-SAFE-17
+TEST(Gateway, NeutralRefusedWhileUnconfiguredIsNotARejection) {
+  FakeBackend backend;
+  backend.configure_ok = false;
+  Gateway g{SwerveConfig(true), backend, 1};
+  g.Tick(1000, true);
+  ASSERT_FALSE(g.configured());
+  const auto neutral = AllMotorsNeutral(Request(g));
+  EXPECT_FALSE(g.Accept(neutral, 1, 1000));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 0u);
+  EXPECT_FALSE(g.Accept(Request(g), 2, 1000));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 1u);
+  const int neutral_before = backend.neutral;
+  g.Tick(2000, true);
+  EXPECT_EQ(backend.applied, 0);
+  EXPECT_FALSE(g.snapshot().flags & kCommandActive);
+  EXPECT_GT(backend.neutral, neutral_before);
+}
+
 // Total loss is not latched and clears in its own epoch, so a command built
 // on a State of the loss still matches once the feedback returns. It drives
 // nothing: its motors go neutral (motor_drives_from_) and so do its digital
