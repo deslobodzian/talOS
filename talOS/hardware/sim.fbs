@@ -8,9 +8,11 @@ namespace sim;
 enum MatchPeriod : ubyte { None = 0, Autonomous = 1, Teleop = 2, Ended = 3 }
 
 // The match a field's game rules referee, on /sim/state/match (64 B; layout
-// pinned in sim_layout_asserts.cc and docs/DATA_FLOW.md).
+// pinned in sim_layout_asserts.cc and docs/DATA_FLOW.md). Its sample time is
+// the tick's, that of the State sent on it; /sim/state of the same tick
+// carries that less the plant's lag (talOS/simulation/mujoco/README.md).
 struct MatchState {
-  sample_time_ns: ulong;       // node clock, as /sim/state
+  sample_time_ns: ulong;       // node clock: the tick's State sample time
   schedule_time_us: ulong;     // the schedule-clock input the rules ran on
   period_remaining_us: ulong;  // 0 outside Autonomous and Teleop
   blue_points_count: uint;
@@ -35,7 +37,7 @@ struct MatchState {
 // viewport (REQ-DEV-43). Piece i is the field model's i-th free body in body
 // order (the robot's never); entries at and past pieces_count are zero.
 struct GamePieces {
-  sample_time_ns: ulong;   // node clock, as /sim/state
+  sample_time_ns: ulong;   // node clock, as /sim/state/match
   pieces_count: uint;      // at most 640
   radius_m: float;         // the first piece's bounding radius; every piece's
   x_m: [float:640];        // field frame: the model's world, metres
