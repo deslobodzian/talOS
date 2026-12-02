@@ -1128,17 +1128,53 @@ RecordedSession::RecordedSession(const std::string& path,
   // stamped with its publication time, and may run after a deadline passed,
   // before that timer.
   {
-    std::vector<std::pair<MonotonicTime, const std::vector<OwnDispatch>*>> runs;
+    struct Run {
+      MonotonicTime origin;
+      const std::string* log;
+      const std::vector<OwnDispatch>* dispatches;
+    };
+    std::vector<Run> runs;
     runs.reserve(own_runs.size());
     for (const auto& [log, run] : own_runs) {
-      runs.emplace_back(run.first, &run.second);
+      runs.push_back({run.first, &log, &run.second});
     }
-    std::stable_sort(
-        runs.begin(), runs.end(),
-        [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::stable_sort(runs.begin(), runs.end(), [](const Run& a, const Run& b) {
+      return a.origin < b.origin;
+    });
+    // Each run subscribes anew and reads a topic from its writer's next
+    // publication, and a launcher session keeps a topic's sequence for the
+    // whole session, so a run receives only sequences above every earlier
+    // run's. One that does not means the sequence restarted between runs (a
+    // segment re-created outside a launcher session): the sequence order
+    // below would feed its message in an earlier run, which never received
+    // it, so the session is refused, as such a restart within one log is.
+    std::map<std::uint32_t, std::uint64_t> earlier_runs_highest;
     std::vector<OwnDispatch> script;
-    for (const auto& run : runs) {
-      script.insert(script.end(), run.second->begin(), run.second->end());
+    for (const Run& run : runs) {
+      std::map<std::uint32_t, std::uint64_t> highest = earlier_runs_highest;
+      for (const OwnDispatch& dispatch : *run.dispatches) {
+        if (dispatch.firing) continue;
+        const RecordedMessage& message = own[dispatch.receipt];
+        const auto earlier = earlier_runs_highest.find(message.topic);
+        if (earlier != earlier_runs_highest.end() &&
+            message.sequence <= earlier->second) {
+          throw ReplayError(
+              "non-monotonic sequence on topic '" +
+              topics_[message.topic].name + "' across the runs of " +
+              std::string{replayed} + ": " + *run.log + " received sequence " +
+              std::to_string(message.sequence) + ", published " +
+              std::to_string(own_publish_ns[dispatch.receipt]) +
+              " ns, after an earlier run received sequence " +
+              std::to_string(earlier->second) +
+              " (a segment may have been re-created outside a launcher "
+              "session)");
+        }
+        std::uint64_t& top = highest[message.topic];
+        top = std::max(top, message.sequence);
+      }
+      earlier_runs_highest = std::move(highest);
+      script.insert(script.end(), run.dispatches->begin(),
+                    run.dispatches->end());
     }
     // The deadline of the first firing at or after each position.
     std::vector<std::optional<MonotonicTime>> next_firing(script.size() + 1);

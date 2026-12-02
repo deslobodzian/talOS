@@ -367,8 +367,11 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   naming the topic and sequence whenever two records share `(topic, sequence)`
   with differing `publish_time_ns` or differing payload bytes, or whenever a
   single log (including across contiguous segments) observes a non-monotonic
-  sequence on a source. Logs from two sessions, or a topic recorded with two
-  schemas, are refused.
+  sequence on a source, or whenever a run of the replayed program receives a
+  topic's sequence no higher than an earlier run of it received (each run
+  reads from the writer's next publication, so its message would otherwise
+  be fed in a run that never received it), naming that run's log. Logs from
+  two sessions, or a topic recorded with two schemas, are refused.
 - A program the session ran (logs carrying its process name) replays on its
   own recorded timeline. Each process's log has its own origin, and its
   loop's schedule counts from when its `run()` began, after construction

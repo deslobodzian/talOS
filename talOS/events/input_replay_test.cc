@@ -3956,12 +3956,14 @@ struct LiveDispatch {
 
 // Writes `run` as Probe's live log in `dir`, as RealtimeEventLoop's
 // LogWriter does, then its EXIT 1 us after the last dispatch. A firing's
-// `sequence` is its cycles (0 is 1).
-void WriteProbeLog(const std::string& dir,
-                   const std::vector<LiveDispatch>& run) {
-  log::LogWriter writer{dir + "/probe.tlog", "probe",
+// `sequence` is its cycles (0 is 1). `file` and `origin` name another run's
+// log (a restart's, `probe.restart1.tlog`) and its origin.
+void WriteProbeLog(const std::string& dir, const std::vector<LiveDispatch>& run,
+                   const std::string& file = "probe.tlog",
+                   MonotonicTime origin = kOrigin) {
+  log::LogWriter writer{dir + "/" + file, "probe",
                         log::LogWriterOptions{.background = false}};
-  writer.start(ManifestOf<Probe<Loop>>(dir + "/unused.tlog"), kOrigin);
+  writer.start(ManifestOf<Probe<Loop>>(dir + "/unused.tlog"), origin);
   std::uint64_t index = 0;
   for (const LiveDispatch& live : run) {
     const bool firing = live.source == 0;
@@ -4817,6 +4819,51 @@ TEST(InputReplay, ATopicTheProgramSendsAndWatchesCarriesWhatItSendsNow) {
       {3, 7, at(2ms).nanos()},
       {0, 2, at(2ms).nanos()}};
   EXPECT_EQ(program.seen, expected);
+  std::filesystem::remove_all(dir);
+}
+
+// A restarted program's runs each read a topic from the writer's next
+// publication, so within a launcher session (which keeps a topic's segment,
+// and so its sequence, for the whole session) a later run receives only
+// later sequences than an earlier run. A later run's receipt with a lower
+// sequence than an earlier run received means the topic's sequence
+// restarted between them (a segment re-created outside a launcher session):
+// replay cannot place the message by sequence, which would feed it in the
+// earlier run, before the message it took there, and refuses the session,
+// naming the later run's log, the topic and the sequence.
+// REQ-OPS-14
+TEST(InputReplay, ASequenceThatRestartedBetweenRunsIsRefused) {
+  const std::string dir = TempDir("sequence_across_runs");
+  const auto at = [](Duration offset) { return kOrigin + offset; };
+  WriteProbeLog(dir, {{0, at(1ms), at(1005us)},
+                      {3, at(2ms), at(2001us), at(1500us), 5, 50},
+                      {0, at(2ms), at(2002us)}});
+  WriteProbeLog(dir,
+                {{0, at(11ms), at(11005us)},
+                 {3, at(12ms), at(12001us), at(11500us), 2, 20},
+                 {0, at(12ms), at(12002us)}},
+                "probe.restart1.tlog", at(10ms));
+  try {
+    const RecordedSession session{dir, "probe"};
+    SimulationEnvironment environment;
+    SimulatedEventLoop<> loop{
+        environment,
+        SimulatedEventLoop<>::Options{.delivery = Delivery::ON_PUBLISH,
+                                      .start = session.loop_start(),
+                                      .run_start = session.run_start()}};
+    Probe<SimulatedEventLoop<>> probe{loop};
+    loop.set_prompt(probe.prompt());
+    ReplayInputs(loop, environment, session);
+    std::ostringstream seen;
+    for (const ProbeSeen& dispatch : probe.seen) seen << dispatch << " ";
+    ADD_FAILURE() << "replayed: " << seen.str();
+  } catch (const ReplayError& e) {
+    const std::string what = e.what();
+    EXPECT_NE(what.find(dir + "/probe.restart1.tlog"), std::string::npos)
+        << what;
+    EXPECT_NE(what.find(kProbeQuiet), std::string::npos) << what;
+    EXPECT_NE(what.find("sequence 2"), std::string::npos) << what;
+  }
   std::filesystem::remove_all(dir);
 }
 

@@ -222,9 +222,11 @@ class RecordedSession {
   // std::runtime_error on an unreadable log, on logs from two sessions, on a
   // topic the logs record with two schemas, and on a manifest.json beside them
   // that is not JSON; throws ReplayError if two records share `(topic,
-  // sequence)` with differing publish times or payloads or if a single log
-  // observes a non-monotonic sequence on a topic (e.g. a segment re-created
-  // outside a launcher session restarting at 0). A log's damaged records are
+  // sequence)` with differing publish times or payloads, if a single log
+  // observes a non-monotonic sequence on a topic, or if a run of `replayed`
+  // receives a topic's sequence no higher than an earlier run of it did
+  // (e.g. a segment re-created outside a launcher session restarting at 0),
+  // naming that run's log. A log's damaged records are
   // skipped (log::LogReader) and mark a loss or a refusal (above); what was
   // skipped is printed to stderr as a warning naming the file and byte
   // offsets.
