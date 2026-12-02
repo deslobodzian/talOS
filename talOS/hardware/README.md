@@ -1290,7 +1290,10 @@ reaches the RoboRIO), and the RoboRIO program alone must neutralize every
 output on its first tick at or past the last command's expiry, which the
 harness reads from the RoboRIO's own States at the relay. That scenario
 runs `robot.toml` whole, so the bench's undriven devices must read neutral
-too. Each `--wpilib` scenario first deletes the simulation's saved
+too. Each `--wpilib` scenario starts the program once, and its boot id (the
+bridge's `gateway boot` line, which every State at the relay must match)
+must be nonzero and differ from the other scenarios' starts. Each `--wpilib`
+scenario first deletes the simulation's saved
 configuration (`controller_processor/rio/talos_config.bin`) and checks that the
 program starts unconfigured (`config=0`), failing if it still restores one:
 `SimDriverStation` waits for a push acknowledged in this boot rather than

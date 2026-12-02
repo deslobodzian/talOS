@@ -247,6 +247,39 @@ class DisableWhileDrivenJudgmentTest(unittest.TestCase):
                            rio.FLAG_ENABLED)
 
 
+class BootIdTest(unittest.TestCase):
+    LINE = ("hardware_node: gateway boot {}: roborio_simulation build "
+            "611a626e37a2912c (dirty)\n")
+
+    def states(self, *boots):
+        return [dict(gate_state(n + 1, n + 1, 0), boot=boot)
+                for n, boot in enumerate(boots)]
+
+    # REQ-SAFE-11: a RoboRIO program that started with the boot id of its
+    # previous start, or with 0, fails the run.
+    def test_a_reused_or_zero_boot_id_fails(self):
+        boot = rio.gateway_boot("other line\n" + self.LINE.format(7),
+                                self.states(7, 7))
+        self.assertEqual(boot, 7)
+        rio.check_boots_differ({"driving": 7, "disabled": 9, "silent": 11})
+        with self.assertRaisesRegex(RuntimeError, "reused a boot id"):
+            rio.check_boots_differ({"driving": 7, "disabled": 9,
+                                    "silent": 7})
+        with self.assertRaisesRegex(RuntimeError, "boot id 0"):
+            rio.gateway_boot(self.LINE.format(0), self.states(0))
+
+    # REQ-SAFE-11: the bridge's report and the States must agree on one boot.
+    def test_one_run_is_one_boot(self):
+        for label, text, boots in (
+                ("none printed", "", (7,)),
+                ("two printed", self.LINE.format(7) + self.LINE.format(8),
+                 (7, 8)),
+                ("States disagree", self.LINE.format(7), (7, 8))):
+            with self.subTest(label=label), \
+                    self.assertRaisesRegex(RuntimeError, "one gateway boot"):
+                rio.gateway_boot(text, self.states(*boots))
+
+
 class NothingRestoredTest(unittest.TestCase):
     def test_refuses_a_program_that_restored_a_configuration(self):
         saved = Path("talos_config.bin")

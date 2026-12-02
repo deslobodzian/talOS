@@ -24,7 +24,8 @@ Driver Station still enabled and
 the wheel driven, the main processor falls silent at once, and the RoboRIO
 program alone must neutralize every output on its first tick at or past the
 command's expiry (REQ-SAFE-16, REQ-SAFE-17, REQ-SAFE-18), judged from its
-own States on its own clock.
+own States on its own clock. Each of the three starts must carry its own
+nonzero boot id (REQ-SAFE-11).
 
 Logs go to a new directory under the system temporary directory, or under
 --output-dir when given (CI keeps that directory when the run fails).
@@ -197,6 +198,9 @@ FLAG_COMMAND_ACTIVE, FLAG_HARDWARE_FAULT = 4, 8
 # driver_station.cc Encode): sample time, mode since, boot, FMS flags.
 DRIVER_STATION_PREFIX = struct.Struct("<3QI")
 DS_ATTACHED, DS_ENABLED, DS_ESTOP = 1, 4, 64
+# The bridge's line for each gateway boot it accepts a State of.
+GATEWAY_BOOT = re.compile(r"^hardware_node: gateway boot (\d+): ",
+                          re.MULTILINE)
 
 
 def host_sleep_seconds():
@@ -646,7 +650,7 @@ def decode_frame(data):
 
 def decode_state(payload):
     """The fields of a State this scenario judges, as a dict."""
-    (_config, _boot, epoch, sample_us, last_command_sequence, _probe,
+    (_config, boot, epoch, sample_us, last_command_sequence, _probe,
      sequence, _revision, _program, _dirty, flags, motor_count, sensor_count,
      digital_input_count, digital_output_count, analog_input_count,
      encoder_count, pwm_count) = STATE_BASE.unpack_from(payload)
@@ -688,7 +692,7 @@ def decode_state(payload):
         "flags": flags, "last_command_sequence": last_command_sequence,
         "motors": motors, "digital_outputs": digital_outputs,
         "pwm_outputs": pwm_outputs, "apply_failures": apply_failures,
-        "resets": resets, "rejected": rejected,
+        "resets": resets, "rejected": rejected, "boot": boot,
     }
 
 
@@ -720,6 +724,36 @@ def decode_driver_station(payload):
         DRIVER_STATION_PREFIX.unpack_from(payload))
     return {"sample_us": sample_us, "mode_since_us": mode_since_us,
             "boot": boot, "flags": flags}
+
+
+def gateway_boot(bridge_text, states):
+    """The boot id of one scenario's RoboRIO program run.
+
+    The bridge prints a line for each gateway boot it accepts a State of
+    (HardwareNode::ReportGatewayBuild), and every State the relay recorded
+    carries the boot too: both must name the same one, and it is never 0.
+    """
+    printed = {int(boot) for boot in GATEWAY_BOOT.findall(bridge_text)}
+    recorded = {state["boot"] for state in states}
+    if len(printed) != 1 or recorded != printed:
+        raise RuntimeError(
+            f"one RoboRIO program run is one gateway boot, but the bridge "
+            f"reported boots {sorted(printed)} and the States carried "
+            f"{sorted(recorded)}")
+    boot = printed.pop()
+    if boot == 0:
+        raise RuntimeError("the RoboRIO program ran with boot id 0")
+    return boot
+
+
+def check_boots_differ(boots):
+    """Every RoboRIO program start of a run has its own boot id ({scenario:
+    boot id}): a reused one would let a command built against one start's
+    State pass the next start's boot check, and a consumer would order the
+    new start's restarted clock after the old one (REQ-SAFE-11)."""
+    if len(set(boots.values())) != len(boots):
+        raise RuntimeError(f"RoboRIO program starts reused a boot id: "
+                           f"{boots}")
 
 
 def gateway_enabled(flags):
@@ -1083,6 +1117,7 @@ def run_driving_scenario(root, wpilib, output_root):
                                           "status_hz")
             measured = judge_disable(states, commands, command_arrivals,
                                      driver_station, status_hz)
+            boot = gateway_boot((output / "bridge.txt").read_text(), states)
 
         print(summary)
         print((output / "bridge.txt").read_text().strip())
@@ -1097,7 +1132,7 @@ def run_driving_scenario(root, wpilib, output_root):
                   f"{measured['late_driving_commands']} driving commands "
                   f"arrived after it, {measured['rejected']} rejected")
 
-    return output
+    return output, boot if wpilib else None
 
 
 def judge_never_enabled(states, command_arrivals):
@@ -1168,6 +1203,7 @@ def run_disabled_scenario(root, output_root):
             raise RuntimeError("A disabled robot accepted a command")
         states, _commands, command_arrivals, _ds = relay.recorded()
         measured = judge_never_enabled(states, command_arrivals)
+        boot = gateway_boot((output / "bridge.txt").read_text(), states)
 
         print(summary)
         print(f"never enabled: {measured['offered']} commands reached the "
@@ -1175,7 +1211,7 @@ def run_disabled_scenario(root, output_root):
               f"{measured['states']} States ({measured['rejected']} counted "
               f"as rejected)")
 
-    return output
+    return output, boot
 
 
 def turning(state):
@@ -1386,6 +1422,8 @@ def run_silent_main_processor_scenario(root, output_root):
                 measured = judge_silence(list(relay.states),
                                          dict(relay.commands), timeout_us,
                                          status_hz)
+            states, *_ = relay.recorded()
+            boot = gateway_boot((output / "bridge.txt").read_text(), states)
             if unclean:
                 raise RuntimeError(
                     f"not stopped cleanly within {STOP_SECONDS} s by SIGTERM "
@@ -1414,7 +1452,7 @@ def run_silent_main_processor_scenario(root, output_root):
           f"the last driven one; motors at 0 V "
           f"{measured['zero_volts_after_stop_us']} us after the stop, "
           f"{measured['settled_states']} settled States all neutral")
-    return output
+    return output, boot
 
 
 def _exit_on_sigterm(signum, _frame):
@@ -1471,17 +1509,23 @@ def main():
             ["caffeinate", "-s", "-i", "-w", str(os.getpid())])
     try:
         check_ports()
-        output = run_driving_scenario(root, args.wpilib, args.output_dir)
+        output, boot = run_driving_scenario(root, args.wpilib,
+                                            args.output_dir)
 
         if args.wpilib:
+            boots = {"driving": boot}
             check_ports()
-            run_disabled_scenario(root, args.output_dir)
+            _, boots["disabled"] = run_disabled_scenario(root,
+                                                         args.output_dir)
             check_ports()
-            run_silent_main_processor_scenario(root, args.output_dir)
+            _, boots["silent"] = run_silent_main_processor_scenario(
+                root, args.output_dir)
+            check_boots_differ(boots)
             print(f"PASS (WPILib simulation): separate processes, motion, "
-                  f"watchdog stop, replay, no motion while disabled, and the "
-                  f"RoboRIO's own stop when the main processor dies. "
-                  f"Logs: {output}")
+                  f"the stop on a disable while driven, watchdog stop, "
+                  f"replay, no command taken while never enabled, the "
+                  f"RoboRIO's own stop when the main processor dies, and a "
+                  f"new boot id each start ({len(boots)}). Logs: {output}")
         else:
             print(f"PASS (sim_gateway): separate processes, motion, watchdog "
                   f"stop, replay. Logs: {output}")

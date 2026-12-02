@@ -487,7 +487,8 @@ jobs:
     # offered, and, with the Driver Station still enabled, cuts the main
     # processor off mid-drive and checks from the RoboRIO program's own
     # States that it neutralizes every output on its first tick at or past
-    # the command's expiry. -Pheadless (set by the script) loads no
+    # the command's expiry, and that each of its program starts has its own
+    # boot id. -Pheadless (set by the script) loads no
     # simulation GUI, so no display is needed.
     runs-on: ubuntu-latest
     timeout-minutes: 45
