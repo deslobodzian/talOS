@@ -1,7 +1,8 @@
 // The seam between the launcher and Studio, tested against a real document.
 //
 // `talOS/launcher` writes the declared graph in C++ and `studio/src/system.ts`
-// parses it in TypeScript, and nothing in either language can check the other.
+// parses it in TypeScript; neither language can check the other, so a
+// document both sides are held to does.
 // The parser here was in fact written before the writer existed, so its
 // envelope was a guess -- an optional `kind`, an optional `version`, severities
 // in either case -- and a guess about a format nobody has produced yet is the
@@ -18,9 +19,8 @@
 // (`talos.hardware.Packet`, `bridge.BridgeStatus`, `talos.Bytes`,
 // `geometry.PoseEstimate`, ...) can be refreshed from this repository alone,
 // from the same fields of a current graph.json; the robot's own types come
-// only from a run in its repository. If the launcher's
-// envelope changes, this test fails and names the field -- regenerate the
-// fixture and fix the parser together, in one commit.
+// only from a run in its repository. Nothing regenerates it, so the
+// launcher's envelope is held by the golden below, not by this fixture.
 
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -65,6 +65,60 @@ test('the parser accepts what the launcher actually writes', () => {
   assert.deepEqual(
       graph.diagnostics.map(d => `${d.severity} ${d.subject}`).sort(),
       ['warning rio']);
+});
+
+// The launcher's golden graph.json (talOS/launcher/testdata), which
+// //talOS/launcher:graph_json_golden_test requires GraphToJson to reproduce
+// byte for byte. Unlike the fixtures above it cannot fall behind the writer:
+// a renamed or moved key fails that test, and the regenerated golden fails
+// this one, since every field the parser reads holds a value its default
+// would not give (an absent `optional` parses as false, absent `diagnostics`
+// or `can_buses` as empty).
+const golden = readFileSync(
+    new URL('../../talOS/launcher/testdata/graph_golden.json', import.meta.url),
+    'utf8');
+
+// REQ-CONTRACT-29
+test('the parser reads every field of the launcher\'s golden graph.json', () => {
+  const end = (kind: string, name: string, message_bytes: number,
+               schema: string|null, schema_hash: string|null,
+               flags: {external?: boolean; optional?: boolean; observer?: boolean} = {}) => ({
+    kind, name, message_bytes, external: flags.external ?? false,
+    optional: flags.optional ?? false, observer: flags.observer ?? false,
+    schema, schema_hash
+  });
+  const packet = ['talos.hardware.Packet', '0x0123456789abcdef'] as const;
+  const state = ['shooter.ShooterState', '0xfedcba9876543210'] as const;
+  assert.deepEqual(parseDeclaredGraph(golden), {
+    version: 1,
+    nodes: [
+      {name: 'hardware_node', target: '//talOS/bridge:hardware_node', sources: [
+        end('SENDER', '/hw/state', 1436, ...packet),
+        end('SENDER', '/hw/command', 1436, ...packet, {external: true}),
+        end('WATCHER', '/hw/request/shooter', 1436, ...packet)
+      ]},
+      {name: 'shooter', target: '//bench/main_processor/shooter:node', sources: [
+        end('TIMER', 'update', 0, null, null),
+        end('WATCHER', '/shooter/target/teleop', 24, 'shooter.ShooterTarget',
+            '0x1111222233334444', {optional: true}),
+        end('SENDER', '/shooter/state', 16, ...state),
+        end('SENDER', '/hw/request/shooter', 1436, ...packet)
+      ]},
+      {name: 'telemetry', target: '//talOS/telemetry:node', sources: [
+        end('FETCHER', '/shooter/state', 16, ...state, {observer: true})
+      ]},
+      // A node that did not answer --describe: named, with no ends.
+      {name: 'front_camera', target: '//bench/main_processor/camera:node',
+       sources: []}
+    ],
+    diagnostics: [
+      {severity: 'error', subject: 'front_camera',
+       message: 'did not answer --describe: no answer to --describe within 5 s'},
+      {severity: 'warning', subject: '/shooter/target/teleop',
+       message: 'no node writes this target lane yet'}
+    ],
+    can_buses: ['rio', 'canivore']
+  });
 });
 
 test('every topic end names its schema, and the ends of a topic agree', () => {

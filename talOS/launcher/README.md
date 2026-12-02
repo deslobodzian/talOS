@@ -2314,20 +2314,30 @@ refresh to its send, are printed on the RoboRIO's console as its
 
 ## If you change the shape of `graph.json`
 
-Studio parses this document in TypeScript (`studio/src/system.ts`), and neither
-language can check the other. `studio/tests/launcher_graph.json` and
-`launcher_graph_faults.json` are real output from
+Studio parses this document in TypeScript (`studio/src/system.ts`). One
+golden holds the two to the same bytes:
+`//talOS/launcher:graph_json_golden_test` requires `GraphToJson`'s output for
+a fixed graph to equal `talOS/launcher/testdata/graph_golden.json` byte for
+byte, and `//studio:declared_test` parses that file and requires every field
+it reads, each set to a value the parser's default would not give. A change
+to the envelope here fails the first; regenerate the golden with
+
+    TALOS_UPDATE_GOLDEN=1 bazel run //talOS/launcher:graph_json_golden_test
+
+and fix the parser in the same commit, or the second fails.
+
+`studio/tests/launcher_graph.json` and `launcher_graph_faults.json` are a
+whole robot's graph, real output from
 
     bazel run @talos//talOS/launcher:launcher -- --describe-only \
       --config $PWD/main_processor/configuration/robot.toml
 
 in the 2026 robot's repository, with `session_id` and `config_path` pinned,
-and `//studio:declared_test` parses both. A talOS type's schema hash and size
+and `//studio:declared_test` parses both; nothing regenerates them, so they
+can lag the writer. A talOS type's schema hash and size
 can be refreshed from this repository's own `--describe-only` graph (the
 bench's); the robot-defined types come only from a run there (the header
-comment of `studio/tests/declared.test.ts`). So a
-change to the envelope here fails there rather than reaching a viewer as a
-silently empty panel. Regenerate the fixtures and fix the parser in the same
-commit; the faults fixture is the same robot with `drivetrain` publishing the
+comment of `studio/tests/declared.test.ts`). The faults fixture is the same
+robot with `drivetrain` publishing the
 misspelled `/hw/req/drive` instead of `/hw/request/drivetrain`, which is where
 the diagnostic wording is pinned.

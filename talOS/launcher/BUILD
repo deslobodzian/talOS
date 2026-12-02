@@ -1,3 +1,4 @@
+load("@aspect_bazel_lib//lib:copy_to_bin.bzl", "copy_to_bin")
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
@@ -1491,4 +1492,29 @@ cc_test(
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",
     ],
+)
+
+# graph.json's one golden: GraphToJson's output for a fixed graph, held byte
+# for byte here and parsed by //studio:declared_test (REQ-CONTRACT-29).
+cc_test(
+    name = "graph_json_golden_test",
+    size = "small",
+    srcs = ["graph_json_golden_test.cc"],
+    data = ["testdata/graph_golden.json"],
+    env = {"TALOS_GRAPH_GOLDEN": "$(rlocationpath testdata/graph_golden.json)"},
+    deps = [
+        ":describe_graph",
+        "//talOS/events:events_core",
+        "//talOS/introspection:names",
+        "@googletest//:gtest_main",
+        "@rules_cc//cc/runfiles",
+    ],
+)
+
+# The same golden in the output tree, where //studio's js_test reads data
+# (it cannot copy another package's source files itself).
+copy_to_bin(
+    name = "graph_golden",
+    srcs = ["testdata/graph_golden.json"],
+    visibility = ["//studio:__pkg__"],
 )

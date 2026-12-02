@@ -188,7 +188,9 @@ STUDIO_TESTS = {
     "worker_test": "worker.test.ts",
 }
 
-# A test's data beyond the sources. review_golden: the review server's golden
+# A test's data beyond the sources. declared: the launcher's golden
+# graph.json, which //talOS/launcher:graph_json_golden_test holds GraphToJson
+# to. review_golden: the review server's golden
 # responses, which //studio/review:review_test holds the server to. system:
 # the Studio bridge's golden graph and update, which
 # //studio/bridge:system_test holds the bridge to. telemetry_golden: the
@@ -196,6 +198,7 @@ STUDIO_TESTS = {
 # holds the encoder to. field_glb: the 2026 field's glTF binary the field
 # generator builds, read by the path in STUDIO_TEST_ENV.
 STUDIO_TEST_DATA = {
+    "declared_test": ["//talOS/launcher:graph_golden"],
     "field_glb_test": ["//talOS/simulation/mujoco/fields/rebuilt_2026:rebuilt_2026_glb"],
     "review_golden_test": ["//studio/review:golden"],
     "system_test": ["//studio/bridge:golden"],
