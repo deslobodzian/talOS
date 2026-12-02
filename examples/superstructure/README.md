@@ -198,27 +198,38 @@ missing, released or stale goal counts as STOW, and that stale mechanism
 statuses release both lanes. Coordinator-only tests cover STOW during stale
 RAISING, EJECT release during SCORING when either dependency goes stale,
 release/disable/goal expiry with stale statuses, and recovery from fresh
-observations without replaying a completed score. The elevator alone carries
-the node test matrix ([TESTING.md §7](../../docs/TESTING.md#7-the-node-test-matrix)):
+observations without replaying a completed score, and the superstructure
+alone also ignores a lane of a source its `[targets]` does not list and a
+goal of an earlier Driver Station generation, refuses a bad `high_rot`, and
+allocates nothing per tick. The elevator carries every case of the node test
+matrix ([TESTING.md §7](../../docs/TESTING.md#7-the-node-test-matrix)):
 it goes neutral on a stale, released or never-sent lane, while disabled, on
 Driver Station loss, with the lift disconnected, on a non-finite goal, on a
 live lane of a source its `[targets]` does not list and on a goal stamped
 with an earlier Driver Station generation, allocates nothing per tick, and
-clamps goals to its travel at both ends. Its homing tests start it unzeroed and home
-it on a live target before it reaches the goal, keep homing through a
+clamps goals to its travel at both ends. Its homing tests start it unzeroed
+and home it on a live target before it reaches the goal, keep homing through a
 one-tick closed reading mid-travel, re-home it after
 `SimHardware::reset_device` at height without applying a motion-magic goal in
 the restarted frame, keep it still while disabled or with a non-finite,
 stale, released or never-sent lane, and latch HOMING_FAILED on the timeout
 (kept through a stale-link glitch, cleared by a Driver Station disable), on a
-stall and on a switch stuck closed. Another test refuses unsafe homing
-parameters, naming the key. The other tests start the lift on its closed
-switch, which reads false. The intake alone drives at a live lane, goes
-neutral while disabled, on a goal of an earlier generation, and on a stale
-lane while keeping its state, and clears `sensor_connected` with a neutral
-roller when the beam break disconnects until it reconnects.
-`py/superstructure_test.py` covers Python host integration, disabled operation,
-target loss and beam-break disconnect with `talos.testing.Sim` and
+stall and on a switch stuck closed. Its bad-parameter case refuses unsafe
+homing parameters, naming the key. The other tests start the lift on its closed
+switch, which reads false. The intake carries the matrix's cases but the
+disconnected-feedback and non-finite ones: it drives at a live lane, goes
+neutral while disabled, on a stale lane (keeping its state), a released or
+never-sent lane, Driver Station loss, a lane of a source its `[targets]`
+does not list and a goal of an earlier generation, refuses a bad `[roller]`
+parameter naming the key and allocates nothing per tick; for its sensor it
+clears `sensor_connected` with a neutral roller when the beam break
+disconnects until it reconnects, and it ejects for `eject_us` in
+microseconds. All of these are in `cpp/superstructure_test.cc`, which
+`tools/check_node_matrix.py` checks as one file.
+`py/superstructure_test.py` hosts the C++ nodes through `talos.cpp_node`, so
+the matrix asks no case of it; it covers Python host integration, disabled
+operation, target loss, beam-break disconnect, a goal of an earlier
+generation and a non-finite elevator goal with `talos.testing.Sim` and
 `config/robot_py.toml`; the shared C++ suite owns the detailed mechanism
 scenarios.
 
