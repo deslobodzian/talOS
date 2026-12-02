@@ -32,9 +32,9 @@ intake's roller is a `RollerWithSensor` and the elevator's lift a
 maps the block's phase to its own status enum.
 
 - **intake**: IDLE → INTAKING (roller in) → HOLDING once the beam breaks (small
-  hold voltage) → EJECTING (reverse for `eject_us`, 500000 µs by default) →
-  IDLE. Roller voltages are `intake_v`, `hold_v`, and `eject_v`, in the
-  `[roller]` table with `sensor = "beam_break"`. An EJECT asked while IDLE
+  hold voltage) → EJECTING (reverse for `eject_us`, a required key; this
+  config sets 500000 µs) → IDLE. Roller voltages are `intake_v`, `hold_v`,
+  and `eject_v`, in the `[roller]` table with `sensor = "beam_break"`. An EJECT asked while IDLE
   does nothing (`idle_runs` is off). With no target (stale, released or
   never sent) it behaves as asked for IDLE with the roller neutral; the state
   machine still tracks the beam break and finishes a timed eject. Losing
