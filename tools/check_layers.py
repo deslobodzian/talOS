@@ -139,8 +139,10 @@ robot code its include path as a direct dep would). It fails closed on a
 missing or unparsable BUILD file, a reached rule not found exactly once
 (made by a .bzl macro or a comprehension), a kind other than the native or
 rules_cc `cc_library`/`objc_library` or a native `alias`, and a `deps` or
-`actual` that is not string constants (a select(), a loaded name,
-`**kwargs`). It guarantees that no `deps`/`actual` path from the two
+`actual` that is not string constants (a loaded name, `**kwargs`, a
+select() of anything but a dict literal of such lists); a select() of a
+dict literal counts every branch, so a privileged target in any
+configuration's branch is refused. It guarantees that no `deps`/`actual` path from the two
 libraries within this repository's BUILD text reaches a restricted target;
 an `implementation_deps` edge ends a path, since it hands on no header.
 Left to the Bazel visibility check above (the full form, which CI runs):
@@ -2702,6 +2704,31 @@ RULES_CC_FILES = ("@rules_cc//cc:defs.bzl", "@rules_cc//cc:cc_library.bzl",
                   "@rules_cc//cc:objc_library.bzl")
 
 
+def _eval_label_list(node, bindings):
+    """The labels a BUILD attribute lists: what `_eval_starlark_str_seq`
+    reads, with a `select()` of a literal dict read as the union of its
+    branches (every label any configuration could take), or None."""
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and
+            node.func.id == "select" and len(node.args) == 1 and
+            isinstance(node.args[0], ast.Dict) and
+            None not in node.args[0].keys and
+            all(k.arg == "no_match_error" for k in node.keywords)):
+        labels = []
+        for value in node.args[0].values:
+            branch = _eval_label_list(value, bindings)
+            if branch is None:
+                return None
+            labels.extend(branch)
+        return labels
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _eval_label_list(node.left, bindings)
+        right = _eval_label_list(node.right, bindings)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    return _eval_starlark_str_seq(node, bindings)
+
+
 def _rule_kind(func, loads):
     """The kind of a rule call: its name when native or loaded from rules_cc
     under its own name, else a description naming what it really is."""
@@ -2729,7 +2756,9 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
     (one a .bzl macro or a comprehension makes), its kind is not
     cc_library, objc_library or alias (a macro, or one of those names
     loaded from another file), or its `deps` / `actual` is not string
-    constants (a select(), a name loaded from a .bzl file, `**kwargs`).
+    constants (a name loaded from a .bzl file, `**kwargs`, a select() that
+    is not a dict literal of such lists; a dict literal's branches count
+    as their union).
     Another repository's labels end the walk. A repository without
     `talOS/` is not checked."""
     if not any(path.startswith("talOS/") for path in files):
@@ -2821,7 +2850,7 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
                     actual = _eval_starlark_str(keyword.value, bindings)
                     labels = None if actual is None else [actual]
                 else:
-                    labels = _eval_starlark_str_seq(keyword.value, bindings)
+                    labels = _eval_label_list(keyword.value, bindings)
                 if labels is None:
                     failures += 1
                     print(f"VIOLATION {build}:{keyword.lineno}: //{target}'s "

@@ -2885,7 +2885,15 @@ class PublicLibraryDepsTest(unittest.TestCase):
         for label, node_build in (
                 ("computed deps", NODE_BUILD.replace(
                     'deps = [\n        ":node_detail",',
-                    'deps = select({"//conditions:default": []}) + [\n'
+                    'deps = select(BRANCHES) + [\n'
+                    '        ":node_detail",')),
+                ("select branch not constant", NODE_BUILD.replace(
+                    'deps = [\n        ":node_detail",',
+                    'deps = select({"//conditions:default": PICK}) + [\n'
+                    '        ":node_detail",')),
+                ("select dict unpacked", NODE_BUILD.replace(
+                    'deps = [\n        ":node_detail",',
+                    'deps = select({**BRANCHES}) + [\n'
                     '        ":node_detail",')),
                 ("kwargs", NODE_BUILD.replace(
                     'visibility = ["//visibility:public"],',
@@ -2949,9 +2957,29 @@ class PublicLibraryDepsTest(unittest.TestCase):
             '    implementation_deps = ["//talOS/rtms"],\n)\n')
         self.assertEqual(failures, 0, out)
 
+    # REQ-SAFE-27: a select() of a literal dict is read as the union of its
+    # branches, so a privileged target in any configuration's branch is
+    # refused, and one whose branches are all public passes.
+    def test_a_select_is_read_as_the_union_of_its_branches(self):
+        node_deps = '        ":node_detail",\n'
+        wrap = NODE_BUILD.replace(node_deps, node_deps + '        ":wrap",\n')
+        failures, out = run_public_library_deps(node_build=wrap + (
+            'cc_library(\n    name = "wrap",\n'
+            '    deps = [":node_detail"] + select({\n'
+            '        "//c:a": [],\n'
+            '        "//conditions:default": ["//talOS/rtms"],\n'
+            '    }),\n)\n'))
+        self.assertEqual(failures, 1, out)
+        self.assertIn("//talOS/node:wrap -> //talOS/rtms:rtms", out)
+        failures, out = run_public_library_deps(node_build=wrap + (
+            'cc_library(\n    name = "wrap",\n'
+            '    deps = select({"//c:a": ["//talOS/schema:identity"]},\n'
+            '                  no_match_error = "x"),\n)\n'))
+        self.assertEqual(failures, 0, out)
+
     # REQ-SAFE-27: a reached target the scan cannot see into fails closed:
-    # one a .bzl macro makes, one a comprehension names, a select(), or a
-    # rule kind loaded under cc_library's name.
+    # one a .bzl macro makes, one a comprehension names, or a rule kind
+    # loaded under cc_library's name.
     def test_a_reached_target_the_scan_cannot_read_fails_closed(self):
         node_deps = '        ":node_detail",\n'
         wrap = NODE_BUILD.replace(node_deps, node_deps + '        ":wrap",\n')
@@ -2962,9 +2990,9 @@ class PublicLibraryDepsTest(unittest.TestCase):
                 ("comprehension", wrap +
                  '[cc_library(name = n, deps = ["//talOS/rtms"]) '
                  'for n in ["wrap"]]\n', "0 rules named 'wrap'"),
-                ("select", wrap +
+                ("select of a name", wrap +
                  'cc_library(\n    name = "wrap",\n'
-                 '    deps = select({"//c:a": ["//talOS/rtms"]}),\n)\n',
+                 '    deps = select(BRANCHES),\n)\n',
                  "not a list of string constants"),
                 ("cc_library from another file",
                  'load("//talOS/build:x.bzl", cc_library = "my_library")\n' +
