@@ -149,16 +149,6 @@ TEST_F(TargetTest, HigherPriorityLaneWinsAndReleaseFallsThroughInOneTick) {
   EXPECT_EQ(Seen(), std::nullopt);
 }
 
-// REQ-SAFE-07: a lane is selected only while fresh
-TEST_F(TargetTest, StaleLaneIsNull) {
-  Hold("teleop", 1.0, 20ms);
-  ASSERT_EQ(Seen(), 1.0);
-  sim.step(90ms);
-  EXPECT_EQ(Seen(), 1.0);  // still younger than command_timeout_us
-  sim.step(10ms);          // 100 ms since it arrived
-  EXPECT_EQ(Seen(), std::nullopt);
-}
-
 struct PausableProducer {
   explicit PausableProducer(Node& node) : lane{node, "lift", "teleop"} {}
   void update() { lane.send(Goal{0.5}); }
@@ -1846,7 +1836,7 @@ struct Latching {
   std::optional<Goal> latched;
 };
 
-// REQ-SAFE-41
+// REQ-SAFE-41, REQ-SAFE-07
 TEST(TargetGate, ATickWithoutALiveTargetIsNeutralWhateverUpdateSet) {
   enum class Loss { kReleased, kStale, kEarlierGeneration };
   for (const Loss loss :
