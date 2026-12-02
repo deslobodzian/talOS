@@ -981,6 +981,128 @@ cc_library(
         self.assertIn("tools/defs.bzl", problems[0])
 
     # REQ-DEV-25
+    def test_no_route_around_the_helpers_visibility_passes(self):
+        """In a package the helper's visibility admits, every value is
+        resolved or refused; a constant loaded from a .bzl or .scl is
+        evaluated; only a known test rule counts as a test; the helper's
+        header is the helper; third_party is neither on the list nor
+        unread."""
+        helper = """
+cc_library(
+    name = "host_qualification",
+    testonly = True,
+    hdrs = ["host_qualification.h"],
+    visibility = ["//pkg:__pkg__"],
+)
+"""
+        untagged_user = """
+cc_test(
+    name = "user_test",
+    srcs = ["user_test.cc"],
+    deps = ["//pkg:support"],
+)
+"""
+        public_support = """
+cc_library(
+    name = "support",
+    testonly = True,
+    visibility = ["//visibility:public"],
+    deps = {deps},
+)
+"""
+        cases = {
+            "scl_constant": ({
+                "tools/c.scl": 'HQ = "//talOS/process:host_qualification"\n',
+                "pkg/BUILD": 'load("//tools:c.scl", "HQ")\n'
+                             + public_support.format(deps="[HQ]"),
+            }, ("tools/c.scl", "//pkg:support")),
+            "bzl_constant_in_pieces": ({
+                "tools/c.bzl":
+                    'HQ = "//talOS/process:host_" + "qualification"\n',
+                "pkg/BUILD": 'load("//tools:c.bzl", "HQ")\n'
+                             + public_support.format(deps="[HQ]"),
+            }, "//pkg:support"),
+            "opaque_loaded_value": ({
+                "pkg/BUILD": 'load("//x:y.bzl", "DEPS")\n'
+                             + public_support.format(deps="DEPS"),
+            }, "statically resolvable"),
+            "format_call": ({
+                "pkg/BUILD": public_support.format(
+                    deps='["//talOS/process:{}".format("host_qualification")]'),
+            }, "statically resolvable"),
+            "test_named_macro_dropping_tags": ({
+                "pkg/BUILD": """
+load("//tools:t.bzl", "wrap_test")
+wrap_test(
+    name = "t_test",
+    tags = ["no_macos_sanitizer"],
+    deps = ["//talOS/process:host_qualification"],
+)
+""",
+            }, "only a test rule"),
+            "header_exported_by_another_target": ({
+                "talOS/process/BUILD": helper + """
+cc_library(
+    name = "other",
+    testonly = True,
+    hdrs = ["host_qualification.h"],
+    visibility = ["//visibility:public"],
+)
+""",
+            }, "//talOS/process:other"),
+            "header_by_label_elsewhere": ({
+                "elsewhere/BUILD": """
+cc_library(
+    name = "copy",
+    testonly = True,
+    hdrs = ["//talOS/process:host_qualification.h"],
+)
+""",
+            }, "//elsewhere:copy"),
+            "third_party_on_the_visibility_list": ({
+                "talOS/process/BUILD": helper.replace(
+                    '["//pkg:__pkg__"]',
+                    '["//pkg:__pkg__", "//third_party:__pkg__"]'),
+            }, "third_party"),
+            "third_party_bzl": ({
+                "third_party/defs.bzl":
+                    'HQ = "//talOS/process:host_qualification"\n',
+            }, "third_party/defs.bzl"),
+        }
+        for case, (files, expected) in cases.items():
+            with self.subTest(case=case):
+                file_map = {
+                    "talOS/build/sim_check.py": VALID_SIM_CHECK,
+                    "talOS/process/BUILD": helper,
+                    "other/BUILD": untagged_user,
+                    "other/user_test.cc": "int main() { return 0; }\n",
+                }
+                file_map.update(files)
+                problems, _ = run_check(file_map)
+                if isinstance(expected, str):
+                    expected = (expected,)
+                self.assertEqual(len(problems), len(expected), problems)
+                for want, problem in zip(expected, problems):
+                    self.assertIn(want, problem)
+
+        # What a visible package really holds stays clean: constants loaded
+        # under another name from a generated manifest, and a glob.
+        problems, _ = run_check({
+            "talOS/build/sim_check.py": VALID_SIM_CHECK,
+            "talOS/process/BUILD": helper,
+            "pkg/manifest.bzl": 'NODES = ["//pkg:node"]\n',
+            "pkg/BUILD": """
+load("//pkg:manifest.bzl", PKG_NODES = "NODES")
+cc_library(
+    name = "support",
+    srcs = glob(["*.cc"]),
+    deps = ["//talOS/bridge:hardware_node"] + PKG_NODES,
+)
+""",
+        })
+        self.assertEqual(problems, [])
+
+    # REQ-DEV-25
     def test_dependent_with_the_tag_and_the_helpers_own_test_pass(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,

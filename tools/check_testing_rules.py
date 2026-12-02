@@ -28,12 +28,23 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
      The helper's own unit test, `//talOS/process:host_qualification_test`,
      is exempt. Test rules whose `deps` cannot be resolved are errors.
    - Only a test depends on the helper, directly: any other rule naming it
-     (a library, alias, binary, or a macro not named `*_test`) is an error,
-     and so is a `.bzl` file naming it, since either would carry it into
-     tests this lint cannot see.
+     (a library, alias, binary, or any macro, `*_test` ones included: only
+     the rules in KNOWN_TEST_RULES count as tests) is an error, and so is a
+     `.bzl` or `.scl` file naming it (third_party/ included), since either
+     would carry it into tests this lint cannot see. The header
+     `host_qualification.h`, named by any target but the helper, is the
+     helper. Constants a BUILD file loads from a `.bzl`/`.scl` in this
+     repository are evaluated.
    - The helper's own `visibility` must be an explicit list of
-     `//<package>:__pkg__` entries, so Bazel refuses a dependent in any
-     other package and a new one is an edit to `talOS/process/BUILD`.
+     `//<package>:__pkg__` entries outside third_party/, so Bazel refuses a
+     dependent in any other package and a new one is an edit to
+     `talOS/process/BUILD`. In those packages and `talOS/process`, every
+     attribute of every rule must be statically resolvable, so no opaque
+     value can name the helper.
+   - Review only: the body of a macro called in one of those packages (a
+     label it assembles from pieces is not seen), and the header reached
+     by an opaque value from a package outside the list (the header is a
+     source file, which the helper's visibility does not cover).
 
 2. Failure artifact preservation for `e2e`- and `soak`-tagged targets and
    `talos_sim_test` rules (docs/TESTING.md §8.2):
@@ -61,6 +72,7 @@ Prints each finding; exits 1 on any finding, 0 when every target complies.
 """
 
 import ast
+import fnmatch
 import os
 import posixpath
 import re
@@ -72,6 +84,12 @@ HOST_QUALIFICATION_DEP = "//talOS/process:host_qualification"
 HOST_QUALIFICATION_PACKAGE = "talOS/process"
 HOST_QUALIFICATION_NAME = "host_qualification"
 HOST_QUALIFICATION_TEXT = "host_qualification"
+# The helper's header, which any other target exporting would make a second
+# helper.
+HOST_QUALIFICATION_HEADER = "//talOS/process:host_qualification.h"
+HOST_QUALIFICATION_HEADER_NAME = "host_qualification.h"
+# Starlark modules a BUILD file can load (Bazel 8 loads .scl as well).
+STARLARK_MODULE_SUFFIXES = (".bzl", ".scl")
 # Spellings of a label in this repository (talOS is `@talos` to a robot).
 MAIN_REPO_PREFIXES = ("@@talos+//", "@@talos//", "@talos//", "@@//", "@//")
 # Calls that build values, not targets: a mention inside one is judged at
@@ -758,43 +776,136 @@ def _check_perf_target(label, build_path, lineno, is_cpp, kws, package,
     return problems
 
 
+def _names_helper(package, value):
+    """Whether a label names the helper or its header."""
+    return _normalize_dep_label(package, value) in (
+        HOST_QUALIFICATION_DEP, HOST_QUALIFICATION_HEADER)
+
+
+def _glob_may_match_header(call, package, bindings):
+    """Whether a `glob(...)` in the helper's package can match its header
+    (the include patterns, excludes ignored; unresolvable patterns count)."""
+    if package != HOST_QUALIFICATION_PACKAGE:
+        return False
+    include = call.args[0] if call.args else None
+    for kw in call.keywords:
+        if kw.arg == "include":
+            include = kw.value
+    patterns = (_resolve_string_list(include, bindings)
+                if include is not None else None)
+    if patterns is None:
+        return True
+    return any(fnmatch.fnmatchcase(HOST_QUALIFICATION_HEADER_NAME, p)
+               for p in patterns)
+
+
 def _mentions_host_qualification(nodes, package, bindings):
     """Whether any string any sub-expression of `nodes` can produce (a
     literal, a variable, a concatenation, inside any call or comprehension)
-    names the host-qualification helper. Syntactic and over-approximate, so
-    an opaque wrapper (`fn(DEPS)`, `Label(...)`) does not hide it."""
+    names the host-qualification helper or its header. Syntactic and
+    over-approximate, so an opaque wrapper (`fn(DEPS)`, `Label(...)`) does
+    not hide it."""
     for root in nodes:
         for node in ast.walk(root):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "glob"
+                    and _glob_may_match_header(node, package, bindings)):
+                return True
             if not isinstance(node, (ast.Constant, ast.Name, ast.BinOp)):
                 continue
             values, _ = _possible_strings(node, bindings)
-            if any(_normalize_dep_label(package, v) == HOST_QUALIFICATION_DEP
+            if any(_names_helper(package, v)
                    for v in values if isinstance(v, str)):
                 return True
     return False
 
 
+def _static_binding_known(val):
+    if isinstance(val, _BoundExpr):
+        return _statically_known(val.node, val.env)
+    if isinstance(val, _AugBinding):
+        return (_static_binding_known(val.left)
+                and _static_binding_known(val.right))
+    return False
+
+
+def _statically_known(node, bindings):
+    """Whether the lint knows every value `node` can take: constants, lists,
+    dicts, `+`/`|`, conditionals, `select` and `glob` with known arguments,
+    and names bound to those (constants loaded from .bzl/.scl included).
+    A `glob` yields files of its own package only, so it names no other
+    package's target; in the helper's package it is matched against the
+    header."""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.Name):
+        if node.id in bindings:
+            return _static_binding_known(bindings[node.id])
+        return False
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_statically_known(e, bindings) for e in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(k is not None and _statically_known(k, bindings)
+                   for k in node.keys) and all(
+                       _statically_known(v, bindings) for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.BitOr)):
+        return (_statically_known(node.left, bindings)
+                and _statically_known(node.right, bindings))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        return _statically_known(node.operand, bindings)
+    if isinstance(node, ast.IfExp):
+        return (_statically_known(node.body, bindings)
+                and _statically_known(node.orelse, bindings))
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id in ("select", "glob")):
+        return all(_statically_known(a, bindings) for a in node.args) and all(
+            kw.arg is not None and _statically_known(kw.value, bindings)
+            for kw in node.keywords)
+    return False
+
+
+def _helper_visible_to(ctx, package):
+    """Whether Bazel lets `package` depend on the helper: its own package,
+    and the packages its visibility lists (every package when that list is
+    unknown)."""
+    visible = ctx.get("visible", frozenset())
+    return (package == HOST_QUALIFICATION_PACKAGE or visible is None
+            or package in visible)
+
+
 def _check_host_gated_target(label, build_path, lineno, call, rule_name,
-                             is_test, package, bindings):
+                             is_test, package, bindings, visible):
     """Only a test may depend on the host-qualification helper, directly,
     and it carries `no_macos_sanitizer` (docs/TESTING.md §6.7, §8.5). A
     library, alias, binary or macro that is not a test would carry the
-    helper into tests this lint cannot see."""
+    helper into tests this lint cannot see. `is_test` is true only for the
+    rules in KNOWN_TEST_RULES (a macro merely named `*_test` may drop its
+    tags). In a package the helper is `visible` to, every value of every
+    rule must be known, so no opaque value can hide the helper."""
     if (label in HOST_QUALIFICATION_SELF_TESTS
             or label == HOST_QUALIFICATION_DEP):
         return []
     kws = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
     star_kwargs = [kw.value for kw in call.keywords if kw.arg is None]
-    mentioned = _mentions_host_qualification(
-        list(call.args) + [v for k, v in kws.items() if k != "name"]
-        + star_kwargs, package, bindings)
+    values = (list(call.args) + [v for k, v in kws.items() if k != "name"]
+              + star_kwargs)
+    if visible and not all(_statically_known(v, bindings) for v in values):
+        return [
+            f"{build_path}:{lineno}: {label} ({rule_name}): every attribute "
+            f"of a rule in a package {HOST_QUALIFICATION_DEP} is visible to "
+            f"must be statically resolvable (docs/TESTING.md §6.7: an "
+            f"opaque value could name the helper)"
+        ]
+    mentioned = _mentions_host_qualification(values, package, bindings)
     if not is_test:
         if not mentioned:
             return []
         return [
             f"{build_path}:{lineno}: {label} ({rule_name}) names "
-            f"{HOST_QUALIFICATION_DEP}; only a test rule may depend on it, "
-            f"directly (docs/TESTING.md §6.7: a library, alias, binary or "
+            f"{HOST_QUALIFICATION_DEP} or its header; only a test rule may "
+            f"depend on it, directly, and only "
+            f"{', '.join(sorted(KNOWN_TEST_RULES))} count as test rules here "
+            f"(docs/TESTING.md §6.7: a library, alias, binary or other "
             f"macro would carry it into tests that do not carry "
             f"{MACOS_SANITIZER_TAG})"
         ]
@@ -823,14 +934,30 @@ def _check_host_gated_target(label, build_path, lineno, call, rule_name,
     ]
 
 
-def _check_host_qualification_visibility(build_path, lineno, kws, bindings):
+def _check_host_qualification_visibility(build_path, lineno, kws, bindings,
+                                        ctx):
     """The helper's Bazel visibility is an explicit list of `__pkg__`
-    entries, so every new dependent package is an edit to its BUILD file and
-    Bazel refuses a dependent anywhere else."""
+    entries outside third_party/ (whose BUILD files this lint does not read),
+    so every new dependent package is an edit to its BUILD file and Bazel
+    refuses a dependent anywhere else. Records the packages in `ctx`
+    (None, every package, when the list is not such a list)."""
     values, ok = (_possible_strings(kws["visibility"], bindings)
                   if "visibility" in kws else (set(), False))
     if ok and values and all(PKG_VISIBILITY_RE.fullmatch(v) for v in values):
-        return []
+        packages = {v[2:-len(":__pkg__")] for v in values}
+        third_party = sorted(
+            p for p in packages
+            if p == "third_party" or p.startswith("third_party/"))
+        ctx["visible"] = frozenset(packages)
+        if not third_party:
+            return []
+        return [
+            f"{build_path}:{lineno}: {HOST_QUALIFICATION_DEP} is visible to "
+            f"{', '.join('//' + p for p in third_party)}; third_party BUILD "
+            f"files are not read by tools/check_testing_rules.py, so no "
+            f"third_party package may see the helper (docs/TESTING.md §6.7)"
+        ]
+    ctx["visible"] = None
     return [
         f"{build_path}:{lineno}: {HOST_QUALIFICATION_DEP} must set visibility "
         f"to an explicit list of \"//<package>:__pkg__\" entries (no "
@@ -840,16 +967,17 @@ def _check_host_qualification_visibility(build_path, lineno, kws, bindings):
 
 
 def _check_bzl_mentions(files, read):
-    """A .bzl file naming the helper would hand it to rules the BUILD
-    analysis cannot see; only BUILD files may name it."""
+    """A .bzl or .scl file naming the helper would hand it to rules the
+    BUILD analysis cannot see; only BUILD files may name it. third_party/
+    included: a module there is loadable from any package."""
     problems = []
     for path in sorted(files):
-        if not path.endswith(".bzl") or path.startswith("third_party/"):
+        if not path.endswith(STARLARK_MODULE_SUFFIXES):
             continue
         try:
             text = read(path)
         except (OSError, UnicodeDecodeError) as exc:
-            problems.append(f"{path}: cannot read .bzl file: {exc}")
+            problems.append(f"{path}: cannot read Starlark module: {exc}")
             continue
         if HOST_QUALIFICATION_TEXT in text:
             problems.append(
@@ -857,6 +985,85 @@ def _check_bzl_mentions(files, read):
                 f"a BUILD file may depend on {HOST_QUALIFICATION_DEP} "
                 f"(docs/TESTING.md §6.7)")
     return problems
+
+
+def _module_path(package, label):
+    """Workspace path of a loaded module in this repository, or None for
+    another repository's."""
+    for prefix in MAIN_REPO_PREFIXES:
+        if label.startswith(prefix):
+            label = label[len(prefix) - 2:]
+            break
+    if label.startswith("@"):
+        return None
+    if label.startswith("//"):
+        body = label[2:]
+        pkg, _, name = body.partition(":")
+        return posixpath.join(pkg, name) if pkg else name
+    if label.startswith(":"):
+        return posixpath.join(package, label[1:]) if package else label[1:]
+    return None
+
+
+def _module_constants(path, files_set, read, cache, depth=0):
+    """Top-level constants of a .bzl/.scl module (its own loads followed),
+    as bindings; a name bound by anything but a plain assignment, or a
+    module that cannot be read, is left out (so its value stays unknown)."""
+    if path in cache:
+        return cache[path]
+    cache[path] = {}
+    if path not in files_set or depth > 16:
+        return cache[path]
+    try:
+        tree = ast.parse(read(path), filename=path)
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return cache[path]
+    env = {}
+    module_package = posixpath.dirname(path)
+    for stmt in tree.body:
+        if (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Name)
+                and stmt.value.func.id == "load" and stmt.value.args
+                and isinstance(stmt.value.args[0], ast.Constant)):
+            sub = _module_path(module_package, str(stmt.value.args[0].value))
+            sub_env = (_module_constants(sub, files_set, read, cache,
+                                         depth + 1) if sub else {})
+            for local, orig in _load_symbols(stmt.value):
+                if orig in sub_env:
+                    env[local] = sub_env[orig]
+                else:
+                    env.pop(local, None)
+        elif (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+              and isinstance(stmt.targets[0], ast.Name)):
+            env[stmt.targets[0].id] = _BoundExpr(stmt.value, dict(env))
+        elif (isinstance(stmt, ast.AugAssign)
+              and isinstance(stmt.target, ast.Name)
+              and isinstance(stmt.op, ast.Add)):
+            env[stmt.target.id] = _AugBinding(
+                env.get(stmt.target.id, _UNRESOLVABLE),
+                _BoundExpr(stmt.value, dict(env)))
+        else:
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Name) and isinstance(
+                        node.ctx, ast.Store):
+                    env[node.id] = _UNRESOLVABLE
+            if isinstance(stmt, ast.FunctionDef):
+                env[stmt.name] = _UNRESOLVABLE
+    cache[path] = env
+    return env
+
+
+def _load_symbols(call):
+    """(local name, exported name) pairs of a `load(...)` call."""
+    out = []
+    for arg in call.args[1:]:
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            out.append((arg.value, arg.value))
+    for kw in call.keywords:
+        if (kw.arg and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)):
+            out.append((kw.arg, kw.value.value))
+    return out
 
 
 def _extract_target_sources(label, build_path, lineno, kws, package, bindings):
@@ -961,8 +1168,11 @@ class _BuildState:
     """Statement-order evaluation state for one BUILD file."""
 
     def __init__(self, path, package, files_set, read, sim_check_ok,
-                 sim_check_err):
+                 sim_check_err, ctx=None):
         self.path = path
+        # Shared across BUILD files: the helper's visible packages and the
+        # loaded modules' constants.
+        self.ctx = ctx if ctx is not None else {}
         self.package = package
         self.files_set = files_set
         self.read = read
@@ -975,6 +1185,9 @@ class _BuildState:
         self.cc_names = set(CC_TEST_RULES)
         self.sim_names = set(SIM_TEST_RULES)
         self.test_rule_names = set(KNOWN_TEST_RULES)
+        # Names bound to a rule in KNOWN_TEST_RULES: the only tests the
+        # host-qualification rule trusts.
+        self.known_test_names = set(KNOWN_TEST_RULES)
         self.problems = []
         self.perf_count = 0
         self.e2e_count = 0
@@ -982,7 +1195,7 @@ class _BuildState:
     def clone_scope(self):
         copy = _BuildState(
             self.path, self.package, self.files_set, self.read,
-            self.sim_check_ok, self.sim_check_err,
+            self.sim_check_ok, self.sim_check_err, self.ctx,
         )
         copy.bindings = dict(self.bindings)
         copy.alias_group = dict(self.alias_group)
@@ -993,6 +1206,7 @@ class _BuildState:
         copy.cc_names = set(self.cc_names)
         copy.sim_names = set(self.sim_names)
         copy.test_rule_names = set(self.test_rule_names)
+        copy.known_test_names = set(self.known_test_names)
         return copy
 
     def merge_results(self, other):
@@ -1004,6 +1218,7 @@ class _BuildState:
         self.cc_names.discard(name)
         self.sim_names.discard(name)
         self.test_rule_names.discard(name)
+        self.known_test_names.discard(name)
 
     def alloc_alias_id(self):
         gid = self.next_alias_id
@@ -1102,7 +1317,22 @@ def _subscript_root_name(node):
 
 
 def _apply_load(call, state):
-    """Registers test-rule aliases introduced by a Starlark `load(...)` call."""
+    """Registers test-rule aliases introduced by a Starlark `load(...)` call,
+    and binds the constants it loads from a .bzl/.scl in this repository."""
+    module = None
+    if call.args and isinstance(call.args[0], ast.Constant):
+        module = _module_path(state.package, str(call.args[0].value))
+    constants = (_module_constants(
+        module, state.files_set, state.read,
+        state.ctx.setdefault("modules", {})) if module else {})
+    for local, orig in _load_symbols(call):
+        state.discard_rule_aliases(local)
+        if orig in constants:
+            state.bindings[local] = constants[orig]
+        else:
+            state.bindings.pop(local, None)
+        if orig in KNOWN_TEST_RULES:
+            state.known_test_names.add(local)
     for arg in call.args[1:]:
         if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
             sym = arg.value
@@ -1120,8 +1350,6 @@ def _apply_load(call, state):
             continue
         orig = kw.value.value
         local = kw.arg
-        state.discard_rule_aliases(local)
-        state.bindings.pop(local, None)
         if orig in CC_TEST_RULES:
             state.cc_names.add(local)
             state.test_rule_names.add(local)
@@ -1193,11 +1421,11 @@ def _check_call(call, state):
     if rule_name not in VALUE_CALLS:
         state.problems.extend(_check_host_gated_target(
             label, state.path, lineno, call, rule_name,
-            _is_test_rule(rule_name, state.test_rule_names), state.package,
-            state.bindings))
+            rule_name in state.known_test_names, state.package,
+            state.bindings, _helper_visible_to(state.ctx, state.package)))
     if label == HOST_QUALIFICATION_DEP:
         state.problems.extend(_check_host_qualification_visibility(
-            state.path, lineno, kws, state.bindings))
+            state.path, lineno, kws, state.bindings, state.ctx))
 
     if not is_sim_test and ("e2e" in possible_tags or "soak" in possible_tags):
         state.e2e_count += 1
@@ -1231,6 +1459,7 @@ def _apply_assign(targets, value, state):
     prev_cc = set(state.cc_names)
     prev_sim = set(state.sim_names)
     prev_test = set(state.test_rule_names)
+    prev_known = set(state.known_test_names)
 
     alias_of = None
     if isinstance(value, ast.Name):
@@ -1268,6 +1497,8 @@ def _apply_assign(targets, value, state):
                 state.contained_names.pop(tid, None)
             state.discard_rule_aliases(tid)
             if alias_of:
+                if alias_of in prev_known:
+                    state.known_test_names.add(tid)
                 if alias_of in prev_cc:
                     state.cc_names.add(tid)
                     state.test_rule_names.add(tid)
@@ -1454,7 +1685,12 @@ def check(files, read):
         files_set, read)
 
     problems.extend(_check_bzl_mentions(files, read))
-    for path in sorted(files):
+    # The helper's own BUILD file first: it decides which packages may see
+    # the helper (none, when it is absent).
+    ctx = {"visible": frozenset()}
+    helper_build = {f"{HOST_QUALIFICATION_PACKAGE}/BUILD",
+                    f"{HOST_QUALIFICATION_PACKAGE}/BUILD.bazel"}
+    for path in sorted(files, key=lambda p: (p not in helper_build, p)):
         if not _is_build_file(path):
             continue
         try:
@@ -1471,7 +1707,7 @@ def check(files, read):
 
         package = os.path.dirname(path)
         state = _BuildState(
-            path, package, files_set, read, sim_check_ok, sim_check_err)
+            path, package, files_set, read, sim_check_ok, sim_check_err, ctx)
         _walk_statements(tree.body, state)
         problems.extend(state.problems)
         perf_count += state.perf_count

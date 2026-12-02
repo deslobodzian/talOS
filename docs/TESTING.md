@@ -230,23 +230,27 @@ Where RULES.md 12 is read too broadly or too narrowly:
    the helper carries `no_macos_sanitizer` (its own unit test,
    `//talOS/process:host_qualification_test`, excepted); the Linux sanitizer
    legs and the per-push macOS job still run them. Only a test depends on
-   the helper, and directly: no library, alias, binary or macro carries it
-   into another test. **[enforced: `tools/check_testing_rules.py` (CI lint
-   job and `tools/prepush.sh` via `tools/source_lints.sh`) requires every
-   `perf`-tagged C++ target to depend unconditionally on
+   the helper, and directly. **[enforced: `tools/check_testing_rules.py` (CI
+   lint job and `tools/prepush.sh` via `tools/source_lints.sh`) requires
+   every `perf`-tagged C++ target to depend unconditionally on
    `//talOS/process:host_qualification`, use `StallMeter`, and record
    `host_unqualified` and `[HOST_UNQUALIFIED]` (and any non-C++ `perf` target
-   to record `[HOST_UNQUALIFIED]`); requires every test naming
-   `//talOS/process:host_qualification` in any attribute, however the label
-   is spelled (`@//`, `@@//`, `@talos//`), to carry `no_macos_sanitizer`;
-   refuses any rule that is not a test (by rule name: `*_test` or a known
-   test rule) naming it, and any `.bzl` file naming it; and requires the
-   helper's Bazel visibility to be an explicit list of `__pkg__` entries,
-   so Bazel refuses a dependent in any other package and a new one is an
-   edit to `talOS/process/BUILD`. In a package on that list, a label the
-   lint cannot read (assembled in a `.bzl` from pieces, or by string
-   formatting) remains review, as do timed integration/e2e host
-   preconditions]**
+   to record `[HOST_UNQUALIFIED]`); requires every test naming the helper or
+   its header `host_qualification.h` in any attribute, however the label is
+   spelled (`@//`, `@@//`, `@talos//`) and through constants loaded from a
+   `.bzl` or `.scl`, to carry `no_macos_sanitizer`; refuses any other rule
+   naming it (only the lint's `KNOWN_TEST_RULES` count as tests, not every
+   `*_test` macro) and any `.bzl` or `.scl` file naming it, `third_party/`
+   included; requires the helper's Bazel visibility to be an explicit list
+   of `__pkg__` entries outside `third_party/`, so Bazel refuses a
+   dependent in any other package and a new one is an edit to
+   `talOS/process/BUILD`; and, in those packages and `talOS/process`,
+   refuses a rule with an attribute it cannot resolve statically. Review
+   only: what a macro called in one of those packages does inside (a label
+   its `.bzl` assembles from pieces), the header reached through a value
+   the lint cannot resolve from a package outside the list (a source file
+   is not covered by the helper's visibility), and timed integration/e2e
+   host preconditions]**
    The bench soak
    ([`bench/main_processor/simulation`](../bench/main_processor/simulation/README.md))
    qualifies its host per span instead. Its host probe, a harness thread,
