@@ -469,14 +469,17 @@ TEST(WriterOwnership, RefusesSecondLiveWriterAndReleasesOnClose) {
                              {.publisher = true}}));
 }
 
+// REQ-CONTRACT-36, REQ-SAFE-31
 TEST(WriterOwnership, ReclaimsCrashedWriterWithoutLosingReaders) {
   const auto path = make_test_path("crash_writer");
+  // A sequence reader: one that keeps every message, as a node's callback
+  // subscription does.
   RTMSQueue session{path,
                     sizeof(Message::TestMessage),
                     alignof(Message::TestMessage),
                     kSchema,
                     64,
-                    {.session_owner = true}};
+                    {.read_mode = ReadMode::SEQUENCE, .session_owner = true}};
   const auto reader = session.register_reader();
   if (!reader.has_value()) {
     FAIL() << "Expected a registered reader";
@@ -504,9 +507,31 @@ TEST(WriterOwnership, ReclaimsCrashedWriterWithoutLosingReaders) {
                       kSchema,
                       64,
                       {.publisher = true}};
+  const auto late = session.register_reader();
+  ASSERT_TRUE(late.has_value());
   EXPECT_EQ(restarted.write(BytesOf(Message::TestMessage{2, 2.0F})),
             WriteResult::SUCCESS);
   EXPECT_EQ(session.writer_sequence(), 2u);
+  // The kept reader reads what the crashed writer published, then what the
+  // restarted one did, losing nothing; one registered after the crash
+  // reads only what was published after it registered.
+  Message::TestMessage received{};
+  MessageInfo info{};
+  const auto read = [&](std::size_t id) {
+    return session.read_next(
+        id, std::as_writable_bytes(std::span{&received, 1}), info);
+  };
+  for (const std::int32_t id : {1, 2}) {
+    SCOPED_TRACE(id);
+    ASSERT_EQ(read(*reader), ReadResult::OK);
+    EXPECT_EQ(received.id(), id);
+    EXPECT_EQ(info.dropped, 0u);
+  }
+  EXPECT_EQ(read(*reader), ReadResult::EMPTY);
+  ASSERT_EQ(read(*late), ReadResult::OK);
+  EXPECT_EQ(received.id(), 2);
+  EXPECT_EQ(read(*late), ReadResult::EMPTY);
+  session.release_reader(*late);
   session.release_reader(*reader);
 }
 
