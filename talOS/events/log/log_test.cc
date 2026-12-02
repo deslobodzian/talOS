@@ -621,9 +621,12 @@ TEST(LogTruncation, IncompleteTrailingRecordIsNotAnError) {
   ::unlink(path.c_str());
 }
 
-// A damaged file header, manifest entry or schema block (the schema bytes
-// are covered by the manifest checksum, so a flipped name byte cannot decode
-// the log as the wrong type) is refused before any record is read.
+// A damaged file magic, manifest entry or schema block (both blocks are
+// covered by the header's checksum, so a flipped schema name byte cannot
+// decode the log as the wrong type) is refused before any record is read.
+// The header's other fields carry no checksum: its version and sizes are
+// checked only against what a reader supports, and a flipped session id,
+// start time or process name opens without error.
 // REQ-CONTRACT-20
 TEST(LogCorruption, DamagedHeaderOrManifestThrowsOnOpen) {
   const std::string path = TempPath("header_corrupt");
