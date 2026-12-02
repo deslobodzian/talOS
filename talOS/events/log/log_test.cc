@@ -590,6 +590,8 @@ TEST(LogCorruption, FalseMagicInsideAPayloadIsNotARecord) {
   ::unlink(path.c_str());
 }
 
+// A log cut inside its last record ends after every record before it; what
+// is left of the cut record is the tail.
 // REQ-CONTRACT-20
 TEST(LogTruncation, IncompleteTrailingRecordIsNotAnError) {
   const std::string path = TempPath("truncated");
@@ -597,8 +599,10 @@ TEST(LogTruncation, IncompleteTrailingRecordIsNotAnError) {
       WriteFixture(path, LogWriter::kDefaultBufferBytes);
 
   const std::size_t full_size = FileSize(path);
-  ASSERT_GT(full_size, 20u);
-  ASSERT_EQ(0, ::truncate(path.c_str(), static_cast<off_t>(full_size - 20)));
+  const std::size_t last = FixtureRecordOffset(expected, expected.size() - 1);
+  constexpr std::size_t kCut = 20;
+  ASSERT_GT(full_size - last, kCut);
+  ASSERT_EQ(0, ::truncate(path.c_str(), static_cast<off_t>(full_size - kCut)));
 
   LogReader reader{path};
   LogReader::Record record;
@@ -608,8 +612,11 @@ TEST(LogTruncation, IncompleteTrailingRecordIsNotAnError) {
     ExpectRecordEquals(expected[index], record);
     ++index;
   }
-  EXPECT_LT(index, expected.size());
+  EXPECT_EQ(index, expected.size() - 1);
   EXPECT_TRUE(reader.truncated());
+  EXPECT_EQ(reader.damage().spans, 0u);
+  EXPECT_EQ(reader.damage().tail_offset, last);
+  EXPECT_EQ(reader.damage().tail_bytes, full_size - kCut - last);
 
   ::unlink(path.c_str());
 }
