@@ -41,7 +41,7 @@ talos_graph_test(
     tags = ["no_macos_sanitizer"],
 )
 
-# e2e (REQ-OPS-30, REQ-SAFE-31): pure-C++ full-graph simulation
+# e2e (REQ-OPS-30): pure-C++ full-graph simulation
 # (launcher + hardware_node + sim_gateway --physics + studio_bridge +
 # swerve_module + motor + teleop + telemetry) running disabled -> teleop
 # driving -> disabled cleanly under plain, ASan, and TSan (TODO.md CI-3).

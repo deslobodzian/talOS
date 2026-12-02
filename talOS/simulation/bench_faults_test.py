@@ -366,7 +366,7 @@ class BenchFaultsTest(unittest.TestCase):
             check=verify,
         )
 
-    # REQ-SAFE-14, REQ-SAFE-15, REQ-SAFE-22, REQ-OPS-20
+    # REQ-SAFE-14, REQ-SAFE-22, REQ-OPS-20
     def test_410ms_blackout_stale_neutralizes_and_recovers(self):
         """RT-28: a 410 ms outbound UDP blackout exceeds command_timeout_us
         (100 ms) while enabled; the link goes stale (alert_error_link_lost),

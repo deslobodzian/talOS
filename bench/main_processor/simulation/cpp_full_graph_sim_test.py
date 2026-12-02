@@ -85,9 +85,9 @@ def parse_decoded_fields(row):
 
 
 class CppFullGraphSimTest(unittest.TestCase):
-    # REQ-OPS-30, REQ-SAFE-31: full-graph C++ composition evidence under plain,
-    # ASan and TSan (disabled -> teleop actuation -> disabled, with supervised
-    # Studio bridge).
+    # REQ-OPS-30: full-graph C++ composition evidence under plain, ASan and
+    # TSan (disabled -> teleop actuation -> disabled, with supervised Studio
+    # bridge).
     def test_cpp_full_graph_drives_and_neutralizes_cleanly(self):
         launcher = rlocation(os.environ["LAUNCHER"])
         log_dump = rlocation(os.environ["LOG_DUMP"])
