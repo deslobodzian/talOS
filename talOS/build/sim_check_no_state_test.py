@@ -15,7 +15,11 @@ so a State bound counted from the launch rather than from the session's
 start would end the wait before the session started.
 
 It also fails, rather than raises, on a launch that refuses its graph: a
-stand-in that makes the session directory, writes no manifest and exits 1.
+stand-in that makes the session directory, writes no manifest and exits
+REFUSED_EXIT, which the problem names.
+
+The problems are free text; the tests assert the identifiers in them (the
+bound, the verdict's row and result, the exit status), not their sentences.
 """
 
 import os
@@ -30,14 +34,16 @@ from talOS.build import sim_check
 
 SETTLE_S = 1
 STATE_S = 3
+# Not 1, so a check that names a fixed status instead of the launch's fails.
+REFUSED_EXIT = 3
 
 # A launcher that refuses the graph: it makes the session directory, writes
-# no manifest and exits 1 at once.
-REFUSING_LAUNCH = """import os, sys
+# no manifest and exits REFUSED_EXIT at once.
+REFUSING_LAUNCH = f"""import os, sys
 out = sys.argv[sys.argv.index("--output-dir") + 1]
 os.makedirs(os.path.join(out, "refused"))
 print("launcher: the declared graph has errors; refusing to start")
-sys.exit(1)
+sys.exit({REFUSED_EXIT})
 """
 
 # The launch, started late: longer than STATE_S, as a sanitizer build's
@@ -68,12 +74,13 @@ class SimCheckNoStateTest(unittest.TestCase):
             rlocation("_main/talOS/launcher/session_report.py"),
             rlocation(os.environ["REGISTRY_UNLINK"]),
             sim_check.ready_bound(SETTLE_S), state_s=STATE_S)
-        # The session started and the wait for its State is what ran out.
+        # The session started and the wait for its State, STATE_S rather
+        # than the ready bound, is what ran out; the controller link failed.
         self.assertTrue(
-            any(p.startswith("no State accepted by the bridge within")
-                for p in problems), f"{problems}\n{diagnostics}")
+            any("State" in p and f"{STATE_S} s" in p for p in problems),
+            f"{problems}\n{diagnostics}")
         self.assertTrue(
-            any(p.startswith("controller link FAIL") for p in problems),
+            any("controller link" in p and "FAIL" in p for p in problems),
             f"{problems}\n{diagnostics}")
 
     # REQ-DEV-30
@@ -99,10 +106,9 @@ class SimCheckNoStateTest(unittest.TestCase):
             rlocation("_main/talOS/launcher/session_report.py"),
             rlocation(os.environ["REGISTRY_UNLINK"]),
             sim_check.ready_bound(SETTLE_S))
-        self.assertIn("the launch ended on its own (exit 1) before the check "
-                      "stopped it", problems)
-        self.assertTrue(any("has no manifest" in p for p in problems),
-                        problems)
+        self.assertTrue(
+            any(f"exit {REFUSED_EXIT}" in p for p in problems), problems)
+        self.assertTrue(any("no manifest" in p for p in problems), problems)
         self.assertIn("the declared graph has errors; refusing to start",
                       diagnostics)
 
