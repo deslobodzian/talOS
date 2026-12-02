@@ -155,11 +155,21 @@ compiler) and all of talOS stay instrumented (`talos.bazelrc`).
 
 Tests loading native libraries into an uninstrumented Python process via ctypes
 carry `no_asan` and `no_tsan`, with the reason beside each BUILD tag.
-`no_macos_sanitizer`, with its reason beside each BUILD tag, marks a test the
-hosted macOS sanitizer runner cannot hold under either sanitizer: the
-`talOS/launcher` session tests, which spawn many processes, and every test
-gated on `//talOS/process:host_qualification`, which only tests may depend
-on, by rule ([TESTING.md §6.7](TESTING.md#6-time-and-determinism)).
+`no_macos_sanitizer`, with its reason beside each BUILD tag, leaves a test
+out of both hosted macOS sanitizer legs. It covers three classes: the
+`talOS/launcher` tests that spawn sessions or binaries (each spawn is two
+`fork()`s, about 30 ms under ASan and 375 ms under TSan); every test gated
+on `//talOS/process:host_qualification`, which only tests may depend on, by
+rule, and whose gate the runner fails under either sanitizer
+([TESTING.md §6.7](TESTING.md#6-time-and-determinism)); and the tests that
+launch a session of instrumented processes from another package
+(`//talOS/build:sim_check_no_state_test`, `:sim_check_studio_pass_test` and
+`:sim_check_studio_test`, `//talOS/mechanisms:stall_homing_sim_test`,
+`//talOS/simulation:bench_faults_test`, `//tools:scaffold_sim_test`,
+`//bench/main_processor/simulation:cpp_full_graph_sim_test` and
+`:robot_cpp_sim_graph_test`), whose tags give a TSan reason only: under
+macOS TSan the session's start-up overruns its ready wait. No macOS ASan
+run of those eight is recorded, so they stay out of the ASan leg too.
 `no_macos_tsan` marks one GitHub's hosted macOS runner cannot hold under TSan
 only, where one `fork()` costs about 375 ms:
 `//talOS/launcher:spawn_guardian_test` (60 spawns took 49-55 s of its 60 s),
@@ -167,10 +177,10 @@ only, where one `fork()` costs about 375 ms:
 `//studio/bridge:integration_test` (`vmmap` of the instrumented bridge
 outruns its 15 s bound). macOS ASan runs these three (15-20 s each), and a
 bare-metal Mac mini held the launcher's spawns under TSan (39 s). The nightly
-macOS legs filter `no_macos_sanitizer`, and the TSan leg also
+macOS legs filter `no_macos_sanitizer`, and the TSan leg also `e2e` and
 `no_macos_tsan` (locally, add `--test_tag_filters=-no_asan,-no_macos_sanitizer`
-or `-no_tsan,-no_macos_sanitizer,-no_macos_tsan`); the Linux legs run them
-all. No
+or `-no_tsan,-no_macos_sanitizer,-e2e,-no_macos_tsan`, as
+`.github/workflows/nightly.yaml` does); the Linux legs run them all. No
 project-code sanitizer findings are suppressed. Linux `metal` tests exercise CPU
 fallback, not Apple Metal execution; GPU-only tests are skipped or compiled out.
 

@@ -448,7 +448,11 @@ the host can run it. It is never noise.
    `no_asan`/`no_tsan`/`no_macos_sanitizer`/`no_macos_tsan` with the reason
    on the same line, the narrowest that holds (`no_macos_tsan` when only
    GitHub's hosted macOS runner under TSan fails it).
-   A host-gated test carries `no_macos_sanitizer` by rule (§6.7).
+   A host-gated test carries `no_macos_sanitizer` by rule (§6.7). Eight
+   session-launching tests outside `talOS/launcher`
+   ([INSTALL.md](INSTALL.md#verify) lists them) predate `no_macos_tsan` and
+   carry `no_macos_sanitizer` on a TSan-only reason, wider than this asks,
+   until a macOS ASan run of each is recorded (TODO.md CI-17).
 
 ## 9. Lanes and CI
 
