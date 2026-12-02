@@ -95,9 +95,15 @@ TEST(HardwareNodeTest, RunSendsHeartbeatsAndTheTimeoutNeutralOnItsOwn) {
 // (20 ms).
 // REQ-RT-18
 TEST(HardwareNodeTest, RunKeepsRegistryProgressCurrent) {
-  // The launcher kills the bridge once its progress is 500 ms old, and the
-  // soak stops it for 300 ms, so the count must move within 200 ms.
-  constexpr std::chrono::milliseconds kMaxGap{200};
+  // The launcher kills the bridge as stalled once its count is one
+  // heartbeat timeout old: HeartbeatTimeout([robot] period_us,
+  // --heartbeat-periods), 10 x 5 ms, raised to its floor
+  // kMinHeartbeatTimeout (500 ms, talOS/launcher/supervision_policy.h).
+  // The soak SIGSTOPs hardware_node for STALL_S (300 ms,
+  // bench/main_processor/simulation/soak_test.py) and the launcher must
+  // not restart it, so the gap before a stop plus the stop stays under the
+  // timeout: 500 - 300 ms. A change to either constant changes this one.
+  constexpr std::chrono::milliseconds kMaxGap{500 - 300};
   // Tells a store on every pass (a 20 ms status, a 10 ms longest wait) from
   // one only at the 250 ms full sample, however slowly a sanitizer build
   // ticks.
