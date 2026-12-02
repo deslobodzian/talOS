@@ -365,6 +365,11 @@ either). A module no BUILD or `.bzl` file of this repository loads is a
 root pin: it sets the lowest version the module graph may resolve for
 the dependencies that use it (Bzlmod picks the highest version any module
 asks for; only an override, such as `single_version_override`, fixes one).
+FlatBuffers ships generated code and runtime as one version, so the `flatc`
+Bazel builds is the `flatbuffers` `bazel_dep`'s version, the Python runtime
+`talOS/python/requirements.txt` pins is that version, and Studio's npm
+`flatbuffers` is an exact pin its lockfile resolves, equal to that version
+or to the recorded known pair (`//tools:flatbuffers_versions_test`).
 
 | Bazel module | For |
 |---|---|
