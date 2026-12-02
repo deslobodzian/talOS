@@ -11,13 +11,17 @@ RULES.md 3, docs/TESTING.md §6.1 and §8.1, docs/METHODOLOGY.md §9 and §10
   no descriptor with a nonzero timeout (`poll(nullptr, 0, 20)`, `ppoll`,
   `select(0, nullptr, nullptr, nullptr, &tv)`,
   `select.select([], [], [], t)`) or a `threading.Timer(` in a test source
-  or a node package's source;
+  or a node package's source, and in a C++ test source a
+  `RealtimeEventLoop`'s `run_for(` (`x.run_for(` or `x->run_for(` where the
+  nearest declaration of `x` above it names `RealtimeEventLoop` or an alias
+  the file declares of it; a `SimulatedEventLoop`'s is simulated time);
 - `clock`: a wall-clock read (`steady_clock::now`, `system_clock::now`,
   `high_resolution_clock::now`, the same through an alias the file declares,
   `using Clock = std::chrono::steady_clock;` then `Clock::now()`,
   `time.time(`, `time.monotonic(`) in test sources and node code, in test
-  sources also `clock_gettime(`, `gettimeofday(`, `timespec_get(` and
-  Python `time.clock_gettime[_ns](`, `time.time_ns(`, `time.monotonic_ns(`,
+  sources also `clock_gettime(`, `gettimeofday(`, `timespec_get(`,
+  `Poller::now(` (and aliases of `Poller`) and Python
+  `time.clock_gettime[_ns](`, `time.time_ns(`, `time.monotonic_ns(`,
   `time.perf_counter[_ns](`, `time.process_time[_ns](`, and in node
   code additionally `clock_gettime(`, `gettimeofday(`, `timespec_get(`,
   `Poller::now(` (and aliases of `Poller`), `steady_now(`, `std::time(` /
@@ -177,6 +181,7 @@ TEST_TIME_PATTERNS = {
     "clock": re.compile(
         TIME_PATTERNS["clock"].pattern +
         r"|(?<![.>\w])(?:clock_gettime|gettimeofday|timespec_get)\s*\(" +
+        r"|\bPoller\s*::\s*now\s*\(" +
         r"|\btime\s*\.\s*clock_gettime(?:_ns)?\s*\(" +
         r"|\btime\s*\.\s*(?:time_ns|monotonic_ns|perf_counter(?:_ns)?|"
         r"process_time(?:_ns)?)\s*\(",
@@ -291,6 +296,48 @@ NODE_CLOCK_ALIAS = re.compile(
     r"|\btypedef\s+(?:std\s*::\s*)?(?:chrono\s*::\s*)?"
     r"(?:utc_clock|tai_clock|gps_clock|file_clock)\s+(\w+)\s*;"
 )
+# In a test source, an alias of the Poller: `P::now()` reads the node clock.
+POLLER_ALIAS = re.compile(
+    r"\busing\s+(\w+)\s*=\s*(?:(?:talos|event)\s*::\s*)*Poller\s*;"
+    r"|\btypedef\s+(?:(?:talos|event)\s*::\s*)*Poller\s+(\w+)\s*;")
+# A RealtimeEventLoop's run_for(d) waits d of real time; a
+# SimulatedEventLoop's advances simulated time. A test source's
+# `x.run_for(` or `x->run_for(` is a sleep when the nearest declaration of
+# `x` above it names RealtimeEventLoop, or an alias the file declares of
+# it (`using RecordingLoop = RealtimeEventLoop<log::LogWriter>;`). A
+# declaration through `auto` or a template parameter is not followed.
+REALTIME_LOOP = "RealtimeEventLoop"
+REALTIME_LOOP_ALIAS = re.compile(
+    r"\busing\s+(\w+)\s*=\s*(?:\w+\s*::\s*)*" + REALTIME_LOOP + r"\b[^;]*;"
+    r"|\btypedef\s+(?:\w+\s*::\s*)*" + REALTIME_LOOP + r"\b[^;]*?(\w+)\s*;")
+RUN_FOR_CALL = re.compile(r"(?<![\w.>])(\w+)\s*(?:\.|->)\s*run_for\s*\(")
+NOT_A_TYPE = frozenset({"return", "co_return", "throw", "delete", "new",
+                        "case", "else", "goto", "sizeof", "do"})
+
+
+def realtime_run_for(stripped):
+    """Offsets of each `x.run_for(` in C++ source `stripped` whose `x` is,
+    by its nearest declaration above, a RealtimeEventLoop."""
+    realtime = {REALTIME_LOOP} | {
+        a or b for a, b in REALTIME_LOOP_ALIAS.findall(stripped)}
+    offsets, declarations = [], {}
+    for call in RUN_FOR_CALL.finditer(stripped):
+        name = call.group(1)
+        if name not in declarations:
+            declarations[name] = re.compile(
+                r"(?<![\w.>:])((?:\w+\s*::\s*)*(\w+))\s*(?:<[^;{}()]*>)?"
+                r"\s*(?:const\s*)?[&*]*\s*\b" + re.escape(name) +
+                r"\s*[{(;=,)]")
+        last = None
+        for declared in declarations[name].finditer(stripped, 0,
+                                                    call.start()):
+            if declared.group(2) not in NOT_A_TYPE:
+                last = declared.group(2)
+        if last in realtime:
+            offsets.append(call.start())
+    return offsets
+
+
 TS_TIME_PATTERNS = {
     "sleep": re.compile(r"\bsetTimeout\s*\(", re.MULTILINE),
     "clock": re.compile(r"\b(Date|performance)\s*\.\s*now\s*\(", re.MULTILINE),
@@ -811,12 +858,12 @@ def scan(files, read):
             stripped, line_map = _strip_comments_with_lines(
                 read_clean(path), path, strip_strings=True)
             aliases = {a or b for a, b in CLOCK_ALIAS.findall(stripped)}
-            if is_node:
-                aliases |= {
-                    name
-                    for groups in NODE_CLOCK_ALIAS.findall(stripped)
-                    for name in groups if name
-                }
+            aliases |= {
+                name
+                for groups in (NODE_CLOCK_ALIAS if is_node else
+                               POLLER_ALIAS).findall(stripped)
+                for name in groups if name
+            }
             if aliases:
                 patterns["clock"] = re.compile(
                     patterns["clock"].pattern + r"|\b(" +
@@ -832,14 +879,20 @@ def scan(files, read):
             stripped, line_map = _strip_comments_with_lines(
                 read_clean(path), path)
         starts = None if line_map is not None else _line_starts(stripped)
+        extra = {}
+        if is_test and path.endswith((".cc", ".h", ".cpp", ".hpp")):
+            extra["sleep"] = realtime_run_for(stripped)
         for kind, pattern in patterns.items():
             lines = []
             last_line = 0
-            for match in pattern.finditer(stripped):
+            offsets = sorted([match.start()
+                              for match in pattern.finditer(stripped)] +
+                             extra.get(kind, []))
+            for offset in offsets:
                 if line_map is not None:
-                    number = line_map[match.start()] if line_map else 1
+                    number = line_map[offset] if line_map else 1
                 else:
-                    number = bisect.bisect_right(starts, match.start())
+                    number = bisect.bisect_right(starts, offset)
                 if number != last_line:
                     lines.append(number)
                     last_line = number

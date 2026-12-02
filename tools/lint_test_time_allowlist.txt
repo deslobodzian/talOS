@@ -97,3 +97,15 @@ tools/test_rio_in_the_loop.py sleep 2 script: CI's rio-in-the-loop job runs it; 
 # tools/lint_test_time_frozen.txt with it. The section is closed: that file
 # holds every (path, kind) it may name and its exact count, so a new hit
 # cannot be added here.
+talOS/bridge/hardware_node_test.cc clock 2 baseline: Poller::now, recorded unreviewed when the lint learned it
+talOS/bridge/shutdown_budget_test.cc clock 4 baseline: Poller::now, recorded unreviewed when the lint learned it
+talOS/events/os/poller_test.cc clock 30 baseline: Poller::now, recorded unreviewed when the lint learned it
+talOS/events/realtime_event_loop_test.cc clock 33 baseline: Poller::now, recorded unreviewed when the lint learned it
+talOS/events/realtime_event_loop_test.cc sleep 44 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it
+talOS/events/replay_test.cc sleep 1 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it
+talOS/introspection/registry_real_clock_test.cc clock 3 baseline: Poller::now, recorded unreviewed when the lint learned it
+talOS/introspection/registry_real_clock_test.cc sleep 3 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it
+talOS/introspection/registry_test.cc clock 6 baseline: Poller::now, recorded unreviewed when the lint learned it
+talOS/introspection/registry_test.cc sleep 7 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it
+talOS/node/node_test.cc clock 4 baseline: Poller::now, recorded unreviewed when the lint learned it
+talOS/node/node_test.cc sleep 3 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it

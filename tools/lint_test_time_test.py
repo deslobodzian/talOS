@@ -503,6 +503,47 @@ class LintTestTimeTest(unittest.TestCase):
                 self.assertEqual(failures, expected, out)
                 self.assertIn(said, out)
 
+    # REQ-RT-17, docs/TESTING.md §6.1: a RealtimeEventLoop's run_for waits
+    # real time and Poller::now() reads the node clock, so a test source
+    # using either hits; a SimulatedEventLoop's run_for is simulated time,
+    # and the loop is judged by the nearest declaration of its name.
+    def test_a_realtime_loops_run_for_and_the_poller_clock_hit_in_tests(self):
+        path = "talOS/node/loop_test.cc"
+        run = "run" + "_for"
+        realtime = "Realtime" + "EventLoop"
+        for name, text, kind, line in (
+                ("loop", f"{realtime}<> loop;\nloop.{run}(10ms);\n",
+                 "sleep", 2),
+                ("pointer", f"event::{realtime}<>* loop{{nullptr}};\n"
+                 f"loop->{run}(1s);\n", "sleep", 2),
+                ("alias", f"using RecordingLoop = {realtime}<log::LogWriter>;"
+                 f"\nRecordingLoop loop{{writer}};\nloop.{run}(1s);\n",
+                 "sleep", 3),
+                ("parameter", f"void Run({realtime}<>& loop, int n) {{\n"
+                 f"  loop.{run}(1s);\n}}\n", "sleep", 2),
+                ("redeclared", f"SimulatedEventLoop<> loop{{env}};\n"
+                 f"{realtime}<> loop;\nloop.{run}(1s);\n", "sleep", 3),
+                ("poller", POLLER_NOW, "clock", 1),
+                ("poller alias", POLLER_ALIAS, "clock", 1)):
+            with self.subTest(name):
+                failures, out = lint({path: text})
+                self.assertEqual(failures, 1, out)
+                self.assertIn(f"{path}:{line}: {kind}", out)
+        failures, out = lint({
+            path: (f"SimulatedEventLoop<> loop{{env}};\nloop.{run}(1ms);\n"
+                   f"using Loop = SimulatedEventLoop<log::LogWriter>;\n"
+                   f"Loop sim{{env}};\nsim.{run}(2ms);\n"
+                   f"void A() {{ {realtime}<> rt; }}\n"
+                   f"void B() {{ SimulatedEventLoop<> rt{{env}}; "
+                   f"rt.{run}(1ms); }}\n"
+                   f"{run}(10'000'000, false);\n"
+                   f"// loop.{run}(1s); with a {realtime}\n"),
+            # Outside a test source the framework's own loop runs for real.
+            "talOS/node/node.cc": (f"{realtime}<> loop;\nloop.{run}(1s);\n"
+                                   + POLLER_NOW),
+        })
+        self.assertEqual(failures, 0, out)
+
     # docs/TESTING.md §6.1: a wait on no descriptor is a sleep, a timer
     # thread waits on the wall clock, and POSIX or Python's other clocks
     # are clock reads; a wait on a descriptor, or with no timeout, is not.
@@ -714,9 +755,9 @@ class LintTestTimeTest(unittest.TestCase):
         failures, out = lint({
             "bench/main_processor/motor/BUILD": NODE_BUILD,
             # A test inside a node package is a test source, not node code:
-            # seeded RNG and Poller::now() belong to tests, not node code.
+            # seeded RNG belongs to tests, not node code.
             "bench/main_processor/motor/node_test.cc": (
-                STD_MT19937 + STD_DEFAULT_RNG + POLLER_NOW
+                STD_MT19937 + STD_DEFAULT_RNG
             ),
             "talOS/python/messages_test.py": (
                 PY_IMPORT_RANDOM + PY_RANDOM_CALL

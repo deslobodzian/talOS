@@ -219,9 +219,12 @@ Where RULES.md 12 is read too broadly or too narrowly:
    `testdata` directory), for sleeps (`sleep_for`, `sleep_until`,
    `usleep`, `nanosleep`, any `sleep(` call, `asyncio.sleep` included, a
    `poll`, `ppoll` or `select` on no descriptor with a nonzero timeout,
-   `select.select([], [], [], t)`, `threading.Timer`) and clock reads
+   `select.select([], [], [], t)`, `threading.Timer`, a
+   `RealtimeEventLoop`'s `run_for`, judged by the nearest declaration of
+   the loop's name, so a `SimulatedEventLoop`'s is none) and clock reads
    (`steady_clock`, `system_clock` and `high_resolution_clock::now`,
-   `clock_gettime`, `gettimeofday`, `timespec_get`, Python `time.time`,
+   `clock_gettime`, `gettimeofday`, `timespec_get`, `Poller::now`, Python
+   `time.time`,
    `time.monotonic`, `time.clock_gettime`, `time.perf_counter`,
    `time.process_time` and their `_ns` forms); a test of
    a higher tier that uses the real clock is listed with its reason and its
