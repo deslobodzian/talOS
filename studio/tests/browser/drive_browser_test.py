@@ -730,7 +730,8 @@ def held_port():
 # helpers). Needs no browser, so it runs on every host this target does.
 class HeldHttpPortIsNamedAtOnce(unittest.TestCase):
     """The bridge's HTTP port is taken by another process before
-    the bridge binds it (on a host where many builds share the port range). The bridge exits naming the port (REQ-OPS-34,
+    the bridge binds it (on a host where many builds share the port
+    range). The bridge exits naming the port (REQ-OPS-34,
     studio/bridge/listen_test.py) and the launcher restarts it, so a harness
     that does not recognise that line waits out STARTUP_S for a listening
     line that never comes and reports only the timeout. The harness holds
