@@ -128,9 +128,12 @@ returns the original (rotate: heading plus 2 pi).
 `LoadChoreoFile(path)` and `ParseChoreo(json, source)` return a `LoadResult`:
 `trajectory` and `ok()`, or an empty trajectory and `error`, a message that
 starts with the file name and names the JSON location
-(`auto/two_piece.traj: trajectory.samples[3]: missing "vx"`). They never throw
-or crash on malformed input, however deep or large: an error never echoes a
-JSON value, only its type or the first 64 bytes of a string, so a node that
+(`auto/two_piece.traj: trajectory.samples[3]: missing "vx"`), or, for text
+that is not JSON, the line and column where parsing stopped
+(`auto/two_piece.traj: invalid JSON at line 12, column 9: number overflow`).
+They never throw or crash on malformed input, however deep or large: an error
+never echoes a JSON value or token, only its type or the first 64 bytes of a
+string, and what follows the file name is at most 200 bytes, so a node that
 logs it on every restart cannot be taken down by its own file.
 
 Plausibility: a sample with `|x|` or `|y|` above 100 m (`kMaxCoordinate_m`),
