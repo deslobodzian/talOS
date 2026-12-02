@@ -4,7 +4,7 @@ Time-indexed holonomic trajectories, a loader for [Choreo](https://choreo.autos)
 `.traj` files, a straight-line generator, alliance flips, and
 `HolonomicFollower`, which turns a trajectory and a measured pose into a
 chassis speed. A library beside the node
-stack: it depends on `talOS/geometry` and `@nlohmann_json` only, never on
+stack: it depends on [`talOS/geometry`](../geometry/README.md) and `@nlohmann_json` only, never on
 `talOS/node` or a robot. REQ-DEV-13 (loading), REQ-DEV-14 (markers, flip), REQ-DEV-15 (follower) and
 REQ-DEV-20 (straight lines) state what it does; REQ-RT-06 covers the per-tick calls.
 
@@ -27,8 +27,8 @@ along the path, as Choreo writes them (not normalised to (-pi, pi]):
 `sample()`, `Flip()` and the stored samples never wrap them; wrap only a
 difference (`WrapAngle`), as `HolonomicFollower` does for its heading error.
 `pose()` wraps its heading to (-pi, pi]; an `SE2` keeps the angle it was
-built with (only its `rotation()` and `Log()` wrap), so wrap an `SE2`'s
-`angle()` before comparing it with a heading.
+built with ([geometry conventions](../geometry/README.md#conventions)), so
+wrap an `SE2`'s `angle()` before comparing it with a heading.
 
 ## `Trajectory`
 
