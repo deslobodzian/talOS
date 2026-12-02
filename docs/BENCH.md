@@ -612,7 +612,9 @@ sleep precision. Releasing a lane is not a mechanical brake.
   (slot 1: on the bench, the `Shooter` CANivore all five devices are on;
   slot 0 is the RoboRIO's own bus, and `hardware_node`'s stderr names each
   slot), its `read_state` (`OK`; a `FAILED` or `STALE` slot's figure is an
-  old one) and its four error counters, with the config's `status_hz` at
+  old one) and its five error counters (`bus_off_count`,
+  `transmit_buffer_full_count`, `read_failure_count`, `receive_error_count`,
+  `transmit_error_count`), with the config's `status_hz` at
   200, then at 50 (reconfigure between). For a robot estimate (16 Talon FX and 4
   CANcoders) scale the refresh and devices phases per device (the measured phase over the bench's five devices) by
   20, control per motor (over its three motors) by 16, keep health, other,
