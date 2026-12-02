@@ -311,14 +311,13 @@ export function createFrameDetectors(): FrameDetector[] {
   // (warn: an obsolete request from before a reconfiguration or epoch change
   // is dropped by design), ownership rejections (error: a subsystem
   // addressed a device it does not own), clock resets (info). `gateway_rejected_command_count`
-  // is deferred and classified. The gateway does not count an all-neutral
-  // command that lost a race with an epoch change, nor a neutral of the
-  // current epoch while it is unconfigured, uncommissioned or disabled
-  // (Gateway::Accept); it counts every other refused command and,
-  // while it could drive but is faulted, configuring or unhealthy, every
-  // refused neutral (TODO RT-12). The run is only a warning
-  // when the Driver Station stays enabled for half a second of continuous
-  // increments.
+  // is deferred and classified. The gateway counts every refused command
+  // except an all-neutral one (REQ-SAFE-17, Gateway::Accept) that is current
+  // and refused because it is disabled, uncommissioned, unconfigured,
+  // configuring, faulted or in total feedback loss, or whose only mismatch is
+  // an older nonzero epoch while no command is in force (in flight across an
+  // enable or a disable). The run is only a warning when the Driver Station
+  // stays enabled for half a second of continuous increments.
   incrementDetector({
     id: 'counter-gateway',
     match: name => /^hw\/status\/gateway_[^/]*_count$/.test(name),
