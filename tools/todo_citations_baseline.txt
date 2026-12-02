@@ -1,0 +1,7 @@
+# Citations of TODO.md entries that TODO.md no longer holds, which
+# tools/check_todo_citations.py still passes: `<ID> <path>`, every citation
+# of that ID in that file. Remove a line when its citation is fixed (stated
+# in place, or pointed at an open entry); a line no citation matches fails
+# the check, so the list only shrinks.
+RT-7 talOS/rtms/rtms.h
+CAN-1 controller_processor/rio/src/test/cpp/PhoenixBackend_test.cpp
