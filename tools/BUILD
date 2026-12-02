@@ -542,6 +542,30 @@ py_test(
     ],
 )
 
+# python3 tools/make_sources_read_only.py (CI's read-only source step,
+# tools/prepush.sh's read-only step) clears the write bits of every tracked
+# file. The test runs it in a throwaway repository.
+py_test(
+    name = "make_sources_read_only_test",
+    size = "small",
+    srcs = ["make_sources_read_only_test.py"],
+    data = ["make_sources_read_only.py"],
+    legacy_create_init = False,
+    deps = ["@rules_python//python/runfiles"],
+)
+
+# tools/sanitizer_lane.sh asan|tsan [BAZEL_FLAG...] (CI's sanitizer jobs,
+# tools/prepush.sh --full) runs the instrumented suite. The test runs it with
+# a stub bazel.
+py_test(
+    name = "sanitizer_lane_test",
+    size = "small",
+    srcs = ["sanitizer_lane_test.py"],
+    data = ["sanitizer_lane.sh"],
+    legacy_create_init = False,
+    deps = ["@rules_python//python/runfiles"],
+)
+
 # tools/source_lints.sh [--base REV] (CI's lint job, tools/prepush.sh's
 # source-lints step) runs the lints that need no Bazel. The test runs it, with
 # the real lints, against a throwaway repository that breaks one at a time,
