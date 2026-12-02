@@ -566,9 +566,14 @@ its own expiry). The bridge applies the same superseded-neutral omission to
 request of the same configuration, boot, and device ownership with an
 admissible observation age, arriving before that subsystem has had a request
 accepted in the new epoch, is still dropped without merging or refreshing
-silence, while any driving demand, ownership violation, or stale-epoch request
-after a new-epoch acceptance still increments `identity_rejected_count`. Each command supplies every configured motor in manifest
-order.
+silence, while an earlier-epoch request that drives an output or addresses a
+device its subsystem does not own, and any earlier-epoch request after a
+new-epoch acceptance, still increments `identity_rejected_count`. A request of
+the current configuration, boot and epoch with an admissible observation age
+that addresses a device its
+subsystem does not own is dropped the same way and increments
+`ownership_rejected_count` instead. Each command supplies every configured
+motor in manifest order.
 The bridge neutralizes omitted subsystem actuators. `/hw/status` exposes the
 latest accepted health sample, motor fault mask, gateway counters and gateway
 build (`gateway_program`, `gateway_build_id`, `gateway_build_dirty`), the
