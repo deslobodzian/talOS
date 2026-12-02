@@ -844,13 +844,26 @@ test('derived pose-error readings are absent, not zero, when truth or a valid es
        }
      });
 
-test('snapshots share their dictionary\'s frozen units and labels', () => {
+// A long timeline holds one units/labels copy per dictionary, not one per
+// sample (core.ts Dictionary), so every snapshot of a dictionary carries the
+// same objects; since they are shared, a write through one snapshot must
+// fail rather than change what every other snapshot shows.
+test('snapshots share their dictionary\'s units and labels, and none can change them', () => {
   const decoder = new TelemetryDecoder();
   decoder.decode(demoPacket(0n));
   const [a, b] = [1n, 2n].map(n => decoder.decode(demoPacket(n))!);
   assert.equal(a.units, b.units);
   assert.equal(a.labels, b.labels);
-  assert.ok(Object.isFrozen(a.units) && Object.isFrozen(a.labels));
+  const [unit] = Object.keys(b.units);
+  const [enumName] = Object.keys(b.labels);
+  const unitBefore = b.units[unit], labelsBefore = [...b.labels[enumName]];
+  assert.throws(() => { (a.units as Record<string, string>)[unit] = 'furlong'; },
+                TypeError);
+  assert.throws(() => { (a.labels as Record<string, string[]>)[enumName] = []; },
+                TypeError);
+  assert.throws(() => { a.labels[enumName][0] = 'renamed'; }, TypeError);
+  assert.equal(b.units[unit], unitBefore);
+  assert.deepEqual(b.labels[enumName], labelsBefore);
   // Derived units ride their own shared copy, never the dictionary's units.
   const plain = decoder.decode(valueFrame(3n, 1, [1, 0, 12, 2, 0, 0, 0, 1]))!;
   assert.equal(a.units['derived/pose_error_m'], 'm');
