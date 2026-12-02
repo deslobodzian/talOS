@@ -26,6 +26,7 @@
 
 #include "talOS/memory/residency.h"
 #include "talOS/process/durable_sync.h"
+#include "talOS/process/stop_drain_hook.h"
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -132,80 +133,68 @@ TEST(ProcessTest, RepeatedStopsNeverBlockAndStaleWakesAreReadOut) {
   EXPECT_FALSE(ConsumeStopWake());
 }
 
-// A stop requested while ConsumeStopWake() is draining stale bytes from
-// StopFd() may have its wake byte drained too. ConsumeStopWake() must still
-// put a byte back so every other watcher on StopFd() sees the stop
+// Stops requested from the drain seam, and the drain's reads seen there.
+int drain_reads = 0;
+int drain_reads_after_stop = 0;
+void RequestStopAtFirstDrainRead() noexcept {
+  if (++drain_reads == 1) {
+    RequestStop();
+  } else {
+    ++drain_reads_after_stop;
+  }
+}
+
+// Bytes waiting in `fd`, -1 if FIONREAD fails.
+int Pending(int fd) {
+  int pending = 0;
+  return ::ioctl(fd, FIONREAD, &pending) == 0 ? pending : -1;
+}
+
+// A stop requested while ConsumeStopWake() is reading stale bytes out of
+// StopFd() has its wake byte read out with them. ConsumeStopWake() must
+// still report it and leave exactly one wake byte for every other watcher
 // (process.h: "A stop leaves the pipe readable, so every watcher sees it").
+// The drain seam requests the stop right after the drain's first read, with
+// stale bytes still behind it, so the stop's byte is read by the next reads.
 // REQ-OPS-06
 TEST(ProcessTest, ConsumeStopWakePreservesReadabilityWhenStopLandsMidDrain) {
   const int fd = StopFd();
   ASSERT_GE(fd, 0);
   stop_requested.store(false);
-  ASSERT_FALSE(ConsumeStopWake());
-  ASSERT_FALSE(Readable(fd));
-
-  // Push stale bytes into the stop pipe without filling it (8 KiB stays below
-  // macOS's initial 16 KiB and Linux's 64 KiB pipe buffers so RequestStop()'s
-  // write never hits EAGAIN while giving ConsumeStopWake() 128 read(64) calls).
-  constexpr int kStaleBytes = 8 * 1024;
-  constexpr int kMaxTrials = 32;
-  bool observed_mid_drain = false;
-  for (int trial = 0; trial < kMaxTrials && !observed_mid_drain; ++trial) {
+  while (ConsumeStopWake()) {
     stop_requested.store(false);
-    while (ConsumeStopWake()) {
-    }
-    for (int i = 0; i < kStaleBytes; ++i) {
-      RequestStop();
-      stop_requested.store(false);
-    }
-    int initial_pending = 0;
-    ASSERT_EQ(::ioctl(fd, FIONREAD, &initial_pending), 0);
-    ASSERT_EQ(initial_pending, kStaleBytes);
-
-    std::atomic<bool> observer_ready{false};
-    std::atomic<bool> drain_done{false};
-    bool saw_partial_drain = false;
-    std::thread stopper{[&] {
-      observer_ready.store(true, std::memory_order_release);
-      for (;;) {
-        int pending = initial_pending;
-        if (::ioctl(fd, FIONREAD, &pending) == 0 && pending < initial_pending) {
-          saw_partial_drain = pending > 0;
-          RequestStop();
-          return;
-        }
-        if (drain_done.load(std::memory_order_acquire)) {
-          RequestStop();
-          return;
-        }
-      }
-    }};
-
-    while (!observer_ready.load(std::memory_order_acquire)) {
-    }
-    const bool consumed = ConsumeStopWake();
-    drain_done.store(true, std::memory_order_release);
-    stopper.join();
-
-    ASSERT_TRUE(stop_requested.load());
-    // Whether the stop landed mid-drain (consumed == true) or right after the
-    // drain ended (consumed == false), StopFd() must be readable for every
-    // other watcher.
-    EXPECT_TRUE(Readable(fd))
-        << "stop wake lost (consumed=" << consumed
-        << ", saw_partial_drain=" << saw_partial_drain << ")";
-    EXPECT_TRUE(ConsumeStopWake());
-    EXPECT_TRUE(Readable(fd));
-
-    if (consumed && saw_partial_drain) {
-      observed_mid_drain = true;
-    }
   }
-  EXPECT_TRUE(observed_mid_drain);
+  ASSERT_EQ(Pending(fd), 0);
+
+  // More stale bytes than one 64-byte read takes, each left by a stop the
+  // flag was then cleared of.
+  constexpr int kStaleBytes = 200;
+  for (int i = 0; i < kStaleBytes; ++i) {
+    RequestStop();
+    stop_requested.store(false);
+  }
+  ASSERT_EQ(Pending(fd), kStaleBytes);
+
+  drain_reads = 0;
+  drain_reads_after_stop = 0;
+  detail::after_stop_drain_read = RequestStopAtFirstDrainRead;
+  const bool consumed = ConsumeStopWake();
+  detail::after_stop_drain_read = nullptr;
+
+  ASSERT_GE(drain_reads_after_stop, 1)
+      << "the drain ended at the read that saw the stop; the stop's byte was "
+         "never read out";
+  EXPECT_TRUE(stop_requested.load());
+  EXPECT_TRUE(consumed) << "a stop requested during the drain was not reported";
+  EXPECT_EQ(Pending(fd), 1)
+      << "after a drain that read out the stop's byte, the stop pipe must hold "
+         "exactly one wake byte for the other watchers";
+  EXPECT_TRUE(ConsumeStopWake());
+  EXPECT_EQ(Pending(fd), 1);
 
   stop_requested.store(false);
   EXPECT_FALSE(ConsumeStopWake());
-  EXPECT_FALSE(Readable(fd));
+  EXPECT_EQ(Pending(fd), 0);
 }
 
 // First creation of the stop pipe (StopFd()) racing with a concurrent

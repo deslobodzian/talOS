@@ -17,6 +17,7 @@
 #include <limits>
 
 #include "talOS/memory/residency.h"
+#include "talOS/process/stop_drain_hook.h"
 
 #if defined(__APPLE__)
 #include <dlfcn.h>
@@ -34,6 +35,8 @@
 namespace talos::process {
 
 std::atomic<bool> stop_requested{false};
+
+void (*detail::after_stop_drain_read)() noexcept = nullptr;
 
 namespace {
 
@@ -454,7 +457,13 @@ bool ConsumeStopWake() noexcept {
     char stale[64];
     for (;;) {
       const ssize_t got = ::read(fd, stale, sizeof stale);
-      if (got > 0 || (got < 0 && errno == EINTR)) continue;
+      if (got > 0) {
+        if (detail::after_stop_drain_read != nullptr) {
+          detail::after_stop_drain_read();
+        }
+        continue;
+      }
+      if (got < 0 && errno == EINTR) continue;
       break;
     }
   }
