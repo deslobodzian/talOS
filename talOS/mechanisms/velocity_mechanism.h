@@ -28,8 +28,10 @@
 // a request whose tick ended without update() is dropped. Call set_goal() only
 // with a live talos::Target. spin_down_rps2 limits how fast a *live* goal
 // winds down; losing the goal is neutral at once, and the first goal after a
-// tick that drove nothing winds down from the measured velocity if its sample
-// is at most ReadinessAgeBound old, else is commanded at once.
+// tick that drove nothing winds down from the measured velocity if that
+// sample is finite and at most ReadinessAgeBound old at the tick (its
+// Motor::velocity_age plus HardwareLink::age); otherwise that tick drives
+// nothing (neutral) and the next tries again.
 
 #include <cstdint>
 #include <optional>
@@ -44,7 +46,7 @@
 namespace talos::mechanisms {
 
 enum class VelocityPhase : std::uint8_t {
-  kStopped,     // no goal this tick (neutral)
+  kStopped,     // drove nothing this tick (neutral)
   kSpinningUp,  // driving, not at speed
   kAtSpeed,     // see at_speed()
 };
@@ -94,10 +96,12 @@ class VelocityMechanism {
  private:
   void readiness(double requested_rps);
   bool velocity_recent() const;
+  bool ramp_start_recent() const;
 
   Node* node_;
   std::string label_;  // "VelocityMechanism '<name>'", for errors
   Motor motor_;
+  const HardwareLink* link_;
   Duration velocity_age_bound_;  // ReadinessAgeBound of [robot] status_hz
 
   double max_rps_{0};

@@ -56,8 +56,8 @@ VelocityMechanism::VelocityMechanism(Node& node, std::string_view name)
     : node_{&node},
       label_{"VelocityMechanism '" + std::string{name} + "'"},
       motor_{node, name},
-      velocity_age_bound_{
-          ReadinessAgeBound(node.extension<HardwareLink>().config().hardware)},
+      link_{&node.extension<HardwareLink>()},
+      velocity_age_bound_{ReadinessAgeBound(link_->config().hardware)},
       max_rps_{MotorConfigOf(node, name).max_velocity_rps} {
   const Params params{node, name};
   entry_rps_ = params.positive("at_speed_entry_rps", 2.0);
@@ -98,33 +98,40 @@ void VelocityMechanism::update() {
   driving_ = false;
   goal_rps_ = 0;
   commanded_rps_ = 0;
-  if (!spin) {
-    last_drive_.reset();
-  } else {
-    goal_rps_ = std::clamp(request_rps_, -max_rps_, max_rps_);
-    // Spin-down: a live goal smaller than (or opposite to) the last command
-    // is approached at no more than spin_down_rps2. A tick that drove
-    // nothing left the wheel spinning, so the first goal after it starts
-    // from the measured velocity, but only from a recent sample
-    // (ReadinessAgeBound): a CAN gap freezes the frame, valid until
-    // command_timeout_us, while a braking wheel slows on, and a ramp from
-    // the frozen speed would spin the wheel back up toward it. On an older
-    // or non-finite sample the goal is commanded at once, as with no
-    // previous drive.
-    double commanded = goal_rps_;
+  // Spin-down: a live goal smaller than (or opposite to) the last command is
+  // approached at no more than spin_down_rps2. A tick that drove nothing
+  // left the wheel spinning, so the first goal after it starts from the
+  // measured velocity, and only from a sample recent at this tick
+  // (ramp_start_recent): a CAN gap freezes the frame, and a link gap the
+  // State, both valid until command_timeout_us, while a braking wheel slows
+  // on, and a ramp from the old speed would spin the wheel back up toward
+  // it. Without one the wheel's speed is unknown, so the tick sends neutral
+  // (commanding the goal at once could reverse a spinning wheel) and drives
+  // nothing, and the next tick tries again. Without spin_down_rps2 the goal
+  // is commanded at once.
+  std::optional<double> commanded;
+  if (spin) {
+    const double goal_rps = std::clamp(request_rps_, -max_rps_, max_rps_);
     if (last_drive_) {
       commanded = detail::StepSpinDown(
-          goal_rps_, last_commanded_rps_, max_rps_, spin_down_rps2_,
+          goal_rps, last_commanded_rps_, max_rps_, spin_down_rps2_,
           std::chrono::duration<double>(now - *last_drive_).count());
+    } else if (!(spin_down_rps2_ > 0)) {
+      commanded = goal_rps;
     } else if (const double measured_rps = motor_.velocity();
-               velocity_recent() && std::isfinite(measured_rps)) {
-      commanded = detail::StepSpinDown(goal_rps_, measured_rps, max_rps_,
+               ramp_start_recent() && std::isfinite(measured_rps)) {
+      commanded = detail::StepSpinDown(goal_rps, measured_rps, max_rps_,
                                        spin_down_rps2_, /*dt_s=*/0.0);
     }
-    commanded_rps_ = commanded;
-    last_commanded_rps_ = commanded;
+    if (commanded) goal_rps_ = goal_rps;
+  }
+  if (!commanded) {
+    last_drive_.reset();
+  } else {
+    commanded_rps_ = *commanded;
+    last_commanded_rps_ = *commanded;
     last_drive_ = now;
-    motor_.set_velocity(commanded, request_ff_v_, slot_);
+    motor_.set_velocity(*commanded, request_ff_v_, slot_);
     driving_ = true;
   }
   velocity_rps_ = motor_.velocity();
@@ -138,6 +145,15 @@ void VelocityMechanism::update() {
 bool VelocityMechanism::velocity_recent() const {
   const std::optional<Duration> age = motor_.velocity_age();
   return age && *age <= velocity_age_bound_;
+}
+
+// The velocity's age at this tick, its age at its State plus that State's
+// (HardwareLink::age, by the node's clock), against ReadinessAgeBound; an
+// unknown age is never recent.
+bool VelocityMechanism::ramp_start_recent() const {
+  const std::optional<Duration> age = motor_.velocity_age();
+  return age && *age <= velocity_age_bound_ &&
+         link_->age() <= velocity_age_bound_ - *age;
 }
 
 // The shooter's readiness rule: consecutive ticks inside the entry band of

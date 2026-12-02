@@ -70,8 +70,12 @@ can_id = 2
 
 // A robot node around one VelocityMechanism, driven by its teleop lane.
 struct Shooter {
-  explicit Shooter(Node& node) : flywheel{node, "flywheel"}, target{node} {}
+  explicit Shooter(Node& node)
+      : flywheel{node, "flywheel"},
+        target{node},
+        link{&node.extension<HardwareLink>()} {}
   void update() {
+    link_age = link->age();  // the State this tick reads, for the tests
     if (const control::VelocityTarget* t = target.get()) {
       flywheel.set_goal(t->velocity_rps(), t->feedforward_v());
     } else {
@@ -81,6 +85,8 @@ struct Shooter {
   }
   VelocityMechanism flywheel;
   Target<control::VelocityTarget> target;
+  const HardwareLink* link;
+  Duration link_age{};
 };
 
 class VelocityMechanismTest : public ::testing::Test {
@@ -376,12 +382,7 @@ TEST_F(VelocityMechanismTest, SpinDownLimitsALiveDropButNotNeutral) {
 // it is ramped from the measured velocity, not commanded at once: a wheel at
 // +80 rps released for one tick and then sent -80 (shoot, then unjam). At
 // 100 rps/s the reversal takes 1.6 s; 0.1 s into it the command has fallen
-// 10 rps. The measured velocity is the start only while its sample is
-// recent (ReadinessAgeBound, 20 ms at 200 Hz): a CAN gap freezes the frame,
-// valid until command_timeout_us, while a braking wheel slows on, so a goal
-// of 0 on a frozen +80 must not spin the wheel back up to 80. A sample
-// exactly that old is the start; one 1 us older is not, and the goal is
-// commanded at once, as with no previous drive. REQ-SAFE-37
+// 10 rps. REQ-SAFE-37
 TEST_F(VelocityMechanismTest, SpinDownAfterATickWithoutAGoalStartsAtTheWheel) {
   hw.ideal_motors();
   Drive(80.0, 40ms);
@@ -398,24 +399,130 @@ TEST_F(VelocityMechanismTest, SpinDownAfterATickWithoutAGoalStartsAtTheWheel) {
       << "the reversal starts at the wheel's speed";
   Drive(-80.0, 100ms);
   EXPECT_NEAR(flywheel().commanded_rps(), wheel_rps - 10.0, 0.6);
+}
 
-  // After a stale spell the wheel's last sample, +80, is valid (below
-  // command_timeout_us) at each age here; goal 0 arrives.
+// The same reversal when a CAN gap has left the wheel's sample old: valid
+// (below command_timeout_us) but 25 ms old at its State, past
+// ReadinessAgeBound (20 ms at 200 Hz). The wheel's speed is unknown, so the
+// first goal is neither commanded at once (-80, a full reversal of a
+// spinning flywheel) nor ramped from the old +80: the tick sends neutral and
+// drives nothing, and the next tries again. Once the frames return, reading
+// a braked wheel at 78 rps, the first State carrying one is read on the
+// tick after the next (one more neutral tick: the State goes out after the
+// tick that precedes it), and the reversal starts there at the measured 78
+// and falls 0.5 rps per 5 ms tick. REQ-SAFE-37
+TEST_F(VelocityMechanismTest, SpinDownWaitsForARecentSampleBeforeReversing) {
+  hw.ideal_motors();
+  Drive(80.0, 40ms);
+  ASSERT_DOUBLE_EQ(Applied().demand, 80.0);
+  hw.ideal_motors(false);
+  hw.set_motor("shooter", "flywheel", 0.0, 80.0, 0, /*velocity_age_us=*/25'000);
+  ReleaseTarget<control::VelocityTarget>(sim, "shooter", "teleop");
+  sim.step(5ms);
+  ASSERT_EQ(Applied().mode, Mode::kNeutral);
+
+  Drive(-80.0, 5ms);
+  ASSERT_TRUE(flywheel().connected()) << "the old sample is still valid";
+  EXPECT_EQ(Applied().mode, Mode::kNeutral) << "demand " << Applied().demand;
+  EXPECT_FALSE(flywheel().driving());
+  EXPECT_EQ(flywheel().phase(), VelocityPhase::kStopped);
+  EXPECT_DOUBLE_EQ(flywheel().commanded_rps(), 0.0);
+  EXPECT_DOUBLE_EQ(flywheel().goal_rps(), 0.0);
+  EXPECT_FALSE(flywheel().at_speed());
+
+  hw.set_motor("shooter", "flywheel", 0.0, 78.0);  // frames again
+  int neutral_ticks = 0;
+  for (; neutral_ticks < 10; ++neutral_ticks) {
+    Drive(-80.0, 5ms);
+    if (Applied().mode != Mode::kNeutral) break;
+    EXPECT_FALSE(flywheel().driving());
+  }
+  EXPECT_EQ(neutral_ticks, 1);
+  bool first = true;
+  for (const double expected_rps : {78.0, 77.5, 77.0}) {
+    if (!std::exchange(first, false)) Drive(-80.0, 5ms);
+    EXPECT_EQ(Applied().mode, Mode::kVelocity);
+    EXPECT_NEAR(Applied().demand, expected_rps, 1e-9);
+    EXPECT_NEAR(flywheel().commanded_rps(), expected_rps, 1e-9);
+    EXPECT_DOUBLE_EQ(flywheel().goal_rps(), -80.0);
+  }
+}
+
+// A sample is judged by its age at the tick: its age at its State plus that
+// State's age, so a gap in States (a quiet link, connected() still true
+// below command_timeout_us) ages it as a CAN gap does. The wheel's last
+// sample reads +80 and goal 0 arrives after a stale spell, on a tick whose
+// State is 15 ms old (two States lost): a sample 5'000 us old at that State,
+// 20'000 us at the tick and so exactly ReadinessAgeBound, starts the ramp at
+// 80; one 1 us older sends neutral. Neither do 90 ms without a State (17
+// lost) on a sample 0 us old at it: a ramp from the old +80 would spin a
+// braking wheel back up. States are 5 ms apart here, so the link's part is
+// pinned at 15 ms and the bound's two sides are set in the sample's age.
+// REQ-SAFE-37
+TEST_F(VelocityMechanismTest, SpinDownStartsOnlyFromASampleRecentAtTheTick) {
   hw.ideal_motors(false);
   struct Row {
+    int lost_states;
     std::uint32_t velocity_age_us;
-    double commanded_rps;
+    bool drives;
   };
-  for (const Row& row : {Row{20'000, 80.0}, Row{20'001, 0.0}}) {
-    SCOPED_TRACE(row.velocity_age_us);
-    sim.step(110ms);  // the lane goes stale: neutral
+  for (const Row& row :
+       {Row{2, 5'000, true}, Row{2, 5'001, false}, Row{17, 0, false}}) {
+    SCOPED_TRACE(::testing::Message() << "lost " << row.lost_states << " age "
+                                      << row.velocity_age_us);
+    sim.step(110ms);  // the lane goes stale: neutral, no previous command
     hw.set_motor("shooter", "flywheel", 0.0, 80.0, 0, row.velocity_age_us);
-    sim.step(5ms);
-    ASSERT_TRUE(flywheel().connected());
+    sim.step(5ms);  // the last State before the gap carries it
+    hw.lose_states(row.lost_states);
+    sim.step(5ms * row.lost_states);
     Drive(0.0, 5ms);
-    EXPECT_EQ(Applied().mode, Mode::kVelocity);
-    EXPECT_DOUBLE_EQ(Applied().demand, row.commanded_rps);
+    ASSERT_EQ(shooter.link_age,
+              5ms * (row.lost_states + 1));  // the State this tick read
+    ASSERT_TRUE(flywheel().connected());
+    if (row.drives) {
+      EXPECT_EQ(Applied().mode, Mode::kVelocity);
+      EXPECT_DOUBLE_EQ(Applied().demand, 80.0);
+      EXPECT_DOUBLE_EQ(flywheel().commanded_rps(), 80.0);
+    } else {
+      EXPECT_EQ(Applied().mode, Mode::kNeutral)
+          << "demand " << Applied().demand;
+      EXPECT_FALSE(flywheel().driving());
+      EXPECT_DOUBLE_EQ(flywheel().commanded_rps(), 0.0);
+    }
   }
+}
+
+// Without spin_down_rps2 there is no ramp and no start to measure: the first
+// goal after a tick that drove nothing is commanded at once, whatever the
+// sample's age, so a CAN or link gap below command_timeout_us costs no tick.
+// REQ-SAFE-37
+TEST(VelocityMechanismNoSpinDown, FirstGoalIgnoresTheSampleAge) {
+  auto sim = Sim::FromToml(R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.shooter.motors.flywheel]
+can_id = 1
+max_velocity_rps = 80.0
+
+[subsystems.neighbor.motors.wheel]
+can_id = 2
+)");
+  auto& shooter = sim.add<Shooter>("shooter");
+  SimHardware hw{sim};
+  hw.enable();
+  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+  hw.set_motor("shooter", "flywheel", 0.0, 80.0, 0, /*velocity_age_us=*/50'000);
+  sim.step(10ms);
+  hw.lose_states(2);
+  sim.step(10ms);
+  PublishTarget(sim, "shooter", "teleop", control::VelocityTarget{-80.0, 0});
+  sim.step(5ms);
+  ASSERT_EQ(shooter.link_age, 15ms);
+  ASSERT_TRUE(shooter.flywheel.connected());
+  EXPECT_EQ(hw.applied_motor("shooter", "flywheel").mode, Mode::kVelocity);
+  EXPECT_DOUBLE_EQ(hw.applied_motor("shooter", "flywheel").demand, -80.0);
 }
 
 // Spin-down is the same on either side of zero: from a recent measured

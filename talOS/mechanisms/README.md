@@ -347,7 +347,7 @@ is `control::VelocityState` (`requested_rps` is the clamped goal).
 | `at_speed_entry_rps` | rot/s | 2.0 | entry band around the clamped goal |
 | `at_speed_entry_tick_count` | ticks | 3 | consecutive ticks in the entry band to become at speed |
 | `at_speed_exit_frac` | fraction | 0.1, in (0, 1] | stays at speed while the error is within `max(at_speed_entry_rps, at_speed_exit_frac * |goal|)` |
-| `spin_down_rps2` | rot/s² | 0 (off) | a live goal smaller than (or opposite to) the last command is approached at most this fast; losing the goal is neutral at once, and the first goal after a tick that drove nothing (a lost goal, a disable, a node start) is approached from the measured velocity, so a wheel that kept spinning is not reversed at once; only from a sample at most `ReadinessAgeBound` old (`Motor::velocity_age()`), since a frame frozen by a CAN gap stays valid while a braking wheel slows, and on an older one the goal is commanded at once |
+| `spin_down_rps2` | rot/s² | 0 (off) | a live goal smaller than (or opposite to) the last command is approached at most this fast; losing the goal is neutral at once, and the first goal after a tick that drove nothing (a lost goal, a disable, a node start) is approached from the measured velocity, so a wheel that kept spinning is not reversed at once. Only from a finite sample at most `ReadinessAgeBound` old at that tick (`Motor::velocity_age()` plus `HardwareLink::age()`), since a frame frozen by a CAN gap, or a State by a link gap, stays valid while a braking wheel slows; without one the tick drives nothing (neutral, `kStopped`) and the next tries again, so the first goal waits for a recent sample: no tick with States `[robot] period_us` = 5 ms apart and frames at 200 Hz, but a `[robot] period_us` near `ReadinessAgeBound` can hold it neutral for as long as each State arrives too old |
 | `slot` | | 0 | gain slot |
 
 A goal of at most 1e-3 rot/s is never at speed, and a change of the clamped
@@ -431,7 +431,7 @@ limit-switch homing (no overshoot past a switch with no hard stop on the
 physics simulator, a timeout when it never comes to rest, a disable ending
 the run), gravity for elevator and arm, turret wrap, at-goal and at-speed edges
 (including at speed lost on a velocity sample past `ReadinessAgeBound` or
-of unknown age, and reached before the clock mapping converges, REQ-DEV-22), spin-down, faults, the roller's phases, an invalid piece-sensor sample
+of unknown age, and reached before the clock mapping converges, REQ-DEV-22), spin-down (including a first goal held neutral until its sample is recent at the tick), faults, the roller's phases, an invalid piece-sensor sample
 (a held piece kept, intaking neutral, a debounce started over), a disable
 cancelling a timed run, and a held eject running once while release-then-press runs again. Downward limit-switch homing and the
 travel clamp are also tested through `examples/superstructure`'s elevator.
