@@ -433,7 +433,10 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
     topic's only watcher);
   - a topic watched twice whose sequence watcher stopped at its cap in a
     drain in which its latest-value watcher took a later message replays
-    with the drains after it holding other counts;
+    that drain split at the cap: its latest-value watcher takes the last
+    message the sequence watcher took there, not the later one it took
+    live, which reaches it in another drain at that instant, and the
+    drains after it hold other counts;
   - the order holds only for each recorded firing the replayed loop makes at
     its recorded deadline: one that fired live late by a period or more
     (`cycles` above 1) replays at every deadline it coalesced, a timer a
