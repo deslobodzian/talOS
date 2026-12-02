@@ -1203,9 +1203,9 @@ class SessionReportTest(unittest.TestCase):
         self.assertNotIn("Bridge UDP/State loss counters:",
                          session_report.markdown(legacy_report))
 
-    # REQ-OPS-10: session_report prints `talOS revision:` right after
-    # `Source revision:` when manifest.json carries `talos_git_revision`, and
-    # omits both JSON key and markdown line when absent.
+    # session_report prints `talOS revision:` right after `Source revision:`
+    # when manifest.json carries `talos_git_revision`, and omits both JSON key
+    # and markdown line when absent.
     def test_reports_talos_revision_after_source_revision_when_present(self):
         plain = session_report.analyze(
             {"session_id": 1, "git_revision": "aaaa1111", "nodes": []}, [])
