@@ -30,7 +30,6 @@ class WebrootStampTest(unittest.TestCase):
         full.parent.mkdir(parents=True, exist_ok=True)
         full.write_text(text, encoding="utf-8")
 
-    # REQ-DEV-30
     def test_deterministic_and_excludes_generated_dir(self):
         first = webroot_stamp.compute_stamp(self.root)
         second = webroot_stamp.compute_stamp(self.root)
@@ -42,7 +41,6 @@ class WebrootStampTest(unittest.TestCase):
         self.put("studio/src/generated/talos/telemetry.ts", "// stale copy\n")
         self.assertEqual(webroot_stamp.compute_stamp(self.root), first)
 
-    # REQ-DEV-30
     def test_changes_when_any_input_changes_or_is_added(self):
         base = webroot_stamp.compute_stamp(self.root)
         for rel in (
@@ -62,7 +60,6 @@ class WebrootStampTest(unittest.TestCase):
         self.put("studio/src/panels/new_panel.tsx", "export {};\n")
         self.assertNotEqual(webroot_stamp.compute_stamp(self.root), base)
 
-    # REQ-DEV-30
     def test_list_returns_sorted_inputs_without_generated(self):
         out = io.StringIO()
         with mock.patch("sys.stdout", out):
@@ -78,7 +75,6 @@ class WebrootStampTest(unittest.TestCase):
         self.assertFalse(
             any(p.startswith("studio/src/generated/") for p in lines), lines)
 
-    # REQ-DEV-30
     def test_parse_stamp_accepts_hash_with_optional_git_rev_and_rejects_bad(self):
         digest = webroot_stamp.compute_stamp(self.root)
         self.assertEqual(
@@ -92,7 +88,6 @@ class WebrootStampTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertIsNone(webroot_stamp.parse_stamp(bad))
 
-    # REQ-DEV-30
     def test_missing_required_input_fails_closed(self):
         (self.root / "talOS/telemetry/telemetry.fbs").unlink()
         err = io.StringIO()

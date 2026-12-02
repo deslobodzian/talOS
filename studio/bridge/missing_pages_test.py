@@ -18,7 +18,7 @@ HANG_S = 20
 
 
 class MissingPages(unittest.TestCase):
-    # REQ-DEV-30 REQ-OPS-34
+    # REQ-OPS-34
     def test_a_webroot_never_built_is_answered_with_the_build_command(self):
         """A robot repository's talOS submodule that never built Studio's pages
         hands the bridge a webroot that does not exist. The bridge used to
@@ -76,7 +76,7 @@ class MissingPages(unittest.TestCase):
                     bridge.kill()
                 bridge.communicate()
 
-    # REQ-DEV-30 REQ-OPS-34
+    # REQ-OPS-34
     def test_a_page_linking_out_of_the_webroot_is_named_and_never_read(self):
         """The bridge serves only files inside its webroot's real tree, so a
         request cannot read a file a link in the webroot points out to. A
