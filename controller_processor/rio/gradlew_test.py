@@ -147,7 +147,7 @@ class GradlewRunnerTest(unittest.TestCase):
         with open(out_json, encoding="utf-8") as f:
             return json.load(f), cache_dir
 
-    # REQ-DEV-30, REQ-CONTRACT-30
+    # REQ-CONTRACT-30
     def test_stages_project_and_talos_sources_and_forwards_args(self):
         with tempfile.TemporaryDirectory() as tmp:
             result, cache = self._run_gradlew(
@@ -359,7 +359,7 @@ class GradlewRunnerTest(unittest.TestCase):
             ) as f:
                 self.assertNotIn("teamNumber", json.load(f))
 
-    # REQ-DEV-25, REQ-DEV-30
+    # REQ-DEV-25
     def test_flock_held_while_gradle_runs_and_released_on_exit(self):
         probe_lock_script = (
             "lock_path = os.environ['EXPECTED_LOCK_PATH']\n"
@@ -390,7 +390,7 @@ class GradlewRunnerTest(unittest.TestCase):
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
-    # REQ-DEV-25, REQ-DEV-30
+    # REQ-DEV-25
     def test_sigterm_forwarded_to_gradle_and_releases_lock(self):
         # Block SIGTERM before signalling readiness and consume it with
         # sigwait() rather than signal.pause(): pause() sleeps forever if
