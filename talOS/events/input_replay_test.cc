@@ -4141,12 +4141,13 @@ auto LiveOf(const std::string& dir) {
 }
 
 template <template <typename> class P>
-auto ReplayedOf(const std::string& dir, std::size_t cap = 64) {
+auto ReplayedOf(const std::string& dir, std::size_t cap = 64,
+                Delivery delivery = Delivery::ON_PUBLISH) {
   const RecordedSession session{dir, "probe"};
   SimulationEnvironment environment;
   SimulatedEventLoop<> loop{environment, SimulatedEventLoop<>::Options{
                                              .max_messages_per_tick = cap,
-                                             .delivery = Delivery::ON_PUBLISH,
+                                             .delivery = delivery,
                                              .start = session.loop_start(),
                                              .run_start = session.run_start()}};
   P<SimulatedEventLoop<>> program{loop};
@@ -4369,16 +4370,21 @@ template <typename L>
 using QuietFirst = Shaped<L, 3>;
 
 // A generated program's live run as RealtimeEventLoop makes one under
-// ON_PUBLISH, from `seed`, draining at most `cap` messages of a watcher at
-// once: each topic's messages published at random times over 20 ms, half
-// of them in bursts 1 to 10 us apart, and readable up to 30 us later; a
-// timer pass runs the due timers in (deadline, id) order, each after drains
-// stamped with its deadline, repeated while one stops at the cap (up to
-// (1023 / cap) + 2); a wait wakes for the next prompt message or deadline,
-// up to 300 us late, and a readable prompt topic wins over an expired
-// deadline; a woken drain stamps a prompt message with its publication time
-// and the others with the wake, and one that stops at the cap is followed
-// at once by another, after any due timers; each dispatch takes 1 to 4 us,
+// ON_PUBLISH (or POLL), from `seed`, draining at most `cap` messages of a
+// watcher at once: each topic's messages published at random times over
+// 20 ms, half of them in bursts 1 to 10 us apart, and readable up to 30 us
+// later; a timer pass runs the due timers in (deadline, id) order, each
+// after drains stamped with its deadline, repeated while one stops at the
+// cap (up to (1023 / cap) + 2); a wait wakes for the next prompt message or
+// deadline, up to 300 us late, and a readable prompt topic wins over an
+// expired deadline; one wait in four is cut short by the backstop's woken
+// drain, which finds no prompt message; a woken drain stamps a prompt
+// message with its publication time and the others with the wake, and one
+// that stops at the cap is followed at once by another, after any due
+// timers. Under POLL nothing wakes the loop but its deadlines and its poll
+// tick's (every 333 us, off the timers' grid), whose drain stamps every
+// message with that deadline and is not repeated at the cap; an overdue
+// poll tick coalesces. Each dispatch takes 1 to 4 us,
 // and a drain reads what became readable while it ran, but both watchers of
 // a topic watched twice read what was readable at its first read (one that
 // became readable between them is not replayable: the replayed loop's
@@ -4393,7 +4399,10 @@ struct ShapedRun {
 };
 
 ShapedRun GenerateShapedRun(const Layout& layout, std::size_t cap,
-                            std::uint32_t seed) {
+                            std::uint32_t seed,
+                            Delivery delivery = Delivery::ON_PUBLISH) {
+  const bool polled = delivery == Delivery::POLL;
+  constexpr Duration kPollPeriod = 333us;
   std::mt19937 random{seed};
   const auto uniform = [&](std::int64_t low, std::int64_t high) {
     return std::uniform_int_distribution<std::int64_t>{low, high}(random);
@@ -4500,9 +4509,15 @@ ShapedRun GenerateShapedRun(const Layout& layout, std::size_t cap,
     return earliest;
   };
   std::optional<bool> backlog;  // a capped woken drain's: drain again
+  MonotonicTime poll = kOrigin + kPollPeriod;
   while (true) {
     while (true) {
       const std::size_t timer = deadlines[1] < deadlines[0] ? 1 : 0;
+      if (polled && poll < deadlines.at(timer) && poll <= now) {
+        drain(poll, false);
+        while (poll <= now) poll = poll + kPollPeriod;
+        continue;
+      }
       if (deadlines.at(timer) > now) break;
       if (now - deadlines.at(timer) >= kShapedPeriods.at(timer)) {
         throw std::logic_error("generated run overslept a period");
@@ -4518,11 +4533,21 @@ ShapedRun GenerateShapedRun(const Layout& layout, std::size_t cap,
       backlog = drain(now, *backlog) ? backlog : std::nullopt;
       continue;
     }
+    if (polled) {
+      now = std::max(now, std::min({deadlines[0], deadlines[1], poll}) +
+                              Duration{uniform(0, 300'000)});
+      continue;
+    }
     const std::optional<MonotonicTime> readable = prompt_readable();
     if (!readable || *readable > now) {
       const MonotonicTime deadline = std::min(deadlines[0], deadlines[1]);
       const MonotonicTime wake =
           readable ? std::min(deadline, *readable) : deadline;
+      if (wake - now > 2us && uniform(0, 3) == 0) {
+        now = now + Duration{uniform(1'000, (wake - now).count() - 1'000)};
+        if (drain(now, true)) backlog = true;
+        continue;
+      }
       now = std::max(now, wake + Duration{uniform(0, 300'000)});
     }
     if (const auto ready = prompt_readable(); ready && *ready <= now) {
@@ -4542,21 +4567,24 @@ void Mask(const std::vector<bool>& masked, std::vector<ShapedSeen>& live,
   }
 }
 
-// Replays 100 generated runs of layout `layout`, every other one on a loop
-// that takes `small_cap` messages of a watcher per drain, the rest 64.
+// Replays 100 generated runs of layout `layout` under `delivery`, every
+// other one on a loop that takes `small_cap` messages of a watcher per
+// drain, the rest 64.
 template <template <typename> class P>
-void ExpectShapedRunsReplayAsRecorded(std::size_t layout,
-                                      std::size_t small_cap) {
+void ExpectShapedRunsReplayAsRecorded(
+    std::size_t layout, std::size_t small_cap,
+    Delivery delivery = Delivery::ON_PUBLISH) {
   const std::string dir = TempDir("shaped");
   for (std::uint32_t seed = 1; seed <= 100; ++seed) {
     const std::size_t cap = seed % 2 == 0 ? 64 : small_cap;
     SCOPED_TRACE("seed " + std::to_string(seed) + ", cap " +
                  std::to_string(cap));
-    const ShapedRun shaped = GenerateShapedRun(kLayouts.at(layout), cap, seed);
+    const ShapedRun shaped =
+        GenerateShapedRun(kLayouts.at(layout), cap, seed, delivery);
     WriteLiveLog<P>(dir, shaped.run);
     std::vector<ShapedSeen> live = LiveOf<P>(dir);
     ASSERT_EQ(live.size(), shaped.run.size());
-    std::vector<ShapedSeen> replayed = ReplayedOf<P>(dir, cap);
+    std::vector<ShapedSeen> replayed = ReplayedOf<P>(dir, cap, delivery);
     Mask(shaped.masked, live, replayed);
     const auto differs = std::mismatch(live.begin(), live.end(),
                                        replayed.begin(), replayed.end());
@@ -4571,10 +4599,11 @@ void ExpectShapedRunsReplayAsRecorded(std::size_t layout,
 // dispatch's event_time but where replay runs a drain before the deadline
 // it ran after live. The runs hold drains that stop at the cap, a
 // latest-value topic twice in one recorded drain, a topic watched twice,
-// and two timers due at one instant. The topic watched twice runs on the
-// cap of 64 only: where its sequence watcher stops at the cap in a drain in
-// which its latest-value watcher took a later message, the replayed drain
-// cannot tell how many messages each live drain after it took.
+// two timers due at one instant and backstop drains, and, under POLL, poll
+// ticks' drains. The topic watched twice runs on the cap of 64 only: where
+// its sequence watcher stops at the cap in a drain in which its
+// latest-value watcher took a later message, the replayed drain cannot tell
+// how many messages each live drain after it took.
 // REQ-OPS-14
 TEST(InputReplay, GeneratedRunsOfEveryDrainShapeReplayAsRecorded) {
   {
@@ -4588,6 +4617,14 @@ TEST(InputReplay, GeneratedRunsOfEveryDrainShapeReplayAsRecorded) {
   {
     SCOPED_TRACE("a topic watched twice");
     ExpectShapedRunsReplayAsRecorded<WatchedTwice>(2, 64);
+  }
+  {
+    SCOPED_TRACE("latest, sequence, quiet, under POLL");
+    ExpectShapedRunsReplayAsRecorded<ShapedProbe>(0, 2, Delivery::POLL);
+  }
+  {
+    SCOPED_TRACE("sequence, quiet, latest, under POLL");
+    ExpectShapedRunsReplayAsRecorded<LatestLast>(1, 2, Delivery::POLL);
   }
 }
 
