@@ -32,7 +32,9 @@ Attribution: [upstream fixture license](https://github.com/AprilRobotics/aprilta
 Sample canonical tag images from the `tag36h11` family sourced from [AprilRobotics/apriltag-imgs](https://github.com/AprilRobotics/apriltag-imgs):
 
 - `tag36_11_00000.png` … `tag36_11_00004.png`: tag IDs 0–4, 10x10 px (1 px
-  white border, 1 px black border, 6x6 data bits)
+  white border, 1 px black border, 6x6 data bits), upright. The CPU backend
+  test decodes each and checks its id and corner order (bottom-left first,
+  counter-clockwise on screen).
 
 ## 3. Synthetic Test Scenes
 

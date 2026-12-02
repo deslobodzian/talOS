@@ -284,6 +284,61 @@ TEST(CpuAprilTagBackendTest, SyntheticRotatedTagScene) {
   EXPECT_GT(detections[0].decision_margin, 20.0f);
 }
 
+// The canonical apriltag-imgs tag36h11 images (testdata/MANIFEST.md) are
+// upright by definition: 10x10 px, a 1 px white border around an 8x8 black
+// square whose 6x6 interior holds the code bits read from the top-left.
+// Each is scaled 20x (nearest) and centred in a 40 px white quiet zone, so
+// its black square spans image x and y from 40 + 20 = 60 to 40 + 9 * 20 =
+// 220. Read from that layout, an upright tag's corners in the detector's
+// order (calibration.h GetTagModelCorners, which the pose solver pairs
+// with them) are bottom-left (60, 220), bottom-right (220, 220), top-right
+// (220, 60), top-left (60, 60): counter-clockwise on screen. A detector
+// that started elsewhere or wound the other way would hand every single-tag
+// pose a tag turned by 90 degrees or mirrored.
+TEST(CpuAprilTagBackendTest, CanonicalTagImagesDecodeWithBottomLeftFirst) {
+  DetectorOptions options;
+  options.family_name = "tag36h11";
+  options.quad_decimate = 1.0f;
+  options.refine_edges = true;
+  options.threads = 1;
+  CpuAprilTagBackend backend(options);
+
+  constexpr int kScale = 20;
+  constexpr int kPad = 40;
+  constexpr int kSide = 10 * kScale + 2 * kPad;
+  const std::array<Point2D, 4> expected = {Point2D{60, 220}, Point2D{220, 220},
+                                           Point2D{220, 60}, Point2D{60, 60}};
+  for (int id = 0; id <= 4; ++id) {
+    SCOPED_TRACE("tag36_11_0000" + std::to_string(id) + ".png");
+    const std::string path =
+        GetTestdataPath("tag36_11_0000" + std::to_string(id) + ".png");
+    image_u8_t* tag = LoadGrayImageU8(path);
+    ASSERT_NE(tag, nullptr) << "cannot decode " << path;
+    ASSERT_EQ(tag->width, 10);
+    ASSERT_EQ(tag->height, 10);
+    std::vector<uint8_t> image(static_cast<std::size_t>(kSide) * kSide, 255);
+    for (int y = 0; y < 10 * kScale; ++y) {
+      for (int x = 0; x < 10 * kScale; ++x) {
+        image[static_cast<std::size_t>(y + kPad) * kSide + x + kPad] =
+            tag->buf[(y / kScale) * tag->stride + x / kScale];
+      }
+    }
+    image_u8_destroy(tag);
+
+    const std::vector<Detection> detections =
+        backend.Detect(image.data(), kSide, kSide, kSide);
+    ASSERT_EQ(detections.size(), 1u);
+    EXPECT_EQ(detections[0].id, id);
+    EXPECT_EQ(detections[0].hamming, 0);
+    for (int c = 0; c < 4; ++c) {
+      EXPECT_NEAR(detections[0].corners[c].x, expected[c].x, 1.0)
+          << "corner " << c;
+      EXPECT_NEAR(detections[0].corners[c].y, expected[c].y, 1.0)
+          << "corner " << c;
+    }
+  }
+}
+
 TEST(CpuAprilTagBackendTest, SyntheticNonAlignedDimensionsScene) {
   DetectorOptions options;
   options.family_name = "tag36h11";
