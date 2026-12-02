@@ -212,6 +212,24 @@ void CheckConfigAckRoundTrip(std::span<const uint8_t> input) {
   EXPECT_EQ(roundtrip, encoded);
 }
 
+// Every 24 bytes are some header, each field at its full width, so encoding
+// what was decoded gives the same bytes back, and decoding that encoding gives
+// the same header: a field written at the wrong width or offset fails.
+void CheckConfigChunkHeaderRoundTrip(std::span<const uint8_t> input) {
+  if (input.size() < sizeof(ConfigChunkHeader)) return;
+  const ConfigChunkHeader header = DecodeConfigChunkHeader(input.data());
+  std::array<uint8_t, sizeof(ConfigChunkHeader)> encoded{};
+  EncodeConfigChunkHeader(header, encoded.data());
+  EXPECT_TRUE(std::equal(encoded.begin(), encoded.end(), input.begin()));
+  const ConfigChunkHeader again = DecodeConfigChunkHeader(encoded.data());
+  EXPECT_EQ(again.config_id, header.config_id);
+  EXPECT_EQ(again.total_crc32, header.total_crc32);
+  EXPECT_EQ(again.total_bytes, header.total_bytes);
+  EXPECT_EQ(again.chunk_index, header.chunk_index);
+  EXPECT_EQ(again.chunk_count, header.chunk_count);
+  EXPECT_EQ(again.chunk_bytes, header.chunk_bytes);
+}
+
 Config MakePopulatedConfig() {
   Config config;
   config.motors.push_back({1, "drive", 1, "rio"});
@@ -342,11 +360,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, std::size_t size) {
   CheckConfigRoundTrip(input);
   CheckPersistedConfigRoundTrip(input);
   CheckConfigAckRoundTrip(input);
-  if (size >= sizeof(ConfigChunkHeader)) {
-    const auto hdr = DecodeConfigChunkHeader(data);
-    std::array<uint8_t, sizeof(ConfigChunkHeader)> hdr_bytes{};
-    EncodeConfigChunkHeader(hdr, hdr_bytes.data());
-  }
+  CheckConfigChunkHeaderRoundTrip(input);
   ConfigAssembler assembler;
   std::string reason;
   const auto check_chunk = [&](std::span<const uint8_t> chunk) {
