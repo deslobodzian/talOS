@@ -151,8 +151,11 @@ with the session ID.
 ## True world and injected odometry error
 
 Only `--physics` publishes `/sim/state` (`geometry.OdometrySample`), every
-physics tick (200 Hz in the robot config). Its timestamp uses the
-main-processor node clock; pose uses the blue-alliance field frame (x
+physics tick (200 Hz in the robot config). Its timestamp,
+`sample_time_ns`, is the instant the pose describes on the main-processor
+node clock: the `sample_time_us` of the same tick's State (under the MuJoCo
+gateway, less the plant's lag behind it, the age that State's motion samples
+carry). Pose uses the blue-alliance field frame (x
 downfield, y left, yaw radians CCW+). Velocity is **field-frame** m/s and
 rad/s. Cameras render from this physical pose, not drivetrain odometry.
 The estimator retains its own independent initial pose; a seed mismatch is

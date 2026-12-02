@@ -880,16 +880,22 @@ int Run(int argc, char** argv,
         std::end(driver_station.fms.game_specific_message)[-1] = '\0';
       }
       if (truth_publisher) {
-        const auto sample_time = talos::event::Poller::now();
+        // The instant the pose describes: the sample time of this tick's
+        // State, less the plant's lag behind it (the age its motion samples
+        // carry; 0 without a plant), not a clock read after the tick's work.
+        const uint64_t state_us = gateway.snapshot().sample_time_us;
+        const uint64_t lag_us = static_cast<uint64_t>(
+            std::max<int32_t>(physics_backend.plant_time().lag_us, 0));
+        const uint64_t truth_ns =
+            (state_us - std::min(state_us, lag_us)) * 1000;
         const auto& truth = physics_backend.truth();
         const auto status = truth_publisher->write(geometry::OdometrySample{
-            static_cast<uint64_t>(sample_time.nanos()),
-            geometry::Pose2d{truth.x_m, truth.y_m, truth.yaw_rad},
+            truth_ns, geometry::Pose2d{truth.x_m, truth.y_m, truth.yaw_rad},
             geometry::Twist2d{truth.vx_mps, truth.vy_mps, truth.omega_radps}});
         if (status == WriteResult::SUCCESS) {
           ++truth_samples;
           truth_sequence = status.sequence;
-          last_truth_ns = sample_time.nanos();
+          last_truth_ns = static_cast<int64_t>(truth_ns);
         } else {
           ++truth_dropped;
         }

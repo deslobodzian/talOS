@@ -920,6 +920,15 @@ class SimGatewayStartup(unittest.TestCase):
             # Gateway::Tick increments state.sequence from 0 to 1 on tick 1
             # and truth_publisher writes slot 0 on that same tick, so State
             # sequence k pairs 1:1 with truth[k - 1].
+            # Truth is stamped with the instant its pose describes: the State
+            # sample time of the same tick (the analytic backend has no plant
+            # lag), not a clock read after the tick's work.
+            paired = [seq for seq in states_by_seq if seq <= truth_count]
+            self.assertTrue(paired)
+            for seq in paired:
+                self.assertEqual(
+                    truth[seq - 1][0], states_by_seq[seq][0] * 1000,
+                    f"truth stamp of tick {seq} is not its State's sample time")
             driven_seqs = sorted(
                 seq for seq, row in states_by_seq.items()
                 if row[3] > 1.0 and seq <= truth_count)
