@@ -39,15 +39,11 @@ namespace talos::rio {
 enum class ProgramMode : uint8_t { kDisabled, kAutonomous, kTeleop, kTest };
 
 // The mode to report for Driver Station flags (DsFlags): disabled unless
-// kDsAttached, kEnabled and not kEStop (matching Robot.cpp's enable gate and
-// talOS/devices DsModeOf), else autonomous, test or teleop, in that order, as
-// TimedRobot reports them.
+// driver_station::GatewayEnabled (the gateway's enable gate, which the link
+// tick runs), else autonomous, test or teleop, in that order, as TimedRobot
+// reports them.
 constexpr ProgramMode ProgramModeOf(uint32_t flags) {
-  if ((flags & driver_station::kDsAttached) == 0 ||
-      (flags & driver_station::kEnabled) == 0 ||
-      (flags & driver_station::kEStop) != 0) {
-    return ProgramMode::kDisabled;
-  }
+  if (!driver_station::GatewayEnabled(flags)) return ProgramMode::kDisabled;
   if ((flags & driver_station::kAutonomous) != 0) {
     return ProgramMode::kAutonomous;
   }

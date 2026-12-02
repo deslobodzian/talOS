@@ -614,6 +614,38 @@ TEST(DriverStationReader, ProgramModeOfRequiresDsAttached) {
   EXPECT_EQ(ProgramModeOf(ds::kEnabled | ds::kTest), ProgramMode::kDisabled);
 }
 
+// ProgramModeOf reports disabled exactly when driver_station::GatewayEnabled
+// is false: for every combination of the Driver Station flag bits it returns
+// what the expression it held before calling GatewayEnabled (attached,
+// enabled, not e-stopped; then autonomous, test, teleop) returns. A gate that
+// ignored the e-stop or attachment bit, or read another bit, fails here.
+// REQ-SAFE-10
+TEST(DriverStationReader, ProgramModeOfDisablesExactlyWhenTheGatewayIs) {
+  constexpr auto kOldProgramModeOf = [](uint32_t flags) {
+    if ((flags & ds::kDsAttached) == 0 || (flags & ds::kEnabled) == 0 ||
+        (flags & ds::kEStop) != 0) {
+      return ProgramMode::kDisabled;
+    }
+    if ((flags & ds::kAutonomous) != 0) return ProgramMode::kAutonomous;
+    if ((flags & ds::kTest) != 0) return ProgramMode::kTest;
+    return ProgramMode::kTeleop;
+  };
+  constexpr uint32_t kAllFlags = ds::kDsAttached | ds::kFmsAttached |
+                                 ds::kEnabled | ds::kAutonomous | ds::kTeleop |
+                                 ds::kTest | ds::kEStop;
+  static_assert(kAllFlags == 0x7fu, "a new DsFlags bit: widen the sweep");
+  int enabled_count = 0;
+  for (uint32_t flags = 0; flags <= kAllFlags; ++flags) {
+    SCOPED_TRACE(testing::Message() << "flags " << flags);
+    const ProgramMode mode = talos::rio::ProgramModeOf(flags);
+    EXPECT_EQ(mode, kOldProgramModeOf(flags));
+    EXPECT_EQ(mode != ProgramMode::kDisabled, ds::GatewayEnabled(flags));
+    enabled_count += mode != ProgramMode::kDisabled ? 1 : 0;
+  }
+  // Attached and enabled, not e-stopped, any of the other four bits.
+  EXPECT_EQ(enabled_count, 16);
+}
+
 // A zero staleness bound must fail closed to kNoDriverStation even when the
 // snapshot was refreshed at the exact tick timestamp.
 // REQ-SAFE-10, REQ-RT-24
