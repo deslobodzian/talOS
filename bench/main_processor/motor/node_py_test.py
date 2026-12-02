@@ -150,6 +150,7 @@ class BenchTeleopTest(unittest.TestCase):
     """subsystems/motor.toml's [teleop] bindings through the framework
     teleop node to motor.py, as node_test.cc's BenchTeleop does in C++."""
 
+    # REQ-SAFE-07
     def test_configured_axis_buttons_release_and_disable(self):
         sim = Sim(CONFIG)
         sim.add(bench.BenchMotor, "motor")
@@ -175,8 +176,29 @@ class BenchTeleopTest(unittest.TestCase):
                          (TORQUE_CURRENT, 2.0))
         self.assertEqual(push(axis=-1.0, buttons=(1, 3)).mode, VELOCITY)
         self.assertEqual(push().mode, NEUTRAL)
-        push(buttons=(1,))
+        # The disable comes while button 1 drives, so the neutral after it
+        # is a stop, not a motor that never moved: with the button held,
+        # every tick whose state shows the robot enabled drives and the
+        # first that shows it disabled is neutral.
+        self.assertEqual(push(buttons=(1,))[:2], (VELOCITY, 10.0))
+        self.assertEqual(hw.applied_motor("motor", "kraken").mode, VELOCITY)
         hw.enable(False)
+        enabled_ticks = 0
+        for tick in range(1, 5):
+            sim.step(0.005)
+            state = sim.latest(MotorState, topics.STATE)
+            request = hw.motor_request("motor", "kraken")
+            if not state.enabled:
+                break
+            enabled_ticks += 1
+            self.assertEqual(request[:2], (VELOCITY, 10.0), tick)
+        self.assertFalse(state.enabled)
+        self.assertEqual(request.mode, NEUTRAL)
+        self.assertEqual(hw.applied_motor("motor", "kraken").mode, NEUTRAL)
+        self.assertEqual(state.mode, ControlMode.NEUTRAL)
+        # SimHardware publishes the disabled State after the node's tick at
+        # that instant, so one more tick runs on the last enabled one.
+        self.assertEqual(enabled_ticks, 1)
         self.assertEqual(push(buttons=(1,), enabled=False).mode, NEUTRAL)
 
 

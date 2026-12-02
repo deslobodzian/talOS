@@ -543,6 +543,10 @@ struct ModuleLaneReader {
   talos::Target<swerve_module::ModuleTarget> target;
 };
 
+// REQ-SAFE-07: subsystems/motor.toml's [teleop] bindings through the
+// framework teleop node. The release and the disable each come while the
+// motor drives, so the neutral after them is a stop, not a motor that never
+// moved; the disable comes with button 1 held, a live input.
 TEST(BenchTeleop, ConfiguredAxisButtonsReleaseAndDisable) {
   talos::testing::Sim sim{kConfig};
   sim.add<BenchMotor>("motor");
@@ -559,37 +563,90 @@ TEST(BenchTeleop, ConfiguredAxisButtonsReleaseAndDisable) {
     hw.set_driver_station(packet);
     sim.step(20ms);
   };
+  const auto request = [&] { return hw.motor_request("motor", "kraken"); };
+  const auto state = [&] {
+    return sim.latest<MotorState>(topics::kState).value();
+  };
   push();  // Neutral evaluation rearms the producer.
   stick.axes[1] = -1.0;
   push();
-  EXPECT_EQ(hw.motor_request("motor", "kraken").mode, Mode::kVoltage);
-  EXPECT_DOUBLE_EQ(hw.motor_request("motor", "kraken").demand, 2.0);
+  EXPECT_EQ(request().mode, Mode::kVoltage);
+  EXPECT_DOUBLE_EQ(request().demand, 2.0);
   stick.buttons = 2;
   push();
-  EXPECT_EQ(hw.motor_request("motor", "kraken").mode, Mode::kVelocity);
-  EXPECT_DOUBLE_EQ(hw.motor_request("motor", "kraken").demand, 30.0);
+  EXPECT_EQ(request().mode, Mode::kVelocity);
+  EXPECT_DOUBLE_EQ(request().demand, 30.0);
   stick.buttons = 3;
   push();
-  EXPECT_DOUBLE_EQ(hw.motor_request("motor", "kraken").demand, 10.0);
+  EXPECT_DOUBLE_EQ(request().demand, 10.0);
   // Button 3: TORQUE_CURRENT 2 A (the test config turns torque mode on);
   // button 1 wins over it.
   stick.buttons = 4;
   push();
-  EXPECT_EQ(hw.motor_request("motor", "kraken").mode, Mode::kTorqueCurrent);
-  EXPECT_DOUBLE_EQ(hw.motor_request("motor", "kraken").demand, 2.0);
+  EXPECT_EQ(request().mode, Mode::kTorqueCurrent);
+  EXPECT_DOUBLE_EQ(request().demand, 2.0);
   stick.buttons = 5;
   push();
-  EXPECT_EQ(hw.motor_request("motor", "kraken").mode, Mode::kVelocity);
+  ASSERT_EQ(request().mode, Mode::kVelocity);
+  ASSERT_DOUBLE_EQ(request().demand, 10.0);
+  // Release, tick by tick: button 1's 10 rps until the release reaches the
+  // node, then neutral within the packet period, and nothing in between.
   stick.buttons = 0;
   stick.axes[1] = 0.0;
-  push();
-  EXPECT_EQ(hw.motor_request("motor", "kraken").mode, Mode::kNeutral);
+  hw.set_driver_station(packet);
+  bool released = false;
+  for (int tick = 1; tick <= 4; ++tick) {
+    SCOPED_TRACE(::testing::Message() << "release tick " << tick);
+    sim.step(5ms);
+    if (request().mode == Mode::kNeutral) {
+      released = true;
+      EXPECT_EQ(state().mode(), ControlMode::NEUTRAL);
+      EXPECT_EQ(state().source(), TargetSource::NONE);
+    } else {
+      EXPECT_FALSE(released) << "drove again after the release";
+      EXPECT_EQ(request().mode, Mode::kVelocity);
+      EXPECT_DOUBLE_EQ(request().demand, 10.0);
+    }
+  }
+  EXPECT_TRUE(released);
+  // Button 1 held, the robot enabled: it drives, as the gateway applies.
   stick.buttons = 1;
   push();
-  packet.fms.flags = ds::kTeleop | ds::kDsAttached;
+  ASSERT_EQ(request().mode, Mode::kVelocity);
+  ASSERT_DOUBLE_EQ(request().demand, 10.0);
+  ASSERT_EQ(hw.applied_motor("motor", "kraken").mode, Mode::kVelocity);
+  ASSERT_TRUE(state().enabled());
+  ASSERT_EQ(state().source(), TargetSource::TELEOP);
+  // The gateway disables with the button held and the lane live: every tick
+  // whose State shows the robot enabled drives, the first that shows it
+  // disabled is neutral.
   hw.enable(false);
+  int enabled_ticks = 0;
+  bool disabled = false;
+  for (int tick = 1; tick <= 4 && !disabled; ++tick) {
+    SCOPED_TRACE(::testing::Message() << "disable tick " << tick);
+    sim.step(5ms);
+    if (state().enabled()) {
+      ++enabled_ticks;
+      EXPECT_EQ(request().mode, Mode::kVelocity);
+      EXPECT_DOUBLE_EQ(request().demand, 10.0);
+    } else {
+      disabled = true;
+      EXPECT_EQ(request().mode, Mode::kNeutral);
+      EXPECT_EQ(hw.applied_motor("motor", "kraken").mode, Mode::kNeutral);
+      EXPECT_EQ(state().mode(), ControlMode::NEUTRAL);
+      EXPECT_EQ(state().source(), TargetSource::NONE);
+    }
+  }
+  ASSERT_TRUE(disabled);
+  // SimHardware publishes the disabled State after the node's tick at that
+  // instant, so one more tick runs on the last enabled one.
+  EXPECT_EQ(enabled_ticks, 1);
+  // The Driver Station follows, the button still held.
+  packet.fms.flags = ds::kTeleop | ds::kDsAttached;
   push();
-  EXPECT_EQ(hw.motor_request("motor", "kraken").mode, Mode::kNeutral);
+  EXPECT_EQ(request().mode, Mode::kNeutral);
+  EXPECT_EQ(hw.applied_motor("motor", "kraken").mode, Mode::kNeutral);
 }
 
 }  // namespace
