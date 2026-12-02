@@ -8,6 +8,10 @@ import type {ChannelInfo, DriverStationMode, SystemState} from './types';
 import {discoverEstimators} from './discovery';
 import {liveNodeCount} from './freshness';
 
+// The status strip and the Robot panel warn on a `link.stateAge_us` above
+// this (the Hardware panel's State age stat has its own, 20 ms).
+export const LINK_AGE_WARN_US = 200000;
+
 export type RobotStatus = {
   ds: {
     mode: DriverStationMode|null;

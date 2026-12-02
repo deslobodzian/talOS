@@ -9,7 +9,7 @@ import type {ReactNode} from 'react';
 
 import {channelDisplay, poseError, simTruthPose} from '../../core';
 import {activeAlerts} from '../../data/alerts';
-import {canBusReading, canBusUnread} from '../../data/robot';
+import {canBusReading, canBusUnread, LINK_AGE_WARN_US} from '../../data/robot';
 import {
   useActions,
   useAlertLatch,
@@ -418,7 +418,7 @@ function RobotPanel() {
              <EmptyState>no link data</EmptyState> :
              <StatList>
                <Stat label="State age" channel="hw/status/state_age_us" tone={
-                   status.link.stateAge_us !== null && status.link.stateAge_us > 200000 ?
+                   status.link.stateAge_us !== null && status.link.stateAge_us > LINK_AGE_WARN_US ?
                        'warn' : undefined}>
                  {status.link.stateAge_us === null ? '—' :
                      duration(status.link.stateAge_us * 1e3)}
