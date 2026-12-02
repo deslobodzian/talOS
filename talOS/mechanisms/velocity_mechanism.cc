@@ -59,7 +59,7 @@ VelocityMechanism::VelocityMechanism(Node& node, std::string_view name)
       link_{&node.extension<HardwareLink>()},
       velocity_age_bound_{ReadinessAgeBound(link_->config().hardware)},
       period_{node.period()},
-      ramp_gap_{2 * node.period()},
+      ramp_gap_{ObservationGap(node)},
       max_rps_{MotorConfigOf(node, name).max_velocity_rps} {
   const Params params{node, name};
   entry_rps_ = params.positive("at_speed_entry_rps", 2.0);

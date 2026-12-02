@@ -131,6 +131,16 @@ relies on the gateway, which neutralizes a motor whose feedback is invalid.
 It does not read a lane itself: gating on a live `Target` is the owner's call,
 as in the example above, and the devices flush enforces it too (REQ-SAFE-41).
 
+A node that stalls (more than two of its periods between `update()` ticks:
+a stopped process, an overrunning tick) observes nothing meanwhile, and the
+bridge's owner timeout may send its motors neutral. So no time of such a
+gap beyond two periods counts toward what permits an action: a stall-homing
+push starts over. What stops or faults (the homing and move timeouts,
+`kStall`, `kHomingStall`) counts all of it, so a stall can trip them early.
+Two periods (`ObservationGap` in `params.h`) are at most the owner timeout
+in any config the loader accepts; a gap of exactly two periods (one missed
+tick) is observed time.
+
 Each class allocates only in its constructor. A bad parameter throws
 `std::invalid_argument` naming `<name>.<key>` at construction.
 
@@ -173,7 +183,7 @@ on the next tick; a stall push keeps pushing meanwhile.
 |---|---|---|
 | `"none"` | the motor's absolute frame; construction refuses a `"rezero"`-frame motor, which would never drive | |
 | `"limit_switch"` | `rezero(home_rot)` after `home_samples` consecutive closed readings while unzeroed; zeroes an idle mechanism too. A switch sample that is not `connected()` (an input not answering, a gateway configuring) is no reading: it does not count, and it ends a run of closed readings, as a disconnected motor ends a homing push. Homing then completes only once the mechanism is at rest (see settling below) | `limit_switch` (digital input name), `limit_switch_closed_reads` (bool, default false: normally open to ground behind the pull-up, so a cut wire reads open), `home_samples` (default 3), `home_margin_rot` (> 0 and less than the travel from `home_rot` to the far limit), plus the drive keys |
-| `"stall"` | `rezero(home_rot)` once the push has held the mechanism still (`|velocity| < homing_stall_rps`) under load (`|current()| >= homing_stall_current_a`, stator amps) for `homing_stall_us`, counted only once the current push has moved it `homing_min_travel_rot` in `homing_v`'s direction (toward `home_rot`) from where that push began or has lasted `homing_min_push_us`, so a slow start is not taken for the stop; a goal lost mid-push ends the push, and its motion does not count for the next, and a one-tick position step faster than the motor's `max_velocity_rps` allows (a frame jump, not motion) starts the push over | the drive keys, `homing_stall_current_a` (A, required, > 0 and below the motor's `stator_limit_a`), `homing_min_push_us` (µs, required, > 0), `homing_min_travel_rot` (rot, required, > 0 and less than the travel); `homing_timeout_us` must exceed `homing_min_push_us + homing_stall_us` plus two node periods. Since stillness under load after the minimum push is taken as the stop, `homing_v` must be enough to move the mechanism against its worst-case load (friction, gravity, a held piece) anywhere in its travel; a push too weak to move it homes wherever it sticks |
+| `"stall"` | `rezero(home_rot)` once the push has held the mechanism still (`|velocity| < homing_stall_rps`) under load (`|current()| >= homing_stall_current_a`, stator amps) for `homing_stall_us`, counted only once the current push has moved it `homing_min_travel_rot` in `homing_v`'s direction (toward `home_rot`) from where that push began or has lasted `homing_min_push_us`, so a slow start is not taken for the stop; a goal lost mid-push ends the push, and its motion does not count for the next; so does more than two node periods between ticks (a stalled node, during which the bridge's owner timeout may have held the push neutral), though the timeout counts that time; and a one-tick position step faster than the motor's `max_velocity_rps` allows (a frame jump, not motion) starts the push over | the drive keys, `homing_stall_current_a` (A, required, > 0 and below the motor's `stator_limit_a`), `homing_min_push_us` (µs, required, > 0), `homing_min_travel_rot` (rot, required, > 0 and less than the travel); `homing_timeout_us` must exceed `homing_min_push_us + homing_stall_us` plus two node periods. Since stillness under load after the minimum push is taken as the stop, `homing_v` must be enough to move the mechanism against its worst-case load (friction, gravity, a held piece) anywhere in its travel; a push too weak to move it homes wherever it sticks |
 | `"absolute"` | `rezero(sensor * absolute_rot_per_sensor_rot + absolute_offset_rot)` whenever unzeroed and both read, with sample ages at the same State (`position_age()`) known and at most `RezeroAgeBound` apart (so without waiting for the bridge's clock mapping), without motion | `absolute_sensor` (CANcoder name), `absolute_rot_per_sensor_rot` (default 1), `absolute_offset_rot` (rot, default 0), `absolute_margin_rot` (rot, required, > 0). The RoboRIO configures every CANcoder's discontinuity at 0.5, so it reads absolute position in [-0.5, 0.5) rotations (`PhoenixBackend.cpp`); the frame can name only the one sensor rotation `absolute_offset_rot ± 0.5·|absolute_rot_per_sensor_rot|`. The whole physical range must lie strictly inside it: the travel `min_rot..max_rot` widened by `absolute_margin_rot` at each end, which must cover the hard stops and any overshoot past the travel, since a mechanism resting just past the window reads across the discontinuity and takes a frame a whole sensor rotation away. `SimHardware` and the physics simulator wrap a CANcoder reading the same way |
 
 Stall homing reads stator current. Component tests set it with
@@ -426,7 +436,7 @@ One component test per class under `testing::Sim` and `SimHardware`, with
 the library's share of the node test matrix (docs/TESTING.md §7), requests
 refused outside `update()` and dropped after a skipped one, and each
 feature: stall homing (a stop after motion, never moving, a slow start, the
-timeout), absolute homing (including a reset, before the clock mapping
+timeout, a push started over by a node stall), absolute homing (including a reset, before the clock mapping
 converges, and refusing misaligned or unknown ages), upward limit-switch homing and
 a stuck switch, an invalid switch sample (neither homing nor stuck), homing
 paused without a goal, hold on an unhomed mechanism, stall and limit-switch

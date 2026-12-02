@@ -126,6 +126,17 @@ inline const hardware::MotorConfig& MotorConfigOf(Node& node,
                               std::string{name} + "' in [motors]");
 }
 
+// The longest time between two update() ticks of a mechanism that it counts
+// as observed: two of the node's periods (one missed tick). A longer gap is a
+// stalled node (a stopped process, an overrunning tick), during which the
+// bridge's owner timeout, at least two periods in any config the loader
+// accepts, may have sent the motor neutral while nothing here watched. A
+// duration that permits an action (a homing push long enough, at goal, at
+// speed, a piece present) counts no more than this of such a gap; one that
+// stops or faults (a timeout, the stall fault) counts all of it, since a
+// stall then only stops something early.
+inline Duration ObservationGap(const Node& node) { return 2 * node.period(); }
+
 // True once a condition has held continuously for `delay` (at once for a
 // zero delay); false, and restarted, the moment it does not hold.
 class Debounce {

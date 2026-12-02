@@ -188,6 +188,7 @@ class PositionMechanism {
   double homing_stall_current_a_{0};
   Duration homing_min_push_{};
   double homing_min_travel_rot_{0};
+  Duration gap_{};               // ObservationGap: a stalled node past it
   double max_velocity_rps_{0};   // the motor's, for frame-jump detection
   Duration rezero_skew_{};       // RezeroAgeBound: homing sample ages
   Duration frame_jump_slack_{};  // 1 status/gateway period for CAN/UDP jitter
@@ -209,6 +210,7 @@ class PositionMechanism {
   std::uint64_t request_tick_{0};  // node.tick() of the update() it came from
 
   // State.
+  std::optional<Time> last_update_;  // the previous update()'s now()
   PositionPhase phase_{PositionPhase::kUnhomed};
   PositionFault fault_{PositionFault::kNone};
   bool driving_{false};

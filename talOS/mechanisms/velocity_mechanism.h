@@ -109,9 +109,9 @@ class VelocityMechanism {
   Duration velocity_age_bound_;  // ReadinessAgeBound of [robot] status_hz
   Duration period_;              // the node's period: a restart's one step
   // The longest gap since the last driving tick a spin-down ramp continues
-  // across: two of the node's periods, at most the bridge's owner timeout
-  // (command_timeout_us / 2 for every actuator owner the config accepts,
-  // whose period_us is at most a quarter of it).
+  // across: ObservationGap, two of the node's periods, at most the bridge's
+  // owner timeout (command_timeout_us / 2 for every actuator owner the
+  // config accepts, whose period_us is at most a quarter of it).
   Duration ramp_gap_;
 
   double max_rps_{0};

@@ -92,6 +92,7 @@ PositionMechanism::PositionMechanism(Node& node, std::string_view name)
   // The fastest the motor can turn the mechanism, for telling a homing
   // push's frame jump from motion.
   max_velocity_rps_ = motor.max_velocity_rps;
+  gap_ = ObservationGap(node);
   rezero_skew_ = RezeroAgeBound(hw);
   frame_jump_slack_ = std::max<Duration>(
       rezero_skew_ / 2, std::chrono::microseconds{hw.period_us});
@@ -276,8 +277,23 @@ void PositionMechanism::update() {
   request_ = Request::kStop;
 
   const Time now = node_->now();
+  // More than ObservationGap since the previous update() is a stalled node:
+  // the bridge's owner timeout may have sent the motor neutral meanwhile.
+  const bool after_gap = last_update_ && now - *last_update_ > gap_;
+  last_update_ = now;
   connected_ = motor_.connected();
   driving_ = false;
+
+  // A stall-homing push counts only observed time toward homing_min_push_us
+  // and its stillness, so a gap ends the push and its evidence as a lost
+  // goal does: the next live tick starts a new push where the mechanism is.
+  // The homing timeout, which only faults, counts the gap, and so does
+  // limit-switch homing's still time (kHomingStall).
+  if (after_gap && homing_ == Homing::kStall) {
+    push_since_.reset();
+    push_last_age_.reset();
+    homing_still_since_.reset();
+  }
   goal_rot_ = 0;
   gravity_ff_v_ = 0;
 

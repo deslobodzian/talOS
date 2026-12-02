@@ -914,6 +914,86 @@ TEST(PositionMechanism, StallHomingTreatsAFrameJumpAsANewPush) {
   hood.ExpectHoming(-1.0);
 }
 
+// Stops the node's ticks for `pause` (Sim::pause: a stopped process, an
+// overrunning update()) while its producer republishes the teleop lane every
+// 5 ms. Runs `at(t)` before the step that starts `t` into the pause; the
+// node's first tick after it runs in the last step. Returns whether the
+// bridge (SimHardware's owner timeout, max(2 x 5 ms, 100 ms / 2) = 50 ms)
+// sent the motor neutral during the pause.
+template <class N, class F>
+bool PauseNode(Rig<N>& rig, std::chrono::milliseconds pause, double goal,
+               F at) {
+  rig.sim.pause(rig.name, pause);
+  bool saw_neutral = false;
+  for (auto t = 0ms; t < pause; t += 5ms) {
+    at(t);
+    PublishTarget(rig.sim, rig.name, "teleop",
+                  control::PositionTarget{goal, 0.0});
+    rig.sim.step(5ms);
+    if (t + 5ms < pause && rig.Applied().mode == Mode::kNeutral) {
+      saw_neutral = true;
+    }
+  }
+  return saw_neutral;
+}
+
+// A stall-homing push counts only time the node observed toward
+// homing_min_push_us. The hood is slow and loaded throughout, so only the
+// minimum push lets its stillness count, and the node pauses 95 ms after
+// the push's first tick. A pause of two periods (10 ms, one missed tick) is
+// observed: the hood homes when an unpaused push would, 250 ms after the
+// first tick (200 ms of push, then 50 ms still). One tick more (15 ms)
+// starts the push over at the first tick back (110 ms), so it homes 250 ms
+// after that, at 360 ms. A 250 ms stall, which the bridge's owner timeout
+// ended in neutral, starts it over too, and homing_timeout_us (500 ms,
+// counting the stall) faults before the new push could zero. Counted as
+// push, the stall would zero the hood 50 ms after it on a slow restart,
+// wherever that was.
+// REQ-SAFE-36
+TEST(PositionMechanism, StallHomingAfterANodeStallStartsANewPush) {
+  struct Row {
+    std::chrono::milliseconds pause;
+    bool bridge_neutralizes;
+    std::optional<std::chrono::milliseconds> homed_at;  // since the first tick
+  };
+  for (const Row& row : {Row{10ms, false, 250ms}, Row{15ms, false, 360ms},
+                         Row{250ms, true, std::nullopt}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "pause " << row.pause.count() << " ms");
+    Rig hood{"hood"};
+    hood.SetMotor(2.3, -0.02, 25.0);  // breaking away: slow, loaded
+    hood.Start();
+    hood.Drive(0.5, 5ms);  // the push's first tick
+    hood.ExpectHoming(-1.0);
+    const Time first_tick = hood.sim.now();
+    hood.Drive(0.5, 95ms);
+    hood.ExpectHoming(-1.0);
+    const bool neutral = PauseNode(hood, row.pause, 0.5, [&](auto t) {
+      if (t == 60ms) hood.SetMotor(2.3, 0.0, 0.0);  // neutral: at rest
+      if (t + 5ms == row.pause) hood.SetMotor(2.3, -0.02, 25.0);
+    });
+    EXPECT_EQ(neutral, row.bridge_neutralizes);
+    while (!hood.mech().homed() &&
+           hood.mech().fault() == PositionFault::kNone &&
+           hood.sim.now() - first_tick < 600ms) {
+      hood.Drive(0.5, 5ms);
+    }
+    const auto at_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        hood.sim.now() - first_tick);
+    if (row.homed_at) {
+      EXPECT_TRUE(hood.mech().homed())
+          << "fault " << static_cast<int>(hood.mech().fault());
+      EXPECT_EQ(at_ms, *row.homed_at);
+    } else {
+      EXPECT_FALSE(hood.mech().homed())
+          << "zeroed at 2.3, " << at_ms.count() << " ms after the first tick";
+      EXPECT_EQ(hood.mech().fault(), PositionFault::kHomingTimeout);
+      EXPECT_EQ(at_ms, 500ms);
+      hood.ExpectNeutral();
+    }
+  }
+}
+
 // Homing can succeed with no motion at all: a hood already resting on its
 // stop at boot homes once the push has lasted homing_min_push_us and it has
 // stayed still under load for homing_stall_us.
