@@ -368,8 +368,9 @@ actuator; a Python package that only wraps C++ nodes (`talos.cpp_node`) is
 checked in its C++ package. A case is present only when its test asserts
 and is never skipped: the part of it that runs (up to an unconditional
 `return`) holds an assertion (`EXPECT_*`, `ASSERT_*`, `FAIL`,
-`ADD_FAILURE`; in Python `assert`, an `assert*` or `fail` call, `raises`)
-or calls a function defined in the same file that does, and nothing
+`ADD_FAILURE`; in Python `assert`, an `assert*` or `fail` call, `raises`;
+an assertion of a literal truth, such as `EXPECT_TRUE(true)` or
+`assert True`, is none) or calls a function defined in the same file that does, and nothing
 disables it (`DISABLED_`, `#if 0`) or always skips it (a `GTEST_SKIP` in a
 statement that runs whenever the body does, directly, through a function of
 the file, or in its fixture's `SetUp`; in Python a skip decorator, or a skip

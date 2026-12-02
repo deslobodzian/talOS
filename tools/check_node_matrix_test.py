@@ -691,6 +691,15 @@ class CheckNodeMatrixTest(unittest.TestCase):
                  "  /* EXPECT_TRUE(x); */\n}",
                  False),
                 ("SUCCEED only", f"TEST(Obs, {case}) {{ SUCCEED(); }}", False),
+                ("only literal truths",
+                 f"TEST(Obs, {case}) {{ Run(); EXPECT_TRUE(true);\n"
+                 "  ASSERT_TRUE( 1 ); EXPECT_FALSE(false);\n"
+                 "  ASSERT_FALSE(0); }", False),
+                ("a literal truth in a helper",
+                 "void Check() { EXPECT_TRUE(true); }\n"
+                 f"TEST(Obs, {case}) {{ Check(); }}", False),
+                ("a value that may be false",
+                 f"TEST(Obs, {case}) {{ EXPECT_TRUE(true_value); }}", True),
                 ("a no-op", f"TEST(Obs, {case}) {{ (void)0; }}", False),
                 ("a declaration and a call that asserts nothing",
                  f"TEST(Obs, {case}) {{ int x = 0; Run(x); }}", False),
@@ -759,6 +768,10 @@ class CheckNodeMatrixTest(unittest.TestCase):
                 ("a helper that skips",
                  "        later(self)\n        self.assertTrue(True)\n",
                  False),
+                ("only literal truths",
+                 "        assert True\n        assert 1\n"
+                 "        self.assertTrue(True)\n"
+                 "        self.assertFalse(False)\n", False),
                 ("an assert statement", "        assert self.sim\n", True),
                 ("a unittest assertion",
                  "        self.assertEqual(1, 1)\n", True),

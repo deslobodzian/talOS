@@ -24,9 +24,14 @@ in the same file that does, matched by name; and nothing disables it (C++:
 that runs whenever the body does, directly, through a function of the file,
 or in its fixture's or a base fixture's SetUp; Python: a skip decorator on it
 or its class, or a skip in it, in a function of the file it calls, or in its
-class's setUp). Assertions only in another file's helpers are not seen. The
-role comes from the package's non-test sources and its configs, the stricter
-of the two:
+class's setUp). An assertion of a literal truth (`EXPECT_TRUE(true)`,
+`ASSERT_FALSE(0)`, `assert True`, `assertTrue(True)`) is no assertion.
+Not seen: assertions only in another file's helpers; an assertion that
+cannot fail in any other way (`EXPECT_EQ(1, 1)`); and one after a
+conditional return (`if (x) return;`), which counts though it may never
+run. The lint narrows a test that proves nothing to these; whether a case
+asserts what the matrix asks is for review. The role comes from the
+package's non-test sources and its configs, the stricter of the two:
 
 - actuator: a TOML config in the workspace runs the package's node with a
   motor, digital output or PWM output (`[motors.*]`, `[digital_outputs.*]`,
@@ -182,6 +187,10 @@ CC_TEST = re.compile(r"^\s*TEST(?:_F|_P)?\(\s*(\w+)\s*,\s*(\w+)\s*\)\s*\{",
 # EXPECT_DEATH, ...) or an explicit failure.
 CC_ASSERTION = re.compile(r"\b(?:(?:EXPECT|ASSERT)_[A-Z_]+|FAIL|ADD_FAILURE"
                           r"(?:_AT)?)\s*\(")
+# An assertion of a literal truth, which cannot fail: no assertion at all.
+CC_LITERAL_TRUTH = re.compile(
+    r"\b(?:EXPECT|ASSERT)_(?:TRUE\s*\(\s*(?:true|1)|FALSE\s*\(\s*(?:false|0))"
+    r"\s*\)")
 CC_SKIP = re.compile(r"\bGTEST_SKIP\s*\(")
 CC_RETURN = re.compile(r"\breturn\b")
 CC_CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
@@ -457,6 +466,7 @@ def _skips(body, skips):
 
 def _asserts(body, asserts):
     body = _live(body)
+    body = CC_LITERAL_TRUTH.sub("", body)
     return bool(CC_ASSERTION.search(body)) or any(
         m.group(1) in asserts for m in CC_CALL.finditer(body))
 
@@ -543,11 +553,24 @@ def _python_test_names(text):
                                         and callee(n) in skips)
                    for n in live(fn))
 
+    def literal_truth(node):
+        """`assert True`, `assertTrue(1)`, `assertFalse(False)`: an
+        assertion of a constant, which cannot fail."""
+        if isinstance(node, ast.Assert):
+            return (isinstance(node.test, ast.Constant)
+                    and bool(node.test.value))
+        if not isinstance(node, ast.Call) or callee(node) not in (
+                "assertTrue", "assertFalse"):
+            return False
+        args = node.args
+        return (len(args) == 1 and isinstance(args[0], ast.Constant)
+                and bool(args[0].value) == (callee(node) == "assertTrue"))
+
     def asserting(fn):
-        return any(isinstance(n, ast.Assert) or (
+        return any(not literal_truth(n) and (isinstance(n, ast.Assert) or (
             isinstance(n, ast.Call) and (
                 PY_ASSERTION_CALL.match(callee(n) or "")
-                or callee(n) in asserts)) for n in live(fn))
+                or callee(n) in asserts))) for n in live(fn))
 
     changed = True
     while changed:
