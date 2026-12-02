@@ -10,8 +10,10 @@ its own non-dev `http_archive` repository rule with
 `//third_party:tomlplusplus`, keep every consuming repository
 (`examples/robot_repo`, `examples/wrist_repo`, and standalone scaffolds) free
 of toml++ overrides or patch files, and test
-`@talos//talOS/configuration:config_fuzz_test` in both dependents in CI and
-`tools/prepush.sh`.
+`@talos//talOS/configuration:config_fuzz_test` in both dependents in CI
+(here) and `tools/prepush.sh` (prepush_test's
+`test_dependents_run_config_fuzz_test_when_module_or_third_party_changes`,
+which runs the script).
 """
 
 import ast
@@ -350,8 +352,7 @@ class DependentTomlTest(unittest.TestCase):
                         path)
 
     # REQ-DEV-29
-    def test_ci_and_prepush_test_config_fuzz_test_in_dependent_repositories(
-            self):
+    def test_ci_tests_config_fuzz_test_in_dependent_repositories(self):
         # CI's robot-repo job runs @talos//talOS/configuration:config_fuzz_test
         # in both examples/robot_repo and examples/wrist_repo.
         ci_path = os.path.join(
@@ -369,13 +370,6 @@ class DependentTomlTest(unittest.TestCase):
                     ci, pattern,
                     f"CI robot-repo job does not run {CONFIG_FUZZ_TARGET} in "
                     f"{repo}")
-
-        # tools/prepush.sh runs the same target in both dependent repositories.
-        with open(os.path.join(REPO_ROOT, "tools", "prepush.sh"),
-                  encoding="utf-8") as f:
-            prepush = f.read()
-        self.assertIn("for dependent in robot_repo wrist_repo; do", prepush)
-        self.assertIn(CONFIG_FUZZ_TARGET, prepush)
 
 
 if __name__ == "__main__":
