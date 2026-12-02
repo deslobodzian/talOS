@@ -419,6 +419,22 @@ py_test(
     main = "check_links_test.py",
 )
 
+# python3 tools/check_todo_citations.py (CI: the lint job)
+# Every TODO.md entry a tracked file cites is an open entry of TODO.md;
+# known citations in todo_citations_baseline.txt, which may only shrink.
+# The test runs the script on throwaway git repositories (git must be on
+# PATH).
+py_test(
+    name = "check_todo_citations_test",
+    size = "small",
+    srcs = [
+        "check_todo_citations.py",
+        "check_todo_citations_test.py",
+    ],
+    legacy_create_init = False,
+    main = "check_todo_citations_test.py",
+)
+
 # python3 tools/trace.py --check (CI: the lint job)
 # Every SAFE, CONTRACT and P0 requirement has a tagged test or a cited
 # verification; gaps are listed with their TODO item in trace_waivers.txt.
@@ -631,7 +647,7 @@ py_test(
 # tools/source_lints.sh [--base REV] (CI's lint job, tools/prepush.sh's
 # source-lints step) runs the lints that need no Bazel. The test runs it, with
 # the real lints, against a throwaway repository that breaks one at a time.
-# Over 5 s: runs the script (nine lint processes) and git in a temporary
+# Over 5 s: runs the script (ten lint processes) and git in a temporary
 # repository for each of about a dozen cases; integration lane.
 py_test(
     name = "source_lints_test",
@@ -645,6 +661,7 @@ py_test(
         "check_links.py",
         "check_node_matrix.py",
         "check_testing_rules.py",
+        "check_todo_citations.py",
         "check_wire_byte_order.py",
         "lint_test_time.py",
         "source_lints.sh",

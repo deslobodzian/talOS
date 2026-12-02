@@ -22,14 +22,16 @@ import unittest
 
 from python.runfiles import runfiles
 
-STEPS = ("test-time", "testing-rules", "links", "trace", "node-matrix",
-         "deps", "layers-src", "wire-byte-order", "commissioning")
+STEPS = ("test-time", "testing-rules", "links", "todo-citations", "trace",
+         "node-matrix", "deps", "layers-src", "wire-byte-order",
+         "commissioning")
 
 # The script and the lints it runs, with the modules they import.
 TOOLS = ("source_lints.sh", "bazel_query.py", "check_commissioning.py",
          "check_deps_listed.py", "check_layers.py", "check_links.py",
          "check_node_matrix.py", "check_testing_rules.py",
-         "check_wire_byte_order.py", "lint_test_time.py", "trace.py")
+         "check_todo_citations.py", "check_wire_byte_order.py",
+         "lint_test_time.py", "trace.py")
 
 # A repository every lint passes: a bench robot (so the robot roots the
 # node matrix and the layer scan walk exist), the CLI beside its swerve
@@ -48,6 +50,7 @@ CLEAN = {
         '#include "talOS/ipc/publisher.h"\n'
         '#include "talOS/ipc/subscriber.h"\n',
     "MODULE.bazel": 'module(name = "fixture")\n',
+    "TODO.md": "# Backlog\n\n- [ ] **TOOLS" + "-1 — A gap.**\n",
     "README.md": "# Fixture\n\n[methodology](docs/METHODOLOGY.md)\n",
     "docs/METHODOLOGY.md":
         "# Methodology\n\n## 13. Dependencies\n\n"
@@ -66,6 +69,7 @@ VIOLATIONS = {
         "bench/p_test.py": "pass\n",
     },
     "links": {"docs/BROKEN.md": "# Broken\n\n[gone](gone.md)\n"},
+    "todo-citations": {"docs/CITES.md": "# Cites\n\nTOOLS" + "-2\n"},
     "trace": {"tools/tagged_test.py": "# REQ-" + "NOPE-1\npass\n"},
     "node-matrix": {"tools/check_node_matrix_baseline.txt":
                     "bench/gone_test.cc 1\n"},

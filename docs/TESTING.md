@@ -636,7 +636,8 @@ build, reads the build's `.d` files for it).
 `tools/prepush.sh`, the pre-push rung
 ([DEVELOPMENT.md §5](DEVELOPMENT.md#5-verification-ladder)), reproduces
 them. CI's source lints (test time, testing rules (`perf` host qualification
-and `e2e`/`soak` failure artifacts), links, requirement trace, node test
+and `e2e`/`soak` failure artifacts), links, TODO.md citations
+(`tools/check_todo_citations.py`), requirement trace, node test
 matrix, METHODOLOGY.md §13's `bazel_dep` table, `layers-src`
 (`tools/check_layers.py --source-only`), the wire codecs' byte order
 (`tools/check_wire_byte_order.py`), and the RULES.md 4

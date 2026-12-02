@@ -94,7 +94,8 @@ affected tests (docs only) skips the test step: rung 2 is then
 Rung 3 is `tools/prepush.sh [--ref <commit>] [--full]`. It checks the commit out in a
 new worktree under `${TMPDIR:-/tmp}`, makes its tracked files read-only with
 CI's own step, runs CI's source lints (`tools/source_lints.sh`, whose
-header describes each: `test-time`, `testing-rules`, `links`, `trace`
+header describes each: `test-time`, `testing-rules`, `links`,
+`todo-citations` (every TODO.md entry a file cites exists), `trace`
 (requirement trace), `node-matrix`, `deps` (`bazel_dep` listing),
 `layers-src` (`tools/check_layers.py --source-only`), `wire-byte-order`
 (no wire codec copies a host's object representation), `commissioning`) and

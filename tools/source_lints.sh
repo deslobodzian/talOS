@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# The source lints, which need no Bazel and take under a second. CI's
+# The source lints, which need no Bazel. CI's
 # "Source lints (no Bazel)" job and tools/prepush.sh's source-lints step
 # both run this script, so they cannot drift apart.
 #
@@ -21,6 +21,10 @@
 #                sanitizer opt-out tag gives its reason (§8.5)
 #   links        tools/check_links.py: every relative markdown link and
 #                anchor resolves
+#   todo-citations  tools/check_todo_citations.py: every TODO.md entry a
+#                tracked file cites is an open entry there (known citations
+#                in tools/todo_citations_baseline.txt, which may only
+#                shrink)
 #   trace        tools/trace.py --check [--base <rev>]: every SAFE,
 #                CONTRACT and P0 requirement has a tagged test
 #                (docs/TESTING.md §3, docs/DESIGN.md §6; known gaps in
@@ -91,6 +95,7 @@ lint() {  # lint NAME COMMAND...
 lint test-time "$python" tools/lint_test_time.py
 lint testing-rules "$python" tools/check_testing_rules.py
 lint links "$python" tools/check_links.py
+lint todo-citations "$python" tools/check_todo_citations.py
 lint trace "$python" tools/trace.py --check ${base:+--base "$base"}
 lint node-matrix "$python" tools/check_node_matrix.py \
   --baseline tools/check_node_matrix_baseline.txt
