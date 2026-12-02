@@ -1270,6 +1270,43 @@ TEST(SocketRetry, TickSocketLinkRequiresDsAttachedToEnable) {
   EXPECT_EQ(h.gateway.snapshot().flags & hw::kEnabled, 0u);
 }
 
+// The RoboRIO's gate is driver_station::GatewayEnabled, the simulators' gate:
+// for every combination of the Driver Station flag bits, TickSocketLink()
+// ticks the gateway enabled exactly when the expression the link tick held
+// before calling it (attached, enabled, not e-stopped) is true. A gate that
+// ignored the e-stop or attachment bit, or read another bit, fails here.
+// REQ-SAFE-02, REQ-SAFE-10
+TEST(SocketRetry, TickSocketLinkEnablesExactlyWhenAttachedEnabledAndNoEStop) {
+  namespace ds = talos::driver_station;
+  namespace hw = talos::hardware;
+  constexpr auto kOldGate = [](uint32_t flags) {
+    return (flags & ds::kDsAttached) != 0 && (flags & ds::kEnabled) != 0 &&
+           (flags & ds::kEStop) == 0;
+  };
+  constexpr uint32_t kAllFlags = ds::kDsAttached | ds::kFmsAttached |
+                                 ds::kEnabled | ds::kAutonomous | ds::kTeleop |
+                                 ds::kTest | ds::kEStop;
+  static_assert(kAllFlags == 0x7fu, "a new DsFlags bit: widen the sweep");
+
+  SocketLinkHarness h;
+  ASSERT_NE(h.companion.port(), 0);
+  uint64_t now_us = kStartUs;
+  int enabled_count = 0;
+  for (uint32_t flags = 0; flags <= kAllFlags; ++flags) {
+    SCOPED_TRACE(testing::Message() << "flags " << flags);
+    h.Tick(now_us, flags);
+    now_us += kLoopPeriodUs;
+    ASSERT_TRUE(h.socket_retry.open());
+    const bool enabled = (h.gateway.snapshot().flags & hw::kEnabled) != 0;
+    EXPECT_EQ(enabled, kOldGate(flags));
+    EXPECT_EQ(enabled, ds::GatewayEnabled(flags));
+    enabled_count += enabled ? 1 : 0;
+    h.companion.DrainFrames();
+  }
+  // Attached and enabled, not e-stopped, any of the other four bits.
+  EXPECT_EQ(enabled_count, 16);
+}
+
 // REQ-SAFE-25: the first command applied after enable is applied with the
 // loop watchdog already armed, at the latest expiry that command can get
 // (now + command_timeout_us) plus two loop periods. Unarmed (the pre-arm

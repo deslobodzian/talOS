@@ -168,9 +168,7 @@ void TickSocketLink(SocketLinkTickContext& ctx, EndpointLike& endpoint,
   };
 
   if (ctx.socket_retry.open()) {
-    const bool enabled = (mode_flags & driver_station::kDsAttached) != 0 &&
-                         (mode_flags & driver_station::kEnabled) != 0 &&
-                         (mode_flags & driver_station::kEStop) == 0;
+    const bool enabled = driver_station::GatewayEnabled(mode_flags);
     // Pre-arm the watchdog before Endpoint::Tick() when enabled with no active
     // command so a stall inside the first Apply()/ApplyOutputs() after enable,
     // disable or recovery is still neutralized (REQ-SAFE-25).
