@@ -140,6 +140,68 @@ TEST(Replay, PreservesPublishTimeAndDispatchAge) {
   std::remove(path.c_str());
 }
 
+// Registers a latest-value watcher of the sensor topic. The thunk keeps a
+// pointer to the callable, which must outlive the run.
+template <typename Loop, typename Callback>
+void watch_latest(Loop& loop, Callback& callback) {
+  loop.register_watcher(test_topics().sensor, sizeof(EventsTest::SensorMessage),
+                        alignof(EventsTest::SensorMessage),
+                        talos::schema::Of<EventsTest::SensorMessage>(),
+                        make_thunk(&callback), true);
+}
+
+// A latest-value watcher's skipped-message count is an input its handler can
+// act on (a filter that resyncs after lost readings), so a replay hands it the
+// count the live run saw, drain by drain.
+// REQ-OPS-13
+TEST(Replay, HandsALatestValueWatcherTheRecordedDroppedCount) {
+  const auto path = temp_path("dropped");
+  std::vector<Context> recorded;
+  {
+    SimulationEnvironment environment;
+    SimulatedEventLoop<log::LogWriter> loop{environment,
+                                            log::LogWriter{path, "dropped"}};
+    auto on_latest = [&](const Context& context) {
+      recorded.push_back(context);
+    };
+    watch_latest(loop, on_latest);
+    loop.run_for(1ms);
+    // Three bursts the watcher drains once each: it sees the newest message
+    // of each and skips the rest.
+    int id = 0;
+    for (const int burst : {5, 1, 3}) {
+      for (int i = 0; i < burst; ++i) {
+        loop.inject(test_topics().sensor,
+                    EventsTest::SensorMessage{id++, 0.0F, 0.0F});
+      }
+      loop.run_for(1ms);
+    }
+    loop.finish();
+    ASSERT_FALSE(loop.recorder().failed()) << loop.recorder().error();
+  }
+  ASSERT_EQ(recorded.size(), 3u);
+  EXPECT_EQ(recorded[0].dropped, 4u);
+  EXPECT_EQ(recorded[1].dropped, 0u);
+  EXPECT_EQ(recorded[2].dropped, 2u);
+
+  log::LogReader reader{path};
+  ReplayEventLoop<> loop{reader};
+  std::vector<Context> replayed;
+  auto on_latest = [&](const Context& context) { replayed.push_back(context); };
+  watch_latest(loop, on_latest);
+  loop.run();
+  EXPECT_FALSE(loop.diverged());
+  EXPECT_TRUE(loop.reached_exit());
+  ASSERT_EQ(replayed.size(), recorded.size());
+  for (std::size_t i = 0; i < recorded.size(); ++i) {
+    SCOPED_TRACE("drain " + std::to_string(i));
+    EXPECT_EQ(replayed[i].dropped, recorded[i].dropped);
+    EXPECT_EQ(replayed[i].sequence, recorded[i].sequence);
+    EXPECT_EQ(replayed[i].now, recorded[i].now);
+  }
+  std::remove(path.c_str());
+}
+
 // The core guarantee: replaying a log and recording that replay produces the
 // same log again, byte for byte. If any input were left out of the log, or any
 // handler read something the loop did not record, this test would fail. The
