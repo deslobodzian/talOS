@@ -220,11 +220,17 @@ Where RULES.md 12 is read too broadly or too narrowly:
    incomplete` fails the macOS sim tests), the host did not sleep, and the
    graph's CPU demand fits the cores. A test that cannot hold its bound on a
    host fails as unqualified, distinctly from a product failure
-   (`//talOS/bridge:run_timing_test` and
-   `//bench/main_processor:update_p99_perf_test` — both using the shared
+   (`//talOS/bridge:run_timing_test`,
+   `//bench/main_processor:update_p99_perf_test` and
+   `//talOS/events:log_kill_test` — each using the shared
    `StallMeter` helper in `//talOS/process:host_qualification` — record the
    gtest property `host_unqualified="true"` and `[HOST_UNQUALIFIED]` in their
-   failure message). **[enforced: `tools/check_testing_rules.py` (CI lint job
+   failure message). The macOS sanitizer runner
+   fails that gate before the product is judged, so every test depending on
+   the helper carries `no_macos_sanitizer` (its own unit test,
+   `//talOS/process:host_qualification_test`, excepted); the Linux sanitizer
+   legs and the per-push macOS job still run them.
+   **[enforced: `tools/check_testing_rules.py` (CI lint job
    and `tools/prepush.sh` via `tools/source_lints.sh`) requires every
    `perf`-tagged C++ target to depend unconditionally on
    `//talOS/process:host_qualification`, use `StallMeter`, and record

@@ -182,6 +182,7 @@ cc_test(
     data = ["//bench/main_processor/configuration:robot_config"],
     tags = [
         "exclusive",
+        "no_macos_sanitizer",  # host gate (StallMeter) fails on the macOS sanitizer runner
         "perf",
     ],
     deps = [

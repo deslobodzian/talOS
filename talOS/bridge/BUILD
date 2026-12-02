@@ -173,6 +173,7 @@ cc_test(
     tags = [
         "exclusive",
         "integration",
+        "no_macos_sanitizer",  # host gate (StallMeter) fails on the macOS sanitizer runner
     ],
     deps = [
         ":node_lib",
