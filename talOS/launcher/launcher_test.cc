@@ -6012,7 +6012,7 @@ TEST(LauncherGraphTest, ServeRefusalStartsBridgeAndServesSummaryUntilStopped) {
   std::filesystem::remove_all(log_root);
 }
 
-// REQ-OPS-34, REQ-OPS-50, TODO.md DEPLOY-12:
+// REQ-OPS-34, TODO.md DEPLOY-12:
 // 1. Without --serve-refusal, a phase-1 refusal still writes last_refusal.json
 //    and returns 1 immediately without spawning the Studio bridge in refusal
 //    mode (preserving CLI tests like RefusedGraphIsNamedAtOnce).
@@ -6111,7 +6111,7 @@ TEST(LauncherGraphTest,
   }
 }
 
-// REQ-OPS-34, REQ-OPS-50, TODO.md DEPLOY-12: a launcher that does not own the
+// REQ-OPS-34, TODO.md DEPLOY-12: a launcher that does not own the
 // session lock (refused because another launcher holds it, or refused on a
 // pre-lock CLI error) must exit 1 immediately without overwriting an existing
 // <log_root>/last_refusal.json or spawning a refusal studio_bridge (which
