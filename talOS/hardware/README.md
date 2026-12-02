@@ -592,7 +592,8 @@ before this epoch began (at an enable or a disable, for example). Any other
 refused command counts, an earlier-epoch command that drives an output
 included, and so does a command frame whose payload does not decode, which
 `Endpoint::Tick` drops before `Gateway::Accept` (the command in force keeps
-its own expiry). The bridge applies the same superseded-neutral omission to
+its own expiry), unless a decoded command drained in the same tick carries a
+higher or equal frame sequence, whichever arrived first. The bridge applies the same superseded-neutral omission to
 `/hw/status` `identity_rejected_count`: an earlier-nonzero-epoch all-neutral
 request of the same configuration, boot, and device ownership with an
 admissible observation age, arriving before that subsystem has had a request

@@ -1293,6 +1293,68 @@ TEST(Endpoint, CountsACommandWhosePayloadDoesNotDecode) {
   EXPECT_EQ(backend.applied, applied);
 }
 
+// Of one tick's command frames only the highest sequence is judged: an
+// undecodable frame drained with a decoded command of a higher or equal
+// sequence is superseded and not counted, one of a higher sequence is,
+// whichever of the two arrived first; the decoded command is applied either
+// way.
+// REQ-SAFE-17
+TEST(Endpoint, CountsAnUndecodableCommandWhateverItsArrivalOrder) {
+  FakeBackend backend;
+  Gateway gateway{backend, 3017};
+  ASSERT_TRUE(gateway.Reconfigure(SwerveConfig(true)));
+  gateway.Tick(1000, true);
+  Endpoint endpoint{gateway};
+  Companion companion;
+  ASSERT_TRUE(companion.Connect(endpoint));
+  const auto send = [&](uint64_t sequence, bool undecodable) {
+    std::array<uint8_t, kMaxCommandSize + 1> bytes{};
+    auto size =
+        Encode(Request(gateway), std::span{bytes}.first(kMaxCommandSize));
+    EXPECT_GT(size, 0u);
+    if (undecodable) ++size;  // One trailing byte: Decode refuses it.
+    companion.set_next_send_sequence(sequence);
+    EXPECT_EQ(
+        companion.SendFrame(protocol::FrameType::kHardwareCommand,
+                            protocol::kFlagNone, 1000, bytes.data(), size),
+        protocol::UdpStatus::kOk);
+  };
+  uint64_t next = 10;
+  for (const int offset : {-1, 0, 1}) {
+    for (const bool undecodable_first : {true, false}) {
+      const uint64_t expected = offset > 0 ? 1 : 0;
+      // Only a tick that drained both frames judges; a pair split across
+      // ticks is drained and sent again with fresh sequences.
+      ASSERT_TRUE(Eventually([&] {
+        const uint64_t good = next;
+        const uint64_t bad = good + offset;
+        next += 3;
+        const uint64_t received = endpoint.udp_stats().received_frames;
+        const uint64_t rejected =
+            gateway.snapshot().counters.rejected_command_count;
+        if (undecodable_first) send(bad, true);
+        send(good, false);
+        if (!undecodable_first) send(bad, true);
+        EXPECT_EQ(endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
+        if (endpoint.udp_stats().received_frames - received != 2) {
+          EXPECT_TRUE(Eventually([&] {
+            EXPECT_EQ(endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
+            return endpoint.udp_stats().received_frames - received >= 2;
+          }));
+          return HasFailure();
+        }
+        const auto state = gateway.snapshot();
+        EXPECT_EQ(state.counters.rejected_command_count - rejected, expected)
+            << "offset " << offset << ", undecodable first "
+            << undecodable_first;
+        EXPECT_EQ(state.last_command_sequence, good);
+        EXPECT_TRUE(endpoint.drained().accepted);
+        return true;
+      }));
+    }
+  }
+}
+
 // Encode(state, buffer_) returns 0 when a State cannot be encoded (e.g. an
 // unknown GatewayProgram). Endpoint::Tick must not transmit a 0-byte
 // kHardwareState frame on the wire, and must keep sending normally once the

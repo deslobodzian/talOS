@@ -129,7 +129,10 @@ class Endpoint {
     // command; one the highest sequence alone would have picked is still
     // shown to Accept first, which counts it and changes nothing else.
     // Refused frames never advance the gateway's sequence memory either
-    // (Accept records a sequence only on acceptance).
+    // (Accept records a sequence only on acceptance). A frame whose payload
+    // does not decode is a refused command unless a decoded command of a
+    // higher or equal sequence in the same batch supersedes it, judged after
+    // the whole batch so that arrival order does not change the count.
     bool have_command = false;
     uint64_t command_sequence = 0;
     Command newest;
@@ -140,6 +143,8 @@ class Endpoint {
     uint64_t highest_sequence = 0;
     bool highest_refused = false;
     std::optional<CommandIdentity> identity;
+    std::array<uint64_t, kReceiveBudget> undecodable_sequences{};
+    std::size_t undecodable_count = 0;
     last_receive_status_ = protocol::UdpStatus::kOk;
     last_receive_error_ = 0;
     for (int i = 0; i < kReceiveBudget; ++i) {
@@ -247,10 +252,8 @@ class Endpoint {
       const uint64_t sequence = frame.header.sequence;
       Command command;
       if (!Decode({frame.payload, frame.payload_size}, command)) {
-        // Refused before Accept could see it: still a refused command,
-        // unless a decoded one of a higher or equal sequence came first.
-        if (!have_highest || sequence > highest_sequence)
-          gateway_.CountUndecodableCommand();
+        // Refused before Accept could see it; counted after the batch.
+        undecodable_sequences[undecodable_count++] = sequence;
         continue;
       }
       contact_.command_us = now_us;
@@ -275,6 +278,10 @@ class Endpoint {
         have_command = true;
         command_sequence = sequence;
       }
+    }
+    for (std::size_t i = 0; i < undecodable_count; ++i) {
+      if (!have_highest || undecodable_sequences[i] > highest_sequence)
+        gateway_.CountUndecodableCommand();
     }
     drained_ = {};
     // Before the applied one, so Accept judges it in the same gateway state
