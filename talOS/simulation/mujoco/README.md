@@ -49,14 +49,17 @@ a tick whose plant time rounds to no step: the Driver Station's
 mode (its mode bits only while one is attached), the gateway's enable
 (`driver_station::GatewayEnabled`: attached, enabled and not e-stopped),
 the FMS alliance and the schedule clock once it has started
-(`--mode-schedule`, `--schedule-start-file`). The Driver Station packets carry the game's match time and game message as of the
-tick they are sent on, after its steps (the gateway's `Stamp` hook); with
-no game they carry 0 and an empty message. After each tick the program
-writes `/sim/state/match` (`sim.MatchState`, `talOS/hardware/sim.fbs`): the
-game's report, the tick's node-clock time as `sample_time_ns` (the clock
-`/sim/state` is stamped on, at the tick's start where `/sim/state` reads it
-after the tick) and the scripted shooters' launches as
-`shots_count`; with no game, period None and zero counts but the shots.
+(`--mode-schedule`, `--schedule-start-file`). The Driver Station packets
+carry the game's match time and game message as of the tick they are sent
+on, after its steps (the gateway's `Stamp` hook); with no game they carry
+0 and an empty message. After each tick the program writes
+`/sim/state/match` (`sim.MatchState`, `talOS/hardware/sim.fbs`): the
+game's report, the tick's node-clock time as `sample_time_ns` (the sample
+time of the tick's State and of a Driver Station packet sent on it;
+`/sim/state` of the same tick carries that less the plant's lag, up to
+half a step, [`sim_gateway`](../README.md#true-world-and-injected-odometry-error))
+and the scripted shooters' launches as `shots_count`; with no game, period
+None and zero counts but the shots.
 The topic is declared whatever the config, so the launcher's `--describe`
 probe and the run agree. The same model, config, seed and tick times give
 the same States and the same `/sim/state/match`.
