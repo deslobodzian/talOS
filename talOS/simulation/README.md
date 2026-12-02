@@ -58,6 +58,12 @@ passes both flags from the ports it gives the bridge (the config's, or its
 own `--remote-port` and `--local-port`), so neither a launched nor a
 hand-run simulator needs a port argument written by hand, unless the launch
 overrides the config's ports.
+`--describe` prints the gateway's endpoint description (JSON) on stdout and
+exits without opening a socket; it is the launcher's probe, which adds
+`--sim` under a `--sim` launch (`--sim` is accepted only with
+`--describe`). `--session-id N`, an unsigned decimal integer the launcher
+passes, tags the gateway's live registry row with the session (0 when
+omitted).
 The schedules and `--duration-s` count from one time zero on the
 main-processor node clock (`talos::event::Poller::now()`: `CLOCK_MONOTONIC` on
 Linux, `CLOCK_MONOTONIC_RAW` on macOS, which counts host sleep). By default it
