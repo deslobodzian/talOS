@@ -2766,9 +2766,12 @@ def _main_repo_label(pkg, label):
 # read from their definitions: talos_bundle (a rule whose only provider is
 # DefaultInfo: the bundle directory and its run script), talos_graph_test
 # and talos_sim (macros over a py_test or py_binary, a genrule and a
-# private _talos_config_sources rule that returns an empty DefaultInfo),
-# talos_sim_test, and config_source_test (an analysis test rule; it returns
-# AnalysisTestResultInfo). A kind not listed, or a listed name loaded from
+# private _talos_config_sources rule whose DefaultInfo holds at most the
+# stamp of its generated-directory check), talos_sim_test, and
+# config_source_test's two (config_source_test, an analysis test rule that
+# returns AnalysisTestResultInfo, and config_source_tree, a fixture rule
+# that writes a directory of empty files and returns only DefaultInfo). A
+# kind not listed, or a listed name loaded from
 # another file, fails closed: a macro may make a library.
 def _rules_cc(kind):
     return (None, "@rules_cc//cc:defs.bzl", f"@rules_cc//cc:{kind}.bzl")
@@ -2784,6 +2787,7 @@ RULE_SOURCES = {
     "cc_shared_library": _rules_cc("cc_shared_library"),
     "cc_test": _rules_cc("cc_test"),
     "config_source_test": ("//talOS/build:config_source_test.bzl",),
+    "config_source_tree": ("//talOS/build:config_source_test.bzl",),
     "copy_to_bin": ("@aspect_bazel_lib//lib:copy_to_bin.bzl",),
     "exports_files": (None,),
     "filegroup": (None,),

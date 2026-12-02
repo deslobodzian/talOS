@@ -3336,11 +3336,11 @@ class PublicLibraryDepsTest(unittest.TestCase):
         load = ('load("//talOS/build:contract.bzl", "talos_bundle", '
                 '"talos_graph_test")\n'
                 'load("//talOS/build:config_source_test.bzl", '
-                '"config_source_test")\n')
+                '"config_source_test", "config_source_tree")\n')
         public = ('    visibility = ["//visibility:public"],\n'
                   '    deps = ["//talOS/rtms"],\n)\n')
         for kind in ("talos_bundle", "talos_graph_test",
-                     "config_source_test"):
+                     "config_source_test", "config_source_tree"):
             with self.subTest(kind):
                 failures, out = run_public_library_deps(extra={
                     "talOS/build/testdata/config_source/BUILD":
