@@ -240,6 +240,18 @@ threads, which the library creates, each call it from a task
 (`EnsureBackgroundWorkerPool`). Threads a Python node starts have no such
 call: start none whose work is unbounded.
 
+A library may start a thread pool of its own from the thread that first needs
+it, and on Linux the pool's threads take that thread's nice value (and
+`SCHED_OTHER`, by the reset above, when it is a realtime loop). OpenCV does:
+in `talOS/vision` only converting an RGB, BGR or BGRA frame to gray starts
+its pool (gray, YUYV and MJPEG capture never do). So call an
+image-processing library from a worker thread that called
+`ConfigureBackgroundThread()`, never from `update()` (RULES.md 3): on Linux
+a pool created from that worker inherits its background priority, and one
+created from any other thread does not. A Python node's numpy, on Linux,
+starts its BLAS threads when the node imports it, before its loop goes
+realtime, so they run at the priority the process started with.
+
 A Python node's `update()` also needs the interpreter lock, which a worker
 thread holding it gives up only at the switch interval
 (`sys.getswitchinterval()`, 5 ms) or, inside one C call that keeps the lock,
