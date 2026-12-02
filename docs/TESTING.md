@@ -453,7 +453,9 @@ the host can run it. It is never noise.
    host, the host is unqualified for that test (§6.7).
 5. **A sanitizer changes time, not truth.** A test that fails only under a
    sanitizer by timeout either has a wall-clock wait (wrong tier) or needs
-   `no_asan`/`no_tsan`/`no_macos_sanitizer` with the reason on the same line.
+   `no_asan`/`no_tsan`/`no_macos_sanitizer` with its reason in a comment on
+   the tag's line or directly above it (above the `tags` list that holds it
+   included).
 
 ## 9. Lanes and CI
 
