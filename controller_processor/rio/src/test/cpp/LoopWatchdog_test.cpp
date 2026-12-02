@@ -48,8 +48,7 @@ class RecordingOutputs final : public talos::rio::WatchdogOutputs {
 
 // The poll period talOS/hardware/README.md "RoboRIO" states ("checks every
 // 5 ms"): the watchdog acts within it of a deadline passing, the margin
-// REQ-SAFE-25 holds the program to.
-// REQ-SAFE-25
+// the program is held to by REQ-SAFE-25.
 static_assert(LoopWatchdog::kPollPeriod == std::chrono::milliseconds{5});
 
 // A deadline after a 100 ms command expiry. Robot.cpp beats the expiry plus

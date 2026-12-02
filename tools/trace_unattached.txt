@@ -18,7 +18,6 @@ controller_processor/rio/gradlew_test.py REQ-CONTRACT-30 1
 controller_processor/rio/gradlew_test.py REQ-DEV-30 1
 controller_processor/rio/gradlew_test.py REQ-OPS-25 1
 controller_processor/rio/rio_loop_netcomm_test.py REQ-RT-24 1
-controller_processor/rio/src/test/cpp/LoopWatchdog_test.cpp REQ-SAFE-25 2
 examples/robot_repo/bundle_install_test.py REQ-DEV-30 1
 examples/robot_repo/bundle_install_test.py REQ-OPS-47 1
 examples/robot_repo/bundle_install_test.py REQ-OPS-50 1
