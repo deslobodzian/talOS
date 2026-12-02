@@ -179,7 +179,8 @@ TEST(MujocoGatewayExtension, RobotStartsAtTheFlagElseTheConfigsPose) {
 
 // REQ-DEV-40: the match input a tick shows the rules is the Driver Station's
 // mode (its bits only while one is attached), the gateway's own enable
-// (enabled and not e-stopped), the FMS alliance and the schedule clock.
+// (driver_station::GatewayEnabled: attached, enabled and not e-stopped), the
+// FMS alliance and the schedule clock.
 TEST(MujocoGatewayExtension, MatchInputIsTheTicksDriverStation) {
   namespace ds = driver_station;
   using Mode = MatchInput::Mode;
@@ -222,11 +223,11 @@ TEST(MujocoGatewayExtension, MatchInputIsTheTicksDriverStation) {
        ds::Alliance::kRed,
        7,
        {Mode::kTeleop, true, true, true, 7}},
-      {"no Driver Station: no mode",
+      {"no Driver Station: no mode, not enabled",
        ds::kEnabled | ds::kTeleop,
        ds::Alliance::kBlue,
        7,
-       {Mode::kNone, true, false, true, 7}},
+       {Mode::kNone, false, false, true, 7}},
       {"test and autonomous: test",
        kOn | ds::kTest | ds::kAutonomous,
        ds::Alliance::kBlue,

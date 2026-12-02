@@ -47,9 +47,9 @@ rules get the tick's match input (`MatchInputOf`), and observe it at once
 (`WorldRules::ObserveMatch`), so the period and match time follow it even on
 a tick whose plant time rounds to no step: the Driver Station's
 mode (its mode bits only while one is attached), the gateway's enable
-(enabled and not e-stopped), the FMS alliance and the schedule clock once
-it has started (`--mode-schedule`, `--schedule-start-file`). The Driver
-Station packets carry the game's match time and game message as of the
+(`driver_station::GatewayEnabled`: attached, enabled and not e-stopped),
+the FMS alliance and the schedule clock once it has started
+(`--mode-schedule`, `--schedule-start-file`). The Driver Station packets carry the game's match time and game message as of the
 tick they are sent on, after its steps (the gateway's `Stamp` hook); with
 no game they carry 0 and an empty message. After each tick the program
 writes `/sim/state/match` (`sim.MatchState`, `talOS/hardware/sim.fbs`): the

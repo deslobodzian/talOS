@@ -275,6 +275,22 @@ TEST(ModeTrackerTest, SteadyHardwareTicksKeepThePublishedGeneration) {
   EXPECT_EQ(Stamp(tracker, 40000, kTeleopEnabled), 20000u);
 }
 
+// REQ-SAFE-02: a gateway is enabled only while a Driver Station is attached
+// and enables it; an e-stop disables it even with kEnabled still set. Each
+// bit is pinned on both sides of the gate.
+TEST(GatewayEnabledTest, RequiresAttachedEnabledAndNoEStop) {
+  constexpr uint32_t kOn = kDsAttached | kEnabled;
+  for (const uint32_t mode : {uint32_t{0}, uint32_t{kAutonomous},
+                              uint32_t{kTeleop}, uint32_t{kTest}}) {
+    SCOPED_TRACE(mode);
+    EXPECT_TRUE(GatewayEnabled(kOn | mode));
+    EXPECT_TRUE(GatewayEnabled(kOn | mode | kFmsAttached));
+    EXPECT_FALSE(GatewayEnabled(kEnabled | mode));
+    EXPECT_FALSE(GatewayEnabled(kDsAttached | mode));
+    EXPECT_FALSE(GatewayEnabled(kOn | mode | kEStop));
+  }
+}
+
 // REQ-SAFE-10
 TEST(ModeTrackerTest, DetachedDriverStationShowsNoMode) {
   // Bench, RoboRIO 2026 image, no Driver Station attached: WPILib's HAL

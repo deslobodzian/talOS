@@ -363,8 +363,7 @@ struct GameAssembly {
         index >= kTeleopFromTick ? 1.5 + 0.5 * std::sin(index / 15.0) : 0.0,
         0.0};
     gateway->Accept(command, sequence++, last_us);
-    gateway->Tick(now_us, (station.fms.flags & ds::kEnabled) != 0 &&
-                              (station.fms.flags & ds::kEStop) == 0);
+    gateway->Tick(now_us, ds::GatewayEnabled(station.fms.flags));
     extension.Stamp(stamp);
     out.stamp = stamp;
     extension.AfterTick(now_us);

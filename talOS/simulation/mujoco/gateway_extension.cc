@@ -367,9 +367,9 @@ MatchInput MatchInputOf(const TickInput& tick) {
   if (tick.driver_station != nullptr) {
     namespace ds = driver_station;
     const uint32_t flags = tick.driver_station->fms.flags;
-    // The gateway's enable (gateway_main.cc GatewayEnabled), and the mode a
-    // Driver Station shows (its bits only while one is attached).
-    input.enabled = (flags & ds::kEnabled) != 0 && (flags & ds::kEStop) == 0;
+    // The gateway's own enable, and the mode a Driver Station shows (its
+    // bits only while one is attached).
+    input.enabled = ds::GatewayEnabled(flags);
     const uint32_t shown = ds::ShownFlags(flags);
     if ((shown & ds::kTest) != 0) {
       input.mode = MatchInput::Mode::kTest;

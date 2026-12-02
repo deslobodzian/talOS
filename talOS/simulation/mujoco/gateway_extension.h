@@ -58,8 +58,9 @@ constexpr uint32_t PiecesEveryTicks(uint32_t period_us) {
 
 // The match input a tick shows the world rules: the Driver Station's mode
 // (its mode bits only while one is attached; test before autonomous before
-// teleop), the gateway's enable (enabled and not e-stopped), the FMS
-// alliance, and the schedule clock once it has started.
+// teleop), the gateway's enable (driver_station::GatewayEnabled: attached,
+// enabled and not e-stopped), the FMS alliance, and the schedule clock once
+// it has started.
 MatchInput MatchInputOf(const TickInput& tick);
 
 // Finds each field model in the Bazel runfiles of the program started as

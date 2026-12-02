@@ -65,20 +65,6 @@ constexpr const char* kUsage =
 // Shared-memory slot contract: docs/DATA_FLOW.md.
 static_assert(sizeof(geometry::OdometrySample) == 56);
 
-// REQ-SAFE-02: matches the RoboRIO program's enable gate (SocketLinkTick.h):
-// enabled only while a Driver Station is attached, and e-stop disables the
-// gateway even if kEnabled is still set in the control word.
-constexpr bool GatewayEnabled(uint32_t ds_flags) {
-  return (ds_flags & ds::kDsAttached) != 0 && (ds_flags & ds::kEnabled) != 0 &&
-         (ds_flags & ds::kEStop) == 0;
-}
-static_assert(GatewayEnabled(ds::kDsAttached | ds::kEnabled | ds::kTeleop));
-static_assert(!GatewayEnabled(ds::kEnabled | ds::kTeleop));
-static_assert(!GatewayEnabled(ds::kDsAttached | ds::kEnabled | ds::kTeleop |
-                              ds::kEStop));
-static_assert(!GatewayEnabled(ds::kDsAttached | ds::kTeleop));
-static_assert(!GatewayEnabled(ds::kDsAttached | ds::kEStop));
-
 // Next loop deadline on the node clock after a tick finishes at `end`, with
 // `deadline` the previous deadline and `period` the configured tick period.
 // While each tick finishes on time, advancing by `period` keeps phase; after a
@@ -846,7 +832,7 @@ int Run(int argc, char** argv,
       }
       if (socket_open) {
         const auto tick_status =
-            endpoint.Tick(now, GatewayEnabled(driver_station.fms.flags));
+            endpoint.Tick(now, ds::GatewayEnabled(driver_station.fms.flags));
         const bool tick_broken =
             endpoint.receive_needs_reopen() ||
             (tick_status == talos::protocol::UdpStatus::kSocketError &&

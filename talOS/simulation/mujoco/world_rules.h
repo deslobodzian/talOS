@@ -19,7 +19,7 @@ namespace talos::simulation::mujoco {
 struct MatchInput {
   enum class Mode : uint8_t { kNone, kAutonomous, kTeleop, kTest };
   Mode mode{Mode::kNone};
-  bool enabled{false};       // the gateway's enable (enabled, not e-stopped)
+  bool enabled{false};       // driver_station::GatewayEnabled of the flags
   bool red_alliance{false};  // fms.alliance
   bool scheduled{false};     // false until the schedules' time zero is reached
   uint64_t schedule_us{0};   // since that time zero
