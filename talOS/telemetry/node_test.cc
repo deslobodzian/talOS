@@ -1531,7 +1531,7 @@ TEST(TelemetryMatrix, BadParameterFailsConstruction) {
   const std::string overlong_label_str(
       telemetry_wire::kMaxDictionaryStringBytes + 1, 'a');
 
-  // REQ-OPS-38: a 256-byte label is accepted at Telemetry construction.
+  // A 256-byte label is accepted at Telemetry construction.
   {
     Sim sim = Sim::FromToml(R"(
 [robot]
@@ -1559,8 +1559,8 @@ from = "autonomous.exact_len"
     EXPECT_EQ(dict.at("shooter/status/routine_index")->labels,
               (std::vector<std::string>{max_label_str}));
   }
-  // REQ-OPS-38: ApplyLabelSpecs accepts a signed integer (ChannelKind_Int)
-  // channel, not only unsigned integers.
+  // ApplyLabelSpecs accepts a signed integer (ChannelKind_Int) channel, not
+  // only unsigned integers.
   {
     Sim sim = Sim::FromToml(R"(
 [robot]
@@ -1587,8 +1587,8 @@ from = "autonomous.routines"
     EXPECT_EQ(dict.at("signed_int/state/mode_index")->labels,
               (std::vector<std::string>{"preload", "none", "taxi"}));
   }
-  // REQ-OPS-38: non-array `labels` and non-table elements inside `labels` are
-  // refused naming `labels` and `labels[0]`.
+  // Non-array `labels` and non-table elements inside `labels` are refused
+  // naming `labels` and `labels[0]`.
   struct RawLabelsCase {
     const char* what;
     const char* body;
@@ -1617,8 +1617,8 @@ node = "//talOS/telemetry:node"
           << error.what();
     }
   }
-  // REQ-OPS-38: an .fbs enum channel already carries labels from reflection
-  // and must be refused with "already has labels", not overwritten.
+  // An .fbs enum channel already carries labels from reflection and must be
+  // refused with "already has labels", not overwritten.
   {
     Sim sim = Sim::FromToml(R"(
 [robot]

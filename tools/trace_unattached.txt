@@ -12,7 +12,6 @@ talOS/configuration/config_test.cc REQ-SAFE-26 1
 talOS/events/log/log_kill_test.cc REQ-OPS-31 1
 talOS/node/node_test.cc REQ-SAFE-14 1
 talOS/rtms/wake_test.cc REQ-RT-19 1
-talOS/telemetry/node_test.cc REQ-OPS-38 4
 tools/check_commissioning_test.py REQ-DEV-33 1
 tools/check_commissioning_unit_test.py REQ-DEV-33 1
 tools/check_deps_listed_test.py REQ-DEV-34 1
