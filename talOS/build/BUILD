@@ -11,6 +11,7 @@ load(
     "talos_sim_test",
     "talos_topic_problem",
 )
+load(":hosted_framework_test.bzl", "hosted_framework_test")
 
 exports_files([
     "contract.bzl",
@@ -259,6 +260,17 @@ py_test(
     },
     legacy_create_init = False,
     deps = ["@rules_python//python/runfiles"],
+)
+
+# unit (REQ-DEV-09): libtalos_node.so exports every library it links, and a
+# talos_cc_shared_node listing framework libraries (roots of that library
+# and ones it reaches through them) analyses and links each from it, not a
+# second copy; a library the framework linked but did not export would fail
+# the hosted library's analysis, naming it.
+hosted_framework_test(
+    name = "hosted_framework_test",
+    framework = "//talOS/node_api:libtalos_node.so",
+    hosted = "//talOS/build/testdata/hosted_framework:libhosted.so",
 )
 
 # talos_messages' schema step: the field-name lint and the C++/Python
