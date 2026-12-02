@@ -26,7 +26,7 @@
 #include "bridge/topics.h"
 #include "talOS/bridge/in_process_gateway.h"
 #include "talOS/bridge/node.h"
-#include "talOS/bridge/node_test_support.h"
+#include "talOS/bridge/trust_test_support.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/hardware/config_wire.h"

@@ -58,14 +58,31 @@ cc_binary(
     ],
 )
 
-# The bridge and fake gateway on loopback ports, the test configs, and the
-# frames the two ends exchange, for the test targets below.
+# The trust config and the requests, States and commands the bridge and
+# gateway exchange, with no wait: all trust_test takes, so the fast lane
+# compiles no real-clock wait (docs/TESTING.md §2).
+cc_library(
+    name = "trust_test_support",
+    testonly = True,
+    hdrs = ["trust_test_support.h"],
+    deps = [
+        "//talOS/configuration",
+        "//talOS/hardware:codecs",
+        "//talOS/hardware:config",
+        "//talOS/ipc",
+    ],
+)
+
+# The bridge and fake gateway on loopback ports and the waits for the frames
+# the two ends exchange, which read the real clock: for the integration tests
+# below.
 cc_library(
     name = "node_test_support",
     testonly = True,
     hdrs = ["node_test_support.h"],
     deps = [
         ":node_lib",
+        ":trust_test_support",
         "//talOS/configuration",
         "//talOS/ipc",
         "//talOS/protocol",
@@ -98,7 +115,7 @@ cc_test(
         ":in_process_gateway",
         ":messages",
         ":node_lib",
-        ":node_test_support",
+        ":trust_test_support",
         "//talOS/configuration",
         "//talOS/driver_station",
         "//talOS/hardware",
