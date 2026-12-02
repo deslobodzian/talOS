@@ -414,12 +414,20 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   - a message published during the wake-up latency past a deadline and
     drained live before that timer is published, and stamped, at the
     deadline, and a watcher that is not prompt, in a drain after one at a
-    later instant, is stamped with that instant;
+    later instant, is stamped with that instant. The first is handled at
+    the deadline with the deadline as its publish time, earlier than live,
+    so its age is not the one it had live, when handled or after: a
+    `Subscription::age()` or `fresh()` judged within a wake-up latency of
+    `command_timeout_us` can give the other answer on replay (fresh when
+    handled where it was stale live, stale later where it was fresh);
   - a watcher of a topic the program also sends sees what the replayed
     program sends, not what the log recorded;
-  - a watcher that took only the newest message sees no skipped message, so
-    its dropped count is zero, and the sequences it sees are the replay
-    transport's, not the recorded ones;
+  - a watcher that takes only the newest message does not get its live
+    dropped count (`Context::dropped`) or sequences (`Context::sequence`):
+    both are the replay transport's, not the recorded ones. A message it
+    skipped live is not fed unless another watcher of its topic received
+    it, so its dropped count counts only those (zero when it is the
+    topic's only watcher);
   - a topic watched twice whose sequence watcher stopped at its cap in a
     drain in which its latest-value watcher took a later message replays
     with the drains after it holding other counts;
