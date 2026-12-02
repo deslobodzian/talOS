@@ -2568,11 +2568,14 @@ TEST(Gateway, RepeatedConfigurationPushIsIdempotent) {
   EXPECT_EQ(backend.configure_calls, configures + 1);
   EXPECT_NE(g.snapshot().epoch, epoch);
 }
-// While a device restore runs, its worker owns the devices: every push is
-// refused, an identical one while enabled included, until PollRestore ends it.
+// While a device restore runs, its worker owns the devices: a changed push is
+// refused, disabled too, until PollRestore ends it. An identical push touches
+// no device, so it succeeds, enabled or not, and the restore runs on.
 // REQ-SAFE-21
-TEST(Gateway, IdenticalEnabledPushIsRefusedWhileARestoreRuns) {
+TEST(Gateway, OnlyAnIdenticalPushSucceedsWhileARestoreRuns) {
   const auto config = SwerveConfig(true);
+  auto changed = config;
+  changed.motors[0].slots[0].p = 1.0;
   FakeBackend backend;
   Gateway g{config, backend, 1};
   g.Tick(1000, true);
@@ -2581,14 +2584,28 @@ TEST(Gateway, IdenticalEnabledPushIsRefusedWhileARestoreRuns) {
   g.Tick(2000, true);  // Finds the reset and begins its restore.
   ASSERT_EQ(backend.restoring_ids, std::vector<uint16_t>{config.motors[0].id});
   const int configures = backend.configure_calls;
-  EXPECT_FALSE(g.Reconfigure(config));
-  EXPECT_FALSE(g.BeginReconfigure(config));
-  EXPECT_EQ(backend.configure_calls, configures);
-  g.Tick(3000, true);  // Still restoring.
-  EXPECT_FALSE(g.Reconfigure(config));
-  g.Tick(4000, true);  // The restore ends.
+  const int neutrals = backend.neutral;
+  const auto epoch = g.snapshot().epoch;
   EXPECT_TRUE(g.Reconfigure(config));
+  EXPECT_TRUE(g.BeginReconfigure(config));
+  EXPECT_FALSE(g.configuring());
+  EXPECT_EQ(backend.neutral, neutrals);
+  EXPECT_EQ(g.snapshot().epoch, epoch);
+  g.Tick(3000, false);  // Disabled, still restoring.
+  EXPECT_FALSE(g.Reconfigure(changed));
+  EXPECT_FALSE(g.BeginReconfigure(changed));
+  EXPECT_EQ(g.config(), config);
   EXPECT_EQ(backend.configure_calls, configures);
+  g.Tick(4000, false);  // The restore ends.
+  EXPECT_EQ(g.restore_attempt_count(), 1u);
+  EXPECT_EQ(std::count_if(backend.calls.begin(), backend.calls.end(),
+                          [](const auto& call) {
+                            return call.kind ==
+                                   FakeBackend::Call::kRestoreFinished;
+                          }),
+            1);
+  EXPECT_TRUE(g.Reconfigure(changed));
+  EXPECT_EQ(backend.configure_calls, configures + 1);
 }
 // REQ-SAFE-21: a config change applies only while disabled
 TEST(Gateway, ReconfigurationRequiresDisabledOperation) {

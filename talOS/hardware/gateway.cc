@@ -131,8 +131,9 @@ Gateway::Gateway(Backend& backend, uint64_t boot_id) : backend_{backend} {
   backend_.Neutral();
 }
 bool Gateway::Reconfigure(const Config& config) {
-  if (restoring_ || configuring_) return false;
-  // Repeated pushes never touch devices, including after a restart enabled.
+  if (configuring_) return false;
+  // Repeated pushes never touch devices, including after a restart enabled
+  // and while a restore's worker owns the devices it restores.
   if (configured_ && config == config_) {
     if (enabled_ && fault_) return false;
     fault_ = false;
@@ -140,6 +141,7 @@ bool Gateway::Reconfigure(const Config& config) {
     config_error_.reset();
     return true;
   }
+  if (restoring_) return false;
   if (enabled_) {
     RecordEnabledRefusal(config);
     return false;
@@ -163,8 +165,9 @@ bool Gateway::Reconfigure(const Config& config) {
 }
 
 bool Gateway::BeginReconfigure(const Config& config) {
-  if (configuring_ || restoring_) return false;
+  if (configuring_) return false;
   if (configured_ && config == config_) return Reconfigure(config);
+  if (restoring_) return false;
   if (enabled_) {
     RecordEnabledRefusal(config);
     return false;

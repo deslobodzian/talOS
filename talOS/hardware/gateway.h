@@ -146,9 +146,11 @@ class Gateway {
   // only: nothing in the gateway or the bridge acts on it.
   void SetBuild(const GatewayBuild& build) { state_.build = build; }
   // Replaces the active hardware configuration. Safe-reconfiguration rules:
-  // - Changed configurations require disabled operation.
-  // - Identical pushes succeed even while enabled without device traffic or
-  //   an epoch change, and clear the apply-failure latch.
+  // - Changed configurations require disabled operation and no device
+  //   restore in progress.
+  // - Identical pushes succeed even while enabled (unless faulted) or while a
+  //   device restore runs, without device traffic or an epoch change, and
+  //   clear the apply-failure latch.
   // - Neutralizes outputs via Backend::Neutral() BEFORE Backend::Configure()
   //   so no stale setpoint survives a device change; a successful change
   //   invalidates outstanding commands by advancing the epoch.

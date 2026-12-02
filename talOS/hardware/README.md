@@ -35,8 +35,11 @@ while enabled, `hardware gateway refused configuration <new> while enabled
 with none in force; `Gateway::last_enabled_refusal()`, posted by the
 program's `LoopConsole`), and the bridge pushes again, backing off to once
 every 2 s. Identical pushes may succeed while enabled
-without device traffic, but not while faulted or while
-configuration/restoration is pending.
+without device traffic, and while a device restore runs, but not while
+enabled and faulted or while a configure is pending. A changed
+configuration pushed while a device restore runs is refused, disabled or
+not, with the reason `Backend configuration failed`; the bridge pushes it
+again.
 
 The RoboRIO atomically and durably (synced file, rename, synced directory)
 saves acknowledged configuration bytes, tagged with the magic `TALOSCFG`

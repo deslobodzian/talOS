@@ -673,6 +673,35 @@ TEST(Endpoint, RestoredGatewayAcknowledgesIdenticalConfigWhileEnabled) {
   EXPECT_TRUE(gateway.Accept(Request(gateway), 1, 2000));
 }
 
+// REQ-SAFE-21: an identical push touches no device, so one that arrives
+// while a device restore runs (a bridge restarted while a motor is
+// missing) is acknowledged as applied, not as a backend failure (which the
+// bridge reports as not configured), and leaves the restore running.
+TEST(Endpoint, IdenticalPushDuringARestoreIsAcknowledged) {
+  const auto config = SwerveConfig(true);
+  FakeBackend backend;
+  Gateway gateway{config, backend, 3011};
+  gateway.Tick(1000, true);
+  backend.resets = {config.motors[0].id};
+  backend.pending_ticks = 1000000;  // The restore outlasts the push.
+  gateway.Tick(1500, true);
+  ASSERT_EQ(backend.restoring_ids, std::vector<uint16_t>{config.motors[0].id});
+  const auto configure_calls = backend.configure_calls;
+  Endpoint endpoint{gateway};
+  Companion companion;
+  ASSERT_TRUE(companion.Connect(endpoint));
+  const auto ack = PushConfig(endpoint, gateway, companion, config, true);
+  ASSERT_TRUE(ack.has_value());
+  EXPECT_EQ(ack->config_id, ConfigurationId(config));
+  EXPECT_EQ(ack->status, ConfigAckStatus::kOk) << ack->reason;
+  EXPECT_EQ(backend.configure_calls, configure_calls);
+  EXPECT_EQ(backend.restoring_ids, std::vector<uint16_t>{config.motors[0].id});
+  EXPECT_TRUE(std::none_of(
+      backend.calls.begin(), backend.calls.end(), [](const auto& call) {
+        return call.kind == FakeBackend::Call::kRestoreFinished;
+      }));
+}
+
 // REQ-SAFE-21: a partial or rejected transfer never replaces the active
 // config. After an accepted push, a transfer that stops one chunk short, one
 // whose bytes fail its CRC, and a changed config pushed while enabled each
