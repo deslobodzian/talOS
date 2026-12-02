@@ -489,6 +489,12 @@ void RunOne(std::string_view text) {
 // accepted side of its bound (often exactly at it), sometimes one just past
 // it, so about one config in five loads (each refused key refuses its
 // config) and every property has accepted configs at its edges to check.
+// A value next to a bound at 0 is the smallest normal double: a subnormal's
+// parse is the host C++ library's (libc++'s stream refuses one, libstdc++'s
+// accepts it), so no value the generator expects accepted may be one.
+constexpr std::string_view kSmallestPositive = "2.2250738585072014e-308";
+constexpr std::string_view kSmallestNegative = "-2.2250738585072014e-308";
+
 class ConfigGenerator {
  public:
   explicit ConfigGenerator(uint64_t seed) : rng_(seed) {}
@@ -584,14 +590,15 @@ class ConfigGenerator {
                            std::initializer_list<std::string_view> bad) {
       if (Chance(40)) text += Line(key, Value(good, bad));
     };
-    maybe("supply_limit_a", {"5e-324", "40", "60"},
+    maybe("supply_limit_a", {kSmallestPositive, "40", "60"},
           {"0", "60.000000000000007", "120"});
-    maybe("stator_limit_a", {"5e-324", "80", "100"},
+    maybe("stator_limit_a", {kSmallestPositive, "80", "100"},
           {"0", "100.00000000000001", "120"});
-    maybe("max_voltage", {"5e-324", "4", "12"}, {"0", "12.000000000000002"});
-    maybe("acceleration_rps2", {"5e-324", "40"}, {"0"});
-    maybe("jerk_rps3", {"0", "100"}, {"-5e-324"});
-    maybe("rotor_to_sensor_ratio", {"1", "5e-324", "2"}, {"0"});
+    maybe("max_voltage", {kSmallestPositive, "4", "12"},
+          {"0", "12.000000000000002"});
+    maybe("acceleration_rps2", {kSmallestPositive, "40"}, {"0"});
+    maybe("jerk_rps3", {"0", "100"}, {kSmallestNegative});
+    maybe("rotor_to_sensor_ratio", {"1", kSmallestPositive, "2"}, {"0"});
     maybe("sensor_to_mechanism_ratio", {"1", "0.5", "2"}, {"0"});
     if (Chance(30)) {
       text +=
@@ -605,8 +612,8 @@ class ConfigGenerator {
       const std::string past =
           fast ? "100.00000000000001" : "10.000000000000002";
       text += Line("max_velocity_rps", Chance(10) ? past : max);
-      text +=
-          Line("cruise_velocity_rps", Value({"5e-324", "5", max}, {"0", past}));
+      text += Line("cruise_velocity_rps",
+                   Value({kSmallestPositive, "5", max}, {"0", past}));
     }
     if (Chance(25)) {
       // An absolute frame from a remote CANcoder, with soft limits; now and
@@ -641,7 +648,7 @@ class ConfigGenerator {
            Line("offset_rot", Value({"-0.5", "0.49999999999999994", "0"},
                                     {"0.5", "-0.50000000000000011"})) +
            prefix + ".encoders.quadrature]\ndio_a = 10\ndio_b = 11\n" +
-           Line("counts_per_rev", Value({"2048", "5e-324"}, {"0"}));
+           Line("counts_per_rev", Value({"2048", kSmallestPositive}, {"0"}));
   }
 
   std::mt19937_64 rng_;

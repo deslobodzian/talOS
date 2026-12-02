@@ -342,9 +342,12 @@ void ExpectBound(const Bound& row) {
   }
 }
 
-// TOML spellings of the doubles next to a bound.
-constexpr std::string_view kSmallestPositive = "5e-324";
-constexpr std::string_view kSmallestNegative = "-5e-324";
+// TOML spellings of the doubles next to a bound: the smallest normal
+// doubles, since a subnormal's parse is the host C++ library's (libc++'s
+// stream refuses one, libstdc++'s accepts it) and config load promises
+// nothing of it.
+constexpr std::string_view kSmallestPositive = "2.2250738585072014e-308";
+constexpr std::string_view kSmallestNegative = "-2.2250738585072014e-308";
 constexpr std::string_view kLift =
     "[subsystems.test.motors.lift]\ncan_id = 1\n";
 
