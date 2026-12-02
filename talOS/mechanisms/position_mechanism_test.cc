@@ -2574,6 +2574,112 @@ TEST(PositionMechanism, HoldUnderPersistentTickGapsKeepsItsLatch) {
   }
 }
 
+// Ticks that land persistently 60 ms apart, past the 50 ms owner timeout,
+// end every gap in the bridge's neutral, so the hold is taken again where
+// the turret reads whenever that is more than tolerance_rot (0.01) from
+// the latch: with the turret 0.03 short of its demand on each tick back
+// (steady-state error plus sag), the latch walks by 0.03 a tick, the way
+// it sags, and stops at min_rot (-0.75). It never holds past where the
+// turret reads nor outside the travel. A stated limit (README.md, hold()).
+// REQ-SAFE-36
+TEST(PositionMechanism,
+     HoldUnderPersistentGapsPastTheOwnerTimeoutWalksByItsError) {
+  constexpr double kHoldErrorRot = 0.03;
+  constexpr double kMinRot = -0.75;
+  Rig turret{"turret"};
+  turret.node.hold_mode = true;
+  turret.SetMotor(-0.6);
+  turret.Start();
+  turret.Drive(0.0, 20ms);
+  ASSERT_DOUBLE_EQ(turret.Applied().demand, -0.6);
+  for (int tick = 0; tick < 10; ++tick) {
+    SCOPED_TRACE(::testing::Message() << "tick " << tick);
+    const double reads_rot = turret.Applied().demand - kHoldErrorRot;
+    EXPECT_TRUE(PauseNode(turret, 60ms, 0.0, [&](auto t) {
+      if (t == 0ms) turret.SetMotor(reads_rot);
+    }));
+    ASSERT_EQ(turret.Applied().mode, Mode::kMotionMagic);
+    EXPECT_DOUBLE_EQ(turret.Applied().demand, std::max(reads_rot, kMinRot));
+  }
+  EXPECT_DOUBLE_EQ(turret.Applied().demand, kMinRot);
+}
+
+// Pins a stated limit that an output-interruption rule would flip
+// (README.md, hold(): the hold does not see a gateway neutral). States are
+// lost for 70 ms, so the arm's requests keep observing the last delivered
+// one, t0, while it is under command_timeout_us old and the robot reads
+// enabled; the arm then pauses 45 ms, within its 50 ms owner timeout. The
+// gateway neutralizes every output when the command's observation is
+// 100 ms old, at t0 + 100 ms, inside the pause, and the arm sags to 0.2.
+// The tick back is no gap past the owner timeout, so the hold keeps its
+// latch and drives the arm back to 0.3.
+// REQ-SAFE-36
+TEST(PositionMechanism, StatedLimitHoldDrivesBackAfterAGatewayNeutralInAGap) {
+  Rig arm{"arm"};
+  arm.node.hold_mode = true;
+  arm.SetMotor(0.3);
+  arm.Start();
+  arm.Drive(9.0, 20ms);
+  ASSERT_DOUBLE_EQ(arm.Applied().demand, 0.3);
+  arm.hw.lose_states(14);
+  arm.Drive(9.0, 60ms);
+  ASSERT_TRUE(robot_enabled(arm.sim.node("arm")));
+  ASSERT_EQ(arm.Applied().mode, Mode::kMotionMagic);
+  EXPECT_TRUE(PauseNode(arm, 45ms, 9.0, [&](auto t) {
+    if (t == 35ms) arm.SetMotor(0.2);  // from the neutral on
+  }));
+  arm.Drive(9.0, 10ms);
+  EXPECT_DOUBLE_EQ(arm.mech().position_rot(), 0.2);
+  EXPECT_EQ(arm.Applied().mode, Mode::kMotionMagic);
+  EXPECT_DOUBLE_EQ(arm.Applied().demand, 0.3) << "the latch, not the arm";
+}
+
+// Pins a stated limit that an output-interruption rule would flip
+// (README.md, hold(): another owner's stale observation). arm and lift both
+// hold; States are lost for 70 ms, and lift pauses within its owner
+// timeout right after a request that observed the last delivered State,
+// t0, so the bridge keeps it merged. The gateway neutralizes every output
+// at t0 + 100 ms, the arm's included, though the arm never missed a tick;
+// it sags to 0.2, and its hold, which saw no gap, drives it back to 0.3.
+// REQ-SAFE-36
+TEST(PositionMechanism, StatedLimitHoldDrivesBackAfterAnotherOwnersNeutral) {
+  Sim sim = Sim::FromToml(kRobotToml);
+  auto& arm = sim.add<PositionNode>("arm");
+  auto& lift = sim.add<PositionNode>("lift");
+  SimHardware hw{sim};
+  hw.enable();
+  arm.hold_mode = true;
+  lift.hold_mode = true;
+  hw.set_motor("arm", "arm", 0.3, 0);
+  hw.set_motor("lift", "lift", 1.0, 0);
+  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+  sim.step(10ms);
+  const auto drive = [&](std::chrono::milliseconds duration) {
+    for (auto t = 0ms; t < duration; t += 5ms) {
+      PublishTarget(sim, "arm", "teleop", control::PositionTarget{9.0, 0.0});
+      PublishTarget(sim, "lift", "teleop", control::PositionTarget{9.0, 0.0});
+      sim.step(5ms);
+    }
+  };
+  drive(20ms);
+  ASSERT_DOUBLE_EQ(hw.applied_motor("arm", "arm").demand, 0.3);
+  hw.lose_states(14);
+  drive(55ms);
+  sim.pause("lift", 50ms);
+  bool arm_neutral = false;
+  for (auto t = 0ms; t < 60ms; t += 5ms) {
+    if (t == 40ms) hw.set_motor("arm", "arm", 0.2, 0);  // the neutral on
+    drive(5ms);
+    arm_neutral |= hw.applied_motor("arm", "arm").mode == Mode::kNeutral;
+  }
+  EXPECT_TRUE(arm_neutral);
+  drive(10ms);
+  EXPECT_DOUBLE_EQ(arm.mech.position_rot(), 0.2);
+  EXPECT_EQ(hw.applied_motor("arm", "arm").mode, Mode::kMotionMagic);
+  EXPECT_DOUBLE_EQ(hw.applied_motor("arm", "arm").demand, 0.3)
+      << "the latch, not the arm";
+}
+
 // Huge finite goals with wrap_rot < 1 must not overflow wrap() into NaN/Inf.
 // REQ-SAFE-36
 TEST(PositionMechanism, WrapHandlesHugeFiniteGoalWithoutOverflow) {

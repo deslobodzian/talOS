@@ -500,7 +500,7 @@ paused without a goal, hold on an unhomed mechanism, stall and limit-switch
 homing on the physics simulator's motor and home switch, settling after
 limit-switch homing (no overshoot past a switch with no hard stop on the
 physics simulator, a timeout when it never comes to rest, a disable ending
-the run), gravity for elevator and arm, a hold after a node stall (re-latched only past the owner timeout, kept through persistent gaps within it), turret wrap, at-goal and at-speed edges (the at-goal debounce and at speed across a node stall)
+the run), gravity for elevator and arm, a hold after a node stall (re-latched only past the owner timeout, kept through persistent gaps within it, walking by its error under persistent gaps past it, and driving back after a gateway neutral it does not see), turret wrap, at-goal and at-speed edges (the at-goal debounce, at speed across a node stall, and never at speed under persistent gaps with an entry count above 1)
 (including at speed lost on a velocity sample past `ReadinessAgeBound` or
 of unknown age, and reached before the clock mapping converges, REQ-DEV-22), spin-down (including a first goal held neutral until its sample is recent at the tick, and a ramp restarted one step from the wheel after a node stall, or on every tick of a node whose ticks land persistently past two periods), faults, the roller's phases, an invalid piece-sensor sample
 (a held piece kept, intaking neutral, a debounce started over), the piece

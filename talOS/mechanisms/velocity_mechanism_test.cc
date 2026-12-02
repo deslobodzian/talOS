@@ -223,6 +223,58 @@ TEST_F(VelocityMechanismTest, AtSpeedRestartsAfterANodeStall) {
   }
 }
 
+// A node whose ticks land persistently more than two periods apart (15 ms,
+// or 45 ms, within the 50 ms owner timeout, so the bridge applies every
+// command and the ideal wheel stays at 60) counts each tick as the first
+// entry tick: with at_speed_entry_tick_count 3 it is never at speed, and
+// with 1 it is at speed on every tick. A stated limit (README.md,
+// VelocityMechanism).
+// REQ-SAFE-37
+TEST(VelocityMechanism, AtSpeedUnderPersistentTickGapsNeedsAnEntryCountOfOne) {
+  struct Row {
+    int entry_tick_count;
+    std::chrono::milliseconds gap;
+    bool at_speed;
+  };
+  for (const Row& row :
+       {Row{3, 15ms, false}, Row{3, 45ms, false}, Row{1, 15ms, true}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "entry count " << row.entry_tick_count << ", ticks "
+                 << row.gap.count() << " ms apart");
+    std::string toml = kRobotToml;
+    const std::string from = "at_speed_entry_tick_count = 3";
+    toml.replace(
+        toml.find(from), from.size(),
+        "at_speed_entry_tick_count = " + std::to_string(row.entry_tick_count));
+    Sim sim = Sim::FromToml(toml);
+    auto& shooter = sim.add<Shooter>("shooter");
+    SimHardware hw{sim};
+    hw.enable();
+    hw.ideal_motors();
+    hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+    sim.step(10ms);
+    for (int tick = 0; tick < 8; ++tick) {
+      PublishTarget(sim, "shooter", "teleop",
+                    control::VelocityTarget{60.0, 0.0});
+      sim.step(5ms);
+    }
+    ASSERT_TRUE(shooter.flywheel.at_speed());
+    for (int tick = 0; tick < 30; ++tick) {
+      sim.pause("shooter", row.gap);
+      for (auto t = 0ms; t < row.gap; t += 5ms) {
+        PublishTarget(sim, "shooter", "teleop",
+                      control::VelocityTarget{60.0, 0.0});
+        sim.step(5ms);
+        ASSERT_EQ(hw.applied_motor("shooter", "flywheel").mode,
+                  Mode::kVelocity);
+      }
+      ASSERT_EQ(shooter.tick_gap, row.gap);
+      ASSERT_DOUBLE_EQ(shooter.flywheel.velocity_rps(), 60.0);
+      EXPECT_EQ(shooter.flywheel.at_speed(), row.at_speed) << "tick " << tick;
+    }
+  }
+}
+
 // Once at speed it stays inside the exit band, leaves past it, and must
 // re-enter the entry band for the full count.
 // REQ-SAFE-37
