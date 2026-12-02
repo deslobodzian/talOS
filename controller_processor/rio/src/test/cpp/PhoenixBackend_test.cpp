@@ -2134,8 +2134,20 @@ TEST_F(PhoenixBackendWatchdog, NeutralizesEveryOutputUnlessAConfigureHoldsIt) {
     return sent;
   };
   {
-    const std::lock_guard configuring{DevicesMutex(backend)};
-    EXPECT_FALSE(neutral_from_another_thread());
+    // The watchdog never waits on the lock: the loop may be stalled holding
+    // it. A real thread blocks on a real mutex, so no simulated clock can
+    // bound this; the deadline is spent only by a watchdog that waits, and
+    // it then fails here instead of hanging the suite.
+    std::unique_lock configuring{DevicesMutex(backend)};
+    std::promise<bool> sent;
+    auto returned = sent.get_future();
+    std::thread watchdog{[&] { sent.set_value(backend.WatchdogNeutral()); }};
+    const auto status = returned.wait_for(kReadyTimeout);
+    configuring.unlock();  // A watchdog that waited on it returns now.
+    watchdog.join();
+    ASSERT_EQ(status, std::future_status::ready)
+        << "WatchdogNeutral() waited on the configure's lock";
+    EXPECT_FALSE(returned.get());
   }
   ASSERT_TRUE(backend.Read(state));
   EXPECT_TRUE(state.digital_outputs[0].value);
