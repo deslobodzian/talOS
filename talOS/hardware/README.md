@@ -979,8 +979,9 @@ Beside it, from the same window (REQ-RT-25):
 
 Every figure is a difference of two readings of the RoboRIO's own clock,
 never a subtraction across processors. The command age is, for each tick
-that drained a command (`Endpoint::drained()`, the newest of the batch), the
-clock read just after the endpoint's tick less the command's
+that drained a command, the one it handed the gateway (`Endpoint::drained()`:
+the newest of the batch that passes the gateway's identity checks, else the
+newest of the batch), the clock read just after the endpoint's tick less the command's
 `observed_time_us`, the `sample_time_us` of the State this gateway sent and
 the command was built from; accepted and refused (`Gateway::Accept`'s
 answer) are counted apart. An accepted age is that State's sample-to-apply
