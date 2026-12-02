@@ -71,6 +71,12 @@ constexpr int kOnTimeGaps = 20;
 // so until then only this ends a run on a host that never keeps time, with
 // a failure saying so, well inside the test's own timeout (size small, 60 s).
 constexpr uint64_t kOnTimeWaitNs = 20'000'000'000;
+// Before any /sim/state/match tick is read that sample time does not run:
+// this many gateway datagrams with no tick read end the run instead, with a
+// failure saying so. The gateway sends at least a Driver Station packet
+// every 20 ms of its ticks (50 Hz, State on top), so 1000 is at most 20 s of
+// an on-time gateway, inside the test's 60 s.
+constexpr int kNoTickDatagrams = 1000;
 
 std::string Runfile(const char* env) {
   std::string error;
@@ -404,7 +410,10 @@ MatchRun RunGateway() {
            recorded >= 11;
   };
   // The counts only bound a hang: 200 receives that time out (10 s without
-  // a datagram), or 20000 datagrams (100 s of State at 200 Hz).
+  // a datagram), or 20000 datagrams (at least 80 s of State at 200 Hz and
+  // Driver Station packets at 50 Hz). Inside the test's 60 s, a run ends
+  // first on kNoTickDatagrams before any tick is read, then on kOnTimeWaitNs
+  // of sample time, then on --duration-s.
   int idle = 0;
   int received = 0;
   bool stopped = false;
@@ -416,7 +425,13 @@ MatchRun RunGateway() {
     // AUTO's 0.4 s spans its ticks), anchored 100 ms past the newest tick so
     // a host stall cannot put start_us before the subscriber's first tick or
     // in the past. Until then --duration-s does not run: kOnTimeWaitNs of
-    // sample time ends the wait, and the loop's bounds above bound a hang.
+    // sample time ends the wait once ticks are read, kNoTickDatagrams before.
+    if (run.matches.empty() && received >= kNoTickDatagrams) {
+      run.never_kept_time = "the gateway never published /sim/state/match: " +
+                            std::to_string(received) +
+                            " datagrams without a tick read";
+      break;
+    }
     if (run.start_us == 0 && !run.matches.empty() &&
         run.matches.back().sample_time_ns() -
                 run.matches.front().sample_time_ns() >=
