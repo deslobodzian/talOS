@@ -1715,6 +1715,58 @@ TEST(PositionMechanism, LimitSwitchHomingUpwardAndAStuckSwitch) {
   top.ExpectNeutral();
 }
 
+// The stuck-switch margin is strict: a switch closed exactly home_margin_rot
+// (0.25, exact in binary) into the travel is fine, and one closed the next
+// representable position further in is stuck. The top homes at raw 5.0
+// (home_rot 2.0), so raw 4.75 is exactly 0.25 below home.
+// REQ-SAFE-36
+TEST(PositionMechanism, StuckSwitchMarginIsStrict) {
+  constexpr const char* kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.top.motors.top]
+can_id = 10
+[subsystems.top.digital_inputs.top_switch]
+dio = 0
+[subsystems.top.top]
+tolerance_rot = 0.01
+min_rot = 0.0
+max_rot = 2.0
+homing = "limit_switch"
+limit_switch = "top_switch"
+limit_switch_closed_reads = true
+homing_v = 1.0
+home_rot = 2.0
+home_samples = 2
+home_margin_rot = 0.25
+homing_timeout_us = 500000
+homing_stall_rps = 0.05
+homing_stall_us = 200000
+)";
+  for (const double raw_rot : {4.75, std::nextafter(4.75, 0.0)}) {
+    const bool stuck = raw_rot < 4.75;
+    SCOPED_TRACE(stuck ? "past the margin" : "at the margin");
+    Rig top{"top", kToml};
+    top.SetMotor(5.0);
+    top.hw.set_digital_input("top", "top_switch", true);  // closed
+    top.Start();
+    top.Drive(1.0, 20ms);
+    ASSERT_TRUE(top.mech().homed());
+    top.SetMotor(raw_rot);  // the switch still closed
+    top.Drive(1.0, 20ms);
+    if (stuck) {
+      EXPECT_EQ(top.mech().fault(), PositionFault::kSwitchStuck);
+      top.ExpectNeutral();
+    } else {
+      EXPECT_DOUBLE_EQ(top.mech().position_rot(), 1.75);
+      EXPECT_EQ(top.mech().fault(), PositionFault::kNone);
+      EXPECT_EQ(top.Applied().mode, Mode::kMotionMagic);
+    }
+  }
+}
+
 // A switch reading counts only while its sample is valid
 // (DigitalInput::connected()). An input that stops answering, or a gateway
 // still configuring, sends an invalid sample; SimHardware's reads false,
@@ -1849,21 +1901,21 @@ absolute_rot_per_sensor_rot = )"} +
 
 // REQ-SAFE-05: absolute homing pairs the motor's position with the
 // CANcoder's, so it takes the frame only from samples acquired within
-// RezeroAgeBound (10 ms at 200 Hz) of each other. With the CANcoder 30 ms
-// behind (late, yet valid at the gateway) a wrist turning at 1 rot/s would
-// take a frame 0.03 rot off: it stays unhomed and neutral, and homes once
-// the samples line up.
+// RezeroAgeBound (10 ms at 200 Hz) of each other, that bound included. With
+// the CANcoder 10.001 ms behind the motor (late, yet valid at the gateway) a
+// wrist turning at 1 rot/s would take a frame 0.01 rot off: it stays unhomed
+// and neutral, and homes once the samples are 10 ms apart.
 // REQ-SAFE-36
 TEST(PositionMechanism, AbsoluteHomingWaitsForAlignedSamples) {
   Rig wrist{"wrist"};
   wrist.SetMotor(5.0, 1.0);
-  wrist.hw.set_cancoder("wrist", "angle", 0.1, 1.0, 30'000, 0);
+  wrist.hw.set_cancoder("wrist", "angle", 0.1, 1.0, 10'001, 0);
   wrist.Start();
   wrist.Drive(0.35, 80ms);  // the bridge's clock mapping converges in it
   EXPECT_EQ(wrist.mech().phase(), PositionPhase::kUnhomed);
   wrist.ExpectNeutral();
 
-  wrist.hw.set_cancoder("wrist", "angle", 0.1, 1.0, 4'000, 0);
+  wrist.hw.set_cancoder("wrist", "angle", 0.1, 1.0, 10'000, 0);
   wrist.Drive(0.35, 20ms);
   EXPECT_TRUE(wrist.mech().homed());
   EXPECT_NEAR(wrist.mech().position_rot(), 0.35, 1e-9);
