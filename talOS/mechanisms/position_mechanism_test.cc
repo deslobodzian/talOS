@@ -264,8 +264,7 @@ struct Rig {
   std::string name;
 };
 
-// REQ-SAFE-01: a live goal drives the motor's motion-magic loop; the state
-// reflects it.
+// A live goal drives the motor's motion-magic loop; the state reflects it.
 // REQ-SAFE-36
 TEST(PositionMechanism, DrivesAtALiveLane) {
   Rig arm{"arm"};
@@ -323,7 +322,9 @@ TEST(PositionMechanism, DisconnectedFeedbackGoesNeutral) {
   EXPECT_FALSE(arm.mech().state().connected());
 }
 
-// REQ-SAFE-04
+// A non-finite goal or feedforward drives nothing: the mechanism never hands
+// it to the motor (the flush's own non-finite rule, REQ-SAFE-04, is proved in
+// talOS/devices).
 // REQ-SAFE-36
 TEST(PositionMechanism, NonFiniteDemandGoesNeutral) {
   Rig arm{"arm"};
@@ -511,7 +512,9 @@ TEST(PositionMechanism, RequestDoesNotCarryIntoTheNextTick) {
 // A request lasts one tick even where nothing else gates it: with
 // AllowUntargetedOutputs the devices flush does not neutralize a tick with no
 // target, so the mechanism alone must stop driving when the owner stops
-// asking (both set_goal() and hold()).
+// asking (both set_goal() and hold()). It then sets no motor output that
+// tick, and the tick's request carries the motor neutral.
+// REQ-SAFE-01
 // REQ-SAFE-36
 TEST(PositionMechanism, OneRequestDrivesOneTick) {
   struct OnceNode {
@@ -555,6 +558,7 @@ TEST(PositionMechanism, OneRequestDrivesOneTick) {
     EXPECT_FALSE(arm.mech().driving());
     EXPECT_EQ(arm.mech().phase(), PositionPhase::kReady);
     EXPECT_EQ(arm.Applied().mode, Mode::kNeutral);
+    EXPECT_EQ(arm.hw.motor_request("arm", "arm").mode, Mode::kNeutral);
   }
 }
 
