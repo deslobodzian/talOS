@@ -549,6 +549,52 @@ class CheckCommissioningTest(unittest.TestCase):
         self.commit("bench: add teleop defaults")
         self.assertEqual(check_commissioning.check(seeded), [])
 
+    # REQ-DEV-33, RULES.md 4: the loader reads whatever file a pointer names,
+    # so once a person's commit points a config at a file without the .toml
+    # suffix, a later agent commit editing a CAN id or `commissioned` there
+    # still fails, and so does making it unparseable.
+    def test_pointed_at_file_of_any_extension_is_guarded(self):
+        directory = "bench/main_processor/configuration"
+        robot = f"{directory}/robot.toml"
+        conf = f"{directory}/subsystems/motor.conf"
+        inc = f"{directory}/base.inc"
+        self.put(robot, 'include = "base.inc"\n\n[[subsystems]]\n'
+                 'name = "motor"\npath = "subsystems/motor.conf"\n')
+        self.put(inc, ROBOT)
+        self.put(conf, '[subsystem]\nname = "motor"\n' + MOTOR)
+        self.commit("bench: point at .conf and .inc files",
+                    "Commissioned-By: A Person")
+        seeded = self.git("rev-parse", "HEAD").strip()
+
+        cases = (
+            ("a CAN id in a .conf subsystem file", conf,
+             '[subsystem]\nname = "motor"\n' + MOTOR.replace("= 1", "= 4"),
+             "motor.conf: changes a CAN id: motors.drive.can_id from 1 to 4"),
+            ("commissioned in an included .inc", inc,
+             "[robot]\ncommissioned = true\n",
+             "base.inc: changes commissioned at robot.commissioned from "
+             "false to true"),
+            ("an unparseable .conf", conf, "can_id = = 4\n",
+             "motor.conf: invalid TOML"),
+        )
+        for label, target, content, expected in cases:
+            with self.subTest(case=label):
+                self.git("reset", "--hard", seeded)
+                self.put(target, content)
+                self.commit(f"bench: edit {label}")
+                found = check_commissioning.check(seeded)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(expected, found[0])
+
+    # REQ-DEV-33: a file no config points at is not a config, whatever it
+    # says, so notes and scripts beside a config may mention CAN ids.
+    def test_file_no_config_points_at_passes(self):
+        directory = "bench/main_processor/configuration"
+        self.put(f"{directory}/NOTES.md", "Set can_id = 3 at the robot.\n")
+        self.put(f"{directory}/spare.conf", "commissioned = true\ncan_id = 3\n")
+        self.commit("bench: notes")
+        self.assertEqual(check_commissioning.check(self.base), [])
+
     # REQ-DEV-33, RULES.md 4: swapping two device table headers remaps physical
     # CAN ids/buses without touching any can_id or bus line.
     def test_swapping_device_table_headers_fails(self):

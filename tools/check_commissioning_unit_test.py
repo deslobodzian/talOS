@@ -323,7 +323,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
                 return trailers[args[-1]]
             raise AssertionError(f"unexpected git call: {args}")
 
-        def fake_findings(_pinned, commit, _parents):
+        def fake_findings(_pinned, commit, _parents, _reach):
             return [(f"bench/{commit[:4]}.toml", "sets commissioned = true")]
 
         with mock.patch.object(cc, "pinned_git", return_value=()), \
