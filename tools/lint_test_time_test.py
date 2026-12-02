@@ -232,6 +232,39 @@ class LintTestTimeTest(unittest.TestCase):
                 failures, out = lint(files, allowlist)
                 self.assertEqual(failures, expected, out)
 
+    # docs/TESTING.md §6.1, §9: a reason that names a lane is checked against
+    # the tags of the test rule the file belongs to, so an untagged target
+    # the fast lane runs cannot be listed as an integration test.
+    def test_a_reason_naming_a_lane_must_match_the_targets_tags(self):
+        path = "talOS/events/loop_test.cc"
+        rule = ('cc_test(\n    name = "loop_test",\n'
+                '    srcs = ["loop_test.cc"],\n{tags})\n')
+        for tags, reason, expected in (
+                ("", "integration: real timers", 1),
+                ('    tags = ["integration"],\n', "integration: real timers",
+                 0),
+                ('    tags = ["integration"],\n', "fast: real timers", 1),
+                ("", "fast: real timers", 0),
+                # Tags that are not a literal list cannot be read: fail.
+                ("    tags = LANE,\n", "integration: real timers", 1),
+                ("", "spawns a child", 0)):
+            with self.subTest(tags=tags, reason=reason):
+                failures, out = lint(
+                    {path: SLEEP,
+                     "talOS/events/BUILD": rule.format(tags=tags)},
+                    f"{path} sleep 1 {reason}")
+                self.assertEqual(failures, expected, out)
+                if expected:
+                    self.assertIn("//talOS/events:loop_test", out)
+        # A py_test owns its main only, not a module it imports.
+        files = {"tools/probe.py": "", "tools/probe_test.py": "",
+                 "tools/BUILD": ('py_test(\n    name = "probe_test",\n'
+                                 '    srcs = ["probe.py", "probe_test.py"],\n'
+                                 '    main = "probe_test.py",\n)\n')}
+        owned = lint_test_time.test_rule_lanes(sorted(files), files.get)
+        self.assertEqual(owned, {"tools/probe_test.py":
+                                 {("//tools:probe_test", "fast")}})
+
     # REQ-RT-17: a file allowed two waits may not gain a third, and once one
     # is gone the count comes down with it.
     def test_an_allowlist_count_bounds_the_hits_and_only_shrinks(self):

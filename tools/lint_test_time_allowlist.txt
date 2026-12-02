@@ -7,6 +7,12 @@
 # docs/TESTING.md §2, §6; docs/METHODOLOGY.md §9, §10).
 # More hits than the count fail the lint, and so do fewer (lower the count)
 # or none (delete the line), so the list only shrinks.
+# A reason whose first word is a lane (fast, heavy, integration, e2e, perf,
+# soak) states the lane of every Bazel test rule whose own source the file
+# is (a py_test's main, a cc_test's srcs), and the lint fails it when one of
+# those rules' tags puts it in another lane (docs/TESTING.md §9). A `fast:`
+# line records a test that waits on the real clock in the fast lane against
+# §6.1, still open.
 
 controller_processor/rio/src/test/cpp/ConfigStore_test.cpp clock 6 integration: the config saver's real thread; steady_clock deadlines only bound a hang (TESTING.md §6.3)
 controller_processor/rio/src/test/cpp/PhoenixBackend_test.cpp clock 33 integration: CTRE's Phoenix 6 simulator advances on the real clock; reads poll its status frames until a 10 s deadline that bounds a hang
@@ -32,15 +38,15 @@ talOS/bridge/run_timing_test.cc clock 4 integration, host-qualified by StallMete
 talOS/bridge/run_timing_test.cc sleep 1 integration, host-qualified by StallMeter: samples the registry row 1 ms apart for its gaps
 talOS/events/log/log_kill_test.cc clock 2 integration: kills a writer process mid-stream and checks records committed > 100 ms before SIGKILL survived, with StallMeter host qualification (REQ-OPS-31)
 talOS/events/log/log_kill_test.cc sleep 2 integration: child paces 200 Hz records and parent polls with a 10 s hang bound before SIGKILL
-talOS/events/log/log_test.cc clock 4 integration: the writer thread; Eventually's 10 s deadline only bounds a hang, and UncreatableLogFailsWithoutThrowing needs its periodic sync due
-talOS/events/log/log_test.cc sleep 6 integration: the writer thread; Eventually polls 1 ms apart, and the wakeup tests (REQ-RT-21) space records and count wakeups over a real-time window
+talOS/events/log/log_test.cc clock 4 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; the writer thread; Eventually's 10 s deadline only bounds a hang, and UncreatableLogFailsWithoutThrowing needs its periodic sync due
+talOS/events/log/log_test.cc sleep 6 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; the writer thread; Eventually polls 1 ms apart, and the wakeup tests (REQ-RT-21) space records and count wakeups over a real-time window
 talOS/events/os/poller_test.cc sleep 2 integration: real kqueue/epoll timer delivery across threads
 talOS/events/realtime_event_loop_test.cc clock 2 integration: the realtime loop on the real clock; await()'s kHangBound (10 s) deadline only bounds a hang
 talOS/events/realtime_event_loop_test.cc sleep 4 integration: the sleeps are the subject: a handler that takes 10 ms or overruns 22 ms, setup before run(), and a publisher's seeded jitter
 talOS/hardware/gateway_endpoint_test.cc clock 2 integration: Endpoint on a real UDP socket; Eventually polls until a 10 s deadline that only bounds a hang (TESTING.md §6.3)
 talOS/hardware/gateway_endpoint_test.cc sleep 1 integration: Endpoint on a real UDP socket; Eventually polls 1 ms apart
-talOS/introspection/registry_test.cc clock 5 integration: the reporter's real threads; counts refresh wakeups over a real window (REQ-RT-21), times stop() against a 30 s refresh, and a 10 s deadline bounds the construction-heartbeat wait
-talOS/introspection/registry_test.cc sleep 1 integration: the construction heartbeat beats every 10 ms on the reporter's own thread and signals nothing; its row is polled 2 ms apart
+talOS/introspection/registry_test.cc clock 5 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; the reporter's real threads; counts refresh wakeups over a real window (REQ-RT-21), times stop() against a 30 s refresh, and a 10 s deadline bounds the construction-heartbeat wait
+talOS/introspection/registry_test.cc sleep 1 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; the construction heartbeat beats every 10 ms on the reporter's own thread and signals nothing; its row is polled 2 ms apart
 talOS/launcher/continuity_test.cc sleep 2 integration: spawned processes; polls a restarted node's log and its writer claim (no notification exists), ended by the session ending
 talOS/launcher/launcher_death_test.cc clock 6 integration: deadlines of waits on a spawned launcher's processes, and the measured kill latency
 talOS/launcher/launcher_test.cc clock 22 integration: spawned processes; elapsed bounds show a probe deadline or a stop fired far inside the wait it cuts short, and deadlines bound polls of files the children write
@@ -56,14 +62,14 @@ talOS/node/node_binary_test.cc clock 4 integration: a 20 s deadline bounds the w
 talOS/node/node_binary_test.cc sleep 1 integration: paces the poll for a spawned node's registry row (no notification exists)
 talOS/process/stall_meter_test.cc sleep 2 integration: a child process holds the test process stopped (SIGSTOP/SIGCONT) for a stated 200 ms, twice, so StallMeter sees a real stall
 talOS/protocol/udp_test_helpers.h clock 2 integration helper: ReceiveFrame's deadline (kReceiveHangBound, 10 s, by default) only bounds a hang
-talOS/rtms/test.cc clock 4 concurrency: WriteThread/ReadThread spin-yield loops across real threads; 5 s steady_clock deadlines only bound a hang (TESTING.md §6.3)
+talOS/rtms/test.cc clock 4 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; WriteThread/ReadThread spin-yield loops across real threads; 5 s steady_clock deadlines only bound a hang (TESTING.md §6.3)
 talOS/simulation/sim_gateway_test.py clock 4 integration: the simulator as a child process; deadlines on its UDP datagrams only bound a hang (TESTING.md §6)
 talOS/telemetry/dashboard_layout.cc io 1 construction-only: ParseDashboardLayout reads the [studio] dashboard TOML file via std::ifstream during Telemetry construction, never in update()
 talOS/telemetry/node.h io 1 construction-only: ReportPages prints the channel/page budget to std::cerr once in Telemetry's constructor (and --describe-only), never in update()
 talOS/telemetry/node.h random 1 construction-only: RandomStreamId generates a per-process stream_id via std::random_device once in Telemetry's constructor, never in update()
-talOS/vision/pipeline_test.cc clock 2 integration: pipeline worker threads, condition wait with a deadline
-talOS/vision/pipeline_test.cc sleep 1 integration: pipeline worker threads, condition wait with a deadline
-talOS/vision/recording/recorder_test.cc clock 4 integration: recorder thread, condition wait with a deadline
-talOS/vision/recording/recorder_test.cc sleep 2 integration: recorder thread, condition wait with a deadline
+talOS/vision/pipeline_test.cc clock 2 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; pipeline worker threads, condition wait with a deadline
+talOS/vision/pipeline_test.cc sleep 1 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; pipeline worker threads, condition wait with a deadline
+talOS/vision/recording/recorder_test.cc clock 4 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; recorder thread, condition wait with a deadline
+talOS/vision/recording/recorder_test.cc sleep 2 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; recorder thread, condition wait with a deadline
 tools/test_rio_in_the_loop.py clock 6 e2e: the RoboRIO program in the loop on its real clock; deadlines only bound a hang (TESTING.md §2)
 tools/test_rio_in_the_loop.py sleep 2 e2e: the RoboRIO program in the loop on its real clock; paces process bring-up (TESTING.md §2)

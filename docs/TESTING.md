@@ -189,7 +189,9 @@ Where RULES.md 12 is read too broadly or too narrowly:
    `testdata` directory); a test of
    a higher tier that uses the real clock is listed with its reason and its
    number of hit lines, which may only shrink, in
-   `tools/lint_test_time_allowlist.txt`]**
+   `tools/lint_test_time_allowlist.txt`; a reason that starts with a lane
+   (`integration:`) must match the tags of the test rule whose own source
+   the file is, and a `fast:` line is a fast-lane breach still open]**
 2. **Logic with a deadline takes its clock as a parameter**, so the policy
    (supervision deadlines, restart windows, retry intervals) is a component
    test in milliseconds and integration keeps one real spawn per mechanism.

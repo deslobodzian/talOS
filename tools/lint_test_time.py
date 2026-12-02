@@ -69,7 +69,13 @@ per line, where kind is sleep, clock, random, io, lock or retry and count, a
 positive number, is how many lines of that file hit that kind (a reason
 therefore does not start with a digit). A hit not listed fails, and so does
 a listed (path, kind) with no hit left; with a count, so do more hits than
-it, or fewer (lower the count), so the list only shrinks. Exits 1 on any.
+it, or fewer (lower the count), so the list only shrinks. A reason whose
+first word is a lane (`integration: ...`; fast, heavy, integration, e2e,
+perf, soak) fails when a Bazel test rule whose own source the path is (its
+`main`, its `<name>.py`, else its `srcs`) carries tags that put it in
+another lane (trace.rule_lane); a file no test rule owns (a helper header, a
+GradleRIO or Studio test, a module a test imports) has no lane to compare.
+Exits 1 on any.
 """
 
 import ast
@@ -78,6 +84,11 @@ import os
 import re
 import subprocess
 import sys
+
+try:
+    from tools import trace
+except ImportError:  # run as a script: tools/ is sys.path[0]
+    import trace
 
 ALLOWLIST = "tools/lint_test_time_allowlist.txt"
 
@@ -774,10 +785,78 @@ def scan(files, read):
 ALLOWED_KINDS = ("sleep", "clock", "random", "io", "lock", "retry")
 
 
+# A reason's first word, when it is one of these, names the lane of the test
+# the line is for (docs/TESTING.md \u00a79).
+LANES = ("fast", "heavy", "integration", "e2e", "perf", "soak")
+
+
+def claimed_lane(reason):
+    """The lane a reason's first word names (`integration: ...`), or None."""
+    word = reason.split(None, 1)[0].rstrip(":,;").lower() if reason else ""
+    return word if word in LANES else None
+
+
+def test_rule_lanes(files, read):
+    """{path: {(label, lane), ...}} for every Bazel test rule's own source:
+    a rule with `main` owns that file, a rule with a `<name>.py` source owns
+    that one, any other test rule owns all its `srcs`. A module a test only
+    imports is not its own source. The lane is trace.rule_lane of the rule's
+    tags, `unknown` when they are not a literal list or `**kwargs` may pass
+    them."""
+    owned = {}
+    for path in files:
+        if os.path.basename(path) not in ("BUILD", "BUILD.bazel"):
+            continue
+        try:
+            tree = ast.parse(read(path).removeprefix("\ufeff"))
+        except SyntaxError:
+            continue
+        package = os.path.dirname(path)
+        for call in ast.walk(tree):
+            if not (isinstance(call, ast.Call) and
+                    isinstance(call.func, ast.Name) and
+                    call.func.id.endswith("_test")):
+                continue
+            kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}
+            name = kws.get("name")
+            name = name.value if isinstance(name, ast.Constant) else "?"
+            tags = _string_list(kws["tags"]) if "tags" in kws else []
+            if tags is None or any(kw.arg is None for kw in call.keywords):
+                lane = "unknown"
+            else:
+                lane = trace.rule_lane(set(tags))
+            srcs = _string_list(kws.get("srcs")) or []
+            main = kws.get("main")
+            if isinstance(main, ast.Constant) and isinstance(main.value, str):
+                own = [main.value]
+            elif f"{name}.py" in srcs:
+                own = [f"{name}.py"]
+            else:
+                own = srcs
+            for src in own:
+                if src.startswith(("@", "//")):
+                    continue
+                src = os.path.normpath(
+                    os.path.join(package, src.removeprefix(":")))
+                owned.setdefault(src, set()).add((f"//{package}:{name}", lane))
+    return owned
+
+
+def _string_list(node):
+    """The strings of a literal list or tuple of string constants, else
+    None."""
+    if not isinstance(node, (ast.List, ast.Tuple)):
+        return None
+    values = [elt.value for elt in node.elts
+              if isinstance(elt, ast.Constant) and isinstance(elt.value, str)]
+    return values if len(values) == len(node.elts) else None
+
+
 def parse_allowlist(text):
-    """({(path, kind): count or None}, [errors]) from the allowlist's text."""
+    """({(path, kind): count or None}, [errors], {(path, kind): reason})
+    from the allowlist's text."""
     text = text.removeprefix("\ufeff")
-    entries, errors = {}, []
+    entries, errors, reasons = {}, [], {}
     for number, line in enumerate(text.splitlines(), 1):
         line = line.strip()
         if not line or line.startswith("#"):
@@ -799,16 +878,29 @@ def parse_allowlist(text):
                           f"`{fields[0]} {fields[1]}`")
             continue
         entries[key] = count
-    return entries, errors
+        reasons[key] = fields[2]
+    return entries, errors, reasons
 
 
 def lint(files, read, allowlist_text, out=sys.stdout):
     """Prints each failure; returns how many there were."""
     hits = scan(files, read)
-    allowed, errors = parse_allowlist(allowlist_text)
+    allowed, errors, reasons = parse_allowlist(allowlist_text)
     for error in errors:
         print(error, file=out)
     failures = len(errors)
+    owned = test_rule_lanes(files, read)
+    for (path, kind), reason in sorted(reasons.items()):
+        lane = claimed_lane(reason)
+        wrong = sorted(f"{label} ({rule_lane})"
+                       for label, rule_lane in owned.get(path, ())
+                       if lane and rule_lane != lane)
+        if wrong:
+            failures += 1
+            print(f"{ALLOWLIST}: `{path} {kind}` says {lane}, but its test "
+                  f"is in another lane: {', '.join(wrong)} (docs/TESTING.md "
+                  f"§9: a target's lane is its tag). Tag the target or "
+                  f"correct the reason.", file=out)
     for (path, kind), lines in sorted(hits.items()):
         where = ", ".join(str(n) for n in lines)
         if (path, kind) not in allowed:

@@ -325,6 +325,7 @@ py_test(
     srcs = [
         "lint_test_time.py",
         "lint_test_time_test.py",
+        "trace.py",
     ],
     legacy_create_init = False,
     main = "lint_test_time_test.py",
