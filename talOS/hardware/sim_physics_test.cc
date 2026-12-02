@@ -1451,7 +1451,7 @@ struct WorldFixture {
 };
 
 TEST(SimWorld, ZeroErrorStraightRotationAndArcMatchCommandedChassisMotion) {
-  for (const auto [vx, vy, omega] :
+  for (const auto& [vx, vy, omega] :
        {std::tuple{1.0, 0.0, 0.0}, std::tuple{0.0, 0.0, 0.8},
         std::tuple{0.8, 0.3, 0.6}}) {
     WorldFixture world{
