@@ -17,8 +17,13 @@ bazel run //talOS/simulation/mujoco/robots:generate_robot -- \
 Under `bazel run`, relative paths are from the workspace root. The output
 depends only on the file's contents and name: two runs give the same bytes,
 and every number is written with six significant digits. `--check` writes
-nothing and exits 1, printing the regenerate command and a diff, when
-`--out` is not what the parameters give.
+nothing and exits 1 when `--out` is not what the parameters give, printing
+the regenerate command, and a diff when `--out` exists but differs (a
+missing or non-UTF-8 `--out` gets the command alone).
+`--talos-repository NAME`, talOS's canonical repository name, makes that
+command name the generator by the main repository's name for talOS;
+empty, the default, means talOS is the main repository.
+`robot_model_sync_test` (below) passes it.
 
 The model follows [the rules every robot model meets](../README.md#writing-a-robot-model)
 (one root body, the field's collision bits, one plain `<motor>` per talOS
