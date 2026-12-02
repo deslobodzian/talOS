@@ -69,7 +69,8 @@ class VelocityMechanism {
   // Entered after at_speed_entry_tick_count consecutive ticks within
   // at_speed_entry_rps of the clamped goal; kept while within the exit band,
   // max(at_speed_entry_rps, at_speed_exit_frac * |goal|); lost when the
-  // error leaves it, the asked goal changes, or the goal stops. A tick
+  // error leaves it, the clamped goal changes by more than
+  // kTargetEpsilonRps, or the goal stops. A tick
   // counts only on a recent velocity sample: Motor::velocity_age(), read
   // from its State and so known without the bridge's clock mapping, at most
   // ReadinessAgeBound (four status periods). Any other sample, an unknown age
@@ -118,7 +119,7 @@ class VelocityMechanism {
   double current_a_{0};
   double goal_rps_{0};
   double commanded_rps_{0};
-  double readiness_goal_rps_{0};  // the asked goal readiness counts toward
+  double readiness_goal_rps_{0};  // the clamped goal readiness counts toward
   int entry_ticks_{0};
   double last_commanded_rps_{0};
   std::optional<Time> last_drive_;  // when the last driving tick ran

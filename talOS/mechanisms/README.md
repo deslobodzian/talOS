@@ -345,10 +345,11 @@ is `control::VelocityState` (`requested_rps` is the clamped goal).
 | `spin_down_rps2` | rot/s² | 0 (off) | a live goal smaller than (or opposite to) the last command is approached at most this fast; losing the goal is neutral at once, and the first goal after a tick that drove nothing (a lost goal, a disable, a node start) is approached from the measured velocity, so a wheel that kept spinning is not reversed at once |
 | `slot` | | 0 | gain slot |
 
-A goal of at most 1e-3 rot/s is never at speed, and a change of the asked
-goal restarts the entry count. A tick counts toward at speed only on a
-recent velocity sample: `Motor::velocity_age()`, its age at the State it
-arrived in, at most `ReadinessAgeBound` (`devices.h`: four status periods,
+A goal of at most 1e-3 rot/s is never at speed, and a change of the clamped
+goal by more than 1e-3 rot/s restarts the entry count (asked goals beyond
+`max_velocity_rps` that clamp to the same goal do not). A tick counts
+toward at speed only on a recent velocity sample: `Motor::velocity_age()`,
+its age at the State it arrived in, at most `ReadinessAgeBound` (`devices.h`: four status periods,
 20 ms at 200 Hz, the age at which the RoboRIO reports a signal late; wider
 than `RezeroAgeBound` so one late frame does not flap readiness). That age is
 read from the State, so at speed does not wait for the bridge's clock
