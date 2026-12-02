@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -1339,6 +1340,59 @@ TEST(PositionMechanism,
   carriage.Drive(0.5, 5ms);  // reads 0.0 (slow #2)
   EXPECT_TRUE(carriage.mech().homed());
   EXPECT_EQ(carriage.Applied().mode, Mode::kMotionMagic);
+}
+
+// A CAN gap freezes the motor's velocity: the gateway repeats the last
+// sample with a growing age, valid until command_timeout_us, so a slow
+// reading taken just before the gap would count as rest on every tick of it
+// while the mechanism moves on. A settling reading counts only when its
+// velocity is at most RezeroAgeBound (two status periods, 10 ms at 200 Hz)
+// old at its State: a slow sample exactly that old settles the carriage, one
+// 1 us older never does however long it repeats, and a late reading breaks a
+// run of slow ones as an invalid one does.
+// REQ-SAFE-36
+TEST(PositionMechanism, LimitSwitchSettlingCountsOnlyRecentVelocitySamples) {
+  const auto zeroed_while_moving = [](Rig<>& carriage) {
+    carriage.SetMotor(1.0, -0.5);
+    carriage.hw.set_digital_input("carriage", "carriage_home", true);  // open
+    carriage.Start();
+    carriage.Drive(0.5, 30ms);
+    carriage.hw.set_digital_input("carriage", "carriage_home", false);
+    carriage.Drive(0.5, 30ms);  // the switch sets the frame while moving
+    ASSERT_EQ(carriage.mech().phase(), PositionPhase::kHoming);
+    ASSERT_FALSE(carriage.mech().homed());
+  };
+  struct Row {
+    std::uint32_t velocity_age_us;
+    bool homes;
+  };
+  for (const Row& row : {Row{10'000, true}, Row{10'001, false}}) {
+    SCOPED_TRACE(row.velocity_age_us);
+    Rig carriage{"carriage"};
+    zeroed_while_moving(carriage);
+    carriage.hw.set_motor("carriage", "carriage", 1.0, -0.02, 0,
+                          row.velocity_age_us);
+    carriage.Drive(0.5, 90ms);  // the same slow sample on every State
+    ASSERT_TRUE(carriage.mech().connected());
+    EXPECT_EQ(carriage.mech().homed(), row.homes);
+    if (!row.homes) carriage.ExpectNeutral();
+  }
+
+  // A late reading between two recent slow ones breaks the run (home_samples
+  // is 2), as an invalid one does.
+  Rig carriage{"carriage"};
+  zeroed_while_moving(carriage);
+  carriage.SetMotor(1.0, 0.0);
+  carriage.Drive(0.5, 5ms);  // reads -0.5; publishes 0.0
+  carriage.hw.set_motor("carriage", "carriage", 1.0, 0.0, 0, 50'000);
+  carriage.Drive(0.5, 5ms);  // reads 0.0 (slow #1); publishes the late one
+  carriage.SetMotor(1.0, 0.0);
+  carriage.Drive(0.5, 5ms);  // reads the late one (breaks the run)
+  carriage.Drive(0.5, 5ms);  // reads 0.0 (slow #1)
+  EXPECT_FALSE(carriage.mech().homed());
+  carriage.ExpectNeutral();
+  carriage.Drive(0.5, 5ms);  // reads 0.0 (slow #2)
+  EXPECT_TRUE(carriage.mech().homed());
 }
 
 // Settling gets its own homing_timeout_us counted from the first live tick

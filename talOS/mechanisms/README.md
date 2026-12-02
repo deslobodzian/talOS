@@ -194,7 +194,11 @@ So a limit-switch mechanism settles first: it stays unhomed (`homed()` false;
 `kHoming` with `driving()` false on a live goal, `kUnhomed` otherwise),
 commanding neutral (the motor's `brake` or coast), until its last
 `home_samples` readings with valid feedback were all slower than
-`homing_stall_rps`; an invalid reading breaks the run. Readings count on
+`homing_stall_rps`; an invalid reading breaks the run, and so does a late
+one, whose velocity was more than `RezeroAgeBound` (two status periods, 10 ms
+at 200 Hz) old at its State (`Motor::velocity_age()`): during a CAN gap the
+gateway repeats the last velocity, valid until `command_timeout_us`, and one
+slow sample must not count as rest on every tick of the gap. Readings count on
 every tick, enabled or not, with or without a goal, and before the zero too,
 so a mechanism already at rest when the switch zeroes it (against a stop, or
 resting on its switch at power-on) is homed at once. On a live goal the

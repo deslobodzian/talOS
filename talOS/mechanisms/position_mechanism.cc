@@ -305,9 +305,9 @@ void PositionMechanism::update() {
   // that speed and overshoot past the switch by v^2 / (2 * acceleration),
   // so the mechanism first settles: it is not homed, and drives nothing,
   // until its last home_samples readings with valid feedback are all slower
-  // than homing_stall_rps (an invalid one breaks the run). Velocity does not
-  // depend on the frame, and rest is rest whether or not the mechanism is
-  // enabled or has a goal, so every tick's reading counts, before the zero
+  // than homing_stall_rps (an invalid or late one breaks the run). Velocity
+  // does not depend on the frame, and rest is rest whether or not the mechanism
+  // is enabled or has a goal, so every tick's reading counts, before the zero
   // too: a mechanism already at rest when the switch zeroes it (on a stop,
   // or resting on its switch at power-on) is homed at once. The homing
   // timeout runs only while a live goal waits on the settling (settle()).
@@ -337,8 +337,14 @@ void PositionMechanism::update() {
   position_rot_ = motor_.position();
   velocity_rps_ = motor_.velocity();
   if (limit_switch_.has_value()) {
+    // A velocity older than RezeroAgeBound at its State is a late frame:
+    // during a CAN gap the gateway repeats the last sample, valid until
+    // command_timeout_us, and that one slow reading must not count as rest
+    // on every tick of the gap while the mechanism moves on.
+    const std::optional<Duration> velocity_age = motor_.velocity_age();
+    const bool recent = velocity_age && *velocity_age <= rezero_skew_;
     rest_count_ =
-        connected_ && std::abs(velocity_rps_) < homing_stall_rps_
+        connected_ && recent && std::abs(velocity_rps_) < homing_stall_rps_
             ? (rest_count_ < home_samples_ ? rest_count_ + 1 : home_samples_)
             : 0;
     if (rest_count_ >= home_samples_) settling_ = false;  // at rest: homed
