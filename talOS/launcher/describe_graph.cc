@@ -857,9 +857,9 @@ std::vector<naming::Diagnostic> DescribeGraph(
   }
   // The Studio bridge, an observer, is probed beside the roster but not
   // joined with it (REQ-OPS-30): once the other first probes have returned,
-  // its own is waited for at most kStudioProbeGrace, then cut short through
-  // a stop pipe of its own, and it is left out like any probe that did not
-  // answer. A launch stop cuts it short at once.
+  // its own is waited for at most options.studio_probe_grace, then cut short
+  // through a stop pipe of its own, and it is left out like any probe that
+  // did not answer. A launch stop cuts it short at once.
   std::vector<std::size_t> roster;
   std::optional<std::size_t> studio;
   for (std::size_t i = 0; i < specs.size(); ++i) {
@@ -905,7 +905,7 @@ std::vector<naming::Diagnostic> DescribeGraph(
     int ready = 0;
     do {
       ready = ::poll(waiting.data(), waiting.size(),
-                     static_cast<int>(kStudioProbeGrace.count()));
+                     static_cast<int>(options.studio_probe_grace.count()));
     } while (ready < 0 && errno == EINTR);
     const bool answered_in_time =
         ready > 0 && (waiting[0].revents & POLLIN) != 0;
@@ -918,7 +918,8 @@ std::vector<naming::Diagnostic> DescribeGraph(
     if (!answered_in_time && !out[*studio].answered &&
         !StopWithin(stop_fd, std::chrono::milliseconds{0})) {
       out[*studio].error =
-          "no answer within " + std::to_string(kStudioProbeGrace.count()) +
+          "no answer within " +
+          std::to_string(options.studio_probe_grace.count()) +
           " ms of the other members' probes; the probe was killed";
     }
   }

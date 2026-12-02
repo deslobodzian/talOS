@@ -49,6 +49,11 @@ struct NodeSpec {
   bool sim_gateway{false};
 };
 
+// How long DescribeGraph waits for the Studio bridge's probe once every
+// other member's first probe has returned (REQ-OPS-30: an observer does not
+// hold the roster's start).
+inline constexpr std::chrono::milliseconds kStudioProbeGrace{1000};
+
 struct LauncherOptions {
   // No default: the framework names no robot, so the caller must say which
   // config to launch. Empty means missing.
@@ -170,6 +175,10 @@ struct LauncherOptions {
   // native wheels (robotpy-wpimath) needs several seconds on its first run
   // from a freshly copied bundle, while macOS checks every new library.
   int describe_timeout_ms{15000};
+  // Internal describe seam: how long DescribeGraph waits for the Studio
+  // bridge's probe once every other member's first probe has returned.
+  // Production always uses kStudioProbeGrace; no flag or config key sets it.
+  std::chrono::milliseconds studio_probe_grace{kStudioProbeGrace};
 
   // Bundle directory assembled by talos_bundle.
   std::string bundle_dir;

@@ -892,12 +892,17 @@ TEST(DescribeGraphUnitTest, ASubsystemWhoseBinaryHasAnotherNameFailsCoverage) {
 }
 
 // The Studio bridge, an observer, does not hold the roster's start on its
-// probe: one that has not answered kStudioProbeGrace after the other
-// members' probes is killed and left out (its one warning), long before the
-// describe deadline every other probe gets, while the members are
-// described. One that answers in time is described like any member.
+// probe: one still running `studio_probe_grace` after the other members'
+// probes have returned is killed and left out (its one warning), while the
+// members are described; one that answers inside the grace is described
+// like any member. Both sides are judged by the probe's outcome, not by a
+// clock: the late bridge answers 10 s after it starts, a third of the 30 s
+// describe deadline, so a wait for anything but the 50 ms grace (the
+// deadline less a second, say) sees it answer; the prompt bridge answers
+// after 1.5 s, inside its 20 s grace, so a wait shorter than that (none, or
+// the production 1 s in place of the option) cuts it.
 // REQ-OPS-30
-TEST(DescribeGraphUnitTest, AHungStudioProbeDoesNotHoldTheRoster) {
+TEST(DescribeGraphUnitTest, AStudioProbeIsCutAtItsGraceNotTheDeadline) {
   const std::filesystem::path dir =
       std::filesystem::path{::testing::TempDir()} / "describe_graph_studio";
   std::filesystem::remove_all(dir);
@@ -905,42 +910,42 @@ TEST(DescribeGraphUnitTest, AHungStudioProbeDoesNotHoldTheRoster) {
   NodeSpec alpha = StubSpec(
       "alpha", "//example/alpha:node",
       DescribingStubAt(dir, "alpha.sh", "alpha", "//example/alpha:node"));
-  NodeSpec hung = StubSpec(
-      std::string{kStudioBridgeName}, "//studio/bridge:studio_bridge",
-      DescribingStubAt(dir, "hung.sh", "studio_bridge",
-                       "//studio/bridge:studio_bridge", "exec sleep 600\n"));
-  hung.studio_bridge = true;
-  hung.critical = false;
+  const auto studio = [&](std::string_view file, std::string_view before) {
+    NodeSpec spec = StubSpec(
+        std::string{kStudioBridgeName}, "//studio/bridge:studio_bridge",
+        DescribingStubAt(dir, file, "studio_bridge",
+                         "//studio/bridge:studio_bridge", before));
+    spec.studio_bridge = true;
+    spec.critical = false;
+    return spec;
+  };
   LauncherOptions options;
   options.output_dir = dir.string();
-  // A joined probe would answer only at this deadline, and say so.
   options.describe_timeout_ms = 30000;
 
+  options.studio_probe_grace = std::chrono::milliseconds{50};
   std::vector<NodeDescription> described;
-  const auto diagnostics = DescribeGraph({alpha, hung}, options, described);
+  const auto diagnostics = DescribeGraph(
+      {alpha, studio("late.sh", "sleep 10\n")}, options, described);
   ASSERT_EQ(described.size(), 2u);
   EXPECT_TRUE(described[0].answered) << described[0].error;
-  EXPECT_FALSE(described[1].answered);
-  EXPECT_EQ(described[1].error.find("30000"), std::string::npos)
-      << "the roster waited out the Studio probe's deadline: "
-      << described[1].error;
-  EXPECT_NE(described[1].error.find(std::to_string(kStudioProbeGrace.count()) +
-                                    " ms"),
+  EXPECT_FALSE(described[1].answered)
+      << "the roster waited past the 50 ms grace for the Studio probe";
+  EXPECT_NE(described[1].error.find("no answer within 50 ms"),
             std::string::npos)
       << described[1].error;
   EXPECT_FALSE(naming::HasError(diagnostics));
   EXPECT_NE(FindingAbout(diagnostics, kStudioBridgeName, "without Studio"),
             nullptr);
 
-  NodeSpec prompt =
-      StubSpec(std::string{kStudioBridgeName}, "//studio/bridge:studio_bridge",
-               DescribingStubAt(dir, "prompt.sh", "studio_bridge",
-                                "//studio/bridge:studio_bridge"));
-  prompt.studio_bridge = true;
-  prompt.critical = false;
-  DescribeGraph({alpha, prompt}, options, described);
+  options.studio_probe_grace = std::chrono::milliseconds{20000};
+  DescribeGraph({alpha, studio("prompt.sh", "sleep 1.5\n")}, options,
+                described);
   ASSERT_EQ(described.size(), 2u);
-  EXPECT_TRUE(described[1].answered) << described[1].error;
+  EXPECT_TRUE(described[0].answered) << described[0].error;
+  EXPECT_TRUE(described[1].answered)
+      << "a Studio probe answering inside its grace was cut: "
+      << described[1].error;
   std::filesystem::remove_all(dir);
 }
 

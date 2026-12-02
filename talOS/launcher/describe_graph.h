@@ -149,11 +149,6 @@ std::vector<naming::Diagnostic> LintTelemetryConfig(
 // directory.
 std::string DeclaredGraphPath(const LauncherOptions& options);
 
-// How long DescribeGraph waits for the Studio bridge's probe once every
-// other member's first probe has returned (REQ-OPS-30: an observer does not
-// hold the roster's start).
-inline constexpr std::chrono::milliseconds kStudioProbeGrace{1000};
-
 // Phase one of a launch: ask every binary in the roster what it is, assemble
 // the graph they describe, and lint it. The binaries, not the config, are the
 // source: a second declaration of the topology is a thing to forget to update.
@@ -184,8 +179,9 @@ inline constexpr std::chrono::milliseconds kStudioProbeGrace{1000};
 // (StudioBridgeFinding), never an error, and Run leaves it out of the
 // session (DropUnansweredStudioBridge). Its probe runs beside the first pass
 // but is not joined with it: once the other first probes have returned it
-// is waited for at most kStudioProbeGrace, then killed and counted as not
-// answering; it is never probed again with the graph.
+// is waited for at most `options.studio_probe_grace` (kStudioProbeGrace),
+// then killed and counted as not answering; it is never probed again with
+// the graph.
 //
 // `stop_fd` is ProbeDescribe's: once it reads ready, every running probe is
 // killed and none is started, so the result describes no roster and the
