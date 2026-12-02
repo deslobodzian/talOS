@@ -313,9 +313,11 @@ TEST(SupervisionPolicy, StalledLoopIsKilledThoughItsHeartbeatMoves) {
 }
 
 // The launcher's own stall inside a pass -- after it samples the clock and
-// before it reads a row (its stderr behind a full pipe, a page fault, the
-// host descheduling it) -- never counts against a run that dispatched
-// throughout, even when the next pass follows at once. A run whose dispatch
+// before it reads a row, or after the read (its stderr behind a full pipe, a
+// page fault, the host descheduling it) -- never counts against a run: not
+// against one that dispatched throughout, even when the next pass follows at
+// once, and not against one that stopped, whose look is judged at the time
+// read before the row. A run whose dispatch
 // count then really stops is still killed one heartbeat timeout after the
 // last read that saw it move, not 1 ns sooner.
 // REQ-OPS-05
@@ -347,10 +349,25 @@ TEST(SupervisionPolicy, LaunchersOwnStallInsideAPassIsNotARunStall) {
   now += 1ms;
   EXPECT_EQ(run.Watch(clock, read, limits).kill, std::string_view{}) << At(now);
   // From here the dispatch count does not move.
-  for (; now < last_moved_read + 500ms; now += 10ms) {
+  for (; now < last_moved_read + 400ms; now += 10ms) {
     ASSERT_EQ(run.Watch(clock, read, limits).kill, std::string_view{})
         << At(now);
   }
+  // A pass that reads the unchanged row and then stalls 200 ms, past the
+  // timeout, is judged at the time it read before the row: the run had shown
+  // no progress only for 400 ms by then, so its stall is not lengthened by
+  // the launcher's.
+  now = last_moved_read + 400ms;
+  const auto read_then_stall = [&] {
+    const RowObservation unchanged = row;
+    now += 200ms;
+    return unchanged;
+  };
+  const LivenessCheck stalled_after_read =
+      run.Watch(clock, read_then_stall, limits);
+  EXPECT_EQ(stalled_after_read.kill, std::string_view{});
+  EXPECT_EQ(stalled_after_read.judged_at, last_moved_read + 400ms)
+      << At(stalled_after_read.judged_at);
   now = last_moved_read + 500ms - 1ns;
   EXPECT_EQ(run.Watch(clock, read, limits).kill, std::string_view{});
   now = last_moved_read + 500ms;
