@@ -123,7 +123,8 @@ PACKAGE_TARGETS = {"messages", "node", "node_bin", "node_test"}
 LONGEST_LANE = "teleop"
 PERIOD_US = 20000
 MAX_CAN_ID = 62  # 63 is the CAN broadcast id
-MAX_DIO = 31  # talOS/hardware/config.cc: DIO channels 0..31
+# talOS/hardware/config.h kMaxDioChannel: the RoboRIO's DIO channels 0..30.
+MAX_DIO = 30
 # The joystick 0 buttons a scaffold's teleop binding may take, lowest first
 # (talOS/teleop/README.md: buttons 1..32). It starts at 3, the button every
 # scaffold took before it skipped the ones a robot already binds.
@@ -3252,16 +3253,58 @@ def int_values(tree, keys):
     return found
 
 
+def table_values(tree, key):
+    """Every value under `key` anywhere in `tree` (nested dicts and
+    lists)."""
+    found = []
+
+    def walk(value):
+        if isinstance(value, dict):
+            for name, item in value.items():
+                if name == key:
+                    found.append(item)
+                else:
+                    walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(tree)
+    return found
+
+
 def used_can_ids(subsystems):
     """Every can_id in the effective [subsystems] view: inherited through
     `include`, layered from `defaults` files, read from custom `path`s."""
     return int_values(subsystems, ("can_id",))
 
 
+def mxp_pwm_shared_dio(channel):
+    """The DIO pin an MXP PWM channel shares (talOS/hardware/config.h
+    MxpPwmSharedDio): PWM 10..13 are DIO 10..13 and PWM 14..19 are DIO
+    18..23; a header PWM channel (0..9) shares none (None)."""
+    if 10 <= channel <= 13:
+        return channel
+    if 14 <= channel <= 19:
+        return channel + 4
+    return None
+
+
 def used_dio_channels(subsystems):
-    """Every DIO channel (dio, dio_a, dio_b) in the effective [subsystems]
-    view."""
-    return int_values(subsystems, ("dio", "dio_a", "dio_b"))
+    """Every DIO pin in the effective [subsystems] view: a DIO channel
+    (dio, dio_a, dio_b) and the pin an MXP PWM output's channel holds."""
+    used = int_values(subsystems, ("dio", "dio_a", "dio_b"))
+    pwm = set()
+    for outputs in table_values(subsystems, "pwm_outputs"):
+        if isinstance(outputs, dict):
+            pwm |= int_values(outputs, ("channel",))
+    return used | {pin for pin in map(mxp_pwm_shared_dio, pwm)
+                   if pin is not None}
+
+
+def free_dio_channel(used):
+    """The lowest DIO channel, 0..MAX_DIO, not in `used`, or None."""
+    return next((i for i in range(MAX_DIO + 1) if i not in used), None)
 
 
 # A binding a subsystem file keeps commented until its gains are tuned, as
@@ -3522,8 +3565,7 @@ def plan(root, robot, name, lang, kind="velocity", raw=False):
                           f"{rel(root, configuration)}")
     dio = None
     if kind == "position":
-        used = used_dio_channels(subsystems)
-        dio = next((i for i in range(MAX_DIO + 1) if i not in used), None)
+        dio = free_dio_channel(used_dio_channels(subsystems))
         if dio is None:
             raise Refused(f"every DIO channel 0..{MAX_DIO} is taken in "
                           f"{rel(root, configuration)}")

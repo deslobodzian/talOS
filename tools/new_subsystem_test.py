@@ -515,6 +515,60 @@ class NewSubsystemTest(unittest.TestCase):
                 self.assertEqual(
                     subsystem["digital_inputs"]["wrist_home"]["dio"], 2)
 
+    # REQ-DEV-01: the home switch's channel must load. The RoboRIO has DIO
+    # 0..30, and an MXP PWM channel holds its DIO pin (PWM 10..13 on DIO
+    # 10..13, PWM 14..19 on DIO 18..23; header PWM 0..9 on none), so the
+    # picker skips those and refuses a robot with no channel left.
+    def test_plan_picks_a_dio_channel_config_load_accepts(self):
+        def plan_position(devices):
+            with tempfile.TemporaryDirectory() as root:
+                configuration = os.path.join(root, "bot", "main_processor",
+                                             "configuration")
+                os.makedirs(os.path.join(configuration, "subsystems"))
+                for path, text in (
+                        ("BUILD", ""),
+                        ("robot.toml",
+                         '[robot]\nname = "bot"\n\n[[subsystems]]\n'
+                         'name = "shooter"\npath = "subsystems/shooter.toml"\n'),
+                        ("subsystems/shooter.toml",
+                         '[subsystem]\nname = "shooter"\n' + devices)):
+                    with open(os.path.join(configuration, path), "w",
+                              encoding="utf-8") as f:
+                        f.write(text)
+                writes, _ = new_subsystem.plan(root, "bot", "wrist", "py",
+                                               kind="position")
+                subsystem = tomllib.loads(next(
+                    new for path, _, new in writes
+                    if path == os.path.join(configuration, "subsystems",
+                                            "wrist.toml")))
+                return subsystem["digital_inputs"]["wrist_home"]["dio"]
+
+        # Up to the gateway's caps, leaving the switch one digital input:
+        # seven digital inputs, then quadrature encoders, then digital
+        # outputs, DIO 0..last.
+        def taken(last):
+            dio = list(range(last + 1))
+            text = "".join(f"[digital_inputs.b{pin}]\ndio = {pin}\n"
+                           for pin in dio[:7])
+            pairs = dio[7:15]
+            text += "".join(f"[encoders.e{a}]\ndio_a = {a}\ndio_b = {b}\n"
+                            for a, b in zip(pairs[::2], pairs[1::2]))
+            return text + "".join(f"[digital_outputs.d{pin}]\ndio = {pin}\n"
+                                  for pin in dio[15:])
+
+        # DIO 0..17 taken; MXP PWM 14 holds DIO 18, header PWM 5 none.
+        self.assertEqual(plan_position(
+            taken(17) + "[pwm_outputs.light]\nchannel = 14\n"
+            "[pwm_outputs.fan]\nchannel = 5\n"), 19)
+        # DIO 0..9 taken; MXP PWM 10 holds DIO 10.
+        self.assertEqual(plan_position(
+            taken(8) + "[digital_outputs.d9]\ndio = 9\n"
+            "[pwm_outputs.light]\nchannel = 10\n"), 11)
+        # Device caps keep a loadable robot from holding all 31, so the
+        # last channel and the refusal are pinned on the picker itself.
+        self.assertEqual(new_subsystem.free_dio_channel(set(range(30))), 30)
+        self.assertIsNone(new_subsystem.free_dio_channel(set(range(31))))
+
     def test_position_name_cannot_shadow_a_subsystem_file_key(self):
         # A position node's parameter table is [<name>] in its subsystem
         # file (C++ and Python alike), so a name the framework reads there
