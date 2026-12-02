@@ -338,6 +338,60 @@ TEST(SimulatedEventLoop, AWatcherPutOnCountsDropsFromWhereItWasPut) {
   EXPECT_EQ(latest.back().dropped, 1U);
 }
 
+// Input replay's timer hook (detail::InputReplayAccess::run_timers_found_at):
+// a timer found due 2.5 periods after its deadline fires once, at now,
+// stamped with its deadline, counting 3 periods (its sequence, 2 of them
+// dropped), and next fires 3 periods on, on its phase; a timer due after now
+// does not run, though it was due by then; found at now, the timer counts
+// what the clock gives. Finding timers due before now is refused.
+// REQ-OPS-14
+TEST(SimulatedEventLoop, ATimerFoundDueLateCountsWhatItMissedOnItsPhase) {
+  SimulationEnvironment environment;
+  SimulatedEventLoop<> loop{
+      environment,
+      SimulatedEventLoop<>::Options{.delivery = Delivery::BEFORE_TIMERS}};
+  std::vector<Context> fired;
+  auto on_tick = [&](const Context& context) { fired.push_back(context); };
+  const auto tick = loop.register_timer("tick", make_thunk(&on_tick));
+  const auto slow = loop.register_timer("slow", make_thunk(&on_tick));
+  const MonotonicTime origin = loop.monotonic_now();
+  loop.arm_timer(tick, origin + 1ms, 1ms);
+  loop.arm_timer(slow, origin + 1500us, 10ms);
+  loop.run_until(origin + 1ms - Duration{1});
+  loop.advance_until(origin + 1ms);
+
+  EXPECT_THROW(detail::InputReplayAccess::run_timers_found_at(
+                   loop, tick, origin + 1ms - Duration{1}),
+               std::invalid_argument);
+  EXPECT_TRUE(detail::InputReplayAccess::run_timers_found_at(loop, tick,
+                                                             origin + 3500us));
+  ASSERT_EQ(fired.size(), 1U);
+  EXPECT_EQ(fired[0].source_id, tick);
+  EXPECT_EQ(fired[0].event_time, origin + 1ms);
+  EXPECT_EQ(fired[0].now, origin + 1ms);
+  EXPECT_EQ(fired[0].sequence, 3U);
+  EXPECT_EQ(loop.source_counters()[tick].dropped.load(), 2U);
+  EXPECT_FALSE(detail::InputReplayAccess::run_timers_found_at(loop, slow,
+                                                              origin + 3500us));
+  EXPECT_EQ(fired.size(), 1U);
+  EXPECT_EQ(loop.next_deadline(), origin + 1500us);
+
+  loop.run_until(origin + 4ms);
+  ASSERT_EQ(fired.size(), 3U);
+  EXPECT_EQ(fired[1].source_id, slow);
+  EXPECT_EQ(fired[2].source_id, tick);
+  EXPECT_EQ(fired[2].event_time, origin + 4ms);
+  EXPECT_EQ(fired[2].sequence, 1U);
+
+  loop.advance_until(origin + 6500us);
+  EXPECT_TRUE(detail::InputReplayAccess::run_timers_found_at(loop, tick,
+                                                             origin + 6500us));
+  ASSERT_EQ(fired.size(), 4U);
+  EXPECT_EQ(fired[3].event_time, origin + 5ms);
+  EXPECT_EQ(fired[3].sequence, 2U);
+  EXPECT_EQ(loop.next_deadline(), origin + 7ms);
+}
+
 // REQ-RT-03
 TEST(SimulatedEventLoop, PausedClockCoalescesMissedTimersOnOriginalPhase) {
   SimulationEnvironment environment;

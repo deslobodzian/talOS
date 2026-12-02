@@ -416,6 +416,15 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   `Context::sequence` and `Context::dropped`, a latest-value watcher's
   skipped messages and a restarted run's attach included
   (`InputReplay.ALatestValueWatcherIsFedTheDropsAndSequencesItSawLive`).
+  A firing the live loop made a period or more late (`cycles` above 1)
+  coalesced the deadlines it missed, and replays so: once, at its
+  deadline, counting the periods it missed (`Context::sequence`, its
+  source's dropped counter) as a loop that found it due at the last
+  deadline they coalesced would (`RecordedFiring::coalesced_through`: its
+  deadline plus its cycles less one of the timer's recorded periods), so
+  its timer's next deadline is on its live phase and the deadlines between
+  never fire
+  (`InputReplay.ALateFiringReplaysOnceWithItsCyclesOnItsPhase`).
   A drain the program's loop cannot take whole (more than its
   `max_messages_per_tick` of a topic, or two messages of a topic every
   watcher reads latest-value only) is split over drains at its instant
@@ -430,7 +439,10 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
     so its age is not the one it had live, when handled or after: a
     `Subscription::age()` or `fresh()` judged within a wake-up latency of
     `command_timeout_us` can give the other answer on replay (fresh when
-    handled where it was stale live, stale later where it was fresh);
+    handled where it was stale live, stale later where it was fresh). A
+    firing runs at its deadline, a late one too, so its handler's `now()`
+    is earlier than live by its latency, for a late one at least the
+    periods it missed;
   - a watcher of a topic the program also sends sees what the replayed
     program sends, not what the log recorded;
   - a topic watched twice whose sequence watcher stopped at its cap in a
@@ -441,11 +453,10 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
     another drain at that instant, and the drains after it hold other
     counts;
   - the order holds only for each recorded firing the replayed loop makes at
-    its recorded deadline: one that fired live late by a period or more
-    (`cycles` above 1) replays at every deadline it coalesced, a timer a
-    handler armed relative to its `now()` fires a dispatch latency earlier
-    (below), and a restarted program's later runs keep the first run's
-    phase, so their firings and drains interleave by time alone.
+    its recorded deadline: a timer a handler armed relative to its `now()`
+    fires a dispatch latency earlier (below), and a restarted program's
+    later runs keep the first run's phase, so their firings and drains
+    interleave by time alone.
     `InputReplayReport::unmade_firings` counts the recorded firings whose
     timer was not due at their deadline (`first_unmade_firing` is the
     first). The replay still succeeds: a node binary prints

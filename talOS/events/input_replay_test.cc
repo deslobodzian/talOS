@@ -4149,7 +4149,7 @@ void WriteLiveLog(const std::string& dir, const std::vector<LiveDispatch>& run,
 // What program P saw live (its log `file` in `dir` replayed exactly), and
 // what it sees fed its own receipts (every log in `dir`) by input replay
 // under `delivery`, on a loop that drains at most `cap` messages of a
-// topic at once.
+// topic at once, its report in `report` when given.
 template <template <typename> class P>
 auto LiveOf(const std::string& dir, const std::string& file = "probe.tlog") {
   log::LogReader reader{dir + "/" + file};
@@ -4163,7 +4163,8 @@ auto LiveOf(const std::string& dir, const std::string& file = "probe.tlog") {
 
 template <template <typename> class P>
 auto ReplayedOf(const std::string& dir, std::size_t cap = 64,
-                Delivery delivery = Delivery::ON_PUBLISH) {
+                Delivery delivery = Delivery::ON_PUBLISH,
+                InputReplayReport* report = nullptr) {
   const RecordedSession session{dir, "probe"};
   SimulationEnvironment environment;
   SimulatedEventLoop<> loop{environment, SimulatedEventLoop<>::Options{
@@ -4173,8 +4174,9 @@ auto ReplayedOf(const std::string& dir, std::size_t cap = 64,
                                              .run_start = session.run_start()}};
   P<SimulatedEventLoop<>> program{loop};
   loop.set_prompt(program.prompt());
-  const InputReplayReport report = ReplayInputs(loop, environment, session);
-  EXPECT_FALSE(report.stopped_at_gap.has_value());
+  const InputReplayReport replayed = ReplayInputs(loop, environment, session);
+  EXPECT_FALSE(replayed.stopped_at_gap.has_value());
+  if (report != nullptr) *report = replayed;
   return program.seen;
 }
 
@@ -4326,16 +4328,19 @@ constexpr int kEchoed = 1000;
 constexpr std::array<Duration, 2> kShapedPeriods = {1ms, 2ms};
 constexpr std::uint16_t kShapedTimers = 2;
 
-// One dispatch as a generated program saw it: what ProbeSeen holds, and its
-// event_time (a firing's deadline; a message's drain).
+// One dispatch as a generated program saw it: what ProbeSeen holds, its
+// event_time (a firing's deadline; a message's drain) and a firing's
+// Context::sequence, the periods it counted (0 for a message).
 struct ShapedSeen {
   ProbeSeen seen;
   std::int64_t event_ns{0};
+  std::uint64_t cycles{0};
   bool operator==(const ShapedSeen&) const = default;
 };
 
 std::ostream& operator<<(std::ostream& out, const ShapedSeen& seen) {
-  return out << seen.seen << " at " << seen.event_ns;
+  return out << seen.seen << " at " << seen.event_ns << " cycles "
+             << seen.cycles;
 }
 
 template <typename L, std::size_t kLayout>
@@ -4380,7 +4385,8 @@ class Shaped {
  private:
   void on_tick(const Context& context) {
     seen.push_back({{context.source_id, context.event_time.nanos(), values_},
-                    context.event_time.nanos()});
+                    context.event_time.nanos(),
+                    context.sequence});
     if (context.source_id == 0 && echo_.valid()) {
       echo_.send(EventsTest::SensorMessage{kEchoed + ++echoes_, 0.0F, 0.0F});
     }
@@ -4669,11 +4675,12 @@ void Mask(const std::vector<bool>& masked, std::vector<ShapedSeen>& live,
 // A firing: its timer and deadline.
 using Firing = std::pair<std::uint16_t, std::int64_t>;
 
-// The firings the replayed loop makes that `logs` did not record: every
-// deadline a late firing coalesced, and, for a restarted program, which
-// replays as one run on its first run's grid (with no end clamped before
-// an unfired deadline), every deadline after a run's last firing of a
-// timer, up to the next run's first or, after the last run, to its exit.
+// The firings the replayed loop makes that `logs` did not record: for a
+// restarted program, which replays as one run on its first run's grid
+// (with no end clamped before an unfired deadline), every deadline after a
+// run's last firing of a timer, up to the next run's first or, after the
+// last run, to its exit. A late firing's next deadline is the one its
+// cycles put it on.
 std::multiset<Firing> UnrecordedFirings(const std::vector<ShapedLog>& logs) {
   std::multiset<Firing> unrecorded;
   for (std::uint16_t timer = 0; timer < kShapedTimers; ++timer) {
@@ -4691,11 +4698,6 @@ std::multiset<Firing> UnrecordedFirings(const std::vector<ShapedLog>& logs) {
         }
         first = false;
         const auto cycles = std::max<std::uint64_t>(dispatch.sequence, 1);
-        for (std::uint64_t k = 1; k < cycles; ++k) {
-          unrecorded.emplace(timer, (dispatch.event_time +
-                                     period * static_cast<std::int64_t>(k))
-                                        .nanos());
-        }
         next = dispatch.event_time + period * static_cast<std::int64_t>(cycles);
       }
     }
@@ -4776,16 +4778,17 @@ void ExpectShapedRunsReplayAsRecorded(std::size_t layout, std::size_t small_cap,
 }
 
 // Generated realtime-shaped runs replay as recorded: every dispatch in its
-// recorded order, every watcher's value as its handler saw it, and each
-// dispatch's event_time but where replay runs a drain before the deadline
-// it ran after live. The runs hold drains that stop at the cap, a
-// latest-value topic twice in one recorded drain, a topic watched twice,
-// two timers due at one instant and backstop drains, and, under POLL, poll
-// ticks' drains; a topic the program sends and watches, which replay does
-// not feed but the program's own sends reach in the recorded drains; a
-// restarted program, which replays as one run on its first run's timeline;
-// and firings a period or more late, whose coalesced deadlines the replayed
-// loop makes too. The topic watched twice runs on the cap of 64 only: where
+// recorded order, every watcher's value as its handler saw it, each
+// firing's cycles, and each dispatch's event_time but where replay runs a
+// drain before the deadline it ran after live. The runs hold drains that
+// stop at the cap, a latest-value topic twice in one recorded drain, a
+// topic watched twice, two timers due at one instant and backstop drains,
+// and, under POLL, poll ticks' drains; a topic the program sends and
+// watches, which replay does not feed but the program's own sends reach in
+// the recorded drains; a restarted program, which replays as one run on its
+// first run's timeline; and firings a period or more late, each made once,
+// as recorded, with the deadlines it coalesced made by none. The topic
+// watched twice runs on the cap of 64 only: where
 // its sequence watcher stops at a smaller cap in a drain in which its
 // latest-value watcher took a later message, replay splits the drain at
 // that cap counting every message of the topic, so the latest-value watcher
@@ -4931,33 +4934,119 @@ TEST(InputReplay, AFiringAfterADrainThatFeedsNothingIsStillJudged) {
 }
 
 // A firing the live loop made a period or more late coalesced the
-// deadlines it missed (cycles 2: 3 ms after the 2 ms firing). The replayed
-// loop makes every deadline: the program sees a tick at 3 ms it did not see
-// live, before the 4 ms timer pass's drain, and otherwise the recorded
-// order. Every recorded firing is made where it was recorded.
+// deadlines it missed: it ran once, counting them in its cycles, and its
+// timer's next deadline stayed on its phase that many periods on. Replay
+// makes it once, at its deadline, with its cycles, and the timer's
+// following firings where they were recorded, so the program sees exactly
+// what it saw live (each firing's deadline and cycles included) and every
+// recorded firing is made. A 1 ms tick (source 0) and a 2 ms one (1), both
+// first due at 1 ms and 2 ms. Rows: the tick late by over a period while
+// the 2 ms timer due with it is not; the tick late by over two periods; a
+// stall of a second, which makes both late (1001 and 500 cycles); and the
+// tick's timer pass draining messages published during the stall, then the
+// 2 ms timer's pass draining one more, before a woken drain of a prompt
+// message published between the coalesced deadlines: every drain replays
+// in its recorded place relative to the one firing.
 // REQ-OPS-14
-TEST(InputReplay, ACoalescedFiringReplaysAtEveryDeadlineItCoalesced) {
-  const std::string dir = TempDir("coalesced");
+TEST(InputReplay, ALateFiringReplaysOnceWithItsCyclesOnItsPhase) {
+  const std::string dir = TempDir("late_firing");
   const auto at = [](Duration offset) { return kOrigin + offset; };
-  WriteProbeLog(dir, {{0, at(1ms), at(1005us)},
-                      {0, at(2ms), at(3200us), MonotonicTime{}, 2},
-                      {3, at(4ms), at(4001us), at(3500us), 0, 5},
-                      {0, at(4ms), at(4002us)}});
-  const std::vector<ProbeSeen> live = ProbeLive(dir);
-  ASSERT_EQ(live.size(), 4U);
-  std::vector<ProbeSeen> expected = live;
-  expected.insert(expected.begin() + 2, ProbeSeen{0, at(3ms).nanos(), {}});
+  struct Row {
+    const char* name;
+    std::vector<LiveDispatch> run;
+  };
+  const MonotonicTime none{};
+  const std::vector<Row> rows = {
+      {"cycles 2, the other timer on time",
+       {{0, at(1ms), at(1005us)},
+        {0, at(2ms), at(3200us), none, 2},
+        {1, at(2ms), at(3205us)},
+        {0, at(4ms), at(4005us)},
+        {1, at(4ms), at(4010us)},
+        {0, at(5ms), at(5005us)}}},
+      {"cycles 3",
+       {{0, at(1ms), at(1005us)},
+        {0, at(2ms), at(2005us)},
+        {1, at(2ms), at(2010us)},
+        {0, at(3ms), at(5200us), none, 3},
+        {1, at(4ms), at(5205us)},
+        {0, at(6ms), at(6005us)},
+        {1, at(6ms), at(6010us)},
+        {0, at(7ms), at(7005us)}}},
+      {"a stall of a second",
+       {{0, at(1ms), at(1005us)},
+        {0, at(2ms), at(2005us)},
+        {1, at(2ms), at(2010us)},
+        {0, at(3ms), at(1003200us), none, 1001},
+        {1, at(4ms), at(1003205us), none, 500},
+        {0, at(1004ms), at(1004005us)},
+        {1, at(1004ms), at(1004010us)},
+        {0, at(1005ms), at(1005005us)}}},
+      {"drains between the coalesced deadlines",
+       {{0, at(1ms), at(1005us)},
+        {0, at(2ms), at(2005us)},
+        {1, at(2ms), at(2010us)},
+        {2, at(3ms), at(5201us), at(4200us), 0, 2},
+        {4, at(3ms), at(5202us), at(3500us), 0, 1},
+        {0, at(3ms), at(5203us), none, 3},
+        {4, at(4ms), at(5204us), at(4800us), 1, 3},
+        {1, at(4ms), at(5205us)},
+        {3, at(4500us), at(5300us), at(4500us), 0, 4},
+        {0, at(6ms), at(6005us)},
+        {1, at(6ms), at(6010us)}}},
+  };
+  for (const Row& row : rows) {
+    SCOPED_TRACE(row.name);
+    WriteLiveLog<ShapedProbe>(dir, row.run);
+    const std::vector<ShapedSeen> live = LiveOf<ShapedProbe>(dir);
+    ASSERT_EQ(live.size(), row.run.size());
+    InputReplayReport report;
+    EXPECT_EQ(ReplayedOf<ShapedProbe>(dir, 64, Delivery::ON_PUBLISH, &report),
+              live);
+    EXPECT_EQ(report.unmade_firings, 0U);
+  }
+  std::filesystem::remove_all(dir);
+}
 
-  const RecordedSession session{dir, "probe"};
-  SimulationEnvironment environment;
-  SimulatedEventLoop<> loop{environment, SimulatedEventLoop<>::Options{
-                                             .delivery = Delivery::ON_PUBLISH,
-                                             .start = session.loop_start(),
-                                             .run_start = session.run_start()}};
-  Probe<SimulatedEventLoop<>> probe{loop};
-  loop.set_prompt(probe.prompt());
-  EXPECT_EQ(ReplayInputs(loop, environment, session).unmade_firings, 0U);
-  EXPECT_EQ(probe.seen, expected);
+// A restarted program replays as one run on its first run's phase, so the
+// deadlines between its runs fire on replay (3 ms and 4 ms, here, before
+// the second run's first firing at 5 ms); a late firing in its later run
+// (the 1 ms tick due at 6 ms, run at 8.2 ms: 3 cycles; the 2 ms one due
+// with it: 2) is made once, with its cycles, and its timers' following
+// firings where that run recorded them.
+// REQ-OPS-14
+TEST(InputReplay, ALateFiringInARestartedRunReplaysOnceOnItsPhase) {
+  const std::string dir = TempDir("late_restart");
+  const auto at = [](Duration offset) { return kOrigin + offset; };
+  const MonotonicTime none{};
+  WriteLiveLog<ShapedProbe>(dir, {{0, at(1ms), at(1005us)},
+                                  {0, at(2ms), at(2005us)},
+                                  {1, at(2ms), at(2010us)}});
+  WriteLiveLog<ShapedProbe>(dir,
+                            {{0, at(5ms), at(5005us)},
+                             {0, at(6ms), at(8200us), none, 3},
+                             {1, at(6ms), at(8205us), none, 2},
+                             {0, at(9ms), at(9005us)},
+                             {0, at(10ms), at(10005us)},
+                             {1, at(10ms), at(10010us)}},
+                            "probe.restart1.tlog", at(4ms));
+  std::vector<ShapedSeen> expected = LiveOf<ShapedProbe>(dir);
+  ASSERT_EQ(expected.size(), 3U);
+  const auto on_time = [](std::uint16_t timer, MonotonicTime deadline) {
+    return ShapedSeen{{timer, deadline.nanos(), {}}, deadline.nanos(), 1};
+  };
+  expected.push_back(on_time(0, at(3ms)));
+  expected.push_back(on_time(0, at(4ms)));
+  expected.push_back(on_time(1, at(4ms)));
+  const std::vector<ShapedSeen> restarted =
+      LiveOf<ShapedProbe>(dir, "probe.restart1.tlog");
+  ASSERT_EQ(restarted.size(), 6U);
+  expected.insert(expected.end(), restarted.begin(), restarted.end());
+
+  InputReplayReport report;
+  EXPECT_EQ(ReplayedOf<ShapedProbe>(dir, 64, Delivery::ON_PUBLISH, &report),
+            expected);
+  EXPECT_EQ(report.unmade_firings, 0U);
   std::filesystem::remove_all(dir);
 }
 

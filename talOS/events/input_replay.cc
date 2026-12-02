@@ -233,6 +233,8 @@ RecordedSession::RecordedSession(const std::string& path,
     std::uint16_t source{0};
     MonotonicTime event_time;
     MonotonicTime now;  // a receipt's
+    // A firing's last coalesced deadline (RecordedFiring).
+    MonotonicTime coalesced_through;
     // A receipt's: which of the log's watchers of its topic (in
     // registration order) took it, and the messages it skipped before it.
     std::uint16_t watcher{0};
@@ -745,10 +747,22 @@ RecordedSession::RecordedSession(const std::string& path,
       const auto kind = static_cast<EventKind>(header.kind);
       if (kind == EventKind::EXIT) read.exit = true;
       if (own_run != nullptr && kind == EventKind::TIMER) {
+        // The live loop counted `sequence` periods of the timer as armed
+        // (TimerState::period_ns), so it found it due no earlier than the
+        // last deadline they coalesced.
+        const std::int64_t period_ns =
+            header.source_id < timer_state.size()
+                ? timer_state[header.source_id].period_ns
+                : 0;
         own_run->push_back(
             {.firing = true,
              .source = header.source_id,
-             .event_time = MonotonicTime::from_nanos(header.event_time_ns)});
+             .event_time = MonotonicTime::from_nanos(header.event_time_ns),
+             .coalesced_through = MonotonicTime::from_nanos(
+                 header.sequence > 1
+                     ? AdvanceDeadline(header.event_time_ns, period_ns,
+                                       header.sequence - 1)
+                     : header.event_time_ns)});
       }
       if (kind == EventKind::TIMER || kind == EventKind::MESSAGE) {
         const MonotonicTime event_time =
@@ -1228,7 +1242,8 @@ RecordedSession::RecordedSession(const std::string& path,
       const OwnDispatch& dispatch = script[k];
       if (dispatch.firing) {
         firings_.push_back({dispatch.event_time, dispatch.source,
-                            static_cast<std::uint64_t>(drains.size())});
+                            static_cast<std::uint64_t>(drains.size()),
+                            dispatch.coalesced_through});
         after_firing = std::max(after_firing, dispatch.event_time);
         previous = nullptr;
         continue;

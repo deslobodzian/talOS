@@ -36,7 +36,9 @@ namespace detail {
 // The simulated topic's and loop's private hooks input replay feeds a
 // program its recorded sequences and drop counts with
 // (SimulatedChannel::skip_to, SimulatedEventLoop::next_sequence and
-// set_next_sequence, whose comments say what misuse breaks). Only
+// set_next_sequence), and makes a late firing count the periods it missed
+// live with (SimulatedEventLoop::run_timers_found_at); their comments say
+// what misuse breaks. Only
 // //talOS/events:input_replay, which is not public, declares it, so neither
 // robot code nor testing::Sim reaches them.
 struct InputReplayAccess {
@@ -52,6 +54,11 @@ struct InputReplayAccess {
   static void set_next_sequence(SimulatedEventLoop<Recorder>& loop,
                                 std::uint16_t id, std::uint64_t sequence) {
     loop.set_next_sequence(id, sequence);
+  }
+  template <RecorderPolicy Recorder>
+  static bool run_timers_found_at(SimulatedEventLoop<Recorder>& loop,
+                                  std::uint16_t id, MonotonicTime found) {
+    return loop.run_timers_found_at(id, found);
   }
 };
 }  // namespace detail
@@ -181,6 +188,13 @@ struct RecordedFiring {
   MonotonicTime deadline;
   std::uint16_t timer{0};  // its source id
   std::uint64_t drains_before{0};
+  // The last deadline it coalesced: `deadline` plus its cycles (the
+  // record's Context::sequence) less one times the timer's period as its
+  // log last armed it (its manifest's, or its last ARM_TIMER's), saturated;
+  // `deadline` for a firing on time. The live loop found it due no earlier,
+  // and before the next deadline, so a loop that finds it due there counts
+  // the same cycles.
+  MonotonicTime coalesced_through;
 };
 
 // Every message one session's logs recorded, by topic.
@@ -437,7 +451,9 @@ void WarnCappedReplay(const std::vector<std::string>& capped_logs);
 // first drain at or after its `delivered` time, which delivers it; the
 // program's own receipts drain by drain (RecordedMessage::drain) and its
 // recorded firings (RecordedSession::firings) in their recorded order, each
-// drain (RecordedSession::drains) by SimulatedEventLoop::drain_now, stamped
+// firing once, counting the periods it missed live as if found due at its
+// RecordedFiring::coalesced_through (run_timers_found_at), each drain
+// (RecordedSession::drains) by SimulatedEventLoop::drain_now, stamped
 // as a timer pass or as a wake as the live drain was, each receipt at its
 // recorded sequence (SimulatedChannel::skip_to) and each watcher that has
 // read all that went out starting the drain where it stood live
@@ -591,7 +607,9 @@ InputReplayReport ReplayInputs(SimulatedEventLoop<Recorder>& loop,
     };
     // The program's recorded firings after the drains fed so far, before
     // `until` (through it when `inclusive`), each where it was recorded:
-    // its timer runs, after the timers due before it.
+    // its timer runs, after the timers due before it, once, counting the
+    // periods it missed as the live loop that found it due at its last
+    // coalesced deadline did, its next deadline on its phase after them.
     const auto fire = [&](MonotonicTime until, bool inclusive) {
       for (; next_firing < firings.size(); ++next_firing) {
         const RecordedFiring& firing = firings[next_firing];
@@ -601,7 +619,9 @@ InputReplayReport ReplayInputs(SimulatedEventLoop<Recorder>& loop,
           break;
         }
         reach(firing.deadline);
-        if (!loop.run_timers_through(firing.timer) &&
+        if (!detail::InputReplayAccess::run_timers_found_at(
+                loop, firing.timer,
+                std::max(loop.monotonic_now(), firing.coalesced_through)) &&
             report.unmade_firings++ == 0) {
           report.first_unmade_firing = firing;
         }

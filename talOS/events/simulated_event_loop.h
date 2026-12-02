@@ -410,14 +410,7 @@ class SimulatedEventLoop
   // Nothing else due now runs. Throws std::logic_error before the first
   // run_until().
   bool run_timers_through(std::uint16_t id) {
-    typename Base::RunScope in_run{*this};
-    require_started();
-    Expiration expiration{};
-    while (this->running_state() && scheduler_.pop_expired(now_, expiration)) {
-      fire(expiration);
-      if (expiration.id == id) return true;
-    }
-    return false;
+    return run_timers_found_at(id, now_);
   }
 
   // One drain now, as the realtime loop's woken drain (a wake, a failed arm
@@ -463,6 +456,32 @@ class SimulatedEventLoop
           "a simulated watcher's next sequence cannot go back");
     }
     cursors_[id].sequence = sequence;
+  }
+  // Input replay's hook (input_replay.h, detail::InputReplayAccess, the
+  // only caller): run_timers_through(id), but as a loop that overran and
+  // found those timers due only at `found`: each counts the periods it
+  // missed by then (Context::sequence, its source's dropped counter) and
+  // its next deadline that many periods on, on its phase, so the deadlines
+  // between never fire. The clock stays at now: each fires at now, stamped
+  // with its deadline, after its drains, and a timer due after now does not
+  // run. Misused, a timer skips deadlines it should have fired at and
+  // reports them missed. A `found` before now throws std::invalid_argument,
+  // since missed periods cannot be taken back; now itself is
+  // run_timers_through(id).
+  bool run_timers_found_at(std::uint16_t id, MonotonicTime found) {
+    typename Base::RunScope in_run{*this};
+    require_started();
+    if (found < now_) {
+      throw std::invalid_argument(
+          "a simulated loop cannot find its timers due before now");
+    }
+    Expiration expiration{};
+    while (this->running_state() && scheduler_.next_deadline() <= now_ &&
+           scheduler_.pop_expired(found, expiration)) {
+      fire(expiration);
+      if (expiration.id == id) return true;
+    }
+    return false;
   }
   void require_watcher(std::uint16_t id) const {
     if (id >= this->sources().size() ||
