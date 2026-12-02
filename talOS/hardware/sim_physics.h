@@ -1813,8 +1813,9 @@ class PhysicsSimBackend final : public SimBackendBase {
   // current by its demand's sign, every other mode by its volts'), and the
   // axis or joint is left to its dynamics, so a mechanism arriving fast or
   // moving unpowered passes the limit. Only a hard stop (EnforceHardStop)
-  // stops an axis. A motor whose reading its own axis does not turn is
-  // gated by ReadingSoftLimitBlocks instead.
+  // stops an axis. A motor whose reading its own axis does not turn (a
+  // follower on a remote CANcoder, whose gating is unmeasured) is gated by
+  // ReadingSoftLimitBlocks instead.
   bool SoftLimitBlocks(std::size_t i, double volts) const {
     const auto& m = config_.motors[i];
     if (!ReadsOwnAxis(i) || !m.soft_limits ||
@@ -1833,12 +1834,15 @@ class PhysicsSimBackend final : public SimBackendBase {
 
   // The soft limits of a motor that reports a CANcoder's reading no axis of
   // its own turns (ReadsOwnAxis false; a follower on its master's CANcoder,
-  // or on its own, which turns with that mechanism), bound or not, as the
-  // TalonFX applies them: output toward a limit the reading has reached is
-  // neutral. The output that moves the reading is the root
-  // master's (`root_volts`, or its torque-current demand), a follower's
-  // included, judged in the reading's direction: the root's output direction
-  // on its rotor times the CANcoder's own.
+  // or on its own, which turns with that mechanism), bound or not: output
+  // toward a limit the reading has reached is neutral. The output that
+  // moves the reading is the root master's (`root_volts`, or its
+  // torque-current demand), a follower's included, judged in the reading's
+  // direction: the root's output direction on its rotor times the
+  // CANcoder's own. This follows PhoenixBackend's code (the reading it
+  // reports for a follower); which output sign a following TalonFX, an
+  // opposed one above all, judges its soft limits by is unmeasured
+  // (TODO.md SIM-27).
   bool ReadingSoftLimitBlocks(std::size_t i, double root_volts) const {
     const auto& m = config_.motors[i];
     if (ReadsOwnAxis(i) || !m.soft_limits ||
