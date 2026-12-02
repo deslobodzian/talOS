@@ -18,4 +18,4 @@ talOS/rtms/test.cc clock 2
 talOS/simulation/bench_faults_test.py clock 1
 talOS/simulation/sim_gateway_test.py clock 2
 tools/scaffold_sim_test.py clock 1
-tools/test_rio_in_the_loop.py clock 4
+tools/test_rio_in_the_loop.py clock 3
