@@ -321,8 +321,11 @@ enforce that:
   another one fails at attach, while an undeclared topic differs by name. A row
   publishes its sources once per claim, before it clears `kFlagConstructing`
   (or, for the hardware bridge and the simulation gateway, which never set it,
-  before any source shows), so the comparison never sees a half-written table;
-  a run that registers no source at all is not compared.
+  before any source shows), so the comparison never sees a half-written table.
+  A run that has published no source is not compared while its loop has not
+  started; once it has (`kFlagConstructing` clear and a realtime outcome or a
+  first dispatch in its row), it is compared as publishing none, so every end
+  its probe declared is a difference.
 
 A difference is one error line naming the member, its pid and each end only
 the live run or only the probe holds:
