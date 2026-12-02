@@ -10,8 +10,6 @@
 studio/tests/field_glb.test.ts REQ-DEV-42 1
 talOS/events/log/log_kill_test.cc REQ-OPS-31 1
 talOS/rtms/wake_test.cc REQ-RT-19 1
-tools/check_commissioning_test.py REQ-DEV-33 1
-tools/prepush_test.py REQ-DEV-25 1
 tools/test_rio_in_the_loop.py REQ-OPS-29 1
 tools/test_rio_in_the_loop.py REQ-RT-25 1
 tools/test_rio_in_the_loop.py REQ-SAFE-16 1

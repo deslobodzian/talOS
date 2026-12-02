@@ -1,11 +1,11 @@
 """Unit tests for tools/check_commissioning.py on a scratch git repository.
 
-REQ-DEV-33 (RULES.md 4): an agent's commit that sets or changes `commissioned`,
+Under RULES.md 4, an agent's commit that sets or changes `commissioned`,
 changes a CAN id or bus (including via table header swaps, multiline/inline
 tables, or unicode-escaped keys), re-points `include` or subsystem config
-paths/defaults, or introduces unparseable TOML in a robot config fails;
-the same change in an example no robot config points at, or by a person's
-commit carrying `Commissioned-By: <name>`, passes.
+paths/defaults, or introduces unparseable TOML in a robot config fails; the
+same change in an example no robot config points at, or by a person's commit
+carrying `Commissioned-By: <name>`, passes.
 """
 
 import io
