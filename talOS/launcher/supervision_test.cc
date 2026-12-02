@@ -5380,8 +5380,12 @@ TEST(Supervision, FailingStudioBridgeRestartsBoundedTimesThenIsLeft) {
   std::vector<SupervisionTime> retries;  // Each restart's scheduled start.
   bool left = false;
   bool looked_later = false;
+  bool nodes_ran = false;
   std::jthread driver{[&](const std::stop_token& stop) {
     const testing::SteppedClock::ReleaseOnExit release{clock};
+    // On the held clock the bridge's story takes no wall time, so the stop
+    // could reach a node before its record, and its SIGINT end it there.
+    nodes_ran = WaitFor(stop, [&] { return ReadLines(runs).size() >= 3; });
     const auto bridge_runs_ended = [&](std::size_t count, int64_t& retry_at) {
       const std::string manifest = ReadFile(live);
       retry_at = EntryInteger(ManifestEntry(manifest, "studio_bridge"),
@@ -5391,7 +5395,7 @@ TEST(Supervision, FailingStudioBridgeRestartsBoundedTimesThenIsLeft) {
              history.back().find("\"reason\": \"running\"") ==
                  std::string::npos;
     };
-    for (std::size_t run = 1; run <= 3; ++run) {
+    for (std::size_t run = 1; nodes_ran && run <= 3; ++run) {
       int64_t retry_at = 0;
       if (!WaitFor(stop, [&] {
             return bridge_runs_ended(run, retry_at) && retry_at > 0;
@@ -5422,6 +5426,7 @@ TEST(Supervision, FailingStudioBridgeRestartsBoundedTimesThenIsLeft) {
   }};
   const int status = RunSession(options);
   driver.join();
+  ASSERT_TRUE(nodes_ran) << "a node never recorded its start";
   ASSERT_EQ(retries.size(), 3u)
       << "restart " << retries.size() + 1 << " was never scheduled";
   // The non-critical backoff: kRestartInitialBackoff, doubling.
