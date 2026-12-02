@@ -874,10 +874,12 @@ std::vector<naming::Diagnostic> DescribeGraph(
   std::thread studio_probe;
   if (studio) {
     bool piped = false;
+    std::string unprobed;
     {
       // No probe has spawned yet, but a spawn's pipes are made under it.
       const std::lock_guard<std::mutex> spawning{SpawnMutex()};
       piped = CloseOnExecPipe(cut) && CloseOnExecPipe(done);
+      if (!piped) unprobed = std::string{"pipe: "} + std::strerror(errno);
     }
     if (piped) {
       try {
@@ -887,12 +889,16 @@ std::vector<naming::Diagnostic> DescribeGraph(
           while (::write(done[1], &byte, 1) < 0 && errno == EINTR) {
           }
         }};
-      } catch (const std::system_error&) {
+      } catch (const std::system_error& e) {
+        unprobed = std::string{"thread: "} + e.what();
       }
     }
     if (!studio_probe.joinable()) {
-      // No pipe or thread: probed with the roster, as any member is.
-      roster.push_back(*studio);
+      // Without a pipe or thread its probe could not be cut short, so it is
+      // left out unprobed rather than probed with the roster, which it could
+      // hold for the whole describe timeout.
+      out[*studio].answered = false;
+      out[*studio].error = "not probed (" + unprobed + ")";
       studio.reset();
     }
   }

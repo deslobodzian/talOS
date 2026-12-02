@@ -181,7 +181,8 @@ std::string DeclaredGraphPath(const LauncherOptions& options);
 // but is not joined with it: once the other first probes have returned it
 // is waited for at most `options.studio_probe_grace` (kStudioProbeGrace),
 // then killed and counted as not answering; it is never probed again with
-// the graph.
+// the graph. Without the pipe or thread that cut needs it is not probed at
+// all and counts as not answering, so no path holds the roster on it.
 //
 // `stop_fd` is ProbeDescribe's: once it reads ready, every running probe is
 // killed and none is started, so the result describes no roster and the

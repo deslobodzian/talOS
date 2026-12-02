@@ -196,6 +196,8 @@ runs beside the others but does not hold the roster: one still running 1 s
 (`kStudioProbeGrace`) after every other member's first probe has returned is
 killed and counts as not answering (`no answer within 1000 ms of the other
 members' probes`), and it is never described a second time with the graph.
+When the launcher cannot make the pipe or thread that probe needs, the bridge
+is not probed at all and counts as not answering (`not probed (pipe: ...)`).
 `--describe-timeout-ms MS` sets the per-binary deadline. A binary that cannot
 be run at all is reported with the step and errno that stopped it, as a spawn
 is ([restarts](#restarts)): `did not answer --describe (execv <path>: Exec
