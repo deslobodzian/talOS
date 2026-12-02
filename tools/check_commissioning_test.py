@@ -679,10 +679,10 @@ class CheckCommissioningTest(unittest.TestCase):
         self.commit("bench: add teleop defaults")
         self.assertEqual(check_commissioning.check(seeded), [])
 
-    # REQ-DEV-33, RULES.md 4: the loader reads whatever file a pointer names,
-    # so once a person's commit points a config at a file without the .toml
-    # suffix, a later agent commit editing a CAN id or `commissioned` there
-    # still fails, and so does making it unparseable.
+    # REQ-DEV-33, RULES.md 4: once a person's commit points a config at a
+    # file without the .toml suffix (which config load refuses), a later
+    # agent commit editing a CAN id or `commissioned` there still fails, and
+    # so does making it unparseable.
     def test_pointed_at_file_of_any_extension_is_guarded(self):
         directory = "bench/main_processor/configuration"
         robot = f"{directory}/robot.toml"

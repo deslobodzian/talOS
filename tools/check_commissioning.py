@@ -57,9 +57,9 @@ in the commit or one of its parents, points at by the loader's rule (its
 top-level `include`, a `[[subsystems]]` entry's `path` or `defaults`, its
 `[subsystem] defaults`, each relative to the file naming it, followed through
 the files reached and through tracked file and directory symlinks), whatever
-that file's name and wherever it lies: the loader reads a pointed-at
-`motor.conf` or `base.inc` as TOML, and the robot launches with a pointed-at
-example as it is. Examples carry placeholder ids (ARCHITECTURE.md
+that file's name and wherever it lies: the robot launches with a pointed-at
+example as it is (config load refuses a pointed-at `motor.conf` or
+`base.inc`, but a commit to one is judged all the same). Examples carry placeholder ids (ARCHITECTURE.md
 "Configuration"), and test fixtures are not loaded onto hardware, so a file
 under those directories that no robot config reaches is exempt; one a robot
 config reaches is not, and an edit meant for the example alone is refused
@@ -82,11 +82,11 @@ Accepted bounds:
   of extension) fails closed; a regular file of another name that no config
   points at, and non-TOML gitlinks (mode `160000`, git submodules; a gitlink
   at a non-exempt `*.toml` path still fails closed as a non-regular file
-  mode), are not inspected. A robot config launched by a name without the
-  `.toml` suffix (`--config robot.conf`) is not a root, so nothing checks it
-  unless a `.toml` config points at it: neither the launcher's `--config`
-  nor `talos_bundle`'s `config` refuses such a name. An absolute pointer or
-  one leaving the repository names no tracked file.
+  mode), are not inspected: config load refuses a robot config, include,
+  subsystem or defaults file whose name does not end in `.toml`
+  (talOS/configuration/config_parser.cc `ResolveRobotConfig`), so none is
+  launched. An absolute pointer or one leaving the repository names no
+  tracked file.
 - Any path under exact-case `EXEMPT_DIRECTORIES` (`examples`, `tests`,
   `fixtures`) or a `*testdata` directory that no robot config reaches is
   exempt per REQ-DEV-33, even if real config were placed there.

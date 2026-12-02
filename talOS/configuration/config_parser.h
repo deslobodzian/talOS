@@ -396,6 +396,8 @@ RobotConfig ParseRobotConfigString(std::string_view toml_content);
 
 // Resolve once for runtime and build tools. Readers may track dependencies or
 // supply pending file contents without changing include/manifest semantics.
+// A config file (`path`, its include, subsystem and defaults files) whose
+// name does not end in `.toml` is refused before `read` sees it.
 // `data(path, label)` sees every non-TOML file the config names (the
 // effective [trajectories] entries, [studio] dashboard and
 // [simulation.mujoco] robot_model and robot_model_files), resolved against

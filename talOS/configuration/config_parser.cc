@@ -2567,9 +2567,21 @@ RobotConfig ParseRobotConfigString(std::string_view toml_content) {
 }
 
 toml::table ResolveRobotConfig(const std::string& path,
-                               const ReaderCallback& read,
+                               const ReaderCallback& read_any,
                                const DataFileCallback& data) {
   namespace fs = std::filesystem;
+  // tools/check_commissioning.py finds robot configs by this suffix
+  // (RULES.md 4), so a config file of any other name is never read.
+  const ReaderCallback read = [&read_any](const std::string& file) {
+    if (!file.ends_with(".toml")) {
+      throw std::invalid_argument(
+          file +
+          ": a robot config, include, subsystem or defaults file's name must "
+          "end in .toml (tools/check_commissioning.py judges commits to "
+          "*.toml configs only)");
+    }
+    return read_any(file);
+  };
   toml::table tbl = read(path);
   CheckDocumentStructure(tbl, path);
   // [subsystems.<name>.trajectories] in this file and its include: rebased

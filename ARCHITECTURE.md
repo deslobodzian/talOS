@@ -449,7 +449,10 @@ configuration/subsystems/*.toml [subsystem] name, node = "//...:node", period_us
 A manifest entry may also set `node = "//...:target"`, which overrides the
 subsystem file's `node`, so one set of subsystem files can serve two manifests
 (see `examples/superstructure/config/`). A single-file `robot.toml` with
-`[subsystems.<name>]` tables also works; most test configs use it. Devices are
+`[subsystems.<name>]` tables also works; most test configs use it. Config
+load refuses a robot config, include, subsystem or defaults file whose name
+does not end in `.toml`, naming the file: `tools/check_commissioning.py`
+finds the configs it guards by that suffix (RULES.md 4). Devices are
 addressed by name. A subsystem key the framework does not own
 (`config::kFrameworkSubsystemKeys`) is a node's parameter, so config load
 refuses only a framework section spelled in the singular (`target`, `motor`,
