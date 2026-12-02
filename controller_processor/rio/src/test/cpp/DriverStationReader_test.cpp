@@ -14,6 +14,7 @@
 #include <hal/HAL.h>
 #include <hal/simulation/DriverStationData.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -798,6 +799,45 @@ TEST(DriverStationReader, SnapshotDecodesEveryHalControlWordBit) {
   }
   // Attached, enabled, not e-stopped; FMS, autonomous and test either way.
   EXPECT_EQ(gateway_enabled_count, 8);
+}
+
+// Each HAL alliance station reaches the snapshot as its alliance and station
+// number, and an unknown one as no alliance and station 0: a swapped
+// alliance would run every autonomous path mirrored onto the other side of
+// the field.
+TEST(DriverStationReader, SnapshotNamesEachHalAllianceStation) {
+  HAL_Initialize(500, 0);
+  struct ResetSim {
+    ~ResetSim() {
+      frc::sim::DriverStationSim::SetAllianceStationId(
+          HAL_AllianceStationID_kRed1);
+      frc::sim::DriverStationSim::NotifyNewData();
+    }
+  } reset_sim;
+
+  struct Case {
+    HAL_AllianceStationID hal;
+    ds::Alliance alliance;
+    uint8_t station;
+  };
+  constexpr std::array<Case, 7> kCases{{
+      {HAL_AllianceStationID_kRed1, ds::Alliance::kRed, 1},
+      {HAL_AllianceStationID_kRed2, ds::Alliance::kRed, 2},
+      {HAL_AllianceStationID_kRed3, ds::Alliance::kRed, 3},
+      {HAL_AllianceStationID_kBlue1, ds::Alliance::kBlue, 1},
+      {HAL_AllianceStationID_kBlue2, ds::Alliance::kBlue, 2},
+      {HAL_AllianceStationID_kBlue3, ds::Alliance::kBlue, 3},
+      {HAL_AllianceStationID_kUnknown, ds::Alliance::kUnknown, 0},
+  }};
+  for (const auto& c : kCases) {
+    SCOPED_TRACE(testing::Message() << "HAL station " << c.hal);
+    frc::sim::DriverStationSim::SetAllianceStationId(c.hal);
+    frc::sim::DriverStationSim::NotifyNewData();
+    ds::DriverStationData snapshot{};
+    ds::SnapshotDriverStation(snapshot);
+    EXPECT_EQ(snapshot.fms.alliance, c.alliance);
+    EXPECT_EQ(snapshot.fms.station, c.station);
+  }
 }
 
 // Robot.cpp starts the talos-ds helper at SCHED_FIFO priority 5 (below the
