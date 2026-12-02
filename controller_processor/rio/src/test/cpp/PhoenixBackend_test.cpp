@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -2237,6 +2238,18 @@ class PhoenixBackendFoc : public ::testing::Test {
                             std::function<bool()> op) {
     backend.restore_operations_.push_back({id, std::move(op)});
   }
+  // Inserts `op` into the restore pass at `index`, in Configure's order: one
+  // configuration per device, then the licence reads, then the signal rates.
+  static void InsertRestoreOp(PhoenixBackend& backend, std::size_t index,
+                              uint16_t id, std::function<bool()> op) {
+    auto& operations = backend.restore_operations_;
+    operations.insert(operations.begin() + static_cast<std::ptrdiff_t>(index),
+                      {id, std::move(op)});
+  }
+  // Only on the thread that refuses (the restore worker), or after it.
+  static bool LicenceRefused(const PhoenixBackend& backend, std::size_t i) {
+    return backend.licence_refused_[i];
+  }
   // Configures until no device's answer was lost to a stalled simulator
   // (AwaitAnswer's rule), so the first configure error is the one under
   // test, not a transport timeout recorded before it. A licence read the
@@ -2599,6 +2612,150 @@ TEST_F(PhoenixBackendFoc, AFailedRestoreLeavesOnlyItsDeviceUnavailable) {
   ASSERT_TRUE(ApplySent(backend, commands));
   EXPECT_EQ(AppliedControl(backend, 0), "NeutralOut");
   EXPECT_EQ(AppliedControl(backend, 1), "VoltageOut");
+}
+
+// A restore's worker reapplies a chain's configuration while the loop keeps
+// ticking: each tick reads, polls the restore and the reset latches, sends
+// neutral and applies a command, in the order Gateway::Tick and then the
+// Endpoint's Accept call them. Here the pass reapplies the arm's TalonFX
+// configuration, reads the lift's licence unlicensed (refusing the lift and
+// its follower), then waits until the loop has ticked kHeldTicks times
+// beside it, and then reapplies the chain's signal rates. Only the restore's
+// future orders the worker's bookkeeping before the loop's PollRestore takes
+// it, so this is the case `./gradlew phoenixTest -Ptsan` judges it by. The
+// wait comes before the worker's next Phoenix call: the sanitizer sees the
+// mutexes Phoenix locks inside each call, and once the worker had made one,
+// the loop's next call would order the loop after the refusal. Every held
+// tick returns while the worker waits (the wait gives up at kReadyTimeout,
+// so a tick that waited for the worker ends the pass with too few held
+// ticks) and reads the chain invalid. The pass ends as one does: the lift
+// and its follower failed, out of the restore loop, and the arm
+// reconfigured and driving.
+// REQ-SAFE-24
+TEST_F(PhoenixBackendFoc, ARestoreRunsOnItsWorkerBesideTheLoopsTicks) {
+  EnsureHal();
+  EnabledDs ds;
+  hw::Config config;
+  auto lift = TestMotor(10, "lift", 1);
+  lift.foc = true;
+  auto follower = TestMotor(20, "follower", 2);
+  follower.master_id = 10;
+  auto arm = TestMotor(30, "arm", 3);
+  arm.slots[0].p = 3;
+  config.motors = {lift, follower, arm, TestMotor(40, "roller", 4)};
+  // Declared before the backend, whose destruction waits for the worker: the
+  // worker's held operation reaches them.
+  std::atomic<bool> held{false};
+  bool refused_when_held = false;
+  std::promise<void> release;
+  const std::shared_future<void> released = release.get_future().share();
+  Console console;
+  PhoenixBackend backend(true, console.log());
+  ASSERT_TRUE(backend.Configure(config));
+  ASSERT_TRUE(AwaitReady(backend, config));
+  std::optional<bool> lift_licence;  // No answer at configure.
+  SetProLicensed(backend, [&lift_licence](std::size_t i) {
+    return i == 0 ? lift_licence : std::optional<bool>{true};
+  });
+  ASSERT_TRUE(ConfigureAnswered(backend, config));
+  const auto contains = [](std::span<const uint16_t> ids, uint16_t id) {
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+  };
+  ASSERT_TRUE(contains(backend.UnavailableDevices(), 10));
+  ctre::phoenix6::configs::TalonFXConfiguration defaults;
+  ASSERT_TRUE(AwaitAnswer([&] {
+                return Motor(backend, 2).GetConfigurator().Apply(defaults);
+              }).IsOK());
+
+  // After each motor's configuration and the lift's and the follower's
+  // licence reads. `held` is relaxed: it tells the loop the worker got there
+  // without ordering the two threads, so it hides no race from the
+  // sanitizer.
+  InsertRestoreOp(backend, config.motors.size() + 2, 10,
+                  [&backend, &held, &refused_when_held, released] {
+                    refused_when_held = LicenceRefused(backend, 0);
+                    held.store(true, std::memory_order_relaxed);
+                    (void)released.wait_for(kReadyTimeout);
+                    return true;
+                  });
+  // Lets the worker go on every way out of the test, before the backend's
+  // destruction waits for it.
+  struct Release {
+    std::promise<void>& promise;
+    bool done{false};
+    void operator()() {
+      if (!done) promise.set_value();
+      done = true;
+    }
+    ~Release() { (*this)(); }
+  } release_worker{release};
+  lift_licence = false;
+  std::vector<uint16_t> ids = backend.UnavailableDevices();
+  if (!contains(ids, 30)) ids.push_back(30);
+  const std::array<hw::MotorRequest, 4> commands{
+      Request(10, hw::Mode::kVoltage, 6.0),
+      Request(20, hw::Mode::kVoltage, 0.0),
+      Request(30, hw::Mode::kVoltage, 6.0),
+      Request(40, hw::Mode::kVoltage, 6.0)};
+  constexpr int kHeldTicks = 20;
+  int held_ticks = 0;
+  int ticks = 0;
+  int refused_applies = 0;
+  std::vector<int> chain_valid_ticks;
+  std::vector<uint16_t> reset_ids;
+  auto status = hw::Backend::RestoreStatus::kPending;
+  hw::State state;
+  backend.BeginRestoreAfterReset(ids);
+  const bool ended = ReadUntil(backend, state, [&] {
+    ++ticks;
+    status = backend.PollRestore();
+    backend.PollDeviceResets(reset_ids);
+    backend.Neutral();
+    if (!backend.Apply(commands) || !backend.ApplyOutputs({}, {}))
+      ++refused_applies;
+    if (status != hw::Backend::RestoreStatus::kPending) return true;
+    // Read before PollRestore, so a pending pass's tick read its chain
+    // restoring.
+    if (state.motors[0].valid || state.motors[1].valid || state.motors[2].valid)
+      chain_valid_ticks.push_back(ticks);
+    // Counted until the release; the signal rates follow it.
+    if (held_ticks < kHeldTicks && held.load(std::memory_order_relaxed) &&
+        ++held_ticks == kHeldTicks)
+      release_worker();
+    return false;
+  });
+  ASSERT_TRUE(ended) << "restore still pending after " << ticks << " ticks";
+  EXPECT_TRUE(refused_when_held)
+      << "the worker was held before it read the lift's licence";
+  EXPECT_EQ(held_ticks, kHeldTicks) << "the pass ended after " << held_ticks
+                                    << " ticks beside the held worker";
+  EXPECT_EQ(refused_applies, 0);
+  EXPECT_TRUE(chain_valid_ticks.empty())
+      << "the restoring chain read valid in " << chain_valid_ticks.size()
+      << " of " << ticks << " ticks, first tick " << chain_valid_ticks.front();
+  ASSERT_EQ(status, hw::Backend::RestoreStatus::kDone);
+  const auto unavailable = backend.UnavailableDevices();
+  EXPECT_FALSE(contains(unavailable, 10));
+  EXPECT_FALSE(contains(unavailable, 20));
+
+  // A device whose answer a stalled simulator lost in this pass is restored
+  // by the next one, as the gateway's backoff retries it.
+  ASSERT_TRUE(RestoreUnavailable(backend));
+  ctre::phoenix6::configs::TalonFXConfiguration applied;
+  ASSERT_TRUE(AwaitAnswer([&] {
+                return Motor(backend, 2).GetConfigurator().Refresh(applied);
+              }).IsOK());
+  EXPECT_DOUBLE_EQ(applied.Slot0.kP, 3);
+  PumpReads(backend, state, commands, 30);
+  EXPECT_FALSE(state.motors[0].valid);
+  EXPECT_FALSE(state.motors[1].valid);
+  EXPECT_TRUE(state.motors[2].valid);
+  EXPECT_GT(state.motors[2].voltage, 3.0);
+  EXPECT_GT(state.motors[3].voltage, 3.0);
+  ASSERT_TRUE(ApplySent(backend, commands));
+  EXPECT_EQ(AppliedControl(backend, 0), "NeutralOut");
+  EXPECT_EQ(AppliedControl(backend, 1), "NeutralOut");
+  EXPECT_EQ(AppliedControl(backend, 2), "VoltageOut");
 }
 
 namespace {
