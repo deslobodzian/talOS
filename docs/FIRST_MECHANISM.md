@@ -673,7 +673,9 @@ When a step fails, the launcher's message names the rule; the
 talOS's own tests and its bench robot, `bench/`, keep robots inside the
 talOS workspace. `bazel run //tools:new_robot -- <name> --mechanism
 <mech> --lang cpp|py` (or `--no-mechanism`) writes one there, a directory
-at the workspace root beside `bench/`, and `bazel run //tools:new_subsystem -- <name> --lang cpp|py
+at the workspace root beside `bench/` with its row in
+`docs/REQUIREMENTS.md`'s package scope, which the requirement trace needs
+of every package, and `bazel run //tools:new_subsystem -- <name> --lang cpp|py
 --robot <name>` adds a mechanism to it; `./sim.sh --config
 <name>/main_processor/configuration/robot_sim.toml --sim-gateway` runs it.
 `bazel run //tools:new_robot -- --help` lists the options. A team's robot

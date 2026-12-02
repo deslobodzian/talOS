@@ -305,6 +305,40 @@ class NewRobotTest(unittest.TestCase):
             self.assertIsNone(new_robot.scope_entry(os.path.realpath(work),
                                                     "my_robot"))
 
+    # REQ-DEV-23: --dry-run shows the package-scope row as an edit of the
+    # catalogue that exists, writes nothing, and the real run names the
+    # catalogue among the files it wrote.
+    def test_dry_run_shows_the_scope_row_as_an_edit(self):
+        fixture = ("# Requirements\n\n## Package scope\n\n"
+                   "| Package | Serves |\n|---|---|\n| `bench` | x |\n")
+        row = new_robot.SCOPE_ROW.format(robot="my_robot")
+        with tempfile.TemporaryDirectory() as work:
+            os.makedirs(os.path.join(work, "docs"))
+            requirements = os.path.join(work, trace.REQUIREMENTS)
+            with open(requirements, "w", encoding="utf-8") as f:
+                f.write(fixture)
+
+            def run(*argv):
+                out = io.StringIO()
+                with mock.patch.dict(
+                        os.environ, {"BUILD_WORKSPACE_DIRECTORY": work}), \
+                        contextlib.redirect_stdout(out):
+                    self.assertEqual(new_robot.main(
+                        ["my_robot", "--no-mechanism", *argv]), 0)
+                return out.getvalue()
+
+            dry = run("--dry-run")
+            self.assertNotIn(f"=== new file {trace.REQUIREMENTS}", dry)
+            self.assertIn(f"+++ b/{trace.REQUIREMENTS}\n", dry)
+            self.assertIn("\n+" + row, dry)
+            self.assertEqual(sorted(os.listdir(work)), ["docs"])
+            with open(requirements, encoding="utf-8") as f:
+                self.assertEqual(f.read(), fixture)
+            self.assertIn(f"wrote {trace.REQUIREMENTS}",
+                          run().splitlines())
+            with open(requirements, encoding="utf-8") as f:
+                self.assertEqual(f.read(), fixture + row)
+
     # REQ-CONTRACT-35
     def test_robot_with_no_mechanism_passes_the_graph_lint(self):
         # A robot with no device: the hardware bridge, teleop with nothing to

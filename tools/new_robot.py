@@ -49,7 +49,8 @@ the first mechanism (its package, subsystem file and [[subsystems]] entry).
 A robot at the workspace root also gets a row of its own in
 docs/REQUIREMENTS.md's "Package scope" table (scope_entry), which
 tools/trace.py --check requires of every Bazel package; one under bench/,
-examples/ or an in-tree robot is in that robot's row already.
+examples/ or an in-tree robot is in that robot's row already. --dry-run
+shows that edit as a diff of the catalogue.
 With --no-mechanism the robot has no device (a hardware config with none is
 valid, REQ-CONTRACT-35) and both manifests are generated here.
 The framework's teleop and telemetry nodes are the other
@@ -354,9 +355,11 @@ def robot_files(robot, name):
 
 
 def plan(root, name, mechanism, lang, kind="velocity", parent="."):
-    """([(path, None, content)], placeholder CAN id) for a new robot at
-    <root>/<parent>/<name> with its first mechanism, or with none when
-    `mechanism` is None (CAN id None).
+    """([(path, old content or None, content)], placeholder CAN id) for a
+    new robot at <root>/<parent>/<name> with its first mechanism, or with
+    none when `mechanism` is None (CAN id None). The old content is the
+    catalogue's, for its package-scope row (scope_entry); None for the
+    robot's own files, which are new.
 
     The robot is assembled in a scratch copy of its directory and
     new_subsystem adds the mechanism there, so nothing in the workspace is
@@ -407,8 +410,15 @@ def plan(root, name, mechanism, lang, kind="velocity", parent="."):
     # Under `root` as given, not resolved: check_dir refused a symlink below
     # it, so they are the same files, and a caller names them relative to
     # the root it gave (a checkout reached through a symlink, macOS's /var).
+    # The catalogue is an edit of a file that exists, so --dry-run shows
+    # its diff; every other file is new.
     root = os.path.abspath(root)
-    return ([(os.path.join(root, path), None, content)
+    old = {}
+    if trace.REQUIREMENTS in files:
+        with open(os.path.join(real_root, trace.REQUIREMENTS),
+                  encoding="utf-8") as f:
+            old[trace.REQUIREMENTS] = f.read()
+    return ([(os.path.join(root, path), old.get(path), content)
              for path, content in files.items()], can_id)
 
 
@@ -917,7 +927,9 @@ def main(argv):
         prog="bazel run //tools:new_robot --",
         description="Start a talos robot: its own repository (--standalone), "
         "or a robot inside talOS with its first mechanism or none: "
-        "configuration, manifest, graph test and bundle.")
+        "configuration, manifest, graph test and bundle, and its row in "
+        "docs/REQUIREMENTS.md's package scope (--dry-run shows that edit "
+        "as a diff).")
     parser.add_argument("name", help="robot name, e.g. my_robot "
                         "(talOS/NAMING.md node-name rules)")
     first = parser.add_mutually_exclusive_group()
