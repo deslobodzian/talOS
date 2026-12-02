@@ -215,8 +215,10 @@ def matches(label, pattern):
     return package(label) == root or package(label).startswith(root + "/")
 
 
-# Default restricted visibility table matching the real BUILD files (ARCH-2).
+# Default restricted visibility table matching the real BUILD files (ARCH-2),
+# and the public node API the visibility controls look for.
 VISIBILITY = {
+    "//talOS/node:node": ("//visibility:public",),
     "//talOS/node:access": (
         "//talOS/devices:__pkg__", "//talOS/launcher:__pkg__",
         "//talOS/node:__pkg__", "//talOS/node_api:__pkg__",
@@ -567,6 +569,50 @@ class CheckLayersTest(unittest.TestCase):
                 failures, out = run(graph, visibility=visibility)
                 self.assertGreaterEqual(failures, 1, out)
                 self.assertIn(finding, out)
+
+    # REQ-CONTRACT-16, REQ-SAFE-27: a well-formed query that sees nothing
+    # (a render() or backend change that drops a filter's operand, swaps a
+    # somepath's arguments or loses the visibility answer) fails the run
+    # instead of passing every check it judges.
+    def test_a_query_that_sees_nothing_fails_closed(self):
+        class Blind(FakeBazel):
+            def __init__(self, blind):
+                super().__init__(GRAPH)
+                self.blind = blind
+
+            def somepath(self, frm, to):
+                return [] if self.blind == "path" else super().somepath(
+                    frm, to)
+
+            def direct(self, frm, to):
+                return [] if self.blind == "direct" else super().direct(
+                    frm, to)
+
+            def members(self, target_set):
+                if self.blind == "testonly" and target_set.except_testonly:
+                    return set()
+                return super().members(target_set)
+
+            def public_targets(self, targets):
+                return [] if self.blind == "public" else (
+                    super().public_targets(targets))
+
+            def visible_to(self, target_label, targets):
+                return [] if self.blind == "visible" else (
+                    super().visible_to(target_label, targets))
+
+        for blind, finding in (
+                ("path", "control: talOS/devices depends on talOS/node"),
+                ("direct", "control: non-testonly talOS/trajectory"),
+                ("testonly", "except attr(testonly, 1,"),
+                ("public", "public-visibility query does not report"),
+                ("visible", "visibility query does not see")):
+            with self.subTest(blind=blind):
+                out = io.StringIO()
+                failures = check_layers.run(Blind(blind), out)
+                self.assertGreaterEqual(failures, 1, out.getvalue())
+                self.assertIn(finding, out.getvalue())
+                self.assertIn("fail closed", out.getvalue())
 
     # REQ-SAFE-27, REQ-CONTRACT-16
     def test_testonly_target_outside_node_may_dep_on_transport(self):

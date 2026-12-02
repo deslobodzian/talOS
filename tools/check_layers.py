@@ -129,6 +129,14 @@ privileged internal or transport targets, and `implementation_deps` on
 downstream robot-node compile sandboxes. The static source scan provides fast
 defense-in-depth in `tools/source_lints.sh` without requiring Bazel.
 
+A well-formed query that sees nothing would pass every check it judges, so
+the Bazel checks also fail closed on their own blindness (run_controls):
+two dependencies ARCHITECTURE.md requires (talOS/devices reaches talOS/node;
+non-testonly talOS/trajectory depends directly on talOS/geometry) must come
+back through the same queries, each shape of set the checks render (its
+filters) must match a target in at least one check, and the visibility
+queries must report the public `//talOS/node:node`.
+
 ALLOWLIST holds any Bazel exceptions (empty since ARCH-2). NON_NODE_CLI_FILES
 maps non-node CLI binaries
 that sit beside a node package to the exact transport/wire headers they may
@@ -708,6 +716,76 @@ def checks(node_packages, robots=()):
     return result
 
 
+def controls():
+    """Checks whose result must NOT be empty: dependencies ARCHITECTURE.md
+    requires, asked through the same render() and backend calls as the
+    checks (a path, and a direct dependency from a filtered source set), so
+    a query that cannot see a dependency fails the run instead of passing
+    every check it judges."""
+    return (
+        Check("control: talOS/devices depends on talOS/node",
+              "talOS/devices/...", ("talOS/node/...",)),
+        Check("control: non-testonly talOS/trajectory depends directly on "
+              "talOS/geometry",
+              "talOS/trajectory/...", ("talOS/geometry/...",), kind="direct",
+              source=Set(("talOS/trajectory/...",), rules_only=True,
+                         except_testonly=True)),
+    )
+
+
+# The public node API every node package sees (the visibility controls).
+PUBLIC_NODE_API = "talOS/node:node"
+
+
+def _set_shape(target_set):
+    """What render() makes of a Set besides its patterns: its filters."""
+    return (bool(target_set.exclude), target_set.rules_only,
+            target_set.except_generators, target_set.except_testonly,
+            target_set.only_kinds, target_set.only_generators)
+
+
+def run_controls(backend, all_checks, node_samples, out=sys.stdout):
+    """Fails closed when the queries could not see a violation: a control
+    (controls()) that comes back empty, a shape of set (its filters,
+    _set_shape) of which no check's set matches any target, or the
+    visibility queries not seeing the public node API. Returns the failure
+    count."""
+    failures = 0
+    for control in controls():
+        if not control.search(backend, control.to):
+            failures += 1
+            source = control.source or Set((control.frm,))
+            print(f"VIOLATION {control.name} ({render(source)} to "
+                  f"{render(control.target_set(control.to))}): the query "
+                  f"found nothing, so every check it judges would pass "
+                  f"vacuously (fail closed)", file=out)
+    by_shape = {}
+    for check in all_checks:
+        for target_set in (check.source or Set((check.frm,)),
+                           check.target_set(check.to)):
+            by_shape.setdefault(_set_shape(target_set), []).append(
+                (check.name, target_set))
+    for sets in by_shape.values():
+        if not any(backend.members(target_set) for _, target_set in sets):
+            failures += 1
+            name, target_set = sets[0]
+            print(f"VIOLATION no target matches any set shaped like "
+                  f"{render(target_set)} (in {name} and {len(sets) - 1} "
+                  f"more): the checks over those sets would pass vacuously "
+                  f"(fail closed)", file=out)
+    if not backend.public_targets((PUBLIC_NODE_API,)):
+        failures += 1
+        print(f"VIOLATION control: the public-visibility query does not "
+              f"report //{PUBLIC_NODE_API} (fail closed)", file=out)
+    for pkg, target in sorted(node_samples.items())[:1]:
+        if not backend.visible_to(target, (PUBLIC_NODE_API,)):
+            failures += 1
+            print(f"VIOLATION control: the visibility query does not see "
+                  f"//{PUBLIC_NODE_API} from //{pkg} ({target}) (fail "
+                  f"closed)", file=out)
+    return failures
+
+
 def strip_pattern(pattern):
     """The package a single-package or recursive pattern names."""
     return pattern.removesuffix("/...").removesuffix(":*")
@@ -726,6 +804,7 @@ def run(backend, out=sys.stdout, robots=()):
         print(f"VIOLATION no node packages discovered under NODE_ROOTS "
               f"({', '.join(NODE_ROOTS)}) (fail closed)", file=out)
     all_checks = checks(node_pkgs, robots)
+    failures += run_controls(backend, all_checks, node_samples, out)
     for check in all_checks:
         frm = strip_pattern(check.frm)
         allowed = [t for t in check.to if (frm, strip_pattern(t)) in ALLOWLIST]
@@ -791,7 +870,10 @@ def run(backend, out=sys.stdout, robots=()):
               file=out)
     else:
         print(f"{len(all_checks) + visibility_checks} layer checks passed, "
-              f"{len(ALLOWLIST)} allowlisted dependencies remain", file=out)
+              f"{len(ALLOWLIST)} allowlisted dependencies remain; their "
+              f"queries see the {len(controls())} control dependencies, "
+              f"the public node API and a target of every set shape",
+              file=out)
     return failures
 
 
@@ -968,6 +1050,9 @@ class Bazel:
         return sorted(self.query(
             f"visible({target_label}, {expr})",
             allow_external_exit_3=False))
+
+    def members(self, target_set):
+        return self.query(render(target_set))
 
     def somepath(self, frm, to):
         return self.query(f"somepath({render(frm)}, {render(to)})")
