@@ -947,7 +947,13 @@ With `NOTIFY_SOCKET` set, the launcher sends `READY=1` on entry to supervision
 and `WATCHDOG=1` on every loop iteration, using nonblocking Unix datagrams
 (including Linux `@` abstract names), and, when systemd sets `WATCHDOG_USEC`,
 runs an iteration at least every half of it ([supervision passes](#supervision-passes)).
-A hung loop therefore stops feeding the service watchdog. That watchdog is
+A hung loop therefore stops feeding the service watchdog. After
+supervision, until the final manifest is durably written, the session's end
+sends `WATCHDOG=1` at least every half of `WATCHDOG_USEC` from its own thread,
+between bounded steps of its work (before each log file it sums and every
+4096 records, around the manifest's write): a long session's log summary
+cannot trip the watchdog before the manifest records `end_wall_ns`, and a
+summary stuck inside one step still stops the pings. That watchdog is
 the only bound on a deployed session whose launcher hangs: nothing but the
 launcher's stop ends a member that runs well, and a member's guardian acts
 only when the launcher's process ends, so systemd's `WatchdogSec=` (set by

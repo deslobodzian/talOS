@@ -383,6 +383,35 @@ class NamespaceNames {
   bool registry_prepared_{false};
 };
 
+// Feeds the service watchdog from the thread doing the session's end, after
+// supervision: the log summary reads every record of every run's log and can
+// outlast WATCHDOG_USEC. Beat() is called between bounded units of that work
+// (each log file, every kRecordsPerBeat records, the final manifest's
+// write), never from a timer, so a summary that hangs inside one unit still
+// starves the watchdog, as a hung supervision pass does (REQ-OPS-07).
+class SessionEndWatchdog {
+ public:
+  static constexpr std::size_t kRecordsPerBeat = 4096;
+
+  explicit SessionEndWatchdog(const SupervisionClock& clock)
+      : clock_{clock}, interval_{notifier_.watchdog_interval()} {}
+
+  // Sends WATCHDOG=1 when half of WATCHDOG_USEC has passed since the last.
+  void Beat() {
+    if (!interval_) return;
+    const SupervisionTime now = clock_();
+    if (now < next_) return;
+    notifier_.Send("WATCHDOG=1");
+    next_ = ServiceNotifier::NextDeadline(now, *interval_);
+  }
+
+ private:
+  const SupervisionClock& clock_;
+  ServiceNotifier notifier_;
+  std::optional<std::chrono::microseconds> interval_;
+  SupervisionTime next_{SupervisionTime::min()};
+};
+
 // Totals every run's event log into `procs` once the session has ended --
 // record counts, capped, gapped and damaged logs -- and returns the session's
 // exit status before the endpoint refusal: 0, or the last nonzero exit code of
@@ -390,7 +419,16 @@ class NamespaceNames {
 // the Studio bridge, and its last run did not end by the stop signal the
 // launcher sent it, NodeRun::stopped_by_session).
 int SummarizeLogs(std::vector<NodeProcessInfo>& procs,
-                  const std::vector<bool>& exit_not_counted) {
+                  const std::vector<bool>& exit_not_counted,
+                  SessionEndWatchdog& watchdog) {
+  std::size_t walked = 0;
+  // Only counts: the summary is VisitLog's, as SummarizeLog's is.
+  const event::log::LogVisitor visitor{
+      .manifest = {}, .record = [&](const event::log::LogReader::Record&) {
+        if (++walked % SessionEndWatchdog::kRecordsPerBeat == 0)
+          watchdog.Beat();
+        return true;
+      }};
   int exit_status = 0;
   for (std::size_t i = 0; i < procs.size(); ++i) {
     auto& proc = procs[i];
@@ -402,9 +440,10 @@ int SummarizeLogs(std::vector<NodeProcessInfo>& procs,
       bool gapped = false;
       // The segments a capped log kept, then the newest (LogSegmentFiles).
       for (const auto& file : event::log::LogSegmentFiles(path)) {
+        watchdog.Beat();
         // Streamed: shutdown memory does not grow with the logs' size.
         try {
-          const auto summary = event::log::SummarizeLog(file);
+          const auto summary = event::log::VisitLog(file, visitor);
           proc.record_count += summary.record_count;
           if (!summary.damage.clean()) proc.RecordRecorderFailure(path);
           if (summary.gaps > 0) gapped = true;
@@ -1447,8 +1486,13 @@ int Launcher::RunSession(StopSignals& stop_signals) {
   Supervise(manifest, procs, launches, studio, sim_gateway_index,
             status_observer.get(), deadline);
   manifest.end_wall_ns = WallClockNanos();
+  // Supervision's beats end with it; the session's end beats on until its
+  // final manifest is durable.
+  SessionEndWatchdog watchdog{options_.supervision_clock};
+  watchdog.Beat();
   // Every run has been reaped and its group killed, so the pipes end.
   output_->Stop();
+  watchdog.Beat();
   for (const auto& proc : procs) {
     const std::string path = NodeOutputPath(options_.output_dir, proc.name);
     if (const uint64_t dropped = output_->Dropped(path); dropped != 0)
@@ -1470,12 +1514,14 @@ int Launcher::RunSession(StopSignals& stop_signals) {
     exit_not_counted.push_back(runs.empty() || runs.back().stopped_by_session ||
                                (studio && i == studio->index()));
   }
-  int exit_status = SummarizeLogs(procs, exit_not_counted);
+  int exit_status = SummarizeLogs(procs, exit_not_counted, watchdog);
   if (endpoints_refused_) exit_status = 1;
   manifest.nodes = std::move(procs);
 
   session_manifest_ = manifest;
+  watchdog.Beat();
   PersistManifest(manifest.nodes, /*durable=*/true);
+  watchdog.Beat();
   PrintManifest(manifest);
   return exit_status;
 }

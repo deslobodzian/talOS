@@ -3218,6 +3218,111 @@ TEST(Supervision, AStalledLoopStopsFeedingTheServiceWatchdog) {
   std::filesystem::remove_all(options.output_dir);
 }
 
+// The session's end -- the log summary and the final manifest -- runs after
+// supervision and can outlast the unit's WatchdogSec on a long session's
+// logs. alpha leaves its log as named pipes (24 files: 23 kept segments and
+// the log itself), and this test stands in for a slow disk: it holds each
+// pipe 60 ms once the summary opens it. The time on the notify socket
+// without a WATCHDOG=1 (counted only from waits that timed out, so never
+// more than the real gap) must stay under WATCHDOG_USEC (1 s) until every
+// pipe has been read, and the final manifest then records the end. Without
+// beats after supervision the 24 holds alone leave 1.44 s of silence.
+// REQ-OPS-07
+TEST(Supervision, SessionEndFeedsTheServiceWatchdogUntilTheFinalManifest) {
+  const std::string path = "/tmp/te_" + std::to_string(::getpid());
+  ::unlink(path.c_str());
+  const int socket = ::socket(AF_UNIX, SOCK_DGRAM, 0);
+  ASSERT_GE(socket, 0);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+  ASSERT_EQ(::bind(socket, reinterpret_cast<const sockaddr*>(&address),
+                   static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
+                                          path.size() + 1)),
+            0);
+  constexpr int kWatchdogMs = 1000;  // WATCHDOG_USEC below
+  constexpr int kHoldMs = 60;
+  constexpr int kSegments = 23;
+  auto options = BaseOptions("watchdog_tail");
+  options.max_restarts = 0;
+  const std::string session =
+      options.output_dir + "/" + std::to_string(options.session_id);
+  const std::string log = NodeLogPath(session, "alpha", 0);
+  std::vector<std::string> pipes;
+  for (int k = 0; k < kSegments; ++k)
+    pipes.push_back(session + "/alpha.segment" + std::to_string(k) + ".tlog");
+  pipes.push_back(log);  // made last: the others wait for it
+  std::string make = "set -e\n";
+  for (const auto& pipe : pipes) make += "mkfifo '" + pipe + "'\n";
+  options.binary_overrides["//example/alpha:node"] =
+      WriteStub("watchdog_tail_alpha", make + "exit 0\n");
+  const std::string after_alpha =
+      "while [ ! -p '" + log + "' ]; do sleep 0.01; done\nexit 0\n";
+  options.binary_overrides["//example/beta:node"] =
+      WriteStub("watchdog_tail_beta", after_alpha);
+  options.binary_overrides["//talOS/bridge:hardware_node"] =
+      WriteStub("watchdog_tail_hardware", after_alpha, "hardware_node");
+
+  int quiet_ms = 0;
+  int longest_quiet_ms = 0;
+  // Waits up to `ms` on the notify socket: a timeout adds `ms` of silence,
+  // a WATCHDOG=1 ends it.
+  const auto await_beat = [&](int ms) {
+    pollfd ready{socket, POLLIN, 0};
+    if (::poll(&ready, 1, ms) <= 0) {
+      quiet_ms += ms;
+      longest_quiet_ms = std::max(longest_quiet_ms, quiet_ms);
+      return;
+    }
+    char buffer[64];
+    const auto size = ::recv(socket, buffer, sizeof(buffer), 0);
+    if (size > 0 && std::string_view{buffer, static_cast<std::size_t>(size)} ==
+                        "WATCHDOG=1") {
+      quiet_ms = 0;
+    }
+  };
+  std::size_t served = 0;
+  std::jthread disk{[&] {
+    std::vector<bool> done(pipes.size(), false);
+    // Polled every 5 ms for at most kHangSeconds.
+    for (int round = 0; round < kHangSeconds * 200 && served < pipes.size();
+         ++round) {
+      bool opened = false;
+      for (std::size_t i = 0; i < pipes.size(); ++i) {
+        if (done[i]) continue;
+        // ENXIO until the summary opens it for reading.
+        const int fd =
+            ::open(pipes[i].c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        await_beat(kHoldMs);
+        ::close(fd);  // An empty log: the summary skips it.
+        done[i] = true;
+        ++served;
+        opened = true;
+      }
+      if (!opened) await_beat(5);
+    }
+  }};
+  ::setenv("NOTIFY_SOCKET", path.c_str(), 1);
+  ::setenv("WATCHDOG_USEC", "1000000", 1);
+  const int status = RunSession(options);
+  ::unsetenv("NOTIFY_SOCKET");
+  ::unsetenv("WATCHDOG_USEC");
+  disk.join();
+  EXPECT_EQ(status, 0);
+  ASSERT_EQ(served, pipes.size()) << "the summary did not read every log file";
+  EXPECT_LT(longest_quiet_ms, kWatchdogMs)
+      << "no WATCHDOG=1 for " << longest_quiet_ms
+      << " ms while the session ended";
+  const std::string manifest = ReadFile(options.output_dir + "/manifest.json");
+  EXPECT_NE(manifest.find("\"end_wall_ns\": "), std::string::npos);
+  EXPECT_EQ(manifest.find("\n  \"end_wall_ns\": 0,"), std::string::npos)
+      << manifest;
+  ::close(socket);
+  ::unlink(path.c_str());
+  std::filesystem::remove_all(options.output_dir);
+}
+
 #ifdef __linux__
 TEST(Supervision, NotifierSupportsAbstractSocketNames) {
   // Abstract names live in the network namespace, which concurrent sandboxed

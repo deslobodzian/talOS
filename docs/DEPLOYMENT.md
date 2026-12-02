@@ -564,8 +564,8 @@ and can be passed through `run.sh`.
 The Linux unit sets `TimeoutStartSec=1200` (20 minutes), independently of
 the running watchdog. Description probes use the per-probe deadline above;
 larger graphs or deadline overrides must fit the unit's startup budget.
-Watchdog notifications begin only after READY, from the supervision loop,
-never an independent heartbeat.
+Watchdog notifications begin only after READY, from the supervision loop
+and then from the session's end, never an independent heartbeat.
 
 On Linux the launcher sends `READY=1` when the graph has started and enters
 supervision, then `WATCHDOG=1` on each supervision iteration, which runs at
@@ -573,6 +573,11 @@ least every half of the unit's watchdog interval (1.5 s) and, while nodes
 run, at least every quarter of their shortest heartbeat timeout (125 ms at
 its 500 ms floor;
 [supervision passes](../talOS/launcher/README.md#supervision-passes)).
+Once supervision ends, the session's end (summing every run's log, then
+the final manifest's durable write) sends `WATCHDOG=1` at least every
+1.5 s between its bounded steps (each log file, every 4096 records), so a
+long session's logs do not trip the watchdog before the manifest records
+the end, while a summary stuck inside one step still does.
 With `WatchdogSec=3`, systemd treats three seconds without a
 notification as a hung launcher and restarts it, leaving ample scheduling
 headroom: the loop never waits for a disk sync. A stalled loop cannot be
