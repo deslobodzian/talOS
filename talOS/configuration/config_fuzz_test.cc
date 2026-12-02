@@ -41,7 +41,8 @@ OracleCounts g_counts;
 
 bool Finite(double x) { return std::isfinite(x); }
 
-// REQ-CONTRACT-17: what config load promises of every config it accepts,
+// What config load promises of every config it accepts (the property the
+// generated-config test below checks for REQ-CONTRACT-17),
 // each property written from the documented rule (talOS/hardware/README.md
 // "Configuration", ARCHITECTURE.md "The tick") rather than by calling the
 // validator, so a rule deleted from the parser or from hardware::Validate

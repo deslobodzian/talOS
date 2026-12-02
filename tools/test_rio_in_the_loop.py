@@ -1120,7 +1120,8 @@ def judge_disable_count(ordered, before, judged, commands, command_arrivals,
     `before` through `judged`, whose States judge_disable has checked
     (gateway disabled, no command in force), and fail outside the bounds.
 
-    REQ-SAFE-17 (endpoint.h Endpoint::Tick, gateway.cc Gateway::Accept): a
+    The rule is REQ-SAFE-17's (endpoint.h Endpoint::Tick, gateway.cc
+    Gateway::Accept): a
     tick shows Accept at most two of the commands it drains, the newest
     that passes the identity checks and the highest-sequence one when that
     one fails them; the rest are skipped uncounted. While disabled, Accept

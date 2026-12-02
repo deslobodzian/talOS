@@ -50,9 +50,6 @@ talOS/introspection/names_test.cc REQ-CONTRACT-09 2
 talOS/introspection/names_test.cc REQ-OPS-17 1
 talOS/launcher/hardware_record_test.cc REQ-SAFE-43 1
 talOS/launcher/launcher_edge_test.cc REQ-OPS-08 1
-talOS/launcher/launcher_edge_test.cc REQ-OPS-11 1
-talOS/launcher/launcher_edge_test.cc REQ-OPS-34 1
-talOS/launcher/launcher_edge_test.cc REQ-OPS-45 1
 talOS/launcher/launcher_edge_test.cc REQ-SAFE-29 1
 talOS/launcher/python_period_describe_test.cc REQ-RT-23 1
 talOS/launcher/python_period_test.cc REQ-RT-23 1
