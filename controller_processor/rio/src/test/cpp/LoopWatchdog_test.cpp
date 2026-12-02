@@ -49,7 +49,9 @@ class RecordingOutputs final : public talos::rio::WatchdogOutputs {
 // REQ-SAFE-25
 static_assert(LoopWatchdog::kPollPeriod == std::chrono::milliseconds{5});
 
-// Expiry plus one 5 ms period: the deadline Robot.cpp beats.
+// A deadline after a 100 ms command expiry. Robot.cpp beats the expiry plus
+// two loop periods (WatchdogDeadlineUs, RobotSafety.h); these tests need only
+// some deadline past the expiry.
 constexpr uint64_t kDeadlineAfterUs = 105'000;
 constexpr uint64_t kPeriodUs = 5'000;
 

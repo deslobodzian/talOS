@@ -17,9 +17,11 @@
 // their device-side expiry is unmeasured, and DIO and PWM outputs hold their
 // last value. So each tick ends with a beat carrying the deadline by which
 // the loop's next tick would have neutralized the command in force (its
-// expiry plus one period), and a thread of its own, at a realtime priority
-// above the loop, neutralizes every output on every poll once that deadline
-// has passed, until a beat moves it.
+// expiry plus two loop periods: one for the tick that sees it and one for
+// that tick's own work before its beat; WatchdogDeadlineUs in
+// RobotSafety.h), and a thread of its own, at a realtime priority above the
+// loop, neutralizes every output on every poll once that deadline has
+// passed, until a beat moves it.
 //
 // It does not fight a running loop: a loop on time beats a later deadline
 // before each one passes. Neutralizing on every poll, not once per stall,
