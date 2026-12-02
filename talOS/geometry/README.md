@@ -11,6 +11,10 @@ for spatial. Include `talOS/geometry/lie.h`.
   for SE(3).
 * `SO2` construction, composition and logarithms use angles in `(-pi, pi]`.
   `FromCosSin` accepts an unnormalized cosine/sine pair.
+* `SE2` keeps the angle it was built with, unwrapped: `angle()` returns it,
+  composition adds angles and `inverse()` negates them without wrapping.
+  Only `rotation()` (an `SO2`) and `Log()` wrap to `(-pi, pi]`; wrap
+  yourself where a principal angle is needed.
 * `SE2::Discretize(vx, vy, omega, dt)` returns the constant twist whose `Exp`
   over `dt` reaches the finite-period pose `(omega * dt, {vx * dt, vy * dt})`.
   Its rate stays `omega` for any `dt` (it never wraps past pi); only the linear
