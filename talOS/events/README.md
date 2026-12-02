@@ -24,9 +24,10 @@ loop clock:
 5. **Stable identities.** Sources are numbered in registration order, and the
    log header carries a manifest of them. Replay refuses a log whose manifest
    does not match the program.
-6. **Fixed dispatch order.** Expired timers first, ordered by (deadline, id),
-   then watched topics in registration order. The id tiebreak matters: two
-   timers due in the same iteration must never swap.
+6. **Fixed dispatch order.** Expired timers run in (deadline, id) order,
+   each after a drain that dispatches the watched topics in registration
+   order. The id tiebreak matters: two timers due in the same iteration must
+   never swap.
 7. **Shared handlers.** The loop implementations use CRTP and callback thunks;
    a program templated on the loop can register the same handlers for real,
    simulated and replay execution.
