@@ -172,8 +172,10 @@ if (project.hasProperty("ubsan")) {
 // or deploy without -Pcompanion fails before compiling; desktop simulation
 // (simulateNative, phoenixTest) uses 127.0.0.1 and needs no -Pcompanion. It is
 // fixed in the binary, never learned from a datagram, because the gateway's
-// connected socket is what keeps every other host on the network from
-// commanding the robot (talOS/protocol/README.md).
+// connected socket discards every datagram whose source address and port are
+// not the companion's. That is a filter, not authentication: a host on the
+// robot's network that forges the companion's source address gets through
+// (talOS/protocol/README.md#trust).
 //
 // Only the command line may set it. Gradle would also take it from
 // ~/.gradle/gradle.properties, a project gradle.properties or

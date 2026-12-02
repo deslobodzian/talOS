@@ -265,8 +265,9 @@ void Robot::StartCompetition() {
       .dirty = talos::rio::kBuildDirty,
   });
   // The main processor this program sends State to and, its socket being
-  // connected, the only host it accepts frames from: fixed at build time
-  // (-Pcompanion, build.gradle), never learned from a datagram.
+  // connected, the only source address and port it accepts frames from (a
+  // filter, not authentication: talOS/protocol/README.md#trust): fixed at
+  // build time (-Pcompanion, build.gradle), never learned from a datagram.
 #if defined(__FRC_ROBORIO__) && !defined(RUNNING_FRC_TESTS)
   static_assert(talos::rio::kCompanionAddress[0] != '\0',
                 "RoboRIO build requires -Pcompanion=<ipv4>");

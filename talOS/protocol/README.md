@@ -27,11 +27,38 @@ Payload codecs live with the payload owners; this package only frames bytes.
 The frame decoder rejects incompatible protocol versions before payload
 decoding. Clock probes do not authorize actuation and work while disabled.
 
+## Trust
+
+The link is neither authenticated nor encrypted. The connected socket at
+each end discards datagrams from any other source address and port, which
+keeps out a second program on another host or port, but any host on the
+robot's network that forges the other end's source address is taken for it.
+The link therefore assumes a trusted robot network: the robot's own switch
+and radio and the team's Driver Station, no shared pit or shop network. A
+host there that forges an end's address can:
+
+- send configuration chunks the gateway applies while disabled (a push
+  carries no identity the gateway checks beyond its own consistency);
+- with one State of an unseen boot id, retire the boot the bridge is in, so
+  the bridge drops every later State of the real gateway until
+  `hardware_node` restarts or the RoboRIO reboots
+  ([boot history](../hardware/boot_history.h));
+- knowing the identity words a State carries (boot id, configuration id,
+  epoch, a recent sample time), command the outputs while the Driver Station
+  has the robot enabled, or, with Driver Station frames of that boot id,
+  choose the mode and joysticks the nodes see.
+
+A command frame that fails the gateway's identity check, whatever its
+sequence, neither displaces the bridge's command of its tick nor changes
+whether a later one is accepted
+([runtime contract](../hardware/README.md#runtime-contract)).
+
 ## Low-Latency UDP API
 
 `RuntimeUdpPeer` is the hot-path socket wrapper for both sides:
 
-- connected UDP, so the kernel filters packets from unexpected peers;
+- connected UDP, so the kernel discards datagrams whose source address and
+  port are not the peer's (a filter, not authentication: [trust](#trust));
 - non-blocking by default: a loop waits for a datagram on `NativeFd()`
   (POSIX) with its poller, then drains with `TryReceive()`;
 - fixed TX/RX packet buffers, no allocation per send or receive;
