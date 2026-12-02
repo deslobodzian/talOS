@@ -208,8 +208,8 @@ What it shows (REQ-OPS-36, REQ-OPS-37, REQ-OPS-38):
   reads; `listRowsFit` computes from them that the 2026 layout's subsystems
   cell holds 20 rows at 1366x768 (two columns of 10) and 18 at 1280x720
   (two of 9), and its pre-match cell 12 and 10. The
-  [browser check](#driver-dashboard-in-a-browser) sees the 8 subsystem rows
-  and 6 checks of a simulated bench session whole at both sizes, in a
+  [browser check](#driver-dashboard-in-a-browser) sees every subsystem row
+  and check of a simulated bench session whole at both sizes, in a
   layout of its own. A row too narrow gives up its note (restarts, drives) first, then
   its name down to 64 px (ellipsized; the tooltip has the whole name and the
   note); its state word never shrinks or ellipsizes, so a column narrower than
@@ -251,8 +251,8 @@ robot's physics simulation with the Studio bridge and a dashboard of its own
 ([`tests/browser/robot.toml`](tests/browser/robot.toml), the bench's graph as
 `robot_physics_sim.toml` runs it plus `[studio]`, and
 [`tests/browser/dashboard.toml`](tests/browser/dashboard.toml), a 12x8 grid
-filled except for its bottom-right 2x2 corner whose subsystems list holds the
-session's eight rows; the config's
+filled except for its bottom-right 2x2 corner, its comment saying how many
+of the session's subsystem rows each viewport fits; the config's
 `//studio:browser_graph_test` and `//studio:browser_manifest_sync_test` keep
 it launchable). It launches that on ports and a shared-memory namespace of its
 own, opens `/drive` in the host's headless Chromium or Chrome and drives it
