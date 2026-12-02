@@ -607,21 +607,32 @@ TEST(SimBelievability, ZeroGainsStallInsteadOfTeleporting) {
   }
 }
 
-// With tuned gains the loop tracks: the physics backend is usable for
-// PID checks, the ideal backend would pass regardless of gains.
+// With tuned gains the loop settles where its gains put it, which the ideal
+// backend would not. kV is under the motor's 12 / 100 V per rps, so P carries
+// the rest. Derivation (StepAxis, DriveVoltage): each 5 ms tick moves v by
+// a = dt / tau = 0.1 (0.02 s lag times 0.005 / 0.002 inertia) toward V / k,
+// k = 12 / 100 V per rps, V = P (D - v) + kV D, so v* = (P + kV) D / (P + k)
+// = 21 / 2.12 rps; off the 12 V clamp the error shrinks 0.77 a tick
+// (|1 - a (1 + P / k)|), so 600 ticks leave only rounding: 1e-9 rps.
+// REQ-DEV-10
 TEST(SimBelievability, TunedVelocityLoopTracksDemand) {
+  constexpr double kP = 2.0;               // V per rps of error.
+  constexpr double kV = 0.1;               // V per rps of demand.
+  constexpr double kDemand = 10.0;         // rps.
+  constexpr double kSlope = 12.0 / 100.0;  // Kraken X60, V per rps.
   Config c = SingleMotorConfig();
-  c.motors[0].slots[0].p = 2.0;  // V per rps of error.
+  c.motors[0].slots[0].p = kP;
+  c.motors[0].slots[0].v = kV;
   PhysicsSimBackend backend;
   ASSERT_TRUE(backend.Configure(c));
   std::array<MotorRequest, kMaxMotors> cmd{};
-  cmd[0] = {1, Mode::kVelocity, 0, 10.0, 0};
+  cmd[0] = {1, Mode::kVelocity, 0, kDemand, 0};
   ASSERT_TRUE(backend.Apply(cmd));
   State s{};
   uint64_t now_us = 0;
   StepBackend(backend, s, now_us, 5000, 600);  // 3 s to settle.
-  EXPECT_GT(s.motors[0].velocity_rps, 5.0);
-  EXPECT_LE(s.motors[0].velocity_rps, 10.0);
+  EXPECT_NEAR(s.motors[0].velocity_rps, (kP + kV) * kDemand / (kP + kSlope),
+              1e-9);
 }
 
 // Gearing divides rotor speed into mechanism speed. A soft limit gates
