@@ -2059,7 +2059,9 @@ TEST(PositionMechanism, AtGoalDebounceEdges) {
 }
 
 // hold() keeps the position it had when the hold began, not where the
-// mechanism drifts to; a new hold starts from the new position.
+// mechanism drifts to; a new hold starts from the new position, whether the
+// last one ended in neutral or in a goal (a hold after a move holds where the
+// move left the arm, never where the earlier hold was).
 // REQ-SAFE-36
 TEST(PositionMechanism, HoldLatchesThePositionAtTheStart) {
   Rig arm{"arm"};
@@ -2075,6 +2077,17 @@ TEST(PositionMechanism, HoldLatchesThePositionAtTheStart) {
   arm.ExpectNeutral();
   arm.Drive(9.0, 20ms);
   EXPECT_DOUBLE_EQ(arm.Applied().demand, 0.32);
+
+  // Hold, a goal, hold again: every tick live, none neutral.
+  arm.node.hold_mode = false;
+  arm.SetMotor(0.6);
+  arm.Drive(0.6, 20ms);
+  ASSERT_EQ(arm.Applied().mode, Mode::kMotionMagic);
+  ASSERT_DOUBLE_EQ(arm.Applied().demand, 0.6);
+  arm.node.hold_mode = true;
+  arm.Drive(9.0, 20ms);
+  EXPECT_EQ(arm.Applied().mode, Mode::kMotionMagic);
+  EXPECT_DOUBLE_EQ(arm.Applied().demand, 0.6) << "held the earlier hold's";
 }
 
 // Huge finite goals with wrap_rot < 1 must not overflow wrap() into NaN/Inf.
