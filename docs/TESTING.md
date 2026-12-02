@@ -307,9 +307,12 @@ Where RULES.md 12 is read too broadly or too narrowly:
    isolates the run) nor name a path in `/tmp` or `/dev/shm` after one,
    except in a function that names `TEST_TMPDIR`, as the fallback for a
    run outside Bazel. **[enforced, observing: `tools/check_testing_rules.py`
-   finds such a name (Python, C-family and shell; through variables of the
-   same file) and fails on a file whose count differs from its line in
-   `tools/pid_name_baseline.txt`, today's hits]**
+   finds such a name (Python, C-family and shell; through variables,
+   helpers returning a pid and constants naming the directory or the
+   variable, of the same file) and fails on a file whose count differs
+   from its line in `tools/pid_name_baseline.txt`, today's hits; with
+   `--base`, also on a line that list lacked or held lower at the merge
+   base; a name built through another file is review]**
 5. **Randomness is seeded and printed**, settable from the environment
    (`TALOS_SOAK_SEED`).
 6. **A wall-clock bound comes from a requirement.** A perf test or timed e2e

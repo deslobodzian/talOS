@@ -2,7 +2,7 @@
 (perf host qualification), §8.2 (e2e/soak failure artifact preservation)
 and §8.5 (a sanitizer opt-out gives its reason).
 
-    python3 tools/check_testing_rules.py   # from the workspace root
+    python3 tools/check_testing_rules.py [--base REV]   # from the root
 
 Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
 (outside third_party/):
@@ -78,12 +78,27 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
    finding: what the lint cannot read it cannot clear.
 
    No pid-derived shared name (§6.4, the same test sources): a value
-   carrying a process id (a pid call, or a variable or statement assigned
-   from one) set as TALOS_SHM_NAMESPACE, or put in a path literal under
-   /tmp or /dev/shm, outside a function (Python: or, at module level, a
-   file) that names TEST_TMPDIR. Observing: a file passes while its hits
-   equal its count in tools/pid_name_baseline.txt of the linted tree
-   (none when it is absent).
+   carrying a process id (a pid call, a variable or statement assigned
+   from one, or a call of a function of the same file that returns one:
+   Python as rule 3 follows it; C-family a function or a lambda bound to
+   a name) set as TALOS_SHM_NAMESPACE, or put in a path under /tmp or
+   /dev/shm, outside a function (Python: or, at module level, a file)
+   that names TEST_TMPDIR. The variable's name and the directory may be
+   literals or held in a variable of the same file (`NS =
+   "TALOS_SHM_NAMESPACE"`, `d = "/tmp/"`, then `os.environ[NS]` or
+   `d + s`); Python paths also through `os.path.join` and `Path`. A name
+   is found once, where it is built: its later uses are not counted
+   again. Not seen: a name, directory, key or pid helper defined in
+   another file, a pid in a container or brace initializer (`v{getpid()}`),
+   and a C-family helper the lint cannot name (an unbound lambda).
+   Observing: a file passes
+   while its hits equal its count in tools/pid_name_baseline.txt of the
+   linted tree (none when it is absent), so a fixed hit lowers its line,
+   and a line with no hit left fails. With `--base REV`, a line that the
+   list at the merge base with REV lacks, or whose count has risen since,
+   fails too, so the list only shrinks (a renamed file's line moves at
+   its count or lower); without it, or when the merge base has no list,
+   the comparison is not made and the summary says so.
 
 4. A sanitizer opt-out gives its reason (docs/TESTING.md §8.5): every
    `no_asan`, `no_tsan` or `no_macos_sanitizer` string in a tracked BUILD,
@@ -2100,6 +2115,8 @@ def check_pid_ports(files, read, exemptions=None, test_build_files=None):
 _NAMESPACE_VARIABLE = "TALOS_SHM_NAMESPACE"
 _SHARED_DIR_RE = re.compile(r"^/(?:tmp|dev/shm)(?:/|$)")
 _C_SHARED_DIR_RE = re.compile(r"\"/(?:tmp|dev/shm)(?:/|\")")
+# Python calls whose first argument starts the path they build.
+_PY_PATH_BUILDERS = frozenset({"join", "Path", "PurePath", "PosixPath"})
 # Today's hits, from the linted tree's own file: one `<path> <count>` per
 # file, exact (docs/TESTING.md §6.4). A tree without it has none.
 PID_NAME_BASELINE = "tools/pid_name_baseline.txt"
@@ -2123,6 +2140,64 @@ def parse_pid_name_baseline(text):
     return baseline, errors
 
 
+def pid_name_baseline_growth(current, base, renames=None):
+    """Problems for lines of the baseline (`current`, {path: count}) that
+    the baseline at the merge base (`base`, the same) lacks or holds at a
+    lower count: the list only shrinks, so a commit cannot add a hit and
+    raise its line together (AGENTS.md "Verification practice" 4). A file
+    renamed since (`renames`, {new path: old path}) keeps its old line's
+    count or less."""
+    renames = renames or {}
+    problems = []
+    for path, count in sorted(current.items()):
+        old = path if path in base else renames.get(path)
+        if old not in base:
+            problems.append(
+                f"{PID_NAME_BASELINE}: `{path} {count}` is not in the list "
+                "at the base; the list only shrinks: name it under "
+                "TEST_TMPDIR instead")
+        elif count > base[old]:
+            problems.append(
+                f"{PID_NAME_BASELINE}: `{path} {count}`, {base[old]} at the "
+                "base; the list only shrinks: name the new one under "
+                "TEST_TMPDIR instead")
+    return problems
+
+
+def pid_name_base(base):
+    """({path: count} of PID_NAME_BASELINE at the merge base with `base`,
+    {new path: old path} of the renames from it to the work tree) for
+    `--base REV`; ValueError when git cannot say. The dict is None when
+    the merge base has no list: the branch introduces it, and its lines
+    are held by the exact counts alone."""
+
+    def git(*args):
+        proc = subprocess.run(["git", *args], capture_output=True)
+        if proc.returncode:
+            raise ValueError(f"--base {base}: git {' '.join(args)}: "
+                             f"{proc.stderr.decode(errors='replace').strip()}")
+        return proc.stdout.decode("utf-8", errors="replace")
+
+    rev = git("merge-base", base, "HEAD").strip()
+    if not git("ls-tree", rev, "--", PID_NAME_BASELINE).strip():
+        return None, {}
+    counts, errors = parse_pid_name_baseline(
+        git("show", f"{rev}:{PID_NAME_BASELINE}"))
+    if errors:
+        raise ValueError(f"--base {base}: the list at {rev} does not "
+                         f"parse: {errors[0]}")
+    fields = git("diff", "-M", "--name-status", "-z", rev, "--").split("\0")
+    renames, i = {}, 0
+    while i < len(fields) and fields[i]:
+        if fields[i][:1] in "RC":
+            if fields[i][0] == "R":
+                renames[fields[i + 2]] = fields[i + 1]
+            i += 3
+        else:
+            i += 2
+    return counts, renames
+
+
 def _py_pid_name_lines(tree):
     """Line numbers of Python code putting a pid-derived value in
     TALOS_SHM_NAMESPACE, or a pid into a /tmp or /dev/shm path, outside a
@@ -2138,6 +2213,34 @@ def _py_pid_name_lines(tree):
     assigns = [n for n in ast.walk(tree)
                if isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
                and n.value is not None]
+    # Names holding a shared directory's path (`d = "/tmp/"`) or the
+    # namespace variable's name (`NS = "TALOS_SHM_NAMESPACE"`); one that
+    # also carries the pid is a finished name, found where it was built.
+    shared_dirs, namespace_keys = set(), set()
+
+    def is_variable(node):
+        if (isinstance(node, ast.Constant) and
+                node.value == _NAMESPACE_VARIABLE):
+            return True
+        return uses._key(node) in namespace_keys
+
+    def in_shared_dir(node):
+        """Whether a path expression starts in /tmp or /dev/shm."""
+        while isinstance(node, ast.BinOp):
+            node = node.left
+        if isinstance(node, ast.JoinedStr) and node.values:
+            node = node.values[0]
+            if isinstance(node, ast.FormattedValue):
+                node = node.value
+        if isinstance(node, ast.Constant):
+            return (isinstance(node.value, str) and
+                    bool(_SHARED_DIR_RE.match(node.value)))
+        if isinstance(node, ast.Call):
+            return (_call_name(node.func) in _PY_PATH_BUILDERS and
+                    bool(node.args) and in_shared_dir(node.args[0]))
+        key = uses._key(node)
+        return key in shared_dirs and key not in tainted
+
     changed = True
     while changed:
         changed = False
@@ -2146,13 +2249,14 @@ def _py_pid_name_lines(tree):
                        else [node.target])
             for target in targets:
                 key = uses._key(target)
-                if key and key not in tainted and carries(node.value):
-                    tainted.add(key)
-                    changed = True
-
-    def is_variable(node):
-        return (isinstance(node, ast.Constant) and
-                node.value == _NAMESPACE_VARIABLE)
+                if not key:
+                    continue
+                for names, holds in ((tainted, carries),
+                                     (shared_dirs, in_shared_dir),
+                                     (namespace_keys, is_variable)):
+                    if key not in names and holds(node.value):
+                        names.add(key)
+                        changed = True
 
     def guarded(node):
         scope = node
@@ -2182,20 +2286,10 @@ def _py_pid_name_lines(tree):
             elif any(is_variable(a) for a in node.args) and any(
                     carries(a) for a in node.args if not is_variable(a)):
                 found = node
-            elif (_call_name(node.func) == "join" and node.args and
-                  isinstance(node.args[0], ast.Constant) and
-                  isinstance(node.args[0].value, str) and
-                  _SHARED_DIR_RE.match(node.args[0].value) and
-                  carries(node)):
+            elif in_shared_dir(node) and carries(node):
                 found = node
         elif isinstance(node, (ast.JoinedStr, ast.BinOp)):
-            first = node.values[0] if isinstance(node, ast.JoinedStr) else (
-                node.left)
-            while isinstance(first, ast.BinOp):
-                first = first.left
-            if (isinstance(first, ast.Constant) and
-                    isinstance(first.value, str) and
-                    _SHARED_DIR_RE.match(first.value) and carries(node)):
+            if in_shared_dir(node) and carries(node):
                 found = node
         if found is not None and not guarded(found):
             hits.add(found.lineno)
@@ -2215,17 +2309,44 @@ def _c_pid_name_lines(path, text):
                   lambda m: '"' + " " * (len(m.group()) - 2) + '"', code)
     statements = [(m.start(), m.end())
                   for m in re.finditer(r"[^;{}]+", bare)]
+    # Names carrying a pid: variables assigned one, and functions or
+    # lambdas of the file that return one (`int Pid() { return getpid(); }`).
     tainted = set()
-    tainted_re = None
+    # Names holding a shared directory's path (`std::string d = "/tmp/"`)
+    # or the namespace variable's name (`kNs[] = "TALOS_SHM_NAMESPACE"`).
+    shared = set()
+
+    def names_re(names):
+        if not names:
+            return None
+        return re.compile(r"(?<![\w.])\b(?:" +
+                          "|".join(re.escape(n) for n in sorted(names)) +
+                          r")\b")
+
+    tainted_re = shared_re = None
 
     def carries(a, b):
         return bool(_C_PID_SOURCE_RE.search(bare, a, b) or (
             tainted_re is not None and tainted_re.search(bare, a, b)))
 
-    declared = re.compile(r"(\w+)\s*(?:=(?!=)|\{)")
+    def shared_source(a, b):
+        """A shared path or the namespace variable, as a literal or a
+        name holding one that carries no pid itself (a finished name is
+        found where it was built)."""
+        part = code[a:b]
+        if f'"{_NAMESPACE_VARIABLE}"' in part or _C_SHARED_DIR_RE.search(
+                part):
+            return True
+        return shared_re is not None and any(
+            m.group(0) not in tainted
+            for m in shared_re.finditer(bare, a, b))
+
+    declared = re.compile(r"(\w+)\s*(?:\[[^\]\n]*\]\s*)?(?:=(?!=)|\{)")
     assignments = [(m.group(1), m.end(), b) for m, b in
                    ((declared.search(bare, a, b), b) for a, b in statements)
                    if m and m.group(1) not in _C_KEYWORDS]
+    returns = [(a, b) for a, b in statements
+               if re.match(r"\s*return\b", bare[a:b])]
     changed = True
     while changed:
         changed = False
@@ -2233,15 +2354,22 @@ def _c_pid_name_lines(path, text):
             if name not in tainted and carries(a, b):
                 tainted.add(name)
                 changed = True
+            if name not in shared and shared_source(a, b):
+                shared.add(name)
+                changed = True
+        for a, b in returns:
+            function = _c_enclosing_function(bare, a)
+            if (function and function not in tainted and
+                    function not in _C_KEYWORDS and carries(a, b)):
+                tainted.add(function)
+                changed = True
         if changed:
-            tainted_re = re.compile(
-                r"(?<![\w.])\b(?:" +
-                "|".join(re.escape(n) for n in sorted(tainted)) + r")\b")
+            tainted_re = names_re(tainted)
+            shared_re = names_re(shared)
     hits = set()
     for a, b in statements:
         part = code[a:b]
-        if not ((f'"{_NAMESPACE_VARIABLE}"' in part or
-                 _C_SHARED_DIR_RE.search(part)) and carries(a, b)):
+        if not (shared_source(a, b) and carries(a, b)):
             continue
         _, open_ = _c_function_block(bare, a)
         if open_ is not None:
@@ -2539,7 +2667,15 @@ def tracked_files():
     return [p.decode("utf-8") for p in out.split(b"\0") if p]
 
 
-def main():
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    base = None
+    if args:
+        if len(args) != 2 or args[0] != "--base" or not args[1]:
+            print("usage: check_testing_rules.py [--base REV]",
+                  file=sys.stderr)
+            return 2
+        base = args[1]
     files = tracked_files()
 
     def read(path):
@@ -2554,6 +2690,22 @@ def main():
     pid_name_problems, baselined_names = check_pid_names(
         files, read, test_build_files=test_build_files)
     problems += pid_name_problems
+    growth = "not compared: no --base"
+    if base is not None:
+        try:
+            base_counts, renames = pid_name_base(base)
+        except ValueError as exc:
+            print(exc)
+            return 1
+        if base_counts is None:
+            growth = "not compared: the base has no list"
+        else:
+            current, _ = parse_pid_name_baseline(
+                read(PID_NAME_BASELINE) if PID_NAME_BASELINE in files
+                else "")
+            problems += pid_name_baseline_growth(current, base_counts,
+                                                 renames)
+            growth = "none added or raised since the base"
     sanitizer_problems, opt_outs = check_sanitizer_reasons(files, read)
     problems += sanitizer_problems
     for problem in problems:
@@ -2565,7 +2717,7 @@ def main():
         f"{stats['e2e']} e2e/soak target(s) preserve failure artifacts, "
         f"{test_sources} test source(s) hold no pid arithmetic of the "
         f"shapes it reads, {baselined_names} pid-derived shared name(s) "
-        f"in {PID_NAME_BASELINE} and none new, "
+        f"in {PID_NAME_BASELINE} and none new ({growth}), "
         f"{opt_outs} sanitizer opt-out(s) give their reason"
     )
     return 0

@@ -1103,6 +1103,37 @@ class PidNameTest(unittest.TestCase):
                  '}\n', 2),
             "pkg/env_test.sh":
                 ('#!/bin/sh\nexport TALOS_SHM_NAMESPACE="run_$$"\n', 2),
+            # A helper of the file that returns the pid.
+            "pkg/helper_test.cc":
+                ('static int Pid() { return getpid(); }\n'
+                 'void F() {\n'
+                 '  std::string p = "/tmp/s" + std::to_string(Pid());\n'
+                 '}\n', 3),
+            # The directory and the pid in variables of their own; the
+            # finished name's later uses are not counted again.
+            "pkg/split_test.cc":
+                ('void F() {\n'
+                 '  std::string d = "/tmp/";\n'
+                 '  auto p = getpid();\n'
+                 '  auto s = std::to_string(p);\n'
+                 '  std::string name = d + s;\n'
+                 '  Bind(name + ".sock");\n'
+                 '}\n', 5),
+            "pkg/split_test.py":
+                ('import os\nd = "/tmp/"\np = os.getpid()\ns = str(p)\n'
+                 'name = d + s\nopen(name + ".sock")\n', 5),
+            "pkg/pathlib_test.py":
+                ('import os\nfrom pathlib import Path\n'
+                 'p = Path("/dev/shm") / str(os.getpid())\n', 3),
+            # The namespace variable's name held in a constant.
+            "pkg/env_key_test.cc":
+                ('constexpr char kNs[] = "TALOS_SHM_NAMESPACE";\n'
+                 'void F() {\n'
+                 '  ::setenv(kNs, std::to_string(getpid()).c_str(), 1);\n'
+                 '}\n', 3),
+            "pkg/env_key_test.py":
+                ('import os\nNS = "TALOS_SHM_NAMESPACE"\n'
+                 'os.environ[NS] = str(os.getpid())\n', 3),
         }
         for path, (text, line) in cases.items():
             with self.subTest(path=path):
@@ -1160,6 +1191,22 @@ class PidNameTest(unittest.TestCase):
         problems, _ = checker.check_pid_names(list(files), files.__getitem__)
         self.assertTrue(problems[0].startswith(
             f"{checker.PID_NAME_BASELINE}:1:"), problems)
+
+    # REQ-DEV-25: the baseline only shrinks. Against the list at the merge
+    # base a new line or a raised count fails, so a commit cannot add a hit
+    # and raise its line together; a lowered or deleted line passes.
+    def test_the_baseline_only_shrinks_from_its_base(self):
+        base = {"pkg/a_test.cc": 2, "pkg/b_test.cc": 1}
+        self.assertEqual(checker.pid_name_baseline_growth(
+            {"pkg/a_test.cc": 1}, base), [])
+        self.assertEqual(checker.pid_name_baseline_growth(base, base), [])
+        for current in ({"pkg/a_test.cc": 3, "pkg/b_test.cc": 1},
+                        {"pkg/a_test.cc": 2, "pkg/c_test.cc": 1}):
+            with self.subTest(current=current):
+                problems = checker.pid_name_baseline_growth(current, base)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith(
+                    f"{checker.PID_NAME_BASELINE}: "), problems)
 
 
 def sanitizer_build(tags_block, above_rule=""):
