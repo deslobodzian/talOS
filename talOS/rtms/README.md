@@ -164,9 +164,10 @@ when the next reader claims one, every new macOS receiver first removes each
 `kWakeFileReclaimAgeS`) whose connect is refused (`ReclaimDeadWakeFiles`).
 The age matters because macOS's `bind()` creates the file before it attaches
 the socket, and a connect in between is refused; a bound receiver accepts
-every connect until its destructor unlinks the file. A receiver also checks,
-after its bind, that its file is still there, and binds afresh with a new id
-if it is not, so a receiver never lives without a file. A new receiver whose
+every connect until its destructor unlinks the file. A macOS receiver also
+checks, after its bind, that its file is still there, and binds afresh with a
+new id if it is not, so it never lives without a file (a Linux receiver has
+none to check). A new receiver whose
 address is taken draws another id. Its fd is readable while
 notifications are pending;
 `drain()` consumes them. A `talos::WakeSender` keeps one socket connected to
