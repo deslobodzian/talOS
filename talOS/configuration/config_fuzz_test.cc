@@ -110,6 +110,8 @@ feedback = "RemoteCANcoder"
 feedback_sensor = "fl_enc"
 position_frame = "absolute"
 soft_limits = true
+reverse_limit_rot = -0.5
+forward_limit_rot = 0.25
 
 [subsystems.drive.sensors.fl_enc]
 type = "CANcoder"

@@ -912,6 +912,38 @@ RawDevice ParseMotor(const toml::table& t, const std::string& name) {
         "false, or use a remote CANcoder's absolute position frame "
         "(feedback = \"RemoteCANcoder\", position_frame = \"absolute\")");
   }
+  // An absolute frame survives a CANcoder reset or boot only where the
+  // CANcoder rereads the same angle: its absolute window, [-0.5, 0.5)
+  // CANcoder rotations (the discontinuity the RoboRIO program configures).
+  // Limits reaching past it would, after a reset outside the window, sit
+  // whole CANcoder rotations away from where the mechanism is.
+  if (m.soft_limits && m.absolute_position_frame.value) {
+    const double ratio = m.sensor_to_mechanism_ratio;
+    const double reverse = m.reverse_limit_rot * ratio;
+    const double forward = m.forward_limit_rot * ratio;
+    if (!(std::isfinite(ratio) && ratio > 0 && reverse >= -0.5 &&
+          forward < 0.5)) {
+      std::ostringstream why;
+      why << "soft_limits = true for " << name
+          << " in an absolute position frame needs reverse_limit_rot and "
+             "forward_limit_rot times sensor_to_mechanism_ratio inside the "
+             "CANcoder's absolute window [-0.5, 0.5) rotations, which a "
+             "CANcoder reset rereads: reverse_limit_rot = "
+          << m.reverse_limit_rot
+          << " and forward_limit_rot = " << m.forward_limit_rot
+          << " at sensor_to_mechanism_ratio = " << ratio
+          << " span CANcoder rotations [" << reverse << ", " << forward
+          << "]; ";
+      if (!(std::isfinite(ratio) && ratio > 0)) {
+        why << "sensor_to_mechanism_ratio must be positive";
+      } else if (!(reverse >= -0.5)) {
+        why << "reverse_limit_rot must be at least " << -0.5 / ratio;
+      } else {
+        why << "forward_limit_rot must be below " << 0.5 / ratio;
+      }
+      throw std::invalid_argument(why.str());
+    }
+  }
   raw.config = m;
   return raw;
 }

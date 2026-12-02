@@ -72,7 +72,8 @@ dio = 3
 
 constexpr const char* kRequestTopic = "/hw/request/mech";
 
-// Config load accepts soft limits only in a remote CANcoder's absolute frame.
+// Config load accepts soft limits only in a remote CANcoder's absolute frame,
+// inside its [-0.5, 0.5) rotation window.
 const std::string kAbsoluteFrame =
     "feedback = \"RemoteCANcoder\"\nfeedback_sensor = \"cc\"\n"
     "position_frame = \"absolute\"\n";
@@ -452,7 +453,7 @@ TEST(Devices, MotorDemandsClampPerDeviceAndCountAdjustedCalls) {
   toml.insert(toml.find("[subsystems.mech.digital_outputs"),
               kAbsoluteFrame +
                   "soft_limits = true\nreverse_limit_rot = -0.5\n"
-                  "forward_limit_rot = 0.5\n");
+                  "forward_limit_rot = 0.4\n");
   auto sim = Sim::FromToml(toml);
   auto& mech = sim.add<Mech>("mech");
   SimHardware hw{sim};
@@ -465,7 +466,7 @@ TEST(Devices, MotorDemandsClampPerDeviceAndCountAdjustedCalls) {
   hw.enable();
   sim.step(10ms);
   EXPECT_DOUBLE_EQ(hw.motor_request("mech", "a").demand, 100);
-  EXPECT_DOUBLE_EQ(hw.motor_request("mech", "b").demand, 0.5);
+  EXPECT_DOUBLE_EQ(hw.motor_request("mech", "b").demand, 0.4);
   EXPECT_GT(mech.b.clamped_count(), 0u);
   const auto count = mech.a.clamped_count();
   mech.a_velocity = 50;
@@ -548,8 +549,8 @@ TEST(Devices, MotorVoltageDutyPositionAndFeedforwardUseConfiguredLimits) {
   toml.insert(toml.find("[subsystems.mech.motors.b]"),
               kAbsoluteFrame +
                   "max_voltage = 6\nmax_velocity_rps = 80\n"
-                  "soft_limits = true\nreverse_limit_rot = -2\n"
-                  "forward_limit_rot = 3\n");
+                  "soft_limits = true\nreverse_limit_rot = -0.2\n"
+                  "forward_limit_rot = 0.3\n");
   auto sim = Sim::FromToml(toml);
   auto& limited = sim.add<Limited>("mech");
   SimHardware hw{sim};
@@ -571,7 +572,7 @@ TEST(Devices, MotorVoltageDutyPositionAndFeedforwardUseConfiguredLimits) {
   limited.ff = 20;
   limited.motor.rezero();
   sim.step(10ms);
-  EXPECT_DOUBLE_EQ(hw.motor_request("mech", "a").demand, -2);
+  EXPECT_DOUBLE_EQ(hw.motor_request("mech", "a").demand, -0.2);
   EXPECT_DOUBLE_EQ(hw.motor_request("mech", "a").feedforward_v, 6);
   limited.ff = std::numeric_limits<double>::infinity();
   sim.step(10ms);
@@ -829,7 +830,7 @@ TEST(Devices, RezeroSharesSoftwareFramesAndPreservesHardwareLimits) {
   toml.insert(toml.find("[subsystems.mech.digital_outputs"),
               kAbsoluteFrame +
                   "soft_limits = true\nreverse_limit_rot = -0.5\n"
-                  "forward_limit_rot = 0.5\n");
+                  "forward_limit_rot = 0.4\n");
   auto sim = Sim::FromToml(toml);
   auto& mech = sim.add<Mech>("mech");
   Motor other{sim.node("mech"), "b"};
@@ -853,7 +854,7 @@ TEST(Devices, RezeroSharesSoftwareFramesAndPreservesHardwareLimits) {
   EXPECT_EQ(hw->motor_request("mech", "b").mode, Mode::kNeutral);
   hw->enable();
   sim.step(10ms);
-  EXPECT_DOUBLE_EQ(hw->motor_request("mech", "b").demand, 0.5);
+  EXPECT_DOUBLE_EQ(hw->motor_request("mech", "b").demand, 0.4);
   mech.b.rezero(std::numeric_limits<double>::quiet_NaN());
   mech.gyro.rezero(std::numeric_limits<double>::infinity());
   EXPECT_DOUBLE_EQ(other.position(), -1);

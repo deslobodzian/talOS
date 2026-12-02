@@ -367,8 +367,10 @@ Motor position and gyro yaw subtract the offset; velocity/rate are unchanged.
 Motor position and motion-magic goals translate back to hardware coordinates
 before clamping. Configured soft limits remain in the **hardware frame**,
 which no rezero moves, so config load accepts `soft_limits = true` only with
-`position_frame = "absolute"` (below); the gateway's safety checks are never
-bypassed.
+`position_frame = "absolute"` (below), and only with limits inside the
+CANcoder's absolute window, `reverse_limit_rot` and `forward_limit_rot` times
+`sensor_to_mechanism_ratio` within [-0.5, 0.5) CANcoder rotations; the
+gateway's safety checks are never bypassed.
 `zeroed()` (`zeroed` property in Python) is true while a rezero holds. The
 offset lives in the node, so a restarted node starts unzeroed. A zero is
 dropped when its hardware frame may have restarted, except an

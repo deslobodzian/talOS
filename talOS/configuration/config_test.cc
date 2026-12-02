@@ -6,6 +6,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -752,12 +753,62 @@ feedback = "RemoteCANcoder"
 feedback_sensor = "encoder"
 position_frame = "absolute"
 soft_limits = true
+reverse_limit_rot = -0.5
+forward_limit_rot = 0.25
 )");
   const auto arm = std::find_if(
       absolute.hardware.motors.begin(), absolute.hardware.motors.end(),
       [](const auto& motor) { return motor.name == "arm"; });
   ASSERT_NE(arm, absolute.hardware.motors.end());
   EXPECT_TRUE(arm->soft_limits);
+}
+
+// A CANcoder reset or boot rereads its absolute angle in [-0.5, 0.5)
+// CANcoder rotations (the discontinuity the RoboRIO program configures), so
+// an absolute frame's soft limits hold only inside that window: limits of
+// [0, 3] at ratio 1 reread at 2.2 as 0.2 and allow 2.8 more rotations up. The
+// window is in CANcoder rotations, the limits in mechanism rotations times
+// sensor_to_mechanism_ratio.
+// REQ-SAFE-26
+TEST(ConfigTest, RefusesAbsoluteFrameSoftLimitsOutsideTheCANcoderWindow) {
+  const auto config = [](double ratio, double reverse, double forward) {
+    std::ostringstream body;
+    body << "[subsystems.test.sensors.encoder]\ncan_id = 2\n"
+            "[subsystems.test.motors.winch]\ncan_id = 3\n"
+            "feedback = \"RemoteCANcoder\"\nfeedback_sensor = \"encoder\"\n"
+            "position_frame = \"absolute\"\nsoft_limits = true\n"
+         << "sensor_to_mechanism_ratio = " << ratio << "\n"
+         << "reverse_limit_rot = " << reverse << "\n"
+         << "forward_limit_rot = " << forward << "\n";
+    return body.str();
+  };
+  // Inside the window, at both edges: the reverse edge is in it, the
+  // forward edge is not.
+  EXPECT_NO_THROW(Parse(config(1, -0.5, 0.4999)));
+  EXPECT_NO_THROW(Parse(config(2, -0.25, 0.2499)));
+  EXPECT_NO_THROW(Parse(config(0.5, -1, 0.999)));
+  for (const auto& [ratio, reverse, forward, key] : {
+           std::tuple{1.0, 0.0, 3.0, "forward_limit_rot"},
+           std::tuple{1.0, -1.0, 1.0, "reverse_limit_rot"},
+           std::tuple{1.0, -0.5, 0.5, "forward_limit_rot"},
+           std::tuple{1.0, -0.5001, 0.0, "reverse_limit_rot"},
+           std::tuple{2.0, -0.25, 0.25, "forward_limit_rot"},
+           std::tuple{2.0, -0.2501, 0.0, "reverse_limit_rot"},
+       }) {
+    const std::string body = config(ratio, reverse, forward);
+    SCOPED_TRACE(body);
+    try {
+      static_cast<void>(Parse(body));
+      ADD_FAILURE() << "absolute-frame soft limits outside the window were "
+                       "accepted";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      EXPECT_NE(what.find("winch"), std::string::npos) << what;
+      EXPECT_NE(what.find(key), std::string::npos) << what;
+      EXPECT_NE(what.find("sensor_to_mechanism_ratio"), std::string::npos)
+          << what;
+    }
+  }
 }
 
 // The physics simulator models each motor's windings by its type, so a bench
@@ -2602,14 +2653,14 @@ feedback_sensor = "enc"
                            "position_frame = \"absolute\"\n"
                            "soft_limits = true\n"
                            "reverse_limit_rot = -0.25\n"
-                           "forward_limit_rot = 0.5\n");
+                           "forward_limit_rot = 0.25\n");
   const auto arm =
       std::find_if(valid.hardware.motors.begin(), valid.hardware.motors.end(),
                    [](const auto& motor) { return motor.name == "arm"; });
   ASSERT_NE(arm, valid.hardware.motors.end());
   EXPECT_TRUE(arm->soft_limits);
   EXPECT_DOUBLE_EQ(arm->reverse_limit_rot, -0.25);
-  EXPECT_DOUBLE_EQ(arm->forward_limit_rot, 0.5);
+  EXPECT_DOUBLE_EQ(arm->forward_limit_rot, 0.25);
 }
 
 // REQ-DEV-37, REQ-CONTRACT-17: [simulation.mujoco] robot_model and

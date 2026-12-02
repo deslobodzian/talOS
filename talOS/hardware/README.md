@@ -186,7 +186,13 @@ including when that frame survives a CANcoder reset). Config load refuses
 `soft_limits = true` on a `"rezero"` motor: the TalonFX enforces soft limits
 on its own position in every control mode, from thresholds applied once at
 configuration, so after a reset at 30 rotations limits of [0, 50] would allow
-30 rotations past the top, and no rezero moves them.
+30 rotations past the top, and no rezero moves them. On an `"absolute"` motor
+it accepts them only inside the CANcoder's absolute window: `reverse_limit_rot`
+and `forward_limit_rot` times `sensor_to_mechanism_ratio` within [-0.5, 0.5)
+CANcoder rotations, the angle a reset or booted CANcoder rereads (the RoboRIO
+program puts its discontinuity at 0.5). Limits of [0, 3] at a ratio of 1
+would, after a reset at 2.2 (reread as 0.2), allow 2.8 rotations more; the
+refusal names the motor, both limits, the ratio and the bound.
 
 `motor_type` names the motor the TalonFX drives: `"kraken_x60"` (the
 default), `"kraken_x44"` or `"falcon_500"`; config load refuses any other
