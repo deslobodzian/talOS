@@ -93,10 +93,15 @@ static_assert(
                      std::chrono::milliseconds{5}) ==
     talos::event::MonotonicTime::from_nanos(205'000'000));
 
-double FiniteNumber(const std::string& text) {
+// Each value parser takes the flag it parses for, so a refusal names it.
+double FiniteNumber(std::string_view flag, const std::string& text) {
+  const auto refuse = [&] {
+    return std::invalid_argument(std::string{flag} +
+                                 " must be a finite decimal number: " + text);
+  };
   if (text.empty() ||
       std::isspace(static_cast<unsigned char>(text.front())) != 0) {
-    throw std::invalid_argument("number must be finite: " + text);
+    throw refuse();
   }
   std::string_view digits{text};
   if (digits.front() == '+' || digits.front() == '-') {
@@ -104,22 +109,23 @@ double FiniteNumber(const std::string& text) {
   }
   if (digits.size() >= 2 && digits[0] == '0' &&
       (digits[1] == 'x' || digits[1] == 'X')) {
-    throw std::invalid_argument("number must be finite: " + text);
+    throw refuse();
   }
   std::size_t used = 0;
   double value = 0.0;
   try {
     value = std::stod(text, &used);
   } catch (const std::exception&) {
-    throw std::invalid_argument("number must be finite: " + text);
+    throw refuse();
   }
   if (used != text.size() || !std::isfinite(value)) {
-    throw std::invalid_argument("number must be finite: " + text);
+    throw refuse();
   }
   return value;
 }
 
 talos::config::SimulationStartPose StartPose(const std::string& text) {
+  constexpr std::string_view kFlag = "--start-pose";
   const auto first = text.find(',');
   const auto second =
       first == std::string::npos ? first : text.find(',', first + 1);
@@ -127,9 +133,10 @@ talos::config::SimulationStartPose StartPose(const std::string& text) {
       text.find(',', second + 1) != std::string::npos) {
     throw std::invalid_argument("--start-pose needs X_M,Y_M,YAW_RAD");
   }
-  return {.x_m = FiniteNumber(text.substr(0, first)),
-          .y_m = FiniteNumber(text.substr(first + 1, second - first - 1)),
-          .yaw_rad = FiniteNumber(text.substr(second + 1))};
+  return {
+      .x_m = FiniteNumber(kFlag, text.substr(0, first)),
+      .y_m = FiniteNumber(kFlag, text.substr(first + 1, second - first - 1)),
+      .yaw_rad = FiniteNumber(kFlag, text.substr(second + 1))};
 }
 
 std::string Shortest(double value) {
@@ -140,7 +147,7 @@ std::string Shortest(double value) {
 }
 
 double DurationSeconds(const std::string& text) {
-  const double value = FiniteNumber(text);
+  const double value = FiniteNumber("--duration-s", text);
   if (value < 0.0 || std::signbit(value)) {
     throw std::invalid_argument("--duration-s must be finite and nonnegative");
   }
@@ -196,19 +203,23 @@ bool AllAsciiDigits(const std::string& text) {
   });
 }
 
-uint16_t Port(const std::string& text) {
+uint16_t Port(std::string_view flag, const std::string& text) {
+  const auto refuse = [&] {
+    return std::invalid_argument(std::string{flag} +
+                                 " must be between 1 and 65535: " + text);
+  };
   if (!AllAsciiDigits(text)) {
-    throw std::invalid_argument("port must be between 1 and 65535");
+    throw refuse();
   }
   std::size_t used = 0;
   int value = 0;
   try {
     value = std::stoi(text, &used);
   } catch (const std::out_of_range&) {
-    throw std::invalid_argument("port must be between 1 and 65535");
+    throw refuse();
   }
   if (used != text.size() || value <= 0 || value > 65535) {
-    throw std::invalid_argument("port must be between 1 and 65535");
+    throw refuse();
   }
   return static_cast<uint16_t>(value);
 }
@@ -400,13 +411,25 @@ int Run(int argc, char** argv,
     }
     const auto require_value = [&](int& index, const char* flag) {
       if (index + 1 >= argc || argv[index + 1] == nullptr) {
-        throw std::invalid_argument(kUsage);
+        throw std::invalid_argument(std::string{flag} + " needs a value\n" +
+                                    kUsage);
       }
       const std::string value{argv[++index]};
       if (value.empty()) {
         throw std::invalid_argument(std::string{flag} + " must not be empty");
       }
       return value;
+    };
+    // The schedule parsers are shared with tests and harnesses and do not know
+    // the flag; a refusal names it here.
+    const auto parse_schedule = [&](int& index, const char* flag,
+                                    const auto& parse) {
+      const std::string value = require_value(index, flag);
+      try {
+        return parse(value);
+      } catch (const std::invalid_argument& e) {
+        throw std::invalid_argument(std::string{flag} + ": " + e.what());
+      }
     };
     for (int i = 1; i < argc; ++i) {
       if (argv[i] == nullptr) {
@@ -423,64 +446,64 @@ int Run(int argc, char** argv,
       }
       if (arg == "--physics") {
         physics = true;
-      } else if (arg == "--start-pose" && i + 1 < argc) {
+      } else if (arg == "--start-pose") {
         physics_options = true;
         start_pose_flag = StartPose(require_value(i, "--start-pose"));
-      } else if (arg == "--wheel-radius-error" && i + 1 < argc) {
+      } else if (arg == "--wheel-radius-error") {
         physics_options = true;
-        options.wheel_radius_error_frac =
-            FiniteNumber(require_value(i, "--wheel-radius-error"));
+        options.wheel_radius_error_frac = FiniteNumber(
+            "--wheel-radius-error", require_value(i, "--wheel-radius-error"));
         if (options.wheel_radius_error_frac <= -0.5 ||
             options.wheel_radius_error_frac >= 0.5) {
           throw std::invalid_argument(
               "--wheel-radius-error must be > -0.5 and < 0.5");
         }
-      } else if (arg == "--wheel-slip-gain" && i + 1 < argc) {
+      } else if (arg == "--wheel-slip-gain") {
         physics_options = true;
-        options.wheel_slip_gain =
-            FiniteNumber(require_value(i, "--wheel-slip-gain"));
+        options.wheel_slip_gain = FiniteNumber(
+            "--wheel-slip-gain", require_value(i, "--wheel-slip-gain"));
         if (options.wheel_slip_gain < 0.0) {
           throw std::invalid_argument("--wheel-slip-gain must be nonnegative");
         }
-      } else if (arg == "--gyro-drift-radps" && i + 1 < argc) {
+      } else if (arg == "--gyro-drift-radps") {
         physics_options = true;
-        options.gyro_drift_radps =
-            FiniteNumber(require_value(i, "--gyro-drift-radps"));
-      } else if (arg == "--session-id" && i + 1 < argc) {
+        options.gyro_drift_radps = FiniteNumber(
+            "--gyro-drift-radps", require_value(i, "--gyro-drift-radps"));
+      } else if (arg == "--session-id") {
         session_id = SessionId(require_value(i, "--session-id"));
-      } else if (arg == "--schedule-start-file" && i + 1 < argc) {
+      } else if (arg == "--schedule-start-file") {
         schedule_start_file = require_value(i, "--schedule-start-file");
-      } else if (arg == "--port" && i + 1 < argc) {
-        port_flag = Port(require_value(i, "--port"));
-      } else if (arg == "--remote-port" && i + 1 < argc) {
-        remote_port_flag = Port(require_value(i, "--remote-port"));
-      } else if (arg == "--duration-s" && i + 1 < argc) {
+      } else if (arg == "--port") {
+        port_flag = Port("--port", require_value(i, "--port"));
+      } else if (arg == "--remote-port") {
+        remote_port_flag =
+            Port("--remote-port", require_value(i, "--remote-port"));
+      } else if (arg == "--duration-s") {
         duration_s = DurationSeconds(require_value(i, "--duration-s"));
-      } else if (arg == "--mode-schedule" && i + 1 < argc) {
-        phases = ds::ParseModeSchedule(require_value(i, "--mode-schedule"));
-      } else if (arg == "--joystick-schedule" && i + 1 < argc) {
+      } else if (arg == "--mode-schedule") {
+        phases = parse_schedule(i, "--mode-schedule", ds::ParseModeSchedule);
+      } else if (arg == "--joystick-schedule") {
         joysticks =
-            ds::ParseJoystickSchedule(require_value(i, "--joystick-schedule"));
-      } else if (arg == "--fault-schedule" && i + 1 < argc) {
+            parse_schedule(i, "--joystick-schedule", ds::ParseJoystickSchedule);
+      } else if (arg == "--fault-schedule") {
         physics_options = true;
-        faults = talos::simulation::ParseFaults(
-            require_value(i, "--fault-schedule"));
-      } else if (arg == "--alliance" && i + 1 < argc) {
+        faults = parse_schedule(i, "--fault-schedule",
+                                talos::simulation::ParseFaults);
+      } else if (arg == "--alliance") {
         const std::string value = require_value(i, "--alliance");
         if (value == "blue") {
           alliance = ds::Alliance::kBlue;
         } else if (value == "red") {
           alliance = ds::Alliance::kRed;
         } else {
-          throw std::invalid_argument("alliance must be blue or red");
+          throw std::invalid_argument("--alliance must be blue or red: " +
+                                      value);
         }
-      } else if (arg == "--config" && i + 1 < argc) {
-        if (argv[i + 1] == nullptr || argv[i + 1][0] == '\0') {
-          throw std::invalid_argument("--config path must not be empty");
-        }
-        config_path = argv[++i];
+      } else if (arg == "--config") {
+        require_value(i, "--config");
+        config_path = argv[i];
       } else {
-        throw std::invalid_argument(kUsage);
+        throw std::invalid_argument("unknown argument " + arg + "\n" + kUsage);
       }
     }
     if (saw_sim && !describe) {
