@@ -251,7 +251,8 @@ struct V4L2ResolvedTimestamp {
 
 // Maps a V4L2 buffer timestamp into the node clock domain. A monotonic driver
 // timestamp is trusted only when it is nonzero and lies in
-// [delivery - 5 s, delivery] (matching AVFoundation's sanity window); zero,
+// (delivery - 5 s, delivery]: younger than 5 s and not after delivery
+// (matching AVFoundation's sanity window); zero,
 // future, stale, or malformed timestamps fall back to `node_delivery_ns` with
 // TimestampKind::kDelivery.
 inline V4L2ResolvedTimestamp ResolveV4L2Timestamp(

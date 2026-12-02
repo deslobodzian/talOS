@@ -77,13 +77,24 @@ TEST(Capture, LinuxDriverTimestampSanityChecksZeroFutureAndStale) {
     EXPECT_EQ(r.raw_timestamp_ns, 99'988'000'000LL);
     EXPECT_EQ(r.kind, TimestampKind::kStartOfExposure);
   }
-  // Exact boundary age == 0: accepted.
+  // The window is (delivery - 5 s, delivery]. Its closed end, age == 0:
+  // accepted.
   {
     const timeval tv{100, 0};
     const auto r = ResolveV4L2Timestamp(kMonoSoe, tv, kDeliveryNs,
                                         kNodeDeliveryNs, "rkisp1");
     EXPECT_EQ(r.capture_time_ns, kNodeDeliveryNs);
     EXPECT_EQ(r.raw_timestamp_ns, kDeliveryNs);
+    EXPECT_EQ(r.kind, TimestampKind::kStartOfExposure);
+  }
+  // Inside its open end, 1 us (the timestamp's resolution) short of 5 s:
+  // accepted.
+  {
+    const timeval tv{95, 1};
+    const auto r = ResolveV4L2Timestamp(kMonoSoe, tv, kDeliveryNs,
+                                        kNodeDeliveryNs, "rkisp1");
+    EXPECT_EQ(r.capture_time_ns, kNodeDeliveryNs - 4'999'999'000LL);
+    EXPECT_EQ(r.raw_timestamp_ns, 95'000'001'000LL);
     EXPECT_EQ(r.kind, TimestampKind::kStartOfExposure);
   }
   // Zero driver timestamp (even when delivery_ns < 5 s): falls back.
@@ -95,9 +106,9 @@ TEST(Capture, LinuxDriverTimestampSanityChecksZeroFutureAndStale) {
     EXPECT_EQ(r.raw_timestamp_ns, 2'000'000'000LL);
     EXPECT_EQ(r.kind, TimestampKind::kDelivery);
   }
-  // Future driver timestamp (1 ms ahead of delivery): falls back.
+  // Future driver timestamp (1 us ahead of delivery): falls back.
   {
-    const timeval future{100, 1'000};
+    const timeval future{100, 1};
     const auto r = ResolveV4L2Timestamp(kMonoSoe, future, kDeliveryNs,
                                         kNodeDeliveryNs, "rkisp1");
     EXPECT_EQ(r.capture_time_ns, kNodeDeliveryNs);
