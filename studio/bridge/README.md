@@ -89,7 +89,7 @@ Every 200 carries `Cache-Control` (REQ-OPS-34):
 |---|---|---|
 | A content-hashed asset: a file directly under `assets/` named `<name>-<hash>.<ext>`, the hash 8 characters of `A-Za-z0-9_-` (what Studio's Vite build emits; the form is all the bridge checks, so a hand-placed `assets/icon-settings.svg` is cached as one) | `public, max-age=31536000, immutable` | its bytes never change under that name |
 | Every other static file: `index.html` and `drive.html` however reached (`/`, `/index.html`, `/drive`, `/drive.html`), a favicon, a file under `assets/` whose name does not have that form | `no-cache` | revalidated on every load, so a deploy's new page, and the asset names it carries, is seen at once |
-| The JSON endpoints (`/channels.json`, `/telemetry.json`, `/system.json`, `/declared.json`, `/manifest.json`, `/drive/layout.json`) | `no-store` | live snapshots with no validator to revalidate against, so never stored |
+| The JSON endpoints (`/channels.json`, `/telemetry.json`, `/system.json`, `/declared.json`, `/manifest.json`, `/drive/layout.json`, `/drive/summary.json`) | `no-store` | live snapshots with no validator to revalidate against, so never stored |
 
 For example:
 
@@ -264,7 +264,8 @@ message, a dictionary page and a telemetry keyframe go first: no pieces
 message goes while one is pending (`ClientFeeds::PiecesMayGo` in
 [`telemetry.h`](telemetry.h)). While a pieces message is owed, the client's
 telemetry updates leave room for it in the client's own bucket
-(`PiecesRoom`, `AffordProgrammerSend` in [`drive.h`](drive.h); the shared
+(`PiecesRoom` in [`pieces.h`](pieces.h), `AffordProgrammerSend` in
+[`drive.h`](drive.h); the shared
 bucket and the shared reservation see only an update's own bytes), so
 telemetry that would fill the share cannot starve the pieces; telemetry
 keeps at least 3/4 of the share, and an update waits at most one pieces
