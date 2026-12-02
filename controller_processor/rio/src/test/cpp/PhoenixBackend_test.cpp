@@ -36,6 +36,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -1971,7 +1972,126 @@ class PhoenixBackendWatchdog : public ::testing::Test {
                                          std::size_t i) {
     return backend.motors_[i]->GetAppliedControl()->GetName();
   }
+  // Puts `device` in motor slot `i`'s place and returns the one it held,
+  // which still owns the signals Read refreshes for that slot.
+  static std::unique_ptr<ctre::phoenix6::hardware::TalonFX> SwapMotor(
+      PhoenixBackend& backend, std::size_t i,
+      std::unique_ptr<ctre::phoenix6::hardware::TalonFX> device) {
+    return std::exchange(backend.motors_[i], std::move(device));
+  }
 };
+
+class PhoenixBackendWatchdogSendFailure
+    : public PhoenixBackendWatchdog,
+      public ::testing::WithParamInterface<std::size_t> {
+ protected:
+  // Test-only fault injection: a TalonFX handle every control request of
+  // which fails as Phoenix fails one to a device that has left the bus
+  // (Phoenix desktop simulation answers every send to a constructed device).
+  class UnpluggedTalonFX final : public ctre::phoenix6::hardware::TalonFX {
+   public:
+    using TalonFX::TalonFX;
+
+   protected:
+    ctre::phoenix::StatusCode SetControlPrivate(
+        const ctre::phoenix6::controls::ControlRequest& /*request*/) override {
+      return ctre::phoenix::StatusCode::EcuIsNotPresent;
+    }
+  };
+  // A CAN id no motor of the test's configuration has.
+  static constexpr int kUnpluggedCanId = 62;
+};
+
+// A motor whose NeutralOut send fails (its CAN device gone) holds back no
+// other output, in any slot: Neutral() still sends every other motor
+// NeutralOut, sets DIO false and PWM off, and counts the one failure; the
+// watchdog's neutral does the same and reports the failed send.
+// REQ-SAFE-03, REQ-SAFE-25
+TEST_P(PhoenixBackendWatchdogSendFailure,
+       AFailedNeutralSendHoldsBackNoOtherOutput) {
+  EnsureHal();
+  EnabledDs ds;
+  hw::Config c;
+  c.motors = {TestMotor(10, "left", 1), TestMotor(20, "middle", 2),
+              TestMotor(30, "right", 3)};
+  hw::DigitalOutputConfig d;
+  d.id = 40;
+  d.name = "solenoid";
+  d.dio = 5;
+  c.digital_outputs.push_back(d);
+  hw::PwmConfig p;
+  p.id = 50;
+  p.name = "servo";
+  p.channel = 0;
+  c.pwm_outputs.push_back(p);
+  PhoenixBackend backend(true);
+  ASSERT_TRUE(backend.Configure(c));
+  ASSERT_TRUE(AwaitReady(backend, c));
+  const std::array<hw::MotorRequest, 3> commands{
+      Request(10, hw::Mode::kVoltage, 6.0),
+      Request(20, hw::Mode::kVoltage, 6.0),
+      Request(30, hw::Mode::kVoltage, 6.0)};
+  hw::State state;
+  PumpReads(backend, state, commands, 5);
+
+  const std::size_t dead = GetParam();
+  auto unplugged = std::make_unique<UnpluggedTalonFX>(
+      kUnpluggedCanId, ctre::phoenix6::CANBus{"rio"});
+  ASSERT_FALSE(
+      unplugged->SetControl(ctre::phoenix6::controls::NeutralOut{}).IsOK());
+  auto device = SwapMotor(backend, dead, std::move(unplugged));
+
+  frc::sim::PWMSim pwm_sim{0};
+  const auto drive = [&] {
+    ASSERT_TRUE(backend.ApplyOutputs(
+        std::array<hw::DigitalOutputRequest, 1>{{{40, true}}},
+        std::array<hw::PwmRequest, 1>{{{50, hw::PwmMode::kPulse, 0.75}}}));
+    ASSERT_TRUE(backend.Apply(commands));
+    for (std::size_t i = 0; i < c.motors.size(); ++i) {
+      if (i != dead) {
+        ASSERT_EQ(AppliedControl(backend, i), "VoltageOut") << i;
+      }
+    }
+    ASSERT_TRUE(backend.Read(state));
+    ASSERT_TRUE(state.digital_outputs[0].value);
+    ASSERT_GT(pwm_sim.GetPulseMicrosecond(), 0);
+  };
+  const auto expect_neutral = [&] {
+    for (std::size_t i = 0; i < c.motors.size(); ++i) {
+      if (i != dead) {
+        EXPECT_EQ(AppliedControl(backend, i), "NeutralOut") << i;
+      }
+    }
+    ASSERT_TRUE(backend.Read(state));
+    EXPECT_FALSE(state.digital_outputs[0].value);
+    EXPECT_EQ(pwm_sim.GetPulseMicrosecond(), 0);
+  };
+  {
+    SCOPED_TRACE("Neutral");
+    ASSERT_NO_FATAL_FAILURE(drive());
+    const uint64_t failures = backend.neutral_send_failure_count();
+    backend.Neutral();
+    EXPECT_EQ(backend.neutral_send_failure_count(), failures + 1);
+    expect_neutral();
+  }
+  {
+    SCOPED_TRACE("WatchdogNeutral");
+    ASSERT_NO_FATAL_FAILURE(drive());
+    const uint64_t failures = backend.neutral_send_failure_count();
+    bool sent = true;
+    std::thread watchdog{[&] { sent = backend.WatchdogNeutral(); }};
+    watchdog.join();
+    EXPECT_FALSE(sent);
+    EXPECT_EQ(backend.neutral_send_failure_count(), failures)
+        << "the watchdog wrote the loop thread's count";
+    expect_neutral();
+  }
+  SwapMotor(backend, dead, std::move(device));
+  backend.Neutral();
+}
+
+INSTANTIATE_TEST_SUITE_P(DeadSlot, PhoenixBackendWatchdogSendFailure,
+                         ::testing::Range<std::size_t>(0, 3));
 
 // The loop watchdog's neutral, from its own thread: while a configure holds
 // the device lists it touches nothing and says so; otherwise every TalonFX
