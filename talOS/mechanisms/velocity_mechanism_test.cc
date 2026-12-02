@@ -191,6 +191,25 @@ TEST_F(VelocityMechanismTest, ExitBandHysteresis) {
   EXPECT_TRUE(flywheel().at_speed());
 }
 
+// At a low goal the exit band is the entry band, never narrower: at 10 rps,
+// 0.1 * |goal| is 1 rps, below the 2 rps entry band, so the exit band is
+// 2 rps. Entered 1.5 rps off, at speed holds there and at exactly 2 rps off,
+// and is lost 2.1 rps off.
+// REQ-SAFE-37
+TEST_F(VelocityMechanismTest, ExitBandIsNeverNarrowerThanTheEntryBand) {
+  SetVelocity(8.5);
+  Drive(10.0, 15ms);  // three entry ticks
+  ASSERT_TRUE(flywheel().at_speed());
+  Drive(10.0, 20ms);
+  EXPECT_TRUE(flywheel().at_speed()) << "1.5 rps off, inside max(2, 1)";
+  SetVelocity(8.0);
+  Drive(10.0, 20ms);
+  EXPECT_TRUE(flywheel().at_speed()) << "2 rps off, on the exit band";
+  SetVelocity(7.9);
+  Drive(10.0, 5ms);
+  EXPECT_FALSE(flywheel().at_speed()) << "2.1 rps off, past the exit band";
+}
+
 // A changed goal restarts readiness, even inside the entry band.
 // REQ-SAFE-37
 TEST_F(VelocityMechanismTest, ChangedGoalRestartsReadiness) {
