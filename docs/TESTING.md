@@ -199,8 +199,11 @@ Where RULES.md 12 is read too broadly or too narrowly:
    `sleep(100ms); EXPECT(...)` is banned.
 4. **Ports are bound at 0** and read back. `exclusive` is for tests that own
    a host-wide resource (the whole-graph e2e tests), not for fixed ports.
-   Studio's bridge accepts `--studio-http-port 0` and the launcher records
-   its bound port as `http_port` in `manifest.json`. The accepted exception
+   `studio_bridge` takes its HTTP port as its second positional argument
+   (0 included) and prints the port it bound (`listening <port>`); the
+   launcher's `--studio-http-port 0` passes 0 to the bridge it starts and
+   records the bound port as `http_port` in `manifest.json`. The accepted
+   exception
    is the gateway UDP link (`--remote-port`, `--local-port`,
    `sim_gateway --port`), where both ends open mutually `connect()`ed UDP
    sockets and refuse port 0: tests reserve and release UDP ports below the
