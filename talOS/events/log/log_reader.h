@@ -211,8 +211,12 @@ class LogReader {
 // whole file: it holds the header, manifest and schema block, a 64 KiB
 // window and the current record's payload, however long the log. It
 // validates exactly what LogReader does, throws the same errors, and skips
-// damage exactly as LogReader::next does. Each reader keeps its file open.
-// A reader of many logs at once (a session's merge) uses one per log.
+// damage exactly as LogReader::next does. The process's windowed readers
+// share at most 64 open descriptors (an open that finds the process out of
+// descriptors closes one sooner), least recently read closed first; a reader
+// whose descriptor was closed opens its path again at its next window, and
+// throws if that path now names another file. A reader of many logs at once
+// (a session's merge) uses one per log.
 class WindowedLogReader {
  public:
   explicit WindowedLogReader(std::string_view path);
