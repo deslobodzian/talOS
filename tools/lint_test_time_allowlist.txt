@@ -48,6 +48,7 @@ talOS/events/log/log_kill_test.cc clock 2 integration: kills a writer process mi
 talOS/events/log/log_kill_test.cc sleep 2 integration: child paces 200 Hz records and parent polls with a 10 s hang bound before SIGKILL
 talOS/events/log/log_real_clock_test.cc clock 2 integration: the log writer on its default steady clock; Eventually's 10 s deadline only bounds a hang (TESTING.md §6.3)
 talOS/events/log/log_real_clock_test.cc sleep 2 integration: the log writer on its default steady clock; Eventually polls 1 ms apart, and IdleWriterDoesNotPoll counts an idle writer's context switches over a real 500 ms window
+talOS/events/os/poller_test.cc clock 30 integration: the Poller is the OS wait primitive under test and Poller::now its clock: reads bracket a wait_until to show a deadline ends it neither early nor grossly late, or that a wake or a readable fd ended it well before a deadline that only bounds a hang; others set the absolute deadlines it waits for
 talOS/events/os/poller_test.cc sleep 2 integration: real kqueue/epoll timer delivery across threads
 talOS/events/realtime_event_loop_test.cc clock 2 integration: the realtime loop on the real clock; await()'s kHangBound (10 s) deadline only bounds a hang
 talOS/events/realtime_event_loop_test.cc sleep 4 integration: the sleeps are the subject: a handler that takes 10 ms or overruns 22 ms, setup before run(), and a publisher's seeded jitter
@@ -102,7 +103,6 @@ tools/test_rio_in_the_loop.py sleep 2 fast: //tools:test_rio_in_the_loop_test im
 # tools/lint_test_time_frozen.txt with it. The section is closed: that file
 # holds every (path, kind) it may name and its exact count, so a new hit
 # cannot be added here.
-talOS/events/os/poller_test.cc clock 30 baseline: Poller::now, recorded unreviewed when the lint learned it
 talOS/events/realtime_event_loop_test.cc clock 33 baseline: Poller::now, recorded unreviewed when the lint learned it
 talOS/events/realtime_event_loop_test.cc sleep 44 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it
 talOS/events/replay_test.cc sleep 1 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it
