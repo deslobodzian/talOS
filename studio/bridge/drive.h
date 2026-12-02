@@ -776,4 +776,8 @@ class DriveFeed {
   std::int64_t sent_ns_{0};
 };
 
+// The heartbeat's cost against a drive budget, as README.md states it: 32 B
+// of text and a 2-byte WebSocket header.
+static_assert(EgressBudget::framed(DriveFeed::kHeartbeat.size()) == 34);
+
 }  // namespace studio
