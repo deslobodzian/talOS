@@ -2800,7 +2800,7 @@ TEST(Devices, DefaultConstructedHandlesThrowInsteadOfDereferencingNull) {
   EXPECT_THROW((void)ds.data(), std::logic_error);
 }
 
-// REQ-CONTRACT-23, REQ-SAFE-05: HardwareLink::sample_time returns nullopt on
+// REQ-CONTRACT-23: HardwareLink::sample_time returns nullopt on
 // clock-mapping overflow rather than signed int64 overflow UB, and
 // RezeroAgeBound / ReadinessAgeBound reject invalid or overflowing status_hz.
 TEST(Devices, SampleTimeAndAgeBoundsGuardAgainstOverflow) {
