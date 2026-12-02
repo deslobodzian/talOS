@@ -114,6 +114,67 @@ TEST(TopicName, AcceptsAndRejectsPerTheNamingRules) {
   }
 }
 
+// Every abbreviation names.h lists is refused as a whole segment in each
+// position of a topic (owner, role, either qualifier), with the reason and
+// the full word; it is not a word filter: the same letters as one
+// `_`-separated word of a longer segment, or as a prefix of one, are
+// accepted, as is the full word. Iterates names.h's own table, so an entry
+// added there is covered here.
+// REQ-CONTRACT-08
+TEST(TopicName, EveryAbbreviationIsRefusedAsASegmentInEveryPosition) {
+  for (const auto& [wrong_view, right_view] : kAbbreviations) {
+    const std::string wrong{wrong_view};
+    const std::string right{right_view};
+    SCOPED_TRACE(wrong);
+    for (const std::string& topic :
+         {"/" + wrong + "/state", "/hw/" + wrong, "/hw/state/" + wrong,
+          "/hw/state/x/" + wrong}) {
+      const auto problem = CheckTopicName(topic);
+      ASSERT_TRUE(problem.has_value()) << topic;
+      EXPECT_NE(problem->find("'" + wrong + "' is an abbreviation; use '" +
+                              right + "'"),
+                std::string::npos)
+          << *problem;
+    }
+    for (const std::string& topic :
+         {"/x_" + wrong + "/state", "/" + wrong + "_x/state",
+          "/hw/state/x_" + wrong, "/hw/state/" + wrong + "_x",
+          "/hw/state/x/" + wrong + "x", "/hw/state/" + right}) {
+      const auto problem = CheckTopicName(topic);
+      EXPECT_FALSE(problem.has_value())
+          << topic << ": " << problem.value_or("");
+    }
+  }
+}
+
+// Every direction suffix names.h lists is refused at the end of a segment in
+// each position (owner, role, either qualifier), with the reason; the same
+// letters inside a segment, or without their underscore, are accepted.
+// REQ-CONTRACT-08
+TEST(TopicName, EveryDirectionSuffixIsRefusedAtTheEndOfAnySegment) {
+  for (const auto suffix_view : kDirectionSuffixes) {
+    const std::string suffix{suffix_view};
+    SCOPED_TRACE(suffix);
+    for (const std::string& topic :
+         {"/x" + suffix + "/state", "/hw/state" + suffix,
+          "/hw/state/x" + suffix, "/hw/state/x/y" + suffix}) {
+      const auto problem = CheckTopicName(topic);
+      ASSERT_TRUE(problem.has_value()) << topic;
+      EXPECT_NE(problem->find("encodes direction in '" + suffix + "'"),
+                std::string::npos)
+          << *problem;
+    }
+    const std::string bare = suffix.substr(1);
+    for (const std::string& topic :
+         {"/x" + suffix + "_y/state", "/hw/state/x" + suffix + "_y",
+          "/hw/state/x/" + bare, "/hw/state/x" + bare}) {
+      const auto problem = CheckTopicName(topic);
+      EXPECT_FALSE(problem.has_value())
+          << topic << ": " << problem.value_or("");
+    }
+  }
+}
+
 TEST(TargetLane, OneGrammarRecognisesAndBuildsLanes) {
   EXPECT_EQ(TargetLaneTopic("drivetrain", "teleop"),
             "/drivetrain/target/teleop");

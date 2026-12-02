@@ -280,9 +280,11 @@ py_test(
 # talos_messages checks topic names in Starlark at load time; the grammar's
 # authority is naming::CheckTopicName. Each line of the verdicts file is
 # `<kind> <entry> <ok|bad> <topic>`: a `name` probe for each name below, and
-# one probe per role, abbreviation (`<wrong>><right>`) and direction suffix
-# in contract.bzl's tables (in both qualifier and owner positions), so the
-# test also sees an entry either side adds or drops.
+# probes per role, abbreviation (`<wrong>><right>`) and direction suffix in
+# contract.bzl's tables: refused in the owner, first and last qualifier
+# positions, and accepted as one `_`-separated word of a longer segment
+# (abbreviations) or before another word (suffixes), so the test also sees
+# an entry either side adds or drops and a position either side skips.
 _GRAMMAR_NAMES = [
     "/hw/state",
     "/hw/state/driver_station",
@@ -331,6 +333,25 @@ _GRAMMAR_PROBES = [("name", "-", topic) for topic in _GRAMMAR_NAMES] + [
     for wrong, right in TALOS_TOPIC_ABBREVIATIONS.items()
 ] + [
     (
+        "last_abbreviation",
+        wrong + ">" + right,
+        "/hw/state/x/" + wrong,
+    )
+    for wrong, right in TALOS_TOPIC_ABBREVIATIONS.items()
+] + [
+    (
+        "word_abbreviation",
+        wrong + ">" + right,
+        topic,
+    )
+    for wrong, right in TALOS_TOPIC_ABBREVIATIONS.items()
+    for topic in [
+        "/hw/state/x_" + wrong,
+        "/hw/state/" + wrong + "_x",
+        "/x_" + wrong + "/state",
+    ]
+] + [
+    (
         "suffix",
         suffix,
         "/hw/state/x" + suffix,
@@ -341,6 +362,20 @@ _GRAMMAR_PROBES = [("name", "-", topic) for topic in _GRAMMAR_NAMES] + [
         "owner_suffix",
         suffix,
         "/x" + suffix + "/state",
+    )
+    for suffix in TALOS_TOPIC_DIRECTION_SUFFIXES
+] + [
+    (
+        "last_suffix",
+        suffix,
+        "/hw/state/x/y" + suffix,
+    )
+    for suffix in TALOS_TOPIC_DIRECTION_SUFFIXES
+] + [
+    (
+        "inner_suffix",
+        suffix,
+        "/hw/state/x" + suffix + "_y",
     )
     for suffix in TALOS_TOPIC_DIRECTION_SUFFIXES
 ]
