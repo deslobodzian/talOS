@@ -258,9 +258,16 @@ Where RULES.md 12 is read too broadly or too narrowly:
    concurrent runs see the same small pid, while the network namespace (and
    `/dev/shm`) is the host's. A name in `/dev/shm` goes through
    `ShmObjectName`, which `TEST_TMPDIR` makes per run.
-   **[enforced: `tools/check_testing_rules.py` refuses a test source whose
-   arithmetic on `getpid()` (`$$` in shell) sits beside a port-named
-   identifier; a pid reaching a port through another variable is review]**
+   The parent's pid and a thread id repeat the same way, so a test computes
+   no number (a port, a seed, an offset) from any of them: it uses one as
+   text, in a signal or in a comparison. **[enforced:
+   `tools/check_testing_rules.py` refuses arithmetic on a pid (`getpid()`,
+   `getppid()`, a thread id, shell `$$`, `$BASHPID`, `$PPID`, under any
+   alias or through a variable), a pid handed to a byte-order, seeding or
+   division call or used as an address's port, and a pid function passed
+   as a value; a line computing with a pid for another reason is listed
+   with that reason in the lint's `PID_ARITHMETIC_EXEMPTIONS`; a pid that
+   reaches a number through another call is review]**
 5. **Randomness is seeded and printed**, settable from the environment
    (`TALOS_SOAK_SEED`).
 6. **A wall-clock bound comes from a requirement.** A perf test or timed e2e

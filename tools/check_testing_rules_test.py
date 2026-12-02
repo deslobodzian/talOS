@@ -39,7 +39,7 @@ def run_check(file_map):
 
 
 def run_pid_ports(file_map):
-    return checker.check_pid_ports(list(file_map), lambda p: file_map[p])
+    return checker.check_pid_ports(list(file_map), lambda p: file_map[p], {})
 
 
 class PerfHostQualificationTest(unittest.TestCase):
@@ -772,7 +772,7 @@ class PidPortTest(unittest.TestCase):
                 ("#include <unistd.h>\n// a comment\nvoid F() {\n"
                  "  const uint16_t port =\n"
                  "      static_cast<uint16_t>(20000 + ::getpid() % 10000);\n"
-                 "}\n", 4),
+                 "}\n", 5),
             "pkg/testdata/ports.h":
                 ("uint16_t TestPort() {\n"
                  "  return 20000 + getpid() % 1000;\n}\n", 2),
@@ -784,8 +784,8 @@ class PidPortTest(unittest.TestCase):
                 problems, _ = run_pid_ports({path: text})
                 self.assertEqual(len(problems), 1, problems)
                 self.assertTrue(
-                    problems[0].startswith(f"{path}:{line}: derives a port "
-                                           "from the process id"),
+                    problems[0].startswith(f"{path}:{line}: computes a "
+                                           "number from the process id"),
                     problems)
 
     # REQ-DEV-25
@@ -800,8 +800,7 @@ class PidPortTest(unittest.TestCase):
             "studio/bridge/stop_test.py":
                 ('import os\nport = 0\n'
                  'args = [f"/test/telemetry/s{os.getpid()}", str(port)]\n'
-                 'os.kill(os.getpid(), 9)\n'
-                 'report = 1 + os.getpid() % 7\n'),
+                 'os.kill(os.getpid(), 9)\n'),
             # Comments and strings are not code.
             "pkg/comment_test.cc":
                 ('// uint16_t port = 20000 + getpid() % 1000;\n'
@@ -817,6 +816,103 @@ class PidPortTest(unittest.TestCase):
         problems, scanned = run_pid_ports(files)
         self.assertEqual(problems, [])
         self.assertEqual(scanned, 5)
+
+    # REQ-DEV-25
+    def test_pid_arithmetic_without_a_port_name_is_refused(self):
+        # Each passed the port-name rule: the pid reaches a socket with no
+        # identifier saying "port", through an alias, a variable, the
+        # parent's or a thread's id, or a shell pid other than `$$`.
+        cases = {
+            "pkg/bind_test.py":
+                ("import os, socket\ns = socket.socket()\n"
+                 "s.bind(('127.0.0.1', 20000 + os.getpid() % 1000))\n", 3),
+            "pkg/htons_test.cc":
+                ("#include <unistd.h>\nvoid Open(sockaddr_in& a) {\n"
+                 "  a.sin_family = AF_INET;\n"
+                 "  uint16_t n = htons(20000 + getpid() % 1000);\n}\n", 4),
+            "pkg/url_test.py":
+                ('import os\n'
+                 'url = f"127.0.0.1:{20000 + os.getpid() % 1000}"\n', 2),
+            "pkg/from_alias_test.py":
+                ("from os import getpid as gp\n"
+                 "n = 20000 + gp() % 1000\n", 2),
+            "pkg/module_alias_test.py":
+                ("import os as o\nn = 20000 + o.getpid() % 1000\n", 2),
+            "pkg/reference_test.py":
+                ("import os\nme = os.getpid\nn = 20000 + me() % 1000\n", 3),
+            "pkg/variable_test.py":
+                ("import os\npid = os.getpid()\n\ndef f():\n"
+                 "    return 20000 + pid % 1000\n", 5),
+            "pkg/parent_test.py":
+                ("import os\nn = 20000 + os.getppid() % 1000\n", 2),
+            "pkg/thread_test.py":
+                ("import threading\n"
+                 "n = 20000 + threading.get_native_id() % 1000\n", 2),
+            "pkg/process_test.py":
+                ("import multiprocessing as mp\n"
+                 "n = 20000 + mp.current_process().pid % 1000\n", 2),
+            "pkg/seed_test.py":
+                ("import os, random\n"
+                 "n = random.Random(os.getpid()).randrange(20000, 30000)\n",
+                 2),
+            "pkg/variable_test.cc":
+                ("const pid_t pid = ::getpid();\n"
+                 "const int n = 20000 + static_cast<int>(pid) % 1000;\n", 2),
+            "pkg/syscall_test.cc":
+                ("long n = 20000 + syscall(SYS_gettid) % 1000;\n", 1),
+            "pkg/shell_test.sh":
+                ("#!/bin/sh\nP=$(( 20000 + $$ % 1000 ))\n", 2),
+            "pkg/bashpid_test.sh":
+                ("#!/bin/bash\nP=$(( 20000 + BASHPID % 1000 ))\n", 2),
+            "pkg/shell_variable_test.sh":
+                ('#!/bin/sh\nme=$$\nlet "n = 20000 + me % 1000"\n', 3),
+        }
+        for path, (text, line) in cases.items():
+            with self.subTest(path=path):
+                problems, _ = run_pid_ports({path: text})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(
+                    problems[0].startswith(f"{path}:{line}: "), problems)
+                self.assertIn("process id", problems[0])
+
+    # REQ-DEV-25
+    def test_pid_as_text_or_process_argument_passes(self):
+        files = {
+            "pkg/names_test.py":
+                ('import os\npid = os.getpid()\n'
+                 'topic = "/test/telemetry/p" + str(pid)\n'
+                 'line = "%d" % os.getpid()\n'
+                 'os.kill(os.getpid(), 9)\n'
+                 'same = os.getpid() == pid\n'),
+            "pkg/names_test.cc":
+                ('const auto pid = ::getpid();\n'
+                 'std::string p = "/t_" + std::to_string(::getpid()) + "_";\n'
+                 'std::cout << ::getpid() << " pid\\n";\n'
+                 'kill(pid, SIGTERM);\n'
+                 'bool same = getpid() == pid;\n'
+                 'void* a = &pid;\n'),
+            "pkg/names_test.sh":
+                ('#!/bin/sh\necho $$ > "$TEST_TMPDIR/pid"\n'
+                 'kill -TERM $$\nlog="run_$$.txt"\n'
+                 'n=$((count + 1))\n'),
+        }
+        problems, _ = run_pid_ports(files)
+        self.assertEqual(problems, [])
+
+    # REQ-DEV-25
+    def test_exemption_matches_one_line_and_goes_stale(self):
+        path = "pkg/owner_test.cc"
+        line = "const auto foreign = (::getpid() + 1) << 2;"
+        exemptions = {(path, line): "a pid no live process has, not a port"}
+        problems, _ = checker.check_pid_ports(
+            [path], lambda p: f"{line}\nint n = ::getpid() + 1;\n",
+            exemptions)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith(f"{path}:2: "), problems)
+        problems, _ = checker.check_pid_ports(
+            [path], lambda p: "int n = 0;\n", exemptions)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("exemption", problems[0])
 
     # REQ-DEV-25
     def test_unparsable_python_test_source_fails_closed(self):

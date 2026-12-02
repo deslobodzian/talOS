@@ -34,15 +34,31 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
            `sim_check.check(...)` (or `preserve_failure_artifacts(...)`
            imported from `sim_check`).
 
-3. No port from a process id (docs/TESTING.md §6.4), over every tracked test
-   source (`.py`, C/C++ and shell files outside third_party/ whose name
-   contains `test` or that sit under a `tests`, `testdata` or `testing`
-   directory): no statement does arithmetic with an integer literal on
-   `getpid()` (`$$` in a shell `$((...))` or `expr`) beside an identifier
-   with the word `port` in it, in the statement itself or in the enclosing
-   function's name (C/C++: the innermost brace's header). Deliberately
-   narrow: a pid that reaches a port through another variable is not seen.
-   An unparsable Python test source that mentions `getpid` is a finding.
+3. No number from a process id (docs/TESTING.md §6.4), over every tracked
+   test source (`.py`, C/C++ and shell files outside third_party/ whose
+   name contains `test` or that sit under a `tests`, `testdata` or
+   `testing` directory). A process id is a call of `getpid`, `getppid` or
+   `gettid` (Python: also `get_native_id` and `current_process().pid`, in
+   any module or under any alias, `X = os.getpid` included; C/C++:
+   `syscall(SYS_getpid)` and its kin), shell `$$`, `$BASHPID` or `$PPID`,
+   or a variable assigned one. Refused, outside comments and strings:
+   - a process id as an operand of an arithmetic operator (`+`, `%`, `<<`,
+     ..., augmented and unary forms; through parentheses and integer
+     casts), or in a shell arithmetic context (`$((...))`, `((...))`,
+     `$[...]`, `let`, `expr`, a pipe to `bc` or `awk`);
+   - one passed to a byte-order, seeding or division call (`htons`,
+     `random.Random`, `srand`, `std::mt19937`, `divmod`, ...), used as the
+     port of a `(host, pid)` tuple or after a `:` in an f-string;
+   - a pid function named without being called or bound (`&getpid`,
+     `partial(os.getpid)`, `getattr(os, "getpid")`): what it reaches
+     cannot be followed.
+   Allowed: text (`str(pid)`, `std::to_string`, `"%d" % pid`, a stream
+   `<< pid`, an f-string), signals and comparisons. A line computing with
+   a pid for a reason other than a port is listed with its reason in
+   PID_ARITHMETIC_EXEMPTIONS; an entry matching no finding is a finding.
+   Not seen: a pid that reaches a number through a call the lint does not
+   list (`int(str(pid)[-3:])`), a container or another file. An
+   unparsable Python test source that mentions a process id is a finding.
 
 4. A sanitizer opt-out gives its reason (docs/TESTING.md §8.5): every
    `no_asan`, `no_tsan` or `no_macos_sanitizer` string in a tracked BUILD,
@@ -92,14 +108,65 @@ STALL_METER_RE = re.compile(r"\bStallMeter\b")
 HOST_UNQUALIFIED_MARKER = "[HOST_UNQUALIFIED]"
 HOST_UNQUALIFIED_PROP = '"host_unqualified"'
 UNDECLARED_OUTPUTS_ENV = "TEST_UNDECLARED_OUTPUTS_DIR"
-PID_PORT_SUFFIXES = (".py", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".sh",
-                     ".bash")
-_IDENT_RE = re.compile(r"[A-Za-z_]\w*")
-_IDENT_WORD_RE = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])")
-_CPP_GETPID_RE = re.compile(r"\bgetpid\s*\(")
-_CPP_INT_LITERAL_RE = re.compile(r"(?<![\w.])\d")
-_CPP_ARITHMETIC_RE = re.compile(
-    r"[%*^|/]|(?<![+])\+(?![+=])|(?<![-])-(?![-=>])")
+PID_SOURCE_SUFFIXES = (".py", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".sh",
+                       ".bash")
+_C_PREPROCESSED_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp",
+                            ".m", ".mm")
+# Python functions returning a process or thread id, by name in any module.
+_PY_PID_FUNCTIONS = frozenset({"getpid", "getppid", "gettid", "get_native_id"})
+# `<f>().pid`: multiprocessing's and psutil's process objects.
+_PY_PROCESS_FUNCTIONS = frozenset({"current_process", "parent_process",
+                                   "Process"})
+_PY_NUMBER_CONVERSIONS = frozenset({"int", "abs", "round", "float"})
+# Calls that turn a pid argument into a number a port can come from: byte
+# order, seeding a generator, division.
+_PID_NUMBER_SINKS = frozenset({
+    "htons", "htonl", "seed", "srand", "srandom", "Random", "RandomState",
+    "default_rng", "mt19937", "mt19937_64", "minstd_rand", "minstd_rand0",
+    "default_random_engine", "ranlux24", "ranlux48", "divmod", "div", "ldiv",
+    "lldiv", "fmod", "remainder", "floorMod", "hash",
+})
+_C_INTEGER_WORDS = frozenset({
+    "int", "long", "short", "unsigned", "signed", "char", "size_t",
+    "ssize_t", "pid_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+    "int8_t", "int16_t", "int32_t", "int64_t", "intptr_t", "uintptr_t",
+    "in_port_t", "u_short", "u_int", "Number", "BigInt", "parseInt", "abs",
+    "labs", "llabs", "toIntExact",
+})
+_C_CAST_FUNCTIONS = frozenset({"static_cast", "reinterpret_cast",
+                               "narrow_cast", "numeric_cast", "bit_cast",
+                               "implicit_cast"})
+_C_KEYWORDS = frozenset({"return", "if", "while", "switch", "case", "for",
+                         "co_return", "throw", "and", "or", "not", "sizeof"})
+_C_CAST_TYPE_RE = re.compile(
+    r"^\s*(?:const\s+)?(?:(?:std\s*::\s*)?(?:" +
+    "|".join(sorted(_C_INTEGER_WORDS)) + r")\s*)+$")
+_C_PID_SOURCE_RE = re.compile(
+    r"\bsyscall\s*\(\s*(?:SYS|__NR)_(?:getpid|getppid|gettid)\s*\)"
+    r"|(?:(?:\bstd\s*)?::\s*)?\b(?:getpid|getppid|gettid)\s*\(\s*\)"
+    r"|\bprocess\s*\.\s*p?pid\b"
+    r"|\bProcessHandle\s*\.\s*current\s*\(\s*\)\s*\.\s*pid\s*\(\s*\)")
+# A pid function named without a call (`&getpid`, `using ::getpid`): the
+# value it reaches cannot be followed.
+_C_PID_REFERENCE_RE = re.compile(r"\b(?:getpid|getppid|gettid)\b(?!\s*\()")
+_SHELL_PID_NAMES = ("BASHPID", "PPID")
+_HOST_RE = re.compile(r"^(?:|localhost|[0-9a-fA-F.:]*[.:][0-9a-fA-F.:]*)$")
+_PID_HINT_RE = re.compile(
+    r"getpid|getppid|gettid|get_native_id|current_process|parent_process"
+    r"|\.\s*p?pid\b|\$\$|\$\{\$\}|BASHPID|PPID")
+# Test lines that compute with a process id for a reason other than a
+# port: {(path, the line stripped): reason}. An entry no finding matches
+# is a finding, so the table only holds lines that exist.
+PID_ARITHMETIC_EXEMPTIONS = {
+    ("talOS/rtms/test.cc",
+     "const auto foreign = (static_cast<uint64_t>(::getpid() + 1) << 2) |"):
+        "the reader-slot owner word of another process (pid + 1), written "
+        "into shared memory; no socket",
+    ("talOS/rtms/test.cc",
+     "(static_cast<std::uint64_t>(::getpid() + 1) << 2) |"):
+        "the reader-slot owner word of another process (pid + 1), written "
+        "into shared memory; no socket",
+}
 
 
 class _Unresolvable:
@@ -1327,142 +1394,432 @@ def _walk_statements(stmts, state):
     return modified
 
 
-def _names_a_port(ident):
-    """Whether an identifier has `port` or `ports` as one of its words
-    (snake_case, camelCase or SCREAMING_CASE): `gw_port`, `FreeUdpPort`,
-    `kPortBase`, `PORT`; not `import`, `support` or `report`."""
-    for part in ident.split("_"):
-        for word in _IDENT_WORD_RE.findall(part):
-            if word.lower() in ("port", "ports"):
-                return True
-    return False
-
-
 def _is_test_source(path):
-    if path.startswith("third_party/") or not path.endswith(PID_PORT_SUFFIXES):
+    if (path.startswith("third_party/") or
+            not path.endswith(PID_SOURCE_SUFFIXES)):
         return False
     directory, base = posixpath.split(path)
     return ("test" in base or
             bool(set(directory.split("/")) & {"tests", "testdata", "testing"}))
 
 
-def _is_getpid_call(node):
-    if not isinstance(node, ast.Call):
-        return False
-    func = node.func
-    return ((isinstance(func, ast.Name) and func.id == "getpid") or
-            (isinstance(func, ast.Attribute) and func.attr == "getpid"))
+def _call_name(func):
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
 
 
-def _py_pid_arithmetic(stmt):
-    """An arithmetic expression with an integer literal and a getpid() call
-    in `stmt` (`20000 + os.getpid() % 10000`); string concatenation
-    (`"/x_" + str(os.getpid())`) has no integer literal and is not one."""
-    for node in ast.walk(stmt):
-        if not isinstance(node, ast.BinOp):
-            continue
-        inner = list(ast.walk(node))
-        if (any(_is_getpid_call(n) for n in inner) and
-                any(isinstance(n, ast.Constant) and type(n.value) is int
-                    for n in inner)):
-            return True
-    return False
+class _PyPidUses:
+    """A Python test source's process ids: calls of a pid function
+    (`getpid`, `getppid`, `gettid`, `get_native_id`, any module or alias,
+    `X = os.getpid` included), `current_process().pid`, and the variables
+    (`name`, `self.name`) assigned one."""
 
+    def __init__(self, tree):
+        self.functions = set()
+        self.names = set()
+        self.parents = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                self.parents[child] = node
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name in _PY_PID_FUNCTIONS:
+                        self.functions.add(alias.asname or alias.name)
+        assigns = [n for n in ast.walk(tree)
+                   if isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
+                   and n.value is not None]
+        changed = True
+        while changed:
+            changed = False
+            for node in assigns:
+                targets = (node.targets if isinstance(node, ast.Assign)
+                           else [node.target])
+                for target in targets:
+                    key = self._key(target)
+                    if key is None:
+                        continue
+                    if (self.is_function(node.value) and
+                            key not in self.functions):
+                        self.functions.add(key)
+                        changed = True
+                    elif self.is_pid(node.value) and key not in self.names:
+                        self.names.add(key)
+                        changed = True
 
-def _py_stmt_names(stmt):
-    names = set()
-    for node in ast.walk(stmt):
+    @staticmethod
+    def _key(node):
         if isinstance(node, ast.Name):
-            names.add(node.id)
-        elif isinstance(node, ast.Attribute):
-            names.add(node.attr)
-        elif isinstance(node, ast.keyword) and node.arg:
-            names.add(node.arg)
-    return names
+            return node.id
+        if (isinstance(node, ast.Attribute) and
+                isinstance(node.value, ast.Name) and node.value.id == "self"):
+            return "self." + node.attr
+        return None
+
+    def is_function(self, node):
+        if isinstance(node, ast.Name):
+            return node.id in _PY_PID_FUNCTIONS or node.id in self.functions
+        if isinstance(node, ast.Attribute):
+            return node.attr in _PY_PID_FUNCTIONS
+        return False
+
+    def is_pid(self, node):
+        while (isinstance(node, ast.Call) and len(node.args) == 1 and
+               not node.keywords and
+               _call_name(node.func) in _PY_NUMBER_CONVERSIONS):
+            node = node.args[0]
+        if isinstance(node, ast.Call):
+            return not node.args and self.is_function(node.func)
+        if (isinstance(node, ast.Attribute) and node.attr == "pid" and
+                isinstance(node.value, ast.Call) and not node.value.args and
+                _call_name(node.value.func) in _PY_PROCESS_FUNCTIONS):
+            return True
+        key = self._key(node)
+        return key is not None and key in self.names
+
+    def _is_followed_reference(self, node):
+        """A pid function named where the lint follows it: called, bound
+        to a name it tracks, or imported."""
+        parent = self.parents.get(node)
+        if isinstance(parent, ast.Call) and parent.func is node:
+            return True
+        if (isinstance(parent, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
+                and parent.value is node):
+            targets = (parent.targets if isinstance(parent, ast.Assign)
+                       else [parent.target])
+            return all(self._key(t) is not None for t in targets)
+        return False
+
+    def lines(self, tree):
+        """Line numbers computing a number from a process id."""
+        hits = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.BinOp):
+                formatting = (isinstance(node.op, ast.Mod) and
+                              (isinstance(node.left, ast.JoinedStr) or
+                               (isinstance(node.left, ast.Constant) and
+                                isinstance(node.left.value, str))))
+                for side in (node.left, node.right):
+                    if not formatting and self.is_pid(side):
+                        hits.add(side.lineno)
+            elif isinstance(node, ast.AugAssign):
+                if self.is_pid(node.value) or self.is_pid(node.target):
+                    hits.add(node.lineno)
+            elif isinstance(node, ast.UnaryOp):
+                if (not isinstance(node.op, ast.Not) and
+                        self.is_pid(node.operand)):
+                    hits.add(node.lineno)
+            elif isinstance(node, ast.Call):
+                name = _call_name(node.func)
+                args = list(node.args) + [k.value for k in node.keywords]
+                if name in _PID_NUMBER_SINKS and any(
+                        self.is_pid(a) for a in args):
+                    hits.add(node.lineno)
+                if name == "getattr" and any(
+                        isinstance(a, ast.Constant) and
+                        a.value in _PY_PID_FUNCTIONS for a in node.args):
+                    hits.add(node.lineno)
+            elif isinstance(node, ast.JoinedStr):
+                for before, value in zip(node.values, node.values[1:]):
+                    if (isinstance(value, ast.FormattedValue) and
+                            self.is_pid(value.value) and
+                            isinstance(before, ast.Constant) and
+                            str(before.value).endswith(":")):
+                        hits.add(value.value.lineno)
+            elif isinstance(node, ast.Tuple):
+                # A socket address: (host, pid).
+                if (len(node.elts) == 2 and
+                        isinstance(node.elts[0], ast.Constant) and
+                        isinstance(node.elts[0].value, str) and
+                        _HOST_RE.match(node.elts[0].value) and
+                        self.is_pid(node.elts[1])):
+                    hits.add(node.lineno)
+            elif isinstance(node, (ast.Name, ast.Attribute)):
+                if (isinstance(node.ctx, ast.Load) and
+                        self.is_function(node) and
+                        not self._is_followed_reference(node)):
+                    hits.add(node.lineno)
+        return hits
 
 
-def _py_pid_port_lines(tree):
-    """Line numbers of simple statements whose getpid() arithmetic feeds a
-    port: a port-named identifier in the statement or the enclosing
-    function's name."""
-    lines = []
+def _py_pid_lines(tree):
+    return _PyPidUses(tree).lines(tree)
 
-    def visit(node, functions):
-        for child in ast.iter_child_nodes(node):
-            if not isinstance(child, ast.stmt):
+
+def _skip_space_back(s, i):
+    while i > 0 and s[i - 1].isspace():
+        i -= 1
+    return i
+
+
+def _skip_space(s, i):
+    while i < len(s) and s[i].isspace():
+        i += 1
+    return i
+
+
+def _match_back(s, close, open_ch, close_ch):
+    """Index of the `open_ch` matching `s[close]`, or -1."""
+    depth = 0
+    for k in range(close, -1, -1):
+        if s[k] == close_ch:
+            depth += 1
+        elif s[k] == open_ch:
+            depth -= 1
+            if depth == 0:
+                return k
+    return -1
+
+
+def _word_before(s, i):
+    """The identifier ending at `i` (after spaces), extended over `::` and
+    `.` qualifiers, as (last component, start of the qualified name)."""
+    end = _skip_space_back(s, i)
+    start = end
+    while start > 0 and _is_ident_char(s[start - 1]):
+        start -= 1
+    word = s[start:end]
+    qualified = start
+    while True:
+        k = _skip_space_back(s, qualified)
+        if k >= 2 and s[k - 2:k] == "::":
+            k -= 2
+        elif k >= 1 and s[k - 1] == ".":
+            k -= 1
+        else:
+            break
+        k = _skip_space_back(s, k)
+        j = k
+        while j > 0 and _is_ident_char(s[j - 1]):
+            j -= 1
+        qualified = j
+        if j == k:
+            break
+    return word, qualified
+
+
+def _c_callee(s, word, start):
+    """The function a call `word(...)` names: for a declaration that
+    constructs `Type word(...)`, its type."""
+    if not word:
+        return None
+    if word not in _PID_NUMBER_SINKS:
+        type_word = _word_before(s, start)[0]
+        if type_word in _PID_NUMBER_SINKS:
+            return type_word
+    return word
+
+
+def _c_expand(s, a, b):
+    """Widens the pid expression `s[a:b]` over grouping parentheses and
+    integer casts. Returns (a, b, callee): callee is the function the
+    expression is an argument of, else None."""
+    while True:
+        left = _skip_space_back(s, a)
+        right = _skip_space(s, b)
+        if left > 0 and s[left - 1] == ")":
+            open_ = _match_back(s, left - 1, "(", ")")
+            before = _skip_space_back(s, open_) if open_ >= 0 else 0
+            if (open_ >= 0 and _C_CAST_TYPE_RE.match(s[open_ + 1:left - 1])
+                    and not (before > 0 and (_is_ident_char(s[before - 1]) or
+                                             s[before - 1] in ")]"))):
+                a = open_
                 continue
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                visit(child, functions + (child.name,))
-            elif any(isinstance(getattr(child, field, None), list)
-                     for field in ("body", "orelse", "finalbody", "handlers",
-                                   "cases")):
-                visit(child, functions)
-                for handler in getattr(child, "handlers", []):
-                    visit(handler, functions)
-                for case in getattr(child, "cases", []):
-                    visit(case, functions)
-            elif _py_pid_arithmetic(child):
-                names = _py_stmt_names(child) | set(functions[-1:])
-                if any(_names_a_port(name) for name in names):
-                    lines.append(child.lineno)
+        if left > 0 and s[left - 1] == "(" and right < len(s) and \
+                s[right] == ")":
+            open_ = left - 1
+            before = _skip_space_back(s, open_)
+            if before > 0 and s[before - 1] == ">":
+                lt = _match_back(s, before - 1, "<", ">")
+                word, start = _word_before(s, lt) if lt >= 0 else ("", 0)
+                if word in _C_CAST_FUNCTIONS:
+                    a, b = start, right + 1
+                    continue
+                return a, b, None
+            word, start = _word_before(s, open_)
+            if not word or word in _C_KEYWORDS:
+                a, b = open_, right + 1
+                continue
+            if word in _C_INTEGER_WORDS or word in _C_CAST_FUNCTIONS:
+                a, b = start, right + 1
+                continue
+            return a, b, _c_callee(s, word, start)
+        if left > 0 and s[left - 1] in "(,":
+            depth = 0
+            for k in range(left - 1, -1, -1):
+                if s[k] in ")]}":
+                    depth += 1
+                elif s[k] in "([{":
+                    if depth == 0:
+                        if s[k] != "(":
+                            return a, b, None
+                        word, start = _word_before(s, k)
+                        return a, b, _c_callee(s, word, start)
+                    depth -= 1
+                elif s[k] == ";" and depth == 0:
+                    return a, b, None
+        return a, b, None
 
-    visit(tree, ())
-    return lines
+
+def _c_operand_before(s, i):
+    k = _skip_space_back(s, i)
+    return k > 0 and (_is_ident_char(s[k - 1]) or s[k - 1] in ")]")
 
 
-def _cpp_pid_port_lines(text):
-    """Line numbers of C/C++ statements (comments, strings and preprocessor
-    lines removed) with getpid(), an integer literal and an arithmetic
-    operator, and a port-named identifier in the statement or in the
-    innermost enclosing brace's header (the function's signature)."""
+def _c_is_arithmetic(s, a, b):
+    """Whether an operator next to `s[a:b]` computes with it (`<<` with the
+    expression on its right, a stream insertion, does not)."""
+    left = _skip_space_back(s, a)
+    right = _skip_space(s, b)
+    before = s[max(0, left - 3):left]
+    after = s[right:right + 3]
+    stream = before.endswith("<<") and not before.endswith("<<=")
+    if before.endswith(("<<=", ">>=", ">>", "+=", "-=", "*=", "/=", "%=",
+                        "^=", "|=", "&=")):
+        return True
+    if before.endswith(("<<", "==", "!=", "<=", ">=", "&&", "||", "->")):
+        pass
+    elif before[-1:] in ("+", "-", "%", "/", "^", "|", "~"):
+        return True
+    elif before[-1:] in ("*", "&") and _c_operand_before(s, left - 1):
+        return True
+    if after.startswith(("->", "==", "!=", "<=", ">=", "&&", "||")):
+        return False
+    if after.startswith("<<"):
+        return not stream
+    return after[:1] in ("+", "-", "*", "/", "%", "^", "|", "&") or \
+        after.startswith(">>")
+
+
+def _c_pid_lines(path, text):
+    """Line numbers of C, C++, Objective-C, Java or JavaScript code (comments
+    and strings removed) computing a number from a process id, and of a pid
+    function named without a call."""
     stripped = strip_cpp(text, strip_strings=True)
-    stripped = "\n".join("" if line.lstrip().startswith("#") else line
-                         for line in stripped.split("\n"))
-    lines = []
-    headers = []
-    start = 0
-    for i, ch in enumerate(stripped):
-        if ch not in ";{}":
-            continue
-        statement = stripped[start:i]
-        if ch == "{":
-            headers.append(statement)
-        elif (_CPP_GETPID_RE.search(statement) and
-              _CPP_INT_LITERAL_RE.search(statement) and
-              _CPP_ARITHMETIC_RE.search(statement)):
-            idents = _IDENT_RE.findall(statement)
-            if headers:
-                idents += _IDENT_RE.findall(headers[-1])
-            if any(_names_a_port(ident) for ident in idents):
-                offset = start + len(statement) - len(statement.lstrip())
-                lines.append(stripped.count("\n", 0, offset) + 1)
-        if ch == "}" and headers:
-            headers.pop()
-        start = i + 1
-    return lines
+    if path.endswith(_C_PREPROCESSED_SUFFIXES):
+        stripped = "\n".join("" if line.lstrip().startswith("#") else line
+                             for line in stripped.split("\n"))
+    hits = set()
+
+    def line_of(i):
+        return stripped.count("\n", 0, i) + 1
+
+    for m in _C_PID_REFERENCE_RE.finditer(stripped):
+        hits.add(line_of(m.start()))
+    names = set()
+    spans = [(m.start(), m.end())
+             for m in _C_PID_SOURCE_RE.finditer(stripped)]
+    seen = set()
+    while spans:
+        new_names = set()
+        for a0, b0 in spans:
+            if (a0, b0) in seen:
+                continue
+            seen.add((a0, b0))
+            a, b, callee = _c_expand(stripped, a0, b0)
+            if (_c_is_arithmetic(stripped, a, b) or
+                    callee in _PID_NUMBER_SINKS):
+                hits.add(line_of(a0))
+                continue
+            left = _skip_space_back(stripped, a)
+            right = _skip_space(stripped, b)
+            end = stripped[right:right + 1]
+            if (left > 0 and stripped[left - 1] == "=" and end in (";", ",")
+                    and stripped[left - 2:left - 1] not in tuple("=!<>")):
+                word = _word_before(stripped, left - 1)[0]
+            elif (left > 0 and stripped[left - 1] == "{" and end == "}"):
+                word, start = _word_before(stripped, left - 1)
+                if _c_callee(stripped, word, start) in _PID_NUMBER_SINKS:
+                    hits.add(line_of(a0))
+                    continue
+            else:
+                word = ""
+            if word and word not in names and word not in _C_KEYWORDS:
+                new_names.add(word)
+        names |= new_names
+        spans = []
+        for name in new_names:
+            pattern = re.compile(
+                r"(?<![\w.$#])(?<!->)(?<!::)\b" + re.escape(name) +
+                r"\b(?!\s*\()")
+            spans += [(m.start(), m.end())
+                      for m in pattern.finditer(stripped)]
+    return hits
 
 
-def _shell_pid_port_lines(text):
-    """Line numbers of shell lines computing with `$$` (`$((...))` or
-    `expr`) beside a port-named identifier."""
-    lines = []
+def _shell_code_lines(text):
     for lineno, line in enumerate(text.split("\n"), 1):
-        if line.lstrip().startswith("#") or "$$" not in line:
+        if line.lstrip().startswith("#"):
             continue
-        if "$((" not in line and "expr " not in line:
-            continue
-        if any(_names_a_port(ident) for ident in _IDENT_RE.findall(line)):
-            lines.append(lineno)
-    return lines
+        comment = re.search(r"(?:^|\s)#", line)
+        yield lineno, line[:comment.start()] if comment else line
 
 
-def check_pid_ports(files, read):
-    """docs/TESTING.md §6.4: a test derives no port from its process id.
+def _shell_arithmetic_regions(line):
+    """Text of each arithmetic context on a shell line: `$((...))`,
+    `((...))`, `$[...]`, and the rest of the line after `let`, `expr`, or
+    when it pipes to `bc` or `awk`."""
+    regions = []
+    for m in re.finditer(r"\(\(", line):
+        end = line.find("))", m.end())
+        regions.append(line[m.end():end if end >= 0 else len(line)])
+    for m in re.finditer(r"\$\[", line):
+        end = line.find("]", m.end())
+        regions.append(line[m.end():end if end >= 0 else len(line)])
+    m = re.search(r"(?:^|[\s;&|(`])(?:let|expr)\s", line)
+    if m:
+        regions.append(line[m.end():])
+    if re.search(r"\|\s*(?:bc|awk)\b", line):
+        regions.append(line)
+    return regions
+
+
+def _shell_pid_lines(text):
+    """Line numbers of shell code computing with `$$`, `$BASHPID`, `$PPID`
+    or a variable assigned one, in an arithmetic context."""
+    lines = list(_shell_code_lines(text))
+    names = set(_SHELL_PID_NAMES)
+    changed = True
+    while changed:
+        changed = False
+        alternatives = "|".join(re.escape(n) for n in sorted(names))
+        value = (r"(?:\$\$|\$\{\$\}|\$(?:" + alternatives + r")\b|\$\{(?:" +
+                 alternatives + r")\})")
+        assign = re.compile(
+            r"(?:^|[\s;&|(])(?:(?:local|readonly|export|declare(?:\s+-\w+)*)"
+            r"\s+)?([A-Za-z_]\w*)=([\"']?)" + value + r"\2(?=\s|;|$)")
+        for _, line in lines:
+            for m in assign.finditer(line):
+                if m.group(1) not in names:
+                    names.add(m.group(1))
+                    changed = True
+    alternatives = "|".join(re.escape(n) for n in sorted(names))
+    token = re.compile(r"\$\$|\$\{\$\}|(?<![\w])(?:" + alternatives +
+                       r")\b")
+    hits = set()
+    for lineno, line in lines:
+        if any(token.search(region)
+               for region in _shell_arithmetic_regions(line)):
+            hits.add(lineno)
+    return hits
+
+
+def check_pid_ports(files, read, exemptions=None):
+    """docs/TESTING.md §6.4: a test computes no number from a process id.
     Under Bazel's linux-sandbox every test process has its own PID
-    namespace, so concurrent runs see the same small pid, while the network
-    namespace is the host's: ports derived from it collide. Returns
-    (problems, number of test sources read)."""
+    namespace, so concurrent runs see the same small pid (and parent pid,
+    and main-thread id), while the network namespace is the host's: a port
+    computed from one collides. A pid may name a file, a shared-memory
+    segment or a log line (text), or be signalled and compared. Lines in
+    `exemptions` ({(path, stripped line): reason}) compute with a pid for a
+    stated reason other than a port; an exemption matching no finding is
+    itself one. Returns (problems, number of test sources read)."""
+    if exemptions is None:
+        exemptions = PID_ARITHMETIC_EXEMPTIONS
     problems = []
+    used = set()
     scanned = 0
     for path in sorted(files):
         if not _is_test_source(path):
@@ -1473,28 +1830,37 @@ def check_pid_ports(files, read):
             problems.append(f"{path}: cannot read test source: {exc}")
             continue
         scanned += 1
-        if "getpid" not in text and "$$" not in text:
+        if not _PID_HINT_RE.search(text):
             continue
         if path.endswith(".py"):
             try:
-                hits = _py_pid_port_lines(ast.parse(text, filename=path))
+                hits = _py_pid_lines(ast.parse(text, filename=path))
             except SyntaxError as exc:
                 loc = f":{exc.lineno}" if exc.lineno else ""
                 problems.append(
                     f"{path}{loc}: cannot parse test source: {exc.msg}")
                 continue
         elif path.endswith(SHELL_SUFFIXES):
-            hits = _shell_pid_port_lines(text)
+            hits = _shell_pid_lines(text)
         else:
-            hits = _cpp_pid_port_lines(text)
-        for lineno in hits:
+            hits = _c_pid_lines(path, text)
+        source_lines = text.split("\n")
+        for lineno in sorted(hits):
+            key = (path, source_lines[lineno - 1].strip())
+            if key in exemptions:
+                used.add(key)
+                continue
             problems.append(
-                f"{path}:{lineno}: derives a port from the process id, "
-                "which repeats across concurrent sandboxed test runs "
-                "(docs/TESTING.md §6.4): bind port 0, or reserve below the "
-                "ephemeral range from a random start "
+                f"{path}:{lineno}: computes a number from the process id "
+                "(or parent or thread id), which repeats across concurrent "
+                "sandboxed test runs (docs/TESTING.md §6.4): bind port 0, "
+                "or reserve below the ephemeral range from a random start "
                 "(talOS/build/udp_ports.py, "
                 "talOS/launcher/testdata/udp_ports.h)")
+    for path, line in sorted(set(exemptions) - used):
+        problems.append(
+            f"{path}: pid exemption matches no line computing with a "
+            f"process id, remove it from PID_ARITHMETIC_EXEMPTIONS: {line}")
     return problems, scanned
 
 
@@ -1639,7 +2005,8 @@ def main():
     print(
         f"testing-rules: {stats['perf']} perf target(s) host-qualified, "
         f"{stats['e2e']} e2e/soak target(s) preserve failure artifacts, "
-        f"{test_sources} test source(s) derive no port from a pid, "
+        f"{test_sources} test source(s) compute no number from a process "
+        f"id, "
         f"{opt_outs} sanitizer opt-out(s) give their reason"
     )
     return 0

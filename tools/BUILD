@@ -350,7 +350,7 @@ py_test(
 # //talOS/process:host_qualification, use StallMeter, and record
 # host_unqualified/[HOST_UNQUALIFIED]), §8.2 (e2e/soak targets and
 # talos_sim_test preserve failure artifacts under TEST_UNDECLARED_OUTPUTS_DIR)
-# and §6.4 (no test derives a port from its process id).
+# and §6.4 (no test computes a number from a process id).
 py_test(
     name = "check_testing_rules_test",
     size = "small",
