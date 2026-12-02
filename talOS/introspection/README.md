@@ -349,7 +349,8 @@ After construction, `Reporter::start(loop, ...)` waits for `loop.running()`
 while continuing identity heartbeats. The loop allocates its counters array
 before storing `running_`, synchronizing the reporter's load. The reporter
 publishes endpoints and clears the constructing flag only when the manifest
-and counters exist. The launcher bounds construction from process spawn;
+and counters exist. The launcher bounds construction from a run's start (a first run's: the
+start of supervision);
 see [launcher supervision](../launcher/README.md#restarts).
 The reporter samples the heartbeat, source counters, selections, held outputs
 and event log state every 250 ms (`kRefreshPeriod`, a twentieth of `kLivenessTimeout`, the

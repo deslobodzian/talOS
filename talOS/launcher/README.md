@@ -907,7 +907,11 @@ including `sim_gateway` and `studio_bridge`) does not fit beside them in the 32
 rows is refused before anything starts, naming the holders.
 
 Construction is visible in the registry before endpoints are available and has
-a fixed deadline from process spawn. See the
+a fixed deadline. It and the startup grace count from a restart's spawn, but
+for every first run from the start of supervision: the launcher spawns the
+roster one member at a time (each a fork and an exec it waits for) and then
+starts supervising, so a member spawned early gets the later members' spawn
+time on top of both. See the
 [registry lifecycle](../introspection/README.md). Construction failures and
 timeouts enter the ordinary restart/quarantine policy.
 `--restart-window-ms MS` overrides the default 60000 ms rolling budget window.

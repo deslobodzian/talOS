@@ -126,7 +126,9 @@ struct RowObservation {
 struct LivenessLimits {
   std::chrono::nanoseconds heartbeat_timeout;  // HeartbeatTimeout()
   std::chrono::milliseconds startup_grace;     // --heartbeat-startup-grace-ms
-  std::chrono::milliseconds construction_timeout;  // from spawn
+  // From RunLiveness::Begin: a restart's spawn, or for a first run the
+  // start of supervision (Launcher::Supervise).
+  std::chrono::milliseconds construction_timeout;
 };
 
 // What one pass's look at a run (RunLiveness::Watch) decided.

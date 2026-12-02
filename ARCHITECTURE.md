@@ -167,8 +167,11 @@ Live node identity is registered before user construction, with the
 Endpoints and active-reader liveness appear only after the event loop starts;
 the launcher then compares each run's endpoints with its `--describe` probe
 once ([live endpoints](talOS/launcher/README.md#live-endpoints)).
-The launcher enforces a fixed 30-second construction deadline from spawn;
+The launcher enforces a fixed 30-second construction deadline;
 processes with no registry row retain the ordinary 5-second startup grace.
+Both count from a restart's spawn, and for every first run from the start
+of supervision, after the whole roster has been spawned
+([liveness](talOS/launcher/README.md#restarts)).
 Neither initializing nor failed optional nodes block control peers.
 
 
