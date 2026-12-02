@@ -163,6 +163,33 @@ class NewSubsystemTest(unittest.TestCase):
         self.assertEqual(new_subsystem.SUBSYSTEM_FILE_KEYS,
                          {"subsystem", *framework, *pairs[::2], *robot})
 
+    # REQ-DEV-01
+    def test_motor_limit_ceilings_comment_states_the_gateways_ceilings(self):
+        # The generated subsystem file tells a student where config load
+        # refuses a raised limit; the numbers are config.h's kCeiling*, so a
+        # ceiling changed there fails here instead of leaving the comment
+        # wrong.
+        with open(os.path.join("talOS", "hardware", "config.h"),
+                  encoding="utf-8") as f:
+            header = f.read()
+
+        def ceiling(name):
+            return float(re.search(
+                rf"\b{name} = ([0-9.]+);", header).group(1))
+
+        stated = {key: float(value) for key, value in re.findall(
+            r"(\w+) = ([0-9.]+)", new_subsystem.MOTOR_LIMIT_CEILINGS)}
+        self.assertEqual(stated, {
+            "supply_limit_a": ceiling("kCeilingMaxSupplyCurrentA"),
+            "stator_limit_a": ceiling("kCeilingMaxStatorCurrentA"),
+            "max_voltage": ceiling("kCeilingMaxVoltageV"),
+            "max_velocity_rps": ceiling("kCeilingMaxVelocityRps"),
+        })
+        for template in (new_subsystem.SUBSYSTEM_TOML,
+                         new_subsystem.POSITION_SUBSYSTEM_TOML,
+                         new_subsystem.POSITION_RAW_SUBSYSTEM_TOML):
+            self.assertIn(new_subsystem.MOTOR_LIMIT_CEILINGS, template)
+
     def test_plan_scaffolds_into_custom_robot_and_assigns_lowest_free_can_id(self):
         with tempfile.TemporaryDirectory() as root:
             proc = os.path.join(root, "custom-bot", "main_processor")

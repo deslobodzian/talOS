@@ -45,6 +45,7 @@ py_test(
     data = [
         ":node_name_verdicts",
         "//talOS/configuration:config_parser.h",
+        "//talOS/hardware:config.h",
         "//talOS/introspection:names.h",
         "//talOS/launcher:roster.h",
         "//tools/scaffold_testdata/gripper:golden",

@@ -2,6 +2,13 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("//talOS/build:contract.bzl", "talos_messages")
 
+# //tools:new_subsystem_test compares the scaffold's ceilings comment with the
+# header's kCeiling* constants.
+exports_files(
+    ["config.h"],
+    visibility = ["//tools:__pkg__"],
+)
+
 # BridgeStatus (namespace bridge) and its topic (/hw/status): lives in
 # //talOS/hardware/status so its generated topics.h does not collide with
 # :sim_messages below.

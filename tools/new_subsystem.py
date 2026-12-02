@@ -1979,6 +1979,14 @@ bus = "rio"
 can_id = @CAN_ID@
 """
 
+# The gateway's ceilings on the limits a motor's table sets
+# (talOS/hardware/config.h kCeiling*; new_subsystem_test holds the numbers to
+# them).
+MOTOR_LIMIT_CEILINGS = """\
+# The gateway configures at most supply_limit_a = 60, stator_limit_a = 100,
+# max_voltage = 12 and max_velocity_rps = 100; config load refuses more.
+"""
+
 # A position motor's table up to its supply limit.
 POSITION_MOTOR_HEAD = """\
 # Device names are robot-wide, so the motor is named after the subsystem.
@@ -1988,6 +1996,7 @@ POSITION_MOTOR_HEAD = """\
 # `brake` resists motion while no target drives it, coast lets it move freely.
 inverted = false
 brake = true
+""" + MOTOR_LIMIT_CEILINGS + """\
 supply_limit_a = 40.0
 """
 
@@ -2003,6 +2012,7 @@ SUBSYSTEM_TOML = (SUBSYSTEM_FILE_HEADER + "\n" + SUBSYSTEM_TABLE + "\n"
 # `brake` holds it at stop, coast lets it spin down freely.
 inverted = false
 brake = true
+""" + MOTOR_LIMIT_CEILINGS + """\
 supply_limit_a = 40.0
 stator_limit_a = 80.0
 max_voltage = 12.0
