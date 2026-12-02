@@ -1330,5 +1330,31 @@ TEST(Capture, ConnectionCallbackCanReplaceItselfWhileInvoked) {
   EXPECT_TRUE(invoked);
   EXPECT_FALSE(expired_during_callback);
 }
+
+#if defined(__APPLE__)
+// VISION-7 (no REQ row covers capture drop counts; talOS/vision is robot
+// library code, REQUIREMENTS.md "Package scope"): a frame AVFoundation
+// discards before delivering it (late, with alwaysDiscardsLateVideoFrames
+// set; out of buffers; a discontinuity) counts as dropped whatever reason it
+// carries, as a buffer the source cannot read does, and a delivered frame
+// does not. The source's own capture delegate is called as AVFoundation
+// calls it, with made sample buffers and no camera.
+TEST(Capture, MacFramesAVFoundationDiscardsCountAsDropped) {
+  using Event = AVFoundationDelegateEvent;
+  using Tally = AVFoundationDelegateTally;
+  EXPECT_EQ(AVFoundationDelegateTallyForTesting({Event::kDelivered}),
+            (Tally{.delivered = 1, .dropped = 0}));
+  EXPECT_EQ(AVFoundationDelegateTallyForTesting({Event::kUnreadable}),
+            (Tally{.delivered = 0, .dropped = 1}));
+  EXPECT_EQ(AVFoundationDelegateTallyForTesting({Event::kDiscarded}),
+            (Tally{.delivered = 0, .dropped = 1}));
+  EXPECT_EQ(AVFoundationDelegateTallyForTesting({Event::kDiscardedLate}),
+            (Tally{.delivered = 0, .dropped = 1}));
+  EXPECT_EQ(AVFoundationDelegateTallyForTesting(
+                {Event::kDelivered, Event::kDiscardedLate, Event::kDelivered,
+                 Event::kDiscarded, Event::kUnreadable, Event::kDelivered}),
+            (Tally{.delivered = 3, .dropped = 3}));
+}
+#endif
 }  // namespace
 }  // namespace talos::vision

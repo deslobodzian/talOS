@@ -122,6 +122,26 @@ inline AVFoundationResolvedTimestamp ResolveAVFoundationTimestamp(
   return {node_delivery_ns, TimestampKind::kDelivery,
           TimestampMappingQuality::kEstimated};
 }
+// One call AVFoundation makes to a video data output's sample buffer
+// delegate.
+enum class AVFoundationDelegateEvent : uint8_t {
+  kDelivered,   // didOutputSampleBuffer, a buffer the source can read
+  kUnreadable,  // didOutputSampleBuffer, a buffer with no pixels
+  kDiscarded,   // didDropSampleBuffer, no reason attached
+  // didDropSampleBuffer, kCMSampleBufferDroppedFrameReason_FrameWasLate
+  // attached.
+  kDiscardedLate,
+};
+struct AVFoundationDelegateTally {
+  uint64_t delivered{0};  // frames the frame callback received
+  uint64_t dropped{0};    // the source's dropped_frames()
+  constexpr bool operator==(const AVFoundationDelegateTally&) const = default;
+};
+// Test seam, macOS only: what a running source counts when its capture
+// delegate, wired as Start() wires it, receives `events` in order with
+// sample buffers made here. It opens no camera and asks for no permission.
+AVFoundationDelegateTally AVFoundationDelegateTallyForTesting(
+    const std::vector<AVFoundationDelegateEvent>& events);
 std::unique_ptr<CameraSource> CreatePlatformCameraSource(
     const CameraSourceConfig& config);
 // No discovery, permissions, or camera access until explicitly called by live
