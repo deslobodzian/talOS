@@ -2496,6 +2496,42 @@ TEST_F(@PASCAL@Test, CountsEveryObservationBetweenTicks) {
   EXPECT_EQ(state.observation_rejected_count(), 1u);
 }
 
+// REQ-DEV-01: it follows the tick's most certain observation, from
+// whichever camera: the certain one comes first in one tick and last in the
+// next.
+TEST_F(@PASCAL@Test, FollowsTheMostCertainObservation) {
+  sim.step(20ms);
+  Observe("@CAMERA_A@", 1.0, 2.0, true, /*std_m=*/0.5);
+  Observe("@CAMERA_B@", 3.0, 4.0, true, /*std_m=*/0.05);
+  sim.step(40ms);
+  EXPECT_DOUBLE_EQ(Latest().pose().x_m(), 3.0);
+  EXPECT_DOUBLE_EQ(Latest().pose().y_m(), 4.0);
+  Observe("@CAMERA_A@", 5.0, 6.0, true, /*std_m=*/0.05);
+  Observe("@CAMERA_B@", 7.0, 8.0, true, /*std_m=*/0.5);
+  sim.step(40ms);
+  EXPECT_DOUBLE_EQ(Latest().pose().x_m(), 5.0);
+  EXPECT_DOUBLE_EQ(Latest().pose().y_m(), 6.0);
+}
+
+// REQ-DEV-01: a full queue keeps the newest kMaxPendingObservations and
+// counts the dropped oldest as rejected. The first observation is the most
+// certain of all, so following it would show it was kept; the rest grow
+// more certain, so the node follows the newest.
+TEST_F(@PASCAL@Test, FullQueueDropsTheOldest) {
+  static_assert(@PASCAL@::kMaxPendingObservations == 64);
+  sim.step(20ms);
+  Observe("@CAMERA_A@", 0.0, 0.0, true, /*std_m=*/0.001);
+  for (int i = 1; i <= 64; ++i) {
+    const double x = i;
+    Observe("@CAMERA_A@", x, 0.0, true, /*std_m=*/1.0 / x);
+  }
+  sim.step(40ms);
+  const State state = Latest();
+  EXPECT_DOUBLE_EQ(state.pose().x_m(), 64.0);
+  EXPECT_EQ(state.observation_rejected_count(), 1u);
+  EXPECT_EQ(state.observation_accepted_count(), 64u);
+}
+
 // REQ-CONTRACT-18
 TEST(@PASCAL@Parameters, BadParameterFailsConstruction) {
   const struct {
@@ -2706,6 +2742,40 @@ import math
         state = self.state()
         self.assertEqual((state.observation_accepted_count,
                           state.observation_rejected_count), (2, 1))
+
+    # REQ-DEV-01
+    def test_follows_the_most_certain_observation(self):
+        # It follows the tick's most certain observation, from whichever
+        # camera: the certain one comes first in one tick and last in the
+        # next.
+        self.sim.step(0.02)
+        self.observe("@CAMERA_A@", 1.0, 2.0, std_m=0.5)
+        self.observe("@CAMERA_B@", 3.0, 4.0, std_m=0.05)
+        self.sim.step(0.04)
+        self.assertEqual((self.state().pose_x_m, self.state().pose_y_m),
+                         (3.0, 4.0))
+        self.observe("@CAMERA_A@", 5.0, 6.0, std_m=0.05)
+        self.observe("@CAMERA_B@", 7.0, 8.0, std_m=0.5)
+        self.sim.step(0.04)
+        self.assertEqual((self.state().pose_x_m, self.state().pose_y_m),
+                         (5.0, 6.0))
+
+    # REQ-DEV-01
+    def test_full_queue_drops_the_oldest(self):
+        # A full queue keeps the newest MAX_PENDING_OBSERVATIONS (64) and
+        # counts the dropped oldest as rejected. The first observation is
+        # the most certain of all, so following it would show it was kept;
+        # the rest grow more certain, so the node follows the newest.
+        self.assertEqual(node_py.MAX_PENDING_OBSERVATIONS, 64)
+        self.sim.step(0.02)
+        self.observe("@CAMERA_A@", 0.0, 0.0, std_m=0.001)
+        for i in range(1, 65):
+            self.observe("@CAMERA_A@", float(i), 0.0, std_m=1.0 / i)
+        self.sim.step(0.04)
+        state = self.state()
+        self.assertEqual(state.pose_x_m, 64.0)
+        self.assertEqual((state.observation_accepted_count,
+                          state.observation_rejected_count), (64, 1))
 
     # REQ-CONTRACT-18
     def test_bad_parameter_fails_construction(self):

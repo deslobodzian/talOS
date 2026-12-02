@@ -126,6 +126,42 @@ TEST_F(LocalizerTest, CountsEveryObservationBetweenTicks) {
   EXPECT_EQ(state.observation_rejected_count(), 1u);
 }
 
+// REQ-DEV-01: it follows the tick's most certain observation, from
+// whichever camera: the certain one comes first in one tick and last in the
+// next.
+TEST_F(LocalizerTest, FollowsTheMostCertainObservation) {
+  sim.step(20ms);
+  Observe("front_camera", 1.0, 2.0, true, /*std_m=*/0.5);
+  Observe("back_camera", 3.0, 4.0, true, /*std_m=*/0.05);
+  sim.step(40ms);
+  EXPECT_DOUBLE_EQ(Latest().pose().x_m(), 3.0);
+  EXPECT_DOUBLE_EQ(Latest().pose().y_m(), 4.0);
+  Observe("front_camera", 5.0, 6.0, true, /*std_m=*/0.05);
+  Observe("back_camera", 7.0, 8.0, true, /*std_m=*/0.5);
+  sim.step(40ms);
+  EXPECT_DOUBLE_EQ(Latest().pose().x_m(), 5.0);
+  EXPECT_DOUBLE_EQ(Latest().pose().y_m(), 6.0);
+}
+
+// REQ-DEV-01: a full queue keeps the newest kMaxPendingObservations and
+// counts the dropped oldest as rejected. The first observation is the most
+// certain of all, so following it would show it was kept; the rest grow
+// more certain, so the node follows the newest.
+TEST_F(LocalizerTest, FullQueueDropsTheOldest) {
+  static_assert(Localizer::kMaxPendingObservations == 64);
+  sim.step(20ms);
+  Observe("front_camera", 0.0, 0.0, true, /*std_m=*/0.001);
+  for (int i = 1; i <= 64; ++i) {
+    const double x = i;
+    Observe("front_camera", x, 0.0, true, /*std_m=*/1.0 / x);
+  }
+  sim.step(40ms);
+  const State state = Latest();
+  EXPECT_DOUBLE_EQ(state.pose().x_m(), 64.0);
+  EXPECT_EQ(state.observation_rejected_count(), 1u);
+  EXPECT_EQ(state.observation_accepted_count(), 64u);
+}
+
 // REQ-CONTRACT-18
 TEST(LocalizerParameters, BadParameterFailsConstruction) {
   const struct {
