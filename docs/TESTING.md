@@ -409,7 +409,7 @@ the host can run it. It is never noise.
 
 A **lane** is a set of tests run together at one cost. Lanes, by tier:
 
-| Lane | Tiers | Budget per target |
+| Lane | Tiers | Budget per test action |
 |---|---|---|
 | fast | unit, component, contract, bounded fuzz | 5 s |
 | heavy | CPU-bound deterministic component or contract (calibration, render-and-detect) | 120 s |
@@ -417,6 +417,10 @@ A **lane** is a set of tests run together at one cost. Lanes, by tier:
 | e2e | e2e, `exclusive` | 180 s |
 | perf | perf, `exclusive` | 60 s |
 | soak | soak, `manual` | set by `TALOS_SOAK_SECONDS` |
+
+A budget holds for each test action: one run of a target, or one shard of
+a sharded target (`shard_count`), so a sharded target's total time may be
+its shard count times the budget.
 
 A target's lane is its tag: `heavy`, `integration`, `e2e` or `perf`. An
 untagged test is in the fast lane, so a new test lands there unless its rule
