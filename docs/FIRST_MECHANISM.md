@@ -573,7 +573,8 @@ and the state `Latest().at_speed()`.
 at `/drive`. Its bridge is built in your repository from `@talos`; its pages
 are built by talOS's own workspace, in your talOS checkout, once and again
 after each talOS update. `new_robot`'s `Next:` printed the command with your
-checkout's path (here `../talos`). Then run `//:sim` with the bridge (it gathers the bridge and the pages into
+checkout's absolute path; your repository's `README.md` has it relative to
+the repository (here `../talos`), as below. Then run `//:sim` with the bridge (it gathers the bridge and the pages into
 `//:studio_webroot` and runs `robot_sim.toml`):
 
 ```sh
