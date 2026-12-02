@@ -237,8 +237,9 @@ A subsystem whose own node did not answer its probe is not checked, and a
 finding elsewhere stays an error that names that node (it may read the key
 with `param_of`; fix its probe). A subsystem whose node answered without a
 params field (a hand-written describe, or a binary built before the field)
-is not checked either, which is a warning, and while any such node exists
-every finding is a warning. Probes run with the session's `--sim`, so a key a
+is not checked either, which is a warning naming that node; a finding in
+another subsystem stays an error that names it too (it may read the key
+with `param_of`; rebuild it). Probes run with the session's `--sim`, so a key a
 node reads only in simulation is unread on the robot.
 
 ## Remap entries

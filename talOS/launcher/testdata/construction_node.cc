@@ -10,8 +10,9 @@ bool describing = false;
 class ConstructionNode {
  public:
   explicit ConstructionNode(talos::Node& node) {
-    if (describing) return;
+    // Read while describing too, so the probe declares the key.
     const int delay = node.param<int>("construction_ms", 6000);
+    if (describing) return;
     if (delay < 0) throw std::runtime_error("construction fixture failure");
     std::this_thread::sleep_for(std::chrono::milliseconds{delay});
   }

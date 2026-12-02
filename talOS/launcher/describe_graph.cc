@@ -514,11 +514,11 @@ std::vector<naming::Diagnostic> LintParameterKeys(
                    "param_of, fix its probe)";
       }
       if (!silent.empty()) {
-        message += " (a warning while " + silent + " reports no parameters)";
+        message += " (" + silent +
+                   " reports no parameters; if it reads this key with "
+                   "param_of, rebuild it so its --describe reports them)";
       }
-      findings.push_back(
-          {silent.empty() ? naming::Severity::ERROR : naming::Severity::WARNING,
-           name, std::move(message)});
+      findings.push_back({naming::Severity::ERROR, name, std::move(message)});
     }
   }
   return findings;

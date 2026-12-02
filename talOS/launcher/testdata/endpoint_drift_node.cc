@@ -32,7 +32,9 @@ class EndpointDrift {
       : state_{node.publish<continuity_test::Count>("/alpha/state")},
         peer_{node.subscribe<continuity_test::Count>("/beta/state",
                                                      {.optional = true})} {
-    if (!node.describing() && node.param<int>("drift", 0) != 0) {
+    // Read while describing too, so the probe declares the key.
+    const bool drift = node.param<int>("drift", 0) != 0;
+    if (!node.describing() && drift) {
       drift_ = node.publish<continuity_test::Count>("/alpha/event");
     }
     const auto lane = node.param<std::string>("lane", "");

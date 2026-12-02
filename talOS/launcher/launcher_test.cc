@@ -373,13 +373,18 @@ offset_m = 0.5
             std::string::npos)
       << failed[0].message;
 
-  // A node that answered without a params field (an older binary): its own
-  // table goes unchecked, and since it may read another table with
-  // param_of, a key nobody else reads is only a warning.
+  // A node that answered without a params field (an older binary): only its
+  // own table goes unchecked, which is a warning naming it; a key nobody
+  // else reads stays an error.
   drivetrain.answered = true;
   const auto unsure = LintParameterKeys(robot, {elevator, drivetrain}, path);
-  EXPECT_EQ(unsure.size(), 4u);
-  EXPECT_FALSE(naming::HasError(unsure));
+  ASSERT_EQ(unsure.size(), 4u);
+  for (const auto& finding : unsure) {
+    EXPECT_EQ(finding.severity, finding.subject == "drivetrain"
+                                    ? naming::Severity::WARNING
+                                    : naming::Severity::ERROR)
+        << finding.message;
+  }
   std::filesystem::remove(path);
 }
 

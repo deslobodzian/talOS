@@ -94,12 +94,11 @@ std::vector<naming::Diagnostic> LintParameterUnits(
 // or a key inside it when it is an empty table; a read under a scalar
 // ("recording.enabled" where `recording = false`) reads nothing the config
 // set. A subsystem whose own node did not answer, or answered without a
-// params field (a binary built before it), is not checked. Only the latter
-// turns findings in other tables into warnings, since such a binary may read
-// them with param_of; a failed probe is already a finding of its own, so a
-// key nobody else reads stays an error that names it. Roster members that
-// are not subsystems (the bridge, the sim gateway, Studio's bridge) read no
-// parameters.
+// params field (a binary built before it), is not checked, the latter with
+// a warning naming that node. A key in another table that nobody else reads
+// stays an error, naming each such node (it may read the key with param_of:
+// fix its probe, or rebuild it). Roster members that are not subsystems (the
+// bridge, the sim gateway, Studio's bridge) read no parameters.
 std::vector<naming::Diagnostic> LintParameterKeys(
     const config::RobotConfig& robot_config,
     const std::vector<NodeDescription>& described,

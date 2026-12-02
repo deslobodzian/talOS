@@ -633,10 +633,12 @@ labels = []
 // A member the launcher adds reads no subsystem table, so its describe's
 // lack of params says nothing about another subsystem's keys: the bridge
 // answering without them, beside a table of its name, leaves an unread key
-// of `arm` an error. A subsystem's own node without params still makes the
-// finding a warning, since it may read that key with param_of.
+// of `arm` an error. A subsystem's own node without params leaves only its
+// own table unchecked, which is the one warning, naming it: an unread key of
+// `arm`, whose node reports its parameters, stays an error that names the
+// silent node (it may read the key with param_of).
 // REQ-CONTRACT-10, REQ-CONTRACT-42
-TEST(DescribeGraphUnitTest, OnlyASubsystemsSilentNodeDowngradesParameterKeys) {
+TEST(DescribeGraphUnitTest, ASilentNodeLeavesOnlyItsOwnParameterKeysUnchecked) {
   const auto cfg = config::ParseRobotConfigString(R"(
 [robot]
 period_us = 10000
@@ -647,6 +649,7 @@ node = "//example/arm:node"
 homing_vv = 2
 [subsystems.legacy]
 node = "//example/legacy:node"
+gain_typo = 3
 )");
   NodeDescription bridge{.roster_name = std::string{kHardwareNodeName},
                          .target = "//talOS/bridge:hardware_node",
@@ -658,19 +661,35 @@ node = "//example/legacy:node"
                          .target = "//example/legacy:node",
                          .answered = true};
   legacy.declared.params = std::vector<introspect::ParamRead>{};
-  const auto severity_of_arm = [](const std::vector<naming::Diagnostic>& all) {
-    const auto it = std::find_if(all.begin(), all.end(), [](const auto& d) {
-      return d.subject == "arm" &&
-             d.message.find("homing_vv") != std::string::npos;
-    });
-    return it == all.end() ? std::optional<naming::Severity>{} : it->severity;
+  const auto about = [](const std::vector<naming::Diagnostic>& all,
+                        std::string_view subject) {
+    std::vector<naming::Diagnostic> found;
+    for (const auto& d : all)
+      if (d.subject == subject) found.push_back(d);
+    return found;
   };
-  EXPECT_EQ(severity_of_arm(LintParameterKeys(cfg, {bridge, arm, legacy}, "")),
-            naming::Severity::ERROR);
+  const auto reporting = LintParameterKeys(cfg, {bridge, arm, legacy}, "");
+  for (const auto& subject : {"arm", "legacy"}) {
+    const auto findings = about(reporting, subject);
+    ASSERT_EQ(findings.size(), 1u) << subject;
+    EXPECT_EQ(findings[0].severity, naming::Severity::ERROR)
+        << findings[0].message;
+  }
 
   legacy.declared.params.reset();
-  EXPECT_EQ(severity_of_arm(LintParameterKeys(cfg, {bridge, arm, legacy}, "")),
-            naming::Severity::WARNING);
+  const auto silent = LintParameterKeys(cfg, {bridge, arm, legacy}, "");
+  const auto arm_findings = about(silent, "arm");
+  ASSERT_EQ(arm_findings.size(), 1u);
+  EXPECT_EQ(arm_findings[0].severity, naming::Severity::ERROR)
+      << arm_findings[0].message;
+  EXPECT_NE(arm_findings[0].message.find("homing_vv"), std::string::npos)
+      << arm_findings[0].message;
+  EXPECT_NE(arm_findings[0].message.find("legacy"), std::string::npos)
+      << arm_findings[0].message;
+  const auto legacy_findings = about(silent, "legacy");
+  ASSERT_EQ(legacy_findings.size(), 1u);
+  EXPECT_EQ(legacy_findings[0].severity, naming::Severity::WARNING)
+      << legacy_findings[0].message;
 }
 
 // A remap entry whose key names no topic the node opens changes nothing,
