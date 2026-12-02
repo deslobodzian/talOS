@@ -12,6 +12,7 @@ load(
     "talos_topic_problem",
 )
 load(":hosted_framework_test.bzl", "hosted_framework_test")
+load(":link_refusal_test.bzl", "link_refusal_test")
 
 exports_files([
     "contract.bzl",
@@ -284,6 +285,19 @@ hosted_framework_test(
     name = "hosted_framework_test",
     framework = "//talOS/node_api:libtalos_node.so",
     hosted = "//talOS/build/testdata/hosted_framework:libhosted.so",
+)
+
+# unit (REQ-DEV-09): a talos_cc_shared_node calling a function neither it
+# nor libtalos_node.so defines fails its own link, naming the function,
+# rather than linking and failing only at dlopen. Linux only, as the
+# macro's -z defs is: macOS's linker refuses an undefined symbol by
+# default.
+link_refusal_test(
+    name = "link_refusal_test",
+    size = "small",
+    library = "//talOS/build/testdata/link_refusal:libundefined.so",
+    symbol = "talos_link_refusal_undefined",
+    target_compatible_with = ["@platforms//os:linux"],
 )
 
 # talos_messages' schema step: the field-name lint and the C++/Python
