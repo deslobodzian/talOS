@@ -199,16 +199,22 @@ bool LoadBundle(LauncherOptions& options, std::string& error) {
     return false;
   }
 
-  if (options.config_path.empty()) {
-    if (auto config = manifest["config_path"].value<std::string>()) {
-      std::filesystem::path resolved;
-      if (!ResolveBundleSubpath(root, *config, "config_path", manifest_path,
-                                resolved, error)) {
-        return false;
-      }
-      options.config_path = resolved.string();
-    }
+  // Every talos_bundle names its config (bundle_builder.py has written
+  // config_path since its first TOML manifest), so a manifest that does not
+  // was not written by one. --config, when given, still picks the config.
+  const auto config = manifest["config_path"].value<std::string>();
+  if (!config) {
+    error = manifest_path.string() +
+            " names no config_path: not written by talos_bundle";
+    return false;
   }
+  std::filesystem::path resolved_config;
+  if (!ResolveBundleSubpath(root, *config, "config_path", manifest_path,
+                            resolved_config, error)) {
+    return false;
+  }
+  if (options.config_path.empty())
+    options.config_path = resolved_config.string();
   options.bundle_config_sha256 =
       manifest["config_sha256"].value_or(std::string{});
   options.bundle_git_revision =
@@ -281,14 +287,6 @@ bool LoadBundle(LauncherOptions& options, std::string& error) {
     options.bundle_studio_webroot = abs_webroot.lexically_normal().string();
   }
 
-  if (options.config_path.empty()) {
-    const std::string default_config =
-        (root / "config" / "robot.toml").string();
-    ec.clear();
-    if (std::filesystem::exists(default_config, ec) && !ec) {
-      options.config_path = default_config;
-    }
-  }
   return true;
 }
 

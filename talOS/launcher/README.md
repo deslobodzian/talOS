@@ -1356,7 +1356,9 @@ dangling link say, is refused for the same reason rather than ignored; a
 working directory the launcher may not search launches what `--config`
 names, and without `--config` is refused naming the error) lists each node's name, targets, `bin/` copy, its SHA-256 and
 language, plus the config path and its SHA-256, and in a stamped build the
-source revision ([session manifest](#session-manifest)). The launcher also reads a
+source revision ([session manifest](#session-manifest)). The config path,
+inside the bundle, is the config launched unless `--config` names another; a
+manifest without one, which no `talos_bundle` writes, is refused. The launcher also reads a
 workspace-relative config, so outside a bundle it only makes sense with the
 workspace as its working directory; `bazel run` starts a binary in its
 runfiles tree instead, and `main.cc` chases `BUILD_WORKSPACE_DIRECTORY` back so

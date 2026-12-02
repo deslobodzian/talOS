@@ -73,14 +73,19 @@ TEST(LauncherAdversarial, LoadBundleHandlesFilesystemErrorsAndPathTraversal) {
   // escapes out of the bundle root must be refused.
   const fs::path bundle = dir / "hostile_bundle";
   fs::create_directories(bundle);
+  // Each names a config, so only the entry under test is hostile.
+  const std::string named_config = "config_path = \"config/robot.toml\"\n";
   const std::vector<std::string> hostile_manifests{
       "config_path = \"/etc/passwd\"\n",
       "config_path = \"../../outside.toml\"\n",
-      "[[nodes]]\nname = \"alpha\"\nbinary = \"/bin/sh\"\n",
-      "[[nodes]]\nname = \"alpha\"\nbinary = \"../escape\"\n",
-      "[studio]\nbridge = \"/bin/sh\"\nwebroot = \"studio/webroot\"\n",
-      "[studio]\nbridge = \"studio/bridge\"\nwebroot = \"/etc\"\n",
-      "[studio]\nbridge = \"studio/bridge\"\nwebroot = \"../../etc\"\n",
+      named_config + "[[nodes]]\nname = \"alpha\"\nbinary = \"/bin/sh\"\n",
+      named_config + "[[nodes]]\nname = \"alpha\"\nbinary = \"../escape\"\n",
+      named_config +
+          "[studio]\nbridge = \"/bin/sh\"\nwebroot = \"studio/webroot\"\n",
+      named_config +
+          "[studio]\nbridge = \"studio/bridge\"\nwebroot = \"/etc\"\n",
+      named_config +
+          "[studio]\nbridge = \"studio/bridge\"\nwebroot = \"../../etc\"\n",
   };
   for (std::size_t i = 0; i < hostile_manifests.size(); ++i) {
     SCOPED_TRACE("manifest " + std::to_string(i));
@@ -98,9 +103,9 @@ TEST(LauncherAdversarial, LoadBundleHandlesFilesystemErrorsAndPathTraversal) {
 
 // REQ-OPS-25: a bundle is a directory with a bundle_manifest.toml (every
 // talos_bundle writes one). --bundle names a missing directory, a file, a
-// directory without a manifest, or a manifest that is a directory or a
-// dangling link each with its own refusal, and an access error on the
-// manifest is refused with its reason.
+// directory without a manifest, a manifest naming no config, or a manifest
+// that is a directory or a dangling link each with its own refusal, and an
+// access error on the manifest is refused with its reason.
 TEST(LauncherAdversarial, ABundleWithoutAReadableManifestIsRefusedForWhy) {
   const fs::path dir = FreshDir("bundle_manifest_kinds");
   const auto refusal = [](const fs::path& bundle) {
@@ -124,6 +129,20 @@ TEST(LauncherAdversarial, ABundleWithoutAReadableManifestIsRefusedForWhy) {
   std::ofstream{bare / "config" / "robot.toml"} << "[robot]\n";
   EXPECT_EQ(refusal(bare),
             "not a talOS bundle: no bundle_manifest.toml in " + bare.string());
+
+  // Every talos_bundle names its config: a manifest that does not was not
+  // written by one, whatever the directory holds.
+  const fs::path unnamed = dir / "unnamed";
+  fs::create_directories(unnamed / "config");
+  std::ofstream{unnamed / "config" / "robot.toml"} << "[robot]\n";
+  std::ofstream{unnamed / "bundle_manifest.toml"} << "bundle_version = 1\n";
+  EXPECT_EQ(refusal(unnamed), (unnamed / "bundle_manifest.toml").string() +
+                                  " names no config_path: not written by "
+                                  "talos_bundle");
+  std::ofstream{unnamed / "bundle_manifest.toml"} << "config_path = 1\n";
+  EXPECT_EQ(refusal(unnamed), (unnamed / "bundle_manifest.toml").string() +
+                                  " names no config_path: not written by "
+                                  "talos_bundle");
 
   const fs::path as_dir = dir / "manifest_dir";
   fs::create_directories(as_dir / "bundle_manifest.toml");
