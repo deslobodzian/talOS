@@ -366,6 +366,8 @@ std::string SessionManifest::ToJson() const {
   }
   ss << "  \"start_wall_ns\": " << start_wall_ns << ",\n";
   ss << "  \"end_wall_ns\": " << end_wall_ns << ",\n";
+  ss << "  " << Key(keys::kFinalVersion) << (final_version ? "true" : "false")
+     << ",\n";
   ss << "  \"stopped_before_start\": "
      << (stopped_before_start ? "true" : "false") << ",\n";
   ss << "  \"session_lock_lost\": " << (session_lock_lost ? "true" : "false")

@@ -15,7 +15,8 @@
 // input_replay.h), the launcher's log tools
 // (session_id, hardware_protocol_version and config_path,
 // talOS/launcher/hardware_record.h) and session retention (simulation,
-// start_wall_ns and end_wall_ns, talOS/launcher/session_retention.h). The
+// start_wall_ns, end_wall_ns and final_version,
+// talOS/launcher/session_retention.h). The
 // launcher writes it (talOS/launcher/session.cc SessionManifest::ToJson, the
 // format in talOS/launcher/README.md "Session manifest") with these key names,
 // so a key the writer renames is renamed here too. It lives here, below both,
@@ -36,6 +37,7 @@ inline constexpr std::string_view kHardwareProtocolVersion =
 inline constexpr std::string_view kSimulation = "simulation";
 inline constexpr std::string_view kStartWallNs = "start_wall_ns";
 inline constexpr std::string_view kEndWallNs = "end_wall_ns";
+inline constexpr std::string_view kFinalVersion = "final_version";
 inline constexpr std::string_view kNodes = "nodes";
 inline constexpr std::string_view kLogPaths = "log_paths";
 inline constexpr std::string_view kGapLogs = "gap_logs";
@@ -60,8 +62,8 @@ struct Member {
 
 // The top-level members read, each absent when the manifest has none (or,
 // for the integers, one that is not an unsigned decimal integer that fits in
-// 64 bits; for simulation, one that is not true or false; for config_path,
-// one that is not a string).
+// 64 bits; for simulation and final_version, one that is not true or false;
+// for config_path, one that is not a string).
 struct Fields {
   std::optional<std::uint64_t> session_id;
   std::optional<std::uint64_t> hardware_protocol_version;
@@ -69,6 +71,7 @@ struct Fields {
   std::optional<bool> simulation;
   std::optional<std::uint64_t> start_wall_ns;
   std::optional<std::uint64_t> end_wall_ns;
+  std::optional<bool> final_version;
   std::vector<Member> nodes;
 };
 

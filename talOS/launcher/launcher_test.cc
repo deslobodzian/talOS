@@ -3728,15 +3728,18 @@ TEST(LauncherSessions, RetentionPrunesReplayOutputAndAbandonedLaunchesOnly) {
   std::filesystem::remove_all(root);
 }
 
-// The manifest a launch at `start_s` on the wall clock leaves in `dir`.
+// The manifest a launch at `start_s` on the wall clock leaves in `dir`: with
+// an `end_s`, its final version unless `summarized` is false (the version
+// its end writes before the log summary).
 void WriteSessionManifest(const std::string& dir, uint64_t id, int64_t start_s,
-                          int64_t end_s = 0) {
+                          int64_t end_s = 0, bool summarized = true) {
   std::filesystem::create_directories(dir);
   SessionManifest manifest;
   manifest.session_id = id;
   manifest.output_dir = dir;
   manifest.start_wall_ns = start_s * 1'000'000'000;
   manifest.end_wall_ns = end_s * 1'000'000'000;
+  manifest.final_version = end_s != 0 && summarized;
   std::ofstream{dir + "/manifest.json"} << manifest.ToJson();
 }
 
@@ -4159,7 +4162,8 @@ TEST(LauncherSessions, FullDiskLaunchFreesRoomBeforeCreatingItsSession) {
 // root's filesystem (macOS's /tmp after a reboot on a full disk) is held by
 // no launcher, so retention runs without it, then the lock is taken. Another
 // launch in the same state may take it meanwhile and start recording, so
-// that retention removes only sessions whose launcher shut down. Any other
+// that retention removes only sessions whose manifest is the final version
+// (FinalManifestVersionGuardsALogSummaryOnALockLessRoot). Any other
 // lock failure refuses the launch before retention, and a lock still not
 // taken after it refuses the launch with the record on stderr.
 TEST(LauncherSessions, LockFileWithoutRoomPrunesOnlyFinishedSessions) {
@@ -4224,6 +4228,69 @@ TEST(LauncherSessions, LockFileWithoutRoomPrunesOnlyFinishedSessions) {
   ASSERT_EQ(Launcher{options}.Run(), 0);
   EXPECT_FALSE(std::filesystem::exists(dir(1)));
   EXPECT_TRUE(std::filesystem::exists(dir(2) + "/manifest.json"));
+  EXPECT_TRUE(std::filesystem::exists(dir(4) + "/manifest.json"));
+  std::filesystem::remove_all(root);
+}
+
+// A launch's end makes its end_wall_ns durable before the log summary reads
+// every log. Retention without the session lock (lock file without room)
+// passes over that session until its final manifest version, even on a log
+// root that takes no advisory locks, where no session.lock is held to stop
+// it: the launcher is still reading the logs. A session whose launcher died
+// before its final version stays removable by retention that holds the
+// lock, as a session killed before its end is.
+// REQ-OPS-11
+TEST(LauncherSessions, FinalManifestVersionGuardsALogSummaryOnALockLessRoot) {
+  auto options = SessionFixture("final_version");
+  const std::string root = options.output_dir;
+  std::filesystem::remove_all(root);
+  std::string configuration{kFixtureToml};
+  configuration.insert(configuration.find("period_us"),
+                       "log_max_bytes = 10000000\n");
+  std::ofstream{options.config_path} << configuration;
+  options.lock_session_directory = [](int, int) {
+    errno = EOPNOTSUPP;
+    return -1;
+  };
+  const auto dir = [&root](int id) { return root + "/" + std::to_string(id); };
+  // Ended, its launcher still summarizing its logs.
+  WriteSessionManifest(dir(1), 1, 1001, 1101, /*summarized=*/false);
+  WriteDriverStationLog(dir(1), "late", 1, {false}, 1'000'000);
+  WriteSessionManifest(dir(2), 2, 1002, 1102);
+  WriteDriverStationLog(dir(2), "late", 2, {false}, 1'000'000);
+  const uint64_t floor = 10'000'000 + (3 + 1) * kChildOutputLogMaxBytes;
+  // Short of the floor until both are gone.
+  const uintmax_t both = DirectoryBytes(dir(1)) + DirectoryBytes(dir(2));
+  options.available_bytes = [available = floor - both +
+                                         1](const std::filesystem::path&) {
+    return std::optional<uint64_t>{available};
+  };
+  options.acquire_session_lock = [calls = 0](std::string& error,
+                                             bool* no_room) mutable {
+    if (calls++ < 2) {
+      error = "cannot open the session lock: No space left on device";
+      *no_room = true;
+      return std::optional<SessionLock>{};
+    }
+    return SessionLock::Acquire(error, no_room);
+  };
+  options.session_id = 3;
+  ::testing::internal::CaptureStderr();
+  const int unlocked = Launcher{options}.Run();
+  const std::string stderr_text = ::testing::internal::GetCapturedStderr();
+  // Still short of the floor: it warns and runs.
+  EXPECT_EQ(unlocked, 0) << stderr_text;
+  EXPECT_FALSE(std::filesystem::exists(dir(2)));
+  EXPECT_TRUE(std::filesystem::exists(dir(1) + "/manifest.json"))
+      << stderr_text;
+
+  // Its launcher died before the final version: the lock's holder removes it.
+  options.acquire_session_lock = [](std::string& error, bool* no_room) {
+    return SessionLock::Acquire(error, no_room);
+  };
+  options.session_id = 4;
+  ASSERT_EQ(Launcher{options}.Run(), 0);
+  EXPECT_FALSE(std::filesystem::exists(dir(1)));
   EXPECT_TRUE(std::filesystem::exists(dir(4) + "/manifest.json"));
   std::filesystem::remove_all(root);
 }

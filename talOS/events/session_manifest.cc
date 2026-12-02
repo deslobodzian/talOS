@@ -43,6 +43,8 @@ class Scanner {
           fields.start_wall_ns = Unsigned();
         } else if (key == kEndWallNs) {
           fields.end_wall_ns = Unsigned();
+        } else if (key == kFinalVersion) {
+          fields.final_version = OptionalBool();
         } else if (key == kNodes) {
           fields.nodes = Nodes();
         } else {

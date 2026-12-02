@@ -298,6 +298,10 @@ struct SessionManifest {
   std::optional<uint32_t> command_timeout_us;
   int64_t start_wall_ns{0};
   int64_t end_wall_ns{0};
+  // This is the session end's last version, written once the log summary
+  // has read every log: retention without the session lock removes a
+  // session only then (session_retention.h SessionFacts::finished).
+  bool final_version{false};
   // A stop request arrived before every member was started: the members
   // with no run were never started.
   bool stopped_before_start{false};

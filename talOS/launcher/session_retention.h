@@ -46,8 +46,12 @@ struct SessionFacts {
   std::int64_t start_wall_ns{0};
   // RecordedMatch, for a non-simulation launch's manifest; kOther otherwise.
   MatchVerdict verdict{MatchVerdict::kOther};
-  // The manifest records a nonzero end_wall_ns: every run has ended, so the
-  // session is no longer recording. False without one.
+  // The manifest is the final version its launcher's end writes, after the
+  // log summary has read every log (final_version true; a manifest from
+  // before that field: a nonzero end_wall_ns), so its launcher no longer
+  // reads or writes the session. False otherwise, during the summary
+  // included, when end_wall_ns is already durable. Retention without the
+  // session lock removes only such sessions (launcher_retention.cc).
   bool finished{false};
 };
 

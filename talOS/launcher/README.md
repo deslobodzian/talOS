@@ -173,9 +173,15 @@ lock again once the config is read, runs
 [retention](#session-segments-and-logs) without it if there is still no
 room, then takes it, and is refused if it cannot. Another launch in the same
 state may take the lock and start recording while that retention runs, so
-retention without the lock removes only sessions whose manifest records an
-`end_wall_ns` (every run of theirs has ended) and no launch that recorded
-nothing. Any other lock failure refuses the launch before retention.
+retention without the lock removes only sessions whose manifest is the
+final version (`final_version`, written after the log summary has read
+every log; in a manifest from before that field, a nonzero `end_wall_ns`),
+and no launch that recorded nothing. It does so on a log root that takes
+no advisory locks too, where no `session.lock` is held to stop it: a
+launcher whose end has made `end_wall_ns` durable is still reading its
+logs. A session whose launcher was killed before its final version is
+removed only by a launch that holds the lock, as one killed before its end
+is. Any other lock failure refuses the launch before retention.
 
 Next, before any probe, the launcher prepares the
 [live registry](../introspection/README.md#prepared-by-the-launcher), so every
@@ -1208,6 +1214,11 @@ ended (when it is written: [session segments and logs](#session-segments-and-log
   clock when the manifest is first written, before any member starts) and
   `end_wall_ns` (wall clock once supervision has ended and every run is
   reaped; 0 until then, so 0 in a session whose launcher was killed).
+- `final_version`: `true` only in the last version the session's end
+  writes, after the log summary
+  ([session segments and logs](#session-segments-and-logs)); `false` before,
+  so in a session whose launcher was killed or lost power during the
+  summary; absent in a manifest written before the field.
 - per node, `name`, `target` (its Bazel label), `binary_path` (the
   executable started), `log_path` (its first run's event log; empty for the
   launcher's simulation gateway, which writes none), `log_paths`,
@@ -1416,10 +1427,11 @@ after the change it records, not before. A killed launcher leaves its last
 written version (`end_wall_ns = 0` means no normal shutdown). The session's
 end, after supervision, writes and syncs two versions itself: one with
 `end_wall_ns` and every capped log's `log_capped` before the log summary
-reads any log, then, after it, the final one with each node's
-`record_count` and the gaps and damage the summary found. A power loss
-during the summary, which reads every record of every run's log, leaves the
-first: the session's end, with each `record_count` 0. Each node's
+reads any log, then, after it, the final one (`final_version: true`) with
+each node's `record_count` and the gaps and damage the summary found. A
+power loss during the summary, which reads every record of every run's log,
+leaves the first: the session's end, with each `record_count` 0 and
+`final_version: false`. Each node's
 event log file is synced with `DurableSync` when its loop ends (the file, not
 its directory), and with a plain `fsync` once a second while it runs (a
 killed node loses only about its last 10 ms, which its writer had not yet

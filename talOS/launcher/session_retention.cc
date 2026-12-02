@@ -226,7 +226,9 @@ SessionFacts InspectSession(const fs::path& dir, ClassCache cache) {
               std::numeric_limits<std::int64_t>::max())) {
     facts.start_wall_ns = static_cast<std::int64_t>(*manifest->start_wall_ns);
   }
-  facts.finished = manifest->end_wall_ns && *manifest->end_wall_ns != 0;
+  // A manifest from before final_version has none: its end is its last word.
+  facts.finished = manifest->end_wall_ns && *manifest->end_wall_ns != 0 &&
+                   manifest->final_version.value_or(true);
   if (!manifest->simulation.value_or(false)) {
     facts.verdict = RecordedMatch(dir, cache);
   }

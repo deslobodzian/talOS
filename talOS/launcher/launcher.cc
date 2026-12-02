@@ -1538,6 +1538,8 @@ int Launcher::RunSession(StopSignals& stop_signals) {
   int exit_status = SummarizeLogs(procs, exit_not_counted, watchdog);
   if (endpoints_refused_) exit_status = 1;
   manifest.nodes = std::move(procs);
+  // Retention without the session lock removes a session only from here on.
+  manifest.final_version = true;
 
   session_manifest_ = manifest;
   watchdog.Beat();
