@@ -105,20 +105,21 @@ void VelocityMechanism::update() {
     // Spin-down: a live goal smaller than (or opposite to) the last command
     // is approached at no more than spin_down_rps2. A tick that drove
     // nothing left the wheel spinning, so the first goal after it starts
-    // from the measured velocity: the motor is connected(), so its sample
-    // is valid and younger than command_timeout_us, and a coasting wheel's
-    // older sample is no slower than the wheel (a longer ramp, not a
-    // shorter one).
-    double commanded;
+    // from the measured velocity, but only from a recent sample
+    // (ReadinessAgeBound): a CAN gap freezes the frame, valid until
+    // command_timeout_us, while a braking wheel slows on, and a ramp from
+    // the frozen speed would spin the wheel back up toward it. On an older
+    // or non-finite sample the goal is commanded at once, as with no
+    // previous drive.
+    double commanded = goal_rps_;
     if (last_drive_) {
       commanded = detail::StepSpinDown(
           goal_rps_, last_commanded_rps_, max_rps_, spin_down_rps2_,
           std::chrono::duration<double>(now - *last_drive_).count());
-    } else {
-      const double measured_rps = motor_.velocity();
-      commanded = detail::StepSpinDown(
-          goal_rps_, std::isfinite(measured_rps) ? measured_rps : 0.0, max_rps_,
-          spin_down_rps2_, /*dt_s=*/0.0);
+    } else if (const double measured_rps = motor_.velocity();
+               velocity_recent() && std::isfinite(measured_rps)) {
+      commanded = detail::StepSpinDown(goal_rps_, measured_rps, max_rps_,
+                                       spin_down_rps2_, /*dt_s=*/0.0);
     }
     commanded_rps_ = commanded;
     last_commanded_rps_ = commanded;

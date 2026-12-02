@@ -359,10 +359,14 @@ TEST_F(VelocityMechanismTest, SpinDownLimitsALiveDropButNotNeutral) {
 
 // A tick that drives nothing leaves the wheel spinning, so the goal after
 // it is ramped from the measured velocity, not commanded at once: a wheel at
-// +80 rps released for one tick and then sent -80 (shoot, then unjam), and a
-// goal after a stale spell that finds the wheel still spinning at +80 on a
-// sample older than ReadinessAgeBound but valid. At 100 rps/s the reversal
-// takes 1.6 s; 0.1 s into it the command has fallen 10 rps. REQ-SAFE-37
+// +80 rps released for one tick and then sent -80 (shoot, then unjam). At
+// 100 rps/s the reversal takes 1.6 s; 0.1 s into it the command has fallen
+// 10 rps. The measured velocity is the start only while its sample is
+// recent (ReadinessAgeBound, 20 ms at 200 Hz): a CAN gap freezes the frame,
+// valid until command_timeout_us, while a braking wheel slows on, so a goal
+// of 0 on a frozen +80 must not spin the wheel back up to 80. A sample
+// exactly that old is the start; one 1 us older is not, and the goal is
+// commanded at once, as with no previous drive. REQ-SAFE-37
 TEST_F(VelocityMechanismTest, SpinDownAfterATickWithoutAGoalStartsAtTheWheel) {
   hw.ideal_motors();
   Drive(80.0, 40ms);
@@ -380,16 +384,23 @@ TEST_F(VelocityMechanismTest, SpinDownAfterATickWithoutAGoalStartsAtTheWheel) {
   Drive(-80.0, 100ms);
   EXPECT_NEAR(flywheel().commanded_rps(), wheel_rps - 10.0, 0.6);
 
-  // After a stale spell the wheel still spins, its last sample 50 ms old
-  // (valid below command_timeout_us): the ramp starts from that sample.
+  // After a stale spell the wheel's last sample, +80, is valid (below
+  // command_timeout_us) at each age here; goal 0 arrives.
   hw.ideal_motors(false);
-  sim.step(110ms);  // the lane goes stale: neutral
-  hw.set_motor("shooter", "flywheel", 0.0, 80.0, 0, /*velocity_age_us=*/50'000);
-  sim.step(5ms);
-  ASSERT_TRUE(flywheel().connected());
-  Drive(-80.0, 5ms);
-  EXPECT_EQ(Applied().mode, Mode::kVelocity);
-  EXPECT_DOUBLE_EQ(Applied().demand, 80.0);
+  struct Row {
+    std::uint32_t velocity_age_us;
+    double commanded_rps;
+  };
+  for (const Row& row : {Row{20'000, 80.0}, Row{20'001, 0.0}}) {
+    SCOPED_TRACE(row.velocity_age_us);
+    sim.step(110ms);  // the lane goes stale: neutral
+    hw.set_motor("shooter", "flywheel", 0.0, 80.0, 0, row.velocity_age_us);
+    sim.step(5ms);
+    ASSERT_TRUE(flywheel().connected());
+    Drive(0.0, 5ms);
+    EXPECT_EQ(Applied().mode, Mode::kVelocity);
+    EXPECT_DOUBLE_EQ(Applied().demand, row.commanded_rps);
+  }
 }
 
 // Negative dt during spin-down must never accelerate away from goal or past
