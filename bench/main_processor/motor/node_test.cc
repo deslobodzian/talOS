@@ -97,6 +97,8 @@ class DrivingTest : public MotorTest,
 INSTANTIATE_TEST_SUITE_P(
     Modes, DrivingTest,
     ::testing::Values(Driving{"Velocity", Velocity(), Mode::kVelocity, 10.0},
+                      // Within max_bench_voltage_v (2 V).
+                      Driving{"Voltage", Voltage(1.0), Mode::kVoltage, 1.0},
                       // Within max_bench_torque_current_a (2 A).
                       Driving{"TorqueCurrent", Torque(1.5),
                               Mode::kTorqueCurrent, 1.5}),
