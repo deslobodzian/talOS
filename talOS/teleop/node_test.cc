@@ -494,6 +494,7 @@ TEST(TeleopNode, DisabledRobotReleasesItsLanes) {
   EXPECT_EQ(lane_count(), count_after_release);
 }
 
+// REQ-CONTRACT-24
 TEST(TeleopNode, NonTeleopModeReleasesTeleopLane) {
   Sim sim = MakeSim(kRollerToml);
   auto& roller = sim.add<ConsumerNode<control::VelocityTarget>>("roller");
@@ -501,11 +502,29 @@ TEST(TeleopNode, NonTeleopModeReleasesTeleopLane) {
   SimHardware hw{sim};
   hw.enable();
 
-  // Autonomous enabled
+  // Armed and driving in teleop.
+  Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick()));
+  Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick(0, 0, 0, 1)));
+  ASSERT_TRUE(roller.seen.has_value());
+  ASSERT_TRUE(RollerLane(sim).has_value());
+  ASSERT_EQ(RollerLane(sim)->active, 1);
+
+  // Autonomous with the button still held, then neutral (which would arm
+  // an operator producer in a mode that it serves), then pressed again: the
+  // teleop lane itself stays released throughout, whatever the consumer's
+  // policy would select.
   const std::uint32_t kAutoEnabled =
       ds::kEnabled | ds::kAutonomous | ds::kDsAttached;
-  Push(hw, sim, DsPacket(kAutoEnabled, MakeStick(0, 0, 0, 1)));
-  EXPECT_FALSE(roller.seen.has_value());
+  const struct {
+    const char* step;
+    std::uint32_t buttons;
+  } kSteps[] = {{"held", 1}, {"neutral", 0}, {"pressed", 1}};
+  for (const auto& step : kSteps) {
+    SCOPED_TRACE(step.step);
+    Push(hw, sim, DsPacket(kAutoEnabled, MakeStick(0, 0, 0, step.buttons)));
+    ASSERT_TRUE(RollerLane(sim).has_value());
+    EXPECT_EQ(RollerLane(sim)->active, 0);
+  }
 }
 
 // REQ-SAFE-13
