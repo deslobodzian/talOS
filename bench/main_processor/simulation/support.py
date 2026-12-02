@@ -392,7 +392,8 @@ class Gap(NamedTuple):
 
 
 class HostFreezes:
-    """Attributes a span over its limit to the host only where it froze.
+    """Attributes a span over its limit to the host only where both the
+    probe and the graph stopped.
 
     Frozen time is the intersection of the probe's stalls and the graph's
     silences: the harness's own probe thread and every member of the graph
@@ -404,6 +405,14 @@ class HostFreezes:
     inside it is taken out; with an unqualified probe no time is frozen, and
     every such span is a product failure (fail closed). Spans are
     (start_ms, end_ms) on one time base.
+
+    Host-explained means only that the probe and the whole graph stopped
+    together. A product defect that exhausts the host itself (a leak driving
+    it into paging, realtime loops overrunning a small VM where the probe
+    shares their band, a restart storm saturating every core) stalls both and
+    is host-explained too, so the soak still fails on every host-explained
+    span; telling the two apart would need a third witness per frozen span
+    (the graph's CPU time did not advance, free memory was not low).
     """
 
     def __init__(self, probe_stalls, silences, qualified):
@@ -444,9 +453,11 @@ class HostFreezes:
             return None
         return ("[HOST_UNQUALIFIED] host unqualified: every other check passed, "
                 f"but {len(self.excused)} span(s) went over their limit only "
-                "while the host froze both the whole graph and the harness's "
-                "probe, each within its limit once that frozen time is taken "
-                "out:\n  " + "\n  ".join(g.describe() for g in self.excused))
+                "while the whole graph and the harness's probe stopped "
+                "together (a host freeze, or a defect exhausting the host: "
+                "not told apart), each within its limit once that frozen time "
+                "is taken out:\n  " + "\n  ".join(g.describe()
+                                                  for g in self.excused))
 
 
 def load_config(config):

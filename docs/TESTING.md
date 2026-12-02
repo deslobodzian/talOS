@@ -230,17 +230,6 @@ Where RULES.md 12 is read too broadly or too narrowly:
    the helper carries `no_macos_sanitizer` (its own unit test,
    `//talOS/process:host_qualification_test`, excepted); the Linux sanitizer
    legs and the per-push macOS job still run them.
-   The bench soak
-   ([`bench/main_processor/simulation`](../bench/main_processor/simulation/README.md))
-   qualifies its host per span instead: a span over its bound (an owner's
-   request gap, a resume) is host-explained only when, with the time in
-   which both its harness's realtime probe stalled and no graph member
-   recorded anything taken out, it is within the bound. The run then fails
-   as `[HOST_UNQUALIFIED]` once every other check has passed, and as a
-   product failure otherwise; an unqualified probe excuses nothing. It is
-   per span rather than a whole-run stall meter because the hosted macOS VM
-   freezes the whole graph several times in most runs, so a whole-run gate
-   would discard nearly every night's gap evidence.
    **[enforced: `tools/check_testing_rules.py` (CI lint job
    and `tools/prepush.sh` via `tools/source_lints.sh`) requires every
    `perf`-tagged C++ target to depend unconditionally on
@@ -249,6 +238,31 @@ Where RULES.md 12 is read too broadly or too narrowly:
    to record `[HOST_UNQUALIFIED]`), and every test depending on
    `//talOS/process:host_qualification` to carry `no_macos_sanitizer`; timed
    integration/e2e host preconditions remain review]**
+   The bench soak
+   ([`bench/main_processor/simulation`](../bench/main_processor/simulation/README.md))
+   qualifies its host per span instead. Its host probe, a harness thread,
+   wakes every 1 ms (in the time-constraint band on macOS, at the default
+   class on Linux), and frozen time is where the probe stalled and no graph
+   member recorded anything. A span over its bound (an owner's request gap,
+   a resume) that is within the bound once the frozen time inside it is
+   taken out fails the run as `[HOST_UNQUALIFIED]`, once every other check
+   has passed; any other span over its bound is a product failure, and an
+   unqualified probe excuses nothing. The label says only that the probe
+   and the whole graph stopped together for that time. It does not separate
+   a host freeze from a product defect that exhausts the host itself (a leak
+   driving the machine into paging, realtime loops overrunning a 3-vCPU VM
+   where the probe shares their band, a restart storm saturating every
+   core): those stall both and carry the same label. So a
+   `[HOST_UNQUALIFIED]` run is red, and treating one as green would need a
+   third witness for each frozen span: the graph processes' CPU time did not
+   advance across it, and free memory was not low. It is per span rather
+   than a whole-run stall meter because the hosted macOS VM freezes the
+   whole graph several times in most runs, so a whole-run gate would discard
+   nearly every night's gap evidence. **[enforced:
+   `//bench/main_processor/simulation:host_freezes_test` (frozen time is
+   the probe's stalls intersected with the graph's silences, the residual
+   judged against the bound, an unqualified probe excusing nothing); that
+   the soak judges each span through it remains review]**
 8. **Statistics over single samples.** A lateness or gap assertion uses the
    quantity the requirement names (the maximum inside a window, or a
    percentile over at least 50 samples), as

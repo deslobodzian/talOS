@@ -108,6 +108,15 @@ nothing. Neither half alone excuses a span: the probe can be held by the
 harness itself, and a silence of the whole graph with the probe running
 could be a product defect that blocks every process at once.
 
+`[HOST_UNQUALIFIED]` says only that the probe and every member stopped
+together for that time. It does not tell a host freeze from a product defect
+that exhausts the host itself, which stalls both at once and gets the same
+label: a leak driving the machine into paging, realtime loops overrunning a
+3-vCPU VM where the probe shares their time-constraint band, a restart storm
+saturating every core. Such a run is red like any other failure; treating
+one as green would need a third witness for each frozen span: the graph
+processes' CPU time did not advance across it, and free memory was not low.
+
 It prints the probe's scheduling class, wakes, stalls and longest stall, the
 session's graph silences and frozen spans, each owner's request-gap p99 and
 maximum and the mode-handoff active request counts. Failure artifacts are retained in the test's undeclared outputs,
