@@ -26,8 +26,9 @@ names why); only an attached tag counts.
   `--base REV` (tools/source_lints.sh passes CI's and prepush's), also a
   line the list at the merge base with REV lacks, or one whose count has
   risen since, so the list only shrinks (`baseline_growth`; a renamed
-  file's line moves at its count or lower); without it the comparison is
-  not made, and says so. A listed tag still counts, and every unattached
+  file's line moves at its count or lower); without it, or when the merge
+  base has no list (the change introduces it), the comparison is not
+  made, and says so. A listed tag still counts, and every unattached
   tag is printed. A robot repository (`--framework-catalogue`) has no list:
   its unattached tags are printed and count;
 - a SAFE or CONTRACT requirement, or any P0, with no tagged test and no
@@ -1726,7 +1727,10 @@ def baseline_growth(current, base, renames):
 def base_baseline(base):
     """(merge base, UNATTACHED's text there, {new path: old path} of the
     renames from it to the work tree) for `--base REV`; ValueError when git
-    cannot say. A list absent at the merge base is empty."""
+    cannot say. The text is None when the merge base has no list: the
+    branch introduces it, and its lines are held by the exact counts
+    alone. (The list is read at its one fixed path, so renaming it away
+    leaves no list, and every unattached tag fails.)"""
 
     def git(*args):
         proc = subprocess.run(["git", *args], capture_output=True)
@@ -1737,7 +1741,7 @@ def base_baseline(base):
 
     rev = git("merge-base", base, "HEAD").strip()
     text = (git("show", f"{rev}:{UNATTACHED}")
-            if git("ls-tree", rev, "--", UNATTACHED).strip() else "")
+            if git("ls-tree", rev, "--", UNATTACHED).strip() else None)
     fields = git("diff", "-M", "--name-status", "-z", rev, "--").split("\0")
     renames, i = {}, 0
     while i < len(fields) and fields[i]:
@@ -1839,7 +1843,7 @@ def trace(files, read, today, frameworks=(), base=None):
                     f"{path}:{line}: tag {req_id} is not attached to a test "
                     f"({UNATTACHED}:{number} lists {count} in this file)"
                     for line in unattached[(path, req_id)])
-        if base is not None:
+        if base is not None and base[1] is not None:
             _, base_text, renames = base
             failures.extend(baseline_growth(
                 baseline, parse_unattached_baseline(base_text)[0], renames))
@@ -1986,9 +1990,14 @@ def check(files, read, today, out=sys.stdout, frameworks=(), base=None):
               "".join(f"; tags of {path} accepted" for path in frameworks),
               file=out)
     if not frameworks:
-        print(f"trace: {UNATTACHED} " +
-              (f"compared with the list at {base[0][:12]}" if base else
-               "not compared with a base (no --base)"), file=out)
+        if not base:
+            note = "not compared with a base (no --base)"
+        elif base[1] is None:
+            note = (f"introduced since the base {base[0][:12]}: held by "
+                    f"its exact counts only")
+        else:
+            note = f"compared with the list at {base[0][:12]}"
+        print(f"trace: {UNATTACHED} {note}", file=out)
     return len(failures)
 
 

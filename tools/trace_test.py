@@ -1293,9 +1293,16 @@ class TagAttachmentTest(unittest.TestCase):
         self.assertEqual(trace.check(sorted(files), files.get, TODAY, out,
                                      base=("0" * 40, "", {})), 1)
         self.assertIn("is not in the list at the base", out.getvalue())
+        # A branch that introduces the list has none at its base: its lines
+        # are held by the exact counts alone, and the check says so.
+        out = io.StringIO()
+        self.assertEqual(trace.check(sorted(files), files.get, TODAY, out,
+                                     base=("0" * 40, None, {})), 0)
+        self.assertIn("introduced since the base", out.getvalue())
 
     # `--base`: the list at the merge base, and the renames since, come from
-    # git; the work tree's renames count, and no list at the base is empty.
+    # git; the work tree's renames count, and a base without the list has
+    # none (None), not an empty one.
     def test_the_base_list_and_renames_come_from_git(self):
         env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
@@ -1330,7 +1337,7 @@ class TagAttachmentTest(unittest.TestCase):
             rev, text, renames = trace.base_baseline("HEAD")
             with self.assertRaises(ValueError):
                 trace.base_baseline("no-such-revision")
-        self.assertEqual(first[1:], ("", {}))
+        self.assertEqual(first[1:], (None, {}))
         self.assertEqual((len(rev), text), (40, listed))
         self.assertEqual(renames, {"talOS/b_test.cc": "talOS/a_test.cc"})
 

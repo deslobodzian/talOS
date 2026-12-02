@@ -101,7 +101,9 @@ counts today though no case holds them are listed in
 `tools/trace_unattached.txt`, which only shrinks: with `--base <rev>`, which
 CI's lint job and `tools/prepush.sh` pass through `tools/source_lints.sh`, a
 line absent from the list at the merge base with `<rev>` or a count raised
-since fails (a renamed file's line moves at its count or lower)]**
+since fails (a renamed file's line moves at its count or lower); a change
+that introduces the list, absent at its merge base, is held by the exact
+counts alone, and the check says so]**
 
 - Every SAFE, CONTRACT, and P0 requirement has a tagged test at its cheapest
   tier or below, or names the bench procedure ([BENCH.md](BENCH.md)) or open
