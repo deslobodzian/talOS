@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import {demoDeclaredGraph, demoPacket, demoSystemGraph} from '../src/demo';
+import {DEMO_DICTIONARY_ID, DEMO_STREAM_ID, demoDeclaredGraph, demoPacket, demoSystemGraph} from '../src/demo';
 import {AlertLevel, ChannelKind, concatPages, dictionaryId, encodeDictionaryPages, encodeValuePages, rawFromDouble} from '../src/encode';
 import type {AlertLatch} from '../src/data/alerts';
 import {GRAPH_STALE_AFTER_MS, readingClock, sampleStale} from '../src/data/freshness';
@@ -33,6 +33,8 @@ class FakeSocket {
 }
 
 let playback: PlaybackState|null = null;
+// The fake clock's time when the newest playback state was posted.
+let playbackAt = 0;
 let system: SystemState|null = null;
 let lastManifest: SessionManifest|null = null;
 let frames: Snapshot[] = [];
@@ -42,8 +44,10 @@ let postedFrameChunks: {reset: boolean; count: number}[] = [];
 // The main thread's render cache, fed as studio.ts feeds it.
 const store = new TelemetryStore(cb => cb());
 function apply(m: Record<string, unknown>) {
-  if (m.type === 'playback') playback = m.state as PlaybackState;
-  else if (m.type === 'system') system = m as unknown as SystemState;
+  if (m.type === 'playback') {
+    playback = m.state as PlaybackState;
+    playbackAt = now;
+  } else if (m.type === 'system') system = m as unknown as SystemState;
   else if (m.type === 'manifest') {
     lastManifest = (m.manifest as SessionManifest|null) ?? null;
     if (m.manifest) store.pushManifest(m.manifest as SessionManifest);
@@ -177,6 +181,68 @@ test('a reconnect does not revive cached values as current', () => {
   binary(again, demoPacket(101n));
   advance(40);
   assert.equal(latestCurrent(), true);
+});
+
+// The bridge's heartbeat (bridge/telemetry.h, kHeartbeatNs, 100 ms) while the
+// producer is silent: a value page restamping the tick the client holds, with
+// that tick's sequence and timestamp and no channel in it.
+function heartbeat(held: bigint) {
+  const channels = 22;  // demo.ts DEMO_CHANNELS
+  return concatPages(encodeValuePages(
+      {streamId: DEMO_STREAM_ID, sequenceId: held,
+       timestampNs: 1000000000n + held * 20000000n,
+       dictionaryId: DEMO_DICTIONARY_ID, channelCount: channels},
+      {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0}, false, []));
+}
+
+// REQ-OPS-23: the reading clock runs from the arrival of the newest tick, not
+// of any message, so a telemetry node that stops while the bridge keeps the
+// socket open and heartbeating turns every reading stale STALE_AFTER_NS
+// (1 s, data/freshness.ts) after its last tick, and current again on the
+// next one.
+test('readings go stale when ticks stop while the bridge still heartbeats', () => {
+  const socket = connect();
+  binary(socket, demoPacket(0n));
+  binary(socket, demoPacket(1n));
+  const sentAt = now;
+  binary(socket, demoPacket(2n));
+  advance(40);
+  const sample = BigInt(frames.at(-1)!.timestamp_ns);
+  assert.equal(frames.at(-1)!.sequence_id, '2');
+  assert.equal(latestCurrent(), true);
+  // The instant the worker anchored tick 2: when its jitter buffer
+  // (history.ts, 10 ms) released it, on the next 4 ms worker tick.
+  const anchor = playbackAt - Number(BigInt(playback!.clock_ns!) - sample) / 1e6;
+  assert.ok(anchor >= sentAt + 10 && anchor <= sentAt + 14, `anchored at +${anchor - sentAt} ms`);
+  const invalid = playback!.stats.invalid;
+  let seen = playback, lastCurrent = 0, firstStale = Infinity;
+  let nextHeartbeat = now + 100;
+  while (now < anchor + 1500) {
+    if (now >= nextHeartbeat) {
+      binary(socket, heartbeat(2n));
+      nextHeartbeat += 100;
+    }
+    advance(4);
+    if (playback === seen) continue;
+    seen = playback;
+    const age = playbackAt - anchor;
+    assert.equal(BigInt(playback!.clock_ns!) - sample, BigInt(age) * 1000000n,
+                 `the posted clock at +${age} ms counts from the last tick`);
+    assert.equal(latestCurrent(), age < 1000, `current at +${age} ms`);
+    if (age < 1000) lastCurrent = age;
+    else firstStale = Math.min(firstStale, age);
+  }
+  // Posted at most every 33 ms (postPlayback), so on both sides of the bound.
+  assert.ok(lastCurrent >= 1000 - 40 && firstStale < 1000 + 40,
+            `last current +${lastCurrent} ms, first stale +${firstStale} ms`);
+  assert.equal(frames.at(-1)!.sequence_id, '2', 'a heartbeat is no new tick');
+  assert.equal(playback!.connection, 'live');
+  assert.equal(playback!.stats.invalid, invalid, 'each heartbeat decoded');
+
+  binary(socket, demoPacket(3n));
+  advance(40);
+  assert.equal(frames.at(-1)!.sequence_id, '3');
+  assert.equal(latestCurrent(), true, 'the next tick is current at once');
 });
 
 function text(socket: FakeSocket, data: string) {
