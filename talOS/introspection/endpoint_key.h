@@ -24,12 +24,34 @@ namespace talos::introspect::naming {
 // lint exempted into one it never checked, or the reverse; a changed
 // hardware_request, untargeted_outputs, operator_arming or
 // internal_driver_station hides an actuation-gating attribute.
-// kSourceFlagLatestOnly is not one: it is the loop's delivery detail, not an
-// endpoint attribute.
 inline constexpr std::uint32_t kEndpointKeyFlags =
     kSourceFlagExternal | kSourceFlagOptional | kSourceFlagObserver |
     kSourceFlagHardwareRequest | kSourceFlagUntargetedOutputs |
     kSourceFlagOperatorArming | kSourceFlagInternalDriverStation;
+// The flags deliberately left out of the key. kSourceFlagLatestOnly is how
+// the node's own loop delivers a watcher (no per-message callback, so only
+// the newest message per drain): it decides drop accounting and how much the
+// log records (the launcher's log budget), and the graph lint judges nothing
+// by it, so a run differing from its probe in it ran the graph the lint
+// judged.
+inline constexpr std::uint32_t kEndpointUnkeyedFlags = kSourceFlagLatestOnly;
+// Every kSourceFlag names.h declares. A flag added there is either an
+// endpoint attribute the lint judges (kEndpointKeyFlags, and a word in
+// detail::EndpointKeysText) or not (kEndpointUnkeyedFlags, with the reason):
+// add it here and to one of the two, or the asserts below fail.
+inline constexpr std::uint32_t kDeclaredSourceFlags =
+    kSourceFlagExternal | kSourceFlagOptional | kSourceFlagObserver |
+    kSourceFlagLatestOnly | kSourceFlagHardwareRequest |
+    kSourceFlagUntargetedOutputs | kSourceFlagOperatorArming |
+    kSourceFlagInternalDriverStation;
+static_assert((kEndpointKeyFlags & kEndpointUnkeyedFlags) == 0,
+              "a source flag is both in and out of the endpoint key: "
+              "choose one");
+static_assert((kEndpointKeyFlags | kEndpointUnkeyedFlags) ==
+                  kDeclaredSourceFlags,
+              "every declared source flag must be in kEndpointKeyFlags (an "
+              "attribute the live endpoint check compares) or in "
+              "kEndpointUnkeyedFlags (with the reason it is not compared)");
 
 // One endpoint (a topic end) as compared: its topic, kind (SENDER, WATCHER,
 // ...), message size, alignment and kEndpointKeyFlags. Not compared: the
