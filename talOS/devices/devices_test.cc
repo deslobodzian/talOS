@@ -517,8 +517,13 @@ TEST(Devices, ClampedCountRisesOncePerAdjustedCall) {
   EXPECT_EQ(twice.motor.clamped_count(), before + 2);
 }
 
-// REQ-SAFE-04
-TEST(Devices, MotorVoltageDutyPositionAndFeedforwardUseConfiguredLimits) {
+// REQ-SAFE-04, REQ-SAFE-43: every clamp holds on both sides. A demand or
+// feedforward beyond a bound goes out at that bound in its own mode and
+// counts once; one exactly at the bound goes out unchanged and does not
+// count. A missing side would not show on the robot as a smaller demand:
+// the gateway neutralizes an out-of-range request, so full reverse would
+// become stop, while SimHardware applies it as sent.
+TEST(Devices, EveryClampHoldsAtBothBounds) {
   struct Limited {
     explicit Limited(Node& node) : motor{node, "a"} {
       AllowUntargetedOutputs(node);
@@ -537,48 +542,80 @@ TEST(Devices, MotorVoltageDutyPositionAndFeedforwardUseConfiguredLimits) {
         case Mode::kPosition:
           motor.set_position(demand, ff);
           break;
+        case Mode::kTorqueCurrent:
+          motor.set_torque_current(demand);
+          break;
         default:
           motor.stop();
           break;
       }
     }
     Motor motor;
-    Mode mode = Mode::kDutyCycle;
-    double demand = -2;
+    Mode mode = Mode::kNeutral;
+    double demand = 0;
     double ff = 0;
   };
+  // Duty cycle +-1; voltage and feedforward +-6 V; velocity +-80 rps;
+  // position [-0.2, 0.3] rot (absolute frame, so no rezero); torque +-5 A.
   std::string toml{kRobotToml};
   toml.insert(toml.find("[subsystems.mech.motors.b]"),
               kAbsoluteFrame +
                   "max_voltage = 6\nmax_velocity_rps = 80\n"
                   "soft_limits = true\nreverse_limit_rot = -0.2\n"
-                  "forward_limit_rot = 0.3\n");
+                  "forward_limit_rot = 0.3\n"
+                  "foc = true\nmax_torque_current_a = 5\n");
   auto sim = Sim::FromToml(toml);
   auto& limited = sim.add<Limited>("mech");
   SimHardware hw{sim};
   hw.enable();
   sim.step(10ms);
-  EXPECT_DOUBLE_EQ(hw.motor_request("mech", "a").demand, -1);
-  limited.mode = Mode::kVoltage;
-  limited.demand = 12;
-  sim.step(10ms);
-  EXPECT_DOUBLE_EQ(hw.motor_request("mech", "a").demand, 6);
-  limited.mode = Mode::kVelocity;
-  limited.demand = -120;
-  limited.ff = -20;
-  sim.step(10ms);
-  EXPECT_DOUBLE_EQ(hw.motor_request("mech", "a").demand, -80);
-  EXPECT_DOUBLE_EQ(hw.motor_request("mech", "a").feedforward_v, -6);
-  limited.mode = Mode::kPosition;
-  limited.demand = -10;
-  limited.ff = 20;
-  limited.motor.rezero();
-  sim.step(10ms);
-  EXPECT_DOUBLE_EQ(hw.motor_request("mech", "a").demand, -0.2);
-  EXPECT_DOUBLE_EQ(hw.motor_request("mech", "a").feedforward_v, 6);
-  limited.ff = std::numeric_limits<double>::infinity();
-  sim.step(10ms);
-  EXPECT_EQ(hw.motor_request("mech", "a").mode, Mode::kNeutral);
+  struct Row {
+    const char* label;
+    Mode mode;
+    double demand;
+    double ff;
+    double sent;
+    double sent_ff;
+    std::uint64_t counted;
+  };
+  for (const Row& row : {
+           Row{"duty at +1", Mode::kDutyCycle, 1, 0, 1, 0, 0},
+           Row{"duty at -1", Mode::kDutyCycle, -1, 0, -1, 0, 0},
+           Row{"duty above +1", Mode::kDutyCycle, 2, 0, 1, 0, 1},
+           Row{"duty below -1", Mode::kDutyCycle, -2, 0, -1, 0, 1},
+           Row{"voltage at +6", Mode::kVoltage, 6, 0, 6, 0, 0},
+           Row{"voltage at -6", Mode::kVoltage, -6, 0, -6, 0, 0},
+           Row{"voltage above +6", Mode::kVoltage, 12, 0, 6, 0, 1},
+           Row{"voltage below -6", Mode::kVoltage, -12, 0, -6, 0, 1},
+           Row{"velocity at +80", Mode::kVelocity, 80, 0, 80, 0, 0},
+           Row{"velocity at -80", Mode::kVelocity, -80, 0, -80, 0, 0},
+           Row{"velocity above +80", Mode::kVelocity, 120, 0, 80, 0, 1},
+           Row{"velocity below -80", Mode::kVelocity, -120, 0, -80, 0, 1},
+           Row{"position at forward", Mode::kPosition, 0.3, 0, 0.3, 0, 0},
+           Row{"position at reverse", Mode::kPosition, -0.2, 0, -0.2, 0, 0},
+           Row{"position past forward", Mode::kPosition, 10, 0, 0.3, 0, 1},
+           Row{"position past reverse", Mode::kPosition, -10, 0, -0.2, 0, 1},
+           Row{"feedforward at +6", Mode::kVelocity, 0, 6, 0, 6, 0},
+           Row{"feedforward at -6", Mode::kVelocity, 0, -6, 0, -6, 0},
+           Row{"feedforward above +6", Mode::kVelocity, 0, 20, 0, 6, 1},
+           Row{"feedforward below -6", Mode::kVelocity, 0, -20, 0, -6, 1},
+           Row{"torque at +5", Mode::kTorqueCurrent, 5, 0, 5, 0, 0},
+           Row{"torque at -5", Mode::kTorqueCurrent, -5, 0, -5, 0, 0},
+           Row{"torque above +5", Mode::kTorqueCurrent, 5.5, 0, 5, 0, 1},
+           Row{"torque below -5", Mode::kTorqueCurrent, -80, 0, -5, 0, 1},
+       }) {
+    SCOPED_TRACE(row.label);
+    const std::uint64_t before = limited.motor.clamped_count();
+    limited.mode = row.mode;
+    limited.demand = row.demand;
+    limited.ff = row.ff;
+    sim.step(5ms);  // one tick
+    const auto a = hw.motor_request("mech", "a");
+    EXPECT_EQ(a.mode, row.mode);
+    EXPECT_EQ(a.demand, row.sent);
+    EXPECT_EQ(a.feedforward_v, row.sent_ff);
+    EXPECT_EQ(limited.motor.clamped_count() - before, row.counted);
+  }
 }
 
 // REQ-SAFE-03: DIO goes false and PWM off (no pulse) while disabled or after
@@ -1414,39 +1451,27 @@ TEST(Devices, TorqueCurrentGoesOutAsStatorAmperesOnSlotZero) {
   EXPECT_EQ(hw.motor_request("mech", "a").demand, 0.0);
 }
 
-// A torque-current demand is clamped to +-max_torque_current_a, and each
-// adjusted call counts once (the limit itself is not adjusted); a non-finite
-// one neutralizes that motor alone, and counts too.
+// A non-finite torque-current demand neutralizes that motor alone, and
+// counts as an adjusted call. Its bounds are in EveryClampHoldsAtBothBounds.
 // REQ-SAFE-43
-TEST(Devices, TorqueCurrentClampsToItsLimitAndNeutralizesNonFinite) {
+TEST(Devices, TorqueCurrentNonFiniteNeutralizesThatMotorAlone) {
   auto sim = Sim::FromToml(WithMotorAKeys(kTorqueKeys));
   auto& mech = sim.add<Torquer>("mech");
   SimHardware hw{sim};
   hw.enable();
   mech.amperes = 1;
   sim.step(10ms);
-  struct Row {
-    double amperes;
-    Mode mode;
-    double sent;
-    std::uint64_t counted;
-  };
   constexpr double kInf = std::numeric_limits<double>::infinity();
-  for (const Row& row :
-       {Row{5, Mode::kTorqueCurrent, 5, 0},
-        Row{-5, Mode::kTorqueCurrent, -5, 0},
-        Row{5.5, Mode::kTorqueCurrent, 5, 1},
-        Row{-80, Mode::kTorqueCurrent, -5, 1},
-        Row{std::numeric_limits<double>::quiet_NaN(), Mode::kNeutral, 0, 1},
-        Row{kInf, Mode::kNeutral, 0, 1}, Row{-kInf, Mode::kNeutral, 0, 1}}) {
-    SCOPED_TRACE(row.amperes);
+  for (const double amperes :
+       {std::numeric_limits<double>::quiet_NaN(), kInf, -kInf}) {
+    SCOPED_TRACE(amperes);
     const std::uint64_t before = mech.a.clamped_count();
-    mech.amperes = row.amperes;
+    mech.amperes = amperes;
     sim.step(5ms);  // one tick
     const auto a = hw.motor_request("mech", "a");
-    EXPECT_EQ(a.mode, row.mode);
-    EXPECT_EQ(a.demand, row.sent);
-    EXPECT_EQ(mech.a.clamped_count() - before, row.counted);
+    EXPECT_EQ(a.mode, Mode::kNeutral);
+    EXPECT_EQ(a.demand, 0.0);
+    EXPECT_EQ(mech.a.clamped_count() - before, 1u);
     EXPECT_EQ(hw.motor_request("mech", "b").mode, Mode::kVoltage);
   }
 }
