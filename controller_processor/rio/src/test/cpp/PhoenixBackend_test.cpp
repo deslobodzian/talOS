@@ -1679,6 +1679,7 @@ TEST_F(PhoenixBackendRecovery, AppliesConfiguredHardwareLimitSwitches) {
 // rotations, which the device compares after its SensorToMechanismRatio (so
 // a non-unity ratio leaves the thresholds as configured); and a motor
 // without soft limits has both disabled.
+// REQ-SAFE-48
 TEST_F(PhoenixBackendRecovery, AppliesConfiguredSoftLimits) {
   EnsureHal();
   hw::Config config;

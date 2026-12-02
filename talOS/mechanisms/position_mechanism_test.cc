@@ -2210,6 +2210,7 @@ stall_current_a = 20.0
 // feedforward is gravity_v * cos(2 pi (position - gravity_zero_rot)), so
 // with gravity_zero_rot = 0.25 it is +1 at 0.25, 0 at 0.0 and 0.5, and -1 at
 // 0.75.
+// REQ-DEV-48
 TEST(PositionMechanism, ArmGravityCountsFromGravityZero) {
   Rig tilt{"tilt", kParamsToml};
   tilt.Start();
@@ -2227,6 +2228,7 @@ TEST(PositionMechanism, ArmGravityCountsFromGravityZero) {
 
 // The configured gain slot goes out with every request, for motion magic
 // and plain position control alike.
+// REQ-DEV-48
 TEST(PositionMechanism, RequestsCarryTheConfiguredSlot) {
   Rig tilt{"tilt", kParamsToml};
   tilt.Start();
@@ -2334,6 +2336,7 @@ TEST(PositionMechanism, AtGoalDebounceEdges) {
 // at_goal's tolerance includes its bound: a lift exactly tolerance_rot (0.05)
 // from its goal of 0 is at goal after the debounce, on either side, and one
 // representable position further is not.
+// REQ-DEV-48
 TEST(PositionMechanism, AtGoalToleranceIncludesItsBound) {
   const double past = std::nextafter(0.05, 1.0);
   for (const double position_rot : {0.05, -0.05, past, -past}) {

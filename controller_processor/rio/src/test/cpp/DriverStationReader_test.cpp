@@ -805,6 +805,7 @@ TEST(DriverStationReader, SnapshotDecodesEveryHalControlWordBit) {
 // number, and an unknown one as no alliance and station 0: a swapped
 // alliance would run every autonomous path mirrored onto the other side of
 // the field.
+// REQ-CONTRACT-45
 TEST(DriverStationReader, SnapshotNamesEachHalAllianceStation) {
   HAL_Initialize(500, 0);
   struct ResetSim {
