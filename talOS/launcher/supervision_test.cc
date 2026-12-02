@@ -6832,10 +6832,14 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
       // s): the quiesced bridge must NOT be SIGKILLed at 500 ms.
       clock.HoldAt(start + 800ms);
       const uint64_t after_800 = passes.Started() + 2;
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return passes.Started() >= after_800;
-      });
+      if (!WaitFor(stop, [&] {
+            SupervisionWakeup::Wake();
+            return passes.Started() >= after_800;
+          })) {
+        ADD_FAILURE() << "no two supervision passes at 800 ms";
+      }
+      // The live manifest lags the supervision loop: a snapshot of another
+      // member needs that member running in the first wait, as case (c)'s.
       const auto mid_hw = ManifestRuns(ReadFile(live), "hardware_node");
       hw_alive_at_800ms =
           !mid_hw.empty() &&
@@ -6943,10 +6947,14 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
       }
       clock.HoldAt(start + kStopTimeout - 100ms);
       const uint64_t after_1900 = passes.Started() + 2;
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return passes.Started() >= after_1900;
-      });
+      if (!WaitFor(stop, [&] {
+            SupervisionWakeup::Wake();
+            return passes.Started() >= after_1900;
+          })) {
+        ADD_FAILURE() << "no two supervision passes at 1.9 s";
+      }
+      // The live manifest lags the supervision loop: a snapshot of another
+      // member needs that member running in the first wait, as case (c)'s.
       const auto mid_hw = ManifestRuns(ReadFile(live), "hardware_node");
       hw_alive_before_2s =
           !mid_hw.empty() &&
@@ -7017,11 +7025,23 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
     std::atomic<bool> session_done{false};
     std::jthread driver{[&](const std::stop_token& stop) {
       const testing::SteppedClock::ReleaseOnExit release_clock{clock};
+      // The live manifest is written by the launcher's writer thread, behind
+      // the supervision loop (ManifestWriter), and its first version lists
+      // alpha with no run yet: wait until it shows every member running, so
+      // the snapshot below reads this version or a newer one, and a member
+      // not running there has ended rather than not yet appeared.
       if (!WaitFor(stop, [&] {
-            const auto init_hw = ManifestRuns(ReadFile(live), "hardware_node");
-            return ReadLines(ready).size() == 3 &&
-                   Registered("hardware_node", session) && !init_hw.empty() &&
-                   init_hw.back().find("\"running\"") != std::string::npos;
+            if (ReadLines(ready).size() != 3 ||
+                !Registered("hardware_node", session))
+              return false;
+            const std::string init = ReadFile(live);
+            for (const char* name : {"hardware_node", "alpha", "beta"}) {
+              const auto runs = ManifestRuns(init, name);
+              if (runs.empty() ||
+                  runs.back().find("\"running\"") == std::string::npos)
+                return false;
+            }
+            return true;
           })) {
         ::kill(::getpid(), SIGTERM);
         return;
@@ -7035,10 +7055,12 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
       }
       clock.HoldAt(start + kBridgeStopTimeout - 50ms);
       const uint64_t after_450 = passes.Started() + 2;
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return passes.Started() >= after_450;
-      });
+      if (!WaitFor(stop, [&] {
+            SupervisionWakeup::Wake();
+            return passes.Started() >= after_450;
+          })) {
+        ADD_FAILURE() << "no two supervision passes at 450 ms";
+      }
       events_before_500ms = ReadLines(events);
       const std::string mid = ReadFile(live);
       const auto mid_hw = ManifestRuns(mid, "hardware_node");
