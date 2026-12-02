@@ -599,9 +599,15 @@ and pneumatics modules share it), then each other bus a motor or sensor
 names (a CANivore), in byte order. A config naming more than three buses
 besides `"rio"` is refused, and so is one naming two buses that differ only
 by case (`"Shooter"` and `"shooter"`, or `"RIO"` beside the implicit
-`"rio"`): Phoenix may resolve them to one bus, whose health and load would
+`"rio"`), or `"*"` (Phoenix's any CANivore) beside another bus but
+`"rio"`: Phoenix may resolve them to one bus, whose health and load would
 then be split over two slots. Names are never folded, since the wire
-carries them as written. Each State carries one slot, `sequence % count`
+carries them as written. Config load cannot tell a CANivore's name from
+its serial number, so spell each physical bus one way in a config: two
+spellings of one CANivore load as two buses, whose `/hw/status` slots each
+show part of its load and health; a CAN id used under both is not refused
+as a duplicate, and a remote sensor or followed motor under the other
+spelling is refused as on another bus. Each State carries one slot, `sequence % count`
 (`HealthSample::can_bus_index`, `can_bus_count`), with the bus's read state,
 utilization, bus-off and transmit-buffer-full counts, receive and transmit
 error counters (saturated at 255) and the failed reads since the

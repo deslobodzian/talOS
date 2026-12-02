@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -183,6 +185,48 @@ TEST(ConfigValidate, MxpPwmChannelsShareTheirDioPin) {
       const std::string what = error.what();
       for (const auto name : named) {
         EXPECT_NE(what.find(name), std::string::npos) << name << ": " << what;
+      }
+    }
+  }
+}
+
+// Phoenix opens the bus "*" as any CANivore, so beside a CANivore's own
+// name it may be the same bus spelled twice: a duplicate CAN id across the
+// two would pass, and its load and health would split over two /hw/status
+// slots. Config load refuses "*" beside any other bus but "rio", naming
+// both spellings and a device on each; "*" alone, or beside "rio", loads.
+// REQ-CONTRACT-17
+TEST(ConfigValidate, WildcardCanBusBesideANamedOneIsRefused) {
+  const auto on_buses = [](std::initializer_list<std::string_view> buses) {
+    Config c;
+    uint16_t id = 1;
+    for (const std::string_view bus : buses) {
+      MotorConfig m;
+      m.id = id;
+      m.name = "motor" + std::to_string(id);
+      m.can_id = id;
+      m.bus = bus;
+      c.motors.push_back(m);
+      ++id;
+    }
+    return c;
+  };
+  for (const auto& config :
+       {on_buses({"*"}), on_buses({"*", "rio"}), on_buses({"rio", "*", "*"})}) {
+    EXPECT_TRUE(IsValid(config));
+    EXPECT_NO_THROW(Validate(config));
+  }
+  for (const auto& config :
+       {on_buses({"*", "rio", "Shooter"}), on_buses({"Shooter", "rio", "*"})}) {
+    EXPECT_FALSE(IsValid(config));
+    try {
+      Validate(config);
+      ADD_FAILURE() << "\"*\" beside \"Shooter\" validated";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      for (const std::string_view named :
+           {"\"*\"", "\"Shooter\"", "motor1", "motor3"}) {
+        EXPECT_NE(what.find(named), std::string::npos) << named << ": " << what;
       }
     }
   }

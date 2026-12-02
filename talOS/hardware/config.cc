@@ -96,8 +96,9 @@ struct Hash {
 bool CanBusesImpl(const Config& c, CanBusList& out, bool throw_on_error) {
   // Each distinct bus with the first device naming it; "rio" is always
   // there. Names compare byte for byte, as the wire carries them, but two
-  // that differ only by case are refused: Phoenix may resolve both to one
-  // CANivore, whose load and health would then be split over two slots.
+  // that differ only by case, or "*" beside another CANivore's name, are
+  // refused: Phoenix may resolve both to one CANivore, whose load and health
+  // would then be split over two slots.
   constexpr std::size_t kCanDeviceCapacity =
       decltype(Config::motors)::kCapacity +
       decltype(Config::sensors)::kCapacity;
@@ -117,6 +118,19 @@ bool CanBusesImpl(const Config& c, CanBusList& out, bool throw_on_error) {
               std::string{first_device} + ") and \"" + std::string{bus} +
               "\" (" + std::string{device} +
               ") differ only by case; spell one bus one way");
+        }
+        return false;
+      }
+      // "*" is any CANivore to Phoenix, so beside a CANivore's own name it
+      // may be one bus spelled twice. ("RIO" was refused against "rio".)
+      if ((name == "*" || bus == "*") && name != "rio" && bus != "rio") {
+        if (throw_on_error) {
+          throw std::invalid_argument(
+              "CAN buses \"" + std::string{name} + "\" (" +
+              std::string{first_device} + ") and \"" + std::string{bus} +
+              "\" (" + std::string{device} +
+              ") may be one CANivore: \"*\" is any CANivore; name each "
+              "CANivore one way");
         }
         return false;
       }
