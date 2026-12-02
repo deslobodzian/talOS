@@ -876,6 +876,47 @@ class PidPortTest(unittest.TestCase):
                 self.assertIn("process id", problems[0])
 
     # REQ-DEV-25
+    def test_test_helpers_and_other_languages_are_scanned(self):
+        # Each was outside the scan: a suffix it did not read, a test name
+        # in another case, a helper named for neither test nor testing but
+        # a test rule's or testonly library's source.
+        line = "20000 + getpid() % 1000;"
+        cases = {
+            "pkg/ports_test.c": f"int n = {line}\n",
+            "pkg/fixture_ports.mm": f"int n = {line}\n",
+            "studio/src/bridge.test.ts":
+                "const n = 20000 + process.pid % 1000;\n",
+            "studio/src/url.test.ts":
+                "const url = `127.0.0.1:${process.pid}`;\n",
+            "rio/src/main/java/LinkTest.java":
+                "long n = 20000 + ProcessHandle.current().pid() % 1000;\n",
+            "tools/udp_harness.py":
+                "import os\nn = 20000 + os.getpid() % 1000\n",
+        }
+        for path, text in cases.items():
+            with self.subTest(path=path):
+                problems, scanned = run_pid_ports({path: text})
+                self.assertEqual(scanned, 1)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith(f"{path}:"), problems)
+        build = ('py_test(\n    name = "a_test",\n'
+                 '    srcs = ["a_test.py", "ports.py"],\n'
+                 '    data = glob(["data/*.sh"]),\n)\n'
+                 'cc_library(\n    name = "support",\n'
+                 '    testonly = True,\n    hdrs = ["//pkg:support.h"],\n)\n'
+                 'cc_library(\n    name = "lib",\n    srcs = ["lib.cc"],\n)\n')
+        problems, scanned = run_pid_ports({
+            "pkg/BUILD": build,
+            "pkg/ports.py": "import os\nn = 20000 + os.getpid() % 1000\n",
+            "pkg/support.h": f"int N() {{ return {line} }}\n",
+            "pkg/data/run.sh": "P=$(( 20000 + $$ % 1000 ))\n",
+            "pkg/lib.cc": f"int n = {line}\n",
+        })
+        self.assertEqual(scanned, 3)
+        self.assertEqual(sorted(p.split(":")[0] for p in problems),
+                         ["pkg/data/run.sh", "pkg/ports.py", "pkg/support.h"])
+
+    # REQ-DEV-25
     def test_pid_as_text_or_process_argument_passes(self):
         files = {
             "pkg/names_test.py":

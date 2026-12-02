@@ -35,12 +35,15 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
            imported from `sim_check`).
 
 3. No number from a process id (docs/TESTING.md §6.4), over every tracked
-   test source (`.py`, C/C++ and shell files outside third_party/ whose
-   name contains `test` or that sit under a `tests`, `testdata` or
-   `testing` directory). A process id is a call of `getpid`, `getppid` or
-   `gettid` (Python: also `get_native_id` and `current_process().pid`, in
-   any module or under any alias, `X = os.getpid` included; C/C++:
-   `syscall(SYS_getpid)` and its kin), shell `$$`, `$BASHPID` or `$PPID`,
+   test source outside third_party/: a Python, C, C++, Objective-C, Java,
+   JavaScript, TypeScript or shell file with `test`, `harness` or
+   `fixture` in any path component (any case), or named in srcs, hdrs,
+   data or main (literal or `glob`) of a test rule or `testonly` target.
+   A process id is a call of `getpid`, `getppid` or `gettid` (Python:
+   also `get_native_id` and `current_process().pid`, in any module or
+   under any alias, `X = os.getpid` included; C/C++:
+   `syscall(SYS_getpid)` and its kin; JavaScript `process.pid`; Java
+   `ProcessHandle.current().pid()`), shell `$$`, `$BASHPID` or `$PPID`,
    or a variable assigned one. Refused, outside comments and strings:
    - a process id as an operand of an arithmetic operator (`+`, `%`, `<<`,
      ..., augmented and unary forms; through parentheses and integer
@@ -48,7 +51,8 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
      `$[...]`, `let`, `expr`, a pipe to `bc` or `awk`);
    - one passed to a byte-order, seeding or division call (`htons`,
      `random.Random`, `srand`, `std::mt19937`, `divmod`, ...), used as the
-     port of a `(host, pid)` tuple or after a `:` in an f-string;
+     port of a `(host, pid)` tuple or after a `:` in an f-string or a
+     template literal;
    - a pid function named without being called or bound (`&getpid`,
      `partial(os.getpid)`, `getattr(os, "getpid")`): what it reaches
      cannot be followed.
@@ -57,7 +61,9 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
    a pid for a reason other than a port is listed with its reason in
    PID_ARITHMETIC_EXEMPTIONS; an entry matching no finding is a finding.
    Not seen: a pid that reaches a number through a call the lint does not
-   list (`int(str(pid)[-3:])`), a container or another file. An
+   list (`int(str(pid)[-3:])`), a container or another file; a helper
+   only a non-test library names, or that a test reaches through a label
+   the BUILD scan cannot resolve (a variable, a macro's own list). An
    unparsable Python test source that mentions a process id is a finding.
 
 4. A sanitizer opt-out gives its reason (docs/TESTING.md §8.5): every
@@ -79,6 +85,7 @@ Prints each finding; exits 1 on any finding, 0 when every target complies.
 """
 
 import ast
+import fnmatch
 import io
 import os
 import posixpath
@@ -108,8 +115,13 @@ STALL_METER_RE = re.compile(r"\bStallMeter\b")
 HOST_UNQUALIFIED_MARKER = "[HOST_UNQUALIFIED]"
 HOST_UNQUALIFIED_PROP = '"host_unqualified"'
 UNDECLARED_OUTPUTS_ENV = "TEST_UNDECLARED_OUTPUTS_DIR"
-PID_SOURCE_SUFFIXES = (".py", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".sh",
-                       ".bash")
+PID_SOURCE_SUFFIXES = (".py", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh",
+                       ".hpp", ".m", ".mm", ".java", ".js", ".mjs", ".cjs",
+                       ".ts", ".tsx", ".sh", ".bash")
+# A path component holding one of these words marks a test or its helper.
+_TEST_PATH_WORDS = ("test", "harness", "fixture")
+# Attributes of a test rule or testonly target that name its files.
+_TEST_FILE_ATTRS = ("srcs", "hdrs", "textual_hdrs", "data", "main")
 _C_PREPROCESSED_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp",
                             ".m", ".mm")
 # Python functions returning a process or thread id, by name in any module.
@@ -1394,13 +1406,57 @@ def _walk_statements(stmts, state):
     return modified
 
 
-def _is_test_source(path):
+def _test_build_files(files, read):
+    """Files that a test rule (a known test rule or one whose name ends in
+    `_test`) or a `testonly = True` target names in its srcs, hdrs, data or
+    main, string literals and `glob` patterns alike. A BUILD file that
+    cannot be read or parsed contributes nothing here; `check` reports
+    it."""
+    files_set = set(files)
+    found = set()
+    for path in files:
+        if path.startswith("third_party/") or not _is_build_file(path):
+            continue
+        try:
+            tree = ast.parse(read(path), filename=path)
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            continue
+        package = posixpath.dirname(path)
+        in_package = [f for f in files_set
+                      if f.startswith(package + "/" if package else "")]
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call):
+                continue
+            rule = _call_name(call.func) or ""
+            keywords = {k.arg: k.value for k in call.keywords if k.arg}
+            testonly = keywords.get("testonly")
+            if not (rule in KNOWN_TEST_RULES or rule.endswith("_test") or
+                    (isinstance(testonly, ast.Constant) and
+                     testonly.value is True)):
+                continue
+            for attr in _TEST_FILE_ATTRS:
+                for node in ast.walk(keywords.get(attr, ast.List(elts=[]))):
+                    if not (isinstance(node, ast.Constant) and
+                            isinstance(node.value, str)):
+                        continue
+                    if "*" in node.value:
+                        pattern = posixpath.join(package, node.value)
+                        found.update(f for f in in_package
+                                     if fnmatch.fnmatchcase(f, pattern))
+                        continue
+                    norm = _normalize_src_path(package, node.value)
+                    if norm in files_set:
+                        found.add(norm)
+    return found
+
+
+def _is_test_source(path, test_build_files=frozenset()):
     if (path.startswith("third_party/") or
             not path.endswith(PID_SOURCE_SUFFIXES)):
         return False
-    directory, base = posixpath.split(path)
-    return ("test" in base or
-            bool(set(directory.split("/")) & {"tests", "testdata", "testing"}))
+    return path in test_build_files or any(
+        word in part.lower()
+        for part in path.split("/") for word in _TEST_PATH_WORDS)
 
 
 def _call_name(func):
@@ -1731,7 +1787,8 @@ def _c_pid_lines(path, text):
                 word = _word_before(stripped, left - 1)[0]
             elif (left > 0 and stripped[left - 1] == "{" and end == "}"):
                 word, start = _word_before(stripped, left - 1)
-                if _c_callee(stripped, word, start) in _PID_NUMBER_SINKS:
+                if (_c_callee(stripped, word, start) in _PID_NUMBER_SINKS or
+                        stripped[max(0, left - 3):left] == ":${"):
                     hits.add(line_of(a0))
                     continue
             else:
@@ -1821,8 +1878,9 @@ def check_pid_ports(files, read, exemptions=None):
     problems = []
     used = set()
     scanned = 0
+    test_build_files = _test_build_files(files, read)
     for path in sorted(files):
-        if not _is_test_source(path):
+        if not _is_test_source(path, test_build_files):
             continue
         try:
             text = read(path)
