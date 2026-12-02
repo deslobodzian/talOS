@@ -255,7 +255,7 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
       addresses{};
   std::size_t address_count = 0;
   std::array<PinOwner, kMaxDioChannel + 1> dio_owners{};
-  uint32_t analog_mask = 0;
+  std::array<PinOwner, 8> analog_owners{};
   std::array<PinOwner, 20> pwm_owners{};
 
   const auto insert_id = [&](uint16_t id) {
@@ -279,16 +279,10 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     addresses[address_count++] = {bus, can};
     return true;
   };
-  const auto claim_channel = [](uint32_t& mask, int ch) {
-    const uint32_t bit = uint32_t{1} << static_cast<unsigned>(ch);
-    if ((mask & bit) != 0) return false;
-    mask |= bit;
-    return true;
-  };
   // `kind` `name`'s `key` = `channel` takes `owners[pin]`, the holder of
   // `pin_kind` `pin` ("DIO 18"), unless a device already holds it. One
-  // function for both tables, not a generic lambda: GCC 16 folds the two
-  // instantiations and reports the DIO table's subscript against the PWM one.
+  // function for every table, not a generic lambda: GCC 16 folds the
+  // instantiations and reports one table's subscript against another's.
   const auto claim_pin = [&](std::span<PinOwner> owners,
                              std::string_view pin_kind, int pin,
                              std::string_view kind, std::string_view name,
@@ -529,8 +523,9 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
       return refuse_key("analog input", ai.name.view(), "channel", ai.channel,
                         "is outside [0, 7]");
     }
-    if (!claim_channel(analog_mask, ai.channel)) {
-      return fail("duplicate analog channel");
+    if (!claim_pin(analog_owners, "AI", ai.channel, "analog input",
+                   ai.name.view(), "channel", ai.channel)) {
+      return false;
     }
   }
   for (const auto& enc : c.encoders) {

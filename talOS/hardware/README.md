@@ -156,8 +156,10 @@ DIO channel it shares (`hardware::MxpPwmSharedDio`, the HAL's
 |---|---|---|---|---|---|---|---|---|---|---|
 | shares the pin of DIO | 10 | 11 | 12 | 13 | 18 | 19 | 20 | 21 | 22 | 23 |
 
-PWM header channels 0-9 share no pin, and nor do analog inputs. A pin
-claimed twice is refused naming both devices and the pin: `PWM output
+PWM header channels 0-9 share no pin, and nor do analog inputs, which
+allow each analog channel at most one input. A pin claimed twice is
+refused naming both devices and the pin (`AI 7` for an analog channel):
+`PWM output
 'light' channel = 14 uses MXP pin DIO 18, which digital input 'home' also
 uses; the RoboRIO opens a pin as PWM or as DIO, not both`.
 

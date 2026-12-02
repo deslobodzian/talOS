@@ -152,13 +152,18 @@ TEST(ConfigValidate, MxpPwmChannelsShareTheirDioPin) {
   }
   EXPECT_EQ(refused_pairs, 5 * 10);
 
-  // Two claims of one pin of a kind are refused naming both devices too.
+  // Two claims of one pin of a kind, an analog input's included, are
+  // refused naming both devices too.
   Config two_dio;
   two_dio.digital_inputs.push_back({.id = 1, .name = "home", .dio = 18});
   two_dio.digital_outputs.push_back({.id = 2, .name = "light", .dio = 18});
   Config two_pwm;
   two_pwm.pwm_outputs.push_back({.id = 1, .name = "left", .channel = 14});
   two_pwm.pwm_outputs.push_back({.id = 2, .name = "right", .channel = 14});
+  Config two_analog;
+  two_analog.analog_inputs.push_back(
+      {.id = 1, .name = "pressure", .channel = 7});
+  two_analog.analog_inputs.push_back({.id = 2, .name = "range", .channel = 7});
   for (const auto& [config, named] :
        {std::pair{
             two_dio,
@@ -166,7 +171,10 @@ TEST(ConfigValidate, MxpPwmChannelsShareTheirDioPin) {
                 "digital input 'home'", "digital output 'light'", "DIO 18"}},
         std::pair{two_pwm,
                   std::array<std::string_view, 3>{
-                      "PWM output 'left'", "PWM output 'right'", "PWM 14"}}}) {
+                      "PWM output 'left'", "PWM output 'right'", "PWM 14"}},
+        std::pair{two_analog, std::array<std::string_view, 3>{
+                                  "analog input 'pressure'",
+                                  "analog input 'range'", "AI 7"}}}) {
     EXPECT_FALSE(IsValid(config));
     try {
       Validate(config);
