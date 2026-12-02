@@ -97,8 +97,9 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
    and a line with no hit left fails. With `--base REV`, a line that the
    list at the merge base with REV lacks, or whose count has risen since,
    fails too, so the list only shrinks (a renamed file's line moves at
-   its count or lower); without it, or when the merge base has no list,
-   the comparison is not made and the summary says so.
+   its count or lower). A merge base with no list holds no line, so
+   every line of a list the branch introduces fails under --base. Without
+   --base the comparison is not made and the summary says so.
 
 4. A sanitizer opt-out gives its reason (docs/TESTING.md §8.5): every
    `no_asan`, `no_tsan` or `no_macos_sanitizer` string in a tracked BUILD,
@@ -2167,9 +2168,9 @@ def pid_name_baseline_growth(current, base, renames=None):
 def pid_name_base(base):
     """({path: count} of PID_NAME_BASELINE at the merge base with `base`,
     {new path: old path} of the renames from it to the work tree) for
-    `--base REV`; ValueError when git cannot say. The dict is None when
-    the merge base has no list: the branch introduces it, and its lines
-    are held by the exact counts alone."""
+    `--base REV`; ValueError when git cannot say. A merge base with no
+    list holds no line, so every line of the work tree's list is growth:
+    the list cannot be introduced with hits in it under --base."""
 
     def git(*args):
         proc = subprocess.run(["git", *args], capture_output=True)
@@ -2180,7 +2181,7 @@ def pid_name_base(base):
 
     rev = git("merge-base", base, "HEAD").strip()
     if not git("ls-tree", rev, "--", PID_NAME_BASELINE).strip():
-        return None, {}
+        return {}, {}
     counts, errors = parse_pid_name_baseline(
         git("show", f"{rev}:{PID_NAME_BASELINE}"))
     if errors:
@@ -2697,15 +2698,10 @@ def main(argv=None):
         except ValueError as exc:
             print(exc)
             return 1
-        if base_counts is None:
-            growth = "not compared: the base has no list"
-        else:
-            current, _ = parse_pid_name_baseline(
-                read(PID_NAME_BASELINE) if PID_NAME_BASELINE in files
-                else "")
-            problems += pid_name_baseline_growth(current, base_counts,
-                                                 renames)
-            growth = "none added or raised since the base"
+        current, _ = parse_pid_name_baseline(
+            read(PID_NAME_BASELINE) if PID_NAME_BASELINE in files else "")
+        problems += pid_name_baseline_growth(current, base_counts, renames)
+        growth = "none added or raised since the base"
     sanitizer_problems, opt_outs = check_sanitizer_reasons(files, read)
     problems += sanitizer_problems
     for problem in problems:

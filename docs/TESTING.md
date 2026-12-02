@@ -313,8 +313,10 @@ Where RULES.md 12 is read too broadly or too narrowly:
    helpers returning a pid and constants naming the directory or the
    variable, of the same file) and fails on a file whose count differs
    from its line in `tools/pid_name_baseline.txt`, today's hits; with
-   `--base`, also on a line that list lacked or held lower at the merge
-   base; a name built through another file is review]**
+   `--base <rev>`, which CI's lint job and `tools/prepush.sh` pass through
+   `tools/source_lints.sh`, also on a line that list lacked or held lower
+   at the merge base with `<rev>` (a merge base without the list holds no
+   line); a name built through another file is review]**
 5. **Randomness is seeded and printed**, settable from the environment
    (`TALOS_SOAK_SEED`).
 6. **A wall-clock bound comes from a requirement.** A perf test or timed e2e
@@ -647,8 +649,9 @@ compiles against a workstation's installed package and fails in CI
 build, reads the build's `.d` files for it).
 `tools/prepush.sh`, the pre-push rung
 ([DEVELOPMENT.md §5](DEVELOPMENT.md#5-verification-ladder)), reproduces
-them. CI's source lints (test time, testing rules (`perf` host qualification
-and `e2e`/`soak` failure artifacts), links, TODO.md citations
+them. CI's source lints (test time, testing rules (`perf` host qualification,
+`e2e`/`soak` failure artifacts, no number or shared name from a process
+id, its pid-name baseline held to the diff base), links, TODO.md citations
 (`tools/check_todo_citations.py`), requirement trace, node test
 matrix, METHODOLOGY.md §13's `bazel_dep` table, `layers-src`
 (`tools/check_layers.py --source-only`), the wire codecs' byte order

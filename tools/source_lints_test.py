@@ -41,6 +41,10 @@ CLEAN = {
     "tools/lint_test_time_allowlist.txt": "",
     "tools/check_node_matrix_baseline.txt": "",
     "tools/wire_codecs.txt": "",
+    # One pid-derived shared name, baselined: the testing-rules step's
+    # --base case raises it.
+    "tools/pid_name_baseline.txt": "tools/pid_name_test.py 1\n",
+    "tools/pid_name_test.py": 'import os\na = f"/tmp/a_{os.getpid()}"\n',
     "tools/scaffold_testdata/README.md": "# Scaffold\n",
     "examples/README.md": "# Examples\n",
     "bench/main_processor/configuration/robot.toml":
@@ -198,6 +202,25 @@ class SourceLintsTest(unittest.TestCase):
                     {s: v for s, v in status.items() if s != step},
                     {s: "ok" for s in STEPS if s != step}, out)
                 self.assertEqual(code, 1, out)
+
+    # REQ-DEV-25: under --base the pid-name baseline only shrinks, so a
+    # commit that adds a hit and raises its line together passes the exact
+    # count alone and fails the testing-rules step only with --base.
+    def test_testing_rules_holds_the_pid_name_baseline_to_its_base(self):
+        self.commit({
+            "tools/pid_name_baseline.txt": "tools/pid_name_test.py 2\n",
+            "tools/pid_name_test.py":
+                'import os\na = f"/tmp/a_{os.getpid()}"\n'
+                'b = f"/tmp/b_{os.getpid()}"\n'})
+        code, status, out = self.lints()
+        self.assertEqual(status.get("testing-rules"), "ok", out)
+        code, status, out = self.lints("--base", self.base)
+        self.assertRegex(status.get("testing-rules", ""), r"^FAILED\b", out)
+        self.assertIn("tools/pid_name_test.py 2`, 1 at the base", out)
+        self.assertEqual(
+            {s: v for s, v in status.items() if s != "testing-rules"},
+            {s: "ok" for s in STEPS if s != "testing-rules"}, out)
+        self.assertEqual(code, 1, out)
 
     # REQ-DEV-25: commissioning diffs against --base; without one (prepush
     # with no origin/main and no upstream) the script says it did not run

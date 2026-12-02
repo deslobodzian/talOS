@@ -13,12 +13,17 @@
 #                code, no test retries (docs/TESTING.md §6.1, §8.1;
 #                exceptions in tools/lint_test_time_allowlist.txt, which
 #                may only shrink)
-#   testing-rules  tools/check_testing_rules.py: every perf target carries
-#                host qualification (docs/TESTING.md §6.7), every e2e/soak
-#                target preserves failure artifacts under
+#   testing-rules  tools/check_testing_rules.py [--base <rev>]: every perf
+#                target carries host qualification (docs/TESTING.md §6.7),
+#                every e2e/soak target preserves failure artifacts under
 #                TEST_UNDECLARED_OUTPUTS_DIR (docs/TESTING.md §8.2), no
-#                test computes a number from a process id (§6.4), and every
-#                sanitizer opt-out tag gives its reason (§8.5)
+#                test computes a number from a process id or names a
+#                shared path or namespace after one (§6.4; known names in
+#                tools/pid_name_baseline.txt), and every sanitizer opt-out
+#                tag gives its reason (§8.5); with --base,
+#                tools/pid_name_baseline.txt adds no line and raises no
+#                count since the merge base with <rev> (a base without
+#                the list holds none)
 #   links        tools/check_links.py: every relative markdown link and
 #                anchor resolves
 #   todo-citations  tools/check_todo_citations.py: every TODO.md entry a
@@ -93,7 +98,7 @@ lint() {  # lint NAME COMMAND...
 }
 
 lint test-time "$python" tools/lint_test_time.py
-lint testing-rules "$python" tools/check_testing_rules.py
+lint testing-rules "$python" tools/check_testing_rules.py ${base:+--base "$base"}
 lint links "$python" tools/check_links.py
 lint todo-citations "$python" tools/check_todo_citations.py
 lint trace "$python" tools/trace.py --check ${base:+--base "$base"}

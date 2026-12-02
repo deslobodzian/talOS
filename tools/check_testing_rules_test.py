@@ -1,5 +1,8 @@
 """Unit tests for tools/check_testing_rules.py (docs/TESTING.md §6.7, §8.2)."""
 
+import os
+import subprocess
+import tempfile
 import unittest
 
 try:
@@ -1207,6 +1210,50 @@ class PidNameTest(unittest.TestCase):
                 self.assertEqual(len(problems), 1, problems)
                 self.assertTrue(problems[0].startswith(
                     f"{checker.PID_NAME_BASELINE}: "), problems)
+
+    # REQ-DEV-25: a merge base without the list holds no line, so a branch
+    # that introduces the list with a line in it fails under --base, and
+    # one that introduces it empty (comments only) passes.
+    def test_a_base_without_the_list_holds_no_line(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("GIT_")}
+        env.update(HOME=tmp.name, GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t",
+                   GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@example.com")
+
+        def git(*args):
+            subprocess.run(["git", *args], cwd=tmp.name, env=env,
+                           check=True, capture_output=True)
+
+        git("init", "-q", "--template=")
+        git("commit", "-q", "--allow-empty", "-m", "base")
+        os.makedirs(os.path.join(tmp.name, "tools"))
+        with open(os.path.join(tmp.name, checker.PID_NAME_BASELINE), "w",
+                  encoding="utf-8") as f:
+            f.write("# header\npkg/a_test.cc 1\n")
+        git("add", ".")
+        git("commit", "-q", "-m", "list")
+        old_cwd, old_env = os.getcwd(), dict(os.environ)
+        try:
+            os.chdir(tmp.name)
+            os.environ.clear()
+            os.environ.update(env)
+            base, renames = checker.pid_name_base("HEAD~1")
+            here, _ = checker.pid_name_base("HEAD")
+        finally:
+            os.chdir(old_cwd)
+            os.environ.clear()
+            os.environ.update(old_env)
+        self.assertEqual(base, {})
+        self.assertEqual(here, {"pkg/a_test.cc": 1})
+        problems = checker.pid_name_baseline_growth(
+            {"pkg/a_test.cc": 1}, base, renames)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("not in the list at the base", problems[0])
+        self.assertEqual(checker.pid_name_baseline_growth({}, base), [])
 
 
 def sanitizer_build(tags_block, above_rule=""):
