@@ -188,8 +188,10 @@ until one holds, unless the motor's position frame is absolute.
 target policy and the `[[subsystems]]` list.
 [Configuration](../ARCHITECTURE.md#configuration).
 
-**Subsystem file.** `configuration/subsystems/<name>.toml`: the node's label,
-period, devices (`[motors.*]`) and parameters.
+**Subsystem file.** `subsystems/<name>.toml` beside `robot.toml`: the node's
+label, period, devices (`[motors.*]`) and parameters. In a robot repository
+`new_robot` makes, that is `subsystems/` at its root; in a robot inside
+talOS, `<robot>/main_processor/configuration/subsystems/`.
 [Configuration](../ARCHITECTURE.md#configuration).
 
 **Parameter.** A subsystem key the framework does not own; the node reads it
