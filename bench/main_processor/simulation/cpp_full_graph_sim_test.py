@@ -250,7 +250,15 @@ class CppFullGraphSimTest(unittest.TestCase):
                         self.assertEqual(value, "0", f"{field}: {last_status}")
 
                 # Both C++ actuator owners drive under teleop and return to
-                # neutral when disabled.
+                # neutral when the stick is released at 2.0 s, while teleop
+                # is still enabled (it ends at 2.3 s), and send only neutral
+                # from then to the end of the session. The release, not the
+                # disable, ends their driving: an owner still driving at the
+                # disable leaves a driving command in flight across it, which
+                # the gateway counts as rejected (REQ-SAFE-17), and the
+                # session is held above to no rejected command. Each node's
+                # disable with its input held is its node_test's
+                # Configured*ReleaseAndDisable.
                 swerve_reqs = [
                     (r["now_ms"], support.motor_requests(r)[drive_id])
                     for r in dump_jsonl(log_dump, session,
@@ -283,20 +291,17 @@ class CppFullGraphSimTest(unittest.TestCase):
                     f"motor did not drive in teleop "
                     f"({len(motor_reqs)} total requests)\n{diagnostics}")
 
-                swerve_tail_neutral = [
-                    t for t, req in swerve_reqs
-                    if t > swerve_active[-1] and req == support.NEUTRAL
-                ]
-                motor_tail_neutral = [
-                    t for t, req in motor_reqs
-                    if t > motor_active[-1] and req == support.NEUTRAL
-                ]
-                self.assertGreater(
-                    len(swerve_tail_neutral), 5,
-                    "swerve_module did not return to neutral after teleop")
-                self.assertGreater(
-                    len(motor_tail_neutral), 5,
-                    "motor did not return to neutral after teleop")
+                for owner, requests, active in (
+                        ("swerve_module", swerve_reqs, swerve_active),
+                        ("motor", motor_reqs, motor_active)):
+                    tail = [req for t, req in requests if t > active[-1]]
+                    self.assertGreater(
+                        len(tail), 5,
+                        f"{owner} sent {len(tail)} requests after the "
+                        "release")
+                    self.assertTrue(
+                        all(req == support.NEUTRAL for req in tail),
+                        f"{owner} did not return to neutral on the release")
 
                 # Physics simulator applied the commands and returned nonzero
                 # motor motion in /hw/state.
