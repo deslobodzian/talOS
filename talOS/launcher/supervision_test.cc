@@ -3209,8 +3209,8 @@ TEST(Supervision, GuardianKeepsNoLockHeldAtSpawn) {
 // its first WATCHDOG. A hung loop consequently cannot keep the unit healthy.
 // REQ-OPS-07
 TEST(Supervision, SendsReadyThenWatchdogDatagrams) {
-  const std::string path = "/tmp/tn_" + std::to_string(::getpid());
-  ::unlink(path.c_str());
+  const testing::SocketDir socket_dir;
+  const std::string path = socket_dir.Path("notify");
   const int socket = ::socket(AF_UNIX, SOCK_DGRAM, 0);
   ASSERT_GE(socket, 0);
   sockaddr_un address{};
@@ -3259,8 +3259,8 @@ TEST(Supervision, SendsReadyThenWatchdogDatagrams) {
 // sent by the loop itself, fails it.
 // REQ-OPS-07
 TEST(Supervision, AStalledLoopStopsFeedingTheServiceWatchdog) {
-  const std::string path = "/tmp/tw_" + std::to_string(::getpid());
-  ::unlink(path.c_str());
+  const testing::SocketDir socket_dir;
+  const std::string path = socket_dir.Path("notify");
   const int socket = ::socket(AF_UNIX, SOCK_DGRAM, 0);
   ASSERT_GE(socket, 0);
   sockaddr_un address{};
@@ -3368,8 +3368,8 @@ TEST(Supervision, AStalledLoopStopsFeedingTheServiceWatchdog) {
 // beats after supervision the 24 holds alone leave 1.44 s of silence.
 // REQ-OPS-07
 TEST(Supervision, SessionEndFeedsTheServiceWatchdogUntilTheFinalManifest) {
-  const std::string path = "/tmp/te_" + std::to_string(::getpid());
-  ::unlink(path.c_str());
+  const testing::SocketDir socket_dir;
+  const std::string path = socket_dir.Path("notify");
   const int socket = ::socket(AF_UNIX, SOCK_DGRAM, 0);
   ASSERT_GE(socket, 0);
   sockaddr_un address{};
@@ -3471,8 +3471,8 @@ TEST(Supervision, SessionEndFeedsTheServiceWatchdogUntilTheFinalManifest) {
 // fails it. Once the pipe closes the session end pings again.
 // REQ-OPS-07
 TEST(Supervision, AHungSessionEndStopsFeedingTheServiceWatchdog) {
-  const std::string path = "/tmp/th_" + std::to_string(::getpid());
-  ::unlink(path.c_str());
+  const testing::SocketDir socket_dir;
+  const std::string path = socket_dir.Path("notify");
   const int socket = ::socket(AF_UNIX, SOCK_DGRAM, 0);
   ASSERT_GE(socket, 0);
   sockaddr_un address{};
@@ -4936,8 +4936,8 @@ TEST(Supervision, NextSupervisionWakeSelectsEarliestActiveTerm) {
 // after its first pass.
 // REQ-OPS-07, REQ-OPS-45
 TEST(Supervision, WatchdogAloneWakesTheLoop) {
-  const std::string path = "/tmp/tw_wake_" + std::to_string(::getpid());
-  ::unlink(path.c_str());
+  const testing::SocketDir socket_dir;
+  const std::string path = socket_dir.Path("notify");
   const int sock = ::socket(AF_UNIX, SOCK_DGRAM, 0);
   ASSERT_GE(sock, 0);
   sockaddr_un address{};
@@ -7884,8 +7884,8 @@ TEST(Supervision, GuardianIgnoresSighupAndStillKillsOrphanGroup) {
 // overflowing, or malformed WATCHDOG_USEC values instead of turning them into a
 // <= 0 watchdog interval busy-spin, and accepts valid values >= 2 us.
 TEST(Supervision, ServiceNotifierRejectsInvalidOrTinyWatchdogUsec) {
-  const std::string sock_path = "/tmp/twp_" + std::to_string(::getpid());
-  ::unlink(sock_path.c_str());
+  const testing::SocketDir socket_dir;
+  const std::string sock_path = socket_dir.Path("notify");
   const int sock = ::socket(AF_UNIX, SOCK_DGRAM, 0);
   ASSERT_GE(sock, 0);
   sockaddr_un addr{};

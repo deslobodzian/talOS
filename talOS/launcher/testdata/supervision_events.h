@@ -15,18 +15,61 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include "talOS/launcher/spawn.h"
 #include "talOS/launcher/supervision_policy.h"
 
 namespace talos::launcher::testing {
+
+// A directory of its own for a test's AF_UNIX sockets, removed with
+// everything in it when this goes: a random mkdtemp name under TEST_TMPDIR
+// when a socket there fits sun_path (108 bytes; 104 on macOS), else under
+// /tmp, since a sandboxed TEST_TMPDIR can be longer than that. Its random
+// name, not the process id, keeps concurrent tests apart (docs/TESTING.md
+// §6.4).
+class SocketDir {
+ public:
+  // The longest socket name Path() is given here.
+  static constexpr std::size_t kMaxName = 16;
+
+  SocketDir() {
+    const char* tmp = std::getenv("TEST_TMPDIR");
+    std::string base = tmp != nullptr ? tmp : "";
+    constexpr std::size_t kTemplate = sizeof("/tsXXXXXX/") - 1;
+    if (base.empty() ||
+        base.size() + kTemplate + kMaxName >= sizeof(sockaddr_un::sun_path))
+      base = "/tmp";
+    std::string pattern = base + "/tsXXXXXX";
+    if (::mkdtemp(pattern.data()) == nullptr)
+      throw std::runtime_error("cannot make a socket directory in " + base);
+    dir_ = pattern;
+  }
+  ~SocketDir() {
+    std::error_code ignored;
+    std::filesystem::remove_all(dir_, ignored);
+  }
+  SocketDir(const SocketDir&) = delete;
+  SocketDir& operator=(const SocketDir&) = delete;
+
+  // A socket path in this directory; `name` is at most kMaxName bytes.
+  std::string Path(std::string_view name) const {
+    if (name.size() > kMaxName)
+      throw std::invalid_argument("socket name too long: " + std::string{name});
+    return dir_ + "/" + std::string{name};
+  }
+
+ private:
+  std::string dir_;
+};
 
 // The supervision loop's passes, as its service watchdog sees them: the
 // launcher sends WATCHDOG=1 to $NOTIFY_SOCKET at the start of every pass
@@ -37,10 +80,6 @@ namespace talos::launcher::testing {
 class SupervisionPasses {
  public:
   SupervisionPasses() {
-    static int serial = 0;
-    path_ = "/tmp/tsp_" + std::to_string(::getpid()) + "_" +
-            std::to_string(serial++);
-    ::unlink(path_.c_str());
     fd_ = ::socket(AF_UNIX, SOCK_DGRAM, 0);
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
@@ -55,7 +94,6 @@ class SupervisionPasses {
   ~SupervisionPasses() {
     ::unsetenv("NOTIFY_SOCKET");
     ::close(fd_);
-    ::unlink(path_.c_str());
   }
   SupervisionPasses(const SupervisionPasses&) = delete;
   SupervisionPasses& operator=(const SupervisionPasses&) = delete;
@@ -73,7 +111,8 @@ class SupervisionPasses {
   }
 
  private:
-  std::string path_;
+  SocketDir dir_;
+  std::string path_ = dir_.Path("passes");
   int fd_{-1};
   uint64_t started_{0};
 };

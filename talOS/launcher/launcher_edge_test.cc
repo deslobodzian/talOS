@@ -199,10 +199,6 @@ std::string WriteDescribingStub(std::string_view tag, std::string_view node,
 class NotifyCapture {
  public:
   NotifyCapture() {
-    static int serial = 0;
-    path_ = "/tmp/tle_notify_" + std::to_string(::getpid()) + "_" +
-            std::to_string(serial++);
-    ::unlink(path_.c_str());
     fd_ = ::socket(AF_UNIX, SOCK_DGRAM, 0);
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -221,7 +217,6 @@ class NotifyCapture {
     ::unsetenv("WATCHDOG_USEC");
     ::unsetenv("NOTIFY_SOCKET");
     if (fd_ >= 0) ::close(fd_);
-    ::unlink(path_.c_str());
   }
 
   NotifyCapture(const NotifyCapture&) = delete;
@@ -247,7 +242,8 @@ class NotifyCapture {
   }
 
  private:
-  std::string path_;
+  testing::SocketDir dir_;
+  std::string path_ = dir_.Path("notify");
   int fd_{-1};
 };
 
