@@ -4,6 +4,7 @@
 // launcher_adversarial_process_test.cc (the integration lane).
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstdlib>
@@ -88,6 +89,73 @@ TEST(LauncherAdversarial, LoadBundleHandlesFilesystemErrorsAndPathTraversal) {
     std::string error;
     EXPECT_FALSE(LoadBundle(options, error)) << hostile_manifests[i];
     EXPECT_FALSE(error.empty());
+  }
+
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// REQ-OPS-25: a bundle is a directory with a bundle_manifest.toml (every
+// talos_bundle writes one). --bundle names a missing directory, a file, a
+// directory without a manifest, or a manifest that is a directory or a
+// dangling link each with its own refusal, and an access error on the
+// manifest is refused with its reason.
+TEST(LauncherAdversarial, ABundleWithoutAReadableManifestIsRefusedForWhy) {
+  const fs::path dir = FreshDir("bundle_manifest_kinds");
+  const auto refusal = [](const fs::path& bundle) {
+    LauncherOptions options;
+    options.bundle_dir = bundle.string();
+    std::string error;
+    EXPECT_FALSE(LoadBundle(options, error)) << bundle;
+    EXPECT_TRUE(options.config_path.empty()) << bundle;
+    return error;
+  };
+
+  EXPECT_EQ(refusal(dir / "absent"),
+            "bundle directory does not exist: " + (dir / "absent").string());
+  std::ofstream{dir / "file"} << "hello\n";
+  EXPECT_EQ(refusal(dir / "file"),
+            "bundle path is not a directory: " + (dir / "file").string());
+
+  // A directory holding a config but no manifest is not a bundle.
+  const fs::path bare = dir / "bare";
+  fs::create_directories(bare / "config");
+  std::ofstream{bare / "config" / "robot.toml"} << "[robot]\n";
+  EXPECT_EQ(refusal(bare),
+            "not a talOS bundle: no bundle_manifest.toml in " + bare.string());
+
+  const fs::path as_dir = dir / "manifest_dir";
+  fs::create_directories(as_dir / "bundle_manifest.toml");
+  EXPECT_EQ(refusal(as_dir), (as_dir / "bundle_manifest.toml").string() +
+                                 " is not a regular file");
+
+  const fs::path dangling = dir / "dangling";
+  fs::create_directories(dangling);
+  fs::create_symlink(dangling / "gone.toml", dangling / "bundle_manifest.toml");
+  EXPECT_EQ(refusal(dangling), (dangling / "bundle_manifest.toml").string() +
+                                   " is a symlink to a file that does not "
+                                   "exist");
+
+  // Permission checks do not bind root.
+  if (geteuid() != 0) {
+    const fs::path sealed = dir / "sealed";
+    fs::create_directories(sealed);
+    std::ofstream{sealed / "bundle_manifest.toml"} << "bundle_version = 1\n";
+    fs::permissions(sealed, fs::perms::owner_read);
+    EXPECT_EQ(refusal(sealed), "cannot access " +
+                                   (sealed / "bundle_manifest.toml").string() +
+                                   ": Permission denied");
+    fs::permissions(sealed, fs::perms::owner_all);
+
+    const fs::path unreadable = dir / "unreadable";
+    fs::create_directories(unreadable);
+    std::ofstream{unreadable / "bundle_manifest.toml"}
+        << "bundle_version = 1\n";
+    fs::permissions(unreadable / "bundle_manifest.toml", fs::perms::none);
+    EXPECT_TRUE(
+        refusal(unreadable)
+            .starts_with("cannot read " +
+                         (unreadable / "bundle_manifest.toml").string()));
   }
 
   std::error_code ec;

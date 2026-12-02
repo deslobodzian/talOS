@@ -136,117 +136,136 @@ bool LoadBundle(LauncherOptions& options, std::string& error) {
     options.bundle_dir = ".";
   }
 
+  // status() reports a missing path both as file_type::not_found and in `ec`,
+  // so not_found is read before `ec` is taken for an access error.
   const std::filesystem::path root{options.bundle_dir};
-  const bool root_is_dir = std::filesystem::is_directory(root, ec);
+  const auto root_status = std::filesystem::status(root, ec);
+  if (root_status.type() == std::filesystem::file_type::not_found) {
+    error = "bundle directory does not exist: " + options.bundle_dir;
+    return false;
+  }
   if (ec) {
     error = "cannot access bundle directory " + options.bundle_dir + ": " +
             ec.message();
     return false;
   }
-  if (!root_is_dir) {
-    error = "bundle directory does not exist: " + options.bundle_dir;
+  if (!std::filesystem::is_directory(root_status)) {
+    error = "bundle path is not a directory: " + options.bundle_dir;
     return false;
   }
 
+  // Every talos_bundle writes a manifest: a directory without one is not a
+  // bundle.
   const std::filesystem::path manifest_path = root / kBundleManifest;
-  const bool has_manifest = std::filesystem::is_regular_file(manifest_path, ec);
+  const auto manifest_status = std::filesystem::status(manifest_path, ec);
+  if (manifest_status.type() == std::filesystem::file_type::not_found) {
+    std::error_code link_ec;
+    if (std::filesystem::is_symlink(manifest_path, link_ec)) {
+      error = manifest_path.string() +
+              " is a symlink to a file that does not exist";
+    } else {
+      error = "not a talOS bundle: no " + std::string{kBundleManifest} +
+              " in " + options.bundle_dir;
+    }
+    return false;
+  }
   if (ec) {
     error = "cannot access " + manifest_path.string() + ": " + ec.message();
     return false;
   }
-  if (has_manifest) {
-    toml::table manifest;
-    try {
-      manifest = toml::parse_file(manifest_path.string());
-    } catch (const toml::parse_error& e) {
-      error = "cannot read " + manifest_path.string() + ": " +
-              std::string{e.description()};
-      return false;
-    }
+  if (!std::filesystem::is_regular_file(manifest_status)) {
+    error = manifest_path.string() + " is not a regular file";
+    return false;
+  }
+  toml::table manifest;
+  try {
+    manifest = toml::parse_file(manifest_path.string());
+  } catch (const toml::parse_error& e) {
+    error = "cannot read " + manifest_path.string() + ": " +
+            std::string{e.description()};
+    return false;
+  }
 
-    if (options.config_path.empty()) {
-      if (auto config = manifest["config_path"].value<std::string>()) {
+  if (options.config_path.empty()) {
+    if (auto config = manifest["config_path"].value<std::string>()) {
+      std::filesystem::path resolved;
+      if (!ResolveBundleSubpath(root, *config, "config_path", manifest_path,
+                                resolved, error)) {
+        return false;
+      }
+      options.config_path = resolved.string();
+    }
+  }
+  options.bundle_config_sha256 =
+      manifest["config_sha256"].value_or(std::string{});
+  options.bundle_git_revision =
+      manifest["git_revision"].value_or(std::string{});
+  options.bundle_git_dirty = manifest["git_dirty"].value_or(false);
+  options.bundle_talos_git_revision =
+      manifest["talos_git_revision"].value_or(std::string{});
+  options.bundle_talos_git_dirty = manifest["talos_git_dirty"].value_or(false);
+
+  if (const auto* nodes = manifest["nodes"].as_array()) {
+    for (const auto& entry : *nodes) {
+      const auto* node = entry.as_table();
+      if (node == nullptr) continue;
+      const auto name = (*node)["name"].value<std::string>();
+      if (!name) continue;
+      std::vector<std::string> keys{*name};
+      if (const auto* targets = (*node)["targets"].as_array()) {
+        for (const auto& target : *targets) {
+          if (auto label = target.value<std::string>()) keys.push_back(*label);
+        }
+      }
+      if (const auto binary = (*node)["binary"].value<std::string>()) {
         std::filesystem::path resolved;
-        if (!ResolveBundleSubpath(root, *config, "config_path", manifest_path,
+        if (!ResolveBundleSubpath(root, *binary, "nodes.binary", manifest_path,
                                   resolved, error)) {
           return false;
         }
-        options.config_path = resolved.string();
+        const std::string path = resolved.string();
+        for (const auto& key : keys) {
+          options.binary_overrides[key] = path;
+        }
       }
     }
-    options.bundle_config_sha256 =
-        manifest["config_sha256"].value_or(std::string{});
-    options.bundle_git_revision =
-        manifest["git_revision"].value_or(std::string{});
-    options.bundle_git_dirty = manifest["git_dirty"].value_or(false);
-    options.bundle_talos_git_revision =
-        manifest["talos_git_revision"].value_or(std::string{});
-    options.bundle_talos_git_dirty =
-        manifest["talos_git_dirty"].value_or(false);
+  }
 
-    if (const auto* nodes = manifest["nodes"].as_array()) {
-      for (const auto& entry : *nodes) {
-        const auto* node = entry.as_table();
-        if (node == nullptr) continue;
-        const auto name = (*node)["name"].value<std::string>();
-        if (!name) continue;
-        std::vector<std::string> keys{*name};
-        if (const auto* targets = (*node)["targets"].as_array()) {
-          for (const auto& target : *targets) {
-            if (auto label = target.value<std::string>())
-              keys.push_back(*label);
-          }
-        }
-        if (const auto binary = (*node)["binary"].value<std::string>()) {
-          std::filesystem::path resolved;
-          if (!ResolveBundleSubpath(root, *binary, "nodes.binary",
-                                    manifest_path, resolved, error)) {
-            return false;
-          }
-          const std::string path = resolved.string();
-          for (const auto& key : keys) {
-            options.binary_overrides[key] = path;
-          }
+  if (const auto* studio = manifest["studio"].as_table()) {
+    const auto bridge = (*studio)["bridge"].value<std::string>();
+    const auto webroot = (*studio)["webroot"].value<std::string>();
+    if (!bridge || !webroot) {
+      error = manifest_path.string() +
+              ": [studio] needs both `bridge` and `webroot`";
+      return false;
+    }
+    std::filesystem::path resolved_bridge;
+    if (!ResolveBundleSubpath(root, *bridge, "[studio].bridge", manifest_path,
+                              resolved_bridge, error)) {
+      return false;
+    }
+    std::filesystem::path resolved_webroot;
+    if (!ResolveBundleSubpath(root, *webroot, "[studio].webroot", manifest_path,
+                              resolved_webroot, error)) {
+      return false;
+    }
+    const std::string path = resolved_bridge.string();
+    options.binary_overrides[std::string{kStudioBridgeName}] = path;
+    if (const auto* targets = (*studio)["targets"].as_array()) {
+      for (const auto& target : *targets) {
+        if (auto label = target.value<std::string>()) {
+          options.binary_overrides[*label] = path;
         }
       }
     }
-
-    if (const auto* studio = manifest["studio"].as_table()) {
-      const auto bridge = (*studio)["bridge"].value<std::string>();
-      const auto webroot = (*studio)["webroot"].value<std::string>();
-      if (!bridge || !webroot) {
-        error = manifest_path.string() +
-                ": [studio] needs both `bridge` and `webroot`";
-        return false;
-      }
-      std::filesystem::path resolved_bridge;
-      if (!ResolveBundleSubpath(root, *bridge, "[studio].bridge", manifest_path,
-                                resolved_bridge, error)) {
-        return false;
-      }
-      std::filesystem::path resolved_webroot;
-      if (!ResolveBundleSubpath(root, *webroot, "[studio].webroot",
-                                manifest_path, resolved_webroot, error)) {
-        return false;
-      }
-      const std::string path = resolved_bridge.string();
-      options.binary_overrides[std::string{kStudioBridgeName}] = path;
-      if (const auto* targets = (*studio)["targets"].as_array()) {
-        for (const auto& target : *targets) {
-          if (auto label = target.value<std::string>()) {
-            options.binary_overrides[*label] = path;
-          }
-        }
-      }
-      options.bundle_has_studio = true;
-      const auto abs_webroot = std::filesystem::absolute(resolved_webroot, ec);
-      if (ec) {
-        error = "cannot resolve studio webroot " + resolved_webroot.string() +
-                ": " + ec.message();
-        return false;
-      }
-      options.bundle_studio_webroot = abs_webroot.lexically_normal().string();
+    options.bundle_has_studio = true;
+    const auto abs_webroot = std::filesystem::absolute(resolved_webroot, ec);
+    if (ec) {
+      error = "cannot resolve studio webroot " + resolved_webroot.string() +
+              ": " + ec.message();
+      return false;
     }
+    options.bundle_studio_webroot = abs_webroot.lexically_normal().string();
   }
 
   if (options.config_path.empty()) {
