@@ -1022,10 +1022,21 @@ test('a subsystems widget with a node filter shows every named node', () => {
 // the minimum is low enough for two there too, and every row still fits.
 // Computed from the page's box sizes, which the page writes as the custom
 // properties drive.css lays out with; a browser screenshot verifies it.
+// The exact figures are the ones studio/README.md states.
 test('the 2026 lists fit their cells at 1366x768 and 1280x720', () => {
   const subsystems = LAYOUT.widgets.find(w => w.kind === 'subsystems')!;
   const checks = LAYOUT.widgets.find(w => w.kind === 'checks')!;
   assert.equal(checks.kind, 'checks');
+  const stated = [
+    {page: {width: 1366, height: 768}, nodes: {columns: 2, rows: 10}, checks: 12},
+    {page: {width: 1280, height: 720}, nodes: {columns: 2, rows: 9}, checks: 10}];
+  for (const {page, nodes, checks: checkFit} of stated) {
+    const size = `${page.width}x${page.height}`;
+    const nodeFit = listColumns(LAYOUT, subsystems.at, page, METRICS.node_column);
+    assert.deepEqual({columns: nodeFit.columns, rows: nodeFit.rows}, nodes, `${size}: subsystems`);
+    assert.equal(listRowsFit(LAYOUT, checks.at, page, METRICS.check_column), checkFit,
+                 `${size}: pre-match checks`);
+  }
   for (const page of [{width: 1366, height: 768}, {width: 1280, height: 720}]) {
     const size = `${page.width}x${page.height}`;
     const nodeRows = listRowsFit(LAYOUT, subsystems.at, page, METRICS.node_column);
