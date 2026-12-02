@@ -374,7 +374,7 @@ of them its Python runtime), and a first launch would pay the charge of
 every file it runs or loads inside the launcher's per-probe `--describe`
 deadline ([below](#supervision-and-service-recovery)), every probe at once;
 a probe that missed its deadline on the Mac mini right after a build is in
-[BENCH_RESULTS.md](BENCH_RESULTS.md#2026-11-13) (MAC-2).
+[BENCH_RESULTS.md](BENCH_RESULTS.md#2026-11-13).
 
 So `install` and `rollback` run every member of the bundle they are about to
 select once, one at a time, from its final path: each `[[nodes]]` binary of
@@ -396,7 +396,7 @@ socket or registry row, so the warm-up touches no hardware and no network
 and can run beside a running robot. On the Mac mini it took about 11 s for
 the 2026 robot's 14-member bundle, 58 native libraries (about 4.5 s without
 them), and the first `--describe-only` after it 0.4 to 0.5 s idle
-([BENCH_RESULTS.md](BENCH_RESULTS.md#2026-11-13): DEPLOY-10, MAC-2). A
+([BENCH_RESULTS.md](BENCH_RESULTS.md#2026-11-13): DEPLOY-10). A
 member that exits nonzero, or is still running after 60 s (then its process group is killed),
 is a `deploy: warning: warm-up: <name>: ...` line and the command still
 succeeds: the [graph check](#graph-check) that follows judges the members. The warm-up's last line counts what finished, members that

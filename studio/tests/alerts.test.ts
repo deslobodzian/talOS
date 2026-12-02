@@ -128,7 +128,7 @@ function fallbackText(channel: string, level: AlertLevel): string {
   return leaf.slice(`alert_${alertLevelName(level)}_`.length).replace(/_/g, ' ');
 }
 
-// REQ-OPS-20 (OBS-6, RESET-4), REQ-OPS-55: the alerts whose name does not say
+// REQ-OPS-20, REQ-OPS-55: the alerts whose name does not say
 // what to do carry their own text in Studio and on /drive, not the name alone:
 // a protocol mismatch, a hardware fault and a configuration refused while
 // enabled on /hw/status, and operator arming disarmed on /teleop/status and on

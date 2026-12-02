@@ -23,7 +23,7 @@ cc_library(
 )
 
 # Private header target for node.cc's implementation_deps so talOS/node/access.h
-# never enters downstream robot-node compile sandboxes (ARCH-2 / RULES.md 2).
+# never enters downstream robot-node compile sandboxes (RULES.md 2).
 cc_library(
     name = "access_hdr",
     hdrs = ["access.h"],
@@ -37,7 +37,7 @@ cc_library(
 # The node authoring API: talos::Node, Subscription, Publisher, StateMachine,
 # talos::Run and TALOS_NODE. Generic: no hardware (see //talOS/devices).
 # Internal framework deps stay in implementation_deps so their headers are
-# excluded from downstream robot-node compile sandboxes (ARCH-2 / RULES.md 2).
+# excluded from downstream robot-node compile sandboxes (RULES.md 2).
 cc_library(
     name = "node",
     srcs = ["node.cc"],

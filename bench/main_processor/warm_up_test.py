@@ -3,7 +3,7 @@ in turn, before install's graph check and before anything is selected.
 
 It is checked on bundles of stubs that record each run. On macOS each newly
 written executable's first exec costs about 100 ms, and seconds under
-parallel load (TODO.md MAC-2), and every installed stub is a new file. So a
+parallel load (docs/BENCH_RESULTS.md, 2026-11-13), and every installed stub is a new file. So a
 stub runs under the default 60 s bound, except in the one case that waits
 out a short bound: there every member has already run once from its
 installed path, so only the stub that never exits can reach it."""

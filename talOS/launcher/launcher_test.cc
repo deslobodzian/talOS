@@ -287,7 +287,7 @@ speed_rps = 40.0
   EXPECT_EQ(findings[0].subject, "shooter");
 }
 
-// ARCH-3: a misspelled parameter used to load and leave the node on its
+// A misspelled parameter would otherwise load and leave the node on its
 // fallback. A key no node's describe reports reading is an error naming its
 // file and the nearest read key; framework sections, an array read by
 // element, an empty table read inside, nested and array-of-table keys and
@@ -3801,7 +3801,7 @@ void WriteOldFormatSession(const std::string& dir, uint64_t id,
   log.write(reinterpret_cast<const char*>(&old_version), sizeof old_version);
 }
 
-// OBS-1: sessions that ran no match are removed before older ones that did,
+// Sessions that ran no match are removed before older ones that did,
 // or that this build cannot classify, oldest first by the start time their
 // manifests record, whatever the directories' modification times say (a
 // tool reading or touching one moves them).

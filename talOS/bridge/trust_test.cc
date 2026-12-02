@@ -2305,7 +2305,7 @@ TEST(HardwareNodeTrustTest,
   EXPECT_EQ(TimedOutMask(node, recover_us + owner_timeout_us + 1), 0b11u);
 }
 
-// REQ-OPS-20 (OBS-6, RESET-4): alert_error_hardware_fault is active only while
+// REQ-OPS-20: alert_error_hardware_fault is active only while
 // State is fresh, configured is true, and kHardwareFault is set;
 // alert_error_config_refused_enabled is active only while State is fresh,
 // configured is false, and the gateway refused configuration because the robot

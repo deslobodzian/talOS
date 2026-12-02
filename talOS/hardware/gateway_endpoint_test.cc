@@ -810,7 +810,7 @@ TEST(Endpoint, PartialOrRejectedTransferKeepsTheActiveConfig) {
   EXPECT_TRUE(gateway.Accept(Request(gateway), 1, now_us));
 }
 
-// REQ-SAFE-21, REQ-OPS-20 (TODO.md RESET-4): pushing a changed configuration
+// REQ-SAFE-21, REQ-OPS-20: pushing a changed configuration
 // while the robot is enabled returns kBackendFailed with the reason telling the
 // drive team to disable to accept the new configuration, without changing the
 // wire protocol version or ConfigAckPayload layout.

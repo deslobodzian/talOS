@@ -972,7 +972,8 @@ TEST(InputReplay, StopsAtOrRefusesDamageByWhenItsLostRecordsWereFed) {
     const std::uint64_t head = offsets[0];
     // Damage both the tick and its send so a send is actually lost in the
     // stretch starting at `head` (damaging only the tick leaves all sends
-    // contiguous in sequence order, which LOG-29(a) proves lossless).
+    // contiguous in sequence order, which is no loss: see
+    // WritersDamageCoveredByReadersReplaysInFull).
     DamageRecord(path, offsets[0]);
     DamageRecord(path, offsets[1]);
     const RecordedSession session{dir};
@@ -2801,7 +2802,7 @@ TEST(InputReplay, SessionManifestParsesPerRunLogArrays) {
   EXPECT_FALSE(fields.nodes[3].recorder_failed_logs.has_value());
 }
 
-// LOG-29(a): a writer's damaged stretch is no loss when an intact accepted
+// A writer's damaged stretch is no loss when an intact accepted
 // send follows it (ignoring refused sends with aux != 0) and readers' logs
 // hold every sequence in [from, to).
 // REQ-OPS-14
@@ -2898,7 +2899,7 @@ TEST(InputReplay, WritersDamageCoveredByReadersReplaysInFull) {
   }
 }
 
-// LOG-29(b): an open damaged stretch in a reader or writer log carries across
+// An open damaged stretch in a reader or writer log carries across
 // contiguous segment boundaries and closes on the next intact receipt/send in
 // a later segment; a missing middle segment refuses rather than closing it.
 // REQ-OPS-14
@@ -3117,7 +3118,7 @@ TEST(InputReplay, DamagedStretchClosesAcrossContiguousSegmentBoundary) {
   }
 }
 
-// LOG-29(c): a complete, exited writer log holding [0, max_seq] rescues a
+// A complete, exited writer log holding [0, max_seq] rescues a
 // capped, manifest-marked, or gapped reader log for non-replayed topics, while
 // an incomplete writer (missing EXIT, truncated, gapped, capped, or missing a
 // sequence) or a topic watched live by the replayed program still
@@ -3283,7 +3284,7 @@ TEST(InputReplay, CompleteWriterRescuesCappedMarkedOrGappedReader) {
   }
 }
 
-// LOG-29(d): merging by (topic, sequence) fails closed with ReplayError naming
+// Merging by (topic, sequence) fails closed with ReplayError naming
 // the topic and sequence when two records share (topic, sequence) with
 // differing payload or publish_time_ns, or when a single log observes a
 // non-monotonic sequence (e.g. a segment re-created outside a launcher session
@@ -3558,7 +3559,7 @@ TEST(InputReplay, AllowCappedClampsLateExitWhenSegmentZeroRotatedOut) {
   std::filesystem::remove_all(out);
 }
 
-// LOG-29(c): an unconsumed IncompleteLogHeader file or a manifest-listed
+// An unconsumed IncompleteLogHeader file or a manifest-listed
 // missing/unexited/capped/failed writer run must prevent writer_complete from
 // falsely rescuing a capped or gapped reader. REQ-OPS-14
 TEST(InputReplay, MissingOrIncompleteRestartedWriterDoesNotRescueReader) {
@@ -3661,7 +3662,7 @@ TEST(InputReplay, MissingOrIncompleteRestartedWriterDoesNotRescueReader) {
   }
 }
 
-// LOG-28: an inconsistent manifest with log_gap: true and gap_logs: [] still
+// An inconsistent manifest with log_gap: true and gap_logs: [] still
 // fails closed as a member-wide log_gap mark on an unexited log. REQ-OPS-14
 TEST(InputReplay, InconsistentLogGapTrueWithEmptyGapLogsFailsClosed) {
   const std::string dir = TempDir("inconsistent_empty_gap_logs");
@@ -3690,7 +3691,7 @@ TEST(InputReplay, InconsistentLogGapTrueWithEmptyGapLogsFailsClosed) {
   std::filesystem::remove_all(out);
 }
 
-// LOG-29(a)/(b): a MESSAGE/SEND record with a mismatched payload size must not
+// A MESSAGE/SEND record with a mismatched payload size must not
 // close an open damaged stretch. REQ-OPS-14
 TEST(InputReplay, WrongPayloadSizeRecordDoesNotCloseOpenStretch) {
   const std::string dir = TempDir("wrong_payload_stretch");
