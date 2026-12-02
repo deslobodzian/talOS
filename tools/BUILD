@@ -535,6 +535,7 @@ py_test(
     size = "small",
     srcs = ["prepush_test.py"],
     data = [
+        "check_commissioning.py",
         "check_copy_lock.sh",
         "check_host_includes.py",
         "check_robot_repository.sh",

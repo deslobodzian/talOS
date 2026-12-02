@@ -1,14 +1,19 @@
 """Fails a commit that commissions a robot or changes a physical CAN address.
 
     python3 tools/check_commissioning.py --base <rev>   # from the workspace
+    python3 tools/check_commissioning.py --unpushed
 
 RULES.md 4: an agent never sets `commissioned = true` or changes a physical
 CAN id (or moves a device to another CAN bus, which changes its physical CAN
 address) in a robot config; a person does that at the robot
 (docs/BRINGUP.md "Human commissioning"). This checks each commit in
 `<rev>..HEAD` (requiring shared history with `<rev>`, a merged branch's commits
-included) on its own. For every robot config (below) that commit changes, it
-reads the parent and commit blobs directly from git
+included) on its own; with `--unpushed`, each commit reachable from HEAD that
+no remote-tracking branch holds; with no remote-tracking branch at all it
+exits 2, since nothing then shows which commits are new (talOS's own whole
+history holds config changes older than this rule). For every robot config
+(below) that commit changes, it reads the parent and commit blobs directly
+from git
 (`git cat-file blob`), parses both as TOML 1.0 with `tomllib` (failing closed
 on invalid UTF-8, TOML parse errors, or non-regular file modes), and reports
 any addition, change or removal of:
@@ -88,7 +93,8 @@ Accepted bounds:
 
 Prints each finding as `<commit> <file>: <what>`; exits 1 when there is one,
 2 on a usage, environment or git error. CI's lint job and tools/prepush.sh run
-it through tools/source_lints.sh --base. CI's base covers every commit the
+it through tools/source_lints.sh --base; prepush runs it with `--unpushed`
+itself when it has no base (no origin/main and no upstream). CI's base covers every commit the
 event adds (a pull request's or topic branch's merge base with main; on
 main, the previous tip, or after a force push its merge base with HEAD),
 and the job fails, naming why, when no such base exists
@@ -640,14 +646,25 @@ def commit_findings(pinned, commit, parents, reach=None):
     return out
 
 
-def check(base):
-    """Every finding in base..HEAD (with shared history) not covered by a trailer."""
+def check(base=None):
+    """Every finding not covered by a trailer in base..HEAD (with shared
+    history), or with no base in the commits reachable from HEAD that no
+    remote-tracking branch holds (CannotCheck when there is none)."""
     pinned = pinned_git()
-    git("merge-base", base, "HEAD")
+    if base is None:
+        if not git("for-each-ref", "--count=1", "refs/remotes"):
+            raise CannotCheck(
+                "--unpushed: no remote-tracking branch shows which commits "
+                "are new; fetch origin/main or set an upstream, or pass "
+                "--base <rev>")
+        commits = ["HEAD", "--not", "--remotes"]
+    else:
+        git("merge-base", base, "HEAD")
+        commits = [f"{base}..HEAD"]
     reach = Reach(pinned)
     found = []
     for entry in git("rev-list", "--parents", "--reverse",
-                     f"{base}..HEAD").splitlines():
+                     *commits).splitlines():
         commit, *parents = entry.split()
         trailer = git("log", "-1",
                       f"--format=%(trailers:key={TRAILER},valueonly)",
@@ -661,8 +678,11 @@ def check(base):
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--base", required=True,
-                        help="check the commits since the merge base with this")
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--base",
+                       help="check the commits since the merge base with this")
+    which.add_argument("--unpushed", action="store_true",
+                       help="check the commits on no remote-tracking branch")
     args = parser.parse_args(argv)
     try:
         found = check(args.base)

@@ -99,7 +99,11 @@ header describes each: `test-time`, `testing-rules`, `links`, `trace`
 `layers-src` (`tools/check_layers.py --source-only`), `commissioning`) and
 `tools/format.sh --check`
 on the branch's diff against its merge base with `origin/main`, as CI's
-clang-format job, then `bazel build //...`, then `tools/check_host_includes.py`
+clang-format job (with neither `origin/main` nor an upstream, format checks
+every file, and a `commissioning` step of its own,
+`tools/check_commissioning.py --unpushed`, judges the commits on no
+remote-tracking branch, and fails when there is no remote-tracking branch
+at all, since nothing then shows which commits are new), then `bazel build //...`, then `tools/check_host_includes.py`
 on the `.d` file of every compile in that build, cache hits included (no
 compile read a header from the host's include tree but the C library's,
 the kernel's or the C++ standard library's), then `bazel test //...` with no

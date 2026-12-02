@@ -26,7 +26,11 @@
 # lints CI's "Source lints (no Bazel)" job runs, each described in its
 # header: test-time, testing-rules, links, trace, node-matrix, deps,
 # layers-src, and commissioning against format's base, not run when format
-# checks every file; under a second),
+# checks every file; under a second), commissioning only when format checks
+# every file (tools/check_commissioning.py --unpushed: the commits on no
+# remote-tracking branch; FAILED, naming the cause, when there is no
+# remote-tracking branch at all, since nothing then shows which commits are
+# new: fetch origin/main or set an upstream),
 # format
 # (tools/format.sh --check: clang-format 18 on the C/C++ files changed since
 # the merge base with origin/main, else with the upstream, else every file;
@@ -72,8 +76,9 @@
 # (see <log>)`, `prepush: <step> SKIPPED (<reason>)`, tidy's `NOT RUN`
 # above); logs stay in a
 # directory under ${TMPDIR:-/tmp}. A commit without the tool a step runs
-# (source_lints.sh, format.sh, tidy.sh, check_robot_repo_scaffold.sh,
-# test_rio_in_the_loop.py, sanitizer_lane.sh) has that
+# (source_lints.sh, check_commissioning.py, format.sh, tidy.sh,
+# check_robot_repo_scaffold.sh, test_rio_in_the_loop.py, sanitizer_lane.sh)
+# has that
 # step SKIPPED, unless --ref names another commit than the checkout's HEAD,
 # the upstream it goes to (if any) lacks the tool too, none of its ancestors
 # had it, and it shares history with origin/main: then it predates the
@@ -354,8 +359,10 @@ else
 fi
 
 # CI's source lints, from the commit's own script (CI runs the same one).
-# Its commissioning lint diffs against format's base; with none, it does
-# not run.
+# Its commissioning lint diffs against format's base. With none, it does
+# not run, and the commissioning step judges the commits on no
+# remote-tracking branch instead; with no remote-tracking branch at all,
+# nothing shows which commits are new, and that step fails naming why.
 if [ -f "$wt/tools/source_lints.sh" ]; then
   lint_base=()
   [ "${diff_base[0]}" = --base ] && lint_base=("${diff_base[@]}")
@@ -364,6 +371,14 @@ if [ -f "$wt/tools/source_lints.sh" ]; then
     ${lint_base[@]+"${lint_base[@]}"} || true
 else
   no_tool source-lints tools/source_lints.sh
+fi
+if [ "${diff_base[0]}" != --base ]; then
+  if [ -f "$wt/tools/check_commissioning.py" ]; then
+    run_step commissioning python3 tools/check_commissioning.py --unpushed ||
+      true
+  else
+    no_tool commissioning tools/check_commissioning.py
+  fi
 fi
 if [ -f "$wt/tools/format.sh" ]; then
   run_step format bash tools/format.sh --check "${diff_base[@]}" || true
