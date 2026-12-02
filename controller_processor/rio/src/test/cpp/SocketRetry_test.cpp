@@ -16,11 +16,11 @@
 #include <utility>
 #include <vector>
 
-#include "DriverStationSampler.h"
 #include "LoopConsole.h"
 #include "RioLog.h"
 #include "SocketLinkTick.h"
 #include "driver_station/driver_station.h"
+#include "driver_station/sampler.h"
 #include "hardware/endpoint.h"
 #include "hardware/gateway.h"
 #include "hardware/messages.h"
@@ -738,7 +738,7 @@ class FaultingEndpoint {
 
 // Drives talos::rio::TickSocketLink() (Robot.cpp's production socket-loss tick
 // path) with a real Gateway, real Endpoint, real loopback UDP companion, real
-// SocketRetry, and real DriverStationSampler without NetComm or wall-clock
+// SocketRetry, and real driver_station::Sampler without NetComm or wall-clock
 // sleeps.
 struct SocketLinkHarness {
   static constexpr uint64_t kBootId = 0x1020'3040'5060'7081ULL;
@@ -811,7 +811,7 @@ struct SocketLinkHarness {
   talos::hardware::Gateway gateway;
   FaultingEndpoint endpoint;
   SocketRetry socket_retry;
-  talos::rio::DriverStationSampler ds_sampler;
+  talos::driver_station::Sampler ds_sampler;
   talos::rio::RioLog log;
   talos::rio::LoopConsole loop_console{log};
   std::array<uint8_t, talos::protocol::kMaxPayloadSize> ds_buffer{};

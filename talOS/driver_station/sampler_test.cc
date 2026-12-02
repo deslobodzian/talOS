@@ -43,7 +43,7 @@ Tick RunTick(Sampler& sampler, uint32_t flags, uint64_t now_us,
 // its own tick, and the cadence restarts from it. A sampler that sent every
 // tick, or held a mode change to the next 20 ms, fails here.
 // REQ-RT-13, REQ-SAFE-10
-TEST(DriverStationSampler, SendsOnAModeChangeAndEverySamplePeriodOnly) {
+TEST(Sampler, SendsOnAModeChangeAndEverySamplePeriodOnly) {
   static_assert(kSamplePeriodUs == 4 * kPeriodUs);
   Sampler sampler;
   std::vector<uint64_t> sent;
@@ -70,7 +70,7 @@ TEST(DriverStationSampler, SendsOnAModeChangeAndEverySamplePeriodOnly) {
 // the tick that observes it, and that tick sends it, stamped with the tick's
 // time and the gateway's boot id.
 // REQ-SAFE-10
-TEST(DriverStationSampler, EachListedTransitionStartsANewGeneration) {
+TEST(Sampler, EachListedTransitionStartsANewGeneration) {
   const std::vector<uint32_t> steps{
       kTeleopEnabled,                      // enable in teleop
       kTeleopDisabled,                     // disable
@@ -103,7 +103,7 @@ TEST(DriverStationSampler, EachListedTransitionStartsANewGeneration) {
 // the closed socket, and the first packet after it carries the generation the
 // last one did.
 // REQ-SAFE-10
-TEST(DriverStationSampler, ASameModeLinkDropKeepsTheGeneration) {
+TEST(Sampler, ASameModeLinkDropKeepsTheGeneration) {
   Sampler sampler;
   uint64_t now_us = kStartUs;
   const Tick before = RunTick(sampler, kTeleopEnabled, now_us);
@@ -121,7 +121,7 @@ TEST(DriverStationSampler, ASameModeLinkDropKeepsTheGeneration) {
 // A first tick near clock zero still sends; a backward clock step does not
 // underflow into a send.
 // REQ-RT-13
-TEST(DriverStationSampler, FirstTickSendsAndABackwardClockDoesNot) {
+TEST(Sampler, FirstTickSendsAndABackwardClockDoesNot) {
   Sampler sampler;
   EXPECT_TRUE(RunTick(sampler, 0, 5'000).sent);
   EXPECT_FALSE(RunTick(sampler, 0, 1'000).sent);
@@ -132,7 +132,7 @@ TEST(DriverStationSampler, FirstTickSendsAndABackwardClockDoesNot) {
 // cadence then counts from the send that succeeded. A second RevertSample()
 // with no Sample() between undoes nothing more.
 // REQ-RT-13, REQ-SAFE-10
-TEST(DriverStationSampler, AFailedModeChangeSendRetriesAtOnce) {
+TEST(Sampler, AFailedModeChangeSendRetriesAtOnce) {
   Sampler sampler;
   ASSERT_TRUE(RunTick(sampler, kTeleopEnabled, kStartUs).sent);
   const uint64_t switch_us = kStartUs + kPeriodUs;
@@ -153,7 +153,7 @@ TEST(DriverStationSampler, AFailedModeChangeSendRetriesAtOnce) {
 // reverted, or the socket closed during it) is a new generation of A, sent at
 // once though its mode matches the last packet's.
 // REQ-SAFE-10, REQ-SAFE-14, REQ-RT-13
-TEST(DriverStationSampler, AnUndeliveredBounceSendsTheNewGenerationAtOnce) {
+TEST(Sampler, AnUndeliveredBounceSendsTheNewGenerationAtOnce) {
   for (const bool reverted : {true, false}) {
     SCOPED_TRACE(reverted ? "B reverted" : "B on a closed socket");
     Sampler sampler;

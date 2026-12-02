@@ -14,7 +14,6 @@
 
 #include "ConfigStore.h"
 #include "DriverStationReader.h"
-#include "DriverStationSampler.h"
 #include "LoopConsole.h"
 #include "LoopSchedule.h"
 #include "PhoenixBackend.h"
@@ -22,6 +21,7 @@
 #include "RobotSafety.h"
 #include "SocketLinkTick.h"
 #include "SocketRetry.h"
+#include "driver_station/sampler.h"
 
 #ifdef __linux__
 #include <time.h>
@@ -380,10 +380,10 @@ void Robot::StartCompetition() {
   // This tick's Driver Station packet, when one is due.
   talos::driver_station::DriverStationData ds_packet{};
   // Observes every hardware tick, including transitions between DS packets,
-  // and decides and stamps each packet (DriverStationSampler.h). Real and
+  // and decides and stamps each packet (driver_station/sampler.h). Real and
   // desktop Driver Stations are both read back through WPILib, by the
   // reader's thread.
-  talos::rio::DriverStationSampler ds_sampler;
+  talos::driver_station::Sampler ds_sampler;
 
   // Posts the loop's findings no State carries to the logger (LoopConsole.h).
   talos::rio::LoopConsole loop_console{*log_};

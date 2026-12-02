@@ -6,12 +6,12 @@
 #include <cstdio>
 #include <string_view>
 
-#include "DriverStationSampler.h"
 #include "LoopConsole.h"
 #include "RioLog.h"
 #include "RobotSafety.h"
 #include "SocketRetry.h"
 #include "driver_station/driver_station.h"
+#include "driver_station/sampler.h"
 #include "protocol/udp.h"
 
 namespace talos::rio {
@@ -38,7 +38,7 @@ struct SocketLinkTickContext {
   uint64_t ds_refreshed_us{0};
   const driver_station::DriverStationData& driver_station_view;
   SocketRetry& socket_retry;
-  DriverStationSampler& ds_sampler;
+  driver_station::Sampler& ds_sampler;
   RioLog& log;
   LoopConsole& loop_console;
   std::array<uint8_t, protocol::kMaxPayloadSize>& ds_buffer;
