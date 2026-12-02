@@ -12,7 +12,7 @@ import {test} from 'node:test';
 import {FIELD_HEIGHT_M} from '../src/panels/field/geometry';
 import {AlertLevel, ChannelKind, type ChannelSpec, dictionaryId, encodeDictionaryPages, encodeValuePages, rawFromDouble} from '../src/encode';
 import {CONNECTING_GRACE_MS, DEAD_AFTER_MS, DECODE_RETRY_MS, DriveModel, type DriveSocket, type Link, RECONNECT_MS, RENDER_MS, REPLACED_CODE, SILENCE_MS, STALE_MS} from '../src/drive/feed';
-import {type Layout, layoutsEqual, parseLayout, trackedChannels} from '../src/drive/layout';
+import {type CheckItem, type Layout, layoutsEqual, parseLayout, trackedChannels} from '../src/drive/layout';
 import {fetchAndParseLayout, type LayoutFetchResult, LayoutReloader} from '../src/drive/reload';
 import {checkPasses, DrawSchedule, esc, GLYPH_PX, gridStyle, listColumns, listRowsFit, METRICS, nameCharsShown, NODE_STATE, outOfView, outOfViewText, Painter, renderDashboard, renderGridWidgets, renderStatus, renderWidget, STALE_DRAW_LAG_MS, type Surface, type Timers} from '../src/drive/view';
 
@@ -2236,5 +2236,54 @@ test('the number widget marks a value outside its warn bounds, the bounds inclus
     const got = shown(renderWidget(widget, h.model, h.clock.now));
     assert.equal(got.big, row.big, `flywheel ${row.value}`);
     assert.deepEqual(got.tags, row.tags, `flywheel ${row.value}`);
+  }
+});
+
+// REQ-OPS-39: a pre-match check's bounds are inclusive (`at_least` passes at
+// its bound and fails just below; `at_most` the mirror), both together a
+// band, and `equals` compares a bool, a number or an enum label; a check
+// whose channel was never received has no verdict (null).
+test('checkPasses: each condition on both sides of its bound and at it', () => {
+  const V = 'hw/status/battery_v', CONFIGURED = 'hw/status/configured';
+  const INHIBIT = 'intake/state/inhibit';
+  const item = (over: Partial<CheckItem>): CheckItem =>
+      ({label: 'c', channel: V, equals: null, at_least: null, at_most: null, ...over});
+  const least = item({at_least: 12.5}), most = item({at_most: 14});
+  const band = item({at_least: 12.5, at_most: 14});
+  const rows: {name: string; over: Record<string, number>; absent?: string[];
+               item: CheckItem; pass: boolean|null}[] = [
+    // The 2026 layout's "Battery" check is at_least 12.5.
+    {name: 'at_least, far below', over: {[V]: 11}, item: least, pass: false},
+    {name: 'at_least, just below', over: {[V]: 12.49}, item: least, pass: false},
+    {name: 'at_least, at', over: {[V]: 12.5}, item: least, pass: true},
+    {name: 'at_least, just above', over: {[V]: 12.51}, item: least, pass: true},
+    {name: 'at_most, just below', over: {[V]: 13.99}, item: most, pass: true},
+    {name: 'at_most, at', over: {[V]: 14}, item: most, pass: true},
+    {name: 'at_most, just above', over: {[V]: 14.01}, item: most, pass: false},
+    {name: 'band, below', over: {[V]: 12.49}, item: band, pass: false},
+    {name: 'band, low edge', over: {[V]: 12.5}, item: band, pass: true},
+    {name: 'band, high edge', over: {[V]: 14}, item: band, pass: true},
+    {name: 'band, above', over: {[V]: 14.01}, item: band, pass: false},
+    {name: 'equals true, true', over: {[CONFIGURED]: 1},
+     item: item({channel: CONFIGURED, equals: true}), pass: true},
+    {name: 'equals true, false', over: {[CONFIGURED]: 0},
+     item: item({channel: CONFIGURED, equals: true}), pass: false},
+    {name: 'equals false, false', over: {[CONFIGURED]: 0},
+     item: item({channel: CONFIGURED, equals: false}), pass: true},
+    {name: 'equals false, true', over: {[CONFIGURED]: 1},
+     item: item({channel: CONFIGURED, equals: false}), pass: false},
+    {name: 'equals a number, equal', over: {[DS('station')]: 2},
+     item: item({channel: DS('station'), equals: 2}), pass: true},
+    {name: 'equals a number, one more', over: {[DS('station')]: 3},
+     item: item({channel: DS('station'), equals: 2}), pass: false},
+    {name: 'equals a label, that label', over: {[INHIBIT]: 1},
+     item: item({channel: INHIBIT, equals: 'SHOOTER_FULL'}), pass: true},
+    {name: 'equals a label, another label', over: {[INHIBIT]: 0},
+     item: item({channel: INHIBIT, equals: 'SHOOTER_FULL'}), pass: false},
+    {name: 'never received', over: {}, absent: [V], item: least, pass: null},
+  ];
+  for (const row of rows) {
+    const h = connectWith(row.over, row.absent);
+    assert.equal(checkPasses(h.model.latest, row.item), row.pass, row.name);
   }
 });
