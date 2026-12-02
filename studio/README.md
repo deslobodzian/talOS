@@ -611,7 +611,10 @@ of bits per log and 8 MiB per session (`kMaxOverflowBytesPerFile`,
 `kMaxSessionOverflowBytes`), plus their channel metadata, at most 8 MiB
 (`kMaxSessionChannelBytes`), and bounded timeline), plus that cache, plus one request's ceiling (a
 series' 20 MiB; a snapshot's 2 MiB `kMaxSnapshotBytes` and 8,192-channel
-`kMaxSnapshotChannels` cap), plus one read window per log being read (REQ-OPS-42). On a
+`kMaxSnapshotChannels` cap), plus one read window per log being read (REQ-OPS-42).
+These hold once a session has opened: while it is indexed, its index
+vectors grow by doubling (a log's end time is in no header), so for an
+instant one can hold up to three times its final size. On a
 generated 203 MiB session (8 logs, 2.75 million records; `bazel run -c opt //studio/review:review_bench`,
 Linux x86-64, a loaded host) the index pass took 0.49 s and kept 66,240 B
 (2,760 log-file seconds), a series of 8 channels over the whole session
