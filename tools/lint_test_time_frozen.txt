@@ -8,14 +8,3 @@
 # no baseline line, so a baseline line that shrinks or goes takes its line
 # here with it, and cannot later grow back. A tree with no such file (a
 # fixture, another repository) has no baseline.
-bench/main_processor/simulation/cpp_full_graph_sim_test.py clock 1
-bench/main_processor/simulation/soak_test.py clock 1
-examples/mujoco_rig/shot_test.py clock 1
-studio/bridge/bandwidth_test.py clock 2
-talOS/launcher/session_report_live_test.py clock 3
-talOS/mechanisms/stall_homing_sim_test.py clock 1
-talOS/rtms/test.cc clock 2
-talOS/simulation/bench_faults_test.py clock 1
-talOS/simulation/sim_gateway_test.py clock 2
-tools/scaffold_sim_test.py clock 1
-tools/test_rio_in_the_loop.py clock 3

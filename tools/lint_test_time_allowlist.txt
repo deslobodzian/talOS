@@ -15,18 +15,22 @@
 # §9). A test outside Bazel names its build instead: `gradle:` for a
 # GradleRIO test, `script:` for a program a CI workflow runs. A `fast:`
 # line records a file the fast lane compiles or runs that reads the real
-# clock, against §6.1, still open.
+# clock, against §6.1, still open, unless its reason shows nothing waits a
+# duration on it: a setTimeout(0) turn, or a clock read that is itself the
+# test's subject.
 
 controller_processor/rio/src/test/cpp/ConfigStore_test.cpp clock 6 gradle: the config saver's real thread; steady_clock deadlines only bound a hang (TESTING.md §6.3)
 controller_processor/rio/src/test/cpp/PhoenixBackend_test.cpp clock 33 gradle: CTRE's Phoenix 6 simulator advances on the real clock; reads poll its status frames until a 10 s deadline that bounds a hang
 controller_processor/rio/src/test/cpp/PhoenixBackend_test.cpp sleep 10 gradle: CTRE's Phoenix 6 simulator advances on the real clock; reads are paced 10 ms apart as PumpReads paces them
 controller_processor/rio/src/test/cpp/RioLog_test.cpp clock 2 gradle: the logger's real thread held in a blocked write; the elapsed bound shows a burst of posts did not wait for it
-bench/main_processor/simulation/soak_test.py clock 2 integration: //bench/main_processor/simulation:soak_sigterm_test runs the soak's start-up in a real child process under a fake launcher until a real SIGTERM; as //bench/main_processor/simulation:soak_test (soak) it injects kills and stalls on the real clock (TESTING.md §2)
+bench/main_processor/simulation/cpp_full_graph_sim_test.py clock 1 e2e: writes --schedule-start-file's time zero, read on the node clock (Poller::now) the real sim_gateway counts its schedules from (talOS/simulation/README.md)
+bench/main_processor/simulation/soak_test.py clock 3 integration: //bench/main_processor/simulation:soak_sigterm_test runs the soak's start-up in a real child process under a fake launcher until a real SIGTERM; as //bench/main_processor/simulation:soak_test (soak) it injects kills and stalls on the real clock (TESTING.md §2); time.time_ns between two node-clock reads maps the manifest's wall times onto the node clock
 bench/main_processor/simulation/soak_test.py sleep 4 integration: //bench/main_processor/simulation:soak_sigterm_test runs the soak's start-up in a real child process under a fake launcher until a real SIGTERM; as //bench/main_processor/simulation:soak_test (soak) it injects kills and stalls on the real clock (TESTING.md §2)
 bench/main_processor/swerve_module/send_target.cc clock 2 operator CLI beside the node, sends for a wall-clock duration; not node code
 bench/main_processor/swerve_module/send_target.cc io 1 operator CLI beside the node, prints argument/runtime errors to stderr in main(); not node code
 bench/main_processor/swerve_module/send_target.cc sleep 1 operator CLI beside the node, sends for a wall-clock duration; not node code
-studio/bridge/bandwidth_test.py clock 6 integration: bounds a fixed-length load window on a real bridge and reports its measured rate (--measure)
+examples/mujoco_rig/shot_test.py clock 1 e2e: writes --schedule-start-file's time zero, read on the node clock (Poller::now) the real sim_gateway counts its schedules from (talOS/simulation/README.md)
+studio/bridge/bandwidth_test.py clock 8 integration: bounds a fixed-length load window on a real bridge and reports its measured rate (--measure); frame ages are read against the bridge's own steady-clock stamp, and the served time against /system.json's wall_ns, a condition the 5 s deadline only bounds
 studio/bridge/client_timeout_test.py clock 8 integration: times a real bridge's idle-timeout close against its stated bound (main.cc kIdleTimeoutS)
 studio/bridge/integration_test.py clock 2 integration: divides a real bridge's own wake count by the run's duration (REQ-RT-21)
 studio/tests/agent.test.ts sleep 1 integration: the agent against a fake bridge over a real WebSocket; settle() polls agent state nothing announces 10 ms apart, for at least 10 s, a bound on a hang only
@@ -59,15 +63,19 @@ talOS/launcher/log_budget_test.cc clock 4 integration: an in-test gateway stamps
 talOS/launcher/log_budget_test.cc sleep 2 integration: the in-test gateway ticks every 5 ms as the RoboRIO does; polls for the rotated segments 20 ms apart (no notification exists)
 talOS/launcher/outputs_held_test.cc clock 4 integration: a gateway in the test process ticks a real bridge and node on the real clock; deadline of the registry poll
 talOS/launcher/outputs_held_test.cc sleep 2 integration: paces the in-process gateway's 5 ms tick and the registry poll
+talOS/launcher/session_report_live_test.py clock 3 perf: two node-clock reads around each 5 ms select measure the host's stalls beside the run (TESTING.md §6.7), and one writes --schedule-start-file's time zero on the node clock the real sim_gateway counts its schedules from
 talOS/launcher/supervision_test.cc clock 42 integration: one real spawn or kill per mechanism; deadlines (10-20 s) bound polls of the manifest, registry and pid files, and a measured supervision-pass window
 talOS/launcher/supervision_test.cc sleep 26 integration: paces polls of files the spawned processes write (no notification exists) and stub registry heartbeats every 5 ms for the launcher's real-time stall check
 talOS/launcher/testdata/supervision_events.h clock 1 integration helper: SteppedClock runs on the real clock when a test is not holding it (Release, Now), as the launcher under test does
+talOS/mechanisms/stall_homing_sim_test.py clock 1 e2e: writes --schedule-start-file's time zero, read on the node clock (Poller::now) the real sim_gateway counts its schedules from (talOS/simulation/README.md)
 talOS/node/node_binary_test.cc clock 4 integration: a 20 s deadline bounds the wait for a spawned node's registry row, and the stop latency shows SIGTERM did not wait out --duration-s
 talOS/node/node_binary_test.cc sleep 1 integration: paces the poll for a spawned node's registry row (no notification exists)
 talOS/process/stall_meter_test.cc sleep 2 integration: a child process holds the test process stopped (SIGSTOP/SIGCONT) for a stated 200 ms, twice, so StallMeter sees a real stall
 talOS/protocol/udp_test_helpers.h clock 2 integration: real UDP loopback; ReceiveFrame's deadline (kReceiveHangBound, 10 s, by default) only bounds a hang
 talOS/rtms/rtms_multi_reader_test.cc clock 4 integration: WriteThread/ReadThread spin-yield loops across real threads, each on its own mapping; 5 s steady_clock deadlines only bound a hang (TESTING.md §6.3)
-talOS/simulation/sim_gateway_test.py clock 4 integration: the simulator as a child process; deadlines on its UDP datagrams only bound a hang (TESTING.md §6)
+talOS/rtms/test.cc clock 2 fast: the host clock is the subject: two CLOCK_MONOTONIC (macOS CLOCK_MONOTONIC_RAW) reads bracket one write to show RTMS stamps publish_time_ns from the node clock; nothing waits on them
+talOS/simulation/bench_faults_test.py clock 1 integration: writes --schedule-start-file's time zero, read on the node clock (Poller::now) the real sim_gateway counts its schedules from (talOS/simulation/README.md)
+talOS/simulation/sim_gateway_test.py clock 6 integration: the simulator as a child process; deadlines on its UDP datagrams only bound a hang (TESTING.md §6); two node-clock reads bracket a gateway run to show its State and Driver Station stamps are Poller::now()
 talOS/telemetry/dashboard_layout.cc io 1 construction-only: ParseDashboardLayout reads the [studio] dashboard TOML file via std::ifstream during Telemetry construction, never in update()
 talOS/telemetry/node.h io 1 construction-only: ReportPages prints the channel/page budget to std::cerr once in Telemetry's constructor (and --describe-only), never in update()
 talOS/telemetry/node.h random 1 construction-only: RandomStreamId generates a per-process stream_id via std::random_device once in Telemetry's constructor, never in update()
@@ -75,8 +83,9 @@ talOS/vision/pipeline_real_clock_test.cc clock 2 integration: the pipeline's bac
 talOS/vision/pipeline_real_clock_test.cc sleep 1 integration: the background GPU thread signals nothing when it finishes, so frames are processed 1 ms apart until the pipeline adopts its backend
 talOS/vision/recording/recorder_real_clock_test.cc clock 4 integration: the recorder's writer thread; 10 s deadlines only bound the waits for a failed write and for the newest pair on disk (TESTING.md §6.3)
 talOS/vision/recording/recorder_real_clock_test.cc sleep 2 integration: the writer thread signals nothing when a write fails or a pair lands, so the counters and the output directory are polled 1 ms apart
+tools/scaffold_sim_test.py clock 1 e2e: writes --schedule-start-file's time zero, read on the node clock (Poller::now) the real sim_gateway counts its schedules from (talOS/simulation/README.md)
 tools/sim_sh_test.py clock 1 fast: sim.sh on real stub processes (TODO TEST-45); one read stamps sim.sh's exit against the mtime its gradlew stub left, the 5 s bound on how promptly it leaves after gradlew's exit
-tools/test_rio_in_the_loop.py clock 6 script: CI's rio-in-the-loop job runs it; the RoboRIO program in the loop on its real clock; deadlines only bound a hang (TESTING.md §2)
+tools/test_rio_in_the_loop.py clock 9 script: CI's rio-in-the-loop job runs it; the RoboRIO program in the loop on its real clock; deadlines only bound a hang (TESTING.md §2); host_sleep_seconds checks the host did not sleep (TESTING.md §6.7), and monotonic_us reads CLOCK_MONOTONIC, the RoboRIO program's own clock, so a State's sample_us and the relay's times compare
 tools/test_rio_in_the_loop.py sleep 2 script: CI's rio-in-the-loop job runs it; the RoboRIO program in the loop on its real clock; paces process bring-up (TESTING.md §2)
 
 # Observed baseline, not reviewed exemptions. When the lint learned a
@@ -88,14 +97,3 @@ tools/test_rio_in_the_loop.py sleep 2 script: CI's rio-in-the-loop job runs it; 
 # tools/lint_test_time_frozen.txt with it. The section is closed: that file
 # holds every (path, kind) it may name and its exact count, so a new hit
 # cannot be added here.
-bench/main_processor/simulation/cpp_full_graph_sim_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
-bench/main_processor/simulation/soak_test.py clock 1 baseline: time.time_ns, recorded unreviewed when the lint learned it
-examples/mujoco_rig/shot_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
-studio/bridge/bandwidth_test.py clock 2 baseline: clock_gettime and time.time_ns, recorded unreviewed when the lint learned them
-talOS/launcher/session_report_live_test.py clock 3 baseline: clock_gettime, recorded unreviewed when the lint learned it
-talOS/mechanisms/stall_homing_sim_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
-talOS/rtms/test.cc clock 2 baseline: clock_gettime, recorded unreviewed when the lint learned it
-talOS/simulation/bench_faults_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
-talOS/simulation/sim_gateway_test.py clock 2 baseline: clock_gettime, recorded unreviewed when the lint learned it
-tools/scaffold_sim_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
-tools/test_rio_in_the_loop.py clock 3 baseline: clock_gettime, recorded unreviewed when the lint learned it

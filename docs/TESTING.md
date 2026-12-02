@@ -229,7 +229,9 @@ Where RULES.md 12 is read too broadly or too narrowly:
    `tools/lint_test_time_allowlist.txt`; the reason starts with the test's
    lane (`integration:`), which must be the cheapest lane among the tags of
    the Bazel test rules that run the file (list it, or depend on a library
-   that lists it), and a `fast:` line is a fast-lane breach still open. A
+   that lists it), and a `fast:` line is a fast-lane breach still open
+   unless its reason shows nothing waits a duration on it (a
+   `setTimeout(0)` turn, a clock read that is itself the test's subject). A
    claim no rule the lint can read runs fails: list the file literally in
    its rule's `srcs` (the lint also reads the BUILD file's own names, `+`,
    `select()`, `glob()` and comprehensions; a name loaded from a `.bzl`
