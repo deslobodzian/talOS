@@ -159,5 +159,68 @@ class MainSymlinkRootTest(unittest.TestCase):
         self.assertEqual(seen_cmds[0][-1], src_rel)
 
 
+class MainHeaderFilterTest(unittest.TestCase):
+    # REQ-DEV-25: a changed first-party header that .clang-tidy's
+    # HeaderFilterRegex does not match is named, since clang-tidy would
+    # analyze its includers and report nothing found in it. The warning
+    # observes: the run's verdict is the analysis's.
+    def test_changed_header_outside_header_filter_is_named(self):
+        files = {
+            ".bazelignore": "",
+            ".clang-tidy": "Checks: '-*'\nHeaderFilterRegex: "
+                           "'^((\\./)?(talOS|studio/bridge)/)'\n",
+            "talOS/a.h": "",
+            "talOS/a.cc": '#include "talOS/a.h"\n',
+            "studio/review/b.h": "",
+            "studio/review/b.cc": '#include "studio/review/b.h"\n',
+            "third_party/c.h": "",
+            "controller_processor/rio/d.h": "",
+        }
+        changed = ["talOS/a.h", "studio/review/b.h", "third_party/c.h",
+                   "controller_processor/rio/d.h"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            for rel, text in files.items():
+                os.makedirs(os.path.join(root, os.path.dirname(rel)),
+                            exist_ok=True)
+                with open(os.path.join(root, rel), "w", encoding="utf-8") as f:
+                    f.write(text)
+            with open(os.path.join(root, "compile_commands.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump([{"directory": root, "file": rel}
+                           for rel in files if rel.endswith(".cc")], f)
+
+            def listing(*args):
+                return changed if args[0] == "diff" else [
+                    rel for rel in files if rel.endswith((".h", ".cc"))]
+
+            def tidy(cmd, **_):
+                return subprocess.CompletedProcess(cmd, 0, stdout="",
+                                                   stderr="")
+
+            saved_cwd = os.getcwd()
+            os.chdir(root)
+            out = io.StringIO()
+            try:
+                with (
+                    mock.patch.object(sys, "argv",
+                                      ["run_clang_tidy.py", "HEAD~1"]),
+                    mock.patch.object(run_clang_tidy, "git",
+                                      side_effect=listing),
+                    mock.patch.object(subprocess, "run", side_effect=tidy),
+                    redirect_stdout(out),
+                ):
+                    rc = run_clang_tidy.main()
+            finally:
+                os.chdir(saved_cwd)
+
+        warned = [line for line in out.getvalue().splitlines()
+                  if line.startswith("::warning")]
+        self.assertEqual(len(warned), 1, out.getvalue())
+        self.assertIn("file=studio/review/b.h::", warned[0])
+        self.assertIn("HeaderFilterRegex", warned[0])
+        self.assertEqual(rc, 0, out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

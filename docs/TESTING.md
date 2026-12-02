@@ -514,8 +514,12 @@ prints from the defining headers (RULES.md 9). CI's sanitizer jobs are
 runs. Prepush also runs CI's clang-format and clang-tidy checks
 (`tools/format.sh`, `tools/tidy.sh`, which says when this host cannot run
 it), CI's RoboRIO-in-the-loop check, and under `--full`
-a short soak seed. The main clang-tidy pass covers what Bazel builds, the
-sources and headers in its `compile_commands.json`. The RoboRIO program's own
+a short soak seed. The main clang-tidy pass covers what Bazel builds: the
+sources in its `compile_commands.json`, and the headers they include where
+`.clang-tidy`'s `HeaderFilterRegex` matches them. It names a changed header
+the filter does not match with a warning, and
+`//tools:run_clang_tidy_header_filter_test` holds the first-party
+directories outside it to a baseline. The RoboRIO program's own
 sources under `controller_processor/rio/src` are built by Gradle with compiler
 warnings (`-Wall -Wextra -pedantic -Werror -Wno-unused-parameter` for the
 RoboRIO and the Linux and macOS desktop builds, macOS adding

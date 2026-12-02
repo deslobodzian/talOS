@@ -7,6 +7,11 @@ plus up to TUS_PER_HEADER includers of each changed header (direct or
 transitive; production includers for a production header, falling back to test
 includers when no production TU includes it). Exits 1 if any file has findings
 or a changed in-graph source is missing from the database.
+
+clang-tidy reports a finding in a header only when .clang-tidy's
+HeaderFilterRegex matches its path, so a changed first-party header outside
+it is printed as a warning (it does not fail the run yet): its includers are
+analyzed, but nothing found in it is shown.
 """
 
 import concurrent.futures
@@ -45,6 +50,27 @@ TUS_PER_HEADER = 4
 # Test code reads an optional after gtest's ASSERT_TRUE(opt), which this check
 # cannot see through; every other check applies to tests.
 TEST_CHECKS = '-bugprone-unchecked-optional-access'
+
+
+def header_filter(text):
+    """The HeaderFilterRegex of a .clang-tidy file's text, compiled, or None
+    when it sets none (then clang-tidy reports no header)."""
+    m = re.search(r"^HeaderFilterRegex:\s*'((?:[^']|'')*)'\s*$", text, re.M)
+    return re.compile(m.group(1).replace("''", "'")) if m else None
+
+
+def unfiltered(headers, regex):
+    """The first-party headers among `headers` that `regex` (a
+    header_filter) does not match, in which clang-tidy reports nothing.
+    OFF_GRAPH ones are left out: run_rio_clang_tidy.py analyzes the RoboRIO
+    program with a header filter of its own."""
+    return [
+        h
+        for h in headers
+        if ours(h)
+        and not h.startswith(OFF_GRAPH)
+        and not (regex and regex.search(h))
+    ]
 
 
 def git(*args):
@@ -156,6 +182,16 @@ def main():
 
     headers = [rel for rel in changed if rel.endswith(HEADERS)]
     if headers:
+        try:
+            with open('.clang-tidy', encoding='utf-8') as f:
+                regex = header_filter(f.read())
+        except OSError:
+            regex = None
+        for header in unfiltered(headers, regex):
+            print(
+                f'::warning file={header}::.clang-tidy HeaderFilterRegex does '
+                'not match this header, so clang-tidy reports nothing in it'
+            )
         # Reverse include graph over tracked files. A quoted include next to
         # its includer resolves there; otherwise to every tracked header whose
         # path ends with the spelling, which over-approximates when two headers

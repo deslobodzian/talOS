@@ -38,7 +38,8 @@ bazel run //talOS/launcher -- --config $PWD/bench/main_processor/configuration/r
   regenerate TS bindings with `pnpm generate` after editing `talOS/telemetry/telemetry.fbs`.
 - CI also checks changed files with `clang-format-18 --dry-run --Werror`,
   `clang-tidy-18` (repo `.clang-format` / `.clang-tidy`; tests included; a
-  changed header is analyzed through sources that include it), and
+  changed header is analyzed through sources that include it, its findings
+  shown only where `.clang-tidy`'s `HeaderFilterRegex` matches it), and
   `buildifier --mode=check --lint=warn` on changed BUILD, `.bzl` and
   `MODULE.bazel` files. Match them (`tools/format.sh`, `tools/tidy.sh` run the
   CI versions locally). What CI runs where:
