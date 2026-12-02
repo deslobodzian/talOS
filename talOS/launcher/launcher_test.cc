@@ -74,7 +74,8 @@ std::string TempPath(std::string_view name) {
 constexpr std::chrono::seconds kHang{20};
 
 // Polls `done()` until it holds, `stop` is requested, or `kHang` elapses.
-bool WaitFor(const std::stop_token& stop, const std::function<bool()>& done) {
+[[nodiscard]] bool WaitFor(const std::stop_token& stop,
+                           const std::function<bool()>& done) {
   const auto give_up = std::chrono::steady_clock::now() + kHang;
   while (!stop.stop_requested() && !done() &&
          std::chrono::steady_clock::now() < give_up)

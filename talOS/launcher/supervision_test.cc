@@ -4526,8 +4526,8 @@ TEST(Supervision, SessionDirectoryLockIsRefreshedAndRetakenWhileHeld) {
         clock.Advance(kLockFileRefresh);
         *outcome = pass() && SessionDirectoryLock::Held(dir, false);
       }
-      wait([&] { return reports() > 0; });
-      pass();
+      (void)wait([&] { return reports() > 0; });  // count judged below
+      if (!pass()) ADD_FAILURE() << "no pass after the report";
     }
     ::kill(::getpid(), SIGTERM);
   }};
@@ -4728,8 +4728,11 @@ TEST(Supervision, StopTimeoutAloneWakesTheLoop) {
         std::this_thread::sleep_for(2ms);
       return done();
     };
-    wait([&] { return ReadLines(runs).size() == 3; },
-         std::chrono::seconds{kHangSeconds});
+    // A node the stop reached before its trap would end as stop.
+    if (!wait([&] { return ReadLines(runs).size() == 3; },
+              std::chrono::seconds{kHangSeconds})) {
+      ADD_FAILURE() << "a node never recorded its start";
+    }
     ::kill(::getpid(), SIGTERM);
     if (!wait([&] { return returned.load(); },
               kStopTimeout + std::chrono::seconds{kHangSeconds})) {
