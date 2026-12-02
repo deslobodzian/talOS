@@ -1821,6 +1821,31 @@ uint16_t ResolveLocalPort(const RobotConfig& config, uint16_t cli_override) {
   return config.local_port;
 }
 
+std::string ResolveNodeTopic(const RobotConfig& config, std::string_view node,
+                             std::string_view topic) {
+  const toml::table* remap =
+      config.GetSubsystemTable(std::string{node}, "remap");
+  const auto lookup = [&](std::string_view key) -> std::optional<std::string> {
+    if (remap == nullptr) return std::nullopt;
+    const auto entry = (*remap)[key];
+    if (!entry) return std::nullopt;
+    if (auto value = entry.value_exact<std::string>()) return value;
+    throw std::invalid_argument(std::string{node} + ": remap entry for '" +
+                                std::string{topic} + "' must be a string");
+  };
+  const auto under_node = [&](std::string resolved) {
+    if (!resolved.empty() && resolved.front() != '/') {
+      resolved = "/" + std::string{node} + "/" + resolved;
+    }
+    return resolved;
+  };
+  if (auto direct = lookup(topic)) return under_node(*std::move(direct));
+  std::string resolved = under_node(std::string{topic});
+  if (resolved == topic) return resolved;  // absolute (or empty) as opened
+  if (auto remapped = lookup(resolved)) return under_node(*std::move(remapped));
+  return resolved;
+}
+
 namespace {
 
 RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,

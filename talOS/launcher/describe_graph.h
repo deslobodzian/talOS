@@ -68,10 +68,9 @@ naming::TargetModeSources TargetModeSourcesOf(
     const config::RobotConfig& robot_config);
 
 // Where each subsystem's talos::Target reads each of its policy sources: the
-// relative `target/<source>` resolved through [subsystems.<name>.remap] as
-// the node resolves it (the key as opened, else `/<name>/target/<source>`; a
-// relative value under `/<name>/`), for LintGraph to judge a moved lane as
-// its source's.
+// relative `target/<source>` resolved through [subsystems.<name>.remap] by
+// config::ResolveNodeTopic, which the node opens it through, for LintGraph to
+// judge a moved lane as its source's.
 naming::TargetLanes TargetLanesOf(const config::RobotConfig& robot_config);
 
 // The robot configuration's CAN bus names in `/hw/status` `can_buses` slot

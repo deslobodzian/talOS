@@ -386,6 +386,16 @@ uint16_t ResolveControllerPort(const RobotConfig& config,
 
 uint16_t ResolveLocalPort(const RobotConfig& config, uint16_t cli_override);
 
+// The topic node `node` opens when it opens `topic`, under its
+// [subsystems.<node>.remap] table: the entry for `topic` as opened, else, for
+// a relative `topic`, the entry for its expansion `/<node>/<topic>`, else that
+// expansion; a relative entry goes under `/<node>/`. The one resolution:
+// talOS/node opens every topic through it, and the launcher's lint finds
+// where a subsystem's Target reads its `target/<source>` with it.
+// std::invalid_argument when the entry it uses is not a string.
+std::string ResolveNodeTopic(const RobotConfig& config, std::string_view node,
+                             std::string_view topic);
+
 // Parses the canonical single-file view. toml_data keeps the table, which is
 // what GetSubsystemTable answers from. Build-time resolution can parse an
 // incomplete hardware inventory; only runtime requires a deployable inventory.

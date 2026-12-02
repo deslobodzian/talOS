@@ -744,7 +744,10 @@ struct GraphReader {
 // Differential: TargetLanesOf, the lanes the lint ties to each policy source,
 // are exactly where each node's Target reads them, as its describe reports
 // (a relative key and value, an expanded key, the key as opened winning
-// over its expansion, a lane moved off the subsystem, and none moved). On
+// over its expansion, a lane moved off the subsystem, and none moved). Both
+// resolve through config::ResolveNodeTopic, so this proves the wiring:
+// TargetLanesOf asks it for every policy source's relative `target/<source>`
+// under the subsystem's own name, as each Target opens it. On
 // that graph the lint then counts lift's moved lanes, written at their new
 // names, as covering their modes, and refuses wrist's lane moved off wrist.
 // REQ-CONTRACT-09

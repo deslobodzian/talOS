@@ -281,32 +281,7 @@ struct Node::Impl {
   }
 
   std::string ResolveTopic(std::string_view topic) const {
-    const toml::table* table = Table();
-    const toml::table* remap =
-        table != nullptr ? (*table)["remap"].as_table() : nullptr;
-    auto lookup = [&](std::string_view key) -> std::optional<std::string> {
-      if (remap == nullptr) return std::nullopt;
-      const auto entry = (*remap)[key];
-      if (!entry) return std::nullopt;
-      if (auto s = entry.value_exact<std::string>()) return s;
-      throw std::invalid_argument(name + ": remap entry for '" +
-                                  std::string{topic} + "' must be a string");
-    };
-    const auto direct = lookup(topic);
-    std::string resolved = direct ? *direct : std::string{topic};
-    const bool expanded = !resolved.empty() && resolved.front() != '/';
-    if (expanded) {
-      resolved = "/" + name + "/" + resolved;
-    }
-    if (!direct && expanded) {
-      if (auto remapped = lookup(resolved)) {
-        resolved = *std::move(remapped);
-        if (!resolved.empty() && resolved.front() != '/') {
-          resolved = "/" + name + "/" + resolved;
-        }
-      }
-    }
-    return resolved;
+    return config::ResolveNodeTopic(*config, name, topic);
   }
 
   static void OnMessage(void* object, const event::Context& context,
