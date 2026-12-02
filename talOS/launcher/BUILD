@@ -1051,14 +1051,20 @@ talos_cc_node(
 )
 
 # Run as `alpha`: publishes an endpoint its --describe probe did not declare
-# when its config sets `drift = 1` (supervision_test's endpoint check).
+# when its config sets `drift = 1`, or opens beta's teleop lane with an
+# attribute its probe's lacks (or the reverse) as `lane` says
+# (supervision_test's endpoint check).
 talos_cc_node(
     name = "endpoint_drift",
     srcs = ["testdata/endpoint_drift_node.cc"],
     node_name = "alpha",
     node_target = "//example/alpha:node",
     visibility = ["//visibility:private"],
-    deps = [":continuity_message"],
+    deps = [
+        ":continuity_message",
+        "//talOS/devices",
+        "//talOS/msgs:control",
+    ],
 )
 
 # Run as `alpha`: loses one wake notification on its byte topic

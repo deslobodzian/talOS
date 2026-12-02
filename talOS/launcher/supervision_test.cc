@@ -46,6 +46,7 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "bridge/bridge_status_generated.h"
@@ -597,6 +598,126 @@ TEST(Supervision, LiveEndpointsThatMatchTheProbeAreNotReported) {
   ASSERT_FALSE(seen.empty()) << "alpha's row was never constructed";
   const auto manifest = ReadFile(options.output_dir + "/manifest.json");
   const auto alpha = ManifestEntry(manifest, "alpha");
+  EXPECT_NE(alpha.find("\"endpoint_mismatch\": false"), std::string::npos)
+      << alpha;
+  std::filesystem::remove_all(options.output_dir);
+}
+
+// alpha, the endpoint drift fixture, also writing beta's teleop lane as
+// `lane` says (testdata/endpoint_drift_node.cc). The lane reads the Driver
+// Station, so the real bridge, which publishes it, runs on two free ports;
+// alpha and beta own no device it would read a hardware request for.
+LauncherOptions LaneOptions(std::string_view tag, std::string_view lane) {
+  auto options = EndpointOptions(tag, false);
+  options.simulation = true;
+  options.remote = "127.0.0.1";
+  std::tie(options.remote_port, options.local_port) =
+      testing::TwoFreeUdpPorts();
+  auto config = toml::parse_file(options.config_path);
+  for (const char* name : {"alpha", "beta"})
+    config["subsystems"][name].as_table()->erase("motors");
+  config["subsystems"]["alpha"].as_table()->insert_or_assign("lane",
+                                                             std::string{lane});
+  std::ofstream{options.config_path} << config;
+  std::string error;
+  std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles{
+      rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
+                                                      &error)};
+  if (!runfiles) throw std::runtime_error(error);
+  const char* bridge = std::getenv("TALOS_BRIDGE");
+  if (bridge == nullptr) throw std::runtime_error("missing bridge runfile");
+  options.binary_overrides["//talOS/bridge:hardware_node"] =
+      runfiles->Rlocation(bridge);
+  return options;
+}
+
+// The ends the launcher's endpoint error line for `member` lists as live
+// only and as described only (Launcher::CheckEndpoints), each empty when
+// the line, or that half of it, is missing.
+std::pair<std::string, std::string> MismatchEnds(std::string_view text,
+                                                 std::string_view member) {
+  const std::string head =
+      "[launcher] error: " + std::string{member} + " (pid ";
+  const std::size_t at = text.find(head);
+  if (at == std::string_view::npos) return {};
+  const std::string_view line = text.substr(at, text.find('\n', at) - at);
+  const auto between = [line](std::string_view open, std::string_view close) {
+    const std::size_t from = line.find(open);
+    if (from == std::string_view::npos) return std::string{};
+    const std::size_t start = from + open.size();
+    return std::string{line.substr(start, line.find(close, start) - start)};
+  };
+  return {between("live only: ", "; described only: "),
+          between("; described only: ", "; ")};
+}
+
+// REQ-SAFE-14 holds in a run only if the launcher holds it to the graph the
+// lint judged: a run whose teleop lane differs from its probe's only in
+// operator_arming, either way, or whose Driver Station watcher differs only
+// in internal_driver_station, is that member's endpoint mismatch. The
+// launcher's error line names alpha and that one end on both sides, the
+// attribute on one side only; the manifest marks alpha; and alpha being
+// critical, the session stops (exit 1) before its duration. The same lane
+// opened alike in probe and run is no mismatch: nothing is reported by the
+// whole supervision pass after alpha's row was constructed, which compares
+// them (Launcher::WatchRun).
+// REQ-SAFE-14, REQ-CONTRACT-11
+TEST(Supervision, AnEndDifferingOnlyInAnArmingAttributeIsAMismatch) {
+  struct Row {
+    std::string_view lane;
+    std::string_view topic;
+    std::string_view attribute;
+    bool probe_has_it;
+  };
+  for (const Row& row : {
+           Row{"armed_in_probe", "/beta/target/teleop", ", operator_arming",
+               true},
+           Row{"armed_live", "/beta/target/teleop", ", operator_arming", false},
+           Row{"driver_station_live", "/hw/state/driver_station",
+               ", internal_driver_station", true},
+       }) {
+    SCOPED_TRACE(std::string{row.lane});
+    auto options = LaneOptions("lane_" + std::string{row.lane}, row.lane);
+    ::testing::internal::CaptureStderr();
+    // 1 is a session the mismatch stopped (Launcher::CheckEndpoints).
+    EXPECT_EQ(RunSession(options), 1);
+    const std::string stderr_text = ::testing::internal::GetCapturedStderr();
+    const auto [live, described] = MismatchEnds(stderr_text, "alpha");
+    const std::string& with = row.probe_has_it ? described : live;
+    const std::string& without = row.probe_has_it ? live : described;
+    // One end, `<KIND> <topic> (<size> B, align <n>)`, on each side, the
+    // same but for the attribute.
+    EXPECT_NE(without.find(std::string{" "} + std::string{row.topic} + " ("),
+              std::string::npos)
+        << stderr_text;
+    EXPECT_EQ(std::count(without.begin(), without.end(), '('), 1)
+        << stderr_text;
+    EXPECT_TRUE(without.ends_with(")")) << stderr_text;
+    const std::string bare =
+        without.ends_with(")") ? without.substr(0, without.size() - 1) : "";
+    EXPECT_EQ(with, bare + std::string{row.attribute} + ")") << stderr_text;
+    const auto manifest = ReadFile(options.output_dir + "/manifest.json");
+    EXPECT_LT(SessionLength(manifest), std::chrono::seconds{kHangSeconds});
+    const auto alpha = ManifestEntry(manifest, "alpha");
+    EXPECT_NE(alpha.find("\"endpoint_mismatch\": true"), std::string::npos)
+        << alpha;
+    std::filesystem::remove_all(options.output_dir);
+  }
+
+  auto options = LaneOptions("lane_armed", "armed");
+  const uint64_t session = options.session_id;
+  std::string seen;
+  ::testing::internal::CaptureStderr();
+  RunSessionUntil(
+      options,
+      [session](const std::string&) { return Registered("alpha", session); },
+      seen);
+  const std::string stderr_text = ::testing::internal::GetCapturedStderr();
+  ASSERT_FALSE(seen.empty()) << "alpha's row was never constructed";
+  EXPECT_EQ(stderr_text.find("live endpoints differ"), std::string::npos)
+      << stderr_text;
+  const auto alpha =
+      ManifestEntry(ReadFile(options.output_dir + "/manifest.json"), "alpha");
   EXPECT_NE(alpha.find("\"endpoint_mismatch\": false"), std::string::npos)
       << alpha;
   std::filesystem::remove_all(options.output_dir);
