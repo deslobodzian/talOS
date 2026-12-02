@@ -117,6 +117,7 @@ class CheckCommissioningTest(unittest.TestCase):
              "sets a CAN bus"),
             ("\"bus\" = \"Shooter\"", "sets a CAN bus"),
             ("'bus' = \"Shooter\"", "sets a CAN bus"),
+            ("[[motors]]\ncan_id = 3", "sets a CAN id: motors[0].can_id"),
         )
         for line, expected in cases:
             with self.subTest(line=line):
