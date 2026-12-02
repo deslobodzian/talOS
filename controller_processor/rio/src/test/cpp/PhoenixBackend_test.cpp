@@ -3651,3 +3651,140 @@ TEST_F(PhoenixBackendFoc,
   EXPECT_EQ(AppliedControl(backend, 0), "NeutralOut")
       << "follower stayed active when master TorqueCurrent was disallowed";
 }
+
+// A remote CANcoder has one reading, as on the robot, where the one physical
+// CANcoder turns with the mechanism: UpdateSimulation writes it only from its
+// driver (hw::CANcoderDriver), the master's mechanism over the driver's ratio.
+// Every motor reading it reports that reading over its own
+// sensor_to_mechanism_ratio, and the CANcoder's sample is that reading,
+// whatever the motors' order and whichever way the follower turns. The rotor
+// plants are pinned and stepped by 0 s, so the readings settle exactly rather
+// than racing Phoenix's wall-clock frames.
+#ifndef __FRC_ROBORIO__
+enum class CancoderLayout { kSharedFollowerFirst, kSharedFollowerLast, kOwn };
+
+class PhoenixBackendSharedCancoder
+    : public ::testing::TestWithParam<std::tuple<CancoderLayout, bool>> {
+ protected:
+  static constexpr double kTauRad = 2.0 * 3.14159265358979323846;
+  // The master's mechanism travel and rate, which the pinned plants carry.
+  static constexpr double kTravelRot = 0.06;
+  static constexpr double kRateRps = 1.5;
+  static constexpr double kMasterRatio = 2.0;
+  static constexpr double kFollowerRatio = 5.0;
+
+  // Pins master and follower rotor plants as one rigid mechanism at
+  // kTravelRot moving kRateRps (the follower's rotor as fast as the master's,
+  // against it when opposed), then steps the simulation by 0 s.
+  static void PinPlants(PhoenixBackend& backend, std::size_t master,
+                        std::size_t follower, bool opposed) {
+    auto& m = backend.sim_plants_[master];
+    auto& f = backend.sim_plants_[follower];
+    const double sign = opposed ? -1.0 : 1.0;
+    m.state(0) = kTravelRot * kTauRad;
+    m.state(1) = kRateRps * kTauRad;
+    f.state(0) = sign * m.state(0) * m.gear_ratio / f.gear_ratio;
+    f.state(1) = sign * m.state(1) * m.gear_ratio / f.gear_ratio;
+    backend.UpdateSimulation(0.0);
+  }
+
+  // Read steps the plants on the wall clock; these tests step them.
+  static void StepOnlyByHand(PhoenixBackend& backend, bool by_hand) {
+    backend.is_simulation_ = !by_hand;
+  }
+};
+
+// REQ-DEV-47
+TEST_P(PhoenixBackendSharedCancoder, OneReadingWhateverTheOrder) {
+  EnsureHal();
+  EnabledDs ds;
+  const auto [layout, opposed] = GetParam();
+  const bool shared = layout != CancoderLayout::kOwn;
+  hw::Config config;
+  hw::SensorConfig sensor{30, "encoder", hw::SensorKind::kCANcoder, 3, "rio"};
+  sensor.offset_rot = shared ? 0.2 : -0.35;
+  config.sensors.push_back(sensor);
+  auto master = TestMotor(10, "master", 1);
+  if (shared) {
+    master.feedback = hw::Feedback::kRemoteCANcoder;
+    master.feedback_sensor_id = sensor.id;
+    master.sensor_to_mechanism_ratio = kMasterRatio;
+  } else {
+    // On its rotor, geared as the follower is, so both rotors turn alike.
+    master.sensor_to_mechanism_ratio = kFollowerRatio;
+  }
+  auto follower = TestMotor(20, "follower", 2);
+  follower.master_id = master.id;
+  follower.oppose_master = opposed;
+  follower.feedback = hw::Feedback::kRemoteCANcoder;
+  follower.feedback_sensor_id = sensor.id;
+  follower.sensor_to_mechanism_ratio = kFollowerRatio;
+  const bool follower_first = layout == CancoderLayout::kSharedFollowerFirst;
+  if (follower_first) {
+    config.motors = {follower, master};
+  } else {
+    config.motors = {master, follower};
+  }
+  const std::size_t mi = follower_first ? 1 : 0;
+  const std::size_t fi = 1 - mi;
+
+  PhoenixBackend backend(true);
+  ASSERT_TRUE(backend.Configure(config));
+  ASSERT_TRUE(AwaitReady(backend, config));
+  StepOnlyByHand(backend, true);
+  PinPlants(backend, mi, fi, opposed);
+
+  // The driver's reading: the master's mechanism times the ratio of the
+  // motor that turns the CANcoder (the master when it reads it, else the
+  // follower), in the CANcoder's direction with its offset.
+  const double driver_ratio = shared ? kMasterRatio : kFollowerRatio;
+  const double want_position =
+      std::remainder(kTravelRot * driver_ratio + sensor.offset_rot, 1.0);
+  const double want_velocity = kRateRps * driver_ratio;
+  // Phoenix's status frames carry fixed point (a TalonFX velocity in steps of
+  // 1/512 rps, times a ratio up to 5 here); positions compare on the circle
+  // the CANcoder's absolute position wraps on. A wrong sign or ratio is off
+  // by at least 0.6 rps and 0.04 rot.
+  const auto near = [](double a, double b) { return std::abs(a - b) < 2e-2; };
+  const auto near_rot = [](double a, double b) {
+    return std::abs(std::remainder(a - b, 1.0)) < 2e-3;
+  };
+  hw::State state;
+  const auto agrees = [&] {
+    const auto& s = state.sensors[0];
+    const auto& m = state.motors[mi];
+    const auto& f = state.motors[fi];
+    const bool master_ok =
+        shared ? near_rot(m.position_rot * kMasterRatio, want_position) &&
+                     near(m.velocity_rps * kMasterRatio, want_velocity)
+               : near(m.position_rot, kTravelRot) &&
+                     near(m.velocity_rps, kRateRps);
+    return near_rot(s.position_rot, want_position) &&
+           near(s.velocity_rps, want_velocity) && master_ok &&
+           near_rot(f.position_rot * kFollowerRatio, want_position) &&
+           near(f.velocity_rps * kFollowerRatio, want_velocity);
+  };
+  EXPECT_TRUE(ReadUntil(backend, state,
+                        [&] {
+                          return FeedbackFresh(state) &&
+                                 state.sensors[0].valid &&
+                                 state.motors[0].valid &&
+                                 state.motors[1].valid && agrees();
+                        }))
+      << "want CANcoder " << want_position << " rot, " << want_velocity
+      << " rps; got CANcoder " << state.sensors[0].position_rot << " rot, "
+      << state.sensors[0].velocity_rps << " rps; master "
+      << state.motors[mi].position_rot << " rot, "
+      << state.motors[mi].velocity_rps << " rps; follower "
+      << state.motors[fi].position_rot << " rot, "
+      << state.motors[fi].velocity_rps << " rps";
+  StepOnlyByHand(backend, false);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    LayoutAndDirection, PhoenixBackendSharedCancoder,
+    ::testing::Combine(::testing::Values(CancoderLayout::kSharedFollowerFirst,
+                                         CancoderLayout::kSharedFollowerLast,
+                                         CancoderLayout::kOwn),
+                       ::testing::Bool()));
+#endif  // __FRC_ROBORIO__

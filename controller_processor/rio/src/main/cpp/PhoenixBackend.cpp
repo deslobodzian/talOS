@@ -1783,27 +1783,46 @@ void PhoenixBackend::UpdateSimulation(double dt) {
     sim.SetRotorVelocity(units::turns_per_second_t{rotor_vel_rps});
     sim.SetRotorAcceleration(
         units::turns_per_second_squared_t{rotor_accel_rps2});
+  }
 
-    // Sync remote CANcoder if mapped. The CANcoder sits on the sensor shaft
-    // (rotor / rotor_to_sensor_ratio = mechanism * sensor_to_mechanism_ratio),
-    // and Phoenix 6's TalonFX then divides the remote CANcoder reading by
-    // SensorToMechanismRatio once to report mechanism rotations and rps.
-    const int sensor_idx = motor_to_sensor_map_[i];
-    if (sensor_idx >= 0 &&
-        static_cast<std::size_t>(sensor_idx) < sensors_.size() &&
-        sensors_[sensor_idx].encoder) {
-      const double sensor_to_mech =
-          (std::isfinite(m_cfg.sensor_to_mechanism_ratio) &&
-           m_cfg.sensor_to_mechanism_ratio > 0.0)
-              ? m_cfg.sensor_to_mechanism_ratio
-              : 1.0;
-      const double sensor_rot = (plant.state(0) / kTau) * sensor_to_mech;
-      const double sensor_rps = (plant.state(1) / kTau) * sensor_to_mech;
-      sensors_[sensor_idx].encoder->GetSimState().SetRawPosition(
-          units::turn_t{sensor_rot});
-      sensors_[sensor_idx].encoder->GetSimState().SetVelocity(
-          units::turns_per_second_t{sensor_rps});
+  // Each remote CANcoder has one reading (REQ-DEV-47), written once from the
+  // motor that turns it (hw::CANcoderDriver, as SimBackend and
+  // PhysicsSimBackend take it): never from every reader, where the last in
+  // configuration order would win and an opposed follower's rotor would turn
+  // it backwards. A follower driver moves with its master's mechanism, so the
+  // reading is the master's mechanism travel. The CANcoder sits on the sensor
+  // shaft (rotor / rotor_to_sensor_ratio = mechanism *
+  // sensor_to_mechanism_ratio, the driver's), and Phoenix 6's TalonFX then
+  // divides the reading by its own SensorToMechanismRatio once to report
+  // mechanism rotations and rps.
+  for (std::size_t s = 0; s < sensors_.size() && s < config_.sensors.size();
+       ++s) {
+    if (!sensors_[s].encoder) continue;
+    const auto driver =
+        hw::CANcoderDriver(config_.motors, config_.sensors[s].id);
+    if (!driver || *driver >= sim_plants_.size()) continue;
+    const auto& d_cfg = config_.motors[*driver];
+    std::size_t source = *driver;
+    if (d_cfg.master_id != 0) {
+      for (std::size_t j = 0; j < config_.motors.size(); ++j) {
+        if (config_.motors[j].id == d_cfg.master_id) {
+          source = j;
+          break;
+        }
+      }
     }
+    if (source >= sim_plants_.size()) continue;
+    const double sensor_to_mech =
+        (std::isfinite(d_cfg.sensor_to_mechanism_ratio) &&
+         d_cfg.sensor_to_mechanism_ratio > 0.0)
+            ? d_cfg.sensor_to_mechanism_ratio
+            : 1.0;
+    const auto& plant = sim_plants_[source];
+    auto& encoder_sim = sensors_[s].encoder->GetSimState();
+    encoder_sim.SetRawPosition(
+        units::turn_t{(plant.state(0) / kTau) * sensor_to_mech});
+    encoder_sim.SetVelocity(
+        units::turns_per_second_t{(plant.state(1) / kTau) * sensor_to_mech});
   }
 
   // Only drive Pigeon2 yaw when chassis modules were inferred, so non-chassis

@@ -164,8 +164,10 @@ applies to the follower's signals). On a remote CANcoder it reports that
 CANcoder's reading over its own `sensor_to_mechanism_ratio`, as every TalonFX
 on that CANcoder does, opposed or not: an opposed follower on its master's
 CANcoder reports what its master reports, at equal ratios. Both simulation
-backends support same-direction and opposed followers and report them so,
-whatever the motors' order in the configuration (REQ-DEV-47). On the robot a
+backends and the RoboRIO program under WPILib simulation (which writes each
+simulated CANcoder from the motor `CANcoderDriver` picks) support
+same-direction and opposed followers and report them so, whatever the
+motors' order in the configuration (REQ-DEV-47). On the robot a
 CANcoder that only a follower reads gives whatever its mounting gives; the
 simulators take it to turn with the follower's master's mechanism, in the
 CANcoder's own direction (`inverted`) and with its own `offset_rot`.
