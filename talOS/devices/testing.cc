@@ -91,6 +91,36 @@ struct SimHardware::Impl {
   std::map<std::uint16_t, MotorAxis> motors;
   std::map<std::uint16_t, std::uint32_t> motor_limit_flags;
   std::map<std::uint16_t, Axis> sensors, encoders;
+  // A CANcoder some motor reads as its remote sensor, with the one reading
+  // SimBackend gives it (REQ-DEV-47). Its driver is
+  // hardware::CANcoderDriver's; the motor that turns it is that driver, or
+  // the driver's master when only followers read it. Under ideal_motors()
+  // its continuous reading is sensor_rot + sign * (turning motor's position
+  // - motor_rot) * SensorToMechanism(driver), from the anchor (sensor_rot,
+  // motor_rot) the next ideal tick takes after set_cancoder() on it or
+  // set_motor() on the turning motor; its velocity is sign * the turning
+  // motor's velocity * that ratio. sign is 1 for a driver that follows none
+  // and, for a follower driver, its master's direction (its own CANcoder's
+  // `inverted` if it reads one, else its own) times this CANcoder's, as
+  // SimBackend::CANcoderReading turns it. The CANcoder's sample is the
+  // reading wrapped (CANcoderAbsoluteRot); every reader but a driver that
+  // follows none reports the reading over its own ratio, as
+  // SimBackend::Read does (ReadsOwnPosition).
+  struct RemoteCANcoder {
+    struct Reader {
+      std::uint16_t id = 0;
+      double ratio = 1;
+    };
+    std::uint16_t sensor_id = 0;
+    std::uint16_t turning_id = 0;
+    double sign = 1;
+    double ratio = 1;
+    std::vector<Reader> readers;
+    bool anchor_pending = true;
+    double sensor_rot = 0;
+    double motor_rot = 0;
+  };
+  std::vector<RemoteCANcoder> remote_cancoders;
   std::map<std::uint16_t, bool> digital_inputs;
   std::map<std::uint16_t, double> analog_inputs;
 
@@ -267,6 +297,16 @@ struct SimHardware::Impl {
     return hardware::MotorConfig{.id = id};
   }
 
+  // A script of a remote CANcoder or of the motor that turns it: the next
+  // ideal tick anchors the pair where it then is.
+  void Reanchor(Kind kind, std::uint16_t id) {
+    for (auto& link : remote_cancoders) {
+      if (kind == Kind::kMotor ? link.turning_id == id : link.sensor_id == id) {
+        link.anchor_pending = true;
+      }
+    }
+  }
+
   void Neutralize(const hardware::Devices& devices) {
     for (const auto id : devices.motors) {
       applied_motors[id] = hardware::MotorRequest{.id = id};
@@ -408,8 +448,16 @@ struct SimHardware::Impl {
   // first; then a follower whose applied request is not neutral (its
   // master's mode) takes its master's motion, as SimBackend reports it
   // (hardware::FollowMasterSample), and a neutral follower decays as any
-  // neutral motor does.
+  // neutral motor does; then each remote CANcoder moves with its motor.
   void ApplyIdealMotors() {
+    // A link scripted since the last ideal tick anchors where the CANcoder
+    // and its turning motor are before this tick moves the motor.
+    for (auto& link : remote_cancoders) {
+      if (!link.anchor_pending) continue;
+      link.anchor_pending = false;
+      link.sensor_rot = sensors[link.sensor_id].position;
+      link.motor_rot = motors[link.turning_id].position;
+    }
     const double dt = std::chrono::duration<double>(period).count();
     const auto& configs = config.hardware.motors;
     const auto request_of = [&](const hardware::MotorConfig& motor) {
@@ -446,6 +494,23 @@ struct SimHardware::Impl {
                                    sample);
       axis.position = sample.position_rot;
       axis.velocity = sample.velocity_rps;
+    }
+    // Each remote CANcoder's one reading after its turning motor moved, from
+    // its anchor (RemoteCANcoder); its ages stay as scripted.
+    for (const auto& link : remote_cancoders) {
+      const MotorAxis& turning = motors[link.turning_id];
+      const double position_rot =
+          link.sensor_rot +
+          link.sign * (turning.position - link.motor_rot) * link.ratio;
+      const double velocity_rps = link.sign * turning.velocity * link.ratio;
+      Axis& sensor = sensors[link.sensor_id];
+      sensor.position = hardware::CANcoderAbsoluteRot(position_rot);
+      sensor.velocity = velocity_rps;
+      for (const auto& reader : link.readers) {
+        MotorAxis& axis = motors[reader.id];
+        axis.position = position_rot / reader.ratio;
+        axis.velocity = velocity_rps / reader.ratio;
+      }
     }
   }
 
@@ -817,6 +882,55 @@ SimHardware::SimHardware(Sim& sim) : impl_{std::make_shared<Impl>(sim)} {
       static_cast<std::uint8_t>(hardware::CanBuses(impl.config.hardware).count);
   impl.can_buses = hardware::CanBusTable{impl.config_id};
   impl.period = std::chrono::microseconds{impl.config.hardware.period_us};
+  // Each remote CANcoder's link (Impl::RemoteCANcoder), and its map entries
+  // held from the start, so an ideal tick allocates nothing.
+  const auto& motors = impl.config.hardware.motors;
+  const auto& sensors = impl.config.hardware.sensors;
+  // The CANcoder a motor reads as its remote sensor, or none.
+  const auto cancoder_of =
+      [&](const hardware::MotorConfig& motor) -> const hardware::SensorConfig* {
+    if (motor.feedback != hardware::Feedback::kRemoteCANcoder) return nullptr;
+    for (const auto& sensor : sensors) {
+      if (sensor.id == motor.feedback_sensor_id) {
+        return sensor.kind == hardware::SensorKind::kCANcoder ? &sensor
+                                                              : nullptr;
+      }
+    }
+    return nullptr;
+  };
+  for (const auto& sensor : sensors) {
+    if (sensor.kind != hardware::SensorKind::kCANcoder) continue;
+    const auto driver_index = hardware::CANcoderDriver(motors, sensor.id);
+    if (!driver_index) continue;
+    const hardware::MotorConfig& driver = motors[*driver_index];
+    const hardware::MotorConfig* turning = &driver;
+    for (const auto& motor : motors) {
+      if (driver.master_id != 0 && motor.id == driver.master_id) {
+        turning = &motor;
+      }
+    }
+    Impl::RemoteCANcoder link{.sensor_id = sensor.id,
+                              .turning_id = turning->id,
+                              .ratio = hardware::SensorToMechanism(driver)};
+    if (turning != &driver) {
+      const auto* turning_cancoder = cancoder_of(*turning);
+      const bool turning_inverted = turning_cancoder != nullptr
+                                        ? turning_cancoder->inverted
+                                        : turning->inverted;
+      link.sign =
+          (turning_inverted ? -1.0 : 1.0) * (sensor.inverted ? -1.0 : 1.0);
+    }
+    for (const auto& motor : motors) {
+      if (cancoder_of(motor) != &sensor) continue;
+      if (&motor == &driver && turning == &driver) continue;  // its own axis
+      link.readers.push_back(
+          {.id = motor.id, .ratio = hardware::SensorToMechanism(motor)});
+      impl.motors.try_emplace(motor.id);
+    }
+    impl.sensors.try_emplace(sensor.id);
+    impl.motors.try_emplace(turning->id);
+    impl.remote_cancoders.push_back(std::move(link));
+  }
   for (const auto& [name, devices] : impl.config.subsystems) {
     if (!devices.owns_actuators()) continue;
     std::uint32_t period_us = impl.config.hardware.period_us;
@@ -848,11 +962,12 @@ void SimHardware::set_motor(std::string_view node, std::string_view device,
                             std::uint32_t position_age_us,
                             std::uint32_t velocity_age_us, double temperature_c,
                             double supply_current_a, double stator_current_a) {
-  impl_->motors[impl_->Id(node, Kind::kMotor, device)] = {
-      {position, velocity, position_age_us, velocity_age_us},
-      temperature_c,
-      supply_current_a,
-      stator_current_a};
+  const std::uint16_t id = impl_->Id(node, Kind::kMotor, device);
+  impl_->motors[id] = {{position, velocity, position_age_us, velocity_age_us},
+                       temperature_c,
+                       supply_current_a,
+                       stator_current_a};
+  impl_->Reanchor(Kind::kMotor, id);
 }
 
 void SimHardware::set_limit_switches(std::string_view node,
@@ -883,9 +998,10 @@ void SimHardware::set_cancoder(std::string_view node, std::string_view device,
                                double position, double velocity,
                                std::uint32_t position_age_us,
                                std::uint32_t velocity_age_us) {
-  impl_->sensors[impl_->Id(node, Kind::kCANcoder, device)] = {
-      hardware::CANcoderAbsoluteRot(position), velocity, position_age_us,
-      velocity_age_us};
+  const std::uint16_t id = impl_->Id(node, Kind::kCANcoder, device);
+  impl_->sensors[id] = {hardware::CANcoderAbsoluteRot(position), velocity,
+                        position_age_us, velocity_age_us};
+  impl_->Reanchor(Kind::kCANcoder, id);
 }
 
 void SimHardware::set_gyro(std::string_view node, std::string_view device,

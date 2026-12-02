@@ -733,8 +733,9 @@ digital and PWM included, until feedback returns: `reset_device` on every
 motor and CAN sensor (a CAN brownout) is total loss until the restore ends.
 As on the gateway, by its own function, a follower applies its master's mode
 whatever it was sent itself (neutral while it cannot drive), and with
-`ideal_motors()` it moves with its master, sign-flipped for `oppose_master`,
-as the simulated gateway reports it. A motor's `voltage()` reads what the
+`ideal_motors()` one on its rotor moves with its master, sign-flipped for
+`oppose_master`, as the simulated gateway reports it (one on a remote
+CANcoder reports the CANcoder's reading, below). A motor's `voltage()` reads what the
 ideal simulated gateway reports for its applied output, with or without
 `ideal_motors()`: a `set_voltage` demand (after the clamp to `max_voltage`),
 0 in every other mode and while neutral or disabled, and a follower its
@@ -742,7 +743,16 @@ master's, sign-flipped for `oppose_master`. Inspection never refreshes
 freshness. With `ideal_motors()`, neutral velocity decays each tick by
 `min(1, period/tau)`, with `tau = 50 ms` for brake and `1 s` for coast;
 velocity below `0.01 rps` snaps to zero. Position continues integrating during
-decay. Python exposes the same accessors.
+decay. With `ideal_motors()` a remote CANcoder has one reading, as the
+simulated gateway gives it: it turns with the first motor reading it that
+follows none (else with the first reader's master), by that motor's motion
+times the first such reader's `sensor_to_mechanism_ratio`, from where
+`set_cancoder` and `set_motor` last put the pair; the CANcoder reports it
+wrapped to [-0.5, 0.5), and every other motor reading it, followers
+included, reports it over its own ratio, an opposed follower's not negated
+([talOS/devices/testing.h](../talOS/devices/testing.h) has the direction
+rule). Unlike the simulated gateway, the pair does not start at the
+CANcoder's `offset_rot`. Python exposes the same accessors.
 
 Python: `from talos.testing import Sim, SimHardware` (`//talOS/python:testing`),
 the same methods (`Sim.from_toml`, `sim.add(Cls, name)`, `sim.remove(name)`,

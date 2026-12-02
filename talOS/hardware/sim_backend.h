@@ -47,9 +47,9 @@ inline PwmSample PwmSampleOf(const PwmRequest& request) {
 // The ideal motion of a follower whose request is not neutral (its master's
 // mode, ResolveFollowers in gate.h): its master's position, velocity and
 // voltage, sign-flipped for oppose_master. SimBackend and
-// testing::SimHardware's ideal_motors() report it alike, except that
-// SimBackend reports a follower on a remote CANcoder at that CANcoder's
-// reading (REQ-DEV-47).
+// testing::SimHardware's ideal_motors() report it alike, and both report a
+// follower on a remote CANcoder at that CANcoder's reading instead
+// (REQ-DEV-47).
 inline void FollowMasterSample(const MotorConfig& follower,
                                const MotorSample& master, MotorSample& sample) {
   const double sign = follower.oppose_master ? -1.0 : 1.0;
@@ -63,6 +63,17 @@ inline void FollowMasterSample(const MotorConfig& follower,
 // master's (FollowMasterSample). testing::SimHardware reports it alike.
 inline double IdealAppliedVoltage(const MotorRequest& request) {
   return request.mode == Mode::kVoltage ? request.demand : 0.0;
+}
+// CANcoder rotations per mechanism rotation of a motor with remote-CANcoder
+// feedback: its sensor_to_mechanism_ratio, 1 when that is not a positive
+// finite number. SimBackend turns a CANcoder by its driver's motion times
+// the driver's ratio, and reports a motor reading it over its own ratio
+// (CANcoderReading); testing::SimHardware's ideal_motors() uses it alike.
+inline double SensorToMechanism(const MotorConfig& m) {
+  return std::isfinite(m.sensor_to_mechanism_ratio) &&
+                 m.sensor_to_mechanism_ratio > 0.0
+             ? m.sensor_to_mechanism_ratio
+             : 1.0;
 }
 // What both simulated backends, the ideal SimBackend and the physics-backed
 // sim::PhysicsSimBackend, do alike with what the gateway hands them: latch
@@ -320,12 +331,6 @@ class SimBackend final : public SimBackendBase {
   }
 
  private:
-  static double SensorToMechanism(const MotorConfig& m) {
-    return std::isfinite(m.sensor_to_mechanism_ratio) &&
-                   m.sensor_to_mechanism_ratio > 0.0
-               ? m.sensor_to_mechanism_ratio
-               : 1.0;
-  }
   // Motor i's master's index, or i for an independent motor (config refuses
   // follower chains).
   std::size_t MechanismOf(std::size_t i) const {

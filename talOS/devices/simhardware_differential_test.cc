@@ -1,0 +1,603 @@
+// SimHardware against the gateway it stands in for, beyond followers
+// (follower_differential_test.cc): remote-CANcoder motion.
+//
+// For generated motors (one to three, each maybe fed by its own remote
+// CANcoder in the absolute or the rezero frame, with a generated
+// sensor_to_mechanism_ratio, rotor_to_sensor_ratio and CANcoder offset) and
+// generated requests in the modes the ideal backend models,
+// testing::SimHardware with ideal_motors() and a real hardware::Gateway over
+// the ideal hardware::SimBackend, given the same command observing the same
+// State, publish the same motor motion and the same CANcoder motion: its
+// absolute position wrapped to [-0.5, 0.5) and its velocity, both the
+// motor's times sensor_to_mechanism_ratio. For generated follower groups
+// (FollowerGroupsMatchSimBackend: a master and up to two followers, each on
+// its rotor, its own CANcoder or its master's, with generated inverted,
+// oppose_master, ratios and offsets, a follower maybe listed first) both
+// sides report each CANcoder's one reading (REQ-DEV-47) alike: the sample
+// and every reader's position or velocity.
+//
+// Limit: both sides call the helpers below, so a bug inside one is the same
+// on both sides and invisible here. Each is judged on its own against
+// hand-written values by the test named:
+// - hardware::SensorToMechanism:
+//   FollowerFeedback.SensorToMechanismIsTheRatioOrOne
+//   (talOS/hardware/follower_feedback_test.cc);
+// - hardware::CANcoderDriver and the reading SimBackend derives from it:
+//   FollowerFeedback.SimBackendReportsWhatTheRobotReports (the robot's
+//   table, the follower listed before and after its master);
+// - hardware::CANcoderAbsoluteRot:
+//   SimHardwareTest.CancoderPositionWrapsAsTheRoboRioReportsIt
+//   (testing_test.cc);
+// - hardware::FollowMasterSample:
+//   FollowerFeedback.SimBackendReportsWhatTheRobotReports (its rotor rows)
+//   and
+//   SimHardwareFollowers.AFollowerAppliesItsMastersModeNotItsOwn;
+// - hardware::ResolveFollowers:
+//   SimHardwareFollowers.AFollowerAppliesItsMastersModeNotItsOwn;
+// - hardware::IdealAppliedVoltage:
+//   SimHardwareVoltage.AVoltageDemandReadsBackAsAppliedVoltage.
+// SimHardware's own turn rule (which motor turns a CANcoder, its direction,
+// which readers report the reading) is not shared, and this test judges it.
+//
+// Intended differences, not compared:
+// - the start: SimBackend puts a remote-CANcoder motor at offset_rot /
+//   sensor_to_mechanism_ratio, SimHardware where set_motor() and
+//   set_cancoder() put the pair; the test scripts SimHardware's pair to
+//   SimBackend's start, so the CANcoder positions are compared to 1e-12
+//   rotations (around the circle) rather than bit for bit;
+// - a neutral motor's motion (as in follower_differential_test.cc), so
+//   positions are compared only under a position demand and velocities only
+//   under a velocity demand;
+// - timing: as in follower_differential_test.cc, the gateway accepts each
+//   command one tick before the tick it compares.
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <initializer_list>
+#include <map>
+#include <optional>
+#include <random>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "talOS/configuration/config_parser.h"
+#include "talOS/devices/access.h"
+#include "talOS/devices/testing.h"
+#include "talOS/hardware/feedback.h"
+#include "talOS/hardware/gateway.h"
+#include "talOS/hardware/packet.h"
+#include "talOS/hardware/sim_backend.h"
+#include "talOS/node/sim_access.h"
+
+namespace talos::testing {
+namespace {
+
+using namespace std::chrono_literals;
+using hardware::Mode;
+using Kind = detail::DeviceKind;
+
+constexpr std::uint64_t kBootId = 0xD1FF;
+constexpr std::uint64_t kPeriodUs = 5000;
+
+hardware::State LatestState(const Sim& sim) {
+  const auto packet = sim.latest<hardware::Packet>(hardware::kStateTopic);
+  hardware::State state{};
+  EXPECT_TRUE(packet && hardware::Decode(packet->bytes(), state));
+  return state;
+}
+
+const hardware::MotorSample* MotorOf(const hardware::State& state,
+                                     std::uint16_t id) {
+  for (std::size_t i = 0; i < state.motor_count; ++i) {
+    if (state.motors[i].id == id) return &state.motors[i];
+  }
+  return nullptr;
+}
+
+const hardware::SensorSample* SensorOf(const hardware::State& state,
+                                       std::uint16_t id) {
+  for (std::size_t i = 0; i < state.sensor_count; ++i) {
+    if (state.sensors[i].id == id) return &state.sensors[i];
+  }
+  return nullptr;
+}
+
+// The distance between two CANcoder absolute positions around the circle.
+double CircularDistance(double a, double b) {
+  return std::abs(hardware::CANcoderAbsoluteRot(a - b));
+}
+
+// A command observing `state` with one request per motor, in `order`.
+hardware::Command CommandFor(
+    const hardware::State& state, std::span<const std::uint16_t> order,
+    const std::map<std::uint16_t, hardware::MotorRequest>& requests) {
+  hardware::Command command{};
+  command.config_id = state.config_id;
+  command.boot_id = state.boot_id;
+  command.epoch = state.epoch;
+  command.observed_time_us = state.sample_time_us;
+  for (const auto id : order) command.motors[command.count++] = requests.at(id);
+  return command;
+}
+
+void SendRequest(Sim& sim, std::string_view subsystem,
+                 const hardware::Command& command) {
+  hardware::Packet packet{};
+  packet.size =
+      static_cast<std::uint32_t>(hardware::Encode(command, packet.data));
+  ASSERT_GT(packet.size, 0u);
+  sim.publish(hardware::RequestTopic(subsystem), packet);
+}
+
+struct Motor {
+  std::string name;
+  std::optional<std::string> cancoder;  // its remote CANcoder, if any
+  double sensor_to_mechanism = 1.0;
+  double offset_rot = 0.0;
+};
+
+// REQ-DEV-07: SimHardware's ideal motors move a remote CANcoder as the
+// gateway over SimBackend reports it: absolute on the sensor shaft
+// (CANcoderAbsoluteRot of the motor's position times
+// sensor_to_mechanism_ratio), and the motor's velocity times that ratio.
+TEST(SimHardwareRemoteCANcoderDifferential, MatchesTheGatewayOverSimBackend) {
+  std::mt19937 rng{20261203};
+  const auto chance = [&](double p) {
+    return std::bernoulli_distribution{p}(rng);
+  };
+  const auto pick = [&](std::initializer_list<double> values) {
+    const auto i =
+        std::uniform_int_distribution<std::size_t>{0, values.size() - 1}(rng);
+    return *(values.begin() + i);
+  };
+  int positions_compared = 0;  // the test is not idle
+  int wraps_compared = 0;      // positions past the CANcoder's window
+  int velocities_compared = 0;
+  for (int round_trip = 0; round_trip < 40; ++round_trip) {
+    std::vector<Motor> motors;
+    const int count = std::uniform_int_distribution{1, 3}(rng);
+    std::string toml =
+        "[robot]\nperiod_us = 5000\ncommand_timeout_us = 50000\n";
+    for (int i = 0; i < count; ++i) {
+      Motor motor{.name = "m" + std::to_string(i)};
+      toml += "[subsystems.mech.motors." + motor.name +
+              "]\ncan_id = " + std::to_string(2 * i + 1) + "\n";
+      if (chance(0.8)) {
+        motor.cancoder = "cc" + std::to_string(i);
+        motor.sensor_to_mechanism = pick({1.0, 0.5, 2.0, 3.75});
+        motor.offset_rot =
+            chance(0.5) ? 0.0 : std::uniform_real_distribution{-0.5, 0.5}(rng);
+        toml += "feedback = \"RemoteCANcoder\"\nfeedback_sensor = \"" +
+                *motor.cancoder + "\"\n" + "sensor_to_mechanism_ratio = " +
+                std::to_string(motor.sensor_to_mechanism) + "\n" +
+                "rotor_to_sensor_ratio = " + std::to_string(pick({1.0, 12.8})) +
+                "\n";
+        if (chance(0.5)) toml += "position_frame = \"absolute\"\n";
+        char offset[64];
+        std::snprintf(offset, sizeof offset, "%.17g", motor.offset_rot);
+        toml +=
+            "[subsystems.mech.sensors." + *motor.cancoder +
+            "]\ntype = \"CANcoder\"\ncan_id = " + std::to_string(2 * i + 2) +
+            "\noffset_rot = " + offset + "\n";
+      }
+      motors.push_back(motor);
+    }
+    SCOPED_TRACE(toml);
+
+    auto sim = Sim::FromToml(toml);
+    const auto config =
+        config::ParseRobotConfig(detail::SimAccess::config_path(sim));
+    const auto id = [&](Kind kind, const std::string& name) {
+      return detail::HardwareAccess::device_id(config, "mech", kind, name);
+    };
+    SimHardware hw{sim};
+    hw.ideal_motors();
+    hw.enable();
+    // SimBackend's start (Configure): the motor at offset_rot / ratio, its
+    // CANcoder reading the offset.
+    for (const auto& motor : motors) {
+      if (!motor.cancoder) continue;
+      hw.set_motor("mech", motor.name,
+                   motor.offset_rot / motor.sensor_to_mechanism, 0);
+      hw.set_cancoder("mech", *motor.cancoder, motor.offset_rot, 0);
+    }
+    sim.step(0ms);
+
+    hardware::Config gateway_config = config.hardware;
+    gateway_config.commissioned = true;  // as SimHardware treats it
+    hardware::SimBackend backend;
+    hardware::Gateway gateway{gateway_config, backend, kBootId};
+    std::uint64_t now_us = 1000;
+    std::uint64_t sequence = 0;
+    gateway.Tick(now_us, true);
+    const auto tick = [&] {
+      sim.step(std::chrono::microseconds{kPeriodUs});
+      now_us += kPeriodUs;
+      gateway.Tick(now_us, true);
+    };
+    tick();
+
+    std::vector<std::uint16_t> gateway_order;
+    for (const auto& motor : gateway_config.motors) {
+      gateway_order.push_back(motor.id);
+    }
+    const auto& subsystem_order = config.subsystems.at("mech").motors;
+    for (int round = 0; round < 6; ++round) {
+      SCOPED_TRACE("round " + std::to_string(round));
+      std::map<std::uint16_t, hardware::MotorRequest> requests;
+      for (const auto& motor : motors) {
+        hardware::MotorRequest request{.id = id(Kind::kMotor, motor.name)};
+        switch (std::uniform_int_distribution{0, 4}(rng)) {
+          case 0:
+            break;
+          case 1:
+            request.mode = Mode::kVelocity;
+            request.demand = std::uniform_real_distribution{-20.0, 20.0}(rng);
+            break;
+          case 2:
+            request.mode = Mode::kPosition;
+            request.demand = std::uniform_real_distribution{-5.0, 5.0}(rng);
+            break;
+          case 3:
+            request.mode = Mode::kMotionMagic;
+            request.demand = std::uniform_real_distribution{-5.0, 5.0}(rng);
+            break;
+          default:
+            request.mode = Mode::kVoltage;
+            request.demand = std::uniform_real_distribution{-12.0, 12.0}(rng);
+            break;
+        }
+        requests[request.id] = request;
+      }
+      SendRequest(sim, "mech",
+                  CommandFor(LatestState(sim), subsystem_order, requests));
+      gateway.Accept(CommandFor(gateway.snapshot(), gateway_order, requests),
+                     ++sequence, now_us);
+      // Two ticks: a velocity demand has moved the position, so the next
+      // round's position demand is a step away from it.
+      tick();
+      tick();
+
+      const auto sim_state = LatestState(sim);
+      const auto gateway_state = gateway.snapshot();
+      for (const auto& motor : motors) {
+        SCOPED_TRACE(motor.name);
+        const auto motor_id = id(Kind::kMotor, motor.name);
+        const auto applied = hw.applied_motor("mech", motor.name);
+        ASSERT_EQ(applied.mode, requests.at(motor_id).mode);
+        const auto* sim_motor = MotorOf(sim_state, motor_id);
+        const auto* gateway_motor = MotorOf(gateway_state, motor_id);
+        ASSERT_NE(sim_motor, nullptr);
+        ASSERT_NE(gateway_motor, nullptr);
+        ASSERT_TRUE(sim_motor->valid && gateway_motor->valid);
+        const bool position = applied.mode == Mode::kPosition ||
+                              applied.mode == Mode::kMotionMagic;
+        const bool velocity = applied.mode == Mode::kVelocity;
+        if (position) {
+          EXPECT_DOUBLE_EQ(sim_motor->position_rot,
+                           gateway_motor->position_rot);
+        } else if (velocity) {
+          EXPECT_DOUBLE_EQ(sim_motor->velocity_rps,
+                           gateway_motor->velocity_rps);
+        }
+        if (!motor.cancoder) continue;
+        const auto sensor_id = id(Kind::kCANcoder, *motor.cancoder);
+        const auto* sim_sensor = SensorOf(sim_state, sensor_id);
+        const auto* gateway_sensor = SensorOf(gateway_state, sensor_id);
+        ASSERT_NE(sim_sensor, nullptr);
+        ASSERT_NE(gateway_sensor, nullptr);
+        ASSERT_TRUE(sim_sensor->valid && gateway_sensor->valid);
+        if (position) {
+          EXPECT_LE(CircularDistance(sim_sensor->position_rot,
+                                     gateway_sensor->position_rot),
+                    1e-12)
+              << "SimHardware " << sim_sensor->position_rot << ", gateway "
+              << gateway_sensor->position_rot;
+          EXPECT_GE(sim_sensor->position_rot, -0.5);
+          EXPECT_LT(sim_sensor->position_rot, 0.5);
+          ++positions_compared;
+          if (std::abs(applied.demand * motor.sensor_to_mechanism) > 0.5) {
+            ++wraps_compared;
+          }
+        } else if (velocity) {
+          EXPECT_DOUBLE_EQ(sim_sensor->velocity_rps,
+                           gateway_sensor->velocity_rps);
+          ++velocities_compared;
+        }
+      }
+    }
+  }
+  EXPECT_GT(positions_compared, 20);
+  EXPECT_GT(wraps_compared, 10);
+  EXPECT_GT(velocities_compared, 20);
+}
+
+// A motor of a generated follower group and the CANcoder it reads.
+struct GroupMotor {
+  std::string name;
+  bool follower = false;
+  enum class Feedback { kRotor, kOwn, kMasters } feedback = Feedback::kRotor;
+  double ratio = 1.0;  // its sensor_to_mechanism_ratio
+  // Its own CANcoder (kOwn): name, offset and direction.
+  std::string cancoder;
+  double offset_rot = 0.0;
+};
+
+// REQ-DEV-07, REQ-DEV-47: in a follower group (a master and up to two
+// followers, each on its rotor, its own remote CANcoder or, a follower, its
+// master's; any inverted, oppose_master, ratio and offset; a follower
+// maybe listed before its master), SimHardware's ideal motors report each
+// CANcoder's one reading as the gateway over SimBackend does: the CANcoder's
+// sample, and every reader that does not turn it reporting it over its own
+// ratio, an opposed follower's not negated.
+TEST(SimHardwareRemoteCANcoderDifferential, FollowerGroupsMatchSimBackend) {
+  std::mt19937 rng{20261204};
+  const auto chance = [&](double p) {
+    return std::bernoulli_distribution{p}(rng);
+  };
+  const auto pick = [&](std::initializer_list<double> values) {
+    const auto i =
+        std::uniform_int_distribution<std::size_t>{0, values.size() - 1}(rng);
+    return *(values.begin() + i);
+  };
+  const auto number = [](double value) {
+    char text[64];
+    std::snprintf(text, sizeof text, "%.17g", value);
+    return std::string{text};
+  };
+  using Feedback = GroupMotor::Feedback;
+  int follower_readings_compared = 0;  // followers on a CANcoder: not idle
+  int cancoders_compared = 0;
+  for (int round_trip = 0; round_trip < 60; ++round_trip) {
+    std::vector<GroupMotor> group;
+    GroupMotor master{.name = "master"};
+    if (chance(0.7)) master.feedback = Feedback::kOwn;
+    group.push_back(master);
+    const int followers = std::uniform_int_distribution{0, 2}(rng);
+    for (int f = 0; f < followers; ++f) {
+      GroupMotor follower{.name = (chance(0.5) ? "a_follower" : "z_follower") +
+                                  std::to_string(f),
+                          .follower = true};
+      const int feedback = std::uniform_int_distribution{0, 2}(rng);
+      follower.feedback = feedback == 0   ? Feedback::kRotor
+                          : feedback == 1 ? Feedback::kOwn
+                          : master.feedback == Feedback::kOwn
+                              ? Feedback::kMasters
+                              : Feedback::kOwn;
+      group.push_back(follower);
+    }
+    std::string toml =
+        "[robot]\nperiod_us = 5000\ncommand_timeout_us = 50000\n";
+    int can_id = 1;
+    for (auto& motor : group) {
+      toml += "[subsystems.mech.motors." + motor.name +
+              "]\ncan_id = " + std::to_string(can_id++) + "\n";
+      if (motor.follower) {
+        toml += "follow = \"master\"\n";
+        if (chance(0.5)) toml += "oppose_master = true\n";
+      } else if (chance(0.5)) {
+        toml += "inverted = true\n";
+      }
+      if (motor.feedback == Feedback::kRotor) continue;
+      motor.ratio = pick({1.0, 0.5, 2.0, 3.75});
+      motor.cancoder = motor.feedback == Feedback::kOwn
+                           ? "cc_" + motor.name
+                           : group.front().cancoder;
+      toml += "feedback = \"RemoteCANcoder\"\nfeedback_sensor = \"" +
+              motor.cancoder +
+              "\"\nsensor_to_mechanism_ratio = " + number(motor.ratio) + "\n";
+      if (motor.feedback != Feedback::kOwn) continue;
+      motor.offset_rot =
+          chance(0.5) ? 0.0 : std::uniform_real_distribution{-0.5, 0.5}(rng);
+      toml += "[subsystems.mech.sensors." + motor.cancoder +
+              "]\ntype = \"CANcoder\"\ncan_id = " + std::to_string(can_id++) +
+              "\noffset_rot = " + number(motor.offset_rot) + "\n";
+      if (chance(0.5)) toml += "inverted = true\n";
+    }
+    SCOPED_TRACE(toml);
+
+    auto sim = Sim::FromToml(toml);
+    const auto config =
+        config::ParseRobotConfig(detail::SimAccess::config_path(sim));
+    const auto id = [&](Kind kind, const std::string& name) {
+      return detail::HardwareAccess::device_id(config, "mech", kind, name);
+    };
+    SimHardware hw{sim};
+    hw.ideal_motors();
+    hw.enable();
+    // SimBackend's start (Configure): a master on its own CANcoder at
+    // offset_rot / ratio, and every CANcoder reading its offset.
+    for (const auto& motor : group) {
+      if (motor.feedback != Feedback::kOwn) continue;
+      if (!motor.follower) {
+        hw.set_motor("mech", motor.name, motor.offset_rot / motor.ratio, 0);
+      }
+      hw.set_cancoder("mech", motor.cancoder, motor.offset_rot, 0);
+    }
+    sim.step(0ms);
+
+    hardware::Config gateway_config = config.hardware;
+    gateway_config.commissioned = true;  // as SimHardware treats it
+    hardware::SimBackend backend;
+    hardware::Gateway gateway{gateway_config, backend, kBootId};
+    std::uint64_t now_us = 1000;
+    std::uint64_t sequence = 0;
+    gateway.Tick(now_us, true);
+    const auto tick = [&] {
+      sim.step(std::chrono::microseconds{kPeriodUs});
+      now_us += kPeriodUs;
+      gateway.Tick(now_us, true);
+    };
+    tick();
+
+    std::vector<std::uint16_t> gateway_order;
+    for (const auto& motor : gateway_config.motors) {
+      gateway_order.push_back(motor.id);
+    }
+    const auto& subsystem_order = config.subsystems.at("mech").motors;
+    const auto master_id = id(Kind::kMotor, "master");
+    for (int round = 0; round < 6; ++round) {
+      SCOPED_TRACE("round " + std::to_string(round));
+      // The master's request; each follower applies the master's mode
+      // whatever it is sent (hardware::ResolveFollowers).
+      hardware::MotorRequest drive{.id = master_id};
+      switch (std::uniform_int_distribution{0, 3}(rng)) {
+        case 0:
+          break;
+        case 1:
+          drive.mode = Mode::kVelocity;
+          drive.demand = std::uniform_real_distribution{-20.0, 20.0}(rng);
+          break;
+        case 2:
+          drive.mode = Mode::kPosition;
+          drive.demand = std::uniform_real_distribution{-5.0, 5.0}(rng);
+          break;
+        default:
+          drive.mode = Mode::kMotionMagic;
+          drive.demand = std::uniform_real_distribution{-5.0, 5.0}(rng);
+          break;
+      }
+      std::map<std::uint16_t, hardware::MotorRequest> requests;
+      for (const auto& motor : group) {
+        const auto motor_id = id(Kind::kMotor, motor.name);
+        requests[motor_id] =
+            motor.follower
+                ? hardware::MotorRequest{.id = motor_id, .mode = drive.mode}
+                : drive;
+      }
+      SendRequest(sim, "mech",
+                  CommandFor(LatestState(sim), subsystem_order, requests));
+      gateway.Accept(CommandFor(gateway.snapshot(), gateway_order, requests),
+                     ++sequence, now_us);
+      tick();
+      tick();
+
+      const bool position =
+          drive.mode == Mode::kPosition || drive.mode == Mode::kMotionMagic;
+      const bool velocity = drive.mode == Mode::kVelocity;
+      if (!position && !velocity) continue;  // neutral motion differs
+      const auto sim_state = LatestState(sim);
+      const auto gateway_state = gateway.snapshot();
+      for (const auto& motor : group) {
+        SCOPED_TRACE(motor.name);
+        const auto motor_id = id(Kind::kMotor, motor.name);
+        ASSERT_EQ(hw.applied_motor("mech", motor.name).mode, drive.mode);
+        const auto* sim_motor = MotorOf(sim_state, motor_id);
+        const auto* gateway_motor = MotorOf(gateway_state, motor_id);
+        ASSERT_NE(sim_motor, nullptr);
+        ASSERT_NE(gateway_motor, nullptr);
+        ASSERT_TRUE(sim_motor->valid && gateway_motor->valid);
+        if (position) {
+          EXPECT_NEAR(sim_motor->position_rot, gateway_motor->position_rot,
+                      1e-9);
+        } else {
+          EXPECT_NEAR(sim_motor->velocity_rps, gateway_motor->velocity_rps,
+                      1e-9);
+        }
+        if (motor.follower && motor.feedback != Feedback::kRotor) {
+          ++follower_readings_compared;
+        }
+        if (motor.feedback != Feedback::kOwn) continue;
+        const auto sensor_id = id(Kind::kCANcoder, motor.cancoder);
+        const auto* sim_sensor = SensorOf(sim_state, sensor_id);
+        const auto* gateway_sensor = SensorOf(gateway_state, sensor_id);
+        ASSERT_NE(sim_sensor, nullptr);
+        ASSERT_NE(gateway_sensor, nullptr);
+        if (position) {
+          EXPECT_LE(CircularDistance(sim_sensor->position_rot,
+                                     gateway_sensor->position_rot),
+                    1e-9)
+              << "SimHardware " << sim_sensor->position_rot << ", gateway "
+              << gateway_sensor->position_rot;
+        } else {
+          EXPECT_NEAR(sim_sensor->velocity_rps, gateway_sensor->velocity_rps,
+                      1e-9);
+        }
+        ++cancoders_compared;
+      }
+    }
+  }
+  EXPECT_GT(follower_readings_compared, 40);
+  EXPECT_GT(cancoders_compared, 60);
+}
+
+// REQ-DEV-07: with ideal_motors(), a remote CANcoder's position is the one
+// set_cancoder() scripted until the motor it feeds moves, and the motor's
+// motion then moves it on from there; its velocity is the motor's times
+// sensor_to_mechanism_ratio. set_cancoder() or set_motor() again pins the
+// pair where each then is: a set_motor() moves the motor alone.
+TEST(SimHardwareRemoteCANcoder, AScriptedReadingIsWhereMotionContinuesFrom) {
+  auto sim = Sim::FromToml(R"(
+[robot]
+period_us = 5000
+command_timeout_us = 50000
+[subsystems.mech.sensors.angle]
+type = "CANcoder"
+can_id = 4
+[subsystems.mech.motors.arm]
+can_id = 5
+feedback = "RemoteCANcoder"
+feedback_sensor = "angle"
+position_frame = "absolute"
+sensor_to_mechanism_ratio = 2.0
+)");
+  const auto config =
+      config::ParseRobotConfig(detail::SimAccess::config_path(sim));
+  const auto arm =
+      detail::HardwareAccess::device_id(config, "mech", Kind::kMotor, "arm");
+  const auto angle = detail::HardwareAccess::device_id(
+      config, "mech", Kind::kCANcoder, "angle");
+  SimHardware hw{sim};
+  hw.ideal_motors();
+  hw.enable();
+  hw.set_motor("mech", "arm", 1.0, 0);
+  hw.set_cancoder("mech", "angle", 0.3, 0.7);
+  sim.step(5ms);
+  const auto cancoder = [&] { return *SensorOf(LatestState(sim), angle); };
+  const auto arm_position = [&] {
+    return MotorOf(LatestState(sim), arm)->position_rot;
+  };
+  // Held as scripted while the motor is at rest, at the motor's velocity.
+  EXPECT_DOUBLE_EQ(cancoder().position_rot, 0.3);
+  EXPECT_DOUBLE_EQ(cancoder().velocity_rps, 0.0);
+
+  const auto send = [&](Mode mode, double demand) {
+    SendRequest(
+        sim, "mech",
+        CommandFor(LatestState(sim), config.subsystems.at("mech").motors,
+                   {{arm, {.id = arm, .mode = mode, .demand = demand}}}));
+    sim.step(5ms);
+  };
+  // 0.1 mechanism rotations on: 0.2 CANcoder rotations, to 0.5, which the
+  // CANcoder's window reads as -0.5.
+  send(Mode::kPosition, 1.1);
+  EXPECT_DOUBLE_EQ(arm_position(), 1.1);
+  EXPECT_LE(CircularDistance(cancoder().position_rot, 0.5), 1e-12);
+  EXPECT_GE(cancoder().position_rot, -0.5);
+  EXPECT_LT(cancoder().position_rot, 0.5);
+  send(Mode::kVelocity, 4.0);
+  EXPECT_DOUBLE_EQ(cancoder().velocity_rps, 8.0);
+
+  // Scripting the CANcoder pins it; motion goes on from the motor's place.
+  hw.set_cancoder("mech", "angle", 0.0, 0.0);
+  const double motor_rot = arm_position();
+  send(Mode::kPosition, motor_rot + 0.05);
+  EXPECT_NEAR(cancoder().position_rot, 0.1, 1e-12);
+  // Scripting the motor moves the motor alone.
+  hw.set_motor("mech", "arm", -3.0, 0);
+  send(Mode::kNeutral, 0);
+  EXPECT_DOUBLE_EQ(arm_position(), -3.0);
+  EXPECT_NEAR(cancoder().position_rot, 0.1, 1e-12);
+  send(Mode::kPosition, -3.1);
+  EXPECT_NEAR(cancoder().position_rot, -0.1, 1e-12);
+}
+
+}  // namespace
+}  // namespace talos::testing

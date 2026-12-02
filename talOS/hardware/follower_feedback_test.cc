@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <type_traits>
 
@@ -249,6 +250,25 @@ TEST(FollowerFeedback, SimBackendReportsWhatTheRobotReports) {
 // REQ-DEV-47
 TEST(FollowerFeedback, PhysicsSimBackendReportsWhatTheRobotReports) {
   CheckAgainstTheRobot<PhysicsSimBackend>();
+}
+
+// SensorToMechanism, which SimBackend and testing::SimHardware share, by
+// itself: the configured ratio when it is a positive finite number, else 1.
+// REQ-DEV-47, REQ-DEV-07
+TEST(FollowerFeedback, SensorToMechanismIsTheRatioOrOne) {
+  struct Case {
+    double configured;
+    double ratio;
+  };
+  for (const Case c :
+       {Case{2.0, 2.0}, Case{0.5, 0.5}, Case{3.75, 3.75}, Case{0.0, 1.0},
+        Case{-2.0, 1.0}, Case{std::numeric_limits<double>::infinity(), 1.0},
+        Case{std::numeric_limits<double>::quiet_NaN(), 1.0}}) {
+    SCOPED_TRACE(c.configured);
+    MotorConfig motor;
+    motor.sensor_to_mechanism_ratio = c.configured;
+    EXPECT_EQ(SensorToMechanism(motor), c.ratio);
+  }
 }
 
 // A follower on its master's CANcoder reports the CANcoder's reading, which

@@ -137,6 +137,22 @@ cc_test(
     ],
 )
 
+# SimHardware against hardware::Gateway over SimBackend on remote-CANcoder
+# motion (REQ-DEV-07).
+cc_test(
+    name = "simhardware_differential_test",
+    size = "small",
+    srcs = ["simhardware_differential_test.cc"],
+    deps = [
+        ":access",
+        ":testing",
+        "//talOS/configuration",
+        "//talOS/hardware",
+        "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "devices_test",
     size = "small",
