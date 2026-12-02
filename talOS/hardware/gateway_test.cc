@@ -5639,6 +5639,28 @@ TEST(Gateway,
   EXPECT_EQ(g.last_command_expiry().accepted_us, 405000u);
 }
 
+// A Tick whose clock is behind the command in force expires it, even when it
+// is behind only the command's acceptance and not the State it observed: no
+// age is measured on a clock that went back. At the acceptance instant the
+// command stays in force.
+// REQ-SAFE-18
+TEST(Gateway, ATickBehindTheCommandsAcceptanceExpiresIt) {
+  FakeBackend backend;
+  Gateway g{SwerveConfig(true), backend, 1};
+  g.Tick(1000, true);
+  ASSERT_TRUE(g.Accept(Request(g), 1, 5000));
+  g.Tick(5000, true);
+  ASSERT_TRUE(g.snapshot().flags & kCommandActive);
+  const auto epoch = g.snapshot().epoch;
+  g.Tick(4999, true);
+  EXPECT_FALSE(g.snapshot().flags & kCommandActive);
+  EXPECT_EQ(g.snapshot().epoch, epoch + 1);
+  EXPECT_EQ(g.last_command_expiry().count, 1u);
+  EXPECT_EQ(g.last_command_expiry().neutral_us, 4999u);
+  EXPECT_EQ(g.last_command_expiry().observed_us, 1000u);
+  EXPECT_EQ(g.last_command_expiry().accepted_us, 5000u);
+}
+
 // Another device's restore backoff, at 2 s when that device recovered, does
 // not carry over: a later device-local apply failure on a healthy motor
 // starts its first restore immediately instead of waiting up to 2 s.
