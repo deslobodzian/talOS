@@ -2958,9 +2958,9 @@ TEST(ConfigWire, ChunksAndAssemblesConfigLosslessly) {
   }
 }
 
-// REQ-CONTRACT-02: fully capped Config serializes at exact maximum and
-// round-trips through chunk assembly
-TEST(ConfigWire, FullyCappedSerializationMatchesAssemblyLimit) {
+// A valid Config holding every device list at its cap with every name and
+// bus at its longest: it serializes to kMaxSerializedConfigSize.
+Config FullyCappedConfig() {
   Config config;
   config.motors.resize(kMaxMotors);
   config.sensors.resize(kMaxSensors);
@@ -3006,6 +3006,13 @@ TEST(ConfigWire, FullyCappedSerializationMatchesAssemblyLimit) {
   for (std::size_t i = 0; i < config.pwm_outputs.size(); ++i) {
     config.pwm_outputs[i].channel = static_cast<int>(i);
   }
+  return config;
+}
+
+// REQ-CONTRACT-02: fully capped Config serializes at exact maximum and
+// round-trips through chunk assembly
+TEST(ConfigWire, FullyCappedSerializationMatchesAssemblyLimit) {
+  const auto config = FullyCappedConfig();
   ASSERT_NO_THROW(Validate(config));
   EXPECT_EQ(SerializeConfig(config).size(), kMaxSerializedConfigSize);
 
@@ -3199,6 +3206,64 @@ TEST(ConfigWire, RejectsUnboundedChunkMetadataAndRecovers) {
                                        : ConfigAssembler::Status::kIncomplete);
     }
     EXPECT_EQ(assembler.config(), config);
+  }
+}
+
+// A header consistent in every other respect (stride, count, index, final
+// chunk size) but describing a transfer one byte past the assembly buffer is
+// refused, whatever its stride, so no chunk of it is written; a transfer at
+// both ceilings, kMaxSerializedConfigSize bytes in kMaxConfigChunkCount
+// one-byte chunks, assembles. (kMaxConfigChunkCount equals
+// kMaxSerializedConfigSize, and a chunk carries at least one byte, so a
+// consistent header past the count ceiling is past the size ceiling too.)
+// REQ-CONTRACT-04: oversized chunk metadata is rejected
+TEST(ConfigWire, RefusesAConsistentTransferPastTheCeilingsAndRecovers) {
+  const auto config = FullyCappedConfig();
+  ASSERT_NO_THROW(Validate(config));
+  ConfigAssembler assembler;
+  std::string error;
+  {
+    SCOPED_TRACE("at both ceilings");
+    const auto chunks =
+        CreateConfigChunks(config, sizeof(ConfigChunkHeader) + 1);
+    ASSERT_EQ(chunks.size(), kMaxConfigChunkCount);
+    for (std::size_t i = 0; i < chunks.size(); ++i) {
+      ASSERT_EQ(assembler.AddChunk(chunks[i], error),
+                i + 1 == chunks.size() ? ConfigAssembler::Status::kComplete
+                                       : ConfigAssembler::Status::kIncomplete)
+          << i << ": " << error;
+    }
+    EXPECT_EQ(assembler.config(), config);
+  }
+  constexpr uint32_t kPastSize = kMaxSerializedConfigSize + 1;
+  for (const std::size_t stride : {kMaxConfigChunkData, std::size_t{1}}) {
+    const auto count = static_cast<uint32_t>((kPastSize + stride - 1) / stride);
+    for (const uint32_t index : {uint32_t{0}, count - 1}) {
+      ConfigChunkHeader header;
+      header.config_id = ConfigurationId(config) + 1;
+      header.total_bytes = kPastSize;
+      header.chunk_count = static_cast<uint16_t>(count);
+      header.chunk_index = static_cast<uint16_t>(index);
+      header.chunk_bytes = static_cast<uint32_t>(
+          std::min<std::size_t>(stride, kPastSize - index * stride));
+      SCOPED_TRACE(::testing::Message()
+                   << "stride=" << stride << " count=" << count
+                   << " index=" << index << " bytes=" << header.chunk_bytes);
+      ASSERT_EQ(static_cast<std::size_t>(header.chunk_count), count);
+      std::vector<uint8_t> chunk(sizeof(ConfigChunkHeader) + header.chunk_bytes,
+                                 0xa5);
+      EncodeConfigChunkHeader(header, chunk.data());
+      EXPECT_EQ(assembler.AddChunk(chunk, error),
+                ConfigAssembler::Status::kInvalidChunk);
+      const auto chunks = CreateConfigChunks(config);
+      for (std::size_t i = 0; i < chunks.size(); ++i) {
+        EXPECT_EQ(assembler.AddChunk(chunks[i], error),
+                  i + 1 == chunks.size() ? ConfigAssembler::Status::kComplete
+                                         : ConfigAssembler::Status::kIncomplete)
+            << error;
+      }
+      EXPECT_EQ(assembler.config(), config);
+    }
   }
 }
 
