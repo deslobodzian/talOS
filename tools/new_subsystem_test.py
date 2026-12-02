@@ -1480,7 +1480,7 @@ class NewSubsystemTest(unittest.TestCase):
         # A generated node_test runs the node's class on Sim; the binary's
         # logged run and replay is proved once per language by
         # //tools:scaffold_replay_cc_test and :scaffold_replay_py_test
-        # (TEST-5). A node_test without the binary in its runfiles cannot
+        # A node_test without the binary in its runfiles cannot
         # spawn it.
         for lang in ("cpp", "py"):
             for kind, raw in (("velocity", False), ("position", False),

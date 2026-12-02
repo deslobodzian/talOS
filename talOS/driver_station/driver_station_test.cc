@@ -298,7 +298,7 @@ TEST(GatewayEnabledTest, RequiresAttachedEnabledAndNoEStop) {
 TEST(ModeTrackerTest, DetachedDriverStationShowsNoMode) {
   // Bench, RoboRIO 2026 image, no Driver Station attached: WPILib's HAL
   // reports teleop as its default control word, so every packet carried
-  // kTeleop with kDsAttached clear (TODO RT-16). A detached packet must name
+  // kTeleop with kDsAttached clear. A detached packet must name
   // no mode, and the hardware ticks that observe the raw flags must agree
   // with the packets on the generation.
   ModeTracker tracker;

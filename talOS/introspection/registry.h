@@ -378,7 +378,7 @@ struct alignas(64) NodeRecord {
   SelectionRecord selections[kMaxSelectionsPerNode];
 
   // What the node's wake channel lost, cumulative since the claim, written in
-  // each sample (NodeRegistration::set_wake_loss; TODO.md RT-7). Each should
+  // each sample (NodeRegistration::set_wake_loss; REQ-OPS-43). Each should
   // stay 0. wake_failures: notifications its writers failed to send for a
   // reason other than a gone receiver (RTMSQueue::wake_failures(): no
   // descriptor left, say), each leaving a reader asleep until its backstop.
@@ -952,11 +952,12 @@ struct SelectionSnapshot {
 };
 
 // What a row says its node lost of what it should have delivered or been
-// woken for, all cumulative since the claim and all normally 0 (TODO.md
-// RT-7): the row's wake counters (NodeRecord::wake_failures and after), and
-// requests_skipped, the requests the hardware bridge's latest-value reads of
-// `/hw/request/<node>` passed over (its per-subsystem source rows' `dropped`,
-// summed; 0 for every other node).
+// woken for, all cumulative since the claim and all normally 0, so a nonzero
+// count is a delivery a node missed (REQ-OPS-43): the row's wake counters
+// (NodeRecord::wake_failures and after), and requests_skipped, the requests
+// the hardware bridge's latest-value reads of `/hw/request/<node>` passed
+// over (its per-subsystem source rows' `dropped`, summed; 0 for every other
+// node).
 struct DeliveryLoss {
   std::uint64_t wake_failures{0};
   std::uint64_t stalled_arms{0};

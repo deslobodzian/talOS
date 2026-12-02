@@ -255,7 +255,7 @@ test('the hardware panel and chart label CAN buses from the declared graph', () 
   assert.ok(!html.includes('CAN bus 1'), html);
 });
 
-// REQ-OPS-20 (RT-17, RT-28): the five UDP socket and incoming State loss
+// REQ-OPS-20 (TODO.md RT-28): the five UDP socket and incoming State loss
 // counters on /hw/status appear in the Hardware panel's Counters table when
 // declared by the bridge.
 test('the hardware panel displays UDP socket and State loss counters', () => {

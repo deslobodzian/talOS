@@ -43,7 +43,7 @@ test('FMS distinguishes not attached from an unknown attachment state', () => {
   assert.match(text(undefined), /FMS—/);
 });
 
-// SPEC-8, REQ-OPS-20: /hw/status `configured` means the RoboRIO acknowledged
+// REQ-OPS-20: /hw/status `configured` means the RoboRIO acknowledged
 // the configuration push, commissioned or not; the gateway State's own
 // `configured` also requires `commissioned`. A label of plain "Configured"
 // reads as the second, so an uncommissioned robot looked ready. The robot and

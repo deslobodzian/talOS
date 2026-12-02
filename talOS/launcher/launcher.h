@@ -417,7 +417,7 @@ class Launcher {
 
   // Observer reader on the bridge's declared `/hw/status` topic, opened after
   // session segments are created and destroyed before they are unlinked so
-  // Supervise checks `protocol_version_id` once per bridge run (LOG-16).
+  // Supervise checks `protocol_version_id` once per bridge run.
   struct BridgeStatusObserver;
 
   // Starts `proc`'s pending run: restart `restart_count + 1` into a fresh

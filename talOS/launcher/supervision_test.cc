@@ -843,7 +843,7 @@ TEST(Supervision, DeliveryLossOfEachRunReachesTheManifest) {
 }
 
 // What a run loses while the session stops still reaches the final
-// manifest (TODO.md RT-7): the supervision pass stops reading rows for
+// manifest (REQ-OPS-43): the supervision pass stops reading rows for
 // liveness once the session is stopping, so the launcher reads each run's
 // row once more when it reaps the run. alpha and the bridge stubs show
 // zeros until they are stopped, then store their counts in one last sample
@@ -1327,7 +1327,7 @@ StrictReport RunStrictReport(const rules_cc::cc::runfiles::Runfiles& runfiles,
 // cannot send one notification on /alpha/telemetry for want of a
 // descriptor, its registry row counts it, the launcher records it in the
 // session manifest, and session_report --strict rejects the session naming
-// alpha (TODO.md RT-7). The bridge and beta are stubs that lose nothing.
+// alpha. The bridge and beta are stubs that lose nothing.
 // REQ-OPS-43, REQ-RT-19
 TEST(Supervision, AWakeLostOnAByteTopicFailsTheStrictReport) {
 #if defined(__SANITIZE_ADDRESS__)
@@ -4039,7 +4039,7 @@ TEST(Supervision, ChildExitAndStopSignalWakeTheSleepingLoop) {
   ::remove(trigger.c_str());
 }
 
-// LOG-9: a launch holds its session directory's session.lock for the whole
+// A launch holds its session directory's session.lock for the whole
 // session, which can outlast a /tmp cleaner's age (3 unused days on macOS,
 // 10 under systemd-tmpfiles) in the default log root /tmp/talos_logs; with
 // the file deleted, a later launch's retention would create one, take it
@@ -4146,7 +4146,7 @@ TEST(Supervision, SessionDirectoryLockIsRefreshedAndRetakenWhileHeld) {
   ::remove(runs.c_str());
 }
 
-// LOG-10 / REQ-OPS-11, REQ-OPS-30: lock-loss and retake events during
+// REQ-OPS-11, REQ-OPS-30: lock-loss and retake events during
 // supervision persist immediately into the live manifest and survive into the
 // final manifest, and per-member `critical` and `studio_bridge` flags reflect
 // each member's role (including non-critical subsystems and the launcher-added
@@ -6251,7 +6251,7 @@ std::string WriteDescribedStub(std::string_view tag,
   return testing::WriteWarmStub(path, out.str());
 }
 
-// LOG-16: DescribeGraph counts the launcher as +1 observer reader on /hw/status
+// DescribeGraph counts the launcher as +1 observer reader on /hw/status
 // when the bridge declares it, and Supervise opens /hw/status as an observer
 // reader using the bridge's declared shape, warning once per bridge run to
 // stderr + talos.log when protocol_version_id != protocol::kProtocolVersion

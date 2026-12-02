@@ -3116,7 +3116,7 @@ TEST(HardwareNodeTest, PublishesStatusAt50HzWithConvergedClockOffset) {
   }
 }
 
-// Guards RT-29: a corrupt or spoofed far-future State sample_time_us within an
+// A corrupt or spoofed far-future State sample_time_us within an
 // active boot (including UINT64_MAX) is dropped at the ordering gate (counted
 // in /hw/status clock_ignored_count) without advancing last_sample_time_us_,
 // publishing on /hw/state, refreshing state_age_us, or invalidating active
@@ -3240,7 +3240,7 @@ TEST(HardwareNodeTest, FarFutureStateSampleTimeIsIgnoredWithoutLockingOutBoot) {
   EXPECT_EQ(decoded.sample_time_us, 900'000'000'000ULL);
 }
 
-// Guards RT-29 hardening over loopback UDP:
+// The clock ordering gate over loopback UDP:
 // 1. A delayed buffered State after a >500 s outage never pulls the prompt
 //    anchor backward or locks out the live State immediately behind it.
 // 2. An unseen boot whose initial SO_RCVBUF drain carries only stale frames

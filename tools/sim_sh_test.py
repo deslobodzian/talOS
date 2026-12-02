@@ -224,7 +224,7 @@ class SimShConfigTest(unittest.TestCase):
 
     # REQ-OPS-20
     def test_wpilib_mode_checks_session_lock_before_build_and_before_gradlew(self):
-        # TOOLS-7: in WPILib mode, sim.sh runs `launcher --check-session-lock`
+        # In WPILib mode, sim.sh runs `launcher --check-session-lock`
         # before `bazel build` if the launcher binary already exists, and again
         # right before starting `./gradlew simulateNative` after the build.
         resolved = json.dumps({

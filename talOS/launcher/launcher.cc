@@ -200,11 +200,11 @@ DeliveryCounts DeliveryCountsOf(const introspect::NodeRecord& record) {
 // until the next claim (NodeRegistration::release); a killed run leaves its
 // row as its last sample left it. The supervision pass reads rows only
 // while the session runs (WatchRun), so this read, once per reaped run, is
-// what carries the counts a run gained while the session stopped (TODO.md
-// RT-7). A row is the run's only while it carries the run's pid and
-// session and a heartbeat at or after `spawned_ns`, the run's spawn on the
-// host monotonic clock: a claim stores a heartbeat, so a row the run
-// claimed has one, and a row an earlier run of a reused pid left behind
+// what carries the counts a run gained while the session stopped into the
+// session manifest (REQ-OPS-43). A row is the run's only while it carries the
+// run's pid and session and a heartbeat at or after `spawned_ns`, the run's
+// spawn on the host monotonic clock: a claim stores a heartbeat, so a row the
+// run claimed has one, and a row an earlier run of a reused pid left behind
 // does not, even when the run itself claimed none. Of those, the newest
 // heartbeat wins; a row claimed again during the read is passed over. A
 // released row another process claims before the reap is no longer the

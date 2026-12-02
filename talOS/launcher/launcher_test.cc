@@ -1964,7 +1964,7 @@ TEST(LauncherGraphTest,
   EXPECT_EQ(EndpointMismatch({internal_ds}, {internal_ds}), "");
 }
 
-// SPEC-10 / REQ-SAFE-42, REQ-CONTRACT-11: the launcher passes
+// REQ-SAFE-42, REQ-CONTRACT-11: the launcher passes
 // --targeted-outputs ONLY when the member's --describe probe answered,
 // --allow-graph-errors is not set, and the probe declared a hardware_request
 // endpoint without untargeted_outputs. Non-actuator nodes, nodes declaring
@@ -2156,7 +2156,7 @@ critical = false
   ::remove(config_path.c_str());
 }
 
-// SPEC-10 / REQ-SAFE-42, REQ-CONTRACT-11: a critical actuator member whose
+// REQ-SAFE-42, REQ-CONTRACT-11: a critical actuator member whose
 // --describe probe declared hardware_request without untargeted_outputs
 // receives --targeted-outputs on BOTH run 0 and every restart (Restart reuses
 // launch.args), so a member hiding AllowUntargetedOutputs behind
@@ -2271,7 +2271,7 @@ TEST(LauncherGraphTest, HiddenOptOutRefusesBothFirstRunAndRestart) {
   std::filesystem::remove_all(out_dir);
 }
 
-// TOOLS-3: a launch before the build finds no binaries. That is one refusal
+// A launch before the build finds no binaries. That is one refusal
 // carrying the build command for every missing node, not one "did not
 // answer" per node; a binary that exists but does not answer keeps its own.
 // REQ-OPS-01
@@ -3227,7 +3227,7 @@ TEST(LauncherBundleTest, LoadBundleParsesManifestAndOverrides) {
   std::filesystem::remove_all(bundle_dir);
 }
 
-// REQ-OPS-10 (REPO-4): LoadBundle reads dual-revision stamps from
+// REQ-OPS-10: LoadBundle reads dual-revision stamps from
 // bundle_manifest.toml, and SessionManifest::ToJson emits talos_git_revision /
 // talos_git_dirty only when talos_git_revision is non-empty.
 TEST(LauncherBundleTest, LoadBundleAndManifestCarryTalosRevisionWhenPresent) {
@@ -4333,7 +4333,7 @@ TEST(LauncherSessions, RetentionKeepsAnotherNamespacesRunningSession) {
   std::filesystem::remove_all(root);
 }
 
-// LOG-9: a launch that locks a session directory after retention listed it
+// A launch that locks a session directory after retention listed it
 // as idle, and before retention removes it (one given that --session-id, or
 // a running one whose refresh locked its removed session.lock again,
 // SessionDirectoryLock::Refresh), keeps it whole: retention removes a
@@ -5507,7 +5507,7 @@ TEST(LauncherRemoteTest, SimulationRefusesPhysicalEffectiveRemote) {
   }
 }
 
-// REQ-OPS-25, TODO.md DEPLOY-7: `--sim --remote 127.0.0.1` on a config whose
+// REQ-OPS-25: `--sim --remote 127.0.0.1` on a config whose
 // controller_address is the RoboRIO's. hardware_node refuses --sim without
 // the loopback remote, so its --describe probe must get the effective
 // --remote the launch gives it, not fall back to the config's address. The
@@ -5975,7 +5975,7 @@ class NotifyCapture {
   int fd_{-1};
 };
 
-// REQ-OPS-34, REQ-OPS-36, TODO.md DEPLOY-12: with --serve-refusal and
+// REQ-OPS-34, REQ-OPS-36: with --serve-refusal and
 // --start-studio-bridge, a phase-1 graph refusal writes last_refusal.json in
 // the log root, starts the Studio bridge with --refusal-file serving
 // /drive/summary.json with launch_refused: true and the refusal reason,
@@ -6039,7 +6039,7 @@ TEST(LauncherGraphTest, ServeRefusalStartsBridgeAndServesSummaryUntilStopped) {
   std::filesystem::remove_all(log_root);
 }
 
-// REQ-OPS-34, TODO.md DEPLOY-12:
+// REQ-OPS-34:
 // 1. Without --serve-refusal, a phase-1 refusal still writes last_refusal.json
 //    and returns 1 immediately without spawning the Studio bridge in refusal
 //    mode (preserving CLI tests like RefusedGraphIsNamedAtOnce).
@@ -6138,7 +6138,7 @@ TEST(LauncherGraphTest,
   }
 }
 
-// REQ-OPS-34, TODO.md DEPLOY-12: a launcher that does not own the
+// REQ-OPS-34: a launcher that does not own the
 // session lock (refused because another launcher holds it, or refused on a
 // pre-lock CLI error) must exit 1 immediately without overwriting an existing
 // <log_root>/last_refusal.json or spawning a refusal studio_bridge (which
@@ -6226,7 +6226,7 @@ TEST(LauncherGraphTest,
   }
 }
 
-// REQ-OPS-34, TODO.md DEPLOY-12: StopSignals::Install() must be idempotent so
+// REQ-OPS-34: StopSignals::Install() must be idempotent so
 // RefuseLaunch() never clears a stop signal that arrived after RunSession()
 // installed stop handlers; a pending stop must return 1 immediately without
 // spawning the refusal studio_bridge.
@@ -6260,7 +6260,7 @@ TEST(LauncherGraphTest,
   std::filesystem::remove_all(log_root);
 }
 
-// TOOLS-7 / REQ-OPS-20: --check-session-lock checks the namespace SessionLock
+// REQ-OPS-20: --check-session-lock checks the namespace SessionLock
 // without requiring --config or --bundle, exits 0 (and releases the lock) when
 // free, and exits 1 naming the holding process on stderr when held.
 TEST(LauncherTest, CheckSessionLockReportsFreeAndHeldWithoutConfig) {

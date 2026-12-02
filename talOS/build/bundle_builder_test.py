@@ -269,7 +269,7 @@ class BundleBuilderTest(unittest.TestCase):
             self.assertIn('git_revision = "0123abcd"', manifest)
             self.assertIn("git_dirty = true", manifest)
             self.assertNotIn("talos_git_revision", manifest)
-        # Dual-revision stamp from a separate robot repository (REPO-4).
+        # Dual-revision stamp from a separate robot repository.
         with tempfile.TemporaryDirectory() as tmp:
             status = os.path.join(tmp, "stable-status.txt")
             put(status,
@@ -292,7 +292,7 @@ class BundleBuilderTest(unittest.TestCase):
             self.assertIn('talos_git_revision = "3333cccc"', manifest)
             self.assertIn("talos_git_dirty = false", manifest)
 
-    # REQ-OPS-10, REQ-DEV-30 (REPO-4): workspace_status.sh stamps both the
+    # REQ-OPS-10, REQ-DEV-30: workspace_status.sh stamps both the
     # robot repo and talOS when invoked from a separate robot repository,
     # omits STABLE_TALOS_GIT_* in a single repo or vendored tree, and still
     # stamps talOS when the robot directory is outside git.
@@ -1718,7 +1718,7 @@ class DeployTest(unittest.TestCase):
             self.assertNotIn("left no manifest", out)
             self.assertNotIn("talos", summary)
 
-    # REQ-OPS-10 (REPO-4): deploy.sh logs surfaces talos_git_revision when
+    # REQ-OPS-10: deploy.sh logs surfaces talos_git_revision when
     # present in a session's manifest.json and omits it otherwise.
     def test_logs_reports_talos_revision_when_present(self):
         second = 1_000_000_000

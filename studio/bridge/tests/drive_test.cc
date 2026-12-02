@@ -842,7 +842,7 @@ TEST(DriveSlots, ReconnectingNeverMintsBytes) {
   EXPECT_TRUE(first_update->keyframe());
 }
 
-// REQ-OPS-34, REQ-OPS-35, REQ-OPS-36, TODO.md DEPLOY-12:
+// REQ-OPS-34, REQ-OPS-35, REQ-OPS-36:
 // BuildRefusalDriveSummary and DriveSummaryJson carry launch_refused and
 // refusal_reason within kDriveSummaryMaxBytes (truncating cleanly at a UTF-8
 // boundary), leave normal summaries backwards-compatible (no refusal fields),

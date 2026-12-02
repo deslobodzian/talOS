@@ -1,5 +1,5 @@
 // Retention safety under advisory-lock failures (ENOLCK vs true lockless
-// filesystems) and racing ENOENT during directory removal (LOG-10, REQ-OPS-11).
+// filesystems) and racing ENOENT during directory removal (REQ-OPS-11).
 
 #include <gtest/gtest.h>
 #include <sys/stat.h>

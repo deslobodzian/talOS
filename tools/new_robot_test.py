@@ -717,7 +717,7 @@ class RobotRepositoryTest(unittest.TestCase):
             for gone in ("roller", "gate"):
                 self.assertNotIn(gone, files["robot.toml"])
                 self.assertNotIn(gone, files["robot_manifest.bzl"])
-            # REPO-7 / TOOLS-7: README documents the CI Studio build step and
+            # The README documents the CI Studio build step and
             # stale-pin failure behavior.
             readme = files["README.md"]
             self.assertIn("bazel build //studio:web_dist", readme)

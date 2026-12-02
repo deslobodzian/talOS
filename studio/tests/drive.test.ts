@@ -1353,7 +1353,7 @@ test('a drawing error keeps the status line, says to reload, and clears on recov
   assert.equal(page.status, okStatus, 'the status line was not repainted after a status drawing error');
 });
 
-// REQ-OPS-34, REQ-OPS-36, TODO.md DEPLOY-12: when the bridge runs in refusal
+// REQ-OPS-34, REQ-OPS-36: when the bridge runs in refusal
 // mode (`--refusal-file`) and sends a `talos.drive.summary` with
 // `launch_refused: true` and `refusal_reason`, `/drive` renders a clear
 // `LAUNCH REFUSED` banner with the exact escaped refusal reason instead of

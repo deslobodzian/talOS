@@ -667,7 +667,7 @@ py_test(
 
 # python3 tools/run_rio_clang_tidy.py (CI's rio-adapter job)
 # Sanitizes GradleRIO's compile_commands.json and runs clang-tidy-18 over
-# controller_processor/rio/src/main/cpp and src/main/include (CI-12).
+# controller_processor/rio/src/main/cpp and src/main/include.
 py_test(
     name = "run_rio_clang_tidy_test",
     size = "small",

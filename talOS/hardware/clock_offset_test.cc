@@ -460,7 +460,7 @@ TEST(ClockOffset, ExtremeTimestampsDoNotOverflowSignedArithmetic) {
   EXPECT_EQ(clock.bounded_offset_us(), 1511);
 }
 
-// Guards RT-29: a corrupt or spoofed far-future sample_time_us within a boot
+// A corrupt or spoofed far-future sample_time_us within a boot
 // (including UINT64_MAX) must be ignored rather than advancing
 // last_sample_time_us_ and permanently locking out subsequent valid States or
 // poisoning the one-way offset estimate.
@@ -513,7 +513,7 @@ TEST(ClockOffset, FarFutureSampleJumpIsIgnoredWithoutLockingOutLaterSamples) {
   EXPECT_EQ(clock.offset_us(), offset_before);
 }
 
-// Guards RT-29 against delayed buffered frames after a long (>500 s) outage:
+// Against delayed buffered frames after a long (>500 s) outage:
 // a packet delayed past the 1 s jump margin must never pull the prompt anchor
 // backward and lock out the live frame immediately behind it, while sustained
 // bridge-fast oscillator drift refreshes the anchor over normal streaming so
@@ -560,7 +560,7 @@ TEST(ClockOffset, DelayedFrameAfterLongOutageDoesNotLockOutLiveSamples) {
   }
 }
 
-// Guards RT-29 against SIGSTOP / startup stall + SO_RCVBUF tail-drop on an
+// Against a SIGSTOP / startup stall + SO_RCVBUF tail-drop on an
 // unseen boot (e.g. a mid-boot bridge restart): draining stale buffered frames
 // leaves the initial anchor behind live time, so the first live frame is held
 // as a jump candidate and the second live frame (5 ms later, consistent at
@@ -625,9 +625,9 @@ TEST(ClockOffset, UnseenBootStallTailDropRecoversOnTwoConsistentLiveFrames) {
   }
 }
 
-// Guards RT-29 boundary cases: exact 1 s jitter margin, burst catch-up after
-// delayed buffered frames (including UDP tail-drop after a multi-second pause),
-// long outages with up to 1000 ppm relative oscillator drift in either
+// Boundary cases of the ordering gate: exact 1 s jitter margin, burst catch-up
+// after delayed buffered frames (including UDP tail-drop after a multi-second
+// pause), long outages with up to 1000 ppm relative oscillator drift in either
 // direction, backward bridge clock without underflow, and arbitrary starting
 // sample_time_us on a new boot.
 // REQ-RT-27
@@ -707,7 +707,7 @@ TEST(ClockOffset, JumpGuardAcceptsOutagesJitterAndNewBootWhileEnforcingBound) {
   }
 }
 
-// Seeded property test for RT-29 (AGENTS.md verification #2): drives
+// Seeded property test of the ordering gate (AGENTS.md verification #2): drives
 // ClockOffsetEstimator::Observe through a randomized physical model (5/10/20 ms
 // gateway periods, +-1000 ppm relative clock drift, FIFO socket buffers of
 // 64..4000 frames with tail-drop, unseen-boot stalls, bridge stalls, link

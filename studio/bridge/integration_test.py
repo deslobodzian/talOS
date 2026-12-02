@@ -943,7 +943,7 @@ class BridgeIntegration(unittest.TestCase):
                 for process in processes:
                     self.assertEqual(process.returncode, 0)
 
-    # REQ-OPS-34, REQ-OPS-35, REQ-OPS-36, TODO.md DEPLOY-12
+    # REQ-OPS-34, REQ-OPS-35, REQ-OPS-36
     def test_refusal_file_serves_drive_summary_layout_and_ws_without_config(self):
         """With --refusal-file, the bridge binds port 0, serves /drive,
         a minimal /drive/layout.json, /drive/summary.json, and ws /drive with
