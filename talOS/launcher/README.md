@@ -2096,11 +2096,14 @@ disabled node's requests are neutral) waits for the bridge's heartbeat
 measures its reaction. The rows are informational: REQ-RT-20's 1 ms bound is verified by
 the bridge's component test. The bridge's `wait_fallbacks` and stalled request topics reach the
 report as its row's `wake_fallbacks` and `stalled_arms` (delivery loss,
-above). Its five socket and UDP counters (`send_failures`, `socket_reopens`,
-`sequence_gaps`, `decode_failures`, `send_would_block`) are published on
-`/hw/status` and surfaced in `session_report` (`bridge_socket_counters` in
-`--json`, `Bridge UDP/State loss counters:` in Markdown) as well as its exit
-lines; only its other wake counters (`passes`, `udp`, `request`, `deadline`,
+above). Its five socket and State-loss counters are published on
+`/hw/status` as `socket_send_failures_count`, `socket_reopens_count`,
+`state_sequence_gaps_count`, `state_decode_failures_count` and
+`socket_send_would_block_count` and surfaced under those names in
+`session_report` (`bridge_socket_counters` in `--json`, `Bridge UDP/State
+loss counters:` in Markdown); its exit line prints them as `send_failures`,
+`socket_reopens`, `sequence_gaps`, `decode_failures` and `send_would_block`;
+only its other wake counters (`passes`, `udp`, `request`, `deadline`,
 `throttled`) are only in its exit lines on stdout, in its
 [node output](#node-output) log, not in the report.
 Counter deltas sum nonnegative increments and separately count resets.
