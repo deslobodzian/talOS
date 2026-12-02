@@ -274,9 +274,12 @@ subsystem. A missing optional policy lane remains a warning. With
 subsystem that reads target lanes must, in each nonempty Driver Station mode,
 read at least one of that mode's policy lanes, as its `--describe` reports it,
 that has a writer; missing coverage is a graph error naming the subsystem,
-mode, and lanes. A `Target` lane a `remap` moved off
-`/<subsystem>/target/<source>` covers nothing and is itself an error there
-(a warning without coverage). `commissioned = true` requires
+mode, and lanes. A `Target` lane a `remap` moved to another name under
+`/<subsystem>/target/` that no other source of its policy uses is that
+source's lane, and its writer covers the source's modes; one moved off the
+subsystem, or onto a name another source uses, covers nothing and is itself
+an error there (a warning without coverage; [NAMING.md](talOS/NAMING.md#topics)).
+`commissioned = true` requires
 target coverage as `require_target_coverage = true` does (the config file's
 `commissioned`, not `--sim`'s in-memory one), and config load refuses it
 beside an explicit `require_target_coverage = false`; a subsystem with no

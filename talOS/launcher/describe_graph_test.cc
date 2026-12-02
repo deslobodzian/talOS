@@ -10,15 +10,20 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "schema_test/shapes_generated.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/devices/target.h"
 #include "talOS/events/manifest.h"
 #include "talOS/introspection/names.h"
 #include "talOS/launcher/roster.h"
+#include "talOS/node/access.h"
+#include "talOS/node/node.h"
+#include "talOS/node/testing.h"
 #include "talOS/schema/identity.h"
 
 namespace talos::launcher {
@@ -699,6 +704,105 @@ node = "//example/lift:node"
 
   lift.answered = false;
   EXPECT_TRUE(LintRemapEntries(cfg, {lift}).empty());
+}
+
+// A subsystem node with one talos::Target, as a consumer opens it.
+struct LaneConsumer {
+  explicit LaneConsumer(Node& node) : target{node} {}
+  void update() {}
+  talos::Target<schema_test::Mixed> target;
+};
+
+// A framework node that reads the declared graph: testing::Sim hands it
+// every node added before it, described as --describe describes it.
+struct GraphReader {
+  explicit GraphReader(Node& node)
+      : graph{*talos::detail::NodeAccess::declared_graph(node)} {}
+  void update() {}
+  talos::detail::DeclaredGraph graph;
+};
+
+// Differential: TargetLanesOf, the lanes the lint ties to each policy source,
+// are exactly where each node's Target reads them, as its describe reports
+// (a relative key and value, an expanded key, the key as opened winning
+// over its expansion, a lane moved off the subsystem, and none moved). On
+// that graph the lint then counts lift's moved lanes, written at their new
+// names, as covering their modes, and refuses wrist's lane moved off wrist.
+// REQ-CONTRACT-09
+TEST(DescribeGraphUnitTest, TargetLanesAreWhereEachTargetReadsItsSources) {
+  constexpr std::string_view kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+[robot.targets]
+teleop = ["align", "teleop"]
+autonomous = ["auto"]
+
+[subsystems.lift.remap]
+"target/teleop" = "target/driver"
+"/lift/target/teleop" = "target/ignored"
+"/lift/target/auto" = "/lift/target/routine"
+
+[subsystems.wrist.remap]
+"target/align" = "/left_wrist/target/align"
+
+[subsystems.arm]
+)";
+  const auto cfg = config::ParseRobotConfigString(kToml);
+  const naming::TargetLanes lanes = TargetLanesOf(cfg);
+  auto sim = testing::Sim::FromToml(kToml);
+  sim.add<LaneConsumer>("lift");
+  sim.add<LaneConsumer>("wrist");
+  sim.add<LaneConsumer>("arm");
+  const auto& graph = sim.add<GraphReader>("graph_reader").graph;
+
+  std::vector<naming::NodeShape> shapes;
+  for (const auto& described : graph) {
+    SCOPED_TRACE(described.name);
+    std::set<std::string> read;
+    for (const auto& source : described.sources)
+      if (naming::IsReader(source.kind) && !source.observer() &&
+          !schema::EnvelopeInner(source.schema).empty())
+        read.insert(source.name);
+    std::set<std::string> resolved;
+    ASSERT_TRUE(lanes.contains(described.name));
+    for (const auto& [source, lane] : lanes.at(described.name))
+      resolved.insert(lane);
+    EXPECT_EQ(read, resolved);
+    shapes.push_back({described.name, "", described.sources});
+  }
+  ASSERT_EQ(shapes.size(), 3u);
+  EXPECT_EQ(lanes.at("lift").at("teleop"), "/lift/target/driver");
+  EXPECT_EQ(lanes.at("arm").at("auto"), "/arm/target/auto");
+
+  shapes.push_back(
+      {"driver",
+       "",
+       {MakeSource(event::SourceKind::SENDER, "/lift/target/driver"),
+        MakeSource(event::SourceKind::SENDER, "/arm/target/teleop"),
+        MakeSource(event::SourceKind::SENDER, "/wrist/target/teleop")}});
+  shapes.push_back(
+      {"routine",
+       "",
+       {MakeSource(event::SourceKind::SENDER, "/lift/target/routine"),
+        MakeSource(event::SourceKind::SENDER, "/arm/target/auto"),
+        MakeSource(event::SourceKind::SENDER, "/wrist/target/auto")}});
+  shapes.push_back(
+      {std::string{kHardwareNodeName},
+       "",
+       {MakeSource(event::SourceKind::SENDER, "/hw/state"),
+        MakeSource(event::SourceKind::SENDER, "/hw/status"),
+        MakeSource(event::SourceKind::SENDER, "/hw/state/driver_station")},
+       /*hardware_bridge=*/true});
+  const auto findings =
+      naming::LintGraph(shapes, TargetSourcesOf(cfg), TargetModeSourcesOf(cfg),
+                        /*require_target_coverage=*/true, lanes);
+  std::vector<std::string> refused;
+  for (const auto& finding : findings)
+    if (finding.severity == naming::Severity::ERROR)
+      refused.push_back(finding.subject);
+  EXPECT_EQ(refused, std::vector<std::string>{"wrist"})
+      << "lift and arm are covered; wrist reads /left_wrist/target/align";
 }
 
 }  // namespace

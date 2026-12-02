@@ -757,6 +757,155 @@ TEST(LintGraph, CoverageJudgesTheLanesTheConsumerReads) {
   EXPECT_EQ(uncovered, 2) << Describe(everything);
 }
 
+// A remap that moves a talos::Target's lane to another name under its own
+// subsystem, `/<subsystem>/target/<name>`, ties that lane to its policy
+// source (TargetLanes, where the node's Target resolves `target/<source>`):
+// its writer covers the source's modes and passes the lane policy, and an
+// explicit Driver Station reader writing it for a teleop source must arm.
+// Every other remap stays refused under coverage, naming the subsystem, the
+// mode and the effective lane: a writer left at the old name or at a third
+// one, a lane two sources of one subsystem share, a lane moved off the
+// subsystem, and two subsystems moved onto one lane.
+// REQ-CONTRACT-09, REQ-SAFE-14
+TEST(LintGraph, ALaneARemapMovedWithinItsSubsystemIsJudgedAsItsSources) {
+  const TargetSources sources{{"lift", {"teleop", "auto"}},
+                              {"wrist", {"teleop"}}};
+  const TargetModeSources modes{
+      {"lift", {{"teleop", {"teleop"}}, {"autonomous", {"auto"}}}},
+      {"wrist", {{"teleop", {"teleop"}}}}};
+  // lift reads `lift_reads` (as its describe reports them; /lift/target/auto
+  // is written by an autonomous routine), wrist, when present, reads
+  // `wrist_read`, and an explicit Driver Station reader writes `written`.
+  struct Graph {
+    std::vector<std::string> lift_reads;
+    std::string written;
+    std::uint32_t written_flags = kSourceFlagOperatorArming;
+    std::string wrist_read;
+  };
+  const auto build = [](const Graph& g) {
+    std::vector<SourceShape> requests = {Sender("/hw/state/driver_station"),
+                                         Watcher(HardwareRequestTopic("lift"))};
+    std::vector<SourceShape> lift;
+    for (const auto& lane : g.lift_reads) lift.push_back(LaneRead(lane));
+    lift.push_back(
+        Sender(HardwareRequestTopic("lift"), 32, kSourceFlagHardwareRequest));
+    std::vector<SourceShape> driver = {Watcher("/hw/state/driver_station")};
+    if (!g.written.empty())
+      driver.push_back(Sender(g.written, 32, g.written_flags));
+    std::vector<NodeShape> nodes = {
+        {"lift", "//robot/lift:node", std::move(lift)},
+        {"driver", "//robot/driver:node", std::move(driver)},
+        {"routine", "//robot/routine:node", {Sender("/lift/target/auto")}},
+    };
+    if (!g.wrist_read.empty()) {
+      requests.push_back(Watcher(HardwareRequestTopic("wrist")));
+      nodes.push_back(
+          {"wrist",
+           "//robot/wrist:node",
+           {LaneRead(g.wrist_read), Sender(HardwareRequestTopic("wrist"), 32,
+                                           kSourceFlagHardwareRequest)}});
+    }
+    nodes.push_back({"hardware_node", "//talOS/bridge:hardware_node",
+                     std::move(requests), /*hardware_bridge=*/true});
+    return nodes;
+  };
+  // An error about `subject` naming the teleop mode and `lane`.
+  const auto uncovered = [](const std::vector<Diagnostic>& diagnostics,
+                            std::string_view subject, std::string_view lane) {
+    const auto about = About(diagnostics, subject);
+    return std::any_of(about.begin(), about.end(), [&](const Diagnostic& d) {
+      return d.severity == Severity::ERROR &&
+             d.message.find("target coverage required for mode 'teleop'") !=
+                 std::string::npos &&
+             Names(d.message, lane);
+    });
+  };
+  const TargetLanes driver_lane{
+      {"lift",
+       {{"teleop", "/lift/target/driver"}, {"auto", "/lift/target/auto"}}}};
+
+  {
+    SCOPED_TRACE("moved within lift, written at its new name: covered");
+    const auto nodes = build(
+        {{"/lift/target/driver", "/lift/target/auto"}, "/lift/target/driver"});
+    for (const bool coverage : {true, false}) {
+      const auto diagnostics =
+          LintGraph(nodes, sources, modes, coverage, driver_lane);
+      EXPECT_FALSE(HasError(diagnostics)) << coverage << Describe(diagnostics);
+    }
+    // The tied lane is a teleop lane: an unarmed explicit Driver Station
+    // reader writing it is refused, coverage or not.
+    const auto unarmed = build({{"/lift/target/driver", "/lift/target/auto"},
+                                "/lift/target/driver",
+                                0});
+    const auto refused = LintGraph(unarmed, sources, modes, false, driver_lane);
+    const auto* arming = Find(refused, Severity::ERROR, "/lift/target/driver");
+    ASSERT_NE(arming, nullptr) << Describe(refused);
+    EXPECT_NE(arming->message.find("OperatorArming"), std::string::npos)
+        << Describe(refused);
+  }
+  {
+    SCOPED_TRACE("moved within lift, written at the old name");
+    const auto diagnostics =
+        LintGraph(build({{"/lift/target/driver", "/lift/target/auto"},
+                         "/lift/target/teleop"}),
+                  sources, modes, true, driver_lane);
+    EXPECT_TRUE(uncovered(diagnostics, "lift", "/lift/target/driver"))
+        << Describe(diagnostics);
+  }
+  {
+    SCOPED_TRACE("moved within lift, written at a third name");
+    const auto diagnostics =
+        LintGraph(build({{"/lift/target/driver", "/lift/target/auto"},
+                         "/lift/target/joystick"}),
+                  sources, modes, true, driver_lane);
+    EXPECT_TRUE(uncovered(diagnostics, "lift", "/lift/target/driver"))
+        << Describe(diagnostics);
+    EXPECT_NE(Find(diagnostics, Severity::ERROR, "/lift/target/joystick"),
+              nullptr)
+        << "a lane no source reads stays outside the policy"
+        << Describe(diagnostics);
+  }
+  {
+    SCOPED_TRACE("moved onto the auto lane, which the routine writes");
+    const TargetLanes shared{
+        {"lift",
+         {{"teleop", "/lift/target/auto"}, {"auto", "/lift/target/auto"}}}};
+    const auto diagnostics =
+        LintGraph(build({{"/lift/target/auto", "/lift/target/auto"}, ""}),
+                  sources, modes, true, shared);
+    EXPECT_TRUE(uncovered(diagnostics, "lift", "/lift/target/auto"))
+        << Describe(diagnostics);
+  }
+  {
+    SCOPED_TRACE("moved off lift, written at its new name");
+    const TargetLanes away{{"lift",
+                            {{"teleop", "/lift_left/target/teleop"},
+                             {"auto", "/lift/target/auto"}}}};
+    const auto diagnostics =
+        LintGraph(build({{"/lift_left/target/teleop", "/lift/target/auto"},
+                         "/lift_left/target/teleop"}),
+                  sources, modes, true, away);
+    EXPECT_TRUE(uncovered(diagnostics, "lift", "/lift_left/target/teleop"))
+        << Describe(diagnostics);
+  }
+  {
+    SCOPED_TRACE("wrist moved onto lift's moved lane");
+    TargetLanes both = driver_lane;
+    both["wrist"]["teleop"] = "/lift/target/driver";
+    const auto diagnostics =
+        LintGraph(build({{"/lift/target/driver", "/lift/target/auto"},
+                         "/lift/target/driver",
+                         kSourceFlagOperatorArming,
+                         "/lift/target/driver"}),
+                  sources, modes, true, both);
+    EXPECT_TRUE(uncovered(diagnostics, "wrist", "/lift/target/driver"))
+        << Describe(diagnostics);
+    EXPECT_FALSE(uncovered(diagnostics, "lift", "/lift/target/driver"))
+        << Describe(diagnostics);
+  }
+}
+
 // A node that opted out of the flush's live-target gate drives on
 // robot_enabled alone: the lint names it, a warning while the graph does not
 // require target coverage and an error while it does (commissioned = true

@@ -67,6 +67,13 @@ naming::TargetSources TargetSourcesOf(const config::RobotConfig& robot_config);
 naming::TargetModeSources TargetModeSourcesOf(
     const config::RobotConfig& robot_config);
 
+// Where each subsystem's talos::Target reads each of its policy sources: the
+// relative `target/<source>` resolved through [subsystems.<name>.remap] as
+// the node resolves it (the key as opened, else `/<name>/target/<source>`; a
+// relative value under `/<name>/`), for LintGraph to judge a moved lane as
+// its source's.
+naming::TargetLanes TargetLanesOf(const config::RobotConfig& robot_config);
+
 // The robot configuration's CAN bus names in `/hw/status` `can_buses` slot
 // order (hardware::CanBuses: slot 0 "rio", then each extra bus in byte order).
 std::vector<std::string> CanBusNamesOf(const config::RobotConfig& robot_config);
@@ -197,7 +204,8 @@ std::vector<naming::Diagnostic> DescribeGraph(
     std::vector<NodeDescription>& out,
     const naming::TargetSources& target_sources = {},
     const naming::TargetModeSources& target_mode_sources = {},
-    bool require_target_coverage = false, int stop_fd = -1);
+    bool require_target_coverage = false,
+    const naming::TargetLanes& target_lanes = {}, int stop_fd = -1);
 
 // The one finding for roster members whose binary is missing, or nullopt when
 // none is. Its subject lists their names. Outside a bundle its message ends

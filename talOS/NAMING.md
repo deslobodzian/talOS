@@ -32,7 +32,13 @@ doubled or trailing `_`.
   lane is exactly `/<subsystem>/target/<source>`, a valid name of three
   segments (`naming::IsTargetLane`). Producers build it with
   `naming::TargetLaneTopic`; the consumer subscribes to the relative
-  `target/<source>`, resolved by its node. See
+  `target/<source>`, resolved by its node. A `[subsystems.<name>.remap]`
+  entry may move that lane to another name of its own subsystem,
+  `/<subsystem>/target/<name>`, that no other source of its policy uses
+  (`naming::TargetLanes`, from `launcher::TargetLanesOf`): the graph lint
+  then judges that lane as the source's (lane policy, operator arming,
+  target coverage). A lane moved off its subsystem, or onto a name another
+  of its sources uses, is tied to no source. See
   [target lanes](../ARCHITECTURE.md#targets).
 
 - **alerts** (role `status`): a `bool` field of a node's own `status`
@@ -57,7 +63,8 @@ exempts only the reader that declares it; an observer's read never requires a
 writer when another end is `optional`; one end declaring the topic `external`,
 written outside the graph, exempts every reader), conflicting schemas, message
 sizes or ring layouts, a target lane whose source is in no mode of that
-subsystem's target policy, and an `hw` topic written by anything but the
+subsystem's target policy (a lane a remap gave a policy source is that
+source's), and an `hw` topic written by anything but the
 hardware bridge (the launcher's `hardware_node` roster entry, whatever binary
 `[robot] hardware_node` names and whatever name it describes), except
 `/hw/request/<node>`, which only `<node>`'s devices-layer flush writes (its
@@ -69,14 +76,17 @@ marks subscriptions opened solely by internal `Target`/`TargetLane`/
 policy) that writes any `teleop`-policy target lane without the
 `operator_arming` attribute (opened via `TargetLane` with `talos::OperatorArming`
 / `talos.OperatorArming`; REQ-SAFE-14, enforced at node startup as well,
-regardless of `--allow-graph-errors`). Under
+regardless of `--allow-graph-errors`). To the lint a `teleop`-policy lane is
+one named by a `teleop` source or the lane where a subsystem's `Target`
+reads a `teleop` source, remapped or not; node startup judges a lane by its
+name alone. Under
 `[robot] require_target_coverage` (which `commissioned = true` sets) it also
 rejects a node whose hardware request carries the `untargeted_outputs`
 attribute (its constructor called `talos::AllowUntargetedOutputs`, so its
-outputs drive with no live target; REQ-SAFE-42), and a node that reads a
-target envelope at a name other than a lane of its own (a `remap` moved its
-`Target`'s lane, which no policy or coverage can then judge; a warning
-without that coverage). Independently
+outputs drive with no live target; REQ-SAFE-42), and a node whose `Target`
+reads a lane a `remap` moved where it is tied to no source (off its
+subsystem, or onto a name another of its sources uses), which no policy or
+coverage can then judge (a warning without that coverage). Independently
 of the lint, which `--allow-graph-errors` overrides (accepted only with
 `--sim`; [launcher](launcher/README.md#two-phases)), a node's `publish` and
 `publish_bytes` (C++, or Python through `talOS/node_api`) refuse any topic

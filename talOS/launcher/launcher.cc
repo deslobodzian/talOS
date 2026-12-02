@@ -1218,7 +1218,7 @@ int Launcher::RunSession(StopSignals& stop_signals) {
     diagnostics = DescribeGraph(
         node_specs, options_, described, TargetSourcesOf(robot_config),
         TargetModeSourcesOf(robot_config), robot_config.require_target_coverage,
-        starts_roster ? process::StopFd() : -1);
+        TargetLanesOf(robot_config), starts_roster ? process::StopFd() : -1);
   } catch (const std::exception& e) {
     ConsoleLine(std::cerr) << "launcher: " << e.what() << "\n";
     return RefuseLaunch(e.what(), &robot_config, stop_signals);

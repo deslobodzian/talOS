@@ -248,8 +248,11 @@ phase one the launcher checks each string entry against that node's describe
 (`LintRemapEntries`): an entry whose target (a relative one under `/<name>/`)
 is none of the node's ends changed nothing, since its key names no topic the
 node opens, and is a warning naming the subsystem and the key. A subsystem
-whose node did not answer is not checked. Remapping a `Target`'s lane is a
-graph finding of its own ([NAMING.md](../NAMING.md#topics)).
+whose node did not answer is not checked. The graph lint learns where each
+subsystem's `Target` reads each policy source from the same entries
+(`TargetLanesOf`, resolved as the node resolves `target/<source>`), and
+judges a lane moved within the subsystem as its source's, or a lane moved
+elsewhere as a finding of its own ([NAMING.md](../NAMING.md#topics)).
 
 ## Python actuator periods
 

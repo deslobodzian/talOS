@@ -344,6 +344,33 @@ naming::TargetModeSources TargetModeSourcesOf(
   return sources;
 }
 
+naming::TargetLanes TargetLanesOf(const config::RobotConfig& robot_config) {
+  naming::TargetLanes lanes;
+  for (const auto& [subsystem, policy] : robot_config.subsystem_targets) {
+    const toml::table* table = robot_config.GetSubsystemTable(subsystem);
+    const toml::table* remap =
+        table != nullptr ? (*table)["remap"].as_table() : nullptr;
+    const auto lookup = [remap](std::string_view key) -> const std::string* {
+      if (remap == nullptr) return nullptr;
+      const toml::value<std::string>* entry = (*remap)[key].as_string();
+      return entry != nullptr ? &entry->get() : nullptr;
+    };
+    const auto expand = [&subsystem](const std::string& topic) {
+      return topic.starts_with('/') ? topic : "/" + subsystem + "/" + topic;
+    };
+    auto& by_source = lanes[subsystem];
+    for (const auto& source : policy.Sources()) {
+      // As the node resolves the relative `target/<source>` its Target opens
+      // (Node's topic resolution): the key as opened, else its expansion.
+      const std::string relative = "target/" + source;
+      const std::string* to = lookup(relative);
+      if (to == nullptr) to = lookup(expand(relative));
+      by_source.emplace(source, expand(to != nullptr ? *to : relative));
+    }
+  }
+  return lanes;
+}
+
 std::vector<std::string> CanBusNamesOf(
     const config::RobotConfig& robot_config) {
   const hardware::CanBusList buses = hardware::CanBuses(robot_config.hardware);
@@ -809,7 +836,8 @@ std::vector<naming::Diagnostic> DescribeGraph(
     std::vector<NodeDescription>& out,
     const naming::TargetSources& target_sources,
     const naming::TargetModeSources& target_mode_sources,
-    bool require_target_coverage, int stop_fd) {
+    bool require_target_coverage, const naming::TargetLanes& target_lanes,
+    int stop_fd) {
   out.clear();
   out.reserve(specs.size());
 
@@ -1074,8 +1102,9 @@ std::vector<naming::Diagnostic> DescribeGraph(
     probe_findings.push_back(std::move(*finding));
   }
 
-  auto diagnostics = naming::LintGraph(
-      shapes, target_sources, target_mode_sources, require_target_coverage);
+  auto diagnostics =
+      naming::LintGraph(shapes, target_sources, target_mode_sources,
+                        require_target_coverage, target_lanes);
   diagnostics.insert(diagnostics.end(), probe_findings.begin(),
                      probe_findings.end());
   return diagnostics;
