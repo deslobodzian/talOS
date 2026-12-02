@@ -370,9 +370,9 @@ class WarmUpTest(unittest.TestCase):
         self.assert_dead(hangs_start[0], "hung member alive")
         self.assert_dead(hangs_child[0], "hung member's child alive")
 
-    # REQ-OPS-50: a stop during install's graph check (SIGINT,
-    # which bash leaves ignored in a background job) stops the launcher,
-    # selects nothing and removes the copy.
+    # A stop during install's graph check (SIGINT, which bash leaves ignored
+    # in a background job) stops the launcher, selects nothing and removes the
+    # copy.
     def test_a_stopped_graph_check_stops_it_and_removes_the_copy(self):
         self.stop_install(("alpha",), "STUB_CHECK_FIFO", signal.SIGINT,
                           "--no-warm-up")
