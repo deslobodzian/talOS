@@ -126,6 +126,11 @@ event adds (a pull request's or topic branch's merge base with main; on
 main, the previous tip, or after a force push its merge base with HEAD),
 and the job fails, naming why, when no such base exists
 (.github/workflows/continuous-integration.yaml, "Choose the diff base").
+A robot repository runs it on its own history as `bazel run
+@talos//tools:check_commissioning -- --base origin/main`
+(examples/robot_repo/prepush.sh, which `new_robot --standalone` copies):
+under `bazel run` it judges the git repository of the workspace bazel ran
+in (`BUILD_WORKSPACE_DIRECTORY`), not its runfiles directory.
 """
 
 import argparse
@@ -804,6 +809,15 @@ def main(argv):
     which.add_argument("--unpushed", action="store_true",
                        help="check the commits on no branch of origin")
     args = parser.parse_args(argv)
+    # `bazel run` starts it in the runfiles directory; the repository to
+    # judge is the workspace bazel ran in (a robot repository's prepush.sh).
+    workspace = os.environ.get("BUILD_WORKSPACE_DIRECTORY")
+    if workspace:
+        try:
+            os.chdir(workspace)
+        except OSError as error:
+            print(f"check_commissioning: {error}", file=sys.stderr)
+            return 2
     try:
         found = check(args.base)
     except CannotCheck as error:

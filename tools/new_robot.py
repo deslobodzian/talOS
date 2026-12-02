@@ -503,6 +503,9 @@ TEMPLATE = {
     # The left-out mechanisms' nodes and files go; the rest is checked
     # against the configuration resolver.
     "robot_manifest.bzl": SUBSTITUTE,
+    # talOS's RULES.md 4 check (tools/check_commissioning.py) on the
+    # robot's own history before a push: the robot's real configs are here.
+    "prepush.sh": COPY,
     # The fixture's describes the fixture; the robot gets REPOSITORY_README.
     "README.md": REPLACE,
     # //:sim with Studio's bridge serves /drive: the robot's own Studio
@@ -541,6 +544,7 @@ you add a mechanism.
 | `.bazelrc` | imports talOS's build flags (`talos.bazelrc`) from the same checkout; add this repository's own flags below the import |
 | `.bazelversion` | the Bazel version, talOS's (`talos_pin_test` checks it, the import and the default Python) |
 | `.bazelignore` | keeps `bazel test //...` out of `talos/`, where a git submodule of talOS goes (below); it does nothing while that directory does not exist |
+| `prepush.sh` | talOS's commissioning check on this repository's commits before a push (below) |
 
 ```sh
 bazel test //...                                              # every check above
@@ -554,6 +558,21 @@ The walkthrough is talOS's
 [docs/FIRST_MECHANISM.md](@TALOS@/docs/FIRST_MECHANISM.md).
 Device ids in subsystem files are placeholders until a person checks them
 at the robot and sets `commissioned = true`.
+
+Only a person at the robot sets `commissioned` or changes a CAN id or bus,
+in a commit carrying the trailer `Commissioned-By: <name>`
+(`git commit --trailer "Commissioned-By: <name>"`; talOS's
+[docs/BRINGUP.md](@TALOS@/docs/BRINGUP.md#human-commissioning)).
+`bash prepush.sh` runs talOS's check of that,
+`bazel run @talos//tools:check_commissioning -- --base origin/main`, on
+every commit since `origin/main`: it prints each commit that adds, changes
+or removes `commissioned`, a `can_id` or `bus`, an `include`, or a
+`[[subsystems]]` `path` or `defaults` in a config without the trailer
+(adding a mechanism's subsystem file counts, so that commit needs it too),
+and exits 1. With no `origin/main` it exits 2. After the first push,
+`bash prepush.sh --install` makes it git's `pre-push` hook, so a `git push`
+it refuses sends nothing. `bazel test //...` does not run it: it judges git
+history, which a fresh copy does not have.
 
 `robot_bundle` is what deployment installs on the robot's main processor. It
 carries no Studio, so a deployed robot has no driver dashboard until its
@@ -885,7 +904,9 @@ Next:
     (cd {talos} && bazel build //studio:web_dist)
     bazel run //:sim -- --start-studio-bridge   # http://localhost:5800, /drive
   Nothing is under version control yet: `git init` when you want it
-  (README.md: talOS as a submodule)."""
+  (README.md: talOS as a submodule); after the first push,
+  `bash prepush.sh --install` checks each push for a commissioning
+  change (README.md)."""
 
 
 def main_repository(args):

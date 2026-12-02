@@ -856,9 +856,9 @@ class RobotRepositoryTest(unittest.TestCase):
                 ".bazelignore", ".bazelrc", ".bazelversion", ".gitignore",
                 "BUILD.bazel",
                 "MODULE.bazel", "README.md", "bundle_install_test.py",
-                "robot.toml", "robot_manifest.bzl", "studio_test.py",
-                "subsystems/telemetry.toml", "subsystems/teleop.toml",
-                "talos_pin_test.py"])
+                "prepush.sh", "robot.toml", "robot_manifest.bzl",
+                "studio_test.py", "subsystems/telemetry.toml",
+                "subsystems/teleop.toml", "talos_pin_test.py"])
             for path, action in new_robot.TEMPLATE.items():
                 if action == new_robot.COPY:
                     with open(os.path.join(fixture, path),

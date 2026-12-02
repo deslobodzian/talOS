@@ -549,6 +549,14 @@ py_test(
 # RULES.md 4: no commit since the merge base sets `commissioned = true` or
 # changes a CAN id in a robot or bench config without the person's
 # `Commissioned-By: <name>` trailer.
+# A robot repository runs the same check on its own history with
+# `bazel run @talos//tools:check_commissioning -- --base origin/main`
+# (examples/robot_repo/prepush.sh), from the workspace bazel ran in.
+py_binary(
+    name = "check_commissioning",
+    srcs = ["check_commissioning.py"],
+)
+
 # Fast-lane unit tests (no git subprocesses) for REQ-DEV-33.
 py_test(
     name = "check_commissioning_unit_test",

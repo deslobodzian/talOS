@@ -92,6 +92,17 @@ write its code. What is in it:
   repository, so the two directories move together (absolute, with a
   warning that it holds only on this machine, when they share nothing
   but `/`).
+- `prepush.sh` runs talOS's commissioning check
+  ([bring-up](BRINGUP.md#human-commissioning)) on your commits since
+  `origin/main`: it fails, naming the commit, file and key, on one that
+  adds, changes or removes `commissioned`, a `can_id` or `bus`, an
+  `include`, or a `[[subsystems]]` `path` or `defaults` without the
+  trailer `Commissioned-By: <name>` that the person who made it at the
+  robot adds (`git commit --trailer "Commissioned-By: <name>"`). A commit
+  adding a mechanism's subsystem file is one of those, so its author adds
+  the trailer. It exits 2 while there is no `origin/main`. After the
+  first push, `bash prepush.sh --install` makes it git's `pre-push` hook,
+  so every `git push` runs it first.
 
 ## 3. Add a mechanism
 

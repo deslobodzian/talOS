@@ -42,7 +42,13 @@
 #              build reuses that output base (its talOS path, relative to
 #              a sibling or absolute, holds there too). It runs `bazel test
 #              //...` on the generated repository before scaffolding any
-#              mechanisms, then scaffolds intake and feeder and tests again.
+#              mechanisms. Then its prepush.sh, as git's pre-push hook
+#              (`--install`) in a scratch git history pushed to a scratch
+#              origin: a push changing no config passes, one setting
+#              `commissioned = true` in robot.toml and a CAN id in a
+#              subsystem file is refused naming each file and key, and
+#              with no origin it exits 2; the history is removed after.
+#              Then it scaffolds intake and feeder and tests again.
 #              Then talOS goes in as its README's git submodule would: a
 #              `git archive` of this checkout at talos/, the overrides
 #              pointed there, and `bazel build --nobuild //...`, which loads
@@ -186,6 +192,45 @@ new_robot() {
     rm -rf "$fresh"
 }
 
+# The generated repository's prepush.sh, git's pre-push hook there, runs
+# talOS's commissioning check (REQ-DEV-33, RULES.md 4) on its own history.
+# Git runs with no global or system config, so no hooksPath or identity of
+# the host's applies.
+commissioning_step() {
+  local origin="$fresh.origin.git" out status
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    GIT_AUTHOR_NAME=scaffold GIT_AUTHOR_EMAIL=scaffold@example.com \
+    GIT_COMMITTER_NAME=scaffold GIT_COMMITTER_EMAIL=scaffold@example.com
+  rm -rf .git "$origin" && git init -q --bare "$origin" && git init -q &&
+    git add -A && git commit -qm "my_robot: new_robot --standalone" &&
+    git remote add origin "$origin" &&
+    git push -q origin HEAD:refs/heads/main && git fetch -q origin &&
+    bash prepush.sh --install || return 1
+  printf '\n%s\n' 'A note.' >> README.md &&
+    git commit -qam "docs: a note" &&
+    git push -q origin HEAD:refs/heads/main ||
+    { echo "prepush.sh refused a push that changes no config" >&2; return 1; }
+  sed 's/^commissioned = false$/commissioned = true/' robot.toml \
+    > robot.toml.new && mv robot.toml.new robot.toml &&
+    printf '%s\n' '' '[motors.spare]' 'type = "TalonFX"' 'can_id = 9' \
+      >> subsystems/teleop.toml &&
+    git commit -qam "my_robot: tidy the config" || return 1
+  if out="$(git push origin HEAD:refs/heads/main 2>&1)"; then
+    echo "prepush.sh let a push set commissioned = true and a CAN id" >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
+  grep -qF 'robot.toml: changes commissioned at robot.commissioned from false to true' <<< "$out" &&
+    grep -qF 'subsystems/teleop.toml: sets a CAN id: motors.spare.can_id = 9' <<< "$out" ||
+    { echo "prepush.sh's refusal names not both robot.toml's commissioned and teleop.toml's can_id" >&2; return 1; }
+  git remote remove origin
+  bash prepush.sh
+  status=$?
+  [ "$status" = 2 ] ||
+    { echo "prepush.sh with no origin exited $status, not 2" >&2; return 1; }
+  git reset -q --hard HEAD~2 && rm -rf .git "$origin"
+}
+
 # talOS held at talos/ as a submodule is, the overrides and .bazelrc's
 # import pointed there, and every package of //... loaded.
 as_submodule() {
@@ -300,6 +345,8 @@ for variant in plain coverage new_robot; do
     phase "$variant: new_robot --standalone" new_robot
     phase "$variant: bazel test //... (as generated)" \
       bazel test --test_output=errors ${bazel_flags[@]+"${bazel_flags[@]}"} //...
+    phase "$variant: prepush.sh refuses a commissioning push" \
+      commissioning_step
   fi
   phase "$variant: scaffold intake (cpp)" scaffold intake cpp
   phase "$variant: scaffold feeder (py)" scaffold feeder py

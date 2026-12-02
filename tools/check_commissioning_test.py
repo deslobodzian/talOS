@@ -1165,5 +1165,124 @@ class CheckCommissioningTest(unittest.TestCase):
         refused()
 
 
+TELEOP = '[subsystem]\nname = "teleop"\nnode = "@talos//talOS/teleop:node"\n'
+INTAKE = '[subsystem]\nname = "intake"\n' + MOTOR.replace("drive", "intake")
+REPOSITORY_ROBOT = """\
+[robot]
+name = "my_robot"
+commissioned = false
+
+[[subsystems]]
+name = "teleop"
+path = "subsystems/teleop.toml"
+
+[[subsystems]]
+name = "intake"
+path = "subsystems/intake.toml"
+defaults = "fixtures/motor_defaults.toml"
+"""
+REPOSITORY_SIM = 'include = "robot.inc"\n\n[simulation]\nphysics = true\n'
+
+
+class RobotRepositoryTest(unittest.TestCase):
+    """A robot repository made by `new_robot --standalone` runs this check
+    as `bazel run @talos//tools:check_commissioning -- --base origin/main`
+    (its prepush.sh): from Bazel's runfiles directory, on the repository
+    `BUILD_WORKSPACE_DIRECTORY` names, whose configs lie at its root."""
+
+    git = CheckCommissioningTest.git
+    put = CheckCommissioningTest.put
+    commit = CheckCommissioningTest.commit
+
+    def setUp(self):
+        CheckCommissioningTest.setUp(self)
+        # The scratch repository becomes the robot's: its configs at the
+        # root, robot_sim.toml including robot.toml through a file of
+        # another name, and a defaults file under an exempt directory.
+        self.git("rm", "-rq", ".")
+        self.put("robot.toml", REPOSITORY_ROBOT)
+        self.put("robot.inc", REPOSITORY_ROBOT)
+        self.put("robot_sim.toml", REPOSITORY_SIM)
+        self.put("subsystems/teleop.toml", TELEOP)
+        self.put("subsystems/intake.toml", INTAKE)
+        self.put("fixtures/motor_defaults.toml", "[motors.intake]\nbus = \"rio\"\n")
+        self.put("README.md", "# my_robot\n")
+        self.commit("my_robot: from new_robot --standalone",
+                    "Commissioned-By: A Person")
+        self.base = self.git("rev-parse", "HEAD").strip()
+        origin = tempfile.mkdtemp(dir=os.environ.get("TEST_TMPDIR"))
+        self.git("init", "-q", "--bare", origin)
+        self.git("remote", "add", "origin", origin)
+        self.git("push", "-q", "origin", "HEAD:refs/heads/main")
+        self.git("fetch", "-q", "origin")
+        # Bazel runs the tool in its runfiles directory, in no git work tree.
+        os.chdir(tempfile.mkdtemp(dir=os.environ.get("TEST_TMPDIR")))
+
+    def run_step(self):
+        """(exit status, output) of the step a robot repository runs."""
+        out = io.StringIO()
+        with mock.patch.dict(os.environ,
+                             {"BUILD_WORKSPACE_DIRECTORY": self.repo}), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
+            status = check_commissioning.main(["--base", "origin/main"])
+        return status, out.getvalue()
+
+    # REQ-DEV-33, RULES.md 4: a robot repository's own configs are judged,
+    # whatever the file, directory or spelling, and an unchanged one passes.
+    def test_robot_repository_commits_are_judged_at_its_root(self):
+        cases = (
+            ("README.md", "# my_robot, at the robot\n", None),
+            ("robot.toml",
+             REPOSITORY_ROBOT.replace("commissioned = false",
+                                      "commissioned=true"),
+             "robot.toml: changes commissioned at robot.commissioned from "
+             "false to true"),
+            ("subsystems/intake.toml", INTAKE.replace("= 1", "= 7"),
+             "subsystems/intake.toml: changes a CAN id: "
+             "motors.intake.can_id from 1 to 7"),
+            ("robot_sim.toml", REPOSITORY_SIM + "\n[robot]\ncommissioned = true\n",
+             "robot_sim.toml: sets commissioned = true at robot.commissioned"),
+            ("robot.inc",
+             REPOSITORY_ROBOT.replace("commissioned = false",
+                                      "commissioned = true"),
+             "robot.inc: changes commissioned at robot.commissioned"),
+            ("fixtures/motor_defaults.toml", "[motors.intake]\nbus = \"can1\"\n",
+             "fixtures/motor_defaults.toml: changes a CAN bus: "
+             "motors.intake.bus from \"rio\" to \"can1\""),
+            ("practice/robot.toml", "[robot]\ncommissioned = true\n",
+             "practice/robot.toml: sets commissioned = true"),
+        )
+        for path, text, finding in cases:
+            with self.subTest(path=path):
+                self.git("reset", "-q", "--hard", self.base)
+                self.put(path, text)
+                self.commit("my_robot: edit")
+                status, out = self.run_step()
+                if finding is None:
+                    self.assertEqual((status, out), (0, ""))
+                else:
+                    self.assertEqual(status, 1, out)
+                    self.assertIn(finding, out)
+
+        # A config moved to another directory leaves and arrives judged.
+        self.git("reset", "-q", "--hard", self.base)
+        os.makedirs(os.path.join(self.repo, "main_processor"))
+        self.git("mv", "subsystems/intake.toml",
+                 "main_processor/intake.toml")
+        self.commit("my_robot: move the intake")
+        status, out = self.run_step()
+        self.assertEqual(status, 1, out)
+        self.assertIn("subsystems/intake.toml: removes a CAN id", out)
+        self.assertIn("main_processor/intake.toml: sets a CAN id", out)
+
+    # REQ-DEV-33, RULES.md 4: with no origin/main nothing shows which
+    # commits are new, and the step fails closed.
+    def test_robot_repository_without_origin_fails_closed(self):
+        self.git("remote", "remove", "origin")
+        status, out = self.run_step()
+        self.assertEqual(status, 2, out)
+        self.assertIn("origin/main", out)
+
+
 if __name__ == "__main__":
     unittest.main()
