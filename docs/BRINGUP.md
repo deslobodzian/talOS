@@ -94,7 +94,12 @@ another node names its own.
    configured and restarted. `--sim` does not require device ids.
    Live capture opens exactly that mode or fails naming it; set the camera
    file's `width`/`height` to it (`--update` does). Frames are sampled at the
-   interval.
+   interval. The intrinsics hold only at the size they were calibrated at:
+   `talOS/vision`'s `AprilTagPipeline` refuses intrinsics that do not carry
+   that size (`image_width`, `image_height`), and drops every frame of
+   another size, a half or double one included, before detection, counting
+   it in `frame_size_rejected_count()`; it never scales the intrinsics to a
+   frame. A camera run at another mode is calibrated again at that mode.
    Near-duplicate rejection compares the RMS
    displacement of corresponding board points when at least eight overlap;
    the threshold is 2.5% of image width.
