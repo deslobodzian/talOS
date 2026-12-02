@@ -141,7 +141,19 @@ rule of this repository they name, and an alias by its `actual`, in the
 same package or another, chained, since a `deps` edge hands on the headers
 of everything its target's own `deps` reach (a public wrapper library whose
 `deps` hold a privileged target gives robot code its include path as a
-direct dep would). talos_messages is read as its definition in
+direct dep would). It also reads the file attributes (FILE_ATTRS: a
+library's `hdrs`, `textual_hdrs` and `srcs`, a filegroup's or genrule's
+`srcs`, a genrule reached by an output's name) and refuses a privileged
+target's own file reached there, since a header listed in a public
+library's `hdrs` reaches robot code with no `deps` edge; and it refuses an
+`exports_files` visible to robot code that exports one, and a `glob()` in
+a file attribute in a package holding a privileged target (fail closed).
+A header a privileged target shares with a library of its package that
+declares it in `hdrs`, joined to it by a dependency either way, is that
+library's unless the source scan forbids robot code to include its path
+(//talOS/vision/capture:capture declares the header its privileged
+:avfoundation implements; //talOS/hardware:codecs re-lists :config's
+config.h). talos_messages is read as its definition in
 talOS/build/contract.bzl expands it, from that body on every run, and
 flatbuffer_cc_library as handing on its `deps` (its own are @flatbuffers
 targets). It fails closed on a missing or unparsable BUILD file, a talOS
@@ -2752,6 +2764,14 @@ RULE_SOURCES = {
 HEADER_KINDS = {"alias": "actual", "cc_library": "deps",
                 "flatbuffer_cc_library": "deps", "objc_library": "deps",
                 "talos_messages": "deps"}
+# The attributes whose files a kind hands on or compiles: a header listed
+# in one reaches the compile of whatever depends on the target with no
+# `deps` edge, so the walk reads them as well (a filegroup or a genrule's
+# outputs in a library's `hdrs` hands on its `srcs`).
+FILE_ATTRS = {"cc_library": ("hdrs", "srcs", "textual_hdrs"),
+              "filegroup": ("srcs",), "genrule": ("srcs",),
+              "objc_library": ("hdrs", "non_arc_srcs", "srcs",
+                               "textual_hdrs")}
 # The macros among HEADER_KINDS: the targets a call makes besides its own
 # name are named `<name>_<suffix>`, and the walk reads each as the call.
 MESSAGE_MACROS = ("flatbuffer_cc_library", "talos_messages")
@@ -2786,10 +2806,16 @@ def _robot_visible(entries):
     return admitted
 
 
-def _eval_label_list(node, bindings):
+def _eval_label_list(node, bindings, globs=None):
     """The labels a BUILD attribute lists: what `_eval_starlark_str_seq`
     reads, with a `select()` of a literal dict read as the union of its
-    branches (every label any configuration could take), or None."""
+    branches (every label any configuration could take), or None. With a
+    `globs` list, a `glob()` adds no label and is appended to it (a file
+    attribute's glob matches only its own package's source files)."""
+    if (globs is not None and isinstance(node, ast.Call) and
+            isinstance(node.func, ast.Name) and node.func.id == "glob"):
+        globs.append(node)
+        return []
     if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and
             node.func.id == "select" and len(node.args) == 1 and
             isinstance(node.args[0], ast.Dict) and
@@ -2797,14 +2823,14 @@ def _eval_label_list(node, bindings):
             all(k.arg == "no_match_error" for k in node.keywords)):
         labels = []
         for value in node.args[0].values:
-            branch = _eval_label_list(value, bindings)
+            branch = _eval_label_list(value, bindings, globs)
             if branch is None:
                 return None
             labels.extend(branch)
         return labels
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left = _eval_label_list(node.left, bindings)
-        right = _eval_label_list(node.right, bindings)
+        left = _eval_label_list(node.left, bindings, globs)
+        right = _eval_label_list(node.right, bindings, globs)
         if left is not None and right is not None:
             return left + right
         return None
@@ -2928,9 +2954,9 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
     library could wrap one.
 
     The walk starts from every rule in a tracked talOS BUILD file of a
-    kind in HEADER_KINDS that is not testonly, not privileged itself (its
-    visibility is the Bazel visibility check's), and whose visibility (its
-    own, else the macro's default, else the package's
+    kind in HEADER_KINDS or FILE_ATTRS that is not testonly, not
+    privileged itself (its visibility is the Bazel visibility check's), and
+    whose visibility (its own, else the macro's default, else the package's
     `default_visibility`, else private) admits robot code
     (_robot_visible). //talOS/node:node and //talOS/devices:devices
     (PUBLIC_FRAMEWORK_LIBRARIES) must be among them. A testonly target is
@@ -2945,15 +2971,22 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
     targets), and talos_messages hands on its `deps` plus the labels its
     definition in TALOS_MESSAGES_BZL adds, read from that body on every run
     (_talos_messages_model); a target either makes beside its name
-    (`<name>_<suffix>`) is read as the call. It fails closed when a BUILD
+    (`<name>_<suffix>`) is read as the call. It also follows the FILE_ATTRS
+    attributes (a filegroup, or a genrule by its own or an output's name,
+    by its `srcs`) and refuses a file a privileged target lists
+    (privileged_files) reached there, and a robot-visible `exports_files`
+    of one: a header in a public library's `hdrs` reaches robot code with
+    no `deps` edge. It fails closed when a BUILD
     file is missing or does not parse, a talOS BUILD file holds a rule of
     a kind not in RULE_SOURCES (a macro, or a known name loaded from
     another file) or a library with a computed name or visibility, a
     reached rule is not found exactly once (one a comprehension makes),
-    its kind is not one of HEADER_KINDS, or its `deps` / `actual` is not
-    string constants (a name loaded from a .bzl file, `**kwargs`, a
-    select() that is not a dict literal of such lists; a dict literal's
-    branches count as their union). Another repository's labels end the
+    its kind is not one of HEADER_KINDS or FILE_ATTRS, its `deps` /
+    `actual` / file attributes are not string constants (a name loaded
+    from a .bzl file, `**kwargs`, a select() that is not a dict literal of
+    such lists; a dict literal's branches count as their union), or a file
+    attribute's glob() is in a package holding a privileged target, whose
+    files it may match. Another repository's labels end the
     walk. A repository without `talOS/` is not checked."""
     if not any(path.startswith("talOS/") for path in files):
         return 0
@@ -2970,7 +3003,8 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
 
     def package_rules(pkg):
         """(build, {name: [call]}, bindings, loads, [rule call],
-        default visibility or None when computed), or (None, why)."""
+        default visibility or None when computed, {genrule output: [call]}),
+        or (None, why)."""
         if pkg in parsed:
             return parsed[pkg]
         build = next((f"{pkg}/{base}" for base in ("BUILD", "BUILD.bazel")
@@ -3020,14 +3054,25 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
                         rules.setdefault(name, []).append(node)
             if named or id(node) in statements:
                 calls.append(node)
+        # A genrule's outputs, by name: a label naming one is the genrule.
+        outputs = {}
+        for name, made in rules.items():
+            for call in made:
+                if _rule_kind(call.func, loads) != "genrule":
+                    continue
+                outs = next((k.value for k in call.keywords
+                             if k.arg == "outs"), None)
+                for out_name in (_eval_starlark_str_seq(outs, bindings) or []
+                                 if outs is not None else []):
+                    outputs.setdefault(out_name, []).append(call)
         parsed[pkg] = (build, rules, bindings, loads, calls,
-                       default_visibility)
+                       default_visibility, outputs)
         return parsed[pkg]
 
     def keyword_value(call, attr):
         return next((k.value for k in call.keywords if k.arg == attr), None)
 
-    starts = []
+    starts, exported = [], []
     for build in sorted(f for f in files if f.startswith("talOS/") and
                         posixpath.basename(f) in STARLARK_BASENAMES):
         pkg = posixpath.dirname(build)
@@ -3035,7 +3080,7 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
         if found[0] is None:
             violation(f"{found[1]} (fail closed)")
             continue
-        _, _, bindings, loads, calls, default_visibility = found
+        _, _, bindings, loads, calls, default_visibility, _ = found
         for call in calls:
             kind = _rule_kind(call.func, loads)
             if kind not in RULE_SOURCES:
@@ -3044,7 +3089,11 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
                           f"library robot code takes headers from (fail "
                           f"closed)")
                 continue
-            if kind not in HEADER_KINDS:
+            if kind == "exports_files":
+                exported.append((build, pkg, call, bindings,
+                                 default_visibility))
+                continue
+            if kind not in HEADER_KINDS and kind not in FILE_ATTRS:
                 continue
             name_node = keyword_value(call, "name")
             name = (None if name_node is None else
@@ -3116,6 +3165,120 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
                           for label in messages_model[0])
         return labels
 
+    privileged_packages = {target.split(":", 1)[0] for target in privileged}
+    owned = {}
+
+    def edge_labels(pkg, call):
+        """The labels `call` lists in deps and implementation_deps, in
+        `pkg`'s main-repository form; unreadable lists add none."""
+        bindings = package_rules(pkg)[2]
+        labels = set()
+        for attr in ("deps", "implementation_deps"):
+            node = keyword_value(call, attr)
+            for label in (_eval_label_list(node, bindings) or []
+                          if node is not None else []):
+                labels.add(_main_repo_label(pkg, label))
+        return labels
+
+    def shared_header_libraries(pkg, target, call):
+        """The libraries of `pkg`, not privileged, that a privileged
+        target (`call`) depends on or that depend on it, directly."""
+        rules, loads = package_rules(pkg)[1], package_rules(pkg)[3]
+        mine = edge_labels(pkg, call)
+        libraries = []
+        for name, made in sorted(rules.items()):
+            label = f"{pkg}:{name}"
+            if label in privileged or len(made) != 1 or _rule_kind(
+                    made[0].func, loads) not in ("cc_library",
+                                                 "objc_library"):
+                continue
+            if label in mine or target in edge_labels(pkg, made[0]):
+                libraries.append(made[0])
+        return libraries
+
+    def privileged_files(pkg):
+        """{file label: the privileged target of `pkg` that lists it in a
+        FILE_ATTRS attribute}. A header it shares with the `hdrs` or
+        `textual_hdrs` of a library of its package that is not privileged
+        and that it depends on, or that depends on it (through deps or
+        implementation_deps), is that library's, unless its path is one the
+        source scan forbids robot code to include: the library declares
+        it, and the privileged target implements it or re-lists it."""
+        if pkg in owned:
+            return owned[pkg]
+        owned[pkg] = {}
+        found = package_rules(pkg)
+        if pkg not in privileged_packages or found[0] is None:
+            return owned[pkg]
+        build, rules, bindings, loads = found[:4]
+        for target in sorted(t for t in privileged
+                             if t.split(":", 1)[0] == pkg):
+            calls = rules.get(target.split(":", 1)[1], [])
+            if len(calls) > 1:
+                violation(f"{build}: {len(calls)} rules named "
+                          f"'{target.split(':', 1)[1]}', so the files of the "
+                          f"privileged //{target} cannot be told apart "
+                          f"(fail closed)")
+            if len(calls) != 1:
+                # No such target: it lists no file.
+                continue
+            call = calls[0]
+            listed, kind = [], _rule_kind(call.func, loads)
+            for attr in FILE_ATTRS.get(kind, ()):
+                node = keyword_value(call, attr)
+                globs = []
+                if any(k.arg is None for k in call.keywords):
+                    labels = None
+                elif node is None:
+                    labels = []
+                else:
+                    labels = _eval_label_list(node, bindings, globs)
+                if labels is None or globs:
+                    violation(f"{build}:{call.lineno}: the privileged "
+                              f"//{target}'s {attr} are not a list of string "
+                              f"constants, so the files it owns cannot be "
+                              f"told apart (fail closed)")
+                    continue
+                listed.extend(labels)
+            reused = set()
+            for library in shared_header_libraries(pkg, target, call):
+                for attr in ("hdrs", "textual_hdrs"):
+                    node = keyword_value(library, attr)
+                    reused.update(
+                        _main_repo_label(pkg, label) for label in
+                        (_eval_label_list(node, bindings) or []
+                         if node is not None else []))
+            for label in listed:
+                label = _main_repo_label(pkg, label)
+                if label is None or (
+                        label in reused and not _is_forbidden_include(
+                            label.replace(":", "/", 1))):
+                    continue
+                owned[pkg].setdefault(label, target)
+        return owned[pkg]
+
+    # An exported file robot code may name is handed to it with no rule.
+    for build, pkg, call, bindings, default_visibility in exported:
+        node = keyword_value(call, "visibility")
+        visibility = (["//visibility:public"] if node is None else
+                      _eval_starlark_str_seq(node, bindings))
+        names = (_eval_starlark_str_seq(call.args[0], bindings)
+                 if call.args else None)
+        if visibility is None or names is None:
+            violation(f"{build}:{call.lineno}: exports_files whose files or "
+                      f"visibility are not string constants, so what it "
+                      f"hands robot code cannot be checked (fail closed)")
+            continue
+        if not _robot_visible(visibility):
+            continue
+        for name in names:
+            label = _main_repo_label(pkg, name)
+            owner = privileged_files(pkg).get(label)
+            if owner is not None:
+                violation(f"{build}:{call.lineno}: exports_files hands robot "
+                          f"code //{label}, a file of the privileged "
+                          f"//{owner} (RULES.md 2 / REQ-SAFE-27)")
+
     # A target is judged once, from the first start that reaches it: the
     # libraries every robot node links first, so a finding names the
     # shortest chain from them.
@@ -3124,10 +3287,11 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
                                  tuple(sorted(starts))):
         if library not in starts:
             continue
-        # (target, the chain of labels from the start to it)
-        stack = [(library, (f"//{library}",))]
+        # (target, the chain of labels from the start to it, whether it
+        # was reached as a file)
+        stack = [(library, (f"//{library}",), False)]
         while stack:
-            target, chain = stack.pop()
+            target, chain, as_file = stack.pop()
             if target in seen:
                 continue
             seen.add(target)
@@ -3137,13 +3301,18 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
             if found[0] is None:
                 violation(f"{via}: {found[1]} (fail closed)")
                 continue
-            build, rules, bindings, loads, _, _ = found
+            build, rules, bindings, loads, _, _, outputs = found
             calls = rules.get(name, [])
             if not calls:
                 calls = [
                     call for maker, made in rules.items()
                     if name.startswith(maker + "_") for call in made
                     if _rule_kind(call.func, loads) in MESSAGE_MACROS]
+            if not calls:
+                calls = outputs.get(name, [])
+            if not calls and as_file:
+                # A source file: whose it is was judged where it is listed.
+                continue
             if len(calls) != 1:
                 violation(f"{build}: {len(calls)} rules named '{name}', "
                           f"expected one ({via}; fail closed)")
@@ -3151,61 +3320,83 @@ def run_public_library_deps_checks(files, read, out=sys.stdout):
             call = calls[0]
             kind = _rule_kind(call.func, loads)
             attr = HEADER_KINDS.get(kind)
-            if attr is None:
+            if attr is None and kind not in FILE_ATTRS:
                 violation(f"{build}:{call.lineno}: //{target} is a {kind}, "
                           f"whose dependencies the check cannot see ({via}; "
                           f"fail closed)")
                 continue
+            # (line, label as written, attribute, whether a file attribute)
+            edges = []
             if kind in MESSAGE_MACROS:
-                edges = macro_labels(kind, build, target, call, bindings,
-                                     via)
-                if edges is None:
+                found_labels = macro_labels(kind, build, target, call,
+                                            bindings, via)
+                if found_labels is None:
                     continue
-            else:
-                edges = []
-                for keyword in call.keywords:
-                    if keyword.arg is not None and keyword.arg != attr:
-                        continue
-                    if keyword.arg is None:
-                        labels = None
-                    elif attr == "actual":
-                        actual = _eval_starlark_str(keyword.value, bindings)
-                        labels = None if actual is None else [actual]
-                    else:
-                        labels = _eval_label_list(keyword.value, bindings)
-                    if labels is None:
-                        violation(
-                            f"{build}:{keyword.lineno}: //{target}'s {attr} "
-                            f"{'is' if attr == 'actual' else 'are'} not "
-                            f"{'a string constant' if attr == 'actual' else 'a list of string constants'}, "
-                            f"so they cannot be checked ({via}; fail closed)")
-                        continue
-                    edges.extend((keyword.lineno, label) for label in labels)
-            for lineno, label in edges:
+                edges = [(lineno, label, attr, False)
+                         for lineno, label in found_labels]
+            for keyword in call.keywords if kind not in MESSAGE_MACROS else ():
+                file_attr = keyword.arg in FILE_ATTRS.get(kind, ())
+                if keyword.arg is not None and keyword.arg != attr and (
+                        not file_attr):
+                    continue
+                globs = []
+                if keyword.arg is None:
+                    labels = None
+                elif keyword.arg == "actual":
+                    actual = _eval_starlark_str(keyword.value, bindings)
+                    labels = None if actual is None else [actual]
+                else:
+                    labels = _eval_label_list(keyword.value, bindings,
+                                              globs if file_attr else None)
+                if labels is None:
+                    what = keyword.arg or attr
+                    violation(
+                        f"{build}:{keyword.lineno}: //{target}'s {what} "
+                        f"{'is' if what == 'actual' else 'are'} not "
+                        f"{'a string constant' if what == 'actual' else 'a list of string constants'}, "
+                        f"so they cannot be checked ({via}; fail closed)")
+                    continue
+                if globs and pkg in privileged_packages:
+                    violation(f"{build}:{keyword.lineno}: //{target}'s "
+                              f"{keyword.arg} glob() the package of a "
+                              f"privileged target, whose files it may "
+                              f"match ({via}; fail closed)")
+                edges.extend((keyword.lineno, label, keyword.arg, file_attr)
+                             for label in labels)
+            for lineno, label, edge_attr, file_edge in edges:
                 reached = _main_repo_label(pkg, label)
                 if reached is None:
                     continue
-                if reached in privileged:
-                    if len(chain) == 1:
-                        violation(f"{build}:{lineno}: //{library} lists the "
-                                  f"privileged {label} in {attr}, which hands "
-                                  f"its headers to robot code that depends on "
-                                  f"it; it belongs in implementation_deps "
-                                  f"(RULES.md 2 / REQ-SAFE-27)")
-                    else:
-                        violation(f"{build}:{lineno}: //{library} reaches the "
-                                  f"privileged //{reached} through deps "
-                                  f"({via} -> //{reached}), which hands its "
-                                  f"headers "
-                                  f"to robot code that depends on it; it "
-                                  f"belongs in implementation_deps (RULES.md "
-                                  f"2 / REQ-SAFE-27)")
-                    continue
-                stack.append((reached, chain + (f"//{reached}",)))
+                owner = privileged_files(reached.split(":", 1)[0]).get(
+                    reached)
+                if reached in privileged and len(chain) == 1:
+                    violation(f"{build}:{lineno}: //{library} lists the "
+                              f"privileged {label} in {edge_attr}, which "
+                              f"hands its headers to robot code that depends "
+                              f"on it; it belongs in implementation_deps "
+                              f"(RULES.md 2 / REQ-SAFE-27)")
+                elif reached in privileged:
+                    violation(f"{build}:{lineno}: //{library} reaches the "
+                              f"privileged //{reached} through {edge_attr} "
+                              f"({via} -> //{reached}), which hands its "
+                              f"headers to robot code that depends on it; it "
+                              f"belongs in "
+                              f"implementation_deps (RULES.md 2 / "
+                              f"REQ-SAFE-27)")
+                elif owner is not None:
+                    violation(f"{build}:{lineno}: //{library} hands robot "
+                              f"code //{reached}, a file of the privileged "
+                              f"//{owner}, through //{target}'s {edge_attr} "
+                              f"({via} -> //{reached}); a privileged "
+                              f"target's files are its own (RULES.md 2 / "
+                              f"REQ-SAFE-27)")
+                else:
+                    stack.append((reached, chain + (f"//{reached}",),
+                                  file_edge))
     if not failures:
         print(f"Public library deps check passed ({len(set(starts))} talOS "
-              f"libraries robot code may depend on and the rules their deps "
-              f"reach)", file=out)
+              f"targets robot code may depend on and the rules and files "
+              f"they reach)", file=out)
     return failures
 
 

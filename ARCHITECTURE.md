@@ -115,7 +115,7 @@ Allowed dependencies:
   `//talOS/devices:devices`, and of every other talOS library robot code may
   depend on, live in `implementation_deps`, so robot node code cannot
   include them (RULES.md 2; `tools/check_layers.py` walks those libraries'
-  `deps`). Two bench packages hold a grant,
+  `deps` and the files they list). Two bench packages hold a grant,
   each for a program there that is no node: `//talOS/hardware:hardware` and
   `//talOS/ipc:ipc` to `//bench/main_processor/swerve_module` for
   `:send_target`, a CLI that writes a target lane by hand (only

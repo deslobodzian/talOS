@@ -3190,6 +3190,90 @@ class PublicLibraryDepsTest(unittest.TestCase):
         self.assertIn("//talOS/devices:devices is not among the libraries",
                       out)
 
+    # REQ-SAFE-27 (RULES.md 2): ways to hand robot code a privileged
+    # target's headers. A `deps` edge (an alias, a header-less re-export),
+    # and a file label with no `deps` edge at all: a filegroup, an exported
+    # file or a genrule's copy in a public library's hdrs or textual_hdrs,
+    # an exported file robot code may name, a public library of the
+    # privileged package declaring the header, a glob there.
+    def test_bypasses_of_the_deps_walk_fail(self):
+        rtms = ('cc_library(\n    name = "rtms",\n    hdrs = ["rtms.h"],\n'
+                '    visibility = ["//talOS:__subpackages__"],\n)\n')
+        talos = '    visibility = ["//talOS:__subpackages__"],\n)\n'
+        public = '    visibility = ["//visibility:public"],\n)\n'
+        for name, rtms_extra, process, said in (
+                ("public alias", "",
+                 'alias(\n    name = "a",\n    actual = "//talOS/rtms",\n' +
+                 public, "//talOS/process:a lists the privileged "
+                 "//talOS/rtms in actual"),
+                ("header-less re-export", "",
+                 'cc_library(\n    name = "a",\n    hdrs = [],\n'
+                 '    deps = ["//talOS/rtms:rtms"],\n' + public,
+                 "//talOS/process:a lists the privileged //talOS/rtms:rtms "
+                 "in deps"),
+                ("filegroup in hdrs",
+                 'filegroup(\n    name = "headers",\n    srcs = ["rtms.h"],\n'
+                 + talos,
+                 'cc_library(\n    name = "a",\n'
+                 '    hdrs = ["//talOS/rtms:headers"],\n' + public,
+                 "//talOS/process:a hands robot code //talOS/rtms:rtms.h, a "
+                 "file of the privileged //talOS/rtms:rtms, through "
+                 "//talOS/rtms:headers's srcs"),
+                ("exported file in textual_hdrs",
+                 'exports_files(\n    ["rtms.h"],\n' + talos,
+                 'cc_library(\n    name = "a",\n'
+                 '    textual_hdrs = ["//talOS/rtms:rtms.h"],\n' + public,
+                 "through //talOS/process:a's textual_hdrs"),
+                ("genrule copy in a select's branch",
+                 'genrule(\n    name = "copy",\n    srcs = ["rtms.h"],\n'
+                 '    outs = ["copy.h"],\n    cmd = "cp $< $@",\n' + talos,
+                 'cc_library(\n    name = "a",\n'
+                 '    hdrs = select({"//c:a": ["//talOS/rtms:copy.h"], '
+                 '"//conditions:default": []}),\n' + public,
+                 "a file of the privileged //talOS/rtms:rtms, through "
+                 "//talOS/rtms:copy.h's srcs"),
+                ("exported to robot code", 'exports_files(["rtms.h"])\n', "",
+                 "exports_files hands robot code //talOS/rtms:rtms.h, a file "
+                 "of the privileged //talOS/rtms:rtms"),
+                ("public library of the privileged package",
+                 'cc_library(\n    name = "view",\n    hdrs = ["rtms.h"],\n'
+                 '    implementation_deps = [":rtms"],\n' + public, "",
+                 "//talOS/rtms:view hands robot code //talOS/rtms:rtms.h"),
+                ("glob in the privileged package",
+                 'cc_library(\n    name = "view",\n'
+                 '    hdrs = glob(["*.h"]),\n' + public, "",
+                 "glob() the package of a privileged target")):
+            with self.subTest(name):
+                failures, out = run_public_library_deps(extra={
+                    "talOS/rtms/BUILD": rtms + rtms_extra,
+                    "talOS/process/BUILD": process})
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+
+    # REQ-SAFE-27: a header a privileged target shares with a library of
+    # its package that declares it (the privileged target implements it,
+    # as //talOS/vision/capture:avfoundation does for :capture, or
+    # re-lists it, as //talOS/hardware:codecs does config.h) is that
+    # library's, while the two are joined by a dependency and the source
+    # scan lets robot code include its path.
+    def test_a_header_shared_with_its_declaring_library_passes(self):
+        capture = (
+            'objc_library(\n    name = "avfoundation",\n'
+            '    hdrs = ["source.h"],\n'
+            '    visibility = ["//talOS/vision/capture:__pkg__"],\n)\n'
+            'cc_library(\n    name = "capture",\n    hdrs = ["source.h"],\n'
+            '    implementation_deps = [":avfoundation"],\n'
+            '    visibility = ["//visibility:public"],\n)\n')
+        failures, out = run_public_library_deps(
+            extra={"talOS/vision/capture/BUILD": capture})
+        self.assertEqual(failures, 0, out)
+        failures, out = run_public_library_deps(extra={
+            "talOS/vision/capture/BUILD": capture.replace(
+                '    implementation_deps = [":avfoundation"],\n', '')})
+        self.assertEqual(failures, 1, out)
+        self.assertIn("a file of the privileged "
+                      "//talOS/vision/capture:avfoundation", out)
+
 
 if __name__ == "__main__":
     unittest.main()
