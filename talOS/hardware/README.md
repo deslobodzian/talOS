@@ -195,7 +195,11 @@ and `forward_limit_rot` times `sensor_to_mechanism_ratio` within [-0.5, 0.5)
 CANcoder rotations, the angle a reset or booted CANcoder rereads (the RoboRIO
 program puts its discontinuity at 0.5). Limits of [0, 3] at a ratio of 1
 would, after a reset at 2.2 (reread as 0.2), allow 2.8 rotations more; the
-refusal names the motor, both limits, the ratio and the bound.
+refusal names the motor, both limits, the ratio and the bound. Whatever the
+frame, config load refuses a `reverse_limit_rot` that is not below
+`forward_limit_rot` (defaults -1 and 1; checked with `soft_limits` false too)
+and `soft_limits = true` with `continuous_wrap = true` (a wrapping mechanism
+has no travel ends), naming the motor.
 
 `motor_type` names the motor the TalonFX drives: `"kraken_x60"` (the
 default), `"kraken_x44"` or `"falcon_500"`; config load refuses any other
@@ -274,10 +278,11 @@ end-of-travel hard stops, battery sag, chassis dynamics, per-mechanism
 inertia/friction, the robot's start pose and the MuJoCo model:
 - `wheel_radius_m` (positive finite double, default `0.0508` m),
 - `[[simulation.swerve_modules]]` entries (`drive`, `steer`, `x_m`, `y_m`, where
-  `drive` and `steer` name distinct configured motors, no motor appears twice,
-  and `(x_m, y_m)` is finite and nonzero),
-- `[[simulation.hard_stops]]` entries (`motor` naming a configured motor with no
-  duplicates, optional finite `min_rot` and/or `max_rot` with at least one set
+  `drive` and `steer` name distinct configured master motors (a follower is
+  refused, naming its master), no motor appears twice, and `(x_m, y_m)` is
+  finite and nonzero),
+- `[[simulation.hard_stops]]` entries (`motor` naming a configured master motor
+  (a follower is refused, naming its master) with no duplicates, optional finite `min_rot` and/or `max_rot` with at least one set
   and `min_rot < max_rot` when both are set, in mechanism rotations of the
   motor's hardware frame),
 - `[simulation.battery]` (`nominal_voltage_v` finite in `(0, 16]`, default
