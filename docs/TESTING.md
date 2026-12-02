@@ -290,8 +290,12 @@ Required cases by role:
 | producer (`TargetLane` writer: `teleop`, a robot's driver or autonomous node) | 1 as `SendsAtALiveInput`; 2 and 6 as `DisabledRobotReleasesItsLanes` and `DriverStationLossReleasesItsLanes`; 9; 11 as `NewGenerationDisarms`; 12 |
 | observer (the bench `gyro`, a camera node, an estimator) | 1 as `PublishesFromALiveInput`; 3 as `StaleInputClearsValidity` (`state` still published, validity cleared, when its input is stale); 9; 12 |
 
-The lint checks the node packages under `examples`, `bench`, and
-`tools/scaffold_testdata` and every package their configs' manifests launch. A
+The lint checks the node packages under `examples`,
+`tools/scaffold_testdata` and every in-tree robot's root (a tracked
+top-level directory other than `talOS` holding
+`main_processor/configuration/robot.toml`, as `new_robot` writes it: `bench`
+and any robot it generated), and every package their configs' manifests
+launch. A
 package is an actuator when any TOML config runs its node with a motor,
 digital output or PWM output (its subsystem file, that file's `defaults`,
 or a robot config's `[subsystems]` entry after its `include`s), or when its
