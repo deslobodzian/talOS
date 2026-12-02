@@ -64,10 +64,12 @@ import typing
 
 from tools import sync_manifest
 
-# Mirrors talOS/introspection/names.h (CheckSegment, CheckNodeName): no tool
-# runs those checks on a bare name before its package exists.
-# new_subsystem_test parses the header and fails when the two differ; the
-# launcher re-checks every name at --describe-only.
+# check_node_name mirrors talOS/introspection/names.h (CheckSegment,
+# CheckNodeName): no tool runs those checks on a bare name before its package
+# exists. new_subsystem_test parses the header and fails when the two differ,
+# and compares check_node_name's verdicts with CheckNodeName's
+# (//tools:node_name_verdicts) on probe names; the launcher re-checks every
+# name at --describe-only.
 MAX_SEGMENT_BYTES = 24
 MAX_TOPIC_BYTES = 31
 RESERVED_OWNERS = {"hw", "talos", "sim", "replay", "test"}
@@ -81,6 +83,17 @@ ABBREVIATIONS = {
 }
 DIRECTION_SUFFIXES = ("_in", "_out", "_pub", "_sub", "_tx", "_rx", "_topic",
                       "_send", "_recv")
+# The members the launcher adds to a roster itself, and when; it refuses a
+# subsystem of the same name then (talOS/NAMING.md "Nodes"). Held to
+# names.h's kHardwareBridgeNode and talOS/launcher/roster.h's
+# kSimGatewayName and kStudioBridgeName by new_subsystem_test.
+LAUNCHER_MEMBERS = {
+    "hardware_node": "always, as the hardware bridge",
+    "sim_gateway": ("with --start-sim-gateway, which ./sim.sh --sim-gateway "
+                    "and talos_sim pass"),
+    "studio_bridge": ("with --start-studio-bridge, which ./sim.sh passes "
+                      "unless --no-studio"),
+}
 
 # The name is also a C++ namespace and a top-level Python package (the
 # generated messages), so it must not be a keyword or shadow a module every
@@ -137,8 +150,8 @@ class Refused(Exception):
     pass
 
 
-def check_name(name):
-    """Why `name` cannot name a subsystem, or None."""
+def check_node_name(name):
+    """names.h's CheckNodeName: why `name` cannot name a node, or None."""
     quoted = f"node name '{name}'"
     if not name:
         return "node name is empty"
@@ -163,6 +176,26 @@ def check_name(name):
                     "belongs to the endpoint, not the name")
     if name in RESERVED_OWNERS:
         return f"{quoted} is a reserved topic namespace"
+    return None
+
+
+def check_name(name):
+    """Why `name` cannot name a subsystem, or None: check_node_name, a
+    member the launcher adds, then check_package_name."""
+    if problem := check_node_name(name):
+        return problem
+    if name in LAUNCHER_MEMBERS:
+        return (f"node name '{name}' is a member the launcher adds itself "
+                f"({LAUNCHER_MEMBERS[name]}), and it refuses a subsystem of "
+                "the same name")
+    return check_package_name(name)
+
+
+def check_package_name(name):
+    """Why a name check_node_name accepts cannot name a scaffold's package,
+    or None: it leaves room for a lane and is a name the generated code can
+    use."""
+    quoted = f"node name '{name}'"
     lane = f"/{name}/target/{LONGEST_LANE}"
     if len(lane) > MAX_TOPIC_BYTES:
         return (f"{quoted} leaves no room for a producer lane: '{lane}' is "

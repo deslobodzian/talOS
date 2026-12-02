@@ -271,8 +271,10 @@ KINDS = ("velocity", "position")
 def check_robot_name(name):
     """Why `name` cannot name a robot, or None. A robot directory is a Bazel
     package and an import root beside talOS/, so it follows the node-name
-    rules."""
-    problem = new_subsystem.check_name(name)
+    rules. It is no node, so it may be the name of a member the launcher
+    adds."""
+    problem = (new_subsystem.check_node_name(name)
+               or new_subsystem.check_package_name(name))
     return problem.replace("node name", "robot name", 1) if problem else None
 
 

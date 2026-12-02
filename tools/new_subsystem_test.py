@@ -7,6 +7,7 @@ import io
 import os
 import posixpath
 import re
+import subprocess
 import tempfile
 import textwrap
 import tomllib
@@ -61,6 +62,17 @@ class NewSubsystemTest(unittest.TestCase):
         self.assertIsNotNone(new_subsystem.check_name("a" * 17))
         self.assertIsNone(new_subsystem.check_name("a" * 16))
 
+    # REQ-DEV-01: a member the launcher adds itself cannot name a subsystem
+    # (talOS/NAMING.md "Nodes"): hardware_node always, sim_gateway and
+    # studio_bridge under the flags ./sim.sh and talos_sim pass, so a
+    # scaffold of that name would write a graph its own sim run refuses.
+    def test_check_name_refuses_members_the_launcher_adds(self):
+        for name in ("hardware_node", "sim_gateway", "studio_bridge"):
+            with self.subTest(name=name):
+                problem = new_subsystem.check_name(name)
+                self.assertIsNotNone(problem)
+                self.assertIn("the launcher adds", problem)
+
     def test_check_name_uses_the_rules_of_names_h(self):
         # check_name copies talOS/introspection/names.h's limits and lists;
         # a rule changed on one side only fails here.
@@ -87,6 +99,47 @@ class NewSubsystemTest(unittest.TestCase):
                          new_subsystem.ABBREVIATIONS)
         self.assertEqual(set(strings("kDirectionSuffixes")),
                          set(new_subsystem.DIRECTION_SUFFIXES))
+
+    # REQ-DEV-01: check_node_name is names.h's CheckNodeName, verdict and
+    # message, on names at and across each of its rules' boundaries.
+    def test_check_node_name_agrees_with_names_h(self):
+        n = new_subsystem
+        probes = ["wrist", "climber_arm_2", "", "Wrist", "wRist", "1wrist",
+                  "_wrist", "wrist-arm", "wrist arm", "wrist__arm", "wrist_",
+                  "a" * n.MAX_SEGMENT_BYTES, "a" * (n.MAX_SEGMENT_BYTES + 1),
+                  "a" * 17, "wrist_inner", "z9", "a_b_c"]
+        probes += list(n.ABBREVIATIONS) + [a + "s" for a in n.ABBREVIATIONS]
+        probes += list(n.RESERVED_OWNERS) + [o + "_x" for o in
+                                             n.RESERVED_OWNERS]
+        for suffix in n.DIRECTION_SUFFIXES:
+            probes += [suffix, suffix[1:], "wrist" + suffix,
+                       "wrist" + suffix + "x"]
+        probes += list(n.LAUNCHER_MEMBERS) + list(n.PACKAGE_TARGETS)
+        verdicts = subprocess.run(
+            [os.environ["NODE_NAME_VERDICTS"]], input="\n".join(probes) + "\n",
+            capture_output=True, text=True, check=True).stdout.splitlines()
+        self.assertEqual(len(verdicts), len(probes))
+        for name, verdict in zip(probes, verdicts):
+            with self.subTest(name=name):
+                self.assertEqual(n.check_node_name(name) or "ok", verdict)
+
+    # REQ-DEV-01: the names check_name refuses as launcher members are the
+    # ones the launcher adds.
+    def test_launcher_members_are_the_roster_names(self):
+        with open(os.path.join("talOS", "introspection", "names.h"),
+                  encoding="utf-8") as f:
+            names = f.read()
+        with open(os.path.join("talOS", "launcher", "roster.h"),
+                  encoding="utf-8") as f:
+            roster = f.read()
+
+        def value(text, constant):
+            return re.search(rf'\b{constant} =\s*"([^"]*)";', text).group(1)
+
+        self.assertEqual(set(new_subsystem.LAUNCHER_MEMBERS), {
+            value(names, "kHardwareBridgeNode"),
+            value(roster, "kSimGatewayName"),
+            value(roster, "kStudioBridgeName")})
 
     # REQ-DEV-01
     def test_subsystem_file_keys_are_the_keys_of_config_parser_h(self):

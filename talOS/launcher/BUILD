@@ -4,6 +4,13 @@ load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("//talOS/build:contract.bzl", "talos_cc_node", "talos_cc_shared_node", "talos_messages", "talos_py_node")
 
+# The roster's member names, which //tools:new_subsystem_test holds the
+# scaffold's refused subsystem names to.
+exports_files(
+    ["roster.h"],
+    visibility = ["//tools:__pkg__"],
+)
+
 # One launcher console line composed and handed to its stream in one write.
 cc_library(
     name = "console_line",

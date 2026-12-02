@@ -26,6 +26,15 @@ py_binary(
     deps = [":sync_manifest_lib"],
 )
 
+# naming::CheckNodeName's verdict on each name read from stdin, which
+# new_subsystem_test compares with new_subsystem.check_node_name.
+cc_binary(
+    name = "node_name_verdicts",
+    testonly = True,
+    srcs = ["node_name_verdicts.cc"],
+    deps = ["//talOS/introspection:names"],
+)
+
 py_test(
     name = "new_subsystem_test",
     size = "small",
@@ -34,8 +43,10 @@ py_test(
         "new_subsystem_test.py",
     ],
     data = [
+        ":node_name_verdicts",
         "//talOS/configuration:config_parser.h",
         "//talOS/introspection:names.h",
+        "//talOS/launcher:roster.h",
         "//tools/scaffold_testdata/gripper:golden",
         "//tools/scaffold_testdata/localizer:golden",
         "//tools/scaffold_testdata/position_cpp:golden",
@@ -45,6 +56,7 @@ py_test(
         "//tools/scaffold_testdata/py_localizer:golden",
         "//tools/scaffold_testdata/scaffold_py:golden",
     ],
+    env = {"NODE_NAME_VERDICTS": "$(rootpath :node_name_verdicts)"},
     legacy_create_init = False,
     main = "new_subsystem_test.py",
     # Its only instrumented code is the configuration resolver, which it
