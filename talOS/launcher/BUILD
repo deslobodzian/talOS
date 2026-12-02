@@ -92,6 +92,12 @@ cc_test(
     name = "launcher_retention_test",
     size = "small",
     srcs = ["launcher_retention_test.cc"],
+    # Nine full Launcher::Run() sessions, each spawning describe probes and
+    # members through the shell stubs; each spawn is two fork()s, and under
+    # macOS ASan/TSan one fork costs about 30/375 ms (1.5 ms plain;
+    # docs/BENCH_RESULTS.md), which puts the spawns near the 60 s small
+    # timeout. Not measured for this target itself. The Linux sanitizer
+    # legs still run this test.
     tags = [
         "integration",
         "no_macos_sanitizer",
