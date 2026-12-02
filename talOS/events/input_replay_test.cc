@@ -4618,7 +4618,7 @@ TEST(InputReplay, ATopicWatchedTwiceKeepsTheDrainsOfOneTimerPassApart) {
 
 // A recorded firing the replayed program's timer is not due for (the
 // program now arms it on another phase) cannot be made where it was
-// recorded; the report counts it, and only it.
+// recorded; the report counts it, and only it, and names it.
 // REQ-OPS-14
 TEST(InputReplay, CountsTheRecordedFiringsItCouldNotMake) {
   const std::string dir = TempDir("unmade_firing");
@@ -4635,7 +4635,11 @@ TEST(InputReplay, CountsTheRecordedFiringsItCouldNotMake) {
                                              .run_start = session.run_start()}};
   Probe<SimulatedEventLoop<>> probe{loop};
   loop.set_prompt(probe.prompt());
-  EXPECT_EQ(ReplayInputs(loop, environment, session).unmade_firings, 1U);
+  const InputReplayReport report = ReplayInputs(loop, environment, session);
+  EXPECT_EQ(report.unmade_firings, 1U);
+  ASSERT_TRUE(report.first_unmade_firing.has_value());
+  EXPECT_EQ(report.first_unmade_firing->timer, 0U);
+  EXPECT_EQ(report.first_unmade_firing->deadline, at(2500us));
   std::filesystem::remove_all(dir);
 }
 

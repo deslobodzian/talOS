@@ -1651,6 +1651,8 @@ class OfflinePort final : public LoopPortFor<Loop> {
 // anything runs; topics nobody recorded are listed. The run ends before the
 // earliest gap or damaged stretch in a log it is fed from, says where, and
 // exits 1 (event::ReplayInputs), as does a run whose own output log has a gap.
+// Recorded timer firings it could not make where they were recorded are
+// counted in a warning naming the first; the exit status is unchanged.
 // A log it would be fed from that may have lost records nothing in it marks or
 // bounds is refused before anything runs (a ReplayError, exit 1): one with a
 // `.capped` marker or whose member the session manifest marks log_capped, a
@@ -1725,6 +1727,25 @@ int RunOnRecordedInputs(const char* node_name, const Flags& flags,
           "session start (topic %s)\n",
           gap.log.c_str(), at, gap.topic.c_str());
     }
+  }
+  // Recorded firings the replayed loop could not make where they were
+  // recorded: what ran around them is not in the recorded order. A warning,
+  // not a failure: an undamaged log of an unchanged program has them (a
+  // restart, a timer armed from a handler).
+  if (report.first_unmade_firing.has_value()) {
+    const event::RecordedFiring& firing = *report.first_unmade_firing;
+    const event::Manifest& manifest = loop.manifest();
+    const std::string timer = firing.timer < manifest.size()
+                                  ? manifest[firing.timer].name
+                                  : std::to_string(firing.timer);
+    std::printf(
+        "replay-inputs: WARNING: %zu recorded timer firings were not made at "
+        "their recorded deadlines (first: timer '%s' at %.6f s after the "
+        "session start), so the dispatches around them did not replay in "
+        "recorded order: the program arms its timers otherwise than it did "
+        "live (a restart, a timer armed from a handler, or changed timers)\n",
+        report.unmade_firings, timer.c_str(),
+        static_cast<double>((firing.deadline - session.start()).count()) / 1e9);
   }
   std::printf(
       "%s: dispatches=%llu recording_failed=%d recording_gaps=%llu "

@@ -430,8 +430,11 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
     (below), and a restarted program's later runs keep the first run's
     phase, so their firings and drains interleave by time alone.
     `InputReplayReport::unmade_firings` counts the recorded firings whose
-    timer was not due at their deadline; the replay still succeeds, and
-    `--replay-inputs` does not print the count.
+    timer was not due at their deadline (`first_unmade_firing` is the
+    first). The replay still succeeds: a node binary prints
+    `replay-inputs: WARNING: <n> recorded timer firings were not made at
+    their recorded deadlines (first: timer '<name>' at <t> s after the
+    session start), ...` and its exit status is unchanged.
 
   The
   replay ends at the program's last record (`loop_end()`). For a single-run log

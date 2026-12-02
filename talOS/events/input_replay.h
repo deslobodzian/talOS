@@ -375,8 +375,13 @@ struct InputReplayReport {
   // The program's own recorded firings (RecordedSession::firings) the
   // replayed loop could not make where they were recorded: their timer was
   // not due at the recorded deadline (the program arms it otherwise now),
-  // so the dispatches around them do not run in their recorded order.
+  // so the dispatches around them do not run in their recorded order. An
+  // undamaged log of an unchanged program has them too: a restarted
+  // program's later runs keep its first run's phase, and a timer a handler
+  // arms relative to its now() fires a dispatch latency early.
   std::size_t unmade_firings{0};
+  // The first of them, in recorded order; set when unmade_firings is not 0.
+  std::optional<RecordedFiring> first_unmade_firing;
 };
 
 // The topic `registration` (a watcher of the program) reads, matched against
@@ -552,7 +557,10 @@ InputReplayReport ReplayInputs(SimulatedEventLoop<Recorder>& loop,
           break;
         }
         reach(firing.deadline);
-        if (!loop.run_timers_through(firing.timer)) ++report.unmade_firings;
+        if (!loop.run_timers_through(firing.timer) &&
+            report.unmade_firings++ == 0) {
+          report.first_unmade_firing = firing;
+        }
       }
     };
     std::vector<std::size_t> taken(session.topics().size(), 0);
