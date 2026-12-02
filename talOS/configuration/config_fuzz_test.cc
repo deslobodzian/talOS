@@ -516,6 +516,13 @@ void RunOne(std::string_view text) {
 // A value next to a bound at 0 is the smallest normal double: a subnormal's
 // parse is the host C++ library's (libc++'s stream refuses one, libstdc++'s
 // accepts it), so no value the generator expects accepted may be one.
+//
+// One seed must give the same configs on every compiler, so a case seen on
+// one host reproduces on another: every engine draw (Below, Chance, Pick,
+// Value, CanId) is its own full expression, a ternary's condition or branch,
+// or an element of a braced list. Never two draws in the operands of one `+`
+// or the arguments of one call: their order is unspecified, and GCC and Clang
+// pick different ones.
 constexpr std::string_view kSmallestPositive = "2.2250738585072014e-308";
 constexpr std::string_view kSmallestNegative = "-2.2250738585072014e-308";
 
@@ -625,9 +632,9 @@ class ConfigGenerator {
     maybe("rotor_to_sensor_ratio", {"1", kSmallestPositive, "2"}, {"0"});
     maybe("sensor_to_mechanism_ratio", {"1", "0.5", "2"}, {"0"});
     if (Chance(30)) {
-      text +=
-          Line("slot0", "{ p = " + Value({"0", "1.5"}, {"nan", "-1"}) +
-                            ", g = " + Value({"0", "0.25"}, {"inf"}) + " }");
+      const std::string p = Value({"0", "1.5"}, {"nan", "-1"});
+      const std::string g = Value({"0", "0.25"}, {"inf"});
+      text += Line("slot0", "{ p = " + p + ", g = " + g + " }");
     }
     if (Chance(50)) {
       // Cruise at, below or just past the motor's own velocity limit.
@@ -660,22 +667,23 @@ class ConfigGenerator {
   }
 
   std::string OtherDevices(const std::string& prefix) {
-    return prefix + ".sensors.gyro]\ntype = \"Pigeon2\"\n" +
-           Line("can_id", CanId()) +
-           Line("offset_rot", Value({"-0.5", "0.49999999999999994", "0"},
-                                    {"0.5", "-0.50000000000000011"})) +
-           prefix + ".analog_inputs.pot]\n" +
-           Line("channel", Value({"0", "7"}, {"8", "-1"})) + prefix +
-           ".pwm_outputs.light]\n" +
-           // MXP PWM 14 and 19 share DIO 18 and 23, which nothing else
-           // claims; PWM 10 shares DIO 10, the quadrature encoder's dio_a.
-           Line("channel", Value({"0", "14", "19"}, {"20", "-1", "10"})) +
-           prefix + ".encoders.absolute]\ntype = \"DutyCycleEncoder\"\n" +
-           Line("dio", Value({"9", "30"}, {"31"})) +
-           Line("offset_rot", Value({"-0.5", "0.49999999999999994", "0"},
-                                    {"0.5", "-0.50000000000000011"})) +
-           prefix + ".encoders.quadrature]\ndio_a = 10\ndio_b = 11\n" +
-           Line("counts_per_rev", Value({"2048", kSmallestPositive}, {"0"}));
+    std::string text = prefix + ".sensors.gyro]\ntype = \"Pigeon2\"\n";
+    text += Line("can_id", CanId());
+    text += Line("offset_rot", Value({"-0.5", "0.49999999999999994", "0"},
+                                     {"0.5", "-0.50000000000000011"}));
+    text += prefix + ".analog_inputs.pot]\n";
+    text += Line("channel", Value({"0", "7"}, {"8", "-1"}));
+    text += prefix + ".pwm_outputs.light]\n";
+    // MXP PWM 14 and 19 share DIO 18 and 23, which nothing else claims;
+    // PWM 10 shares DIO 10, the quadrature encoder's dio_a.
+    text += Line("channel", Value({"0", "14", "19"}, {"20", "-1", "10"}));
+    text += prefix + ".encoders.absolute]\ntype = \"DutyCycleEncoder\"\n";
+    text += Line("dio", Value({"9", "30"}, {"31"}));
+    text += Line("offset_rot", Value({"-0.5", "0.49999999999999994", "0"},
+                                     {"0.5", "-0.50000000000000011"}));
+    text += prefix + ".encoders.quadrature]\ndio_a = 10\ndio_b = 11\n";
+    text += Line("counts_per_rev", Value({"2048", kSmallestPositive}, {"0"}));
+    return text;
   }
 
   std::mt19937_64 rng_;
@@ -695,12 +703,23 @@ TEST(ConfigFuzzTest, GeneratedConfigsKeepEveryPropertyConfigLoadPromises) {
   g_counts = {};
   ConfigGenerator generator(0x7a105c0f16b0d5ULL);
   constexpr int kCases = 4000;
-  for (int i = 0; i < kCases; ++i) RunOne(generator.Next());
+  // FNV-1a 64 over every generated text in order: two hosts that print the
+  // same value fuzzed the same corpus.
+  uint64_t corpus_hash = 0xcbf29ce484222325ULL;
+  for (int i = 0; i < kCases; ++i) {
+    const std::string text = generator.Next();
+    for (const unsigned char c : text) {
+      corpus_hash = (corpus_hash ^ c) * 0x100000001b3ULL;
+    }
+    RunOne(text);
+  }
   std::printf(
-      "config_fuzz_test: %d of %d generated configs accepted; with a motor "
-      "%d, a limit near its ceiling %d, a key at its edge %d, an owner "
-      "period %d, commissioned %d, soft limits %d, other devices %d\n",
-      g_counts.accepted, g_counts.inputs, g_counts.motors,
+      "config_fuzz_test: %d of %d generated configs accepted (corpus hash "
+      "%016llx); with a motor %d, a limit near its ceiling %d, a key at its "
+      "edge %d, an owner period %d, commissioned %d, soft limits %d, other "
+      "devices %d\n",
+      g_counts.accepted, g_counts.inputs,
+      static_cast<unsigned long long>(corpus_hash), g_counts.motors,
       g_counts.near_ceiling, g_counts.at_edge, g_counts.owner_periods,
       g_counts.commissioned, g_counts.soft_limits, g_counts.other_devices);
   EXPECT_GE(g_counts.accepted, kCases / 10);
