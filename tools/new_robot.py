@@ -404,7 +404,11 @@ def plan(root, name, mechanism, lang, kind="velocity", parent="."):
                 files[rel(scratch, path)] = content
     if scoped := scope_entry(real_root, robot):
         files[trace.REQUIREMENTS] = scoped
-    return ([(os.path.join(real_root, path), None, content)
+    # Under `root` as given, not resolved: check_dir refused a symlink below
+    # it, so they are the same files, and a caller names them relative to
+    # the root it gave (a checkout reached through a symlink, macOS's /var).
+    root = os.path.abspath(root)
+    return ([(os.path.join(root, path), None, content)
              for path, content in files.items()], can_id)
 
 

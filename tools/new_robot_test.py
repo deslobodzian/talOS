@@ -10,6 +10,7 @@ of the real fixture, which a Bazel test cannot read (.bazelignore), and runs
 `bazel test` on a robot it writes inside a copy of talOS, whose
 configuration BUILD a test here cannot load."""
 
+import contextlib
 import datetime
 import io
 import json
@@ -665,6 +666,31 @@ class NewRobotTest(unittest.TestCase):
                 f.write("[robot]\n")
             self.assertIsNone(new_robot.check_dir(work, "bot/rigs"))
             self.assertIsNotNone(new_robot.check_dir(work, "robots"))
+
+    # REQ-DEV-23: a checkout reached through a symlink (macOS's /var, a
+    # linked ~/code) gets its files planned, written and named under the
+    # path it was given, not as a `..` chain or an absolute resolved path.
+    def test_the_workspace_reached_through_a_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "real", "examples"))
+            work = os.path.join(tmp, "link")
+            os.symlink(os.path.join(tmp, "real"), work)
+            writes, _ = new_robot.plan(work, "my_robot", None, None,
+                                       parent="examples")
+            files = [os.path.relpath(path, work) for path, _, _ in writes]
+            self.assertIn(
+                "examples/my_robot/main_processor/configuration/robot.toml",
+                files)
+            out = io.StringIO()
+            with mock.patch.dict(os.environ,
+                                 {"BUILD_WORKSPACE_DIRECTORY": work}), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(new_robot.main(
+                    ["my_robot", "--no-mechanism", "--dir", "examples"]), 0)
+            wrote = [line.removeprefix("wrote ")
+                     for line in out.getvalue().splitlines()
+                     if line.startswith("wrote ")]
+            self.assertEqual(sorted(wrote), sorted(files))
 
 
 FIXTURE_MODULE = '''module(
