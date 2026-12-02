@@ -27,8 +27,9 @@ reasons:
    defers opening a pinned `local_address` that is not yet on the host, closes
    its UDP socket on permanent send/receive errors
    (`SendErrorNeedsNewSocket` / `ReceiveErrorNeedsNewSocket`), removes the dead
-   fd from `poller_`, and reopens and re-adds a new fd on the `kReopenRetryUs`
-   cadence without restarting the loop.
+   fd from `poller_`, and reopens and re-adds a new fd without restarting the
+   loop: on the next pass, then on the `kReopenRetryUs` cadence until a send
+   succeeds again and ends the outage.
 2. **Single-pass merge and seven dynamic deadlines.** Every pass runs one
    ordered `Tick()` (receive UDP frames up to `min(kReceiveBudget, remaining
    window datagram budget)`, read every request topic, enforce trust gates and

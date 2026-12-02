@@ -261,11 +261,12 @@ class HardwareNode {
   // the socket may never recover from (protocol::SendErrorNeedsNewSocket /
   // protocol::ReceiveErrorNeedsNewSocket: a socket shut down or defunct, or
   // its source address gone from the host) closes it; Tick() then opens a new
-  // one on the same addresses and ports (RuntimeUdpPeer::Reopen): the first
-  // attempt on the next Tick (NextDutyUs: kRetryUs later at the latest), then
-  // at most once per kReopenRetryUs, which is also the cadence while the
-  // network has no route to the gateway or a pinned local_address is not yet
-  // on the host and each attempt fails.
+  // one on the same addresses and ports (RuntimeUdpPeer::Reopen): each
+  // outage's first attempt on the next Tick (NextDutyUs: kRetryUs later at
+  // the latest), then at most once per kReopenRetryUs until a send succeeds
+  // again (or a deferred first open succeeds), which is also the cadence
+  // while the network has no route to the gateway or a pinned local_address
+  // is not yet on the host and each attempt fails.
   // While it is closed nothing is sent or received, so the gateway times
   // the command out and /hw/status's state_age_us grows, as for any lost
   // link. Any other send or receive error (ECONNREFUSED while the gateway is
@@ -555,8 +556,9 @@ class HardwareNode {
   // was not yet on the host (EADDRNOTAVAIL/ENETUNREACH); cleared once the
   // initial peer_.Open() succeeds.
   bool socket_never_opened_{false};
-  // The last reopen attempt, on the bridge clock; none yet while
-  // !reopen_attempted_.
+  // The last reopen attempt of the current outage, on the bridge clock; none
+  // yet while !reopen_attempted_, which the outage's end (socket_lost_
+  // cleared) restores.
   bool reopen_attempted_{false};
   uint64_t last_reopen_us_{0};
 

@@ -527,7 +527,9 @@ protocol::UdpStatus HardwareNode::SendToGateway(protocol::FrameType type,
                  : peer_.SendFrame(type, 0, now_us, payload, payload_size);
   if (status == protocol::UdpStatus::kOk) {
     if (socket_lost_) {
+      // The outage ends: the next loss gets its first attempt at once.
       socket_lost_ = false;
+      reopen_attempted_ = false;
       std::fprintf(stderr,
                    "hardware_node: the UDP socket to the gateway sends again "
                    "(%llu reopened so far)\n",
@@ -570,6 +572,7 @@ void HardwareNode::ReopenSocket(uint64_t now_us) {
   if (socket_never_opened_) {
     socket_never_opened_ = false;
     socket_lost_ = false;
+    reopen_attempted_ = false;
     std::fprintf(stderr, "hardware_node: UDP socket %s:%u -> %s:%u open\n",
                  bind_ip, static_cast<unsigned>(local_port_),
                  remote_ip_.c_str(), static_cast<unsigned>(remote_port_));

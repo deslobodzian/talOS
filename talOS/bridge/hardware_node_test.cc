@@ -2025,6 +2025,50 @@ TEST(HardwareNodeTest, OnlyASendErrorTheSocketKeepsRepeatingReplacesIt) {
   }
 }
 
+// The reopen limit is per outage. A socket that sent again ended its
+// outage, so a second loss 29 ms after the first reopen is replaced on the
+// next pass too, not kReopenRetryUs after the last attempt: that wait would
+// hold every command back for up to 100 ms, the whole command timeout.
+// REQ-RT-22
+TEST(HardwareNodeTest, EachSocketLossIsReplacedOnTheNextPass) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  Link link;
+  ASSERT_TRUE(link.Open(cfg));
+  HardwareNode& node = link.node.value();
+  protocol::RuntimeUdpPeer& gateway = link.gateway;
+  node.set_seams({.send_error = &TakeSendError});
+
+  // The first loss: the probe fails, and the next pass replaces the socket
+  // and sends it.
+  constexpr uint64_t kLostUs = 1'000'000;
+  pending_send_error = EPIPE;
+  node.Tick(kLostUs);
+  ASSERT_EQ(node.udp_fd(), -1);
+  ASSERT_EQ(node.NextDutyUs(kLostUs), kLostUs + 1'000);
+  node.Tick(kLostUs + 1'000);
+  ASSERT_GE(node.udp_fd(), 0);
+  ASSERT_EQ(node.socket_counters().reopens, 1u);
+  const auto probe = NextProbeUs(gateway);
+  ASSERT_EQ(probe, kLostUs + 1'000);
+
+  // The gateway answers it, so the next probe is due 20 ms after it.
+  auto state = TrustState(NodeConfigId(cfg), 11, 1, 1'000);
+  state.clock_probe_time_us = *probe;
+  ASSERT_TRUE(InjectState(node, gateway, state, kLostUs + 2'000));
+
+  // The second loss, on that probe.
+  const uint64_t second_us = kLostUs + 30'000;
+  pending_send_error = EPIPE;
+  node.Tick(second_us);
+  ASSERT_EQ(node.udp_fd(), -1);
+  ASSERT_EQ(node.socket_counters().last_send_error, EPIPE);
+  EXPECT_EQ(node.NextDutyUs(second_us), second_us + 1'000);
+  node.Tick(second_us + 1'000);
+  ASSERT_GE(node.udp_fd(), 0);
+  EXPECT_EQ(node.socket_counters().reopens, 2u);
+  EXPECT_EQ(NextProbeUs(gateway), second_us + 1'000);
+}
+
 // This process's bridge row's heartbeat in the live registry, which a
 // liveness sample stamps; 0 while it has no row.
 std::int64_t BridgeHeartbeat(const introspect::RegistryReader& reader) {
