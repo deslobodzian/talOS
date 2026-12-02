@@ -8,7 +8,9 @@ against Python mirrors tick-for-tick and byte-for-byte across:
 - StateMachine, Node.session_dir / Sim.set_session_dir, Sim.pause / Sim.resume,
 - SimHardware.reset_device / SimHardware.reboot,
 - all 3 talOS/mechanisms classes (PositionMechanism including hold(),
-  VelocityMechanism, RollerWithSensor).
+  limit-switch homing and every phase and fault; VelocityMechanism with
+  spin-down; RollerWithSensor), every field of their C ABI state struct
+  that Python reads taking distinct values, and each enum read by name.
 
 REQ-CONTRACT-14
 """
@@ -29,8 +31,9 @@ from geometry.PoseObservation import PoseObservation
 from python.runfiles import runfiles
 import talos
 from talos import _abi, parity
-from talos.mechanisms import (PositionMechanism, RollerCommand,
-                              RollerWithSensor, VelocityMechanism)
+from talos.mechanisms import (PositionFault, PositionMechanism, PositionPhase,
+                              RollerCommand, RollerWithSensor,
+                              VelocityMechanism, VelocityPhase)
 from talos.testing import Sim, SimHardware, Stick
 
 _RUNFILES = runfiles.Create()
@@ -94,6 +97,28 @@ can_id = 6
 max_velocity_rps = 80.0
 [subsystems.shooter.flywheel]
 at_speed_entry_tick_count = 3
+spin_down_rps2 = 200.0
+
+[subsystems.lift.motors.lift]
+can_id = 8
+[subsystems.lift.digital_inputs.lift_home]
+dio = 5
+[subsystems.lift.lift]
+tolerance_rot = 0.02
+gravity_v = 0.35
+units_per_rot = 3.0
+min_rot = 0.0
+max_rot = 2.0
+homing = "limit_switch"
+limit_switch = "lift_home"
+limit_switch_closed_reads = true
+home_samples = 2
+home_margin_rot = 0.1
+homing_v = -1.0
+homing_timeout_us = 100000
+homing_stall_rps = 0.05
+homing_stall_us = 40000
+move_timeout_us = 150000
 
 [subsystems.intake.motors.roller]
 can_id = 7
@@ -116,6 +141,60 @@ def _fnv1a64(text):
         h ^= b
         h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
     return h
+
+
+def expect_position(phase, fault=PositionFault.NONE, *, distinct=False):
+    """A step action: the node's status reports `phase` and `fault`, read by
+    name through talos.mechanisms' enums. Each side runs it on its own
+    status, so a scenario that stops reaching the state it is written to
+    reach fails, and so does an enum whose members do not name the C++
+    values (which the byte comparison alone would pass: it compares ints).
+    With `distinct`, position, units, velocity, goal, gravity and tolerance
+    also differ from one another and from zero, so a swap cannot hide."""
+    def run(rig):
+        status = rig.sim.latest(PoseObservation, f"/{rig.node}/status")
+        got = None if status is None else (
+            PositionPhase(status.tag_count >> 8 & 0xF),
+            PositionFault(status.tag_count >> 4 & 0xF))
+        if got != (phase, fault):
+            raise AssertionError(f"{rig.node}: phase and fault {got}, "
+                                 f"expected {(phase, fault)}")
+        values = (status.pose_x_m, status.pose_y_m, status.pose_yaw_rad,
+                  status.x_std_m, status.y_std_m, status.yaw_std_rad)
+        if distinct and (0.0 in values or len(set(values)) != 6):
+            raise AssertionError(f"{rig.node}: state values {values} are "
+                                 f"not distinct and nonzero")
+    return run
+
+
+def expect_velocity(phase, *, distinct=False):
+    """A step action: the flywheel's status reports `phase` by name and, with
+    `distinct`, a measured, goal and commanded velocity that differ from one
+    another and from zero (so a swap of two of them cannot hide)."""
+    def run(rig):
+        status = rig.sim.latest(PoseObservation, f"/{rig.node}/status")
+        got = None if status is None else VelocityPhase(
+            status.tag_count >> 4 & 0x3)
+        if got != phase:
+            raise AssertionError(f"{rig.node}: phase {got}, expected {phase}")
+        speeds = (status.pose_x_m, status.pose_y_m, status.pose_yaw_rad)
+        if distinct and (0.0 in speeds or len(set(speeds)) != 3):
+            raise AssertionError(f"{rig.node}: velocity, goal and commanded "
+                                 f"{speeds} are not distinct and nonzero")
+    return run
+
+
+def set_mode(action):
+    """A step action: PositionNode's request this tick on (0 set_goal,
+    1 set_goal_units, 2 hold, 3 clear_fault and stop)."""
+    def run(rig):
+        rig.sim.publish(Goal, f"/{rig.node}/mode", height_rot=0.0,
+                        enabled=True, tick_count=action)
+    return run
+
+
+def ideal(on):
+    return lambda rig: rig.hw.ideal_motors(on)
 
 
 def _write_config(name):
@@ -314,11 +393,11 @@ class PyPositionNode:
     """Python twin of PositionNode in differential_parity_nodes.cc."""
 
     def __init__(self, node):
-        self.arm = PositionMechanism(node, "arm")
+        self.arm = PositionMechanism(node, node.name)
         self.target = talos.Target(node, PositionTarget)
-        self.mode = node.subscribe(Goal, "/arm/mode", optional=True)
-        self.state = node.publish(PositionState, "/arm/state")
-        self.status = node.publish(PoseObservation, "/arm/status")
+        self.mode = node.subscribe(Goal, "mode", optional=True)
+        self.state = node.publish(PositionState, "state")
+        self.status = node.publish(PoseObservation, "status")
 
     def update(self):
         action = self.mode.value.tick_count if self.mode.has_value else 0
@@ -631,18 +710,10 @@ class DifferentialParityTest(unittest.TestCase):
             topics=[(PoseObservation, "/operator/status")])
 
     # REQ-CONTRACT-14: PositionMechanism (set_goal, set_goal_units, hold, stop,
-    # stall fault + clear_fault), VelocityMechanism, and RollerWithSensor match
+    # stall fault + clear_fault), VelocityMechanism (spin-down, so goal,
+    # command and measured velocity differ), and RollerWithSensor match
     # byte-for-byte between C++ and Python.
     def test_mechanisms_parity_including_position_hold(self):
-        def set_mode(action):
-            def run(rig):
-                rig.sim.publish(Goal, "/arm/mode", height_rot=0.0,
-                                enabled=True, tick_count=action)
-            return run
-
-        def ideal(on):
-            return lambda rig: rig.hw.ideal_motors(on)
-
         pos_scenario = [
             ("disabled", parity.wait(0.02), parity.require_published()),
             ("enable and set_goal",
@@ -669,9 +740,11 @@ class DifferentialParityTest(unittest.TestCase):
              ideal(False), set_mode(0),
              parity.send(PositionTarget, "teleop", position_rot=0.95,
                          feedforward_v=0.0, then=0.08),
+             expect_position(PositionPhase.FAULTED, PositionFault.STALL),
              set_mode(3),
              parity.send(PositionTarget, "teleop", position_rot=0.95,
-                         feedforward_v=0.0, then=0.02)),
+                         feedforward_v=0.0, then=0.02),
+             expect_position(PositionPhase.READY)),
         ]
         parity.assert_same_behaviour(
             CppPositionNode, PyPositionNode, self.config, "arm", pos_scenario,
@@ -680,17 +753,28 @@ class DifferentialParityTest(unittest.TestCase):
             motors=["arm"])
 
         vel_scenario = [
-            ("disabled", parity.wait(0.02), parity.require_published()),
+            ("disabled", parity.wait(0.02), parity.require_published(),
+             expect_velocity(VelocityPhase.STOPPED)),
             ("spin up to at_speed",
              parity.gateway(True), ideal(True),
              parity.driver_station(enabled=True, teleop=True, then=0.02),
              parity.send(VelocityTarget, "teleop", velocity_rps=60.0,
-                         feedforward_v=1.5, then=0.05)),
-            ("change setpoint",
+                         feedforward_v=1.5, then=0.05),
+             expect_velocity(VelocityPhase.AT_SPEED)),
+            ("lower setpoint spins down at spin_down_rps2",
              parity.send(VelocityTarget, "teleop", velocity_rps=40.0,
-                         feedforward_v=0.5, then=0.04)),
+                         feedforward_v=0.5, then=0.04),
+             expect_velocity(VelocityPhase.SPINNING_UP, distinct=True)),
+            ("measured velocity and stator current from the motor",
+             ideal(False),
+             parity.device("set_motor", "flywheel", 3.0, 47.5,
+                           stator_current_a=21.25),
+             parity.send(VelocityTarget, "teleop", velocity_rps=40.0,
+                         feedforward_v=0.5, then=0.03),
+             expect_velocity(VelocityPhase.SPINNING_UP, distinct=True)),
             ("release stops flywheel",
-             parity.release(VelocityTarget, "teleop", then=0.02)),
+             parity.release(VelocityTarget, "teleop", then=0.02),
+             expect_velocity(VelocityPhase.STOPPED)),
             ("disable while targeted",
              parity.gateway(False),
              parity.send(VelocityTarget, "teleop", velocity_rps=50.0,
@@ -733,6 +817,86 @@ class DifferentialParityTest(unittest.TestCase):
             roller_scenario,
             topics=[(Status, "/intake/status")],
             motors=["roller"])
+
+    # REQ-CONTRACT-14, REQ-SAFE-36: a PositionMechanism that homes on a limit
+    # switch reports every phase and every fault but STALL (the arm's, above)
+    # alike in C++ and Python, by name, with position, units, velocity, goal,
+    # gravity and tolerance all distinct while it moves.
+    def test_position_mechanism_homing_and_faults_parity(self):
+        def lift(position_rot, then=0.03):
+            return parity.send(PositionTarget, "teleop",
+                               position_rot=position_rot, feedforward_v=0.1,
+                               then=then)
+
+        def motor(position, velocity):
+            return parity.device("set_motor", "lift", position, velocity)
+
+        def home_switch(closed):
+            return parity.device("set_digital_input", "lift_home", closed)
+
+        enable = (parity.gateway(True),
+                  parity.driver_station(enabled=True, teleop=True, then=0.02))
+        topics = [(PositionState, "/lift/state"),
+                  (PoseObservation, "/lift/status")]
+
+        homing_scenario = [
+            ("disabled", parity.wait(0.02), parity.require_published()),
+            ("unhomed without a goal",
+             *enable, set_mode(0), motor(0.80, -0.40), parity.wait(0.02),
+             expect_position(PositionPhase.UNHOMED)),
+            ("a goal pushes toward the switch",
+             lift(0.6), expect_position(PositionPhase.HOMING)),
+            ("the switch zeroes; settling while it still moves",
+             home_switch(True), motor(0.10, -0.30), lift(0.6),
+             expect_position(PositionPhase.HOMING)),
+            ("at rest: homed, moving to the goal",
+             motor(0.10, 0.0), lift(0.6),
+             expect_position(PositionPhase.MOVING)),
+            ("moving off the switch",
+             home_switch(False), motor(0.40, 0.75), lift(0.6),
+             expect_position(PositionPhase.MOVING, distinct=True)),
+            ("ideal motor reaches the goal",
+             ideal(True), lift(0.6), expect_position(PositionPhase.AT_GOAL)),
+            ("released: homed and ready",
+             parity.release(PositionTarget, "teleop", then=0.02),
+             expect_position(PositionPhase.READY)),
+            ("switch closed mid-travel",
+             home_switch(True), lift(0.6, then=0.02),
+             expect_position(PositionPhase.FAULTED,
+                             PositionFault.SWITCH_STUCK)),
+            ("clear_fault",
+             home_switch(False), ideal(False), motor(0.70, 0.0), set_mode(3),
+             lift(0.6, then=0.02), expect_position(PositionPhase.READY)),
+            ("a blocked move times out",
+             set_mode(0), lift(1.5, then=0.08), lift(1.5, then=0.08),
+             expect_position(PositionPhase.FAULTED,
+                             PositionFault.MOVE_TIMEOUT)),
+        ]
+        parity.assert_same_behaviour(
+            CppPositionNode, PyPositionNode, self.config, "lift",
+            homing_scenario, topics=topics, motors=["lift"])
+
+        homing_fault_scenario = [
+            ("disabled", parity.wait(0.02), parity.require_published()),
+            ("a push that never finds the switch times out",
+             *enable, set_mode(0), motor(0.80, -0.40), lift(0.6, then=0.05),
+             expect_position(PositionPhase.HOMING),
+             lift(0.6, then=0.08),
+             expect_position(PositionPhase.FAULTED,
+                             PositionFault.HOMING_TIMEOUT)),
+            ("a Driver Station disable clears it",
+             parity.driver_station(enabled=False, teleop=True, then=0.02),
+             expect_position(PositionPhase.UNHOMED)),
+            ("a push that does not move the lift stalls",
+             *enable, motor(0.80, 0.0), lift(0.6, then=0.02),
+             expect_position(PositionPhase.HOMING),
+             lift(0.6, then=0.06),
+             expect_position(PositionPhase.FAULTED,
+                             PositionFault.HOMING_STALL)),
+        ]
+        parity.assert_same_behaviour(
+            CppPositionNode, PyPositionNode, self.config, "lift",
+            homing_fault_scenario, topics=topics, motors=["lift"])
 
     # REQ-CONTRACT-14: Sim.set_session_dir / Node.session_dir matches between
     # C++ and Python both when set to a path and when cleared to None.

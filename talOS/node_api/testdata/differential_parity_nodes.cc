@@ -245,15 +245,17 @@ class OperatorNode {
 };
 
 // Covers PositionMechanism: set_goal, set_goal_units, hold, stop, clear_fault,
-// and all state/property getters.
+// and all state/property getters. The mechanism is named after the node, so
+// one class serves every position subsystem of the test config (an arm with
+// an absolute frame, a lift that homes on a limit switch).
 class PositionNode {
  public:
   explicit PositionNode(talos::Node& node)
-      : arm_{node, "arm"},
+      : arm_{node, node.name()},
         target_{node},
-        mode_{node.subscribe<demo::Goal>("/arm/mode", {.optional = true})},
-        state_{node.publish<control::PositionState>("/arm/state")},
-        status_{node.publish<geometry::PoseObservation>("/arm/status")} {}
+        mode_{node.subscribe<demo::Goal>("mode", {.optional = true})},
+        state_{node.publish<control::PositionState>("state")},
+        status_{node.publish<geometry::PoseObservation>("status")} {}
 
   void update() {
     const int action = mode_.has_value() ? mode_->tick_count() : 0;
