@@ -18,6 +18,17 @@ namespace talos::hardware {
 // passes a pre-match battery check. SetPowerHealth and the physics backend's
 // SetSupplyVoltage override it.
 inline constexpr double kSimRestingSupplyV = 12.8;
+// The supply below which a simulated backend reports brownout, as
+// frc::RobotController::IsBrownedOut() does below the roboRIO 2's default
+// brownout voltage; the physics backend's battery model
+// ([simulation.battery] brownout_voltage_v) may set another.
+inline constexpr double kSimBrownoutVoltageV = 6.75;
+// The brownout flag both simulated backends report: set explicitly
+// (SetPowerHealth), or a supply below the brownout voltage, whatever set it.
+inline bool SimBrownout(bool explicit_brownout, double supply_v,
+                        double brownout_voltage_v) {
+  return explicit_brownout || supply_v < brownout_voltage_v;
+}
 // The power health a simulated backend reports (HealthSample's power fields).
 struct SimPower {
   bool valid{};
@@ -319,7 +330,8 @@ class SimBackend final : public SimBackendBase {
   // Position demands teleport, so a step says nothing about a reset.
   bool PositionsArePhysical() const override { return false; }
   void SetPowerHealth(double battery_v, bool brownout) {
-    power_ = {true, battery_v, brownout};
+    power_ = {true, battery_v,
+              SimBrownout(brownout, battery_v, kSimBrownoutVoltageV)};
   }
 
   void SetDigitalInput(uint16_t id, bool value) { digital_inputs_[id] = value; }

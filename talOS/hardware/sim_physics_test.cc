@@ -2411,7 +2411,8 @@ TEST(SimBelievability,
   EXPECT_NEAR(s.sensors[0].position_rot, settled_sensor, 1e-9);
 }
 
-// REQ-DEV-10: Configure() and RestartController() both clear brownout_.
+// REQ-DEV-10: Configure() and RestartController() both clear an explicit
+// brownout (SetPowerHealth's flag), here at 7 V, above the brownout voltage.
 TEST(SimHealth, ConfigureAndRestartControllerClearBrownout) {
   const Config cfg = SingleMotorConfig();
   PhysicsSimBackend backend;
@@ -2419,16 +2420,16 @@ TEST(SimHealth, ConfigureAndRestartControllerClearBrownout) {
   State s{};
   uint64_t now_us = 0;
 
-  backend.SetPowerHealth(6.0, true);
+  backend.SetPowerHealth(7.0, true);
   StepBackend(backend, s, now_us, 5000, 1);
   ASSERT_TRUE(s.health.brownout);
-  ASSERT_DOUBLE_EQ(s.health.battery_v, 6.0);
+  ASSERT_DOUBLE_EQ(s.health.battery_v, 7.0);
 
   backend.RestartController();
   StepBackend(backend, s, now_us, 5000, 1);
   EXPECT_FALSE(s.health.brownout);
 
-  backend.SetPowerHealth(6.0, true);
+  backend.SetPowerHealth(7.0, true);
   StepBackend(backend, s, now_us, 5000, 1);
   ASSERT_TRUE(s.health.brownout);
 
@@ -2436,6 +2437,32 @@ TEST(SimHealth, ConfigureAndRestartControllerClearBrownout) {
   StepBackend(backend, s, now_us, 5000, 1);
   EXPECT_FALSE(s.health.brownout);
   EXPECT_DOUBLE_EQ(s.health.battery_v, kSimRestingSupplyV);
+}
+
+// REQ-DEV-10: both simulated backends report brownout below the brownout
+// voltage whatever the explicit flag says, as the RoboRIO's IsBrownedOut()
+// does below its threshold, and not at it.
+TEST(SimHealth, BothBackendsReportBrownoutBelowTheBrownoutVoltage) {
+  const double below = std::nextafter(kSimBrownoutVoltageV, 0.0);
+  SimBackend ideal;
+  PhysicsSimBackend physics;
+  for (Backend* backend :
+       {static_cast<Backend*>(&ideal), static_cast<Backend*>(&physics)}) {
+    SCOPED_TRACE(backend == &ideal ? "ideal" : "physics");
+    ASSERT_TRUE(backend->Configure(SingleMotorConfig()));
+    const auto brownout_at = [&](double volts) {
+      if (backend == &ideal) {
+        ideal.SetPowerHealth(volts, false);
+      } else {
+        physics.SetPowerHealth(volts, false);
+      }
+      State s{};
+      EXPECT_TRUE(backend->Read(s));
+      return s.health.brownout;
+    };
+    EXPECT_FALSE(brownout_at(kSimBrownoutVoltageV));
+    EXPECT_TRUE(brownout_at(below));
+  }
 }
 
 // REQ-DEV-05, REQ-DEV-06, REQ-DEV-10: With remote CANcoder feedback and

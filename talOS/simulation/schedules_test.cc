@@ -432,5 +432,43 @@ TEST(Schedules, SupplyVoltageFaultRestoresConfiguredBatteryModel) {
   EXPECT_NEAR(backend.supply_voltage(), kRestingV, 1e-9);
 }
 
+// REQ-DEV-05, REQ-DEV-10: a supply_voltage fault below the brownout voltage
+// reports brownout, as the RoboRIO's IsBrownedOut() does below its
+// threshold, and one at it does not; the threshold judged is the battery
+// model's (6.75 V by default, [simulation.battery] brownout_voltage_v when
+// set), and the flag clears with the fault.
+TEST(Schedules, SupplyVoltageFaultBelowTheBrownoutVoltageReportsBrownout) {
+  struct Case {
+    const char* fault;
+    double brownout_voltage_v;
+    bool browned_out;
+  };
+  for (const Case& c : {Case{"1:2:supply_voltage:all:6.75", 0.0, false},
+                        Case{"1:2:supply_voltage:all:6.74", 0.0, true},
+                        Case{"1:2:supply_voltage:all:5", 0.0, true},
+                        Case{"1:2:supply_voltage:all:8", 8.0, false},
+                        Case{"1:2:supply_voltage:all:7.99", 8.0, true}}) {
+    SCOPED_TRACE(c.fault);
+    talos::hardware::Config config;
+    config.motors.push_back({.id = 1, .name = "drive", .can_id = 1});
+    talos::hardware::sim::PhysicsSimBackend backend;
+    if (c.brownout_voltage_v > 0.0) {
+      backend.SetBatteryModel({.brownout_voltage_v = c.brownout_voltage_v});
+    }
+    ASSERT_TRUE(backend.Configure(config));
+    auto events = ParseFaults(c.fault);
+    ResolveFaults(events, config);
+    talos::hardware::State state;
+    ApplyFaults(events, 1.0, backend);
+    state.sample_time_us = 5000;
+    ASSERT_TRUE(backend.Read(state));
+    EXPECT_EQ(state.health.brownout, c.browned_out);
+    ApplyFaults(events, 2.0, backend);
+    state.sample_time_us = 10000;
+    ASSERT_TRUE(backend.Read(state));
+    EXPECT_FALSE(state.health.brownout);
+  }
+}
+
 }  // namespace
 }  // namespace talos::simulation

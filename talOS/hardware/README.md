@@ -1381,7 +1381,11 @@ dropped and counted in `PhysicsSimBackend::plant_time()`, as a plant's is
 Both publish valid, no-brownout, zero-CAN-load health resting at a charged
 battery's 12.8 V (`kSimRestingSupplyV`, `sim_backend.h`) by default, so a
 healthy simulated robot passes the pre-match battery check;
-`SetPowerHealth(volts, brownout)` injects low-power telemetry. Physics also uses
+`SetPowerHealth(volts, brownout)` injects low-power telemetry. Each reports
+brownout while its flag is set or the supply is below the brownout voltage
+(`SimBrownout`; 6.75 V, `kSimBrownoutVoltageV`, the roboRIO 2's default, or
+the physics battery model's `brownout_voltage_v`), whatever set the supply,
+and neither changes an output for it. Physics also uses
 the reported voltage as its motor supply: a duty-cycle demand applies that
 fraction of it (0.5 is 6.4 V at 12.8 V rest), clamped to `max_voltage` (12 V
 when unset) along with voltage, closed-loop and torque-current modes, and the
@@ -1390,7 +1394,7 @@ motor models keep their 12 V free-speed and stall ratings. With
 internal-resistance voltage sag (`V_batt = V_oc − R_int × max(0, base_current_a
 + Σ supply_current_a_i(V_batt))`, solved via 28-step bisection on `[0, V_oc]`
 so it stays monotone and oscillation-free even under heavy stall load where
-`R_eq < R_int`) and automatic brownout below `brownout_voltage_v`;
+`R_eq < R_int`), the brownout above judged on the sagged supply;
 `SetSupplyVoltage` / `SetPowerHealth` override the bus until
 `ClearSupplyVoltageOverride()` resumes the battery model. Health is observable
 while disabled or without a live command. Both keep each PWM output's last

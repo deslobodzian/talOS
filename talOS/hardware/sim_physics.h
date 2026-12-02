@@ -408,7 +408,7 @@ struct BatteryModel {
   double nominal_voltage_v{12.8};
   double internal_resistance_ohm{0.0};
   double base_current_a{0.0};
-  double brownout_voltage_v{6.75};
+  double brownout_voltage_v{kSimBrownoutVoltageV};
 };
 
 // Coupled 2D rigid-body chassis mass and wheel traction model for swerve.
@@ -946,7 +946,7 @@ class PhysicsSimBackend final : public SimBackendBase {
         std::isfinite(volts) ? std::clamp(volts, 0.0, 16.0) : 0.0;
     supply_voltage_override_ = clamped;
     supply_v_ = clamped;
-    brownout_ = explicit_brownout_;
+    UpdateBrownout();
   }
   double supply_voltage() const { return supply_v_; }
   void SetPowerHealth(double battery_v, bool brownout) {
@@ -975,7 +975,7 @@ class PhysicsSimBackend final : public SimBackendBase {
     sensor_connected_.fill(true);
     explicit_brownout_ = false;
     if (supply_voltage_override_) {
-      brownout_ = false;
+      UpdateBrownout();
     } else {
       ApplyRestingBattery();
     }
@@ -2041,10 +2041,15 @@ class PhysicsSimBackend final : public SimBackendBase {
     const double v_oc = battery_model_.nominal_voltage_v;
     const double r_int = battery_model_.internal_resistance_ohm;
     const double base_a = battery_model_.base_current_a;
-    const bool sag_active = r_int > 0.0;
     supply_v_ = std::clamp(v_oc - r_int * base_a, 0.0, 16.0);
-    brownout_ = explicit_brownout_ ||
-                (sag_active && supply_v_ < battery_model_.brownout_voltage_v);
+    UpdateBrownout();
+  }
+  // The one brownout rule, whatever set the supply: the battery model's
+  // sag, a SetSupplyVoltage override (the supply_voltage fault) or
+  // SetPowerHealth.
+  void UpdateBrownout() {
+    brownout_ = SimBrownout(explicit_brownout_, supply_v_,
+                            battery_model_.brownout_voltage_v);
   }
 
   bool DynamicChassisActive() const {
@@ -2732,12 +2737,10 @@ class PhysicsSimBackend final : public SimBackendBase {
           }
         }
         supply_v_ = std::clamp(v_solved, 0.0, 16.0);
-        brownout_ = explicit_brownout_ ||
-                    (supply_v_ < battery_model_.brownout_voltage_v);
       } else {
         supply_v_ = v_oc;
-        brownout_ = explicit_brownout_;
       }
+      UpdateBrownout();
     }
     ResolveCommandsAtSupply(supply_v_, profile_accel, profiled, powered_,
                             raw_volts, applied_volts_);
