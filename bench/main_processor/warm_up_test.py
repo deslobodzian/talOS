@@ -352,8 +352,8 @@ class WarmUpTest(unittest.TestCase):
                          out + err)
         self.assertEqual(deploy.returncode, 128 + number, out + err)
 
-    # REQ-OPS-47: a stop during the warm-up kills the running
-    # member and its process group, selects nothing and removes the copy.
+    # A stop during the warm-up kills the running member and its process
+    # group, selects nothing and removes the copy.
     def test_a_stopped_warm_up_kills_its_member_and_removes_the_copy(self):
         self.stop_install(("alpha", "hangs", "omega"), "STUB_FIFO",
                           signal.SIGTERM)

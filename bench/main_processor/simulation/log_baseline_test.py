@@ -47,10 +47,9 @@ def _tlog_record(event_ns, payload=b"", stored=None):
 
 
 class LogBaselineNsTest(unittest.TestCase):
-    # REQ-OPS-12, REQ-OPS-15: SIGKILL mid-write can leave a
-    # truncated header or truncated trailing record; log_baseline_ns skips
-    # incomplete files/tails like log_dump and returns the earliest intact
-    # record timestamp.
+    # SIGKILL mid-write can leave a truncated header or truncated trailing
+    # record; log_baseline_ns skips incomplete files/tails like log_dump and
+    # returns the earliest intact record timestamp.
     def test_skips_truncated_header_and_truncated_tail_records(self):
         with tempfile.TemporaryDirectory(prefix="tlog-baseline-") as work:
             root = Path(work)
@@ -72,8 +71,8 @@ class LogBaselineNsTest(unittest.TestCase):
             )
             self.assertEqual(support.log_baseline_ns(root), 2000)
 
-    # REQ-OPS-12, REQ-OPS-15: a session containing only an
-    # incomplete-header .tlog returns None instead of raising ValueError.
+    # A session containing only an incomplete-header .tlog returns None
+    # instead of raising ValueError.
     def test_only_truncated_header_returns_none(self):
         with tempfile.TemporaryDirectory(prefix="tlog-baseline-empty-") as work:
             root = Path(work)
