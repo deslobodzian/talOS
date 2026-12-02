@@ -478,6 +478,50 @@ TEST(ConfigTest, HardwareRangesAreRefusedPastTheirBounds) {
   for (const auto& bound : rows) ExpectBound(bound);
 }
 
+// The gateway refuses a configuration whose motor limits pass its ceilings
+// (hardware::CheckCeilings), and then nothing configures and the robot never
+// drives. Config load refuses the same limits, naming the motor, the key,
+// the value and the ceiling, and what it accepts at a ceiling the gateway
+// accepts too.
+// REQ-CONTRACT-17
+TEST(ConfigTest, MotorLimitsAboveTheGatewayCeilingsAreRefusedAtLoad) {
+  const struct {
+    std::string_view key;
+    std::string_view at_ceiling;
+    std::string_view past_ceiling;
+    std::string_view ceiling;
+  } kCeilings[] = {
+      {"supply_limit_a", "60", "60.000000000000007", "60"},
+      {"stator_limit_a", "100", "100.00000000000001", "100"},
+      // Phoenix 6's default stator limit.
+      {"stator_limit_a", "100", "120", "100"},
+      {"max_velocity_rps", "100", "100.00000000000001", "100"},
+  };
+  for (const auto& row : kCeilings) {
+    const auto config = [&](std::string_view value) {
+      return std::string{kLift} + std::string{row.key} + " = " +
+             std::string{value} + "\n";
+    };
+    SCOPED_TRACE(config(row.past_ceiling));
+    const auto at = ParseRobotConfigString(config(row.at_ceiling));
+    EXPECT_TRUE(hardware::CheckCeilings(at.hardware).ok)
+        << hardware::CheckCeilings(at.hardware).reason;
+    try {
+      const auto past = ParseRobotConfigString(config(row.past_ceiling));
+      ADD_FAILURE() << "config load accepted what the gateway refuses: "
+                    << hardware::CheckCeilings(past.hardware).reason;
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      for (const auto named :
+           {std::string{"lift"},
+            std::string{row.key} + " = " + std::string{row.past_ceiling},
+            std::string{row.ceiling}}) {
+        EXPECT_NE(what.find(named), std::string::npos) << named << ": " << what;
+      }
+    }
+  }
+}
+
 // Every node's Driver Station view expires at command_timeout_us, and a packet
 // can follow the previous one by 20000 us plus a gateway period: the timeout
 // spans two such gaps, 2 * (20000 + period_us).

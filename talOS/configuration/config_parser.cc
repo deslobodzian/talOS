@@ -2477,6 +2477,12 @@ RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
 
   if (validate_hardware) {
     hardware::Validate(hw);
+    // Every gateway refuses a configuration past its ceilings when it
+    // arrives, and then nothing configures: refused here instead, by the
+    // same check, naming the motor, the key and the ceiling.
+    if (const auto ceilings = hardware::CheckCeilings(hw); !ceilings.ok) {
+      throw std::invalid_argument(ceilings.reason);
+    }
     // The bridge holds an actuator owner's last request for
     // max(2 x period_us, command_timeout_us / 2), and the merged command
     // carries the oldest observation it holds, which the gateway refuses once

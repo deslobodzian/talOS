@@ -34,14 +34,17 @@ bool Positive(double x) noexcept { return std::isfinite(x) && x > 0; }
 
 // `x` as the shorter of %.15g and %.17g that reads back as `x`, so a value
 // just past a bound is not printed as the bound.
-std::string FormatNumber(double x) {
-  std::array<char, 32> text{};
+using NumberText = std::array<char, 32>;
+NumberText FormatNumberInto(double x) noexcept {
+  NumberText text{};
   std::snprintf(text.data(), text.size(), "%.15g", x);
   if (std::strtod(text.data(), nullptr) != x) {
     std::snprintf(text.data(), text.size(), "%.17g", x);
   }
-  return text.data();
+  return text;
 }
+
+std::string FormatNumber(double x) { return FormatNumberInto(x).data(); }
 
 // A refused key: "<what> <key> = <value> <rule>", <what> naming the device
 // ("motor 'lift'") or the table ("[robot]").
@@ -637,5 +640,48 @@ uint64_t ConfigurationId(const Config& c) {
 
 uint64_t TryConfigurationId(const Config& c) noexcept {
   return IsValid(c) ? HashConfig(c) : 0;
+}
+
+bool CheckCeilingsInto(const Config& config, std::span<char> reason) noexcept {
+  struct Limit {
+    const char* key;
+    double value;
+    double ceiling;
+  };
+  for (const auto& m : config.motors) {
+    for (const Limit& limit :
+         {Limit{"supply_limit_a", m.supply_limit_a, kCeilingMaxSupplyCurrentA},
+          Limit{"stator_limit_a", m.stator_limit_a, kCeilingMaxStatorCurrentA},
+          Limit{"max_voltage", m.max_voltage, kCeilingMaxVoltageV},
+          Limit{"max_velocity_rps", m.max_velocity_rps,
+                kCeilingMaxVelocityRps}}) {
+      if (std::isfinite(limit.value) && limit.value <= limit.ceiling) continue;
+      if (!reason.empty()) {
+        const auto value = FormatNumberInto(limit.value);
+        const auto name = m.name.view();
+        if (std::isfinite(limit.value)) {
+          std::snprintf(reason.data(), reason.size(),
+                        "motor '%.*s' %s = %s is above the gateway's ceiling "
+                        "of %g",
+                        static_cast<int>(name.size()), name.data(), limit.key,
+                        value.data(), limit.ceiling);
+        } else {
+          std::snprintf(reason.data(), reason.size(),
+                        "motor '%.*s' %s = %s is not finite",
+                        static_cast<int>(name.size()), name.data(), limit.key,
+                        value.data());
+        }
+      }
+      return false;
+    }
+  }
+  if (!reason.empty()) reason[0] = '\0';
+  return true;
+}
+
+CeilingCheckResult CheckCeilings(const Config& config) {
+  std::array<char, 256> reason{};
+  if (CheckCeilingsInto(config, reason)) return {};
+  return {false, reason.data()};
 }
 }  // namespace talos::hardware

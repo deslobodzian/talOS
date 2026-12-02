@@ -8,6 +8,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <ostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -584,6 +585,26 @@ uint64_t ConfigurationId(const Config& config);
 // Non-throwing, allocation-free form of ConfigurationId(): returns 0 when
 // IsValid(config) is false.
 uint64_t TryConfigurationId(const Config& config) noexcept;
+
+// The largest motor limits a gateway configures. A configuration with a
+// motor past one, or with one not finite, is refused by the gateway when it
+// arrives (or is restored) and by config load, which runs the same check.
+inline constexpr double kCeilingMaxSupplyCurrentA = 60.0;
+inline constexpr double kCeilingMaxStatorCurrentA = 100.0;
+inline constexpr double kCeilingMaxVoltageV = 12.0;
+inline constexpr double kCeilingMaxVelocityRps = 100.0;
+
+struct CeilingCheckResult {
+  bool ok{true};
+  std::string reason;
+};
+// Whether every motor keeps the ceilings. A nonempty `reason` gets the first
+// one that does not, naming the motor, the key, its value and the ceiling
+// (truncated to fit, NUL-terminated), or "" when all do. Allocation-free,
+// for the RoboRIO loop.
+bool CheckCeilingsInto(const Config& config, std::span<char> reason) noexcept;
+// CheckCeilingsInto with the whole reason.
+CeilingCheckResult CheckCeilings(const Config& config);
 
 // The CAN buses whose health State carries (HealthSample::can_bus) and
 // /hw/status reports, one slot each.

@@ -144,6 +144,12 @@ unlimited). `cruise_velocity_rps` (default the smaller of 20 and
 `max_velocity_rps`) must be at most `max_velocity_rps`: only velocity
 demands are clamped to `max_velocity_rps`, and a Motion Magic move runs at
 the cruise velocity. A refusal names the motor, the key and its value.
+Every gateway also refuses a configuration past its ceilings: a motor's
+`supply_limit_a` above 60 A, `stator_limit_a` above 100 A, `max_voltage`
+above 12 V or `max_velocity_rps` above 100 rps (`hardware::CheckCeilings`;
+the configuration push is acknowledged `ceiling_exceeded`, and nothing
+configures). Config load runs the same check, so such a config fails at
+load, naming the motor, the key, the value and the ceiling.
 
 Motor tables may specify `follow = "master_motor"` and optional
 `oppose_master = true` (default false). The master must be a motor owned by
