@@ -306,15 +306,17 @@ py_test(
 )
 
 # bazel run //tools:check_node_matrix -- [--baseline FILE] [PATH...]
-# Reports each node test's docs/TESTING.md §7 matrix cases: present, n/a
-# with its reason, covered by a parity run, or missing (exit 1). CI (the lint job) runs it with
+# Reports each node test's docs/TESTING.md §7 matrix cases: present, may
+# skip (case 12), n/a with its reason, covered by a parity run, or missing
+# (exit 1). CI (the lint job) runs it with
 # --baseline check_node_matrix_baseline.txt, the missing cases that may only
-# shrink.
+# shrink. It reads preprocessor literals as trace.py does.
 py_binary(
     name = "check_node_matrix",
     srcs = [
         "check_layers.py",
         "check_node_matrix.py",
+        "trace.py",
     ],
     deps = [":bazel_query"],
 )
@@ -327,6 +329,7 @@ py_test(
         "check_node_matrix.py",
         "check_node_matrix_test.py",
         "new_subsystem.py",
+        "trace.py",
     ],
     legacy_create_init = False,
     main = "check_node_matrix_test.py",

@@ -351,7 +351,8 @@ Where RULES.md 12 is read too broadly or too narrowly:
 Every node gets a `Sim`/`SimHardware` (C++) or `talos.testing` (Python) test
 file with these cases, under these names (Python: `test_<snake_case>`).
 `bazel run //tools:check_node_matrix -- [PATH...]` reports each node test's
-cases as present, n/a, parity (below) or missing and fails on a missing one. **[enforced:
+cases as present, may skip (case 12, below), n/a, parity (below) or missing
+and fails on a missing one. **[enforced:
 the CI lint job and `tools/prepush.sh` run it (`tools/source_lints.sh`) with `--baseline tools/check_node_matrix_baseline.txt`,
 a list of known-missing cases that only shrinks and is empty today]**
 
@@ -400,13 +401,24 @@ and is never skipped: the part of it that runs (up to an unconditional
 `return`) holds an assertion (`EXPECT_*`, `ASSERT_*`, `FAIL`,
 `ADD_FAILURE`; in Python `assert`, an `assert*` or `fail` call, `raises`;
 an assertion of a literal truth, such as `EXPECT_TRUE(true)` or
-`assert True`, is none) or calls a function defined in the same file that does, and nothing
-disables it (`DISABLED_`, `#if 0`) or always skips it (a `GTEST_SKIP` in a
-statement that runs whenever the body does, directly, through a function of
-the file, or in its fixture's `SetUp`; in Python a skip decorator, or a skip
-in the test, a function of the file it calls or its class's `setUp`). An
-assertion made only in another file's helper is not seen: such a case is
-missing. A package whose node rules all set
+`assert True`, is none) or calls a function defined in the same file that
+does, and nothing disables it (`DISABLED_`) or always skips it (a
+`GTEST_SKIP` in a statement that runs whenever the body does, directly,
+through a function of the file, or in its fixture's `SetUp`; in Python a
+skip decorator, or a skip in the test, a function of the file it calls or
+its class's `setUp`). An assertion made only in another file's helper is
+not seen: such a case is missing. A C++ case
+counts only when a test of its name is compiled, and runs, on both Linux
+and macOS: the lint decides a preprocessor condition only when it is a
+literal (`#if 0`, `#if 1`) or tests the host's platform macro
+(`__linux__`, `__APPLE__`), so a case under a build macro, a compound
+condition or one platform alone (without a twin for the other, or the
+`#else`) is missing. A case whose skip is decided at run time (a
+`GTEST_SKIP`, or a call of a function holding one, under a condition or a
+loop, or in its fixture's `SetUp` so), as `tools/trace.py` reads one
+(§3), is missing, but for case 12, whose skip under a sanitizer is
+expected (below): the lint counts it and marks it `ok?`, may skip.
+A package whose node rules all set
 `testonly = True` is a test fixture, such as the bundle test's
 `bench/main_processor/bundle_testdata`: no robot's bundle can carry it
 (Bazel refuses a target that is not testonly depending on one, and

@@ -639,8 +639,9 @@ class CheckNodeMatrixTest(unittest.TestCase):
                                  [(test, "actuator")])
 
     # REQ-SAFE-07: a C++ matrix test that skips before it asserts anything
-    # proves nothing, as a skipped Python test does not; a skip taken only
-    # under a condition, or a case declared n/a with its reason, stands.
+    # proves nothing, as a skipped Python test does not; case 12 skipped
+    # only under a condition, or a case declared n/a with its reason,
+    # stands.
     def test_a_cpp_test_that_always_skips_counts_as_missing(self):
         names = check_node_matrix.CASES["observer"]
         rest = "".join(f"TEST(Obs, {names[case]}) {ASSERTS}\n"
@@ -650,9 +651,9 @@ class CheckNodeMatrixTest(unittest.TestCase):
                  "  GTEST_SKIP() << \"later\";\n}\n", [1, 12]),
                 ("TEST(Obs, PublishesFromALiveInput) { GTEST_SKIP(); }\n"
                  "// matrix: n/a 1 (publishes nothing of its own)\n", [12]),
-                ("TEST_P(Obs, PublishesFromALiveInput) {\n"
+                ("TEST_P(Obs, UpdateDoesNotAllocate) {\n"
                  "  if (!Supported()) GTEST_SKIP();\n"
-                 "  EXPECT_TRUE(Run());\n}\n", [12])):
+                 "  EXPECT_TRUE(Run());\n}\n", [1])):
             with self.subTest(first=first):
                 _, result = check_node_matrix.check(first + rest, "cpp",
                                                     "observer")
@@ -674,8 +675,10 @@ class CheckNodeMatrixTest(unittest.TestCase):
 
     # REQ-SAFE-07: a C++ matrix case counts only when the part of it that
     # runs asserts, directly or through a function of the file, and nothing
-    # disables or always skips it; a conditional skip or an assertion in a
-    # helper (bench/main_processor/swerve_module's Driving()) stands.
+    # disables or always skips it; an assertion in a helper of the file
+    # (bench/main_processor/swerve_module's Driving()) stands, and a skip
+    # under a condition leaves case 1 missing
+    # (test_a_skip_decided_at_run_time).
     def test_a_cpp_case_counts_only_when_it_runs_and_asserts(self):
         rest = f"TEST(Obs, StaleInputClearsValidity) {ASSERTS}\n"
         case = "PublishesFromALiveInput"
@@ -733,7 +736,7 @@ class CheckNodeMatrixTest(unittest.TestCase):
                  + f"TEST_F(Derived, {case}) {ASSERTS}", False),
                 ("a fixture whose SetUp skips under a condition",
                  fixture.format("if (!Supported()) GTEST_SKIP();")
-                 + f"TEST_F(Obs, {case}) {ASSERTS}", True),
+                 + f"TEST_F(Obs, {case}) {ASSERTS}", False),
                 ("an assertion in a helper of the file, two calls deep",
                  checker + f"TEST(Obs, {case}) {{ Enable(); Check(); }}",
                  True),
@@ -788,6 +791,93 @@ class CheckNodeMatrixTest(unittest.TestCase):
                   "    def test_publishes_from_a_live_input(self):\n"
                   "        assert True\n")
         _, result = check_node_matrix.check(set_up, "py", "observer")
+        self.assertIn(1, missing(result))
+
+    # REQ-SAFE-07: a C++ case counts only when a test of its name is
+    # compiled on each host a talOS build runs on (Linux and macOS): one
+    # under a condition the lint cannot decide, or for one platform alone,
+    # is missing.
+    def test_a_cpp_case_counts_only_when_compiled_on_every_host(self):
+        case = f"TEST(Obs, PublishesFromALiveInput) {ASSERTS}\n"
+        for why, text, counts in (
+                ("unconditional", case, True),
+                ("the #else of an #if 0", f"#if 0\n#else\n{case}#endif\n",
+                 True),
+                ("the #else of an #if 1", f"#if 1\n#else\n{case}#endif\n",
+                 False),
+                ("Linux only", f"#if defined(__linux__)\n{case}#endif\n",
+                 False),
+                ("Linux, and a macOS twin",
+                 f"#if defined(__linux__)\n{case}#endif\n"
+                 f"#ifdef __APPLE__\n{case}#endif\n", True),
+                ("Linux, else a twin", f"#ifdef __linux__\n{case}#else\n"
+                                       f"{case}#endif\n", True),
+                ("not macOS, elif macOS",
+                 f"#if !defined(__APPLE__)\n{case}"
+                 f"#elif defined(__APPLE__)\n{case}#endif\n", True),
+                ("a build macro", f"#if TALOS_FEATURE\n{case}#endif\n",
+                 False),
+                ("the #else of a build macro",
+                 f"#ifdef TALOS_FEATURE\n#else\n{case}#endif\n", False),
+                ("a compound condition, else a twin",
+                 f"#if defined(__linux__) && !defined(TALOS_X)\n{case}"
+                 f"#else\n{case}#endif\n", False),
+                ("a continued condition",
+                 "#if defined(__linux__) || \\\n    defined(__APPLE__)\n"
+                 f"{case}#endif\n", False),
+                ("nested: a build macro inside Linux, else a twin",
+                 f"#ifdef __linux__\n#if TALOS_X\n{case}#endif\n#else\n"
+                 f"{case}#endif\n", False),
+                ("nested: a literal truth inside Linux, else a twin",
+                 f"#ifdef __linux__\n#if 1\n{case}#endif\n#else\n"
+                 f"{case}#endif\n", True)):
+            with self.subTest(why):
+                _, result = check_node_matrix.check(text, "cpp", "observer")
+                self.assertEqual(result[1][0] == "present", counts)
+
+    # REQ-SAFE-07, read as tools/trace.py reads run-time skips (REQ-DEV-45):
+    # a case whose test may skip on a condition decided at run time is
+    # missing, but for case 12 (REQ-RT-06, P1), which a build that cannot
+    # count allocations skips: it counts, marked "may skip". A skip that
+    # always runs leaves no case.
+    def test_a_skip_decided_at_run_time(self):
+        maybe = "void Maybe() { if (Slow()) { GTEST_SKIP(); } }\n"
+        later = "  auto later = [] { GTEST_SKIP(); };\n"
+        for why, head, body, status in (
+                ("no skip", "", "", "present"),
+                ("a skip under an always-true constant",
+                 "constexpr bool kAlways = true;\n",
+                 "  if (kAlways) GTEST_SKIP();\n", "may skip"),
+                ("a skip in a loop", "",
+                 "  for (int i = 0; i < 1; ++i) {\n    GTEST_SKIP();\n  }\n",
+                 "may skip"),
+                # Read as compiled, as the lint read it before.
+                ("a skip on a guarded line", "",
+                 "#ifdef TALOS_SLOW\n  GTEST_SKIP();\n#endif\n", "missing"),
+                ("a skip under a condition on a guarded line", "",
+                 "#ifdef TALOS_SLOW\n  if (Slow()) GTEST_SKIP();\n#endif\n",
+                 "may skip"),
+                ("a helper that may skip", maybe, "  Maybe();\n", "may skip"),
+                ("a named lambda that skips, called under a condition", "",
+                 later + "  if (Slow()) later();\n", "may skip"),
+                ("a named lambda that skips, never called", "", later,
+                 "present"),
+                ("a skip on macOS alone", "",
+                 "#ifdef __APPLE__\n  GTEST_SKIP();\n#endif\n", "missing")):
+            for case, name in ((1, "PublishesFromALiveInput"),
+                               (12, "UpdateDoesNotAllocate")):
+                with self.subTest(why, case=case):
+                    _, result = check_node_matrix.check(
+                        f"{head}TEST(Obs, {name}) {{\n{body}"
+                        "  EXPECT_TRUE(Ok());\n}\n", "cpp", "observer")
+                    expected = ("missing" if status == "may skip"
+                                and case != 12 else status)
+                    self.assertEqual(result[case][0], expected)
+        # A skip after the assertions: they ran, but the case reports
+        # skipped, so it counts as never run (as trace.py reads it).
+        _, result = check_node_matrix.check(
+            "TEST(Obs, PublishesFromALiveInput) {\n  EXPECT_TRUE(Ok());\n"
+            "  GTEST_SKIP();\n}\n", "cpp", "observer")
         self.assertIn(1, missing(result))
 
 

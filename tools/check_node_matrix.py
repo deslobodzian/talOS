@@ -20,17 +20,32 @@ the part of it that runs (up to an unconditional return) holds an assertion
 (C++: an `EXPECT_*`/`ASSERT_*` macro, `FAIL`, `ADD_FAILURE`; Python: an
 `assert`, an `assert*` or `fail` call, `raises`) or calls a function defined
 in the same file that does, matched by name; and nothing disables it (C++:
-`DISABLED_`, `#if 0`) or always skips it (C++: a `GTEST_SKIP` in a statement
-that runs whenever the body does, directly, through a function of the file,
-or in its fixture's or a base fixture's SetUp; Python: a skip decorator on it
-or its class, or a skip in it, in a function of the file it calls, or in its
-class's setUp). An assertion of a literal truth (`EXPECT_TRUE(true)`,
+`DISABLED_`) or always skips it (C++: a `GTEST_SKIP` in a statement that
+runs whenever the body does, directly, through a function of the file, or
+in its fixture's or a base fixture's SetUp; Python: a skip decorator on it
+or its class, or a skip in it, in a function of the file it calls, or in
+its class's setUp). An assertion of a literal truth (`EXPECT_TRUE(true)`,
 `ASSERT_FALSE(0)`, `assert True`, `assertTrue(True)`) is no assertion.
-Not seen: assertions only in another file's helpers; an assertion that
-cannot fail in any other way (`EXPECT_EQ(1, 1)`); and one after a
-conditional return (`if (x) return;`), which counts though it may never
-run. The lint narrows a test that proves nothing to these; whether a case
-asserts what the matrix asks is for review. The role comes from the
+
+C++ is read on each host a talOS build runs on (HOSTS: Linux, macOS). A
+preprocessor condition is decided there when it is a literal (`#if 0`, `#if
+1`, as tools/trace.py reads one) or a test of the host's platform macro
+(`#ifdef __linux__`, `#if !defined(__APPLE__)`); a case counts only when on
+every host a test of its name is compiled outside any branch the lint
+cannot decide (a build macro, a compound or continued condition, an `#else`
+after one) and runs. So a Linux-only case needs a macOS twin (its own
+`#ifdef __APPLE__`, or the `#else`). A skip decided at run time, as
+tools/trace.py reads one (a `GTEST_SKIP`, or a call of a function holding
+one, under a condition or a loop, or a fixture's SetUp doing so), leaves the
+case "may skip": counted for case 12 (MAY_SKIP), whose test a build that
+cannot count allocations skips, and printed as such; missing for every
+other case, since each guards a SAFE, CONTRACT or P0 row, which trace.py
+refuses to rest only on cases that may skip. A skip on a guarded line is
+read as compiled. Not seen: assertions only in another file's helpers; an
+assertion that cannot fail in any other way (`EXPECT_EQ(1, 1)`); and one
+after a conditional return (`if (x) return;`), which counts though it may
+never run. The lint narrows a test that proves nothing to these; whether a
+case asserts what the matrix asks is for review. The role comes from the
 package's non-test sources and its configs, the stricter of the two:
 
 - actuator: a TOML config in the workspace runs the package's node with a
@@ -75,9 +90,9 @@ Comments in the test file, each on its own line (`//` in C++, `#` in Python):
   cannot be claimed: a parity run compares neither construction nor
   allocation. A claim that does not hold fails, naming the case.
 
-Case 12 never applies to a Python node. Prints one row per test file, then
-each missing case or bad comment; exits 1 when there is any, 2 on a bad
-argument.
+Case 12 never applies to a Python node. Prints one row per test file (`ok?`
+for a case that may skip), then each case that may skip, missing case or
+bad comment; exits 1 when one is missing or bad, 2 on a bad argument.
 
 `--baseline FILE` (relative to the workspace) lists cases known to be
 missing, one test file (or node package without one) per line:
@@ -96,8 +111,10 @@ import tomllib
 
 try:  # under Bazel the workspace root is on sys.path
     from tools import check_layers
+    from tools import trace
 except ModuleNotFoundError:  # python3 tools/<script>.py: tools/ is sys.path[0]
     import check_layers
+    import trace  # tools/trace.py, ahead of the standard library's
 
 # Roots that hold node packages but no robot; every in-tree robot's root
 # (check_layers.robot_roots) is checked besides them.
@@ -139,7 +156,7 @@ CASES = {
 # Not a role: a package of testonly nodes only (is_fixture), skipped.
 FIXTURE = "fixture"
 PYTHON_EXEMPT = {12: "a Python tick allocates in the interpreter"}
-CELL = {"present": "ok", "n/a": "na", "parity": "pa",
+CELL = {"present": "ok", "may skip": "ok?", "n/a": "na", "parity": "pa",
         "missing": "MISSING"}
 
 NODE_RULE_LANG = {
@@ -212,8 +229,19 @@ CC_CONDITIONAL = re.compile(r"^(?:if|else|for|while|switch|case|default|do)"
                             r"\b")
 # ... unless the condition is a literal truth.
 CC_ALWAYS = re.compile(r"^if\s*(?:constexpr\s*)?\(\s*(?:true|1)\s*\)\s*$")
-CC_PREPROCESSOR = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|"
-                             r"endif)\b(.*)$")
+# The hosts a talOS build runs on (ARCHITECTURE.md: a Linux or macOS host),
+# each with the platform macro that selects it. The lint decides a
+# preprocessor condition on a host only when it is a literal or a test of
+# one of these macros (`#ifdef __linux__`, `#if !defined(__APPLE__)`).
+HOSTS = {"Linux": "__linux__", "macOS": "__APPLE__"}
+CC_DEFINED = re.compile(r"(!?)\s*defined\s*(?:\(\s*(\w+)\s*\)|\s+(\w+))")
+# A line's state on a host (_host_lines).
+CODE, GUARDED, DEAD = "code", "guarded", "dead"
+# Cases whose test may rest on a skip decided at run time: a build that
+# cannot count allocations (a sanitizer's) skips case 12, which guards
+# REQ-RT-06 (P1). Every other case guards a SAFE, CONTRACT or P0 row, which
+# tools/trace.py refuses to rest only on cases that may skip.
+MAY_SKIP = {12}
 # A Python test asserts with an assert statement, a unittest assertion
 # (assertEqual, assertRaises, ...), talos.parity's assert_same_behaviour,
 # fail(), or pytest.raises.
@@ -344,28 +372,70 @@ def _strip_cpp_comments_and_strings(text):
     return "".join(out)
 
 
-def _strip_dead_preprocessor(text):
-    """Blanks the lines an `#if 0` (or `#if false`) excludes, `#else`
-    branches kept, preserving newlines. Other conditions are kept whole:
-    which way they go depends on the build."""
-    out, stack = [], []  # stack: (this branch dead, the #if was dead)
-    for line in text.split("\n"):
-        directive = CC_PREPROCESSOR.match(line)
-        dead = any(branch for branch, _ in stack)
-        if directive:
-            kind, rest = directive.group(1), directive.group(2).strip()
-            if kind.startswith("if"):
-                never = kind == "if" and rest in ("0", "false")
-                stack.append((never, never))
-            elif stack and kind == "endif":
-                stack.pop()
-            elif stack:  # #else and #elif follow a dead #if 0 branch
-                _, never = stack[-1]
-                stack[-1] = (False if never else stack[-1][0], never)
-            out.append("")
+def _host_condition(kind, condition, host):
+    """True or False when the directive `kind` (`if`, `ifdef`, `elif`, ...)
+    on `condition` is decided on `host`: a literal (trace's `_cc_literal`)
+    or a test of a platform macro of HOSTS; else None."""
+    condition = condition.strip()
+    while condition.startswith("(") and condition.endswith(")"):
+        condition = condition[1:-1].strip()
+    if kind in ("ifdef", "ifndef", "elifdef", "elifndef"):
+        if condition not in HOSTS.values():
+            return None
+        return (condition == HOSTS[host]) == kind.endswith("ifdef")
+    literal = trace._cc_literal(condition)
+    if literal is not None:
+        return literal
+    test = CC_DEFINED.fullmatch(condition)
+    macro = test and (test.group(2) or test.group(3))
+    if macro not in HOSTS.values():
+        return None
+    return (macro == HOSTS[host]) != bool(test.group(1))
+
+
+def _host_lines(lines, host):
+    """The state of each of `lines` (comments and strings stripped) when
+    compiled on `host`: CODE, compiled; DEAD, not compiled (a conditional
+    directive, or in a branch ruled out there); GUARDED, in a branch whose
+    condition the lint cannot decide there (`#ifdef TALOS_X`, an `#else`
+    after one), compiled or not by the build. Each open conditional holds
+    [this branch's value, an earlier branch was taken, an earlier branch's
+    value was undecided]."""
+    states, stack, continued = [], [], False
+    for line in lines:
+        if continued:  # a directive's backslash-continued condition
+            continued = line.rstrip().endswith("\\")
+            states.append(DEAD)
             continue
-        out.append("" if dead else line)
-    return "\n".join(out)
+        directive = trace.CC_DIRECTIVE.match(line)
+        if not directive:
+            branches = [group[0] for group in stack]
+            states.append(DEAD if False in branches else
+                          GUARDED if None in branches else CODE)
+            continue
+        kind, condition = directive.groups()
+        continued = line.rstrip().endswith("\\")
+        value = None if continued else _host_condition(kind, condition, host)
+        if kind in ("if", "ifdef", "ifndef"):
+            stack.append([value, False, False])
+        elif stack and kind != "endif":  # #elif..., #else
+            branch, taken, unsure = stack[-1]
+            taken, unsure = taken or branch is True, unsure or branch is None
+            value = True if kind == "else" else value
+            stack[-1] = [False if taken else
+                         value if not unsure or value is False else None,
+                         taken, unsure]
+        elif stack:
+            stack.pop()
+        states.append(DEAD)
+    return states
+
+
+def _project(text, states, keep):
+    """`text` with each line whose state is not in `keep` blanked to
+    spaces, so offsets and line numbers stay those of `text`."""
+    return "\n".join(line if state in keep else " " * len(line)
+                     for line, state in zip(text.split("\n"), states))
 
 
 def _block_end(text, start):
@@ -471,50 +541,165 @@ def _asserts(body, asserts):
         m.group(1) in asserts for m in CC_CALL.finditer(body))
 
 
-def _skipped_fixtures(text, skips):
-    """Fixture classes whose SetUp (or SetUpTestSuite) always skips, or
-    that derive from one that does: every TEST_F of theirs skips."""
-    bases, skipped = {}, set()
+def _without_named_lambdas(body):
+    """`body` with the bodies of the lambdas it binds to a name blanked: a
+    skip there is taken only through a call of that name."""
+    for match in CC_FUNCTION.finditer(body):
+        if match.group(2):
+            end = _block_end(body, match.end()) - 1
+            body = body[:match.end()] + " " * (end - match.end()) + body[end:]
+    return body
+
+
+def _may_skip(body, may):
+    """(offset, what) of the first statement of `body` that may skip: a
+    GTEST_SKIP, or a call of a function in `may`; else None."""
+    body = _without_named_lambdas(body)
+    found = [(m.start(), "GTEST_SKIP()") for m in CC_SKIP.finditer(body)]
+    found += [(m.start(), f"{m.group(1)}(), which may skip,")
+              for m in CC_CALL.finditer(body) if m.group(1) in may]
+    return min(found) if found else None
+
+
+def _cpp_may_skip(units):
+    """{names} of the functions of `units` ([{name: [body]}], read with
+    guarded lines kept) whose body has a GTEST_SKIP, or calls such a
+    function, anywhere, to a fixed point."""
+    may = set()
+    changed = True
+    while changed:
+        changed = False
+        for functions in units:
+            for name, bodies in functions.items():
+                if name not in may and any(_may_skip(body, may)
+                                           for body in bodies):
+                    may.add(name)
+                    changed = True
+    return may
+
+
+def _cpp_classes(text):
+    """[(class, [base], [SetUp body])] of the classes `text` defines."""
+    classes = []
     for match in CC_CLASS.finditer(text):
-        name = match.group(1)
-        bases[name] = re.findall(r"(\w+)\s*(?:<[^>]*>)?\s*(?:,|$)",
-                                 match.group(2) or "")
         body = text[match.end():_block_end(text, match.end()) - 1]
-        for set_up in CC_SET_UP.finditer(body):
-            if _skips(body[set_up.end():
-                           _block_end(body, set_up.end()) - 1], skips):
-                skipped.add(name)
+        classes.append((match.group(1), re.findall(
+            r"(\w+)\s*(?:<[^>]*>)?\s*(?:,|$)", match.group(2) or ""),
+            [body[set_up.end():_block_end(body, set_up.end()) - 1]
+             for set_up in CC_SET_UP.finditer(body)]))
+    return classes
+
+
+def _fixtures(classes, skipping):
+    """{fixture: why} of `classes` (_cpp_classes') whose SetUp (or
+    SetUpTestSuite) `skipping(body)` holds for, or that derive from one
+    that does: every TEST_F of theirs takes it."""
+    bases, found = {}, {}
+    for name, parents, set_ups in classes:
+        bases.setdefault(name, []).extend(parents)
+        if any(skipping(body) for body in set_ups):
+            found.setdefault(name, f"fixture {name}'s SetUp")
     changed = True
     while changed:
         changed = False
         for name, parents in bases.items():
-            if name not in skipped and skipped & set(parents):
-                skipped.add(name)
+            parent = next((p for p in parents if p in found), None)
+            if name not in found and parent:
+                found[name] = found[parent]
                 changed = True
-    return skipped
+    return found
+
+
+def _cpp_file(raw, host):
+    """What the analysis reads of one C++ file compiled on `host`, its
+    comments and strings stripped: the lines compiled there (`sure`), and
+    those with the guarded ones (`maybe`), the functions of each, and the
+    classes of `maybe`."""
+    stripped = _strip_cpp_comments_and_strings(raw)
+    states = _host_lines(stripped.split("\n"), host)
+    unit = {}
+    for key, keep in (("sure", (CODE,)), ("maybe", (CODE, GUARDED))):
+        unit[key] = _project(stripped, states, keep)
+        unit[f"{key}_functions"] = _cpp_functions(unit[key])
+    unit["maybe_classes"] = _cpp_classes(unit["maybe"])
+    return unit
+
+
+def _host_cases(unit):
+    """({test name: why}, {guarded test names}) of a test file's _cpp_file
+    `unit` for one host. Listed: each test compiled there that asserts
+    (_cpp_skips_and_asserts) and is neither disabled (DISABLED_) nor always
+    skipped (its body takes a GTEST_SKIP, or calls a function that does, in
+    a statement that runs whenever the body runs, or its fixture's SetUp
+    does, a guarded line read as compiled); why is "" when nothing in it
+    may skip, else the first statement that may (a GTEST_SKIP, or a call of
+    a function with one, under a condition or a loop), or its fixture's
+    SetUp that may. A name listed with "" once is present. Guarded: the
+    tests compiled there only under a condition the lint cannot decide."""
+    _, asserts = _cpp_skips_and_asserts(unit["sure_functions"])
+    # A skip on a guarded line is read as compiled: always taken when its
+    # statement runs whenever the body does.
+    skips, _ = _cpp_skips_and_asserts(unit["maybe_functions"])
+    may = _cpp_may_skip([unit["maybe_functions"]])
+    skipped = _fixtures(unit["maybe_classes"],
+                        lambda body: _skips(body, skips))
+    may_fixtures = _fixtures(unit["maybe_classes"],
+                             lambda body: _may_skip(body, may) is not None)
+    sure, maybe = unit["sure"], unit["maybe"]
+    cases = {}
+    for match in CC_TEST.finditer(sure):
+        suite, name = match.group(1), match.group(2)
+        body = sure[match.end():_block_end(sure, match.end()) - 1]
+        compiled = maybe[match.end():_block_end(maybe, match.end()) - 1]
+        if (suite.startswith("DISABLED_") or name.startswith("DISABLED_")
+                or suite in skipped or _skips(compiled, skips)
+                or not _asserts(body, asserts)):
+            continue
+        skip = _may_skip(compiled, may)
+        why = ""
+        if skip:
+            line = maybe.count("\n", 0, match.end() + skip[0]) + 1
+            why = f"{skip[1]} on line {line} is conditional"
+        elif suite in may_fixtures:
+            why = f"{may_fixtures[suite]} may skip"
+        if cases.get(name) != "":
+            cases[name] = why
+    guarded = {match.group(2) for match in CC_TEST.finditer(maybe)
+               if not sure[match.start():match.end()].strip()}
+    return cases, guarded
+
+
+def _cpp_cases(text):
+    """{test name: (status, why)} of the C++ tests `text` defines, read on
+    each of HOSTS (_host_cases): "present" when on every host a test of
+    that name runs and nothing in it may skip; "may skip", with why, when
+    on every host one runs but may skip at run time; "missing", with why,
+    when on some host none runs: none is compiled there, or only under a
+    condition the lint cannot decide. A test that never runs is not
+    listed."""
+    found, guarded = {}, {}
+    for host in HOSTS:
+        found[host], guarded[host] = _host_cases(_cpp_file(text, host))
+    cases = {}
+    for name in set().union(*found.values(), *guarded.values()):
+        absent = [host for host in HOSTS if name not in found[host]]
+        if absent:
+            cases[name] = ("missing", "; ".join(
+                f"compiled on {host} only under a preprocessor condition "
+                f"the lint cannot decide" if name in guarded[host] else
+                f"none runs on {host}" for host in absent))
+            continue
+        why = next((found[host][name] for host in HOSTS
+                    if found[host][name]), "")
+        cases[name] = ("may skip", why) if why else ("present", "")
+    return cases
 
 
 def _cpp_test_names(text):
-    """The C++ tests `text` defines that assert something: the part of the
-    body that runs holds a gtest assertion or calls a function of the file
-    that asserts (_cpp_skips_and_asserts). A test is not counted, as a
-    skipped Python test is not, when it is disabled (DISABLED_, or in an
-    `#if 0`), or always skips: its body takes a GTEST_SKIP, or calls a
-    function of the file that does, in a statement that runs whenever the
-    body runs, or its fixture's SetUp does."""
-    text = _strip_dead_preprocessor(_strip_cpp_comments_and_strings(text))
-    skips, asserts = _cpp_skips_and_asserts(_cpp_functions(text))
-    skipped_fixtures = _skipped_fixtures(text, skips)
-    names = set()
-    for match in CC_TEST.finditer(text):
-        suite, name = match.group(1), match.group(2)
-        body = text[match.end():_block_end(text, match.end()) - 1]
-        if (suite.startswith("DISABLED_") or name.startswith("DISABLED_")
-                or suite in skipped_fixtures or _skips(body, skips)
-                or not _asserts(body, asserts)):
-            continue
-        names.add(name)
-    return names
+    """The C++ tests of `text` that run on every host (_cpp_cases), whether
+    or not they may skip at run time."""
+    return {name for name, (status, _) in _cpp_cases(text).items()
+            if status != "missing"}
 
 
 def _python_test_names(text):
@@ -833,13 +1018,21 @@ def parity_claims(text, role, sibling):
 
 def check(text, lang, role, sibling=lambda name: None):
     """(role, {case: (status, detail)}) for one test file's text, `role`
-    being the package's inferred role: status is "present", "n/a", "parity"
-    or "missing"; detail is the case's name in `lang`, the n/a reason or
-    the parity claim. `sibling(name)` reads a file beside the test (None
-    when there is none), for a parity claim's C++ test. Raises MatrixError
-    for a role override or a parity claim the rules refuse."""
+    being the package's inferred role: status is "present", "may skip"
+    (a case of MAY_SKIP whose test runs but may skip at run time), "n/a",
+    "parity" or "missing"; detail is the case's name in `lang` (with why it
+    may skip, or why it is missing when a test of that name exists), the
+    n/a reason or the parity claim. `sibling(name)` reads a file beside the
+    test (None when there is none), for a parity claim's C++ test. Raises
+    MatrixError for a role override or a parity claim the rules refuse."""
     text = text.removeprefix("\ufeff")
-    names = _python_test_names(text) if lang == "py" else _cpp_test_names(text)
+    if lang == "py":
+        cases = {name: ("present", "")
+                 for name in _python_test_names(text)}
+    else:
+        cases = _cpp_cases(text)
+    names = {name for name, (status, _) in cases.items()
+             if status != "missing"}
     for match in ROLE.finditer(text):
         override, why = match.group(1), reason(match.group(2))
         if override not in CASES:
@@ -866,8 +1059,13 @@ def check(text, lang, role, sibling=lambda name: None):
     result = {}
     for case, name in CASES[role].items():
         name = f"test_{snake(name)}" if lang == "py" else name
-        if name in names:
+        status, why = cases.get(name, ("missing", ""))
+        if status == "may skip":
+            why = f"may skip at run time: {why}"
+        if status == "present":
             result[case] = ("present", name)
+        elif status == "may skip" and case in MAY_SKIP:
+            result[case] = ("may skip", f"{name} ({why})")
         elif case in parity:
             result[case] = ("parity", parity[case])
         elif not_applicable.get(case):
@@ -875,7 +1073,7 @@ def check(text, lang, role, sibling=lambda name: None):
         elif case in not_applicable:
             result[case] = ("missing", f"{name} (n/a without a reason)")
         else:
-            result[case] = ("missing", name)
+            result[case] = ("missing", f"{name} ({why})" if why else name)
     return role, result
 
 
@@ -1261,6 +1459,8 @@ def main(argv):
                          for case, (status, _) in result.items())
         print(f"{shown}  [{role}]  {cells}")
         for case, (status, detail) in result.items():
+            if status == "may skip":
+                print(f"  case {case}: {detail}")
             if status != "missing":
                 continue
             missing.add((shown, case))
