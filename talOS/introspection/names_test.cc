@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -115,17 +116,31 @@ TEST(TopicName, AcceptsAndRejectsPerTheNamingRules) {
   }
 }
 
-// Every abbreviation names.h lists is refused as a whole segment in each
-// position of a topic (owner, role, either qualifier), with the reason and
-// the full word; it is not a word filter: the same letters as one
-// `_`-separated word of a longer segment, or as a prefix of one, are
-// accepted, as is the full word. Iterates names.h's own table, so an entry
-// added there is covered here.
+// Every abbreviation is refused as a whole segment in each position of a
+// topic (owner, role, either qualifier), with the reason and the full word;
+// it is not a word filter: the same letters as one `_`-separated word of a
+// longer segment, or as a prefix of one, are accepted, as is the full word.
+// The list is the test's own (NAMING.md's examples among it), held equal to
+// names.h's table as topic_grammar_test holds contract.bzl's: an entry
+// dropped from the table fails here, and one added must be added here.
 // REQ-CONTRACT-08
 TEST(TopicName, EveryAbbreviationIsRefusedAsASegmentInEveryPosition) {
-  for (const auto& [wrong_view, right_view] : kAbbreviations) {
-    const std::string wrong{wrong_view};
-    const std::string right{right_view};
+  const std::set<std::pair<std::string, std::string>> expected{
+      {"tgt", "target"},       {"cmd", "command"},
+      {"req", "request"},      {"ds", "driver_station"},
+      {"st", "state"},         {"stat", "status"},
+      {"pos", "position"},     {"vel", "velocity"},
+      {"acc", "acceleration"}, {"dt", "drivetrain"},
+      {"drive", "drivetrain"}, {"tlm", "telemetry"},
+      {"odom", "odometry"},    {"msg", "message"},
+      {"pkt", "packet"},       {"cfg", "config"},
+      {"idx", "index"},        {"cnt", "count"},
+  };
+  std::set<std::pair<std::string, std::string>> table;
+  for (const auto& [wrong, right] : kAbbreviations)
+    table.emplace(std::string{wrong}, std::string{right});
+  EXPECT_EQ(table, expected);
+  for (const auto& [wrong, right] : expected) {
     SCOPED_TRACE(wrong);
     for (const std::string& topic :
          {"/" + wrong + "/state", "/hw/" + wrong, "/hw/state/" + wrong,
