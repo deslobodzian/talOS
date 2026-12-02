@@ -236,6 +236,44 @@ class CppNodeTest(unittest.TestCase):
         self.assertIsNotNone(refused)
         self.assertIn("ThrowingProbe", refused)
 
+    # REQ-DEV-09: --describe constructs the node as a run does, so a node
+    # whose hosted class failed to construct (the host caught the error)
+    # fails the launcher's probe: the probe exits nonzero naming the class,
+    # and the launcher treats the node as one that did not answer.
+    def test_describe_of_a_failed_hosted_construction_fails(self):
+        script = textwrap.dedent("""
+            import sys, tempfile
+            import talos
+
+            ThrowingProbe = talos.cpp_node(sys.argv[1], "throwing_probe")
+
+            class CatchingHost:
+                def __init__(self, node):
+                    try:
+                        ThrowingProbe(node)
+                    except talos.TalosError:
+                        pass
+
+            with tempfile.NamedTemporaryFile("w", suffix=".toml") as config:
+                config.write("[robot]\\nperiod_us = 5000\\n"
+                             "command_timeout_us = 100000\\n"
+                             "[subsystems.probe]\\n")
+                config.flush()
+                sys.exit(talos.run(CatchingHost, "probe",
+                                   "//talOS/node_api:probe",
+                                   ["probe", "--describe", "--config",
+                                    config.name]))
+        """)
+        files = runfiles.Create()
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+        result = subprocess.run(
+            [sys.executable, "-c", script,
+             files.Rlocation(os.environ["TALOS_PROBE_LIB"])],
+            env=env, capture_output=True, text=True, timeout=30, check=False)
+        self.assertNotEqual(result.returncode, 0,
+                            result.stdout + result.stderr)
+        self.assertIn("ThrowingProbe", result.stdout + result.stderr)
+
     # REQ-DEV-09: every hosted class's update() runs each tick, in hosting
     # order, before the hosting class's own update(): a hosted class whose
     # update() never ran would never call Target::get, and its outputs would
