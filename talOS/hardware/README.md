@@ -1115,8 +1115,10 @@ a stalled loop still stops the reports. Each tick the loop takes the newest
 snapshot (an atomic load, and an exchange when there is a new one; no lock,
 no WPILib call) and uses that one snapshot for the gateway's enable, the
 mode generation and, when one is due, the whole Driver Station packet,
-deciding the enable with `driver_station::GatewayEnabled`
-(`talOS/driver_station/driver_station.h`), the gate `sim_gateway` runs. So
+deciding them with the code `sim_gateway` runs: the enable with
+`driver_station::GatewayEnabled` (`talOS/driver_station/driver_station.h`),
+the generation and the packet cadence with `driver_station::Sampler`
+(`talOS/driver_station/sampler.h`). So
 the packet is always one refresh's data: the HAL's cache changes only on a
 refresh, only `talos-ds` refreshes (on the RoboRIO and in desktop
 simulation, whose scripted Driver Station only queues its data and wakes

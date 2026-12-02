@@ -1,5 +1,6 @@
 // The RoboRIO loop's Driver Station generations and packet cadence
-// (DriverStationSampler.h, as Robot.cpp ticks it): a new mode generation on
+// (driver_station::Sampler through DriverStationSampler.h, as Robot.cpp ticks
+// it): a new mode generation on
 // each transition ARCHITECTURE.md "Targets" lists, stamped through
 // driver_station::ModeTracker; none when the companion link drops and returns
 // in the same mode; a packet on the tick of a mode change and otherwise every
