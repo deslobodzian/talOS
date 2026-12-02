@@ -132,10 +132,14 @@ TEST(Capture, LinuxDriverTimestampSanityChecksZeroFutureAndStale) {
     EXPECT_EQ(r.raw_timestamp_ns, kDeliveryNs);
     EXPECT_EQ(r.kind, TimestampKind::kDelivery);
   }
-  // Non-monotonic buffer flags: always falls back.
-  {
+  // A stamp not in CLOCK_MONOTONIC (type UNKNOWN, or COPY: a memory-to-memory
+  // device's copy of its output buffer's stamp) falls back, though it lies in
+  // the window.
+  for (const uint32_t type :
+       {V4L2_BUF_FLAG_TIMESTAMP_UNKNOWN, V4L2_BUF_FLAG_TIMESTAMP_COPY}) {
+    SCOPED_TRACE(testing::Message() << "timestamp type " << type);
     const timeval tv{99, 990'000};
-    const auto r = ResolveV4L2Timestamp(V4L2_BUF_FLAG_TSTAMP_SRC_SOE, tv,
+    const auto r = ResolveV4L2Timestamp(type | V4L2_BUF_FLAG_TSTAMP_SRC_SOE, tv,
                                         kDeliveryNs, kNodeDeliveryNs, "rkisp1");
     EXPECT_EQ(r.capture_time_ns, kNodeDeliveryNs);
     EXPECT_EQ(r.raw_timestamp_ns, kDeliveryNs);
