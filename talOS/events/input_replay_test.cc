@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <filesystem>
@@ -15,6 +16,8 @@
 #include <iterator>
 #include <limits>
 #include <optional>
+#include <ostream>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -3878,6 +3881,276 @@ TEST(InputReplay, ExtremeGapTimestampsStopAtInt64MinAndDetectInt64Max) {
     std::filesystem::remove_all(dir);
     std::filesystem::remove_all(out);
   }
+}
+
+// --- realtime-shaped recordings of the replayed program's own run ---------
+
+// Probe's topics: a latest-value watcher that is not prompt, a prompt
+// sequence watcher, and a sequence watcher that is not prompt (a node's
+// Subscription, callback, and Wake::kAtDrain callback).
+constexpr std::string_view kProbeLatest = "/probe/latest";
+constexpr std::string_view kProbePrompt = "/probe/prompt";
+constexpr std::string_view kProbeQuiet = "/probe/quiet";
+constexpr Duration kProbePeriod = 1ms;
+
+// One dispatch as Probe saw it: its source (0 the tick, then its watchers
+// in registration order), what it delivered (a message's sensor_id, a
+// firing's deadline) and every watcher's value as the handler saw it.
+struct ProbeSeen {
+  std::uint16_t source{0};
+  std::int64_t value{0};
+  std::array<int, 3> values{};
+  bool operator==(const ProbeSeen&) const = default;
+};
+
+std::ostream& operator<<(std::ostream& out, const ProbeSeen& seen) {
+  return out << "{source " << seen.source << ", value " << seen.value
+             << ", sees " << seen.values[0] << "/" << seen.values[1] << "/"
+             << seen.values[2] << "}";
+}
+
+template <typename L>
+class Probe {
+ public:
+  explicit Probe(L& loop)
+      : tick_{make_timer<&Probe::on_tick>(loop, "tick", this)} {
+    loop.register_watcher(
+        kProbeLatest, sizeof(EventsTest::SensorMessage),
+        alignof(EventsTest::SensorMessage),
+        schema::Of<EventsTest::SensorMessage>(),
+        make_message_thunk<EventsTest::SensorMessage, &Probe::on_message>(this),
+        /*latest_only=*/true);
+    prompt_ = watch<EventsTest::SensorMessage, &Probe::on_message>(
+        loop, kProbePrompt, this);
+    watch<EventsTest::SensorMessage, &Probe::on_message>(loop, kProbeQuiet,
+                                                         this);
+    tick_.setup_periodic(loop.monotonic_now() + kProbePeriod, kProbePeriod);
+  }
+
+  std::uint16_t prompt() const { return prompt_; }
+  std::vector<ProbeSeen> seen;
+
+ private:
+  void on_tick(const Context& context) {
+    seen.push_back({context.source_id, context.event_time.nanos(), values_});
+  }
+  void on_message(const Context& context,
+                  const EventsTest::SensorMessage& message) {
+    values_.at(context.source_id - 1U) = message.sensor_id();
+    seen.push_back({context.source_id, message.sensor_id(), values_});
+  }
+
+  Timer<L> tick_;
+  std::uint16_t prompt_{0};
+  std::array<int, 3> values_{};
+};
+
+// One dispatch of Probe's live run: source 0 is a tick firing.
+struct LiveDispatch {
+  std::uint16_t source{0};
+  MonotonicTime event_time;
+  MonotonicTime now;
+  MonotonicTime published;  // a message's
+  std::uint64_t sequence{0};
+  int value{0};
+};
+
+// Writes `run` as Probe's live log in `dir`, as RealtimeEventLoop's
+// LogWriter does, then its EXIT 1 us after the last dispatch.
+void WriteProbeLog(const std::string& dir,
+                   const std::vector<LiveDispatch>& run) {
+  log::LogWriter writer{dir + "/probe.tlog", "probe",
+                        log::LogWriterOptions{.background = false}};
+  writer.start(ManifestOf<Probe<Loop>>(dir + "/unused.tlog"), kOrigin);
+  std::uint64_t index = 0;
+  for (const LiveDispatch& live : run) {
+    const bool firing = live.source == 0;
+    const EventsTest::SensorMessage message{live.value, 0.0F, 0.0F};
+    writer.dispatch(
+        Context{.kind = firing ? EventKind::TIMER : EventKind::MESSAGE,
+                .source_id = live.source,
+                .dispatch_index = ++index,
+                .event_time = live.event_time,
+                .now = live.now,
+                .publish_time = firing ? MonotonicTime{} : live.published,
+                .sequence = firing ? 1 : live.sequence},
+        firing ? std::span<const std::byte>{}
+               : std::as_bytes(std::span{&message, 1}));
+  }
+  const MonotonicTime exit = run.back().now + 1us;
+  writer.finish(Context{.kind = EventKind::EXIT,
+                        .dispatch_index = ++index,
+                        .event_time = exit,
+                        .now = exit});
+  writer.flush();
+}
+
+// What Probe saw live: its log replayed exactly (ReplayEventLoop), which
+// dispatches the recorded order.
+std::vector<ProbeSeen> ProbeLive(const std::string& dir) {
+  log::LogReader reader{dir + "/probe.tlog"};
+  ReplayEventLoop<> replay{reader};
+  Probe<ReplayEventLoop<>> probe{replay};
+  replay.run();
+  EXPECT_TRUE(replay.reached_exit());
+  return probe.seen;
+}
+
+// What Probe sees fed its own receipts by input replay, under
+// Delivery::ON_PUBLISH as it ran live.
+std::vector<ProbeSeen> ProbeReplayed(const std::string& dir) {
+  const RecordedSession session{dir, "probe"};
+  SimulationEnvironment environment;
+  SimulatedEventLoop<> loop{environment, SimulatedEventLoop<>::Options{
+                                             .delivery = Delivery::ON_PUBLISH,
+                                             .start = session.loop_start(),
+                                             .run_start = session.run_start()}};
+  Probe<SimulatedEventLoop<>> probe{loop};
+  loop.set_prompt(probe.prompt());
+  const InputReplayReport report = ReplayInputs(loop, environment, session);
+  EXPECT_FALSE(report.stopped_at_gap.has_value());
+  return probe.seen;
+}
+
+// Probe's live run as RealtimeEventLoop makes one under ON_PUBLISH, from
+// `seed`: each topic's messages published at random times over 20 ms and
+// readable up to 30 us later (a writer stamps a message with its dispatch's
+// now, before it writes it); a timer pass drains every watcher before each
+// due firing, stamped with its deadline; a wait wakes for the next prompt
+// message or deadline, up to 300 us late, and a readable prompt topic wins
+// over an expired deadline, so its drain runs first; a woken drain stamps a
+// prompt message with its publication time and the others with the wake;
+// each dispatch takes 1 to 4 us, and a drain reads what became readable
+// while it ran.
+std::vector<LiveDispatch> GenerateProbeRun(std::uint32_t seed) {
+  std::mt19937 random{seed};
+  const auto uniform = [&](std::int64_t low, std::int64_t high) {
+    return std::uniform_int_distribution<std::int64_t>{low, high}(random);
+  };
+  constexpr Duration kSpan = 20ms;
+  struct Pending {
+    MonotonicTime published;
+    MonotonicTime readable;
+    std::uint64_t sequence{0};
+    int value{0};
+  };
+  std::array<std::vector<Pending>, 3> topics;
+  int value = 0;
+  for (std::vector<Pending>& topic : topics) {
+    std::vector<std::int64_t> times(static_cast<std::size_t>(uniform(5, 60)));
+    for (std::int64_t& time : times) time = uniform(100'000, kSpan.count());
+    std::sort(times.begin(), times.end());
+    MonotonicTime readable = kOrigin;
+    for (const std::int64_t time : times) {
+      const MonotonicTime published = kOrigin + Duration{time};
+      readable = std::max(readable, published + Duration{uniform(0, 30'000)});
+      topic.push_back({published, readable, topic.size(), ++value});
+    }
+  }
+  std::array<std::size_t, 3> next{};
+  std::vector<LiveDispatch> run;
+  MonotonicTime now = kOrigin;
+  const auto dispatch = [&](LiveDispatch live) {
+    run.push_back(live);
+    now = now + Duration{uniform(1'000, 4'000)};
+  };
+  const auto drain = [&](MonotonicTime tick, bool woken) {
+    for (std::size_t id = 0; id < topics.size(); ++id) {
+      const std::vector<Pending>& topic = topics.at(id);
+      std::size_t& unread = next.at(id);
+      const auto source = static_cast<std::uint16_t>(id + 1);
+      if (id == 0) {  // latest only: the newest readable message
+        std::size_t newest = unread;
+        while (newest < topic.size() && topic[newest].readable <= now) {
+          ++newest;
+        }
+        if (newest == unread) continue;
+        unread = newest;
+        const Pending& message = topic[newest - 1];
+        dispatch({source, tick, now, message.published, message.sequence,
+                  message.value});
+        continue;
+      }
+      while (unread < topic.size() && topic[unread].readable <= now) {
+        const Pending& message = topic[unread++];
+        const bool prompt = id == 1;
+        dispatch({source,
+                  woken && prompt ? std::min(message.published, now) : tick,
+                  now, message.published, message.sequence, message.value});
+      }
+    }
+  };
+  MonotonicTime deadline = kOrigin + kProbePeriod;
+  while (true) {
+    while (deadline <= now) {
+      // Every wake is under a period late: each firing is one cycle.
+      if (now - deadline >= kProbePeriod) {
+        throw std::logic_error("generated run overslept a period");
+      }
+      drain(deadline, false);
+      dispatch({0, deadline, now});
+      deadline = deadline + kProbePeriod;
+    }
+    if (now >= kOrigin + kSpan) break;
+    const std::vector<Pending>& prompt = topics[1];
+    const std::optional<MonotonicTime> readable =
+        next[1] < prompt.size()
+            ? std::optional<MonotonicTime>{prompt[next[1]].readable}
+            : std::nullopt;
+    if (!readable || *readable > now) {
+      const MonotonicTime wake =
+          readable ? std::min(deadline, *readable) : deadline;
+      now = std::max(now, wake + Duration{uniform(0, 300'000)});
+    }
+    if (readable && *readable <= now) drain(now, true);
+  }
+  return run;
+}
+
+// A program the session ran is fed its own receipts at the drains that
+// delivered them live, in the recorded dispatch order, so each handler sees
+// the values it saw live. The realtime loop stamps a woken drain with when
+// it saw the wake, but a prompt message in it with its publication time,
+// and a wake that finds a prompt topic readable drains before an expired
+// timer. Rows: a latest value drained by a prompt topic's wake reaches the
+// prompt callback after it; a prompt message published after a deadline and
+// drained before that timer reaches the timer, before a later message of
+// its topic. Then generated runs of timer passes, wakes and wake latencies.
+// REQ-OPS-14
+TEST(InputReplay, AProgramsOwnRunReplaysInItsRecordedDispatchOrder) {
+  const std::string dir = TempDir("own_order");
+  const auto at = [](Duration offset) { return kOrigin + offset; };
+  struct Row {
+    const char* name;
+    std::vector<LiveDispatch> run;
+  };
+  const std::vector<Row> rows = {
+      {"a wake drains a latest value before the prompt callback",
+       {{0, at(1ms), at(1005us)},
+        {0, at(2ms), at(2005us)},
+        {1, at(2600us), at(2600us), at(2300us), 0, 1},
+        {2, at(2500us), at(2602us), at(2500us), 0, 2}}},
+      {"a prompt message published after a deadline wakes before the timer",
+       {{0, at(1ms), at(1005us)},
+        {0, at(2ms), at(2005us)},
+        {0, at(3ms), at(3005us)},
+        {2, at(4020us), at(4050us), at(4020us), 0, 1},
+        {2, at(4ms), at(4070us), at(4060us), 1, 2},
+        {0, at(4ms), at(4080us)}}},
+  };
+  for (const Row& row : rows) {
+    SCOPED_TRACE(row.name);
+    WriteProbeLog(dir, row.run);
+    const std::vector<ProbeSeen> live = ProbeLive(dir);
+    ASSERT_EQ(live.size(), row.run.size());
+    EXPECT_EQ(ProbeReplayed(dir), live);
+  }
+  for (std::uint32_t seed = 1; seed <= 200; ++seed) {
+    SCOPED_TRACE("seed " + std::to_string(seed));
+    WriteProbeLog(dir, GenerateProbeRun(seed));
+    ASSERT_EQ(ProbeReplayed(dir), ProbeLive(dir));
+  }
+  std::filesystem::remove_all(dir);
 }
 
 }  // namespace

@@ -374,13 +374,36 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   restarted program replays as one run, through the time it was down. Such a
   run's log is refused (below) when it holds no record of its run, or a loss
   that may hold its firings. A run with no timer starts at its origin. A
-  topic it watched live is fed from its own receipts alone, each at the drain
-  that delivered it live (its `MESSAGE` record's event time), with its
-  recorded publication time; the replayed drain runs at its deadline, without
-  the live loop's wake-up latency, so a message published during that latency
-  is stamped with the deadline. A message one live drain missed, and the next
-  took, is taken by that next drain again. A watcher that took only the
-  newest message sees no skipped message, so its dropped count is zero. The
+  topic it watched live is fed from its own receipts alone, in the drains
+  that delivered them live, and those drains and its timer firings run in
+  the order its logs recorded them, so each handler sees the values it saw
+  live (`InputReplay.AProgramsOwnRunReplaysInItsRecordedDispatchOrder`). A
+  drain is a stretch of receipts with one event time whose source ids never
+  go down, between firings (`RecordedMessage::drain`,
+  `RecordedSession::firings()`). Its receipts are published at its instant
+  with their recorded publication times and taken by the timer's drain when
+  that timer's firing was recorded next, at that instant, else by a drain
+  made for them there (`SimulatedEventLoop::drain_now`, the wake's). Its
+  instant is its event time, but never before the drain or firing recorded
+  before it nor after the firing recorded after it, since the live event
+  times need not follow the log's order: a woken drain is stamped when the
+  loop saw the wake, after the publication time it stamps a prompt message
+  in it with, and a wake that finds a prompt topic readable drains before an
+  expired timer. A message published during the wake-up latency past a
+  deadline and drained before that timer is therefore published, and
+  stamped, at the deadline, and a watcher that is not prompt, in a drain
+  after one at a later instant, is stamped with that instant. A drain the
+  program's loop cannot take whole (more than its `max_messages_per_tick`
+  of a topic, or two messages of a latest-value topic) is split over drains
+  at its instant. A message one live drain missed, and the next took, is
+  taken by that next drain again. A watcher that took only the newest
+  message sees no skipped message, so its dropped count is zero. The order
+  holds for each recorded firing the replayed loop makes at its recorded
+  deadline: one that fired live late by a period or more (`cycles` above 1)
+  replays at every deadline it coalesced, a timer a handler armed relative to
+  its `now()` fires a dispatch latency earlier (below), and a restarted
+  program's later runs keep the first run's phase, so their firings and
+  drains interleave by time alone. The
   replay ends at the program's last record (`loop_end()`). For a single-run log
   whose own records have no `GAP`, damaged stretch, or broken segment carry
   (after any own-log loss, tracked timer state is invalidated so a stale
@@ -443,9 +466,9 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   the stretch's byte offset. A node binary prints `replay-inputs: stopped
   before damaged records in <log> at byte <offset>, <t> s after the session
   start (topic <name>)` and exits 1. Nothing bounds the replayed program's
-  own receipts, fed at their drains' event times (a tick's deadline, or a
-  prompt watcher's publication time, which need not follow the log's
-  order), nor a reader's topic with no intact receipt before the stretch:
+  own receipts, whose drains' event times (a tick's deadline, or a prompt
+  watcher's publication time) need not follow the log's order, nor a
+  reader's topic with no intact receipt before the stretch:
   such a log is refused (below), naming it and the offset. A writer's damaged
   stretch (for accepted sends, ignoring refused sends with `aux != 0`) or
   another program's reader's damaged stretch is no loss when an intact
@@ -546,9 +569,10 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
 Replay feeds a topic the program did not watch live from the session origin,
 including messages it would have missed during startup; its output may differ
 from the live log at the beginning. An unchanged program replayed from its
-own session sends what it sent live, at the same deadlines, except for what
+own session dispatches in its recorded order and sends what it sent live,
+at the same deadlines, except where its firings differ (above) and for what
 the live loop's wake-up latency put into it (`now()` at a dispatch is the
-deadline, not the deadline plus that latency).
+deadline or the drain's instant, not that plus the latency).
 Pass an explicit `--session-id` to keep that header field stable. The log's
 wall-clock start timestamp remains informational.
 

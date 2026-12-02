@@ -183,6 +183,9 @@ class SimulatedEventLoop
     options_.delivery = delivery;
   }
   Delivery delivery() const { return options_.delivery; }
+  std::size_t max_messages_per_tick() const {
+    return options_.max_messages_per_tick;
+  }
 
   using SendOutcome = typename Base::SendOutcome;
 
@@ -363,32 +366,43 @@ class SimulatedEventLoop
       Expiration expiration{};
       while (this->running_state() &&
              scheduler_.pop_expired(now_, expiration)) {
-        if (expiration.id == INTERNAL_POLL_TIMER_ID) {
-          drain_messages(expiration.deadline);
-          continue;
-        }
-        // Under every delivery, as on the realtime loop: repeat bounded
-        // sequence drains (up to one full ring plus one confirming pass)
-        // before dispatch_timer so update() + Flush() never actuate on stale
-        // state while a flooded topic still cannot starve timers.
-        const std::size_t max_passes =
-            options_.max_messages_per_tick == 0
-                ? 1
-                : (MAX_SLOTS - 1) / options_.max_messages_per_tick + 2;
-        for (std::size_t pass = 0; pass < max_passes; ++pass) {
-          if (!drain_messages(expiration.deadline) || !this->running_state()) {
-            break;
-          }
-        }
-        if (!this->running_state()) break;
-        this->dispatch_timer(expiration.id, expiration.deadline, now_,
-                             expiration.cycles);
+        fire(expiration);
       }
     }
 
     if (now_ < end) {
       now_ = end;
     }
+  }
+
+  // Input replay's steps (input_replay.h), between run_until() calls, to
+  // repeat a recorded run's drains and firings in its recorded order.
+  //
+  // Runs the timers due by now, in (deadline, id) order, each after its
+  // drains, as run_until() runs them, through the first firing of timer
+  // `id`, and returns whether it fired; false when none of them was `id`.
+  // Nothing else due now runs. Throws std::logic_error before the first
+  // run_until().
+  bool run_timers_through(std::uint16_t id) {
+    typename Base::RunScope in_run{*this};
+    require_started();
+    Expiration expiration{};
+    while (this->running_state() && scheduler_.pop_expired(now_, expiration)) {
+      fire(expiration);
+      if (expiration.id == id) return true;
+    }
+    return false;
+  }
+
+  // One drain now, as the realtime loop's woken drain (a wake, a failed arm
+  // or its backstop): every watcher in registration order, a prompt
+  // watcher's message (Delivery::ON_PUBLISH) stamped with its publication
+  // time, any other with now. Nothing else runs. Throws std::logic_error
+  // before the first run_until().
+  void drain_now() {
+    typename Base::RunScope in_run{*this};
+    require_started();
+    if (this->running_state()) drain_messages(now_, /*woken=*/true);
   }
 
   // Ends the run and closes the log. Call once, after the last run_until.
@@ -416,6 +430,36 @@ class SimulatedEventLoop
   }
 
   bool running_state() const { return this->running(); }
+
+  void require_started() const {
+    if (!started_) {
+      throw std::logic_error("a simulated loop steps only once it has run");
+    }
+  }
+
+  // A popped expiration: a poll tick's drain, or a timer after its drains.
+  void fire(const Expiration& expiration) {
+    if (expiration.id == INTERNAL_POLL_TIMER_ID) {
+      drain_messages(expiration.deadline);
+      return;
+    }
+    // Under every delivery, as on the realtime loop: repeat bounded
+    // sequence drains (up to one full ring plus one confirming pass)
+    // before dispatch_timer so update() + Flush() never actuate on stale
+    // state while a flooded topic still cannot starve timers.
+    const std::size_t max_passes =
+        options_.max_messages_per_tick == 0
+            ? 1
+            : (MAX_SLOTS - 1) / options_.max_messages_per_tick + 2;
+    for (std::size_t pass = 0; pass < max_passes; ++pass) {
+      if (!drain_messages(expiration.deadline) || !this->running_state()) {
+        break;
+      }
+    }
+    if (!this->running_state()) return;
+    this->dispatch_timer(expiration.id, expiration.deadline, now_,
+                         expiration.cycles);
+  }
 
   void on_register(const Registration& registration) {
     cursors_.resize(registration.id + 1);
