@@ -243,6 +243,149 @@ TEST_F(RecorderTest, SerializeRecordEmitsTheStudioContract) {
   EXPECT_NE(SerializeRecord(ctx, r).find("\"truth\":null"), std::string::npos);
 }
 
+// Every sidecar field survives SerializeRecord then ParseRecord. Each field
+// holds its own value (no two equal, none a default; doubles exact in %.17g)
+// so a key read into its neighbour fails, and the pairs a swap in both the
+// writer and the reader would hide (fx/fy, cx/cy, width/height, roll/pitch,
+// x/y) are also checked in the text, each value under its own key, as
+// Studio and the robot's tools read the file. CameraIntrinsics'
+// image_width and image_height are not in the sidecar; its width and height
+// are.
+TEST_F(RecorderTest, SidecarRoundTripsEveryFieldUnderItsOwnKey) {
+  CameraContext ctx;
+  ctx.camera = "front_left";
+  ctx.width = 1280;
+  ctx.height = 800;
+  ctx.intrinsics = {.fx = 612.5,
+                    .fy = 611.25,
+                    .cx = 321.75,
+                    .cy = 243.125,
+                    .k1 = 0.0625,
+                    .k2 = -0.03125,
+                    .p1 = 0.0078125,
+                    .p2 = -0.00390625,
+                    .k3 = 0.015625};
+  ctx.mounting = {.x_m = 0.375,
+                  .y_m = -0.1875,
+                  .z_m = 0.5625,
+                  .roll_rad = 0.046875,
+                  .pitch_rad = -0.21875,
+                  .yaw_rad = 1.5};
+  ctx.detector = {.backend = "metal",
+                  .decimate = 1.75,
+                  .threads = 3,
+                  .sigma = 0.8125,
+                  .refine_edges = false,
+                  .hamming_threshold = 2,
+                  .min_decision_margin = 42.5};
+  FrameRecord rec;
+  rec.capture_ns = 98765432123456789u;
+  rec.reason = "rejected";
+  rec.detections.push_back({.tag_id = 11,
+                            .hamming = 1,
+                            .decision_margin = 37.5,
+                            .corners_px = {10.5f, 20.25f, 30.75f, 40.125f,
+                                           50.5f, 60.25f, 70.75f, 80.125f},
+                            .valid = false,
+                            .reprojection_error_px = 2.25,
+                            .ambiguity = 0.4375,
+                            .reject_reason = "ambiguity"});
+  rec.detections.push_back({.tag_id = 23,
+                            .hamming = 0,
+                            .decision_margin = 88.5,
+                            .corners_px = {110.5f, 120.25f, 130.75f, 140.125f,
+                                           150.5f, 160.25f, 170.75f, 180.125f},
+                            .valid = true,
+                            .reprojection_error_px = 0.3125,
+                            .ambiguity = 0.15625,
+                            .reject_reason = std::nullopt});
+  rec.observation = {.valid = true,
+                     .x_m = 3.25,
+                     .y_m = 5.75,
+                     .yaw_rad = -2.5,
+                     .x_std_m = 0.09375,
+                     .y_std_m = 0.109375,
+                     .yaw_std_rad = 0.140625,
+                     .tag_count = 4};
+  rec.truth = TruthRecord{3.125, 5.875, -2.4375};
+
+  const std::string json = SerializeRecord(ctx, rec);
+  for (const char* key_value :
+       {"\"fx\":612.5", "\"fy\":611.25", "\"cx\":321.75", "\"cy\":243.125",
+        "\"width\":1280", "\"height\":800", "\"roll_rad\":0.046875",
+        "\"pitch_rad\":-0.21875", "\"x_m\":0.375", "\"y_m\":-0.1875",
+        "\"x_m\":3.25", "\"y_m\":5.75", "\"x_std_m\":0.09375",
+        "\"y_std_m\":0.109375", "\"x_m\":3.125", "\"y_m\":5.875"}) {
+    EXPECT_NE(json.find(key_value), std::string::npos)
+        << key_value << " not in " << json;
+  }
+
+  CameraContext c;
+  FrameRecord r;
+  std::string error;
+  ASSERT_TRUE(ParseRecord(json, &c, &r, &error)) << error;
+  EXPECT_EQ(c.camera, ctx.camera);
+  EXPECT_EQ(c.width, ctx.width);
+  EXPECT_EQ(c.height, ctx.height);
+  EXPECT_EQ(c.intrinsics.fx, ctx.intrinsics.fx);
+  EXPECT_EQ(c.intrinsics.fy, ctx.intrinsics.fy);
+  EXPECT_EQ(c.intrinsics.cx, ctx.intrinsics.cx);
+  EXPECT_EQ(c.intrinsics.cy, ctx.intrinsics.cy);
+  EXPECT_EQ(c.intrinsics.k1, ctx.intrinsics.k1);
+  EXPECT_EQ(c.intrinsics.k2, ctx.intrinsics.k2);
+  EXPECT_EQ(c.intrinsics.p1, ctx.intrinsics.p1);
+  EXPECT_EQ(c.intrinsics.p2, ctx.intrinsics.p2);
+  EXPECT_EQ(c.intrinsics.k3, ctx.intrinsics.k3);
+  EXPECT_EQ(c.mounting.x_m, ctx.mounting.x_m);
+  EXPECT_EQ(c.mounting.y_m, ctx.mounting.y_m);
+  EXPECT_EQ(c.mounting.z_m, ctx.mounting.z_m);
+  EXPECT_EQ(c.mounting.roll_rad, ctx.mounting.roll_rad);
+  EXPECT_EQ(c.mounting.pitch_rad, ctx.mounting.pitch_rad);
+  EXPECT_EQ(c.mounting.yaw_rad, ctx.mounting.yaw_rad);
+  EXPECT_EQ(c.detector.backend, ctx.detector.backend);
+  EXPECT_EQ(c.detector.decimate, ctx.detector.decimate);
+  EXPECT_EQ(c.detector.threads, ctx.detector.threads);
+  EXPECT_EQ(c.detector.sigma, ctx.detector.sigma);
+  EXPECT_EQ(c.detector.refine_edges, ctx.detector.refine_edges);
+  EXPECT_EQ(c.detector.hamming_threshold, ctx.detector.hamming_threshold);
+  EXPECT_EQ(c.detector.min_decision_margin, ctx.detector.min_decision_margin);
+  EXPECT_EQ(r.capture_ns, rec.capture_ns);
+  EXPECT_EQ(r.reason, rec.reason);
+  ASSERT_EQ(r.detections.size(), rec.detections.size());
+  for (std::size_t i = 0; i < rec.detections.size(); ++i) {
+    SCOPED_TRACE("detection " + std::to_string(i));
+    const DetectionRecord& want = rec.detections[i];
+    const DetectionRecord& got = r.detections[i];
+    EXPECT_EQ(got.tag_id, want.tag_id);
+    EXPECT_EQ(got.hamming, want.hamming);
+    EXPECT_EQ(got.decision_margin, want.decision_margin);
+    EXPECT_EQ(got.corners_px, want.corners_px);
+    EXPECT_EQ(got.valid, want.valid);
+    EXPECT_EQ(got.reprojection_error_px, want.reprojection_error_px);
+    EXPECT_EQ(got.ambiguity, want.ambiguity);
+    EXPECT_EQ(got.reject_reason, want.reject_reason);
+  }
+  EXPECT_EQ(r.observation.valid, rec.observation.valid);
+  EXPECT_EQ(r.observation.x_m, rec.observation.x_m);
+  EXPECT_EQ(r.observation.y_m, rec.observation.y_m);
+  EXPECT_EQ(r.observation.yaw_rad, rec.observation.yaw_rad);
+  EXPECT_EQ(r.observation.x_std_m, rec.observation.x_std_m);
+  EXPECT_EQ(r.observation.y_std_m, rec.observation.y_std_m);
+  EXPECT_EQ(r.observation.yaw_std_rad, rec.observation.yaw_std_rad);
+  EXPECT_EQ(r.observation.tag_count, rec.observation.tag_count);
+  ASSERT_TRUE(r.truth.has_value());
+  EXPECT_EQ(r.truth->x_m, rec.truth->x_m);
+  EXPECT_EQ(r.truth->y_m, rec.truth->y_m);
+  EXPECT_EQ(r.truth->yaw_rad, rec.truth->yaw_rad);
+
+  // No detections and no truth round-trip as empty and absent.
+  rec.detections.clear();
+  rec.truth.reset();
+  ASSERT_TRUE(ParseRecord(SerializeRecord(ctx, rec), &c, &r, &error)) << error;
+  EXPECT_TRUE(r.detections.empty());
+  EXPECT_FALSE(r.truth.has_value());
+}
+
 TEST_F(RecorderTest, RateLimitsSampledAndRejectedIndependently) {
   FrameRecorder::Options opts;
   opts.output_dir = dir_;
