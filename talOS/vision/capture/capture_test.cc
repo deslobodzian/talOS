@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <sys/resource.h>
 
 #include <algorithm>
 #include <atomic>
@@ -993,6 +994,15 @@ TEST(Capture, LinuxControlsRejectNonFiniteAndHugeFiniteValues) {
   }
 }
 
+// The nice value this test process started at, read before any test runs.
+// Started at kBackgroundNice or above (`nice -n 10`), every thread is
+// background from its creation, so a thread lowering itself is not seen.
+const int kStartNice = []() noexcept {
+  errno = 0;
+  const int nice = ::getpriority(PRIO_PROCESS, 0);
+  return errno == 0 ? nice : 0;
+}();
+
 // REQ-RT-10: the capture thread runs below every loop thread. Start() may be
 // called from a node's SCHED_FIFO loop thread, whose policy a new thread
 // inherits, so the thread lowers itself before it touches the device: its
@@ -1004,6 +1014,12 @@ TEST(Capture, LinuxCaptureThreadRunsAtBackgroundPriority) {
   std::thread baseline{
       [&] { plain_thread_background = talos::process::ThreadIsBackground(); }};
   baseline.join();
+  if (plain_thread_background &&
+      kStartNice >= talos::process::kBackgroundNice) {
+    GTEST_SKIP() << "the process started at nice " << kStartNice
+                 << ", already background: the capture thread lowering "
+                    "itself cannot be seen";
+  }
   ASSERT_FALSE(plain_thread_background)
       << "fresh std::thread already runs at background priority";
 

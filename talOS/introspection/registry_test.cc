@@ -55,6 +55,15 @@ using registry_test::kCountSchema;
 using registry_test::Registry;
 using registry_test::temp_registry;
 
+// The nice value this test process started at, read before any test runs.
+// Started at kBackgroundNice or above (`nice -n 10`), every thread is
+// background from its creation, so a thread lowering itself is not seen.
+const int kStartNice = []() noexcept {
+  errno = 0;
+  const int nice = ::getpriority(PRIO_PROCESS, 0);
+  return errno == 0 ? nice : 0;
+}();
+
 // Always reap children, including on an assertion failure while one is stopped.
 class Children {
  public:
@@ -1711,6 +1720,11 @@ TEST_F(Registry, ReporterThreadRunsAsBackground) {
   std::thread baseline{
       [&] { plain_thread_background = process::ThreadIsBackground(); }};
   baseline.join();
+  if (plain_thread_background && kStartNice >= process::kBackgroundNice) {
+    GTEST_SKIP() << "the process started at nice " << kStartNice
+                 << ", already background: the helper lowering itself "
+                    "cannot be seen";
+  }
   ASSERT_FALSE(plain_thread_background)
       << "fresh std::thread already runs at background priority";
   event::RealtimeEventLoop<> loop;
@@ -1807,6 +1821,11 @@ TEST_F(Registry, ReporterConstructionHeartbeatRunsAsBackground) {
     lowered_seen = TaskIsBackground(self);
   }};
   baseline.join();
+  if (plain && kStartNice >= process::kBackgroundNice) {
+    GTEST_SKIP() << "the process started at nice " << kStartNice
+                 << ", already background: the heartbeat thread lowering "
+                    "itself cannot be seen";
+  }
   ASSERT_FALSE(plain)
       << "fresh std::thread already runs at background priority";
   ASSERT_FALSE(plain_seen);
