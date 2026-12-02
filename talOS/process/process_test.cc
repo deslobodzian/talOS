@@ -36,6 +36,41 @@
 #include <sched.h>
 #endif
 
+#if defined(__linux__)
+#include <sys/syscall.h>
+
+#include <mutex>
+
+namespace {
+// Every sched_setscheduler call in this binary, with the kernel's answer: on
+// a host that refuses SCHED_FIFO, the policy ConfigureRealtime asked for is
+// observable only here, since the thread's own policy does not change.
+struct SchedAttempt {
+  pid_t pid;
+  int policy;
+  int priority;
+  int error;  // 0 when the kernel granted it
+};
+std::mutex sched_attempts_mutex;
+std::vector<SchedAttempt> sched_attempts;
+}  // namespace
+
+// Link seam: this definition takes the place of glibc's wrapper for every
+// caller in the test binary, records the call and makes the same system call.
+extern "C" int sched_setscheduler(pid_t pid, int policy,
+                                  const sched_param* param) noexcept {
+  const long result = ::syscall(SYS_sched_setscheduler, pid, policy, param);
+  const int error = result == 0 ? 0 : errno;
+  {
+    const std::lock_guard lock{sched_attempts_mutex};
+    sched_attempts.push_back(
+        {pid, policy, param != nullptr ? param->sched_priority : -1, error});
+  }
+  errno = error;
+  return static_cast<int>(result);
+}
+#endif
+
 namespace talos::process {
 namespace {
 
@@ -478,15 +513,38 @@ TEST(ProcessTest, RealtimeRequestFollowsSimulationUnlessTheEnvironmentSays) {
 // on the memory steps where the OS allows them: a host that grants the policy
 // here also grants the stack lock (no rings are mapped), so a memory step
 // that always failed would break the first equality. An unprivileged Linux
-// host refuses SCHED_FIFO, which exercises the refusal.
+// host refuses SCHED_FIFO, which exercises the refusal; on Linux the test
+// also sees the call itself (the sched_setscheduler seam above), so an
+// implementation that reported a refusal without asking the kernel, or asked
+// for another policy or priority, fails on any host.
 // REQ-RT-08, REQ-RT-09
 TEST(ProcessTest, RealtimeReportsWhatTheOsGrantedForEveryTier) {
   ::unsetenv("TALOS_REALTIME");
   static_assert(noexcept(ConfigureRealtime(RealtimeOptions{})));
   for (const LoopTier tier :
        {LoopTier::kObserver, LoopTier::kControl, LoopTier::kBridge}) {
+#if defined(__linux__)
+    {
+      const std::lock_guard lock{sched_attempts_mutex};
+      sched_attempts.clear();
+    }
+#endif
     const Outcome outcome = ConfigureOnFreshThread(tier);
     const RealtimeOutcome& returned = outcome.returned;
+#if defined(__linux__)
+    {
+      const std::lock_guard lock{sched_attempts_mutex};
+      ASSERT_EQ(sched_attempts.size(), 1u) << TierName(tier);
+      const SchedAttempt& attempt = sched_attempts.front();
+      EXPECT_EQ(attempt.pid, 0) << TierName(tier);  // the calling thread
+      EXPECT_EQ(attempt.policy, SCHED_FIFO | SCHED_RESET_ON_FORK)
+          << TierName(tier);
+      EXPECT_EQ(attempt.priority, PolicyFor({.tier = tier}).fifo_priority)
+          << TierName(tier);
+      EXPECT_EQ(attempt.error != 0, (returned.refused & kStepPolicy) != 0)
+          << TierName(tier) << ": " << std::strerror(attempt.error);
+    }
+#endif
     EXPECT_EQ(returned.tier, tier);
     EXPECT_TRUE(returned.requested);
     EXPECT_EQ((returned.refused & kStepPolicy) == 0, outcome.applied)
