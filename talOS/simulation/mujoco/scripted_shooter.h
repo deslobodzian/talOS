@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iosfwd>
 #include <memory>
 #include <span>
 #include <string>
@@ -50,10 +51,10 @@ class ScriptedShooters final : public WorldRules {
 
   explicit ScriptedShooters(std::vector<Shooter> shooters);
 
-  // Resets per-run state (`shots()`, `blocked_exits()`, last-launch
-  // tracking) and sizes the per-body state; refuses out-of-range indices,
-  // non-positive/non-finite parameters, or an exit inside its own inlet at
-  // the current pose (every launch would launch again).
+  // Resets per-run state (`shots()`, `blocked_exits()`, last-launch and
+  // hold tracking) and sizes the per-body state; refuses out-of-range
+  // indices, non-positive/non-finite parameters, or an exit inside its own
+  // inlet at the current pose (every launch would launch again).
   void Attach(const mjModel_& model, mjData_& data) override;
   bool AfterStep(mjModel_& model, mjData_& data, uint64_t step,
                  const MatchInput& input) override;
@@ -67,6 +68,16 @@ class ScriptedShooters final : public WorldRules {
   // overlap a geom it collides with off the shooter's robot (a field element,
   // the floor, another body), counted once per shooter, body and step.
   uint64_t blocked_exits() const { return blocked_exits_; }
+
+  // The console report of held launches (README.md "Scripted shooter"):
+  // writes to `log` one line for each shooter whose launches began to wait
+  // on the world at the exit since the last call (a hold: consecutive steps
+  // in which the exit check held one of its bodies), naming the body, the
+  // geom it would overlap and the step it began, and one line when the hold
+  // has ended, saying whether the shooter launched in the step it ended. The
+  // gateway calls it after each tick, outside the steps, so a hold that
+  // lasts many ticks is reported once. Writes nothing when nothing changed.
+  void ReportHolds(const mjModel_& model, std::ostream& log);
 
  private:
   // A free body the shooters may launch, at Attach.
@@ -94,17 +105,36 @@ class ScriptedShooters final : public WorldRules {
     uint64_t step{};
   };
 
+  // A shooter's hold on the world at its exit, and what ReportHolds wrote
+  // of it.
+  struct Hold {
+    bool held{false};  // in the last step
+    uint64_t holds{};  // holds begun so far
+    // The body id it held last, and the geom id that body would overlap
+    // (-1: a pose that is not finite).
+    int body{-1};
+    int geom{-1};
+    uint64_t since_step{};
+    uint64_t end_step{};         // the step the last hold ended in
+    bool ended_launched{false};  // the shooter launched in that step
+    uint64_t reported_holds{};
+    bool reported_open{false};  // its last hold reported, its end not yet
+  };
+
   // Launches `body` from `shooter` unless the flywheel is not turning forward,
   // another body is still at the exit, it would meet `leader` (a bodies_
   // index; -1: none to space from) in flight, or its geoms at the exit would
-  // overlap the world (counted in blocked_exits_). True when it launched.
+  // overlap the world (counted in blocked_exits_; `blocked_geom` set to the
+  // geom it would overlap, -1 for a pose that is not finite, else left
+  // alone). True when it launched.
   bool Launch(const mjModel_& model, mjData_& data, const Shooter& shooter,
-              const Body& body, int leader);
+              const Body& body, int leader, int& blocked_geom);
 
   std::vector<Shooter> shooters_;
   std::vector<Body> bodies_;
   std::vector<LaunchMark> launched_;  // by bodies_ entry
   std::vector<Last> last_;            // by shooters_ entry
+  std::vector<Hold> holds_;           // by shooters_ entry
   uint64_t shots_{};
   uint64_t blocked_exits_{};
 };

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -244,16 +245,19 @@ bool MeetsInFlight(const mjModel& m, const mjData& d, int leader_qpos,
 // before returning; it uses only the arena's stack besides. Nothing else of
 // the world is written, and the next step recomputes every geom's pose from
 // qpos anyway. Called only when a launch is otherwise due, not every step.
-bool ExitOverlapsWorld(const mjModel& m, mjData& d, int robot_root, int body,
-                       const mjtNum* exit) {
+// Returns the geom it would overlap, kNoOverlap when none, or kNotFinite.
+constexpr int kNoOverlap = -2;
+constexpr int kNotFinite = -1;
+int ExitOverlapsWorld(const mjModel& m, mjData& d, int robot_root, int body,
+                      const mjtNum* exit) {
   if ((m.opt.disableflags & (mjDSBL_CONTACT | mjDSBL_CONSTRAINT)) != 0) {
-    return false;  // nothing would push the body out
+    return kNoOverlap;  // nothing would push the body out
   }
   const mjtNum* origin = At(d.xpos, 3, body);
-  if (!IsFinite(origin, 3) || !IsFinite(exit, 3)) return true;
+  if (!IsFinite(origin, 3) || !IsFinite(exit, 3)) return kNotFinite;
   const int first = m.body_geomadr[body];
   const int count = m.body_geomnum[body];
-  if (first < 0 || count <= 0) return false;
+  if (first < 0 || count <= 0) return kNoOverlap;
   for (int own = first; own < first + count && own < m.ngeom; ++own) {
     const int type = m.geom_contype[own];
     const int affinity = m.geom_conaffinity[own];
@@ -262,11 +266,11 @@ bool ExitOverlapsWorld(const mjModel& m, mjData& d, int robot_root, int body,
     const std::array<mjtNum, 3> saved = {pose[0], pose[1], pose[2]};
     std::array<mjtNum, 3> moved{};
     for (int k = 0; k < 3; ++k) moved[k] = saved[k] + (exit[k] - origin[k]);
-    if (!IsFinite(moved.data(), 3)) return true;
+    if (!IsFinite(moved.data(), 3)) return kNotFinite;
     const mjtNum own_bound = m.geom_rbound[own];
-    bool overlaps = false;
+    int overlaps = kNoOverlap;
     for (int k = 0; k < 3; ++k) pose[k] = moved[k];
-    for (int other = 0; other < m.ngeom && !overlaps; ++other) {
+    for (int other = 0; other < m.ngeom && overlaps == kNoOverlap; ++other) {
       const int other_body = m.geom_bodyid[other];
       if (other_body == body || m.body_rootid[other_body] == robot_root) {
         continue;
@@ -285,18 +289,22 @@ bool ExitOverlapsWorld(const mjModel& m, mjData& d, int robot_root, int body,
         const mjtNum dz = centre[2] - moved[2];
         if (dx * dx + dy * dy + dz * dz > reach * reach) continue;
       }
-      overlaps = mj_geomDistance(&m, &d, own, other, 0.0, nullptr) < 0.0;
+      if (mj_geomDistance(&m, &d, own, other, 0.0, nullptr) < 0.0) {
+        overlaps = other;
+      }
     }
     for (int k = 0; k < 3; ++k) pose[k] = saved[k];
-    if (overlaps) return true;
+    if (overlaps != kNoOverlap) return overlaps;
   }
-  return false;
+  return kNoOverlap;
 }
 
 }  // namespace
 
 ScriptedShooters::ScriptedShooters(std::vector<Shooter> shooters)
-    : shooters_(std::move(shooters)), last_(shooters_.size()) {}
+    : shooters_(std::move(shooters)),
+      last_(shooters_.size()),
+      holds_(shooters_.size()) {}
 
 void ScriptedShooters::Attach(const mjModel& model, mjData& data) {
   for (const Shooter& shooter : shooters_) {
@@ -395,6 +403,7 @@ void ScriptedShooters::Attach(const mjModel& model, mjData& data) {
   bodies_ = std::move(bodies);
   launched_.assign(bodies_.size(), LaunchMark{});
   last_.assign(shooters_.size(), Last{});
+  holds_.assign(shooters_.size(), Hold{});
   shots_ = 0;
   blocked_exits_ = 0;
 }
@@ -405,6 +414,9 @@ bool ScriptedShooters::AfterStep(mjModel& model, mjData& data, uint64_t step,
       model.opt.timestep > 0.0 && std::isfinite(model.opt.timestep);
   for (std::size_t s = 0; s < shooters_.size(); ++s) {
     const Shooter& shooter = shooters_[s];
+    int held_body = -1;
+    int held_geom = kNotFinite;
+    bool launched = false;
     for (std::size_t i = 0; i < bodies_.size(); ++i) {
       const Body& body = bodies_[i];
       // A body launched this step (by any shooter) waits for the next.
@@ -422,19 +434,82 @@ bool ScriptedShooters::AfterStep(mjModel& model, mjData& data, uint64_t step,
             static_cast<double>(step - last_[s].step) * model.opt.timestep;
         if (since_s < kMaxSpacingWaitS) leader = last_[s].body;
       }
-      if (Launch(model, data, shooter, body, leader)) {
+      int blocked_geom = kNoOverlap;
+      if (Launch(model, data, shooter, body, leader, blocked_geom)) {
         launched_[i] = LaunchMark{true, step};
         last_[s] = Last{static_cast<int>(i), step};
         ++shots_;
+        launched = true;
+      } else if (blocked_geom != kNoOverlap) {
+        held_body = body.body;
+        held_geom = blocked_geom;
       }
+    }
+    // A hold lasts while some body waits on the world at the exit.
+    Hold& hold = holds_[s];
+    if (held_body >= 0) {
+      if (!hold.held) {
+        hold.held = true;
+        ++hold.holds;
+        hold.since_step = step;
+      }
+      hold.body = held_body;
+      hold.geom = held_geom;
+    } else if (hold.held) {
+      hold.held = false;
+      hold.end_step = step;
+      hold.ended_launched = launched;
     }
   }
   return true;
 }
 
+void ScriptedShooters::ReportHolds(const mjModel& model, std::ostream& log) {
+  bool wrote = false;
+  for (std::size_t s = 0; s < shooters_.size(); ++s) {
+    Hold& hold = holds_[s];
+    const std::string& motor = shooters_[s].motor;
+    const std::string body = hold.body >= 0 && hold.body < model.nbody
+                                 ? NameOf(model, mjOBJ_BODY, hold.body)
+                                 : std::string();
+    if (hold.holds != hold.reported_holds) {
+      // A hold began since the last report (one that also ended is
+      // reported as ended below); an open one it replaced ended unseen.
+      log << "scripted shooter '" << motor << "': launch held from step "
+          << hold.since_step << ": body '"
+          << (body.empty() ? std::to_string(hold.body) : body)
+          << "' at the exit would overlap ";
+      if (hold.geom >= 0 && hold.geom < model.ngeom) {
+        const std::string geom = NameOf(model, mjOBJ_GEOM, hold.geom);
+        log << "geom '" << (geom.empty() ? std::to_string(hold.geom) : geom)
+            << "'";
+      } else {
+        log << "the world (a pose that is not finite)";
+      }
+      if (hold.holds - hold.reported_holds > 1) {
+        log << " (" << hold.holds - hold.reported_holds
+            << " holds since the last report)";
+      }
+      log << "; it waits until the exit is clear\n";
+      hold.reported_holds = hold.holds;
+      hold.reported_open = true;
+      wrote = true;
+    }
+    if (hold.reported_open && !hold.held) {
+      log << "scripted shooter '" << motor << "': launch hold ended at step "
+          << hold.end_step << " after " << hold.end_step - hold.since_step
+          << " steps; the shooter "
+          << (hold.ended_launched ? "launched" : "has not launched") << '\n';
+      hold.reported_open = false;
+      wrote = true;
+    }
+  }
+  if (wrote) log << std::flush;
+}
+
 bool ScriptedShooters::Launch(const mjModel& model, mjData& data,
                               const Shooter& shooter, const Body& body,
-                              int leader) {
+                              int leader, int& blocked_geom) {
   // A flywheel at rest or turning backward launches nothing: the body stays
   // where the contacts hold it, and goes when the flywheel turns forward.
   // Forward is the joint's positive direction, the motor's too: an actuator
@@ -514,7 +589,10 @@ bool ScriptedShooters::Launch(const mjModel& model, mjData& data,
   // Not into the world: it waits while its geoms at the exit would overlap
   // one it collides with off this robot (a field element over a robot driving
   // under it, the floor), which MuJoCo would throw it out of.
-  if (ExitOverlapsWorld(model, data, shooter.robot_root, body.body, exit)) {
+  if (const int geom =
+          ExitOverlapsWorld(model, data, shooter.robot_root, body.body, exit);
+      geom != kNoOverlap) {
+    blocked_geom = geom;
     ++blocked_exits_;
     return false;
   }

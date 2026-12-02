@@ -21,6 +21,7 @@
 #include <memory>
 #include <numbers>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -554,6 +555,93 @@ TEST(ScriptedShooter, WaitsWhileTheExitIsInsideATrenchArm) {
   ASSERT_TRUE(plant->Step(1, {})) << plant->failure();
   EXPECT_EQ(shooters.shots(), 1u);
   EXPECT_EQ(shooters.blocked_exits(), 21u);
+}
+
+// The lines of `log`, each without its newline.
+std::vector<std::string> Lines(const std::string& log) {
+  std::vector<std::string> lines;
+  std::size_t start = 0;
+  while (start < log.size()) {
+    const std::size_t end = log.find('\n', start);
+    if (end == std::string::npos) {
+      lines.push_back(log.substr(start));
+      break;
+    }
+    lines.push_back(log.substr(start, end - start));
+    start = end + 1;
+  }
+  return lines;
+}
+
+std::vector<std::string> Report(ScriptedShooters& shooters,
+                                const MujocoPlant& plant) {
+  std::ostringstream log;
+  shooters.ReportHolds(*plant.model(), log);
+  return Lines(log.str());
+}
+
+// REQ-DEV-39: a launch the world holds at the exit is reported, once per
+// hold however many ticks it lasts: the gateway's report after a tick names
+// the shooter, the body, the geom and the step the hold began; later reports
+// while it lasts write nothing; the one after the launch that ends it says
+// it ended and launched. A second hold of the same body is reported again.
+TEST(ScriptedShooter, ReportsEachHoldOnceAndItsEnd) {
+  constexpr double kArmThickness = 4.0 * 0.0254;
+  const Vec3 arm_centre = {kExitAt[0], 0.0,
+                           kExitAt[2] - 0.048 + kArmThickness / 2.0};
+  auto plant = Make("hold_report", Robot(false),
+                    Field(Ball("ball", {0.0, 0.0, 0.8}, true) +
+                          FieldBox("trench_arm", arm_centre,
+                                   {0.08, 0.5, kArmThickness / 2.0})));
+  std::unique_ptr<WorldRules> rules;
+  ScriptedShooters& shooters = Attach(*plant, rules);
+  mjModel* m = const_cast<mjModel*>(plant->model());
+  mjData* d = Writable(*plant);
+  d->qvel[Dof(m, "flywheel_joint")] = 300.0;
+  const int arm = mj_name2id(m, mjOBJ_GEOM, "trench_arm");
+
+  ASSERT_TRUE(plant->Step(20, {})) << plant->failure();
+  std::vector<std::string> lines = Report(shooters, *plant);
+  ASSERT_EQ(lines.size(), 1u);
+  EXPECT_NE(lines[0].find("scripted shooter 'flywheel'"), std::string::npos)
+      << lines[0];
+  EXPECT_NE(lines[0].find("'ball'"), std::string::npos) << lines[0];
+  EXPECT_NE(lines[0].find("'trench_arm'"), std::string::npos) << lines[0];
+  EXPECT_NE(lines[0].find("step 1"), std::string::npos) << lines[0];
+  EXPECT_EQ(shooters.shots(), 0u);
+
+  // Still held: nothing more, tick after tick.
+  for (int tick = 0; tick < 3; ++tick) {
+    ASSERT_TRUE(plant->Step(5, {})) << plant->failure();
+    EXPECT_TRUE(Report(shooters, *plant).empty()) << "tick " << tick;
+  }
+  EXPECT_EQ(shooters.shots(), 0u);
+
+  // The arm lifted clear: the ball goes, and the report says the hold ended.
+  m->geom_pos[3 * arm + 2] += 1.0;
+  ASSERT_TRUE(plant->Step(1, {})) << plant->failure();
+  EXPECT_EQ(shooters.shots(), 1u);
+  lines = Report(shooters, *plant);
+  ASSERT_EQ(lines.size(), 1u);
+  EXPECT_NE(lines[0].find("ended"), std::string::npos) << lines[0];
+  EXPECT_NE(lines[0].find("launched"), std::string::npos) << lines[0];
+  EXPECT_EQ(lines[0].find("not launched"), std::string::npos) << lines[0];
+  EXPECT_TRUE(Report(shooters, *plant).empty());
+
+  // The arm back and the ball back in the inlet at rest: a second hold.
+  m->geom_pos[3 * arm + 2] -= 1.0;
+  const int joint = m->body_jntadr[mj_name2id(m, mjOBJ_BODY, "ball")];
+  mjtNum* q = d->qpos + m->jnt_qposadr[joint];
+  q[0] = 0.0;
+  q[1] = 0.0;
+  q[2] = 0.8;
+  std::fill_n(d->qvel + m->jnt_dofadr[joint], 6, 0.0);
+  ASSERT_TRUE(plant->Step(3, {})) << plant->failure();
+  EXPECT_EQ(shooters.shots(), 1u);
+  lines = Report(shooters, *plant);
+  ASSERT_EQ(lines.size(), 1u);
+  EXPECT_NE(lines[0].find("'trench_arm'"), std::string::npos) << lines[0];
+  EXPECT_TRUE(Report(shooters, *plant).empty());
 }
 
 // REQ-DEV-39: the boundary, on both sides, is the body's radius: a box whose

@@ -390,7 +390,13 @@ actuator order, bodies in index order:
   `<pair>` are not consulted, and with contacts or constraints disabled
   nothing holds it. The check runs only when a launch is otherwise due,
   writes nothing it does not restore, and each step a body waits for it
-  counts in `ScriptedShooters::blocked_exits()`;
+  counts in `ScriptedShooters::blocked_exits()`. A hold (the steps in a row
+  in which it holds one of a shooter's bodies) is reported on the gateway's
+  console once, after the tick it began in: `scripted shooter '<motor>':
+  launch held from step <n>: body '<body>' at the exit would overlap geom
+  '<geom>'; ...`, and once more after the tick it ended in, saying whether
+  the shooter launched in that step (`ScriptedShooters::ReportHolds`), so a
+  simulated match that scores less for it says why;
 - a body is launched at most once per step, whichever shooter took it.
 
 A body of the flywheel's own robot (its free root) is never launched, and
@@ -450,7 +456,8 @@ flywheel's loss; never launches the robot; waits for a forward flywheel, a
 clear exit and an exit clear of the world (inside a TRENCH arm, under the
 floor, a radius from a box or the floor to 1 µm either side, ignoring the
 robot's own geoms and visuals) without writing to the world while it
-waits; refuses each partial contract; and repeats bit for bit with
+waits, reporting each such hold once and its end; refuses each partial
+contract; and repeats bit for bit with
 no allocation. `gateway_differential_test` runs a
 bound motor against the analytic model, tick for tick through two
 `Gateway`s, with the bounds above. `gateway_bit_identity_test` (REQ-DEV-37)

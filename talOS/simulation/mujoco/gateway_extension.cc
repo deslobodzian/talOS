@@ -165,7 +165,7 @@ void MujocoGatewayExtension::Configure(
   // references), and commit only once every check and publisher succeeds.
   std::vector<std::unique_ptr<WorldRules>> new_rules;
   std::unique_ptr<GameRules> new_game;
-  const ScriptedShooters* new_shooters = nullptr;
+  ScriptedShooters* new_shooters = nullptr;
   std::unique_ptr<MujocoPlant> new_plant =
       MakePlant(PlantModel{.field_xml = field_xml,
                            .robot_xml = model.robot_model,
@@ -402,6 +402,9 @@ void MujocoGatewayExtension::AfterTick(uint64_t now_us) {
     throw std::runtime_error("mujoco_gateway: " + std::string(failure));
   }
   PublishMatch(now_us);
+  if (shooters_ != nullptr && options_.log != nullptr) {
+    shooters_->ReportHolds(*plant_->model(), *options_.log);
+  }
   if (ticks_ % pieces_every_ == 0) PublishPieces(now_us);
   ++ticks_;
   const auto& time = backend_->plant_time();
