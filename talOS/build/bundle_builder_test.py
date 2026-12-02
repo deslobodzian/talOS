@@ -1266,7 +1266,7 @@ class BundleBuilderTest(unittest.TestCase):
             self.assertFalse(os.path.exists(
                 os.path.join(work_dir, "bazel-bin", "external", "local.txt")))
 
-    # REQ-DEV-30: sim() installs signal handlers before Popen,
+    # sim() installs signal handlers before Popen,
     # forwards SIGHUP unless SIG_IGN, and returns 128 + (-rc) for signal exits.
     def test_launcher_runner_sim_signal_handling_and_exit_codes(self):
         runner_path = runfiles.Create().Rlocation(
