@@ -12,8 +12,6 @@ against Python mirrors tick-for-tick and byte-for-byte across:
   spin-down, across a node stall too; RollerWithSensor), every field of
   their C ABI state struct that Python reads taking distinct values, and
   each enum read by name.
-
-REQ-CONTRACT-14
 """
 
 import ctypes

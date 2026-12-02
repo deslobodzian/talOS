@@ -206,11 +206,11 @@ def _is_int_enum(node):
     return False
 
 
-# REQ-CONTRACT-15: Python reaches talOS only through talOS/node_api and
-# reimplements no wire format, transport, or OS IPC boundary. The package
-# reads no file and no memory of its own (the C ABI does), so file and
-# buffer reads (array, io, pathlib, pickle, os beyond its path and
-# environment helpers, calls to open and memoryview, ctypes and int
+# The boundary of REQ-CONTRACT-15: Python reaches talOS only through
+# talOS/node_api and reimplements no wire format, transport, or OS IPC
+# boundary. The package reads no file and no memory of its own (the C ABI
+# does), so file and buffer reads (array, io, pathlib, pickle, os beyond its
+# path and environment helpers, calls to open and memoryview, ctypes and int
 # buffer constructors) are refused like a transport import: each is how a
 # module would read a shared-memory slot or decode a wire buffer itself.
 # This is a tripwire for accidents, not a sandbox: a name built at run time

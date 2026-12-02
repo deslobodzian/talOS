@@ -2,8 +2,6 @@
 disabled paths. The behaviour is the C++ classes', proven once in
 //talOS/mechanisms (docs/TESTING.md §4); this proves only that Python
 reaches it.
-
-REQ-SAFE-36, REQ-SAFE-37, REQ-SAFE-38 (the mechanisms' Python reach).
 """
 
 import unittest
@@ -124,6 +122,8 @@ class MechanismsTest(unittest.TestCase):
             self.sim.publish_target(msg, subsystem, "teleop", **fields)
             self.sim.step(0.005)
 
+    # REQ-SAFE-36: from Python, a PositionMechanism drives on a goal and
+    # nothing once its lane is stale.
     def test_position_mechanism_requests_and_state(self):
         self.hold(PositionTarget, "arm", 0.05, position_rot=0.25,
                   feedforward_v=0.5)
@@ -180,6 +180,8 @@ class MechanismsTest(unittest.TestCase):
         # Read in update() between clear_fault() and the mechanism's update().
         self.assertEqual(node.fault_after_clear, PositionFault.NONE)
 
+    # REQ-SAFE-37: from Python, a VelocityMechanism drives its goal while
+    # enabled and nothing once disabled.
     def test_velocity_mechanism_requests_and_state(self):
         self.hold(VelocityTarget, "shooter", 0.03, velocity_rps=60.0,
                   feedforward_v=1.5)
@@ -205,6 +207,8 @@ class MechanismsTest(unittest.TestCase):
         self.assertEqual(flywheel.phase, VelocityPhase.STOPPED)
         self.assertFalse(flywheel.at_speed)
 
+    # REQ-SAFE-38: from Python, a RollerWithSensor drives each phase's
+    # voltage while asked and nothing once the ask ends.
     def test_roller_with_sensor_requests_and_state(self):
         roller = self.intake.roller
         self.intake.command = RollerCommand.INTAKE

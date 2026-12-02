@@ -11,12 +11,6 @@ studio/tests/field_glb.test.ts REQ-DEV-42 1
 talOS/configuration/config_test.cc REQ-SAFE-26 1
 talOS/events/log/log_kill_test.cc REQ-OPS-31 1
 talOS/node/node_test.cc REQ-SAFE-14 1
-talOS/python/api_parity_test.py REQ-CONTRACT-15 1
-talOS/python/differential_parity_test.py REQ-CONTRACT-14 1
-talOS/python/mechanisms_test.py REQ-SAFE-36 1
-talOS/python/mechanisms_test.py REQ-SAFE-37 1
-talOS/python/mechanisms_test.py REQ-SAFE-38 1
-talOS/python/talos_test.py REQ-CONTRACT-44 1
 talOS/rtms/wake_test.cc REQ-RT-19 1
 talOS/simulation/mujoco/fields/rebuilt_2026/field_gltf_test.cc REQ-DEV-42 1
 talOS/simulation/mujoco/fields/rebuilt_2026/field_test.cc REQ-DEV-38 1

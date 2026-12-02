@@ -1238,6 +1238,8 @@ class Pilot:
 
 
 class DriverStationTest(unittest.TestCase):
+    # REQ-CONTRACT-44: an accepted out-of-range axis or POV reads in range
+    # in Python.
     def test_reads_what_sim_hardware_forwards(self):
         sim = Sim.from_toml(ROBOT_TOML)
         pilot = sim.add(Pilot, "planner")
@@ -1277,8 +1279,8 @@ class DriverStationTest(unittest.TestCase):
         with self.assertRaises(IndexError):
             ds.joystick(6)
 
-        # REQ-CONTRACT-44: an accepted out-of-range axis or POV reads in
-        # range through the C ABI, both sides of each bound.
+        # An accepted out-of-range axis or POV reads in range through the C
+        # ABI, both sides of each bound.
         hw.set_driver_station(
             enabled=True, teleop=True,
             joysticks=[Stick(axes=(40.0, -1.5, 1.0, -1.0, 0.5),
