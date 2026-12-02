@@ -1203,8 +1203,8 @@ class SanitizerReasonTest(unittest.TestCase):
     # REQ-DEV-46
     def test_a_reason_on_its_line_or_directly_above_passes(self):
         given = {
-            "same line": ('    tags = ["no_tsan"],  # one thread, a wall '
-                          'bound\n'),
+            "same line": ('    tags = ["no_tsan"],  # one thread, a '
+                          'wall-clock bound\n'),
             "above tags": ('    # A Python node cannot load the sanitizer\n'
                            '    # runtimes through ctypes.\n'
                            '    tags = [\n        "e2e",\n        "no_asan",\n'
@@ -1230,6 +1230,11 @@ class SanitizerReasonTest(unittest.TestCase):
         # starts; single-threaded; see above", has six.
         for name, tags in {
                 "two letters": '    tags = ["no_tsan"],  # ok\n',
+                "single letters": '    tags = ["no_tsan"],  # a b c d e\n',
+                "one word repeated": '    tags = ["no_tsan"],  # x x x x x\n',
+                "short words": '    tags = ["no_tsan"],  # it is so to be\n',
+                "the same long word": ('    tags = ["no_tsan"],  # slow slow '
+                                       'slow slow slow\n'),
                 "four words above": ('    # see the test above\n'
                                      '    tags = ["no_asan"],\n'),
         }.items():
@@ -1239,12 +1244,17 @@ class SanitizerReasonTest(unittest.TestCase):
                 self.assertEqual(seen, 1)
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn("gives no reason", problems[0])
-        # Five words pass, wrapped over lines as one block.
-        problems, _ = checker.check_sanitizer_reasons(
-            ["pkg/BUILD"], lambda _: sanitizer_build(
-                '    # Each spawn is two\n    # forks.\n'
-                '    tags = ["no_asan"],\n'))
-        self.assertEqual(problems, [])
+        # Five words pass, wrapped over lines as one block, and so do the
+        # tree's shortest reasons (talOS/launcher/BUILD, tools/BUILD).
+        for reason in ('    # Each spawn is two\n    # forks.\n',
+                       '    # Each spawn is two fork()s; see launcher_test.\n',
+                       '    # ~70 resolver starts; single-threaded; see '
+                       'above\n'):
+            with self.subTest(reason=reason):
+                problems, _ = checker.check_sanitizer_reasons(
+                    ["pkg/BUILD"], lambda _, r=reason: sanitizer_build(
+                        r + '    tags = ["no_asan"],\n'))
+                self.assertEqual(problems, [])
 
     # REQ-DEV-46
     def test_an_opt_out_built_from_parts_is_refused(self):

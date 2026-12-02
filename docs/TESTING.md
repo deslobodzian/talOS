@@ -515,7 +515,8 @@ the host can run it. It is never noise.
 5. **A sanitizer changes time, not truth.** A test that fails only under a
    sanitizer by timeout either has a wall-clock wait (wrong tier) or needs
    `no_asan`/`no_tsan`/`no_macos_sanitizer`, written as that literal, with
-   its reason, five words or more, in a comment on the tag's line or
+   its reason, five words or more (a word is two or more letters; three of
+   them different words of four or more), in a comment on the tag's line or
    directly above it (above the `tags` list that holds it included; the
    rule's own leading comment does not count). **[enforced:
    `tools/check_testing_rules.py` (CI lint job and `tools/prepush.sh` via

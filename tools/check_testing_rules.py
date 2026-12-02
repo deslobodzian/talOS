@@ -87,8 +87,9 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
 
 4. A sanitizer opt-out gives its reason (docs/TESTING.md §8.5): every
    `no_asan`, `no_tsan` or `no_macos_sanitizer` string in a tracked BUILD,
-   BUILD.bazel or .bzl file has a comment of five words or more on its
-   line or directly above it (above it in its tag list, or above the line
+   BUILD.bazel or .bzl file has a comment of five words or more (a word
+   is two or more letters; three of them different words of four or
+   more) on its line or directly above it (above it in its tag list, or above the line
    that opens the list, with only other items between). The rule's own
    leading comment does not count. A tag is written as its literal: a
    `+`, `%` or `.format` that can produce one, and a string that is its
@@ -2332,9 +2333,13 @@ def check_pid_names(files, read, baseline=None, test_build_files=None):
 
 
 SANITIZER_OPT_OUTS = frozenset({"no_asan", "no_tsan", "no_macos_sanitizer"})
-# A reason is prose: at least this many words. The tree's shortest,
-# "~70 resolver starts; single-threaded; see above", has six.
+# A reason is prose: at least _REASON_MIN_WORDS words (runs of two or more
+# letters), _REASON_MIN_LONG_WORDS of them different words of four or more
+# letters, so `# a b c d e` and `# slow slow slow slow slow` say nothing.
+# The tree's shortest, "~70 resolver starts; single-threaded; see above",
+# has six and five.
 _REASON_MIN_WORDS = 5
+_REASON_MIN_LONG_WORDS = 3
 # A string that is the first or last three or more characters of an
 # opt-out ("no_", "_tsan") is a piece of one.
 _OPT_OUT_FRAGMENTS = frozenset(
@@ -2364,8 +2369,12 @@ def _comments_by_line(path, text):
 
 
 def _has_reason(comment):
-    return comment is not None and len(
-        re.findall(r"[A-Za-z]+", comment)) >= _REASON_MIN_WORDS
+    if comment is None:
+        return False
+    words = re.findall(r"[A-Za-z]{2,}", comment)
+    return (len(words) >= _REASON_MIN_WORDS and
+            len({w.lower() for w in words if len(w) >= 4}) >=
+            _REASON_MIN_LONG_WORDS)
 
 
 def _formatted_pattern(template, field_re):
@@ -2436,10 +2445,10 @@ def _reason_above(number, comments, lines):
 def check_sanitizer_reasons(files, read):
     """docs/TESTING.md §8.5: a sanitizer opt-out tag (`no_asan`, `no_tsan`,
     `no_macos_sanitizer`) in a tracked BUILD, BUILD.bazel or .bzl file gives
-    its reason, of _REASON_MIN_WORDS words or more, in a comment on its own
-    line or directly above it: above it in its tag list, or above the
-    `tags = [` (or `NAME = [`) that opens the list, with only other items
-    between; a comment block wrapped over lines is read whole. A comment
+    its reason, of _REASON_MIN_WORDS words or more (_has_reason), in a
+    comment on its own line or directly above it: above it in its tag
+    list, or above the `tags = [` (or `NAME = [`) that opens the list,
+    with only other items between; a comment block wrapped over lines is read whole. A comment
     above the rule does not count: it describes the target, not the
     opt-out. A tag is written as its literal: a `+`, `%` or `.format` that
     can produce one, and a string that is its first or last three or more
