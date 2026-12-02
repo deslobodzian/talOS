@@ -1489,6 +1489,86 @@ homing_stall_us = 200000
   }
 }
 
+// Settling dates a velocity sample by its acquisition, the State's
+// publication less the sample's age, not by when the node reads it. At
+// status_hz = 200 (RezeroAgeBound 10 ms) a sample acquired more than half a
+// status period (2.5 ms) after the last distinct one is new; at or under it,
+// the same sample. A 4 ms node reads the 5 ms States at drain delays of 0 to
+// 4 ms, which shift by 1 ms per 25 ms, so the frozen spells below meet every
+// phase. With home_samples = 2:
+//   - one slow sample repeated on three States (ages 0, 5 and 10 ms, read at
+//     varying delays, one State twice) is one reading: never homed;
+//   - two slow samples acquired 2.5 ms apart are one reading: never homed;
+//   - two acquired 2.501 ms apart are two: homed.
+// REQ-SAFE-36
+TEST(PositionMechanism, LimitSwitchSettlingDatesASampleByItsAcquisition) {
+  constexpr const char* kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+status_hz = 200.0
+
+[subsystems.carriage]
+period_us = 4000
+[subsystems.carriage.motors.carriage]
+can_id = 11
+[subsystems.carriage.digital_inputs.carriage_home]
+dio = 1
+[subsystems.carriage.carriage]
+tolerance_rot = 0.01
+min_rot = 0.0
+max_rot = 2.0
+homing = "limit_switch"
+limit_switch = "carriage_home"
+homing_v = -1.0
+home_samples = 2
+home_margin_rot = 0.2
+homing_timeout_us = 500000
+homing_stall_rps = 0.05
+homing_stall_us = 200000
+)";
+  Rig carriage{"carriage", kToml};
+  // One State per call: SimHardware publishes it in this 5 ms step, and the
+  // 4 ms node reads it at least once before the next.
+  const auto state = [&](double velocity_rps, std::uint32_t velocity_age_us) {
+    carriage.hw.set_motor("carriage", "carriage", 1.0, velocity_rps, 0,
+                          velocity_age_us);
+    carriage.Drive(0.5, 5ms);
+  };
+  carriage.SetMotor(1.0, -0.5);
+  carriage.hw.set_digital_input("carriage", "carriage_home", true);  // open
+  carriage.Start();
+  carriage.Drive(0.5, 30ms);
+  carriage.hw.set_digital_input("carriage", "carriage_home", false);
+  carriage.Drive(0.5, 30ms);  // the switch sets the frame while moving
+  ASSERT_EQ(carriage.mech().phase(), PositionPhase::kHoming);
+  ASSERT_FALSE(carriage.mech().homed());
+
+  for (int spell = 0; spell < 4; ++spell) {
+    SCOPED_TRACE("frozen spell " + std::to_string(spell));
+    for (const std::uint32_t age_us : {0U, 5'000U, 10'000U}) {
+      state(-0.02, age_us);
+    }
+    state(-0.5, 0);
+    state(-0.5, 0);
+    EXPECT_FALSE(carriage.mech().homed()) << "a frozen sample counted twice";
+    carriage.ExpectNeutral();
+  }
+
+  state(-0.02, 0);
+  state(-0.02, 2'500);  // acquired 2.5 ms after the last: the same sample
+  state(-0.5, 0);
+  state(-0.5, 0);
+  EXPECT_FALSE(carriage.mech().homed()) << "2.5 ms apart counted twice";
+  carriage.ExpectNeutral();
+
+  state(-0.02, 0);
+  state(-0.02, 2'499);  // acquired 2.501 ms after the last: a new sample
+  state(-0.5, 0);
+  state(-0.5, 0);
+  EXPECT_TRUE(carriage.mech().homed()) << "2.501 ms apart counted once";
+}
+
 // Settling gets its own homing_timeout_us counted from the first live tick
 // after the switch zeroes the frame: neither time spent pushing before the
 // switch nor idle time without a goal after zeroing eats into it.
