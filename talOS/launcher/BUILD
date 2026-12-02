@@ -323,16 +323,14 @@ cc_library(
     ],
 )
 
-# Tests for phase-1 graph and roster criticality rules (REQ-SAFE-28): most
-# call DiscoverNodes and the lints directly; some probe shell stubs that
-# answer at once.
+# Tests for phase-1 graph and roster criticality rules (REQ-SAFE-28) and
+# the lints: in process, calling DiscoverNodes and the lints directly.
 cc_test(
     name = "describe_graph_test",
     size = "small",
     srcs = ["describe_graph_test.cc"],
     deps = [
         ":describe_graph",
-        ":describe_graph_test_support",
         ":roster",
         "//talOS/configuration",
         "//talOS/events:events_core",
@@ -355,6 +353,25 @@ cc_test(
         ":describe_graph",
         ":describe_graph_test_support",
         ":roster",
+        "//talOS/introspection:names",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# DescribeGraph and ProbeDescribe against shell stubs they fork and exec,
+# which answer at once: the integration lane (docs/TESTING.md §2), kept out
+# of describe_graph_test.
+cc_test(
+    name = "describe_graph_process_test",
+    size = "small",
+    srcs = ["describe_graph_process_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":describe_graph",
+        ":describe_graph_test_support",
+        ":roster",
+        "//talOS/events:events_core",
+        "//talOS/introspection:describe",
         "//talOS/introspection:names",
         "@googletest//:gtest_main",
     ],

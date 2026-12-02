@@ -1,8 +1,8 @@
 #pragma once
 
-// Stub binaries and finding lookups shared by the describe-graph tests
-// (describe_graph_test, and describe_graph_studio_probe_test, the Studio
-// probe's grace on the real clock).
+// Stub binaries and finding lookups shared by the describe-graph tests that
+// fork them (describe_graph_process_test, and describe_graph_studio_probe_test,
+// the Studio probe's grace on the real clock).
 
 #include <gtest/gtest.h>
 #include <sys/stat.h>
