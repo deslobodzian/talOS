@@ -59,7 +59,7 @@
 # names no robot repository; tools/prepush_robot_repository.sh decides),
 # gradle (`phoenixTest buildRio -Pcompanion=10.0.0.2 -Pheadless --offline`, when the commits
 # touch controller_processor/ or talOS/, whose headers the RoboRIO
-# program's build.gradle exports), rio-in-the-loop (`python3
+# program's build.gradle exports), rio-in-the-loop (`<python>
 # tools/test_rio_in_the_loop.py --wpilib --output-dir <logs>/rio-in-the-loop`,
 # CI's job of that name, on the build step's bazel-bin; about 30 s with a
 # warm Gradle daemon; under --full, or when the commits touch
@@ -86,6 +86,14 @@
 # tool, and the line says `skipped`, which does not fail the run; without
 # origin/main the step is SKIPPED.
 #
+# Its Python tools (make_sources_read_only.py, check_commissioning.py,
+# check_host_includes.py, test_rio_in_the_loop.py; <python> above) run under
+# $TALOS_PYTHON when it is set (an interpreter path), else under `python3`,
+# the choice tools/source_lints.sh makes for its lints (source-lints runs
+# it with the same environment). An interpreter that cannot run a tool
+# fails that tool's step: the commissioning check needs Python 3.11 or
+# later, newer than macOS's python3 (3.9), so there TALOS_PYTHON names one.
+#
 # The worktree is ${TMPDIR:-/tmp}/talos-prepush-<uid>, a fixed path so that
 # every run reuses one Bazel output base; it is removed on exit, interrupt
 # or failure (write bits restored first) unless --keep, and one run holds it
@@ -109,6 +117,8 @@
 set -uo pipefail
 
 die() { echo "prepush: $*" >&2; exit 2; }
+# The interpreter choice tools/source_lints.sh makes.
+python="${TALOS_PYTHON:-python3}"
 
 ref=HEAD
 keep=0
@@ -339,7 +349,7 @@ no_tool() {
   fi
 }
 
-run_step read-only python3 "$tools/make_sources_read_only.py" || {
+run_step read-only "$python" "$tools/make_sources_read_only.py" || {
   echo "prepush: cannot make the worktree read-only; stopping"
   exit 1
 }
@@ -375,7 +385,7 @@ else
 fi
 if [ "${diff_base[0]}" != --base ]; then
   if [ -f "$wt/tools/check_commissioning.py" ]; then
-    run_step commissioning python3 tools/check_commissioning.py --unpushed ||
+    run_step commissioning "$python" tools/check_commissioning.py --unpushed ||
       true
   else
     no_tool commissioning tools/check_commissioning.py
@@ -408,7 +418,7 @@ if run_step build sh -c \
      bazel build //... "$@"' "$logs/output_path" "${bazel_flags[@]}"; then
   built=1
   run_step host-includes sh -c \
-    'python3 "$1" "$(cat "$2")"' _ \
+    '"$0" "$1" "$(cat "$2")"' "$python" \
     "$tools/check_host_includes.py" "$logs/output_path" || true
   # The same probe as the test's: a user and network namespace that can
   # create a tap device.
@@ -582,7 +592,7 @@ elif [ ! -f "$wt/tools/test_rio_in_the_loop.py" ]; then
 elif [ "$built" = 0 ]; then
   skip rio-in-the-loop "the build failed"
 else
-  run_step rio-in-the-loop python3 tools/test_rio_in_the_loop.py --wpilib \
+  run_step rio-in-the-loop "$python" tools/test_rio_in_the_loop.py --wpilib \
     --output-dir "$logs/rio-in-the-loop" || true
 fi
 

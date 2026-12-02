@@ -14,6 +14,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -60,6 +61,16 @@ class PrepushTest(unittest.TestCase):
             ' cp -R "$STUB_BUILT"/. "$STUB_OUT_PATH"/\n'
             '[ "$1" = "${STUB_FAIL:-}" ] && { echo "stub: $1 failed"; exit 1; }\n'
             "exit 0\n",
+            0o755)
+        # The host's `python3`, as anything prepush or a tool it calls
+        # starts by that name finds it: each run is recorded in
+        # STUB_HOST_PYTHON_LOG, then handed to this test's own interpreter,
+        # so no case depends on the host's (macOS's is 3.9, without
+        # tomllib).
+        put(os.path.join(cls._bin_dir, "python3"),
+            "#!/bin/sh\n"
+            'echo "$*" >> "$STUB_HOST_PYTHON_LOG"\n'
+            f"exec {shlex.quote(sys.executable)} \"$@\"\n",
             0o755)
         # The network-namespace probe: STUB_NETNS=no refuses it.
         put(os.path.join(cls._bin_dir, "unshare"),
@@ -149,6 +160,7 @@ class PrepushTest(unittest.TestCase):
         self.pnpm_log = os.path.join(self.tmp, "pnpm_calls")
         self.full_log = os.path.join(self.tmp, "full_calls")
         self.clang_log = os.path.join(self.tmp, "clang_calls")
+        self.host_python_log = os.path.join(self.tmp, "host_python_calls")
 
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith("GIT_")
@@ -161,7 +173,11 @@ class PrepushTest(unittest.TestCase):
             GIT_COMMITTER_EMAIL="t@example.com",
             STUB_BAZEL_LOG=self.log, STUB_OUT_PATH=self.out_path,
             STUB_BUILT=self.built, STUB_PNPM_LOG=self.pnpm_log,
-            STUB_CLANG_LOG=self.clang_log, STUB_FULL_LOG=self.full_log)
+            STUB_CLANG_LOG=self.clang_log, STUB_FULL_LOG=self.full_log,
+            STUB_HOST_PYTHON_LOG=self.host_python_log,
+            # prepush's Python tools run under the interpreter Bazel gave
+            # this test, as source_lints_test's lints do.
+            TALOS_PYTHON=sys.executable)
 
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.repo, env=self.env,
@@ -503,6 +519,41 @@ class PrepushTest(unittest.TestCase):
                       "from false to true", out)
         self.assertIn("prepush: test ok", out)
         self.assert_cleaned_up()
+
+    # REQ-DEV-33, RULES.md 4: the commissioning step runs under
+    # $TALOS_PYTHON when set, else `python3`, as the source lints do; an
+    # interpreter that cannot run the check (one older than 3.11, as
+    # macOS's python3) fails the step and the run, never skips it.
+    def test_commissioning_runs_under_talos_python_and_fails_closed(self):
+        self.push_fork_main("HEAD")
+        too_old = os.path.join(self.tmp, "old_python")
+        put(too_old,
+            "#!/bin/sh\n"
+            'case "$1" in *check_commissioning.py)\n'
+            '  echo "check_commissioning: needs Python 3.11 or later'
+            ' (tomllib)" >&2; exit 2;;\n'
+            "esac\n"
+            f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+            0o755)
+        status, out, _ = self.prepush(TALOS_PYTHON=too_old)
+        self.assertEqual(status, 1, out)
+        self.assertIn("prepush: commissioning FAILED", out)
+        self.assertIn("needs Python 3.11 or later", out)
+        self.assertFalse(os.path.exists(self.host_python_log), out)
+        self.assert_cleaned_up()
+
+        env = dict(self.env)
+        del env["TALOS_PYTHON"]
+        proc = subprocess.run(
+            ["bash", self.script, "--skip-gradle", "--skip-studio"],
+            cwd=self.repo, env=env, capture_output=True, text=True,
+            timeout=60)
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("prepush: commissioning ok", out)
+        with open(self.host_python_log, encoding="utf-8") as f:
+            self.assertIn("tools/check_commissioning.py --unpushed",
+                          f.read(), out)
 
     # REQ-DEV-25: tidy.sh cannot run where clang 18 cannot parse the host's
     # standard library (exit 3); prepush says so instead of nothing, and

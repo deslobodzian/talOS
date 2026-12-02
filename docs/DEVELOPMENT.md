@@ -158,7 +158,10 @@ when its `studio/node_modules/.pnpm/lock.yaml` matches the worktree's
 `studio/pnpm-lock.yaml` (otherwise running an offline `pnpm install`, and
 reporting studio SKIPPED if that fails). It prints one
 line per step and exits nonzero if any failed; the script's header lists
-its flags and steps. With `TALOS_ROBOT_REPOSITORY` set to the checkout of
+its flags and steps. Its Python tools and the source lints run under
+`TALOS_PYTHON` when it is set, else `python3`; the commissioning check
+needs Python 3.11 or later, so on macOS, whose `python3` is 3.9,
+`TALOS_PYTHON` names a newer one, and an older one fails that step. With `TALOS_ROBOT_REPOSITORY` set to the checkout of
 a robot repository that consumes talOS, it also runs
 `tools/check_robot_repository.sh` on it: `bazel build //...` and `bazel
 test //...` in a copy of that repository's committed tree, with `@talos`
