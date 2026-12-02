@@ -955,6 +955,37 @@ class PidPortTest(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("exemption", problems[0])
 
+    # REQ-DEV-25: the exemptions are the linted tree's own file, so a tree
+    # that is not talOS (a fixture) neither inherits talOS's entries nor
+    # fails them as stale; a tree without the file exempts nothing.
+    def test_the_exemptions_are_the_linted_trees_own(self):
+        path = "pkg/owner_test.cc"
+        line = "const auto foreign = (::getpid() + 1) << 2;"
+        entry = f"{path}\t{line}\ta pid no live process has, not a port\n"
+        exempted = {path: line + "\n",
+                    checker.PID_EXEMPTIONS: "# path, line, reason\n" + entry}
+        problems, _ = checker.check_pid_ports(list(exempted),
+                                              exempted.__getitem__)
+        self.assertEqual(problems, [])
+        problems, _ = checker.check_pid_ports([path], {path: line}.get)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith(f"{path}:1: "), problems)
+        stale = {"pkg/other_test.cc": "int n = 0;\n",
+                 checker.PID_EXEMPTIONS: entry}
+        problems, _ = checker.check_pid_ports(list(stale), stale.__getitem__)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(f"remove it from {checker.PID_EXEMPTIONS}", problems[0])
+        for name, text in (("two fields", f"{path}\t{line}\n"),
+                           ("empty reason", f"{path}\t{line}\t \n"),
+                           ("duplicate", entry + entry)):
+            with self.subTest(name=name):
+                files = {path: line + "\n", checker.PID_EXEMPTIONS: text}
+                problems, _ = checker.check_pid_ports(list(files),
+                                                      files.__getitem__)
+                self.assertTrue(problems, name)
+                self.assertTrue(problems[0].startswith(
+                    f"{checker.PID_EXEMPTIONS}:"), problems)
+
     # REQ-DEV-25
     def test_unparsable_or_unreadable_test_source_fails_closed(self):
         # A source the lint cannot read proves nothing, whether or not its

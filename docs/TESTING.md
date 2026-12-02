@@ -285,7 +285,7 @@ Where RULES.md 12 is read too broadly or too narrowly:
    alias or through a variable), a pid handed to a byte-order, seeding or
    division call or used as an address's port, and a pid function passed
    as a value; a line computing with a pid for another reason is listed
-   with that reason in the lint's `PID_ARITHMETIC_EXEMPTIONS`; a pid that
+   with that reason in `tools/pid_arithmetic_exemptions.txt`; a pid that
    reaches a number through another call is review]**
 5. **Randomness is seeded and printed**, settable from the environment
    (`TALOS_SOAK_SEED`).

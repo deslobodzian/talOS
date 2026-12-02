@@ -59,7 +59,8 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
    Allowed: text (`str(pid)`, `std::to_string`, `"%d" % pid`, a stream
    `<< pid`, an f-string), signals and comparisons. A line computing with
    a pid for a reason other than a port is listed with its reason in
-   PID_ARITHMETIC_EXEMPTIONS; an entry matching no finding is a finding.
+   tools/pid_arithmetic_exemptions.txt of the linted tree (none when it
+   is absent); an entry matching no finding is a finding.
    Not seen: a pid that reaches a number through a call the lint does not
    list (`int(str(pid)[-3:])`), a container or another file; a helper
    only a non-test library names, or that a test reaches through a label
@@ -171,18 +172,31 @@ _PID_HINT_RE = re.compile(
     r"getpid|getppid|gettid|get_native_id|current_process|parent_process"
     r"|\.\s*p?pid\b|\$\$|\$\{\$\}|BASHPID|PPID")
 # Test lines that compute with a process id for a reason other than a
-# port: {(path, the line stripped): reason}. An entry no finding matches
-# is a finding, so the table only holds lines that exist.
-PID_ARITHMETIC_EXEMPTIONS = {
-    ("talOS/rtms/test.cc",
-     "const auto foreign = (static_cast<uint64_t>(::getpid() + 1) << 2) |"):
-        "the reader-slot owner word of another process (pid + 1), written "
-        "into shared memory; no socket",
-    ("talOS/rtms/test.cc",
-     "(static_cast<std::uint64_t>(::getpid() + 1) << 2) |"):
-        "the reader-slot owner word of another process (pid + 1), written "
-        "into shared memory; no socket",
-}
+# port, read from the linted tree's own file: one `<path>\t<the line
+# stripped>\t<reason>` per line (tab-separated; `#` starts a comment
+# line). A tree without the file exempts nothing. An entry no finding
+# matches is a finding, so the file only holds lines that exist.
+PID_EXEMPTIONS = "tools/pid_arithmetic_exemptions.txt"
+
+
+def parse_pid_exemptions(text):
+    """({(path, stripped line): reason}, [errors]) from PID_EXEMPTIONS's
+    text; a line without three nonempty tab-separated fields, or repeating
+    an entry, is an error."""
+    exemptions, errors = {}, []
+    for number, line in enumerate(text.removeprefix("\ufeff").split("\n"),
+                                  1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        fields = [field.strip() for field in line.split("\t")]
+        key = tuple(fields[:2])
+        if len(fields) != 3 or not all(fields) or key in exemptions:
+            errors.append(
+                f"{PID_EXEMPTIONS}:{number}: want one `<path>\\t<line>\\t"
+                f"<reason>` per exempted line, each once: {line.strip()}")
+            continue
+        exemptions[key] = fields[2]
+    return exemptions, errors
 
 
 class _Unresolvable:
@@ -1874,12 +1888,14 @@ def check_pid_ports(files, read, exemptions=None):
     and main-thread id), while the network namespace is the host's: a port
     computed from one collides. A pid may name a file, a shared-memory
     segment or a log line (text), or be signalled and compared. Lines in
-    `exemptions` ({(path, stripped line): reason}) compute with a pid for a
+    `exemptions` ({(path, stripped line): reason}; by default the tree's
+    own PID_EXEMPTIONS, read through `read`) compute with a pid for a
     stated reason other than a port; an exemption matching no finding is
     itself one. Returns (problems, number of test sources read)."""
-    if exemptions is None:
-        exemptions = PID_ARITHMETIC_EXEMPTIONS
     problems = []
+    if exemptions is None:
+        exemptions, problems = parse_pid_exemptions(
+            read(PID_EXEMPTIONS) if PID_EXEMPTIONS in files else "")
     used = set()
     scanned = 0
     test_build_files = _test_build_files(files, read)
@@ -1924,7 +1940,7 @@ def check_pid_ports(files, read, exemptions=None):
     for path, line in sorted(set(exemptions) - used):
         problems.append(
             f"{path}: pid exemption matches no line computing with a "
-            f"process id, remove it from PID_ARITHMETIC_EXEMPTIONS: {line}")
+            f"process id, remove it from {PID_EXEMPTIONS}: {line}")
     return problems, scanned
 
 
