@@ -1674,6 +1674,41 @@ TEST_F(PhoenixBackendRecovery, AppliesConfiguredHardwareLimitSwitches) {
   EXPECT_FALSE(limits.ReverseLimitEnable);
 }
 
+// The TalonFX enforces soft limits itself, so a motor's must reach the
+// device: both enabled, each threshold its own config value in mechanism
+// rotations, which the device compares after its SensorToMechanismRatio (so
+// a non-unity ratio leaves the thresholds as configured); and a motor
+// without soft limits has both disabled.
+TEST_F(PhoenixBackendRecovery, AppliesConfiguredSoftLimits) {
+  EnsureHal();
+  hw::Config config;
+  auto arm = TestMotor(1, "arm", 1);
+  arm.sensor_to_mechanism_ratio = 4.0;
+  arm.soft_limits = true;
+  arm.reverse_limit_rot = -0.125;
+  arm.forward_limit_rot = 0.375;
+  config.motors = {arm, TestMotor(2, "roller", 2)};
+  PhoenixBackend backend(true);
+  ASSERT_TRUE(backend.Configure(config));
+  ASSERT_TRUE(AwaitReady(backend, config));
+  const auto applied_limits = [&](std::size_t i) {
+    ctre::phoenix6::configs::TalonFXConfiguration applied;
+    EXPECT_TRUE(AwaitAnswer([&] {
+                  return Motor(backend, i).GetConfigurator().Refresh(applied);
+                }).IsOK());
+    return applied.SoftwareLimitSwitch;
+  };
+
+  const auto arm_limits = applied_limits(0);
+  EXPECT_DOUBLE_EQ(arm_limits.ForwardSoftLimitThreshold.value(), 0.375);
+  EXPECT_DOUBLE_EQ(arm_limits.ReverseSoftLimitThreshold.value(), -0.125);
+  EXPECT_TRUE(arm_limits.ForwardSoftLimitEnable);
+  EXPECT_TRUE(arm_limits.ReverseSoftLimitEnable);
+  const auto roller_limits = applied_limits(1);
+  EXPECT_FALSE(roller_limits.ForwardSoftLimitEnable);
+  EXPECT_FALSE(roller_limits.ReverseSoftLimitEnable);
+}
+
 TEST_F(PhoenixBackendRecovery, StaleHealthDoesNotInvalidateMotionFeedback) {
   EnsureHal();
   EnabledDs ds;
