@@ -139,8 +139,9 @@ Each class allocates only in its constructor. A bad parameter throws
 Positions are mechanism rotations as the motor reports them, in its position
 frame (NODE_DEVELOPMENT_GUIDE.md "Rezero and position frames"). Phases:
 `kUnhomed`, `kHoming`, `kReady`, `kMoving`, `kAtGoal`, `kFaulted`.
-`state()` is `control::PositionState` with `goal_rot` 0 and `enabled` false
-whenever no goal is driven.
+`state()` is `control::PositionState`: `goal_rot` is 0 whenever no goal is
+driven, and `enabled` (`driving()`) is false whenever nothing is driven, so
+a homing push is `enabled` with `goal_rot` 0.
 
 | Key | Unit | Default | Meaning |
 |---|---|---|---|
