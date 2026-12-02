@@ -343,7 +343,12 @@ cleanup() {
   [ "$CLEANED" = "1" ] && return
   CLEANED=1
   trap - EXIT INT TERM
-  [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null
+  if [ -n "$SLEEP_PID" ]; then
+    # Reaped here, quietly: bash would otherwise report the killed sleep
+    # ("Terminated: 15") when it next collects a child.
+    kill "$SLEEP_PID" 2>/dev/null
+    wait "$SLEEP_PID" 2>/dev/null
+  fi
   echo ""
   echo "sim.sh: shutting down"
   # Reverse start order, so the node graph stops before the controller.
@@ -587,5 +592,15 @@ fi
 
 say "running. Ctrl-C stops everything."
 # Wait on the launcher: when the node graph exits (--duration-s, or a fault),
-# the whole session is over and the trap tears down the rest.
+# the whole session is over and the trap tears down the rest. In sleeps of
+# 0.5 s, not one wait on the launcher: bash 3.2 (macOS's /bin/bash) runs the
+# trap of a SIGINT or SIGTERM that arrives just before a `wait` starts only
+# when that wait returns, which for the launcher is the end of the session.
+while kill -0 "$LAUNCHER_PID" 2>/dev/null; do
+  sleep 0.5 &
+  SLEEP_PID=$!
+  wait "$SLEEP_PID" 2>/dev/null
+  SLEEP_PID=""
+done
+# The launcher's exit status is this script's.
 wait "$LAUNCHER_PID" 2>/dev/null

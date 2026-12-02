@@ -36,6 +36,42 @@ can_id = 1
 """
 
 
+# The shell sim.sh's stop is tested under. macOS's own bash is 3.2, which is
+# what `#!/usr/bin/env bash` finds on a Mac with no other bash installed and
+# what Bazel's strict action environment runs; it handles a trapped signal
+# differently from bash 5 (the case below), so that case names it rather
+# than taking whichever bash is first on PATH.
+STOP_BASH = "/bin/bash" if sys.platform == "darwin" else "bash"
+
+
+def signal_at_output(proc, marker, signum):
+    """Sends `signum` to `proc` the moment `marker` appears on its stdout.
+
+    Returns (the output read so far, whether the marker appeared before
+    stdout ended). It spins on a non-blocking read rather than sleeping in
+    one, so the signal follows the write of `marker` by microseconds: it
+    arrives while the script is between that write and its next command.
+    """
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+    seen = b""
+    try:
+        while marker not in seen:
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                return seen.decode(errors="replace"), False
+            seen += chunk
+        # Not Popen.send_signal: it polls the child first, a system call
+        # the script would run on through.
+        os.kill(proc.pid, signum)
+    finally:
+        os.set_blocking(fd, True)
+    return seen.decode(errors="replace"), True
+
+
 def put(path, text, mode=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -685,6 +721,12 @@ class SimShConfigTest(unittest.TestCase):
         # The stub stops in that bound less one 0.1 s sim.sh poll: a grace
         # shorter than the launcher's bound kills it first, while sim.sh's
         # 5 s grace leaves it 2.6 s.
+        #
+        # The SIGTERM is sent the moment sim.sh prints its last line, so it
+        # arrives just before sim.sh starts waiting on the launcher. bash 3.2
+        # runs the trap of a signal that arrives there only when that wait
+        # returns: a sim.sh that blocks in one `wait` on the launcher never
+        # signals it, and exits when the launcher does (the stub's 30 s).
         stop_s = 0.5 + 2.0 - 0.1
         self._setup_fast_stubs()
         clean_marker = os.path.join(self.tmp, "launcher_clean_shutdown")
@@ -713,21 +755,17 @@ class SimShConfigTest(unittest.TestCase):
         log_root = os.path.join(self.tmp, "sim_logs_graceful")
         env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
         proc = subprocess.Popen(
-            ["bash", self.sim, "--config", CONFIG, "--sim-gateway",
+            [STOP_BASH, self.sim, "--config", CONFIG, "--sim-gateway",
              "--no-studio"],
             cwd=self.root, env=env, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True)
-        seen = []
         try:
-            for line in proc.stdout:
-                seen.append(line)
-                if "running. Ctrl-C stops everything." in line:
-                    break
-            else:
-                self.fail(f"sim.sh exited before running: {''.join(seen)}")
-            proc.send_signal(signal.SIGTERM)
+            seen, running = signal_at_output(
+                proc, b"running. Ctrl-C stops everything.", signal.SIGTERM)
+            if not running:
+                self.fail(f"sim.sh exited before running: {seen}")
             rest, _ = proc.communicate(timeout=10)
-            out = "".join(seen) + (rest or "")
+            out = seen + (rest or "")
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.communicate()
