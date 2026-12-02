@@ -325,7 +325,7 @@ The subsystem file is `subsystems/wrist.toml`: it contains
 `node = "//wrist:node"`, a 20000 µs node period,
 the mechanism's `[wrist]` parameter table, a TalonFX with the lowest unused
 CAN id in `1..62` and a home switch with the lowest unused DIO channel in
-`0..31`, both explicitly marked as placeholders. The rest of its homing
+`0..30` (a pin an MXP PWM output holds counts as used), both explicitly marked as placeholders. The rest of its homing
 setup is placeholder too: `max_rot = 0.001` confines every target to within
 0.001 rotations of the switch until you set the measured travel, and
 `homing_v = -0.5` (with `homing_timeout_us`, 3 s by default) needs its
