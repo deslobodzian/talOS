@@ -814,13 +814,16 @@ TEST(DescribeGraphUnitTest,
   std::filesystem::remove_all(dir);
 }
 
-// A stub at `dir`/`file` that answers --describe as `name` of `target`.
+// A stub at `dir`/`file` that answers --describe as `name` of `target`,
+// declaring `sources`.
 std::string DescribingStubAt(const std::filesystem::path& dir,
                              std::string_view file, std::string name,
-                             std::string target, std::string_view before = "") {
+                             std::string target, std::string_view before = "",
+                             std::vector<naming::SourceShape> sources = {}) {
   introspect::Description description;
   description.name = std::move(name);
   description.target = std::move(target);
+  description.sources = std::move(sources);
   const std::filesystem::path path = dir / file;
   WriteExecutableStub(path, "#!/bin/sh\n" + std::string{before} +
                                 "cat <<'TALOS_DESCRIBE'\n" +
@@ -888,6 +891,56 @@ TEST(DescribeGraphUnitTest, ASubsystemWhoseBinaryHasAnotherNameFailsCoverage) {
     EXPECT_EQ(bridge->severity, naming::Severity::WARNING)
         << bridge->ToString();
   }
+  std::filesystem::remove_all(dir);
+}
+
+// The hw namespace's one writer is the roster's bridge slot, not whichever
+// binary calls itself `hardware_node`: the bridge slot's binary describing
+// itself as `rio_bridge` may write /hw/state, while a subsystem whose binary
+// describes itself as `hardware_node` may not.
+// REQ-SAFE-27, REQ-CONTRACT-09
+TEST(DescribeGraphUnitTest, TheHwWriterExemptionFollowsTheRosterSlot) {
+  const std::filesystem::path dir =
+      std::filesystem::path{::testing::TempDir()} / "describe_graph_hw_slot";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  naming::SourceShape state =
+      MakeSource(event::SourceKind::SENDER, "/hw/state");
+  state.message_bytes = 48;
+  state.alignment = 8;
+  state.slots = 1024;
+  state.schema = "example.State";
+  state.schema_hash = 0x5555666677778888ULL;
+  LauncherOptions options;
+  options.output_dir = dir.string();
+  const auto hw_writer_error =
+      [](const std::vector<naming::Diagnostic>& diagnostics) {
+        const auto* finding = FindingAbout(
+            diagnostics, "/hw/state", "written only by the hardware bridge");
+        return finding != nullptr &&
+               finding->severity == naming::Severity::ERROR;
+      };
+
+  const std::vector<NodeSpec> bridge{
+      StubSpec(std::string{kHardwareNodeName}, "//example/rio_bridge:node",
+               DescribingStubAt(dir, "bridge.sh", "rio_bridge",
+                                "//example/rio_bridge:node", "", {state}))};
+  std::vector<NodeDescription> described;
+  const auto bridge_findings = DescribeGraph(bridge, options, described);
+  ASSERT_EQ(described.size(), 1U);
+  ASSERT_TRUE(described[0].answered);
+  EXPECT_FALSE(hw_writer_error(bridge_findings));
+
+  const std::vector<NodeSpec> impostor{
+      StubSpec("alpha", "//example/alpha:node",
+               DescribingStubAt(dir, "alpha.sh", std::string{kHardwareNodeName},
+                                "//example/alpha:node", "", {state}))};
+  described.clear();
+  const auto impostor_findings = DescribeGraph(impostor, options, described);
+  ASSERT_EQ(described.size(), 1U);
+  ASSERT_TRUE(described[0].answered);
+  EXPECT_TRUE(hw_writer_error(impostor_findings));
+  EXPECT_NE(FindingAbout(impostor_findings, "alpha", "hardware_node"), nullptr);
   std::filesystem::remove_all(dir);
 }
 
