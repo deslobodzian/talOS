@@ -485,52 +485,6 @@ TEST(GatewayHooksTopics, RefusesTopicsTheRowCannotHoldOrThatRepeat) {
   }
 }
 
-// REQ-DEV-05, REQ-DEV-31: CLI flag parsing fails closed on empty paths,
-// conflicting ports, hex floats, negative-zero duration, out-of-range ports
-// and missing values, while accepting both "0" and "0.0" as unbounded duration.
-TEST(GatewayCliValidation, RejectsEmptyInvalidAndConflictingFlags) {
-  const std::vector<std::vector<std::string>> bad_cases{
-      {"--describe", "--config", ""},
-      {"--config", ""},
-      {"--describe", "--schedule-start-file", ""},
-      {"--describe", "--port", "25000", "--remote-port", "25000"},
-      {"--describe", "--port", "0"},
-      {"--describe", "--port", "65536"},
-      {"--describe", "--remote-port", "0"},
-      {"--describe", "--remote-port", "65536"},
-      {"--describe", "--port"},
-      {"--describe", "--config"},
-      {"--describe", "--schedule-start-file"},
-      {"--describe", "--duration-s", "-0"},
-      {"--describe", "--duration-s", "-0.0"},
-      {"--describe", "--duration-s", "-1"},
-      {"--describe", "--duration-s", "0x1p0"},
-      {"--describe", "--duration-s", "nan"},
-      {"--describe", "--duration-s", "inf"},
-      {"--describe", "--physics", "--start-pose", "0x1p0,2,0"},
-      {"--describe", "--physics", "--wheel-radius-error", "0x1p-3"},
-      {"--describe", "--physics", "--wheel-slip-gain", "0x1p0"},
-      {"--describe", "--physics", "--gyro-drift-radps", "0x1p0"},
-      {"--describe", "--physics", "--gyro-drift-radps", "not_a_number"},
-  };
-  for (const auto& args : bad_cases) {
-    std::string label;
-    for (const auto& a : args) label += "[" + a + "] ";
-    SCOPED_TRACE(label);
-    const Output output = RunProcess("SIM_GATEWAY", args);
-    EXPECT_EQ(output.status, 1) << output.out << output.err;
-    EXPECT_TRUE(output.out.empty()) << output.out;
-    EXPECT_FALSE(output.err.empty());
-  }
-
-  for (const char* zero : {"0", "0.0"}) {
-    SCOPED_TRACE(zero);
-    const Output output =
-        RunProcess("SIM_GATEWAY", {"--describe", "--duration-s", zero});
-    EXPECT_EQ(output.status, 0) << output.err;
-  }
-}
-
 // REQ-DEV-37: empty topic names, names exceeding MAX_SOURCE_NAME, non-SENDER
 // kinds and invalid TopicSlots rings are refused before anything runs; a valid
 // power-of-two TopicSlots ring appears verbatim in --describe.

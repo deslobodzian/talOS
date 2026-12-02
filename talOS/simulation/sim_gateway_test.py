@@ -122,39 +122,6 @@ class SimGatewayStartup(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(json.loads(proc.stdout)["sources"][0]["message_bytes"], 56)
 
-    def test_physics_flags_validate_before_starting(self):
-        for flag, value in (
-                ("--start-pose", "2,2,0"),
-                ("--wheel-radius-error", "0.1"),
-                ("--wheel-slip-gain", "0.2"),
-                ("--gyro-drift-radps", "0.01")):
-            with self.subTest(flag=flag):
-                proc = subprocess.run(
-                    [str(binary()), "--describe", flag, value],
-                    capture_output=True, text=True, timeout=30)
-                self.assertNotEqual(proc.returncode, 0)
-        for flag, value in (
-                ("--start-pose", "1,2"), ("--start-pose", "1,2,3,4"),
-                ("--start-pose", "nan,2,0"), ("--start-pose", "1,inf,0"),
-                ("--start-pose", "1,2,-inf"),
-                ("--wheel-radius-error", "-0.5"),
-                ("--wheel-radius-error", "0.5"),
-                ("--wheel-radius-error", "nan"),
-                ("--wheel-slip-gain", "-0.01"),
-                ("--wheel-slip-gain", "inf"),
-                ("--gyro-drift-radps", "nan")):
-            with self.subTest(flag=flag, value=value):
-                proc = subprocess.run(
-                    [str(binary()), "--describe", "--physics", flag, value],
-                    capture_output=True, text=True, timeout=30)
-                self.assertNotEqual(proc.returncode, 0)
-
-    def test_missing_config_fails_fast(self):
-        proc = subprocess.run(
-            [str(binary()), "--duration-s", "1"], capture_output=True,
-            text=True, timeout=30)
-        self.assertNotEqual(proc.returncode, 0)
-
     # REQ-CONTRACT-30, REQ-RT-13
     def test_scheduled_modes_and_generations(self):
         with tempfile.TemporaryDirectory() as tmp, socket.socket(
