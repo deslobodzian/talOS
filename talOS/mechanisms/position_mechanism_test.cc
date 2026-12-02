@@ -2109,6 +2109,79 @@ TEST(PositionMechanism, AtGoalDebounceEdges) {
   EXPECT_EQ(lift.mech().phase(), PositionPhase::kMoving);
 }
 
+// A goal more than tolerance_rot from the goal that started the current move
+// is a new move: the move timer (move_timeout_us, 1 s) and the at-goal
+// debounce (at_goal_debounce_us, 30 ms) start over. A goal that moves within
+// tolerance_rot of it (a turret tracking a target) is the same move, and
+// restarts neither. Ticks count from the first tick of each goal sequence, 5
+// ms apart, the lift's feedback constant throughout:
+//   - in tolerance at 1.04 of goals alternating 1.0 and 1.03: at goal on
+//     tick 6 (30 ms);
+//   - goal 1.0 for ticks 0 to 3, then 1.08 (0.08 from 1.0, the lift still in
+//     tolerance): at goal on tick 4 + 6 = 10, not 6;
+//   - short of goals alternating 1.5 and 1.53, moving (no stall): kMoveTimeout
+//     on tick 200 (1 s);
+//   - 180 ticks (900 ms) toward 1.5, then 2.5: kMoveTimeout on tick 180 + 200,
+//     not 200.
+// REQ-SAFE-36
+TEST(PositionMechanism, AGoalBeyondToleranceStartsANewMove) {
+  // The first tick, counted from 0, on which `done` holds, driving goal(i) on
+  // tick i; -1 if not within `ticks`.
+  const auto first_tick = [](Rig<>& lift, auto goal, auto done, int ticks) {
+    for (int i = 0; i < ticks; ++i) {
+      PublishTarget(lift.sim, "lift", "teleop",
+                    control::PositionTarget{goal(i), 0.0});
+      lift.sim.step(5ms);
+      if (done()) return i;
+    }
+    return -1;
+  };
+  {
+    SCOPED_TRACE("a goal moving within tolerance");
+    Rig lift{"lift"};
+    lift.SetMotor(1.04);
+    lift.Start();
+    EXPECT_EQ(first_tick(
+                  lift, [](int i) { return i % 2 == 0 ? 1.0 : 1.03; },
+                  [&] { return lift.mech().at_goal(); }, 40),
+              6);
+  }
+  {
+    SCOPED_TRACE("a goal beyond tolerance mid-debounce");
+    Rig lift{"lift"};
+    lift.SetMotor(1.04);
+    lift.Start();
+    EXPECT_EQ(first_tick(
+                  lift, [](int i) { return i < 4 ? 1.0 : 1.08; },
+                  [&] { return lift.mech().at_goal(); }, 40),
+              10);
+  }
+  {
+    SCOPED_TRACE("a timed-out goal moving within tolerance");
+    Rig lift{"lift"};
+    lift.SetMotor(0.2, 1.0);
+    lift.Start();
+    EXPECT_EQ(
+        first_tick(
+            lift, [](int i) { return i % 2 == 0 ? 1.5 : 1.53; },
+            [&] { return lift.mech().fault() != PositionFault::kNone; }, 400),
+        200);
+    EXPECT_EQ(lift.mech().fault(), PositionFault::kMoveTimeout);
+  }
+  {
+    SCOPED_TRACE("a new goal after 900 ms of the last");
+    Rig lift{"lift"};
+    lift.SetMotor(0.2, 1.0);
+    lift.Start();
+    EXPECT_EQ(
+        first_tick(
+            lift, [](int i) { return i < 180 ? 1.5 : 2.5; },
+            [&] { return lift.mech().fault() != PositionFault::kNone; }, 600),
+        380);
+    EXPECT_EQ(lift.mech().fault(), PositionFault::kMoveTimeout);
+  }
+}
+
 // hold() keeps the position it had when the hold began, not where the
 // mechanism drifts to; a new hold starts from the new position, whether the
 // last one ended in neutral or in a goal (a hold after a move holds where the
