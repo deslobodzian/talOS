@@ -1,9 +1,12 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -13,12 +16,169 @@
 #include <vector>
 
 #include "talOS/configuration/config_parser.h"
+#include "talOS/hardware/config.h"
+#include "talOS/hardware/config_wire.h"
 #include "talOS/protocol/fuzz_corpus.h"
+
+namespace {
+
+namespace hw = talos::hardware;
+
+// How many accepted configs gave each property something to check; a
+// property that held vacuously is not counted.
+struct OracleCounts {
+  int inputs = 0;
+  int accepted = 0;
+  int motors = 0;         // accepted with a motor: limits, round trip
+  int near_ceiling = 0;   // a motor limit within 10% of its ceiling
+  int at_edge = 0;        // a key exactly at its last accepted value
+  int owner_periods = 0;  // an actuator owner sets its own period_us
+  int commissioned = 0;   // commissioned, so coverage is required
+  int soft_limits = 0;    // an absolute-frame motor with soft limits
+  int other_devices = 0;  // a CAN sensor, analog input, encoder or PWM
+};
+OracleCounts g_counts;
+
+bool Finite(double x) { return std::isfinite(x); }
+
+// REQ-CONTRACT-17: what config load promises of every config it accepts,
+// each property written from the documented rule (talOS/hardware/README.md
+// "Configuration", ARCHITECTURE.md "The tick") rather than by calling the
+// validator, so a rule deleted from the parser or from hardware::Validate
+// fails here; and the gateway's own checks, so config load never accepts a
+// configuration the gateway would refuse.
+void CheckAcceptedConfig(const talos::config::RobotConfig& parsed) {
+  const hw::Config& c = parsed.hardware;
+  ++g_counts.accepted;
+  bool at_edge = false;
+  bool near_ceiling = false;
+
+  // The gateway's configuration checks (gateway.cc Reconfigure).
+  EXPECT_TRUE(hw::IsValid(c));
+  const auto ceilings = hw::CheckCeilings(c);
+  EXPECT_TRUE(ceilings.ok) << ceilings.reason;
+
+  // [robot]: the gateway period, the timeout spanning two Driver Station
+  // packet gaps, the status rate and four status periods per timeout.
+  EXPECT_TRUE(c.period_us >= 1000 && c.period_us <= 20000) << c.period_us;
+  EXPECT_GE(c.command_timeout_us, 2 * (20000 + c.period_us));
+  EXPECT_LE(c.command_timeout_us, 500000u);
+  EXPECT_TRUE(Finite(c.status_hz) && c.status_hz > 0 && c.status_hz <= 1000)
+      << c.status_hz;
+  EXPECT_GE(c.status_hz * c.command_timeout_us, 4e6);
+  at_edge |= c.period_us == 1000 || c.period_us == 20000 ||
+             c.command_timeout_us == 2 * (20000 + c.period_us) ||
+             c.status_hz == 1000;
+
+  // An actuator owner's period is at most a quarter of the timeout.
+  for (const auto& [name, devices] : parsed.subsystems) {
+    if (!devices.owns_actuators()) continue;
+    const auto* table = parsed.GetSubsystemTable(name);
+    ASSERT_NE(table, nullptr) << name;
+    const auto own = (*table)["period_us"].value<int64_t>();
+    const int64_t period = own.value_or(c.period_us);
+    EXPECT_LE(period, int64_t{c.command_timeout_us / 4}) << name;
+    if (own) {
+      ++g_counts.owner_periods;
+      at_edge |= period == int64_t{c.command_timeout_us / 4};
+    }
+  }
+
+  // A commissioned robot requires target coverage.
+  if (c.commissioned) {
+    ++g_counts.commissioned;
+    EXPECT_TRUE(parsed.require_target_coverage);
+  }
+
+  EXPECT_LE(c.motors.size(), hw::kMaxMotors);
+  at_edge |= c.motors.size() == hw::kMaxMotors;
+  const auto can_id = [&](int id) {
+    EXPECT_TRUE(id >= 0 && id <= 62) << id;
+    at_edge |= id == 0 || id == 62;
+  };
+  const auto offset = [&](double rot) {
+    EXPECT_TRUE(Finite(rot) && rot >= -0.5 && rot < 0.5) << rot;
+    at_edge |= rot == -0.5 || rot == std::nextafter(0.5, 0.0);
+  };
+  for (const auto& m : c.motors) {
+    SCOPED_TRACE("motor " + m.name.str());
+    can_id(m.can_id);
+    for (const double x :
+         {m.supply_limit_a, m.stator_limit_a, m.max_voltage,
+          m.rotor_to_sensor_ratio, m.sensor_to_mechanism_ratio,
+          m.max_velocity_rps, m.cruise_velocity_rps, m.acceleration_rps2}) {
+      EXPECT_TRUE(Finite(x) && x > 0) << x;
+    }
+    EXPECT_LE(m.max_voltage, 12.0);
+    EXPECT_LE(m.cruise_velocity_rps, m.max_velocity_rps);
+    EXPECT_TRUE(Finite(m.jerk_rps3) && m.jerk_rps3 >= 0) << m.jerk_rps3;
+    EXPECT_TRUE(Finite(m.reverse_limit_rot) && Finite(m.forward_limit_rot) &&
+                Finite(m.max_torque_current_a));
+    for (const auto& g : m.slots) {
+      for (const double x : {g.p, g.i, g.d, g.s, g.v, g.a, g.g}) {
+        EXPECT_TRUE(Finite(x)) << x;
+      }
+    }
+    at_edge |= m.max_voltage == 12 ||
+               m.cruise_velocity_rps == m.max_velocity_rps ||
+               m.supply_limit_a == hw::kCeilingMaxSupplyCurrentA ||
+               m.stator_limit_a == hw::kCeilingMaxStatorCurrentA ||
+               m.max_velocity_rps == hw::kCeilingMaxVelocityRps;
+    near_ceiling |= m.supply_limit_a >= 0.9 * hw::kCeilingMaxSupplyCurrentA ||
+                    m.stator_limit_a >= 0.9 * hw::kCeilingMaxStatorCurrentA ||
+                    m.max_velocity_rps >= 0.9 * hw::kCeilingMaxVelocityRps;
+    // Soft limits only in an absolute frame, inside the CANcoder's window.
+    if (m.soft_limits) {
+      ++g_counts.soft_limits;
+      EXPECT_TRUE(m.absolute_position_frame.value);
+      EXPECT_EQ(m.feedback, hw::Feedback::kRemoteCANcoder);
+      EXPECT_FALSE(m.continuous_wrap);
+      EXPECT_LT(m.reverse_limit_rot, m.forward_limit_rot);
+      EXPECT_GE(m.reverse_limit_rot * m.sensor_to_mechanism_ratio, -0.5);
+      EXPECT_LT(m.forward_limit_rot * m.sensor_to_mechanism_ratio, 0.5);
+    }
+  }
+  for (const auto& s : c.sensors) {
+    can_id(s.can_id);
+    offset(s.offset_rot);
+  }
+  for (const auto& ai : c.analog_inputs) {
+    EXPECT_TRUE(ai.channel >= 0 && ai.channel <= 7) << ai.channel;
+    at_edge |= ai.channel == 7;
+  }
+  for (const auto& pwm : c.pwm_outputs) {
+    EXPECT_TRUE(pwm.channel >= 0 && pwm.channel <= 19) << pwm.channel;
+    at_edge |= pwm.channel == 19;
+  }
+  for (const auto& e : c.encoders) {
+    if (e.kind == hw::EncoderKind::kDutyCycle) {
+      offset(e.offset_rot);
+    } else {
+      EXPECT_TRUE(Finite(e.counts_per_rev) && e.counts_per_rev > 0)
+          << e.counts_per_rev;
+    }
+  }
+  g_counts.other_devices += !c.sensors.empty() || !c.analog_inputs.empty() ||
+                            !c.encoders.empty() || !c.pwm_outputs.empty();
+
+  // The configuration crosses the wire to the gateway unchanged: encode and
+  // decode are an inverse pair over every accepted configuration.
+  hw::Config decoded;
+  EXPECT_TRUE(hw::DeserializeConfig(hw::SerializeConfig(c), decoded));
+  EXPECT_TRUE(decoded == c);
+
+  g_counts.motors += !c.motors.empty();
+  g_counts.at_edge += at_edge;
+  g_counts.near_ceiling += near_ceiling;
+}
+
+}  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, std::size_t size) {
   // Empty vectors may have a null data pointer; string_view requires a range.
   const std::string_view input(size ? reinterpret_cast<const char*>(data) : "",
                                size);
+  ++g_counts.inputs;
   talos::config::RobotConfig parsed;
   try {
     parsed = talos::config::ParseRobotConfigString(input);
@@ -26,6 +186,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, std::size_t size) {
     // Syntax and semantic rejection is the parser's documented contract.
     return 0;
   }
+  CheckAcceptedConfig(parsed);
   std::ostringstream encoded;
   encoded << toml::toml_formatter{parsed.toml_data};
   const auto again = talos::config::ParseRobotConfigString(encoded.str());
@@ -102,6 +263,13 @@ type = "TalonFX"
 can_id = 1
 foc = true
 max_torque_current_a = 40.0
+supply_limit_a = 60.0
+stator_limit_a = 100.0
+max_voltage = 12.0
+max_velocity_rps = 100.0
+cruise_velocity_rps = 100.0
+acceleration_rps2 = 200.0
+jerk_rps3 = 0.0
 slot0 = { p = 1.0, gravity_type = "Elevator" }
 
 [subsystems.drive.motors.fl_steer]
@@ -173,6 +341,15 @@ constexpr std::string_view kHostileValues[] = {
     "0",
     "-1",
     "-0.0",
+    "5e-324",
+    "-5e-324",
+    "0.5",
+    "12.000000000000002",
+    "60.000000000000007",
+    "100.00000000000001",
+    "1000.0000000000001",
+    "63",
+    "20001",
     "65536",
     "\"\"",
     "\"../escape\"",
@@ -197,6 +374,17 @@ constexpr std::string_view kHostileKeys[] = {
     "dashboard",
     "deadband_frac",
     "max_torque_current_a",
+    "supply_limit_a",
+    "stator_limit_a",
+    "max_voltage",
+    "max_velocity_rps",
+    "cruise_velocity_rps",
+    "acceleration_rps2",
+    "jerk_rps3",
+    "status_hz",
+    "offset_rot",
+    "counts_per_rev",
+    "channel",
     "soft_limits",
     "follow",
     "battery",
@@ -289,7 +477,194 @@ void RunOne(std::string_view text) {
                          text.size());
 }
 
+// A whole config built key by key: each bounded key mostly at a value on the
+// accepted side of its bound (often exactly at it), sometimes one just past
+// it, so about one config in five loads (each refused key refuses its
+// config) and every property has accepted configs at its edges to check.
+class ConfigGenerator {
+ public:
+  explicit ConfigGenerator(uint64_t seed) : rng_(seed) {}
+
+  std::string Next() {
+    next_can_ = 1;
+    std::string text = Robot();
+    const int subsystems = 1 + Below(3);
+    for (int s = 0; s < subsystems; ++s) text += Subsystem(s);
+    return text;
+  }
+
+ private:
+  int Below(std::size_t n) { return static_cast<int>(rng_() % n); }
+  bool Chance(int percent) { return Below(100) < percent; }
+  std::string Pick(std::initializer_list<std::string_view> values) {
+    return std::string{*(values.begin() + Below(values.size()))};
+  }
+  // `good` nine times in ten, else `bad`.
+  std::string Value(std::initializer_list<std::string_view> good,
+                    std::initializer_list<std::string_view> bad) {
+    return Chance(10) ? Pick(bad) : Pick(good);
+  }
+  static std::string Line(std::string_view key, const std::string& value) {
+    return std::string{key} + " = " + value + "\n";
+  }
+  std::string CanId() {
+    return Chance(4) ? Pick({"0", "62", "63", "-1"})
+                     : std::to_string(next_can_++);
+  }
+
+  std::string Robot() {
+    period_us_ = Chance(10)
+                     ? (Chance(50) ? 999 : 20001)
+                     : std::stoi(Pick({"1000", "5000", "10000", "20000"}));
+    const int min_timeout = 2 * (20000 + period_us_);
+    timeout_us_ = Chance(10) ? (Chance(50) ? min_timeout - 1 : 500001)
+                             : std::stoi(Pick({std::to_string(min_timeout),
+                                               "100000", "200000", "500000"}));
+    std::string text = "[robot]\n" +
+                       Line("period_us", std::to_string(period_us_)) +
+                       Line("command_timeout_us", std::to_string(timeout_us_));
+    if (Chance(50)) {
+      text += Line("status_hz", Value({"40", "200", "1000"},
+                                      {"0", "1000.0000000000001", "39"}));
+    }
+    if (Chance(25)) {
+      text += Line("commissioned", "true");
+      if (Chance(20)) text += Line("require_target_coverage", "false");
+    }
+    return text;
+  }
+
+  std::string Subsystem(int s) {
+    const std::string prefix = "[subsystems.s" + std::to_string(s);
+    std::string text;
+    if (Chance(40)) {
+      const int quarter = timeout_us_ / 4;
+      text += prefix + "]\n" +
+              Line("period_us", Chance(15)
+                                    ? std::to_string(quarter + 1)
+                                    : Pick({std::to_string(quarter), "5000"}));
+    }
+    if (s == 0 && Chance(5)) {
+      // The motor cap and one past it, each motor with nothing else to
+      // refuse.
+      const int motors =
+          static_cast<int>(talos::hardware::kMaxMotors) + Below(2);
+      for (int m = 0; m < motors; ++m) {
+        text += prefix + ".motors.many" + std::to_string(m) + "]\n" +
+                Line("can_id", std::to_string(next_can_++));
+      }
+      return text;
+    }
+    const int motors = Below(3);
+    for (int m = 0; m < motors; ++m) {
+      text += Motor(prefix, "m" + std::to_string(s) + "_" + std::to_string(m));
+    }
+    if (s == 0 && Chance(40)) text += OtherDevices(prefix);
+    return text;
+  }
+
+  std::string Motor(const std::string& prefix, const std::string& name) {
+    std::string text =
+        prefix + ".motors." + name + "]\n" + Line("can_id", CanId());
+    const auto maybe = [&](std::string_view key,
+                           std::initializer_list<std::string_view> good,
+                           std::initializer_list<std::string_view> bad) {
+      if (Chance(40)) text += Line(key, Value(good, bad));
+    };
+    maybe("supply_limit_a", {"5e-324", "40", "60"},
+          {"0", "60.000000000000007", "120"});
+    maybe("stator_limit_a", {"5e-324", "80", "100"},
+          {"0", "100.00000000000001", "120"});
+    maybe("max_voltage", {"5e-324", "4", "12"}, {"0", "12.000000000000002"});
+    maybe("acceleration_rps2", {"5e-324", "40"}, {"0"});
+    maybe("jerk_rps3", {"0", "100"}, {"-5e-324"});
+    maybe("rotor_to_sensor_ratio", {"1", "5e-324", "2"}, {"0"});
+    maybe("sensor_to_mechanism_ratio", {"1", "0.5", "2"}, {"0"});
+    if (Chance(30)) {
+      text +=
+          Line("slot0", "{ p = " + Value({"0", "1.5"}, {"nan", "-1"}) +
+                            ", g = " + Value({"0", "0.25"}, {"inf"}) + " }");
+    }
+    if (Chance(50)) {
+      // Cruise at, below or just past the motor's own velocity limit.
+      const bool fast = Chance(50);
+      const std::string max = fast ? "100" : "10";
+      const std::string past =
+          fast ? "100.00000000000001" : "10.000000000000002";
+      text += Line("max_velocity_rps", Chance(10) ? past : max);
+      text +=
+          Line("cruise_velocity_rps", Value({"5e-324", "5", max}, {"0", past}));
+    }
+    if (Chance(25)) {
+      // An absolute frame from a remote CANcoder, with soft limits; now and
+      // then the rezero frame, where a device reset would move them.
+      const std::string sensor = name + "_encoder";
+      text += Line("feedback", "\"RemoteCANcoder\"") +
+              Line("feedback_sensor", "\"" + sensor + "\"") +
+              Line("soft_limits", "true");
+      if (!Chance(10)) text += Line("position_frame", "\"absolute\"");
+      const bool bad = Chance(15);
+      const std::string limits =
+          bad ? Pick({"-0.50000000000000011,0.25", "-0.25,0.5", "0.3,0.2"})
+              : Pick({"-0.5,0.25", "-0.25,0.49999999999999994", "0,0.1"});
+      const auto comma = limits.find(',');
+      text += Line("reverse_limit_rot", limits.substr(0, comma)) +
+              Line("forward_limit_rot", limits.substr(comma + 1)) + prefix +
+              ".sensors." + sensor + "]\n" + Line("can_id", CanId());
+    }
+    return text;
+  }
+
+  std::string OtherDevices(const std::string& prefix) {
+    return prefix + ".sensors.gyro]\ntype = \"Pigeon2\"\n" +
+           Line("can_id", CanId()) +
+           Line("offset_rot", Value({"-0.5", "0.49999999999999994", "0"},
+                                    {"0.5", "-0.50000000000000011"})) +
+           prefix + ".analog_inputs.pot]\n" +
+           Line("channel", Value({"0", "7"}, {"8", "-1"})) + prefix +
+           ".pwm_outputs.light]\n" +
+           Line("channel", Value({"0", "19"}, {"20", "-1"})) + prefix +
+           ".encoders.absolute]\ntype = \"DutyCycleEncoder\"\ndio = 9\n" +
+           Line("offset_rot", Value({"-0.5", "0.49999999999999994", "0"},
+                                    {"0.5", "-0.50000000000000011"})) +
+           prefix + ".encoders.quadrature]\ndio_a = 10\ndio_b = 11\n" +
+           Line("counts_per_rev", Value({"2048", "5e-324"}, {"0"}));
+  }
+
+  std::mt19937_64 rng_;
+  int next_can_ = 1;
+  int period_us_ = 5000;
+  int timeout_us_ = 100000;
+};
+
 }  // namespace
+
+// REQ-CONTRACT-17: whole configs generated key by key with every bounded
+// key near its bound reach the property oracle (CheckAcceptedConfig) on
+// both sides of each bound. The floors keep the generator from degenerating
+// into configs config load refuses, which would make every property pass
+// vacuously.
+TEST(ConfigFuzzTest, GeneratedConfigsKeepEveryPropertyConfigLoadPromises) {
+  g_counts = {};
+  ConfigGenerator generator(0x7a105c0f16b0d5ULL);
+  constexpr int kCases = 4000;
+  for (int i = 0; i < kCases; ++i) RunOne(generator.Next());
+  std::printf(
+      "config_fuzz_test: %d of %d generated configs accepted; with a motor "
+      "%d, a limit near its ceiling %d, a key at its edge %d, an owner "
+      "period %d, commissioned %d, soft limits %d, other devices %d\n",
+      g_counts.accepted, g_counts.inputs, g_counts.motors,
+      g_counts.near_ceiling, g_counts.at_edge, g_counts.owner_periods,
+      g_counts.commissioned, g_counts.soft_limits, g_counts.other_devices);
+  EXPECT_GE(g_counts.accepted, kCases / 10);
+  EXPECT_LE(g_counts.accepted, kCases * 4 / 5);
+  for (const int exercised :
+       {g_counts.motors, g_counts.near_ceiling, g_counts.at_edge,
+        g_counts.owner_periods, g_counts.commissioned, g_counts.soft_limits,
+        g_counts.other_devices}) {
+    EXPECT_GE(exercised, 100);
+  }
+}
 
 TEST(ConfigFuzzTest, BoundedMutations) {
   std::vector<std::vector<uint8_t>> seeds;
