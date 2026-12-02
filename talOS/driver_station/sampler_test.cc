@@ -1,8 +1,8 @@
 // A controller processor's Driver Station generations and packet cadence
-// (sampler.h, as sim_gateway ticks it): a new mode generation on each
-// transition ARCHITECTURE.md "Targets" lists; none when the companion link
-// drops and returns in the same mode; a packet on the tick of a mode change
-// and otherwise every kSamplePeriodUs, never two in one tick.
+// (sampler.h, as the RoboRIO loop and sim_gateway tick it): a new mode
+// generation on each transition ARCHITECTURE.md "Targets" lists; none when
+// the companion link drops and returns in the same mode; a packet on the tick
+// of a mode change and otherwise every kSamplePeriodUs, never two in one tick.
 #include "talOS/driver_station/sampler.h"
 
 #include <gtest/gtest.h>

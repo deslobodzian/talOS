@@ -2,8 +2,9 @@
 
 // A controller processor's Driver Station generations and packet cadence,
 // apart from its socket and the encoding so tests can drive it tick by tick.
-// sim_gateway runs it; header only and free of other talOS dependencies, so
-// the RoboRIO program's GradleRIO build can compile it too.
+// The RoboRIO program's loop (SocketLinkTick.h) and sim_gateway run it;
+// header only and free of other talOS dependencies, so the RoboRIO program's
+// GradleRIO build compiles it.
 //
 // Every tick observes the flags the gateway is enabled from, socket open or
 // not, so a mode generation (ModeTracker) starts on the tick that first sees
