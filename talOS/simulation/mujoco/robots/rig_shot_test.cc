@@ -4,17 +4,23 @@
 // the MuJoCo gateway assembles it (MujocoGatewayExtension) and ticked as
 // RunSimGateway ticks it, at the example's start pose, with the commands the
 // example's nodes send for its joystick schedule: disabled, then TELEOP; the
-// flywheel at the shot's speed from 2 s, the feeder from 4 s.
+// flywheel at the shot's speed from 2 s, the feeder from 4 s. Its launches
+// are held to the scripted shooter's speed and their flight to a drag-free
+// ballistic, worked by hand.
 
 #include <gtest/gtest.h>
+#include <mujoco/mujoco.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -190,6 +196,138 @@ TEST(RigShot, ScoresItsPreloadsTheSameEveryRun) {
   EXPECT_GE(last.blue_points_count(), kPreloads - 1)
       << "scored " << last.blue_scored_count() << " of " << last.shots_count()
       << " launched";
+}
+
+// REQ-DEV-39, REQ-DEV-41: each of the rig's first kChecked launches, in the
+// gateway's world, leaves the exit along its axis at the speed README.md
+// "Scripted shooter" gives, v = η · r_c · w with w the flywheel's speed the
+// launch leaves (η 0.5 and r_c 0.0508 m, testdata/mujoco_rig's
+// flywheel.efficiency and radius_m, by hand), and then flies as a body under
+// gravity alone: the world's air is still (density, viscosity and wind 0),
+// its gravity is 9.81 m/s² down, and for kWatchS (well before it reaches the
+// HUB, about 0.9 s out, where the referee may move it) it touches nothing and
+// its centre after n steps of h is, as the integrator steps a free body
+// (velocity first, then position from it), p0 + v0 · n·h + g · h² ·
+// n(n+1)/2, within kFlightToleranceM (measured: 6e-14 m). A 3 % error in
+// gravity moves the centre 37 mm by 0.5 s, and one in the launch speed
+// 0.1 m. Measured: the first launch
+// leaves at 6.386 m/s, 0.4653 of the flywheel's surface speed the tick
+// before, as η / (1 + η · r_c · k) gives with J 0.0026 kg·m².
+TEST(RigShot, LaunchesAtTheShootersSpeedAndFliesUnderGravityAlone) {
+  constexpr double kEfficiency = 0.5;
+  constexpr double kContactRadiusM = 0.0508;
+  constexpr double kGravityMPerS2 = 9.81;
+  constexpr double kFlightToleranceM = 1e-3;
+  constexpr double kWatchS = 0.5;
+  constexpr unsigned kChecked = 3;
+  const config::RobotConfig config = RigConfig("rebuilt_2026");
+  Rig rig(config);
+  const mjModel* m = rig.extension.plant()->model();
+  const mjData* d = rig.extension.plant()->data();
+  EXPECT_EQ(m->opt.density, 0.0);
+  EXPECT_EQ(m->opt.viscosity, 0.0);
+  for (int k = 0; k < 3; ++k) {
+    EXPECT_EQ(m->opt.wind[k], 0.0);
+    EXPECT_NEAR(m->opt.gravity[k], k == 2 ? -kGravityMPerS2 : 0.0, 1e-12);
+  }
+  const double h = m->opt.timestep;
+  const int exit = mj_name2id(m, mjOBJ_SITE, "flywheel_motor_exit");
+  const int flywheel = mj_name2id(m, mjOBJ_JOINT, "flywheel_motor_joint");
+  ASSERT_GE(exit, 0);
+  ASSERT_GE(flywheel, 0);
+  const int flywheel_dof = m->jnt_dofadr[flywheel];
+
+  // The piece in flight: its body, free joint, launch state and time.
+  struct Flight {
+    int body{-1};
+    int joint{-1};
+    std::array<double, 3> p0{};
+    std::array<double, 3> v0{};
+    double launched_s{};
+    double free_s{};
+    double worst_m{};
+    bool flying{false};
+  };
+  std::vector<Flight> flights;
+  unsigned shots = 0;
+  double flywheel_before = 0.0;
+  for (int i = 0; i < kTicks; ++i) {
+    const ::sim::MatchState match = MatchOf(rig.Tick(i));
+    for (Flight& flight : flights) {
+      if (!flight.flying) continue;
+      bool touches = false;
+      for (int c = 0; c < d->ncon; ++c) {
+        touches = touches ||
+                  m->geom_bodyid[d->contact[c].geom[0]] == flight.body ||
+                  m->geom_bodyid[d->contact[c].geom[1]] == flight.body;
+      }
+      if (touches) {
+        flight.flying = false;
+        continue;
+      }
+      const double t = d->time - flight.launched_s;
+      const double n = std::round(t / h);
+      flight.flying = t < kWatchS - h / 2;
+      const double* p = d->qpos + m->jnt_qposadr[flight.joint];
+      for (int k = 0; k < 3; ++k) {
+        const double expected =
+            flight.p0[k] + flight.v0[k] * n * h -
+            (k == 2 ? kGravityMPerS2 : 0.0) * h * h * n * (n + 1) / 2;
+        flight.worst_m = std::max(flight.worst_m, std::abs(p[k] - expected));
+      }
+      flight.free_s = t;
+    }
+    if (match.shots_count() > shots) {
+      shots = match.shots_count();
+      if (flights.size() < kChecked) {
+        // The launched piece: the free body whose centre is at the exit.
+        Flight flight;
+        for (int j = 0; j < m->njnt; ++j) {
+          const double* p = d->qpos + m->jnt_qposadr[j];
+          if (m->jnt_type[j] == mjJNT_FREE &&
+              mju_dist3(p, d->site_xpos + 3 * exit) < 1e-6) {
+            flight.joint = j;
+            flight.body = m->jnt_bodyid[j];
+          }
+        }
+        EXPECT_GE(flight.joint, 0) << "launch " << shots << " at tick " << i;
+        if (flight.joint >= 0) {
+          const double* p = d->qpos + m->jnt_qposadr[flight.joint];
+          const double* v = d->qvel + m->jnt_dofadr[flight.joint];
+          std::copy(p, p + 3, flight.p0.begin());
+          std::copy(v, v + 3, flight.v0.begin());
+          flight.launched_s = d->time;
+          flight.flying = true;
+          const double* axis = d->site_xmat + 9 * exit;
+          const double speed = mju_norm3(v);
+          const double w = d->qvel[flywheel_dof];
+          EXPECT_GT((v[0] * axis[0] + v[1] * axis[3] + v[2] * axis[6]) / speed,
+                    1 - 1e-9)
+              << "launch " << shots << " leaves off the exit's axis";
+          EXPECT_NEAR(speed, kEfficiency * kContactRadiusM * w, 1e-9 * speed)
+              << "launch " << shots;
+          std::cout << "launch " << shots << ": " << speed << " m/s, flywheel "
+                    << flywheel_before << " rad/s the tick before, " << w
+                    << " after; speed / (r_c w before) "
+                    << speed / (kContactRadiusM * flywheel_before) << "\n";
+          flights.push_back(flight);
+        }
+      }
+    }
+    flywheel_before = d->qvel[flywheel_dof];
+    bool done = flights.size() == kChecked;
+    for (const Flight& flight : flights) done = done && !flight.flying;
+    if (done) break;
+  }
+  ASSERT_EQ(flights.size(), kChecked);
+  for (std::size_t k = 0; k < flights.size(); ++k) {
+    EXPECT_LE(flights[k].worst_m, kFlightToleranceM) << "launch " << k + 1;
+    EXPECT_GE(flights[k].free_s, kWatchS - h / 2)
+        << "launch " << k + 1 << " touched something";
+    std::cout << "launch " << k + 1 << ": free for " << flights[k].free_s
+              << " s, off the ballistic by at most " << flights[k].worst_m
+              << " m\n";
+  }
 }
 
 }  // namespace
