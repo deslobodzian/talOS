@@ -122,6 +122,10 @@ class PositionMechanism {
   // and for a limit switch only once the mechanism has come to rest after
   // the switch set the frame (see settle()).
   bool homed() const;
+  // Within tolerance_rot of this tick's goal_rot() (kAtGoal), not of what
+  // the owner asked for: under hold() that is the latch, so at the
+  // mechanism's own position, a sagged one after a re-latch included. To
+  // act on reaching a particular position, also compare goal_rot() with it.
   bool at_goal() const { return phase_ == PositionPhase::kAtGoal; }
   // An output (a goal, or homing) went out this tick.
   bool driving() const { return driving_; }

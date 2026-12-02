@@ -158,6 +158,15 @@ frame (NODE_DEVELOPMENT_GUIDE.md "Rezero and position frames"). Phases:
 driven, and `enabled` (`driving()`) is false whenever nothing is driven, so
 a homing push is `enabled` with `goal_rot` 0.
 
+`at_goal()` (`kAtGoal`) says the mechanism is within `tolerance_rot` of
+this tick's `goal_rot()`, not of what the consumer asked for. Under
+`hold()` that goal is the latch, so a hold is at goal where it began, and
+after a re-latch (below) at the sagged position: with the default
+`at_goal_debounce_us = 0` that is the first tick back. A consumer that acts
+on reaching a particular position also compares `goal_rot()` with it, as
+the example superstructure's `elevator_at` does
+([examples/superstructure](../../examples/superstructure/cpp/superstructure.h)).
+
 | Key | Unit | Default | Meaning |
 |---|---|---|---|
 | `tolerance_rot` | rot | required, > 0 | at goal within this |
