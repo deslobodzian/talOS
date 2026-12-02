@@ -5130,6 +5130,11 @@ TEST(Gateway, PendingRestoreKeepsPollingAndNeutral) {
   EXPECT_EQ(g.snapshot().counters.device_reset_count, 2u);
 }
 
+// Each request that breaks its row of the request table (README "Supported
+// Hardware Requests") neutralizes its motor alone and counts once in
+// neutralized_motor_count, on an enabled gateway: a nonzero feedforward in
+// a mode whose row says zero included, and on a neutral request too, which
+// the gateway sends as the zero-feedforward neutral.
 TEST(Gateway, RangeErrorsNeutralizeOnlyTheirMotor) {
   SimBackend backend;
   auto config = SwerveConfig(true);
@@ -5138,7 +5143,7 @@ TEST(Gateway, RangeErrorsNeutralizeOnlyTheirMotor) {
   config.motors[0].forward_limit_rot = 2;
   Gateway g{config, backend, 1};
   const double nan = std::numeric_limits<double>::quiet_NaN();
-  const std::array<MotorRequest, 8> invalid{{
+  const std::array<MotorRequest, 11> invalid{{
       {config.motors[0].id, Mode::kVelocity, 0, nan, 0},
       {config.motors[0].id, Mode::kVelocity, 0, 21, 0},
       {config.motors[0].id, Mode::kDutyCycle, 0, 1.1, 0},
@@ -5147,15 +5152,25 @@ TEST(Gateway, RangeErrorsNeutralizeOnlyTheirMotor) {
       {config.motors[0].id, Mode::kMotionMagic, 0, 3, 0},
       {config.motors[0].id, Mode::kVelocity, 0, 1, nan},
       {config.motors[0].id, Mode::kVelocity, 0, 1, 13},
+      {config.motors[0].id, Mode::kDutyCycle, 0, 0.5, 1},
+      {config.motors[0].id, Mode::kVoltage, 0, 6, 2},
+      {config.motors[0].id, Mode::kNeutral, 0, 0, 1},
   }};
   uint64_t now = 1000, sequence = 1;
   for (const auto& request : invalid) {
+    SCOPED_TRACE(::testing::Message()
+                 << "mode " << static_cast<int>(request.mode) << " demand "
+                 << request.demand << " feedforward " << request.feedforward_v);
     g.Tick(now, true);
+    const auto neutralized = g.snapshot().counters.neutralized_motor_count;
     auto command = Request(g);
     command.motors[0] = request;
     ASSERT_TRUE(g.Accept(command, sequence++, now));
+    EXPECT_EQ(g.snapshot().counters.neutralized_motor_count, neutralized + 1);
     g.Tick(++now, true);
+    // SimBackend reports velocity and voltage demands as applied (not duty).
     EXPECT_DOUBLE_EQ(g.snapshot().motors[0].velocity_rps, 0);
+    EXPECT_DOUBLE_EQ(g.snapshot().motors[0].voltage, 0);
     EXPECT_DOUBLE_EQ(g.snapshot().motors[1].velocity_rps, 1);
   }
   EXPECT_EQ(g.snapshot().counters.neutralized_motor_count, invalid.size());
