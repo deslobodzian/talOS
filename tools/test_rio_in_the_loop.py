@@ -1142,6 +1142,15 @@ def judge_disable_count(ordered, before, judged, commands, command_arrivals,
     that no tick drains its 64-frame budget (the bridge sends about one
     command a period).
 
+    The two clocks are one: the program stamps with steady_clock and the
+    relay with time.monotonic_ns, on Linux both CLOCK_MONOTONIC
+    (monotonic_us). A
+    program clock ahead of the relay's shows as a State sampled after the
+    relay read it. One behind places every drain in too late a tick, which
+    loosens both bounds (a false pass: no command is then alone); it shows
+    as every State read more than timeout_us after its sample, and both
+    fail the run. An offset smaller than that is not seen.
+
     Lower bound: a driving command forwarded after `before` was read
     (drained after the disable), drained at the latest by tick T, at or
     before `judged`, while every command of a higher sequence was
@@ -1163,6 +1172,13 @@ def judge_disable_count(ordered, before, judged, commands, command_arrivals,
                 f"after the relay read it at {s['received_us']} us: the "
                 f"RoboRIO program's clock is not the relay's, so the ticks "
                 f"that drained the commands cannot be bounded")
+    lag_us = min(s["received_us"] - s["sample_us"] for s in ordered)
+    if lag_us > timeout_us:
+        raise RuntimeError(
+            f"every State reached the relay at least {lag_us} us after its "
+            f"sample, more than the {timeout_us} us command timeout: the "
+            f"RoboRIO program's clock is not the relay's, so the ticks that "
+            f"drained the commands cannot be bounded")
     samples = [s["sample_us"] for s in ordered]
     last = before["last_command_sequence"]
     epoch = max(s["epoch"] for s in ordered)
@@ -1279,6 +1295,11 @@ def run_driving_scenario(root, wpilib, output_root):
         print((output / "bridge.txt").read_text().strip())
         print((output / "node.txt").read_text().strip())
         if wpilib:
+            least = measured["late_driving_commands"]
+            lower = (f"at least {least} (driving, each the highest of its "
+                     f"tick)" if least else
+                     "no driving command was the highest of its tick, so "
+                     "the count is judged from above only")
             print(f"disabled while driven at {measured['driven_volts']:.2f} V: "
                   f"command dropped and gateway disabled in the State "
                   f"{measured['stop_after_disable_us']} us after the disable "
@@ -1286,9 +1307,7 @@ def run_driving_scenario(root, wpilib, output_root):
                   f"{measured['zero_volts_after_disable_us']} us after it, "
                   f"{measured['settled_states']} settled States all neutral; "
                   f"{measured['rejected']} commands counted rejected while "
-                  f"disabled: at least {measured['late_driving_commands']} "
-                  f"(driving, each the highest of its tick), at most "
-                  f"{measured['countable']}")
+                  f"disabled: {lower}; at most {measured['countable']}")
 
     return output, boot if wpilib else None
 

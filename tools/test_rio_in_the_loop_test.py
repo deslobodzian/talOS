@@ -193,7 +193,8 @@ class DisableWhileDrivenJudgmentTest(unittest.TestCase):
     STOPPED = ((1, True, 0.0, 0.0),)
     DRIVE, NEUTRAL = [(1, 1)], [(1, 0)]
 
-    def run_judge(self, after, late=(), rejected=1, before_flags=None):
+    def run_judge(self, after, late=(), rejected=1, before_flags=None,
+                  read_lag_us=None):
         # States every 5 ms, State n sampled at n * 5 ms - 4 ms and read by
         # the relay third among its frames (arrival 3n); the Driver Station
         # disables at 20 ms, observed by the tick whose State (sequence 5) is
@@ -212,6 +213,9 @@ class DisableWhileDrivenJudgmentTest(unittest.TestCase):
                              motors=self.TURNING) for n in range(1, 5)]
         states += after
         states[-1] = dict(states[-1], rejected=rejected)
+        if read_lag_us is not None:
+            states = [dict(s, received_us=s["sample_us"] + read_lag_us)
+                      for s in states]
         commands = {3: (1_000, self.DRIVE)}
         arrivals = [(4, 3, sent_command(3_000))]
         for arrival, sequence, motors, forwarded_us, observed_us in late:
@@ -292,6 +296,28 @@ class DisableWhileDrivenJudgmentTest(unittest.TestCase):
         after[2] = dict(after[2], received_us=after[2]["sample_us"] - 1)
         with self.assertRaisesRegex(RuntimeError, "clock is not the relay"):
             self.run_judge(after, late=self.ALONE)
+
+    # REQ-SAFE-17: a program clock behind the relay's places every drain in
+    # too late a tick, which loosens both bounds (no command is then alone,
+    # and the lower bound is 0): every State read more than one command
+    # timeout (100 ms) after its sample shows it.
+    def test_a_clock_behind_the_relays_fails_the_run(self):
+        # Every relay time 200 ms later: the uncounted late driving command
+        # 4, refused above on one clock, would no longer be alone.
+        behind_us = 200_000
+        late = tuple((arrival, sequence, motors, forwarded_us + behind_us,
+                      observed_us) for arrival, sequence, motors,
+                     forwarded_us, observed_us in self.ALONE)
+        with self.assertRaisesRegex(RuntimeError, "clock is not the relay"):
+            self.run_judge(self.neutral_after(), late=late, rejected=0,
+                           read_lag_us=100 + behind_us)
+        # The bound: every State read one command timeout after its sample
+        # passes; a microsecond more fails.
+        self.run_judge(self.neutral_after(), late=self.ALONE,
+                       read_lag_us=100_000)
+        with self.assertRaisesRegex(RuntimeError, "clock is not the relay"):
+            self.run_judge(self.neutral_after(), late=self.ALONE,
+                           read_lag_us=100_001)
 
     # REQ-DEV-06, REQ-SAFE-18: the readings of a program that ignores its
     # Driver Station's disable each fail the run, whatever it counted.
