@@ -203,21 +203,49 @@ test('camera position survives missing uncertainty and heading without inventing
 });
 
 // The field's convention: blue origin at bottom-left, +x right, +y up, yaw
-// counter-clockwise from +x; SVG y grows down. A robot at (3.2 m, 4.1 m) is
-// centred at (160, 403.45 - 205) = (160, 198.45) px, and its heading arrow's
-// tip, 30 px out along the yaw, is hand-computed below. Each case fails if the
-// yaw's sign flips (the tip mirrors about the x axis) or x and y swap.
+// counter-clockwise from +x, the same for either alliance (the panel has no
+// alliance flip or mirror); SVG y grows down. `canvas` is that field-to-canvas
+// map, written here rather than taken from geometry.ts, and a drawn heading
+// must point from the drawn position toward canvas(x + cos yaw, y + sin yaw).
+// A yaw sign flip, a lost y flip, a degrees/radians slip or a cos/sin swap
+// each turns it away.
+const canvas = (x: number, y: number) => [x * PX_PER_M, FIELD_HEIGHT_PX - y * PX_PER_M];
+
+// Headings on both sides of zero: the axes, just either side of zero, the
+// +/-pi wrap, and seeded values over two turns each way.
+function headings(): number[] {
+  const fixed = [0, 1e-3, -1e-3, Math.PI / 2, -Math.PI / 2, Math.PI, -Math.PI,
+                 Math.PI / 6, -2 * Math.PI / 3];
+  let s = 0x7e5774;
+  const generated = Array.from({length: 24}, () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return (s / 2 ** 32 - 0.5) * 8 * Math.PI;
+  });
+  return [...fixed, ...generated];
+}
+
+// The unit vector from `from` to `to`, and the distance.
+function direction(from: number[], to: number[]): {u: number[]; length: number} {
+  const d = [to[0] - from[0], to[1] - from[1]];
+  const length = Math.hypot(d[0], d[1]);
+  return {u: [d[0] / length, d[1] / length], length};
+}
+
+function assertNear(drawn: number[], expected: number[], what: string) {
+  assert.ok(Math.abs(drawn[0] - expected[0]) < 1e-9 && Math.abs(drawn[1] - expected[1]) < 1e-9,
+            `${what}: drawn ${drawn}, expected ${expected}`);
+}
+
+// A robot at (3.2 m, 4.1 m) is centred at (160, 403.45 - 205) = (160, 198.45)
+// px; its heading arrow's tip, 30 px out along the yaw, is hand-computed for
+// +30 and -120 deg, and for every heading of `headings()` the arrow points
+// along the field's yaw mapped onto the canvas.
 test('the Field panel draws the chassis at its pose, pointing along its yaw', () => {
-  const cases: [number, number, number][] = [
-    [30, 160 + 25.981, 198.45 - 15],     // up and right
-    [-120, 160 - 15, 198.45 + 25.981],   // down and left
-  ];
-  for (const [yawDeg, tipX, tipY] of cases) {
+  const drawnArrow = (yaw: number) => {
     const tNs = '1000000000';
     const html = renderField(createStaticStudio({
       frames: [{stream_id: 's1', sequence_id: '0', timestamp_ns: tNs, dictionary_id: 1,
-                chassis: {x: 3.2, y: 4.1, z: 0, roll: 0, pitch: 0,
-                          yaw: yawDeg * Math.PI / 180},
+                chassis: {x: 3.2, y: 4.1, z: 0, roll: 0, pitch: 0, yaw},
                 channels: {}, units: {}, labels: {}}],
       playback: {mode: 'PAUSED', cursor_ns: tNs}
     }));
@@ -228,27 +256,54 @@ test('the Field panel draws the chassis at its pose, pointing along its yaw', ()
     assert.match(body, /<path d="M 0 0 H 30 /, 'the arrow points along local +x');
     // SVG's rotate(a) maps the local (30, 0) to (30 cos a, 30 sin a).
     const a = Number(angle) * Math.PI / 180;
-    const tip = [Number(tx) + 30 * Math.cos(a), Number(ty) + 30 * Math.sin(a)];
+    const centre = [Number(tx), Number(ty)];
+    return {centre, tip: [centre[0] + 30 * Math.cos(a), centre[1] + 30 * Math.sin(a)]};
+  };
+  const cases: [number, number, number][] = [
+    [30, 160 + 25.981, 198.45 - 15],     // up and right
+    [-120, 160 - 15, 198.45 + 25.981],   // down and left
+  ];
+  for (const [yawDeg, tipX, tipY] of cases) {
+    const {tip} = drawnArrow(yawDeg * Math.PI / 180);
     assert.ok(Math.abs(tip[0] - tipX) < 1e-3 && Math.abs(tip[1] - tipY) < 1e-3,
               `yaw ${yawDeg} deg: tip at ${tip}, expected ${tipX},${tipY}`);
   }
+  for (const yaw of headings()) {
+    const {centre, tip} = drawnArrow(yaw);
+    assertNear(centre, canvas(3.2, 4.1), `yaw ${yaw} rad: centre`);
+    const ahead = canvas(3.2 + Math.cos(yaw), 4.1 + Math.sin(yaw));
+    assertNear(direction(centre, tip).u, direction(centre, ahead).u, `yaw ${yaw} rad: arrow`);
+  }
 });
 
-// A camera observation's heading tick at yaw +90 deg points up the screen.
+// A camera observation's heading tick at yaw +90 deg points up the screen,
+// and for every heading of `headings()` it runs 11 px along the field's yaw
+// mapped onto the canvas.
 test('a camera observation\'s heading tick points along its yaw', () => {
-  const sample = frame(0);
-  for (const name of Object.keys(sample.channels))
-    if (name.startsWith('front_right_camera/')) delete sample.channels[name];
-  sample.channels['front_left_camera/state/pose/yaw_rad'] = Math.PI / 2;
-  const html = renderField(createStaticStudio({
-    frames: [sample], playback: {mode: 'PAUSED', cursor_ns: sample.timestamp_ns}
-  }));
+  const drawnTick = (yaw: number) => {
+    const sample = frame(0);
+    for (const name of Object.keys(sample.channels))
+      if (name.startsWith('front_right_camera/')) delete sample.channels[name];
+    sample.channels['front_left_camera/state/pose/yaw_rad'] = yaw;
+    const html = renderField(createStaticStudio({
+      frames: [sample], playback: {mode: 'PAUSED', cursor_ns: sample.timestamp_ns}
+    }));
+    const tick = /<path d="M ([^ ]+) ([^ ]+) L ([^ ]+) ([^ "]+)"/.exec(html)!;
+    const [x0, y0, x1, y1] = tick.slice(1).map(Number);
+    return {from: [x0, y0], to: [x1, y1]};
+  };
   // At (2.1 m, 3.05 m): (105, 403.45 - 152.5) px, the tick 11 px long.
-  const tick = /<path d="M ([^ ]+) ([^ ]+) L ([^ ]+) ([^ "]+)"/.exec(html)!;
-  const [x0, y0, x1, y1] = tick.slice(1).map(Number);
-  assert.ok(Math.abs(x0 - 105) < 1e-9 && Math.abs(y0 - 250.95) < 1e-9);
-  assert.ok(Math.abs(x1 - 105) < 1e-9 && Math.abs(y1 - 239.95) < 1e-9,
-            `tick ends at ${x1},${y1}`);
+  const up = drawnTick(Math.PI / 2);
+  assertNear(up.from, [105, 250.95], 'tick start');
+  assertNear(up.to, [105, 239.95], 'tick end');
+  for (const yaw of headings()) {
+    const {from, to} = drawnTick(yaw);
+    assertNear(from, canvas(2.1, 3.05), `yaw ${yaw} rad: tick start`);
+    const ahead = canvas(2.1 + Math.cos(yaw), 3.05 + Math.sin(yaw));
+    const drawn = direction(from, to);
+    assert.ok(Math.abs(drawn.length - 11) < 1e-9, `yaw ${yaw} rad: tick ${drawn.length} px`);
+    assertNear(drawn.u, direction(from, ahead).u, `yaw ${yaw} rad: tick`);
+  }
 });
 
 // --- recorded playback & window bounds --------------------------------------
