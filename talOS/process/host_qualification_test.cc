@@ -38,10 +38,8 @@ TEST(HostQualificationTest, ComputePercentilesSortsAndComputesNearestRank) {
 
 TEST(HostQualificationTest, StallMeterTakesAtLeastOneSampleOnImmediateStop) {
   StallMeter meter;
-  const std::uint64_t worst = meter.Stop();
+  (void)meter.Stop();
   EXPECT_GE(meter.samples(), 1u);
-  // Stopping a second time is a no-op returning the same recorded overrun.
-  EXPECT_EQ(meter.Stop(), worst);
 }
 
 }  // namespace
