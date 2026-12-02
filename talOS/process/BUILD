@@ -55,3 +55,16 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+# StallMeter against a real stop of the test process: a child holds it
+# stopped (SIGSTOP/SIGCONT) for 200 ms twice, about 0.5 s of real time.
+cc_test(
+    name = "stall_meter_test",
+    size = "small",
+    srcs = ["stall_meter_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":host_qualification",
+        "@googletest//:gtest_main",
+    ],
+)
