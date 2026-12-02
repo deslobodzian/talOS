@@ -18,6 +18,7 @@
 #include <optional>
 #include <ostream>
 #include <random>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -3953,6 +3954,8 @@ struct LiveDispatch {
   MonotonicTime published;  // a message's
   std::uint64_t sequence{0};
   int value{0};
+  // A firing's send on the program's sender (WriteLiveLog), when not 0.
+  int sent{0};
 };
 
 // Writes `run` as Probe's live log in `dir`, as RealtimeEventLoop's
@@ -4099,27 +4102,41 @@ class TwiceWatcher {
 };
 
 // Writes `run` as program P's live log in `dir`, as WriteProbeLog does; a
-// dispatch with no publication time is a firing.
+// dispatch with no publication time is a firing, and a firing's `sent` its
+// send on P's sender, numbered from 0 along the log.
 template <template <typename> class P>
-void WriteLiveLog(const std::string& dir,
-                  const std::vector<LiveDispatch>& run) {
-  log::LogWriter writer{dir + "/probe.tlog", "probe",
+void WriteLiveLog(const std::string& dir, const std::vector<LiveDispatch>& run,
+                  const std::string& file = "probe.tlog",
+                  MonotonicTime origin = kOrigin) {
+  log::LogWriter writer{dir + "/" + file, "probe",
                         log::LogWriterOptions{.background = false}};
-  writer.start(ManifestOf<P<Loop>>(dir + "/unused.tlog"), kOrigin);
+  const Manifest manifest = ManifestOf<P<Loop>>(dir + "/unused.tlog");
+  const auto sender = std::find_if(
+      manifest.begin(), manifest.end(), [](const Registration& registration) {
+        return registration.kind == SourceKind::SENDER;
+      });
+  writer.start(manifest, origin);
   std::uint64_t index = 0;
+  std::uint64_t sends = 0;
   for (const LiveDispatch& live : run) {
     const bool firing = live.published == MonotonicTime{};
     const EventsTest::SensorMessage message{live.value, 0.0F, 0.0F};
-    writer.dispatch(
-        Context{.kind = firing ? EventKind::TIMER : EventKind::MESSAGE,
-                .source_id = live.source,
-                .dispatch_index = ++index,
-                .event_time = live.event_time,
-                .now = live.now,
-                .publish_time = firing ? MonotonicTime{} : live.published,
-                .sequence = firing ? 1 : live.sequence},
-        firing ? std::span<const std::byte>{}
-               : std::as_bytes(std::span{&message, 1}));
+    const Context context{
+        .kind = firing ? EventKind::TIMER : EventKind::MESSAGE,
+        .source_id = live.source,
+        .dispatch_index = ++index,
+        .event_time = live.event_time,
+        .now = live.now,
+        .publish_time = firing ? MonotonicTime{} : live.published,
+        .sequence =
+            firing ? std::max<std::uint64_t>(live.sequence, 1) : live.sequence};
+    writer.dispatch(context, firing ? std::span<const std::byte>{}
+                                    : std::as_bytes(std::span{&message, 1}));
+    if (live.sent != 0 && sender != manifest.end()) {
+      const EventsTest::SensorMessage sent{live.sent, 0.0F, 0.0F};
+      writer.send(context, sender->id, std::as_bytes(std::span{&sent, 1}),
+                  /*status=*/0, sends++);
+    }
   }
   const MonotonicTime exit = run.back().now + 1us;
   writer.finish(Context{.kind = EventKind::EXIT,
@@ -4129,12 +4146,13 @@ void WriteLiveLog(const std::string& dir,
   writer.flush();
 }
 
-// What program P saw live (its log replayed exactly), and what it sees fed
-// its own receipts by input replay under Delivery::ON_PUBLISH, on a loop
-// that drains at most `cap` messages of a topic at once.
+// What program P saw live (its log `file` in `dir` replayed exactly), and
+// what it sees fed its own receipts (every log in `dir`) by input replay
+// under `delivery`, on a loop that drains at most `cap` messages of a
+// topic at once.
 template <template <typename> class P>
-auto LiveOf(const std::string& dir) {
-  log::LogReader reader{dir + "/probe.tlog"};
+auto LiveOf(const std::string& dir, const std::string& file = "probe.tlog") {
+  log::LogReader reader{dir + "/" + file};
   ReplayEventLoop<> replay{reader};
   P<ReplayEventLoop<>> program{replay};
   replay.run();
@@ -4276,15 +4294,16 @@ TEST(InputReplay, ADrainTheReplayLoopCannotTakeWholeReplaysInOrder) {
 }
 
 // The watchers of a generated program, in registration order: what each
-// reads (latest value, prompt callback, quiet callback) and which of three
-// topics.
+// reads (latest value, prompt callback, quiet callback) and which of four
+// topics, the last of which the program sends itself.
 enum class Reads : std::uint8_t { kLatest, kPrompt, kQuiet };
 struct Watching {
   Reads reads;
   std::size_t topic;
 };
 using Layout = std::array<Watching, 3>;
-constexpr std::array<Layout, 4> kLayouts = {{
+constexpr std::size_t kEchoTopic = 3;
+constexpr std::array<Layout, 5> kLayouts = {{
     // A node's Subscription, callback and Wake::kAtDrain callback.
     {{{Reads::kLatest, 0}, {Reads::kPrompt, 1}, {Reads::kQuiet, 2}}},
     // The latest value last: a timer pass's second drain can take a newer
@@ -4294,9 +4313,15 @@ constexpr std::array<Layout, 4> kLayouts = {{
     {{{Reads::kLatest, 0}, {Reads::kPrompt, 0}, {Reads::kQuiet, 1}}},
     // The same after a quiet topic, whose cap can end a timer pass's drain.
     {{{Reads::kQuiet, 1}, {Reads::kLatest, 0}, {Reads::kPrompt, 0}}},
+    // A topic the program sends at every firing of its first timer and
+    // watches, between two recorded ones.
+    {{{Reads::kPrompt, 0}, {Reads::kQuiet, kEchoTopic}, {Reads::kLatest, 1}}},
 }};
-constexpr std::array<std::string_view, 3> kShapedTopics = {
-    "/shaped/first", "/shaped/second", "/shaped/third"};
+constexpr std::array<std::string_view, 4> kShapedTopics = {
+    "/shaped/first", "/shaped/second", "/shaped/third", "/shaped/echo"};
+// What a generated program sends at the n-th firing of its first timer
+// (from 1), on the topic it sends: above every recorded topic's value.
+constexpr int kEchoed = 1000;
 // Two timers, sources 0 and 1, due together every 2 ms.
 constexpr std::array<Duration, 2> kShapedPeriods = {1ms, 2ms};
 constexpr std::uint16_t kShapedTimers = 2;
@@ -4336,6 +4361,12 @@ class Shaped {
                                                                 this);
       if (watching.reads == Reads::kPrompt) prompt_ = id;
     }
+    for (const Watching& watching : kLayouts.at(kLayout)) {
+      if (watching.topic == kEchoTopic) {
+        echo_ = make_sender<EventsTest::SensorMessage>(
+            loop, kShapedTopics.at(kEchoTopic));
+      }
+    }
     for (std::size_t timer = 0; timer < ticks_.size(); ++timer) {
       ticks_.at(timer).setup_periodic(
           loop.monotonic_now() + kShapedPeriods.at(timer),
@@ -4350,6 +4381,9 @@ class Shaped {
   void on_tick(const Context& context) {
     seen.push_back({{context.source_id, context.event_time.nanos(), values_},
                     context.event_time.nanos()});
+    if (context.source_id == 0 && echo_.valid()) {
+      echo_.send(EventsTest::SensorMessage{kEchoed + ++echoes_, 0.0F, 0.0F});
+    }
   }
   void on_message(const Context& context,
                   const EventsTest::SensorMessage& message) {
@@ -4359,6 +4393,8 @@ class Shaped {
   }
 
   std::array<Timer<L>, 2> ticks_;
+  Sender<L, EventsTest::SensorMessage> echo_;
+  int echoes_{0};
   std::uint16_t prompt_{0};
   std::array<int, 3> values_{};
 };
@@ -4371,59 +4407,83 @@ template <typename L>
 using WatchedTwice = Shaped<L, 2>;
 template <typename L>
 using QuietFirst = Shaped<L, 3>;
+template <typename L>
+using Echoing = Shaped<L, 4>;
 
-// A generated program's live run as RealtimeEventLoop makes one under
-// ON_PUBLISH (or POLL), from `seed`, draining at most `cap` messages of a
-// watcher at once: each topic's messages published at random times over
-// 20 ms, half of them in bursts 1 to 10 us apart, and readable up to 30 us
-// later; a timer pass runs the due timers in (deadline, id) order, each
-// after drains stamped with its deadline, repeated while one stops at the
-// cap (up to (1023 / cap) + 2); a wait wakes for the next prompt message or
-// deadline, up to 300 us late, and a readable prompt topic wins over an
-// expired deadline; one wait in four is cut short by the backstop's woken
-// drain, which finds no prompt message; a woken drain stamps a prompt
-// message with its publication time and the others with the wake, and one
-// that stops at the cap is followed at once by another, after any due
-// timers. Under POLL nothing wakes the loop but its deadlines and its poll
-// tick's (every 333 us, off the timers' grid), whose drain stamps every
-// message with that deadline and is not repeated at the cap; an overdue
-// poll tick coalesces. Each dispatch takes 1 to 4 us,
-// and a drain reads what became readable while it ran, but both watchers of
-// a topic watched twice read what was readable at its first read (one that
-// became readable between them is not replayable: the replayed loop's
-// watchers share one channel). `masked` marks the
-// dispatches of a woken drain that ran past the next deadline or read a
-// message published after it began: replay runs that drain at another
-// instant (the deadline, or the latest publication), so their event_time is
-// not compared.
-struct ShapedRun {
+// How a generated program's live run goes besides its layout and cap.
+struct Generation {
+  Delivery delivery{Delivery::ON_PUBLISH};
+  // The program restarts: a second run, its origin kRestartAfter after the
+  // first's, reads each topic from the writer's next publication, the
+  // writer having published on through the restart.
+  bool restart{false};
+  // One wait in eight oversleeps by 1 to 2.5 ms, so a firing can be a
+  // period or more late: it coalesces the deadlines it missed (its cycles
+  // above 1), as the realtime loop's scheduler does.
+  bool late{false};
+};
+
+// One run's log: its origin, its dispatches and which of them are masked.
+struct ShapedLog {
+  MonotonicTime origin;
   std::vector<LiveDispatch> run;
   std::vector<bool> masked;
 };
 
-ShapedRun GenerateShapedRun(const Layout& layout, std::size_t cap,
-                            std::uint32_t seed,
-                            Delivery delivery = Delivery::ON_PUBLISH) {
-  const bool polled = delivery == Delivery::POLL;
+constexpr Duration kShapedSpan = 20ms;
+constexpr Duration kRestartAfter = 30ms;
+
+// A generated program's live run as RealtimeEventLoop makes one under
+// ON_PUBLISH (or POLL), from `seed`, draining at most `cap` messages of a
+// watcher at once: each topic's messages published at random times over
+// 20 ms (50 ms with a restart), half of them in bursts 1 to 10 us apart,
+// and readable up to 30 us later; a timer pass runs the due timers in
+// (deadline, id) order, each after drains stamped with its deadline,
+// repeated while one stops at the cap (up to (1023 / cap) + 2); a wait
+// wakes for the next prompt message or deadline, up to 300 us late, and a
+// readable prompt topic wins over an expired deadline; one wait in four is
+// cut short by the backstop's woken drain, which finds no prompt message; a
+// woken drain stamps a prompt message with its publication time and the
+// others with the wake, and one that stops at the cap is followed at once
+// by another, after any due timers. Under POLL nothing wakes the loop but
+// its deadlines and its poll tick's (every 333 us, off the timers' grid),
+// whose drain stamps every message with that deadline and is not repeated
+// at the cap; an overdue poll tick coalesces. Each dispatch takes 1 to
+// 4 us, and a drain reads what became readable while it ran, but both
+// watchers of a topic watched twice read what was readable at its first
+// read (one that became readable between them is not replayable: the
+// replayed loop's watchers share one channel). The topic the program sends
+// carries, from each firing of its first timer, kEchoed plus that firing's
+// count, readable at once. `masked` marks the dispatches of a woken drain
+// that ran past the next deadline or read a message published after it
+// began: replay runs that drain at another instant (the deadline, or the
+// latest publication), so their event_time is not compared. Each run lasts
+// kShapedSpan.
+std::vector<ShapedLog> GenerateShapedRun(const Layout& layout, std::size_t cap,
+                                         std::uint32_t seed,
+                                         const Generation& generation = {}) {
+  const bool polled = generation.delivery == Delivery::POLL;
   constexpr Duration kPollPeriod = 333us;
   std::mt19937 random{seed};
   const auto uniform = [&](std::int64_t low, std::int64_t high) {
     return std::uniform_int_distribution<std::int64_t>{low, high}(random);
   };
-  constexpr Duration kSpan = 20ms;
+  const Duration span =
+      generation.restart ? kRestartAfter + kShapedSpan : kShapedSpan;
   struct Pending {
     MonotonicTime published;
     MonotonicTime readable;
     std::uint64_t sequence{0};
     int value{0};
   };
-  std::array<std::vector<Pending>, 3> topics;
+  std::array<std::vector<Pending>, kShapedTopics.size()> topics;
   int value = 0;
-  for (std::vector<Pending>& topic : topics) {
+  for (std::size_t index = 0; index < kEchoTopic; ++index) {
+    std::vector<Pending>& topic = topics.at(index);
     std::vector<std::int64_t> times;
     const auto count = uniform(5, 40);
     for (std::int64_t k = 0; k < count; ++k) {
-      std::int64_t time = uniform(100'000, kSpan.count());
+      std::int64_t time = uniform(100'000, span.count());
       times.push_back(time);
       if (uniform(0, 1) == 0) {
         for (auto burst = uniform(1, 4); burst > 0; --burst) {
@@ -4440,124 +4500,160 @@ ShapedRun GenerateShapedRun(const Layout& layout, std::size_t cap,
       topic.push_back({published, readable, topic.size(), ++value});
     }
   }
-  std::array<std::size_t, 3> next{};  // per watcher
-  ShapedRun shaped;
-  std::vector<LiveDispatch>& run = shaped.run;
-  MonotonicTime now = kOrigin;
-  const auto dispatch = [&](LiveDispatch live) {
-    run.push_back(live);
-    shaped.masked.push_back(false);
-    now = now + Duration{uniform(1'000, 4'000)};
-  };
-  std::array<MonotonicTime, 2> deadlines = {kOrigin + kShapedPeriods[0],
-                                            kOrigin + kShapedPeriods[1]};
-  // Returns whether a sequence watcher stopped at the cap.
-  const auto drain = [&](MonotonicTime tick, bool woken) {
-    const std::size_t start = run.size();
-    bool capped = false;
-    std::array<std::optional<MonotonicTime>, 3> horizons;
+  const bool echoes = std::any_of(
+      layout.begin(), layout.end(),
+      [](const Watching& watching) { return watching.topic == kEchoTopic; });
+  std::vector<ShapedLog> logs;
+  const auto generate = [&](MonotonicTime origin) {
+    ShapedLog& shaped = logs.emplace_back(ShapedLog{.origin = origin});
+    std::vector<LiveDispatch>& run = shaped.run;
+    // Per watcher: a run reads its topic from the writer's next publication.
+    std::array<std::size_t, 3> next{};
     for (std::size_t w = 0; w < layout.size(); ++w) {
       const std::vector<Pending>& topic = topics.at(layout.at(w).topic);
-      const MonotonicTime horizon =
-          horizons.at(layout.at(w).topic).value_or(now);
-      horizons.at(layout.at(w).topic) = horizon;
-      std::size_t& unread = next.at(w);
-      const auto source = static_cast<std::uint16_t>(w + kShapedTimers);
-      if (layout.at(w).reads == Reads::kLatest) {
-        std::size_t newest = unread;
-        while (newest < topic.size() && topic[newest].readable <= horizon) {
-          ++newest;
+      next.at(w) = static_cast<std::size_t>(
+          std::partition_point(topic.begin(), topic.end(),
+                               [&](const Pending& message) {
+                                 return message.published <= origin;
+                               }) -
+          topic.begin());
+    }
+    int echoed = 0;
+    MonotonicTime now = origin;
+    const auto dispatch = [&](LiveDispatch live) {
+      run.push_back(live);
+      shaped.masked.push_back(false);
+      now = now + Duration{uniform(1'000, 4'000)};
+    };
+    std::array<MonotonicTime, 2> deadlines = {origin + kShapedPeriods[0],
+                                              origin + kShapedPeriods[1]};
+    // Returns whether a sequence watcher stopped at the cap.
+    const auto drain = [&](MonotonicTime tick, bool woken) {
+      const std::size_t start = run.size();
+      bool capped = false;
+      std::array<std::optional<MonotonicTime>, kShapedTopics.size()> horizons;
+      for (std::size_t w = 0; w < layout.size(); ++w) {
+        const std::vector<Pending>& topic = topics.at(layout.at(w).topic);
+        const MonotonicTime horizon =
+            horizons.at(layout.at(w).topic).value_or(now);
+        horizons.at(layout.at(w).topic) = horizon;
+        std::size_t& unread = next.at(w);
+        const auto source = static_cast<std::uint16_t>(w + kShapedTimers);
+        if (layout.at(w).reads == Reads::kLatest) {
+          std::size_t newest = unread;
+          while (newest < topic.size() && topic[newest].readable <= horizon) {
+            ++newest;
+          }
+          if (newest == unread) continue;
+          unread = newest;
+          const Pending& message = topic[newest - 1];
+          dispatch({source, tick, now, message.published, message.sequence,
+                    message.value});
+          continue;
         }
-        if (newest == unread) continue;
-        unread = newest;
-        const Pending& message = topic[newest - 1];
-        dispatch({source, tick, now, message.published, message.sequence,
-                  message.value});
-        continue;
+        const bool prompt = layout.at(w).reads == Reads::kPrompt;
+        std::size_t taken = 0;
+        while (taken < cap && unread < topic.size() &&
+               topic[unread].readable <= horizon) {
+          const Pending& message = topic[unread++];
+          ++taken;
+          dispatch({source,
+                    woken && prompt ? std::min(message.published, now) : tick,
+                    now, message.published, message.sequence, message.value});
+        }
+        capped = capped || taken == cap;
       }
-      const bool prompt = layout.at(w).reads == Reads::kPrompt;
-      std::size_t taken = 0;
-      while (taken < cap && unread < topic.size() &&
-             topic[unread].readable <= horizon) {
-        const Pending& message = topic[unread++];
-        ++taken;
-        dispatch({source,
-                  woken && prompt ? std::min(message.published, now) : tick,
-                  now, message.published, message.sequence, message.value});
+      if (woken) {
+        bool elsewhere = tick > std::min(deadlines[0], deadlines[1]);
+        for (std::size_t k = start; k < run.size(); ++k) {
+          elsewhere = elsewhere || run[k].published > tick;
+        }
+        for (std::size_t k = start; k < run.size(); ++k) {
+          shaped.masked[k] = elsewhere;
+        }
       }
-      capped = capped || taken == cap;
-    }
-    if (woken) {
-      bool elsewhere = tick > std::min(deadlines[0], deadlines[1]);
-      for (std::size_t k = start; k < run.size(); ++k) {
-        elsewhere = elsewhere || run[k].published > tick;
+      return capped;
+    };
+    const std::size_t max_passes = 1023 / cap + 2;
+    const auto prompt_readable = [&]() -> std::optional<MonotonicTime> {
+      std::optional<MonotonicTime> earliest;
+      for (std::size_t w = 0; w < layout.size(); ++w) {
+        const std::vector<Pending>& topic = topics.at(layout.at(w).topic);
+        if (layout.at(w).reads != Reads::kPrompt ||
+            next.at(w) >= topic.size()) {
+          continue;
+        }
+        const MonotonicTime readable = topic[next.at(w)].readable;
+        if (!earliest || readable < *earliest) earliest = readable;
       }
-      for (std::size_t k = start; k < run.size(); ++k) {
-        shaped.masked[k] = elsewhere;
-      }
-    }
-    return capped;
-  };
-  const std::size_t max_passes = 1023 / cap + 2;
-  const auto prompt_readable = [&]() -> std::optional<MonotonicTime> {
-    std::optional<MonotonicTime> earliest;
-    for (std::size_t w = 0; w < layout.size(); ++w) {
-      const std::vector<Pending>& topic = topics.at(layout.at(w).topic);
-      if (layout.at(w).reads != Reads::kPrompt || next.at(w) >= topic.size()) {
-        continue;
-      }
-      const MonotonicTime readable = topic[next.at(w)].readable;
-      if (!earliest || readable < *earliest) earliest = readable;
-    }
-    return earliest;
-  };
-  std::optional<bool> backlog;  // a capped woken drain's: drain again
-  MonotonicTime poll = kOrigin + kPollPeriod;
-  while (true) {
+      return earliest;
+    };
+    std::optional<bool> backlog;  // a capped woken drain's: drain again
+    MonotonicTime poll = origin + kPollPeriod;
     while (true) {
-      const std::size_t timer = deadlines[1] < deadlines[0] ? 1 : 0;
-      if (polled && poll < deadlines.at(timer) && poll <= now) {
-        drain(poll, false);
-        while (poll <= now) poll = poll + kPollPeriod;
+      while (true) {
+        const std::size_t timer = deadlines[1] < deadlines[0] ? 1 : 0;
+        if (polled && poll < deadlines.at(timer) && poll <= now) {
+          drain(poll, false);
+          while (poll <= now) poll = poll + kPollPeriod;
+          continue;
+        }
+        if (deadlines.at(timer) > now) break;
+        const Duration period = kShapedPeriods.at(timer);
+        const Duration late = now - deadlines.at(timer);
+        if (!generation.late && late >= period) {
+          throw std::logic_error("generated run overslept a period");
+        }
+        const auto cycles = static_cast<std::uint64_t>(late / period) + 1;
+        for (std::size_t pass = 0; pass < max_passes; ++pass) {
+          if (!drain(deadlines.at(timer), false)) break;
+        }
+        LiveDispatch firing{.source = static_cast<std::uint16_t>(timer),
+                            .event_time = deadlines.at(timer),
+                            .now = now,
+                            .sequence = cycles};
+        if (timer == 0 && echoes) {
+          std::vector<Pending>& echo = topics.at(kEchoTopic);
+          firing.sent = kEchoed + ++echoed;
+          echo.push_back({now, now, echo.size(), firing.sent});
+        }
+        dispatch(firing);
+        deadlines.at(timer) =
+            deadlines.at(timer) + period * static_cast<std::int64_t>(cycles);
+      }
+      if (now >= origin + kShapedSpan) break;
+      if (backlog) {
+        backlog = drain(now, *backlog) ? backlog : std::nullopt;
         continue;
       }
-      if (deadlines.at(timer) > now) break;
-      if (now - deadlines.at(timer) >= kShapedPeriods.at(timer)) {
-        throw std::logic_error("generated run overslept a period");
+      if (polled) {
+        now = std::max(now, std::min({deadlines[0], deadlines[1], poll}) +
+                                Duration{uniform(0, 300'000)});
+        continue;
       }
-      for (std::size_t pass = 0; pass < max_passes; ++pass) {
-        if (!drain(deadlines.at(timer), false)) break;
+      const std::optional<MonotonicTime> readable = prompt_readable();
+      if (!readable || *readable > now) {
+        const MonotonicTime deadline = std::min(deadlines[0], deadlines[1]);
+        const MonotonicTime wake =
+            readable ? std::min(deadline, *readable) : deadline;
+        if (wake - now > 2us && uniform(0, 3) == 0) {
+          now = now + Duration{uniform(1'000, (wake - now).count() - 1'000)};
+          if (drain(now, true)) backlog = true;
+          continue;
+        }
+        now = std::max(now, wake + Duration{uniform(0, 300'000)});
+        if (generation.late && uniform(0, 7) == 0) {
+          now = now + Duration{uniform(1'000'000, 2'500'000)};
+        }
       }
-      dispatch({static_cast<std::uint16_t>(timer), deadlines.at(timer), now});
-      deadlines.at(timer) = deadlines.at(timer) + kShapedPeriods.at(timer);
-    }
-    if (now >= kOrigin + kSpan) break;
-    if (backlog) {
-      backlog = drain(now, *backlog) ? backlog : std::nullopt;
-      continue;
-    }
-    if (polled) {
-      now = std::max(now, std::min({deadlines[0], deadlines[1], poll}) +
-                              Duration{uniform(0, 300'000)});
-      continue;
-    }
-    const std::optional<MonotonicTime> readable = prompt_readable();
-    if (!readable || *readable > now) {
-      const MonotonicTime deadline = std::min(deadlines[0], deadlines[1]);
-      const MonotonicTime wake =
-          readable ? std::min(deadline, *readable) : deadline;
-      if (wake - now > 2us && uniform(0, 3) == 0) {
-        now = now + Duration{uniform(1'000, (wake - now).count() - 1'000)};
+      if (const auto ready = prompt_readable(); ready && *ready <= now) {
         if (drain(now, true)) backlog = true;
-        continue;
       }
-      now = std::max(now, wake + Duration{uniform(0, 300'000)});
     }
-    if (const auto ready = prompt_readable(); ready && *ready <= now) {
-      if (drain(now, true)) backlog = true;
-    }
-  }
-  return shaped;
+  };
+  generate(kOrigin);
+  if (generation.restart) generate(kOrigin + kRestartAfter);
+  return logs;
 }
 
 void Mask(const std::vector<bool>& masked, std::vector<ShapedSeen>& live,
@@ -4570,25 +4666,107 @@ void Mask(const std::vector<bool>& masked, std::vector<ShapedSeen>& live,
   }
 }
 
-// Replays 100 generated runs of layout `layout` under `delivery`, every
+// A firing: its timer and deadline.
+using Firing = std::pair<std::uint16_t, std::int64_t>;
+
+// The firings the replayed loop makes that `logs` did not record: every
+// deadline a late firing coalesced, and, for a restarted program, which
+// replays as one run on its first run's grid (with no end clamped before
+// an unfired deadline), every deadline after a run's last firing of a
+// timer, up to the next run's first or, after the last run, to its exit.
+std::multiset<Firing> UnrecordedFirings(const std::vector<ShapedLog>& logs) {
+  std::multiset<Firing> unrecorded;
+  for (std::uint16_t timer = 0; timer < kShapedTimers; ++timer) {
+    const Duration period = kShapedPeriods.at(timer);
+    std::optional<MonotonicTime> next;  // after the previous run's last
+    for (const ShapedLog& log : logs) {
+      bool first = true;
+      for (const LiveDispatch& dispatch : log.run) {
+        if (dispatch.published != MonotonicTime{} || dispatch.source != timer) {
+          continue;
+        }
+        for (; first && next && *next < dispatch.event_time;
+             next = *next + period) {
+          unrecorded.emplace(timer, next->nanos());
+        }
+        first = false;
+        const auto cycles = std::max<std::uint64_t>(dispatch.sequence, 1);
+        for (std::uint64_t k = 1; k < cycles; ++k) {
+          unrecorded.emplace(timer, (dispatch.event_time +
+                                     period * static_cast<std::int64_t>(k))
+                                        .nanos());
+        }
+        next = dispatch.event_time + period * static_cast<std::int64_t>(cycles);
+      }
+    }
+    const MonotonicTime exit = logs.back().run.back().now + 1us;
+    for (; logs.size() > 1 && next && *next <= exit; next = *next + period) {
+      unrecorded.emplace(timer, next->nanos());
+    }
+  }
+  return unrecorded;
+}
+
+// Replays 100 generated runs of layout `layout` as `generation` says, every
 // other one on a loop that takes `small_cap` messages of a watcher per
-// drain, the rest 64.
+// drain, the rest 64. Each log is what its run saw (a restarted program
+// starts again with no values); the replayed program runs once, so it also
+// sees exactly the firings no log recorded (UnrecordedFirings), which are
+// set apart before the rest is compared, and after a restart a watcher's
+// value it has not been fed in the later run is not compared.
 template <template <typename> class P>
-void ExpectShapedRunsReplayAsRecorded(
-    std::size_t layout, std::size_t small_cap,
-    Delivery delivery = Delivery::ON_PUBLISH) {
+void ExpectShapedRunsReplayAsRecorded(std::size_t layout, std::size_t small_cap,
+                                      const Generation& generation = {}) {
   const std::string dir = TempDir("shaped");
   for (std::uint32_t seed = 1; seed <= 100; ++seed) {
     const std::size_t cap = seed % 2 == 0 ? 64 : small_cap;
     SCOPED_TRACE("seed " + std::to_string(seed) + ", cap " +
                  std::to_string(cap));
-    const ShapedRun shaped =
-        GenerateShapedRun(kLayouts.at(layout), cap, seed, delivery);
-    WriteLiveLog<P>(dir, shaped.run);
-    std::vector<ShapedSeen> live = LiveOf<P>(dir);
-    ASSERT_EQ(live.size(), shaped.run.size());
-    std::vector<ShapedSeen> replayed = ReplayedOf<P>(dir, cap, delivery);
-    Mask(shaped.masked, live, replayed);
+    const std::vector<ShapedLog> logs =
+        GenerateShapedRun(kLayouts.at(layout), cap, seed, generation);
+    std::vector<ShapedSeen> live;
+    std::vector<bool> masked;
+    std::set<Firing> recorded;
+    std::size_t first_run = 0;
+    for (std::size_t k = 0; k < logs.size(); ++k) {
+      const std::string file =
+          k == 0 ? "probe.tlog" : "probe.restart" + std::to_string(k) + ".tlog";
+      WriteLiveLog<P>(dir, logs[k].run, file, logs[k].origin);
+      const std::vector<ShapedSeen> seen = LiveOf<P>(dir, file);
+      ASSERT_EQ(seen.size(), logs[k].run.size());
+      live.insert(live.end(), seen.begin(), seen.end());
+      masked.insert(masked.end(), logs[k].masked.begin(), logs[k].masked.end());
+      for (const LiveDispatch& dispatch : logs[k].run) {
+        if (dispatch.published == MonotonicTime{}) {
+          recorded.emplace(dispatch.source, dispatch.event_time.nanos());
+        }
+      }
+      if (k == 0) first_run = seen.size();
+    }
+    std::vector<ShapedSeen> replayed =
+        ReplayedOf<P>(dir, cap, generation.delivery);
+    std::multiset<Firing> unrecorded;
+    std::erase_if(replayed, [&](const ShapedSeen& seen) {
+      const Firing firing{seen.seen.source, seen.event_ns};
+      if (seen.seen.source >= kShapedTimers || recorded.contains(firing)) {
+        return false;
+      }
+      unrecorded.insert(firing);
+      return true;
+    });
+    EXPECT_EQ(unrecorded, UnrecordedFirings(logs));
+    std::array<bool, 3> fed{};
+    for (std::size_t k = first_run; logs.size() > 1 && k < replayed.size();
+         ++k) {
+      ProbeSeen& seen = replayed[k].seen;
+      if (seen.source >= kShapedTimers) {
+        fed.at(seen.source - kShapedTimers) = true;
+      }
+      for (std::size_t w = 0; w < fed.size(); ++w) {
+        if (!fed.at(w)) seen.values.at(w) = 0;
+      }
+    }
+    Mask(masked, live, replayed);
     const auto differs = std::mismatch(live.begin(), live.end(),
                                        replayed.begin(), replayed.end());
     ASSERT_EQ(replayed, live) << "first difference at dispatch "
@@ -4603,10 +4781,15 @@ void ExpectShapedRunsReplayAsRecorded(
 // it ran after live. The runs hold drains that stop at the cap, a
 // latest-value topic twice in one recorded drain, a topic watched twice,
 // two timers due at one instant and backstop drains, and, under POLL, poll
-// ticks' drains. The topic watched twice runs on the cap of 64 only: where
-// its sequence watcher stops at the cap in a drain in which its
-// latest-value watcher took a later message, the replayed drain cannot tell
-// how many messages each live drain after it took.
+// ticks' drains; a topic the program sends and watches, which replay does
+// not feed but the program's own sends reach in the recorded drains; a
+// restarted program, which replays as one run on its first run's timeline;
+// and firings a period or more late, whose coalesced deadlines the replayed
+// loop makes too. The topic watched twice runs on the cap of 64 only: where
+// its sequence watcher stops at a smaller cap in a drain in which its
+// latest-value watcher took a later message, replay splits the drain at
+// that cap counting every message of the topic, so the latest-value watcher
+// takes an earlier one than it did live (seed 1 at cap 2).
 // REQ-OPS-14
 TEST(InputReplay, GeneratedRunsOfEveryDrainShapeReplayAsRecorded) {
   {
@@ -4623,11 +4806,35 @@ TEST(InputReplay, GeneratedRunsOfEveryDrainShapeReplayAsRecorded) {
   }
   {
     SCOPED_TRACE("latest, sequence, quiet, under POLL");
-    ExpectShapedRunsReplayAsRecorded<ShapedProbe>(0, 2, Delivery::POLL);
+    ExpectShapedRunsReplayAsRecorded<ShapedProbe>(0, 2,
+                                                  {.delivery = Delivery::POLL});
   }
   {
     SCOPED_TRACE("sequence, quiet, latest, under POLL");
-    ExpectShapedRunsReplayAsRecorded<LatestLast>(1, 2, Delivery::POLL);
+    ExpectShapedRunsReplayAsRecorded<LatestLast>(1, 2,
+                                                 {.delivery = Delivery::POLL});
+  }
+  {
+    SCOPED_TRACE("a topic the program sends and watches");
+    ExpectShapedRunsReplayAsRecorded<Echoing>(4, 2);
+  }
+  {
+    SCOPED_TRACE("a restarted program");
+    ExpectShapedRunsReplayAsRecorded<ShapedProbe>(0, 2, {.restart = true});
+  }
+  {
+    SCOPED_TRACE("a restarted program, under POLL");
+    ExpectShapedRunsReplayAsRecorded<LatestLast>(
+        1, 2, {.delivery = Delivery::POLL, .restart = true});
+  }
+  {
+    SCOPED_TRACE("late firings");
+    ExpectShapedRunsReplayAsRecorded<ShapedProbe>(0, 2, {.late = true});
+  }
+  {
+    SCOPED_TRACE("a topic watched twice, restarted, with late firings");
+    ExpectShapedRunsReplayAsRecorded<WatchedTwice>(
+        2, 64, {.restart = true, .late = true});
   }
 }
 
