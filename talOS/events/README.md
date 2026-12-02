@@ -293,12 +293,16 @@ The realtime loop runs that schedule from the moment `run()` starts: a timer
 armed for the origin plus 1 ms first comes due 1 ms into the run. Whatever ran
 between construction and `run()` (a node's config parsing, imports, device
 setup) is therefore not reported as a timer's first `latency()`, missed
-periods or `SourceCounters::max_latency_ns`. A message is: a prompt
-watcher's message published after the watcher attached, at registration,
-and before the run is drained when the run starts, and its `latency()`, and
+periods or `SourceCounters::max_latency_ns`. A message can be: one
+published after its watcher attached, at registration, and before `run()`
+waits in the topic for the run's first drain. When that drain is a woken
+one, a prompt watcher's message in it is stamped with its publication
+time, as any prompt message in a woken drain is, so its `latency()`, and
 that watcher's `max_latency_ns`, count from its publication, construction
-included, as for any prompt message
+included
 (`RealtimeEventLoop.QuietBacklogPreservesPublishEventTimeForConcurrentPromptBacklog`).
+When it is a timer pass's (a timer armed for the origin is due as the run
+starts), every message in it is stamped with the deadline, the run start.
 The log records each firing at the deadline the loop used, and replay takes
 firings from the log, so replay is unaffected.
 
