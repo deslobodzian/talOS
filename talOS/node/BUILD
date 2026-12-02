@@ -168,6 +168,21 @@ talos_cc_node(
     ],
 )
 
+# A node with an actuator's endpoints, parameters read conditionally and a
+# UDP socket it binds unless described, for the --describe tests.
+talos_cc_node(
+    name = "actuator_node",
+    srcs = ["testdata/actuator_node.cc"],
+    node_name = "actuator_node",
+    visibility = ["//visibility:private"],
+    deps = [
+        ":access",
+        ":test_messages",
+        "//talOS/introspection:describe",
+        "//talOS/process",
+    ],
+)
+
 # A node that prints Node::describing() from its constructor.
 talos_cc_node(
     name = "describing_node",
@@ -195,6 +210,7 @@ cc_test(
     srcs = ["node_binary_test.cc"],
     data = [
         "testdata/robot.toml",
+        ":actuator_node",
         ":blocked_node",
         ":describing_node",
         ":graph_node",
@@ -202,6 +218,7 @@ cc_test(
     ],
     env = {
         "TALOS_TEST_NODE": "$(rlocationpath :test_node)",
+        "TALOS_ACTUATOR_NODE": "$(rlocationpath :actuator_node)",
         "TALOS_BLOCKED_NODE": "$(rlocationpath :blocked_node)",
         "TALOS_DESCRIBING_NODE": "$(rlocationpath :describing_node)",
         "TALOS_GRAPH_NODE": "$(rlocationpath :graph_node)",

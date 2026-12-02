@@ -142,6 +142,30 @@ cc_test(
     ],
 )
 
+# hardware_node --describe as the launcher runs it, a child process beside
+# a held UDP port, trapped shared-memory names and a loopback controller:
+# the integration tier (docs/TESTING.md §2).
+cc_test(
+    name = "describe_test",
+    size = "small",
+    srcs = ["describe_test.cc"],
+    data = [":hardware_node"],
+    env = {"HARDWARE_NODE": "$(rlocationpath :hardware_node)"},
+    tags = ["integration"],
+    deps = [
+        ":messages",
+        ":node_test_support",
+        "//talOS/hardware",
+        "//talOS/introspection:describe",
+        "//talOS/introspection:registry",
+        "//talOS/memory:shared_memory",
+        "//talOS/protocol",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+        "@rules_cc//cc/runfiles",
+    ],
+)
+
 # Run() on real time and loopback UDP: the integration tier
 # (docs/TESTING.md §2), kept out of node_test's synthetic-time logic tests.
 # Its bounds are ratios of counts and event-driven waits; the wall-clock
