@@ -58,6 +58,14 @@ constexpr const char* kModeSchedule = "disabled:0.2,auto:0.4,teleop:30";
 // gateway that never gives the data ends here, and the cases fail on what
 // it gave. A run that gives it is stopped well before.
 constexpr const char* kDurationS = "30";
+// The rover config's [robot] period_us (testdata/rover/robot.toml).
+constexpr uint64_t kPeriodNs = 5'000'000;
+// The schedule starts once the gateway keeps time: this many consecutive
+// /sim/state/match gaps, each shorter than one and a half periods (no tick
+// missed). While the field's FUEL settle a tick can take hundreds of
+// milliseconds on a slow host, and a schedule started then would spend
+// AUTO's 0.4 s on a handful of ticks.
+constexpr int kOnTimeGaps = 20;
 
 std::string Runfile(const char* env) {
   std::string error;
@@ -241,8 +249,9 @@ std::vector<Endpoint> Endpoints(const std::vector<Source>& sources) {
 
 // One run on the 2026 field. It starts with no schedule start; the first
 // Driver Station packet received attaches the /sim/state/match and
-// /sim/telemetry/pieces subscribers, and the first drained /sim/state/match
-// tick sets the schedules' time zero 100 ms past that tick.
+// /sim/telemetry/pieces subscribers, and once the drained /sim/state/match
+// ticks show the gateway keeping time (kOnTimeGaps), the newest sets the
+// schedules' time zero 100 ms past that tick.
 struct MatchRun {
   std::vector<ds::DriverStationData> packets;  // from time zero on
   std::vector<::sim::MatchState> matches;
@@ -255,9 +264,11 @@ struct MatchRun {
 
 // The rover's config with `[simulation.mujoco] sleeping = true`, beside a
 // copy of its model, so resting FUEL sleeps and a tick costs what the awake
-// trees cost: the run then holds real time on a slow host (a sanitizer
-// build), as a user's config does (README.md "When the host cannot hold real
-// time"). Nothing judged here reads a FUEL's motion: the periods and their
+// trees cost, as a user's config does (README.md "When the host cannot hold
+// real time"). Until the dropped FUEL have settled and slept, a tick on a
+// slow host (a sanitizer build) can still overrun its period many times
+// over, which is why RunGateway starts the schedule only once the gateway
+// keeps time. Nothing judged here reads a FUEL's motion: the periods and their
 // countdown, the Driver Station packets against their tick's match, the
 // pieces message's count and cadence and the live row are the same asleep.
 std::string SleepingRoverConfig() {
@@ -334,9 +345,17 @@ MatchRun RunGateway() {
   ScopedChild child(pid);
   std::optional<ipc::Subscriber<::sim::MatchState>> subscriber;
   std::optional<ipc::Subscriber<::sim::GamePieces>> pieces;
+  // Consecutive on-time gaps at the end of run.matches (kOnTimeGaps).
+  int on_time_gaps = 0;
   const auto drain = [&] {
     if (subscriber) {
       while (const auto message = subscriber->read_next()) {
+        if (!run.matches.empty()) {
+          const uint64_t gap_ns = message->message.sample_time_ns() -
+                                  run.matches.back().sample_time_ns();
+          on_time_gaps =
+              gap_ns > 0 && gap_ns < kPeriodNs * 3 / 2 ? on_time_gaps + 1 : 0;
+        }
         run.matches.push_back(message->message);
       }
     }
@@ -381,10 +400,12 @@ MatchRun RunGateway() {
   std::array<uint8_t, protocol::kMaxFrameSize> buffer{};
   while (idle < 200 && received < 20000) {
     drain();
-    // Write schedule_start only after subscriber is attached and has read a
-    // /sim/state/match tick, anchored 100 ms past that newest tick so a host
-    // stall cannot put start_us before subscriber's first tick or in the past.
-    if (run.start_us == 0 && !run.matches.empty()) {
+    // Write schedule_start only after the subscriber has read kOnTimeGaps
+    // consecutive on-time /sim/state/match gaps (the gateway keeps time, so
+    // AUTO's 0.4 s spans its ticks), anchored 100 ms past the newest tick so
+    // a host stall cannot put start_us before the subscriber's first tick or
+    // in the past. The loop's bounds above stay the hang bound.
+    if (run.start_us == 0 && on_time_gaps >= kOnTimeGaps) {
       run.start_us = run.matches.back().sample_time_ns() / 1000 + 100'000;
       const std::string partial = start_file + ".partial";
       {
