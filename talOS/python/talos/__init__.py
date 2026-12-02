@@ -415,6 +415,11 @@ class StateMachine(_OnNode):
 
     @property
     def time_in_state(self):
+        """Seconds since go() entered the state: elapsed time, so it
+        includes a stall the node did not observe (a state entered 30 ms
+        before a 600 ms stall reads 0.63 s on the first tick back). Do not
+        let it permit an action; see docs/NODE_DEVELOPMENT_GUIDE.md
+        "Durations across a stall"."""
         return _abi.value(lib.talos_state_machine_time_in_state_ns(
             self._node, self._index), 0) / _NS
 

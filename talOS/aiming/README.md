@@ -159,8 +159,14 @@ the first failing one is the reason:
 A NaN error fails its check. Readiness rises only after `settle_tick_count`
 consecutive passing ticks (1 means at once) and drops on the first failing
 tick. `tick_index` is the caller's own tick counter: a streak continues
-only from `tick_index - 1`, so ticks the caller skipped (disabled, paused)
-restart the count, and a re-enable cannot report ready without settling.
+only from `tick_index - 1`, so ticks the caller ran without calling
+`Update` (disabled, not solving) restart the count, and a re-enable cannot
+report ready without settling. What it counts is ticks, not time: numbered
+by `Node::tick()`, a stall (the node paused, or one late tick) is one tick
+and the streak continues across it, so `settle_tick_count` passing ticks
+can span far more time than they observed; numbered from the clock
+(`now()` over the period), a stall skips numbers and restarts the count
+([durations across a stall](../../docs/NODE_DEVELOPMENT_GUIDE.md#durations-across-a-stall)).
 `Reset()` restarts it explicitly (a new goal). Nothing here reads a clock,
 so the gate is exact in simulation and replay. `CheckReadiness` is the same check without the
 debounce.

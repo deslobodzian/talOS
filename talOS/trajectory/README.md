@@ -248,7 +248,13 @@ tick: `follower.step(...)`, send the speeds on the drivetrain's `auto` lane,
 act on each marker in `cursor.advance(trajectory_, elapsed_s)`, and
 `release()` the lane once `finished`. A trajectory built from the live pose
 inside `update()` uses `reserve()` once and `assign()` (or
-`MakeStraightLine()`) per rebuild. The trajectory library does no actuation gating: the
+`MakeStraightLine()`) per rebuild. `elapsed_s` taken as `now()` minus the
+start includes a node stall: on the first tick back the reference jumps
+along the path by the stall, the follower commands the error that leaves
+(up to `max_linear_mps`), and `advance()` returns every marker in the
+skipped span in that one call, in time order
+([durations across a stall](../../docs/NODE_DEVELOPMENT_GUIDE.md#durations-across-a-stall)).
+The trajectory library does no actuation gating: the
 drivetrain's `Target` and `robot_enabled` still decide whether anything moves.
 
 ## Tests

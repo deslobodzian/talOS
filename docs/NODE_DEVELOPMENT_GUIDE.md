@@ -25,7 +25,7 @@ the constructor; `update()` runs every period.
 | `sub.value()`, `sub->field()`, `has_value()` | `sub.value` (`None` before the first), `has_value` | |
 | `sub.fresh()`, `fresh(max_age)`, `age()`, `updated()` | `sub.fresh()`, `fresh(max_age)`, `age`, `updated` | fresh: younger than `[robot] command_timeout_us` |
 | `pub.send(M{...})` | `pub.send(field=value, ...)` or `send(message)` | Python names every field, as the C++ constructor takes every one: an omitted field raises `TypeError` naming it (also for `TargetLane.send`, `sim.publish`, `sim.publish_target`) |
-| `StateMachine<S> sm{node, S::A}`: `state()`, `is()`, `go()`, `previous()`, `time_in_state()`, `just_entered()` | `talos.StateMachine(node, A, states=S)`: same, `is_()`; `states=` (optional) makes reprs and errors show names | |
+| `StateMachine<S> sm{node, S::A}`: `state()`, `is()`, `go()`, `previous()`, `time_in_state()`, `just_entered()` | `talos.StateMachine(node, A, states=S)`: same, `is_()`; `states=` (optional) makes reprs and errors show names | `time_in_state()` includes a stall ([durations across a stall](#durations-across-a-stall)) |
 | `node.publish_bytes(topic, max_bytes, {.drop_newest, .external})` → `send(span<const byte>)` | `node.publish_bytes(topic, max_bytes, drop_newest=..., external=...)` → `send(bytes)` | variable-length feed outside the loop (not logged); used by telemetry |
 | `TALOS_NODE(Class)` in one `.cc` | `talos_py_node(class_name = ...)` | |
 
@@ -43,6 +43,41 @@ refuse a topic that resolves under `/hw/request`. A `remap` that is not a
 table is refused at config load, naming the key and the file. A value that
 is not a string is refused when the node opens that topic, naming the node
 and the topic.
+
+### Durations across a stall
+
+A node's clock runs while the node does not. After a stall (the process
+paused, or one tick that ran very late; `testing::Sim::pause` models both)
+the first tick back sees `now()` advanced by the whole stall but `tick()`
+by one, since overdue timers coalesce, and nothing the node commanded was
+driven for most of it (the bridge holds a silent node's last request for
+its owner timeout, then sends neutral). So a duration taken as `now()`
+minus a start includes time the node never observed:
+
+- `StateMachine::time_in_state()` (`time_in_state` in Python) is `now()`
+  minus the time `go()` entered the state: a state entered 30 ms before a
+  600 ms stall reads 630 ms on the first tick back.
+- `aiming::ReadinessGate` counts ticks the caller numbers; numbered by
+  `tick()`, a stall is one tick and a settling streak continues across it
+  ([readiness](../talOS/aiming/README.md#readiness)).
+- `trajectory::HolonomicFollower::step` and `EventCursor::advance` use the
+  elapsed time the caller passes: from `now()`, the reference jumps along
+  the path by the stall and every marker in the skipped span fires on the
+  first tick back ([using it from a node](../talOS/trajectory/README.md#using-it-from-a-node)).
+
+The rule: a duration that permits an action (fire, release a piece,
+advance a sequence step) counts only time the node observed, by counting
+ticks or by adding each tick's gap capped at two periods; a duration that
+stops or faults (a give-up timeout, a stall detector) may use elapsed time,
+since a stall only makes it act sooner. For `talOS/mechanisms`' own
+durations see [talOS/mechanisms](../talOS/mechanisms/README.md).
+
+```cpp
+// update(): spin up for 500 ms of observed time, then fire
+spun_ = sm.just_entered() ? Duration{} : spun_ + std::min(node.now() - last_, 2 * node.period());
+last_ = node.now();
+if (sm.is(Mode::kSpinup) && spun_ >= 500ms) sm.go(Mode::kFire);
+```
 
 ### Parameters
 

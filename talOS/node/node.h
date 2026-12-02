@@ -340,6 +340,10 @@ class StateMachine {
         detail::NodeDetail::state_machine_previous(*node_, index_));
   }
   void go(S next);  // no-op when next == state()
+  // now() minus when go() entered the state: elapsed time, so it includes
+  // a stall the node did not observe (a state entered 30 ms before a 600 ms
+  // stall reads 630 ms on the first tick back). Do not let it permit an
+  // action; see docs/NODE_DEVELOPMENT_GUIDE.md "Durations across a stall".
   Duration time_in_state() const {
     return detail::NodeDetail::state_machine_time_in_state(*node_, index_);
   }
