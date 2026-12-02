@@ -140,9 +140,11 @@ inline Duration ObservationGap(const Node& node) { return 2 * node.period(); }
 
 // The bridge's owner timeout for this node (hardware::OwnerTimeoutUs, the
 // bridge's own rule): through a gap between update() ticks no longer than
-// this the bridge keeps the node's last demand, so its motors were driven;
-// only after a longer one may they have been neutral (and a held mechanism
-// have sagged) while nothing here watched.
+// this the bridge keeps the node's last demand; after a longer one it sends
+// the motors neutral (and a held mechanism may sag) while nothing here
+// watches. The gateway can still neutralize every output during a shorter
+// gap, or with none (a merged command whose oldest observation reaches
+// command_timeout_us: ARCHITECTURE.md "The tick"), which nothing here sees.
 inline Duration OwnerTimeout(Node& node) {
   const auto period_us =
       std::chrono::duration_cast<std::chrono::microseconds>(node.period());

@@ -178,9 +178,10 @@ bool VelocityMechanism::ramp_start_recent() const {
 // The shooter's readiness rule: consecutive ticks inside the entry band of
 // the clamped goal to enter, the wider exit band to stay. A driving tick
 // after a gap (more than ramp_gap_ since the last driving tick: a stalled
-// node, whose wheel the bridge may have sent neutral unseen) loses at speed
-// and starts the count over at itself, as a changed goal does: at speed is
-// a permit, and the ticks before the gap are not consecutive observations.
+// node) loses at speed and starts the count over at itself, as a changed
+// goal does: at speed is a permit, and the ticks before the gap are not
+// consecutive observations, even when the bridge kept the wheel's demand
+// through it (a gap within the owner timeout).
 void VelocityMechanism::readiness(double requested_rps, bool after_gap) {
   bool at_speed = phase_ == VelocityPhase::kAtSpeed;
   if (!driving_ || std::abs(goal_rps_) <= kTargetEpsilonRps) {

@@ -143,8 +143,8 @@ Two periods (`ObservationGap` in `params.h`) are at most the owner timeout
 in any config the loader accepts; a gap of exactly two periods (one missed
 tick) is observed time. A hold, which drives rather than permits, keeps its
 latch through any gap up to the owner timeout, through which the bridge
-kept driving it, and is taken again only after a longer one (`hold()`
-below).
+keeps its demand, and is taken again only after a longer one; the gateway
+can still have sent it neutral meanwhile (`hold()` below).
 
 Each class allocates only in its constructor. A bad parameter throws
 `std::invalid_argument` naming `<name>.<key>` at construction. By then the
@@ -204,7 +204,7 @@ on the next tick; a stall push keeps pushing meanwhile.
 |---|---|---|
 | `"none"` | the motor's absolute frame; construction refuses a `"rezero"`-frame motor, which would never drive | |
 | `"limit_switch"` | `rezero(home_rot)` after `home_samples` consecutive closed readings while unzeroed; zeroes an idle mechanism too. A switch sample that is not `connected()` (an input not answering, a gateway configuring) is no reading: it does not count, and it ends a run of closed readings, as a disconnected motor ends a homing push. Homing then completes only once the mechanism is at rest (see settling below) | `limit_switch` (digital input name), `limit_switch_closed_reads` (bool, default false: normally open to ground behind the pull-up, so a cut wire reads open), `home_samples` (default 3), `home_margin_rot` (> 0 and less than the travel from `home_rot` to the far limit), plus the drive keys |
-| `"stall"` | `rezero(home_rot)` once the push has held the mechanism still (`|velocity| < homing_stall_rps`) under load (`|current()| >= homing_stall_current_a`, stator amps) for `homing_stall_us`, counted only once the current push has moved it `homing_min_travel_rot` in `homing_v`'s direction (toward `home_rot`) from where that push began or has lasted `homing_min_push_us`, so a slow start is not taken for the stop; a goal lost mid-push ends the push, and its motion does not count for the next; so does more than two node periods between ticks (a stalled node, during which the bridge's owner timeout may have held the push neutral), though the timeout counts that time; and a one-tick position step faster than the motor's `max_velocity_rps` allows (a frame jump, not motion) starts the push over | the drive keys, `homing_stall_current_a` (A, required, > 0 and below the motor's `stator_limit_a`), `homing_min_push_us` (µs, required, > 0), `homing_min_travel_rot` (rot, required, > 0 and less than the travel); `homing_timeout_us` must exceed `homing_min_push_us + homing_stall_us` plus two node periods. Since stillness under load after the minimum push is taken as the stop, `homing_v` must be enough to move the mechanism against its worst-case load (friction, gravity, a held piece) anywhere in its travel; a push too weak to move it homes wherever it sticks |
+| `"stall"` | `rezero(home_rot)` once the push has held the mechanism still (`|velocity| < homing_stall_rps`) under load (`|current()| >= homing_stall_current_a`, stator amps) for `homing_stall_us`, counted only once the current push has moved it `homing_min_travel_rot` in `homing_v`'s direction (toward `home_rot`) from where that push began or has lasted `homing_min_push_us`, so a slow start is not taken for the stop; a goal lost mid-push ends the push, and its motion does not count for the next; so does more than two node periods between ticks (a stalled node, during which the bridge's owner timeout may have held the push neutral), though the timeout counts that time, so a node whose ticks land persistently that far apart never homes by stall and faults `kHomingTimeout`; and a one-tick position step faster than the motor's `max_velocity_rps` allows (a frame jump, not motion) starts the push over | the drive keys, `homing_stall_current_a` (A, required, > 0 and below the motor's `stator_limit_a`), `homing_min_push_us` (µs, required, > 0), `homing_min_travel_rot` (rot, required, > 0 and less than the travel); `homing_timeout_us` must exceed `homing_min_push_us + homing_stall_us` plus two node periods. Since stillness under load after the minimum push is taken as the stop, `homing_v` must be enough to move the mechanism against its worst-case load (friction, gravity, a held piece) anywhere in its travel; a push too weak to move it homes wherever it sticks |
 | `"absolute"` | `rezero(sensor * absolute_rot_per_sensor_rot + absolute_offset_rot)` whenever unzeroed and both read, with sample ages at the same State (`position_age()`) known and at most `RezeroAgeBound` apart (so without waiting for the bridge's clock mapping), without motion | `absolute_sensor` (CANcoder name), `absolute_rot_per_sensor_rot` (default 1), `absolute_offset_rot` (rot, default 0), `absolute_margin_rot` (rot, required, > 0). The RoboRIO configures every CANcoder's discontinuity at 0.5, so it reads absolute position in [-0.5, 0.5) rotations (`PhoenixBackend.cpp`); the frame can name only the one sensor rotation `absolute_offset_rot ± 0.5·|absolute_rot_per_sensor_rot|`. The whole physical range must lie strictly inside it: the travel `min_rot..max_rot` widened by `absolute_margin_rot` at each end, which must cover the hard stops and any overshoot past the travel, since a mechanism resting just past the window reads across the discontinuity and takes a frame a whole sensor rotation away. `SimHardware` and the physics simulator wrap a CANcoder reading the same way |
 
 Stall homing reads stator current. Component tests set it with
@@ -274,6 +274,26 @@ kept the hold's demand, so the latch stands however far the mechanism
 reads from it, and a node ticking persistently past two periods within the
 owner timeout does not walk the latch down by the hold's steady-state
 error.
+
+A node whose ticks land persistently more than its owner timeout apart is
+sent neutral by the bridge in every gap, so whenever the mechanism reads
+more than `tolerance_rot` from the latch on the tick back (the hold's
+steady-state error plus what it sagged) the hold is taken again where it
+reads (clamped to the travel), every tick: the latch walks by that error
+each tick, the way the mechanism sags, until `min_rot` or `max_rot` or a
+stop, while `/hw/status` raises `alert_warning_owner_timed_out`.
+
+The bridge keeping a demand does not make the gateway apply it: the
+gateway neutralizes every output once the oldest State any owner still
+merged built its request from is `command_timeout_us` old (ARCHITECTURE.md
+"The tick"). So when the node's last request before a gap observed a State
+already about half the timeout old (States lost or late on the link),
+a gap shorter than the owner timeout can end in neutral, and another owner
+gone silent on such a request neutralizes this one's motor with no gap here
+at all. The hold does not see such a neutral: on the next tick whose
+request the gateway accepts, it drives the mechanism from where it sagged
+back to its latch (along Motion Magic's profile; a position step under
+`control = "position"`), as it would correct a bump of that size.
 
 ## Writing the arm yourself
 
@@ -400,7 +420,10 @@ goal by more than 1e-3 rot/s restarts the entry count (asked goals beyond
 `max_velocity_rps` that clamp to the same goal do not). So does a driving
 tick more than two node periods after the last (a stalled node): it loses
 at speed and counts as the first entry tick, so a node ticking persistently
-that far apart is at speed only with an `at_speed_entry_tick_count` of 1. A tick counts
+that far apart is at speed only with an `at_speed_entry_tick_count` of 1,
+even with the wheel at speed and its demand kept by the bridge (a gap
+within the owner timeout): at speed is a permit, and the time between such
+ticks was not observed. A tick counts
 toward at speed only on a recent velocity sample: `Motor::velocity_age()`,
 its age at the State it arrived in, at most `ReadinessAgeBound` (`devices.h`: four status periods,
 20 ms at 200 Hz, the age at which the RoboRIO reports a signal late; wider

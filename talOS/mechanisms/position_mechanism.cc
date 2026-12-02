@@ -553,10 +553,12 @@ void PositionMechanism::drive_goal(Request request, double request_rot,
     // the latch, it holds where it is now, as a hold after a neutral spell
     // does, rather than driving back; within tolerance it keeps the latch.
     // A shorter gap keeps the latch however far the mechanism reads: the
-    // bridge kept driving it there, so a shortfall is the hold's
+    // bridge kept its demand, so a shortfall is most likely the hold's
     // steady-state error (gravity against a hold with no integral term),
     // and re-latching at it on each tick of a node ticking persistently
     // past two periods would walk the latch down by that error every tick.
+    // A neutral the gateway applied without a gap past the owner timeout
+    // (README.md, hold()) is not seen here: the hold drives back.
     const double here_rot = std::clamp(position_rot_, min_rot_, max_rot_);
     if (!held_rot_ || (after_owner_timeout &&
                        std::abs(here_rot - *held_rot_) > tolerance_rot_)) {
