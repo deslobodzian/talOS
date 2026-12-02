@@ -143,6 +143,40 @@ TEST(Capture, LinuxDriverTimestampSanityChecksZeroFutureAndStale) {
   }
 }
 
+// The driver stamp is whole microseconds, but the monotonic reading it is
+// judged against is nanoseconds: the window (delivery - 5 s, delivery] holds
+// to the nanosecond at both ends.
+TEST(Capture, LinuxDriverTimestampWindowHoldsToTheNanosecond) {
+  constexpr uint32_t kMonoSoe =
+      V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
+  constexpr timeval kStamp{100, 0};
+  constexpr int64_t kStampNs = 100'000'000'000LL;
+  constexpr int64_t kNodeDeliveryNs = 200'000'000'000LL;
+  const struct {
+    int64_t age_ns;  // delivery_ns - the driver's stamp.
+    bool accepted;
+  } cases[] = {
+      {-1, false},  // The monotonic read 1 ns before the stamp.
+      {0, true},
+      {kMaxV4L2DriverTimestampAgeNs - 1, true},
+      {kMaxV4L2DriverTimestampAgeNs, false},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(testing::Message() << "age_ns " << c.age_ns);
+    const auto r = ResolveV4L2Timestamp(kMonoSoe, kStamp, kStampNs + c.age_ns,
+                                        kNodeDeliveryNs, "rkisp1");
+    if (c.accepted) {
+      EXPECT_EQ(r.capture_time_ns, kNodeDeliveryNs - c.age_ns);
+      EXPECT_EQ(r.raw_timestamp_ns, kStampNs);
+      EXPECT_EQ(r.kind, TimestampKind::kStartOfExposure);
+    } else {
+      EXPECT_EQ(r.capture_time_ns, kNodeDeliveryNs);
+      EXPECT_EQ(r.raw_timestamp_ns, kStampNs + c.age_ns);
+      EXPECT_EQ(r.kind, TimestampKind::kDelivery);
+    }
+  }
+}
+
 struct FakeV4L2State {
   static constexpr uint32_t kWidth = 64;
   static constexpr uint32_t kHeight = 48;
