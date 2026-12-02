@@ -22,8 +22,10 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -35,6 +37,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -909,7 +912,8 @@ TEST(ClosedOutput, MemberStdoutAndStderrBothLandInNodeLog) {
 // When a member's log writer stalls (here writing to an unread FIFO),
 // ChildOutput keeps draining the member's pipe into its bounded memory buffer
 // without blocking the producer, counts drops past the buffer limit, and writes
-// the drop marker once the writer catches up.
+// the drop marker once the writer catches up: every byte is either in the log
+// or counted, the same count in the markers and in Dropped.
 TEST(ClosedOutput, ChildOutputDropsAndMarksWhenLogWriterStalls) {
   const std::string fifo_path = TempPath("stalled_writer.fifo");
   ::remove(fifo_path.c_str());
@@ -946,12 +950,38 @@ TEST(ClosedOutput, ChildOutputDropsAndMarksWhenLogWriterStalls) {
   ::close(fifo_rd);
   ::remove(fifo_path.c_str());
 
+  // Every byte of the payload is either in the log or counted dropped, by
+  // the drop notes in the log (each a line of its own, "[launcher] N bytes
+  // ...", beside the "[launcher] alpha run 0" line naming the run) and by
+  // Dropped alike.
+  constexpr std::string_view kLauncher = "[launcher] ";
+  uint64_t kept = 0;
+  uint64_t noted = 0;
+  std::size_t notes = 0;
+  std::string_view rest = drained;
+  while (!rest.empty()) {
+    const std::size_t newline = rest.find('\n');
+    const std::string_view line = rest.substr(0, newline);
+    rest = newline == std::string_view::npos ? std::string_view{}
+                                             : rest.substr(newline + 1);
+    if (!line.starts_with(kLauncher)) {
+      kept += static_cast<uint64_t>(std::count(line.begin(), line.end(), 's'));
+      continue;
+    }
+    uint64_t count = 0;
+    const char* const last = line.data() + line.size();
+    const auto [end, error] =
+        std::from_chars(line.data() + kLauncher.size(), last, count);
+    if (error != std::errc{}) continue;  // not a drop note
+    ASSERT_TRUE(std::string_view(end, last - end).starts_with(" bytes "))
+        << line;
+    noted += count;
+    ++notes;
+  }
   EXPECT_GT(dropped_while_stalled, 0u);
-  EXPECT_GE(dropped_total, dropped_while_stalled);
-  EXPECT_NE(drained.find(
-                " bytes of output dropped here: the launcher's log writer fell "
-                "behind\n"),
-            std::string::npos);
+  EXPECT_GE(notes, 1u);
+  EXPECT_EQ(kept + noted, uint64_t{4} << 20) << kept << " kept";
+  EXPECT_EQ(dropped_total, noted);
 }
 
 // REQ-OPS-10
