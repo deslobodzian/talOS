@@ -24,6 +24,7 @@
 #include <mutex>
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -685,6 +686,8 @@ class Source final : public CameraSource {
     talos::process::ConfigureBackgroundThread();
     std::string reason = "capture stopped";
     const CameraMode mode = CurrentMode();
+    // The driver's sequence of the previous buffer this stream dequeued.
+    std::optional<uint32_t> previous_sequence;
     while (!stop.stop_requested()) {
       pollfd poll_fd{fd_, POLLIN, 0};
       const int ready = sys_.poll_fn(&poll_fd, 1, 100);
@@ -712,6 +715,13 @@ class Source final : public CameraSource {
         reason = std::string("VIDIOC_DQBUF: ") + std::strerror(errno);
         break;
       }
+      // Frames the driver lost before this dequeue; the frame ids below
+      // stay the source's own count of delivered frames.
+      if (previous_sequence) {
+        dropped_frames_ +=
+            V4L2FramesLostBetween(*previous_sequence, buffer.sequence);
+      }
+      previous_sequence = buffer.sequence;
       timespec now{};
       sys_.clock_gettime_fn(CLOCK_MONOTONIC, &now);
       const int64_t delivery =
@@ -755,8 +765,9 @@ class Source final : public CameraSource {
         }
       } else {
         // An errored or short driver buffer, or an MJPG frame that is
-        // truncated or does not decode to the mode's size; counted by the
-        // consumer through dropped_frames().
+        // truncated or does not decode to the mode's size; counted, with
+        // the frames lost before the dequeue, by the consumer through
+        // dropped_frames().
         ++dropped_frames_;
       }
       if (Ioctl(sys_, fd_, VIDIOC_QBUF, &buffer) < 0) {

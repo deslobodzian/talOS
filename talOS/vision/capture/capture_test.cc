@@ -627,8 +627,8 @@ TEST(Capture, LinuxDisconnectReleasesDeviceAllowsSelfStopAndSetMode) {
 // buffer as errored. Each buffer's stamp is judged against a CLOCK_MONOTONIC
 // read made after its own dequeue and mapped onto the node clock read with
 // it; one whose stamp is after that read is still delivered, at the node
-// clock's reading, as a delivery stamp. The driver's own frame sequence is
-// not read: frames it lost before the dequeue are not counted here.
+// clock's reading, as a delivery stamp. Frames the driver lost before the
+// dequeue: LinuxDriverSequenceGapsCountAsDropped.
 TEST(Capture, LinuxDeliveredFrameKeepsDriverStrideStampAndCountsErrors) {
   constexpr uint32_t kStride = FakeV4L2State::kWidth + 16;  // Row padding.
   constexpr size_t kPaddedSize =
@@ -756,6 +756,84 @@ TEST(Capture, LinuxDeliveredFrameKeepsDriverStrideStampAndCountsErrors) {
   EXPECT_EQ(received[1].metadata.raw_timestamp_ns, kMonotonicNs[2]);
   EXPECT_EQ(received[1].metadata.capture_time.nanos(), kNodeNs[2]);
   EXPECT_EQ(received[1].metadata.timestamp_kind, TimestampKind::kDelivery);
+}
+
+// The source's dropped_frames() after it dequeues, in each stream (one
+// Start() to Stop()), buffers carrying the given driver sequence numbers,
+// every one delivered.
+uint64_t DroppedOverSequences(
+    const std::vector<std::vector<uint32_t>>& streams) {
+  CameraSourceConfig config;
+  config.device_path = "/dev/fakevideo0";
+  config.width = FakeV4L2State::kWidth;
+  config.height = FakeV4L2State::kHeight;
+  config.fps = FakeV4L2State::kFps;
+  config.format = PixelFormat::kGray8;
+  FakeV4L2State state;
+  std::vector<uint32_t> script;
+  for (const auto& stream : streams) {
+    script.insert(script.end(), stream.begin(), stream.end());
+  }
+  std::atomic<size_t> queued{0};
+  std::atomic<size_t> dequeued{0};
+  auto sys = state.Syscalls([&](pollfd* fds, nfds_t, int) {
+    if (dequeued.load() < queued.load()) {
+      fds[0].revents = POLLIN;
+      return 1;
+    }
+    return 0;
+  });
+  auto base_ioctl = sys.ioctl_fn;
+  // NOLINTNEXTLINE(google-runtime-int): glibc ioctl request type
+  sys.ioctl_fn = [&, base_ioctl](int fd, unsigned long req, void* arg) {
+    if (req == VIDIOC_DQBUF) {
+      auto* b = static_cast<v4l2_buffer*>(arg);
+      b->index = 0;
+      b->bytesused = FakeV4L2State::kBufSize;
+      b->flags = 0;
+      b->sequence = script.at(dequeued.fetch_add(1));
+      return 0;
+    }
+    return base_ioctl(fd, req, arg);
+  };
+  auto source = CreateV4L2CameraSourceForTest(config, std::move(sys));
+  std::mutex mu;
+  std::condition_variable cv;
+  size_t received = 0;
+  source->SetFrameCallback([&](const Frame&) {
+    {
+      std::lock_guard lock(mu);
+      ++received;
+    }
+    cv.notify_one();
+  });
+  for (const auto& stream : streams) {
+    queued.fetch_add(stream.size());
+    EXPECT_TRUE(source->Start());
+    {
+      std::unique_lock lock(mu);
+      EXPECT_TRUE(cv.wait_for(lock, std::chrono::seconds{10},
+                              [&] { return received == queued.load(); }));
+    }
+    source->Stop();
+  }
+  return source->dropped_frames();
+}
+
+// VISION-7 (no REQ row covers capture drop counts; talOS/vision is robot
+// library code, REQUIREMENTS.md "Package scope"): a frame the driver
+// lost before the dequeue, a gap in v4l2_buffer.sequence, counts as dropped.
+// Where no gap can be inferred nothing counts: the first buffer of a stream,
+// a driver that numbers every buffer 0, the count wrapping at 2^32, and a
+// count that restarts (in the stream, or with a new stream).
+TEST(Capture, LinuxDriverSequenceGapsCountAsDropped) {
+  EXPECT_EQ(DroppedOverSequences({{5, 6, 9}}), 2u);
+  EXPECT_EQ(DroppedOverSequences({{1000}}), 0u);
+  EXPECT_EQ(DroppedOverSequences({{0, 0, 0}}), 0u);
+  EXPECT_EQ(DroppedOverSequences({{0xFFFFFFFE, 0xFFFFFFFF, 0}}), 0u);
+  EXPECT_EQ(DroppedOverSequences({{0xFFFFFFFF, 2}}), 2u);
+  EXPECT_EQ(DroppedOverSequences({{7, 8, 0, 1}}), 0u);
+  EXPECT_EQ(DroppedOverSequences({{100, 101}, {500, 501}}), 0u);
 }
 
 // FIELD-4 (no REQ row covers live capture modes yet): a live camera opens

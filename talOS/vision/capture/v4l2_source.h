@@ -241,6 +241,18 @@ inline TimestampKind V4L2TimestampKind(uint32_t flags,
                               : TimestampKind::kStartOfExposure;
 }
 
+// Frames the driver lost between two successive dequeued buffers of one
+// stream, from their v4l2_buffer.sequence values: the step less one, counted
+// modulo 2^32 so a wrap from 0xFFFFFFFF to 0 loses nothing. A sequence that
+// repeats (a driver that numbers every buffer 0) or goes back (the driver
+// restarted its count) gives no gap to infer: 0.
+inline constexpr uint32_t V4L2FramesLostBetween(uint32_t previous,
+                                                uint32_t current) {
+  const uint32_t step = current - previous;
+  constexpr uint32_t kMaxForward = std::numeric_limits<int32_t>::max();
+  return step == 0 || step > kMaxForward ? 0 : step - 1;
+}
+
 inline constexpr int64_t kMaxV4L2DriverTimestampAgeNs = 5'000'000'000LL;
 
 struct V4L2ResolvedTimestamp {

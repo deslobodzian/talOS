@@ -89,7 +89,9 @@ class CameraSource {
   virtual bool IsRunning() const = 0;
   virtual bool IsConnected() const = 0;
   // Cumulative frames the source itself lost (errored or unreadable driver
-  // buffers), for the consumer to fold into its own drop count.
+  // buffers; under V4L2 also frames the driver lost before the dequeue, a
+  // gap in its buffer sequence), for the consumer to fold into its own drop
+  // count.
   virtual uint64_t dropped_frames() const { return 0; }
   // False when requested controls could not be applied; capture may continue.
   virtual bool controls_applied() const { return true; }
