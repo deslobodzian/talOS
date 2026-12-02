@@ -68,8 +68,9 @@ build:macos --host_cxxopt=-std=c++23 --host_cxxopt=-O3
 build:macos --host_cxxopt=-fexperimental-library --host_linkopt=-fexperimental-library
 build:macos --macos_minimum_os=13.4 --host_macos_minimum_os=13.4
 
-# Sanitizer builds instrument both C and C++ dependencies and link the
-# matching runtime. Keep stack traces useful and make UB fail the test.
+# Sanitizer builds instrument both C and C++ dependencies (except MuJoCo's C
+# under tsan, below) and link the matching runtime. Keep stack traces useful
+# and make UB fail the test.
 build:asan --copt=-fsanitize=address,undefined --linkopt=-fsanitize=address,undefined
 build:asan --copt=-fno-omit-frame-pointer --copt=-fno-sanitize-recover=undefined
 build:asan --copt=-O1 --cxxopt=-O1
@@ -83,6 +84,14 @@ test:asan --test_tag_filters=-no_asan
 build:tsan --copt=-fsanitize=thread --linkopt=-fsanitize=thread
 build:tsan --copt=-fno-omit-frame-pointer --copt=-O1 --cxxopt=-O1
 test:tsan --test_tag_filters=-no_tsan
+# MuJoCo's C engine and the C libraries it links (ccd, qhull, miniz; the same
+# path match as the -O2 above) are built without ThreadSanitizer. talOS steps
+# a MuJoCo world from one thread and binds no MuJoCo thread pool, so the C
+# engine has no concurrent access for TSan to judge, while its instrumentation
+# made a 504-FUEL game tick about six times slower (gateway_bit_identity_test).
+# MuJoCo's own threading code is C++ and stays instrumented, as does all of
+# talOS.
+build:tsan --per_file_copt=external/(mujoco|ccd|qhull|miniz)[+]/.*[.]c$@-fno-sanitize=thread
 # AprilTag parent accesses are patched to relaxed atomics; its quad-threshold
 # code remains TSan-instrumented, including parallel row-band clustering.
 # OpenCV's pthread worker activity flag is patched to atomic accesses, and its

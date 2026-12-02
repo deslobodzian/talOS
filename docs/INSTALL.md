@@ -142,6 +142,12 @@ encode/decode/encode round trip. The hardware codec test also feeds each input
 to one `ConfigAssembler` twice and then shifted by one byte, so chunks persist
 across calls. This is not coverage-guided fuzzing.
 
+`--config=tsan` builds MuJoCo's C engine and the C libraries it links (ccd,
+qhull, miniz) without ThreadSanitizer: talOS steps a MuJoCo world from one
+thread, and instrumenting that C made a game tick about six times slower.
+MuJoCo's C++ (its thread pool) and all of talOS stay instrumented
+(`talos.bazelrc`).
+
 Tests loading native libraries into an uninstrumented Python process via ctypes
 carry `no_asan` and `no_tsan`, with the reason beside each BUILD tag.
 `talOS/launcher` session tests that time fork-heavy launches carry
