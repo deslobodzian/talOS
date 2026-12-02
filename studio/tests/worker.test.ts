@@ -594,6 +594,34 @@ test('the game pieces follow the playhead back and return to the latest live', (
   assert.ok(Math.abs(pieces!.positions[0] - 0.6) < 1e-6);
 });
 
+// REQ-DEV-43: a recorded log carries no pieces, so loading one shows none,
+// at any time it covers, even one the live session had pieces for.
+test('a loaded log shows no game pieces, at any playhead time', () => {
+  const socket = connect();
+  const at = (i: number) => 2_000_000_000n + BigInt(i) * 20_000_000n;
+  binary(socket, packet(31n, ['x'], 1n, at(0), [0], true));
+  binary(socket, piecesMessage(true, 1, 0.075, at(0),
+                               [{index: 0, in_play: true, x_mm: 500, y_mm: 0, z_mm: 75}]));
+  binary(socket, packet(31n, ['x'], 2n, at(1), [1]));
+  advance(40);
+  assert.equal(pieces!.sample_time_ns, String(at(0)), 'the live session had pieces');
+
+  exported = null;
+  send({type: 'export'});
+  assert.ok(exported, 'the session exports');
+  send({type: 'import', buffer: exported});
+  advance(40);
+  assert.equal(playback!.connection, 'replay');
+  assert.equal(pieces, null, 'a loaded log shows no pieces');
+
+  for (const mode of ['PAUSED', 'REPLAY_PLAYING', 'LIVE_STREAMING']) {
+    send({type: 'mode', mode});
+    send({type: 'seek', timestamp_ns: String(at(1))});
+    advance(40);
+    assert.equal(pieces, null, `${mode} at a time the live session had pieces`);
+  }
+});
+
 // REQ-OPS-37: multi-chunk postFrames() (> 2000 frames after a reset, e.g. log
 // import) sends reset: true only on chunk 1 and reset: false on subsequent
 // chunks so the store retains every imported frame in order.
