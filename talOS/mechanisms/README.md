@@ -338,7 +338,7 @@ is `control::VelocityState` (`requested_rps` is the clamped goal).
 | `at_speed_entry_rps` | rot/s | 2.0 | entry band around the clamped goal |
 | `at_speed_entry_tick_count` | ticks | 3 | consecutive ticks in the entry band to become at speed |
 | `at_speed_exit_frac` | fraction | 0.1, in (0, 1] | stays at speed while the error is within `max(at_speed_entry_rps, at_speed_exit_frac * |goal|)` |
-| `spin_down_rps2` | rot/s² | 0 (off) | a live goal smaller than (or opposite to) the last command is approached at most this fast; losing the goal is neutral at once |
+| `spin_down_rps2` | rot/s² | 0 (off) | a live goal smaller than (or opposite to) the last command is approached at most this fast; losing the goal is neutral at once, and the first goal after a tick that drove nothing (a lost goal, a disable, a node start) is approached from the measured velocity, so a wheel that kept spinning is not reversed at once |
 | `slot` | | 0 | gain slot |
 
 A goal of at most 1e-3 rot/s is never at speed, and a change of the asked

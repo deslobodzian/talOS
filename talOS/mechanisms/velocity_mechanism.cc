@@ -102,13 +102,23 @@ void VelocityMechanism::update() {
     last_drive_.reset();
   } else {
     goal_rps_ = std::clamp(request_rps_, -max_rps_, max_rps_);
-    double commanded = goal_rps_;
     // Spin-down: a live goal smaller than (or opposite to) the last command
-    // is approached at no more than spin_down_rps2.
+    // is approached at no more than spin_down_rps2. A tick that drove
+    // nothing left the wheel spinning, so the first goal after it starts
+    // from the measured velocity: the motor is connected(), so its sample
+    // is valid and younger than command_timeout_us, and a coasting wheel's
+    // older sample is no slower than the wheel (a longer ramp, not a
+    // shorter one).
+    double commanded;
     if (last_drive_) {
       commanded = detail::StepSpinDown(
           goal_rps_, last_commanded_rps_, max_rps_, spin_down_rps2_,
           std::chrono::duration<double>(now - *last_drive_).count());
+    } else {
+      const double measured_rps = motor_.velocity();
+      commanded = detail::StepSpinDown(
+          goal_rps_, std::isfinite(measured_rps) ? measured_rps : 0.0, max_rps_,
+          spin_down_rps2_, /*dt_s=*/0.0);
     }
     commanded_rps_ = commanded;
     last_commanded_rps_ = commanded;

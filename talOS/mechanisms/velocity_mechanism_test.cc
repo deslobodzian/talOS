@@ -46,6 +46,7 @@ using namespace std::chrono_literals;
 using hardware::Mode;
 using testing::DsPacket;
 using testing::PublishTarget;
+using testing::ReleaseTarget;
 using testing::Sim;
 using testing::SimHardware;
 namespace ds = driver_station;
@@ -354,6 +355,41 @@ TEST_F(VelocityMechanismTest, SpinDownLimitsALiveDropButNotNeutral) {
   EXPECT_DOUBLE_EQ(flywheel().goal_rps(), 0.0);
   sim.step(110ms);  // stale
   ExpectNeutral();
+}
+
+// A tick that drives nothing leaves the wheel spinning, so the goal after
+// it is ramped from the measured velocity, not commanded at once: a wheel at
+// +80 rps released for one tick and then sent -80 (shoot, then unjam), and a
+// goal after a stale spell that finds the wheel still spinning at +80 on a
+// sample older than ReadinessAgeBound but valid. At 100 rps/s the reversal
+// takes 1.6 s; 0.1 s into it the command has fallen 10 rps. REQ-SAFE-37
+TEST_F(VelocityMechanismTest, SpinDownAfterATickWithoutAGoalStartsAtTheWheel) {
+  hw.ideal_motors();
+  Drive(80.0, 40ms);
+  ASSERT_DOUBLE_EQ(Applied().demand, 80.0);
+  ReleaseTarget<control::VelocityTarget>(sim, "shooter", "teleop");
+  sim.step(5ms);
+  ASSERT_EQ(Applied().mode, Mode::kNeutral);
+  Drive(-80.0, 5ms);
+  EXPECT_EQ(Applied().mode, Mode::kVelocity);
+  EXPECT_DOUBLE_EQ(flywheel().goal_rps(), -80.0);
+  const double wheel_rps = flywheel().velocity_rps();
+  ASSERT_GT(wheel_rps, 70.0) << "one neutral tick leaves the wheel spinning";
+  EXPECT_DOUBLE_EQ(flywheel().commanded_rps(), wheel_rps)
+      << "the reversal starts at the wheel's speed";
+  Drive(-80.0, 100ms);
+  EXPECT_NEAR(flywheel().commanded_rps(), wheel_rps - 10.0, 0.6);
+
+  // After a stale spell the wheel still spins, its last sample 50 ms old
+  // (valid below command_timeout_us): the ramp starts from that sample.
+  hw.ideal_motors(false);
+  sim.step(110ms);  // the lane goes stale: neutral
+  hw.set_motor("shooter", "flywheel", 0.0, 80.0, 0, /*velocity_age_us=*/50'000);
+  sim.step(5ms);
+  ASSERT_TRUE(flywheel().connected());
+  Drive(-80.0, 5ms);
+  EXPECT_EQ(Applied().mode, Mode::kVelocity);
+  EXPECT_DOUBLE_EQ(Applied().demand, 80.0);
 }
 
 // Negative dt during spin-down must never accelerate away from goal or past

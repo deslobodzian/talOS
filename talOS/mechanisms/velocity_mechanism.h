@@ -27,7 +27,8 @@
 // sends neutral (the motor coasts or brakes as its `brake` config says), and
 // a request whose tick ended without update() is dropped. Call set_goal() only
 // with a live talos::Target. spin_down_rps2 limits how fast a *live* goal
-// winds down; losing the goal is neutral at once.
+// winds down; losing the goal is neutral at once, and the first goal after a
+// tick that drove nothing winds down from the measured velocity.
 
 #include <cstdint>
 #include <optional>
