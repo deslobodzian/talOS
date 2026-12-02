@@ -165,11 +165,12 @@ TEST_F(Registry, ReporterPublishesARunningLoopWithoutTouchingItsManifest) {
 }
 
 // While its loop runs, a node's reporting thread wakes once per refresh and
-// for nothing else: it used to wake every 10 ms to look for the loop's end,
-// 100 wakeups/s in every process, which a host running many nodes pays for.
-// Each refresh still moves the heartbeat, which keeps the row alive
-// (kLivenessTimeout). The loop runs until the heartbeat has moved twice and
-// half a second has passed since the row was published.
+// for nothing else: no wake polls for the loop's end (a 10 ms poll would be
+// 100 wakeups/s in every process, which a host running many nodes pays for).
+// At a 50 ms refresh the thread wakes at most once per period over the
+// window, plus one at each end. Each refresh still moves the heartbeat, which
+// keeps the row alive (kLivenessTimeout). The loop runs until the heartbeat
+// has moved twice and half a second has passed since the row was published.
 // REQ-RT-21
 TEST_F(Registry, ARunningReporterWakesOnlyToRefresh) {
   constexpr auto kPeriod = 50ms;
