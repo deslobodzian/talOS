@@ -319,8 +319,9 @@ cc_test(
 # field: /sim/state/match's periods in order and counting down, the Driver
 # Station's match time and game message, the live registry row against
 # --describe, and (REQ-DEV-43) /sim/telemetry/pieces every 50 ms. Integration lane: fork/exec, loopback UDP, shared memory; one
-# run the test stops once it holds its sample (about 1 s of real time; a
-# 30 s hang bound).
+# run the test stops once it holds its sample (about 1 s of real time). It
+# fails, saying so, if the gateway has not kept time within 20 s of its
+# sample time; --duration-s 30 bounds the run from the schedule start.
 cc_test(
     name = "match_state_test",
     size = "small",

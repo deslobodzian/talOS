@@ -54,9 +54,9 @@ namespace ds = driver_station;
 // 0.2 s disabled, 0.4 s of AUTO, then TELEOP until the test stops the
 // gateway (RunGateway, once it holds what the cases judge).
 constexpr const char* kModeSchedule = "disabled:0.2,auto:0.4,teleop:30";
-// A hang bound only, inside the test's own timeout (size small, 60 s): a
-// gateway that never gives the data ends here, and the cases fail on what
-// it gave. A run that gives it is stopped well before.
+// A hang bound only, counted from the schedule start: a gateway that never
+// gives the data after it ends here, and the cases fail on what it gave. A
+// run that gives it is stopped well before.
 constexpr const char* kDurationS = "30";
 // The rover config's [robot] period_us (testdata/rover/robot.toml).
 constexpr uint64_t kPeriodNs = 5'000'000;
@@ -66,6 +66,11 @@ constexpr uint64_t kPeriodNs = 5'000'000;
 // milliseconds on a slow host, and a schedule started then would spend
 // AUTO's 0.4 s on a handful of ticks.
 constexpr int kOnTimeGaps = 20;
+// How long RunGateway waits for those gaps, in /sim/state/match sample time
+// from the first drained tick. --duration-s counts from the schedule start,
+// so until then only this ends a run on a host that never keeps time, with
+// a failure saying so, well inside the test's own timeout (size small, 60 s).
+constexpr uint64_t kOnTimeWaitNs = 20'000'000'000;
 
 std::string Runfile(const char* env) {
   std::string error;
@@ -260,6 +265,9 @@ struct MatchRun {
   uint64_t start_us{0};
   int status{-1};
   std::string log;
+  // Set when the gateway never kept time (kOnTimeWaitNs): the run then has
+  // no schedule start, and the cases have nothing to judge.
+  std::string never_kept_time;
 };
 
 // The rover's config with `[simulation.mujoco] sleeping = true`, beside a
@@ -345,8 +353,10 @@ MatchRun RunGateway() {
   ScopedChild child(pid);
   std::optional<ipc::Subscriber<::sim::MatchState>> subscriber;
   std::optional<ipc::Subscriber<::sim::GamePieces>> pieces;
-  // Consecutive on-time gaps at the end of run.matches (kOnTimeGaps).
+  // Consecutive on-time gaps at the end of run.matches (kOnTimeGaps), and
+  // the longest such run seen.
   int on_time_gaps = 0;
+  int longest_on_time_gaps = 0;
   const auto drain = [&] {
     if (subscriber) {
       while (const auto message = subscriber->read_next()) {
@@ -355,6 +365,7 @@ MatchRun RunGateway() {
                                   run.matches.back().sample_time_ns();
           on_time_gaps =
               gap_ns > 0 && gap_ns < kPeriodNs * 3 / 2 ? on_time_gaps + 1 : 0;
+          longest_on_time_gaps = std::max(longest_on_time_gaps, on_time_gaps);
         }
         run.matches.push_back(message->message);
       }
@@ -404,7 +415,22 @@ MatchRun RunGateway() {
     // consecutive on-time /sim/state/match gaps (the gateway keeps time, so
     // AUTO's 0.4 s spans its ticks), anchored 100 ms past the newest tick so
     // a host stall cannot put start_us before the subscriber's first tick or
-    // in the past. The loop's bounds above stay the hang bound.
+    // in the past. Until then --duration-s does not run: kOnTimeWaitNs of
+    // sample time ends the wait, and the loop's bounds above bound a hang.
+    if (run.start_us == 0 && !run.matches.empty() &&
+        run.matches.back().sample_time_ns() -
+                run.matches.front().sample_time_ns() >=
+            kOnTimeWaitNs) {
+      run.never_kept_time =
+          "the gateway never kept time: " +
+          std::to_string(kOnTimeWaitNs / 1'000'000'000) +
+          " s of /sim/state/match sample time without " +
+          std::to_string(kOnTimeGaps) +
+          " consecutive gaps under 1.5 periods; the longest run was " +
+          std::to_string(longest_on_time_gaps) + " gaps, in " +
+          std::to_string(run.matches.size()) + " ticks";
+      break;
+    }
     if (run.start_us == 0 && on_time_gaps >= kOnTimeGaps) {
       run.start_us = run.matches.back().sample_time_ns() / 1000 + 100'000;
       const std::string partial = start_file + ".partial";
@@ -479,7 +505,13 @@ MatchRun RunGateway() {
 
 class MujocoGatewayMatch : public ::testing::Test {
  protected:
-  static void SetUpTestSuite() { run_ = new MatchRun(RunGateway()); }
+  static void SetUpTestSuite() {
+    run_ = new MatchRun(RunGateway());
+    // gtest then fails the suite and skips its cases.
+    if (!run_->never_kept_time.empty()) {
+      ADD_FAILURE() << run_->never_kept_time << "\n" << run_->log;
+    }
+  }
   static void TearDownTestSuite() {
     delete run_;
     run_ = nullptr;
