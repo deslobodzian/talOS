@@ -342,8 +342,9 @@ py_test(
 # python3 tools/check_testing_rules.py (CI: the lint job)
 # Enforces docs/TESTING.md §6.7 (perf targets depend unconditionally on
 # //talOS/process:host_qualification, use StallMeter, and record
-# host_unqualified/[HOST_UNQUALIFIED]) and §8.2 (e2e/soak targets and
-# talos_sim_test preserve failure artifacts under TEST_UNDECLARED_OUTPUTS_DIR).
+# host_unqualified/[HOST_UNQUALIFIED]), §8.2 (e2e/soak targets and
+# talos_sim_test preserve failure artifacts under TEST_UNDECLARED_OUTPUTS_DIR)
+# and §6.4 (no test derives a port from its process id).
 py_test(
     name = "check_testing_rules_test",
     size = "small",

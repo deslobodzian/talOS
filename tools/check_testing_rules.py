@@ -1,5 +1,6 @@
-"""Static lint for docs/TESTING.md §6.7 (perf host qualification) and §8.2
-(e2e/soak failure artifact preservation).
+"""Static lint for docs/TESTING.md §6.4 (no port from a process id), §6.7
+(perf host qualification) and §8.2 (e2e/soak failure artifact
+preservation).
 
     python3 tools/check_testing_rules.py   # from the workspace root
 
@@ -32,6 +33,16 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
            `sim_check.preserve_failure_artifacts(...)` or
            `sim_check.check(...)` (or `preserve_failure_artifacts(...)`
            imported from `sim_check`).
+
+3. No port from a process id (docs/TESTING.md §6.4), over every tracked test
+   source (`.py`, C/C++ and shell files outside third_party/ whose name
+   contains `test` or that sit under a `tests`, `testdata` or `testing`
+   directory): no statement does arithmetic with an integer literal on
+   `getpid()` (`$$` in a shell `$((...))` or `expr`) beside an identifier
+   with the word `port` in it, in the statement itself or in the enclosing
+   function's name (C/C++: the innermost brace's header). Deliberately
+   narrow: a pid that reaches a port through another variable is not seen.
+   An unparsable Python test source that mentions `getpid` is a finding.
 
 Fail-closed guarantees:
 - BUILD/BUILD.bazel syntax errors, unreadable/non-UTF-8 files, unresolvable
@@ -72,6 +83,14 @@ STALL_METER_RE = re.compile(r"\bStallMeter\b")
 HOST_UNQUALIFIED_MARKER = "[HOST_UNQUALIFIED]"
 HOST_UNQUALIFIED_PROP = '"host_unqualified"'
 UNDECLARED_OUTPUTS_ENV = "TEST_UNDECLARED_OUTPUTS_DIR"
+PID_PORT_SUFFIXES = (".py", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".sh",
+                     ".bash")
+_IDENT_RE = re.compile(r"[A-Za-z_]\w*")
+_IDENT_WORD_RE = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])")
+_CPP_GETPID_RE = re.compile(r"\bgetpid\s*\(")
+_CPP_INT_LITERAL_RE = re.compile(r"(?<![\w.])\d")
+_CPP_ARITHMETIC_RE = re.compile(
+    r"[%*^|/]|(?<![+])\+(?![+=])|(?<![-])-(?![-=>])")
 
 
 class _Unresolvable:
@@ -1299,6 +1318,177 @@ def _walk_statements(stmts, state):
     return modified
 
 
+def _names_a_port(ident):
+    """Whether an identifier has `port` or `ports` as one of its words
+    (snake_case, camelCase or SCREAMING_CASE): `gw_port`, `FreeUdpPort`,
+    `kPortBase`, `PORT`; not `import`, `support` or `report`."""
+    for part in ident.split("_"):
+        for word in _IDENT_WORD_RE.findall(part):
+            if word.lower() in ("port", "ports"):
+                return True
+    return False
+
+
+def _is_test_source(path):
+    if path.startswith("third_party/") or not path.endswith(PID_PORT_SUFFIXES):
+        return False
+    directory, base = posixpath.split(path)
+    return ("test" in base or
+            bool(set(directory.split("/")) & {"tests", "testdata", "testing"}))
+
+
+def _is_getpid_call(node):
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    return ((isinstance(func, ast.Name) and func.id == "getpid") or
+            (isinstance(func, ast.Attribute) and func.attr == "getpid"))
+
+
+def _py_pid_arithmetic(stmt):
+    """An arithmetic expression with an integer literal and a getpid() call
+    in `stmt` (`20000 + os.getpid() % 10000`); string concatenation
+    (`"/x_" + str(os.getpid())`) has no integer literal and is not one."""
+    for node in ast.walk(stmt):
+        if not isinstance(node, ast.BinOp):
+            continue
+        inner = list(ast.walk(node))
+        if (any(_is_getpid_call(n) for n in inner) and
+                any(isinstance(n, ast.Constant) and type(n.value) is int
+                    for n in inner)):
+            return True
+    return False
+
+
+def _py_stmt_names(stmt):
+    names = set()
+    for node in ast.walk(stmt):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            names.add(node.attr)
+        elif isinstance(node, ast.keyword) and node.arg:
+            names.add(node.arg)
+    return names
+
+
+def _py_pid_port_lines(tree):
+    """Line numbers of simple statements whose getpid() arithmetic feeds a
+    port: a port-named identifier in the statement or the enclosing
+    function's name."""
+    lines = []
+
+    def visit(node, functions):
+        for child in ast.iter_child_nodes(node):
+            if not isinstance(child, ast.stmt):
+                continue
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, functions + (child.name,))
+            elif any(isinstance(getattr(child, field, None), list)
+                     for field in ("body", "orelse", "finalbody", "handlers",
+                                   "cases")):
+                visit(child, functions)
+                for handler in getattr(child, "handlers", []):
+                    visit(handler, functions)
+                for case in getattr(child, "cases", []):
+                    visit(case, functions)
+            elif _py_pid_arithmetic(child):
+                names = _py_stmt_names(child) | set(functions[-1:])
+                if any(_names_a_port(name) for name in names):
+                    lines.append(child.lineno)
+
+    visit(tree, ())
+    return lines
+
+
+def _cpp_pid_port_lines(text):
+    """Line numbers of C/C++ statements (comments, strings and preprocessor
+    lines removed) with getpid(), an integer literal and an arithmetic
+    operator, and a port-named identifier in the statement or in the
+    innermost enclosing brace's header (the function's signature)."""
+    stripped = strip_cpp(text, strip_strings=True)
+    stripped = "\n".join("" if line.lstrip().startswith("#") else line
+                         for line in stripped.split("\n"))
+    lines = []
+    headers = []
+    start = 0
+    for i, ch in enumerate(stripped):
+        if ch not in ";{}":
+            continue
+        statement = stripped[start:i]
+        if ch == "{":
+            headers.append(statement)
+        elif (_CPP_GETPID_RE.search(statement) and
+              _CPP_INT_LITERAL_RE.search(statement) and
+              _CPP_ARITHMETIC_RE.search(statement)):
+            idents = _IDENT_RE.findall(statement)
+            if headers:
+                idents += _IDENT_RE.findall(headers[-1])
+            if any(_names_a_port(ident) for ident in idents):
+                offset = start + len(statement) - len(statement.lstrip())
+                lines.append(stripped.count("\n", 0, offset) + 1)
+        if ch == "}" and headers:
+            headers.pop()
+        start = i + 1
+    return lines
+
+
+def _shell_pid_port_lines(text):
+    """Line numbers of shell lines computing with `$$` (`$((...))` or
+    `expr`) beside a port-named identifier."""
+    lines = []
+    for lineno, line in enumerate(text.split("\n"), 1):
+        if line.lstrip().startswith("#") or "$$" not in line:
+            continue
+        if "$((" not in line and "expr " not in line:
+            continue
+        if any(_names_a_port(ident) for ident in _IDENT_RE.findall(line)):
+            lines.append(lineno)
+    return lines
+
+
+def check_pid_ports(files, read):
+    """docs/TESTING.md §6.4: a test derives no port from its process id.
+    Under Bazel's linux-sandbox every test process has its own PID
+    namespace, so concurrent runs see the same small pid, while the network
+    namespace is the host's: ports derived from it collide. Returns
+    (problems, number of test sources read)."""
+    problems = []
+    scanned = 0
+    for path in sorted(files):
+        if not _is_test_source(path):
+            continue
+        try:
+            text = read(path)
+        except (OSError, UnicodeDecodeError) as exc:
+            problems.append(f"{path}: cannot read test source: {exc}")
+            continue
+        scanned += 1
+        if "getpid" not in text and "$$" not in text:
+            continue
+        if path.endswith(".py"):
+            try:
+                hits = _py_pid_port_lines(ast.parse(text, filename=path))
+            except SyntaxError as exc:
+                loc = f":{exc.lineno}" if exc.lineno else ""
+                problems.append(
+                    f"{path}{loc}: cannot parse test source: {exc.msg}")
+                continue
+        elif path.endswith(SHELL_SUFFIXES):
+            hits = _shell_pid_port_lines(text)
+        else:
+            hits = _cpp_pid_port_lines(text)
+        for lineno in hits:
+            problems.append(
+                f"{path}:{lineno}: derives a port from the process id, "
+                "which repeats across concurrent sandboxed test runs "
+                "(docs/TESTING.md §6.4): bind port 0, or reserve below the "
+                "ephemeral range from a random start "
+                "(talOS/build/udp_ports.py, "
+                "talOS/launcher/testdata/udp_ports.h)")
+    return problems, scanned
+
+
 def check(files, read):
     """Returns (problems, stats) across the workspace's tracked files."""
     files_set = set(files)
@@ -1348,13 +1538,16 @@ def main():
             return f.read()
 
     problems, stats = check(files, read)
+    pid_port_problems, test_sources = check_pid_ports(files, read)
+    problems += pid_port_problems
     for problem in problems:
         print(problem)
     if problems:
         return 1
     print(
         f"testing-rules: {stats['perf']} perf target(s) host-qualified, "
-        f"{stats['e2e']} e2e/soak target(s) preserve failure artifacts"
+        f"{stats['e2e']} e2e/soak target(s) preserve failure artifacts, "
+        f"{test_sources} test source(s) derive no port from a pid"
     )
     return 0
 

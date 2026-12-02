@@ -38,6 +38,10 @@ def run_check(file_map):
     return checker.check(files, lambda p: file_map[p])
 
 
+def run_pid_ports(file_map):
+    return checker.check_pid_ports(list(file_map), lambda p: file_map[p])
+
+
 class PerfHostQualificationTest(unittest.TestCase):
     # REQ-DEV-25, REQ-RT-07
     def test_compliant_cpp_perf_target_passes(self):
@@ -743,6 +747,83 @@ cc_test(
                     any("statically resolvable" in p for p in problems),
                     problems,
                 )
+
+
+class PidPortTest(unittest.TestCase):
+    """docs/TESTING.md §6.4: under Bazel's linux-sandbox each test run has
+    its own PID namespace (the same small pid in every concurrent run) and
+    the host's network namespace, so a port derived from the pid collides."""
+
+    # REQ-DEV-25
+    def test_port_from_pid_arithmetic_is_refused(self):
+        cases = {
+            "studio/tests/browser/drive_test.py":
+                ("import os\n\ndef free_ports(count):\n"
+                 "    ports, port = [], 20000 + os.getpid() % 10000\n"
+                 "    return ports\n", 4),
+            "pkg/helper_test.py":
+                ("import os\n\nclass T:\n    def test_x(self):\n"
+                 "        if True:\n"
+                 "            gw_port = 20000 + (os.getpid() % 1000)\n", 6),
+            "pkg/function_name_test.py":
+                ("from os import getpid\n\ndef free_port():\n"
+                 "    return 20000 + getpid() % 1000\n", 4),
+            "pkg/link_test.cc":
+                ("#include <unistd.h>\n// a comment\nvoid F() {\n"
+                 "  const uint16_t port =\n"
+                 "      static_cast<uint16_t>(20000 + ::getpid() % 10000);\n"
+                 "}\n", 4),
+            "pkg/testdata/ports.h":
+                ("uint16_t TestPort() {\n"
+                 "  return 20000 + getpid() % 1000;\n}\n", 2),
+            "pkg/run_test.sh":
+                ("#!/bin/sh\nPORT=$((20000 + $$ % 1000))\n", 2),
+        }
+        for path, (text, line) in cases.items():
+            with self.subTest(path=path):
+                problems, _ = run_pid_ports({path: text})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(
+                    problems[0].startswith(f"{path}:{line}: derives a port "
+                                           "from the process id"),
+                    problems)
+
+    # REQ-DEV-25
+    def test_pid_named_files_strings_and_non_tests_pass(self):
+        files = {
+            # Shared-memory and temp names: namespaced by TEST_TMPDIR.
+            "talOS/rtms/test.cc":
+                ('std::string P(std::string_view n) {\n'
+                 '  return "/rtms_" + std::string{n} + "_" +\n'
+                 '         std::to_string(::getpid());\n}\n'
+                 'uint16_t port = 5802;\n'),
+            "studio/bridge/stop_test.py":
+                ('import os\nport = 0\n'
+                 'args = [f"/test/telemetry/s{os.getpid()}", str(port)]\n'
+                 'os.kill(os.getpid(), 9)\n'
+                 'report = 1 + os.getpid() % 7\n'),
+            # Comments and strings are not code.
+            "pkg/comment_test.cc":
+                ('// uint16_t port = 20000 + getpid() % 1000;\n'
+                 'const char* kPort = "port = 20000 + getpid() % 1000";\n'),
+            "pkg/doc_test.py":
+                ('"""port = 20000 + os.getpid() % 1000"""\n'
+                 '# port = 20000 + os.getpid() % 1000\n'),
+            "pkg/comment_test.sh": "# PORT=$((20000 + $$ % 1000))\n",
+            # Not a test source.
+            "talOS/build/tool.py":
+                "import os\nport = 20000 + os.getpid() % 1000\n",
+        }
+        problems, scanned = run_pid_ports(files)
+        self.assertEqual(problems, [])
+        self.assertEqual(scanned, 5)
+
+    # REQ-DEV-25
+    def test_unparsable_python_test_source_fails_closed(self):
+        problems, _ = run_pid_ports({"pkg/broken_test.py": "import os\nport = (os.getpid()\n"})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("pkg/broken_test.py", problems[0])
+        self.assertIn("cannot parse test source", problems[0])
 
 
 if __name__ == "__main__":

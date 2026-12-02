@@ -229,6 +229,15 @@ Where RULES.md 12 is read too broadly or too narrowly:
    OS ephemeral range (`20000..31999`) before the launch and report bind
    failures directly (`HardwareNode::Open()` names failed binds, and
    `//studio:drive_browser_test` names the member's failed-bind log line).
+   They pick them from a random start (`talOS/build/udp_ports.py`,
+   `talOS/launcher/testdata/udp_ports.h`), never from the process id: under
+   Bazel's Linux sandbox every test run has its own PID namespace, where
+   concurrent runs see the same small pid, while the network namespace (and
+   `/dev/shm`) is the host's. A name in `/dev/shm` goes through
+   `ShmObjectName`, which `TEST_TMPDIR` makes per run.
+   **[enforced: `tools/check_testing_rules.py` refuses a test source whose
+   arithmetic on `getpid()` (`$$` in shell) sits beside a port-named
+   identifier; a pid reaching a port through another variable is review]**
 5. **Randomness is seeded and printed**, settable from the environment
    (`TALOS_SOAK_SEED`).
 6. **A wall-clock bound comes from a requirement.** A perf test or timed e2e
