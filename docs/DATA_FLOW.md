@@ -568,8 +568,9 @@ pieces (a 504-piece delta, 8,098 B framed: 0.29 s at 28,000 B/s, 0.20 s at
 40,000 B/s, and about 4.6 s at `max_clients` = 64 with the default layout,
 R = 1,750 B/s, long enough that Studio marks that client's readings stale
 meanwhile; ten moving FUEL, 194 B: 7 ms and 5 ms); and a message of N
-changed pieces goes at min(20, R/4 / its bytes) a second: 10 moving FUEL at
-20 Hz at either share, 100 at 4.3 Hz (28,000 B/s) or 6.1 Hz (40,000 B/s),
+changed pieces goes at min(F, R/4 / its bytes) a second, F the pieces
+rate (20 Hz at a 5 ms period, at most 23.3 Hz): 10 moving FUEL at F at
+either share, 100 at 4.3 Hz (28,000 B/s) or 6.1 Hz (40,000 B/s),
 all 504 at 0.86 or 1.2 Hz, each message carrying the latest positions. Once
 motion stops, the client holds the latest positions within one message's
 bytes / (R/4) plus 50 ms (1.21 s for all 504 at 28,000 B/s). A message the
