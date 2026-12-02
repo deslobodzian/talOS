@@ -459,7 +459,7 @@ TEST(SimMotorDiagnostics, MotorHeldAtASoftLimitReadsStalled) {
 // TorqueCurrentFOC's duty cap (max_voltage over the battery) holds it on the
 // robot; the current never exceeds max_torque_current_a. 0 A is zero torque,
 // powered: the rotor spins on rather than braking as neutral does.
-// REQ-SAFE-43
+// REQ-DEV-10
 TEST(SimMotorDiagnostics, TorqueCurrentAcceleratesToTheVoltageCeiling) {
   for (const bool inverted : {false, true}) {
     SCOPED_TRACE(inverted);
@@ -2287,7 +2287,7 @@ TEST(SimBelievability, ZeroSupplyVoltageAppliesZeroVoltsAcrossAllModes) {
   }
 }
 
-// REQ-DEV-10, REQ-SAFE-22: Disconnecting or freezing a remote-CANcoder motor
+// REQ-DEV-10: Disconnecting or freezing a remote-CANcoder motor
 // does not teleport its independent, healthy CANcoder to 0.0 rot.
 TEST(SimBelievability,
      DisconnectingOrFreezingMotorKeepsHealthyCancoderReading) {
@@ -4377,7 +4377,7 @@ TEST(SimBelievability, LowStatusHzHeldSampleScalesDiagnosticMaxAge) {
   EXPECT_EQ(s.motors[0].fault_flags, 0u);
 }
 
-// REQ-DEV-10, REQ-SAFE-22: Configure rejects configs with more than kMaxMotors
+// REQ-DEV-10: Configure rejects configs with more than kMaxMotors
 // motors without overwriting a prior valid configuration, and Apply rejects
 // spans longer than kMaxMotors.
 TEST(SimHardening, ConfigureAndApplyRejectOutOfBoundsMotorCount) {
@@ -4408,7 +4408,7 @@ TEST(SimHardening, ConfigureAndApplyRejectOutOfBoundsMotorCount) {
   EXPECT_NEAR(s.motors[0].voltage, 2.0, 1e-9);
 }
 
-// REQ-DEV-10, REQ-SAFE-22: Non-finite demands, feedforwards, supply voltages,
+// REQ-DEV-10: Non-finite demands, feedforwards, supply voltages,
 // and non-finite or huge step sizes never poison StepAxis, DriveVoltage,
 // Motion Magic profiles, battery sag, or chassis state.
 TEST(SimHardening, NonFiniteCommandsSupplyAndExtremeDtStayFinite) {
@@ -4486,7 +4486,7 @@ TEST(SimHardening, NonFiniteCommandsSupplyAndExtremeDtStayFinite) {
   EXPECT_NEAR(s.motors[0].position_rot, 2.0, 0.05);
 }
 
-// REQ-SAFE-43, REQ-DEV-10: A TorqueCurrent motor stopped by its soft limit
+// REQ-DEV-10: A TorqueCurrent motor stopped by its soft limit
 // recomputes its winding voltage at zero speed (so stator current stays at the
 // demanded current, not the old back-EMF voltage over R), and hardware limit
 // switches judge TorqueCurrent by its demand sign even while back-driven.
