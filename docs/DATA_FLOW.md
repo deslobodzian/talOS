@@ -268,7 +268,8 @@ rejected. Completion/backend failure or malformed data produces the <!-- size: c
 with status/reason (`config_wire.h`, `endpoint.h`); decoding requires that exact
 length (rejecting truncated or trailing-byte payloads).
 Hardware configuration assembly rejects serialized totals above <!-- size: config.max_serialized_bytes -->**10,227 B**
-(`kMaxSerializedConfigSize`) before allocation. Chunk data is limited to
+(`kMaxSerializedConfigSize`) from the chunk header, before writing any chunk
+of the transfer into its fixed assembly buffer. Chunk data is limited to
 <!-- size: config.chunk_data_bytes -->**1,408 B**; chunk counts cannot exceed <!-- size: config.max_chunk_count -->10,227 or the serialized byte count.
 Transfer metadata and chunk geometry must remain consistent, and assembler
 exceptions reject the transfer without escaping the gateway safety loop.
