@@ -137,15 +137,23 @@ class RotationsAndSilenceJudgmentTest(unittest.TestCase):
 
 
 def gate_state(sequence, arrival, flags, last_command=0, rejected=0,
-               sample_us=None, motors=((1, True, 0.0, 0.0),)):
-    """A decoded State as the relay records it."""
+               sample_us=None, motors=((1, True, 0.0, 0.0),), epoch=1):
+    """A decoded State as the relay records it, read 100 us after its
+    sample."""
+    sample_us = sequence * 5_000 if sample_us is None else sample_us
     return {
-        "sequence": sequence, "arrival": arrival,
-        "sample_us": sequence * 5_000 if sample_us is None else sample_us,
-        "epoch": 1, "flags": flags, "last_command_sequence": last_command,
+        "sequence": sequence, "arrival": arrival, "sample_us": sample_us,
+        "received_us": sample_us + 100, "config": 9, "boot": 7,
+        "epoch": epoch, "flags": flags, "last_command_sequence": last_command,
         "motors": list(motors), "digital_outputs": [], "pwm_outputs": [],
         "apply_failures": 0, "resets": 0, "rejected": rejected,
     }
+
+
+def sent_command(forwarded_us, drives_nothing=False, epoch=1):
+    """A forwarded command's command_identity, as the relay records it."""
+    return {"config": 9, "boot": 7, "epoch": epoch, "ids": ((1,), (), ()),
+            "drives_nothing": drives_nothing, "forwarded_us": forwarded_us}
 
 
 class NeverEnabledJudgmentTest(unittest.TestCase):
@@ -183,60 +191,120 @@ class DisableWhileDrivenJudgmentTest(unittest.TestCase):
     DRIVING = rio.FLAG_CONFIGURED | rio.FLAG_ENABLED | rio.FLAG_COMMAND_ACTIVE
     TURNING = ((1, True, 10.0, 1.2),)
     STOPPED = ((1, True, 0.0, 0.0),)
+    DRIVE, NEUTRAL = [(1, 1)], [(1, 0)]
 
-    def run_judge(self, after, late_command=False, rejected=1,
-                  before_flags=None):
-        # States every 5 ms; the Driver Station disables at 20 ms, observed
-        # by the tick whose State (sequence 5) is sampled at 21 ms.
+    def run_judge(self, after, late=(), rejected=1, before_flags=None):
+        # States every 5 ms, State n sampled at n * 5 ms - 4 ms and read by
+        # the relay third among its frames (arrival 3n); the Driver Station
+        # disables at 20 ms, observed by the tick whose State (sequence 5) is
+        # sampled at 21 ms. Command 3 drove before it. `late` lists
+        # (arrival, sequence, motors, forwarded_us, observed_us) of the
+        # commands forwarded after it; a neutral one carries epoch 2.
         ds_enabled = rio.DS_ATTACHED | rio.DS_ENABLED
         driver_station = [
             {"arrival": 1, "sample_us": 0, "mode_since_us": 1, "boot": 7,
              "flags": ds_enabled},
-            {"arrival": 9, "sample_us": 20_000, "mode_since_us": 20_000,
+            {"arrival": 15, "sample_us": 20_000, "mode_since_us": 20_000,
              "boot": 7, "flags": rio.DS_ATTACHED}]
         before_flags = self.DRIVING if before_flags is None else before_flags
-        states = [gate_state(n, n * 2, before_flags, last_command=3,
+        states = [gate_state(n, n * 3, before_flags, last_command=3,
                              sample_us=n * 5_000 - 4_000,
                              motors=self.TURNING) for n in range(1, 5)]
         states += after
-        commands = {3: (1_000, [(1, 1)]), 4: (16_000, [(1, 1)])}
-        arrivals = [(3, 3)] + ([(11, 4)] if late_command else [])
         states[-1] = dict(states[-1], rejected=rejected)
+        commands = {3: (1_000, self.DRIVE)}
+        arrivals = [(4, 3, sent_command(3_000))]
+        for arrival, sequence, motors, forwarded_us, observed_us in late:
+            commands[sequence] = (observed_us, motors)
+            neutral = motors == self.NEUTRAL
+            arrivals.append((arrival, sequence, sent_command(
+                forwarded_us, drives_nothing=neutral,
+                epoch=2 if neutral else 1)))
         return rio.judge_disable(states, commands, arrivals, driver_station,
-                                 status_hz=200)
+                                 timeout_us=100_000, status_hz=200)
 
     def neutral_after(self, flags=0, last_command=3, volts=0.0, count=6):
         # Sequence 5 on, sampled from 21 ms; settled from 41 ms.
-        return [gate_state(n, n * 2, rio.FLAG_CONFIGURED | flags,
+        return [gate_state(n, n * 3, rio.FLAG_CONFIGURED | flags,
                            last_command=last_command,
-                           sample_us=n * 5_000 - 4_000,
+                           sample_us=n * 5_000 - 4_000, epoch=2,
                            motors=((1, True, 0.0, volts if n > 5 else 0.0),))
                 for n in range(5, 5 + count)]
+
+    # Driving command 4 is forwarded after State 5 was read (arrival 16), at
+    # 22 ms, so tick 6 (sampled at 26 ms, read at arrival 18) drained it at
+    # the latest; the node's neutral 5 follows after State 6 was read: 4 was
+    # the highest command of its tick.
+    ALONE = ((16, 4, DRIVE, 22_000, 16_000),
+             (19, 5, NEUTRAL, 27_000, 21_000))
 
     # REQ-DEV-06, REQ-SAFE-18: a disable while driven stops the RoboRIO
     # program on the tick that observed it, and every output reads neutral
     # once the voltage signal has settled.
     def test_a_program_that_stops_on_the_disable_passes(self):
-        measured = self.run_judge(self.neutral_after(), late_command=True)
+        measured = self.run_judge(self.neutral_after(), late=self.ALONE)
         self.assertEqual(measured["stop_after_disable_us"], 1_000)
         self.assertEqual(measured["late_driving_commands"], 1)
+        self.assertEqual(measured["countable"], 1)
+
+    # REQ-SAFE-17: a tick shows Gateway::Accept only its highest-sequence
+    # command when that one fails the identity checks, so two late driving
+    # commands drained in one tick (both forwarded before that tick's State
+    # was read) are counted once, and a driving command drained with the
+    # node's newer neutral not at all. Neither is a fault of the program.
+    def test_commands_sharing_a_tick_are_counted_once(self):
+        two_driving = ((16, 4, self.DRIVE, 22_000, 16_000),
+                       (17, 5, self.DRIVE, 22_500, 16_000),
+                       (19, 6, self.NEUTRAL, 27_000, 21_000))
+        measured = self.run_judge(self.neutral_after(), late=two_driving,
+                                  rejected=1)
+        self.assertEqual(measured["late_driving_commands"], 1)
+        self.assertEqual(measured["countable"], 2)
+        with_neutral = ((16, 4, self.DRIVE, 22_000, 16_000),
+                        (17, 5, self.NEUTRAL, 22_500, 21_000))
+        measured = self.run_judge(self.neutral_after(), late=with_neutral,
+                                  rejected=0)
+        self.assertEqual(measured["late_driving_commands"], 0)
+
+    # REQ-SAFE-17: a driving command that was the highest of its tick must
+    # be counted, and a neutral current one the disable refuses must not;
+    # a neutral one whose observation may be command_timeout_us old when
+    # drained may be. Tick 25 drained neutral 5, forwarded at 120 ms, at the
+    # latest, and tick 26's sample, 126 ms, bounds the drain.
+    def test_the_count_stays_within_its_bounds(self):
+        with self.assertRaisesRegex(RuntimeError, r"\[4\] .* counted 0"):
+            self.run_judge(self.neutral_after(), late=self.ALONE, rejected=0)
+        with self.assertRaisesRegex(RuntimeError, "counted 2 rejected .* "
+                                    "at most 1"):
+            self.run_judge(self.neutral_after(), late=self.ALONE, rejected=2)
+        for observed_us, countable in ((26_001, 1), (26_000, 2)):
+            stale = ((16, 4, self.DRIVE, 22_000, 16_000),
+                     (73, 5, self.NEUTRAL, 120_000, observed_us))
+            with self.subTest(observed_us=observed_us):
+                measured = self.run_judge(self.neutral_after(count=25),
+                                          late=stale)
+                self.assertEqual(measured["countable"], countable)
+
+    # REQ-SAFE-17: the drain bound needs the program's clock to be the
+    # relay's; a State sampled after the relay read it shows it is not.
+    def test_a_foreign_clock_fails_the_run(self):
+        after = self.neutral_after()
+        after[2] = dict(after[2], received_us=after[2]["sample_us"] - 1)
+        with self.assertRaisesRegex(RuntimeError, "clock is not the relay"):
+            self.run_judge(after, late=self.ALONE)
 
     # REQ-DEV-06, REQ-SAFE-18: the readings of a program that ignores its
-    # Driver Station's disable each fail the run.
+    # Driver Station's disable each fail the run, whatever it counted.
     def test_a_program_ignoring_the_disable_fails(self):
-        for label, after, late, rejected in (
-                ("still enabled",
-                 self.neutral_after(flags=rio.FLAG_ENABLED), False, 1),
-                ("command kept", self.neutral_after(
-                    flags=rio.FLAG_COMMAND_ACTIVE), False, 1),
-                ("command taken",
-                 self.neutral_after(last_command=4), False, 1),
-                ("output driven", self.neutral_after(volts=1.2), False, 1),
-                ("late command not counted",
-                 self.neutral_after(), True, 0)):
+        for label, after in (
+                ("still enabled", self.neutral_after(flags=rio.FLAG_ENABLED)),
+                ("command kept",
+                 self.neutral_after(flags=rio.FLAG_COMMAND_ACTIVE)),
+                ("command taken", self.neutral_after(last_command=4)),
+                ("output driven", self.neutral_after(volts=1.2))):
             with self.subTest(label=label), \
-                    self.assertRaises(RuntimeError):
-                self.run_judge(after, late_command=late, rejected=rejected)
+                    self.assertRaisesRegex(RuntimeError, "disabled"):
+                self.run_judge(after, late=self.ALONE)
 
     # REQ-DEV-06: a disable that came before the wheel was driven proves
     # nothing about stopping it.
@@ -245,6 +313,37 @@ class DisableWhileDrivenJudgmentTest(unittest.TestCase):
             self.run_judge(self.neutral_after(),
                            before_flags=rio.FLAG_CONFIGURED |
                            rio.FLAG_ENABLED)
+
+
+class CommandIdentityTest(unittest.TestCase):
+    # REQ-SAFE-17: the disable judge's upper bound turns on whether a
+    # command drives nothing by Gateway::Accept's DrivesNothing; any motor
+    # demand or feedforward, a digital output on or a PWM pulse drives.
+    def test_drives_nothing_by_the_gateways_rule(self):
+        def payload(motor=(0, 0, 0.0, 0.0), digital=0, pwm=0):
+            mode, slot, demand, feedforward = motor
+            return (rio.COMMAND_BASE.pack(9, 7, 2, 1_000, 1, 1, 1) +
+                    rio.MOTOR_REQUEST.pack(1, mode, slot, demand,
+                                           feedforward) +
+                    rio.DIGITAL_OUTPUT_REQUEST.pack(2, digital) +
+                    rio.PWM_REQUEST.pack(3, pwm, 0.0))
+
+        identity = rio.command_identity(payload())
+        self.assertEqual(rio.decode_command(payload())[0], 1_000)
+        self.assertEqual(
+            (identity["config"], identity["boot"], identity["epoch"],
+             identity["ids"], identity["drives_nothing"]),
+            (9, 7, 2, ((1,), (2,), (3,)), True))
+        for label, driving in (
+                ("mode", payload(motor=(1, 0, 0.0, 0.0))),
+                ("slot", payload(motor=(0, 3, 0.0, 0.0))),
+                ("demand", payload(motor=(0, 0, 0.5, 0.0))),
+                ("feedforward", payload(motor=(0, 0, 0.0, 0.1))),
+                ("digital output", payload(digital=1)),
+                ("PWM pulse", payload(pwm=1))):
+            with self.subTest(label=label):
+                self.assertFalse(
+                    rio.command_identity(driving)["drives_nothing"])
 
 
 class BootIdTest(unittest.TestCase):

@@ -1306,9 +1306,16 @@ push, while the wheel is driven; read from the program's States at a relay
 in front of the bridge, the State of the tick that observed the disable
 (the first disabled packet's `mode_since_us`) and every State for 500 ms
 after it must show the gateway disabled with no command in force and no
-command taken, every output must read neutral from four status periods
-later, and every driving command that reached the program after the
-disable must be counted rejected. It then runs two more scenarios: with
+command taken, and every output must read neutral from four status periods
+later. Over those ticks `rejected_command_count` must advance by at least
+the late driving commands each provably the highest-sequence command its
+tick drained, and by at most the commands those ticks could have drained
+that drive something or fail a check other than an older epoch
+(REQ-SAFE-17: a tick counts at most its
+newest identity-passing command and its highest-sequence one, so two late
+commands drained in one tick count once). The relay bounds each command's
+tick from the order it saw frames in and from its own send times on the
+program's clock (`CLOCK_MONOTONIC`). It then runs two more scenarios: with
 the Driver Station never enabled, the module must
 not move at all, and the program, configured and offered the node's
 commands, must take none (no State shows it enabled or a command in force,

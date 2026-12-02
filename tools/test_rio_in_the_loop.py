@@ -38,6 +38,7 @@ Run from any directory.
 """
 
 import argparse
+import bisect
 import contextlib
 import json
 import math
@@ -188,9 +189,11 @@ COUNTERS = struct.Struct("<4I")
 # config, boot, epoch, observed time; motor, digital and PWM counts.
 COMMAND_BASE = struct.Struct("<4Q3H")
 MOTOR_REQUEST = struct.Struct("<HBBdd")
-DIGITAL_OUTPUT_REQUEST_SIZE = 3
+DIGITAL_OUTPUT_REQUEST = struct.Struct("<HB")
+DIGITAL_OUTPUT_REQUEST_SIZE = DIGITAL_OUTPUT_REQUEST.size
 # id, mode (0 no pulse, 1 a pulse), output.
-PWM_REQUEST_SIZE = 11
+PWM_REQUEST = struct.Struct("<HBd")
+PWM_REQUEST_SIZE = PWM_REQUEST.size
 NEUTRAL_MODE = 0
 FLAG_CONFIGURED, FLAG_ENABLED = 1, 2
 FLAG_COMMAND_ACTIVE, FLAG_HARDWARE_FAULT = 4, 8
@@ -650,7 +653,7 @@ def decode_frame(data):
 
 def decode_state(payload):
     """The fields of a State this scenario judges, as a dict."""
-    (_config, boot, epoch, sample_us, last_command_sequence, _probe,
+    (config, boot, epoch, sample_us, last_command_sequence, _probe,
      sequence, _revision, _program, _dirty, flags, motor_count, sensor_count,
      digital_input_count, digital_output_count, analog_input_count,
      encoder_count, pwm_count) = STATE_BASE.unpack_from(payload)
@@ -693,6 +696,7 @@ def decode_state(payload):
         "motors": motors, "digital_outputs": digital_outputs,
         "pwm_outputs": pwm_outputs, "apply_failures": apply_failures,
         "resets": resets, "rejected": rejected, "boot": boot,
+        "config": config,
     }
 
 
@@ -713,6 +717,49 @@ def decode_command(payload):
             MOTOR_REQUEST.unpack_from(payload, offset))
         motors.append((motor_id, mode))
     return observed_us, motors
+
+
+def command_identity(payload):
+    """What Gateway::Accept's count turns on in a Command besides its
+    observation and sequence, as a dict: its config, boot and epoch, its
+    device ids (motors, digital outputs, PWM outputs, in order), and
+    whether it drives nothing by gateway.cc's DrivesNothing (every motor
+    neutral, slot at most 2, zero demand and feedforward; every digital
+    output off; every PWM output off; the ids are compared with a State's
+    by the caller). The payload has passed decode_command."""
+    (config, boot, epoch, _observed, motor_count, digital_count,
+     pwm_count) = COMMAND_BASE.unpack_from(payload)
+    offset = COMMAND_BASE.size
+    nothing = True
+    motor_ids, digital_ids, pwm_ids = [], [], []
+    for _ in range(motor_count):
+        motor_id, mode, slot, demand, feedforward = (
+            MOTOR_REQUEST.unpack_from(payload, offset))
+        motor_ids.append(motor_id)
+        nothing = (nothing and mode == NEUTRAL_MODE and slot <= 2 and
+                   demand == 0 and feedforward == 0)
+        offset += MOTOR_REQUEST.size
+    for _ in range(digital_count):
+        output_id, value = DIGITAL_OUTPUT_REQUEST.unpack_from(payload, offset)
+        digital_ids.append(output_id)
+        nothing = nothing and not value
+        offset += DIGITAL_OUTPUT_REQUEST.size
+    for _ in range(pwm_count):
+        output_id, mode, _output = PWM_REQUEST.unpack_from(payload, offset)
+        pwm_ids.append(output_id)
+        nothing = nothing and mode == 0
+        offset += PWM_REQUEST.size
+    return {"config": config, "boot": boot, "epoch": epoch,
+            "ids": (tuple(motor_ids), tuple(digital_ids), tuple(pwm_ids)),
+            "drives_nothing": nothing}
+
+
+def state_ids(state):
+    """A State's device ids in the order command_identity gives a
+    Command's: the configuration's motors, digital outputs, PWM outputs."""
+    return (tuple(m[0] for m in state["motors"]),
+            tuple(d[0] for d in state["digital_outputs"]),
+            tuple(p[0] for p in state["pwm_outputs"]))
 
 
 def decode_driver_station(payload):
@@ -754,6 +801,14 @@ def check_boots_differ(boots):
     if len(set(boots.values())) != len(boots):
         raise RuntimeError(f"RoboRIO program starts reused a boot id: "
                            f"{boots}")
+
+
+def monotonic_us():
+    """CLOCK_MONOTONIC in microseconds: on Linux both Python's monotonic
+    clock and libstdc++'s steady_clock, the RoboRIO program's NowUs()
+    (Robot.cpp), read it, so the relay's times and a State's sample_us
+    compare."""
+    return time.monotonic_ns() // 1000
 
 
 def gateway_enabled(flags):
@@ -800,7 +855,8 @@ class Relay:
         self.arrivals = 0
         self.states = []
         self.commands = {}
-        # (arrival, frame sequence) of every forwarded command, in order.
+        # (arrival, frame sequence, command_identity with forwarded_us) of
+        # every forwarded command, in order.
         self.command_arrivals = []
         # Every Driver Station packet the RoboRIO program sent, in order.
         self.driver_station = []
@@ -846,6 +902,7 @@ class Relay:
             if frame_type == STATE_FRAME:
                 state = decode_state(payload)
                 state["arrival"] = self.arrivals
+                state["received_us"] = monotonic_us()
                 self.states.append(state)
                 self.condition.notify_all()
             elif frame_type == DRIVER_STATION_FRAME:
@@ -860,23 +917,32 @@ class Relay:
             if not self.forwarding:
                 return
             frame = decode_frame(data)
+            sent = None
             if frame is not None:
                 self.arrivals += 1
                 if frame[0] == COMMAND_FRAME:
                     self.commands[frame[1]] = decode_command(frame[2])
-                    self.command_arrivals.append((self.arrivals, frame[1]))
-            self._send(self.robot_side, data, 5802)
+                    sent = command_identity(frame[2])
+                    self.command_arrivals.append((self.arrivals, frame[1],
+                                                  sent))
+            forwarded = self._send(self.robot_side, data, 5802)
+            if sent is not None:
+                # Read once sendto has returned, on the clock the RoboRIO
+                # program samples its States on (judge_disable).
+                sent["forwarded_us"] = monotonic_us() if forwarded else None
 
     def _send(self, sock, data, port):
         # Called with the lock held. Both callers return before this once the
         # link is cut, so the count stays 0 unless a later edit forwards
         # without checking `forwarding`: the harness checking itself.
+        # Returns whether the datagram was handed to the kernel.
         if not self.forwarding:
             self.forwarded_after_cut += 1
         try:
             sock.sendto(data, ("127.0.0.1", port))
         except OSError:
-            pass  # nobody bound there yet: the datagram is lost, as on a link
+            return False  # nobody bound there yet: lost, as on a link
+        return True
 
     def recorded(self):
         """Copies of what the relay recorded: States, commands by sequence,
@@ -900,7 +966,7 @@ class Relay:
         the cut is made under the same lock that saw predicate() hold, so no
         datagram passes between the two.
         """
-        deadline = time.monotonic() + SILENT_WAIT_SECONDS
+        deadline_us = monotonic_us() + SILENT_WAIT_SECONDS * 1_000_000
         with self.condition:
             while not predicate():
                 if self.error is not None:
@@ -908,7 +974,7 @@ class Relay:
                 ended = exited()
                 if ended:
                     raise RuntimeError(f"{what}: {ended} first")
-                remaining = deadline - time.monotonic()
+                remaining = (deadline_us - monotonic_us()) / 1_000_000
                 if remaining <= 0:
                     raise RuntimeError(f"{what}: not within "
                                        f"{SILENT_WAIT_SECONDS} s")
@@ -947,7 +1013,7 @@ class Relay:
 
 
 def judge_disable(states, commands, command_arrivals, driver_station,
-                  status_hz):
+                  timeout_us, status_hz):
     """Judge the RoboRIO program's States around a Driver Station disable
     that came while the wheel was driven.
 
@@ -960,8 +1026,9 @@ def judge_disable(states, commands, command_arrivals, driver_station,
     in force, and the last accepted command sequence never moves, through
     DISABLE_JUDGED_US; every output reads neutral from four status periods
     after it (a motor's voltage is its MotorVoltage status signal, as in
-    judge_silence); and every driving command that reached the program
-    after it was refused and counted (rejected_command_count). A program
+    judge_silence). Those are the safety property, judged whatever the
+    counter says. Over the same ticks rejected_command_count must advance
+    within the bounds judge_disable_count derives (REQ-SAFE-17). A program
     that ignores the disable keeps the gateway enabled and takes the node's
     next requests, so it fails the first of these. Returns the
     measurements.
@@ -1002,9 +1069,11 @@ def judge_disable(states, commands, command_arrivals, driver_station,
     settled_us = first["sample_us"] + 4 * 1_000_000 / status_hz
     settled = 0
     zero_after_us = None
+    judged = first
     for s in after:
         if s["sample_us"] > disabled_us + DISABLE_JUDGED_US:
             break
+        judged = s
         since_us = s["sample_us"] - disabled_us
         if (s["flags"] & (FLAG_ENABLED | FLAG_COMMAND_ACTIVE) or
                 s["last_command_sequence"] != last):
@@ -1034,22 +1103,108 @@ def judge_disable(states, commands, command_arrivals, driver_station,
                 f"invalid motor counts): {live}")
     if settled == 0:
         raise RuntimeError("no State came after the motor voltages settled")
-    late = [sequence for arrival, sequence in command_arrivals
-            if arrival > first["arrival"] and
-            any(mode != NEUTRAL_MODE for _, mode in commands[sequence][1])]
-    rejected = ordered[-1]["rejected"] - before["rejected"]
-    if rejected < len(late):
-        raise RuntimeError(
-            f"{len(late)} driving commands reached the RoboRIO program after "
-            f"it disabled, and it counted {rejected} rejected")
+    counted = judge_disable_count(ordered, before, judged, commands,
+                                  command_arrivals, timeout_us)
     return {
         "driven_volts": max(abs(volts) for *_, volts in before["motors"]),
         "stop_after_disable_us": first["sample_us"] - disabled_us,
         "zero_volts_after_disable_us": zero_after_us,
         "settled_states": settled,
-        "late_driving_commands": len(late),
-        "rejected": rejected,
+        **counted,
     }
+
+
+def judge_disable_count(ordered, before, judged, commands, command_arrivals,
+                        timeout_us):
+    """Bound rejected_command_count's advance over the disabled ticks after
+    `before` through `judged`, whose States judge_disable has checked
+    (gateway disabled, no command in force), and fail outside the bounds.
+
+    REQ-SAFE-17 (endpoint.h Endpoint::Tick, gateway.cc Gateway::Accept): a
+    tick shows Accept at most two of the commands it drains, the newest
+    that passes the identity checks and the highest-sequence one when that
+    one fails them; the rest are skipped uncounted. While disabled, Accept
+    counts every command it is shown that drives anything, and a neutral
+    one only when it fails an identity term other than an older nonzero
+    epoch. So two driving commands drained in one tick count once, and a
+    driving command drained with a newer neutral counts not at all: the
+    count is not one per late driving command, and no lower bound holds
+    for a command that may have shared its tick with a newer one.
+
+    Which tick drained a command is bounded from the record on both
+    sides. From below without assumption: a command the relay forwarded
+    after it read State n reached the program after tick n sent it. From
+    above on the shared clock (monotonic_us): a tick's State is sampled
+    before that tick receives, so a command whose sendto returned before a
+    State's sample_us is drained by that tick at the latest, given that a
+    loopback datagram is queued at the receiver once sendto returns, and
+    that no tick drains its 64-frame budget (the bridge sends about one
+    command a period).
+
+    Lower bound: a driving command forwarded after `before` was read
+    (drained after the disable), drained at the latest by tick T, at or
+    before `judged`, while every command of a higher sequence was
+    forwarded only after State T was read (drained after T), was the
+    highest of its tick: it was shown and counted, each in its own tick. Upper bound: every count is one
+    command shown once, and a neutral current one, or one whose only
+    mismatch is an older nonzero epoch, is not counted; so the advance is
+    at most the commands possibly drained in those ticks (sent at or after
+    `before`'s sample, read before `judged`) that drive something or may
+    fail another identity term (another config, boot or device ids, epoch
+    0 or newer than any State's, a sequence not above the last accepted,
+    or an observation possibly command_timeout_us old when drained).
+    Returns the measurements.
+    """
+    for s in ordered:
+        if s["sample_us"] > s["received_us"]:
+            raise RuntimeError(
+                f"State {s['sequence']} is sampled at {s['sample_us']} us, "
+                f"after the relay read it at {s['received_us']} us: the "
+                f"RoboRIO program's clock is not the relay's, so the ticks "
+                f"that drained the commands cannot be bounded")
+    samples = [s["sample_us"] for s in ordered]
+    last = before["last_command_sequence"]
+    epoch = max(s["epoch"] for s in ordered)
+    alone = []
+    may_count = []
+    for arrival, sequence, sent in command_arrivals:
+        forwarded_us = sent["forwarded_us"]
+        if (forwarded_us is None or forwarded_us < before["sample_us"] or
+                arrival > judged["arrival"]):
+            continue  # never sent, drained by `before`'s tick, or after
+        drained = bisect.bisect_right(samples, forwarded_us)
+        if not sent["drives_nothing"]:
+            may_count.append(sequence)
+            if (arrival > before["arrival"] and drained < len(ordered) and
+                    ordered[drained]["sequence"] <= judged["sequence"] and
+                    all(a > ordered[drained]["arrival"]
+                        for a, q, _ in command_arrivals if q > sequence)):
+                alone.append(sequence)
+            continue
+        observed_us = commands[sequence][0]
+        bound_us = (ordered[drained + 1]["sample_us"]
+                    if drained + 1 < len(ordered) else None)
+        if (sent["config"] != before["config"] or
+                sent["boot"] != before["boot"] or
+                sent["ids"] != state_ids(before) or
+                not 0 < sent["epoch"] <= epoch or sequence <= last or
+                bound_us is None or bound_us - observed_us >= timeout_us):
+            may_count.append(sequence)
+    rejected = judged["rejected"] - before["rejected"]
+    if rejected < len(alone):
+        raise RuntimeError(
+            f"driving commands {alone} each reached the RoboRIO program "
+            f"after it disabled, as the highest of the commands its tick "
+            f"drained, and it counted {rejected} rejected")
+    if rejected > len(may_count):
+        raise RuntimeError(
+            f"the RoboRIO program counted {rejected} rejected commands "
+            f"while disabled, and at most {len(may_count)} commands it "
+            f"could have drained then drive something or fail a check "
+            f"other than an older epoch: it counted a neutral command its "
+            f"disable refuses")
+    return {"late_driving_commands": len(alone), "rejected": rejected,
+            "countable": len(may_count)}
 
 
 def run_driving_scenario(root, wpilib, output_root):
@@ -1113,10 +1268,10 @@ def run_driving_scenario(root, wpilib, output_root):
                     f"see {output / 'gateway.txt'}")
             states, commands, command_arrivals, driver_station = (
                 relay.recorded())
-            _, status_hz = robot_settings(config, "command_timeout_us",
-                                          "status_hz")
+            timeout_us, status_hz = robot_settings(
+                config, "command_timeout_us", "status_hz")
             measured = judge_disable(states, commands, command_arrivals,
-                                     driver_station, status_hz)
+                                     driver_station, timeout_us, status_hz)
             boot = gateway_boot((output / "bridge.txt").read_text(), states)
 
         print(summary)
@@ -1129,8 +1284,10 @@ def run_driving_scenario(root, wpilib, output_root):
                   f"tick began; motors at 0 V "
                   f"{measured['zero_volts_after_disable_us']} us after it, "
                   f"{measured['settled_states']} settled States all neutral; "
-                  f"{measured['late_driving_commands']} driving commands "
-                  f"arrived after it, {measured['rejected']} rejected")
+                  f"{measured['rejected']} commands counted rejected while "
+                  f"disabled: at least {measured['late_driving_commands']} "
+                  f"(driving, each the highest of its tick), at most "
+                  f"{measured['countable']}")
 
     return output, boot if wpilib else None
 
@@ -1154,7 +1311,7 @@ def judge_never_enabled(states, command_arrivals):
         raise RuntimeError("no State showed the RoboRIO program configured: "
                            "the bridge's push never landed, so a refused "
                            "command proves nothing")
-    offered = sum(1 for arrival, _ in command_arrivals
+    offered = sum(1 for arrival, *_ in command_arrivals
                   if arrival > configured[0]["arrival"])
     if offered == 0:
         raise RuntimeError("no command reached the RoboRIO program after it "
