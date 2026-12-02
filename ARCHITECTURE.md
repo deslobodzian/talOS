@@ -100,7 +100,8 @@ Allowed dependencies:
   `after_update()`) and the framework hooks in `detail::NodeAccess`
   (`//talOS/node:access`). Privileged framework targets (`//talOS/node:access`,
   `//talOS/node:access_hdr`, `//talOS/node:loop_port`, `//talOS/devices:access`,
-  `//talOS/devices:access_hdr`, `//talOS/hardware:hardware`, `//talOS/ipc:ipc`,
+  `//talOS/devices:access_hdr`, `//talOS/hardware:{hardware,codecs}`,
+  `//talOS/ipc:ipc`,
   `//talOS/rtms:{rtms,wake,process_liveness}`,
   `//talOS/memory:{shared_memory,residency}`,
   `//talOS/events:{events,events_os,input_replay}`,
