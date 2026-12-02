@@ -9,7 +9,8 @@ load("@rules_python//python:defs.bzl", "py_test")
 # The MuJoCo world behind the MuJoCo gateway (REQ-DEV-37): the robot MJCF
 # attached to a field MJCF or a flat carpet, stepped as an ExternalPlant of
 # PhysicsSimBackend. Visible only inside this package tree, so @mujoco stays
-# behind it (TODO.md SIM-11).
+# behind it (the full tools/check_layers.py run refuses a library here that
+# is visible outside the tree).
 cc_library(
     name = "plant",
     srcs = ["plant.cc"],

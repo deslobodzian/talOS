@@ -460,7 +460,8 @@ jobs:
       run: ./gradlew buildRio -Pcompanion=10.0.0.2
 
     - name: Generate RoboRIO compilation database
-      # Export desktop compile_commands.json for clang-tidy-18 (CI-12).
+      # Export the desktop compile_commands.json that tools/run_rio_clang_tidy.py
+      # (step "Run clang-tidy on RoboRIO sources") runs clang-tidy-18 against.
       run: ./gradlew setupCompileCommands
 
     - name: Install clang-tidy
