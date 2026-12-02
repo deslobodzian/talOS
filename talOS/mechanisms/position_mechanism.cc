@@ -418,7 +418,7 @@ void PositionMechanism::update() {
     idle(PositionPhase::kReady);
     return;
   }
-  drive_goal(request, request_rot, request_ff_v, now);
+  drive_goal(request, request_rot, request_ff_v, now, after_gap);
 }
 
 // One tick of a live homing push. Returns false once this tick has set the
@@ -529,7 +529,8 @@ void PositionMechanism::reset_homing_run() {
 }
 
 void PositionMechanism::drive_goal(Request request, double request_rot,
-                                   double request_ff_v, Time now) {
+                                   double request_ff_v, Time now,
+                                   bool after_gap) {
   if (!std::isfinite(position_rot_)) {
     idle(PositionPhase::kReady);
     return;
@@ -539,9 +540,17 @@ void PositionMechanism::drive_goal(Request request, double request_rot,
     // Hold the physical position latched when this hold began, clamped to the
     // travel without wrapping: wrapping a held position would spin a turret a
     // full turn on slight overshoot past a stop or on back-drive past half a
-    // turn.
-    if (!held_rot_) {
-      held_rot_ = std::clamp(position_rot_, min_rot_, max_rot_);
+    // turn. After a gap (a stalled node) the latch is a position from
+    // before it, and the mechanism may have moved unseen (sagged while the
+    // bridge's owner timeout held it neutral): more than tolerance_rot from
+    // the latch, it holds where it is now, as a hold after a neutral spell
+    // does, rather than driving back. Within tolerance it keeps the latch,
+    // so ticks persistently past the gap do not walk it by the hold's
+    // steady-state error on every tick.
+    const double here_rot = std::clamp(position_rot_, min_rot_, max_rot_);
+    if (!held_rot_ ||
+        (after_gap && std::abs(here_rot - *held_rot_) > tolerance_rot_)) {
+      held_rot_ = here_rot;
     }
     wrapped_goal = *held_rot_;
   } else {

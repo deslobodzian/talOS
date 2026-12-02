@@ -101,7 +101,9 @@ class PositionMechanism {
   void set_goal(double position_rot, double feedforward_v = 0);
   // The same goal in configured units (position_rot * units_per_rot).
   void set_goal_units(double position_units, double feedforward_v = 0);
-  // Drive to the position held when this run of hold() calls began. On an
+  // Drive to the position held when this run of hold() calls began, or,
+  // on the first tick after a stalled node (ObservationGap), to where the
+  // mechanism is when that is more than tolerance_rot from it. On an
   // unhomed mechanism it is neutral and never starts homing.
   void hold(double feedforward_v = 0);
   // Drive nothing: neutral. The same as not calling set_goal()/hold().
@@ -153,7 +155,7 @@ class PositionMechanism {
   void fault(PositionFault reason);
   void idle(PositionPhase phase);
   void drive_goal(Request request, double request_rot, double request_ff_v,
-                  Time now);
+                  Time now, bool after_gap);
   double wrap(double goal) const;
   double gravity_at(double position_rot) const;
   bool drives_home() const {

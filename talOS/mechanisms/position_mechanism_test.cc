@@ -2451,6 +2451,67 @@ TEST(PositionMechanism, HoldLatchesThePositionAtTheStart) {
   EXPECT_DOUBLE_EQ(arm.Applied().demand, 0.6) << "held the earlier hold's";
 }
 
+// A hold latched before a node stall is a position the node saw; what the
+// arm did during the stall it did not see, and the bridge's owner timeout
+// may have let it sag in neutral. So the first tick after a gap of more
+// than two periods holds where the arm is when that is more than
+// tolerance_rot (0.01) from the latch, as a hold after a neutral spell
+// does, rather than driving it back to where it was; within tolerance it
+// keeps the latch. The arm holds 0.3, then reads `arm_rot` on the first
+// tick after a pause of `pause`. A 10 ms pause (two periods) keeps the
+// latch; one tick more (15 ms) re-latches; a 150 ms stall, which the bridge
+// ended in neutral, re-latches and holds there on the ticks after.
+// REQ-SAFE-36
+TEST(PositionMechanism, HoldAfterANodeStallHoldsWhereTheArmIs) {
+  struct Row {
+    std::chrono::milliseconds pause;
+    double arm_rot;
+    bool bridge_neutralizes;
+    double held_rot;
+  };
+  for (const Row& row :
+       {Row{10ms, 0.2, false, 0.3}, Row{15ms, 0.2, false, 0.2},
+        Row{15ms, 0.295, false, 0.3}, Row{150ms, 0.2, true, 0.2}}) {
+    SCOPED_TRACE(::testing::Message() << "pause " << row.pause.count()
+                                      << " ms, arm at " << row.arm_rot);
+    Rig arm{"arm"};
+    arm.node.hold_mode = true;
+    arm.SetMotor(0.3);
+    arm.Start();
+    arm.Drive(9.0, 20ms);
+    ASSERT_DOUBLE_EQ(arm.Applied().demand, 0.3);
+    const bool neutral = PauseNode(arm, row.pause, 9.0, [&](auto t) {
+      if (t == 0ms) arm.SetMotor(row.arm_rot);
+    });
+    EXPECT_EQ(neutral, row.bridge_neutralizes);
+    EXPECT_EQ(arm.Applied().mode, Mode::kMotionMagic);
+    EXPECT_DOUBLE_EQ(arm.Applied().demand, row.held_rot)
+        << "first tick back, arm at " << arm.mech().position_rot();
+    arm.Drive(9.0, 10ms);
+    EXPECT_DOUBLE_EQ(arm.Applied().demand, row.held_rot) << "two ticks later";
+  }
+}
+
+// A node whose ticks land persistently more than two periods apart (15 ms
+// at a 5 ms period) within the owner timeout, so the bridge holds every
+// command, keeps a hold latch the arm stays within tolerance of: re-latching
+// on each tick at a sagging arm's position would walk the latch down by its
+// steady-state error every tick.
+// REQ-SAFE-36
+TEST(PositionMechanism, HoldUnderPersistentTickGapsKeepsItsLatch) {
+  Rig arm{"arm"};
+  arm.node.hold_mode = true;
+  arm.SetMotor(0.3);
+  arm.Start();
+  arm.Drive(9.0, 20ms);
+  ASSERT_DOUBLE_EQ(arm.Applied().demand, 0.3);
+  arm.SetMotor(0.299);  // the hold's steady-state error
+  for (int tick = 0; tick < 10; ++tick) {
+    EXPECT_FALSE(PauseNode(arm, 15ms, 9.0, [](auto) {}));
+    EXPECT_DOUBLE_EQ(arm.Applied().demand, 0.3) << "tick " << tick;
+  }
+}
+
 // Huge finite goals with wrap_rot < 1 must not overflow wrap() into NaN/Inf.
 // REQ-SAFE-36
 TEST(PositionMechanism, WrapHandlesHugeFiniteGoalWithoutOverflow) {
