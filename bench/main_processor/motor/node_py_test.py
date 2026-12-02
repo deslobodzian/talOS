@@ -10,9 +10,10 @@ robot, REQ-RT-23), which
 requires the same /motor/state bytes and the same requested and applied
 motor output after every step; the `matrix: parity` comments name the steps
 that cover each case. What a parity run cannot compare is tested here:
-construction (case 9), the framework teleop node driving motor.py, torque
-mode off at the committed config's cap (the scenario's config turns it
-on), and values a change to both nodes would keep equal (hardware_age_us).
+construction (case 9), the torque-current refusal on a motor without foc
+(which the C++ node refuses at construction), the framework teleop node
+driving motor.py, torque mode off at the committed config's cap (the
+scenario's config turns it on), and values a change to both nodes would keep equal (hardware_age_us).
 """
 
 import math
@@ -58,7 +59,8 @@ class BenchMotorTest(unittest.TestCase):
 
     # REQ-CONTRACT-18. Unlike node_test.cc's, no row for a positive
     # max_bench_torque_current_a on a motor without foc: motor.py cannot
-    # read the motor's config (see its docstring).
+    # read the motor's config (see its docstring), and
+    # test_torque_target_without_foc_raises covers that case.
     def test_bad_parameter_fails_construction(self):
         for key, value in (("max_bench_voltage_v", "0.0"),
                            ("max_bench_voltage_v", "-1.0"),
@@ -82,6 +84,46 @@ class BenchMotorTest(unittest.TestCase):
                 with self.assertRaisesRegex((ValueError, talos.TalosError),
                                             key):
                     sim.add(bench.BenchMotor, "motor")
+
+    # REQ-SAFE-43: with a positive max_bench_torque_current_a on a motor
+    # that allows no torque current (no foc, or no max_torque_current_a),
+    # motor.py constructs, and its first torque-current target raises
+    # TalosError naming the motor and the missing key in update(), where
+    # node_test.cc's BadParameterFailsConstruction refuses the C++ twin at
+    # construction.
+    def test_torque_target_without_foc_raises(self):
+        for kraken, key in (("", "foc = true"),
+                            ("foc = true\n", "max_torque_current_a > 0")):
+            with self.subTest(kraken=kraken):
+                sim = Sim.from_toml(
+                    "[robot]\nperiod_us = 5000\n"
+                    "command_timeout_us = 100000\n"
+                    "[subsystems.motor]\n"
+                    "max_bench_torque_current_a = 2.0\n"
+                    "[subsystems.motor.motors.kraken]\n"
+                    'type = "TalonFX"\ncan_id = 1\n' + kraken)
+                sim.add(bench.BenchMotor, "motor")
+                hw = SimHardware(sim)
+                hw.enable()
+                hw.set_driver_station(enabled=True, teleop=True)
+                sim.step(0.05)
+
+                def send(mode, voltage_v=0.0, torque_current_a=0.0):
+                    sim.publish_target(MotorTarget, "motor", "teleop",
+                                       mode=mode, voltage_v=voltage_v,
+                                       velocity_rps=0.0, voltage_frac=0.0,
+                                       torque_current_a=torque_current_a)
+                    sim.step(0.01)
+
+                # The node drives otherwise, so the raise is the torque
+                # target's and not a node that never runs.
+                send(ControlMode.VOLTAGE, voltage_v=1.0)
+                self.assertEqual(hw.motor_request("motor", "kraken")[:2],
+                                 (VOLTAGE, 1.0))
+                with self.assertRaises(talos.TalosError) as raised:
+                    send(ControlMode.TORQUE_CURRENT, torque_current_a=1.5)
+                self.assertIn("'kraken'", str(raised.exception))
+                self.assertIn(key, str(raised.exception))
 
     # REQ-SAFE-43: the committed bench config drives nothing for a torque
     # target, while a voltage target still drives. (ParityTest runs with
