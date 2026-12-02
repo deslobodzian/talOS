@@ -1042,6 +1042,54 @@ class SanitizerReasonTest(unittest.TestCase):
                 self.assertGreaterEqual(seen, 2)
 
     # REQ-DEV-46
+    def test_a_reason_that_says_nothing_is_refused(self):
+        # A reason needs five words; the tree's shortest, "~70 resolver
+        # starts; single-threaded; see above", has six.
+        for name, tags in {
+                "two letters": '    tags = ["no_tsan"],  # ok\n',
+                "four words above": ('    # see the test above\n'
+                                     '    tags = ["no_asan"],\n'),
+        }.items():
+            with self.subTest(name):
+                problems, seen = checker.check_sanitizer_reasons(
+                    ["pkg/BUILD"], lambda _, t=tags: sanitizer_build(t))
+                self.assertEqual(seen, 1)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("gives no reason", problems[0])
+        # Five words pass, wrapped over lines as one block.
+        problems, _ = checker.check_sanitizer_reasons(
+            ["pkg/BUILD"], lambda _: sanitizer_build(
+                '    # Each spawn is two\n    # forks.\n'
+                '    tags = ["no_asan"],\n'))
+        self.assertEqual(problems, [])
+
+    # REQ-DEV-46
+    def test_an_opt_out_built_from_parts_is_refused(self):
+        reason = "  # one thread and a wall bound\n"
+        built = {
+            "concatenated": 'tags = ["no_" + "asan"]' + reason,
+            "percent": 'tags = ["no_%s" % SAN]' + reason,
+            "format": ('def m(san):\n    return ["no_{}".format(san)]' +
+                       reason),
+            "split thrice": 'tags = ["n" + "o_asa" + "n"]' + reason,
+            "a prefix": 'PREFIX = "no_"\n',
+            "a suffix": 'SAN = "_tsan"\n',
+        }
+        for name, text in built.items():
+            with self.subTest(name):
+                problems, _ = checker.check_sanitizer_reasons(
+                    ["pkg/rules.bzl"], lambda _, t=text: t)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("pkg/rules.bzl:", problems[0])
+                self.assertIn("builds a sanitizer opt-out tag", problems[0])
+        # Other names built from parts are no finding.
+        problems, _ = checker.check_sanitizer_reasons(
+            ["pkg/BUILD"], lambda _: ('NAME = "%s_test" % "x"\n'
+                                      'TAGS = ["no" + "-remote"]\n'
+                                      'SRCS = "{}.cc".format(NAME) + "s"\n'))
+        self.assertEqual(problems, [])
+
+    # REQ-DEV-46
     def test_an_unparsable_build_file_with_an_opt_out_fails_closed(self):
         problems, _ = checker.check_sanitizer_reasons(
             ["pkg/BUILD"], lambda _: 'tags = ["no_tsan"\n')

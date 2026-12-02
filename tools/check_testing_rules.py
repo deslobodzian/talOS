@@ -69,10 +69,13 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
 
 4. A sanitizer opt-out gives its reason (docs/TESTING.md §8.5): every
    `no_asan`, `no_tsan` or `no_macos_sanitizer` string in a tracked BUILD,
-   BUILD.bazel or .bzl file has a comment on its line or directly above it
-   (above it in its tag list, or above the line that opens the list, with
-   only other items between). The rule's own leading comment does not
-   count.
+   BUILD.bazel or .bzl file has a comment of five words or more on its
+   line or directly above it (above it in its tag list, or above the line
+   that opens the list, with only other items between). The rule's own
+   leading comment does not count. A tag is written as its literal: a
+   `+`, `%` or `.format` that can produce one, and a string that is its
+   first or last three or more characters (`"no_"`, `"_tsan"`), are
+   refused.
 
 Fail-closed guarantees:
 - BUILD/BUILD.bazel syntax errors, unreadable/non-UTF-8 files, unresolvable
@@ -1926,6 +1929,17 @@ def check_pid_ports(files, read, exemptions=None):
 
 
 SANITIZER_OPT_OUTS = frozenset({"no_asan", "no_tsan", "no_macos_sanitizer"})
+# A reason is prose: at least this many words. The tree's shortest,
+# "~70 resolver starts; single-threaded; see above", has six.
+_REASON_MIN_WORDS = 5
+# A string that is the first or last three or more characters of an
+# opt-out ("no_", "_tsan") is a piece of one.
+_OPT_OUT_FRAGMENTS = frozenset(
+    piece for tag in SANITIZER_OPT_OUTS for i in range(3, len(tag))
+    for piece in (tag[:i], tag[-i:]))
+_PERCENT_SPEC_RE = re.compile(
+    r"%(?:\([^)]*\))?[-#0 +]*\d*(?:\.\d+)?[a-zA-Z%]")
+_FORMAT_FIELD_RE = re.compile(r"\{[^{}]*\}")
 # A line of a tag list that holds no reason of its own: `tags = [`, a
 # variable's `NAME = [`, or one string item.
 _TAG_LIST_LINE_RE = re.compile(
@@ -1947,17 +1961,88 @@ def _comments_by_line(path, text):
 
 
 def _has_reason(comment):
-    return comment is not None and re.search(r"[A-Za-z]{2}", comment)
+    return comment is not None and len(
+        re.findall(r"[A-Za-z]+", comment)) >= _REASON_MIN_WORDS
+
+
+def _formatted_pattern(template, field_re):
+    """(regex, has a literal character) for what a `%` or `.format`
+    template can produce: each field matches anything."""
+    parts = field_re.split(template)
+    return ".*".join(re.escape(part) for part in parts), any(parts)
+
+
+def _string_pattern(node):
+    """(regex, has a literal character) for what a Starlark string
+    expression can evaluate to; anything but a string literal, or a `+`,
+    `%` or `.format` of literals, matches anything."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return re.escape(node.value), bool(node.value)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, left_literal = _string_pattern(node.left)
+        right, right_literal = _string_pattern(node.right)
+        return left + right, left_literal or right_literal
+    if (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod) and
+            isinstance(node.left, ast.Constant) and
+            isinstance(node.left.value, str)):
+        return _formatted_pattern(node.left.value, _PERCENT_SPEC_RE)
+    if (isinstance(node, ast.Call) and
+            isinstance(node.func, ast.Attribute) and
+            node.func.attr == "format" and
+            isinstance(node.func.value, ast.Constant) and
+            isinstance(node.func.value.value, str)):
+        return _formatted_pattern(node.func.value.value, _FORMAT_FIELD_RE)
+    return ".*", False
+
+
+def _builds_opt_out(node):
+    """Whether an expression assembles a sanitizer opt-out tag from
+    parts: a `+`, `%` or `.format` that can produce one, or a string that
+    is a piece of one."""
+    if isinstance(node, ast.Constant):
+        return node.value in _OPT_OUT_FRAGMENTS
+    if not (isinstance(node, ast.BinOp) and
+            isinstance(node.op, (ast.Add, ast.Mod)) or
+            isinstance(node, ast.Call)):
+        return False
+    pattern, literal = _string_pattern(node)
+    return literal and any(
+        re.fullmatch(pattern, tag, re.DOTALL) for tag in SANITIZER_OPT_OUTS)
+
+
+def _reason_above(number, comments, lines):
+    """The comment block directly above line `number`, past the lines of
+    its tag list, joined into one text; None when there is none."""
+    above = number - 1
+    while above >= 1:
+        if above in comments:
+            if not lines[above - 1].strip().startswith("#"):
+                return None  # a trailing comment is that line's own reason
+            block = []
+            while above >= 1 and above in comments and lines[
+                    above - 1].strip().startswith("#"):
+                block.insert(0, comments[above])
+                above -= 1
+            return " ".join(block)
+        if not _TAG_LIST_LINE_RE.match(lines[above - 1]):
+            return None
+        above -= 1
+    return None
 
 
 def check_sanitizer_reasons(files, read):
     """docs/TESTING.md §8.5: a sanitizer opt-out tag (`no_asan`, `no_tsan`,
     `no_macos_sanitizer`) in a tracked BUILD, BUILD.bazel or .bzl file gives
-    its reason in a comment on its own line or directly above it: above it
-    in its tag list, or above the `tags = [` (or `NAME = [`) that opens the
-    list, with only other items between. A comment above the rule does not
-    count: it describes the target, not the opt-out. Returns (problems,
-    number of opt-out tags read)."""
+    its reason, of _REASON_MIN_WORDS words or more, in a comment on its own
+    line or directly above it: above it in its tag list, or above the
+    `tags = [` (or `NAME = [`) that opens the list, with only other items
+    between; a comment block wrapped over lines is read whole. A comment
+    above the rule does not count: it describes the target, not the
+    opt-out. A tag is written as its literal: a `+`, `%` or `.format` that
+    can produce one, and a string that is its first or last three or more
+    characters, are refused. Not seen: a tag built only from names holding
+    its middle pieces, or through another call (`.lower()`). Returns
+    (problems, number of opt-out tags read)."""
     problems = []
     seen = 0
     for path in sorted(files):
@@ -1968,8 +2053,6 @@ def check_sanitizer_reasons(files, read):
         except (OSError, UnicodeDecodeError) as exc:
             problems.append(f"{path}: cannot read BUILD file: {exc}")
             continue
-        if not any(tag in text for tag in SANITIZER_OPT_OUTS):
-            continue
         try:
             tree = ast.parse(text, filename=path)
             comments = _comments_by_line(path, text)
@@ -1978,31 +2061,28 @@ def check_sanitizer_reasons(files, read):
             problems.append(f"{path}{loc}: cannot parse BUILD file: {exc.msg}")
             continue
         lines = text.split("\n")
+        built = set()
         for node in ast.walk(tree):
+            if _builds_opt_out(node) and node.lineno not in built:
+                built.add(node.lineno)
+                problems.append(
+                    f"{path}:{node.lineno}: builds a sanitizer opt-out tag "
+                    "from parts: write \"no_asan\", \"no_tsan\" or "
+                    "\"no_macos_sanitizer\" as that literal, with its "
+                    "reason (docs/TESTING.md §8.5)")
             if not (isinstance(node, ast.Constant) and
                     node.value in SANITIZER_OPT_OUTS):
                 continue
             seen += 1
             number = node.lineno
-            reason = _has_reason(comments.get(number))
-            above = number - 1
-            while not reason and above >= 1:
-                if above in comments and not lines[above - 1].strip(
-                        ).startswith("#"):
-                    break  # a trailing comment is that line's own reason
-                if above in comments:
-                    reason = _has_reason(comments[above])
-                    if reason:
-                        break
-                elif not _TAG_LIST_LINE_RE.match(lines[above - 1]):
-                    break
-                above -= 1
-            if not reason:
-                problems.append(
-                    f"{path}:{number}: \"{node.value}\" gives no reason: "
-                    "put why the test cannot run under that sanitizer in a "
-                    "comment on its line or directly above it "
-                    "(docs/TESTING.md §8.5)")
+            if _has_reason(comments.get(number)) or _has_reason(
+                    _reason_above(number, comments, lines)):
+                continue
+            problems.append(
+                f"{path}:{number}: \"{node.value}\" gives no reason: put "
+                "why the test cannot run under that sanitizer, in "
+                f"{_REASON_MIN_WORDS} words or more, in a comment on its "
+                "line or directly above it (docs/TESTING.md §8.5)")
     return problems, seen
 
 
