@@ -256,7 +256,7 @@ class PrepushTest(unittest.TestCase):
         """Points origin/main, in a bare remote made on first use, at ref.
 
         A test not about a missing origin/main starts with it, as a clone
-        does: with no remote-tracking branch at all, prepush's commissioning
+        does: with no remote-tracking branch of origin, prepush's commissioning
         step cannot tell which commits are new and fails."""
         self.push_origin(ref, "main")
 
@@ -275,6 +275,23 @@ class PrepushTest(unittest.TestCase):
             self.git("remote", "add", "origin", remote)
         self.git("push", "-q", "-f", "origin", f"{ref}:refs/heads/{branch}")
         self.git("fetch", "-q", "origin")
+
+    def push_upstream(self, branch, ref="HEAD"):
+        """Pushes ref to origin's branch and makes origin/<branch> the
+        checked-out branch's upstream."""
+        self.push_origin(ref, branch)
+        self.git("branch", f"--set-upstream-to=origin/{branch}")
+
+    def push_peer(self, branch):
+        """Pushes HEAD to branch of `mac`, a peer's remote (not origin),
+        and makes mac/<branch> the checked branch's upstream."""
+        remote = os.path.join(self.tmp, "mac.git")
+        if not os.path.exists(remote):
+            self.git("init", "-q", "--bare", remote)
+            self.git("remote", "add", "mac", remote)
+        self.git("push", "-q", "-f", "mac", f"HEAD:refs/heads/{branch}")
+        self.git("fetch", "-q", "mac")
+        self.git("branch", f"--set-upstream-to=mac/{branch}")
 
     def full_calls(self):
         """The runs the rio and lane stubs recorded since the last call."""
@@ -494,15 +511,15 @@ class PrepushTest(unittest.TestCase):
     # REQ-DEV-33, RULES.md 4: a clone with no origin/main and no upstream
     # (a fork's origin without main, a detached worktree) gives
     # source_lints.sh no base, so its commissioning lint does not run;
-    # prepush itself judges the commits on no remote-tracking branch, and
-    # with no remote-tracking branch at all fails naming why.
+    # prepush itself judges the commits on no branch of origin, and with
+    # no remote-tracking branch of origin fails naming why.
     def test_commissioning_is_judged_without_origin_main_or_upstream(self):
         config = "bench/main_processor/configuration/robot.toml"
         self.commit(config, "[robot]\ncommissioned = false")
         status, out, _ = self.prepush()
         self.assertEqual(status, 1, out)
         self.assertIn("prepush: commissioning FAILED", out)
-        self.assertIn("no remote-tracking branch", out)
+        self.assertIn("no remote-tracking branch of origin", out)
 
         # The config is on the fork's branch; a clean commit after it
         # passes.
@@ -519,6 +536,36 @@ class PrepushTest(unittest.TestCase):
         self.assertIn(f"{config}: changes commissioned at robot.commissioned "
                       "from false to true", out)
         self.assertIn("prepush: test ok", out)
+        self.assert_cleaned_up()
+
+    # REQ-DEV-33, RULES.md 4: a branch whose upstream is a peer's remote
+    # (one that has met no CI) is judged as one with no upstream: only a
+    # branch of origin excuses a commit, and with no remote-tracking branch
+    # of origin the step fails rather than being skipped.
+    def test_a_commit_only_a_peer_remote_holds_is_judged(self):
+        self.add_gradlew()
+        config = "bench/main_processor/configuration/robot.toml"
+        self.commit(config, "[robot]\ncommissioned = false")
+        self.push_peer("feature")
+        status, out, _ = self.prepush()
+        self.assertEqual(status, 1, out)
+        self.assertIn("prepush: commissioning FAILED", out)
+        self.assertIn("no remote-tracking branch of origin", out)
+
+        self.push_fork_main("HEAD")
+        self.commit(config, "[robot]\ncommissioned = true")
+        self.push_peer("feature")
+        status, out, _ = self.prepush("--skip-studio")
+        self.assertEqual(status, 1, out)
+        self.assertIn("prepush: commissioning FAILED", out)
+        self.assertIn(f"{config}: changes commissioned at robot.commissioned "
+                      "from false to true", out)
+        ran = {args.split()[0]: args.split()[1:]
+               for _, _, args in self.clang_calls()}
+        self.assertEqual(ran["format"], ["--check", "--all"], out)
+        # The peer's branch holds every commit, and still the optional
+        # steps run as for a branch with no upstream.
+        self.assertTrue(self.gradle_ran(), out)
         self.assert_cleaned_up()
 
     # REQ-DEV-33, RULES.md 4: the commissioning step runs under
@@ -612,8 +659,7 @@ class PrepushTest(unittest.TestCase):
     # REQ-DEV-25
     def test_studio_does_not_use_modules_installed_for_another_lockfile(self):
         put(os.path.join(self.repo, "studio", "node_modules", "m"), "\n")
-        self.git("branch", "pushed")
-        self.git("branch", "--set-upstream-to=pushed")
+        self.push_upstream("pushed")
         self.commit("studio/pnpm-lock.yaml", "lockfile")
         status, out, _ = self.prepush("--skip-gradle",
                                       STUB_PNPM_INSTALL="fail")
@@ -725,14 +771,13 @@ class PrepushTest(unittest.TestCase):
         # build.gradle compiles talOS/driver_station/driver_station.cc and
         # takes headers from all of talOS/.
         self.add_gradlew()
-        self.git("branch", "pushed")
-        self.git("branch", "--set-upstream-to=pushed")
+        self.push_upstream("pushed")
         self.commit("talOS/driver_station/x.h", "driver station")
         status, out, _ = self.prepush("--skip-studio")
         self.assertEqual(status, 0, out)
         self.assertTrue(self.gradle_ran(), out)
 
-        self.git("branch", "-f", "pushed", "HEAD")
+        self.push_origin("HEAD", "pushed")
         self.commit("docs/x.md", "docs")
         status, out, _ = self.prepush("--skip-studio")
         self.assertEqual(status, 0, out)
@@ -743,8 +788,7 @@ class PrepushTest(unittest.TestCase):
         # A RoboRIO-in-the-loop scenario broken by an unpushed change was
         # seen only in CI's job, after the push.
         self.add_gradlew()
-        self.git("branch", "pushed")
-        self.git("branch", "--set-upstream-to=pushed")
+        self.push_upstream("pushed")
         self.commit("talOS/bridge/x.h", "bridge")
         status, out, _ = self.prepush("--skip-studio")
         self.assertEqual(status, 0, out)
@@ -757,7 +801,7 @@ class PrepushTest(unittest.TestCase):
         self.assertTrue(args[2].startswith(self.tmpdir + os.sep), args)
         self.assertIn("prepush: rio-in-the-loop ok", out)
 
-        self.git("branch", "-f", "pushed", "HEAD")
+        self.push_origin("HEAD", "pushed")
         self.commit("docs/x.md", "docs")
         status, out, _ = self.prepush("--skip-studio")
         self.assertEqual(status, 0, out)
@@ -765,7 +809,7 @@ class PrepushTest(unittest.TestCase):
 
         # Anything the scenario's binaries are built from, not only the
         # packages on its command path.
-        self.git("branch", "-f", "pushed", "HEAD")
+        self.push_origin("HEAD", "pushed")
         self.commit("talOS/events/x.h", "events")
         status, out, _ = self.prepush("--skip-studio")
         self.assertEqual(status, 0, out)
@@ -774,8 +818,7 @@ class PrepushTest(unittest.TestCase):
     # REQ-DEV-25
     def test_full_runs_rio_in_the_loop_the_sanitizer_lanes_and_a_soak(self):
         self.add_sanitizer_lane()
-        self.git("branch", "pushed")
-        self.git("branch", "--set-upstream-to=pushed")
+        self.push_upstream("pushed")
         self.commit("docs/x.md", "docs")
         status, out, calls = self.prepush("--full", "--skip-studio")
         self.assertEqual(status, 0, out)
@@ -819,13 +862,9 @@ class PrepushTest(unittest.TestCase):
         # 110 commits passed the default steps and were red in CI on a
         # sanitizer lane and the RoboRIO-in-the-loop job.
         self.add_sanitizer_lane()
-        # What is already on a remote, for the count without an upstream.
-        remote = os.path.join(self.tmp, "remote.git")
-        self.git("init", "-q", "--bare", remote)
-        self.git("remote", "add", "origin", remote)
-        self.git("push", "-q", "origin", "HEAD:refs/heads/main")
-        self.git("branch", "pushed")
-        self.git("branch", "--set-upstream-to=pushed")
+        # What is already on origin, for the count without an upstream.
+        self.push_origin_main("HEAD")
+        self.push_upstream("pushed")
         self.commit_many([(f"docs/{i}.md", f"docs {i}") for i in range(20)])
         status, out, _ = self.prepush()
         self.assertEqual(status, 0, out)
@@ -835,18 +874,26 @@ class PrepushTest(unittest.TestCase):
         status, out, _ = self.prepush()
         self.assertEqual(status, 1, out)
         self.assert_reported(out, "full", "SKIPPED", "21 commits",
-                             "since pushed", "--full")
+                             "since origin/pushed", "--full")
         self.assertIn("prepush: test ok", out)
 
         status, out, _ = self.prepush("--full", "--skip-studio")
         self.assertEqual(status, 0, out)
 
-        # A new branch: the commits on no remote-tracking branch.
+        # A new branch: the commits on no branch of origin.
         self.git("branch", "--unset-upstream")
         status, out, _ = self.prepush()
         self.assertEqual(status, 1, out)
         self.assert_reported(out, "full", "SKIPPED", "21 commits",
-                             "remote-tracking branch", "upstream", "--full")
+                             "no branch of origin", "upstream", "--full")
+
+        # Pushed first to a peer's remote, they are still on no branch of
+        # origin: a peer upstream does not lift --full.
+        self.push_peer("feature")
+        status, out, _ = self.prepush()
+        self.assertEqual(status, 1, out)
+        self.assert_reported(out, "full", "SKIPPED", "21 commits",
+                             "no branch of origin", "--full")
 
     # REQ-DEV-25
     def test_a_missing_tool_fails_the_run_unless_the_commit_predates_it(self):
@@ -950,8 +997,7 @@ class PrepushTest(unittest.TestCase):
             "#!/bin/sh\nexit 0\n", 0o755)
         self.git("add", "tools/check_robot_repo_scaffold.sh")
         self.git("commit", "-qm", "scaffold check")
-        self.git("branch", "pushed")
-        self.git("branch", "--set-upstream-to=pushed")
+        self.push_upstream("pushed")
 
         def clear_log():
             if os.path.exists(self.log):
@@ -989,7 +1035,7 @@ class PrepushTest(unittest.TestCase):
                           (".bazelignore", "ignore change"),
                           (".gitattributes", "archive attributes change")):
             with self.subTest(path=path):
-                self.git("branch", "-f", "pushed", "HEAD")
+                self.push_origin("HEAD", "pushed")
                 self.commit(path, msg)
                 clear_log()
                 status, out, calls = self.prepush()
@@ -1032,12 +1078,12 @@ class PrepushTest(unittest.TestCase):
         # The current branch's upstream already holds the change; the
         # branch checked, whose upstream does not, still runs gradle.
         self.add_gradlew()
-        self.git("branch", "feature_pushed")
+        self.push_origin("HEAD", "feature_pushed")
         change = self.commit("talOS/hardware/x.h", "hardware")
         self.git("branch", "feature", change)
-        self.git("branch", "--set-upstream-to=feature_pushed", "feature")
-        self.git("branch", "current_pushed", change)
-        self.git("branch", "--set-upstream-to=current_pushed")
+        self.git("branch", "--set-upstream-to=origin/feature_pushed",
+                 "feature")
+        self.push_upstream("current_pushed")
         status, out, _ = self.prepush("--ref", "feature", "--skip-studio")
         self.assertEqual(status, 0, out)
         self.assertTrue(self.gradle_ran(), out)

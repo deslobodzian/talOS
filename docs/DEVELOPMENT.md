@@ -100,7 +100,9 @@ header describes each: `test-time`, `testing-rules`, `links`, `trace`
 (no wire codec copies a host's object representation), `commissioning`) and
 `tools/format.sh --check`
 on the branch's diff against its merge base with `origin/main`, as CI's
-clang-format job (with neither `origin/main` nor an upstream, format checks
+clang-format job (an upstream counts here and below only when it is a
+branch of `origin`: a peer's or a local one counts as none; with neither
+`origin/main` nor an upstream, format checks
 every file, and a `commissioning` step of its own,
 `tools/check_commissioning.py --unpushed`, judges the commits on no
 `origin` branch (another remote's, a peer's, has met no CI), and fails
@@ -132,8 +134,8 @@ for 48 s of enabled cycles rather than CI's 180 s (the shortest run that injects
 every fault kind), and the RoboRIO-in-the-loop check whatever the commits
 touch; after a failed build those steps are SKIPPED. **A push of more
 than 20 commits runs `tools/prepush.sh --full`**: without it, such a range
-(since the branch's upstream; with none, the commits on no remote-tracking
-branch) is reported first as the step `full` SKIPPED, the other steps still
+(since the branch's upstream; with none, the commits on no branch of
+`origin`) is reported first as the step `full` SKIPPED, the other steps still
 run, and the run exits nonzero. Every robot and example config's
 `--describe-only` runs as its `talos_graph_test`, the bundle test's fixture
 `bench/main_processor/bundle_testdata` included. When the commits to push

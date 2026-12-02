@@ -18,19 +18,24 @@
 #                  rio-in-the-loop (refused with --full)
 #   --skip-studio  do not run Studio's pnpm checks
 #
+# The upstream below is <ref>@{upstream} only when it is a branch of the
+# remote `origin`: a peer's remote or a local branch has met no CI, so a
+# branch whose upstream is one is checked as a branch with none (the run
+# says so), and only what a branch of origin holds counts as pushed.
+#
 # First, without --full, when more than 20 commits are to push (since
-# <ref>@{upstream}; with no upstream, those on no remote-tracking branch),
-# the line `prepush: full SKIPPED (...)`, naming the way out (pass --full,
-# or set an upstream); the steps still run, and the run exits 1.
+# the upstream; with none, those on no branch of origin), the line
+# `prepush: full SKIPPED (...)`, naming the way out (pass --full, or set an
+# upstream on origin); the steps still run, and the run exits 1.
 # Steps, in order: read-only, source-lints (tools/source_lints.sh, the
 # lints CI's "Source lints (no Bazel)" job runs, each described in its
 # header: test-time, testing-rules, links, trace, node-matrix, deps,
 # layers-src, wire-byte-order, and commissioning against format's base,
 # not run when format checks every file; under a second), commissioning
-# only when format checks every file (tools/check_commissioning.py --unpushed: the commits on no
-# remote-tracking branch; FAILED, naming the cause, when there is no
-# remote-tracking branch at all, since nothing then shows which commits are
-# new: fetch origin/main or set an upstream),
+# only when format checks every file (tools/check_commissioning.py
+# --unpushed: the commits on no branch of origin; FAILED, naming the cause,
+# when origin has no remote-tracking branch, since nothing then shows which
+# commits are new: fetch origin, or set an upstream on origin),
 # format
 # (tools/format.sh --check: clang-format 18 on the C/C++ files changed since
 # the merge base with origin/main, else with the upstream, else every file;
@@ -40,7 +45,7 @@
 # (tools/tidy.sh with format's base, CI's clang-tidy selection; where it
 # exits 3, cannot run on this host, the line `prepush: tidy NOT RUN
 # (<its reason>)`, which does not fail the run), then, when the commits to push
-# (<ref>@{upstream}...<ref>, else since the merge base with origin/main,
+# (<upstream>...<ref>, else since the merge base with origin/main,
 # else every file when neither exists) touch what they read from talOS
 # (MODULE.bazel, BUILD.bazel, REPO.bazel, .bazelignore, .gitattributes,
 # talos.bazelrc, .bazelversion, third_party/, talOS/, studio/, tools/,
@@ -81,8 +86,9 @@
 # check_robot_repo_scaffold.sh, test_rio_in_the_loop.py, sanitizer_lane.sh)
 # has that
 # step SKIPPED, unless --ref names another commit than the checkout's HEAD,
-# the upstream it goes to (if any) lacks the tool too, none of its ancestors
-# had it, and it shares history with origin/main: then it predates the
+# the upstream it goes to (if any, origin's or not) lacks the tool too,
+# none of its ancestors had it, and it shares history with origin/main:
+# then it predates the
 # tool, and the line says `skipped`, which does not fail the run; without
 # origin/main the step is SKIPPED.
 #
@@ -285,10 +291,21 @@ skip() {  # skip NAME REASON: a step that should have run and did not.
 }
 
 # Which optional steps the commits to push need.
-# The range is from the checked branch's upstream (--ref's own when it
-# names a branch), else from the merge base with origin/main; when neither
+# The range is from the checked branch's upstream on origin (--ref's own
+# when it names a branch), else from the merge base with origin/main; when neither
 # exists (or shares no history with the commit), every optional step runs.
-upstream="$(git -C "$repo" rev-parse --abbrev-ref --symbolic-full-name "$ref@{upstream}" 2>/dev/null || true)"
+# Only a branch of origin counts as the upstream (header); the raw one,
+# any_upstream, only makes no_tool stricter.
+any_upstream="$(git -C "$repo" rev-parse --abbrev-ref --symbolic-full-name "$ref@{upstream}" 2>/dev/null || true)"
+upstream_ref="$(git -C "$repo" rev-parse --symbolic-full-name "$ref@{upstream}" 2>/dev/null || true)"
+upstream=""
+case "$upstream_ref" in
+  refs/remotes/origin/?*) upstream="$any_upstream" ;;
+  *)
+    [ -z "$any_upstream" ] ||
+      report "upstream $any_upstream is not a branch of origin: checked as a branch with no upstream"
+    ;;
+esac
 touches_base=""
 touches_from=""
 if [ -n "$upstream" ]; then
@@ -307,15 +324,18 @@ touches() {  # touches PATH...: the pushed range changes something under PATH.
 
 # A long range carries more than the default steps catch (the sanitizer
 # lanes and the soak run only under --full). Without an upstream, the
-# commits to push are those on no remote-tracking branch.
+# commits to push are those on no branch of origin (whole path segments,
+# as check_commissioning.py --unpushed: not origin2/ or origin-peer/).
 if [ -n "$upstream" ]; then
   pushing="$(git -C "$repo" rev-list --count "$upstream..$commit")"
   pushing_from="since $upstream"
   way_out="pass --full"
 else
-  pushing="$(git -C "$repo" rev-list --count "$commit" --not --remotes)"
-  pushing_from="on no remote-tracking branch"
-  way_out="set an upstream or pass --full"
+  pushing="$({ echo "$commit"
+               git -C "$repo" for-each-ref --format='^%(refname)' refs/remotes/origin
+             } | git -C "$repo" rev-list --count --stdin)"
+  pushing_from="on no branch of origin"
+  way_out="set an upstream on origin or pass --full"
 fi
 if [ "$full" = 0 ] && [ "${pushing:-0}" -gt "$full_after_commits" ]; then
   skip full "$pushing commits $pushing_from: docs/DEVELOPMENT.md §5 requires --full for a push of more than $full_after_commits; $way_out"
@@ -324,7 +344,7 @@ fi
 # no_tool NAME PATH: the commit has no PATH, the tool step NAME runs. It
 # predates the tool, nothing to run and not a failure, only when it is
 # checked by --ref as another commit than the checkout's HEAD, the upstream
-# it goes to (if any) lacks PATH too, no ancestor of it ever had PATH, and
+# it goes to (if any, origin's or not: any_upstream) lacks PATH too, no ancestor of it ever had PATH, and
 # it shares history with origin/main (whose merge base with it, an
 # ancestor, then lacks PATH too); a commit that deletes or renames the
 # tool, on a branch with an upstream or not, or one of an unrelated
@@ -335,8 +355,8 @@ head="$(git -C "$repo" rev-parse --verify --quiet HEAD)"
 no_tool() {
   local had
   if [ "$commit" = "$head" ] ||
-      { [ -n "$upstream" ] &&
-        git -C "$repo" cat-file -e "$upstream:$2" 2>/dev/null; } ||
+      { [ -n "$any_upstream" ] &&
+        git -C "$repo" cat-file -e "$any_upstream:$2" 2>/dev/null; } ||
       ! had="$(git -C "$repo" rev-list -1 --full-history "$commit" -- "$2")" ||
       [ -n "$had" ]; then
     skip "$1" "this commit has no $2"
@@ -371,9 +391,9 @@ fi
 
 # CI's source lints, from the commit's own script (CI runs the same one).
 # Its commissioning lint diffs against format's base. With none, it does
-# not run, and the commissioning step judges the commits on no
-# remote-tracking branch instead; with no remote-tracking branch at all,
-# nothing shows which commits are new, and that step fails naming why.
+# not run, and the commissioning step judges the commits on no branch of
+# origin instead; when origin has no remote-tracking branch, nothing shows
+# which commits are new, and that step fails naming why.
 if [ -f "$wt/tools/source_lints.sh" ]; then
   lint_base=()
   [ "${diff_base[0]}" = --base ] && lint_base=("${diff_base[@]}")
