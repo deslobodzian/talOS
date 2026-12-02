@@ -1386,9 +1386,15 @@ battery's 12.8 V (`kSimRestingSupplyV`, `sim_backend.h`) by default, so a
 healthy simulated robot passes the pre-match battery check;
 `SetPowerHealth(volts, brownout)` injects low-power telemetry. Each reports
 brownout while its flag is set or the supply is below the brownout voltage
-(`SimBrownout`; 6.75 V, `kSimBrownoutVoltageV`, the roboRIO 2's default, or
-the physics battery model's `brownout_voltage_v`), whatever set the supply,
-and neither changes an output for it. Physics also uses
+(`SimBrownout`: 6.75 V, `kSimBrownoutVoltageV`, by default, or the physics
+battery model's `brownout_voltage_v`), whatever set the supply. It is a
+plain threshold with no hysteresis: the flag clears as soon as the supply is
+back at or above it. The roboRIO's own brownout (`IsBrownedOut()`, its
+threshold `SetBrownoutVoltage` on a roboRIO 2, "the voltage the roboRIO will
+brownout and disable all outputs") is not modelled beyond the flag: its
+default threshold is not checked against 6.75 V, and neither its exit
+condition nor its disabling of outputs is simulated; neither backend
+changes an output for brownout. Physics also uses
 the reported voltage as its motor supply: a duty-cycle demand applies that
 fraction of it (0.5 is 6.4 V at 12.8 V rest), clamped to `max_voltage` (12 V
 when unset) along with voltage, closed-loop and torque-current modes, and the

@@ -18,13 +18,19 @@ namespace talos::hardware {
 // passes a pre-match battery check. SetPowerHealth and the physics backend's
 // SetSupplyVoltage override it.
 inline constexpr double kSimRestingSupplyV = 12.8;
-// The supply below which a simulated backend reports brownout, as
-// frc::RobotController::IsBrownedOut() does below the roboRIO 2's default
-// brownout voltage; the physics backend's battery model
-// ([simulation.battery] brownout_voltage_v) may set another.
+// The default supply below which a simulated backend reports brownout; the
+// physics backend's battery model ([simulation.battery] brownout_voltage_v)
+// may set another. The robot reports frc::RobotController::IsBrownedOut()
+// (HAL_GetBrownedOut), whose threshold the roboRIO 2 takes from
+// SetBrownoutVoltage ("the voltage the roboRIO will brownout and disable
+// all outputs", WPILib 2026 RobotController.h); this value is not checked
+// against the roboRIO's default.
 inline constexpr double kSimBrownoutVoltageV = 6.75;
 // The brownout flag both simulated backends report: set explicitly
 // (SetPowerHealth), or a supply below the brownout voltage, whatever set it.
+// A plain threshold with no hysteresis: the flag clears as soon as the
+// supply is back at or above it. The roboRIO's exit condition and its
+// disabling of outputs are not modelled.
 inline bool SimBrownout(bool explicit_brownout, double supply_v,
                         double brownout_voltage_v) {
   return explicit_brownout || supply_v < brownout_voltage_v;
