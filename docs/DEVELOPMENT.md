@@ -116,8 +116,10 @@ anything under `talOS/` (its
 check (`tools/test_rio_in_the_loop.py --wpilib`, about 30 s) when they touch
 that tool, `bench/`, the RoboRIO program, anything under `talOS/`, or what
 its binaries are built with (`MODULE.bazel`, `third_party/`,
-`.bazelversion`, `talos.bazelrc`), checks that all of these left the worktree unchanged, and runs the pnpm
-checks when they touch `studio/`. With `--full` it also runs CI's sanitizer
+`.bazelversion`, `talos.bazelrc`), runs the pnpm checks when they touch
+`studio/`, and last checks that no step that ran in the worktree (the
+`--full` ones below and the pnpm checks included) changed a tracked file
+there or left a file git does not ignore. With `--full` it also runs CI's sanitizer
 lanes (`tools/sanitizer_lane.sh tsan` and `asan`, the script CI's sanitizer
 jobs run; 5 to 10 minutes each cold) and CI's soak with its branch seed,
 for 48 s of enabled cycles rather than CI's 180 s (the shortest run that injects

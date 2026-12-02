@@ -64,9 +64,10 @@
 # jobs; 5 to 10 minutes each cold) and soak (CI's
 # soak_test with seed 0 for TALOS_SOAK_SECONDS=48, the shortest run that
 # injects every fault kind); after a failed build, host-includes, test,
-# tidy, rio-in-the-loop, tsan, asan and soak are SKIPPED; checkout-unchanged, then, when the commits
-# touch studio/,
-# studio-test and studio-build (`pnpm test`, `pnpm build`).
+# tidy, rio-in-the-loop, tsan, asan and soak are SKIPPED; when the commits
+# touch studio/, studio-test and studio-build (`pnpm test`, `pnpm build`);
+# then checkout-unchanged (`git status` in the worktree shows nothing: no
+# step changed a tracked file or left one git does not ignore).
 # Each step prints one line (`prepush: <step> ok`, `prepush: <step> FAILED
 # (see <log>)`, `prepush: <step> SKIPPED (<reason>)`, tidy's `NOT RUN`
 # above); logs stay in a
@@ -588,10 +589,7 @@ else
   report "tsan, asan and soak not run (they run under --full)"
 fi
 
-run_step checkout-unchanged sh -c \
-  'out="$(git status --porcelain --untracked-files=all)" && { [ -z "$out" ] || { printf "%s\n" "$out"; exit 1; }; }' ||
-  true
-
+studio_link=0
 if [ "$skip_studio" = 1 ]; then
   report "studio skipped (--skip-studio)"
 elif ! touches studio/; then
@@ -601,7 +599,8 @@ else
   if [ -d "$repo/studio/node_modules" ] &&
       [ -f "$repo/studio/node_modules/.pnpm/lock.yaml" ] &&
       cmp -s "$repo/studio/node_modules/.pnpm/lock.yaml" "$wt/studio/pnpm-lock.yaml"; then
-    ln -s "$repo/studio/node_modules" "$wt/studio/node_modules"
+    ln -s "$repo/studio/node_modules" "$wt/studio/node_modules" &&
+      studio_link=1
   elif ! run_step studio-install sh -c \
       'CDPATH="" cd -- studio && pnpm install --frozen-lockfile --offline'; then
     studio_ready=0
@@ -612,6 +611,18 @@ else
     run_step studio-build sh -c 'CDPATH="" cd -- studio && pnpm build' || true
   fi
 fi
+
+# Last of the steps that run in the worktree, so it judges what each of
+# them left (the Studio steps' generated files and lockfile included). The
+# link to the checkout's node_modules is prepush's own, and, as a link
+# rather than a directory, studio/.gitignore's `node_modules/` does not
+# cover it: it goes first.
+if [ "$studio_link" = 1 ]; then
+  rm -f "$wt/studio/node_modules"
+fi
+run_step checkout-unchanged sh -c \
+  'out="$(git status --porcelain --untracked-files=all)" && { [ -z "$out" ] || { printf "%s\n" "$out"; exit 1; }; }' ||
+  true
 
 if [ "$failed" = 0 ]; then
   report "all steps passed in $((SECONDS - start)) s"

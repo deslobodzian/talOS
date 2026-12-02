@@ -64,10 +64,15 @@ class PrepushTest(unittest.TestCase):
         # The network-namespace probe: STUB_NETNS=no refuses it.
         put(os.path.join(cls._bin_dir, "unshare"),
             '#!/bin/sh\n[ "${STUB_NETNS:-yes}" = yes ]\n', 0o755)
-        # pnpm: records each run; STUB_PNPM_INSTALL=fail fails an install.
+        # pnpm: records each run; STUB_PNPM_INSTALL=fail fails an install,
+        # and a build appends to the file STUB_PNPM_TOUCH names (relative to
+        # studio/), as a build regenerating a tracked file would.
         put(os.path.join(cls._bin_dir, "pnpm"),
             '#!/bin/sh\necho "$*" >> "$STUB_PNPM_LOG"\n'
             '[ "$1" = install ] && [ "${STUB_PNPM_INSTALL:-}" = fail ] && exit 1\n'
+            'if [ "$1" = build ] && [ -n "${STUB_PNPM_TOUCH:-}" ]; then\n'
+            '  chmod u+w "$STUB_PNPM_TOUCH" && echo changed >> "$STUB_PNPM_TOUCH"\n'
+            'fi\n'
             "exit 0\n",
             0o755)
 
@@ -503,6 +508,21 @@ class PrepushTest(unittest.TestCase):
         self.assertIn("prepush: studio SKIPPED", out)
         with open(self.pnpm_log, encoding="utf-8") as f:
             self.assertEqual([line.split()[0] for line in f], ["install"])
+
+    # REQ-DEV-25: a Studio step that rewrites a tracked file (generated
+    # bindings, the lockfile) fails the run naming the file: CI checks out
+    # the commit, not what the step left.
+    def test_a_studio_step_that_changes_the_checkout_fails_the_run(self):
+        self.commit("studio/pnpm-lock.yaml", "lockfile-v1")
+        put(os.path.join(self.repo, "studio", "node_modules", ".pnpm",
+                         "lock.yaml"), "lockfile-v1\n")
+        status, out, _ = self.prepush("--skip-gradle",
+                                      STUB_PNPM_TOUCH="pnpm-lock.yaml")
+        self.assertEqual(status, 1, out)
+        self.assertIn("prepush: studio-build ok", out)
+        self.assertIn("prepush: checkout-unchanged FAILED", out)
+        self.assertIn("  |  M studio/pnpm-lock.yaml", out)
+        self.assert_cleaned_up()
 
     # REQ-DEV-25: an unpushed branch with no upstream falls back to the merge
     # base with origin/main for optional steps, and still runs everything when
