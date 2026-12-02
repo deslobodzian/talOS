@@ -4733,7 +4733,9 @@ TEST(Gateway, DeviceLocalApplyFailureIsolatesOnlyThatChain) {
 
   // Restore is attempted, after its backoff, while the motor still fails:
   // the next fresh observation retries it once and re-isolates it, still
-  // without a fault.
+  // without a fault. The first failure (1 ms) restored it at 6 ms; that
+  // restore ended at 11 ms and the neutral send of that tick failed again,
+  // so the next restore waits the first backoff: 261 ms.
   const auto attempts = g.restore_attempt_count();
   while (g.restore_attempt_count() == attempts && now < 3000000) {
     EXPECT_FALSE(g.snapshot().motors[0].valid);  // Neutral until restored.
@@ -4741,6 +4743,7 @@ TEST(Gateway, DeviceLocalApplyFailureIsolatesOnlyThatChain) {
     g.Tick(now, true);
   }
   ASSERT_GT(g.restore_attempt_count(), attempts);
+  EXPECT_EQ(now, 11000 + Gateway::kRestoreInitialBackoffUs);
   EXPECT_EQ(backend.restoring_ids, std::vector<uint16_t>{failed_id});
   now += 5000;
   g.Tick(now, true);  // Restored, in a State read before it was.
@@ -4750,7 +4753,10 @@ TEST(Gateway, DeviceLocalApplyFailureIsolatesOnlyThatChain) {
   ASSERT_TRUE(g.Accept(command_at(now), ++sequence, now));
   expect_isolated("failure after restore");
 
-  // Once sends succeed, the backed-off restore recovers the chain.
+  // Once sends succeed, the backed-off restore recovers the chain: the send
+  // at 271 ms failed 5 ms after the 261 ms restore ended, so the restore
+  // waits the doubled backoff.
+  const uint64_t failed_again = now;
   backend.failing_motors.clear();
   const auto restores = g.restore_attempt_count();
   while (g.restore_attempt_count() == restores && now < 3000000) {
@@ -4759,6 +4765,7 @@ TEST(Gateway, DeviceLocalApplyFailureIsolatesOnlyThatChain) {
     g.Tick(now, true);
   }
   ASSERT_GT(g.restore_attempt_count(), restores);
+  EXPECT_EQ(now, failed_again + 2 * Gateway::kRestoreInitialBackoffUs);
   now += 5000;
   g.Tick(now, true);  // Restored, in a State read before it was.
   now += 5000;
@@ -4831,12 +4838,19 @@ TEST(Gateway, RepeatedSendFailureRetriesAtTheRestoreBackoffRate) {
       for (std::size_t m = 1; m < config.motors.size(); ++m)
         ASSERT_EQ(backend.last_requests[m].mode, Mode::kDutyCycle) << now;
     }
-    // Starts at about 0, 0.25, 0.75, 1.75 and 3.75 s.
-    ASSERT_GE(starts.size(), 2u);
-    EXPECT_LE(starts.size(), 4u);
+    // The first failure (the Accept at 1 ms) restores on the next tick. Each
+    // restore takes one tick; the send that fails next is that tick's neutral
+    // (every send fails) or the next tick's drive (only driving sends fail),
+    // and the next restore starts on the tick its backoff from that failure
+    // ends: 6, 261, 766 and 1771 ms, or 6, 266, 776 and 1786 ms (the next at
+    // 3776 or 3796 ms). The first backoff is 250 ms, then each doubles.
+    ASSERT_EQ(starts.size(), 4u);
+    EXPECT_EQ(starts[0], 6000u);
+    const uint64_t restore_to_failure_us = neutral_sends_fail ? 5000 : 10000;
     uint64_t backoff = Gateway::kRestoreInitialBackoffUs;
     for (std::size_t i = 1; i < starts.size(); ++i) {
-      EXPECT_GE(starts[i] - starts[i - 1], backoff) << i;
+      EXPECT_EQ(starts[i] - starts[i - 1], restore_to_failure_us + backoff)
+          << i;
       backoff = std::min(backoff * 2, Gateway::kRestoreMaxBackoffUs);
     }
     // Valid only before the first send and once after each restore.
