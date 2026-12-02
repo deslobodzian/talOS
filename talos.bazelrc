@@ -85,12 +85,16 @@ build:tsan --copt=-fsanitize=thread --linkopt=-fsanitize=thread
 build:tsan --copt=-fno-omit-frame-pointer --copt=-O1 --cxxopt=-O1
 test:tsan --test_tag_filters=-no_tsan
 # MuJoCo's C engine and the C libraries it links (ccd, qhull, miniz; the same
-# path match as the -O2 above) are built without ThreadSanitizer. talOS steps
-# a MuJoCo world from one thread and binds no MuJoCo thread pool, so the C
-# engine has no concurrent access for TSan to judge, while its instrumentation
-# made a 504-FUEL game tick about six times slower (gateway_bit_identity_test).
-# MuJoCo's own threading code is C++ and stays instrumented, as does all of
-# talOS.
+# path match as the -O2 above) are built without ThreadSanitizer: their
+# instrumentation made a 504-FUEL game tick about six times slower
+# (gateway_bit_identity_test). talOS touches MuJoCo data from one thread (the
+# gateway's loop). MuJoCo's model compiler (usethread on by default) still
+# runs C on its own pool threads at model load: mj_setLengthRange when two or
+# more actuators need length ranges (muscles, by default), and qhull (convex
+# hulls, inside CompileMesh) when a model has two or more meshes and textures
+# in all (no talOS model does; robot CAD models often will). Races there, in
+# data MuJoCo owns, are no longer judged. MuJoCo's C++ (its thread pool, the
+# compiler) stays instrumented, as does all of talOS.
 build:tsan --per_file_copt=external/(mujoco|ccd|qhull|miniz)[+]/.*[.]c$@-fno-sanitize=thread
 # AprilTag parent accesses are patched to relaxed atomics; its quad-threshold
 # code remains TSan-instrumented, including parallel row-band clustering.

@@ -144,10 +144,14 @@ to one `ConfigAssembler` twice and then shifted by one byte, so chunks persist
 across calls. This is not coverage-guided fuzzing.
 
 `--config=tsan` builds MuJoCo's C engine and the C libraries it links (ccd,
-qhull, miniz) without ThreadSanitizer: talOS steps a MuJoCo world from one
-thread, and instrumenting that C made a game tick about six times slower.
-MuJoCo's C++ (its thread pool) and all of talOS stay instrumented
-(`talos.bazelrc`).
+qhull, miniz) without ThreadSanitizer, since instrumenting that C made a game
+tick about six times slower. talOS touches MuJoCo data from one thread, but
+MuJoCo's model compiler runs C concurrently on its own thread pool at model
+load (length ranges for two or more muscle actuators; qhull's convex hulls
+when a model has two or more meshes and textures in all, as robot CAD models
+often do), and races there, in
+data MuJoCo owns, are no longer judged. MuJoCo's C++ (its thread pool and
+compiler) and all of talOS stay instrumented (`talos.bazelrc`).
 
 Tests loading native libraries into an uninstrumented Python process via ctypes
 carry `no_asan` and `no_tsan`, with the reason beside each BUILD tag.
