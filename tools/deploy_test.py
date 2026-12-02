@@ -1,6 +1,6 @@
 """Unit tests for tools/deploy.sh argument validation, prefix checks, and rollback.
 
-REQ-OPS-54: deploy.sh rejects prefixes that would trigger systemd
+deploy.sh rejects prefixes that would trigger systemd
 specifier/variable expansion (% or $), rejects unexpected trailing arguments
 in enable-boot/install/rollback, snapshots `previous` before rollback's
 warm-up and graph check, and prints the target `--dry-run` rollback would
@@ -53,7 +53,6 @@ class DeployShTest(unittest.TestCase):
             timeout=60,
         )
 
-    # REQ-OPS-54
     def test_validate_prefix_rejects_systemd_specifier_and_variable_expansion(self):
         for bad_prefix in (
             "/opt/talos%n",
@@ -78,7 +77,6 @@ class DeployShTest(unittest.TestCase):
         )
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
-    # REQ-OPS-54
     def test_rejects_unexpected_trailing_arguments(self):
         prefix = os.path.join(self.tmp, "prefix")
         bundle = os.path.join(self.tmp, "bundle")
@@ -263,7 +261,7 @@ esac
         )
         return env, fake_root, sudo_log
 
-    # REQ-OPS-54: enable-boot checks os.R_OK | os.X_OK on launcher,
+    # enable-boot checks os.R_OK | os.X_OK on launcher,
     # bin/* (except *.repo_mapping), and studio/studio_bridge when present.
     def test_enable_boot_checks_executable_bits_on_bundle_binaries(self):
         prefix = os.path.join(self.tmp, "exec_prefix")
@@ -305,7 +303,7 @@ esac
         )
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
-    # REQ-OPS-54: Linux enable-boot sets root:root and 0644 on talos.service
+    # Linux enable-boot sets root:root and 0644 on talos.service
     # regardless of caller umask (077 or 000).
     def test_linux_enable_boot_sets_unit_mode_0644_under_umasks(self):
         prefix = os.path.join(self.tmp, "umask_prefix")
