@@ -2146,16 +2146,67 @@ eject_us = 100000
   ASSERT_EQ(talos_operator_arming_disarm(arm, arm_ctx.arming), TALOS_OK);
   EXPECT_EQ(talos_operator_arming_armed(arm, arm_ctx.arming), 0);
 
-  arm_ctx.action = ArmCtx::Action::kGoalUnits;
+  // Each forwarded call by its outcome at the C boundary: the state struct
+  // and the motor request of its tick (a call forwarded to the wrong method,
+  // a units conversion dropped, a state field filled from another). Field
+  // by field parity with C++ is differential_parity_test.py's.
+  const auto arm_state = [&] {
+    TalosPositionMechanismState s{};
+    EXPECT_EQ(talos_position_mechanism_state(arm, arm_ctx.mech, &s, nullptr, 0),
+              TALOS_OK);
+    return s;
+  };
+  const auto request = [&](const char* node, const char* device) {
+    TalosMotorRequest r{};
+    EXPECT_EQ(talos_sim_hardware_motor_request(hw, node, device, &r), TALOS_OK);
+    return r;
+  };
+  // The 0.25 goal left the still-closed switch 0.25 from home: latched.
+  EXPECT_EQ(arm_state().fault, TALOS_POSITION_FAULT_SWITCH_STUCK);
+  ASSERT_EQ(talos_sim_hardware_set_digital_input(hw, "arm", "home_sw", 0),
+            TALOS_OK);
+  arm_ctx.action = ArmCtx::Action::kClear;  // unlatched, no goal: neutral
   ASSERT_EQ(talos_sim_step(sim, 10 * kMs), TALOS_OK) << talos_last_error();
-  arm_ctx.action = ArmCtx::Action::kHold;
+  EXPECT_EQ(arm_state().phase, TALOS_POSITION_PHASE_READY);
+  EXPECT_EQ(request("arm", "arm").mode, TALOS_MODE_NEUTRAL);
+
+  arm_ctx.action = ArmCtx::Action::kGoalUnits;  // 180 deg at 360 per rot
   ASSERT_EQ(talos_sim_step(sim, 10 * kMs), TALOS_OK) << talos_last_error();
-  arm_ctx.action = ArmCtx::Action::kClear;
+  EXPECT_DOUBLE_EQ(arm_state().goal_rot, 0.5);
+  EXPECT_EQ(request("arm", "arm").mode, TALOS_MODE_MOTION_MAGIC);
+  EXPECT_DOUBLE_EQ(request("arm", "arm").demand, 0.5);
+  EXPECT_DOUBLE_EQ(arm_state().position_units,
+                   arm_state().position_rot * 360.0);
+  TalosVelocityMechanismState shooter_state{};
+  ASSERT_EQ(talos_velocity_mechanism_state(shooter, shooter_ctx.mech,
+                                           &shooter_state, nullptr, 0),
+            TALOS_OK);
+  EXPECT_DOUBLE_EQ(shooter_state.goal_rps, 40.0);
+  EXPECT_EQ(request("shooter", "flywheel").mode, TALOS_MODE_VELOCITY);
+  EXPECT_EQ(request("intake", "roller").mode, TALOS_MODE_VOLTAGE);
+  EXPECT_DOUBLE_EQ(request("intake", "roller").demand, 6.0);  // intake_v
+
+  arm_ctx.action = ArmCtx::Action::kHold;  // holds where it is
   ASSERT_EQ(talos_sim_step(sim, 10 * kMs), TALOS_OK) << talos_last_error();
+  EXPECT_EQ(request("arm", "arm").mode, TALOS_MODE_MOTION_MAGIC);
+  EXPECT_DOUBLE_EQ(request("arm", "arm").demand, arm_state().position_rot);
+  EXPECT_TRUE(arm_state().driving);
+
   arm_ctx.action = ArmCtx::Action::kStop;
   shooter_ctx.stop = true;
   intake_ctx.stop = true;
   ASSERT_EQ(talos_sim_step(sim, 10 * kMs), TALOS_OK) << talos_last_error();
+  EXPECT_EQ(request("arm", "arm").mode, TALOS_MODE_NEUTRAL);
+  EXPECT_FALSE(arm_state().driving);
+  EXPECT_DOUBLE_EQ(arm_state().goal_rot, 0.0);  // not driving a goal
+  EXPECT_NEAR(arm_state().position_rot, 0.5, 1e-9);
+  EXPECT_EQ(request("shooter", "flywheel").mode, TALOS_MODE_NEUTRAL);
+  EXPECT_EQ(request("intake", "roller").mode, TALOS_MODE_NEUTRAL);
+  TalosRollerWithSensorState intake_state{};
+  ASSERT_EQ(
+      talos_roller_with_sensor_state(intake, intake_ctx.mech, &intake_state),
+      TALOS_OK);
+  EXPECT_FALSE(intake_state.driving);
 
   ASSERT_EQ(talos_sim_hardware_set_digital_input(hw, "arm", "home_sw", 0),
             TALOS_OK);
@@ -2172,8 +2223,26 @@ eject_us = 100000
   }
   EXPECT_TRUE(saw_live_drop);
 
+  // Re-homed and driving a position goal, then a gateway reboot drops the
+  // rezero: the same goal homes (homing_v) and sends no position demand
+  // until the frame is set again.
+  ASSERT_EQ(talos_sim_hardware_set_digital_input(hw, "arm", "home_sw", 1),
+            TALOS_OK);
+  arm_ctx.action = ArmCtx::Action::kGoalUnits;
+  ASSERT_EQ(talos_sim_step(sim, 40 * kMs), TALOS_OK) << talos_last_error();
+  ASSERT_EQ(talos_sim_hardware_set_digital_input(hw, "arm", "home_sw", 0),
+            TALOS_OK);
+  EXPECT_EQ(arm_state().fault, TALOS_POSITION_FAULT_SWITCH_STUCK);  // again
+  arm_ctx.action = ArmCtx::Action::kClear;
+  ASSERT_EQ(talos_sim_step(sim, 10 * kMs), TALOS_OK) << talos_last_error();
+  arm_ctx.action = ArmCtx::Action::kGoalUnits;
+  ASSERT_EQ(talos_sim_step(sim, 10 * kMs), TALOS_OK) << talos_last_error();
+  ASSERT_EQ(request("arm", "arm").mode, TALOS_MODE_MOTION_MAGIC);
   ASSERT_EQ(talos_sim_hardware_reboot(hw), TALOS_OK);
   ASSERT_EQ(talos_sim_step(sim, 10 * kMs), TALOS_OK) << talos_last_error();
+  EXPECT_EQ(arm_state().homed, 0);
+  EXPECT_EQ(request("arm", "arm").mode, TALOS_MODE_VOLTAGE);
+  EXPECT_DOUBLE_EQ(request("arm", "arm").demand, -1.0);  // homing_v
 
   talos_sim_hardware_destroy(hw);
   talos_sim_destroy(sim);
