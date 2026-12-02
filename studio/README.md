@@ -148,7 +148,10 @@ What it shows (REQ-OPS-36, REQ-OPS-37, REQ-OPS-38):
   restamps the newest tick): within 100 ms on the 2026 layout (`update_hz`
   20). With none 300 ms after the keyframe the status line reads TELEMETRY.
 - One status line names the failed link, upstream first: the dashboard to
-  bridge link (no socket, or nothing heard for 500 ms), telemetry (messages
+  bridge link (no socket, or nothing heard for 500 ms), a refused launch
+  (LAUNCH REFUSED, with the launcher's reason, over the whole grid: the
+  bridge's `talos.drive.summary` carries `launch_refused` in its
+  [refusal mode](bridge/README.md#driver-dashboard-feed)), telemetry (messages
   but no new tick; or none 1.5 s after connecting, the time a refilling bucket
   may take to send the dictionary, which until then reads as connecting), then
   the hardware bridge (HARDWARE BRIDGE: no `/hw/status` sample, so
@@ -437,6 +440,8 @@ pnpm install
 pnpm dev                          # Vite, bound to 127.0.0.1
 pnpm build                        # tsc --noEmit + vite build
 pnpm test                         # node:test via tsx (tests/*.test.ts*)
+pnpm agent                        # the headless JSON-RPC agent (agent/README.md)
+pnpm generate                     # regenerate src/generated after editing talOS/telemetry/telemetry.fbs
 ```
 
 From the repository root:
