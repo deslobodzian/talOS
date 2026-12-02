@@ -1,6 +1,6 @@
 """Static lint for docs/TESTING.md §6.4 (no port from a process id), §6.7
-(perf host qualification) and §8.2 (e2e/soak failure artifact
-preservation).
+(perf host qualification), §8.2 (e2e/soak failure artifact preservation)
+and §8.5 (a sanitizer opt-out gives its reason).
 
     python3 tools/check_testing_rules.py   # from the workspace root
 
@@ -44,6 +44,13 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
    narrow: a pid that reaches a port through another variable is not seen.
    An unparsable Python test source that mentions `getpid` is a finding.
 
+4. A sanitizer opt-out gives its reason (docs/TESTING.md §8.5): every
+   `no_asan`, `no_tsan` or `no_macos_sanitizer` string in a tracked BUILD,
+   BUILD.bazel or .bzl file has a comment on its line or directly above it
+   (above it in its tag list, or above the line that opens the list, with
+   only other items between). The rule's own leading comment does not
+   count.
+
 Fail-closed guarantees:
 - BUILD/BUILD.bazel syntax errors, unreadable/non-UTF-8 files, unresolvable
   `tags` or `**kwargs` on test rules, and unresolvable `srcs`/`main` on
@@ -56,11 +63,13 @@ Prints each finding; exits 1 on any finding, 0 when every target complies.
 """
 
 import ast
+import io
 import os
 import posixpath
 import re
 import subprocess
 import sys
+import tokenize
 
 SIM_CHECK_PATH = "talOS/build/sim_check.py"
 HOST_QUALIFICATION_DEP = "//talOS/process:host_qualification"
@@ -1489,6 +1498,87 @@ def check_pid_ports(files, read):
     return problems, scanned
 
 
+SANITIZER_OPT_OUTS = frozenset({"no_asan", "no_tsan", "no_macos_sanitizer"})
+# A line of a tag list that holds no reason of its own: `tags = [`, a
+# variable's `NAME = [`, or one string item.
+_TAG_LIST_LINE_RE = re.compile(
+    r'^\s*(?:\w+\s*[+]?=\s*\[|"[^"]*"\s*,?|\'[^\']*\'\s*,?)\s*$')
+
+
+def _comments_by_line(path, text):
+    """{line number: comment text} of a Starlark file; raises SyntaxError
+    when it does not tokenize."""
+    comments = {}
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (tokenize.TokenError, IndentationError) as exc:
+        raise SyntaxError(f"cannot tokenize: {exc}") from exc
+    for token in tokens:
+        if token.type == tokenize.COMMENT:
+            comments[token.start[0]] = token.string.lstrip("#").strip()
+    return comments
+
+
+def _has_reason(comment):
+    return comment is not None and re.search(r"[A-Za-z]{2}", comment)
+
+
+def check_sanitizer_reasons(files, read):
+    """docs/TESTING.md §8.5: a sanitizer opt-out tag (`no_asan`, `no_tsan`,
+    `no_macos_sanitizer`) in a tracked BUILD, BUILD.bazel or .bzl file gives
+    its reason in a comment on its own line or directly above it: above it
+    in its tag list, or above the `tags = [` (or `NAME = [`) that opens the
+    list, with only other items between. A comment above the rule does not
+    count: it describes the target, not the opt-out. Returns (problems,
+    number of opt-out tags read)."""
+    problems = []
+    seen = 0
+    for path in sorted(files):
+        if not (_is_build_file(path) or path.endswith(".bzl")):
+            continue
+        try:
+            text = read(path)
+        except (OSError, UnicodeDecodeError) as exc:
+            problems.append(f"{path}: cannot read BUILD file: {exc}")
+            continue
+        if not any(tag in text for tag in SANITIZER_OPT_OUTS):
+            continue
+        try:
+            tree = ast.parse(text, filename=path)
+            comments = _comments_by_line(path, text)
+        except SyntaxError as exc:
+            loc = f":{exc.lineno}" if exc.lineno else ""
+            problems.append(f"{path}{loc}: cannot parse BUILD file: {exc.msg}")
+            continue
+        lines = text.split("\n")
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Constant) and
+                    node.value in SANITIZER_OPT_OUTS):
+                continue
+            seen += 1
+            number = node.lineno
+            reason = _has_reason(comments.get(number))
+            above = number - 1
+            while not reason and above >= 1:
+                if above in comments and not lines[above - 1].strip(
+                        ).startswith("#"):
+                    break  # a trailing comment is that line's own reason
+                if above in comments:
+                    reason = _has_reason(comments[above])
+                    if reason:
+                        break
+                elif not _TAG_LIST_LINE_RE.match(lines[above - 1]):
+                    break
+                above -= 1
+            if not reason:
+                problems.append(
+                    f"{path}:{number}: \"{node.value}\" gives no reason: "
+                    "put why the test cannot run under that sanitizer in a "
+                    "comment on its line or directly above it "
+                    "(docs/TESTING.md §8.5)")
+    return problems, seen
+
+
 def check(files, read):
     """Returns (problems, stats) across the workspace's tracked files."""
     files_set = set(files)
@@ -1540,6 +1630,8 @@ def main():
     problems, stats = check(files, read)
     pid_port_problems, test_sources = check_pid_ports(files, read)
     problems += pid_port_problems
+    sanitizer_problems, opt_outs = check_sanitizer_reasons(files, read)
+    problems += sanitizer_problems
     for problem in problems:
         print(problem)
     if problems:
@@ -1547,7 +1639,8 @@ def main():
     print(
         f"testing-rules: {stats['perf']} perf target(s) host-qualified, "
         f"{stats['e2e']} e2e/soak target(s) preserve failure artifacts, "
-        f"{test_sources} test source(s) derive no port from a pid"
+        f"{test_sources} test source(s) derive no port from a pid, "
+        f"{opt_outs} sanitizer opt-out(s) give their reason"
     )
     return 0
 

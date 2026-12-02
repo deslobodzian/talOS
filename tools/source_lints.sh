@@ -16,8 +16,9 @@
 #   testing-rules  tools/check_testing_rules.py: every perf target carries
 #                host qualification (docs/TESTING.md §6.7), every e2e/soak
 #                target preserves failure artifacts under
-#                TEST_UNDECLARED_OUTPUTS_DIR (docs/TESTING.md §8.2), and no
-#                test derives a port from its process id (§6.4)
+#                TEST_UNDECLARED_OUTPUTS_DIR (docs/TESTING.md §8.2), no
+#                test derives a port from its process id (§6.4), and every
+#                sanitizer opt-out tag gives its reason (§8.5)
 #   links        tools/check_links.py: every relative markdown link and
 #                anchor resolves
 #   trace        tools/trace.py --check: every SAFE, CONTRACT and P0

@@ -455,7 +455,9 @@ the host can run it. It is never noise.
    sanitizer by timeout either has a wall-clock wait (wrong tier) or needs
    `no_asan`/`no_tsan`/`no_macos_sanitizer` with its reason in a comment on
    the tag's line or directly above it (above the `tags` list that holds it
-   included).
+   included; the rule's own leading comment does not count). **[enforced:
+   `tools/check_testing_rules.py` (CI lint job and `tools/prepush.sh` via
+   `tools/source_lints.sh`)]**
 
 ## 9. Lanes and CI
 

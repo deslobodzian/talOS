@@ -826,5 +826,75 @@ class PidPortTest(unittest.TestCase):
         self.assertIn("cannot parse test source", problems[0])
 
 
+def sanitizer_build(tags_block, above_rule=""):
+    return (f'{above_rule}py_test(\n    name = "x_test",\n'
+            f'    srcs = ["x_test.py"],\n{tags_block})\n')
+
+
+class SanitizerReasonTest(unittest.TestCase):
+    """docs/TESTING.md §8.5: a sanitizer opt-out tag gives its reason."""
+
+    # REQ-DEV-46
+    def test_an_opt_out_without_its_reason_is_refused(self):
+        refused = {
+            "no comment": '    tags = ["no_tsan"],\n',
+            "in a list": '    tags = [\n        "e2e",\n        "no_asan",\n'
+                         '    ],\n',
+            # The rule's description is not the opt-out's reason.
+            "above the rule": ('    tags = ["no_tsan"],\n',
+                               "# Runs the robot in simulation.\n"),
+            # A blank line ends the comment block above.
+            "blank line": ('    # It forks; see launcher_test.\n\n'
+                           '    tags = ["no_tsan"],\n'),
+            # Another item's trailing comment is that item's reason.
+            "another item's": ('    tags = [\n        "e2e",  # 2 s of real'
+                               ' time\n        "no_macos_sanitizer",\n'
+                               '    ],\n'),
+            "punctuation only": '    tags = ["no_tsan"],  # -\n',
+            "a list of its own": 'TAGS = ["no_asan"]\n',
+        }
+        for name, block in refused.items():
+            with self.subTest(name):
+                tags, above = block if isinstance(block, tuple) else (block,
+                                                                      "")
+                problems, seen = checker.check_sanitizer_reasons(
+                    ["pkg/BUILD"], lambda _: sanitizer_build(tags, above))
+                self.assertEqual(seen, 1)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("pkg/BUILD:", problems[0])
+                self.assertIn("gives no reason", problems[0])
+
+    # REQ-DEV-46
+    def test_a_reason_on_its_line_or_directly_above_passes(self):
+        given = {
+            "same line": ('    tags = ["no_tsan"],  # one thread, a wall '
+                          'bound\n'),
+            "above tags": ('    # A Python node cannot load the sanitizer\n'
+                           '    # runtimes through ctypes.\n'
+                           '    tags = [\n        "e2e",\n        "no_asan",\n'
+                           '        "no_tsan",\n    ],\n'),
+            "above the item": ('    tags = [\n        "e2e",\n'
+                               '        # Forks under macOS TSan are slow.\n'
+                               '        "no_macos_sanitizer",\n    ],\n'),
+            "a list of its own": ('# ctypes cannot load the runtimes.\n'
+                           'TAGS = ["no_asan"]\n'),
+        }
+        for name, tags in given.items():
+            with self.subTest(name):
+                problems, seen = checker.check_sanitizer_reasons(
+                    ["pkg/BUILD.bazel", "pkg/rules.bzl", "pkg/x_test.py"],
+                    lambda p, t=tags: (sanitizer_build(t) if p.endswith(
+                        ("BUILD.bazel", ".bzl")) else '"no_asan"\n'))
+                self.assertEqual(problems, [])
+                self.assertGreaterEqual(seen, 2)
+
+    # REQ-DEV-46
+    def test_an_unparsable_build_file_with_an_opt_out_fails_closed(self):
+        problems, _ = checker.check_sanitizer_reasons(
+            ["pkg/BUILD"], lambda _: 'tags = ["no_tsan"\n')
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("cannot parse BUILD file", problems[0])
+
+
 if __name__ == "__main__":
     unittest.main()
