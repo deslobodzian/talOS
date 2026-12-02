@@ -55,17 +55,21 @@ class SanitizerLaneTest(unittest.TestCase):
             os.remove(self.log)
         return proc.returncode, call, proc.stdout + proc.stderr
 
-    # REQ-DEV-25
+    # REQ-DEV-25: the lane's config, the whole suite, no tag filter of its
+    # own (the config's applies) and the caller's flags last, where bazel
+    # lets them override; the order of the script's own flags is free.
     def test_each_lane_runs_the_suite_under_its_config(self):
+        caller = ["--nocache_test_results", "--config=gcp"]
         for lane in ("asan", "tsan"):
             with self.subTest(lane=lane):
-                code, call, out = self.lane(lane, "--nocache_test_results",
-                                            "--config=gcp")
+                code, call, out = self.lane(lane, *caller)
                 self.assertEqual(code, 0, out)
-                self.assertEqual(call, [
-                    self.workspace, "test", f"--config={lane}",
-                    "--test_output=errors", "//...",
-                    "--nocache_test_results", "--config=gcp"], out)
+                self.assertEqual(call[:2], [self.workspace, "test"], out)
+                self.assertEqual(call[-len(caller):], caller, out)
+                own = call[2:-len(caller)]
+                self.assertCountEqual(
+                    own, [f"--config={lane}", "--test_output=errors", "//..."],
+                    out)
 
     # REQ-DEV-25: a failed instrumented run fails CI's job and prepush.
     def test_bazels_failure_is_the_lanes(self):
