@@ -998,10 +998,13 @@ TEST(Endpoint, AppliesOnlyTheNewestQueuedCommand) {
 // configuration, epoch or manifest size, an observation of a State it never
 // published, or one already older than the command timeout) changes neither
 // which command of its tick is applied, whatever its sequence, nor whether
-// any later command is. Differential, over generated batches: one gateway
-// drains each batch whole, a twin drains only the bridge's frames, and
-// every output, sequence, epoch and acceptance must match; the refused frame
-// the highest-sequence rule alone would pick is still counted.
+// any later command is; one that passes identity but fails structure (a
+// motor or output the configuration does not have) displaces every older
+// command of its tick. Differential, over generated batches: one gateway
+// drains each batch whole, a twin drains only the bridge's frames newer than
+// every structure-refused one, and every output, sequence, epoch and
+// acceptance must match; the refused frame the highest-sequence rule alone
+// would pick is still counted, and so is the newest that passes identity.
 // REQ-SAFE-17
 TEST(Endpoint, RefusedCommandFramesChangeNoAppliedCommand) {
   struct Link {
@@ -1021,10 +1024,15 @@ TEST(Endpoint, RefusedCommandFramesChangeNoAppliedCommand) {
   auto junk = make_link();
   auto clean = make_link();
   ASSERT_FALSE(HasFailure());
+  enum class Kind {
+    kBridge,
+    kIdentity,   // Refused on identity.
+    kStructure,  // The bridge's identity; refused on structure.
+  };
   struct Frame {
     uint64_t sequence;
     Command command;
-    bool from_bridge;  // Else refused on identity.
+    Kind kind;
   };
   std::mt19937_64 random{0x5ec3};  // Fixed: a failing batch reproduces.
   uint64_t next_sequence = 1;
@@ -1037,14 +1045,41 @@ TEST(Endpoint, RefusedCommandFramesChangeNoAppliedCommand) {
     const uint64_t timeout_us = clean->gateway.config().command_timeout_us;
     std::vector<Frame> frames;
     const int valid_count = static_cast<int>(random() % 4);
+    const int structure_count = static_cast<int>(random() % 3);
     const int junk_count = static_cast<int>(random() % 4);
-    for (int i = 0; i < valid_count; ++i) {
-      Frame frame{next_sequence++, valid, true};
-      frame.command.motors[0].demand = 0.001 * (1 + ((batch * 4) + i) % 1000);
+    // The bridge's and the structure-refused frames take consecutive
+    // sequences in a random order, so either may be the newer.
+    std::vector<Kind> kinds(static_cast<std::size_t>(valid_count),
+                            Kind::kBridge);
+    kinds.insert(kinds.end(), static_cast<std::size_t>(structure_count),
+                 Kind::kStructure);
+    std::shuffle(kinds.begin(), kinds.end(), random);
+    uint64_t newest_structure = 0;
+    for (int i = 0; i < static_cast<int>(kinds.size()); ++i) {
+      Frame frame{next_sequence++, valid, kinds[static_cast<std::size_t>(i)]};
+      auto& c = frame.command;
+      if (frame.kind == Kind::kBridge) {
+        c.motors[0].demand = 0.001 * (1 + ((batch * 4) + i) % 1000);
+      } else {
+        newest_structure = frame.sequence;
+        c.motors[0].demand = -0.25;
+        switch (random() % 3) {
+          case 0:
+            c.motors[0].id = 65535;
+            break;
+          case 1:
+            c.motors[0].id = c.motors[1].id;
+            break;
+          default:
+            c.digital_output_count = 1;
+            c.digital_outputs[0] = {65535, true};
+            break;
+        }
+      }
       frames.push_back(frame);
     }
     for (int i = 0; i < junk_count; ++i) {
-      Frame frame{0, valid, false};
+      Frame frame{0, valid, Kind::kIdentity};
       auto& c = frame.command;
       c.motors[0].demand = -0.5;
       switch (random() % 7) {
@@ -1112,9 +1147,16 @@ TEST(Endpoint, RefusedCommandFramesChangeNoAppliedCommand) {
         junk->gateway.snapshot().counters.rejected_command_count;
     const uint64_t clean_rejected =
         clean->gateway.snapshot().counters.rejected_command_count;
+    // What the twin receives: the bridge's frames a structure-refused frame
+    // of this batch has not displaced.
+    const auto to_clean = [&](const Frame& frame) {
+      return frame.kind == Kind::kBridge && frame.sequence > newest_structure;
+    };
+    const auto clean_count = static_cast<uint64_t>(
+        std::count_if(frames.begin(), frames.end(), to_clean));
     for (const auto& frame : frames) {
       send(*junk, frame);
-      if (frame.from_bridge) send(*clean, frame);
+      if (to_clean(frame)) send(*clean, frame);
     }
     ASSERT_FALSE(HasFailure());
     EXPECT_EQ(junk->endpoint.Tick(now_us, enabled), protocol::UdpStatus::kOk);
@@ -1126,8 +1168,7 @@ TEST(Endpoint, RefusedCommandFramesChangeNoAppliedCommand) {
       }
     }
     if (received(*junk) - junk_received != frames.size() ||
-        received(*clean) - clean_received !=
-            static_cast<uint64_t>(valid_count)) {
+        received(*clean) - clean_received != clean_count) {
       // A batch split across ticks proves nothing, and the twins have now
       // drained different frames: start both over.
       junk = make_link();
@@ -1152,18 +1193,24 @@ TEST(Endpoint, RefusedCommandFramesChangeNoAppliedCommand) {
               clean->endpoint.drained().accepted)
         << "batch " << batch;
     // Every command here drives, so each one shown to Accept and refused is
-    // counted: the refused frame the highest sequence picks, as before, and
-    // then the newest of the bridge's frames if they pass the identity check
-    // (their epoch is still the gateway's) and Accept refuses them.
-    const bool bridge_refused =
-        valid_count > 0 && !clean->endpoint.drained().accepted;
+    // counted: the frame the highest sequence picks when it fails the
+    // identity check (refused on identity, or the bridge's own identity when
+    // this tick began a new epoch), and then the newest that passes it, if
+    // Accept refuses that one.
+    const bool bridge_identity = valid.epoch == clean_state.epoch;
     const uint64_t clean_counted =
         clean_state.counters.rejected_command_count - clean_rejected;
-    EXPECT_EQ(clean_counted, bridge_refused ? 1u : 0u) << "batch " << batch;
+    EXPECT_EQ(clean_counted,
+              clean_count > 0 && !clean->endpoint.drained().accepted ? 1u : 0u)
+        << "batch " << batch;
+    const bool picked_fails_identity =
+        picked != nullptr &&
+        (picked->kind == Kind::kIdentity || !bridge_identity);
+    const bool newest_refused = bridge_identity &&
+                                valid_count + structure_count > 0 &&
+                                !junk->endpoint.drained().accepted;
     const uint64_t junk_counted =
-        picked != nullptr && !picked->from_bridge
-            ? 1 + (bridge_refused && valid.epoch == clean_state.epoch ? 1 : 0)
-            : clean_counted;
+        (picked_fails_identity ? 1 : 0) + (newest_refused ? 1 : 0);
     EXPECT_EQ(junk_state.counters.rejected_command_count - junk_rejected,
               junk_counted)
         << "batch " << batch;
@@ -1354,6 +1401,182 @@ TEST(Endpoint, CountsAnUndecodableCommandWhateverItsArrivalOrder) {
       }));
     }
   }
+}
+
+// Of one tick's commands, the newest that passes the identity checks is the
+// tick's command even when Gateway::Accept then refuses its structure (a
+// motor, digital output or PWM output that is not the configuration's): an
+// older valid command drained with it was already replaced by the bridge, so
+// it is never applied in its place, whichever arrived first. The refused one
+// is counted once, nothing is applied, and the command in force before the
+// tick keeps driving, its sequence the one the State echoes, until its own
+// expiry. An older malformed command drained with a newer valid one is
+// superseded: the valid one is applied and nothing is counted.
+// REQ-SAFE-17
+TEST(Endpoint, NewestCommandFailingStructureDisplacesAnOlderValidOne) {
+  auto config = SwerveConfig(true);
+  config.digital_outputs.push_back({40, "solenoid", 1});
+  config.pwm_outputs.push_back({41, "servo", 0});
+  FakeBackend backend;
+  Gateway gateway{backend, 3018};
+  ASSERT_TRUE(gateway.Reconfigure(config));
+  Endpoint endpoint{gateway};
+  Companion companion;
+  ASSERT_TRUE(companion.Connect(endpoint));
+  uint64_t now_us = 1000;
+  // Ticks `step_us` later and returns the State that tick sent.
+  const auto tick = [&](uint64_t step_us = 1000) {
+    now_us += step_us;
+    return TickForState(endpoint, companion, now_us, true);
+  };
+  ASSERT_TRUE(tick());
+  // A command the gateway takes, its first motor's demand naming it.
+  const auto valid = [&](double demand) {
+    auto c = Request(gateway);
+    c.motors[0].demand = demand;
+    c.digital_output_count = 1;
+    c.digital_outputs[0] = {40, false};
+    c.pwm_output_count = 1;
+    c.pwm_outputs[0] = {41, PwmMode::kOff, 0.0};
+    return c;
+  };
+  const auto send = [&](uint64_t sequence, const Command& c) {
+    std::array<uint8_t, kMaxCommandSize> bytes{};
+    const auto size = Encode(c, bytes);
+    EXPECT_GT(size, 0u);
+    companion.set_next_send_sequence(sequence);
+    EXPECT_EQ(
+        companion.SendFrame(protocol::FrameType::kHardwareCommand,
+                            protocol::kFlagNone, now_us, bytes.data(), size),
+        protocol::UdpStatus::kOk);
+  };
+  constexpr double kPrior = 0.25, kGood = 0.5, kBad = 0.75;
+  uint64_t next = 1;
+  // Puts a fresh valid command in force: the one a refused command must not
+  // stop.
+  const auto apply_prior = [&] {
+    const uint64_t prior = next++;
+    send(prior, valid(kPrior));
+    return Eventually([&] {
+      EXPECT_TRUE(tick());
+      return gateway.snapshot().last_command_sequence == prior;
+    });
+  };
+  // Every structure error Accept refuses in a command that decodes and passes
+  // the identity checks (a bad slot or mode does not decode; a motor count is
+  // identity).
+  struct Malformation {
+    const char* name;
+    void (*apply)(Command&);
+  };
+  const std::array<Malformation, 6> malformations{{
+      {"unknown motor id", [](Command& c) { c.motors[0].id = 65535; }},
+      {"motor id out of order",
+       [](Command& c) { c.motors[0].id = c.motors[1].id; }},
+      {"digital output count", [](Command& c) { c.digital_output_count = 0; }},
+      {"digital output id", [](Command& c) { c.digital_outputs[0].id = 42; }},
+      {"PWM output count", [](Command& c) { c.pwm_output_count = 0; }},
+      {"PWM output id", [](Command& c) { c.pwm_outputs[0].id = 42; }},
+  }};
+  for (const auto& malformation : malformations) {
+    for (const bool bad_newest : {true, false}) {
+      for (const bool bad_first : {true, false}) {
+        SCOPED_TRACE(::testing::Message()
+                     << malformation.name << ", malformed newest " << bad_newest
+                     << ", malformed first " << bad_first);
+        // Only a tick that drained both frames judges; a pair split across
+        // ticks is drained and sent again with fresh sequences.
+        ASSERT_TRUE(Eventually([&] {
+          if (!apply_prior()) {
+            ADD_FAILURE() << "no valid command was applied";
+            return true;
+          }
+          const uint64_t prior = next - 1;
+          const uint64_t good = bad_newest ? next : next + 1;
+          const uint64_t bad = bad_newest ? next + 1 : next;
+          next += 2;
+          auto malformed = valid(kBad);
+          malformation.apply(malformed);
+          const int applied = backend.applied;
+          const uint64_t rejected =
+              gateway.snapshot().counters.rejected_command_count;
+          const uint64_t received = endpoint.udp_stats().received_frames;
+          if (bad_first) send(bad, malformed);
+          send(good, valid(kGood));
+          if (!bad_first) send(bad, malformed);
+          const auto state = tick();
+          if (endpoint.udp_stats().received_frames - received != 2) {
+            EXPECT_TRUE(Eventually([&] {
+              EXPECT_TRUE(tick());
+              return endpoint.udp_stats().received_frames - received >= 2;
+            }));
+            return HasFailure();
+          }
+          if (!state) {
+            ADD_FAILURE() << "no State from the judged tick";
+            return true;
+          }
+          EXPECT_TRUE(state->flags & kCommandActive);
+          EXPECT_TRUE(endpoint.drained().present);
+          EXPECT_FALSE(backend.last_requests.empty());
+          if (bad_newest) {
+            // Nothing applied: the prior command still drives.
+            EXPECT_EQ(backend.applied, applied);
+            EXPECT_EQ(state->last_command_sequence, prior);
+            EXPECT_EQ(state->counters.rejected_command_count, rejected + 1);
+            EXPECT_FALSE(endpoint.drained().accepted);
+            if (!backend.last_requests.empty()) {
+              EXPECT_DOUBLE_EQ(backend.last_requests[0].demand, kPrior);
+            }
+          } else {
+            EXPECT_EQ(backend.applied, applied + 1);
+            EXPECT_EQ(state->last_command_sequence, good);
+            EXPECT_EQ(state->counters.rejected_command_count, rejected);
+            EXPECT_TRUE(endpoint.drained().accepted);
+            if (!backend.last_requests.empty()) {
+              EXPECT_DOUBLE_EQ(backend.last_requests[0].demand, kGood);
+            }
+          }
+          return true;
+        }));
+      }
+    }
+  }
+
+  // Across two ticks: a malformed command arriving alone after the one in
+  // force is refused and counted, and the one in force drives to its own
+  // expiry, then the gateway goes neutral.
+  ASSERT_TRUE(apply_prior());
+  const uint64_t prior = next - 1;
+  const int applied = backend.applied;
+  const int neutrals = backend.neutral;
+  const uint64_t rejected = gateway.snapshot().counters.rejected_command_count;
+  auto malformed = valid(kBad);
+  malformations[0].apply(malformed);
+  const uint64_t received = endpoint.udp_stats().received_frames;
+  send(next++, malformed);
+  std::optional<State> state;
+  ASSERT_TRUE(Eventually([&] {
+    state = tick();
+    return !state || endpoint.udp_stats().received_frames > received;
+  }));
+  ASSERT_TRUE(state);
+  EXPECT_FALSE(endpoint.drained().accepted);
+  EXPECT_EQ(state->counters.rejected_command_count, rejected + 1);
+  EXPECT_EQ(state->last_command_sequence, prior);
+  EXPECT_TRUE(state->flags & kCommandActive);
+  EXPECT_EQ(backend.applied, applied);
+  EXPECT_EQ(backend.neutral, neutrals);
+  const uint64_t expiry_us = gateway.command_expiry_us();
+  ASSERT_GT(expiry_us, now_us + 1);
+  state = tick(expiry_us - 1 - now_us);
+  ASSERT_TRUE(state);
+  EXPECT_TRUE(state->flags & kCommandActive);
+  EXPECT_EQ(backend.neutral, neutrals);
+  state = tick(1);
+  ASSERT_TRUE(state);
+  EXPECT_FALSE(state->flags & kCommandActive);
+  EXPECT_GT(backend.neutral, neutrals);
 }
 
 // Encode(state, buffer_) returns 0 when a State cannot be encoded (e.g. an
