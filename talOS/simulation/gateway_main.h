@@ -25,7 +25,8 @@ struct TickInput {
   uint64_t now_us{};                    // this tick's node-clock time
   std::optional<uint64_t> schedule_us;  // since the schedules' time zero
   // The Driver Station data the tick uses: its flags enable the gateway, and
-  // it goes out in this tick's packet if one is due. Valid during the call.
+  // it goes out in this tick's packet if one is due, stamped then with its
+  // mode generation (driver_station::Sampler). Valid during the call.
   const driver_station::DriverStationData* driver_station{};
 };
 

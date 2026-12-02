@@ -30,6 +30,26 @@ cc_library(
     deps = [":driver_station"],
 )
 
+# A controller processor's Driver Station generations and packet cadence,
+# which sim_gateway runs. Header only, so the RoboRIO program's GradleRIO
+# build compiles it too.
+cc_library(
+    name = "sampler",
+    hdrs = ["sampler.h"],
+    deps = [":driver_station"],
+)
+
+cc_test(
+    name = "sampler_test",
+    size = "small",
+    srcs = ["sampler_test.cc"],
+    deps = [
+        ":driver_station",
+        ":sampler",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "schedule_test",
     size = "small",

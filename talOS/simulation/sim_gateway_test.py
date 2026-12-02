@@ -155,7 +155,7 @@ class SimGatewayStartup(unittest.TestCase):
             text=True, timeout=30)
         self.assertNotEqual(proc.returncode, 0)
 
-    # REQ-CONTRACT-30
+    # REQ-CONTRACT-30, REQ-RT-13
     def test_scheduled_modes_and_generations(self):
         with tempfile.TemporaryDirectory() as tmp, socket.socket(
                 socket.AF_INET, socket.SOCK_DGRAM) as receiver:

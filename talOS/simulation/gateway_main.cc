@@ -32,6 +32,7 @@
 #include "sim/topics.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/driver_station/driver_station.h"
+#include "talOS/driver_station/sampler.h"
 #include "talOS/driver_station/schedule.h"
 #include "talOS/events/os/poller.h"
 #include "talOS/hardware/config_error.h"
@@ -741,15 +742,14 @@ int Run(int argc, char** argv,
     if (!schedule_start_file) start_ns = next.nanos();
     std::size_t phase = 0;
     std::size_t joystick_event = 0;
-    ds::ModeTracker mode_tracker;
+    // The Driver Station generations and packet cadence (sampler.h).
+    ds::Sampler ds_sampler;
+    ds::DriverStationData ds_packet;
     ds::DriverStationData driver_station;
     driver_station.fms.alliance = alliance;
     driver_station.boot_id = boot_id;
     std::array<uint8_t, talos::protocol::kMaxPayloadSize> ds_buffer{};
     uint64_t active_ticks = 0;
-    bool ds_sent = false;
-    uint64_t last_ds_us = 0;
-    uint32_t last_ds_mode = 0;  // ModeKey of the last packet sent
     bool socket_open = true;
     uint64_t next_reopen_us = 0;
     bool reopen_error_logged = false;
@@ -803,10 +803,12 @@ int Run(int argc, char** argv,
       const uint64_t now =
           static_cast<uint64_t>(std::max<int64_t>(0, tick_time.nanos()) / 1000);
       driver_station.sample_time_us = now;
-      driver_station.fms.flags =
+      driver_station.fms.flags = ds::ShownFlags(
           phases.empty() ? ds::kDsAttached | ds::kEnabled | ds::kTeleop
-                         : phases[phase].flags;
-      mode_tracker.Stamp(driver_station);
+                         : phases[phase].flags);
+      // Every tick, socket open or not, so a new mode's generation starts on
+      // the tick that first sees it.
+      ds_sampler.Observe(driver_station.fms.flags, now);
       if (extension != nullptr) {
         std::optional<uint64_t> schedule_us;
         if (start_ns && tick_time.nanos() >= *start_ns) {
@@ -900,35 +902,32 @@ int Run(int argc, char** argv,
           ++truth_dropped;
         }
       }
-      // Match the RoboRIO: a DS snapshot every 20 ms, independently of the
+      // As the RoboRIO: a DS snapshot every 20 ms, independently of the
       // hardware/physics tick rate, and one at once on the tick that observes
-      // a new mode. Only advance the cadence once a send succeeds so a
-      // transient EAGAIN/kWouldBlock retries on the next tick instead of
-      // delaying a mode transition by 20 ms.
-      const uint32_t mode = ds::ModeKey(driver_station.fms.flags);
-      if (socket_open &&
-          (!ds_sent || mode != last_ds_mode ||
-           (now >= last_ds_us && now - last_ds_us >= ds::kSamplePeriodUs))) {
-        const auto ds_size = ds::Encode(driver_station, ds_buffer);
-        if (ds_size > 0) {
-          const auto ds_status =
-              endpoint.SendFrame(talos::protocol::FrameType::kDriverStation,
-                                 now, ds_buffer.data(), ds_size);
-          if (ds_status == talos::protocol::UdpStatus::kOk) {
-            ds_sent = true;
-            last_ds_us = now;
-            last_ds_mode = mode;
-          } else if (ds_status == talos::protocol::UdpStatus::kSocketError &&
-                     talos::protocol::SendErrorNeedsNewSocket(
-                         endpoint.udp_stats().last_send_error)) {
-            std::fprintf(stderr,
-                         "sim_gateway: simulation UDP socket broken on DS send "
-                         "(%s); reopening\n",
-                         std::strerror(endpoint.udp_stats().last_send_error));
-            endpoint.Close();
-            socket_open = false;
-            next_reopen_us = now;
-          }
+      // a new mode (ds::Sampler). A packet that does not go out is reverted,
+      // so a transient EAGAIN retries on the next tick instead of delaying a
+      // mode transition by 20 ms.
+      if (ds_sampler.Sample(driver_station, now, boot_id, socket_open,
+                            ds_packet)) {
+        const auto ds_size = ds::Encode(ds_packet, ds_buffer);
+        const auto ds_status =
+            ds_size > 0
+                ? endpoint.SendFrame(talos::protocol::FrameType::kDriverStation,
+                                     now, ds_buffer.data(), ds_size)
+                : talos::protocol::UdpStatus::kOk;
+        if (ds_size == 0 || ds_status != talos::protocol::UdpStatus::kOk) {
+          ds_sampler.RevertSample();
+        }
+        if (ds_status == talos::protocol::UdpStatus::kSocketError &&
+            talos::protocol::SendErrorNeedsNewSocket(
+                endpoint.udp_stats().last_send_error)) {
+          std::fprintf(stderr,
+                       "sim_gateway: simulation UDP socket broken on DS send "
+                       "(%s); reopening\n",
+                       std::strerror(endpoint.udp_stats().last_send_error));
+          endpoint.Close();
+          socket_open = false;
+          next_reopen_us = now;
         }
       }
       if (extension != nullptr) extension->AfterTick(now);

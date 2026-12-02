@@ -26,6 +26,7 @@ cc_library(
         ":schedules",
         "//talOS/configuration",
         "//talOS/driver_station",
+        "//talOS/driver_station:sampler",
         "//talOS/driver_station:schedule",
         "//talOS/events:events_core",
         "//talOS/events:events_os",

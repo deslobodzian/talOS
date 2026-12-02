@@ -50,7 +50,7 @@ the gateway's enable gate follows that same mode. The bridge publishes these
 packets on `/hw/state/driver_station`, just as it does for the RoboRIO.
 Packets are emitted every 20000 µs (50 Hz), and at once on the tick a new mode
 starts, matching the RoboRIO, even when physics and hardware snapshots run at
-200 Hz.
+200 Hz; `talOS/driver_station/sampler.h` decides when.
 The gateway listens on loopback UDP `[robot] controller_port` of its
 `--config` and sends to `[robot] local_port`, the ports a bridge on the same
 config uses; `--port N` and `--remote-port N` override them. The launcher
