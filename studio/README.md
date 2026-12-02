@@ -600,7 +600,11 @@ again. Each open session's timeline is also bounded by fixed ceilings
 in `modes_dropped`, `alerts_dropped` and `runs_dropped` (`runs_dropped` also
 sums each node's manifest `runs_dropped`). So the heap is the open sessions'
 indexes (24 B per log-file second,
-48 B per GAP record, plus their channel names and bounded timeline), plus that cache, plus one request's ceiling (a
+48 B per GAP record, and, for a log with sources from id 63 up, 8 B per
+log-file second for each 64 of them and 2 B per such source, at most 32 KiB
+of bits per log and 8 MiB per session (`kMaxOverflowBytesPerFile`,
+`kMaxSessionOverflowBytes`), plus their channel metadata, at most 8 MiB
+(`kMaxSessionChannelBytes`), and bounded timeline), plus that cache, plus one request's ceiling (a
 series' 20 MiB; a snapshot's 2 MiB `kMaxSnapshotBytes` and 8,192-channel
 `kMaxSnapshotChannels` cap), plus one read window per log being read (REQ-OPS-42). On a
 generated 203 MiB session (8 logs, 2.75 million records; `bazel run -c opt //studio/review:review_bench`,
