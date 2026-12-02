@@ -96,7 +96,8 @@ new worktree under `${TMPDIR:-/tmp}`, makes its tracked files read-only with
 CI's own step, runs CI's source lints (`tools/source_lints.sh`, whose
 header describes each: `test-time`, `testing-rules`, `links`, `trace`
 (requirement trace), `node-matrix`, `deps` (`bazel_dep` listing),
-`layers-src` (`tools/check_layers.py --source-only`), `commissioning`) and
+`layers-src` (`tools/check_layers.py --source-only`), `wire-byte-order`
+(no wire codec copies a host's object representation), `commissioning`) and
 `tools/format.sh --check`
 on the branch's diff against its merge base with `origin/main`, as CI's
 clang-format job (with neither `origin/main` nor an upstream, format checks

@@ -586,7 +586,8 @@ build, reads the build's `.d` files for it).
 them. CI's source lints (test time, testing rules (`perf` host qualification
 and `e2e`/`soak` failure artifacts), links, requirement trace, node test
 matrix, METHODOLOGY.md §13's `bazel_dep` table, `layers-src`
-(`tools/check_layers.py --source-only`), and the RULES.md 4
+(`tools/check_layers.py --source-only`), the wire codecs' byte order
+(`tools/check_wire_byte_order.py`), and the RULES.md 4
 commissioning check against the diff base) are
 one script, `tools/source_lints.sh`, which CI's lint job and
 prepush's `source-lints` step both run. One doc check needs the compiler

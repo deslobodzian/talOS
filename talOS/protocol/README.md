@@ -11,7 +11,8 @@ rates, exact payload/slot sizes, config chunking, and the current robot budget.
 
 Each UDP datagram contains one frame. `EncodeFrame` explicitly encodes
 multi-byte header fields little-endian; native C++ layout is not the wire
-layout. Ports, protocol version, header and payload sizes are recorded in the
+layout ([byte order](../../docs/DATA_FLOW.md#dynamic-and-multi-frame-messages)
+and how it is checked). Ports, protocol version, header and payload sizes are recorded in the
 [data-flow reference](../../docs/DATA_FLOW.md#udp-frame-and-payload-sizes).
 
 | `FrameType` | Value | Direction | Payload |

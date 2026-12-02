@@ -418,6 +418,21 @@ py_test(
     main = "check_deps_listed_test.py",
 )
 
+# python3 tools/check_wire_byte_order.py (CI: the lint job)
+# REQ-CONTRACT-03: the wire codecs tools/wire_codecs.txt lists write every
+# multi-byte field by shifts, never as the host's object representation,
+# which no golden vector on a little-endian host can tell apart.
+py_test(
+    name = "check_wire_byte_order_test",
+    size = "small",
+    srcs = [
+        "check_wire_byte_order.py",
+        "check_wire_byte_order_test.py",
+    ],
+    legacy_create_init = False,
+    main = "check_wire_byte_order_test.py",
+)
+
 # flatc (the binary Bazel resolves, which must be MODULE.bazel's bazel_dep
 # version) and the runtimes its bindings run on: the Python pin equals it,
 # and Studio's npm flatbuffers equals it or the recorded pair.
@@ -587,7 +602,7 @@ py_test(
 # the real lints, against a throwaway repository that breaks one at a time,
 # and checks that prepush.sh's header and docs/DEVELOPMENT.md name each step;
 # the guide is no Bazel input, so the target is never cached (`external`).
-# Over 5 s: runs the script (eight lint processes) and git in a temporary
+# Over 5 s: runs the script (nine lint processes) and git in a temporary
 # repository for each of about a dozen cases; integration lane.
 py_test(
     name = "source_lints_test",
@@ -601,6 +616,7 @@ py_test(
         "check_links.py",
         "check_node_matrix.py",
         "check_testing_rules.py",
+        "check_wire_byte_order.py",
         "lint_test_time.py",
         "prepush.sh",
         "source_lints.sh",

@@ -35,6 +35,11 @@
 #   layers-src   tools/check_layers.py --source-only: no C++ node source
 #                outside talOS/ bypasses the devices layer (RULES.md 2,
 #                REQ-SAFE-27)
+#   wire-byte-order  tools/check_wire_byte_order.py: the wire codecs
+#                tools/wire_codecs.txt lists write multi-byte fields by
+#                shifts, never as the host's object representation, and
+#                every source using a wire byte helper is listed
+#                (REQ-CONTRACT-03)
 #   commissioning  tools/check_commissioning.py --base <rev>: no commit
 #                since the merge base with <rev> sets `commissioned = true`
 #                or changes a CAN id in a robot or bench config (RULES.md 4)
@@ -83,6 +88,7 @@ lint node-matrix python3 tools/check_node_matrix.py \
   --baseline tools/check_node_matrix_baseline.txt
 lint deps python3 tools/check_deps_listed.py
 lint layers-src python3 tools/check_layers.py --source-only
+lint wire-byte-order python3 tools/check_wire_byte_order.py
 if [ -n "$base" ]; then
   lint commissioning python3 tools/check_commissioning.py --base "$base"
 else

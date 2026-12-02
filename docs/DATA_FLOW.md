@@ -292,7 +292,10 @@ representation (`frame.cc`, `config_wire.h`); the packed structs only fix the
 sizes asserted above. A float field is IEEE-754, binary64 in the hardware
 payloads and binary32 in the Driver Station's, its bits sent as a
 little-endian integer; a build whose `double` or `float` is not IEEE-754
-fails (`talOS/driver_station/little_endian.h`).
+fails (`talOS/driver_station/little_endian.h`). Every host CI runs is
+little-endian, so no golden vector can tell a field written by shifts from
+one copied as the host holds it; `tools/check_wire_byte_order.py` (a source
+lint) refuses such a copy in the codecs `tools/wire_codecs.txt` lists.
 
 ## Main-processor shared-memory slots
 

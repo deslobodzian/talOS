@@ -23,13 +23,13 @@ import unittest
 from python.runfiles import runfiles
 
 STEPS = ("test-time", "testing-rules", "links", "trace", "node-matrix",
-         "deps", "layers-src", "commissioning")
+         "deps", "layers-src", "wire-byte-order", "commissioning")
 
 # The script and the lints it runs, with the modules they import.
 TOOLS = ("source_lints.sh", "bazel_query.py", "check_commissioning.py",
          "check_deps_listed.py", "check_layers.py", "check_links.py",
          "check_node_matrix.py", "check_testing_rules.py",
-         "lint_test_time.py", "trace.py")
+         "check_wire_byte_order.py", "lint_test_time.py", "trace.py")
 
 # A repository every lint passes: a bench robot (so the robot roots the
 # node matrix and the layer scan walk exist), the CLI beside its swerve
@@ -38,6 +38,7 @@ TOOLS = ("source_lints.sh", "bazel_query.py", "check_commissioning.py",
 CLEAN = {
     "tools/lint_test_time_allowlist.txt": "",
     "tools/check_node_matrix_baseline.txt": "",
+    "tools/wire_codecs.txt": "",
     "tools/scaffold_testdata/README.md": "# Scaffold\n",
     "examples/README.md": "# Examples\n",
     "bench/main_processor/configuration/robot.toml":
@@ -72,6 +73,8 @@ VIOLATIONS = {
                              'bazel_dep(name = "unlisted", version = "1")\n'},
     "layers-src": {"bench/main_processor/arm/arm.cc":
                    '#include "talOS/rtms/ring.h"\n'},
+    "wire-byte-order": {"talOS/protocol/codec.cc":
+                        "LittleEndianWriter writer{out};\n"},
     "commissioning": {"bench/main_processor/configuration/robot.toml":
                       "[robot]\ncommissioned = true\n"},
 }
