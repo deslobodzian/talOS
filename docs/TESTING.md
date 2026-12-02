@@ -289,11 +289,15 @@ Required cases by role:
 | observer (the bench `gyro`, a camera node, an estimator) | 1 as `PublishesFromALiveInput`; 3 as `StaleInputClearsValidity` (`state` still published, validity cleared, when its input is stale); 9; 12 |
 
 The lint checks the node packages under `examples`, `bench`, and
-`tools/scaffold_testdata` and every package their configs' manifests launch. It
-takes the role from the package's sources (a `Motor`, `DigitalOutput`,
-`PwmOutput` or a `talos::mechanisms` block owning a motor: actuator; else a
-`TargetLane`, `OperatorArming` or `detail::TargetAccess`: producer; else
-observer). A
+`tools/scaffold_testdata` and every package their configs' manifests launch. A
+package is an actuator when any TOML config runs its node with a motor,
+digital output or PWM output (its subsystem file, that file's `defaults`,
+or a robot config's `[subsystems]` entry after its `include`s), or when its
+sources construct a `Motor`, `DigitalOutput`, `PwmOutput` or a
+`talos::mechanisms` block owning a motor, however the namespace is spelled;
+else a producer when they hold a `TargetLane`, `OperatorArming` or
+`detail::TargetAccess`; else an observer. A C++ case whose body starts with
+an unconditional `GTEST_SKIP` is missing, as a skipped Python case is. A
 `// matrix: role <role> (reason)` comment overrides it, never away from
 actuator; a Python package that only wraps C++ nodes (`talos.cpp_node`) is
 checked in its C++ package. A package whose node rules all set

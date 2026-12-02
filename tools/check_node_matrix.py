@@ -15,11 +15,18 @@ BUILD file declares a node (talos_cc_node, talos_py_node,
 talos_cc_shared_node). Each of its test files in the language of its nodes (a
 Python test of a C++ node tests the binding), or each file given, is checked
 for the cases its role requires, by the matrix's names (Python:
-test_<snake_case>). The role comes from the package's non-test sources:
+test_<snake_case>). A C++ test whose body starts with an unconditional
+`GTEST_SKIP` is not counted, as a skipped Python test is not. The role comes
+from the package's non-test sources and its configs, the stricter of the two:
 
-- actuator: it constructs a Motor, DigitalOutput or PwmOutput, or a
-  talOS/mechanisms block that owns a Motor (PositionMechanism,
-  VelocityMechanism, RollerWithSensor);
+- actuator: a TOML config in the workspace runs the package's node with a
+  motor, digital output or PWM output (`[motors.*]`, `[digital_outputs.*]`,
+  `[pwm_outputs.*]` in its subsystem file, that file's `defaults` file, a
+  `[subsystems.<name>]` table or a `[[subsystems]]` entry after the config's
+  `include`s), or its sources construct a Motor, DigitalOutput or
+  PwmOutput (`talos::`, `talos.`, `using namespace talos;`, a namespace
+  alias of talos, `using talos::Motor;`), or a talOS/mechanisms block that
+  owns a Motor (PositionMechanism, VelocityMechanism, RollerWithSensor);
 - producer: otherwise it writes target lanes (TargetLane, OperatorArming,
   detail::TargetAccess);
 - observer: otherwise;
@@ -69,6 +76,7 @@ import ast
 import os
 import re
 import sys
+import tomllib
 
 try:  # under Bazel the workspace root is on sys.path
     from tools import check_layers
@@ -157,8 +165,8 @@ PARITY_CLAIM = re.compile(
 # boundary of the node's period) and at each step's end (talos.parity), not
 # a constructor or an allocation count.
 NOT_PARITY = {9: "construction", 12: "allocation"}
-CC_TEST = re.compile(r"^\s*TEST(?:_F|_P)?\(\s*\w+\s*,\s*(\w+)\s*\)",
-                     re.MULTILINE)
+CC_TEST = re.compile(r"^\s*TEST(?:_F|_P)?\(\s*\w+\s*,\s*(\w+)\s*\)"
+                     r"(\s*\{\s*GTEST_SKIP\s*\()?", re.MULTILINE)
 PY_TEST = re.compile(r"^\s*def\s+(test_\w+)\s*\(", re.MULTILINE)
 
 
@@ -286,7 +294,12 @@ def _strip_cpp_comments_and_strings(text):
 
 
 def _cpp_test_names(text):
-    return set(CC_TEST.findall(_strip_cpp_comments_and_strings(text)))
+    """The C++ tests `text` defines, less those whose body starts with an
+    unconditional GTEST_SKIP (it asserts nothing, as a skipped Python test
+    does not)."""
+    return {name for name, skipped in
+            CC_TEST.findall(_strip_cpp_comments_and_strings(text))
+            if not skipped}
 
 
 def _python_test_names(text):
@@ -319,11 +332,30 @@ def _python_test_names(text):
     return names
 
 
+CC_USING_NAMESPACE = re.compile(r"\busing\s+namespace\s+(?:::)?talos"
+                                r"(?:\s*::\s*mechanisms)?\s*;")
+CC_USING_DECLARATION = re.compile(
+    rf"\busing\s+(?:::)?talos\s*::\s*(?:mechanisms\s*::\s*)?"
+    rf"(?:{ACTUATORS}|{MECHANISMS})\s*;")
+CC_NAMESPACE_ALIAS = re.compile(r"\bnamespace\s+(\w+)\s*=\s*(?:::)?talos"
+                                r"(?:\s*::\s*mechanisms)?\s*;")
+
+
 def infer_role(sources):
     """The role of a node package from the text of its non-test sources."""
     sources = [text.removeprefix("\ufeff") for text in sources]
     if any(p.search(text) for p in ACTUATOR for text in sources):
         return "actuator"
+    for text in sources:
+        # C++ that names the device without `talos::` in front.
+        if CC_USING_DECLARATION.search(text) or (
+                CC_USING_NAMESPACE.search(text) and
+                re.search(rf"\b(?:{ACTUATORS}|{MECHANISMS})\b", text)):
+            return "actuator"
+        for alias in CC_NAMESPACE_ALIAS.findall(text):
+            if re.search(rf"\b{re.escape(alias)}\s*::\s*(?:mechanisms\s*::\s*)?"
+                         rf"(?:{ACTUATORS}|{MECHANISMS})\b", text):
+                return "actuator"
     for text in sources:
         for alias in TALOS_IMPORT_ALIAS.findall(text):
             if re.search(
@@ -663,6 +695,151 @@ def node_packages(workspace, root):
     return found
 
 
+# Subsystem sections that give a node an output (ARCHITECTURE.md "The tick":
+# a subsystem owning a motor, digital output or PWM output).
+OUTPUT_SECTIONS = ("motors", "digital_outputs", "pwm_outputs")
+CONFIG_LABEL = re.compile(r"(@talos)?//([\w./+-]*)(?::[\w./+-]+)?")
+REPOSITORY_MARKERS = ("MODULE.bazel", "REPO.bazel", "WORKSPACE",
+                      "WORKSPACE.bazel")
+# Includes and defaults deeper than this are a cycle or a mistake the
+# config loader refuses; the lint stops reading there.
+CONFIG_DEPTH = 8
+
+
+def _owns_outputs(table):
+    return isinstance(table, dict) and any(
+        isinstance(table.get(key), dict) and table[key]
+        for key in OUTPUT_SECTIONS)
+
+
+class _Configs:
+    """Reads TOML files once each; unreadable ones read as None."""
+
+    def __init__(self):
+        self.docs = {}
+
+    def load(self, path):
+        path = os.path.normpath(path)
+        if path not in self.docs:
+            try:
+                with open(path, "rb") as f:
+                    self.docs[path] = tomllib.load(f)
+            except (OSError, ValueError):
+                self.docs[path] = None
+        return self.docs[path]
+
+    def subsystem_file(self, path, depth=0):
+        """(node or None, owns an output) of a subsystem file, its
+        `[subsystem] defaults` file's outputs included."""
+        doc = self.load(path)
+        if not isinstance(doc, dict) or depth > CONFIG_DEPTH:
+            return None, False
+        header = doc.get("subsystem")
+        header = header if isinstance(header, dict) else {}
+        node = header.get("node") if isinstance(header.get("node"),
+                                                str) else None
+        owns = _owns_outputs(doc) or _owns_outputs(header)
+        defaults = header.get("defaults")
+        if not owns and isinstance(defaults, str):
+            owns = self.subsystem_file(
+                os.path.join(os.path.dirname(path), defaults), depth + 1)[1]
+        return node, owns
+
+    def robot_config(self, path, depth=0):
+        """{name: (node or None, owns an output)} of the subsystems a robot
+        config declares, after its `include`s, an entry overriding the
+        included entry of its name field by field."""
+        doc = self.load(path)
+        entries = {}
+        if not isinstance(doc, dict) or depth > CONFIG_DEPTH:
+            return entries
+        here = os.path.dirname(path)
+        includes = doc.get("include")
+        for include in ([includes] if isinstance(includes, str) else
+                        includes if isinstance(includes, list) else []):
+            if isinstance(include, str):
+                entries.update(self.robot_config(os.path.join(here, include),
+                                                 depth + 1))
+        subsystems = doc.get("subsystems")
+        if isinstance(subsystems, dict):  # [subsystems.<name>] tables
+            subsystems = [dict(table, name=name)
+                          for name, table in subsystems.items()
+                          if isinstance(table, dict)]
+        for entry in subsystems if isinstance(subsystems, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            node, owns = entries.get(entry.get("name"), (None, False))
+            if isinstance(entry.get("path"), str):
+                node, owns = self.subsystem_file(
+                    os.path.join(here, entry["path"]))
+            defaults = entry.get("defaults")
+            if isinstance(defaults, str):
+                owns = owns or self.subsystem_file(
+                    os.path.join(here, defaults))[1]
+            owns = owns or _owns_outputs(entry)
+            if isinstance(entry.get("node"), str):
+                node = entry["node"]
+            entries[entry.get("name")] = (node, owns)
+        return entries
+
+
+def _repository_root(workspace, path):
+    """The root of the Bazel repository `path` is in: the nearest directory
+    up to `workspace` holding a MODULE.bazel (or REPO.bazel, WORKSPACE)."""
+    directory = os.path.dirname(path)
+    while (os.path.commonpath([workspace, directory]) == workspace and
+           directory != workspace):
+        if any(os.path.isfile(os.path.join(directory, marker))
+               for marker in REPOSITORY_MARKERS):
+            return directory
+        directory = os.path.dirname(directory)
+    return workspace
+
+
+def output_owners(workspace, files=()):
+    """{real path of a node package: True} for every package a subsystem
+    in a TOML config (`files` when given, else every `.toml` under
+    `workspace`) runs with a motor, digital output or PWM output: in a
+    subsystem file, its `[subsystem] defaults` file, a `[subsystems.<name>]`
+    table, or a `[[subsystems]]` entry (its `path`, `defaults` and `node`,
+    after the config's `include`s). A label names a package of the
+    config's own Bazel repository, or with `@talos//` of `workspace`."""
+    workspace = os.path.abspath(workspace)
+    if files:
+        tomls = [os.path.join(workspace, f) for f in files
+                 if f.endswith(".toml")]
+    else:
+        tomls = []
+        for directory, dirs, names in os.walk(workspace):
+            dirs[:] = [d for d in dirs if not d.startswith((".", "bazel-"))
+                       and d not in ("node_modules", "third_party")]
+            tomls += [os.path.join(directory, f) for f in names
+                      if f.endswith(".toml")]
+    configs = _Configs()
+    owners = {}
+    for path in tomls:
+        found = [configs.subsystem_file(path)]
+        found += configs.robot_config(path).values()
+        for node, owns in found:
+            match = CONFIG_LABEL.fullmatch(node or "")
+            if not owns or not match:
+                continue
+            root = (workspace if match.group(1) else
+                    _repository_root(workspace, path))
+            owners[os.path.realpath(os.path.join(root, match.group(2)))] = True
+    return owners
+
+
+def config_role(role, package, owners):
+    """The stricter of the sources' `role` and the config's: a package a
+    config runs with an output is an actuator. A fixture stays one, and so
+    does a hosted Python package, which the C++ package it wraps answers
+    for."""
+    if role in (FIXTURE, "hosted"):
+        return role
+    return "actuator" if owners.get(os.path.realpath(package)) else role
+
+
 def default_roots(files):
     """The roots checked when no PATH is given: NON_ROBOT_ROOTS and the
     in-tree robots among the tracked `files`."""
@@ -674,11 +851,13 @@ def targets(workspace, paths, files=()):
     `paths`, or with none for default_roots(files); a package of testonly
     nodes (is_fixture) is listed with FIXTURE."""
     found, seen = [], set()
+    owners = output_owners(workspace, files)
     for path in paths or default_roots(files):
         full = os.path.join(workspace, path)
         if os.path.isfile(full):
-            found.append((full, infer_role(
-                package_sources(os.path.dirname(full)))))
+            package = os.path.dirname(full)
+            found.append((full, config_role(
+                infer_role(package_sources(package)), package, owners)))
         elif os.path.isdir(full):
             for package in node_packages(workspace, full):
                 key = os.path.realpath(package)
@@ -688,7 +867,8 @@ def targets(workspace, paths, files=()):
                 if is_fixture(package):
                     found.append((package, FIXTURE))
                     continue
-                role = infer_role(package_sources(package))
+                role = config_role(infer_role(package_sources(package)),
+                                   package, owners)
                 # A test in another language than the package's nodes (a
                 # Python test of a C++ node's binding) is not a node test.
                 languages = node_languages(package)

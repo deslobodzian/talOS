@@ -68,6 +68,14 @@ class CheckNodeMatrixTest(unittest.TestCase):
                 # examples/superstructure: the Motor is the block's.
                 (["talos::mechanisms::PositionMechanism lift_;\n"],
                  "actuator"),
+                # C++ that names the device without `talos::` in front.
+                (["using namespace talos;\nMotor motor_;\n"], "actuator"),
+                (["namespace t = talos;\nt::PwmOutput light_;\n"],
+                 "actuator"),
+                (["using talos::DigitalOutput;\nDigitalOutput gate_;\n"],
+                 "actuator"),
+                (["using namespace talos;\nMotorState state_;\n"],
+                 "observer"),
                 # talOS/teleop writes its lanes through the framework hooks.
                 (["arming_{talos::detail::TargetAccess::open_arming(node)}"],
                  "producer"),
@@ -509,6 +517,73 @@ class CheckNodeMatrixTest(unittest.TestCase):
                     "actuator",
                     lambda name: cpp if name == "node_test.cc" else None,
                 )
+
+    # REQ-SAFE-07: a node whose subsystem config owns a motor, digital or
+    # PWM output is an actuator (ARCHITECTURE.md "The tick"), however its
+    # sources spell the device, so it needs all twelve cases, not the
+    # observer's four.
+    def test_a_config_that_owns_an_output_makes_the_node_an_actuator(self):
+        names = check_node_matrix.CASES["observer"]
+        observer_cases = "".join(f"TEST(Arm, {name}) {{}}\n"
+                                 for name in names.values())
+        manifest = ('[[subsystems]]\nname = "arm"\n'
+                    'path = "subsystems/arm.toml"\n')
+        for source, section, role in (
+                # A spelling the source scan does not read as talos::Motor.
+                ("using namespace talos;\nclass Arm {\n  Motor motor_;\n};\n",
+                 '[motors.lift]\ntype = "TalonFX"\n', "actuator"),
+                ('#include "bot/common/held.h"\nHeld held_;\n',
+                 '[pwm_outputs.light]\nchannel = 0\n', "actuator"),
+                ('#include "bot/common/held.h"\nHeld held_;\n',
+                 '[digital_outputs.gate]\nchannel = 1\n', "actuator"),
+                # A config with no output leaves the sources' role.
+                ('#include "bot/common/held.h"\nHeld held_;\n',
+                 '[sensors.gyro]\ntype = "Pigeon2"\n', "observer"),
+                ("talos::TargetLane<M> lane_;\n", "", "producer")):
+            with self.subTest(source=source, section=section), \
+                    tempfile.TemporaryDirectory() as root:
+                for path, text in (
+                        ("bot/arm/BUILD", 'talos_cc_node(name = "node")\n'),
+                        ("bot/arm/arm.h", source),
+                        ("bot/arm/node_test.cc", observer_cases),
+                        ("bot/config/robot.toml", manifest),
+                        ("bot/config/subsystems/arm.toml",
+                         '[subsystem]\nname = "arm"\n'
+                         'node = "//bot/arm:node"\n' + section)):
+                    os.makedirs(os.path.dirname(os.path.join(root, path)),
+                                exist_ok=True)
+                    with open(os.path.join(root, path), "w",
+                              encoding="utf-8") as f:
+                        f.write(text)
+                test = os.path.join(root, "bot", "arm", "node_test.cc")
+                self.assertEqual(check_node_matrix.targets(root, ["bot"]),
+                                 [(test, role)])
+                self.assertEqual(
+                    check_node_matrix.targets(root, ["bot/arm/node_test.cc"]),
+                    [(test, role)])
+                with mock.patch.dict(os.environ,
+                                     {"BUILD_WORKSPACE_DIRECTORY": root}), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(check_node_matrix.main(["bot"]),
+                                     1 if role != "observer" else 0)
+
+    # REQ-SAFE-07: a C++ matrix test that skips before it asserts anything
+    # proves nothing, as a skipped Python test does not; a skip taken only
+    # under a condition, or a case declared n/a with its reason, stands.
+    def test_a_cpp_test_that_always_skips_counts_as_missing(self):
+        names = check_node_matrix.CASES["observer"]
+        rest = "".join(f"TEST(Obs, {names[case]}) {{}}\n" for case in (3, 9))
+        for first, expected in (
+                ("TEST_F(Obs, PublishesFromALiveInput) {\n"
+                 "  GTEST_SKIP() << \"later\";\n}\n", [1, 12]),
+                ("TEST(Obs, PublishesFromALiveInput) { GTEST_SKIP(); }\n"
+                 "// matrix: n/a 1 (publishes nothing of its own)\n", [12]),
+                ("TEST_P(Obs, PublishesFromALiveInput) {\n"
+                 "  if (!Supported()) GTEST_SKIP();\n  Run();\n}\n", [12])):
+            with self.subTest(first=first):
+                _, result = check_node_matrix.check(first + rest, "cpp",
+                                                    "observer")
+                self.assertEqual(sorted(missing(result)), expected)
 
 
 if __name__ == "__main__":
