@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cfenv>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -990,6 +991,52 @@ TEST(Capture, LinuxControlsRejectNonFiniteAndHugeFiniteValues) {
   }
 }
 #endif
+// AVFoundation's PTS age, in double seconds, is accepted in [0 s, 5 s) and
+// mapped back from the node clock read after the host clock; anything else
+// falls back to the node clock read when the frame was built. Every age here
+// is exactly representable (0, 2^-30, 1/4, 5 - 2^-50, 5, the smallest
+// subnormal), so each expected nanosecond is exact.
+TEST(Capture, AVFoundationPresentationAgeWindowHoldsAtBothEnds) {
+  constexpr int64_t kNodeNowNs = 10'000'000'000;
+  constexpr int64_t kNodeDeliveryNs = 9'990'000'000;
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  const struct {
+    const char* what;
+    bool host_mapped;
+    double age_s;
+    std::optional<int64_t> capture_time_ns;  // nullopt: falls back.
+  } cases[] = {
+      {"same instant", true, 0.0, kNodeNowNs},
+      // 2^-30 s is 0.93 ns: the product truncates, it does not round.
+      {"under 1 ns", true, 0x1p-30, kNodeNowNs},
+      {"quarter second", true, 0.25, kNodeNowNs - 250'000'000},
+      // (5 - 2^-50) * 1e9 rounds to 5e9 - 2^-20, which truncates.
+      {"just under 5 s", true, std::nextafter(5.0, 0.0),
+       kNodeNowNs - 4'999'999'999},
+      {"5 s", true, kMaxAVFoundationPresentationAgeS, std::nullopt},
+      {"PTS one step ahead", true, -std::numeric_limits<double>::denorm_min(),
+       std::nullopt},
+      {"NaN", true, kNan, std::nullopt},
+      {"+inf", true, kInf, std::nullopt},
+      {"-inf", true, -kInf, std::nullopt},
+      {"no host mapping", false, 0.25, std::nullopt},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.what);
+    const auto r = ResolveAVFoundationTimestamp(c.host_mapped, c.age_s,
+                                                kNodeNowNs, kNodeDeliveryNs);
+    if (c.capture_time_ns) {
+      EXPECT_EQ(r, (AVFoundationResolvedTimestamp{
+                       *c.capture_time_ns, TimestampKind::kPresentation,
+                       TimestampMappingQuality::kInterpolated}));
+    } else {
+      EXPECT_EQ(r, (AVFoundationResolvedTimestamp{
+                       kNodeDeliveryNs, TimestampKind::kDelivery,
+                       TimestampMappingQuality::kEstimated}));
+    }
+  }
+}
 TEST(Capture, FrameDurationIsOneTheRangeAccepts) {
   // An Arducam OV9281 (UVC) reports single-rate ranges through AVFoundation,
   // measured: 1 / fps itself (1000 / 60000) is refused with an exception.
