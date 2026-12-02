@@ -47,7 +47,8 @@ inline constexpr uint32_t kMaxGamePieces = 640;
 
 // How many gateway ticks of `period_us` apart /sim/telemetry/pieces is
 // written: round(50 ms / period), at least 1, so 10 at a 5 ms tick (20 Hz)
-// and 16.7 to 25 Hz over the gateway's 1 to 20 ms periods.
+// and 16.7 to 23.3 Hz (period 14286 us, every 3rd tick) over the gateway's
+// 1 to 20 ms periods.
 constexpr uint32_t PiecesEveryTicks(uint32_t period_us) {
   if (period_us == 0) return 1;
   const uint64_t every =

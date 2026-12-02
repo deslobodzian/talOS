@@ -68,7 +68,7 @@ hang below it), in body order: on `rebuilt_2026` its 504 FUEL, piece *k* being `
 flat carpet none. A field of more than 640, or of pieces whose first geoms'
 bounding radii differ, is refused, naming the count or two of the bodies.
 On the first tick and every round(50 ms / `[robot] period_us`)-th after it
-(every 10th, 20 Hz, at 5 ms; 16.7 to 25 Hz over the gateway's 1 to 20 ms
+(every 10th, 20 Hz, at 5 ms; 16.7 to 23.3 Hz over the gateway's 1 to 20 ms
 periods; `PiecesEveryTicks`), the program writes `/sim/telemetry/pieces`
 (`sim.GamePieces`): `sample_time_ns` as `/sim/state/match`'s, the count,
 the radius, each piece's body position (MuJoCo's `xpos`, as `float`) in the
