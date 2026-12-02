@@ -428,6 +428,8 @@ py_test(
     srcs = [
         "check_wire_byte_order.py",
         "check_wire_byte_order_test.py",
+        # Its notion of a test source.
+        "lint_test_time.py",
     ],
     legacy_create_init = False,
     main = "check_wire_byte_order_test.py",

@@ -14,21 +14,28 @@ so this reads the codec sources instead:
 
 - In each codec file tools/wire_codecs.txt lists, outside comments and
   string literals, no construct that exposes or reorders an object's bytes:
-  `memcpy`, `memmove`, `reinterpret_cast`, a pointer `static_cast` to a
-  byte, char or void pointer, `std::as_bytes`, `start_lifetime_as`,
+  `memcpy`, `memmove`, `reinterpret_cast`, a pointer `static_cast` or a
+  C-style cast to a byte, char or void pointer (`(const uint8_t*)&h`),
+  `std::as_bytes`, `std::as_writable_bytes`, `start_lifetime_as`,
   `union`, byte swaps (`byteswap`, `__builtin_bswap*`, `hton*`/`ntoh*`,
   `htole*`, `be*toh`, ...), `std::endian`; and `std::bit_cast` only to a
   16-, 32- or 64-bit integer, `float` or `double` (`bit_cast<uint64_t>` of
   a double and back give the IEEE-754 bits as an integer value, which the
   shifts then write: no byte order enters). The lint reads text, not
-  types, so a `bit_cast` to an integer from a struct of that size passes.
+  types, so a `bit_cast` to an integer from a struct of that size passes,
+  and so does a copy made through a helper defined outside the listed
+  files (`CopyObject(out, h)` wrapping `memcpy`), which only the list's
+  review sees.
   A line the list exempts copies bytes that are already wire bytes (a
   string, a chunk of the serialized config, the persisted file's magic, the
   ACK's reason text), each with its reason and its exact number of hits; an
   exemption that no longer matches that number is reported too.
 - Every source that uses those helpers outside a test is listed, so
   a new codec is checked from its first line; a listed file that is gone is
-  reported.
+  reported. A test is a test source or helper by name (`*_test.cc`,
+  `test.cc`, `testing.h`, `*_test_support.h`, ...: lint_test_time's rules)
+  or a file under a `test`, `tests` or `testdata` directory, not any name
+  holding "test".
 
 Prints one line per finding and exits 1 when there is any. CI's lint job and
 tools/prepush.sh run it through tools/source_lints.sh.
@@ -37,6 +44,11 @@ tools/prepush.sh run it through tools/source_lints.sh.
 import os
 import re
 import sys
+
+try:  # under Bazel the workspace root is on sys.path
+    from tools import lint_test_time
+except ModuleNotFoundError:  # python3 tools/<script>.py: tools/ is sys.path[0]
+    import lint_test_time
 
 LIST = "tools/wire_codecs.txt"
 
@@ -54,6 +66,10 @@ HOST_REPRESENTATION = re.compile(
     r"bswap_\d+|_byteswap_\w+|OSSwap\w+|"
     r"hton[ls]|ntoh[ls]|htobe\d+|htole\d+|be\d+toh|le\d+toh)\b"
     r"|\bstd::endian\b"
+    # A C-style cast to a byte, char or void pointer: `(const uint8_t*)&h`.
+    r"|\(\s*(?:const\s+)?(?:volatile\s+)?"
+    r"(?:void|char|unsigned\s+char|signed\s+char|std::byte|u?int8_t|"
+    r"std::u?int8_t)\s*(?:const\s*)?\*\s*\)"
     r"|\bstatic_cast\s*<\s*(?:const\s+)?(?:volatile\s+)?"
     r"(?:void|char|unsigned\s+char|signed\s+char|std::byte|u?int8_t|"
     r"std::u?int8_t)\s*(?:const\s*)?\*")
@@ -192,9 +208,18 @@ def check(read, sources):
     return problems
 
 
+# Directories that hold only tests and their data.
+TEST_DIRECTORIES = frozenset({"test", "tests", "testdata"})
+
+
 def is_test_source(path):
-    name = os.path.basename(path)
-    return "test" in name or "fuzz" in name
+    """A test or test helper by the repository's naming
+    (lint_test_time: `*_test.cc`, `test.cc`, `testing.h`,
+    `*_test_support.h`, ...) or in a test directory; a name that merely
+    holds "test" (`latest_state_wire.cc`) is not one."""
+    return (lint_test_time.is_test_source(path)
+            or lint_test_time.is_test_helper(path)
+            or bool(TEST_DIRECTORIES & set(path.split("/")[:-1])))
 
 
 def non_test_sources(roots=SEARCH_ROOTS):
@@ -203,8 +228,7 @@ def non_test_sources(roots=SEARCH_ROOTS):
             for name in files:
                 path = os.path.join(directory, name).replace(os.sep, "/")
                 if (name.endswith(SOURCE_SUFFIXES)
-                        and not is_test_source(path)
-                        and "/test/" not in path):
+                        and not is_test_source(path)):
                     yield path
 
 

@@ -57,6 +57,13 @@ class CheckWireByteOrderTest(unittest.TestCase):
             "Put(out, std::byteswap(value));",
             "if constexpr (std::endian::native == std::endian::big) {}",
             "union Overlay { uint64_t u; uint8_t b[8]; };",
+            # C-style casts of an object's address to a byte pointer.
+            "const auto* p = (const uint8_t*)&hdr;",
+            "std::copy_n((const char*)&d, 8, o);",
+            "auto* p = (unsigned char *) &value;",
+            "Put((const void*)(&h), sizeof h);",
+            "auto* p = (std::byte*)&h;",
+            "auto bytes = std::as_writable_bytes(std::span{&h, 1});",
         ]
         for line in cases:
             with self.subTest(line=line):
@@ -95,8 +102,27 @@ class CheckWireByteOrderTest(unittest.TestCase):
             run(files, sources=list(files)),
             ["talOS/y/new_codec.cc: uses a wire byte helper but is not in "
              "tools/wire_codecs.txt"])
-        self.assertTrue(lint.is_test_source("talOS/y/codec_fuzz_test.cc"))
-        self.assertFalse(lint.is_test_source("talOS/y/new_codec.cc"))
+
+    # REQ-CONTRACT-03: a source is a test by its name's suffix or a test
+    # directory, not by holding "test" or "fuzz" anywhere in its name, so a
+    # codec named latest_state_wire.cc must be listed like any other.
+    def test_only_a_test_source_escapes_the_list(self):
+        for path, test in (
+                ("talOS/y/codec_fuzz_test.cc", True),
+                ("talOS/y/codec_test.cc", True),
+                ("talOS/rtms/test.cc", True),
+                ("talOS/y/gateway_test_support.h", True),
+                ("talOS/y/udp_test_helpers.h", True),
+                ("talOS/y/testing.h", True),
+                ("talOS/telemetry/tests/frame.cc", True),
+                ("talOS/y/testdata/node.cc", True),
+                ("talOS/y/new_codec.cc", False),
+                ("talOS/y/latest_state_wire.cc", False),
+                ("talOS/y/attestation.cc", False),
+                ("talOS/y/fuzzy_match.h", False),
+                ("talOS/contest/codec.cc", False)):
+            with self.subTest(path=path):
+                self.assertEqual(lint.is_test_source(path), test)
 
 
 if __name__ == "__main__":
