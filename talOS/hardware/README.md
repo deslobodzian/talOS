@@ -353,15 +353,30 @@ message. Rejections before backend configuration need not populate it.
 
 ## Supported Hardware Requests
 
-| Mode | Demand | Feedforward |
-|---|---|---|
-| Neutral | Ignored | Zero |
-| Duty cycle | -1 to +1 | Zero |
-| Voltage | Volts | Zero |
-| Velocity | Mechanism rotations/second | Volts |
-| Position | Mechanism rotations | Volts |
-| Motion Magic position | Mechanism rotations | Volts |
-| Torque current | Stator amperes, within ±`max_torque_current_a` | Zero |
+| Mode | Demand | Demand bound | Feedforward |
+|---|---|---|---|
+| Neutral | Ignored | none | Zero |
+| Duty cycle | Fraction of output | ±1 | Zero |
+| Voltage | Volts | ±`max_voltage` | Zero |
+| Velocity | Mechanism rotations/second | ±`max_velocity_rps` | Volts, ±`max_voltage` |
+| Position | Mechanism rotations | `reverse_limit_rot` to `forward_limit_rot` when `soft_limits`, else none | Volts, ±`max_voltage` |
+| Motion Magic position | Mechanism rotations | as Position | Volts, ±`max_voltage` |
+| Torque current | Stator amperes | ±`max_torque_current_a` | Zero |
+
+`Gateway::Accept` holds every motor's request to its row and neutralizes
+the motor (not clamps it) when the request breaks it: a non-finite demand
+or feedforward, a demand outside its bound, a feedforward above
+`max_voltage` in magnitude, or a nonzero feedforward where the row says
+zero. Each such motor counts in `neutralized_motor_count`, and the other
+motors of the command apply. A gain slot above 2, an unknown mode or a
+motor id out of manifest order instead rejects the whole command
+(`rejected_command_count`). A node's motor cannot normally reach these
+bounds: the devices layer clamps its demand and feedforward to the same
+limits of the same configuration before the flush, and its setters carry no
+feedforward where the row says zero
+([the tick](../../ARCHITECTURE.md#the-tick); `Motor::clamped_count()`), so
+the gateway's check catches a command built outside `talOS/devices` or one
+the devices layer got wrong.
 
 Each closed-loop request selects gain slot 0, 1, or 2. Drive motors use rotor
 feedback divided by the configured mechanism ratio. Steering uses
@@ -548,7 +563,8 @@ Commands echo the gateway's boot ID, epoch, and poll timestamp. Expiry is checke
 using only the gateway clock, so it does not assume synchronized host clocks.
 Duplicate/reordered command sequences, old sessions, expired observations, and
 structural errors reject the whole command. Non-finite or out-of-range motor
-demands/feedforward, and a torque-current request the motor's configuration
+demands/feedforward ([bounds](#supported-hardware-requests)), and a
+torque-current request the motor's configuration
 does not allow (above), neutralize only that motor. Per-boot counters report refused
 commands, neutralized motors, apply failures, and device resets. The refused
 count omits two refusals of an all-neutral command (every motor neutral with
