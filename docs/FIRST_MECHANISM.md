@@ -50,8 +50,11 @@ Next:
 `--standalone DIR` is relative to the directory you run `bazel` from. The
 tool refuses a directory inside the talOS checkout, one that already holds
 files, and a name that breaks the [naming rules](../talOS/NAMING.md#nodes);
-it runs no git command (`git init` when you want history; the repository's
-`README.md` says how to hold talOS as a git submodule instead).
+it does not create, commit to or change a git repository. Its one git
+command, `git ls-files` in the talOS checkout, lists what the copy's source
+(below) tracks; where talOS is not a git checkout or git is missing, it
+copies without that check. `git init` when you want history; the
+repository's `README.md` says how to hold talOS as a git submodule instead.
 
 The repository is a copy of talOS's
 [`examples/robot_repo`](../examples/robot_repo/README.md), the robot
