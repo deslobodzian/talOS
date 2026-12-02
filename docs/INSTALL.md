@@ -151,9 +151,14 @@ MuJoCo's C++ (its thread pool) and all of talOS stay instrumented
 
 Tests loading native libraries into an uninstrumented Python process via ctypes
 carry `no_asan` and `no_tsan`, with the reason beside each BUILD tag.
-`talOS/launcher` session tests that time fork-heavy launches carry
-`no_macos_sanitizer`: under macOS ASan/TSan one `fork()` costs about 30/375 ms,
-so their windows cannot hold. The nightly macOS sanitizer legs filter that tag (locally, add
+`no_macos_sanitizer`, with its reason beside each BUILD tag, marks a test the
+hosted macOS sanitizer runner cannot hold: tests that spawn many processes
+(`talOS/launcher` session tests, `//talOS/launcher:spawn_guardian_test`,
+`//studio/bridge:registration_test`), since under macOS ASan/TSan one `fork()`
+costs about 30/375 ms; `//studio/bridge:integration_test`, whose `vmmap` of
+the instrumented bridge outruns its bound; and every test gated on
+`//talOS/process:host_qualification`, by rule
+([TESTING.md §6.7](TESTING.md#6-time-and-determinism)). The nightly macOS sanitizer legs filter that tag (locally, add
 `--test_tag_filters=-no_asan,-no_macos_sanitizer` or the `tsan` equivalent);
 the Linux legs run them. No
 project-code sanitizer findings are suppressed. Linux `metal` tests exercise CPU

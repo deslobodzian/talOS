@@ -1374,6 +1374,26 @@ cc_test(
     ],
 )
 
+# REQ-SAFE-30, REQ-OPS-11, REQ-OPS-33: SpawnProcess's guardian closes every
+# inherited descriptor before SpawnProcess returns. Integration lane: 60
+# spawns of /bin/sh, two fork()s each (1.3 s plain).
+cc_test(
+    name = "spawn_guardian_test",
+    size = "small",
+    srcs = ["spawn_guardian_test.cc"],
+    tags = [
+        "integration",
+        # Under macOS TSan a fork costs about 375 ms: the 60 spawns took
+        # 49-55 s of the 60 s small limit on the hosted runner. The Linux
+        # sanitizer legs still run this test.
+        "no_macos_sanitizer",  # 60 spawns at ~375 ms per fork under macOS TSan
+    ],
+    deps = [
+        ":spawn",
+        "@googletest//:gtest_main",
+    ],
+)
+
 # Edge-case regression tests for SpawnFailed exit propagation, RefuseLaunch
 # stdout draining and session lock refresh, StudioBridge::Finish exit_code,
 # and PublishedEndpoints with zero runtime sources (REQ-OPS-06, REQ-OPS-08,

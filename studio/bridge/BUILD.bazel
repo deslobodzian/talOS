@@ -251,6 +251,11 @@ py_test(
     tags = [
         "integration",
         "local",
+        # Under macOS TSan `vmmap` against the instrumented bridge outran its
+        # 15 s bound in every failing run, and the bridge, waking half as
+        # often, starves the pieces ratio. The Linux sanitizer legs still run
+        # this test.
+        "no_macos_sanitizer",  # vmmap on a TSan process exceeds its 15 s bound
     ],
     deps = [
         ":bridge_client",
@@ -343,6 +348,11 @@ cc_test(
     tags = [
         "integration",
         "local",
+        # About 25 spawns of the instrumented studio_bridge at 1.2-1.5 s each
+        # under macOS TSan (CliEqualsFlagsAndEmptyConfigValidation alone took
+        # 30-38 s of the 60 s small limit on the hosted runner). The Linux
+        # sanitizer legs still run this test.
+        "no_macos_sanitizer",  # ~25 bridge spawns at 1.2-1.5 s under macOS TSan
     ],
     deps = [
         "//talOS/events:events_core",
