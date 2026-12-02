@@ -38,6 +38,26 @@ def missing(result):
             if status == "missing"}
 
 
+def observer_case(text, files=(), lang="cpp", case=1):
+    """The status of `case` of an observer's test file `text`, checked at
+    pkg/node_test.<cc|py> of a workspace holding `files` ({path relative
+    to the workspace: text}), with Sources following its includes and
+    imports."""
+    with tempfile.TemporaryDirectory() as tmp:
+        workspace = os.path.join(tmp, "ws")
+        test = os.path.join("pkg", "node_test." + ("py" if lang == "py"
+                                                   else "cc"))
+        for path, content in (*dict(files).items(), (test, text)):
+            full = os.path.normpath(os.path.join(workspace, path))
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(content)
+        _, result = check_node_matrix.check(
+            text, lang, "observer", path=os.path.join(workspace, test),
+            sources=check_node_matrix.Sources(workspace))
+    return result[case][0]
+
+
 class CheckNodeMatrixTest(unittest.TestCase):
     def test_every_scaffold_has_its_whole_matrix(self):
         # The templates are the matrix's reference: each generated test file
@@ -792,6 +812,133 @@ class CheckNodeMatrixTest(unittest.TestCase):
                   "        assert True\n")
         _, result = check_node_matrix.check(set_up, "py", "observer")
         self.assertIn(1, missing(result))
+
+    # REQ-SAFE-07: a C++ case whose assertions are in a helper of another
+    # file counts only when a quoted #include the test reaches resolves to
+    # the file holding that helper's body and the body asserts; a helper
+    # the lint cannot find, or one a name match alone would pick, is still
+    # missing.
+    def test_a_cpp_helper_of_an_included_file_counts_only_when_followed(
+            self):
+        case = "TEST(Obs, PublishesFromALiveInput) { Enable(); Check(); }\n"
+        asserting = "inline void Check() { EXPECT_TRUE(Published()); }\n"
+        silent = "inline void Check() { Publish(); }\n"
+        for why, head, files, counts in (
+                ("its header", '#include "pkg/check.h"\n',
+                 {"pkg/check.h": asserting}, True),
+                ("its header beside the test", '#include "check.h"\n',
+                 {"pkg/check.h": asserting}, True),
+                ("two hops: a header's helper calls another header's",
+                 '#include "pkg/a.h"\n',
+                 {"pkg/a.h": '#include "pkg/b.h"\n'
+                             "inline void Check() { Inner(); }\n",
+                  "pkg/b.h": "inline void Inner() { ASSERT_TRUE(Ok()); }\n"},
+                 True),
+                ("two hops: the helper in a header's header",
+                 '#include "pkg/a.h"\n',
+                 {"pkg/a.h": '#include "pkg/check.h"\n',
+                  "pkg/check.h": asserting}, True),
+                ("a helper that asserts nothing", '#include "pkg/check.h"\n',
+                 {"pkg/check.h": silent}, False),
+                ("a helper that asserts a literal truth",
+                 '#include "pkg/check.h"\n',
+                 {"pkg/check.h":
+                  "inline void Check() { EXPECT_TRUE(true); }\n"}, False),
+                ("a helper that always skips", '#include "pkg/check.h"\n',
+                 {"pkg/check.h": "inline void Check() { GTEST_SKIP();\n"
+                                 "  EXPECT_TRUE(Ok()); }\n"}, False),
+                ("the same name in two included headers, one asserting",
+                 '#include "pkg/a.h"\n#include "pkg/b.h"\n',
+                 {"pkg/a.h": asserting, "pkg/b.h": silent}, False),
+                ("the asserting one in a header it does not include",
+                 '#include "pkg/b.h"\n',
+                 {"pkg/a.h": asserting, "pkg/b.h": silent}, False),
+                ("the test file's own helper of that name",
+                 '#include "pkg/check.h"\nvoid Check() { Publish(); }\n',
+                 {"pkg/check.h": asserting}, False),
+                ("the test file's own asserting helper, a header's of that "
+                 "name not", '#include "pkg/check.h"\n' + asserting,
+                 {"pkg/check.h": silent}, True),
+                ("a declaration, its body in a source file",
+                 '#include "pkg/check.h"\n',
+                 {"pkg/check.h": "void Check();\n",
+                  "pkg/check.cc": "void Check() { EXPECT_TRUE(Ok()); }\n"},
+                 False),
+                ("an include that resolves to no file",
+                 '#include "pkg/gone.h"\n', {"pkg/check.h": asserting},
+                 False),
+                ("a commented-out include", '// #include "pkg/check.h"\n',
+                 {"pkg/check.h": asserting}, False),
+                ("an include under a condition the lint cannot decide",
+                 '#ifdef TALOS_CHECKS\n#include "pkg/check.h"\n#endif\n',
+                 {"pkg/check.h": asserting}, False),
+                ("a header outside the workspace", '#include "../../out.h"\n',
+                 {"../out.h": asserting}, False)):
+            with self.subTest(why):
+                status = observer_case(head + case, files)
+                self.assertEqual(status == "present", counts)
+
+    # REQ-SAFE-07: a Python case whose assertions are in a function of
+    # another module counts only when a module-level import resolves to
+    # that module's file and the function there asserts and does not skip.
+    def test_a_python_helper_of_an_imported_module_counts_only_when_followed(
+            self):
+        asserting = {"pkg/helpers.py": "def check(case):\n"
+                                       "    case.assertTrue(case.published)\n"}
+        for why, imports, call, files, counts in (
+                ("from-import", "from pkg.helpers import check",
+                 "check(self)", asserting, True),
+                ("aliased", "from pkg.helpers import check as verify",
+                 "verify(self)", asserting, True),
+                ("a module from its package", "from pkg import helpers",
+                 "helpers.check(self)", asserting, True),
+                ("import as", "import pkg.helpers as h", "h.check(self)",
+                 asserting, True),
+                ("a dotted import", "import pkg.helpers",
+                 "pkg.helpers.check(self)", asserting, True),
+                ("a relative import", "from .helpers import check",
+                 "check(self)", asserting, True),
+                ("two hops", "from pkg.helpers import check", "check(self)",
+                 {"pkg/helpers.py": "from pkg.inner import inner\n"
+                                    "def check(case):\n    inner(case)\n",
+                  "pkg/inner.py": "def inner(case):\n"
+                                  "    assert case.published\n"}, True),
+                ("a function that asserts nothing",
+                 "from pkg.helpers import check", "check(self)",
+                 {"pkg/helpers.py": "def check(case):\n    case.step()\n"},
+                 False),
+                ("a function that asserts a literal truth",
+                 "from pkg.helpers import check", "check(self)",
+                 {"pkg/helpers.py": "def check(case):\n    assert True\n"},
+                 False),
+                ("a function that skips", "from pkg.helpers import check",
+                 "check(self)",
+                 {"pkg/helpers.py": "def check(case):\n"
+                                    "    case.skipTest('later')\n"
+                                    "    assert case.published\n"}, False),
+                ("the same name in a module it imports, asserting nothing",
+                 "from pkg.other import check", "check(self)",
+                 {**asserting, "pkg/other.py": "def check(case):\n"
+                                               "    pass\n"}, False),
+                ("an import that resolves to no file",
+                 "from pkg.gone import check", "check(self)", asserting,
+                 False),
+                ("a method of a class of the module",
+                 "from pkg import helpers", "helpers.Checker.check(self)",
+                 {"pkg/helpers.py": "class Checker:\n    def check(case):\n"
+                                    "        assert case.published\n"},
+                 False),
+                ("the file's own function of that name",
+                 "from pkg.helpers import check\n"
+                 "def check(case):\n    pass", "check(self)", asserting,
+                 False)):
+            with self.subTest(why):
+                text = (f"import unittest\n{imports}\n"
+                        "class ObsTest(unittest.TestCase):\n"
+                        "    def test_publishes_from_a_live_input(self):\n"
+                        f"        {call}\n")
+                status = observer_case(text, files, lang="py")
+                self.assertEqual(status == "present", counts)
 
     # REQ-SAFE-07: a C++ case counts only when a test of its name is
     # compiled on each host a talOS build runs on (Linux and macOS): one

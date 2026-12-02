@@ -401,13 +401,20 @@ and is never skipped: the part of it that runs (up to an unconditional
 `return`) holds an assertion (`EXPECT_*`, `ASSERT_*`, `FAIL`,
 `ADD_FAILURE`; in Python `assert`, an `assert*` or `fail` call, `raises`;
 an assertion of a literal truth, such as `EXPECT_TRUE(true)` or
-`assert True`, is none) or calls a function defined in the same file that
-does, and nothing disables it (`DISABLED_`) or always skips it (a
-`GTEST_SKIP` in a statement that runs whenever the body does, directly,
-through a function of the file, or in its fixture's `SetUp`; in Python a
-skip decorator, or a skip in the test, a function of the file it calls or
-its class's `setUp`). An assertion made only in another file's helper is
-not seen: such a case is missing. A C++ case
+`assert True`, is none) or calls a function that does, and nothing
+disables it (`DISABLED_`) or always skips it (a `GTEST_SKIP` in a
+statement that runs whenever the body does, directly, through a function it
+calls, or in its fixture's `SetUp`; in Python a skip decorator, or a skip
+in the test, a function it calls or its class's `setUp`). A function
+called is one of the test file, by name, or one whose body the lint finds
+in another file: in C++ a header a quoted `#include` of the test (or of a
+header it reaches) names, resolved from the including file's directory,
+its Bazel repository's root or the workspace, a name the test file defines
+being the test file's and one two headers define asserting only when both
+do; in Python a module-level function of a module a module-level import
+names. A helper it cannot find (an include or import that resolves to no
+workspace file, a declaration whose body is in a `.cc`, a method of an
+imported class) is not followed, and the case is missing. A C++ case
 counts only when a test of its name is compiled, and runs, on both Linux
 and macOS: the lint decides a preprocessor condition only when it is a
 literal (`#if 0`, `#if 1`) or tests the host's platform macro

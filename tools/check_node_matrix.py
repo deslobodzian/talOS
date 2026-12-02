@@ -18,14 +18,24 @@ for the cases its role requires, by the matrix's names (Python:
 test_<snake_case>). A test counts only when it asserts and is not skipped:
 the part of it that runs (up to an unconditional return) holds an assertion
 (C++: an `EXPECT_*`/`ASSERT_*` macro, `FAIL`, `ADD_FAILURE`; Python: an
-`assert`, an `assert*` or `fail` call, `raises`) or calls a function defined
-in the same file that does, matched by name; and nothing disables it (C++:
-`DISABLED_`) or always skips it (C++: a `GTEST_SKIP` in a statement that
-runs whenever the body does, directly, through a function of the file, or
-in its fixture's or a base fixture's SetUp; Python: a skip decorator on it
-or its class, or a skip in it, in a function of the file it calls, or in
-its class's setUp). An assertion of a literal truth (`EXPECT_TRUE(true)`,
-`ASSERT_FALSE(0)`, `assert True`, `assertTrue(True)`) is no assertion.
+`assert`, an `assert*` or `fail` call, `raises`) or calls a function that
+does; and nothing disables it (C++: `DISABLED_`) or always skips it (C++: a
+`GTEST_SKIP` in a statement that runs whenever the body does, directly,
+through a function it calls, or in its fixture's or a base fixture's SetUp;
+Python: a skip decorator on it or its class, or a skip in it, in a function
+it calls, or in its class's setUp). An assertion of a literal truth
+(`EXPECT_TRUE(true)`, `ASSERT_FALSE(0)`, `assert True`, `assertTrue(True)`)
+is no assertion. A function called is one of the file, matched by name, or
+one another file holds whose body the lint finds (`Sources`): C++, a
+function of a header a quoted `#include` of the test, or of a header it
+reaches, names, resolved from the including file's directory, then its
+Bazel repository's root, then the workspace (a name the test file defines
+is the test file's; one two headers define asserts only when both
+definitions do); Python, a module-level function of a module a
+module-level import names (`from m import f`, `import m` then `m.f`). An
+include or import that resolves to no file in the workspace, a declaration
+whose body is elsewhere, and a method of an imported class are not
+followed: such a case is missing.
 
 C++ is read on each host a talOS build runs on (HOSTS: Linux, macOS). A
 preprocessor condition is decided there when it is a literal (`#if 0`, `#if
@@ -41,7 +51,7 @@ case "may skip": counted for case 12 (MAY_SKIP), whose test a build that
 cannot count allocations skips, and printed as such; missing for every
 other case, since each guards a SAFE, CONTRACT or P0 row, which trace.py
 refuses to rest only on cases that may skip. A skip on a guarded line is
-read as compiled. Not seen: assertions only in another file's helpers; an
+read as compiled. Not seen: an
 assertion that cannot fail in any other way (`EXPECT_EQ(1, 1)`); and one
 after a conditional return (`if (x) return;`), which counts though it may
 never run. The lint narrows a test that proves nothing to these; whether a
@@ -235,6 +245,7 @@ CC_ALWAYS = re.compile(r"^if\s*(?:constexpr\s*)?\(\s*(?:true|1)\s*\)\s*$")
 # one of these macros (`#ifdef __linux__`, `#if !defined(__APPLE__)`).
 HOSTS = {"Linux": "__linux__", "macOS": "__APPLE__"}
 CC_DEFINED = re.compile(r"(!?)\s*defined\s*(?:\(\s*(\w+)\s*\)|\s+(\w+))")
+CC_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"\n]+)"')
 # A line's state on a host (_host_lines).
 CODE, GUARDED, DEAD = "code", "guarded", "dead"
 # Cases whose test may rest on a skip decided at run time: a build that
@@ -506,24 +517,37 @@ def _live(body):
     return body if end is None else body[:end]
 
 
-def _cpp_skips_and_asserts(functions):
-    """({names that always skip}, {names that assert}) among `functions`:
-    a function skips when its body takes a GTEST_SKIP, or calls a function
-    that skips, unconditionally; it asserts when the part of it that runs
-    holds an assertion or a call of a function that asserts, by name, to a
-    fixed point."""
+def _cpp_skips_and_asserts(units):
+    """({names that always skip}, {names that assert}) among the functions
+    of `units` ([{name: [body]}], the test file's first, then each file its
+    includes reach): a function skips when a body of it takes a GTEST_SKIP,
+    or calls a function that skips, unconditionally; it asserts when the
+    part of it that runs holds an assertion or a call of a function that
+    asserts, by name, to a fixed point. A name the test file defines is
+    the test file's; one only included files define asserts only when a
+    definition in each of them does, so of two headers' functions of one
+    name the one that asserts is not taken for the other."""
+    own = units[0]
+    definitions = {}
+    for functions in units:
+        for name, bodies in functions.items():
+            if functions is own or name not in own:
+                definitions.setdefault(name, []).append(bodies)
     skips, asserts = set(), set()
     changed = True
     while changed:
         changed = False
-        for name, bodies in functions.items():
-            for body in bodies:
-                if name not in skips and _skips(body, skips):
-                    skips.add(name)
-                    changed = True
-                if name not in asserts and _asserts(body, asserts):
-                    asserts.add(name)
-                    changed = True
+        for name, files in definitions.items():
+            if name not in skips and any(_skips(body, skips)
+                                         for bodies in files
+                                         for body in bodies):
+                skips.add(name)
+                changed = True
+            if name not in asserts and all(
+                    any(_asserts(body, asserts) for body in bodies)
+                    for bodies in files):
+                asserts.add(name)
+                changed = True
     return skips, asserts
 
 
@@ -613,11 +637,18 @@ def _fixtures(classes, skipping):
 def _cpp_file(raw, host):
     """What the analysis reads of one C++ file compiled on `host`, its
     comments and strings stripped: the lines compiled there (`sure`), and
-    those with the guarded ones (`maybe`), the functions of each, and the
-    classes of `maybe`."""
+    those with the guarded ones (`maybe`), the functions of each, the
+    classes of `maybe`, and its quoted `#include`s outside dead lines, each
+    with its line's state."""
     stripped = _strip_cpp_comments_and_strings(raw)
     states = _host_lines(stripped.split("\n"), host)
-    unit = {}
+    unit = {"includes": []}
+    for raw_line, line, state in zip(raw.split("\n"), stripped.split("\n"),
+                                     states):
+        include = CC_INCLUDE.match(raw_line)
+        # The stripped line keeps the directive unless it is commented.
+        if include and state != DEAD and "include" in line:
+            unit["includes"].append((include.group(1), state))
     for key, keep in (("sure", (CODE,)), ("maybe", (CODE, GUARDED))):
         unit[key] = _project(stripped, states, keep)
         unit[f"{key}_functions"] = _cpp_functions(unit[key])
@@ -625,27 +656,56 @@ def _cpp_file(raw, host):
     return unit
 
 
-def _host_cases(unit):
-    """({test name: why}, {guarded test names}) of a test file's _cpp_file
-    `unit` for one host. Listed: each test compiled there that asserts
-    (_cpp_skips_and_asserts) and is neither disabled (DISABLED_) nor always
-    skipped (its body takes a GTEST_SKIP, or calls a function that does, in
-    a statement that runs whenever the body runs, or its fixture's SetUp
-    does, a guarded line read as compiled); why is "" when nothing in it
-    may skip, else the first statement that may (a GTEST_SKIP, or a call of
-    a function with one, under a condition or a loop), or its fixture's
-    SetUp that may. A name listed with "" once is present. Guarded: the
-    tests compiled there only under a condition the lint cannot decide."""
-    _, asserts = _cpp_skips_and_asserts(unit["sure_functions"])
+def _cpp_units(text, path, sources, host):
+    """[_cpp_file] of the test file `text` and of each file its quoted
+    `#include`s reach (Sources.include) on `host`, the test file first. A
+    file reached only through a guarded include has no sure part."""
+    units, seen = [], set()
+
+    def visit(file_path, unit, certain):
+        units.append(unit if certain else dict(
+            unit, sure=" " * len(unit["sure"]), sure_functions={}))
+        if sources is None or file_path is None:
+            return
+        for name, state in unit["includes"]:
+            target = sources.include(file_path, name)
+            if target and target not in seen:
+                seen.add(target)
+                included = sources.cpp(target, host)
+                if included is not None:
+                    visit(target, included, certain and state == CODE)
+
+    if path is not None:
+        seen.add(os.path.realpath(path))
+    visit(path, _cpp_file(text, host), True)
+    return units
+
+
+def _host_cases(units):
+    """({test name: why}, {guarded test names}) of the test file, the first
+    of `units` (_cpp_units' for one host). Listed: each test compiled
+    there that asserts (_cpp_skips_and_asserts) and is neither disabled
+    (DISABLED_) nor always skipped (its body takes a GTEST_SKIP, or calls a
+    function that does, in a statement that runs whenever the body runs, or
+    its fixture's SetUp does, a guarded line read as compiled); why is ""
+    when nothing in it may skip, else the first statement that may (a
+    GTEST_SKIP, or a call of a function with one, under a condition or a
+    loop), or its fixture's SetUp that may. A name listed with "" once is
+    present.
+    Guarded: the tests compiled there only under a condition the lint
+    cannot decide."""
+    _, asserts = _cpp_skips_and_asserts(
+        [unit["sure_functions"] for unit in units])
     # A skip on a guarded line is read as compiled: always taken when its
     # statement runs whenever the body does.
-    skips, _ = _cpp_skips_and_asserts(unit["maybe_functions"])
-    may = _cpp_may_skip([unit["maybe_functions"]])
-    skipped = _fixtures(unit["maybe_classes"],
-                        lambda body: _skips(body, skips))
-    may_fixtures = _fixtures(unit["maybe_classes"],
+    skips, _ = _cpp_skips_and_asserts(
+        [unit["maybe_functions"] for unit in units])
+    may = _cpp_may_skip([unit["maybe_functions"] for unit in units])
+    classes = [c for unit in units for c in unit["maybe_classes"]]
+    skipped = _fixtures(classes, lambda body: _skips(body, skips))
+    may_fixtures = _fixtures(classes,
                              lambda body: _may_skip(body, may) is not None)
-    sure, maybe = unit["sure"], unit["maybe"]
+    sure, maybe = units[0]["sure"], units[0]["maybe"]
     cases = {}
     for match in CC_TEST.finditer(sure):
         suite, name = match.group(1), match.group(2)
@@ -669,17 +729,18 @@ def _host_cases(unit):
     return cases, guarded
 
 
-def _cpp_cases(text):
+def _cpp_cases(text, path=None, sources=None):
     """{test name: (status, why)} of the C++ tests `text` defines, read on
     each of HOSTS (_host_cases): "present" when on every host a test of
     that name runs and nothing in it may skip; "may skip", with why, when
     on every host one runs but may skip at run time; "missing", with why,
     when on some host none runs: none is compiled there, or only under a
     condition the lint cannot decide. A test that never runs is not
-    listed."""
+    listed. `path` and `sources` (Sources) let it follow includes."""
     found, guarded = {}, {}
     for host in HOSTS:
-        found[host], guarded[host] = _host_cases(_cpp_file(text, host))
+        found[host], guarded[host] = _host_cases(
+            _cpp_units(text, path, sources, host))
     cases = {}
     for name in set().union(*found.values(), *guarded.values()):
         absent = [host for host in HOSTS if name not in found[host]]
@@ -695,67 +756,115 @@ def _cpp_cases(text):
     return cases
 
 
-def _cpp_test_names(text):
+def _cpp_test_names(text, path=None, sources=None):
     """The C++ tests of `text` that run on every host (_cpp_cases), whether
     or not they may skip at run time."""
-    return {name for name, (status, _) in _cpp_cases(text).items()
-            if status != "missing"}
+    return {name for name, (status, _) in _cpp_cases(
+        text, path, sources).items() if status != "missing"}
 
 
-def _python_test_names(text):
-    """The Python `test_*` functions and methods `text` defines that assert
-    something and are not skipped. A test asserts when the part of it that
-    runs (up to a `return` among its own statements) holds an assert
-    statement, an assertion call (PY_ASSERTION_CALL) or a call of a function
-    of the file that asserts, by name, to a fixed point. It is skipped by a
-    skip decorator on it or its class, a skip call or `raise SkipTest` in
-    it or in a function of the file it calls, or in its class's setUp or
-    setUpClass. A def inside a docstring is no test."""
-    text = text.removeprefix("\ufeff")
-    try:
-        tree = ast.parse(text)
-    except SyntaxError as error:
-        raise MatrixError(f"cannot parse the file: {error}") from error
+def _py_literal_truth(node):
+    """`assert True`, `assertTrue(1)`, `assertFalse(False)`: an assertion
+    of a constant, which cannot fail."""
+    if isinstance(node, ast.Assert):
+        return isinstance(node.test, ast.Constant) and bool(node.test.value)
+    if not isinstance(node, ast.Call) or callee(node) not in (
+            "assertTrue", "assertFalse"):
+        return False
+    args = node.args
+    return (len(args) == 1 and isinstance(args[0], ast.Constant)
+            and bool(args[0].value) == (callee(node) == "assertTrue"))
+
+
+def _py_live(fn):
+    """Nodes of `fn` that run: its statements before its first top-level
+    return, outside nested functions and classes."""
+    for stmt in fn.body:
+        if isinstance(stmt, ast.Return):
+            break
+        yield stmt
+        if not isinstance(stmt, (*FUNCTION, ast.ClassDef)):
+            yield from own_nodes(stmt)
+
+
+def _dotted(node):
+    """`a.b.c` for a chain of names and attributes, else None."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _dotted(node.value)
+        return base and f"{base}.{node.attr}"
+    return None
+
+
+def _py_imports(tree, path, sources):
+    """({local name: (module file, function name)}, {local or dotted name:
+    module file}) of the module-level imports of `tree` (the file at
+    `path`) that Sources.module resolves: `from m import f [as g]`, `from p
+    import m [as n]` (a module), `import m [as n]`."""
+    functions, modules = {}, {}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                found = sources.module(path, alias.name)
+                if found:
+                    modules[alias.asname or alias.name] = found
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                local = alias.asname or alias.name
+                base = f"{node.module}." if node.module else ""
+                found = sources.module(path, base + alias.name, node.level)
+                if found:
+                    modules[local] = found
+                elif (found := sources.module(path, node.module or "",
+                                              node.level)):
+                    functions[local] = (found, alias.name)
+    return functions, modules
+
+
+def _py_analysis(tree, path=None, sources=None):
+    """(functions, skips, asserts, outside) of a parsed Python file: its
+    {name: [def]}, the names that skip (a skip call or `raise SkipTest`
+    among the statements that run, or a call of a function that skips)
+    and that assert (an assert statement or assertion call, not of a
+    literal truth, or a call of a function that asserts), by name in the
+    file and through the module-level imports Sources resolves (in a file
+    at `path`), to a fixed point; `outside(call)` is (asserts, skips) of
+    the imported function a call names, (False, False) for any other. A
+    name the file defines is the file's, never an import's."""
     functions = {}
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             functions.setdefault(node.name, []).append(node)
+    imported, modules = (_py_imports(tree, path, sources)
+                         if sources is not None and path is not None
+                         else ({}, {}))
 
-    def live(fn):
-        """Nodes of `fn` that run: its statements before its first
-        top-level return, outside nested functions and classes."""
-        for stmt in fn.body:
-            if isinstance(stmt, ast.Return):
-                break
-            yield stmt
-            if not isinstance(stmt, (*FUNCTION, ast.ClassDef)):
-                yield from own_nodes(stmt)
+    def outside(call):
+        name = _dotted(call.func)
+        if not name or name in functions:
+            return False, False
+        target = imported.get(name)
+        if target is None and "." in name:
+            prefix, attribute = name.rsplit(".", 1)
+            target = prefix in modules and (modules[prefix], attribute)
+        if not target:
+            return False, False
+        asserting, skipping = sources.summary(target[0])
+        return target[1] in asserting, target[1] in skipping
 
     skips, asserts = set(), set()
 
     def skipping(fn):
-        return any(_is_skip_node(n) or (isinstance(n, ast.Call)
-                                        and callee(n) in skips)
-                   for n in live(fn))
-
-    def literal_truth(node):
-        """`assert True`, `assertTrue(1)`, `assertFalse(False)`: an
-        assertion of a constant, which cannot fail."""
-        if isinstance(node, ast.Assert):
-            return (isinstance(node.test, ast.Constant)
-                    and bool(node.test.value))
-        if not isinstance(node, ast.Call) or callee(node) not in (
-                "assertTrue", "assertFalse"):
-            return False
-        args = node.args
-        return (len(args) == 1 and isinstance(args[0], ast.Constant)
-                and bool(args[0].value) == (callee(node) == "assertTrue"))
+        return any(_is_skip_node(n) or (isinstance(n, ast.Call) and (
+            callee(n) in skips or outside(n)[1])) for n in _py_live(fn))
 
     def asserting(fn):
-        return any(not literal_truth(n) and (isinstance(n, ast.Assert) or (
+        return any(not _py_literal_truth(n) and (isinstance(n, ast.Assert) or (
             isinstance(n, ast.Call) and (
                 PY_ASSERTION_CALL.match(callee(n) or "")
-                or callee(n) in asserts))) for n in live(fn))
+                or callee(n) in asserts or outside(n)[0])))
+            for n in _py_live(fn))
 
     changed = True
     while changed:
@@ -767,6 +876,27 @@ def _python_test_names(text):
             if name not in asserts and any(asserting(fn) for fn in fns):
                 asserts.add(name)
                 changed = True
+    return functions, skips, asserts, outside, skipping, asserting
+
+
+def _python_test_names(text, path=None, sources=None):
+    """The Python `test_*` functions and methods `text` defines that assert
+    something and are not skipped. A test asserts when the part of it that
+    runs (up to a `return` among its own statements) holds an assert
+    statement, an assertion call (PY_ASSERTION_CALL) or a call of a function
+    that asserts: one of the file, by name, or one a module-level import
+    names (`from m import f`, `m.f` after `import m`) that Sources finds,
+    to a fixed point (_py_analysis). It is skipped by a skip decorator on
+    it or its class, a skip call or `raise SkipTest` in it or in such a
+    function it calls, or in its class's setUp or setUpClass. A def inside
+    a docstring is no test."""
+    text = text.removeprefix("﻿")
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as error:
+        raise MatrixError(f"cannot parse the file: {error}") from error
+    _, skips, _, outside, skipping, asserting = _py_analysis(
+        tree, path, sources)
     names = set()
 
     def is_skipped_scope(node):
@@ -778,9 +908,8 @@ def _python_test_names(text):
                    for s in cls.body)
 
     def has_skip_call(fn):
-        return any(_is_skip_node(n) or (isinstance(n, ast.Call)
-                                        and callee(n) in skips)
-                   for n in own_nodes(fn))
+        return any(_is_skip_node(n) or (isinstance(n, ast.Call) and (
+            callee(n) in skips or outside(n)[1])) for n in own_nodes(fn))
 
     def collect(body, class_skipped=False):
         for stmt in body:
@@ -797,6 +926,92 @@ def _python_test_names(text):
 
     collect(tree.body)
     return names
+
+
+class Sources:
+    """The files a test reaches outside itself, read from `workspace`: the
+    headers its quoted `#include`s name and the modules its imports name.
+    A name resolves to the first existing file among: (an include) the
+    including file's directory; then the root of the Bazel repository the
+    file is in (_repository_root) and the workspace. A file outside the
+    workspace, or none, resolves to None and is not followed."""
+
+    def __init__(self, workspace):
+        self.workspace = os.path.realpath(workspace)
+        self.texts, self.summaries, self.units = {}, {}, {}
+
+    def text(self, path):
+        if path not in self.texts:
+            try:
+                self.texts[path] = read(path)
+            except (OSError, UnicodeDecodeError):
+                self.texts[path] = None
+        return self.texts[path]
+
+    def cpp(self, path, host):
+        """_cpp_file of the C++ file `path` on `host`, or None."""
+        if (path, host) not in self.units:
+            text = self.text(path)
+            self.units[path, host] = (None if text is None else
+                                      _cpp_file(text, host))
+        return self.units[path, host]
+
+    def _first(self, candidates):
+        for candidate in candidates:
+            real = os.path.realpath(candidate)
+            if os.path.isfile(real) and os.path.commonpath(
+                    [self.workspace, real]) == self.workspace:
+                return real
+        return None
+
+    def _roots(self, path):
+        path = os.path.realpath(path)
+        return [_repository_root(self.workspace, path), self.workspace]
+
+    def include(self, includer, name):
+        """The file `#include "name"` in `includer` reads, or None."""
+        if os.path.isabs(name):
+            return None
+        return self._first(
+            os.path.join(root, name) for root in
+            [os.path.dirname(os.path.realpath(includer))]
+            + self._roots(includer))
+
+    def module(self, importer, dotted, level=0):
+        """The file of module `dotted` (relative `level` dots up) imported
+        by `importer`, or None."""
+        parts = dotted.split(".") if dotted else []
+        if level:
+            base = os.path.dirname(os.path.realpath(importer))
+            for _ in range(level - 1):
+                base = os.path.dirname(base)
+            bases = [base]
+        else:
+            bases = self._roots(importer)
+        if not parts and not level:
+            return None
+        return self._first(
+            candidate for base in bases for candidate in (
+                os.path.join(base, *parts) + ".py",
+                os.path.join(base, *parts, "__init__.py")))
+
+    def summary(self, path):
+        """({functions that assert}, {functions that skip}) among the
+        module-level functions of the Python file `path` (_py_analysis);
+        empty for a file that cannot be read or parsed, or while it is
+        being read (an import cycle)."""
+        if path not in self.summaries:
+            self.summaries[path] = (set(), set())
+            text = self.text(path)
+            try:
+                tree = ast.parse((text or "").removeprefix("﻿"))
+            except SyntaxError:
+                return self.summaries[path]
+            _, skips, asserts, _, _, _ = _py_analysis(tree, path, self)
+            top = {node.name for node in tree.body if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            self.summaries[path] = (asserts & top, skips & top)
+        return self.summaries[path]
 
 
 CC_USING_NAMESPACE = re.compile(r"\busing\s+namespace\s+(?:::)?talos"
@@ -969,9 +1184,10 @@ def scenario_steps(text):
     return steps, unread
 
 
-def parity_claims(text, role, sibling):
+def parity_claims(text, role, sibling, path=None, sources=None):
     """{case: detail} from a Python test's `matrix: parity` comments, each
-    checked; `sibling(name)` is the text of a file beside the test, or None.
+    checked; `sibling(name)` is the text of a file beside the test, or None;
+    `path` and `sources` let the C++ file's includes be followed.
     Raises MatrixError naming the case of a claim that does not hold."""
     claims = {}
     steps_run = unread = None
@@ -1002,7 +1218,8 @@ def parity_claims(text, role, sibling):
             raise MatrixError(f"matrix: parity {case}: no C++ test file "
                               f"{cc_file}")
         name = CASES[role][case]
-        if name not in _cpp_test_names(cc_text):
+        cc_path = path and os.path.join(os.path.dirname(path), cc_file)
+        if name not in _cpp_test_names(cc_text, cc_path, sources):
             raise MatrixError(f"matrix: parity {case}: {cc_file} has no "
                               f"test {name}")
         for step in steps:
@@ -1016,21 +1233,24 @@ def parity_claims(text, role, sibling):
             for case, (test, steps) in claims.items()}
 
 
-def check(text, lang, role, sibling=lambda name: None):
+def check(text, lang, role, sibling=lambda name: None, path=None,
+          sources=None):
     """(role, {case: (status, detail)}) for one test file's text, `role`
     being the package's inferred role: status is "present", "may skip"
     (a case of MAY_SKIP whose test runs but may skip at run time), "n/a",
     "parity" or "missing"; detail is the case's name in `lang` (with why it
     may skip, or why it is missing when a test of that name exists), the
     n/a reason or the parity claim. `sibling(name)` reads a file beside the
-    test (None when there is none), for a parity claim's C++ test. Raises
-    MatrixError for a role override or a parity claim the rules refuse."""
+    test (None when there is none), for a parity claim's C++ test; `path`,
+    the test file's, and `sources` (Sources) let helpers in the files it
+    includes or imports be followed. Raises MatrixError for a role override
+    or a parity claim the rules refuse."""
     text = text.removeprefix("\ufeff")
     if lang == "py":
         cases = {name: ("present", "")
-                 for name in _python_test_names(text)}
+                 for name in _python_test_names(text, path, sources)}
     else:
-        cases = _cpp_cases(text)
+        cases = _cpp_cases(text, path, sources)
     names = {name for name, (status, _) in cases.items()
              if status != "missing"}
     for match in ROLE.finditer(text):
@@ -1055,7 +1275,7 @@ def check(text, lang, role, sibling=lambda name: None):
     if lang == "py":
         for case, why in PYTHON_EXEMPT.items():
             not_applicable.setdefault(case, why)
-        parity = parity_claims(text, role, sibling)
+        parity = parity_claims(text, role, sibling, path, sources)
     result = {}
     for case, name in CASES[role].items():
         name = f"test_{snake(name)}" if lang == "py" else name
@@ -1436,6 +1656,7 @@ def main(argv):
             return 2
     failed = False
     missing, checked = set(), set()
+    sources = Sources(workspace)
     for path, role in found:
         shown = os.path.relpath(path, workspace)
         checked.add(shown)
@@ -1450,7 +1671,7 @@ def main(argv):
         else:
             try:
                 role, result = check(read(path), language(path), role,
-                                     beside(path))
+                                     beside(path), path, sources)
             except MatrixError as error:
                 failed = True
                 print(f"{shown}  [{role}]  {error}")
