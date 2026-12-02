@@ -2215,6 +2215,49 @@ TEST(HardwareNodeTest, ARunWhoseOwnLogHasAGapExits1) {
   std::filesystem::remove(log_path);
 }
 
+// The bridge's loop picks the highest tier itself, above every control
+// node, and Run() reports it in the bridge's registry row whether or not
+// the OS was asked for it (TALOS_REALTIME=0 keeps this test process
+// ordinary). A bridge in the control or observer tier would lose its
+// priority over the nodes whose commands it carries.
+// REQ-RT-08
+TEST(HardwareNodeTest, RunReportsTheBridgeLoopTierInItsRow) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  Link link;
+  ASSERT_TRUE(link.Open(cfg));
+  const auto reader = introspect::RegistryReader::open();
+  ASSERT_TRUE(reader.has_value());
+  const char* const previous = std::getenv("TALOS_REALTIME");
+  const std::optional<std::string> saved =
+      previous == nullptr ? std::nullopt : std::optional<std::string>{previous};
+  ::setenv("TALOS_REALTIME", "0", 1);
+  // Stopped before its first wait: Run() reports its tier and returns.
+  process::stop_requested.store(true);
+  ::testing::internal::CaptureStdout();
+  link.node->Run();
+  ::testing::internal::GetCapturedStdout();
+  process::stop_requested.store(false);
+  if (saved) {
+    ::setenv("TALOS_REALTIME", saved->c_str(), 1);
+  } else {
+    ::unsetenv("TALOS_REALTIME");
+  }
+
+  std::optional<process::RealtimeOutcome> realtime;
+  std::uint64_t generation = 0;
+  for (const auto& row : reader->nodes()) {
+    if (row.name != kNodeName ||
+        row.pid != static_cast<std::uint64_t>(getpid()) ||
+        row.generation < generation)
+      continue;
+    generation = row.generation;
+    realtime = row.realtime();
+  }
+  ASSERT_TRUE(realtime.has_value());
+  EXPECT_EQ(realtime->tier, process::LoopTier::kBridge);
+  EXPECT_FALSE(realtime->requested);
+}
+
 // The registry's liveness sample (heartbeat and dispatch count, which the
 // launcher's stall check reads) rides every pass rather than waking the
 // bridge on a timer of its own. Driven as Run() drives it, with a State
