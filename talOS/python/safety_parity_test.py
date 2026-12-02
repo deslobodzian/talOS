@@ -312,6 +312,45 @@ class SafetyParityTest(unittest.TestCase):
                 with self.assertRaises(talos.TalosError):
                     fresh_fn(math.nan)
 
+    # REQ-CONTRACT-14: on a message well inside command_timeout_us
+    # (fresh by default), every bound C++ fresh(Duration) cannot pass (zero
+    # or negative: age < bound never holds) is False in Python too, never
+    # the C ABI's "negative means command_timeout_us" sentinel; positive
+    # bounds of each accepted type compare against the age.
+    def test_fresh_zero_and_negative_bounds_are_never_fresh(self):
+        sim = Sim.from_toml(ROBOT_TOML)
+        hw = SimHardware(sim)  # publishes /hw/state while referenced
+
+        class Watcher:
+            def __init__(self, node):
+                self.sub = node.subscribe(Goal, "/planner/goal")
+                self.link = talos.HardwareLink(node)
+
+        w = sim.add(Watcher, "planner")
+        sim.step(0.01)
+        sim.publish(Goal, "/planner/goal", height_rot=1.0, enabled=True,
+                    tick_count=1)
+        sim.step(0.005)
+
+        for fresh_fn, age in ((w.sub.fresh, w.sub.age),
+                              (w.link.fresh, w.link.age)):
+            with self.subTest(fn=fresh_fn.__qualname__):
+                self.assertLess(age, 0.05)
+                self.assertTrue(fresh_fn())
+                self.assertTrue(fresh_fn(None))
+                for never in (-1, -(10**30), 0, -1.0, 0.0, -0.0,
+                              timedelta(0), timedelta(microseconds=-1)):
+                    with self.subTest(max_age=never):
+                        self.assertFalse(fresh_fn(never))
+                # int seconds, fractional float seconds (not truncated to
+                # 0), timedelta and a bound past int64 nanoseconds (clamped,
+                # not wrapped negative) are compared against the age.
+                for fresh_bound in (1, 0.05, timedelta(milliseconds=50),
+                                    1 << 100):
+                    with self.subTest(max_age=fresh_bound):
+                        self.assertTrue(fresh_fn(fresh_bound))
+                self.assertFalse(fresh_fn(age / 2))
+
     # REQ-CONTRACT-14: sentinel-returning ABI getters check talos_last_error()
     # via _abi.value() so C errors raise TalosError instead of returning
     # sentinels, while valid sentinel results (None session_dir, 0 clock/tick)
@@ -499,6 +538,8 @@ class SafetyParityTest(unittest.TestCase):
     # raises TypeError for bool, str and other non-numbers; Node.publish_bytes
     # rejects bool and floats (TypeError) and negative integers (ValueError),
     # instead of silently coercing True -> 1s / 1 byte or leaking ctypes errors.
+    # fresh's negative bounds are not errors: they are never fresh
+    # (test_fresh_zero_and_negative_bounds_are_never_fresh).
     def test_max_age_and_publish_bytes_reject_bool_and_invalid_types(self):
         sim = Sim.from_toml(ROBOT_TOML)
         hw = SimHardware(sim)
