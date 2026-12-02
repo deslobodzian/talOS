@@ -46,7 +46,8 @@
 # --nocache_test_results; CI's disk cache comes from its bazelrc).
 #
 # The copies are ${TMPDIR:-/tmp}/talos-scaffold-check-<uid> and, for
-# in_tree, talos-scaffold-in-tree-<uid> beside it, fixed paths so that every
+# in_tree, talos-scaffold-in-tree-<uid> beside it, TMPDIR resolved through
+# its symlinks (macOS's /var is one), fixed paths so that every
 # run reuses their Bazel output bases; one run holds them at a time. On
 # every exit their Bazel servers are shut down and the copies removed. Each
 # phase prints its time.
@@ -91,6 +92,7 @@ cleanup() {
     chmod -R u+w "$in_tree" 2>/dev/null
     rm -rf "$in_tree"
   fi
+  rm -f "$in_tree.index" "$in_tree.index.lock"
   rm -f "$copy".*.out
   rm -rf "$fresh"
   rm -rf "$lock"
@@ -210,19 +212,24 @@ append_sim() {
 }
 
 # This checkout's tracked files, as they are on disk (a deleted one left
-# out), at $in_tree: a workspace new_robot can write into.
+# out), at $in_tree: a workspace new_robot can write into. git writes them,
+# from a scratch index that `add -u` brings up to the working tree, so no
+# tar or cp flag differs between GNU and BSD hosts, and the files are
+# writable whatever the checkout's modes (tools/prepush.sh's is read-only).
 copy_talos() {
+  local index="$in_tree.index" status
   if [ -e "$in_tree" ]; then
     chmod -R u+w "$in_tree" 2>/dev/null
     rm -rf "$in_tree" || return 1
   fi
   mkdir -p "$in_tree" &&
-    (cd "$talos" && git ls-files -z | while IFS= read -r -d '' file; do
-      if [ -e "$file" ] || [ -L "$file" ]; then printf '%s\0' "$file"; fi
-    done | tar -cf - --null -T -) | (cd "$in_tree" && tar -xf -) ||
-    return 1
-  # tools/prepush.sh checks a read-only worktree; the copy must be writable.
-  chmod -R u+w "$in_tree"
+    cp "$(git -C "$talos" rev-parse --path-format=absolute --git-path index)" \
+      "$index" || return 1
+  (cd "$talos" && GIT_INDEX_FILE="$index" git add -u &&
+    GIT_INDEX_FILE="$index" git checkout-index -a --prefix="$in_tree/")
+  status=$?
+  rm -f "$index"
+  return "$status"
 }
 
 in_tree_robot=scaffold_bot
