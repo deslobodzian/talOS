@@ -1288,6 +1288,36 @@ TEST(PositionMechanism, DisableWhileSettlingEndsTheHomingRun) {
   EXPECT_EQ(carriage.Applied().mode, Mode::kMotionMagic);
 }
 
+// Homing ends the homing run: a device reset that drops the zero long after
+// (here 600 ms, past homing_timeout_us of 500 ms, enabled throughout) starts
+// a new run with its own timeout, so the carriage pushes home again rather
+// than faulting kHomingTimeout on its first homing tick.
+// REQ-SAFE-36
+TEST(PositionMechanism, LimitSwitchRehomesLongAfterHoming) {
+  Rig carriage{"carriage"};
+  carriage.SetMotor(1.0, -0.5);
+  carriage.hw.set_digital_input("carriage", "carriage_home", true);  // open
+  carriage.Start();
+  carriage.Drive(0.5, 30ms);
+  carriage.ExpectHoming(-1.0);
+  carriage.hw.set_digital_input("carriage", "carriage_home", false);
+  carriage.Drive(0.5, 30ms);  // the switch sets the frame while moving
+  carriage.SetMotor(1.0);     // at rest
+  carriage.Drive(0.5, 20ms);
+  ASSERT_TRUE(carriage.mech().homed());
+
+  carriage.SetMotor(1.5);  // 0.5 into its travel, the switch open
+  carriage.hw.set_digital_input("carriage", "carriage_home", true);
+  carriage.Drive(0.5, 600ms);
+  ASSERT_EQ(carriage.mech().phase(), PositionPhase::kAtGoal);
+
+  carriage.hw.reset_device("carriage", "carriage");
+  carriage.SetMotor(0.0, -0.5);  // the count restarts where it is
+  carriage.Drive(0.5, 30ms);
+  EXPECT_EQ(carriage.mech().fault(), PositionFault::kNone);
+  carriage.ExpectHoming(-1.0);
+}
+
 // Settling after limit-switch zeroing requires home_samples (2) consecutive
 // valid slow feedback readings: one slow reading, a fast reading breaking the
 // run, or a disconnected reading breaking the run leaves the mechanism unhomed
