@@ -4643,5 +4643,43 @@ TEST(InputReplay, CountsTheRecordedFiringsItCouldNotMake) {
   std::filesystem::remove_all(dir);
 }
 
+// A live drain whose every message goes out with an earlier one (a timer
+// pass's second drain, in which a topic watched twice reaches its callback
+// with the message its latest-value watcher took in the first) does not
+// hold back the firings recorded after it: each is still made, or counted
+// when it cannot be, here an off-phase firing at 2.5 ms after the last
+// drain. Feeding nothing, such a drain dispatches nothing either way; what
+// it changes is whether the firings after it are made from the recording
+// or left to the loop's clock, which makes the same dispatches but cannot
+// tell a firing it did not make.
+// REQ-OPS-14
+TEST(InputReplay, AFiringAfterADrainThatFeedsNothingIsStillJudged) {
+  const std::string dir = TempDir("empty_drain");
+  const auto at = [](Duration offset) { return kOrigin + offset; };
+  WriteLiveLog<WatchedTwice>(dir, {{0, at(1ms), at(1005us)},
+                                   {2, at(2ms), at(2001us), at(1700us), 2, 3},
+                                   {3, at(2ms), at(2002us), at(1500us), 0, 1},
+                                   {3, at(2ms), at(2003us), at(1600us), 1, 2},
+                                   {4, at(2ms), at(2004us), at(1550us), 0, 10},
+                                   {3, at(2ms), at(2005us), at(1700us), 2, 3},
+                                   {0, at(2ms), at(2006us)},
+                                   {1, at(2ms), at(2007us)},
+                                   {0, at(2500us), at(2505us)}});
+  const RecordedSession session{dir, "probe"};
+  SimulationEnvironment environment;
+  SimulatedEventLoop<> loop{environment, SimulatedEventLoop<>::Options{
+                                             .max_messages_per_tick = 2,
+                                             .delivery = Delivery::ON_PUBLISH,
+                                             .start = session.loop_start(),
+                                             .run_start = session.run_start()}};
+  WatchedTwice<SimulatedEventLoop<>> program{loop};
+  loop.set_prompt(program.prompt());
+  const InputReplayReport report = ReplayInputs(loop, environment, session);
+  EXPECT_EQ(report.unmade_firings, 1U);
+  ASSERT_TRUE(report.first_unmade_firing.has_value());
+  EXPECT_EQ(report.first_unmade_firing->deadline, at(2500us));
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 }  // namespace talos::event
