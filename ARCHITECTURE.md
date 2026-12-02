@@ -123,7 +123,10 @@ Allowed dependencies:
 - `talOS/` never depends on a robot, an example or `studio/`.
 - Python reaches talOS only through the C ABI in `talOS/node_api`; it does not
   reimplement a wire format, a memory layout, a state machine, or a C++ node
-  (C++ nodes exposed to Python use `TALOS_EXPORT_NODE` and `talos.cpp_node`).
+  (C++ nodes exposed to Python use `TALOS_EXPORT_NODE` and `talos.cpp_node`),
+  except the message struct codec (`talos._messages`), which reads each
+  struct's layout from its `.bfbs` schema and is held byte for byte to
+  flatc's C++ by `//talOS/python:messages_test`.
 - Adding a node in one language never requires modifying code in another
   language: cross-cutting robot wiring (target policies, `teleop`, `telemetry`) is driven by TOML configuration.
 - Nodes share only messages and topic names (`talos_messages`), never each
