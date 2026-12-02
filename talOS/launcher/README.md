@@ -1099,10 +1099,12 @@ strictly after the last recorded `TIMER` or `MESSAGE` dispatch so a late `EXIT`
 or an offset-0 exit-only run does not fabricate a firing, except for the
 `ARM_TIMER` live-latency and backlog-drain-exit cases in
 [input replay](../events/README.md#replaying-another-sessions-inputs);
-a restarted node replays as one run), and it is handed what it
-received live, at the ticks it received it, so an unchanged node sends what it
-sent, except for what its loop's wake-up latency put into it (`now()`, and
-ages measured from it). The node is never fed across a log gap: the run ends
+a restarted node replays as one run), and a topic it watched live is fed
+from its own receipts, in the drains that delivered them live, those drains
+and its timer firings run in the order its logs recorded them
+([input replay](../events/README.md#replaying-another-sessions-inputs)), so
+an unchanged node sends what it sent, except for what its loop's wake-up
+latency put into it (`now()`, and ages measured from it). The node is never fed across a log gap: the run ends
 just before the earliest gap (GAP record) or damaged stretch in a log it is
 fed a watched topic from (its own logs for a topic it watched live, otherwise
 every log that recorded the topic), the node prints the log, the topic and
