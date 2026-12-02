@@ -481,19 +481,21 @@ std::pair<Tally, Tally> TallyOf(const GameRules& rules) {
 }
 
 // REQ-DEV-40: a FUEL earns a point within 3 s after its HUB deactivates and
-// not later, after each of the three deactivations: AUTO's end (the point is
-// an AUTO point, and it decides the shift order), the start of each of the
-// HUB's inactive shifts (red's 1 and 3, blue's 2 and 4, each timed from its
-// own start), and TELEOP's end; scored later, it counts in `scored` and
-// earns nothing. Seed 3 would draw blue inactive first on a tie, so red's
-// one AUTO point, earned 2.9 s after AUTO, is what puts red first.
+// not at 3 s or later (README.md "When a HUB counts"), after each of the
+// three deactivations: AUTO's end (the point is an AUTO point, and it decides
+// the shift order), the start of each of the HUB's inactive shifts (red's 1
+// and 3, blue's 2 and 4, each timed from its own start), and TELEOP's end.
+// Each edge is pinned one 5 ms step before 3 s and at exactly 3 s; scored
+// then, a FUEL counts in `scored` and earns nothing. Seed 3 would draw blue
+// inactive first on a tie, so red's one AUTO point, earned 2.995 s after
+// AUTO, is what puts red first.
 TEST(Rebuilt2026Rules, GraceEndsThreeSecondsAfterAHubDeactivates) {
   Game game{.plant = Make("grace")};
   const mjModel* m = game.plant->model();
   const Vec3 down = {0.0, 0.0, -1.0};
   const Vec3 blue = SiteAt(m, "blue_hub_score");
   const Vec3 red = SiteAt(m, "red_hub_score");
-  // SHIFT k's FUEL: 2.9 s into it at step 4 + 2k, 3.1 s at step 5 + 2k, in
+  // SHIFT k's FUEL: 2.995 s into it at step 4 + 2k, 3 s at step 5 + 2k, in
   // the HUB inactive in it (red in the odd shifts).
   constexpr int kShifts = 4;
   const auto shift_step = [](int k, bool late) {
@@ -503,8 +505,8 @@ TEST(Rebuilt2026Rules, GraceEndsThreeSecondsAfterAHubDeactivates) {
     return 20 + 2 * k + (late ? 1 : 0);
   };
   const auto red_inactive = [](int k) { return k % 2 == 1; };
-  game.placer.Add({3, 0, red, down});   // 2.9 s after AUTO
-  game.placer.Add({4, 1, blue, down});  // 3.1 s after AUTO
+  game.placer.Add({3, 0, red, down});   // 2.995 s after AUTO
+  game.placer.Add({4, 1, blue, down});  // 3 s after AUTO
   for (int k = 1; k <= kShifts; ++k) {
     for (const bool late : {false, true}) {
       game.placer.Add({static_cast<uint64_t>(shift_step(k, late)),
@@ -513,23 +515,23 @@ TEST(Rebuilt2026Rules, GraceEndsThreeSecondsAfterAHubDeactivates) {
     }
   }
   game.placer.Add({7, 4, blue, down});   // blue, active in SHIFT 1
-  game.placer.Add({14, 5, blue, down});  // 2.9 s after TELEOP
-  game.placer.Add({15, 6, red, down});   // 3.1 s after TELEOP
+  game.placer.Add({14, 5, blue, down});  // 2.995 s after TELEOP
+  game.placer.Add({15, 6, red, down});   // 3 s after TELEOP
   Attach(game, 3);
   const GameRules& rules = *game.rules;
 
   ASSERT_TRUE(Step(game, Input(Mode::kAutonomous, 0.0)));
   ASSERT_TRUE(Step(game, Input(Mode::kAutonomous, 20.0)));  // AUTO's end
   ASSERT_EQ(ReportOf(rules).period(), sim::MatchPeriod::None);
-  ASSERT_TRUE(Step(game, Input(Mode::kNone, 22.9, false)));
+  ASSERT_TRUE(Step(game, Input(Mode::kNone, 22.995, false)));
   auto [b, r] = TallyOf(rules);
-  EXPECT_EQ(r.points, 1u) << "2.9 s after AUTO";
-  EXPECT_EQ(r.auto_points, 1u) << "2.9 s after AUTO";
-  ASSERT_TRUE(Step(game, Input(Mode::kNone, 23.1, false)));
+  EXPECT_EQ(r.points, 1u) << "2.995 s after AUTO";
+  EXPECT_EQ(r.auto_points, 1u) << "2.995 s after AUTO";
+  ASSERT_TRUE(Step(game, Input(Mode::kNone, 23.0, false)));
   std::tie(b, r) = TallyOf(rules);
   EXPECT_EQ(b.scored, 1u);
-  EXPECT_EQ(b.points, 0u) << "3.1 s after AUTO";
-  EXPECT_EQ(b.auto_points, 0u) << "3.1 s after AUTO";
+  EXPECT_EQ(b.points, 0u) << "3 s after AUTO";
+  EXPECT_EQ(b.auto_points, 0u) << "3 s after AUTO";
 
   constexpr double kTeleopStart = 25.0;
   ASSERT_TRUE(Step(game, Input(Mode::kTeleop, kTeleopStart)));
@@ -544,33 +546,33 @@ TEST(Rebuilt2026Rules, GraceEndsThreeSecondsAfterAHubDeactivates) {
     const double shift_start = kTeleopStart + 10.0 + 25.0 * (k - 1);
     const Tally before =
         red_inactive(k) ? TallyOf(rules).second : TallyOf(rules).first;
-    ASSERT_TRUE(Step(game, Input(Mode::kTeleop, shift_start + 2.9)));
+    ASSERT_TRUE(Step(game, Input(Mode::kTeleop, shift_start + 2.995)));
     match = ReportOf(rules);
     ASSERT_EQ(match.stage_index(), k);
     Tally now = red_inactive(k) ? TallyOf(rules).second : TallyOf(rules).first;
     EXPECT_EQ(now.scored, before.scored + 1);
-    EXPECT_EQ(now.points, before.points + 1) << "2.9 s into " << shift;
+    EXPECT_EQ(now.points, before.points + 1) << "2.995 s into " << shift;
     EXPECT_TRUE(red_inactive(k) ? match.red_scoring_active()
                                 : match.blue_scoring_active());
-    ASSERT_TRUE(Step(game, Input(Mode::kTeleop, shift_start + 3.1)));
+    ASSERT_TRUE(Step(game, Input(Mode::kTeleop, shift_start + 3.0)));
     match = ReportOf(rules);
     now = red_inactive(k) ? TallyOf(rules).second : TallyOf(rules).first;
     EXPECT_EQ(now.scored, before.scored + 2);
-    EXPECT_EQ(now.points, before.points + 1) << "3.1 s into " << shift;
+    EXPECT_EQ(now.points, before.points + 1) << "3 s into " << shift;
     EXPECT_FALSE(red_inactive(k) ? match.red_scoring_active()
                                  : match.blue_scoring_active());
     if (k == 1) EXPECT_EQ(TallyOf(rules).first.points, 1u) << "the active HUB";
   }
 
   std::tie(b, r) = TallyOf(rules);
-  ASSERT_TRUE(Step(game, Input(Mode::kTeleop, kTeleopStart + 142.9)));
+  ASSERT_TRUE(Step(game, Input(Mode::kTeleop, kTeleopStart + 142.995)));
   match = ReportOf(rules);
   EXPECT_EQ(match.period(), sim::MatchPeriod::Ended);
-  EXPECT_EQ(match.blue_points_count(), b.points + 1) << "2.9 s after TELEOP";
-  ASSERT_TRUE(Step(game, Input(Mode::kTeleop, kTeleopStart + 143.1)));
+  EXPECT_EQ(match.blue_points_count(), b.points + 1) << "2.995 s after TELEOP";
+  ASSERT_TRUE(Step(game, Input(Mode::kTeleop, kTeleopStart + 143.0)));
   const Tally red_after = TallyOf(rules).second;
   EXPECT_EQ(red_after.scored, r.scored + 1);
-  EXPECT_EQ(red_after.points, r.points) << "3.1 s after TELEOP";
+  EXPECT_EQ(red_after.points, r.points) << "3 s after TELEOP";
 }
 
 // REQ-DEV-40: periods are half-open on the schedule clock: AUTO's last step
