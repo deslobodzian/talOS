@@ -8,7 +8,6 @@
 # the list at the merge base lacks or a count raised since, so the list only
 # shrinks: attach each tag to the test case that proves its row, or drop it.
 studio/tests/field_glb.test.ts REQ-DEV-42 1
-talOS/configuration/config_test.cc REQ-SAFE-26 1
 talOS/events/log/log_kill_test.cc REQ-OPS-31 1
 talOS/node/node_test.cc REQ-SAFE-14 1
 talOS/rtms/wake_test.cc REQ-RT-19 1

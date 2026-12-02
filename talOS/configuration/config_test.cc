@@ -196,6 +196,8 @@ can_id = 1
             reordered.subsystems.at("sub_a").motors);
 }
 
+// REQ-SAFE-26: position_frame = "absolute" without RemoteCANcoder feedback
+// is refused, naming position_frame.
 TEST(ConfigTest, RejectsParserOwnedErrors) {
   ExpectRejected("[subsystems.test.motors.m2]\nbus = \"rio\"\n");  // no can_id
   ExpectRejected("[subsystems.test.motors.m2]\ncan_id = \"2\"\n");
@@ -222,7 +224,6 @@ can_id = 3
 feedback_sensor = "enc"
 )");  // Rotor feedback naming a sensor.
   // A rotor frame restarts with the TalonFX, so it is never absolute.
-  // REQ-SAFE-26
   ExpectRejectedNaming(
       "[subsystems.test.motors.m2]\ncan_id = 2\nposition_frame = "
       "\"absolute\"\n",
