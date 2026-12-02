@@ -52,7 +52,8 @@ using testing::Sim;
 using testing::SimHardware;
 namespace ds = driver_station;
 
-// Exit band: max(2, 0.1 * |goal|), 6 rps at 60. The neighbor's wheel stays
+// Exit band: max(2, 0.1 * |goal|), 6 rps at 60. The gain slot is 2, not the
+// default, so a request that dropped it would show. The neighbor's wheel stays
 // connected, so a lost flywheel is the loss of one device, as on a robot,
 // and only the mechanism's own feedback gate stops it; losing every device
 // is the gateway's fault (SimHardwareTotalLoss), which disables the robot.
@@ -69,6 +70,7 @@ at_speed_entry_rps = 2.0
 at_speed_exit_frac = 0.1
 at_speed_entry_tick_count = 3
 spin_down_rps2 = 100.0
+slot = 2
 
 [subsystems.neighbor.motors.wheel]
 can_id = 2
@@ -127,7 +129,7 @@ class VelocityMechanismTest : public ::testing::Test {
 };
 
 // REQ-SAFE-01: a live goal drives the velocity loop with its feedforward
-// and reaches at_speed.
+// on its configured gain slot and reaches at_speed.
 // REQ-SAFE-37
 TEST_F(VelocityMechanismTest, DrivesAtALiveLane) {
   hw.ideal_motors();
@@ -135,6 +137,7 @@ TEST_F(VelocityMechanismTest, DrivesAtALiveLane) {
   EXPECT_EQ(Applied().mode, Mode::kVelocity);
   EXPECT_DOUBLE_EQ(Applied().demand, 60.0);
   EXPECT_DOUBLE_EQ(Applied().feedforward_v, 1.5);
+  EXPECT_EQ(Applied().slot, 2) << "the configured gain slot";
   EXPECT_TRUE(flywheel().at_speed());
   const control::VelocityState state = flywheel().state();
   EXPECT_DOUBLE_EQ(state.velocity_rps(), 60.0);
