@@ -447,8 +447,11 @@ TEST(Devices, StaleStateBoundaryIsTheCommandTimeout) {
   EXPECT_TRUE(went_neutral);
 }
 
-// REQ-SAFE-04
-TEST(Devices, MotorDemandsClampPerDeviceAndCountAdjustedCalls) {
+// REQ-SAFE-04: demands clamp to each motor's own limits (velocity to
+// max_velocity_rps, a motion-magic target to its soft limit), and a non-finite
+// demand neutralizes only its motor. clamped_count() is judged exactly in
+// ClampedCountRisesOncePerAdjustedCall.
+TEST(Devices, MotorDemandsClampPerDevice) {
   std::string toml{kRobotToml};
   toml.insert(toml.find("[subsystems.mech.digital_outputs"),
               kAbsoluteFrame +
@@ -461,28 +464,23 @@ TEST(Devices, MotorDemandsClampPerDeviceAndCountAdjustedCalls) {
   mech.b_motion_magic = 2;
   sim.step(10ms);
   EXPECT_EQ(hw.motor_request("mech", "a").mode, Mode::kNeutral);
-  EXPECT_GT(mech.a.clamped_count(), 0u);
   mech.b.rezero();
   hw.enable();
   sim.step(10ms);
   EXPECT_DOUBLE_EQ(hw.motor_request("mech", "a").demand, 100);
   EXPECT_DOUBLE_EQ(hw.motor_request("mech", "b").demand, 0.4);
-  EXPECT_GT(mech.b.clamped_count(), 0u);
-  const auto count = mech.a.clamped_count();
   mech.a_velocity = 50;
   sim.step(10ms);
-  EXPECT_EQ(mech.a.clamped_count(), count);
   mech.a_velocity = std::numeric_limits<double>::quiet_NaN();
   sim.step(10ms);
   EXPECT_EQ(hw.motor_request("mech", "a").mode, Mode::kNeutral);
-  EXPECT_GT(mech.a.clamped_count(), count);
   EXPECT_EQ(hw.motor_request("mech", "b").mode, Mode::kMotionMagic);
 }
 
 // REQ-SAFE-04: clamped_count() rises exactly once per adjusted setter call,
-// counted per call, not per tick or per clamped field: two calls in one
-// update() that each clamp both demand and feedforward add two, and an
-// in-range call adds none.
+// counted per call, not per tick or per clamped field and whether or not the
+// robot is enabled: two calls in one update() that each clamp both demand and
+// feedforward add two, and an in-range call adds none.
 TEST(Devices, ClampedCountRisesOncePerAdjustedCall) {
   struct Twice {
     explicit Twice(Node& node) : motor{node, "a"} {
@@ -501,6 +499,10 @@ TEST(Devices, ClampedCountRisesOncePerAdjustedCall) {
   auto sim = Sim::FromToml(kRobotToml);
   auto& twice = sim.add<Twice>("mech");
   SimHardware hw{sim};
+  sim.step(5ms);
+  ASSERT_EQ(twice.updates, 1);  // disabled: sent neutral, still counted
+  EXPECT_EQ(hw.motor_request("mech", "a").mode, Mode::kNeutral);
+  EXPECT_EQ(twice.motor.clamped_count(), 2u);
   hw.enable();
   sim.step(5ms);
   const std::uint64_t before = twice.motor.clamped_count();
