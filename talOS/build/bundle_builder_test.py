@@ -201,7 +201,7 @@ class BundleBuilderTest(unittest.TestCase):
                     f"--config {shlex.quote('config/config/robot.toml')}",
                     f.read())
 
-    # REQ-OPS-48: run.sh must shell-quote config_rel so metacharacters cannot
+    # run.sh must shell-quote config_rel so metacharacters cannot
     # expand or split when starting the launcher.
     def test_run_script_quotes_config_path_with_shell_metacharacters(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -555,7 +555,7 @@ class BundleBuilderTest(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn(problem, proc.stderr)
 
-    # REQ-OPS-48: runfile links, runfile relative paths, and config files
+    # Runfile links, runfile relative paths, and config files
     # using parent-directory segments must fail closed instead of reading or
     # writing outside the bundle or config/.
     def test_parent_traversal_in_runfiles_and_config_fails_closed(self):
@@ -777,7 +777,6 @@ class BundleBuilderTest(unittest.TestCase):
             self.assertIn(RUNTIME, proc.stderr)
             self.assertIn("'a'", proc.stderr)
 
-    # REQ-OPS-48
     def test_strips_test_only_wheels_from_python_node_runfiles(self):
         # gtsam's wheel metadata pulls in pytest and its four dependencies
         # (pluggy, iniconfig, pygments, packaging) as test-only wheels (~7 MB).
@@ -874,7 +873,6 @@ class BundleBuilderTest(unittest.TestCase):
             rf.append({"src_path": p, "rf_rel": rf_rel})
         return dict(node(tmp, "a", "//a:node"), language="python", runfiles=rf)
 
-    # REQ-OPS-48
     def test_strips_unused_libpython_shared_libs_when_statically_linked(self):
         # On Linux, rules_python's python3 binary statically links libpython
         # (no libpython* in DT_NEEDED) yet ships a 51 MB libpython3.11.so.1.0
@@ -908,7 +906,6 @@ class BundleBuilderTest(unittest.TestCase):
                                    "python3.11"), "rb") as f:
                 self.assertTrue(f.read(2) == b"#!")
 
-    # REQ-OPS-48
     def test_keeps_libpython_when_needed_or_non_elf_or_corrupt_elf(self):
         # Fail-closed safety checks: keep libpython3*.so* whenever python3
         # itself links libpython, any extension or shared library in the bundle
@@ -958,7 +955,6 @@ class BundleBuilderTest(unittest.TestCase):
                     self.assertTrue(os.path.isfile(
                         os.path.join(rt_lib, "libpython3.11.dylib")))
 
-    # REQ-OPS-48
     def test_elf_needed_libraries_parses_formats_and_fails_closed(self):
         builder_path = runfiles.Create().Rlocation(
             "_main/talOS/build/bundle_builder.py")
@@ -1358,7 +1354,7 @@ class BundleBuilderTest(unittest.TestCase):
                 rc = runner.sim(launcher, "_main/robot.toml", [])
             self.assertEqual(rc, 128 + int(signal.SIGKILL))
 
-    # REQ-OPS-48, REQ-DEV-30: Python nodes' repo_mapping_manifest passed in the
+    # REQ-DEV-30: Python nodes' repo_mapping_manifest passed in the
     # node spec is staged to both bin/<name>.runfiles/_repo_mapping and
     # bin/<name>.repo_mapping, and a missing repo_mapping fails closed.
     def test_python_node_stages_repo_mapping_from_spec(self):
@@ -1389,7 +1385,7 @@ class BundleBuilderTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("repo_mapping", proc.stderr)
 
-    # REQ-OPS-48, REQ-OPS-25: empty, path-escaping, or duplicate node["name"]
+    # REQ-OPS-25: empty, path-escaping, or duplicate node["name"]
     # and invalid lib["name"] must fail closed rather than destroying bin/lib/
     # or silently overwriting another node's binary and runfiles.
     def test_invalid_and_duplicate_node_names_fail_closed(self):

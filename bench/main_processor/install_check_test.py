@@ -344,7 +344,7 @@ class InstallCheckTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertTrue(os.path.islink(os.path.join(prefix, "current")))
 
-    # REQ-OPS-48: enable-boot checks the service account's access to the
+    # enable-boot checks the service account's access to the
     # bundle with the python3 the boot service's PATH resolves, not the one
     # on sudo's secure_path. A `sudo` first on PATH runs `-u` commands as
     # the caller (and refuses the rest, ending the run after the check); the
@@ -389,7 +389,7 @@ class InstallCheckTest(unittest.TestCase):
                 self.assertIn(current, f.read(), out)
             self.assertNotIn("service account cannot", out)
 
-    # REQ-OPS-48: a stop during install's copy (Ctrl-C, SIGTERM, SIGHUP to
+    # A stop during install's copy (Ctrl-C, SIGTERM, SIGHUP to
     # deploy.sh) stops the copy's processes and removes the partial copy,
     # so no stray bundles/<stamp> is left for prune to count among the
     # newest, and deploy.sh exits 128 + the signal. A `cp` first on PATH
@@ -443,7 +443,7 @@ class InstallCheckTest(unittest.TestCase):
                                        msg="the copy outlived deploy.sh"):
                     os.kill(copier, 0)
 
-    # REQ-OPS-48: an install that fails after its copy, before it selects,
+    # An install that fails after its copy, before it selects,
     # removes the copy as a refused bundle does, so no stray bundles/<stamp>
     # is left for prune to count: a copy whose run.sh is not executable (a
     # `cp` first on PATH copies, then clears it), and a graph check that
