@@ -7,6 +7,10 @@ the launcher warns and DropUnansweredStudioBridge removes studio_bridge from
 the roster and manifest while the rest of the session still runs and exits 0.
 sim_check.check(..., studio=True) must not hang waiting for the absent bridge,
 and judge(..., studio=True) must fail naming studio_bridge.
+
+judge() also fails, naming the member, a session in which a member ran
+twice or never, exited nonzero, stopped before every member started, or whose
+bridge received no State (REQ-DEV-30).
 """
 
 import json
@@ -50,14 +54,16 @@ def _node(name, exit_code=0, exit_signal=0, restart_count=0,
     return entry
 
 
-def _judge_manifest(nodes, studio=True):
+def _judge_manifest(nodes, studio=True, stopped_before_start=False,
+                    link=(True, "PASS: ok")):
     with tempfile.TemporaryDirectory(
             dir=os.environ.get("TEST_TMPDIR")) as session:
         with open(os.path.join(session, "manifest.json"), "w",
                   encoding="utf-8") as f:
-            json.dump({"stopped_before_start": False, "nodes": nodes}, f)
+            json.dump({"stopped_before_start": stopped_before_start,
+                       "nodes": nodes}, f)
         with mock.patch.object(sim_check, "controller_link",
-                               return_value=(True, "PASS: ok")):
+                               return_value=link):
             return sim_check.judge(session, "log_dump", None, studio=studio)
 
 
@@ -131,6 +137,45 @@ class SimCheckStudioTest(unittest.TestCase):
         self.assertTrue(
             any("studio_bridge" in p and "signal 9" in p for p in killed),
             killed)
+
+    # REQ-DEV-30
+    def test_judge_rejects_each_session_fault_naming_it(self):
+        def telemetry(runs=1, runs_dropped=0, exit_code=0, exit_signal=0):
+            entry = _node("telemetry", exit_code=exit_code,
+                          exit_signal=exit_signal)
+            entry["runs"] = entry["runs"] * runs
+            entry["runs_dropped"] = runs_dropped
+            return entry
+
+        base = [_node("hardware_node"), _node("sim_gateway")]
+        self.assertEqual(
+            _judge_manifest(base + [telemetry()], studio=False), [])
+        cases = {
+            "ran twice": (dict(nodes=base + [telemetry(runs=2)]),
+                          "telemetry ran 2 times"),
+            "a dropped second run": (
+                dict(nodes=base + [telemetry(runs_dropped=1)]),
+                "telemetry ran 2 times"),
+            "never ran": (dict(nodes=base + [telemetry(runs=0)]),
+                          "telemetry ran 0 times"),
+            "nonzero exit code": (
+                dict(nodes=base + [telemetry(exit_code=1)]),
+                "telemetry (pid 100) ended with exit code 1, signal 0"),
+            "stopped before start": (
+                dict(nodes=base + [telemetry()], stopped_before_start=True),
+                "the session stopped before every member started"),
+            "no State": (
+                dict(nodes=base + [telemetry()],
+                     link=(False, "FAIL: no State accepted")),
+                "controller link FAIL: no State accepted"),
+        }
+        for case, (manifest, problem) in cases.items():
+            with self.subTest(case):
+                # The fault is the session's only problem, so the clause
+                # it names is the one that caught it.
+                problems = _judge_manifest(studio=False, **manifest)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(problem, problems[0])
 
 
 if __name__ == "__main__":

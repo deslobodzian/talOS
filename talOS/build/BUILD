@@ -151,7 +151,9 @@ talos_sim(
 # e2e (REQ-DEV-30, REQ-OPS-30, REQ-OPS-34): sim_check(studio=True) fails
 # cleanly without hanging when studio_bridge is missing from the session
 # manifest, and judge(studio=True) rejects missing/bad http_port, restarts,
-# recorder_failed, and nonzero exit/signal.
+# recorder_failed, and nonzero exit/signal; judge() rejects a member that
+# ran twice or never or exited nonzero, a session stopped before start, and
+# one whose bridge received no State.
 py_test(
     name = "sim_check_studio_test",
     size = "medium",
