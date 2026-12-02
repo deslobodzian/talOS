@@ -1,4 +1,4 @@
-"""unit (REQ-DEV-25, REQ-DEV-30): UDP port helpers pick two distinct free
+"""unit (REQ-DEV-25): UDP port helpers pick two distinct free
 0.0.0.0 ports below the OS ephemeral range (20000..31999) and reject any port
 already held on a non-loopback address."""
 
@@ -49,7 +49,7 @@ class UdpPortsTest(unittest.TestCase):
         ("sim_check", sim_check.udp_ports),
     )
 
-    # REQ-DEV-25, REQ-DEV-30
+    # REQ-DEV-25
     def test_returns_two_distinct_free_wildcard_ports_below_ephemeral(self):
         for name, helper in self.HELPERS:
             with self.subTest(helper=name):
@@ -63,7 +63,7 @@ class UdpPortsTest(unittest.TestCase):
                     s1.bind(("0.0.0.0", first))
                     s2.bind(("0.0.0.0", second))
 
-    # REQ-DEV-25, REQ-DEV-30
+    # REQ-DEV-25
     def test_rejects_port_held_on_non_loopback_address(self):
         held_port = _find_free_in_range()
         holder, bound_ip = _bind_holder(held_port)

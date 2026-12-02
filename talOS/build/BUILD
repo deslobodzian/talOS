@@ -31,7 +31,7 @@ py_library(
     visibility = ["//visibility:public"],
 )
 
-# unit (REQ-DEV-25, REQ-DEV-30): UDP port helpers pick two distinct free
+# unit (REQ-DEV-25): UDP port helpers pick two distinct free
 # 0.0.0.0 ports below the OS ephemeral range and reject ports held on
 # non-loopback addresses.
 py_test(

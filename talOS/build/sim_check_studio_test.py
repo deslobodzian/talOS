@@ -1,6 +1,6 @@
 """e2e + unit: talos_sim_test's check with studio=True fails when Studio's
 bridge is missing from the session manifest or fails its manifest checks
-(REQ-DEV-30, REQ-OPS-30, REQ-OPS-34).
+(REQ-OPS-30, REQ-OPS-34).
 
 When [studio] bridge is missing from runfiles or does not answer --describe,
 the launcher warns and DropUnansweredStudioBridge removes studio_bridge from
@@ -68,7 +68,7 @@ def _judge_manifest(nodes, studio=True, stopped_before_start=False,
 
 
 class SimCheckStudioTest(unittest.TestCase):
-    # REQ-DEV-30, REQ-OPS-30, REQ-OPS-34
+    # REQ-OPS-30, REQ-OPS-34
     def test_missing_studio_bridge_fails_naming_studio_bridge(self):
         problems, diagnostics = sim_check.check(
             rlocation(os.environ["MISSING_STUDIO_SIM"]), SETTLE_S,
@@ -89,7 +89,7 @@ class SimCheckStudioTest(unittest.TestCase):
             any(p.startswith("controller link") for p in problems),
             f"unexpected controller link failure: {problems}\n{diagnostics}")
 
-    # REQ-DEV-30, REQ-OPS-30, REQ-OPS-34
+    # REQ-OPS-30, REQ-OPS-34
     def test_judge_studio_accepts_healthy_bridge_and_rejects_faults(self):
         base = [_node("hardware_node"), _node("sim_gateway"),
                 _node("telemetry")]

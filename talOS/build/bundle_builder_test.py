@@ -1057,7 +1057,6 @@ class BundleBuilderTest(unittest.TestCase):
                 self.assertNotIn("--no-studio", args)
                 self.assertEqual(args[-2:], ["--duration-s", "1"])
 
-    # REQ-DEV-30
     def test_repo_mapping_maps_custom_apparent_names_for_nodes_and_studio(self):
         # A robot repository with `bazel_dep(name = "talos", repo_name =
         # "my_talos")` names talOS nodes as `@my_talos//...` in its config while
@@ -1106,7 +1105,6 @@ class BundleBuilderTest(unittest.TestCase):
                     manifest["studio"]["targets"],
                     [studio_canon, f"@{apparent}//studio/bridge:studio_bridge"])
 
-    # REQ-DEV-30
     def test_apparent_repo_maps_external_targets_without_main_repo_mapping_rows(self):
         # When 100% of a bundle's targets live in an external repo (`@my_talos`),
         # their `repo_mapping_manifest` files carry no `source == ""` main-repo
@@ -1174,7 +1172,6 @@ class BundleBuilderTest(unittest.TestCase):
             by_name = {n["name"]: n["targets"] for n in manifest["nodes"]}
             self.assertEqual(by_name["arm"], ["@@//arm:node", "//arm:node"])
 
-    # REQ-DEV-30
     def test_launcher_runner_derives_main_repo_without_hardcoding_main(self):
         runner_path = runfiles.Create().Rlocation(
             "_main/talOS/build/launcher_runner.py")
@@ -1238,7 +1235,7 @@ class BundleBuilderTest(unittest.TestCase):
             self.assertEqual(env2["RUNFILES_DIR"], root)
             self.assertTrue(os.path.isfile(os.path.join(work_dir2, "robot.toml")))
 
-    # REQ-DEV-30: workspace() must skip a top-level bazel-bin entry in main_dir
+    # workspace() must skip a top-level bazel-bin entry in main_dir
     # and never let a top-level external/ directory shadow bazel-bin/external.
     def test_launcher_runner_workspace_skips_bazel_bin_and_preserves_external(self):
         runner_path = runfiles.Create().Rlocation(
