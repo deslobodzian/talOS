@@ -64,7 +64,7 @@ talOS/node/node_binary_test.cc clock 4 integration: a 20 s deadline bounds the w
 talOS/node/node_binary_test.cc sleep 1 integration: paces the poll for a spawned node's registry row (no notification exists)
 talOS/process/stall_meter_test.cc sleep 2 integration: a child process holds the test process stopped (SIGSTOP/SIGCONT) for a stated 200 ms, twice, so StallMeter sees a real stall
 talOS/protocol/udp_test_helpers.h clock 2 integration helper: ReceiveFrame's deadline (kReceiveHangBound, 10 s, by default) only bounds a hang
-talOS/rtms/test.cc clock 4 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; WriteThread/ReadThread spin-yield loops across real threads; 5 s steady_clock deadlines only bound a hang (TESTING.md §6.3)
+talOS/rtms/rtms_multi_reader_test.cc clock 4 integration: WriteThread/ReadThread spin-yield loops across real threads, each on its own mapping; 5 s steady_clock deadlines only bound a hang (TESTING.md §6.3)
 talOS/simulation/sim_gateway_test.py clock 4 integration: the simulator as a child process; deadlines on its UDP datagrams only bound a hang (TESTING.md §6)
 talOS/telemetry/dashboard_layout.cc io 1 construction-only: ParseDashboardLayout reads the [studio] dashboard TOML file via std::ifstream during Telemetry construction, never in update()
 talOS/telemetry/node.h io 1 construction-only: ReportPages prints the channel/page budget to std::cerr once in Telemetry's constructor (and --describe-only), never in update()

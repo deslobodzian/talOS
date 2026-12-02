@@ -84,6 +84,7 @@ cc_test(
     deps = [
         ":process_liveness",
         ":rtms",
+        ":rtms_test_support",
         ":test_message_fbs",
         ":wake",
         "//talOS/schema:schema_hash",
@@ -91,6 +92,33 @@ cc_test(
         "@googletest//:gtest",
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",
+    ],
+)
+
+cc_library(
+    name = "rtms_test_support",
+    testonly = True,
+    hdrs = ["rtms_test_support.h"],
+    deps = [
+        ":rtms",
+        ":test_message_fbs",
+        "//talOS/schema:identity",
+    ],
+)
+
+# One writer and four reader threads, each on its own mapping of one segment,
+# spinning on the ring under 5 s steady_clock hang bounds: the integration
+# lane (docs/TESTING.md §2), kept out of rtms_test.
+cc_test(
+    name = "rtms_multi_reader_test",
+    size = "small",
+    srcs = ["rtms_multi_reader_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":rtms",
+        ":rtms_test_support",
+        ":test_message_fbs",
+        "@googletest//:gtest_main",
     ],
 )
 
