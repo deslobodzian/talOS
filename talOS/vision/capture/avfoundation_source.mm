@@ -569,20 +569,22 @@ class Source final : public CameraSource {
       }
     }
     frame.set_raw_timestamp_ns(raw_timestamp_ns);
-    frame.set_timestamp_kind(TimestampKind::kDelivery);
-    frame.set_mapping_quality(TimestampMappingQuality::kEstimated);
-    if (session.synchronizationClock && CMTIME_IS_NUMERIC(pts)) {
+    const bool host_mapped =
+        session.synchronizationClock && CMTIME_IS_NUMERIC(pts);
+    double age = std::numeric_limits<double>::quiet_NaN();
+    if (host_mapped) {
       const CMTime hostPTS = CMSyncConvertTime(
           pts, session.synchronizationClock, CMClockGetHostTimeClock());
-      const double age = CMTimeGetSeconds(
+      age = CMTimeGetSeconds(
           CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), hostPTS));
-      if (std::isfinite(age) && age >= 0 && age < 5) {
-        frame.set_capture_time(event::MonotonicTime::from_nanos(
-            event::Poller::now().nanos() - static_cast<int64_t>(age * 1e9)));
-        frame.set_timestamp_kind(TimestampKind::kPresentation);
-        frame.set_mapping_quality(TimestampMappingQuality::kInterpolated);
-      }
     }
+    const AVFoundationResolvedTimestamp resolved = ResolveAVFoundationTimestamp(
+        host_mapped, age, event::Poller::now().nanos(),
+        frame.capture_time().nanos());
+    frame.set_capture_time(
+        event::MonotonicTime::from_nanos(resolved.capture_time_ns));
+    frame.set_timestamp_kind(resolved.kind);
+    frame.set_mapping_quality(resolved.quality);
     FrameCallback cb;
     {
       std::lock_guard<std::mutex> lock(callback_mutex_);

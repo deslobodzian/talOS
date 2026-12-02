@@ -83,6 +83,42 @@ inline std::optional<FrameDuration> FrameDurationFor(double fps, double min_fps,
   if (duration.seconds() > longest.seconds()) return longest;
   return duration;
 }
+
+inline constexpr double kMaxAVFoundationPresentationAgeS = 5.0;
+
+struct AVFoundationResolvedTimestamp {
+  int64_t capture_time_ns{0};
+  TimestampKind kind{TimestampKind::kDelivery};
+  TimestampMappingQuality quality{TimestampMappingQuality::kEstimated};
+  constexpr bool operator==(const AVFoundationResolvedTimestamp&) const =
+      default;
+};
+
+// A sample buffer's capture time in the node clock. `host_mapped` is whether
+// the session has a synchronization clock and the presentation time (PTS) is
+// numeric; `age_s` is the host clock's reading less the PTS converted to the
+// host clock, in seconds (CMTimeGetSeconds of the CMTimeSubtract). A mapped
+// age in [0 s, 5 s) is accepted: the frame is stamped `node_now_ns`, the
+// node clock read after the host clock, less the age, with
+// TimestampKind::kPresentation (the PTS, not asserted to be the exposure's
+// midpoint) and TimestampMappingQuality::kInterpolated. The age converts to
+// nanoseconds here only: `age_s * 1e9` rounded to the nearest double, then
+// truncated toward zero. Anything else (unmapped, NaN or infinite, a PTS
+// after the host reading, 5 s or older) falls back to `node_delivery_ns`, the
+// node clock read when the frame was built, with TimestampKind::kDelivery and
+// TimestampMappingQuality::kEstimated.
+inline AVFoundationResolvedTimestamp ResolveAVFoundationTimestamp(
+    bool host_mapped, double age_s, int64_t node_now_ns,
+    int64_t node_delivery_ns) {
+  if (host_mapped && std::isfinite(age_s) && age_s >= 0 &&
+      age_s < kMaxAVFoundationPresentationAgeS) {
+    return {node_now_ns - static_cast<int64_t>(age_s * 1e9),
+            TimestampKind::kPresentation,
+            TimestampMappingQuality::kInterpolated};
+  }
+  return {node_delivery_ns, TimestampKind::kDelivery,
+          TimestampMappingQuality::kEstimated};
+}
 std::unique_ptr<CameraSource> CreatePlatformCameraSource(
     const CameraSourceConfig& config);
 // No discovery, permissions, or camera access until explicitly called by live
