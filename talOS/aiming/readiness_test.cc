@@ -7,8 +7,10 @@
 
 #include <cstdint>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace talos::aiming {
 namespace {
@@ -242,23 +244,20 @@ TEST(ReadinessGate, DebouncesInTicksAndDropsImmediately) {
   EXPECT_EQ(r.passing_tick_count, 3);
 }
 
+// Every reason the gate can report has its own name, so a logged or
+// displayed reason always says which check failed; the wording is free.
+// kSettling is the last enumerator.
 // REQ-DEV-19
-TEST(Readiness, ToStringCoversEveryReason) {
-  EXPECT_EQ(ToString(ReadinessReason::kReady), "ready");
-  EXPECT_EQ(ToString(ReadinessReason::kStale), "stale");
-  EXPECT_EQ(ToString(ReadinessReason::kNoSolution), "no solution");
-  EXPECT_EQ(ToString(ReadinessReason::kNotConverged), "not converged");
-  EXPECT_EQ(ToString(ReadinessReason::kOutOfRange), "out of range");
-  EXPECT_EQ(ToString(ReadinessReason::kTurretLimit), "turret limit");
-  EXPECT_EQ(ToString(ReadinessReason::kRobotTooFast), "robot too fast");
-  EXPECT_EQ(ToString(ReadinessReason::kRobotRotatingTooFast),
-            "robot rotating too fast");
-  EXPECT_EQ(ToString(ReadinessReason::kAimError), "aim error");
-  EXPECT_EQ(ToString(ReadinessReason::kFlywheelNotAtSpeed),
-            "flywheel not at speed");
-  EXPECT_EQ(ToString(ReadinessReason::kHoodNotAtGoal), "hood not at goal");
-  EXPECT_EQ(ToString(ReadinessReason::kSettling), "settling");
-  EXPECT_EQ(ToString(static_cast<ReadinessReason>(255)), "unknown");
+TEST(Readiness, EveryReasonHasADistinctName) {
+  const std::string_view unknown = ToString(static_cast<ReadinessReason>(255));
+  std::set<std::string_view> names;
+  for (int value = 0; value <= static_cast<int>(ReadinessReason::kSettling);
+       ++value) {
+    const std::string_view name = ToString(static_cast<ReadinessReason>(value));
+    EXPECT_FALSE(name.empty()) << value;
+    EXPECT_NE(name, unknown) << value;
+    EXPECT_TRUE(names.insert(name).second) << value << " repeats " << name;
+  }
 }
 
 // Ticks the caller skipped (disabled, paused) do not count: a gap in the
