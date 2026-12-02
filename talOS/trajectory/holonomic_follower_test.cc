@@ -467,6 +467,51 @@ TEST(HolonomicFollowerTest, NonFiniteInputCommandsZero) {
   EXPECT_EQ(a2.speeds.omega_radps, b2.speeds.omega_radps);
 }
 
+// Guards: a reference that overflows between finite stored samples (the
+// constant-acceleration integration x + vx tau + ax tau^2 / 2 with a huge
+// finite acceleration) commands zero speeds and !valid, rather than driving
+// at max_linear_mps toward an infinite reference, and leaves the controller
+// as it was.
+// REQ-DEV-15
+TEST(HolonomicFollowerTest, OverflowingReferenceSampleCommandsZero) {
+  std::vector<TrajectorySample> samples(2);
+  samples[0].ax_mps2 = std::numeric_limits<double>::max();
+  samples[1].t_s = 10.0;
+  const Trajectory overflowing{samples};
+  const TrajectorySample reference = overflowing.sample(5.0);
+  ASSERT_TRUE(std::isinf(reference.x_m));
+  ASSERT_TRUE(std::isinf(reference.vx_mps));
+
+  FollowerConfig config;
+  config.translation = {.kp = 2.0, .ki = 1.0, .kd = 0.5, .integral_limit = 5.0};
+  HolonomicFollower follower(config);
+  HolonomicFollower untouched(config);
+  const Trajectory trajectory = AtOrigin();
+  for (HolonomicFollower* f : {&follower, &untouched}) {
+    ASSERT_TRUE(f->step(trajectory, 0.1, MakePose(-1.0, -0.5, -0.4), 0.02,
+                        SpeedsFrame::kField)
+                    .valid);
+  }
+
+  for (const SpeedsFrame frame : {SpeedsFrame::kField, SpeedsFrame::kRobot}) {
+    const FollowerOutput out =
+        follower.step(overflowing, 5.0, MakePose(0, 0, 0), 0.02, frame);
+    EXPECT_FALSE(out.valid);
+    EXPECT_EQ(out.speeds.vx_mps, 0.0);
+    EXPECT_EQ(out.speeds.vy_mps, 0.0);
+    EXPECT_EQ(out.speeds.omega_radps, 0.0);
+  }
+
+  const FollowerOutput after = follower.step(
+      trajectory, 0.12, MakePose(-0.6, -0.2, -0.1), 0.02, SpeedsFrame::kField);
+  const FollowerOutput expected = untouched.step(
+      trajectory, 0.12, MakePose(-0.6, -0.2, -0.1), 0.02, SpeedsFrame::kField);
+  ASSERT_TRUE(after.valid);
+  EXPECT_EQ(after.speeds.vx_mps, expected.speeds.vx_mps);
+  EXPECT_EQ(after.speeds.vy_mps, expected.speeds.vy_mps);
+  EXPECT_EQ(after.speeds.omega_radps, expected.speeds.omega_radps);
+}
+
 // Guards: huge finite position errors (where kp * error or hypot(vx, vy)
 // overflows double, or error flips sign with kd == 0) still clamp cleanly to
 // max_linear_mps with finite speeds and valid == true, and a huge finite dt_s
