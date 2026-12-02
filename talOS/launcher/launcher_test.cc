@@ -4331,66 +4331,92 @@ TEST(LauncherSessions, RetentionKeepsAnotherNamespacesRunningSession) {
                        "log_keep_sessions = 2\n");
   std::ofstream{options.config_path} << configuration;
   const auto dir = [&root](int id) { return root + "/" + std::to_string(id); };
-  // Close-on-exec: no node the launch below starts holds them.
-  int ready[2];
-  int release[2];
-  for (int* fds : {ready, release}) {
-    ASSERT_EQ(::pipe(fds), 0);
-    for (int end = 0; end < 2; ++end) {
-      ASSERT_EQ(::fcntl(fds[end], F_SETFD, FD_CLOEXEC), 0);
-    }
-  }
   // A launch of session `id` in the other namespace, as the launcher starts
-  // one: its namespace's session lock, then its session directory, then an
-  // unfinished manifest and an event log. A running one reports on `ready`,
-  // then runs until `release` closes; the other dies at once, as a killed
-  // launcher does. The namespace is named under this run's TEST_TMPDIR, not
-  // after the pid: Bazel's sandbox gives each run its own pid namespace, where
-  // the pid repeats, while the namespace's lock lives in the host's /dev/shm.
-  const std::string other_namespace = TempPath("other_namespace");
-  const auto launch = [&](int id, bool runs) {
-    const pid_t child = ::fork();
-    if (child != 0) return child;
-    ::close(ready[0]);
-    ::close(release[1]);
-    ::setenv("TALOS_SHM_NAMESPACE", other_namespace.c_str(), 1);
-    std::string error;
-    const auto namespace_lock = SessionLock::Acquire(error);
-    const std::string lock_path =
-        namespace_lock ? namespace_lock->path() : std::string{};
-    std::error_code created;
-    const auto session = SessionDirectoryLock::Create(
-        dir(id),
-        [](const std::filesystem::path& path, std::error_code& failed) {
-          std::filesystem::create_directories(path, failed);
-        },
-        created);
-    if (!namespace_lock || !session) ::_exit(1);
-    WriteSessionManifest(dir(id), id, 1000 + id);
-    WriteDriverStationLog(dir(id), "late", id, {false}, 4096);
-    // Lock files outside TEST_TMPDIR are not removed with the test.
-    ::unlink(lock_path.c_str());
-    if (runs) {
-      const char byte = 1;
-      if (::write(ready[1], &byte, 1) != 1) ::_exit(1);
-      char unused = 0;
-      while (::read(release[0], &unused, 1) < 0 && errno == EINTR) {
-      }
-    }
-    ::_exit(0);
+  // one: its namespace's session lock, then its session directory (the
+  // other_namespace_launch helper, a fresh process that sets the namespace
+  // before it maps any name: a fork of this process would keep the namespace
+  // this one already cached), then an unfinished manifest and an event log.
+  // A running one holds its locks until its stdin closes; the other dies at
+  // once, as a killed launcher does. Each prints the session lock it took,
+  // which must be the other namespace's. The namespace is named under this
+  // run's TEST_TMPDIR, not after the pid: Bazel's sandbox gives each run its
+  // own pid namespace, where the pid repeats, while the namespace's lock lives
+  // in the host's /dev/shm.
+  std::string runfiles_error;
+  const std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles(
+      rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
+                                                      &runfiles_error));
+  ASSERT_NE(runfiles, nullptr) << runfiles_error;
+  const char* helper_location = std::getenv("TALOS_OTHER_NAMESPACE_LAUNCH");
+  ASSERT_NE(helper_location, nullptr);
+  std::string helper = runfiles->Rlocation(helper_location);
+  ASSERT_FALSE(helper.empty());
+  std::string other_namespace = TempPath("other_namespace");
+  // A session lock's file name holds its namespace's hash (ShmObjectName);
+  // its directory follows the namespace too (introspect::LockDirectory).
+  const auto lock_name = [](const std::string& path) {
+    return std::filesystem::path{path}.filename().string();
   };
-  const pid_t dead = launch(1, false);
-  ASSERT_GT(dead, 0);
+  const std::string other_lock = lock_name(introspect::LockFilePath(
+      ShmObjectName(kSessionLockName, other_namespace)));
+  ASSERT_NE(
+      other_lock,
+      lock_name(introspect::LockFilePath(ShmObjectName(kSessionLockName))))
+      << "the two namespaces share a session lock";
+  struct OtherLaunch {
+    pid_t pid{-1};
+    int input{-1};     // closing it ends a running launch
+    std::string lock;  // the file name of the session lock it took
+  };
+  const auto launch = [&](int id, const char* mode) {
+    OtherLaunch started;
+    // Close-on-exec: no node the launch below starts holds them.
+    int input[2];
+    int output[2];
+    for (int* fds : {input, output}) {
+      if (::pipe(fds) != 0) return started;
+      for (int end = 0; end < 2; ++end) ::fcntl(fds[end], F_SETFD, FD_CLOEXEC);
+    }
+    std::string directory = dir(id);
+    std::string mode_arg{mode};
+    char* const argv[] = {helper.data(), other_namespace.data(),
+                          directory.data(), mode_arg.data(), nullptr};
+    started.pid = ::fork();
+    if (started.pid == 0) {
+      ::dup2(input[0], STDIN_FILENO);
+      ::dup2(output[1], STDOUT_FILENO);
+      ::execv(argv[0], argv);
+      ::_exit(127);
+    }
+    ::close(input[0]);
+    ::close(output[1]);
+    started.input = input[1];
+    // Its one line, read to its newline or its end.
+    char c = 0;
+    for (;;) {
+      const ssize_t got = ::read(output[0], &c, 1);
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0 || c == '\n') break;
+      started.lock.push_back(c);
+    }
+    ::close(output[0]);
+    started.lock = lock_name(started.lock);
+    return started;
+  };
+  const OtherLaunch dead = launch(1, "die");
+  ASSERT_GT(dead.pid, 0);
   int status = 0;
-  ASSERT_EQ(::waitpid(dead, &status, 0), dead);
+  ASSERT_EQ(::waitpid(dead.pid, &status, 0), dead.pid);
+  ::close(dead.input);
   ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
-  const pid_t running = launch(2, true);
-  ASSERT_GT(running, 0);
-  ::close(ready[1]);
-  ::close(release[0]);
-  char byte = 0;
-  ASSERT_EQ(::read(ready[0], &byte, 1), 1) << "the running launch failed";
-  ::close(ready[0]);
+  EXPECT_EQ(dead.lock, other_lock) << "the dead launch's namespace";
+  WriteSessionManifest(dir(1), 1, 1001);
+  WriteDriverStationLog(dir(1), "late", 1, {false}, 4096);
+  const OtherLaunch running = launch(2, "run");
+  ASSERT_GT(running.pid, 0);
+  ASSERT_EQ(running.lock, other_lock) << "the running launch's namespace";
+  WriteSessionManifest(dir(2), 2, 1002);
+  WriteDriverStationLog(dir(2), "late", 2, {false}, 4096);
   // This namespace's own session, newer and finished.
   WriteSessionManifest(dir(3), 3, 1003, 1103);
   WriteDriverStationLog(dir(3), "late", 3, {false});
@@ -4403,8 +4429,8 @@ TEST(LauncherSessions, RetentionKeepsAnotherNamespacesRunningSession) {
   const std::string stderr_text = ::testing::internal::GetCapturedStderr();
   const bool survived = std::filesystem::exists(dir(2));
   const auto after = survived ? DirectoryContents(dir(2)) : decltype(before){};
-  ::close(release[1]);
-  ASSERT_EQ(::waitpid(running, &status, 0), running);
+  ::close(running.input);
+  ASSERT_EQ(::waitpid(running.pid, &status, 0), running.pid);
   EXPECT_EQ(result, 0);
   EXPECT_TRUE(survived) << "retention removed the running session " << dir(2);
   std::vector<std::string> changed;

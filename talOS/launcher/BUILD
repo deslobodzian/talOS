@@ -906,9 +906,11 @@ cc_test(
     size = "small",
     srcs = ["launcher_test.cc"],
     data = [
+        ":other_namespace_launch",
         "//talOS/telemetry:node",
     ],
     env = {
+        "TALOS_OTHER_NAMESPACE_LAUNCH": "$(rlocationpath :other_namespace_launch)",
         "TALOS_TELEMETRY": "$(rlocationpath //talOS/telemetry:node)",
     },
     # Independent cases (each writes its own files; a stub is written once
@@ -1239,6 +1241,15 @@ cc_test(
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",
     ],
+)
+
+# Holds a launch's locks in the shared-memory namespace it is started in, for
+# launcher_test's other-namespace retention case.
+cc_binary(
+    name = "other_namespace_launch",
+    testonly = True,
+    srcs = ["testdata/other_namespace_launch.cc"],
+    deps = [":session"],
 )
 
 # Prints the signals it started with ignored or blocked.
