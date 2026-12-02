@@ -1324,7 +1324,8 @@ EOF
 # `current` back to `previous`. Never mixes node versions across bundles, and
 # never selects a `previous` that no longer holds a bundle. Warms `previous`
 # first: one installed by a deploy.sh without the warm-up, and never
-# launched, has never run (an already-run one costs about 10 ms a member).
+# launched, has never run (an already-run one costs only each member's
+# --describe run).
 # Then runs install's graph check on it and refuses, changing neither link,
 # a bundle its launcher refuses, such as one installed by a deploy.sh
 # without the check. A stop selects nothing.

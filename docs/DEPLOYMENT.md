@@ -52,7 +52,7 @@ file that is not a source file of the repository
 (`//studio:web_dist`, the built site), both or neither; the build fails when
 `studio_bridge` is not the config's `[studio] bridge` (when it sets one) or
 the site has no `index.html` or `drive.html`. The bench robot and `tools/new_robot`'s robots
-inside talOS set both, which add about 2.5 MB; a robot repository made by
+inside talOS set both, which add about 3 MB; a robot repository made by
 `new_robot --standalone` sets neither, so its deployed robot has no driver
 dashboard until someone builds the pages and adds
 `studio_bridge = "@talos//studio/bridge:studio_bridge"` and
@@ -322,8 +322,8 @@ A relative `--prefix` is resolved against the working directory.
   its own config. It refuses when `current` is missing or `previous` no longer
   holds a bundle. It [warms](#warm-up) `previous` before selecting it: one
   installed by a `deploy.sh` without the warm-up and never launched has never
-  run. A bundle that has already run needs none, and its warm-up costs about
-  10 ms a member. It then runs install's [graph check](#graph-check) on
+  run. A bundle that has already run needs none, and its warm-up costs
+  only each member's `--describe` run, without the first-exec charge. It then runs install's [graph check](#graph-check) on
   `previous` and, when the launcher refuses it (one installed by a
   `deploy.sh` without the check, say), exits 1 with `deploy: error: not
   rolled back: the launcher refuses <bundle>; current stays <bundle>`,
@@ -370,9 +370,9 @@ recovery and what is synced to disk when, see [session segments and logs](../tal
 macOS charges the first exec, and first load, of every newly written
 executable file about 100 ms, one file at a time host-wide; the charge is per
 file and paid only by running or loading it, not by reading it. A fresh
-install is thousands of new files (2,347 in the Linux bundle of the
-two-mechanism robot [FIRST_MECHANISM.md](FIRST_MECHANISM.md) builds, 2,286
-of them its Python runtime), and a first launch would pay the charge of
+install is thousands of new files (about 2,350 in the Linux bundle of
+the two-mechanism robot [FIRST_MECHANISM.md](FIRST_MECHANISM.md) builds,
+all but about 60 of them its Python runtime), and a first launch would pay the charge of
 every file it runs or loads inside the launcher's per-probe `--describe`
 deadline ([below](#supervision-and-service-recovery)), every probe at once;
 a probe that missed its deadline on the Mac mini right after a build is in
