@@ -527,7 +527,9 @@ channel is excluded for precision either.
 
 Every bench state and status channel is published; the telemetry config
 excludes nothing. The declared graphs report their pages at
-construction (`MeasurePages` in `talOS/telemetry/frames.h`):
+construction (`MeasurePages` in `talOS/telemetry/frames.h`), and the
+launcher's `--describe-only` prints them as its `telemetry:` line (for the
+physics row with `--sim --start-sim-gateway --sim-gateway-arg --physics`):
 
 | Graph | Channels | Value pages per tick (worst case) | Dictionary |
 |---|---:|---:|---:|
