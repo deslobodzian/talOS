@@ -4,6 +4,8 @@
 
 #include <cmath>
 #include <limits>
+#include <opencv2/calib3d.hpp>
+#include <opencv2/core.hpp>
 #include <vector>
 
 namespace talos::vision {
@@ -88,6 +90,72 @@ TEST(CalibrationTest, DistortionAndUndistortRoundTrip) {
     const auto ideal = intr.UndistortPoint(uv, 15);
     EXPECT_NEAR(ideal.x(), intr.fx * expected_x + intr.cx, 1e-4);
     EXPECT_NEAR(ideal.y(), intr.fy * expected_y + intr.cy, 1e-4);
+  }
+}
+
+// The calibrate tool writes OpenCV's (k1, k2, p1, p2, k3), so distortion is
+// applied and undone in OpenCV's convention, checked against OpenCV itself
+// rather than a round trip through our own pair (a round trip passes with p1
+// and p2 swapped in both). OpenCV's model, for normalized (x, y) and
+// r2 = x^2 + y^2, with radial = 1 + k1 r2 + k2 r2^2 + k3 r2^3:
+//   x' = x radial + 2 p1 x y + p2 (r2 + 2 x^2)
+//   y' = y radial + p1 (r2 + 2 y^2) + 2 p2 x y
+// Points span a 1280x800 image to its corners, where the tangential terms are
+// largest: swapping p1 and p2 moves the corner (0, 0) by 2.5 px in u and 1.0 px
+// in v, over 10^4 times the undistort tolerance (ours and OpenCV's converged
+// inverse agree within 4e-6 px) and 10^6 times the projection one.
+TEST(CalibrationTest, DistortionMatchesOpenCvAcrossTheImage) {
+  CameraIntrinsics intr;
+  intr.fx = 900.0;
+  intr.fy = 905.0;
+  intr.cx = 641.5;
+  intr.cy = 398.25;
+  intr.k1 = -0.12;
+  intr.k2 = 0.03;
+  intr.p1 = 1.5e-3;
+  intr.p2 = -1.0e-3;
+  intr.k3 = -0.004;
+  intr.image_width = 1280;
+  intr.image_height = 800;
+  const cv::Matx33d camera_matrix(intr.fx, 0, intr.cx, 0, intr.fy, intr.cy, 0,
+                                  0, 1);
+  const cv::Vec<double, 5> distortion(intr.k1, intr.k2, intr.p1, intr.p2,
+                                      intr.k3);
+
+  // Normalized rays on a 9 x 7 grid whose outer ring lands on the image edges.
+  std::vector<cv::Point3d> rays;
+  for (int i = 0; i <= 8; ++i) {
+    for (int j = 0; j <= 6; ++j) {
+      const double x = (-intr.cx + i * (1279.0 / 8.0)) / intr.fx;
+      const double y = (-intr.cy + j * (799.0 / 6.0)) / intr.fy;
+      const double z = 1.0 + 0.25 * ((i + j) % 4);
+      rays.emplace_back(x * z, y * z, z);
+    }
+  }
+  std::vector<cv::Point2d> opencv_pixels;
+  cv::projectPoints(rays, cv::Vec3d::zeros(), cv::Vec3d::zeros(), camera_matrix,
+                    distortion, opencv_pixels);
+  std::vector<cv::Point2d> opencv_normalized;
+  cv::undistortPoints(
+      opencv_pixels, opencv_normalized, camera_matrix, distortion,
+      cv::noArray(), cv::noArray(),
+      cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 100,
+                       1e-12));
+
+  ASSERT_EQ(opencv_pixels.size(), rays.size());
+  for (size_t n = 0; n < rays.size(); ++n) {
+    const Eigen::Vector3d p(rays[n].x, rays[n].y, rays[n].z);
+    Eigen::Vector2d uv;
+    ASSERT_TRUE(intr.ProjectPoint(p, &uv));
+    EXPECT_NEAR(uv.x(), opencv_pixels[n].x, 1e-6) << "point " << n;
+    EXPECT_NEAR(uv.y(), opencv_pixels[n].y, 1e-6) << "point " << n;
+
+    const Eigen::Vector2d pixel(opencv_pixels[n].x, opencv_pixels[n].y);
+    const Eigen::Vector2d ideal = intr.UndistortPoint(pixel);
+    EXPECT_NEAR(ideal.x(), intr.fx * opencv_normalized[n].x + intr.cx, 1e-4)
+        << "point " << n;
+    EXPECT_NEAR(ideal.y(), intr.fy * opencv_normalized[n].y + intr.cy, 1e-4)
+        << "point " << n;
   }
 }
 

@@ -124,6 +124,8 @@ cc_test(
         "//talOS/geometry",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
+        "@opencv//:calib3d",
+        "@opencv//:core",
     ],
 )
 
