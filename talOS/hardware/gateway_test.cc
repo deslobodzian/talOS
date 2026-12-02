@@ -5177,6 +5177,79 @@ TEST(Gateway, RangeErrorsNeutralizeOnlyTheirMotor) {
   EXPECT_EQ(g.snapshot().counters.rejected_command_count, 0u);
 }
 
+// Every bound of the request table is inclusive: a request at exactly its
+// bound reaches the backend as sent and counts nothing (the devices layer
+// clamps a demand to exactly its limit, REQ-SAFE-04), and the first
+// representable value beyond it neutralizes that motor alone, counted once.
+TEST(Gateway, RangeBoundsAreInclusive) {
+  FakeBackend backend;
+  auto config = SwerveConfig(true);
+  auto& m = config.motors[0];
+  m.soft_limits = true;
+  m.reverse_limit_rot = -2;
+  m.forward_limit_rot = 2;
+  m.foc = true;
+  m.max_torque_current_a = 10;
+  Gateway g{config, backend, 1};
+  const auto beyond = [](double bound) {
+    return std::nextafter(bound, bound * 2);
+  };
+  const double v = m.max_voltage, rps = m.max_velocity_rps,
+               amps = m.max_torque_current_a;
+  const struct {
+    Mode mode;
+    double demand, feedforward_v;
+    bool sent;
+  } rows[] = {
+      {Mode::kVelocity, rps, 0, true},
+      {Mode::kVelocity, -rps, 0, true},
+      {Mode::kVelocity, beyond(rps), 0, false},
+      {Mode::kVelocity, beyond(-rps), 0, false},
+      {Mode::kVoltage, v, 0, true},
+      {Mode::kVoltage, -v, 0, true},
+      {Mode::kVoltage, beyond(v), 0, false},
+      {Mode::kVoltage, beyond(-v), 0, false},
+      {Mode::kDutyCycle, 1, 0, true},
+      {Mode::kDutyCycle, -1, 0, true},
+      {Mode::kDutyCycle, beyond(1), 0, false},
+      {Mode::kDutyCycle, beyond(-1), 0, false},
+      {Mode::kPosition, m.reverse_limit_rot, 0, true},
+      {Mode::kPosition, m.forward_limit_rot, 0, true},
+      {Mode::kPosition, beyond(m.reverse_limit_rot), 0, false},
+      {Mode::kPosition, beyond(m.forward_limit_rot), 0, false},
+      {Mode::kTorqueCurrent, amps, 0, true},
+      {Mode::kTorqueCurrent, -amps, 0, true},
+      {Mode::kTorqueCurrent, beyond(amps), 0, false},
+      {Mode::kTorqueCurrent, beyond(-amps), 0, false},
+      {Mode::kVelocity, 1, v, true},
+      {Mode::kVelocity, 1, -v, true},
+      {Mode::kVelocity, 1, beyond(v), false},
+      {Mode::kPosition, 0, -v, true},
+      {Mode::kPosition, 0, v, true},
+      {Mode::kPosition, 0, beyond(-v), false},
+  };
+  uint64_t now = 1000, sequence = 1;
+  for (const auto& row : rows) {
+    SCOPED_TRACE(::testing::Message()
+                 << "mode " << static_cast<int>(row.mode) << " demand "
+                 << row.demand << " feedforward " << row.feedforward_v);
+    g.Tick(now, true);
+    const auto neutralized = g.snapshot().counters.neutralized_motor_count;
+    auto command = Request(g);
+    const MotorRequest request{m.id, row.mode, 0, row.demand,
+                               row.feedforward_v};
+    command.motors[0] = request;
+    ASSERT_TRUE(g.Accept(command, sequence++, now++));
+    ASSERT_EQ(backend.last_requests.size(), config.motors.size());
+    const MotorRequest neutral{m.id, Mode::kNeutral, 0, 0, 0};
+    EXPECT_EQ(backend.last_requests[0], row.sent ? request : neutral);
+    EXPECT_EQ(backend.last_requests[1], command.motors[1]);
+    EXPECT_EQ(g.snapshot().counters.neutralized_motor_count,
+              neutralized + (row.sent ? 0 : 1));
+  }
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 0u);
+}
+
 // A torque-current request reaches the backend as sent only for a motor with
 // foc and a positive max_torque_current_a, within that limit and with no
 // feedforward; 0 A is a driving request, applied as sent, not neutral. Any
