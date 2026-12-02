@@ -73,17 +73,23 @@ py_test(
 # Creates DIR, outside this checkout, as a robot repository depending on
 # talOS: a copy of examples/robot_repo as new_robot.py's TEMPLATE places it.
 # bazel run //tools:new_robot -- <name> --mechanism M --lang cpp|py [--dir DIR]
-# Writes a robot directory at the workspace root, like bench/: its
+# Writes a robot directory at the workspace root, like bench/ (or under
+# bench/, examples/ or an in-tree robot with --dir): its
 # configuration (teleop, telemetry),
 # generated manifest, graph test and bundle, and its first mechanism through
 # new_subsystem.
 py_binary(
     name = "new_robot",
     srcs = [
+        # --dir is held to the layer checks' robot code roots.
+        "check_layers.py",
         "new_robot.py",
         "new_subsystem.py",
     ],
-    deps = [":sync_manifest_lib"],
+    deps = [
+        ":bazel_query",
+        ":sync_manifest_lib",
+    ],
 )
 
 py_test(
@@ -136,6 +142,7 @@ py_test(
     size = "medium",
     timeout = "short",
     srcs = [
+        "check_layers.py",
         "new_robot.py",
         "new_robot_test.py",
         "new_subsystem.py",
@@ -165,6 +172,7 @@ py_test(
         "no_macos_sanitizer",
     ],
     deps = [
+        ":bazel_query",
         ":sync_manifest_lib",
         "//talOS/memory:shm_name",
         "@rules_python//python/runfiles",

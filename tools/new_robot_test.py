@@ -557,6 +557,63 @@ class NewRobotTest(unittest.TestCase):
                 new_robot.plan(root, "my_robot", "wrist", "py", parent="..")
             self.assertEqual(os.listdir(root), ["taken"])
 
+    # REQ-DEV-23, REQ-SAFE-27: --dir keeps the robot where the layer source
+    # scan and node discovery treat it as robot code. Under studio/, tools/
+    # or talOS/ its nodes would escape both (and studio/ sees privileged
+    # targets), and under a new top-level directory the layer mapping
+    # refuses the tree it would write.
+    def test_dir_outside_robot_code_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            for top in ("bench", "studio", "tools", "talOS", "docs"):
+                os.makedirs(os.path.join(root, top))
+            os.symlink(os.path.join(root, "tools"),
+                       os.path.join(root, "bench", "linked"))
+            for parent in ("studio/x", "tools/x", "talOS/x", "third_party",
+                           "docs", "controller_processor/x", "robots",
+                           "bench/../tools", "bench/linked",
+                           os.path.join(root, "bench"), "/tmp"):
+                with self.subTest(parent=parent), self.assertRaisesRegex(
+                        new_subsystem.Refused, "bench/, examples/"):
+                    new_robot.plan(root, "my_robot", None, None,
+                                   parent=parent)
+            self.assertEqual(sorted(os.listdir(os.path.join(root, "bench"))),
+                             ["linked"])
+
+    # REQ-DEV-23, REQ-SAFE-27: a --dir under a robot code root, like the
+    # documented `--dir examples`, or an in-tree robot's directory, puts
+    # every file the robot needs inside check_layers' own roots.
+    def test_dir_under_robot_code_is_scanned_as_robot_code(self):
+        with tempfile.TemporaryDirectory() as work:
+            for top in ("bench", "examples"):
+                os.makedirs(os.path.join(work, top))
+            for parent in ("examples", "./bench/rigs"):
+                with self.subTest(parent=parent):
+                    writes, _ = new_robot.plan(work, "my_robot", None, None,
+                                               parent=parent)
+                    files = sorted(os.path.relpath(path, work)
+                                   for path, _, _ in writes)
+                    top = parent.removeprefix("./").split("/")[0]
+                    self.assertIn(
+                        f"{parent.removeprefix('./')}/my_robot/main_processor/"
+                        f"configuration/robot.toml", files)
+                    self.assertIn(top, check_layers.NODE_ROOTS)
+                    self.assertTrue(all(
+                        check_layers._is_in_scanned_tree(path)
+                        for path in files), files)
+                    out = io.StringIO()
+                    self.assertEqual(check_layers.run_layer_mapping_checks(
+                        files + ["talOS/node/BUILD"], out=out), 0,
+                        out.getvalue())
+            # An in-tree robot's directory is robot code too
+            # (check_layers.robot_roots).
+            os.makedirs(os.path.join(work, "bot", "main_processor",
+                                     "configuration"))
+            with open(os.path.join(work, "bot",
+                                   check_layers.ROBOT_CONFIG), "w") as f:
+                f.write("[robot]\n")
+            self.assertIsNone(new_robot.check_dir(work, "bot/rigs"))
+            self.assertIsNotNone(new_robot.check_dir(work, "robots"))
+
 
 FIXTURE_MODULE = '''module(
     name = "robot",

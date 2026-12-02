@@ -25,7 +25,10 @@ layout talOS's own tests use):
         [--type velocity|position] [--dir DIR] [--dry-run]
     bazel run //tools:new_robot -- <name> --no-mechanism [--dir DIR] [--dry-run]
 
-Writes <DIR>/<name>/ (DIR defaults to the workspace root):
+Writes <DIR>/<name>/ (DIR defaults to the workspace root; otherwise it is
+relative, under bench/, examples/ or an in-tree robot's directory, where
+tools/check_layers.py scans robot code, with no `..` or symlinked
+component: check_dir):
 
     README.md                                     what each file is
     main_processor/configuration/robot.toml       [robot], [robot.targets],
@@ -70,6 +73,7 @@ import subprocess
 import sys
 import tempfile
 
+from tools import check_layers
 from tools import new_subsystem
 from tools import sync_manifest
 from tools.new_subsystem import Refused, fill, rel, shown
@@ -278,6 +282,50 @@ def check_robot_name(name):
     return problem.replace("node name", "robot name", 1) if problem else None
 
 
+def check_dir(root, parent):
+    """Why `parent` (--dir, relative to the workspace `root`) cannot hold a
+    robot, or None.
+
+    A robot is robot code only where tools/check_layers.py's source scan and
+    node discovery look for it: at the workspace root (the default, which
+    makes it an in-tree robot root), under a top-level robot code root of
+    check_layers.NODE_ROOTS (bench/, examples/) or under an in-tree robot's
+    directory (one holding check_layers.ROBOT_CONFIG). Anywhere else its
+    nodes escape the RULES.md 2 checks (studio/, tools/, talOS/ and
+    controller_processor/ are not scanned, and studio/ sees privileged
+    targets) or the layer mapping refuses the new top-level directory. The
+    path must be relative, without `..` and without a symlinked component,
+    so where it lands is where it reads."""
+    roots = [r for r in check_layers.NODE_ROOTS if "/" not in r]
+    where = (f"a robot goes at the workspace root (the default) or under "
+             f"{', '.join(r + '/' for r in roots)} or an in-tree robot's "
+             f"directory, where tools/check_layers.py scans robot code")
+    real_root = os.path.realpath(root)
+    base = os.path.realpath(os.path.join(root, parent))
+    if base != real_root and not base.startswith(real_root + os.sep):
+        return (f"--dir {parent} is outside the workspace; a robot must be "
+                f"a Bazel package in it: {where}")
+    if os.path.isabs(parent):
+        return (f"--dir {parent} is absolute; give it from the workspace "
+                f"root: {where}")
+    parts = [p for p in parent.replace("\\", "/").split("/")
+             if p not in ("", ".")]
+    if ".." in parts:
+        return f"--dir {parent} has a '..' component: {where}"
+    if not parts:
+        return None
+    if parts[0] not in roots and not os.path.isfile(
+            os.path.join(real_root, parts[0], check_layers.ROBOT_CONFIG)):
+        return f"--dir {parent} is not under robot code: {where}"
+    current = real_root
+    for part in parts:
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            return (f"--dir {parent}: {rel(real_root, current)} is a "
+                    f"symlink: {where}")
+    return None
+
+
 def robot_files(robot, name):
     """{workspace-relative path: content} of the robot without a mechanism."""
     configuration = f"{robot}/main_processor/configuration"
@@ -314,11 +362,10 @@ def plan(root, name, mechanism, lang, kind="velocity", parent="."):
             problem := (new_subsystem.check_name(mechanism)
                         or new_subsystem.check_kind(mechanism, lang, kind))):
         raise Refused(problem)
+    if problem := check_dir(root, parent):
+        raise Refused(problem)
     real_root = os.path.realpath(root)
     base = os.path.realpath(os.path.join(root, parent))
-    if base != real_root and not base.startswith(real_root + os.sep):
-        raise Refused(f"--dir {parent} is outside the workspace; a robot "
-                      "must be a Bazel package in it")
     robot_dir = os.path.join(base, name)
     if os.path.exists(robot_dir):
         raise Refused(f"{rel(real_root, robot_dir)} already exists")
@@ -850,7 +897,9 @@ def main(argv):
     parser.add_argument("--dir",
                         help="inside talOS: directory to create the robot "
                         "in, relative to the workspace root (default: the "
-                        "root)")
+                        "root); it must be under bench/, examples/ or an "
+                        "in-tree robot's directory, where the layer checks "
+                        "scan robot code")
     parser.add_argument("--dry-run", action="store_true",
                         help="print every file without writing")
     args = parser.parse_args(argv)
