@@ -203,7 +203,10 @@ inline bool ApplyFaults(std::vector<FaultEvent>& events, double elapsed_s,
   bool blackout = false;
   for (auto& event : events) {
     if (event.finished || elapsed_s < event.start_s) continue;
-    const bool active = elapsed_s < event.end_s;
+    // An interval no tick fell inside (shorter than a tick, or spanned by a
+    // host stall) acts on the first tick at or after its start and ends on
+    // the next, so no scheduled fault is skipped.
+    const bool active = elapsed_s < event.end_s || !event.active;
     // Reset is an edge, not a reset every tick. Other hooks are reapplied so
     // a device restore cannot silently erase a still-scheduled fault.
     if (event.kind == FaultKind::kReset) {

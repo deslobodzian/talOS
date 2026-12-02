@@ -161,6 +161,37 @@ TEST(Schedules, AdjacentFaultsRestoreBeforeActivatingInAnyInputOrder) {
                    talos::hardware::kSimRestingSupplyV);
 }
 
+// REQ-DEV-05: an interval no tick falls inside (shorter than a tick, or
+// spanned by a host stall) still acts, for one tick: the first tick at or
+// after its start applies it, the next restores it. Otherwise a schedule of a
+// 3 ms disconnect at a 5 ms tick acts or not by phase, and a stall skips the
+// fault the schedule names, with nothing said.
+TEST(Schedules, AnIntervalNoTickFallsInsideActsForOneTick) {
+  talos::hardware::Config config;
+  config.motors.push_back({.id = 1, .name = "drive", .can_id = 1});
+  talos::hardware::sim::PhysicsSimBackend backend;
+  ASSERT_TRUE(backend.Configure(config));
+  auto events = ParseFaults(
+      "2:2.003:motor_disconnect:drive|2:2.003:supply_voltage:all:6|"
+      "2:2.065:udp_blackout:bridge");
+  ResolveFaults(events, config);
+  talos::hardware::State state;
+  EXPECT_FALSE(ApplyFaults(events, 1.999, backend));
+  ASSERT_TRUE(backend.Read(state));
+  // The next tick is past every interval's end: a sub-tick interval, and a
+  // 65 ms blackout a 105 ms stall spans.
+  EXPECT_TRUE(ApplyFaults(events, 2.104, backend));
+  ASSERT_FALSE(backend.Read(state));
+  EXPECT_FALSE(state.motors[0].valid);
+  EXPECT_DOUBLE_EQ(backend.supply_voltage(), 6);
+  EXPECT_FALSE(ApplyFaults(events, 2.109, backend));
+  ASSERT_TRUE(backend.Read(state));
+  EXPECT_TRUE(state.motors[0].valid);
+  EXPECT_DOUBLE_EQ(backend.supply_voltage(),
+                   talos::hardware::kSimRestingSupplyV);
+  for (const auto& event : events) EXPECT_TRUE(event.finished);
+}
+
 // REQ-DEV-05: non-finite elapsed_s must fail closed rather than firing every
 // future reset fault, overflowed numbers map to invalid_argument, and an
 // ambiguous motor/sensor fault target is refused.

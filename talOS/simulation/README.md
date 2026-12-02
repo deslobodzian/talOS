@@ -94,6 +94,10 @@ headless WPILib simulation's stand-in Driver Station shares.
 
 `--fault-schedule 'start:end:kind:target[:volts]|...'` requires `--physics`.
 Intervals are half-open `[start,end)`, with finite `0 <= start < end`.
+Each acts on the gateway ticks inside it, and every interval acts for at least
+one tick: one that no tick falls inside (shorter than a tick, or spanned by a
+host stall) acts on the first tick at or after its start and ends on the
+next.
 Device targets use logical TOML device names, not physical CAN IDs.
 
 | Kind | Target | Effect |
