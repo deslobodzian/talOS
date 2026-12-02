@@ -51,6 +51,13 @@ sys.path.insert(0, str(Path(__file__).parent))
 import cdp  # noqa: E402
 import children  # noqa: E402
 import watch  # noqa: E402
+# The gateway link refuses port 0 (`--remote-port`, `--local-port`,
+# `sim_gateway --port`), so its two ports are reserved and released below the
+# host's ephemeral range from a random start, and the members bind them a
+# second or more later (docs/TESTING.md §6.4). A port taken meanwhile fails
+# the wait for the bridge, naming the port and the member's own log line
+# (Session.bind_failure).
+from talOS.build.udp_ports import udp_ports  # noqa: E402
 
 CONFIG = "studio/tests/browser/robot.toml"
 # The telemetry node's subsystem file, for its period.
@@ -115,34 +122,6 @@ atexit.register(_stop_all)
 signal.signal(signal.SIGTERM, _on_sigterm)
 
 
-def free_ports(count):
-    """`count` ports free for UDP on every address now, below the host's
-    ephemeral range.
-
-    The launcher still refuses port 0 for the gateway link (`--remote-port`,
-    `--local-port`; `sim_gateway --port` too), so these are reserved and
-    released, and its members bind them a second or more later
-    (docs/TESTING.md §6.4). Studio uses `--studio-http-port 0` and reports
-    its OS-assigned port in `manifest.json`. Below the ephemeral range no
-    connect() or DNS lookup on the host draws one meanwhile; a port taken
-    anyway fails the wait for the bridge, naming the port and the member's
-    own log line (Session.bind_failure)."""
-    ports, port = [], 20000 + os.getpid() % 10000
-    for _ in range(12000):
-        port = 20000 + (port - 20000 + 1) % 12000  # stays below 32768
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp, \
-                    socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-                tcp.bind(("0.0.0.0", port))
-                udp.bind(("0.0.0.0", port))
-        except OSError:
-            continue
-        ports.append(port)
-        if len(ports) == count:
-            return ports
-    raise RuntimeError(f"fewer than {count} free ports in 20000-31999")
-
-
 class Session:
     """The launched bench simulation with the Studio bridge on an OS-assigned
     ephemeral port (`--studio-http-port 0`), or on `http_port` when given."""
@@ -150,7 +129,7 @@ class Session:
     def __init__(self, root, tmp, http_port=None, config=None):
         self.output = tmp / "sessions"
         self.namespace = f"drive-browser-{uuid.uuid4().hex}"
-        gw_port, bridge_port = free_ports(2)
+        gw_port, bridge_port = udp_ports()
         self.http_port = http_port
         http_port_arg = "0" if http_port is None else str(http_port)
         # Each member that binds an explicit port, the port, and what its log
@@ -244,7 +223,7 @@ class Session:
                              if marker in line), None)
                 if line:
                     return (f"{member} could not bind its reserved port {port} (taken after "
-                            f"free_ports released it?): {log.name} says {line!r} "
+                            f"udp_ports released it?): {log.name} says {line!r} "
                             "(the session's logs are kept with the outputs)")
         return None
 
@@ -750,7 +729,7 @@ def held_port():
 # dashboard's without saying so (helpers_test.py does the same for its
 # helpers). Needs no browser, so it runs on every host this target does.
 class HeldHttpPortIsNamedAtOnce(unittest.TestCase):
-    """The HTTP port free_ports reserved is taken by another process before
+    """The bridge's HTTP port is taken by another process before
     the bridge binds it (on a host where many builds share the port range). The bridge exits naming the port (REQ-OPS-34,
     studio/bridge/listen_test.py) and the launcher restarts it, so a harness
     that does not recognise that line waits out STARTUP_S for a listening

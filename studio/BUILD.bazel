@@ -262,7 +262,10 @@ py_test(
         "no_asan",
         "no_tsan",
     ],
-    deps = [":browser_helpers"],
+    deps = [
+        ":browser_helpers",
+        "//talOS/build:udp_ports",
+    ],
 )
 
 # tests/browser/robot.toml's generated manifest is current, and its graph
