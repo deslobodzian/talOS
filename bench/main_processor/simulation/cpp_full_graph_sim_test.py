@@ -457,9 +457,10 @@ class CppFullGraphSimTest(unittest.TestCase):
             return {m["id"]: m["voltage"] for m in state["motors"]}
 
         # The bridge's log, in its order: every accepted State and every
-        # merged command it sent, each with the node-clock time of the bridge
-        # pass that published it (log_dump's times count from the session's
-        # earliest record, support.log_baseline_ns).
+        # merged command it sent, each with the node-clock time it was
+        # published (log_dump's now_ms, counted from the session's earliest
+        # record, support.log_baseline_ns); a command's is read after its
+        # sendto returned (HardwareNode::Publish follows SendToGateway).
         origin_ns = support.log_baseline_ns(Path(session))
         bridge = [(r["topic"], origin_ns + r["now_ms"] * 1e6,
                    support.hardware(r))
@@ -557,8 +558,17 @@ class CppFullGraphSimTest(unittest.TestCase):
         # reads a State within one gateway period). A bridge pass that sent
         # an old-epoch command later than that widens the window to the
         # tick that drained it, and only by that: each command's last
-        # possible tick is the first whose sample time is SEND_SLACK_NS past
-        # the pass that sent it (the pass's time is taken before its send).
+        # possible tick is the first whose sample time is send_slack_ns past
+        # the command's publication time. That time is read after sendto
+        # returns, so a bridge preempted before or during its send only
+        # moves it later, and the gateway samples a tick's time before it
+        # drains its socket (Endpoint::Tick), so a command on the socket by
+        # then is drained in that tick. Loopback delivery normally completes
+        # inside sendto; send_slack_ns allows for the kernel deferring it
+        # (softirq work handed to ksoftirqd on a loaded host), the one
+        # host-timing allowance left: no record says which tick drained a
+        # refused command (State's last_command_sequence advances only on
+        # an accepted one, and sim_gateway logs no frames).
         # Nothing is counted before tick k (the stick was steady), at the
         # re-enable (only neutral commands are in flight across it) or at
         # the last disable (the stick was released 150 ms before it).
@@ -577,7 +587,7 @@ class CppFullGraphSimTest(unittest.TestCase):
             if last >= k:
                 last_ticks.append(last)
             # Sent after the bridge had State k-1 (so after tick k-1's
-            # drain) and SEND_SLACK_NS before State k's sample: tick k
+            # drain) and send_slack_ns before State k's sample: tick k
             # drained it as its newest command.
             if row > state_rows[k - 1] and last == k:
                 sent_in_tick_k.append(command)
