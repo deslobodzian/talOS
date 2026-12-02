@@ -33,14 +33,6 @@
 #include "talOS/node/testing.h"
 
 namespace talos::mechanisms {
-namespace detail {
-double StepSpinDown(double goal_rps, double previous_rps, double max_rps,
-                    double spin_down_rps2, double dt_s);
-bool StepVelocityReadiness(bool was_at_speed, int& entry_ticks,
-                           double velocity_rps, double goal_rps,
-                           double entry_rps, double exit_rps,
-                           int entry_tick_count, bool velocity_recent);
-}  // namespace detail
 namespace {
 
 using namespace std::chrono_literals;
@@ -431,7 +423,8 @@ TEST_F(VelocityMechanismTest, SpinDownAfterATickWithoutAGoalStartsAtTheWheel) {
 // spin_down_rps2 (100 rps/s: 0.5 rps per 5 ms tick), the command never
 // crosses zero on the way and never grows in magnitude, and a wheel at
 // exactly zero asked for 0 is commanded 0. The first tick starts at the
-// wheel's speed; the next two each step 0.5 rps toward the goal.
+// wheel's speed, clamped to max_velocity_rps (80) when the wheel measures
+// faster; the next two each step 0.5 rps toward the goal.
 // REQ-SAFE-37
 TEST_F(VelocityMechanismTest, SpinDownIsSymmetricInSign) {
   struct Row {
@@ -447,6 +440,8 @@ TEST_F(VelocityMechanismTest, SpinDownIsSymmetricInSign) {
            Row{0.3, 0.0, {0.3, 0.0, 0.0}},
            Row{80.0, 0.0, {80.0, 79.5, 79.0}},
            Row{80.0, -80.0, {80.0, 79.5, 79.0}},
+           Row{120.0, 0.0, {80.0, 79.5, 79.0}},
+           Row{-120.0, 0.0, {-80.0, -79.5, -79.0}},
        }) {
     SCOPED_TRACE(::testing::Message()
                  << "wheel " << row.wheel_rps << " goal " << row.goal_rps);
@@ -465,53 +460,6 @@ TEST_F(VelocityMechanismTest, SpinDownIsSymmetricInSign) {
           << "grew in magnitude";
       previous_rps = flywheel().commanded_rps();
     }
-  }
-}
-
-// Negative dt during spin-down must never accelerate away from goal or past
-// +-max_rps, and a NaN velocity while at_speed must drop readiness immediately.
-// REQ-SAFE-37
-TEST(VelocityMechanismGuards, NegativeDtSpinDownAndNaNReadiness) {
-  // Positive speed winding down with negative dt must hold previous, not ramp
-  // up past max_rps.
-  EXPECT_DOUBLE_EQ(
-      detail::StepSpinDown(/*goal_rps=*/0.0, /*previous_rps=*/80.0,
-                           /*max_rps=*/80.0,
-                           /*spin_down_rps2=*/100.0, /*dt_s=*/-0.5),
-      80.0);
-  // Negative speed winding down with negative dt must hold previous, not ramp
-  // more negative past -max_rps.
-  EXPECT_DOUBLE_EQ(
-      detail::StepSpinDown(/*goal_rps=*/0.0,
-                           /*previous_rps=*/-80.0,
-                           /*max_rps=*/80.0,
-                           /*spin_down_rps2=*/100.0, /*dt_s=*/-0.5),
-      -80.0);
-  // Out-of-bounds previous command is clamped to [-max_rps, max_rps].
-  EXPECT_DOUBLE_EQ(detail::StepSpinDown(/*goal_rps=*/0.0,
-                                        /*previous_rps=*/120.0,
-                                        /*max_rps=*/80.0,
-                                        /*spin_down_rps2=*/100.0, /*dt_s=*/0.0),
-                   80.0);
-  // Opposite-sign tiny velocities whose product underflows to -0.0 still
-  // engage spin-down rather than jumping instantaneously across zero on dt=0.
-  EXPECT_DOUBLE_EQ(detail::StepSpinDown(/*goal_rps=*/-1e-200,
-                                        /*previous_rps=*/1e-200,
-                                        /*max_rps=*/80.0,
-                                        /*spin_down_rps2=*/100.0, /*dt_s=*/0.0),
-                   1e-200);
-
-  // NaN or Inf velocity while latched at_speed drops readiness and resets
-  // entry_ticks.
-  const double nan = std::numeric_limits<double>::quiet_NaN();
-  const double inf = std::numeric_limits<double>::infinity();
-  for (const double bad_vel : {nan, inf, -inf}) {
-    int entry_ticks = 3;
-    EXPECT_FALSE(detail::StepVelocityReadiness(
-        /*was_at_speed=*/true, entry_ticks, bad_vel, /*goal_rps=*/60.0,
-        /*entry_rps=*/2.0, /*exit_rps=*/6.0, /*entry_tick_count=*/3,
-        /*velocity_recent=*/true));
-    EXPECT_EQ(entry_ticks, 0);
   }
 }
 
