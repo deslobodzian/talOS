@@ -544,7 +544,9 @@ py_test(
 
 # tools/source_lints.sh [--base REV] (CI's lint job, tools/prepush.sh's
 # source-lints step) runs the lints that need no Bazel. The test runs it, with
-# the real lints, against a throwaway repository that breaks one at a time.
+# the real lints, against a throwaway repository that breaks one at a time,
+# and checks that prepush.sh's header and docs/DEVELOPMENT.md name each step;
+# the guide is no Bazel input, so the target is never cached (`external`).
 # Over 5 s: runs the script (eight lint processes) and git in a temporary
 # repository for each of about a dozen cases; integration lane.
 py_test(
@@ -560,11 +562,15 @@ py_test(
         "check_node_matrix.py",
         "check_testing_rules.py",
         "lint_test_time.py",
+        "prepush.sh",
         "source_lints.sh",
         "trace.py",
     ],
     legacy_create_init = False,
-    tags = ["integration"],
+    tags = [
+        "external",
+        "integration",
+    ],
     deps = ["@rules_python//python/runfiles"],
 )
 

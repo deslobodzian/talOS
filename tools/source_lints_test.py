@@ -8,8 +8,9 @@ breaks exactly one lint, and the script must exit 1 naming that lint while
 every other lint still runs and passes. A script that always exits 0,
 drops a lint or swallows one's status fails a case.
 
-The steps, in order, are held here rather than read from the script: a step
-added to or dropped from the script without this list fails.
+The steps, in order, are held here rather than read from the script, and
+tools/prepush.sh's header and docs/DEVELOPMENT.md §5 must name each of them:
+a step added to the script without this list and those docs fails.
 """
 
 import os
@@ -194,6 +195,31 @@ class SourceLintsTest(unittest.TestCase):
                 code, status, out = self.lints(*args)
                 self.assertEqual(code, 2, out)
                 self.assertEqual(status, {}, out)
+
+
+    # REQ-DEV-25: the docs that list the script's steps name each one.
+    def test_prepush_and_the_development_guide_name_every_step(self):
+        r = runfiles.Create()
+        prepush = r.Rlocation("_main/tools/prepush.sh")
+        with open(prepush, encoding="utf-8") as f:
+            header = f.read().split("\nset -uo pipefail", 1)[0]
+        # The header's source-lints step, up to the next step.
+        lints = header[header.index("source-lints (tools/source_lints.sh"):]
+        lints = lints[:lints.index("\n# format\n")]
+        # The guide is no Bazel input: it is read from the source tree the
+        # runfiles link into (the target is `external`, never cached).
+        root = os.path.dirname(os.path.dirname(os.path.realpath(prepush)))
+        with open(os.path.join(root, "docs", "DEVELOPMENT.md"),
+                  encoding="utf-8") as f:
+            guide = f.read()
+        rung3 = guide[guide.index("Rung 3 is `tools/prepush.sh"):]
+        rung3 = rung3[:rung3.index("\n\n")]
+        for step in STEPS:
+            with self.subTest(step=step):
+                self.assertRegex(lints, rf"(?<![\w-]){re.escape(step)}"
+                                 rf"(?![\w-])", "tools/prepush.sh header")
+                self.assertIn(f"`{step}`", rung3,
+                              "docs/DEVELOPMENT.md §5 rung 3")
 
 
 if __name__ == "__main__":
