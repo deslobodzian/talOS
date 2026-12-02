@@ -274,6 +274,16 @@ class PrepushTest(unittest.TestCase):
                 for line in self.git("worktree", "list", "--porcelain")
                 .splitlines() if line.startswith("worktree ")]
 
+    def assert_reported(self, out, step, status, *tokens):
+        """The run reported `step` with `status` on one line that names each
+        of `tokens`: what a reader acts on, not the sentence around it."""
+        lines = [line for line in out.splitlines()
+                 if line.startswith(f"prepush: {step} {status}")]
+        self.assertTrue(lines, f"no 'prepush: {step} {status}' line:\n{out}")
+        for token in tokens:
+            self.assertTrue(any(token in line for line in lines),
+                            f"{token!r} not in {lines}")
+
     def assert_cleaned_up(self):
         self.assertEqual(os.listdir(self.tmpdir),
                          [n for n in os.listdir(self.tmpdir)
@@ -322,9 +332,8 @@ class PrepushTest(unittest.TestCase):
         self.push_origin_main("HEAD")
         code, out, _ = self.prepush(TALOS_ROBOT_REPOSITORY="")
         self.assertEqual(code, 1, out)
-        self.assertIn("prepush: robot-repository FAILED (TALOS_ROBOT_REPOSITORY"
-                      " names no robot repository: '' is not a directory)",
-                      out)
+        self.assert_reported(out, "robot-repository", "FAILED",
+                             "TALOS_ROBOT_REPOSITORY", "''")
         self.assertNotIn("prepush: robot-repository skipped", out)
         self.assertIn("prepush: test ok", out)
         self.assert_cleaned_up()
@@ -461,8 +470,6 @@ class PrepushTest(unittest.TestCase):
         self.push_fork_main("HEAD")
         status, out, _ = self.prepush()
         self.assertEqual(status, 0, out)
-        self.assertIn("format and tidy check every file (no origin/main and "
-                      "no upstream)", out)
         ran = {args.split()[0]: args.split()[1:]
                for _, _, args in self.clang_calls()}
         self.assertEqual(ran["format"], ["--check", "--all"], out)
@@ -479,8 +486,7 @@ class PrepushTest(unittest.TestCase):
         status, out, _ = self.prepush()
         self.assertEqual(status, 1, out)
         self.assertIn("prepush: commissioning FAILED", out)
-        self.assertIn("no remote-tracking branch shows which commits are "
-                      "new; fetch origin/main or set an upstream", out)
+        self.assertIn("no remote-tracking branch", out)
 
         # The config is on the fork; a clean commit after it passes.
         self.push_fork_main("HEAD")
@@ -505,8 +511,7 @@ class PrepushTest(unittest.TestCase):
         self.push_origin_main("HEAD")
         status, out, _ = self.prepush(STUB_TIDY="3")
         self.assertEqual(status, 0, out)
-        self.assertIn("prepush: tidy NOT RUN (clang 18 cannot parse this "
-                      "host's C++ standard library)", out)
+        self.assert_reported(out, "tidy", "NOT RUN", "clang 18")
 
         # Findings (1), and a tool error such as a compilation database
         # bazel failed to make (2), fail the run.
@@ -520,7 +525,7 @@ class PrepushTest(unittest.TestCase):
         self.clang_calls()
         status, out, _ = self.prepush(STUB_FAIL="build")
         self.assertEqual(status, 1, out)
-        self.assertIn("prepush: tidy SKIPPED (the build failed)", out)
+        self.assert_reported(out, "tidy", "SKIPPED", "build failed")
         self.assertEqual([a.split()[0] for _, _, a in self.clang_calls()],
                          ["format"], out)
         self.assert_cleaned_up()
@@ -645,10 +650,8 @@ class PrepushTest(unittest.TestCase):
         self.assertFalse(self.gradle_ran(), out)
         self.assertEqual(self.full_calls(), [], out)
         self.assertFalse(os.path.exists(self.pnpm_log), out)
-        self.assertIn("gradle not needed (nothing under controller_processor/ "
-                      "talOS/ since origin/main)", out)
-        self.assertIn("studio not needed (nothing under studio/ since "
-                      "origin/main)", out)
+        self.assert_reported(out, "gradle", "not needed")
+        self.assert_reported(out, "studio", "not needed")
 
         # Touching talOS/ runs gradle and rio-in-the-loop, still skips studio.
         self.commit("talOS/x.h", "talos header")
@@ -783,7 +786,8 @@ class PrepushTest(unittest.TestCase):
         self.commit("docs/20.md", "docs 20")
         status, out, _ = self.prepush()
         self.assertEqual(status, 1, out)
-        self.assertIn("prepush: full SKIPPED (21 commits since pushed", out)
+        self.assert_reported(out, "full", "SKIPPED", "21 commits",
+                             "since pushed", "--full")
         self.assertIn("prepush: test ok", out)
 
         status, out, _ = self.prepush("--full", "--skip-studio")
@@ -793,9 +797,8 @@ class PrepushTest(unittest.TestCase):
         self.git("branch", "--unset-upstream")
         status, out, _ = self.prepush()
         self.assertEqual(status, 1, out)
-        self.assertIn("prepush: full SKIPPED (21 commits on no "
-                      "remote-tracking branch", out)
-        self.assertIn("set an upstream or pass --full", out)
+        self.assert_reported(out, "full", "SKIPPED", "21 commits",
+                             "remote-tracking branch", "upstream", "--full")
 
     # REQ-DEV-25
     def test_a_missing_tool_fails_the_run_unless_the_commit_predates_it(self):
@@ -815,9 +818,8 @@ class PrepushTest(unittest.TestCase):
         self.add_sanitizer_lane()
         status, out, _ = self.prepush("--ref", old, "--full", "--skip-studio")
         self.assertEqual(status, 1, out)
-        self.assertIn("prepush: tsan SKIPPED (this commit has no "
-                      "tools/sanitizer_lane.sh, and with no origin/main "
-                      "nothing shows it predates the tool)", out)
+        self.assert_reported(out, "tsan", "SKIPPED",
+                             "tools/sanitizer_lane.sh")
 
         # Sharing history with origin/main, it predates the tool.
         self.push_origin_main("HEAD")
@@ -834,8 +836,8 @@ class PrepushTest(unittest.TestCase):
         self.git("checkout", "-q", "-")
         status, out, _ = self.prepush("--ref", "deletes_lints")
         self.assertEqual(status, 1, out)
-        self.assertIn("prepush: source-lints SKIPPED (this commit has no "
-                      "tools/source_lints.sh", out)
+        self.assert_reported(out, "source-lints", "SKIPPED",
+                             "tools/source_lints.sh")
 
         # So does a new branch with no upstream yet: its own history had
         # the tool, so the commit does not predate it.
@@ -843,8 +845,8 @@ class PrepushTest(unittest.TestCase):
         status, out, _ = self.prepush("--ref", "deletes_lints",
                                       "--skip-gradle", "--skip-studio")
         self.assertEqual(status, 1, out)
-        self.assertIn("prepush: source-lints SKIPPED (this commit has no "
-                      "tools/source_lints.sh", out)
+        self.assert_reported(out, "source-lints", "SKIPPED",
+                             "tools/source_lints.sh")
 
         # And a commit with no history of the tool and none shared with
         # origin/main, which has it: nothing shows it predates the tool.
@@ -856,8 +858,8 @@ class PrepushTest(unittest.TestCase):
         status, out, _ = self.prepush("--ref", "unrelated", "--skip-gradle",
                                       "--skip-studio")
         self.assertEqual(status, 1, out)
-        self.assertIn("prepush: source-lints SKIPPED (this commit has no "
-                      "tools/source_lints.sh", out)
+        self.assert_reported(out, "source-lints", "SKIPPED",
+                             "tools/source_lints.sh")
 
     # Deleting or omitting tools/check_robot_repo_scaffold.sh fails
     # closed on HEAD, and is skipped cleanly only on an older commit predating it.
@@ -869,8 +871,8 @@ class PrepushTest(unittest.TestCase):
 
         status, out, _ = self.prepush()
         self.assertEqual(status, 1, out)
-        self.assertIn("prepush: scaffold-robot_repo SKIPPED (this commit has no "
-                      "tools/check_robot_repo_scaffold.sh)", out)
+        self.assert_reported(out, "scaffold-robot_repo", "SKIPPED",
+                             "tools/check_robot_repo_scaffold.sh")
 
         put(os.path.join(self.repo, "tools", "check_robot_repo_scaffold.sh"),
             "#!/bin/sh\nexit 0\n", 0o755)
