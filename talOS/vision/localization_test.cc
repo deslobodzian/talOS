@@ -14,6 +14,8 @@
 namespace talos::vision {
 namespace {
 
+// Guards: the reprojection error is the per-corner pixel RMS that the
+// max_reprojection_error_px gate is stated in.
 TEST(LocalizationTest, ReprojectionErrorCalculation) {
   CameraIntrinsics intr;
   intr.fx = 600.0;
@@ -40,17 +42,28 @@ TEST(LocalizationTest, ReprojectionErrorCalculation) {
       ComputeReprojectionError(perfect_corners, T_cam_tag, intr, tag_size);
   EXPECT_NEAR(err, 0.0, 1e-5);
 
-  // Perturb corners by 2 pixels
+  // The error is the RMS over the four corners of each corner's pixel
+  // distance: sqrt(sum(du^2 + dv^2) / 4). It is gated against
+  // max_reprojection_error_px, so its absolute value is the contract.
+  // One 2 px offset per corner (u, u, v, v): sqrt(4 * 4 / 4) = 2.
   std::array<float, 8> noisy_corners = perfect_corners;
   noisy_corners[0] += 2.0f;
   noisy_corners[2] -= 2.0f;
   noisy_corners[5] += 2.0f;
   noisy_corners[7] -= 2.0f;
+  EXPECT_NEAR(
+      ComputeReprojectionError(noisy_corners, T_cam_tag, intr, tag_size), 2.0,
+      1e-4);
 
-  double noisy_err =
-      ComputeReprojectionError(noisy_corners, T_cam_tag, intr, tag_size);
-  EXPECT_GT(noisy_err, 1.0);
-  EXPECT_LT(noisy_err, 3.0);
+  // Unequal axes: corner 0 off 3 px in u, corner 1 off 4 px in v:
+  // sqrt((9 + 16) / 4) = 2.5. Dropping the v term gives 1.5, the u term 2,
+  // a per-coordinate RMS (/ 8) 1.77.
+  std::array<float, 8> uneven_corners = perfect_corners;
+  uneven_corners[0] += 3.0f;
+  uneven_corners[3] -= 4.0f;
+  EXPECT_NEAR(
+      ComputeReprojectionError(uneven_corners, T_cam_tag, intr, tag_size), 2.5,
+      1e-4);
 }
 
 TEST(LocalizationTest, RobotFieldPoseWithMountingOffset) {
