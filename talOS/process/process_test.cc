@@ -21,6 +21,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -945,30 +946,47 @@ MemlockProbe ProbeMemlockZero() {
                           (outcome.refused & kStepRingLock) != 0 &&
                           (outcome.refused & kStepStackLock) != 0;
 
+  // The line's outcome, as tokens a person or a grep reads (BENCH.md and the
+  // bench simulation's support.py look for the prefix): the tier, the grant,
+  // each refused step by name with its reason and, for the rings, how many
+  // of how many; the policy step only when it was refused. Wording and order
+  // around them are free.
   const std::string err_text = std::strerror(probe_err);
-  const std::string expected_prefix =
-      std::string{
-          "talos: realtime scheduling incomplete (control tier, "
-          "grant "} +
-      GrantName(outcome.grant()) + "): mlockall (" + err_text +
-      "); ring mlock (2 of 2: " + err_text + "); stack mlock (" + err_text +
-      ")";
-  bool lines_ok = lines.size() == 1;
-  if (lines_ok) {
-    if ((outcome.refused & kStepPolicy) == 0) {
-      lines_ok = lines[0] == expected_prefix;
-    } else {
-      lines_ok = lines[0].starts_with(expected_prefix + "; SCHED_FIFO (");
+  const bool policy_refused = (outcome.refused & kStepPolicy) != 0;
+  const std::string line = lines.size() == 1 ? lines[0] : std::string{};
+  std::string missing;
+  const auto require = [&](std::string_view token, bool present) {
+    if ((line.find(token) != std::string::npos) != present) {
+      missing.append(present ? " missing '" : " unexpected '")
+          .append(token)
+          .append("'");
     }
+  };
+  if (!line.starts_with("talos: realtime scheduling incomplete")) {
+    missing.append(" prefix");
   }
+  require("control", true);
+  require(GrantName(expected_grant), true);
+  require("mlockall", true);
+  require("ring mlock", true);
+  require("2 of 2", true);
+  require("stack mlock", true);
+  require("SCHED_FIFO", policy_refused);
+  std::size_t reasons = 0;
+  for (std::size_t at = line.find(err_text); at != std::string::npos;
+       at = line.find(err_text, at + err_text.size())) {
+    ++reasons;
+  }
+  if (reasons < 3) missing.append(" a reason per memory step");
+  const bool lines_ok = lines.size() == 1 && missing.empty();
 
   if (!outcome_ok || !lines_ok) {
     std::fprintf(stderr,
                  "outcome_ok=%d before_rt=%d after_rt=%d refused=0x%x "
-                 "lines=%zu\ncaptured:\n%s\nexpected: %s\n",
+                 "lines=%zu\ncaptured:\n%s\nline:%s\n",
                  outcome_ok ? 1 : 0, before_rt_ok ? 1 : 0, after_rt_ok ? 1 : 0,
                  outcome.refused, lines.size(), captured.c_str(),
-                 expected_prefix.c_str());
+                 missing.c_str());
     std::fflush(stderr);
     std::_Exit(1);
   }
