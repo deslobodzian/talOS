@@ -242,6 +242,24 @@ class TidyFallbackTest(unittest.TestCase):
             calls = f.read()
         self.assertNotIn("--gcc-install-dir", calls)
 
+    # REQ-DEV-25: exit 3 (`tidy NOT RUN` in prepush, not a failure) is a
+    # host clang 18 cannot run on. A compilation database that bazel fails
+    # to make, on a host where it can, is a tool error that fails prepush
+    # (exit 2); one it makes is analysed.
+    def test_a_failed_database_refresh_is_an_error_not_a_host_limit(self):
+        os.remove(os.path.join(self.repo, "compile_commands.json"))
+        database = json.dumps([{"directory": self.repo, "file": "foo.cc",
+                                "command": "g++ -std=c++23 -c foo.cc"}])
+        put(os.path.join(self.bin_dir, "bazel"),
+            '#!/bin/sh\n[ "$STUB_BAZEL" = fail ] && exit 1\n'
+            f"cat > compile_commands.json <<'EOF'\n{database}\nEOF\n", 0o755)
+        for bazel, status in (("fail", 2), ("ok", 0)):
+            with self.subTest(bazel=bazel):
+                r = self.run_tidy(STUB_BAZEL=bazel)
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, status, out)
+                self.assertNotIn("tidy: cannot run here:", out)
+
     # REQ-DEV-25: offline Linux x86_64 host without cache exits 3 cleanly.
     def test_offline_fallback_exits_3_with_reason_and_no_partial_cache(self):
         r = self.run_tidy(STUB_NATIVE_FAIL="1", STUB_CURL_MODE="offline")

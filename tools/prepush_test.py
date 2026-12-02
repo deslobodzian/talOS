@@ -429,10 +429,13 @@ class PrepushTest(unittest.TestCase):
         self.assertIn("prepush: tidy NOT RUN (clang 18 cannot parse this "
                       "host's C++ standard library)", out)
 
-        status, out, _ = self.prepush(STUB_TIDY="1")
-        self.assertEqual(status, 1, out)
-        self.assertIn("prepush: tidy FAILED", out)
-        self.assertIn("stub: tidy exited 1", out)
+        # Findings (1), and a tool error such as a compilation database
+        # bazel failed to make (2), fail the run.
+        for code in ("1", "2"):
+            status, out, _ = self.prepush(STUB_TIDY=code)
+            self.assertEqual(status, 1, out)
+            self.assertIn("prepush: tidy FAILED", out)
+            self.assertIn(f"stub: tidy exited {code}", out)
 
         # Tidy reads the build's generated headers.
         self.clang_calls()

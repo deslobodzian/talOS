@@ -26,9 +26,10 @@
 # ${XDG_CACHE_HOME:-~/.cache}/talos/gcc-14-sysroot-<version> (verified by
 # SHA-256) and analyses against them with --gcc-install-dir.
 #
-# Exit: 0 clean, 1 findings, 2 usage or tool error, 3 cannot run on this host
-# (no bazel, the database could not be produced, or clang 18 cannot parse the
-# host's C++ standard library and no fallback is available).
+# Exit: 0 clean, 1 findings, 2 usage or tool error (a compilation database
+# refresh that bazel fails included), 3 cannot run on this host (no
+# compile_commands.json and no bazel to make one, or clang 18 cannot parse
+# the host's C++ standard library and no fallback is available).
 set -euo pipefail
 script_dir="$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 cd "$(git rev-parse --show-toplevel)"
@@ -338,7 +339,7 @@ if [ "$refresh" = 1 ] || [ ! -f compile_commands.json ]; then
   disk_cache="${TALOS_BAZEL_DISK_CACHE:-$HOME/.cache/talos-bazel-disk}"
   bazel run --disk_cache="$disk_cache" --noshow_progress \
     @hedron_compile_commands//:refresh_all ||
-    { echo "tidy: cannot run here: compilation database refresh failed" >&2; exit 3; }
+    { echo "tidy: compilation database refresh failed (bazel run @hedron_compile_commands//:refresh_all)" >&2; exit 2; }
 fi
 
 if [ "$base_arg" = --all ]; then

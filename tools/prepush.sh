@@ -425,8 +425,9 @@ if run_step build sh -c \
     "${bazel_flags[@]}" || true
   # CI's clang-tidy step, through tools/tidy.sh, which reads the generated
   # headers the build wrote. Its exit 3 is a host it cannot run on (clang 18
-  # cannot parse the host's C++ standard library, or no compilation
-  # database): said plainly, without failing the run, since CI runs it.
+  # cannot parse the host's C++ standard library and no fallback is
+  # available): said plainly, without failing the run, since CI runs it. A
+  # compilation database bazel fails to make is its exit 2, a failure.
   if [ ! -f "$wt/tools/tidy.sh" ]; then
     no_tool tidy tools/tidy.sh
   else
