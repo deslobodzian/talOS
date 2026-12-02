@@ -113,8 +113,11 @@ class SimBackendBase : public Backend {
   }
 
   // Fault injection: the next Tick reports the device as reset, and the
-  // gateway restores it (BeginRestoreAfterReset, PollRestore).
-  void SimulateDeviceReset(uint16_t id) { pending_resets_.push_back(id); }
+  // gateway restores it (BeginRestoreAfterReset, PollRestore). Virtual: the
+  // physics backend also restarts the reset motor's reported frame.
+  virtual void SimulateDeviceReset(uint16_t id) {
+    pending_resets_.push_back(id);
+  }
   bool PollDeviceResets(std::vector<uint16_t>& reset_ids) override {
     reset_ids = pending_resets_;
     pending_resets_.clear();

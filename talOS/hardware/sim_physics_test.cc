@@ -932,7 +932,9 @@ TEST(SimBelievability, PigeonMountOffsetPrecedesInversion) {
 // reset found the mechanism, which moves on: restored, the motor is neutral
 // (no old demand drives it) and reads the travel since the reset at the
 // speed it kept, then brakes to rest past it. A restore with no reset (a
-// reconnected device) moves neither the axis nor the frame.
+// reconnected device) moves neither the axis nor the frame. The reset is
+// injected through SimBackendBase, the interface both simulated backends
+// share, so a caller holding only that gets the physics backend's reset.
 // REQ-DEV-10
 TEST(SimBelievability, ResetRestartsTheReportedFrameAndKeepsTheMotion) {
   PhysicsSimBackend backend;
@@ -946,7 +948,8 @@ TEST(SimBelievability, ResetRestartsTheReportedFrameAndKeepsTheMotion) {
   const double velocity = state.motors[0].velocity_rps;
   ASSERT_GT(position, 1.0);
   ASSERT_GT(velocity, 10.0);
-  backend.SimulateDeviceReset(1);
+  SimBackendBase& simulated = backend;
+  simulated.SimulateDeviceReset(1);
   std::vector<uint16_t> resets;
   ASSERT_TRUE(backend.PollDeviceResets(resets));
   backend.BeginRestoreAfterReset(resets);

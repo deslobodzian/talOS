@@ -894,7 +894,7 @@ class PhysicsSimBackend final : public SimBackendBase {
   // reset TalonFX, while its axis keeps its position and speed. A motor on a
   // remote CANcoder reseeds from the CANcoder, which did not reset, and reads
   // on. The gateway finds the reset at its next poll (PollDeviceResets).
-  void SimulateDeviceReset(uint16_t id) {
+  void SimulateDeviceReset(uint16_t id) override {
     SimBackendBase::SimulateDeviceReset(id);
     if (const int i = MotorIndex(id); i >= 0 && motor_to_sensor_[i] < 0) {
       frame_origin_rot_[i] = MechPosition(static_cast<std::size_t>(i));
