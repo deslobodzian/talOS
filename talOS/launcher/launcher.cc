@@ -1078,20 +1078,22 @@ int Launcher::RunSession(StopSignals& stop_signals) {
     return RefuseLaunch(kMessage, &robot_config, stop_signals);
   }
   // A member's name is its file names (<name>.log, <name>.tlog) and its
-  // registry row. Subsystem keys are unique, so two members of one name are
-  // a subsystem and a member the launcher adds (the hardware bridge, the
-  // sim gateway, the Studio bridge): refused, naming the key, since either
-  // would take the other's files and the launcher's own would be taken for
-  // the robot's node, or the reverse.
-  for (std::size_t i = 0; i < node_specs.size(); ++i) {
-    for (std::size_t j = i + 1; j < node_specs.size(); ++j) {
-      if (node_specs[i].name != node_specs[j].name) continue;
-      const NodeSpec& added =
-          node_specs[i].studio_bridge ? node_specs[i] : node_specs[j];
+  // registry row. A subsystem keyed by the name of a member the launcher
+  // adds (the hardware bridge always, the sim gateway and the Studio bridge
+  // when this roster has them) is refused, naming the key, whether or not
+  // the table has a `node`: with one, either member would take the other's
+  // files and the launcher's own would be taken for the robot's node, or the
+  // reverse; without one, its keys and devices would be judged against the
+  // launcher's member, which reads no subsystem table of its own.
+  if (const toml::table* subsystems =
+          robot_config.toml_data["subsystems"].as_table()) {
+    for (const NodeSpec& spec : node_specs) {
+      const bool added = spec.studio_bridge || spec.sim_gateway ||
+                         spec.name == kHardwareNodeName;
+      if (!added || !subsystems->contains(spec.name)) continue;
       const std::string message =
-          "[subsystems." + node_specs[i].name +
-          "] has the name of the launcher's own " +
-          (added.studio_bridge
+          "[subsystems." + spec.name + "] has the name of the launcher's own " +
+          (spec.studio_bridge
                ? "Studio bridge, which --start-studio-bridge adds"
                : "roster member of that name") +
           "; rename the subsystem";

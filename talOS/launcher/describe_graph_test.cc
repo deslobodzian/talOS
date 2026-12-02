@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -623,6 +624,49 @@ labels = []
       {"telemetry", "labels[0].channel"}, {"telemetry", "labels[0].from"},
   };
   EXPECT_TRUE(LintParameterKeys(cfg, {telemetry}, "").empty());
+}
+
+// A member the launcher adds reads no subsystem table, so its describe's
+// lack of params says nothing about another subsystem's keys: the bridge
+// answering without them, beside a table of its name, leaves an unread key
+// of `arm` an error. A subsystem's own node without params still makes the
+// finding a warning, since it may read that key with param_of.
+// REQ-CONTRACT-10, REQ-CONTRACT-42
+TEST(DescribeGraphUnitTest, OnlyASubsystemsSilentNodeDowngradesParameterKeys) {
+  const auto cfg = config::ParseRobotConfigString(R"(
+[robot]
+period_us = 10000
+[subsystems.hardware_node]
+gain = 1
+[subsystems.arm]
+node = "//example/arm:node"
+homing_vv = 2
+[subsystems.legacy]
+node = "//example/legacy:node"
+)");
+  NodeDescription bridge{.roster_name = std::string{kHardwareNodeName},
+                         .target = "//talOS/bridge:hardware_node",
+                         .answered = true};
+  NodeDescription arm{
+      .roster_name = "arm", .target = "//example/arm:node", .answered = true};
+  arm.declared.params = std::vector<introspect::ParamRead>{{"arm", "homing_v"}};
+  NodeDescription legacy{.roster_name = "legacy",
+                         .target = "//example/legacy:node",
+                         .answered = true};
+  legacy.declared.params = std::vector<introspect::ParamRead>{};
+  const auto severity_of_arm = [](const std::vector<naming::Diagnostic>& all) {
+    const auto it = std::find_if(all.begin(), all.end(), [](const auto& d) {
+      return d.subject == "arm" &&
+             d.message.find("homing_vv") != std::string::npos;
+    });
+    return it == all.end() ? std::optional<naming::Severity>{} : it->severity;
+  };
+  EXPECT_EQ(severity_of_arm(LintParameterKeys(cfg, {bridge, arm, legacy}, "")),
+            naming::Severity::ERROR);
+
+  legacy.declared.params.reset();
+  EXPECT_EQ(severity_of_arm(LintParameterKeys(cfg, {bridge, arm, legacy}, "")),
+            naming::Severity::WARNING);
 }
 
 void WriteExecutableStub(const std::filesystem::path& path,

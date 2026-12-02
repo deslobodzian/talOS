@@ -406,7 +406,13 @@ std::vector<naming::Diagnostic> LintParameterKeys(
     list += (list.empty() ? "" : ", ") + name;
   };
   for (const auto& node : described) {
-    if (!subsystems->contains(node.roster_name)) continue;
+    // The hardware bridge is always the launcher's own member, never a
+    // subsystem's node (Launcher::Run refuses a subsystem of its name), so
+    // its describe without params says nothing about any subsystem's keys.
+    if (!subsystems->contains(node.roster_name) ||
+        node.roster_name == kHardwareNodeName) {
+      continue;
+    }
     if (!node.answered || !node.declared.params) {
       unchecked.push_back(node.roster_name);
       append(node.answered ? silent : failed, node.roster_name);
@@ -878,7 +884,7 @@ std::vector<naming::Diagnostic> DescribeGraph(
     const auto& spec = specs[i];
     if (described.answered) {
       // The bridge is known by its roster name, `hardware_node`, which no
-      // subsystem can take (Launcher::Run refuses two members of one name),
+      // subsystem can take (Launcher::Run refuses a subsystem of that name),
       // so a replacement bridge binary that describes itself by another
       // name still owns `hw`.
       auto sources = described.declared.sources;

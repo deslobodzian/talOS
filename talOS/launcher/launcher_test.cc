@@ -4848,38 +4848,46 @@ TEST(LauncherSessions, ASubsystemNamedStudioBridgeNeverRunsTheBundledBridge) {
 // claiming the bridge's name and `/hw/state`) would be a second member of that
 // name; it is refused before retention, probes, or spawn, naming the key,
 // even with --sim --allow-graph-errors, which would override the lint's `hw`
-// writer error.
+// writer error. A table of that name without `node` (parameters or devices
+// only) is refused the same way: it names no second member, but its keys
+// would be judged against the bridge's describe, which reports none.
 // REQ-SAFE-28, REQ-CONTRACT-09, REQ-CONTRACT-42
 TEST(LauncherSessions, ASubsystemCannotTakeTheHardwareBridgesName) {
-  auto options = SessionFixture("subsystem_hardware_node");
-  std::filesystem::remove_all(options.output_dir);
-  const std::string invoked = options.output_dir + "_invoked";
-  std::filesystem::remove(invoked);
-  std::ofstream{options.config_path} << FixtureTomlWithRetentionCap()
-                                     << "\n[subsystems.hardware_node]\nnode = "
-                                        "\"//example/hardware_node:node\"\n"
-                                        "period_us = 5000\ncritical = false\n";
-  options.binary_overrides["//example/hardware_node:node"] = WriteStubNode(
-      "subsystem_hardware_node",
-      RecordingStub("hardware_node", "//example/hardware_node:node", invoked,
-                    {Sender("/hw/state")}));
-  const auto seeded = SeedSessionsAboveRetentionCap(options.output_dir);
-  options.simulation = true;
-  options.remote = "127.0.0.1";
-  options.allow_graph_errors = true;
-  ::testing::internal::CaptureStderr();
-  EXPECT_EQ(Launcher{options}.Run(), 1);
-  const std::string refused = ::testing::internal::GetCapturedStderr();
-  EXPECT_NE(refused.find("[subsystems.hardware_node]"), std::string::npos)
-      << refused;
-  EXPECT_EQ(ReadFile(invoked), "") << "the subsystem's binary was run";
-  EXPECT_FALSE(std::filesystem::exists(options.output_dir + "/1"));
-  for (const auto& [dir, contents] : seeded) {
-    EXPECT_TRUE(std::filesystem::exists(dir)) << "retention pruned " << dir;
-    EXPECT_EQ(DirectoryContents(dir), contents) << "retention altered " << dir;
+  for (const std::string_view table :
+       {"node = \"//example/hardware_node:node\"\nperiod_us = 5000\n"
+        "critical = false\n",
+        "gain = 1\n"}) {
+    SCOPED_TRACE(table);
+    auto options = SessionFixture("subsystem_hardware_node");
+    std::filesystem::remove_all(options.output_dir);
+    const std::string invoked = options.output_dir + "_invoked";
+    std::filesystem::remove(invoked);
+    std::ofstream{options.config_path} << FixtureTomlWithRetentionCap()
+                                       << "\n[subsystems.hardware_node]\n"
+                                       << table;
+    options.binary_overrides["//example/hardware_node:node"] = WriteStubNode(
+        "subsystem_hardware_node",
+        RecordingStub("hardware_node", "//example/hardware_node:node", invoked,
+                      {Sender("/hw/state")}));
+    const auto seeded = SeedSessionsAboveRetentionCap(options.output_dir);
+    options.simulation = true;
+    options.remote = "127.0.0.1";
+    options.allow_graph_errors = true;
+    ::testing::internal::CaptureStderr();
+    EXPECT_EQ(Launcher{options}.Run(), 1);
+    const std::string refused = ::testing::internal::GetCapturedStderr();
+    EXPECT_NE(refused.find("[subsystems.hardware_node]"), std::string::npos)
+        << refused;
+    EXPECT_EQ(ReadFile(invoked), "") << "the subsystem's binary was run";
+    EXPECT_FALSE(std::filesystem::exists(options.output_dir + "/1"));
+    for (const auto& [dir, contents] : seeded) {
+      EXPECT_TRUE(std::filesystem::exists(dir)) << "retention pruned " << dir;
+      EXPECT_EQ(DirectoryContents(dir), contents)
+          << "retention altered " << dir;
+    }
+    std::filesystem::remove_all(options.output_dir);
+    std::filesystem::remove(invoked);
   }
-  std::filesystem::remove_all(options.output_dir);
-  std::filesystem::remove(invoked);
 }
 
 // The sim gateway is known by the roster flag --start-sim-gateway sets, not by
