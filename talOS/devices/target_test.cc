@@ -651,7 +651,7 @@ TEST(Target, HardwareStateNotReadyIsNullWithFreshTeleopAndTarget) {
   EXPECT_EQ(lift.source, "");
 }
 
-// REQ-SAFE-41, REQ-RT-04: Target::get() and Target::source() must run on the
+// REQ-SAFE-41: Target::get() and Target::source() must run on the
 // node's loop thread so unsynchronized target/hardware state and the
 // live-target flush gate cannot be raced from a worker thread.
 TEST_F(TargetTest, TargetGetAndSourceRefuseOffLoopThread) {
@@ -2651,8 +2651,8 @@ TEST(Target, TargetGetRefusesCrossBootStateAndDriverStation) {
   }
 }
 
-// REQ-RT-04, REQ-RT-06: device handle construction refuses off-loop-thread
-// calls and refuses registering new devices after NodeAccess::start().
+// Device handle construction refuses off-loop-thread calls and refuses
+// registering new devices after NodeAccess::start().
 TEST(Target, DeviceHandlesRefuseOffLoopThreadAndPostStart) {
   constexpr const char* kDeviceGuardToml = R"(
 [robot]
@@ -2750,7 +2750,7 @@ dio = 1
       nullptr);
 }
 
-// REQ-CONTRACT-14, REQ-RT-04, REQ-RT-06: invalid-index TargetAccess lookups
+// REQ-CONTRACT-14: invalid-index TargetAccess lookups
 // fail cleanly without lazily attaching Targets, and target_sources /
 // target_bytes refuse off-loop-thread calls.
 TEST(Target, InvalidTargetLookupsDoNotAttachExtensionAndRefuseOffLoopThread) {
