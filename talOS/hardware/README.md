@@ -162,6 +162,10 @@ refused naming both devices and the pin (`AI 7` for an analog channel):
 `PWM output
 'light' channel = 14 uses MXP pin DIO 18, which digital input 'home' also
 uses; the RoboRIO opens a pin as PWM or as DIO, not both`.
+The RoboRIO program's gradle suite
+([`PinRule_test.cpp`](../../controller_processor/rio/src/test/cpp/PinRule_test.cpp)) checks this rule and
+the DIO range against WPILib's simulated HAL, opening every DIO and PWM
+channel and pair of them.
 
 A motor's `supply_limit_a`, `stator_limit_a`, `max_voltage` (at most 12),
 `rotor_to_sensor_ratio`, `sensor_to_mechanism_ratio`, `max_velocity_rps`,
