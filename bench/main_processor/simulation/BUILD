@@ -44,8 +44,11 @@ talos_graph_test(
 # e2e (REQ-OPS-30): pure-C++ full-graph simulation
 # (launcher + hardware_node + sim_gateway --physics + studio_bridge +
 # swerve_module + motor + teleop + telemetry) running disabled -> teleop
-# driving -> disabled cleanly under plain, ASan, and TSan (TODO.md CI-3).
-# Runs ~3.2 s of scripted session plus startup/shutdown; e2e lane.
+# driving -> disabled cleanly under plain, ASan, and TSan (TODO.md CI-3),
+# then a second launch without studio_bridge holding the stick through a
+# disable and the re-enable after it (REQ-SAFE-14, REQ-SAFE-17, REQ-SAFE-18).
+# Runs ~3.2 s and ~2.6 s of scripted session, each plus startup/shutdown;
+# e2e lane.
 py_test(
     name = "cpp_full_graph_sim_test",
     size = "medium",

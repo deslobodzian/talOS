@@ -19,7 +19,17 @@ mirrors `robot.toml` without the Python `gyro` observer (`hardware_node`,
 `sim_gateway --physics`, `studio_bridge`, `swerve_module`, `motor`, `teleop`,
 `telemetry`). `robot_cpp_sim_graph_test` runs `--describe-only` and
 `cpp_full_graph_sim_test` runs a deterministic disabled → teleop actuation →
-disabled session across all seven C++ processes under plain, ASan, and TSan.
+disabled session across all seven C++ processes under plain, ASan, and TSan,
+whose stick is released before the disable and which has no command
+rejected. A second launch, without `studio_bridge`, holds the stick through a
+disable and through the re-enable after it, and checks from the recording:
+every State from the disable's own to the re-enable shows every motor at 0 V
+and no command in force, and no request built from a disabled State and no
+command the bridge sends while disabled drives; after the re-enable every
+output stays at 0 V until the stick has been centred once, then drives
+again, and the Driver Station packets carry a new mode generation; the
+gateway counts as rejected only driving commands in flight across the
+disable, in the ticks that can drain them, and none anywhere else.
 
 Its graph is [`testdata/robot_soak.toml`](testdata/robot_soak.toml) (including
 [`robot.toml`](../configuration/robot.toml) with `simulation_only = true` and
