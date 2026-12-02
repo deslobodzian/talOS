@@ -140,7 +140,7 @@ TEST(ConfigValidate, MxpPwmChannelsShareTheirDioPin) {
           ADD_FAILURE() << "validated";
         } catch (const std::invalid_argument& error) {
           const std::string what = error.what();
-          for (const std::string named :
+          for (const std::string& named :
                {std::string{claimant.device}, std::string{"PWM output 'servo'"},
                 "DIO " + std::to_string(dio)}) {
             EXPECT_NE(what.find(named), std::string::npos)

@@ -850,20 +850,20 @@ TEST(ConfigFuzzTest, MalformedAndSymlinkPathsThrowInvalidArgument) {
   // Embedded NUL byte and path traversal in paths must be rejected as
   // std::invalid_argument.
   EXPECT_THROW(talos::config::ParseRobotConfigString(
-                   std::string("[studio]\ndashboard = \"a\\u0000b\"\n"
-                               "[subsystems.drive.motors.m]\ncan_id = 1\n")),
+                   "[studio]\ndashboard = \"a\\u0000b\"\n"
+                   "[subsystems.drive.motors.m]\ncan_id = 1\n"),
                std::invalid_argument);
-  EXPECT_THROW(talos::config::ParseRobotConfigString(std::string(
+  EXPECT_THROW(talos::config::ParseRobotConfigString(
                    "[subsystems.drive.trajectories]\nt = \"a\\u0000b\"\n"
-                   "[subsystems.drive.motors.m]\ncan_id = 1\n")),
+                   "[subsystems.drive.motors.m]\ncan_id = 1\n"),
                std::invalid_argument);
-  EXPECT_THROW(talos::config::ParseRobotConfigString(std::string(
+  EXPECT_THROW(talos::config::ParseRobotConfigString(
                    "[simulation.mujoco]\nrobot_model = \"../outside.xml\"\n"
-                   "[subsystems.drive.motors.m]\ncan_id = 1\n")),
+                   "[subsystems.drive.motors.m]\ncan_id = 1\n"),
                std::invalid_argument);
-  EXPECT_THROW(talos::config::ParseRobotConfigString(std::string(
+  EXPECT_THROW(talos::config::ParseRobotConfigString(
                    "[simulation.mujoco]\nrobot_model = \"a\\u0000b.xml\"\n"
-                   "[subsystems.drive.motors.m]\ncan_id = 1\n")),
+                   "[subsystems.drive.motors.m]\ncan_id = 1\n"),
                std::invalid_argument);
 
   fs::remove_all(root, ec);

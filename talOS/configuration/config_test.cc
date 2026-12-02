@@ -492,7 +492,7 @@ TEST(ConfigTest, HardwareRangesAreRefusedPastTheirBounds) {
          {"device count", std::to_string(max + 1) + " " + std::string{kind},
           "the gateway carries at most " + std::to_string(max)}});
   };
-  const auto numbered = [](std::string key, int first) {
+  const auto numbered = [](const std::string& key, int first) {
     return [key, first](std::size_t i) {
       return key + " = " + std::to_string(static_cast<int>(i) + first) + "\n";
     };
@@ -548,7 +548,7 @@ TEST(ConfigTest, MotorLimitsAboveTheGatewayCeilingsAreRefusedAtLoad) {
                     << hardware::CheckCeilings(past.hardware).reason;
     } catch (const std::invalid_argument& error) {
       const std::string what = error.what();
-      for (const auto named :
+      for (const auto& named :
            {std::string{"lift"},
             std::string{row.key} + " = " + std::string{row.past_ceiling},
             std::string{row.ceiling}}) {
