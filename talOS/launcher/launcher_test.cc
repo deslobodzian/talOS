@@ -1900,68 +1900,130 @@ std::vector<std::string> GraphErrors(const std::string& graph) {
   return errors;
 }
 
-// A node that calls talos::AllowUntargetedOutputs only when it is not
-// describing gives the lint a probe without the opt-out, so the run's live
-// hardware request, which carries it, differs from the probe's. The same
-// opt-out described openly is no mismatch.
-// REQ-SAFE-42, REQ-CONTRACT-11
-TEST(LauncherGraphTest, AnOptOutTheProbeDidNotDescribeIsAnEndpointMismatch) {
-  auto described = Sender("/hw/request/alpha", 64);
-  described.flags = introspect::naming::kSourceFlagHardwareRequest;
-  auto opted_out = described;
-  opted_out.flags |= introspect::naming::kSourceFlagUntargetedOutputs;
+// One way a running node's endpoint can differ from its --describe probe's
+// in a single field EndpointMismatch compares, and the text naming that
+// field in its message.
+struct EndpointFieldCase {
+  std::string_view field;
+  introspect::naming::SourceShape probe;
+  introspect::naming::SourceShape live;
+  std::string_view named;
+};
 
-  const std::string hidden = EndpointMismatch({described}, {opted_out});
-  EXPECT_NE(hidden.find("/hw/request/alpha"), std::string::npos) << hidden;
-  EXPECT_NE(hidden.find("untargeted_outputs"), std::string::npos) << hidden;
-  EXPECT_EQ(EndpointMismatch({opted_out}, {opted_out}), "");
+introspect::naming::SourceShape WithFlags(introspect::naming::SourceShape end,
+                                          std::uint32_t flags) {
+  end.flags = flags;
+  return end;
 }
 
-// REQ-SAFE-27, REQ-CONTRACT-11: EndpointMismatch catches a live node that
-// drops or adds hardware_request on /hw/request/<node> compared to its
-// --describe probe.
-TEST(LauncherGraphTest, DroppedHardwareRequestFlagIsAnEndpointMismatch) {
-  auto described = Sender("/hw/request/alpha", 64);
-  described.flags = introspect::naming::kSourceFlagHardwareRequest;
-  auto raw_live = Sender("/hw/request/alpha", 64);
-
-  const std::string dropped = EndpointMismatch({described}, {raw_live});
-  EXPECT_NE(dropped.find("/hw/request/alpha"), std::string::npos) << dropped;
-  EXPECT_NE(dropped.find("hardware_request"), std::string::npos) << dropped;
-
-  const std::string added = EndpointMismatch({raw_live}, {described});
-  EXPECT_NE(added.find("/hw/request/alpha"), std::string::npos) << added;
-  EXPECT_NE(added.find("hardware_request"), std::string::npos) << added;
-
-  EXPECT_EQ(EndpointMismatch({described}, {described}), "");
+introspect::naming::SourceShape WithLayout(introspect::naming::SourceShape end,
+                                           std::uint32_t bytes,
+                                           std::uint32_t alignment) {
+  end.message_bytes = bytes;
+  end.alignment = alignment;
+  return end;
 }
 
-// REQ-SAFE-14, REQ-CONTRACT-11: EndpointMismatch catches a live node that
-// drops operator_arming on a target lane or drops internal_driver_station on
-// /hw/state/driver_station compared to its --describe probe.
-TEST(LauncherGraphTest,
-     HiddenUnarmedTeleopLaneOrDriverStationIsAnEndpointMismatch) {
-  auto armed = Sender("/alpha/target/teleop", 24);
-  armed.flags = introspect::naming::kSourceFlagOperatorArming;
-  auto unarmed = Sender("/alpha/target/teleop", 24);
-  const std::string dropped_arming = EndpointMismatch({armed}, {unarmed});
-  EXPECT_NE(dropped_arming.find("/alpha/target/teleop"), std::string::npos)
-      << dropped_arming;
-  EXPECT_NE(dropped_arming.find("operator_arming"), std::string::npos)
-      << dropped_arming;
-  EXPECT_EQ(EndpointMismatch({armed}, {armed}), "");
+// Every field EndpointMismatch compares, each differing alone. The lint
+// judged the probe's graph, so a live end that differs from it in any of
+// these ran unchecked: a probe's watcher that runs as a sender is an
+// unlinted second writer; a changed optional, external or observer turns a
+// read the lint exempted into one it never checked, or the reverse; a
+// changed hardware_request, untargeted_outputs, operator_arming or
+// internal_driver_station hides an actuation-gating attribute.
+std::vector<EndpointFieldCase> EndpointFieldCases() {
+  namespace naming = introspect::naming;
+  const auto request = WithFlags(Sender("/hw/request/alpha", 64),
+                                 naming::kSourceFlagHardwareRequest);
+  const auto teleop = Sender("/alpha/target/teleop", 24);
+  const auto station = Watcher("/hw/state/driver_station", 1436);
+  const auto feed = Watcher("/beta/state", 48);
+  return {
+      {"kind", Watcher("/alpha/target/auto", 24),
+       Sender("/alpha/target/auto", 24), "SENDER"},
+      {"message_bytes", feed, WithLayout(feed, 56, feed.alignment), "56 B"},
+      {"alignment", feed, WithLayout(feed, feed.message_bytes, 4), "align 4"},
+      {"external", feed, WithFlags(feed, naming::kSourceFlagExternal),
+       "external"},
+      {"optional", feed, WithFlags(feed, naming::kSourceFlagOptional),
+       "optional"},
+      {"observer", feed, WithFlags(feed, naming::kSourceFlagObserver),
+       "observer"},
+      {"hardware_request", request, Sender("/hw/request/alpha", 64),
+       "hardware_request"},
+      {"untargeted_outputs", request,
+       WithFlags(request, naming::kSourceFlagHardwareRequest |
+                              naming::kSourceFlagUntargetedOutputs),
+       "untargeted_outputs"},
+      {"operator_arming", WithFlags(teleop, naming::kSourceFlagOperatorArming),
+       teleop, "operator_arming"},
+      {"internal_driver_station",
+       WithFlags(station, naming::kSourceFlagInternalDriverStation), station,
+       "internal_driver_station"},
+  };
+}
 
-  auto internal_ds = Watcher("/hw/state/driver_station", 1436);
-  internal_ds.flags = introspect::naming::kSourceFlagInternalDriverStation;
-  auto explicit_ds = Watcher("/hw/state/driver_station", 1436);
-  const std::string dropped_internal =
-      EndpointMismatch({internal_ds}, {explicit_ds});
-  EXPECT_NE(dropped_internal.find("/hw/state/driver_station"),
-            std::string::npos)
-      << dropped_internal;
-  EXPECT_NE(dropped_internal.find("internal_driver_station"), std::string::npos)
-      << dropped_internal;
-  EXPECT_EQ(EndpointMismatch({internal_ds}, {internal_ds}), "");
+// A live end that differs from the probe's in exactly one compared field is
+// a mismatch naming the topic and that field, whichever side carries it; the
+// same end on both sides is none. (The launcher prefixes the node's name:
+// Launcher::CheckEndpoints.)
+// REQ-CONTRACT-11, REQ-SAFE-14, REQ-SAFE-27, REQ-SAFE-42
+TEST(LauncherGraphTest, EachComparedEndpointFieldIsAnEndpointMismatch) {
+  for (const auto& row : EndpointFieldCases()) {
+    SCOPED_TRACE(std::string{row.field});
+    for (const auto& [probe, live] :
+         {std::pair{row.probe, row.live}, std::pair{row.live, row.probe}}) {
+      const std::string mismatch = EndpointMismatch({probe}, {live});
+      EXPECT_NE(mismatch.find(row.probe.name), std::string::npos) << mismatch;
+      EXPECT_NE(mismatch.find(row.named), std::string::npos) << mismatch;
+      EXPECT_NE(mismatch.find("live only: "), std::string::npos) << mismatch;
+      EXPECT_NE(mismatch.find("described only: "), std::string::npos)
+          << mismatch;
+    }
+    EXPECT_EQ(EndpointMismatch({row.probe}, {row.probe}), "");
+    EXPECT_EQ(EndpointMismatch({row.live}, {row.live}), "");
+  }
+}
+
+// What EndpointMismatch does not compare: timers, latest_only (the loop's
+// delivery detail) and the schema and ring slots, which the registry does
+// not carry. A live end differing only in those is no mismatch.
+// REQ-CONTRACT-11
+TEST(LauncherGraphTest, UncomparedEndpointFieldsAreNoEndpointMismatch) {
+  const auto probe = Watcher("/beta/state", 48);
+  auto live = probe;
+  live.flags = introspect::naming::kSourceFlagLatestOnly;
+  live.schema.clear();
+  live.schema_hash = 0;
+  live.slots = 0;
+  introspect::naming::SourceShape timer;
+  timer.kind = event::SourceKind::TIMER;
+  timer.name = "update";
+  EXPECT_EQ(EndpointMismatch({probe, timer}, {live}), "");
+}
+
+// An end only one side has is a mismatch naming it on that side; a live row
+// holding only part of the node's sources (live_complete false) reports
+// live-only ends and no described-only ones. Ends are multisets: a second
+// copy of one end is an end of its own.
+// REQ-CONTRACT-11
+TEST(LauncherGraphTest, AnEndOnlyOneSideHasIsAnEndpointMismatch) {
+  const auto shared = Watcher("/beta/state", 48);
+  const auto extra = Sender("/alpha/state", 32);
+
+  const std::string live_only = EndpointMismatch({shared}, {shared, extra});
+  EXPECT_EQ(live_only.rfind("live only: ", 0), 0U) << live_only;
+  EXPECT_NE(live_only.find("/alpha/state"), std::string::npos) << live_only;
+  EXPECT_EQ(live_only.find("/beta/state"), std::string::npos) << live_only;
+
+  const std::string described_only =
+      EndpointMismatch({shared, extra}, {shared});
+  EXPECT_EQ(described_only.rfind("described only: ", 0), 0U) << described_only;
+  EXPECT_NE(described_only.find("/alpha/state"), std::string::npos)
+      << described_only;
+  EXPECT_EQ(EndpointMismatch({shared, extra}, {shared}, false), "");
+
+  EXPECT_NE(EndpointMismatch({shared}, {shared, shared}), "");
 }
 
 // REQ-SAFE-42, REQ-CONTRACT-11: the launcher passes
