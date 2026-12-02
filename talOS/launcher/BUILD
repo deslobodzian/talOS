@@ -1408,8 +1408,12 @@ cc_test(
     srcs = ["launcher_edge_test.cc"],
     data = [":delivery_loss_node"],
     env = {"TALOS_DELIVERY_LOSS_NODE": "$(rlocationpath :delivery_loss_node)"},
-    # Each spawn is two fork()s; see launcher_test.
-    tags = ["no_macos_sanitizer"],
+    # Every case spawns real processes (docs/TESTING.md §2). Each spawn is
+    # two fork()s; see launcher_test.
+    tags = [
+        "integration",
+        "no_macos_sanitizer",
+    ],
     deps = [
         ":child_output",
         ":first_exec",

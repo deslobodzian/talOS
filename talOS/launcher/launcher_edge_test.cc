@@ -9,6 +9,11 @@
 //    normally before SIGKILL (REQ-OPS-08, REQ-OPS-30).
 // 4. PublishedEndpoints catching a running node that declared endpoints in
 //    --describe but published zero sources at runtime (REQ-CONTRACT-11).
+// Every case spawns real processes, so the target is in the integration lane
+// (docs/TESTING.md §2): waits are on events (a manifest run, a registry row,
+// an sd_notify datagram, a fifo line) under a hang bound of kHangMs, and a
+// deadline that must not have fired is judged on the stepped supervision
+// clock, never by waiting (§6.3).
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -60,8 +65,11 @@ namespace {
 using namespace std::chrono_literals;
 
 constexpr int kHangSeconds = 20;
+// Bounds a hang only (docs/TESTING.md §6.3: 10 s or more); no healthy run
+// waits for it.
+constexpr int kHangMs = 10000;
 constexpr int kWaitPollMs = 5;
-constexpr int kMaxWaitPolls = 1000;  // 5 s upper bound on event polls.
+constexpr int kMaxWaitPolls = kHangMs / kWaitPollMs;
 
 std::string TempPath(std::string_view name) {
   return ::testing::TempDir() + "/talos_launcher_edge_" +
@@ -81,9 +89,8 @@ std::vector<std::string> ReadLines(const std::string& path) {
   return lines;
 }
 
-bool PollUntil(const std::function<bool()>& done,
-               int max_polls = kMaxWaitPolls) {
-  for (int i = 0; i < max_polls; ++i) {
+bool PollUntil(const std::function<bool()>& done) {
+  for (int i = 0; i < kMaxWaitPolls; ++i) {
     if (done()) return true;
     ::poll(nullptr, 0, kWaitPollMs);
   }
@@ -184,7 +191,12 @@ std::string WriteDescribingStub(std::string_view tag, std::string_view node,
   return testing::WriteWarmStub(TempPath(tag) + ".sh", out.str());
 }
 
-// Captures sd_notify datagrams over NOTIFY_SOCKET with poll-based waits.
+// Captures sd_notify datagrams over NOTIFY_SOCKET with poll-based waits. It
+// also sets WATCHDOG_USEC to 2 s, a watchdog interval of 1 s on the
+// supervision clock, far below kLockFileRefresh: once READY=1 is out, the
+// refusal loop's first pass after each move of a held clock past that
+// interval sends WATCHDOG=1 after its refresh check, so the datagram shows
+// that a whole pass judged the clock where the test put it.
 class NotifyCapture {
  public:
   NotifyCapture() {
@@ -203,9 +215,11 @@ class NotifyCapture {
       throw std::runtime_error("cannot bind notify socket " + path_);
     }
     ::setenv("NOTIFY_SOCKET", path_.c_str(), 1);
+    ::setenv("WATCHDOG_USEC", "2000000", 1);
   }
 
   ~NotifyCapture() {
+    ::unsetenv("WATCHDOG_USEC");
     ::unsetenv("NOTIFY_SOCKET");
     if (fd_ >= 0) ::close(fd_);
     ::unlink(path_.c_str());
@@ -436,7 +450,7 @@ TEST(LauncherEdgeTest,
   int exit_code = -1;
   std::thread runner([&] { exit_code = Launcher{options}.Run(); });
 
-  const bool ready = notify.WaitFor("READY=1", 10000);
+  const bool ready = notify.WaitFor("READY=1", kHangMs);
   // Open go_fifo to unblock the bridge's 256 KiB write (only after READY=1
   // proves port_announced == true).
   {
@@ -449,7 +463,7 @@ TEST(LauncherEdgeTest,
   }
 
   std::string done_line;
-  const bool drained = ReadLineFromFifo(done_fifo, done_line, 2000);
+  const bool drained = ReadLineFromFifo(done_fifo, done_line, kHangMs);
 
   // Verify session_lock_ is refreshed every kLockFileRefresh during refusal.
   const std::string lock_path =
@@ -470,19 +484,17 @@ TEST(LauncherEdgeTest,
   if (ready && drained) {
     aged_ok = age_lock();
     if (aged_ok) {
+      // The first pass at half the refresh interval sends WATCHDOG=1 after
+      // its lock refresh check; the lock must still be aged after it.
       clock.HoldAt(start + std::chrono::nanoseconds{kLockFileRefresh} / 2);
-      // Give the refusal loop a couple of wakeups; mtime must stay aged.
-      SupervisionWakeup::Wake();
-      ::poll(nullptr, 0, 20);
-      stayed_aged_before_due = lock_aged();
+      stayed_aged_before_due =
+          notify.WaitFor("WATCHDOG=1", kHangMs) && lock_aged();
 
       clock.HoldAt(start + kLockFileRefresh);
-      refreshed_when_due = PollUntil(
-          [&] {
-            SupervisionWakeup::Wake();
-            return !lock_aged();
-          },
-          200);
+      refreshed_when_due = PollUntil([&] {
+        SupervisionWakeup::Wake();
+        return !lock_aged();
+      });
     }
   }
 
@@ -559,7 +571,7 @@ TEST(LauncherEdgeTest,
   int exit_code = -1;
   std::thread runner([&] { exit_code = Launcher{options}.Run(); });
 
-  const bool ready = notify.WaitFor("READY=1", 10000);
+  const bool ready = notify.WaitFor("READY=1", kHangMs);
 
   constexpr time_t kAged = 1'000'000;
   const auto age_graph = [&graph_path] {
@@ -593,20 +605,19 @@ TEST(LauncherEdgeTest,
   if (ready) {
     aged_ok = age_graph();
     if (aged_ok) {
+      // The first pass at half the refresh interval sends WATCHDOG=1 after
+      // its refresh check; graph.json must still be aged after it.
       clock.HoldAt(start + std::chrono::nanoseconds{kLockFileRefresh} / 2);
-      SupervisionWakeup::Wake();
-      ::poll(nullptr, 0, 20);
-      stayed_aged_before_due = graph_aged();
+      stayed_aged_before_due =
+          notify.WaitFor("WATCHDOG=1", kHangMs) && graph_aged();
 
       unlinked_ok = ::unlink(dir_lock_path.c_str()) == 0;
       if (unlinked_ok) {
         clock.HoldAt(start + kLockFileRefresh);
-        refreshed_and_logged = PollUntil(
-            [&] {
-              SupervisionWakeup::Wake();
-              return !graph_aged() && retake_reports() > 0;
-            },
-            2000);
+        refreshed_and_logged = PollUntil([&] {
+          SupervisionWakeup::Wake();
+          return !graph_aged() && retake_reports() > 0;
+        });
         dir_lock_held_after_retake =
             SessionDirectoryLock::Held(session_dir, false);
 
@@ -616,13 +627,11 @@ TEST(LauncherEdgeTest,
         second_unlinked_ok = ::unlink(dir_lock_path.c_str()) == 0;
         if (second_aged_ok && second_unlinked_ok) {
           clock.HoldAt(start + 2 * kLockFileRefresh);
-          retaken_again = PollUntil(
-              [&] {
-                SupervisionWakeup::Wake();
-                return !graph_aged() &&
-                       SessionDirectoryLock::Held(session_dir, false);
-              },
-              2000);
+          retaken_again = PollUntil([&] {
+            SupervisionWakeup::Wake();
+            return !graph_aged() &&
+                   SessionDirectoryLock::Held(session_dir, false);
+          });
         }
       }
     }
@@ -712,7 +721,7 @@ TEST(LauncherEdgeTest,
     ASSERT_GT(proc.pid, 0);
 
     std::string bye;
-    ASSERT_TRUE(ReadLineFromFifo(ready_fifo, bye, 2000));
+    ASSERT_TRUE(ReadLineFromFifo(ready_fifo, bye, kHangMs));
     // Wait until the child is a zombie without reaping it (WNOWAIT), so
     // Finish() deterministically reaps the normal exit status (code 7).
     const bool exited_before_finish = PollUntil([&] {
@@ -782,7 +791,7 @@ TEST(LauncherEdgeTest,
     ASSERT_GT(proc.pid, 0);
 
     std::string up;
-    ASSERT_TRUE(ReadLineFromFifo(ready_fifo, up, 2000));
+    ASSERT_TRUE(ReadLineFromFifo(ready_fifo, up, kHangMs));
 
     bridge.Finish(proc, /*stop_requested=*/true);
     output.Stop();
@@ -854,13 +863,11 @@ TEST(LauncherEdgeTest,
       });
       if (observed && !finished.load()) {
         const uint64_t target_pass = passes.Started() + 3;
-        PollUntil(
-            [&] {
-              if (finished.load()) return true;
-              SupervisionWakeup::Wake();
-              return passes.Started() >= target_pass;
-            },
-            200);
+        PollUntil([&] {
+          if (finished.load()) return true;
+          SupervisionWakeup::Wake();
+          return passes.Started() >= target_pass;
+        });
       }
       if (!finished.load()) ::kill(::getpid(), SIGTERM);
     }};
@@ -907,12 +914,10 @@ TEST(LauncherEdgeTest,
           [&] { return RegistryRowDispatched("alpha", session_id, 2); });
       if (observed) {
         const uint64_t target_pass = passes.Started() + 2;
-        PollUntil(
-            [&] {
-              SupervisionWakeup::Wake();
-              return passes.Started() >= target_pass;
-            },
-            200);
+        PollUntil([&] {
+          SupervisionWakeup::Wake();
+          return passes.Started() >= target_pass;
+        });
       }
       ::kill(::getpid(), SIGTERM);
     }};

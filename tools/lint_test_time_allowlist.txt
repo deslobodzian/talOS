@@ -50,6 +50,7 @@ talOS/introspection/registry_real_clock_test.cc clock 5 integration: the reporte
 talOS/introspection/registry_real_clock_test.cc sleep 1 integration: the construction heartbeat beats every 10 ms on the reporter's own thread and signals nothing; its row is polled 2 ms apart
 talOS/launcher/continuity_test.cc sleep 2 integration: spawned processes; polls a restarted node's log and its writer claim (no notification exists), ended by the session ending
 talOS/launcher/launcher_death_test.cc clock 6 integration: deadlines of waits on a spawned launcher's processes, and the measured kill latency
+talOS/launcher/launcher_edge_test.cc sleep 1 integration: spawned processes; PollUntil paces polls of the manifest, registry and files the children write 5 ms apart (no notification exists), for at least 10 s, a bound on a hang only
 talOS/launcher/launcher_test.cc clock 22 integration: spawned processes; elapsed bounds show a probe deadline or a stop fired far inside the wait it cuts short, and deadlines bound polls of files the children write
 talOS/launcher/launcher_test.cc sleep 6 integration: paces polls of files and the manifest that spawned children write (no notification exists)
 talOS/launcher/log_budget_test.cc clock 4 integration: an in-test gateway stamps and paces State and Driver Station frames on the real clock; a 30 s deadline bounds the wait for every log to rotate
@@ -88,7 +89,6 @@ bench/main_processor/simulation/cpp_full_graph_sim_test.py clock 1 baseline: clo
 bench/main_processor/simulation/soak_test.py clock 1 baseline: time.time_ns, recorded unreviewed when the lint learned it
 examples/mujoco_rig/shot_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
 studio/bridge/bandwidth_test.py clock 2 baseline: clock_gettime and time.time_ns, recorded unreviewed when the lint learned them
-talOS/launcher/launcher_edge_test.cc sleep 3 baseline: poll(nullptr, 0, ms) as a sleep, recorded unreviewed when the lint learned it
 talOS/launcher/session_report_live_test.py clock 3 baseline: clock_gettime, recorded unreviewed when the lint learned it
 talOS/mechanisms/stall_homing_sim_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
 talOS/rtms/test.cc clock 2 baseline: clock_gettime, recorded unreviewed when the lint learned it
