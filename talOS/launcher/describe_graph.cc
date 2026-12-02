@@ -907,11 +907,33 @@ std::vector<naming::Diagnostic> DescribeGraph(
       shapes.push_back({described.declared.name, described.declared.target,
                         std::move(sources), spec.name == kHardwareNodeName});
       if (described.declared.name != described.roster_name) {
-        probe_findings.push_back(
-            {naming::Severity::WARNING, described.roster_name,
-             "the config calls this node '" + described.roster_name +
-                 "' but the binary describes itself as '" +
-                 described.declared.name + "'"});
+        // A subsystem's node runs under the name it was built with, so it
+        // reads another subsystem's table (none: not its period_us, params
+        // or target policy) and target coverage, keyed by the subsystem,
+        // never judges it. The launcher's own members are known by their
+        // roster slot whatever their binary calls itself.
+        const bool subsystem = spec.name != kHardwareNodeName &&
+                               !spec.sim_gateway && !spec.studio_bridge;
+        std::string message = "the config calls this node '" +
+                              described.roster_name +
+                              "' but the binary describes itself as '" +
+                              described.declared.name + "'";
+        if (subsystem) {
+          message +=
+              ", the name it runs as: it reads no [subsystems." +
+              described.roster_name +
+              "] table (period_us, parameters, target policy) and target "
+              "coverage does not judge it; name the node '" +
+              described.roster_name + "' (node_name in its BUILD rule)";
+          if (require_target_coverage)
+            message +=
+                "; [robot] require_target_coverage (which commissioned = "
+                "true sets) refuses it";
+        }
+        probe_findings.push_back({subsystem && require_target_coverage
+                                      ? naming::Severity::ERROR
+                                      : naming::Severity::WARNING,
+                                  described.roster_name, std::move(message)});
       }
     } else if (spec.studio_bridge) {
       probe_findings.push_back(StudioBridgeFinding(

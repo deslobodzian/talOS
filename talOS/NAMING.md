@@ -116,6 +116,10 @@ or `studio_bridge` is an ordinary node. The node's Bazel label must match the
 name in its package leaf, its repository (at a repository root), or its rule:
 `//bench/main_processor/swerve_module:node`, `@wrist//:node`,
 `//examples/superstructure/cpp:elevator`.
+A subsystem whose binary's `--describe` gives another name runs under that
+name, without its `[subsystems.<name>]` table or target policy: the launch
+warns naming the subsystem, and refuses it under
+`[robot] require_target_coverage`, whose coverage check it would escape.
 
 Message types are PascalCase in the package's FlatBuffers namespace
 (`shooter::ShooterTarget`); fields are `snake_case` with the unit in the name

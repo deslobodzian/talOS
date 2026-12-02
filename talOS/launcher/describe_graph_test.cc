@@ -781,6 +781,83 @@ TEST(DescribeGraphUnitTest,
   std::filesystem::remove_all(dir);
 }
 
+// A stub at `dir`/`file` that answers --describe as `name` of `target`.
+std::string DescribingStubAt(const std::filesystem::path& dir,
+                             std::string_view file, std::string name,
+                             std::string target, std::string_view before = "") {
+  introspect::Description description;
+  description.name = std::move(name);
+  description.target = std::move(target);
+  const std::filesystem::path path = dir / file;
+  WriteExecutableStub(path, "#!/bin/sh\n" + std::string{before} +
+                                "cat <<'TALOS_DESCRIBE'\n" +
+                                introspect::DescribeToJson(description) +
+                                "TALOS_DESCRIBE\nexit 0\n");
+  return path.string();
+}
+
+NodeSpec StubSpec(std::string name, std::string target, std::string binary) {
+  NodeSpec spec;
+  spec.name = std::move(name);
+  spec.target = std::move(target);
+  spec.binary_path = std::move(binary);
+  return spec;
+}
+
+// The finding about `subject` whose message contains `text`, if any.
+const naming::Diagnostic* FindingAbout(
+    const std::vector<naming::Diagnostic>& diagnostics,
+    std::string_view subject, std::string_view text) {
+  const auto it = std::find_if(
+      diagnostics.begin(), diagnostics.end(), [&](const auto& diagnostic) {
+        return diagnostic.subject == subject &&
+               diagnostic.message.find(text) != std::string::npos;
+      });
+  return it == diagnostics.end() ? nullptr : &*it;
+}
+
+// A subsystem whose binary describes itself by another name runs as that
+// name: without its subsystem's table, so without its target policy, and
+// target coverage, keyed by the subsystem, never judges it. Where coverage
+// is required that is an error naming the subsystem; elsewhere a warning.
+// The hardware bridge is known by its roster slot, so a replacement binary
+// of another name stays a warning.
+// REQ-CONTRACT-09, REQ-SAFE-41
+TEST(DescribeGraphUnitTest, ASubsystemWhoseBinaryHasAnotherNameFailsCoverage) {
+  const std::filesystem::path dir =
+      std::filesystem::path{::testing::TempDir()} / "describe_graph_misnamed";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const std::vector<NodeSpec> specs{
+      StubSpec(std::string{kHardwareNodeName}, "//example/rio_bridge:node",
+               DescribingStubAt(dir, "bridge.sh", "rio_bridge",
+                                "//example/rio_bridge:node")),
+      StubSpec("superstructure", "//example/coordinator:node",
+               DescribingStubAt(dir, "coordinator.sh", "coordinator",
+                                "//example/coordinator:node")),
+  };
+  LauncherOptions options;
+  options.output_dir = dir.string();
+  for (const bool coverage : {false, true}) {
+    SCOPED_TRACE(coverage ? "coverage required" : "coverage not required");
+    std::vector<NodeDescription> described;
+    const auto diagnostics =
+        DescribeGraph(specs, options, described, {}, {}, coverage);
+    const auto* misnamed =
+        FindingAbout(diagnostics, "superstructure", "coordinator");
+    ASSERT_NE(misnamed, nullptr);
+    EXPECT_EQ(misnamed->severity,
+              coverage ? naming::Severity::ERROR : naming::Severity::WARNING)
+        << misnamed->ToString();
+    const auto* bridge =
+        FindingAbout(diagnostics, kHardwareNodeName, "rio_bridge");
+    ASSERT_NE(bridge, nullptr);
+    EXPECT_EQ(bridge->severity, naming::Severity::WARNING)
+        << bridge->ToString();
+  }
+  std::filesystem::remove_all(dir);
+}
+
 // REQ-OPS-01: ProbeDescribe refuses a probe that prints valid JSON and then
 // exits non-zero or dies by a fatal signal, clearing `out` rather than
 // keeping parsed or pre-existing fields.
