@@ -199,9 +199,11 @@ struct (`drivetrain::ChassisTarget`), and
 `FollowerOutput` also carries the reference sample, the errors, `finished`
 (the time has reached the end and the pose is within `position_tolerance_m`
 and `heading_tolerance_rad` of the final pose) and `valid` (false, with zero
-speeds and the controller state untouched, when the time, period or pose is
-not finite). The integral is held within `integral_limit` (output units); 0
-turns it off. The derivative is the change in error since it was last taken
+speeds and the controller state untouched, in the cases
+`FollowerOutput::valid` lists in
+[`holonomic_follower.h`](holonomic_follower.h)). The integral is held within
+`integral_limit` (output units); 0 turns it off. The derivative is the
+change in error since it was last taken
 (the heading's wrapped, so crossing +-pi is not a 2 pi step) over the time
 since then; while that time is under `kMinDerivativePeriod_s` (1 ms) it holds
 its last value, so a near-zero `dt_s` cannot turn noise into a huge command.

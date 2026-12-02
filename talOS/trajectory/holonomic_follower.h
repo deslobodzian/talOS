@@ -57,8 +57,10 @@ struct FollowerOutput {
   // The step's time has reached the end of the trajectory and the measured
   // pose is within both tolerances of its final pose.
   bool finished = false;
-  // False when the time, period or measured pose is not finite: the speeds
-  // are zero and the controller's state is left unchanged.
+  // False when the time, period or measured pose is not finite, the period
+  // is negative, the trajectory is empty, or its sample at the step's time is
+  // not finite: the speeds are zero and the controller's state is left
+  // unchanged.
   bool valid = false;
 };
 
