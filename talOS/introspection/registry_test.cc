@@ -177,6 +177,7 @@ TEST_F(Registry, KilledInitializerIsRecoveredByTheNextWriter) {
   EXPECT_TRUE(nodes.front().alive);
 }
 
+// REQ-OPS-17
 TEST_F(Registry, KilledClaimantDoesNotConsumeAnyOfThe32Slots) {
   RegistryMapping mapping{path_};
   Children children;
@@ -463,6 +464,7 @@ TEST_F(Registry, SelectionsBeyondTheSlotAreCountedAndARecycledSlotHasNone) {
   EXPECT_EQ(nodes.front().declared_selection_count, 0u);
 }
 
+// REQ-OPS-17
 TEST_F(Registry, ReclaimedSlotRejectsUpdatesFromItsPreviousOwner) {
   auto old = std::make_unique<NodeRegistration>(
       NodeRegistration::Identity{.name = "old"}, path_);
@@ -521,6 +523,7 @@ TEST_F(Registry, ReaderReportsNothingBeforeAnyNodeStarts) {
   EXPECT_FALSE(RegistryReader::open(temp_registry("none")).has_value());
 }
 
+// REQ-OPS-17
 TEST_F(Registry, ANewClaimSweepsSlotsLeftBehindByACrashedNode) {
   // A node that died without releasing (SIGKILL, crash) leaves an ACTIVE
   // slot whose heartbeat ages out. The next session's first claim must sweep
