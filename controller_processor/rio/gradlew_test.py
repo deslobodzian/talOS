@@ -1,10 +1,10 @@
 """Tests //controller_processor/rio:gradlew staging, stamping and forwarding.
 
-REQ-DEV-30, REQ-CONTRACT-30: the Bazel-exported gradlew runner
-stages controller_processor/rio and its talOS sources into a cache directory
-without mutating the checkout, stamps -PtalosRevision/-PtalosDirty from the
-talOS checkout, forwards the caller's .wpilib/wpilib_preferences.json and CLI
-arguments, and preserves mtimes for unchanged files.
+The Bazel-exported gradlew runner stages controller_processor/rio and its
+talOS sources into a cache directory without mutating the checkout, stamps
+-PtalosRevision/-PtalosDirty from the talOS checkout, forwards the caller's
+.wpilib/wpilib_preferences.json and CLI arguments, and preserves mtimes for
+unchanged files.
 """
 
 import fcntl
