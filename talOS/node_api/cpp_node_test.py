@@ -198,6 +198,44 @@ class CppNodeTest(unittest.TestCase):
         sim.step(0.03)
         self.assertEqual(sim.node("probe").tick, 3)
 
+    # REQ-DEV-09: a hosted class whose constructor throws after registering
+    # this-capturing callbacks leaves them on the Node. A host that catches
+    # the TalosError must not get a node that runs them on the destroyed
+    # object: the node never starts, and the error names the class.
+    def test_failed_hosted_construction_never_starts_the_node(self):
+        from demo.Goal import Goal
+        from talos.testing import Sim
+
+        path = runfiles.Create().Rlocation(os.environ["TALOS_PROBE_LIB"])
+        ThrowingProbe = talos.cpp_node(path, "throwing_probe")
+        orphan_calls = ctypes.CDLL(path).talos_probe_orphan_calls
+        orphan_calls.restype = ctypes.c_int
+        caught = []
+
+        class CatchingHost:
+            def __init__(self, node):
+                try:
+                    ThrowingProbe(node)
+                except talos.TalosError as err:
+                    caught.append(str(err))
+
+        sim = Sim.from_toml(
+            "[robot]\nperiod_us = 10000\ncommand_timeout_us = 100000\n"
+            "[subsystems.probe]\n")
+        refused = None
+        try:
+            sim.add(CatchingHost, "probe")
+        except talos.TalosError as err:
+            refused = str(err)
+        if refused is None:
+            sim.publish(Goal, "/test/state", height_rot=1.0, enabled=True,
+                        tick_count=1)
+        sim.step(0.05)
+        self.assertEqual(caught, ["ThrowingProbe refused after registering"])
+        self.assertEqual(orphan_calls(), 0)
+        self.assertIsNotNone(refused)
+        self.assertIn("ThrowingProbe", refused)
+
     # REQ-DEV-09: talos_cc_shared_node links libtalos_node.so dynamically with
     # soname matching and Linux -z defs, and libtalos_node.so claims the whole
     # //talOS framework closure in exports_filter while linking its packages

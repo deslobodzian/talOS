@@ -2904,14 +2904,17 @@ TEST(Node, HostCppNodeAfterStartFailsAtomicallyWithoutOrphaningExtension) {
   Node& node = sim.node("listener");
 
   for (int attempt = 0; attempt < 2; ++attempt) {
-    EXPECT_EQ(detail::HostCppNode<HostedWithUpdate>(&node), -1);
+    EXPECT_EQ(detail::HostCppNode<HostedWithUpdate>(&node, "HostedWithUpdate"),
+              -1);
     const std::string err = detail::NodeDetail::host_error();
     EXPECT_NE(err.find("constructor"), std::string::npos) << err;
     EXPECT_EQ(
         detail::NodeDetail::find_extension(node, typeid(HostedWithUpdate)),
         nullptr);
   }
-  EXPECT_EQ(detail::HostCppNode<HostedWithoutUpdate>(&node), -1);
+  EXPECT_EQ(
+      detail::HostCppNode<HostedWithoutUpdate>(&node, "HostedWithoutUpdate"),
+      -1);
   const std::string no_upd_err = detail::NodeDetail::host_error();
   EXPECT_NE(no_upd_err.find("constructor"), std::string::npos) << no_upd_err;
   EXPECT_EQ(
@@ -2933,7 +2936,8 @@ TEST(Node, HostCppNodeAfterStartFailsAtomicallyWithoutOrphaningExtension) {
       .simulation = true,
       .loop = &port,
   });
-  ASSERT_EQ(detail::HostCppNode<HostedWithUpdate>(fresh.get()), 0)
+  ASSERT_EQ(
+      detail::HostCppNode<HostedWithUpdate>(fresh.get(), "HostedWithUpdate"), 0)
       << detail::NodeDetail::host_error();
   auto* hosted = static_cast<HostedWithUpdate*>(
       detail::NodeDetail::find_extension(*fresh, typeid(HostedWithUpdate)));

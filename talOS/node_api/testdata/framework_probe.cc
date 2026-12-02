@@ -1,9 +1,12 @@
 // An exported C++ node, plus where the framework it calls lives, for
 // cpp_node_test.py.
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
+#include "python/talos_test_message_generated.h"
 #include "talOS/devices/devices.h"
 #include "talOS/hardware/gateway.h"
 #include "talOS/node/access.h"
@@ -27,6 +30,24 @@ struct FailingProbe {
   }
 };
 
+// Calls into a ThrowingProbe after its construction failed: each would run
+// on a destroyed object.
+int g_orphan_calls = 0;
+void CountOrphanCall(const void* /*object*/) { ++g_orphan_calls; }
+
+// Registers a timer, a subscription callback and an after_update hook, each
+// capturing this, then fails construction.
+struct ThrowingProbe {
+  explicit ThrowingProbe(talos::Node& node) {
+    using namespace std::chrono_literals;
+    node.every(10ms, [this] { CountOrphanCall(this); });
+    node.subscribe<demo::Goal>(
+        "/test/state", [this](const demo::Goal&) { CountOrphanCall(this); });
+    node.after_update([this] { CountOrphanCall(this); });
+    throw std::runtime_error("ThrowingProbe refused after registering");
+  }
+};
+
 // A pointer to a non-virtual member function under the Itanium C++ ABI
 // (Linux and macOS): the function's address, then the this-adjustment.
 struct MemberFunction {
@@ -38,6 +59,9 @@ struct MemberFunction {
 
 TALOS_EXPORT_NODE(probe, Probe)
 TALOS_EXPORT_NODE(failing_probe, FailingProbe)
+TALOS_EXPORT_NODE(throwing_probe, ThrowingProbe)
+
+extern "C" int talos_probe_orphan_calls() { return g_orphan_calls; }
 
 // The node and devices functions this library calls, as resolved from it.
 extern "C" const void* talos_probe_node_function() {

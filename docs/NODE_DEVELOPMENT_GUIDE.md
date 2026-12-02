@@ -596,6 +596,15 @@ carry a private copy of the framework (its own statics and extension type
 identities) running against Python's `Node`. A library listing a target the
 framework already links but does not export fails at analysis.
 
+A hosted class whose constructor throws raises `TalosError` with the
+constructor's message. What that constructor registered (`every()`
+timers, `subscribe` callbacks, `after_update` hooks) stays on the node and
+cannot be taken back, so the node then never starts: catching the error does
+not save it, and the node's start (`sim.add`, `talos.run`) fails naming the
+class, as a `TALOS_NODE` binary whose constructor throws exits. Hosting a
+second instance of a class the node already hosts is refused before
+construction and leaves the node usable.
+
 ## Testing
 
 Which cases every node tests, and how: [TESTING.md](TESTING.md#7-the-node-test-matrix).

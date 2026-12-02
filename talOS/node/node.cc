@@ -114,6 +114,10 @@ struct Node::Impl {
   bool reads_graph = false;
   // update is a callback through the C ABI (NodeAccess::mark_abi_update).
   bool abi_update = false;
+  // FailHostedNode was called: NodeAccess::start refuses the node, with
+  // hosted_failure as the reason when it could be built.
+  bool hosted_failed = false;
+  std::string hosted_failure;
   // A publisher on a target lane (`/<sub>/target/<source>`) is registered.
   bool writes_target_lane = false;
   // The node constructed a public DriverStation handle or directly subscribed
@@ -514,6 +518,12 @@ bool NodeAccess::abi_update(const Node& node) { return node.impl_->abi_update; }
 void NodeAccess::start(Node& node) {
   Node::Impl& impl = *node.impl_;
   if (impl.started) throw std::logic_error(impl.name + ": started twice");
+  if (impl.hosted_failed) {
+    throw std::logic_error(impl.name + ": " +
+                           (impl.hosted_failure.empty()
+                                ? "a hosted C++ class failed construction"
+                                : impl.hosted_failure));
+  }
   const bool has_tick = impl.update || !impl.after_update.empty();
   const Time current = node.now();
   if (has_tick && current.nanos() > 0 &&
@@ -712,6 +722,21 @@ void AttachHostedNode(Node& node, std::type_index type,
   if (update) {
     impl.update = std::move(update);
     impl.abi_update = false;
+  }
+}
+
+void FailHostedNode(Node& node, std::string_view class_name,
+                    std::string_view what) noexcept {
+  Node::Impl& impl = *node.impl_;
+  if (impl.hosted_failed) return;  // the first failure names the class
+  impl.hosted_failed = true;
+  try {
+    impl.hosted_failure = "hosted C++ class " + std::string{class_name} +
+                          " failed construction (" + std::string{what} +
+                          "), leaving what it registered on the node; the "
+                          "node cannot start";
+  } catch (...) {
+    impl.hosted_failure.clear();
   }
 }
 

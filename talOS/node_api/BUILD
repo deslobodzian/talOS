@@ -164,6 +164,7 @@ talos_cc_shared_node(
         "//talOS/devices",
         "//talOS/hardware",
         "//talOS/node:access",
+        "//talOS/python:test_messages",
     ],
 )
 
@@ -210,6 +211,7 @@ py_test(
         "no_tsan",
     ],
     deps = [
+        "//talOS/python:test_messages_py",
         "//talOS/python:testing",
         "@rules_python//python/runfiles",
     ],

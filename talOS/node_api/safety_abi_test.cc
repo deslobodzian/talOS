@@ -362,7 +362,9 @@ TEST_F(SafetyAbiTest, SimAndHardwareRejectOverflowAndReentrantPauseResume) {
 
 // REQ-DEV-09: HostCppNode<T> checks for duplicate extension before
 // constructing/installing update() (preventing UAF if add_extension throws)
-// and propagates e.what() into talos_last_error().
+// and propagates e.what() into talos_last_error(); a constructor that throws
+// leaves the node unable to start, so a host that caught the error never runs
+// what that constructor registered.
 TEST_F(SafetyAbiTest, HostCppNodeGuardsDuplicateUafAndPropagatesLastError) {
   struct HostedCounter {
     explicit HostedCounter(talos::Node&) : canary{0x12345678u} {}
@@ -388,13 +390,28 @@ TEST_F(SafetyAbiTest, HostCppNodeGuardsDuplicateUafAndPropagatesLastError) {
     std::string throw_err;
   } state;
 
+  auto build_throwing = [](TalosNode* node, void* user) -> int32_t {
+    auto& s = *static_cast<State*>(user);
+    s.throw_rc =
+        talos::detail::HostCppNode<ThrowingHosted>(node, "ThrowingHosted");
+    s.throw_err = talos_last_error();
+    return 0;  // the host carries on, as a Python caller that catches does
+  };
+  EXPECT_EQ(talos_sim_add(sim_, "roller", build_throwing, &state), nullptr);
+  const std::string refused = talos_last_error();
+  EXPECT_NE(refused.find("ThrowingHosted"), std::string::npos) << refused;
+  EXPECT_EQ(state.throw_rc, -1);
+  EXPECT_NE(state.throw_err.find("boom from C++ constructor"),
+            std::string::npos)
+      << state.throw_err;
+
   auto build = [](TalosNode* node, void* user) -> int32_t {
     auto& s = *static_cast<State*>(user);
-    s.first_rc = talos::detail::HostCppNode<HostedCounter>(node);
-    s.second_rc = talos::detail::HostCppNode<HostedCounter>(node);
+    s.first_rc =
+        talos::detail::HostCppNode<HostedCounter>(node, "HostedCounter");
+    s.second_rc =
+        talos::detail::HostCppNode<HostedCounter>(node, "HostedCounter");
     s.second_err = talos_last_error();
-    s.throw_rc = talos::detail::HostCppNode<ThrowingHosted>(node);
-    s.throw_err = talos_last_error();
     return s.first_rc == 0 ? 0 : 1;
   };
 
@@ -404,10 +421,6 @@ TEST_F(SafetyAbiTest, HostCppNodeGuardsDuplicateUafAndPropagatesLastError) {
   EXPECT_EQ(state.second_rc, -1);
   EXPECT_NE(state.second_err.find("extension added twice"), std::string::npos)
       << state.second_err;
-  EXPECT_EQ(state.throw_rc, -1);
-  EXPECT_NE(state.throw_err.find("boom from C++ constructor"),
-            std::string::npos)
-      << state.throw_err;
 
   // Stepping runs HostedCounter::update(); under ASan this catches UAF if the
   // failed second HostCppNode overwrote update() with a freed instance.
@@ -428,7 +441,8 @@ TEST_F(SafetyAbiTest, HostCppNodeAfterStartDoesNotOrphanExtension) {
       sim_, "roller", [](TalosNode*, void*) -> int32_t { return 0; }, nullptr);
   ASSERT_NE(node, nullptr) << talos_last_error();
 
-  const int32_t rc = talos::detail::HostCppNode<HostedCounter>(node);
+  const int32_t rc =
+      talos::detail::HostCppNode<HostedCounter>(node, "HostedCounter");
   EXPECT_EQ(rc, -1);
   const std::string err = talos_last_error();
   EXPECT_NE(err.find("constructor"), std::string::npos) << err;
