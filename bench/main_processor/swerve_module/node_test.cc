@@ -89,13 +89,14 @@ class SwerveModuleTest : public ::testing::Test {
   talos::testing::SimHardware hw{sim};
 };
 
-// REQ-SAFE-07, REQ-DEV-26: the steer motor (absolute frame, so no rezero)
-// goes to the asked heading by the short way, and the drive runs at the
-// cosine-scaled speed; the state shows the feedback and the setpoint.
+// REQ-SAFE-07, REQ-DEV-26, REQ-CONTRACT-25: the steer motor (absolute frame, so
+// no rezero) goes to the asked heading by the short way, and the drive runs at
+// the cosine-scaled speed; the state shows the feedback and the setpoint.
 TEST_F(SwerveModuleTest, DrivesAtALiveLane) {
-  hw.set_motor(kNode, "steer", 0.1, 0.0);
-  hw.set_motor(kNode, "drive", 12.0, 3.0);
-  hw.set_cancoder(kNode, "encoder", 0.1, 0.0);
+  // Distinct feedback per signal, so a field reporting another's shows.
+  hw.set_motor(kNode, "steer", 0.1, 0.5, 0, 0, 0.0, 0.0, 4.0);
+  hw.set_motor(kNode, "drive", 12.0, 3.0, 0, 0, 0.0, 0.0, 21.0);
+  hw.set_cancoder(kNode, "encoder", 0.1, 0.25);
   Enable();
   Send(Drive(5.0, 0.15));
   const double drive_rps = 5.0 * std::cos(kTwoPi * 0.05);
@@ -110,10 +111,16 @@ TEST_F(SwerveModuleTest, DrivesAtALiveLane) {
   EXPECT_FALSE(state.reversed());
   EXPECT_NEAR(state.commanded_drive_velocity_rps(), drive_rps, kTight);
   EXPECT_NEAR(state.commanded_steer_position_rot(), 0.15, kTight);
+  EXPECT_EQ(state.sample_time_ns(),
+            static_cast<std::uint64_t>(sim.now().nanos()));
   EXPECT_DOUBLE_EQ(state.drive_position_rot(), 12.0);
   EXPECT_DOUBLE_EQ(state.drive_velocity_rps(), 3.0);
+  EXPECT_DOUBLE_EQ(state.drive_stator_current_a(), 21.0);
   EXPECT_DOUBLE_EQ(state.steer_position_rot(), 0.1);
+  EXPECT_DOUBLE_EQ(state.steer_velocity_rps(), 0.5);
+  EXPECT_DOUBLE_EQ(state.steer_stator_current_a(), 4.0);
   EXPECT_DOUBLE_EQ(state.encoder_absolute_position_rot(), 0.1);
+  EXPECT_DOUBLE_EQ(state.encoder_velocity_rps(), 0.25);
   EXPECT_TRUE(state.drive_connected());
   EXPECT_TRUE(state.steer_connected());
   EXPECT_TRUE(state.encoder_connected());

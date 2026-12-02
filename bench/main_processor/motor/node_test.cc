@@ -391,14 +391,19 @@ TEST_F(MotorTest, NeutralModeTargetGoesNeutral) {
   Neutral();
 }
 
+// REQ-CONTRACT-25: each feedback field carries its own signal (distinct
+// values, so a swapped field shows), sampled at the tick that published it.
 TEST_F(MotorTest, ReportsInjectedFeedbackAndAcquisitionAges) {
   Enable();
-  hw.set_motor("motor", "kraken", 4.5, -7.0, 2000, 1000, 42.5, 6.25);
+  hw.set_motor("motor", "kraken", 4.5, -7.0, 2000, 1000, 42.5, 6.25, 12.0);
   sim.step(10ms);
+  EXPECT_EQ(State().sample_time_ns(),
+            static_cast<std::uint64_t>(sim.now().nanos()));
   EXPECT_DOUBLE_EQ(State().position_rot(), 4.5);
   EXPECT_DOUBLE_EQ(State().velocity_rps(), -7.0);
   EXPECT_DOUBLE_EQ(State().temperature_degc(), 42.5);
   EXPECT_DOUBLE_EQ(State().supply_current_a(), 6.3);
+  EXPECT_DOUBLE_EQ(State().stator_current_a(), 12.0);
   EXPECT_TRUE(State().connected());
   EXPECT_TRUE(State().acquisition_valid());
   EXPECT_EQ(State().position_age_us() - State().velocity_age_us(), 1000);
@@ -411,6 +416,7 @@ TEST_F(MotorTest, ReportsInjectedFeedbackAndAcquisitionAges) {
   // reads 0, as PhoenixBackend reports it.
   EXPECT_DOUBLE_EQ(State().temperature_degc(), 42.5);
   EXPECT_DOUBLE_EQ(State().supply_current_a(), 0.0);
+  EXPECT_DOUBLE_EQ(State().stator_current_a(), 0.0);
   sim.step(500ms);
   EXPECT_DOUBLE_EQ(State().temperature_degc(), 0.0);
 }
