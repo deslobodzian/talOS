@@ -2542,6 +2542,39 @@ TEST(LauncherGraphTest, AnUnbuiltStudioBridgeIsAWarningAndLeavesTheSession) {
       << refused;
 }
 
+// REQ-OPS-30: --start-studio-bridge from a bundle whose manifest has no
+// [studio] table starts the session without a bridge, and its manifest says
+// so with the bundle reason, as for an unbuilt or unanswered bridge.
+TEST(LauncherGraphTest, ABundleWithoutStudioRecordsWhyTheBridgeIsLeftOut) {
+  GraphFixture fixture{
+      "studio_unbundled",
+      DescribingStub("alpha", "//example/alpha:node", {Sender("/alpha/state")}),
+      DescribingStub("beta", "//example/beta:node", {Watcher("/alpha/state")})};
+  const std::string bundle_dir = TempPath("studio_unbundled_bundle");
+  std::filesystem::create_directories(bundle_dir);
+  {
+    std::ofstream{bundle_dir + "/bundle_manifest.toml"}
+        << "bundle_version = 1\n";
+  }
+  fixture.options.bundle_dir = bundle_dir;  // no [studio] table
+  fixture.options.start_studio_bridge = true;
+
+  EXPECT_EQ(Launcher{fixture.options}.Run(), 0);
+  ASSERT_TRUE(fixture.has_manifest());
+  const std::string manifest = ReadFile(fixture.out_dir + "/manifest.json");
+  EXPECT_NE(manifest.find("\"name\": \"alpha\""), std::string::npos)
+      << manifest;
+  EXPECT_NE(manifest.find("\"name\": \"beta\""), std::string::npos) << manifest;
+  EXPECT_EQ(manifest.find("\"name\": \"studio_bridge\""), std::string::npos)
+      << manifest;
+  EXPECT_NE(manifest.find("\"studio_bridge_left_out\": \"this bundle carries "
+                          "no Studio (its talos_bundle sets no studio_bridge "
+                          "and studio_webroot)\",\n"),
+            std::string::npos)
+      << manifest;
+  std::filesystem::remove_all(bundle_dir);
+}
+
 // The roster is probed in parallel: each of three probes answers only once
 // all three have started, so a launcher that probed one at a time would see
 // its first probe miss the describe deadline.

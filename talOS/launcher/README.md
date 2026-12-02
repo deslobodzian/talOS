@@ -1236,8 +1236,10 @@ ended (when it is written: [session segments and logs](#session-segments-and-log
 - `studio_bridge_left_out`: present only when `--start-studio-bridge` asked
   for a bridge the session runs without, and why: `no binary at <path>`,
   `did not answer --describe (<error>)` (a probe cut at its grace included:
-  [when a binary does not answer](#when-a-binary-does-not-answer)), or the
-  bundle carrying no Studio. A bridge left later, after its restarts, is a
+  [when a binary does not answer](#when-a-binary-does-not-answer)), or,
+  launched from a bundle whose `bundle_manifest.toml` has no `[studio]`
+  table, `this bundle carries no Studio (its talos_bundle sets no
+  studio_bridge and studio_webroot)`. A bridge left later, after its restarts, is a
   node entry with `recorder_failed` instead ([Studio bridge](#studio-bridge)).
 - per node, `binary_sha256`: the SHA-256 of `binary_path` as the session
   starts, empty if it cannot be read. It covers that file only: not the
