@@ -92,6 +92,28 @@ inline double SensorToMechanism(const MotorConfig& m) {
              ? m.sensor_to_mechanism_ratio
              : 1.0;
 }
+// The reading a simulated CAN sensor at rest starts at: a CANcoder its
+// offset_rot (its magnet at 0; reported wrapped, CANcoderAbsoluteRot), a
+// Pigeon2 its mount yaw offset_rot, negated when inverted ((raw yaw +
+// offset_rot) * sign, raw yaw 0). SimBackend starts every sensor there and
+// testing::SimHardware alike.
+inline double SimSensorStartRot(const SensorConfig& sensor) {
+  return sensor.kind == SensorKind::kPigeon2 && sensor.inverted
+             ? -sensor.offset_rot
+             : sensor.offset_rot;
+}
+// The position SimBackend starts a motor at: on a remote CANcoder, that
+// CANcoder's start over the motor's ratio (SensorToMechanism); on its rotor,
+// 0. testing::SimHardware starts it alike.
+inline double SimMotorStartRot(const Config& config, const MotorConfig& motor) {
+  if (motor.feedback != Feedback::kRemoteCANcoder) return 0.0;
+  for (const auto& sensor : config.sensors) {
+    if (sensor.id == motor.feedback_sensor_id) {
+      return SimSensorStartRot(sensor) / SensorToMechanism(motor);
+    }
+  }
+  return 0.0;
+}
 // What both simulated backends, the ideal SimBackend and the physics-backed
 // sim::PhysicsSimBackend, do alike with what the gateway hands them: latch
 // the motor requests, keep each digital and PWM output's last request,
@@ -175,12 +197,11 @@ class SimBackend final : public SimBackendBase {
     motor_sensor_.fill(-1);
     sensor_driver_.fill(-1);
     for (std::size_t i = 0; i < config_.motors.size(); ++i) {
+      samples_[i].position_rot = SimMotorStartRot(config_, config_.motors[i]);
       if (config_.motors[i].feedback == Feedback::kRemoteCANcoder) {
         for (std::size_t s = 0; s < config_.sensors.size(); ++s) {
           const auto& sensor = config_.sensors[s];
           if (sensor.id == config_.motors[i].feedback_sensor_id) {
-            samples_[i].position_rot =
-                sensor.offset_rot / SensorToMechanism(config_.motors[i]);
             if (sensor.kind == SensorKind::kCANcoder) {
               motor_sensor_[i] = static_cast<int>(s);
             }
@@ -270,8 +291,7 @@ class SimBackend final : public SimBackendBase {
       const auto& sensor = config_.sensors[i];
       state.sensors[i] = {sensor.id, true, 0, 0};
       if (sensor.kind == SensorKind::kPigeon2) {
-        state.sensors[i].position_rot =
-            sensor.offset_rot * (sensor.inverted ? -1.0 : 1.0);
+        state.sensors[i].position_rot = SimSensorStartRot(sensor);
         continue;  // The ideal fake has no chassis motion.
       }
       if (sensor_driver_[i] >= 0) {
@@ -282,7 +302,8 @@ class SimBackend final : public SimBackendBase {
             CANcoderAbsoluteRot(reading.position_rot);
         state.sensors[i].velocity_rps = reading.velocity_rps;
       } else {
-        state.sensors[i].position_rot = CANcoderAbsoluteRot(sensor.offset_rot);
+        state.sensors[i].position_rot =
+            CANcoderAbsoluteRot(SimSensorStartRot(sensor));
       }
     }
     for (std::size_t i = 0; i < config_.digital_inputs.size(); ++i) {

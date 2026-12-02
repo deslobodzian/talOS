@@ -1,6 +1,6 @@
 // SimHardware against the gateway it stands in for, beyond followers
-// (follower_differential_test.cc): remote-CANcoder motion, and when a
-// request first shows in a State.
+// (follower_differential_test.cc): where motors and CAN sensors start,
+// remote-CANcoder motion, and when a request first shows in a State.
 //
 // For generated motors (one to three, each maybe fed by its own remote
 // CANcoder in the absolute or the rezero frame, with a generated
@@ -36,16 +36,22 @@
 // - hardware::ResolveFollowers:
 //   SimHardwareFollowers.AFollowerAppliesItsMastersModeNotItsOwn;
 // - hardware::IdealAppliedVoltage:
-//   SimHardwareVoltage.AVoltageDemandReadsBackAsAppliedVoltage.
+//   SimHardwareVoltage.AVoltageDemandReadsBackAsAppliedVoltage;
+// - hardware::SimSensorStartRot and SimMotorStartRot:
+//   SimBackend.PigeonMountCalibrationReachesIdealBackend
+//   (talOS/hardware/gateway_test.cc) and
+//   SimBelievability.CancoderOffsetAppliesInPhysicsAndIdealBackends
+//   (talOS/hardware/sim_physics_test.cc).
 // SimHardware's own turn rule (which motor turns a CANcoder, its direction,
 // which readers report the reading) is not shared, and this test judges it.
 //
+// Both sides start every motor and CAN sensor where SimBackend does
+// (hardware::SimMotorStartRot, SimSensorStartRot;
+// SensorsStartWhereTheGatewayStartsThem judges it) and move a remote
+// CANcoder from there by different arithmetic, so its positions are
+// compared to 1e-12 rotations (around the circle) rather than bit for bit.
+//
 // Intended differences, not compared:
-// - the start: SimBackend puts a remote-CANcoder motor at offset_rot /
-//   sensor_to_mechanism_ratio, SimHardware where set_motor() and
-//   set_cancoder() put the pair; the test scripts SimHardware's pair to
-//   SimBackend's start, so the CANcoder positions are compared to 1e-12
-//   rotations (around the circle) rather than bit for bit;
 // - a neutral motor's motion (as in follower_differential_test.cc), so
 //   positions are compared only under a position demand and velocities only
 //   under a velocity demand;
@@ -204,14 +210,6 @@ TEST(SimHardwareRemoteCANcoderDifferential, MatchesTheGatewayOverSimBackend) {
     SimHardware hw{sim};
     hw.ideal_motors();
     hw.enable();
-    // SimBackend's start (Configure): the motor at offset_rot / ratio, its
-    // CANcoder reading the offset.
-    for (const auto& motor : motors) {
-      if (!motor.cancoder) continue;
-      hw.set_motor("mech", motor.name,
-                   motor.offset_rot / motor.sensor_to_mechanism, 0);
-      hw.set_cancoder("mech", *motor.cancoder, motor.offset_rot, 0);
-    }
     sim.step(0ms);
 
     hardware::Config gateway_config = config.hardware;
@@ -416,15 +414,6 @@ TEST(SimHardwareRemoteCANcoderDifferential, FollowerGroupsMatchSimBackend) {
     SimHardware hw{sim};
     hw.ideal_motors();
     hw.enable();
-    // SimBackend's start (Configure): a master on its own CANcoder at
-    // offset_rot / ratio, and every CANcoder reading its offset.
-    for (const auto& motor : group) {
-      if (motor.feedback != Feedback::kOwn) continue;
-      if (!motor.follower) {
-        hw.set_motor("mech", motor.name, motor.offset_rot / motor.ratio, 0);
-      }
-      hw.set_cancoder("mech", motor.cancoder, motor.offset_rot, 0);
-    }
     sim.step(0ms);
 
     hardware::Config gateway_config = config.hardware;
@@ -530,6 +519,107 @@ TEST(SimHardwareRemoteCANcoderDifferential, FollowerGroupsMatchSimBackend) {
   }
   EXPECT_GT(follower_readings_compared, 40);
   EXPECT_GT(cancoders_compared, 60);
+}
+
+// REQ-DEV-07: unscripted, SimHardware's first State reports every motor and
+// CAN sensor where the gateway over SimBackend starts it: a CANcoder at its
+// offset_rot (its magnet at 0), a Pigeon2 at its mount yaw offset_rot,
+// negated when inverted, and a motor on a remote CANcoder at that reading
+// over its sensor_to_mechanism_ratio; with ideal_motors() or without.
+TEST(SimHardwareStartDifferential, SensorsStartWhereTheGatewayStartsThem) {
+  std::mt19937 rng{20261205};
+  const auto chance = [&](double p) {
+    return std::bernoulli_distribution{p}(rng);
+  };
+  const auto number = [](double value) {
+    char text[64];
+    std::snprintf(text, sizeof text, "%.17g", value);
+    return std::string{text};
+  };
+  const auto offset = [&] {
+    return chance(0.2) ? -0.5 : std::uniform_real_distribution{-0.5, 0.5}(rng);
+  };
+  int offset_cancoders = 0;  // a nonzero offset compared: not idle
+  int offset_gyros = 0;
+  int offset_readers = 0;
+  for (int round_trip = 0; round_trip < 40; ++round_trip) {
+    std::string toml =
+        "[robot]\nperiod_us = 5000\ncommand_timeout_us = 50000\n";
+    int can_id = 1;
+    const int motors = std::uniform_int_distribution{0, 3}(rng);
+    for (int i = 0; i < motors; ++i) {
+      const std::string name = "m" + std::to_string(i);
+      toml += "[subsystems.mech.motors." + name +
+              "]\ncan_id = " + std::to_string(can_id++) + "\n";
+      if (chance(0.3)) continue;  // on its rotor
+      toml += "feedback = \"RemoteCANcoder\"\nfeedback_sensor = \"cc_" + name +
+              "\"\nsensor_to_mechanism_ratio = " +
+              number(chance(0.5) ? 1.0 : 3.75) + "\n";
+      toml += "[subsystems.mech.sensors.cc_" + name +
+              "]\ntype = \"CANcoder\"\ncan_id = " + std::to_string(can_id++) +
+              "\noffset_rot = " + number(offset()) + "\n";
+      if (chance(0.5)) toml += "inverted = true\n";
+    }
+    const int lone_sensors = std::uniform_int_distribution{1, 3}(rng);
+    for (int i = 0; i < lone_sensors; ++i) {
+      toml += "[subsystems.mech.sensors.s" + std::to_string(i) +
+              "]\ntype = \"" + (chance(0.5) ? "CANcoder" : "Pigeon2") +
+              "\"\ncan_id = " + std::to_string(can_id++) +
+              "\noffset_rot = " + number(offset()) + "\n";
+      if (chance(0.5)) toml += "inverted = true\n";
+    }
+    SCOPED_TRACE(toml);
+
+    auto sim = Sim::FromToml(toml);
+    const auto config =
+        config::ParseRobotConfig(detail::SimAccess::config_path(sim));
+    SimHardware hw{sim};
+    if (chance(0.5)) hw.ideal_motors();
+    hw.enable();
+    sim.step(0ms);
+    const auto sim_state = LatestState(sim);
+
+    hardware::Config gateway_config = config.hardware;
+    gateway_config.commissioned = true;  // as SimHardware treats it
+    hardware::SimBackend backend;
+    hardware::Gateway gateway{gateway_config, backend, kBootId};
+    gateway.Tick(1000, true);
+    const auto gateway_state = gateway.snapshot();
+
+    for (const auto& sensor : gateway_config.sensors) {
+      SCOPED_TRACE(sensor.name.str());
+      const auto* sim_sample = SensorOf(sim_state, sensor.id);
+      const auto* gateway_sample = SensorOf(gateway_state, sensor.id);
+      ASSERT_NE(sim_sample, nullptr);
+      ASSERT_NE(gateway_sample, nullptr);
+      ASSERT_TRUE(sim_sample->valid && gateway_sample->valid);
+      EXPECT_LE(CircularDistance(sim_sample->position_rot,
+                                 gateway_sample->position_rot),
+                1e-12)
+          << "SimHardware " << sim_sample->position_rot << ", gateway "
+          << gateway_sample->position_rot;
+      EXPECT_EQ(sim_sample->velocity_rps, gateway_sample->velocity_rps);
+      if (sensor.offset_rot != 0.0) {
+        ++(sensor.kind == hardware::SensorKind::kPigeon2 ? offset_gyros
+                                                         : offset_cancoders);
+      }
+    }
+    for (const auto& motor : gateway_config.motors) {
+      SCOPED_TRACE(motor.name.str());
+      const auto* sim_sample = MotorOf(sim_state, motor.id);
+      const auto* gateway_sample = MotorOf(gateway_state, motor.id);
+      ASSERT_NE(sim_sample, nullptr);
+      ASSERT_NE(gateway_sample, nullptr);
+      ASSERT_TRUE(sim_sample->valid && gateway_sample->valid);
+      EXPECT_NEAR(sim_sample->position_rot, gateway_sample->position_rot,
+                  1e-12);
+      EXPECT_EQ(sim_sample->velocity_rps, gateway_sample->velocity_rps);
+      if (gateway_sample->position_rot != 0.0) ++offset_readers;
+    }
+  }
+  EXPECT_GT(offset_cancoders, 20);
+  EXPECT_GT(offset_gyros, 10);
+  EXPECT_GT(offset_readers, 10);
 }
 
 // REQ-DEV-07: with ideal_motors(), a remote CANcoder's position is the one

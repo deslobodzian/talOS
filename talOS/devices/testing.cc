@@ -882,6 +882,20 @@ SimHardware::SimHardware(Sim& sim) : impl_{std::make_shared<Impl>(sim)} {
       static_cast<std::uint8_t>(hardware::CanBuses(impl.config.hardware).count);
   impl.can_buses = hardware::CanBusTable{impl.config_id};
   impl.period = std::chrono::microseconds{impl.config.hardware.period_us};
+  // Every CAN sensor and motor where SimBackend starts it
+  // (hardware::SimSensorStartRot, SimMotorStartRot), a CANcoder's reading
+  // wrapped as set_cancoder() wraps it.
+  for (const auto& sensor : impl.config.hardware.sensors) {
+    const double start = hardware::SimSensorStartRot(sensor);
+    impl.sensors[sensor.id].position =
+        sensor.kind == hardware::SensorKind::kCANcoder
+            ? hardware::CANcoderAbsoluteRot(start)
+            : start;
+  }
+  for (const auto& motor : impl.config.hardware.motors) {
+    impl.motors[motor.id].position =
+        hardware::SimMotorStartRot(impl.config.hardware, motor);
+  }
   // Each remote CANcoder's link (Impl::RemoteCANcoder), and its map entries
   // held from the start, so an ideal tick allocates nothing.
   const auto& motors = impl.config.hardware.motors;

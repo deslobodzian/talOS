@@ -118,18 +118,23 @@ class SimHardware {
   // the master's direction (its own CANcoder's `inverted` if it reads one,
   // else its own) and the CANcoder's `inverted` differ, from where
   // set_cancoder() on the CANcoder and set_motor() on the turning motor put
-  // the pair (0 and 0 unless scripted); its velocity is the turning motor's
+  // the pair (where SimBackend starts them unless scripted, set_motor
+  // below); its velocity is the turning motor's
   // times the same factor. The CANcoder reports the reading wrapped to
   // [-0.5, 0.5) (hardware::CANcoderAbsoluteRot), and every reader but a
   // driver that follows no motor reports the reading over its own ratio,
   // neutral or not and an opposed follower's not negated, replacing what
-  // set_motor() gave it. Unlike SimBackend, the pair does not start at the
-  // CANcoder's offset_rot. That an opposed follower's reading is not negated
+  // set_motor() gave it. That an opposed follower's reading is not negated
   // follows PhoenixBackend's code; what Phoenix 6 reports there is
   // unmeasured (REQ-DEV-47).
   void ideal_motors(bool on = true);
 
-  // Feedback. Ages are microseconds before the gateway State sample time;
+  // Feedback. Until set here, each motor and CAN sensor reads where
+  // SimBackend starts it (hardware::SimSensorStartRot, SimMotorStartRot): a
+  // CANcoder its offset_rot, a Pigeon2 its offset_rot negated when inverted,
+  // a motor on a remote CANcoder that CANcoder's offset_rot over its
+  // sensor_to_mechanism_ratio, any other motor 0; every other value is 0.
+  // Ages are microseconds before the gateway State sample time;
   // UINT32_MAX means unknown. Zero preserves simultaneous ideal feedback.
   // As on the gateway (hardware::FeedbackFresh), a motor, CANcoder or gyro
   // whose position or velocity age is command_timeout_us or more, or
