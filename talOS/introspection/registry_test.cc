@@ -1157,6 +1157,10 @@ TEST_F(Registry, LoopCountsPublishesAndTimerDispatchesPerSource) {
   const std::string topic = "/tc_" + std::to_string(::getpid());
   event::RealtimeEventLoop<> loop;
 
+  // The run ends on an event, the kTicks-th publish, not after a duration:
+  // run_for's 10 s only bounds a hang (docs/TESTING.md §6.3), so a host that
+  // keeps the loop off the CPU makes the run longer, never the count wrong.
+  static constexpr std::uint64_t kTicks = 5;
   struct Publisher {
     event::RealtimeEventLoop<>* loop{nullptr};
     std::uint16_t sender{0};
@@ -1167,6 +1171,7 @@ TEST_F(Registry, LoopCountsPublishesAndTimerDispatchesPerSource) {
       if (loop->send_message(sender, std::as_bytes(std::span{&sent, 1}))) {
         ++sent;
       }
+      if (sent == kTicks) loop->exit();
     }
   } publisher;
 
@@ -1174,8 +1179,10 @@ TEST_F(Registry, LoopCountsPublishesAndTimerDispatchesPerSource) {
   publisher.sender = loop.register_sender(topic, sizeof(std::uint64_t),
                                           alignof(std::uint64_t), kCountSchema);
   auto timer = event::make_timer<&Publisher::OnTick>(loop, "pub", &publisher);
-  timer.setup_periodic(event::Poller::now() + 1ms, 2ms);
-  loop.run_for(120ms);
+  // From the loop's origin, as a node's first tick is: run() shifts a
+  // schedule made before it by the time setup took.
+  timer.setup_periodic(loop.monotonic_now() + 1ms, 2ms);
+  loop.run_for(10s);  // Bound only; exits at the kTicks-th publish.
 
   ASSERT_EQ(loop.source_counter_count(), 2u);
   const event::SourceCounters* counters = loop.source_counters();
@@ -1183,14 +1190,14 @@ TEST_F(Registry, LoopCountsPublishesAndTimerDispatchesPerSource) {
 
   // Source 0 is the sender, 1 the timer: registration order, which is also
   // the order the manifest and the log use.
-  EXPECT_GT(publisher.sent, 0u);
-  EXPECT_EQ(counters[0].events.load(), publisher.sent);
+  EXPECT_EQ(publisher.sent, kTicks);
+  EXPECT_EQ(counters[0].events.load(), kTicks);
 
   // Every tick published once, so the timer fired exactly as often as the
   // sender wrote. The loop's own dispatch count is one higher because it also
   // records the run's EXIT.
-  EXPECT_EQ(counters[1].events.load(), publisher.sent);
-  EXPECT_EQ(loop.dispatch_count(), counters[1].events.load() + 1);
+  EXPECT_EQ(counters[1].events.load(), kTicks);
+  EXPECT_EQ(loop.dispatch_count(), kTicks + 1);
   // The timer's latency is its last dispatch's, as that dispatch saw it.
   EXPECT_EQ(counters[1].last_latency_ns.load(), publisher.last_latency_ns);
 }
