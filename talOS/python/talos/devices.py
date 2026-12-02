@@ -512,6 +512,8 @@ class DriverStation(_OnNode):
     test = property(lambda self: bool(self._read().test))
     estop = property(lambda self: bool(self._read().estop))
     fms_attached = property(lambda self: bool(self._read().fms_attached))
+    # UNKNOWN for a byte outside the enum: talos::DriverStation::alliance
+    # maps it before the C ABI copies it.
     alliance = property(lambda self: Alliance(self._read().alliance))
     station = property(lambda self: self._read().station)  # 1-3; 0 unknown
     match_time = property(lambda self: self._read().match_time_s)  # seconds

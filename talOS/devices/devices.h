@@ -411,9 +411,11 @@ class DriverStation {
   bool estop() const;
   bool fms_attached() const;
 
-  driver_station::Alliance alliance() const;  // kUnknown until the first
-  int station() const;                        // 1-3; 0 unknown
-  double match_time() const;                  // seconds, as the DS counts
+  // kUnknown until the first packet, and for a byte outside the enum
+  // (data() keeps the byte as sent).
+  driver_station::Alliance alliance() const;
+  int station() const;        // 1-3; 0 unknown
+  double match_time() const;  // seconds, as the DS counts
 
   Joystick joystick(std::size_t port) const;  // port < kMaxJoysticks
 

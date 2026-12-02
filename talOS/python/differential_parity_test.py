@@ -13,6 +13,7 @@ against Python mirrors tick-for-tick and byte-for-byte across:
 REQ-CONTRACT-14
 """
 
+import ctypes
 import os
 import unittest
 
@@ -27,7 +28,7 @@ from geometry.PoseEstimate import PoseEstimate
 from geometry.PoseObservation import PoseObservation
 from python.runfiles import runfiles
 import talos
-from talos import parity
+from talos import _abi, parity
 from talos.mechanisms import (PositionMechanism, RollerCommand,
                               RollerWithSensor, VelocityMechanism)
 from talos.testing import Sim, SimHardware, Stick
@@ -510,6 +511,62 @@ class DifferentialParityTest(unittest.TestCase):
                     (PoseObservation, "/rig/status"),
                     (Status, "/rig/telemetry")],
             motors=["drive"], digital_outputs=["solenoid"], pwms=["servo"])
+
+    # REQ-CONTRACT-44: a Driver Station packet whose alliance byte is outside
+    # the enum, which the decoder accepts, reads as Alliance.UNKNOWN in C++
+    # and Python alike; Python's node does not raise.
+    def test_unknown_alliance_byte_reads_unknown_in_both_languages(self):
+        ds_topic = b"/hw/state/driver_station"
+        packet_bytes = 1436  # sizeof(hardware::Packet): its size, then data
+        # Payload offsets (driver_station::Encode, little-endian):
+        # sample_time_us at 0, then mode_since_us, boot_id, flags (u32) and
+        # the alliance byte at 28; the payload follows the u32 size.
+        sample_offset, alliance_offset = 4, 4 + 28
+
+        def inject_alliance_byte(byte):
+            """Republishes the newest forwarded packet with its alliance
+            byte replaced and its sample time one microsecond later: what a
+            gateway could send that set_driver_station refuses to build."""
+            def run(rig):
+                rig.hw.stop_driver_station()
+                buffer = ctypes.create_string_buffer(packet_bytes)
+                handle = rig.sim._handle
+                if not _abi.ok(_abi.lib.talos_sim_latest_raw(
+                        handle, ds_topic, buffer, packet_bytes)):
+                    raise AssertionError("no Driver Station packet forwarded")
+                raw = bytearray(buffer.raw)
+                sample = int.from_bytes(
+                    raw[sample_offset:sample_offset + 8], "little") + 1
+                raw[sample_offset:sample_offset + 8] = sample.to_bytes(
+                    8, "little")
+                raw[alliance_offset] = byte
+                _abi.ok(_abi.lib.talos_sim_publish_raw(
+                    handle, ds_topic, bytes(raw), packet_bytes))
+            return run
+
+        def expect_alliance(expected):
+            def run(rig):
+                status = rig.sim.latest(PoseObservation, "/rig/status")
+                read = None if status is None else status.tag_count >> 8 & 3
+                if read != expected:
+                    raise AssertionError(f"{rig.node}: alliance bits read "
+                                         f"{read}, expected {expected}")
+            return run
+
+        scenario = [
+            ("blue alliance",
+             parity.gateway(True),
+             parity.driver_station(enabled=True, teleop=True,
+                                   alliance=talos.Alliance.BLUE, station=1,
+                                   then=0.03),
+             expect_alliance(int(talos.Alliance.BLUE))),
+            ("alliance byte 3",
+             inject_alliance_byte(3), parity.wait(0.03),
+             expect_alliance(int(talos.Alliance.UNKNOWN))),
+        ]
+        parity.assert_same_behaviour(
+            CppDevicesRig, PyDevicesRig, self.config, "rig", scenario,
+            topics=[(PoseObservation, "/rig/status")])
 
     # REQ-CONTRACT-14: OperatorArming (evaluate with Axis/Button/POV blockers,
     # armed, disarm, mode transitions, reboot) and TargetLane (armed send vs

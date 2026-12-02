@@ -2562,6 +2562,26 @@ TEST(Devices, JoystickReadsAnAcceptedOutOfRangeValueInRange) {
   EXPECT_EQ(read.pov(3), 0);
 }
 
+// REQ-CONTRACT-44: the decoder accepts any alliance byte; alliance() reads
+// one outside the enum as kUnknown, and the last enumerator as itself.
+TEST(Devices, DriverStationReadsAnUnknownAllianceByteAsUnknown) {
+  auto sim = Sim::FromToml(kRobotToml);
+  auto& pilot = sim.add<Pilot>("watcher");
+  SimHardware hw{sim};
+  auto data = TeleopStick();
+  for (const int byte : {3, 255}) {
+    data.fms.alliance = static_cast<driver_station::Alliance>(byte);
+    hw.set_driver_station(data);
+    sim.step(10ms);
+    ASSERT_EQ(static_cast<int>(pilot.ds.data().fms.alliance), byte);
+    EXPECT_EQ(pilot.ds.alliance(), driver_station::Alliance::kUnknown) << byte;
+  }
+  data.fms.alliance = driver_station::Alliance::kBlue;
+  hw.set_driver_station(data);
+  sim.step(10ms);
+  EXPECT_EQ(pilot.ds.alliance(), driver_station::Alliance::kBlue);
+}
+
 TEST(Devices, DriverStationDropsACorruptPacket) {
   auto sim = Sim::FromToml(kRobotToml);
   auto& pilot = sim.add<Pilot>("watcher");

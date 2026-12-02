@@ -1473,7 +1473,18 @@ bool DriverStation::fms_attached() const {
 }
 
 driver_station::Alliance DriverStation::alliance() const {
-  return RequirePublicDriverStationLink(link_).data().fms.alliance;
+  // The decoder accepts any byte; one outside the enum reads as unknown
+  // (REQ-CONTRACT-44).
+  const auto alliance =
+      RequirePublicDriverStationLink(link_).data().fms.alliance;
+  switch (alliance) {
+    case driver_station::Alliance::kRed:
+    case driver_station::Alliance::kBlue:
+      return alliance;
+    case driver_station::Alliance::kUnknown:
+      break;
+  }
+  return driver_station::Alliance::kUnknown;
 }
 int DriverStation::station() const {
   return RequirePublicDriverStationLink(link_).data().fms.station;
