@@ -2331,6 +2331,23 @@ TEST(PositionMechanism, AtGoalDebounceEdges) {
   EXPECT_EQ(lift.mech().phase(), PositionPhase::kMoving);
 }
 
+// at_goal's tolerance includes its bound: a lift exactly tolerance_rot (0.05)
+// from its goal of 0 is at goal after the debounce, on either side, and one
+// representable position further is not.
+TEST(PositionMechanism, AtGoalToleranceIncludesItsBound) {
+  const double past = std::nextafter(0.05, 1.0);
+  for (const double position_rot : {0.05, -0.05, past, -past}) {
+    SCOPED_TRACE(position_rot);
+    Rig lift{"lift"};
+    lift.SetMotor(position_rot);
+    lift.Start();
+    lift.Drive(0.0, 50ms);  // past at_goal_debounce_us (30 ms)
+    ASSERT_EQ(lift.mech().position_rot(), position_rot);
+    EXPECT_EQ(lift.mech().at_goal(), std::abs(position_rot) <= 0.05);
+    EXPECT_EQ(lift.mech().fault(), PositionFault::kNone);
+  }
+}
+
 // A goal more than tolerance_rot from the goal that started the current move
 // is a new move: the move timer (move_timeout_us, 1 s) and the at-goal
 // debounce (at_goal_debounce_us, 30 ms) start over. A goal that moves within
