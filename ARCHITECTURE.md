@@ -483,6 +483,12 @@ manifest fails the build with the regenerate command.
 
 ## Where a new thing goes
 
+talOS ships no mechanism, drivetrain, camera or pose-estimator node for a
+robot to configure: each is robot code, a node the robot's team writes and
+owns (from the scaffold, on `talOS/mechanisms`, or from nothing), never a
+mechanism configured by TOML alone. The framework nodes a robot configures in
+TOML are `teleop` and `telemetry`.
+
 | New thing | Where |
 |---|---|
 | a mechanism | a node package beside the robot config's other nodes, plus a subsystem file and a `[[subsystems]]` entry, then regenerate the manifest; in a robot repository `bazel run @talos//tools:new_subsystem -- <name> --lang cpp\|py`, from its root, does all of it, putting the package in the directory that holds most of the config's own nodes (the repository root, `<name>/`, in one made from the template; `main_processor/<name>/` where they are `//main_processor/<node>:node`), else beside the config ([examples/robot_repo](examples/robot_repo/README.md#add-a-subsystem)); inside talOS `bazel run //tools:new_subsystem -- <name> --lang cpp\|py --robot <robot>` does it for `<robot>/main_processor/<name>/` (walkthrough in [examples/superstructure](examples/superstructure/README.md)). A node is best a thin wrapper over a [`talOS/mechanisms`](talOS/mechanisms/README.md) building block (`talos.mechanisms` in Python), as `examples/superstructure/cpp/elevator.h` and the generated `--type position` node are |
