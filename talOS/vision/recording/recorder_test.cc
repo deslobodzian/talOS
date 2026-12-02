@@ -31,91 +31,17 @@
 
 #include "talOS/process/process.h"
 #include "talOS/vision/frame.h"
+#include "talOS/vision/recording/recorder_test_support.h"
 #include "talOS/vision/recording/recording.h"
 
 namespace talos::vision::recording {
 namespace {
 
+using recorder_test::MakeContext;
+using recorder_test::MakeGrayFrame;
+using recorder_test::MakeRecord;
+using recorder_test::RecorderTest;
 using talos::event::MonotonicTime;
-
-CameraContext MakeContext() {
-  CameraContext ctx;
-  ctx.camera = "test_camera";
-  ctx.width = 4;
-  ctx.height = 2;
-  ctx.intrinsics = {.fx = 500.0,
-                    .fy = 501.0,
-                    .cx = 320.0,
-                    .cy = 240.0,
-                    .k1 = 0.1,
-                    .k2 = 0.2,
-                    .p1 = 0.01,
-                    .p2 = 0.02,
-                    .k3 = 0.0};
-  ctx.mounting = {.x_m = 1.0,
-                  .y_m = 2.0,
-                  .z_m = 3.0,
-                  .roll_rad = 0.1,
-                  .pitch_rad = 0.2,
-                  .yaw_rad = 0.3};
-  ctx.detector = {.backend = "cpu",
-                  .decimate = 2.0,
-                  .threads = 2,
-                  .sigma = 0.0,
-                  .refine_edges = true,
-                  .hamming_threshold = 1,
-                  .min_decision_margin = 30.0};
-  return ctx;
-}
-
-FrameRecord MakeRecord(std::uint64_t capture_ns, std::string_view reason) {
-  FrameRecord r;
-  r.capture_ns = capture_ns;
-  r.reason = std::string{reason};
-  DetectionRecord d;
-  d.tag_id = 7;
-  d.hamming = 0;
-  d.decision_margin = 55.0;
-  d.corners_px = {0, 0, 1, 0, 1, 1, 0, 1};
-  d.valid = true;
-  d.reprojection_error_px = 0.25;
-  d.ambiguity = 0.1;
-  r.detections.push_back(d);
-  r.observation = {.valid = true,
-                   .x_m = 1.0,
-                   .y_m = 2.0,
-                   .yaw_rad = 0.1,
-                   .x_std_m = 0.02,
-                   .y_std_m = 0.02,
-                   .yaw_std_rad = 0.03,
-                   .tag_count = 1};
-  r.truth = TruthRecord{1.0, 2.0, 0.1};
-  return r;
-}
-
-Frame MakeGrayFrame() {
-  std::vector<std::uint8_t> data(8, 128);
-  return Frame{0,
-               0,
-               0,
-               MonotonicTime::from_nanos(0),
-               4,
-               2,
-               4,
-               PixelFormat::kGray8,
-               std::move(data)};
-}
-
-class RecorderTest : public ::testing::Test {
- protected:
-  void SetUp() override {
-    dir_ = std::filesystem::path{::testing::TempDir()} /
-           ("talos_recorder_" + std::to_string(::getpid()));
-    std::filesystem::remove_all(dir_);
-  }
-  void TearDown() override { std::filesystem::remove_all(dir_); }
-  std::filesystem::path dir_;
-};
 
 TEST_F(RecorderTest, RejectsMismatchedSizeAndNullDataWithoutWriting) {
   FrameRecorder::Options opts;
@@ -149,32 +75,6 @@ TEST_F(RecorderTest, ConstructorReportsUncreatableDirectory) {
   opts.context = MakeContext();
   EXPECT_THROW(FrameRecorder{std::move(opts)},
                std::filesystem::filesystem_error);
-}
-
-TEST_F(RecorderTest, WriterFailureDropsPairsAndStopsRecording) {
-  FrameRecorder::Options opts;
-  opts.output_dir = dir_ / "frames";
-  opts.context = MakeContext();
-  opts.queue_slots = 4;
-  FrameRecorder rec{std::move(opts)};
-  // Replace the output directory after construction with a regular file:
-  // creates fail deterministically, including when the test runs as root.
-  std::filesystem::remove(dir_ / "frames");
-  std::ofstream{dir_ / "frames"} << "not a directory";
-  const Frame frame = MakeGrayFrame();
-  EXPECT_TRUE(rec.Record(frame, MakeRecord(0, "sampled")));
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds{10};
-  while (rec.dropped() < rec.recorded() &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds{1});
-  }
-  EXPECT_EQ(rec.dropped(), rec.recorded());
-  const auto dropped = rec.dropped();
-  // Same timestamp would otherwise be rate-limited: a stopped recorder must
-  // still count it as dropped.
-  EXPECT_FALSE(rec.Record(frame, MakeRecord(0, "sampled")));
-  EXPECT_EQ(rec.dropped(), dropped + 1);
 }
 
 TEST_F(RecorderTest, SerializeRecordEmitsTheStudioContract) {
@@ -441,56 +341,6 @@ TEST_F(RecorderTest, QueueOverflowAccountsForEverySubmission) {
   const std::uint64_t dropped = rec.dropped();
   EXPECT_EQ(recorded + dropped, static_cast<std::uint64_t>(kFrames));
   EXPECT_GT(dropped, 0u);
-}
-
-TEST_F(RecorderTest, WritesPairsAtomicallyAndDeletesOldestUnderMaxBytes) {
-  FrameRecorder::Options opts;
-  opts.output_dir = dir_;
-  opts.context = MakeContext();
-  opts.sample_hz = 1e12;
-  opts.rejected_hz = 1e12;
-  opts.queue_slots = 16;  // enough that none are dropped by the queue
-  opts.max_bytes = 2048;  // small: only the newest pairs fit
-  {
-    FrameRecorder rec{std::move(opts)};
-    const Frame frame = MakeGrayFrame();
-    for (int i = 0; i < 6; ++i) {
-      rec.Record(frame, MakeRecord(static_cast<std::uint64_t>(i), "sampled"));
-    }
-    // Destruction drops queued pairs; wait for the newest JSON (committed
-    // after its PNG), rather than assuming a fixed disk/encoder speed.
-    const auto newest = dir_ / "00000000000000000005_sampled.json";
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds{10};
-    while (!std::filesystem::exists(newest) &&
-           std::chrono::steady_clock::now() < deadline) {
-      std::this_thread::sleep_for(std::chrono::milliseconds{1});
-    }
-    ASSERT_TRUE(std::filesystem::exists(newest));
-  }  // destructor
-
-  std::uint64_t total = 0;
-  std::size_t json_count = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(dir_)) {
-    const std::string name = entry.path().filename().string();
-    if (name.size() >= 5 && name.substr(name.size() - 5) == ".json") {
-      ++json_count;
-      const std::string stem = name.substr(0, name.size() - 5);
-      EXPECT_TRUE(std::filesystem::exists(dir_ / (stem + ".png")))
-          << "JSON without its PNG: " << name;
-      total += std::filesystem::file_size(entry.path());
-      total += std::filesystem::file_size(dir_ / (stem + ".png"));
-    }
-    // Atomic writes leave no temporary files behind.
-    EXPECT_EQ(name.find(".tmp"), std::string::npos);
-  }
-  EXPECT_GT(json_count, 0u);
-  EXPECT_LE(total, static_cast<std::uint64_t>(2048));
-  // Oldest pairs are deleted; the newest survives.
-  EXPECT_FALSE(
-      std::filesystem::exists(dir_ / "00000000000000000000_sampled.json"));
-  EXPECT_TRUE(
-      std::filesystem::exists(dir_ / "00000000000000000005_sampled.json"));
 }
 
 // The recorder's destructor must be bounded: on stop it finishes at most the

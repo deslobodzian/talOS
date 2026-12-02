@@ -69,8 +69,8 @@ talOS/telemetry/node.h io 1 construction-only: ReportPages prints the channel/pa
 talOS/telemetry/node.h random 1 construction-only: RandomStreamId generates a per-process stream_id via std::random_device once in Telemetry's constructor, never in update()
 talOS/vision/pipeline_real_clock_test.cc clock 2 integration: the pipeline's background GPU thread; a 10 s deadline only bounds the wait for the GPU backend's adoption (TESTING.md §6.3)
 talOS/vision/pipeline_real_clock_test.cc sleep 1 integration: the background GPU thread signals nothing when it finishes, so frames are processed 1 ms apart until the pipeline adopts its backend
-talOS/vision/recording/recorder_test.cc clock 4 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; recorder thread, condition wait with a deadline
-talOS/vision/recording/recorder_test.cc sleep 2 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; recorder thread, condition wait with a deadline
+talOS/vision/recording/recorder_real_clock_test.cc clock 4 integration: the recorder's writer thread; 10 s deadlines only bound the waits for a failed write and for the newest pair on disk (TESTING.md §6.3)
+talOS/vision/recording/recorder_real_clock_test.cc sleep 2 integration: the writer thread signals nothing when a write fails or a pair lands, so the counters and the output directory are polled 1 ms apart
 tools/test_rio_in_the_loop.py clock 6 e2e: the RoboRIO program in the loop on its real clock; deadlines only bound a hang (TESTING.md §2)
 tools/test_rio_in_the_loop.py sleep 2 e2e: the RoboRIO program in the loop on its real clock; paces process bring-up (TESTING.md §2)
 
