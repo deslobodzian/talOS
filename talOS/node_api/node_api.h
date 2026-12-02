@@ -3,7 +3,10 @@
 // talOS node_api: the C door into talos::Node, the devices layer and the test
 // harness, for nodes written in other languages (the Python `talos` package,
 // talOS/python). Each entry point wraps one C++ operation 1:1; no transport,
-// gating, describe or codec logic lives on the far side.
+// gating or describe logic lives on the far side, and no codec but the
+// message struct codec (talos._messages), which reads each struct's layout
+// from its .bfbs schema and encodes the bytes flatc's C++ does
+// (REQ-CONTRACT-15).
 //
 //   libtalos_node.so          node + devices + talos_run
 //   libtalos_node_testing.so  all of the above, plus the Sim / SimHardware
