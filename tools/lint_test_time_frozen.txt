@@ -14,7 +14,3 @@ talOS/events/os/poller_test.cc clock 30
 talOS/events/realtime_event_loop_test.cc clock 33
 talOS/events/realtime_event_loop_test.cc sleep 44
 talOS/events/replay_test.cc sleep 1
-talOS/introspection/registry_real_clock_test.cc clock 3
-talOS/introspection/registry_real_clock_test.cc sleep 3
-talOS/introspection/registry_test.cc clock 6
-talOS/introspection/registry_test.cc sleep 7

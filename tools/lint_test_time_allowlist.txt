@@ -52,8 +52,10 @@ talOS/events/realtime_event_loop_test.cc clock 2 integration: the realtime loop 
 talOS/events/realtime_event_loop_test.cc sleep 4 integration: the sleeps are the subject: a handler that takes 10 ms or overruns 22 ms, setup before run(), and a publisher's seeded jitter
 talOS/hardware/gateway_endpoint_test.cc clock 2 integration: Endpoint on a real UDP socket; Eventually polls until a 10 s deadline that only bounds a hang (TESTING.md §6.3)
 talOS/hardware/gateway_endpoint_test.cc sleep 1 integration: Endpoint on a real UDP socket; Eventually polls 1 ms apart
-talOS/introspection/registry_real_clock_test.cc clock 5 integration: the reporter's real thread; counts refresh wakeups over a real window (REQ-RT-21), times stop() against a 30 s refresh, and a 10 s deadline only bounds the construction-heartbeat wait (TESTING.md §6.3)
-talOS/introspection/registry_real_clock_test.cc sleep 1 integration: the construction heartbeat beats every 10 ms on the reporter's own thread and signals nothing; its row is polled 2 ms apart
+talOS/introspection/registry_process_test.cc clock 1 integration: a child process's RealtimeEventLoop sets its timer on the loop's clock (Poller::now), to poll the registry row until the reporter's thread copies the wake the child's writer could not send
+talOS/introspection/registry_process_test.cc sleep 1 integration: that child's RealtimeEventLoop runs until the row shows the failed wake; run_for's 5 s only bounds a hang (TESTING.md §6.3)
+talOS/introspection/registry_real_clock_test.cc clock 13 integration: the reporter's real thread under a RealtimeEventLoop; each case's timer is set on the loop's clock (Poller::now) to poll the row for what the reporting thread wrote; counts refresh wakeups over a real window (REQ-RT-21), times stop() against a 30 s refresh, and a 10 s deadline only bounds the construction-heartbeat wait (TESTING.md §6.3)
+talOS/introspection/registry_real_clock_test.cc sleep 9 integration: each case runs its RealtimeEventLoop until the reporting thread's work shows in the row (run_for's 5 or 10 s only bounds a hang); the construction heartbeat beats every 10 ms on the reporter's own thread and signals nothing, so its row is polled 2 ms apart
 talOS/launcher/continuity_test.cc sleep 2 integration: spawned processes; polls a restarted node's log and its writer claim (no notification exists), ended by the session ending
 talOS/launcher/launcher_death_test.cc clock 6 integration: deadlines of waits on a spawned launcher's processes, and the measured kill latency
 talOS/launcher/launcher_edge_test.cc sleep 1 integration: spawned processes; PollUntil paces polls of the manifest, registry and files the children write 5 ms apart (no notification exists), for at least 10 s, a bound on a hang only
@@ -105,7 +107,3 @@ talOS/events/os/poller_test.cc clock 30 baseline: Poller::now, recorded unreview
 talOS/events/realtime_event_loop_test.cc clock 33 baseline: Poller::now, recorded unreviewed when the lint learned it
 talOS/events/realtime_event_loop_test.cc sleep 44 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it
 talOS/events/replay_test.cc sleep 1 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it
-talOS/introspection/registry_real_clock_test.cc clock 3 baseline: Poller::now, recorded unreviewed when the lint learned it
-talOS/introspection/registry_real_clock_test.cc sleep 3 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it
-talOS/introspection/registry_test.cc clock 6 baseline: Poller::now, recorded unreviewed when the lint learned it
-talOS/introspection/registry_test.cc sleep 7 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it

@@ -141,6 +141,7 @@ cc_library(
     hdrs = ["registry_test_support.h"],
     deps = [
         ":registry",
+        "//talOS/events:events_core",
         "//talOS/schema:identity",
         "@googletest//:gtest",
     ],
@@ -151,22 +152,21 @@ cc_test(
     size = "small",
     srcs = ["registry_test.cc"],
     deps = [
+        ":describe",
         ":names",
         ":registry",
         ":registry_test_support",
-        ":reporter",
         "//talOS/events",
-        "//talOS/events:events_log",
+        "//talOS/events:events_core",
         "//talOS/process",
-        "//talOS/rtms",
-        "//talOS/rtms:wake",
         "@googletest//:gtest_main",
     ],
 )
 
-# The reporter's construction heartbeat, refresh cadence and stop() on its own
-# thread in real time: the integration lane (docs/TESTING.md §2), kept out of
-# registry_test.
+# The reporter on its own thread in real time (its construction heartbeat,
+# refresh cadence, stop(), what a sample copies into the row, its priority),
+# under a running RealtimeEventLoop: the integration lane (docs/TESTING.md
+# §2), kept out of registry_test.
 cc_test(
     name = "registry_real_clock_test",
     size = "small",
@@ -178,6 +178,27 @@ cc_test(
         ":registry_test_support",
         ":reporter",
         "//talOS/events",
+        "//talOS/events:events_log",
+        "//talOS/process",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# The registry across processes (fork, signals, a pid namespace, a child's
+# realtime loop): the integration lane (docs/TESTING.md §2), kept out of
+# registry_test.
+cc_test(
+    name = "registry_process_test",
+    size = "small",
+    srcs = ["registry_process_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":registry",
+        ":registry_test_support",
+        ":reporter",
+        "//talOS/events",
+        "//talOS/rtms",
+        "//talOS/rtms:wake",
         "@googletest//:gtest_main",
     ],
 )
