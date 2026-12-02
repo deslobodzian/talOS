@@ -309,6 +309,82 @@ feedback_sensor = "imu"
       ParseRobotConfigString("[subsystems.test.sensors.s]\ncan_id = 1\n"));
 }
 
+// One key of a minimal valid config at its last accepted value, and just
+// past it. `config` holds '@' where the value goes; a refusal names each of
+// `named`. A row with no `accepted` value checks the refusal only.
+struct Bound {
+  std::string rule;
+  std::string config;
+  std::string accepted;
+  std::string refused;
+  std::vector<std::string> named;
+};
+
+void ExpectBound(const Bound& row) {
+  SCOPED_TRACE("row " + row.rule);
+  const auto with = [&](std::string_view value) {
+    std::string text = row.config;
+    text.replace(text.find('@'), 1, value);
+    return text;
+  };
+  if (!row.accepted.empty()) {
+    EXPECT_NO_THROW(ParseRobotConfigString(with(row.accepted)))
+        << with(row.accepted);
+  }
+  try {
+    static_cast<void>(ParseRobotConfigString(with(row.refused)));
+    ADD_FAILURE() << "accepted:\n" << with(row.refused);
+  } catch (const std::invalid_argument& error) {
+    const std::string what = error.what();
+    for (const auto& named : row.named) {
+      EXPECT_NE(what.find(named), std::string::npos) << named << ": " << what;
+    }
+  }
+}
+
+// TOML spellings of the doubles next to a bound.
+constexpr std::string_view kSmallestPositive = "5e-324";
+constexpr std::string_view kSmallestNegative = "-5e-324";
+constexpr std::string_view kLift =
+    "[subsystems.test.motors.lift]\ncan_id = 1\n";
+
+// A row for one key of motor `lift`, set after `base`.
+Bound MotorBound(std::string rule, std::string_view key,
+                 std::string_view accepted, std::string_view refused,
+                 std::string_view base = "") {
+  return {std::move(rule),
+          std::string{kLift} + std::string{base} + std::string{key} + " = @\n",
+          std::string{accepted},
+          std::string{refused},
+          {"lift", std::string{key}}};
+}
+
+// A motor's limits, gearing and Motion Magic profile, each at its edge.
+// Cruise above max_velocity_rps would let a Motion Magic move run faster
+// than the velocity the motor is limited to: only velocity demands are
+// clamped to it.
+// REQ-CONTRACT-17
+TEST(ConfigTest, MotorLimitsGearingAndProfileAreRefusedPastTheirBounds) {
+  std::vector<Bound> rows;
+  for (const std::string_view key :
+       {"supply_limit_a", "stator_limit_a", "max_voltage",
+        "rotor_to_sensor_ratio", "sensor_to_mechanism_ratio",
+        "max_velocity_rps", "cruise_velocity_rps", "acceleration_rps2"}) {
+    rows.push_back(
+        MotorBound(std::string{key} + " > 0", key, kSmallestPositive, "0"));
+    rows.push_back(MotorBound(std::string{key} + " finite", key, "", "nan"));
+  }
+  rows.push_back(MotorBound("max_voltage <= 12", "max_voltage", "12",
+                            "12.000000000000002"));
+  rows.push_back(MotorBound("cruise_velocity_rps <= max_velocity_rps",
+                            "cruise_velocity_rps", "10", "10.000000000000002",
+                            "max_velocity_rps = 10\n"));
+  rows.push_back(
+      MotorBound("jerk_rps3 >= 0", "jerk_rps3", "0", kSmallestNegative));
+  rows.push_back(MotorBound("jerk_rps3 finite", "jerk_rps3", "", "inf"));
+  for (const auto& row : rows) ExpectBound(row);
+}
+
 // Every node's Driver Station view expires at command_timeout_us, and a packet
 // can follow the previous one by 20000 us plus a gateway period: the timeout
 // spans two such gaps, 2 * (20000 + period_us).

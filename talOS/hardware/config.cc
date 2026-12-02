@@ -284,9 +284,24 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
       }
     }
     if (!(m.master_id == 0 || !m.foc)) return fail("a follower cannot set foc");
-    if (!(Positive(m.supply_limit_a) && Positive(m.stator_limit_a) &&
-          Positive(m.max_voltage) && m.max_voltage <= 12)) {
-      return fail("invalid motor limits");
+    const auto refuse = [&](std::string_view key, double value,
+                            std::string_view rule) -> bool {
+      if (throw_on_error)
+        ThrowKey("motor '" + m.name.str() + "'", key, value, rule);
+      return false;
+    };
+    constexpr std::string_view kAboveZero = "must be a finite number above 0";
+    if (!Positive(m.supply_limit_a)) {
+      return refuse("supply_limit_a", m.supply_limit_a, kAboveZero);
+    }
+    if (!Positive(m.stator_limit_a)) {
+      return refuse("stator_limit_a", m.stator_limit_a, kAboveZero);
+    }
+    if (!Positive(m.max_voltage)) {
+      return refuse("max_voltage", m.max_voltage, kAboveZero);
+    }
+    if (!(m.max_voltage <= 12)) {
+      return refuse("max_voltage", m.max_voltage, "must be at most 12");
     }
     // TorqueCurrentFOC is a Phoenix Pro request, so the limit needs foc; the
     // TalonFX applies stator_limit_a in torque mode too. The mode drives a
@@ -332,15 +347,33 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
         return fail_torque("exceeds stator_limit_a");
       }
     }
-    if (!(Positive(m.rotor_to_sensor_ratio) &&
-          Positive(m.sensor_to_mechanism_ratio))) {
-      return fail("invalid gearing");
+    if (!Positive(m.rotor_to_sensor_ratio)) {
+      return refuse("rotor_to_sensor_ratio", m.rotor_to_sensor_ratio,
+                    kAboveZero);
     }
-    if (!(Positive(m.max_velocity_rps) && Positive(m.cruise_velocity_rps) &&
-          m.cruise_velocity_rps <= m.max_velocity_rps &&
-          Positive(m.acceleration_rps2) && std::isfinite(m.jerk_rps3) &&
-          m.jerk_rps3 >= 0)) {
-      return fail("invalid motion profile");
+    if (!Positive(m.sensor_to_mechanism_ratio)) {
+      return refuse("sensor_to_mechanism_ratio", m.sensor_to_mechanism_ratio,
+                    kAboveZero);
+    }
+    if (!Positive(m.max_velocity_rps)) {
+      return refuse("max_velocity_rps", m.max_velocity_rps, kAboveZero);
+    }
+    if (!Positive(m.cruise_velocity_rps)) {
+      return refuse("cruise_velocity_rps", m.cruise_velocity_rps, kAboveZero);
+    }
+    // Only velocity demands are clamped to max_velocity_rps: a Motion Magic
+    // move runs at the cruise velocity, which therefore stays within it.
+    if (!(m.cruise_velocity_rps <= m.max_velocity_rps)) {
+      return refuse("cruise_velocity_rps", m.cruise_velocity_rps,
+                    "must be at most max_velocity_rps");
+    }
+    if (!Positive(m.acceleration_rps2)) {
+      return refuse("acceleration_rps2", m.acceleration_rps2, kAboveZero);
+    }
+    // 0 leaves Motion Magic's jerk unlimited.
+    if (!(std::isfinite(m.jerk_rps3) && m.jerk_rps3 >= 0)) {
+      return refuse("jerk_rps3", m.jerk_rps3,
+                    "must be a finite number, 0 or more");
     }
     if (!(std::isfinite(m.reverse_limit_rot) &&
           std::isfinite(m.forward_limit_rot) &&

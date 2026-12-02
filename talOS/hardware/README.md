@@ -128,6 +128,15 @@ accepts only `dio`, `digital_inputs` accepts `dio` plus the optional
 `sim_motor`, `sim_closed_at_rot`, `sim_closed_above`, `sim_closed_reads` and
 `sim_sensor` keys, and analog inputs and PWM outputs accept only `channel`.
 
+A motor's `supply_limit_a`, `stator_limit_a`, `max_voltage` (at most 12),
+`rotor_to_sensor_ratio`, `sensor_to_mechanism_ratio`, `max_velocity_rps`,
+`cruise_velocity_rps`, and `acceleration_rps2` must be finite and above 0,
+and `jerk_rps3` finite and 0 or more (0 leaves Motion Magic's jerk
+unlimited). `cruise_velocity_rps` (default the smaller of 20 and
+`max_velocity_rps`) must be at most `max_velocity_rps`: only velocity
+demands are clamped to `max_velocity_rps`, and a Motion Magic move runs at
+the cruise velocity. A refusal names the motor, the key and its value.
+
 Motor tables may specify `follow = "master_motor"` and optional
 `oppose_master = true` (default false). The master must be a motor owned by
 the same subsystem on the same CAN bus; self-follow and follower chains are
