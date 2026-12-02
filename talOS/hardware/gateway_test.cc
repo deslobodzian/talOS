@@ -4508,8 +4508,8 @@ uint64_t LateReadClock() { return late_read_us; }
 
 // No reset for a step the motor can make: across a wrap of Phoenix's
 // fixed-point position, after a held frame whose age widens the interval, or
-// over a tick whose feedback was read late; nor for any step of a remote
-// CANcoder motor, whose frame may be absolute and steps when its remote
+// over a tick whose feedback was read late or after one; nor for any step of a
+// remote CANcoder motor, whose frame may be absolute and steps when its remote
 // frames resume.
 TEST(Gateway, PositionStepsWithinMotorSpeedOrOnRemoteFeedbackAreNoReset) {
   const auto config = SwerveConfig(true);
@@ -4537,6 +4537,12 @@ TEST(Gateway, PositionStepsWithinMotorSpeedOrOnRemoteFeedbackAreNoReset) {
   late_read_us = 1104000;
   backend.positions[drive_id] = -16377.95;
   g.Tick(1004000, true);
+  // That late read's sample may have been taken when its tick began: 105 ms
+  // of travel to this read, plus the slack, allow 4.6 rotations; this 1.9 is
+  // the motor's free speed, 125 rotor rps, over those 105 ms.
+  late_read_us = 1109000;
+  backend.positions[drive_id] = -16376.05;
+  g.Tick(1109000, true);
   const auto s = g.snapshot();
   EXPECT_EQ(s.counters.device_reset_count, 0u);
   EXPECT_TRUE(s.motors[drive].valid);

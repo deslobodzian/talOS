@@ -303,6 +303,7 @@ class Gateway {
   };
   std::array<PositionReference, kMaxMotors> position_reference_{};
   uint64_t (*clock_)() = nullptr;
+  uint64_t tick_us_{};  // This tick's `now`, before its Backend::Read began.
   uint64_t read_us_{};  // When this tick's Backend::Read returned.
   uint64_t restore_backoff_us_{kRestoreInitialBackoffUs};
   uint32_t restore_attempt_count_{};

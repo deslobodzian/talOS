@@ -451,16 +451,16 @@ void Gateway::PollResets() {
 // "rezero" position frame) whose valid position moved farther since its last
 // valid sample than kMaxRotorRps allows is therefore a reset too. The
 // interval runs from the earliest time the earlier sample can have been taken
-// (its tick minus its age), so a held frame or a gap of invalid samples
-// widens the bound instead of tripping it, to when this tick's feedback was
-// read. A step is taken modulo kPositionSpanRot, so a wrap of Phoenix's
-// fixed-point position is never a jump. Remote CANcoder motors are
-// not checked: the gateway cannot tell an absolute frame from a rezero one,
-// and their position can step legitimately when the TalonFX's remote sensor
-// frames resume.
+// (the start of its tick, before its Read reported the age, minus that age),
+// so a held frame, a gap of invalid samples or a late read widens the bound
+// instead of tripping it, to when this tick's feedback was read. A step is
+// taken modulo kPositionSpanRot, so a wrap of Phoenix's fixed-point position is
+// never a jump. Remote CANcoder motors are not checked: the gateway cannot tell
+// an absolute frame from a rezero one, and their position can step legitimately
+// when the TalonFX's remote sensor frames resume.
 void Gateway::FindPositionJumps(std::vector<uint16_t>& reset_ids) {
   if (!backend_.PositionsArePhysical()) return;
-  const uint64_t now = state_.sample_time_us;
+  const uint64_t now = tick_us_;
   for (std::size_t i = 0; i < config_.motors.size(); ++i) {
     const auto& m = config_.motors[i];
     const auto& sample = state_.motors[i];
@@ -599,6 +599,7 @@ void Gateway::Tick(uint64_t now, bool enabled) {
   // that sees sequence + 1 knows it missed nothing in between.
   ++state_.sequence;
   state_.sample_time_us = now;
+  tick_us_ = now;
   if (configuring_) {
     const auto status = backend_.PollConfigure();
     if (status == Backend::ConfigureStatus::kPending) {

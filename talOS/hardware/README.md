@@ -661,8 +661,9 @@ rotor-feedback motor whose valid position stepped farther since its last
 valid sample than `Gateway::kMaxRotorRps` (250 rotor rps, twice the fastest
 TalonFX motor's free speed) allows over their interval, divided by
 `sensor_to_mechanism_ratio` (and by `rotor_to_sensor_ratio` when below 1).
-The interval runs from the earlier sample's tick minus its age to when this
-tick's feedback was read (`Gateway::SetClock`, which the RoboRIO program
+The interval runs from the start of the earlier sample's tick (before its
+read, however late that read ran) minus its age to when this tick's feedback
+was read (`Gateway::SetClock`, which the RoboRIO program
 sets; without it, the tick's time), plus `kPositionJumpSlackUs` (20 ms), so a
 held frame, a gap of invalid samples or a late read widens the bound. The
 step is taken modulo `kPositionSpanRot` (32768, the span of Phoenix's
