@@ -874,9 +874,7 @@ MemlockProbe ProbeMemlockZero() {
   };
   void* r1 = map_page();
   void* r2 = map_page();
-  void* late1 = map_page();
-  void* late2 = map_page();
-  if (r1 == nullptr || r2 == nullptr || late1 == nullptr || late2 == nullptr) {
+  if (r1 == nullptr || r2 == nullptr) {
     std::fprintf(stderr, "mmap failed\n");
     std::fflush(stderr);
     std::_Exit(11);
@@ -908,21 +906,18 @@ MemlockProbe ProbeMemlockZero() {
 
   const RealtimeOutcome outcome =
       ConfigureRealtime({.period = 10ms, .tier = LoopTier::kControl});
-  // Pre-existing ring refusals surface in outcome.refused, not LateLockRefused.
+  // Pre-existing ring refusals surface in outcome.refused, not LateLockRefused;
+  // a mapping made from here on is locked as it is tracked, and its refusal is
+  // the memory layer's (shared_memory_test's
+  // LateSharedMemoryUnderMemlockZeroReportsRefusalOnce).
   const bool after_rt_ok =
       memory::MappingsKeptResident() && !memory::LateLockRefused();
-  // Two late mappings after realtime setup: LateLockRefused flips on the first
-  // and only the first prints.
-  memory::TrackMapping(late1, page);
-  const bool after_late1_ok = memory::LateLockRefused();
-  memory::TrackMapping(late2, page);
-  const bool after_late2_ok = memory::LateLockRefused();
   std::fflush(stderr);
 
   ::dup2(saved_stderr, STDERR_FILENO);
   ::close(saved_stderr);
 
-  for (void* p : {late2, late1, r2, r1}) {
+  for (void* p : {r2, r1}) {
     memory::UntrackMapping(p);
     ::munmap(p, page);
   }
@@ -943,8 +938,7 @@ MemlockProbe ProbeMemlockZero() {
   const RealtimeGrant expected_grant = (outcome.refused & kStepPolicy) == 0
                                            ? RealtimeGrant::kPartial
                                            : RealtimeGrant::kRefused;
-  const bool outcome_ok = before_rt_ok && after_rt_ok && after_late1_ok &&
-                          after_late2_ok && outcome.requested &&
+  const bool outcome_ok = before_rt_ok && after_rt_ok && outcome.requested &&
                           outcome.tier == LoopTier::kControl &&
                           outcome.grant() == expected_grant &&
                           (outcome.refused & kStepMlockall) != 0 &&
@@ -959,12 +953,7 @@ MemlockProbe ProbeMemlockZero() {
       GrantName(outcome.grant()) + "): mlockall (" + err_text +
       "); ring mlock (2 of 2: " + err_text + "); stack mlock (" + err_text +
       ")";
-  const std::string expected_late =
-      "talos: shared memory mapped after realtime setup is prefaulted "
-      "but not locked (mlock: " +
-      err_text + "); further refusals are not reported";
-
-  bool lines_ok = lines.size() == 2 && lines[1] == expected_late;
+  bool lines_ok = lines.size() == 1;
   if (lines_ok) {
     if ((outcome.refused & kStepPolicy) == 0) {
       lines_ok = lines[0] == expected_prefix;
@@ -974,14 +963,12 @@ MemlockProbe ProbeMemlockZero() {
   }
 
   if (!outcome_ok || !lines_ok) {
-    std::fprintf(
-        stderr,
-        "outcome_ok=%d before_rt=%d after_rt=%d late1=%d late2=%d refused=0x%x "
-        "lines=%zu\ncaptured:\n%s\nexpected0: %s\nexpected1: %s\n",
-        outcome_ok ? 1 : 0, before_rt_ok ? 1 : 0, after_rt_ok ? 1 : 0,
-        after_late1_ok ? 1 : 0, after_late2_ok ? 1 : 0, outcome.refused,
-        lines.size(), captured.c_str(), expected_prefix.c_str(),
-        expected_late.c_str());
+    std::fprintf(stderr,
+                 "outcome_ok=%d before_rt=%d after_rt=%d refused=0x%x "
+                 "lines=%zu\ncaptured:\n%s\nexpected: %s\n",
+                 outcome_ok ? 1 : 0, before_rt_ok ? 1 : 0, after_rt_ok ? 1 : 0,
+                 outcome.refused, lines.size(), captured.c_str(),
+                 expected_prefix.c_str());
     std::fflush(stderr);
     std::_Exit(1);
   }
@@ -991,9 +978,9 @@ MemlockProbe ProbeMemlockZero() {
 // Under RLIMIT_MEMLOCK=0 on Linux (macOS ignores RLIMIT_MEMLOCK in favor of
 // the system-wide wired limit), mlockall, ring mlock and stack mlock are
 // refused: ConfigureRealtime reports kStepMlockall, kStepRingLock and
-// kStepStackLock in RealtimeOutcome and prints one summary line to stderr, and
-// subsequent TrackMapping calls set LateLockRefused() and print the
-// late-refusal line exactly once. Runs in a re-executed child so
+// kStepStackLock in RealtimeOutcome and prints one summary line to stderr,
+// and leaves mappings kept resident (a later mapping's refusal is the memory
+// layer's, tested in shared_memory_test). Runs in a re-executed child so
 // MappingsKeptResident starts false and RLIMIT_MEMLOCK=0 is isolated to the
 // child.
 // REQ-RT-09

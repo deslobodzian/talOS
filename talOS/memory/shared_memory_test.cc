@@ -725,12 +725,12 @@ MemlockProbe ProbeMemlockZero() {
     lines.push_back(line);
   }
 
+  // One line for the three late mappings, naming the refused call and the
+  // kernel's reason; its wording is free.
   const std::string expected_late =
-      std::string{
-          "talos: shared memory mapped after realtime setup is prefaulted "
-          "but not locked (mlock: "} +
-      std::strerror(probe_err) + "); further refusals are not reported";
-  const bool lines_ok = lines.size() == 1 && lines[0] == expected_late;
+      std::string{"mlock: "} + std::strerror(probe_err);
+  const bool lines_ok = lines.size() == 1 && lines[0].starts_with("talos: ") &&
+                        lines[0].find(expected_late) != std::string::npos;
 
   if (!caught_error.empty() || !before_keep_ok || !after_keep_ok ||
       !after_late1_ok || !after_late2_ok || !after_attach_ok || !lines_ok) {
