@@ -64,7 +64,8 @@
 // switches on a TalonFX's own limit inputs via
 // Set{Forward,Reverse}LimitPressed (enforced per MotorConfig's
 // forward_limit_switch and reverse_limit_switch), soft limits from
-// MotorConfig enforced in physics, frozen feedback, per-device disconnect,
+// MotorConfig (output toward a reached limit neutral, as on the TalonFX; no
+// axis is stopped there), frozen feedback, per-device disconnect,
 // supply-voltage change, controller restart.
 //
 // Explicit sim clock, deterministic stepping. Read() derives dt from
@@ -702,12 +703,7 @@ class PhysicsSimBackend final : public SimBackendBase {
             : 0;
     ReadPower(state.health, {true, supply_v_, brownout_});
     bool healthy = config_.motors.empty() && config_.sensors.empty();
-    // The motors that read their own axis first, so one that reads a
-    // CANcoder another motor turns reads it after that motor's soft limit
-    // stopped its axis, whatever the manifest order.
-    for (std::size_t n = 0; n < 2 * config_.motors.size(); ++n) {
-      const std::size_t i = n % config_.motors.size();
-      if (ReadsOwnAxis(i) != (n < config_.motors.size())) continue;
+    for (std::size_t i = 0; i < config_.motors.size(); ++i) {
       const auto& m = config_.motors[i];
       auto& out = state.motors[i];
       out.id = m.id;
@@ -736,18 +732,8 @@ class PhysicsSimBackend final : public SimBackendBase {
       out.voltage = powered_[i] ? applied_volts_[i] : 0.0;
       out.temperature_c = 25.0;
       out.fault_flags = HardLimitFlags(i);
-      // A bound motor's soft limits gate its output (SoftLimitBlocks); the
-      // plant's joint is never moved.
-      if (!owned_[i] && EnforceSoftLimits(m, out, i) && powered_[i]) {
-        if (commands_[i].mode == Mode::kTorqueCurrent && m.master_id == 0) {
-          applied_volts_[i] = LimitWindingVoltage(
-              i, m, TorqueCurrentVolts(i, m, commands_[i].demand));
-        } else {
-          applied_volts_[i] = LimitWindingVoltage(i, m, applied_volts_[i]);
-        }
-        out.voltage = applied_volts_[i];
-      }
-      // After any limit stops the rotor: a motor held at it is stalled.
+      // Soft limits gate output (SoftLimitBlocks, ReadingSoftLimitBlocks)
+      // and never move an axis; a motor a hard stop holds is stalled.
       out.stator_current_a = StatorCurrent(i, m);
       out.supply_current_a = SupplyCurrent(i, m);
       held_[i] = out;
@@ -793,7 +779,6 @@ class PhysicsSimBackend final : public SimBackendBase {
       state.digital_inputs[i] = {
           id, true, it != digital_inputs_.end() ? it->second : false};
     }
-    // After the motors, so a soft limit has already stopped each axis.
     for (const BoundHomeSwitch& s : bound_home_switches_) {
       const double position_rot = MechPosition(s.motor);
       const bool closed = s.closed_above ? position_rot >= s.closed_at_rot
@@ -1801,15 +1786,16 @@ class PhysicsSimBackend final : public SimBackendBase {
     return {0.0, true, 0.0, 0.0};
   }
 
-  // A bound motor's soft limits as the TalonFX applies them: output toward a
-  // limit its position has reached is neutral (torque current by its
-  // demand's sign, every other mode by its volts'), and the joint is left
-  // where it is. Analytic motors are clamped instead (EnforceSoftLimits); a
-  // motor whose reading its own axis does not turn is gated by
-  // ReadingSoftLimitBlocks, bound or not.
+  // A motor's soft limits as the TalonFX applies them, analytic or bound:
+  // output toward a limit its position has reached is neutral (torque
+  // current by its demand's sign, every other mode by its volts'), and the
+  // axis or joint is left to its dynamics, so a mechanism arriving fast or
+  // moving unpowered passes the limit. Only a hard stop (EnforceHardStop)
+  // stops an axis. A motor whose reading its own axis does not turn is
+  // gated by ReadingSoftLimitBlocks instead.
   bool SoftLimitBlocks(std::size_t i, double volts) const {
     const auto& m = config_.motors[i];
-    if (!owned_[i] || !ReadsOwnAxis(i) || !m.soft_limits ||
+    if (!ReadsOwnAxis(i) || !m.soft_limits ||
         !std::isfinite(m.reverse_limit_rot) ||
         !std::isfinite(m.forward_limit_rot)) {
       return false;
@@ -1827,8 +1813,7 @@ class PhysicsSimBackend final : public SimBackendBase {
   // its own turns (ReadsOwnAxis false; a follower on its master's CANcoder,
   // or on its own, which turns with that mechanism), bound or not, as the
   // TalonFX applies them: output toward a limit the reading has reached is
-  // neutral. The reading is the sensor's and is never clamped
-  // (EnforceSoftLimits). The output that moves the reading is the root
+  // neutral. The output that moves the reading is the root
   // master's (`root_volts`, or its torque-current demand), a follower's
   // included, judged in the reading's direction: the root's output direction
   // on its rotor times the CANcoder's own.
@@ -1943,35 +1928,6 @@ class PhysicsSimBackend final : public SimBackendBase {
     }
     axes_[i].rotor_position_rot = (mech_pos - offset) * dir * gear;
     axes_[i].rotor_velocity_rps = mech_vel * dir * gear;
-    return stopped;
-  }
-
-  // An analytic motor's soft limits on its own axis: clamped there, velocity
-  // stopped at the limit. A motor whose reading another axis turns is gated
-  // instead (ReadingSoftLimitBlocks): no axis moves.
-  bool EnforceSoftLimits(const MotorConfig& m, MotorSample& out,
-                         std::size_t i) {
-    if (!ReadsOwnAxis(i) || !m.soft_limits ||
-        !std::isfinite(m.reverse_limit_rot) ||
-        !std::isfinite(m.forward_limit_rot)) {
-      return false;
-    }
-    const double lo = std::min(m.reverse_limit_rot, m.forward_limit_rot);
-    const double hi = std::max(m.reverse_limit_rot, m.forward_limit_rot);
-    const double gear = Gear(i);
-    bool stopped = false;
-    if (out.position_rot < lo || out.position_rot > hi) {
-      const double clamped = std::clamp(out.position_rot, lo, hi);
-      axes_[i].rotor_position_rot =
-          (clamped - FeedbackOffset(i)) * FeedbackDirection(i) * gear;
-      out.position_rot = clamped;
-      if ((out.position_rot <= lo && out.velocity_rps < 0) ||
-          (out.position_rot >= hi && out.velocity_rps > 0)) {
-        axes_[i].rotor_velocity_rps = 0.0;
-        out.velocity_rps = 0.0;
-        stopped = true;
-      }
-    }
     return stopped;
   }
 

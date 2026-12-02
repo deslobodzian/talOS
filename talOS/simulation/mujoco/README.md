@@ -167,8 +167,6 @@ bound motor matches within the bounds `gateway_differential_test` holds
 (speeds within 0.5 % of free speed per tick, 0.6 % under a binding supply
 limit, positions within |ω|h/2 + 0.5 %). These differ by design:
 
-- soft limits: a bound motor's output toward a reached limit goes neutral
-  and the joint is left where it is; an analytic motor's axis is clamped;
 - hard stops: the model's joint range replaces `[[simulation.hard_stops]]`;
 - regenerative current in deep overspeed is capped at the stator limit,
   also when a sagging battery lowers the voltage ceiling;

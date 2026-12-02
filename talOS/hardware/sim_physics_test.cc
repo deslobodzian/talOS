@@ -65,6 +65,30 @@ void StepBackend(Backend& backend, State& s, uint64_t& now_us, uint64_t step_us,
   }
 }
 
+// The last two positions motor `i` reads while driven, stepping until it
+// first reads neutral (voltage 0): a TalonFX soft limit makes a step's output
+// neutral when the position it starts from has reached the limit, so for a
+// forward limit the second is the first at or past it and the first is short
+// of it. `velocity_rps` is what the second Read reported.
+struct LastDriven {
+  double before_rot = 0.0;
+  double at_rot = 0.0;
+  double velocity_rps = 0.0;
+};
+LastDriven StepUntilNeutral(Backend& backend, State& s, uint64_t& now_us,
+                            std::size_t i, int max_steps) {
+  LastDriven last{std::numeric_limits<double>::quiet_NaN(),
+                  std::numeric_limits<double>::quiet_NaN(), 0.0};
+  for (int n = 0; n < max_steps; ++n) {
+    StepBackend(backend, s, now_us, 5000, 1);
+    if (s.motors[i].voltage == 0.0) return last;
+    last = {last.at_rot, s.motors[i].position_rot, s.motors[i].velocity_rps};
+  }
+  ADD_FAILURE() << "motor " << i << " still driven after " << max_steps
+                << " steps";
+  return last;
+}
+
 TEST(SimMotorDiagnostics, AmbientAndEffortPlaceholdersAcrossNeutral) {
   auto cfg = SingleMotorConfig();
   cfg.motors[0].supply_limit_a = 40.0;
@@ -430,12 +454,14 @@ TEST(SimMotorDiagnostics, StatorCurrentIsTheWindingModel) {
   EXPECT_NEAR(s.motors[0].stator_current_a, 80.0, 1e-9);
 }
 
-// A motor driven into its soft limit is held there with its rotor stopped,
-// so it reads the stall current of its applied volts, as a mechanism pushed
-// into a stop does: stall homing (PositionMechanism) relies on it. The
-// current is taken after the limit stops the rotor, not before.
+// A soft limit is no stop: a motor driven into it goes neutral there, as the
+// TalonFX makes output toward a reached limit neutral, so it comes to rest
+// past the limit drawing no current, and stall homing cannot use it (a hard
+// stop stalls: HardStopsStallWithoutSoftLimitsAndSurviveReconfigure). A
+// motor that rests outside its limits when configured is not moved into
+// them.
 // REQ-DEV-10
-TEST(SimMotorDiagnostics, MotorHeldAtASoftLimitReadsStalled) {
+TEST(SimMotorDiagnostics, MotorAtASoftLimitIsNeutralNotStalled) {
   auto cfg = SingleMotorConfig();
   cfg.motors[0].soft_limits = true;
   cfg.motors[0].reverse_limit_rot = -1.0;
@@ -448,9 +474,17 @@ TEST(SimMotorDiagnostics, MotorHeldAtASoftLimitReadsStalled) {
   s.motor_count = 1;
   uint64_t now_us = 0;
   StepBackend(backend, s, now_us, 5000, 400);  // 2 s at ~8 rps: at the limit
-  ASSERT_DOUBLE_EQ(s.motors[0].position_rot, 1.0);
-  EXPECT_DOUBLE_EQ(s.motors[0].velocity_rps, 0.0);
-  EXPECT_NEAR(s.motors[0].stator_current_a, 366.0 / 12.0, 1e-9);  // X60
+  EXPECT_GT(s.motors[0].position_rot, 1.0);
+  EXPECT_DOUBLE_EQ(s.motors[0].velocity_rps, 0.0);  // brake: at rest
+  EXPECT_DOUBLE_EQ(s.motors[0].voltage, 0.0);
+  EXPECT_DOUBLE_EQ(s.motors[0].stator_current_a, 0.0);
+
+  cfg.motors[0].reverse_limit_rot = 1.5;
+  cfg.motors[0].forward_limit_rot = 2.0;
+  PhysicsSimBackend outside;
+  ASSERT_TRUE(outside.Configure(cfg));
+  StepBackend(outside, s, now_us, 5000, 1);
+  EXPECT_DOUBLE_EQ(s.motors[0].position_rot, 0.0);
 }
 
 // A torque-current demand passes that stator current through the winding at
@@ -590,8 +624,11 @@ TEST(SimBelievability, TunedVelocityLoopTracksDemand) {
   EXPECT_LE(s.motors[0].velocity_rps, 10.0);
 }
 
-// Gearing divides rotor speed into mechanism speed; soft limits clamp and
-// stop the axis.
+// Gearing divides rotor speed into mechanism speed. A soft limit gates
+// output as the TalonFX does: output toward the limit goes neutral from the
+// first step that starts at or past it, never before, and the axis carries
+// on by its momentum; output away from it drives.
+// REQ-DEV-10
 TEST(SimBelievability, GearingAndLimits) {
   // Gearing: identical volts, gear 2 must run half mechanism speed of gear 1.
   {
@@ -617,9 +654,12 @@ TEST(SimBelievability, GearingAndLimits) {
     EXPECT_NEAR(sg.motors[0].velocity_rps * 2.0, sd.motors[0].velocity_rps,
                 std::abs(sd.motors[0].velocity_rps) * 0.05 + 1e-6);
   }
-  // Limits: the axis clamps at the forward soft limit and stops.
-  {
+  // Limits: forward output goes neutral at the forward soft limit; the axis
+  // is not stopped there, braked or coasting.
+  for (const bool brake : {true, false}) {
+    SCOPED_TRACE(brake ? "brake" : "coast");
     Config c = SingleMotorConfig();
+    c.motors[0].brake = brake;
     c.motors[0].soft_limits = true;
     c.motors[0].reverse_limit_rot = -1.0;
     c.motors[0].forward_limit_rot = 1.0;
@@ -630,9 +670,20 @@ TEST(SimBelievability, GearingAndLimits) {
     ASSERT_TRUE(backend.Apply(cmd));
     State s{};
     uint64_t now_us = 0;
+    const LastDriven last = StepUntilNeutral(backend, s, now_us, 0, 600);
+    EXPECT_LT(last.before_rot, 1.0);
+    EXPECT_GE(last.at_rot, 1.0);
+    EXPECT_GT(last.velocity_rps, 1.0);
+    EXPECT_GT(s.motors[0].position_rot, last.at_rot);  // momentum carries it
     StepBackend(backend, s, now_us, 5000, 600);
-    EXPECT_LE(s.motors[0].position_rot, 1.0);
-    EXPECT_DOUBLE_EQ(s.motors[0].velocity_rps, 0.0);
+    EXPECT_DOUBLE_EQ(backend.applied_voltage(0), 0.0);
+    EXPECT_GT(s.motors[0].position_rot, 1.0);
+    // Reverse output, away from the limit, drives.
+    cmd[0] = Duty(1, -1.0);
+    ASSERT_TRUE(backend.Apply(cmd));
+    StepBackend(backend, s, now_us, 5000, 2);
+    EXPECT_LT(backend.applied_voltage(0), 0.0);
+    EXPECT_LT(s.motors[0].velocity_rps, 0.0);
   }
 }
 
@@ -798,17 +849,14 @@ TEST(SimLimitSwitches, PressedForwardSwitchStopsOnlyForwardOutput) {
 // A home switch reads closed exactly while the motor's reported position is
 // at its point or beyond it, with no hysteresis either way: "bottom"
 // (normally open, closed at or below -0.3) and "top" (closed reads true,
-// closed at or above 0.25) as the mechanism sweeps down into its -0.3 soft
-// limit and back up. At the limit the position is exactly -0.3: "bottom" is
+// closed at or above 0.25) as the mechanism sweeps down into its -0.3 hard
+// stop and back up. At the stop the position is exactly -0.3: "bottom" is
 // closed there, and "below" (closed one ulp further down) is open. The
 // binding survives a reconfigure, as a config the bridge pushes to
 // sim_gateway.
 // REQ-DEV-10
 TEST(SimLimitSwitches, HomeSwitchClosesAtItsPositionExactly) {
   Config c = SingleMotorConfig();
-  c.motors[0].soft_limits = true;
-  c.motors[0].reverse_limit_rot = -0.3;
-  c.motors[0].forward_limit_rot = 0.3;
   for (const auto& [id, name] : {std::pair<uint16_t, const char*>{1, "bottom"},
                                  {2, "top"},
                                  {3, "below"}}) {
@@ -816,6 +864,7 @@ TEST(SimLimitSwitches, HomeSwitchClosesAtItsPositionExactly) {
   }
   const double below = std::nextafter(-0.3, -1.0);
   PhysicsSimBackend backend;
+  backend.SetHardStops({{.motor = "roller", .min_rot = -0.3, .max_rot = 0.3}});
   backend.SetHomeSwitches(
       {{.input = "bottom", .motor = "roller", .closed_at_rot = -0.3},
        {.input = "top",
@@ -2067,8 +2116,8 @@ TEST(SimBelievability, CancoderOffsetAppliesInPhysicsAndIdealBackends) {
                          1.0),
           0.0, 1e-9);
 
-      // Soft-limit clamping with nonzero offset_rot holds the limit without
-      // shifting rotor position by offset_rot on subsequent ticks.
+      // The soft limit gates output at 0.45 in the reported frame, offset
+      // included, and the CANcoder reads the motor's position, wrapped.
       Config limited = cfg;
       limited.motors[0].soft_limits = true;
       limited.motors[0].reverse_limit_rot = -0.4;
@@ -2076,9 +2125,13 @@ TEST(SimBelievability, CancoderOffsetAppliesInPhysicsAndIdealBackends) {
       ASSERT_TRUE(physics.Configure(limited));
       cmd[0] = {1, Mode::kVoltage, 0, 2.0, 0.0};
       ASSERT_TRUE(physics.Apply(cmd));
-      StepBackend(physics, s, now_us, 5000, 100);
-      EXPECT_DOUBLE_EQ(s.motors[0].position_rot, 0.45);
-      EXPECT_NEAR(s.sensors[0].position_rot, 0.45, 1e-9);
+      const LastDriven last = StepUntilNeutral(physics, s, now_us, 0, 100);
+      EXPECT_LT(last.before_rot, 0.45);
+      EXPECT_GE(last.at_rot, 0.45);
+      EXPECT_NEAR(
+          std::remainder(s.motors[0].position_rot - s.sensors[0].position_rot,
+                         1.0),
+          0.0, 1e-9);
     }
 
     // SimBackend: resting offset on linked and unlinked CANcoders, velocity
@@ -2452,7 +2505,9 @@ TEST(SimBelievability,
                          1.0),
           0.0, 1e-9);
 
-      // Soft limit clamping holds 0.45 mech rot -> 0.90 sensor rot -> -0.10.
+      // The soft limit gates output at 0.45 mech rot (0.90 sensor rot),
+      // judged in the mechanism frame through the ratio and offset, and the
+      // CANcoder reads the mechanism position times the ratio, wrapped.
       Config limited = cfg;
       limited.motors[0].soft_limits = true;
       limited.motors[0].reverse_limit_rot = -0.4;
@@ -2461,9 +2516,14 @@ TEST(SimBelievability,
       std::array<MotorRequest, 2> drive_cmd{
           {{1, Mode::kVoltage, 0, 2.0, 0.0}, {3, Mode::kNeutral, 0, 0.0, 0.0}}};
       ASSERT_TRUE(physics.Apply(drive_cmd));
-      StepBackend(physics, s, now_us, 5000, 400);
-      EXPECT_DOUBLE_EQ(s.motors[0].position_rot, 0.45);
-      EXPECT_NEAR(s.sensors[0].position_rot, -0.1, 1e-9);
+      const LastDriven last = StepUntilNeutral(physics, s, now_us, 0, 400);
+      EXPECT_LT(last.before_rot, 0.45);
+      EXPECT_GE(last.at_rot, 0.45);
+      EXPECT_NEAR(
+          std::remainder(s.sensors[0].position_rot -
+                             s.motors[0].position_rot * kSensorToMechanism,
+                         1.0),
+          0.0, 1e-9);
     }
 
     // SimBackend: resting offset divided by S, velocity and position mirrored
@@ -4497,13 +4557,13 @@ TEST(SimHardening, NonFiniteCommandsSupplyAndExtremeDtStayFinite) {
   EXPECT_NEAR(s.motors[0].position_rot, 2.0, 0.05);
 }
 
-// REQ-DEV-10: A TorqueCurrent motor stopped by its soft limit
-// recomputes its winding voltage at zero speed (so stator current stays at the
-// demanded current, not the old back-EMF voltage over R), and hardware limit
+// REQ-DEV-10: A TorqueCurrent motor driven into its soft limit never draws
+// more than its demand and goes neutral there, judged by its demand's sign,
+// while a demand away from the limit drives at its current; hardware limit
 // switches judge TorqueCurrent by its demand sign even while back-driven.
 TEST(SimHardening, TorqueCurrentSoftLimitAndBackdrivenLimitSwitch) {
-  // Part A: TorqueCurrent stopping at a soft limit keeps stator current <=
-  // demand.
+  // Part A: TorqueCurrent into a soft limit keeps stator current <= demand
+  // and is gated at the limit.
   {
     Config cfg = SingleMotorConfig();
     cfg.motors[0].foc = true;
@@ -4518,17 +4578,22 @@ TEST(SimHardening, TorqueCurrentSoftLimitAndBackdrivenLimitSwitch) {
         std::array{MotorRequest{1, Mode::kTorqueCurrent, 0, 2.0, 0.0}}));
     State s{};
     uint64_t now_us = 0;
-    bool hit_limit = false;
+    bool gated = false;
     for (int step = 0; step < 400; ++step) {
       StepBackend(backend, s, now_us, 5000, 1);
       EXPECT_LE(s.motors[0].stator_current_a, 2.0 + 1e-6) << "step " << step;
-      if (s.motors[0].position_rot >= 1.0 && s.motors[0].velocity_rps == 0.0) {
-        hit_limit = true;
-        EXPECT_NEAR(s.motors[0].stator_current_a, 2.0, 1e-6);
+      if (s.motors[0].voltage == 0.0) {
+        gated = true;
+        EXPECT_GE(s.motors[0].position_rot, 1.0);
+        EXPECT_DOUBLE_EQ(s.motors[0].stator_current_a, 0.0);
         break;
       }
     }
-    EXPECT_TRUE(hit_limit);
+    EXPECT_TRUE(gated);
+    ASSERT_TRUE(backend.Apply(
+        std::array{MotorRequest{1, Mode::kTorqueCurrent, 0, -2.0, 0.0}}));
+    StepBackend(backend, s, now_us, 5000, 1);
+    EXPECT_NEAR(s.motors[0].stator_current_a, 2.0, 1e-6);
   }
   // Part B: Back-driven at -30 rps, +10 A demands negative winding volts but
   // forward torque, so forward limit switch blocks it and reverse allows it.

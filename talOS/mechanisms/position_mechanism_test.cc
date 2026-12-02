@@ -1143,16 +1143,14 @@ struct PhysicsRig {
 
 // Stall homing on the physics simulator's motor (sim_gateway --physics):
 // the hood's 1 V push runs it down into a hard stop 0.3 rot below where it
-// starts (the physics soft limit), where the winding model draws 1 V / R,
-// about 30 A on a Kraken X60, past its realistic 20 A homing_stall_current_a,
-// so it homes there well inside homing_timeout_us.
+// starts (the physics backend's [[simulation.hard_stops]]), where the winding
+// model draws 1 V / R, about 30 A on a Kraken X60, past its realistic 20 A
+// homing_stall_current_a, so it homes there well inside homing_timeout_us.
 // REQ-SAFE-36
 TEST(PositionMechanism, StallHomingCompletesOnThePhysicsMotor) {
   PhysicsRig hood{"hood"};
   ASSERT_EQ(hood.motor().motor_type.value, hardware::MotorType::kKrakenX60);
-  hood.motor().soft_limits = true;  // the physical stop
-  hood.motor().reverse_limit_rot = -0.3;
-  hood.motor().forward_limit_rot = 10.0;
+  hood.physics.SetHardStops({{.motor = "hood", .min_rot = -0.3}});
   hood.Configure();
   hood.rig.Start();
   for (int i = 0; i < 100 && !hood.rig.mech().homed(); ++i) hood.Tick(0.5);
