@@ -217,8 +217,14 @@ int RunDescribe(const std::string& binary, const std::string& out_path) {
 
 using Endpoint = std::tuple<std::string, int, uint32_t, uint32_t, uint32_t>;
 
-// What the launcher's live-endpoint check (EndpointMismatch) compares: kind,
-// name, size, alignment and the linted flags, timers left out, sorted.
+// A copy, not a use, of the key the launcher's live-endpoint check
+// (EndpointMismatch, private to the launcher) compares: kind, name, size,
+// alignment and the external, optional, observer, untargeted_outputs,
+// operator_arming and internal_driver_station flags, timers left out,
+// sorted. It leaves out the launcher's hardware_request flag, which no
+// gateway endpoint carries (a gateway takes requests over UDP), so on a
+// gateway's endpoints it agrees with the launcher; a change to the
+// launcher's key is not seen here.
 template <typename Source>
 std::vector<Endpoint> Endpoints(const std::vector<Source>& sources) {
   constexpr uint32_t kLinted =

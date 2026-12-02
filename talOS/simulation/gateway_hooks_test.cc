@@ -101,10 +101,15 @@ Output RunBinary(const char* binary, const std::string& args) {
 
 using Endpoint = std::tuple<std::string, int, uint32_t, uint32_t, uint32_t>;
 
-// The fields the launcher's live-endpoint check (EndpointMismatch,
-// talOS/launcher/describe_graph.cc, private to the launcher) compares, with
-// its mask of linted flags: kind, name, size, alignment and those flags,
-// timers left out, as a sorted multiset.
+// A copy, not a use, of the key the launcher's live-endpoint check
+// (EndpointMismatch, talOS/launcher/describe_graph.cc, private to the
+// launcher) compares: kind, name, size, alignment and the external,
+// optional, observer, untargeted_outputs, operator_arming and
+// internal_driver_station flags, timers left out, as a sorted multiset. It
+// leaves out the launcher's hardware_request flag, which no gateway
+// endpoint carries (a gateway takes requests over UDP), so on a gateway's
+// endpoints it agrees with the launcher; a change to the launcher's key is
+// not seen here.
 template <typename Source>
 std::vector<Endpoint> Endpoints(const std::vector<Source>& sources) {
   constexpr uint32_t kLinted =

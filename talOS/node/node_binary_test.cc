@@ -200,9 +200,12 @@ std::optional<introspect::NodeSnapshot> WaitForLiveRegistryRow(
   return live;
 }
 
-// Compares a node's --describe endpoints against its live registry row using
-// the same multiset key as talos::launcher::EndpointMismatch (talOS/node
-// cannot depend on talOS/launcher per RULES.md 5). Returns empty on match.
+// Compares a node's --describe endpoints against its live registry row as a
+// multiset of kind, name, size, alignment and flags, timers left out: a copy
+// of talos::launcher::EndpointMismatch's key (talOS/node cannot depend on
+// talOS/launcher, RULES.md 5) that also compares latest_only, which the
+// launcher ignores as a delivery detail, so it holds a node's probe to
+// report that flag as its run does too. Returns empty on match.
 std::string DescribeLiveEndpointMismatch(
     const std::vector<introspect::naming::SourceShape>& declared,
     const std::vector<introspect::SourceSnapshot>& live) {
