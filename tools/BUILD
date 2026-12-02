@@ -476,7 +476,9 @@ py_test(
     size = "small",
     srcs = ["prepush_test.py"],
     data = [
+        "check_copy_lock.sh",
         "check_host_includes.py",
+        "check_robot_repository.sh",
         "make_sources_read_only.py",
         "prepush.sh",
         "prepush_robot_repository.sh",

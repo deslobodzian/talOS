@@ -292,6 +292,58 @@ class PrepushTest(unittest.TestCase):
         self.assertIn("prepush: test ok", out)
         self.assert_cleaned_up()
 
+    # REQ-DEV-32: set to a directory, the run checks that robot repository
+    # with the commit's own tools/check_robot_repository.sh (its build and
+    # test in a copy, against the worktree's talOS) and fails the step when
+    # the check refuses it: a repository whose MODULE.bazel has no
+    # bazel_dep(name = "talos") would never read this talOS.
+    def test_robot_repository_directory_runs_its_check(self):
+        r = runfiles.Create()
+        for name in ("check_robot_repository.sh", "check_copy_lock.sh"):
+            shutil.copy(r.Rlocation(f"_main/tools/{name}"),
+                        os.path.join(self.repo, "tools", name))
+        self.git("add", "tools")
+        self.git("commit", "-qm", "robot check")
+        robot = os.path.join(self.tmp, "robot")
+        copy = os.path.join(self.tmpdir, f"talos-robot-check-{os.getuid()}")
+        for depends in (True, False):
+            with self.subTest(depends_on_talos=depends):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                shutil.rmtree(robot, ignore_errors=True)
+                put(os.path.join(robot, "MODULE.bazel"),
+                    'module(name = "robot")\n' +
+                    ('bazel_dep(name = "talos", version = "0.0.0")\n'
+                     if depends else ""))
+                put(os.path.join(robot, "BUILD"), "")
+                for args in (["init", "-q"], ["add", "."],
+                             ["commit", "-qm", "robot"]):
+                    subprocess.run(["git", *args], cwd=robot, env=self.env,
+                                   capture_output=True, check=True)
+                code, out, calls = self.prepush(TALOS_ROBOT_REPOSITORY=robot)
+                robot_calls = [args.split() for cwd, _, args in calls
+                               if cwd == copy]
+                if depends:
+                    self.assertEqual(code, 0, out)
+                    self.assertRegex(out, r"prepush: robot-repository ok ")
+                    self.assertEqual(
+                        [c[0] for c in robot_calls],
+                        ["build", "test", "shutdown"], out)
+                    for c in robot_calls[:2]:
+                        self.assertEqual(c[-1], "//...", out)
+                        self.assertIn("--nocache_test_results", c, out)
+                        self.assertTrue(
+                            c[1].startswith("--override_module=talos="
+                                            + self.tmpdir + os.sep), c)
+                else:
+                    self.assertEqual(code, 1, out)
+                    self.assertIn("prepush: robot-repository FAILED", out)
+                    self.assertIn(
+                        "has no bazel_dep(name = \"talos\")", out)
+                    self.assertEqual(robot_calls, [], out)
+                self.assertIn("prepush: test ok", out)
+                self.assert_cleaned_up()
+
     # REQ-DEV-25
     def test_a_failing_step_fails_the_run_naming_it(self):
         put(os.path.join(self.built, "y.d"),
