@@ -60,6 +60,25 @@ TEST(PipelineTest, DetectionAndCameraRelativePose) {
   EXPECT_NEAR(det.center_y, 240, 5);
   EXPECT_GE(det.decision_margin, 30);
   EXPECT_TRUE(det.valid) << "margin=" << det.decision_margin;
+  // Where TagFrame() put the tag: centred, facing the camera, its 8-module
+  // black border 160 px * 8 / 10 = 128 px wide. A 0.20 m tag that spans
+  // 128 px at fx = fy = 500 is 500 * 0.20 / 128 = 0.78125 m away on the
+  // optical axis (camera optical frame: +x right, +y down, +z forward).
+  // The layout tag frame has +x out of the face (toward the camera,
+  // optical -z) and +z up (optical -y), so +y = z cross x is optical +x.
+  // Tolerances: 1 cm, about a pixel of border width; 0.05 per rotation
+  // entry, about 3 degrees.
+  const Eigen::Vector3d t = det.T_camera_tag.translation();
+  EXPECT_NEAR(t.x(), 0.0, 0.01);
+  EXPECT_NEAR(t.y(), 0.0, 0.01);
+  EXPECT_NEAR(t.z(), 0.78125, 0.01);
+  Eigen::Matrix3d facing_camera;
+  facing_camera << 0, 1, 0, 0, 0, -1, -1, 0, 0;
+  EXPECT_LT((det.T_camera_tag.rotation().rotationMatrix() - facing_camera)
+                .cwiseAbs()
+                .maxCoeff(),
+            0.05)
+      << det.T_camera_tag.rotation().rotationMatrix();
   EXPECT_GE(det.secondary_reprojection_error_px, 0);
   EXPECT_TRUE(det.secondary_T_camera_tag.matrix().allFinite());
 }
