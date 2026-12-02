@@ -41,7 +41,7 @@ cd ../my_robot
 wrote /home/you/my_robot/.bazelignore
 wrote /home/you/my_robot/.bazelrc
 ...
-wrote /home/you/my_robot/subsystems/teleop.toml
+wrote /home/you/my_robot/talos_pin_test.py
 Next:
   cd /home/you/my_robot
   ...
