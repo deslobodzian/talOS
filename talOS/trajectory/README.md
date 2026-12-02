@@ -26,7 +26,9 @@ is converted on load. Velocities are field-relative. Headings are continuous
 along the path, as Choreo writes them (not normalised to (-pi, pi]):
 `sample()`, `Flip()` and the stored samples never wrap them; wrap only a
 difference (`WrapAngle`), as `HolonomicFollower` does for its heading error.
-`pose()` wraps, since `SE2` stores a principal angle.
+`pose()` wraps its heading to (-pi, pi]; an `SE2` keeps the angle it was
+built with (only its `rotation()` and `Log()` wrap), so wrap an `SE2`'s
+`angle()` before comparing it with a heading.
 
 ## `Trajectory`
 
