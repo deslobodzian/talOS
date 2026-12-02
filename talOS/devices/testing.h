@@ -53,6 +53,10 @@
 // and neutral while it cannot drive itself; with ideal_motors() a following
 // follower reports its master's position and velocity, sign-flipped for
 // oppose_master, as SimBackend does (hardware::FollowMasterSample).
+// Each motor's sample reports the voltage SimBackend reports for its applied
+// output, with or without ideal_motors(): a voltage demand as applied
+// (hardware::IdealAppliedVoltage), 0 in every other mode and while neutral,
+// and a following follower its master's, sign-flipped for oppose_master.
 // Unlike the gateway, enabling or disabling does not start a new epoch, and
 // requests are not checked against the config id, motor limits or soft
 // limits.

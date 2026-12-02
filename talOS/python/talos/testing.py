@@ -296,7 +296,9 @@ class SimHardware:
     def ideal_motors(self, on=True):
         """Velocity/position/motion-magic requests are reached each period.
         Neutral decays velocity with tau=50 ms (brake) or 1 s (coast);
-        below 0.01 rps it stops. Voltage/duty-cycle drive is not modeled."""
+        below 0.01 rps it stops. Voltage/duty-cycle drive does not move
+        the motor; a voltage demand is reported as its applied voltage,
+        with or without ideal motors."""
         _abi.ok(lib.talos_sim_hardware_ideal_motors(self._handle, bool(on)))
 
     def set_motor(self, node, device, position, velocity,

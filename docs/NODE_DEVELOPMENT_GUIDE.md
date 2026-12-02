@@ -698,7 +698,11 @@ motor and CAN sensor (a CAN brownout) is total loss until the restore ends.
 As on the gateway, by its own function, a follower applies its master's mode
 whatever it was sent itself (neutral while it cannot drive), and with
 `ideal_motors()` it moves with its master, sign-flipped for `oppose_master`,
-as the simulated gateway reports it. Inspection never refreshes
+as the simulated gateway reports it. A motor's `voltage()` reads what the
+ideal simulated gateway reports for its applied output, with or without
+`ideal_motors()`: a `set_voltage` demand (after the clamp to `max_voltage`),
+0 in every other mode and while neutral or disabled, and a follower its
+master's, sign-flipped for `oppose_master`. Inspection never refreshes
 freshness. With `ideal_motors()`, neutral velocity decays each tick by
 `min(1, period/tau)`, with `tau = 50 ms` for brake and `1 s` for coast;
 velocity below `0.01 rps` snaps to zero. Position continues integrating during

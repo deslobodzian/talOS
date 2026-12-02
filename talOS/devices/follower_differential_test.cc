@@ -1,12 +1,17 @@
 // SimHardware against the gateway it stands in for, on followers: for
 // generated follower groups (a master with zero to three followers, each
-// maybe oppose_master, each motor maybe disconnected in a round) and generated
-// per-motor requests, testing::SimHardware with ideal_motors() and a real
-// hardware::Gateway over the ideal hardware::SimBackend, given the same
-// command observing the same State, apply the same motor requests and publish
-// the same motor validity and the same motion for every motor that drives.
+// maybe oppose_master, each motor maybe disconnected in a round), generated
+// per-motor requests in every control mode, and rounds that are disabled or
+// in which no request comes (so the command expires), testing::SimHardware
+// with ideal_motors() and a real hardware::Gateway over the ideal
+// hardware::SimBackend, given the same command observing the same State,
+// apply the same motor requests and publish the same motor validity, the
+// same applied voltage for every motor, and the same motion for every motor
+// that drives.
 //
 // Intended differences, not compared:
+// - supply current: SimBackend derives a placeholder from the applied
+//   voltage, SimHardware reports what set_motor() gave it;
 // - a neutral motor's motion: SimHardware decays its velocity (brake or
 //   coast), SimBackend stops it at once, so the positions of motors that were
 //   neutral in an earlier round differ too; positions are compared only under
@@ -116,13 +121,14 @@ struct Motor {
   bool oppose = false;
 };
 
-// REQ-DEV-07, REQ-SAFE-22: SimHardware's applied requests and follower
-// motion equal the gateway's over SimBackend.
+// REQ-DEV-07, REQ-SAFE-22: SimHardware's applied requests, applied voltage
+// and follower motion equal the gateway's over SimBackend.
 TEST(SimHardwareFollowerDifferential, MatchesTheGatewayOverSimBackend) {
   std::mt19937 rng{20261202};
   const auto chance = [&](double p) {
     return std::bernoulli_distribution{p}(rng);
   };
+  int driven_voltages = 0;  // nonzero voltages compared: the test is not idle
   for (int round_trip = 0; round_trip < 40; ++round_trip) {
     // A master and zero to three followers; a follower may sort before its
     // master in the manifest.
@@ -139,6 +145,8 @@ TEST(SimHardwareFollowerDifferential, MatchesTheGatewayOverSimBackend) {
       toml += "[subsystems.mech.motors." + group[i].name +
               "]\ncan_id = " + std::to_string(i + 1) + "\n";
       if (group[i].follower) toml += "follow = \"master\"\n";
+      // Torque-current mode drives a motor no follower follows (config).
+      if (followers == 0) toml += "foc = true\nmax_torque_current_a = 40\n";
       if (group[i].oppose) toml += "oppose_master = true\n";
     }
     SCOPED_TRACE(toml);
@@ -165,6 +173,18 @@ TEST(SimHardwareFollowerDifferential, MatchesTheGatewayOverSimBackend) {
 
     for (int round = 0; round < 4; ++round) {
       SCOPED_TRACE("round " + std::to_string(round));
+      // The robot may be disabled for the round, or its request may never
+      // come, so the last one expires on both sides.
+      const bool enabled = !chance(0.15);
+      const bool silent = chance(0.15);
+      SCOPED_TRACE(std::string{enabled ? "enabled" : "disabled"} +
+                   (silent ? ", silent" : ""));
+      hw.enable(enabled);
+      const auto tick = [&] {
+        sim.step(std::chrono::microseconds{kPeriodUs});
+        now_us += kPeriodUs;
+        gateway.Tick(now_us, enabled);
+      };
       // Connections change, and a tick of each observes them.
       backend.disconnected.clear();
       for (const auto& motor : group) {
@@ -172,24 +192,38 @@ TEST(SimHardwareFollowerDifferential, MatchesTheGatewayOverSimBackend) {
         hw.set_connected("mech", motor.name, connected);
         if (!connected) backend.disconnected.insert(id(motor));
       }
-      sim.step(std::chrono::microseconds{kPeriodUs});
-      now_us += kPeriodUs;
-      gateway.Tick(now_us, true);
+      tick();
 
       // One request per motor, each built from its own side's latest State.
       std::map<std::uint16_t, hardware::MotorRequest> requests;
       for (const auto& motor : group) {
         hardware::MotorRequest request{.id = id(motor)};
-        switch (std::uniform_int_distribution{0, 2}(rng)) {
+        switch (std::uniform_int_distribution{0, followers == 0 ? 6 : 5}(rng)) {
           case 0:
             break;
           case 1:
             request.mode = Mode::kVelocity;
             request.demand = std::uniform_real_distribution{-20.0, 20.0}(rng);
             break;
-          default:
+          case 2:
             request.mode = Mode::kPosition;
             request.demand = std::uniform_real_distribution{-5.0, 5.0}(rng);
+            break;
+          case 3:
+            request.mode = Mode::kMotionMagic;
+            request.demand = std::uniform_real_distribution{-5.0, 5.0}(rng);
+            break;
+          case 4:
+            request.mode = Mode::kVoltage;
+            request.demand = std::uniform_real_distribution{-12.0, 12.0}(rng);
+            break;
+          case 5:
+            request.mode = Mode::kDutyCycle;
+            request.demand = std::uniform_real_distribution{-1.0, 1.0}(rng);
+            break;
+          default:
+            request.mode = Mode::kTorqueCurrent;
+            request.demand = std::uniform_real_distribution{-40.0, 40.0}(rng);
             break;
         }
         requests[request.id] = request;
@@ -211,18 +245,20 @@ TEST(SimHardwareFollowerDifferential, MatchesTheGatewayOverSimBackend) {
         gateway_order.push_back(motor.id);
       }
       const auto& subsystem_order = config.subsystems.at("mech").motors;
-      hardware::Packet packet{};
-      packet.size = static_cast<std::uint32_t>(hardware::Encode(
-          command_for(LatestState(sim), subsystem_order), packet.data));
-      ASSERT_GT(packet.size, 0u);
-      sim.publish(hardware::RequestTopic("mech"), packet);
-      gateway.Accept(command_for(gateway.snapshot(), gateway_order), ++sequence,
-                     now_us);
-
-      // The tick that applies it.
-      sim.step(std::chrono::microseconds{kPeriodUs});
-      now_us += kPeriodUs;
-      gateway.Tick(now_us, true);
+      if (silent) {
+        // Past command_timeout_us with no request: the bridge's owner
+        // timeout and the gateway's command expiry both neutralize.
+        for (std::uint64_t t = 0; t <= 50000 / kPeriodUs; ++t) tick();
+      } else {
+        hardware::Packet packet{};
+        packet.size = static_cast<std::uint32_t>(hardware::Encode(
+            command_for(LatestState(sim), subsystem_order), packet.data));
+        ASSERT_GT(packet.size, 0u);
+        sim.publish(hardware::RequestTopic("mech"), packet);
+        gateway.Accept(command_for(gateway.snapshot(), gateway_order),
+                       ++sequence, now_us);
+        tick();  // the tick that applies it
+      }
 
       const auto sim_state = LatestState(sim);
       const auto gateway_state = gateway.snapshot();
@@ -235,17 +271,21 @@ TEST(SimHardwareFollowerDifferential, MatchesTheGatewayOverSimBackend) {
         ASSERT_NE(sim_sample, nullptr);
         ASSERT_NE(gateway_sample, nullptr);
         EXPECT_EQ(sim_sample->valid, gateway_sample->valid);
+        EXPECT_DOUBLE_EQ(sim_sample->voltage, gateway_sample->voltage);
+        if (gateway_sample->voltage != 0) ++driven_voltages;
         if (!sim_sample->valid || !gateway_sample->valid) continue;
         if (applied.mode == Mode::kVelocity) {
           EXPECT_DOUBLE_EQ(sim_sample->velocity_rps,
                            gateway_sample->velocity_rps);
-        } else if (applied.mode == Mode::kPosition) {
+        } else if (applied.mode == Mode::kPosition ||
+                   applied.mode == Mode::kMotionMagic) {
           EXPECT_DOUBLE_EQ(sim_sample->position_rot,
                            gateway_sample->position_rot);
         }
       }
     }
   }
+  EXPECT_GT(driven_voltages, 0);
 }
 
 }  // namespace

@@ -329,14 +329,18 @@ TEST_P(DrivingTest, UpdateDoesNotAllocate) {
 }
 
 // The node's own cap (max_bench_voltage_v, 2 V) holds below the test
-// config's max_voltage (4 V), and scales the teleop axis.
+// config's max_voltage (4 V), and scales the teleop axis. `applied_voltage_v`
+// reports the voltage the motor applies (docs/BENCH.md's cap check).
+// REQ-CONTRACT-25
 TEST_F(MotorTest, VoltageIsClampedAndAxisUsesNodeScale) {
   Enable();
   Send(Voltage(20.0));
   EXPECT_EQ(Applied().mode, Mode::kVoltage);
   EXPECT_DOUBLE_EQ(Applied().demand, 2.0);
+  EXPECT_DOUBLE_EQ(State().applied_voltage_v(), 2.0);
   Send(Voltage(-20.0));
   EXPECT_DOUBLE_EQ(Applied().demand, -2.0);
+  EXPECT_DOUBLE_EQ(State().applied_voltage_v(), -2.0);
   Send(MotorTarget{ControlMode::VOLTAGE, 0.0, 0.0, 0.25, 0.0});
   EXPECT_DOUBLE_EQ(Applied().demand, 0.5);
   EXPECT_EQ(State().source(), TargetSource::TELEOP);

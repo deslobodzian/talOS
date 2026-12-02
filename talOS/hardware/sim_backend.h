@@ -55,6 +55,13 @@ inline void FollowMasterSample(const MotorConfig& follower,
   sample.velocity_rps = master.velocity_rps * sign;
   sample.voltage = master.voltage * sign;
 }
+// The voltage the ideal SimBackend reports applied by a motor that follows
+// none, from the request it applies: a voltage demand as applied, 0 in every
+// other mode (not modelled) and while neutral. A follower reports its
+// master's (FollowMasterSample). testing::SimHardware reports it alike.
+inline double IdealAppliedVoltage(const MotorRequest& request) {
+  return request.mode == Mode::kVoltage ? request.demand : 0.0;
+}
 // What both simulated backends, the ideal SimBackend and the physics-backed
 // sim::PhysicsSimBackend, do alike with what the gateway hands them: latch
 // the motor requests, keep each digital and PWM output's last request,
@@ -166,7 +173,7 @@ class SimBackend final : public SimBackendBase {
         m.position_rot = r.demand;
       else
         m.position_rot += m.velocity_rps * dt;
-      m.voltage = r.mode == Mode::kVoltage ? r.demand : 0;
+      m.voltage = IdealAppliedVoltage(r);
     }
     // Resolve current samples, not last tick's samples, even when a follower
     // precedes its master in the configuration.

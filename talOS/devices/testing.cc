@@ -449,6 +449,27 @@ struct SimHardware::Impl {
     }
   }
 
+  // The voltage motor `motor` applies, as SimBackend reports it, with or
+  // without ideal motion: by its applied request
+  // (hardware::IdealAppliedVoltage); a follower whose applied request is not
+  // neutral its master's, sign-flipped for oppose_master
+  // (hardware::FollowMasterSample); a neutral follower 0. Reads the applied
+  // requests without inserting, so a tick allocates nothing.
+  double AppliedVoltage(const hardware::MotorConfig& motor) const {
+    const auto request_of = [&](std::uint16_t id) {
+      return ValueOr(applied_motors, id, hardware::MotorRequest{.id = id});
+    };
+    const hardware::MotorRequest request = request_of(motor.id);
+    if (motor.master_id == 0) return hardware::IdealAppliedVoltage(request);
+    if (request.mode == hardware::Mode::kNeutral) return 0;
+    hardware::MotorSample sample{};
+    hardware::FollowMasterSample(
+        motor,
+        {.voltage = hardware::IdealAppliedVoltage(request_of(motor.master_id))},
+        sample);
+    return sample.voltage;
+  }
+
   // Moves `axis` by `request` for one period `dt`.
   static void ApplyIdeal(const hardware::MotorConfig& motor,
                          const hardware::MotorRequest& request, double dt,
@@ -609,6 +630,7 @@ struct SimHardware::Impl {
                                    .valid = true,
                                    .position_rot = axis.position,
                                    .velocity_rps = axis.velocity,
+                                   .voltage = AppliedVoltage(c),
                                    .stator_current_a = axis.stator_current_a,
                                    .position_age_us = axis.position_age_us,
                                    .velocity_age_us = axis.velocity_age_us,

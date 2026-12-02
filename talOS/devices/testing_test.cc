@@ -1717,6 +1717,50 @@ can_id = 1
   EXPECT_DOUBLE_EQ(hw.applied_motor("lift", "m").demand, 0.25);
 }
 
+// REQ-DEV-07: a voltage demand reads back as the motor's applied voltage on
+// the next State, as the ideal SimBackend reports it: clamped to the motor's
+// max_voltage by the devices layer, and 0 once the robot is disabled.
+TEST(SimHardwareVoltage, AVoltageDemandReadsBackAsAppliedVoltage) {
+  struct Lift {
+    explicit Lift(Node& n) : target{n}, motor{n, "m"} {}
+    void update() {
+      if (const auto* goal = target.get()) {
+        motor.set_voltage(goal->position_rot());
+      }
+    }
+    Target<target_test::Goal> target;
+    Motor motor;
+  };
+  constexpr std::string_view kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.lift.motors.m]
+can_id = 1
+max_voltage = 8
+)";
+  auto sim = Sim::FromToml(kToml);
+  auto& lift = sim.add<Lift>("lift");
+  SimHardware hw{sim};
+  hw.enable();
+  hw.set_driver_station(
+      DsPacket(driver_station::kEnabled | driver_station::kTeleop));
+  sim.step(10ms);
+
+  PublishTarget(sim, "lift", "teleop", target_test::Goal{6.0});
+  sim.step(20ms);
+  EXPECT_DOUBLE_EQ(lift.motor.voltage(), 6.0);
+
+  PublishTarget(sim, "lift", "teleop", target_test::Goal{-20.0});
+  sim.step(20ms);
+  EXPECT_DOUBLE_EQ(lift.motor.voltage(), -8.0);
+
+  hw.enable(false);
+  sim.step(20ms);
+  EXPECT_EQ(lift.motor.voltage(), 0.0);
+}
+
 // REQ-SAFE-31: a node restarted during a link outage, while no hardware
 // State or Driver Station packet is published, never acts on the ones
 // published before it attached, though they are younger than
