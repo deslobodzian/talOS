@@ -2300,6 +2300,20 @@ TEST(Gateway, NeutralRefusedDuringTotalLossIsNotARejection) {
   ++misidentified.config_id;
   EXPECT_FALSE(g.Accept(misidentified, 5, 6000));
   EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
+  // Nor is a neutral that is not current: its observation is current one
+  // microsecond inside command_timeout_us and expired at it, and one of
+  // another motor count matches no configuration. (No sequence is old here:
+  // the loss's new epoch forgot the last accepted one, and none is accepted
+  // during the loss.)
+  const uint64_t timeout = SwerveConfig().command_timeout_us;
+  EXPECT_FALSE(g.Accept(neutral, 6, 6000 + timeout - 1));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
+  EXPECT_FALSE(g.Accept(neutral, 7, 6000 + timeout));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 3u);
+  auto miscounted = neutral;
+  --miscounted.count;
+  EXPECT_FALSE(g.Accept(miscounted, 8, 6000));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 4u);
   EXPECT_EQ(backend.applied, 0);
 }
 
@@ -2308,7 +2322,7 @@ TEST(Gateway, NeutralRefusedDuringTotalLossIsNotARejection) {
 // and the bridge forwards that merge with the fault's epoch. Refusing those
 // current neutrals is the gate working and must not inflate
 // rejected_command_count; a driving or misidentified command still counts.
-// REQ-OPS-20
+// REQ-OPS-20, REQ-SAFE-17
 TEST(Gateway, NeutralRefusedWhileFaultedIsNotARejection) {
   FakeBackend backend;
   Gateway g{SwerveConfig(true), backend, 1};
@@ -2341,7 +2355,55 @@ TEST(Gateway, NeutralRefusedWhileFaultedIsNotARejection) {
   ++misidentified.config_id;
   EXPECT_FALSE(g.Accept(misidentified, seq++, now));
   EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
+  // So does a neutral that is not current: expired at command_timeout_us
+  // (current one microsecond inside it), or of another motor count. (No
+  // sequence is old here: the fault's new epoch forgot the last accepted
+  // one, and none is accepted while faulted.)
+  const uint64_t timeout = SwerveConfig().command_timeout_us;
+  EXPECT_FALSE(g.Accept(neutral, seq++, now + timeout - 1));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
+  EXPECT_FALSE(g.Accept(neutral, seq++, now + timeout));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 3u);
+  auto miscounted = neutral;
+  --miscounted.count;
+  EXPECT_FALSE(g.Accept(miscounted, seq++, now));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 4u);
   EXPECT_EQ(backend.applied, applied_before);
+}
+
+// While a configure is in progress, enabled or not, the gateway takes no
+// command and every node flushes neutral: a current neutral (its
+// observation one microsecond inside command_timeout_us) is refused
+// without counting, while one expired at the timeout, or of another motor
+// count, is counted.
+// REQ-SAFE-17
+TEST(Gateway, NeutralRefusedWhileConfiguringIsNotARejection) {
+  struct PendingConfigure : FakeBackend {
+    void BeginConfigure(const Config&) override {}
+    ConfigureStatus PollConfigure() override {
+      return ConfigureStatus::kPending;
+    }
+  } backend;
+  const auto config = SwerveConfig(true);
+  Gateway g{config, backend, 1};
+  g.Tick(1000, false);
+  auto changed = config;
+  changed.motors[0].slots[0].p = 1;
+  ASSERT_TRUE(g.BeginReconfigure(changed));
+  g.Tick(2000, true);
+  ASSERT_TRUE(g.configuring());
+  const auto neutral = AllMotorsNeutral(Request(g));
+  const uint64_t timeout = config.command_timeout_us;
+  EXPECT_FALSE(g.Accept(neutral, 1, 2000));
+  EXPECT_FALSE(g.Accept(neutral, 2, 2000 + timeout - 1));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 0u);
+  EXPECT_FALSE(g.Accept(neutral, 3, 2000 + timeout));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 1u);
+  auto miscounted = neutral;
+  --miscounted.count;
+  EXPECT_FALSE(g.Accept(miscounted, 4, 2000));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
+  EXPECT_EQ(backend.applied, 0);
 }
 
 // Total loss is not latched and clears in its own epoch, so a command built
