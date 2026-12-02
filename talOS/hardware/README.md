@@ -691,11 +691,15 @@ invalid.
 same unavailable set: their followers and dependents go neutral at once, the
 rest of the command keeps applying (unless the isolation leaves the State
 Accept publishes no valid motion sample: total loss, below, judged there
-too), and restore re-applies the chain's config
-before a fresh command retries the send. A motor that keeps failing is
-re-isolated on that retry, at the restore backoff rate, without a global fault;
-repeat failures do not count as `apply_failure_count`, but the motor stays
-invalid and its demands count in `neutralized_motor_count`.
+too), and restore re-applies the chain's config, at once after the first
+failure, before a fresh command retries the send. A motor that keeps failing
+(a send fails again, neutral or driving, before a driving send of it goes
+out) is re-isolated on that retry and restored again only after the restore
+backoff (250 ms, doubling to 2 s, kept until a new unavailable device or
+reset starts it over), without a global fault; repeat failures do not count
+as `apply_failure_count`, and the motor is invalid in every State but those
+read between a restore's end and the next send's failure, its demands
+counting in `neutralized_motor_count`.
 
 Fault scope: stale motor current/voltage zeroes the effort fields but keeps the
 sample valid; an invalid RIO encoder invalidates only that sample. A motor's or

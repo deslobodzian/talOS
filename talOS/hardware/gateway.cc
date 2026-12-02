@@ -201,6 +201,7 @@ void Gateway::CommitConfiguration(const Config& config) {
       restore_waiting_ ? state_.sample_time_us + kRestoreInitialBackoffUs : 0;
   restore_backoff_us_ = kRestoreInitialBackoffUs;
   unattempted_restore_ = false;
+  send_failed_.clear();
   last_requests_.fill(MotorRequest{});
   motor_drives_from_.fill(0);
   position_reference_.fill(PositionReference{});
@@ -268,6 +269,13 @@ bool Gateway::MayDrive(std::size_t i) const {
 bool Gateway::ApplyMotors(std::span<const MotorRequest> requests) {
   if (!backend_.Apply(requests)) return false;
   const auto failed = backend_.ApplyFailedDevices();
+  // A driving send that went out: that motor's sends work again.
+  for (const auto& r : requests) {
+    if (r.mode != Mode::kNeutral &&
+        std::find(failed.begin(), failed.end(), r.id) == failed.end()) {
+      send_failed_.erase_value(r.id);
+    }
+  }
   // An empty motor configuration still allows independent DIO/PWM owners.
   return requests.empty() ||
          !std::all_of(requests.begin(), requests.end(), [&](const auto& r) {
@@ -299,6 +307,9 @@ void Gateway::NeutralUnavailable() {
 bool Gateway::IsolateFailedMotors() {
   const bool was_empty = unavailable_.empty();
   bool isolated = false;
+  // Whether a motor isolated here failed for the first time since a driving
+  // send of it last went out.
+  bool first_failure = false;
   for (const auto id : backend_.ApplyFailedDevices()) {
     const bool motor =
         std::any_of(config_.motors.begin(), config_.motors.end(),
@@ -310,15 +321,34 @@ bool Gateway::IsolateFailedMotors() {
     if (unavailable_.size() < unavailable_.capacity()) {
       unavailable_.push_back(id);
     }
+    if (std::find(send_failed_.begin(), send_failed_.end(), id) ==
+        send_failed_.end()) {
+      first_failure = true;
+      if (send_failed_.size() < send_failed_.capacity()) {
+        send_failed_.push_back(id);
+      }
+    }
     isolated = true;
   }
-  if (isolated) {
+  if (!isolated) return false;
+  if (first_failure) {
     if (was_empty) restore_backoff_us_ = kRestoreInitialBackoffUs;
     restore_waiting_ = true;
     unattempted_restore_ = true;
     restore_retry_at_ = state_.sample_time_us;
+    return true;
   }
-  return isolated;
+  // Every motor isolated here failed again with no driving send out since
+  // its restore, which therefore did not fix it: it is retried as a failed
+  // restore is, after the backoff, which doubles. A restore in progress or
+  // one already scheduled includes it in its own time.
+  if (!restoring_ && !restore_waiting_) {
+    restore_retry_at_ = state_.sample_time_us + restore_backoff_us_;
+    restore_backoff_us_ =
+        std::min(restore_backoff_us_ * 2, kRestoreMaxBackoffUs);
+  }
+  restore_waiting_ = true;
+  return true;
 }
 
 void Gateway::PollResets() {
@@ -357,7 +387,9 @@ void Gateway::PollResets() {
       }
       restore_waiting_ = !unavailable_.empty();
       if (!restore_waiting_) {
-        restore_backoff_us_ = kRestoreInitialBackoffUs;
+        // The backoff is kept: a restored motor whose send fails again is
+        // retried after it (IsolateFailedMotors). Every other path that
+        // makes a device unavailable again starts it over.
         restore_retry_at_ = 0;
         unattempted_restore_ = false;
       } else if (unattempted_restore_) {

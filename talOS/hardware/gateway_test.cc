@@ -4656,10 +4656,16 @@ TEST(Gateway, DeviceLocalApplyFailureIsolatesOnlyThatChain) {
   }
   EXPECT_EQ(g.snapshot().epoch, epoch);
 
-  // Restore is attempted while the motor still fails: the next fresh
-  // observation retries it once and re-isolates it, still without a fault.
-  now = 250000;
-  g.Tick(now, true);
+  // Restore is attempted, after its backoff, while the motor still fails:
+  // the next fresh observation retries it once and re-isolates it, still
+  // without a fault.
+  const auto attempts = g.restore_attempt_count();
+  while (g.restore_attempt_count() == attempts && now < 3000000) {
+    EXPECT_FALSE(g.snapshot().motors[0].valid);  // Neutral until restored.
+    now += 5000;
+    g.Tick(now, true);
+  }
+  ASSERT_GT(g.restore_attempt_count(), attempts);
   EXPECT_EQ(backend.restoring_ids, std::vector<uint16_t>{failed_id});
   now += 5000;
   g.Tick(now, true);  // Restored, in a State read before it was.
@@ -4701,6 +4707,68 @@ TEST(Gateway, DeviceLocalApplyFailureIsolatesOnlyThatChain) {
   EXPECT_FALSE(g.Accept(command_at(now), ++sequence, now));
   EXPECT_EQ(backend.applied, applied);
   EXPECT_FALSE(g.snapshot().flags & kCommandActive);
+}
+
+// A motor whose sends keep failing (every send, or only those that drive it)
+// is retried by restore at once after its first failure, then at the restore
+// backoff rate (250 ms, doubling to 2 s), not at the rate restores finish,
+// and reads invalid in every State but one read after a restore ended; the
+// other motors drive on throughout.
+// REQ-SAFE-23: a device-local apply failure neutralizes only its motor chain
+TEST(Gateway, RepeatedSendFailureRetriesAtTheRestoreBackoffRate) {
+  class DriveFailingBackend : public FakeBackend {
+   public:
+    bool Apply(std::span<const MotorRequest> requests) override {
+      const bool ok = FakeBackend::Apply(requests);
+      if (!neutral_sends_fail) {
+        std::erase_if(apply_failed, [&](uint16_t id) {
+          return std::any_of(requests.begin(), requests.end(),
+                             [id](const auto& r) {
+                               return r.id == id && r.mode == Mode::kNeutral;
+                             });
+        });
+      }
+      return ok;
+    }
+    bool neutral_sends_fail{true};
+  };
+  for (const bool neutral_sends_fail : {true, false}) {
+    SCOPED_TRACE(neutral_sends_fail ? "every send fails"
+                                    : "only driving sends fail");
+    DriveFailingBackend backend;
+    backend.neutral_sends_fail = neutral_sends_fail;
+    const auto config = SwerveConfig(true);
+    Gateway g{config, backend, 1};
+    backend.failing_motors = {config.motors[0].id};
+    std::vector<uint64_t> starts;
+    std::size_t valid_states = 0;
+    uint64_t sequence = 0;
+    for (uint64_t now = 1000; now <= 3001000; now += 5000) {
+      const auto restores = g.restore_attempt_count();
+      g.Tick(now, true);
+      if (g.restore_attempt_count() != restores) starts.push_back(now);
+      if (g.snapshot().motors[0].valid) ++valid_states;
+      auto c = Request(g);
+      for (std::size_t i = 0; i < c.count; ++i)
+        c.motors[i] = {config.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+      ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+      EXPECT_FALSE(g.snapshot().motors[0].valid) << now;
+      for (std::size_t m = 1; m < config.motors.size(); ++m)
+        ASSERT_EQ(backend.last_requests[m].mode, Mode::kDutyCycle) << now;
+    }
+    // Starts at about 0, 0.25, 0.75, 1.75 and 3.75 s.
+    ASSERT_GE(starts.size(), 2u);
+    EXPECT_LE(starts.size(), 4u);
+    uint64_t backoff = Gateway::kRestoreInitialBackoffUs;
+    for (std::size_t i = 1; i < starts.size(); ++i) {
+      EXPECT_GE(starts[i] - starts[i - 1], backoff) << i;
+      backoff = std::min(backoff * 2, Gateway::kRestoreMaxBackoffUs);
+    }
+    // Valid only before the first send and once after each restore.
+    EXPECT_LE(valid_states, starts.size() + 1);
+    EXPECT_FALSE(g.snapshot().flags & kHardwareFault);
+    EXPECT_EQ(g.snapshot().counters.apply_failure_count, 0u);
+  }
 }
 
 // Only a genuinely global failure keeps invalidate + three-strike latch.
