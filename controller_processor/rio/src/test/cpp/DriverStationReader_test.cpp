@@ -8,6 +8,7 @@
 // events, never on time (TESTING.md §6.3); the clock is injected.
 #include "DriverStationReader.h"
 
+#include <frc/DriverStation.h>
 #include <frc/simulation/DriverStationSim.h>
 #include <gtest/gtest.h>
 #include <hal/HAL.h>
@@ -730,6 +731,73 @@ TEST(DriverStationReader, SnapshotDriverStationSanitizesNonFiniteHalFields) {
   EXPECT_FLOAT_EQ(snapshot.joysticks[0].axes[0], 0.0f);
   EXPECT_TRUE(std::isfinite(snapshot.joysticks[0].axes[1]));
   EXPECT_FLOAT_EQ(snapshot.joysticks[0].axes[1], 0.0f);
+}
+
+// The HAL control word's bits, as the HAL simulation sets them, reach the
+// snapshot as the flags WPILib's getters of them read: attached, FMS,
+// enabled, autonomous, test, teleop (neither) and e-stop. So the gateway's
+// gate drives exactly while attached, enabled and not e-stopped, an e-stop
+// beside the enabled bit included (NetComm may never report both, but the
+// decode must not depend on it). Every one of the 64 control words; a
+// detached Driver Station's word reads all zero from the HAL, as on the
+// RoboRIO, so only the attached half pins the bits beyond the gate.
+// REQ-SAFE-02, REQ-SAFE-10
+TEST(DriverStationReader, SnapshotDecodesEveryHalControlWordBit) {
+  HAL_Initialize(500, 0);
+  struct ResetSim {
+    ~ResetSim() {
+      frc::sim::DriverStationSim::SetDsAttached(true);
+      frc::sim::DriverStationSim::SetFmsAttached(false);
+      frc::sim::DriverStationSim::SetEnabled(false);
+      frc::sim::DriverStationSim::SetEStop(false);
+      frc::sim::DriverStationSim::SetAutonomous(false);
+      frc::sim::DriverStationSim::SetTest(false);
+      frc::sim::DriverStationSim::NotifyNewData();
+    }
+  } reset_sim;
+
+  int gateway_enabled_count = 0;
+  for (uint32_t word = 0; word < 64; ++word) {
+    const bool attached = (word & 1u) != 0;
+    const bool fms = (word & 2u) != 0;
+    const bool enabled = (word & 4u) != 0;
+    const bool estop = (word & 8u) != 0;
+    const bool autonomous = (word & 16u) != 0;
+    const bool test = (word & 32u) != 0;
+    SCOPED_TRACE(testing::Message()
+                 << "attached " << attached << " fms " << fms << " enabled "
+                 << enabled << " estop " << estop << " autonomous "
+                 << autonomous << " test " << test);
+    frc::sim::DriverStationSim::SetFmsAttached(fms);
+    frc::sim::DriverStationSim::SetEnabled(enabled);
+    frc::sim::DriverStationSim::SetEStop(estop);
+    frc::sim::DriverStationSim::SetAutonomous(autonomous);
+    frc::sim::DriverStationSim::SetTest(test);
+    // A new-data notification is a Driver Station packet, so it marks the
+    // Driver Station attached; detach after it, then refresh as the reader's
+    // WPILib calls do.
+    frc::sim::DriverStationSim::NotifyNewData();
+    frc::sim::DriverStationSim::SetDsAttached(attached);
+    frc::DriverStation::RefreshData();
+
+    ds::DriverStationData snapshot{};
+    ds::SnapshotDriverStation(snapshot);
+    const uint32_t flags = snapshot.fms.flags;
+    EXPECT_EQ((flags & ds::kDsAttached) != 0, attached);
+    EXPECT_EQ((flags & ds::kEnabled) != 0, enabled && attached);
+    const bool gateway_enabled = ds::GatewayEnabled(flags);
+    EXPECT_EQ(gateway_enabled, attached && enabled && !estop);
+    gateway_enabled_count += gateway_enabled ? 1 : 0;
+    if (attached) {
+      EXPECT_EQ((flags & ds::kFmsAttached) != 0, fms);
+      EXPECT_EQ((flags & ds::kEStop) != 0, estop);
+      EXPECT_EQ((flags & ds::kAutonomous) != 0, autonomous);
+      EXPECT_EQ((flags & ds::kTest) != 0, test);
+      EXPECT_EQ((flags & ds::kTeleop) != 0, !autonomous && !test);
+    }
+  }
+  // Attached, enabled, not e-stopped; FMS, autonomous and test either way.
+  EXPECT_EQ(gateway_enabled_count, 8);
 }
 
 // Robot.cpp starts the talos-ds helper at SCHED_FIFO priority 5 (below the
