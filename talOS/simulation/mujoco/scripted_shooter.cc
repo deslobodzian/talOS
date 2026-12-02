@@ -232,6 +232,67 @@ bool MeetsInFlight(const mjModel& m, const mjData& d, int leader_qpos,
   return std::isfinite(dist2) && dist2 < clearance * clearance;
 }
 
+// Whether `body`, its frame's origin moved to `exit` with its orientation
+// kept (as a launch moves it), would overlap a geom it collides with by
+// MuJoCo's contype/conaffinity filter that is neither its own nor on the
+// robot whose root is `robot_root`: a field element, the floor, another
+// body. The robot's own geoms are the model's to keep clear of the exit
+// (README.md "Scripted shooter"). True, too, when a pose is not finite.
+//
+// mj_geomDistance reads poses from d.geom_xpos and d.geom_xmat, so each of
+// the body's geoms is moved there for its queries and put back bit for bit
+// before returning; it uses only the arena's stack besides. Nothing else of
+// the world is written, and the next step recomputes every geom's pose from
+// qpos anyway. Called only when a launch is otherwise due, not every step.
+bool ExitOverlapsWorld(const mjModel& m, mjData& d, int robot_root, int body,
+                       const mjtNum* exit) {
+  if ((m.opt.disableflags & (mjDSBL_CONTACT | mjDSBL_CONSTRAINT)) != 0) {
+    return false;  // nothing would push the body out
+  }
+  const mjtNum* origin = At(d.xpos, 3, body);
+  if (!IsFinite(origin, 3) || !IsFinite(exit, 3)) return true;
+  const int first = m.body_geomadr[body];
+  const int count = m.body_geomnum[body];
+  if (first < 0 || count <= 0) return false;
+  for (int own = first; own < first + count && own < m.ngeom; ++own) {
+    const int type = m.geom_contype[own];
+    const int affinity = m.geom_conaffinity[own];
+    if (type == 0 && affinity == 0) continue;
+    mjtNum* pose = At(d.geom_xpos, 3, own);
+    const std::array<mjtNum, 3> saved = {pose[0], pose[1], pose[2]};
+    std::array<mjtNum, 3> moved{};
+    for (int k = 0; k < 3; ++k) moved[k] = saved[k] + (exit[k] - origin[k]);
+    if (!IsFinite(moved.data(), 3)) return true;
+    const mjtNum own_bound = m.geom_rbound[own];
+    bool overlaps = false;
+    for (int k = 0; k < 3; ++k) pose[k] = moved[k];
+    for (int other = 0; other < m.ngeom && !overlaps; ++other) {
+      const int other_body = m.geom_bodyid[other];
+      if (other_body == body || m.body_rootid[other_body] == robot_root) {
+        continue;
+      }
+      if ((type & m.geom_conaffinity[other]) == 0 &&
+          (m.geom_contype[other] & affinity) == 0) {
+        continue;
+      }
+      // MuJoCo's own bounding-sphere filter; a plane's bound is 0 (infinite).
+      const mjtNum other_bound = m.geom_rbound[other];
+      if (own_bound > 0.0 && other_bound > 0.0) {
+        const mjtNum* centre = At(d.geom_xpos, 3, other);
+        const mjtNum reach = own_bound + other_bound;
+        const mjtNum dx = centre[0] - moved[0];
+        const mjtNum dy = centre[1] - moved[1];
+        const mjtNum dz = centre[2] - moved[2];
+        if (dx * dx + dy * dy + dz * dz > reach * reach) continue;
+      }
+      overlaps = mj_geomDistance(&m, &d, own, other, 0.0, nullptr) < 0.0;
+    }
+    for (int k = 0; k < 3; ++k) pose[k] = saved[k];
+    if (overlaps) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 ScriptedShooters::ScriptedShooters(std::vector<Shooter> shooters)
@@ -335,6 +396,7 @@ void ScriptedShooters::Attach(const mjModel& model, mjData& data) {
   launched_.assign(bodies_.size(), LaunchMark{});
   last_.assign(shooters_.size(), Last{});
   shots_ = 0;
+  blocked_exits_ = 0;
 }
 
 bool ScriptedShooters::AfterStep(mjModel& model, mjData& data, uint64_t step,
@@ -448,6 +510,13 @@ bool ScriptedShooters::Launch(const mjModel& model, mjData& data,
                       first.radius_m + body.radius_m + kSpacingMarginM)) {
       return false;
     }
+  }
+  // Not into the world: it waits while its geoms at the exit would overlap
+  // one it collides with off this robot (a field element over a robot driving
+  // under it, the floor), which MuJoCo would throw it out of.
+  if (ExitOverlapsWorld(model, data, shooter.robot_root, body.body, exit)) {
+    ++blocked_exits_;
+    return false;
   }
 
   mjtNum* position = data.qpos + body.qpos;

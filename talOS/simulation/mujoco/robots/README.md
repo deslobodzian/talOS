@@ -190,10 +190,10 @@ On `rebuilt_2026` the swerve example stands 0.525 m tall (its hood; the
 hopper's walls and the wall above its feeder, `hopper.wall_top_m`, reach
 0.52 m, and `flywheel.axle_z_m` sets the hood), so it passes under a
 TRENCH, whose arm is 22.25 in (0.565 m) above the carpet. Its exit, a
-site at 0.613 m, is then inside the arm (0.565 to 0.667 m): a launch
-while the exit is inside any geom places the piece inside that geom, and
-MuJoCo throws it out (the scripted shooter does not check the exit against
-the field), so this robot does not shoot under a TRENCH. It does not cross a BUMP reliably: at rest its
+site at 0.613 m, is then inside the arm (0.565 to 0.667 m), so this robot
+does not shoot under a TRENCH: the scripted shooter holds the piece in the
+inlet while it would overlap the arm at the exit
+([scripted shooter](../README.md#writing-a-robot-model)). It does not cross a BUMP reliably: at rest its
 intake ramp's lowest edge is about 5 mm above the carpet
 (`intake.lip_height_m` less the plate's thickness at
 `intake.ramp_angle_deg`), below the BUMP's 0.61 in (15.5 mm) lip, so the

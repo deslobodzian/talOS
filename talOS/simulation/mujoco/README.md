@@ -381,6 +381,18 @@ actuator order, bodies in index order:
   another shooter's on the same robot), looks at that body only until it
   falls back to the exit's height, and after 0.5 s launches even while that
   body still blocks the path;
+- not into the world: a body also waits while any of its geoms, moved with
+  its centre to the exit, would overlap (a signed distance below zero,
+  MuJoCo's `mj_geomDistance`) a geom it collides with by MuJoCo's
+  contype/conaffinity filter that is not on the flywheel's robot: a field
+  element such as a TRENCH arm over a robot driving under it, the floor,
+  another body. MuJoCo would otherwise throw it out of that geom. The
+  robot's own geoms are the model's to keep clear of the exit (above); a
+  geom that collides with nothing, a `<contact><exclude>` and an explicit
+  `<pair>` are not consulted, and with contacts or constraints disabled
+  nothing holds it. The check runs only when a launch is otherwise due,
+  writes nothing it does not restore, and each step a body waits for it
+  counts in `ScriptedShooters::blocked_exits()`;
 - a body is launched at most once per step, whichever shooter took it.
 
 A body of the flywheel's own robot (its free root) is never launched, and
@@ -436,8 +448,11 @@ stderr only, never to `MUJOCO_LOG.TXT`.
 `plant_test` covers the plant alone, world rules' order, step numbers,
 match input and failure included. `scripted_shooter_test` (REQ-DEV-39)
 launches from a robot at rest and from one moving and turning, with the
-flywheel's loss; never launches the robot; waits for a forward flywheel and
-a clear exit; refuses each partial contract; and repeats bit for bit with
+flywheel's loss; never launches the robot; waits for a forward flywheel, a
+clear exit and an exit clear of the world (inside a TRENCH arm, under the
+floor, a radius from a box or the floor to 1 µm either side, ignoring the
+robot's own geoms and visuals) without writing to the world while it
+waits; refuses each partial contract; and repeats bit for bit with
 no allocation. `gateway_differential_test` runs a
 bound motor against the analytic model, tick for tick through two
 `Gateway`s, with the bounds above. `gateway_bit_identity_test` (REQ-DEV-37)
