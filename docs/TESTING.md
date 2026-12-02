@@ -228,7 +228,9 @@ Where RULES.md 12 is read too broadly or too narrowly:
    `poll`, `ppoll` or `select` on no descriptor with a nonzero timeout,
    `select.select([], [], [], t)`, `threading.Timer`, a
    `RealtimeEventLoop`'s `run_for`, judged by the nearest declaration of
-   the loop's name, so a `SimulatedEventLoop`'s is none) and clock reads
+   the loop's name or of the accessor returning it, through a smart
+   pointer or an `auto` initializer too, so a `SimulatedEventLoop`'s is
+   none) and clock reads
    (`steady_clock`, `system_clock` and `high_resolution_clock::now`,
    `clock_gettime`, `gettimeofday`, `timespec_get`, `Poller::now`, Python
    `time.time`,

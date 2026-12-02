@@ -523,6 +523,27 @@ class LintTestTimeTest(unittest.TestCase):
                  f"  loop.{run}(1s);\n}}\n", "sleep", 2),
                 ("redeclared", f"SimulatedEventLoop<> loop{{env}};\n"
                  f"{realtime}<> loop;\nloop.{run}(1s);\n", "sleep", 3),
+                # Held through a smart pointer, or made by one under auto.
+                ("unique_ptr", f"std::unique_ptr<event::{realtime}<>> loop;\n"
+                 f"loop->{run}(10s);\n", "sleep", 2),
+                ("shared_ptr alias",
+                 f"using RecordingLoop = {realtime}<log::LogWriter>;\n"
+                 f"std::shared_ptr<const RecordingLoop> loop;\n"
+                 f"loop->{run}(1s);\n", "sleep", 3),
+                ("make_unique", f"auto loop = std::make_unique<{realtime}<>>"
+                 f"(env);\nloop->{run}(1s);\n", "sleep", 2),
+                ("auto", f"auto loop = event::{realtime}<>{{env}};\n"
+                 f"loop.{run}(1s);\n", "sleep", 2),
+                # A temporary, and a loop returned by an accessor.
+                ("temporary", f"{realtime}<>{{env}}.{run}(1s);\n", "sleep",
+                 1),
+                ("accessor", f"{realtime}<>& Loop() {{ return *loop_; }}\n"
+                 f"TEST(A, B) {{ Loop().{run}(1s); }}\n", "sleep", 2),
+                ("member accessor",
+                 f"struct F {{ std::unique_ptr<{realtime}<>> loop_;\n"
+                 f"  {realtime}<>* loop() {{ return loop_.get(); }} }};\n"
+                 f"TEST_F(F, B) {{ this->loop()->{run}(1s); }}\n", "sleep",
+                 3),
                 ("poller", POLLER_NOW, "clock", 1),
                 ("poller alias", POLLER_ALIAS, "clock", 1)):
             with self.subTest(name):
@@ -537,6 +558,13 @@ class LintTestTimeTest(unittest.TestCase):
                    f"void B() {{ SimulatedEventLoop<> rt{{env}}; "
                    f"rt.{run}(1ms); }}\n"
                    f"{run}(10'000'000, false);\n"
+                   f"std::unique_ptr<SimulatedEventLoop<>> sp;\n"
+                   f"sp->{run}(1ms);\n"
+                   f"auto sa = std::make_unique<SimulatedEventLoop<>>(env);\n"
+                   f"sa->{run}(1ms);\n"
+                   f"SimulatedEventLoop<>& Sim() {{ return *sp; }}\n"
+                   f"Sim().{run}(1ms);\n"
+                   f"SimulatedEventLoop<>{{env}}.{run}(1ms);\n"
                    f"// loop.{run}(1s); with a {realtime}\n"),
             # Outside a test source the framework's own loop runs for real.
             "talOS/node/node.cc": (f"{realtime}<> loop;\nloop.{run}(1s);\n"

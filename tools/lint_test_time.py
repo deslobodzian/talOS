@@ -14,7 +14,11 @@ RULES.md 3, docs/TESTING.md §6.1 and §8.1, docs/METHODOLOGY.md §9 and §10
   or a node package's source, and in a C++ test source a
   `RealtimeEventLoop`'s `run_for(` (`x.run_for(` or `x->run_for(` where the
   nearest declaration of `x` above it names `RealtimeEventLoop` or an alias
-  the file declares of it; a `SimulatedEventLoop`'s is simulated time);
+  the file declares of it, as its type, its first template argument
+  (`std::unique_ptr<...>`) or an `auto` initializer's type; `f().run_for(`
+  where `f` is so declared to return one; a temporary's; not through a
+  template parameter or a declaration below the call: REALTIME_LOOP's
+  comment; a `SimulatedEventLoop`'s is simulated time);
 - `clock`: a wall-clock read (`steady_clock::now`, `system_clock::now`,
   `high_resolution_clock::now`, the same through an alias the file declares,
   `using Clock = std::chrono::steady_clock;` then `Clock::now()`,
@@ -304,36 +308,69 @@ POLLER_ALIAS = re.compile(
 # SimulatedEventLoop's advances simulated time. A test source's
 # `x.run_for(` or `x->run_for(` is a sleep when the nearest declaration of
 # `x` above it names RealtimeEventLoop, or an alias the file declares of
-# it (`using RecordingLoop = RealtimeEventLoop<log::LogWriter>;`). A
-# declaration through `auto` or a template parameter is not followed.
+# it (`using RecordingLoop = RealtimeEventLoop<log::LogWriter>;`), as its
+# type or its type's first template argument (`std::unique_ptr<...>`), or
+# declares it `auto` from one (`auto x = RealtimeEventLoop<>{env};`,
+# `auto x = std::make_unique<RealtimeEventLoop<>>(env);`). So is
+# `f().run_for(` or `f()->run_for(` (also `obj.f()` and `this->f()`) when
+# the nearest declaration of `f` above it returns one, and a temporary,
+# `RealtimeEventLoop<>{env}.run_for(`. Not followed: a template parameter,
+# a declaration below the call (a method defined after its use), an
+# accessor whose arguments hold parentheses, and `auto` from any other
+# call (`auto x = MakeLoop();`).
 REALTIME_LOOP = "RealtimeEventLoop"
 REALTIME_LOOP_ALIAS = re.compile(
     r"\busing\s+(\w+)\s*=\s*(?:\w+\s*::\s*)*" + REALTIME_LOOP + r"\b[^;]*;"
     r"|\btypedef\s+(?:\w+\s*::\s*)*" + REALTIME_LOOP + r"\b[^;]*?(\w+)\s*;")
-RUN_FOR_CALL = re.compile(r"(?<![\w.>])(\w+)\s*(?:\.|->)\s*run_for\s*\(")
+RUN_FOR_CALL = re.compile(
+    r"(?:(?<![\w.>])(\w+)"
+    r"|(?<!\w)(\w+)\s*(?:<[^;{}()]*>)?\s*(?:\([^(){};]*\)|\{[^{}();]*\}))"
+    r"\s*(?:\.|->)\s*run_for\s*\(")
+# The type an `auto` declaration's initializer makes: a smart pointer's
+# argument (`std::make_unique<T>(`) or the type it names (`T{...}`).
+AUTO_INITIALIZER = re.compile(
+    r"\s*(?:(?:std\s*::\s*)?make_(?:unique|shared)\s*<\s*(?:const\s+)?"
+    r"(?:\w+\s*::\s*)*(\w+)|(?:\w+\s*::\s*)*(\w+))")
+TEMPLATE_ARGUMENT = re.compile(r"<\s*(?:const\s+)?(?:\w+\s*::\s*)*(\w+)")
 NOT_A_TYPE = frozenset({"return", "co_return", "throw", "delete", "new",
                         "case", "else", "goto", "sizeof", "do"})
 
 
 def realtime_run_for(stripped):
-    """Offsets of each `x.run_for(` in C++ source `stripped` whose `x` is,
-    by its nearest declaration above, a RealtimeEventLoop."""
+    """Offsets of each `x.run_for(` (or `f().run_for(`) in C++ source
+    `stripped` whose `x` (or `f`'s result) is, by its nearest declaration
+    above, a RealtimeEventLoop, and of each such call on a temporary."""
     realtime = {REALTIME_LOOP} | {
         a or b for a, b in REALTIME_LOOP_ALIAS.findall(stripped)}
     offsets, declarations = [], {}
+
+    def declares_realtime(declared):
+        if declared.group(2) in realtime:
+            return True
+        argument = TEMPLATE_ARGUMENT.match(declared.group(3) or "")
+        if argument and argument.group(1) in realtime:
+            return True
+        if declared.group(2) == "auto" and stripped[declared.end() - 1] == "=":
+            made = AUTO_INITIALIZER.match(stripped, declared.end())
+            return bool(made) and (made.group(1) or made.group(2)) in realtime
+        return False
+
     for call in RUN_FOR_CALL.finditer(stripped):
-        name = call.group(1)
+        name = call.group(1) or call.group(2)
+        if call.group(2) and name in realtime:
+            offsets.append(call.start())  # a temporary
+            continue
         if name not in declarations:
             declarations[name] = re.compile(
-                r"(?<![\w.>:])((?:\w+\s*::\s*)*(\w+))\s*(?:<[^;{}()]*>)?"
+                r"(?<![\w.>:])((?:\w+\s*::\s*)*(\w+))\s*(<[^;{}()]*>)?"
                 r"\s*(?:const\s*)?[&*]*\s*\b" + re.escape(name) +
                 r"\s*[{(;=,)]")
         last = None
         for declared in declarations[name].finditer(stripped, 0,
                                                     call.start()):
             if declared.group(2) not in NOT_A_TYPE:
-                last = declared.group(2)
-        if last in realtime:
+                last = declared
+        if last is not None and declares_realtime(last):
             offsets.append(call.start())
     return offsets
 
