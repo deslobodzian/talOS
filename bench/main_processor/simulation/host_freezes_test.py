@@ -1,4 +1,5 @@
-"""Tests of the soak's host attribution (support.HostFreezes, HostProbe).
+"""Tests of the soak's host attribution (support.HostFreezes, HostProbe,
+graph_silences).
 
 The soak judges REQ-SAFE-15's owner timeout and REQ-SAFE-31's restart
 evidence on a host that can freeze the whole graph (docs/TESTING.md §6.7).
@@ -9,9 +10,13 @@ The probe runs on a clock the test owns, its thread held on a real
 semaphore, so no wall-clock time decides a result.
 """
 
+from pathlib import Path
 import sys
+import tempfile
 import threading
 import unittest
+
+from talOS.launcher import tlog_read
 
 import support
 
@@ -84,6 +89,59 @@ class HostFreezesTest(unittest.TestCase):
         gap = host.judge("motor request gap", 100.0, 160.0, LIMIT_MS)
         self.assertAlmostEqual(gap.residual_ms, 55.0)
         self.assertFalse(gap.host_explained, gap)
+
+
+# EventKind GAP (talOS/events/context.h), pinned here rather than read from
+# support, so a wrong kind there is a wrong silence here.
+GAP_KIND = 10
+GAP_SOURCE_ID = 0xFFFF  # talOS/events/log/format.h
+GAP_RECORD_BYTES = 64  # format.h GapRecord
+BASE_NS = 7_000_000_000  # a node clock origin far from 0
+
+
+def tlog(process, records):
+    """A version-8 .tlog (format.h through tlog_read's structs: no manifest,
+    no schema) holding `records`, (kind, event_ms, now_ms) from BASE_NS."""
+    out = bytearray(tlog_read.FILE.pack(
+        b"TALOSLOG", tlog_read.VERSIONS[-1], tlog_read.FILE.size, 0, BASE_NS,
+        0, 0, 0, process.encode().ljust(64, b"\0"), 0))
+    for index, (kind, event_ms, now_ms) in enumerate(records):
+        payload = bytes(GAP_RECORD_BYTES if kind == GAP_KIND else 0)
+        out += tlog_read.RECORD.pack(
+            tlog_read.RECORD_MAGIC, kind,
+            GAP_SOURCE_ID if kind == GAP_KIND else 1, index,
+            BASE_NS + event_ms * 1_000_000, BASE_NS + now_ms * 1_000_000,
+            0, 0, 0, len(payload), 0, len(payload))
+        out += payload
+    return bytes(out)
+
+
+def timers(first_ms, last_ms, every_ms=2):
+    return [(tlog_read.TIMER, t, t)
+            for t in range(first_ms, last_ms + 1, every_ms)]
+
+
+class GraphSilencesTest(unittest.TestCase):
+    """graph_silences on two members' logs. `a` runs 0-100 ms, loses its
+    records from 102 ms until capture resumes at 160 ms (one GAP record),
+    runs to 200 ms, then nothing until 300-400 ms; `b` runs only 200-250 ms.
+    The one span nobody recorded is 250-300 ms."""
+
+    # REQ-SAFE-15, REQ-SAFE-31: graph silence is what the soak may excuse
+    # (with a probe stall); it must be a span no member recorded, never one
+    # a member was active in or lost its records in.
+    def test_silence_is_only_a_span_no_member_recorded(self):
+        a = (timers(0, 100) + [(GAP_KIND, 102, 160)] + timers(162, 200)
+             + timers(300, 400))
+        b = timers(200, 250)
+        with tempfile.TemporaryDirectory() as work:
+            session = Path(work)
+            (session / "a.tlog").write_bytes(tlog("a", a))
+            (session / "b.tlog").write_bytes(tlog("b", b))
+            silences = support.graph_silences(session, BASE_NS, 10.0)
+        # Not 100-160 (a GAP's span: records were made and lost), not
+        # 200-250 (b alone recorded), and 250-300 (nobody did).
+        self.assertEqual(silences, [(250.0, 300.0)])
 
 
 class FakeHost:
