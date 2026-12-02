@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <string>
@@ -332,6 +333,66 @@ TEST_F(ReplayTest,
   EXPECT_EQ(stats.valid_after, 2u);
   EXPECT_EQ(stats.rejections_after["(valid)"], 2u);
   EXPECT_EQ(stats.rejections_after["decision_margin"], 1u);
+}
+
+// REQ-DEV-49: a pipeline refuses frames off its calibration's size, and the
+// sidecar, not the intrinsics, carries that size as the camera's width and
+// height. A sidecar without them is refused, naming the frame, rather than
+// replayed at a size taken from the image.
+TEST_F(ReplayTest, SidecarWithoutCameraSizeIsRefused) {
+  FrameRecorder::Options opts;
+  opts.output_dir = dir_;
+  opts.sample_hz = 1e12;
+  opts.context.camera = "test_camera";
+  opts.context.width = kWidth;
+  opts.context.height = kHeight;
+  opts.context.intrinsics = MakeCamera().intrinsics;
+  opts.context.detector = {.backend = "cpu"};
+  {
+    FrameRecorder recorder{std::move(opts)};
+    Frame frame{0,
+                0,
+                0,
+                MonotonicTime::from_nanos(0),
+                kWidth,
+                kHeight,
+                kWidth,
+                PixelFormat::kGray8,
+                std::vector<std::uint8_t>(
+                    static_cast<std::size_t>(kWidth) * kHeight, 128)};
+    FrameRecord record;
+    record.capture_ns = 1'000'000;
+    record.reason = "sampled";
+    ASSERT_TRUE(recorder.Record(frame, record));
+  }
+
+  // Strip the camera's width and height from the one sidecar written.
+  std::filesystem::path sidecar;
+  for (const auto& entry : std::filesystem::directory_iterator(dir_)) {
+    if (entry.path().extension() == ".json") {
+      sidecar = entry.path();
+    }
+  }
+  ASSERT_FALSE(sidecar.empty());
+  std::string json;
+  {
+    std::ifstream in(sidecar);
+    json.assign(std::istreambuf_iterator<char>{in}, {});
+  }
+  const std::string size = ",\"width\":" + std::to_string(kWidth) +
+                           ",\"height\":" + std::to_string(kHeight);
+  const std::size_t at = json.find(size);
+  ASSERT_NE(at, std::string::npos) << json;
+  json.erase(at, size.size());
+  std::ofstream(sidecar, std::ios::trunc) << json;
+
+  ReplayStats stats;
+  std::string error;
+  EXPECT_FALSE(ReplayFrames(dir_.string(), MakeLayout(), DetectorOverrides{},
+                            &stats, &error));
+  EXPECT_EQ(error,
+            sidecar.stem().string() + ".json: no camera width and height");
+  EXPECT_EQ(stats.frames, 0u);
 }
 
 // Replay's RMS is per axis over the truth frames: before from each recorded
