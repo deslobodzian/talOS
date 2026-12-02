@@ -159,15 +159,82 @@ TEST(CalibrationTest, DistortionMatchesOpenCvAcrossTheImage) {
   }
 }
 
-TEST(CalibrationTest, CameraMounting) {
-  CameraMounting mount = CameraMounting::Identity();
-
-  EXPECT_TRUE(mount.T_robot_camera.act(Eigen::Vector3d::UnitZ())
-                  .isApprox(Eigen::Vector3d::UnitX()));
-  const auto yawed =
-      CameraMounting::FromExtrinsics(0, 0, 0, 0, 0, std::acos(-1.0) / 2);
-  EXPECT_TRUE(yawed.T_robot_camera.act(Eigen::Vector3d::UnitZ())
-                  .isApprox(Eigen::Vector3d::UnitY()));
+// The mount convention (field_sim/sim_camera.h; evaluation/README.md
+// `--mount`): yaw about robot +Z, then pitch about the yawed +Y (positive
+// tips the lens down), then roll about the resulting +X, the lens axis:
+// intrinsic Z-Y'-X'', so the mount rotation is R = Rz(yaw) Ry(pitch)
+// Rx(roll). Its columns are where the camera's own forward (lens), left and
+// up land in the robot frame, and the optical frame (+x right, +y down,
+// +z lens) maps lens = optical +z, left = optical -x, up = optical -y.
+// With c = cos, s = sin, the hand-multiplied product is
+//   R = [ cy cp   cy sp sr - sy cr   cy sp cr + sy sr ]
+//       [ sy cp   sy sp sr + cy cr   sy sp cr - cy sr ]
+//       [ -sp     cp sr              cp cr            ]
+// Rows:
+// - roll +90: Rx(90) takes left (+Y) to +Z and up (+Z) to -Y, so a point on
+//   the optical +y axis (image down) lands on robot +Y (left).
+// - pitch +30: lens (cos 30, 0, -sin 30) looks 30 degrees down; up is
+//   (sin 30, 0, cos 30).
+// - yaw +90: lens +Y, left -X.
+// - roll 180, pitch 20: Ry(20) Rx(180) = Ry(20) diag(1, -1, -1): lens
+//   (cos 20, 0, -sin 20) still looks 20 degrees down, left -Y, up
+//   (-sin 20, 0, -cos 20). The reversed order Rx(180) Ry(20) gives lens
+//   (cos 20, 0, +sin 20), 40 degrees off.
+// - yaw 30, pitch -15, roll 10: the matrix above at those angles,
+//   lens (0.836516303738, 0.482962913145, 0.258819045103) (15 degrees up),
+//   left (-0.531326050727, 0.830396804189, 0.167731259497),
+//   up (-0.133914530204, -0.277827234303, 0.951251242564).
+TEST(CalibrationTest, CameraMountingFollowsIntrinsicYawPitchRoll) {
+  const double deg = std::acos(-1.0) / 180.0;
+  const double c20 = std::cos(20 * deg), s20 = std::sin(20 * deg);
+  struct Row {
+    const char* name;
+    double roll_deg, pitch_deg, yaw_deg;
+    Eigen::Vector3d lens, left, up;
+  };
+  const Row rows[] = {
+      {"identity", 0, 0, 0, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}},
+      {"roll +90", 90, 0, 0, {1, 0, 0}, {0, 0, 1}, {0, -1, 0}},
+      {"pitch +30",
+       0,
+       30,
+       0,
+       {std::sqrt(3.0) / 2, 0, -0.5},
+       {0, 1, 0},
+       {0.5, 0, std::sqrt(3.0) / 2}},
+      {"yaw +90", 0, 0, 90, {0, 1, 0}, {-1, 0, 0}, {0, 0, 1}},
+      {"roll 180, pitch 20",
+       180,
+       20,
+       0,
+       {c20, 0, -s20},
+       {0, -1, 0},
+       {-s20, 0, -c20}},
+      {"yaw 30, pitch -15, roll 10",
+       10,
+       -15,
+       30,
+       {0.836516303738, 0.482962913145, 0.258819045103},
+       {-0.531326050727, 0.830396804189, 0.167731259497},
+       {-0.133914530204, -0.277827234303, 0.951251242564}},
+  };
+  for (const auto& row : rows) {
+    SCOPED_TRACE(row.name);
+    const auto mount =
+        CameraMounting::FromExtrinsics(0.1, -0.2, 0.3, row.roll_deg * deg,
+                                       row.pitch_deg * deg, row.yaw_deg * deg);
+    const auto& rotation = mount.T_robot_camera.rotation();
+    const Eigen::Vector3d lens = rotation.act(Eigen::Vector3d::UnitZ());
+    const Eigen::Vector3d left = rotation.act(-Eigen::Vector3d::UnitX());
+    const Eigen::Vector3d up = rotation.act(-Eigen::Vector3d::UnitY());
+    for (int i = 0; i < 3; ++i) {
+      EXPECT_NEAR(lens(i), row.lens(i), 1e-9) << "lens axis " << i;
+      EXPECT_NEAR(left(i), row.left(i), 1e-9) << "left axis " << i;
+      EXPECT_NEAR(up(i), row.up(i), 1e-9) << "up axis " << i;
+    }
+    EXPECT_TRUE(mount.T_robot_camera.translation().isApprox(
+        Eigen::Vector3d(0.1, -0.2, 0.3)));
+  }
 }
 
 TEST(CalibrationTest, UndistortGuardsNonPositiveRadial) {

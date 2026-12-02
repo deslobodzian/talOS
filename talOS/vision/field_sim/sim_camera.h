@@ -12,9 +12,12 @@
 //   tag:    WPILib layout convention: +X out of the tag face (normal),
 //           +Z up, +Y completing the right-handed frame; corners ordered
 //           like GetTagModelCorners.
-// Mount angles are extrinsic Z-Y-X applied in the robot frame: yaw about +Z,
-// then pitch about the yawed +Y (positive tips the lens downward), then roll
-// about the resulting +X. Zero mount = lens facing robot-forward, upright.
+// Mount angles are intrinsic Z-Y'-X'' (CameraMounting::FromExtrinsics,
+// R = Rz(yaw) Ry(pitch) Rx(roll)): yaw about robot +Z, then pitch about the
+// yawed +Y (positive tips the lens downward), then roll about the resulting
+// +X, the lens axis. The same rotation is extrinsic X-Y-Z: roll, pitch, then
+// yaw about the fixed robot axes. Zero mount = lens facing robot-forward,
+// upright.
 //
 // A tag is reported only when all four corners land inside the image. Real
 // detectors sometimes fire on partial tags; the sim deliberately excludes
@@ -72,9 +75,10 @@ struct SimTagDetection {
   double ambiguity = 0.0;
 };
 
-// Builds T_robot_camera from position plus Z-Y-X extrinsic degrees. This is
-// the same mount vocabulary as the studio VisionConfig drawer, so a mount
-// tuned in the UI means the same thing in sim.
+// Builds T_robot_camera from position plus intrinsic Z-Y'-X'' degrees (the
+// mount angles above). This is the same mount vocabulary as the studio
+// VisionConfig drawer, so a mount tuned in the UI means the same thing in
+// sim.
 inline CameraMounting MountFromXyzYpr(double x, double y, double z,
                                       double yaw_deg, double pitch_deg,
                                       double roll_deg) {
