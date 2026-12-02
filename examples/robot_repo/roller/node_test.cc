@@ -128,9 +128,10 @@ TEST_F(RollerTest, StaleLaneGoesNeutral) {
   EXPECT_FALSE(Latest().enabled());  // state keeps publishing
 }
 
-// Matrix case 4: the node keeps running when its lane is released. The neutral
-// request is the devices flush's (Target::get returns no target: REQ-SAFE-41,
-// proved in talOS/devices), not this node's evidence.
+// REQ-CONTRACT-25: matrix case 4, the node's `state` still published,
+// `enabled` false, once its lane is released. The neutral request is the
+// devices flush's (Target::get returns no target: REQ-SAFE-41, proved in
+// talOS/devices), not this node's evidence.
 TEST_F(RollerTest, ReleasedLaneGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
@@ -139,6 +140,9 @@ TEST_F(RollerTest, ReleasedLaneGoesNeutral) {
   ReleaseTarget<Target>(sim, "roller", "teleop");
   sim.step(40ms);
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  // The node's own evidence: it stopped driving the moment the lane went.
+  EXPECT_FALSE(Latest().enabled());
 }
 
 // REQ-CONTRACT-25: matrix case 5, the node's `state` published, `enabled`
@@ -152,9 +156,10 @@ TEST_F(RollerTest, NeverSentGoesNeutral) {
   EXPECT_FALSE(Latest().enabled());
 }
 
-// Matrix case 6: the node keeps running once the Driver Station view is stale.
-// The neutral request is the devices flush's (Target::get returns no
-// target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
+// REQ-CONTRACT-25: matrix case 6, the node's `state` still published,
+// `enabled` false, once the Driver Station view is stale. The neutral request
+// is the devices flush's (Target::get returns no target: REQ-SAFE-41, proved
+// in talOS/devices), not this node's evidence.
 TEST_F(RollerTest, DriverStationLossGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
@@ -163,6 +168,9 @@ TEST_F(RollerTest, DriverStationLossGoesNeutral) {
   hw.stop_driver_station();  // the bridge stops forwarding DS packets
   Hold(30.0, 160ms);         // past command_timeout_us: the DS is stale
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  // The node's own evidence: it does not keep driving on its last target.
+  EXPECT_FALSE(Latest().enabled());
 }
 
 // REQ-CONTRACT-25

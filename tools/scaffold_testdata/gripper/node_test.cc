@@ -126,9 +126,10 @@ TEST_F(GripperTest, StaleLaneGoesNeutral) {
   EXPECT_FALSE(Latest().enabled());  // state keeps publishing
 }
 
-// Matrix case 4: the node keeps running when its lane is released. The neutral
-// request is the devices flush's (Target::get returns no target: REQ-SAFE-41,
-// proved in talOS/devices), not this node's evidence.
+// REQ-CONTRACT-25: matrix case 4, the node's `state` still published,
+// `enabled` false, once its lane is released. The neutral request is the
+// devices flush's (Target::get returns no target: REQ-SAFE-41, proved in
+// talOS/devices), not this node's evidence.
 TEST_F(GripperTest, ReleasedLaneGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
@@ -137,6 +138,9 @@ TEST_F(GripperTest, ReleasedLaneGoesNeutral) {
   ReleaseTarget<Target>(sim, "gripper", "teleop");
   sim.step(40ms);
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  // The node's own evidence: it stopped driving the moment the lane went.
+  EXPECT_FALSE(Latest().enabled());
 }
 
 // REQ-CONTRACT-25: matrix case 5, the node's `state` published, `enabled`
@@ -150,9 +154,10 @@ TEST_F(GripperTest, NeverSentGoesNeutral) {
   EXPECT_FALSE(Latest().enabled());
 }
 
-// Matrix case 6: the node keeps running once the Driver Station view is stale.
-// The neutral request is the devices flush's (Target::get returns no
-// target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
+// REQ-CONTRACT-25: matrix case 6, the node's `state` still published,
+// `enabled` false, once the Driver Station view is stale. The neutral request
+// is the devices flush's (Target::get returns no target: REQ-SAFE-41, proved
+// in talOS/devices), not this node's evidence.
 TEST_F(GripperTest, DriverStationLossGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
@@ -161,6 +166,9 @@ TEST_F(GripperTest, DriverStationLossGoesNeutral) {
   hw.stop_driver_station();  // the bridge stops forwarding DS packets
   Hold(30.0, 160ms);         // past command_timeout_us: the DS is stale
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  // The node's own evidence: it does not keep driving on its last target.
+  EXPECT_FALSE(Latest().enabled());
 }
 
 // REQ-CONTRACT-25
@@ -180,12 +188,22 @@ TEST_F(GripperTest, DisconnectedFeedbackGoesNeutral) {
   EXPECT_FALSE(state.enabled());
 }
 
-// REQ-SAFE-04
+// REQ-SAFE-04: NaN and either infinity, each sent while driving, go neutral.
+// The flush neutralizes a non-finite demand of any node, so `enabled` false
+// is what shows this node refused it (a check for NaN alone would not).
 TEST_F(GripperTest, NonFiniteDemandGoesNeutral) {
   Teleop();
-  Hold(std::numeric_limits<double>::quiet_NaN(), 40ms);
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_FALSE(Latest().enabled());
+  for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity(),
+                           -std::numeric_limits<double>::infinity()}) {
+    SCOPED_TRACE(bad);
+    Hold(30.0, 40ms);
+    ASSERT_EQ(Request(), Mode::kVelocity);  // driving before the bad demand
+    Hold(bad, 40ms);
+    EXPECT_EQ(Request(), Mode::kNeutral);
+    EXPECT_EQ(Applied(), Mode::kNeutral);
+    EXPECT_FALSE(Latest().enabled());
+  }
 }
 
 // matrix: n/a 9 (the gripper reads no parameters)

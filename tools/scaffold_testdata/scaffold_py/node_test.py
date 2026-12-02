@@ -94,9 +94,10 @@ class ScaffoldPyTest(unittest.TestCase):
         self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
         self.assertFalse(self.state().enabled)  # state keeps publishing
 
-    # Matrix case 4: the node keeps running when its lane is released. The
-    # neutral request is the devices flush's (Target::get returns no
-    # target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
+    # REQ-CONTRACT-25: matrix case 4, the node's `state` still published,
+    # `enabled` false, once its lane is released. The neutral request is the
+    # devices flush's (Target::get returns no target: REQ-SAFE-41, proved in
+    # talOS/devices), not this node's evidence.
     def test_released_lane_goes_neutral(self):
         self.teleop()
         self.hold(30.0, 0.04)
@@ -104,6 +105,9 @@ class ScaffoldPyTest(unittest.TestCase):
         self.sim.release_target(ScaffoldPyTarget, "scaffold_py", "teleop")
         self.sim.step(0.04)
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
+        # The node's own evidence: it stopped driving the moment the lane went.
+        self.assertFalse(self.state().enabled)
 
     # REQ-CONTRACT-25: matrix case 5, the node's `state` published, `enabled`
     # false, while no target was ever sent. The neutral request is the devices
@@ -115,9 +119,10 @@ class ScaffoldPyTest(unittest.TestCase):
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.assertFalse(self.state().enabled)
 
-    # Matrix case 6: the node keeps running once the Driver Station view is
-    # stale. The neutral request is the devices flush's (Target::get returns no
-    # target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
+    # REQ-CONTRACT-25: matrix case 6, the node's `state` still published,
+    # `enabled` false, once the Driver Station view is stale. The neutral
+    # request is the devices flush's (Target::get returns no target:
+    # REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
     def test_driver_station_loss_goes_neutral(self):
         self.teleop()
         self.hold(30.0, 0.04)
@@ -125,6 +130,9 @@ class ScaffoldPyTest(unittest.TestCase):
         self.hw.stop_driver_station()
         self.hold(30.0, 0.16)  # past command_timeout_us: the DS is stale
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
+        # The node's own evidence: it does not keep driving on its last target.
+        self.assertFalse(self.state().enabled)
 
     # REQ-CONTRACT-25
     def test_disconnected_feedback_goes_neutral(self):
@@ -141,12 +149,21 @@ class ScaffoldPyTest(unittest.TestCase):
         self.assertFalse(state.connected)
         self.assertFalse(state.enabled)
 
-    # REQ-SAFE-04
+    # REQ-SAFE-04: NaN and either infinity, each sent while driving, go
+    # neutral. The flush neutralizes a non-finite demand of any node, so
+    # `enabled` false is what shows this node refused it (a check for NaN
+    # alone would not).
     def test_non_finite_demand_goes_neutral(self):
         self.teleop()
-        self.hold(float("nan"), 0.04)
-        self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
-        self.assertFalse(self.state().enabled)
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(demand=bad):
+                self.hold(30.0, 0.04)
+                # Driving before the bad demand.
+                self.assertEqual(self.mode(), talos.Mode.VELOCITY)
+                self.hold(bad, 0.04)
+                self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+                self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
+                self.assertFalse(self.state().enabled)
 
     # matrix: n/a 9 (the scaffold_py reads no parameters)
 

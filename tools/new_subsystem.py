@@ -754,9 +754,10 @@ TEST_F(@PASCAL@Test, StaleLaneGoesNeutral) {
   EXPECT_FALSE(Latest().enabled());  // state keeps publishing
 }
 
-// Matrix case 4: the node keeps running when its lane is released. The neutral
-// request is the devices flush's (Target::get returns no target: REQ-SAFE-41,
-// proved in talOS/devices), not this node's evidence.
+// REQ-CONTRACT-25: matrix case 4, the node's `state` still published,
+// `enabled` false, once its lane is released. The neutral request is the
+// devices flush's (Target::get returns no target: REQ-SAFE-41, proved in
+// talOS/devices), not this node's evidence.
 TEST_F(@PASCAL@Test, ReleasedLaneGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
@@ -765,6 +766,9 @@ TEST_F(@PASCAL@Test, ReleasedLaneGoesNeutral) {
   ReleaseTarget<Target>(sim, "@NAME@", "teleop");
   sim.step(40ms);
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  // The node's own evidence: it stopped driving the moment the lane went.
+  EXPECT_FALSE(Latest().enabled());
 }
 
 // REQ-CONTRACT-25: matrix case 5, the node's `state` published, `enabled`
@@ -778,9 +782,10 @@ TEST_F(@PASCAL@Test, NeverSentGoesNeutral) {
   EXPECT_FALSE(Latest().enabled());
 }
 
-// Matrix case 6: the node keeps running once the Driver Station view is stale.
-// The neutral request is the devices flush's (Target::get returns no
-// target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
+// REQ-CONTRACT-25: matrix case 6, the node's `state` still published,
+// `enabled` false, once the Driver Station view is stale. The neutral request
+// is the devices flush's (Target::get returns no target: REQ-SAFE-41, proved
+// in talOS/devices), not this node's evidence.
 TEST_F(@PASCAL@Test, DriverStationLossGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
@@ -789,6 +794,9 @@ TEST_F(@PASCAL@Test, DriverStationLossGoesNeutral) {
   hw.stop_driver_station();  // the bridge stops forwarding DS packets
   Hold(30.0, 160ms);         // past command_timeout_us: the DS is stale
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  // The node's own evidence: it does not keep driving on its last target.
+  EXPECT_FALSE(Latest().enabled());
 }
 
 // REQ-CONTRACT-25
@@ -808,12 +816,22 @@ TEST_F(@PASCAL@Test, DisconnectedFeedbackGoesNeutral) {
   EXPECT_FALSE(state.enabled());
 }
 
-// REQ-SAFE-04
+// REQ-SAFE-04: NaN and either infinity, each sent while driving, go neutral.
+// The flush neutralizes a non-finite demand of any node, so `enabled` false
+// is what shows this node refused it (a check for NaN alone would not).
 TEST_F(@PASCAL@Test, NonFiniteDemandGoesNeutral) {
   Teleop();
-  Hold(std::numeric_limits<double>::quiet_NaN(), 40ms);
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_FALSE(Latest().enabled());
+  for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity(),
+                           -std::numeric_limits<double>::infinity()}) {
+    SCOPED_TRACE(bad);
+    Hold(30.0, 40ms);
+    ASSERT_EQ(Request(), Mode::kVelocity);  // driving before the bad demand
+    Hold(bad, 40ms);
+    EXPECT_EQ(Request(), Mode::kNeutral);
+    EXPECT_EQ(Applied(), Mode::kNeutral);
+    EXPECT_FALSE(Latest().enabled());
+  }
 }
 
 // matrix: n/a 9 (the @NAME@ reads no parameters)
@@ -1527,9 +1545,10 @@ repository: the case names are the matrix's, which talos's
         self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
         self.assertFalse(self.state().enabled)  # state keeps publishing
 
-    # Matrix case 4: the node keeps running when its lane is released. The
-    # neutral request is the devices flush's (Target::get returns no
-    # target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
+    # REQ-CONTRACT-25: matrix case 4, the node's `state` still published,
+    # `enabled` false, once its lane is released. The neutral request is the
+    # devices flush's (Target::get returns no target: REQ-SAFE-41, proved in
+    # talOS/devices), not this node's evidence.
     def test_released_lane_goes_neutral(self):
         self.teleop()
         self.hold(30.0, 0.04)
@@ -1537,6 +1556,9 @@ repository: the case names are the matrix's, which talos's
         self.sim.release_target(@PASCAL@Target, "@NAME@", "teleop")
         self.sim.step(0.04)
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
+        # The node's own evidence: it stopped driving the moment the lane went.
+        self.assertFalse(self.state().enabled)
 
     # REQ-CONTRACT-25: matrix case 5, the node's `state` published, `enabled`
     # false, while no target was ever sent. The neutral request is the devices
@@ -1548,9 +1570,10 @@ repository: the case names are the matrix's, which talos's
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.assertFalse(self.state().enabled)
 
-    # Matrix case 6: the node keeps running once the Driver Station view is
-    # stale. The neutral request is the devices flush's (Target::get returns no
-    # target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
+    # REQ-CONTRACT-25: matrix case 6, the node's `state` still published,
+    # `enabled` false, once the Driver Station view is stale. The neutral
+    # request is the devices flush's (Target::get returns no target:
+    # REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
     def test_driver_station_loss_goes_neutral(self):
         self.teleop()
         self.hold(30.0, 0.04)
@@ -1558,6 +1581,9 @@ repository: the case names are the matrix's, which talos's
         self.hw.stop_driver_station()
         self.hold(30.0, 0.16)  # past command_timeout_us: the DS is stale
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
+        # The node's own evidence: it does not keep driving on its last target.
+        self.assertFalse(self.state().enabled)
 
     # REQ-CONTRACT-25
     def test_disconnected_feedback_goes_neutral(self):
@@ -1574,12 +1600,21 @@ repository: the case names are the matrix's, which talos's
         self.assertFalse(state.connected)
         self.assertFalse(state.enabled)
 
-    # REQ-SAFE-04
+    # REQ-SAFE-04: NaN and either infinity, each sent while driving, go
+    # neutral. The flush neutralizes a non-finite demand of any node, so
+    # `enabled` false is what shows this node refused it (a check for NaN
+    # alone would not).
     def test_non_finite_demand_goes_neutral(self):
         self.teleop()
-        self.hold(float("nan"), 0.04)
-        self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
-        self.assertFalse(self.state().enabled)
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(demand=bad):
+                self.hold(30.0, 0.04)
+                # Driving before the bad demand.
+                self.assertEqual(self.mode(), talos.Mode.VELOCITY)
+                self.hold(bad, 0.04)
+                self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+                self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
+                self.assertFalse(self.state().enabled)
 
     # matrix: n/a 9 (the @NAME@ reads no parameters)
 
