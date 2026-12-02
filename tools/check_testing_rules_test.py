@@ -956,11 +956,27 @@ class PidPortTest(unittest.TestCase):
         self.assertIn("exemption", problems[0])
 
     # REQ-DEV-25
-    def test_unparsable_python_test_source_fails_closed(self):
-        problems, _ = run_pid_ports({"pkg/broken_test.py": "import os\nport = (os.getpid()\n"})
+    def test_unparsable_or_unreadable_test_source_fails_closed(self):
+        # A source the lint cannot read proves nothing, whether or not its
+        # text names a pid (`getattr(os, "get" + "pid")` names none).
+        for name, text in (("mentions", "import os\nport = (os.getpid()\n"),
+                           ("hides", 'import os\nf = getattr(os, "get" + '
+                                     '"pid")\nn = (f()\n')):
+            with self.subTest(name=name):
+                problems, _ = run_pid_ports({"pkg/broken_test.py": text})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(
+                    problems[0].startswith("pkg/broken_test.py:"), problems)
+                self.assertIn("cannot parse test source", problems[0])
+
+        def read(path):
+            return b"n = 20000 + \xff".decode("utf-8")
+
+        problems, _ = checker.check_pid_ports(["pkg/latin1_test.cc"], read,
+                                              {})
         self.assertEqual(len(problems), 1, problems)
-        self.assertIn("pkg/broken_test.py", problems[0])
-        self.assertIn("cannot parse test source", problems[0])
+        self.assertIn("pkg/latin1_test.cc: cannot read test source",
+                      problems[0])
 
 
 def sanitizer_build(tags_block, above_rule=""):

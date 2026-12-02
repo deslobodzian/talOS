@@ -63,8 +63,9 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
    Not seen: a pid that reaches a number through a call the lint does not
    list (`int(str(pid)[-3:])`), a container or another file; a helper
    only a non-test library names, or that a test reaches through a label
-   the BUILD scan cannot resolve (a variable, a macro's own list). An
-   unparsable Python test source that mentions a process id is a finding.
+   the BUILD scan cannot resolve (a variable, a macro's own list). A test
+   source that is not UTF-8, and a Python one that does not parse, is a
+   finding: what the lint cannot read it cannot clear.
 
 4. A sanitizer opt-out gives its reason (docs/TESTING.md §8.5): every
    `no_asan`, `no_tsan` or `no_macos_sanitizer` string in a tracked BUILD,
@@ -1888,16 +1889,18 @@ def check_pid_ports(files, read, exemptions=None):
             problems.append(f"{path}: cannot read test source: {exc}")
             continue
         scanned += 1
-        if not _PID_HINT_RE.search(text):
-            continue
         if path.endswith(".py"):
             try:
-                hits = _py_pid_lines(ast.parse(text, filename=path))
-            except SyntaxError as exc:
-                loc = f":{exc.lineno}" if exc.lineno else ""
-                problems.append(
-                    f"{path}{loc}: cannot parse test source: {exc.msg}")
+                tree = ast.parse(text, filename=path)
+            except (SyntaxError, ValueError) as exc:
+                lineno = getattr(exc, "lineno", None)
+                loc = f":{lineno}" if lineno else ""
+                problems.append(f"{path}{loc}: cannot parse test source: "
+                                f"{getattr(exc, 'msg', exc)}")
                 continue
+            hits = _py_pid_lines(tree)
+        elif not _PID_HINT_RE.search(text):
+            continue
         elif path.endswith(SHELL_SUFFIXES):
             hits = _shell_pid_lines(text)
         else:
