@@ -1,6 +1,7 @@
 #include "talOS/devices/testing.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -25,6 +27,7 @@
 #include "talOS/hardware/gateway.h"
 #include "talOS/hardware/merge.h"
 #include "talOS/hardware/packet.h"
+#include "talOS/hardware/sim_backend.h"
 #include "talOS/introspection/names.h"
 #include "talOS/protocol/types.h"
 
@@ -106,6 +109,11 @@ struct SimHardware::Impl {
     hardware::MergeOwner owner;
   };
   std::map<std::string, RequestTracker> requests;
+  // Collect's per-request scratch: each motor's config and resolved request,
+  // in the request's order. Held here so a tick allocates nothing (node
+  // tests count allocations across sim.step).
+  std::array<hardware::MotorConfig, hardware::kMaxMotors> request_configs{};
+  std::array<hardware::MotorRequest, hardware::kMaxMotors> resolved_requests{};
   std::set<std::pair<Kind, std::uint16_t>> disconnected;
   // Per motor, the sim time (µs) of the latest State that read it
   // connected: when its temperature signal last updated.
@@ -250,6 +258,15 @@ struct SimHardware::Impl {
     return keys;
   }
 
+  // The configuration of motor `id`; a motor the config does not hold has
+  // none (no master).
+  hardware::MotorConfig MotorConfigOf(std::uint16_t id) const {
+    for (const auto& motor : config.hardware.motors) {
+      if (motor.id == id) return motor;
+    }
+    return hardware::MotorConfig{.id = id};
+  }
+
   void Neutralize(const hardware::Devices& devices) {
     for (const auto id : devices.motors) {
       applied_motors[id] = hardware::MotorRequest{.id = id};
@@ -315,17 +332,35 @@ struct SimHardware::Impl {
         // Like the bridge, each request replaces this node's entire output.
         // Raw inspection still retains the last explicitly requested values.
         Neutralize(devices);
+        // As the gateway does (Gateway::Accept), a motor that could not
+        // drive in the latest State, or in one this request observed or
+        // followed, applies neutral. The gateway's total-loss cutoff
+        // (outputs_drive_from_) needs no term of its own: a State of total
+        // loss has no valid motor, so it sets every motor's cutoff, and
+        // SimHardware has no failed read pass with valid samples.
+        const std::span<hardware::MotorConfig> motor_configs{
+            request_configs.data(), command.count};
+        const std::span<hardware::MotorRequest> resolved{
+            resolved_requests.data(), command.count};
+        const auto may_drive = [&](std::size_t i) {
+          const std::uint16_t id = command.motors[i].id;
+          return !unable.contains(id) &&
+                 command.observed_time_us >=
+                     ValueOr(motor_drives_from, id, std::uint64_t{0});
+        };
         for (std::size_t i = 0; i < command.count; ++i) {
           const hardware::MotorRequest& request = command.motors[i];
-          // As the gateway does, a motor that could not drive in the latest
-          // State, or in one this request observed or followed, applies
-          // neutral.
-          const bool unavailable =
-              unable.contains(request.id) ||
-              command.observed_time_us <
-                  ValueOr(motor_drives_from, request.id, std::uint64_t{0});
-          applied_motors[request.id] =
-              unavailable ? hardware::MotorRequest{.id = request.id} : request;
+          motor_configs[i] = MotorConfigOf(request.id);
+          resolved[i] =
+              may_drive(i) ? request : hardware::MotorRequest{.id = request.id};
+        }
+        // Then each follower takes its master's mode, whatever it was sent
+        // (hardware::ResolveFollowers, the gateway's own rule). Config
+        // refuses a master in another subsystem, so a follower's master is in
+        // this request.
+        hardware::ResolveFollowers(motor_configs, resolved, may_drive);
+        for (const auto& request : resolved) {
+          applied_motors[request.id] = request;
         }
         for (std::size_t i = 0; i < command.digital_output_count; ++i) {
           applied_digital_outputs[command.digital_outputs[i].id] =
@@ -369,37 +404,78 @@ struct SimHardware::Impl {
     }
   }
 
+  // Masters (and motors that follow none) move by their applied request
+  // first; then a follower whose applied request is not neutral (its
+  // master's mode) takes its master's motion, as SimBackend reports it
+  // (hardware::FollowMasterSample), and a neutral follower decays as any
+  // neutral motor does.
   void ApplyIdealMotors() {
     const double dt = std::chrono::duration<double>(period).count();
-    for (const auto& motor : config.hardware.motors) {
-      const auto request = ValueOr(applied_motors, motor.id,
-                                   hardware::MotorRequest{.id = motor.id});
-      Axis& axis = motors[motor.id];
-      switch (request.mode) {
-        case hardware::Mode::kNeutral: {
-          const double tau =
-              motor.brake ? kNeutralBrakeTauS : kNeutralCoastTauS;
-          axis.velocity *= 1.0 - std::min(1.0, dt / tau);
-          if (std::abs(axis.velocity) < kNeutralStandstillRps) {
-            axis.velocity = 0;
-          }
-          axis.position += axis.velocity * dt;
-          break;
-        }
-        case hardware::Mode::kVelocity:
-          axis.velocity = request.demand;
-          axis.position += request.demand * dt;
-          break;
-        case hardware::Mode::kPosition:
-        case hardware::Mode::kMotionMagic:
-          axis.position = request.demand;
-          axis.velocity = 0;
-          break;
-        case hardware::Mode::kDutyCycle:
-        case hardware::Mode::kVoltage:
-        case hardware::Mode::kTorqueCurrent:
-          break;  // not modeled: the axis keeps its velocity and position
+    const auto& configs = config.hardware.motors;
+    const auto request_of = [&](const hardware::MotorConfig& motor) {
+      return ValueOr(applied_motors, motor.id,
+                     hardware::MotorRequest{.id = motor.id});
+    };
+    const auto master_of = [&](const hardware::MotorConfig& motor)
+        -> const hardware::MotorConfig* {
+      if (motor.master_id == 0) return nullptr;
+      for (const auto& master : configs) {
+        if (master.id == motor.master_id) return &master;
       }
+      return nullptr;
+    };
+    for (const auto& motor : configs) {
+      if (master_of(motor) == nullptr) {
+        ApplyIdeal(motor, request_of(motor), dt, motors[motor.id]);
+      }
+    }
+    for (const auto& motor : configs) {
+      const auto* master = master_of(motor);
+      if (master == nullptr) continue;
+      const auto request = request_of(motor);
+      MotorAxis& axis = motors[motor.id];
+      if (request.mode == hardware::Mode::kNeutral) {
+        ApplyIdeal(motor, request, dt, axis);
+        continue;
+      }
+      const MotorAxis& followed = motors[master->id];
+      hardware::MotorSample sample{};
+      hardware::FollowMasterSample(motor,
+                                   {.position_rot = followed.position,
+                                    .velocity_rps = followed.velocity},
+                                   sample);
+      axis.position = sample.position_rot;
+      axis.velocity = sample.velocity_rps;
+    }
+  }
+
+  // Moves `axis` by `request` for one period `dt`.
+  static void ApplyIdeal(const hardware::MotorConfig& motor,
+                         const hardware::MotorRequest& request, double dt,
+                         Axis& axis) {
+    switch (request.mode) {
+      case hardware::Mode::kNeutral: {
+        const double tau = motor.brake ? kNeutralBrakeTauS : kNeutralCoastTauS;
+        axis.velocity *= 1.0 - std::min(1.0, dt / tau);
+        if (std::abs(axis.velocity) < kNeutralStandstillRps) {
+          axis.velocity = 0;
+        }
+        axis.position += axis.velocity * dt;
+        break;
+      }
+      case hardware::Mode::kVelocity:
+        axis.velocity = request.demand;
+        axis.position += request.demand * dt;
+        break;
+      case hardware::Mode::kPosition:
+      case hardware::Mode::kMotionMagic:
+        axis.position = request.demand;
+        axis.velocity = 0;
+        break;
+      case hardware::Mode::kDutyCycle:
+      case hardware::Mode::kVoltage:
+      case hardware::Mode::kTorqueCurrent:
+        break;  // not modeled: the axis keeps its velocity and position
     }
   }
 

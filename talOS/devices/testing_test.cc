@@ -1367,6 +1367,83 @@ dio = 0
   }
 }
 
+// REQ-SAFE-22: followers resolve as Gateway::Accept resolves them. A
+// follower applies its master's mode whatever it was sent itself, neutral
+// while the pair may not drive, and its ideal axis moves with its master's,
+// sign-opposed for oppose_master.
+TEST(SimHardwareFollowers, AFollowerAppliesItsMastersModeNotItsOwn) {
+  constexpr std::string_view kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 50000
+[subsystems.mech.motors.master]
+can_id = 1
+[subsystems.mech.motors.same]
+can_id = 2
+follow = "master"
+[subsystems.mech.motors.opposed]
+can_id = 3
+follow = "master"
+oppose_master = true
+)";
+  auto sim = Sim::FromToml(kToml);
+  const auto config =
+      config::ParseRobotConfig(detail::SimAccess::config_path(sim));
+  const auto& devices = config.subsystems.at("mech");
+  SimHardware hw{sim};
+  hw.ideal_motors();
+  sim.step(0ms);
+  hw.enable();
+  const auto id = [&](std::string_view motor) {
+    return detail::HardwareAccess::device_id(config, "mech", Kind::kMotor,
+                                             motor);
+  };
+  const auto velocity = [&](std::string_view motor) {
+    const auto state = LatestState(sim);
+    for (std::size_t i = 0; i < state.motor_count; ++i) {
+      if (state.motors[i].id == id(motor)) return state.motors[i].velocity_rps;
+    }
+    ADD_FAILURE() << "No state for motor " << motor;
+    return 0.0;
+  };
+  // One velocity demand for the master and one for both followers, neutral
+  // where it is 0.
+  const auto send = [&](double master, double follower) {
+    auto command = DriveAll(LatestState(sim), devices);
+    for (std::size_t i = 0; i < command.count; ++i) {
+      const double demand =
+          command.motors[i].id == id("master") ? master : follower;
+      command.motors[i].mode = demand != 0 ? Mode::kVelocity : Mode::kNeutral;
+      command.motors[i].demand = demand;
+    }
+    SendRequest(sim, "mech", command);
+  };
+
+  // The master set, its followers left unset (neutral): they follow.
+  send(40.0, 0.0);
+  sim.step(5ms);
+  EXPECT_EQ(hw.applied_motor("mech", "same").mode, Mode::kVelocity);
+  EXPECT_EQ(hw.applied_motor("mech", "opposed").mode, Mode::kVelocity);
+  EXPECT_DOUBLE_EQ(velocity("same"), 40.0);
+  EXPECT_DOUBLE_EQ(velocity("opposed"), -40.0);
+
+  // A follower's own demand with its master neutral is ignored.
+  send(0.0, 20.0);
+  sim.step(5ms);
+  EXPECT_EQ(hw.applied_motor("mech", "same").mode, Mode::kNeutral);
+  EXPECT_EQ(hw.applied_motor("mech", "opposed").mode, Mode::kNeutral);
+  EXPECT_NE(velocity("same"), 20.0);
+
+  // A master that may not drive leaves its followers neutral.
+  send(40.0, 40.0);
+  sim.step(5ms);
+  ASSERT_EQ(hw.applied_motor("mech", "same").mode, Mode::kVelocity);
+  hw.set_connected("mech", "master", false);
+  sim.step(5ms);
+  EXPECT_EQ(hw.applied_motor("mech", "same").mode, Mode::kNeutral);
+  EXPECT_EQ(hw.applied_motor("mech", "opposed").mode, Mode::kNeutral);
+}
+
 // REQ-SAFE-22, REQ-SAFE-24, REQ-DEV-07: a CAN brownout resets every CAN
 // device at once. The RoboRIO reads the restoring Pigeon valid, but the
 // gateway masks it with the motor until the restore ends, so no State in

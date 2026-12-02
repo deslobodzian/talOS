@@ -129,6 +129,35 @@ inline void MaskFollowersAndDriveCutoffs(std::span<const MotorConfig> motors,
   }
 }
 
+// Gateway::Accept's follower rule, shared with testing::SimHardware
+// (REQ-SAFE-22): once every master's request is final, each follower's
+// request becomes its master's mode with no demand, slot or feedforward of its
+// own (a backend follows the master's output for a non-neutral follower
+// request), or neutral while `may_drive(i)` is false for the follower. What
+// the follower was sent itself is ignored. A follower whose master is not in
+// `motors` keeps its request. `requests[i]` addresses `motors[i]`, and both
+// spans have the same size; config refuses follower chains, so a master is
+// never a follower and the result does not depend on manifest order.
+//
+// `may_drive(std::size_t i) -> bool` judges follower `i` alone: a master that
+// may not drive reaches its followers through its own (neutral) request.
+template <typename MayDrive>
+inline void ResolveFollowers(std::span<const MotorConfig> motors,
+                             std::span<MotorRequest> requests,
+                             MayDrive&& may_drive) {
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    const auto master_id = motors[i].master_id;
+    if (master_id == 0) continue;
+    const bool valid = may_drive(i);
+    for (std::size_t j = 0; j < requests.size(); ++j) {
+      if (motors[j].id != master_id) continue;
+      requests[i] =
+          MotorRequest{motors[i].id, valid ? requests[j].mode : Mode::kNeutral};
+      break;
+    }
+  }
+}
+
 // Whether a torque-current request may drive motor `m` (REQ-SAFE-43): `m`
 // has foc and a positive max_torque_current_a, |demand| is at most that
 // limit, and feedforward_v is 0. The whole rule for the mode, feedforward

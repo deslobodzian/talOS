@@ -44,6 +44,17 @@ inline PwmSample PwmSampleOf(const PwmRequest& request) {
   return {request.id, true,
           request.mode == PwmMode::kPulse ? request.output : 0.0};
 }
+// The ideal motion of a follower whose request is not neutral (its master's
+// mode, ResolveFollowers in gate.h): its master's position, velocity and
+// voltage, sign-flipped for oppose_master. SimBackend and
+// testing::SimHardware's ideal_motors() report it alike.
+inline void FollowMasterSample(const MotorConfig& follower,
+                               const MotorSample& master, MotorSample& sample) {
+  const double sign = follower.oppose_master ? -1.0 : 1.0;
+  sample.position_rot = master.position_rot * sign;
+  sample.velocity_rps = master.velocity_rps * sign;
+  sample.voltage = master.voltage * sign;
+}
 // What both simulated backends, the ideal SimBackend and the physics-backed
 // sim::PhysicsSimBackend, do alike with what the gateway hands them: latch
 // the motor requests, keep each digital and PWM output's last request,
@@ -166,14 +177,11 @@ class SimBackend final : public SimBackendBase {
         const auto& cfg = config_.motors[i];
         for (std::size_t j = 0; j < config_.motors.size(); ++j) {
           if (config_.motors[j].id != cfg.master_id || !resolved[j]) continue;
-          const double sign = cfg.oppose_master ? -1.0 : 1.0;
           if (commands_[i].mode == Mode::kNeutral) {
             samples_[i].velocity_rps = 0;
             samples_[i].voltage = 0;
           } else {
-            samples_[i].position_rot = samples_[j].position_rot * sign;
-            samples_[i].velocity_rps = samples_[j].velocity_rps * sign;
-            samples_[i].voltage = samples_[j].voltage * sign;
+            FollowMasterSample(cfg, samples_[j], samples_[i]);
           }
           resolved[i] = true;
           progress = true;

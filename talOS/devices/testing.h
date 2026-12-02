@@ -48,12 +48,14 @@
 // refused until a State shows valid feedback again, which clears the fault in
 // that epoch. So reset_device() on every motor and CAN sensor is total loss
 // for the two States it masks them.
-// Unlike the gateway, enabling or disabling does not start a new epoch,
+// As on the gateway (hardware::ResolveFollowers, its own rule), a follower
+// applies its master's mode with no demand of its own, whatever it was sent,
+// and neutral while it cannot drive itself; with ideal_motors() a following
+// follower reports its master's position and velocity, sign-flipped for
+// oppose_master, as SimBackend does (hardware::FollowMasterSample).
+// Unlike the gateway, enabling or disabling does not start a new epoch, and
 // requests are not checked against the config id, motor limits or soft
-// limits, and followers are not resolved: a follower applies (and, with
-// ideal_motors(), moves by) its own request, where the gateway gives it its
-// master's mode whatever the follower was sent, and oppose_master is not
-// modeled.
+// limits.
 //
 // Each period it also publishes the bridge's /hw/status: the states and
 // Driver Station packets it sent, configured, and the exact simulated gateway
@@ -91,7 +93,8 @@ class SimHardware {
   // below 0.01 rps. Position integrates the decayed
   // velocity. Other drive modes (duty cycle, voltage, torque current) are not
   // modeled: the axis keeps its velocity and position. Use the physics
-  // simulator to model them.
+  // simulator to model them. A follower applying its master's mode moves
+  // with its master (above); a neutral one decays as any neutral motor.
   void ideal_motors(bool on = true);
 
   // Feedback. Ages are microseconds before the gateway State sample time;
@@ -198,7 +201,8 @@ class SimHardware {
                             std::string_view device) const;
 
   // Applied outputs after per-node expiry, the gateway's merged-observation
-  // check, omitted-output neutralization and the enabled gate. Inspecting
+  // check, omitted-output neutralization, follower resolution and the
+  // enabled gate. Inspecting
   // outputs never refreshes a request. A PWM output's is nullopt while it
   // sends no pulse, its neutral.
   hardware::MotorRequest applied_motor(std::string_view node,

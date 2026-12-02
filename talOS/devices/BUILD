@@ -121,6 +121,22 @@ cc_test(
     ],
 )
 
+# SimHardware against hardware::Gateway over SimBackend on generated
+# follower groups (REQ-DEV-07, REQ-SAFE-22).
+cc_test(
+    name = "follower_differential_test",
+    size = "small",
+    srcs = ["follower_differential_test.cc"],
+    deps = [
+        ":access",
+        ":testing",
+        "//talOS/configuration",
+        "//talOS/hardware",
+        "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "devices_test",
     size = "small",
