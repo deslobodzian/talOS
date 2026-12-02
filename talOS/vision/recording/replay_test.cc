@@ -334,5 +334,90 @@ TEST_F(ReplayTest,
   EXPECT_EQ(stats.rejections_after["decision_margin"], 1u);
 }
 
+// Replay's RMS is per axis over the truth frames: before from each recorded
+// observation, after from its own re-detection, as sqrt(sum of squared
+// error / frames). Two frames record one image, the robot rendered at
+// (2.25, 2.0) with yaw 0.1 rad, under different truths, so every axis has
+// its own error and the truth's x, y and yaw differ:
+//   frame 1: truth (2.1, 1.55, -0.2), recorded (2.4, 1.15, 0.3)
+//   frame 2: truth (1.8, 1.95, -0.3), recorded (1.7, 2.15, -0.4)
+// Before (exact: no detection involved): x errors 0.3, -0.1 -> sqrt(0.05) =
+// 0.2236; y -0.4, 0.2 -> sqrt(0.1) = 0.3162; yaw 0.5, -0.1 -> sqrt(0.13) =
+// 0.3606. Dividing by frames + 1 gives x 0.1826; x and y swapped, x 0.7159.
+// After, from the render pose: x 0.15, 0.45 -> sqrt(0.1125) = 0.3354; y
+// 0.45, 0.05 -> sqrt(0.1025) = 0.3202; yaw 0.3, 0.4 -> sqrt(0.125) =
+// 0.3536. x and y swapped give x 0.1581 and y 0.5385, the yaw's sign
+// flipped 0.1581: each at least 0.18 away. The re-detection lands within
+// 0.01 of the render on every axis, so the tolerance is 0.03.
+TEST_F(ReplayTest, RmsIsPerAxisAgainstTruthBeforeAndAfter) {
+  // A second tag beside tag 7 makes the re-detection a multi-tag solve: one
+  // tag's yaw here is off by several hundredths of a radian.
+  auto layout = MakeLayout();
+  layout.layout.SetTagPose(
+      kTagId + 1,
+      talos::geometry::SE3<double>(layout.layout.GetTagPose(kTagId)->rotation(),
+                                   Eigen::Vector3d(3.5, 2.5, 0.5)));
+  const auto camera = MakeCamera();
+  std::vector<std::uint8_t> gray(static_cast<std::size_t>(kWidth) * kHeight);
+  field_sim::RenderScratch scratch;
+  ASSERT_GT(field_sim::RenderInstantaneousFieldView(
+                layout.layout, patterns_, camera,
+                field_sim::RobotPoseOnField(2.25, 2.0, 0.1), kTagSize,
+                field_sim::SimRenderOptions{}, &gray, &scratch.detections),
+            0);
+  const Frame frame{0,
+                    0,
+                    0,
+                    MonotonicTime::from_nanos(0),
+                    kWidth,
+                    kHeight,
+                    kWidth,
+                    PixelFormat::kGray8,
+                    std::move(gray)};
+  struct Sample {
+    std::uint64_t capture_ns;
+    TruthRecord truth;
+    double x_m, y_m, yaw_rad;
+  };
+  for (const Sample& sample :
+       {Sample{1'000'000, {2.1, 1.55, -0.2}, 2.4, 1.15, 0.3},
+        Sample{2'000'000, {1.8, 1.95, -0.3}, 1.7, 2.15, -0.4}}) {
+    FrameRecorder::Options opts;
+    opts.output_dir = dir_;
+    opts.sample_hz = 1e12;
+    opts.context.camera = "test_camera";
+    opts.context.width = kWidth;
+    opts.context.height = kHeight;
+    opts.context.intrinsics = camera.intrinsics;
+    opts.context.mounting = {0.0, 0.0, 0.5, 0.0, 0.0, 0.0};
+    opts.context.detector = {.backend = "cpu"};
+    FrameRecord record;
+    record.capture_ns = sample.capture_ns;
+    record.reason = "sampled";
+    record.observation.valid = true;
+    record.observation.x_m = sample.x_m;
+    record.observation.y_m = sample.y_m;
+    record.observation.yaw_rad = sample.yaw_rad;
+    record.truth = sample.truth;
+    // One pair per recorder: its destructor finishes the pair in progress.
+    FrameRecorder recorder{std::move(opts)};
+    ASSERT_TRUE(recorder.Record(frame, record));
+  }
+
+  ReplayStats stats;
+  std::string error;
+  ASSERT_TRUE(
+      ReplayFrames(dir_.string(), layout, DetectorOverrides{}, &stats, &error))
+      << error;
+  ASSERT_EQ(stats.truth_frames, 2u);
+  ASSERT_EQ(stats.valid_after, 2u);
+  EXPECT_NEAR(stats.rms_x_before, std::sqrt(0.05), 1e-9);
+  EXPECT_NEAR(stats.rms_y_before, std::sqrt(0.1), 1e-9);
+  EXPECT_NEAR(stats.rms_yaw_before, std::sqrt(0.13), 1e-9);
+  EXPECT_NEAR(stats.rms_x_after, std::sqrt(0.1125), 0.03);
+  EXPECT_NEAR(stats.rms_y_after, std::sqrt(0.1025), 0.03);
+  EXPECT_NEAR(stats.rms_yaw_after, std::sqrt(0.125), 0.03);
+}
+
 }  // namespace
 }  // namespace talos::vision::recording
