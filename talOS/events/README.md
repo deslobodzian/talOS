@@ -608,7 +608,13 @@ manifest's largest message; never more than `kMaxRecordPayloadBytes`, 1 MiB),
 is skipped: the reader scans to the next record magic whose header and checksum
 validate, and counts what it skipped (`LogReader::damage()`), so one damaged
 record, or a garbage or zero-filled tail left by a power loss, costs only
-itself. `--replay-inputs` warns with the file and byte offsets and, fed
+itself. A scan resumes only at a record that can follow the last one read:
+its `now_ns` not earlier, and its dispatch index the same or later, and 0
+after a 0 (an event loop numbers its dispatches from 1; the bridge's log
+numbers none, every record 0). An intact record of another log that a
+power loss exposed is skipped as damage when it goes back in time or index;
+records carry no session id, so one that does not (in the bridge's log, any
+index-0 record with a later time) is read as this log's. `--replay-inputs` warns with the file and byte offsets and, fed
 from a log with records missing between intact ones, stops before them as
 before a gap ([input replay](#replaying-another-sessions-inputs)); exact
 replay (`ReplayEventLoop`, `--replay`) refuses such a log, and replays a

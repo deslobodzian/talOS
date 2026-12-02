@@ -127,7 +127,8 @@ std::string DescribeGap(const LogGap& gap);
 // reader scans forward for the next RECORD_MAGIC whose header and checksum
 // validate and whose dispatch index and time can follow the last record it
 // returned (one from another log, in disk blocks a power loss exposed,
-// cannot), resumes there, and counts what it skipped in damage(). Bytes
+// cannot when its time or index goes back; log_reader.cc can_follow),
+// resumes there, and counts what it skipped in damage(). Bytes
 // with no intact record after them end the log (truncated()). A record whose
 // payload_bytes exceeds what its source allows (detail::PayloadBounds: its
 // topic's declared message size, else the larger of the manifest's largest

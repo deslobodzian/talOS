@@ -2840,6 +2840,106 @@ TEST(LogCorruption, ScanSkipsAnIntactRecordFromAnotherLog) {
   ::unlink(other.c_str());
 }
 
+// The bridge logs every record with dispatch index 0, so in its log time
+// and that index tell another log's record from its own: an intact record
+// of an earlier bridge log (an earlier now), or of an event loop's log (an
+// index above 0), is not where a scan resumes, for the whole-file and the
+// windowed reader alike.
+// REQ-OPS-12
+TEST(LogCorruption, ScanSkipsAnotherLogsRecordInADispatchZeroLog) {
+  struct Row {
+    const char* name;
+    std::uint64_t foreign_dispatch;
+    std::int64_t foreign_first_ns;
+  };
+  const Row rows[] = {
+      {"an earlier bridge log", 0, 1'000'000},
+      {"a later event loop's log", 5, 9'000'000},
+  };
+  // SEND records only, at `dispatch`, `now` from `first_ns` in steps of
+  // 1000 ns: with dispatch 0, a bridge's log.
+  const auto write = [](const std::string& file, std::uint64_t dispatch,
+                        std::int64_t first_ns) {
+    LogWriter::Options options;
+    options.background = false;
+    LogWriter writer{file, "hardware_node", options};
+    writer.start({}, MonotonicTime::from_nanos(first_ns));
+    for (std::uint64_t k = 0; k < 6; ++k) {
+      const MonotonicTime at = MonotonicTime::from_nanos(
+          first_ns + 1000 * static_cast<std::int64_t>(k));
+      const Context context{
+          .dispatch_index = dispatch, .event_time = at, .now = at};
+      writer.send(context, 0, MakePayload(16, static_cast<int>(k) + 1), 0, k);
+    }
+    writer.flush();
+  };
+  const auto read_bytes = [](const std::string& file) {
+    std::ifstream in{file, std::ios::binary};
+    return std::vector<char>{std::istreambuf_iterator<char>{in},
+                             std::istreambuf_iterator<char>{}};
+  };
+  const auto offsets = [](const std::string& file) {
+    LogReader reader{file};
+    LogReader::Record record;
+    std::vector<std::size_t> found;
+    while (reader.next(record)) found.push_back(record.offset);
+    return found;
+  };
+  for (const Row& row : rows) {
+    SCOPED_TRACE(row.name);
+    const std::string path = TempPath("foreign_bridge_record");
+    const std::string other = TempPath("foreign_bridge_record_source");
+    write(other, row.foreign_dispatch, row.foreign_first_ns);
+    write(path, 0, 2'000'000);
+    const std::vector<char> log = read_bytes(path);
+    const std::vector<char> source = read_bytes(other);
+    const std::vector<std::size_t> own = offsets(path);
+    const std::vector<std::size_t> foreign = offsets(other);
+    ASSERT_EQ(own.size(), 6u);
+    ASSERT_EQ(foreign.size(), 6u);
+    // The other log's last record, after garbage, inserted before this
+    // log's fourth.
+    const std::size_t at = own[3];
+    const std::size_t foreign_bytes = source.size() - foreign.back();
+    const std::vector<char> garbage(16, '\xff');
+    {
+      std::ofstream out{path, std::ios::binary | std::ios::trunc};
+      out.write(log.data(), static_cast<std::streamsize>(at));
+      out.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+      out.write(source.data() + foreign.back(),
+                static_cast<std::streamsize>(foreign_bytes));
+      out.write(log.data() + at, static_cast<std::streamsize>(log.size() - at));
+    }
+
+    const auto expect_own = [&](auto& reader, LogReader::Record& record) {
+      for (std::int64_t k = 0; k < 6; ++k) {
+        SCOPED_TRACE(k);
+        ASSERT_TRUE(reader.next(record));
+        EXPECT_EQ(record.header.dispatch_index, 0u);
+        EXPECT_EQ(record.header.now_ns, 2'000'000 + 1000 * k);
+      }
+      EXPECT_FALSE(reader.next(record));
+      EXPECT_EQ(reader.damage().spans, 1u);
+      EXPECT_EQ(reader.damage().first_offset, at);
+      EXPECT_EQ(reader.damage().skipped_bytes, garbage.size() + foreign_bytes);
+    };
+    {
+      SCOPED_TRACE("LogReader");
+      LogReader reader{path};
+      LogReader::Record record;
+      expect_own(reader, record);
+    }
+    {
+      SCOPED_TRACE("WindowedLogReader");
+      WindowedLogReader reader{path};
+      LogReader::Record record;
+      expect_own(reader, record);
+    }
+    ::unlink(path.c_str());
+    ::unlink(other.c_str());
+  }
+}
+
 // Appends a record whose header checksum is right, as anyone who crafts a
 // log (or a writer that went wrong) can compute it.
 void AppendRecord(const std::string& path, RecordHeader header,
