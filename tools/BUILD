@@ -44,6 +44,9 @@ py_test(
     ],
     data = [
         ":node_name_verdicts",
+        # plan_standalone reads them from the talOS root it is given.
+        "//:.bazelversion",
+        "//:talos.bazelrc",
         "//talOS/configuration:config_parser.h",
         "//talOS/hardware:config.h",
         "//talOS/introspection:names.h",
@@ -56,6 +59,7 @@ py_test(
         "//tools/scaffold_testdata/position_raw_py:golden",
         "//tools/scaffold_testdata/py_localizer:golden",
         "//tools/scaffold_testdata/scaffold_py:golden",
+        "@wrist//:scaffold_files",
     ],
     env = {"NODE_NAME_VERDICTS": "$(rootpath :node_name_verdicts)"},
     legacy_create_init = False,
@@ -67,7 +71,10 @@ py_test(
     # thread; its library runs under TSan in //talOS/configuration:test and
     # :config_fuzz_test.
     tags = ["no_tsan"],  # ~70 resolver starts; single-threaded; see above
-    deps = [":sync_manifest_lib"],
+    deps = [
+        ":sync_manifest_lib",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 # bazel run //tools:new_robot -- <name> --standalone DIR

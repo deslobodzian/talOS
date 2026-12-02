@@ -14,6 +14,8 @@ import tomllib
 import unittest
 from unittest import mock
 
+from python.runfiles import runfiles
+
 from tools import new_subsystem
 
 GOLDEN_FILEGROUP = """
@@ -22,6 +24,29 @@ filegroup(
     name = "golden",
     srcs = glob(["**"]),
     visibility = ["//tools:__pkg__"],
+)
+"""
+
+# examples/wrist_repo/BUILD's last target, which hands its files to
+# test_standalone_matches_wrist_repo_and_exports_module_and_defaults.
+WRIST_FILEGROUP = """
+# The files //tools:new_subsystem_test compares with plan_standalone's
+# output; only this target is not generated.
+filegroup(
+    name = "scaffold_files",
+    srcs = [
+        ".bazelrc",
+        ".bazelversion",
+        "BUILD",
+        "MODULE.bazel",
+        "defaults.toml",
+        "node_test.cc",
+        "testdata/wrist.toml",
+        "wrist.cc",
+        "wrist.h",
+        "wrist_message.fbs",
+    ],
+    visibility = ["@talos//tools:__pkg__"],
 )
 """
 
@@ -971,8 +996,11 @@ class NewSubsystemTest(unittest.TestCase):
         # local_path_override by //examples/external_subsystem), and both C++
         # and Python standalone repos must declare module(name = ...), export
         # defaults.toml with node = "@<name>//:node", and keep :node public.
-        repo_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-        wrist_dir = os.path.join(repo_root, "examples", "wrist_repo")
+        # Both trees come from the runfiles (the test's data), so an edit to
+        # either reruns it.
+        r = runfiles.Create()
+        repo_root = os.path.dirname(r.Rlocation("_main/talos.bazelrc"))
+        wrist_dir = os.path.dirname(r.Rlocation("wrist/MODULE.bazel"))
 
         def read_file(path):
             with open(path, encoding="utf-8") as f:
@@ -1009,10 +1037,13 @@ class NewSubsystemTest(unittest.TestCase):
                 read_file(os.path.join(wrist_dir, ".bazelrc")))
 
             # examples/wrist_repo/BUILD differs only in exposing node_test
-            # publicly for //examples/external_subsystem:wrist_tests and
-            # omitting testdata/neighbor.toml (its test uses Sim::FromToml).
+            # publicly for //examples/external_subsystem:wrist_tests,
+            # omitting testdata/neighbor.toml (its test uses Sim::FromToml)
+            # and ending with the filegroup that hands its files to this
+            # test.
             wrist_build = read_file(os.path.join(wrist_dir, "BUILD"))
-            wrist_build_norm = wrist_build.replace(
+            self.assertTrue(wrist_build.endswith(WRIST_FILEGROUP))
+            wrist_build_norm = wrist_build[:-len(WRIST_FILEGROUP)].replace(
                 "    # Run from the consuming workspace too "
                 "(//examples/external_subsystem).\n"
                 '    visibility = ["//visibility:public"],\n',

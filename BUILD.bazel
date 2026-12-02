@@ -3,8 +3,13 @@ exports_files([
     "REPO.bazel",
 ])
 
-# //tools:sim_sh_test runs it with a stub bazel.
+# //tools:sim_sh_test runs sim.sh with a stub bazel; //tools:new_subsystem_test
+# scaffolds a standalone repository on the other two.
 exports_files(
-    ["sim.sh"],
+    [
+        ".bazelversion",
+        "sim.sh",
+        "talos.bazelrc",
+    ],
     visibility = ["//tools:__pkg__"],
 )
