@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -285,10 +286,18 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     return true;
   };
   // `kind` `name`'s `key` = `channel` takes `owners[pin]`, the holder of
-  // `pin_kind` `pin` ("DIO 18"), unless a device already holds it.
-  const auto claim_pin = [&](auto& owners, std::string_view pin_kind, int pin,
+  // `pin_kind` `pin` ("DIO 18"), unless a device already holds it. One
+  // function for both tables, not a generic lambda: GCC 16 folds the two
+  // instantiations and reports the DIO table's subscript against the PWM one.
+  const auto claim_pin = [&](std::span<PinOwner> owners,
+                             std::string_view pin_kind, int pin,
                              std::string_view kind, std::string_view name,
                              std::string_view key, int channel) -> bool {
+    // Every caller refused an out-of-range channel above, naming its key;
+    // this keeps the index inside the table should one stop doing so.
+    if (pin < 0 || static_cast<std::size_t>(pin) >= owners.size()) {
+      return fail("RoboRIO pin outside its owner table");
+    }
     PinOwner& owner = owners[static_cast<std::size_t>(pin)];
     if (owner.second.empty()) {
       owner = {kind, name};
