@@ -1185,6 +1185,20 @@ anything starts.
 `<output_dir>/<session_id>/manifest.json` says what ran and how each run
 ended (when it is written: [session segments and logs](#session-segments-and-logs)).
 
+- `session_id` (a number), `output_dir` (the session directory,
+  `<output_dir>/<session_id>`), `simulation` (the launch had `--sim`; what
+  [input replay](#replaying-a-session-into-one-node) follows), `start_wall_ns` (wall
+  clock when the manifest is first written, before any member starts) and
+  `end_wall_ns` (wall clock once supervision has ended and every run is
+  reaped; 0 until then, so 0 in a session whose launcher was killed).
+- per node, `name`, `target` (its Bazel label), `binary_path` (the
+  executable started), `log_path` (its first run's event log; empty for the
+  launcher's simulation gateway, which writes none), `log_paths`,
+  `record_count`, `restart_count` ([restarts](#restarts)), `pid`,
+  `exit_code`, `exit_signal` (its last run's, [restarts](#restarts)),
+  `quarantined` and `retry_at_monotonic_ns` ([restarts](#restarts)),
+  `described` (it answered `--describe` in phase one) and
+  `endpoint_mismatch` ([live endpoints](#live-endpoints)).
 - `config_path`: the config, made absolute against the launcher's working
   directory (also in `graph.json`, and passed to every member as `--config`).
 - `hardware_protocol_version`: the hardware protocol of the launcher's build
