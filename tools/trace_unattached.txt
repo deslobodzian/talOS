@@ -7,15 +7,6 @@
 # it, or delete the line); with --base (CI, tools/prepush.sh), so does a line
 # the list at the merge base lacks or a count raised since, so the list only
 # shrinks: attach each tag to the test case that proves its row, or drop it.
-examples/robot_repo/bundle_install_test.py REQ-DEV-30 1
-examples/robot_repo/bundle_install_test.py REQ-OPS-47 1
-examples/robot_repo/bundle_install_test.py REQ-OPS-50 1
-examples/robot_repo/talos_checks/rio_gradlew_test.py REQ-CONTRACT-30 1
-examples/robot_repo/talos_checks/rio_gradlew_test.py REQ-DEV-30 1
-examples/robot_repo/talos_checks/rio_gradlew_test.py REQ-OPS-25 1
-examples/robot_repo/talos_checks/session_report_test.py REQ-DEV-30 1
-examples/robot_repo/talos_checks/session_report_test.py REQ-OPS-16 1
-examples/robot_repo/talos_pin_test.py REQ-DEV-30 1
 studio/bridge/bandwidth_test.py REQ-OPS-23 1
 studio/bridge/describe_test.py REQ-DEV-43 1
 studio/bridge/missing_pages_test.py REQ-DEV-30 1

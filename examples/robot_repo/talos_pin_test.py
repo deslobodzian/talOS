@@ -1,7 +1,7 @@
 """This repository builds talOS the way talOS builds itself.
 
-REQ-DEV-30: a robot repository that depends on talOS through @talos builds
-and tests it. Three things that decide how talOS's code compiles and runs
+A robot repository that depends on talOS through @talos builds and tests
+it. Three things that decide how talOS's code compiles and runs
 belong to the workspace, not to the @talos module, so a dependent repository
 names them itself; each must agree with the talOS that MODULE.bazel's
 override makes @talos:

@@ -1,9 +1,4 @@
-"""@talos//controller_processor/rio:gradlew runs from a dependent robot repo.
-
-REQ-DEV-30 (a robot repository uses talOS only through @talos// labels),
-REQ-OPS-25 (controller addressing and revision stamping),
-REQ-CONTRACT-30 (RoboRIO build revision stamp).
-"""
+"""@talos//controller_processor/rio:gradlew runs from a dependent robot repo."""
 
 import json
 import os
@@ -64,6 +59,8 @@ def _expected_stamp(root):
 
 
 class RioGradlewFromDependentRepoTest(unittest.TestCase):
+    # REQ-DEV-30, REQ-CONTRACT-30: the RoboRIO build runs from a repository
+    # that names it only as @talos//, stamped with @talos's revision.
     def test_stages_from_external_talos_and_forwards_robot_preferences(self):
         gradlew = runfiles.Create().Rlocation(os.environ["RIO_GRADLEW"])
         self.assertTrue(gradlew and os.path.isfile(gradlew), gradlew)

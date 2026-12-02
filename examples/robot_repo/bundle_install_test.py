@@ -1,7 +1,6 @@
 """This repository's bundle installs and runs away from the build that made it.
 
-REQ-DEV-30, REQ-OPS-47, REQ-OPS-50: the bundle a repository depending on
-talOS builds (`//:robot_bundle`, its nodes under @talos's external
+The bundle a repository depending on talOS builds (`//:robot_bundle`, its nodes under @talos's external
 repository name and this repository's) is installed the way the robot gets
 it, with talOS's `deploy.sh install` into a fresh prefix:
 
@@ -182,6 +181,9 @@ def preserve_failure_artifacts(logs_dir, install_output="",
 
 
 class BundleInstallTest(unittest.TestCase):
+    # REQ-DEV-30, REQ-OPS-47: a dependent repository's bundle installs and
+    # describes from the install, and install warns of no member that failed
+    # to run from its installed path.
     def test_installed_bundle_describes_without_the_build(self):
         bundle = location("_main/robot_bundle")
         deploy = location("talos/tools/deploy.sh")
