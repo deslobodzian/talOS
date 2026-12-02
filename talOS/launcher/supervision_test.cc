@@ -503,6 +503,82 @@ TEST(Supervision, LiveEndpointMismatchStopsOnlyANonCriticalMember) {
   std::filesystem::remove_all(options.output_dir);
 }
 
+// A critical member's restart whose live endpoints differ from its probe is
+// only reported: stopping the session, or that member, would take the robot
+// down mid-match. alpha's first run matches its probe; once it is up the
+// config gains `drift = 1` and alpha is killed, so its restart publishes
+// /alpha/event. The session runs on until it is stopped: alpha's manifest
+// entry records the mismatch and one restart, its second run ends by the
+// stop rather than the mismatch, and beta's one run is undisturbed.
+// REQ-CONTRACT-11
+TEST(Supervision, ACriticalMembersRestartThatDiffersIsOnlyReported) {
+  auto options = EndpointOptions("endpoint_drift_restart", false);
+  options.max_restarts = 2;
+  // The bridge and beta run until stopped, so no restart but alpha's spends
+  // the budget.
+  options.binary_overrides["//talOS/bridge:hardware_node"] = WriteStub(
+      "endpoint_drift_restart_hardware", "exec sleep 30\n", "hardware_node");
+  options.binary_overrides["//example/beta:node"] =
+      WriteStub("endpoint_drift_restart_beta", "exec sleep 30\n");
+  const uint64_t session = options.session_id;
+  const std::string config_path = options.config_path;
+  // alpha's constructed run, by its registry row.
+  const auto alpha_pid = [session]() -> pid_t {
+    const auto registry = introspect::RegistryReader::open();
+    if (!registry) return 0;
+    for (const auto& node : registry->nodes()) {
+      if (node.name == "alpha" && node.session_id == session &&
+          (node.flags & introspect::kFlagConstructing) == 0 &&
+          ::kill(static_cast<pid_t>(node.pid), 0) == 0)
+        return static_cast<pid_t>(node.pid);
+    }
+    return 0;
+  };
+  pid_t first = 0;
+  std::string seen;
+  const int status = RunSessionUntil(
+      options,
+      [&](const std::string& live) {
+        if (first == 0) {
+          first = alpha_pid();
+          if (first == 0) return false;
+          auto config = toml::parse_file(config_path);
+          config["subsystems"]["alpha"].as_table()->insert_or_assign("drift",
+                                                                     1);
+          const std::string staged = config_path + ".drift";
+          std::ofstream{staged} << config;
+          std::filesystem::rename(staged, config_path);
+          ::kill(first, SIGKILL);
+          return false;
+        }
+        const pid_t now = alpha_pid();
+        return now != 0 && now != first &&
+               ManifestRuns(live, "alpha").size() == 2 &&
+               ManifestEntry(live, "alpha")
+                       .find("\"endpoint_mismatch\": true") !=
+                   std::string::npos;
+      },
+      seen);
+  // 1 is a session the mismatch stopped (Launcher::CheckEndpoints).
+  EXPECT_NE(status, 1);
+  ASSERT_FALSE(seen.empty()) << "no running session recorded the restart's "
+                                "mismatch";
+  const auto manifest = ReadFile(options.output_dir + "/manifest.json");
+  const auto alpha = ManifestEntry(manifest, "alpha");
+  EXPECT_NE(alpha.find("\"endpoint_mismatch\": true"), std::string::npos)
+      << alpha;
+  EXPECT_NE(alpha.find("\"restart_count\": 1"), std::string::npos) << alpha;
+  const auto runs = ManifestRuns(manifest, "alpha");
+  ASSERT_EQ(runs.size(), 2u) << manifest;
+  // Ended by the session's stop ("stop", or "stop_timeout" under a slow
+  // log sync), not killed for the mismatch.
+  EXPECT_NE(runs[1].find("\"reason\": \"stop"), std::string::npos) << runs[1];
+  const auto beta = ManifestRuns(manifest, "beta");
+  ASSERT_EQ(beta.size(), 1u) << manifest;
+  EXPECT_NE(beta[0].find("\"reason\": \"stop\""), std::string::npos) << beta[0];
+  std::filesystem::remove_all(options.output_dir);
+}
+
 // The same node without drift: its live ends (a publication and a
 // latest-only subscription, which the loop flags and the probe does not)
 // compare equal to its probe's. The session is stopped once a whole
