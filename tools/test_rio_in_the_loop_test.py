@@ -8,17 +8,82 @@ Each scenario's RoboRIO program must start unconfigured: one that restored a
 saved configuration enables on it and refuses the bridge's push of another, so
 the run is refused. The judges of the RoboRIO program's States fail on the
 readings a program without its own Driver Station gate would give.
+
+The module's real-clock reads and sleeps are for CI's rio-in-the-loop job;
+this fast test replaces its `time` with fake_time(), so it reads no real clock
+and waits for nothing (tools/lint_test_time_allowlist.txt's `fast:` lines).
 """
 
 import os
 import signal
 import socket
 import tempfile
+import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from tools import test_rio_in_the_loop as rio
+
+
+def _refuse_to_wait(seconds):
+    raise AssertionError(f"the fast lane waits for nothing: asked to wait "
+                         f"{seconds} s")
+
+
+def fake_time():
+    """The module's `time` in this test: every clock reads one fixed
+    instant, and a wait fails the test. A name of `time` the module starts
+    to use and this lacks fails too."""
+    now_s = 1_000.0
+    return types.SimpleNamespace(
+        CLOCK_MONOTONIC=time.CLOCK_MONOTONIC,
+        CLOCK_BOOTTIME=getattr(time, "CLOCK_BOOTTIME", 7),
+        CLOCK_UPTIME_RAW=getattr(time, "CLOCK_UPTIME_RAW", 8),
+        monotonic=lambda: now_s,
+        monotonic_ns=lambda: int(now_s * 1e9),
+        # Every clock at one instant: the host never slept.
+        clock_gettime=lambda clock: now_s,
+        sleep=_refuse_to_wait)
+
+
+_FAKE_TIME = mock.patch.object(rio, "time", fake_time())
+
+
+def setUpModule():
+    _FAKE_TIME.start()
+
+
+def tearDownModule():
+    _FAKE_TIME.stop()
+
+
+class NoRealClockTest(unittest.TestCase):
+    # REQ-RT-17, REQ-DEV-06: the module reaches the clock only through its
+    # `time`, which this test replaces, so the fast lane reads no real clock
+    # and waits nowhere; a name bound from `time` (`from time import ...`)
+    # would escape the fake.
+    def test_the_module_reaches_time_only_through_the_fake(self):
+        real = {id(value) for value in vars(time).values()
+                if isinstance(value, types.BuiltinFunctionType)}
+        escaped = sorted(name for name, value in vars(rio).items()
+                         if value is time or id(value) in real)
+        self.assertEqual(escaped, [])
+        self.assertEqual(rio.host_sleep_seconds(), 0.0)
+
+    def test_a_wait_fails_the_fast_lane(self):
+        # On the real clock this would wait WPILIB_STARTUP_TIMEOUT.
+        self.assertIsNot(rio.time, time)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        scenario = rio.Scenario(Path(tmp.name), Path(tmp.name),
+                                Path(tmp.name) / "robot.toml")
+        running = mock.MagicMock(pid=101)
+        running.poll.return_value = None
+        with self.assertRaisesRegex(AssertionError, "waits for nothing"):
+            scenario.wait_for("(waiting for config push)", running)
+
 
 CONFIG = """\
 # A comment before the first table.
