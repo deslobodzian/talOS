@@ -96,7 +96,8 @@ py_test(
 # field, binds every motor its parameters name, gives each motor's joint the
 # inertia worked by hand from its parameters (its parts about the axis plus
 # gear² × rotor inertia), carries a scripted-shooter
-# contract the shooter accepts, launches clear of itself, closes each beam
+# contract the shooter accepts, launches clear of itself, steers a swerve
+# module counter-clockwise on a positive steer motor, closes each beam
 # on a piece in its path, and rests still with its beams open and only its
 # wheels on the carpet; the shooter rig feeds every preload to its inlet.
 cc_test(

@@ -7,7 +7,8 @@
 // in its path; at rest on the carpet it stays still, warns nothing, reads its
 // beam breaks open, and touches the carpet with its wheels alone; and the
 // hopper holds its preloads behind a stopped feeder and feeds every one of
-// them to the inlet through a turning one.
+// them to the inlet through a turning one. A positive steer motor turns a
+// swerve module counter-clockwise.
 
 #include <gtest/gtest.h>
 #include <mujoco/mujoco.h>
@@ -738,6 +739,63 @@ TEST(RobotModelSwerveTest, NoseDownTiltKeepsThePreloads) {
     mju_zero(At(d->qvel, 1, dof), 6);
   }
   EXPECT_EQ(OutsideTheHopper(m, d, robot), "");
+}
+
+// The heading of a body's +x axis in the world's x-y plane, CCW+ from above.
+double Heading(const mjData* d, int body) {
+  const mjtNum* frame = At(d->xmat, 9, body);
+  return std::atan2(frame[3], frame[0]);
+}
+
+// REQ-DEV-41: a positive steer motor turns its module counter-clockwise seen
+// from above, the convention the drivetrain code steers by: a module's
+// azimuth is CCW+ from robot forward (talOS/msgs/geometry.fbs
+// SwerveModulePosition) and OptimizeSwerveModule's steer_delta_rad is added
+// to the steer motor's measured angle (talOS/geometry/swerve_module.h). On
+// the flat carpet, every other motor neutral with back-EMF, kSteerVolts on
+// one steer motor for kSteerSteps: its rotor's position rises, and its
+// module's +x axis (the wheel's rolling direction at steer 0), read from the
+// bodies' world orientation and not from the joint, turns CCW relative to the
+// chassis's by more than kTurnRad (measured: 0.72 rad).
+TEST(RobotModelSwerveTest, PositiveSteerTurnsTheModuleCounterClockwise) {
+  constexpr double kSteerVolts = 2.0;
+  constexpr int kSteerSteps = 20;  // 0.1 s
+  constexpr double kTurnRad = 0.1;
+  const Robot& robot = Robots()[0];
+  ASSERT_STREQ(robot.name, "swerve_robot");
+  const std::vector<PlantMotor> motors = Motors(robot);
+  std::unique_ptr<MujocoPlant> plant = Make(robot, "", motors);
+  BindAll(*plant, robot, motors);
+  const mjModel* m = plant->model();
+  const mjData* d = plant->data();
+  std::vector<PlantDrive> drives(motors.size(), PlantDrive{0.0, true});
+  ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
+  for (const std::string_view module : {"front_left", "back_right"}) {
+    SCOPED_TRACE(std::string(module));
+    std::size_t steer = motors.size();
+    for (std::size_t i = 0; i < motors.size(); ++i) {
+      if (motors[i].name == std::string(module) + "_steer") steer = i;
+    }
+    ASSERT_LT(steer, motors.size());
+    const int body =
+        mj_name2id(m, mjOBJ_BODY, (std::string(module) + "_module").c_str());
+    const int chassis = mj_name2id(m, mjOBJ_BODY, "chassis");
+    ASSERT_GE(body, 0);
+    auto relative = [&] {
+      return std::remainder(Heading(d, body) - Heading(d, chassis),
+                            2 * std::numbers::pi);
+    };
+    const double from_rad = relative();
+    const double from_rot = plant->rotor(steer).position_rot;
+    drives[steer] = PlantDrive{kSteerVolts, true};
+    ASSERT_TRUE(plant->Step(kSteerSteps, drives)) << plant->failure();
+    drives[steer] = PlantDrive{0.0, true};
+    EXPECT_GT(plant->rotor(steer).position_rot, from_rot);
+    const double turned_rad = relative() - from_rad;
+    EXPECT_GT(turned_rad, kTurnRad);
+    std::cout << module << " turned " << turned_rad << " rad in "
+              << kSteerSteps * kStepS << " s at " << kSteerVolts << " V\n";
+  }
 }
 
 // REQ-DEV-41: the swerve example passes under a TRENCH of the 2026 field.
