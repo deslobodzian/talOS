@@ -81,20 +81,27 @@ fixture class one of them uses; a `test*` method of a Python
 `unittest.TestCase` class, or that class (above its decorators), as unittest
 collects them (not a module-level or nested function, nor a method of a class
 no TestCase inherits); or a TypeScript `test(`, `it(` or `describe(`. A
-disabled, skipped or compiled-out one holds none: `DISABLED_`, a body opening
-with `GTEST_SKIP()`, an `#if` branch a literal `0`, `false` or `1` rules out
-(a platform guard such as `#ifdef __linux__` compiles on some CI host and
-counts); a unittest `skip`, `skipIf`, `skipUnless` or `expectedFailure` under
-any import alias, on the method, its class or a base class (a `skipIf` /
-`skipUnless` counts only on a literal condition that runs the case or a
-`sys.platform` guard; any other condition fails closed), a first
-`self.skipTest(` or `raise SkipTest` in the method or its class's `setUp` /
-`setUpClass`; `.skip`, `.todo`, an `x` prefix, a `skip` or `todo` option, or a
-call inside a disabled suite (`describe.skip(`, `.skipIf(...)(`); and options
-the tool cannot read (a spread, a variable) fail closed. Comments and string
-literals, raw strings included, are no code. A skip decided at run time inside
-the body (a conditional `GTEST_SKIP()` or `self.skipTest(`, an early return)
-is not seen. A file header, a helper, a note between tests or inside a test's
+disabled, skipped or compiled-out one holds none: `DISABLED_`, a
+`GTEST_SKIP()` that is a statement of the body itself (outside any block,
+condition or preprocessor branch), an `#if` branch a literal `0`, `false` or
+`1` rules out (a platform guard such as `#ifdef __linux__` compiles on some
+CI host and counts); a unittest `skip` or `expectedFailure`, or a `skipIf`,
+`skipUnless` or `pytest.mark.skipif` on a literal condition that skips, under
+any import alias, on the method, its class or a base class, and a
+`self.skipTest(`, `pytest.skip(` or `raise SkipTest` that is a statement of
+the method or its class's `setUp` / `setUpClass` itself (a `with` block's
+included); `.skip`, `.todo`, an `x` prefix, a `skip` or `todo` option of a
+literal true value, a call inside a disabled suite (`describe.skip(`,
+`.skipIf(...)(`) or an `if` branch a literal rules out (`if (false)`); and
+options the tool cannot read (a spread, a variable) fail closed. Comments and
+string literals, raw strings included, are no code. A case whose skip is
+decided at run time (one of those skips under a condition, a loop or a
+preprocessor branch, or a skip condition, option or enclosing `if` that is no
+literal; a `sys.platform` guard counts as running) holds its tags:
+`tools/trace.py --report` marks each such tag, and each row whose every tagged
+case is one, and a SAFE, CONTRACT or P0 row whose every tagged case is one
+counts as untested. An early return is not seen. A file header, a helper, a
+note between tests or inside a test's
 body is not a tag of any test. **[enforced: `tools/trace.py --check`, which
 names why a tag above a case that never runs does not count; the tags it
 counts today though no case holds them are listed in

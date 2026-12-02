@@ -963,8 +963,6 @@ ATTACHED_CC = {
                                 "// REQ-SAFE-01\nTEST(Node, B) {}\n"),
     "after a raw string": ('TEST(Node, A) { auto s = R"x(")x"; }\n'
                            "// REQ-SAFE-01\nTEST(Node, B) {}\n"),
-    "conditional skip": ("// REQ-SAFE-01\nTEST(Node, Neutral) {\n"
-                         "  if (Slow()) GTEST_SKIP();\n}\n"),
 }
 UNATTACHED_PY = {
     "module docstring": ('"""Tests.\n\nREQ-SAFE-01\n"""\n\n\n'
@@ -1019,6 +1017,8 @@ UNATTACHED_TS = {
 ATTACHED_TS = {
     "test": "// REQ-SAFE-01\ntest('x', () => {});\n",
     "skip false": "// REQ-SAFE-01\ntest('x', {skip: false}, () => {});\n",
+    "skip 0": "// REQ-SAFE-01\ntest('x', {skip: 0, todo: ''}, () => {});\n",
+    "if (true)": "if (true) {\n  // REQ-SAFE-01\n  test('x', () => {});\n}\n",
     "other option": "// REQ-SAFE-01\ntest('x', {timeout: 5}, () => {});\n",
     "named callback": "// REQ-SAFE-01\ntest('x', check);\n",
     "after a skipped sibling": ("describe('s', () => {\n"
@@ -1082,11 +1082,6 @@ NEVER_RUN = {
         "a/node_test.py",
         PY_CASE + "    # REQ-SAFE-01\n    @unittest.skipIf(True, 'x')\n"
         "    def test_x(self):\n        pass\n", "always skips"),
-    "skipUnless on an unknown condition": (
-        "a/node_test.py",
-        "import shutil\n" + PY_CASE + "    # REQ-SAFE-01\n"
-        "    @unittest.skipUnless(shutil.which('git'), 'x')\n"
-        "    def test_x(self):\n        pass\n", "cannot evaluate"),
     "def under if False": (
         "a/node_test.py",
         "import unittest\n\nif False:\n    class T(unittest.TestCase):\n\n"
@@ -1154,6 +1149,29 @@ NEVER_RUN = {
         "a/node_test.cc",
         "#if 1\n#else\n// REQ-SAFE-01\nTEST(Node, Neutral) {}\n#endif\n",
         "literal condition"),
+    "skip after a statement": (
+        "a/node_test.cc",
+        "// REQ-SAFE-01\nTEST(Node, Neutral) {\n  Start();\n"
+        "  if (Slow()) { Wait(); }\n#if 1\n#endif\n"
+        "  GTEST_SKIP() << \"later\";\n}\n", "unconditionally"),
+    "skipTest after a statement": (
+        "a/node_test.py",
+        PY_CASE + "    # REQ-SAFE-01\n    def test_x(self):\n"
+        "        self.start()\n        with self.subTest('a'):\n"
+        "            self.skipTest('later')\n", "always runs"),
+    "pytest.skip": (
+        "a/node_test.py",
+        "import pytest\n" + PY_CASE + "    # REQ-SAFE-01\n"
+        "    def test_x(self):\n        pytest.skip('later')\n",
+        "always runs"),
+    "test under if (false)": (
+        "a/node.test.ts",
+        "if (false) {\n  // REQ-SAFE-01\n  test('x', () => {});\n}\n",
+        "`if` on line 1 that never runs"),
+    "test in the else of if (true)": (
+        "a/node.test.ts",
+        "if (true) {\n} else\n  // REQ-SAFE-01\n  test('x', () => {});\n",
+        "never runs"),
     "TEST in a raw string": (
         "a/node_test.cc",
         'const char* k = R"(\n// REQ-SAFE-01\nTEST(Node, Neutral) {}\n)";\n',
@@ -1169,6 +1187,63 @@ NEVER_RUN = {
         "a/node_test.cc",
         "// REQ-SAFE-01\nclass F : public ::testing::Test {};\n"
         "TEST(Other, X) {}\n", "suite of no live"),
+}
+
+
+# Cases that run or skip on a condition decided at run time, each with a tag
+# directly above it: (file, source, a word of the reason --report prints).
+# Each holds its tag, marked as one that may skip.
+MAY_SKIP = {
+    "conditional GTEST_SKIP": (
+        "a/node_test.cc",
+        "// REQ-SAFE-01\nTEST(Node, Neutral) {\n"
+        "  if (Slow()) GTEST_SKIP();\n}\n", "line 3 is conditional"),
+    "GTEST_SKIP in a block": (
+        "a/node_test.cc",
+        "// REQ-SAFE-01\nTEST(Node, Neutral) {\n  if (Slow()) {\n"
+        "    GTEST_SKIP();\n  }\n}\n", "conditional"),
+    "GTEST_SKIP under a build guard": (
+        "a/node_test.cc",
+        "// REQ-SAFE-01\nTEST(Node, Neutral) {\n"
+        "#if defined(__SANITIZE_ADDRESS__)\n  GTEST_SKIP() << \"asan\";\n"
+        "#endif\n}\n", "conditional"),
+    "skipUnless on an unknown condition": (
+        "a/node_test.py",
+        "import shutil\n" + PY_CASE + "    # REQ-SAFE-01\n"
+        "    @unittest.skipUnless(shutil.which('git'), 'x')\n"
+        "    def test_x(self):\n        pass\n", "decided at run time"),
+    "pytest skipif on an unknown condition": (
+        "a/node_test.py",
+        "import pytest\nimport shutil\n" + PY_CASE + "    # REQ-SAFE-01\n"
+        "    @pytest.mark.skipif(not shutil.which('git'), reason='x')\n"
+        "    def test_x(self):\n        pass\n", "decided at run time"),
+    "conditional skipTest": (
+        "a/node_test.py",
+        PY_CASE + "    # REQ-SAFE-01\n    def test_x(self):\n"
+        "        if self.slow():\n            self.skipTest('later')\n",
+        "conditional skip on line 9"),
+    "conditional skip in setUpClass": (
+        "a/node_test.py",
+        PY_CASE + "    @classmethod\n    def setUpClass(cls):\n"
+        "        if cls.slow():\n            raise unittest.SkipTest('x')\n\n"
+        "    # REQ-SAFE-01\n    def test_x(self):\n        pass\n",
+        "setUpClass"),
+    "skip option decided at run time": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('x',\n"
+        "     {skip: GLB ? false : 'unset, set it'},\n     () => {});\n",
+        "`skip` option"),
+    "skip option from a variable": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('x', {skip}, () => {});\n", "`skip` option"),
+    "test under a run-time if": (
+        "a/node.test.ts",
+        "if (process.env.GLB) {\n  // REQ-SAFE-01\n  test('x', () => {});\n"
+        "}\n", "`if` on line 1"),
+    "it inside a describe that may skip": (
+        "a/node.test.ts",
+        "describe('s', {skip: !GLB}, () => {\n  // REQ-SAFE-01\n"
+        "  it('x', () => {});\n});\n", "case on line 1"),
 }
 
 
@@ -1206,6 +1281,53 @@ class TagAttachmentTest(unittest.TestCase):
                 self.assertEqual(found, {False}, text)
                 if why:
                     self.assertIn(why, " ".join(reasons.values()), text)
+
+    # A case whose skip is decided at run time (a host's tool, an
+    # environment variable) holds its tag, which --report marks as one that
+    # may skip; a case that always runs is never marked.
+    def test_a_case_that_may_skip_holds_its_tag_marked(self):
+        for name, (path, text, why) in MAY_SKIP.items():
+            with self.subTest(case=name):
+                may_skip = {}
+                found = {attached for _, _, req_id, attached
+                         in trace.find_tags([path], lambda _: text, {},
+                                            may_skip)
+                         if req_id == "REQ-SAFE-01"}
+                self.assertEqual(found, {True}, text)
+                self.assertIn(why, " ".join(may_skip.values()), text)
+        for path, cases in (("a/node_test.cc", ATTACHED_CC),
+                            ("a/node_test.py", ATTACHED_PY),
+                            ("a/node.test.ts", ATTACHED_TS)):
+            for name, text in cases.items():
+                with self.subTest(path=path, case=name):
+                    may_skip = {}
+                    trace.find_tags([path], lambda _: text, {}, may_skip)
+                    self.assertEqual(may_skip, {}, text)
+
+    # A row the check must verify is not proven by cases that may all skip
+    # at run time; one case that always runs proves it, and --report marks
+    # the row and each such case.
+    def test_a_row_tested_only_by_cases_that_may_skip_fails(self):
+        source = MAY_SKIP["conditional GTEST_SKIP"][1]
+        failures, out = check(tree(**{"talOS/node/node_test.cc": source}))
+        self.assertEqual(failures, 1, out)
+        self.assertIn("REQ-SAFE-01 (P0, SAFE) has tagged tests only on cases "
+                      "that may skip at run time (talOS/node/node_test.cc:1",
+                      out)
+        both = source + ATTACHED_CC["stacked"]
+        files = tree(**{"talOS/node/node_test.cc": both})
+        failures, out = check(files)
+        self.assertEqual(failures, 0, out)
+        self.assertIn("1 tag line(s) on cases that may skip", out)
+        report = io.StringIO()
+        trace.report(sorted(files), lambda p: files.get(p, ""), TODAY, report)
+        self.assertIn("talOS/node/node_test.cc:1 (may skip: GTEST_SKIP() on "
+                      "line 3 is conditional)", report.getvalue())
+        report = io.StringIO()
+        files = tree(**{"talOS/node/node_test.cc": source})
+        trace.report(sorted(files), lambda p: files.get(p, ""), TODAY, report)
+        self.assertIn("REQ-SAFE-01 P0 [component] (every tagged case may "
+                      "skip)", report.getvalue())
 
     # A file-header tag and a free-standing one no longer cover the row: each
     # fails naming its line, and the row they named is untested.
