@@ -4554,6 +4554,46 @@ TEST(Gateway, PositionStepsWithinMotorSpeedOrOnRemoteFeedbackAreNoReset) {
   EXPECT_TRUE(backend.restoring_ids.empty());
 }
 
+// The jump bound at a robot's uptime, with both reads late: a sample taken
+// at most its age before its tick began, to when this tick's feedback was
+// read. The drive motor (sensor_to_mechanism_ratio 6.75) turns at most
+// 250 / 6.75 = 37.04 mechanism rps. Its earlier sample, read 30 ms late in
+// the tick at 1000 ms with a 10 ms age, may have been taken at 990 ms; this
+// tick begins at 1035 ms and reads at 1075 ms, so the interval is 1075 - 990
+// + 20 ms of slack = 105 ms and the bound 3.889 rotations. A step of 3.85 is
+// a fast move, no reset; 3.95 is a reset. The bound is the same at any
+// uptime; measured from the earlier read (1020 ms), from this tick's start
+// or without the age or the slack it falls below 3.85.
+// REQ-SAFE-24
+TEST(Gateway, RotorPositionJumpBoundRunsFromTheEarlierTickToThisRead) {
+  const auto config = SwerveConfig(true);
+  const auto drive = MotorIndex(config, Feedback::kRotor);
+  const uint16_t id = config.motors[drive].id;
+  ASSERT_EQ(config.motors[drive].sensor_to_mechanism_ratio, 6.75);
+  ASSERT_EQ(config.motors[drive].rotor_to_sensor_ratio, 1.0);
+  for (const double step : {3.85, 3.95}) {
+    SCOPED_TRACE(step);
+    FakeBackend backend;
+    Gateway g{config, backend, 1};
+    g.SetClock(LateReadClock);
+    backend.positions[id] = 100;
+    backend.position_ages[id] = 10000;
+    late_read_us = 1030000;
+    g.Tick(1000000, true);
+    ASSERT_TRUE(g.snapshot().motors[drive].valid);
+    backend.positions[id] = 100 + step;
+    backend.position_ages[id] = 0;
+    late_read_us = 1075000;
+    g.Tick(1035000, true);
+    const bool reset = step > 3.9;
+    const auto s = g.snapshot();
+    EXPECT_EQ(s.counters.device_reset_count, reset ? 1u : 0u);
+    EXPECT_EQ(s.motors[drive].valid, !reset);
+    EXPECT_EQ(backend.restoring_ids,
+              reset ? std::vector<uint16_t>{id} : std::vector<uint16_t>{});
+  }
+}
+
 // A sample the gateway invalidates carries zero in every measured field, as
 // one the backend invalidated does: a motor whose position is
 // command_timeout_us old, a masked (unavailable) motor and a gyro whose yaw is
