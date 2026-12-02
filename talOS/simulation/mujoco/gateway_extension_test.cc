@@ -1,8 +1,11 @@
-// REQ-DEV-37: a model that owns the chassis (its root body has a free joint)
-// replaces the analytic chassis, so MujocoGatewayExtension::Configure
-// refuses each analytic chassis key and odometry-error flag, naming it; a
-// welded-root model keeps the analytic chassis and accepts them. The robot
-// starts at the start pose the program resolves.
+// MujocoGatewayExtension's hooks. REQ-DEV-37: a model that owns the chassis
+// (its root body has a free joint) refuses each analytic chassis key and
+// odometry-error flag, naming it, where a welded-root model accepts them; the
+// robot starts at the start pose the program resolves; a refused Configure
+// can be retried, a second one after success cannot; and the hooks survive
+// null optional callbacks and short Counts spans. REQ-DEV-40: the match input
+// is the tick's Driver Station. REQ-DEV-43: PiecesEveryTicks rounds the 50 ms
+// pieces period to the nearest tick, without overflow at its bounds.
 
 #include "talOS/simulation/mujoco/gateway_extension.h"
 
