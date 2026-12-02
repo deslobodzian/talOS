@@ -4,7 +4,8 @@ deploy.sh rejects prefixes that would trigger systemd
 specifier/variable expansion (% or $), rejects unexpected trailing arguments
 in enable-boot/install/rollback, snapshots `previous` before rollback's
 warm-up and graph check, and prints the target `--dry-run` rollback would
-select.
+select. install refuses, with the launcher's reason, a bundle whose
+manifest the bundle's launcher refuses, and its warm-up runs no member of it.
 """
 
 import os
@@ -402,6 +403,94 @@ exit 1
         self.assertEqual(
             calls, ["bootout", "print", "print", "print", "bootstrap"]
         )
+
+    # REQ-OPS-50, REQ-OPS-47: a bundle whose manifest the launcher's --bundle
+    # refuses (no manifest, no string config_path, a path that is absolute
+    # or leaves the bundle, a [studio] without its bridge or webroot) is not
+    # installed: install exits non-zero with the launcher's own reason,
+    # `current` stays and the copy is removed. The warm-up before it runs no
+    # member of such a manifest, so nothing outside the bundle runs either.
+    def test_install_refuses_a_manifest_the_launcher_refuses(self):
+        launcher = runfiles.Create().Rlocation("_main/talOS/launcher/launcher")
+        prefix = os.path.join(self.tmp, "prefix")
+        current = os.path.join(prefix, "current")
+        marks = os.path.join(self.tmp, "marks")
+        os.makedirs(marks)
+        member = (
+            "#!/usr/bin/env bash\n"
+            'touch "$DEPLOY_TEST_MARKS/$(basename "$0")"\n'
+        )
+        outside = os.path.join(self.tmp, "outside")
+        put(outside, member, 0o755)
+        env = dict(os.environ, DEPLOY_TEST_MARKS=marks)
+
+        # Selected first: a bundle with no manifest that a stub run.sh
+        # accepts, so `current` names something a refusal must keep.
+        good = os.path.join(self.tmp, "good")
+        make_stub_bundle(good)
+        proc = self.run_deploy("install", good, "--prefix", prefix, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        selected = os.readlink(current)
+
+        node = ['[[nodes]]', 'name = "alpha"', 'binary = "bin/alpha"']
+        config = 'config_path = "config/robot.toml"'
+        cases = {
+            "no_manifest": (None, "not a talOS bundle"),
+            "no_config_path": (node, "names no config_path"),
+            "config_path_not_string": (
+                ["config_path = 5"] + node, "names no config_path"),
+            "absolute_config_path": (
+                [f'config_path = "{outside}"'] + node,
+                "must be a relative path inside the bundle"),
+            "escaping_config_path": (
+                ['config_path = "config/../../robot.toml"'] + node,
+                "escapes bundle directory"),
+            "absolute_binary": (
+                [config, '[[nodes]]', 'name = "alpha"',
+                 f'binary = "{outside}"'],
+                "must be a relative path inside the bundle"),
+            "escaping_binary": (
+                [config, '[[nodes]]', 'name = "alpha"',
+                 'binary = "bin/../../outside"'],
+                "escapes bundle directory"),
+            "studio_without_webroot": (
+                [config] + node + ['[studio]', 'bridge = "studio/bridge"'],
+                "[studio] needs both `bridge` and `webroot`"),
+            "escaping_studio_webroot": (
+                [config] + node + ['[studio]', 'bridge = "studio/bridge"',
+                                   'webroot = "../webroot"'],
+                "escapes bundle directory"),
+        }
+        for name, (manifest, reason) in cases.items():
+            with self.subTest(case=name):
+                for mark in os.listdir(marks):
+                    os.remove(os.path.join(marks, mark))
+                bundle = os.path.join(self.tmp, name)
+                # run.sh as talos_bundle writes it, on the real launcher.
+                make_stub_bundle(
+                    bundle,
+                    'cd "$(dirname "$0")"\n'
+                    f'exec {shlex.quote(launcher)} --bundle "$PWD" "$@"\n',
+                )
+                put(os.path.join(bundle, "config", "robot.toml"), "[robot]\n")
+                for rel in ("bin/alpha", "studio/bridge"):
+                    put(os.path.join(bundle, rel), member, 0o755)
+                os.makedirs(os.path.join(bundle, "studio", "webroot"))
+                if manifest is not None:
+                    put(os.path.join(bundle, "bundle_manifest.toml"),
+                        "\n".join(manifest) + "\n")
+                proc = self.run_deploy(
+                    "install", bundle, "--prefix", prefix, env=env)
+                out = proc.stdout + proc.stderr
+                self.assertNotEqual(proc.returncode, 0, out)
+                self.assertIn(reason, out)
+                self.assertIn(f"{bundle} not installed", out)
+                self.assertIn(f"; current stays {selected}\n", out)
+                self.assertEqual(os.readlink(current), selected, out)
+                self.assertEqual(
+                    os.listdir(os.path.join(prefix, "bundles")),
+                    [os.path.basename(selected)], out)
+                self.assertEqual(os.listdir(marks), [], out)
 
 
 if __name__ == "__main__":

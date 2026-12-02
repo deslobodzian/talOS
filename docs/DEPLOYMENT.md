@@ -401,7 +401,13 @@ them), and the first `--describe-only` after it 0.4 to 0.5 s idle
 ([BENCH_RESULTS.md](BENCH_RESULTS.md#2026-11-13): DEPLOY-10). A
 member that exits nonzero, or is still running after 60 s (then its process group is killed),
 is a `deploy: warning: warm-up: <name>: ...` line and the command still
-succeeds: the [graph check](#graph-check) that follows judges the members. The warm-up's last line counts what finished, members that
+succeeds: the [graph check](#graph-check) that follows judges the members.
+A `bundle_manifest.toml` the launcher's `--bundle` refuses (none, no string
+`config_path`, a `config_path`, node `binary` or `[studio]` `bridge` or
+`webroot` that is absolute or leaves the bundle, a `[studio]` without both)
+runs no member, so nothing outside the bundle runs: the warm-up warns
+`nothing warmed` and the graph check refuses the bundle with the launcher's
+reason; `current` stays where it was. The warm-up's last line counts what finished, members that
 exited 0 and native libraries whose load returned (failing or not), and
 names each member that did not with how it ended:
 `deploy: warmed 4 of 5 members and 40 of 58 native libraries in 6.2 s; not

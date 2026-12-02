@@ -792,12 +792,16 @@ py_test(
 )
 
 # tools/deploy.sh argument validation, prefix checks, and rollback safety
-# (REQ-OPS-50, REQ-OPS-54) with stub bundles.
+# (REQ-OPS-50, REQ-OPS-54) with stub bundles, and install's refusal of a
+# manifest the real launcher refuses (REQ-OPS-47, REQ-OPS-50).
 py_test(
     name = "deploy_test",
     size = "small",
     srcs = ["deploy_test.py"],
-    data = ["deploy.sh"],
+    data = [
+        "deploy.sh",
+        "//talOS/launcher",
+    ],
     legacy_create_init = False,
     deps = ["@rules_python//python/runfiles"],
 )
