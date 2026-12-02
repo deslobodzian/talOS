@@ -72,7 +72,9 @@ VIOLATIONS = {
                              'bazel_dep(name = "unlisted", version = "1")\n'},
     "layers-src": {"bench/main_processor/arm/arm.cc":
                    '#include "talOS/rtms/ring.h"\n'},
-    "wire-byte-order": {"talOS/protocol/codec.cc":
+    # Not under talOS/: any file there makes layers-src walk talOS's BUILD
+    # files, which the fixture does not have.
+    "wire-byte-order": {"controller_processor/rio/codec.cc":
                         "LittleEndianWriter writer{out};\n"},
     "commissioning": {"bench/main_processor/configuration/robot.toml":
                       "[robot]\ncommissioned = true\n"},
