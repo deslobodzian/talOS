@@ -101,7 +101,12 @@ struct CameraIntrinsics {
     double x = x_dist;
     double y = y_dist;
 
-    // Iterative Newton-Raphson inversion of distortion
+    // Fixed-point iteration, as OpenCV's undistortPoints: divide out the
+    // radial factor and subtract the tangential shift, both evaluated at the
+    // current estimate (no Jacobian). It runs max_iterations steps with no
+    // tolerance test, and converges only where the distortion map is a
+    // contraction (calibration_test's DistortionMatchesOpenCvAcrossTheImage
+    // checks the default 8 against OpenCV to a 1280x800 image's corners).
     for (int iter = 0; iter < max_iterations; ++iter) {
       const double r2 = x * x + y * y;
       const double r4 = r2 * r2;
