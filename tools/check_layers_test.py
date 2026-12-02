@@ -2612,7 +2612,7 @@ TALOS_PY = {
         'from talos._abi import TalosError, lib\n'
         'from talos._messages import Message, message_type\n'
         '__all__ = ["Motor", "TalosError", "Message"]\n'
-        'class Motor:\n    pass\n',
+        'class Motor:\n    def __init__(self):\n        self._handle = 0\n',
     "talOS/python/talos/_abi.py": 'lib = None\n',
     "talOS/python/talos/_messages.py": 'class Message:\n    pass\n',
     "talOS/python/talos/devices.py":
@@ -2631,6 +2631,13 @@ def run_python(robot_files):
     failures = check_layers.run_python_checks(
         sorted(files), files.__getitem__, out=out)
     return failures, out.getvalue()
+
+
+def python_findings(source, path="bench/arm/arm.py"):
+    """The VIOLATION lines run_python prints for one robot file."""
+    _, out = run_python({path: source})
+    return [line for line in out.splitlines()
+            if line.startswith(f"VIOLATION {path}:")]
 
 
 class CheckRobotPythonTest(unittest.TestCase):
@@ -2751,6 +2758,218 @@ class CheckRobotPythonTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 1, out)
                 self.assertIn(said, out)
 
+    # REQ-CONTRACT-15: the reach through an object one step further: a
+    # literal getattr of a state attribute, __getattribute__ and
+    # __getstate__, gc's object walks, a talos subclass's inherited private
+    # field, a same-file factory's talos object and a star import of
+    # importlib, each refused at its own line.
+    def test_a_reach_through_reflection_is_refused_at_its_line(self):
+        node = ("import talos\nclass A:\n"
+                "    def __init__(self, node):\n"
+                "        self.m = talos.Motor(node, 'x')\n"
+                "    def update(self):\n        {}\n")
+        for name, source, line, said in (
+                ("literal getattr of __globals__",
+                 "import talos\n"
+                 'lib = getattr(talos.Node.publish, "__globals__")["lib"]\n',
+                 2, "`__globals__`"),
+                ("literal getattr of __globals__ on a stored object",
+                 node.format('getattr(self.m.publish, "__globals__")'), 6,
+                 "`__globals__`"),
+                ("__getattribute__",
+                 node.format('self.m.__getattribute__("_handle")'), 6,
+                 "`__getattribute__`"),
+                ("__getstate__",
+                 node.format('self.m.__getstate__()["_handle"]'), 6,
+                 "`__getstate__`"),
+                ("gc.get_referents",
+                 "import gc\nimport talos\n"
+                 "gc.get_referents(talos.Node.publish)\n", 3,
+                 "gc.get_referents"),
+                ("a talos subclass's inherited private field",
+                 "import talos\nclass M(talos.Motor):\n"
+                 "    def raw(self):\n        return self._handle\n", 4,
+                 "`_handle`"),
+                ("a same-file factory's object",
+                 "import talos\ndef mk():\n"
+                 "    return talos.Motor(None, 'x')\n"
+                 "m = mk()\nm._handle\n", 5,
+                 "`_handle` of an object this file did not make"),
+                ("star import of importlib",
+                 "from importlib import *\n"
+                 'import_module("._abi", "talos")\n', 1, "import *")):
+            with self.subTest(name):
+                findings = python_findings(source)
+                at = [f for f in findings
+                      if f.startswith(f"VIOLATION bench/arm/arm.py:{line}: ")]
+                self.assertTrue(any(said in f for f in at), findings)
+                self.assertTrue(all("(RULES.md 2 / REQ-CONTRACT-15)" in f
+                                    for f in findings), findings)
+
+    # REQ-CONTRACT-15: what the scan cannot follow is refused, not passed:
+    # the reflective builtins and modules as values or under another name,
+    # computed names on an object it cannot prove is the file's own, run-
+    # time code, the module tables, and talos objects passed through a
+    # lambda, comprehension, decorator, walrus, match, container or format
+    # string.
+    def test_a_construct_the_scan_cannot_follow_is_refused(self):
+        node = ("import talos\nclass A:\n"
+                "    def __init__(self, node):\n"
+                "        self.m = talos.Motor(node, 'x')\n"
+                "    def update(self):\n        {}\n")
+        motor = 'talos.Motor(None, "x")'
+        sub = ("import talos\nclass M(talos.Motor):\n"
+               "    def update(self):\n        {}\n")
+        for name, source, said in (
+                ("getattr aliased", "import talos\ng = getattr\n"
+                 'g(talos.Node.publish, "__globals__")\n', "getattr"),
+                ("gc aliased", "import gc as x\nimport talos\n"
+                 "x.get_referents(talos.Node)\n", "gc.get_referents"),
+                ("gc imported by name",
+                 "from gc import get_referents as r\n", "gc.get_referents"),
+                ("gc passed as a value", "import gc\nimport talos\n"
+                 'getattr(gc, "get_" + "referents")\n', "`gc`"),
+                ("operator.attrgetter", "import operator\nimport talos\n"
+                 f'operator.attrgetter("_handle")({motor})\n', "attrgetter"),
+                ("functools.partial of getattr",
+                 "import functools\nimport talos\n"
+                 "functools.partial(getattr, talos.Node.publish)\n",
+                 "getattr"),
+                ("type(obj).__dict__",
+                 f"import talos\ntype({motor}).__dict__\n", "`__dict__`"),
+                ("object.__getattribute__", "import talos\n"
+                 'object.__getattribute__(talos.Node.publish, "__globals__")'
+                 "\n", "`__getattribute__`"),
+                ("concatenated name",
+                 f'import talos\ngetattr({motor}, "_han" + "dle")\n',
+                 "computed name"),
+                ("getattr of a getattr", node.format(
+                    'getattr(getattr(self, "m"), "_handle")'), "`_handle`"),
+                ("eval", "eval(source)\n", "`eval`"),
+                ("exec", "exec(source)\n", "`exec`"),
+                ("compile", 'compile(source, "x", "exec")\n', "`compile`"),
+                ("globals()", 'globals()["talos"]._abi\n', "`globals`"),
+                ("locals()", "locals()\n", "`locals`"),
+                ("vars()", "vars()\n", "`vars`"),
+                ("__builtins__", '__builtins__.getattr\n', "`__builtins__`"),
+                ("builtins", "import builtins\n", "`builtins`"),
+                ("importlib.util",
+                 "import importlib.util\n", "`importlib.util`"),
+                ("sys.modules of talos",
+                 'import sys\nsys.modules["talos"].lib\n', "talos module"),
+                ("import_module of talos", "import importlib\n"
+                 'importlib.import_module("talos").lib\n', "talos module"),
+                ("__import__ of talos", '__import__("talos").lib\n',
+                 "talos module"),
+                ("import_module of a computed name",
+                 "import importlib\nimportlib.import_module(name)\n",
+                 "computed"),
+                ("ctypes", "import ctypes\n"
+                 "ctypes.CDLL('/usr/lib/libSystem.B.dylib')\n", "`ctypes`"),
+                ("ctypes by name", "from ctypes import cast\n", "`ctypes`"),
+                ("ctypes at run time", 'import importlib\n'
+                 'importlib.import_module("ctypes")\n', "`ctypes`"),
+                ("a C ABI name in a string",
+                 'symbol = "talos_node_publish"\n', "talos_node_publish"),
+                ("a C ABI name in bytes",
+                 "symbol = b'talos_node_publish'\n", "talos_node_publish"),
+                ("a robot method run on a talos object",
+                 "import talos\nclass Peek:\n"
+                 "    def leak(self):\n        return self._handle\n"
+                 f"Peek.leak({motor})\n", "method `leak` through its class"),
+                ("a robot method through an aliased class",
+                 "import talos\nclass Peek:\n"
+                 "    def leak(self):\n        return self._handle\n"
+                 f"P = Peek\nP.leak({motor})\n", "method `leak`"),
+                ("a robot method mapped over talos objects",
+                 "import talos\nclass Peek:\n"
+                 "    def leak(self):\n        return self._handle\n"
+                 f"list(map(Peek.leak, [{motor}]))\n", "method `leak`"),
+                ("the talos module aliased",
+                 "import talos\nx = talos\nx.lib\n",
+                 "talos module `talos` as a value"),
+                ("the talos module reloaded", "import importlib\n"
+                 "from talos import devices\n"
+                 "importlib.reload(devices).lib\n",
+                 "talos module `devices` as a value"),
+                ("a robot method through type()",
+                 "import talos\nclass Peek:\n"
+                 "    def leak(self):\n        return self._handle\n"
+                 f"type(Peek()).leak({motor})\n", "method `leak`"),
+                ("a robot method bound by types.MethodType",
+                 "import types\ntypes.MethodType(len, 1)\n",
+                 "types.MethodType"),
+                ("a talos object given a robot class",
+                 f"import talos\nm = {motor}\nm.__class__ = object\n",
+                 "`__class__`"),
+                ("self outside a method",
+                 "def leak(self):\n    return self._handle\n",
+                 "not a method's own receiver"),
+                ("self of a lambda",
+                 "leak = lambda self: self._handle\n",
+                 "not a method's own receiver"),
+                ("self of a staticmethod", "class Peek:\n    @staticmethod\n"
+                 "    def leak(self):\n        return self._handle\n",
+                 "not a method's own receiver"),
+                ("a talos class patched",
+                 "import talos\ntalos.Motor.leak = len\n",
+                 "assigns `leak` on a talos module or class"),
+                ("a builtin's module", "print.__self__.getattr\n",
+                 "`__self__`"),
+                ("every class", "object.__subclasses__()\n",
+                 "`__subclasses__`"),
+                ("a class attribute holding a talos object",
+                 f"import talos\nclass Holder:\n    m = {motor}\n"
+                 "Holder.m._handle\n", "`_handle`"),
+                ("an own object's attribute holding a talos object",
+                 "import talos\nclass Box:\n    pass\n"
+                 f"class A:\n    def __init__(self):\n"
+                 f"        self._box = Box()\n"
+                 f"        self._box.m = {motor}\n"
+                 "    def f(self):\n        return self._box.m._handle\n",
+                 "`_handle`"),
+                ("a generator",
+                 f"import talos\ndef gen():\n    yield {motor}\n"
+                 "for m in gen():\n    m._handle\n", "`_handle`"),
+                ("an exception", "try:\n    pass\nexcept Exception as e:\n"
+                 "    e._handle\n", "`_handle`"),
+                ("try import", "try:\n    import talos as t\n"
+                 "except ImportError:\n    t = None\nt._abi\n",
+                 "`talos._abi`"),
+                ("lambda", f"import talos\n(lambda: {motor})()._handle\n",
+                 "`_handle`"),
+                ("comprehension",
+                 f"import talos\n[m._handle for m in [{motor}]]\n",
+                 "`_handle`"),
+                ("decorator", "import talos\ndef wrap(fn):\n"
+                 f"    return {motor}\n@wrap\ndef f():\n    pass\nf._handle\n",
+                 "`_handle`"),
+                ("walrus", f"import talos\nif (m := {motor}):\n"
+                 "    m._handle\n", "`_handle`"),
+                ("match capture", f"import talos\nmatch {motor}:\n"
+                 "    case m:\n        m._handle\n", "`_handle`"),
+                ("match keyword pattern", f"import talos\nmatch {motor}:\n"
+                 "    case object(_handle=h):\n        pass\n", "`_handle`"),
+                ("container", f"import talos\nbox = []\nbox.append({motor})\n"
+                 "box[0]._handle\n", "`_handle`"),
+                ("format string",
+                 f'import talos\n"{{0._handle}}".format({motor})\n',
+                 "format field"),
+                ("a talos subclass's super()",
+                 sub.format("super()._handle"), "`_handle`"),
+                ("a talos subclass's type(self)",
+                 sub.format("type(self)._handle"), "`_handle`"),
+                ("a talos subclass writing a talos private field",
+                 sub.format("self._handle = 0"), "`_handle`"),
+                ("a talos subclass's computed getattr",
+                 sub.format("getattr(self, name)"), "computed name"),
+                ("a function's default values",
+                 node.format("self.m.publish.__defaults__"),
+                 "`__defaults__`")):
+            with self.subTest(name):
+                findings = python_findings(source)
+                self.assertTrue(any(said in f for f in findings), findings)
+
     # REQ-CONTRACT-15: the public API passes, as do the robot's own private
     # names, its own relative imports and talOS' own files.
     def test_the_public_talos_api_passes(self):
@@ -2769,11 +2988,27 @@ class CheckRobotPythonTest(unittest.TestCase):
                 "        self._state = Local()\n"
                 "        self._state._phase, Local._count, type(self)\n"
                 "class Local:\n    _count = 0\n"
-                "import ctypes, importlib, sys\n"
-                "lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')\n"
-                "lib._dyld_image_count()\n"
+                "    def __init__(self):\n        self._phase = 0\n"
+                "    def step(self):\n        return self._phase\n"
+                "class Child(Local):\n"
+                "    def step(self):\n"
+                "        return Local.step(self) + self._phase\n"
+                "Local().step(), Child()._phase\n"
+                "import importlib, sys\n"
                 "sys.modules['numpy'], importlib.import_module('numpy')\n"
-                "importlib.import_module('._x', 'arm')\n",
+                "importlib.import_module('._x', 'arm')\n"
+                "class Turns(talos.Motor):\n"
+                "    def __init__(self, node):\n"
+                "        super().__init__(node, 'm')\n"
+                "        self._turns = 0\n"
+                "    def update(self):\n"
+                "        self._turns += 1\n"
+                "        return self._turns\n"
+                "import gc\ngc.disable()\ngc.collect()\n"
+                "def fields(sim, Status):\n"
+                "    mtype = talos.message_type(Status)\n"
+                "    cur = sim.latest(Status, '/hw/status')\n"
+                "    return {f: getattr(cur, f) for f in mtype.fields}\n",
             "talOS/python/other.py": "from talos._abi import lib\n"})
         self.assertEqual(failures, 0, out)
         self.assertIn("Python talos API check passed (1 robot Python", out)
