@@ -547,7 +547,8 @@ TEST_F(RecorderTest, PngHoldsEachFormatsGrayThroughItsStride) {
     std::array<int, 8> gray{};
     for (int y = 0; y < 2; ++y) {
       for (int x = 0; x < 4; ++x) {
-        gray[static_cast<std::size_t>(y * 4 + x)] = png.at<std::uint8_t>(y, x);
+        gray[static_cast<std::size_t>(y) * 4 + static_cast<std::size_t>(x)] =
+            png.at<std::uint8_t>(y, x);
       }
     }
     EXPECT_EQ(gray, rows[i].gray);

@@ -285,7 +285,8 @@ TEST(RigShot, LaunchesAtTheShootersSpeedAndFliesUnderGravityAlone) {
         for (int j = 0; j < m->njnt; ++j) {
           const double* p = d->qpos + m->jnt_qposadr[j];
           if (m->jnt_type[j] == mjJNT_FREE &&
-              mju_dist3(p, d->site_xpos + 3 * exit) < 1e-6) {
+              mju_dist3(p, d->site_xpos +
+                               static_cast<std::ptrdiff_t>(3) * exit) < 1e-6) {
             flight.joint = j;
             flight.body = m->jnt_bodyid[j];
           }
@@ -298,7 +299,8 @@ TEST(RigShot, LaunchesAtTheShootersSpeedAndFliesUnderGravityAlone) {
           std::copy(v, v + 3, flight.v0.begin());
           flight.launched_s = d->time;
           flight.flying = true;
-          const double* axis = d->site_xmat + 9 * exit;
+          const double* axis =
+              d->site_xmat + static_cast<std::ptrdiff_t>(9) * exit;
           const double speed = mju_norm3(v);
           const double w = d->qvel[flywheel_dof];
           EXPECT_GT((v[0] * axis[0] + v[1] * axis[3] + v[2] * axis[6]) / speed,
