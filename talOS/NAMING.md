@@ -73,7 +73,10 @@ regardless of `--allow-graph-errors`). Under
 `[robot] require_target_coverage` (which `commissioned = true` sets) it also
 rejects a node whose hardware request carries the `untargeted_outputs`
 attribute (its constructor called `talos::AllowUntargetedOutputs`, so its
-outputs drive with no live target; REQ-SAFE-42). Independently
+outputs drive with no live target; REQ-SAFE-42), and a node that reads a
+target envelope at a name other than a lane of its own (a `remap` moved its
+`Target`'s lane, which no policy or coverage can then judge; a warning
+without that coverage). Independently
 of the lint, which `--allow-graph-errors` overrides (accepted only with
 `--sim`; [launcher](launcher/README.md#two-phases)), a node's `publish` and
 `publish_bytes` (C++, or Python through `talOS/node_api`) refuse any topic

@@ -496,6 +496,38 @@ std::vector<naming::Diagnostic> LintParameterKeys(
   return findings;
 }
 
+std::vector<naming::Diagnostic> LintRemapEntries(
+    const config::RobotConfig& robot_config,
+    const std::vector<NodeDescription>& described) {
+  std::vector<naming::Diagnostic> findings;
+  for (const auto& node : described) {
+    if (!node.answered || node.roster_name == kHardwareNodeName) continue;
+    const toml::table* table = robot_config.GetSubsystemTable(node.roster_name);
+    const toml::table* remap =
+        table != nullptr ? (*table)["remap"].as_table() : nullptr;
+    if (remap == nullptr) continue;
+    for (const auto& [key, value] : *remap) {
+      const auto* to = value.as_string();
+      if (to == nullptr) continue;
+      std::string topic = to->get();
+      if (!topic.starts_with('/')) topic = "/" + node.roster_name + "/" + topic;
+      const bool used = std::ranges::any_of(
+          node.declared.sources, [&topic](const naming::SourceShape& source) {
+            return source.kind != event::SourceKind::TIMER &&
+                   source.name == topic;
+          });
+      if (used) continue;
+      findings.push_back(
+          {naming::Severity::WARNING, node.roster_name,
+           "remap entry '" + std::string{key.str()} + "' = '" + to->get() +
+               "' changes no topic: the node opens nothing at " + topic +
+               ", so it opens no topic named '" + std::string{key.str()} +
+               "'; fix the key or delete the entry"});
+    }
+  }
+  return findings;
+}
+
 std::vector<naming::Diagnostic> LintPythonActuatorPeriods(
     const config::RobotConfig& robot_config,
     const std::vector<NodeDescription>& described) {

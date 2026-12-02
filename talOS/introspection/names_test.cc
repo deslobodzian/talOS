@@ -596,6 +596,90 @@ std::vector<Diagnostic> About(const std::vector<Diagnostic>& diagnostics,
   return out;
 }
 
+// A talos::Target's lane as its node's --describe reports it: an optional
+// read of a TargetEnvelope schema, at whatever name the node resolved
+// `target/<source>` to (a remap can move it).
+SourceShape LaneRead(std::string name) {
+  SourceShape shape = Watcher(std::move(name), 32, kSourceFlagOptional);
+  shape.schema = "talos.TargetEnvelope<lift.LiftTarget>";
+  shape.schema_hash = 0x1234;
+  return shape;
+}
+
+// Coverage judges the lanes the consumer reads, as its describe reports
+// them, not the names its policy would give them: a remap that moved
+// lift's teleop lane leaves the teleop mode uncovered although
+// /lift/target/teleop, which lift no longer reads, has a writer. A Target
+// lane read under a name that is not its own is a finding of its own, an
+// error under coverage and a warning without, since neither its policy nor
+// its writer can be judged; it is not "no target lane" either. The same
+// graph without the remap passes.
+// REQ-CONTRACT-09, REQ-SAFE-41
+TEST(LintGraph, CoverageJudgesTheLanesTheConsumerReads) {
+  const TargetSources sources{{"lift", {"teleop", "auto"}}};
+  const TargetModeSources modes{
+      {"lift", {{"teleop", {"teleop"}}, {"autonomous", {"auto"}}}}};
+  const auto graph = [](std::vector<SourceShape> lift_reads) {
+    lift_reads.push_back(
+        Sender(HardwareRequestTopic("lift"), 32, kSourceFlagHardwareRequest));
+    return std::vector<NodeShape>{
+        {"hardware_node",
+         "//talOS/bridge:hardware_node",
+         {Watcher(HardwareRequestTopic("lift"))},
+         /*hardware_bridge=*/true},
+        {"lift", "//robot/lift:node", std::move(lift_reads)},
+        {"teleop", "//robot/teleop:node", {Sender("/lift/target/teleop")}},
+        {"auto", "//robot/auto:node", {Sender("/lift/target/auto")}},
+    };
+  };
+
+  const auto plain =
+      graph({LaneRead("/lift/target/teleop"), LaneRead("/lift/target/auto")});
+  const auto clean = LintGraph(plain, sources, modes, true);
+  EXPECT_FALSE(HasError(clean)) << Describe(clean);
+  EXPECT_TRUE(About(clean, "lift").empty()) << Describe(clean);
+
+  const auto moved = graph(
+      {LaneRead("/lift_left/target/teleop"), LaneRead("/lift/target/auto")});
+  const auto required = LintGraph(moved, sources, modes, true);
+  const auto lift = About(required, "lift");
+  EXPECT_TRUE(std::any_of(lift.begin(), lift.end(),
+                          [](const Diagnostic& d) {
+                            return d.severity == Severity::ERROR &&
+                                   Names(d.message, "teleop") &&
+                                   Names(d.message, "/lift/target/teleop");
+                          }))
+      << "teleop is uncovered" << Describe(required);
+  EXPECT_TRUE(std::any_of(lift.begin(), lift.end(),
+                          [](const Diagnostic& d) {
+                            return d.severity == Severity::ERROR &&
+                                   Names(d.message, "/lift_left/target/teleop");
+                          }))
+      << "the moved lane is refused" << Describe(required);
+
+  const auto development = LintGraph(moved, sources, modes, false);
+  const auto* warned = Find(development, Severity::WARNING, "lift");
+  ASSERT_NE(warned, nullptr) << Describe(development);
+  EXPECT_TRUE(Names(warned->message, "/lift_left/target/teleop"))
+      << Describe(development);
+  EXPECT_EQ(Find(development, Severity::ERROR, "lift"), nullptr)
+      << Describe(development);
+
+  // Every lane moved: lift still consumes targets, so coverage judges it,
+  // and it is not told that it reads no lane of its own.
+  const auto all_moved = graph({LaneRead("/lift_left/target/teleop"),
+                                LaneRead("/lift_left/target/auto")});
+  const auto everything = LintGraph(all_moved, sources, modes, true);
+  long uncovered = 0;
+  for (const auto& d : About(everything, "lift")) {
+    EXPECT_EQ(d.message.find("reads no target lane"), std::string::npos)
+        << d.ToString();
+    if (d.message.find("target coverage required") != std::string::npos)
+      ++uncovered;
+  }
+  EXPECT_EQ(uncovered, 2) << Describe(everything);
+}
+
 // A node that opted out of the flush's live-target gate drives on
 // robot_enabled alone: the lint names it, a warning while the graph does not
 // require target coverage and an error while it does (commissioned = true

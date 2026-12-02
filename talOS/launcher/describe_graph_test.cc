@@ -669,6 +669,39 @@ node = "//example/legacy:node"
             naming::Severity::WARNING);
 }
 
+// A remap entry whose key names no topic the node opens changes nothing,
+// silently: the launcher warns, naming the subsystem and the key. An entry
+// that moved a topic (its target appears among the described ends,
+// absolute or relative to the node) is no finding.
+// REQ-CONTRACT-09
+TEST(DescribeGraphUnitTest, ARemapEntryThatChangesNoTopicIsWarned) {
+  const auto cfg = config::ParseRobotConfigString(R"(
+[robot]
+period_us = 10000
+[subsystems.lift]
+node = "//example/lift:node"
+[subsystems.lift.remap]
+"target/teleop" = "/lift_left/target/teleop"
+"status" = "state/main"
+"state/typo" = "state/other"
+)");
+  NodeDescription lift{
+      .roster_name = "lift", .target = "//example/lift:node", .answered = true};
+  lift.declared.sources = {
+      MakeSource(event::SourceKind::WATCHER, "/lift_left/target/teleop"),
+      MakeSource(event::SourceKind::SENDER, "/lift/state/main"),
+  };
+  const auto findings = LintRemapEntries(cfg, {lift});
+  ASSERT_EQ(findings.size(), 1u);
+  EXPECT_EQ(findings[0].severity, naming::Severity::WARNING);
+  EXPECT_EQ(findings[0].subject, "lift");
+  EXPECT_NE(findings[0].message.find("'state/typo'"), std::string::npos)
+      << findings[0].message;
+
+  lift.answered = false;
+  EXPECT_TRUE(LintRemapEntries(cfg, {lift}).empty());
+}
+
 void WriteExecutableStub(const std::filesystem::path& path,
                          std::string_view script) {
   std::ofstream out{path, std::ios::binary | std::ios::trunc};

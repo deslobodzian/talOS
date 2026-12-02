@@ -265,9 +265,12 @@ process and the bridge. Each `get()` records the selected source in the node's
 live registry row, which is how Studio's system view shows who drives each
 subsystem. A missing optional policy lane remains a warning. With
 `[robot] require_target_coverage = true` (default: `commissioned`'s value), every described
-subsystem that reads its own target lanes must have at least one writer among
-each nonempty Driver Station mode's policy sources; missing coverage is a graph
-error naming the subsystem, mode, and lanes. `commissioned = true` requires
+subsystem that reads target lanes must, in each nonempty Driver Station mode,
+read at least one of that mode's policy lanes, as its `--describe` reports it,
+that has a writer; missing coverage is a graph error naming the subsystem,
+mode, and lanes. A `Target` lane a `remap` moved off
+`/<subsystem>/target/<source>` covers nothing and is itself an error there
+(a warning without coverage). `commissioned = true` requires
 target coverage as `require_target_coverage = true` does (the config file's
 `commissioned`, not `--sim`'s in-memory one), and config load refuses it
 beside an explicit `require_target_coverage = false`; a subsystem with no

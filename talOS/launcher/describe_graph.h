@@ -98,6 +98,17 @@ std::vector<naming::Diagnostic> LintParameterKeys(
     const std::vector<NodeDescription>& described,
     const std::string& config_path = {});
 
+// One warning per `[subsystems.<name>.remap]` entry that changed no topic of
+// that subsystem's node: the topic it maps to (a relative value under
+// `/<name>/`, as the node resolves it) is none of the ends the node's
+// --describe reports, so its key names no topic the node opens (a
+// misspelled key, or a topic the node no longer uses). A subsystem whose node
+// did not answer is not checked. A `remap` that is not a table, or an entry
+// that is not a string, is not judged here.
+std::vector<naming::Diagnostic> LintRemapEntries(
+    const config::RobotConfig& robot_config,
+    const std::vector<NodeDescription>& described);
+
 // The shortest period_us of a Python node that owns actuators
 // (docs/METHODOLOGY.md §10): a Python update() carries the interpreter's and
 // its garbage collector's jitter, which a faster actuator loop cannot absorb.

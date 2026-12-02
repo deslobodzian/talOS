@@ -230,6 +230,16 @@ is not checked either, which is a warning, and while any such node exists
 every finding is a warning. Probes run with the session's `--sim`, so a key a
 node reads only in simulation is unread on the robot.
 
+## Remap entries
+
+A `[subsystems.<name>.remap]` entry renames a topic its node opens. After
+phase one the launcher checks each string entry against that node's describe
+(`LintRemapEntries`): an entry whose target (a relative one under `/<name>/`)
+is none of the node's ends changed nothing, since its key names no topic the
+node opens, and is a warning naming the subsystem and the key. A subsystem
+whose node did not answer is not checked. Remapping a `Target`'s lane is a
+graph finding of its own ([NAMING.md](../NAMING.md#topics)).
+
 ## Python actuator periods
 
 A Python node adds its interpreter's and garbage collector's jitter to every

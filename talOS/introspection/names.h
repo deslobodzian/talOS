@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "talOS/events/manifest.h"
+#include "talOS/schema/identity.h"
 
 namespace talos::introspect::naming {
 
@@ -625,8 +626,10 @@ inline constexpr std::size_t kMaxOperatorToActuatorHops = 2;
 // hardware request but reads no target lane of its own, a node whose hardware
 // request is marked untargeted_outputs, or an operator producer whose shortest
 // path to an actuator owner exceeds kMaxOperatorToActuatorHops node hops).
-// Required coverage additionally rejects a target-consuming subsystem with no
-// producer for a nonempty mode policy, and makes untargeted_outputs an error.
+// Required coverage additionally rejects a target-consuming subsystem that, in
+// a nonempty mode, reads no policy lane of that mode that has a writer, and
+// makes untargeted_outputs and a Target lane read off its own name (a remap
+// moved it) errors; without it the latter is a warning.
 // Timers are skipped: their names are labels, not topics.
 // A subsystem absent from target_sources is not lane-checked.
 inline std::vector<Diagnostic> LintGraph(
@@ -914,6 +917,39 @@ inline std::vector<Diagnostic> LintGraph(
     }
   }
 
+  // A node's target-lane reads as its describe reports them, which is where
+  // its talos::Targets resolved `target/<source>`: a lane of its own by
+  // name, or any read of a TargetEnvelope schema. A [subsystems.<name>.remap]
+  // entry can move a Target's lane off `/<node>/target/<source>`; such a
+  // read is judged by neither the lane policy nor coverage, which name
+  // lanes by subsystem and source, so it is a finding of its own.
+  const auto own_lane = [](const NodeShape& node, const SourceShape& s) {
+    return IsTargetLane(s.name) && detail::Segments(s.name)[0] == node.name;
+  };
+  const auto lane_read = [&own_lane](const NodeShape& node,
+                                     const SourceShape& s) {
+    return IsReader(s.kind) && !s.observer() &&
+           (own_lane(node, s) || !schema::EnvelopeInner(s.schema).empty());
+  };
+  for (const auto& node : nodes) {
+    for (const auto& source : node.sources) {
+      if (!lane_read(node, source) || own_lane(node, source)) continue;
+      std::string message =
+          "reads a target envelope at " + source.name +
+          ", which is not a lane of its own (/" + node.name +
+          "/target/<source>): a remap moved a talos::Target's lane, so its "
+          "target policy, its writer and target coverage cannot judge it; "
+          "remove the entry from [subsystems." +
+          node.name + ".remap]";
+      if (require_target_coverage)
+        message +=
+            "; [robot] require_target_coverage (which commissioned = true "
+            "sets) refuses it";
+      add(require_target_coverage ? Severity::ERROR : Severity::WARNING,
+          node.name, std::move(message));
+    }
+  }
+
   // The devices flush drives a node's outputs only in a tick in which one of
   // its talos::Targets returned a target (REQ-SAFE-41), unless its
   // constructor lifted that gate (REQ-SAFE-42). Either is a finding about the
@@ -940,13 +976,11 @@ inline std::vector<Diagnostic> LintGraph(
           node.name, std::move(message));
       continue;
     }
-    // Its own lanes only: a node's Target reads no other subsystem's.
-    const bool reads_a_lane = std::any_of(
-        node.sources.begin(), node.sources.end(),
-        [&node](const SourceShape& s) {
-          return IsReader(s.kind) && !s.observer() && IsTargetLane(s.name) &&
-                 detail::Segments(s.name)[0] == node.name;
-        });
+    // Its own lanes, or a Target lane a remap moved (reported above): a
+    // node's Target reads no other subsystem's lane.
+    const bool reads_a_lane =
+        std::any_of(node.sources.begin(), node.sources.end(),
+                    [&](const SourceShape& s) { return lane_read(node, s); });
     if (!reads_a_lane)
       add(Severity::WARNING, node.name,
           "writes " + request->name +
@@ -956,36 +990,50 @@ inline std::vector<Diagnostic> LintGraph(
               "returns");
   }
 
+  // A mode is covered when the consumer reads one of its policy lanes, as
+  // its describe reports, and that lane has a writer: a lane it does not
+  // read (a remap moved it) covers nothing, whoever writes it.
   if (require_target_coverage) {
     for (const auto& node : nodes) {
       const bool consumes_targets =
           std::any_of(node.sources.begin(), node.sources.end(),
-                      [&node](const SourceShape& source) {
-                        return IsReader(source.kind) && !source.observer() &&
-                               IsTargetLane(source.name) &&
-                               detail::Segments(source.name)[0] == node.name;
-                      });
+                      [&](const SourceShape& s) { return lane_read(node, s); });
       if (!consumes_targets) continue;
       const auto policy = target_mode_sources.find(node.name);
       if (policy == target_mode_sources.end()) continue;
+      const auto reads = [&node, &own_lane](const std::string& lane) {
+        return std::any_of(node.sources.begin(), node.sources.end(),
+                           [&](const SourceShape& s) {
+                             return IsReader(s.kind) && !s.observer() &&
+                                    own_lane(node, s) && s.name == lane;
+                           });
+      };
       for (const auto& [mode, sources] : policy->second) {
         if (sources.empty()) continue;
-        bool has_writer = false;
+        bool covered = false;
         std::vector<std::string> lanes;
+        std::vector<std::string> unread;
         for (const auto& source : sources) {
           lanes.push_back(detail::JoinTargetLane(node.name, source));
+          if (!reads(lanes.back())) {
+            unread.push_back(lanes.back());
+            continue;
+          }
           const auto topic = std::find_if(topics.begin(), topics.end(),
                                           [&lanes](const TopicFacts& facts) {
                                             return facts.name == lanes.back();
                                           });
-          has_writer =
-              has_writer || (topic != topics.end() && !topic->writers.empty());
+          covered =
+              covered || (topic != topics.end() && !topic->writers.empty());
         }
-        if (!has_writer) {
-          add(Severity::ERROR, node.name,
-              "target coverage required for mode '" + mode +
-                  "', but none of its policy lanes has a writer: " +
-                  join(lanes));
+        if (!covered) {
+          std::string message = "target coverage required for mode '" + mode +
+                                "', but none of its policy lanes is both "
+                                "read by it and written: " +
+                                join(lanes);
+          if (!unread.empty())
+            message += " (it does not read " + join(unread) + ")";
+          add(Severity::ERROR, node.name, std::move(message));
         }
       }
     }
