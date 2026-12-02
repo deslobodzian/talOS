@@ -1411,19 +1411,45 @@ cc_test(
     ],
 )
 
-# Adversarial boundary tests for bundle loading, pipes, probes, watchdog
-# intervals, JSON UTF-8 escaping, and CLI numeric flag validation.
+cc_library(
+    name = "launcher_adversarial_test_support",
+    testonly = True,
+    hdrs = ["launcher_adversarial_test_support.h"],
+    deps = ["@googletest//:gtest"],
+)
+
+# Adversarial boundary tests in process: bundle loading, watchdog intervals,
+# a probe's timeout bound and JSON UTF-8 escaping.
 cc_test(
     name = "launcher_adversarial_test",
     size = "small",
     srcs = ["launcher_adversarial_test.cc"],
-    data = [":launcher"],
-    env = {"TALOS_LAUNCHER": "$(rlocationpath :launcher)"},
     deps = [
         ":describe_graph",
+        ":launcher_adversarial_test_support",
         ":launcher_lib",
         ":roster",
         ":session",
+        "//talOS/introspection:describe",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# Adversarial boundary tests that spawn processes: SpawnProcess and its
+# guardian's pipes, a probe with a closed stop descriptor, and the launcher
+# binary's numeric flag validation. Every case forks (docs/TESTING.md §2).
+cc_test(
+    name = "launcher_adversarial_process_test",
+    size = "small",
+    srcs = ["launcher_adversarial_process_test.cc"],
+    data = [":launcher"],
+    env = {"TALOS_LAUNCHER": "$(rlocationpath :launcher)"},
+    tags = ["integration"],
+    deps = [
+        ":describe_graph",
+        ":launcher_adversarial_test_support",
+        ":launcher_lib",
+        ":roster",
         ":spawn",
         "//talOS/introspection:describe",
         "@googletest//:gtest_main",
