@@ -745,7 +745,14 @@ out and less than `Gateway::kRepeatSendFailureWindowUs`, 2 s, after its last
 restore ended) is re-isolated on that retry and restored again only after its
 backoff, which doubles, without a global fault; a failure after a driving
 send went out, or 2 s or more after its restore ended, is a first failure
-again. Repeat failures do not count as `apply_failure_count`, and the motor
+again. So neither of these backs off, and each restore re-sends the
+chain's configuration over CAN: a motor whose driving sends alternate
+between failing and going out is restored after every failure (every
+fourth tick when a restore takes one tick: it starts on the tick after the
+failure, ends on the next, the tick after that drives, and the next send
+fails), and a device that resets again and again is restored after every
+reset, since a reset restarts its backoff and is restored at once.
+Repeat failures do not count as `apply_failure_count`, and the motor
 is invalid in every State but those read between a restore's end and the
 next send's failure, its demands counting in `neutralized_motor_count`.
 

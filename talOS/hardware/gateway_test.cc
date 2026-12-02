@@ -5110,6 +5110,50 @@ TEST(Gateway, RepeatSendFailureWindowEndsExactlyAtItsLength) {
   }
 }
 
+// A send failure after a driving send of the motor went out is a first
+// failure, restored on the next tick, however recently its last restore
+// ended. So a motor whose driving sends alternate between failing and going
+// out never backs off: each failure (1 ms, then every 20 ms) is isolated,
+// restored on the next tick, masked in the tick that restore ends, and
+// drives once more on the tick after, so a restore starts every fourth tick.
+// REQ-SAFE-23: a device-local apply failure neutralizes only its motor chain
+TEST(Gateway, ASendFailureAfterADrivingSendWentOutRestoresAtOnce) {
+  class AlternatingBackend : public FakeBackend {
+   public:
+    bool Apply(std::span<const MotorRequest> requests) override {
+      const bool ok = FakeBackend::Apply(requests);
+      for (const auto& r : requests) {
+        if (r.id == motor && r.mode != Mode::kNeutral &&
+            driving_sends++ % 2 == 0)
+          apply_failed.push_back(r.id);
+      }
+      return ok;
+    }
+    uint16_t motor{};
+    uint64_t driving_sends{};
+  };
+  AlternatingBackend backend;
+  const auto config = SwerveConfig(true);
+  backend.motor = config.motors[0].id;
+  Gateway g{config, backend, 1};
+  std::vector<uint64_t> starts;
+  uint64_t sequence = 0;
+  for (uint64_t now = 1000; now <= 201000; now += 5000) {
+    const auto restores = g.restore_attempt_count();
+    g.Tick(now, true);
+    if (g.restore_attempt_count() != restores) starts.push_back(now);
+    auto c = Request(g);
+    for (std::size_t i = 0; i < c.count; ++i)
+      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+    ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+  }
+  ASSERT_EQ(starts.size(), 10u);
+  for (std::size_t i = 0; i < starts.size(); ++i)
+    EXPECT_EQ(starts[i], 6000 + 20000 * i) << i;
+  EXPECT_EQ(backend.driving_sends, 21u);
+  EXPECT_FALSE(g.snapshot().flags & kHardwareFault);
+}
+
 // Each device keeps its own restore backoff. With motor A's sends failing
 // and its restore backed off to 2 s (next due at 1771 ms), a CANcoder that
 // resets at 1001 ms is restored at once and alone; that restore fails and
