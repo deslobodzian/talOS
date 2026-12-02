@@ -1766,6 +1766,57 @@ TEST(PositionMechanism, AbsoluteHomingFollowsTheCancoderAcrossAReset) {
   EXPECT_NEAR(wrist.Applied().demand, 1.0, 1e-9);
 }
 
+// The CANcoder's reading scales by absolute_rot_per_sensor_rot into the
+// frame: sensor * ratio + absolute_offset_rot. A wrist geared so its
+// CANcoder turns twice per wrist turn (ratio 0.5) reading 0.1 is at
+// 0.1 * 0.5 + 0.25 = 0.30; one whose CANcoder turns the other way, 1.5 wrist
+// turns per sensor turn (ratio -1.5), is at 0.1 * -1.5 + 0.25 = 0.10. The
+// motor reads raw 5.0 there, so a goal of 0.35 is raw 5.0 + 0.35 - frame.
+// REQ-SAFE-36
+TEST(PositionMechanism, AbsoluteHomingScalesTheCancoderIntoTheFrame) {
+  struct Row {
+    const char* ratio;
+    const char* travel;  // min_rot, max_rot, absolute_margin_rot
+    double frame_rot;
+  };
+  for (const Row& row : {
+           Row{"0.5",
+               "min_rot = 0.05\nmax_rot = 0.45\nabsolute_margin_rot = 0.02",
+               0.30},
+           Row{"-1.5",
+               "min_rot = 0.0\nmax_rot = 0.5\nabsolute_margin_rot = 0.05",
+               0.10},
+       }) {
+    SCOPED_TRACE(row.ratio);
+    const std::string toml = std::string{R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.wrist.motors.wrist]
+can_id = 8
+[subsystems.wrist.sensors.angle]
+type = "CANcoder"
+can_id = 9
+[subsystems.wrist.wrist]
+tolerance_rot = 0.01
+homing = "absolute"
+absolute_sensor = "angle"
+absolute_offset_rot = 0.25
+absolute_rot_per_sensor_rot = )"} +
+                             row.ratio + "\n" + row.travel + "\n";
+    Rig wrist{"wrist", toml};
+    wrist.SetMotor(5.0);
+    wrist.hw.set_cancoder("wrist", "angle", 0.1, 0.0);
+    wrist.Start();
+    wrist.Drive(0.35, 20ms);
+    ASSERT_TRUE(wrist.mech().homed());
+    EXPECT_NEAR(wrist.mech().position_rot(), row.frame_rot, 1e-9);
+    EXPECT_EQ(wrist.Applied().mode, Mode::kMotionMagic);
+    EXPECT_NEAR(wrist.Applied().demand, 5.0 + 0.35 - row.frame_rot, 1e-9);
+  }
+}
+
 // REQ-SAFE-05: absolute homing pairs the motor's position with the
 // CANcoder's, so it takes the frame only from samples acquired within
 // RezeroAgeBound (10 ms at 200 Hz) of each other. With the CANcoder 30 ms
