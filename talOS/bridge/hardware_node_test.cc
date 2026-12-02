@@ -157,7 +157,7 @@ TEST(HardwareNodeTest, OnlySimulationForcesCommissioning) {
 // node's wakes to the bridge fail, the bridge reads it only on passes
 // something else starts, and its subsystem merges at a fraction of its rate.
 // Each such skip counts in that subsystem's request row of the bridge's
-// registry row, which the launcher and Studio read (TODO.md RT-7).
+// registry row, which the launcher and Studio read.
 // REQ-RT-20, REQ-OPS-18
 TEST(HardwareNodeTest, ARequestPassedOverBetweenTwoReadsIsCounted) {
   auto cfg = config::ParseRobotConfigString(kTrustToml);
@@ -1707,7 +1707,7 @@ bool NeverCaughtUp(ipc::Subscriber<Packet>& /*subscriber*/) { return false; }
 // writer keeps tearing) holds the loop awake for kMaxIdlePasses passes, then
 // the loop waits for its next duty anyway: it cannot spin. Each request
 // topic whose failed arm the guard stops holding the loop awake counts once
-// in stalled_arms, which reaches the bridge's registry row (TODO.md RT-7),
+// in stalled_arms, which reaches the bridge's registry row,
 // stays stalled across subsequent passes without re-spinning, and arms fresh
 // again once a read returns a request from that topic.
 // REQ-RT-20, REQ-OPS-43
@@ -1764,7 +1764,7 @@ TEST(HardwareNodeTest, AnArmThatNeverCatchesUpCannotSpinTheLoop) {
   EXPECT_EQ(bridge->delivery_loss().stalled_arms, 3u);
 }
 
-// Guards ARCH-5 / RT-7: each request subscriber tracks its own StallGuard via
+// Each request subscriber tracks its own StallGuard via
 // WakeChannelWait::arm_reader, so steady UDP State datagrams arriving on every
 // tick must NOT reset a stalled request subscriber's guard or hide it from
 // stalled_arms.
@@ -2644,7 +2644,7 @@ TEST(HardwareNodeTest, ExitSummaryReportsOwnerTimeoutEpisodes) {
       << output;
 }
 
-// REQ-OPS-20 (TODO.md RT-17, RT-28): /hw/status carries the bridge's UDP
+// REQ-OPS-20 (TODO.md RT-28): /hw/status carries the bridge's UDP
 // socket and incoming State loss counters (socket_send_failures_count,
 // socket_reopens_count, state_sequence_gaps_count, state_decode_failures_count,
 // socket_send_would_block_count).

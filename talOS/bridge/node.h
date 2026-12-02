@@ -94,7 +94,7 @@ struct SubsystemTracker {
   // one waited unread, the sum of ipc::Received::dropped over this topic's
   // reads. Its registry source row's `dropped`. Normally 0; nonzero when the
   // node's wakes to the bridge fail or the bridge falls behind, and this
-  // subsystem merges at a fraction of its rate (TODO.md RT-7).
+  // subsystem merges at a fraction of its rate.
   uint64_t requests_skipped{0};
   // Per-topic wake-arm stall guard (WakeChannelWait::arm_reader): reset on a
   // clean arm or when Tick() reads a request from this topic; trips once in
