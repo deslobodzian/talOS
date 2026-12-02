@@ -2560,8 +2560,10 @@ TEST(LauncherGraphTest, ABundleWithoutStudioRecordsWhyTheBridgeIsLeftOut) {
   const std::string bundle_dir = TempPath("studio_unbundled_bundle");
   std::filesystem::create_directories(bundle_dir);
   {
+    // A talos_bundle manifest names its config; the fixture's --config still
+    // picks the one the session loads.
     std::ofstream{bundle_dir + "/bundle_manifest.toml"}
-        << "bundle_version = 1\n";
+        << "bundle_version = 1\nconfig_path = \"robot.toml\"\n";
   }
   fixture.options.bundle_dir = bundle_dir;  // no [studio] table
   fixture.options.start_studio_bridge = true;
