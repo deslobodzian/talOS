@@ -2471,18 +2471,25 @@ TEST(Supervision, CrashingNodeQuarantinesUntilTheSessionStops) {
     }
     if (!stop.stop_requested()) ::kill(::getpid(), SIGTERM);
   }};
+  const std::int64_t session_started_ns = introspect::monotonic_now_ns();
   EXPECT_NE(RunSession(options), 0);
   stopper.request_stop();
   stopper.join();
   EXPECT_TRUE(quarantined);
-  // The quarantined row names an absolute retry deadline, about one rolling
-  // window ahead, not a delay or zero.
+  // The quarantined row names an absolute retry deadline one rolling window
+  // after alpha's first start (which followed session_started_ns), plus a
+  // backoff of at most 1 s; not a delay, zero, or a deadline counted from
+  // the quarantine.
   const std::string retry_key = "\"retry_at_monotonic_ns\": ";
   const auto retry_pos = quarantined_entry.find(retry_key);
   ASSERT_NE(retry_pos, std::string::npos) << quarantined_entry;
   const std::int64_t retry_at_ns = std::strtoll(
       quarantined_entry.c_str() + retry_pos + retry_key.size(), nullptr, 10);
-  EXPECT_GT(retry_at_ns, seen_quarantined_ns) << quarantined_entry;
+  const std::int64_t window_ns =
+      std::int64_t{options.restart_window_ms} * 1'000'000;
+  EXPECT_GE(retry_at_ns - session_started_ns, window_ns) << quarantined_entry;
+  EXPECT_LE(retry_at_ns - seen_quarantined_ns, window_ns + 1'000'000'000)
+      << quarantined_entry;
 
   const std::string dir = options.output_dir;
   const std::vector<std::string> expected_logs{dir + "/alpha.tlog",
