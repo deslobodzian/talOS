@@ -1185,6 +1185,62 @@ TEST(
   EXPECT_EQ(frames[1].ds->mode_since_us, switch2_us);
 }
 
+// A disable and re-enable while the socket is closed (no route to the
+// companion) start a new mode generation: TickSocketLink() observes the Driver
+// Station's mode on every tick, socket or not, so the first packet after the
+// socket returns carries the re-enable's first observation, not the
+// generation of the enable before the disable. Kept, a target stamped before
+// the disable would drive after it.
+// REQ-SAFE-10
+TEST(SocketRetry, TickSocketLinkObservesAModeBounceWhileTheSocketIsClosed) {
+  namespace ds = talos::driver_station;
+  namespace protocol = talos::protocol;
+  constexpr uint32_t kTeleopEnabled =
+      ds::kDsAttached | ds::kEnabled | ds::kTeleop;
+  constexpr uint32_t kTeleopDisabled = ds::kDsAttached | ds::kTeleop;
+
+  SocketLinkHarness h;
+  ASSERT_NE(h.companion.port(), 0);
+
+  h.Tick(kStartUs, kTeleopEnabled);
+  ASSERT_TRUE(h.socket_retry.open());
+  auto frames = h.companion.DrainFrames();
+  ASSERT_EQ(frames.size(), 2u);
+  ASSERT_TRUE(frames[1].ds.has_value());
+  ASSERT_EQ(frames[1].ds->mode_since_us, kStartUs);
+
+  // The route goes: the State send fails for good and the socket closes, and
+  // every reopen fails until the route is back.
+  const uint64_t loss_us = kStartUs + kLoopPeriodUs;
+  h.endpoint.InjectNextTickSend(protocol::UdpStatus::kSocketError, ENETUNREACH);
+  h.Tick(loss_us, kTeleopEnabled);
+  ASSERT_FALSE(h.socket_retry.open());
+  (void)h.companion.DrainFrames();  // The State the fault let out.
+  h.endpoint.fail_reopen = true;
+
+  // Disabled for two ticks, then enabled again, all while closed.
+  const uint64_t disabled_us = loss_us + kLoopPeriodUs;
+  const uint64_t reenabled_us = disabled_us + 2 * kLoopPeriodUs;
+  const uint64_t reopen_us = kStartUs + SocketRetry::kPeriodUs;
+  for (uint64_t now = disabled_us; now < reopen_us; now += kLoopPeriodUs) {
+    h.Tick(now, now < reenabled_us ? kTeleopDisabled : kTeleopEnabled);
+    ASSERT_FALSE(h.socket_retry.open()) << now;
+  }
+  ASSERT_TRUE(h.companion.DrainFrames().empty());
+
+  h.endpoint.fail_reopen = false;
+  h.Tick(reopen_us, kTeleopEnabled);
+  ASSERT_TRUE(h.socket_retry.open());
+  frames = h.companion.DrainFrames();
+  ASSERT_EQ(frames.size(), 2u);
+  ASSERT_EQ(frames[1].type, protocol::FrameType::kDriverStation);
+  ASSERT_TRUE(frames[1].ds.has_value());
+  EXPECT_EQ(frames[1].ds->fms.flags, kTeleopEnabled);
+  EXPECT_EQ(frames[1].ds->mode_since_us, reenabled_us)
+      << "the generation before the disable (" << kStartUs
+      << ") or the reopen's (" << reopen_us << ")";
+}
+
 // REQ-OPS-28: TickSocketLink() must post SendEvent::kRecovered on its own
 // RioLog key (kSocketSendRecoveredMessage != kSocketSendMessage) so a
 // failing -> recovered -> failing sequence within one second surfaces the
