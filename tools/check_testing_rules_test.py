@@ -232,7 +232,7 @@ js_test(
 
 
 class E2eArtifactPreservationTest(unittest.TestCase):
-    # REQ-DEV-25, REQ-DEV-30
+    # REQ-DEV-25
     def test_direct_undeclared_outputs_and_sim_check_delegation_pass(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -268,7 +268,7 @@ my_sim(
         self.assertEqual(problems, [])
         self.assertEqual(stats["e2e"], 3)
 
-    # REQ-DEV-25, REQ-DEV-30
+    # REQ-DEV-25
     def test_e2e_importing_sim_check_without_calling_preserve_fails(self):
         # Guards against the false-pass where sim_check.py is in srcs only for
         # udp_ports()/Launch()/wait_ready() without preserving artifacts.
@@ -290,7 +290,7 @@ py_test(
         self.assertIn("//pkg:leaky_e2e_test", problems[0])
         self.assertIn("TEST_UNDECLARED_OUTPUTS_DIR", problems[0])
 
-    # REQ-DEV-25, REQ-DEV-30
+    # REQ-DEV-25
     def test_e2e_docstring_or_comment_cannot_spoof_undeclared_outputs(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -312,7 +312,7 @@ py_test(
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("//pkg:docstring_spoof_e2e_test", problems[0])
 
-    # REQ-DEV-25, REQ-DEV-30
+    # REQ-DEV-25
     def test_removing_undeclared_outputs_from_sim_check_fails_sim_tests(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": (
@@ -470,7 +470,7 @@ py_test(
         self.assertTrue(any("cannot parse BUILD file" in p for p in problems))
         self.assertTrue(any("statically resolvable" in p for p in problems))
 
-    # REQ-DEV-25, REQ-RT-07, REQ-DEV-30
+    # REQ-DEV-25, REQ-RT-07
     def test_aliased_test_rules_and_sim_test_tags_fail_closed(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,

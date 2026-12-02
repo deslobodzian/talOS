@@ -1348,7 +1348,7 @@ class NewSubsystemTest(unittest.TestCase):
                     self.assertIn("--config $PWD/cfg/robot_sim.toml --sim",
                                   run)
 
-    # REQ-DEV-01, REQ-DEV-23, REQ-DEV-30
+    # REQ-DEV-01, REQ-DEV-23
     def test_standalone_scaffold_retargets_sim_and_is_idempotent(self):
         # Scaffolding a first mechanism into a standalone robot repository
         # retargets root `talos_sim(name = "sim")` from robot.toml /
@@ -1784,7 +1784,7 @@ class NewSubsystemTest(unittest.TestCase):
                     self.assertIn("\nNext:\n", out.getvalue())
                     self.assertNotIn("joystick", out.getvalue())
 
-    # REQ-DEV-01, REQ-DEV-30
+    # REQ-DEV-01
     def test_talos_module_and_build_templates_support_custom_repo_name(self):
         # talos_module() reads sync_manifest.talos_repo_prefix() (backed by
         # _repo_mapping) and inspects BUILD_WORKSPACE_DIRECTORY/MODULE.bazel's

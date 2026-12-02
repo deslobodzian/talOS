@@ -174,7 +174,7 @@ class TraceTest(unittest.TestCase):
                 for needle in needles:
                     self.assertIn(needle, out.getvalue())
 
-    # REQ-DEV-30: the repository new_robot writes passes `bazel test //...`
+    # REQ-DEV-23: the repository new_robot writes passes `bazel test //...`
     # before `git init`; its trace then reads every file but Bazel's output
     # links and the talOS checkout .bazelignore keeps out.
     def test_outside_git_every_file_but_output_links_and_ignored_is_read(self):
@@ -757,7 +757,7 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(failures, 1, out)
         self.assertIn("REQ-SAFE-98", out)
 
-    # REQ-DEV-30: BR "..." and BENCH.md references in the Source/Doc column
+    # BR "..." and BENCH.md references in the Source/Doc column
     # (such as REQ-SAFE-44 and REQ-DEV-33) or alongside a runnable Cheapest
     # tier must never silently exempt a requirement from needing tagged tests.
     def test_doc_column_and_runnable_tier_citations_do_not_exempt_tests(self):

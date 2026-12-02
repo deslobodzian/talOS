@@ -845,7 +845,7 @@ def write(path, content):
 class RobotRepositoryTest(unittest.TestCase):
     """--standalone: a robot repository copied from talOS's fixture."""
 
-    # REQ-DEV-23, REQ-DEV-30
+    # REQ-DEV-23
     def test_repository_is_the_fixture_without_its_mechanisms(self):
         with tempfile.TemporaryDirectory() as tmp:
             talos, fixture = fake_talos(tmp)

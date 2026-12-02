@@ -253,7 +253,6 @@ class SyncManifestTest(unittest.TestCase):
         with self.assertRaises(sync_manifest.ManifestError):
             sync_manifest.resolve(self.root, "bot/abs.toml")
 
-    # REQ-DEV-30
     def test_talos_repo_prefix_reads_custom_apparent_name_from_repo_mapping(self):
         with mock.patch.object(sync_manifest, "current_repository",
                                return_value=""):
