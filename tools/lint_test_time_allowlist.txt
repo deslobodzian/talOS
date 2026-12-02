@@ -69,7 +69,6 @@ talOS/simulation/sim_gateway_test.py clock 4 integration: the simulator as a chi
 talOS/telemetry/dashboard_layout.cc io 1 construction-only: ParseDashboardLayout reads the [studio] dashboard TOML file via std::ifstream during Telemetry construction, never in update()
 talOS/telemetry/node.h io 1 construction-only: ReportPages prints the channel/page budget to std::cerr once in Telemetry's constructor (and --describe-only), never in update()
 talOS/telemetry/node.h random 1 construction-only: RandomStreamId generates a per-process stream_id via std::random_device once in Telemetry's constructor, never in update()
-talOS/vision/capture/capture_test.cc clock 1 fast: reads the clock, waits on none: the fake V4L2 driver stamps each buffer 30 ms before now on CLOCK_MONOTONIC, which the capture thread reads directly (not through V4L2Syscalls) to map a driver stamp; open until that read goes through the seam
 talOS/vision/pipeline_real_clock_test.cc clock 2 integration: the pipeline's background GPU thread; a 10 s deadline only bounds the wait for the GPU backend's adoption (TESTING.md §6.3)
 talOS/vision/pipeline_real_clock_test.cc sleep 1 integration: the background GPU thread signals nothing when it finishes, so frames are processed 1 ms apart until the pipeline adopts its backend
 talOS/vision/recording/recorder_real_clock_test.cc clock 4 integration: the recorder's writer thread; 10 s deadlines only bound the waits for a failed write and for the newest pair on disk (TESTING.md §6.3)
