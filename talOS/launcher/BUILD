@@ -167,6 +167,7 @@ cc_library(
         "//talOS/events:events_core",
         "//talOS/hardware:config",
         "//talOS/introspection:describe",
+        "//talOS/introspection:endpoint_key",
         "//talOS/introspection:names",
         "//talOS/rtms",
         "//talOS/schema:identity",

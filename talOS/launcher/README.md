@@ -314,15 +314,11 @@ enforce that:
 - **Live endpoint comparison.** Once per run of every member that answered
   `--describe`, in the first supervision pass that finds the run's registry row
   active with its sources published, the launcher compares the row's topic ends
-  with the probe's: kind, topic, message size, alignment and the `external`,
-  `optional`, `observer`, `hardware_request`, `untargeted_outputs`,
-  `operator_arming` and `internal_driver_station` attributes, as multisets.
-  Timers are not endpoints, and the
-  loop's latest-only flag, which a probe reports, is a delivery detail, not an
-  endpoint attribute. The schema hash is not in
-  the registry; it needs no comparison, because every declared topic's
-  session-owned segment was created with its declared schema and an end with
-  another one fails at attach, while an undeclared topic differs by name. A row
+  with the probe's as multisets, by the key
+  [`talOS/introspection/endpoint_key.h`](../introspection/endpoint_key.h)
+  defines (kind, topic, message size, alignment and the graph lint's
+  attributes; timers, the loop's latest-only flag, the schema and ring slots
+  left out, each with its reason there). A row
   publishes its sources once per claim, before it clears `kFlagConstructing`
   (or, for the hardware bridge and the simulation gateway, which never set it,
   before any source shows), so the comparison never sees a half-written table.

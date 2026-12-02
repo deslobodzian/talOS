@@ -30,7 +30,6 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <tuple>
 #include <vector>
 
 #include "node_test/node_test_message_generated.h"
@@ -41,6 +40,7 @@
 #include "talOS/events/log/log_reader.h"
 #include "talOS/events/log/log_writer.h"
 #include "talOS/introspection/describe.h"
+#include "talOS/introspection/endpoint_key.h"
 #include "talOS/introspection/lock_file.h"
 #include "talOS/introspection/names.h"
 #include "talOS/introspection/registry.h"
@@ -200,67 +200,22 @@ std::optional<introspect::NodeSnapshot> WaitForLiveRegistryRow(
   return live;
 }
 
-// Compares a node's --describe endpoints against its live registry row as a
-// multiset of kind, name, size, alignment and flags, timers left out: a copy
-// of talos::launcher::EndpointMismatch's key (talOS/node cannot depend on
-// talOS/launcher, RULES.md 5) that also compares latest_only, which the
-// launcher ignores as a delivery detail, so it holds a node's probe to
-// report that flag as its run does too. Returns empty on match.
-std::string DescribeLiveEndpointMismatch(
-    const std::vector<introspect::naming::SourceShape>& declared,
-    const std::vector<introspect::SourceSnapshot>& live) {
-  using Key =
-      std::tuple<std::string, int, std::uint32_t, std::uint32_t, std::uint32_t>;
-  constexpr std::uint32_t kComparedFlags =
-      introspect::naming::kSourceFlagExternal |
-      introspect::naming::kSourceFlagOptional |
-      introspect::naming::kSourceFlagObserver |
-      introspect::naming::kSourceFlagHardwareRequest |
-      introspect::naming::kSourceFlagUntargetedOutputs |
-      introspect::naming::kSourceFlagOperatorArming |
-      introspect::naming::kSourceFlagInternalDriverStation |
-      introspect::naming::kSourceFlagLatestOnly;
-  std::vector<Key> described_keys;
-  for (const auto& source : declared) {
+// The ends `sources` reports latest-only, as "KIND name", sorted. The
+// launcher's endpoint key (talOS/introspection/endpoint_key.h) leaves this
+// flag out as the loop's delivery detail; this test also holds a node's probe
+// to report it as its run does.
+template <typename Source>
+std::vector<std::string> LatestOnlyEnds(const std::vector<Source>& sources) {
+  std::vector<std::string> out;
+  for (const auto& source : sources) {
     if (source.kind == event::SourceKind::TIMER) continue;
-    described_keys.emplace_back(source.name, static_cast<int>(source.kind),
-                                source.message_bytes, source.alignment,
-                                source.flags & kComparedFlags);
-  }
-  std::vector<Key> live_keys;
-  for (const auto& source : live) {
-    if (source.kind == event::SourceKind::TIMER) continue;
-    live_keys.emplace_back(source.name, static_cast<int>(source.kind),
-                           source.message_bytes, source.alignment,
-                           source.flags & kComparedFlags);
-  }
-  std::sort(described_keys.begin(), described_keys.end());
-  std::sort(live_keys.begin(), live_keys.end());
-  std::vector<Key> live_only;
-  std::vector<Key> described_only;
-  std::set_difference(live_keys.begin(), live_keys.end(),
-                      described_keys.begin(), described_keys.end(),
-                      std::back_inserter(live_only));
-  std::set_difference(described_keys.begin(), described_keys.end(),
-                      live_keys.begin(), live_keys.end(),
-                      std::back_inserter(described_only));
-  const auto format = [](const std::vector<Key>& keys) {
-    std::string out;
-    for (const auto& [name, kind, bytes, alignment, flags] : keys) {
-      if (!out.empty()) out += ", ";
-      out += event::to_string(static_cast<event::SourceKind>(kind));
-      out += " " + name + " (" + std::to_string(bytes) + " B, align " +
-             std::to_string(alignment) + ", flags " + std::to_string(flags) +
-             ")";
+    if ((source.flags & introspect::naming::kSourceFlagLatestOnly) == 0) {
+      continue;
     }
-    return out;
-  };
-  std::string out;
-  if (!live_only.empty()) out = "live only: " + format(live_only);
-  if (!described_only.empty()) {
-    out += (out.empty() ? "" : "; ") + std::string{"described only: "} +
-           format(described_only);
+    out.push_back(std::string{event::to_string(source.kind)} + " " +
+                  source.name);
   }
+  std::sort(out.begin(), out.end());
   return out;
 }
 
@@ -415,8 +370,11 @@ TEST(Binary, DescribeListsEveryEndpointIncludingOptionalOnes) {
   EXPECT_EQ(live_row->name, described.name);
   EXPECT_EQ(live_row->target, described.target);
   EXPECT_EQ(live_row->declared_source_count, live_row->sources.size());
-  EXPECT_EQ(DescribeLiveEndpointMismatch(described.sources, live_row->sources),
+  EXPECT_EQ(introspect::naming::LiveEndpointMismatch(described.sources,
+                                                     live_row->sources),
             "");
+  EXPECT_EQ(LatestOnlyEnds(live_row->sources),
+            LatestOnlyEnds(described.sources));
 }
 
 // The launcher's two describe passes and its run, against a node that reads

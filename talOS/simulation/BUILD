@@ -76,6 +76,7 @@ cc_test(
     deps = [
         "//talOS/driver_station",
         "//talOS/introspection:describe",
+        "//talOS/introspection:endpoint_key",
         "//talOS/introspection:names",
         "//talOS/introspection:registry",
         "//talOS/msgs:geometry",

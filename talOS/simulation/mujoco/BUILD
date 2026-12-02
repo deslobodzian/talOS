@@ -340,6 +340,7 @@ cc_test(
         "//talOS/hardware:sim_messages",
         "//talOS/hardware:sim_rings",
         "//talOS/introspection:describe",
+        "//talOS/introspection:endpoint_key",
         "//talOS/introspection:names",
         "//talOS/introspection:registry",
         "//talOS/ipc",

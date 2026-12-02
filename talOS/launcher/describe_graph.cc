@@ -24,11 +24,11 @@
 #include <string>
 #include <system_error>
 #include <thread>
-#include <tuple>
 #include <utility>
 
 #include "bridge/topics.h"
 #include "talOS/hardware/config.h"
+#include "talOS/introspection/endpoint_key.h"
 #include "talOS/launcher/console_line.h"
 #include "talOS/launcher/session.h"
 #include "talOS/launcher/spawn.h"
@@ -1144,67 +1144,7 @@ naming::Diagnostic StudioBridgeFinding(const NodeSpec& spec, bool missing,
 std::string EndpointMismatch(const std::vector<naming::SourceShape>& declared,
                              const std::vector<naming::SourceShape>& live,
                              bool live_complete) {
-  using Key =
-      std::tuple<std::string, int, std::uint32_t, std::uint32_t, std::uint32_t>;
-  constexpr std::uint32_t kLinted =
-      naming::kSourceFlagExternal | naming::kSourceFlagOptional |
-      naming::kSourceFlagObserver | naming::kSourceFlagHardwareRequest |
-      naming::kSourceFlagUntargetedOutputs | naming::kSourceFlagOperatorArming |
-      naming::kSourceFlagInternalDriverStation;
-  const auto keys = [](const std::vector<naming::SourceShape>& sources) {
-    std::vector<Key> out;
-    for (const auto& source : sources) {
-      if (source.kind == event::SourceKind::TIMER) continue;
-      out.emplace_back(source.name, static_cast<int>(source.kind),
-                       source.message_bytes, source.alignment,
-                       source.flags & kLinted);
-    }
-    std::sort(out.begin(), out.end());
-    return out;
-  };
-  const auto text = [](const std::vector<Key>& ends) {
-    std::string out;
-    for (const auto& [name, kind, bytes, alignment, flags] : ends) {
-      if (!out.empty()) out += ", ";
-      out += event::to_string(static_cast<event::SourceKind>(kind));
-      out += " " + name + " (" + std::to_string(bytes) + " B, align " +
-             std::to_string(alignment);
-      if ((flags & naming::kSourceFlagExternal) != 0) out += ", external";
-      if ((flags & naming::kSourceFlagOptional) != 0) out += ", optional";
-      if ((flags & naming::kSourceFlagObserver) != 0) out += ", observer";
-      if ((flags & naming::kSourceFlagHardwareRequest) != 0) {
-        out += ", hardware_request";
-      }
-      if ((flags & naming::kSourceFlagUntargetedOutputs) != 0) {
-        out += ", untargeted_outputs";
-      }
-      if ((flags & naming::kSourceFlagOperatorArming) != 0) {
-        out += ", operator_arming";
-      }
-      if ((flags & naming::kSourceFlagInternalDriverStation) != 0) {
-        out += ", internal_driver_station";
-      }
-      out += ")";
-    }
-    return out;
-  };
-  const auto described = keys(declared);
-  const auto running = keys(live);
-  std::vector<Key> live_only;
-  std::vector<Key> described_only;
-  std::set_difference(running.begin(), running.end(), described.begin(),
-                      described.end(), std::back_inserter(live_only));
-  if (live_complete) {
-    std::set_difference(described.begin(), described.end(), running.begin(),
-                        running.end(), std::back_inserter(described_only));
-  }
-  std::string out;
-  if (!live_only.empty()) out = "live only: " + text(live_only);
-  if (!described_only.empty()) {
-    out += (out.empty() ? "" : "; ") + std::string{"described only: "} +
-           text(described_only);
-  }
-  return out;
+  return naming::LiveEndpointMismatch(declared, live, live_complete);
 }
 
 std::size_t CountDeclaredTopics(const std::vector<NodeDescription>& described) {

@@ -56,6 +56,18 @@ cc_library(
     ],
 )
 
+# The live endpoint check's key and comparison: the launcher's EndpointMismatch
+# and the tests holding a binary's registry row to its --describe share it.
+cc_library(
+    name = "endpoint_key",
+    hdrs = ["endpoint_key.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":names",
+        "//talOS/events:events_core",
+    ],
+)
+
 # The live registry: what is running, and which topics each node publishes and
 # subscribes to. Depends only on the manifest types, so a reader (Studio's
 # bridge, a command-line tool) does not pull in an event loop.

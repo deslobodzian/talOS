@@ -29,7 +29,6 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
-#include <tuple>
 #include <vector>
 
 #include "geometry/geometry_descriptor.h"
@@ -37,6 +36,7 @@
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/introspection/describe.h"
+#include "talOS/introspection/endpoint_key.h"
 #include "talOS/introspection/names.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/protocol/frame.h"
@@ -97,37 +97,6 @@ Output RunBinary(const char* binary, const std::string& args) {
   output.status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
   output.err = ReadFile(err_path);
   return output;
-}
-
-using Endpoint = std::tuple<std::string, int, uint32_t, uint32_t, uint32_t>;
-
-// A copy, not a use, of the key the launcher's live-endpoint check
-// (EndpointMismatch, talOS/launcher/describe_graph.cc, private to the
-// launcher) compares: kind, name, size, alignment and the external,
-// optional, observer, untargeted_outputs, operator_arming and
-// internal_driver_station flags, timers left out, as a sorted multiset. It
-// leaves out the launcher's hardware_request flag, which no gateway
-// endpoint carries (a gateway takes requests over UDP), so on a gateway's
-// endpoints it agrees with the launcher; a change to the launcher's key is
-// not seen here.
-template <typename Source>
-std::vector<Endpoint> Endpoints(const std::vector<Source>& sources) {
-  constexpr uint32_t kLinted =
-      introspect::naming::kSourceFlagExternal |
-      introspect::naming::kSourceFlagOptional |
-      introspect::naming::kSourceFlagObserver |
-      introspect::naming::kSourceFlagUntargetedOutputs |
-      introspect::naming::kSourceFlagOperatorArming |
-      introspect::naming::kSourceFlagInternalDriverStation;
-  std::vector<Endpoint> out;
-  for (const auto& source : sources) {
-    if (source.kind == event::SourceKind::TIMER) continue;
-    out.emplace_back(source.name, static_cast<int>(source.kind),
-                     source.message_bytes, source.alignment,
-                     source.flags & kLinted);
-  }
-  std::sort(out.begin(), out.end());
-  return out;
 }
 
 // Runs `binary` directly with `args` (no shell), capturing stdout and stderr
@@ -433,7 +402,9 @@ TEST_F(GatewayHooks, LiveRowDeclaresAndCountsTheTopicsDescribeDeclares) {
   ASSERT_TRUE(run_->row.has_value())
       << "no live registry row counted " << kTopic << "\n"
       << run_->log;
-  EXPECT_EQ(Endpoints(run_->row->sources), Endpoints(described.sources));
+  EXPECT_EQ(introspect::naming::LiveEndpointMismatch(described.sources,
+                                                     run_->row->sources),
+            "");
   for (const auto& source : run_->row->sources) {
     if (source.name != kTopic) continue;
     EXPECT_GT(source.events, 0U);
