@@ -11,18 +11,22 @@
 #include <unistd.h>
 
 #if defined(__linux__)
+#include <dirent.h>
 #include <sched.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -1744,6 +1748,100 @@ TEST_F(Registry, ReporterThreadRunsAsBackground) {
   EXPECT_TRUE(extra_background.load(std::memory_order_relaxed));
   EXPECT_TRUE(selection_background.load(std::memory_order_relaxed));
 }
+
+#if defined(__linux__)
+// The calling process's thread ids, from /proc/self/task.
+std::vector<pid_t> TaskIds() {
+  std::vector<pid_t> ids;
+  DIR* dir = ::opendir("/proc/self/task");
+  if (dir == nullptr) return ids;
+  while (const dirent* entry = ::readdir(dir)) {
+    if (entry->d_name[0] != '.')
+      ids.push_back(
+          static_cast<pid_t>(std::strtol(entry->d_name, nullptr, 10)));
+  }
+  ::closedir(dir);
+  std::sort(ids.begin(), ids.end());
+  return ids;
+}
+
+// process::ThreadIsBackground for the thread `tid` of this process, read from
+// another thread: Linux keeps the policy and the nice value per thread.
+bool TaskIsBackground(pid_t tid) {
+  const int raw = ::sched_getscheduler(tid);
+  if (raw < 0) return false;
+  const int policy = raw & ~SCHED_RESET_ON_FORK;
+  if (policy == SCHED_FIFO || policy == SCHED_RR) return false;
+  errno = 0;
+  const int nice = ::getpriority(PRIO_PROCESS, static_cast<id_t>(tid));
+  return errno == 0 && nice >= process::kBackgroundNice;
+}
+
+// REQ-RT-10: the heartbeat thread a Reporter starts while its node constructs
+// runs below every loop thread too. A node constructs on the thread that
+// becomes its loop thread, which may already run SCHED_FIFO, and a thread
+// inherits its creator's policy, so the heartbeat thread lowers itself before
+// its first heartbeat. That thread runs no callback, so the test finds it by
+// its thread id and reads its policy from outside once a heartbeat of its own
+// reached the row.
+TEST_F(Registry, ReporterConstructionHeartbeatRunsAsBackground) {
+  // The outside reading agrees with ThreadIsBackground on a fresh thread,
+  // which is not background until it lowers itself, so the check can fail.
+  bool plain = true;
+  bool plain_seen = true;
+  bool lowered = false;
+  bool lowered_seen = false;
+  std::thread baseline{[&] {
+    const auto self = static_cast<pid_t>(::syscall(SYS_gettid));
+    plain = process::ThreadIsBackground();
+    plain_seen = TaskIsBackground(self);
+    process::ConfigureBackgroundThread();
+    lowered = process::ThreadIsBackground();
+    lowered_seen = TaskIsBackground(self);
+  }};
+  baseline.join();
+  ASSERT_FALSE(plain)
+      << "fresh std::thread already runs at background priority";
+  ASSERT_FALSE(plain_seen);
+  ASSERT_TRUE(lowered);
+  ASSERT_TRUE(lowered_seen);
+
+  event::RealtimeEventLoop<> loop;
+  struct Handler {
+    std::function<void()> on_tick;
+    void OnTick(const event::Context&) { on_tick(); }
+  } handler;
+  auto timer = event::make_timer<&Handler::OnTick>(loop, "beat_tick", &handler);
+  const std::vector<pid_t> before = TaskIds();
+  // Constructed and never started: only the construction thread runs.
+  Reporter reporter{{.name = "beat_probe", .registry_path = path_}};
+  std::vector<pid_t> started;
+  std::ranges::set_difference(TaskIds(), before, std::back_inserter(started));
+  ASSERT_EQ(started.size(), 1u) << "expected one construction thread";
+
+  RegistryReader reader{path_};
+  const auto beat = [&] {
+    const auto nodes = reader.nodes();
+    return nodes.size() == 1 ? nodes.front().heartbeat_monotonic_ns : 0;
+  };
+  const std::int64_t first = beat();
+  // Only the construction thread beats here, and every beat follows its first
+  // statement, so a moved heartbeat means that statement has run.
+  bool moved = false;
+  handler.on_tick = [&] {
+    if (beat() != first) {
+      moved = true;
+      loop.exit();
+    }
+  };
+  timer.setup_periodic(event::Poller::now() + 1ms, 2ms);
+  loop.run_for(5s);  // Bound only; exits at the first heartbeat seen.
+
+  ASSERT_TRUE(moved) << "the construction heartbeat never moved: "
+                     << reporter.error();
+  EXPECT_TRUE(TaskIsBackground(started.front()));
+}
+#endif
 
 // REQ-RT-18, REQ-OPS-17: begin_sample() fences counter stores behind turning
 // sample_seq odd so non-fallback snapshots from RegistryReader::nodes()
