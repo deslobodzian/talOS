@@ -1,7 +1,8 @@
 """Compare the C ABI in node_api.h with its ctypes mirror, without loading it.
 
 Checks the version, every exported function's restype and argtypes (types,
-not only counts), every TALOS_* enum/#define value against _abi.py, that
+not only counts), every ABI struct's ctypes mirror (field names, order and
+types), every TALOS_* enum/#define value against _abi.py, that
 every Python IntEnum across talos (__init__.py, devices.py, mechanisms.py)
 takes each member from _abi.<PREFIX>_*, and that every talos/*.py module stays
 within the talOS/node_api C ABI boundary (REQ-CONTRACT-15).
@@ -20,7 +21,7 @@ _SCALARS = {
     "int8_t": "c_int8", "uint8_t": "c_uint8", "int16_t": "c_int16",
     "int32_t": "c_int32", "int64_t": "c_int64", "uint32_t": "c_uint32",
     "uint64_t": "c_uint64", "double": "c_double", "float": "c_float",
-    "char*": "c_char_p", "void": "None", "void*": "c_void_p",
+    "char": "c_char", "char*": "c_char_p", "void": "None", "void*": "c_void_p",
     "TalosCallback": "CALLBACK", "TalosMessageCallback": "MESSAGE_CALLBACK",
     "TalosFactory": "FACTORY",
     # Opaque handles pass as c_void_p.
@@ -31,17 +32,126 @@ _SCALARS = {
 _ALSO_ACCEPTED = {("void*", "c_char_p")}
 
 
-def _ctypes_of(c_type):
+def _ctypes_of(c_type, structs=frozenset()):
+    """(normalized C type, the ctypes expression _abi.py must use). `structs`
+    names the header's struct typedefs, which _abi.py mirrors by value as the
+    class of the same name without the Talos prefix."""
     c_type = re.sub(r"\bconst\b", "", c_type)
     c_type = re.sub(r"\s+", "", c_type)
     if c_type in _SCALARS:
         return c_type, _SCALARS[c_type]
+    if c_type in structs:
+        return c_type, c_type[len("Talos"):]
     if c_type.endswith("*"):
         pointee = c_type[:-1]
         if pointee.startswith("Talos"):
             return c_type, f"_P({pointee[len('Talos'):]})"
-        return c_type, f"_P({_ctypes_of(pointee)[1]})"
+        return c_type, f"_P({_ctypes_of(pointee, structs)[1]})"
     raise AssertionError(f"no ctypes mapping for C type {c_type!r}")
+
+
+def _header_structs(header):
+    """{struct name: [(field, C type, ctypes expression)]} for every
+    `typedef struct Talos<X> {...} Talos<X>;` in comment-free header text,
+    in declaration order. An array field maps to `<element> * <length>`, a
+    TALOS_<N> length to the _abi.py constant <N>. Fails on a declaration it
+    cannot read and on a C type it has no mapping for, naming both."""
+    bodies = {}
+    for match in re.finditer(
+            r"typedef\s+struct\s+(Talos\w+)\s*\{([^{}]*)\}\s*(\w+)\s*;",
+            header):
+        name, body, alias = match.groups()
+        if alias != name:
+            raise AssertionError(f"typedef struct {name} is named {alias}")
+        if name in bodies:
+            raise AssertionError(f"struct {name} declared twice")
+        bodies[name] = body
+    names = frozenset(bodies)
+    structs = {}
+    for name, body in bodies.items():
+        fields = []
+        for declaration in body.split(";"):
+            declaration = " ".join(declaration.split())
+            if not declaration:
+                continue
+            match = re.fullmatch(r"(.*?[\s*])(\w+)\s*(?:\[\s*(\w+)\s*\])?",
+                                 declaration)
+            if not match or "," in declaration:
+                raise AssertionError(
+                    f"{name}: cannot read field declaration {declaration!r}")
+            c_type, field, length = match.groups()
+            try:
+                c_type, expected = _ctypes_of(c_type, names)
+            except AssertionError as error:
+                raise AssertionError(f"{name}.{field}: {error}") from None
+            if length is not None:
+                if length.startswith("TALOS_"):
+                    length = length[len("TALOS_"):]
+                expected = f"{expected} * {length}"
+                c_type = f"{c_type}[{length}]"
+            fields.append((field, c_type, expected))
+        structs[name] = fields
+    return structs
+
+
+def _python_structs(abi_tree):
+    """{Talos<X>: [(field, ctypes expression)]} for every ctypes.Structure
+    class in _abi.py, the expression spelled as the header mapping spells it
+    (ctypes.POINTER as _P, ctypes.c_* as c_*)."""
+    structs = {}
+    for statement in abi_tree.body:
+        if not isinstance(statement, ast.ClassDef):
+            continue
+        if not any(ast.unparse(base) == "ctypes.Structure"
+                   for base in statement.bases):
+            continue
+        fields = None
+        for item in statement.body:
+            targets = [ast.unparse(t) for t in getattr(item, "targets", [])]
+            if isinstance(item, ast.Assign) and targets == ["_fields_"]:
+                fields = item.value
+        name = "Talos" + statement.name
+        if not isinstance(fields, ast.List):
+            raise AssertionError(f"{statement.name}._fields_ is not a list")
+        entries = []
+        for entry in fields.elts:
+            if not (isinstance(entry, ast.Tuple) and len(entry.elts) == 2
+                    and isinstance(entry.elts[0], ast.Constant)):
+                raise AssertionError(
+                    f"{statement.name}._fields_ entry {ast.unparse(entry)}")
+            expression = ast.unparse(entry.elts[1])
+            expression = expression.replace("ctypes.POINTER(", "_P(")
+            expression = re.sub(r"\bctypes\.(c_\w+)", r"\1", expression)
+            entries.append((entry.elts[0].value, expression))
+        structs[name] = entries
+    return structs
+
+
+def _struct_mismatches(header_structs, python_structs):
+    """Every difference between the header's structs and _abi.py's mirrors,
+    one line each naming the struct and field."""
+    problems = []
+    for name in sorted(header_structs.keys() - python_structs.keys()):
+        problems.append(f"{name}: in node_api.h, no ctypes.Structure "
+                        f"{name[len('Talos'):]} in _abi.py")
+    for name in sorted(python_structs.keys() - header_structs.keys()):
+        problems.append(f"{name[len('Talos'):]}: in _abi.py, no typedef "
+                        f"struct {name} in node_api.h")
+    for name in sorted(header_structs.keys() & python_structs.keys()):
+        header_fields = header_structs[name]
+        python_fields = python_structs[name]
+        header_names = [field for field, _, _ in header_fields]
+        python_names = [field for field, _ in python_fields]
+        if header_names != python_names:
+            problems.append(f"{name}: fields {header_names} in node_api.h, "
+                            f"{python_names} in _abi.py")
+            continue
+        for (field, c_type, expected), (_, actual) in zip(header_fields,
+                                                          python_fields):
+            if expected != actual and (c_type, actual) not in _ALSO_ACCEPTED:
+                problems.append(f"{name}.{field}: {c_type} in node_api.h "
+                                f"needs {expected}, _abi.py has {actual}")
+    return problems
 
 
 def _parameter_type(parameter):
@@ -321,7 +431,7 @@ class ApiParityTest(unittest.TestCase):
         for name, (result, parameters) in declarations.items():
             with self.subTest(function=name):
                 restype, argtypes = bindings[name]
-                self.assertEqual(result[1], restype)
+                self.assertEqual(result[1], restype, "restype")
                 self.assertEqual(len(parameters), len(argtypes))
                 for index, ((c_type, expected), actual) in enumerate(
                         zip(parameters, argtypes)):
@@ -329,6 +439,34 @@ class ApiParityTest(unittest.TestCase):
                         continue
                     self.assertEqual(expected, actual,
                                      f"argument {index} ({c_type})")
+
+    # REQ-CONTRACT-13: every struct the ABI passes has a ctypes mirror with
+    # the header's fields, in its order, each of the ctypes type its C type
+    # maps to. Sizes and offsets alone (talos_test's AbiLayoutTest) pass a
+    # float read as int32_t, a sign flip, or a width change padding absorbs.
+    def test_structs_match_header(self):
+        header_structs = _header_structs(self.header)
+        self.assertIn("TalosSample", header_structs)
+        problems = _struct_mismatches(header_structs,
+                                      _python_structs(self.abi_tree))
+        self.assertEqual(problems, [], "\n".join(problems))
+
+    # REQ-CONTRACT-13: the struct check fails closed on a C type it cannot
+    # map and on a header field the mirror lacks, even one padding hides.
+    def test_struct_check_rejects_unknown_types_and_missing_fields(self):
+        with self.assertRaisesRegex(AssertionError,
+                                    r"TalosX\.flag: .*'bool'"):
+            _header_structs("typedef struct TalosX { bool flag; } TalosX;")
+        header = _header_structs(
+            "typedef struct TalosX { double a; int32_t b; int32_t c; } "
+            "TalosX;")
+        mirror = _python_structs(ast.parse(
+            "class X(ctypes.Structure):\n"
+            "    _fields_ = [('a', c_double), ('b', c_int32)]\n"))
+        self.assertEqual(
+            _struct_mismatches(header, mirror),
+            ["TalosX: fields ['a', 'b', 'c'] in node_api.h, ['a', 'b'] in "
+             "_abi.py"])
 
     def test_constants_match_header(self):
         constants = _header_constants(self.header)
