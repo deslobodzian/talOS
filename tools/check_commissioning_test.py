@@ -1107,6 +1107,63 @@ class CheckCommissioningTest(unittest.TestCase):
         self.assertEqual(len(found), 1, found)
         self.assertIn("from 1 to 8", found[0])
 
+    def push(self, remote, rev, branch):
+        """Pushes rev to `branch` of `remote`, a bare repository made on
+        first use, which updates the remote-tracking `<remote>/<branch>`."""
+        if remote not in self.git("remote").split():
+            path = tempfile.mkdtemp(dir=os.environ.get("TEST_TMPDIR"))
+            self.git("init", "-q", "--bare", path)
+            self.git("remote", "add", remote, path)
+        self.git("push", "-q", remote, f"{rev}:refs/heads/{branch}")
+
+    # REQ-DEV-33, RULES.md 4: --unpushed excuses only what an origin branch
+    # holds. A commit only a peer's remote holds (one named like origin
+    # included), or a local or peer upstream, has met no CI, so it is
+    # judged: on a branch, detached, or brought in by a merge.
+    def test_unpushed_judges_a_commit_only_a_peer_remote_holds(self):
+        self.push("origin", self.base, "main")
+        self.edit_configs("bench/main_processor/configuration")
+        self.commit("bench: tidy the config")
+        peer_only = self.git("rev-parse", "HEAD").strip()
+        for remote in ("mac", "origin2", "origin-peer"):
+            self.push(remote, peer_only, "main")
+        self.git("branch", "-q", "local", peer_only)
+        for upstream in ("mac/main", "local"):
+            self.git("branch", "-q", f"--set-upstream-to={upstream}")
+            found = check_commissioning.check()
+            self.assertEqual(len(found), 2, (upstream, found))
+        self.git("checkout", "-q", "--detach")
+        self.assertEqual(len(check_commissioning.check()), 2)
+
+        self.git("checkout", "-q", "-b", "merging", self.base)
+        self.put("README.md", "note\n")
+        self.commit("docs: note")
+        self.git("merge", "-q", "--no-ff", "-m", "merge the peer's", peer_only)
+        found = check_commissioning.check()
+        self.assertEqual([f[:12] for f in found], [peer_only[:12]] * 2, found)
+
+        # Once a branch of origin holds it, origin's CI has it.
+        self.push("origin", peer_only, "feature/tidy")
+        self.assertEqual(check_commissioning.check(), [])
+
+    # REQ-DEV-33, RULES.md 4: with no branch of a remote named origin,
+    # nothing shows which commits are new, and --unpushed fails closed.
+    def test_unpushed_without_an_origin_branch_fails_closed(self):
+        def refused():
+            with self.assertRaisesRegex(check_commissioning.CannotCheck,
+                                        "no remote-tracking branch of origin"):
+                check_commissioning.check()
+
+        refused()
+        self.push("mac", "HEAD", "main")
+        refused()
+        self.push("origin", "HEAD", "main")
+        self.assertEqual(check_commissioning.check(), [])
+        self.git("remote", "rename", "origin", "github")
+        refused()
+        self.git("remote", "add", "origin", "/nonexistent")
+        refused()
+
 
 if __name__ == "__main__":
     unittest.main()

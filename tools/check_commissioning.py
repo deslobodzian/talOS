@@ -8,10 +8,18 @@ CAN id (or moves a device to another CAN bus, which changes its physical CAN
 address) in a robot config; a person does that at the robot
 (docs/BRINGUP.md "Human commissioning"). This checks each commit in
 `<rev>..HEAD` (requiring shared history with `<rev>`, a merged branch's commits
-included) on its own; with `--unpushed`, each commit reachable from HEAD that
-no remote-tracking branch holds; with no remote-tracking branch at all it
-exits 2, since nothing then shows which commits are new (talOS's own whole
-history holds config changes older than this rule). For every robot config
+included) on its own; with `--unpushed`, each commit reachable from HEAD
+(detached or not, through merges) that no remote-tracking branch of the
+remote named `origin` (`refs/remotes/origin/`, nested names included)
+holds: those are already past the push this guards, and CI judges every
+commit that reaches main, a pull request or a branch it runs on (below).
+Another remote's branch (a peer's, or one named `origin2`) and the
+branch's upstream (which may be on a peer, or a local branch) excuse
+nothing. When
+`origin` has no remote-tracking branch (no such remote, a renamed one, or
+none fetched) it exits 2, since nothing then shows which commits are new
+(talOS's own whole history holds config changes older than this rule, so
+judging all of it would fail every run). For every robot config
 (below) that commit changes, it reads the parent and commit blobs directly
 from git
 (`git cat-file blob`), parses both as TOML 1.0 with `tomllib` (failing closed
@@ -106,6 +114,9 @@ Accepted bounds:
 - Each changed file is compared on its own parsed TOML rather than merging
   it with the files it points at; re-pointing `include`, `[[subsystems]]`
   `path`/`defaults` or `[subsystem]` `defaults` is guarded directly instead.
+- `--unpushed` trusts the name `origin` and the refs under it: a ref made by
+  hand under `refs/remotes/origin/` (`git update-ref`), or a peer's remote
+  renamed to `origin`, cannot be told apart from a fetch of the real one.
 
 Prints each finding as `<commit> <file>: <what>`; exits 1 when there is one,
 2 on a usage, environment or git error. CI's lint job and tools/prepush.sh run
@@ -754,15 +765,19 @@ def commit_findings(pinned, commit, parents, reach=None):
 def check(base=None):
     """Every finding not covered by a trailer in base..HEAD (with shared
     history), or with no base in the commits reachable from HEAD that no
-    remote-tracking branch holds (CannotCheck when there is none)."""
+    branch of the remote `origin` holds (CannotCheck when it has none)."""
     pinned = pinned_git()
     if base is None:
-        if not git("for-each-ref", "--count=1", "refs/remotes"):
+        # `refs/remotes/origin` matches whole segments: refs/remotes/origin/*
+        # (nested names included), never refs/remotes/origin2/*.
+        held = sorted(set(git("for-each-ref", "--format=%(objectname)",
+                              "refs/remotes/origin").split()))
+        if not held:
             raise CannotCheck(
-                "--unpushed: no remote-tracking branch shows which commits "
-                "are new; fetch origin/main or set an upstream, or pass "
-                "--base <rev>")
-        commits = ["HEAD", "--not", "--remotes"]
+                "--unpushed: no remote-tracking branch of origin shows which "
+                "commits are new (another remote's, a peer's, has met no CI); "
+                "fetch origin, or pass --base <rev>")
+        commits = ["HEAD", "--not", *held]
     else:
         git("merge-base", base, "HEAD")
         commits = [f"{base}..HEAD"]
@@ -787,7 +802,7 @@ def main(argv):
     which.add_argument("--base",
                        help="check the commits since the merge base with this")
     which.add_argument("--unpushed", action="store_true",
-                       help="check the commits on no remote-tracking branch")
+                       help="check the commits on no branch of origin")
     args = parser.parse_args(argv)
     try:
         found = check(args.base)
