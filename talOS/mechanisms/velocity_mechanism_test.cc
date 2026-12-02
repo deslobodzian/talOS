@@ -172,6 +172,57 @@ TEST_F(VelocityMechanismTest, AtSpeedNeedsConsecutiveEntryTicks) {
   EXPECT_TRUE(flywheel().at_speed());
 }
 
+// At speed counts only ticks the node observed in a row: a driving tick more
+// than two periods after the last (a stalled node, which the bridge's owner
+// timeout may have sent neutral while the wheel coasted) loses at speed and
+// counts as the first entry tick. From two entry ticks, or at speed, the
+// node pauses; the wheel stays in the entry band (59, or coasting to 58.5
+// during a 100 ms stall the bridge ended in neutral). A 10 ms pause (two
+// periods) is observed: at speed on the tick back. One tick more (15 ms) and
+// the stall restart the count: at speed two ticks after the tick back.
+// REQ-SAFE-37
+TEST_F(VelocityMechanismTest, AtSpeedRestartsAfterANodeStall) {
+  struct Row {
+    std::chrono::milliseconds pause;
+    bool bridge_neutralizes;
+    bool at_speed_back;
+  };
+  for (const bool start_at_speed : {false, true}) {
+    for (const Row& row : {Row{10ms, false, true}, Row{15ms, false, false},
+                           Row{100ms, true, false}}) {
+      SCOPED_TRACE(::testing::Message()
+                   << (start_at_speed ? "at speed" : "two entry ticks")
+                   << ", pause " << row.pause.count() << " ms");
+      sim.step(110ms);  // the lane goes stale: readiness starts over
+      SetVelocity(59.0);
+      Drive(60.0, start_at_speed ? 15ms : 10ms);
+      ASSERT_EQ(flywheel().at_speed(), start_at_speed);
+      sim.pause("shooter", row.pause);
+      bool saw_neutral = false;
+      for (auto t = 0ms; t < row.pause; t += 5ms) {
+        if (t == 60ms) hw.set_motor("shooter", "flywheel", 0.0, 58.5);
+        PublishTarget(sim, "shooter", "teleop",
+                      control::VelocityTarget{60.0, 0.0});
+        sim.step(5ms);
+        if (t + 5ms < row.pause && Applied().mode == Mode::kNeutral) {
+          saw_neutral = true;
+        }
+      }
+      EXPECT_EQ(saw_neutral, row.bridge_neutralizes);
+      ASSERT_EQ(shooter.tick_gap, row.pause);
+      ASSERT_EQ(Applied().mode, Mode::kVelocity);
+      EXPECT_EQ(flywheel().at_speed(), row.at_speed_back)
+          << "on the tick back, at " << flywheel().velocity_rps();
+      if (!row.at_speed_back) {
+        Drive(60.0, 5ms);
+        EXPECT_FALSE(flywheel().at_speed()) << "one tick later";
+        Drive(60.0, 5ms);
+        EXPECT_TRUE(flywheel().at_speed()) << "two ticks later";
+      }
+    }
+  }
+}
+
 // Once at speed it stays inside the exit band, leaves past it, and must
 // re-enter the entry band for the full count.
 // REQ-SAFE-37

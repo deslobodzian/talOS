@@ -138,7 +138,7 @@ gap beyond two periods counts toward what permits an action: a stall-homing
 push starts over, a hold latched before it is taken again where the
 mechanism is when it moved more than `tolerance_rot`, and the at-goal and
 piece debounces count two periods of it (ticks persistently that far apart
-still confirm, more slowly). What stops or faults (the homing and move timeouts,
+still confirm, more slowly), and at speed starts its count over. What stops or faults (the homing and move timeouts,
 `kStall`, `kHomingStall`) counts all of it, so a stall can trip them early.
 Two periods (`ObservationGap` in `params.h`) are at most the owner timeout
 in any config the loader accepts; a gap of exactly two periods (one missed
@@ -366,14 +366,17 @@ is `control::VelocityState` (`requested_rps` is the clamped goal).
 | Key | Unit | Default | Meaning |
 |---|---|---|---|
 | `at_speed_entry_rps` | rot/s | 2.0 | entry band around the clamped goal |
-| `at_speed_entry_tick_count` | ticks | 3 | consecutive ticks in the entry band to become at speed |
+| `at_speed_entry_tick_count` | ticks | 3 | consecutive ticks in the entry band, none after a node stall but the first, to become at speed |
 | `at_speed_exit_frac` | fraction | 0.1, in (0, 1] | stays at speed while the error is within `max(at_speed_entry_rps, at_speed_exit_frac * |goal|)` |
 | `spin_down_rps2` | rot/s² | 0 (off) | a live goal smaller than (or opposite to) the last command is approached at most this fast; losing the goal is neutral at once, and the first goal after a tick that drove nothing (a lost goal, a disable, a node start, or more than two node periods since the last driving tick: a stalled node, which the bridge's owner timeout may have sent neutral while the wheel slowed) is approached from the measured velocity, so a wheel that kept spinning is not reversed at once, nor a braking one spun back up toward an old command. Two periods are at most the owner timeout in any config the loader accepts (an actuator owner's `period_us` is at most a quarter of `command_timeout_us`, so the owner timeout is half of it); a gap of exactly two periods (one missed tick) continues the ramp, and a tick restarting after a longer one steps one node period at this rate toward the goal from the measured velocity, so a node whose ticks land persistently past two periods (an overrunning `update()`) still winds the wheel down, and a long stall gives no jump. Only from a finite sample at most `ReadinessAgeBound` old at that tick (`Motor::velocity_age()` plus `HardwareLink::age()`), since a frame frozen by a CAN gap, or a State by a link gap, stays valid while a braking wheel slows; without one the tick drives nothing (neutral, `kStopped`) and the next tries again, so the first goal waits for a recent sample: no tick with States `[robot] period_us` = 5 ms apart and frames at 200 Hz, but a `[robot] period_us` near `ReadinessAgeBound` can hold it neutral for as long as each State arrives too old |
 | `slot` | | 0 | gain slot |
 
 A goal of at most 1e-3 rot/s is never at speed, and a change of the clamped
 goal by more than 1e-3 rot/s restarts the entry count (asked goals beyond
-`max_velocity_rps` that clamp to the same goal do not). A tick counts
+`max_velocity_rps` that clamp to the same goal do not). So does a driving
+tick more than two node periods after the last (a stalled node): it loses
+at speed and counts as the first entry tick, so a node ticking persistently
+that far apart is at speed only with an `at_speed_entry_tick_count` of 1. A tick counts
 toward at speed only on a recent velocity sample: `Motor::velocity_age()`,
 its age at the State it arrived in, at most `ReadinessAgeBound` (`devices.h`: four status periods,
 20 ms at 200 Hz, the age at which the RoboRIO reports a signal late; wider
@@ -450,7 +453,7 @@ paused without a goal, hold on an unhomed mechanism, stall and limit-switch
 homing on the physics simulator's motor and home switch, settling after
 limit-switch homing (no overshoot past a switch with no hard stop on the
 physics simulator, a timeout when it never comes to rest, a disable ending
-the run), gravity for elevator and arm, a hold after a node stall, turret wrap, at-goal and at-speed edges (the at-goal debounce across a node stall)
+the run), gravity for elevator and arm, a hold after a node stall, turret wrap, at-goal and at-speed edges (the at-goal debounce and at speed across a node stall)
 (including at speed lost on a velocity sample past `ReadinessAgeBound` or
 of unknown age, and reached before the clock mapping converges, REQ-DEV-22), spin-down (including a first goal held neutral until its sample is recent at the tick, and a ramp restarted one step from the wheel after a node stall, or on every tick of a node whose ticks land persistently past two periods), faults, the roller's phases, an invalid piece-sensor sample
 (a held piece kept, intaking neutral, a debounce started over), the piece

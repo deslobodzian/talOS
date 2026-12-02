@@ -125,10 +125,11 @@ void VelocityMechanism::update() {
   // period's step is a normal tick's; the real gap's could jump. After a
   // tick that drove nothing the wheel was neutral, the next tick continues
   // the ramp, so its restart steps nothing.
+  const bool after_gap = last_drive_ && now - *last_drive_ > ramp_gap_;
   std::optional<double> commanded;
   if (spin) {
     const double goal_rps = std::clamp(request_rps_, -max_rps_, max_rps_);
-    if (last_drive_ && now - *last_drive_ <= ramp_gap_) {
+    if (last_drive_ && !after_gap) {
       commanded = detail::StepSpinDown(
           goal_rps, last_commanded_rps_, max_rps_, spin_down_rps2_,
           std::chrono::duration<double>(now - *last_drive_).count());
@@ -155,7 +156,7 @@ void VelocityMechanism::update() {
   velocity_rps_ = motor_.velocity();
   velocity_recent_ = velocity_recent();
   current_a_ = motor_.current();
-  readiness(goal_rps_);
+  readiness(goal_rps_, after_gap);
 }
 
 // The velocity's age at its State against ReadinessAgeBound; an unknown age
@@ -175,15 +176,20 @@ bool VelocityMechanism::ramp_start_recent() const {
 }
 
 // The shooter's readiness rule: consecutive ticks inside the entry band of
-// the clamped goal to enter, the wider exit band to stay.
-void VelocityMechanism::readiness(double requested_rps) {
+// the clamped goal to enter, the wider exit band to stay. A driving tick
+// after a gap (more than ramp_gap_ since the last driving tick: a stalled
+// node, whose wheel the bridge may have sent neutral unseen) loses at speed
+// and starts the count over at itself, as a changed goal does: at speed is
+// a permit, and the ticks before the gap are not consecutive observations.
+void VelocityMechanism::readiness(double requested_rps, bool after_gap) {
   bool at_speed = phase_ == VelocityPhase::kAtSpeed;
   if (!driving_ || std::abs(goal_rps_) <= kTargetEpsilonRps) {
     at_speed = false;
     entry_ticks_ = 0;
     readiness_goal_rps_ = 0;
   } else {
-    if (std::abs(requested_rps - readiness_goal_rps_) > kTargetEpsilonRps) {
+    if (after_gap ||
+        std::abs(requested_rps - readiness_goal_rps_) > kTargetEpsilonRps) {
       at_speed = false;
       entry_ticks_ = 0;
       readiness_goal_rps_ = requested_rps;

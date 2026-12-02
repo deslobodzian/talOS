@@ -77,7 +77,9 @@ class VelocityMechanism {
   // at_speed_entry_rps of the clamped goal; kept while within the exit band,
   // max(at_speed_entry_rps, at_speed_exit_frac * |goal|); lost when the
   // error leaves it, the clamped goal changes by more than
-  // kTargetEpsilonRps, or the goal stops. A tick
+  // kTargetEpsilonRps, the goal stops, or a driving tick comes more than two
+  // node periods after the last (a stalled node), which counts as the first
+  // entry tick again. A tick
   // counts only on a recent velocity sample: Motor::velocity_age(), read
   // from its State and so known without the bridge's clock mapping, at most
   // ReadinessAgeBound (four status periods). Any other sample, an unknown age
@@ -98,7 +100,7 @@ class VelocityMechanism {
   control::VelocityState state() const;
 
  private:
-  void readiness(double requested_rps);
+  void readiness(double requested_rps, bool after_gap);
   bool velocity_recent() const;
   bool ramp_start_recent() const;
 
