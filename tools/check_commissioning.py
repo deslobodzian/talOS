@@ -82,8 +82,10 @@ Accepted bounds:
   of extension) fails closed; a regular file of another name that no config
   points at, and non-TOML gitlinks (mode `160000`, git submodules; a gitlink
   at a non-exempt `*.toml` path still fails closed as a non-regular file
-  mode), are not inspected. A config launched by a name without the `.toml`
-  suffix (`--config robot.conf`) is not a root, and an absolute pointer or
+  mode), are not inspected. A robot config launched by a name without the
+  `.toml` suffix (`--config robot.conf`) is not a root, so nothing checks it
+  unless a `.toml` config points at it: neither the launcher's `--config`
+  nor `talos_bundle`'s `config` refuses such a name. An absolute pointer or
   one leaving the repository names no tracked file.
 - Any path under exact-case `EXEMPT_DIRECTORIES` (`examples`, `tests`,
   `fixtures`) or a `*testdata` directory that no robot config reaches is
