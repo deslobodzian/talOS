@@ -161,9 +161,7 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
                                            std::string_view kind) -> bool {
     if (count <= cap) return true;
     if (throw_on_error) {
-      throw std::invalid_argument(
-          "invalid hardware device count: " + std::to_string(count) + " " +
-          std::string{kind} + ", at most " + std::to_string(cap));
+      throw std::invalid_argument(DeviceCountReason(count, kind, cap));
     }
     return false;
   };
@@ -626,6 +624,13 @@ uint64_t HashConfig(const Config& c) noexcept {
 void Validate(const Config& c) { (void)ValidateImpl(c, true); }
 
 bool IsValid(const Config& c) noexcept { return ValidateImpl(c, false); }
+
+std::string DeviceCountReason(std::size_t count, std::string_view kind,
+                              std::size_t cap) {
+  return "invalid hardware device count: " + std::to_string(count) + " " +
+         std::string{kind} + "; the gateway carries at most " +
+         std::to_string(cap);
+}
 
 CanBusList CanBuses(const Config& c) {
   CanBusList list{};

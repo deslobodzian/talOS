@@ -710,6 +710,19 @@ bool IsCANcoder(const RawDevice& d) {
   return s != nullptr && s->kind == hardware::SensorKind::kCANcoder;
 }
 
+// Refuses more than `cap` of `devices` of kind T, naming `kind` ("digital
+// inputs"), the count and the cap.
+template <typename T>
+void CheckDeviceCount(const std::vector<RawDevice>& devices, std::size_t cap,
+                      std::string_view kind) {
+  const auto count = static_cast<std::size_t>(std::ranges::count_if(
+      devices,
+      [](const RawDevice& d) { return std::holds_alternative<T>(d.config); }));
+  if (count > cap) {
+    throw std::invalid_argument(hardware::DeviceCountReason(count, kind, cap));
+  }
+}
+
 // A switch on the TalonFX's own limit input; absent keeps Phoenix's default,
 // an enabled normally open switch.
 hardware::LimitSwitch ReadLimitSwitch(const toml::table& t, const char* key,
@@ -2453,6 +2466,22 @@ RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
     }
   }
 
+  // The device lists below hold no more than each kind's cap and would
+  // refuse one more without naming it, so each kind's count is refused here
+  // first, naming the kind and the cap. Motors are Validate's: their list
+  // holds twice the cap, so an unvalidated inventory can carry more.
+  CheckDeviceCount<hardware::SensorConfig>(raw_devices, hardware::kMaxSensors,
+                                           "sensors");
+  CheckDeviceCount<hardware::DigitalInputConfig>(
+      raw_devices, hardware::kMaxDigitalInputs, "digital inputs");
+  CheckDeviceCount<hardware::DigitalOutputConfig>(
+      raw_devices, hardware::kMaxDigitalOutputs, "digital outputs");
+  CheckDeviceCount<hardware::AnalogInputConfig>(
+      raw_devices, hardware::kMaxAnalogInputs, "analog inputs");
+  CheckDeviceCount<hardware::EncoderConfig>(raw_devices, hardware::kMaxEncoders,
+                                            "encoders");
+  CheckDeviceCount<hardware::PwmConfig>(raw_devices, hardware::kMaxPwmOutputs,
+                                        "PWM outputs");
   for (const auto& dev : raw_devices) {
     auto& owned = result.subsystems[dev.subsystem];
     std::visit(

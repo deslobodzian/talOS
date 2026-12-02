@@ -581,6 +581,12 @@ struct Config {
 void Validate(const Config& config);
 // Non-throwing, allocation-free form of Validate() for the RoboRIO loop.
 bool IsValid(const Config& config) noexcept;
+// The refusal of `count` devices of `kind` (plural, as "digital inputs")
+// past the gateway's `cap` (kMaxMotors, ...): "invalid hardware device
+// count: 9 digital inputs; the gateway carries at most 8". Validate and
+// config load both refuse with it.
+std::string DeviceCountReason(std::size_t count, std::string_view kind,
+                              std::size_t cap);
 uint64_t ConfigurationId(const Config& config);
 // Non-throwing, allocation-free form of ConfigurationId(): returns 0 when
 // IsValid(config) is false.

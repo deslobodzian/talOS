@@ -451,30 +451,40 @@ TEST(ConfigTest, HardwareRangesAreRefusedPastTheirBounds) {
     }
     return text;
   };
-  const auto cap = [&](std::string_view section, std::size_t max,
+  // One past each kind's cap is refused naming the kind, the count and the
+  // cap. `documented` is the cap docs/DATA_FLOW.md states (its size tags
+  // are held to the constants by tools/data_flow_sizes.cc).
+  const auto cap = [&](std::string_view section, std::string_view kind,
+                       std::size_t documented, std::size_t max,
                        const auto& keys) {
-    rows.push_back({std::string{section} + " count <= " + std::to_string(max),
-                    "@",
-                    devices(section, max, keys),
-                    devices(section, max + 1, keys),
-                    {"device count"}});
+    EXPECT_EQ(max, documented) << section;
+    rows.push_back(
+        {std::string{section} + " count <= " + std::to_string(max),
+         "@",
+         devices(section, max, keys),
+         devices(section, max + 1, keys),
+         {"device count", std::to_string(max + 1) + " " + std::string{kind},
+          "the gateway carries at most " + std::to_string(max)}});
   };
   const auto numbered = [](std::string key, int first) {
     return [key, first](std::size_t i) {
       return key + " = " + std::to_string(static_cast<int>(i) + first) + "\n";
     };
   };
-  cap("motors", hardware::kMaxMotors, numbered("can_id", 1));
-  rows.back().named.emplace_back("17 motors");
-  cap("sensors", hardware::kMaxSensors, numbered("can_id", 1));
-  cap("digital_inputs", hardware::kMaxDigitalInputs, numbered("dio", 0));
-  cap("digital_outputs", hardware::kMaxDigitalOutputs, numbered("dio", 0));
-  cap("analog_inputs", hardware::kMaxAnalogInputs, numbered("channel", 0));
-  cap("encoders", hardware::kMaxEncoders, [](std::size_t i) {
+  cap("motors", "motors", 16, hardware::kMaxMotors, numbered("can_id", 1));
+  cap("sensors", "sensors", 12, hardware::kMaxSensors, numbered("can_id", 1));
+  cap("digital_inputs", "digital inputs", 8, hardware::kMaxDigitalInputs,
+      numbered("dio", 0));
+  cap("digital_outputs", "digital outputs", 4, hardware::kMaxDigitalOutputs,
+      numbered("dio", 0));
+  cap("analog_inputs", "analog inputs", 4, hardware::kMaxAnalogInputs,
+      numbered("channel", 0));
+  cap("encoders", "encoders", 4, hardware::kMaxEncoders, [](std::size_t i) {
     return "dio_a = " + std::to_string(2 * i) +
            "\ndio_b = " + std::to_string(2 * i + 1) + "\n";
   });
-  cap("pwm_outputs", hardware::kMaxPwmOutputs, numbered("channel", 0));
+  cap("pwm_outputs", "PWM outputs", 4, hardware::kMaxPwmOutputs,
+      numbered("channel", 0));
   for (const auto& bound : rows) ExpectBound(bound);
 }
 

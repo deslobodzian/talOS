@@ -134,7 +134,8 @@ on 63), an analog input's `channel` in [0, 7] and a PWM output's in [0, 19]
 DutyCycleEncoder's `offset_rot` in [-0.5, 0.5), and a QuadratureEncoder's
 `counts_per_rev` above 0; a refusal names the device, the key and its
 value. Each device kind's count is capped by the State datagram
-([device caps](../../docs/DATA_FLOW.md#state-frame-growth)).
+([device caps](../../docs/DATA_FLOW.md#state-frame-growth)); a refusal
+names the kind, the count and the cap.
 
 A motor's `supply_limit_a`, `stator_limit_a`, `max_voltage` (at most 12),
 `rotor_to_sensor_ratio`, `sensor_to_mechanism_ratio`, `max_velocity_rps`,
