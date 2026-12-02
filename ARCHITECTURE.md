@@ -47,10 +47,14 @@ codecs unchanged, and each supplies only:
   (`PhoenixBackend`; `SimBackend`, `sim::PhysicsSimBackend`, the latter
   with a MuJoCo world as its external plant under the MuJoCo gateway);
 - a fixed-period loop that ticks the `Endpoint` on a monotonic clock
-  (`Gateway::SetClock`) with the Driver Station's enable, observes the same
-  flags in one `driver_station::ModeTracker` every tick, and sends Driver
-  Station packets stamped by it and carrying the gateway's boot id (random
-  and nonzero per program start, the one its State carries);
+  (the RoboRIO program also hands the gateway that clock,
+  `Gateway::SetClock`, so a stalled `Read` is checked against the time it
+  ended; `sim_gateway` and the MuJoCo gateway do not, so their States
+  depend only on the tick times) with the Driver Station's enable,
+  observes the same flags in one `driver_station::ModeTracker` every tick,
+  and sends Driver Station packets stamped by it and carrying the gateway's
+  boot id (random and nonzero per program start, the one its State
+  carries);
 - its Driver Station source (the RoboRIO's NetComm reader, a scripted one in
   simulation);
 - a UDP socket connected to one companion address (built into the RoboRIO
