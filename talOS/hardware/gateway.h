@@ -294,8 +294,8 @@ class Gateway {
   FixedVector<uint16_t, kMaxMotors + kMaxSensors> unavailable_;
   FixedVector<uint16_t, kMaxMotors + kMaxSensors> restoring_ids_;
   // Motors isolated for a failed send (IsolateFailedMotors) with no driving
-  // send of them out since: one that fails again within
-  // kRepeatSendFailureWindowUs of its last restore's end waits out its
+  // send of them out since: one that fails again less than
+  // kRepeatSendFailureWindowUs after its last restore's end waits out its
   // restore backoff before its next restore.
   FixedVector<uint16_t, kMaxMotors> send_failed_;
   // One device's restore schedule: when its next restore may start, the

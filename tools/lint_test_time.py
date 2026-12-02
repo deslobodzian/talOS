@@ -80,7 +80,8 @@ reason starts `baseline:` records, with its count, hits a pattern found when
 the lint learned it, observed rather than reviewed; it may sit beside one
 reviewed line of the same path and kind, and their counts add. The baseline
 is closed: a `baseline:` line fails unless FROZEN_BASELINE below holds its
-path and kind with a count at least its own. A reviewed line for a test
+path and kind with a count at least its own, and a FROZEN_BASELINE key with
+no `baseline:` line fails, so the frozen set shrinks with the baseline. A reviewed line for a test
 source, test helper or Studio test fails unless its reason's first word is
 a lane (`integration: ...`; fast, heavy, integration, e2e, perf, soak), and
 the lane fails when a Bazel test rule whose own source the path is (its
@@ -902,7 +903,6 @@ FROZEN_BASELINE = {
     ("bench/main_processor/simulation/soak_test.py", "clock"): 1,
     ("examples/mujoco_rig/shot_test.py", "clock"): 1,
     ("studio/bridge/bandwidth_test.py", "clock"): 2,
-    ("talOS/launcher/launcher_edge_test.cc", "sleep"): 3,
     ("talOS/launcher/session_report_live_test.py", "clock"): 3,
     ("talOS/mechanisms/stall_homing_sim_test.py", "clock"): 1,
     ("talOS/rtms/test.cc", "clock"): 2,
@@ -978,6 +978,15 @@ def lint(files, read, allowlist_text, out=sys.stdout):
             failures += 1
             print(f"{ALLOWLIST}: `{path} {kind}` baseline {count} is above "
                   f"its frozen {frozen}; the baseline only shrinks", file=out)
+    # Judged once the allowlist parses: a malformed baseline line is not
+    # yet a missing one.
+    for path, kind in sorted(set(FROZEN_BASELINE) - set(baseline)
+                             if not errors else ()):
+        failures += 1
+        print(f"{ALLOWLIST}: `{path} {kind}` is frozen with no baseline "
+              f"line; delete its key from FROZEN_BASELINE in "
+              f"tools/lint_test_time.py, so the frozen set shrinks with the "
+              f"baseline", file=out)
     owned = test_rule_lanes(files, read)
     for (path, kind), reason in sorted(reasons.items()):
         lane = claimed_lane(reason)

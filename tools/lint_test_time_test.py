@@ -357,7 +357,8 @@ class LintTestTimeTest(unittest.TestCase):
 
     # AGENTS.md "Verification practice" 4 and 9: the baseline is closed. A
     # new hit cannot be baselined, in a new file or by raising a frozen
-    # count; a baseline line may go, or become a reviewed line.
+    # count; a baseline line may go, or become a reviewed line, and its
+    # frozen key goes with it, so the key cannot later re-admit a hit.
     def test_the_baseline_only_shrinks_from_its_frozen_set(self):
         path = "talOS/launcher/launcher_test.cc"
         frozen = {(path, "sleep"): 2}
@@ -382,9 +383,12 @@ class LintTestTimeTest(unittest.TestCase):
                  "baseline 3 is above its frozen 2"),
                 ("lowered count", {path: SLEEP},
                  f"{path} sleep 1 baseline: observed\n", 0, "no new"),
-                ("line removed", {path: ""}, "", 0, "no new"),
+                ("line removed", {path: ""}, "", 1,
+                 f"`{path} sleep` is frozen with no baseline line; delete "
+                 f"its key from FROZEN_BASELINE"),
                 ("reviewed instead", {path: SLEEP * 2, **build},
-                 f"{path} sleep 2 integration: spawns\n", 0, "no new")):
+                 f"{path} sleep 2 integration: spawns\n", 1,
+                 f"`{path} sleep` is frozen with no baseline line")):
             with self.subTest(name):
                 failures, out = lint(files, allowlist, frozen=frozen)
                 self.assertEqual(failures, expected, out)
