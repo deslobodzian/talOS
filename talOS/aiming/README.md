@@ -43,13 +43,16 @@ naming the key or row.
 * `turret_rad` is the turret angle CCW+ from the mount yaw. It is not
   wrapped: among the equivalent angles `a + 2 pi k` it is the one inside
   `TurretTravel [min_rad, max_rad]` nearest the measured turret angle, so a
-  turret with more than a turn of travel does not unwind needlessly.
-  Otherwise `turret_reachable` is false and a limit is held: the limit the
-  needed angle has just crossed, if it is within `seam_hysteresis_rad`
-  (default 0.05 rad) of it, so noise on the seam of a full-turn travel
-  cannot sweep the turret to the other end every tick; else the limit
-  nearer the measured turret angle (on a tie, the one nearer `a`), so noise
-  in a dead-zone target cannot swing it between limits.
+  turret with more than a turn of travel does not unwind needlessly. At a
+  seam, while the turret is within `seam_hysteresis_rad` (default 0.05 rad)
+  of a limit and the equivalent nearest it lies at most that far past the
+  limit, the limit is held and `turret_reachable` is false, even when an
+  equivalent on the far side is inside the travel, so noise on the seam of
+  a full-turn travel cannot sweep the turret to the other end every tick.
+  When no equivalent is inside the travel, `turret_reachable` is false and
+  the limit nearer the measured turret angle is held (on a tie, the one
+  nearer `a`), so noise in a dead-zone target cannot swing it between
+  limits.
 * Distances are horizontal, in metres; the vertical part of the shot lives
   in the table (`hood_rad`, `flywheel_rps`, `time_of_flight_s`), measured on
   the field.
