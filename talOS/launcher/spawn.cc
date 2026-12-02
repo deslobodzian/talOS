@@ -11,10 +11,15 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #endif
+#ifdef __APPLE__
+#include <libproc.h>
+#include <sys/proc_info.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -40,6 +45,28 @@ std::map<pid_t, int>& ProcessLifetimes() {
 // Closes every descriptor except `keep_a` and `keep_b`. System calls only, so
 // it is safe in a forked child of a multithreaded process.
 void CloseDescriptorsExcept(int keep_a, int keep_b) {
+#if defined(__APPLE__)
+  // macOS has no close_range, and the loop below makes one close() per
+  // number up to the descriptor limit, which `bazel run` raises to
+  // kern.maxfilesperproc (92160 on the Mac mini: 8 ms a spawn). The kernel
+  // lists this process's open descriptors instead: proc_pidinfo is the stub
+  // of one system call (proc_info), into a buffer on this stack. A forked
+  // child has one thread, so nothing opens a descriptor behind the list, and
+  // a list that fills the buffer may be cut short, so only a shorter one is
+  // taken as every open descriptor.
+  struct proc_fdinfo open_fds[kGuardianListedDescriptors];
+  const int listed = ::proc_pidinfo(::getpid(), PROC_PIDLISTFDS, 0, open_fds,
+                                    static_cast<int>(sizeof open_fds));
+  if (listed > 0 && static_cast<std::size_t>(listed) < sizeof open_fds) {
+    const std::size_t count =
+        static_cast<std::size_t>(listed) / sizeof open_fds[0];
+    for (std::size_t i = 0; i < count; ++i) {
+      const int fd = open_fds[i].proc_fd;
+      if (fd != keep_a && fd != keep_b) ::close(fd);
+    }
+    return;
+  }
+#endif
 #if defined(__linux__) && defined(SYS_close_range)
   // Linux 5.9+: at most three calls, however high RLIMIT_NOFILE is.
   const unsigned lo = static_cast<unsigned>(keep_a < keep_b ? keep_a : keep_b);

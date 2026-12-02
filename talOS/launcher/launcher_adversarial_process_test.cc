@@ -6,6 +6,8 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <poll.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -184,6 +186,85 @@ TEST(LauncherAdversarial, SpawnGuardianClosesInheritedFdsBeforeReturn) {
       ASSERT_EQ(got, 0) << "expected immediate EOF, got=" << got
                         << " errno=" << read_err;
     }
+  }
+}
+
+// REQ-SAFE-30, REQ-OPS-11, REQ-OPS-33: the guardian keeps no inherited
+// descriptor wherever it lies in the table. macOS's guardian closes the
+// descriptors the kernel lists for it, not every number up to the limit, so
+// the two layouts a list could miss are held here: a descriptor numbered far
+// above every other, and one among more open descriptors than the list holds
+// (kGuardianListedDescriptors; the guardian then closes every number). The
+// member outlives the check and the write end is close-on-exec, so only the
+// guardian, which never execs, could still hold it.
+TEST(LauncherAdversarial, SpawnGuardianClosesAHighDescriptorAndAFullTable) {
+  constexpr int kHighDescriptor = 16000;
+  constexpr int kTableSize = 16384;
+  rlimit original{};
+  ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &original), 0);
+  ASSERT_TRUE(original.rlim_max == RLIM_INFINITY ||
+              original.rlim_max >= static_cast<rlim_t>(kTableSize))
+      << "RLIMIT_NOFILE's hard limit " << original.rlim_max
+      << " cannot hold descriptor " << kHighDescriptor;
+  rlimit raised = original;
+  if (raised.rlim_cur < static_cast<rlim_t>(kTableSize)) {
+    raised.rlim_cur = kTableSize;
+  }
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &raised), 0);
+  struct RestoreLimit {
+    rlimit limit;
+    ~RestoreLimit() { ::setrlimit(RLIMIT_NOFILE, &limit); }
+  } restore{original};
+
+  std::vector<int> padding_fds;
+  struct FdCloser {
+    std::vector<int>& fds;
+    ~FdCloser() {
+      for (const int fd : fds) ::close(fd);
+    }
+  } close_padding{padding_fds};
+  const int devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(devnull, 0);
+  padding_fds.push_back(devnull);
+
+  for (const int padding : {0, kGuardianListedDescriptors + 64}) {
+    SCOPED_TRACE(std::to_string(padding) + " other open descriptors");
+    for (int i = 0; i < padding; ++i) {
+      const int dup_fd = ::fcntl(devnull, F_DUPFD_CLOEXEC, 3);
+      ASSERT_GE(dup_fd, 0) << "descriptor " << i << ": errno " << errno;
+      ASSERT_LT(dup_fd, kHighDescriptor);
+      padding_fds.push_back(dup_fd);
+    }
+    int extra[2]{-1, -1};
+    ASSERT_TRUE(CloseOnExecPipe(extra));
+    const int high = ::fcntl(extra[1], F_DUPFD_CLOEXEC, kHighDescriptor);
+    ASSERT_GE(high, kHighDescriptor) << "errno " << errno;
+    ::close(extra[1]);
+
+    std::string error;
+    const pid_t pid = SpawnProcess({"/bin/sh", "-c", "exec sleep 30"}, error);
+    if (pid <= 0) {
+      ::close(high);
+      ::close(extra[0]);
+      FAIL() << error;
+    }
+    ::close(high);
+    struct pollfd pfd {
+      extra[0], POLLIN, 0
+    };
+    const int ready = ::poll(&pfd, 1, 0);
+    char byte = 0;
+    const ssize_t got = ready > 0 ? ::read(extra[0], &byte, 1) : -1;
+    ::close(extra[0]);
+    SignalProcessGroup(pid, SIGKILL);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    FinishProcessGroup(pid);
+
+    ASSERT_GT(ready, 0) << "descriptor " << high
+                        << " is still open in the guardian";
+    EXPECT_EQ(got, 0);
   }
 }
 

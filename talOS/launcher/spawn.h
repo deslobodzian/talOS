@@ -33,6 +33,9 @@ void SignalProcessGroup(pid_t pid, int signal);
 // Call after reaping the leader: even a clean exit must not leave helpers.
 void FinishProcessGroup(pid_t pid);
 
+// macOS: the open descriptors a guardian lists to close them. With that many
+// or more open it closes every number up to the descriptor limit instead.
+inline constexpr int kGuardianListedDescriptors = 4096;
 // A pipe whose ends both close on exec. False with errno set.
 bool CloseOnExecPipe(int (&fds)[2]);
 
