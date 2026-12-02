@@ -112,6 +112,9 @@ struct Node::Impl {
   detail::GraphSource graph;
   std::optional<std::filesystem::path> session_dir;
   bool reads_graph = false;
+  // Each hosted class's update() (AttachHostedNode), in hosting order; every
+  // tick runs them all, then update.
+  std::vector<std::function<void()>> hosted_updates;
   // update is a callback through the C ABI (NodeAccess::mark_abi_update).
   bool abi_update = false;
   // FailHostedNode was called: NodeAccess::start refuses the node, with
@@ -342,13 +345,14 @@ struct Node::Impl {
         std::uint64_t& ticks;
         ~Counted() { ++ticks; }
       } counted{impl->ticks};
-      if (impl->update) {
+      if (impl->update || !impl->hosted_updates.empty()) {
         struct InUpdate {
           bool& flag;
           explicit InUpdate(bool& f) : flag{f} { flag = true; }
           ~InUpdate() { flag = false; }
         } in_update{impl->in_update};
-        impl->update();
+        for (const auto& hosted : impl->hosted_updates) hosted();
+        if (impl->update) impl->update();
       }
     }
     for (const auto& hook : impl->after_update) hook();
@@ -524,7 +528,8 @@ void NodeAccess::start(Node& node) {
                                 ? "a hosted C++ class failed construction"
                                 : impl.hosted_failure));
   }
-  const bool has_tick = impl.update || !impl.after_update.empty();
+  const bool has_tick =
+      impl.update || !impl.hosted_updates.empty() || !impl.after_update.empty();
   const Time current = node.now();
   if (has_tick && current.nanos() > 0 &&
       impl.period > Duration::max() - Duration{current.nanos()}) {
@@ -718,11 +723,9 @@ void AttachHostedNode(Node& node, std::type_index type,
   if (NodeDetail::find_extension(node, type) != nullptr) {
     throw std::logic_error(impl.name + ": extension added twice");
   }
+  if (update) impl.hosted_updates.reserve(impl.hosted_updates.size() + 1);
   impl.extensions.emplace_back(type, std::move(object));
-  if (update) {
-    impl.update = std::move(update);
-    impl.abi_update = false;
-  }
+  if (update) impl.hosted_updates.push_back(std::move(update));
 }
 
 void FailHostedNode(Node& node, std::string_view class_name,

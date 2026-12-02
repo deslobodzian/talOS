@@ -536,7 +536,12 @@ def cpp_node(library_path, name="main"):
     The library must be a talos_cc_shared_node: it then needs
     libtalos_node.so, which _abi loaded at import, and the loader reuses that
     image (macOS by install name, Linux by soname) rather than a second copy
-    of the framework."""
+    of the framework.
+
+    Built inside a Python node class, the hosted class's update() runs each
+    tick before the Python class's own update(), and several hosted classes
+    run in the order they were built (docs/NODE_DEVELOPMENT_GUIDE.md, "C++
+    nodes hosted from Python")."""
     resolved = _resolve_library(library_path)
     cdll = ctypes.CDLL(resolved)
     fn = getattr(cdll, f"talos_cpp_node_{name}")

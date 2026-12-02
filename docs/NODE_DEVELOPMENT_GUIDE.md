@@ -596,6 +596,14 @@ carry a private copy of the framework (its own statics and extension type
 identities) running against Python's `Node`. A library listing a target the
 framework already links but does not export fails at analysis.
 
+A Python class may host several C++ classes and have an `update()` of its
+own. Each tick runs every hosted class's `update()`, in the order the
+classes were hosted, then the Python class's `update()`, all inside the one
+tick (so each may call `Target::get` and set outputs; the devices flush
+follows them all). A Python class with its own `update()` is a Python node
+for [the 20 ms actuator rule](../talOS/launcher/README.md#python-actuator-periods),
+whatever it hosts.
+
 A hosted class whose constructor throws raises `TalosError` with the
 constructor's message. What that constructor registered (`every()`
 timers, `subscribe` callbacks, `after_update` hooks) stays on the node and

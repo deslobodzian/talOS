@@ -236,6 +236,47 @@ class CppNodeTest(unittest.TestCase):
         self.assertIsNotNone(refused)
         self.assertIn("ThrowingProbe", refused)
 
+    # REQ-DEV-09: every hosted class's update() runs each tick, in hosting
+    # order, before the hosting class's own update(): a hosted class whose
+    # update() never ran would never call Target::get, and its outputs would
+    # go neutral with no error.
+    def test_every_hosted_update_runs_before_the_host_update(self):
+        from talos.testing import Sim
+
+        path = runfiles.Create().Rlocation(os.environ["TALOS_PROBE_LIB"])
+        First = talos.cpp_node(path, "first_counter")
+        Second = talos.cpp_node(path, "second_counter")
+        library = ctypes.CDLL(path)
+        library.talos_probe_update_log_at.argtypes = [ctypes.c_int]
+
+        def update_log():
+            return [library.talos_probe_update_log_at(i)
+                    for i in range(library.talos_probe_update_log_size())]
+
+        seen = []
+
+        class Pair:
+            def __init__(self, node):
+                self.first = First(node)
+                self.second = Second(node)
+
+        class PairWithUpdate(Pair):
+            def update(self):
+                seen.append(update_log())
+
+        for host in (Pair, PairWithUpdate):
+            with self.subTest(host=host.__name__):
+                library.talos_probe_update_log_clear()
+                seen.clear()
+                sim = Sim.from_toml(
+                    "[robot]\nperiod_us = 10000\n"
+                    "command_timeout_us = 100000\n[subsystems.probe]\n")
+                sim.add(host, "probe")
+                sim.step(0.02)
+                self.assertEqual(update_log(), [1, 2, 1, 2])
+                if host is PairWithUpdate:
+                    self.assertEqual(seen, [[1, 2], [1, 2, 1, 2]])
+
     # REQ-DEV-09: talos_cc_shared_node links libtalos_node.so dynamically with
     # soname matching and Linux -z defs, and libtalos_node.so claims the whole
     # //talOS framework closure in exports_filter while linking its packages

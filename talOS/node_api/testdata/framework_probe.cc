@@ -48,6 +48,27 @@ struct ThrowingProbe {
   }
 };
 
+// Which hosted update() ran, in order: 1 for FirstCounter, 2 for
+// SecondCounter (at most kUpdateLogSize entries).
+constexpr int kUpdateLogSize = 64;
+int g_update_log[kUpdateLogSize] = {};
+int g_update_log_size = 0;
+void LogUpdate(int which) {
+  if (g_update_log_size < kUpdateLogSize) {
+    g_update_log[g_update_log_size++] = which;
+  }
+}
+
+// Two hosted classes with an update() each, for one node to host both.
+struct FirstCounter {
+  explicit FirstCounter(talos::Node&) {}
+  void update() { LogUpdate(1); }
+};
+struct SecondCounter {
+  explicit SecondCounter(talos::Node&) {}
+  void update() { LogUpdate(2); }
+};
+
 // A pointer to a non-virtual member function under the Itanium C++ ABI
 // (Linux and macOS): the function's address, then the this-adjustment.
 struct MemberFunction {
@@ -60,8 +81,15 @@ struct MemberFunction {
 TALOS_EXPORT_NODE(probe, Probe)
 TALOS_EXPORT_NODE(failing_probe, FailingProbe)
 TALOS_EXPORT_NODE(throwing_probe, ThrowingProbe)
+TALOS_EXPORT_NODE(first_counter, FirstCounter)
+TALOS_EXPORT_NODE(second_counter, SecondCounter)
 
 extern "C" int talos_probe_orphan_calls() { return g_orphan_calls; }
+extern "C" int talos_probe_update_log_size() { return g_update_log_size; }
+extern "C" int talos_probe_update_log_at(int index) {
+  return index >= 0 && index < g_update_log_size ? g_update_log[index] : 0;
+}
+extern "C" void talos_probe_update_log_clear() { g_update_log_size = 0; }
 
 // The node and devices functions this library calls, as resolved from it.
 extern "C" const void* talos_probe_node_function() {
