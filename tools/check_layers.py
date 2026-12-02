@@ -2728,8 +2728,14 @@ def _main_repo_label(pkg, label):
 # run_public_library_deps_checks' macro_labels says. Every other kind
 # listed makes nothing robot code takes headers from: a binary, a test, a
 # shared library (a `dynamic_deps` edge links, it passes no header), a
-# Python library, a node, a file copy, a test suite. A kind not listed, or a listed name loaded from another file,
-# fails closed: a macro may make a library.
+# Python library, a node, a file copy, a test suite, and these talOS ones,
+# read from their definitions: talos_bundle (a rule whose only provider is
+# DefaultInfo: the bundle directory and its run script), talos_graph_test
+# and talos_sim (macros over a py_test or py_binary, a genrule and a
+# private _talos_config_sources rule that returns an empty DefaultInfo),
+# talos_sim_test, and config_source_test (an analysis test rule; it returns
+# AnalysisTestResultInfo). A kind not listed, or a listed name loaded from
+# another file, fails closed: a macro may make a library.
 def _rules_cc(kind):
     return (None, "@rules_cc//cc:defs.bzl", f"@rules_cc//cc:{kind}.bzl")
 
@@ -2743,6 +2749,7 @@ RULE_SOURCES = {
     "cc_library": _rules_cc("cc_library"),
     "cc_shared_library": _rules_cc("cc_shared_library"),
     "cc_test": _rules_cc("cc_test"),
+    "config_source_test": ("//talOS/build:config_source_test.bzl",),
     "copy_to_bin": ("@aspect_bazel_lib//lib:copy_to_bin.bzl",),
     "exports_files": (None,),
     "filegroup": (None,),
@@ -2753,8 +2760,10 @@ RULE_SOURCES = {
     "py_library": _RULES_PYTHON,
     "py_test": _RULES_PYTHON,
     "robot_model_sync_test": ("//talOS/build:robot_model.bzl",),
+    "talos_bundle": _TALOS_CONTRACT,
     "talos_cc_node": _TALOS_CONTRACT,
     "talos_cc_shared_node": _TALOS_CONTRACT,
+    "talos_graph_test": _TALOS_CONTRACT,
     "talos_messages": _TALOS_CONTRACT,
     "talos_py_node": _TALOS_CONTRACT,
     "talos_sim": _TALOS_CONTRACT,

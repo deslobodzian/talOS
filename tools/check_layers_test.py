@@ -3153,6 +3153,33 @@ class PublicLibraryDepsTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 1, out)
                 self.assertIn(said, out)
 
+    # REQ-SAFE-27: talOS/build's bundle, graph test and analysis test kinds
+    # make no library (RULE_SOURCES says what each makes), so they pass and
+    # are not walked even when public with privileged deps; a new kind
+    # loaded beside them in the same package still fails closed.
+    def test_build_rule_kinds_that_make_no_library_pass(self):
+        load = ('load("//talOS/build:contract.bzl", "talos_bundle", '
+                '"talos_graph_test")\n'
+                'load("//talOS/build:config_source_test.bzl", '
+                '"config_source_test")\n')
+        public = ('    visibility = ["//visibility:public"],\n'
+                  '    deps = ["//talOS/rtms"],\n)\n')
+        for kind in ("talos_bundle", "talos_graph_test",
+                     "config_source_test"):
+            with self.subTest(kind):
+                failures, out = run_public_library_deps(extra={
+                    "talOS/build/testdata/config_source/BUILD":
+                        load + f'{kind}(\n    name = "a",\n' + public})
+                self.assertEqual(failures, 0, out)
+        failures, out = run_public_library_deps(extra={
+            "talOS/build/testdata/config_source/BUILD":
+                load.replace('"talos_graph_test")',
+                             '"talos_graph_test", "talos_new_rule")') +
+                'talos_bundle(name = "a")\ntalos_new_rule(name = "b")\n'})
+        self.assertEqual(failures, 1, out)
+        self.assertIn("`talos_new_rule` loaded from //talOS/build:"
+                      "contract.bzl, which the check does not know", out)
+
     # REQ-SAFE-27: a talOS rule the check cannot classify fails closed even
     # when private: a macro it does not know may make a public library, and
     # a computed name or visibility hides whether robot code may depend on
