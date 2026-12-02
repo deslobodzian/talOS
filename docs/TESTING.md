@@ -72,8 +72,19 @@ above it: `// REQ-SAFE-09` (C++), `# REQ-SAFE-09` (Python),
 `// REQ-SAFE-09` (TypeScript). The `REQ-` prefix keeps catalogue IDs apart
 from TODO.md item IDs (`REQ-RT-01` is not `RT-1`). The catalogue never lists
 test names; the tags are the link. A tag line starts with its first ID
-(`// REQ-SAFE-01, REQ-SAFE-02: why` tags both; a line of a Python docstring
-counts too); an ID later in a sentence is prose, not a tag.
+(`// REQ-SAFE-01, REQ-SAFE-02: why` tags both); an ID later in a sentence is
+prose, not a tag. A tag counts only when it is attached to a test case: in
+the comment block directly above it, with no blank line between (several
+tags may stack), or in a line of a Python test's own docstring. The case is a
+gtest `TEST`, `TEST_F`, `TEST_P`, `TYPED_TEST` or fixture class, a Python
+`test*` function or `Test*` or `TestCase` class (above its decorators), or a
+TypeScript `test(`, `it(` or `describe(`; a disabled or skipped one
+(`DISABLED_`, `#if 0`, a body opening with `GTEST_SKIP()`, `@unittest.skip`,
+a first `self.skipTest(`, `.skip`) holds none. A file header, a helper, a
+note between tests or inside a test's body is not a tag of any test.
+**[enforced: `tools/trace.py --check`; the tags it counts today though no
+case holds them are listed in `tools/trace_unattached.txt`, which only
+shrinks]**
 
 - Every SAFE, CONTRACT, and P0 requirement has a tagged test at its cheapest
   tier or below, or names the bench procedure ([BENCH.md](BENCH.md)) or open

@@ -250,7 +250,7 @@ class NewRobotTest(unittest.TestCase):
 
         generated[planted] = planted_text
         tags = trace.find_tags(files, lambda p: generated.get(p, ""))
-        self.assertIn((planted, 1, "REQ-DEV-23"), tags)
+        self.assertIn((planted, 1, "REQ-DEV-23", True), tags)
 
     # REQ-CONTRACT-35
     def test_robot_with_no_mechanism_passes_the_graph_lint(self):

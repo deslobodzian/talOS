@@ -79,9 +79,10 @@ class TraceTest(unittest.TestCase):
     def test_unknown_tag_fails_naming_file_and_line(self):
         failures, out = check(tree(**{
             "talOS/node/other_test.py":
-                "import x\n\n    # REQ-SAFE-01, REQ-SAFE-99: why\n"}))
+                "import x\n\n\n# REQ-SAFE-01, REQ-SAFE-99: why\n"
+                "def test_x():\n    pass\n"}))
         self.assertEqual(failures, 1, out)
-        self.assertIn("talOS/node/other_test.py:3:", out)
+        self.assertIn("talOS/node/other_test.py:4:", out)
         self.assertIn("REQ-SAFE-99", out)
 
     def test_a_waiver_holds_a_gap_and_fails_once_the_gap_closes(self):
@@ -124,8 +125,9 @@ class TraceTest(unittest.TestCase):
                 self.assertIn("REQ-SAFE-01 (P0, SAFE) has no tagged test", out)
 
     def test_an_escaped_pipe_stays_inside_its_cell(self):
-        # REQ-OPS-37's form: Markdown's `\|` is a pipe inside a cell, so the
-        # priority after it is still the third cell, here an untested P0.
+        # The form of REQ-OPS-37's row: Markdown's `\|` is a pipe inside a
+        # cell, so the priority after it is still the third cell, here an
+        # untested P0.
         escaped = ("| REQ-OPS-02 | A field named `alert_<error\\|warning>` "
                    "alerts. | P0 | ARCH | x | unit |\n")
         files = tree(**{"docs/REQUIREMENTS.md": catalogue(
@@ -501,8 +503,9 @@ class TraceTest(unittest.TestCase):
 
     def test_bringup_citation_does_not_skip_cheapest_tier_for_tagged_tests(
             self):
-        # REQ-DEV-33's form: a P0 requirement citing BR "..." with runnable
-        # Cheapest tier `unit` and only an `integration` tagged test MUST fail.
+        # The form of REQ-DEV-33's row: a P0 requirement citing BR "..." with
+        # runnable Cheapest tier `unit` and only an `integration` tagged test
+        # MUST fail.
         integ_build = (
             'cc_test(\n    name = "node_test",\n'
             '    srcs = ["node_test.cc"],\n'
@@ -922,6 +925,142 @@ class TraceTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 2, out)
                 self.assertIn("tagged quarantine without an open, dated", out)
                 self.assertIn("REQ-SAFE-01 (P0, SAFE) has no tagged test", out)
+
+
+UNATTACHED_CC = {
+    "file header": "// REQ-SAFE-01: this file\n\nTEST(Node, Neutral) {}\n",
+    "note between tests": ("TEST(Node, A) {}\n\n// REQ-SAFE-01\n\n"
+                           "TEST(Node, B) {}\n"),
+    "helper": ("// REQ-SAFE-01\nvoid Helper() {}\n"
+               "TEST(Node, Neutral) { Helper(); }\n"),
+    "after the last test": "TEST(Node, Neutral) {}\n// REQ-SAFE-01\n",
+    "inside a body": ("TEST(Node, Neutral) {\n  // REQ-SAFE-01\n"
+                      "  EXPECT_TRUE(true);\n}\n"),
+    "disabled name": "// REQ-SAFE-01\nTEST(Node, DISABLED_Neutral) {}\n",
+    "disabled suite": "// REQ-SAFE-01\nTEST_F(DISABLED_Node, Neutral) {}\n",
+    "if 0": "#if 0\n// REQ-SAFE-01\nTEST(Node, Neutral) {}\n#endif\n",
+    "skipped first": ("// REQ-SAFE-01\nTEST(Node, Neutral) {\n"
+                      "  GTEST_SKIP() << \"later\";\n}\n"),
+}
+ATTACHED_CC = {
+    "stacked": ("// REQ-RT-01: why\n// REQ-SAFE-01, REQ-OPS-01: why,\n"
+                "// at length.\nTEST(Node, Neutral) {}\n"),
+    "fixture test": "// REQ-SAFE-01\nTEST_F(NodeTest, Neutral) {}\n",
+    "wrapped head": ("// REQ-SAFE-01\nTYPED_TEST(\n    NodeTest,\n"
+                     "    Neutral) {}\n"),
+    "else of if 0": ("#if 0\n#else\n// REQ-SAFE-01\nTEST(Node, Neutral) {}\n"
+                     "#endif\n"),
+    "fixture class": ("// REQ-SAFE-01\nclass Neutral : public "
+                      "::testing::TestWithParam<bool> {};\n"),
+    "conditional skip": ("// REQ-SAFE-01\nTEST(Node, Neutral) {\n"
+                         "  if (Slow()) GTEST_SKIP();\n}\n"),
+}
+UNATTACHED_PY = {
+    "module docstring": ('"""Tests.\n\nREQ-SAFE-01\n"""\n\n\n'
+                         "def test_x():\n    pass\n"),
+    "helper": "# REQ-SAFE-01\ndef helper():\n    pass\n",
+    "string": ('def test_x():\n    text = """\n# REQ-SAFE-01\n"""\n'),
+    "constant": "# REQ-SAFE-01\nLIMIT = 5\n",
+    "skip": ("import unittest\n\n\n# REQ-SAFE-01\n@unittest.skip('later')\n"
+             "def test_x():\n    pass\n"),
+    "skipTest": ("# REQ-SAFE-01\ndef test_x(self):\n"
+                 "    self.skipTest('later')\n"),
+    "blank line": "# REQ-SAFE-01\n\ndef test_x():\n    pass\n",
+}
+ATTACHED_PY = {
+    "comment": "# REQ-SAFE-01\ndef test_x():\n    pass\n",
+    "above decorators": ("import unittest\n\n\n# REQ-SAFE-01\n"
+                         "@unittest.skipIf(False, 'never')\n"
+                         "def test_x():\n    pass\n"),
+    "test docstring": ('def test_x():\n    """Does it.\n\n    REQ-SAFE-01\n'
+                       '    """\n'),
+    "TestCase class": ("import unittest\n\n\n# REQ-SAFE-01\n"
+                       "class Neutral(unittest.TestCase):\n    pass\n"),
+    "method": ("import unittest\n\n\nclass Neutral(unittest.TestCase):\n\n"
+               "    # REQ-SAFE-01\n    async def test_x(self):\n"
+               "        pass\n"),
+}
+UNATTACHED_TS = {
+    "file header": "// REQ-SAFE-01\n\nimport {test} from 'node:test';\n",
+    "skip": "// REQ-SAFE-01\ntest.skip('x', () => {});\n",
+    "x prefix": "// REQ-SAFE-01\nxit('x', () => {});\n",
+    "skip option": "// REQ-SAFE-01\ntest('x', {skip: true}, () => {});\n",
+}
+ATTACHED_TS = {
+    "test": "// REQ-SAFE-01\ntest('x', () => {});\n",
+    "it": "// REQ-SAFE-01\n  it('x', () => {});\n",
+    "describe": "// REQ-SAFE-01\ndescribe('x', () => {});\n",
+}
+
+
+class TagAttachmentTest(unittest.TestCase):
+    """REQ-DEV-45: a tag counts only on the test case it is attached to."""
+
+    def tags(self, path, text):
+        return {(number, attached) for _, number, req_id, attached
+                in trace.find_tags([path], lambda _: text)
+                if req_id == "REQ-SAFE-01"}
+
+    def test_each_language_attaches_tags_only_to_a_live_test_case(self):
+        for path, cases, attached in (
+                ("a/node_test.cc", UNATTACHED_CC, False),
+                ("a/node_test.cc", ATTACHED_CC, True),
+                ("a/node_test.py", UNATTACHED_PY, False),
+                ("a/node_test.py", ATTACHED_PY, True),
+                ("a/node.test.ts", UNATTACHED_TS, False),
+                ("a/node.test.ts", ATTACHED_TS, True)):
+            for name, text in cases.items():
+                with self.subTest(path=path, case=name):
+                    found = self.tags(path, text)
+                    self.assertTrue(found, text)
+                    self.assertEqual({a for _, a in found}, {attached}, text)
+
+    # A file-header tag and a free-standing one no longer cover the row: each
+    # fails naming its line, and the row they named is untested.
+    def test_an_unattached_tag_fails_and_covers_nothing(self):
+        for name in ("file header", "note between tests"):
+            with self.subTest(name):
+                failures, out = check(tree(**{
+                    "talOS/node/node_test.cc": UNATTACHED_CC[name]}))
+                self.assertEqual(failures, 2, out)
+                self.assertIn("talOS/node/node_test.cc:", out)
+                self.assertIn("tag REQ-SAFE-01 is not attached to a test", out)
+                self.assertIn("REQ-SAFE-01 (P0, SAFE) has no tagged test", out)
+
+    # The baseline holds today's unattached tags at exact counts: a listed
+    # one still counts and is reported, one more fails, one fewer fails.
+    def test_the_unattached_baseline_holds_exact_counts(self):
+        header = UNATTACHED_CC["file header"]
+        listed = "talOS/node/node_test.cc REQ-SAFE-01 1\n"
+        for name, source, baseline, expected, needle in (
+                ("listed", header, listed, 0,
+                 "1 tag(s) not attached to a test"),
+                ("one more", "// REQ-SAFE-01\n" + header, listed, 2,
+                 "lists 1 in this file"),
+                ("fixed", ATTACHED_CC["stacked"], listed, 1,
+                 "lists 1 unattached tag(s), 0 remain"),
+                ("malformed", ATTACHED_CC["stacked"],
+                 "talOS/node/node_test.cc REQ-SAFE-01\n", 1,
+                 "want `<path> <REQ-ID> <count>`")):
+            with self.subTest(name):
+                failures, out = check(tree(**{
+                    "talOS/node/node_test.cc": source,
+                    trace.UNATTACHED: baseline}))
+                self.assertEqual(failures, expected, out)
+                self.assertIn(needle, out)
+
+    # A robot repository's unattached tags are reported and still count, so a
+    # talOS update does not fail its trace before it has read them.
+    def test_a_robot_repository_only_reports_unattached_tags(self):
+        framework = "talos/docs/REQUIREMENTS.md"
+        files = tree(**{framework: catalogue(row("REQ-RT-06", "P0"),
+                                             scope=("`talOS/nowhere`",)),
+                        "talOS/node/node_test.cc": UNATTACHED_CC["helper"]})
+        out = io.StringIO()
+        failures = trace.check(sorted(files), lambda p: files.get(p, ""),
+                               TODAY, out, frameworks=[framework])
+        self.assertEqual(failures, 0, out.getvalue())
+        self.assertIn("1 tag(s) not attached to a test", out.getvalue())
 
 
 if __name__ == "__main__":

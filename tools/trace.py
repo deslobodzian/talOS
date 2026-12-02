@@ -7,15 +7,24 @@ Standard library only; no Bazel. Over the tracked files:
 
 Tags. A test source is a `*_test.{cc,cpp,py,ts,tsx}`, `test_*.py`, `test.cc`
 or `*.test.{ts,tsx}` file. A tag line is a line of a test source whose text,
-after an optional `//` or `#`, starts with a `REQ-<AREA>-<NN>` ID (a comment
-on the line above a test, or a line of a Python docstring); every ID on that
-line is a tag. An ID mentioned mid-sentence is prose, not a tag. This is the
-reading the existing tags follow (`// REQ-SAFE-09`, `# REQ-A, REQ-B: why`).
+after an optional `//` or `#`, starts with a `REQ-<AREA>-<NN>` ID; every ID on
+that line is a tag. An ID mentioned mid-sentence is prose, not a tag. This is
+the reading the existing tags follow (`// REQ-SAFE-09`, `# REQ-A, REQ-B: why`).
+A tag is attached to a test case when its line is in the comment block
+directly above one, or in a Python test's docstring (`attached_lines` gives
+each language's cases; a disabled or skipped case holds none); only an
+attached tag counts.
 
 `--check` fails on:
 
 - a tag naming an ID docs/REQUIREMENTS.md's catalogue lacks (file:line),
   and every framework catalogue's too (below);
+- a tag attached to no test case (file:line) that tools/trace_unattached.txt
+  does not list, and a line of that list whose count is not the number of
+  such tags left (`<path> <REQ-ID> <count>`; the list only shrinks). A listed
+  tag still counts, and every unattached tag is printed. A robot repository
+  (`--framework-catalogue`) has no list: its unattached tags are printed and
+  count;
 - a SAFE or CONTRACT requirement, or any P0, with no tagged test and no
   verification cited: an open TODO.md item's ID (`- [ ] **ID`) in its row,
   or (when its `Cheapest tier` names no runnable tier) a quoted BRINGUP.md
@@ -81,6 +90,7 @@ TODO = "TODO.md"
 BENCH = "docs/BENCH.md"
 BRINGUP = "docs/BRINGUP.md"
 WAIVERS = "tools/trace_waivers.txt"
+UNATTACHED = "tools/trace_unattached.txt"
 
 REQ_ID = re.compile(r"\bREQ-[A-Z]+-\d+\b")
 TAG_LINE = re.compile(r"^\s*(?:(?://+|#)\s*)?REQ-[A-Z]+-\d+\b")
@@ -255,15 +265,168 @@ def cited_verification(req, todo_items, bench_headings, bringup_headings):
 
 
 def find_tags(files, read):
-    """[(path, line number, id)] for every tag in a test source."""
+    """[(path, line number, id, attached)] for every tag in a test source;
+    `attached` is whether the tag line is one of a test case's own
+    (`attached_lines`)."""
     tags = []
     for path in files:
         if not TEST_SOURCE.search(path):
             continue
-        for number, line in enumerate(read(path).splitlines(), 1):
+        text = read(path)
+        attached = attached_lines(path, text)
+        for number, line in enumerate(text.splitlines(), 1):
             if TAG_LINE.match(line):
-                tags.extend((path, number, i) for i in REQ_ID.findall(line))
+                tags.extend((path, number, i, number in attached)
+                            for i in REQ_ID.findall(line))
     return tags
+
+
+# A gtest case: `TEST`, `TEST_F`, `TEST_P`, `TYPED_TEST`, `TYPED_TEST_P`,
+# its suite and name (the head may wrap), or a fixture class.
+CC_TEST_HEAD = re.compile(
+    r"^\s*(?:TEST|TEST_F|TEST_P|TYPED_TEST|TYPED_TEST_P)\s*\(\s*(\w+)\s*,"
+    r"\s*(\w+)\s*\)")
+CC_FIXTURE_HEAD = re.compile(
+    r"^\s*(?:class|struct)\s+\w+\s*(?:final\s*)?:\s*(?:public\s+)?"
+    r"(?:::)?testing::\w+")
+# A node:test or vitest case or suite; `.skip`, `.todo` and `x`-prefixed
+# ones are disabled.
+TS_TEST_HEAD = re.compile(r"^\s*(?:it|test|describe)(?:\.only)?\s*\(")
+C_COMMENT = re.compile(r"^\s*//")
+PY_COMMENT = re.compile(r"^\s*#")
+
+
+def attached_lines(path, text):
+    """Line numbers of `text` on which a tag is attached to a test case:
+
+    - C++ (`.cc`, `.cpp`): the `//` comment block directly above a gtest
+      case or fixture class (no blank line between), outside `#if 0`, whose
+      suite and name do not start with `DISABLED_` and whose body does not
+      open with `GTEST_SKIP()`;
+    - TypeScript: the `//` comment block directly above an `it(`, `test(` or
+      `describe(` (not `.skip`, `.todo` or a `skip` option on its line);
+    - Python: the `#` comment block directly above a test function
+      (`test*`) or test class (`Test*`, or a `TestCase` base), its
+      decorators included, or a line of its docstring; not one decorated
+      `skip` or opening with `self.skipTest(`.
+
+    Anything else (a file header, a helper, a note between tests, a tag
+    inside a test's body) is not attached."""
+    lines = text.splitlines()
+    if path.endswith(".py"):
+        return _python_attached(text, lines)
+    if path.endswith((".ts", ".tsx")):
+        heads = {n for n, line in enumerate(lines, 1)
+                 if TS_TEST_HEAD.match(line) and "skip:" not in line}
+        return _blocks_above(lines, heads, C_COMMENT)
+    return _blocks_above(lines, _cc_test_heads(lines), C_COMMENT)
+
+
+def _blocks_above(lines, heads, comment):
+    """Lines of the comment block directly above each line in `heads`."""
+    attached = set()
+    for head in heads:
+        number = head - 1
+        while number >= 1 and comment.match(lines[number - 1]):
+            attached.add(number)
+            number -= 1
+    return attached
+
+
+def _cc_live_lines(lines):
+    """Line numbers outside an `#if 0` region."""
+    live, stack = set(), []
+    for number, line in enumerate(lines, 1):
+        directive = re.match(r"^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)",
+                             line)
+        if directive:
+            kind, rest = directive.group(1), directive.group(2).strip()
+            if kind.startswith("if"):
+                stack.append(kind == "if" and rest in ("0", "(0)"))
+            elif kind in ("elif", "else") and stack:
+                stack[-1] = False
+            elif kind == "endif" and stack:
+                stack.pop()
+            continue
+        if not any(stack):
+            live.add(number)
+    return live
+
+
+def _cc_test_heads(lines):
+    live = _cc_live_lines(lines)
+    heads = set()
+    for number in sorted(live):
+        line = lines[number - 1]
+        if CC_FIXTURE_HEAD.match(line):
+            heads.add(number)
+            continue
+        if not re.match(r"^\s*(?:TEST|TEST_F|TEST_P|TYPED_TEST|TYPED_TEST_P)"
+                        r"\s*\(", line):
+            continue
+        # The head and the start of its body, comments dropped.
+        following = " ".join(re.sub(r"//.*", "", lines[i])
+                             for i in range(number - 1,
+                                            min(number + 30, len(lines))))
+        match = CC_TEST_HEAD.match(following)
+        if not match or any(name.startswith("DISABLED_")
+                            for name in match.groups()):
+            continue
+        body = following[match.end():].lstrip()
+        if body.startswith("{") and re.match(r"\{\s*GTEST_SKIP\s*\(",
+                                              body):
+            continue
+        heads.add(number)
+    return heads
+
+
+def _python_skipped(node):
+    for decorator in node.decorator_list:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        name = ast.unparse(target)
+        if name in ("unittest.skip", "skip", "pytest.mark.skip"):
+            return True
+    body = node.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(
+            body[0].value, ast.Constant) and isinstance(body[0].value.value,
+                                                        str):
+        body = body[1:]
+    if body and isinstance(body[0], ast.Expr) and isinstance(
+            body[0].value, ast.Call):
+        return ast.unparse(body[0].value.func) == "self.skipTest"
+    return False
+
+
+def _python_is_test(node):
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return node.name.startswith("test")
+    if isinstance(node, ast.ClassDef):
+        return node.name.startswith("Test") or any(
+            ast.unparse(base).endswith("TestCase") for base in node.bases)
+    return False
+
+
+def _python_attached(text, lines):
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return set()
+    attached = set()
+    heads = set()
+    for node in ast.walk(tree):
+        if not _python_is_test(node) or _python_skipped(node):
+            continue
+        start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+        heads.add(start)
+        # A comment between its decorators and its `def`.
+        attached.update(n for n in range(start, node.lineno)
+                        if PY_COMMENT.match(lines[n - 1]))
+        docstring = node.body[0] if node.body else None
+        if (isinstance(docstring, ast.Expr) and
+                isinstance(docstring.value, ast.Constant) and
+                isinstance(docstring.value.value, str)):
+            attached.update(range(docstring.lineno, docstring.end_lineno + 1))
+    return attached | _blocks_above(lines, heads, PY_COMMENT)
 
 
 def _parse_build_file(path, text):
@@ -981,6 +1144,26 @@ def parse_waivers(text, today):
     return waivers, errors
 
 
+def parse_unattached_baseline(text):
+    """({(path, id): (count, line number)}, [errors]) from UNATTACHED."""
+    baseline, errors = {}, []
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split()
+        where = f"{UNATTACHED}:{number}"
+        if (len(fields) != 3 or not REQ_ID.fullmatch(fields[1]) or
+                not fields[2].isdigit() or int(fields[2]) < 1):
+            errors.append(f"{where}: want `<path> <REQ-ID> <count>`: {line}")
+            continue
+        key = (fields[0], fields[1])
+        if key in baseline:
+            errors.append(f"{where}: {fields[0]} {fields[1]} is listed twice")
+        baseline[key] = (int(fields[2]), number)
+    return baseline, errors
+
+
 def framework_ids(catalogue, frameworks, read):
     """({id: the framework catalogue holding it}, [failures]): a framework
     catalogue with no rows, duplicate IDs, or an ID in two catalogues fail."""
@@ -1002,7 +1185,8 @@ def framework_ids(catalogue, frameworks, read):
 
 
 def trace(files, read, today, frameworks=()):
-    """(failures, {id: [(path, line)]}, {id: citation}, catalogue)."""
+    """(failures, {id: [(path, line)]}, {id: citation}, catalogue,
+    {(path, id): [line]} of tags attached to no test)."""
     failures = []
     catalogue, scope, duplicates = parse_requirements(read(REQUIREMENTS))
     for number, req_id in duplicates:
@@ -1031,12 +1215,40 @@ def trace(files, read, today, frameworks=()):
     quarantined_sources = {s for _, _, sources, _ in quarantined for s in sources}
     source_lanes = test_source_lanes(files, read)
     tests = {}
-    for path, number, req_id in find_tags(files, read):
+    # A robot repository (one checked against a framework catalogue) only
+    # reports unattached tags; talOS refuses one its baseline does not list.
+    enforce_attachment = not frameworks
+    baseline, errors = parse_unattached_baseline(read(UNATTACHED))
+    failures.extend(errors)
+    unattached = {}
+    for path, number, req_id, attached in find_tags(files, read):
         if req_id not in catalogue and req_id not in framework:
             failures.append(f"{path}:{number}: tag {req_id} is not in "
                             f"{catalogues}")
-        elif req_id in catalogue and path not in quarantined_sources:
+            continue
+        if not attached:
+            unattached.setdefault((path, req_id), []).append(number)
+            if enforce_attachment and (path, req_id) not in baseline:
+                failures.append(
+                    f"{path}:{number}: tag {req_id} is not attached to a "
+                    f"test: put it in the comment directly above the test "
+                    f"case it proves (docs/TESTING.md §3)")
+                continue
+        if req_id in catalogue and path not in quarantined_sources:
             tests.setdefault(req_id, []).append((path, number))
+    if enforce_attachment:
+        for (path, req_id), (count, number) in sorted(baseline.items()):
+            found = len(unattached.get((path, req_id), ()))
+            if found < count:
+                failures.append(
+                    f"{UNATTACHED}:{number}: {path} {req_id} lists {count} "
+                    f"unattached tag(s), {found} remain; lower the count or "
+                    f"delete the line")
+            elif found > count:
+                failures.extend(
+                    f"{path}:{line}: tag {req_id} is not attached to a test "
+                    f"({UNATTACHED}:{number} lists {count} in this file)"
+                    for line in unattached[(path, req_id)])
 
     for label, build, _, non_literal_srcs in quarantined:
         if non_literal_srcs:
@@ -1154,14 +1366,25 @@ def trace(files, read, today, frameworks=()):
         if todo_id not in todo_items:
             failures.append(f"{WAIVERS}:{number}: {subject}'s {todo_id} is "
                             f"not an open {TODO} item")
-    return failures, tests, citations, catalogue
+    return failures, tests, citations, catalogue, unattached
 
 
 def check(files, read, today, out=sys.stdout, frameworks=()):
     """Prints each failure; returns how many there were."""
-    failures, tests, _, catalogue = trace(files, read, today, frameworks)
+    failures, tests, _, catalogue, unattached = trace(files, read, today,
+                                                       frameworks)
     for failure in failures:
         print(failure, file=out)
+    listed = [f"{path}:{line} {req_id}"
+              for (path, req_id), lines in sorted(unattached.items())
+              for line in lines]
+    if listed:
+        where = (f"listed in {UNATTACHED}" if not frameworks else
+                 "reported only in a robot repository")
+        print(f"trace: {len(listed)} tag(s) not attached to a test "
+              f"({where}; docs/TESTING.md §3):", file=out)
+        for entry in listed:
+            print(f"    {entry}", file=out)
     if not failures:
         waived = len(parse_waivers(read(WAIVERS), today)[0])
         print(f"trace: {len(catalogue)} requirements, {len(tests)} with "
@@ -1172,8 +1395,8 @@ def check(files, read, today, out=sys.stdout, frameworks=()):
 
 
 def report(files, read, today, out=sys.stdout, frameworks=()):
-    failures, tests, citations, catalogue = trace(files, read, today,
-                                                  frameworks)
+    failures, tests, citations, catalogue, _ = trace(files, read, today,
+                                                     frameworks)
     for req in catalogue.values():
         print(f"{req.id} {req.priority} [{req.tier}]", file=out)
         for path, number in tests.get(req.id, []):
