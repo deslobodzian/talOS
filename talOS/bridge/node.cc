@@ -856,7 +856,12 @@ void HardwareNode::TickWithBudget(uint64_t now_us, int receive_budget) {
     }
   }
 
-  // 4. Bridge health, on the bridge clock.
+  // 4. Bridge health, on the bridge clock. A State re-selects the clock
+  // exchange as it arrives; through link silence this does, so after every
+  // Tick the mapping rests on no exchange older than its lifetime at now_us,
+  // and the status below never vouches for one. No wake of its own: the
+  // status deadline (NextDutyUs) is when anyone can see the change.
+  clock_.Expire(now_us);
   if (status_pub_ && (statuses_published_ == 0 ||
                       ElapsedUs(now_us, last_status_us_) >= kStatusPeriodUs)) {
     // Source 3: /hw/status in BuildIntrospectionManifest's fixed ids.

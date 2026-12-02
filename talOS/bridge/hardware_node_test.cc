@@ -1231,6 +1231,68 @@ TEST(HardwareNodeTest, OneLostClockProbeLeavesTheMappingValid) {
   }
 }
 
+// A link that falls silent stops vouching for the clock mapping: once the
+// last exchange is more than its one-second lifetime old on the bridge clock,
+// the next /hw/status says clock_offset_valid false and carries no
+// uncertainty or round trip, though no State has arrived to re-select. A
+// mapping frozen at its last values would read as current through the whole
+// outage (Studio's Valid, session_report's valid fraction and drift fit, and
+// a node's sample_time() for the first State after it).
+// REQ-OPS-20, REQ-CONTRACT-23
+TEST(HardwareNodeTest, ASilentLinksClockMappingExpiresAfterOneSecond) {
+  auto cfg = talos::config::ParseRobotConfigString(kTrustToml);
+  Link link;
+  ASSERT_TRUE(link.Open(cfg));
+  HardwareNode& node = link.node.value();
+  protocol::RuntimeUdpPeer& gateway = link.gateway;
+  ipc::Subscriber<bridge::BridgeStatus> status_sub{
+      bridge::topics::kStatus,
+      RTMSOptions{OverflowPolicy::OVERWRITE_OLDEST, ReadMode::SEQUENCE}};
+  const auto latest_status = [&status_sub] {
+    std::optional<bridge::BridgeStatus> latest;
+    while (auto status = status_sub.read()) latest = *status;
+    return latest;
+  };
+
+  // One exchange, completed on the 2'006'000 tick, and eight States.
+  node.Tick(2'000'000);
+  const auto probe = NextProbeUs(gateway);
+  ASSERT_TRUE(probe.has_value());
+  auto state = TrustState(NodeConfigId(cfg), 11, 1, 1000);
+  state.flags = 0;
+  state.clock_probe_time_us = *probe;
+  ASSERT_TRUE(InjectState(node, gateway, state, 2'005'000));
+  constexpr uint64_t kExchangeUs = 2'006'000;
+  node.Tick(kExchangeUs);
+  for (uint64_t i = 1; i < 8; ++i) {
+    state.sample_time_us = 1000 + i * 1000;
+    state.clock_probe_time_us = 0;
+    ASSERT_TRUE(InjectState(node, gateway, state, kExchangeUs + i * 1000));
+  }
+
+  // Then nothing from the gateway. The bridge keeps its own duties: a
+  // status every 20 ms, a probe retry every 100 ms, all unanswered.
+  constexpr uint64_t kLastValidUs =
+      kExchangeUs + ClockOffsetEstimator::kExchangeLifetimeUs;
+  uint64_t now_us = 2'020'000;
+  for (; now_us <= kLastValidUs; now_us += 20'000) {
+    node.Tick(now_us);
+    const auto status = latest_status();
+    ASSERT_TRUE(status.has_value()) << "at bridge " << now_us;
+    ASSERT_TRUE(status->clock_offset_valid()) << "at bridge " << now_us;
+    ASSERT_EQ(status->clock_min_round_trip_us(), 6000u);
+  }
+  // The first status past the lifetime (kLastValidUs + 14 ms).
+  ASSERT_GT(now_us, kLastValidUs);
+  node.Tick(now_us);
+  const auto expired = latest_status();
+  ASSERT_TRUE(expired.has_value());
+  EXPECT_FALSE(expired->clock_offset_valid());
+  EXPECT_EQ(expired->clock_offset_uncertainty_us(), 0u);
+  EXPECT_EQ(expired->clock_min_round_trip_us(), 0u);
+  EXPECT_TRUE(expired->alert_error_link_lost());
+}
+
 // REQ-CONTRACT-04
 TEST(HardwareNodeTest, FailedConfigPushBacksOffWithoutStoppingCommands) {
   auto cfg = config::ParseRobotConfigString(kTestToml);

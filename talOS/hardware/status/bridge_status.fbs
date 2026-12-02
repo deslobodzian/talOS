@@ -152,9 +152,12 @@ struct CanBusStatus {
 // clock_offset_uncertainty_us bounds absolute mapping error assuming
 // nonnegative transport delay and <=1000 ppm relative oscillator drift.
 // clock_min_round_trip_us includes gateway residence and bridge scheduling.
-// Exchanges expire after one second; spread remains a one-way variability
-// diagnostic, never an accuracy bound. No fusion accuracy threshold is
-// specified, so uncertainty is reported rather than arbitrarily gated.
+// Exchanges expire after one second, States or not: through link silence the
+// first status more than a second after the last exchange says
+// clock_offset_valid false with zero uncertainty and round trip. Spread
+// remains a one-way variability diagnostic, never an accuracy bound. No
+// fusion accuracy threshold is specified, so uncertainty is reported rather
+// than arbitrarily gated.
 // Resets count new boots; ignored counts reordered/retired States dropped whole.
 // HardwareLink::sample_time() applies this mapping.
 struct BridgeStatus {

@@ -417,7 +417,10 @@ bound instead of requiring extra receive/transmit wire stamps.
 Every exchange of the last second is kept (up to 64), and each State uses the
 minimum-RTT one that is at most one second old, so the next best is already
 held when the selected one expires and validity does not lapse while probes
-are answered. A new boot clears them; eight ordered States and an unexpired
+are answered. Each bridge pass expires them too, so through link silence the
+first `/hw/status` more than one second after the last exchange carries
+`clock_offset_valid` false and zero uncertainty and round trip. A new boot
+clears them; eight ordered States and an unexpired
 exchange are required for `clock_offset_valid` /
 `HardwareLink::sample_time()`. One-way spread remains
 diagnostic only: constant delay produces zero spread but nonzero error.
