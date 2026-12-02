@@ -1,19 +1,19 @@
-// REQ-DEV-37: the same model, config and tick times give bit-identical
-// States. Two assemblies of the program's world (MujocoGatewayExtension's
-// Configure, so the model compiles twice), each a Gateway over a
-// PhysicsSimBackend stepping its own MujocoPlant, are ticked at the same
-// jittered sample times with the same commands, a tick past the step cap, a
-// device reset and a supply fault; their encoded States agree byte for byte
-// every tick. A third, whose ticks differ from the first's by 1 us at one
-// tick, must not: the comparison sees the step schedule.
+// The same model, config and tick times give bit-identical States. Two
+// assemblies of the program's world (MujocoGatewayExtension's Configure, so
+// the model compiles twice), each a Gateway over a PhysicsSimBackend
+// stepping its own MujocoPlant, are ticked at the same jittered sample times
+// with the same commands, a tick past the step cap, a device reset and a
+// supply fault; their encoded States agree byte for byte every tick. A
+// third, whose ticks differ from the first's by 1 us at one tick, must not:
+// the comparison sees the step schedule.
 //
-// REQ-DEV-39, REQ-DEV-40: the same holds with the 2026 field's rules and a
-// robot's scripted shooter attached, for the State and for /sim/state/match,
-// over a scripted Driver Station sequence that launches and scores; the
-// seed changes the match where the game draws.
+// The same holds with the 2026 field's rules and a robot's scripted shooter
+// attached, for the State and for /sim/state/match, over a scripted Driver
+// Station sequence that launches and scores; the seed changes the match
+// where the game draws.
 //
-// REQ-DEV-37: with [simulation.mujoco] sleeping on, two game runs agree as
-// well, and end in the same world with the same trees asleep.
+// With [simulation.mujoco] sleeping on, two game runs agree as well, and
+// end in the same world with the same trees asleep.
 
 #include <gtest/gtest.h>
 #include <mujoco/mujoco.h>

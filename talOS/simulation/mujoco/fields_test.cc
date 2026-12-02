@@ -1,9 +1,9 @@
-// REQ-DEV-37: every field name config load accepts
-// (config::kSimulationMujocoFields) is a model the MuJoCo gateway finds in its
-// runfiles and loads (the compiled world holds that field's FUEL, and its
-// `field_centre` site is the centre of the floor config load holds a start
-// pose to), a field with a game attaches its rules to that world, and the
-// gateway knows no field config load would refuse.
+// Every field name config load accepts (config::kSimulationMujocoFields) is
+// a model the MuJoCo gateway finds in its runfiles and loads (the compiled
+// world holds that field's FUEL, and its `field_centre` site is the centre of
+// the floor config load holds a start pose to), a field with a game attaches
+// its rules to that world, and the gateway knows no field config load would
+// refuse.
 
 #include <gtest/gtest.h>
 #include <mujoco/mujoco.h>

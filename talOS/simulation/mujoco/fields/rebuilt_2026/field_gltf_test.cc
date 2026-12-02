@@ -1,4 +1,4 @@
-// REQ-DEV-42: the glTF binary the field generator writes is a valid,
+// The glTF binary the field generator writes (REQ-DEV-42) is a valid,
 // self-contained GLB of closed, outward-facing primitives, and every geom of
 // the MuJoCo field model but the fuel and the carpet planes (a viewer draws
 // its own floor) is a node of it with the geom's pose, size and colour, once
@@ -178,6 +178,7 @@ class FieldGltfTest : public ::testing::Test {
   }
 };
 
+// REQ-DEV-42
 // A valid, self-contained GLB: header, chunks and 4-byte alignment; one
 // buffer, the BIN chunk, with no URI anywhere; every buffer view inside it;
 // every position accessor with bounds that hold; every index in range.
@@ -233,6 +234,7 @@ TEST_F(FieldGltfTest, GlbIsValidAndSelfContained) {
   }
 }
 
+// REQ-DEV-42
 // Every geom of the compiled field model but the fuel and the carpet planes
 // is exactly one node, and nothing else is: in the field frame
 // (Studio's rotation applied) its translation is the geom's position, its
