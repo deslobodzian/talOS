@@ -1239,9 +1239,10 @@ TEST(LogDurability, FlushSkipsCoincidingPeriodicSync) {
     // Always elapsed so sync_due would fire on every pass unless suppressed.
     options.sync_interval = std::chrono::nanoseconds{0};
     options.sink_ops.open = [&](const char* target, int flags, mode_t mode) {
-      open_entered.store(true);
       {
         std::unique_lock lock{gate_mutex};
+        open_entered.store(true);
+        gate_cv.notify_all();
         gate_cv.wait(lock, [&] { return open_released; });
       }
       return (flags & O_CREAT) != 0 ? ::open(target, flags, mode)
@@ -1260,8 +1261,9 @@ TEST(LogDurability, FlushSkipsCoincidingPeriodicSync) {
       return process::DurableSync(fd);
     };
     options.before_write = [&] {
-      write_entries.fetch_add(1);
       std::unique_lock lock{gate_mutex};
+      write_entries.fetch_add(1);
+      gate_cv.notify_all();
       gate_cv.wait(lock, [&] { return write_released; });
     };
     options.before_flush_wait = [&] {
@@ -1288,8 +1290,14 @@ TEST(LogDurability, FlushSkipsCoincidingPeriodicSync) {
         cv.notify_all();
       }
     } release_gates{gate_mutex, gate_cv, open_released, write_released};
+    // Each hook notifies on entry; the deadlines only bound a hang
+    // (docs/TESTING.md §6.3).
+    const auto entered = [&](const auto& done) {
+      std::unique_lock lock{gate_mutex};
+      return gate_cv.wait_for(lock, std::chrono::seconds{10}, done);
+    };
     writer.start({}, {});
-    ASSERT_TRUE(Eventually([&] { return open_entered.load(); }));
+    ASSERT_TRUE(entered([&] { return open_entered.load(); }));
     Context ctx{};
     ctx.dispatch_index = 1;
     writer.dispatch(ctx, MakePayload(16, 1));
@@ -1298,7 +1306,7 @@ TEST(LogDurability, FlushSkipsCoincidingPeriodicSync) {
       open_released = true;
     }
     gate_cv.notify_all();
-    ASSERT_TRUE(Eventually([&] { return write_entries.load() == 1; }));
+    ASSERT_TRUE(entered([&] { return write_entries.load() == 1; }));
     ASSERT_EQ(periodic_syncs.load(), 0);
 
     // flush() sets flushing, releases before_write via before_flush_wait,
@@ -1689,7 +1697,8 @@ std::vector<char> RecordBytes(const std::string& path) {
 // Holds a background writer in LogWriterOptions::before_write, standing for a
 // disk that does not return: while closed, each write waits for a permit.
 // entries() counts the writes begun, so with write_interval and
-// sync_interval too long to come due, entry n + 1 shows n chunks written.
+// sync_interval too long to come due, entry n + 1 shows n chunks written;
+// await_entries() waits for a count, woken by the entry itself.
 class WriteGate {
  public:
   std::function<void()> hook() {
@@ -1710,11 +1719,19 @@ class WriteGate {
     changed_.notify_all();
   }
   std::uint64_t entries() const { return entries_.load(); }
+  // Whether entries() reached exactly `n`. The deadline only bounds a hang
+  // (docs/TESTING.md §6.3): each entry notifies, so no wait is polled.
+  bool await_entries(std::uint64_t n) {
+    std::unique_lock lock{mutex_};
+    return changed_.wait_for(lock, std::chrono::seconds{10},
+                             [&] { return entries_.load() == n; });
+  }
 
  private:
   void enter() {
-    entries_.fetch_add(1);
     std::unique_lock lock{mutex_};
+    entries_.fetch_add(1);
+    changed_.notify_all();
     changed_.wait(lock, [this] { return open_ || permits_ > 0; });
     if (!open_) --permits_;
   }
@@ -1830,14 +1847,14 @@ TEST(LogBackgroundWriter, FullPoolOpensAGapAndHalfAFreePoolResumesIt) {
     EXPECT_EQ(writer.lost_records(), 2u * 500);
 
     // One chunk written: three still handed over.
-    ASSERT_TRUE(Eventually([&] { return gate.entries() == base + 1; }));
+    ASSERT_TRUE(gate.await_entries(base + 1));
     gate.permit();
-    ASSERT_TRUE(Eventually([&] { return gate.entries() == base + 2; }));
+    ASSERT_TRUE(gate.await_entries(base + 2));
     GatedTimer(writer, 566);
     EXPECT_TRUE(writer.losing()) << "resumed with one chunk free";
     // Two written: half the pool free, but dispatch 566 lost its TIMER.
     gate.permit();
-    ASSERT_TRUE(Eventually([&] { return gate.entries() == base + 3; }));
+    ASSERT_TRUE(gate.await_entries(base + 3));
     GatedSend(writer, 566);
     EXPECT_TRUE(writer.losing()) << "resumed inside a dropped dispatch";
     GatedTimer(writer, 567);
@@ -1867,7 +1884,7 @@ TEST(LogBackgroundWriter, FullPoolOpensAGapAndHalfAFreePoolResumesIt) {
     // The disk returns: once every handed-over chunk is written, the next
     // dispatch resumes capture.
     gate.open();
-    ASSERT_TRUE(Eventually([&] { return gate.entries() == base + 6; }));
+    ASSERT_TRUE(gate.await_entries(base + 6));
     GatedDispatch(writer, second_gap + 1);
     EXPECT_FALSE(writer.losing());
     GatedExit(writer, second_gap + 2);
@@ -1929,13 +1946,13 @@ TEST(LogBackgroundWriter, AnOddPoolResumesWithHalfOfItRoundedUpFree) {
     // Three chunks of 16 dispatches handed over; dispatch 50 is dropped.
     for (std::uint64_t d = 2; d <= 50; ++d) GatedDispatch(writer, d);
     ASSERT_TRUE(writer.losing());
-    ASSERT_TRUE(Eventually([&] { return gate.entries() == base + 1; }));
+    ASSERT_TRUE(gate.await_entries(base + 1));
     gate.permit();
-    ASSERT_TRUE(Eventually([&] { return gate.entries() == base + 2; }));
+    ASSERT_TRUE(gate.await_entries(base + 2));
     GatedDispatch(writer, 51);
     EXPECT_TRUE(writer.losing()) << "resumed with one chunk of three free";
     gate.permit();
-    ASSERT_TRUE(Eventually([&] { return gate.entries() == base + 3; }));
+    ASSERT_TRUE(gate.await_entries(base + 3));
     GatedDispatch(writer, 52);
     EXPECT_FALSE(writer.losing());
     EXPECT_EQ(writer.gaps(), 1u);
@@ -2004,11 +2021,11 @@ TEST(LogBackgroundWriter,
       }
       ASSERT_TRUE(writer.losing());
       ASSERT_EQ(writer.gaps(), 1u);
-      ASSERT_TRUE(Eventually([&] { return gate.entries() == base + 1; }));
+      ASSERT_TRUE(gate.await_entries(base + 1));
 
       // Free exactly 1 of 2 chunks (room_to_resume() is true for pool size 2).
       gate.permit();
-      ASSERT_TRUE(Eventually([&] { return gate.entries() == base + 2; }));
+      ASSERT_TRUE(gate.await_entries(base + 2));
 
       // Dispatching a manifested 200-byte record must fit with GAP in that 1
       // chunk, resuming cleanly without opening a second gap.
@@ -2064,13 +2081,13 @@ TEST(LogBackgroundWriter,
       }
       ASSERT_TRUE(writer.losing());
       ASSERT_EQ(writer.gaps(), 1u);
-      ASSERT_TRUE(Eventually([&] { return gate.entries() == base + 1; }));
+      ASSERT_TRUE(gate.await_entries(base + 1));
 
       // Free 1 of 2 chunks: GAP + R cannot share one chunk and only 1 chunk is
       // free, so append() must keep the gap open rather than emitting a
       // GAP-only chunk and immediately reopening gap #2.
       gate.permit();
-      ASSERT_TRUE(Eventually([&] { return gate.entries() == base + 2; }));
+      ASSERT_TRUE(gate.await_entries(base + 2));
       context.dispatch_index = d++;
       context.event_time =
           MonotonicTime::from_nanos(static_cast<std::int64_t>(d) * 1000);
@@ -2139,13 +2156,13 @@ TEST(LogBackgroundWriter,
       }
       ASSERT_TRUE(writer.losing());
       ASSERT_EQ(writer.gaps(), 1u);
-      ASSERT_TRUE(Eventually([&] { return gate.entries() == base + 1; }));
+      ASSERT_TRUE(gate.await_entries(base + 1));
 
       // Free 1 of 2 chunks: GAP fits in the fresh segment, then R would force
       // rotation to a second chunk that isn't free. Must NOT emit a GAP-only
       // chunk and open gap #2.
       gate.permit();
-      ASSERT_TRUE(Eventually([&] { return gate.entries() == base + 2; }));
+      ASSERT_TRUE(gate.await_entries(base + 2));
       context.dispatch_index = d++;
       context.event_time =
           MonotonicTime::from_nanos(static_cast<std::int64_t>(d) * 1000);
@@ -4105,7 +4122,7 @@ TEST(LogBackgroundWriter,
     for (std::uint64_t d = 2; d <= 70; ++d) GatedDispatch(*writer, d);
     GatedExit(*writer, 71);
     ASSERT_TRUE(writer->losing());
-    ASSERT_TRUE(Eventually([&] { return gate.entries() == base + 1; }));
+    ASSERT_TRUE(gate.await_entries(base + 1));
 
     // Invalidate the writer's fd while chunk 0 is paused in before_write() and
     // chunks 1..3 are queued behind it; no new descriptors are opened until
@@ -4428,7 +4445,7 @@ TEST(LogBackgroundWriter, DispatchNeverBlocksWhenWriteStallsPastWriteInterval) {
     const std::uint64_t base = gate.entries();
     gate.close();
     GatedDispatch(writer, 1);
-    ASSERT_TRUE(Eventually([&] { return gate.entries() == base + 1; }));
+    ASSERT_TRUE(gate.await_entries(base + 1));
 
     // Dispatch across > 20 ms (30 x 1 ms polls via Eventually) while the writer
     // stays blocked in before_write, overflowing the pool to open a gap too.
