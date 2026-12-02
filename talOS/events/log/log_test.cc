@@ -2536,6 +2536,54 @@ TEST(LogSummary, VisitorSeesWhatTheReaderReturns) {
   ::unlink(path.c_str());
 }
 
+// REQ-OPS-07: the session end's summary walks each log only to its size at
+// open, so a log still growing (a writer that escaped the process group)
+// cannot keep the walk, and its watchdog beats, going. The visitor appends
+// every record it is handed back onto the log it visits, as such a writer
+// would; it sees only the records there at open, and the walk ends.
+TEST(LogSummary, VisitorSeesOnlyTheRecordsPresentAtOpen) {
+  const std::string path = TempPath("visit_growing");
+  const std::vector<ExpectedRecord> expected =
+      WriteFixture(path, LogWriter::kDefaultBufferBytes);
+  std::vector<char> records(FileSize(path) - RecordsOffset());
+  {
+    std::ifstream in{path, std::ios::binary};
+    in.seekg(static_cast<std::streamoff>(RecordsOffset()));
+    in.read(records.data(), static_cast<std::streamsize>(records.size()));
+    ASSERT_TRUE(in);
+  }
+
+  // A reader that followed the growth would never reach the end: the cap
+  // stops it, so a wrong reader fails on the count rather than hanging.
+  const std::size_t cap = 2 * expected.size();
+  std::size_t visited = 0;
+  std::size_t appended = 0;
+  const LogSummary summary = VisitLog(
+      path, {.record = [&](const LogReader::Record& record) {
+        if (visited < expected.size()) {
+          EXPECT_EQ(record.header.dispatch_index,
+                    expected[visited].dispatch_index);
+        }
+        std::ofstream out{path, std::ios::binary | std::ios::app};
+        out.write(records.data(), static_cast<std::streamsize>(records.size()));
+        out.flush();
+        appended += out ? 1 : 0;
+        return ++visited < cap;
+      }});
+  EXPECT_EQ(visited, expected.size());
+  EXPECT_EQ(summary.record_count, expected.size());
+  EXPECT_FALSE(summary.truncated);
+  EXPECT_EQ(summary.damage.spans, 0u);
+
+  // What was appended is whole records: a walk opened now reads them all.
+  ASSERT_EQ(appended, visited);
+  const LogSummary grown = SummarizeLog(path);
+  EXPECT_EQ(grown.record_count, expected.size() * (1 + appended));
+  EXPECT_FALSE(grown.truncated);
+  EXPECT_EQ(grown.damage.spans, 0u);
+  ::unlink(path.c_str());
+}
+
 // What a walk of one log file hands its visitor: each record's offset,
 // header and payload, the manifest's size, and the summary.
 struct Walk {
