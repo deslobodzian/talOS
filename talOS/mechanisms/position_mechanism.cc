@@ -86,7 +86,8 @@ PositionMechanism::PositionMechanism(Node& node, std::string_view name)
     if (!std::isfinite(max_rot_)) params.fail("max_rot", why);
   }
 
-  const hardware::Config& hw = node.extension<HardwareLink>().config().hardware;
+  link_ = &node.extension<HardwareLink>();
+  const hardware::Config& hw = link_->config().hardware;
   const hardware::MotorConfig& motor = MotorConfigOf(node, name);
   // The fastest the motor can turn the mechanism, for telling a homing
   // push's frame jump from motion.
@@ -304,11 +305,12 @@ void PositionMechanism::update() {
   // not be at a hard stop). A profiled move started then would begin at
   // that speed and overshoot past the switch by v^2 / (2 * acceleration),
   // so the mechanism first settles: it is not homed, and drives nothing,
-  // until its last home_samples readings with valid feedback are all slower
-  // than homing_stall_rps (an invalid or late one breaks the run). Velocity
-  // does not depend on the frame, and rest is rest whether or not the mechanism
-  // is enabled or has a goal, so every tick's reading counts, before the zero
-  // too: a mechanism already at rest when the switch zeroes it (on a stop,
+  // until its last home_samples distinct velocity samples with valid
+  // feedback are all slower than homing_stall_rps (an invalid or late one
+  // breaks the run; one read again counts once). Velocity does not depend on
+  // the frame, and rest is rest whether or not the mechanism is enabled or
+  // has a goal, so a new sample counts on any tick, before the zero too: a
+  // mechanism already at rest when the switch zeroes it (on a stop,
   // or resting on its switch at power-on) is homed at once. The homing
   // timeout runs only while a live goal waits on the settling (settle()).
   bool switch_closed = false;
@@ -340,13 +342,29 @@ void PositionMechanism::update() {
     // A velocity older than RezeroAgeBound at its State is a late frame:
     // during a CAN gap the gateway repeats the last sample, valid until
     // command_timeout_us, and that one slow reading must not count as rest
-    // on every tick of the gap while the mechanism moves on.
+    // on every tick of the gap while the mechanism moves on. Nor does a
+    // recent sample count again: a tick that reads the State a previous
+    // tick read, or a later State repeating the same sample, adds nothing.
+    // The sample was acquired its age before its State, which was published
+    // link_->age() ago; a repeat lands at the same instant, give or take the
+    // bridge's delivery jitter, and a new sample at least one status period
+    // later, so one acquired more than half a period (RezeroAgeBound / 4)
+    // after the last distinct one is new. A new sample taken for a repeat
+    // only delays homing, which homing_timeout_us bounds.
     const std::optional<Duration> velocity_age = motor_.velocity_age();
-    const bool recent = velocity_age && *velocity_age <= rezero_skew_;
-    rest_count_ =
-        connected_ && recent && std::abs(velocity_rps_) < homing_stall_rps_
-            ? (rest_count_ < home_samples_ ? rest_count_ + 1 : home_samples_)
-            : 0;
+    const bool recent =
+        connected_ && velocity_age && *velocity_age <= rezero_skew_;
+    std::optional<Time> sampled_at;
+    if (recent) sampled_at = now - link_->age() - *velocity_age;
+    const bool new_sample =
+        sampled_at &&
+        (!rest_sample_at_ || *sampled_at - *rest_sample_at_ > rezero_skew_ / 4);
+    if (!recent || !(std::abs(velocity_rps_) < homing_stall_rps_)) {
+      rest_count_ = 0;
+    } else if (new_sample && rest_count_ < home_samples_) {
+      ++rest_count_;
+    }
+    if (new_sample || !recent) rest_sample_at_ = sampled_at;
     if (rest_count_ >= home_samples_) settling_ = false;  // at rest: homed
   }
   if (drives_home() && homed()) reset_homing_run();

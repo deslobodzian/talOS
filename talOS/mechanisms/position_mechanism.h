@@ -161,6 +161,7 @@ class PositionMechanism {
   }
 
   Node* node_;
+  const HardwareLink* link_{nullptr};
   std::string label_;  // "PositionMechanism '<name>'", for errors
   Motor motor_;
   DriverStation ds_;
@@ -225,9 +226,12 @@ class PositionMechanism {
   std::optional<Duration> push_last_age_;
   std::optional<Time> homing_still_since_;
   // A limit switch has set the frame and the mechanism has not yet come to
-  // rest: home_samples consecutive valid readings below homing_stall_rps.
+  // rest: home_samples consecutive valid samples below homing_stall_rps.
   bool settling_{false};
-  int rest_count_{0};  // consecutive such readings, at most home_samples
+  int rest_count_{0};  // consecutive such samples, at most home_samples
+  // Node-clock acquisition time of the last distinct recent velocity sample,
+  // so a sample read on several ticks counts once.
+  std::optional<Time> rest_sample_at_;
   std::optional<double> held_rot_;
   std::optional<double> goal_anchor_rot_;  // move timer restarts past it
   Time goal_since_{};

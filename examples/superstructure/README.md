@@ -109,10 +109,10 @@ periods (default 3) it calls `rezero(0)`; until then homing keeps driving,
 and any open reading, or a sample that is not `connected()`, restarts the
 count, so a one-tick glitch mid-travel does not zero the lift partway up.
 It goes on to the target's goal in the same tick only if the lift is already
-at rest (slower than `homing_stall_rps` on its last `home_samples` periods);
-otherwise it stays HOMING, neutral, until it is, so the first motion-magic
-move starts from rest instead of from the homing speed, which would carry
-the lift past the switch
+at rest (slower than `homing_stall_rps` on its last `home_samples` velocity
+samples); otherwise it stays HOMING, neutral, until it is, so the first
+motion-magic move starts from rest instead of from the homing speed, which
+would carry the lift past the switch
 ([settling](../../talOS/mechanisms/README.md#positionmechanism)).
 A lift already resting on the switch zeroes there without moving, whether or
 not the robot is enabled.

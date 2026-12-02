@@ -194,14 +194,18 @@ speed and overshoot past the switch by about v² / (2 × `acceleration_rps2`).
 So a limit-switch mechanism settles first: it stays unhomed (`homed()` false;
 `kHoming` with `driving()` false on a live goal, `kUnhomed` otherwise),
 commanding neutral (the motor's `brake` or coast), until its last
-`home_samples` readings with valid feedback were all slower than
+`home_samples` velocity samples with valid feedback were all slower than
 `homing_stall_rps`; an invalid reading breaks the run, and so does a late
 one, whose velocity was more than `RezeroAgeBound` (two status periods, 10 ms
 at 200 Hz) old at its State (`Motor::velocity_age()`): during a CAN gap the
 gateway repeats the last velocity, valid until `command_timeout_us`, and one
-slow sample must not count as rest on every tick of the gap. Readings count on
-every tick, enabled or not, with or without a goal, and before the zero too,
-so a mechanism already at rest when the switch zeroes it (against a stop, or
+slow sample must not count as rest on every tick of the gap. A sample counts
+once however many ticks read it (a node faster than the gateway reads each
+State twice; a repeated sample is still recent for two status periods): it is
+new when its acquisition time (its State's publication less its age) is more
+than half a status period after the last one's, and a new sample taken for a
+repeat only delays homing. New samples count on any tick, enabled or not,
+with or without a goal, and before the zero too, so a mechanism already at rest when the switch zeroes it (against a stop, or
 resting on its switch at power-on) is homed at once. On a live goal the
 settling is bounded by `homing_timeout_us`, counted from its first live tick
 after the zero: one that
