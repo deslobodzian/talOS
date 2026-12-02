@@ -1,3 +1,4 @@
+load("//talOS/build:config_source_test.bzl", "config_source_tree")
 load("//talOS/build:contract.bzl", "talos_bundle", "talos_graph_test", "talos_sim")
 
 # config_source_test's fixtures (//talOS/build). Every macro target is
@@ -48,6 +49,28 @@ filegroup(
     testonly = True,
     srcs = ["subsystem.toml"],
     data = [":generated_subsystem.toml"],
+)
+
+# Generated directories: one holding a subsystem file a config could name
+# (path = "tree_with_config/subsystems/arm.toml"), and one of pages, as
+# Studio's built site is in a robot's sim data.
+config_source_tree(
+    name = "tree_with_config",
+    testonly = True,
+    files = [
+        "index.html",
+        "subsystems/arm.toml",
+    ],
+)
+
+config_source_tree(
+    name = "tree_of_pages",
+    testonly = True,
+    files = [
+        "assets/drive.js",
+        "drive.html",
+        "index.html",
+    ],
 )
 
 talos_bundle(
@@ -117,6 +140,32 @@ talos_sim(
         ":source_files",
         "//talOS/simulation:sim_gateway",
     ],
+    nodes = [],
+    tags = ["manual"],
+)
+
+talos_sim(
+    name = "sim_tree_with_config",
+    testonly = True,
+    config = "robot.toml",
+    data = [":tree_with_config"],
+    nodes = [],
+    tags = ["manual"],
+)
+
+talos_graph_test(
+    name = "graph_tree_with_config",
+    config = "robot.toml",
+    data = [":tree_with_config"],
+    nodes = [],
+    tags = ["manual"],
+)
+
+talos_sim(
+    name = "sim_tree_of_pages",
+    testonly = True,
+    config = "robot.toml",
+    data = [":tree_of_pages"],
     nodes = [],
     tags = ["manual"],
 )

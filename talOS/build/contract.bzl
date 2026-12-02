@@ -818,7 +818,8 @@ def _bundle_label(label):
 # judged. A bundle refuses any generated config or config file; a sim or graph
 # test, whose data also holds programs and Studio's pages, refuses a generated
 # config and any generated `.toml` its data provides or carries in its
-# runfiles (config load reads no other name as a config).
+# runfiles (config load reads no other name as a config) at analysis, and a
+# `.toml` inside a generated directory of them in a build step.
 
 def _generated_files(files, what, every_file):
     """One line per File of `files` a rule generated (only `.toml`s unless `every_file`)."""
@@ -854,18 +855,57 @@ def _refuse_generated_configs(macro, label, problems):
               "no check saw (RULES.md 4, REQ-DEV-33): commit the file and name it.") %
              (macro, _bundle_label(label), "; ".join(problems)))
 
+def _generated_directories(files, targets):
+    """Each generated directory (tree artifact) among `files` and in the runfiles of `targets`."""
+    found = {}
+    for f in files:
+        if f.is_directory and not f.is_source:
+            found[f] = True
+    for target in targets:
+        info = target[DefaultInfo]
+        for runfiles in [info.default_runfiles, info.data_runfiles]:
+            if not runfiles:
+                continue
+            linked = [e.target_file for e in runfiles.symlinks.to_list() + runfiles.root_symlinks.to_list()]
+            for f in runfiles.files.to_list() + linked:
+                if f.is_directory and not f.is_source:
+                    found[f] = True
+    return found.keys()
+
 def _talos_config_sources_impl(ctx):
+    owner = ctx.label.same_package_label(ctx.attr.owner)
     _refuse_generated_configs(
         ctx.attr.macro,
-        ctx.label.same_package_label(ctx.attr.owner),
+        owner,
         _generated_files([ctx.file.config], "config", every_file = True) +
         _generated_files(ctx.files.data, "config file", every_file = False) +
         _generated_tomls_in_runfiles([ctx.attr.config] + ctx.attr.data),
     )
-    return [DefaultInfo()]
+
+    # Analysis cannot see a generated directory's files (Studio's built
+    # pages are one), and a config can name a file in one: a build step
+    # looks into each and fails on a .toml there. The sim or test carries
+    # its stamp, so building them runs it.
+    directories = _generated_directories(ctx.files.data, [ctx.attr.config] + ctx.attr.data)
+    if not directories:
+        return [DefaultInfo()]
+    stamp = ctx.actions.declare_file(ctx.label.name + ".directories_hold_no_config")
+    check = ctx.file._directory_check
+    ctx.actions.run_shell(
+        inputs = directories,
+        tools = [check],
+        outputs = [stamp],
+        command = 'check="$1"; shift; exec /bin/sh "$check" "$@"',
+        arguments = [check.path, stamp.path, "%s %s" % (ctx.attr.macro, _bundle_label(owner))] +
+                    [d.path for d in directories],
+        mnemonic = "TalosConfigDirectoryCheck",
+        progress_message = "Looking for configs in the generated directories of %{label}",
+    )
+    return [DefaultInfo(files = depset([stamp]), runfiles = ctx.runfiles(files = [stamp]))]
 
 # What talos_graph_test and talos_sim add to their data, so that their
-# analysis fails on a generated config (_refuse_generated_configs).
+# analysis fails on a generated config (_refuse_generated_configs), and
+# their build on a .toml in a generated directory of their data.
 _talos_config_sources = rule(
     implementation = _talos_config_sources_impl,
     attrs = {
@@ -873,6 +913,10 @@ _talos_config_sources = rule(
         "data": attr.label_list(allow_files = True),
         "macro": attr.string(mandatory = True),
         "owner": attr.string(mandatory = True, doc = "The macro target's name"),
+        "_directory_check": attr.label(
+            default = Label("//talOS/build:config_directory_check.sh"),
+            allow_single_file = True,
+        ),
     },
 )
 
@@ -888,7 +932,7 @@ def _config_sources(name, macro, config, data, kwargs, testonly):
         tags = kwargs.get("tags", []),
         target_compatible_with = kwargs.get("target_compatible_with"),
         testonly = testonly,
-        visibility = ["//visibility:private"],
+        visibility = kwargs.get("visibility"),
     )
     return native.package_relative_label(":" + check)
 
@@ -1333,7 +1377,8 @@ def talos_graph_test(
     The graph must list the hardware node and one node per entry of `nodes`,
     each of them described. The config must be in the main repository; talOS
     may be the main repository or a dependency (@talos). Analysis fails, as
-    talos_sim's does, on a config or config file that is not a source file.
+    talos_sim's does, on a config or config file that is not a source file,
+    and so does the build on a `.toml` in a generated directory of `data`.
 
     Args:
       name: test target name.
@@ -1391,7 +1436,10 @@ def talos_sim(
     the repository, or when a `.toml` file a `data` target provides or
     carries in its runfiles is not (tools/check_commissioning.py judges only
     committed configs, RULES.md 4); `data`'s other files (the simulator,
-    Studio's pages) may be built.
+    Studio's pages) may be built. A generated directory among them, whose
+    files analysis cannot see, is looked into by a build step
+    (config_directory_check.sh) that fails, naming it, on a file named
+    `*.toml` in any case.
 
     Args:
       name: target name.

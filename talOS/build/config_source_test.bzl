@@ -2,7 +2,8 @@
 
 It analyses each target under --allow_analysis_failures, so a target that
 fails analysis is judged by its AnalysisFailureInfo instead of failing the
-build. Bazel's own analysis-test hooks; no Skylib.
+build. Bazel's own analysis-test hooks; no Skylib. config_source_tree makes
+the generated directories its fixtures put in a sim's or graph test's data.
 """
 
 _allow_analysis_failures = analysis_test_transition(
@@ -24,6 +25,10 @@ def _config_source_test_impl(ctx):
         for needle in [offender, "is not a source file", "check_commissioning"]:
             if needle not in messages:
                 problems.append("%s: its analysis error does not say %r:\n%s" % (target.label, needle, messages))
+    for target, tree in ctx.attr.directories_checked.items():
+        checks = [a for a in target.actions if a.mnemonic == "TalosConfigDirectoryCheck"]
+        if not any([tree in [f.short_path for f in a.inputs.to_list()] for a in checks]):
+            problems.append("%s: no TalosConfigDirectoryCheck action reads %s" % (target.label, tree))
     for target in ctx.attr.accepted:
         messages = _messages(target)
         if messages != None:
@@ -33,10 +38,29 @@ def _config_source_test_impl(ctx):
 config_source_test = rule(
     implementation = _config_source_test_impl,
     analysis_test = True,
-    doc = "Fails unless each `refused` target fails analysis naming its value " +
-          "and each `accepted` target passes.",
+    doc = "Fails unless each `refused` target fails analysis naming its value, " +
+          "each `directories_checked` target (a talos_sim's or talos_graph_test's " +
+          "<name>_config_sources) registers the action that looks into its value, " +
+          "a generated directory's short path, and each `accepted` target passes.",
     attrs = {
         "accepted": attr.label_list(cfg = _allow_analysis_failures),
+        "directories_checked": attr.label_keyed_string_dict(cfg = _allow_analysis_failures),
         "refused": attr.label_keyed_string_dict(cfg = _allow_analysis_failures),
     },
+)
+
+def _config_source_tree_impl(ctx):
+    tree = ctx.actions.declare_directory(ctx.label.name)
+    ctx.actions.run_shell(
+        outputs = [tree],
+        command = 'tree="$1"; shift; for f in "$@"; do mkdir -p "$tree/$(dirname "$f")" && : > "$tree/$f"; done',
+        arguments = [tree.path] + ctx.attr.files,
+        mnemonic = "ConfigSourceTree",
+    )
+    return [DefaultInfo(files = depset([tree]), runfiles = ctx.runfiles(files = [tree]))]
+
+config_source_tree = rule(
+    implementation = _config_source_tree_impl,
+    doc = "A generated directory (tree artifact) of empty files at the paths `files` gives.",
+    attrs = {"files": attr.string_list(mandatory = True)},
 )

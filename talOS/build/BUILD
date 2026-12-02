@@ -14,6 +14,9 @@ load(
 
 exports_files([
     "contract.bzl",
+    # The step talos_graph_test and talos_sim run on a generated directory
+    # in their data.
+    "config_directory_check.sh",
     # The runner talos_graph_test and talos_sim run.
     "launcher_runner.py",
     # The check talos_sim_test runs.
@@ -211,14 +214,21 @@ py_test(
 # analysis, naming the label, a config or config file a rule generated (a
 # genrule's robot.toml, a generated subsystem file in config_files, data,
 # behind an alias or in a data target's runfiles), and accept source files
-# given directly or through a filegroup.
+# given directly or through a filegroup; a sim's or graph test's generated
+# directory in data is looked into by a build step (config_directory_check.sh).
 config_source_test(
     name = "config_source_test",
     accepted = [
         "//talOS/build/testdata/config_source:bundle_sources",
         "//talOS/build/testdata/config_source:graph_sources",
         "//talOS/build/testdata/config_source:sim_sources",
+        "//talOS/build/testdata/config_source:sim_tree_of_pages",
     ],
+    directories_checked = {
+        "//talOS/build/testdata/config_source:graph_tree_with_config_config_sources": "talOS/build/testdata/config_source/tree_with_config",
+        "//talOS/build/testdata/config_source:sim_tree_of_pages_config_sources": "talOS/build/testdata/config_source/tree_of_pages",
+        "//talOS/build/testdata/config_source:sim_tree_with_config_config_sources": "talOS/build/testdata/config_source/tree_with_config",
+    },
     refused = {
         "//talOS/build/testdata/config_source:bundle_generated_config": "config talOS/build/testdata/config_source/generated.toml, made by //talOS/build/testdata/config_source:generated_files",
         "//talOS/build/testdata/config_source:bundle_generated_subsystem": "config file talOS/build/testdata/config_source/generated_subsystem.toml, made by //talOS/build/testdata/config_source:generated_files",
@@ -226,6 +236,29 @@ config_source_test(
         "//talOS/build/testdata/config_source:sim_aliased_subsystem": "config file talOS/build/testdata/config_source/generated_subsystem.toml, made by //talOS/build/testdata/config_source:generated_files",
         "//talOS/build/testdata/config_source:sim_carried_subsystem": "talOS/build/testdata/config_source/generated_subsystem.toml, in the runfiles of //talOS/build/testdata/config_source:carrier",
     },
+)
+
+# unit (REQ-DEV-33): the build step of a sim's or graph test's generated
+# directory fails, naming the file, on one holding a .toml and passes one of
+# pages; Bazel ran it on sim_tree_of_pages' data to build its stamp.
+py_test(
+    name = "config_directory_check_test",
+    size = "small",
+    srcs = ["config_directory_check_test.py"],
+    data = [
+        "config_directory_check.sh",
+        "//talOS/build/testdata/config_source:sim_tree_of_pages_config_sources",
+        "//talOS/build/testdata/config_source:tree_of_pages",
+        "//talOS/build/testdata/config_source:tree_with_config",
+    ],
+    env = {
+        "CHECK": "$(rlocationpath config_directory_check.sh)",
+        "PAGES_STAMP": "$(rlocationpath //talOS/build/testdata/config_source:sim_tree_of_pages_config_sources)",
+        "TREE_OF_PAGES": "$(rlocationpath //talOS/build/testdata/config_source:tree_of_pages)",
+        "TREE_WITH_CONFIG": "$(rlocationpath //talOS/build/testdata/config_source:tree_with_config)",
+    },
+    legacy_create_init = False,
+    deps = ["@rules_python//python/runfiles"],
 )
 
 # talos_messages' schema step: the field-name lint and the C++/Python
