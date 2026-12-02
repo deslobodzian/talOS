@@ -13,6 +13,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -400,6 +401,48 @@ TEST_F(VelocityMechanismTest, SpinDownAfterATickWithoutAGoalStartsAtTheWheel) {
     Drive(0.0, 5ms);
     EXPECT_EQ(Applied().mode, Mode::kVelocity);
     EXPECT_DOUBLE_EQ(Applied().demand, row.commanded_rps);
+  }
+}
+
+// Spin-down is the same on either side of zero: from a recent measured
+// velocity a live goal of 0, or of the opposite sign, is approached at
+// spin_down_rps2 (100 rps/s: 0.5 rps per 5 ms tick), the command never
+// crosses zero on the way and never grows in magnitude, and a wheel at
+// exactly zero asked for 0 is commanded 0. The first tick starts at the
+// wheel's speed; the next two each step 0.5 rps toward the goal.
+// REQ-SAFE-37
+TEST_F(VelocityMechanismTest, SpinDownIsSymmetricInSign) {
+  struct Row {
+    double wheel_rps;
+    double goal_rps;
+    std::array<double, 3> commanded_rps;
+  };
+  for (const Row& row : {
+           Row{-80.0, 0.0, {-80.0, -79.5, -79.0}},
+           Row{-80.0, 80.0, {-80.0, -79.5, -79.0}},
+           Row{-0.3, 0.0, {-0.3, 0.0, 0.0}},
+           Row{0.0, 0.0, {0.0, 0.0, 0.0}},
+           Row{0.3, 0.0, {0.3, 0.0, 0.0}},
+           Row{80.0, 0.0, {80.0, 79.5, 79.0}},
+           Row{80.0, -80.0, {80.0, 79.5, 79.0}},
+       }) {
+    SCOPED_TRACE(::testing::Message()
+                 << "wheel " << row.wheel_rps << " goal " << row.goal_rps);
+    sim.step(110ms);  // the lane goes stale: the next goal starts afresh
+    ASSERT_EQ(Applied().mode, Mode::kNeutral);
+    SetVelocity(row.wheel_rps);
+    double previous_rps = row.wheel_rps;
+    for (const double expected_rps : row.commanded_rps) {
+      Drive(row.goal_rps, 5ms);
+      EXPECT_EQ(Applied().mode, Mode::kVelocity);
+      EXPECT_NEAR(Applied().demand, expected_rps, 1e-9);
+      EXPECT_NEAR(flywheel().commanded_rps(), expected_rps, 1e-9);
+      EXPECT_GE(flywheel().commanded_rps() * row.wheel_rps, 0.0)
+          << "crossed zero";
+      EXPECT_LE(std::abs(flywheel().commanded_rps()), std::abs(previous_rps))
+          << "grew in magnitude";
+      previous_rps = flywheel().commanded_rps();
+    }
   }
 }
 
