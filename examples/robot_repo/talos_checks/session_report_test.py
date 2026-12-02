@@ -10,7 +10,7 @@ from python.runfiles import runfiles
 
 
 class SessionReportTest(unittest.TestCase):
-    # REQ-DEV-30: session_report runs as @talos// from a repository that
+    # session_report runs as @talos// from a repository that
     # depends on talOS.
     def test_reports_a_recorded_session(self):
         files = runfiles.Create()
