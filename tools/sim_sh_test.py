@@ -677,7 +677,15 @@ class SimShConfigTest(unittest.TestCase):
         )
 
     # REQ-DEV-05, REQ-OPS-03, REQ-OPS-06, REQ-OPS-08
-    def test_sigterm_allows_launcher_graceful_shutdown_past_one_second(self):
+    def test_sigterm_allows_launcher_its_full_stop_time(self):
+        # The launcher's orderly stop gives hardware_node kBridgeStopTimeout
+        # (0.5 s) and then the other members kStopTimeout (2 s) before it
+        # kills them and writes manifest.json (talOS/launcher/launcher.h), so
+        # sim.sh must wait at least 2.5 s after its SIGTERM before SIGKILL.
+        # The stub stops in that bound less one 0.1 s sim.sh poll: a grace
+        # shorter than the launcher's bound kills it first, while sim.sh's
+        # 5 s grace leaves it 2.6 s.
+        stop_s = 0.5 + 2.0 - 0.1
         self._setup_fast_stubs()
         clean_marker = os.path.join(self.tmp, "launcher_clean_shutdown")
         put(os.path.join(self.root, "bazel-bin", "talOS", "launcher",
@@ -696,7 +704,7 @@ class SimShConfigTest(unittest.TestCase):
             'printf "{}\\n" > "$out_dir/$session_id/graph.json"\n'
             'sp=""\n'
             f'trap \'[ -n "$sp" ] && kill "$sp" 2>/dev/null; '
-            f'sleep 1.5; echo clean > {shlex.quote(clean_marker)}; '
+            f'sleep {stop_s}; echo clean > {shlex.quote(clean_marker)}; '
             "exit 0' TERM\n"
             'sleep 30 &\n'
             'sp=$!\n'
@@ -731,7 +739,8 @@ class SimShConfigTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 143, out)
         self.assertTrue(
             os.path.exists(clean_marker),
-            f"launcher was SIGKILLed before completing 1.5 s shutdown:\n{out}",
+            f"launcher was SIGKILLed before completing a {stop_s} s "
+            f"shutdown:\n{out}",
         )
 
     # REQ-DEV-05, REQ-DEV-06
