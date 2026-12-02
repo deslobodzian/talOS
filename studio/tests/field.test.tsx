@@ -202,6 +202,55 @@ test('camera position survives missing uncertainty and heading without inventing
                (missing.match(/<circle\b/g) ?? []).length);
 });
 
+// The field's convention: blue origin at bottom-left, +x right, +y up, yaw
+// counter-clockwise from +x; SVG y grows down. A robot at (3.2 m, 4.1 m) is
+// centred at (160, 403.45 - 205) = (160, 198.45) px, and its heading arrow's
+// tip, 30 px out along the yaw, is hand-computed below. Each case fails if the
+// yaw's sign flips (the tip mirrors about the x axis) or x and y swap.
+test('the Field panel draws the chassis at its pose, pointing along its yaw', () => {
+  const cases: [number, number, number][] = [
+    [30, 160 + 25.981, 198.45 - 15],     // up and right
+    [-120, 160 - 15, 198.45 + 25.981],   // down and left
+  ];
+  for (const [yawDeg, tipX, tipY] of cases) {
+    const tNs = '1000000000';
+    const html = renderField(createStaticStudio({
+      frames: [{stream_id: 's1', sequence_id: '0', timestamp_ns: tNs, dictionary_id: 1,
+                chassis: {x: 3.2, y: 4.1, z: 0, roll: 0, pitch: 0,
+                          yaw: yawDeg * Math.PI / 180},
+                channels: {}, units: {}, labels: {}}],
+      playback: {mode: 'PAUSED', cursor_ns: tNs}
+    }));
+    const robots = [...html.matchAll(
+        /transform="translate\(([^ ]+) ([^)]+)\) rotate\(([^)]+)\)">(.*?)<\/g>/g)];
+    assert.equal(robots.length, 1, 'one robot, the chassis');
+    const [, tx, ty, angle, body] = robots[0];
+    assert.match(body, /<path d="M 0 0 H 30 /, 'the arrow points along local +x');
+    // SVG's rotate(a) maps the local (30, 0) to (30 cos a, 30 sin a).
+    const a = Number(angle) * Math.PI / 180;
+    const tip = [Number(tx) + 30 * Math.cos(a), Number(ty) + 30 * Math.sin(a)];
+    assert.ok(Math.abs(tip[0] - tipX) < 1e-3 && Math.abs(tip[1] - tipY) < 1e-3,
+              `yaw ${yawDeg} deg: tip at ${tip}, expected ${tipX},${tipY}`);
+  }
+});
+
+// A camera observation's heading tick at yaw +90 deg points up the screen.
+test('a camera observation\'s heading tick points along its yaw', () => {
+  const sample = frame(0);
+  for (const name of Object.keys(sample.channels))
+    if (name.startsWith('front_right_camera/')) delete sample.channels[name];
+  sample.channels['front_left_camera/state/pose/yaw_rad'] = Math.PI / 2;
+  const html = renderField(createStaticStudio({
+    frames: [sample], playback: {mode: 'PAUSED', cursor_ns: sample.timestamp_ns}
+  }));
+  // At (2.1 m, 3.05 m): (105, 403.45 - 152.5) px, the tick 11 px long.
+  const tick = /<path d="M ([^ ]+) ([^ ]+) L ([^ ]+) ([^ "]+)"/.exec(html)!;
+  const [x0, y0, x1, y1] = tick.slice(1).map(Number);
+  assert.ok(Math.abs(x0 - 105) < 1e-9 && Math.abs(y0 - 250.95) < 1e-9);
+  assert.ok(Math.abs(x1 - 105) < 1e-9 && Math.abs(y1 - 239.95) < 1e-9,
+            `tick ends at ${x1},${y1}`);
+});
+
 // --- recorded playback & window bounds --------------------------------------
 
 const REVIEW_SERVER = 'http://review.test';
