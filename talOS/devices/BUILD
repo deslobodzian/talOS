@@ -138,7 +138,7 @@ cc_test(
 )
 
 # SimHardware against hardware::Gateway over SimBackend on remote-CANcoder
-# motion (REQ-DEV-07).
+# motion and request latency (REQ-DEV-07).
 cc_test(
     name = "simhardware_differential_test",
     size = "small",

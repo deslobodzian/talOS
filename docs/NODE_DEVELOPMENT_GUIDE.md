@@ -752,7 +752,13 @@ wrapped to [-0.5, 0.5), and every other motor reading it, followers
 included, reports it over its own ratio, an opposed follower's not negated
 ([talOS/devices/testing.h](../talOS/devices/testing.h) has the direction
 rule). Unlike the simulated gateway, the pair does not start at the
-CANcoder's `offset_rot`. Python exposes the same accessors.
+CANcoder's `offset_rot`. A request shows one State sooner than on the
+robot: `SimHardware` applies a request built from one State in the next,
+while the gateway reads its devices before it accepts the command it drains,
+so its effect first shows a State later, and later still for a node reading
+it through the bridge. A control loop tested on `SimHardware` therefore has
+at least one period less delay than it will have on the robot or under
+`sim_gateway`. Python exposes the same accessors.
 
 Python: `from talos.testing import Sim, SimHardware` (`//talOS/python:testing`),
 the same methods (`Sim.from_toml`, `sim.add(Cls, name)`, `sim.remove(name)`,

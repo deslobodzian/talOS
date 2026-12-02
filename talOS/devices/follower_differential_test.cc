@@ -19,8 +19,10 @@
 // - range checks: the gateway neutralizes a demand beyond the motor's limits
 //   and SimHardware does not (testing.h), so the demands generated here are
 //   within every limit;
-// - timing: SimHardware applies a request at its next tick, the gateway when
-//   it accepts it; the gateway here accepts each command one tick before the
+// - timing: SimHardware applies a request in the State of the tick that
+//   collects it, the gateway in the State after the tick that accepts it
+//   (SimHardwareLatency in simhardware_differential_test.cc pins the
+//   difference); the gateway here accepts each command one tick before the
 //   tick it compares, so both have moved the motors by one period.
 
 #include <gtest/gtest.h>

@@ -61,7 +61,14 @@
 // and a following follower its master's, sign-flipped for oppose_master.
 // Unlike the gateway, enabling or disabling does not start a new epoch, and
 // requests are not checked against the config id, motor limits or soft
-// limits.
+// limits. A request also shows one State sooner than through the gateway:
+// each tick collects the requests published before it and applies them in
+// that tick's State, so a request built from one State moves the ideal
+// motors (and sets the reported voltage) in the next, while the gateway
+// reads its devices before it accepts the command it drains in a tick, so
+// its effect first shows in the State after that one, and a node reading
+// it through the bridge sees it later still
+// (simhardware_differential_test.cc).
 //
 // Each period it also publishes the bridge's /hw/status: the states and
 // Driver Station packets it sent, configured, and the exact simulated gateway

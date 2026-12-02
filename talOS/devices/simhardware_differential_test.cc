@@ -1,5 +1,6 @@
 // SimHardware against the gateway it stands in for, beyond followers
-// (follower_differential_test.cc): remote-CANcoder motion.
+// (follower_differential_test.cc): remote-CANcoder motion, and when a
+// request first shows in a State.
 //
 // For generated motors (one to three, each maybe fed by its own remote
 // CANcoder in the absolute or the rezero frame, with a generated
@@ -48,8 +49,11 @@
 // - a neutral motor's motion (as in follower_differential_test.cc), so
 //   positions are compared only under a position demand and velocities only
 //   under a velocity demand;
-// - timing: as in follower_differential_test.cc, the gateway accepts each
-//   command one tick before the tick it compares.
+// - latency: SimHardware applies a request in the State of the tick that
+//   collects it, the gateway one State later (Endpoint::Tick reads the
+//   backend before it accepts the command it drains). The motion comparison
+//   lets the gateway accept each command one tick before the tick it
+//   compares; SimHardwareLatency pins the difference itself.
 
 #include <gtest/gtest.h>
 
@@ -597,6 +601,71 @@ sensor_to_mechanism_ratio = 2.0
   EXPECT_NEAR(cancoder().position_rot, 0.1, 1e-12);
   send(Mode::kPosition, -3.1);
   EXPECT_NEAR(cancoder().position_rot, -0.1, 1e-12);
+}
+
+// REQ-DEV-07: SimHardware shows a request's effect one State earlier than
+// the gateway does. Counted in States after the State the request observed:
+// SimHardware applies a request published before its tick in that tick's
+// State (Publish collects, then moves the ideal motors, then builds the
+// State), so the first State after the observed one shows it; the gateway
+// drains it at its next tick only after reading the backend (Endpoint::Tick:
+// Gateway::Tick, then Gateway::Accept), so the State of that tick does not
+// show it and the one after does. Through the bridge a node sees the
+// gateway's later still, by its own phase against the gateway's ticks.
+TEST(SimHardwareLatency, ARequestShowsOneStateEarlierThanThroughTheGateway) {
+  constexpr std::string_view kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 50000
+[subsystems.mech.motors.motor]
+can_id = 1
+)";
+  auto sim = Sim::FromToml(kToml);
+  const auto config =
+      config::ParseRobotConfig(detail::SimAccess::config_path(sim));
+  const auto motor =
+      detail::HardwareAccess::device_id(config, "mech", Kind::kMotor, "motor");
+  const std::map<std::uint16_t, hardware::MotorRequest> requests{
+      {motor, {.id = motor, .mode = Mode::kVelocity, .demand = 10.0}}};
+  const std::vector<std::uint16_t> order{motor};
+  constexpr int kStates = 4;
+
+  // SimHardware: the request goes out between two ticks.
+  SimHardware hw{sim};
+  hw.ideal_motors();
+  hw.enable();
+  sim.step(10ms);
+  SendRequest(sim, "mech", CommandFor(LatestState(sim), order, requests));
+  int sim_first = 0;
+  for (int k = 1; k <= kStates && sim_first == 0; ++k) {
+    sim.step(5ms);
+    if (MotorOf(LatestState(sim), motor)->velocity_rps == 10.0) sim_first = k;
+  }
+
+  // The gateway, ticked in the order Endpoint::Tick runs it: the command,
+  // received between two ticks, is drained after the next tick's read.
+  hardware::Config gateway_config = config.hardware;
+  gateway_config.commissioned = true;
+  hardware::SimBackend backend;
+  hardware::Gateway gateway{gateway_config, backend, kBootId};
+  std::uint64_t now_us = 1000;
+  gateway.Tick(now_us, true);
+  gateway.Tick(now_us += kPeriodUs, true);
+  const hardware::Command command =
+      CommandFor(gateway.snapshot(), order, requests);
+  int gateway_first = 0;
+  for (int k = 1; k <= kStates && gateway_first == 0; ++k) {
+    gateway.Tick(now_us += kPeriodUs, true);
+    if (k == 1) {
+      ASSERT_TRUE(gateway.Accept(command, 1, now_us));
+    }
+    if (MotorOf(gateway.snapshot(), motor)->velocity_rps == 10.0) {
+      gateway_first = k;
+    }
+  }
+
+  EXPECT_EQ(sim_first, 1);
+  EXPECT_EQ(gateway_first, 2);
 }
 
 }  // namespace
