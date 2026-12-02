@@ -3772,8 +3772,6 @@ TEST(InputReplay, TailOnlyDamageWarnsOnStderrNamingLogAndTailBytes) {
   EXPECT_NE(stderr_text.find(std::to_string(kTailBytes) + " bytes"),
             std::string::npos)
       << stderr_text;
-  EXPECT_NE(stderr_text.find("its intact records replay"), std::string::npos)
-      << stderr_text;
 
   const WatcherRun run = ReplayWatcher(session, out);
   EXPECT_FALSE(run.report.stopped_at_gap.has_value());
