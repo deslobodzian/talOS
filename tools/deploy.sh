@@ -8,18 +8,22 @@
 #   current -> bundles/<stamp>   what boot and `run` start
 #   previous -> bundles/<stamp>  rollback target
 #
-#   ./tools/deploy.sh install <bundle> [--prefix DIR] [--no-warm-up]
+#   ./tools/deploy.sh install <bundle> [--prefix DIR] [--no-warm-up] [--dry-run]
 #   ./tools/deploy.sh enable-boot [--prefix DIR] [--user NAME] [--dry-run]
 #   ./tools/deploy.sh boot-check
 #   ./tools/deploy.sh run [--prefix DIR] [--dry-run] [--] [run.sh arguments]
 #   ./tools/deploy.sh logs [--prefix DIR] [LOG_ROOT]
 #   ./tools/deploy.sh fetch [--prefix DIR] DEST
-#   ./tools/deploy.sh rollback [--prefix DIR] [--no-warm-up]
+#   ./tools/deploy.sh rollback [--prefix DIR] [--no-warm-up] [--dry-run]
 #   ./tools/deploy.sh prune [--prefix DIR] [--keep N]
 #
 # install and rollback select a bundle only once its own launcher accepts it
 # as the boot service will start it: run.sh --describe-only
 # --describe-as-launch (a config with [robot] simulation_only is refused).
+# With --dry-run they still run their refusals (install: test-only bundle,
+# host interpreters; rollback: current and previous present), then print a
+# `+` line for each step after them (copy, warm-up, graph check, link
+# replacement) and copy, run and select nothing.
 #
 set -euo pipefail
 

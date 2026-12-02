@@ -162,13 +162,13 @@ simulation. A launch that changes the ports with `--remote-port` and
 ## On the main processor
 
 ```sh
-./tools/deploy.sh install <bundle> [--prefix /opt/talos] [--no-warm-up]
+./tools/deploy.sh install <bundle> [--prefix /opt/talos] [--no-warm-up] [--dry-run]
 ./tools/deploy.sh enable-boot [--prefix /opt/talos] [--user talos] [--dry-run]
 ./tools/deploy.sh boot-check
 ./tools/deploy.sh run [--prefix /opt/talos] [--dry-run] [--] [run.sh arguments]
 ./tools/deploy.sh logs [--prefix /opt/talos] [LOG_ROOT]
 ./tools/deploy.sh fetch [--prefix /opt/talos] DEST
-./tools/deploy.sh rollback [--prefix /opt/talos] [--no-warm-up]
+./tools/deploy.sh rollback [--prefix /opt/talos] [--no-warm-up] [--dry-run]
 ./tools/deploy.sh prune [--prefix /opt/talos] [--keep 3]
 ```
 
@@ -218,7 +218,10 @@ A relative `--prefix` is resolved against the working directory.
   the copy read-only and syncs it, warms it or checks its graph) stops
   that step's processes, selects nothing, removes the copy and exits 128
   plus the signal's number, so no stray `bundles/<stamp>` is left for
-  `prune` to count among the newest.
+  `prune` to count among the newest. `--dry-run` still runs the test-only
+  and interpreter refusals, then prints a `+` line for each step after
+  them (directory, copy, read-only, `sync`, warm-up, graph check, link
+  replacement) and copies, runs and selects nothing.
 - **enable-boot** starts `<prefix>/current/run.sh --serve-refusal` at
   boot as `--user` (default `talos`; the account must exist), so a booted
   robot serves the Studio its bundle carries ([above](#build-a-bundle)) and
@@ -322,7 +325,11 @@ A relative `--prefix` is resolved against the working directory.
   `previous` and, when the launcher refuses it (one installed by a
   `deploy.sh` without the check, say), exits 1 with `deploy: error: not
   rolled back: the launcher refuses <bundle>; current stays <bundle>`,
-  changing neither link. Selection does not change already-running processes: a
+  changing neither link. `--dry-run` checks `current` and `previous` as
+  above, then prints a `+` line for the warm-up, the graph check and each
+  link replacement, and ends `deploy: would roll back: current -> <target>`,
+  running and changing nothing.
+  Selection does not change already-running processes: a
   running launcher restarts nodes from the bundle it started in.
   With the robot disabled, activate install/rollback with
   `sudo systemctl restart talos` on Linux, or
