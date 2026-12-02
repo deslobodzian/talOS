@@ -2082,3 +2082,159 @@ test('fieldWidget aligns trail coordinates by matching timestamp after layout re
   assert.equal(match[1], expected,
                `trail paired misaligned indices instead of matching timestamps: ${match[1]}`);
 });
+
+// One widget of the 2026 layout, by kind.
+const widgetOf = (kind: string) => LAYOUT.widgets.find(w => w.kind === kind)!;
+// What a widget's markup tells the driver, as the view writes it: its mode
+// word and each state word with the severity class the view gives it
+// (mode-<kind>, tag-<kind>: drive.css only colours them), the big figure
+// with its ` bad` mark, and whether the widget is marked stale.
+function shown(html: string) {
+  const mode = html.match(/class="big mode mode-(\w+)">([^<]*)</);
+  const big = html.match(/<div class="big( bad)?">(.*?)<\/div>/);
+  return {
+    mode: mode ? `${mode[2]}:${mode[1]}` : null,
+    big: big ? big[2].replace(/<[^>]*>/g, '') + (big[1] ? ':bad' : '') : null,
+    tags: [...html.matchAll(/class="tag tag-(\w+)">([^<]*)</g)].map(m => `${m[2]}:${m[1]}`),
+    stale: /class="w w-\w+ stale"/.test(html)
+  };
+}
+// A model holding a current tick of NOMINAL with `over` applied and the
+// `absent` channels never sent.
+function connectWith(over: Record<string, number>, absent: string[] = []) {
+  const values = {...NOMINAL, ...over};
+  for (const name of absent) delete values[name];
+  const h = harness();
+  h.connect(0, values);
+  return h;
+}
+const DS = (field: string) => `hw/state/driver_station/${field}`;
+
+// REQ-OPS-39, REQ-OPS-36: the match widget's one mode word and its severity
+// for each Driver Station state, the most severe when several hold: no
+// enabled reading is NO DATA; then E-STOP (even while the packet still says
+// enabled and autonomous); then NO DRIVER STATION; then DISABLED; else the
+// enabled mode, AUTO before TEST before TELEOP. A feed that stopped keeps the
+// last word but marks the widget STALE.
+test('the match widget names each Driver Station state, the most severe first', () => {
+  const rows: {name: string; over: Record<string, number>; absent?: string[]; mode: string}[] = [
+    {name: 'nominal autonomous', over: {}, mode: 'AUTO:good'},
+    {name: 'e-stopped while enabled in auto', over: {[DS('estop')]: 1}, mode: 'E-STOP:bad'},
+    {name: 'e-stopped, disabled and no Driver Station',
+     over: {[DS('estop')]: 1, [DS('enabled')]: 0, [DS('connected')]: 0}, mode: 'E-STOP:bad'},
+    {name: 'no Driver Station while the last packet said enabled',
+     over: {[DS('connected')]: 0}, mode: 'NO DRIVER STATION:bad'},
+    {name: 'no Driver Station and disabled',
+     over: {[DS('connected')]: 0, [DS('enabled')]: 0}, mode: 'NO DRIVER STATION:bad'},
+    {name: 'disabled in autonomous', over: {[DS('enabled')]: 0}, mode: 'DISABLED:neutral'},
+    {name: 'teleop', over: {[DS('autonomous')]: 0, [DS('teleop')]: 1}, mode: 'TELEOP:good'},
+    {name: 'test', over: {[DS('autonomous')]: 0, [DS('test')]: 1}, mode: 'TEST:good'},
+    {name: 'test and teleop',
+     over: {[DS('autonomous')]: 0, [DS('test')]: 1, [DS('teleop')]: 1}, mode: 'TEST:good'},
+    {name: 'autonomous and teleop', over: {[DS('teleop')]: 1}, mode: 'AUTO:good'},
+    {name: 'enabled in no mode', over: {[DS('autonomous')]: 0}, mode: 'ENABLED:good'},
+    {name: 'no enabled reading', over: {}, absent: [DS('enabled')], mode: 'NO DATA:neutral'},
+  ];
+  for (const row of rows) {
+    const h = connectWith(row.over, row.absent);
+    const got = shown(renderWidget(widgetOf('match'), h.model, h.clock.now));
+    assert.equal(got.mode, row.mode, row.name);
+    assert.equal(got.stale, false, `${row.name}: a current tick drawn stale`);
+  }
+
+  // No feed yet: no data, marked stale.
+  const none = harness();
+  assert.deepEqual(shown(renderWidget(widgetOf('match'), none.model, 0)),
+                   {mode: 'NO DATA:neutral', big: null, tags: ['STALE:stale'], stale: true});
+  // The feed stops: current through STALE_MS after the last tick, then the
+  // last word stays, marked STALE, never a bare green AUTO.
+  const stopped = connectWith({});
+  stopped.at(STALE_MS);
+  assert.equal(shown(renderWidget(widgetOf('match'), stopped.model, STALE_MS)).stale, false);
+  stopped.at(STALE_MS + 1);
+  assert.deepEqual(shown(renderWidget(widgetOf('match'), stopped.model, STALE_MS + 1)),
+                   {mode: 'AUTO:good', big: null, tags: ['STALE:stale'], stale: true});
+});
+
+// REQ-OPS-39: the battery figure is red and tagged LOW strictly below the
+// layout's warn_below_v (12 V in the 2026 layout), BROWNOUT is its own tag,
+// and a reading the hardware does not vouch for (health_valid 0) is "no
+// reading", never a figure or a verdict.
+test('the power widget marks a low battery, a brownout and an invalid reading', () => {
+  assert.equal((widgetOf('power') as {warn_below_v: number}).warn_below_v, 12);
+  const V = 'hw/status/battery_v', BROWNOUT = 'hw/status/brownout';
+  const VALID = 'hw/status/health_valid';
+  const rows: {name: string; over: Record<string, number>; absent?: string[]; big: string;
+               tags: string[]}[] = [
+    {name: 'nominal', over: {}, big: '12.61 V', tags: []},
+    {name: 'at the bound', over: {[V]: 12}, big: '12.00 V', tags: []},
+    {name: 'just below the bound', over: {[V]: 11.99}, big: '11.99 V:bad', tags: ['LOW:bad']},
+    {name: 'brownout at a good voltage', over: {[BROWNOUT]: 1}, big: '12.61 V',
+     tags: ['BROWNOUT:bad']},
+    {name: 'brownout and low', over: {[V]: 6.8, [BROWNOUT]: 1}, big: '6.80 V:bad',
+     tags: ['LOW:bad', 'BROWNOUT:bad']},
+    {name: 'invalid reading of a low voltage', over: {[V]: 6.8, [BROWNOUT]: 1, [VALID]: 0},
+     big: 'no reading', tags: []},
+    {name: 'no health_valid channel', over: {[V]: 11.99}, absent: [VALID], big: '11.99 V:bad',
+     tags: ['LOW:bad']},
+    {name: 'no battery channel', over: {}, absent: [V], big: 'no data', tags: []},
+  ];
+  for (const row of rows) {
+    const h = connectWith(row.over, row.absent);
+    const got = shown(renderWidget(widgetOf('power'), h.model, h.clock.now));
+    assert.equal(got.big, row.big, row.name);
+    assert.deepEqual(got.tags, row.tags, row.name);
+  }
+});
+
+// REQ-OPS-39: the field widget says when the pose is not to be trusted
+// (POSE NOT VALID, red; NOT LOCALIZED, amber; a flag never received counts
+// as false), both when both hold, and NO POSE without a pose; the robot is
+// still drawn from a pose it has.
+test('the field widget tags an invalid, unlocalized or missing pose', () => {
+  const VALID = 'pose_estimator/state/valid', LOCALIZED = 'pose_estimator/state/localized';
+  const rows: {name: string; over: Record<string, number>; absent?: string[]; tags: string[];
+               robot: boolean}[] = [
+    {name: 'nominal', over: {}, tags: [], robot: true},
+    {name: 'not valid', over: {[VALID]: 0}, tags: ['POSE NOT VALID:bad'], robot: true},
+    {name: 'not localized', over: {[LOCALIZED]: 0}, tags: ['NOT LOCALIZED:warn'], robot: true},
+    {name: 'neither', over: {[VALID]: 0, [LOCALIZED]: 0},
+     tags: ['POSE NOT VALID:bad', 'NOT LOCALIZED:warn'], robot: true},
+    {name: 'flags never received', over: {}, absent: [VALID, LOCALIZED],
+     tags: ['POSE NOT VALID:bad', 'NOT LOCALIZED:warn'], robot: true},
+    {name: 'no yaw', over: {}, absent: ['pose_estimator/state/pose/yaw_rad'],
+     tags: ['NO POSE:neutral'], robot: false},
+  ];
+  for (const row of rows) {
+    const h = connectWith(row.over, row.absent);
+    const html = renderWidget(widgetOf('field'), h.model, h.clock.now);
+    assert.deepEqual(shown(html).tags, row.tags, row.name);
+    assert.equal(html.includes('class="robot"'), row.robot, row.name);
+  }
+});
+
+// REQ-OPS-39: a number widget is red and tagged LOW strictly below
+// warn_below and HIGH strictly above warn_above; a value at either bound, or
+// never received, is neither.
+test('the number widget marks a value outside its warn bounds, the bounds inclusive', () => {
+  const FLYWHEEL = 'shooter/state/flywheel_velocity_rps';
+  const widget = parseLayout({columns: 2, rows: 1, widgets: [
+    {kind: 'number', at: [0, 0, 2, 1], title: 'Flywheel', channels: {channel: FLYWHEEL},
+     precision: 2, warn_below: 50, warn_above: 60}
+  ]}).widgets[0];
+  const rows: {value: number|null; big: string; tags: string[]}[] = [
+    {value: 49.99, big: '49.99 rps:bad', tags: ['LOW:bad']},
+    {value: 50, big: '50.00 rps', tags: []},
+    {value: 55, big: '55.00 rps', tags: []},
+    {value: 60, big: '60.00 rps', tags: []},
+    {value: 60.01, big: '60.01 rps:bad', tags: ['HIGH:bad']},
+    {value: null, big: 'no data', tags: []},
+  ];
+  for (const row of rows) {
+    const h = row.value === null ? connectWith({}, [FLYWHEEL]) :
+                                   connectWith({[FLYWHEEL]: row.value});
+    const got = shown(renderWidget(widget, h.model, h.clock.now));
+    assert.equal(got.big, row.big, `flywheel ${row.value}`);
+    assert.deepEqual(got.tags, row.tags, `flywheel ${row.value}`);
+  }
+});
