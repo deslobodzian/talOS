@@ -9,6 +9,7 @@ The probe runs on a clock the test owns, its thread held on a real
 semaphore, so no wall-clock time decides a result.
 """
 
+import sys
 import threading
 import unittest
 
@@ -180,6 +181,25 @@ class HostProbeTest(unittest.TestCase):
         host.now_ns += 11 * self.PERIOD_NS
         host.stop(starved)
         self.assertFalse(starved.qualified, starved.summary())
+
+
+class TimeConstraintTest(unittest.TestCase):
+    # REQ-SAFE-15, REQ-SAFE-31: on macOS the probe's own class request is
+    # granted, read back as the policy it asked for, so the soak's probe can
+    # qualify on the platform it was written for.
+    @unittest.skipUnless(sys.platform == "darwin",
+                         "the time-constraint band is macOS's (Linux probes "
+                         "at the default class)")
+    def test_time_constraint_is_granted_as_asked(self):
+        result = []
+        # Its own thread: the policy stays with the thread that asked.
+        thread = threading.Thread(
+            target=lambda: result.append(
+                support._time_constraint_self(1_000_000)))
+        thread.start()
+        thread.join(timeout=10)  # bounds a hang only
+        self.assertEqual(result, [
+            (True, "time-constraint (period 1 ms, computation 0.5 ms)")])
 
 
 if __name__ == "__main__":

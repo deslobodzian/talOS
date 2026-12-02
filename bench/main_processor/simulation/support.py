@@ -212,7 +212,8 @@ def _time_constraint_self(period_ns):
     and SetThreadPolicy: computation half the period, clamped to [50 us,
     50 ms], constraint the period, preemptible), through libSystem with
     ctypes: the harness links no product code. Returns (granted, how): the
-    policy is read back, so a refusal or a silent default is not granted."""
+    policy is read back, so a refusal, a silent default or a policy other
+    than the one asked for is not granted."""
     libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 
     class Timebase(ctypes.Structure):
@@ -251,13 +252,21 @@ def _time_constraint_self(period_ns):
         return False, f"refused (thread_policy_set: kern_return {result})"
     got = TimeConstraint()
     got_count = ctypes.c_uint32(count)
-    get_default = ctypes.c_int(1)
+    # In and out: FALSE asks for the thread's own policy (TRUE asks for the
+    # default and stays TRUE); the kernel sets it TRUE if the thread has no
+    # policy of its own (process.cc HasTimeConstraint reads it the same way).
+    get_default = ctypes.c_int(0)
     result = libc.thread_policy_get(port, time_constraint_policy,
                                     ctypes.byref(got), ctypes.byref(got_count),
                                     ctypes.byref(get_default))
     if result != 0 or get_default.value:
         return False, (f"refused (thread_policy_get: kern_return {result}, "
                        f"default {get_default.value})")
+    asked = (policy.period, policy.computation, policy.constraint)
+    read = (got.period, got.computation, got.constraint)
+    if read != asked:
+        return False, (f"refused (read back period, computation, constraint "
+                       f"{read} for {asked} asked, in mach time units)")
     return True, (f"time-constraint (period {period_ns / 1e6:g} ms, "
                   f"computation {computation / 1e6:g} ms)")
 
