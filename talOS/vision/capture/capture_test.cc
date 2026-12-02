@@ -820,9 +820,8 @@ uint64_t DroppedOverSequences(
   return source->dropped_frames();
 }
 
-// VISION-7 (no REQ row covers capture drop counts; talOS/vision is robot
-// library code, REQUIREMENTS.md "Package scope"): a frame the driver
-// lost before the dequeue, a gap in v4l2_buffer.sequence, counts as dropped.
+// A frame the driver lost before the dequeue, a gap in
+// v4l2_buffer.sequence, counts as dropped.
 // Where no gap can be inferred nothing counts: the first buffer of a stream,
 // a driver that numbers every buffer 0, the count wrapping at 2^32, and a
 // count that restarts (in the stream, or with a new stream).
@@ -1332,9 +1331,8 @@ TEST(Capture, ConnectionCallbackCanReplaceItselfWhileInvoked) {
 }
 
 #if defined(__APPLE__)
-// VISION-7 (no REQ row covers capture drop counts; talOS/vision is robot
-// library code, REQUIREMENTS.md "Package scope"): a frame AVFoundation
-// discards before delivering it (late, with alwaysDiscardsLateVideoFrames
+// A frame AVFoundation discards before delivering it (late, with
+// alwaysDiscardsLateVideoFrames
 // set; out of buffers; a discontinuity) counts as dropped whatever reason it
 // carries, as a buffer the source cannot read does, and a delivered frame
 // does not. The source's own capture delegate is called as AVFoundation
