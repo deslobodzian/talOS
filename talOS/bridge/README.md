@@ -28,8 +28,10 @@ reasons:
    its UDP socket on permanent send/receive errors
    (`SendErrorNeedsNewSocket` / `ReceiveErrorNeedsNewSocket`), removes the dead
    fd from `poller_`, and reopens and re-adds a new fd without restarting the
-   loop: on the next pass, then on the `kReopenRetryUs` cadence until a send
-   succeeds again and ends the outage.
+   loop: on the next pass, then on the `kReopenRetryUs` cadence until the
+   outage ends, when an open socket has sent successfully and then received a
+   decodable gateway datagram (a send alone does not: a route that answers
+   each send with ICMP net unreachable fails the next receive).
 2. **Single-pass merge and seven dynamic deadlines.** Every pass runs one
    ordered `Tick()` (receive UDP frames up to `min(kReceiveBudget, remaining
    window datagram budget)`, read every request topic, enforce trust gates and

@@ -76,9 +76,11 @@ defunct, an invalid descriptor, or one whose source address left the host), the
 bridge removes the descriptor from its poller, closes the socket and opens a new
 one on the same addresses and ports (`Reopen()`, which keeps the frame sequence
 the gateway's replay gate checks): on its next pass, at most 1000 µs later, then
-at most every 100000 µs (`HardwareNode::kReopenRetryUs`) until a send succeeds
-again, which ends the outage, so the next loss is again replaced on the next
-pass. When `[robot] local_address` (or `--local-address IP`) pins a specific
+at most every 100000 µs (`HardwareNode::kReopenRetryUs`) until the outage
+ends, so the next loss is again replaced on the next pass. An outage ends when
+an open socket has sent successfully and then received a decodable gateway
+datagram; a send alone does not end it, since a route that answers each
+datagram with ICMP net unreachable fails the next receive. When `[robot] local_address` (or `--local-address IP`) pins a specific
 local IPv4 address that is not yet on the host at startup (`EADDRNOTAVAIL` / `ENETUNREACH`), the bridge
 starts with the socket closed and retries opening it on that same 100000 µs
 cadence without falling back to `0.0.0.0`. While it is closed nothing is sent or
@@ -88,7 +90,7 @@ RoboRIO at all, each new socket's open fails and is retried on that
 cadence. Any other send or receive error (`ECONNREFUSED` while the RoboRIO
 program is down, for one) keeps the socket, and a failed send's duty is retried
 1000 µs later. The bridge prints the errno once per
-outage and one line when a send succeeds again; its exit line counts
+outage and one line when it ends; its exit line counts
 `send_failures` and `socket_reopens`. The RoboRIO program replaces its own
 socket by the same rules (`protocol::SendErrorNeedsNewSocket` and
 `protocol::ReceiveErrorNeedsNewSocket`), on its 100 ms open-retry cadence

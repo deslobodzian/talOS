@@ -2069,6 +2069,43 @@ TEST(HardwareNodeTest, EachSocketLossIsReplacedOnTheNextPass) {
   EXPECT_EQ(NextProbeUs(gateway), second_us + 1'000);
 }
 
+int UnreachableRecvError() { return ENETUNREACH; }
+
+// A socket that sends but never hears the gateway has not ended its outage.
+// A router answering every datagram with ICMP net-unreachable lets each new
+// socket's send succeed, then fails its next receive with ENETUNREACH, which
+// replaces it. For one second of 1 ms passes the route is tried at most once
+// per kReopenRetryUs (attempts at +1 ms, +101 ms, ..., +901 ms), and the
+// outage is reported on stderr once, not twice per cycle from the loop.
+// REQ-RT-22
+TEST(HardwareNodeTest, ASocketThatSendsButNeverHearsKeepsTheReopenLimit) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  Link link;
+  ASSERT_TRUE(link.Open(cfg));
+  HardwareNode& node = link.node.value();
+  node.set_seams({.recv_error = &UnreachableRecvError});
+
+  constexpr uint64_t kLostUs = 1'000'000;
+  ::testing::internal::CaptureStderr();
+  for (uint64_t now_us = kLostUs; now_us < kLostUs + 1'000'000;
+       now_us += 1'000) {
+    node.Tick(now_us);
+  }
+  const std::string text = ::testing::internal::GetCapturedStderr();
+  std::size_t lines = 0;
+  for (std::size_t at = text.find("UDP socket to the gateway");
+       at != std::string::npos;
+       at = text.find("UDP socket to the gateway", at + 1)) {
+    ++lines;
+  }
+  // Every send succeeded (the probe and its retries); every receive failed.
+  EXPECT_EQ(node.socket_counters().send_failures, 0u);
+  EXPECT_GE(node.socket_counters().recv_failures, 10u);
+  EXPECT_EQ(node.socket_counters().reopen_attempts, 10u);
+  EXPECT_EQ(node.socket_counters().reopens, 10u);
+  EXPECT_EQ(lines, 1u) << text;
+}
+
 // This process's bridge row's heartbeat in the live registry, which a
 // liveness sample stamps; 0 while it has no row.
 std::int64_t BridgeHeartbeat(const introspect::RegistryReader& reader) {
