@@ -12,7 +12,8 @@ import {readFileSync} from 'node:fs';
 import {parseManifest, type SessionManifest} from '../src/data/manifest';
 import {createStaticStudio, type Studio, StudioProvider} from '../src/data/studio';
 import {sessionPanel} from '../src/panels/session';
-import {loopRate, mergeProcesses, summarize, worstLatency} from '../src/panels/session/logic';
+import {loopRate, mergeProcesses, summarize} from '../src/panels/session/logic';
+import {worstLatency} from '../src/system';
 import {
   type DeclaredGraph,
   type DeclaredNode,

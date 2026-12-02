@@ -13,7 +13,7 @@
 // something is the only honest way to present "how every process has fared".
 
 import type {ManifestDelivery, ManifestNode, SessionManifest} from '../../data/manifest';
-import {rateKey, type DeclaredGraph, type SystemGraph, type SystemNode} from '../../system';
+import {rateKey, worstLatency, type DeclaredGraph, type SystemGraph, type SystemNode} from '../../system';
 
 // A problem worth the top of the list and a visible mark, in the order a
 // person cares about them.
@@ -91,17 +91,6 @@ export function loopRate(
   const measured = candidates.map(s => rates[rateKey(node.name, s.id)])
                         .filter((r): r is number => r !== undefined && Number.isFinite(r));
   return measured.length ? Math.max(...measured) : null;
-}
-
-// The worst latency a dispatch measured, across the node's sources. A sender
-// or fetcher never measures one, so it contributes nothing; reporting a
-// number here would be inventing one.
-export function worstLatency(node: SystemNode): number|null {
-  const latencies = node.sources
-                        .filter(s => s.kind === 'TIMER' || s.kind === 'WATCHER')
-                        .map(s => Number(s.max_latency_ns))
-                        .filter(n => Number.isFinite(n));
-  return latencies.length ? Math.max(...latencies) : null;
 }
 
 // Any count `session_report --strict` fails a session for (REQ-OPS-43).

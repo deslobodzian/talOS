@@ -6,7 +6,7 @@ import {useMemo, useState} from 'react';
 
 import {useSystem} from '../../data/hooks';
 import {nodeLiveness} from '../../data/freshness';
-import {graphVersionMismatch, rateKey, type SystemNode, type SystemSource} from '../../system';
+import {graphVersionMismatch, MAX_LATENCY_NOTE, rateKey, type SystemNode, type SystemSource} from '../../system';
 import {duration, hertz, integer} from '../../ui/formatters';
 import {EmptyState} from '../../ui/primitives';
 import {GraphFreshnessNotice} from '../../ui/FreshnessNotice';
@@ -107,9 +107,11 @@ function TimingPanel() {
     </EmptyState>}
   </div>;
 
-  const header = (column: TimingColumn, label: string, right = false) =>
+  const header = (column: TimingColumn, label: string, right = false,
+                  title?: string) =>
       <th className={(right ? 'right ' : '') + 'sortable' +
                      (sort.column === column ? ' sorted' : '')}
+          title={title}
           onClick={() => setSort(
               current => ({
                 column,
@@ -131,8 +133,9 @@ function TimingPanel() {
              onChange={e => setFilter(e.target.value)}/>
       <div className="system-counts">
         <span>
-          Latency is how late the loop was to service an event, not transport
-          age: RTMS carries no publish timestamp.
+          Latency is how late the loop dispatched an event: from a timer’s
+          deadline, or from the drain that delivered a message (its
+          publication, for a watcher woken by it). {MAX_LATENCY_NOTE}
         </span>
       </div>
     </div>
@@ -148,7 +151,7 @@ function TimingPanel() {
             {header('rate', 'Measured', true)}
             {header('events', 'Events', true)}
             {header('latency', 'Last late', true)}
-            {header('max', 'Worst late', true)}
+            {header('max', 'Worst late', true, MAX_LATENCY_NOTE)}
             {header('dropped', 'Dropped', true)}
           </tr>
         </thead>
