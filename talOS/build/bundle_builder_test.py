@@ -251,6 +251,7 @@ class BundleBuilderTest(unittest.TestCase):
             with self.subTest(changed):
                 self.assertNotEqual(sha(base), sha(changed))
 
+    # REQ-OPS-25
     def test_manifest_records_binary_digests_and_the_stamped_revision(self):
         empty_sha256 = ("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b"
                         "7852b855")
@@ -292,7 +293,7 @@ class BundleBuilderTest(unittest.TestCase):
             self.assertIn('talos_git_revision = "3333cccc"', manifest)
             self.assertIn("talos_git_dirty = false", manifest)
 
-    # REQ-OPS-10, REQ-DEV-30: workspace_status.sh stamps both the
+    # REQ-OPS-25: workspace_status.sh stamps both the
     # robot repo and talOS when invoked from a separate robot repository,
     # omits STABLE_TALOS_GIT_* in a single repo or vendored tree, and still
     # stamps talOS when the robot directory is outside git.
@@ -1265,7 +1266,7 @@ class BundleBuilderTest(unittest.TestCase):
             self.assertFalse(os.path.exists(
                 os.path.join(work_dir, "bazel-bin", "external", "local.txt")))
 
-    # REQ-DEV-30, REQ-OPS-33: sim() installs signal handlers before Popen,
+    # REQ-DEV-30: sim() installs signal handlers before Popen,
     # forwards SIGHUP unless SIG_IGN, and returns 128 + (-rc) for signal exits.
     def test_launcher_runner_sim_signal_handling_and_exit_codes(self):
         runner_path = runfiles.Create().Rlocation(
@@ -1354,9 +1355,10 @@ class BundleBuilderTest(unittest.TestCase):
                 rc = runner.sim(launcher, "_main/robot.toml", [])
             self.assertEqual(rc, 128 + int(signal.SIGKILL))
 
-    # REQ-DEV-30: Python nodes' repo_mapping_manifest passed in the
+    # REQ-OPS-48: Python nodes' repo_mapping_manifest passed in the
     # node spec is staged to both bin/<name>.runfiles/_repo_mapping and
-    # bin/<name>.repo_mapping, and a missing repo_mapping fails closed.
+    # bin/<name>.repo_mapping, so the node resolves its runfiles from wherever
+    # the bundle is installed, and a missing repo_mapping fails closed.
     def test_python_node_stages_repo_mapping_from_spec(self):
         with tempfile.TemporaryDirectory() as tmp:
             (py,) = self.python_nodes(tmp, {"a": "#!/bin/sh\n"})
@@ -1387,7 +1389,9 @@ class BundleBuilderTest(unittest.TestCase):
 
     # REQ-OPS-25: empty, path-escaping, or duplicate node["name"]
     # and invalid lib["name"] must fail closed rather than destroying bin/lib/
-    # or silently overwriting another node's binary and runfiles.
+    # or silently overwriting another node's binary and runfiles (a bundle
+    # that kept one of two same-named nodes would not hold each node's
+    # binary).
     def test_invalid_and_duplicate_node_names_fail_closed(self):
         for bad_name in ("", ".", "..", "../escape", "sub/node"):
             with self.subTest(bad_name=bad_name), tempfile.TemporaryDirectory() as tmp:
@@ -1718,8 +1722,8 @@ class DeployTest(unittest.TestCase):
             self.assertNotIn("left no manifest", out)
             self.assertNotIn("talos", summary)
 
-    # REQ-OPS-10: deploy.sh logs surfaces talos_git_revision when
-    # present in a session's manifest.json and omits it otherwise.
+    # deploy.sh logs surfaces talos_git_revision when present in a session's
+    # manifest.json and omits it otherwise.
     def test_logs_reports_talos_revision_when_present(self):
         second = 1_000_000_000
         with tempfile.TemporaryDirectory() as tmp:
