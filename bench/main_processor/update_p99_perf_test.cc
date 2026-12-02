@@ -113,8 +113,9 @@ feed_v = 10.0
 feed_us = 100000
 )";
 
-// REQ-RT-07, docs/METHODOLOGY.md §10: update() p99 wall time <= 10% of
-// period_us (500 us for a 5 ms control loop, 1000 us for 10 ms telemetry).
+// The budget of REQ-RT-07 and docs/METHODOLOGY.md §10: update() p99 wall
+// time <= 10% of period_us (500 us for a 5 ms control loop, 1000 us for
+// 10 ms telemetry).
 constexpr double kUpdateBudgetFraction = 0.10;
 constexpr std::size_t kWarmupTicks = 100;
 constexpr std::size_t kMeasuredTicks = 1000;

@@ -89,16 +89,16 @@ FAULT_AT_S = 1.8
 STALL_S = 0.3
 LEAD_S = 2.0  # disabled before first leg and after last leg
 TRANSITION_S = 1.0  # disabled gap between teleop and autonomous legs
-# REQ-OPS-04, REQ-OPS-05: 5000 ms matches the launcher's startup grace
+# 5000 ms matches the launcher's startup grace
 # (kStartupGrace in talOS/launcher/launcher.h); a restarted or resumed owner
 # must publish its first /hw/request within that startup window.
 RESTART_LIMIT_MS = 5000
-# REQ-SAFE-31 (no end-to-end gap budget yet: TODO SPEC-4): 6 x swerve_module's
+# No end-to-end gap budget yet (TODO SPEC-4): 6 x swerve_module's
 # 5 ms period_us (30 ms, inside its 50 ms owner_timeout under the bench's
 # 100 ms command_timeout_us), proving the restarted owner flushes neutral
 # continuously across the 300 ms frozen-producer window.
 RESTARTED_GAP_MS = 30
-# REQ-SAFE-31: 4 x swerve_module's 5 ms period_us (20 ms, leaving 80 ms under
+# 4 x swerve_module's 5 ms period_us (20 ms, leaving 80 ms under
 # the bench's 100 ms command_timeout_us), requiring at least 4 enabled owner
 # ticks while a retained pre-crash target would still be accepted by age.
 REGIME_TICKS = 4

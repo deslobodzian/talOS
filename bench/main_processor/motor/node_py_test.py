@@ -151,7 +151,7 @@ class BenchMotorTest(unittest.TestCase):
         send(ControlMode.VOLTAGE, voltage_v=1.0)
         self.assertEqual(hw.applied_motor("motor", "kraken")[:2],
                          (VOLTAGE, 1.0))
-        # REQ-CONTRACT-25: applied_voltage_v is the voltage the motor
+        # applied_voltage_v is the voltage the motor
         # applies, read through talos.Motor.voltage.
         self.assertEqual(
             sim.latest(MotorState, topics.STATE).applied_voltage_v, 1.0)
