@@ -28,7 +28,14 @@ bazel run //talOS/simulation:sim_gateway -- \
 ```
 
 The gateway prints `active_ticks`, `first_wheel_rotations`,
-`first_wheel_rps` and `command_active` on shutdown. The backend choice is
+`first_wheel_rps` and `command_active` on shutdown, and with `--physics` a
+second line, `sim_gateway: stepped_s=... dropped_s=... dropped_ticks=...`:
+the time the physics models advanced and the time they dropped. A tick more
+than 50 ms after the last (a host stall) advances them 50 ms and drops the
+rest, never caught up; the first drop, and further drops at most once a
+second, are logged to stderr as `time dilation`, so a mechanism that lags the
+State clock after a stall says why. (The MuJoCo gateway reports its plant's
+clock instead, [its README](mujoco/README.md#the-mujoco-gateway).) The backend choice is
 logged to stderr (`backend=ideal|physics`); with `--physics` the same line
 gives the start pose and where it came from,
 `start_pose=X,Y,YAW (--start-pose|config|default)`.

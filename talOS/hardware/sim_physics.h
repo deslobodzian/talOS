@@ -657,23 +657,26 @@ class PhysicsSimBackend final : public SimBackendBase {
   }
 
   // Without a plant, the models advance by the time since the last Read, at
-  // most 50 ms. With one, by the plant time AdvancePlantTime steps, and every
-  // motor and CAN sensor sample is as old as the plant lags the sample time;
-  // after the plant failed, every one reads invalid and Read returns false.
+  // most kMaxReadStepUs; time past that is dropped and counted in
+  // plant_time() as a plant's is. With one, by the plant time
+  // AdvancePlantTime steps, and every motor and CAN sensor sample is as old
+  // as the plant lags the sample time; after the plant failed, every one
+  // reads invalid and Read returns false.
   bool Read(State& state) override {
     ReadSimulatedCanBus(state.health, can_bus_count_);
-    double dt = 0.0;
     uint64_t delta_us = 0;
-    if (previous_time_) {
-      if (state.sample_time_us > *previous_time_) {
-        delta_us = state.sample_time_us - *previous_time_;
-      }
-      dt = static_cast<double>(delta_us) * 1e-6;
-      if (dt > 0.05) dt = 0.05;
+    if (previous_time_ && state.sample_time_us > *previous_time_) {
+      delta_us = state.sample_time_us - *previous_time_;
     }
     previous_time_ = state.sample_time_us;
     if (plant_ == nullptr) {
-      StepModels(dt);
+      const uint64_t stepped_us = std::min(delta_us, kMaxReadStepUs);
+      if (delta_us > stepped_us) {
+        plant_time_.dropped_us += delta_us - stepped_us;
+        ++plant_time_.dropped_ticks;
+      }
+      plant_time_.stepped_us += stepped_us;
+      StepModels(static_cast<double>(stepped_us) * 1e-6);
     } else {
       AdvancePlantTime(delta_us);
     }
@@ -1081,7 +1084,11 @@ class PhysicsSimBackend final : public SimBackendBase {
   // number of steps, at most max_steps; time beyond that cap is dropped
   // (counted, never caught up). For non-decreasing sample times,
   // stepped_us + dropped_us + lag_us equals the sample time since the first
-  // Read after SetPlant.
+  // Read after SetPlant. Without a plant, each Read steps its interval up to
+  // kMaxReadStepUs and drops (counts) the rest, lag_us stays 0, and
+  // max_steps 0; a Configure restarts the interval, so the time across one
+  // is in neither count.
+  static constexpr uint64_t kMaxReadStepUs = 50000;
   struct PlantTime {
     uint64_t stepped_us{}, dropped_us{}, dropped_ticks{};
     int32_t lag_us{};  // in [-step_us/2, step_us/2); ages are max(lag_us, 0)

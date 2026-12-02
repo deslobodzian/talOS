@@ -3374,6 +3374,27 @@ TEST(SimPlant, StepsTheNearestWholeStepsAndDropsTimePastTheCap) {
   EXPECT_EQ(backend.plant_time().max_steps, 2u);
 }
 
+// REQ-DEV-10: without a plant, a Read advances the models by the time since
+// the last Read, at most 50 ms; time past that (a host stall) is dropped and
+// counted in plant_time(), as a plant's is, so a run can tell a stall from a
+// slow mechanism. A 50 ms interval drops nothing, one 1 µs longer drops 1 µs.
+TEST(SimPhysics, AnalyticReadCountsTimePastItsCapAsDropped) {
+  PhysicsSimBackend backend;
+  ASSERT_TRUE(backend.Configure(SingleMotorConfig()));
+  const std::vector<uint64_t> ticks_us{0, 50000, 100001, 300001, 305001};
+  State state{};
+  for (const uint64_t t : ticks_us) {
+    state.sample_time_us = t;
+    ASSERT_TRUE(backend.Read(state));
+  }
+  const auto& time = backend.plant_time();
+  EXPECT_EQ(time.dropped_us, 1u + 150000u);
+  EXPECT_EQ(time.dropped_ticks, 2u);
+  EXPECT_EQ(time.stepped_us, 50000u + 50000u + 50000u + 5000u);
+  EXPECT_EQ(time.lag_us, 0);
+  EXPECT_EQ(time.stepped_us + time.dropped_us, ticks_us.back());
+}
+
 // REQ-DEV-37: the drive a bound motor's winding gets gives, at the
 // tick-start rotor speed, the torque k_t times the stator current the
 // analytic winding model gives there, in every control mode, and the State

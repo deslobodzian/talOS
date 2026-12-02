@@ -343,6 +343,20 @@ void PrintSummary(uint64_t active_ticks,
   std::fflush(stdout);
 }
 
+// The analytic physics backend's clock (PhysicsSimBackend::plant_time()):
+// what its models stepped and what a Read longer than its cap dropped. An
+// extension with a plant reports the plant's clock itself.
+void ReportPhysicsClock(
+    std::FILE* out, const char* prefix,
+    const talos::hardware::sim::PhysicsSimBackend& backend) {
+  const auto& time = backend.plant_time();
+  std::fprintf(out, "%sstepped_s=%.3f dropped_s=%.3f dropped_ticks=%llu\n",
+               prefix, static_cast<double>(time.stepped_us) * 1e-6,
+               static_cast<double>(time.dropped_us) * 1e-6,
+               static_cast<unsigned long long>(time.dropped_ticks));
+  std::fflush(out);
+}
+
 // Ensures backend outputs are neutralised and the UDP socket is closed on any
 // exit path from the live run, including when a hook or poller throws.
 struct CleanupGuard {
@@ -588,6 +602,8 @@ int Run(int argc, char** argv,
                 : static_cast<talos::hardware::Backend&>(ideal);
     const std::string backend_name =
         physics ? std::string{program.backend_name} : std::string{"ideal"};
+    // An extension's plant reports its own clock (GatewayExtension::Finish).
+    const bool analytic_physics = physics && extension == nullptr;
     if (physics) {
       // Shortest round-trip text, so the line repeats the pose exactly.
       const std::string pose = Shortest(options.start_x_m) + "," +
@@ -658,6 +674,9 @@ int Run(int argc, char** argv,
     if (talos::process::stop_requested.load()) {
       backend.Neutral();
       PrintSummary(0, gateway.snapshot());
+      if (analytic_physics) {
+        ReportPhysicsClock(stdout, "sim_gateway: ", physics_backend);
+      }
       if (extension != nullptr) extension->Finish();
       std::fflush(stdout);
       return 0;
@@ -736,6 +755,10 @@ int Run(int argc, char** argv,
     bool reopen_error_logged = false;
     constexpr uint64_t kSocketReopenPeriodUs = 100'000;
     uint64_t ticks = 0;
+    uint64_t reported_dropped_us = 0;
+    uint64_t dropped_logged_us = 0;
+    bool dropped_logged = false;
+    constexpr uint64_t kDroppedReportPeriodUs = 1'000'000;
     uint64_t truth_samples = 0;
     uint64_t truth_dropped = 0;
     uint64_t truth_sequence = 0;
@@ -903,6 +926,20 @@ int Run(int argc, char** argv,
         }
       }
       if (extension != nullptr) extension->AfterTick(now);
+      // A tick longer than the analytic backend's cap (a host stall) drops
+      // the time past it: say so, at most once a second of the node clock.
+      if (analytic_physics &&
+          physics_backend.plant_time().dropped_us > reported_dropped_us &&
+          (!dropped_logged ||
+           now - dropped_logged_us >= kDroppedReportPeriodUs)) {
+        ReportPhysicsClock(stderr,
+                           "sim_gateway: time dilation, the host ran slower "
+                           "than real time: ",
+                           physics_backend);
+        reported_dropped_us = physics_backend.plant_time().dropped_us;
+        dropped_logged_us = now;
+        dropped_logged = true;
+      }
       ++ticks;
       if (registration) {
         registration->begin_sample();
@@ -951,6 +988,9 @@ int Run(int argc, char** argv,
     }
     cleanup.Release();
     PrintSummary(active_ticks, gateway.snapshot());
+    if (analytic_physics) {
+      ReportPhysicsClock(stdout, "sim_gateway: ", physics_backend);
+    }
     if (extension != nullptr) extension->Finish();
     std::fflush(stdout);
   } catch (const std::exception& e) {

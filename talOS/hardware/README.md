@@ -1241,7 +1241,10 @@ Station latency sample counts are zero).
 Both implement `Backend`, both share the gateway safe-state policy
 (disable/timeout/failure neutralizes every output type), and both step on the
 explicit `sample_time_us` clock, so Gateway ticks with explicit timestamps are
-exactly reproducible.
+exactly reproducible. Physics without a plant advances its models by at most
+50 ms a `Read` (`PhysicsSimBackend::kMaxReadStepUs`); the time past that is
+dropped and counted in `PhysicsSimBackend::plant_time()`, as a plant's is
+(below), never caught up.
 Both publish valid, no-brownout, zero-CAN-load health resting at a charged
 battery's 12.8 V (`kSimRestingSupplyV`, `sim_backend.h`) by default, so a
 healthy simulated robot passes the pre-match battery check;
