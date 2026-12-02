@@ -241,6 +241,59 @@ TEST(RollerWithSensor, TransitionsApplyVoltageOnTheSameTick) {
   EXPECT_DOUBLE_EQ(intake.roller().output_v(), 1.0);
 }
 
+// An eject or feed asked while intaking with no piece (an unjam) leaves
+// kIntaking on that tick and drives its own voltage, never intake_v, which
+// would pull the jam further in.
+// REQ-SAFE-38
+TEST(RollerWithSensor, IntakingSwitchesToAnEjectOrFeedOnTheTickItIsAsked) {
+  struct Row {
+    Command command;
+    RollerPhase phase;
+    double volts;
+  };
+  for (const Row& row : {Row{Command::EJECT, RollerPhase::kEjecting, -8.0},
+                         Row{Command::FEED, RollerPhase::kFeeding, 10.0}}) {
+    SCOPED_TRACE(static_cast<int>(row.command));
+    Rig intake{"intake"};
+    intake.Start();
+    intake.Drive(Command::INTAKE, 10ms);
+    ASSERT_EQ(intake.roller().phase(), RollerPhase::kIntaking);
+    ASSERT_DOUBLE_EQ(intake.Applied().demand, 6.0);
+    intake.Drive(row.command, 5ms);
+    EXPECT_EQ(intake.roller().phase(), row.phase);
+    EXPECT_EQ(intake.Applied().mode, Mode::kVoltage);
+    EXPECT_DOUBLE_EQ(intake.Applied().demand, row.volts);
+  }
+}
+
+// A timed run leaves only when its time is up (or enable is lost): asked
+// for a command that would drive the other way mid-run, it keeps its own
+// voltage.
+// REQ-SAFE-38
+TEST(RollerWithSensor, ATimedRunKeepsItsVoltageWhateverIsAsked) {
+  struct Row {
+    Command run;
+    Command then;
+    RollerPhase phase;
+    double volts;
+  };
+  for (const Row& row :
+       {Row{Command::EJECT, Command::INTAKE, RollerPhase::kEjecting, -8.0},
+        Row{Command::EJECT, Command::FEED, RollerPhase::kEjecting, -8.0},
+        Row{Command::FEED, Command::EJECT, RollerPhase::kFeeding, 10.0}}) {
+    SCOPED_TRACE(::testing::Message() << static_cast<int>(row.run) << " then "
+                                      << static_cast<int>(row.then));
+    Rig intake{"intake"};
+    intake.Start();
+    intake.Drive(row.run, 5ms);  // idle_runs: the run starts from kIdle
+    ASSERT_EQ(intake.roller().phase(), row.phase);
+    intake.Drive(row.then, 20ms);
+    EXPECT_EQ(intake.roller().phase(), row.phase);
+    EXPECT_EQ(intake.Applied().mode, Mode::kVoltage);
+    EXPECT_DOUBLE_EQ(intake.Applied().demand, row.volts);
+  }
+}
+
 // With idle_runs, an eject asked in kIdle runs once however long it is
 // held; asking again (after another command) runs it again. Without it
 // (the indexer) kIdle ignores an eject.
