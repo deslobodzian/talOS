@@ -94,7 +94,10 @@ test:tsan --test_tag_filters=-no_tsan
 # hulls, inside CompileMesh) when a model has two or more meshes and textures
 # in all (no talOS model does; robot CAD models often will). Races there, in
 # data MuJoCo owns, are no longer judged. MuJoCo's C++ (its thread pool, the
-# compiler) stays instrumented, as does all of talOS.
+# compiler) stays instrumented, as does all of talOS, but TSan reports a race
+# only when both accesses are instrumented, so one between a talOS thread and
+# MuJoCo's C on mjModel/mjData would go unreported: that talOS touches them
+# from one thread (talOS/simulation starts no thread) holds by review only.
 build:tsan --per_file_copt=external/(mujoco|ccd|qhull|miniz)[+]/.*[.]c$@-fno-sanitize=thread
 # AprilTag parent accesses are patched to relaxed atomics; its quad-threshold
 # code remains TSan-instrumented, including parallel row-band clustering.

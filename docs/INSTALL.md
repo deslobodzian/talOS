@@ -151,7 +151,11 @@ load (length ranges for two or more muscle actuators; qhull's convex hulls
 when a model has two or more meshes and textures in all, as robot CAD models
 often do), and races there, in
 data MuJoCo owns, are no longer judged. MuJoCo's C++ (its thread pool and
-compiler) and all of talOS stay instrumented (`talos.bazelrc`).
+compiler) and all of talOS stay instrumented (`talos.bazelrc`), but TSan
+reports a race only when both accesses are instrumented, so one between a
+talOS thread and MuJoCo's C on `mjModel` or `mjData` would go unreported:
+that talOS touches them from one thread (`talOS/simulation` starts no
+thread) holds by review, not by TSan.
 
 Tests loading native libraries into an uninstrumented Python process via ctypes
 carry `no_asan` and `no_tsan`, with the reason beside each BUILD tag.
