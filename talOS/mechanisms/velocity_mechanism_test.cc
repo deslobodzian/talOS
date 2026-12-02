@@ -128,8 +128,8 @@ class VelocityMechanismTest : public ::testing::Test {
   SimHardware hw{sim};
 };
 
-// REQ-SAFE-01: a live goal drives the velocity loop with its feedforward
-// on its configured gain slot and reaches at_speed.
+// A live goal drives the velocity loop with its feedforward on its
+// configured gain slot and reaches at_speed.
 // REQ-SAFE-37
 TEST_F(VelocityMechanismTest, DrivesAtALiveLane) {
   hw.ideal_motors();
@@ -551,7 +551,9 @@ TEST_F(VelocityMechanismTest, DisconnectedFeedbackGoesNeutral) {
   EXPECT_FALSE(flywheel().state().connected());
 }
 
-// REQ-SAFE-04
+// A non-finite goal or feedforward drives nothing: the mechanism's own gate,
+// before any setter (the flush's non-finite rule, REQ-SAFE-04, is proved in
+// talOS/devices).
 // REQ-SAFE-37
 TEST_F(VelocityMechanismTest, NonFiniteDemandGoesNeutral) {
   Drive(std::numeric_limits<double>::quiet_NaN(), 30ms);
@@ -717,7 +719,8 @@ TEST(VelocityMechanismRequest, RequestIsTiedToItsUpdate) {
 // A request lasts one tick even where nothing else gates it: with
 // AllowUntargetedOutputs the devices flush does not neutralize a tick with no
 // target, so the mechanism alone must stop driving when the owner stops
-// asking.
+// asking, and the motor it then leaves unset is sent neutral.
+// REQ-SAFE-01
 // REQ-SAFE-37
 TEST(VelocityMechanismRequest, OneRequestDrivesOneTick) {
   struct OnceNode {
