@@ -30,7 +30,7 @@ bazel-bin/talOS/vision/evaluation/recording_eval --frames DIR \
 | `--mount X,Y,Z,ROLL,PITCH,YAW` | camera mount (metres, radians, node conventions; positive pitch looks down) |
 | `--floor-prior on\|off` | the solver's floor prior (default on with `--layout`, off for a handheld aprilgrid) |
 | `--decimate`, `--threads`, `--sigma`, `--refine-edges on\|off`, `--hamming`, `--min-margin`, `--pixel-std-px` | detector and solver settings |
-| `--mocap CSV --t-cam-imu 12 or 16 numbers` | EuRoC-format mocap of the IMU and the camera-from-IMU transform, row-major as a 3x4 or a 4x4 whose last row is `0,0,0,1` (any other count or last row is refused): reports pose error with the layout held fixed in the mocap world (checked on rendered frames; not yet on recorded footage that decodes) |
+| `--mocap CSV --t-cam-imu 12 or 16 numbers` | EuRoC-format mocap of the IMU and the camera-from-IMU transform, row-major as a 3x4 or a 4x4 whose last row is `0,0,0,1` (any other count or last row is refused): reports pose error with the layout held fixed in the mocap world (checked on rendered frames; not yet on recorded footage that decodes). A frame's truth is interpolated by time between the rows around it, position linearly and rotation by slerp the short way, when they are at most 20 ms apart (exactly 20 ms is used); a frame before the first row, after the last or inside a longer gap has none |
 | `--max-frames N`, `--label TEXT` | limit and name the run |
 
 It prints a summary (also `summary.txt` in `--out`) and writes

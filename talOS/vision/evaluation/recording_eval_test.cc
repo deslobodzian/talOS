@@ -2,7 +2,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -594,6 +596,167 @@ TEST_F(RecordingEvalFixture, MocapTruthComposesCameraFromImuOnTheRight) {
   const double max_mm = std::strtod(res.output.c_str() + max_at + 4, nullptr);
   // 5 mm: far below the 442 mm the nearer wrong composition gives.
   EXPECT_LT(max_mm, 5.0) << res.output;
+}
+
+// One mocap row (EuRoC: t_ns, p xyz, q wxyz) of an IMU at (x, y, 0) turned
+// yaw_deg about z.
+std::string MocapRow(std::int64_t t_ns, double x, double y, double yaw_deg) {
+  const double half = yaw_deg * 3.14159265358979323846 / 360.0;
+  char line[256];
+  std::snprintf(line, sizeof line, "%lld,%.17g,%.17g,0,%.17g,0,0,%.17g\n",
+                static_cast<long long>(t_ns), x, y, std::cos(half),
+                std::sin(half));
+  return line;
+}
+
+// The max= value of the summary line starting with `key`, or -1.
+double SummaryMax(const std::string& output, const std::string& key) {
+  const std::size_t at = output.find(key);
+  if (at == std::string::npos) return -1;
+  const std::size_t max_at = output.find("max=", at);
+  if (max_at == std::string::npos) return -1;
+  return std::strtod(output.c_str() + max_at + 4, nullptr);
+}
+
+constexpr const char* kGroundTruthTwoFrames =
+    "ground truth (mocap, layout pose held fixed in the world): 2 frames";
+constexpr const char* kGroundTruthFewer =
+    "ground truth: fewer than 2 frames with mocap";
+
+// The two-tag scene of MocapTruthComposesCameraFromImuOnTheRight, its
+// frames at 1.000 s and 1.100 s: the camera moves 0.3125 m along its +x
+// between them. With T_cam_imu a 90 degree turn about z plus 0.2 m along y
+// (kCamImu), the IMU's true pose is (0, 0.2, 0) at frame 0 and
+// (0.3125, 0.2, 0) at frame 1, yaw 90 degrees in both. With T_cam_imu a
+// 180 degree turn about z (kCamImuHalfTurn), it is (0, 0, 0) and
+// (0.3125, 0, 0), yaw 180 degrees.
+class MocapInterpolation : public RecordingEvalFixture {
+ protected:
+  static constexpr const char* kCamImu = "0,-1,0,0,1,0,0,0.2,0,0,1,0";
+  static constexpr const char* kCamImuHalfTurn = "-1,0,0,0,0,-1,0,0,0,0,1,0";
+
+  void SetUp() override {
+    RecordingEvalFixture::SetUp();
+    scene_ = base_dir_ / "interpolation_frames";
+    fs::create_directories(scene_);
+    WriteTwoTagBmp(scene_ / "frame_0.bmp", 0);
+    WriteTwoTagBmp(scene_ / "frame_1.bmp", 80);
+    std::ofstream ts(scene_ / "timestamps.csv");
+    ts << "filename,pts_ns\n"
+       << "frame_0.bmp,1000000000\n"
+       << "frame_1.bmp,1100000000\n";
+    std::ofstream layout(base_dir_ / "interpolation_layout.json");
+    layout << R"({
+      "field": {"length": 16.0, "width": 8.0},
+      "tags": [
+        {"ID": 0, "pose": {"translation": {"x": 6.0, "y": 4.546875, "z": 0.65625},
+          "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
+        {"ID": 1, "pose": {"translation": {"x": 6.0, "y": 3.453125, "z": 0.65625},
+          "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
+      ]
+    })";
+  }
+
+  ProcessResult Run(const std::string& csv, const std::string& t_cam_imu) {
+    const fs::path mocap_path = base_dir_ / "interpolation_mocap.csv";
+    {
+      std::ofstream out(mocap_path);
+      out << csv;
+    }
+    return RunBinary(
+        bin_, {"--frames", scene_.string(), "--intrinsics", "1000,1000,320,240",
+               "--layout", (base_dir_ / "interpolation_layout.json").string(),
+               "--tag-size-m", "0.5", "--mount", "0,0,0.5,0,0,0", "--decimate",
+               "1", "--threads", "1", "--mocap", mocap_path.string(),
+               "--t-cam-imu", t_cam_imu});
+  }
+
+  fs::path scene_;
+};
+
+// Each frame sits a quarter of the way through a 10 ms mocap interval
+// whose rows differ in position and yaw, so truth is 0.75 * first row +
+// 0.25 * second (yaw interpolates linearly about one axis):
+//   frame 0: rows (-0.1, 0.2) yaw 80 and (0.3, 0.2) yaw 120:
+//            x = 0.75 * -0.1 + 0.25 * 0.3 = 0, yaw = 60 + 30 = 90;
+//   frame 1: rows (0.4125, 0.2) yaw 100 and (0.0125, 0.2) yaw 60:
+//            x = 0.309375 + 0.003125 = 0.3125, yaw = 75 + 15 = 90:
+// the true poses, so the layout stays put: 0 mm, 0 degrees, up to
+// detection noise. Weights swapped (0.25 first, 0.75 second) put frame 0 at
+// x 0.2, yaw 110 and frame 1 at x 0.1125, yaw 70: the two layout poses
+// differ by 40 degrees. The nearer row instead of interpolating gives yaw
+// 80 and 100: 20 degrees.
+TEST_F(MocapInterpolation, TruthIsInterpolatedByTimeBetweenTheTwoRows) {
+  const std::string csv = MocapRow(997'500'000, -0.1, 0.2, 80) +
+                          MocapRow(1'007'500'000, 0.3, 0.2, 120) +
+                          MocapRow(1'097'500'000, 0.4125, 0.2, 100) +
+                          MocapRow(1'107'500'000, 0.0125, 0.2, 60);
+  const auto res = Run(csv, kCamImu);
+  ASSERT_EQ(res.exit_code, 0) << res.output;
+  ASSERT_NE(res.output.find(kGroundTruthTwoFrames), std::string::npos)
+      << res.output;
+  const double position_mm =
+      SummaryMax(res.output, "  multi-tag position error: n=2 ");
+  const double rotation_deg =
+      SummaryMax(res.output, "  multi-tag rotation error: n=2 ");
+  EXPECT_GE(position_mm, 0.0) << res.output;
+  EXPECT_LT(position_mm, 5.0) << res.output;
+  EXPECT_GE(rotation_deg, 0.0) << res.output;
+  EXPECT_LT(rotation_deg, 1.0) << res.output;
+}
+
+// Rotation interpolates the short way across yaw +-180: rows at yaw 170 and
+// -170 (quaternions (cos 85, 0, 0, sin 85) and (cos 85, 0, 0, -sin 85), a
+// negative dot product) put frame 0, halfway, at yaw 180, its true yaw,
+// where frame 1's row is. The long way passes through yaw 0, 180 degrees
+// off.
+TEST_F(MocapInterpolation, RotationTakesTheShortWayAcrossTheWrap) {
+  const std::string csv = MocapRow(995'000'000, 0, 0, 170) +
+                          MocapRow(1'005'000'000, 0, 0, -170) +
+                          MocapRow(1'100'000'000, 0.3125, 0, 180);
+  const auto res = Run(csv, kCamImuHalfTurn);
+  ASSERT_EQ(res.exit_code, 0) << res.output;
+  ASSERT_NE(res.output.find(kGroundTruthTwoFrames), std::string::npos)
+      << res.output;
+  const double rotation_deg =
+      SummaryMax(res.output, "  multi-tag rotation error: n=2 ");
+  EXPECT_GE(rotation_deg, 0.0) << res.output;
+  EXPECT_LT(rotation_deg, 1.0) << res.output;
+}
+
+// Truth exists only between two rows at most 20 ms apart (exactly 20 ms
+// is used, 20 ms + 1 ns is not) and never before the first row or after
+// the last. In each case one frame has a row at its own time, so the
+// summary shows whether the other got truth.
+TEST_F(MocapInterpolation, NoTruthOutsideTheTrackOrAcrossAGapOver20Ms) {
+  const std::string frame1 = MocapRow(1'100'000'000, 0.3125, 0.2, 90);
+  struct Case {
+    const char* name;
+    std::string csv;
+    const char* expected;
+  };
+  const Case cases[] = {
+      {"rows 20 ms apart",
+       MocapRow(995'000'000, 0, 0.2, 90) + MocapRow(1'015'000'000, 0, 0.2, 90) +
+           frame1,
+       kGroundTruthTwoFrames},
+      {"rows 20 ms + 1 ns apart",
+       MocapRow(995'000'000, 0, 0.2, 90) + MocapRow(1'015'000'001, 0, 0.2, 90) +
+           frame1,
+       kGroundTruthFewer},
+      {"frame before the first row",
+       MocapRow(1'000'000'001, 0, 0.2, 90) + frame1, kGroundTruthFewer},
+      {"frame after the last row",
+       MocapRow(1'000'000'000, 0, 0.2, 90) +
+           MocapRow(1'099'999'999, 0.3125, 0.2, 90),
+       kGroundTruthFewer},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const auto res = Run(c.csv, kCamImu);
+    ASSERT_EQ(res.exit_code, 0) << res.output;
+    EXPECT_NE(res.output.find(c.expected), std::string::npos) << res.output;
+  }
 }
 
 }  // namespace
