@@ -1579,6 +1579,35 @@ class TargetTest(unittest.TestCase):
         driver_station(held=True)
         self.assertEqual(lift.seen.height_rot, 0.5)
 
+    # REQ-SAFE-14: an arming handle is an index into its own node's table,
+    # so a lane given another node's OperatorArming would gate on whichever
+    # arming of its own node has that index; it is refused instead, as C++
+    # TargetLane refuses it.
+    def test_target_lane_refuses_another_nodes_operator_arming(self):
+        sim = Sim.from_toml(ROBOT_TOML)
+        foreign = sim.add(Operator, "planner").arming
+
+        class Borrower:
+            lend = None
+
+            def __init__(self, node):
+                self.own = talos.OperatorArming(node)  # same index as foreign
+                self.lane = talos.TargetLane(node, Goal, "lift", "align",
+                                             arming=self.lend or self.own)
+
+        class Thief(Borrower):
+            lend = foreign
+
+        with self.assertRaisesRegex(talos.TalosError,
+                                    "lift/target/align: the lane's "
+                                    "OperatorArming belongs to another node"):
+            sim.add(Thief, "follower")
+
+        owner = sim.add(Borrower, "vision")
+        self.assertFalse(owner.own.armed)  # never evaluated: holds a release
+        self.assertFalse(owner.lane.send(height_rot=0.5, enabled=True,
+                                         tick_count=1))
+
     # REQ-OPS-55
     def test_operator_arming_blocker_tracks_held_input_and_clears_on_arm(self):
         class BlockerOperator:
