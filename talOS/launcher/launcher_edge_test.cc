@@ -1,13 +1,13 @@
 // Regression tests for four launcher supervision edge cases:
-// 1. Critical node clean exit followed by respawn SpawnFailed (REQ-OPS-06,
-//    REQ-OPS-08, REQ-SAFE-29).
+// 1. Critical node clean exit followed by respawn SpawnFailed.
 // 2. RefuseLaunch draining refusal studio_bridge stdout past pipe capacity
 //    after port announcement and refreshing session_lock_ every
-//    kLockFileRefresh (REQ-OPS-45).
+//    kLockFileRefresh.
 // 3. StudioBridge::Finish preserving exit_code when a settling bridge exited
-//    normally before SIGKILL (REQ-OPS-08, REQ-OPS-30).
+//    normally before SIGKILL.
 // 4. PublishedEndpoints catching a running node that declared endpoints in
-//    --describe but published zero sources at runtime (REQ-CONTRACT-11).
+//    --describe but published zero sources at runtime.
+// Each case's requirements are tagged above it.
 // Every case spawns real processes, so the target is in the integration lane
 // (docs/TESTING.md §2): waits are on events (a manifest run, a registry row,
 // an sd_notify datagram, a fifo line) under a hang bound of kHangMs, and a

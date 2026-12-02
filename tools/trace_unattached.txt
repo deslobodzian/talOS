@@ -47,11 +47,6 @@ talOS/configuration/config_test.cc REQ-SAFE-26 1
 talOS/events/log/log_kill_test.cc REQ-OPS-31 1
 talOS/introspection/names_test.cc REQ-CONTRACT-09 2
 talOS/introspection/names_test.cc REQ-OPS-17 1
-talOS/launcher/hardware_record_test.cc REQ-SAFE-43 1
-talOS/launcher/launcher_edge_test.cc REQ-OPS-08 1
-talOS/launcher/launcher_edge_test.cc REQ-SAFE-29 1
-talOS/launcher/python_period_describe_test.cc REQ-RT-23 1
-talOS/launcher/python_period_test.cc REQ-RT-23 1
 talOS/node/node_test.cc REQ-SAFE-14 1
 talOS/node_api/cpp_node_test.py REQ-DEV-09 1
 talOS/node_api/cpp_node_test.py REQ-RT-23 1

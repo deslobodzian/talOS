@@ -1,5 +1,5 @@
-// REQ-RT-23: the launcher's graph lint refuses a Python actuator owner that
-// runs faster than kMinPythonActuatorPeriodUs.
+// The launcher's graph lint refuses a Python actuator owner that runs
+// faster than kMinPythonActuatorPeriodUs.
 #include <gtest/gtest.h>
 
 #include <string>
@@ -47,6 +47,10 @@ std::string RobotToml(const Case& c) {
   return toml;
 }
 
+// A Python owner of a motor, digital or PWM output faster than 20 ms is a
+// graph error naming the subsystem, its period_us and the floor; at 20 ms,
+// a C++ owner, and a Python node that owns no actuator are accepted.
+// REQ-RT-23
 TEST(LintPythonActuatorPeriods, RefusesAPythonActuatorOwnerFasterThan20Ms) {
   const std::vector<Case> cases{
       {"python motor owner at 10 ms", true, Actuator::kMotor,

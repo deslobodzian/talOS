@@ -1,5 +1,5 @@
-// REQ-RT-23: end-to-end Launcher --describe-only against real talos_py_node
-// and hosted talos.cpp_node actuator-owner binaries.
+// End-to-end Launcher --describe-only against real talos_py_node and
+// hosted talos.cpp_node actuator-owner binaries.
 #include <gtest/gtest.h>
 #include <unistd.h>
 
