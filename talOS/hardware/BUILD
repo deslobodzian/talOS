@@ -255,6 +255,16 @@ cc_test(
 )
 
 cc_test(
+    name = "config_validate_test",
+    size = "small",
+    srcs = ["config_validate_test.cc"],
+    deps = [
+        ":hardware",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "clock_offset_test",
     size = "small",
     srcs = ["clock_offset_test.cc"],
