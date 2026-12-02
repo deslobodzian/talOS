@@ -1,6 +1,7 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
+load(":config_source_test.bzl", "config_source_test")
 load(
     ":contract.bzl",
     "TALOS_TOPIC_ABBREVIATIONS",
@@ -204,6 +205,27 @@ py_test(
     legacy_create_init = False,
     tags = ["integration"],
     deps = ["@rules_python//python/runfiles"],
+)
+
+# unit (REQ-DEV-33): talos_bundle, talos_graph_test and talos_sim refuse at
+# analysis, naming the label, a config or config file a rule generated (a
+# genrule's robot.toml, a generated subsystem file in config_files, data,
+# behind an alias or in a data target's runfiles), and accept source files
+# given directly or through a filegroup.
+config_source_test(
+    name = "config_source_test",
+    accepted = [
+        "//talOS/build/testdata/config_source:bundle_sources",
+        "//talOS/build/testdata/config_source:graph_sources",
+        "//talOS/build/testdata/config_source:sim_sources",
+    ],
+    refused = {
+        "//talOS/build/testdata/config_source:bundle_generated_config": "config talOS/build/testdata/config_source/generated.toml, made by //talOS/build/testdata/config_source:generated_files",
+        "//talOS/build/testdata/config_source:bundle_generated_subsystem": "config file talOS/build/testdata/config_source/generated_subsystem.toml, made by //talOS/build/testdata/config_source:generated_files",
+        "//talOS/build/testdata/config_source:graph_generated_config": "config talOS/build/testdata/config_source/generated.toml, made by //talOS/build/testdata/config_source:generated_files",
+        "//talOS/build/testdata/config_source:sim_aliased_subsystem": "config file talOS/build/testdata/config_source/generated_subsystem.toml, made by //talOS/build/testdata/config_source:generated_files",
+        "//talOS/build/testdata/config_source:sim_carried_subsystem": "talOS/build/testdata/config_source/generated_subsystem.toml, in the runfiles of //talOS/build/testdata/config_source:carrier",
+    },
 )
 
 # talos_messages' schema step: the field-name lint and the C++/Python

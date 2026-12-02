@@ -89,7 +89,10 @@ Accepted bounds:
   mode), are not inspected: config load refuses a robot config, include,
   subsystem or defaults file whose name does not end in `.toml`
   (talOS/configuration/config_parser.cc `ResolveRobotConfig`), so none is
-  launched. An absolute pointer or one leaving the repository names no
+  launched, and `talos_bundle`, `talos_sim` and `talos_graph_test`
+  (talOS/build/contract.bzl) fail analysis on a config or config file that
+  is not a committed source file, so none ships a config a rule generated
+  from one of another name. An absolute pointer or one leaving the repository names no
   tracked file.
 - Any path under exact-case `EXEMPT_DIRECTORIES` (`examples`, `tests`,
   `fixtures`) or a `*testdata` directory that no robot config reaches is

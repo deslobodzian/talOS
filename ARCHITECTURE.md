@@ -454,7 +454,9 @@ subsystem file's `node`, so one set of subsystem files can serve two manifests
 `[subsystems.<name>]` tables also works; most test configs use it. Config
 load refuses a robot config, include, subsystem or defaults file whose name
 does not end in `.toml`, naming the file: `tools/check_commissioning.py`
-finds the configs it guards by that suffix (RULES.md 4). Devices are
+finds the configs it guards by that suffix (RULES.md 4), and `talos_bundle`,
+`talos_sim` and `talos_graph_test` fail analysis on a config or config file
+a rule generates rather than one committed. Devices are
 addressed by name. A subsystem key the framework does not own
 (`config::kFrameworkSubsystemKeys`) is a node's parameter, so config load
 refuses only a framework section spelled in the singular (`target`, `motor`,

@@ -45,7 +45,9 @@ from `bazel run //tools:sync_manifest -- bench/main_processor/configuration/robo
 in a robot repository `bazel run @talos//tools:sync_manifest -- <config>`).
 The build fails unless `nodes` is exactly what the config launches: its
 subsystems' nodes and its hardware node, `[robot] hardware_node` or by default
-`//talOS/bridge:hardware_node`. A robot viewed with Studio also sets
+`//talOS/bridge:hardware_node`, and fails on a `config` or `config_files`
+file that is not a source file of the repository
+([commissioning](BRINGUP.md#human-commissioning)). A robot viewed with Studio also sets
 `studio_bridge` (`//studio/bridge:studio_bridge`) and `studio_webroot`
 (`//studio:web_dist`, the built site), both or neither; the build fails when
 `studio_bridge` is not the config's `[studio] bridge` (when it sets one) or
