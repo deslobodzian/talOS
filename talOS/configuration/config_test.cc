@@ -604,6 +604,50 @@ TEST_F(ManifestTest, RefusesASingularSectionNamingTheKeyAndFile) {
                std::invalid_argument);
 }
 
+// A `remap` that is not a table would remap nothing, silently: the node
+// reads its entries only from a table. Refused naming the key and the file
+// (or table) that sets it, in a subsystem file, its [subsystem] header, its
+// defaults file and the single-file form.
+// REQ-CONTRACT-10
+TEST_F(ManifestTest, RefusesARemapThatIsNotATableNamingTheKeyAndFile) {
+  Write("robot.toml",
+        "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n");
+  const auto expect_refused = [this](const std::string& file) {
+    try {
+      ParseRobotConfig(Robot());
+      ADD_FAILURE() << "a remap array in " << file << " was accepted";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      EXPECT_NE(what.find(file), std::string::npos) << what;
+      EXPECT_NE(what.find("'remap'"), std::string::npos) << what;
+    }
+  };
+  Write("subsystems/arm.toml",
+        "remap = [\"state\", \"/arm/state\"]\n"
+        "[subsystem]\nname = \"arm\"\n");
+  expect_refused("subsystems/arm.toml");
+  Write("subsystems/arm.toml",
+        "[subsystem]\nname = \"arm\"\nremap = \"/arm/state\"\n");
+  expect_refused("subsystems/arm.toml");
+  Write("subsystems/arm.toml",
+        "[subsystem]\nname = \"arm\"\ndefaults = \"base.toml\"\n");
+  Write("subsystems/base.toml", "remap = []\n");
+  expect_refused("subsystems/base.toml");
+  try {
+    ParseRobotConfigString("[subsystems.arm]\nremap = [\"state\"]\n" +
+                           std::string(kMotor));
+    ADD_FAILURE() << "a remap array in [subsystems.arm] was accepted";
+  } catch (const std::invalid_argument& error) {
+    const std::string what = error.what();
+    EXPECT_NE(what.find("[subsystems.arm]"), std::string::npos) << what;
+    EXPECT_NE(what.find("'remap'"), std::string::npos) << what;
+  }
+  // A table is accepted.
+  Write("subsystems/arm.toml",
+        "[subsystem]\nname = \"arm\"\n[remap]\nstate = \"/arm/state\"\n");
+  EXPECT_NO_THROW(ParseRobotConfig(Robot()));
+}
+
 // A [trajectories] entry a node could not open on the robot fails config load
 // instead, naming the file that sets it and the key (REQ-CONTRACT-10).
 // REQ-CONTRACT-31

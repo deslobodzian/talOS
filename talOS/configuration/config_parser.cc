@@ -178,10 +178,16 @@ void CheckTopLevelKeys(const toml::table& tbl, const std::string& where = {}) {
 // refuses one no node's --describe reports reading). A framework section
 // spelled in the singular can: `[subsystems.arm.target]` would otherwise
 // leave arm on the default target policy, and `[subsystems.arm.motor.x]`
-// would leave the motor unconfigured, both silently. `where` names the table
-// or the file holding it.
+// would leave the motor unconfigured, both silently, and so would a `remap`
+// that is not a table, which the node reads only as one. `where` names the
+// table or the file holding it.
 void CheckSubsystemKeys(const toml::table& tbl, const std::string& where) {
   for (auto&& [k, v] : tbl) {
+    if (k.str() == "remap" && !v.is_table()) {
+      throw std::invalid_argument(where +
+                                  ": 'remap' must be a table of "
+                                  "\"<topic>\" = \"<topic>\"");
+    }
     for (const auto& [wrong, right] : detail::kSections) {
       if (k.str() == wrong) {
         throw std::invalid_argument(where + ": unknown key '" +

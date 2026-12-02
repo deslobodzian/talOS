@@ -453,10 +453,11 @@ subsystem file's `node`, so one set of subsystem files can serve two manifests
 addressed by name. A subsystem key the framework does not own
 (`config::kFrameworkSubsystemKeys`) is a node's parameter, so config load
 refuses only a framework section spelled in the singular (`target`, `motor`,
-`sensor`, ...), naming the key and its subsystem file (or
-`[subsystems.<name>]` in a single-file config). A node declares its
-parameters by reading them in its constructor (`param`, `param_of`), which
-its `--describe` reports, and the launcher refuses a key no node read
+`sensor`, ...) and a `remap` that is not a table, naming the key and its
+subsystem file (or `[subsystems.<name>]` in a single-file config). A node
+declares its parameters by reading them in its constructor (`param`,
+`param_of`), which its `--describe` reports, and the launcher refuses a key
+no node read
 ([parameter keys](talOS/launcher/README.md#parameter-keys)).
 `[trajectories]` maps a name to a data file (a Choreo `.traj`), its path
 relative to the file that sets it (a subsystem file's entry overrides its

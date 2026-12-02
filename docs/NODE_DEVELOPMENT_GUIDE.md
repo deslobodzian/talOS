@@ -39,9 +39,10 @@ against the node's name (`"target/teleop" = "/lift/target/teleop"`). It
 applies to every topic the node opens, its `Target` lanes and its Driver
 Station subscription included, and never to the hardware request the
 devices layer writes on `/hw/request/<node>`; `publish` and `publish_bytes`
-refuse a topic that resolves under `/hw/request`. A value that is not a
-string is refused when the node opens that topic, naming the node and the
-topic.
+refuse a topic that resolves under `/hw/request`. A `remap` that is not a
+table is refused at config load, naming the key and the file. A value that
+is not a string is refused when the node opens that topic, naming the node
+and the topic.
 
 ### Parameters
 
