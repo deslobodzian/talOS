@@ -145,6 +145,8 @@ py_test(
     timeout = "short",
     srcs = [
         "check_layers.py",
+        "check_node_matrix.py",
+        "lint_test_time.py",
         "new_robot.py",
         "new_robot_test.py",
         "new_subsystem.py",
