@@ -317,9 +317,11 @@ when the link recovers from a stale spell (sampled or not); when the
 producer's evaluations stop for `command_timeout_us`; and on `disarm()`. A
 non-bridge node that explicitly reads the Driver Station (constructs
 `talos::DriverStation` / `talos.DriverStation` or directly subscribes to
-`/hw/state/driver_station`) and publishes any target lane in that subsystem's
-`teleop` target policy must open that lane with a `talos::OperatorArming`
-(marking the endpoint `operator_arming`; REQ-SAFE-14). Both node startup
+`/hw/state/driver_station`) and publishes any target lane in a subsystem's
+`teleop` target policy (one named by a `teleop` source, or the lane a `remap`
+moved a subsystem's `Target` to read a `teleop` source from) must open that
+lane with a `talos::OperatorArming` (marking the endpoint `operator_arming`;
+REQ-SAFE-14). Both node startup
 (live runs, standalone binaries, `testing::Sim`, and `--allow-graph-errors`,
 including lazy `DriverStation` or lane opens in `update()`) and `LintGraph`
 refuse an unarmed `teleop`-policy lane on an explicit Driver Station reader,

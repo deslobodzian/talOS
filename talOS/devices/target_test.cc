@@ -1316,6 +1316,90 @@ TEST(TargetLane, OperatorProducerTeleopLaneRequiresOperatorArming) {
   }
 }
 
+// REQ-SAFE-14: a lane a remap moved a teleop source to is the lane the
+// consumer's Target reads in teleop, so node startup judges its writer as
+// that source's, whatever the lane is named: with lift's teleop moved to
+// /lift/target/driver (which a published target there shows lift selects as
+// "teleop"), or off lift to a topic that is no target lane, an explicit
+// Driver Station reader writing it unarmed is refused naming the lane, and an
+// armed one starts. Lift's auto moved the same way stays an autonomous lane.
+TEST(TargetLane, AnUnarmedWriterOfALaneARemapGaveATeleopSourceIsRefused) {
+  const std::string toml = std::string{kRobotToml} + R"(
+[subsystems.lift.remap]
+"target/teleop" = "target/driver"
+"/lift/target/align" = "/operator/command/lift"
+"target/auto" = "target/routine"
+)";
+  const auto expect_refused = [&toml](const auto& add,
+                                      std::string_view expected_topic) {
+    auto sim = Sim::FromToml(toml);
+    sim.add<Consumer<Goal>>("lift");
+    try {
+      add(sim);
+      ADD_FAILURE() << "expected std::invalid_argument for " << expected_topic;
+    } catch (const std::invalid_argument& e) {
+      const std::string msg{e.what()};
+      EXPECT_NE(msg.find("producer"), std::string::npos) << msg;
+      EXPECT_NE(msg.find(expected_topic), std::string::npos) << msg;
+      EXPECT_NE(msg.find("OperatorArming"), std::string::npos) << msg;
+      EXPECT_NE(msg.find("REQ-SAFE-14"), std::string::npos) << msg;
+    }
+  };
+
+  {
+    SCOPED_TRACE("the moved lane is the one lift reads as teleop");
+    auto sim = Sim::FromToml(toml);
+    auto& lift = sim.add<Consumer<Goal>>("lift");
+    SimHardware hw{sim};
+    hw.enable();
+    hw.set_driver_station(DsPacket(kTeleop));
+    sim.step(10ms);
+    PublishTarget(sim, "lift", "driver", Goal{1.5});
+    sim.step(5ms);
+    EXPECT_EQ(lift.source, "teleop");
+    ASSERT_TRUE(lift.seen.has_value());
+    EXPECT_EQ(lift.seen.value_or(Goal{}).position_rot(), 1.5);
+  }
+
+  struct UnarmedMovedLane {
+    explicit UnarmedMovedLane(Node& n) : ds{n}, lane{n, "lift", "driver"} {}
+    DriverStation ds;
+    TargetLane<Goal> lane;
+  };
+  expect_refused([](Sim& sim) { sim.add<UnarmedMovedLane>("producer"); },
+                 "/lift/target/driver");
+
+  struct UnarmedOffSubsystem {
+    explicit UnarmedOffSubsystem(Node& n)
+        : ds{n},
+          pub{n.publish<TargetEnvelope<Goal>>("/operator/command/lift")} {}
+    DriverStation ds;
+    Publisher<TargetEnvelope<Goal>> pub;
+  };
+  expect_refused([](Sim& sim) { sim.add<UnarmedOffSubsystem>("producer"); },
+                 "/operator/command/lift");
+
+  {
+    SCOPED_TRACE("armed, and a moved autonomous lane, start");
+    struct ArmedMovedLane {
+      explicit ArmedMovedLane(Node& n)
+          : ds{n}, arming{n}, lane{n, "lift", "driver", arming} {}
+      DriverStation ds;
+      OperatorArming arming;
+      TargetLane<Goal> lane;
+    };
+    struct MovedAutoLane {
+      explicit MovedAutoLane(Node& n) : ds{n}, lane{n, "lift", "routine"} {}
+      DriverStation ds;
+      TargetLane<Goal> lane;
+    };
+    auto sim = Sim::FromToml(toml);
+    sim.add<Consumer<Goal>>("lift");
+    EXPECT_NO_THROW(sim.add<ArmedMovedLane>("producer"));
+    EXPECT_NO_THROW(sim.add<MovedAutoLane>("autonomous"));
+  }
+}
+
 // An operator producer that sends whenever joystick 0's button 1 is held and
 // ignores what evaluate() says: its arming alone holds the lane released.
 // Its 20 ms period samples the Driver Station less often than the 5 ms

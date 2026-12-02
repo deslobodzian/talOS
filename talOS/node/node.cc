@@ -200,24 +200,48 @@ struct Node::Impl {
     }
   }
 
-  // REQ-SAFE-14: an explicit Driver Station reader writing any target lane in
-  // the target subsystem's teleop policy (including ShmObjectName-colliding
-  // spellings) must open it with OperatorArming.
-  void CheckTargetLaneArming(std::string_view topic) const {
-    const auto parts = introspect::naming::TargetLaneCollisionParts(topic);
-    if (!parts) return;
-    const auto& teleop = config->TargetsFor(parts->subsystem).teleop;
-    if (std::find(teleop.begin(), teleop.end(), parts->source) ==
-        teleop.end()) {
-      return;
+  // Why `topic` is a teleop-policy target lane, or empty: it is named
+  // /<subsystem>/target/<source> for a source in that subsystem's teleop
+  // policy, or it is where a subsystem's Target reads a teleop source, its
+  // `target/<source>` resolved through that subsystem's remap as the
+  // subsystem's node opens it. Both by ShmObjectName, so a colliding spelling
+  // is the lane it collides with.
+  std::string TeleopLaneReason(std::string_view topic) const {
+    if (const auto parts =
+            introspect::naming::TargetLaneCollisionParts(topic)) {
+      const auto& teleop = config->TargetsFor(parts->subsystem).teleop;
+      if (std::find(teleop.begin(), teleop.end(), parts->source) !=
+          teleop.end()) {
+        return "is in " + std::string{parts->subsystem} +
+               "'s teleop target policy";
+      }
     }
+    const std::string segment = ShmObjectName(topic, "");
+    for (const auto& [subsystem, policy] : config->subsystem_targets) {
+      for (const auto& source : policy.teleop) {
+        const std::string lane =
+            config::ResolveNodeTopic(*config, subsystem, "target/" + source);
+        if (ShmObjectName(lane, "") == segment) {
+          return "is where " + subsystem + "'s Target reads its teleop " +
+                 "source '" + source + "' ([subsystems." + subsystem +
+                 ".remap] moves it there)";
+        }
+      }
+    }
+    return {};
+  }
+
+  // REQ-SAFE-14: an explicit Driver Station reader writing any teleop-policy
+  // target lane (TeleopLaneReason) must open it with OperatorArming.
+  void CheckTargetLaneArming(std::string_view topic) const {
+    const std::string reason = TeleopLaneReason(topic);
+    if (reason.empty()) return;
     throw std::invalid_argument(
-        name + ": target lane '" + std::string{topic} + "' is in " +
-        std::string{parts->subsystem} +
-        "'s teleop target policy and this node reads the Driver Station; open "
-        "it with a talos::OperatorArming (talos.OperatorArming in Python) so "
-        "an input held through a disable, reboot, Driver Station dropout or "
-        "stall cannot drive until released once (REQ-SAFE-14)");
+        name + ": target lane '" + std::string{topic} + "' " + reason +
+        " and this node reads the Driver Station; open it with a "
+        "talos::OperatorArming (talos.OperatorArming in Python) so an input "
+        "held through a disable, reboot, Driver Station dropout or stall "
+        "cannot drive until released once (REQ-SAFE-14)");
   }
 
   void CheckOperatorArming(bool explicit_ds) const {

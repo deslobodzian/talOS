@@ -516,6 +516,35 @@ class SafetyParityTest(unittest.TestCase):
         sim_ok.add(Coordinator, "superstructure")
         sim_ok.add(ArmedOperator, "driver")
 
+    # REQ-SAFE-14: a lane a remap moved roller's teleop source to is judged
+    # as that source's at node startup, through the same C++ check: unarmed,
+    # a Python Driver Station reader writing /roller/target/driver is
+    # refused; armed, it starts.
+    def test_operator_producer_lane_a_remap_moved_requires_arming(self):
+        toml = ROBOT_TOML + """
+[subsystems.roller.remap]
+"target/teleop" = "target/driver"
+"""
+
+        class UnarmedMovedLane:
+            def __init__(self, node):
+                self.ds = talos.DriverStation(node)
+                self.lane = talos.TargetLane(node, Goal, "roller", "driver")
+
+        class ArmedMovedLane:
+            def __init__(self, node):
+                self.ds = talos.DriverStation(node)
+                self.arming = talos.OperatorArming(node)
+                self.lane = talos.TargetLane(
+                    node, Goal, "roller", "driver", arming=self.arming)
+
+        sim = Sim.from_toml(toml)
+        with self.assertRaisesRegex(
+                talos.TalosError,
+                r"/roller/target/driver.*OperatorArming.*REQ-SAFE-14"):
+            sim.add(UnarmedMovedLane, "driver")
+        Sim.from_toml(toml).add(ArmedMovedLane, "driver")
+
     # REQ-CONTRACT-14: Node.publish_bytes rejects uint32 overflow instead of
     # silently wrapping max_bytes or slots.
     def test_publish_bytes_rejects_uint32_overflow(self):

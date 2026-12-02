@@ -76,10 +76,10 @@ marks subscriptions opened solely by internal `Target`/`TargetLane`/
 policy) that writes any `teleop`-policy target lane without the
 `operator_arming` attribute (opened via `TargetLane` with `talos::OperatorArming`
 / `talos.OperatorArming`; REQ-SAFE-14, enforced at node startup as well,
-regardless of `--allow-graph-errors`). To the lint a `teleop`-policy lane is
-one named by a `teleop` source or the lane where a subsystem's `Target`
-reads a `teleop` source, remapped or not; node startup judges a lane by its
-name alone. Under
+regardless of `--allow-graph-errors`). To the lint and to node startup alike a
+`teleop`-policy lane is one named by a `teleop` source or the lane where a
+subsystem's `Target` reads a `teleop` source, remapped or not, each resolving
+`target/<source>` through `config::ResolveNodeTopic`, as the node does. Under
 `[robot] require_target_coverage` (which `commissioned = true` sets) it also
 rejects a node whose hardware request carries the `untargeted_outputs`
 attribute (its constructor called `talos::AllowUntargetedOutputs`, so its
