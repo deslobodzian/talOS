@@ -2563,9 +2563,11 @@ TEST(Devices, JoystickReadsAnAcceptedOutOfRangeValueInRange) {
   EXPECT_EQ(read.pov(3), 0);
 }
 
-// REQ-CONTRACT-44: the decoder accepts any alliance byte; alliance() reads
-// one outside the enum as kUnknown, and the last enumerator as itself.
-TEST(Devices, DriverStationReadsAnUnknownAllianceByteAsUnknown) {
+// REQ-CONTRACT-44: the decoder accepts any alliance and station byte;
+// alliance() reads one outside the enum as kUnknown and the last enumerator
+// as itself; station() reads one outside 1-3 as 0 (unknown), both sides of
+// each bound. data() keeps the bytes as sent.
+TEST(Devices, DriverStationReadsAnUnknownFmsByteAsUnknown) {
   auto sim = Sim::FromToml(kRobotToml);
   auto& pilot = sim.add<Pilot>("watcher");
   SimHardware hw{sim};
@@ -2581,6 +2583,16 @@ TEST(Devices, DriverStationReadsAnUnknownAllianceByteAsUnknown) {
   hw.set_driver_station(data);
   sim.step(10ms);
   EXPECT_EQ(pilot.ds.alliance(), driver_station::Alliance::kBlue);
+
+  const std::pair<int, int> stations[] = {{0, 0}, {1, 1}, {3, 3},
+                                          {4, 0}, {7, 0}, {255, 0}};
+  for (const auto& [byte, read] : stations) {
+    data.fms.station = static_cast<std::uint8_t>(byte);
+    hw.set_driver_station(data);
+    sim.step(10ms);
+    ASSERT_EQ(pilot.ds.data().fms.station, byte);
+    EXPECT_EQ(pilot.ds.station(), read) << byte;
+  }
 }
 
 TEST(Devices, DriverStationDropsACorruptPacket) {

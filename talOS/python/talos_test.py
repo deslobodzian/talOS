@@ -1288,6 +1288,13 @@ class DriverStationTest(unittest.TestCase):
         self.assertEqual([stick.axis(i) for i in range(5)],
                          [1.0, -1.0, 1.0, -1.0, 0.5])
         self.assertEqual([stick.pov(i) for i in range(4)], [-1, -1, 359, 0])
+        # A station byte outside 1-3 reads 0 (unknown), both bounds.
+        stations = []
+        for byte in (0, 1, 3, 4, 7, 255):
+            hw.set_driver_station(enabled=True, teleop=True, station=byte)
+            sim.step(0.02)
+            stations.append(ds.station)
+        self.assertEqual(stations, [0, 1, 3, 0, 0, 0])
 
         # A DS that is not attached reads as disabled, whatever it says.
         hw.set_driver_station(enabled=True, teleop=True, attached=False,

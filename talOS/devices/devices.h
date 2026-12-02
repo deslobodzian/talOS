@@ -414,7 +414,9 @@ class DriverStation {
   // kUnknown until the first packet, and for a byte outside the enum
   // (data() keeps the byte as sent).
   driver_station::Alliance alliance() const;
-  int station() const;        // 1-3; 0 unknown
+  // 1-3; 0 until the first packet, and for a byte outside 1-3 (data() keeps
+  // the byte as sent).
+  int station() const;
   double match_time() const;  // seconds, as the DS counts
 
   Joystick joystick(std::size_t port) const;  // port < kMaxJoysticks

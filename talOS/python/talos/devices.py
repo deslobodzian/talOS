@@ -515,7 +515,9 @@ class DriverStation(_OnNode):
     # UNKNOWN for a byte outside the enum: talos::DriverStation::alliance
     # maps it before the C ABI copies it.
     alliance = property(lambda self: Alliance(self._read().alliance))
-    station = property(lambda self: self._read().station)  # 1-3; 0 unknown
+    # 1-3; 0 unknown, and for a byte outside 1-3: talos::DriverStation::station
+    # maps it before the C ABI copies it.
+    station = property(lambda self: self._read().station)
     match_time = property(lambda self: self._read().match_time_s)  # seconds
 
     def joystick(self, port):

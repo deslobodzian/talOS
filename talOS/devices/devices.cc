@@ -1487,7 +1487,10 @@ driver_station::Alliance DriverStation::alliance() const {
   return driver_station::Alliance::kUnknown;
 }
 int DriverStation::station() const {
-  return RequirePublicDriverStationLink(link_).data().fms.station;
+  // The decoder accepts any byte; one outside 1-3 reads as unknown
+  // (REQ-CONTRACT-44).
+  const int station = RequirePublicDriverStationLink(link_).data().fms.station;
+  return station >= 1 && station <= 3 ? station : 0;
 }
 double DriverStation::match_time() const {
   return RequirePublicDriverStationLink(link_).data().fms.match_time_s;
