@@ -139,9 +139,23 @@ that does not parse (fail closed). The C ABI itself still refuses
 `/hw/request` topics, output setters outside `update()` and unarmed
 `teleop` lanes; what a private import adds is a forged schema identity
 (`talos_node_publish` with any name and hash) and raw pointers and sizes
-the wrapper never passes. Not seen: a name built at run time (a
-concatenated string, a computed import), and a relative import, which
-names the robot's own package.
+the wrapper never passes. It also refuses a reach through an object rather
+than a talos name (_scan_python_objects): an attribute that hands over a
+module's or frame's variables (`__globals__`, `__dict__`, `__closure__`,
+`f_globals`, ...: PYTHON_STATE_ATTRS; `__class__`, `__mro__` and
+`__module__` give only a class or a module's name, so they pass), `vars()`
+of an object, the inspect functions that return a module, members or a
+frame, `sys.modules` but by a literal name, a private field (`_name`) of an
+object the file did not make itself (a talos object, a parameter, or a
+self attribute or name assigned from one; `self._x` and the fields of the
+robot's own classes, modules and ctypes libraries pass), and an
+`importlib.import_module` or `__import__` resolving to a private talos
+module, with a relative name against a computed package failing closed.
+Not seen: a name built at run time (a concatenated string, a computed
+`getattr` on an object, `operator.attrgetter` or `eval`/`exec` of a
+computed string), a talos object reached through a module of the robot's
+own whose attribute is then read privately elsewhere, and a relative
+`import` statement, which names the robot's own package.
 
 Structural enforcement (RULES.md 2): Bazel visibility (checked above
 for every restricted target) prevents robot node code from depending on
@@ -3860,6 +3874,221 @@ def scan_python_text(path, text, api, symbols=frozenset()):
                              f"through the talos API")
         elif isinstance(node, ast.Name) and node.id in symbols:
             refuse(node, f"names the C ABI entry point `{node.id}`")
+    violations.extend(_scan_python_objects(path, tree, bound))
+    return violations
+
+
+# Attributes that hand over a module's or a frame's variables, whatever the
+# receiver: a function's globals (talos.devices' `lib` from any talos
+# method), a namespace's __dict__, a closure's cells, a frame's globals and
+# locals and the frames that lead to them. __class__, __mro__, __bases__
+# and __module__ lead only to a class or a module's name; reaching that
+# module's state from there takes one of these, vars(), inspect or
+# sys.modules, which are refused.
+PYTHON_STATE_ATTRS = frozenset({
+    "__globals__", "__dict__", "__closure__", "__builtins__",
+    "cell_contents", "f_globals", "f_locals", "f_builtins", "f_back",
+    "gi_frame", "cr_frame", "ag_frame", "tb_frame",
+})
+# inspect functions that return a module, an object's members (private
+# ones included), a function's globals or frames.
+INSPECT_STATE_FUNCTIONS = frozenset({
+    "currentframe", "getattr_static", "getclosurevars", "getinnerframes",
+    "getmembers", "getmembers_static", "getmodule", "getouterframes",
+    "stack", "trace",
+})
+
+
+def _scan_python_objects(path, tree, bound):
+    """The reaches into talos state that go through an object rather than
+    a name bound to a talos module (scan_python_text's second pass)."""
+    violations = []
+
+    def refuse(node, detail):
+        violations.append(SourceViolation(path, getattr(node, "lineno", 1),
+                                          "python", detail))
+
+    # Where each name and each self/cls attribute gets its value in this
+    # file. A function parameter (but self or cls) is the caller's object.
+    params, values, self_values, modules = set(), {}, {}, {}
+    star_talos = False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.Lambda)):
+            args = node.args
+            for arg in (args.posonlyargs + args.args + args.kwonlyargs +
+                        [a for a in (args.vararg, args.kwarg) if a]):
+                if arg.arg not in ("self", "cls"):
+                    params.add(arg.arg)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                modules[name] = alias.name if alias.asname else name
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            for alias in node.names:
+                if alias.name == "*" and (node.module or "").split(
+                        ".")[0] == "talos":
+                    star_talos = True
+                elif node.module in ("inspect", "sys", "importlib"):
+                    modules[alias.asname or alias.name] = (
+                        f"{node.module}.{alias.name}")
+        targets, value = [], None
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            value = node.value
+            targets = (node.targets if isinstance(node, ast.Assign)
+                       else [node.target])
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            targets, value = [node.target], node.iter
+        elif isinstance(node, ast.withitem) and node.optional_vars:
+            targets, value = [node.optional_vars], node.context_expr
+        elif isinstance(node, ast.NamedExpr):
+            targets, value = [node.target], node.value
+        for target in targets:
+            for sub in ast.walk(target):
+                if isinstance(sub, ast.Name):
+                    values.setdefault(sub.id, []).append(value)
+                elif (isinstance(sub, ast.Attribute) and
+                      isinstance(sub.value, ast.Name) and
+                      sub.value.id in ("self", "cls")):
+                    self_values.setdefault(sub.attr, []).append(value)
+
+    defined = {node.name for node in ast.walk(tree)
+               if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                    ast.ClassDef))}
+
+    def foreign(expr, seen=frozenset()):
+        """Whether `expr` may be an object this file did not make: one from
+        talos, a parameter, or a self attribute or name it never assigns
+        from its own values."""
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Attribute) and isinstance(
+                    sub.value, ast.Name) and sub.value.id in ("self", "cls"):
+                key = ("self", sub.attr)
+                if key in seen:
+                    continue
+                if sub.attr not in self_values or any(
+                        value is None or foreign(value, seen | {key})
+                        for value in self_values[sub.attr]):
+                    return True
+            elif isinstance(sub, ast.Name) and sub.id not in ("self",
+                                                               "cls"):
+                if sub.id in bound or sub.id in params:
+                    return True
+                if sub.id in seen or sub.id in defined or (
+                        sub.id in modules):
+                    continue
+                if sub.id in values:
+                    if any(value is None or foreign(value, seen | {sub.id})
+                           for value in values[sub.id]):
+                        return True
+                elif star_talos:
+                    return True
+        return False
+
+    def private_field(node, receiver, name):
+        if (not name.startswith("_") or name.startswith("__") or
+                (isinstance(receiver, ast.Name) and
+                 receiver.id in ("self", "cls")) or
+                (isinstance(receiver, ast.Name) and receiver.id in bound)):
+            return
+        if foreign(receiver):
+            refuse(node, f"reaches `{name}` of an object this file did not "
+                         f"make (a talos object, a parameter or one it "
+                         f"stores): robot Python uses only the public talos "
+                         f"API")
+
+    def call_name(func):
+        """`module.function` for a call through an imported module or an
+        imported function, else None."""
+        if isinstance(func, ast.Attribute) and isinstance(func.value,
+                                                          ast.Name):
+            module = modules.get(func.value.id)
+            return f"{module}.{func.attr}" if module else None
+        if isinstance(func, ast.Name):
+            return modules.get(func.id)
+        return None
+
+    def literal(node):
+        return (node.value if isinstance(node, ast.Constant) and
+                isinstance(node.value, str) else None)
+
+    def judge_module(node, full):
+        parts = full.split(".")
+        if parts[0] == "talos" and any(p.startswith("_") for p in parts):
+            refuse(node, f"imports `{full}`, which is private: robot Python "
+                         f"uses only the public talos API")
+
+    # sys.modules read by a literal name: what `import name` gives anyway.
+    literal_modules = {id(node.value) for node in ast.walk(tree)
+                       if isinstance(node, ast.Subscript) and
+                       literal(node.slice) is not None}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            if node.attr in PYTHON_STATE_ATTRS:
+                refuse(node, f"reads `{node.attr}`, which hands over a "
+                             f"module's or frame's variables (talos' "
+                             f"private ones included)")
+            else:
+                private_field(node, node.value, node.attr)
+            if (node.attr == "modules" and isinstance(node.value, ast.Name)
+                    and modules.get(node.value.id) == "sys"):
+                if id(node) not in literal_modules:
+                    refuse(node, "uses sys.modules other than by a literal "
+                                 "name, which can reach a talos module's "
+                                 "private state")
+        elif isinstance(node, ast.ImportFrom) and node.module == "sys" and (
+                any(a.name == "modules" for a in node.names)):
+            refuse(node, "imports sys.modules, which can reach a talos "
+                         "module's private state")
+        elif isinstance(node, ast.ImportFrom) and node.module == "inspect":
+            for alias in node.names:
+                if alias.name in INSPECT_STATE_FUNCTIONS or alias.name == "*":
+                    refuse(node, f"imports inspect.{alias.name}, which "
+                                 f"reaches modules, members or frames")
+        elif isinstance(node, ast.Call):
+            name = call_name(node.func)
+            func = node.func.id if isinstance(node.func, ast.Name) else None
+            if name and name.startswith("inspect.") and (
+                    name.split(".", 1)[1] in INSPECT_STATE_FUNCTIONS):
+                refuse(node, f"calls {name}, which reaches modules, members "
+                             f"or frames (talos' private state included)")
+            if func in ("getattr", "hasattr", "setattr", "delattr") and (
+                    len(node.args) > 1):
+                field = literal(node.args[1])
+                if field is not None:
+                    private_field(node, node.args[0], field)
+            if func == "vars" and node.args:
+                refuse(node, "calls vars() on an object, which hands over "
+                             "its __dict__")
+            if name == "importlib.import_module":
+                package = next((k.value for k in node.keywords
+                                if k.arg == "package"), None)
+                if package is None and len(node.args) > 1:
+                    package = node.args[1]
+                target = literal(node.args[0]) if node.args else None
+                if target is not None and target.startswith("."):
+                    base = literal(package) if package is not None else None
+                    if base is None:
+                        refuse(node, "imports a relative name against a "
+                                     "package that cannot be checked (fail "
+                                     "closed)")
+                    else:
+                        level = len(target) - len(target.lstrip("."))
+                        parts = base.split(".")
+                        parts = parts[:len(parts) - (level - 1)]
+                        judge_module(node, ".".join(
+                            parts + [target.lstrip(".")]))
+            if func == "__import__" and node.args:
+                target = literal(node.args[0])
+                fromlist = next((k.value for k in node.keywords
+                                 if k.arg == "fromlist"), None)
+                if fromlist is None and len(node.args) > 3:
+                    fromlist = node.args[3]
+                if target is not None and isinstance(
+                        fromlist, (ast.List, ast.Tuple)):
+                    for item in fromlist.elts:
+                        if literal(item) is not None:
+                            judge_module(node, f"{target}.{literal(item)}")
     return violations
 
 

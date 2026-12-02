@@ -2697,6 +2697,60 @@ class CheckRobotPythonTest(unittest.TestCase):
         self.assertEqual(failures, 1, out)
         self.assertIn("a robot module named `talos` shadows", out)
 
+    # REQ-CONTRACT-15: a reach into talos' state through an object rather
+    # than a talos module name: a function's globals, a frame, a module's
+    # or instance's __dict__, inspect's module and member lookups,
+    # sys.modules with a computed key, a private field of an object the
+    # file did not make itself, and a relative import resolved in talos.
+    def test_a_reach_through_a_talos_object_is_refused(self):
+        node = ("import talos\nclass A(talos.Node):\n"
+                "    def __init__(self, node):\n"
+                "        self.m = talos.Motor(node, 'x')\n"
+                "    def update(self):\n        {}\n")
+        for name, source, said in (
+                ("method globals",
+                 node.format('lib = self.publish.__globals__["lib"]'),
+                 "`__globals__`"),
+                ("stored talos object's private field",
+                 node.format("self.m._handle"),
+                 "`_handle` of an object this file did not make"),
+                ("getattr on a stored talos object",
+                 node.format('getattr(self.m, "_handle")'),
+                 "`_handle` of an object this file did not make"),
+                ("a parameter's private field",
+                 "def update(node):\n    node._handle\n",
+                 "`_handle` of an object this file did not make"),
+                ("inspect.getmodule",
+                 "import inspect\nimport talos\n"
+                 "inspect.getmodule(talos.Node).lib\n",
+                 "inspect.getmodule"),
+                ("inspect imported by name",
+                 "from inspect import getmembers\n", "inspect.getmembers"),
+                ("relative import_module",
+                 'import importlib\nimportlib.import_module("._abi", '
+                 '"talos")\n', "`talos._abi`"),
+                ("relative import_module, package keyword",
+                 'from importlib import import_module\n'
+                 'import_module("._abi", package="talos.devices")\n',
+                 "`talos.devices._abi`"),
+                ("relative import_module, computed package",
+                 'import importlib\nimportlib.import_module(".x", p)\n',
+                 "cannot be checked"),
+                ("__import__ fromlist",
+                 '__import__("talos", fromlist=["_abi"])\n', "`talos._abi`"),
+                ("module __dict__", "import talos\nx = talos.__dict__\n",
+                 "`__dict__`"),
+                ("vars of an object", "def f(x):\n    vars(x)\n", "vars()"),
+                ("frame globals", "import sys\n"
+                 "sys._getframe(0).f_globals\n", "`f_globals`"),
+                ("sys.modules with a computed key",
+                 "import sys\nimport talos\n"
+                 "sys.modules[talos.Node.__module__]\n", "sys.modules")):
+            with self.subTest(name):
+                failures, out = run_python({"bench/arm/arm.py": source})
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+
     # REQ-CONTRACT-15: the public API passes, as do the robot's own private
     # names, its own relative imports and talOS' own files.
     def test_the_public_talos_api_passes(self):
@@ -2711,7 +2765,15 @@ class CheckRobotPythonTest(unittest.TestCase):
                 "        self._abi = talos.Motor(node, 'm')\n"
                 "        self._abi.lib = devices.Motor\n"
                 "        getattr(self, '_abi')\n"
-                "        talos.TalosError, talos.Message\n",
+                "        talos.TalosError, talos.Message\n"
+                "        self._state = Local()\n"
+                "        self._state._phase, Local._count, type(self)\n"
+                "class Local:\n    _count = 0\n"
+                "import ctypes, importlib, sys\n"
+                "lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')\n"
+                "lib._dyld_image_count()\n"
+                "sys.modules['numpy'], importlib.import_module('numpy')\n"
+                "importlib.import_module('._x', 'arm')\n",
             "talOS/python/other.py": "from talos._abi import lib\n"})
         self.assertEqual(failures, 0, out)
         self.assertIn("Python talos API check passed (1 robot Python", out)
