@@ -1,4 +1,4 @@
-"""Regression tests for soak_test.py SIGTERM cleanup (REQ-DEV-25)."""
+"""Regression tests for soak_test.py SIGTERM cleanup."""
 
 import json
 import os
@@ -109,7 +109,7 @@ def _pipe_closed(fd, timeout_s=5.0):
 
 
 class SoakSigtermCleanupTest(unittest.TestCase):
-    # REQ-DEV-25: a SIGTERM delivered to soak_test.py (e.g. Bazel timeout)
+    # A SIGTERM delivered to soak_test.py (e.g. Bazel timeout)
     # must unwind into finally: so the launcher's process group (including any
     # SIGSTOPped child) is killed and the bazel-bin symlink is removed.
     def test_sigterm_runs_finally_and_kills_session(self):
@@ -190,7 +190,7 @@ class SoakSigtermCleanupTest(unittest.TestCase):
                         except ProcessLookupError:
                             pass
 
-    # REQ-DEV-25: a second SIGTERM arriving during finally: cleanup must not
+    # A second SIGTERM arriving during finally: cleanup must not
     # abort killpg / bazel-bin unlink / handler restoration.
     def test_second_sigterm_during_cleanup_does_not_abort_finally(self):
         sentinel = lambda _signum, _frame: None  # noqa: E731
