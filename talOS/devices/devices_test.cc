@@ -2532,6 +2532,36 @@ TEST(Devices, DriverStationReadsTheForwardedPacket) {
   EXPECT_EQ(ds.data().fms.alliance, driver_station::Alliance::kBlue);  // kept
 }
 
+// REQ-CONTRACT-44: the decoder accepts any finite axis and any int16 POV;
+// the accessors read them in their documented ranges, both sides of each
+// bound: an axis outside [-1, 1] at the nearer bound, a POV that is not -1
+// or in [0, 360) as -1 (centred).
+TEST(Devices, JoystickReadsAnAcceptedOutOfRangeValueInRange) {
+  auto sim = Sim::FromToml(kRobotToml);
+  auto& pilot = sim.add<Pilot>("watcher");
+  SimHardware hw{sim};
+  auto data = TeleopStick();
+  auto& stick = data.joysticks[1];
+  stick.axis_count = 6;
+  stick.axes = {40.0f, -1.5f, 1.0f, -1.0f, 0.5f, 1.0001f};
+  stick.pov_count = 4;
+  stick.povs = {360, -2, 359, 0};
+  hw.set_driver_station(data);
+  sim.step(10ms);
+  const Joystick read = pilot.ds.joystick(1);
+  ASSERT_TRUE(read.connected());
+  EXPECT_EQ(read.axis(0), 1.0);
+  EXPECT_EQ(read.axis(1), -1.0);
+  EXPECT_EQ(read.axis(2), 1.0);
+  EXPECT_EQ(read.axis(3), -1.0);
+  EXPECT_EQ(read.axis(4), 0.5);
+  EXPECT_EQ(read.axis(5), 1.0);
+  EXPECT_EQ(read.pov(0), -1);
+  EXPECT_EQ(read.pov(1), -1);
+  EXPECT_EQ(read.pov(2), 359);
+  EXPECT_EQ(read.pov(3), 0);
+}
+
 TEST(Devices, DriverStationDropsACorruptPacket) {
   auto sim = Sim::FromToml(kRobotToml);
   auto& pilot = sim.add<Pilot>("watcher");

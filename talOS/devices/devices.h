@@ -369,9 +369,13 @@ class Joystick {
   int axis_count() const { return data_.axis_count; }
   int button_count() const { return data_.button_count; }
   int pov_count() const { return data_.pov_count; }
-  double axis(int index) const;   // [-1, 1]; 0 past axis_count
+  // [-1, 1], whatever the packet carried (clamped; non-finite reads 0); 0
+  // past axis_count.
+  double axis(int index) const;
   bool button(int number) const;  // 1-based, as the DS numbers them
-  int pov(int index = 0) const;   // degrees clockwise from up; -1 centred
+  // Degrees clockwise from up, in [0, 360); -1 centred, past pov_count, or
+  // any other value the packet carried.
+  int pov(int index = 0) const;
   std::string_view name() const;
 
  private:

@@ -1396,7 +1396,10 @@ double Joystick::axis(int index) const {
       index >= std::min<int>(data_.axis_count, driver_station::kMaxAxes)) {
     return 0.0;
   }
-  return data_.axes[static_cast<std::size_t>(index)];
+  // The decoder accepts any finite float; the range holds here
+  // (REQ-CONTRACT-44).
+  const double value = data_.axes[static_cast<std::size_t>(index)];
+  return std::isfinite(value) ? std::clamp(value, -1.0, 1.0) : 0.0;
 }
 
 bool Joystick::button(int number) const {
@@ -1411,7 +1414,10 @@ int Joystick::pov(int index) const {
       index >= std::min<int>(data_.pov_count, driver_station::kMaxPovs)) {
     return -1;
   }
-  return data_.povs[static_cast<std::size_t>(index)];
+  // The decoder accepts any int16; anything but a direction reads centred
+  // (REQ-CONTRACT-44).
+  const int value = data_.povs[static_cast<std::size_t>(index)];
+  return value >= 0 && value < 360 ? value : -1;
 }
 
 std::string_view Joystick::name() const {

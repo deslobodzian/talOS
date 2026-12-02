@@ -1277,6 +1277,18 @@ class DriverStationTest(unittest.TestCase):
         with self.assertRaises(IndexError):
             ds.joystick(6)
 
+        # REQ-CONTRACT-44: an accepted out-of-range axis or POV reads in
+        # range through the C ABI, both sides of each bound.
+        hw.set_driver_station(
+            enabled=True, teleop=True,
+            joysticks=[Stick(axes=(40.0, -1.5, 1.0, -1.0, 0.5),
+                             povs=(360, -2, 359, 0))])
+        sim.step(0.02)
+        stick = ds.joystick(0)
+        self.assertEqual([stick.axis(i) for i in range(5)],
+                         [1.0, -1.0, 1.0, -1.0, 0.5])
+        self.assertEqual([stick.pov(i) for i in range(4)], [-1, -1, 359, 0])
+
         # A DS that is not attached reads as disabled, whatever it says.
         hw.set_driver_station(enabled=True, teleop=True, attached=False,
                               joysticks=[Stick(axes=(1.0,))])

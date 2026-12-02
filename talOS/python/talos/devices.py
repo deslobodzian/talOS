@@ -463,7 +463,8 @@ class Joystick:
         return self._data.name.decode(errors="replace")
 
     def axis(self, index):
-        """[-1, 1]; 0 past axis_count."""
+        """[-1, 1], whatever the packet carried (Joystick::axis clamps it;
+        non-finite reads 0); 0 past axis_count."""
         return self._data.axes[index] if 0 <= index < _abi.DS_MAX_AXES else 0.0
 
     def button(self, number):
@@ -473,7 +474,8 @@ class Joystick:
         return bool(self._data.buttons >> (number - 1) & 1)
 
     def pov(self, index=0):
-        """Degrees clockwise from up; -1 centred or absent."""
+        """Degrees clockwise from up, in [0, 360); -1 centred, absent, or
+        any other value the packet carried (Joystick::pov)."""
         return self._data.povs[index] if 0 <= index < _abi.DS_MAX_POVS else -1
 
 
