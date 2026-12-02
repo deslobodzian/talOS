@@ -14,7 +14,7 @@
 namespace talos::event::log {
 
 LogFileSink::LogFileSink(std::string path, LogFileSinkOps ops)
-    : path_{std::move(path)}, ops_{std::move(ops)} {}
+    : path_{std::move(path)}, ops_{std::move(ops)}, last_sync_{sys_now()} {}
 
 LogFileSink::~LogFileSink() { close(); }
 
@@ -58,6 +58,11 @@ int LogFileSink::sys_rename(const char* from, const char* to) const noexcept {
 int LogFileSink::sys_unlink(const char* path) const noexcept {
   if (ops_.unlink) return ops_.unlink(path);
   return ::unlink(path);
+}
+
+std::chrono::steady_clock::time_point LogFileSink::sys_now() const noexcept {
+  if (ops_.now) return ops_.now();
+  return std::chrono::steady_clock::now();
 }
 
 void LogFileSink::set_error(std::string message) noexcept {
@@ -241,14 +246,14 @@ void LogFileSink::sync(bool durable, bool capture_stopped) noexcept {
     // No file (never created, or lost by a failed rotation): nothing to sync,
     // but the periodic sync is still done, or the writer thread would find
     // it due on every pass, spin, and never see `stopping`.
-    last_sync_ = std::chrono::steady_clock::now();
+    last_sync_ = sys_now();
     return;
   }
   const int result = durable ? sys_durable_sync(fd_) : sys_periodic_sync(fd_);
   if (result < 0) {
     set_error(std::string{"LogWriter: fsync failed: "} + std::strerror(errno));
   }
-  last_sync_ = std::chrono::steady_clock::now();
+  last_sync_ = sys_now();
   const bool need_cap = head_dropped_.load() || capture_stopped;
   if (need_cap) {
     mark_capped();

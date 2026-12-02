@@ -106,9 +106,24 @@ cc_test(
     ],
 )
 
-# The log's cases that wait on the background writer's write_interval and
-# sync_interval, or on a write completing, in real time: the integration lane
-# (docs/TESTING.md §2), kept out of log_test.
+# The log's cases that depend on the background writer's write_interval and
+# sync_interval, or on a write completing, on a clock the test drives
+# (ManualLogClock): the fast lane.
+cc_test(
+    name = "log_writer_clock_test",
+    size = "small",
+    srcs = ["log/log_writer_clock_test.cc"],
+    deps = [
+        ":events_log",
+        ":log_test_support",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# The log's cases that need the real clock: the writer's semaphore timing out
+# on the steady clock, and an idle writer's context switches over a real
+# window: the integration lane (docs/TESTING.md §2), kept out of log_test.
 cc_test(
     name = "log_real_clock_test",
     size = "small",

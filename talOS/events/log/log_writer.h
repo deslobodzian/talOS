@@ -99,6 +99,42 @@ namespace talos::event::log {
 inline constexpr std::size_t DEFAULT_CHUNK_BYTES = 256u << 10;
 inline constexpr std::size_t DEFAULT_CHUNK_COUNT = 4;
 
+// Tests only (LogWriterOptions::clock): the background writer's time and its
+// sleeps, driven by a test, so write_interval and sync_interval pass when the
+// test says. Without one the writer reads std::chrono::steady_clock and
+// sleeps on its semaphore until the deadline on that clock.
+//
+// With one, the writer reads now() wherever it would read the steady clock
+// (the sink's last_sync() included) and sleeps without a deadline of its own:
+// a sleep the semaphore would end at once (a post already made) ends without
+// asleep(); otherwise the writer calls asleep(), waits for a post, then calls
+// awake(). Ending a sleep at its deadline is the clock's: it calls the `wake`
+// attach() gave it, a semaphore post, once its time reaches the deadline.
+class LogWriterClock {
+ public:
+  using time_point = std::chrono::steady_clock::time_point;
+
+  LogWriterClock() = default;
+  virtual ~LogWriterClock() = default;
+  LogWriterClock(const LogWriterClock&) = delete;
+  LogWriterClock& operator=(const LogWriterClock&) = delete;
+  LogWriterClock(LogWriterClock&&) = delete;
+  LogWriterClock& operator=(LogWriterClock&&) = delete;
+
+  virtual time_point now() noexcept = 0;
+  // Once, from start(), before the writer thread runs: `wake` ends the
+  // writer's sleep. It never blocks or takes a lock, and a call made before
+  // the writer sleeps ends its next sleep at once.
+  virtual void attach(std::function<void()> wake) = 0;
+  // The writer thread found no post and sleeps until one or `deadline`.
+  // `idle`: it sleeps marked idle, so a record committed now posts (see
+  // LogWriter); otherwise it is waiting to write, and only a hand-off,
+  // flush() or destruction posts.
+  virtual void asleep(time_point deadline, bool idle) noexcept = 0;
+  // The writer thread's sleep ended.
+  virtual void awake() noexcept = 0;
+};
+
 struct LogWriterOptions {
   // Minimum buffer size. start() grows all chunks to fit the manifest's largest
   // message and a GAP record; a record exceeding that capacity is dropped (a
@@ -189,6 +225,11 @@ struct LogWriterOptions {
   // fields call the corresponding POSIX / process::DurableSync functions
   // directly.
   LogFileSinkOps sink_ops{};
+
+  // Tests only: the writer's clock (LogWriterClock), which must outlive the
+  // writer; with an empty sink_ops.now, the sink reads it too. Null: the
+  // steady clock and the semaphore's own timed wait.
+  LogWriterClock* clock{nullptr};
 };
 
 // LogWriterOptions::window from a `--log-window-us` value (microseconds; 0
@@ -307,6 +348,10 @@ class LogWriter {
     void post() noexcept;
     // Returns after a post (consuming it) or at `deadline`.
     void wait_until(std::chrono::steady_clock::time_point deadline) noexcept;
+    // Consumes a post already made, without waiting; whether there was one.
+    bool try_wait() noexcept;
+    // Returns after a post, consuming it.
+    void wait() noexcept;
 
    private:
 #if defined(__APPLE__)
@@ -357,6 +402,12 @@ class LogWriter {
     void discard_buffered() noexcept;
     void sync(bool durable) noexcept;
     void drain() noexcept;
+    // Options::clock's time, else the steady clock's.
+    std::chrono::steady_clock::time_point now() const noexcept;
+    // The writer thread's sleep: until a post or `deadline` (see
+    // LogWriterClock for how Options::clock ends it).
+    void sleep_until(std::chrono::steady_clock::time_point deadline,
+                     bool idle) noexcept;
     void start_writer();
     void stop_writer() noexcept;
 

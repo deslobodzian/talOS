@@ -1,10 +1,12 @@
 #pragma once
 
-// Fixtures shared by the event log's tests (log_test.cc, and
-// log_real_clock_test.cc, the cases that wait on the background writer's own
-// clock): log paths, a manifest and payloads, a reader's whole output, a
+// Fixtures shared by the event log's tests (log_test.cc;
+// log_writer_clock_test.cc, the cases that run the background writer on a
+// clock the test drives; log_real_clock_test.cc, the cases that need the
+// real one): log paths, a manifest and payloads, a reader's whole output, a
 // descriptor closed under a writer, a gate standing for a disk that does not
-// return, the gated dispatches written behind it, and the writer's thread.
+// return, the gated dispatches written behind it, the writer's clock and
+// the writer's thread.
 
 #include <gtest/gtest.h>
 #include <sys/stat.h>
@@ -21,6 +23,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "talOS/events/context.h"
@@ -206,6 +209,92 @@ class WriteGate {
 struct OpenAtExit {
   WriteGate& gate;
   ~OpenAtExit() { gate.open(); }
+};
+
+// A LogWriterClock the test drives (LogWriterOptions::clock): its time
+// moves only by advance(), and a writer asleep until a deadline on it wakes
+// when advance() reaches that deadline, never otherwise. The writer reports
+// a sleep only once it found no post pending, so while the test's thread
+// does nothing a writer that is asleep() stays asleep: await_asleep() after
+// an action that woke it finds it done with what that action gave it.
+class ManualLogClock final : public LogWriterClock {
+ public:
+  explicit ManualLogClock(time_point start = time_point{}) : now_{start} {}
+
+  time_point now() noexcept override {
+    const std::lock_guard lock{mutex_};
+    return now_;
+  }
+  void attach(std::function<void()> wake) override {
+    const std::lock_guard lock{mutex_};
+    wake_ = std::move(wake);
+  }
+  void asleep(time_point deadline, bool idle) noexcept override {
+    const std::lock_guard lock{mutex_};
+    ++sleeps_;
+    deadline_ = deadline;
+    idle_ = idle;
+    if (now_ >= deadline) {
+      wake_();
+    } else {
+      asleep_ = true;
+    }
+    changed_.notify_all();
+  }
+  void awake() noexcept override {
+    const std::lock_guard lock{mutex_};
+    asleep_ = false;
+    changed_.notify_all();
+  }
+
+  // Moves time on by `step`; whether that reached the deadline of the
+  // writer's sleep, and so woke it.
+  bool advance(std::chrono::nanoseconds step) {
+    const std::lock_guard lock{mutex_};
+    now_ += step;
+    if (!asleep_ || now_ < deadline_) return false;
+    asleep_ = false;
+    wake_();
+    return true;
+  }
+  // The sleeps the writer has begun.
+  std::uint64_t sleeps() const {
+    const std::lock_guard lock{mutex_};
+    return sleeps_;
+  }
+  // The writer sleeps marked idle: a record committed now wakes it.
+  bool idle() const {
+    const std::lock_guard lock{mutex_};
+    return asleep_ && idle_;
+  }
+  // Whether the writer began a sleep after its first `sleeps` and sleeps
+  // now. The deadline only bounds a hang (docs/TESTING.md §6.3): each sleep
+  // notifies, so no wait is polled.
+  bool await_asleep(std::uint64_t sleeps) {
+    std::unique_lock lock{mutex_};
+    return changed_.wait_for(lock, std::chrono::seconds{10},
+                             [&] { return sleeps_ > sleeps && asleep_; });
+  }
+  // The same for a sleep waiting to write, not idle: where an action may
+  // leave the writer idle for an instant before a record it committed last
+  // posts (a hand-off, then the record that did not fit), only that sleep
+  // has every post behind it.
+  bool await_waiting(std::uint64_t sleeps) {
+    std::unique_lock lock{mutex_};
+    return changed_.wait_for(lock, std::chrono::seconds{10}, [&] {
+      return sleeps_ > sleeps && asleep_ && !idle_;
+    });
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::condition_variable changed_;
+  time_point now_;
+  std::function<void()> wake_;
+  time_point deadline_{};
+  bool idle_{false};
+  bool asleep_{false};
+  std::uint64_t sleeps_{0};
 };
 
 // A background writer of four 4096-byte chunks behind `gate`: 32 records of

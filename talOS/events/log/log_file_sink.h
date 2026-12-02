@@ -22,7 +22,8 @@ inline std::string CappedMarkerPath(std::string_view log_path) {
 
 // Optional OS syscall seams for unit tests (e.g. verifying rotate_to's durable
 // sync ordering without mocking unrelated layers). Empty fields call the
-// corresponding POSIX / process::DurableSync functions directly.
+// corresponding POSIX / process::DurableSync functions directly, and
+// std::chrono::steady_clock::now for `now`, the time last_sync() records.
 struct LogFileSinkOps {
   std::function<int(const char* path, int flags, mode_t mode)> open;
   std::function<int(int fd)> close;
@@ -30,6 +31,7 @@ struct LogFileSinkOps {
   std::function<int(int fd)> periodic_sync;
   std::function<int(const char* from, const char* to)> rename;
   std::function<int(const char* path)> unlink;
+  std::function<std::chrono::steady_clock::time_point()> now;
 };
 
 // Owns the on-disk log file descriptor, segment rotation, durable/periodic
@@ -107,6 +109,7 @@ class LogFileSink {
   int sys_periodic_sync(int fd) const noexcept;
   int sys_rename(const char* from, const char* to) const noexcept;
   int sys_unlink(const char* path) const noexcept;
+  std::chrono::steady_clock::time_point sys_now() const noexcept;
   int sync_directory() const noexcept;
   void write_all_to(int target_fd, const void* data, std::size_t size);
   void set_error(std::string message) noexcept;
@@ -129,8 +132,8 @@ class LogFileSink {
   // stop_writer()'s thread join; periodic sync(/*durable=*/false) and drain()'s
   // sync(/*durable=*/true) are serialized by LogWriter::State::mutex.
   bool needs_durable_sync_{false};
-  std::chrono::steady_clock::time_point last_sync_{
-      std::chrono::steady_clock::now()};
+  // Construction, else the last sync (ops_.now's time).
+  std::chrono::steady_clock::time_point last_sync_;
   std::atomic<bool> failed_{false};
   mutable std::mutex error_mutex_;
   std::string error_;
