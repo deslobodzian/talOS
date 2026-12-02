@@ -4918,6 +4918,38 @@ TEST(Gateway, DeviceLocalApplyFailureIsolatesOnlyThatChain) {
   EXPECT_FALSE(g.snapshot().flags & kCommandActive);
 }
 
+// The gateway's unavailable set holds every configured motor and CAN sensor,
+// but a backend may name other ids. A send-failed motor the gateway cannot
+// add to the set (full of such ids) cannot be masked, so its send is a global
+// apply failure: Accept returns (no endless isolation pass), every output goes
+// neutral, the command is refused, and the consecutive limit latches a fault.
+// REQ-SAFE-23: a device-local send failure isolates that motor chain, a
+// global apply failure neutralizes every output
+TEST(Gateway, ASendFailedMotorTheUnavailableSetCannotHoldNeutralizesAll) {
+  FakeBackend backend;
+  for (std::size_t i = 0; i < kMaxMotors + kMaxSensors; ++i) {
+    backend.unavailable.push_back(static_cast<uint16_t>(100 + i));
+  }
+  const auto config = SwerveConfig(true);
+  Gateway g{config, backend, 1};
+  backend.failing_motors = {config.motors[0].id};
+  uint64_t now = 1000;
+  for (uint32_t i = 1; i <= Gateway::kConsecutiveApplyFailureLimit; ++i) {
+    g.Tick(now, true);
+    ASSERT_TRUE(g.snapshot().motors[0].valid) << i;
+    const int neutrals = backend.neutral;
+    EXPECT_FALSE(g.Accept(Request(g), i, now)) << i;
+    EXPECT_GT(backend.neutral, neutrals) << i;
+    const auto s = g.snapshot();
+    EXPECT_FALSE(s.flags & kCommandActive) << i;
+    EXPECT_EQ(s.counters.apply_failure_count, i);
+    EXPECT_EQ((s.flags & kHardwareFault) != 0,
+              i == Gateway::kConsecutiveApplyFailureLimit)
+        << i;
+    now += 5000;
+  }
+}
+
 // A motor whose sends keep failing (every send, or only those that drive it)
 // is retried by restore at once after its first failure, then at the restore
 // backoff rate (250 ms, doubling to 2 s), not at the rate restores finish,

@@ -188,7 +188,8 @@ class Gateway {
   // (ApplyFailedDevices) isolates only that motor's chain and the command is
   // still accepted, unless the isolation leaves no valid sample, which is
   // total loss: Accept then returns false. Global apply failures
-  // (Apply/ApplyOutputs false, or every motor failing) invalidate commands and
+  // (Apply/ApplyOutputs false, every motor failing, or a failed motor the
+  // unavailable set cannot hold: IsolateFailedMotors) invalidate commands and
   // retry until the consecutive limit; re-enabling or any successful
   // Reconfigure clears the apply-failure latch.
   bool Accept(const Command& command, uint64_t sequence, uint64_t now_us);
@@ -278,8 +279,17 @@ class Gateway {
   void MaskUnavailable();
   // MotorMayDrive (gate.h) in this tick's State.
   bool MayDrive(std::size_t i) const;
+  // A global apply failure: counted, a fault at the consecutive limit, and
+  // every output neutral (Invalidate).
+  void FailApply();
+  // Sends neutral to every motor that may not drive while a command is in
+  // force, isolating each motor that fails that send, in at most one pass
+  // more than the motor count.
   void NeutralUnavailable();
   bool ApplyMotors(std::span<const MotorRequest> requests);
+  // Adds each configured motor whose last send failed (ApplyFailedDevices)
+  // to unavailable_, and returns whether it added one. A failed motor it
+  // cannot add is a global apply failure (FailApply).
   bool IsolateFailedMotors();
   void CommitConfiguration(const Config& config);
   Config config_;

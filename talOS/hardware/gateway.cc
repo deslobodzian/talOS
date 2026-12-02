@@ -292,10 +292,19 @@ bool Gateway::ApplyMotors(std::span<const MotorRequest> requests) {
          });
 }
 
+void Gateway::FailApply() {
+  ++state_.counters.apply_failure_count;
+  fault_ = ++consecutive_apply_failures_ >= kConsecutiveApplyFailureLimit;
+  Invalidate();
+}
+
 void Gateway::NeutralUnavailable() {
-  // A neutral pass may expose another failing motor; each extra pass isolates
-  // at least one more configured motor, so this is bounded by the motor count.
-  while (true) {
+  // A neutral pass may expose another failing motor. A pass that does not
+  // end here added a configured motor to unavailable_ (IsolateFailedMotors
+  // returns true only then), which nothing in the loop removes, so at most
+  // one pass more than the motor count runs. Past that bound nothing has
+  // isolated the failing motors, and every output goes neutral.
+  for (std::size_t pass = 0; pass <= config_.motors.size(); ++pass) {
     for (std::size_t i = 0; i < config_.motors.size(); ++i) {
       if (!MayDrive(i)) {
         last_requests_[i] = MotorRequest{config_.motors[i].id, Mode::kNeutral};
@@ -303,28 +312,33 @@ void Gateway::NeutralUnavailable() {
     }
     if (!active_) return;
     if (!ApplyMotors({last_requests_.data(), config_.motors.size()})) {
-      ++state_.counters.apply_failure_count;
-      fault_ = ++consecutive_apply_failures_ >= kConsecutiveApplyFailureLimit;
-      Invalidate();
+      FailApply();
       return;
     }
     if (!IsolateFailedMotors()) return;
     MaskUnavailable();
   }
+  if (active_) FailApply();
 }
 
 bool Gateway::IsolateFailedMotors() {
   const uint64_t now = state_.sample_time_us;
   bool isolated = false;
+  bool unmasked = false;
   for (const auto id : backend_.ApplyFailedDevices()) {
     const bool motor =
         std::any_of(config_.motors.begin(), config_.motors.end(),
                     [id](const MotorConfig& m) { return m.id == id; });
     if (!motor || DeviceUnavailable(id)) continue;
+    // The set has room for every configured motor and CAN sensor; only ids a
+    // backend named outside the configuration can fill it.
+    if (unavailable_.size() == unavailable_.capacity()) {
+      unmasked = true;
+      continue;
+    }
     // Same quarantine as a device reset: masked, dependents neutral, restored
     // with backoff, and only a post-isolation observation re-authorizes it.
     restoring_ids_.erase_value(id);
-    isolated = true;
     auto& timer = RestoreTimerOf(id);
     const bool send_failed = std::find(send_failed_.begin(), send_failed_.end(),
                                        id) != send_failed_.end();
@@ -335,16 +349,25 @@ bool Gateway::IsolateFailedMotors() {
       if (!send_failed && send_failed_.size() < send_failed_.capacity()) {
         send_failed_.push_back(id);
       }
-      continue;
+    } else {
+      // It failed again soon after a restore with no driving send of it out
+      // since, so that restore did not fix it: retried as a failed restore
+      // is, after its backoff, which doubles.
+      unavailable_.push_back(id);
+      timer.retry_at_us = now + timer.backoff_us;
+      timer.backoff_us = std::min(timer.backoff_us * 2, kRestoreMaxBackoffUs);
     }
-    // It failed again soon after a restore with no driving send of it out
-    // since, so that restore did not fix it: retried as a failed restore
-    // is, after its backoff, which doubles.
-    if (unavailable_.size() == unavailable_.capacity()) continue;
-    unavailable_.push_back(id);
-    timer.retry_at_us = now + timer.backoff_us;
-    timer.backoff_us = std::min(timer.backoff_us * 2, kRestoreMaxBackoffUs);
+    // Isolated means masked from now on: what NeutralUnavailable's passes
+    // count as progress.
+    if (DeviceUnavailable(id)) {
+      isolated = true;
+    } else {
+      unmasked = true;
+    }
   }
+  // A failing motor left unmasked is not held neutral (MayDrive), so its
+  // failure is a global one: every output neutral.
+  if (unmasked) FailApply();
   return isolated;
 }
 
@@ -787,9 +810,7 @@ bool Gateway::Accept(const Command& c, uint64_t sequence, uint64_t now) {
   if (!ApplyMotors({requests.data(), c.count}) ||
       !backend_.ApplyOutputs({digital_outputs.data(), c.digital_output_count},
                              {pwm_outputs.data(), c.pwm_output_count})) {
-    ++state_.counters.apply_failure_count;
-    fault_ = ++consecutive_apply_failures_ >= kConsecutiveApplyFailureLimit;
-    Invalidate();
+    FailApply();
     return false;
   }
   last_requests_ = requests;

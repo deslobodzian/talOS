@@ -784,7 +784,13 @@ same unavailable set: their followers and dependents go neutral at once, the
 rest of the command keeps applying (unless the isolation leaves the State
 Accept publishes no valid motion sample: total loss, below, judged there
 too), and restore re-applies the chain's config, at once after the first
-failure, before a fresh command retries the send. A motor that keeps failing
+failure, before a fresh command retries the send. The neutral send to a
+newly isolated chain can fail on another motor, which is isolated in turn
+and the pass repeated; every pass but the last isolates one more motor, so
+the passes number at most one more than the motor count. The set holds every configured motor
+and CAN sensor; a send-failed motor the gateway cannot add (only ids a
+backend names outside the configuration can fill it) is a global apply
+failure. A motor that keeps failing
 (a send fails again, neutral or driving, before a driving send of it goes
 out and less than `Gateway::kRepeatSendFailureWindowUs`, 2 s, after its last
 restore ended) is re-isolated on that retry and restored again only after its
