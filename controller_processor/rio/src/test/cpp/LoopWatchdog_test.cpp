@@ -60,7 +60,7 @@ constexpr uint64_t kPeriodUs = 5'000;
 // A loop that beats every period with a command in force is never touched,
 // however long it runs; a missing beat is acted on only once its deadline
 // has passed.
-// REQ-SAFE-25
+// REQ-SAFE-25, REQ-OPS-24
 TEST(LoopWatchdog, ActsOnlyOnceTheLastArmedDeadlinePasses) {
   RecordingOutputs outputs;
   LoopWatchdog watchdog{outputs};
@@ -324,7 +324,7 @@ constexpr int kWatchdogPriority = 30;
 // (ScheduleLoopThread(watchdog_->held_priority())): the loop stays at the
 // default scheduling, where a loop that stopped sleeping cannot starve the
 // watchdog meant to neutralize it.
-// REQ-SAFE-25
+// REQ-SAFE-25, REQ-OPS-24
 TEST_F(LoopWatchdogPriority, ARefusedPriorityIsReportedAndKeepsTheLoopDefault) {
   constexpr uint64_t kNowUs = 7'000'000;
   RecordingOutputs outputs;

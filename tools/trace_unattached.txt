@@ -17,7 +17,6 @@ bench/main_processor/simulation/soak_test.py REQ-SAFE-31 2
 bench/main_processor/update_p99_perf_test.cc REQ-RT-07 1
 controller_processor/rio/gradlew_test.py REQ-CONTRACT-30 1
 controller_processor/rio/gradlew_test.py REQ-DEV-30 1
-controller_processor/rio/gradlew_test.py REQ-OPS-25 1
 controller_processor/rio/rio_loop_netcomm_test.py REQ-RT-24 1
 examples/robot_repo/bundle_install_test.py REQ-DEV-30 1
 examples/robot_repo/bundle_install_test.py REQ-OPS-47 1

@@ -1,6 +1,6 @@
 """Tests //controller_processor/rio:gradlew staging, stamping and forwarding.
 
-REQ-DEV-30, REQ-OPS-25, REQ-CONTRACT-30: the Bazel-exported gradlew runner
+REQ-DEV-30, REQ-CONTRACT-30: the Bazel-exported gradlew runner
 stages controller_processor/rio and its talOS sources into a cache directory
 without mutating the checkout, stamps -PtalosRevision/-PtalosDirty from the
 talOS checkout, forwards the caller's .wpilib/wpilib_preferences.json and CLI
@@ -201,7 +201,7 @@ class GradlewRunnerTest(unittest.TestCase):
             self.assertNotEqual(expected, [], _talos_root())
             self.assertEqual(_stamp_args(gargs), expected, gargs)
 
-    # REQ-DEV-30, REQ-OPS-25
+    # REQ-DEV-30
     def test_forwards_caller_wpilib_preferences_and_resets_when_absent(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = os.path.join(tmp, "cache")
@@ -298,7 +298,7 @@ class GradlewRunnerTest(unittest.TestCase):
             )
             self.assertEqual(_stamp_args(result["gradle_args"]), supplied)
 
-    # REQ-DEV-30, REQ-OPS-25
+    # REQ-DEV-30
     def test_distinct_cache_dirs_per_caller_workspace_and_prefs(self):
         with tempfile.TemporaryDirectory() as tmp:
             xdg = os.path.join(tmp, "xdg")
