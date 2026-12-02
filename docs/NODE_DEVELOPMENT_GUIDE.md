@@ -621,7 +621,11 @@ constructor's message. What that constructor registered (`every()`
 timers, `subscribe` callbacks, `after_update` hooks) stays on the node and
 cannot be taken back, so the node then never starts: catching the error does
 not save it, and the node's start (`sim.add`, `talos.run`) fails naming the
-class, as a `TALOS_NODE` binary whose constructor throws exits. Hosting a
+class, as a `TALOS_NODE` binary whose constructor throws exits. `--describe`
+starts the node too, so such a node fails the launcher's probe, in
+`--describe-only` as in a launch
+([a failed probe](../talOS/launcher/README.md#when-a-binary-does-not-answer)),
+rather than running without the class. Hosting a
 second instance of a class the node already hosts is refused before
 construction and leaves the node usable.
 
