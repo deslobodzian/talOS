@@ -84,6 +84,13 @@ void CheckAcceptedConfig(const talos::config::RobotConfig& parsed) {
     }
   }
 
+  // [simulation] is the robot config's alone: no subsystem's table, where
+  // it would be a node parameter no simulator reads, carries it.
+  for (const auto& [name, devices] : parsed.subsystems) {
+    const auto* table = parsed.GetSubsystemTable(name);
+    EXPECT_FALSE(table != nullptr && table->contains("simulation")) << name;
+  }
+
   // A commissioned robot requires target coverage.
   if (c.commissioned) {
     ++g_counts.commissioned;
@@ -531,6 +538,7 @@ class ConfigGenerator {
       text += Line("commissioned", "true");
       if (Chance(20)) text += Line("require_target_coverage", "false");
     }
+    if (Chance(10)) text += "[simulation]\n" + Line("wheel_radius_m", "0.05");
     return text;
   }
 
@@ -543,6 +551,10 @@ class ConfigGenerator {
               Line("period_us", Chance(15)
                                     ? std::to_string(quarter + 1)
                                     : Pick({std::to_string(quarter), "5000"}));
+    }
+    if (Chance(3)) {
+      // The robot config's section in a subsystem's table.
+      text += prefix + ".simulation]\n" + Line("wheel_radius_m", "0.05");
     }
     if (s == 0 && Chance(5)) {
       // The motor cap and one past it, each motor with nothing else to

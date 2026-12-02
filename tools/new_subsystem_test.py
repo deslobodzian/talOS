@@ -158,9 +158,10 @@ class NewSubsystemTest(unittest.TestCase):
         framework = strings(
             r"\bkFrameworkSubsystemKeys\[\] = \{(.*?)\};")
         pairs = strings(r"\bkSections\[\] = \{(.*?)\};")
-        self.assertTrue(framework and pairs)
+        robot = strings(r"\bkRobotConfigSections\[\] = \{(.*?)\};")
+        self.assertTrue(framework and pairs and robot)
         self.assertEqual(new_subsystem.SUBSYSTEM_FILE_KEYS,
-                         {"subsystem", *framework, *pairs[::2]})
+                         {"subsystem", *framework, *pairs[::2], *robot})
 
     def test_plan_scaffolds_into_custom_robot_and_assigns_lowest_free_can_id(self):
         with tempfile.TemporaryDirectory() as root:

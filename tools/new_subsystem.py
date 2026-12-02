@@ -133,8 +133,9 @@ TELEOP_BUTTONS = range(3, 33)
 # talOS module's prefix (`@talos//talOS/teleop:node`).
 TELEOP_NODE = "//talOS/teleop:node"
 # Keys of a subsystem file that the framework reads or refuses
-# (talOS/configuration/config_parser.h: kFrameworkSubsystemKeys and
-# CheckSubsystemKeys' singular spellings), and its [subsystem] header. A
+# (talOS/configuration/config_parser.h: kFrameworkSubsystemKeys, the
+# singular spellings in kSections and the robot config's kRobotConfigSections),
+# and its [subsystem] header. A
 # position mechanism's parameter table is [<name>], so <name> cannot be one.
 # new_subsystem_test parses the header and fails when the two differ.
 SUBSYSTEM_FILE_KEYS = {
@@ -142,7 +143,7 @@ SUBSYSTEM_FILE_KEYS = {
     "motors", "sensors", "encoders", "digital_inputs", "digital_outputs",
     "analog_inputs", "pwm_outputs", "trajectories", "target", "motor",
     "sensor", "encoder", "digital_input", "digital_output", "analog_input",
-    "pwm_output", "trajectory",
+    "pwm_output", "trajectory", "simulation",
 }
 
 

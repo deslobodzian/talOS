@@ -312,8 +312,9 @@ struct RobotConfig {
 
 // The keys of a [subsystems.<name>] table the framework reads: config load,
 // the launcher, talOS/node (period_us, remap) and the devices layer. Every
-// other key is a parameter of some node (Node::param, param_of), which the
-// launcher checks against the keys the nodes' --describe probes report.
+// other key but those of detail::kRobotConfigSections, which config load
+// refuses there, is a parameter of some node (Node::param, param_of), which
+// the launcher checks against the keys the nodes' --describe probes report.
 inline constexpr std::string_view kFrameworkSubsystemKeys[] = {
     "node",        "critical",       "period_us",       "remap",
     "targets",     "teleop",         "motors",          "sensors",
@@ -345,6 +346,11 @@ inline constexpr std::pair<std::string_view, std::string_view> kSections[] = {
 static_assert(std::ranges::all_of(kSections, [](const auto& section) {
   return IsFrameworkSubsystemKey(section.second);
 }));
+
+// Sections of the robot config's top level that config load refuses in a
+// subsystem's table, where they would be node parameters nothing reads.
+// Kept in the header for tools/new_subsystem_test.py, as kSections is.
+inline constexpr std::string_view kRobotConfigSections[] = {"simulation"};
 
 // Read and parse one TOML file; every error names the file.
 toml::table ParseTomlFile(const std::string& path);

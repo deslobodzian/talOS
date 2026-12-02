@@ -453,8 +453,9 @@ subsystem file's `node`, so one set of subsystem files can serve two manifests
 addressed by name. A subsystem key the framework does not own
 (`config::kFrameworkSubsystemKeys`) is a node's parameter, so config load
 refuses only a framework section spelled in the singular (`target`, `motor`,
-`sensor`, ...) and a `remap` that is not a table, naming the key and its
-subsystem file (or `[subsystems.<name>]` in a single-file config). A node
+`sensor`, ...), a `remap` that is not a table and a `[simulation]` section
+(the robot config's, at its top level), naming the key and its subsystem
+file (or `[subsystems.<name>]` in a single-file config). A node
 declares its parameters by reading them in its constructor (`param`,
 `param_of`), which its `--describe` reports, and the launcher refuses a key
 no node read

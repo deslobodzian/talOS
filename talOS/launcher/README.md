@@ -218,7 +218,9 @@ Each node's describe also lists every parameter key its constructor read with
 `param` or `param_of`, set or not
 ([introspection](../introspection/README.md#describe)). After phase one the
 launcher checks every subsystem table against them (`LintParameterKeys`): a
-key that is not a framework key (`config::kFrameworkSubsystemKeys`) and that
+key that is not a framework key (`config::kFrameworkSubsystemKeys`; config
+load has already refused `[simulation]` there,
+[configuration](../../ARCHITECTURE.md#configuration)) and that
 no node read is an error naming the subsystem, the key as `param` names it
 (`detector.sigma`, `geometry.modules[0].x_m`), the files that set it and,
 when one is close, the nearest key a node read there, one error per key with

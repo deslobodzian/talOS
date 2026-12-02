@@ -834,6 +834,64 @@ TEST_F(ManifestTest, RefusesASingularSectionNamingTheKeyAndFile) {
                std::invalid_argument);
 }
 
+// [simulation] is the robot config's: in a subsystem's table it would be a
+// node parameter that no simulator reads (the MuJoCo gateway then says the
+// config sets no robot model). Refused naming the file (or table) that sets
+// it and saying where it belongs, in a subsystem file, its [subsystem]
+// header, its defaults file and the single-file form; the robot config's own
+// [simulation] still loads.
+// REQ-CONTRACT-10
+TEST_F(ManifestTest, RefusesSimulationInASubsystemNamingTheFile) {
+  Write("robot.toml",
+        "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n");
+  const auto expect_refused = [this](const std::string& file) {
+    try {
+      ParseRobotConfig(Robot());
+      ADD_FAILURE() << "a [simulation] section in " << file << " was accepted";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      EXPECT_NE(what.find(file), std::string::npos) << what;
+      EXPECT_NE(what.find("[simulation]"), std::string::npos) << what;
+      EXPECT_NE(what.find("robot config"), std::string::npos) << what;
+    }
+  };
+  constexpr std::string_view kPose = "x_m = 1.0\ny_m = 2.0\nyaw_rad = 0.0\n";
+  for (const std::string& section :
+       {std::string("[simulation]\nwheel_radius_m = 0.05\n"),
+        std::string("[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"),
+        "[simulation.start_pose]\n" + std::string(kPose)}) {
+    Write("subsystems/arm.toml", "[subsystem]\nname = \"arm\"\n" + section);
+    expect_refused("subsystems/arm.toml");
+  }
+  Write("subsystems/arm.toml",
+        "[subsystem]\nname = \"arm\"\n"
+        "[subsystem.simulation]\nwheel_radius_m = 0.05\n");
+  expect_refused("subsystems/arm.toml");
+  Write("subsystems/arm.toml",
+        "[subsystem]\nname = \"arm\"\ndefaults = \"base.toml\"\n");
+  Write("subsystems/base.toml",
+        "[simulation.start_pose]\n" + std::string(kPose));
+  expect_refused("subsystems/base.toml");
+  try {
+    ParseRobotConfigString("[subsystems.arm.simulation.start_pose]\n" +
+                           std::string(kPose) + std::string(kMotor));
+    ADD_FAILURE() << "a [simulation] section in [subsystems.arm] was accepted";
+  } catch (const std::invalid_argument& error) {
+    const std::string what = error.what();
+    EXPECT_NE(what.find("[subsystems.arm]"), std::string::npos) << what;
+    EXPECT_NE(what.find("robot config"), std::string::npos) << what;
+  }
+  // The robot config's own [simulation] loads, in either layout.
+  Write("subsystems/arm.toml", "[subsystem]\nname = \"arm\"\n");
+  Write("robot.toml",
+        "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n"
+        "[simulation.start_pose]\n" +
+            std::string(kPose));
+  EXPECT_DOUBLE_EQ(ParseRobotConfig(Robot()).simulation.start_pose->x_m, 1.0);
+  EXPECT_NO_THROW(ParseRobotConfigString(
+      "[simulation.start_pose]\n" + std::string(kPose) + std::string(kMotor)));
+}
+
 // A `remap` that is not a table would remap nothing, silently: the node
 // reads its entries only from a table. Refused naming the key and the file
 // (or table) that sets it, in a subsystem file, its [subsystem] header, its

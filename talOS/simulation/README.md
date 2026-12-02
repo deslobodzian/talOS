@@ -184,7 +184,8 @@ Physics-only flags (all values must be finite; supplying any without
 
 Nominal wheel radius, swerve module coordinates, mechanical end-of-travel hard
 stops, battery sag, chassis mass/traction dynamics, per-mechanism inertia and
-the start pose come from the optional top-level `[simulation]` table
+the start pose come from the optional top-level `[simulation]` table of the
+robot config (config load refuses one in a subsystem)
 (`wheel_radius_m`, `[[simulation.swerve_modules]]`, `[[simulation.hard_stops]]`,
 `[simulation.battery]`, `[simulation.chassis]`, `[[simulation.mechanisms]]`
 and `[simulation.start_pose]`), falling back to `0.0508` m, ±0.30 m name
