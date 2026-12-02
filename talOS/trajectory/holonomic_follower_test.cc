@@ -296,17 +296,43 @@ TEST(HolonomicFollowerTest, PidTermsFromKnownErrors) {
 }
 
 // Guards: robot-relative output is the field command seen from the
-// measured heading.
+// measured heading, not from the reference heading. Each row's reference
+// heading differs from the measured one, so rotating by the reference
+// gives the field command unrotated.
+// REQ-DEV-15
 TEST(HolonomicFollowerTest, RobotFrameRotatesByMeasuredHeading) {
-  HolonomicFollower follower(
-      FollowerConfig{.translation = {.kp = 1.0}, .heading = {.kp = 0.0}});
-  // 1 m behind the reference in x: field command +1 m/s in x. Facing +y,
-  // that is to the robot's right (-y).
-  const FollowerOutput out = follower.step(
-      AtOrigin(std::numbers::pi / 2), 0, MakePose(-1, 0, std::numbers::pi / 2),
-      0, SpeedsFrame::kRobot);
-  EXPECT_NEAR(out.speeds.vx_mps, 0.0, 1e-12);
-  EXPECT_NEAR(out.speeds.vy_mps, -1.0, 1e-12);
+  struct Row {
+    double measured_x_m;
+    double measured_y_m;
+    double measured_heading_rad;
+    double vx_mps;
+    double vy_mps;
+  };
+  // Reference pose (0, 0, 0), translation kp 1: the field command is
+  // (-x, -y). Robot frame: vx = fx cos(h) + fy sin(h),
+  // vy = -fx sin(h) + fy cos(h), h the measured heading.
+  const Row rows[] = {
+      // Field (1, 0), facing +y (h = pi/2): to the robot's right, (0, -1).
+      {-1, 0, std::numbers::pi / 2, 0.0, -1.0},
+      // Field (1, 2), h = 3 pi / 4 (cos -sqrt(2)/2, sin sqrt(2)/2):
+      // vx = -sqrt(2)/2 + 2 sqrt(2)/2 = sqrt(2)/2,
+      // vy = -sqrt(2)/2 - 2 sqrt(2)/2 = -3 sqrt(2)/2.
+      {-1, -2, 3 * std::numbers::pi / 4, std::numbers::sqrt2 / 2,
+       -3 * std::numbers::sqrt2 / 2},
+  };
+  for (const Row& row : rows) {
+    HolonomicFollower follower(
+        FollowerConfig{.translation = {.kp = 1.0}, .heading = {.kp = 0.0}});
+    const FollowerOutput out = follower.step(
+        AtOrigin(0), 0,
+        MakePose(row.measured_x_m, row.measured_y_m, row.measured_heading_rad),
+        0, SpeedsFrame::kRobot);
+    ASSERT_TRUE(out.valid);
+    EXPECT_NEAR(out.speeds.vx_mps, row.vx_mps, 1e-12)
+        << row.measured_heading_rad;
+    EXPECT_NEAR(out.speeds.vy_mps, row.vy_mps, 1e-12)
+        << row.measured_heading_rad;
+  }
 }
 
 // Guards: heading error is taken the short way across +-pi.
