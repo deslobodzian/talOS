@@ -2,8 +2,10 @@
 
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <functional>
+#include <optional>
 #include <string>
 
 #include "../protocol/udp.h"
@@ -23,8 +25,9 @@ struct PeerContact {
   uint16_t mismatched_version{};
 };
 
-// The newest command the last Tick decoded, accepted or not; present is
-// false when it decoded none.
+// The command the last Tick handed the gateway to apply, accepted or not:
+// the newest it decoded that does not fail the gateway's identity check, else
+// the newest it decoded; present is false when it decoded none.
 struct DrainedCommand {
   bool present{false};
   bool accepted{false};
@@ -117,12 +120,26 @@ class Endpoint {
       return ack_status == protocol::UdpStatus::kSocketError &&
              protocol::SendErrorNeedsNewSocket(last_send_error_);
     };
-    // Only the newest command of the drained batch reaches the gateway: after
-    // a stall the socket holds a backlog, and applying each queued command
-    // would replay superseded demands back-to-back as CAN bursts.
+    // Only the newest command of the drained batch that Accept could take
+    // reaches the gateway to be applied: after a stall the socket holds a
+    // backlog, and applying each queued command would replay superseded
+    // demands back-to-back as CAN bursts. A frame Accept refuses on its
+    // identity (RefusedOnIdentity) never takes that place, whatever its
+    // sequence, so a stray or forged datagram cannot displace the bridge's
+    // command; one the highest sequence alone would have picked is still
+    // shown to Accept first, which counts it and changes nothing else.
+    // Refused frames never advance the gateway's sequence memory either
+    // (Accept records a sequence only on acceptance).
     bool have_command = false;
     uint64_t command_sequence = 0;
     Command newest;
+    bool have_refused = false;
+    uint64_t refused_sequence = 0;
+    Command refused;
+    bool have_highest = false;
+    uint64_t highest_sequence = 0;
+    bool highest_refused = false;
+    std::optional<CommandIdentity> identity;
     last_receive_status_ = protocol::UdpStatus::kOk;
     last_receive_error_ = 0;
     for (int i = 0; i < kReceiveBudget; ++i) {
@@ -227,19 +244,46 @@ class Endpoint {
       }
 
       if (frame.header.type != protocol::FrameType::kHardwareCommand) continue;
-      if (have_command && frame.header.sequence <= command_sequence) continue;
+      const uint64_t sequence = frame.header.sequence;
       Command command;
-      if (Decode({frame.payload, frame.payload_size}, command)) {
-        contact_.command_us = now_us;
+      if (!Decode({frame.payload, frame.payload_size}, command)) {
+        // Refused before Accept could see it: still a refused command,
+        // unless a decoded one of a higher or equal sequence came first.
+        if (!have_highest || sequence > highest_sequence)
+          gateway_.CountUndecodableCommand();
+        continue;
+      }
+      contact_.command_us = now_us;
+      if (!identity) identity = CurrentIdentity();
+      const bool refused_on_identity =
+          RefusedOnIdentity(command, *identity, now_us);
+      // The highest sequence of any decoded command, the first received of
+      // equal ones: whether it was refused decides the count.
+      if (!have_highest || sequence > highest_sequence) {
+        have_highest = true;
+        highest_sequence = sequence;
+        highest_refused = refused_on_identity;
+      }
+      if (refused_on_identity) {
+        if (!have_refused || sequence > refused_sequence) {
+          refused = command;
+          have_refused = true;
+          refused_sequence = sequence;
+        }
+      } else if (!have_command || sequence > command_sequence) {
         newest = command;
         have_command = true;
-        command_sequence = frame.header.sequence;
-      } else {
-        // Refused before Accept could see it: still a refused command.
-        gateway_.CountUndecodableCommand();
+        command_sequence = sequence;
       }
     }
     drained_ = {};
+    // Before the applied one, so Accept judges it in the same gateway state
+    // the highest-sequence rule alone would have.
+    if (have_highest && highest_refused) {
+      drained_.present = true;
+      drained_.observed_time_us = refused.observed_time_us;
+      drained_.accepted = gateway_.Accept(refused, refused_sequence, now_us);
+    }
     if (have_command) {
       drained_.present = true;
       drained_.observed_time_us = newest.observed_time_us;
@@ -271,6 +315,36 @@ class Endpoint {
   }
 
  private:
+  // What a command must match before Gateway::Accept looks further.
+  struct CommandIdentity {
+    uint64_t config_id{}, boot_id{}, epoch{}, sample_time_us{};
+    std::size_t motor_count{};
+    uint64_t command_timeout_us{};
+  };
+  CommandIdentity CurrentIdentity() const {
+    const auto state = gateway_.snapshot();
+    return {state.config_id,
+            state.boot_id,
+            state.epoch,
+            state.sample_time_us,
+            gateway_.config().motors.size(),
+            gateway_.config().command_timeout_us};
+  }
+  // True only for a command Gateway::Accept refuses whatever else holds: it
+  // fails a term of Accept's identity check (another configuration, boot,
+  // epoch or manifest size, an observation newer than the State published,
+  // or one at least command_timeout_us old at `now_us`, which Accept's clock
+  // is never behind). A configure finishing within the Tick advances the
+  // epoch, which no command of that Tick can carry, so judging against the
+  // identity of the Tick's first command refuses nothing Accept would take.
+  static bool RefusedOnIdentity(const Command& c, const CommandIdentity& id,
+                                uint64_t now_us) {
+    return c.config_id != id.config_id || c.boot_id != id.boot_id ||
+           c.epoch != id.epoch || c.count != id.motor_count ||
+           c.observed_time_us > id.sample_time_us ||
+           (c.observed_time_us <= now_us &&
+            now_us - c.observed_time_us >= id.command_timeout_us);
+  }
   // The UDP peer assigns outgoing sequences; ACK is a frame type, so every
   // frame goes out with no header flags.
   protocol::UdpStatus Send(protocol::FrameType type, uint64_t now_us,

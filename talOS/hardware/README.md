@@ -495,12 +495,21 @@ Native C++ object layout is never the network format. The payload limit is
 buffer are both sized from that constant.
 
 Each `Endpoint::Tick` drains a bounded batch of frames and hands the gateway
-only the highest-sequence command among them: superseded commands queued while
-the RoboRIO loop stalled are skipped, not applied back-to-back on the CAN bus,
-and are not counted as rejected. `Endpoint::drained()` reports that command
-(its `observed_time_us` and whether `Gateway::Accept` took it), or none when
-the Tick decoded no command; the RoboRIO program ages it for its
-[latency line](#roborio).
+to apply only the highest-sequence command among those that do not fail
+`Gateway::Accept`'s identity check (another configuration id, boot id, epoch
+or motor count, an observation newer than the gateway's last State, or one
+`command_timeout_us` old): superseded commands queued while the RoboRIO loop
+stalled are skipped, not applied back-to-back on the CAN bus, and are not
+counted as rejected. A frame that fails the identity check never displaces
+one that passes, whatever its sequence, and, refused, never advances the
+gateway's sequence memory, so a stray or forged datagram changes neither
+which command of its tick is applied nor whether a later one is. When the
+highest sequence of the batch is such a frame, `Accept` is also shown it,
+before the one to apply, and counts it as refused.
+`Endpoint::drained()` reports the command handed over to apply (its
+`observed_time_us` and whether `Gateway::Accept` took it), else that refused
+one, or none when the Tick decoded no command; the RoboRIO program ages it
+for its [latency line](#roborio).
 
 The gateway publishes its configuration ID, boot ID, control epoch, monotonic
 poll timestamp, last accepted command sequence, the echo of the last clock

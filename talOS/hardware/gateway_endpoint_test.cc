@@ -18,7 +18,10 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <limits>
+#include <memory>
 #include <optional>
+#include <random>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -989,6 +992,184 @@ TEST(Endpoint, AppliesOnlyTheNewestQueuedCommand) {
     }
     return HasFailure();
   }));
+}
+
+// A command frame the gateway refuses on identity (another boot,
+// configuration, epoch or manifest size, an observation of a State it never
+// published, or one already older than the command timeout) changes neither
+// which command of its tick is applied, whatever its sequence, nor whether
+// any later command is. Differential, over generated batches: one gateway
+// drains each batch whole, a twin drains only the bridge's frames, and
+// every output, sequence, epoch and acceptance must match; the refused frame
+// the highest-sequence rule alone would pick is still counted.
+// REQ-SAFE-17
+TEST(Endpoint, RefusedCommandFramesChangeNoAppliedCommand) {
+  struct Link {
+    FakeBackend backend;
+    Gateway gateway{backend, 3016};
+    Endpoint endpoint{gateway};
+    Companion companion;
+  };
+  uint64_t now_us = 1000000;
+  const auto make_link = [&] {
+    auto link = std::make_unique<Link>();
+    EXPECT_TRUE(link->gateway.Reconfigure(SwerveConfig(true)));
+    EXPECT_TRUE(link->companion.Connect(link->endpoint));
+    EXPECT_EQ(link->endpoint.Tick(now_us, true), protocol::UdpStatus::kOk);
+    return link;
+  };
+  auto junk = make_link();
+  auto clean = make_link();
+  ASSERT_FALSE(HasFailure());
+  struct Frame {
+    uint64_t sequence;
+    Command command;
+    bool from_bridge;  // Else refused on identity.
+  };
+  std::mt19937_64 random{0x5ec3};  // Fixed: a failing batch reproduces.
+  uint64_t next_sequence = 1;
+  int judged = 0;
+  for (int batch = 0; judged < 200 && batch < 400; ++batch) {
+    now_us += 5000;
+    const bool enabled = random() % 8 != 0;
+    const auto valid = Request(clean->gateway);
+    ASSERT_EQ(valid, Request(junk->gateway)) << "batch " << batch;
+    const uint64_t timeout_us = clean->gateway.config().command_timeout_us;
+    std::vector<Frame> frames;
+    const int valid_count = static_cast<int>(random() % 4);
+    const int junk_count = static_cast<int>(random() % 4);
+    for (int i = 0; i < valid_count; ++i) {
+      Frame frame{next_sequence++, valid, true};
+      frame.command.motors[0].demand = 0.001 * (1 + ((batch * 4) + i) % 1000);
+      frames.push_back(frame);
+    }
+    for (int i = 0; i < junk_count; ++i) {
+      Frame frame{0, valid, false};
+      auto& c = frame.command;
+      c.motors[0].demand = -0.5;
+      switch (random() % 7) {
+        case 0:
+          c.boot_id += 1 + random() % 1000;
+          break;
+        case 1:
+          c.config_id ^= 1 + random() % 1000;
+          break;
+        case 2:
+          // Past any epoch the tick itself can start (an enable edge).
+          c.epoch += 1000 + random() % 1000;
+          break;
+        case 3:
+          c.epoch = c.epoch > 0 ? c.epoch - 1 : c.epoch + 1;
+          break;
+        case 4:
+          c.count = static_cast<uint16_t>(c.count - 1);
+          break;
+        case 5:
+          // Newer than the State the tick publishes at now_us.
+          c.observed_time_us = now_us + 1 + random() % 1000;
+          break;
+        default:
+          c.observed_time_us = now_us - timeout_us;
+          break;
+      }
+      switch (random() % 3) {
+        case 0:
+          frame.sequence = std::numeric_limits<uint64_t>::max();
+          break;
+        case 1:
+          frame.sequence = next_sequence + random() % 1000;
+          break;
+        default:
+          frame.sequence = random();
+          break;
+      }
+      frames.push_back(frame);
+    }
+    std::shuffle(frames.begin(), frames.end(), random);
+    // What the highest-sequence rule alone picks (the first received of
+    // equal sequences): a refused frame it picks is still counted.
+    const Frame* picked = nullptr;
+    for (const auto& frame : frames) {
+      if (picked == nullptr || frame.sequence > picked->sequence)
+        picked = &frame;
+    }
+    const auto send = [&](Link& link, const Frame& frame) {
+      std::array<uint8_t, kMaxCommandSize> bytes{};
+      const auto size = Encode(frame.command, bytes);
+      ASSERT_GT(size, 0u);
+      link.companion.set_next_send_sequence(frame.sequence);
+      ASSERT_EQ(link.companion.SendFrame(protocol::FrameType::kHardwareCommand,
+                                         protocol::kFlagNone, now_us,
+                                         bytes.data(), size),
+                protocol::UdpStatus::kOk);
+    };
+    const auto received = [](const Link& link) {
+      return link.endpoint.udp_stats().received_frames;
+    };
+    const uint64_t junk_received = received(*junk);
+    const uint64_t clean_received = received(*clean);
+    const uint64_t junk_rejected =
+        junk->gateway.snapshot().counters.rejected_command_count;
+    const uint64_t clean_rejected =
+        clean->gateway.snapshot().counters.rejected_command_count;
+    for (const auto& frame : frames) {
+      send(*junk, frame);
+      if (frame.from_bridge) send(*clean, frame);
+    }
+    ASSERT_FALSE(HasFailure());
+    EXPECT_EQ(junk->endpoint.Tick(now_us, enabled), protocol::UdpStatus::kOk);
+    EXPECT_EQ(clean->endpoint.Tick(now_us, enabled), protocol::UdpStatus::kOk);
+    for (Link* link : {junk.get(), clean.get()}) {
+      protocol::DecodedFrame state;
+      while (link->companion.TryReceive(&state) !=
+             protocol::UdpStatus::kWouldBlock) {
+      }
+    }
+    if (received(*junk) - junk_received != frames.size() ||
+        received(*clean) - clean_received !=
+            static_cast<uint64_t>(valid_count)) {
+      // A batch split across ticks proves nothing, and the twins have now
+      // drained different frames: start both over.
+      junk = make_link();
+      clean = make_link();
+      continue;
+    }
+    ++judged;
+    EXPECT_EQ(junk->backend.applied, clean->backend.applied)
+        << "batch " << batch;
+    EXPECT_EQ(junk->backend.last_requests, clean->backend.last_requests)
+        << "batch " << batch;
+    const auto junk_state = junk->gateway.snapshot();
+    const auto clean_state = clean->gateway.snapshot();
+    EXPECT_EQ(junk_state.last_command_sequence,
+              clean_state.last_command_sequence)
+        << "batch " << batch;
+    EXPECT_EQ(junk_state.epoch, clean_state.epoch) << "batch " << batch;
+    EXPECT_EQ(junk_state.flags & kCommandActive,
+              clean_state.flags & kCommandActive)
+        << "batch " << batch;
+    EXPECT_EQ(junk->endpoint.drained().accepted,
+              clean->endpoint.drained().accepted)
+        << "batch " << batch;
+    // Every command here drives, so each one shown to Accept and refused is
+    // counted: the refused frame the highest sequence picks, as before, and
+    // then the newest of the bridge's frames if they pass the identity check
+    // (their epoch is still the gateway's) and Accept refuses them.
+    const bool bridge_refused =
+        valid_count > 0 && !clean->endpoint.drained().accepted;
+    const uint64_t clean_counted =
+        clean_state.counters.rejected_command_count - clean_rejected;
+    EXPECT_EQ(clean_counted, bridge_refused ? 1u : 0u) << "batch " << batch;
+    const uint64_t junk_counted =
+        picked != nullptr && !picked->from_bridge
+            ? 1 + (bridge_refused && valid.epoch == clean_state.epoch ? 1 : 0)
+            : clean_counted;
+    EXPECT_EQ(junk_state.counters.rejected_command_count - junk_rejected,
+              junk_counted)
+        << "batch " << batch;
+    if (HasFailure()) return;
+  }
+  EXPECT_EQ(judged, 200);
 }
 
 // The RoboRIO's latency line ages each drained command's observation on the
