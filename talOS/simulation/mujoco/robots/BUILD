@@ -93,7 +93,9 @@ py_test(
 )
 
 # REQ-DEV-41: each example model assembles on the flat carpet and the 2026
-# field, binds every motor its parameters name, carries a scripted-shooter
+# field, binds every motor its parameters name, gives each motor's joint the
+# inertia worked by hand from its parameters (its parts about the axis plus
+# gear² × rotor inertia), carries a scripted-shooter
 # contract the shooter accepts, launches clear of itself, closes each beam
 # on a piece in its path, and rests still with its beams open and only its
 # wheels on the carpet; the shooter rig feeds every preload to its inlet.
