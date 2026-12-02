@@ -1016,19 +1016,16 @@ TEST(HardwareNodeTest, PublishesBridgeStatus) {
             0b01u);
   EXPECT_EQ(node.Status(1001000).commands_sent_count(), 1u);
 
-  // Every 20 ms of bridge time, not every tick: the last publication was the
-  // first tick at 999000.
-  EXPECT_FALSE(status_sub.read().has_value());
-  node.Tick(1018999);
-  EXPECT_FALSE(status_sub.read().has_value());
-  node.Tick(1019000);
+  // A later publication carries the status of its own tick, not the first
+  // one's. Its cadence is PublishesStatusAt50HzWithConvergedClockOffset's.
+  node.Tick(1020000);
   published = status_sub.read();
   ASSERT_TRUE(published.has_value());
   const bridge::BridgeStatus later = published.value_or(bridge::BridgeStatus{});
-  EXPECT_TRUE(later == node.Status(1019000));
-  // The drivetrain, quiet for 18 ms, is still inside its owner timeout.
+  EXPECT_TRUE(later == node.Status(1020000));
+  // The drivetrain, quiet for 19 ms, is still inside its owner timeout.
   EXPECT_EQ(later.timed_out_mask(), 0u);
-  EXPECT_EQ(later.state_age_us(), 19000u);
+  EXPECT_EQ(later.state_age_us(), 20000u);
   EXPECT_TRUE(later.configured());
 }
 
