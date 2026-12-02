@@ -191,10 +191,10 @@ talos_cc_node(
     ],
 )
 
-# Integration (REQ-SAFE-15, REQ-SAFE-22, REQ-OPS-20): replays the physical
-# bench's 65 ms CAN/feedback silence (RESET-3) and 410 ms link blackout hole
-# (RT-28) through sim_gateway --physics and hardware_node. Over 1 s: two real-
-# time launcher sessions (~1.5 s and ~2.2 s) over loopback UDP.
+# Integration (REQ-SAFE-14, REQ-SAFE-15, REQ-SAFE-22, REQ-OPS-20): replays the
+# physical bench's 65 ms CAN/feedback silence (RESET-3) and 410 ms link
+# blackout hole (RT-28) through sim_gateway --physics and hardware_node. Over
+# 1 s: two real-time launcher sessions (~1.5 s and ~2.2 s) over loopback UDP.
 py_test(
     name = "bench_faults_test",
     size = "small",
