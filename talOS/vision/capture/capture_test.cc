@@ -552,22 +552,26 @@ TEST(Capture, LinuxDisconnectReleasesDeviceAllowsSelfStopAndSetMode) {
   }
 }
 
-int64_t MonotonicNowNs() {
-  timespec now{};
-  clock_gettime(CLOCK_MONOTONIC, &now);
-  return static_cast<int64_t>(now.tv_sec) * 1'000'000'000LL + now.tv_nsec;
-}
-
 // What a dequeued buffer becomes: a frame of the driver's padded row stride
 // and pixels, stamped from the driver's monotonic timestamp (not the time the
 // capture thread dequeued it), or a counted drop when the driver flags the
-// buffer as errored. The driver's own frame sequence is not read: frames it
-// lost before the dequeue are not counted here.
+// buffer as errored. Each buffer's stamp is judged against a CLOCK_MONOTONIC
+// read made after its own dequeue and mapped onto the node clock read with
+// it; one whose stamp is after that read is still delivered, at the node
+// clock's reading, as a delivery stamp. The driver's own frame sequence is
+// not read: frames it lost before the dequeue are not counted here.
 TEST(Capture, LinuxDeliveredFrameKeepsDriverStrideStampAndCountsErrors) {
   constexpr uint32_t kStride = FakeV4L2State::kWidth + 16;  // Row padding.
   constexpr size_t kPaddedSize =
       static_cast<size_t>(kStride) * FakeV4L2State::kHeight;
-  constexpr int64_t kDriverAgeNs = 30'000'000;  // Stamped 30 ms before DQBUF.
+  // Every buffer carries the driver stamp 99.97 s. The monotonic clock reads
+  // 30 ms and 123 ns after it at the first two dequeues and 1 ns before it
+  // at the third; the node clock reads 200 s, 201 s and 202 s.
+  constexpr int64_t kDriverNs = 99'970'000'000;
+  constexpr int64_t kMonotonicNs[3] = {kDriverNs + 30'000'123,
+                                       kDriverNs + 30'000'123, kDriverNs - 1};
+  constexpr int64_t kNodeNs[3] = {200'000'000'000, 201'000'000'000,
+                                  202'000'000'000};
   CameraSourceConfig config;
   config.device_path = "/dev/fakevideo0";
   config.width = FakeV4L2State::kWidth;
@@ -590,26 +594,19 @@ TEST(Capture, LinuxDeliveredFrameKeepsDriverStrideStampAndCountsErrors) {
   });
   auto base_ioctl = sys.ioctl_fn;
   std::atomic<int> dequeues{0};
-  std::mutex stamp_mu;
-  std::vector<int64_t> driver_ns;  // Per delivered buffer.
   // NOLINTNEXTLINE(google-runtime-int): glibc ioctl request type
   sys.ioctl_fn = [&, base_ioctl](int fd, unsigned long req, void* arg) {
     if (req == VIDIOC_DQBUF) {
       auto* b = static_cast<v4l2_buffer*>(arg);
       const int n = dequeues.fetch_add(1);
-      const int64_t stamp = MonotonicNowNs() - kDriverAgeNs;
       b->index = 0;
       b->bytesused = kPaddedSize;
       b->flags =
           V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
       if (n == 1) b->flags |= V4L2_BUF_FLAG_ERROR;  // The second is errored.
-      b->timestamp.tv_sec = static_cast<time_t>(stamp / 1'000'000'000LL);
+      b->timestamp.tv_sec = static_cast<time_t>(kDriverNs / 1'000'000'000);
       b->timestamp.tv_usec =
-          static_cast<suseconds_t>(stamp % 1'000'000'000LL / 1'000LL);
-      if (n != 1) {
-        std::lock_guard lock(stamp_mu);
-        driver_ns.push_back(stamp / 1'000LL * 1'000LL);
-      }
+          static_cast<suseconds_t>(kDriverNs % 1'000'000'000 / 1'000);
       return 0;
     }
     const int result = base_ioctl(fd, req, arg);
@@ -622,6 +619,20 @@ TEST(Capture, LinuxDeliveredFrameKeepsDriverStrideStampAndCountsErrors) {
     }
     return result;
   };
+  // Both clocks are read on the capture thread, after each DQBUF.
+  std::atomic<int> clock_reads{0};
+  std::atomic<int> node_reads{0};
+  std::atomic<bool> other_clock_read{false};
+  sys.clock_gettime_fn = [&](clockid_t clock, timespec* now) {
+    if (clock != CLOCK_MONOTONIC) other_clock_read = true;
+    const int64_t ns = kMonotonicNs[std::min(clock_reads.fetch_add(1), 2)];
+    now->tv_sec = static_cast<time_t>(ns / 1'000'000'000);
+    now->tv_nsec = static_cast<decltype(now->tv_nsec)>(ns % 1'000'000'000);
+    return 0;
+  };
+  sys.node_now_ns_fn = [&] {
+    return kNodeNs[std::min(node_reads.fetch_add(1), 2)];
+  };
   sys.mmap_fn = [&](void*, size_t, int, int, int, off_t) -> void* {
     std::lock_guard lock(state.mu);
     ++state.active_mmaps;
@@ -630,7 +641,6 @@ TEST(Capture, LinuxDeliveredFrameKeepsDriverStrideStampAndCountsErrors) {
   struct Received {
     FrameMetadata metadata;
     std::vector<uint8_t> pixels;
-    int64_t callback_ns{0};
   };
   std::mutex mu;
   std::condition_variable cv;
@@ -638,8 +648,7 @@ TEST(Capture, LinuxDeliveredFrameKeepsDriverStrideStampAndCountsErrors) {
   auto source = CreateV4L2CameraSourceForTest(config, std::move(sys));
   source->SetFrameCallback([&](const Frame& frame) {
     Received r{frame.metadata(),
-               std::vector<uint8_t>(frame.data(), frame.data() + frame.size()),
-               MonotonicNowNs()};
+               std::vector<uint8_t>(frame.data(), frame.data() + frame.size())};
     {
       std::lock_guard lock(mu);
       received.push_back(std::move(r));
@@ -655,24 +664,29 @@ TEST(Capture, LinuxDeliveredFrameKeepsDriverStrideStampAndCountsErrors) {
   source->Stop();
 
   EXPECT_EQ(source->dropped_frames(), 1u);
-  std::lock_guard lock(stamp_mu);
-  ASSERT_EQ(driver_ns.size(), 2u);
+  EXPECT_EQ(clock_reads.load(), 3);
+  EXPECT_EQ(node_reads.load(), 3);
+  EXPECT_FALSE(other_clock_read.load());
+  std::lock_guard lock(mu);
+  ASSERT_EQ(received.size(), 2u);
   for (size_t i = 0; i < 2; ++i) {
     const Received& r = received[i];
     EXPECT_EQ(r.metadata.sequence_number, i);
     EXPECT_EQ(r.metadata.width, FakeV4L2State::kWidth);
     EXPECT_EQ(r.metadata.stride, kStride);
     EXPECT_EQ(r.pixels, padded);
-    EXPECT_EQ(r.metadata.raw_timestamp_ns, driver_ns[i]);
-    EXPECT_EQ(r.metadata.timestamp_kind, TimestampKind::kStartOfExposure);
     EXPECT_EQ(r.metadata.mapping_quality, TimestampMappingQuality::kEstimated);
-    // The node clock is CLOCK_MONOTONIC on Linux, so the mapped instant is the
-    // driver's stamp plus the few microseconds between the source's two clock
-    // reads: at least the stamp, and at least the driver's 30 ms before the
-    // callback ran.
-    EXPECT_GE(r.metadata.capture_time.nanos(), driver_ns[i]);
-    EXPECT_LE(r.metadata.capture_time.nanos(), r.callback_ns - kDriverAgeNs);
   }
+  // In the window: the driver's stamp, placed 30 ms and 123 ns before the
+  // node clock's reading.
+  EXPECT_EQ(received[0].metadata.raw_timestamp_ns, kDriverNs);
+  EXPECT_EQ(received[0].metadata.capture_time.nanos(), kNodeNs[0] - 30'000'123);
+  EXPECT_EQ(received[0].metadata.timestamp_kind,
+            TimestampKind::kStartOfExposure);
+  // 1 ns after the monotonic read: the two reads themselves.
+  EXPECT_EQ(received[1].metadata.raw_timestamp_ns, kMonotonicNs[2]);
+  EXPECT_EQ(received[1].metadata.capture_time.nanos(), kNodeNs[2]);
+  EXPECT_EQ(received[1].metadata.timestamp_kind, TimestampKind::kDelivery);
 }
 
 // FIELD-4 (no REQ row covers live capture modes yet): a live camera opens
