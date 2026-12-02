@@ -4860,6 +4860,127 @@ TEST(Gateway, RepeatedSendFailureRetriesAtTheRestoreBackoffRate) {
   }
 }
 
+// Drives every motor every 5 ms from `now` to `until` (inclusive) with motor
+// `failing`'s every send failing: restores start at 6, 261, 766 and 1771 ms
+// after `now`, and from 771 ms the backoff is at its 2 s ceiling.
+uint64_t FailSendsUntil(Gateway& g, FakeBackend& backend, uint16_t failing,
+                        uint64_t now, uint64_t until, uint64_t& sequence) {
+  backend.failing_motors = {failing};
+  for (; now <= until; now += 5000) {
+    g.Tick(now, true);
+    auto c = Request(g);
+    for (std::size_t i = 0; i < c.count; ++i)
+      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+    EXPECT_TRUE(g.Accept(c, ++sequence, now)) << now;
+  }
+  backend.failing_motors.clear();
+  return now;
+}
+
+// A motor whose restore backed off to 2 s, then recovered (restored, valid,
+// no send failing for more than kRestoreMaxBackoffUs after that restore
+// ended), fails afresh: one later send failure restores it on the next tick,
+// whether the robot was disabled meanwhile or its node only sent neutral.
+// REQ-SAFE-23: a device-local apply failure neutralizes only its motor chain
+TEST(Gateway, OneSendFailureLongAfterARecoveryRestoresAtOnce) {
+  for (const bool disable : {true, false}) {
+    SCOPED_TRACE(disable ? "disabled meanwhile" : "neutral meanwhile");
+    FakeBackend backend;
+    const auto config = SwerveConfig(true);
+    const uint16_t a = config.motors[0].id;
+    Gateway g{config, backend, 1};
+    uint64_t sequence = 0;
+    uint64_t now = FailSendsUntil(g, backend, a, 1000, 2001000, sequence);
+    ASSERT_EQ(g.restore_attempt_count(), 4u);
+    // The bus recovers while nothing drives the motor; its restore due at
+    // 3776 ms succeeds.
+    for (; now <= 10001000; now += 5000) {
+      g.Tick(now, !disable);
+      if (disable) continue;
+      auto c = Request(g);
+      for (std::size_t i = 0; i < c.count; ++i)
+        c.motors[i] = {c.motors[i].id, Mode::kNeutral, 0, 0};
+      ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+    }
+    ASSERT_EQ(g.restore_attempt_count(), 5u);
+    ASSERT_TRUE(g.snapshot().motors[0].valid);
+
+    // One transient failure of its first driving send.
+    g.Tick(now, true);
+    auto c = Request(g);
+    for (std::size_t i = 0; i < c.count; ++i)
+      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+    backend.failing_motors = {a};
+    ASSERT_TRUE(g.Accept(c, ++sequence, now));
+    EXPECT_FALSE(g.snapshot().motors[0].valid);
+    backend.failing_motors.clear();
+    now += 5000;
+    g.Tick(now, true);
+    EXPECT_EQ(g.restore_attempt_count(), 6u);
+    EXPECT_EQ(backend.restoring_ids, std::vector<uint16_t>{a});
+    now += 5000;
+    g.Tick(now, true);  // Restored, in a State read before it was.
+    now += 5000;
+    g.Tick(now, true);
+    EXPECT_TRUE(g.snapshot().motors[0].valid);
+    c = Request(g);
+    for (std::size_t i = 0; i < c.count; ++i)
+      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+    ASSERT_TRUE(g.Accept(c, ++sequence, now));
+    EXPECT_EQ(backend.last_requests[0].mode, Mode::kDutyCycle);
+  }
+}
+
+// Each device keeps its own restore backoff. With motor A's sends failing
+// and its restore backed off to 2 s (next due at 1771 ms), a CANcoder that
+// resets at 1001 ms is restored at once and alone; that restore fails and
+// the next starts 250 ms after it ended, not after A's 2 s, so the steer
+// motor on it drives again from 1266 ms. A's own restore stays where its
+// backoff put it, without the CANcoder.
+// REQ-SAFE-24
+TEST(Gateway, EachDeviceKeepsItsOwnRestoreBackoff) {
+  FakeBackend backend;
+  const auto config = SwerveConfig(true);
+  const uint16_t a = config.motors[0].id;
+  const auto steer = static_cast<std::size_t>(
+      std::find_if(config.motors.begin(), config.motors.end(),
+                   [](const auto& m) { return m.feedback_sensor_id == 9; }) -
+      config.motors.begin());
+  ASSERT_LT(steer, config.motors.size());
+  const uint16_t sensor = 9;
+  Gateway g{config, backend, 1};
+  uint64_t sequence = 0;
+  uint64_t now = FailSendsUntil(g, backend, a, 1000, 996000, sequence);
+  ASSERT_EQ(g.restore_attempt_count(), 3u);
+  backend.failing_motors = {a};
+  std::vector<std::pair<uint64_t, std::vector<uint16_t>>> starts;
+  for (; now <= 1801000; now += 5000) {
+    if (now == 1001000) {
+      backend.resets = {sensor};
+      backend.restore_ok = false;
+    }
+    if (now == 1011000) backend.restore_ok = true;
+    const auto restores = g.restore_attempt_count();
+    g.Tick(now, true);
+    if (g.restore_attempt_count() != restores)
+      starts.emplace_back(now, backend.restoring_ids);
+    if (now >= 1266000) EXPECT_TRUE(g.snapshot().motors[steer].valid) << now;
+    auto c = Request(g);
+    for (std::size_t i = 0; i < c.count; ++i)
+      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+    ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+    if (now >= 1266000) {
+      EXPECT_EQ(backend.last_requests[steer].mode, Mode::kDutyCycle) << now;
+    }
+  }
+  using Start = std::pair<uint64_t, std::vector<uint16_t>>;
+  EXPECT_EQ(starts, (std::vector<Start>{
+                        {1001000, {sensor}},
+                        {1006000 + Gateway::kRestoreInitialBackoffUs, {sensor}},
+                        {1771000, {a}},
+                    }));
+}
+
 // Only a genuinely global failure keeps invalidate + three-strike latch.
 // REQ-SAFE-23
 TEST(Gateway, EveryMotorOrOutputApplyFailureStillLatches) {
@@ -5368,9 +5489,9 @@ TEST(Gateway,
   EXPECT_EQ(g.last_command_expiry().accepted_us, 405000u);
 }
 
-// When a previous restore succeeds and empties `unavailable_`, backoff and
-// retry deadline reset so a later device-local apply failure on a healthy
-// motor starts its first restore immediately instead of waiting up to 2 s.
+// Another device's restore backoff, at 2 s when that device recovered, does
+// not carry over: a later device-local apply failure on a healthy motor
+// starts its first restore immediately instead of waiting up to 2 s.
 // REQ-SAFE-23, REQ-SAFE-24
 TEST(Gateway, DeviceLocalIsolationDoesNotInheritStaleRestoreBackoff) {
   FakeBackend backend;

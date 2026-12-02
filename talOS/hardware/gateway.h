@@ -120,8 +120,19 @@ class Backend {
 class Gateway {
  public:
   static constexpr uint32_t kConsecutiveApplyFailureLimit = 3;
+  // Each unavailable device has its own restore backoff: a device that
+  // becomes unavailable afresh (a reset, a first send failure, or a
+  // configure or restore leaving it unavailable) starts it at
+  // kRestoreInitialBackoffUs, and each failed restore of it, or repeat send
+  // failure, doubles it up to kRestoreMaxBackoffUs. A restore covers only
+  // the devices whose retry time has come.
   static constexpr uint64_t kRestoreInitialBackoffUs = 250000;
   static constexpr uint64_t kRestoreMaxBackoffUs = 2000000;
+  // A motor's send failure is a repeat (its restore waits out its backoff)
+  // when the motor was isolated for a failed send before, no driving send of
+  // it has gone out since, and its last restore ended less than this long
+  // ago; any other send failure is a first one, restored at once.
+  static constexpr uint64_t kRepeatSendFailureWindowUs = kRestoreMaxBackoffUs;
   // A rotor-feedback motor's valid position steps between samples by at most
   // this rotor speed over their interval plus kPositionJumpSlackUs; a larger
   // step is a reset (PollResets). Twice the fastest TalonFX motor's free
@@ -256,6 +267,11 @@ class Gateway {
   void PollResets();
   void FindPositionJumps(std::vector<uint16_t>& reset_ids);
   bool DeviceUnavailable(uint16_t id) const;
+  struct RestoreTimer;
+  RestoreTimer& RestoreTimerOf(uint16_t id);
+  // Adds `id` to the unavailable set afresh: its restore may start at
+  // `retry_at_us`, and its backoff starts over.
+  void MarkUnavailable(uint16_t id, uint64_t retry_at_us);
   // Marks motor `i`'s sample in this tick's State invalid and drops its
   // position reference.
   void MaskMotor(std::size_t i);
@@ -273,17 +289,26 @@ class Gateway {
   bool have_sequence_{false};
   bool healthy_{false};
   bool restoring_{false};
-  bool restore_waiting_{false};
-  bool unattempted_restore_{false};
-  uint64_t restore_retry_at_{};
   bool configuring_{false};
   Config pending_config_;
   FixedVector<uint16_t, kMaxMotors + kMaxSensors> unavailable_;
   FixedVector<uint16_t, kMaxMotors + kMaxSensors> restoring_ids_;
   // Motors isolated for a failed send (IsolateFailedMotors) with no driving
-  // send of them out since: one that fails again waits out the restore
-  // backoff before its next restore.
+  // send of them out since: one that fails again within
+  // kRepeatSendFailureWindowUs of its last restore's end waits out its
+  // restore backoff before its next restore.
   FixedVector<uint16_t, kMaxMotors> send_failed_;
+  // One device's restore schedule: when its next restore may start, the
+  // delay after that one if it leaves the device unavailable, and when its
+  // last restore ended.
+  struct RestoreTimer {
+    uint64_t retry_at_us{};
+    uint64_t backoff_us{kRestoreInitialBackoffUs};
+    uint64_t restored_at_us{};
+  };
+  // By configuration slot (motors, then CAN sensors), and one slot shared by
+  // any id the configuration does not name (RestoreTimerOf).
+  std::array<RestoreTimer, kMaxMotors + kMaxSensors + 1> restore_timers_{};
   std::array<MotorRequest, kMaxMotors> last_requests_{};
   // Per motor, the earliest observation time a command may drive it on: one
   // past the last State in which it could not drive (MayDrive false), the
@@ -305,7 +330,6 @@ class Gateway {
   uint64_t (*clock_)() = nullptr;
   uint64_t tick_us_{};  // This tick's `now`, before its Backend::Read began.
   uint64_t read_us_{};  // When this tick's Backend::Read returned.
-  uint64_t restore_backoff_us_{kRestoreInitialBackoffUs};
   uint32_t restore_attempt_count_{};
   uint32_t consecutive_apply_failures_{};
   uint64_t accepted_at_{}, observed_at_{};

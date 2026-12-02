@@ -708,7 +708,14 @@ observations up to the last State that masked the affected motors cannot
 authorize them after recovery.
 `PollRestore()` never blocks: Phoenix reapplies only the affected device chain
 on a worker while ticks, state publication and unrelated outputs continue.
-Failed devices retry after 250 ms, doubling to 2 s. The gateway masks the chain
+Each unavailable device has its own restore backoff
+(`Gateway::kRestoreInitialBackoffUs`, 250 ms, doubling to
+`kRestoreMaxBackoffUs`, 2 s): a device made unavailable afresh (a reset, a
+first send failure, a configure or a restore that leaves it unavailable)
+starts it over, whatever another device's backoff is, a reset or a first
+send failure restoring it at once; each failed restore of it doubles it. One
+restore runs at a time and covers only the unavailable devices whose retry
+time has come; the others stay masked until theirs. The gateway masks the chain
 (`RestoredWith`, `feedback.h`, and any listed CAN sensor) in every State read
 until its restore ends, including the State of the tick in which `PollRestore`
 reports the end, since that State was read before the poll, whatever the
@@ -723,12 +730,13 @@ Accept publishes no valid motion sample: total loss, below, judged there
 too), and restore re-applies the chain's config, at once after the first
 failure, before a fresh command retries the send. A motor that keeps failing
 (a send fails again, neutral or driving, before a driving send of it goes
-out) is re-isolated on that retry and restored again only after the restore
-backoff (250 ms, doubling to 2 s, kept until a new unavailable device or
-reset starts it over), without a global fault; repeat failures do not count
-as `apply_failure_count`, and the motor is invalid in every State but those
-read between a restore's end and the next send's failure, its demands
-counting in `neutralized_motor_count`.
+out and less than `Gateway::kRepeatSendFailureWindowUs`, 2 s, after its last
+restore ended) is re-isolated on that retry and restored again only after its
+backoff, which doubles, without a global fault; a failure after a driving
+send went out, or 2 s or more after its restore ended, is a first failure
+again. Repeat failures do not count as `apply_failure_count`, and the motor
+is invalid in every State but those read between a restore's end and the
+next send's failure, its demands counting in `neutralized_motor_count`.
 
 Fault scope: stale motor current/voltage zeroes the effort fields but keeps the
 sample valid; an invalid RIO encoder invalidates only that sample. A motor's or
