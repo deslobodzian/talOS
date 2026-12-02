@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <numbers>
 #include <vector>
 
 #include "talOS/node/allocation_probe.h"
@@ -66,31 +67,47 @@ TEST(LocalizationTest, ReprojectionErrorCalculation) {
       1e-4);
 }
 
+// Guards: the robot's field pose composes the tag's field pose, the
+// observation and the camera mount in that order, with every rotation
+// applied (T_field_robot = T_field_tag * T_camera_tag^-1 * T_robot_camera^-1).
 TEST(LocalizationTest, RobotFieldPoseWithMountingOffset) {
+  constexpr double kPi = std::numbers::pi;
+  // Tag 5 at field (10, 5, 0.5), its face (+x) pointing back along -x.
   FieldLayout layout;
-  layout.SetTagPose(
-      5, talos::geometry::SE3<double>(talos::geometry::SO3<double>::Identity(),
-                                      Eigen::Vector3d(10.0, 5.0, 0.0)));
+  layout.SetTagPose(5, talos::geometry::SE3<double>(
+                           talos::geometry::SO3<double>(
+                               Eigen::AngleAxisd(kPi, Eigen::Vector3d::UnitZ())
+                                   .toRotationMatrix()),
+                           Eigen::Vector3d(10.0, 5.0, 0.5)));
+  // Camera 0.5 m ahead of and 0.2 m left of the robot centre, looking out
+  // the robot's left side (yaw +pi/2).
+  const CameraMounting mount =
+      CameraMounting::FromExtrinsics(0.5, 0.2, 0.0, 0.0, 0.0, kPi / 2);
+  // The robot at (7.8, 5.5) facing -y (yaw -pi/2): the mount offset turns
+  // into field (+0.2, -0.5), so the camera is at (8.0, 5.0, 0) looking
+  // along +x. The tag is (2, 0, 0.5) ahead of it in the field: in the
+  // optical frame (+x right = field -y, +y down = field -z, +z forward =
+  // field +x) that is (0, -0.5, 2). The tag's axes in the optical frame:
+  // +x (field -x, backward) = (0, 0, -1), +y (field -y, right) = (1, 0, 0),
+  // +z (up) = (0, -1, 0); those are the rotation's columns.
+  Eigen::Matrix3d r_camera_tag;
+  r_camera_tag << 0, 1, 0, 0, 0, -1, -1, 0, 0;
+  const talos::geometry::SE3<double> T_camera_tag(
+      talos::geometry::SO3<double>(r_camera_tag),
+      Eigen::Vector3d(0.0, -0.5, 2.0));
 
-  // Camera mounted 0.5m in front of robot center: T_robot_camera = (0.5, 0.0,
-  // 0.0)
-  CameraMounting mount = CameraMounting::FromOpticalTransform(
-      talos::geometry::SE3<double>(talos::geometry::SO3<double>::Identity(),
-                                   Eigen::Vector3d(0.5, 0.0, 0.0)));
-
-  // Tag observed at (0.0, 0.0, 2.0) relative to camera
-  talos::geometry::SE3<double> T_camera_tag(
-      talos::geometry::SO3<double>::Identity(), Eigen::Vector3d(0.0, 0.0, 2.0));
-
-  RobotPoseEstimate res =
+  const RobotPoseEstimate res =
       ComputeRobotFieldPose(5, 0, T_camera_tag, mount, layout, 0.2, 0.05);
 
-  ASSERT_TRUE(res.validity.valid);
-  // T_field_robot = T_field_tag * T_camera_tag^-1 * T_robot_cam^-1
-  // translation = (10, 5, 0) + (0, 0, -2) + (-0.5, 0, 0) = (9.5, 5.0, -2.0)
-  EXPECT_NEAR(res.T_field_robot.translation().x(), 9.5, 1e-6);
-  EXPECT_NEAR(res.T_field_robot.translation().y(), 5.0, 1e-6);
-  EXPECT_NEAR(res.T_field_robot.translation().z(), -2.0, 1e-6);
+  ASSERT_TRUE(res.validity.valid) << res.validity.message;
+  EXPECT_NEAR(res.T_field_robot.translation().x(), 7.8, 1e-9);
+  EXPECT_NEAR(res.T_field_robot.translation().y(), 5.5, 1e-9);
+  EXPECT_NEAR(res.T_field_robot.translation().z(), 0.0, 1e-9);
+  const Eigen::Matrix3d expected_rotation =
+      Eigen::AngleAxisd(-kPi / 2, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  EXPECT_LT((res.T_field_robot.rotation().rotationMatrix() - expected_rotation)
+                .norm(),
+            1e-9);
 }
 
 TEST(LocalizationTest, ValidityRejections) {
