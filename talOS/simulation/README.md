@@ -68,7 +68,9 @@ up and time its own actions from the same instant. Under `--sim
 --start-sim-gateway`, the launcher passes
 `--schedule-start-file <session_dir>/sim_schedule_start` automatically (unless
 `--sim-gateway-arg` already supplies `--schedule-start-file`) and writes it
-once every non-observer member's loop has started
+once the gateway's loop and every other running member's loop have started,
+observers included (only the Studio bridge never delays it, and a member that
+exited delays it only while a restart that is not quarantined is pending)
 ([launcher](../launcher/README.md#lightweight-simulation-gateway)). Until the
 file exists and its time arrives, the gateway holds the schedules' time-zero
 state (first mode phase, time-0 joystick and fault events). Content that is not a non-negative integer
