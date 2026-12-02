@@ -29,7 +29,8 @@
 # `bazel test //<robot>/...`, as the robot's README says: its manifest
 # sync and graph tests, the mechanism's node test and its bundle, built;
 # then tools/trace.py --check on the copy, the robot's package-scope row
-# included.
+# included, under $TALOS_PYTHON when it is set (an interpreter path), else
+# `python3`, as tools/source_lints.sh runs it.
 #
 # Then three variants run in one copy of the fixture, reset between them:
 #   plain      the fixture as it is (target coverage not required);
@@ -426,7 +427,7 @@ phase "in_tree: bazel test //$in_tree_robot/..." \
 # The trace lists what git tracks: the copy, robot included, as its first
 # commit would hold it.
 phase "in_tree: tools/trace.py --check" sh -c \
-  'git init -q && git add -A && python3 tools/trace.py --check'
+  'git init -q && git add -A && "${TALOS_PYTHON:-python3}" tools/trace.py --check'
 (cd "$in_tree" && bazel shutdown >/dev/null 2>&1)
 here="$copy"
 

@@ -25,6 +25,11 @@
 # `+` line for each step after them (copy, warm-up, graph check, link
 # replacement) and copy, run and select nothing.
 #
+# Its Python runs under the `python3` on PATH (the boot service's, for the
+# access check), not $TALOS_PYTHON: it runs on the main processor, whose
+# python3 may be macOS's 3.9, so it needs nothing newer (tomllib, match,
+# `X | Y` annotations, zip(strict=)).
+#
 set -euo pipefail
 
 PREFIX="/opt/talos"
