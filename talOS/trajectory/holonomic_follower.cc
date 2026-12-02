@@ -35,10 +35,19 @@ HolonomicFollower::HolonomicFollower(const FollowerConfig& config)
   RequireNonNegative(config.max_angular_radps, "max_angular_radps");
   RequireNonNegative(config.position_tolerance_m, "position_tolerance_m");
   RequireNonNegative(config.heading_tolerance_rad, "heading_tolerance_rad");
+  RequireNonNegative(config.max_step_s, "max_step_s");
   if (config.max_linear_mps == 0 || config.max_angular_radps == 0) {
     throw std::invalid_argument(
         "HolonomicFollower: max_linear_mps and max_angular_radps must be "
         "positive");
+  }
+  const bool stateful = config.translation.ki > 0 ||
+                        config.translation.kd > 0 || config.heading.ki > 0 ||
+                        config.heading.kd > 0;
+  if (stateful && config.max_step_s == 0) {
+    throw std::invalid_argument(
+        "HolonomicFollower: max_step_s must be positive (two of the caller's "
+        "periods) when a ki or kd is set");
   }
 }
 
@@ -49,7 +58,13 @@ void HolonomicFollower::reset() {
 }
 
 double HolonomicFollower::Axis::update(const PidGains& gains, double error,
-                                       double dt_s, bool angular) {
+                                       double dt_s, bool angular, bool stall) {
+  if (stall) {
+    // None of the step was observed: start over as on the first step after
+    // reset(), which integrates nothing and only records the error.
+    *this = Axis{};
+    dt_s = 0.0;
+  }
   if (dt_s > 0 && gains.ki > 0 && gains.integral_limit > 0) {
     const double limit = gains.integral_limit / gains.ki;
     const double delta = error * dt_s;
@@ -139,18 +154,20 @@ FollowerOutput HolonomicFollower::step(const Trajectory& trajectory, double t_s,
                               : WrapAngle(WrapAngle(out.reference.heading_rad) -
                                           WrapAngle(measured_heading_rad));
 
+  const bool stall = dt_s > config_.max_step_s;
   Axis next_x = x_;
   Axis next_y = y_;
   Axis next_heading = heading_;
   double vx_mps =
       out.reference.vx_mps +
-      next_x.update(config_.translation, out.x_error_m, dt_s, false);
+      next_x.update(config_.translation, out.x_error_m, dt_s, false, stall);
   double vy_mps =
       out.reference.vy_mps +
-      next_y.update(config_.translation, out.y_error_m, dt_s, false);
+      next_y.update(config_.translation, out.y_error_m, dt_s, false, stall);
   const double omega_radps =
-      out.reference.omega_radps +
-      next_heading.update(config_.heading, out.heading_error_rad, dt_s, true);
+      out.reference.omega_radps + next_heading.update(config_.heading,
+                                                      out.heading_error_rad,
+                                                      dt_s, true, stall);
 
   if (std::isnan(vx_mps) || std::isnan(vy_mps) || std::isnan(omega_radps)) {
     return FollowerOutput{};

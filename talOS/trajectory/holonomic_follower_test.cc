@@ -1,7 +1,8 @@
 // HolonomicFollower: convergence on a simulated holonomic point mass along
 // the curved fixture and a generated straight line (with an initial offset,
 // a shove and a drift), output
-// clamps and frames, heading wrap, validation and reset.
+// clamps and frames, heading wrap, a stalled caller's step, validation and
+// reset.
 
 #include "talOS/trajectory/holonomic_follower.h"
 
@@ -10,8 +11,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <numbers>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -30,6 +33,10 @@ using Pose = geometry::SE2<double>;
 Pose MakePose(double x_m, double y_m, double heading_rad) {
   return {WrapAngle(heading_rad), Pose::Vector2(x_m, y_m)};
 }
+
+// Two of the 20 ms periods these tests step at: the max_step_s a caller
+// sets, and which any ki or kd requires.
+constexpr double kMaxStep_s = 0.04;
 
 Trajectory Curve() {
   const LoadResult result =
@@ -160,6 +167,7 @@ TEST(HolonomicFollowerTest, IntegralRejectsConstantDrift) {
   FollowerConfig config;
   config.translation.ki = 1.0;
   config.translation.integral_limit = 0.5;
+  config.max_step_s = kMaxStep_s;
   const RunResult with_integral =
       Simulate(Curve(), config, SpeedsFrame::kField, drift, 1.5);
   EXPECT_LT(with_integral.final_error_m, 0.03);
@@ -281,6 +289,7 @@ TEST(HolonomicFollowerTest, PidTermsFromKnownErrors) {
     config.heading = row.heading;
     config.max_linear_mps = 100;
     config.max_angular_radps = 100;
+    config.max_step_s = kMaxStep_s;
     HolonomicFollower follower(config);
     const Trajectory trajectory = AtOrigin();
     FollowerOutput out;
@@ -292,6 +301,165 @@ TEST(HolonomicFollowerTest, PidTermsFromKnownErrors) {
     ASSERT_TRUE(out.valid);
     EXPECT_NEAR(out.speeds.vx_mps, row.vx_mps, 1e-9);
     EXPECT_NEAR(out.speeds.omega_radps, row.omega_radps, 1e-9);
+  }
+}
+
+// Along x at 1 m/s for 10 s: the reference at t is x = t with a 1 m/s
+// feedforward.
+Trajectory AlongX() {
+  std::vector<TrajectorySample> samples(2);
+  samples[0].vx_mps = 1.0;
+  samples[1].t_s = 10.0;
+  samples[1].x_m = 10.0;
+  samples[1].vx_mps = 1.0;
+  return Trajectory{samples};
+}
+
+// Guards: a stalled caller's step, longer than max_step_s, commands the
+// feedforward plus P alone and restarts the integral; a step of exactly
+// max_step_s still integrates and differentiates. Ten 20 ms steps 0.2 m
+// behind, one step of the row's length 0.3 m behind, then a 20 ms step 0.3 m
+// behind. Integrating the gap (no restart) or differentiating across it
+// fails the stalled rows.
+// REQ-DEV-15
+TEST(HolonomicFollowerTest, AStalledStepCommandsFeedforwardPlusProportional) {
+  constexpr double kKp = 2.0;
+  constexpr double kKi = 1.0;
+  constexpr double kKd = 0.5;
+  constexpr double kDt = 0.02;
+  constexpr double kBefore_m = 0.2;
+  constexpr double kAfter_m = 0.3;
+  const double integral = 10 * kDt * kBefore_m;  // before the long step
+  const double feedforward_and_p = 1.0 + kKp * kAfter_m;
+  struct Row {
+    const char* what;
+    double step_s;
+    double vx_mps;       // on the long step
+    double next_vx_mps;  // on the 20 ms step after it
+  };
+  const Row rows[] = {
+      {"exactly max_step_s integrates and differentiates", kMaxStep_s,
+       feedforward_and_p + kKi * (integral + kAfter_m * kMaxStep_s) +
+           kKd * (kAfter_m - kBefore_m) / kMaxStep_s,
+       feedforward_and_p +
+           kKi * (integral + kAfter_m * kMaxStep_s + kAfter_m * kDt)},
+      {"just over max_step_s is a stall", std::nextafter(kMaxStep_s, 1.0),
+       feedforward_and_p, feedforward_and_p + kKi * kAfter_m * kDt},
+      {"50 periods is a stall", 50 * kDt, feedforward_and_p,
+       feedforward_and_p + kKi * kAfter_m * kDt},
+  };
+  const Trajectory trajectory = AlongX();
+  for (const Row& row : rows) {
+    SCOPED_TRACE(row.what);
+    FollowerConfig config;
+    config.translation = {
+        .kp = kKp, .ki = kKi, .kd = kKd, .integral_limit = 10.0};
+    config.max_linear_mps = 100;
+    config.max_step_s = kMaxStep_s;
+    HolonomicFollower follower(config);
+    double t_s = 0;
+    for (int tick = 0; tick <= 10; ++tick) {
+      t_s = tick * kDt;
+      ASSERT_TRUE(follower
+                      .step(trajectory, t_s, MakePose(t_s - kBefore_m, 0, 0),
+                            tick > 0 ? kDt : 0.0, SpeedsFrame::kField)
+                      .valid);
+    }
+    t_s += row.step_s;
+    const FollowerOutput back =
+        follower.step(trajectory, t_s, MakePose(t_s - kAfter_m, 0, 0),
+                      row.step_s, SpeedsFrame::kField);
+    ASSERT_TRUE(back.valid);
+    EXPECT_NEAR(back.speeds.vx_mps, row.vx_mps, 1e-9) << "the long step";
+    t_s += kDt;
+    const FollowerOutput next =
+        follower.step(trajectory, t_s, MakePose(t_s - kAfter_m, 0, 0), kDt,
+                      SpeedsFrame::kField);
+    ASSERT_TRUE(next.valid);
+    EXPECT_NEAR(next.speeds.vx_mps, row.next_vx_mps, 1e-9) << "the step after";
+  }
+}
+
+// Guards, over generated gains, histories, errors and stalls (seed in the
+// trace): a step longer than max_step_s commands the feedforward plus P on
+// each axis, and every step after it matches a follower started fresh at
+// that step, so none of the stall entered the integral and no derivative
+// spans it.
+// REQ-DEV-15
+TEST(HolonomicFollowerTest, AfterAStallTheFollowerRestartsAsFresh) {
+  const Trajectory trajectory = Curve();
+  constexpr std::uint64_t kSeed = 0x57A11ULL;
+  std::mt19937_64 rng(kSeed);
+  const auto uniform = [&rng](double low, double high) {
+    return std::uniform_real_distribution<double>(low, high)(rng);
+  };
+  const auto gains = [&uniform]() {
+    PidGains generated;
+    generated.kp = uniform(0, 3);
+    generated.ki = uniform(0, 2);
+    generated.kd = uniform(0, 1);
+    generated.integral_limit = uniform(0, 2);
+    return generated;
+  };
+  // Within 1 m and 1 rad of the reference at t_s.
+  const auto pose_near = [&](double t_s) {
+    const TrajectorySample reference = trajectory.sample(t_s);
+    const double x_m = reference.x_m + uniform(-1, 1);
+    const double y_m = reference.y_m + uniform(-1, 1);
+    return MakePose(x_m, y_m, reference.heading_rad + uniform(-1, 1));
+  };
+  for (int run = 0; run < 200; ++run) {
+    SCOPED_TRACE(::testing::Message() << "seed " << kSeed << ", run " << run);
+    FollowerConfig config;
+    config.translation = gains();
+    config.heading = gains();
+    config.max_linear_mps = 1e3;
+    config.max_angular_radps = 1e3;
+    config.max_step_s = uniform(0.005, 0.05);
+    HolonomicFollower follower(config);
+    double t_s = uniform(0, trajectory.total_time_s() / 2);
+    const int history = std::uniform_int_distribution<int>(1, 20)(rng);
+    for (int k = 0; k < history; ++k) {
+      const double dt_s = k > 0 ? uniform(0, config.max_step_s) : 0.0;
+      t_s += dt_s;
+      ASSERT_TRUE(
+          follower
+              .step(trajectory, t_s, pose_near(t_s), dt_s, SpeedsFrame::kField)
+              .valid);
+    }
+    const double stall_s = config.max_step_s * uniform(1 + 1e-9, 100);
+    t_s += stall_s;
+    const Pose back = pose_near(t_s);
+    const FollowerOutput out =
+        follower.step(trajectory, t_s, back, stall_s, SpeedsFrame::kField);
+    ASSERT_TRUE(out.valid);
+    EXPECT_NEAR(out.speeds.vx_mps,
+                out.reference.vx_mps + config.translation.kp * out.x_error_m,
+                1e-9);
+    EXPECT_NEAR(out.speeds.vy_mps,
+                out.reference.vy_mps + config.translation.kp * out.y_error_m,
+                1e-9);
+    EXPECT_NEAR(
+        out.speeds.omega_radps,
+        out.reference.omega_radps + config.heading.kp * out.heading_error_rad,
+        1e-9);
+    HolonomicFollower fresh(config);
+    ASSERT_TRUE(
+        fresh.step(trajectory, t_s, back, 0.0, SpeedsFrame::kField).valid);
+    for (int k = 0; k < 5; ++k) {
+      SCOPED_TRACE(::testing::Message() << "step " << k << " after the stall");
+      const double dt_s = uniform(0, config.max_step_s);
+      t_s += dt_s;
+      const Pose pose = pose_near(t_s);
+      const FollowerOutput after =
+          follower.step(trajectory, t_s, pose, dt_s, SpeedsFrame::kField);
+      const FollowerOutput expected =
+          fresh.step(trajectory, t_s, pose, dt_s, SpeedsFrame::kField);
+      ASSERT_TRUE(expected.valid);
+      EXPECT_NEAR(after.speeds.vx_mps, expected.speeds.vx_mps, 1e-9);
+      EXPECT_NEAR(after.speeds.vy_mps, expected.speeds.vy_mps, 1e-9);
+      EXPECT_NEAR(after.speeds.omega_radps, expected.speeds.omega_radps, 1e-9);
+    }
   }
 }
 
@@ -376,6 +544,7 @@ TEST(HolonomicFollowerTest, NonFiniteInputCommandsZero) {
   config.heading = {.kp = 3.0, .ki = 1.0, .kd = 0.5, .integral_limit = 5.0};
   config.max_linear_mps = 100.0;
   config.max_angular_radps = 100.0;
+  config.max_step_s = kMaxStep_s;
   HolonomicFollower follower(config);
   HolonomicFollower reference(config);
   const Trajectory trajectory = AtOrigin();
@@ -484,6 +653,7 @@ TEST(HolonomicFollowerTest, OverflowingReferenceSampleCommandsZero) {
 
   FollowerConfig config;
   config.translation = {.kp = 2.0, .ki = 1.0, .kd = 0.5, .integral_limit = 5.0};
+  config.max_step_s = kMaxStep_s;
   HolonomicFollower follower(config);
   HolonomicFollower untouched(config);
   const Trajectory trajectory = AtOrigin();
@@ -572,6 +742,8 @@ TEST(HolonomicFollowerTest, HugeFiniteErrorAndDtClampWithoutNaN) {
     config.translation = {
         .kp = 0.0, .ki = 1.0, .kd = 0.5, .integral_limit = 0.5};
     config.max_linear_mps = 4.0;
+    // The largest step allowed, so the spike reaches the integral.
+    config.max_step_s = std::numeric_limits<double>::max();
     HolonomicFollower follower(config);
     const FollowerOutput spike = follower.step(
         trajectory, 0.1, MakePose(-10.0, 0.0, 0.0), 1e308, SpeedsFrame::kField);
@@ -603,6 +775,7 @@ TEST(HolonomicFollowerTest, DerivativeOverflowDoesNotLatchAcrossZeroDt) {
     config.translation = {.kp = 2.0, .kd = 0.5};
     config.max_linear_mps = 1.5;
     config.max_angular_radps = 2.0;
+    config.max_step_s = kMaxStep_s;
     HolonomicFollower a(config);
     HolonomicFollower b(config);
 
@@ -643,6 +816,7 @@ TEST(HolonomicFollowerTest, DerivativeOverflowDoesNotLatchAcrossZeroDt) {
     FollowerConfig config;
     config.translation = {.kp = 0.0, .kd = 0.5};
     config.max_linear_mps = 1.5;
+    config.max_step_s = kMaxStep_s;
     HolonomicFollower follower(config);
 
     ASSERT_TRUE(
@@ -669,6 +843,7 @@ TEST(HolonomicFollowerTest, DerivativeOverflowDoesNotLatchAcrossZeroDt) {
     FollowerConfig config;
     config.translation = {.kp = 200.0, .kd = 100.0};
     config.max_linear_mps = 1.5;
+    config.max_step_s = kMaxStep_s;
     HolonomicFollower follower(config);
 
     ASSERT_TRUE(
@@ -703,6 +878,7 @@ TEST(HolonomicFollowerTest, DerivativeOverflowDoesNotLatchAcrossZeroDt) {
     FollowerConfig config;
     config.translation = {.kp = 2.0, .kd = 0.5};
     config.max_linear_mps = 1.5;
+    config.max_step_s = kMaxStep_s;
     HolonomicFollower follower(config);
 
     const FollowerOutput s1 = follower.step(
@@ -740,6 +916,22 @@ TEST(HolonomicFollowerTest, RejectsBadConfig) {
   nan_tolerance.position_tolerance_m = std::numeric_limits<double>::quiet_NaN();
   EXPECT_THROW(static_cast<void>(HolonomicFollower{nan_tolerance}),
                std::invalid_argument);
+  // An integral or derivative needs the step it may span.
+  for (const PidGains& stateful : {PidGains{.ki = 0.5}, PidGains{.kd = 0.1}}) {
+    FollowerConfig no_max_step;
+    no_max_step.heading = stateful;
+    try {
+      HolonomicFollower follower(no_max_step);
+      ADD_FAILURE() << "accepted ki " << stateful.ki << ", kd " << stateful.kd
+                    << " without max_step_s";
+    } catch (const std::invalid_argument& e) {
+      EXPECT_NE(std::string(e.what()).find("max_step_s"), std::string::npos);
+    }
+  }
+  FollowerConfig infinite_step;
+  infinite_step.max_step_s = std::numeric_limits<double>::infinity();
+  EXPECT_THROW(static_cast<void>(HolonomicFollower{infinite_step}),
+               std::invalid_argument);
 }
 
 // Guards: reset() returns every axis's controller state (integral and
@@ -751,6 +943,7 @@ TEST(HolonomicFollowerTest, ResetMatchesAFreshFollower) {
   FollowerConfig config;
   config.translation = {.kp = 2.0, .ki = 0.5, .kd = 0.1, .integral_limit = 1};
   config.heading = {.kp = 3.0, .ki = 0.2, .kd = 0.05, .integral_limit = 1};
+  config.max_step_s = kMaxStep_s;
   const Trajectory trajectory = Curve();
   // Off the path in x, y and heading, so every axis winds up its integral
   // and derivative history.
@@ -799,6 +992,7 @@ TEST(HolonomicFollowerTest, StepPoseAndChassisSpeedsAsMatchStep) {
   FollowerConfig config;
   config.translation = {.kp = 2.0, .ki = 0.4, .kd = 0.1, .integral_limit = 1.0};
   config.heading = {.kp = 3.0, .ki = 0.2, .kd = 0.05, .integral_limit = 1.0};
+  config.max_step_s = kMaxStep_s;
   const Trajectory trajectory = Curve();
 
   for (const SpeedsFrame frame : {SpeedsFrame::kField, SpeedsFrame::kRobot}) {

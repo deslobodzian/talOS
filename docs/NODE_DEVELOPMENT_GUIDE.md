@@ -64,6 +64,9 @@ minus a start includes time the node never observed:
   elapsed time the caller passes: from `now()`, the reference jumps along
   the path by the stall and every marker in the skipped span fires on the
   first tick back ([using it from a node](../talOS/trajectory/README.md#using-it-from-a-node)).
+  The follower's integral and derivative never span a step longer than its
+  `max_step_s` (two of the caller's periods): that step commands the
+  feedforward plus P.
 
 The rule: a duration that permits an action (fire, release a piece,
 advance a sequence step) counts only time the node observed, by counting

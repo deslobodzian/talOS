@@ -177,6 +177,7 @@ decides what a marker's name does.
 talos::trajectory::FollowerConfig config;   // defaults: kp 2 (x, y), 3 (heading)
 config.translation.ki = 0.5;
 config.translation.integral_limit = 0.5;    // m/s
+config.max_step_s = 2 * 0.020;              // two of the node's periods
 talos::trajectory::HolonomicFollower follower{config};
 
 const auto out = follower.step(trajectory, elapsed_s, measured_pose, dt_s,
@@ -208,9 +209,14 @@ change in error since it was last taken
 since then; while that time is under `kMinDerivativePeriod_s` (1 ms) it holds
 its last value, so a near-zero `dt_s` cannot turn noise into a huge command.
 The first step after construction or `reset()` only records the error.
+So does a step whose `dt_s` exceeds `max_step_s`, a stalled caller's: the
+integral restarts at 0, no derivative spans the gap, and the command is the
+feedforward plus P. Set `max_step_s` to two of the caller's periods; it is
+required (positive) when a `ki` or `kd` is set.
 `reset()` clears the integral and derivative when a trajectory starts or the
 robot was disabled. The constructor throws `std::invalid_argument` naming a
-negative or non-finite gain, limit or tolerance. Same inputs, same outputs:
+negative or non-finite gain, limit, tolerance or `max_step_s`, or a zero
+`max_step_s` beside a `ki` or `kd`. Same inputs, same outputs:
 the follower is plain arithmetic, with no clock or global state.
 
 ## Using it from a node
@@ -248,11 +254,14 @@ tick: `follower.step(...)`, send the speeds on the drivetrain's `auto` lane,
 act on each marker in `cursor.advance(trajectory_, elapsed_s)`, and
 `release()` the lane once `finished`. A trajectory built from the live pose
 inside `update()` uses `reserve()` once and `assign()` (or
-`MakeStraightLine()`) per rebuild. `elapsed_s` taken as `now()` minus the
-start includes a node stall: on the first tick back the reference jumps
-along the path by the stall, the follower commands the error that leaves
-(up to `max_linear_mps`), and `advance()` returns every marker in the
-skipped span in that one call, in time order
+`MakeStraightLine()`) per rebuild. Pass `dt_s` as `now()` minus the
+previous step, so the follower sees a stall as one step over `max_step_s`.
+`elapsed_s` taken as `now()` minus the start includes the stall: on the
+first tick back the reference jumps along the path by it, the follower
+commands the error that leaves (up to `max_linear_mps`), and `advance()`
+returns every marker in the skipped span in that one call, in time order.
+Advanced instead by each tick's gap capped at `max_step_s`, `elapsed_s`
+counts only observed time and the reference waits where the robot stopped
 ([durations across a stall](../../docs/NODE_DEVELOPMENT_GUIDE.md#durations-across-a-stall)).
 The trajectory library does no actuation gating: the
 drivetrain's `Target` and `robot_enabled` still decide whether anything moves.

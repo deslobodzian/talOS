@@ -46,6 +46,7 @@ TEST(NoAllocationTest, ControlTickDoesNotAllocate) {
   config.heading.ki = 0.3;
   config.heading.integral_limit = 1.0;
   config.heading.kd = 0.05;
+  config.max_step_s = 0.04;  // two of its 20 ms steps
   HolonomicFollower follower(config);
   const FieldDimensions field{16.54, 8.07};
 
