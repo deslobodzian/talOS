@@ -77,6 +77,29 @@ py_test(
     ],
 )
 
+# hardware::kMaxDioChannel and MxpPwmSharedDio's verdict on every PWM
+# channel, which new_subsystem_pins_test compares with new_subsystem's copy.
+cc_binary(
+    name = "dio_pin_verdicts",
+    testonly = True,
+    srcs = ["dio_pin_verdicts.cc"],
+    deps = ["//talOS/hardware:config"],
+)
+
+py_test(
+    name = "new_subsystem_pins_test",
+    size = "small",
+    srcs = [
+        "new_subsystem.py",
+        "new_subsystem_pins_test.py",
+    ],
+    data = [":dio_pin_verdicts"],
+    env = {"DIO_PIN_VERDICTS": "$(rootpath :dio_pin_verdicts)"},
+    legacy_create_init = False,
+    main = "new_subsystem_pins_test.py",
+    deps = [":sync_manifest_lib"],
+)
+
 # bazel run //tools:new_robot -- <name> --standalone DIR
 # Creates DIR, outside this checkout, as a robot repository depending on
 # talOS: a copy of examples/robot_repo as new_robot.py's TEMPLATE places it.
