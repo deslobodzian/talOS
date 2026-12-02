@@ -80,12 +80,14 @@ reason starts `baseline:` records, with its count, hits a pattern found when
 the lint learned it, observed rather than reviewed; it may sit beside one
 reviewed line of the same path and kind, and their counts add. The baseline
 is closed: a `baseline:` line fails unless FROZEN_BASELINE below holds its
-path and kind with a count at least its own. A reason whose
-first word is a lane (`integration: ...`; fast, heavy, integration, e2e,
-perf, soak) fails when a Bazel test rule whose own source the path is (its
+path and kind with a count at least its own. A reviewed line for a test
+source, test helper or Studio test fails unless its reason's first word is
+a lane (`integration: ...`; fast, heavy, integration, e2e, perf, soak), and
+the lane fails when a Bazel test rule whose own source the path is (its
 `main`, its `<name>.py`, else its `srcs`) carries tags that put it in
 another lane (trace.rule_lane); a file no test rule owns (a helper header, a
 GradleRIO or Studio test, a module a test imports) has no lane to compare.
+Node code has no test lane, so its lines need none.
 Exits 1 on any.
 """
 
@@ -820,7 +822,7 @@ def scan(files, read):
 ALLOWED_KINDS = ("sleep", "clock", "random", "io", "lock", "retry")
 
 
-# A reason's first word, when it is one of these, names the lane of the test
+# A test's reviewed reason starts with one of these, the lane of the test
 # the line is for (docs/TESTING.md \u00a79).
 LANES = ("fast", "heavy", "integration", "e2e", "perf", "soak")
 
@@ -979,6 +981,16 @@ def lint(files, read, allowlist_text, out=sys.stdout):
     owned = test_rule_lanes(files, read)
     for (path, kind), reason in sorted(reasons.items()):
         lane = claimed_lane(reason)
+        if lane is None and (is_test_source(path) or is_test_helper(path) or
+                             is_studio_test(path)):
+            failures += 1
+            rules = sorted(f"{label} ({rule_lane})"
+                           for label, rule_lane in owned.get(path, ()))
+            print(f"{ALLOWLIST}: `{path} {kind}` names no lane; a test's "
+                  f"reason starts with its lane ({', '.join(LANES)}), the "
+                  f"one its target's tags put it in (docs/TESTING.md §9)" +
+                  (f": {', '.join(rules)}" if rules else ""), file=out)
+            continue
         wrong = sorted(f"{label} ({rule_lane})"
                        for label, rule_lane in owned.get(path, ())
                        if lane and rule_lane != lane)

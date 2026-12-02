@@ -232,15 +232,17 @@ class LintTestTimeTest(unittest.TestCase):
                 ("talOS/launcher/launcher_test.cc sleep integration: spawns",
                  0),
                 ("talOS/launcher/launcher_test.cc sleep", 2),
-                ("talOS/launcher/launcher_test.cc sleep spawns\n"
-                 "talOS/launcher/launcher_test.cc clock gone", 1)):
+                ("talOS/launcher/launcher_test.cc sleep integration: spawns\n"
+                 "talOS/launcher/launcher_test.cc clock integration: gone",
+                 1)):
             with self.subTest(allowlist):
                 failures, out = lint(files, allowlist)
                 self.assertEqual(failures, expected, out)
 
-    # docs/TESTING.md §6.1, §9: a reason that names a lane is checked against
-    # the tags of the test rule the file belongs to, so an untagged target
-    # the fast lane runs cannot be listed as an integration test.
+    # docs/TESTING.md §6.1, §9: a test's reviewed reason starts with its
+    # lane, checked against the tags of the test rule the file belongs to,
+    # so an untagged target the fast lane runs cannot be listed as an
+    # integration test, nor listed with no lane at all.
     def test_a_reason_naming_a_lane_must_match_the_targets_tags(self):
         path = "talOS/events/loop_test.cc"
         rule = ('cc_test(\n    name = "loop_test",\n'
@@ -253,7 +255,8 @@ class LintTestTimeTest(unittest.TestCase):
                 ("", "fast: real timers", 0),
                 # Tags that are not a literal list cannot be read: fail.
                 ("    tags = LANE,\n", "integration: real timers", 1),
-                ("", "spawns a child", 0)):
+                ("", "spawns a child", 1),
+                ('    tags = ["integration"],\n', "real clock needed", 1)):
             with self.subTest(tags=tags, reason=reason):
                 failures, out = lint(
                     {path: SLEEP,
@@ -262,6 +265,28 @@ class LintTestTimeTest(unittest.TestCase):
                 self.assertEqual(failures, expected, out)
                 if expected:
                     self.assertIn("//talOS/events:loop_test", out)
+        # A test helper and a Studio test name their lane too; node code
+        # beside a node has no test lane to name.
+        for path, text, reason, expected in (
+                ("talOS/bridge/node_test_support.h", CLOCK,
+                 "helpers: bound a hang", 1),
+                ("talOS/bridge/node_test_support.h", CLOCK,
+                 "integration helpers: bound a hang", 0),
+                ("studio/tests/agent.test.ts", TS_SLEEP, "polls an agent", 1),
+                ("studio/tests/agent.test.ts", TS_SLEEP,
+                 "integration: polls an agent", 0),
+                ("bench/main_processor/motor/send.cc", CLOCK,
+                 "operator CLI beside the node", 0)):
+            with self.subTest(path=path, reason=reason):
+                failures, out = lint(
+                    {path: text,
+                     "bench/main_processor/motor/BUILD": NODE_BUILD},
+                    f"{path} {'sleep' if 'Timeout' in text else 'clock'} 1 "
+                    f"{reason}")
+                self.assertEqual(failures, expected, out)
+                if expected:
+                    self.assertIn(f"`{path}", out)
+                    self.assertIn("names no lane", out)
         # A py_test owns its main only, not a module it imports.
         files = {"tools/probe.py": "", "tools/probe_test.py": "",
                  "tools/BUILD": ('py_test(\n    name = "probe_test",\n'
@@ -375,7 +400,8 @@ class LintTestTimeTest(unittest.TestCase):
                                                "1 allowed"),
                                       ("3", 1, "lower it to 2")):
             with self.subTest(count):
-                failures, out = lint(files, f"{path} sleep {count} spawns")
+                failures, out = lint(files,
+                                     f"{path} sleep {count} integration: spawns")
                 self.assertEqual(failures, expected, out)
                 self.assertIn(said, out)
 

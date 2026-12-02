@@ -7,10 +7,11 @@
 # docs/TESTING.md §2, §6; docs/METHODOLOGY.md §9, §10).
 # More hits than the count fail the lint, and so do fewer (lower the count)
 # or none (delete the line), so the list only shrinks.
-# A reason whose first word is a lane (fast, heavy, integration, e2e, perf,
-# soak) states the lane of every Bazel test rule whose own source the file
-# is (a py_test's main, a cc_test's srcs), and the lint fails it when one of
-# those rules' tags puts it in another lane (docs/TESTING.md §9). A `fast:`
+# A test's reason starts with its lane (fast, heavy, integration, e2e, perf,
+# soak; node code's lines name none): the lane of every Bazel test rule whose
+# own source the file is (a py_test's main, a cc_test's srcs), and the lint
+# fails a test's line with no lane, or one whose rules' tags put it in
+# another lane (docs/TESTING.md §9). A `fast:`
 # line records a test that waits on the real clock in the fast lane against
 # §6.1, still open.
 
@@ -27,7 +28,7 @@ studio/bridge/bandwidth_test.py clock 6 integration: bounds a fixed-length load 
 studio/bridge/client_timeout_test.py clock 8 integration: times a real bridge's idle-timeout close against its stated bound (main.cc kIdleTimeoutS)
 studio/bridge/integration_test.py clock 2 integration: divides a real bridge's own wake count by the run's duration (REQ-RT-21)
 studio/tests/agent.test.ts sleep 1 integration: the agent against a fake bridge over a real WebSocket; settle() polls agent state nothing announces 10 ms apart, for at least 10 s, a bound on a hang only
-studio/tests/recorded.test.tsx sleep 1 component: settle() is setTimeout(0), one macrotask turn for the fake fetch's promises to resolve; it waits for no duration
+studio/tests/recorded.test.tsx sleep 1 fast: a component test; settle() is setTimeout(0), one macrotask turn for the fake fetch's promises to resolve; it waits for no duration
 studio/bridge/stop_test.py clock 3 integration: times a real bridge's stop against a quarter of the launcher's stop timeout (REQ-OPS-06, launcher.h kStopTimeout)
 talOS/bridge/hardware_node_test.cc clock 4 integration: the bridge over UDP loopback; a 20 s deadline bounds the child bridge's hang, and kHangBound (10 s) the receive of a clock probe a Tick already sent and of the frame that ends the duty stream
 talOS/bridge/hardware_node_test.cc sleep 1 integration: the bridge as a child process; State frames are resent 5 ms apart until it answers or exits

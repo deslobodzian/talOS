@@ -196,9 +196,10 @@ Where RULES.md 12 is read too broadly or too narrowly:
    `time.process_time` and their `_ns` forms); a test of
    a higher tier that uses the real clock is listed with its reason and its
    number of hit lines, which may only shrink, in
-   `tools/lint_test_time_allowlist.txt`; a reason that starts with a lane
-   (`integration:`) must match the tags of the test rule whose own source
-   the file is, and a `fast:` line is a fast-lane breach still open. Hits a
+   `tools/lint_test_time_allowlist.txt`; the reason starts with the test's
+   lane (`integration:`), which must match the tags of the test rule whose
+   own source the file is, and a `fast:` line is a fast-lane breach still
+   open. Hits a
    widened pattern found are a `baseline:` section of that file, observed
    and not yet reviewed, and closed: the lint holds its keys and counts
    (`FROZEN_BASELINE`), so a new hit cannot join it. The lint does not see a timed wait on a
