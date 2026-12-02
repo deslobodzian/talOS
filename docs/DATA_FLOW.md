@@ -171,10 +171,10 @@ State/Command maxima use caps **M=<!-- size: caps.motors -->16, S=<!-- size: cap
 PWM=<!-- size: caps.pwm_outputs -->4** (`talOS/hardware/config.h`). The <!-- size: state.prefix_bytes -->84-byte State prefix is seven u64,
 the gateway build (<!-- size: state.gateway_build_bytes -->10: u64 revision, u8 program, u8 dirty), u32 flags and
 seven u16 counts; its <!-- size: state.suffix_bytes -->47-byte suffix is health (<!-- size: state.health_bytes -->31) + four u32 counters
-(<!-- size: state.counters_bytes -->16). Health is valid u8, battery f64, brownout u8, then one CAN bus's slot:
-bus count u8, bus index u8, read state u8, utilization f32, bus-off u32,
-transmit-buffer-full u32, receive and transmit error counters u8 (saturated
-at 255), failed reads u32 (<!-- size: state.can_bus_bytes -->19 B). All of a robot's bus slots, up to four
+(<!-- size: state.counters_bytes -->16). Health is valid u8, battery f64, brownout u8, bus count u8, bus index u8
+and one CAN bus's slot (1 + 8 + 1 + 1 + 1 + 19 = 31); the slot is read state u8,
+utilization f32, bus-off u32, transmit-buffer-full u32, receive and transmit
+error counters u8 (saturated at 255), failed reads u32 (<!-- size: state.can_bus_bytes -->19 B). All of a robot's bus slots, up to four
 (`hardware::kMaxCanBuses`: "rio" and three more), would not fit the
 headroom, so each State carries one, slot `sequence % count`, and the bridge
 assembles `/hw/status` `can_buses` from consecutive States
