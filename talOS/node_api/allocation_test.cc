@@ -1,0 +1,191 @@
+// The C ABI calls a binding's update() makes (a Python node's tick goes
+// through exactly these) allocate nothing in steady state: an operator
+// producer reading the Driver Station, evaluating its OperatorArming with the
+// blocking input, reading the blocker back and sending its lane, and the
+// consumer reading its Target and setting a motor.
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <cstdint>
+
+#include "talOS/node/allocation_probe.h"
+#include "talOS/node_api/node_api.h"
+
+namespace {
+
+using talos::testing::AllocationProbe;
+
+constexpr int64_t kMs = 1'000'000;
+
+constexpr const char* kRobotToml = R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+
+[subsystems.operator]
+
+[subsystems.roller.motors.wheel]
+can_id = 1
+)";
+
+constexpr TalosSchema kFloatSchema{"allocation_test.Speed", 0x5eedULL, nullptr,
+                                   0};
+
+// Maps joystick 0's axis 0 to the roller's teleop lane, armed by an
+// OperatorArming that names the axis while it blocks arming.
+struct Operator {
+  TalosNode* node = nullptr;
+  int64_t arming = -1;
+  int64_t lane = -1;
+  int32_t armed = -1;
+  uint8_t blocker_kind = 0;
+  int32_t errors = 0;
+};
+
+int32_t OperatorUpdate(void* user) {
+  auto& o = *static_cast<Operator*>(user);
+  TalosDriverStation ds{};
+  if (talos_driver_station_read(o.node, &ds) != TALOS_OK) ++o.errors;
+  const float axis = ds.joysticks[0].axes[0];
+  const int32_t neutral = std::fabs(axis) < 0.05f ? 1 : 0;
+  int32_t may_publish = -1;
+  if (talos_operator_arming_evaluate_blocker(o.node, o.arming, neutral,
+                                             TALOS_ARMING_INPUT_AXIS, 0, 0,
+                                             &may_publish) != TALOS_OK) {
+    ++o.errors;
+  }
+  int8_t port = 0;
+  int16_t index = 0;
+  if (talos_operator_arming_blocker(o.node, o.arming, &o.blocker_kind, &port,
+                                    &index) != TALOS_OK) {
+    ++o.errors;
+  }
+  o.armed = talos_operator_arming_armed(o.node, o.arming);
+  if (talos_target_lane_send(o.node, o.lane, &axis, sizeof axis) == TALOS_ERR) {
+    ++o.errors;
+  }
+  return 0;
+}
+
+int32_t BuildOperator(TalosNode* node, void* user) {
+  auto& o = *static_cast<Operator*>(user);
+  o.node = node;
+  if (talos_driver_station(node, nullptr, nullptr) != TALOS_OK) return 1;
+  o.arming = talos_operator_arming_open(node);
+  if (o.arming < 0) return 1;
+  o.lane = talos_target_lane_open(node, "roller", "teleop", sizeof(float),
+                                  alignof(float), &kFloatSchema, o.arming);
+  if (o.lane < 0) return 1;
+  return talos_node_set_update(node, &OperatorUpdate, &o);
+}
+
+// Drives its wheel at the selected target's duty cycle, neutral without one.
+struct Roller {
+  TalosNode* node = nullptr;
+  int64_t target = -1;
+  int64_t wheel = -1;
+  int32_t errors = 0;
+};
+
+int32_t RollerUpdate(void* user) {
+  auto& r = *static_cast<Roller*>(user);
+  float demand = 0;
+  int32_t source = -1;
+  const int32_t got = talos_target_get(r.node, r.target, &demand, &source);
+  if (got == TALOS_ERR) ++r.errors;
+  const int32_t mode = got == 1 ? TALOS_MODE_DUTY_CYCLE : TALOS_MODE_NEUTRAL;
+  if (talos_motor_set(r.node, r.wheel, mode, got == 1 ? demand : 0.0, 0.0, 0) !=
+      TALOS_OK) {
+    ++r.errors;
+  }
+  return 0;
+}
+
+int32_t BuildRoller(TalosNode* node, void* user) {
+  auto& r = *static_cast<Roller*>(user);
+  r.node = node;
+  r.target =
+      talos_target_open(node, sizeof(float), alignof(float), &kFloatSchema);
+  r.wheel = talos_device(node, TALOS_DEVICE_MOTOR, "wheel");
+  if (r.target < 0 || r.wheel < 0) return 1;
+  return talos_node_set_update(node, &RollerUpdate, &r);
+}
+
+TalosDriverStationPacket TeleopEnabled(float axis) {
+  TalosDriverStationPacket packet{};
+  packet.flags = TALOS_DS_ATTACHED | TALOS_DS_ENABLED | TALOS_DS_TELEOP;
+  packet.joysticks[0].connected = 1;
+  packet.joysticks[0].axis_count = 1;
+  packet.joysticks[0].axes[0] = axis;
+  return packet;
+}
+
+// REQ-OPS-55: a C ABI node's update() evaluating its OperatorArming with the
+// blocking input, reading it back and sending its lane, and the consumer's
+// Target and motor set, allocate nothing per tick, disarmed and armed.
+TEST(NodeApiAllocation, OperatorArmingProducerAndConsumerTicksDoNotAllocate) {
+  if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {
+    GTEST_SKIP() << why;
+  }
+  TalosSim* sim = talos_sim_from_toml(kRobotToml);
+  ASSERT_NE(sim, nullptr) << talos_last_error();
+  Operator op;
+  Roller roller;
+  ASSERT_NE(talos_sim_add(sim, "roller", &BuildRoller, &roller), nullptr)
+      << talos_last_error();
+  ASSERT_NE(talos_sim_add(sim, "operator", &BuildOperator, &op), nullptr)
+      << talos_last_error();
+  TalosSimHardware* hw = talos_sim_hardware_create(sim);
+  ASSERT_NE(hw, nullptr) << talos_last_error();
+  ASSERT_EQ(talos_sim_hardware_enable(hw, 1), TALOS_OK);
+
+  // Disarmed: the stick is held from the start, so each tick records the
+  // axis as the blocker and the lane goes out as a release.
+  const TalosDriverStationPacket held = TeleopEnabled(0.5f);
+  ASSERT_EQ(talos_sim_hardware_set_driver_station(hw, &held), TALOS_OK);
+  ASSERT_EQ(talos_sim_step(sim, 100 * kMs), TALOS_OK) << talos_last_error();
+  {
+    AllocationProbe probe;
+    probe.start();
+    const int32_t stepped = talos_sim_step(sim, 100 * kMs);
+    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+    ASSERT_EQ(stepped, TALOS_OK) << talos_last_error();
+  }
+  EXPECT_EQ(op.armed, 0);
+  EXPECT_EQ(op.blocker_kind, TALOS_ARMING_INPUT_AXIS);
+  TalosMotorRequest request{};
+  ASSERT_EQ(talos_sim_hardware_motor_request(hw, "roller", "wheel", &request),
+            TALOS_OK);
+  EXPECT_EQ(request.mode, TALOS_MODE_NEUTRAL);
+
+  // Armed: the stick returns to rest, then is pushed; each tick sends the
+  // lane and the consumer drives the wheel.
+  const TalosDriverStationPacket rest = TeleopEnabled(0.0f);
+  ASSERT_EQ(talos_sim_hardware_set_driver_station(hw, &rest), TALOS_OK);
+  ASSERT_EQ(talos_sim_step(sim, 50 * kMs), TALOS_OK) << talos_last_error();
+  ASSERT_EQ(op.armed, 1);
+  const TalosDriverStationPacket pushed = TeleopEnabled(0.25f);
+  ASSERT_EQ(talos_sim_hardware_set_driver_station(hw, &pushed), TALOS_OK);
+  ASSERT_EQ(talos_sim_step(sim, 100 * kMs), TALOS_OK) << talos_last_error();
+  {
+    AllocationProbe probe;
+    probe.start();
+    const int32_t stepped = talos_sim_step(sim, 100 * kMs);
+    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+    ASSERT_EQ(stepped, TALOS_OK) << talos_last_error();
+  }
+  EXPECT_EQ(op.armed, 1);
+  EXPECT_EQ(op.blocker_kind, TALOS_ARMING_INPUT_NONE);
+  ASSERT_EQ(talos_sim_hardware_motor_request(hw, "roller", "wheel", &request),
+            TALOS_OK);
+  EXPECT_EQ(request.mode, TALOS_MODE_DUTY_CYCLE);
+  EXPECT_DOUBLE_EQ(request.demand, 0.25);
+
+  EXPECT_EQ(op.errors, 0);
+  EXPECT_EQ(roller.errors, 0);
+  talos_sim_hardware_destroy(hw);
+  talos_sim_destroy(sim);
+}
+
+}  // namespace
