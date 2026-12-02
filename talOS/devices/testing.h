@@ -124,7 +124,9 @@ class SimHardware {
   // driver that follows no motor reports the reading over its own ratio,
   // neutral or not and an opposed follower's not negated, replacing what
   // set_motor() gave it. Unlike SimBackend, the pair does not start at the
-  // CANcoder's offset_rot.
+  // CANcoder's offset_rot. That an opposed follower's reading is not negated
+  // follows PhoenixBackend's code; what Phoenix 6 reports there is
+  // unmeasured (REQ-DEV-47).
   void ideal_motors(bool on = true);
 
   // Feedback. Ages are microseconds before the gateway State sample time;

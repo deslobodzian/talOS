@@ -751,7 +751,8 @@ times the first such reader's `sensor_to_mechanism_ratio`, from where
 wrapped to [-0.5, 0.5), and every other motor reading it, followers
 included, reports it over its own ratio, an opposed follower's not negated
 ([talOS/devices/testing.h](../talOS/devices/testing.h) has the direction
-rule). Unlike the simulated gateway, the pair does not start at the
+rule; that an opposed follower's reading is not negated follows
+`PhoenixBackend`'s code and is unmeasured on the robot, REQ-DEV-47). Unlike the simulated gateway, the pair does not start at the
 CANcoder's `offset_rot`. A request shows one State sooner than on the
 robot: `SimHardware` applies a request built from one State in the next,
 while the gateway reads its devices before it accepts the command it drains,
