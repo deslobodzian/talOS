@@ -207,7 +207,15 @@ def _is_int_enum(node):
 
 
 # REQ-CONTRACT-15: Python reaches talOS only through talOS/node_api and
-# reimplements no wire format, transport, or OS IPC boundary.
+# reimplements no wire format, transport, or OS IPC boundary. The package
+# reads no file and no memory of its own (the C ABI does), so file and
+# buffer reads (array, io, pathlib, pickle, os beyond its path and
+# environment helpers, calls to open and memoryview, ctypes and int
+# buffer constructors) are refused like a transport import: each is how a
+# module would read a shared-memory slot or decode a wire buffer itself.
+# This is a tripwire for accidents, not a sandbox: a name built at run time
+# (getattr(os, "pre" + "ad")) or a module reached through another module's
+# attributes passes it.
 _FORBIDDEN_IMPORTS = frozenset({
     "socket",
     "_socket",
@@ -225,6 +233,26 @@ _FORBIDDEN_IMPORTS = frozenset({
     "posix_ipc",
     "_struct",
     "_ctypes",
+    "array",
+    "io",
+    "_io",
+    "pathlib",
+    "pickle",
+    "marshal",
+    "posix",
+    "nt",
+    "builtins",
+})
+# os is imported for its path and environment helpers only.
+_OS_ALLOWED = frozenset({"path", "environ", "getenv", "fspath", "sep"})
+_FORBIDDEN_BUILTINS = frozenset({"open", "memoryview"})
+# Constructors that read a buffer or an address into a Python value.
+_FORBIDDEN_BUFFER_ATTRS = frozenset({
+    "from_buffer",
+    "from_buffer_copy",
+    "from_address",
+    "from_bytes",
+    "frombuffer",
 })
 _DYNAMIC_IMPORT_SYMBOLS = frozenset({"__import__", "import_module"})
 _DYNAMIC_EXEC_SYMBOLS = frozenset({"eval", "exec"})
@@ -250,6 +278,10 @@ def _check_python_abi_boundary(rel_path, source):
     """Return boundary violations for one talOS/python/talos/ module."""
     tree = ast.parse(source, filename=rel_path)
     violations = []
+    os_names = {alias.asname or "os"
+                for node in ast.walk(tree) if isinstance(node, ast.Import)
+                for alias in node.names
+                if alias.name == "os" or alias.name.startswith("os.")}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -283,7 +315,14 @@ def _check_python_abi_boundary(rel_path, source):
             if node.level == 0 and node.module:
                 mod = node.module
                 root = mod.split(".", 1)[0]
-                if root in _FORBIDDEN_IMPORTS:
+                if mod == "os":
+                    for alias in node.names:
+                        if alias.name not in _OS_ALLOWED:
+                            violations.append(
+                                f"{rel_path}:{node.lineno}: os "
+                                f"{alias.name!r} is not one of "
+                                f"{sorted(_OS_ALLOWED)}")
+                elif root in _FORBIDDEN_IMPORTS:
                     violations.append(
                         f"{rel_path}:{node.lineno}: forbidden import from "
                         f"{mod!r}")
@@ -321,7 +360,17 @@ def _check_python_abi_boundary(rel_path, source):
                     f"{rel_path}:{node.lineno}: forbidden dynamic "
                     f"import/exec reference {node.id!r}")
         elif isinstance(node, ast.Attribute):
-            if node.attr in _DYNAMIC_SYMBOLS:
+            if (isinstance(node.value, ast.Name)
+                    and node.value.id in os_names
+                    and node.attr not in _OS_ALLOWED):
+                violations.append(
+                    f"{rel_path}:{node.lineno}: os.{node.attr} is not one "
+                    f"of {sorted(_OS_ALLOWED)}")
+            elif node.attr in _FORBIDDEN_BUFFER_ATTRS:
+                violations.append(
+                    f"{rel_path}:{node.lineno}: forbidden buffer read "
+                    f"{node.attr!r}")
+            elif node.attr in _DYNAMIC_SYMBOLS:
                 violations.append(
                     f"{rel_path}:{node.lineno}: forbidden dynamic "
                     f"import/exec attribute {node.attr!r}")
@@ -336,6 +385,12 @@ def _check_python_abi_boundary(rel_path, source):
                     f"only allowed in {sorted(_STRUCT_ALLOWED)}")
         elif isinstance(node, ast.Call):
             func = node.func
+            # A call, not a reference: isinstance(data, memoryview) reads
+            # nothing.
+            if isinstance(func, ast.Name) and func.id in _FORBIDDEN_BUILTINS:
+                violations.append(
+                    f"{rel_path}:{node.lineno}: forbidden builtin call "
+                    f"{func.id!r}")
             is_getattr = ((isinstance(func, ast.Name) and func.id == "getattr")
                           or (isinstance(func, ast.Attribute)
                               and func.attr == "getattr"))
@@ -343,7 +398,13 @@ def _check_python_abi_boundary(rel_path, source):
                     and isinstance(node.args[1], ast.Constant)
                     and isinstance(node.args[1].value, str)):
                 attr = node.args[1].value
-                if attr in _DYNAMIC_SYMBOLS:
+                target = node.args[0]
+                if (isinstance(target, ast.Name) and target.id in os_names
+                        and attr not in _OS_ALLOWED):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: getattr(os, {attr!r}) "
+                        f"is not one of {sorted(_OS_ALLOWED)}")
+                elif attr in _DYNAMIC_SYMBOLS:
                     violations.append(
                         f"{rel_path}:{node.lineno}: forbidden "
                         f"getattr({attr!r})")
@@ -356,6 +417,10 @@ def _check_python_abi_boundary(rel_path, source):
                     violations.append(
                         f"{rel_path}:{node.lineno}: getattr('struct') is only "
                         f"allowed in {sorted(_STRUCT_ALLOWED)}")
+                elif attr in _FORBIDDEN_BUFFER_ATTRS | _FORBIDDEN_BUILTINS:
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: forbidden "
+                        f"getattr({attr!r})")
     return violations
 
 
@@ -607,6 +672,52 @@ class ApiParityTest(unittest.TestCase):
         self.assertEqual(
             _check_python_abi_boundary(
                 "devices.py", "import ctypes\nctypes.c_int32(0)\n"),
+            [])
+
+    # REQ-CONTRACT-15: a module that reads a shared-memory slot or decodes a
+    # wire buffer itself, with no transport import (os.open on /dev/shm,
+    # os.pread, open(), array, memoryview, int.from_bytes, ctypes
+    # from_buffer), is refused naming file:line and the construct; os's path
+    # and environment helpers and a memoryview type check stay allowed. What
+    # the lint cannot see (names built at run time) is stated at
+    # _FORBIDDEN_IMPORTS.
+    def test_python_abi_boundary_rejects_raw_memory_reads(self):
+        reads = [
+            ("import os\nfd = os.open('/dev/shm/hw.state', os.O_RDONLY)\n",
+             "state_peek.py:2: os.open "),
+            ("import os as o\no.pread(3, 64, 0)\n",
+             "state_peek.py:2: os.pread "),
+            ("from os import read\n", "state_peek.py:1: os 'read' "),
+            ("import os\ngetattr(os, 'read')(3, 64)\n",
+             "state_peek.py:2: getattr(os, 'read') "),
+            ("data = open('/dev/shm/hw.state', 'rb').read()\n",
+             "state_peek.py:1: forbidden builtin call 'open'"),
+            ("view = memoryview(data)\n",
+             "state_peek.py:1: forbidden builtin call 'memoryview'"),
+            ("import array\n", "state_peek.py:1: forbidden import 'array'"),
+            ("from pathlib import Path\n",
+             "state_peek.py:1: forbidden import from 'pathlib'"),
+            ("import io\n", "state_peek.py:1: forbidden import 'io'"),
+            ("x = int.from_bytes(data[0:8], 'little')\n",
+             "state_peek.py:1: forbidden buffer read 'from_bytes'"),
+            ("import ctypes\nctypes.c_double.from_buffer_copy(data)\n",
+             "state_peek.py:2: forbidden buffer read 'from_buffer_copy'"),
+            ("getattr(int, 'from_bytes')(data, 'little')\n",
+             "state_peek.py:1: forbidden getattr('from_bytes')"),
+        ]
+        for snippet, expected in reads:
+            with self.subTest(snippet=snippet.strip()):
+                violations = _check_python_abi_boundary("state_peek.py",
+                                                        snippet)
+                self.assertTrue(
+                    any(v.startswith(expected) for v in violations),
+                    f"{expected!r} not in {violations}")
+        self.assertEqual(
+            _check_python_abi_boundary(
+                "_abi.py",
+                "import os\nos.path.join(os.environ.get('X', ''), 'lib')\n"
+                "from os import fspath\n"
+                "isinstance(data, (bytes, memoryview))\n"),
             [])
 
 
