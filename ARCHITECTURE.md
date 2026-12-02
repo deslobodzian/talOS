@@ -113,7 +113,13 @@ Allowed dependencies:
   `//talOS/vision/capture:avfoundation`) are non-public in Bazel, and internal
   transport/wire/access deps of `//talOS/node:node` and
   `//talOS/devices:devices` live in `implementation_deps`, so robot node code
-  cannot include or link them (RULES.md 2).
+  cannot include or link them (RULES.md 2). Two bench packages hold a grant,
+  each for a program there that is no node: `//talOS/hardware:hardware` and
+  `//talOS/ipc:ipc` to `//bench/main_processor/swerve_module` for
+  `:send_target`, a CLI that writes a target lane by hand (only
+  `send_target.cc` may include their headers, `tools/check_layers.py`'s
+  `NON_NODE_CLI_FILES`), and `//talOS/launcher:launcher_lib` to
+  `//bench/main_processor` for `bundle_test`'s `:bundle_test_stop_timeout`.
 - `talOS/` never depends on a robot, an example or `studio/`.
 - Python reaches talOS only through the C ABI in `talOS/node_api`; it does not
   reimplement a wire format, a memory layout, a state machine, or a C++ node
