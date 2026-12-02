@@ -215,7 +215,8 @@ whatever the table's size: one load of `waiters`. Otherwise the writer pays
 one `send()` per armed reader; walking the table's 32 bits to find them is
 below the timer's resolution. `//talOS/rtms:wake_fanout_bench` times
 `write()` with each armed reader in its own process asleep on its receiver
-(`bazel run -c opt //talOS/rtms:wake_fanout_bench`); on a Ryzen 9 7950X3D
+(`bazel run -c opt //talOS/rtms:wake_fanout_bench -- 3000`, its argument
+the publications per case, 2000 when omitted); on a Ryzen 9 7950X3D
 limited to 8 CPUs, Linux 7.2, no realtime priority, load average 7 to 8 from
 other builds, median over three runs of 3000 publications:
 
