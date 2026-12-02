@@ -1,14 +1,6 @@
 #include "talOS/hardware/merge.h"
 
-#include <algorithm>
-
 namespace talos::hardware {
-
-std::uint64_t OwnerTimeoutUs(std::uint64_t period_us,
-                             std::uint64_t command_timeout_us) {
-  return std::min(std::max(2 * period_us, command_timeout_us / 2),
-                  command_timeout_us);
-}
 
 bool MergeOwner::Admits(std::uint64_t observed_time_us,
                         std::uint64_t latest_sample_time_us,

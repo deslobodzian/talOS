@@ -61,6 +61,7 @@ cc_library(
     srcs = ["merge.cc"],
     hdrs = ["merge.h"],
     visibility = ["//talOS:__subpackages__"],
+    deps = [":config"],
 )
 
 # Simulation ground truth (reserved owner `sim`), written only by a simulator,
