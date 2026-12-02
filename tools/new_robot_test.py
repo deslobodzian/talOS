@@ -22,10 +22,12 @@ from unittest import mock
 from python.runfiles import runfiles
 
 from tools import check_layers
+from tools import check_node_matrix
 from tools import lint_test_time
 from tools import new_robot
 from tools import new_subsystem
 from tools import sync_manifest
+from tools import trace
 
 CONFIG = "my_robot/main_processor/configuration/robot.toml"
 SIM_CONFIG = "my_robot/main_processor/configuration/robot_sim.toml"
@@ -211,6 +213,44 @@ class NewRobotTest(unittest.TestCase):
             "\nvoid Wait() { std::this_thread::sleep_for(kTick); }\n")
         hits = lint_test_time.scan(files, lambda p: planted.get(p, ""))
         self.assertIn((node_source, "sleep"), hits)
+
+    # REQ-DEV-23: the generated robot's node tests are held to the node test
+    # matrix and its requirement tags count in the trace, from its first
+    # commit, with no root listed by hand.
+    def test_generated_robot_tests_are_seen_by_matrix_and_trace(self):
+        planted = "my_robot/main_processor/gripper/gripper_extra_test.cc"
+        planted_text = ("// REQ-DEV-23\n"
+                        "TEST(GripperExtra, Constructs) {}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            work, _, _ = workspace(tmp)
+            writes, _ = new_robot.plan(work, "my_robot", "gripper", "cpp")
+            tree = os.path.join(tmp, "tree")
+            generated = {}
+            for path, _, content in writes:
+                relative = os.path.relpath(path, work)
+                generated[relative] = content
+                os.makedirs(os.path.join(tree, os.path.dirname(relative)),
+                            exist_ok=True)
+                with open(os.path.join(tree, relative), "w") as f:
+                    f.write(content)
+            with open(os.path.join(tree, planted), "w") as f:
+                f.write(planted_text)
+            # The roots that hold no robot, present and empty here.
+            for root in check_node_matrix.NON_ROBOT_ROOTS:
+                os.makedirs(os.path.join(tree, root), exist_ok=True)
+            files = sorted(generated) + [planted]
+
+            found = dict(check_node_matrix.targets(tree, [], files))
+            planted_path = os.path.join(tree, planted)
+            self.assertIn(planted_path, found)
+            _, result = check_node_matrix.check(
+                planted_text, "cpp", found[planted_path])
+            self.assertIn("missing",
+                          {status for status, _ in result.values()})
+
+        generated[planted] = planted_text
+        tags = trace.find_tags(files, lambda p: generated.get(p, ""))
+        self.assertIn((planted, 1, "REQ-DEV-23"), tags)
 
     # REQ-CONTRACT-35
     def test_robot_with_no_mechanism_passes_the_graph_lint(self):

@@ -91,10 +91,12 @@ py_test(
     size = "small",
     srcs = [
         "check_layers.py",
+        "check_node_matrix.py",
         "lint_test_time.py",
         "new_robot.py",
         "new_robot_test.py",
         "new_subsystem.py",
+        "trace.py",
     ],
     data = [
         "//talOS/bridge:hardware_node",
@@ -267,20 +269,28 @@ py_test(
 # shrink.
 py_binary(
     name = "check_node_matrix",
-    srcs = ["check_node_matrix.py"],
+    srcs = [
+        "check_layers.py",
+        "check_node_matrix.py",
+    ],
+    deps = [":bazel_query"],
 )
 
 py_test(
     name = "check_node_matrix_test",
     size = "small",
     srcs = [
+        "check_layers.py",
         "check_node_matrix.py",
         "check_node_matrix_test.py",
         "new_subsystem.py",
     ],
     legacy_create_init = False,
     main = "check_node_matrix_test.py",
-    deps = [":sync_manifest_lib"],
+    deps = [
+        ":bazel_query",
+        ":sync_manifest_lib",
+    ],
 )
 
 # The `bazel query --keep_going` exit-3 classifier check_layers.py and

@@ -5,9 +5,12 @@
 
 Each PATH is a node test file (`*_test.cc`, `*_test.py`) or a directory,
 relative to the workspace. With none it checks every node package under
-examples, bench and tools/scaffold_testdata, and every package a config's
-manifest (`*_manifest.bzl` `NODES`) under them launches, such as
-//talOS/teleop and //talOS/telemetry. A node package is a directory whose
+examples, tools/scaffold_testdata and each in-tree robot's root (a
+top-level directory holding main_processor/configuration/robot.toml, as
+`new_robot` writes it: bench, and any robot it generated; the rule is
+check_layers.robot_roots over `git ls-files`, which must list something),
+and every package a config's manifest (`*_manifest.bzl` `NODES`) under them
+launches, such as //talOS/teleop and //talOS/telemetry. A node package is a directory whose
 BUILD file declares a node (talos_cc_node, talos_py_node,
 talos_cc_shared_node). Each of its test files in the language of its nodes (a
 Python test of a C++ node tests the binding), or each file given, is checked
@@ -67,7 +70,14 @@ import os
 import re
 import sys
 
-DEFAULT_ROOTS = ("examples", "bench", "tools/scaffold_testdata")
+try:  # under Bazel the workspace root is on sys.path
+    from tools import check_layers
+except ModuleNotFoundError:  # python3 tools/<script>.py: tools/ is sys.path[0]
+    import check_layers
+
+# Roots that hold node packages but no robot; every in-tree robot's root
+# (check_layers.robot_roots) is checked besides them.
+NON_ROBOT_ROOTS = ("examples", "tools/scaffold_testdata")
 
 # Case number -> name, per role. The observer's stale-input case takes the
 # number of the actuator's stale case.
@@ -653,11 +663,18 @@ def node_packages(workspace, root):
     return found
 
 
-def targets(workspace, paths):
-    """[(test file, or a node package without one, its inferred role)]; a
-    package of testonly nodes (is_fixture) is listed with FIXTURE."""
+def default_roots(files):
+    """The roots checked when no PATH is given: NON_ROBOT_ROOTS and the
+    in-tree robots among the tracked `files`."""
+    return NON_ROBOT_ROOTS + check_layers.robot_roots(files)
+
+
+def targets(workspace, paths, files=()):
+    """[(test file, or a node package without one, its inferred role)] for
+    `paths`, or with none for default_roots(files); a package of testonly
+    nodes (is_fixture) is listed with FIXTURE."""
     found, seen = [], set()
-    for path in paths or DEFAULT_ROOTS:
+    for path in paths or default_roots(files):
         full = os.path.join(workspace, path)
         if os.path.isfile(full):
             found.append((full, infer_role(
@@ -714,7 +731,14 @@ def main(argv):
     args = parser.parse_args(argv)
     workspace = os.environ.get("BUILD_WORKSPACE_DIRECTORY", os.getcwd())
     try:
-        found = targets(workspace, args.paths)
+        files = []
+        if not args.paths:
+            os.chdir(workspace)
+            files = check_layers.tracked_files()
+        found = targets(workspace, args.paths, files)
+    except RuntimeError as error:  # git ls-files failed or listed nothing
+        print(f"check_node_matrix: {error}", file=sys.stderr)
+        return 2
     except FileNotFoundError as missing:
         print(f"check_node_matrix: no such file or directory: {missing}",
               file=sys.stderr)
