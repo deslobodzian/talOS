@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <limits>
 #include <map>
 #include <memory>
@@ -537,6 +538,129 @@ TEST(Capture, LinuxDisconnectReleasesDeviceAllowsSelfStopAndSetMode) {
       EXPECT_EQ(state.open_fds, 0);
       EXPECT_EQ(state.active_mmaps, 0);
     }
+  }
+}
+
+int64_t MonotonicNowNs() {
+  timespec now{};
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return static_cast<int64_t>(now.tv_sec) * 1'000'000'000LL + now.tv_nsec;
+}
+
+// What a dequeued buffer becomes: a frame of the driver's padded row stride
+// and pixels, stamped from the driver's monotonic timestamp (not the time the
+// capture thread dequeued it), or a counted drop when the driver flags the
+// buffer as errored. The driver's own frame sequence is not read: frames it
+// lost before the dequeue are not counted here.
+TEST(Capture, LinuxDeliveredFrameKeepsDriverStrideStampAndCountsErrors) {
+  constexpr uint32_t kStride = FakeV4L2State::kWidth + 16;  // Row padding.
+  constexpr size_t kPaddedSize =
+      static_cast<size_t>(kStride) * FakeV4L2State::kHeight;
+  constexpr int64_t kDriverAgeNs = 30'000'000;  // Stamped 30 ms before DQBUF.
+  CameraSourceConfig config;
+  config.device_path = "/dev/fakevideo0";
+  config.width = FakeV4L2State::kWidth;
+  config.height = FakeV4L2State::kHeight;
+  config.fps = FakeV4L2State::kFps;
+  config.format = PixelFormat::kGray8;
+
+  FakeV4L2State state;
+  std::vector<uint8_t> padded(kPaddedSize);
+  for (size_t i = 0; i < padded.size(); ++i) {
+    padded[i] = static_cast<uint8_t>(7 * i + 1);
+  }
+  std::atomic<int> polls{0};
+  auto sys = state.Syscalls([&](pollfd* fds, nfds_t, int) {
+    if (polls.fetch_add(1) < 3) {
+      fds[0].revents = POLLIN;
+      return 1;
+    }
+    return 0;
+  });
+  auto base_ioctl = sys.ioctl_fn;
+  std::atomic<int> dequeues{0};
+  std::mutex stamp_mu;
+  std::vector<int64_t> driver_ns;  // Per delivered buffer.
+  // NOLINTNEXTLINE(google-runtime-int): glibc ioctl request type
+  sys.ioctl_fn = [&, base_ioctl](int fd, unsigned long req, void* arg) {
+    if (req == VIDIOC_DQBUF) {
+      auto* b = static_cast<v4l2_buffer*>(arg);
+      const int n = dequeues.fetch_add(1);
+      const int64_t stamp = MonotonicNowNs() - kDriverAgeNs;
+      b->index = 0;
+      b->bytesused = kPaddedSize;
+      b->flags =
+          V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
+      if (n == 1) b->flags |= V4L2_BUF_FLAG_ERROR;  // The second is errored.
+      b->timestamp.tv_sec = static_cast<time_t>(stamp / 1'000'000'000LL);
+      b->timestamp.tv_usec =
+          static_cast<suseconds_t>(stamp % 1'000'000'000LL / 1'000LL);
+      if (n != 1) {
+        std::lock_guard lock(stamp_mu);
+        driver_ns.push_back(stamp / 1'000LL * 1'000LL);
+      }
+      return 0;
+    }
+    const int result = base_ioctl(fd, req, arg);
+    if (req == VIDIOC_S_FMT) {
+      auto* format = static_cast<v4l2_format*>(arg);
+      format->fmt.pix.bytesperline = kStride;
+      format->fmt.pix.sizeimage = kPaddedSize;
+    } else if (req == VIDIOC_QUERYBUF) {
+      static_cast<v4l2_buffer*>(arg)->length = kPaddedSize;
+    }
+    return result;
+  };
+  sys.mmap_fn = [&](void*, size_t, int, int, int, off_t) -> void* {
+    std::lock_guard lock(state.mu);
+    ++state.active_mmaps;
+    return padded.data();
+  };
+  struct Received {
+    FrameMetadata metadata;
+    std::vector<uint8_t> pixels;
+    int64_t callback_ns{0};
+  };
+  std::mutex mu;
+  std::condition_variable cv;
+  std::vector<Received> received;
+  auto source = CreateV4L2CameraSourceForTest(config, std::move(sys));
+  source->SetFrameCallback([&](const Frame& frame) {
+    Received r{frame.metadata(),
+               std::vector<uint8_t>(frame.data(), frame.data() + frame.size()),
+               MonotonicNowNs()};
+    {
+      std::lock_guard lock(mu);
+      received.push_back(std::move(r));
+    }
+    cv.notify_one();
+  });
+  ASSERT_TRUE(source->Start());
+  {
+    std::unique_lock lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds{10},
+                            [&] { return received.size() == 2; }));
+  }
+  source->Stop();
+
+  EXPECT_EQ(source->dropped_frames(), 1u);
+  std::lock_guard lock(stamp_mu);
+  ASSERT_EQ(driver_ns.size(), 2u);
+  for (size_t i = 0; i < 2; ++i) {
+    const Received& r = received[i];
+    EXPECT_EQ(r.metadata.sequence_number, i);
+    EXPECT_EQ(r.metadata.width, FakeV4L2State::kWidth);
+    EXPECT_EQ(r.metadata.stride, kStride);
+    EXPECT_EQ(r.pixels, padded);
+    EXPECT_EQ(r.metadata.raw_timestamp_ns, driver_ns[i]);
+    EXPECT_EQ(r.metadata.timestamp_kind, TimestampKind::kStartOfExposure);
+    EXPECT_EQ(r.metadata.mapping_quality, TimestampMappingQuality::kEstimated);
+    // The node clock is CLOCK_MONOTONIC on Linux, so the mapped instant is the
+    // driver's stamp plus the few microseconds between the source's two clock
+    // reads: at least the stamp, and at least the driver's 30 ms before the
+    // callback ran.
+    EXPECT_GE(r.metadata.capture_time.nanos(), driver_ns[i]);
+    EXPECT_LE(r.metadata.capture_time.nanos(), r.callback_ns - kDriverAgeNs);
   }
 }
 
