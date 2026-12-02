@@ -140,14 +140,41 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     if (throw_on_error) throw std::invalid_argument(message);
     return false;
   };
+  // A refused key of device `name` of `kind` ("motor"), or of [robot] when
+  // `kind` is empty.
+  const auto refuse_key = [throw_on_error](std::string_view kind,
+                                           std::string_view name,
+                                           std::string_view key, double value,
+                                           std::string_view rule) -> bool {
+    if (throw_on_error) {
+      ThrowKey(kind.empty()
+                   ? std::string{"[robot]"}
+                   : std::string{kind} + " '" + std::string{name} + "'",
+               key, value, rule);
+    }
+    return false;
+  };
+  const auto count_fits = [throw_on_error](std::size_t count, std::size_t cap,
+                                           std::string_view kind) -> bool {
+    if (count <= cap) return true;
+    if (throw_on_error) {
+      throw std::invalid_argument(
+          "invalid hardware device count: " + std::to_string(count) + " " +
+          std::string{kind} + ", at most " + std::to_string(cap));
+    }
+    return false;
+  };
   // No device at all is a robot brought up before its first mechanism.
-  if (!(c.motors.size() <= kMaxMotors && c.sensors.size() <= kMaxSensors &&
-        c.digital_inputs.size() <= kMaxDigitalInputs &&
-        c.digital_outputs.size() <= kMaxDigitalOutputs &&
-        c.analog_inputs.size() <= kMaxAnalogInputs &&
-        c.encoders.size() <= kMaxEncoders &&
-        c.pwm_outputs.size() <= kMaxPwmOutputs)) {
-    return fail("invalid hardware device count");
+  if (!(count_fits(c.motors.size(), kMaxMotors, "motors") &&
+        count_fits(c.sensors.size(), kMaxSensors, "sensors") &&
+        count_fits(c.digital_inputs.size(), kMaxDigitalInputs,
+                   "digital inputs") &&
+        count_fits(c.digital_outputs.size(), kMaxDigitalOutputs,
+                   "digital outputs") &&
+        count_fits(c.analog_inputs.size(), kMaxAnalogInputs, "analog inputs") &&
+        count_fits(c.encoders.size(), kMaxEncoders, "encoders") &&
+        count_fits(c.pwm_outputs.size(), kMaxPwmOutputs, "PWM outputs"))) {
+    return false;
   }
   // The RoboRIO loop's period, which its watchdog deadline follows.
   if (!(c.period_us >= 1000 && c.period_us <= 20000)) {
@@ -175,8 +202,9 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     }
     return false;
   }
+  // Phoenix updates a status signal at most 1000 times a second.
   if (!(Positive(c.status_hz) && c.status_hz <= 1000)) {
-    return fail("invalid status frequency");
+    return refuse_key("", "", "status_hz", c.status_hz, "is outside (0, 1000]");
   }
   CanBusList buses{};
   if (!CanBusesImpl(c, buses, throw_on_error)) return false;
@@ -245,12 +273,16 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     return true;
   };
 
-  auto device = [&](uint16_t id, const ConfigString& name,
-                    const ConfigString& bus, int can) -> bool {
+  auto device = [&](std::string_view kind, uint16_t id,
+                    const ConfigString& name, const ConfigString& bus,
+                    int can) -> bool {
     if (!check_base(id, name)) return false;
-    if (bus.empty() || bus.overflowed() || bus.size() > kMaxConfigNameLength ||
-        can < 0 || can > 62) {
-      return fail("invalid CAN address");
+    if (bus.empty() || bus.overflowed() || bus.size() > kMaxConfigNameLength) {
+      return fail("invalid CAN bus name");
+    }
+    // Phoenix 6 addresses a device by an id in 0..62 (63 is broadcast).
+    if (can < 0 || can > 62) {
+      return refuse_key(kind, name.view(), "can_id", can, "is outside [0, 62]");
     }
     if (!insert_address(bus.view(), can)) {
       return fail("duplicate CAN address on a bus");
@@ -259,17 +291,18 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
   };
 
   for (const auto& s : c.sensors) {
-    if (!device(s.id, s.name, s.bus, s.can_id)) return false;
+    if (!device("sensor", s.id, s.name, s.bus, s.can_id)) return false;
     if (!(s.kind == SensorKind::kCANcoder || s.kind == SensorKind::kPigeon2)) {
       return fail("unknown sensor kind");
     }
     if (!(std::isfinite(s.offset_rot) && s.offset_rot >= -0.5 &&
           s.offset_rot < 0.5)) {
-      return fail("invalid encoder offset");
+      return refuse_key("sensor", s.name.view(), "offset_rot", s.offset_rot,
+                        "is outside [-0.5, 0.5)");
     }
   }
   for (const auto& m : c.motors) {
-    if (!device(m.id, m.name, m.bus, m.can_id)) return false;
+    if (!device("motor", m.id, m.name, m.bus, m.can_id)) return false;
     if (m.master_id != 0) {
       if (m.master_id == m.id) return fail("motor cannot follow itself");
       const MotorConfig* master = nullptr;
@@ -286,9 +319,7 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     if (!(m.master_id == 0 || !m.foc)) return fail("a follower cannot set foc");
     const auto refuse = [&](std::string_view key, double value,
                             std::string_view rule) -> bool {
-      if (throw_on_error)
-        ThrowKey("motor '" + m.name.str() + "'", key, value, rule);
-      return false;
+      return refuse_key("motor", m.name.view(), key, value, rule);
     };
     constexpr std::string_view kAboveZero = "must be a finite number above 0";
     if (!Positive(m.supply_limit_a)) {
@@ -439,8 +470,10 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
   }
   for (const auto& ai : c.analog_inputs) {
     if (!check_base(ai.id, ai.name)) return false;
+    // The RoboRIO's 4 onboard and 4 MXP analog inputs.
     if (!(ai.channel >= 0 && ai.channel <= 7)) {
-      return fail("invalid analog channel");
+      return refuse_key("analog input", ai.name.view(), "channel", ai.channel,
+                        "is outside [0, 7]");
     }
     if (!claim_channel(analog_mask, ai.channel)) {
       return fail("duplicate analog channel");
@@ -464,7 +497,11 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
       if (!claim_channel(dio_mask, enc.dio_b)) {
         return fail("duplicate DIO channel");
       }
-      if (!Positive(enc.counts_per_rev)) return fail("invalid counts_per_rev");
+      if (!Positive(enc.counts_per_rev)) {
+        return refuse_key("encoder", enc.name.view(), "counts_per_rev",
+                          enc.counts_per_rev,
+                          "must be a finite number above 0");
+      }
       if (!std::isfinite(enc.offset_rot)) return fail("invalid encoder offset");
     } else {
       if (enc.kind != EncoderKind::kDutyCycle) {
@@ -475,14 +512,17 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
       }
       if (!(std::isfinite(enc.offset_rot) && enc.offset_rot >= -0.5 &&
             enc.offset_rot < 0.5)) {
-        return fail("invalid encoder offset");
+        return refuse_key("encoder", enc.name.view(), "offset_rot",
+                          enc.offset_rot, "is outside [-0.5, 0.5)");
       }
     }
   }
   for (const auto& pwm : c.pwm_outputs) {
     if (!check_base(pwm.id, pwm.name)) return false;
+    // The RoboRIO's 10 onboard and 10 MXP PWM outputs.
     if (!(pwm.channel >= 0 && pwm.channel <= 19)) {
-      return fail("invalid PWM channel");
+      return refuse_key("PWM output", pwm.name.view(), "channel", pwm.channel,
+                        "is outside [0, 19]");
     }
     if (!claim_channel(pwm_mask, pwm.channel)) {
       return fail("duplicate PWM channel");

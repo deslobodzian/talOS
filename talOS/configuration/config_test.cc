@@ -385,6 +385,99 @@ TEST(ConfigTest, MotorLimitsGearingAndProfileAreRefusedPastTheirBounds) {
   for (const auto& row : rows) ExpectBound(row);
 }
 
+// The RoboRIO's and Phoenix's ranges, each at its edge: CAN ids 0..62 (63
+// is Phoenix's broadcast), analog channels 0..7 and PWM channels 0..19
+// (onboard and MXP), status_hz up to 1000 (Phoenix's fastest signal
+// update), each device kind's cap (docs/DATA_FLOW.md), an offset_rot in
+// [-0.5, 0.5) and a quadrature encoder's counts_per_rev above 0 (a count is
+// divided by it).
+// REQ-CONTRACT-17
+TEST(ConfigTest, HardwareRangesAreRefusedPastTheirBounds) {
+  constexpr std::string_view kMotorCan = "[subsystems.test.motors.lift]\n";
+  constexpr std::string_view kCancoder =
+      "[subsystems.test.sensors.enc]\ncan_id = 1\n";
+  constexpr std::string_view kAnalog = "[subsystems.test.analog_inputs.pot]\n";
+  constexpr std::string_view kPwm = "[subsystems.test.pwm_outputs.light]\n";
+  constexpr std::string_view kDutyCycle =
+      "[subsystems.test.encoders.abs]\ntype = \"DutyCycleEncoder\"\n"
+      "dio = 0\n";
+  constexpr std::string_view kQuadrature =
+      "[subsystems.test.encoders.quad]\ndio_a = 0\ndio_b = 1\n";
+  constexpr std::string_view kRobot =
+      "[subsystems.test.sensors.enc]\ncan_id = 1\n[robot]\n";
+  const auto row = [](std::string rule, std::string_view base,
+                      std::string_view key, std::string_view accepted,
+                      std::string_view refused, std::string_view device) {
+    std::vector<std::string> named{std::string{key} + " = " +
+                                   std::string{refused}};
+    if (!device.empty()) named.emplace_back(device);
+    return Bound{std::move(rule),
+                 std::string{base} + std::string{key} + " = @\n",
+                 std::string{accepted}, std::string{refused}, std::move(named)};
+  };
+  std::vector<Bound> rows = {
+      row("motor can_id <= 62", kMotorCan, "can_id", "62", "63", "lift"),
+      row("motor can_id >= 0", kMotorCan, "can_id", "0", "-1", "lift"),
+      row("sensor offset_rot >= -0.5", kCancoder, "offset_rot", "-0.5",
+          "-0.5000000000000001", "enc"),
+      row("sensor offset_rot < 0.5", kCancoder, "offset_rot",
+          "0.49999999999999994", "0.5", "enc"),
+      row("analog channel <= 7", kAnalog, "channel", "7", "8", "pot"),
+      row("analog channel >= 0", kAnalog, "channel", "0", "-1", "pot"),
+      row("PWM channel <= 19", kPwm, "channel", "19", "20", "light"),
+      row("PWM channel >= 0", kPwm, "channel", "0", "-1", "light"),
+      row("status_hz <= 1000", kRobot, "status_hz", "1000",
+          "1000.0000000000001", ""),
+      row("duty-cycle offset_rot >= -0.5", kDutyCycle, "offset_rot", "-0.5",
+          "-0.5000000000000001", "abs"),
+      row("duty-cycle offset_rot < 0.5", kDutyCycle, "offset_rot",
+          "0.49999999999999994", "0.5", "abs"),
+      row("counts_per_rev > 0", kQuadrature, "counts_per_rev",
+          kSmallestPositive, "0", "quad"),
+  };
+  // The parser's own refusal, before Validate.
+  rows.push_back({"status_hz > 0",
+                  std::string{kRobot} + "status_hz = @\n",
+                  "",
+                  "0",
+                  {"status_hz"}});
+  // `count` devices of `section`, the i-th set up by `keys(i)`.
+  const auto devices = [](std::string_view section, std::size_t count,
+                          const auto& keys) {
+    std::string text;
+    for (std::size_t i = 0; i < count; ++i) {
+      text += "[subsystems.test." + std::string{section} + ".d" +
+              std::to_string(i) + "]\n" + keys(i);
+    }
+    return text;
+  };
+  const auto cap = [&](std::string_view section, std::size_t max,
+                       const auto& keys) {
+    rows.push_back({std::string{section} + " count <= " + std::to_string(max),
+                    "@",
+                    devices(section, max, keys),
+                    devices(section, max + 1, keys),
+                    {"device count"}});
+  };
+  const auto numbered = [](std::string key, int first) {
+    return [key, first](std::size_t i) {
+      return key + " = " + std::to_string(static_cast<int>(i) + first) + "\n";
+    };
+  };
+  cap("motors", hardware::kMaxMotors, numbered("can_id", 1));
+  rows.back().named.emplace_back("17 motors");
+  cap("sensors", hardware::kMaxSensors, numbered("can_id", 1));
+  cap("digital_inputs", hardware::kMaxDigitalInputs, numbered("dio", 0));
+  cap("digital_outputs", hardware::kMaxDigitalOutputs, numbered("dio", 0));
+  cap("analog_inputs", hardware::kMaxAnalogInputs, numbered("channel", 0));
+  cap("encoders", hardware::kMaxEncoders, [](std::size_t i) {
+    return "dio_a = " + std::to_string(2 * i) +
+           "\ndio_b = " + std::to_string(2 * i + 1) + "\n";
+  });
+  cap("pwm_outputs", hardware::kMaxPwmOutputs, numbered("channel", 0));
+  for (const auto& bound : rows) ExpectBound(bound);
+}
+
 // Every node's Driver Station view expires at command_timeout_us, and a packet
 // can follow the previous one by 20000 us plus a gateway period: the timeout
 // spans two such gaps, 2 * (20000 + period_us).

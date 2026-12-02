@@ -127,6 +127,14 @@ DutyCycleEncoder accepts `type`, `dio`, and `offset_rot`; `digital_outputs`
 accepts only `dio`, `digital_inputs` accepts `dio` plus the optional
 `sim_motor`, `sim_closed_at_rot`, `sim_closed_above`, `sim_closed_reads` and
 `sim_sensor` keys, and analog inputs and PWM outputs accept only `channel`.
+A motor's or CAN sensor's `can_id` must be in [0, 62] (Phoenix 6 broadcasts
+on 63), an analog input's `channel` in [0, 7] and a PWM output's in [0, 19]
+(the RoboRIO's onboard and MXP channels), `[robot] status_hz` in (0, 1000]
+(Phoenix's fastest signal update), a CANcoder's, Pigeon2's or
+DutyCycleEncoder's `offset_rot` in [-0.5, 0.5), and a QuadratureEncoder's
+`counts_per_rev` above 0; a refusal names the device, the key and its
+value. Each device kind's count is capped by the State datagram
+([device caps](../../docs/DATA_FLOW.md#state-frame-growth)).
 
 A motor's `supply_limit_a`, `stator_limit_a`, `max_voltage` (at most 12),
 `rotor_to_sensor_ratio`, `sensor_to_mechanism_ratio`, `max_velocity_rps`,
