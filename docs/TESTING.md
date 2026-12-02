@@ -75,16 +75,30 @@ test names; the tags are the link. A tag line starts with its first ID
 (`// REQ-SAFE-01, REQ-SAFE-02: why` tags both); an ID later in a sentence is
 prose, not a tag. A tag counts only when it is attached to a test case: in
 the comment block directly above it, with no blank line between (several
-tags may stack), or in a line of a Python test's own docstring. The case is a
-gtest `TEST`, `TEST_F`, `TEST_P`, `TYPED_TEST` or fixture class, a Python
-`test*` function or `Test*` or `TestCase` class (above its decorators), or a
-TypeScript `test(`, `it(` or `describe(`; a disabled or skipped one
-(`DISABLED_`, `#if 0`, a body opening with `GTEST_SKIP()`, `@unittest.skip`,
-a first `self.skipTest(`, `.skip`) holds none. A file header, a helper, a
-note between tests or inside a test's body is not a tag of any test.
-**[enforced: `tools/trace.py --check`; the tags it counts today though no
-case holds them are listed in `tools/trace_unattached.txt`, which only
-shrinks]**
+tags may stack), or in a line of a Python test's own docstring. The case is
+one that runs: a gtest `TEST`, `TEST_F`, `TEST_P` or `TYPED_TEST`, or a
+fixture class one of them uses; a `test*` method of a Python
+`unittest.TestCase` class, or that class (above its decorators), as unittest
+collects them (not a module-level or nested function, nor a method of a class
+no TestCase inherits); or a TypeScript `test(`, `it(` or `describe(`. A
+disabled, skipped or compiled-out one holds none: `DISABLED_`, a body opening
+with `GTEST_SKIP()`, an `#if` branch a literal `0`, `false` or `1` rules out
+(a platform guard such as `#ifdef __linux__` compiles on some CI host and
+counts); a unittest `skip`, `skipIf`, `skipUnless` or `expectedFailure` under
+any import alias, on the method, its class or a base class (a `skipIf` /
+`skipUnless` counts only on a literal condition that runs the case or a
+`sys.platform` guard; any other condition fails closed), a first
+`self.skipTest(` or `raise SkipTest` in the method or its class's `setUp` /
+`setUpClass`; `.skip`, `.todo`, an `x` prefix, a `skip` or `todo` option, or a
+call inside a disabled suite (`describe.skip(`, `.skipIf(...)(`); and options
+the tool cannot read (a spread, a variable) fail closed. Comments and string
+literals, raw strings included, are no code. A skip decided at run time inside
+the body (a conditional `GTEST_SKIP()` or `self.skipTest(`, an early return)
+is not seen. A file header, a helper, a note between tests or inside a test's
+body is not a tag of any test. **[enforced: `tools/trace.py --check`, which
+names why a tag above a case that never runs does not count; the tags it
+counts today though no case holds them are listed in
+`tools/trace_unattached.txt`, which only shrinks]**
 
 - Every SAFE, CONTRACT, and P0 requirement has a tagged test at its cheapest
   tier or below, or names the bench procedure ([BENCH.md](BENCH.md)) or open

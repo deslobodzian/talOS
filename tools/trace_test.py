@@ -79,10 +79,11 @@ class TraceTest(unittest.TestCase):
     def test_unknown_tag_fails_naming_file_and_line(self):
         failures, out = check(tree(**{
             "talOS/node/other_test.py":
-                "import x\n\n\n# REQ-SAFE-01, REQ-SAFE-99: why\n"
-                "def test_x():\n    pass\n"}))
+                "import unittest\n\n\nclass T(unittest.TestCase):\n\n"
+                "    # REQ-SAFE-01, REQ-SAFE-99: why\n"
+                "    def test_x(self):\n        pass\n"}))
         self.assertEqual(failures, 1, out)
-        self.assertIn("talOS/node/other_test.py:4:", out)
+        self.assertIn("talOS/node/other_test.py:6:", out)
         self.assertIn("REQ-SAFE-99", out)
 
     def test_a_waiver_holds_a_gap_and_fails_once_the_gap_closes(self):
@@ -951,7 +952,16 @@ ATTACHED_CC = {
     "else of if 0": ("#if 0\n#else\n// REQ-SAFE-01\nTEST(Node, Neutral) {}\n"
                      "#endif\n"),
     "fixture class": ("// REQ-SAFE-01\nclass Neutral : public "
-                      "::testing::TestWithParam<bool> {};\n"),
+                      "::testing::TestWithParam<bool> {};\n"
+                      "TEST_P(Neutral, Holds) {}\n"),
+    "platform guard": ("#ifdef __linux__\n// REQ-SAFE-01\nTEST(Node, Epoll) {}\n"
+                       "#endif\n"),
+    "defined guard": ("#if defined(__APPLE__)  // macOS\n// REQ-SAFE-01\n"
+                      "TEST(Node, Mach) {}\n#endif\n"),
+    "after a digit separator": ("TEST(Node, A) { int x = 1'000; }\n"
+                                "// REQ-SAFE-01\nTEST(Node, B) {}\n"),
+    "after a raw string": ('TEST(Node, A) { auto s = R"x(")x"; }\n'
+                           "// REQ-SAFE-01\nTEST(Node, B) {}\n"),
     "conditional skip": ("// REQ-SAFE-01\nTEST(Node, Neutral) {\n"
                          "  if (Slow()) GTEST_SKIP();\n}\n"),
 }
@@ -967,15 +977,34 @@ UNATTACHED_PY = {
                  "    self.skipTest('later')\n"),
     "blank line": "# REQ-SAFE-01\n\ndef test_x():\n    pass\n",
 }
+PY_CASE = "import unittest\n\n\nclass T(unittest.TestCase):\n\n"
 ATTACHED_PY = {
-    "comment": "# REQ-SAFE-01\ndef test_x():\n    pass\n",
-    "above decorators": ("import unittest\n\n\n# REQ-SAFE-01\n"
-                         "@unittest.skipIf(False, 'never')\n"
-                         "def test_x():\n    pass\n"),
-    "test docstring": ('def test_x():\n    """Does it.\n\n    REQ-SAFE-01\n'
-                       '    """\n'),
+    "comment": PY_CASE + "    # REQ-SAFE-01\n    def test_x(self):\n"
+                         "        pass\n",
+    "above decorators": (PY_CASE + "    # REQ-SAFE-01\n"
+                         "    @unittest.skipIf(False, 'never')\n"
+                         "    def test_x(self):\n        pass\n"),
+    "test docstring": (PY_CASE + '    def test_x(self):\n        """Does it.'
+                       '\n\n        REQ-SAFE-01\n        """\n'),
     "TestCase class": ("import unittest\n\n\n# REQ-SAFE-01\n"
-                       "class Neutral(unittest.TestCase):\n    pass\n"),
+                       "class Neutral(unittest.TestCase):\n"
+                       "    def test_x(self):\n        pass\n"),
+    "platform guard": (
+        "import sys\n" + PY_CASE + "    # REQ-SAFE-01\n"
+        "    @unittest.skipUnless(sys.platform.startswith('linux') or\n"
+        "                         sys.platform == 'darwin', 'POSIX')\n"
+        "    def test_x(self):\n        pass\n"),
+    "inherited from a mixin": (
+        "import unittest\n\n\nclass Checks:\n\n    # REQ-SAFE-01\n"
+        "    def test_x(self):\n        pass\n\n\n"
+        "class T(Checks, unittest.TestCase):\n    pass\n"),
+    "aliased TestCase": (
+        "from unittest import TestCase as Case\n\n\nclass T(Case):\n\n"
+        "    # REQ-SAFE-01\n    def test_x(self):\n        pass\n"),
+    "platform if": (
+        "import sys\nimport unittest\n\nif sys.platform == 'linux':\n"
+        "    class T(unittest.TestCase):\n\n        # REQ-SAFE-01\n"
+        "        def test_x(self):\n            pass\n"),
     "method": ("import unittest\n\n\nclass Neutral(unittest.TestCase):\n\n"
                "    # REQ-SAFE-01\n    async def test_x(self):\n"
                "        pass\n"),
@@ -988,8 +1017,157 @@ UNATTACHED_TS = {
 }
 ATTACHED_TS = {
     "test": "// REQ-SAFE-01\ntest('x', () => {});\n",
+    "skip false": "// REQ-SAFE-01\ntest('x', {skip: false}, () => {});\n",
+    "other option": "// REQ-SAFE-01\ntest('x', {timeout: 5}, () => {});\n",
+    "named callback": "// REQ-SAFE-01\ntest('x', check);\n",
+    "after a skipped sibling": ("describe('s', () => {\n"
+                                "  it.skip('a', () => {});\n"
+                                "  // REQ-SAFE-01\n  it('b', () => {});\n"
+                                "});\n"),
     "it": "// REQ-SAFE-01\n  it('x', () => {});\n",
     "describe": "// REQ-SAFE-01\ndescribe('x', () => {});\n",
+}
+
+# Cases that never run, each with a tag directly above it: (file, source,
+# a word of the reason the check prints). None may hold its tag.
+NEVER_RUN = {
+    # Python, as unittest collects.
+    "method of a skipped class": (
+        "a/node_test.py",
+        "import unittest\n\n\n@unittest.skip('later')\n"
+        "class T(unittest.TestCase):\n\n    # REQ-SAFE-01\n"
+        "    def test_x(self):\n        pass\n", "unittest.skip"),
+    "method of a skipped base": (
+        "a/node_test.py",
+        "import unittest\n\n\n@unittest.skip('later')\n"
+        "class Base(unittest.TestCase):\n    pass\n\n\nclass T(Base):\n\n"
+        "    # REQ-SAFE-01\n    def test_x(self):\n        pass\n",
+        "unittest.skip"),
+    "nested test function": (
+        "a/node_test.py",
+        PY_CASE + "    def test_a(self):\n        # REQ-SAFE-01\n"
+        "        def test_inner():\n            pass\n", "no test runner"),
+    "module-level function": (
+        "a/node_test.py",
+        "import unittest\n\n\n# REQ-SAFE-01\ndef test_x():\n    pass\n\n\n"
+        "if __name__ == '__main__':\n    unittest.main()\n", "module-level"),
+    "helper named test-something": (
+        "a/node_test.py", "# REQ-SAFE-01\ndef testdata_dir():\n    pass\n",
+        "module-level"),
+    "method of a plain class": (
+        "a/node_test.py",
+        "class Helper:\n\n    # REQ-SAFE-01\n    def test_x(self):\n"
+        "        pass\n", "not a unittest.TestCase"),
+    "Test-named plain class": (
+        "a/node_test.py",
+        "# REQ-SAFE-01\nclass TestHelper:\n    def test_x(self):\n"
+        "        pass\n", "not a module-level"),
+    "skip under an alias": (
+        "a/node_test.py",
+        "from unittest import skip as s\n" + PY_CASE +
+        "    # REQ-SAFE-01\n    @s('later')\n    def test_x(self):\n"
+        "        pass\n", "@s"),
+    "module alias": (
+        "a/node_test.py",
+        "import unittest as ut\n\n\nclass T(ut.TestCase):\n\n"
+        "    # REQ-SAFE-01\n    @ut.expectedFailure\n"
+        "    def test_x(self):\n        pass\n", "expectedFailure"),
+    "assigned alias": (
+        "a/node_test.py",
+        "import unittest\n\nlater = unittest.skip\n\n\n"
+        "class T(unittest.TestCase):\n\n    # REQ-SAFE-01\n"
+        "    @later('x')\n    def test_x(self):\n        pass\n", "@later"),
+    "skipIf true": (
+        "a/node_test.py",
+        PY_CASE + "    # REQ-SAFE-01\n    @unittest.skipIf(True, 'x')\n"
+        "    def test_x(self):\n        pass\n", "always skips"),
+    "skipUnless on an unknown condition": (
+        "a/node_test.py",
+        "import shutil\n" + PY_CASE + "    # REQ-SAFE-01\n"
+        "    @unittest.skipUnless(shutil.which('git'), 'x')\n"
+        "    def test_x(self):\n        pass\n", "cannot evaluate"),
+    "def under if False": (
+        "a/node_test.py",
+        "import unittest\n\nif False:\n    class T(unittest.TestCase):\n\n"
+        "        # REQ-SAFE-01\n        def test_x(self):\n"
+        "            pass\n", "never true"),
+    "deleted class": (
+        "a/node_test.py",
+        PY_CASE + "    # REQ-SAFE-01\n    def test_x(self):\n        pass\n"
+        "\n\ndel T\n", "deleted"),
+    "method defined twice": (
+        "a/node_test.py",
+        PY_CASE + "    # REQ-SAFE-01\n    def test_x(self):\n        pass\n\n"
+        "    def test_x(self):\n        pass\n", "defined again"),
+    "setUpClass skips": (
+        "a/node_test.py",
+        PY_CASE + "    @classmethod\n    def setUpClass(cls):\n"
+        "        raise unittest.SkipTest('x')\n\n    # REQ-SAFE-01\n"
+        "    def test_x(self):\n        pass\n", "setUpClass"),
+    # TypeScript.
+    "it inside describe.skip": (
+        "a/node.test.ts",
+        "describe.skip('s', () => {\n  // REQ-SAFE-01\n"
+        "  it('x', () => {});\n});\n", "disabled call on line 1"),
+    "it inside describe.skipIf": (
+        "a/node.test.ts",
+        "describe.skipIf(process.env.CI)('s', () => {\n  // REQ-SAFE-01\n"
+        "  it('x', () => {});\n});\n", "disabled call"),
+    "it inside a skipped describe": (
+        "a/node.test.ts",
+        "describe('s', {skip: true}, () => {\n  // REQ-SAFE-01\n"
+        "  it('x', () => {});\n});\n", "disabled case on line 1"),
+    "skip option on the next line": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('x',\n  {skip: true},\n  () => {});\n",
+        "`skip`"),
+    "quoted skip option": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('x', {'skip': true}, () => {});\n", "`skip`"),
+    "todo option": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('x', {todo: 'later'}, () => {});\n", "`todo`"),
+    "options in a variable": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('x', options, () => {});\n", "variable"),
+    "spread options": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('x', {...options}, () => {});\n", "spread"),
+    "it in a template literal": (
+        "a/node.test.ts",
+        "const s = `\n// REQ-SAFE-01\nit('x', () => {});\n`;\n", None),
+    # C++.
+    "if 0 with a comment": (
+        "a/node_test.cc",
+        "#if 0  // off\n// REQ-SAFE-01\nTEST(Node, Neutral) {}\n#endif\n",
+        "literal condition"),
+    "if false": (
+        "a/node_test.cc",
+        "#if false\n// REQ-SAFE-01\nTEST(Node, Neutral) {}\n#endif\n",
+        "literal condition"),
+    "elif 0": (
+        "a/node_test.cc",
+        "#ifdef X\n#elif (0)\n// REQ-SAFE-01\nTEST(Node, Neutral) {}\n"
+        "#endif\n", "literal condition"),
+    "else of if 1": (
+        "a/node_test.cc",
+        "#if 1\n#else\n// REQ-SAFE-01\nTEST(Node, Neutral) {}\n#endif\n",
+        "literal condition"),
+    "TEST in a raw string": (
+        "a/node_test.cc",
+        'const char* k = R"(\n// REQ-SAFE-01\nTEST(Node, Neutral) {}\n)";\n',
+        None),
+    "TEST in a block comment": (
+        "a/node_test.cc",
+        "/*\n// REQ-SAFE-01\nTEST(Node, Neutral) {}\n*/\n", None),
+    "listener class": (
+        "a/node_test.cc",
+        "// REQ-SAFE-01\nclass L : public testing::EmptyTestEventListener "
+        "{};\n", None),
+    "fixture no test uses": (
+        "a/node_test.cc",
+        "// REQ-SAFE-01\nclass F : public ::testing::Test {};\n"
+        "TEST(Other, X) {}\n", "suite of no live"),
 }
 
 
@@ -1014,6 +1192,19 @@ class TagAttachmentTest(unittest.TestCase):
                     found = self.tags(path, text)
                     self.assertTrue(found, text)
                     self.assertEqual({a for _, a in found}, {attached}, text)
+
+    # A case that never runs (skipped, disabled, compiled out, or one the
+    # runner does not collect) holds no tag, and the check says why.
+    def test_a_case_that_never_runs_holds_no_tag(self):
+        for name, (path, text, why) in NEVER_RUN.items():
+            with self.subTest(case=name):
+                reasons = {}
+                found = {attached for _, _, req_id, attached
+                         in trace.find_tags([path], lambda _: text, reasons)
+                         if req_id == "REQ-SAFE-01"}
+                self.assertEqual(found, {False}, text)
+                if why:
+                    self.assertIn(why, " ".join(reasons.values()), text)
 
     # A file-header tag and a free-standing one no longer cover the row: each
     # fails naming its line, and the row they named is untested.
