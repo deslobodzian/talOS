@@ -729,8 +729,9 @@ class DifferentialParityTest(unittest.TestCase):
             CppOperatorNode, PyOperatorNode, self.config, "operator", scenario,
             topics=[(PoseObservation, "/operator/status")])
 
-    # REQ-CONTRACT-14: PositionMechanism (set_goal, set_goal_units, hold, stop,
-    # stall fault + clear_fault), VelocityMechanism (spin-down, so goal,
+    # REQ-CONTRACT-14: PositionMechanism (set_goal, set_goal_units, hold,
+    # also across a node stall within the owner timeout, stop, stall fault +
+    # clear_fault), VelocityMechanism (spin-down, so goal,
     # command and measured velocity differ, and its restart after a node
     # stall), and RollerWithSensor match byte-for-byte between C++ and
     # Python.
@@ -751,6 +752,10 @@ class DifferentialParityTest(unittest.TestCase):
              parity.device("set_motor", "arm", 0.30, 0.0),
              parity.send(PositionTarget, "teleop", position_rot=0.90,
                          feedforward_v=0.25, then=0.02)),
+            ("a stall within the owner timeout keeps the hold's latch",
+             parity.send(PositionTarget, "teleop", position_rot=0.90,
+                         feedforward_v=0.25, then=0.0),
+             stall(0.04, then=0.02)),
             ("set_goal_units moves to 0.5 rot (180 deg)",
              ideal(True), set_mode(1),
              parity.send(PositionTarget, "teleop", position_rot=0.50,

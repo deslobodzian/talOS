@@ -135,14 +135,16 @@ A node that stalls (more than two of its periods between `update()` ticks:
 a stopped process, an overrunning tick) observes nothing meanwhile, and the
 bridge's owner timeout may send its motors neutral. So no time of such a
 gap beyond two periods counts toward what permits an action: a stall-homing
-push starts over, a hold latched before it is taken again where the
-mechanism is when it moved more than `tolerance_rot`, and the at-goal and
+push starts over, the at-goal and
 piece debounces count two periods of it (ticks persistently that far apart
 still confirm, more slowly), and at speed starts its count over. What stops or faults (the homing and move timeouts,
 `kStall`, `kHomingStall`) counts all of it, so a stall can trip them early.
 Two periods (`ObservationGap` in `params.h`) are at most the owner timeout
 in any config the loader accepts; a gap of exactly two periods (one missed
-tick) is observed time.
+tick) is observed time. A hold, which drives rather than permits, keeps its
+latch through any gap up to the owner timeout, through which the bridge
+kept driving it, and is taken again only after a longer one (`hold()`
+below).
 
 Each class allocates only in its constructor. A bad parameter throws
 `std::invalid_argument` naming `<name>.<key>` at construction.
@@ -245,11 +247,17 @@ switch reads closed, on a valid sample, with the homed mechanism more than
 `home_margin_rot` into its travel); `kStall`; `kMoveTimeout`.
 
 `hold()` drives to the position the mechanism had when the current run of
-`hold()` calls began; it too needs a live target. After a stalled node it
-holds where the mechanism is when that is more than `tolerance_rot` from
-the latch (it moved unseen, perhaps sagging in neutral), as a hold after a
-neutral spell does, rather than driving it back; within tolerance it keeps
-the latch, so ticks persistently past two periods do not walk it.
+`hold()` calls began; it too needs a live target. After a gap between
+ticks longer than the node's owner timeout (`OwnerTimeout` in `params.h`,
+the bridge's `hardware::OwnerTimeoutUs`), after which the bridge may have
+sent the motor neutral, it holds where the mechanism is when that is more
+than `tolerance_rot` from the latch (it moved unseen, perhaps sagging in
+neutral), as a hold after a neutral spell does, rather than driving it
+back; within tolerance it keeps the latch. Through a shorter gap the bridge
+kept the hold's demand, so the latch stands however far the mechanism
+reads from it, and a node ticking persistently past two periods within the
+owner timeout does not walk the latch down by the hold's steady-state
+error.
 
 ## Writing the arm yourself
 
@@ -453,7 +461,7 @@ paused without a goal, hold on an unhomed mechanism, stall and limit-switch
 homing on the physics simulator's motor and home switch, settling after
 limit-switch homing (no overshoot past a switch with no hard stop on the
 physics simulator, a timeout when it never comes to rest, a disable ending
-the run), gravity for elevator and arm, a hold after a node stall, turret wrap, at-goal and at-speed edges (the at-goal debounce and at speed across a node stall)
+the run), gravity for elevator and arm, a hold after a node stall (re-latched only past the owner timeout, kept through persistent gaps within it), turret wrap, at-goal and at-speed edges (the at-goal debounce and at speed across a node stall)
 (including at speed lost on a velocity sample past `ReadinessAgeBound` or
 of unknown age, and reached before the clock mapping converges, REQ-DEV-22), spin-down (including a first goal held neutral until its sample is recent at the tick, and a ramp restarted one step from the wheel after a node stall, or on every tick of a node whose ticks land persistently past two periods), faults, the roller's phases, an invalid piece-sensor sample
 (a held piece kept, intaking neutral, a debounce started over), the piece

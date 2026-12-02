@@ -93,6 +93,7 @@ PositionMechanism::PositionMechanism(Node& node, std::string_view name)
   // push's frame jump from motion.
   max_velocity_rps_ = motor.max_velocity_rps;
   gap_ = ObservationGap(node);
+  owner_timeout_ = OwnerTimeout(node);
   rezero_skew_ = RezeroAgeBound(hw);
   frame_jump_slack_ = std::max<Duration>(
       rezero_skew_ / 2, std::chrono::microseconds{hw.period_us});
@@ -279,9 +280,13 @@ void PositionMechanism::update() {
   request_ = Request::kStop;
 
   const Time now = node_->now();
-  // More than ObservationGap since the previous update() is a stalled node:
-  // the bridge's owner timeout may have sent the motor neutral meanwhile.
+  // More than ObservationGap since the previous update() is a stalled node,
+  // which observed nothing meanwhile. Only past the owner timeout may the
+  // bridge have sent the motor neutral; through a shorter gap it kept the
+  // last demand.
   const bool after_gap = last_update_ && now - *last_update_ > gap_;
+  const bool after_owner_timeout =
+      last_update_ && now - *last_update_ > owner_timeout_;
   last_update_ = now;
   connected_ = motor_.connected();
   driving_ = false;
@@ -420,7 +425,7 @@ void PositionMechanism::update() {
     idle(PositionPhase::kReady);
     return;
   }
-  drive_goal(request, request_rot, request_ff_v, now, after_gap);
+  drive_goal(request, request_rot, request_ff_v, now, after_owner_timeout);
 }
 
 // One tick of a live homing push. Returns false once this tick has set the
@@ -532,7 +537,7 @@ void PositionMechanism::reset_homing_run() {
 
 void PositionMechanism::drive_goal(Request request, double request_rot,
                                    double request_ff_v, Time now,
-                                   bool after_gap) {
+                                   bool after_owner_timeout) {
   if (!std::isfinite(position_rot_)) {
     idle(PositionPhase::kReady);
     return;
@@ -542,16 +547,19 @@ void PositionMechanism::drive_goal(Request request, double request_rot,
     // Hold the physical position latched when this hold began, clamped to the
     // travel without wrapping: wrapping a held position would spin a turret a
     // full turn on slight overshoot past a stop or on back-drive past half a
-    // turn. After a gap (a stalled node) the latch is a position from
-    // before it, and the mechanism may have moved unseen (sagged while the
-    // bridge's owner timeout held it neutral): more than tolerance_rot from
+    // turn. After a gap longer than the owner timeout (a stalled node the
+    // bridge may have sent neutral) the latch is a position from before it,
+    // and the mechanism may have sagged unseen: more than tolerance_rot from
     // the latch, it holds where it is now, as a hold after a neutral spell
-    // does, rather than driving back. Within tolerance it keeps the latch,
-    // so ticks persistently past the gap do not walk it by the hold's
-    // steady-state error on every tick.
+    // does, rather than driving back; within tolerance it keeps the latch.
+    // A shorter gap keeps the latch however far the mechanism reads: the
+    // bridge kept driving it there, so a shortfall is the hold's
+    // steady-state error (gravity against a hold with no integral term),
+    // and re-latching at it on each tick of a node ticking persistently
+    // past two periods would walk the latch down by that error every tick.
     const double here_rot = std::clamp(position_rot_, min_rot_, max_rot_);
-    if (!held_rot_ ||
-        (after_gap && std::abs(here_rot - *held_rot_) > tolerance_rot_)) {
+    if (!held_rot_ || (after_owner_timeout &&
+                       std::abs(here_rot - *held_rot_) > tolerance_rot_)) {
       held_rot_ = here_rot;
     }
     wrapped_goal = *held_rot_;

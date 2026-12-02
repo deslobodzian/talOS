@@ -102,7 +102,8 @@ class PositionMechanism {
   // The same goal in configured units (position_rot * units_per_rot).
   void set_goal_units(double position_units, double feedforward_v = 0);
   // Drive to the position held when this run of hold() calls began, or,
-  // on the first tick after a stalled node (ObservationGap), to where the
+  // on the first tick after a gap longer than the node's owner timeout
+  // (OwnerTimeout: the bridge may have sent the motor neutral), to where the
   // mechanism is when that is more than tolerance_rot from it. On an
   // unhomed mechanism it is neutral and never starts homing.
   void hold(double feedforward_v = 0);
@@ -155,7 +156,7 @@ class PositionMechanism {
   void fault(PositionFault reason);
   void idle(PositionPhase phase);
   void drive_goal(Request request, double request_rot, double request_ff_v,
-                  Time now, bool after_gap);
+                  Time now, bool after_owner_timeout);
   double wrap(double goal) const;
   double gravity_at(double position_rot) const;
   bool drives_home() const {
@@ -191,6 +192,7 @@ class PositionMechanism {
   Duration homing_min_push_{};
   double homing_min_travel_rot_{0};
   Duration gap_{};               // ObservationGap: a stalled node past it
+  Duration owner_timeout_{};     // OwnerTimeout: maybe neutral past it
   double max_velocity_rps_{0};   // the motor's, for frame-jump detection
   Duration rezero_skew_{};       // RezeroAgeBound: homing sample ages
   Duration frame_jump_slack_{};  // 1 status/gateway period for CAN/UDP jitter
