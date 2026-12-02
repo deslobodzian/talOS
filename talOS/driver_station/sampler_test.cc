@@ -129,7 +129,8 @@ TEST(DriverStationSampler, FirstTickSendsAndABackwardClockDoesNot) {
 
 // A mode change whose send failed (RevertSample) is retried on the next tick,
 // not kSamplePeriodUs later, with the generation of the tick that saw it; the
-// cadence then counts from the send that succeeded.
+// cadence then counts from the send that succeeded. A second RevertSample()
+// with no Sample() between undoes nothing more.
 // REQ-RT-13, REQ-SAFE-10
 TEST(DriverStationSampler, AFailedModeChangeSendRetriesAtOnce) {
   Sampler sampler;
@@ -137,6 +138,7 @@ TEST(DriverStationSampler, AFailedModeChangeSendRetriesAtOnce) {
   const uint64_t switch_us = kStartUs + kPeriodUs;
   const Tick failed = RunTick(sampler, kAutoEnabled, switch_us);
   ASSERT_TRUE(failed.sent);
+  sampler.RevertSample();
   sampler.RevertSample();
   const uint64_t retry_us = switch_us + kPeriodUs;
   const Tick retried = RunTick(sampler, kAutoEnabled, retry_us);

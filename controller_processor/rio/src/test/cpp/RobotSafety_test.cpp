@@ -7,7 +7,8 @@
 //      stall inside the first Apply()/ApplyOutputs() (REQ-SAFE-25). That
 //      TickSocketLink() makes that call before Endpoint::Tick() is
 //      SocketRetry_test.cpp's TickSocketLinkArmsTheWatchdogBeforeTheFirstApply.
-// The loop's Driver Station generations are DriverStationSampler_test.cpp's.
+// The loop's Driver Station generations are driver_station::Sampler's,
+// tested in //talOS/driver_station:sampler_test.
 #include "RobotSafety.h"
 
 #include <gtest/gtest.h>
