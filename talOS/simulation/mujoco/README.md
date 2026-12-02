@@ -67,7 +67,8 @@ the same States and the same `/sim/state/match`.
 **The game pieces** (REQ-DEV-43). A field model's contract: every free
 body of it is a game piece, and all are of one radius. The pieces are the
 model's free bodies other than the robot's root (the robot's other bodies
-hang below it), in body order: on `rebuilt_2026` its 504 FUEL, piece *k* being `fuel_k`; on the
+hang below it), in body order: on `rebuilt_2026` its 504 FUEL, `fuel_000` to `fuel_503`, piece *k*
+being `fuel_` and *k* in three zero-padded digits; on the
 flat carpet none. A field of more than 640, or of pieces whose first geoms'
 bounding radii differ, is refused, naming the count or two of the bodies.
 On the first tick and every round(50 ms / `[robot] period_us`)-th after it
