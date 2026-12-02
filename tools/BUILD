@@ -90,6 +90,8 @@ py_test(
     name = "new_robot_test",
     size = "small",
     srcs = [
+        "check_layers.py",
+        "lint_test_time.py",
         "new_robot.py",
         "new_robot_test.py",
         "new_subsystem.py",
@@ -114,6 +116,7 @@ py_test(
         "no_tsan",
     ],
     deps = [
+        ":bazel_query",
         ":sync_manifest_lib",
         "//talOS/python:talos",
         "@rules_python//python/runfiles",

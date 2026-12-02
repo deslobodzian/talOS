@@ -48,8 +48,10 @@ test helper a test includes or imports: a source whose stem ends in
 framework's `Sim` headers and module, which own simulated time), or a
 header under a `testdata` directory. A node
 package is a directory whose BUILD declares a node (talos_cc_node,
-talos_py_node, talos_cc_shared_node) under bench, examples or
-tools/scaffold_testdata, or one of the framework nodes' packages
+talos_py_node, talos_cc_shared_node) under bench, examples,
+tools/scaffold_testdata or an in-tree robot's root (a top-level directory
+holding main_processor/configuration/robot.toml, as new_robot writes it), or
+one of the framework nodes' packages
 (talOS/teleop, talOS/telemetry); a node package's tests are test sources.
 Other talOS packages that declare a node (talOS/launcher, talOS/node,
 talOS/node_api) do so only for test fixtures beside framework code that
@@ -80,6 +82,9 @@ import sys
 ALLOWLIST = "tools/lint_test_time_allowlist.txt"
 
 NODE_ROOTS = ("bench/", "examples/", "tools/scaffold_testdata/")
+# A top-level directory holding this file is an in-tree robot, the layout
+# `new_robot` writes, and a node root too (check_layers.robot_roots).
+ROBOT_CONFIG = "main_processor/configuration/robot.toml"
 # Framework nodes: packages outside NODE_ROOTS whose sources are node code.
 FRAMEWORK_NODE_PACKAGES = ("talOS/teleop", "talOS/telemetry")
 STUDIO_TESTS = "studio/tests/"
@@ -268,11 +273,15 @@ def _build_declares_node(text):
 
 
 def node_packages(files, read):
-    """Directories under NODE_ROOTS whose BUILD declares a node, and the
-    framework nodes' packages."""
+    """Directories under NODE_ROOTS or an in-tree robot's root whose BUILD
+    declares a node, and the framework nodes' packages."""
     packages = set(FRAMEWORK_NODE_PACKAGES)
+    roots = NODE_ROOTS + tuple(
+        path.split("/", 1)[0] + "/" for path in files
+        if path.count("/") == ROBOT_CONFIG.count("/") + 1
+        and path.split("/", 1)[1] == ROBOT_CONFIG)
     for path in files:
-        if (path.startswith(NODE_ROOTS) and
+        if (path.startswith(roots) and
                 os.path.basename(path) in ("BUILD", "BUILD.bazel") and
                 _build_declares_node(read(path))):
             packages.add(os.path.dirname(path))

@@ -26,7 +26,9 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
 - only talOS/simulation/mujoco/... links or has visibility to C++ libraries
   under talOS/simulation/mujoco/...;
 - every tracked `talOS/<pkg>` package and top-level Bazel root is explicitly
-  mapped to a layer (unmapped packages/roots fail closed);
+  mapped to a layer (unmapped packages/roots fail closed); an in-tree robot,
+  a top-level directory holding `main_processor/configuration/robot.toml` as
+  `new_robot` writes it, is robot code like bench/ without being listed;
 - talOS/python reaches the rest of talOS only through talOS/node_api's C ABI,
   generated messages and schemas, and C++ nodes exported for talos.cpp_node;
 - a robot, example or bench node package depends directly on no rule of
@@ -196,8 +198,13 @@ BESIDE_THE_STACK = (
     "talOS/vision",
 )
 
-# Robot code and what sits beside talOS; talOS never depends on them.
+# Robot code and what sits beside talOS; talOS never depends on them. An
+# in-tree robot (robot_roots) joins it, NODE_ROOTS and CC_NODE_DEP_ROOTS
+# without being listed.
 OUTSIDE_TALOS = ("bench", "controller_processor", "examples", "studio")
+# What makes a top-level directory an in-tree robot: the layout
+# `new_robot` writes (bench/ has it too).
+ROBOT_CONFIG = "main_processor/configuration/robot.toml"
 
 # Exhaustive package/root registries so newly added talOS/<pkg> packages or
 # top-level robot roots fail closed until explicitly mapped to a layer.
@@ -566,12 +573,28 @@ class SourceViolation:
     header: str = ""
 
 
+def robot_roots(files):
+    """The top-level directories among tracked `files` that hold an in-tree
+    robot (ROBOT_CONFIG), sorted."""
+    return tuple(sorted({
+        path.split("/", 1)[0] for path in files
+        if path.count("/") == ROBOT_CONFIG.count("/") + 1
+        and path.split("/", 1)[1] == ROBOT_CONFIG
+        and path.split("/", 1)[0] != "talOS"}))
+
+
 def recursive(package):
     return package + "/..."
 
 
-def checks(node_packages):
-    """Every check, given the robot, example and bench node packages."""
+def checks(node_packages, robots=()):
+    """Every check, given the robot, example and bench node packages and the
+    in-tree robots' roots (robot_roots)."""
+    outside_talos = OUTSIDE_TALOS + tuple(
+        r for r in robots if r not in OUTSIDE_TALOS)
+    node_roots = NODE_ROOTS + tuple(r for r in robots if r not in NODE_ROOTS)
+    cc_node_dep_roots = CC_NODE_DEP_ROOTS + tuple(
+        r for r in robots if r not in CC_NODE_DEP_ROOTS)
     result = []
     for i, (layer, packages) in enumerate(STACK):
         above = [p for _, higher in STACK[i + 1:] for p in higher]
@@ -589,7 +612,7 @@ def checks(node_packages):
                                 exclude=exclude))
     result.append(Check("talOS/ below robots, examples, bench and studio",
                         "talOS/...",
-                        tuple(recursive(p) for p in OUTSIDE_TALOS)))
+                        tuple(recursive(p) for p in outside_talos)))
     result.append(Check(
         "talOS/geometry below talOS/vision, talOS/trajectory and talOS/aiming",
         "talOS/geometry/...",
@@ -614,7 +637,7 @@ def checks(node_packages):
         kind="direct",
         only_kinds=MUJOCO_CONFINED_KINDS,
         source=Set(
-            ("talOS/...",) + tuple(recursive(p) for p in OUTSIDE_TALOS),
+            ("talOS/...",) + tuple(recursive(p) for p in outside_talos),
             exclude=("talOS/simulation/mujoco/...",),
             rules_only=True,
         ),
@@ -633,7 +656,7 @@ def checks(node_packages):
                 others, kind="direct", rules_only=True,
                 except_generators=SHARED_GENERATORS))
     every_node = tuple(f"{p}:*" for p in node_packages)
-    for root in NODE_ROOTS:
+    for root in node_roots:
         if not every_node:
             break
         # Node binaries are executables a bundle carries, not a class.
@@ -652,7 +675,7 @@ def checks(node_packages):
         kind="direct",
         exclude=FORBIDDEN_NODE_DEPS_EXCLUDE,
         source=Set(
-            tuple(recursive(r) for r in CC_NODE_DEP_ROOTS),
+            tuple(recursive(r) for r in cc_node_dep_roots),
             only_kinds=("cc_library",),
             only_generators=CC_NODE_GENERATORS,
             except_testonly=True,
@@ -686,8 +709,10 @@ def strip_pattern(pattern):
     return pattern.removesuffix("/...").removesuffix(":*")
 
 
-def run(backend, out=sys.stdout):
-    """Runs every Bazel check against `backend`; returns the failure count."""
+def run(backend, out=sys.stdout, robots=()):
+    """Runs every Bazel check against `backend`, with the in-tree robots'
+    roots (robot_roots; `backend` discovers their node packages); returns the
+    failure count."""
     failures = 0
     used = set()
     node_samples = backend.node_sample_targets()
@@ -696,7 +721,7 @@ def run(backend, out=sys.stdout):
         failures += 1
         print(f"VIOLATION no node packages discovered under NODE_ROOTS "
               f"({', '.join(NODE_ROOTS)}) (fail closed)", file=out)
-    all_checks = checks(node_pkgs)
+    all_checks = checks(node_pkgs, robots)
     for check in all_checks:
         frm = strip_pattern(check.frm)
         allowed = [t for t in check.to if (frm, strip_pattern(t)) in ALLOWLIST]
@@ -833,7 +858,11 @@ def _exit_3_is_safe_external_only(stderr):
 
 
 class Bazel:
-    """Answers the checks with `bazel query` in the current workspace."""
+    """Answers the checks with `bazel query` in the current workspace, whose
+    in-tree robots' roots are `robots` (robot_roots)."""
+
+    def __init__(self, robots=()):
+        self.robots = tuple(robots)
 
     def query(self, expr, output="label", allow_external_exit_3=True):
         # --keep_going: some external packages cannot load on every host
@@ -860,7 +889,8 @@ class Bazel:
 
     def node_sample_targets(self):
         """One generated node rule label per node package under NODE_ROOTS."""
-        roots = " + ".join(f"//{r}/..." for r in NODE_ROOTS)
+        roots = " + ".join(f"//{r}/..." for r in NODE_ROOTS + tuple(
+            r for r in self.robots if r not in NODE_ROOTS))
         generators = "|".join(NODE_GENERATORS)
         labels = sorted(self.query(
             f"attr(generator_function, \"^({generators})$\", {roots})",
@@ -2532,9 +2562,11 @@ def run_mujoco_checks(files, read, out=sys.stdout, is_symlink=None):
 def run_layer_mapping_checks(files, out=sys.stdout):
     """Fails closed if any tracked `BUILD` / `BUILD.bazel` file lives in an
     unmapped `talOS/<pkg>` package or an unmapped top-level root outside
-    `OUTSIDE_TALOS` (in a repository that owns `talOS/`)."""
+    `OUTSIDE_TALOS` and the in-tree robots (robot_roots) (in a repository that
+    owns `talOS/`)."""
     failures = 0
     has_talos_tree = any(path.startswith("talOS/") for path in files)
+    known_roots = KNOWN_TOP_LEVEL_BUILD_ROOTS | frozenset(robot_roots(files))
     checked = 0
     for path in sorted(files):
         base = os.path.basename(path)
@@ -2559,11 +2591,12 @@ def run_layer_mapping_checks(files, out=sys.stdout):
                       f"`{talos_pkg}` is not assigned to a layer in "
                       f"tools/check_layers.py (RULES.md 5 / REQ-CONTRACT-16)",
                       file=out)
-        elif has_talos_tree and root not in KNOWN_TOP_LEVEL_BUILD_ROOTS:
+        elif has_talos_tree and root not in known_roots:
             failures += 1
             print(f"VIOLATION {path}: unmapped top-level Bazel root `{root}/` "
                   f"is not covered by OUTSIDE_TALOS in tools/check_layers.py "
-                  f"(RULES.md 5 / REQ-CONTRACT-16)", file=out)
+                  f"and holds no {ROBOT_CONFIG} (RULES.md 5 / "
+                  f"REQ-CONTRACT-16)", file=out)
     if not failures:
         print(f"Layer package mapping check passed ({checked} BUILD file(s))",
               file=out)
@@ -2780,9 +2813,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     failures = 0
-    if not args.source_only:
-        failures += run(Bazel())
     files = tracked_files()
+    if not args.source_only:
+        robots = robot_roots(files)
+        failures += run(Bazel(robots), robots=robots)
     failures += run_layer_mapping_checks(files)
     failures += run_source_checks(
         files, read_source_file, is_symlink=_has_symlink_component)

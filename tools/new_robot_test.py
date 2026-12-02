@@ -21,6 +21,8 @@ from unittest import mock
 
 from python.runfiles import runfiles
 
+from tools import check_layers
+from tools import lint_test_time
 from tools import new_robot
 from tools import new_subsystem
 from tools import sync_manifest
@@ -165,6 +167,50 @@ class NewRobotTest(unittest.TestCase):
                     sorted(n["name"] for n in graph["nodes"]),
                     sorted([mechanism, "hardware_node", "telemetry",
                             "teleop"]))
+
+    # REQ-DEV-23, REQ-RT-06: the documented in-tree flow writes a new
+    # top-level root; the repository's lints take it as robot code from its
+    # first commit (check_layers maps it, and holds it below talOS/ and to
+    # the node-package rules; lint_test_time scans its nodes as node code).
+    def test_generated_robot_root_is_robot_code_to_the_lints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, _, _ = workspace(tmp)
+            writes, _ = new_robot.plan(work, "my_robot", "gripper", "cpp")
+        generated = {os.path.relpath(path, work): content
+                     for path, _, content in writes}
+        node_source = "my_robot/main_processor/gripper/gripper.cc"
+        self.assertIn(node_source, generated)
+        # What else the repository holds, as `git ls-files` lists it.
+        files = sorted(generated) + [
+            "bench/main_processor/configuration/robot.toml",
+            "talOS/node/BUILD", "talOS/node/node.h", "tools/BUILD"]
+
+        def read(path):
+            return generated.get(path, "")
+
+        out = io.StringIO()
+        self.assertEqual(
+            check_layers.run_layer_mapping_checks(files, out=out), 0,
+            out.getvalue())
+        self.assertEqual(
+            check_layers.run_source_checks(files, read, exempt_cli_files={},
+                                           out=out), 0,
+            out.getvalue())
+        self.assertEqual(check_layers.robot_roots(files),
+                         ("bench", "my_robot"))
+        below_robots = [c for c in check_layers.checks([], ("my_robot",))
+                        if c.frm == "talOS/..."]
+        self.assertIn("my_robot/...", below_robots[0].to)
+        with mock.patch.object(check_layers.Bazel, "query",
+                               return_value=[]) as query:
+            check_layers.Bazel(("my_robot",)).node_sample_targets()
+        self.assertIn("//my_robot/...", query.call_args.args[0])
+
+        planted = dict(generated)
+        planted[node_source] += (
+            "\nvoid Wait() { std::this_thread::sleep_for(kTick); }\n")
+        hits = lint_test_time.scan(files, lambda p: planted.get(p, ""))
+        self.assertIn((node_source, "sleep"), hits)
 
     # REQ-CONTRACT-35
     def test_robot_with_no_mechanism_passes_the_graph_lint(self):
