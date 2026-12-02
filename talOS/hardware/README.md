@@ -131,14 +131,35 @@ accepts only `dio`, `digital_inputs` accepts `dio` plus the optional
 `sim_motor`, `sim_closed_at_rot`, `sim_closed_above`, `sim_closed_reads` and
 `sim_sensor` keys, and analog inputs and PWM outputs accept only `channel`.
 A motor's or CAN sensor's `can_id` must be in [0, 62] (Phoenix 6 broadcasts
-on 63), an analog input's `channel` in [0, 7] and a PWM output's in [0, 19]
-(the RoboRIO's onboard and MXP channels), `[robot] status_hz` in (0, 1000]
+on 63), an analog input's `channel` in [0, 7] (4 onboard, 4 on the MXP), a
+PWM output's in [0, 19] (0-9 the PWM header, 10-19 the MXP), every key that
+claims a digital channel (a digital input's or output's `dio`, a
+QuadratureEncoder's `dio_a` and `dio_b`, a DutyCycleEncoder's `dio`) in
+[0, 30] (0-9 the DIO header, 10-25 the MXP, 26-30 the SPI header;
+`hardware::kMaxDioChannel`), `[robot] status_hz` in (0, 1000]
 (Phoenix's fastest signal update), a CANcoder's, Pigeon2's or
 DutyCycleEncoder's `offset_rot` in [-0.5, 0.5), and a QuadratureEncoder's
 `counts_per_rev` above 0; a refusal names the device, the key and its
 value. Each device kind's count is capped by the State datagram
 ([device caps](../../docs/DATA_FLOW.md#state-frame-growth)); a refusal
 names the kind, the count and the cap.
+
+A RoboRIO pin opens once: the WPILib 2026 HAL allocates PWM and DIO
+channels from one table and throws on a second claim, which would fail the
+RoboRIO's whole configure. So config load and every gateway (`IsValid`)
+allow each digital channel and each PWM channel at most one device, and an
+MXP PWM channel also holds the pin of the
+DIO channel it shares (`hardware::MxpPwmSharedDio`, the HAL's
+`remapMXPPWMChannel`):
+
+| PWM channel | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| shares the pin of DIO | 10 | 11 | 12 | 13 | 18 | 19 | 20 | 21 | 22 | 23 |
+
+PWM header channels 0-9 share no pin, and nor do analog inputs. A pin
+claimed twice is refused naming both devices and the pin: `PWM output
+'light' channel = 14 uses MXP pin DIO 18, which digital input 'home' also
+uses; the RoboRIO opens a pin as PWM or as DIO, not both`.
 
 A motor's `supply_limit_a`, `stator_limit_a`, `max_voltage` (at most 12),
 `rotor_to_sensor_ratio`, `sensor_to_mechanism_ratio`, `max_velocity_rps`,

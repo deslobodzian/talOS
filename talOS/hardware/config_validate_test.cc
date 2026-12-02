@@ -1,9 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include "talOS/hardware/config.h"
 #include "talOS/hardware/config_wire.h"
@@ -47,6 +51,132 @@ TEST(ConfigValidate, DecodedStatusRateOutsideItsRangeIsRefused) {
     config.status_hz = status_hz;
     EXPECT_FALSE(DeserializeConfig(SerializeConfig(config), decoded))
         << status_hz;
+  }
+}
+
+// The RoboRIO's HAL (WPILib 2026 athena) allocates PWM and DIO channels from
+// one table: an MXP PWM channel takes a DIO pin, a second claim of a pin
+// throws, and its whole configure fails. A digital channel past 30 throws
+// too. Every gateway refuses (IsValid) what the HAL cannot open, and Validate
+// names both devices and the pin; each kind that claims a DIO pin (digital
+// input and output, either quadrature channel, a duty-cycle encoder) meets a
+// PWM output at each of PWM 0..19 and DIO 0..31. The pairs are the HAL's
+// remapMXPPWMChannel, written out rather than computed.
+// REQ-CONTRACT-17
+TEST(ConfigValidate, MxpPwmChannelsShareTheirDioPin) {
+  // {PWM channel, the DIO pin it shares}.
+  constexpr std::array<std::pair<int, int>, 10> kSharedPins = {{
+      {10, 10},
+      {11, 11},
+      {12, 12},
+      {13, 13},
+      {14, 18},
+      {15, 19},
+      {16, 20},
+      {17, 21},
+      {18, 22},
+      {19, 23},
+  }};
+  const auto shared = [&](int pwm, int dio) {
+    return std::find(kSharedPins.begin(), kSharedPins.end(),
+                     std::pair{pwm, dio}) != kSharedPins.end();
+  };
+  struct Claimant {
+    std::string_view device;  // as a refusal names it
+    void (*add)(Config&, int dio);
+  };
+  const Claimant kClaimants[] = {
+      {"digital input 'home'",
+       [](Config& c, int dio) {
+         c.digital_inputs.push_back({.id = 2, .name = "home", .dio = dio});
+       }},
+      {"digital output 'light'",
+       [](Config& c, int dio) {
+         c.digital_outputs.push_back({.id = 2, .name = "light", .dio = dio});
+       }},
+      // The other channel on a header pin (0, else 1), which no PWM shares.
+      {"encoder 'quad'",
+       [](Config& c, int dio) {
+         c.encoders.push_back({.id = 2,
+                               .name = "quad",
+                               .kind = EncoderKind::kQuadrature,
+                               .dio_a = dio,
+                               .dio_b = dio == 0 ? 1 : 0});
+       }},
+      {"encoder 'quad'",
+       [](Config& c, int dio) {
+         c.encoders.push_back({.id = 2,
+                               .name = "quad",
+                               .kind = EncoderKind::kQuadrature,
+                               .dio_a = dio == 0 ? 1 : 0,
+                               .dio_b = dio});
+       }},
+      {"encoder 'abs'",
+       [](Config& c, int dio) {
+         c.encoders.push_back({.id = 2,
+                               .name = "abs",
+                               .kind = EncoderKind::kDutyCycle,
+                               .dio_a = dio});
+       }},
+  };
+  int refused_pairs = 0;
+  for (const auto& claimant : kClaimants) {
+    for (int pwm = 0; pwm <= 19; ++pwm) {
+      for (int dio = 0; dio <= 31; ++dio) {
+        Config config;
+        claimant.add(config, dio);
+        config.pwm_outputs.push_back(
+            {.id = 1, .name = "servo", .channel = pwm});
+        const bool pin_shared = shared(pwm, dio);
+        const bool valid = dio <= 30 && !pin_shared;
+        SCOPED_TRACE(std::string{claimant.device} + " at DIO " +
+                     std::to_string(dio) + ", PWM output at " +
+                     std::to_string(pwm));
+        EXPECT_EQ(IsValid(config), valid);
+        if (valid || !pin_shared) continue;
+        ++refused_pairs;
+        try {
+          Validate(config);
+          ADD_FAILURE() << "validated";
+        } catch (const std::invalid_argument& error) {
+          const std::string what = error.what();
+          for (const std::string named :
+               {std::string{claimant.device}, std::string{"PWM output 'servo'"},
+                "DIO " + std::to_string(dio)}) {
+            EXPECT_NE(what.find(named), std::string::npos)
+                << named << ": " << what;
+          }
+        }
+      }
+    }
+  }
+  EXPECT_EQ(refused_pairs, 5 * 10);
+
+  // Two claims of one pin of a kind are refused naming both devices too.
+  Config two_dio;
+  two_dio.digital_inputs.push_back({.id = 1, .name = "home", .dio = 18});
+  two_dio.digital_outputs.push_back({.id = 2, .name = "light", .dio = 18});
+  Config two_pwm;
+  two_pwm.pwm_outputs.push_back({.id = 1, .name = "left", .channel = 14});
+  two_pwm.pwm_outputs.push_back({.id = 2, .name = "right", .channel = 14});
+  for (const auto& [config, named] :
+       {std::pair{
+            two_dio,
+            std::array<std::string_view, 3>{
+                "digital input 'home'", "digital output 'light'", "DIO 18"}},
+        std::pair{two_pwm,
+                  std::array<std::string_view, 3>{
+                      "PWM output 'left'", "PWM output 'right'", "PWM 14"}}}) {
+    EXPECT_FALSE(IsValid(config));
+    try {
+      Validate(config);
+      ADD_FAILURE() << named[2] << " claimed twice validated";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      for (const auto name : named) {
+        EXPECT_NE(what.find(name), std::string::npos) << name << ": " << what;
+      }
+    }
   }
 }
 

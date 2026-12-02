@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -154,9 +155,32 @@ void CheckAcceptedConfig(const talos::config::RobotConfig& parsed) {
     EXPECT_TRUE(ai.channel >= 0 && ai.channel <= 7) << ai.channel;
     at_edge |= ai.channel == 7;
   }
+  // RoboRIO pins: digital channels 0..30, each claimed once, where MXP PWM
+  // channel 10 + i also claims DIO kMxpPin[i] (the HAL's
+  // remapMXPPWMChannel).
+  constexpr std::array<int, 10> kMxpPin = {10, 11, 12, 13, 18,
+                                           19, 20, 21, 22, 23};
+  std::array<int, 31> dio_claims{};
+  const auto dio = [&](int channel) {
+    EXPECT_TRUE(channel >= 0 && channel <= 30) << channel;
+    at_edge |= channel == 30;
+    if (channel >= 0 && channel <= 30) ++dio_claims[channel];
+  };
+  for (const auto& di : c.digital_inputs) dio(di.dio);
+  for (const auto& d : c.digital_outputs) dio(d.dio);
+  for (const auto& e : c.encoders) {
+    dio(e.dio_a);
+    if (e.kind == hw::EncoderKind::kQuadrature) dio(e.dio_b);
+  }
   for (const auto& pwm : c.pwm_outputs) {
     EXPECT_TRUE(pwm.channel >= 0 && pwm.channel <= 19) << pwm.channel;
     at_edge |= pwm.channel == 19;
+    if (pwm.channel >= 10 && pwm.channel <= 19) {
+      dio(kMxpPin[pwm.channel - 10]);
+    }
+  }
+  for (std::size_t pin = 0; pin < dio_claims.size(); ++pin) {
+    EXPECT_LE(dio_claims[pin], 1) << "DIO " << pin;
   }
   for (const auto& e : c.encoders) {
     if (e.kind == hw::EncoderKind::kDutyCycle) {
@@ -643,8 +667,11 @@ class ConfigGenerator {
            prefix + ".analog_inputs.pot]\n" +
            Line("channel", Value({"0", "7"}, {"8", "-1"})) + prefix +
            ".pwm_outputs.light]\n" +
-           Line("channel", Value({"0", "19"}, {"20", "-1"})) + prefix +
-           ".encoders.absolute]\ntype = \"DutyCycleEncoder\"\ndio = 9\n" +
+           // MXP PWM 14 and 19 share DIO 18 and 23, which nothing else
+           // claims; PWM 10 shares DIO 10, the quadrature encoder's dio_a.
+           Line("channel", Value({"0", "14", "19"}, {"20", "-1", "10"})) +
+           prefix + ".encoders.absolute]\ntype = \"DutyCycleEncoder\"\n" +
+           Line("dio", Value({"9", "30"}, {"31"})) +
            Line("offset_rot", Value({"-0.5", "0.49999999999999994", "0"},
                                     {"0.5", "-0.50000000000000011"})) +
            prefix + ".encoders.quadrature]\ndio_a = 10\ndio_b = 11\n" +

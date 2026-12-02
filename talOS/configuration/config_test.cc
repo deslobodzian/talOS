@@ -389,11 +389,12 @@ TEST(ConfigTest, MotorLimitsGearingAndProfileAreRefusedPastTheirBounds) {
 }
 
 // The RoboRIO's and Phoenix's ranges, each at its edge: CAN ids 0..62 (63
-// is Phoenix's broadcast), analog channels 0..7 and PWM channels 0..19
-// (onboard and MXP), status_hz up to 1000 (Phoenix's fastest signal
-// update), each device kind's cap (docs/DATA_FLOW.md), an offset_rot in
-// [-0.5, 0.5) and a quadrature encoder's counts_per_rev above 0 (a count is
-// divided by it).
+// is Phoenix's broadcast), analog channels 0..7, PWM channels 0..19
+// (onboard and MXP), every key that claims a digital channel 0..30 (DIO
+// header, MXP and SPI header), status_hz up to 1000 (Phoenix's fastest
+// signal update), each device kind's cap (docs/DATA_FLOW.md), an offset_rot
+// in [-0.5, 0.5) and a quadrature encoder's counts_per_rev above 0 (a count
+// is divided by it).
 // REQ-CONTRACT-17
 TEST(ConfigTest, HardwareRangesAreRefusedPastTheirBounds) {
   constexpr std::string_view kMotorCan = "[subsystems.test.motors.lift]\n";
@@ -438,6 +439,27 @@ TEST(ConfigTest, HardwareRangesAreRefusedPastTheirBounds) {
       row("counts_per_rev > 0", kQuadrature, "counts_per_rev",
           kSmallestPositive, "0", "quad"),
   };
+  // Every key that claims a RoboRIO digital channel, in 0..30.
+  const struct {
+    std::string_view base;
+    std::string_view key;
+    std::string_view device;
+  } kDioKeys[] = {
+      {"[subsystems.test.digital_inputs.home]\n", "dio", "home"},
+      {"[subsystems.test.digital_outputs.light]\n", "dio", "light"},
+      {"[subsystems.test.encoders.quad]\ndio_b = 1\n", "dio_a", "quad"},
+      {"[subsystems.test.encoders.quad]\ndio_a = 1\n", "dio_b", "quad"},
+      {"[subsystems.test.encoders.abs]\ntype = \"DutyCycleEncoder\"\n", "dio",
+       "abs"},
+  };
+  for (const auto& dio : kDioKeys) {
+    rows.push_back(
+        row(std::string{dio.device} + " " + std::string{dio.key} + " <= 30",
+            dio.base, dio.key, "30", "31", dio.device));
+    rows.push_back(
+        row(std::string{dio.device} + " " + std::string{dio.key} + " >= 0",
+            dio.base, dio.key, "0", "-1", dio.device));
+  }
   // The parser's own refusal, before Validate.
   rows.push_back({"status_hz > 0",
                   std::string{kRobot} + "status_hz = @\n",

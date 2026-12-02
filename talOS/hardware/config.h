@@ -536,6 +536,27 @@ struct PwmConfig {
   bool operator==(const PwmConfig&) const = default;
 };
 
+// The RoboRIO's channels (WPILib 2026 athena HAL, PortsInternal.h), which
+// Validate holds every configuration to: digital channels 0-30 (0-9 the DIO
+// header, 10-25 the MXP, 26-30 the SPI header), PWM channels 0-19 (0-9 the
+// PWM header, 10-19 the MXP) and analog inputs 0-7 (0-3 onboard, 4-7 the
+// MXP). A digital input or output, either channel of a quadrature encoder and
+// a duty-cycle encoder each claim their DIO pin; analog inputs share nothing.
+inline constexpr int kMaxDioChannel = 30;
+// The DIO channel whose MXP pin PWM channel `pwm` drives, or -1 for a PWM
+// header channel (0-9). The HAL allocates PWM and DIO from one table
+// (remapMXPPWMChannel), so a PWM output and a DIO device on one pin cannot
+// both open.
+constexpr int MxpPwmSharedDio(int pwm) noexcept {
+  return pwm < 10 ? -1 : pwm < 14 ? pwm : pwm + 4;
+}
+static_assert(MxpPwmSharedDio(0) == -1 && MxpPwmSharedDio(9) == -1);
+static_assert(MxpPwmSharedDio(10) == 10 && MxpPwmSharedDio(11) == 11 &&
+              MxpPwmSharedDio(12) == 12 && MxpPwmSharedDio(13) == 13 &&
+              MxpPwmSharedDio(14) == 18 && MxpPwmSharedDio(15) == 19 &&
+              MxpPwmSharedDio(16) == 20 && MxpPwmSharedDio(17) == 21 &&
+              MxpPwmSharedDio(18) == 22 && MxpPwmSharedDio(19) == 23);
+
 struct Devices {
   std::string subsystem;
   std::vector<uint16_t> motors;
@@ -577,7 +598,9 @@ struct Config {
 // Throws before any device is opened. Unknown references and duplicate names,
 // logical IDs, or CAN addresses on a bus are rejected, and so is a config
 // naming more than kMaxCanBuses - 1 CAN buses besides "rio" or two that
-// differ only by case (CanBuses). Allocates nothing on a valid config.
+// differ only by case (CanBuses), a channel outside the RoboRIO's range or a
+// RoboRIO pin claimed twice (an MXP PWM channel claims MxpPwmSharedDio's
+// pin), naming both devices and the pin. Allocates nothing on a valid config.
 void Validate(const Config& config);
 // Non-throwing, allocation-free form of Validate() for the RoboRIO loop.
 bool IsValid(const Config& config) noexcept;

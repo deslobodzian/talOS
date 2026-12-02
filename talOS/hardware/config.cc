@@ -55,6 +55,28 @@ std::string FormatNumber(double x) { return FormatNumberInto(x).data(); }
                               std::string{rule});
 }
 
+// The device holding a RoboRIO pin, as a refusal names it: {"digital input",
+// "home"}. An empty name is a free pin.
+using PinOwner = std::pair<std::string_view, std::string_view>;
+
+// A second claim of a pin: "<kind> '<name>' <key> = <channel> uses
+// <pin_kind> <pin>, which <owner kind> '<owner name>' also uses".
+[[noreturn]] void ThrowPinClaimedTwice(std::string_view kind,
+                                       std::string_view name,
+                                       std::string_view key, int channel,
+                                       std::string_view pin_kind, int pin,
+                                       const PinOwner& owner) {
+  std::string why =
+      std::string{kind} + " '" + std::string{name} + "' " + std::string{key} +
+      " = " + std::to_string(channel) + " uses " + std::string{pin_kind} + " " +
+      std::to_string(pin) + ", which " + std::string{owner.first} + " '" +
+      std::string{owner.second} + "' also uses";
+  if (kind == "PWM output" && owner.first != "PWM output") {
+    why += "; the RoboRIO opens a pin as PWM or as DIO, not both";
+  }
+  throw std::invalid_argument(why);
+}
+
 struct Hash {
   uint64_t value{14695981039346656037ull};
   void Add(uint64_t x) noexcept {
@@ -231,9 +253,9 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
   std::array<std::pair<std::string_view, int>, kMaxMotors + kMaxSensors>
       addresses{};
   std::size_t address_count = 0;
-  uint32_t dio_mask = 0;
+  std::array<PinOwner, kMaxDioChannel + 1> dio_owners{};
   uint32_t analog_mask = 0;
-  uint32_t pwm_mask = 0;
+  std::array<PinOwner, 20> pwm_owners{};
 
   const auto insert_id = [&](uint16_t id) {
     for (std::size_t i = 0; i < id_count; ++i) {
@@ -261,6 +283,30 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     if ((mask & bit) != 0) return false;
     mask |= bit;
     return true;
+  };
+  // `kind` `name`'s `key` = `channel` takes `owners[pin]`, the holder of
+  // `pin_kind` `pin` ("DIO 18"), unless a device already holds it.
+  const auto claim_pin = [&](auto& owners, std::string_view pin_kind, int pin,
+                             std::string_view kind, std::string_view name,
+                             std::string_view key, int channel) -> bool {
+    PinOwner& owner = owners[static_cast<std::size_t>(pin)];
+    if (owner.second.empty()) {
+      owner = {kind, name};
+      return true;
+    }
+    if (throw_on_error) {
+      ThrowPinClaimedTwice(kind, name, key, channel, pin_kind, pin, owner);
+    }
+    return false;
+  };
+  // A key of a device that claims a RoboRIO digital channel: a digital input
+  // or output, either quadrature channel, a duty-cycle encoder.
+  const auto claim_dio = [&](std::string_view kind, std::string_view name,
+                             std::string_view key, int dio) -> bool {
+    if (!(dio >= 0 && dio <= kMaxDioChannel)) {
+      return refuse_key(kind, name, key, dio, "is outside [0, 30]");
+    }
+    return claim_pin(dio_owners, "DIO", dio, kind, name, key, dio);
   };
 
   auto check_base = [&](uint16_t id, const ConfigString& name) -> bool {
@@ -457,16 +503,14 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
   }
   for (const auto& di : c.digital_inputs) {
     if (!check_base(di.id, di.name)) return false;
-    if (!(di.dio >= 0 && di.dio <= 31)) return fail("invalid DIO channel");
-    if (!claim_channel(dio_mask, di.dio)) return fail("duplicate DIO channel");
+    if (!claim_dio("digital input", di.name.view(), "dio", di.dio)) {
+      return false;
+    }
   }
   for (const auto& do_dev : c.digital_outputs) {
     if (!check_base(do_dev.id, do_dev.name)) return false;
-    if (!(do_dev.dio >= 0 && do_dev.dio <= 31)) {
-      return fail("invalid DIO channel");
-    }
-    if (!claim_channel(dio_mask, do_dev.dio)) {
-      return fail("duplicate DIO channel");
+    if (!claim_dio("digital output", do_dev.name.view(), "dio", do_dev.dio)) {
+      return false;
     }
   }
   for (const auto& ai : c.analog_inputs) {
@@ -482,21 +526,18 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
   }
   for (const auto& enc : c.encoders) {
     if (!check_base(enc.id, enc.name)) return false;
-    if (!(enc.dio_a >= 0 && enc.dio_a <= 31)) {
-      return fail("invalid DIO channel");
+    // A duty-cycle encoder's one channel is its `dio` key.
+    const bool quadrature = enc.kind == EncoderKind::kQuadrature;
+    if (!claim_dio("encoder", enc.name.view(), quadrature ? "dio_a" : "dio",
+                   enc.dio_a)) {
+      return false;
     }
-    if (!claim_channel(dio_mask, enc.dio_a)) {
-      return fail("duplicate DIO channel");
-    }
-    if (enc.kind == EncoderKind::kQuadrature) {
-      if (!(enc.dio_b >= 0 && enc.dio_b <= 31)) {
-        return fail("invalid DIO channel");
-      }
+    if (quadrature) {
       if (enc.dio_a == enc.dio_b) {
         return fail("quadrature encoder dio_a and dio_b must differ");
       }
-      if (!claim_channel(dio_mask, enc.dio_b)) {
-        return fail("duplicate DIO channel");
+      if (!claim_dio("encoder", enc.name.view(), "dio_b", enc.dio_b)) {
+        return false;
       }
       if (!Positive(enc.counts_per_rev)) {
         return refuse_key("encoder", enc.name.view(), "counts_per_rev",
@@ -525,8 +566,17 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
       return refuse_key("PWM output", pwm.name.view(), "channel", pwm.channel,
                         "is outside [0, 19]");
     }
-    if (!claim_channel(pwm_mask, pwm.channel)) {
-      return fail("duplicate PWM channel");
+    if (!claim_pin(pwm_owners, "PWM", pwm.channel, "PWM output",
+                   pwm.name.view(), "channel", pwm.channel)) {
+      return false;
+    }
+    // An MXP channel's pin is also a DIO, which no DIO device may hold (every
+    // DIO device claimed its pin above).
+    const int shared_dio = MxpPwmSharedDio(pwm.channel);
+    if (shared_dio >= 0 &&
+        !claim_pin(dio_owners, "MXP pin DIO", shared_dio, "PWM output",
+                   pwm.name.view(), "channel", pwm.channel)) {
+      return false;
     }
   }
   return true;
