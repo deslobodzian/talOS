@@ -50,6 +50,10 @@ inline constexpr BytePublishOptions kTopicOptions{
 // The largest `stale_timeout_us`: config load's longest command_timeout_us.
 inline constexpr std::int64_t kMaxStaleTimeoutUs = 500'000;
 
+namespace telemetry_test {
+class FixedStreamId;  // tests/golden_test.cc
+}  // namespace telemetry_test
+
 class Telemetry {
  public:
   explicit Telemetry(Node& node)
@@ -202,6 +206,12 @@ class Telemetry {
   }
 
  private:
+  // The golden test's seam: it replaces stream_id_, drawn at random above,
+  // before the first update(), so the stream the node publishes is the same
+  // bytes on every run (testdata/golden/node_stream.bin). Nothing else
+  // changes it.
+  friend class telemetry_test::FixedStreamId;
+
   // A dictionary channel and the scalar it reads (channels.h).
   struct FieldReader {
     std::size_t channel_index;

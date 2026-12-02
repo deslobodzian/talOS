@@ -642,8 +642,8 @@ against `createStaticStudio` only where the rendered output carries a behaviour
 (staleness, unknown versus absent readings, parse errors). The data layer
 (store, events, discovery, robot status, manifest, hooks), the layout tree,
 the command palette and the registry have their own tests. The telemetry
-decoder is tested against a stream the C++ encoder wrote
-([golden stream](../talOS/telemetry/README.md#pages)), not only against
+decoder is tested against streams C++ wrote, the encoder's and the telemetry
+node's ([golden streams](../talOS/telemetry/README.md#pages)), not only against
 Studio's own encoder. The driver
 dashboard's layout, scrolling and freshness in a real browser are
 [`//studio:drive_browser_test`](#driver-dashboard-in-a-browser)'s.

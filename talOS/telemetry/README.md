@@ -77,18 +77,24 @@ one). A NaN or infinite reading is not absence: it travels as its
 bits, the bridge's JSON spells it `"NaN"`, `"Infinity"` or `"-Infinity"`, and
 Studio shows it as such and plots it as a gap.
 
-A golden stream, [`testdata/golden/stream.bin`](testdata/golden/stream.bin),
-pins these encodings between the two languages: dictionary pages, a
-keyframe and a change-only update over a status message with a field of
+Two golden streams in [`testdata/golden/`](testdata/golden/) pin these
+encodings between the two languages, over a status message with a field of
 every channel kind (each integer width, 64-bit values past 2^53 and below
 zero, float, double with −0, NaN and the infinities, an enum, a nested
-struct, alerts), written by the channel model and `frames.h`.
-`:golden_test` requires the encoder to reproduce it byte for byte, and
-`//studio:telemetry_golden_test` decodes it with Studio's
-`TelemetryDecoder` against the values the C++ test wrote, so a page or
-sample encoding changed on one side fails the other side's test. For an
-intended change, regenerate it and change the other side in the same
-commit:
+struct, alerts). `stream.bin`, written by the channel model and `frames.h`,
+holds dictionary pages, a keyframe and the Studio bridge's change-only
+update (a changed value, an `absent` channel, a full six-axis chassis).
+`node_stream.bin` is what the telemetry node's own `update()` publishes on
+a simulated clock, its stream id fixed through a test seam (production
+draws it at random): a pose topic and four status topics, so a tick of
+every channel takes two value pages, then ticks as topics go stale, down
+to the last keyframe of `pose/valid` and a tick that publishes nothing.
+`:golden_test` requires C++ to reproduce both byte for byte, and
+`//studio:telemetry_golden_test` decodes both with Studio's
+`TelemetryDecoder` against the values the C++ test's messages and script
+give, so a page or sample encoding changed on one side, or a change in
+what the node puts in a frame, fails a test. For an intended change,
+regenerate them and change the other side in the same commit:
 
 ```sh
 TALOS_UPDATE_GOLDEN=1 bazel run //talOS/telemetry:golden_test

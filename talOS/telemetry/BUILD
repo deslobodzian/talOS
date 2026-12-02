@@ -76,12 +76,13 @@ talos_messages(
     visibility = ["//visibility:private"],
 )
 
-# The golden telemetry stream (testdata/golden/stream.bin): dictionary pages,
-# a keyframe and a change-only update over every channel kind, written by the
-# channel model and frames.h. :golden_test regenerates and compares it, and
-# //studio:telemetry_golden_test decodes it with Studio's TelemetryDecoder,
-# so an encoding change on either side fails the other side's test (README.md,
-# "Pages", says how to update it).
+# The golden telemetry streams (testdata/golden/): stream.bin, dictionary
+# pages, a keyframe and a change-only update over every channel kind, written
+# by the channel model and frames.h; node_stream.bin, what the telemetry
+# node's update() publishes over a scripted source. :golden_test regenerates
+# and compares them, and //studio:telemetry_golden_test decodes them with
+# Studio's TelemetryDecoder, so an encoding change on either side fails the
+# other side's test (README.md, "Pages", says how to update them).
 # copy_to_bin, not rules_js's js_library: talOS loads nothing from
 # aspect_rules_js, a development dependency a dependent module does not get.
 # The copies sit in the output tree, where //studio's js_test reads data.
@@ -96,13 +97,24 @@ cc_test(
     size = "small",
     srcs = ["tests/golden_test.cc"],
     data = glob(["testdata/golden/*"]),
-    env = {"TALOS_GOLDEN_STREAM": "$(rlocationpath testdata/golden/stream.bin)"},
+    env = {
+        "TALOS_GOLDEN_NODE_STREAM": "$(rlocationpath testdata/golden/node_stream.bin)",
+        "TALOS_GOLDEN_STREAM": "$(rlocationpath testdata/golden/stream.bin)",
+    },
     deps = [
         ":channels",
         ":config_validation",
         ":frames",
         ":golden_message",
         ":schema",
+        ":telemetry",
+        "//talOS/configuration",
+        "//talOS/events",
+        "//talOS/introspection:describe",
+        "//talOS/msgs:geometry",
+        "//talOS/node",
+        "//talOS/node:access",
+        "//talOS/node:testing",
         "//talOS/schema:identity",
         "@flatbuffers//:runtime_cc",
         "@googletest//:gtest_main",

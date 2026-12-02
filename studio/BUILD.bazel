@@ -194,8 +194,8 @@ STUDIO_TESTS = {
 # responses, which //studio/review:review_test holds the server to. system:
 # the Studio bridge's golden graph and update, which
 # //studio/bridge:system_test holds the bridge to. telemetry_golden: the
-# telemetry encoder's golden stream, which //talOS/telemetry:golden_test
-# holds the encoder to. field_glb: the 2026 field's glTF binary the field
+# telemetry encoder's and node's golden streams, which
+# //talOS/telemetry:golden_test holds them to. field_glb: the 2026 field's glTF binary the field
 # generator builds, read by the path in STUDIO_TEST_ENV.
 STUDIO_TEST_DATA = {
     "declared_test": ["//talOS/launcher:graph_golden"],
