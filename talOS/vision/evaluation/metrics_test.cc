@@ -82,6 +82,24 @@ TEST(MetricsTest, JitterIgnoresConstantVelocityAndSkipsGaps) {
   EXPECT_DOUBLE_EQ(jitter.rms_per_axis, 2.0);
 }
 
+// The per-axis RMS divides the summed squared residual by every scalar in it,
+// axes times samples (no N - 1 correction), and sigma_estimate removes the
+// 1.5 sigma^2 variance of a midpoint residual. A 3-axis track of four samples
+// has two residuals: (2, 4, 4) - (0, 0, 0) at sample 1 and
+// (0, 0, 0) - (1, 2, 2) at sample 2, squared norms 36 and 9, sum 45. So
+// rms = sqrt(45 / 6) = sqrt(7.5) and sigma = sqrt(7.5 / 1.5) = sqrt(5).
+// Dividing by samples alone gives sqrt(22.5), by axes times (samples - 1)
+// sqrt(15), and an rms left unscaled sigma = sqrt(7.5).
+TEST(MetricsTest, JitterRmsAveragesOverAxesAndSamplesAndSigmaRemovesMidpoint) {
+  using V = Eigen::Matrix<double, 3, 1>;
+  const std::vector<std::optional<V>> track{V(0, 0, 0), V(2, 4, 4), V(0, 0, 0),
+                                            V(0, 0, 0)};
+  const auto jitter = SecondDifferenceJitter<3>(track);
+  EXPECT_EQ(jitter.samples, 2u);
+  EXPECT_DOUBLE_EQ(jitter.rms_per_axis, std::sqrt(7.5));
+  EXPECT_DOUBLE_EQ(jitter.sigma_estimate, std::sqrt(5.0));
+}
+
 TEST(MetricsTest, QuantileFiltersNaNElementsAndRejectsNonFiniteQ) {
   const double nan = std::numeric_limits<double>::quiet_NaN();
   const double inf = std::numeric_limits<double>::infinity();
