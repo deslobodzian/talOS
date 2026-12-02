@@ -229,15 +229,24 @@ Where RULES.md 12 is read too broadly or too narrowly:
    fails that gate before the product is judged, so every test depending on
    the helper carries `no_macos_sanitizer` (its own unit test,
    `//talOS/process:host_qualification_test`, excepted); the Linux sanitizer
-   legs and the per-push macOS job still run them.
-   **[enforced: `tools/check_testing_rules.py` (CI lint job
-   and `tools/prepush.sh` via `tools/source_lints.sh`) requires every
+   legs and the per-push macOS job still run them. Only a test depends on
+   the helper, and directly: no library, alias, binary or macro carries it
+   into another test. **[enforced: `tools/check_testing_rules.py` (CI lint
+   job and `tools/prepush.sh` via `tools/source_lints.sh`) requires every
    `perf`-tagged C++ target to depend unconditionally on
    `//talOS/process:host_qualification`, use `StallMeter`, and record
    `host_unqualified` and `[HOST_UNQUALIFIED]` (and any non-C++ `perf` target
-   to record `[HOST_UNQUALIFIED]`), and every test depending on
-   `//talOS/process:host_qualification` to carry `no_macos_sanitizer`; timed
-   integration/e2e host preconditions remain review]**
+   to record `[HOST_UNQUALIFIED]`); requires every test naming
+   `//talOS/process:host_qualification` in any attribute, however the label
+   is spelled (`@//`, `@@//`, `@talos//`), to carry `no_macos_sanitizer`;
+   refuses any rule that is not a test (by rule name: `*_test` or a known
+   test rule) naming it, and any `.bzl` file naming it; and requires the
+   helper's Bazel visibility to be an explicit list of `__pkg__` entries,
+   so Bazel refuses a dependent in any other package and a new one is an
+   edit to `talOS/process/BUILD`. In a package on that list, a label the
+   lint cannot read (assembled in a `.bzl` from pieces, or by string
+   formatting) remains review, as do timed integration/e2e host
+   preconditions]**
    The bench soak
    ([`bench/main_processor/simulation`](../bench/main_processor/simulation/README.md))
    qualifies its host per span instead. Its host probe, a harness thread,

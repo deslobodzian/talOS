@@ -26,12 +26,19 @@ cc_library(
 )
 
 # Host scheduling-noise probe and latency percentile helper for timed perf and
-# integration tests (docs/TESTING.md §6.7, §6.8).
+# integration tests (docs/TESTING.md §6.7, §6.8). Only tests may depend on it,
+# directly, carrying no_macos_sanitizer; its visibility lists each package
+# whose tests use it, so a new user is an edit here
+# (tools/check_testing_rules.py holds both).
 cc_library(
     name = "host_qualification",
     testonly = True,
     hdrs = ["host_qualification.h"],
-    visibility = ["//visibility:public"],
+    visibility = [
+        "//bench/main_processor:__pkg__",
+        "//talOS/bridge:__pkg__",
+        "//talOS/events:__pkg__",
+    ],
 )
 
 cc_test(

@@ -157,8 +157,8 @@ hosted macOS sanitizer runner cannot hold: tests that spawn many processes
 `//studio/bridge:registration_test`), since under macOS ASan/TSan one `fork()`
 costs about 30/375 ms; `//studio/bridge:integration_test`, whose `vmmap` of
 the instrumented bridge outruns its bound; and every test gated on
-`//talOS/process:host_qualification`, by rule
-([TESTING.md §6.7](TESTING.md#6-time-and-determinism)). The nightly macOS sanitizer legs filter that tag (locally, add
+`//talOS/process:host_qualification`, which only tests may depend on, by
+rule ([TESTING.md §6.7](TESTING.md#6-time-and-determinism)). The nightly macOS sanitizer legs filter that tag (locally, add
 `--test_tag_filters=-no_asan,-no_macos_sanitizer` or the `tsan` equivalent);
 the Linux legs run them. No
 project-code sanitizer findings are suppressed. Linux `metal` tests exercise CPU

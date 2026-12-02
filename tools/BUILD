@@ -308,8 +308,9 @@ py_test(
 # python3 tools/check_testing_rules.py (CI: the lint job)
 # Enforces docs/TESTING.md §6.7 (perf targets depend unconditionally on
 # //talOS/process:host_qualification, use StallMeter, and record
-# host_unqualified/[HOST_UNQUALIFIED]; every test depending on it carries
-# no_macos_sanitizer) and §8.2 (e2e/soak targets and
+# host_unqualified/[HOST_UNQUALIFIED]; only tests depend on it, directly,
+# carrying no_macos_sanitizer, and its visibility lists their packages) and
+# §8.2 (e2e/soak targets and
 # talos_sim_test preserve failure artifacts under TEST_UNDECLARED_OUTPUTS_DIR).
 py_test(
     name = "check_testing_rules_test",

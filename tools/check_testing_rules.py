@@ -19,12 +19,21 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
            source (outside comments).
    - Any non-C++ `perf`-tagged target must record `[HOST_UNQUALIFIED]` in its
      source (outside comments and Python docstrings).
-   - Every test target that depends on `//talOS/process:host_qualification`
-     (in any `select(...)` branch, through variables, `+` or `**kwargs`) must
-     carry `no_macos_sanitizer` in its own `tags` (in every branch), since the
+   - Every test target that names `//talOS/process:host_qualification` in
+     any attribute (in any `select(...)` branch, through variables, `+`,
+     `**kwargs` or a call wrapping them; spelled `//`, `@//`, `@@//`,
+     `@talos//`, `@@talos//` or `@@talos+//`) must carry
+     `no_macos_sanitizer` in its own `tags` (in every branch), since the
      macOS sanitizer runner fails its host gate before the product is judged.
      The helper's own unit test, `//talOS/process:host_qualification_test`,
      is exempt. Test rules whose `deps` cannot be resolved are errors.
+   - Only a test depends on the helper, directly: any other rule naming it
+     (a library, alias, binary, or a macro not named `*_test`) is an error,
+     and so is a `.bzl` file naming it, since either would carry it into
+     tests this lint cannot see.
+   - The helper's own `visibility` must be an explicit list of
+     `//<package>:__pkg__` entries, so Bazel refuses a dependent in any
+     other package and a new one is an edit to `talOS/process/BUILD`.
 
 2. Failure artifact preservation for `e2e`- and `soak`-tagged targets and
    `talos_sim_test` rules (docs/TESTING.md §8.2):
@@ -60,6 +69,15 @@ import sys
 
 SIM_CHECK_PATH = "talOS/build/sim_check.py"
 HOST_QUALIFICATION_DEP = "//talOS/process:host_qualification"
+HOST_QUALIFICATION_PACKAGE = "talOS/process"
+HOST_QUALIFICATION_NAME = "host_qualification"
+HOST_QUALIFICATION_TEXT = "host_qualification"
+# Spellings of a label in this repository (talOS is `@talos` to a robot).
+MAIN_REPO_PREFIXES = ("@@talos+//", "@@talos//", "@talos//", "@@//", "@//")
+# Calls that build values, not targets: a mention inside one is judged at
+# the rule that receives the value.
+VALUE_CALLS = frozenset({"select", "dict", "struct", "list", "len", "str"})
+PKG_VISIBILITY_RE = re.compile(r"//[A-Za-z0-9_./-]*:__pkg__")
 MACOS_SANITIZER_TAG = "no_macos_sanitizer"
 # The helper's own unit test judges its percentile and StallMeter code, not
 # the host, so it stays in the macOS sanitizer lanes.
@@ -366,9 +384,13 @@ def _resolve_string_list(node, bindings):
 
 
 def _normalize_dep_label(package, label):
-    """Normalizes a Bazel dep label to canonical `//pkg:target` form."""
-    if label.startswith("@talos//"):
-        label = label[len("@talos"):]
+    """Normalizes a Bazel dep label to canonical `//pkg:target` form; a label
+    in this repository however spelled (`@//`, `@@//`, `@talos//`,
+    `@@talos//`, `@@talos+//`) is the same `//` label."""
+    for prefix in MAIN_REPO_PREFIXES:
+        if label.startswith(prefix):
+            label = label[len(prefix) - 2:]
+            break
     if label.startswith("@"):
         return label
     if label.startswith("//"):
@@ -736,18 +758,49 @@ def _check_perf_target(label, build_path, lineno, is_cpp, kws, package,
     return problems
 
 
-def _check_host_gated_target(label, build_path, lineno, kws, star_kwargs,
-                             package, bindings):
-    """A test depending on the host-qualification helper carries
-    `no_macos_sanitizer` (docs/TESTING.md §6.7, §8.5)."""
-    if label in HOST_QUALIFICATION_SELF_TESTS:
+def _mentions_host_qualification(nodes, package, bindings):
+    """Whether any string any sub-expression of `nodes` can produce (a
+    literal, a variable, a concatenation, inside any call or comprehension)
+    names the host-qualification helper. Syntactic and over-approximate, so
+    an opaque wrapper (`fn(DEPS)`, `Label(...)`) does not hide it."""
+    for root in nodes:
+        for node in ast.walk(root):
+            if not isinstance(node, (ast.Constant, ast.Name, ast.BinOp)):
+                continue
+            values, _ = _possible_strings(node, bindings)
+            if any(_normalize_dep_label(package, v) == HOST_QUALIFICATION_DEP
+                   for v in values if isinstance(v, str)):
+                return True
+    return False
+
+
+def _check_host_gated_target(label, build_path, lineno, call, rule_name,
+                             is_test, package, bindings):
+    """Only a test may depend on the host-qualification helper, directly,
+    and it carries `no_macos_sanitizer` (docs/TESTING.md §6.7, §8.5). A
+    library, alias, binary or macro that is not a test would carry the
+    helper into tests this lint cannot see."""
+    if (label in HOST_QUALIFICATION_SELF_TESTS
+            or label == HOST_QUALIFICATION_DEP):
         return []
-    dep_nodes = ([kws["deps"]] if "deps" in kws else []) + list(star_kwargs)
-    possible_deps = set()
+    kws = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+    star_kwargs = [kw.value for kw in call.keywords if kw.arg is None]
+    mentioned = _mentions_host_qualification(
+        list(call.args) + [v for k, v in kws.items() if k != "name"]
+        + star_kwargs, package, bindings)
+    if not is_test:
+        if not mentioned:
+            return []
+        return [
+            f"{build_path}:{lineno}: {label} ({rule_name}) names "
+            f"{HOST_QUALIFICATION_DEP}; only a test rule may depend on it, "
+            f"directly (docs/TESTING.md §6.7: a library, alias, binary or "
+            f"macro would carry it into tests that do not carry "
+            f"{MACOS_SANITIZER_TAG})"
+        ]
     deps_resolved = True
-    for node in dep_nodes:
-        vals, ok = _possible_strings(node, bindings)
-        possible_deps |= vals
+    for node in ([kws["deps"]] if "deps" in kws else []) + star_kwargs:
+        _, ok = _possible_strings(node, bindings)
         deps_resolved = deps_resolved and ok
     if not deps_resolved:
         return [
@@ -755,8 +808,7 @@ def _check_host_gated_target(label, build_path, lineno, kws, star_kwargs,
             f"be statically resolvable (docs/TESTING.md §6.7: a dependent of "
             f"{HOST_QUALIFICATION_DEP} carries {MACOS_SANITIZER_TAG})"
         ]
-    normalized = {_normalize_dep_label(package, d) for d in possible_deps}
-    if HOST_QUALIFICATION_DEP not in normalized:
+    if not mentioned:
         return []
     guaranteed_tags = (
         _guaranteed_strings(kws["tags"], bindings) if "tags" in kws else set()
@@ -769,6 +821,42 @@ def _check_host_gated_target(label, build_path, lineno, kws, star_kwargs,
         f"(docs/TESTING.md §6.7: the macOS sanitizer runner fails its host "
         f"gate before the product is judged)"
     ]
+
+
+def _check_host_qualification_visibility(build_path, lineno, kws, bindings):
+    """The helper's Bazel visibility is an explicit list of `__pkg__`
+    entries, so every new dependent package is an edit to its BUILD file and
+    Bazel refuses a dependent anywhere else."""
+    values, ok = (_possible_strings(kws["visibility"], bindings)
+                  if "visibility" in kws else (set(), False))
+    if ok and values and all(PKG_VISIBILITY_RE.fullmatch(v) for v in values):
+        return []
+    return [
+        f"{build_path}:{lineno}: {HOST_QUALIFICATION_DEP} must set visibility "
+        f"to an explicit list of \"//<package>:__pkg__\" entries (no "
+        f"public, __subpackages__ or package group), one per package whose "
+        f"tests use it (docs/TESTING.md §6.7)"
+    ]
+
+
+def _check_bzl_mentions(files, read):
+    """A .bzl file naming the helper would hand it to rules the BUILD
+    analysis cannot see; only BUILD files may name it."""
+    problems = []
+    for path in sorted(files):
+        if not path.endswith(".bzl") or path.startswith("third_party/"):
+            continue
+        try:
+            text = read(path)
+        except (OSError, UnicodeDecodeError) as exc:
+            problems.append(f"{path}: cannot read .bzl file: {exc}")
+            continue
+        if HOST_QUALIFICATION_TEXT in text:
+            problems.append(
+                f"{path}: names {HOST_QUALIFICATION_TEXT}; only a test rule in "
+                f"a BUILD file may depend on {HOST_QUALIFICATION_DEP} "
+                f"(docs/TESTING.md §6.7)")
+    return problems
 
 
 def _extract_target_sources(label, build_path, lineno, kws, package, bindings):
@@ -1102,10 +1190,14 @@ def _check_call(call, state):
             default_srcs=default_srcs,
         ))
 
-    if _is_test_rule(rule_name, state.test_rule_names):
+    if rule_name not in VALUE_CALLS:
         state.problems.extend(_check_host_gated_target(
-            label, state.path, lineno, kws, star_kwargs, state.package,
+            label, state.path, lineno, call, rule_name,
+            _is_test_rule(rule_name, state.test_rule_names), state.package,
             state.bindings))
+    if label == HOST_QUALIFICATION_DEP:
+        state.problems.extend(_check_host_qualification_visibility(
+            state.path, lineno, kws, state.bindings))
 
     if not is_sim_test and ("e2e" in possible_tags or "soak" in possible_tags):
         state.e2e_count += 1
@@ -1361,6 +1453,7 @@ def check(files, read):
     sim_check_ok, sim_check_err = _sim_check_preserves_artifacts(
         files_set, read)
 
+    problems.extend(_check_bzl_mentions(files, read))
     for path in sorted(files):
         if not _is_build_file(path):
             continue

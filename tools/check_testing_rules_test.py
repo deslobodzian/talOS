@@ -854,6 +854,133 @@ cc_test(
         self.assertIn("statically resolvable", problems[0])
 
     # REQ-DEV-25
+    def test_every_path_to_the_helper_but_a_direct_test_dep_fails(self):
+        """Each way around the tag rule: another repository spelling of the
+        label, a rule that is not a test (testonly library, alias, binary
+        under an sh_test's data, a macro not named *_test, an opaque
+        wrapper), the helper's visibility left open, or a .bzl naming it."""
+        untagged = {
+            "apparent_main_repo": """
+cc_test(
+    name = "t_test",
+    srcs = ["t_test.cc"],
+    deps = ["@//talOS/process:host_qualification"],
+)
+""",
+            "canonical_main_repo": """
+cc_test(
+    name = "t_test",
+    srcs = ["t_test.cc"],
+    deps = ["@@//talOS/process:host_qualification"],
+)
+""",
+            "dep_in_another_attribute": """
+cc_test(
+    name = "t_test",
+    srcs = ["t_test.cc"],
+    implementation_deps = ["//talOS/process:host_qualification"],
+)
+""",
+        }
+        not_tests = {
+            "testonly_library_under_a_test": """
+cc_library(
+    name = "support",
+    testonly = True,
+    deps = ["//talOS/process:host_qualification"],
+)
+cc_test(
+    name = "t_test",
+    srcs = ["t_test.cc"],
+    deps = [":support"],
+)
+""",
+            "alias": """
+alias(
+    name = "hq",
+    actual = "//talOS/process:host_qualification",
+)
+cc_test(
+    name = "t_test",
+    srcs = ["t_test.cc"],
+    deps = [":hq"],
+)
+""",
+            "macro_not_named_test": """
+load("//tools:defs.bzl", "perf_gtest")
+perf_gtest(
+    name = "t",
+    srcs = ["t.cc"],
+    deps = ["//talOS/process:host_qualification"],
+)
+""",
+            "binary_in_sh_test_data": """
+cc_binary(
+    name = "host_gated_binary",
+    testonly = True,
+    srcs = ["b.cc"],
+    deps = ["//talOS/process:host_qualification"],
+)
+sh_test(
+    name = "t_test",
+    srcs = ["t_test.sh"],
+    data = [":host_gated_binary"],
+)
+""",
+            "opaque_wrapper_and_concatenation": """
+HQ = "//talOS/process:" + "host_qualification"
+cc_library(
+    name = "support",
+    deps = [dep for dep in [HQ]],
+)
+""",
+        }
+        for case, build in list(untagged.items()) + list(not_tests.items()):
+            with self.subTest(case=case):
+                problems, _ = run_check({
+                    "talOS/build/sim_check.py": VALID_SIM_CHECK,
+                    "pkg/BUILD": build,
+                    "pkg/t_test.cc": "int main() { return 0; }\n",
+                })
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("host_qualification", problems[0])
+                if case in not_tests:
+                    self.assertIn("only a test rule", problems[0])
+                else:
+                    self.assertIn("no_macos_sanitizer", problems[0])
+
+        open_visibility = {
+            "public": '["//visibility:public"]',
+            "subpackages": '["//talOS:__subpackages__"]',
+            "package_group": '["//tools:host_gated_tests"]',
+            "unresolvable": "VISIBLE",
+            "missing": None,
+        }
+        for case, visibility in open_visibility.items():
+            with self.subTest(case=case):
+                line = ("" if visibility is None
+                        else f"    visibility = {visibility},\n")
+                problems, _ = run_check({
+                    "talOS/build/sim_check.py": VALID_SIM_CHECK,
+                    "talOS/process/BUILD": (
+                        "cc_library(\n"
+                        '    name = "host_qualification",\n'
+                        "    testonly = True,\n" + line + ")\n"),
+                })
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("__pkg__", problems[0])
+
+        problems, _ = run_check({
+            "talOS/build/sim_check.py": VALID_SIM_CHECK,
+            "tools/defs.bzl": (
+                "def perf_gtest(name, **kwargs):\n"
+                '    native.cc_test(name = name, deps = '
+                '["@talos//talOS/process:host_qualification"], **kwargs)\n'),
+        })
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("tools/defs.bzl", problems[0])
+
+    # REQ-DEV-25
     def test_dependent_with_the_tag_and_the_helpers_own_test_pass(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -873,11 +1000,19 @@ cc_test(
     ] + ["//talOS/process:host_qualification"],
 )
 cc_library(
-    name = "not_a_test",
-    deps = ["//talOS/process:host_qualification"],
+    name = "not_a_dependent",
+    deps = ["//talOS/process:durable_sync"],
 )
 """,
             "talOS/process/BUILD": """
+cc_library(
+    name = "host_qualification",
+    testonly = True,
+    hdrs = ["host_qualification.h"],
+    visibility = [
+        "//pkg:__pkg__",
+    ],
+)
 cc_test(
     name = "host_qualification_test",
     srcs = ["host_qualification_test.cc"],
