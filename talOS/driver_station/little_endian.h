@@ -15,9 +15,16 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 
 namespace talos::driver_station {
+
+// A wire float is IEEE-754 (binary32 for the Driver Station's, binary64 for
+// the hardware codecs'), its bits written as a little-endian integer; a host
+// with another float format refuses to build rather than send other bits.
+static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
+static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
 
 // Writes the low `size` bytes of each integer, least significant first. A
 // byte that would pass the end of `data` is not written and clears `ok`;

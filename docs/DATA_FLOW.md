@@ -289,7 +289,10 @@ Sequence numbers still expose datagram gaps.
 Every multi-byte field on the link, frame header, chunk header and ACK
 included, is written little-endian byte by byte, never as the host's object
 representation (`frame.cc`, `config_wire.h`); the packed structs only fix the
-sizes asserted above.
+sizes asserted above. A float field is IEEE-754, binary64 in the hardware
+payloads and binary32 in the Driver Station's, its bits sent as a
+little-endian integer; a build whose `double` or `float` is not IEEE-754
+fails (`talOS/driver_station/little_endian.h`).
 
 ## Main-processor shared-memory slots
 
