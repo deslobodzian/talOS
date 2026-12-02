@@ -6,6 +6,8 @@
 # private venv under ${XDG_CACHE_HOME:-~/.cache}/talos/clang-18, so no system
 # package is needed. CI installs Ubuntu's clang-{format,tidy}-18 packages;
 # the wheels are 18.1.8, the same major release.
+# Its Python (the venv, the shebang rewrite, the flock fallback) runs on the
+# host's python3 and needs nothing past 3.9, macOS's.
 
 CLANG18_VERSION="18.1.8"
 _CLANG18_SH="$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"

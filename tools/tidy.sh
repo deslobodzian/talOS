@@ -348,4 +348,4 @@ if [ "$base_arg" = --all ]; then
 else
   clang18_base "$base_arg"
 fi
-python3 tools/run_clang_tidy.py "$BASE"
+"${TALOS_PYTHON:-python3}" tools/run_clang_tidy.py "$BASE"
