@@ -2107,6 +2107,12 @@ critical = false
     options.output_dir = out_dir;
     options.session_id = GenerateSessionId();
     options.config_path = config_path;
+    // Every stub exits by itself, and a critical member's clean exit is
+    // restarted unless its peers have all exited by the end of its restart
+    // backoff (RosterContinues): which one a loaded host gives is no part of
+    // what this test judges, so no member restarts and each runs once.
+    // HiddenOptOutRefusesBothFirstRunAndRestart judges the flag on a restart.
+    options.max_restarts = 0;
     options.binary_overrides["//talOS/bridge:hardware_node"] = WriteStubNode(
         "to_norm_hw",
         RecordingStub("hardware_node", "//talOS/bridge:hardware_node", invoked,
@@ -2153,6 +2159,7 @@ critical = false
     options.config_path = config_path;
     options.simulation = true;
     options.allow_graph_errors = true;
+    options.max_restarts = 0;  // Each member runs once, as above.
     options.binary_overrides["//talOS/bridge:hardware_node"] = WriteStubNode(
         "to_allow_hw",
         RecordingStub("hardware_node", "//talOS/bridge:hardware_node", invoked,
@@ -5817,6 +5824,11 @@ TEST(LauncherRemoteTest, LocalAddressResolvesAndForwardsToBridge) {
     }
     options.binary_overrides["//talOS/bridge:hardware_node"] =
         make_recording_bridge("local_addr_bound_hw");
+    // Every stub exits by itself, and a critical member's clean exit is
+    // restarted unless its peers have all exited by the end of its restart
+    // backoff (RosterContinues): which one a loaded host gives is no part of
+    // what this test judges, so no member restarts and each runs once.
+    options.max_restarts = 0;
     options.simulation = true;
     options.remote = "127.0.0.1";
     options.local_address = "127.0.0.1";
@@ -5850,6 +5862,7 @@ TEST(LauncherRemoteTest, LocalAddressResolvesAndForwardsToBridge) {
     ::remove(args_file.c_str());
     auto options = SessionFixture("local_addr_unset");
     std::filesystem::remove_all(options.output_dir);
+    options.max_restarts = 0;  // Each member runs once, as above.
     options.binary_overrides["//talOS/bridge:hardware_node"] =
         make_recording_bridge("local_addr_unset_hw");
     ASSERT_EQ(Launcher{options}.Run(), 0);
