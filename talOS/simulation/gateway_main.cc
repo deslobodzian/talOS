@@ -65,12 +65,15 @@ constexpr const char* kUsage =
 // Shared-memory slot contract: docs/DATA_FLOW.md.
 static_assert(sizeof(geometry::OdometrySample) == 56);
 
-// REQ-SAFE-02: matches Robot.cpp's enable gate — e-stop disables the gateway
-// even if kEnabled is still set in the control word.
+// REQ-SAFE-02: matches the RoboRIO program's enable gate (SocketLinkTick.h):
+// enabled only while a Driver Station is attached, and e-stop disables the
+// gateway even if kEnabled is still set in the control word.
 constexpr bool GatewayEnabled(uint32_t ds_flags) {
-  return (ds_flags & ds::kEnabled) != 0 && (ds_flags & ds::kEStop) == 0;
+  return (ds_flags & ds::kDsAttached) != 0 && (ds_flags & ds::kEnabled) != 0 &&
+         (ds_flags & ds::kEStop) == 0;
 }
 static_assert(GatewayEnabled(ds::kDsAttached | ds::kEnabled | ds::kTeleop));
+static_assert(!GatewayEnabled(ds::kEnabled | ds::kTeleop));
 static_assert(!GatewayEnabled(ds::kDsAttached | ds::kEnabled | ds::kTeleop |
                               ds::kEStop));
 static_assert(!GatewayEnabled(ds::kDsAttached | ds::kTeleop));
