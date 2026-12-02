@@ -1082,6 +1082,27 @@ struct DotCollisionRequest {
       : request{n.publish<Count>("/hw.request.dot")} {}
   Publisher<Count> request;
 };
+// Positive controls: the same shapes outside /hw/request open.
+struct HardwareStatePublisher {
+  explicit HardwareStatePublisher(Node& n)
+      : state{n.publish<Count>("/hw/state/plain")},
+        bytes{n.publish_bytes("/hw/state/bytes", 8)} {}
+  Publisher<Count> state;
+  BytePublisher bytes;
+};
+struct OwnRequestPublisher {
+  explicit OwnRequestPublisher(Node& n)
+      : request{n.publish<Count>("/own_request/request/hw")} {}
+  Publisher<Count> request;
+};
+
+// The refusal is the hardware-request one, not another invalid_argument such
+// as a malformed name.
+template <class N>
+void ExpectHardwareRequestRefused(Sim& sim, std::string_view name) {
+  ExpectInvalidArgumentNaming([&] { sim.add<N>(name); },
+                              {"cannot publish", "devices layer's flush"});
+}
 
 // REQ-SAFE-27
 TEST(Node, APlainPublisherOnAHardwareRequestIsRefused) {
@@ -1102,23 +1123,27 @@ state = "/~deadbeef12345678"
 state = "/hw/request/remapped"
 [subsystems.remapped_double.remap]
 state = "//hw/request/remapped"
+[subsystems.hw_state]
+[subsystems.own_request]
+[subsystems.remapped_state.remap]
+state = "/hw/state/remapped"
 
 [subsystems.mechanism.motors.unused]
 can_id = 1
 )");
-  EXPECT_THROW(sim.add<PlainRequest>("plain"), std::invalid_argument);
-  EXPECT_THROW(sim.add<ByteRequest>("bytes"), std::invalid_argument);
-  EXPECT_THROW(sim.add<DoubleSlashRequest>("double_slash"),
-               std::invalid_argument);
-  EXPECT_THROW(sim.add<TripleSlashRequest>("triple_slash"),
-               std::invalid_argument);
-  EXPECT_THROW(sim.add<DoubleSlashByteRequest>("bytes_double"),
-               std::invalid_argument);
-  EXPECT_THROW(sim.add<DotCollisionRequest>("dot"), std::invalid_argument);
-  EXPECT_THROW(sim.add<RemappedRequest>("hashed_shm"), std::invalid_argument);
-  EXPECT_THROW(sim.add<RemappedRequest>("remapped"), std::invalid_argument);
-  EXPECT_THROW(sim.add<RemappedRequest>("remapped_double"),
-               std::invalid_argument);
+  ExpectHardwareRequestRefused<PlainRequest>(sim, "plain");
+  ExpectHardwareRequestRefused<ByteRequest>(sim, "bytes");
+  ExpectHardwareRequestRefused<DoubleSlashRequest>(sim, "double_slash");
+  ExpectHardwareRequestRefused<TripleSlashRequest>(sim, "triple_slash");
+  ExpectHardwareRequestRefused<DoubleSlashByteRequest>(sim, "bytes_double");
+  ExpectHardwareRequestRefused<DotCollisionRequest>(sim, "dot");
+  ExpectHardwareRequestRefused<RemappedRequest>(sim, "hashed_shm");
+  ExpectHardwareRequestRefused<RemappedRequest>(sim, "remapped");
+  ExpectHardwareRequestRefused<RemappedRequest>(sim, "remapped_double");
+
+  EXPECT_NO_THROW(sim.add<HardwareStatePublisher>("hw_state"));
+  EXPECT_NO_THROW(sim.add<OwnRequestPublisher>("own_request"));
+  EXPECT_NO_THROW(sim.add<RemappedRequest>("remapped_state"));
 }
 
 // --- state machines --------------------------------------------------------
