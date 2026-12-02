@@ -2,9 +2,8 @@
 // 1. Critical node clean exit followed by respawn SpawnFailed (REQ-OPS-06,
 //    REQ-OPS-08, REQ-SAFE-29).
 // 2. RefuseLaunch draining refusal studio_bridge stdout past pipe capacity
-//    after port announcement and refreshing session_lock_ and
-//    session_directory_ every kLockFileRefresh (REQ-OPS-33, REQ-OPS-02,
-//    REQ-OPS-11, REQ-OPS-34, REQ-OPS-45).
+//    after port announcement and refreshing session_lock_ every
+//    kLockFileRefresh (REQ-OPS-45).
 // 3. StudioBridge::Finish preserving exit_code when a settling bridge exited
 //    normally before SIGKILL (REQ-OPS-08, REQ-OPS-30).
 // 4. PublishedEndpoints catching a running node that declared endpoints in
@@ -389,10 +388,10 @@ TEST(LauncherEdgeTest,
   ::unlink(peers_ready.c_str());
 }
 
-// REQ-OPS-33, REQ-OPS-02, REQ-OPS-34: RefuseLaunch must keep draining the
-// refusal studio_bridge's stdout even after port_announced (so writing > 64 KiB
-// after announcing its port never deadlocks) and must refresh session_lock_
-// every kLockFileRefresh.
+// REQ-OPS-45: RefuseLaunch must keep draining the refusal studio_bridge's
+// stdout even after port_announced (so writing > 64 KiB after announcing its
+// port never deadlocks) and must refresh session_lock_ every
+// kLockFileRefresh, and not before.
 TEST(LauncherEdgeTest,
      RefuseLaunchDrainsStdoutPastPipeCapacityAndRefreshesSessionLock) {
   NotifyCapture notify;
