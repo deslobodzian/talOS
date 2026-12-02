@@ -704,39 +704,50 @@ TEST(SimBelievability, RemoteCancoderFeedbackKeepsTheEncoderDirection) {
 
 // Under Phoenix 6's Follower request a follower drives in its master's
 // configured direction, reversed when opposed; its own Inverted does not
-// apply. CANcoders on each rotor show the physical direction.
+// apply. On one rigid shaft (opposed: mounted against its master) such a
+// follower adds its master's torque, so the shaft turns exactly as the
+// master alone turns half its inertia; one that took its own Inverted, or
+// ignored oppose_master, would fight it. A CANcoder on the master's rotor
+// shows the master's physical direction.
+// REQ-DEV-10
 TEST(SimFollowers, FollowerTakesItsMasterDirectionNotItsOwnInverted) {
+  constexpr double kInertia = 0.01;
+  const auto make = [](bool master_inverted) {
+    Config c = SingleMotorConfig();
+    c.motors[0].inverted = master_inverted;
+    c.motors[0].stator_limit_a = c.motors[0].supply_limit_a = 0.0;
+    c.sensors.push_back(
+        {10, "master_encoder", SensorKind::kCANcoder, 20, "rio"});
+    c.motors[0].feedback = Feedback::kRemoteCANcoder;
+    c.motors[0].feedback_sensor_id = 10;
+    return c;
+  };
+  const auto run = [](const Config& c, double inertia) {
+    PhysicsSimBackend backend;
+    backend.SetMechanisms({{.motor = "roller", .inertia_kg_m2 = inertia}});
+    EXPECT_TRUE(backend.Configure(c));
+    std::array<MotorRequest, kMaxMotors> cmd{};
+    cmd[0] = Duty(1, 0.5);
+    cmd[1] = Duty(2, 0.0);  // A follower runs only while not neutral.
+    EXPECT_TRUE(backend.Apply(cmd));
+    State s{};
+    uint64_t now_us = 0;
+    StepBackend(backend, s, now_us, 5000, 20);
+    return s.sensors[0].velocity_rps;
+  };
   for (const bool master_inverted : {false, true}) {
+    const double alone_rps = run(make(master_inverted), kInertia / 2.0);
+    EXPECT_GT(alone_rps * (master_inverted ? -1.0 : 1.0), 10.0);
     for (const bool follower_inverted : {false, true}) {
       for (const bool oppose : {false, true}) {
-        Config c = SingleMotorConfig();
-        c.motors[0].inverted = master_inverted;
+        Config c = make(master_inverted);
         auto follower = TestMotor(2, "follower", 2);
         follower.master_id = 1;
         follower.oppose_master = oppose;
         follower.inverted = follower_inverted;
+        follower.stator_limit_a = follower.supply_limit_a = 0.0;
         c.motors.push_back(follower);
-        for (std::size_t i = 0; i < 2; ++i) {
-          const auto id = static_cast<uint16_t>(10 + i);
-          c.sensors.push_back(
-              {id, i == 0 ? "master_encoder" : "follower_encoder",
-               SensorKind::kCANcoder, static_cast<int>(20 + i), "rio"});
-          c.motors[i].feedback = Feedback::kRemoteCANcoder;
-          c.motors[i].feedback_sensor_id = id;
-        }
-        PhysicsSimBackend backend;
-        ASSERT_TRUE(backend.Configure(c));
-        std::array<MotorRequest, kMaxMotors> cmd{};
-        cmd[0] = Duty(1, 0.5);
-        cmd[1] = Duty(2, 0.0);  // A follower runs only while not neutral.
-        ASSERT_TRUE(backend.Apply(cmd));
-        State s{};
-        uint64_t now_us = 0;
-        StepBackend(backend, s, now_us, 5000, 100);
-        const double master_rps = s.sensors[0].velocity_rps;
-        EXPECT_GT(master_rps * (master_inverted ? -1.0 : 1.0), 10.0);
-        EXPECT_NEAR(s.sensors[1].velocity_rps,
-                    master_rps * (oppose ? -1.0 : 1.0), 1e-9)
+        EXPECT_NEAR(run(c, kInertia), alone_rps, 1e-9 * std::abs(alone_rps))
             << "master_inverted=" << master_inverted
             << " follower_inverted=" << follower_inverted
             << " oppose=" << oppose;

@@ -216,6 +216,18 @@ cc_test(
     ],
 )
 
+# REQ-DEV-47: a follower and the CANcoders it reads in each simulated
+# backend, judged against what the RoboRIO reports.
+cc_test(
+    name = "follower_feedback_test",
+    size = "small",
+    srcs = ["follower_feedback_test.cc"],
+    deps = [
+        ":hardware",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "sim_physics_test",
     size = "small",
