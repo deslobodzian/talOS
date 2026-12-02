@@ -2099,6 +2099,114 @@ TEST(PositionMechanism, ArmGravityFollowsTheCosine) {
   EXPECT_NEAR(ff_at(-0.25), 0.0, 1e-9);
 }
 
+// Mechanisms whose parameters differ from the defaults: an arm level at
+// 0.25 rot (gravity_zero_rot) on gain slot 1, a pivot on plain position
+// control in slot 2, and a hoist that stalls only at 20 A or more.
+constexpr const char* kParamsToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.tilt.motors.tilt]
+can_id = 1
+feedback = "RemoteCANcoder"
+feedback_sensor = "tilt_cc"
+position_frame = "absolute"
+[subsystems.tilt.sensors.tilt_cc]
+type = "CANcoder"
+can_id = 2
+[subsystems.tilt.tilt]
+tolerance_rot = 0.01
+gravity = "arm"
+gravity_v = 1.0
+gravity_zero_rot = 0.25
+slot = 1
+
+[subsystems.pivot.motors.pivot]
+can_id = 3
+feedback = "RemoteCANcoder"
+feedback_sensor = "pivot_cc"
+position_frame = "absolute"
+[subsystems.pivot.sensors.pivot_cc]
+type = "CANcoder"
+can_id = 4
+[subsystems.pivot.pivot]
+tolerance_rot = 0.01
+control = "position"
+slot = 2
+
+[subsystems.hoist.motors.hoist]
+can_id = 5
+feedback = "RemoteCANcoder"
+feedback_sensor = "hoist_cc"
+position_frame = "absolute"
+[subsystems.hoist.sensors.hoist_cc]
+type = "CANcoder"
+can_id = 6
+[subsystems.hoist.hoist]
+tolerance_rot = 0.05
+stall_time_us = 200000
+stall_velocity_rps = 0.05
+stall_current_a = 20.0
+)";
+
+// gravity_zero_rot is where the arm is level with gravity_v up: the
+// feedforward is gravity_v * cos(2 pi (position - gravity_zero_rot)), so
+// with gravity_zero_rot = 0.25 it is +1 at 0.25, 0 at 0.0 and 0.5, and -1 at
+// 0.75.
+TEST(PositionMechanism, ArmGravityCountsFromGravityZero) {
+  Rig tilt{"tilt", kParamsToml};
+  tilt.Start();
+  const auto ff_at = [&](double position_rot) {
+    tilt.SetMotor(position_rot);
+    tilt.Drive(position_rot, 20ms);
+    EXPECT_EQ(tilt.Applied().mode, Mode::kMotionMagic);
+    return tilt.Applied().feedforward_v;
+  };
+  EXPECT_NEAR(ff_at(0.25), 1.0, 1e-9);
+  EXPECT_NEAR(ff_at(0.0), 0.0, 1e-9);
+  EXPECT_NEAR(ff_at(0.5), 0.0, 1e-9);
+  EXPECT_NEAR(ff_at(0.75), -1.0, 1e-9);
+}
+
+// The configured gain slot goes out with every request, for motion magic
+// and plain position control alike.
+TEST(PositionMechanism, RequestsCarryTheConfiguredSlot) {
+  Rig tilt{"tilt", kParamsToml};
+  tilt.Start();
+  tilt.Drive(0.2, 20ms);
+  EXPECT_EQ(tilt.Applied().mode, Mode::kMotionMagic);
+  EXPECT_EQ(tilt.Applied().slot, 1);
+
+  Rig pivot{"pivot", kParamsToml};
+  pivot.Start();
+  pivot.Drive(0.2, 20ms);
+  EXPECT_EQ(pivot.Applied().mode, Mode::kPosition);
+  EXPECT_EQ(pivot.Applied().slot, 2);
+}
+
+// A stall needs stator current at or above stall_current_a: a hoist short of
+// its goal and not moving faults after stall_time_us at 20 A, and never at
+// 19.9 A (the State carries current in tenths of an amp, so 19.9 is the
+// largest current below 20 that reaches the node).
+// REQ-SAFE-36
+TEST(PositionMechanism, StallNeedsStallCurrent) {
+  for (const double current_a : {19.9, 20.0}) {
+    SCOPED_TRACE(current_a);
+    Rig hoist{"hoist", kParamsToml};
+    hoist.SetMotor(0.0, 0.0, current_a);
+    hoist.Start();
+    hoist.Drive(1.0, 300ms);
+    if (current_a < 20.0) {
+      EXPECT_EQ(hoist.mech().fault(), PositionFault::kNone);
+      EXPECT_EQ(hoist.Applied().mode, Mode::kMotionMagic);
+    } else {
+      EXPECT_EQ(hoist.mech().fault(), PositionFault::kStall);
+      hoist.ExpectNeutral();
+    }
+  }
+}
+
 // With wrap_rot a turret goes to the equivalent of the goal nearest where it
 // is, inside its limits.
 // REQ-SAFE-36
