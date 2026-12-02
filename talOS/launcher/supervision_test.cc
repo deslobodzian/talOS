@@ -3323,6 +3323,90 @@ TEST(Supervision, SessionEndFeedsTheServiceWatchdogUntilTheFinalManifest) {
   std::filesystem::remove_all(options.output_dir);
 }
 
+// The session end's pings come from the work itself, between its units, so
+// a unit that does not return starves the service watchdog, as a hung
+// supervision pass does. alpha leaves its log as a named pipe the test opens
+// and holds, writing nothing, once the summary has opened it: the summary's
+// read then does not return. For one whole WATCHDOG_USEC (200 ms: two ping
+// intervals) no WATCHDOG=1 may arrive; a ping from a timer or helper thread
+// fails it. Once the pipe closes the session end pings again.
+// REQ-OPS-07
+TEST(Supervision, AHungSessionEndStopsFeedingTheServiceWatchdog) {
+  const std::string path = "/tmp/th_" + std::to_string(::getpid());
+  ::unlink(path.c_str());
+  const int socket = ::socket(AF_UNIX, SOCK_DGRAM, 0);
+  ASSERT_GE(socket, 0);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+  ASSERT_EQ(::bind(socket, reinterpret_cast<const sockaddr*>(&address),
+                   static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
+                                          path.size() + 1)),
+            0);
+  constexpr int kWatchdogMs = 200;  // WATCHDOG_USEC below
+  auto options = BaseOptions("watchdog_hung_end");
+  options.max_restarts = 0;
+  const std::string log =
+      NodeLogPath(options.output_dir + "/" + std::to_string(options.session_id),
+                  "alpha", 0);
+  options.binary_overrides["//example/alpha:node"] =
+      WriteStub("watchdog_hung_end_alpha", "mkfifo '" + log + "'\nexit 0\n");
+  const std::string after_alpha =
+      "while [ ! -p '" + log + "' ]; do sleep 0.01; done\nexit 0\n";
+  options.binary_overrides["//example/beta:node"] =
+      WriteStub("watchdog_hung_end_beta", after_alpha);
+  options.binary_overrides["//talOS/bridge:hardware_node"] =
+      WriteStub("watchdog_hung_end_hardware", after_alpha, "hardware_node");
+  // Waits at most `ms` for one datagram: its text, or empty.
+  const auto receive = [socket](int ms) -> std::string {
+    pollfd ready{socket, POLLIN, 0};
+    if (::poll(&ready, 1, ms) <= 0) return {};
+    char buffer[64];
+    const auto size = ::recv(socket, buffer, sizeof(buffer), 0);
+    return size > 0 ? std::string(buffer, static_cast<std::size_t>(size))
+                    : std::string{};
+  };
+  bool held = false;
+  std::string while_hung;
+  bool resumed = false;
+  std::jthread disk{[&] {
+    int fd = -1;
+    // Polled every 5 ms for at most kHangSeconds; ENXIO until the summary
+    // opens the pipe for reading.
+    for (int round = 0; round < kHangSeconds * 200 && fd < 0; ++round) {
+      fd = ::open(log.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+      if (fd < 0) (void)receive(5);
+    }
+    if (fd < 0) return;
+    held = true;
+    // Sent before the summary opened the pipe: queued already, drained here.
+    while (!receive(0).empty()) {
+    }
+    while_hung = receive(kWatchdogMs);
+    ::close(fd);  // An empty log: the summary skips it and goes on.
+    while (!resumed) {
+      const std::string message = receive(kHangSeconds * 1000);
+      if (message.empty()) break;
+      resumed = message == "WATCHDOG=1";
+    }
+  }};
+  ::setenv("NOTIFY_SOCKET", path.c_str(), 1);
+  ::setenv("WATCHDOG_USEC", "200000", 1);
+  const int status = RunSession(options);
+  ::unsetenv("NOTIFY_SOCKET");
+  ::unsetenv("WATCHDOG_USEC");
+  disk.join();
+  EXPECT_EQ(status, 0);
+  ASSERT_TRUE(held) << "the summary never opened alpha's log";
+  EXPECT_EQ(while_hung, "")
+      << "a ping went out while the session end was held for " << kWatchdogMs
+      << " ms (WATCHDOG_USEC)";
+  EXPECT_TRUE(resumed) << "no WATCHDOG=1 after the held read returned";
+  ::close(socket);
+  ::unlink(path.c_str());
+  std::filesystem::remove_all(options.output_dir);
+}
+
 #ifdef __linux__
 TEST(Supervision, NotifierSupportsAbstractSocketNames) {
   // Abstract names live in the network namespace, which concurrent sandboxed
