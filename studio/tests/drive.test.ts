@@ -1195,18 +1195,35 @@ test('list selectors keep the margin, padding, gap and height listRowsFit models
   for (const list of ['.nodes', '.checks']) {
     const d = declsFor(list);
     assert.equal(d.get('column-gap'), 'var(--drive-list-gap)', `${list} column-gap`);
-    assert.equal(d.get('row-gap'), undefined, `${list} must not set row-gap`);
     assert.equal(d.get('gap'), undefined, `${list} must not set gap (adds row-gap)`);
-    assert.equal(d.get('margin'), undefined, `${list} must not add margin`);
-    assert.equal(d.get('padding'), undefined, `${list} must not add padding`);
   }
 
   for (const item of ['.alerts li', '.nodes li', '.checks li']) {
     const d = declsFor(item);
     assert.equal(d.get('height'), 'var(--drive-row)', `${item} height`);
     assert.equal(d.get('gap'), 'var(--drive-item-gap)', `${item} gap`);
-    assert.equal(d.get('margin'), undefined, `${item} must not add margin`);
-    assert.equal(d.get('padding'), undefined, `${item} must not add padding`);
+  }
+
+  // No rule ending at a list or its rows (`ul`, `.nodes`, `.nodes > li`, a
+  // bare `li`) sets a nonzero margin or padding, shorthand or longhand
+  // (margin-bottom, padding-block, ...), or a row gap.
+  const listOrRow = (s: string) => {
+    const last = s.split(/\s*[\s>+~]\s*/).pop()!;
+    return /^(ul|li)?(\.(nodes|checks|alerts))?$/.test(last) && last !== '';
+  };
+  for (const r of rules) {
+    const selectors = r.selectors.filter(listOrRow);
+    if (!selectors.length) continue;
+    for (const part of r.body.split(';')) {
+      const colon = part.indexOf(':');
+      if (colon < 0) continue;
+      const property = part.slice(0, colon).trim(), value = part.slice(colon + 1).trim();
+      if (/^(margin|padding)(-|$)/.test(property))
+        assert.match(value, /^0(px)?(\s+0(px)?)*$/,
+                     `${selectors.join(', ')} sets ${property}: ${value}`);
+      if (/^(grid-)?row-gap$/.test(property))
+        assert.fail(`${selectors.join(', ')} sets ${property}: ${value}`);
+    }
   }
 });
 
