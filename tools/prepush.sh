@@ -36,9 +36,10 @@
 # exits 3, cannot run on this host, the line `prepush: tidy NOT RUN
 # (<its reason>)`, which does not fail the run), then, when the commits to push
 # (<ref>@{upstream}...<ref>, else since the merge base with origin/main,
-# else every file when neither exists) touch MODULE.bazel, REPO.bazel,
-# talos.bazelrc, .bazelversion, third_party/, talOS/, studio/, tools/ or
-# the fixtures,
+# else every file when neither exists) touch what they read from talOS
+# (MODULE.bazel, BUILD.bazel, REPO.bazel, .bazelignore, .gitattributes,
+# talos.bazelrc, .bazelversion, third_party/, talOS/, studio/, tools/,
+# controller_processor/, docs/REQUIREMENTS.md) or the fixtures,
 # dependent-robot_repo and dependent-wrist_repo (`bazel test //...
 # @talos//talOS/configuration:config_fuzz_test` inside examples/robot_repo
 # and examples/wrist_repo, the repositories that depend on talOS) and
@@ -454,14 +455,23 @@ fi
 # The repositories that depend on talOS as @talos, each its own workspace,
 # as CI's robot-repo job runs them. They write only ignored files (their
 # bazel-* links and lockfiles), which checkout-unchanged then confirms.
-# What they build from talOS: its module file, REPO.bazel (which applies to
-# @talos as to any repository), the toml++ build file and patch in
-# third_party/, and packages under talOS/, studio/ (examples/robot_repo
-# depends on @talos//studio/bridge and @talos//studio:web_dist), and tools/
-# (`bazel query 'buildfiles(deps(//...))'` in each). Each fixture's .bazelrc
+# What they read from talOS: its module file, the root BUILD.bazel that
+# exports it (@talos//:MODULE.bazel, read by robot_repo's talos_pin_test,
+# the RoboRIO stage and Studio's webroot rule), REPO.bazel and .bazelignore
+# (which apply to @talos as to any repository), the build files and patches
+# in third_party/, and packages under talOS/, studio/ (examples/robot_repo
+# depends on @talos//studio/bridge and @talos//studio:web_dist), tools/ and
+# controller_processor/ (its rio_gradlew_test runs
+# @talos//controller_processor/rio:gradlew); robot_repo's trace_test reads
+# talOS's docs/REQUIREMENTS.md (--talos-catalogue). Each fixture's .bazelrc
 # imports talOS's talos.bazelrc, and robot_repo's talos_pin_test compares its
-# .bazelversion with talOS's; talOS's own .bazelrc is not read there.
-dependent_paths=(MODULE.bazel REPO.bazel talos.bazelrc .bazelversion third_party/ talOS/ studio/ tools/ examples/robot_repo/ examples/wrist_repo/)
+# .bazelversion with talOS's; scaffold-robot_repo's `git archive` of the
+# commit applies .gitattributes. Not read there: talOS's own .bazelrc and
+# MODULE.bazel.lock (the root module's only), bench/, the rest of docs/.
+dependent_paths=(MODULE.bazel BUILD.bazel REPO.bazel .bazelignore
+  .gitattributes talos.bazelrc .bazelversion third_party/ talOS/ studio/
+  tools/ controller_processor/ docs/REQUIREMENTS.md examples/robot_repo/
+  examples/wrist_repo/)
 if ! touches "${dependent_paths[@]}"; then
   report "dependents not needed (nothing under ${dependent_paths[*]} since $touches_from)"
 elif [ ! -d "$wt/examples/robot_repo" ] && [ ! -d "$wt/examples/wrist_repo" ]; then

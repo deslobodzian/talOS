@@ -804,14 +804,23 @@ class PrepushTest(unittest.TestCase):
         self.assertEqual(dependent_calls(calls, "robot_repo"), [])
         self.assertEqual(dependent_calls(calls, "wrist_repo"), [])
 
-        # Touching MODULE.bazel, third_party/, or studio/ runs config_fuzz_test
-        # inside both dependent repositories (examples/robot_repo depends on
-        # @talos//studio/bridge and @talos//studio:web_dist; REQ-DEV-25,
-        # REQ-DEV-30).
+        # Touching anything the dependents build from @talos runs
+        # config_fuzz_test inside both dependent repositories and the
+        # scaffold check (REQ-DEV-25, REQ-DEV-30): examples/robot_repo
+        # depends on @talos//studio/bridge and @talos//studio:web_dist; its
+        # rio_gradlew_test on @talos//controller_processor/rio:gradlew; its
+        # talos_pin_test on @talos//:MODULE.bazel, which the root BUILD.bazel
+        # exports; and its trace_test reads talOS's docs/REQUIREMENTS.md.
         for path, msg in (("MODULE.bazel", "module change"),
                           ("third_party/tomlplusplus_parser_ub.patch",
                            "toml patch change"),
-                          ("studio/bridge/x.cc", "studio bridge change")):
+                          ("studio/bridge/x.cc", "studio bridge change"),
+                          ("controller_processor/rio/gradlew_runner.py",
+                           "rio runner change"),
+                          ("BUILD.bazel", "root package change"),
+                          ("docs/REQUIREMENTS.md", "catalogue change"),
+                          (".bazelignore", "ignore change"),
+                          (".gitattributes", "archive attributes change")):
             with self.subTest(path=path):
                 self.git("branch", "-f", "pushed", "HEAD")
                 self.commit(path, msg)
@@ -822,6 +831,7 @@ class PrepushTest(unittest.TestCase):
                 shutdown_cwds = [cwd for cwd, _, args in calls
                                  if args == "shutdown"]
                 self.assertIn(wt, shutdown_cwds, calls)
+                self.assertIn("prepush: scaffold-robot_repo ok", out)
                 for dep in ("robot_repo", "wrist_repo"):
                     self.assertIn(f"prepush: dependent-{dep} ok", out)
                     self.assertIn(

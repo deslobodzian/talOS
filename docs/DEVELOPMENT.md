@@ -128,9 +128,11 @@ branch) is reported first as the step `full` SKIPPED, the other steps still
 run, and the run exits nonzero. Every robot and example config's
 `--describe-only` runs as its `talos_graph_test`, the bundle test's fixture
 `bench/main_processor/bundle_testdata` included. When the commits to push
-touch `MODULE.bazel`, `REPO.bazel`, `talos.bazelrc`, `.bazelversion`,
-`third_party/`, `talOS/`, `studio/`, `tools/`, `examples/robot_repo/`, or
-`examples/wrist_repo/`, prepush also runs `dependent-robot_repo` and
+touch what those repositories read from talOS (`MODULE.bazel`, the root
+`BUILD.bazel`, `REPO.bazel`, `.bazelignore`, `.gitattributes`,
+`talos.bazelrc`, `.bazelversion`, `third_party/`, `talOS/`, `studio/`,
+`tools/`, `controller_processor/`, `docs/REQUIREMENTS.md`) or
+`examples/robot_repo/` or `examples/wrist_repo/`, prepush also runs `dependent-robot_repo` and
 `dependent-wrist_repo` (`bazel test //... @talos//talOS/configuration:config_fuzz_test`
 in each; CI's `robot-repo` job also sets `--test_env=TALOS_REQUIRE_STUDIO_PAGES=1`) and `scaffold-robot_repo` (`tools/check_robot_repo_scaffold.sh`).
 CI additionally runs `buildifier`, the full `tools/check_layers.py` Bazel
