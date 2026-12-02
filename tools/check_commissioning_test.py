@@ -440,6 +440,135 @@ class CheckCommissioningTest(unittest.TestCase):
         self.assertTrue(all(line.startswith(merge) for line in found), found)
         self.assertIn(motor, "\n".join(found))
 
+    def criss_cross(self, edit_a, edit_b):
+        """Branches `a` and `b` each commit a note, merge each other's first
+        commit (so they have two merge bases), then run edit_a on `a` and
+        edit_b on `b`; `b` is then merged into `a`. Returns the merge."""
+        directory = "bench/main_processor/configuration"
+        here = self.git("rev-parse", "--abbrev-ref", "HEAD").strip()
+        firsts = {}
+        for name in ("a", "b"):
+            self.git("checkout", "-q", "-b", name, here)
+            self.put(f"{directory}/{name}.toml", "x = 1\n")
+            self.commit(f"{name}: note")
+            firsts[name] = self.git("rev-parse", "HEAD").strip()
+        for name, other in (("a", "b"), ("b", "a")):
+            self.git("checkout", "-q", name)
+            self.git("merge", "-q", "--no-ff", "-m", f"merge {other}",
+                     firsts[other])
+        edit_b()
+        self.git("checkout", "-q", "a")
+        edit_a()
+        self.assertEqual(
+            len(self.git("merge-base", "--all", "a", "b").splitlines()), 2)
+        self.git("merge", "-q", "--no-ff", "-m", "merge b", "b")
+        return self.git("rev-parse", "HEAD").strip()[:12]
+
+    # REQ-DEV-33, RULES.md 4: a criss-cross merge (two merge bases) is
+    # compared with every parent, so a guarded key it takes from one side
+    # where the sides differ is the merge's own change, whichever side.
+    def test_criss_cross_merge_differing_from_a_parent_fails(self):
+        directory = "bench/main_processor/configuration"
+        robot = f"{directory}/robot.toml"
+        motor = f"{directory}/subsystems/motor.toml"
+
+        def commission():
+            self.put(robot, "[robot]\ncommissioned = true\n")
+            self.commit("a: commission at the robot",
+                        "Commissioned-By: A Person")
+
+        def renumber():
+            self.put(motor, MOTOR.replace("= 1", "= 5"))
+            self.commit("b: renumber at the robot",
+                        "Commissioned-By: A Person")
+
+        def unrelated(side):
+            def edit():
+                self.put(f"{directory}/{side}2.toml", "y = 2\n")
+                self.commit(f"{side}: unrelated")
+            return edit
+
+        # The first parent's commissioned = true, against the second's false.
+        merge = self.criss_cross(commission, unrelated("b"))
+        self.assertEqual(check_commissioning.check(self.base), [
+            f"{merge} {robot}: changes commissioned at robot.commissioned "
+            "from false to true"])
+
+        # The second parent's CAN id, against the first's.
+        self.setUp()
+        merge = self.criss_cross(unrelated("a"), renumber)
+        self.assertEqual(check_commissioning.check(self.base), [
+            f"{merge} {motor}: changes a CAN id: motors.drive.can_id "
+            "from 1 to 5"])
+
+        # A config the sides changed outside its guarded keys passes.
+        self.setUp()
+
+        def retype():
+            self.put(motor, MOTOR.replace("TalonFX", "Kraken"))
+            self.commit("a: retype")
+
+        self.criss_cross(retype, unrelated("b"))
+        self.assertEqual(check_commissioning.check(self.base), [])
+
+    # REQ-DEV-33, RULES.md 4: an unrelated-history merge (no merge base) is
+    # compared with every parent, so the configs it brings in are its own.
+    def test_unrelated_history_merge_bringing_in_a_config_fails(self):
+        directory = "bench/main_processor/configuration"
+        motor = f"{directory}/subsystems/motor.toml"
+        here = self.git("rev-parse", "--abbrev-ref", "HEAD").strip()
+
+        def merge_orphan(files):
+            """Merges a person's root commit holding this branch's files
+            with `files` written over them."""
+            self.git("checkout", "-q", "--orphan", "other")
+            for path, text in files.items():
+                self.put(path, text)
+            self.commit("other: root", "Commissioned-By: A Person")
+            self.git("checkout", "-q", here)
+            subprocess.run(["git", "merge", "-q", "--no-ff", "--no-commit",
+                            "--allow-unrelated-histories", "other"],
+                           cwd=self.repo, env=self.env, capture_output=True,
+                           check=False)  # An add/add conflict on motor.toml.
+            self.git("checkout", "other", "--", ".")
+            self.commit("merge other")
+            return self.git("rev-parse", "HEAD").strip()[:12]
+
+        second = f"{directory}/second.toml"
+        merge = merge_orphan({second: "[robot]\ncommissioned = true\n"})
+        self.assertEqual(check_commissioning.check(self.base), [
+            f"{merge} {second}: sets commissioned = true at "
+            "robot.commissioned"])
+
+        self.setUp()
+        merge = merge_orphan({motor: MOTOR.replace("= 1", "= 7")})
+        self.assertEqual(check_commissioning.check(self.base), [
+            f"{merge} {motor}: changes a CAN id: motors.drive.can_id "
+            "from 1 to 7"])
+
+        self.setUp()
+        merge_orphan({f"{directory}/notes.toml": "x = 1\n"})
+        self.assertEqual(check_commissioning.check(self.base), [])
+
+    # REQ-DEV-33, RULES.md 4: parents of a two-parent merge that changed a
+    # CAN id to the same value did not change it differently, so the merge
+    # adds nothing; each parent's own commit is what is checked.
+    def test_merge_of_the_same_can_id_change_reports_only_the_parents(self):
+        motor = "bench/main_processor/configuration/subsystems/motor.toml"
+        here = self.git("rev-parse", "--abbrev-ref", "HEAD").strip()
+        self.git("checkout", "-q", "-b", "side")
+        self.put(motor, MOTOR.replace("= 1", "= 5"))
+        self.commit("side: renumber")
+        side = self.git("rev-parse", "HEAD").strip()[:12]
+        self.git("checkout", "-q", here)
+        self.put(motor, "# same id\n" + MOTOR.replace("= 1", "= 5"))
+        self.commit("main: renumber")
+        main = self.git("rev-parse", "HEAD").strip()[:12]
+        self.git("merge", "-q", "--no-ff", "-m", "merge side", "side")
+        found = check_commissioning.check(self.base)
+        self.assertEqual(sorted(line.split()[0] for line in found),
+                         sorted([side, main]), found)
+
     # REQ-DEV-33, RULES.md 4: examples carry placeholder ids.
     def test_example_config_passes(self):
         self.edit_configs("examples/robot")
