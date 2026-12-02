@@ -2166,6 +2166,10 @@ eject_us = 100000
   };
   // The 0.25 goal left the still-closed switch 0.25 from home: latched.
   EXPECT_EQ(arm_state().fault, TALOS_POSITION_FAULT_SWITCH_STUCK);
+  // The struct's homed, which no binding reads (Python asks
+  // talos_position_mechanism_homed live), on its homed side; the reboot
+  // below pins its unhomed side.
+  EXPECT_EQ(arm_state().homed, 1);
   ASSERT_EQ(talos_sim_hardware_set_digital_input(hw, "arm", "home_sw", 0),
             TALOS_OK);
   arm_ctx.action = ArmCtx::Action::kClear;  // unlatched, no goal: neutral
@@ -2174,6 +2178,11 @@ eject_us = 100000
   EXPECT_EQ(request("arm", "arm").mode, TALOS_MODE_NEUTRAL);
 
   arm_ctx.action = ArmCtx::Action::kGoalUnits;  // 180 deg at 360 per rot
+  // The flywheel's stator and supply currents differ, so a current_a
+  // filled from the wrong one, or from nothing, shows.
+  ASSERT_EQ(talos_sim_hardware_set_motor(hw, "shooter", "flywheel", 0.0, 0.0, 0,
+                                         0, 25.0, 3.0, 12.5),
+            TALOS_OK);
   ASSERT_EQ(talos_sim_step(sim, 10 * kMs), TALOS_OK) << talos_last_error();
   EXPECT_DOUBLE_EQ(arm_state().goal_rot, 0.5);
   EXPECT_EQ(request("arm", "arm").mode, TALOS_MODE_MOTION_MAGIC);
@@ -2185,6 +2194,9 @@ eject_us = 100000
                                            &shooter_state, nullptr, 0),
             TALOS_OK);
   EXPECT_DOUBLE_EQ(shooter_state.goal_rps, 40.0);
+  // The struct's current_a, which no binding reads (Python takes it from
+  // state()'s message): the stator current, as the message carries it.
+  EXPECT_DOUBLE_EQ(shooter_state.current_a, 12.5);
   EXPECT_EQ(request("shooter", "flywheel").mode, TALOS_MODE_VELOCITY);
   EXPECT_EQ(request("intake", "roller").mode, TALOS_MODE_VOLTAGE);
   EXPECT_DOUBLE_EQ(request("intake", "roller").demand, 6.0);  // intake_v
