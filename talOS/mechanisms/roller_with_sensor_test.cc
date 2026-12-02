@@ -1004,5 +1004,66 @@ TEST(RollerWithSensor, UnknownCommandEnumFailsClosedToIdle) {
   EXPECT_EQ(intake.Applied().mode, Mode::kNeutral);
 }
 
+// sensor_debounce_us (20 ms) counts only time the node observed: each
+// reading adds the time since the last, at most two periods (10 ms). The
+// indexer's gate reads a piece for two ticks (5 ms counted), then the node
+// pauses: unseen, that reading ends and another begins. A 10 ms pause (two
+// periods) counts 10 ms: 15 ms on the reading back, still intaking, and a
+// piece on the next (20 ms). One tick more (15 ms) and a 60 ms stall count
+// 10 ms too: the piece is confirmed on the second reading back, never on one
+// reading after the stall, so the indexer keeps intake_v until then. A node
+// reading persistently every 15 ms after those two readings counts 15, then
+// 25 ms: a piece on its second late reading, so it still stops intaking on a
+// held piece (counted in full, 20 ms, the first would confirm it).
+// REQ-SAFE-38
+TEST(RollerWithSensor, PieceDebounceCountsOnlyObservedTime) {
+  for (const auto pause : {10ms, 15ms, 60ms}) {
+    SCOPED_TRACE(::testing::Message() << "pause " << pause.count() << " ms");
+    Rig indexer{"indexer"};
+    indexer.Sensor("gate", true);  // inverted: true reads empty
+    indexer.Start();
+    indexer.Drive(Command::INTAKE, 20ms);
+    ASSERT_EQ(indexer.roller().phase(), RollerPhase::kIntaking);
+    indexer.Sensor("gate", false);         // a piece, read from the next tick
+    indexer.Drive(Command::INTAKE, 15ms);  // two ticks read it
+    ASSERT_FALSE(indexer.roller().has_piece());
+    indexer.sim.pause("indexer", pause);
+    for (auto t = 0ms; t < pause; t += 5ms) {
+      if (t == 0ms) indexer.Sensor("gate", true);            // it ends, unseen
+      if (t + 10ms == pause) indexer.Sensor("gate", false);  // another
+      PublishTarget(indexer.sim, "indexer", "teleop",
+                    roller_test::Goal{Command::INTAKE});
+      indexer.sim.step(5ms);
+    }
+    EXPECT_FALSE(indexer.roller().has_piece()) << "on one reading back";
+    EXPECT_EQ(indexer.roller().phase(), RollerPhase::kIntaking);
+    EXPECT_EQ(indexer.Applied().mode, Mode::kVoltage);
+    EXPECT_DOUBLE_EQ(indexer.Applied().demand, 4.0);
+    indexer.Drive(Command::INTAKE, 5ms);
+    EXPECT_TRUE(indexer.roller().has_piece()) << "on the second reading back";
+    EXPECT_EQ(indexer.roller().phase(), RollerPhase::kHolding);
+  }
+  {
+    SCOPED_TRACE("readings persistently 15 ms apart");
+    Rig indexer{"indexer"};
+    indexer.Sensor("gate", true);
+    indexer.Start();
+    indexer.Sensor("gate", false);
+    indexer.Drive(Command::INTAKE, 15ms);  // two ticks read it
+    ASSERT_FALSE(indexer.roller().has_piece());
+    int readings = 0;
+    while (!indexer.roller().has_piece() && readings < 10) {
+      indexer.sim.pause("indexer", 15ms);
+      for (int i = 0; i < 3; ++i) {
+        PublishTarget(indexer.sim, "indexer", "teleop",
+                      roller_test::Goal{Command::INTAKE});
+        indexer.sim.step(5ms);
+      }
+      ++readings;
+    }
+    EXPECT_EQ(readings, 2) << "late readings until a piece";
+  }
+}
+
 }  // namespace
 }  // namespace talos::mechanisms

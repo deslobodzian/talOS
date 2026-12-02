@@ -222,8 +222,10 @@ PositionMechanism::PositionMechanism(Node& node, std::string_view name)
   stall_time_ = params.micros("stall_time_us", 0);
   move_timeout_ = params.micros("move_timeout_us", 0);
 
-  at_goal_debounce_state_ = Debounce{at_goal_debounce_};
-  stall_debounce_ = Debounce{stall_time_};
+  // At goal permits (a consumer acts on it): it counts observed time. The
+  // stall fault only stops, so it counts all of a gap.
+  at_goal_debounce_state_ = Debounce{at_goal_debounce_, gap_};
+  stall_debounce_ = Debounce{stall_time_, Duration::max()};
   phase_ = homed() ? PositionPhase::kReady : PositionPhase::kUnhomed;
 }
 

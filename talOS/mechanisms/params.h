@@ -5,6 +5,7 @@
 // Construction-time helpers allocate; nothing here allocates once
 // constructed.
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -138,24 +139,39 @@ inline const hardware::MotorConfig& MotorConfigOf(Node& node,
 inline Duration ObservationGap(const Node& node) { return 2 * node.period(); }
 
 // True once a condition has held continuously for `delay` (at once for a
-// zero delay); false, and restarted, the moment it does not hold.
+// zero delay); false, and restarted, the moment it does not hold. Each
+// update() adds the time since the previous one, at most `max_step`: a
+// debounce that permits an action takes ObservationGap, so a stalled node's
+// gap adds two periods however long it was, and ticks persistently that far
+// apart still progress; one that faults takes Duration::max() and counts
+// wall time.
 class Debounce {
  public:
-  explicit Debounce(Duration delay = Duration::zero()) : delay_{delay} {}
+  Debounce() = default;
+  Debounce(Duration delay, Duration max_step)
+      : delay_{delay}, max_step_{max_step} {}
 
   bool update(bool condition, Time now) {
     if (!condition) {
-      since_.reset();
+      reset();
       return false;
     }
-    if (!since_) since_ = now;
-    return now - *since_ >= delay_;
+    if (last_ && now > *last_ && held_ < delay_) {
+      held_ += std::min<Duration>(now - *last_, max_step_);
+    }
+    last_ = now;
+    return held_ >= delay_;
   }
-  void reset() { since_.reset(); }
+  void reset() {
+    last_.reset();
+    held_ = Duration::zero();
+  }
 
  private:
-  Duration delay_;
-  std::optional<Time> since_;
+  Duration delay_{};
+  Duration max_step_{Duration::max()};
+  std::optional<Time> last_;  // the previous update() while it held
+  Duration held_{};           // counted since it began to hold
 };
 
 }  // namespace talos::mechanisms

@@ -2313,6 +2313,7 @@ TEST(PositionMechanism, TurretWrapClampsUnreachableGoalToNearestStop) {
 
 // at_goal needs at_goal_debounce_us of continuous tolerance, and leaves at
 // once.
+// REQ-DEV-48
 TEST(PositionMechanism, AtGoalDebounceEdges) {
   Rig lift{"lift"};
   lift.Start();
@@ -2326,6 +2327,58 @@ TEST(PositionMechanism, AtGoalDebounceEdges) {
   lift.SetMotor(1.2);
   lift.Drive(1.0, 10ms);
   EXPECT_EQ(lift.mech().phase(), PositionPhase::kMoving);
+}
+
+// at_goal_debounce_us (30 ms) counts only time the node observed: each tick
+// adds the time since the last, at most two periods (10 ms). The lift starts
+// in tolerance (1.04, rising at 2 rot/s; ticks 5 ms apart from its goal's
+// first tick count 0, 5, 10, 15 ms), then the node pauses. Unseen, it
+// overshoots to 1.2 and falls back through tolerance (1.03, falling). A
+// 10 ms pause (two periods) counts 10 ms: 25 ms on the tick back, at goal
+// on the next (30 ms). One tick more (15 ms) and a 100 ms stall, which the
+// bridge ended in neutral, count 10 ms too: at goal on the second tick
+// back, not on one sample after the stall. A node ticking persistently
+// every 15 ms counts 0, 10, 20, 30 ms: at goal on its fourth tick in
+// tolerance, 45 ms after the first.
+// REQ-SAFE-36
+// REQ-DEV-48
+TEST(PositionMechanism, AtGoalDebounceCountsOnlyObservedTime) {
+  struct Row {
+    std::chrono::milliseconds pause;
+    bool bridge_neutralizes;
+  };
+  for (const Row& row :
+       {Row{10ms, false}, Row{15ms, false}, Row{100ms, true}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "pause " << row.pause.count() << " ms");
+    Rig lift{"lift"};
+    lift.SetMotor(1.04, 2.0);  // in tolerance, overshooting
+    lift.Start();
+    lift.Drive(1.0, 20ms);
+    ASSERT_EQ(lift.mech().phase(), PositionPhase::kMoving);
+    const bool neutral = PauseNode(lift, row.pause, 1.0, [&](auto t) {
+      if (t == 0ms) lift.SetMotor(1.2, 2.0);  // out of tolerance, unseen
+      if (t + 10ms == row.pause) lift.SetMotor(1.03, -2.0);  // falling back
+    });
+    EXPECT_EQ(neutral, row.bridge_neutralizes);
+    ASSERT_DOUBLE_EQ(lift.mech().position_rot(), 1.03);
+    EXPECT_FALSE(lift.mech().at_goal()) << "at goal on the first tick back";
+    lift.Drive(1.0, 5ms);
+    EXPECT_TRUE(lift.mech().at_goal()) << "the second tick back";
+  }
+  {
+    SCOPED_TRACE("ticks persistently 15 ms apart");
+    Rig lift{"lift"};
+    lift.SetMotor(1.04);
+    lift.Start();
+    lift.Drive(1.0, 5ms);  // the first tick in tolerance
+    int ticks = 1;
+    while (!lift.mech().at_goal() && ticks < 10) {
+      EXPECT_FALSE(PauseNode(lift, 15ms, 1.0, [](auto) {}));
+      ++ticks;
+    }
+    EXPECT_EQ(ticks, 4) << "ticks in tolerance until at goal";
+  }
 }
 
 // at_goal's tolerance includes its bound: a lift exactly tolerance_rot (0.05)

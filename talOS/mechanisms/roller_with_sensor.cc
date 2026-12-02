@@ -26,7 +26,10 @@ RollerWithSensor::RollerWithSensor(Node& node, std::string_view name)
       sensor_{node, Params{node, name}.get<std::string>("sensor")} {
   const Params params{node, name};
   sensor_inverted_ = params.get<bool>("sensor_inverted", false);
-  piece_debounce_ = Debounce{params.micros("sensor_debounce_us", 0)};
+  // A piece permits (a holding roller stops intaking; an owner raises or
+  // scores on it), so the debounce counts observed time.
+  piece_debounce_ =
+      Debounce{params.micros("sensor_debounce_us", 0), ObservationGap(node)};
   intake_v_ = params.number("intake_v");
   hold_v_ = params.optional_number("hold_v");
   eject_v_ = params.number("eject_v");

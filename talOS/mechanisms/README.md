@@ -135,8 +135,10 @@ A node that stalls (more than two of its periods between `update()` ticks:
 a stopped process, an overrunning tick) observes nothing meanwhile, and the
 bridge's owner timeout may send its motors neutral. So no time of such a
 gap beyond two periods counts toward what permits an action: a stall-homing
-push starts over, and a hold latched before it is taken again where the
-mechanism is when it moved more than `tolerance_rot`. What stops or faults (the homing and move timeouts,
+push starts over, a hold latched before it is taken again where the
+mechanism is when it moved more than `tolerance_rot`, and the at-goal and
+piece debounces count two periods of it (ticks persistently that far apart
+still confirm, more slowly). What stops or faults (the homing and move timeouts,
 `kStall`, `kHomingStall`) counts all of it, so a stall can trip them early.
 Two periods (`ObservationGap` in `params.h`) are at most the owner timeout
 in any config the loader accepts; a gap of exactly two periods (one missed
@@ -157,7 +159,7 @@ a homing push is `enabled` with `goal_rot` 0.
 | Key | Unit | Default | Meaning |
 |---|---|---|---|
 | `tolerance_rot` | rot | required, > 0 | at goal within this |
-| `at_goal_debounce_us` | µs | 0 | continuously in tolerance this long before `kAtGoal`; leaving is immediate |
+| `at_goal_debounce_us` | µs | 0 | continuously in tolerance this long before `kAtGoal`, counting at most two node periods between ticks; leaving is immediate |
 | `min_rot`, `max_rot` | rot | -inf, +inf | goals clamp to this travel (after wrap); required and finite when `wrap_rot > 0` or `homing` is not `"none"` |
 | `units_per_rot` | your unit / rot | 1 | for `set_goal_units()` and `position_units()` |
 | `wrap_rot` | rot | 0 (off) | a goal goes to its equivalent (`goal + k * wrap_rot`) nearest the current position, inside the travel when one is: a turret (whose finite travel keeps it from winding its cables) |
@@ -419,7 +421,7 @@ beside the phase.
 |---|---|---|---|
 | `sensor` | | required | the `[digital_inputs]` name |
 | `sensor_inverted` | | false | true when the input reads false with a piece |
-| `sensor_debounce_us` | µs | 0 | a piece must read this long before `has_piece()`; losing it is immediate |
+| `sensor_debounce_us` | µs | 0 | a piece must read this long before `has_piece()`, counting at most two node periods between readings; losing it is immediate |
 | `intake_v` | V | required | |
 | `hold_v` | V | none (neutral) | |
 | `eject_v` | V | required | |
@@ -448,10 +450,11 @@ paused without a goal, hold on an unhomed mechanism, stall and limit-switch
 homing on the physics simulator's motor and home switch, settling after
 limit-switch homing (no overshoot past a switch with no hard stop on the
 physics simulator, a timeout when it never comes to rest, a disable ending
-the run), gravity for elevator and arm, a hold after a node stall, turret wrap, at-goal and at-speed edges
+the run), gravity for elevator and arm, a hold after a node stall, turret wrap, at-goal and at-speed edges (the at-goal debounce across a node stall)
 (including at speed lost on a velocity sample past `ReadinessAgeBound` or
 of unknown age, and reached before the clock mapping converges, REQ-DEV-22), spin-down (including a first goal held neutral until its sample is recent at the tick, and a ramp restarted one step from the wheel after a node stall, or on every tick of a node whose ticks land persistently past two periods), faults, the roller's phases, an invalid piece-sensor sample
-(a held piece kept, intaking neutral, a debounce started over), a disable
+(a held piece kept, intaking neutral, a debounce started over), the piece
+debounce across a node stall, a disable
 cancelling a timed run, and a held eject running once while release-then-press runs again. Downward limit-switch homing and the
 travel clamp are also tested through `examples/superstructure`'s elevator.
 The tests carry the tags of REQ-SAFE-36 (`PositionMechanism`), REQ-SAFE-37 (`VelocityMechanism`) and
