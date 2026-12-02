@@ -165,3 +165,19 @@ py_test(
         "//talOS/launcher:tlog_read",
     ],
 )
+
+# support.log_baseline_ns, the soak's time origin, on .tlog files a SIGKILL
+# cut short: files in a temporary directory, no process.
+py_test(
+    name = "log_baseline_test",
+    size = "small",
+    srcs = [
+        "log_baseline_test.py",
+        "support.py",
+    ],
+    imports = ["."],
+    deps = [
+        "//talOS/build:udp_ports",
+        "//talOS/launcher:tlog_read",
+    ],
+)
