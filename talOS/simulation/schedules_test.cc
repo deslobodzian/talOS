@@ -4,6 +4,8 @@
 
 #include <array>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace talos::simulation {
@@ -54,6 +56,87 @@ TEST(Schedules, FaultIntervalsUseExistingHooksAndRestoreOnTheirEnd) {
   EXPECT_FALSE(backend.PollDeviceResets(resets));
   auto unknown = ParseFaults("0:1:motor_disconnect:missing");
   EXPECT_THROW(ResolveFaults(unknown, config), std::invalid_argument);
+}
+
+// REQ-DEV-05: a fault acts on the device its entry names and on no other.
+// The named devices are the middle of three motors and of three sensors, so
+// a resolver that took the first or last device, or matched off by one,
+// faults a device the schedule never named; an unknown name is refused,
+// naming it.
+TEST(Schedules, FaultActsOnTheNamedDeviceOnlyAmongSeveral) {
+  talos::hardware::Config config;
+  config.motors.push_back({.id = 1, .name = "arm", .can_id = 1});
+  config.motors.push_back({.id = 2, .name = "drive", .can_id = 2});
+  config.motors.push_back({.id = 3, .name = "steer", .can_id = 3});
+  config.sensors.push_back({.id = 4, .name = "absolute", .can_id = 4});
+  config.sensors.push_back({.id = 5, .name = "encoder", .can_id = 5});
+  config.sensors.push_back({.id = 6, .name = "wrist", .can_id = 6});
+  talos::hardware::sim::PhysicsSimBackend backend;
+  ASSERT_TRUE(backend.Configure(config));
+  const std::array<talos::hardware::MotorRequest, 3> request{{
+      {1, talos::hardware::Mode::kVoltage, 0, 6, 0},
+      {2, talos::hardware::Mode::kVoltage, 0, 6, 0},
+      {3, talos::hardware::Mode::kVoltage, 0, 6, 0},
+  }};
+  ASSERT_TRUE(backend.Apply(request));
+  auto events = ParseFaults(
+      "1:2:motor_disconnect:drive|1:2:sensor_disconnect:encoder|"
+      "3:4:freeze:drive|5:6:forward_limit:drive|7:8:reset:drive|"
+      "9:10:reset:encoder");
+  ResolveFaults(events, config);
+  talos::hardware::State state;
+  std::vector<uint16_t> resets;
+
+  // Disconnects: only the named motor and sensor read invalid.
+  ApplyFaults(events, 1, backend);
+  ASSERT_TRUE(backend.Read(state));
+  EXPECT_TRUE(state.motors[0].valid);
+  EXPECT_FALSE(state.motors[1].valid);
+  EXPECT_TRUE(state.motors[2].valid);
+  EXPECT_TRUE(state.sensors[0].valid);
+  EXPECT_FALSE(state.sensors[1].valid);
+  EXPECT_TRUE(state.sensors[2].valid);
+
+  // Freeze: the named motor's sample is held while the others move on.
+  ApplyFaults(events, 2, backend);
+  ASSERT_TRUE(backend.Read(state));
+  ApplyFaults(events, 3, backend);
+  backend.Step(0.1);
+  talos::hardware::State held = state;
+  ASSERT_TRUE(backend.Read(state));
+  EXPECT_NE(state.motors[0].velocity_rps, held.motors[0].velocity_rps);
+  EXPECT_EQ(state.motors[1], held.motors[1]);
+  EXPECT_NE(state.motors[2].velocity_rps, held.motors[2].velocity_rps);
+
+  // Limit switch: only the named motor reports it and stops driving.
+  ApplyFaults(events, 5, backend);
+  backend.Step(0.01);
+  ASSERT_TRUE(backend.Read(state));
+  EXPECT_EQ(state.motors[0].fault_flags, 0u);
+  EXPECT_EQ(state.motors[1].fault_flags,
+            talos::hardware::kMotorForwardHardLimitFlag);
+  EXPECT_EQ(state.motors[2].fault_flags, 0u);
+  EXPECT_GT(backend.applied_voltage(0), 0);
+  EXPECT_DOUBLE_EQ(backend.applied_voltage(1), 0);
+  EXPECT_GT(backend.applied_voltage(2), 0);
+
+  // Resets, of a motor and of a sensor: each resets the named id alone.
+  ApplyFaults(events, 7, backend);
+  ASSERT_TRUE(backend.PollDeviceResets(resets));
+  EXPECT_EQ(resets, std::vector<uint16_t>{2});
+  resets.clear();
+  ApplyFaults(events, 9, backend);
+  ASSERT_TRUE(backend.PollDeviceResets(resets));
+  EXPECT_EQ(resets, std::vector<uint16_t>{5});
+
+  auto unknown = ParseFaults("0:1:motor_disconnect:elbow");
+  try {
+    ResolveFaults(unknown, config);
+    ADD_FAILURE() << "an unknown fault device was accepted";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_NE(std::string(error.what()).find("elbow"), std::string::npos)
+        << error.what();
+  }
 }
 
 TEST(Schedules, FrozenFeedbackHoldsThenReleasesTheSample) {
