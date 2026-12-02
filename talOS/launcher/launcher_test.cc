@@ -495,10 +495,8 @@ TEST(LauncherTest, RestartSharesByteBudgetAndManifestEnospcDoesNotStopIt) {
       "echo \"$cap\" >> '" +
       attempts +
       "'\n"
-      "[ -n \"$cap\" ] || exit 2\n"
-      "runs=$(wc -l < '" +
-      attempts +
-      "')\n"
+      "[ -n \"$cap\" ] || exit 2\n" +
+      testing::CountLines("runs", attempts) +
       "if [ \"$runs\" -eq 1 ]; then\n"
       " dd if=/dev/zero of=\"$log\" bs=1 count=100 2>/dev/null\n"
       // The launcher writes manifest.json.tmp itself and renames it; wait

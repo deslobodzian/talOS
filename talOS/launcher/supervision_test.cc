@@ -5022,11 +5022,9 @@ TEST(Supervision, MemberRestartAloneWakesTheLoop) {
   options.max_restarts = 2;
   options.binary_overrides["//example/alpha:node"] =
       WriteStub("member_restart_wake_alpha",
-                "echo x >> '" + alpha_runs +
-                    "'\n"
-                    "if [ \"$(wc -l < '" +
-                    alpha_runs +
-                    "')\" -le 2 ]; then exit 1; fi\n"
+                "echo x >> '" + alpha_runs + "'\n" +
+                    testing::CountLines("runs", alpha_runs) +
+                    "if [ \"$runs\" -le 2 ]; then exit 1; fi\n"
                     "exec sleep 60\n",
                 "alpha");
   bool restarted = false;
@@ -5176,17 +5174,17 @@ TEST(Supervision, CrashedStudioBridgeRestartsAndNoNodeIsDisturbed) {
   testing::SteppedClock clock;
   const SupervisionTime start = clock.Freeze();
   auto options = BridgeOptions("bridge_crash", runs, clock);
-  options.binary_overrides["//studio/bridge:studio_bridge"] =
-      WriteStub("bridge_crash_bridge",
-                BridgeRun(bridge_runs, "if [ \"$(wc -l < '" + bridge_runs +
-                                           "')\" -eq 1 ]; then\n"
-                                           "  while [ ! -e '" +
-                                           crash +
-                                           "' ]; do sleep 0.01; done\n"
-                                           "  kill -KILL $$\n"
-                                           "fi\n" +
-                                           std::string{kLoopUntilStopped}),
-                "studio_bridge");
+  options.binary_overrides["//studio/bridge:studio_bridge"] = WriteStub(
+      "bridge_crash_bridge",
+      BridgeRun(bridge_runs, testing::CountLines("runs", bridge_runs) +
+                                 "if [ \"$runs\" -eq 1 ]; then\n"
+                                 "  while [ ! -e '" +
+                                 crash +
+                                 "' ]; do sleep 0.01; done\n"
+                                 "  kill -KILL $$\n"
+                                 "fi\n" +
+                                 std::string{kLoopUntilStopped}),
+      "studio_bridge");
   // RunSession rewrites options.output_dir on return; not read concurrently.
   const std::string live = options.output_dir + "/" +
                            std::to_string(options.session_id) +
@@ -5273,24 +5271,22 @@ TEST(Supervision,
   const SupervisionTime start = clock.Freeze();
   auto options = BridgeOptions("bridge_port", runs, clock);
   options.studio_http_port = 0;
-  options.binary_overrides["//studio/bridge:studio_bridge"] =
-      WriteStub("bridge_port_bridge",
-                BridgeRun(bridge_runs, "echo \"$2\" >> '" + bridge_ports +
-                                           "'\n"
-                                           "if [ \"$(wc -l < '" +
-                                           bridge_runs +
-                                           "')\" -eq 1 ]; then\n"
-                                           "  echo 'bridge starting up'\n"
-                                           "  printf 'list'\n"
-                                           "  printf 'ening 43210\\n'\n"
-                                           "  while [ ! -e '" +
-                                           crash +
-                                           "' ]; do sleep 0.01; done\n"
-                                           "  kill -KILL $$\n"
-                                           "fi\n"
-                                           "printf 'listening %s\\n' \"$2\"\n" +
-                                           std::string{kLoopUntilStopped}),
-                "studio_bridge");
+  options.binary_overrides["//studio/bridge:studio_bridge"] = WriteStub(
+      "bridge_port_bridge",
+      BridgeRun(bridge_runs, "echo \"$2\" >> '" + bridge_ports + "'\n" +
+                                 testing::CountLines("runs", bridge_runs) +
+                                 "if [ \"$runs\" -eq 1 ]; then\n"
+                                 "  echo 'bridge starting up'\n"
+                                 "  printf 'list'\n"
+                                 "  printf 'ening 43210\\n'\n"
+                                 "  while [ ! -e '" +
+                                 crash +
+                                 "' ]; do sleep 0.01; done\n"
+                                 "  kill -KILL $$\n"
+                                 "fi\n"
+                                 "printf 'listening %s\\n' \"$2\"\n" +
+                                 std::string{kLoopUntilStopped}),
+      "studio_bridge");
   const std::string session_dir =
       options.output_dir + "/" + std::to_string(options.session_id);
   const std::string live = session_dir + "/manifest.json";
@@ -6741,20 +6737,18 @@ TEST(Supervision, BridgeProtocolMismatchWarnsOncePerRunAndRewarnsOnRestart) {
   options.max_restarts = 2;
   // Run 1 records its pid and waits for `crash_run1`, then exits 1 (triggers
   // immediate restart for critical hardware_node). Run 2 records its pid and
-  // execs sleep until stopped (no bash WCE loop that could swallow SIGINT).
-  options.binary_overrides["//talOS/bridge:hardware_node"] =
-      WriteDescribedStub("proto_warn_hw", bridge_desc,
-                         "echo $$ >> '" + hw_runs +
-                             "'\n"
-                             "if [ \"$(wc -l < '" +
-                             hw_runs +
-                             "')\" -eq 1 ]; then\n"
-                             "  while [ ! -e '" +
-                             crash_run1 +
-                             "' ]; do sleep 0.01; done\n"
-                             "  exit 1\n"
-                             "fi\n"
-                             "exec sleep 86400\n");
+  // execs sleep until stopped; it counts its runs with no child process
+  // (testing::CountLines), since the stop can follow its record at once.
+  options.binary_overrides["//talOS/bridge:hardware_node"] = WriteDescribedStub(
+      "proto_warn_hw", bridge_desc,
+      "echo $$ >> '" + hw_runs + "'\n" + testing::CountLines("runs", hw_runs) +
+          "if [ \"$runs\" -eq 1 ]; then\n"
+          "  while [ ! -e '" +
+          crash_run1 +
+          "' ]; do sleep 0.01; done\n"
+          "  exit 1\n"
+          "fi\n"
+          "exec sleep 86400\n");
   options.binary_overrides["//example/alpha:node"] =
       WriteStub("proto_warn_alpha", "exec sleep 86400\n", "alpha");
   options.binary_overrides["//example/beta:node"] =

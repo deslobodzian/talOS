@@ -152,4 +152,16 @@ inline std::string WriteWarmStub(const std::string& path,
   return path;
 }
 
+// A stub-script line that sets shell variable `var` to the number of lines
+// in `path` (as `wc -l` counts them) without starting a process. Where the
+// session's stop can reach a stub, it runs no command substitution such as
+// `$(wc -l < f)`: a SIGINT that arrives while /bin/sh reaps the substitution's
+// child is lost, trap or no trap, and the stub runs on until the launcher
+// SIGKILLs it at its stop timeout.
+inline std::string CountLines(std::string_view var, const std::string& path) {
+  const std::string name{var};
+  return name + "=0\nwhile read -r _; do " + name + "=$((" + name +
+         " + 1)); done < '" + path + "'\n";
+}
+
 }  // namespace talos::launcher::testing
