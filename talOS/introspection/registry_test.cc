@@ -1074,10 +1074,10 @@ TEST_F(Registry, TheReporterCopiesTheLoopsLogGapIntoTheRow) {
 // A notification its writer could not send -- here no descriptor is left for
 // the sender's socket -- leaves the reader asleep until its backstop, and the
 // row is the only place outside the process that can say why: the reporter
-// copies the loop's count there, where the launcher and Studio read it
-// (TODO.md RT-7). The descriptor limit is lowered in a child, which owns the
-// whole scenario: a loop sending on a topic whose reader, in the same child,
-// is armed on a receiver.
+// copies the loop's count there, where the launcher and Studio read it. The
+// descriptor limit is lowered in a child, which owns the whole scenario: a
+// loop sending on a topic whose reader, in the same child, is armed on a
+// receiver.
 // REQ-RT-19, REQ-OPS-18
 TEST_F(Registry, AWakeItsWriterCouldNotSendIsCountedInTheRow) {
   const std::string topic = "/waker/state/p" + std::to_string(::getpid());

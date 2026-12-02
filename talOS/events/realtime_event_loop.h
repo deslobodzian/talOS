@@ -106,7 +106,7 @@ class RealtimeEventLoop
   };
 
   // What the loop's wake channel lost so far, safe to read from any thread
-  // once the run has started (the registry reporter samples it; RT-7):
+  // once the run has started (the registry reporter samples it):
   // notifications this loop's senders failed to send for a reason other than
   // a gone receiver (RTMSQueue::wake_failures(), summed over its senders),
   // and Activity's stalled_arms and wake_fallbacks. Each should stay 0; a
