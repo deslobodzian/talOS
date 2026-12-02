@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "talOS/process/process.h"
+
 namespace talos::vision {
 
 namespace {
@@ -294,6 +296,10 @@ bool SyntheticCameraSource::TriggerFrame() {
 }
 
 void SyntheticCameraSource::WorkerLoop(uint64_t generation) {
+  // Rendering runs below every node loop. A thread starts with its
+  // creator's policy (a node's realtime loop, under a simulated camera
+  // node), so this comes before the first frame.
+  talos::process::ConfigureBackgroundThread();
   while (true) {
     double fps = 30.0;
     {

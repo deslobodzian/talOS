@@ -36,6 +36,7 @@ cc_library(
         ":camera_source",
         ":frame",
         "//talOS/events:events_core",
+        "//talOS/process",
         "@opencv//:core",
         "@opencv//:imgproc",
     ],
@@ -149,6 +150,7 @@ cc_test(
     srcs = ["synthetic_source_test.cc"],
     deps = [
         ":synthetic_source",
+        "//talOS/process",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],
