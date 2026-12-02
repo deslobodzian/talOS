@@ -2771,5 +2771,107 @@ class CheckLayerMappingTest(unittest.TestCase):
             0, out.getvalue())
 
 
+# The public libraries' rules as talOS/node/BUILD and talOS/devices/BUILD
+# write them, with the privileged dependencies in implementation_deps.
+NODE_BUILD = '''\
+PRIVATE = ["//talOS/rtms"]
+
+cc_library(
+    name = "node",
+    srcs = ["node.cc"],
+    hdrs = ["node.h"],
+    implementation_deps = [
+        ":access_hdr",
+        ":loop_port",
+        "//talOS/events",
+        "//talOS/events:input_replay",
+        "//talOS/introspection:reporter",
+    ] + PRIVATE,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":node_detail",
+        "//talOS/events:events_core",
+        "//talOS/ipc:concepts",
+    ],
+)
+'''
+DEVICES_BUILD = '''\
+cc_library(
+    name = "devices",
+    implementation_deps = [
+        ":access_hdr",
+        "//talOS/hardware",
+        "//talOS/node:access",
+    ],
+    deps = [
+        ":target_detail",
+        "//talOS/driver_station",
+        "//talOS/node",
+    ],
+)
+'''
+
+
+def run_public_library_deps(node_build=NODE_BUILD,
+                            devices_build=DEVICES_BUILD):
+    builds = {"talOS/node/BUILD": node_build,
+              "talOS/devices/BUILD": devices_build}
+    out = io.StringIO()
+    failures = check_layers.run_public_library_deps_checks(
+        sorted(builds) + ["talOS/node/node.h"], builds.__getitem__, out=out)
+    return failures, out.getvalue()
+
+
+class PublicLibraryDepsTest(unittest.TestCase):
+    # REQ-SAFE-27: ARCHITECTURE.md "Allowed dependencies": the privileged
+    # dependencies of //talOS/node:node and //talOS/devices:devices stay in
+    # implementation_deps, whose headers no robot node's compile receives.
+    def test_a_privileged_dep_moved_to_deps_fails_naming_both(self):
+        failures, out = run_public_library_deps()
+        self.assertEqual(failures, 0, out)
+        for library, build, privileged in (
+                ("//talOS/node:node",
+                 NODE_BUILD.replace('"//talOS/ipc:concepts",',
+                                    '"//talOS/ipc:concepts",\n'
+                                    '        "//talOS/events",'),
+                 "//talOS/events"),
+                ("//talOS/node:node",
+                 NODE_BUILD.replace('"//talOS/ipc:concepts",',
+                                    '"//talOS/ipc:concepts",\n'
+                                    '        ":loop_port",'), ":loop_port"),
+                ("//talOS/devices:devices",
+                 DEVICES_BUILD.replace('"//talOS/node",',
+                                       '"//talOS/node",\n'
+                                       '        "@talos//talOS/hardware",'),
+                 "@talos//talOS/hardware")):
+            with self.subTest(privileged=privileged):
+                if library == "//talOS/node:node":
+                    failures, out = run_public_library_deps(node_build=build)
+                else:
+                    failures, out = run_public_library_deps(
+                        devices_build=build)
+                self.assertEqual(failures, 1, out)
+                self.assertIn(f"{library} lists the privileged {privileged} "
+                              f"in deps", out)
+
+    # REQ-SAFE-27: deps the scan cannot read, or a library it cannot find,
+    # fail closed.
+    def test_unreadable_deps_or_a_missing_rule_fail_closed(self):
+        for label, node_build in (
+                ("computed deps", NODE_BUILD.replace(
+                    'deps = [\n        ":node_detail",',
+                    'deps = select({"//conditions:default": []}) + [\n'
+                    '        ":node_detail",')),
+                ("kwargs", NODE_BUILD.replace(
+                    'visibility = ["//visibility:public"],',
+                    'visibility = ["//visibility:public"],\n    **EXTRA,')),
+                ("renamed rule", NODE_BUILD.replace('name = "node"',
+                                                    'name = "node_lib"'))):
+            with self.subTest(label=label):
+                failures, out = run_public_library_deps(node_build=node_build)
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn("fail closed", out)
+
+
 if __name__ == "__main__":
     unittest.main()

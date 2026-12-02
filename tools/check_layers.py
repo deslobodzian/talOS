@@ -67,7 +67,8 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
   `//visibility:public` or `//:__subpackages__`, MuJoCo confined targets are
   never visible outside `//talOS/simulation/mujoco/...`, and none are visible
   to robot/example/bench/scaffold golden node packages (except
-  `//talOS/hardware:hardware` and `//talOS/ipc:ipc` for `//bench/main_processor/swerve_module` which hosts
+  `//talOS/hardware:hardware` and `//talOS/ipc:ipc` for
+  `//bench/main_processor/swerve_module` which hosts
   the standalone `:send_target` CLI).
 
 The C++ source scan (also run standalone via `--source-only` in
@@ -126,8 +127,12 @@ Structural enforcement (ARCH-2 / RULES.md 2): Bazel visibility (checked above
 for every restricted target) prevents robot node code from depending on
 privileged internal or transport targets, and `implementation_deps` on
 `//talOS/node:node` and `//talOS/devices:devices` excludes their headers from
-downstream robot-node compile sandboxes. The static source scan provides fast
-defense-in-depth in `tools/source_lints.sh` without requiring Bazel.
+downstream robot-node compile sandboxes. Bazel queries cannot tell
+`implementation_deps` from `deps`, so both modes read those two rules from
+their BUILD files and refuse a privileged target (any restricted one above)
+in their `deps` (run_public_library_deps_checks; fail closed when the rule
+or a constant `deps` list cannot be read). The static source scan provides
+fast defense-in-depth in `tools/source_lints.sh` without requiring Bazel.
 
 A well-formed query that sees nothing would pass every check it judges, so
 the Bazel checks also fail closed on their own blindness (run_controls):
@@ -312,6 +317,10 @@ RESTRICTED_WIRE_TARGETS = (
 WIRE_CLI_PACKAGES = frozenset({
     "bench/main_processor/swerve_module",
 })
+# The libraries every robot node links. Their privileged dependencies live
+# in `implementation_deps`, whose headers do not reach the nodes' compiles
+# (ARCHITECTURE.md "Allowed dependencies"; run_public_library_deps_checks).
+PUBLIC_FRAMEWORK_LIBRARIES = ("talOS/node:node", "talOS/devices:devices")
 
 # What talOS/python may depend on directly outside itself.
 PYTHON_GATEWAYS = ("talOS/node_api", "talOS/schema", "talOS/build",
@@ -2648,6 +2657,93 @@ def run_mujoco_checks(files, read, out=sys.stdout, is_symlink=None):
     return failures
 
 
+def _main_repo_label(pkg, label):
+    """`package:name` of a label written in `pkg`'s BUILD file, or None for
+    one in another repository."""
+    for prefix in ("@@_main//", "@_main//", "@@talos//", "@talos//", "@@//",
+                   "@//"):
+        if label.startswith(prefix):
+            label = "//" + label[len(prefix):]
+            break
+    if label.startswith("@"):
+        return None
+    if label.startswith("//"):
+        body = label[2:]
+        if ":" in body:
+            return body
+        return f"{body}:{body.rsplit('/', 1)[-1]}"
+    return f"{pkg}:{label.removeprefix(':')}"
+
+
+def run_public_library_deps_checks(files, read, out=sys.stdout):
+    """Fails when a privileged target (RESTRICTED_INTERNAL_TARGETS,
+    RESTRICTED_WIRE_TARGETS) is in the `deps` of a library every robot node
+    links (PUBLIC_FRAMEWORK_LIBRARIES) rather than its `implementation_deps`:
+    `deps` hands a library's headers to every target that depends on it, so
+    a robot node could include the privileged target's headers (RULES.md 2).
+    Reads the libraries' BUILD files only, and fails closed when one is
+    missing, the rule is not found once, or its `deps` is not a list of
+    string constants. A repository without `talOS/` is not checked."""
+    if not any(path.startswith("talOS/") for path in files):
+        return 0
+    privileged = frozenset(RESTRICTED_INTERNAL_TARGETS +
+                           RESTRICTED_WIRE_TARGETS)
+    tracked = set(files)
+    failures = 0
+    for library in PUBLIC_FRAMEWORK_LIBRARIES:
+        pkg, name = library.split(":")
+        build = next((f"{pkg}/{base}" for base in ("BUILD", "BUILD.bazel")
+                      if f"{pkg}/{base}" in tracked), None)
+        if build is None:
+            failures += 1
+            print(f"VIOLATION //{library}: no BUILD file in {pkg}/ (fail "
+                  f"closed)", file=out)
+            continue
+        try:
+            tree = ast.parse(read(build).removeprefix("﻿"),
+                             filename=build)
+        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+            failures += 1
+            print(f"VIOLATION {build}: cannot read or parse: {exc} (fail "
+                  f"closed)", file=out)
+            continue
+        bindings = _collect_starlark_bindings(tree)
+        rules = [node for node in ast.walk(tree)
+                 if isinstance(node, ast.Call) and any(
+                     keyword.arg == "name" and
+                     _eval_starlark_str(keyword.value, bindings) == name
+                     for keyword in node.keywords)]
+        if len(rules) != 1:
+            failures += 1
+            print(f"VIOLATION {build}: {len(rules)} rules named '{name}', "
+                  f"expected one (fail closed)", file=out)
+            continue
+        for keyword in rules[0].keywords:
+            if keyword.arg is not None and keyword.arg != "deps":
+                continue
+            labels = (None if keyword.arg is None else
+                      _eval_starlark_str_seq(keyword.value, bindings))
+            if labels is None:
+                failures += 1
+                print(f"VIOLATION {build}:{keyword.lineno}: //{library}'s "
+                      f"deps are not a list of string constants, so they "
+                      f"cannot be checked (fail closed)", file=out)
+                continue
+            for label in labels:
+                if _main_repo_label(pkg, label) in privileged:
+                    failures += 1
+                    print(f"VIOLATION {build}:{keyword.lineno}: //{library} "
+                          f"lists the privileged {label} in deps, which "
+                          f"hands its headers to every robot node; it "
+                          f"belongs in implementation_deps (RULES.md 2 / "
+                          f"REQ-SAFE-27)", file=out)
+    if not failures:
+        libraries = ", ".join(f"//{lib}" for lib in PUBLIC_FRAMEWORK_LIBRARIES)
+        print(f"Public framework library deps check passed ({libraries})",
+              file=out)
+    return failures
+
+
 def run_layer_mapping_checks(files, out=sys.stdout):
     """Fails closed if any tracked `BUILD` / `BUILD.bazel` file lives in an
     unmapped `talOS/<pkg>` package or an unmapped top-level root outside
@@ -2907,6 +3003,7 @@ def main(argv=None):
         robots = robot_roots(files)
         failures += run(Bazel(robots), robots=robots)
     failures += run_layer_mapping_checks(files)
+    failures += run_public_library_deps_checks(files, read_source_file)
     failures += run_source_checks(
         files, read_source_file, is_symlink=_has_symlink_component)
     failures += run_mujoco_checks(
