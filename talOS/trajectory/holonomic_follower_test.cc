@@ -1,7 +1,7 @@
 // HolonomicFollower: convergence on a simulated holonomic point mass along
 // the curved fixture and a generated straight line (with an initial offset,
 // a shove and a drift), output
-// clamps and frames, heading wrap, validation and determinism.
+// clamps and frames, heading wrap, validation and reset.
 
 #include "talOS/trajectory/holonomic_follower.h"
 
@@ -671,35 +671,39 @@ TEST(HolonomicFollowerTest, RejectsBadConfig) {
                std::invalid_argument);
 }
 
-// Guards: the same inputs give bit-identical outputs (replay determinism),
-// and reset() returns the follower to its initial state.
-TEST(HolonomicFollowerTest, DeterministicAndResettable) {
+// Guards: reset() returns every axis's controller state (integral and
+// derivative history) to that of a fresh follower, so a re-enabled path
+// starts with no stale x, y or heading correction. Field frame keeps the
+// axes apart: vx depends only on x's state, vy on y's, omega on heading's.
+// REQ-DEV-15
+TEST(HolonomicFollowerTest, ResetMatchesAFreshFollower) {
   FollowerConfig config;
   config.translation = {.kp = 2.0, .ki = 0.5, .kd = 0.1, .integral_limit = 1};
   config.heading = {.kp = 3.0, .ki = 0.2, .kd = 0.05, .integral_limit = 1};
   const Trajectory trajectory = Curve();
-  HolonomicFollower a(config);
-  HolonomicFollower b(config);
-  std::vector<double> first_run;
+  // Off the path in x, y and heading, so every axis winds up its integral
+  // and derivative history.
+  const auto pose_at = [](int tick) {
+    return MakePose(8 + 0.01 * tick, 2 - 0.01 * tick, 2.0 + 0.01 * tick);
+  };
+  HolonomicFollower used(config);
   for (int tick = 0; tick < 100; ++tick) {
-    const double t_s = 0.02 * tick;
-    const Pose pose = MakePose(8 + 0.01 * tick, 2, 2.0 + 0.01 * tick);
-    const FollowerOutput oa =
-        a.step(trajectory, t_s, pose, 0.02, SpeedsFrame::kRobot);
-    const FollowerOutput ob =
-        b.step(trajectory, t_s, pose, 0.02, SpeedsFrame::kRobot);
-    EXPECT_EQ(oa.speeds.vx_mps, ob.speeds.vx_mps);
-    EXPECT_EQ(oa.speeds.vy_mps, ob.speeds.vy_mps);
-    EXPECT_EQ(oa.speeds.omega_radps, ob.speeds.omega_radps);
-    first_run.push_back(oa.speeds.vx_mps);
+    static_cast<void>(used.step(trajectory, 0.02 * tick, pose_at(tick), 0.02,
+                                SpeedsFrame::kField));
   }
-  a.reset();
+  used.reset();
+  HolonomicFollower fresh(config);
   for (int tick = 0; tick < 100; ++tick) {
     const double t_s = 0.02 * tick;
-    const Pose pose = MakePose(8 + 0.01 * tick, 2, 2.0 + 0.01 * tick);
-    EXPECT_EQ(
-        a.step(trajectory, t_s, pose, 0.02, SpeedsFrame::kRobot).speeds.vx_mps,
-        first_run[static_cast<std::size_t>(tick)]);
+    const FollowerOutput after_reset =
+        used.step(trajectory, t_s, pose_at(tick), 0.02, SpeedsFrame::kField);
+    const FollowerOutput expected =
+        fresh.step(trajectory, t_s, pose_at(tick), 0.02, SpeedsFrame::kField);
+    ASSERT_TRUE(expected.valid);
+    ASSERT_EQ(after_reset.speeds.vx_mps, expected.speeds.vx_mps) << tick;
+    ASSERT_EQ(after_reset.speeds.vy_mps, expected.speeds.vy_mps) << tick;
+    ASSERT_EQ(after_reset.speeds.omega_radps, expected.speeds.omega_radps)
+        << tick;
   }
 }
 
