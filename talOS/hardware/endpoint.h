@@ -234,6 +234,9 @@ class Endpoint {
         newest = command;
         have_command = true;
         command_sequence = frame.header.sequence;
+      } else {
+        // Refused before Accept could see it: still a refused command.
+        gateway_.CountUndecodableCommand();
       }
     }
     drained_ = {};

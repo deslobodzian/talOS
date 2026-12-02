@@ -181,6 +181,10 @@ class Gateway {
   // retry until the consecutive limit; re-enabling or any successful
   // Reconfigure clears the apply-failure latch.
   bool Accept(const Command& command, uint64_t sequence, uint64_t now_us);
+  // A command frame whose payload Decode refused (Endpoint::Tick): counted in
+  // rejected_command_count like a command Accept refuses; nothing else
+  // changes, so the command in force keeps its own expiry.
+  void CountUndecodableCommand() { ++state_.counters.rejected_command_count; }
   // The State to publish. Every invalid motor or CAN-sensor sample carries
   // zero measurements (MarkInvalid), and no floating field is non-finite
   // (ReplaceNonFinite); while unconfigured (configuring, or the last configure

@@ -1040,6 +1040,55 @@ TEST(Endpoint, ReportsTheNewestDrainedCommandAndWhetherItWasAccepted) {
   }));
 }
 
+// A command frame whose payload does not decode (here one trailing byte) is a
+// refused command: it counts in rejected_command_count, reaches no device
+// and leaves the command in force to its own expiry.
+// REQ-SAFE-17
+TEST(Endpoint, CountsACommandWhosePayloadDoesNotDecode) {
+  FakeBackend backend;
+  Gateway gateway{backend, 3015};
+  ASSERT_TRUE(gateway.Reconfigure(SwerveConfig(true)));
+  gateway.Tick(1000, true);
+  Endpoint endpoint{gateway};
+  Companion companion;
+  ASSERT_TRUE(companion.Connect(endpoint));
+  const auto send = [&](const Command& command, bool trailing_byte) {
+    std::array<uint8_t, kMaxCommandSize + 1> bytes{};
+    auto size = Encode(command, std::span{bytes}.first(kMaxCommandSize));
+    ASSERT_GT(size, 0u);
+    if (trailing_byte) ++size;
+    ASSERT_EQ(
+        companion.SendFrame(protocol::FrameType::kHardwareCommand,
+                            protocol::kFlagNone, 1000, bytes.data(), size),
+        protocol::UdpStatus::kOk);
+  };
+  // Ticks until the endpoint has received one more frame.
+  const auto deliver = [&] {
+    const uint64_t received = endpoint.udp_stats().received_frames;
+    return Eventually([&] {
+      EXPECT_EQ(endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
+      return endpoint.udp_stats().received_frames > received;
+    });
+  };
+  const auto command = Request(gateway);
+  send(command, false);
+  ASSERT_TRUE(deliver());
+  ASSERT_TRUE(endpoint.drained().accepted);
+  const auto accepted = gateway.snapshot();
+  ASSERT_TRUE(accepted.flags & kCommandActive);
+  const int applied = backend.applied;
+
+  send(command, true);
+  ASSERT_TRUE(deliver());
+  EXPECT_FALSE(endpoint.drained().present);
+  const auto state = gateway.snapshot();
+  EXPECT_EQ(state.counters.rejected_command_count,
+            accepted.counters.rejected_command_count + 1);
+  EXPECT_EQ(state.last_command_sequence, accepted.last_command_sequence);
+  EXPECT_TRUE(state.flags & kCommandActive);
+  EXPECT_EQ(backend.applied, applied);
+}
+
 // Encode(state, buffer_) returns 0 when a State cannot be encoded (e.g. an
 // unknown GatewayProgram). Endpoint::Tick must not transmit a 0-byte
 // kHardwareState frame on the wire, and must keep sending normally once the
