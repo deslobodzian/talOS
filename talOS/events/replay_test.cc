@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "events_test/events_test_message_generated.h"
@@ -297,9 +298,41 @@ TEST(Replay, DetectsChangedBehaviour) {
   std::remove(path.c_str());
 }
 
+// The dispatch of every SEND in `path`, with its payload.
+std::vector<std::pair<std::uint64_t, std::vector<std::byte>>> sends_of(
+    const std::string& path) {
+  std::vector<std::pair<std::uint64_t, std::vector<std::byte>>> sends;
+  log::LogReader reader{path};
+  log::LogReader::Record record;
+  while (reader.next(record)) {
+    if (static_cast<EventKind>(record.header.kind) == EventKind::SEND) {
+      sends.emplace_back(
+          record.header.dispatch_index,
+          std::vector<std::byte>{record.payload.begin(), record.payload.end()});
+    }
+  }
+  return sends;
+}
+
+// REQ-OPS-13
 TEST(Replay, CollectsEveryDivergenceWhenAsked) {
   const std::string path = temp_path("collect");
+  const std::string changed_path = temp_path("collect_changed");
   record_run(path, 2.5F);
+  // What the changed program sends live, on the same inputs: every dispatch
+  // whose send differs from the recording's is one divergence.
+  record_run(changed_path, 9.0F);
+  const auto recorded = sends_of(path);
+  const auto changed = sends_of(changed_path);
+  ASSERT_EQ(recorded.size(), changed.size());
+  std::vector<std::uint64_t> expected;
+  for (std::size_t i = 0; i < recorded.size(); ++i) {
+    ASSERT_EQ(recorded[i].first, changed[i].first);
+    if (recorded[i].second != changed[i].second) {
+      expected.push_back(recorded[i].first);
+    }
+  }
+  ASSERT_GT(expected.size(), 2u);
 
   log::LogReader reader{path};
   ReplayEventLoop<> loop{reader, ReplayEventLoop<>::Options{false}};
@@ -310,9 +343,15 @@ TEST(Replay, CollectsEveryDivergenceWhenAsked) {
   loop.run();
 
   EXPECT_TRUE(loop.diverged());
-  EXPECT_GT(loop.divergences().size(), 1u);
+  EXPECT_TRUE(loop.reached_exit());
+  std::vector<std::uint64_t> reported;
+  for (const Divergence& divergence : loop.divergences()) {
+    reported.push_back(divergence.dispatch_index);
+  }
+  EXPECT_EQ(reported, expected);
 
   std::remove(path.c_str());
+  std::remove(changed_path.c_str());
 }
 
 // REQ-OPS-13
