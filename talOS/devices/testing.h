@@ -86,8 +86,9 @@ class SimHardware {
   // Each period, velocity/position/motion-magic requests are reached
   // instantly (velocity integrates into position). Neutral removes drive:
   // velocity decays by min(1, period/tau) each tick, with tau = 50 ms for
-  // brake motors and 1 s for coast motors (the Phoenix desktop sim's
-  // constants), snapping below 0.01 rps. Position integrates the decayed
+  // brake motors (near the Phoenix desktop sim's shorted-winding braking of
+  // a Kraken X60) and 1 s for coast motors (its coast constant), snapping
+  // below 0.01 rps. Position integrates the decayed
   // velocity. Other drive modes (duty cycle, voltage, torque current) are not
   // modeled: the axis keeps its velocity and position. Use the physics
   // simulator to model them.

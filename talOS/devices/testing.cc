@@ -48,10 +48,12 @@ struct MotorAxis : Axis {
   double stator_current_a = 0;
 };
 
-// Neutral decay, the same first-order rotor model and constants as the
-// Phoenix desktop sim (PhoenixBackend kSimNeutral*): brake shorts the windings
-// and stops the rotor quickly, coast rolls on; friction snaps a nearly-stopped
-// unpowered rotor to standstill.
+// Neutral decay, first order: brake stops the rotor quickly, coast rolls on;
+// friction snaps a nearly-stopped unpowered rotor to standstill. Coast's tau
+// and the standstill snap are the Phoenix desktop sim's (PhoenixBackend
+// kSimNeutralCoastTauS, kSimNeutralStandstillRps). Brake's 50 ms is this
+// helper's own, near that sim's shorted-winding braking of a Kraken X60
+// (DCMotorSystem at 0 V, about 45 ms; other motors differ).
 constexpr double kNeutralBrakeTauS = 0.05;
 constexpr double kNeutralCoastTauS = 1.0;
 constexpr double kNeutralStandstillRps = 0.01;
