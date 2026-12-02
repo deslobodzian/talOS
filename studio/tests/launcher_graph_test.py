@@ -4,10 +4,12 @@
 `studio/tests/declared.test.ts` parses with Studio's reader of the launcher's
 `graph.json`, are the launcher's own `--describe-only` output for
 `bench/main_processor/configuration/robot.toml` and for
-`studio/tests/faults/robot.toml` (the bench robot with a target policy no lane
-writer is in, and a node that fails `--describe`), with `--session-id 1`.
-This test runs the launcher on each config and fails, naming the file and the
-command, when a fixture differs from that output by a byte. Regenerate both:
+`studio/tests/faults/robot.toml` (the bench robot with two nodes that do not
+answer `--describe`: `probe`, critical, an error; `spare`, not critical, a
+warning), with `--session-id 1`. This test runs the launcher on each config
+and fails, naming the file and the command, when a fixture differs from that
+output by a byte. With `TALOS_UPDATE_GOLDEN=1` under `bazel run` it compares
+nothing and instead writes each fixture from that output into the workspace:
 
     TALOS_UPDATE_GOLDEN=1 bazel run //studio:launcher_graph_test
 
