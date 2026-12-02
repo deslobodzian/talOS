@@ -1174,10 +1174,11 @@ TEST(Endpoint, RefusedCommandFramesChangeNoAppliedCommand) {
 
 // The RoboRIO's latency line ages each drained command's observation on the
 // RoboRIO's own clock, accepted and refused apart, so the endpoint reports
-// the newest command a Tick decoded, what it observed and whether the gateway
-// took it; a Tick that decoded none reports none.
+// the command a Tick handed the gateway (the newest it drained that passes
+// the identity checks, else the newest it drained), what it observed and
+// whether the gateway took it; a Tick that decoded none reports none.
 // REQ-RT-25
-TEST(Endpoint, ReportsTheNewestDrainedCommandAndWhetherItWasAccepted) {
+TEST(Endpoint, ReportsTheCommandHandedToTheGatewayAndWhetherItWasAccepted) {
   SimBackend backend;
   Gateway gateway{backend, 3013};
   ASSERT_TRUE(gateway.Reconfigure(SwerveConfig(true)));
