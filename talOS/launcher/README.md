@@ -191,7 +191,9 @@ that builds them, `bazel build` of their labels (in a bundle, it says the
 bundle lacks them); it is an error unless every one of them is non-critical.
 The [Studio bridge](#studio-bridge) is neither: a probe of it that does not
 answer, its binary missing or not, is one warning of its own (with the same
-build command or bundle note), and the session runs without it. Its probe
+build command or bundle note), and the session runs without it for the
+whole session, its reason in the manifest's `studio_bridge_left_out`
+([session manifest](#session-manifest)). Its probe
 runs beside the others but does not hold the roster: one still running 1 s
 (`kStudioProbeGrace`) after every other member's first probe has returned is
 killed and counts as not answering (`no answer within 1000 ms of the other
@@ -1235,6 +1237,12 @@ ended (when it is written: [session segments and logs](#session-segments-and-log
   launcher-added Studio bridge; `studio_bridge` is `true` only for the
   launcher-added Studio bridge (`--start-studio-bridge`), never for a robot
   subsystem named `studio_bridge`.
+- `studio_bridge_left_out`: present only when `--start-studio-bridge` asked
+  for a bridge the session runs without, and why: `no binary at <path>`,
+  `did not answer --describe (<error>)` (a probe cut at its grace included:
+  [when a binary does not answer](#when-a-binary-does-not-answer)), or the
+  bundle carrying no Studio. A bridge left later, after its restarts, is a
+  node entry with `recorder_failed` instead ([Studio bridge](#studio-bridge)).
 - per node, `binary_sha256`: the SHA-256 of `binary_path` as the session
   starts, empty if it cannot be read. It covers that file only: not the
   shared libraries a C++ node loads, nor a Python node's runfiles.

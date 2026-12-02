@@ -312,6 +312,10 @@ struct SessionManifest {
   // The session directory's `session.lock` was removed while this session held
   // it and locked again on a new file.
   bool directory_lock_retaken{false};
+  // Why the Studio bridge --start-studio-bridge asked for is not in `nodes`
+  // (not built, not in the bundle, or its --describe probe not answered);
+  // empty, and not written, when it is there or was not asked for.
+  std::string studio_bridge_left_out;
   std::size_t declared_topics{0};
   std::vector<NodeProcessInfo> nodes;
 

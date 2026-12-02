@@ -1066,11 +1066,14 @@ int Launcher::RunSession(StopSignals& stop_signals) {
                      std::chrono::milliseconds{options_.restart_window_ms}};
 
   auto node_specs = DiscoverNodes(robot_config, options_);
+  // Kept in the session manifest (REQ-OPS-30).
+  std::string studio_bridge_left_out;
   if (options_.start_studio_bridge && BundleWithoutStudio(options_)) {
-    ConsoleLine(std::cerr)
-        << "[launcher] this bundle carries no Studio (its talos_bundle "
-           "sets no studio_bridge and studio_webroot); session runs "
-           "without Studio\n";
+    studio_bridge_left_out =
+        "this bundle carries no Studio (its talos_bundle sets no "
+        "studio_bridge and studio_webroot)";
+    ConsoleLine(std::cerr) << "[launcher] " << studio_bridge_left_out
+                           << "; session runs without Studio\n";
   }
   if (node_specs.empty()) {
     constexpr std::string_view kMessage = "no nodes declared in config";
@@ -1217,7 +1220,9 @@ int Launcher::RunSession(StopSignals& stop_signals) {
   }
   PrintDeclaredGraph(described, diagnostics, declared_topics, graph_path);
   // Its warning is in the graph above; an observer's absence stops nothing.
-  DropUnansweredStudioBridge(node_specs, described);
+  if (auto reason = DropUnansweredStudioBridge(node_specs, described)) {
+    studio_bridge_left_out = std::move(*reason);
+  }
 
   // Checked after dropping an unanswered Studio bridge so an absent observer
   // never causes an off-by-one capacity refusal.
@@ -1299,6 +1304,7 @@ int Launcher::RunSession(StopSignals& stop_signals) {
   manifest.period_us = robot_config.hardware.period_us;
   manifest.command_timeout_us = robot_config.hardware.command_timeout_us;
   manifest.declared_topics = declared_topics;
+  manifest.studio_bridge_left_out = studio_bridge_left_out;
   manifest.start_wall_ns = WallClockNanos();
   session_manifest_ = manifest;
   PersistManifest({});

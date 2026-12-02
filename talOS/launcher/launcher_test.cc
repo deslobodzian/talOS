@@ -2442,6 +2442,33 @@ TEST(LauncherGraphTest, AnUnbuiltStudioBridgeIsAWarningAndLeavesTheSession) {
       << manifest;
   EXPECT_EQ(manifest.find("\"name\": \"studio_bridge\""), std::string::npos)
       << manifest;
+  EXPECT_NE(manifest.find("\"studio_bridge_left_out\": \"no binary at " +
+                          TempPath("never_built_studio_bridge")),
+            std::string::npos)
+      << manifest;
+
+  // A bridge whose probe is cut at its grace is left out the same way, and
+  // the manifest says why.
+  fixture.options.binary_overrides["//studio/bridge:studio_bridge"] =
+      WriteStubNode("studio_late",
+                    "#!/bin/sh\nsleep 10\n" +
+                        DescribingStub("studio_bridge",
+                                       "//studio/bridge:studio_bridge", {})
+                            .substr(std::string_view{"#!/bin/sh\n"}.size()));
+  fixture.options.studio_probe_grace = std::chrono::milliseconds{50};
+  ++fixture.options.session_id;
+  const std::string late_dir = fixture.options.output_dir + "/" +
+                               std::to_string(fixture.options.session_id);
+  EXPECT_EQ(Launcher{fixture.options}.Run(), 0);
+  const std::string late = ReadFile(late_dir + "/manifest.json");
+  EXPECT_EQ(late.find("\"name\": \"studio_bridge\""), std::string::npos)
+      << late;
+  EXPECT_NE(late.find("\"studio_bridge_left_out\": \"did not answer "
+                      "--describe (no answer within 50 ms"),
+            std::string::npos)
+      << late;
+  std::filesystem::remove_all(late_dir);
+  --fixture.options.session_id;
 
   fixture.options.describe_only = true;
   fixture.options.binary_overrides["//example/alpha:node"] =

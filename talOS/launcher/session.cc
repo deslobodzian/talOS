@@ -374,6 +374,10 @@ std::string SessionManifest::ToJson() const {
      << (directory_lock_lost ? "true" : "false") << ",\n";
   ss << "  \"directory_lock_retaken\": "
      << (directory_lock_retaken ? "true" : "false") << ",\n";
+  if (!studio_bridge_left_out.empty()) {
+    ss << "  \"studio_bridge_left_out\": " << Quoted(studio_bridge_left_out)
+       << ",\n";
+  }
   ss << "  " << Key(keys::kNodes) << "[\n";
   for (std::size_t i = 0; i < nodes.size(); ++i) {
     const auto& n = nodes[i];

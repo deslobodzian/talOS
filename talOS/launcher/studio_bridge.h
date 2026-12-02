@@ -118,9 +118,12 @@ auto ReadRunRow(const introspect::RegistryMapping* registry, pid_t pid,
 // when its --describe probe did not answer, missing binary included:
 // DescribeGraph warned (StudioBridgeFinding) and the session runs without
 // Studio, as REQ-OPS-30 asks of an observer. A bridge that answered stays,
-// supervised as StudioBridge says. Returns whether it removed one.
-bool DropUnansweredStudioBridge(std::vector<NodeSpec>& specs,
-                                std::vector<NodeDescription>& described);
+// supervised as StudioBridge says. Returns why it removed one (its probe's
+// error: "no binary at <path>", or "did not answer --describe (<error>)"),
+// which the session manifest keeps as `studio_bridge_left_out`, or nullopt
+// when it removed none.
+std::optional<std::string> DropUnansweredStudioBridge(
+    std::vector<NodeSpec>& specs, std::vector<NodeDescription>& described);
 
 // The topic the bridge watches, from `bridge`, its own description: the
 // watcher its --describe declared (it reads the `[studio] topic` key the
