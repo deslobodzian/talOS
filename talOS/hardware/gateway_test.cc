@@ -5283,7 +5283,7 @@ uint64_t StallingClock() { return stalling_clock_us; }
 // against the post-Read clock and neutralize the active command, and Accept()
 // must reject a command whose observation is already aged >= command_timeout_us
 // at the current clock even when called with the stale pre-Read `now`.
-// REQ-SAFE-17, REQ-SAFE-18, REQ-SAFE-25
+// REQ-SAFE-17, REQ-SAFE-18
 TEST(Gateway,
      ClockAdvancingAcrossReadExpiresActiveCommandAndRejectsAgedAccept) {
   class StallingReadBackend : public FakeBackend {

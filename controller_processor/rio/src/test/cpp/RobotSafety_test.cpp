@@ -1,7 +1,7 @@
 // Regression tests for the RoboRIO loop's safety invariants (Robot.cpp):
 //   1. Shutdown neutralizes outputs before stopping LoopWatchdog and
 //      DriverStationReader (while still avoiding a race with an in-flight
-//      background configure) (REQ-SAFE-01, REQ-SAFE-25).
+//      background configure) (REQ-SAFE-01).
 //   2. The pre-arm deadline (WatchdogPreArmDeadlineUs) a LoopWatchdog holds
 //      before an enabled Endpoint::Tick() with no command active catches a
 //      stall inside the first Apply()/ApplyOutputs() (REQ-SAFE-25). That
@@ -49,7 +49,6 @@ constexpr uint32_t kTimeoutUs = 100'000;
 // watchdog_->Stop() and driver_station.Stop() (which can block 100+ ms on
 // NetComm teardown), and neutralized again after the configure-poll step.
 // REQ-SAFE-01
-// REQ-SAFE-25
 TEST(RobotSafety, ShutdownNeutralizesOutputsBeforeStoppingWatchdogAndDs) {
   bool outputs_energized = true;
   bool outputs_energized_at_watchdog_stop = true;
@@ -93,7 +92,6 @@ TEST(RobotSafety, ShutdownNeutralizesOutputsBeforeStoppingWatchdogAndDs) {
 // it does not race device construction; once polling completes the configure
 // disabled, Neutral() runs on what was built.
 // REQ-SAFE-01
-// REQ-SAFE-25
 TEST(RobotSafety, ShutdownSkipsPreStopNeutralWhileConfiguring) {
   int remaining_configure_polls = 2;
   std::vector<std::string> events;

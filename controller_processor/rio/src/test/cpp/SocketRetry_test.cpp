@@ -1236,7 +1236,7 @@ TEST(SocketRetry, TickSocketLinkUsesDistinctRioLogKeyForSendRecovery) {
   EXPECT_NE(lines[0].find("socket send failed"), std::string::npos) << lines[0];
 }
 
-// REQ-SAFE-10, REQ-SAFE-25: TickSocketLink() must require kDsAttached (in
+// REQ-SAFE-10: TickSocketLink() must require kDsAttached (in
 // addition to kEnabled and !kEStop) to enable the gateway or pre-arm the
 // watchdog; a detached flag word carrying kEnabled neutralizes active outputs.
 TEST(SocketRetry, TickSocketLinkRequiresDsAttachedToEnable) {
