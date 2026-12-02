@@ -2,8 +2,10 @@
 
 // The replay analysis behind //talOS/vision/recording:frame_replay: re-runs
 // AprilTag detection and the camera node's localization over every recorded
-// sidecar and compares the outcome with what was recorded. Extracted from the
-// binary so tests can exercise the same path.
+// sidecar and compares the outcome with what was recorded. An observation
+// counts as valid after replay when it passes the camera node's gate,
+// FilterDetectionsByRange and AcceptPoseEstimate (localization.h). Extracted
+// from the binary so tests can exercise the same path.
 
 #include <cstdint>
 #include <map>

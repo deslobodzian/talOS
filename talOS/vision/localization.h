@@ -498,6 +498,62 @@ inline void AnnotateAmbiguityRejection(std::vector<TagDetection3D>& detections,
     if (d.tag_id == estimate.tag_id) d.reject_reason = "ambiguity";
   }
 }
+
+// The camera node's gate, in two halves: FilterDetectionsByRange picks what a
+// localization solve is given, AcceptPoseEstimate what of its result is
+// published. A camera node and every offline re-run of one (frame replay)
+// call these two, so a replay accepts exactly what the node would.
+
+// Compacts `detections` in place to the solve's input: each detection that
+// is `valid` and whose camera-to-tag range (`T_camera_tag`'s translation
+// norm) is finite and at most `max_range_m`, the limit itself kept. A
+// detection that is not `valid` is dropped and not counted; returns how many
+// valid detections the range dropped. Keeps the survivors' order and never
+// releases capacity, so a caller that filters every frame allocates nothing.
+// `max_range_m` is finite and positive (a NaN limit drops nothing on range).
+inline std::uint32_t FilterDetectionsByRange(
+    std::vector<TagDetection3D>& detections, double max_range_m) {
+  std::uint32_t rejected = 0;
+  std::size_t accepted = 0;
+  for (std::size_t i = 0; i < detections.size(); ++i) {
+    const auto& detection = detections[i];
+    if (!detection.valid) continue;
+    const double range = detection.T_camera_tag.translation().norm();
+    if (!std::isfinite(range) || range > max_range_m) {
+      ++rejected;
+      continue;
+    }
+    if (accepted != i) detections[accepted] = std::move(detections[i]);
+    ++accepted;
+  }
+  detections.resize(accepted);
+  return rejected;
+}
+
+// True when a solved `estimate` is published as the camera's observation:
+// `validity.valid`; a finite `T_field_robot` (translation and rotation); a
+// finite `reprojection_error_px` at most
+// `validation.max_reprojection_error_px`, the limit itself accepted; finite,
+// positive `std_devs` (x, y and yaw); and a field position inside
+// [0, field_length_m] x [0, field_width_m], edges included. Every other gate
+// (the single-tag ambiguity gate, a detection's distance and height) is the
+// solver's, already reflected in `validity`. Pass the same `validation` the
+// estimate was solved with.
+inline bool AcceptPoseEstimate(const RobotPoseEstimate& estimate,
+                               const PoseValidationOptions& validation,
+                               double field_length_m, double field_width_m) {
+  const auto& t = estimate.T_field_robot.translation();
+  const auto& s = estimate.std_devs;
+  return estimate.validity.valid && t.allFinite() &&
+         estimate.T_field_robot.rotation().rotationMatrix().allFinite() &&
+         std::isfinite(estimate.reprojection_error_px) &&
+         estimate.reprojection_error_px <=
+             validation.max_reprojection_error_px &&
+         std::isfinite(s.x_std_m) && s.x_std_m > 0 &&
+         std::isfinite(s.y_std_m) && s.y_std_m > 0 &&
+         std::isfinite(s.yaw_std_rad) && s.yaw_std_rad > 0 && t.x() >= 0 &&
+         t.y() >= 0 && t.x() <= field_length_m && t.y() <= field_width_m;
+}
 inline Eigen::Vector3d FloorResidual(const talos::geometry::SE3<double>& p) {
   const auto r = p.rotation().rotationMatrix();
   return {p.translation().z(), std::atan2(r(2, 1), r(2, 2)),

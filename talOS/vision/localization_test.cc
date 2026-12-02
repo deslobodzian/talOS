@@ -926,6 +926,116 @@ TEST(LocalizationTest, AmbiguityAnnotationIsSingleTagOnly) {
   EXPECT_TRUE(detections[1].reject_reason.empty());
 }
 
+// Guards: the range half of the camera node's gate, which replay re-runs:
+// the limit itself is kept, the next double past it and a non-finite range
+// are dropped and counted, an invalid detection is dropped uncounted, the
+// survivors keep their order and the vector keeps its capacity.
+TEST(LocalizationTest, FilterDetectionsByRangeKeepsTheLimitAndCountsDrops) {
+  constexpr double kMaxRangeM = 8.0;
+  auto at = [](int id, double z, bool valid) {
+    TagDetection3D d;
+    d.tag_id = id;
+    d.valid = valid;
+    d.T_camera_tag = talos::geometry::SE3<double>(
+        talos::geometry::SO3<double>::Identity(), Eigen::Vector3d(0, 0, z));
+    return d;
+  };
+  std::vector<TagDetection3D> detections{
+      at(1, 2.0, true),
+      at(2, kMaxRangeM, true),
+      at(3, std::nextafter(kMaxRangeM, 100.0), true),
+      at(4, std::numeric_limits<double>::quiet_NaN(), true),
+      at(5, std::numeric_limits<double>::infinity(), true),
+      at(6, 2.0, false),
+      at(7, 3.0, true)};
+  const std::size_t capacity = detections.capacity();
+  EXPECT_EQ(FilterDetectionsByRange(detections, kMaxRangeM), 3u);
+  ASSERT_EQ(detections.size(), 3u);
+  EXPECT_EQ(detections[0].tag_id, 1);
+  EXPECT_EQ(detections[1].tag_id, 2);
+  EXPECT_EQ(detections[2].tag_id, 7);
+  EXPECT_EQ(detections.capacity(), capacity);
+
+  std::vector<TagDetection3D> none;
+  EXPECT_EQ(FilterDetectionsByRange(none, kMaxRangeM), 0u);
+  EXPECT_TRUE(none.empty());
+}
+
+// Guards: the publish half of the camera node's gate, which replay re-runs:
+// each limit is accepted at its value and refused one double past it, every
+// non-finite field and an invalid (or zero-tag) estimate are refused, and the
+// solver's own ambiguity gate is not judged a second time.
+TEST(LocalizationTest, AcceptPoseEstimateBoundaries) {
+  constexpr double kLengthM = 16.0;
+  constexpr double kWidthM = 8.0;
+  const PoseValidationOptions validation;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const double tiny = std::numeric_limits<double>::denorm_min();
+  RobotPoseEstimate valid;
+  valid.tag_count = 1;
+  valid.validity = {true, PoseInvalidReason::kValid, "Valid"};
+  valid.T_field_robot = talos::geometry::SE3<double>(
+      talos::geometry::SO3<double>::Identity(), Eigen::Vector3d(4, 2, 0));
+  valid.reprojection_error_px = 1.0;
+  valid.std_devs = {0.02, 0.02, 0.035};
+  auto accepted = [&](const RobotPoseEstimate& e) {
+    return AcceptPoseEstimate(e, validation, kLengthM, kWidthM);
+  };
+  auto at = [&](double x, double y) {
+    RobotPoseEstimate e = valid;
+    e.T_field_robot = talos::geometry::SE3<double>(
+        talos::geometry::SO3<double>::Identity(), Eigen::Vector3d(x, y, 0));
+    return e;
+  };
+  ASSERT_TRUE(accepted(valid));
+
+  // Zero tags: the solver's estimate of nothing is invalid.
+  EXPECT_FALSE(accepted(RobotPoseEstimate{}));
+  RobotPoseEstimate invalid = valid;
+  invalid.validity = {false, PoseInvalidReason::kHighAmbiguity, "x"};
+  EXPECT_FALSE(accepted(invalid));
+  // A valid estimate's ambiguity was the solver's to judge (a floor-resolved
+  // single tag is valid above max_ambiguity).
+  RobotPoseEstimate ambiguous = valid;
+  ambiguous.ambiguity = std::nextafter(validation.max_ambiguity, 1.0);
+  EXPECT_TRUE(accepted(ambiguous));
+
+  RobotPoseEstimate e = valid;
+  e.reprojection_error_px = validation.max_reprojection_error_px;
+  EXPECT_TRUE(accepted(e));
+  e.reprojection_error_px =
+      std::nextafter(validation.max_reprojection_error_px, inf);
+  EXPECT_FALSE(accepted(e));
+  e.reprojection_error_px = nan;
+  EXPECT_FALSE(accepted(e));
+
+  EXPECT_TRUE(accepted(at(0.0, 0.0)));
+  EXPECT_TRUE(accepted(at(kLengthM, kWidthM)));
+  EXPECT_FALSE(accepted(at(-tiny, 2)));
+  EXPECT_FALSE(accepted(at(4, -tiny)));
+  EXPECT_FALSE(accepted(at(std::nextafter(kLengthM, inf), 2)));
+  EXPECT_FALSE(accepted(at(4, std::nextafter(kWidthM, inf))));
+  EXPECT_FALSE(accepted(at(nan, 2)));
+  EXPECT_FALSE(accepted(at(4, inf)));
+
+  e = valid;
+  e.T_field_robot = talos::geometry::SE3<double>(
+      talos::geometry::SO3<double>(Eigen::Matrix3d::Constant(nan)),
+      Eigen::Vector3d(4, 2, 0));
+  EXPECT_FALSE(accepted(e));
+
+  for (double ObservationStdDevs::*field :
+       {&ObservationStdDevs::x_std_m, &ObservationStdDevs::y_std_m,
+        &ObservationStdDevs::yaw_std_rad}) {
+    for (const double bad : {0.0, -0.01, nan, inf}) {
+      e = valid;
+      e.std_devs.*field = bad;
+      EXPECT_FALSE(accepted(e)) << bad;
+    }
+  }
+}
+
 TEST(LocalizationTest, OrderPoseCandidatesHandlesNonFiniteErrors) {
   using Pose = talos::geometry::SE3<double>;
   const double nan = std::numeric_limits<double>::quiet_NaN();

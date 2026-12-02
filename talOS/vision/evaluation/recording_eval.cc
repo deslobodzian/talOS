@@ -618,14 +618,9 @@ int Run(const Options& o) {
     f.detections = std::move(result.detections);
     AnnotateDetectionReasons(f.detections, field.layout, max_range_m,
                              validation);
-    // The node's localization input: valid, in range (FilterDetections).
-    std::vector<TagDetection3D> usable;
-    for (const auto& d : f.detections) {
-      const double range = d.T_camera_tag.translation().norm();
-      if (d.valid && std::isfinite(range) && range <= max_range_m) {
-        usable.push_back(d);
-      }
-    }
+    // The node's localization input: valid, in range.
+    std::vector<TagDetection3D> usable = f.detections;
+    FilterDetectionsByRange(usable, max_range_m);
     f.multi = solver.Solve(usable, 0, mounting, field.layout, k, validation,
                            solver_options);
     const double t3 = NowMs();
