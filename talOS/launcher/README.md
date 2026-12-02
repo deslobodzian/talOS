@@ -1632,8 +1632,10 @@ oldest sessions, matches last. At the default 2 GiB, four cameras recording
 256 MiB each fill exactly the half the floor reserves for frames, and one
 such pit session fills the unprotected half, so it goes at the next launch.
 
-Simulation is only permitted with effective remote `127.0.0.1`. `--sim` with a
-different configured or overridden remote is refused before any process starts.
+Simulation is only permitted with effective remote `127.0.0.1` and an
+effective `local_address` (`[robot] local_address` or `--local-address`) that
+is unset or `127.0.0.1`. `--sim` with a different configured or overridden
+remote or local address is refused before any process starts.
 
 
 Before spawning nodes, phase two calls `CreateSessionSegments` (`describe_graph.h`),
