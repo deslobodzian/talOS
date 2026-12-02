@@ -392,6 +392,27 @@ py_test(
     main = "check_deps_listed_test.py",
 )
 
+# flatc (MODULE.bazel) and the runtimes its bindings run on: the Python pin
+# equals it, and Studio's npm flatbuffers equals it or the recorded pair.
+py_test(
+    name = "flatbuffers_versions_test",
+    size = "small",
+    srcs = ["flatbuffers_versions_test.py"],
+    data = [
+        "//:MODULE.bazel",
+        "//studio:package.json",
+        "//studio:pnpm-lock.yaml",
+        "//talOS/python:requirements.txt",
+    ],
+    env = {
+        "MODULE_BAZEL": "$(rootpath //:MODULE.bazel)",
+        "PYTHON_REQUIREMENTS": "$(rootpath //talOS/python:requirements.txt)",
+        "STUDIO_PACKAGE_JSON": "$(rootpath //studio:package.json)",
+        "STUDIO_PNPM_LOCK": "$(rootpath //studio:pnpm-lock.yaml)",
+    },
+    legacy_create_init = False,
+)
+
 # bazel run //tools:data_flow_sizes
 # Prints the sizes docs/DATA_FLOW.md states (frames, payloads, device caps,
 # shared-memory slots, log records, telemetry budgets) as `name value`, from
