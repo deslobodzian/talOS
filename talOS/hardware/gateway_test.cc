@@ -5313,6 +5313,7 @@ TEST(Gateway, PendingRestoreKeepsPollingAndNeutral) {
 // neutralized_motor_count, on an enabled gateway: a nonzero feedforward in
 // a mode whose row says zero included, and on a neutral request too, which
 // the gateway sends as the zero-feedforward neutral.
+// REQ-SAFE-47
 TEST(Gateway, RangeErrorsNeutralizeOnlyTheirMotor) {
   SimBackend backend;
   auto config = SwerveConfig(true);
@@ -5359,6 +5360,7 @@ TEST(Gateway, RangeErrorsNeutralizeOnlyTheirMotor) {
 // bound reaches the backend as sent and counts nothing (the devices layer
 // clamps a demand to exactly its limit, REQ-SAFE-04), and the first
 // representable value beyond it neutralizes that motor alone, counted once.
+// REQ-SAFE-47
 TEST(Gateway, RangeBoundsAreInclusive) {
   FakeBackend backend;
   auto config = SwerveConfig(true);
