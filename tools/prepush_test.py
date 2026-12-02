@@ -719,6 +719,32 @@ class PrepushTest(unittest.TestCase):
         self.assertIn("prepush: source-lints SKIPPED (this commit has no "
                       "tools/source_lints.sh", out)
 
+        # So does a new branch with no upstream yet: its own history had
+        # the tool, so the commit does not predate it.
+        self.git("branch", "--unset-upstream", "deletes_lints")
+        status, out, _ = self.prepush("--ref", "deletes_lints",
+                                      "--skip-gradle", "--skip-studio")
+        self.assertEqual(status, 1, out)
+        self.assertIn("prepush: source-lints SKIPPED (this commit has no "
+                      "tools/source_lints.sh", out)
+
+        # And a commit with no history of the tool and none shared with
+        # origin/main, which has it: nothing shows it predates the tool.
+        remote = os.path.join(self.tmp, "remote.git")
+        self.git("init", "-q", "--bare", remote)
+        self.git("remote", "add", "origin", remote)
+        self.git("push", "-q", "origin", "has_lints:refs/heads/main")
+        self.git("fetch", "-q", "origin")
+        self.git("checkout", "-q", "--orphan", "unrelated")
+        self.git("rm", "-q", "--cached", "tools/source_lints.sh")
+        self.git("commit", "-qm", "unrelated root")
+        self.git("checkout", "-q", "-f", "has_lints")
+        status, out, _ = self.prepush("--ref", "unrelated", "--skip-gradle",
+                                      "--skip-studio")
+        self.assertEqual(status, 1, out)
+        self.assertIn("prepush: source-lints SKIPPED (this commit has no "
+                      "tools/source_lints.sh", out)
+
     # Deleting or omitting tools/check_robot_repo_scaffold.sh fails
     # closed on HEAD, and is skipped cleanly only on an older commit predating it.
     def test_missing_scaffold_script_fails_closed_unless_predated(self):

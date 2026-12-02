@@ -71,9 +71,11 @@
 # directory under ${TMPDIR:-/tmp}. A commit without the tool a step runs
 # (source_lints.sh, format.sh, tidy.sh, check_robot_repo_scaffold.sh,
 # test_rio_in_the_loop.py, sanitizer_lane.sh) has that
-# step SKIPPED, unless --ref names another commit than the checkout's HEAD
-# and the upstream it goes to (if any) lacks the tool too: then it predates
-# the tool, and the line says `skipped`, which does not fail the run.
+# step SKIPPED, unless --ref names another commit than the checkout's HEAD,
+# the upstream it goes to (if any) lacks the tool too, none of its ancestors
+# had it, and it shares history with origin/main when that exists: then it
+# predates the tool, and the line says `skipped`, which does not fail the
+# run.
 #
 # The worktree is ${TMPDIR:-/tmp}/talos-prepush-<uid>, a fixed path so that
 # every run reuses one Bazel output base; it is removed on exit, interrupt
@@ -302,14 +304,22 @@ fi
 
 # no_tool NAME PATH: the commit has no PATH, the tool step NAME runs. It
 # predates the tool, nothing to run and not a failure, only when it is
-# checked by --ref as another commit than the checkout's HEAD and the
-# upstream it goes to (if any) lacks PATH too; a commit that deletes or
-# renames the tool would otherwise pass with the step unrun.
+# checked by --ref as another commit than the checkout's HEAD, the upstream
+# it goes to (if any) lacks PATH too, no ancestor of it ever had PATH, and,
+# when origin/main exists, it shares history with origin/main (whose merge
+# base with it, an ancestor, then lacks PATH too); a commit that deletes or
+# renames the tool, on a branch with an upstream or not, would otherwise
+# pass with the step unrun.
 head="$(git -C "$repo" rev-parse --verify --quiet HEAD)"
 no_tool() {
+  local had
   if [ "$commit" != "$head" ] &&
       { [ -z "$upstream" ] ||
-        ! git -C "$repo" cat-file -e "$upstream:$2" 2>/dev/null; }; then
+        ! git -C "$repo" cat-file -e "$upstream:$2" 2>/dev/null; } &&
+      had="$(git -C "$repo" rev-list -1 --full-history "$commit" -- "$2")" &&
+      [ -z "$had" ] &&
+      { ! git -C "$repo" rev-parse --verify --quiet refs/remotes/origin/main >/dev/null ||
+        git -C "$repo" merge-base refs/remotes/origin/main "$commit" >/dev/null 2>&1; }; then
     report "$1 skipped (this commit, older than the tool, has no $2)"
   else
     skip "$1" "this commit has no $2"
