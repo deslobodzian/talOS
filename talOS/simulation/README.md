@@ -117,7 +117,7 @@ Device targets use logical TOML device names, not physical CAN IDs.
 | `sensor_disconnect` | Sensor name | Invalid feedback, its ages growing, until the interval ends |
 | `freeze` | Motor name | Hold feedback, its age growing, until the interval ends; the gateway marks it invalid once it is `command_timeout_us` old |
 | `supply_voltage` | `all` | Require fifth field, volts in `[0,16]`; clear the override (`ClearSupplyVoltageOverride()`) at end so `[simulation.battery]` sag (or the resting 12.8 V default) resumes |
-| `reset` | Motor or sensor name | One device-reset edge on the first tick at/after start |
+| `reset` | Motor or sensor name | One device-reset edge on the first tick at/after start; under `--physics` a motor on its own rotor then reports its position from 0 where the mechanism was, which keeps moving ([as a reset TalonFX does](../hardware/README.md#simulation-backends-ideal-vs-physics-backed)) |
 | `udp_blackout` | `bridge` | Drop **all outbound UDP**, including DS, hardware state and config ACKs |
 | `forward_limit` | Motor name | Press the switch on its TalonFX forward limit input until the interval ends |
 | `reverse_limit` | Motor name | Press the switch on its TalonFX reverse limit input until the interval ends |

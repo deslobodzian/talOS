@@ -4152,7 +4152,7 @@ TEST(Gateway, WatchdogNeutralRefreshesEveryTickUntilFreshCommand) {
   }
 }
 
-TEST(Gateway, PhysicsResetPreservesPositionAndRejectsOldDemand) {
+TEST(Gateway, PhysicsResetRestartsTheFrameAndRejectsOldDemand) {
   sim::PhysicsSimBackend backend;
   Gateway gateway{SwerveConfig(true), backend, 1};
   gateway.Tick(1000, true);
@@ -4177,12 +4177,14 @@ TEST(Gateway, PhysicsResetPreservesPositionAndRejectsOldDemand) {
   EXPECT_TRUE(gateway.Accept(stale, 200000, 106000));
   gateway.Tick(111000, true);  // Read while restoring, then restored.
   gateway.Tick(116000, true);
-  // Restored where the reset tick left it, past `before` rather than
-  // restarted at zero, and the stale demand drives nothing.
+  // Restored in a frame restarted at the reset, as a reset TalonFX reports
+  // its rotor: only the travel since, below `before`, while the module
+  // still turns, and the stale demand drives nothing.
   const auto restored = gateway.snapshot().motors[0];
   ASSERT_TRUE(restored.valid);
-  EXPECT_GT(restored.position_rot, before);
-  EXPECT_DOUBLE_EQ(restored.velocity_rps, 0.0);
+  EXPECT_GT(restored.position_rot, 0.0);
+  EXPECT_LT(restored.position_rot, before);
+  EXPECT_GT(restored.velocity_rps, 0.0);
   EXPECT_DOUBLE_EQ(restored.voltage, 0.0);
 }
 

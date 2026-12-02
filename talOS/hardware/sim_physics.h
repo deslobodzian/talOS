@@ -601,6 +601,7 @@ class PhysicsSimBackend final : public SimBackendBase {
     BindHardStops();
     BindMechanisms();
     axes_.fill(AxisState{});
+    frame_origin_rot_.fill(0.0);
     profiles_.fill(Profile{});
     gyro_override_ = false;
     modules_.clear();
@@ -727,7 +728,7 @@ class PhysicsSimBackend final : public SimBackendBase {
         continue;
       }
       out.valid = true;
-      out.position_rot = MechPosition(i);
+      out.position_rot = FramePosition(i);
       out.velocity_rps = MechVelocity(i);
       out.voltage = powered_[i] ? applied_volts_[i] : 0.0;
       out.temperature_c = 25.0;
@@ -886,7 +887,21 @@ class PhysicsSimBackend final : public SimBackendBase {
   void SetEncoder(uint16_t id, double position_rot, double velocity_rps) {
     encoders_[id] = {position_rot, velocity_rps};
   }
-  // Restore only reset motors, preserving positions and unrelated motion.
+  // A TalonFX that resets (a brownout, a power cycle) comes back with its
+  // rotor position restarted at 0 wherever the mechanism is, and the
+  // mechanism moves on: a motor on its own rotor, analytic or bound, then
+  // reports its position from there (FramePosition), as Phoenix reports a
+  // reset TalonFX, while its axis keeps its position and speed. A motor on a
+  // remote CANcoder reseeds from the CANcoder, which did not reset, and reads
+  // on. The gateway finds the reset at its next poll (PollDeviceResets).
+  void SimulateDeviceReset(uint16_t id) {
+    SimBackendBase::SimulateDeviceReset(id);
+    if (const int i = MotorIndex(id); i >= 0 && motor_to_sensor_[i] < 0) {
+      frame_origin_rot_[i] = MechPosition(static_cast<std::size_t>(i));
+    }
+  }
+  // Restore only the listed devices: their controllers restart (commands,
+  // profiles and output neutral) and nothing moves or stops their axes.
   // The gateway neutralizes dependent motors before starting restoration.
   // The restored chain reads invalid until a PollRestore that succeeds
   // (RestoredWith), as on the robot.
@@ -897,8 +912,6 @@ class PhysicsSimBackend final : public SimBackendBase {
     for (auto id : ids) {
       const int i = MotorIndex(id);
       if (i >= 0) {
-        // The controller restarts; a bound motor's joint moves on.
-        if (!owned_[i]) axes_[i].rotor_velocity_rps = 0.0;
         profiles_[i] = Profile{};
         commands_[i] = MotorRequest{};
         applied_volts_[i] = 0.0;
@@ -944,9 +957,11 @@ class PhysicsSimBackend final : public SimBackendBase {
   // The physical field pose survives a controller restart; subsequent gyro
   // samples measure yaw relative to this restart. Drift restarts at zero.
   // Config/output states and the gateway-owned boot id are unchanged. A
-  // plant's bound motors and chassis keep the plant's motion.
+  // plant's bound motors and chassis keep the plant's motion; every motor
+  // reports from its configured frame again (no reset origin).
   void RestartController() {
     axes_.fill(AxisState{});
+    frame_origin_rot_.fill(0.0);
     profiles_.fill(Profile{});
     gyro_override_ = false;
     commands_.fill(MotorRequest{});
@@ -1360,6 +1375,13 @@ class PhysicsSimBackend final : public SimBackendBase {
     }
     return axes_[i].rotor_position_rot * FeedbackDirection(i) / Gear(i) +
            FeedbackOffset(i);
+  }
+  // Motor i's position as its TalonFX reports and controls it: MechPosition
+  // (where the mechanism is, which hard stops, home switches and the chassis
+  // use) less where it was at the motor's last reset (SimulateDeviceReset).
+  // Reported, held by its closed loops and judged by its soft limits.
+  double FramePosition(std::size_t i) const {
+    return MechPosition(i) - frame_origin_rot_[i];
   }
   double MechVelocity(std::size_t i) const {
     if (!ReadsOwnAxis(i)) {
@@ -1804,7 +1826,7 @@ class PhysicsSimBackend final : public SimBackendBase {
         commands_[i].mode == Mode::kTorqueCurrent ? commands_[i].demand : volts;
     const double lo = std::min(m.reverse_limit_rot, m.forward_limit_rot);
     const double hi = std::max(m.reverse_limit_rot, m.forward_limit_rot);
-    const double position_rot = MechPosition(i);
+    const double position_rot = FramePosition(i);
     return (output > 0.0 && position_rot >= hi) ||
            (output < 0.0 && position_rot <= lo);
   }
@@ -2215,7 +2237,7 @@ class PhysicsSimBackend final : public SimBackendBase {
       if (m.master_id != 0) continue;
       resolved[i] = true;
       double volts = 0.0;
-      const double mech_pos = MechPosition(i);
+      const double mech_pos = FramePosition(i);
       const double mech_vel = MechVelocity(i);
       const auto& req = commands_[i];
       bool want_power = false;
@@ -2656,7 +2678,7 @@ class PhysicsSimBackend final : public SimBackendBase {
           std::isfinite(req.feedforward_v) &&
           std::isfinite(m.cruise_velocity_rps) && m.cruise_velocity_rps > 0.0 &&
           std::isfinite(m.acceleration_rps2) && m.acceleration_rps2 > 0.0) {
-        const double mech_pos = MechPosition(i);
+        const double mech_pos = FramePosition(i);
         const double mech_vel = MechVelocity(i);
         auto& profile = profiles_[i];
         if (!profile.active) profile = {mech_pos, mech_vel, true};
@@ -3180,6 +3202,8 @@ class PhysicsSimBackend final : public SimBackendBase {
   double elapsed_s_{};
   std::optional<uint64_t> previous_time_;
   std::array<AxisState, kMaxMotors> axes_{};
+  // MechPosition at each motor's last reset; FramePosition reports from it.
+  std::array<double, kMaxMotors> frame_origin_rot_{};
   std::array<Profile, kMaxMotors> profiles_{};
   std::vector<Module> modules_;
   bool gyro_override_{false};

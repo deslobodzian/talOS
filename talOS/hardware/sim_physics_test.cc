@@ -928,26 +928,47 @@ TEST(SimBelievability, PigeonMountOffsetPrecedesInversion) {
   }
 }
 
-TEST(SimBelievability, ResetRestorePreservesPhysicalRotorPosition) {
+// A reset TalonFX on its own rotor reports its position from 0 where the
+// reset found the mechanism, which moves on: restored, the motor is neutral
+// (no old demand drives it) and reads the travel since the reset at the
+// speed it kept, then brakes to rest past it. A restore with no reset (a
+// reconnected device) moves neither the axis nor the frame.
+// REQ-DEV-10
+TEST(SimBelievability, ResetRestartsTheReportedFrameAndKeepsTheMotion) {
   PhysicsSimBackend backend;
-  ASSERT_TRUE(backend.Configure(SingleMotorConfig()));
+  ASSERT_TRUE(backend.Configure(SingleMotorConfig()));  // brake
   const std::array commands{Duty(1, 0.5)};
   ASSERT_TRUE(backend.Apply(commands));
   State state{};
   uint64_t now_us = 0;
   StepBackend(backend, state, now_us, 5000, 201);
   const double position = state.motors[0].position_rot;
-  ASSERT_GT(position, 0.0);
-  ASSERT_GT(state.motors[0].velocity_rps, 0.0);
-  const std::array<uint16_t, 1> reset_ids{1};
-  backend.BeginRestoreAfterReset(reset_ids);
+  const double velocity = state.motors[0].velocity_rps;
+  ASSERT_GT(position, 1.0);
+  ASSERT_GT(velocity, 10.0);
+  backend.SimulateDeviceReset(1);
+  std::vector<uint16_t> resets;
+  ASSERT_TRUE(backend.PollDeviceResets(resets));
+  backend.BeginRestoreAfterReset(resets);
+  ASSERT_EQ(backend.PollRestore(), Backend::RestoreStatus::kDone);
+  StepBackend(backend, state, now_us, 5000, 1);
+  ASSERT_TRUE(state.motors[0].valid);
+  EXPECT_GT(state.motors[0].position_rot, 0.0);
+  EXPECT_LE(state.motors[0].position_rot, velocity * 0.005);
+  EXPECT_GT(state.motors[0].velocity_rps, 0.5 * velocity);
+  EXPECT_DOUBLE_EQ(state.motors[0].voltage, 0.0);
+  const double restarted = state.motors[0].position_rot;
+  StepBackend(backend, state, now_us, 5000, 40);
+  EXPECT_GT(state.motors[0].position_rot, restarted);
+  EXPECT_LT(state.motors[0].position_rot, position);
+  EXPECT_NEAR(state.motors[0].velocity_rps, 0.0, 1e-3);
+
+  const double settled = state.motors[0].position_rot;
+  const std::array<uint16_t, 1> restored{1};
+  backend.BeginRestoreAfterReset(restored);
   ASSERT_EQ(backend.PollRestore(), Backend::RestoreStatus::kDone);
   ASSERT_TRUE(backend.Read(state));
-  EXPECT_DOUBLE_EQ(state.motors[0].position_rot, position);
-  EXPECT_DOUBLE_EQ(state.motors[0].velocity_rps, 0.0);
-  EXPECT_DOUBLE_EQ(state.motors[0].voltage, 0.0);
-  StepBackend(backend, state, now_us, 5000, 20);
-  EXPECT_DOUBLE_EQ(state.motors[0].position_rot, position);
+  EXPECT_NEAR(state.motors[0].position_rot, settled, 1e-6);
 }
 
 // CANcoders mirror the linked sensor shaft through the boundary, reporting its

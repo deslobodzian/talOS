@@ -88,8 +88,11 @@ Phoenix MountPoseYaw (rotations in `[-0.5, 0.5)`); `inverted` reverses yaw and
 yaw rate after mounting correction. Both simulation backends use the same
 `(raw_yaw + offset_rot) * sign` convention. The ideal fake has zero raw yaw.
 Steering uses a CANcoder on the same CAN bus as its TalonFX. Different buses
-may reuse CAN addresses. Physics reset restoration preserves physical rotor
-positions while clearing velocity, commands and applied voltage.
+may reuse CAN addresses. A physics device reset (`SimulateDeviceReset`, the
+`reset` fault) restarts a rotor-feedback motor's reported position at 0
+where the mechanism is, as a reset TalonFX's rotor position restarts, and
+keeps the mechanism's position and speed; restoration clears commands and
+applied voltage.
 
 Example addresses and zero gains are not commissioned settings. After matching
 the manifest to the physical robot and tuning it, explicitly set the hardware
@@ -1412,7 +1415,7 @@ pulse as 0, as the RoboRIO's `PWM::GetSpeed()` does after `SetDisabled`.
 | Stator and supply current | Stator zero; supply placeholder `|voltage| / 12 × supply_limit_a` | Winding model with free current and stall torque: `R = 12 V / stall_current`, `k_e = (12 V − free_current × R) / free_speed`, `k_t = stall_torque / stall_current`, `back_emf = k_e × rotor_rps` (`MotorModelFor`: Kraken X60 6000 rpm, 366 A stall, 2.0 A free, 7.09 N·m stall, default; Kraken X44 7530 rpm, 275 A stall, 2.0 A free, 4.05 N·m stall; Falcon 500 6380 rpm, 257 A stall, 1.5 A free, 4.69 N·m stall). Stator current is `|applied_volts − back_emf| / R` (equals `free_current` at 12 V free speed and `stall_current` at 12 V stall), 0 while unpowered. `stator_limit_a` and `supply_limit_a` clamp effective winding voltage before rotor integration and are reflected in `applied_volts_` and reported currents. Supply current follows signed power conservation `(rotor_volts × signed_stator_current) / supply_v` (positive battery draw clamped to `supply_limit_a`, negative regenerative braking kept signed, 0 when unpowered or `supply_v <= 0`). A motor held at a hard stop is stalled; one at a soft limit is neutral and draws none. The type is the motor's `motor_type` key (above) |
 | Home switch | None: a digital input reads what `SetDigitalInput` set, false if unset | `SetHomeSwitches` (`sim::HomeSwitch`): a named digital input reads closed exactly while a named motor's reported position is at or beyond a point (below or above it), with no hysteresis, and reads `closed_reads` while closed (default false: normally open); bound by name, it survives a pushed config. `sim_gateway` binds each input's `sim_motor` keys (above); an input without them reads false at every position |
 | Faults | Device resets, digital/analog/encoder setters | Plus frozen feedback (valid) and per-device disconnect (invalid), each read like `PhoenixBackend` when frames stop: ages growing from its last sample, limit and limiter bits cleared and voltage, stator current and supply current 0 once that sample is `DiagnosticMaxAgeUs(status_hz)` old (50 ms at `status_hz >= 50`, `ceil(2.5 s / status_hz)` below), and temperature 0 once it is 500 ms old (`kTemperatureMaxAgeUs`; both `feedback.h`); controller restart |
-| Device restore | The chain `BeginRestoreAfterReset` reapplies (its motors, their followers, motors on a listed remote CANcoder: `RestoredWith`, `feedback.h`) reads invalid until `PollRestore` completes it, as `PhoenixBackend::Read` reports it (the gateway masks it in those States either way); completes at the next poll, unless `SetRestoreFails` fails restores: the chain then stays invalid until one succeeds | The same |
+| Device restore | The chain `BeginRestoreAfterReset` reapplies (its motors, their followers, motors on a listed remote CANcoder: `RestoredWith`, `feedback.h`) reads invalid until `PollRestore` completes it, as `PhoenixBackend::Read` reports it (the gateway masks it in those States either way); completes at the next poll, unless `SetRestoreFails` fails restores: the chain then stays invalid until one succeeds; positions keep their frame (documented ideal-fake limit) | The same; a reset motor on rotor feedback comes back reporting from 0 where the reset found the mechanism, which keeps moving; one on a remote CANcoder reads the CANcoder on |
 
 Tests live in `sim_physics_test.cc`. The standalone `sim_gateway` runs the
 ideal backend by default and the physics backend with `--physics` (see
@@ -1504,7 +1507,8 @@ read.
 
 A bound motor's soft limits gate its output as an analytic motor's do (the
 soft-limit row above) and leave the joint to the plant. A device reset restarts a
-bound motor's controller but not its joint. `SetWorldInputs` binds a digital
+bound motor's controller and, on rotor feedback, its reported frame, as an
+analytic motor's, but not its joint. `SetWorldInputs` binds a digital
 input to a plant sensor by name; it reads `closed_reads` while the sensor is
 closed and ignores `SetDigitalInput`.
 

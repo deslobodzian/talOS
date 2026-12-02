@@ -141,6 +141,7 @@ cc_test(
     srcs = ["schedules_test.cc"],
     deps = [
         ":schedules",
+        "//talOS/hardware",
         "@googletest//:gtest_main",
     ],
 )

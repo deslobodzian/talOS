@@ -3,10 +3,13 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "talOS/hardware/gateway.h"
 
 namespace talos::simulation {
 namespace {
@@ -137,6 +140,77 @@ TEST(Schedules, FaultActsOnTheNamedDeviceOnlyAmongSeveral) {
     EXPECT_NE(std::string(error.what()).find("elbow"), std::string::npos)
         << error.what();
   }
+}
+
+// REQ-DEV-05, REQ-DEV-10: a scripted reset of a turning motor is what a
+// TalonFX that browns out or power-cycles does: its output stops, the
+// mechanism does not, and a motor on its own rotor comes back reporting its
+// position from 0 at the reset. Through sim_gateway's gateway, both motors
+// coasting at speed are counted as reset once each and masked until their
+// restore ends; then the rotor-feedback arm reads only the travel since the
+// reset, at the speed it kept, and the wrist on its own CANcoder, which did
+// not reset, reads on in the CANcoder's frame.
+TEST(Schedules, DeviceResetRestartsARotorFrameAndKeepsTheMotion) {
+  talos::hardware::Config config;
+  config.commissioned = true;
+  talos::hardware::MotorConfig arm{.id = 1, .name = "arm", .can_id = 1};
+  arm.bus = "rio";
+  arm.brake = false;
+  talos::hardware::MotorConfig wrist = arm;
+  wrist.id = 2;
+  wrist.name = "wrist";
+  wrist.can_id = 2;
+  wrist.feedback = talos::hardware::Feedback::kRemoteCANcoder;
+  wrist.feedback_sensor_id = 3;
+  config.motors = {arm, wrist};
+  config.sensors.push_back(
+      {.id = 3, .name = "wrist_encoder", .can_id = 3, .bus = "rio"});
+  talos::hardware::sim::PhysicsSimBackend backend;
+  talos::hardware::Gateway gateway(config, backend, 1);
+  uint64_t now_us = 5000;
+  // Spun up through the backend before the gateway's first read (a step
+  // between two of its reads would be a position jump); its disabled tick
+  // makes them neutral, and they coast.
+  const std::array<talos::hardware::MotorRequest, 2> spin{{
+      {1, talos::hardware::Mode::kVoltage, 0, 6, 0},
+      {2, talos::hardware::Mode::kVoltage, 0, 6, 0},
+  }};
+  ASSERT_TRUE(backend.Apply(spin));
+  backend.Step(0.5);
+  gateway.Tick(now_us, false);
+  gateway.Tick(now_us += 5000, false);
+  const talos::hardware::State before = gateway.snapshot();
+  ASSERT_TRUE(before.motors[0].valid);
+  ASSERT_GT(before.motors[0].velocity_rps, 20.0);
+  ASSERT_GT(before.motors[0].position_rot, 5.0);
+
+  auto events = ParseFaults("1:2:reset:arm|1:2:reset:wrist");
+  ResolveFaults(events, config);
+  ApplyFaults(events, 1, backend);
+  gateway.Tick(now_us += 5000, false);
+  const uint64_t reset_us = now_us;
+  EXPECT_EQ(gateway.snapshot().counters.device_reset_count,
+            before.counters.device_reset_count + 2);
+  EXPECT_FALSE(gateway.snapshot().motors[0].valid);
+  EXPECT_FALSE(gateway.snapshot().motors[1].valid);
+  for (int tick = 0; tick < 10 && !gateway.snapshot().motors[0].valid; ++tick) {
+    ApplyFaults(events, 1.0, backend);
+    gateway.Tick(now_us += 5000, false);
+  }
+  const talos::hardware::State after = gateway.snapshot();
+  ASSERT_TRUE(after.motors[0].valid);
+  ASSERT_TRUE(after.motors[1].valid);
+  // Counted once each: the restarted frame is not a second reset.
+  EXPECT_EQ(after.counters.device_reset_count,
+            before.counters.device_reset_count + 2);
+  const double since_reset_s = static_cast<double>(now_us - reset_us) * 1e-6;
+  EXPECT_GT(after.motors[0].velocity_rps, 0.9 * before.motors[0].velocity_rps);
+  EXPECT_GT(after.motors[0].position_rot,
+            0.9 * before.motors[0].velocity_rps * since_reset_s);
+  EXPECT_LE(after.motors[0].position_rot,
+            before.motors[0].velocity_rps * (since_reset_s + 0.005));
+  EXPECT_GT(after.motors[1].velocity_rps, 0.9 * before.motors[1].velocity_rps);
+  EXPECT_GT(after.motors[1].position_rot, before.motors[1].position_rot);
 }
 
 TEST(Schedules, FrozenFeedbackHoldsThenReleasesTheSample) {
