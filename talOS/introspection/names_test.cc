@@ -1303,8 +1303,8 @@ TEST(LintGraph, AlertFieldsAreBoolsOfAKnownLevelInAStatusTopic) {
     EXPECT_TRUE(diagnostics.empty()) << Describe(diagnostics);
   }
   {
-    // REQ-CONTRACT-09: corrupt or mismatched bfbs must fail closed with
-    // Severity::ERROR rather than silently bypassing alert inspection.
+    // Corrupt or mismatched bfbs must fail closed with Severity::ERROR
+    // rather than silently bypassing alert inspection.
     SCOPED_TRACE("corrupt bfbs is an error");
     SourceShape corrupt = Sender("/shooter/status");
     corrupt.schema = good.name;
@@ -1335,11 +1335,10 @@ TEST(LintGraph, AlertFieldsAreBoolsOfAKnownLevelInAStatusTopic) {
     EXPECT_TRUE(Names(err->message, "shooter")) << err->message;
   }
   {
-    // REQ-CONTRACT-09, REQ-OPS-17: target lanes wrap their payload struct in
-    // talos.TargetEnvelope<M> while carrying M's bfbs. AlertPrefixedFields
-    // unwraps the envelope so valid target lanes pass, illegal alerts inside
-    // target payloads are caught, and malformed/missing inner structs fail
-    // closed.
+    // Target lanes wrap their payload struct in talos.TargetEnvelope<M>
+    // while carrying M's bfbs. AlertPrefixedFields unwraps the envelope so
+    // valid target lanes pass, illegal alerts inside target payloads are
+    // caught, and malformed/missing inner structs fail closed.
     const schema::Identity plain_target =
         schema::Envelope(schema::Of<schema_test::Mixed>());
     {
