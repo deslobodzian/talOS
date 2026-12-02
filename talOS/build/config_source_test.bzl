@@ -3,7 +3,7 @@
 It analyses each target under --allow_analysis_failures, so a target that
 fails analysis is judged by its AnalysisFailureInfo instead of failing the
 build. Bazel's own analysis-test hooks; no Skylib. config_source_tree makes
-the generated directories its fixtures put in a sim's or graph test's data.
+the generated directories its fixtures put in a sim's or graph test's runfiles.
 """
 
 _allow_analysis_failures = analysis_test_transition(
@@ -25,10 +25,19 @@ def _config_source_test_impl(ctx):
         for needle in [offender, "is not a source file", "check_commissioning"]:
             if needle not in messages:
                 problems.append("%s: its analysis error does not say %r:\n%s" % (target.label, needle, messages))
-    for target, tree in ctx.attr.directories_checked.items():
-        checks = [a for a in target.actions if a.mnemonic == "TalosConfigDirectoryCheck"]
-        if not any([tree in [f.short_path for f in a.inputs.to_list()] for a in checks]):
-            problems.append("%s: no TalosConfigDirectoryCheck action reads %s" % (target.label, tree))
+    for target, expected in ctx.attr.directories_checked.items():
+        # The check's arguments pair each directory's path with the targets
+        # that brought it.
+        checked = []
+        for action in [a for a in target.actions if a.mnemonic == "TalosConfigDirectoryCheck"]:
+            short_paths = {f.path: f.short_path for f in action.inputs.to_list()}
+            checked += [
+                "%s, brought by %s" % (short_paths[arg], action.argv[i + 1])
+                for i, arg in enumerate(action.argv[:-1])
+                if arg in short_paths
+            ]
+        if expected not in checked:
+            problems.append("%s: no TalosConfigDirectoryCheck action reads %s; it reads %s" % (target.label, expected, checked))
     for target in ctx.attr.accepted:
         messages = _messages(target)
         if messages != None:
@@ -40,8 +49,9 @@ config_source_test = rule(
     analysis_test = True,
     doc = "Fails unless each `refused` target fails analysis naming its value, " +
           "each `directories_checked` target (a talos_sim's or talos_graph_test's " +
-          "<name>_config_sources) registers the action that looks into its value, " +
-          "a generated directory's short path, and each `accepted` target passes.",
+          "<name>_config_sources) registers the action that looks into the " +
+          "generated directory its value names (`<short path>, brought by <labels>`, " +
+          "the targets the action names as carrying it), and each `accepted` target passes.",
     attrs = {
         "accepted": attr.label_list(cfg = _allow_analysis_failures),
         "directories_checked": attr.label_keyed_string_dict(cfg = _allow_analysis_failures),

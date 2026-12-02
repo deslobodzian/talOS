@@ -458,7 +458,7 @@ does not end in `.toml`, naming the file: `tools/check_commissioning.py`
 finds the configs it guards by that suffix (RULES.md 4), and `talos_bundle`,
 `talos_sim` and `talos_graph_test` fail analysis on a config or config file
 a rule generates rather than one committed (a sim's or graph test's build,
-on a `.toml` inside a generated directory of its data). Devices are
+on a `.toml` inside a generated directory of its runfiles). Devices are
 addressed by name. A subsystem key the framework does not own
 (`config::kFrameworkSubsystemKeys`) is a node's parameter, so config load
 refuses only a framework section spelled in the singular (`target`, `motor`,

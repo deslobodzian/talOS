@@ -169,3 +169,126 @@ talos_sim(
     nodes = [],
     tags = ["manual"],
 )
+
+# Stand-ins for node binaries (a node entry or the hardware node): the
+# check reads any target's runfiles, so a filegroup's data is a node's.
+# One carries a generated subsystem file, one a generated directory
+# holding one, one a committed subsystem file, and one generated files
+# that are not configs, as a node's schema and shared library are.
+filegroup(
+    name = "node_with_generated_config",
+    testonly = True,
+    data = [":generated_subsystem.toml"],
+)
+
+filegroup(
+    name = "node_with_tree_with_config",
+    testonly = True,
+    data = [":tree_with_config"],
+)
+
+filegroup(
+    name = "node_with_source_config",
+    testonly = True,
+    data = ["subsystem.toml"],
+)
+
+genrule(
+    name = "node_files",
+    testonly = True,
+    outs = [
+        "libnode.so",
+        "node.bfbs",
+    ],
+    cmd = "touch $(OUTS)",
+)
+
+filegroup(
+    name = "node_with_generated_files",
+    testonly = True,
+    data = [":node_files"],
+)
+
+talos_sim(
+    name = "sim_node_generated_config",
+    testonly = True,
+    config = "robot.toml",
+    nodes = [":node_with_generated_config"],
+    tags = ["manual"],
+)
+
+talos_graph_test(
+    name = "graph_node_generated_config",
+    config = "robot.toml",
+    nodes = [":node_with_generated_config"],
+    tags = ["manual"],
+)
+
+talos_sim(
+    name = "sim_hardware_node_generated_config",
+    testonly = True,
+    config = "robot.toml",
+    hardware_node = ":node_with_generated_config",
+    nodes = [],
+    tags = ["manual"],
+)
+
+talos_graph_test(
+    name = "graph_hardware_node_generated_config",
+    config = "robot.toml",
+    hardware_node = ":node_with_generated_config",
+    nodes = [],
+    tags = ["manual"],
+)
+
+talos_sim(
+    name = "sim_node_tree_with_config",
+    testonly = True,
+    config = "robot.toml",
+    nodes = [":node_with_tree_with_config"],
+    tags = ["manual"],
+)
+
+talos_graph_test(
+    name = "graph_node_tree_with_config",
+    config = "robot.toml",
+    nodes = [":node_with_tree_with_config"],
+    tags = ["manual"],
+)
+
+talos_sim(
+    name = "sim_hardware_node_tree_with_config",
+    testonly = True,
+    config = "robot.toml",
+    hardware_node = ":node_with_tree_with_config",
+    nodes = [],
+    tags = ["manual"],
+)
+
+talos_graph_test(
+    name = "graph_hardware_node_tree_with_config",
+    config = "robot.toml",
+    hardware_node = ":node_with_tree_with_config",
+    nodes = [],
+    tags = ["manual"],
+)
+
+talos_sim(
+    name = "sim_node_files",
+    testonly = True,
+    config = "robot.toml",
+    hardware_node = ":node_with_generated_files",
+    nodes = [
+        ":node_with_generated_files",
+        ":node_with_source_config",
+    ],
+    tags = ["manual"],
+)
+
+talos_graph_test(
+    name = "graph_node_files",
+    config = "robot.toml",
+    hardware_node = ":node_with_source_config",
+    nodes = [":node_with_generated_files"],
+    tags = ["manual"],
+)

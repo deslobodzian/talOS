@@ -214,28 +214,41 @@ py_test(
 # unit (REQ-DEV-33): talos_bundle, talos_graph_test and talos_sim refuse at
 # analysis, naming the label, a config or config file a rule generated (a
 # genrule's robot.toml, a generated subsystem file in config_files, data,
-# behind an alias or in a data target's runfiles), and accept source files
-# given directly or through a filegroup; a sim's or graph test's generated
-# directory in data is looked into by a build step (config_directory_check.sh).
+# behind an alias or in the runfiles of a data target, a node or the
+# hardware node), and accept source files given directly, through a
+# filegroup or in a node's runfiles, and a node's generated files that are
+# not configs; a generated directory in a sim's or graph test's runfiles is
+# looked into by a build step (config_directory_check.sh) told which target
+# brought it.
 config_source_test(
     name = "config_source_test",
     accepted = [
         "//talOS/build/testdata/config_source:bundle_sources",
+        "//talOS/build/testdata/config_source:graph_node_files",
         "//talOS/build/testdata/config_source:graph_sources",
+        "//talOS/build/testdata/config_source:sim_node_files",
         "//talOS/build/testdata/config_source:sim_sources",
         "//talOS/build/testdata/config_source:sim_tree_of_pages",
     ],
     directories_checked = {
-        "//talOS/build/testdata/config_source:graph_tree_with_config_config_sources": "talOS/build/testdata/config_source/tree_with_config",
-        "//talOS/build/testdata/config_source:sim_tree_of_pages_config_sources": "talOS/build/testdata/config_source/tree_of_pages",
-        "//talOS/build/testdata/config_source:sim_tree_with_config_config_sources": "talOS/build/testdata/config_source/tree_with_config",
+        "//talOS/build/testdata/config_source:graph_hardware_node_tree_with_config_config_sources": "talOS/build/testdata/config_source/tree_with_config, brought by //talOS/build/testdata/config_source:node_with_tree_with_config",
+        "//talOS/build/testdata/config_source:graph_node_tree_with_config_config_sources": "talOS/build/testdata/config_source/tree_with_config, brought by //talOS/build/testdata/config_source:node_with_tree_with_config",
+        "//talOS/build/testdata/config_source:graph_tree_with_config_config_sources": "talOS/build/testdata/config_source/tree_with_config, brought by //talOS/build/testdata/config_source:tree_with_config",
+        "//talOS/build/testdata/config_source:sim_hardware_node_tree_with_config_config_sources": "talOS/build/testdata/config_source/tree_with_config, brought by //talOS/build/testdata/config_source:node_with_tree_with_config",
+        "//talOS/build/testdata/config_source:sim_node_tree_with_config_config_sources": "talOS/build/testdata/config_source/tree_with_config, brought by //talOS/build/testdata/config_source:node_with_tree_with_config",
+        "//talOS/build/testdata/config_source:sim_tree_of_pages_config_sources": "talOS/build/testdata/config_source/tree_of_pages, brought by //talOS/build/testdata/config_source:tree_of_pages",
+        "//talOS/build/testdata/config_source:sim_tree_with_config_config_sources": "talOS/build/testdata/config_source/tree_with_config, brought by //talOS/build/testdata/config_source:tree_with_config",
     },
     refused = {
         "//talOS/build/testdata/config_source:bundle_generated_config": "config talOS/build/testdata/config_source/generated.toml, made by //talOS/build/testdata/config_source:generated_files",
         "//talOS/build/testdata/config_source:bundle_generated_subsystem": "config file talOS/build/testdata/config_source/generated_subsystem.toml, made by //talOS/build/testdata/config_source:generated_files",
         "//talOS/build/testdata/config_source:graph_generated_config": "config talOS/build/testdata/config_source/generated.toml, made by //talOS/build/testdata/config_source:generated_files",
+        "//talOS/build/testdata/config_source:graph_hardware_node_generated_config": "talOS/build/testdata/config_source/generated_subsystem.toml, in the runfiles of //talOS/build/testdata/config_source:node_with_generated_config",
+        "//talOS/build/testdata/config_source:graph_node_generated_config": "talOS/build/testdata/config_source/generated_subsystem.toml, in the runfiles of //talOS/build/testdata/config_source:node_with_generated_config",
         "//talOS/build/testdata/config_source:sim_aliased_subsystem": "config file talOS/build/testdata/config_source/generated_subsystem.toml, made by //talOS/build/testdata/config_source:generated_files",
         "//talOS/build/testdata/config_source:sim_carried_subsystem": "talOS/build/testdata/config_source/generated_subsystem.toml, in the runfiles of //talOS/build/testdata/config_source:carrier",
+        "//talOS/build/testdata/config_source:sim_hardware_node_generated_config": "talOS/build/testdata/config_source/generated_subsystem.toml, in the runfiles of //talOS/build/testdata/config_source:node_with_generated_config",
+        "//talOS/build/testdata/config_source:sim_node_generated_config": "talOS/build/testdata/config_source/generated_subsystem.toml, in the runfiles of //talOS/build/testdata/config_source:node_with_generated_config",
     },
 )
 

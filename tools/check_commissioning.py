@@ -100,7 +100,7 @@ Accepted bounds:
   launched, and `talos_bundle`, `talos_sim` and `talos_graph_test`
   (talOS/build/contract.bzl) fail analysis on a config or config file that
   is not a committed source file (a sim's or graph test's build fails on
-  a `.toml` inside a generated directory of its data), so none ships or
+  a `.toml` inside a generated directory of its runfiles), so none ships or
   loads a config a rule generated. An absolute pointer or one leaving the repository names no
   tracked file.
 - Any path under exact-case `EXEMPT_DIRECTORIES` (`examples`, `tests`,
