@@ -19,9 +19,11 @@
 #include <opencv2/imgproc.hpp>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "talOS/process/process.h"
 #include "talOS/vision/capture/avfoundation_source.h"
 #include "talOS/vision/capture/v4l2_source.h"
 
@@ -989,6 +991,84 @@ TEST(Capture, LinuxControlsRejectNonFiniteAndHugeFiniteValues) {
     EXPECT_EQ(std::fetestexcept(FE_INVALID), 0);
     EXPECT_EQ(error.rfind(c.control, 0), 0u) << error;
   }
+}
+
+// REQ-RT-10: the capture thread runs below every loop thread. Start() may be
+// called from a node's SCHED_FIFO loop thread, whose policy a new thread
+// inherits, so the thread lowers itself before it touches the device: its
+// first poll, before any dequeue, and the frame callback, both run on it,
+// already see background priority.
+TEST(Capture, LinuxCaptureThreadRunsAtBackgroundPriority) {
+  // A fresh thread is not background, so the checks below can fail.
+  bool plain_thread_background = true;
+  std::thread baseline{
+      [&] { plain_thread_background = talos::process::ThreadIsBackground(); }};
+  baseline.join();
+  ASSERT_FALSE(plain_thread_background)
+      << "fresh std::thread already runs at background priority";
+
+  CameraSourceConfig config;
+  config.device_path = "/dev/fakevideo0";
+  config.width = FakeV4L2State::kWidth;
+  config.height = FakeV4L2State::kHeight;
+  config.fps = FakeV4L2State::kFps;
+  config.format = PixelFormat::kGray8;
+  FakeV4L2State state;
+  std::atomic<int> polls{0};
+  std::atomic<bool> first_poll_background{false};
+  std::thread::id polling_thread;
+  // One frame is ready at the first poll; later polls time out.
+  auto sys = state.Syscalls([&](pollfd* fds, nfds_t, int) {
+    if (polls.fetch_add(1) == 0) {
+      polling_thread = std::this_thread::get_id();
+      first_poll_background = talos::process::ThreadIsBackground();
+      fds[0].revents = POLLIN;
+      return 1;
+    }
+    return 0;
+  });
+  auto base_ioctl = sys.ioctl_fn;
+  // NOLINTNEXTLINE(google-runtime-int): glibc ioctl request type
+  sys.ioctl_fn = [base_ioctl](int fd, unsigned long req, void* arg) {
+    if (req == VIDIOC_DQBUF) {
+      auto* b = static_cast<v4l2_buffer*>(arg);
+      b->index = 0;
+      b->bytesused = FakeV4L2State::kBufSize;
+      return 0;
+    }
+    return base_ioctl(fd, req, arg);
+  };
+  std::mutex mu;
+  std::condition_variable cv;
+  bool delivered = false;
+  bool frame_background = false;
+  std::thread::id delivering_thread;
+  auto source = CreateV4L2CameraSourceForTest(config, std::move(sys));
+  source->SetFrameCallback([&](const Frame&) {
+    const bool background = talos::process::ThreadIsBackground();
+    {
+      std::lock_guard lock(mu);
+      if (delivered) return;
+      frame_background = background;
+      delivering_thread = std::this_thread::get_id();
+      delivered = true;
+    }
+    cv.notify_one();
+  });
+  ASSERT_TRUE(source->Start());
+  {
+    std::unique_lock lock(mu);
+    ASSERT_TRUE(
+        cv.wait_for(lock, std::chrono::seconds{10}, [&] { return delivered; }));
+  }
+  source->Stop();
+
+  std::lock_guard lock(mu);
+  EXPECT_NE(delivering_thread, std::this_thread::get_id());
+  EXPECT_EQ(polling_thread, delivering_thread);
+  EXPECT_TRUE(first_poll_background.load())
+      << "the capture thread polled the device before lowering itself";
+  EXPECT_TRUE(frame_background);
 }
 #endif
 // AVFoundation's PTS age, in double seconds, is accepted in [0 s, 5 s) and

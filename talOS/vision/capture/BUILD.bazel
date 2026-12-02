@@ -71,6 +71,7 @@ cc_test(
     srcs = ["capture_test.cc"],
     deps = [
         ":capture",
+        "//talOS/process",
         "@googletest//:gtest_main",
         "@opencv//:core",
         "@opencv//:imgcodecs",
