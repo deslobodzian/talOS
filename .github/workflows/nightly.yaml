@@ -26,6 +26,15 @@ jobs:
       fail-fast: false
       matrix:
         sanitizer: [asan, tsan]
+        include:
+          # TSan leaves out the e2e lane, as the per-push macOS job does
+          # (--config=no_e2e): under TSan on this runner a full-graph
+          # session cannot hold real time (the mujoco_rig shot session
+          # dropped 19.2 s of 31 s of plant time; Driver Station gaps
+          # reached 283 ms, above command_timeout_us, so OperatorArming
+          # disarmed and no shot was fired). Linux TSan runs e2e.
+          - sanitizer: tsan
+            extra_tag_filters: ',-e2e'
     steps:
     - name: Checkout Repository
       uses: actions/checkout@v7
@@ -43,7 +52,7 @@ jobs:
       run: |
         set -o pipefail
         bazel test --config=${{ matrix.sanitizer }} \
-          --test_tag_filters=-no_${{ matrix.sanitizer }},-no_macos_sanitizer \
+          --test_tag_filters=-no_${{ matrix.sanitizer }},-no_macos_sanitizer${{ matrix.extra_tag_filters }} \
           --test_output=errors //... 2>&1 \
           | tee "$RUNNER_TEMP/bazel-test.log"
     - name: Collect the failed tests' logs and outputs

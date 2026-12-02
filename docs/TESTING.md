@@ -467,7 +467,11 @@ CI policy:
   `--config=tsan` (including the pure-C++ full-graph simulation test
   `//bench/main_processor/simulation:cpp_full_graph_sim_test`); hosted macOS runs
   only the build and `--config=no_e2e` on each push; macOS sanitizers and the
-  multi-seed Linux and macOS soaks (seeds `0`, `1`, `2`) run nightly.
+  multi-seed Linux and macOS soaks (seeds `0`, `1`, `2`) run nightly. The
+  nightly macOS TSan leg also leaves out the e2e lane: under TSan on the
+  hosted runner a full-graph session cannot hold real time (Driver Station
+  gaps reached 283 ms, above `command_timeout_us`), the reason the per-push
+  macOS job runs `--config=no_e2e`; Linux TSan runs it.
 - The Linux suite sets `TALOS_REQUIRE_NETNS=1` and
   `TALOS_REQUIRE_BROWSER=1`, so a test that would skip for want of a
   network namespace or a browser fails there instead.

@@ -125,7 +125,8 @@ caveat when alternating with default `-O3` builds or `tools/tidy.sh`).
 
 CI runs the C++ suite with AddressSanitizer + UndefinedBehaviorSanitizer and
 ThreadSanitizer, one leg per sanitizer: on Linux on every push
-(`continuous-integration.yaml`), on macOS nightly (`nightly.yaml`). Run sanitizer builds in their own output
+(`continuous-integration.yaml`), on macOS nightly (`nightly.yaml`; its TSan leg
+without the e2e lane, [TESTING.md §9](TESTING.md#9-lanes-and-ci)). Run sanitizer builds in their own output
 bases so they do not evict the default build's cache (`--config=asan`/`tsan` already filter the
 `no_asan`/`no_tsan` tags):
 
