@@ -542,6 +542,32 @@ py_test(
     ],
 )
 
+# tools/source_lints.sh [--base REV] (CI's lint job, tools/prepush.sh's
+# source-lints step) runs the lints that need no Bazel. The test runs it, with
+# the real lints, against a throwaway repository that breaks one at a time.
+# Over 5 s: runs the script (eight lint processes) and git in a temporary
+# repository for each of about a dozen cases; integration lane.
+py_test(
+    name = "source_lints_test",
+    size = "small",
+    srcs = ["source_lints_test.py"],
+    data = [
+        "bazel_query.py",
+        "check_commissioning.py",
+        "check_deps_listed.py",
+        "check_layers.py",
+        "check_links.py",
+        "check_node_matrix.py",
+        "check_testing_rules.py",
+        "lint_test_time.py",
+        "source_lints.sh",
+        "trace.py",
+    ],
+    legacy_create_init = False,
+    tags = ["integration"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
 # tools/check_robot_repository.sh PATH [BAZEL_FLAG...] (tools/prepush.sh,
 # when TALOS_ROBOT_REPOSITORY is set) builds and tests a copy of a robot
 # repository's committed tree against this talOS checkout. The test runs it
