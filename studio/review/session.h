@@ -335,7 +335,8 @@ class Session {
   const std::vector<RunInterval>& runs() const { return runs_; }
   std::uint64_t runs_dropped() const { return runs_dropped_; }
 
-  // The index's checkpoints and gaps: what grows with the session's length.
+  // The heap the index's checkpoints, gaps and overflow bits hold (their
+  // capacity): what grows with the session's length.
   std::size_t index_bytes() const;
   std::size_t log_seconds() const;
 

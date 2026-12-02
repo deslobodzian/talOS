@@ -3054,9 +3054,13 @@ TEST_F(ReviewTest, MultiMiBLogStreamsWithoutReadingFileWhole) {
   ASSERT_FALSE(snap.empty());
   const std::uint64_t rss_after = CurrentResidentBytes();
 
-  // Index is 24 B per log-file second (~24 seconds -> ~576 B), far below the
-  // multi-MiB file size.
-  EXPECT_LE(session->index_bytes(), session->log_seconds() * 24u + 1024u);
+  // The index holds 24 B per log-file second and nothing more (one source
+  // below id 63, no gaps): 24 seconds is past five doublings of a growing
+  // vector and short of a power of two, so a checkpoint vector left at its
+  // grown capacity holds 32 x 24 B. index_bytes() counts capacity.
+  ASSERT_EQ(session->log_seconds(), 24u);
+  EXPECT_EQ(session->files()[0].checkpoints.capacity(), 24u);
+  EXPECT_EQ(session->index_bytes(), session->log_seconds() * 24u);
   EXPECT_LT(session->index_bytes(), file_bytes / 1000u);
   if (rss_before > 0 && rss_after > rss_before) {
     // Reading the file whole would grow RSS by >= file_bytes (~25+ MiB);
