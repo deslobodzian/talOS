@@ -495,8 +495,9 @@ class SafetyParityTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             sim.add(BadSlots, "planner")
 
-    # REQ-CONTRACT-14: _max_age_ns (Subscription.fresh, HardwareLink.fresh) and
-    # Node.publish_bytes reject bool, strings, floats, and negative integers
+    # REQ-CONTRACT-14: _max_age_ns (Subscription.fresh, HardwareLink.fresh)
+    # raises TypeError for bool, str and other non-numbers; Node.publish_bytes
+    # rejects bool and floats (TypeError) and negative integers (ValueError),
     # instead of silently coercing True -> 1s / 1 byte or leaking ctypes errors.
     def test_max_age_and_publish_bytes_reject_bool_and_invalid_types(self):
         sim = Sim.from_toml(ROBOT_TOML)
