@@ -13,7 +13,7 @@ both children running.
 RunningInSessionTest is a unit test of the /proc stat reading that listing
 uses, and FailureArtifactsTest verifies that check() preserves launch.log and
 the session directory in TEST_UNDECLARED_OUTPUTS_DIR on failure without
-writing there on pass (docs/TESTING.md §8.2, REQ-DEV-25).
+writing there on pass (docs/TESTING.md §8.2).
 """
 
 import json
@@ -244,7 +244,6 @@ class FailureArtifactsTest(unittest.TestCase):
         self.passing_sim = _write_executable(
             self._work.name, "passing_sim.py", PASSING_SIM_STUB)
 
-    # REQ-DEV-25
     def test_check_preserves_launch_log_and_session_dir_on_failure(self):
         outputs_dir = os.path.join(self._work.name, "undeclared_outputs")
         os.makedirs(outputs_dir)
@@ -280,7 +279,6 @@ class FailureArtifactsTest(unittest.TestCase):
             self.assertTrue(os.path.isfile(
                 os.path.join(second_dir, "launch.log")))
 
-    # REQ-DEV-25
     def test_check_skips_undeclared_outputs_on_pass(self):
         outputs_dir = os.path.join(self._work.name, "undeclared_outputs_pass")
         os.makedirs(outputs_dir)
@@ -292,7 +290,6 @@ class FailureArtifactsTest(unittest.TestCase):
         self.assertEqual(problems, [], diagnostics)
         self.assertEqual(os.listdir(outputs_dir), [])
 
-    # REQ-DEV-25
     def test_unwritable_outputs_dir_does_not_mask_check_failure(self):
         blocker = os.path.join(self._work.name, "not_a_directory")
         with open(blocker, "w", encoding="utf-8") as f:
