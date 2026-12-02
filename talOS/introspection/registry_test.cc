@@ -1385,7 +1385,9 @@ TEST_F(Registry, LoopCountsPublishesAndTimerDispatchesPerSource) {
     event::RealtimeEventLoop<>* loop{nullptr};
     std::uint16_t sender{0};
     std::uint64_t sent{0};
-    void OnTick(const event::Context&) {
+    std::int64_t last_latency_ns{-1};
+    void OnTick(const event::Context& context) {
+      last_latency_ns = context.latency().count();
       if (loop->send_message(sender, std::as_bytes(std::span{&sent, 1}))) {
         ++sent;
       }
@@ -1412,8 +1414,9 @@ TEST_F(Registry, LoopCountsPublishesAndTimerDispatchesPerSource) {
   // sender wrote. The loop's own dispatch count is one higher because it also
   // records the run's EXIT.
   EXPECT_EQ(counters[1].events.load(), publisher.sent);
-  EXPECT_GE(loop.dispatch_count(), counters[1].events.load());
-  EXPECT_GE(counters[1].last_latency_ns.load(), 0);
+  EXPECT_EQ(loop.dispatch_count(), counters[1].events.load() + 1);
+  // The timer's latency is its last dispatch's, as that dispatch saw it.
+  EXPECT_EQ(counters[1].last_latency_ns.load(), publisher.last_latency_ns);
 }
 
 // The point of the flags word: a reader gets back exactly what the node
