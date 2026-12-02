@@ -4616,5 +4616,28 @@ TEST(InputReplay, ATopicWatchedTwiceKeepsTheDrainsOfOneTimerPassApart) {
   std::filesystem::remove_all(dir);
 }
 
+// A recorded firing the replayed program's timer is not due for (the
+// program now arms it on another phase) cannot be made where it was
+// recorded; the report counts it, and only it.
+// REQ-OPS-14
+TEST(InputReplay, CountsTheRecordedFiringsItCouldNotMake) {
+  const std::string dir = TempDir("unmade_firing");
+  const auto at = [](Duration offset) { return kOrigin + offset; };
+  WriteProbeLog(dir, {{0, at(1ms), at(1005us)},
+                      {0, at(2ms), at(2005us)},
+                      {0, at(2500us), at(2505us)},
+                      {2, at(2600us), at(2600us), at(2600us), 0, 1}});
+  const RecordedSession session{dir, "probe"};
+  SimulationEnvironment environment;
+  SimulatedEventLoop<> loop{environment, SimulatedEventLoop<>::Options{
+                                             .delivery = Delivery::ON_PUBLISH,
+                                             .start = session.loop_start(),
+                                             .run_start = session.run_start()}};
+  Probe<SimulatedEventLoop<>> probe{loop};
+  loop.set_prompt(probe.prompt());
+  EXPECT_EQ(ReplayInputs(loop, environment, session).unmade_firings, 1U);
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 }  // namespace talos::event

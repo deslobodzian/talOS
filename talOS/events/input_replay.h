@@ -372,6 +372,11 @@ struct InputReplayReport {
   // Set when the run ended before a loss (a gap or damage) in a log it was
   // fed from.
   std::optional<Gap> stopped_at_gap;
+  // The program's own recorded firings (RecordedSession::firings) the
+  // replayed loop could not make where they were recorded: their timer was
+  // not due at the recorded deadline (the program arms it otherwise now),
+  // so the dispatches around them do not run in their recorded order.
+  std::size_t unmade_firings{0};
 };
 
 // The topic `registration` (a watcher of the program) reads, matched against
@@ -547,7 +552,7 @@ InputReplayReport ReplayInputs(SimulatedEventLoop<Recorder>& loop,
           break;
         }
         reach(firing.deadline);
-        loop.run_timers_through(firing.timer);
+        if (!loop.run_timers_through(firing.timer)) ++report.unmade_firings;
       }
     };
     std::vector<std::size_t> taken(session.topics().size(), 0);

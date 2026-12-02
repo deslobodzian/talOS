@@ -429,6 +429,9 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
     handler armed relative to its `now()` fires a dispatch latency earlier
     (below), and a restarted program's later runs keep the first run's
     phase, so their firings and drains interleave by time alone.
+    `InputReplayReport::unmade_firings` counts the recorded firings whose
+    timer was not due at their deadline; the replay still succeeds, and
+    `--replay-inputs` does not print the count.
 
   The
   replay ends at the program's last record (`loop_end()`). For a single-run log
