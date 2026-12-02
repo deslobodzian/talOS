@@ -67,8 +67,8 @@ talOS/simulation/sim_gateway_test.py clock 4 integration: the simulator as a chi
 talOS/telemetry/dashboard_layout.cc io 1 construction-only: ParseDashboardLayout reads the [studio] dashboard TOML file via std::ifstream during Telemetry construction, never in update()
 talOS/telemetry/node.h io 1 construction-only: ReportPages prints the channel/page budget to std::cerr once in Telemetry's constructor (and --describe-only), never in update()
 talOS/telemetry/node.h random 1 construction-only: RandomStreamId generates a per-process stream_id via std::random_device once in Telemetry's constructor, never in update()
-talOS/vision/pipeline_test.cc clock 2 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; pipeline worker threads, condition wait with a deadline
-talOS/vision/pipeline_test.cc sleep 1 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; pipeline worker threads, condition wait with a deadline
+talOS/vision/pipeline_real_clock_test.cc clock 2 integration: the pipeline's background GPU thread; a 10 s deadline only bounds the wait for the GPU backend's adoption (TESTING.md §6.3)
+talOS/vision/pipeline_real_clock_test.cc sleep 1 integration: the background GPU thread signals nothing when it finishes, so frames are processed 1 ms apart until the pipeline adopts its backend
 talOS/vision/recording/recorder_test.cc clock 4 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; recorder thread, condition wait with a deadline
 talOS/vision/recording/recorder_test.cc sleep 2 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; recorder thread, condition wait with a deadline
 tools/test_rio_in_the_loop.py clock 6 e2e: the RoboRIO program in the loop on its real clock; deadlines only bound a hang (TESTING.md §2)

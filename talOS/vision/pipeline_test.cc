@@ -4,49 +4,27 @@
 
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <future>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "talOS/process/process.h"
 #include "talOS/vision/metal/metal_apriltag_backend.h"
+#include "talOS/vision/pipeline_test_support.h"
 #include "talOS/vision/synthetic_source.h"
 
 namespace talos::vision {
 namespace {
 
-PipelineConfig Config() {
-  PipelineConfig config;
-  config.intrinsics.fx = 500;
-  config.intrinsics.fy = 500;
-  config.intrinsics.cx = 320;
-  config.intrinsics.cy = 240;
-  config.intrinsics.image_width = 640;
-  config.intrinsics.image_height = 480;
-  config.mounting = CameraMounting::Identity();
-  config.layout.set_default_tag_size_m(0.20);
-  config.layout.SetTagPose(
-      0, talos::geometry::SE3<double>(talos::geometry::SO3<double>::Identity(),
-                                      Eigen::Vector3d(3, 0, 0.5)));
-  config.validation_options.max_ambiguity = 1;
-  return config;
-}
-
-Frame TagFrame() {
-  SyntheticCameraSource source(0, "synthetic",
-                               {640, 480, 0, PixelFormat::kGray8});
-  source.AddTag(
-      {.tag_id = 0, .center_x = 320, .center_y = 240, .size_pixels = 160});
-  return source.GenerateFrame();
-}
+using pipeline_test::Config;
+using pipeline_test::Gate;
+using pipeline_test::SlowGpuBackend;
+using pipeline_test::TagFrame;
 
 TEST(PipelineTest, DetectionAndCameraRelativePose) {
   AprilTagPipeline pipeline(Config());
@@ -183,78 +161,6 @@ TEST(PipelineTest, DoesNotInventASecondPoseWhenAmbiguitySearchFails) {
   ASSERT_EQ(result.detections.size(), 1);
   EXPECT_DOUBLE_EQ(result.detections[0].ambiguity, 1);
   EXPECT_TRUE(std::isinf(result.detections[0].secondary_reprojection_error_px));
-}
-
-// Stands in for Metal: its construction blocks until the gate opens, like
-// pipeline compilation waiting on Apple's compiler-cache lock (INC-7).
-struct Gate {
-  std::mutex mutex;
-  std::condition_variable cv;
-  bool open = false;
-  void Open() {
-    {
-      std::lock_guard lock(mutex);
-      open = true;
-    }
-    cv.notify_all();
-  }
-  void Wait() {
-    std::unique_lock lock(mutex);
-    cv.wait(lock, [this] { return open; });
-  }
-};
-
-class SlowGpuBackend : public ComputeBackend {
- public:
-  explicit SlowGpuBackend(const std::shared_ptr<Gate>& gate) { gate->Wait(); }
-  std::string name() const override { return "metal"; }
-  std::string device_info() const override { return "test gpu"; }
-  bool supports_gpu() const override { return true; }
-  BackendExecutionResult Execute(const Frame& frame) override {
-    auto result = cpu_.Execute(frame);
-    result.effective_backend = "metal";
-    return result;
-  }
-
- private:
-  CpuAprilTagBackend cpu_;
-};
-
-TEST(PipelineTest, DeferredGpuInitNeverBlocksConstruction) {
-  auto gate = std::make_shared<Gate>();
-  auto config = Config();
-  config.backend_name = "auto";
-  config.deferred_gpu_init = true;
-  config.gpu_backend_factory = [gate](const apriltag::DetectorOptions&) {
-    return std::make_shared<SlowGpuBackend>(gate);
-  };
-  // Returns while the GPU backend is still blocked, and detects on the CPU.
-  AprilTagPipeline pipeline(config);
-  const auto frame = TagFrame();
-  auto result = pipeline.ProcessFrame(frame);
-  ASSERT_TRUE(result.success) << result.error_message;
-  EXPECT_EQ(result.backend, "cpu");
-  EXPECT_EQ(result.detections.size(), 1);
-  // Once the GPU backend exists, the next frame runs on it.
-  gate->Open();
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (pipeline.backend_name() != "metal" &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    result = pipeline.ProcessFrame(frame);
-  }
-  EXPECT_EQ(pipeline.ProcessFrame(frame).backend, "metal");
-
-  // A required GPU waits only gpu_init_timeout, then construction fails.
-  auto stuck = std::make_shared<Gate>();
-  config.backend_name = "metal";
-  config.gpu_init_timeout = std::chrono::milliseconds(20);
-  config.gpu_backend_factory = [stuck](const apriltag::DetectorOptions&) {
-    return std::make_shared<SlowGpuBackend>(stuck);
-  };
-  EXPECT_THROW(AprilTagPipeline{config}, std::invalid_argument);
-  stuck->Open();
 }
 
 void ExpectInvalid(const PipelineConfig& config, const char* field) {
