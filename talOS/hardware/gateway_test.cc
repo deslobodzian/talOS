@@ -3216,7 +3216,7 @@ TEST(ConfigWire, ReassemblesOutOfOrderIgnoresDuplicatesAndChecksTheCrc) {
   }
 }
 
-// REQ-CONTRACT-04: oversized chunk metadata is rejected before allocation
+// REQ-CONTRACT-04: oversized chunk metadata is rejected before assembly
 TEST(ConfigWire, RejectsUnboundedChunkMetadataAndRecovers) {
   const auto config = SwerveConfig(false);
   const auto chunks = CreateConfigChunks(config, 200);
@@ -3265,8 +3265,9 @@ TEST(ConfigWire, RejectsUnboundedChunkMetadataAndRecovers) {
     std::memcpy(bad_chunk.data(), &bad_header, sizeof(bad_header));
     ConfigAssembler assembler;
     std::string error;
-    // These headers must be rejected before starting an allocation-backed
-    // transfer, rather than eventually failing CRC or deserialization.
+    // AddChunk refuses each of these headers on its own geometry, before it
+    // starts a transfer or writes any byte into its fixed assembly buffer,
+    // rather than eventually failing CRC or deserialization.
     static_assert(
         noexcept(assembler.AddChunk(std::span<const uint8_t>{}, error)));
     EXPECT_EQ(assembler.AddChunk(bad_chunk, error),
