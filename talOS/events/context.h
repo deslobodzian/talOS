@@ -24,6 +24,13 @@ enum class EventKind : std::uint16_t {
   GAP = 10,
 };
 
+// The bench soak's Python .tlog reader holds GAP's number itself
+// (bench/main_processor/simulation/support.py _TLOG_GAP, and GAP_KIND in
+// host_freezes_test.py): renumbered, it would read GAP records as plain
+// stamps without failing.
+static_assert(static_cast<std::uint16_t>(EventKind::GAP) == 10,
+              "EventKind::GAP is pinned by the soak's Python .tlog reader");
+
 constexpr const char* to_string(EventKind kind) {
   switch (kind) {
     case EventKind::TIMER:
