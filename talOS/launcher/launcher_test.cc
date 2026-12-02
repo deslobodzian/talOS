@@ -3338,7 +3338,7 @@ TEST(LauncherBundleTest, LoadBundleParsesManifestAndOverrides) {
   std::filesystem::remove_all(bundle_dir);
 }
 
-// REQ-OPS-10: LoadBundle reads dual-revision stamps from
+// REQ-OPS-25: LoadBundle reads dual-revision stamps from
 // bundle_manifest.toml, and SessionManifest::ToJson emits talos_git_revision /
 // talos_git_dirty only when talos_git_revision is non-empty.
 TEST(LauncherBundleTest, LoadBundleAndManifestCarryTalosRevisionWhenPresent) {
@@ -3602,6 +3602,7 @@ TEST(LauncherSessions, TwoLaunchesPreserveBothSessions) {
   std::filesystem::remove_all(options.output_dir);
 }
 
+// REQ-OPS-11
 TEST(LauncherSessions, RetentionDeletesOnlyOldSessions) {
   auto options = SessionFixture("retention");
   std::filesystem::remove_all(options.output_dir);
@@ -3628,6 +3629,7 @@ TEST(LauncherSessions, RetentionDeletesOnlyOldSessions) {
 
 // Retention passes over an old session it cannot read or cannot remove and
 // prunes the rest; neither stops the launch.
+// REQ-OPS-11
 TEST(LauncherSessions, RetentionPassesOverLockedSessions) {
   if (::geteuid() == 0) GTEST_SKIP() << "root reads and removes any directory";
   auto options = SessionFixture("locked_sessions");
@@ -3669,6 +3671,7 @@ TEST(LauncherSessions, RetentionPassesOverLockedSessions) {
 // decide the newest. Only a launch that holds the session lock removes
 // anything: a replay (or --describe-only) runs beside a live session that may
 // look like any of these.
+// REQ-OPS-11
 TEST(LauncherSessions, RetentionPrunesReplayOutputAndAbandonedLaunchesOnly) {
   auto options = SessionFixture("leftovers");
   const std::string root = options.output_dir;
@@ -3814,6 +3817,7 @@ void WriteOldFormatSession(const std::string& dir, uint64_t id,
 // or that this build cannot classify, oldest first by the start time their
 // manifests record, whatever the directories' modification times say (a
 // tool reading or touching one moves them).
+// REQ-OPS-11
 TEST(LauncherSessions, RetentionRemovesPitSessionsBeforeAnOlderMatch) {
   auto options = SessionFixture("match_first");
   const std::string root = options.output_dir;
@@ -3857,6 +3861,7 @@ TEST(LauncherSessions, RetentionRemovesPitSessionsBeforeAnOlderMatch) {
 // Only the newest kProtectedMatches unclassifiable sessions are protected:
 // after a log format change makes every older session unclassifiable, the
 // rest go oldest first with the pit sessions, not the newest pit session.
+// REQ-OPS-11
 TEST(LauncherSessions, RetentionProtectsOnlyTheNewestUnclassifiableSessions) {
   auto options = SessionFixture("unknown_floor");
   const std::string root = options.output_dir;
@@ -4010,6 +4015,7 @@ uintmax_t DirectoryBytes(const std::string& dir) {
 // counts only the sessions retention may remove for it: a pit reboot after a
 // match larger than the half older sessions get keeps that match, and keeps
 // pit sessions within that half beside it.
+// REQ-OPS-11
 TEST(LauncherSessions, RetentionKeepsTheNewestMatchesBeyondTheBudgets) {
   auto options = SessionFixture("match_floor");
   const std::string root = options.output_dir;
@@ -4056,6 +4062,7 @@ TEST(LauncherSessions, RetentionKeepsTheNewestMatchesBeyondTheBudgets) {
 // retention's order, a pit session before older matches and the protected
 // matches oldest first, only until removing them frees enough; the launch
 // records each removal in its own session directory.
+// REQ-OPS-11
 TEST(LauncherSessions, RetentionRemovesProtectedMatchesLastForFreeSpace) {
   auto options = SessionFixture("free_floor");
   const std::string root = options.output_dir;

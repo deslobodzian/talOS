@@ -157,11 +157,11 @@ class StopPathsTest(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn("stop_paths: hardware packets not decoded", result.stderr)
 
-    # REQ-OPS-21: hardware_node publishes
-    # /hw/state/driver_station via ds_pub_->write(pkt) with zero SEND records
-    # logged; real sessions contain only subscriber MESSAGE records. stop_paths
-    # must select one subscriber's MESSAGE stream (never pooling duplicate
-    # readers) so the Driver Station disable event appears in Stop Path 1.
+    # hardware_node publishes /hw/state/driver_station via ds_pub_->write(pkt)
+    # with zero SEND records logged; real sessions contain only subscriber
+    # MESSAGE records. stop_paths must select one subscriber's MESSAGE stream
+    # (never pooling duplicate readers) so the Driver Station disable event
+    # appears in Stop Path 1.
     def test_reads_driver_station_from_one_subscriber_when_no_send_logged(self):
         files = runfiles.Create()
         fixture = files.Rlocation("_main/talOS/launcher/stop_paths_fixture")
