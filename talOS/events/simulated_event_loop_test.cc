@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "events_test/events_test_message_generated.h"
+#include "talOS/events/input_replay.h"
 #include "talOS/events/realtime_event_loop.h"
 #include "talOS/events/replay_event_loop.h"
 #include "talOS/events/test_robot.h"
@@ -227,6 +228,114 @@ TEST(SimulatedEventLoop, OverflowMatchesRtmsRetainedWindowAndDropCounts) {
   auto& channel =
       environment.channel("/overflow", sizeof(EventsTest::SensorMessage));
   EXPECT_THROW(channel.publish_time(100), std::out_of_range);
+}
+
+// Input replay's channel hook (detail::InputReplayAccess::skip_to): the
+// next publication takes the sequence given, and every one before it is
+// unreadable, as lapped messages are, so a sequence watcher behind them and
+// a latest-value watcher each take that publication next and count what
+// lies between as dropped, as RTMS counts a lapped reader's. Going back is
+// refused; the next sequence itself changes nothing.
+// REQ-OPS-14
+TEST(SimulatedEventLoop, SkippingATopicsSequenceDropsWhatLiesBetween) {
+  SimulationEnvironment environment;
+  SimulatedEventLoop<> loop{environment};
+  std::vector<Context> ordered;
+  std::vector<Context> latest;
+  auto on_ordered = [&](const Context& context, std::span<const std::byte>) {
+    ordered.push_back(context);
+  };
+  auto on_latest = [&](const Context& context) { latest.push_back(context); };
+  const auto schema = talos::schema::Of<EventsTest::SensorMessage>();
+  const auto ordered_id = loop.register_watcher(
+      "/skip", sizeof(EventsTest::SensorMessage),
+      alignof(EventsTest::SensorMessage), schema, make_thunk(&on_ordered));
+  loop.register_watcher("/skip", sizeof(EventsTest::SensorMessage),
+                        alignof(EventsTest::SensorMessage), schema,
+                        make_thunk(&on_latest), /*latest_only=*/true);
+  SimulatedChannel& channel =
+      environment.channel("/skip", sizeof(EventsTest::SensorMessage));
+  loop.run_for(1ms);
+  for (int i = 0; i < 3; ++i) {
+    loop.inject("/skip", EventsTest::SensorMessage{i, 0.0F, 0.0F});
+  }
+  loop.run_for(1ms);
+  ASSERT_EQ(ordered.size(), 3U);
+  ASSERT_EQ(latest.size(), 1U);
+
+  // Sequence 3 is published but not yet read when the topic skips to 10.
+  loop.inject("/skip", EventsTest::SensorMessage{3, 0.0F, 0.0F});
+  detail::InputReplayAccess::skip_to(channel, 10);
+  EXPECT_EQ(channel.next_sequence(), 10U);
+  EXPECT_EQ(channel.oldest_sequence(), 10U);
+  EXPECT_THROW(channel.publish_time(3), std::out_of_range);
+  EXPECT_EQ(loop.inject("/skip", EventsTest::SensorMessage{10, 0.0F, 0.0F}),
+            10U);
+  loop.run_for(1ms);
+  ASSERT_EQ(ordered.size(), 4U);
+  EXPECT_EQ(ordered.back().sequence, 10U);
+  EXPECT_EQ(ordered.back().dropped, 7U);
+  EXPECT_EQ(loop.source_counters()[ordered_id].dropped.load(), 7U);
+  ASSERT_EQ(latest.size(), 2U);
+  EXPECT_EQ(latest.back().sequence, 10U);
+  EXPECT_EQ(latest.back().dropped, 7U);
+
+  EXPECT_THROW(detail::InputReplayAccess::skip_to(channel, 5),
+               std::invalid_argument);
+  detail::InputReplayAccess::skip_to(channel, 11);
+  EXPECT_EQ(channel.oldest_sequence(), 10U);
+  EXPECT_EQ(loop.inject("/skip", EventsTest::SensorMessage{11, 0.0F, 0.0F}),
+            11U);
+  loop.run_for(1ms);
+  ASSERT_EQ(ordered.size(), 5U);
+  EXPECT_EQ(ordered.back().dropped, 0U);
+}
+
+// Input replay's loop hooks (detail::InputReplayAccess::next_sequence and
+// set_next_sequence): a watcher moved on takes its next message counting
+// the ones from where it was put as dropped (sequence less that place), as
+// a reader that attached there does; put past the topic's next publication
+// it reads from there. Moving it back, or naming a source that is not a
+// watcher, is refused.
+// REQ-OPS-14
+TEST(SimulatedEventLoop, AWatcherPutOnCountsDropsFromWhereItWasPut) {
+  SimulationEnvironment environment;
+  SimulatedEventLoop<> loop{environment};
+  std::vector<Context> latest;
+  auto on_latest = [&](const Context& context) { latest.push_back(context); };
+  const auto timer = loop.register_timer("tick", Thunk{});
+  const auto id = loop.register_watcher(
+      "/cursor", sizeof(EventsTest::SensorMessage),
+      alignof(EventsTest::SensorMessage),
+      talos::schema::Of<EventsTest::SensorMessage>(), make_thunk(&on_latest),
+      /*latest_only=*/true);
+  loop.run_for(1ms);
+  EXPECT_EQ(detail::InputReplayAccess::next_sequence(loop, id), 0U);
+  for (int i = 0; i < 6; ++i) {
+    loop.inject("/cursor", EventsTest::SensorMessage{i, 0.0F, 0.0F});
+  }
+  detail::InputReplayAccess::set_next_sequence(loop, id, 3);
+  loop.run_for(1ms);
+  ASSERT_EQ(latest.size(), 1U);
+  EXPECT_EQ(latest.back().sequence, 5U);
+  EXPECT_EQ(latest.back().dropped, 2U);
+  EXPECT_EQ(detail::InputReplayAccess::next_sequence(loop, id), 6U);
+
+  EXPECT_THROW(detail::InputReplayAccess::set_next_sequence(loop, id, 5),
+               std::invalid_argument);
+  EXPECT_THROW(detail::InputReplayAccess::set_next_sequence(loop, timer, 9),
+               std::invalid_argument);
+  EXPECT_THROW(detail::InputReplayAccess::next_sequence(loop, timer),
+               std::invalid_argument);
+
+  detail::InputReplayAccess::set_next_sequence(loop, id, 9);
+  for (int i = 6; i < 11; ++i) {
+    loop.inject("/cursor", EventsTest::SensorMessage{i, 0.0F, 0.0F});
+  }
+  loop.run_for(1ms);
+  ASSERT_EQ(latest.size(), 2U);
+  EXPECT_EQ(latest.back().sequence, 10U);
+  EXPECT_EQ(latest.back().dropped, 1U);
 }
 
 // REQ-RT-03

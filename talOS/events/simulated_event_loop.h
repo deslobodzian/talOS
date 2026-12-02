@@ -21,6 +21,10 @@
 
 namespace talos::event {
 
+namespace detail {
+struct InputReplayAccess;  // input_replay.h
+}  // namespace detail
+
 // A bounded overwriting topic, with the same retained window as RTMS.
 class SimulatedChannel {
  public:
@@ -31,9 +35,31 @@ class SimulatedChannel {
   std::uint64_t next_sequence() const { return count_; }
   std::uint64_t oldest_sequence() const {
     // RTMS reserves the potentially in-progress writer slot even when idle.
-    return count_ >= MAX_SLOTS ? count_ - MAX_SLOTS + 1 : 0;
+    return std::max(floor_, count_ >= MAX_SLOTS ? count_ - MAX_SLOTS + 1 : 0);
   }
 
+ private:
+  // Input replay's hook (input_replay.h, detail::InputReplayAccess, the
+  // only caller): numbers the next publication `sequence`, as a writer
+  // whose messages before it no reader can read any longer, as if lapped:
+  // a watcher behind them takes `sequence` next and counts them in its
+  // Context::dropped, as RTMS counts lapped messages. Misused, a topic's
+  // sequences jump and messages published before are lost to every reader
+  // that had not taken them. A sequence below next_sequence() throws
+  // std::invalid_argument; next_sequence() itself changes nothing.
+  friend struct detail::InputReplayAccess;
+  void skip_to(std::uint64_t sequence) {
+    if (sequence < count_) {
+      throw std::invalid_argument(
+          "a simulated topic's sequence cannot go back");
+    }
+    if (sequence == count_) return;
+    floor_ = sequence;
+    count_ = sequence;
+  }
+  std::uint64_t floor_{0};  // the oldest sequence skip_to left readable
+
+ public:
   std::uint64_t publish(std::span<const std::byte> bytes,
                         MonotonicTime publish_time) {
     const std::size_t slot = count_ % MAX_SLOTS;
@@ -417,6 +443,35 @@ class SimulatedEventLoop
   ~SimulatedEventLoop() { finish(); }
 
  private:
+  // Input replay's hooks (input_replay.h, detail::InputReplayAccess, the
+  // only caller): watcher `id`'s next unread sequence, and moving it on, as
+  // a reader that attached there (or last took the message before it): the
+  // next message it takes counts those between in its Context::dropped
+  // (sequence less the cursor). Misused, a watcher skips messages it should
+  // have received and reports them dropped. Moving it back, or naming a
+  // source that is not a watcher, throws std::invalid_argument; a sequence
+  // past the topic's next publication leaves it reading from there.
+  friend struct detail::InputReplayAccess;
+  std::uint64_t next_sequence(std::uint16_t id) const {
+    require_watcher(id);
+    return cursors_[id].sequence;
+  }
+  void set_next_sequence(std::uint16_t id, std::uint64_t sequence) {
+    require_watcher(id);
+    if (sequence < cursors_[id].sequence) {
+      throw std::invalid_argument(
+          "a simulated watcher's next sequence cannot go back");
+    }
+    cursors_[id].sequence = sequence;
+  }
+  void require_watcher(std::uint16_t id) const {
+    if (id >= this->sources().size() ||
+        this->sources()[id].registration.kind != SourceKind::WATCHER) {
+      throw std::invalid_argument("source " + std::to_string(id) +
+                                  " is not a watcher of this loop");
+    }
+  }
+
   struct Cursor {
     SimulatedChannel* channel{nullptr};
     std::uint64_t sequence{0};

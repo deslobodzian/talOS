@@ -233,6 +233,10 @@ RecordedSession::RecordedSession(const std::string& path,
     std::uint16_t source{0};
     MonotonicTime event_time;
     MonotonicTime now;  // a receipt's
+    // A receipt's: which of the log's watchers of its topic (in
+    // registration order) took it, and the messages it skipped before it.
+    std::uint16_t watcher{0};
+    std::uint64_t dropped{0};
   };
   std::map<std::string, std::pair<MonotonicTime, std::vector<OwnDispatch>>>
       own_runs;
@@ -416,6 +420,9 @@ RecordedSession::RecordedSession(const std::string& path,
     // This log's topic sources, by source id: where their messages go.
     constexpr std::uint32_t kNone = 0xFFFFFFFF;
     std::vector<std::uint32_t> topic_of(reader.manifest().size(), kNone);
+    // By source id, which of the log's watchers of its topic it is.
+    std::vector<std::uint16_t> watcher_of(reader.manifest().size(), 0);
+    std::map<std::string_view, std::uint16_t> watchers_of_topic;
     // The manifest's armed timers' offsets from the origin, until a record
     // re-arms or disarms one, by source id: a timer's first firing at its
     // manifest deadline tells how far the live loop's run() began after
@@ -588,6 +595,9 @@ RecordedSession::RecordedSession(const std::string& path,
       if (own_log && !writer) watched_by_replayed[it->second] = true;
       if (registration.id < topic_of.size()) {
         topic_of[registration.id] = it->second;
+        if (!writer) {
+          watcher_of[registration.id] = watchers_of_topic[registration.name]++;
+        }
       }
       recorded.push_back(LogTopic{.topic = it->second,
                                   .writer = writer,
@@ -887,14 +897,18 @@ RecordedSession::RecordedSession(const std::string& path,
               {.receipt = it->second,
                .source = header.source_id,
                .event_time = MonotonicTime::from_nanos(header.event_time_ns),
-               .now = MonotonicTime::from_nanos(header.now_ns)});
+               .now = MonotonicTime::from_nanos(header.now_ns),
+               .watcher = watcher_of[header.source_id],
+               .dropped = header.aux});
           continue;
         }
         own_run->push_back(
             {.receipt = own.size(),
              .source = header.source_id,
              .event_time = MonotonicTime::from_nanos(header.event_time_ns),
-             .now = MonotonicTime::from_nanos(header.now_ns)});
+             .now = MonotonicTime::from_nanos(header.now_ns),
+             .watcher = watcher_of[header.source_id],
+             .dropped = header.aux});
         own.push_back({.topic = topic,
                        .sequence = header.sequence,
                        .offset = bytes_.size()});
@@ -1293,6 +1307,25 @@ RecordedSession::RecordedSession(const std::string& path,
     }
     for (RecordedFiring& firing : firings_) {
       firing.drains_before = number[firing.drains_before];
+    }
+    // Where each watcher stood live before its first receipt in a kept
+    // drain: that receipt's sequence less the messages it skipped.
+    std::map<std::pair<std::uint32_t, std::uint16_t>, std::uint64_t> placed;
+    for (std::size_t k = 0; k < script.size(); ++k) {
+      const OwnDispatch& dispatch = script[k];
+      if (dispatch.firing) continue;
+      const std::uint64_t d = drain_at[k];
+      if (number[d] == number[d - 1]) continue;
+      const RecordedMessage& message = own[dispatch.receipt];
+      const auto [at, inserted] =
+          placed.try_emplace({message.topic, dispatch.watcher}, number[d]);
+      if (!inserted && at->second == number[d]) continue;
+      at->second = number[d];
+      drains_[number[d] - 1].cursors.push_back(
+          {.topic = message.topic,
+           .watcher = dispatch.watcher,
+           .next_sequence = message.sequence -
+                            std::min(dispatch.dropped, message.sequence)});
     }
     for (std::size_t receipt = 0; receipt < own.size(); ++receipt) {
       const std::size_t k = first[receipt];

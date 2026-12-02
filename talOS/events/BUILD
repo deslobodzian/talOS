@@ -295,6 +295,7 @@ cc_test(
     deps = [
         ":events",
         ":events_test_message",
+        ":input_replay",
         ":test_robot",
         "@googletest//:gtest",
         "@googletest//:gtest_main",

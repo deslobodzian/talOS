@@ -5075,5 +5075,104 @@ TEST(InputReplay, ASequenceThatRestartedBetweenRunsIsRefused) {
   std::filesystem::remove_all(dir);
 }
 
+// A node's Subscription: a latest-value watcher of the sensor, drained
+// before a 5 ms tick, noting what each receipt's context says: its
+// transport sequence, the messages it skipped (dropped) and the reading.
+template <typename L>
+class LatestReader {
+ public:
+  explicit LatestReader(L& loop)
+      : tick_{make_timer<&LatestReader::on_tick>(loop, "tick", this)} {
+    loop.register_watcher(kTopics.sensor, sizeof(EventsTest::SensorMessage),
+                          alignof(EventsTest::SensorMessage),
+                          schema::Of<EventsTest::SensorMessage>(),
+                          make_message_thunk<EventsTest::SensorMessage,
+                                             &LatestReader::on_message>(this),
+                          /*latest_only=*/true);
+    tick_.setup_periodic(loop.monotonic_now() + 5ms, 5ms);
+  }
+
+  std::vector<std::tuple<std::uint64_t, std::uint64_t, int>> seen;
+
+ private:
+  void on_tick(const Context&) {}
+  void on_message(const Context& context,
+                  const EventsTest::SensorMessage& message) {
+    seen.emplace_back(context.sequence, context.dropped, message.sensor_id());
+  }
+
+  Timer<L> tick_;
+};
+
+// A latest-value watcher takes the newest message at each drain and counts
+// the ones it skipped as dropped; its receipts carry the writer's transport
+// sequences. Recorded live (a reader that attached after the writer's
+// third reading, draining a 2 ms writer every 5 ms, so that it skips one or
+// two readings at every drain, its first included, then restarted after
+// the writer published on for 7 ms) and replayed, the program the session
+// ran sees the same sequence, dropped count and reading at every receipt,
+// in its restarted run too.
+// REQ-OPS-14
+TEST(InputReplay, ALatestValueWatcherIsFedTheDropsAndSequencesItSawLive) {
+  const std::string dir = TempDir("latest_drops");
+  constexpr MonotonicTime kAttach = kOrigin + 7ms;
+  constexpr MonotonicTime kStop = kOrigin + 30ms;
+  constexpr MonotonicTime kRestart = kOrigin + 37ms;
+  std::vector<std::tuple<std::uint64_t, std::uint64_t, int>> live;
+  {
+    SimulationEnvironment environment;
+    Loop producer_loop{environment,
+                       log::LogWriter{dir + "/producer.tlog", "producer"},
+                       Loop::Options{.start = kOrigin}};
+    Producer producer{producer_loop};
+    producer_loop.run_until(kAttach);
+    std::optional<Loop> reader_loop;
+    std::optional<LatestReader<Loop>> reader;
+    const auto start = [&](const std::string& file, MonotonicTime origin) {
+      reader_loop.emplace(
+          environment, log::LogWriter{dir + "/" + file, "reader"},
+          Loop::Options{.delivery = Delivery::BEFORE_TIMERS, .start = origin});
+      reader.emplace(*reader_loop);
+    };
+    start("reader.tlog", kAttach);
+    for (int ms = 8; ms <= kSessionMs; ++ms) {
+      const MonotonicTime now = kOrigin + std::chrono::milliseconds{ms};
+      if (now == kRestart) start("reader.restart1.tlog", kRestart);
+      producer_loop.run_until(now);
+      if (reader_loop) reader_loop->run_until(now);
+      if (now == kStop) {
+        reader_loop->finish();
+        live.insert(live.end(), reader->seen.begin(), reader->seen.end());
+        reader.reset();
+        reader_loop.reset();
+      }
+    }
+    producer_loop.finish();
+    reader_loop->finish();
+    live.insert(live.end(), reader->seen.begin(), reader->seen.end());
+  }
+  // Readings 1 to 3 (sequences 0 to 2) were published before it attached;
+  // its first drain, at 12 ms, takes the sixth and skips the two before.
+  // Restarted at 37 ms, after the eighteenth, it takes the twenty-first at
+  // 42 ms and skips the two before.
+  using Receipt = std::tuple<std::uint64_t, std::uint64_t, int>;
+  ASSERT_EQ(live.size(), 8U);
+  EXPECT_EQ(live.front(), Receipt(5, 2, 6));
+  EXPECT_EQ(live.at(4), Receipt(20, 2, 21));
+
+  const RecordedSession session{dir, "reader"};
+  SimulationEnvironment environment;
+  SimulatedEventLoop<> loop{
+      environment,
+      SimulatedEventLoop<>::Options{.delivery = Delivery::BEFORE_TIMERS,
+                                    .start = session.loop_start(),
+                                    .run_start = session.run_start()}};
+  LatestReader<SimulatedEventLoop<>> reader{loop};
+  const InputReplayReport report = ReplayInputs(loop, environment, session);
+  EXPECT_FALSE(report.stopped_at_gap.has_value());
+  EXPECT_EQ(reader.seen, live);
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 }  // namespace talos::event

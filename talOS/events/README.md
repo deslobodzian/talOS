@@ -408,10 +408,18 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   sequence order, each with the drain that first received it or the first
   drain that received a later one (a topic watched twice, whose
   latest-value watcher took a newer message first); within a drain they go
-  out in its recorded order (`RecordedMessage::position`). A drain the
-  program's loop cannot take whole (more than its `max_messages_per_tick`
-  of a topic, or two messages of a topic every watcher reads latest-value
-  only) is split over drains at its instant where the live drain ended. So
+  out in its recorded order (`RecordedMessage::position`), each at the
+  transport sequence its writer gave it, and a watcher that has read all
+  that went out starts a drain where it stood live before its first
+  receipt there (that receipt's sequence less its dropped count,
+  `RecordedDrain::cursors`), so a handler sees its live
+  `Context::sequence` and `Context::dropped`, a latest-value watcher's
+  skipped messages and a restarted run's attach included
+  (`InputReplay.ALatestValueWatcherIsFedTheDropsAndSequencesItSawLive`).
+  A drain the program's loop cannot take whole (more than its
+  `max_messages_per_tick` of a topic, or two messages of a topic every
+  watcher reads latest-value only) is split over drains at its instant
+  where the live drain ended. So
   each handler sees the values it saw live, and its `event_time` too,
   except:
   - a message published during the wake-up latency past a deadline and
@@ -425,18 +433,13 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
     handled where it was stale live, stale later where it was fresh);
   - a watcher of a topic the program also sends sees what the replayed
     program sends, not what the log recorded;
-  - a watcher that takes only the newest message does not get its live
-    dropped count (`Context::dropped`) or sequences (`Context::sequence`):
-    both are the replay transport's, not the recorded ones. A message it
-    skipped live is not fed unless another watcher of its topic received
-    it, so its dropped count counts only those (zero when it is the
-    topic's only watcher);
   - a topic watched twice whose sequence watcher stopped at its cap in a
     drain in which its latest-value watcher took a later message replays
     that drain split at the cap: its latest-value watcher takes the last
     message the sequence watcher took there, not the later one it took
-    live, which reaches it in another drain at that instant, and the
-    drains after it hold other counts;
+    live (nor that one's sequence and dropped count), which reaches it in
+    another drain at that instant, and the drains after it hold other
+    counts;
   - the order holds only for each recorded firing the replayed loop makes at
     its recorded deadline: one that fired live late by a period or more
     (`cycles` above 1) replays at every deadline it coalesced, a timer a

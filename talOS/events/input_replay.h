@@ -32,6 +32,30 @@
 // run with its firings in the order its logs recorded them.
 namespace talos::event {
 
+namespace detail {
+// The simulated topic's and loop's private hooks input replay feeds a
+// program its recorded sequences and drop counts with
+// (SimulatedChannel::skip_to, SimulatedEventLoop::next_sequence and
+// set_next_sequence, whose comments say what misuse breaks). Only
+// //talOS/events:input_replay, which is not public, declares it, so neither
+// robot code nor testing::Sim reaches them.
+struct InputReplayAccess {
+  static void skip_to(SimulatedChannel& channel, std::uint64_t sequence) {
+    channel.skip_to(sequence);
+  }
+  template <RecorderPolicy Recorder>
+  static std::uint64_t next_sequence(const SimulatedEventLoop<Recorder>& loop,
+                                     std::uint16_t id) {
+    return loop.next_sequence(id);
+  }
+  template <RecorderPolicy Recorder>
+  static void set_next_sequence(SimulatedEventLoop<Recorder>& loop,
+                                std::uint16_t id, std::uint64_t sequence) {
+    loop.set_next_sequence(id, sequence);
+  }
+};
+}  // namespace detail
+
 // Options controlling RecordedSession and ReplayInputs.
 struct InputReplayOptions {
   // Replay logs capped by [robot] log_max_bytes (`<log>.capped` or manifest
@@ -129,6 +153,15 @@ struct RecordedMessage {
   std::size_t position{0};
 };
 
+// Where one of the replayed program's watchers stood live before its first
+// receipt in a drain: that receipt's sequence less its dropped count.
+struct RecordedCursor {
+  std::uint32_t topic{0};  // index into RecordedSession::topics()
+  // Which of the program's watchers of the topic, in registration order.
+  std::uint16_t watcher{0};
+  std::uint64_t next_sequence{0};
+};
+
 // One of the replayed program's own live drains (RecordedMessage::drain
 // counts them from 1), as ReplayInputs repeats it.
 struct RecordedDrain {
@@ -138,6 +171,8 @@ struct RecordedDrain {
   // Whether it was a timer pass's: stamped with the deadline of the firing
   // recorded next, as the replayed drain then stamps it.
   bool timer_pass{false};
+  // Each watcher with a receipt in it, where it stood live.
+  std::vector<RecordedCursor> cursors;
 };
 
 // A timer firing in the replayed program's own logs, after its first
@@ -403,7 +438,11 @@ void WarnCappedReplay(const std::vector<std::string>& capped_logs);
 // program's own receipts drain by drain (RecordedMessage::drain) and its
 // recorded firings (RecordedSession::firings) in their recorded order, each
 // drain (RecordedSession::drains) by SimulatedEventLoop::drain_now, stamped
-// as a timer pass or as a wake as the live drain was. It never
+// as a timer pass or as a wake as the live drain was, each receipt at its
+// recorded sequence (SimulatedChannel::skip_to) and each watcher that has
+// read all that went out starting the drain where it stood live
+// (RecordedDrain::cursors, SimulatedEventLoop::set_next_sequence), so it
+// counts the messages it skipped as it did live. It never
 // feeds across a loss: when a topic it feeds has a first_gap at or before
 // loop_end(), the run ends one nanosecond before the earliest such loss (the
 // first fed topic's on a tie), feeding nothing delivered at or after it, and
@@ -461,6 +500,8 @@ InputReplayReport ReplayInputs(SimulatedEventLoop<Recorder>& loop,
   // Whether every watcher of a topic reads it latest-value only: one drain
   // takes one message of it.
   std::vector<bool> latest(session.topics().size(), true);
+  // The program's watchers of each fed topic, in registration order.
+  std::vector<std::vector<std::uint16_t>> watchers(session.topics().size());
   const Manifest& manifest = loop.manifest();
   const auto sends = [&](std::string_view topic) {
     for (const Registration& registration : manifest) {
@@ -497,6 +538,7 @@ InputReplayReport ReplayInputs(SimulatedEventLoop<Recorder>& loop,
     const auto index =
         static_cast<std::size_t>(topic - session.topics().data());
     if (!loop.latest_only(registration.id)) latest[index] = false;
+    watchers[index].push_back(registration.id);
     if (channels[index] != nullptr) continue;  // watched twice
     channels[index] = &environment.channel(
         registration.name, registration.message_bytes, registration.schema);
@@ -566,8 +608,14 @@ InputReplayReport ReplayInputs(SimulatedEventLoop<Recorder>& loop,
       }
     };
     std::vector<std::size_t> taken(session.topics().size(), 0);
+    // The program's own receipt goes out at the sequence its writer gave it
+    // live.
     const auto publish = [&](const RecordedMessage& message) {
-      channels[message.topic]->publish(session.payload(message), message.time);
+      SimulatedChannel& channel = *channels[message.topic];
+      if (message.drain != 0) {
+        detail::InputReplayAccess::skip_to(channel, message.sequence);
+      }
+      channel.publish(session.payload(message), message.time);
       ++report.fed[fed_index[message.topic]].messages;
     };
     const std::vector<RecordedDrain>& drains = session.drains();
@@ -589,6 +637,22 @@ InputReplayReport ReplayInputs(SimulatedEventLoop<Recorder>& loop,
       fed_drains = drain - 1;
       fire(MonotonicTime::max(), /*inclusive=*/true);
       reach(live.instant);
+      // Each watcher that has read all that went out starts where it stood
+      // live, so it counts what it skipped as it did live.
+      for (const RecordedCursor& cursor : live.cursors) {
+        if (channels[cursor.topic] == nullptr ||
+            cursor.watcher >= watchers[cursor.topic].size()) {
+          continue;
+        }
+        const std::uint16_t id = watchers[cursor.topic][cursor.watcher];
+        const std::uint64_t unread =
+            detail::InputReplayAccess::next_sequence(loop, id);
+        if (unread == channels[cursor.topic]->next_sequence() &&
+            cursor.next_sequence >= unread) {
+          detail::InputReplayAccess::set_next_sequence(loop, id,
+                                                       cursor.next_sequence);
+        }
+      }
       const bool woken = !live.timer_pass;
       std::fill(taken.begin(), taken.end(), 0);
       for (; i < last; ++i) {
