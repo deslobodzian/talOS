@@ -236,6 +236,7 @@ uint64_t Stamp(ModeTracker& tracker, uint64_t time_us, uint32_t flags) {
 
 constexpr uint32_t kTeleopEnabled = kDsAttached | kEnabled | kTeleop;
 
+// REQ-SAFE-10
 TEST(ModeTrackerTest, GenerationIsTheFirstSampleOfEachMode) {
   ModeTracker tracker;
   EXPECT_EQ(Stamp(tracker, 1000, kDsAttached | kTeleop), 1000u);
@@ -250,6 +251,7 @@ TEST(ModeTrackerTest, GenerationIsTheFirstSampleOfEachMode) {
   EXPECT_EQ(Stamp(tracker, 1140, kTeleopEnabled | kEStop), 1140u);
 }
 
+// REQ-SAFE-10
 TEST(ModeTrackerTest, FlapBetweenPublishedSamplesStartsANewGeneration) {
   // Hardware ticks observe any mode-flag change and its reversal before the
   // next 20 ms packet; the packet carries the generation of the return.
@@ -265,6 +267,7 @@ TEST(ModeTrackerTest, FlapBetweenPublishedSamplesStartsANewGeneration) {
   }
 }
 
+// REQ-SAFE-10
 TEST(ModeTrackerTest, SteadyHardwareTicksKeepThePublishedGeneration) {
   // kFmsAttached is not a mode flag.
   ModeTracker tracker;
@@ -339,6 +342,7 @@ TEST(ModeTrackerTest, DetachedWithEnabledSetStripsModeBitsAndTracksEnabled) {
   EXPECT_EQ(attached.mode_since_us, 1060u);
 }
 
+// REQ-SAFE-10
 TEST(ModeTrackerTest, GenerationIsNeverZeroAndAlwaysMovesForward) {
   ModeTracker tracker;
   // A sampler whose clock starts at 0 still stamps a generation no target

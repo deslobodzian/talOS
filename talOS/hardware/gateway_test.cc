@@ -1376,6 +1376,7 @@ TEST(Gateway, PwmRequestsReachTheBackendAsSentAndABadOneRejectsTheCommand) {
 // The RoboRIO's loop watchdog arms on command_expiry_us, so it must be the
 // first tick time that invalidates the command, counted from the older of its
 // acceptance and the State it was built from.
+// REQ-SAFE-16
 TEST(Gateway, CommandExpiryIsTheFirstTickThatInvalidatesTheCommand) {
   FakeBackend backend;
   Gateway g{SwerveConfig(true), backend, 1};
@@ -1390,6 +1391,7 @@ TEST(Gateway, CommandExpiryIsTheFirstTickThatInvalidatesTheCommand) {
   EXPECT_FALSE(g.snapshot().flags & kCommandActive);
   EXPECT_EQ(g.command_expiry_us(), 0u);
 }
+// REQ-SAFE-18
 TEST(Gateway, DisableAndTelemetryFailureInvalidateOutstandingCommands) {
   FakeBackend backend;
   Gateway g{SwerveConfig(true), backend, 1};
@@ -1410,6 +1412,7 @@ TEST(Gateway, DisableAndTelemetryFailureInvalidateOutstandingCommands) {
   EXPECT_FALSE(g.Accept(command, 1, 5000));
   EXPECT_TRUE(g.Accept(Request(g), 0, 5000));
 }
+// REQ-SAFE-22
 TEST(Gateway, InvalidMotorFeedbackIsolatesOnlyThatMotor) {
   FakeBackend backend;
   auto config = SwerveConfig(true);
@@ -1424,6 +1427,7 @@ TEST(Gateway, InvalidMotorFeedbackIsolatesOnlyThatMotor) {
   EXPECT_FALSE(g.snapshot().flags & kHardwareFault);
 }
 
+// REQ-SAFE-22
 TEST(Gateway, NeutralizedMasterAlsoNeutralizesFollowerRegardlessOfOrder) {
   for (bool master_first : {false, true}) {
     auto config = SwerveConfig(true);
