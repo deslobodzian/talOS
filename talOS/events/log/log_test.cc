@@ -2618,8 +2618,8 @@ Walk WalkLog(const std::string& path, std::uint64_t start_offset) {
   return walk;
 }
 
-// The session review server (proposed REQ-OPS-41, REQ-OPS-42) indexes a log
-// by record offsets and later reads from one instead of from the start.
+// REQ-OPS-41: the session review server indexes a log by record offsets and
+// later reads from one instead of from the start.
 // Resuming at any offset a reader returned must hand over exactly the
 // records, payloads and damage a read from the start does from that record
 // on: in every segment of a rotated log, and before, at and after a damaged
