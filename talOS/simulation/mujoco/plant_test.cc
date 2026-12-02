@@ -322,6 +322,83 @@ TEST(MujocoPlant, ChassisYawIsContinuousAcrossPi) {
   EXPECT_NEAR(std::remainder(yaw - raw, 2.0 * kPi), 0.0, 1e-9);
 }
 
+// REQ-DEV-37: the chassis velocity is the root's, in the field frame
+// (sim_plant.h's PlantChassis): a free root heading 30 degrees off the field
+// x axis and turning, set moving at a known field velocity, reports that
+// velocity, not its robot-frame components and not x and y swapped, and its
+// pose advances by it every step. Zero gravity and no contact leave no force
+// on the root, whose centre of mass is its origin and whose inertia is
+// symmetric about z, so the velocity stays as set to rounding (1e-9) and
+// semi-implicit Euler advances x by h·vx exactly; a swap or the robot frame
+// puts a component 0.6 m/s or more off.
+TEST(MujocoPlant, ChassisVelocityIsTheRootsInTheFieldFrame) {
+  const std::string field = R"(<mujoco><option gravity="0 0 0"/><worldbody>
+  <geom name="carpet_robot" type="plane" size="5 5 0.1" contype="16" conaffinity="0"/>
+</worldbody></mujoco>)";
+  const std::string robot = R"(<mujoco><compiler angle="radian"/><worldbody>
+  <body name="chassis" pos="0 0 1"><freejoint name="root"/>
+    <inertial pos="0 0 0" mass="20" diaginertia="1 1 2"/>
+  </body>
+</worldbody></mujoco>)";
+  constexpr double kVx = 1.2;     // field frame, m/s
+  constexpr double kVy = 0.5;     // field frame, m/s
+  constexpr double kOmega = 0.8;  // rad/s about field z
+  // Sets the root's velocity once, after the first step: a free joint's
+  // linear velocity is in the world frame, its angular one in the body's,
+  // whose z is the world's while the root stays level.
+  class Launch final : public WorldRules {
+   public:
+    void Attach(const mjModel& model, mjData& /*data*/) override {
+      dof_ = model.jnt_dofadr[model.body_jntadr[mj_name2id(&model, mjOBJ_BODY,
+                                                           "chassis")]];
+    }
+    bool AfterStep(mjModel& /*model*/, mjData& data, uint64_t step,
+                   const MatchInput& /*input*/) override {
+      if (step != 1) return true;
+      mjtNum* v = data.qvel + dof_;
+      v[0] = kVx;
+      v[1] = kVy;
+      v[2] = v[3] = v[4] = 0.0;
+      v[5] = kOmega;
+      return true;
+    }
+    std::string_view failure() const override { return {}; }
+
+   private:
+    int dof_{};
+  } launch;
+  PlantModel pose;
+  pose.start_x_m = 1.0;
+  pose.start_y_m = -0.5;
+  pose.start_yaw_rad = kPi / 6.0;
+  auto plant = Make("velocity", robot, {}, pose, field);
+  plant->AddRules(launch);
+  ASSERT_TRUE(plant->Step(1, {}));
+  ASSERT_TRUE(plant->chassis().has_value());
+  hardware::sim::PlantChassis last =
+      plant->chassis().value_or(hardware::sim::PlantChassis{});
+  const hardware::sim::PlantChassis first = last;
+  EXPECT_NEAR(first.yaw_rad, kPi / 6.0, 1e-9);
+  constexpr int kSteps = 100;
+  for (int step = 2; step <= kSteps + 1; ++step) {
+    SCOPED_TRACE("step " + std::to_string(step));
+    ASSERT_TRUE(plant->Step(1, {}));
+    const hardware::sim::PlantChassis now =
+        plant->chassis().value_or(hardware::sim::PlantChassis{});
+    ASSERT_NEAR(now.vx_mps, kVx, 1e-9);
+    ASSERT_NEAR(now.vy_mps, kVy, 1e-9);
+    ASSERT_NEAR(now.omega_radps, kOmega, 1e-9);
+    ASSERT_NEAR((now.x_m - last.x_m) / kH, now.vx_mps, 1e-9);
+    ASSERT_NEAR((now.y_m - last.y_m) / kH, now.vy_mps, 1e-9);
+    last = now;
+  }
+  // Over 0.5 s at that velocity, from the start pose: the heading turned
+  // 0.4 rad, past 45 degrees, and the root went where it was sent.
+  EXPECT_NEAR(last.x_m - first.x_m, kVx * kSteps * kH, 1e-9);
+  EXPECT_NEAR(last.y_m - first.y_m, kVy * kSteps * kH, 1e-9);
+  EXPECT_NEAR(last.yaw_rad - first.yaw_rad, kOmega * kSteps * kH, 1e-9);
+}
+
 // A root without a free joint is welded at the start pose and reports no
 // chassis (the backend keeps its analytic one).
 TEST(MujocoPlant, WeldedRootHasNoChassis) {
