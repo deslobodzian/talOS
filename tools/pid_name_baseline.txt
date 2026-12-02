@@ -1,0 +1,9 @@
+# Test sources that name a TALOS_SHM_NAMESPACE, or a path in /tmp or
+# /dev/shm, after the process id (tools/check_testing_rules.py,
+# docs/TESTING.md §6.4), as found when the check was added: one
+# `<path> <count>` per file. A count must equal the file's hits: lower it
+# when one is fixed, delete the line at zero; a new hit fails.
+talOS/launcher/launcher_edge_test.cc 1
+talOS/launcher/launcher_test.cc 1
+talOS/launcher/supervision_test.cc 6
+talOS/launcher/testdata/supervision_events.h 1

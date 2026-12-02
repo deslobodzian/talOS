@@ -1068,6 +1068,100 @@ class PidPortTest(unittest.TestCase):
                       problems[0])
 
 
+def run_pid_names(file_map, baseline=None):
+    return checker.check_pid_names(list(file_map), file_map.__getitem__,
+                                   {} if baseline is None else baseline)
+
+
+class PidNameTest(unittest.TestCase):
+    """docs/TESTING.md §6.4: a name built from the pid repeats across
+    concurrent sandboxed runs, so one that leaves the run's own TEST_TMPDIR
+    (a TALOS_SHM_NAMESPACE, a path in /tmp or /dev/shm) collides."""
+
+    # REQ-DEV-25
+    def test_a_pid_named_namespace_or_shared_path_is_refused(self):
+        cases = {
+            "pkg/env_test.py":
+                ('import os\nns = f"run_{os.getpid()}"\n'
+                 'os.environ["TALOS_SHM_NAMESPACE"] = ns\n', 3),
+            "pkg/env_dict_test.py":
+                ('import os\n'
+                 'env = dict(os.environ, TALOS_SHM_NAMESPACE=str(os.getpid()))'
+                 '\n', 2),
+            "pkg/path_test.py":
+                ('import os\np = f"/tmp/sock_{os.getpid()}"\n', 2),
+            "pkg/shm_test.py":
+                ('import os\n'
+                 'p = os.path.join("/dev/shm", "x" + str(os.getpid()))\n', 2),
+            "pkg/env_test.cc":
+                ('void F() {\n'
+                 '  const std::string ns = "n_" + std::to_string(getpid());\n'
+                 '  ::setenv("TALOS_SHM_NAMESPACE", ns.c_str(), 1);\n}\n', 3),
+            "pkg/path_test.cc":
+                ('void F() {\n'
+                 '  std::string p = "/tmp/s_" + std::to_string(::getpid());\n'
+                 '}\n', 2),
+            "pkg/env_test.sh":
+                ('#!/bin/sh\nexport TALOS_SHM_NAMESPACE="run_$$"\n', 2),
+        }
+        for path, (text, line) in cases.items():
+            with self.subTest(path=path):
+                problems, _ = run_pid_names({path: text})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith(f"{path}:{line}: "),
+                                problems)
+        # A function that first checks TEST_TMPDIR is unset, a name under
+        # TEST_TMPDIR, a namespace from elsewhere, and a pid only logged
+        # pass.
+        problems, _ = run_pid_names({
+            "pkg/guarded_test.cc":
+                ('struct Ns {\n  Ns() {\n'
+                 '    if (std::getenv("TEST_TMPDIR") == nullptr) {\n'
+                 '      const std::string ns = "n_" + '
+                 'std::to_string(::getpid());\n'
+                 '      ::setenv("TALOS_SHM_NAMESPACE", ns.c_str(), 1);\n'
+                 '    }\n  }\n};\n'),
+            "pkg/guarded_test.py":
+                ('import os\n\ndef isolate():\n'
+                 '    if "TEST_TMPDIR" not in os.environ:\n'
+                 '        os.environ["TALOS_SHM_NAMESPACE"] = '
+                 'f"n{os.getpid()}"\n'),
+            "pkg/local_test.py":
+                ('import os, uuid\n'
+                 'p = os.path.join(os.environ["TEST_TMPDIR"], '
+                 'f"s{os.getpid()}")\n'
+                 'os.environ["TALOS_SHM_NAMESPACE"] = uuid.uuid4().hex\n'
+                 'print(f"/tmp is not used by {os.getpid()}")\n'),
+        })
+        self.assertEqual(problems, [])
+
+    # REQ-DEV-25: the lint starts by observing: today's hits are its
+    # baseline, by file and exact count, so a new one fails and a fixed one
+    # must lower its line.
+    def test_the_baseline_holds_exact_counts(self):
+        path = "pkg/path_test.py"
+        text = ('import os\na = f"/tmp/a_{os.getpid()}"\n'
+                'b = f"/tmp/b_{os.getpid()}"\n')
+        files = {path: text}
+        problems, baselined = run_pid_names(files, {path: 2})
+        self.assertEqual((problems, baselined), ([], 2))
+        for count in (1, 3):
+            with self.subTest(count=count):
+                problems, _ = run_pid_names(files, {path: count})
+                self.assertTrue(problems)
+                self.assertTrue(all(p.startswith(path) for p in problems),
+                                problems)
+        # The tree's own file is the default; a malformed line fails.
+        files[checker.PID_NAME_BASELINE] = f"# path count\n{path} 2\n"
+        problems, baselined = checker.check_pid_names(list(files),
+                                                      files.__getitem__)
+        self.assertEqual((problems, baselined), ([], 2))
+        files[checker.PID_NAME_BASELINE] = f"{path} two\n"
+        problems, _ = checker.check_pid_names(list(files), files.__getitem__)
+        self.assertTrue(problems[0].startswith(
+            f"{checker.PID_NAME_BASELINE}:1:"), problems)
+
+
 def sanitizer_build(tags_block, above_rule=""):
     return (f'{above_rule}py_test(\n    name = "x_test",\n'
             f'    srcs = ["x_test.py"],\n{tags_block})\n')

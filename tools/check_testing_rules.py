@@ -77,6 +77,14 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
    source that is not UTF-8, and a Python one that does not parse, is a
    finding: what the lint cannot read it cannot clear.
 
+   No pid-derived shared name (§6.4, the same test sources): a value
+   carrying a process id (a pid call, or a variable or statement assigned
+   from one) set as TALOS_SHM_NAMESPACE, or put in a path literal under
+   /tmp or /dev/shm, outside a function (Python: or, at module level, a
+   file) that names TEST_TMPDIR. Observing: a file passes while its hits
+   equal its count in tools/pid_name_baseline.txt of the linted tree
+   (none when it is absent).
+
 4. A sanitizer opt-out gives its reason (docs/TESTING.md §8.5): every
    `no_asan`, `no_tsan` or `no_macos_sanitizer` string in a tracked BUILD,
    BUILD.bazel or .bzl file has a comment of five words or more on its
@@ -1832,10 +1840,11 @@ _C_FUNCTION_SUFFIX_RE = re.compile(
     r"\bmutable\b|\bconstexpr\b|->\s*[\w:<>*&\s]+?)*$")
 
 
-def _c_enclosing_function(s, i):
-    """The name of the function or lambda (`auto name = [...](...) {`)
-    whose body holds `s[i]`, passing over the blocks of statements in it;
-    None when it has no name the lint can follow."""
+def _c_function_block(s, i):
+    """(name, index of its `{`) of the function or lambda (`auto name =
+    [...](...) {`) whose body holds `s[i]`, passing over the blocks of
+    statements in it; name is None when the lint cannot follow it, and
+    the index None when no block holds `s[i]`."""
     k = i
     while True:
         depth = 0
@@ -1848,7 +1857,7 @@ def _c_enclosing_function(s, i):
                     break
                 depth -= 1
         else:
-            return None
+            return None, None
         suffix = _C_FUNCTION_SUFFIX_RE.search(s, max(0, k - 200), k)
         j = suffix.start() if suffix else k
         if j > 0 and s[j - 1] == "]":
@@ -1856,7 +1865,7 @@ def _c_enclosing_function(s, i):
         elif j > 0 and s[j - 1] == ")":
             open_ = _match_back(s, j - 1, "(", ")")
             if open_ < 0:
-                return None
+                return None, k
             before = _skip_space_back(s, open_)
             if before > 0 and s[before - 1] == "]":
                 lambda_open = _match_back(s, before - 1, "[", "]")
@@ -1864,20 +1873,26 @@ def _c_enclosing_function(s, i):
                 word = _word_before(s, open_)[0]
                 if word in _C_BLOCK_WORDS:
                     continue  # a statement's block: look further out
-                return word or None
+                return word or None, k
         else:
             word = _word_before(s, j)[0]
             if word in _C_BLOCK_WORDS or (
                     j > 0 and s[_skip_space_back(s, j) - 1:
                                 _skip_space_back(s, j)] in (";", "{", "}")):
                 continue
-            return None
+            return None, k
         if lambda_open < 0:
-            return None
+            return None, k
         before = _skip_space_back(s, lambda_open)
         if before > 0 and s[before - 1] == "=":
-            return _word_before(s, before - 1)[0] or None
-        return None
+            return _word_before(s, before - 1)[0] or None, k
+        return None, k
+
+
+def _c_enclosing_function(s, i):
+    """The name of the function or lambda whose body holds `s[i]`, or
+    None (_c_function_block)."""
+    return _c_function_block(s, i)[0]
 
 
 def _c_pid_lines(path, text):
@@ -2012,7 +2027,7 @@ def _shell_pid_lines(text):
     return hits
 
 
-def check_pid_ports(files, read, exemptions=None):
+def check_pid_ports(files, read, exemptions=None, test_build_files=None):
     """docs/TESTING.md §6.4: a test computes no number from a process id.
     Under Bazel's linux-sandbox every test process has its own PID
     namespace, so concurrent runs see the same small pid (and parent pid,
@@ -2029,7 +2044,8 @@ def check_pid_ports(files, read, exemptions=None):
             read(PID_EXEMPTIONS) if PID_EXEMPTIONS in files else "")
     used = set()
     scanned = 0
-    test_build_files = _test_build_files(files, read)
+    if test_build_files is None:
+        test_build_files = _test_build_files(files, read)
     for path in sorted(files):
         if not _is_test_source(path, test_build_files):
             continue
@@ -2075,6 +2091,244 @@ def check_pid_ports(files, read, exemptions=None):
             f"{path}: pid exemption matches no line computing with a "
             f"process id, remove it from {PID_EXEMPTIONS}: {line}")
     return problems, scanned
+
+
+# Names built from a process id that leave the run's own TEST_TMPDIR: the
+# environment variable that names the shared-memory namespace, and paths
+# in the host's shared temporary directories.
+_NAMESPACE_VARIABLE = "TALOS_SHM_NAMESPACE"
+_SHARED_DIR_RE = re.compile(r"^/(?:tmp|dev/shm)(?:/|$)")
+_C_SHARED_DIR_RE = re.compile(r"\"/(?:tmp|dev/shm)(?:/|\")")
+# Today's hits, from the linted tree's own file: one `<path> <count>` per
+# file, exact (docs/TESTING.md §6.4). A tree without it has none.
+PID_NAME_BASELINE = "tools/pid_name_baseline.txt"
+
+
+def parse_pid_name_baseline(text):
+    """({path: count}, [errors]) from PID_NAME_BASELINE's text."""
+    baseline, errors = {}, []
+    for number, line in enumerate(text.removeprefix("﻿").split("\n"),
+                                  1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split()
+        if (len(fields) != 2 or not fields[1].isdigit() or
+                int(fields[1]) < 1 or fields[0] in baseline):
+            errors.append(f"{PID_NAME_BASELINE}:{number}: want one "
+                          f"`<path> <count>` per file, each once: {line}")
+            continue
+        baseline[fields[0]] = int(fields[1])
+    return baseline, errors
+
+
+def _py_pid_name_lines(tree):
+    """Line numbers of Python code putting a pid-derived value in
+    TALOS_SHM_NAMESPACE, or a pid into a /tmp or /dev/shm path, outside a
+    function that names TEST_TMPDIR."""
+    uses = _PyPidUses(tree)
+    tainted = set()
+
+    def carries(node):
+        return any(uses.is_pid(n) or uses._key(n) in tainted
+                   for n in ast.walk(node)
+                   if isinstance(n, (ast.Call, ast.Attribute, ast.Name)))
+
+    assigns = [n for n in ast.walk(tree)
+               if isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
+               and n.value is not None]
+    changed = True
+    while changed:
+        changed = False
+        for node in assigns:
+            targets = (node.targets if isinstance(node, ast.Assign)
+                       else [node.target])
+            for target in targets:
+                key = uses._key(target)
+                if key and key not in tainted and carries(node.value):
+                    tainted.add(key)
+                    changed = True
+
+    def is_variable(node):
+        return (isinstance(node, ast.Constant) and
+                node.value == _NAMESPACE_VARIABLE)
+
+    def guarded(node):
+        scope = node
+        while scope in uses.parents and not isinstance(
+                scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = uses.parents[scope]
+        return any(isinstance(n, ast.Constant) and n.value == "TEST_TMPDIR"
+                   for n in ast.walk(scope))
+
+    hits = set()
+    for node in ast.walk(tree):
+        found = None
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = (node.targets if isinstance(node, ast.Assign)
+                       else [node.target])
+            if any(isinstance(t, ast.Subscript) and is_variable(t.slice)
+                   for t in targets) and carries(node.value):
+                found = node
+        elif isinstance(node, ast.Dict):
+            if any(k is not None and is_variable(k) and carries(v)
+                   for k, v in zip(node.keys, node.values)):
+                found = node
+        elif isinstance(node, ast.Call):
+            if any(k.arg == _NAMESPACE_VARIABLE and carries(k.value)
+                   for k in node.keywords):
+                found = node
+            elif any(is_variable(a) for a in node.args) and any(
+                    carries(a) for a in node.args if not is_variable(a)):
+                found = node
+            elif (_call_name(node.func) == "join" and node.args and
+                  isinstance(node.args[0], ast.Constant) and
+                  isinstance(node.args[0].value, str) and
+                  _SHARED_DIR_RE.match(node.args[0].value) and
+                  carries(node)):
+                found = node
+        elif isinstance(node, (ast.JoinedStr, ast.BinOp)):
+            first = node.values[0] if isinstance(node, ast.JoinedStr) else (
+                node.left)
+            while isinstance(first, ast.BinOp):
+                first = first.left
+            if (isinstance(first, ast.Constant) and
+                    isinstance(first.value, str) and
+                    _SHARED_DIR_RE.match(first.value) and carries(node)):
+                found = node
+        if found is not None and not guarded(found):
+            hits.add(found.lineno)
+    return hits
+
+
+def _c_pid_name_lines(path, text):
+    """Line numbers of C-family statements that carry a pid (a pid call or
+    a name assigned from one) into TALOS_SHM_NAMESPACE or a "/tmp" or
+    "/dev/shm" literal, outside a function that names TEST_TMPDIR."""
+    code = strip_cpp(text)
+    if path.endswith(_C_PREPROCESSED_SUFFIXES):
+        code = "\n".join("" if line.lstrip().startswith("#") else line
+                         for line in code.split("\n"))
+    # Strings blanked to spaces, so offsets in `bare` are offsets in `code`.
+    bare = re.sub(r'"(?:\\.|[^"\\\n])*"',
+                  lambda m: '"' + " " * (len(m.group()) - 2) + '"', code)
+    statements = [(m.start(), m.end())
+                  for m in re.finditer(r"[^;{}]+", bare)]
+    tainted = set()
+    tainted_re = None
+
+    def carries(a, b):
+        return bool(_C_PID_SOURCE_RE.search(bare, a, b) or (
+            tainted_re is not None and tainted_re.search(bare, a, b)))
+
+    declared = re.compile(r"(\w+)\s*(?:=(?!=)|\{)")
+    assignments = [(m.group(1), m.end(), b) for m, b in
+                   ((declared.search(bare, a, b), b) for a, b in statements)
+                   if m and m.group(1) not in _C_KEYWORDS]
+    changed = True
+    while changed:
+        changed = False
+        for name, a, b in assignments:
+            if name not in tainted and carries(a, b):
+                tainted.add(name)
+                changed = True
+        if changed:
+            tainted_re = re.compile(
+                r"(?<![\w.])\b(?:" +
+                "|".join(re.escape(n) for n in sorted(tainted)) + r")\b")
+    hits = set()
+    for a, b in statements:
+        part = code[a:b]
+        if not ((f'"{_NAMESPACE_VARIABLE}"' in part or
+                 _C_SHARED_DIR_RE.search(part)) and carries(a, b)):
+            continue
+        _, open_ = _c_function_block(bare, a)
+        if open_ is not None:
+            depth, end = 0, len(bare)
+            for k in range(open_, len(bare)):
+                if bare[k] == "{":
+                    depth += 1
+                elif bare[k] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = k
+                        break
+            if '"TEST_TMPDIR"' in code[open_:end]:
+                continue
+        start = a + len(part) - len(part.lstrip())
+        hits.add(code.count("\n", 0, start) + 1)
+    return hits
+
+
+def _shell_pid_name_lines(text):
+    """Line numbers of shell code putting `$$`, `$BASHPID` or `$PPID` in
+    TALOS_SHM_NAMESPACE or a /tmp or /dev/shm path, in a script that does
+    not name TEST_TMPDIR."""
+    if "TEST_TMPDIR" in text:
+        return set()
+    pid = re.compile(r"\$\$|\$\{\$\}|\$\{?(?:BASHPID|PPID)\b")
+    shared = re.compile(r"(?:^|[\s\"'=])/(?:tmp|dev/shm)/\S*(?:\$\$|"
+                        r"\$\{\$\}|\$\{?(?:BASHPID|PPID)\b)")
+    return {lineno for lineno, line in _shell_code_lines(text)
+            if (_NAMESPACE_VARIABLE + "=" in line and pid.search(line)) or
+            shared.search(line)}
+
+
+def check_pid_names(files, read, baseline=None, test_build_files=None):
+    """docs/TESTING.md §6.4: a test names nothing outside its TEST_TMPDIR
+    after its process id: not TALOS_SHM_NAMESPACE (ShmObjectName already
+    isolates a run by TEST_TMPDIR) and not a path in /tmp or /dev/shm,
+    unless the function that does it names TEST_TMPDIR (the fallback for a
+    run outside Bazel). It starts by observing: a file's hits pass while
+    they equal its count in `baseline` ({path: count}; by default the
+    tree's own PID_NAME_BASELINE). Returns (problems, number of baselined
+    hits)."""
+    problems = []
+    if baseline is None:
+        baseline, problems = parse_pid_name_baseline(
+            read(PID_NAME_BASELINE) if PID_NAME_BASELINE in files else "")
+    if test_build_files is None:
+        test_build_files = _test_build_files(files, read)
+    found = {}
+    for path in sorted(files):
+        if not _is_test_source(path, test_build_files):
+            continue
+        try:
+            text = read(path)
+        except (OSError, UnicodeDecodeError):
+            continue  # check_pid_ports reports it
+        if not _PID_HINT_RE.search(text):
+            continue
+        if path.endswith(".py"):
+            try:
+                hits = _py_pid_name_lines(ast.parse(text, filename=path))
+            except (SyntaxError, ValueError):
+                continue  # check_pid_ports reports it
+        elif path.endswith(SHELL_SUFFIXES):
+            hits = _shell_pid_name_lines(text)
+        else:
+            hits = _c_pid_name_lines(path, text)
+        if hits:
+            found[path] = sorted(hits)
+    baselined = 0
+    for path in sorted(set(found) | set(baseline)):
+        lines = found.get(path, [])
+        if len(lines) == baseline.get(path, 0):
+            baselined += len(lines)
+            continue
+        if path in baseline:
+            problems.append(
+                f"{path}: {len(lines)} pid-derived name(s), and "
+                f"{PID_NAME_BASELINE} says {baseline[path]}: set its line "
+                f"to {len(lines)}" + (", or delete it" if not lines else ""))
+        for lineno in lines:
+            problems.append(
+                f"{path}:{lineno}: names a TALOS_SHM_NAMESPACE or a /tmp or "
+                "/dev/shm path after the process id, which repeats across "
+                "concurrent sandboxed test runs (docs/TESTING.md §6.4): "
+                "name it under TEST_TMPDIR, from a random value, or only "
+                "where TEST_TMPDIR is unset")
+    return problems, baselined
 
 
 SANITIZER_OPT_OUTS = frozenset({"no_asan", "no_tsan", "no_macos_sanitizer"})
@@ -2284,8 +2538,13 @@ def main():
             return f.read()
 
     problems, stats = check(files, read)
-    pid_port_problems, test_sources = check_pid_ports(files, read)
+    test_build_files = _test_build_files(files, read)
+    pid_port_problems, test_sources = check_pid_ports(
+        files, read, test_build_files=test_build_files)
     problems += pid_port_problems
+    pid_name_problems, baselined_names = check_pid_names(
+        files, read, test_build_files=test_build_files)
+    problems += pid_name_problems
     sanitizer_problems, opt_outs = check_sanitizer_reasons(files, read)
     problems += sanitizer_problems
     for problem in problems:
@@ -2296,7 +2555,8 @@ def main():
         f"testing-rules: {stats['perf']} perf target(s) host-qualified, "
         f"{stats['e2e']} e2e/soak target(s) preserve failure artifacts, "
         f"{test_sources} test source(s) hold no pid arithmetic of the "
-        f"shapes it reads, "
+        f"shapes it reads, {baselined_names} pid-derived shared name(s) "
+        f"in {PID_NAME_BASELINE} and none new, "
         f"{opt_outs} sanitizer opt-out(s) give their reason"
     )
     return 0

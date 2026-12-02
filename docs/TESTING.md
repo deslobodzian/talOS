@@ -289,7 +289,15 @@ Where RULES.md 12 is read too broadly or too narrowly:
    `/proc/self/stat`, `/proc/self/status` or the `/proc/self` link; a line
    computing with a pid for another reason is listed with that reason in
    `tools/pid_arithmetic_exemptions.txt`; a pid that reaches a number
-   through another call or another file is review]**
+   through another call or another file is review]** A name built from a
+   pid collides the same way once it leaves the run's `TEST_TMPDIR`: a
+   test does not set `TALOS_SHM_NAMESPACE` from one (`TEST_TMPDIR` already
+   isolates the run) nor name a path in `/tmp` or `/dev/shm` after one,
+   except in a function that names `TEST_TMPDIR`, as the fallback for a
+   run outside Bazel. **[enforced, observing: `tools/check_testing_rules.py`
+   finds such a name (Python, C-family and shell; through variables of the
+   same file) and fails on a file whose count differs from its line in
+   `tools/pid_name_baseline.txt`, today's hits]**
 5. **Randomness is seeded and printed**, settable from the environment
    (`TALOS_SOAK_SEED`).
 6. **A wall-clock bound comes from a requirement.** A perf test or timed e2e
