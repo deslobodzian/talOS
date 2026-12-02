@@ -1,10 +1,7 @@
-"""Tests for sim.sh --config and failed-build diagnostics.
+"""Tests for sim.sh --config, failed-build diagnostics and its stops.
 
-sim.sh runs from a copy at the root of a scratch workspace, with a `bazel`
-on PATH that runs the real manifest check (//tools:sync_manifest --check)
-and a resolver stub that stops sim.sh right after it (or stubs a failing
-build into a test-local TALOS_SIM_LOG_DIR), so no simulation starts and
-nothing is written outside the workspace.
+Each runs sim.sh in sim_sh_test_support's scratch workspace. The cases that
+wait on sim.sh's real-time stop are //tools:sim_sh_stop_test's.
 """
 
 import glob
@@ -15,138 +12,13 @@ import shutil
 import signal
 import socket
 import subprocess
-import sys
-import tempfile
-import time
 import unittest
 
-from python.runfiles import runfiles
-
-from tools import sharded_test_loader, sync_manifest
-
-CONFIG = "bot/robot.toml"
-ROBOT = """\
-[robot]
-name = "bot"
-
-[subsystems.arm]
-node = "//bot:node"
-
-[subsystems.arm.motors.arm_motor]
-can_id = 1
-"""
+from tools import sharded_test_loader
+from tools.sim_sh_test_support import CONFIG, ROBOT, SimShTestCase, put
 
 
-# The shell sim.sh's stop is tested under. macOS's own bash is 3.2, which is
-# what `#!/usr/bin/env bash` finds on a Mac with no other bash installed and
-# what Bazel's strict action environment runs; it handles a trapped signal
-# differently from bash 5 (the case below), so that case names it rather
-# than taking whichever bash is first on PATH.
-STOP_BASH = "/bin/bash" if sys.platform == "darwin" else "bash"
-
-
-def signal_at_output(proc, marker, signum):
-    """Sends `signum` to `proc` the moment `marker` appears on its stdout.
-
-    Returns (the output read so far, whether the marker appeared before
-    stdout ended). It spins on a non-blocking read rather than sleeping in
-    one, so the signal follows the write of `marker` by microseconds: it
-    arrives while the script is between that write and its next command.
-    """
-    fd = proc.stdout.fileno()
-    os.set_blocking(fd, False)
-    seen = b""
-    try:
-        while marker not in seen:
-            try:
-                chunk = os.read(fd, 4096)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                return seen.decode(errors="replace"), False
-            seen += chunk
-        # Not Popen.send_signal: it polls the child first, a system call
-        # the script would run on through.
-        os.kill(proc.pid, signum)
-    finally:
-        os.set_blocking(fd, True)
-    return seen.decode(errors="replace"), True
-
-
-def put(path, text, mode=None):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
-    if mode is not None:
-        os.chmod(path, mode)
-
-
-class SimShConfigTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls._runfiles = runfiles.Create()
-        cls._sim_src = cls._runfiles.Rlocation("_main/sim.sh")
-        cls._manifest_rel = sync_manifest.manifest_path(CONFIG)
-        # Generate the current manifest once per shard rather than spawning
-        # the C++ resolver in every test's setUp().
-        with tempfile.TemporaryDirectory() as tmpl:
-            put(os.path.join(tmpl, "bot", "BUILD"), "")
-            put(os.path.join(tmpl, CONFIG), ROBOT)
-            sync_manifest.write(tmpl, CONFIG)
-            with open(os.path.join(tmpl, cls._manifest_rel),
-                      encoding="utf-8") as f:
-                cls._manifest_text = f.read()
-
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.tmp = os.path.realpath(tmp.name)
-        self.root = os.path.join(self.tmp, "ws")
-        self.sim = os.path.join(self.root, "sim.sh")
-        os.makedirs(self.root)
-        shutil.copy(self._sim_src, self.sim)
-        put(os.path.join(self.root, "bot", "BUILD"), "")
-        put(os.path.join(self.root, CONFIG), ROBOT)
-        put(os.path.join(self.root, self._manifest_rel), self._manifest_text)
-        os.makedirs(os.path.join(self.root, "sub"))
-
-        self.log = os.path.join(self.tmp, "checked")
-        check = ("import sys; from tools import sync_manifest; "
-                 "sys.exit(sync_manifest.main(sys.argv[1:]))")
-        bin_dir = os.path.join(self.tmp, "bin")
-        put(os.path.join(bin_dir, "bazel"),
-            "#!/bin/sh\n"
-            '[ "$1" = run ] || { echo "bazel stub: $*" >&2; exit 97; }\n'
-            'while [ "$1" != -- ]; do shift; done; shift\n'
-            f'printf "%s\\n" "$*" >> {shlex.quote(self.log)}\n'
-            f"BUILD_WORKSPACE_DIRECTORY={shlex.quote(self.root)} "
-            f"PYTHONPATH={shlex.quote(os.pathsep.join(sys.path[1:]))} "
-            f'exec {shlex.quote(sys.executable)} -c {shlex.quote(check)} "$@"\n',
-            0o755)
-        put(os.path.join(self.root, "bazel-bin", "talOS", "configuration",
-                         "resolve"),
-            '#!/bin/sh\necho "resolver stub: stop here" >&2\nexit 1\n',
-            0o755)
-        self.env = dict(os.environ, **self._runfiles.EnvVars())
-        self.env["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
-        self.env.pop("BUILD_WORKSPACE_DIRECTORY", None)
-
-    def run_sim(self, config, cwd):
-        """sim.sh --config `config` from `cwd`: (exit status, output, the
-        configs the manifest check was run on)."""
-        if os.path.exists(self.log):
-            os.remove(self.log)
-        proc = subprocess.run(
-            ["bash", self.sim, "--config", config, "--sim-gateway",
-             "--no-studio"],
-            cwd=cwd, env=dict(self.env, PWD=cwd), capture_output=True,
-            text=True, timeout=60)
-        checked = []
-        if os.path.exists(self.log):
-            with open(self.log, encoding="utf-8") as f:
-                checked = f.read().split()
-        return proc.returncode, proc.stdout + proc.stderr, checked
-
+class SimShConfigTest(SimShTestCase):
     # REQ-DEV-23
     def test_a_config_path_names_one_file_in_the_repository(self):
         # Relative to the root or the caller's directory, or absolute: the
@@ -651,25 +523,6 @@ class SimShConfigTest(unittest.TestCase):
     def test_sigint_during_wpilib_wait_exits_130(self):
         self._assert_signal_during_wpilib_wait_exits(signal.SIGINT, 130)
 
-    def _setup_fast_stubs(self, effective=None):
-        resolved = json.dumps({
-            "nodes": ["//bot:node"],
-            "effective": effective or {
-                "robot": {"sim_gateway": "//talOS/simulation:sim_gateway"},
-                "studio": {},
-            },
-        })
-        put(os.path.join(self.root, "bazel-bin", "talOS", "configuration",
-                         "resolve"),
-            f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(resolved)}\n",
-            0o755)
-        bin_dir = os.path.join(self.tmp, "bin")
-        put(os.path.join(bin_dir, "bazel"),
-            '#!/bin/sh\n[ "$1" = run ] || [ "$1" = build ] && exit 0\n'
-            'echo "bazel stub: $*" >&2; exit 97\n',
-            0o755)
-        return bin_dir
-
     # REQ-DEV-05, REQ-OPS-08
     def test_clean_launcher_exit_skips_cleanup_sleep(self):
         bin_dir = self._setup_fast_stubs()
@@ -712,107 +565,6 @@ class SimShConfigTest(unittest.TestCase):
             os.path.exists(post_sleep_log),
             "cleanup() should not sleep after the launcher already exited",
         )
-
-    # REQ-DEV-05, REQ-OPS-03, REQ-OPS-06, REQ-OPS-08
-    def test_sigterm_allows_launcher_its_full_stop_time(self):
-        # The launcher's orderly stop gives hardware_node kBridgeStopTimeout
-        # (0.5 s) and then the other members kStopTimeout (2 s) before it
-        # kills them and writes manifest.json (talOS/launcher/launcher.h), so
-        # sim.sh must wait at least 2.5 s after its SIGTERM before SIGKILL.
-        # The stub stops in that bound less one 0.1 s sim.sh poll: a grace
-        # shorter than the launcher's bound kills it first, while sim.sh's
-        # 5 s grace leaves it 2.6 s.
-        #
-        # The SIGTERM is sent the moment sim.sh prints its last line, so it
-        # arrives just before sim.sh starts waiting on the launcher. bash 3.2
-        # runs the trap of a signal that arrives there only when that wait
-        # returns: a sim.sh that blocks in one `wait` on the launcher never
-        # signals it, and exits when the launcher does (the stub's 30 s).
-        stop_s = 0.5 + 2.0 - 0.1
-        self._setup_fast_stubs()
-        clean_marker = os.path.join(self.tmp, "launcher_clean_shutdown")
-        put(os.path.join(self.root, "bazel-bin", "talOS", "launcher",
-                         "launcher"),
-            "#!/bin/sh\n"
-            'out_dir=""\n'
-            'session_id=""\n'
-            'while [ $# -gt 0 ]; do\n'
-            '  case "$1" in\n'
-            '    --output-dir) out_dir="$2"; shift ;;\n'
-            '    --session-id) session_id="$2"; shift ;;\n'
-            '  esac\n'
-            '  shift\n'
-            'done\n'
-            'mkdir -p "$out_dir/$session_id"\n'
-            'printf "{}\\n" > "$out_dir/$session_id/graph.json"\n'
-            'sp=""\n'
-            f'trap \'[ -n "$sp" ] && kill "$sp" 2>/dev/null; '
-            f'sleep {stop_s}; echo clean > {shlex.quote(clean_marker)}; '
-            "exit 0' TERM\n"
-            'sleep 30 &\n'
-            'sp=$!\n'
-            'wait "$sp"\n',
-            0o755)
-        log_root = os.path.join(self.tmp, "sim_logs_graceful")
-        env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
-        proc = subprocess.Popen(
-            [STOP_BASH, self.sim, "--config", CONFIG, "--sim-gateway",
-             "--no-studio"],
-            cwd=self.root, env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True)
-        try:
-            seen, running = signal_at_output(
-                proc, b"running. Ctrl-C stops everything.", signal.SIGTERM)
-            if not running:
-                self.fail(f"sim.sh exited before running: {seen}")
-            rest, _ = proc.communicate(timeout=10)
-            out = seen + (rest or "")
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            self.fail("sim.sh did not exit after SIGTERM")
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-        self.assertEqual(proc.returncode, 143, out)
-        self.assertTrue(
-            os.path.exists(clean_marker),
-            f"launcher was SIGKILLed before completing a {stop_s} s "
-            f"shutdown:\n{out}",
-        )
-
-    # REQ-DEV-05, REQ-DEV-06
-    def test_wpilib_early_exit_without_failure_marker_exits_promptly(self):
-        self._setup_fast_stubs(effective={"robot": {}, "studio": {}})
-        put(os.path.join(self.root, "bazel-bin", "talOS", "launcher",
-                         "launcher"),
-            '#!/bin/sh\n[ "$1" = "--check-session-lock" ] && exit 0\nexit 0\n',
-            0o755)
-        # Prompt is counted from gradlew's exit, which the stub marks: sim.sh
-        # must leave within 5 s of it instead of waiting out the 120 s it
-        # gives the simulation to start. What sim.sh does before it starts
-        # gradlew is not this case's: on macOS the first run of each script
-        # a test has just written is scanned, one scan at a time across the
-        # host, so with other tests' stubs queued those runs alone took
-        # more than 5 s.
-        exited = os.path.join(self.tmp, "gradlew_exited")
-        put(os.path.join(self.root, "controller_processor", "rio", "gradlew"),
-            '#!/bin/sh\necho "JAVA_HOME is not set" >&2\n'
-            f'touch {shlex.quote(exited)}\nexit 1\n',
-            0o755)
-        log_root = os.path.join(self.tmp, "sim_logs_rio_early")
-        env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
-        proc = subprocess.run(
-            ["bash", self.sim, "--config", CONFIG, "--headless", "--no-studio"],
-            cwd=self.root, env=env, capture_output=True, text=True,
-            timeout=45)  # bounds a hang only
-        left = time.time()
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertLess(left - os.path.getmtime(exited), 5,
-                        proc.stdout + proc.stderr)
-        self.assertIn("JAVA_HOME is not set", proc.stderr)
-        self.assertIn("exited before starting", proc.stderr)
 
     # REQ-DEV-05, REQ-DEV-06
     def test_studio_wait_exits_promptly_when_launcher_exits_early(self):

@@ -84,7 +84,7 @@ talOS/vision/pipeline_real_clock_test.cc sleep 1 integration: the background GPU
 talOS/vision/recording/recorder_real_clock_test.cc clock 4 integration: the recorder's writer thread; 10 s deadlines only bound the waits for a failed write and for the newest pair on disk (TESTING.md §6.3)
 talOS/vision/recording/recorder_real_clock_test.cc sleep 2 integration: the writer thread signals nothing when a write fails or a pair lands, so the counters and the output directory are polled 1 ms apart
 tools/scaffold_sim_test.py clock 1 e2e: writes --schedule-start-file's time zero, read on the node clock (Poller::now) the real sim_gateway counts its schedules from (talOS/simulation/README.md)
-tools/sim_sh_test.py clock 1 fast: sim.sh on real stub processes (TODO TEST-45); one read stamps sim.sh's exit against the mtime its gradlew stub left, the 5 s bound on how promptly it leaves after gradlew's exit
+tools/sim_sh_stop_test.py clock 1 integration: sim.sh on real stub processes; one read stamps sim.sh's exit against the mtime its gradlew stub left, the 5 s bound on how promptly it leaves after gradlew's exit
 tools/test_rio_in_the_loop.py clock 9 script: CI's rio-in-the-loop job runs it; the RoboRIO program in the loop on its real clock; deadlines only bound a hang (TESTING.md §2); host_sleep_seconds checks the host did not sleep (TESTING.md §6.7), and monotonic_us reads CLOCK_MONOTONIC, the RoboRIO program's own clock, so a State's sample_us and the relay's times compare
 tools/test_rio_in_the_loop.py sleep 2 script: CI's rio-in-the-loop job runs it; the RoboRIO program in the loop on its real clock; paces process bring-up (TESTING.md §2)
 

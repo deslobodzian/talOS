@@ -241,12 +241,34 @@ py_library(
 py_test(
     name = "sim_sh_test",
     size = "small",
-    srcs = ["sim_sh_test.py"],
+    srcs = [
+        "sim_sh_test.py",
+        "sim_sh_test_support.py",
+    ],
     data = ["//:sim.sh"],
     legacy_create_init = False,
     shard_count = 4,
     deps = [
         ":sharded_test_loader",
+        ":sync_manifest_lib",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# ./sim.sh's stop on the real clock, in the same stub workspace: it waits
+# about 2.4 s for a stub launcher's orderly stop after SIGTERM, and times
+# how soon it leaves after gradlew exits early (integration lane).
+py_test(
+    name = "sim_sh_stop_test",
+    size = "small",
+    srcs = [
+        "sim_sh_stop_test.py",
+        "sim_sh_test_support.py",
+    ],
+    data = ["//:sim.sh"],
+    legacy_create_init = False,
+    tags = ["integration"],
+    deps = [
         ":sync_manifest_lib",
         "@rules_python//python/runfiles",
     ],
