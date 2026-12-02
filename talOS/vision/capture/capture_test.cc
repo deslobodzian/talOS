@@ -181,6 +181,33 @@ TEST(Capture, LinuxDriverTimestampWindowHoldsToTheNanosecond) {
   }
 }
 
+// The node clock is read apart from the monotonic one and may read less than
+// the stamp's age (just after boot, or a node clock behind it). The mapped
+// time is then never negative: down to an age equal to the node reading the
+// stamp maps, to 0 at that edge; 1 ns more falls back to the readings.
+TEST(Capture, LinuxDriverTimestampNeverMapsBeforeTheNodeClocksZero) {
+  constexpr uint32_t kMonoSoe =
+      V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
+  constexpr timeval kStamp{100, 0};
+  constexpr int64_t kStampNs = 100'000'000'000LL;
+  constexpr int64_t kAgeNs = 30'000'000;
+  constexpr int64_t kDeliveryNs = kStampNs + kAgeNs;
+  {
+    const auto r =
+        ResolveV4L2Timestamp(kMonoSoe, kStamp, kDeliveryNs, kAgeNs, "rkisp1");
+    EXPECT_EQ(r.capture_time_ns, 0);
+    EXPECT_EQ(r.raw_timestamp_ns, kStampNs);
+    EXPECT_EQ(r.kind, TimestampKind::kStartOfExposure);
+  }
+  {
+    const auto r = ResolveV4L2Timestamp(kMonoSoe, kStamp, kDeliveryNs,
+                                        kAgeNs - 1, "rkisp1");
+    EXPECT_EQ(r.capture_time_ns, kAgeNs - 1);
+    EXPECT_EQ(r.raw_timestamp_ns, kDeliveryNs);
+    EXPECT_EQ(r.kind, TimestampKind::kDelivery);
+  }
+}
+
 struct FakeV4L2State {
   static constexpr uint32_t kWidth = 64;
   static constexpr uint32_t kHeight = 48;
