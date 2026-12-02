@@ -124,6 +124,8 @@ class LoopWatchdog {
   }
 
  private:
+  friend class LoopWatchdogPriority;
+
   void Run(const std::function<uint64_t()>& clock, int realtime_priority,
            std::promise<void>& requested);
   void RunReporter();
@@ -143,6 +145,15 @@ class LoopWatchdog {
   std::atomic<uint64_t> stalls_{0};
 
   std::atomic<int> held_priority_{0};
+  // The watchdog thread's realtime request for itself (true when granted)
+  // and its read-back of the SCHED_FIFO priority the kernel then holds for
+  // it (0 for none), both made once by Run before it lets Start return. Empty:
+  // frc::SetCurrentThreadPriority(true, priority), and the kernel's
+  // sched_getscheduler and sched_getparam (0 off Linux). phoenixTest sets
+  // them: on the desktop the simulated HAL never asks the kernel, so neither
+  // a refusal nor a grant can happen there.
+  std::function<bool(int priority)> request_priority_;
+  std::function<int()> read_held_priority_;
   std::atomic<bool> stop_{false};
   std::thread thread_;
 
