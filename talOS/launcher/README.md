@@ -9,7 +9,8 @@ Architecture and configuration invariants live in
 
 **Phase one asks.** Every binary in the config is run with `--describe`, up
 to one probe per hardware thread at a time, so the roster takes about as long
-as its slowest probe (graph readers, described again, as long as theirs). A node
+as its slowest probe (graph readers, described again, as long as theirs; the
+[Studio bridge](#studio-bridge)'s is waited for at most 1 s past the others). A node
 given that flag builds itself on a `SimulatedEventLoop`, prints the manifest its
 constructor registered as JSON, and exits zero. The simulated loop's channels
 live inside the process, so this touches no shared memory, no hardware and no
@@ -190,7 +191,11 @@ that builds them, `bazel build` of their labels (in a bundle, it says the
 bundle lacks them); it is an error unless every one of them is non-critical.
 The [Studio bridge](#studio-bridge) is neither: a probe of it that does not
 answer, its binary missing or not, is one warning of its own (with the same
-build command or bundle note), and the session runs without it.
+build command or bundle note), and the session runs without it. Its probe
+runs beside the others but does not hold the roster: one still running 1 s
+(`kStudioProbeGrace`) after every other member's first probe has returned is
+killed and counts as not answering (`no answer within 1000 ms of the other
+members' probes`), and it is never described a second time with the graph.
 `--describe-timeout-ms MS` sets the per-binary deadline. A binary that cannot
 be run at all is reported with the step and errno that stopped it, as a spawn
 is ([restarts](#restarts)): `did not answer --describe (execv <path>: Exec
@@ -531,8 +536,11 @@ The bridge is the one roster member supervised differently (`StudioBridge` in
 `studio_bridge.h`); it waits for the telemetry segment itself (see the
 [bridge README](../../studio/bridge/README.md#publisher-and-serving-constraints)).
 It is an observer: its spawns, exits, liveness kills, restarts and final
-give-up never start, stop, restart or delay another member, and never change
-the launcher's exit status. Its first run spawns with the nodes, and it claims
+give-up never start, stop or restart another member, and never change the
+launcher's exit status. They delay the others only by its probe, at most 1 s
+past theirs ([when a binary does not answer](#when-a-binary-does-not-answer)),
+and by its own spawns: each, like every member's restart, is one fork and
+exec on the supervision thread, which returns once the child has exec'd. Its first run spawns with the nodes, and it claims
 a live registry row (observer tier, updating `heartbeat_monotonic_ns` and
 `dispatch_count` on every loop pass, at least every 250 ms). The launcher
 watches that row with `RunLiveness` (1 s period, `kStudioBridgePeriod`, with
@@ -544,8 +552,8 @@ session is not stopping is a failure, exit 0 included (a server that ends
 before the stop has failed), and so is a spawn that fails; each is restarted
 on a non-critical member's schedule ([restarts](#restarts)): 50 ms, doubling
 to 1 s, at most `max_restarts` starts (default 5) in any restart window
-(default 60 s), inside the supervision loop, so a restart never delays the
-session, another member or the `--duration-s` deadline. Each restart prints
+(default 60 s), inside the supervision loop, so a restart's backoff never
+delays the session, another member or the `--duration-s` deadline. Each restart prints
 the line a node's does:
 
     [launcher] studio_bridge exited (signal 11 SIGSEGV); restart 1 in 50 ms

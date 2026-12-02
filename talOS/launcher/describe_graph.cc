@@ -17,6 +17,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -814,7 +815,7 @@ std::vector<naming::Diagnostic> DescribeGraph(
 
   std::vector<naming::Diagnostic> probe_findings;
   const auto probe = [&](const NodeSpec& spec, NodeDescription& described,
-                         const std::string& graph_path) {
+                         const std::string& graph_path, int probe_stop_fd) {
     // A node whose topics depend on its configuration must describe the
     // configuration this session will use.
     std::vector<std::string> args{spec.binary_path, "--describe", "--config",
@@ -831,7 +832,7 @@ std::vector<naming::Diagnostic> DescribeGraph(
           args, std::chrono::milliseconds{options.describe_timeout_ms},
           described.declared, described.error,
           injected == options.probe_spawn_failures.end() ? 0 : injected->second,
-          stop_fd);
+          probe_stop_fd);
     } catch (const std::exception& e) {
       described.answered = false;
       described.error = e.what();
@@ -854,8 +855,79 @@ std::vector<naming::Diagnostic> DescribeGraph(
       described.error = "no binary at " + spec.binary_path;
     }
   }
-  ForEachInParallel(specs.size(),
-                    [&](std::size_t i) { probe(specs[i], out[i], ""); });
+  // The Studio bridge, an observer, is probed beside the roster but not
+  // joined with it (REQ-OPS-30): once the other first probes have returned,
+  // its own is waited for at most kStudioProbeGrace, then cut short through
+  // a stop pipe of its own, and it is left out like any probe that did not
+  // answer. A launch stop cuts it short at once.
+  std::vector<std::size_t> roster;
+  std::optional<std::size_t> studio;
+  for (std::size_t i = 0; i < specs.size(); ++i) {
+    if (!studio && specs[i].studio_bridge && !out[i].missing) {
+      studio = i;
+    } else {
+      roster.push_back(i);
+    }
+  }
+  int cut[2] = {-1, -1};
+  int done[2] = {-1, -1};
+  std::thread studio_probe;
+  if (studio) {
+    bool piped = false;
+    {
+      // No probe has spawned yet, but a spawn's pipes are made under it.
+      const std::lock_guard<std::mutex> spawning{SpawnMutex()};
+      piped = CloseOnExecPipe(cut) && CloseOnExecPipe(done);
+    }
+    if (piped) {
+      try {
+        studio_probe = std::thread{[&, index = *studio] {
+          probe(specs[index], out[index], "", cut[0]);
+          const char byte = 0;
+          while (::write(done[1], &byte, 1) < 0 && errno == EINTR) {
+          }
+        }};
+      } catch (const std::system_error&) {
+      }
+    }
+    if (!studio_probe.joinable()) {
+      // No pipe or thread: probed with the roster, as any member is.
+      roster.push_back(*studio);
+      studio.reset();
+    }
+  }
+  ForEachInParallel(roster.size(), [&](std::size_t k) {
+    probe(specs[roster[k]], out[roster[k]], "", stop_fd);
+  });
+  if (studio_probe.joinable()) {
+    std::array<::pollfd, 2> waiting{
+        {{done[0], POLLIN, 0}, {stop_fd, POLLIN, 0}}};
+    int ready = 0;
+    do {
+      ready = ::poll(waiting.data(), waiting.size(),
+                     static_cast<int>(kStudioProbeGrace.count()));
+    } while (ready < 0 && errno == EINTR);
+    const bool answered_in_time =
+        ready > 0 && (waiting[0].revents & POLLIN) != 0;
+    if (!answered_in_time) {
+      const char byte = 0;
+      while (::write(cut[1], &byte, 1) < 0 && errno == EINTR) {
+      }
+    }
+    studio_probe.join();
+    if (!answered_in_time && !out[*studio].answered &&
+        !StopWithin(stop_fd, std::chrono::milliseconds{0})) {
+      out[*studio].error =
+          "no answer within " + std::to_string(kStudioProbeGrace.count()) +
+          " ms of the other members' probes; the probe was killed";
+    }
+  }
+  for (int& fd : cut) {
+    if (fd >= 0) ::close(fd);
+  }
+  for (int& fd : done) {
+    if (fd >= 0) ::close(fd);
+  }
   const bool any_reader =
       std::any_of(out.begin(), out.end(), [](const NodeDescription& node) {
         return node.answered && node.declared.reads_graph;
@@ -896,12 +968,16 @@ std::vector<naming::Diagnostic> DescribeGraph(
       throw std::runtime_error("cannot write the declared graph " + graph_path +
                                " (" + error + ")");
     }
+    // The Studio bridge keeps its one probe: a second, joined, could hold
+    // the roster as the first may not.
     std::vector<std::size_t> readers;
     for (std::size_t i = 0; i < specs.size(); ++i) {
-      if (out[i].answered && out[i].declared.reads_graph) readers.push_back(i);
+      if (out[i].answered && out[i].declared.reads_graph &&
+          !specs[i].studio_bridge)
+        readers.push_back(i);
     }
     ForEachInParallel(readers.size(), [&](std::size_t k) {
-      probe(specs[readers[k]], out[readers[k]], graph_path);
+      probe(specs[readers[k]], out[readers[k]], graph_path, stop_fd);
     });
   }
 

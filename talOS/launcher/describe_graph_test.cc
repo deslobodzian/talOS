@@ -891,6 +891,59 @@ TEST(DescribeGraphUnitTest, ASubsystemWhoseBinaryHasAnotherNameFailsCoverage) {
   std::filesystem::remove_all(dir);
 }
 
+// The Studio bridge, an observer, does not hold the roster's start on its
+// probe: one that has not answered kStudioProbeGrace after the other
+// members' probes is killed and left out (its one warning), long before the
+// describe deadline every other probe gets, while the members are
+// described. One that answers in time is described like any member.
+// REQ-OPS-30
+TEST(DescribeGraphUnitTest, AHungStudioProbeDoesNotHoldTheRoster) {
+  const std::filesystem::path dir =
+      std::filesystem::path{::testing::TempDir()} / "describe_graph_studio";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  NodeSpec alpha = StubSpec(
+      "alpha", "//example/alpha:node",
+      DescribingStubAt(dir, "alpha.sh", "alpha", "//example/alpha:node"));
+  NodeSpec hung = StubSpec(
+      std::string{kStudioBridgeName}, "//studio/bridge:studio_bridge",
+      DescribingStubAt(dir, "hung.sh", "studio_bridge",
+                       "//studio/bridge:studio_bridge", "exec sleep 600\n"));
+  hung.studio_bridge = true;
+  hung.critical = false;
+  LauncherOptions options;
+  options.output_dir = dir.string();
+  // A joined probe would answer only at this deadline, and say so.
+  options.describe_timeout_ms = 30000;
+
+  std::vector<NodeDescription> described;
+  const auto diagnostics = DescribeGraph({alpha, hung}, options, described);
+  ASSERT_EQ(described.size(), 2u);
+  EXPECT_TRUE(described[0].answered) << described[0].error;
+  EXPECT_FALSE(described[1].answered);
+  EXPECT_EQ(described[1].error.find("30000"), std::string::npos)
+      << "the roster waited out the Studio probe's deadline: "
+      << described[1].error;
+  EXPECT_NE(described[1].error.find(std::to_string(kStudioProbeGrace.count()) +
+                                    " ms"),
+            std::string::npos)
+      << described[1].error;
+  EXPECT_FALSE(naming::HasError(diagnostics));
+  EXPECT_NE(FindingAbout(diagnostics, kStudioBridgeName, "without Studio"),
+            nullptr);
+
+  NodeSpec prompt =
+      StubSpec(std::string{kStudioBridgeName}, "//studio/bridge:studio_bridge",
+               DescribingStubAt(dir, "prompt.sh", "studio_bridge",
+                                "//studio/bridge:studio_bridge"));
+  prompt.studio_bridge = true;
+  prompt.critical = false;
+  DescribeGraph({alpha, prompt}, options, described);
+  ASSERT_EQ(described.size(), 2u);
+  EXPECT_TRUE(described[1].answered) << described[1].error;
+  std::filesystem::remove_all(dir);
+}
+
 // REQ-OPS-01: ProbeDescribe refuses a probe that prints valid JSON and then
 // exits non-zero or dies by a fatal signal, clearing `out` rather than
 // keeping parsed or pre-existing fields.
