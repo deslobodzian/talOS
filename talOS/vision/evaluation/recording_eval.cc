@@ -3,6 +3,8 @@
 // well it detects and tracks. Hand-run on footage that may not be
 // redistributed; see README.md in this directory.
 
+#include "talOS/vision/evaluation/recording_eval.h"
+
 #include <time.h>
 
 #include <Eigen/Geometry>
@@ -21,7 +23,6 @@
 #include <limits>
 #include <map>
 #include <numbers>
-#include <opencv2/calib3d.hpp>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 #include <optional>
@@ -132,67 +133,18 @@ Options Parse(int argc, char** argv) {
     } else if (flag == "--fps") {
       o.fps = Numbers(value(), 1, 1, "--fps")[0];
     } else if (flag == "--intrinsics") {
-      const auto v = Numbers(value(), 4, 9, "--intrinsics");
-      CameraIntrinsics k;
-      k.fx = v[0];
-      k.fy = v[1];
-      k.cx = v[2];
-      k.cy = v[3];
-      if (v.size() > 4) k.k1 = v[4];
-      if (v.size() > 5) k.k2 = v[5];
-      if (v.size() > 6) k.p1 = v[6];
-      if (v.size() > 7) k.p2 = v[7];
-      if (v.size() > 8) k.k3 = v[8];
+      const auto k = IntrinsicsFromList(Numbers(value(), 4, 9, "--intrinsics"));
       if (!k.IsValid()) {
         Die("--intrinsics: fx, fy, cx, cy must be positive");
       }
       o.intrinsics = k;
     } else if (flag == "--photonvision-calibration") {
-      field_sim::JsonValue json;
       std::string error;
-      if (!field_sim::ParseJson(ReadFile(value()), &json, &error)) Die(error);
-      const auto* k = json.Find("cameraIntrinsics");
-      const auto* d = json.Find("distCoeffs");
-      const auto* kd = k ? k->Find("data") : nullptr;
-      const auto* dd = d ? d->Find("data") : nullptr;
-      if (!kd || kd->arr.size() != 9 || !dd || dd->arr.size() < 5) {
-        Die("--photonvision-calibration: no cameraIntrinsics/distCoeffs data");
-      }
-      for (const auto& elem : kd->arr) {
-        if (elem.type != field_sim::JsonValue::Type::kNumber ||
-            !std::isfinite(elem.number)) {
-          Die("--photonvision-calibration: non-numeric cameraIntrinsics");
-        }
-      }
-      for (const auto& elem : dd->arr) {
-        if (elem.type != field_sim::JsonValue::Type::kNumber ||
-            !std::isfinite(elem.number)) {
-          Die("--photonvision-calibration: non-numeric distCoeffs");
-        }
-      }
-      CameraIntrinsics c;
-      c.fx = kd->arr[0].number;
-      c.cx = kd->arr[2].number;
-      c.fy = kd->arr[4].number;
-      c.cy = kd->arr[5].number;
-      std::vector<double> opencv_distortion;
-      if (dd->arr.size() == 5) {
-        c.k1 = dd->arr[0].number;
-        c.k2 = dd->arr[1].number;
-        c.p1 = dd->arr[2].number;
-        c.p2 = dd->arr[3].number;
-        c.k3 = dd->arr[4].number;
-      } else {
-        // The rational model (k4..k6) is beyond the pipeline's
-        // Brown-Conrady: rectify with OpenCV instead.
-        opencv_distortion.reserve(dd->arr.size());
-        for (const auto& v : dd->arr) opencv_distortion.push_back(v.number);
-      }
-      if (!c.IsValid()) {
-        Die("--photonvision-calibration: invalid cameraIntrinsics");
-      }
-      o.intrinsics = c;
-      o.opencv_distortion = std::move(opencv_distortion);
+      auto calibration =
+          ParsePhotonVisionCalibration(ReadFile(value()), &error);
+      if (!calibration) Die(error);
+      o.intrinsics = calibration->intrinsics;
+      o.opencv_distortion = std::move(calibration->opencv_distortion);
     } else if (flag == "--opencv-distortion") {
       o.opencv_distortion = Numbers(value(), 4, 14, "--opencv-distortion");
     } else if (flag == "--hfov-deg") {
@@ -595,20 +547,9 @@ int Run(const Options& o) {
   // A fisheye recording is rectified to a pinhole image with the same K
   // before detection: the pipeline models Brown-Conrady distortion only.
   cv::Mat map1, map2;
-  if (o.equidistant) {
-    const cv::Matx33d K(k.fx, 0, k.cx, 0, k.fy, k.cy, 0, 0, 1);
-    const cv::Vec4d D((*o.equidistant)[0], (*o.equidistant)[1],
-                      (*o.equidistant)[2], (*o.equidistant)[3]);
-    cv::fisheye::initUndistortRectifyMap(K, D, cv::Matx33d::eye(), K,
-                                         cv::Size(width, height), CV_16SC2,
-                                         map1, map2);
-    k.k1 = k.k2 = k.k3 = k.p1 = k.p2 = 0;
-  } else if (!o.opencv_distortion.empty()) {
-    const cv::Matx33d K(k.fx, 0, k.cx, 0, k.fy, k.cy, 0, 0, 1);
-    cv::initUndistortRectifyMap(K, o.opencv_distortion, cv::Matx33d::eye(), K,
-                                cv::Size(width, height), CV_16SC2, map1, map2);
-    k.k1 = k.k2 = k.k3 = k.p1 = k.p2 = 0;
-  }
+  RectifyMaps(k, o.equidistant, o.opencv_distortion, width, height, &map1,
+              &map2);
+  if (!map1.empty()) k.k1 = k.k2 = k.k3 = k.p1 = k.p2 = 0;
   const bool rectify = !map1.empty();
 
   field_sim::FieldLayoutData field;
