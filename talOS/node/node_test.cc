@@ -2881,40 +2881,66 @@ can_id = 1
   }
 }
 
-// REQ-RT-19, REQ-CONTRACT-05: post-start plain subscribe, Wake::kAtDrain
-// subscribe, Wake::kOnPublish subscribe, and publish throw std::logic_error
-// before mutating watchers, Delivery/set_prompt, or loop_tier, while
-// RefuseHardwareRequest still rejects /hw/request with std::invalid_argument.
-TEST(Node, PostStartSubscribeAndPublishThrowBeforeMutatingNode) {
-  auto sim = Sim::FromToml(kRobotToml);
-  sim.add<Empty>("listener");
-  Node& node = sim.node("listener");
-  ASSERT_EQ(detail::NodeAccess::loop_tier(node), process::LoopTier::kObserver);
+// A node that opens one publisher in its constructor: the positive control
+// that a publish shows in the loop's manifest.
+struct StateWriter {
+  explicit StateWriter(Node& n) : state{n.publish<Count>("/listener/state")} {}
+  Publisher<Count> state;
+};
 
-  int drain_calls = 0;
-  int prompt_calls = 0;
+// REQ-RT-19, REQ-CONTRACT-05: after start, every subscribe (plain,
+// Wake::kAtDrain, Wake::kOnPublish), publish and publish_bytes throws, and
+// throws before it registers anything: the loop's manifest (every watcher and
+// sender, so every shared-memory segment the node would open), its delivery
+// and prompt watchers, the node's byte topics and its loop tier stay as start
+// left them. A /hw/request publish is refused there by its own reason, before
+// the open check; that the hardware-request rule refuses every spelling is
+// Node.APlainPublisherOnAHardwareRequestIsRefused's.
+TEST(Node, PostStartSubscribeAndPublishThrowBeforeMutatingNode) {
+  const auto has_sender = [](const event::Manifest& manifest,
+                             std::string_view topic) {
+    return std::ranges::any_of(manifest, [&](const event::Registration& r) {
+      return r.kind == event::SourceKind::SENDER && r.name == topic;
+    });
+  };
+  {
+    const OnOwnLoop<StateWriter> control;
+    ASSERT_TRUE(has_sender(control.loop.manifest(), "/listener/state"));
+  }
+
+  OnOwnLoop<Empty> hosted;
+  Node& node = *hosted.node;
+  ASSERT_EQ(detail::NodeAccess::loop_tier(node), process::LoopTier::kObserver);
+  const event::Manifest manifest = hosted.loop.manifest();
+  const event::Delivery delivery = hosted.loop.delivery();
+
   EXPECT_THROW((void)node.subscribe<Count>("/listener/late_plain"),
                std::logic_error);
   EXPECT_THROW((void)node.subscribe<Count>(
-                   "/listener/late_drain", [&](const Count&) { ++drain_calls; },
-                   Wake::kAtDrain),
+                   "/listener/late_drain", [](const Count&) {}, Wake::kAtDrain),
                std::logic_error);
-  EXPECT_THROW((void)node.subscribe<Count>(
-                   "/listener/late_prompt",
-                   [&](const Count&) { ++prompt_calls; }, Wake::kOnPublish),
-               std::logic_error);
+  EXPECT_THROW(
+      (void)node.subscribe<Count>(
+          "/listener/late_prompt", [](const Count&) {}, Wake::kOnPublish),
+      std::logic_error);
   EXPECT_THROW((void)node.publish<Count>("/listener/state"), std::logic_error);
   EXPECT_THROW((void)node.publish<Count>("/arm/target/auto"), std::logic_error);
-  EXPECT_EQ(detail::NodeAccess::loop_tier(node), process::LoopTier::kObserver);
-  EXPECT_THROW((void)node.publish<Count>("/hw/request/listener"),
-               std::invalid_argument);
+  EXPECT_THROW((void)node.publish_bytes("/listener/telemetry", 64),
+               std::logic_error);
+  ExpectInvalidArgumentNaming(
+      [&] { (void)node.publish<Count>("/hw/request/listener"); },
+      {"cannot publish", "devices layer's flush"});
 
-  sim.publish("/listener/late_plain", Count{1, 0});
-  sim.publish("/listener/late_drain", Count{2, 0});
-  sim.publish("/listener/late_prompt", Count{3, 0});
-  sim.step(20ms);
-  EXPECT_EQ(drain_calls, 0);
-  EXPECT_EQ(prompt_calls, 0);
+  EXPECT_EQ(hosted.loop.manifest(), manifest);
+  EXPECT_FALSE(has_sender(hosted.loop.manifest(), "/listener/state"));
+  EXPECT_EQ(hosted.loop.delivery(), delivery);
+  for (const event::Registration& source : hosted.loop.manifest()) {
+    if (source.kind == event::SourceKind::WATCHER) {
+      EXPECT_FALSE(hosted.loop.prompt(source.id)) << source.name;
+    }
+  }
+  EXPECT_TRUE(detail::NodeAccess::byte_topics(node).empty());
+  EXPECT_EQ(detail::NodeAccess::loop_tier(node), process::LoopTier::kObserver);
 }
 
 // REQ-DEV-09: HostCppNode<T> checks that the node is still open before
