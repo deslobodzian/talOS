@@ -207,6 +207,8 @@ TEST(HardwareNodeTest, ARequestPassedOverBetweenTwoReadsIsCounted) {
   EXPECT_EQ(bridge->delivery_loss().requests_skipped, 1u);
 }
 
+// REQ-OPS-20: /hw/status carries the gateway's counters, the motor fault
+// mask (a current limiter acting is no fault) and the limit masks.
 TEST(HardwareNodeTest, ReportsLatestGatewayHealthAndConfiguredMotorFaults) {
   auto cfg = config::ParseRobotConfigString(kTrustToml);
   Link link;
@@ -221,7 +223,7 @@ TEST(HardwareNodeTest, ReportsLatestGatewayHealthAndConfiguredMotorFaults) {
   state.motors[0].fault_flags = 5;
   state.motors[1].id = cfg.hardware.motors[0].id;
   state.motors[1].valid = true;
-  // REQ-OPS-20: the gateway's counters, each its own value so a swap shows.
+  // The gateway's counters, each its own value so a swap shows.
   state.counters = {.rejected_command_count = 7,
                     .neutralized_motor_count = 5,
                     .apply_failure_count = 3,
@@ -250,9 +252,9 @@ TEST(HardwareNodeTest, ReportsLatestGatewayHealthAndConfiguredMotorFaults) {
   EXPECT_EQ(node.Status(1002000).motor_fault_mask(), 0u);
   EXPECT_EQ(node.Status(1002000).motor_forward_limit_mask(), 2u);
   EXPECT_EQ(node.Status(1002000).motor_reverse_limit_mask(), 2u);
-  // REQ-OPS-20: the supply or stator current limiter engaging (FaultField
-  // bits 8 and 9), as it does for a few milliseconds on any hard acceleration,
-  // is the limit working as configured, not a fault; with a real fault bit
+  // The supply or stator current limiter engaging (FaultField bits 8 and
+  // 9), as it does for a few milliseconds on any hard acceleration, is the
+  // limit working as configured, not a fault; with a real fault bit
   // beside it the motor is faulted.
   state.motors[0].fault_flags = (1u << 8) | (1u << 9);
   state.sample_time_us++;
