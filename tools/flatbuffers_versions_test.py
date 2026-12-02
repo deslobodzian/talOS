@@ -87,7 +87,7 @@ class FlatbuffersVersionsTest(unittest.TestCase):
         cls.lock_importer, cls.lock_packages = npm_locked_versions(
             _read("STUDIO_PNPM_LOCK"))
 
-    # REQ-OPS-23: Studio decodes telemetry frames with bindings flatc made.
+    # REQ-DEV-34: Studio decodes telemetry frames with bindings flatc made.
     def test_npm_runtime_is_an_exact_pin_the_lockfile_resolves(self):
         self.assertRegex(self.npm, r"^\d+\.\d+\.\d+$",
                          "studio/package.json: pin flatbuffers exactly")
@@ -96,16 +96,16 @@ class FlatbuffersVersionsTest(unittest.TestCase):
                          "flatbuffers pin: run pnpm install")
         self.assertEqual(self.lock_packages, {self.npm})
 
-    # REQ-OPS-23: the flatc that runs is the version MODULE.bazel names,
+    # REQ-DEV-34: the flatc that runs is the version MODULE.bazel names,
     # not one an override or another module's dependency resolved.
     def test_flatc_is_module_bazel_version(self):
         self.assertEqual(self.flatc, self.module)
 
-    # REQ-OPS-23: the Python runtime runs flatc's Python bindings.
+    # REQ-DEV-34: the Python runtime runs flatc's Python bindings.
     def test_python_runtime_matches_flatc(self):
         self.assertEqual(self.python, self.flatc)
 
-    # REQ-OPS-23: Studio's runtime matches flatc, or is the recorded pair.
+    # REQ-DEV-34: Studio's runtime matches flatc, or is the recorded pair.
     def test_studio_runtime_matches_flatc_or_its_baseline(self):
         if self.npm == self.flatc:
             self.assertEqual(
