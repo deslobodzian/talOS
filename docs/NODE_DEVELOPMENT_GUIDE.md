@@ -677,7 +677,10 @@ or a follower of an invalid master) raises the hardware fault
 (`robot_enabled` false) and starts a new epoch with every output neutral,
 digital and PWM included, until feedback returns: `reset_device` on every
 motor and CAN sensor (a CAN brownout) is total loss until the restore ends.
-Inspection never refreshes
+Unlike the gateway, `SimHardware` does not resolve followers: a follower
+applies, and with `ideal_motors()` moves by, its own request rather than its
+master's mode (`oppose_master` is not modeled), so a test of a follower pair
+sets both motors as the robot would drive them. Inspection never refreshes
 freshness. With `ideal_motors()`, neutral velocity decays each tick by
 `min(1, period/tau)`, with `tau = 50 ms` for brake and `1 s` for coast;
 velocity below `0.01 rps` snaps to zero. Position continues integrating during

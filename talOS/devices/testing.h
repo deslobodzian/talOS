@@ -48,9 +48,12 @@
 // refused until a State shows valid feedback again, which clears the fault in
 // that epoch. So reset_device() on every motor and CAN sensor is total loss
 // for the two States it masks them.
-// Unlike the gateway, enabling or disabling does not start a new epoch, and
+// Unlike the gateway, enabling or disabling does not start a new epoch,
 // requests are not checked against the config id, motor limits or soft
-// limits.
+// limits, and followers are not resolved: a follower applies (and, with
+// ideal_motors(), moves by) its own request, where the gateway gives it its
+// master's mode whatever the follower was sent, and oppose_master is not
+// modeled.
 //
 // Each period it also publishes the bridge's /hw/status: the states and
 // Driver Station packets it sent, configured, and the exact simulated gateway
