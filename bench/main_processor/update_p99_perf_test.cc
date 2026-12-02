@@ -119,9 +119,12 @@ constexpr double kUpdateBudgetFraction = 0.10;
 constexpr std::size_t kWarmupTicks = 100;
 constexpr std::size_t kMeasuredTicks = 1000;
 
-// Host-qualification ceiling matching talOS/bridge/run_timing_test.cc's 25 ms
-// stall ceiling (docs/TESTING.md §6.7): an ordinary thread's 1 ms sleep
-// overrunning by 25 ms or more means the host slept or was severely starved.
+// Host-qualification ceiling matching the 25 ms stall ceiling of
+// talOS/bridge/run_timing_test.cc's
+// RunSendsHeartbeatsAndTheTimeoutNeutralOnItsOwn (docs/TESTING.md §6.7;
+// its RunKeepsRegistryProgressCurrent allows 100 ms): an ordinary thread's 1 ms
+// sleep overrunning by 25 ms or more means the host slept or was severely
+// starved.
 constexpr std::uint64_t kMaxHostStallUs = 25'000;
 
 std::string FormatUs(double us) {
