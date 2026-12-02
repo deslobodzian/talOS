@@ -76,9 +76,8 @@ struct SimTagDetection {
 };
 
 // Builds T_robot_camera from position plus intrinsic Z-Y'-X'' degrees (the
-// mount angles above). This is the same mount vocabulary as the studio
-// VisionConfig drawer, so a mount tuned in the UI means the same thing in
-// sim.
+// mount angles above): CameraMounting::FromExtrinsics with its angles given
+// in degrees.
 inline CameraMounting MountFromXyzYpr(double x, double y, double z,
                                       double yaw_deg, double pitch_deg,
                                       double roll_deg) {
