@@ -39,8 +39,8 @@ talOS/bridge/run_timing_test.cc clock 4 integration, host-qualified by StallMete
 talOS/bridge/run_timing_test.cc sleep 1 integration, host-qualified by StallMeter: samples the registry row 1 ms apart for its gaps
 talOS/events/log/log_kill_test.cc clock 2 integration: kills a writer process mid-stream and checks records committed > 100 ms before SIGKILL survived, with StallMeter host qualification (REQ-OPS-31)
 talOS/events/log/log_kill_test.cc sleep 2 integration: child paces 200 Hz records and parent polls with a 10 s hang bound before SIGKILL
-talOS/events/log/log_test.cc clock 4 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; the writer thread; Eventually's 10 s deadline only bounds a hang, and UncreatableLogFailsWithoutThrowing needs its periodic sync due
-talOS/events/log/log_test.cc sleep 6 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; the writer thread; Eventually polls 1 ms apart, and the wakeup tests (REQ-RT-21) space records and count wakeups over a real-time window
+talOS/events/log/log_real_clock_test.cc clock 4 integration: the log writer's real thread; Eventually's 10 s deadline only bounds a hang (TESTING.md §6.3), and UncreatableLogFailsWithoutThrowing needs its periodic sync due
+talOS/events/log/log_real_clock_test.cc sleep 6 integration: the log writer's real thread; Eventually polls 1 ms apart, and the wakeup tests (REQ-RT-21) space records and count wakeups over a real-time window
 talOS/events/os/poller_test.cc sleep 2 integration: real kqueue/epoll timer delivery across threads
 talOS/events/realtime_event_loop_test.cc clock 2 integration: the realtime loop on the real clock; await()'s kHangBound (10 s) deadline only bounds a hang
 talOS/events/realtime_event_loop_test.cc sleep 4 integration: the sleeps are the subject: a handler that takes 10 ms or overruns 22 ms, setup before run(), and a publisher's seeded jitter

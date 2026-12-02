@@ -78,6 +78,18 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "log_test_support",
+    testonly = True,
+    hdrs = ["log/log_test_support.h"],
+    deps = [
+        ":events_core",
+        ":events_log",
+        "//talOS/schema:identity",
+        "@googletest//:gtest",
+    ],
+)
+
 cc_test(
     name = "log_test",
     size = "small",
@@ -86,8 +98,25 @@ cc_test(
     deps = [
         ":events_log",
         ":gap_testing",
+        ":log_test_support",
         "//talOS/process",
         "//talOS/process:durable_sync",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# The log's cases that wait on the background writer's write_interval and
+# sync_interval, or on a write completing, in real time: the integration lane
+# (docs/TESTING.md §2), kept out of log_test.
+cc_test(
+    name = "log_real_clock_test",
+    size = "small",
+    srcs = ["log/log_real_clock_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":events_log",
+        ":log_test_support",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],
