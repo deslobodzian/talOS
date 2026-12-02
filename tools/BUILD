@@ -646,7 +646,8 @@ py_test(
 )
 
 # python3 tools/test_rio_in_the_loop.py: its narrowing of the bench config
-# to the subject's subsystem (subject_config), pure text in and out.
+# to the subject's subsystem (subject_config), pure text in and out, and its
+# judges of the RoboRIO program's States.
 py_test(
     name = "test_rio_in_the_loop_test",
     size = "small",

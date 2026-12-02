@@ -1269,7 +1269,12 @@ ids and buses unchanged). `--wpilib` swaps `sim_gateway` for
 `./gradlew simulateNative` in `controller_processor/rio/` and makes the same
 assertions, because both run the same `talos::hardware::Gateway`, then runs
 two more scenarios: with the Driver Station never enabled, the module must
-not move at all; and with it enabled and the wheel driven, a relay standing
+not move at all, and the program, configured and offered the node's
+commands, must take none (no State shows it enabled or a command in force,
+and its last accepted command sequence never moves: the node flushes only
+neutral while disabled, so this, read from the program's States at a relay
+in front of the bridge, is what judges the program's own gate); and with it
+enabled and the wheel driven, a relay standing
 in for the main processor's socket cuts the link at once (the
 main-processor processes then stop cleanly; nothing they send past the cut
 reaches the RoboRIO), and the RoboRIO program alone must neutralize every

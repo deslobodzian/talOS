@@ -6,7 +6,9 @@ settings. subject_config narrows the bench config to the subject's
 subsystem by text; it must keep every robot table, and refuse a table it
 does not know rather than drop it unseen. Each scenario's RoboRIO program
 must start unconfigured: one that restored a saved configuration enables on
-it and refuses the bridge's push of another, so the run is refused.
+it and refuses the bridge's push of another, so the run is refused. The
+judges of the RoboRIO program's States fail on the readings a program
+without its own Driver Station gate would give.
 """
 
 import os
@@ -132,6 +134,49 @@ class RotationsAndSilenceJudgmentTest(unittest.TestCase):
             with self.subTest(label=label), self.assertRaises(RuntimeError):
                 rio.judge_silence(base_states + [extra], commands,
                                   timeout_us=100_000, status_hz=200)
+
+
+def gate_state(sequence, arrival, flags, last_command=0, rejected=0,
+               sample_us=None, motors=((1, True, 0.0, 0.0),)):
+    """A decoded State as the relay records it."""
+    return {
+        "sequence": sequence, "arrival": arrival,
+        "sample_us": sequence * 5_000 if sample_us is None else sample_us,
+        "epoch": 1, "flags": flags, "last_command_sequence": last_command,
+        "motors": list(motors), "digital_outputs": [], "pwm_outputs": [],
+        "apply_failures": 0, "resets": 0, "rejected": rejected,
+    }
+
+
+class NeverEnabledJudgmentTest(unittest.TestCase):
+    # REQ-DEV-06, REQ-SAFE-18: a RoboRIO program whose Driver Station never
+    # enabled takes no command. The node flushes only neutral then, so this
+    # is the one reading that a program ignoring its own gate changes.
+    def test_a_command_taken_while_disabled_fails_the_run(self):
+        configured = rio.FLAG_CONFIGURED
+        states = [gate_state(1, 1, 0), gate_state(2, 3, configured),
+                  gate_state(3, 6, configured)]
+        commands = [(2, 1), (4, 2), (5, 3)]
+        measured = rio.judge_never_enabled(states, commands)
+        self.assertEqual(measured["offered"], 2)
+
+        for label, taken in (
+                ("accepted", gate_state(4, 7, configured, last_command=3)),
+                ("in force", gate_state(4, 7, configured |
+                                        rio.FLAG_COMMAND_ACTIVE)),
+                ("enabled", gate_state(4, 7, configured | rio.FLAG_ENABLED))):
+            with self.subTest(label=label), \
+                    self.assertRaisesRegex(RuntimeError, "while disabled"):
+                rio.judge_never_enabled(states + [taken], commands)
+
+    # REQ-DEV-06: a refusal proves nothing before the push lands or with
+    # nothing offered after it.
+    def test_needs_a_configured_program_offered_commands(self):
+        with self.assertRaisesRegex(RuntimeError, "never landed"):
+            rio.judge_never_enabled([gate_state(1, 1, 0)], [(2, 1)])
+        with self.assertRaisesRegex(RuntimeError, "no command reached"):
+            rio.judge_never_enabled(
+                [gate_state(1, 5, rio.FLAG_CONFIGURED)], [(2, 1), (4, 2)])
 
 
 class NothingRestoredTest(unittest.TestCase):

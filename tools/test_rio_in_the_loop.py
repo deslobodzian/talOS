@@ -15,7 +15,10 @@ The second one is the real RoboRIO program. It is slower to start, because it
 goes through Gradle, but it exercises the actual `Robot` loop and the actual
 Driver Station enable path, so it also runs two scenarios that the
 stand-alone gateway cannot: with the Driver Station never enabled, the
-module must not move at all; and with the Driver Station still enabled and
+module must not move at all and the RoboRIO program, configured and offered
+the node's commands, must take none of them (its own Driver Station gate,
+judged from its States at a relay in front of the bridge); and with the
+Driver Station still enabled and
 the wheel driven, the main processor falls silent at once, and the RoboRIO
 program alone must neutralize every output on its first tick at or past the
 command's expiry (REQ-SAFE-16, REQ-SAFE-17, REQ-SAFE-18), judged from its
@@ -653,14 +656,14 @@ def decode_state(payload):
     for _ in range(pwm_count):
         pwm_outputs.append(PWM_SAMPLE.unpack_from(payload, offset))
         offset += PWM_SAMPLE.size
-    _rejected, _neutralized, apply_failures, resets = COUNTERS.unpack_from(
+    rejected, _neutralized, apply_failures, resets = COUNTERS.unpack_from(
         payload, len(payload) - COUNTERS.size)
     return {
         "sequence": sequence, "sample_us": sample_us, "epoch": epoch,
         "flags": flags, "last_command_sequence": last_command_sequence,
         "motors": motors, "digital_outputs": digital_outputs,
         "pwm_outputs": pwm_outputs, "apply_failures": apply_failures,
-        "resets": resets,
+        "resets": resets, "rejected": rejected,
     }
 
 
@@ -688,7 +691,10 @@ class Relay:
 
     It holds 127.0.0.1:5803, where the RoboRIO program sends, and relays
     every datagram both ways between it and a bridge started on other
-    ports, recording each State it receives and each command it forwards.
+    ports, recording each State it receives and each command it forwards,
+    each with its arrival: its place among the frames the relay saw, both
+    ways. A command that arrives after a State reaches the RoboRIO program
+    after the tick that sent that State.
     The cut (`wait(..., cut=True)`) is the main processor dying: from then
     on nothing crosses the relay in either direction, and it only listens. Its
     sends keep leaving without an error, as they would towards a powered-off
@@ -715,8 +721,11 @@ class Relay:
         self.condition = threading.Condition()
         self.forwarding = True
         self.forwarded_after_cut = 0
+        self.arrivals = 0
         self.states = []
         self.commands = {}
+        # (arrival, frame sequence) of every forwarded command, in order.
+        self.command_arrivals = []
         self.driver_station_after_cut = 0
         self.error = None
         self.stopping = threading.Event()
@@ -755,8 +764,11 @@ class Relay:
             if frame is None:
                 return
             frame_type, _sequence, payload = frame
+            self.arrivals += 1
             if frame_type == STATE_FRAME:
-                self.states.append(decode_state(payload))
+                state = decode_state(payload)
+                state["arrival"] = self.arrivals
+                self.states.append(state)
                 self.condition.notify_all()
             elif frame_type == DRIVER_STATION_FRAME and not self.forwarding:
                 self.driver_station_after_cut += 1
@@ -766,8 +778,11 @@ class Relay:
             if not self.forwarding:
                 return
             frame = decode_frame(data)
-            if frame is not None and frame[0] == COMMAND_FRAME:
-                self.commands[frame[1]] = decode_command(frame[2])
+            if frame is not None:
+                self.arrivals += 1
+                if frame[0] == COMMAND_FRAME:
+                    self.commands[frame[1]] = decode_command(frame[2])
+                    self.command_arrivals.append((self.arrivals, frame[1]))
             self._send(self.robot_side, data, 5802)
 
     def _send(self, sock, data, port):
@@ -780,6 +795,11 @@ class Relay:
             sock.sendto(data, ("127.0.0.1", port))
         except OSError:
             pass  # nobody bound there yet: the datagram is lost, as on a link
+
+    def link(self):
+        """The bridge's arguments that put this relay in front of it."""
+        return ["--remote", "127.0.0.1", "--remote-port", str(self.relay_port),
+                "--local-port", str(self.bridge_port)]
 
     def wait(self, predicate, what, exited, cut=False):
         """Wait for predicate() over the recorded traffic, under the lock.
@@ -891,29 +911,81 @@ def run_driving_scenario(root, wpilib, output_root):
     return output
 
 
+def judge_never_enabled(states, command_arrivals):
+    """Judge the States of a RoboRIO program whose Driver Station never
+    enabled, while the bridge forwarded the node's requests to it.
+
+    The node's devices flush sends neutral while the robot is disabled, so a
+    wheel that does not move says nothing of the RoboRIO program. Its own
+    gate decides whether it takes a command at all: the gateway, ticked
+    disabled (SocketLinkTick.h, driver_station::GatewayEnabled), refuses
+    every command, so no State reports the gateway enabled or a command in
+    force, and the last accepted command sequence never moves. The
+    configuration push must have landed, and commands must have reached the
+    configured program after it, or a refusal proves nothing. Returns the
+    measurements.
+    """
+    configured = [s for s in states if s["flags"] & FLAG_CONFIGURED]
+    if not configured:
+        raise RuntimeError("no State showed the RoboRIO program configured: "
+                           "the bridge's push never landed, so a refused "
+                           "command proves nothing")
+    offered = sum(1 for arrival, _ in command_arrivals
+                  if arrival > configured[0]["arrival"])
+    if offered == 0:
+        raise RuntimeError("no command reached the RoboRIO program after it "
+                           "was configured")
+    first = states[0]["last_command_sequence"]
+    for s in states:
+        if (s["flags"] & (FLAG_ENABLED | FLAG_COMMAND_ACTIVE) or
+                s["last_command_sequence"] != first):
+            raise RuntimeError(
+                f"State {s['sequence']} of a RoboRIO program whose Driver "
+                f"Station never enabled has flags {s['flags']:#x} and last "
+                f"command {s['last_command_sequence']} (first {first}): it "
+                f"took a command while disabled")
+    return {"offered": offered, "states": len(states),
+            "rejected": states[-1]["rejected"]}
+
+
 def run_disabled_scenario(root, output_root):
     """The same drive request, with the Driver Station never enabled.
 
-    Runs against the WPILib RoboRIO program, so it checks that program's own
-    Driver Station gating; sim_gateway's disabled schedules
-    (`--mode-schedule`) are covered by //talOS/simulation:sim_gateway_test.
+    Runs against the WPILib RoboRIO program and judges that program's own
+    Driver Station gate from its States, read at a relay in front of the
+    bridge (judge_never_enabled): configured and offered the node's
+    commands, it takes none. The wheel must not move either, which the
+    node's disabled flush ensures by itself. sim_gateway's disabled
+    schedules (`--mode-schedule`) are covered by
+    //talOS/simulation:sim_gateway_test.
     """
     output = Path(tempfile.mkdtemp(prefix="talos-disabled-", dir=output_root))
     config = subject_config(root / SUBJECT_CONFIG, output)
 
-    with Scenario(root, output, config, wpilib=True) as scenario:
+    with Relay() as relay, Scenario(root, output, config,
+                                    wpilib=True) as scenario:
         scenario.start_wpilib_gateway(6, enabled=False)
-        scenario.drive(output / "drive.tlog", 4, 3)
-        scenario.wait()
+        scenario.start_bridge(4, relay.link())
+        scenario.start_node(output / "drive.tlog", 3)
+        try:
+            scenario.wait()
+        finally:
+            relay.dump(output)
 
         summary = scenario.summary()
         if rotations_of(summary) != 0:
-            raise RuntimeError(
-                "A disabled robot moved: the Driver Station gate is not real")
+            raise RuntimeError("A disabled robot moved")
         if "command_active=0" not in summary:
             raise RuntimeError("A disabled robot accepted a command")
+        with relay.condition:
+            measured = judge_never_enabled(list(relay.states),
+                                           list(relay.command_arrivals))
 
         print(summary)
+        print(f"never enabled: {measured['offered']} commands reached the "
+              f"configured RoboRIO program and it took none over "
+              f"{measured['states']} States ({measured['rejected']} counted "
+              f"as rejected)")
 
     return output
 
@@ -1089,10 +1161,7 @@ def run_silent_main_processor_scenario(root, output_root):
                                     wpilib=True) as scenario:
         gateway = scenario.start_wpilib_gateway(SILENT_GATEWAY_SECONDS,
                                                 enable_when_configured=True)
-        bridge = scenario.start_bridge(
-            SILENT_MAIN_SECONDS,
-            ["--remote", "127.0.0.1", "--remote-port", str(relay.relay_port),
-             "--local-port", str(relay.bridge_port)])
+        bridge = scenario.start_bridge(SILENT_MAIN_SECONDS, relay.link())
         scenario.wait_for("simulated Driver Station: enabling", gateway,
                           [bridge])
         node, sender = scenario.start_node(
