@@ -213,20 +213,10 @@ TEST(RollerWithSensor, TransitionsApplyVoltageOnTheSameTick) {
   EXPECT_TRUE(intake.roller().driving());
   EXPECT_DOUBLE_EQ(intake.roller().output_v(), -8.0);
 
-  // kEjecting -> kIdle goes neutral on the exact tick eject_us expires.
+  // kEjecting -> kIdle (the exact tick: TimedRunEndsOnTheTickItsTimeIsUp).
   intake.Sensor("beam", false);
-  bool finished = false;
-  for (int i = 0; i < 60; ++i) {
-    intake.Drive(Command::EJECT, 5ms);
-    if (intake.roller().phase() == RollerPhase::kIdle) {
-      EXPECT_FALSE(intake.roller().driving());
-      EXPECT_DOUBLE_EQ(intake.roller().output_v(), 0.0);
-      finished = true;
-      break;
-    }
-    EXPECT_DOUBLE_EQ(intake.roller().output_v(), -8.0);
-  }
-  EXPECT_TRUE(finished);
+  intake.Drive(Command::EJECT, 200ms);
+  ASSERT_EQ(intake.roller().phase(), RollerPhase::kIdle);
 
   // kIdle with a piece already present enters kHolding without pulsing
   // intake_v.
@@ -239,6 +229,38 @@ TEST(RollerWithSensor, TransitionsApplyVoltageOnTheSameTick) {
   intake.Drive(Command::INTAKE, 5ms);
   EXPECT_EQ(intake.roller().phase(), RollerPhase::kHolding);
   EXPECT_DOUBLE_EQ(intake.roller().output_v(), 1.0);
+}
+
+// A timed run drives its voltage until its time is up and is neutral on the
+// tick it is: at 5 ms ticks an eject (eject_us 200 ms) drives on the tick it
+// starts and the 39 after it, and the 40th, exactly eject_us later, is
+// neutral; a feed (feed_us 100 ms) likewise ends on the 20th.
+// REQ-SAFE-38
+TEST(RollerWithSensor, TimedRunEndsOnTheTickItsTimeIsUp) {
+  struct Row {
+    Command command;
+    RollerPhase phase;
+    double volts;
+    int ticks;
+  };
+  for (const Row& row : {Row{Command::EJECT, RollerPhase::kEjecting, -8.0, 40},
+                         Row{Command::FEED, RollerPhase::kFeeding, 10.0, 20}}) {
+    SCOPED_TRACE(static_cast<int>(row.command));
+    Rig intake{"intake"};
+    intake.Start();
+    intake.Drive(row.command, 5ms);  // idle_runs: the run starts from kIdle
+    ASSERT_EQ(intake.roller().phase(), row.phase);
+    for (int tick = 1; tick < row.ticks; ++tick) {
+      intake.Drive(row.command, 5ms);
+      ASSERT_EQ(intake.roller().phase(), row.phase) << "tick " << tick;
+      ASSERT_EQ(intake.Applied().mode, Mode::kVoltage) << "tick " << tick;
+      ASSERT_DOUBLE_EQ(intake.Applied().demand, row.volts) << "tick " << tick;
+    }
+    intake.Drive(row.command, 5ms);
+    EXPECT_EQ(intake.roller().phase(), RollerPhase::kIdle);
+    EXPECT_FALSE(intake.roller().driving());
+    EXPECT_EQ(intake.Applied().mode, Mode::kNeutral);
+  }
 }
 
 // An eject or feed asked while intaking with no piece (an unjam) leaves
