@@ -1976,6 +1976,7 @@ class PhoenixBackendWatchdog : public ::testing::Test {
 // The loop watchdog's neutral, from its own thread: while a configure holds
 // the device lists it touches nothing and says so; otherwise every TalonFX
 // takes NeutralOut, DIO goes false and PWM disabled.
+// REQ-SAFE-25
 TEST_F(PhoenixBackendWatchdog, NeutralizesEveryOutputUnlessAConfigureHoldsIt) {
   EnsureHal();
   EnabledDs ds;

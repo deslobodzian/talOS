@@ -40,7 +40,6 @@ std::vector<uint64_t> TickStarts(const std::vector<uint64_t>& work_us) {
 // Scenario: ticks whose work ends anywhere up to their deadline, including
 // exactly on it. Each tick must start on the original phase, one period after
 // the previous: the work's length must not drift the cadence.
-// REQ-SAFE-25
 TEST(LoopSchedule, KeepsPhaseWhileEveryTickEndsByItsDeadline) {
   const std::vector<uint64_t> work{100, 4'999, 5'000, 0, 2'500};
   const auto starts = TickStarts(work);
@@ -56,7 +55,6 @@ TEST(LoopSchedule, KeepsPhaseWhileEveryTickEndsByItsDeadline) {
 // before its next tick (at SCHED_FIFO, all a loop that overruns every tick
 // leaves the default-scheduled threads on its core); and that tick must
 // restart the period, so the phase moves.
-// REQ-SAFE-25
 TEST(LoopSchedule, AnOverrunYieldsThenRestartsThePeriod) {
   const auto starts = TickStarts({11'500, 100, 100});
   ASSERT_EQ(starts.size(), 3U);
@@ -67,7 +65,6 @@ TEST(LoopSchedule, AnOverrunYieldsThenRestartsThePeriod) {
 
 // Near UINT64_MAX, an overrun must saturate rather than wrap into the past
 // (which would make a SCHED_FIFO loop skip its yield and spin).
-// REQ-SAFE-25
 TEST(LoopSchedule, OverrunNearMaxTimestampSaturatesInsteadOfWrapping) {
   constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
   EXPECT_EQ(NextWakeUs(kMax - 2 * kOverrunSleepUs, kMax - 1), kMax);
