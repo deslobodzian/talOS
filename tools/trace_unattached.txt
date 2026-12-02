@@ -11,9 +11,6 @@ studio/tests/field_glb.test.ts REQ-DEV-42 1
 talOS/configuration/config_test.cc REQ-SAFE-26 1
 talOS/events/log/log_kill_test.cc REQ-OPS-31 1
 talOS/node/node_test.cc REQ-SAFE-14 1
-talOS/node_api/cpp_node_test.py REQ-DEV-09 1
-talOS/node_api/cpp_node_test.py REQ-RT-23 1
-talOS/node_api/node_api_test.cc REQ-SAFE-42 1
 talOS/python/api_parity_test.py REQ-CONTRACT-15 1
 talOS/python/differential_parity_test.py REQ-CONTRACT-14 1
 talOS/python/mechanisms_test.py REQ-SAFE-36 1

@@ -1,8 +1,6 @@
 """talos.cpp_node hosts an exported C++ node on the one framework in the
 process: the library's node and devices calls run in the libtalos_node image
 Python drives, not in a private copy of their own.
-
-REQ-DEV-09
 """
 
 import ctypes
@@ -89,6 +87,8 @@ def _child():
 
 class CppNodeTest(unittest.TestCase):
 
+    # REQ-DEV-09: the hosted library's node and devices code is the host's
+    # one framework image.
     def test_hosted_library_runs_on_the_host_framework(self):
         # A library linking its own copy of talOS node and devices runs those
         # copies against libtalos_node's Node: two sets of statics and of
@@ -106,6 +106,7 @@ class CppNodeTest(unittest.TestCase):
         self.assertEqual(_image(_address(production.talos_abi_version))[0],
                          framework[0])
 
+    # REQ-DEV-09
     def test_production_load_order(self):
         # A deployed Python node loads libtalos_node.so first and by path, from
         # a file other than the one the hosted library's search path reaches
@@ -131,10 +132,10 @@ class CppNodeTest(unittest.TestCase):
                                capture_output=True, text=True, check=False)
         self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
 
+    # REQ-RT-23: a hosted C++ node's update() runs no Python, so its
+    # --describe says no abi_update and the launcher's Python actuator
+    # period rule does not apply to it.
     def test_describe_reports_a_hosted_update_as_cpp(self):
-        # REQ-RT-23: a hosted C++ node's update() runs no Python, so its
-        # --describe says no abi_update and the launcher's Python actuator
-        # period rule does not apply to it.
         script = textwrap.dedent("""
             import sys, tempfile
             import talos

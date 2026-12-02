@@ -620,11 +620,14 @@ int32_t BuildRoller(TalosNode* node, void* user) {
       &r);
 }
 
+// REQ-SAFE-42: through the C ABI, a node that opted out in its factory
+// drives on robot_enabled alone, and the opt-out after construction is
+// TALOS_ERR.
 TEST_F(NodeApi, DevicesCommandOnlyWhenEnabled) {
   Roller roller;
   TalosNode* node = talos_sim_add(sim_, "roller", &BuildRoller, &roller);
   ASSERT_NE(node, nullptr) << talos_last_error();
-  // REQ-SAFE-42: the opt-out is the factory's alone.
+  // The opt-out is the factory's alone.
   EXPECT_EQ(talos_allow_untargeted_outputs(node), TALOS_ERR);
   TalosSimHardware* hw = talos_sim_hardware_create(sim_);
   ASSERT_NE(hw, nullptr) << talos_last_error();
