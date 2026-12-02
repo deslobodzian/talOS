@@ -90,5 +90,6 @@ talOS/mechanisms/stall_homing_sim_test.py clock 1 baseline: clock_gettime, recor
 talOS/rtms/test.cc clock 2 baseline: clock_gettime, recorded unreviewed when the lint learned it
 talOS/simulation/bench_faults_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
 talOS/simulation/sim_gateway_test.py clock 2 baseline: clock_gettime, recorded unreviewed when the lint learned it
+talOS/vision/capture/capture_test.cc clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
 tools/scaffold_sim_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
 tools/test_rio_in_the_loop.py clock 4 baseline: clock_gettime, recorded unreviewed when the lint learned it
