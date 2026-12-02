@@ -880,8 +880,10 @@ inline std::vector<Diagnostic> LintGraph(
               "two ends are spelled differently");
     } else if (topic.writers.empty() && !topic.readers.empty() &&
                IsTargetLane(topic.name)) {
+      // The readers' own policy lane, or one a remap moved a reader to (whose
+      // owner segment then names another node): either way a lane by name.
       add(Severity::WARNING, topic.name,
-          "is in the target policy of " + join(topic.readers) +
+          "is read as a target lane by " + join(topic.readers) +
               " but nothing writes it yet");
     } else if (topic.writers.empty() && !topic.readers.empty() &&
                !topic.external &&
