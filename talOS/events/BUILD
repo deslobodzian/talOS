@@ -147,10 +147,13 @@ cc_library(
     ],
 )
 
+# The kernel's timers and wakes on the real clock across threads: the
+# integration tier (docs/TESTING.md §2).
 cc_test(
     name = "poller_test",
     size = "small",
     srcs = ["os/poller_test.cc"],
+    tags = ["integration"],
     deps = [
         ":events_os",
         "@googletest//:gtest",
@@ -268,10 +271,13 @@ cc_test(
     ],
 )
 
+# The realtime loop on the real clock, its threads and its wakes: the
+# integration tier (docs/TESTING.md §2).
 cc_test(
     name = "realtime_event_loop_test",
     size = "small",
     srcs = ["realtime_event_loop_test.cc"],
+    tags = ["integration"],
     deps = [
         ":events",
         ":events_test_message",
