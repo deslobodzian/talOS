@@ -444,30 +444,17 @@ void Robot::StartCompetition() {
         .ds_buffer = ds_buffer,
         .ds_packet = ds_packet,
     };
-    talos::rio::TickSocketLink(
+    // The link, the console's gateway checks and the watchdog's beats: a
+    // pre-arm before the endpoint's tick when one is due, and the post-tick
+    // beat at the command's expiry plus two periods, or 0 with none
+    // (SocketLinkTick.h).
+    talos::rio::TickSocketLinkAndBeat(
         link_ctx, *endpoint_, *gateway_,
         [&] {
           return endpoint_->Open(IsSimulation() ? "127.0.0.1" : "0.0.0.0", 5802,
                                  companion_address, 5803);
         },
-        [&](uint64_t pre_arm_us) { watchdog_->Beat(now_us, pre_arm_us); },
-        NowNs);
-
-    // A console line for each command expiry this tick found (no State
-    // reaches the main processor when its loss caused the expiry), each
-    // changed configuration it refused while enabled, and any EAGAIN send drop
-    // (including one on an ACK send masked by a State kSocketError).
-    loop_console.ObserveGateway(*gateway_);
-    loop_console.ObserveSendWouldBlock(endpoint_->udp_stats().send_would_block);
-
-    // Refines any pre-arm deadline to the accepted command's expiry plus two
-    // periods (one for the tick that sees it and one for that tick's own work
-    // before its beat), or disarms back to 0 when no command is in force (a
-    // tick without one neutralized every output itself), so an on-time loop is
-    // never acted on.
-    const uint64_t expiry_us = gateway_->command_expiry_us();
-    watchdog_->Beat(now_us,
-                    talos::rio::WatchdogDeadlineUs(expiry_us, period_us));
+        *watchdog_, NowNs);
     // A stall report the watchdog dropped is a stall with no Driver Station
     // error: the console says so.
     loop_console.ObserveWatchdog(*watchdog_);

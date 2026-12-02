@@ -247,4 +247,38 @@ void TickSocketLink(SocketLinkTickContext& ctx, EndpointLike& endpoint,
   }
 }
 
+// TickSocketLink() with the loop watchdog (LoopWatchdog.h) beaten through it,
+// then the console's gateway and send observations, then the tick's post-tick
+// beat: Robot::StartCompetition()'s step from the Driver Station observe to
+// that beat, so SocketRetry_test.cpp drives the beat Robot.cpp makes
+// (REQ-SAFE-25). `watchdog` is a LoopWatchdog, a recorder in tests.
+template <typename EndpointLike, typename GatewayLike, typename OpenInitial,
+          typename WatchdogLike, typename NowNsFn>
+void TickSocketLinkAndBeat(SocketLinkTickContext& ctx, EndpointLike& endpoint,
+                           GatewayLike& gateway,
+                           const OpenInitial& open_initial,
+                           WatchdogLike& watchdog, const NowNsFn& now_ns) {
+  const uint64_t now_us = ctx.now_us;
+  TickSocketLink(
+      ctx, endpoint, gateway, open_initial,
+      [&](uint64_t pre_arm_us) { watchdog.Beat(now_us, pre_arm_us); }, now_ns);
+
+  // A console line for each command expiry this tick found (no State
+  // reaches the main processor when its loss caused the expiry), each
+  // changed configuration it refused while enabled, and any EAGAIN send drop
+  // (including one on an ACK send masked by a State kSocketError).
+  ctx.loop_console.ObserveGateway(gateway);
+  ctx.loop_console.ObserveSendWouldBlock(endpoint.udp_stats().send_would_block);
+
+  // Refines any pre-arm deadline to the accepted command's expiry plus two
+  // periods (one for the tick that sees it and one for that tick's own work
+  // before its beat), or disarms back to 0 when no command is in force (a
+  // tick without one neutralized every output itself), so an on-time loop is
+  // never acted on. Only once the tick's outputs were applied: a tick that
+  // stalls before here leaves the deadline last beaten (the previous tick's,
+  // or this tick's pre-arm) in force.
+  watchdog.Beat(now_us,
+                WatchdogDeadlineUs(gateway.command_expiry_us(), ctx.period_us));
+}
+
 }  // namespace talos::rio

@@ -6,17 +6,21 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "LoopConsole.h"
+#include "LoopWatchdog.h"
 #include "RioLog.h"
 #include "SocketLinkTick.h"
 #include "driver_station/driver_station.h"
@@ -762,11 +766,11 @@ struct SocketLinkHarness {
     return config;
   }
 
-  void Tick(uint64_t now_us, uint32_t ds_flags) {
+  // The tick's context, with `view` as the Driver Station it reads.
+  talos::rio::SocketLinkTickContext Context(
+      uint64_t now_us, const talos::driver_station::DriverStationData& view) {
     endpoint.current_now_us = now_us;
-    talos::driver_station::DriverStationData view{};
-    view.fms.flags = ds_flags;
-    talos::rio::SocketLinkTickContext ctx{
+    return {
         .now_us = now_us,
         .boot_id = kBootId,
         .period_us = kLoopPeriodUs,
@@ -779,12 +783,31 @@ struct SocketLinkHarness {
         .ds_buffer = ds_buffer,
         .ds_packet = ds_packet,
     };
+  }
+
+  talos::protocol::UdpStatus OpenInitial() {
+    return endpoint.Open("127.0.0.1", 0, "127.0.0.1", companion.port());
+  }
+
+  void Tick(uint64_t now_us, uint32_t ds_flags) {
+    talos::driver_station::DriverStationData view{};
+    view.fms.flags = ds_flags;
+    auto ctx = Context(now_us, view);
     talos::rio::TickSocketLink(
-        ctx, endpoint, gateway,
-        [&] {
-          return endpoint.Open("127.0.0.1", 0, "127.0.0.1", companion.port());
-        },
+        ctx, endpoint, gateway, [&] { return OpenInitial(); },
         [&](uint64_t pre_arm_us) { last_pre_arm_us = pre_arm_us; },
+        [&] { return now_us * 1000; });
+  }
+
+  // The loop's tick through its post-tick beat, as Robot.cpp runs it
+  // (TickSocketLinkAndBeat), beating `watchdog`.
+  template <typename WatchdogLike>
+  void TickAndBeat(uint64_t now_us, uint32_t ds_flags, WatchdogLike& watchdog) {
+    talos::driver_station::DriverStationData view{};
+    view.fms.flags = ds_flags;
+    auto ctx = Context(now_us, view);
+    talos::rio::TickSocketLinkAndBeat(
+        ctx, endpoint, gateway, [&] { return OpenInitial(); }, watchdog,
         [&] { return now_us * 1000; });
   }
 
@@ -1397,6 +1420,181 @@ TEST(SocketRetry, TickSocketLinkArmsTheWatchdogBeforeTheFirstApply) {
             next_us + SocketLinkHarness::kCommandTimeoutUs + 2 * kLoopPeriodUs)
       << "the first Apply() ran with the watchdog unarmed (0) or armed at "
          "another deadline";
+}
+
+// Counts the loop watchdog's neutralizations.
+class CountingWatchdogOutputs final : public talos::rio::WatchdogOutputs {
+ public:
+  bool Neutralize() override {
+    ++neutralize_calls;
+    return true;
+  }
+  void Report(std::string_view) override {}
+
+  int neutralize_calls{0};
+};
+
+// The loop watchdog as TickSocketLinkAndBeat() beats it: each beat, with the
+// backend's Apply() and Neutral() counts when it came, is passed on to a real
+// LoopWatchdog, which the test polls on its own clock as the watchdog thread
+// would.
+class RecordingWatchdog {
+ public:
+  struct Record {
+    uint64_t now_us{0};
+    uint64_t deadline_us{0};
+    int apply_calls{0};
+    int neutral_calls{0};
+  };
+
+  RecordingWatchdog(const LinkTestBackend& backend,
+                    talos::rio::LoopWatchdog& watchdog)
+      : backend_{backend}, watchdog_{watchdog} {}
+
+  void Beat(uint64_t now_us, uint64_t deadline_us) {
+    beats.push_back(
+        {now_us, deadline_us, backend_.apply_calls, backend_.neutral_calls});
+    watchdog_.Beat(now_us, deadline_us);
+  }
+
+  std::vector<Record> beats;
+
+ private:
+  const LinkTestBackend& backend_;
+  talos::rio::LoopWatchdog& watchdog_;
+};
+
+constexpr uint32_t kTeleopEnabledFlags = talos::driver_station::kDsAttached |
+                                         talos::driver_station::kEnabled |
+                                         talos::driver_station::kTeleop;
+
+// A tick beats the loop watchdog once after its outputs: the tick that
+// applied a command, at that command's expiry plus two loop periods; a tick
+// with no command in force, after its own neutral, at 0 (disarmed). Beaten
+// before the tick, the deadline is the previous command's (or a pre-arm's),
+// which a stall after this tick's Apply() outlives; never beaten, or beaten
+// 0 with a command in force, a stalled loop leaves the outputs driving.
+// REQ-SAFE-25
+TEST(SocketRetry, TickSocketLinkAndBeatBeatsOnceAfterTheTicksOutputs) {
+  SocketLinkHarness h;
+  ASSERT_NE(h.companion.port(), 0);
+  CountingWatchdogOutputs outputs;
+  talos::rio::LoopWatchdog loop_watchdog{outputs};
+  RecordingWatchdog watchdog{h.backend, loop_watchdog};
+
+  // Enabled with no command: the tick neutralizes the outputs itself, and
+  // its last beat, after that neutral, disarms the watchdog.
+  h.TickAndBeat(kStartUs, kTeleopEnabledFlags, watchdog);
+  ASSERT_TRUE(h.socket_retry.open());
+  ASSERT_FALSE(h.companion.DrainFrames().empty());
+  ASSERT_FALSE(watchdog.beats.empty());
+  EXPECT_EQ(watchdog.beats.back().now_us, kStartUs);
+  EXPECT_EQ(watchdog.beats.back().deadline_us, 0u)
+      << "a tick with no command in force left the watchdog armed";
+  EXPECT_GT(watchdog.beats.back().neutral_calls, 0)
+      << "the last beat came before the tick's own neutral";
+
+  // The next tick accepts and applies the bridge's command.
+  ASSERT_TRUE(
+      h.companion.SendCommand(h.DriveCommand(), /*sequence=*/1, kStartUs));
+  watchdog.beats.clear();
+  const uint64_t tick_us = kStartUs + kLoopPeriodUs;
+  h.TickAndBeat(tick_us, kTeleopEnabledFlags, watchdog);
+  ASSERT_TRUE(h.endpoint.drained().accepted);
+  ASSERT_EQ(h.backend.apply_calls, 1);
+  const uint64_t expiry_us = h.gateway.command_expiry_us();
+  ASSERT_NE(expiry_us, 0u);
+  ASSERT_FALSE(watchdog.beats.empty());
+  const auto after_apply =
+      std::count_if(watchdog.beats.begin(), watchdog.beats.end(),
+                    [](const RecordingWatchdog::Record& beat) {
+                      return beat.apply_calls == 1;
+                    });
+  EXPECT_EQ(after_apply, 1) << "beats after the tick's Apply()";
+  const auto& last = watchdog.beats.back();
+  EXPECT_EQ(last.apply_calls, 1) << "the last beat came before the Apply()";
+  EXPECT_EQ(last.now_us, tick_us);
+  EXPECT_EQ(last.deadline_us, expiry_us + 2 * kLoopPeriodUs);
+}
+
+// A loop stalled inside a tick's Apply() has not beaten for that tick: the
+// watchdog holds the previous tick's deadline, the expiry of the command in
+// force then plus two loop periods, and neutralizes at its first poll from
+// that deadline (within one 5 ms poll of it). The loop's next completed tick
+// beats again; the one that finds the command expired re-applies nothing
+// and disarms the watchdog, which then leaves the outputs to the loop, and
+// they drive again only on a fresh command, armed at its own deadline.
+// REQ-SAFE-25
+TEST(SocketRetry, AStalledTickBeatsNothingAndItsNextTickBeatsAgain) {
+  SocketLinkHarness h;
+  ASSERT_NE(h.companion.port(), 0);
+  CountingWatchdogOutputs outputs;
+  talos::rio::LoopWatchdog loop_watchdog{outputs};
+  RecordingWatchdog watchdog{h.backend, loop_watchdog};
+
+  // A command in force after its second tick.
+  h.TickAndBeat(kStartUs, kTeleopEnabledFlags, watchdog);
+  ASSERT_FALSE(h.companion.DrainFrames().empty());
+  ASSERT_TRUE(
+      h.companion.SendCommand(h.DriveCommand(), /*sequence=*/1, kStartUs));
+  h.TickAndBeat(kStartUs + kLoopPeriodUs, kTeleopEnabledFlags, watchdog);
+  ASSERT_EQ(h.backend.apply_calls, 1);
+  ASSERT_NE(h.gateway.command_expiry_us(), 0u);
+  const uint64_t held_deadline_us =
+      h.gateway.command_expiry_us() + 2 * kLoopPeriodUs;
+
+  // The third tick stalls inside the Apply() of the bridge's next command
+  // until the watchdog thread has polled past the held deadline.
+  ASSERT_TRUE(
+      h.companion.SendCommand(h.DriveCommand(), /*sequence=*/2, kStartUs));
+  const std::size_t beats_before_stall = watchdog.beats.size();
+  std::size_t beats_in_stall = 0;
+  int neutralized_before_deadline = -1;
+  int neutralized_at_deadline = -1;
+  h.backend.on_apply = [&] {
+    beats_in_stall = watchdog.beats.size();
+    loop_watchdog.Poll(held_deadline_us - 1);
+    neutralized_before_deadline = outputs.neutralize_calls;
+    loop_watchdog.Poll(held_deadline_us);
+    neutralized_at_deadline = outputs.neutralize_calls;
+  };
+  const uint64_t stalled_tick_us = kStartUs + 2 * kLoopPeriodUs;
+  h.TickAndBeat(stalled_tick_us, kTeleopEnabledFlags, watchdog);
+  h.backend.on_apply = nullptr;
+  ASSERT_EQ(h.backend.apply_calls, 2);
+  EXPECT_EQ(beats_in_stall, beats_before_stall)
+      << "the stalled tick beat before its Apply() returned";
+  EXPECT_EQ(neutralized_before_deadline, 0);
+  EXPECT_EQ(neutralized_at_deadline, 1)
+      << "the stall was not neutralized at the held command's expiry plus "
+         "two loop periods";
+  // Its tick completed late: one beat, after the Apply().
+  ASSERT_EQ(watchdog.beats.size(), beats_before_stall + 1);
+  EXPECT_EQ(watchdog.beats.back().apply_calls, 2);
+  EXPECT_NE(watchdog.beats.back().deadline_us, 0u);
+
+  // The loop resumes on time from the watchdog's clock: its tick finds the
+  // command expired, re-applies nothing, and its beat disarms the watchdog.
+  const uint64_t resumed_us = held_deadline_us + kLoopPeriodUs;
+  ASSERT_LE(h.gateway.command_expiry_us(), resumed_us);
+  h.TickAndBeat(resumed_us, kTeleopEnabledFlags, watchdog);
+  EXPECT_EQ(h.backend.apply_calls, 2) << "a stale demand was re-applied";
+  EXPECT_FALSE(h.backend.energized);
+  EXPECT_EQ(watchdog.beats.back().deadline_us, 0u);
+  const int neutralized_by_resume = outputs.neutralize_calls;
+  loop_watchdog.Poll(resumed_us + 1'000'000);
+  EXPECT_EQ(outputs.neutralize_calls, neutralized_by_resume)
+      << "the watchdog still acts on a loop that resumed";
+
+  // A fresh command, built from the resumed State, drives again.
+  ASSERT_FALSE(h.companion.DrainFrames().empty());
+  ASSERT_TRUE(
+      h.companion.SendCommand(h.DriveCommand(), /*sequence=*/3, resumed_us));
+  const uint64_t fresh_tick_us = resumed_us + kLoopPeriodUs;
+  h.TickAndBeat(fresh_tick_us, kTeleopEnabledFlags, watchdog);
+  EXPECT_EQ(h.backend.apply_calls, 3);
+  EXPECT_EQ(watchdog.beats.back().deadline_us,
+            h.gateway.command_expiry_us() + 2 * kLoopPeriodUs);
 }
 
 // REQ-OPS-28, REQ-RT-22: When a permanent receive error closes the socket on a
