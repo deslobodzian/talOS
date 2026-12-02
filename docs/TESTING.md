@@ -208,9 +208,19 @@ Where RULES.md 12 is read too broadly or too narrowly:
    a higher tier that uses the real clock is listed with its reason and its
    number of hit lines, which may only shrink, in
    `tools/lint_test_time_allowlist.txt`; the reason starts with the test's
-   lane (`integration:`), which must match the tags of the test rule whose
-   own source the file is, and a `fast:` line is a fast-lane breach still
-   open. Hits a
+   lane (`integration:`), which must be the cheapest lane among the tags of
+   the Bazel test rules that run the file (list it, or depend on a library
+   that lists it), and a `fast:` line is a fast-lane breach still open. A
+   claim no rule the lint can read runs fails: list the file literally in
+   its rule's `srcs` (the lint also reads the BUILD file's own names, `+`,
+   `select()`, `glob()` and comprehensions; a name loaded from a `.bzl`
+   file, or a test macro whose name does not end `_test`, it cannot), and
+   one it cannot follow (a binary that builds a helper) is printed as an
+   `unverified lane claim` and counted. A test outside Bazel names its
+   build instead of a lane: `gradle:` for a GradleRIO test under a
+   `build.gradle`'s `src/test/`, `script:` for a program a CI workflow runs
+   that no Bazel test owns; each is checked against where the file is, so
+   a Bazel test cannot take one. Hits a
    widened pattern found are a `baseline:` section of that file, observed
    and not yet reviewed, and closed: the lint holds its keys and counts
    (`FROZEN_BASELINE`), so a new hit cannot join it, and a key whose

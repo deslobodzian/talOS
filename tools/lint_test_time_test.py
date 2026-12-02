@@ -21,6 +21,12 @@ FLAKY = "    flaky = " + "True,\n"
 ATTEMPTS = "bazel test --flaky" + "_test_attempts=3 //...\n"
 
 NODE_BUILD = 'talos_cc_node(\n    name = "node",\n)\n'
+# The integration test rule a reviewed `talOS/launcher/launcher_test.cc`
+# line's lane is checked against.
+LAUNCHER_BUILD = {"talOS/launcher/BUILD": (
+    'cc_test(\n    name = "launcher_test",\n'
+    '    srcs = ["launcher_test.cc"],\n'
+    '    tags = ["integration"],\n)\n')}
 PY_NODE_BUILD = 'talos_py_node(\n    name = "node",\n)\n'
 
 # Node-only wall-clock and randomness snippets (built by concatenation so this
@@ -227,7 +233,7 @@ class LintTestTimeTest(unittest.TestCase):
                 self.assertIn(f"{path}:{expected_line}:", out)
 
     def test_allowlist_needs_a_reason_and_only_shrinks(self):
-        files = {"talOS/launcher/launcher_test.cc": SLEEP}
+        files = {"talOS/launcher/launcher_test.cc": SLEEP, **LAUNCHER_BUILD}
         for allowlist, expected in (
                 ("talOS/launcher/launcher_test.cc sleep integration: spawns",
                  0),
@@ -280,7 +286,15 @@ class LintTestTimeTest(unittest.TestCase):
             with self.subTest(path=path, reason=reason):
                 failures, out = lint(
                     {path: text,
-                     "bench/main_processor/motor/BUILD": NODE_BUILD},
+                     "bench/main_processor/motor/BUILD": NODE_BUILD,
+                     "talOS/bridge/BUILD": (
+                         'cc_test(\n    name = "node_test",\n'
+                         '    srcs = ["node_test_support.h"],\n'
+                         '    tags = ["integration"],\n)\n'),
+                     "studio/BUILD.bazel": (
+                         'js_test(\n    name = "agent_test",\n'
+                         '    srcs = ["tests/agent.test.ts"],\n'
+                         '    tags = ["integration"],\n)\n')},
                     f"{path} {'sleep' if 'Timeout' in text else 'clock'} 1 "
                     f"{reason}")
                 self.assertEqual(failures, expected, out)
@@ -295,6 +309,198 @@ class LintTestTimeTest(unittest.TestCase):
         owned = lint_test_time.test_rule_lanes(sorted(files), files.get)
         self.assertEqual(owned, {"tools/probe_test.py":
                                  {("//tools:probe_test", "fast")}})
+
+    # REQ-RT-17 (docs/TESTING.md §6.1, §9; AGENTS.md "Verification practice"
+    # 7): a lane claim the lint cannot check against the rule that runs the
+    # file fails, or is printed as unverified; it never passes silently.
+    def test_a_lane_claim_no_rule_can_confirm_fails_closed(self):
+        path = "talOS/events/loop_test.cc"
+        claim = f"{path} sleep 1 integration: real timers"
+        load = 'load("//talOS/build:x.bzl", "EXTRA", "LANE")\n'
+        for name, build, expected, said in (
+                # A glob is read over the package's tracked files.
+                ("glob srcs",
+                 'cc_test(\n    name = "loop_test",\n'
+                 '    srcs = glob(["*_test.cc"]),\n)\n', 1,
+                 "//talOS/events:loop_test (fast)"),
+                ("glob srcs excluding it",
+                 'cc_test(\n    name = "loop_test",\n'
+                 '    srcs = glob(["**/*.cc"], exclude = ["loop_*"]),\n'
+                 '    tags = ["integration"],\n)\n', 1,
+                 "no Bazel rule runs it"),
+                ("concatenated loaded srcs",
+                 load + 'cc_test(\n    name = "loop_test",\n'
+                 '    srcs = ["loop_test.cc"] + EXTRA,\n)\n', 1,
+                 "cannot verify"),
+                # A concatenation of the file's own literals is read.
+                ("concatenated literal srcs",
+                 'EXTRA = []\ncc_test(\n    name = "loop_test",\n'
+                 '    srcs = ["loop_test.cc"] + EXTRA,\n)\n', 1,
+                 "//talOS/events:loop_test (fast)"),
+                ("macro not named *_test",
+                 'my_gtest(\n    name = "loop_test",\n'
+                 '    srcs = ["loop_test.cc"],\n)\n', 1, "cannot verify"),
+                ("test macro loaded under a library's name",
+                 'load("//talOS/build:x.bzl", cc_library = "my_gtest")\n'
+                 'cc_library(\n    name = "loop_test",\n'
+                 '    srcs = ["loop_test.cc"],\n)\n', 1, "cannot verify"),
+                ("no rule lists it", 'cc_library(name = "other")\n', 1,
+                 "no Bazel rule runs it"),
+                ("tags a select()",
+                 'cc_test(\n    name = "loop_test",\n'
+                 '    srcs = ["loop_test.cc"],\n'
+                 '    tags = select({"//c:a": ["integration"]}),\n)\n', 1,
+                 "(unknown)"),
+                ("tags a loaded name",
+                 load + 'cc_test(\n    name = "loop_test",\n'
+                 '    srcs = ["loop_test.cc"],\n    tags = LANE,\n)\n', 1,
+                 "(unknown)"),
+                ("tags a literal name",
+                 'LANE = ["integration"]\ncc_test(\n    name = "loop_test",\n'
+                 '    srcs = ["loop_test.cc"],\n    tags = LANE,\n)\n', 0,
+                 "no new"),
+                ("two rules, one in another lane",
+                 'cc_test(\n    name = "loop_test",\n'
+                 '    srcs = ["loop_test.cc"],\n'
+                 '    tags = ["integration"],\n)\n'
+                 'cc_test(\n    name = "loop_fast_test",\n'
+                 '    srcs = ["loop_test.cc"],\n)\n', 1,
+                 "//talOS/events:loop_fast_test (fast)")):
+            with self.subTest(name):
+                failures, out = lint(
+                    {path: SLEEP, "talOS/events/BUILD": build}, claim)
+                self.assertEqual(failures, expected, out)
+                self.assertIn(said, out)
+        # A file moved without its line: the old line is stale and claims a
+        # file no rule runs, and the moved hit is unlisted.
+        failures, out = lint(
+            {"talOS/events/moved_test.cc": SLEEP,
+             "talOS/events/BUILD": 'cc_test(\n    name = "moved_test",\n'
+                                   '    srcs = ["moved_test.cc"],\n'
+                                   '    tags = ["integration"],\n)\n'},
+            claim)
+        self.assertEqual(failures, 3, out)
+        self.assertIn(f"stale entry `{path} sleep`", out)
+        self.assertIn("talOS/events/moved_test.cc:1: sleep", out)
+
+    # REQ-RT-17: one rule per file from a comprehension over a dict of the
+    # BUILD file's own literals (Studio's js_test list) is read.
+    def test_a_lane_claim_is_checked_through_a_comprehension(self):
+        path = "studio/tests/agent.test.ts"
+        build = ('TESTS = {\n    "agent_test": "agent.test.ts",\n'
+                 '    "view_test": "view.test.tsx",\n}\n'
+                 'TAGS = {"agent_test": ["integration"]}\n'
+                 '[\n    js_test(\n        name = name,\n'
+                 '        chdir = "studio",\n'
+                 '        entry_point = "tests/run.mjs",\n'
+                 '        fixed_args = [test_file],\n'
+                 '        tags = TAGS.get(name, []),\n    )\n'
+                 '    for name, test_file in TESTS.items()\n]\n')
+        for lane, expected, said in (
+                ("integration", 0, "no new"),
+                ("fast", 1, "//studio:agent_test (integration)")):
+            with self.subTest(lane):
+                failures, out = lint(
+                    {path: TS_SLEEP, "studio/BUILD.bazel": build},
+                    f"{path} sleep 1 {lane}: polls an agent")
+                self.assertEqual(failures, expected, out)
+                self.assertIn(said, out)
+        failures, out = lint(
+            {path: TS_SLEEP, "studio/BUILD.bazel": build.replace(
+                "TESTS.items()", "LOADED.items()")},
+            f"{path} sleep 1 integration: polls an agent")
+        self.assertEqual(failures, 1, out)
+        self.assertIn("cannot verify", out)
+
+    # REQ-RT-17: a helper's lane holds for every test that compiles it,
+    # through the libraries and aliases between them; one it cannot follow
+    # is printed as unverified and counted.
+    def test_a_helper_claim_holds_for_every_test_that_reaches_it(self):
+        path = "talOS/bridge/node_test_support.h"
+        library = ('cc_library(\n    name = "node_test_support",\n'
+                   '    testonly = True,\n'
+                   '    hdrs = ["node_test_support.h"],\n)\n'
+                   'alias(\n    name = "support",\n'
+                   '    actual = ":node_test_support",\n)\n')
+        slow = ('cc_test(\n    name = "slow_test",\n'
+                '    srcs = ["slow_test.cc"],\n'
+                '    tags = ["integration"],\n'
+                '    deps = [":node_test_support"],\n)\n')
+        fast = ('cc_test(\n    name = "quick_test",\n'
+                '    srcs = ["quick_test.cc"],\n'
+                '    deps = ["//talOS/bridge:support"],\n)\n')
+        claim = f"{path} clock 1 integration helpers: bound a hang"
+        for name, build, expected, said in (
+                ("one integration test", library + slow, 0,
+                 "(1 allowlisted, 0 unverified lane claims)"),
+                ("and a fast one through an alias", library + slow + fast, 1,
+                 "//talOS/bridge:quick_test (fast)"),
+                ("no test reaches it", library, 1, "no Bazel rule runs it")):
+            with self.subTest(name):
+                failures, out = lint(
+                    {path: CLOCK, "talOS/bridge/BUILD": build}, claim)
+                self.assertEqual(failures, expected, out)
+                self.assertIn(said, out)
+        # The claim is the cheapest lane that compiles it.
+        failures, out = lint(
+            {path: CLOCK, "talOS/bridge/BUILD": library + slow + fast},
+            f"{path} clock 1 fast: quick_test compiles it")
+        self.assertEqual(failures, 0, out)
+        failures, out = lint(
+            {path: CLOCK, "talOS/bridge/BUILD": library + slow +
+             'cc_binary(\n    name = "tool",\n'
+             '    deps = [":node_test_support"],\n)\n'}, claim)
+        self.assertEqual(failures, 0, out)
+        self.assertIn(f"unverified lane claim: `{path} clock`", out)
+        self.assertIn("//talOS/bridge:tool", out)
+        self.assertIn("(1 allowlisted, 1 unverified lane claims)", out)
+
+    # REQ-RT-17: a test no Bazel rule runs names the build that runs it
+    # (gradle:, script:), and that word is checked against where the file
+    # is, so a Bazel test cannot take one to dodge its lane.
+    def test_a_test_outside_bazel_names_its_build_and_cannot_be_bazels(self):
+        gradle = "controller_processor/rio/src/test/cpp/Store_test.cpp"
+        rio = {gradle: CLOCK,
+               "controller_processor/rio/build.gradle": "",
+               "controller_processor/rio/BUILD.bazel":
+               'filegroup(\n    name = "src",\n'
+               '    srcs = glob(["src/**"]),\n)\n'}
+        bazel = "talOS/rtms/rtms_test.cc"
+        rtms = {bazel: CLOCK, "talOS/rtms/BUILD": (
+            'cc_test(\n    name = "rtms_test",\n'
+            '    srcs = ["rtms_test.cc"],\n)\n')}
+        script = "tools/test_in_the_loop.py"
+        workflow = ".github/workflows/ci.yaml"
+        tools = {script: PY_CLOCK,
+                 workflow: f"      run: python3 {script} --wpilib\n",
+                 "tools/BUILD": ('py_test(\n    name = "loop_judge_test",\n'
+                                 '    srcs = [\n        "loop_judge_test.py",\n'
+                                 f'        "{os.path.basename(script)}",\n'
+                                 '    ],\n'
+                                 '    main = "loop_judge_test.py",\n)\n')}
+        for name, files, line, expected, said in (
+                ("gradle test", rio, f"{gradle} clock 1 gradle: simulator",
+                 0, "no new"),
+                ("gradle test claiming a Bazel lane", rio,
+                 f"{gradle} clock 1 integration: simulator", 1,
+                 "no Bazel rule runs it"),
+                ("Bazel test claiming gradle", rtms,
+                 f"{bazel} clock 1 gradle: dodge", 1, "not a GradleRIO test"),
+                ("script a workflow runs", tools,
+                 f"{script} clock 1 script: the program in the loop", 0,
+                 f"unverified lane claim: `{script} clock`"),
+                ("script no workflow runs",
+                 {**tools, workflow: "      run: true\n"},
+                 f"{script} clock 1 script: the program in the loop", 1,
+                 "no workflow runs it"),
+                ("Bazel test claiming script",
+                 {**rtms, workflow: f"      run: {bazel}\n"},
+                 f"{bazel} clock 1 script: dodge", 1,
+                 "//talOS/rtms:rtms_test runs it")):
+            with self.subTest(name):
+                failures, out = lint(files, line)
+                self.assertEqual(failures, expected, out)
+                self.assertIn(said, out)
 
     # docs/TESTING.md §6.1: a wait on no descriptor is a sleep, a timer
     # thread waits on the wall clock, and POSIX or Python's other clocks
@@ -350,7 +556,8 @@ class LintTestTimeTest(unittest.TestCase):
                  "beside a line with no count"),
                 (2, observed + observed, 1, "duplicate entry")):
             with self.subTest(hits=hits, allowlist=allowlist):
-                failures, out = lint({path: SLEEP * hits}, allowlist,
+                failures, out = lint({path: SLEEP * hits, **LAUNCHER_BUILD},
+                                     allowlist,
                                      frozen={(path, "sleep"): 2})
                 self.assertEqual(failures, expected, out)
                 self.assertIn(said, out)
@@ -398,7 +605,7 @@ class LintTestTimeTest(unittest.TestCase):
     # is gone the count comes down with it.
     def test_an_allowlist_count_bounds_the_hits_and_only_shrinks(self):
         path = "talOS/launcher/launcher_test.cc"
-        files = {path: SLEEP + "int x;\n" + SLEEP}
+        files = {path: SLEEP + "int x;\n" + SLEEP, **LAUNCHER_BUILD}
         for count, expected, said in (("2", 0, "no new"),
                                       ("1", 1, f"{path}:1, 3: 2 sleep hits, "
                                                "1 allowed"),
