@@ -730,6 +730,16 @@ can_id = 2
        "homing_v = 1.0\nhome_rot = 1.0\nhoming_timeout_us = 500000\n"
        "homing_stall_rps = 0.1\nhoming_stall_us = 50000\n"
        "home_margin_rot = 1.5\n"},
+      // The gain slot indexes the motor's three slots.
+      {"slot", ok + "slot = -1\n"},
+      {"slot", ok + "slot = 3\n"},
+      {"control", ok + "control = \"velocity\"\n"},
+      {"units_per_rot", ok + "units_per_rot = 0.0\n"},
+      {"wrap_rot", ok + "wrap_rot = -1.0\n"},
+      {"stall_velocity_rps", ok + "stall_velocity_rps = -0.1\n"},
+      {"stall_current_a", ok + "stall_current_a = -1.0\n"},
+      // A limit switch with another homing would never be read.
+      {"limit_switch", ok + "limit_switch = \"bottom\"\n"},
   };
   for (const auto& [key, table] : bad) expect_refused(key, toml(table));
   {  // home_margin_rot strictly below travel is accepted in either direction
