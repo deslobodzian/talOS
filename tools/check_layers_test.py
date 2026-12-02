@@ -3573,12 +3573,14 @@ class PublicLibraryDepsTest(unittest.TestCase):
                 'load("//talOS/build:config_source_test.bzl", '
                 '"config_source_test", "config_source_tree")\n'
                 'load("//talOS/build:hosted_framework_test.bzl", '
-                '"hosted_framework_test")\n')
+                '"hosted_framework_test")\n'
+                'load("//talOS/build:link_refusal_test.bzl", '
+                '"link_refusal_test")\n')
         public = ('    visibility = ["//visibility:public"],\n'
                   '    deps = ["//talOS/rtms"],\n)\n')
         for kind in ("talos_bundle", "talos_graph_test",
                      "config_source_test", "config_source_tree",
-                     "hosted_framework_test"):
+                     "hosted_framework_test", "link_refusal_test"):
             with self.subTest(kind):
                 failures, out = run_public_library_deps(extra={
                     "talOS/build/testdata/config_source/BUILD":

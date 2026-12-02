@@ -2814,9 +2814,11 @@ def _main_repo_label(pkg, label):
 # stamp of its generated-directory check), talos_sim_test, and
 # config_source_test's two (config_source_test, an analysis test rule that
 # returns AnalysisTestResultInfo, and config_source_tree, a fixture rule
-# that writes a directory of empty files and returns only DefaultInfo), and
+# that writes a directory of empty files and returns only DefaultInfo),
 # hosted_framework_test (an analysis test rule; AnalysisTestResultInfo
-# only). A kind not listed, or a listed name loaded from another file,
+# only), and link_refusal_test (a test rule whose only provider is
+# DefaultInfo: its script and the status and messages of a rerun link). A
+# kind not listed, or a listed name loaded from another file,
 # fails closed: a macro may make a library.
 def _rules_cc(kind):
     return (None, "@rules_cc//cc:defs.bzl", f"@rules_cc//cc:{kind}.bzl")
@@ -2839,6 +2841,7 @@ RULE_SOURCES = {
     "flatbuffer_cc_library": ("@flatbuffers//:build_defs.bzl",),
     "genrule": (None,),
     "hosted_framework_test": ("//talOS/build:hosted_framework_test.bzl",),
+    "link_refusal_test": ("//talOS/build:link_refusal_test.bzl",),
     "objc_library": _rules_cc("objc_library"),
     "py_binary": _RULES_PYTHON,
     "py_library": _RULES_PYTHON,
