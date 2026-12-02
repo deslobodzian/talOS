@@ -449,6 +449,25 @@ TEST_F(MotorTest, ReportsLimitSwitchesAndClearsThemOnStaleState) {
   EXPECT_FALSE(State().reverse_limit());
 }
 
+// REQ-CONTRACT-25: `hardware_age_us` is how long before the tick the bridge
+// published the hardware state the feedback came from, in microseconds, and
+// UINT64_MAX (unknown) from the tick that state is command_timeout_us old.
+TEST_F(MotorTest, HardwareAgeIsMicrosecondsUntilStale) {
+  Enable();
+  // SimHardware publishes /hw/state each [robot] period (5 ms) after the
+  // node's tick at that instant, so every tick sees one period's age.
+  EXPECT_EQ(State().hardware_age_us(), 5000U);
+  // The State of this instant still goes out; the next 19 go nowhere, so it
+  // ages by a period a tick to 95 ms, one period under command_timeout_us
+  // (100 ms), then to 100 ms, stale.
+  hw.lose_states(19);
+  sim.step(95ms);
+  EXPECT_EQ(State().hardware_age_us(), 95000U);
+  sim.step(5ms);
+  EXPECT_EQ(State().hardware_age_us(),
+            std::numeric_limits<std::uint64_t>::max());
+}
+
 // REQ-CONTRACT-25: if gateway-to-node clock mapping jitter places an
 // acquisition timestamp slightly ahead of node.now(), the reported uint64
 // age clamps to 0 rather than underflowing near UINT64_MAX (or colliding with

@@ -10,9 +10,9 @@ robot, REQ-RT-23), which
 requires the same /motor/state bytes and the same requested and applied
 motor output after every step; the `matrix: parity` comments name the steps
 that cover each case. What a parity run cannot compare is tested here:
-construction (case 9), the framework teleop node driving motor.py, and
-torque mode off at the committed config's cap (the scenario's config turns
-it on).
+construction (case 9), the framework teleop node driving motor.py, torque
+mode off at the committed config's cap (the scenario's config turns it
+on), and values a change to both nodes would keep equal (hardware_age_us).
 """
 
 import math
@@ -109,6 +109,32 @@ class BenchMotorTest(unittest.TestCase):
         send(ControlMode.VOLTAGE, voltage_v=1.0)
         self.assertEqual(hw.applied_motor("motor", "kraken")[:2],
                          (VOLTAGE, 1.0))
+
+    # REQ-CONTRACT-25: hardware_age_us is how long before the tick the
+    # bridge published the hardware state, in microseconds, and 2**64 - 1
+    # (unknown) from the tick that state is command_timeout_us old.
+    # node_test.cc's HardwareAgeIsMicrosecondsUntilStale pins the C++ node;
+    # ParityTest compares the two, which a change to both would pass.
+    def test_hardware_age_is_microseconds_until_stale(self):
+        sim = Sim(CONFIG)
+        sim.add(bench.BenchMotor, "motor")
+        hw = SimHardware(sim)
+        hw.enable()
+        hw.set_driver_station(enabled=True, teleop=True)
+        sim.step(0.05)
+        # SimHardware publishes /hw/state each period (5 ms) after the
+        # node's tick at that instant, so every tick sees one period's age.
+        self.assertEqual(
+            sim.latest(MotorState, topics.STATE).hardware_age_us, 5000)
+        # The State of this instant still goes out; the next 19 go nowhere:
+        # 95 ms, one period under command_timeout_us, then 100 ms, stale.
+        hw.lose_states(19)
+        sim.step(0.095)
+        self.assertEqual(
+            sim.latest(MotorState, topics.STATE).hardware_age_us, 95000)
+        sim.step(0.005)
+        self.assertEqual(
+            sim.latest(MotorState, topics.STATE).hardware_age_us, 2**64 - 1)
 
     # REQ-CONTRACT-25: clock-mapping jitter putting acquisition time slightly
     # ahead of node.now_ns clamps uint64 ages to 0 instead of wrapping near 2**64.
