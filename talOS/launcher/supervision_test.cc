@@ -3546,6 +3546,75 @@ TEST(Supervision, AHungSessionEndStopsFeedingTheServiceWatchdog) {
   std::filesystem::remove_all(options.output_dir);
 }
 
+// The session's end time is durable before the log summary starts, so a
+// power loss during the summary, which reads every run's log and can take
+// long, leaves a manifest that records the end. alpha leaves its log as a
+// named pipe with a cap marker beside it (CappedMarkerPath); the test holds
+// the pipe once the summary opens it and, while it is held, reads
+// manifest.json and the version the last directory sync made durable: each
+// records a nonzero end_wall_ns and alpha's log_capped, which session_report
+// --strict judges from the manifest alone.
+// REQ-OPS-08
+TEST(Supervision, SessionEndTimeIsDurableBeforeTheLogSummary) {
+  auto options = BaseOptions("end_before_summary");
+  options.max_restarts = 0;
+  const std::string session =
+      options.output_dir + "/" + std::to_string(options.session_id);
+  const std::string log = NodeLogPath(session, "alpha", 0);
+  const std::string live_manifest = session + "/manifest.json";
+  options.binary_overrides["//example/alpha:node"] =
+      WriteStub("end_before_summary_alpha",
+                ": > '" + log + ".capped'\nmkfifo '" + log + "'\nexit 0\n");
+  const std::string after_alpha =
+      "while [ ! -p '" + log + "' ]; do sleep 0.01; done\nexit 0\n";
+  options.binary_overrides["//example/beta:node"] =
+      WriteStub("end_before_summary_beta", after_alpha);
+  options.binary_overrides["//talOS/bridge:hardware_node"] =
+      WriteStub("end_before_summary_hardware", after_alpha, "hardware_node");
+  const auto ended = [](const std::string& text) {
+    return text.find("\n  \"end_wall_ns\": ") != std::string::npos &&
+           text.find("\n  \"end_wall_ns\": 0,") == std::string::npos &&
+           ManifestEntry(text, "alpha").find("\"log_capped\": true") !=
+               std::string::npos;
+  };
+  std::atomic<bool> synced_end{false};
+  options.sync_file = [&](int fd) {
+    const int result = ::fsync(fd);
+    // The directory is synced after the rename: manifest.json is the
+    // version just made durable.
+    struct stat status {};
+    if (::fstat(fd, &status) == 0 && S_ISDIR(status.st_mode))
+      synced_end = ended(ReadFile(live_manifest));
+    return result;
+  };
+  bool held = false;
+  bool on_disk_while_held = false;
+  bool durable_while_held = false;
+  std::jthread disk{[&](const std::stop_token& stop) {
+    int fd = -1;
+    // ENXIO until the summary opens the pipe for reading.
+    held = WaitFor(stop, [&] {
+      if (fd < 0) fd = ::open(log.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+      return fd >= 0;
+    });
+    if (!held) return;
+    on_disk_while_held = ended(ReadFile(live_manifest));
+    durable_while_held = synced_end.load();
+    ::close(fd);  // An empty log: the summary skips it and goes on.
+  }};
+  const int status = RunSession(options);
+  disk.join();
+  EXPECT_EQ(status, 0);
+  ASSERT_TRUE(held) << "the summary never opened alpha's log";
+  EXPECT_TRUE(on_disk_while_held)
+      << "manifest.json did not record the end and alpha's cap while the "
+         "summary ran";
+  EXPECT_TRUE(durable_while_held)
+      << "no synced manifest recorded the end and alpha's cap before the "
+         "summary";
+  std::filesystem::remove_all(options.output_dir);
+}
+
 #ifdef __linux__
 TEST(Supervision, NotifierSupportsAbstractSocketNames) {
   // Abstract names live in the network namespace, which concurrent sandboxed

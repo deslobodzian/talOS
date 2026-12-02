@@ -210,9 +210,10 @@ class Launcher {
                    StopSignals& stop_signals);
 
   // Replaces manifest.json with the session's state and `procs`. Before the
-  // first node starts, and for the final manifest, it is written here and in
+  // first node starts, and at the session's end, it is written here and in
   // place when this returns; only a `durable` one is synced (the roster
-  // before the first node starts, and the final manifest). Once Run starts
+  // before the first node starts, and the session end's two versions: its
+  // end time before the log summary, then the final manifest). Once Run starts
   // the manifest writer, every version is synced, so a power loss mid-match
   // keeps the lifecycle it had reached, and none is written here: the
   // supervision loop restarts crashed nodes and feeds the service watchdog,

@@ -581,11 +581,12 @@ least every half of the unit's watchdog interval (1.5 s) and, while nodes
 run, at least every quarter of their shortest heartbeat timeout (125 ms at
 its 500 ms floor;
 [supervision passes](../talOS/launcher/README.md#supervision-passes)).
-Once supervision ends, the session's end (summing every run's log, then
-the final manifest's durable write) sends `WATCHDOG=1` at least every
-1.5 s between its bounded steps (each log file, every 4096 records), so a
-long session's logs do not trip the watchdog before the manifest records
-the end, while a summary stuck inside one step still does.
+Once supervision ends, the session's end (a durable manifest recording the
+end, then summing every run's log, then the final manifest's durable write)
+sends `WATCHDOG=1` at least every 1.5 s between its bounded steps (each log
+file, every 4096 records, each manifest write), so a long session's logs do
+not trip the watchdog before the final manifest records their totals, while
+a summary stuck inside one step still does.
 With `WatchdogSec=3`, systemd treats three seconds without a
 notification as a hung launcher and restarts it, leaving ample scheduling
 headroom: the loop never waits for a disk sync. A stalled loop cannot be

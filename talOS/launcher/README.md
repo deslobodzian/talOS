@@ -174,7 +174,7 @@ lock again once the config is read, runs
 room, then takes it, and is refused if it cannot. Another launch in the same
 state may take the lock and start recording while that retention runs, so
 retention without the lock removes only sessions whose manifest records an
-`end_wall_ns` (their launcher shut down) and no launch that recorded
+`end_wall_ns` (every run of theirs has ended) and no launch that recorded
 nothing. Any other lock failure refuses the launch before retention.
 
 Next, before any probe, the launcher prepares the
@@ -951,9 +951,10 @@ A hung loop therefore stops feeding the service watchdog. After
 supervision, until the final manifest is durably written, the session's end
 sends `WATCHDOG=1` at least every half of `WATCHDOG_USEC` from its own thread,
 between bounded steps of its work (before each log file it sums and every
-4096 records, around the manifest's write): a long session's log summary
-cannot trip the watchdog before the manifest records `end_wall_ns`, and a
-summary stuck inside one step still stops the pings. That watchdog is
+4096 records, around each of the manifest's two writes,
+[session segments and logs](#session-segments-and-logs)): a long session's
+log summary cannot trip the watchdog before the final manifest records its
+totals, and a summary stuck inside one step still stops the pings. That watchdog is
 the only bound on a deployed session whose launcher hangs: nothing but the
 launcher's stop ends a member that runs well, and a member's guardian acts
 only when the launcher's process ends, so systemd's `WatchdogSec=` (set by
@@ -1408,7 +1409,13 @@ the same disk, so the loop hands each version to the manifest writer's thread
 and moves on, and that thread writes the newest one (skipping versions
 superseded while it was busy). A reader therefore sees a version shortly
 after the change it records, not before. A killed launcher leaves its last
-written version (`end_wall_ns = 0` means no normal shutdown). Each node's
+written version (`end_wall_ns = 0` means no normal shutdown). The session's
+end, after supervision, writes and syncs two versions itself: one with
+`end_wall_ns` and every capped log's `log_capped` before the log summary
+reads any log, then, after it, the final one with each node's
+`record_count` and the gaps and damage the summary found. A power loss
+during the summary, which reads every record of every run's log, leaves the
+first: the session's end, with each `record_count` 0. Each node's
 event log file is synced with `DurableSync` when its loop ends (the file, not
 its directory), and with a plain `fsync` once a second while it runs (a
 killed node loses only about its last 10 ms, which its writer had not yet

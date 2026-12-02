@@ -386,8 +386,8 @@ class NamespaceNames {
 // Feeds the service watchdog from the thread doing the session's end, after
 // supervision: the log summary reads every record of every run's log and can
 // outlast WATCHDOG_USEC. Beat() is called between bounded units of that work
-// (each log file, every kRecordsPerBeat records, the final manifest's
-// write), never from a timer, so a summary that hangs inside one unit still
+// (each log file, every kRecordsPerBeat records, each of the manifest's two
+// writes), never from a timer, so a summary that hangs inside one unit still
 // starves the watchdog, as a hung supervision pass does (REQ-OPS-07).
 class SessionEndWatchdog {
  public:
@@ -412,8 +412,22 @@ class SessionEndWatchdog {
   SupervisionTime next_{SupervisionTime::min()};
 };
 
+// Marks each member whose run's log a byte cap shortened (`<log>.capped`,
+// CappedMarkerPath) though no live row showed it. One stat per log: done
+// before the end time is made durable, so the version written before the
+// log summary already names every capped log.
+void MarkCappedLogs(std::vector<NodeProcessInfo>& procs) {
+  for (auto& proc : procs) {
+    for (const auto& path : proc.log_paths) {
+      std::error_code ec;
+      if (std::filesystem::exists(event::log::CappedMarkerPath(path), ec))
+        proc.log_capped = true;
+    }
+  }
+}
+
 // Totals every run's event log into `procs` once the session has ended --
-// record counts, capped, gapped and damaged logs -- and returns the session's
+// record counts, gapped and damaged logs -- and returns the session's
 // exit status before the endpoint refusal: 0, or the last nonzero exit code of
 // a member whose exit counts (`exit_not_counted`, one per member, false: not
 // the Studio bridge, and its last run did not end by the stop signal the
@@ -434,9 +448,6 @@ int SummarizeLogs(std::vector<NodeProcessInfo>& procs,
     auto& proc = procs[i];
     // Every run's log: a restarted node's records are the sum of its runs.
     for (const auto& path : proc.log_paths) {
-      std::error_code ec;
-      if (std::filesystem::exists(event::log::CappedMarkerPath(path), ec))
-        proc.log_capped = true;
       bool gapped = false;
       // The segments a capped log kept, then the newest (LogSegmentFiles).
       for (const auto& file : event::log::LogSegmentFiles(path)) {
@@ -1485,10 +1496,20 @@ int Launcher::RunSession(StopSignals& stop_signals) {
 
   Supervise(manifest, procs, launches, studio, sim_gateway_index,
             status_observer.get(), deadline);
+  // Supervision returns once every run is reaped, after the two-phase stop
+  // (bridge, then the rest): nothing below delays an actuator's stop.
   manifest.end_wall_ns = WallClockNanos();
+  session_manifest_.end_wall_ns = manifest.end_wall_ns;
   // Supervision's beats end with it; the session's end beats on until its
   // final manifest is durable.
   SessionEndWatchdog watchdog{options_.supervision_clock};
+  watchdog.Beat();
+  // The end is durable before the log summary, which reads every run's log
+  // and can take long: a power loss during it keeps a manifest that records
+  // the end, every capped log, and record_count 0 (the summary's totals are
+  // the final version, below).
+  MarkCappedLogs(procs);
+  PersistManifest(procs, /*durable=*/true);
   watchdog.Beat();
   // Every run has been reaped and its group killed, so the pipes end.
   output_->Stop();
