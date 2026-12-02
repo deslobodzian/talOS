@@ -784,6 +784,43 @@ class CheckCommissioningTest(unittest.TestCase):
                               "\n".join(found))
                 self.assertIn(f"{motor}: changes a CAN id", "\n".join(found))
 
+    # REQ-DEV-33, RULES.md 4: a config the launcher opens through a symlink
+    # (a `robot.toml` file symlink, or a directory symlink whose `*.toml`
+    # files are configs by their linked path) is the file it leads to: once
+    # a person committed the link, an edit to that file, whatever its name
+    # and wherever it lies, still fails.
+    def test_file_a_symlinked_config_leads_to_is_guarded(self):
+        cases = (
+            ("a robot.toml file symlink",
+             (("bench/main_processor/configuration/live.toml",
+               "../../../secret/robot.real"),),
+             "secret/robot.real", ROBOT),
+            ("a directory symlink to an example",
+             (("bench/main_processor/live", "../../examples/robot"),),
+             "examples/robot/subsystems/motor.toml", MOTOR),
+            ("a directory symlink through another",
+             (("bench/main_processor/live", "../../examples/hop"),
+              ("examples/hop", "robot")),
+             "examples/robot/robot.toml", ROBOT),
+        )
+        for label, links, target, text in cases:
+            with self.subTest(case=label):
+                self.git("reset", "-q", "--hard", self.base)
+                self.git("clean", "-qfd")
+                self.put("secret/robot.real", ROBOT)
+                for link, to in links:
+                    full = os.path.join(self.repo, link)
+                    os.makedirs(os.path.dirname(full), exist_ok=True)
+                    os.symlink(to, full)
+                self.commit("bench: link the config", "Commissioned-By: A")
+                seeded = self.git("rev-parse", "HEAD").strip()
+                self.put(target, text.replace("= false", "= true")
+                         .replace("= 1", "= 4"))
+                self.commit("bench: edit the linked config")
+                found = check_commissioning.check(seeded)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(f" {target}: changes", found[0])
+
     # REQ-DEV-33: a file no config points at is not a config, whatever it
     # says, so notes and scripts beside a config may mention CAN ids.
     def test_file_no_config_points_at_passes(self):
