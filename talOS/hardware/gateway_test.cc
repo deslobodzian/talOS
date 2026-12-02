@@ -1178,6 +1178,11 @@ TEST(Gateway, NeutralRefusedWhileUnableToDriveIsNotARejection) {
     with_feedforward.motors[0].feedforward_v = 1;
     EXPECT_FALSE(g.Accept(with_feedforward, 7, 1000));
     EXPECT_EQ(g.snapshot().counters.rejected_command_count, 4u);
+    // Nor is one of the right identity whose observation has expired: only
+    // a current neutral is exempt.
+    EXPECT_FALSE(
+        g.Accept(neutral, 8, 1000 + SwerveConfig().command_timeout_us));
+    EXPECT_EQ(g.snapshot().counters.rejected_command_count, 5u);
     EXPECT_EQ(backend.applied, 0);
   }
 }
