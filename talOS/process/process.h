@@ -167,7 +167,11 @@ inline constexpr int kBackgroundNice = 10;
 // for a helper thread doing unbounded work (camera capture and detection,
 // image encoding). On Linux it leaves any realtime policy it may have
 // inherited for SCHED_OTHER and raises its nice value to at least
-// kBackgroundNice; threads it creates afterwards inherit both. On macOS it
+// kBackgroundNice; threads it creates afterwards inherit both. A thread
+// already at kBackgroundNice or above (a process started under `nice -n 10`
+// or more) keeps its own value: its helpers then run at the priority of the
+// timeshare threads that created them, not below (and at 19 nothing is
+// lower), and never above, since it never lowers a nice value. On macOS it
 // leaves any time-constraint policy for THREAD_STANDARD_POLICY and sets
 // QOS_CLASS_UTILITY (or, if XNU opted a formerly time-constraint thread out
 // of POSIX QoS, lowers its THREAD_PRECEDENCE_POLICY importance below default

@@ -265,7 +265,9 @@ unbounded helper (capture, detection, encoding) still competes at normal
 priority with timeshare (`--sim`) loops. A helper
 thread calls `talos::process::ConfigureBackgroundThread()` first: on Linux it
 leaves any inherited realtime policy for `SCHED_OTHER` at nice
-`kBackgroundNice` (10), which threads it creates inherit; on macOS it sets
+`kBackgroundNice` (10), or the higher nice value the thread already has (so
+in a process started under `nice -n 10` or more, timeshare loops and their
+helpers share one priority), which threads it creates inherit; on macOS it sets
 `QOS_CLASS_UTILITY`, which new threads do not inherit, so each thread calls it
 itself (a dispatch queue takes the QoS in its attributes). In the vision
 node the camera worker, the Metal compile thread and the frame recorder call

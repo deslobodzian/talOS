@@ -709,9 +709,70 @@ TEST(ProcessTest, DurableSyncFallbackOnlyMasksUnsupportedFullSyncErrors) {
   }
 }
 
+#if defined(__linux__)
+// The calling thread's own nice value (Linux keeps one per thread).
+int ThreadNice() {
+  errno = 0;
+  const int nice =
+      ::getpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)));
+  return errno == 0 ? nice : std::numeric_limits<int>::min();
+}
+
+// A helper thread doing unbounded work (camera capture, detection) runs below
+// a loop thread at the default priority (timeshare at nice 0 under --sim) and
+// never above the thread that created it. The creator takes each starting
+// nice value a host may impose (the default 0, a `nice -n 10` build, 15, and
+// 19, the lowest priority there is); raising one's own nice value needs no
+// privilege, so every case runs on any host, at the host's nice value where
+// that is already higher. Below kBackgroundNice the helper drops to it; at or
+// above it the helper keeps its creator's value.
+// REQ-RT-08, REQ-RT-10
+TEST(ProcessTest, BackgroundThreadRunsBelowItsCreatorAndNeverAbove) {
+  static_assert(noexcept(ConfigureBackgroundThread()));
+  for (const int start : {0, kBackgroundNice, 15, 19}) {
+    SCOPED_TRACE(start);
+    int creator = 0;
+    int inherited = 0;
+    bool before = true;
+    bool returned = false;
+    int after = 0;
+    bool after_background = false;
+    std::thread loop{[&] {
+      if (ThreadNice() < start) {
+        (void)::setpriority(PRIO_PROCESS,
+                            static_cast<id_t>(::syscall(SYS_gettid)), start);
+      }
+      creator = ThreadNice();
+      std::thread helper{[&] {
+        inherited = ThreadNice();
+        before = ThreadIsBackground();
+        returned = ConfigureBackgroundThread();
+        after = ThreadNice();
+        after_background = ThreadIsBackground();
+      }};
+      helper.join();
+    }};
+    loop.join();
+    ASSERT_GE(creator, start) << "raising this thread's nice value failed";
+    ASSERT_EQ(inherited, creator) << "a new thread did not inherit nice";
+
+    EXPECT_EQ(before, creator >= kBackgroundNice);
+    EXPECT_TRUE(returned);
+    EXPECT_TRUE(after_background);
+    if (creator < kBackgroundNice) {
+      EXPECT_EQ(after, kBackgroundNice) << "creator at nice " << creator;
+    } else {
+      EXPECT_EQ(after, creator) << "a helper of a thread at nice " << creator
+                                << " must keep its creator's priority";
+    }
+  }
+}
+#else
 // A helper thread doing unbounded work (camera capture, detection) must run
 // below every loop thread, which runs at the default timeshare priority under
-// --sim.
+// --sim. On macOS a new thread starts at the default QoS (QoS is not
+// inherited, and a process's nice value does not set it), so `before` holds
+// whatever nice value the host runs the test at.
 // REQ-RT-08, REQ-RT-10
 TEST(ProcessTest, BackgroundThreadRunsBelowTheDefaultPriority) {
   static_assert(noexcept(ConfigureBackgroundThread()));
@@ -738,6 +799,7 @@ TEST(ProcessTest, BackgroundThreadRunsBelowTheDefaultPriority) {
   EXPECT_EQ(after_qos, QOS_CLASS_UTILITY);
 #endif
 }
+#endif
 
 // A thread created by a realtime thread that did not set SCHED_RESET_ON_FORK
 // inherits SCHED_FIFO on Linux. The helper must take it out of realtime, and so
