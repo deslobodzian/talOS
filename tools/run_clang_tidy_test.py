@@ -160,7 +160,7 @@ class MainSymlinkRootTest(unittest.TestCase):
 
 
 class MainHeaderFilterTest(unittest.TestCase):
-    # REQ-DEV-25: a changed first-party header that .clang-tidy's
+    # A changed first-party header that .clang-tidy's
     # HeaderFilterRegex does not match is named, since clang-tidy would
     # analyze its includers and report nothing found in it. The warning
     # observes: the run's verdict is the analysis's.

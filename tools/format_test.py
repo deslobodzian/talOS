@@ -90,7 +90,7 @@ class FormatTest(unittest.TestCase):
             given = sorted(f.read().split())
         return r, listed, given
 
-    # REQ-DEV-36, REQ-DEV-25: --check names every changed C/C++ file and
+    # REQ-DEV-36: --check names every changed C/C++ file and
     # every untracked one git does not ignore, and nothing else.
     def test_check_names_changed_and_untracked_sources_only(self):
         self.git("init", "-q", "-b", "main")
@@ -179,7 +179,7 @@ class FormatTest(unittest.TestCase):
                 self.assertIn(f"simulated git {fail_subcmd} failure", r.stderr)
                 self.assertEqual(os.listdir(fmt_tmp), [])
 
-    # REQ-DEV-36, REQ-DEV-25: invoking format.sh by relative path from a
+    # REQ-DEV-36: invoking format.sh by relative path from a
     # subdirectory (even with CDPATH set) still resolves sibling clang18.sh.
     def test_relative_invocation_from_subdirectory(self):
         self.git("init", "-q", "-b", "main")
@@ -201,7 +201,7 @@ class FormatTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("1 file(s) clean", r.stdout)
 
-    # REQ-DEV-36, REQ-DEV-25: concurrent format.sh runs on a cold or
+    # REQ-DEV-36: concurrent format.sh runs on a cold or
     # version-bumped cache serialize install via lock + staging atomic swap and
     # rewrite staged console-script shebangs to the final cache path.
     def test_concurrent_cold_and_version_bump_setup_is_serialized(self):

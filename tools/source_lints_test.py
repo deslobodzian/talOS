@@ -178,7 +178,6 @@ class SourceLintsTest(unittest.TestCase):
                 status[match.group(1)] = match.group(2)
         return proc.returncode, status, out
 
-    # REQ-DEV-25
     def test_a_clean_repository_passes_every_step(self):
         code, status, out = self.lints("--base", self.base)
         self.assertEqual(list(status), list(STEPS), out)
@@ -203,7 +202,7 @@ class SourceLintsTest(unittest.TestCase):
                     {s: "ok" for s in STEPS if s != step}, out)
                 self.assertEqual(code, 1, out)
 
-    # REQ-DEV-25: under --base the pid-name baseline only shrinks, so a
+    # Under --base the pid-name baseline only shrinks, so a
     # commit that adds a hit and raises its line together passes the exact
     # count alone and fails the testing-rules step only with --base.
     def test_testing_rules_holds_the_pid_name_baseline_to_its_base(self):

@@ -25,7 +25,6 @@ BASELINE = {"studio/review", "tools/scaffold_testdata"}
 
 
 class HeaderFilterBaselineTest(unittest.TestCase):
-    # REQ-DEV-25
     def test_headers_outside_the_filter_are_the_baseline(self):
         # A Bazel test's sources are links into the source tree.
         root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))

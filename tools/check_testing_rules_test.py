@@ -46,7 +46,7 @@ def run_pid_ports(file_map):
 
 
 class PerfHostQualificationTest(unittest.TestCase):
-    # REQ-DEV-25, REQ-RT-07
+    # REQ-RT-07
     def test_compliant_cpp_perf_target_passes(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -69,7 +69,7 @@ cc_test(
         self.assertEqual(problems, [])
         self.assertEqual(stats["perf"], 1)
 
-    # REQ-DEV-25, REQ-RT-07
+    # REQ-RT-07
     def test_perf_target_inside_talos_process_accepts_relative_dep(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -86,7 +86,7 @@ cc_test(
         self.assertEqual(problems, [])
         self.assertEqual(stats["perf"], 1)
 
-    # REQ-DEV-25, REQ-RT-07
+    # REQ-RT-07
     def test_perf_target_missing_host_qualification_dep_fails(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -107,7 +107,7 @@ cc_test(
         self.assertIn("//talOS/process:host_qualification", problems[0])
         self.assertIn("//pkg:missing_dep_perf_test", problems[0])
 
-    # REQ-DEV-25, REQ-RT-07
+    # REQ-RT-07
     def test_perf_target_select_dep_only_in_one_branch_fails_closed(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -127,7 +127,7 @@ cc_test(
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("//talOS/process:host_qualification", problems[0])
 
-    # REQ-DEV-25, REQ-RT-07
+    # REQ-RT-07
     def test_perf_target_select_dep_in_every_branch_or_concat_passes(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -156,7 +156,7 @@ cc_test(
         self.assertEqual(problems, [])
         self.assertEqual(stats["perf"], 2)
 
-    # REQ-DEV-25, REQ-RT-07
+    # REQ-RT-07
     def test_perf_tag_hidden_in_select_or_variable_still_checked(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -179,7 +179,7 @@ cc_test(
         self.assertTrue(any("StallMeter" in p for p in problems), problems)
         self.assertTrue(any("[HOST_UNQUALIFIED]" in p for p in problems), problems)
 
-    # REQ-DEV-25, REQ-RT-07
+    # REQ-RT-07
     def test_perf_comments_and_strings_cannot_spoof_stall_meter_or_marker(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -202,7 +202,7 @@ int main() { return 0; }
         self.assertTrue(any("[HOST_UNQUALIFIED]" in p for p in problems), problems)
         self.assertTrue(any('"host_unqualified"' in p for p in problems), problems)
 
-    # REQ-DEV-25, REQ-RT-07
+    # REQ-RT-07
     def test_non_perf_targets_not_flagged(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -232,7 +232,6 @@ js_test(
 
 
 class E2eArtifactPreservationTest(unittest.TestCase):
-    # REQ-DEV-25
     def test_direct_undeclared_outputs_and_sim_check_delegation_pass(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -268,7 +267,6 @@ my_sim(
         self.assertEqual(problems, [])
         self.assertEqual(stats["e2e"], 3)
 
-    # REQ-DEV-25
     def test_e2e_importing_sim_check_without_calling_preserve_fails(self):
         # Guards against the false-pass where sim_check.py is in srcs only for
         # udp_ports()/Launch()/wait_ready() without preserving artifacts.
@@ -290,7 +288,6 @@ py_test(
         self.assertIn("//pkg:leaky_e2e_test", problems[0])
         self.assertIn("TEST_UNDECLARED_OUTPUTS_DIR", problems[0])
 
-    # REQ-DEV-25
     def test_e2e_docstring_or_comment_cannot_spoof_undeclared_outputs(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -312,7 +309,6 @@ py_test(
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("//pkg:docstring_spoof_e2e_test", problems[0])
 
-    # REQ-DEV-25
     def test_removing_undeclared_outputs_from_sim_check_fails_sim_tests(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": (
@@ -335,7 +331,7 @@ py_test(
         self.assertEqual(len(problems), 2, problems)
         self.assertTrue(all("sim_check.py" in p for p in problems), problems)
 
-    # REQ-DEV-25, REQ-RT-07
+    # REQ-RT-07
     def test_perf_tag_added_via_aug_assign_caught(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -356,7 +352,7 @@ cc_test(
         self.assertTrue(any("StallMeter" in p for p in problems), problems)
         self.assertTrue(any("[HOST_UNQUALIFIED]" in p for p in problems), problems)
 
-    # REQ-DEV-25, REQ-RT-07
+    # REQ-RT-07
     def test_perf_tag_cleared_after_call_still_checked_in_statement_order(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -377,7 +373,7 @@ LANE_TAGS = []
         self.assertTrue(any("StallMeter" in p for p in problems), problems)
         self.assertTrue(any("[HOST_UNQUALIFIED]" in p for p in problems), problems)
 
-    # REQ-DEV-25, REQ-RT-07
+    # REQ-RT-07
     def test_aug_assign_with_non_literal_rhs_fails_closed(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -396,7 +392,7 @@ cc_test(
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("statically resolvable", problems[0])
 
-    # REQ-DEV-25, REQ-RT-07
+    # REQ-RT-07
     def test_cpp14_digit_separators_do_not_corrupt_strip_cpp(self):
         # Digit separator before StallMeter must not start a fake char literal.
         code_with_sep = "if (dt > 1'000) { StallMeter m; }\n"
@@ -452,7 +448,6 @@ cc_test(
         self.assertIn("[HOST_UNQUALIFIED]", bad_problems[0])
         self.assertIn('"host_unqualified"', bad_problems[0])
 
-    # REQ-DEV-25
     def test_fail_closed_on_build_syntax_error_and_dynamic_tags(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -470,7 +465,7 @@ py_test(
         self.assertTrue(any("cannot parse BUILD file" in p for p in problems))
         self.assertTrue(any("statically resolvable" in p for p in problems))
 
-    # REQ-DEV-25, REQ-RT-07
+    # REQ-RT-07
     def test_aliased_test_rules_and_sim_test_tags_fail_closed(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -549,7 +544,6 @@ talos_sim_test(
             problems,
         )
 
-    # REQ-DEV-25
     def test_non_expr_mutating_calls_and_aliased_containers_fail_closed(self):
         # `_ = TAGS.append("perf")` mutates TAGS inside an Assign statement.
         problems, stats = run_check({
@@ -757,7 +751,6 @@ class PidPortTest(unittest.TestCase):
     its own PID namespace (the same small pid in every concurrent run) and
     the host's network namespace, so a port derived from the pid collides."""
 
-    # REQ-DEV-25
     def test_port_from_pid_arithmetic_is_refused(self):
         cases = {
             "studio/tests/browser/drive_test.py":
@@ -791,7 +784,6 @@ class PidPortTest(unittest.TestCase):
                                            "number from the process id"),
                     problems)
 
-    # REQ-DEV-25
     def test_pid_named_files_strings_and_non_tests_pass(self):
         files = {
             # Shared-memory and temp names: namespaced by TEST_TMPDIR.
@@ -820,7 +812,6 @@ class PidPortTest(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertEqual(scanned, 5)
 
-    # REQ-DEV-25
     def test_pid_arithmetic_without_a_port_name_is_refused(self):
         # Each passed the port-name rule: the pid reaches a socket with no
         # identifier saying "port", through an alias, a variable, the
@@ -878,7 +869,7 @@ class PidPortTest(unittest.TestCase):
                     problems[0].startswith(f"{path}:{line}: "), problems)
                 self.assertIn("process id", problems[0])
 
-    # REQ-DEV-25: each passed before: a same-file helper returning a pid,
+    # Each passed before: a same-file helper returning a pid,
     # the process group or session id (the sandbox's PID namespace repeats
     # them as it does the pid), and the pid read back from /proc/self.
     def test_pid_helpers_groups_and_proc_self_are_refused(self):
@@ -936,7 +927,6 @@ class PidPortTest(unittest.TestCase):
         })
         self.assertEqual(problems, [])
 
-    # REQ-DEV-25
     def test_test_helpers_and_other_languages_are_scanned(self):
         # Each was outside the scan: a suffix it did not read, a test name
         # in another case, a helper named for neither test nor testing but
@@ -977,7 +967,6 @@ class PidPortTest(unittest.TestCase):
         self.assertEqual(sorted(p.split(":")[0] for p in problems),
                          ["pkg/data/run.sh", "pkg/ports.py", "pkg/support.h"])
 
-    # REQ-DEV-25
     def test_pid_as_text_or_process_argument_passes(self):
         files = {
             "pkg/names_test.py":
@@ -1001,7 +990,6 @@ class PidPortTest(unittest.TestCase):
         problems, _ = run_pid_ports(files)
         self.assertEqual(problems, [])
 
-    # REQ-DEV-25
     def test_exemption_matches_one_line_and_goes_stale(self):
         path = "pkg/owner_test.cc"
         line = "const auto foreign = (::getpid() + 1) << 2;"
@@ -1016,7 +1004,7 @@ class PidPortTest(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("exemption", problems[0])
 
-    # REQ-DEV-25: the exemptions are the linted tree's own file, so a tree
+    # The exemptions are the linted tree's own file, so a tree
     # that is not talOS (a fixture) neither inherits talOS's entries nor
     # fails them as stale; a tree without the file exempts nothing.
     def test_the_exemptions_are_the_linted_trees_own(self):
@@ -1047,7 +1035,6 @@ class PidPortTest(unittest.TestCase):
                 self.assertTrue(problems[0].startswith(
                     f"{checker.PID_EXEMPTIONS}:"), problems)
 
-    # REQ-DEV-25
     def test_unparsable_or_unreadable_test_source_fails_closed(self):
         # A source the lint cannot read proves nothing, whether or not its
         # text names a pid (`getattr(os, "get" + "pid")` names none).
@@ -1081,7 +1068,6 @@ class PidNameTest(unittest.TestCase):
     concurrent sandboxed runs, so one that leaves the run's own TEST_TMPDIR
     (a TALOS_SHM_NAMESPACE, a path in /tmp or /dev/shm) collides."""
 
-    # REQ-DEV-25
     def test_a_pid_named_namespace_or_shared_path_is_refused(self):
         cases = {
             "pkg/env_test.py":
@@ -1169,7 +1155,7 @@ class PidNameTest(unittest.TestCase):
         })
         self.assertEqual(problems, [])
 
-    # REQ-DEV-25: the lint starts by observing: today's hits are its
+    # The lint starts by observing: today's hits are its
     # baseline, by file and exact count, so a new one fails and a fixed one
     # must lower its line.
     def test_the_baseline_holds_exact_counts(self):
@@ -1195,7 +1181,7 @@ class PidNameTest(unittest.TestCase):
         self.assertTrue(problems[0].startswith(
             f"{checker.PID_NAME_BASELINE}:1:"), problems)
 
-    # REQ-DEV-25: the baseline only shrinks. Against the list at the merge
+    # The baseline only shrinks. Against the list at the merge
     # base a new line or a raised count fails, so a commit cannot add a hit
     # and raise its line together; a lowered or deleted line passes.
     def test_the_baseline_only_shrinks_from_its_base(self):
@@ -1211,7 +1197,7 @@ class PidNameTest(unittest.TestCase):
                 self.assertTrue(problems[0].startswith(
                     f"{checker.PID_NAME_BASELINE}: "), problems)
 
-    # REQ-DEV-25: a merge base without the list holds no line, so a branch
+    # A merge base without the list holds no line, so a branch
     # that introduces the list with a line in it fails under --base, and
     # one that introduces it empty (comments only) passes.
     def test_a_base_without_the_list_holds_no_line(self):

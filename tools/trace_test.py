@@ -808,7 +808,6 @@ class TraceTest(unittest.TestCase):
         }))
         self.assertEqual(failures, 0, out)
 
-    # REQ-DEV-25
     def test_quarantine_tracks_aug_assign_mutating_calls_aliases_and_order(
             self):
         # Statement-order evaluation catches quarantine tags introduced via

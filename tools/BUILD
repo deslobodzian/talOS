@@ -795,7 +795,7 @@ py_test(
     main = "run_clang_tidy_test.py",
 )
 
-# REQ-DEV-25: the tracked first-party headers .clang-tidy's HeaderFilterRegex
+# The tracked first-party headers .clang-tidy's HeaderFilterRegex
 # does not match (clang-tidy reports nothing in them) are exactly a baseline.
 # Reads .clang-tidy and `git ls-files` from the source tree beside this file,
 # which are not Bazel inputs, so it is never cached (`external`).

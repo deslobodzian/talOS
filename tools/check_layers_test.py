@@ -1904,7 +1904,7 @@ class CheckNodeSourcesTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 1, f"{name}: {out}")
                 self.assertIn("bench/arm/BUILD:1:", out)
 
-    # REQ-CONTRACT-16, REQ-DEV-25
+    # REQ-CONTRACT-16
     def test_bazel_query_exit_3_rejects_ansi_prefixed_and_relative_external_errors(
             self):
         bazel = check_layers.Bazel()

@@ -161,7 +161,7 @@ class SlowTestsTest(unittest.TestCase):
                     slow_tests.query_lanes()
                 self.assertNotEqual(raised.exception.code, 0)
 
-    # REQ-DEV-25: targets carrying multiple lane tags must fail closed rather
+    # Targets carrying multiple lane tags must fail closed rather
     # than picking a looser budget or dodging `--enforce`.
     def test_multiple_lane_tags_fail_closed(self):
         for tags in (
@@ -226,7 +226,7 @@ class SlowTestsTest(unittest.TestCase):
         self.assertIn("heavy", str(raised.exception))
         self.assertIn("integration", str(raised.exception))
 
-    # REQ-DEV-25: exit code 3 from bazel query fails closed whenever stderr
+    # Exit code 3 from bazel query fails closed whenever stderr
     # reports any non-external (workspace) package failure or no external error.
     def test_lane_query_exit_3_fails_closed_on_workspace_errors(self):
         external_stderr = (
@@ -318,7 +318,7 @@ class SlowTestsTest(unittest.TestCase):
                                  "--testlogs", os.path.join(root, "testlogs")])
         self.assertNotEqual(raised.exception.code, 0)
 
-    # REQ-DEV-25: empty --enforce, unknown/malformed --lanes entries, NaN
+    # Empty --enforce, unknown/malformed --lanes entries, NaN
     # durations, truncated cache_status, and root-package tests must fail
     # closed rather than silently passing overruns.
     def test_fail_closed_on_empty_enforce_bad_lanes_nan_and_root_package(self):
