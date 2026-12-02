@@ -51,7 +51,7 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
   `//talOS/introspection:{registry,reporter}`, `//talOS/launcher:launcher_lib`,
   or internal `//talOS/node:*` targets (anything in `//talOS/node:*` other than
   `//talOS/node:node`);
-- structural Bazel visibility enforcement (RULES.md 2 / ARCH-2): privileged
+- structural Bazel visibility enforcement (RULES.md 2): privileged
   internal targets (`//talOS/node:{access,access_hdr,loop_port}`,
   `//talOS/devices:{access,access_hdr}`,
   `//talOS/rtms:{rtms,wake,process_liveness}`,
@@ -123,7 +123,7 @@ label (including Bzlmod canonical labels), a `load` from `@mujoco` or
 `MODULE.bazel` or `*.MODULE.bazel` file: only that package may depend on MuJoCo
 (docs/METHODOLOGY.md §13).
 
-Structural enforcement (ARCH-2 / RULES.md 2): Bazel visibility (checked above
+Structural enforcement (RULES.md 2): Bazel visibility (checked above
 for every restricted target) prevents robot node code from depending on
 privileged internal or transport targets, and `implementation_deps` on
 `//talOS/node:node` and `//talOS/devices:devices` excludes their headers from
@@ -186,7 +186,7 @@ back through the same queries, each shape of set the checks render (its
 filters) must match a target in at least one check, and the visibility
 queries must report the public `//talOS/node:node`.
 
-ALLOWLIST holds any Bazel exceptions (empty since ARCH-2). NON_NODE_CLI_FILES
+ALLOWLIST holds any Bazel exceptions (empty). NON_NODE_CLI_FILES
 maps non-node CLI binaries
 that sit beside a node package to the exact transport/wire headers they may
 include (never exempting `NodeAccess`, `HardwareAccess`, `node/access.h`,
@@ -881,7 +881,7 @@ def run(backend, out=sys.stdout, robots=()):
         failures += 1
         print(f"STALE allowlist entry {frm} -> {to}: no check covers it",
               file=out)
-    # Structural Bazel visibility checks (RULES.md 2 / ARCH-2): none of the
+    # Structural Bazel visibility checks (RULES.md 2): none of the
     # restricted targets (including every cc_library under
     # talOS/simulation/mujoco/...) may be //visibility:public or
     # //:__subpackages__, and node packages may not see targets restricted to

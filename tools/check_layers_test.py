@@ -10,8 +10,8 @@ from unittest import mock
 
 from tools import check_layers
 
-# label -> (generator macro or None, [deps]). Every label is a rule. With
-# ARCH-2 resolved, ALLOWLIST is empty and this graph passes with no exceptions.
+# label -> (generator macro or None, [deps]). Every label is a rule.
+# ALLOWLIST is empty and this graph passes with no exceptions.
 GRAPH = {
     "//talOS/memory:residency": (None, []),
     "//talOS/memory:shared_memory": (None, ["//talOS/memory:residency"]),
@@ -215,7 +215,7 @@ def matches(label, pattern):
     return package(label) == root or package(label).startswith(root + "/")
 
 
-# Default restricted visibility table matching the real BUILD files (ARCH-2),
+# Default restricted visibility table matching the real BUILD files,
 # and the public node API the visibility controls look for.
 VISIBILITY = {
     "//talOS/node:node": ("//visibility:public",),
