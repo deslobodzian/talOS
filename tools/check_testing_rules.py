@@ -1,5 +1,6 @@
-"""Static lint for docs/TESTING.md §6.7 (perf host qualification) and §8.2
-(e2e/soak failure artifact preservation).
+"""Static lint for docs/TESTING.md §6.7 (perf host qualification, and the
+macOS sanitizer exclusion of host-gated tests) and §8.2 (e2e/soak failure
+artifact preservation).
 
     python3 tools/check_testing_rules.py   # from the workspace root
 
@@ -18,6 +19,12 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
            source (outside comments).
    - Any non-C++ `perf`-tagged target must record `[HOST_UNQUALIFIED]` in its
      source (outside comments and Python docstrings).
+   - Every test target that depends on `//talOS/process:host_qualification`
+     (in any `select(...)` branch, through variables, `+` or `**kwargs`) must
+     carry `no_macos_sanitizer` in its own `tags` (in every branch), since the
+     macOS sanitizer runner fails its host gate before the product is judged.
+     The helper's own unit test, `//talOS/process:host_qualification_test`,
+     is exempt. Test rules whose `deps` cannot be resolved are errors.
 
 2. Failure artifact preservation for `e2e`- and `soak`-tagged targets and
    `talos_sim_test` rules (docs/TESTING.md §8.2):
@@ -53,6 +60,11 @@ import sys
 
 SIM_CHECK_PATH = "talOS/build/sim_check.py"
 HOST_QUALIFICATION_DEP = "//talOS/process:host_qualification"
+MACOS_SANITIZER_TAG = "no_macos_sanitizer"
+# The helper's own unit test judges its percentile and StallMeter code, not
+# the host, so it stays in the macOS sanitizer lanes.
+HOST_QUALIFICATION_SELF_TESTS = frozenset(
+    {"//talOS/process:host_qualification_test"})
 CPP_SUFFIXES = (".cc", ".cpp", ".cxx", ".mm")
 SHELL_SUFFIXES = (".sh", ".bash")
 CC_TEST_RULES = frozenset({"cc_test", "talos_cc_test"})
@@ -724,6 +736,41 @@ def _check_perf_target(label, build_path, lineno, is_cpp, kws, package,
     return problems
 
 
+def _check_host_gated_target(label, build_path, lineno, kws, star_kwargs,
+                             package, bindings):
+    """A test depending on the host-qualification helper carries
+    `no_macos_sanitizer` (docs/TESTING.md §6.7, §8.5)."""
+    if label in HOST_QUALIFICATION_SELF_TESTS:
+        return []
+    dep_nodes = ([kws["deps"]] if "deps" in kws else []) + list(star_kwargs)
+    possible_deps = set()
+    deps_resolved = True
+    for node in dep_nodes:
+        vals, ok = _possible_strings(node, bindings)
+        possible_deps |= vals
+        deps_resolved = deps_resolved and ok
+    if not deps_resolved:
+        return [
+            f"{build_path}:{lineno}: {label}: deps/kwargs on a test rule must "
+            f"be statically resolvable (docs/TESTING.md §6.7: a dependent of "
+            f"{HOST_QUALIFICATION_DEP} carries {MACOS_SANITIZER_TAG})"
+        ]
+    normalized = {_normalize_dep_label(package, d) for d in possible_deps}
+    if HOST_QUALIFICATION_DEP not in normalized:
+        return []
+    guaranteed_tags = (
+        _guaranteed_strings(kws["tags"], bindings) if "tags" in kws else set()
+    )
+    if MACOS_SANITIZER_TAG in guaranteed_tags:
+        return []
+    return [
+        f"{build_path}:{lineno}: {label} depends on {HOST_QUALIFICATION_DEP} "
+        f"and must carry the tag {MACOS_SANITIZER_TAG} in its own tags "
+        f"(docs/TESTING.md §6.7: the macOS sanitizer runner fails its host "
+        f"gate before the product is judged)"
+    ]
+
+
 def _extract_target_sources(label, build_path, lineno, kws, package, bindings):
     """Returns ([workspace_relative_src, ...], error_or_None)."""
     srcs = []
@@ -1054,6 +1101,11 @@ def _check_call(call, state):
             state.package, state.bindings, state.files_set, state.read,
             default_srcs=default_srcs,
         ))
+
+    if _is_test_rule(rule_name, state.test_rule_names):
+        state.problems.extend(_check_host_gated_target(
+            label, state.path, lineno, kws, star_kwargs, state.package,
+            state.bindings))
 
     if not is_sim_test and ("e2e" in possible_tags or "soak" in possible_tags):
         state.e2e_count += 1

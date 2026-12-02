@@ -49,6 +49,7 @@ cc_test(
     srcs = ["sample_perf_test.cc"],
     tags = [
         "exclusive",
+        "no_macos_sanitizer",
         "perf",
     ],
     deps = [
@@ -70,7 +71,7 @@ cc_test(
 cc_test(
     name = "stall_perf_test",
     srcs = ["stall_perf_test.cc"],
-    tags = ["exclusive", "perf"],
+    tags = ["exclusive", "no_macos_sanitizer", "perf"],
     deps = [":host_qualification"],
 )
 """,
@@ -108,7 +109,7 @@ cc_test(
 cc_test(
     name = "partial_select_perf_test",
     srcs = ["partial_select_perf_test.cc"],
-    tags = ["perf"],
+    tags = ["no_macos_sanitizer", "perf"],
     deps = select({
         "@platforms//os:macos": ["//talOS/process:host_qualification"],
         "//conditions:default": [],
@@ -128,7 +129,7 @@ cc_test(
 cc_test(
     name = "all_branch_select_perf_test",
     srcs = ["a_perf_test.cc"],
-    tags = ["perf"],
+    tags = ["no_macos_sanitizer", "perf"],
     deps = select({
         "@platforms//os:macos": ["//talOS/process:host_qualification", ":mac"],
         "//conditions:default": ["//talOS/process:host_qualification"],
@@ -137,7 +138,7 @@ cc_test(
 cc_test(
     name = "concat_select_perf_test",
     srcs = ["a_perf_test.cc"],
-    tags = ["perf"],
+    tags = ["no_macos_sanitizer", "perf"],
     deps = ["//talOS/process:host_qualification"] + select({
         "@platforms//os:macos": [":mac"],
         "//conditions:default": [],
@@ -410,7 +411,7 @@ cc_test(
 cc_test(
     name = "digit_sep_ok_perf_test",
     srcs = ["ok.cc"],
-    tags = ["perf"],
+    tags = ["no_macos_sanitizer", "perf"],
     deps = ["//talOS/process:host_qualification"],
 )
 """,
@@ -430,7 +431,7 @@ cc_test(
 cc_test(
     name = "digit_sep_spoof_perf_test",
     srcs = ["spoof.cc"],
-    tags = ["perf"],
+    tags = ["no_macos_sanitizer", "perf"],
     deps = ["//talOS/process:host_qualification"],
 )
 """,
@@ -743,6 +744,150 @@ cc_test(
                     any("statically resolvable" in p for p in problems),
                     problems,
                 )
+
+
+class HostGatedMacosSanitizerTagTest(unittest.TestCase):
+    """docs/TESTING.md §6.7: a test depending on the host-qualification
+    helper carries `no_macos_sanitizer`, however its tags and deps are
+    spelled."""
+
+    # REQ-DEV-25
+    def test_dependent_without_the_tag_fails_closed(self):
+        cases = {
+            "multi_line_tags_plus_deps": """
+cc_test(
+    name = "gated_test",
+    srcs = ["gated_test.cc"],
+    tags = [
+        "exclusive",
+        "integration",
+    ],
+    deps = [
+        "@googletest//:gtest_main",
+    ] + [
+        "//talOS/process:host_qualification",
+    ],
+)
+""",
+            "deps_through_a_variable_and_aug_assign": """
+DEPS = ["@googletest//:gtest_main"]
+DEPS += ["//talOS/process:host_qualification"]
+cc_test(
+    name = "gated_test",
+    srcs = ["gated_test.cc"],
+    tags = ["integration"],
+    deps = DEPS,
+)
+""",
+            "dep_in_one_select_branch": """
+cc_test(
+    name = "gated_test",
+    srcs = ["gated_test.cc"],
+    deps = select({
+        "@platforms//os:linux": ["//talOS/process:host_qualification"],
+        "//conditions:default": [],
+    }),
+)
+""",
+            "tag_in_one_select_branch": """
+cc_test(
+    name = "gated_test",
+    srcs = ["gated_test.cc"],
+    tags = select({
+        "@platforms//os:macos": ["no_macos_sanitizer"],
+        "//conditions:default": [],
+    }),
+    deps = ["//talOS/process:host_qualification"],
+)
+""",
+            "deps_and_tags_in_kwargs": """
+ARGS = {
+    "deps": ["//talOS/process:host_qualification"],
+    "tags": ["no_macos_sanitizer"],
+}
+cc_test(
+    name = "gated_test",
+    srcs = ["gated_test.cc"],
+    **ARGS
+)
+""",
+        }
+        for case, build in cases.items():
+            with self.subTest(case=case):
+                problems, _ = run_check({
+                    "talOS/build/sim_check.py": VALID_SIM_CHECK,
+                    "pkg/BUILD": build,
+                    "pkg/gated_test.cc": "int main() { return 0; }\n",
+                })
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("//pkg:gated_test", problems[0])
+                self.assertIn("no_macos_sanitizer", problems[0])
+
+        # Inside talOS/process the relative label is the same dependency.
+        problems, _ = run_check({
+            "talOS/build/sim_check.py": VALID_SIM_CHECK,
+            "talOS/process/BUILD": """
+cc_test(
+    name = "gated_test",
+    srcs = ["gated_test.cc"],
+    deps = [":host_qualification"],
+)
+""",
+            "talOS/process/gated_test.cc": "int main() { return 0; }\n",
+        })
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("//talOS/process:gated_test", problems[0])
+
+        # Deps the lint cannot resolve are refused, not assumed clean.
+        problems, _ = run_check({
+            "talOS/build/sim_check.py": VALID_SIM_CHECK,
+            "pkg/BUILD": """
+cc_test(
+    name = "gated_test",
+    srcs = ["gated_test.cc"],
+    deps = some_macro_deps(),
+)
+""",
+            "pkg/gated_test.cc": "int main() { return 0; }\n",
+        })
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("statically resolvable", problems[0])
+
+    # REQ-DEV-25
+    def test_dependent_with_the_tag_and_the_helpers_own_test_pass(self):
+        problems, _ = run_check({
+            "talOS/build/sim_check.py": VALID_SIM_CHECK,
+            "pkg/BUILD": """
+TAGS = [
+    "exclusive",
+    "integration",
+]
+cc_test(
+    name = "gated_test",
+    srcs = ["gated_test.cc"],
+    tags = TAGS + [
+        "no_macos_sanitizer",  # host gate fails on the sanitizer runner
+    ],
+    deps = [
+        "@googletest//:gtest_main",
+    ] + ["//talOS/process:host_qualification"],
+)
+cc_library(
+    name = "not_a_test",
+    deps = ["//talOS/process:host_qualification"],
+)
+""",
+            "talOS/process/BUILD": """
+cc_test(
+    name = "host_qualification_test",
+    srcs = ["host_qualification_test.cc"],
+    deps = [":host_qualification"],
+)
+""",
+            "pkg/gated_test.cc": "int main() { return 0; }\n",
+            "talOS/process/host_qualification_test.cc": "int main() {}\n",
+        })
+        self.assertEqual(problems, [])
 
 
 if __name__ == "__main__":

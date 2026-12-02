@@ -235,8 +235,9 @@ Where RULES.md 12 is read too broadly or too narrowly:
    `perf`-tagged C++ target to depend unconditionally on
    `//talOS/process:host_qualification`, use `StallMeter`, and record
    `host_unqualified` and `[HOST_UNQUALIFIED]` (and any non-C++ `perf` target
-   to record `[HOST_UNQUALIFIED]`); timed integration/e2e host preconditions
-   remain review]**
+   to record `[HOST_UNQUALIFIED]`), and every test depending on
+   `//talOS/process:host_qualification` to carry `no_macos_sanitizer`; timed
+   integration/e2e host preconditions remain review]**
 8. **Statistics over single samples.** A lateness or gap assertion uses the
    quantity the requirement names (the maximum inside a window, or a
    percentile over at least 50 samples), as
@@ -407,6 +408,7 @@ the host can run it. It is never noise.
 5. **A sanitizer changes time, not truth.** A test that fails only under a
    sanitizer by timeout either has a wall-clock wait (wrong tier) or needs
    `no_asan`/`no_tsan`/`no_macos_sanitizer` with the reason on the same line.
+   A host-gated test carries `no_macos_sanitizer` by rule (§6.7).
 
 ## 9. Lanes and CI
 
@@ -506,8 +508,9 @@ compiles against a workstation's installed package and fails in CI
 build, reads the build's `.d` files for it).
 `tools/prepush.sh`, the pre-push rung
 ([DEVELOPMENT.md §5](DEVELOPMENT.md#5-verification-ladder)), reproduces
-them. CI's source lints (test time, testing rules (`perf` host qualification
-and `e2e`/`soak` failure artifacts), links, requirement trace, node test
+them. CI's source lints (test time, testing rules (`perf` host qualification,
+`no_macos_sanitizer` on host-gated tests and `e2e`/`soak` failure
+artifacts), links, requirement trace, node test
 matrix, METHODOLOGY.md §13's `bazel_dep` table, `layers-src`
 (`tools/check_layers.py --source-only`), and the RULES.md 4
 commissioning check against the diff base) are
