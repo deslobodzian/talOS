@@ -6,6 +6,7 @@
 #include <linux/videodev2.h>
 #include <poll.h>
 #include <sys/time.h>
+#include <time.h>
 
 #include <algorithm>
 #include <cmath>
@@ -298,6 +299,13 @@ struct V4L2Syscalls {
   std::function<void*(void*, size_t, int, int, int, off_t)> mmap_fn;
   std::function<int(void*, size_t)> munmap_fn;
   std::function<int(pollfd*, nfds_t, int)> poll_fn;
+  // Reads the clock each dequeued buffer's driver timestamp is judged
+  // against (CLOCK_MONOTONIC, the clock of a buffer flagged
+  // V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC), as clock_gettime does.
+  std::function<int(clockid_t, timespec*)> clock_gettime_fn;
+  // The node clock in nanoseconds (event::Poller::now), which the accepted
+  // driver timestamp is mapped into.
+  std::function<int64_t()> node_now_ns_fn;
 };
 
 std::unique_ptr<CameraSource> CreateV4L2CameraSourceForTest(

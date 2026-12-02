@@ -48,6 +48,11 @@ V4L2Syscalls DefaultSyscalls() {
       .munmap_fn = [](void* addr, size_t len) { return ::munmap(addr, len); },
       .poll_fn = [](pollfd* fds, nfds_t nfds,
                     int timeout) { return ::poll(fds, nfds, timeout); },
+      .clock_gettime_fn =
+          [](clockid_t clock, timespec* now) {
+            return ::clock_gettime(clock, now);
+          },
+      .node_now_ns_fn = [] { return event::Poller::now().nanos(); },
   };
 }
 
@@ -59,6 +64,8 @@ V4L2Syscalls WithDefaults(V4L2Syscalls sys) {
   if (!sys.mmap_fn) sys.mmap_fn = defaults.mmap_fn;
   if (!sys.munmap_fn) sys.munmap_fn = defaults.munmap_fn;
   if (!sys.poll_fn) sys.poll_fn = defaults.poll_fn;
+  if (!sys.clock_gettime_fn) sys.clock_gettime_fn = defaults.clock_gettime_fn;
+  if (!sys.node_now_ns_fn) sys.node_now_ns_fn = defaults.node_now_ns_fn;
   return sys;
 }
 
@@ -706,10 +713,10 @@ class Source final : public CameraSource {
         break;
       }
       timespec now{};
-      clock_gettime(CLOCK_MONOTONIC, &now);
+      sys_.clock_gettime_fn(CLOCK_MONOTONIC, &now);
       const int64_t delivery =
           static_cast<int64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
-      const int64_t node_delivery = event::Poller::now().nanos();
+      const int64_t node_delivery = sys_.node_now_ns_fn();
       const auto resolved = ResolveV4L2Timestamp(
           buffer.flags, buffer.timestamp, delivery, node_delivery, driver_);
       const size_t size = static_cast<size_t>(stride_) * mode.height;
