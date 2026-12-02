@@ -21,7 +21,7 @@ the constructor; `update()` runs every period.
 | `now().nanos()` | `node.now_ns` | the node clock in integer ns, for a message time such as `sample_time_ns` (`round(node.now * 1e9)` is exact only below 2^51 ns, 26 days of node clock) |
 | `session_dir()` → `std::optional<std::filesystem::path>` | `node.session_dir` → `str \| None` | the session output directory the launcher started this node under (the parent of `--log`), `nullopt`/`None` without `--log` (tests) and in every offline run, `--log` or not (`--describe`, `--replay`, `--replay-inputs`). Nodes that record per-session artifacts (e.g. vision frame recording) write under `<session_dir>/<artifact>/`; state a node keeps per session or across restarts (an autonomous node's routine selection and progress, for one) is gated on it, so a replay never reads or writes the robot's copy |
 | `trajectory_path("name")` → `std::filesystem::path` | `node.trajectory_path("name")` → `str` | the absolute path of this subsystem's [`[trajectories]`](#parameters) entry; an undeclared name is an error naming the subsystem and `trajectories.<name>` |
-| `describing()` → `bool` | `node.describing` → `bool` | true only while the binary builds the node for `--describe`, the launcher's probe, which has a deadline (`--describe-timeout-ms`) and never runs `update()`, `every()` or a callback; false under `Sim`, `--sim`, `--replay` and on the robot (a `talos.cpp_node` shares its host's node). Use it to skip building heavy native backends (a pose estimator need not import wpimath or GTSAM then) and to open no device: the probe must touch no shared memory, hardware, network or camera. Validate every parameter and declare every subscription, publication and `AllowUntargetedOutputs` opt-out either way: the endpoints must be identical, since the launcher builds the graph from the probe, [passes `--targeted-outputs` to every run of a targeted actuator node](../talOS/launcher/README.md#live-endpoints) (refusing `AllowUntargetedOutputs` at construction, restarts included) and compares each run's live endpoints with the probe |
+| `describing()` → `bool` | `node.describing` → `bool` | true only while the binary builds the node for `--describe`, the launcher's probe, which has a deadline (`--describe-timeout-ms`) and never runs `update()`, `every()` or a callback; false under `Sim`, `--sim`, `--replay` and on the robot (a `talos.cpp_node` shares its host's node). Use it to skip building heavy native backends (a pose estimator need not import wpimath or GTSAM then) and to open no device: the probe must touch no shared memory, hardware, network or camera, and a device the node opens itself is its own to keep out ([devices a node opens itself](#devices-a-node-opens-itself)). Validate every parameter and declare every subscription, publication and `AllowUntargetedOutputs` opt-out either way: the endpoints must be identical, since the launcher builds the graph from the probe, [passes `--targeted-outputs` to every run of a targeted actuator node](../talOS/launcher/README.md#live-endpoints) (refusing `AllowUntargetedOutputs` at construction, restarts included) and compares each run's live endpoints with the probe |
 | `sub.value()`, `sub->field()`, `has_value()` | `sub.value` (`None` before the first), `has_value` | |
 | `sub.fresh()`, `fresh(max_age)`, `age()`, `updated()` | `sub.fresh()`, `fresh(max_age)`, `age`, `updated` | fresh: younger than `[robot] command_timeout_us` |
 | `pub.send(M{...})` | `pub.send(field=value, ...)` or `send(message)` | Python names every field, as the C++ constructor takes every one: an omitted field raises `TypeError` naming it (also for `TargetLane.send`, `sim.publish`, `sim.publish_target`) |
@@ -86,6 +86,30 @@ would drive a 25% duty cycle). They throw `std::logic_error` there
 (`TalosError` in Python), naming the device; an `every()` or callback stores
 what it decided and `update()` applies it. Sends and `rezero` stay legal
 anywhere on the loop thread.
+
+### Devices a node opens itself
+
+The launcher builds every node with `--describe` before each launch, while
+a node of the session before may still hold the same camera or port, and
+the probe runs the constructor but never the loop. The framework keeps its
+own shared memory, registry and hardware link out of the probe; a camera, a
+socket or a file the node opens itself it keeps out on its own, since
+nothing in `talOS/node` or `talOS/vision` checks it. Open such a device
+only once the loop runs (from `update()`, or on a worker that waits for
+`update()` to hand it the time), or skip it when `describing()`. A camera
+source opens nothing when it is made
+(`talos::vision::playback::CreateCameraSource`); its `Start()` opens the
+camera, or indexes and decodes a `recording:` directory:
+
+```cpp
+state_ = node.publish<geometry::PoseObservation>("state");  // either way
+if (!node.describing()) {
+  worker_ = std::thread([this] { Capture(); });  // Capture() calls Start()
+}
+```
+
+In Python, `if not node.describing:` guards a `socket.socket(...)` or a
+camera library's open the same way.
 
 ### When messages arrive
 

@@ -45,6 +45,9 @@ instead of opening a camera:
 - `Start()` (on the node's capture worker) indexes the recording and decodes
   its first frame; a missing or malformed recording, or frames of a size other
   than `camera.width` × `camera.height`, fail the start with that reason.
+  Making the source reads nothing; a node's `--describe` probe must not
+  reach `Start()`, as for a live camera
+  ([devices a node opens itself](../../../docs/NODE_DEVELOPMENT_GUIDE.md#devices-a-node-opens-itself)).
 - A playback thread decodes each frame ahead of its time and delivers it at
   `start + pts` on the host monotonic clock (the realtime node clock: Linux
   `CLOCK_MONOTONIC`, macOS `CLOCK_MONOTONIC_RAW`), stamped with that instant,
