@@ -106,7 +106,7 @@ bridge at `/drive` (REQ-OPS-34). It draws the layout `[studio] dashboard` names
 [telemetry README](../talOS/telemetry/README.md#dashboard-layout)) from the
 `/drive` feed ([bridge README](bridge/README.md#driver-dashboard-feed)). It is
 plain TypeScript with no React, a second entry of the same Vite build
-([`vite.config.mjs`](vite.config.mjs)), so it loads about 55 kB
+([`vite.config.mjs`](vite.config.mjs)), so it loads about 63 kB
 (`assets/drive-*.js`, `assets/drive-*.css` and the chunk it shares with
 Studio, `assets/geometry-*.js`: field geometry, the telemetry decoder and the
 alert model) and makes no request beyond
@@ -615,10 +615,10 @@ series' 20 MiB; a snapshot's 2 MiB `kMaxSnapshotBytes` and 8,192-channel
 These hold once a session has opened: while it is indexed, its index
 vectors grow by doubling (a log's end time is in no header), so for an
 instant one can hold up to three times its final size. On a
-generated 203 MiB session (8 logs, 2.75 million records; `bazel run -c opt //studio/review:review_bench`,
-Linux x86-64, a loaded host) the index pass took 0.49 s and kept 66,240 B
-(2,760 log-file seconds), a series of 8 channels over the whole session
-0.46 s, and peak resident memory was 5.7 MiB.
+generated 197.6 MiB session (8 logs, 2.50 million records; `bazel run -c opt //studio/review:review_bench`,
+Linux x86-64, a loaded host) the index pass took 0.52 s and kept 60,096 B
+(2,504 log-file seconds), a series of 8 channels over the whole session
+0.46 s, and peak resident memory was 5.2 MiB.
 
 The API's shapes are pinned by golden responses for the review tests'
 fixture session, [`review/testdata/golden`](review/testdata/golden):
