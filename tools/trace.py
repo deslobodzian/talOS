@@ -1,6 +1,6 @@
 """Ties tests to requirements: docs/TESTING.md §3, docs/DESIGN.md §6.
 
-    python3 tools/trace.py --check    # CI lint job, from the workspace root
+    python3 tools/trace.py --check [--base REV]  # CI lint job, from the root
     python3 tools/trace.py --report   # requirement -> tagged tests
 
 Standard library only; no Bazel. Over the tracked files:
@@ -22,10 +22,14 @@ names why); only an attached tag counts.
   and every framework catalogue's too (below);
 - a tag attached to no test case (file:line) that tools/trace_unattached.txt
   does not list, and a line of that list whose count is not the number of
-  such tags left (`<path> <REQ-ID> <count>`; the list only shrinks). A listed
-  tag still counts, and every unattached tag is printed. A robot repository
-  (`--framework-catalogue`) has no list: its unattached tags are printed and
-  count;
+  such tags left (`<path> <REQ-ID> <count>`), or that is listed twice. With
+  `--base REV` (tools/source_lints.sh passes CI's and prepush's), also a
+  line the list at the merge base with REV lacks, or one whose count has
+  risen since, so the list only shrinks (`baseline_growth`; a renamed
+  file's line moves at its count or lower); without it the comparison is
+  not made, and says so. A listed tag still counts, and every unattached
+  tag is printed. A robot repository (`--framework-catalogue`) has no list:
+  its unattached tags are printed and count;
 - a SAFE or CONTRACT requirement, or any P0, with no tagged test and no
   verification cited: an open TODO.md item's ID (`- [ ] **ID`) in its row,
   or (when its `Cheapest tier` names no runnable tier) a quoted BRINGUP.md
@@ -1689,6 +1693,63 @@ def parse_unattached_baseline(text):
     return baseline, errors
 
 
+def baseline_growth(current, base, renames):
+    """A failure for each line of UNATTACHED (`current`, as
+    `parse_unattached_baseline` gives it) that the list at the merge base
+    (`base`, the same) lacks or lists with a lower count: the list only
+    shrinks. `renames` maps each path git found renamed since then to its
+    old path; the new path's line may carry the old path's entry, at its
+    count or lower, once the old path's line is gone."""
+    failures = []
+    for (path, req_id), (count, number) in sorted(current.items()):
+        where = f"{UNATTACHED}:{number}: {path} {req_id}"
+        if (path, req_id) in base:
+            was = base[(path, req_id)][0]
+            if count > was:
+                failures.append(
+                    f"{where} lists {count} unattached tag(s), {was} at the "
+                    f"base; the list only shrinks: attach the tag to the "
+                    f"test case it proves (docs/TESTING.md §3)")
+            continue
+        old = renames.get(path)
+        if (old is not None and (old, req_id) in base and
+                (old, req_id) not in current and
+                count <= base[(old, req_id)][0]):
+            continue
+        failures.append(
+            f"{where} is not in the list at the base; the list only "
+            f"shrinks: attach the tag to the test case it proves "
+            f"(docs/TESTING.md §3)")
+    return failures
+
+
+def base_baseline(base):
+    """(merge base, UNATTACHED's text there, {new path: old path} of the
+    renames from it to the work tree) for `--base REV`; ValueError when git
+    cannot say. A list absent at the merge base is empty."""
+
+    def git(*args):
+        proc = subprocess.run(["git", *args], capture_output=True)
+        if proc.returncode:
+            raise ValueError(f"--base {base}: git {' '.join(args)}: "
+                             f"{proc.stderr.decode(errors='replace').strip()}")
+        return proc.stdout.decode(errors="replace")
+
+    rev = git("merge-base", base, "HEAD").strip()
+    text = (git("show", f"{rev}:{UNATTACHED}")
+            if git("ls-tree", rev, "--", UNATTACHED).strip() else "")
+    fields = git("diff", "-M", "--name-status", "-z", rev, "--").split("\0")
+    renames, i = {}, 0
+    while i < len(fields) and fields[i]:
+        if fields[i][:1] in "RC":
+            if fields[i][0] == "R":
+                renames[fields[i + 2]] = fields[i + 1]
+            i += 3
+        else:
+            i += 2
+    return rev, text, renames
+
+
 def framework_ids(catalogue, frameworks, read):
     """({id: the framework catalogue holding it}, [failures]): a framework
     catalogue with no rows, duplicate IDs, or an ID in two catalogues fail."""
@@ -1709,9 +1770,11 @@ def framework_ids(catalogue, frameworks, read):
     return owners, failures
 
 
-def trace(files, read, today, frameworks=()):
+def trace(files, read, today, frameworks=(), base=None):
     """(failures, {id: [(path, line)]}, {id: citation}, catalogue,
-    {(path, id): [line]} of tags attached to no test)."""
+    {(path, id): [line]} of tags attached to no test). `base` is
+    `base_baseline`'s answer for `--base`: UNATTACHED is then held to the
+    list at that merge base (`baseline_growth`)."""
     failures = []
     catalogue, scope, duplicates = parse_requirements(read(REQUIREMENTS))
     for number, req_id in duplicates:
@@ -1776,6 +1839,10 @@ def trace(files, read, today, frameworks=()):
                     f"{path}:{line}: tag {req_id} is not attached to a test "
                     f"({UNATTACHED}:{number} lists {count} in this file)"
                     for line in unattached[(path, req_id)])
+        if base is not None:
+            _, base_text, renames = base
+            failures.extend(baseline_growth(
+                baseline, parse_unattached_baseline(base_text)[0], renames))
 
     for label, build, _, non_literal_srcs in quarantined:
         if non_literal_srcs:
@@ -1896,10 +1963,10 @@ def trace(files, read, today, frameworks=()):
     return failures, tests, citations, catalogue, unattached
 
 
-def check(files, read, today, out=sys.stdout, frameworks=()):
+def check(files, read, today, out=sys.stdout, frameworks=(), base=None):
     """Prints each failure; returns how many there were."""
     failures, tests, _, catalogue, unattached = trace(files, read, today,
-                                                       frameworks)
+                                                       frameworks, base)
     for failure in failures:
         print(failure, file=out)
     listed = [f"{path}:{line} {req_id}"
@@ -1918,6 +1985,10 @@ def check(files, read, today, out=sys.stdout, frameworks=()):
               f"tagged tests, {waived} waived; cheapest tier enforced" +
               "".join(f"; tags of {path} accepted" for path in frameworks),
               file=out)
+    if not frameworks:
+        print(f"trace: {UNATTACHED} " +
+              (f"compared with the list at {base[0][:12]}" if base else
+               "not compared with a base (no --base)"), file=out)
     return len(failures)
 
 
@@ -1980,6 +2051,8 @@ def main():
                         metavar="PATH")
     parser.add_argument("--talos-catalogue", action="store_true")
     parser.add_argument("--root-of", metavar="FILE")
+    parser.add_argument("--base", metavar="REV",
+                        help=f"hold {UNATTACHED} to its merge base with REV")
     args = parser.parse_args()
     frameworks = [os.path.abspath(p) for p in args.framework_catalogue]
     if args.talos_catalogue:
@@ -1991,7 +2064,15 @@ def main():
     if args.report:
         report(files, read_file, today, frameworks=frameworks)
         return 0
-    return 1 if check(files, read_file, today, frameworks=frameworks) else 0
+    base = None
+    if args.base is not None and not frameworks:
+        try:
+            base = base_baseline(args.base)
+        except ValueError as error:
+            print(f"trace: {error}", file=sys.stderr)
+            return 1
+    return 1 if check(files, read_file, today, frameworks=frameworks,
+                      base=base) else 0
 
 
 if __name__ == "__main__":

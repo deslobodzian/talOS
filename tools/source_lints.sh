@@ -21,10 +21,12 @@
 #                sanitizer opt-out tag gives its reason (§8.5)
 #   links        tools/check_links.py: every relative markdown link and
 #                anchor resolves
-#   trace        tools/trace.py --check: every SAFE, CONTRACT and P0
-#                requirement has a tagged test (docs/TESTING.md §3,
-#                docs/DESIGN.md §6; known gaps in tools/trace_waivers.txt,
-#                which may only shrink)
+#   trace        tools/trace.py --check [--base <rev>]: every SAFE,
+#                CONTRACT and P0 requirement has a tagged test
+#                (docs/TESTING.md §3, docs/DESIGN.md §6; known gaps in
+#                tools/trace_waivers.txt, which may only shrink); with
+#                --base, tools/trace_unattached.txt adds no line and raises
+#                no count since the merge base with <rev>
 #   node-matrix  tools/check_node_matrix.py --baseline
 #                tools/check_node_matrix_baseline.txt: every node test has
 #                its matrix cases (docs/TESTING.md §7; the baseline may only
@@ -83,7 +85,7 @@ lint() {  # lint NAME COMMAND...
 lint test-time python3 tools/lint_test_time.py
 lint testing-rules python3 tools/check_testing_rules.py
 lint links python3 tools/check_links.py
-lint trace python3 tools/trace.py --check
+lint trace python3 tools/trace.py --check ${base:+--base "$base"}
 lint node-matrix python3 tools/check_node_matrix.py \
   --baseline tools/check_node_matrix_baseline.txt
 lint deps python3 tools/check_deps_listed.py

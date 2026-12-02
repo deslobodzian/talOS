@@ -3,6 +3,7 @@
 import datetime
 import io
 import os
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -1232,13 +1233,106 @@ class TagAttachmentTest(unittest.TestCase):
                  "lists 1 unattached tag(s), 0 remain"),
                 ("malformed", ATTACHED_CC["stacked"],
                  "talOS/node/node_test.cc REQ-SAFE-01\n", 1,
-                 "want `<path> <REQ-ID> <count>`")):
+                 "want `<path> <REQ-ID> <count>`"),
+                ("listed twice", header, listed + listed, 1,
+                 "is listed twice")):
             with self.subTest(name):
                 failures, out = check(tree(**{
                     "talOS/node/node_test.cc": source,
                     trace.UNATTACHED: baseline}))
                 self.assertEqual(failures, expected, out)
                 self.assertIn(needle, out)
+
+    # The list only shrinks against the list at the merge base: a line it
+    # lacks there, or a count raised since, fails though the counts are
+    # exact; a lowered or deleted line passes with no other file touched,
+    # and a renamed file's line moves at its count or lower.
+    def test_the_unattached_baseline_never_grows_past_its_base(self):
+        a, b = "talOS/node/a_test.cc", "talOS/node/b_test.cc"
+        base = f"{a} REQ-SAFE-01 2\n{a} REQ-OPS-01 1\n"
+        for name, current, renames, needle in (
+                ("unchanged", base, {}, None),
+                ("lowered", f"{a} REQ-SAFE-01 1\n{a} REQ-OPS-01 1\n", {},
+                 None),
+                ("deleted", f"{a} REQ-OPS-01 1\n", {}, None),
+                ("added", base + f"{b} REQ-SAFE-01 1\n", {},
+                 f"{b} REQ-SAFE-01 is not in the list at the base"),
+                ("new ID", base + f"{a} REQ-RT-01 1\n", {},
+                 f"{a} REQ-RT-01 is not in the list at the base"),
+                ("raised", f"{a} REQ-SAFE-01 3\n{a} REQ-OPS-01 1\n", {},
+                 "lists 3 unattached tag(s), 2 at the base"),
+                ("renamed", f"{b} REQ-SAFE-01 2\n{b} REQ-OPS-01 1\n",
+                 {b: a}, None),
+                ("renamed and lowered", f"{b} REQ-SAFE-01 1\n", {b: a},
+                 None),
+                ("renamed and raised", f"{b} REQ-SAFE-01 3\n", {b: a},
+                 f"{b} REQ-SAFE-01 is not in the list at the base"),
+                ("renamed, old line kept", base + f"{b} REQ-SAFE-01 2\n",
+                 {b: a}, f"{b} REQ-SAFE-01 is not in the list at the base"),
+                ("not a rename", f"{b} REQ-SAFE-01 2\n", {b: "c_test.cc"},
+                 f"{b} REQ-SAFE-01 is not in the list at the base")):
+            with self.subTest(name):
+                found = trace.baseline_growth(
+                    trace.parse_unattached_baseline(current)[0],
+                    trace.parse_unattached_baseline(base)[0], renames)
+                if needle is None:
+                    self.assertEqual(found, [])
+                else:
+                    self.assertEqual(len(found), 1, found)
+                    self.assertIn(needle, found[0])
+
+        # Through the check: one change that adds an unattached tag and its
+        # line at the exact count passes without a base and fails with one.
+        files = tree(**{"talOS/node/node_test.cc": UNATTACHED_CC["file header"],
+                        trace.UNATTACHED:
+                            "talOS/node/node_test.cc REQ-SAFE-01 1\n"})
+        out = io.StringIO()
+        self.assertEqual(trace.check(sorted(files), files.get, TODAY, out), 0)
+        self.assertIn("not compared with a base", out.getvalue())
+        out = io.StringIO()
+        self.assertEqual(trace.check(sorted(files), files.get, TODAY, out,
+                                     base=("0" * 40, "", {})), 1)
+        self.assertIn("is not in the list at the base", out.getvalue())
+
+    # `--base`: the list at the merge base, and the renames since, come from
+    # git; the work tree's renames count, and no list at the base is empty.
+    def test_the_base_list_and_renames_come_from_git(self):
+        env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+               "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@example.com"}
+        body = "".join(f"TEST(Node, Case{i}) {{}}\n" for i in range(20))
+        listed = "talOS/a_test.cc REQ-SAFE-01 1\n"
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, env):
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            self.addCleanup(os.chdir, cwd)
+
+            def git(*args):
+                subprocess.run(["git", *args], check=True,
+                               capture_output=True)
+
+            def put(path, text):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+
+            git("init", "-q", "--template=")
+            put("talOS/a_test.cc", body)
+            git("add", ".")
+            git("commit", "-qm", "no list")
+            first = trace.base_baseline("HEAD")
+            put(trace.UNATTACHED, listed)
+            git("add", ".")
+            git("commit", "-qm", "list")
+            git("mv", "talOS/a_test.cc", "talOS/b_test.cc")
+            rev, text, renames = trace.base_baseline("HEAD")
+            with self.assertRaises(ValueError):
+                trace.base_baseline("no-such-revision")
+        self.assertEqual(first[1:], ("", {}))
+        self.assertEqual((len(rev), text), (40, listed))
+        self.assertEqual(renames, {"talOS/b_test.cc": "talOS/a_test.cc"})
 
     # A robot repository's unattached tags are reported and still count, so a
     # talOS update does not fail its trace before it has read them.
