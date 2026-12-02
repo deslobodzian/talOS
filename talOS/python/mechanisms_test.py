@@ -141,10 +141,11 @@ class MechanismsTest(unittest.TestCase):
         self.assertAlmostEqual(arm.goal_rot, 0.25)
         self.assertAlmostEqual(arm.gravity_v, 0.5)
         self.assertAlmostEqual(arm.tolerance_rot, 0.01)
+        # Ideal motors put a motion-magic motor at its demand, at rest.
+        self.assertEqual(arm.velocity_rps, 0.0)
         state = message_type(PositionState).decode
         self.assertEqual(arm.state(), state(message_type(PositionState).encode(
-            {"position_rot": arm.position_rot,
-             "velocity_rps": arm.velocity_rps, "goal_rot": 0.25,
+            {"position_rot": 0.25, "velocity_rps": 0.0, "goal_rot": 0.25,
              "enabled": True, "at_goal": True, "connected": True})))
         self.arm.in_units = True
         self.hold(PositionTarget, "arm", 0.01, position_rot=0.5,
