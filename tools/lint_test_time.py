@@ -7,12 +7,18 @@ RULES.md 3, docs/TESTING.md §6.1 and §8.1, docs/METHODOLOGY.md §9 and §10
 (REQ-RT-06, REQ-RT-17). Over the tracked files it finds:
 
 - `sleep`: a sleep call (`sleep_for`, `sleep_until`, `usleep`, `nanosleep`,
-  `clock_nanosleep`, `sleep(`, `time.sleep(`) in a test source or a node
-  package's source;
+  `clock_nanosleep`, `sleep(`, `time.sleep(`, `asyncio.sleep(`), a wait on
+  no descriptor with a nonzero timeout (`poll(nullptr, 0, 20)`, `ppoll`,
+  `select(0, nullptr, nullptr, nullptr, &tv)`,
+  `select.select([], [], [], t)`) or a `threading.Timer(` in a test source
+  or a node package's source;
 - `clock`: a wall-clock read (`steady_clock::now`, `system_clock::now`,
   `high_resolution_clock::now`, the same through an alias the file declares,
   `using Clock = std::chrono::steady_clock;` then `Clock::now()`,
-  `time.time(`, `time.monotonic(`) in test sources and node code, and in node
+  `time.time(`, `time.monotonic(`) in test sources and node code, in test
+  sources also `clock_gettime(`, `gettimeofday(`, `timespec_get(` and
+  Python `time.clock_gettime[_ns](`, `time.time_ns(`, `time.monotonic_ns(`,
+  `time.perf_counter[_ns](`, `time.process_time[_ns](`, and in node
   code additionally `clock_gettime(`, `gettimeofday(`, `timespec_get(`,
   `Poller::now(` (and aliases of `Poller`), `steady_now(`, `std::time(` /
   `::time(` / bare `time(`, `utc_clock`/`tai_clock`/`gps_clock`/
@@ -69,7 +75,10 @@ per line, where kind is sleep, clock, random, io, lock or retry and count, a
 positive number, is how many lines of that file hit that kind (a reason
 therefore does not start with a digit). A hit not listed fails, and so does
 a listed (path, kind) with no hit left; with a count, so do more hits than
-it, or fewer (lower the count), so the list only shrinks. A reason whose
+it, or fewer (lower the count), so the list only shrinks. A line whose
+reason starts `baseline:` records, with its count, hits a pattern found when
+the lint learned it, observed rather than reviewed; it may sit beside one
+reviewed line of the same path and kind, and their counts add. A reason whose
 first word is a lane (`integration: ...`; fast, heavy, integration, e2e,
 perf, soak) fails when a Bazel test rule whose own source the path is (its
 `main`, its `<name>.py`, else its `srcs`) carries tags that put it in
@@ -108,13 +117,37 @@ NODE_MACRO = re.compile(r"\b(talos_cc_node|talos_py_node|talos_cc_shared_node)"
                         r"\s*\(")
 SOURCE_SUFFIXES = (".cc", ".h", ".cpp", ".hpp", ".py")
 
+_NULL = r"(?:nullptr|NULL|0|None)"
 TIME_PATTERNS = {
     "sleep": re.compile(
         r"\b(sleep_for|sleep_until|usleep|nanosleep|clock_nanosleep|sleep)"
-        r"\s*\(", re.MULTILINE),
+        r"\s*\(" +
+        # A wait on no descriptor with a nonzero timeout is a sleep:
+        # poll(nullptr, 0, 20), ppoll(nullptr, 0, &ts, ...),
+        # select(0, nullptr, nullptr, nullptr, &tv),
+        # Python select.select([], [], [], 0.02).
+        rf"|\bp?poll\s*\(\s*{_NULL}\s*,\s*0\s*,(?!\s*{_NULL}\s*[,)])" +
+        rf"|(?<![.\w])select\s*\(\s*0\s*,\s*{_NULL}\s*,\s*{_NULL}\s*,"
+        rf"\s*{_NULL}\s*,(?!\s*{_NULL}\s*\))" +
+        r"|\bselect\s*\.\s*select\s*\(\s*\[\s*\]\s*,\s*\[\s*\]\s*,"
+        r"\s*\[\s*\]\s*,(?!\s*0\s*\))" +
+        # A timer thread runs its function after a wall-clock delay.
+        r"|\bthreading\s*\.\s*Timer\s*\(", re.MULTILINE),
     "clock": re.compile(r"\b(steady_clock|system_clock|high_resolution_clock)"
                         r"\s*::\s*now\s*\(|\btime\s*\.\s*(time|monotonic)\s*\(",
                         re.MULTILINE),
+}
+# Test sources additionally read the clock through POSIX and Python's other
+# clocks (node code has its own, wider list below).
+TEST_TIME_PATTERNS = {
+    "sleep": TIME_PATTERNS["sleep"],
+    "clock": re.compile(
+        TIME_PATTERNS["clock"].pattern +
+        r"|(?<![.>\w])(?:clock_gettime|gettimeofday|timespec_get)\s*\(" +
+        r"|\btime\s*\.\s*clock_gettime(?:_ns)?\s*\(" +
+        r"|\btime\s*\.\s*(?:time_ns|monotonic_ns|perf_counter(?:_ns)?|"
+        r"process_time(?:_ns)?)\s*\(",
+        re.MULTILINE),
 }
 # Node code (non-test sources in node packages) is additionally barred from
 # POSIX/Poller/Python wall-clock APIs, randomness (REQ-RT-17; METHODOLOGY §9),
@@ -731,7 +764,7 @@ def scan(files, read):
         is_node = (not is_test and path.endswith(SOURCE_SUFFIXES) and
                    in_package(path, packages, build_dirs))
         if is_test:
-            patterns.update(TIME_PATTERNS)
+            patterns.update(TEST_TIME_PATTERNS)
         elif is_node:
             patterns.update(NODE_TIME_PATTERNS)
             if path.endswith(".py"):
@@ -852,11 +885,17 @@ def _string_list(node):
     return values if len(values) == len(node.elts) else None
 
 
+BASELINE = "baseline:"
+
+
 def parse_allowlist(text):
-    """({(path, kind): count or None}, [errors], {(path, kind): reason})
-    from the allowlist's text."""
+    """({(path, kind): count or None}, [errors], {(path, kind): reason},
+    {(path, kind): baseline count}) from the allowlist's text. A line whose
+    reason starts `baseline:` records hits observed unreviewed when a
+    pattern was added: it needs a count, may sit beside one reviewed line
+    of the same file and kind, and the two counts add up."""
     text = text.removeprefix("\ufeff")
-    entries, errors, reasons = {}, [], {}
+    entries, errors, reasons, baseline = {}, [], {}, {}
     for number, line in enumerate(text.splitlines(), 1):
         line = line.strip()
         if not line or line.startswith("#"):
@@ -873,19 +912,32 @@ def parse_allowlist(text):
                           f"random|io|lock|retry [<count>] <reason>`: {line}")
             continue
         key = (fields[0], fields[1])
-        if key in entries:
+        observed = fields[2].startswith(BASELINE)
+        if key in (baseline if observed else reasons):
             errors.append(f"{ALLOWLIST}:{number}: duplicate entry for "
                           f"`{fields[0]} {fields[1]}`")
             continue
-        entries[key] = count
-        reasons[key] = fields[2]
-    return entries, errors, reasons
+        if observed and count is None:
+            errors.append(f"{ALLOWLIST}:{number}: a baseline line needs its "
+                          f"count: {line}")
+            continue
+        if observed:
+            baseline[key] = count
+        else:
+            reasons[key] = fields[2]
+            entries[key] = count
+    for key, count in baseline.items():
+        if key in entries and entries[key] is None:
+            errors.append(f"{ALLOWLIST}: `{key[0]} {key[1]}` has a baseline "
+                          f"line beside a line with no count")
+        entries[key] = (entries.get(key) or 0) + count
+    return entries, errors, reasons, baseline
 
 
 def lint(files, read, allowlist_text, out=sys.stdout):
     """Prints each failure; returns how many there were."""
     hits = scan(files, read)
-    allowed, errors, reasons = parse_allowlist(allowlist_text)
+    allowed, errors, reasons, baseline = parse_allowlist(allowlist_text)
     for error in errors:
         print(error, file=out)
     failures = len(errors)
@@ -940,8 +992,20 @@ def lint(files, read, allowlist_text, out=sys.stdout):
                       file=out)
         elif count is not None and len(lines) < count:
             failures += 1
-            print(f"{ALLOWLIST}: `{path} {kind} {count}` allows more than "
-                  f"its {len(lines)} hits; lower it to {len(lines)}", file=out)
+            observed = baseline.get((path, kind), 0)
+            if observed:
+                fewer = count - len(lines)
+                lower = (f"lower its baseline line to {observed - fewer}"
+                         if fewer < observed else
+                         f"delete its baseline line and lower the other to "
+                         f"{len(lines)}")
+                print(f"{ALLOWLIST}: `{path} {kind}` allows {count} hits "
+                      f"(baseline {observed}), more than its {len(lines)}; "
+                      f"{lower}", file=out)
+            else:
+                print(f"{ALLOWLIST}: `{path} {kind} {count}` allows more than "
+                      f"its {len(lines)} hits; lower it to {len(lines)}",
+                      file=out)
     for path, kind in sorted(set(allowed) - set(hits)):
         failures += 1
         print(f"{ALLOWLIST}: stale entry `{path} {kind}`: no such hit left; "

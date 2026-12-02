@@ -73,3 +73,22 @@ talOS/vision/recording/recorder_test.cc clock 4 fast: a mixed target, its real-c
 talOS/vision/recording/recorder_test.cc sleep 2 fast: a mixed target, its real-clock cases in the fast lane against TESTING.md §2 "one target, one lane"; recorder thread, condition wait with a deadline
 tools/test_rio_in_the_loop.py clock 6 e2e: the RoboRIO program in the loop on its real clock; deadlines only bound a hang (TESTING.md §2)
 tools/test_rio_in_the_loop.py sleep 2 e2e: the RoboRIO program in the loop on its real clock; paces process bring-up (TESTING.md §2)
+
+# Observed baseline, not reviewed exemptions. When the lint learned a
+# pattern, the hits it already had were recorded here with exact counts so
+# that only a new hit fails (AGENTS.md "Verification practice" 9). Each
+# line's count adds to the reviewed line of the same file and kind, if any;
+# reading a hit and either fixing it or giving it a reviewed reason above
+# lowers or deletes its baseline line.
+bench/main_processor/simulation/cpp_full_graph_sim_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
+bench/main_processor/simulation/soak_test.py clock 1 baseline: time.time_ns, recorded unreviewed when the lint learned it
+examples/mujoco_rig/shot_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
+studio/bridge/bandwidth_test.py clock 2 baseline: clock_gettime and time.time_ns, recorded unreviewed when the lint learned them
+talOS/launcher/launcher_edge_test.cc sleep 3 baseline: poll(nullptr, 0, ms) as a sleep, recorded unreviewed when the lint learned it
+talOS/launcher/session_report_live_test.py clock 3 baseline: clock_gettime, recorded unreviewed when the lint learned it
+talOS/mechanisms/stall_homing_sim_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
+talOS/rtms/test.cc clock 2 baseline: clock_gettime, recorded unreviewed when the lint learned it
+talOS/simulation/bench_faults_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
+talOS/simulation/sim_gateway_test.py clock 2 baseline: clock_gettime, recorded unreviewed when the lint learned it
+tools/scaffold_sim_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
+tools/test_rio_in_the_loop.py clock 4 baseline: clock_gettime, recorded unreviewed when the lint learned it

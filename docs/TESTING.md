@@ -186,12 +186,27 @@ Where RULES.md 12 is read too broadly or too narrowly:
    tests included (`setTimeout`, `Date.now`, `performance.now`), and the
    test helpers they include (`*_test_support`, `*_test_helpers`,
    `*_testing`, the `testing` Sim headers and module, headers under a
-   `testdata` directory); a test of
+   `testdata` directory), for sleeps (`sleep_for`, `sleep_until`,
+   `usleep`, `nanosleep`, any `sleep(` call, `asyncio.sleep` included, a
+   `poll`, `ppoll` or `select` on no descriptor with a nonzero timeout,
+   `select.select([], [], [], t)`, `threading.Timer`) and clock reads
+   (`steady_clock`, `system_clock` and `high_resolution_clock::now`,
+   `clock_gettime`, `gettimeofday`, `timespec_get`, Python `time.time`,
+   `time.monotonic`, `time.clock_gettime`, `time.perf_counter`,
+   `time.process_time` and their `_ns` forms); a test of
    a higher tier that uses the real clock is listed with its reason and its
    number of hit lines, which may only shrink, in
    `tools/lint_test_time_allowlist.txt`; a reason that starts with a lane
    (`integration:`) must match the tags of the test rule whose own source
-   the file is, and a `fast:` line is a fast-lane breach still open]**
+   the file is, and a `fast:` line is a fast-lane breach still open. Hits a
+   widened pattern found are a `baseline:` section of that file, observed
+   and not yet reviewed. The lint does not see a timed wait on a
+   descriptor, a condition variable or a future (`poll`/`select`/
+   `epoll_wait` on a descriptor, `wait_for`, `wait_until`,
+   `Event.wait(t)`), a timeout argument (`subprocess`'s `timeout=`,
+   `settimeout`), `alarm`, or a `sleep` in a shell script a test writes or
+   runs: in this tree these are mostly bounds on a hang (item 3), and
+   telling one from a wait an assertion depends on is review]**
 2. **Logic with a deadline takes its clock as a parameter**, so the policy
    (supervision deadlines, restart windows, retry intervals) is a component
    test in milliseconds and integration keeps one real spawn per mechanism.

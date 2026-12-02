@@ -265,6 +265,64 @@ class LintTestTimeTest(unittest.TestCase):
         self.assertEqual(owned, {"tools/probe_test.py":
                                  {("//tools:probe_test", "fast")}})
 
+    # docs/TESTING.md §6.1: a wait on no descriptor is a sleep, a timer
+    # thread waits on the wall clock, and POSIX or Python's other clocks
+    # are clock reads; a wait on a descriptor, or with no timeout, is not.
+    def test_descriptorless_waits_and_other_clocks_are_caught_in_tests(self):
+        path = "talOS/launcher/edge_test.cc"
+        py_path = "talOS/launcher/edge_test.py"
+        for text, where, kind in (
+                ("::p" + "oll(nullptr, 0, 20);\n", path, "sleep"),
+                ("p" + "poll(NULL, 0, &ts, nullptr);\n", path, "sleep"),
+                ("::se" + "lect(0, nullptr, nullptr, nullptr, &tv);\n", path,
+                 "sleep"),
+                ("se" + "lect.select([], [], [], 0.02)\n", py_path, "sleep"),
+                ("threading." + "Timer(1.0, fire).start()\n", py_path,
+                 "sleep"),
+                ("::clock_" + "gettime(CLOCK_MONOTONIC, &ts);\n", path,
+                 "clock"),
+                ("get" + "timeofday(&tv, nullptr);\n", path, "clock"),
+                ("t = time.clock_" + "gettime_ns(CLOCK)\n", py_path, "clock"),
+                (PY_PERF_COUNTER, py_path, "clock"),
+                (PY_MONOTONIC_NS, py_path, "clock"),
+                (PY_TIME_NS, py_path, "clock")):
+            with self.subTest(text.strip()):
+                failures, out = lint({where: text})
+                self.assertEqual(failures, 1, out)
+                self.assertIn(f"{where}:1: {kind}", out)
+        failures, out = lint({
+            path: ("::p" + "oll(&entry, 1, 20);\n"
+                   "::p" + "oll(nullptr, 0, 0);\n"
+                   "se" + "lect(fd + 1, &set, nullptr, nullptr, &tv);\n"
+                   "obj.clock_" + "gettime(1);\n"),
+            py_path: ("se" + "lect.select([fd], [], [], 5.0)\n"
+                      "se" + "lect.select([], [], [], 0)\n"),
+        })
+        self.assertEqual(failures, 0, out)
+
+    # AGENTS.md "Verification practice" 9: a widened pattern's existing hits
+    # are a baseline with exact counts, added to the reviewed line of the
+    # same file and kind; one more hit fails, and so does a stale count.
+    def test_a_baseline_line_admits_exactly_the_observed_hits(self):
+        path = "talOS/launcher/launcher_test.cc"
+        reviewed = f"{path} sleep 1 integration: spawns\n"
+        observed = f"{path} sleep 2 baseline: recorded unreviewed\n"
+        for hits, allowlist, expected, said in (
+                (3, reviewed + observed, 0, "no new"),
+                (4, reviewed + observed, 1, "4 sleep hits, 3 allowed"),
+                (2, reviewed + observed, 1, "lower its baseline line to 1"),
+                (1, reviewed + observed, 1, "delete its baseline line"),
+                (2, observed, 0, "no new"),
+                (2, f"{path} sleep baseline: no count\n", 2,
+                 "a baseline line needs its count"),
+                (2, f"{path} sleep integration: spawns\n" + observed, 1,
+                 "beside a line with no count"),
+                (2, observed + observed, 1, "duplicate entry")):
+            with self.subTest(hits=hits, allowlist=allowlist):
+                failures, out = lint({path: SLEEP * hits}, allowlist)
+                self.assertEqual(failures, expected, out)
+                self.assertIn(said, out)
+
     # REQ-RT-17: a file allowed two waits may not gain a third, and once one
     # is gone the count comes down with it.
     def test_an_allowlist_count_bounds_the_hits_and_only_shrinks(self):
@@ -347,10 +405,10 @@ class LintTestTimeTest(unittest.TestCase):
             # A test inside a node package is a test source, not node code:
             # seeded RNG and Poller::now() belong to tests, not node code.
             "bench/main_processor/motor/node_test.cc": (
-                STD_MT19937 + STD_DEFAULT_RNG + POLLER_NOW + CLOCK_GETTIME
+                STD_MT19937 + STD_DEFAULT_RNG + POLLER_NOW
             ),
             "talOS/python/messages_test.py": (
-                PY_IMPORT_RANDOM + PY_RANDOM_CALL + PY_TIME_NS
+                PY_IMPORT_RANDOM + PY_RANDOM_CALL
             ),
             # Non-node library code is unscanned.
             "examples/lib/BUILD": "cc_library(name = 'helper')\n",
@@ -883,7 +941,6 @@ class LintTestTimeTest(unittest.TestCase):
                 "std::random_" + "device rd;\n"
                 "auto n = get" + "random(buf, 4, 0);\n"
                 "auto s = ti" + "me(nullptr);\n"
-                "timespec_" + "get(&ts, TIME_UTC);\n"
             ),
             "examples/arm/BUILD.bazel": PY_NODE_BUILD,
             "examples/arm/arm.py": (
