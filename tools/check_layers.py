@@ -130,9 +130,25 @@ privileged internal or transport targets, and `implementation_deps` on
 downstream robot-node compile sandboxes. Bazel queries cannot tell
 `implementation_deps` from `deps`, so both modes read those two rules from
 their BUILD files and refuse a privileged target (any restricted one above)
-in their `deps` (run_public_library_deps_checks; fail closed when the rule
-or a constant `deps` list cannot be read). The static source scan provides
-fast defense-in-depth in `tools/source_lints.sh` without requiring Bazel.
+reached through their `deps` (run_public_library_deps_checks): it follows
+`deps` transitively through every rule of this repository they name, and an
+alias by its `actual`, in the same package or another, chained, since a
+`deps` edge hands on the headers of everything its target's own `deps`
+reach (a public wrapper library whose `deps` hold a privileged target gives
+robot code its include path as a direct dep would). It fails closed on a
+missing or unparsable BUILD file, a reached rule not found exactly once
+(made by a .bzl macro or a comprehension), a kind other than the native or
+rules_cc `cc_library`/`objc_library` or a native `alias`, and a `deps` or
+`actual` that is not string constants (a select(), a loaded name,
+`**kwargs`). It guarantees that no `deps`/`actual` path from the two
+libraries within this repository's BUILD text reaches a restricted target;
+an `implementation_deps` edge ends a path, since it hands on no header.
+Left to the Bazel visibility check above (the full form, which CI runs):
+a robot package depending on a restricted target directly or through a
+wrapper outside talOS/, which a restricted target's visibility refuses; and
+the link graph, which carries the privileged targets by design. The static
+source scan provides fast defense-in-depth in `tools/source_lints.sh`
+without requiring Bazel.
 
 A well-formed query that sees nothing would pass every check it judges, so
 the Bazel checks also fail closed on their own blindness (run_controls):
@@ -2675,72 +2691,172 @@ def _main_repo_label(pkg, label):
     return f"{pkg}:{label.removeprefix(':')}"
 
 
+# Rule kinds whose header-carrying edges the public library check follows:
+# a cc_library or objc_library hands its `deps` (not its
+# `implementation_deps`) to its dependents, and an alias is its `actual`.
+# The kind must be the native rule or rules_cc's, not a symbol a .bzl file
+# loads under that name.
+PROPAGATING_ATTRS = {"alias": "actual", "cc_library": "deps",
+                     "objc_library": "deps"}
+RULES_CC_FILES = ("@rules_cc//cc:defs.bzl", "@rules_cc//cc:cc_library.bzl",
+                  "@rules_cc//cc:objc_library.bzl")
+
+
+def _rule_kind(func, loads):
+    """The kind of a rule call: its name when native or loaded from rules_cc
+    under its own name, else a description naming what it really is."""
+    if not isinstance(func, ast.Name):
+        return f"`{ast.unparse(func)}`"
+    if func.id not in loads:
+        return func.id
+    source, symbol = loads[func.id]
+    if symbol == func.id and source in RULES_CC_FILES and func.id != "alias":
+        return func.id
+    return f"`{symbol}` loaded from {source}"
+
+
 def run_public_library_deps_checks(files, read, out=sys.stdout):
     """Fails when a privileged target (RESTRICTED_INTERNAL_TARGETS,
-    RESTRICTED_WIRE_TARGETS) is in the `deps` of a library every robot node
-    links (PUBLIC_FRAMEWORK_LIBRARIES) rather than its `implementation_deps`:
-    `deps` hands a library's headers to every target that depends on it, so
+    RESTRICTED_WIRE_TARGETS) is reached through the `deps` of a library
+    every robot node links (PUBLIC_FRAMEWORK_LIBRARIES) rather than its
+    `implementation_deps`: `deps` hands a library's headers, and those of
+    everything its own `deps` reach, to every target that depends on it, so
     a robot node could include the privileged target's headers (RULES.md 2).
-    Reads the libraries' BUILD files only, and fails closed when one is
-    missing, the rule is not found once, or its `deps` is not a list of
-    string constants. A repository without `talOS/` is not checked."""
+    It follows `deps` transitively through every rule of this repository
+    they name, an alias by its `actual` (in the package or another, chained),
+    from the BUILD files' text, and fails closed when a BUILD file is
+    missing or does not parse, a reached rule is not found exactly once
+    (one a .bzl macro or a comprehension makes), its kind is not
+    cc_library, objc_library or alias (a macro, or one of those names
+    loaded from another file), or its `deps` / `actual` is not string
+    constants (a select(), a name loaded from a .bzl file, `**kwargs`).
+    Another repository's labels end the walk. A repository without
+    `talOS/` is not checked."""
     if not any(path.startswith("talOS/") for path in files):
         return 0
     privileged = frozenset(RESTRICTED_INTERNAL_TARGETS +
                            RESTRICTED_WIRE_TARGETS)
     tracked = set(files)
-    failures = 0
-    for library in PUBLIC_FRAMEWORK_LIBRARIES:
-        pkg, name = library.split(":")
+    parsed = {}
+
+    def package_rules(pkg):
+        """(build, {name: [call]}, bindings, loads), or (None, why)."""
+        if pkg in parsed:
+            return parsed[pkg]
         build = next((f"{pkg}/{base}" for base in ("BUILD", "BUILD.bazel")
                       if f"{pkg}/{base}" in tracked), None)
         if build is None:
-            failures += 1
-            print(f"VIOLATION //{library}: no BUILD file in {pkg}/ (fail "
-                  f"closed)", file=out)
-            continue
+            parsed[pkg] = (None, f"no BUILD file in {pkg}/")
+            return parsed[pkg]
         try:
             tree = ast.parse(read(build).removeprefix("﻿"),
                              filename=build)
         except (OSError, UnicodeDecodeError, SyntaxError) as exc:
-            failures += 1
-            print(f"VIOLATION {build}: cannot read or parse: {exc} (fail "
-                  f"closed)", file=out)
-            continue
+            parsed[pkg] = (None, f"{build}: cannot read or parse: {exc}")
+            return parsed[pkg]
         bindings = _collect_starlark_bindings(tree)
-        rules = [node for node in ast.walk(tree)
-                 if isinstance(node, ast.Call) and any(
-                     keyword.arg == "name" and
-                     _eval_starlark_str(keyword.value, bindings) == name
-                     for keyword in node.keywords)]
-        if len(rules) != 1:
-            failures += 1
-            print(f"VIOLATION {build}: {len(rules)} rules named '{name}', "
-                  f"expected one (fail closed)", file=out)
-            continue
-        for keyword in rules[0].keywords:
-            if keyword.arg is not None and keyword.arg != "deps":
+        loads, rules = {}, {}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
                 continue
-            labels = (None if keyword.arg is None else
-                      _eval_starlark_str_seq(keyword.value, bindings))
-            if labels is None:
+            if (isinstance(node.func, ast.Name) and node.func.id == "load" and
+                    node.args and isinstance(node.args[0], ast.Constant)):
+                source = node.args[0].value
+                for arg in node.args[1:]:
+                    if isinstance(arg, ast.Constant):
+                        loads[arg.value] = (source, arg.value)
+                for keyword in node.keywords:
+                    if keyword.arg and isinstance(keyword.value, ast.Constant):
+                        loads[keyword.arg] = (source, keyword.value.value)
+                continue
+            for keyword in node.keywords:
+                if keyword.arg == "name":
+                    name = _eval_starlark_str(keyword.value, bindings)
+                    if name is not None:
+                        rules.setdefault(name, []).append(node)
+        parsed[pkg] = (build, rules, bindings, loads)
+        return parsed[pkg]
+
+    failures = 0
+    # A target is judged once, from the first library that reaches it
+    # (devices reaches node).
+    seen = set()
+    for library in PUBLIC_FRAMEWORK_LIBRARIES:
+        # (target, the chain of labels from the library to it)
+        stack = [(library, (f"//{library}",))]
+        while stack:
+            target, chain = stack.pop()
+            if target in seen:
+                continue
+            seen.add(target)
+            via = " -> ".join(chain)
+            pkg, name = target.split(":", 1)
+            found = package_rules(pkg)
+            if found[0] is None:
                 failures += 1
-                print(f"VIOLATION {build}:{keyword.lineno}: //{library}'s "
-                      f"deps are not a list of string constants, so they "
-                      f"cannot be checked (fail closed)", file=out)
+                print(f"VIOLATION {via}: {found[1]} (fail closed)", file=out)
                 continue
-            for label in labels:
-                if _main_repo_label(pkg, label) in privileged:
+            build, rules, bindings, loads = found
+            calls = rules.get(name, [])
+            if len(calls) != 1:
+                failures += 1
+                print(f"VIOLATION {build}: {len(calls)} rules named '{name}', "
+                      f"expected one ({via}; fail closed)", file=out)
+                continue
+            call = calls[0]
+            kind = _rule_kind(call.func, loads)
+            attr = PROPAGATING_ATTRS.get(kind)
+            if attr is None:
+                failures += 1
+                print(f"VIOLATION {build}:{call.lineno}: //{target} is a "
+                      f"{kind}, whose dependencies the check cannot see "
+                      f"({via}; fail closed)", file=out)
+                continue
+            for keyword in call.keywords:
+                if keyword.arg is not None and keyword.arg != attr:
+                    continue
+                if keyword.arg is None:
+                    labels = None
+                elif attr == "actual":
+                    actual = _eval_starlark_str(keyword.value, bindings)
+                    labels = None if actual is None else [actual]
+                else:
+                    labels = _eval_starlark_str_seq(keyword.value, bindings)
+                if labels is None:
                     failures += 1
-                    print(f"VIOLATION {build}:{keyword.lineno}: //{library} "
-                          f"lists the privileged {label} in deps, which "
-                          f"hands its headers to every robot node; it "
-                          f"belongs in implementation_deps (RULES.md 2 / "
-                          f"REQ-SAFE-27)", file=out)
+                    print(f"VIOLATION {build}:{keyword.lineno}: //{target}'s "
+                          f"{attr} {'is' if attr == 'actual' else 'are'} not "
+                          f"{'a string constant' if attr == 'actual' else 'a list of string constants'}, "
+                          f"so they cannot be checked ({via}; fail closed)",
+                          file=out)
+                    continue
+                for label in labels:
+                    reached = _main_repo_label(pkg, label)
+                    if reached is None:
+                        continue
+                    if reached in privileged:
+                        failures += 1
+                        if len(chain) == 1:
+                            print(f"VIOLATION {build}:{keyword.lineno}: "
+                                  f"//{library} lists the privileged {label} "
+                                  f"in deps, which hands its headers to every "
+                                  f"robot node; it belongs in "
+                                  f"implementation_deps (RULES.md 2 / "
+                                  f"REQ-SAFE-27)", file=out)
+                        else:
+                            print(f"VIOLATION {build}:{keyword.lineno}: "
+                                  f"//{library} reaches the privileged "
+                                  f"//{reached} through deps ({via} -> "
+                                  f"//{reached}), which hands its headers to "
+                                  f"every robot node; it belongs in "
+                                  f"implementation_deps (RULES.md 2 / "
+                                  f"REQ-SAFE-27)", file=out)
+                        continue
+                    stack.append((reached, chain + (f"//{reached}",)))
     if not failures:
         libraries = ", ".join(f"//{lib}" for lib in PUBLIC_FRAMEWORK_LIBRARIES)
-        print(f"Public framework library deps check passed ({libraries})",
-              file=out)
+        print(f"Public framework library deps check passed ({libraries} and "
+              f"the rules their deps reach)", file=out)
     return failures
 
 

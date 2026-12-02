@@ -2794,6 +2794,12 @@ cc_library(
         "//talOS/ipc:concepts",
     ],
 )
+
+cc_library(
+    name = "node_detail",
+    hdrs = ["detail.h"],
+    deps = ["//talOS/schema:identity"],
+)
 '''
 DEVICES_BUILD = '''\
 cc_library(
@@ -2809,13 +2815,32 @@ cc_library(
         "//talOS/node",
     ],
 )
+
+cc_library(
+    name = "target_detail",
+    hdrs = ["target_detail.h"],
+)
 '''
+# The public rules the two libraries reach through `deps`, which hand their
+# headers on too.
+REACHED_BUILDS = {
+    "talOS/events/BUILD": ('load("@rules_cc//cc:cc_library.bzl", '
+                           '"cc_library")\n'
+                           'cc_library(name = "events_core")\n'),
+    "talOS/ipc/BUILD": 'cc_library(name = "concepts")\n',
+    "talOS/schema/BUILD": 'cc_library(name = "identity")\n',
+    "talOS/driver_station/BUILD": 'cc_library(name = "driver_station")\n',
+}
 
 
 def run_public_library_deps(node_build=NODE_BUILD,
-                            devices_build=DEVICES_BUILD):
+                            devices_build=DEVICES_BUILD, **reached):
+    """`reached` replaces REACHED_BUILDS entries, keyed by package with `/`
+    as `_` (talOS_events)."""
     builds = {"talOS/node/BUILD": node_build,
-              "talOS/devices/BUILD": devices_build}
+              "talOS/devices/BUILD": devices_build, **REACHED_BUILDS,
+              **{f"{key.replace('_', '/', 1)}/BUILD": text
+                 for key, text in reached.items()}}
     out = io.StringIO()
     failures = check_layers.run_public_library_deps_checks(
         sorted(builds) + ["talOS/node/node.h"], builds.__getitem__, out=out)
@@ -2870,6 +2895,88 @@ class PublicLibraryDepsTest(unittest.TestCase):
             with self.subTest(label=label):
                 failures, out = run_public_library_deps(node_build=node_build)
                 self.assertGreaterEqual(failures, 1, out)
+                self.assertIn("fail closed", out)
+
+    # REQ-SAFE-27 (RULES.md 2): a `deps` edge hands on every header its
+    # target's own `deps` reach, so a privileged target behind an alias, an
+    # alias chain or a public wrapper library in node's or devices' deps
+    # reaches every robot node just as a direct one does.
+    def test_a_privileged_dep_behind_an_alias_or_wrapper_fails(self):
+        node_deps = '        ":node_detail",\n'
+        for name, node_build, reached, said in (
+                ("alias in the package",
+                 NODE_BUILD.replace(node_deps, node_deps +
+                                    '        ":transport",\n') +
+                 'alias(\n    name = "transport",\n'
+                 '    actual = "//talOS/rtms",\n)\n', {},
+                 "//talOS/node:node -> //talOS/node:transport -> "
+                 "//talOS/rtms:rtms"),
+                ("alias chain across packages",
+                 NODE_BUILD.replace(node_deps, node_deps +
+                                    '        "//talOS/events:shim",\n'),
+                 {"talOS_events": REACHED_BUILDS["talOS/events/BUILD"] +
+                  'alias(name = "shim", actual = ":shim2")\n'
+                  'alias(name = "shim2", actual = "@talos//talOS/ipc")\n'},
+                 "//talOS/events:shim2 -> //talOS/ipc:ipc"),
+                ("public wrapper library",
+                 NODE_BUILD.replace(node_deps, node_deps +
+                                    '        ":wrap",\n') +
+                 'cc_library(\n    name = "wrap",\n    hdrs = [],\n'
+                 '    visibility = ["//visibility:public"],\n'
+                 '    deps = ["//talOS/memory:shared_memory"],\n)\n', {},
+                 "//talOS/node:wrap -> //talOS/memory:shared_memory"),
+                ("an existing public dep's own deps",
+                 NODE_BUILD.replace('deps = ["//talOS/schema:identity"]',
+                                    'deps = ["//talOS/schema:identity", '
+                                    '":loop_port"]'), {},
+                 "//talOS/node:node_detail -> //talOS/node:loop_port"),
+                ("a public dep's own deps, in devices",
+                 NODE_BUILD, {"talOS_driver_station":
+                              'cc_library(\n    name = "driver_station",\n'
+                              '    deps = ["//talOS/hardware"],\n)\n'},
+                 "//talOS/driver_station:driver_station -> "
+                 "//talOS/hardware:hardware")):
+            with self.subTest(name):
+                failures, out = run_public_library_deps(node_build=node_build,
+                                                        **reached)
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+                self.assertIn("reaches the privileged", out)
+        # A wrapper's implementation_deps hand on no header: it passes.
+        failures, out = run_public_library_deps(node_build=NODE_BUILD.replace(
+            node_deps, node_deps + '        ":wrap",\n') +
+            'cc_library(\n    name = "wrap",\n'
+            '    implementation_deps = ["//talOS/rtms"],\n)\n')
+        self.assertEqual(failures, 0, out)
+
+    # REQ-SAFE-27: a reached target the scan cannot see into fails closed:
+    # one a .bzl macro makes, one a comprehension names, a select(), or a
+    # rule kind loaded under cc_library's name.
+    def test_a_reached_target_the_scan_cannot_read_fails_closed(self):
+        node_deps = '        ":node_detail",\n'
+        wrap = NODE_BUILD.replace(node_deps, node_deps + '        ":wrap",\n')
+        for name, node_build, said in (
+                ("macro", 'load("//talOS/build:x.bzl", "my_alias")\n' + wrap +
+                 'my_alias(name = "wrap", actual = "//talOS/rtms")\n',
+                 "my_alias"),
+                ("comprehension", wrap +
+                 '[cc_library(name = n, deps = ["//talOS/rtms"]) '
+                 'for n in ["wrap"]]\n', "0 rules named 'wrap'"),
+                ("select", wrap +
+                 'cc_library(\n    name = "wrap",\n'
+                 '    deps = select({"//c:a": ["//talOS/rtms"]}),\n)\n',
+                 "not a list of string constants"),
+                ("cc_library from another file",
+                 'load("//talOS/build:x.bzl", cc_library = "my_library")\n' +
+                 wrap + 'cc_library(name = "wrap")\n', "my_library"),
+                ("a package with no BUILD",
+                 NODE_BUILD.replace(node_deps, node_deps +
+                                    '        "//talOS/nowhere",\n'),
+                 "no BUILD file in talOS/nowhere/")):
+            with self.subTest(name):
+                failures, out = run_public_library_deps(node_build=node_build)
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
                 self.assertIn("fail closed", out)
 
 
