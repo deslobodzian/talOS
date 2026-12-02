@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from python.runfiles import runfiles
@@ -788,15 +789,28 @@ class SimShConfigTest(unittest.TestCase):
                          "launcher"),
             '#!/bin/sh\n[ "$1" = "--check-session-lock" ] && exit 0\nexit 0\n',
             0o755)
+        # Prompt is counted from gradlew's exit, which the stub marks: sim.sh
+        # must leave within 5 s of it instead of waiting out the 120 s it
+        # gives the simulation to start. What sim.sh does before it starts
+        # gradlew is not this case's: on macOS the first run of each script
+        # a test has just written is scanned, one scan at a time across the
+        # host, so with other tests' stubs queued those runs alone took
+        # more than 5 s.
+        exited = os.path.join(self.tmp, "gradlew_exited")
         put(os.path.join(self.root, "controller_processor", "rio", "gradlew"),
-            '#!/bin/sh\necho "JAVA_HOME is not set" >&2\nexit 1\n',
+            '#!/bin/sh\necho "JAVA_HOME is not set" >&2\n'
+            f'touch {shlex.quote(exited)}\nexit 1\n',
             0o755)
         log_root = os.path.join(self.tmp, "sim_logs_rio_early")
         env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
         proc = subprocess.run(
             ["bash", self.sim, "--config", CONFIG, "--headless", "--no-studio"],
-            cwd=self.root, env=env, capture_output=True, text=True, timeout=5)
+            cwd=self.root, env=env, capture_output=True, text=True,
+            timeout=45)  # bounds a hang only
+        left = time.time()
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertLess(left - os.path.getmtime(exited), 5,
+                        proc.stdout + proc.stderr)
         self.assertIn("JAVA_HOME is not set", proc.stderr)
         self.assertIn("exited before starting", proc.stderr)
 
