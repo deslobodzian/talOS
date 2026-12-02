@@ -32,9 +32,14 @@
 // (including remote CANcoder inversion and `offset_rot`), matching
 // PhoenixBackend. A follower ignores its own `inverted`, as under Phoenix 6's
 // Follower request: it drives in its master's configured direction, reversed
-// by `oppose_master`, and reports in its master's frame, as PhoenixBackend
-// reports it. A motor whose feedback is a remote CANcoder reports, and closes
-// its loops on, that CANcoder's reading in the CANcoder's own direction, so a
+// by `oppose_master`, so an opposed follower's rotor turns against its
+// master's. It reports in its master's configured direction, as
+// PhoenixBackend reports it: an opposed follower's voltage is opposite in
+// sign to its master's, and so, under rotor feedback, are its position and
+// velocity. A motor whose feedback is a remote CANcoder (a follower's
+// included) reports, and closes its loops on, that CANcoder's reading in the
+// CANcoder's own direction, the CANcoder turning with that motor's own rotor
+// (an opposed follower's reads against its master's rotor), so a
 // motor/CANcoder direction mismatch runs away here as on a robot.
 //
 // Sensors cross the hardware boundary. CANcoder samples mirror the linked

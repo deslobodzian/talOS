@@ -1078,8 +1078,9 @@ TEST(SimBelievability, DisconnectIsIsolatedUntilAllDevicesAreLost) {
 // REQ-CONTRACT-32, REQ-DEV-10
 // A disconnected device reads as PhoenixBackend reports one whose frames
 // stopped: invalid, its ages growing from its last sample, its limit bits
-// held until the FaultField is kFaultFieldMaxAgeUs old (the simulator models
-// no fault bits, only limit switches) and its temperature held until it is
+// held until the FaultField is DiagnosticMaxAgeUs(status_hz) old
+// (kFaultFieldMaxAgeUs at this config's 200 Hz; the simulator models no
+// fault bits, only limit switches) and its temperature held until it is
 // kTemperatureMaxAgeUs old, then 0. A node's age rule then sees in
 // simulation what it would see on the robot.
 TEST(SimBelievability, ADisconnectedDeviceAgesAsPhoenixReportsIt) {
