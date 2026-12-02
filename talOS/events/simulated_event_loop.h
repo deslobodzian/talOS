@@ -397,12 +397,13 @@ class SimulatedEventLoop
   // One drain now, as the realtime loop's woken drain (a wake, a failed arm
   // or its backstop): every watcher in registration order, a prompt
   // watcher's message (Delivery::ON_PUBLISH) stamped with its publication
-  // time, any other with now. Nothing else runs. Throws std::logic_error
-  // before the first run_until().
-  void drain_now() {
+  // time, any other with now. With `woken` false, every message is stamped
+  // with now, as a timer pass's drain at its deadline stamps it. Nothing
+  // else runs. Throws std::logic_error before the first run_until().
+  void drain_now(bool woken = true) {
     typename Base::RunScope in_run{*this};
     require_started();
-    if (this->running_state()) drain_messages(now_, /*woken=*/true);
+    if (this->running_state()) drain_messages(now_, woken);
   }
 
   // Ends the run and closes the log. Call once, after the last run_until.

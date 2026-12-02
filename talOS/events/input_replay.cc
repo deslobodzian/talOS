@@ -8,6 +8,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -223,13 +224,15 @@ RecordedSession::RecordedSession(const std::string& path,
   std::vector<std::int64_t> own_publish_ns;
   // The replayed program's dispatches that input replay repeats, in each of
   // its run logs' order (every file of it, oldest segment first), by that
-  // log, with its first file's origin: a receipt (its index in `own`, the
-  // first of a message the program received twice) or a timer firing.
+  // log, with its first file's origin: a receipt (its index in `own`, which
+  // every receipt of a message the program received twice shares) or a
+  // timer firing.
   struct OwnDispatch {
     bool firing{false};
     std::size_t receipt{0};
     std::uint16_t source{0};
     MonotonicTime event_time;
+    MonotonicTime now;  // a receipt's
   };
   std::map<std::string, std::pair<MonotonicTime, std::vector<OwnDispatch>>>
       own_runs;
@@ -869,8 +872,9 @@ RecordedSession::RecordedSession(const std::string& path,
       if (own_log && receipt) {
         // When it is delivered, and so its time, is set from its live drain
         // once every log is read (below).
-        // A topic watched twice receives each message twice: the first
-        // receipt is when the program first saw it.
+        // A topic watched twice receives each message twice: it is fed
+        // once, and every receipt of it marks where the program's drains
+        // were (RecordedSession's script, below).
         const auto [it, inserted] =
             own_seen.try_emplace({topic, header.sequence}, own.size());
         if (!inserted) {
@@ -879,12 +883,18 @@ RecordedSession::RecordedSession(const std::string& path,
               !same_payload(known)) {
             conflicting_records();
           }
+          own_run->push_back(
+              {.receipt = it->second,
+               .source = header.source_id,
+               .event_time = MonotonicTime::from_nanos(header.event_time_ns),
+               .now = MonotonicTime::from_nanos(header.now_ns)});
           continue;
         }
         own_run->push_back(
             {.receipt = own.size(),
              .source = header.source_id,
-             .event_time = MonotonicTime::from_nanos(header.event_time_ns)});
+             .event_time = MonotonicTime::from_nanos(header.event_time_ns),
+             .now = MonotonicTime::from_nanos(header.now_ns)});
         own.push_back({.topic = topic,
                        .sequence = header.sequence,
                        .offset = bytes_.size()});
@@ -1110,8 +1120,8 @@ RecordedSession::RecordedSession(const std::string& path,
   // firings that ReplayInputs repeats in this order. A drain is a stretch of
   // receipts the loop's one drain takes in this order: one event time,
   // watchers in registration order (a source id that goes down starts
-  // another drain; ReplayInputs splits one where the program's loop could
-  // not take it whole). It is delivered at its event time, never before the
+  // another drain; ReplayInputs splits one where a latest-value topic
+  // repeats). It is delivered at its event time, never before the
   // drain before it nor the firing before it, nor after the firing after it,
   // which the live loop ran after it: a woken drain is stamped when the loop
   // saw its wake, later than the prompt message it may hold, which is
@@ -1136,32 +1146,127 @@ RecordedSession::RecordedSession(const std::string& path,
       next_firing[k] =
           script[k].firing ? script[k].event_time : next_firing[k + 1];
     }
-    std::uint64_t drain = 0;
+    // Each receipt's drain; every receipt counts, a second watcher's of a
+    // message too, so two live drains at one event time stay apart where
+    // the source ids go down. A receipt stamped with its publication time
+    // (a prompt message in a woken drain) joins the drain before it when it
+    // was published by that drain's time, or, in a drain of only such
+    // receipts, by the previous receipt's dispatch. Any other receipt
+    // carries its drain's time, and joins a drain of that time, or one of
+    // only such prompt receipts published by then when that time is no
+    // later than the previous receipt's dispatch and is not the deadline of
+    // the firing recorded next (a timer pass's drain, which stamps a prompt
+    // message with the deadline too). So the prompt messages of one woken
+    // drain, stamped each with its own publication time, stay in it, and
+    // live drains merged here (prompt receipts alone, or at one time) take
+    // the same messages in the same order once ReplayInputs splits them
+    // where a live drain stopped at the cap or took a latest value again.
+    struct Drain {
+      std::size_t first{0};  // in the script
+      std::optional<MonotonicTime> time;
+      MonotonicTime published = MonotonicTime::min();
+      MonotonicTime after_firing;
+    };
+    std::vector<Drain> drains;
+    std::vector<std::uint64_t> drain_at(script.size(), 0);
+    // Where each message is first received in the script.
+    constexpr std::size_t kUnseen = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> first(own.size(), kUnseen);
     MonotonicTime after_firing = MonotonicTime::min();
-    MonotonicTime instant = MonotonicTime::min();
     const OwnDispatch* previous = nullptr;
     for (std::size_t k = 0; k < script.size(); ++k) {
       const OwnDispatch& dispatch = script[k];
       if (dispatch.firing) {
-        firings_.push_back({dispatch.event_time, dispatch.source, drain});
+        firings_.push_back({dispatch.event_time, dispatch.source,
+                            static_cast<std::uint64_t>(drains.size())});
         after_firing = std::max(after_firing, dispatch.event_time);
         previous = nullptr;
         continue;
       }
-      if (previous == nullptr || dispatch.event_time != previous->event_time ||
-          dispatch.source < previous->source) {
-        ++drain;
-        instant = std::max({dispatch.event_time, after_firing, instant});
-        if (next_firing[k] && *next_firing[k] >= after_firing) {
-          instant = std::min(instant, *next_firing[k]);
-        }
+      const MonotonicTime published =
+          MonotonicTime::from_nanos(own_publish_ns[dispatch.receipt]);
+      const bool prompt = dispatch.event_time == published;
+      bool joins = previous != nullptr && dispatch.source >= previous->source;
+      if (joins) {
+        const Drain& current = drains.back();
+        joins = prompt ? published <= current.time.value_or(previous->now)
+                : current.time ? *current.time == dispatch.event_time
+                               : current.published <= dispatch.event_time &&
+                                     dispatch.event_time <= previous->now &&
+                                     next_firing[k] != dispatch.event_time;
       }
-      RecordedMessage& message = own[dispatch.receipt];
-      message.delivered = instant;
-      message.drain = drain;
-      message.time = std::min(
-          instant, MonotonicTime::from_nanos(own_publish_ns[dispatch.receipt]));
+      if (!joins) drains.push_back({.first = k, .after_firing = after_firing});
+      Drain& current = drains.back();
+      if (prompt) {
+        current.published = std::max(current.published, published);
+      } else {
+        current.time = dispatch.event_time;
+      }
+      drain_at[k] = drains.size();
+      if (first[dispatch.receipt] == kUnseen) first[dispatch.receipt] = k;
       previous = &dispatch;
+    }
+    // Each drain's instant: its time (else its latest publication), never
+    // before the drain or firing before it nor after the firing after it;
+    // and whether it is a timer pass's, stamped with that firing's deadline.
+    std::vector<MonotonicTime> instants(drains.size() + 1);
+    std::vector<bool> passes(drains.size() + 1, false);
+    MonotonicTime instant = MonotonicTime::min();
+    for (std::size_t d = 0; d < drains.size(); ++d) {
+      const Drain& live = drains[d];
+      instant = std::max({live.time.value_or(live.published), live.published,
+                          live.after_firing, instant});
+      const std::optional<MonotonicTime>& deadline = next_firing[live.first];
+      if (deadline && *deadline >= live.after_firing) {
+        instant = std::min(instant, *deadline);
+      }
+      instants[d + 1] = instant;
+      passes[d + 1] = live.time.has_value() && deadline == live.time;
+    }
+    // A message goes out at its first receipt, or earlier where a later
+    // message of its topic was received first (a latest-value watcher that
+    // skipped it, registered before a callback that took it): a topic's
+    // messages go out in sequence order.
+    std::vector<std::size_t> by_sequence(own.size());
+    std::iota(by_sequence.begin(), by_sequence.end(), std::size_t{0});
+    std::sort(by_sequence.begin(), by_sequence.end(),
+              [&](std::size_t a, std::size_t b) {
+                return std::tie(own[a].topic, own[a].sequence) >
+                       std::tie(own[b].topic, own[b].sequence);
+              });
+    std::optional<std::uint32_t> topic;
+    std::size_t earliest = kUnseen;
+    for (const std::size_t receipt : by_sequence) {
+      if (topic != own[receipt].topic) {
+        topic = own[receipt].topic;
+        earliest = kUnseen;
+      }
+      earliest = std::min(earliest, first[receipt]);
+      first[receipt] = earliest;
+    }
+    // A drain every message of which goes out with an earlier one holds
+    // nothing to feed and is dropped: `number[d]` counts the drains kept
+    // through drain d, the id the kept drain d takes.
+    std::vector<std::uint64_t> number(drains.size() + 1, 0);
+    for (std::size_t receipt = 0; receipt < own.size(); ++receipt) {
+      number[drain_at[first[receipt]]] = 1;
+    }
+    for (std::size_t d = 1; d <= drains.size(); ++d) {
+      if (number[d] != 0) drains_.push_back({instants[d], passes[d]});
+      number[d] += number[d - 1];
+    }
+    for (RecordedFiring& firing : firings_) {
+      firing.drains_before = number[firing.drains_before];
+    }
+    for (std::size_t receipt = 0; receipt < own.size(); ++receipt) {
+      const std::size_t k = first[receipt];
+      const RecordedDrain& live = drains_[number[drain_at[k]] - 1];
+      RecordedMessage& message = own[receipt];
+      message.delivered = live.instant;
+      message.drain = number[drain_at[k]];
+      message.position = k;
+      message.time = std::min(
+          live.instant, MonotonicTime::from_nanos(own_publish_ns[receipt]));
     }
   }
   messages_.insert(messages_.end(), own.begin(), own.end());
@@ -1539,9 +1644,9 @@ RecordedSession::RecordedSession(const std::string& path,
 
   std::sort(messages_.begin(), messages_.end(),
             [this](const RecordedMessage& a, const RecordedMessage& b) {
-              return std::tie(a.delivered, a.drain, a.time,
+              return std::tie(a.delivered, a.drain, a.position, a.time,
                               topics_[a.topic].name, a.sequence) <
-                     std::tie(b.delivered, b.drain, b.time,
+                     std::tie(b.delivered, b.drain, b.position, b.time,
                               topics_[b.topic].name, b.sequence);
             });
 }

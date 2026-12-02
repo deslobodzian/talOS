@@ -380,36 +380,53 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   restarted program replays as one run, through the time it was down. Such a
   run's log is refused (below) when it holds no record of its run, or a loss
   that may hold its firings. A run with no timer starts at its origin. A
-  topic it watched live is fed from its own receipts alone, in the drains
-  that delivered them live, and those drains and its timer firings run in
-  the order its logs recorded them, so each handler sees the values it saw
-  live (`InputReplay.AProgramsOwnRunReplaysInItsRecordedDispatchOrder`). A
-  drain is a stretch of receipts with one event time whose source ids never
-  go down, between firings (`RecordedMessage::drain`,
-  `RecordedSession::firings()`). Its receipts are published at its instant
-  with their recorded publication times and taken by the timer's drain when
-  that timer's firing was recorded next, at that instant, else by a drain
-  made for them there (`SimulatedEventLoop::drain_now`, the wake's). Its
-  instant is its event time, but never before the drain or firing recorded
-  before it nor after the firing recorded after it, since the live event
-  times need not follow the log's order: a woken drain is stamped when the
-  loop saw the wake, after the publication time it stamps a prompt message
-  in it with, and a wake that finds a prompt topic readable drains before an
-  expired timer. A message published during the wake-up latency past a
-  deadline and drained before that timer is therefore published, and
-  stamped, at the deadline, and a watcher that is not prompt, in a drain
-  after one at a later instant, is stamped with that instant. A drain the
+  topic it watched live, and does not send itself, is fed from its own
+  receipts alone, in the drains that delivered them live, and those drains
+  and its timer firings run in the order its logs recorded them
+  (`InputReplay.AProgramsOwnRunReplaysInItsRecordedDispatchOrder`,
+  `InputReplay.GeneratedRunsOfEveryDrainShapeReplayAsRecorded`). A drain is
+  rebuilt from the receipts between firings: a new one starts where the
+  source ids go down; a receipt stamped with its publication time (a prompt
+  message in a woken drain) joins the drain before it when it was published
+  by then, and any other joins one of its own event time
+  (`RecordedSession::drains()`, `RecordedMessage::drain`). Each drain runs
+  at its instant (`SimulatedEventLoop::drain_now`), stamped as a timer
+  pass's when it was one live (it ran at the deadline of the firing
+  recorded next), else as a wake's. Its instant is its event time, but never before the drain or
+  firing recorded before it nor after the firing recorded after it, since
+  the live event times need not follow the log's order: a woken drain is
+  stamped when the loop saw the wake, after the publication time it stamps
+  a prompt message in it with, and a wake that finds a prompt topic
+  readable drains before an expired timer. A topic's messages go out in
+  sequence order, each with the drain that first received it or the first
+  drain that received a later one (a topic watched twice, whose
+  latest-value watcher took a newer message first); within a drain they go
+  out in its recorded order (`RecordedMessage::position`). A drain the
   program's loop cannot take whole (more than its `max_messages_per_tick`
-  of a topic, or two messages of a latest-value topic) is split over drains
-  at its instant. A message one live drain missed, and the next took, is
-  taken by that next drain again. A watcher that took only the newest
-  message sees no skipped message, so its dropped count is zero. The order
-  holds for each recorded firing the replayed loop makes at its recorded
-  deadline: one that fired live late by a period or more (`cycles` above 1)
-  replays at every deadline it coalesced, a timer a handler armed relative to
-  its `now()` fires a dispatch latency earlier (below), and a restarted
-  program's later runs keep the first run's phase, so their firings and
-  drains interleave by time alone. The
+  of a topic, or two messages of a topic every watcher reads latest-value
+  only) is split over drains at its instant where the live drain ended. So
+  each handler sees the values it saw live, and its `event_time` too,
+  except:
+  - a message published during the wake-up latency past a deadline and
+    drained live before that timer is published, and stamped, at the
+    deadline, and a watcher that is not prompt, in a drain after one at a
+    later instant, is stamped with that instant;
+  - a watcher of a topic the program also sends sees what the replayed
+    program sends, not what the log recorded;
+  - a watcher that took only the newest message sees no skipped message, so
+    its dropped count is zero, and the sequences it sees are the replay
+    transport's, not the recorded ones;
+  - a topic watched twice whose sequence watcher stopped at its cap in a
+    drain in which its latest-value watcher took a later message replays
+    with the drains after it holding other counts;
+  - the order holds only for each recorded firing the replayed loop makes at
+    its recorded deadline: one that fired live late by a period or more
+    (`cycles` above 1) replays at every deadline it coalesced, a timer a
+    handler armed relative to its `now()` fires a dispatch latency earlier
+    (below), and a restarted program's later runs keep the first run's
+    phase, so their firings and drains interleave by time alone.
+
+  The
   replay ends at the program's last record (`loop_end()`). For a single-run log
   whose own records have no `GAP`, damaged stretch, or broken segment carry
   (after any own-log loss, tracked timer state is invalidated so a stale
