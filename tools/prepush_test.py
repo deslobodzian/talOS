@@ -258,23 +258,23 @@ class PrepushTest(unittest.TestCase):
         A test not about a missing origin/main starts with it, as a clone
         does: with no remote-tracking branch at all, prepush's commissioning
         step cannot tell which commits are new and fails."""
+        self.push_origin(ref, "main")
+
+    def push_fork_main(self, ref):
+        """Points origin/fork_main, a branch of origin other than main (a
+        fork's clone, whose origin has no main), at ref: no origin/main,
+        and still the commits on no branch of origin are known."""
+        self.push_origin(ref, "fork_main")
+
+    def push_origin(self, ref, branch):
+        """Points origin/<branch>, in a bare remote made on first use, at
+        ref."""
         remote = os.path.join(self.tmp, "remote.git")
         if not os.path.exists(remote):
             self.git("init", "-q", "--bare", remote)
             self.git("remote", "add", "origin", remote)
-        self.git("push", "-q", "-f", "origin", f"{ref}:refs/heads/main")
+        self.git("push", "-q", "-f", "origin", f"{ref}:refs/heads/{branch}")
         self.git("fetch", "-q", "origin")
-
-    def push_fork_main(self, ref):
-        """Points fork/main, a remote-tracking branch of a remote not named
-        origin (a fork's clone), at ref: no origin/main, and still the
-        commits on no remote-tracking branch are known."""
-        remote = os.path.join(self.tmp, "fork.git")
-        if not os.path.exists(remote):
-            self.git("init", "-q", "--bare", remote)
-            self.git("remote", "add", "fork", remote)
-        self.git("push", "-q", "-f", "fork", f"{ref}:refs/heads/main")
-        self.git("fetch", "-q", "fork")
 
     def full_calls(self):
         """The runs the rio and lane stubs recorded since the last call."""
@@ -492,7 +492,7 @@ class PrepushTest(unittest.TestCase):
         self.assertEqual(ran["tidy"], ["--all"], out)
 
     # REQ-DEV-33, RULES.md 4: a clone with no origin/main and no upstream
-    # (a fork's remote under another name, a detached worktree) gives
+    # (a fork's origin without main, a detached worktree) gives
     # source_lints.sh no base, so its commissioning lint does not run;
     # prepush itself judges the commits on no remote-tracking branch, and
     # with no remote-tracking branch at all fails naming why.
@@ -504,7 +504,8 @@ class PrepushTest(unittest.TestCase):
         self.assertIn("prepush: commissioning FAILED", out)
         self.assertIn("no remote-tracking branch", out)
 
-        # The config is on the fork; a clean commit after it passes.
+        # The config is on the fork's branch; a clean commit after it
+        # passes.
         self.push_fork_main("HEAD")
         self.commit("docs/a.md", "docs")
         status, out, _ = self.prepush()
@@ -690,11 +691,7 @@ class PrepushTest(unittest.TestCase):
 
         # With origin/main present and no upstream, a doc-only change skips
         # gradle, rio-in-the-loop and studio.
-        remote = os.path.join(self.tmp, "remote.git")
-        self.git("init", "-q", "--bare", remote)
-        self.git("remote", "add", "origin", remote)
-        self.git("push", "-q", "origin", "HEAD:refs/heads/main")
-        self.git("fetch", "-q", "origin")
+        self.push_origin_main("HEAD")
         self.commit("docs/only_docs.md", "docs only")
         status, out, _ = self.prepush("--ref", "HEAD")
         self.assertEqual(status, 0, out)
