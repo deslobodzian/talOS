@@ -22,6 +22,7 @@ cc_library(
     hdrs = ["gateway_main.h"],
     visibility = ["//talOS/simulation:__subpackages__"],
     deps = [
+        ":plant_clock",
         ":ports",
         ":schedules",
         "//talOS/configuration",
@@ -99,6 +100,24 @@ cc_test(
     deps = [
         ":ports",
         "//talOS/configuration",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# The physics backend's clock as both simulators print it (README.md).
+cc_library(
+    name = "plant_clock",
+    hdrs = ["plant_clock.h"],
+    visibility = ["//talOS/simulation:__subpackages__"],
+)
+
+cc_test(
+    name = "plant_clock_test",
+    size = "small",
+    srcs = ["plant_clock_test.cc"],
+    deps = [
+        ":plant_clock",
+        "//talOS/hardware",
         "@googletest//:gtest_main",
     ],
 )

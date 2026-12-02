@@ -44,6 +44,7 @@
 #include "talOS/ipc/publisher.h"
 #include "talOS/memory/residency.h"
 #include "talOS/process/process.h"
+#include "talOS/simulation/plant_clock.h"
 #include "talOS/simulation/ports.h"
 #include "talOS/simulation/schedules.h"
 
@@ -350,11 +351,9 @@ void PrintSummary(uint64_t active_ticks,
 void ReportPhysicsClock(
     std::FILE* out, const char* prefix,
     const talos::hardware::sim::PhysicsSimBackend& backend) {
-  const auto& time = backend.plant_time();
-  std::fprintf(out, "%sstepped_s=%.3f dropped_s=%.3f dropped_ticks=%llu\n",
-               prefix, static_cast<double>(time.stepped_us) * 1e-6,
-               static_cast<double>(time.dropped_us) * 1e-6,
-               static_cast<unsigned long long>(time.dropped_ticks));
+  std::array<char, 96> clock{};
+  talos::simulation::FormatPlantClock(clock, backend.plant_time());
+  std::fprintf(out, "%s%s\n", prefix, clock.data());
   std::fflush(out);
 }
 

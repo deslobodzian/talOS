@@ -27,6 +27,7 @@
 #include "talOS/hardware/sim_rings.h"
 #include "talOS/simulation/mujoco/fields/rebuilt_2026/rules.h"
 #include "talOS/simulation/mujoco/scripted_shooter.h"
+#include "talOS/simulation/plant_clock.h"
 
 namespace talos::simulation::mujoco {
 
@@ -302,16 +303,13 @@ void MujocoGatewayExtension::Configure(
 
 void MujocoGatewayExtension::ReportClock(std::string_view why) {
   if (options_.log == nullptr || backend_ == nullptr) return;
-  const auto& time = backend_->plant_time();
+  std::array<char, 96> clock{};
+  FormatPlantClock(clock, backend_->plant_time());
   char line[256];
   const char* ptr = why.empty() ? "" : why.data();
   const int len = static_cast<int>(std::min(why.size(), sizeof(line)));
-  std::snprintf(line, sizeof(line),
-                "mujoco_gateway: %.*s: plant time %.3f s stepped, %.3f s "
-                "dropped in %llu ticks\n",
-                len, ptr, static_cast<double>(time.stepped_us) * 1e-6,
-                static_cast<double>(time.dropped_us) * 1e-6,
-                static_cast<unsigned long long>(time.dropped_ticks));
+  std::snprintf(line, sizeof(line), "mujoco_gateway: %.*s: %s\n", len, ptr,
+                clock.data());
   *options_.log << line << std::flush;
 }
 
@@ -492,16 +490,14 @@ void MujocoGatewayExtension::Finish() {
   if (plant_ == nullptr || backend_ == nullptr || options_.summary == nullptr) {
     return;
   }
-  const auto& time = backend_->plant_time();
+  std::array<char, 96> clock{};
+  FormatPlantClock(clock, backend_->plant_time());
   const char* period = ::sim::EnumNameMatchPeriod(match_.period());
   char line[256];
   std::snprintf(line, sizeof(line),
-                "mujoco_gateway: stepped_s=%.3f dropped_s=%.3f "
-                "dropped_ticks=%llu overspeed_excursions=%llu period=%s "
+                "mujoco_gateway: %s overspeed_excursions=%llu period=%s "
                 "blue_points=%u red_points=%u shots=%u\n",
-                static_cast<double>(time.stepped_us) * 1e-6,
-                static_cast<double>(time.dropped_us) * 1e-6,
-                static_cast<unsigned long long>(time.dropped_ticks),
+                clock.data(),
                 static_cast<unsigned long long>(plant_->overspeed_excursions()),
                 period != nullptr ? period : "Unknown",
                 match_.blue_points_count(), match_.red_points_count(),

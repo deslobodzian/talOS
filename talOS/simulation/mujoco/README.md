@@ -127,9 +127,11 @@ first tick, after the gateway bound the plant, the binding table (below),
 to stderr. While it runs it prints to stderr, at most
 once a wall second each, the plant's clock when plant time was dropped
 (time dilation: the host ran slower than real time, and the plant does not
-catch up; [the plant's clock](../../hardware/README.md#an-external-plant))
-and the count of overspeed excursions (a bound rotor above 250 rps, logged,
-not fatal). In the plant and the extension, only these reports read the
+catch up; [the plant's clock](../../hardware/README.md#an-external-plant)),
+as `mujoco_gateway: time dilation, the host ran slower than real time: `
+followed by the fields `sim_gateway` prints its clock in
+([the format](../README.md#simulator)), and the count of overspeed
+excursions (a bound rotor above 250 rps, logged, not fatal). In the plant and the extension, only these reports read the
 wall clock. After `sim_gateway`'s
 summary line it prints to stdout `mujoco_gateway: stepped_s=...
 dropped_s=... dropped_ticks=... overspeed_excursions=... period=...

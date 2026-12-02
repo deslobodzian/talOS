@@ -147,6 +147,7 @@ cc_library(
         "//talOS/hardware:sim_rings",
         "//talOS/ipc",
         "//talOS/simulation:gateway_main",
+        "//talOS/simulation:plant_clock",
         "//talOS/simulation/mujoco/fields/rebuilt_2026:rules",
         "@mujoco",
         "@rules_cc//cc/runfiles",
