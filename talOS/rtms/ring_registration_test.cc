@@ -299,7 +299,7 @@ std::pair<SharedMemoryPtr, std::uint64_t> MakeAbandonedClosingSegment(
   return {std::move(mapping), segment_id};
 }
 
-// REQ-RT-01, REQ-RT-02, REQ-OPS-03: destroying an RTMSQueue without calling
+// REQ-CONTRACT-36, REQ-OPS-03: destroying an RTMSQueue without calling
 // release_reader() frees its reader slots, wake receivers, and wake arms so
 // repeated open/register/destroy cycles never exhaust MAX_READERS.
 TEST(RingRegistration, DestroyedQueueReleasesReaderSlotsAndWakeArms) {
@@ -354,7 +354,7 @@ TEST(RingRegistration, DestroyedQueueReleasesReaderSlotsAndWakeArms) {
   }
 }
 
-// REQ-RT-01, REQ-RT-02: destroying an unread subscriber without calling
+// Destroying an unread subscriber without calling
 // release_reader() unblocks a DROP_NEWEST publisher rather than permanently
 // stalling it on BUFFER_FULL.
 TEST(RingRegistration, DestroyedReaderDoesNotStallDropNewestWriter) {
@@ -394,7 +394,7 @@ TEST(RingRegistration, DestroyedReaderDoesNotStallDropNewestWriter) {
       WriteResult::SUCCESS);
 }
 
-// REQ-RT-01, REQ-RT-02: move-assigning over an RTMSQueue releases the
+// Move-assigning over an RTMSQueue releases the
 // overwritten queue's reader slots and wake arms while keeping the moved-from
 // queue's slot active.
 TEST(RingRegistration, MoveAssignmentReleasesOverwrittenQueueReaderSlots) {
@@ -449,7 +449,7 @@ TEST(RingRegistration, MoveAssignmentReleasesOverwrittenQueueReaderSlots) {
   EXPECT_EQ(header->readers[id_b].state.load(std::memory_order_acquire), 0U);
 }
 
-// REQ-RT-01, REQ-OPS-03: a forked child destroying an inherited RTMSQueue must
+// REQ-OPS-03: a forked child destroying an inherited RTMSQueue must
 // not release its parent's reader slot or wake arm.
 TEST(RingRegistration, ForkedChildDestructionPreservesParentReaderSlot) {
   constexpr std::size_t kSlots = 4;
