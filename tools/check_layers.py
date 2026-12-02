@@ -17,8 +17,9 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
   depends only on //talOS/hardware:config (timeouts and actuator ownership
   via talOS/configuration), never on //talOS/hardware:hardware or any other
   target in talOS/hardware/...;
-- nothing under talOS/ depends on a robot, an example, the bench, a
-  controller processor's program or studio/;
+- nothing under talOS/ depends on a robot, an example, the bench, the
+  scaffold goldens (tools/scaffold_testdata), a controller processor's
+  program or studio/;
 - talOS/geometry never depends on talOS/vision, talOS/trajectory, or
   talOS/aiming; non-testonly talOS/trajectory depends within talOS/ only on
   talOS/geometry; non-testonly talOS/aiming depends within talOS/ only on
@@ -31,11 +32,11 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
   `new_robot` writes it, is robot code like bench/ without being listed;
 - talOS/python reaches the rest of talOS only through talOS/node_api's C ABI,
   generated messages and schemas, and C++ nodes exported for talos.cpp_node;
-- a robot, example or bench node package depends directly on no rule of
-  another node package but its talos_messages targets and the C++ nodes it
-  exports for talos.cpp_node; this holds for every target of the package,
-  its tests included, so a node's own targets never link another node's
-  class;
+- a robot, example, bench or scaffold golden node package depends directly
+  on no rule of another node package but its talos_messages targets and the
+  C++ nodes it exports for talos.cpp_node; this holds for every target of
+  the package, its tests included, so a node's own targets never link
+  another node's class;
 - outside node packages (under the same roots), only a testonly target
   links a node package's rule other than those and its node binaries: a
   test of several nodes together may link their libraries, and nothing that
@@ -65,8 +66,8 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
   `//talOS/simulation/mujoco/...`) are never
   `//visibility:public` or `//:__subpackages__`, MuJoCo confined targets are
   never visible outside `//talOS/simulation/mujoco/...`, and none are visible
-  to robot/example/bench node packages (except `//talOS/hardware:hardware`
-  and `//talOS/ipc:ipc` for `//bench/main_processor/swerve_module` which hosts
+  to robot/example/bench/scaffold golden node packages (except
+  `//talOS/hardware:hardware` and `//talOS/ipc:ipc` for `//bench/main_processor/swerve_module` which hosts
   the standalone `:send_target` CLI).
 
 The C++ source scan (also run standalone via `--source-only` in
@@ -200,8 +201,10 @@ BESIDE_THE_STACK = (
 
 # Robot code and what sits beside talOS; talOS never depends on them. An
 # in-tree robot (robot_roots) joins it, NODE_ROOTS and CC_NODE_DEP_ROOTS
-# without being listed.
-OUTSIDE_TALOS = ("bench", "controller_processor", "examples", "studio")
+# without being listed. tools/scaffold_testdata holds new_subsystem's
+# goldens, scaffolded robot nodes built by `bazel build //...`.
+OUTSIDE_TALOS = ("bench", "controller_processor", "examples", "studio",
+                 "tools/scaffold_testdata")
 # What makes a top-level directory an in-tree robot: the layout
 # `new_robot` writes (bench/ has it too).
 ROBOT_CONFIG = "main_processor/configuration/robot.toml"
@@ -215,12 +218,13 @@ KNOWN_TALOS_PACKAGES = (
     frozenset(BESIDE_THE_STACK)
 )
 KNOWN_TOP_LEVEL_BUILD_ROOTS = (
-    frozenset(OUTSIDE_TALOS) |
+    frozenset(r for r in OUTSIDE_TALOS if "/" not in r) |
     frozenset({"talOS", "third_party", "tools"})
 )
 
-# Where robot, example and bench node packages live.
-NODE_ROOTS = ("bench", "examples")
+# Where robot, example and bench node packages live, and the scaffold
+# goldens, which are robot nodes as new_subsystem writes them.
+NODE_ROOTS = ("bench", "examples", "tools/scaffold_testdata")
 NODE_GENERATORS = ("talos_cc_node", "talos_py_node", "talos_cc_shared_node")
 
 # Where non-testonly C++ nodes and node libraries outside talOS/ live for the

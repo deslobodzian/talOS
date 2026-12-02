@@ -361,7 +361,8 @@ class FakeBazel:
             generator, _ = self.graph[label]
             pkg = package(label)
             if (generator in check_layers.NODE_GENERATORS and
-                    pkg.split("/")[0] in check_layers.NODE_ROOTS):
+                    any(matches(label, root + "/...")
+                        for root in check_layers.NODE_ROOTS)):
                 samples.setdefault(pkg, label)
         return samples
 
@@ -543,6 +544,30 @@ class CheckLayersTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 1, out)
                 self.assertIn(f"  {to}\n", out)
 
+    # REQ-SAFE-27, REQ-CONTRACT-16: new_subsystem's goldens under
+    # tools/scaffold_testdata are robot nodes: talOS/ never depends on them,
+    # they share only messages, and no privileged target is visible to them.
+    def test_scaffold_goldens_are_robot_code(self):
+        gripper = "//tools/scaffold_testdata/gripper:gripper"
+        for label, graph, visibility, finding in (
+                ("talOS below them",
+                 with_edge("//talOS/vision:vision", gripper), None,
+                 "talOS/ below robots"),
+                ("a privileged target visible to them", GRAPH,
+                 dict(VISIBILITY, **{"//talOS/rtms:rtms": VISIBILITY[
+                     "//talOS/rtms:rtms"] + (
+                         "//tools/scaffold_testdata:__subpackages__",)}),
+                 "visible to node package //tools/scaffold_testdata/gripper"),
+                ("another node package's class",
+                 with_edge(gripper,
+                           "//bench/main_processor/motor:motor"), None,
+                 "node package tools/scaffold_testdata/gripper shares only "
+                 "messages")):
+            with self.subTest(label=label):
+                failures, out = run(graph, visibility=visibility)
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(finding, out)
+
     # REQ-SAFE-27, REQ-CONTRACT-16
     def test_testonly_target_outside_node_may_dep_on_transport(self):
         graph = with_edge("//bench/main_processor/simulation:closed_loop_test",
@@ -711,7 +736,8 @@ class CheckLayersTest(unittest.TestCase):
         # returns empty without leaving dangling graph edges.
         graph = {
             label: (
-                None if (package(label).split("/")[0] in check_layers.NODE_ROOTS
+                None if (any(matches(label, root + "/...")
+                             for root in check_layers.NODE_ROOTS)
                          and val[0] in check_layers.NODE_GENERATORS)
                 else val[0],
                 val[1],
