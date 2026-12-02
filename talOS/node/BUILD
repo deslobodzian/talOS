@@ -256,6 +256,31 @@ cc_test(
     env = {"TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)"},
     deps = [
         ":access",
+        ":loop_port",
+        ":node",
+        ":test_messages",
+        ":testing",
+        "//talOS/configuration",
+        "//talOS/events",
+        "//talOS/introspection:describe",
+        "//talOS/memory:shared_memory",
+        "//talOS/process",
+        "//talOS/rtms",
+        "@googletest//:gtest_main",
+        "@rules_cc//cc/runfiles",
+    ],
+)
+
+# A node on the realtime loop and RTMS, on the host's clock: freshness from
+# the slot's publication time and steady-state allocations on the path a live
+# run takes. The integration lane (docs/TESTING.md §2), out of node_test's.
+cc_test(
+    name = "node_real_clock_test",
+    size = "small",
+    srcs = ["node_real_clock_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":access",
         ":allocation_probe",
         ":loop_port",
         ":node",
@@ -264,11 +289,8 @@ cc_test(
         "//talOS/configuration",
         "//talOS/events",
         "//talOS/events:events_log",
-        "//talOS/introspection:describe",
         "//talOS/memory:shared_memory",
-        "//talOS/process",
         "//talOS/rtms",
         "@googletest//:gtest_main",
-        "@rules_cc//cc/runfiles",
     ],
 )

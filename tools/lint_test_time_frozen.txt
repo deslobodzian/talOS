@@ -18,5 +18,3 @@ talOS/introspection/registry_real_clock_test.cc clock 3
 talOS/introspection/registry_real_clock_test.cc sleep 3
 talOS/introspection/registry_test.cc clock 6
 talOS/introspection/registry_test.cc sleep 7
-talOS/node/node_test.cc clock 4
-talOS/node/node_test.cc sleep 3

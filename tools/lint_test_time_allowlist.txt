@@ -70,6 +70,8 @@ talOS/launcher/testdata/supervision_events.h clock 1 integration helper: Stepped
 talOS/mechanisms/stall_homing_sim_test.py clock 1 e2e: writes --schedule-start-file's time zero, read on the node clock (Poller::now) the real sim_gateway counts its schedules from (talOS/simulation/README.md)
 talOS/node/node_binary_test.cc clock 4 integration: a 20 s deadline bounds the wait for a spawned node's registry row, and the stop latency shows SIGTERM did not wait out --duration-s
 talOS/node/node_binary_test.cc sleep 1 integration: paces the poll for a spawned node's registry row (no notification exists)
+talOS/node/node_real_clock_test.cc clock 4 integration: the realtime loop and RTMS on the node clock: slots are stamped 600 and 900 ms before Poller::now, and one is written between two reads of it, so a drained message's age is checked against its publication time on the loop's own clock (REQ-SAFE-08); nothing waits on them
+talOS/node/node_real_clock_test.cc sleep 3 integration: each case runs its RealtimeEventLoop until its update() or callback exits it; run_for's 10 s only bounds a hang (TESTING.md §6.3)
 talOS/process/stall_meter_test.cc sleep 2 integration: a child process holds the test process stopped (SIGSTOP/SIGCONT) for a stated 200 ms, twice, so StallMeter sees a real stall
 talOS/protocol/udp_test_helpers.h clock 2 integration: real UDP loopback; ReceiveFrame's deadline (kReceiveHangBound, 10 s, by default) only bounds a hang
 talOS/rtms/rtms_multi_reader_test.cc clock 4 integration: WriteThread/ReadThread spin-yield loops across real threads, each on its own mapping; 5 s steady_clock deadlines only bound a hang (TESTING.md §6.3)
@@ -107,5 +109,3 @@ talOS/introspection/registry_real_clock_test.cc clock 3 baseline: Poller::now, r
 talOS/introspection/registry_real_clock_test.cc sleep 3 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it
 talOS/introspection/registry_test.cc clock 6 baseline: Poller::now, recorded unreviewed when the lint learned it
 talOS/introspection/registry_test.cc sleep 7 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it
-talOS/node/node_test.cc clock 4 baseline: Poller::now, recorded unreviewed when the lint learned it
-talOS/node/node_test.cc sleep 3 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it
