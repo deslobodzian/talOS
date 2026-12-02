@@ -149,7 +149,8 @@ class SimHardware {
   // are the ages injected at that State plus the sample time since (an
   // unknown age stays unknown; UINT32_MAX if no State read it connected this
   // boot); a motor's limit and limiter fault bits are those of that State
-  // until 50 ms after it (hardware::kFaultFieldMaxAgeUs), then clear; its
+  // until hardware::DiagnosticMaxAgeUs(status_hz) after it (50 ms at
+  // status_hz >= 50, as PhoenixBackend reads a FaultField), then clear; its
   // temperature reads 0 from the State 500 ms after it (0 at once if none),
   // as the RoboRIO reports a stale temperature signal. The robot counts both
   // from the signal's last frame, which is older than that State (the

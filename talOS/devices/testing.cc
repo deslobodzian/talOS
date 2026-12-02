@@ -211,9 +211,9 @@ struct SimHardware::Impl {
   // The ages and fault field of a device whose frames stopped, in the State
   // sampled at `sample_time_us`, as PhoenixBackend::Read reports them: its
   // ages grow from its last frame (an unknown one stays unknown), its limit
-  // and limiter bits clear once that frame is kFaultFieldMaxAgeUs old and its
-  // fault bits stay. A device not read this boot has unknown ages and no
-  // bits.
+  // and limiter bits clear once that frame is
+  // hardware::DiagnosticMaxAgeUs(status_hz) old and its fault bits stay. A
+  // device not read this boot has unknown ages and no bits.
   LastFrame StoppedFrame(Kind kind, std::uint16_t id,
                          std::uint64_t sample_time_us) const {
     constexpr auto kUnknown = std::numeric_limits<std::uint32_t>::max();
@@ -231,7 +231,7 @@ struct SimHardware::Impl {
     };
     frame.position_age_us = grow(frame.position_age_us);
     frame.velocity_age_us = grow(frame.velocity_age_us);
-    if (since_us >= hardware::kFaultFieldMaxAgeUs) {
+    if (since_us >= hardware::DiagnosticMaxAgeUs(config.hardware.status_hz)) {
       frame.fault_flags &= ~hardware::kMotorNotFaultFlags;
     }
     return frame;
@@ -578,7 +578,7 @@ struct SimHardware::Impl {
     // A disconnected motor or CAN sensor reads as the gateway publishes a
     // device that stopped answering: hardware::MarkInvalid (every measurement
     // zero) of what its last frame left (StoppedFrame: its ages grown since,
-    // its limit bits held for kFaultFieldMaxAgeUs). Its temperature reads 0
+    // its limit bits held for DiagnosticMaxAgeUs). Its temperature reads 0
     // once its signal is kTemperatureMaxAgeUs old, as PhoenixBackend reports
     // a stale one. A connected device carries its injected ages unchanged.
     const std::uint64_t sampled_us = Micros(sim.now());

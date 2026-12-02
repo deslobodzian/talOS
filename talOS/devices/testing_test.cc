@@ -23,6 +23,7 @@
 #include "talOS/devices/access.h"
 #include "talOS/devices/devices.h"
 #include "talOS/driver_station/driver_station.h"
+#include "talOS/hardware/feedback.h"
 #include "talOS/hardware/packet.h"
 #include "talOS/node/sim_access.h"
 #include "target_test/target_test_message_generated.h"
@@ -571,9 +572,10 @@ TEST_F(SimHardwareTest, ADisconnectedMotorsTemperatureReadsZeroAt500Ms) {
 
 // REQ-DEV-07, REQ-CONTRACT-32: a disconnected motor's frames stopped, as
 // PhoenixBackend::Read reads it: its FaultField's limit bits hold until that
-// field is kFaultFieldMaxAgeUs (50 ms) old, then clear; its position and
-// velocity ages, and a disconnected CANcoder's, grow from the last State that
-// read it connected (the age injected then, plus the sample time since).
+// field is DiagnosticMaxAgeUs (50 ms at this config's 200 Hz) old, then
+// clear; its position and velocity ages, and a disconnected CANcoder's, grow
+// from the last State that read it connected (the age injected then, plus
+// the sample time since).
 // Reconnected, it reads its injected ages and switches again.
 TEST_F(SimHardwareTest, ADisconnectedDeviceAgesAsPhoenixReportsIt) {
   hw.set_motor("mech", "braked", 0, 0, 3000, 1000);
@@ -608,6 +610,55 @@ TEST_F(SimHardwareTest, ADisconnectedDeviceAgesAsPhoenixReportsIt) {
   EXPECT_EQ(Motor("braked").fault_flags, hardware::kMotorForwardHardLimitFlag);
   EXPECT_EQ(Motor("braked").position_age_us, 3000u);
   EXPECT_EQ(Sensor("angle").velocity_age_us, 4000u);
+}
+
+// REQ-DEV-07, REQ-CONTRACT-32: on a slow status bus the limit bits of a
+// disconnected motor clear at the bound PhoenixBackend::Read and
+// PhysicsSimBackend use, DiagnosticMaxAgeUs(status_hz) (250 ms at 10 Hz),
+// not at the 50 ms of a 50 Hz bus.
+TEST(SimHardwareDiagnosticAge, ASlowBusHoldsLimitBitsForItsScaledBound) {
+  auto sim = Sim::FromToml(R"(
+[robot]
+period_us = 5000
+command_timeout_us = 400000
+status_hz = 10.0
+[subsystems.mech.motors.braked]
+can_id = 1
+[subsystems.mech.motors.other]
+can_id = 2
+)");
+  const auto config =
+      config::ParseRobotConfig(detail::SimAccess::config_path(sim));
+  const auto id =
+      detail::HardwareAccess::device_id(config, "mech", Kind::kMotor, "braked");
+  const auto flags = [&] {
+    const auto state = LatestState(sim);
+    for (std::size_t i = 0; i < state.motor_count; ++i) {
+      if (state.motors[i].id == id) return state.motors[i].fault_flags;
+    }
+    ADD_FAILURE() << "no sample of motor braked";
+    return ~0u;
+  };
+  SimHardware hw{sim};
+  sim.step(0ms);
+  hw.enable();
+  hw.set_limit_switches("mech", "braked", true, false);
+  sim.step(5ms);
+  const std::uint64_t read_us = LatestState(sim).sample_time_us;
+  ASSERT_EQ(flags(), hardware::kMotorForwardHardLimitFlag);
+  ASSERT_EQ(hardware::DiagnosticMaxAgeUs(10.0), 250'000u);
+  hw.set_connected("mech", "braked", false);
+  // As in ADisconnectedDeviceAgesAsPhoenixReportsIt: 1 µs of latency puts
+  // the sample 1 µs before the bound.
+  sim.step(245ms);
+  hw.set_gateway_clock(0us, 1us);
+  sim.step(5ms);
+  ASSERT_EQ(LatestState(sim).sample_time_us - read_us, 249'999u);
+  EXPECT_EQ(flags(), hardware::kMotorForwardHardLimitFlag);
+  hw.set_gateway_clock(0us, 5000us);
+  sim.step(5ms);
+  ASSERT_EQ(LatestState(sim).sample_time_us - read_us, 250'000u);
+  EXPECT_EQ(flags(), 0u);
 }
 
 // REQ-DEV-07: a rebooted RoboRIO has never received a frame from a device

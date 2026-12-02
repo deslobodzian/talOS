@@ -346,7 +346,8 @@ connected, the RoboRIO reports them only from a TalonFX FaultField signal under
 `DiagnosticMaxAgeUs(status_hz)` old (50 ms at `status_hz >= 50` Hz, scaling to
 2.5 periods of `min(status_hz, 50)` Hz for slower configs) and reports them
 clear once that signal is staler. SimHardware `set_limit_switches(node, device,
-forward, reverse)` asserts them (keeping the fixed 50 ms baseline); it does not
+forward, reverse)` asserts them (a disconnected motor's clear at the same
+bound); it does not
 stop the request or the ideal motor.
 
 ### Rezero and position frames
@@ -661,8 +662,8 @@ ReleaseTarget<ShooterTarget>(sim, "shooter", "teleop");
 `stop_driver_station()` (the DS goes silent), `set_connected(node, device,
 false)` (the device reports disconnected; as on the RoboRIO, a motor's or CAN
 sensor's ages grow from the last State that read it connected and a motor's
-limit bits clear 50 ms after it; the robot counts the 50 ms from the fault
-signal's last frame, so it can clear them sooner), `reset_device(node, device)` (the
+limit bits clear `DiagnosticMaxAgeUs(status_hz)` after it; the robot counts
+that age from the fault signal's last frame, so it can clear them sooner), `reset_device(node, device)` (the
 gateway reports that motor, CANcoder or gyro reset and masks it, with its
 followers and remote-sensor consumers, for two States; any other name throws),
 `lose_states(count)` (the next gateway ticks publish nothing), `reboot()` (a
