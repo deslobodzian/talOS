@@ -1,13 +1,12 @@
 """Tests for tools/make_sources_read_only.py against a throwaway git repository.
 
-REQ-DEV-25: CI and tools/prepush.sh run the tests with every tracked file
-read-only, so a test that writes into the source tree fails before the push
-rather than after it. The step must clear the write bits of every tracked
-regular file, executable or not, in any directory, and keep its other bits;
-leave writable what the build writes (directories, MODULE.bazel.lock) and
-what git does not track (untracked and ignored files, a symlink's target);
-be safe to run twice; and fail outside a git checkout rather than do
-nothing.
+CI and tools/prepush.sh run the tests with every tracked file read-only, so a
+test that writes into the source tree fails before the push rather than after
+it. The step must clear the write bits of every tracked regular file,
+executable or not, in any directory, and keep its other bits; leave writable
+what the build writes (directories, MODULE.bazel.lock) and what git does not
+track (untracked and ignored files, a symlink's target); be safe to run twice;
+and fail outside a git checkout rather than do nothing.
 """
 
 import os

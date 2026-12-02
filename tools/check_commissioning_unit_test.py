@@ -1,7 +1,7 @@
 """Fast unit tests for tools/check_commissioning.py (no git subprocesses).
 
-REQ-DEV-33 (RULES.md 4): directly exercises TOML parsing, guarded-key
-extraction (`commissioned`, `can_id`, `bus`, `include`, `[[subsystems]]`
+For RULES.md 4, it directly exercises TOML parsing, guarded-key extraction
+(`commissioned`, `can_id`, `bus`, `include`, `[[subsystems]]`
 `path`/`defaults`, `[subsystem]` `defaults`), 2-way and 3-way merge diffing,
 path exemptions (`examples`, `tests`, `fixtures`, `*testdata`), raw diff-tree
 parsing, fail-closed error handling, and `Commissioned-By:` trailer checking

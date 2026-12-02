@@ -1,11 +1,11 @@
 """The first-party headers clang-tidy reports nothing in, against a baseline.
 
-REQ-DEV-25: clang-tidy shows a finding in a header only when .clang-tidy's
-HeaderFilterRegex matches its path, so a first-party C++ root it does not
-name is analyzed by CI and the local tidy with every finding in its headers
-hidden. The baseline holds the roots known to be outside the filter: a new
-root outside it fails here, and widening the filter fails here until the
-baseline is lowered to match.
+clang-tidy shows a finding in a header only when .clang-tidy's
+HeaderFilterRegex matches its path, so a first-party C++ root it does not name
+is analyzed by CI and the local tidy with every finding in its headers hidden.
+The baseline holds the roots known to be outside the filter: a new root outside
+it fails here, and widening the filter fails here until the baseline is lowered
+to match.
 
 Reads .clang-tidy and the tracked headers from the source tree beside this
 file, which are not Bazel inputs (the target is `external`).

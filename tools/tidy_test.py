@@ -1,10 +1,10 @@
 """Tests for tools/tidy.sh Linux GCC 14 libstdc++ fallback against a throwaway git repo.
 
-REQ-DEV-25: local pre-push checks run clang-tidy-18 on Linux x86_64 hosts whose
-system libstdc++ (such as Arch's GCC 16) clang 18 cannot parse, by using a
-cached pinned Debian GCC 14 sysroot with --gcc-install-dir, while never
-entering the fallback when the native standard library parses (Ubuntu 24.04 CI)
-and preserving exit 3 (`tidy NOT RUN`) on offline, checksum-mismatch, or
+Local pre-push checks run clang-tidy-18 on Linux x86_64 hosts whose system
+libstdc++ (such as Arch's GCC 16) clang 18 cannot parse, by using a cached
+pinned Debian GCC 14 sysroot with --gcc-install-dir, while never entering the
+fallback when the native standard library parses (Ubuntu 24.04 CI) and
+preserving exit 3 (`tidy NOT RUN`) on offline, checksum-mismatch, or
 unsupported-architecture hosts.
 """
 

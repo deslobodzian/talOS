@@ -1,12 +1,12 @@
 """Tests for tools/source_lints.sh, the one entry point of CI's lint job and
 of tools/prepush.sh's source-lints step.
 
-REQ-DEV-25: the pre-push checks and CI fail naming each failed step. The
-script runs here, with the real lints it names, against a throwaway git
-repository built to pass every lint; each case then commits a change that
-breaks exactly one lint, and the script must exit 1 naming that lint while
-every other lint still runs and passes. A script that always exits 0,
-drops a lint or swallows one's status fails a case.
+The pre-push checks and CI fail naming each failed step. The script runs here,
+with the real lints it names, against a throwaway git repository built to pass
+every lint; each case then commits a change that breaks exactly one lint, and
+the script must exit 1 naming that lint while every other lint still runs and
+passes. A script that always exits 0, drops a lint or swallows one's status
+fails a case.
 
 The steps, in order, are held here rather than read from the script: a step
 added to or dropped from the script without this list fails.

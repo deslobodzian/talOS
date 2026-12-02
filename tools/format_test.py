@@ -1,8 +1,8 @@
 """Tests for tools/format.sh against a throwaway git repository.
 
-REQ-DEV-36, REQ-DEV-25: the local pre-push checks find what CI finds. CI formats every
-C/C++ file the pushed commits add, so a new file not yet `git add`-ed must
-not pass the local `format.sh --check` and then fail CI's.
+The local pre-push checks find what CI finds. CI formats every C/C++ file the
+pushed commits add, so a new file not yet `git add`-ed must not pass the local
+`format.sh --check` and then fail CI's.
 
 The test proves format.sh's file selection, not clang-format's behaviour,
 so the formatter is a stub placed in format.sh's private cache
@@ -90,6 +90,8 @@ class FormatTest(unittest.TestCase):
             given = sorted(f.read().split())
         return r, listed, given
 
+    # REQ-DEV-36, REQ-DEV-25: --check names every changed C/C++ file and
+    # every untracked one git does not ignore, and nothing else.
     def test_check_names_changed_and_untracked_sources_only(self):
         self.git("init", "-q", "-b", "main")
         put(os.path.join(self.repo, ".clang-format"), "BasedOnStyle: Google\n")

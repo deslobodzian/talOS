@@ -1,11 +1,11 @@
 """Tests for tools/sanitizer_lane.sh with a stub `bazel`, so nothing builds.
 
-REQ-DEV-25: CI's asan and tsan jobs and `tools/prepush.sh --full` run this
-script, so a lane that ran uninstrumented, ran nothing or reported a failed
-run as passed would turn both gates off. Each lane must run the whole suite
-under its config, from the workspace whatever the working directory, leave
-the config's own --test_tag_filters (talos.bazelrc: `-no_asan`, `-no_tsan`)
-in force by passing none, append the caller's flags, and exit as bazel did.
+CI's asan and tsan jobs and `tools/prepush.sh --full` run this script, so a
+lane that ran uninstrumented, ran nothing or reported a failed run as passed
+would turn both gates off. Each lane must run the whole suite under its config,
+from the workspace whatever the working directory, leave the config's own
+--test_tag_filters (talos.bazelrc: `-no_asan`, `-no_tsan`) in force by passing
+none, append the caller's flags, and exit as bazel did.
 """
 
 import os

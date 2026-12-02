@@ -1,7 +1,7 @@
 """Contract tests for REQ-DEV-29: patched toml++ in dependent repositories.
 
-REQ-DEV-29: a build that uses talOS as a dependency compiles talOS's patched
-toml++; the consuming repository carries no override or patch file for it.
+A build that uses talOS as a dependency compiles talOS's patched toml++; the
+consuming repository carries no override or patch file for it.
 
 Bazel ignores module overrides (`single_version_override`, `archive_override`,
 etc.) declared in non-root modules, so talOS must fetch `tomlplusplus` through

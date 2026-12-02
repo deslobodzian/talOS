@@ -1,14 +1,13 @@
 """Tests for tools/test_rio_in_the_loop.py's subject config and bring-up.
 
-REQ-DEV-06: the RoboRIO-in-the-loop run (the real RoboRIO program against
-the Bazel-built bridge and node) judges the subject on the robot's own
-settings. subject_config narrows the bench config to the subject's
-subsystem by text; it must keep every robot table, and refuse a table it
-does not know rather than drop it unseen. Each scenario's RoboRIO program
-must start unconfigured: one that restored a saved configuration enables on
-it and refuses the bridge's push of another, so the run is refused. The
-judges of the RoboRIO program's States fail on the readings a program
-without its own Driver Station gate would give.
+The RoboRIO-in-the-loop run (the real RoboRIO program against the Bazel-built
+bridge and node) judges the subject on the robot's own settings. subject_config
+narrows the bench config to the subject's subsystem by text; it must keep every
+robot table, and refuse a table it does not know rather than drop it unseen.
+Each scenario's RoboRIO program must start unconfigured: one that restored a
+saved configuration enables on it and refuses the bridge's push of another, so
+the run is refused. The judges of the RoboRIO program's States fail on the
+readings a program without its own Driver Station gate would give.
 """
 
 import os
@@ -54,6 +53,7 @@ class SubjectConfigTest(unittest.TestCase):
         config.write_text(text)
         return rio.subject_config(config, self.dir).read_text()
 
+    # REQ-DEV-06
     def test_keeps_the_robot_tables_and_the_subjects_entry(self):
         out = self.narrow(CONFIG.format(subject=rio.SUBJECT))
         self.assertIn('[robot]\nname = "bench"\nperiod_us = 5000\n', out)
@@ -64,6 +64,7 @@ class SubjectConfigTest(unittest.TestCase):
         self.assertNotIn('"motor"', out)
         self.assertNotIn("[studio]", out)
 
+    # REQ-DEV-06
     def test_refuses_a_table_it_does_not_know(self):
         # A hardware table the subject's devices might need, which a
         # narrowed config would otherwise lose without a word.
@@ -406,6 +407,7 @@ class BootIdTest(unittest.TestCase):
 
 
 class NothingRestoredTest(unittest.TestCase):
+    # REQ-DEV-06: a scenario's RoboRIO program must start unconfigured.
     def test_refuses_a_program_that_restored_a_configuration(self):
         saved = Path("talos_config.bin")
         line = ("banner\n[13967.318] hardware gateway config={} "
