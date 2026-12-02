@@ -476,6 +476,42 @@ TEST_F(TargetTest, TargetFromAProducerWithNoModeIsRejected) {
   EXPECT_EQ(Seen(), std::nullopt);
 }
 
+// REQ-SAFE-07, REQ-SAFE-12: a generation of 0 never matches, even while the
+// consumer is enabled and in a mode. A gateway that does not stamp through
+// driver_station::ModeTracker can open a boot with teleop packets stamped
+// mode_since_us = 0, which a node takes (ordering starts over in a new
+// boot): the generation the lift drains is then 0, the stamp of a producer
+// with no mode or a stale view too. Once that boot's packets carry a
+// generation, a lane stamped with it drives.
+TEST_F(TargetTest, AZeroGenerationInAModeNeverMatchesALaneStampedZero) {
+  const auto last = sim.latest<hardware::Packet>(hardware::kDriverStationTopic);
+  ASSERT_TRUE(last.has_value());
+  ds::DriverStationData data{};
+  ASSERT_TRUE(ds::Decode(last->bytes(), data));
+  hw.stop_driver_station();
+  hw.reboot();
+  data.boot_id += 1;
+  // The new boot's teleop packets stamped `generation`, every 5 ms for
+  // 30 ms, beside an align lane (the lift's first) stamped the same.
+  const auto hold = [&](std::uint64_t generation) {
+    data.mode_since_us = generation;
+    for (auto t = 0ms; t < 30ms; t += 5ms) {
+      data.sample_time_us += 5000;
+      hardware::Packet packet{};
+      packet.size = static_cast<std::uint32_t>(ds::Encode(data, packet.data));
+      sim.publish(hardware::kDriverStationTopic, packet);
+      PublishTarget(sim, "lift", "align", Goal{0.25}, generation);
+      sim.step(5ms);
+    }
+  };
+  hold(0);
+  ASSERT_TRUE(robot_enabled(sim.node("lift")));
+  EXPECT_EQ(Seen(), std::nullopt);
+  hold(1);
+  EXPECT_EQ(Seen(), 0.25);
+  EXPECT_EQ(lift.source, "align");
+}
+
 // REQ-SAFE-07: a lane is selected only while robot_enabled
 TEST_F(TargetTest, RobotDisabledIsNull) {
   Hold("teleop", 1.0, 20ms);
