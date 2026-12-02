@@ -2,9 +2,11 @@
 //   1. Shutdown neutralizes outputs before stopping LoopWatchdog and
 //      DriverStationReader (while still avoiding a race with an in-flight
 //      background configure) (REQ-SAFE-01, REQ-SAFE-25).
-//   2. LoopWatchdog is pre-armed before an enabled Endpoint::Tick() when no
-//      command is active, so a stall inside the first Apply()/ApplyOutputs()
-//      is neutralized (REQ-SAFE-25).
+//   2. The pre-arm deadline (WatchdogPreArmDeadlineUs) a LoopWatchdog holds
+//      before an enabled Endpoint::Tick() with no command active catches a
+//      stall inside the first Apply()/ApplyOutputs() (REQ-SAFE-25). That
+//      TickSocketLink() makes that call before Endpoint::Tick() is
+//      SocketRetry_test.cpp's TickSocketLinkArmsTheWatchdogBeforeTheFirstApply.
 // The loop's Driver Station generations are DriverStationSampler_test.cpp's.
 #include "RobotSafety.h"
 
@@ -117,9 +119,11 @@ TEST(RobotSafety, ShutdownSkipsPreStopNeutralWhileConfiguring) {
 }
 
 // Defect 2: after any disabled/neutral tick (watchdog disarmed, deadline 0),
-// an enabled tick must pre-arm LoopWatchdog before Endpoint::Tick() so a stall
-// inside the first Apply()/ApplyOutputs() (after motor 0 is energized and
-// before the post-tick Beat) is caught and neutralized.
+// the pre-arm deadline of an enabled tick with no command active, beaten into
+// the watchdog, catches a stall inside the first Apply()/ApplyOutputs() (after
+// motor 0 is energized and before the post-tick Beat). This drives the
+// deadline helper and the watchdog only; where TickSocketLink() makes the
+// call is SocketRetry_test.cpp's.
 // REQ-SAFE-25
 TEST(RobotSafety, PreArmWatchdogCatchesStallInsideFirstApplyAfterNeutralTick) {
   RecordingWatchdogOutputs outputs;
