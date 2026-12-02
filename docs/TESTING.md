@@ -475,7 +475,9 @@ fixture, which also fails when the fixture has a tracked file
 held at `talos/` as its README's submodule would be; the same script runs
 `bazel run //tools:new_robot -- <name> --mechanism <mech> --lang cpp` in a
 copy of the talOS checkout and `bazel test //<name>/...` on what it wrote,
-its configuration `BUILD` included **[enforced: CI's robot-repo job and
+its configuration `BUILD` included, and first fails when the fixture's
+`roller/node_test.cc` or `gate/node_test.py` differs from what
+`new_subsystem` writes for it **[enforced: CI's robot-repo job and
 `tools/prepush.sh`]**.
 
 ## 8. Flakes

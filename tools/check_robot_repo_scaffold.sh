@@ -6,11 +6,18 @@
 # simulation block each `Next:` prints to the robot_sim.toml the first
 # scaffold wrote, and runs `bazel test //...`: the graph tests of robot.toml
 # and robot_sim.toml, node tests and sim smoke test included.
-# REQ-DEV-01, REQ-DEV-23, REQ-DEV-30.
+# REQ-DEV-01, REQ-DEV-02, REQ-DEV-23, REQ-DEV-30.
 #
-#   tools/check_robot_repo_scaffold.sh [BAZEL_FLAG...]
+#   tools/check_robot_repo_scaffold.sh [--examples-only] [BAZEL_FLAG...]
 #
-# First, in_tree: what `bazel run //tools:new_robot -- <name> --mechanism
+# First, examples: the fixture's roller/node_test.cc and gate/node_test.py
+# must be what new_subsystem writes for them (roller --lang cpp, gate
+# --lang py). In a copy of the fixture it runs @talos//tools:new_subsystem
+# with --standalone into a scratch directory and diffs each test file
+# against the tracked one; drift fails naming the file and the command
+# that regenerates it. --examples-only stops after this phase.
+#
+# Then in_tree: what `bazel run //tools:new_robot -- <name> --mechanism
 # <mech> --lang cpp` writes inside talOS, whose configuration BUILD no other
 # check loads (REQ-DEV-23). In a copy of this checkout's tracked files as
 # they are on disk, it runs new_robot for a robot with a C++ mechanism, then
@@ -58,8 +65,10 @@
 set -uo pipefail
 
 die() { echo "scaffold-check: $*" >&2; exit 2; }
+examples_only=0
 case "${1:-}" in
   -h|--help) sed -n '2,/^set /p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
+  --examples-only) examples_only=1; shift ;;
 esac
 bazel_flags=("$@")
 
@@ -71,6 +80,7 @@ tmp="$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)" ||
 copy="$tmp/talos-scaffold-check-$(id -u)"
 in_tree="$tmp/talos-scaffold-in-tree-$(id -u)"
 fresh="$tmp/talos-scaffold-new-$(id -u)"
+generated="$tmp/talos-scaffold-examples-$(id -u)"
 lock="$copy.lock"
 start=$SECONDS
 
@@ -96,7 +106,7 @@ cleanup() {
   fi
   rm -f "$in_tree.index" "$in_tree.index.lock"
   rm -f "$copy".*.out
-  rm -rf "$fresh"
+  rm -rf "$fresh" "$generated"
   rm -rf "$lock"
 }
 trap cleanup EXIT
@@ -213,6 +223,22 @@ append_sim() {
   printf '%s\n' "$block" >> robot_sim.toml
 }
 
+# example_matches NAME LANG FILE: the fixture's NAME/FILE equals what
+# `new_subsystem NAME --lang LANG` writes, generated standalone (the test
+# file a robot repository's scaffold gets too, with talos = "@talos").
+example_matches() {
+  rm -rf "${generated:?}/$1" || return 1
+  bazel run ${bazel_flags[@]+"${bazel_flags[@]}"} @talos//tools:new_subsystem -- \
+    "$1" --lang "$2" --standalone "$generated/$1" --talos-checkout "$talos" \
+    >/dev/null || return 1
+  diff -u "$fixture/$1/$3" "$generated/$1/$3" && return 0
+  echo "examples/robot_repo/$1/$3 is not what new_subsystem writes for it;" \
+    "regenerate it from the talOS checkout: bazel run //tools:new_subsystem" \
+    "-- $1 --lang $2 --standalone /tmp/$1 && cp /tmp/$1/$3" \
+    "examples/robot_repo/$1/$3" >&2
+  return 1
+}
+
 # This checkout's tracked files, as they are on disk (a deleted one left
 # out), at $in_tree: a workspace new_robot can write into. git writes them,
 # from a scratch index that `add -u` brings up to the working tree, so no
@@ -233,6 +259,18 @@ copy_talos() {
   rm -f "$index"
   return "$status"
 }
+
+reset_copy
+mkdir -p "$generated" || die "cannot make $generated"
+bazel_started=1
+phase "examples: roller's node_test.cc is new_subsystem's" \
+  example_matches roller cpp node_test.cc
+phase "examples: gate's node_test.py is new_subsystem's" \
+  example_matches gate py node_test.py
+if [ "$examples_only" = 1 ]; then
+  echo "scaffold-check: examples passed in $((SECONDS - start)) s"
+  exit 0
+fi
 
 in_tree_robot=scaffold_bot
 here="$tmp"
