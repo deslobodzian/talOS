@@ -1,0 +1,21 @@
+# tools/lint_test_time.py frozen baseline: `<path> <kind> <count>`.
+# Every (path, kind) a `baseline:` line of tools/lint_test_time_allowlist.txt
+# may name, with its exact count: the hits each pattern already had when the
+# lint learned it (AGENTS.md "Verification practice" 9). A new hit is fixed
+# or reviewed with a lane and a reason, never baselined, so adding a line or
+# raising a count here loosens the judge (practice 4). The lint fails a
+# baseline line whose count differs from its line here and a line here with
+# no baseline line, so a baseline line that shrinks or goes takes its line
+# here with it, and cannot later grow back. A tree with no such file (a
+# fixture, another repository) has no baseline.
+bench/main_processor/simulation/cpp_full_graph_sim_test.py clock 1
+bench/main_processor/simulation/soak_test.py clock 1
+examples/mujoco_rig/shot_test.py clock 1
+studio/bridge/bandwidth_test.py clock 2
+talOS/launcher/session_report_live_test.py clock 3
+talOS/mechanisms/stall_homing_sim_test.py clock 1
+talOS/rtms/test.cc clock 2
+talOS/simulation/bench_faults_test.py clock 1
+talOS/simulation/sim_gateway_test.py clock 2
+tools/scaffold_sim_test.py clock 1
+tools/test_rio_in_the_loop.py clock 4

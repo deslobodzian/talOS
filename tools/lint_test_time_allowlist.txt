@@ -83,9 +83,10 @@ tools/test_rio_in_the_loop.py sleep 2 script: CI's rio-in-the-loop job runs it; 
 # that only a new hit fails (AGENTS.md "Verification practice" 9). Each
 # line's count adds to the reviewed line of the same file and kind, if any;
 # reading a hit and either fixing it or giving it a reviewed reason above
-# lowers or deletes its baseline line. The section is closed: the lint
-# holds every (path, kind) it may name and its count (FROZEN_BASELINE in
-# tools/lint_test_time.py), so a new hit cannot be added here.
+# lowers or deletes its baseline line, and its line in
+# tools/lint_test_time_frozen.txt with it. The section is closed: that file
+# holds every (path, kind) it may name and its exact count, so a new hit
+# cannot be added here.
 bench/main_processor/simulation/cpp_full_graph_sim_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it
 bench/main_processor/simulation/soak_test.py clock 1 baseline: time.time_ns, recorded unreviewed when the lint learned it
 examples/mujoco_rig/shot_test.py clock 1 baseline: clock_gettime, recorded unreviewed when the lint learned it

@@ -222,9 +222,10 @@ Where RULES.md 12 is read too broadly or too narrowly:
    that no Bazel test owns; each is checked against where the file is, so
    a Bazel test cannot take one. Hits a
    widened pattern found are a `baseline:` section of that file, observed
-   and not yet reviewed, and closed: the lint holds its keys and counts
-   (`FROZEN_BASELINE`), so a new hit cannot join it, and a key whose
-   baseline line is gone fails until it is deleted. The lint does not see a timed wait on a
+   and not yet reviewed, and closed: `tools/lint_test_time_frozen.txt`
+   holds its keys and exact counts, so a new hit cannot join it, a key
+   whose baseline line is gone fails until it is deleted, and a lowered
+   line fails until its frozen count is lowered with it. The lint does not see a timed wait on a
    descriptor, a condition variable or a future (`poll`/`select`/
    `epoll_wait` on a descriptor, `wait_for`, `wait_until`,
    `Event.wait(t)`), a timeout argument (`subprocess`'s `timeout=`,

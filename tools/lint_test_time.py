@@ -79,9 +79,11 @@ it, or fewer (lower the count), so the list only shrinks. A line whose
 reason starts `baseline:` records, with its count, hits a pattern found when
 the lint learned it, observed rather than reviewed; it may sit beside one
 reviewed line of the same path and kind, and their counts add. The baseline
-is closed: a `baseline:` line fails unless FROZEN_BASELINE below holds its
-path and kind with a count at least its own, and a FROZEN_BASELINE key with
-no `baseline:` line fails, so the frozen set shrinks with the baseline. A reviewed line for a test
+is closed: a `baseline:` line fails unless the tree's
+tools/lint_test_time_frozen.txt holds its path and kind with exactly its
+count, and a frozen key with no `baseline:` line fails, so the frozen set
+shrinks with the baseline and a lowered line cannot grow back; a tree
+without that file has no baseline. A reviewed line for a test
 source, test helper or Studio test fails unless its reason's first word is
 a lane (`integration: ...`; fast, heavy, integration, e2e, perf, soak) or
 names the build that runs it outside Bazel (`gradle:`, `script:`). Node
@@ -1446,25 +1448,31 @@ def check_lane(path, lane, graph, files, read):
 
 BASELINE = "baseline:"
 
-# The baseline is closed: every (path, kind) a `baseline:` line may name,
-# with the most hits it may hold. They are the hits each pattern already had
-# when the lint learned it (AGENTS.md "Verification practice" 9). A new hit
-# is fixed or reviewed with a lane and a reason, never baselined, so adding
-# a key or raising a count here loosens the judge (practice 4). A key whose
-# line is gone, or a line below its count, is the baseline shrinking.
-FROZEN_BASELINE = {
-    ("bench/main_processor/simulation/cpp_full_graph_sim_test.py", "clock"): 1,
-    ("bench/main_processor/simulation/soak_test.py", "clock"): 1,
-    ("examples/mujoco_rig/shot_test.py", "clock"): 1,
-    ("studio/bridge/bandwidth_test.py", "clock"): 2,
-    ("talOS/launcher/session_report_live_test.py", "clock"): 3,
-    ("talOS/mechanisms/stall_homing_sim_test.py", "clock"): 1,
-    ("talOS/rtms/test.cc", "clock"): 2,
-    ("talOS/simulation/bench_faults_test.py", "clock"): 1,
-    ("talOS/simulation/sim_gateway_test.py", "clock"): 2,
-    ("tools/scaffold_sim_test.py", "clock"): 1,
-    ("tools/test_rio_in_the_loop.py", "clock"): 4,
-}
+# The baseline is closed: the file below, in the tree being linted, holds
+# every (path, kind) a `baseline:` line may name with its exact count (its
+# header says why). It is the tree's own, so a tree without it (a fixture,
+# another repository running these lints) has no baseline, and every
+# `baseline:` line there fails.
+FROZEN = "tools/lint_test_time_frozen.txt"
+
+
+def parse_frozen(text):
+    """({(path, kind): count}, [errors]) from the frozen baseline's text."""
+    frozen, errors = {}, []
+    for number, line in enumerate((text or "").removeprefix(
+            "﻿").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split()
+        if (len(fields) != 3 or fields[1] not in ALLOWED_KINDS or
+                not fields[2].isdigit() or int(fields[2]) < 1 or
+                (fields[0], fields[1]) in frozen):
+            errors.append(f"{FROZEN}:{number}: want one `<path> sleep|clock|"
+                          f"random|io|lock|retry <count>` per key: {line}")
+            continue
+        frozen[(fields[0], fields[1])] = int(fields[2])
+    return frozen, errors
 
 
 def parse_allowlist(text):
@@ -1514,33 +1522,40 @@ def parse_allowlist(text):
 
 
 def lint(files, read, allowlist_text, out=sys.stdout):
-    """Prints each failure; returns how many there were."""
+    """Prints each failure; returns how many there were. The frozen
+    baseline is the tree's own FROZEN file, read through `read`."""
     hits = scan(files, read)
     allowed, errors, reasons, baseline = parse_allowlist(allowlist_text)
+    frozen_set, frozen_errors = parse_frozen(
+        read(FROZEN) if FROZEN in files else "")
+    errors += frozen_errors
     for error in errors:
         print(error, file=out)
     failures = len(errors)
     for (path, kind), count in sorted(baseline.items()):
-        frozen = FROZEN_BASELINE.get((path, kind))
+        frozen = frozen_set.get((path, kind))
         if frozen is None:
             failures += 1
             print(f"{ALLOWLIST}: `{path} {kind}` is no hit the baseline "
-                  f"froze (FROZEN_BASELINE in tools/lint_test_time.py); a "
-                  f"new hit is removed, or reviewed above with its lane and "
-                  f"reason, not baselined", file=out)
+                  f"froze ({FROZEN}); a new hit is removed, or reviewed "
+                  f"above with its lane and reason, not baselined", file=out)
         elif count > frozen:
             failures += 1
             print(f"{ALLOWLIST}: `{path} {kind}` baseline {count} is above "
                   f"its frozen {frozen}; the baseline only shrinks", file=out)
+        elif count < frozen:
+            failures += 1
+            print(f"{ALLOWLIST}: `{path} {kind}` baseline {count} is below "
+                  f"its frozen {frozen}; lower its line in {FROZEN} to "
+                  f"{count}, so the baseline cannot grow back", file=out)
     # Judged once the allowlist parses: a malformed baseline line is not
     # yet a missing one.
-    for path, kind in sorted(set(FROZEN_BASELINE) - set(baseline)
+    for path, kind in sorted(set(frozen_set) - set(baseline)
                              if not errors else ()):
         failures += 1
         print(f"{ALLOWLIST}: `{path} {kind}` is frozen with no baseline "
-              f"line; delete its key from FROZEN_BASELINE in "
-              f"tools/lint_test_time.py, so the frozen set shrinks with the "
-              f"baseline", file=out)
+              f"line; delete its line from {FROZEN}, so the frozen set "
+              f"shrinks with the baseline", file=out)
     graph = BuildGraph(files, read)
     tracked = set(files)
     unverified = 0

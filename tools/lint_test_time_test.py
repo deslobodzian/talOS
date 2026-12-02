@@ -115,13 +115,14 @@ PY_FROM_THREADING_MULTI = "from threading import Event, " + "RLock\n"
 
 
 def lint(files, allowlist="", frozen=None):
-    """Lints in-memory `files`; `frozen` stands in for the frozen baseline
-    (none frozen by default)."""
+    """Lints in-memory `files`; `frozen`, {(path, kind): count}, becomes the
+    tree's frozen baseline file (none by default)."""
     out = io.StringIO()
-    with mock.patch.object(lint_test_time, "FROZEN_BASELINE", frozen or {},
-                           create=True):
-        failures = lint_test_time.lint(sorted(files), files.get, allowlist,
-                                       out)
+    if frozen is not None:
+        files = {**files, lint_test_time.FROZEN: "".join(
+            f"{path} {kind} {count}\n"
+            for (path, kind), count in frozen.items())}
+    failures = lint_test_time.lint(sorted(files), files.get, allowlist, out)
     return failures, out.getvalue()
 
 
@@ -588,16 +589,47 @@ class LintTestTimeTest(unittest.TestCase):
                 ("raised count", {path: SLEEP * 3},
                  f"{path} sleep 3 baseline: observed\n", 1,
                  "baseline 3 is above its frozen 2"),
+                # A lowered line lowers its frozen count with it, so it
+                # cannot later be raised back.
                 ("lowered count", {path: SLEEP},
-                 f"{path} sleep 1 baseline: observed\n", 0, "no new"),
+                 f"{path} sleep 1 baseline: observed\n", 1,
+                 "baseline 1 is below its frozen 2; lower its line in "
+                 "tools/lint_test_time_frozen.txt to 1"),
                 ("line removed", {path: ""}, "", 1,
                  f"`{path} sleep` is frozen with no baseline line; delete "
-                 f"its key from FROZEN_BASELINE"),
+                 f"its line from tools/lint_test_time_frozen.txt"),
                 ("reviewed instead", {path: SLEEP * 2, **build},
                  f"{path} sleep 2 integration: spawns\n", 1,
                  f"`{path} sleep` is frozen with no baseline line")):
             with self.subTest(name):
                 failures, out = lint(files, allowlist, frozen=frozen)
+                self.assertEqual(failures, expected, out)
+                self.assertIn(said, out)
+        # Lowered with its frozen count: passes.
+        failures, out = lint({path: SLEEP},
+                             f"{path} sleep 1 baseline: observed\n",
+                             frozen={(path, "sleep"): 1})
+        self.assertEqual(failures, 0, out)
+
+    # AGENTS.md "Verification practice" 4: the frozen baseline is the linted
+    # tree's own file. A tree without one (a fixture, another repository
+    # running these lints with its own allowlist) is not held to talOS's
+    # keys, and has no baseline, so a baseline line there still fails; a
+    # malformed frozen line fails.
+    def test_the_frozen_baseline_is_the_linted_trees_own(self):
+        path = "talOS/launcher/launcher_test.cc"
+        for name, files, allowlist, expected, said in (
+                ("foreign tree, no baseline", {"tools/wait.py": ""}, "", 0,
+                 "no new"),
+                ("foreign tree, a baseline line", {path: SLEEP},
+                 f"{path} sleep 1 baseline: observed\n", 1,
+                 "is no hit the baseline froze"),
+                ("malformed frozen line",
+                 {path: SLEEP, lint_test_time.FROZEN: f"{path} sleep\n"},
+                 f"{path} sleep 1 baseline: observed\n", 2,
+                 "tools/lint_test_time_frozen.txt:1: want one")):
+            with self.subTest(name):
+                failures, out = lint(files, allowlist)
                 self.assertEqual(failures, expected, out)
                 self.assertIn(said, out)
 
