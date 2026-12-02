@@ -104,17 +104,20 @@ struct AVFoundationResolvedTimestamp {
 // midpoint) and TimestampMappingQuality::kInterpolated. The age converts to
 // nanoseconds here only: `age_s * 1e9` rounded to the nearest double, then
 // truncated toward zero. Anything else (unmapped, NaN or infinite, a PTS
-// after the host reading, 5 s or older) falls back to `node_delivery_ns`, the
-// node clock read when the frame was built, with TimestampKind::kDelivery and
-// TimestampMappingQuality::kEstimated.
+// after the host reading, 5 s or older, or an age longer than `node_now_ns`,
+// which would map before the node clock's zero) falls back to
+// `node_delivery_ns`, the node clock read when the frame was built, with
+// TimestampKind::kDelivery and TimestampMappingQuality::kEstimated.
 inline AVFoundationResolvedTimestamp ResolveAVFoundationTimestamp(
     bool host_mapped, double age_s, int64_t node_now_ns,
     int64_t node_delivery_ns) {
   if (host_mapped && std::isfinite(age_s) && age_s >= 0 &&
       age_s < kMaxAVFoundationPresentationAgeS) {
-    return {node_now_ns - static_cast<int64_t>(age_s * 1e9),
-            TimestampKind::kPresentation,
-            TimestampMappingQuality::kInterpolated};
+    const auto age_ns = static_cast<int64_t>(age_s * 1e9);
+    if (node_now_ns >= age_ns) {
+      return {node_now_ns - age_ns, TimestampKind::kPresentation,
+              TimestampMappingQuality::kInterpolated};
+    }
   }
   return {node_delivery_ns, TimestampKind::kDelivery,
           TimestampMappingQuality::kEstimated};

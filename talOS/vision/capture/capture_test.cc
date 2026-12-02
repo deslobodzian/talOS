@@ -1037,6 +1037,25 @@ TEST(Capture, AVFoundationPresentationAgeWindowHoldsAtBothEnds) {
     }
   }
 }
+// The node clock is read apart from the host clock and may read less than
+// the PTS's age (a node clock near its zero: in a test, or just after boot,
+// since macOS's mach_continuous_time-based reading is otherwise large). The
+// mapped time is then never negative: down to an age equal to the node
+// reading the PTS maps, to 0 at that edge; 1 ns more falls back to the
+// delivery reading, as the V4L2 path does.
+TEST(Capture, AVFoundationStampNeverMapsBeforeTheNodeClocksZero) {
+  constexpr double kAgeS = 0.25;
+  constexpr int64_t kAgeNs = 250'000'000;
+  constexpr int64_t kNodeDeliveryNs = 200'000'000;
+  EXPECT_EQ(
+      ResolveAVFoundationTimestamp(true, kAgeS, kAgeNs, kNodeDeliveryNs),
+      (AVFoundationResolvedTimestamp{0, TimestampKind::kPresentation,
+                                     TimestampMappingQuality::kInterpolated}));
+  EXPECT_EQ(
+      ResolveAVFoundationTimestamp(true, kAgeS, kAgeNs - 1, kNodeDeliveryNs),
+      (AVFoundationResolvedTimestamp{kNodeDeliveryNs, TimestampKind::kDelivery,
+                                     TimestampMappingQuality::kEstimated}));
+}
 TEST(Capture, FrameDurationIsOneTheRangeAccepts) {
   // An Arducam OV9281 (UVC) reports single-rate ranges through AVFoundation,
   // measured: 1 / fps itself (1000 / 60000) is refused with an exception.
