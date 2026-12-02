@@ -41,6 +41,7 @@
 #include "talOS/events/log/log_reader.h"
 #include "talOS/events/log/log_writer.h"
 #include "talOS/introspection/describe.h"
+#include "talOS/introspection/lock_file.h"
 #include "talOS/introspection/names.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/introspection/reporter.h"
@@ -113,6 +114,61 @@ std::string TempFile(const std::string& name) {
   const char* tmp = std::getenv("TEST_TMPDIR");
   return std::string{tmp != nullptr ? tmp : "/tmp"} + "/" + name;
 }
+
+// For its scope, a shared-memory namespace in which no segment exists yet and
+// that no other test run shares: the children this process starts use the
+// framework's own test isolation (with TALOS_SHM_NAMESPACE unset, ShmObjectName
+// and LockDirectory take TEST_TMPDIR as the namespace), pointed at a new
+// directory under this run's TEST_TMPDIR, which also holds their lock files.
+// A pid cannot name it: Bazel's sandbox gives every test run its own PID
+// namespace, where the pid repeats across concurrent runs, while /dev/shm is
+// the host's.
+class FreshShmNamespace {
+ public:
+  explicit FreshShmNamespace(const std::string& tag) {
+    // Fix this process's cached namespace and lock directory first, so later
+    // tests in this binary still share TEST_TMPDIR's with their children.
+    static_cast<void>(ShmObjectName(introspect::kRegistryPath));
+    static_cast<void>(introspect::LockDirectory());
+    std::string pattern = TempFile(tag + "_XXXXXX");
+    if (::mkdtemp(pattern.data()) == nullptr) {
+      throw std::runtime_error("mkdtemp " + pattern + " failed");
+    }
+    ns_ = pattern;
+    Save("TALOS_SHM_NAMESPACE", previous_namespace_);
+    Save("TEST_TMPDIR", previous_tmpdir_);
+    ::unsetenv("TALOS_SHM_NAMESPACE");
+    ::setenv("TEST_TMPDIR", ns_.c_str(), 1);
+  }
+  ~FreshShmNamespace() {
+    Restore("TALOS_SHM_NAMESPACE", previous_namespace_);
+    Restore("TEST_TMPDIR", previous_tmpdir_);
+  }
+  FreshShmNamespace(const FreshShmNamespace&) = delete;
+  FreshShmNamespace& operator=(const FreshShmNamespace&) = delete;
+  FreshShmNamespace(FreshShmNamespace&&) = delete;
+  FreshShmNamespace& operator=(FreshShmNamespace&&) = delete;
+
+  // The namespace, for the two-argument ShmObjectName.
+  const std::string& ns() const { return ns_; }
+
+ private:
+  static void Save(const char* name, std::optional<std::string>& previous) {
+    if (const char* value = std::getenv(name)) previous = value;
+  }
+  static void Restore(const char* name,
+                      const std::optional<std::string>& previous) {
+    if (previous) {
+      ::setenv(name, previous->c_str(), 1);
+    } else {
+      ::unsetenv(name);
+    }
+  }
+
+  std::string ns_;
+  std::optional<std::string> previous_namespace_;
+  std::optional<std::string> previous_tmpdir_;
+};
 
 // Waits up to `timeout` for `child`'s live registry row to appear in
 // `registry_path` (either kRegistryPath or a pre-namespaced ShmObjectName).
@@ -207,27 +263,8 @@ std::string DescribeLiveEndpointMismatch(
 
 // REQ-CONTRACT-12, REQ-OPS-06
 TEST(Binary, DescribeListsEveryEndpointIncludingOptionalOnes) {
-  // Prime this process's cached shared-memory namespace before temporarily
-  // overriding TALOS_SHM_NAMESPACE for the child binary below, so later tests
-  // in this binary still share TEST_TMPDIR with their children.
-  static_cast<void>(ShmObjectName(introspect::kRegistryPath));
-  const std::string fresh_ns = "describe_no_shm_" + std::to_string(::getpid());
-  struct ScopedNamespace {
-    std::optional<std::string> previous;
-    explicit ScopedNamespace(const std::string& ns) {
-      if (const char* value = std::getenv("TALOS_SHM_NAMESPACE")) {
-        previous = value;
-      }
-      ::setenv("TALOS_SHM_NAMESPACE", ns.c_str(), 1);
-    }
-    ~ScopedNamespace() {
-      if (previous) {
-        ::setenv("TALOS_SHM_NAMESPACE", previous->c_str(), 1);
-      } else {
-        ::unsetenv("TALOS_SHM_NAMESPACE");
-      }
-    }
-  } scoped_ns{fresh_ns};
+  const FreshShmNamespace scoped_ns{"describe_no_shm"};
+  const std::string& fresh_ns = scoped_ns.ns();
 
   for (const char* name : {"/test_node/target", "/test_node/state",
                            "/test_node/frames", introspect::kRegistryPath}) {
@@ -1674,24 +1711,8 @@ TEST(Binary, ReplayInputsTouchesNoSharedMemoryAndLeavesSentinelUntouched) {
 
   {
     SCOPED_TRACE("fresh namespace has zero SHM segments after --replay-inputs");
-    const std::string fresh_ns =
-        "replay_inputs_no_shm_" + std::to_string(::getpid());
-    struct ScopedNamespace {
-      std::optional<std::string> previous;
-      explicit ScopedNamespace(const std::string& ns) {
-        if (const char* value = std::getenv("TALOS_SHM_NAMESPACE")) {
-          previous = value;
-        }
-        ::setenv("TALOS_SHM_NAMESPACE", ns.c_str(), 1);
-      }
-      ~ScopedNamespace() {
-        if (previous) {
-          ::setenv("TALOS_SHM_NAMESPACE", previous->c_str(), 1);
-        } else {
-          ::unsetenv("TALOS_SHM_NAMESPACE");
-        }
-      }
-    } scoped_ns{fresh_ns};
+    const FreshShmNamespace scoped_ns{"replay_inputs_no_shm"};
+    const std::string& fresh_ns = scoped_ns.ns();
 
     const char* const topics[] = {"/test_node/target", "/test_node/state",
                                   "/test_node/frames",
