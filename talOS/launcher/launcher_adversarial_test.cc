@@ -13,6 +13,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "talOS/introspection/describe.h"
@@ -158,6 +159,63 @@ TEST(LauncherAdversarial, ABundleWithoutAReadableManifestIsRefusedForWhy) {
                          (unreadable / "bundle_manifest.toml").string()));
   }
 
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// Without --bundle, a bundle_manifest.toml in the working directory makes the
+// launch a bundle launch. Only a working directory with no such name in it is
+// no bundle; a manifest that is there but cannot be used (a dangling link) is
+// refused with the --bundle refusal naming it, rather than launching
+// something else. A working directory the launcher may not search cannot
+// tell: --config then names the launch, and without it the error is the
+// refusal (not "--config PATH or --bundle PATH is required").
+// REQ-OPS-25
+TEST(LauncherAdversarial, AnUnusableManifestInTheWorkingDirectoryIsRefused) {
+  const fs::path dir = FreshDir("cwd_manifest");
+  const fs::path previous = fs::current_path();
+  const auto load = [](std::string config, std::string& error) {
+    LauncherOptions options;
+    options.config_path = std::move(config);
+    error.clear();
+    const bool ok = LoadBundle(options, error);
+    return std::make_pair(ok, options.bundle_dir);
+  };
+  std::string error;
+
+  const fs::path plain = dir / "plain";
+  fs::create_directories(plain);
+  fs::current_path(plain);
+  EXPECT_EQ(load("robot.toml", error), std::make_pair(true, std::string{}));
+  EXPECT_EQ(error, "");
+
+  const fs::path dangling = dir / "dangling";
+  fs::create_directories(dangling);
+  fs::create_symlink(dangling / "gone.toml", dangling / "bundle_manifest.toml");
+  fs::current_path(dangling);
+  EXPECT_FALSE(load("robot.toml", error).first);
+  EXPECT_EQ(
+      error,
+      "./bundle_manifest.toml is a symlink to a file that does not exist");
+
+  // Permission checks do not bind root.
+  if (geteuid() != 0) {
+    const fs::path sealed = dir / "sealed";
+    fs::create_directories(sealed);
+    std::ofstream{sealed / "bundle_manifest.toml"} << "bundle_version = 1\n";
+    fs::current_path(sealed);
+    fs::permissions(sealed, fs::perms::owner_read);
+    EXPECT_FALSE(load("", error).first);
+    EXPECT_EQ(error,
+              "cannot access ./bundle_manifest.toml: Permission denied; pass "
+              "--bundle or --config");
+    EXPECT_EQ(load("/robot/robot.toml", error),
+              std::make_pair(true, std::string{}));
+    EXPECT_EQ(error, "");
+    fs::permissions(sealed, fs::perms::owner_all);
+  }
+
+  fs::current_path(previous);
   std::error_code ec;
   fs::remove_all(dir, ec);
 }

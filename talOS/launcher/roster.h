@@ -239,8 +239,10 @@ inline constexpr std::string_view kBundleManifest = "bundle_manifest.toml";
 // Reads `bundle_manifest.toml` (written by talOS/build/bundle_builder.py) from
 // options.bundle_dir, or from the working directory when that holds one. A
 // bundle_dir without a readable manifest is refused (every talos_bundle
-// writes one), naming why. A [studio] table registers the bundled Studio bridge
-// under its labels and kStudioBridgeName, and its webroot.
+// writes one), naming why; so is a manifest entry in the working directory
+// that cannot be used, and, without a config path, a working directory whose
+// manifest cannot be looked up. A [studio] table registers the bundled Studio
+// bridge under its labels and kStudioBridgeName, and its webroot.
 bool LoadBundle(LauncherOptions& options, std::string& error);
 
 // ---------------------------------------------------------------------------

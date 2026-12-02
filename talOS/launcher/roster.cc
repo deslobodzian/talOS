@@ -132,7 +132,20 @@ RepoMapping LoadRepoMapping(std::string_view argv0) {
 bool LoadBundle(LauncherOptions& options, std::string& error) {
   std::error_code ec;
   if (options.bundle_dir.empty()) {
-    if (!std::filesystem::exists(kBundleManifest, ec) || ec) return true;
+    // A working directory holding no entry of that name is no bundle. One
+    // holding an entry that cannot be used (a dangling link, a directory) is
+    // refused below for its reason, as under --bundle, rather than read as
+    // absent and launched as something else. A lookup that fails (a working
+    // directory the launcher may not search) cannot tell: with --config the
+    // launch is what --config names; without it, it is refused for the error.
+    const auto manifest = std::filesystem::symlink_status(kBundleManifest, ec);
+    if (manifest.type() == std::filesystem::file_type::not_found) return true;
+    if (ec) {
+      if (!options.config_path.empty()) return true;
+      error = "cannot access ./" + std::string{kBundleManifest} + ": " +
+              ec.message() + "; pass --bundle or --config";
+      return false;
+    }
     options.bundle_dir = ".";
   }
 

@@ -1350,7 +1350,11 @@ bazel run //talOS/launcher:launcher -- --config <path-to>/robot.toml --describe-
 Node targets resolve to `bazel-bin/<package>/<target>`, unless an override
 names the binary. A bundle's `bundle_manifest.toml` (written by
 `talOS/build/bundle_builder.py`, loaded by `--bundle` or found in the working
-directory; `--bundle` refuses a directory without one as not a bundle) lists each node's name, targets, `bin/` copy, its SHA-256 and
+directory; `--bundle` refuses a directory without one as not a bundle, and
+a working directory's `bundle_manifest.toml` that is there but unusable, a
+dangling link say, is refused for the same reason rather than ignored; a
+working directory the launcher may not search launches what `--config`
+names, and without `--config` is refused naming the error) lists each node's name, targets, `bin/` copy, its SHA-256 and
 language, plus the config path and its SHA-256, and in a stamped build the
 source revision ([session manifest](#session-manifest)). The launcher also reads a
 workspace-relative config, so outside a bundle it only makes sense with the
