@@ -805,6 +805,14 @@ cc_library(
     hdrs = ["testdata/first_exec.h"],
 )
 
+# The gateway's and the bridge's UDP ports for a launcher process test's
+# controller link, below the OS ephemeral range (docs/TESTING.md §6.4).
+cc_library(
+    name = "udp_ports_testing",
+    testonly = True,
+    hdrs = ["testdata/udp_ports.h"],
+)
+
 # What the launcher's process tests wait on instead of a duration: the
 # supervision loop's passes and a supervision clock the test moves ahead.
 cc_library(
@@ -923,6 +931,7 @@ cc_test(
         ":log_budget",
         ":registry_cleanup",
         ":stop_signal_guard",
+        ":udp_ports_testing",
         "//talOS/bridge:messages",
         "//talOS/configuration",
         "//talOS/driver_station",
@@ -970,6 +979,7 @@ cc_test(
         ":launcher_lib",
         ":registry_cleanup",
         ":stop_signal_guard",
+        ":udp_ports_testing",
         "//talOS/configuration",
         "//talOS/driver_station",
         "//talOS/hardware",
@@ -1103,6 +1113,7 @@ cc_test(
         ":registry_cleanup",
         ":stop_signal_guard",
         ":supervision_events",
+        ":udp_ports_testing",
         "//talOS/bridge:messages",
         "//talOS/introspection:registry",
         "//talOS/protocol",

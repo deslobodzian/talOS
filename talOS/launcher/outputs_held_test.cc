@@ -33,6 +33,7 @@
 #include "talOS/hardware/sim_backend.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/launcher/launcher.h"
+#include "talOS/launcher/testdata/udp_ports.h"
 #include "talOS/protocol/frame.h"
 
 namespace talos::launcher {
@@ -54,25 +55,6 @@ std::string Runfile(const char* env) {
                              error);
   }
   return runfiles->Rlocation(location);
-}
-
-// A UDP port nothing holds on any interface now, so parallel tests do not share
-// the controller link and hardware_node's 0.0.0.0 bind does not collide with a
-// socket bound to a non-loopback address.
-uint16_t FreeUdpPort() {
-  const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_ANY);
-  socklen_t length = sizeof address;
-  if (fd < 0 ||
-      ::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0 ||
-      ::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
-    if (fd >= 0) ::close(fd);
-    throw std::runtime_error("no free UDP port");
-  }
-  ::close(fd);
-  return ntohs(address.sin_port);
 }
 
 // The RoboRIO's part, in this process, as sim_gateway plays it: one State
@@ -183,8 +165,7 @@ bus = "rio"
 can_id = 1
 )";
 
-  const uint16_t gateway_port = FreeUdpPort();
-  const uint16_t bridge_port = FreeUdpPort();
+  const auto [gateway_port, bridge_port] = testing::TwoFreeUdpPorts();
   LauncherOptions options;
   options.config_path = config;
   options.output_dir = root;

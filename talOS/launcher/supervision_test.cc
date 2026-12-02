@@ -45,6 +45,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "bridge/bridge_status_generated.h"
@@ -54,6 +55,7 @@
 #include "talOS/launcher/launcher.h"
 #include "talOS/launcher/testdata/first_exec.h"
 #include "talOS/launcher/testdata/supervision_events.h"
+#include "talOS/launcher/testdata/udp_ports.h"
 #include "talOS/memory/shared_memory_ptr.h"
 #include "talOS/protocol/types.h"
 #include "talOS/rtms/process_liveness.h"
@@ -2104,22 +2106,6 @@ TEST(Supervision, ASigintTheStopDidNotSendIsStillACrash) {
   ::remove(alpha_pid.c_str());
 }
 
-// A UDP port nothing holds on any interface now.
-uint16_t FreeUdpPort() {
-  const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_ANY);
-  socklen_t length = sizeof address;
-  const bool bound =
-      fd >= 0 &&
-      ::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) == 0 &&
-      ::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) == 0;
-  if (fd >= 0) ::close(fd);
-  if (!bound) throw std::runtime_error("no free UDP port");
-  return ntohs(address.sin_port);
-}
-
 // The pid of `session`'s hardware_node once its loop has started (its
 // registry row reports the loop's realtime outcome, which the bridge does
 // right before it starts counting its own --duration-s), else 0.
@@ -2151,8 +2137,8 @@ TEST(Supervision, ABoundedSessionEndsAtItsStopNotAtAMembersOwnDuration) {
   options.duration_s = 1;
   options.simulation = true;
   options.remote = "127.0.0.1";
-  options.remote_port = FreeUdpPort();
-  options.local_port = FreeUdpPort();
+  std::tie(options.remote_port, options.local_port) =
+      testing::TwoFreeUdpPorts();
   // The stubs never take a registry row; nothing here waits for one.
   options.heartbeat_startup_grace_ms = 60000;
   // The stubs send no hardware request, so they own no device the real
