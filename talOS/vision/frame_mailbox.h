@@ -78,19 +78,9 @@ class FrameMailbox {
     const size_t bytes = frame.size();
     slot.storage->resize(bytes);
     std::memcpy(slot.storage->data(), frame.data(), bytes);
-    Frame& copy = slot.frame;
-    copy.set_camera_id(frame.camera_id());
-    copy.set_session_id(frame.session_id());
-    copy.set_sequence_number(frame.sequence_number());
-    copy.set_capture_time(frame.capture_time());
-    copy.set_raw_timestamp_ns(frame.raw_timestamp_ns());
-    copy.set_clock_domain(frame.clock_domain());
-    copy.set_timestamp_kind(frame.timestamp_kind());
-    copy.set_mapping_quality(frame.mapping_quality());
-    copy.set_width(frame.width());
-    copy.set_height(frame.height());
-    copy.set_stride(frame.stride());
-    copy.set_format(frame.format());
+    // The slot frame keeps its storage, which it shares with `slot.storage`;
+    // only the metadata is replaced, all of it in one assignment.
+    slot.frame.set_metadata(frame.metadata());
     {
       std::lock_guard lock(mutex_);
       std::swap(filling_, ready_);
@@ -137,7 +127,7 @@ class FrameMailbox {
  private:
   struct Slot {
     std::shared_ptr<std::vector<uint8_t>> storage;
-    Frame frame;  // Shares `storage`; metadata rewritten by each Publish.
+    Frame frame;  // Shares `storage`; set_metadata() by each Publish.
   };
 
   std::array<Slot, 3> slots_;

@@ -32,6 +32,49 @@ bool Uniform(const Frame& frame, uint8_t value) {
                      [value](uint8_t byte) { return byte == value; });
 }
 
+// The consumer gets the producer's frame whole: every metadata field (the
+// timestamp's kind, clock and mapping quality decide its capture midpoint)
+// and every row of a padded image. Each field is set through the structured
+// binding, so a field added to FrameMetadata fails to compile here until it is
+// given a value of its own.
+TEST(FrameMailboxTest, TakenFrameCarriesEveryMetadataFieldAndPaddedRows) {
+  FrameMetadata published;
+  auto& [camera_id, session_id, sequence_number, capture_time, raw_timestamp_ns,
+         clock_domain, timestamp_kind, mapping_quality, width, height, stride,
+         format] = published;
+  camera_id = 3;
+  session_id = 41;
+  sequence_number = 59;
+  capture_time = talos::event::MonotonicTime::from_nanos(2'653'589'793);
+  raw_timestamp_ns = -238'462'643;
+  clock_domain = ClockDomain::kSystemRealtime;
+  timestamp_kind = TimestampKind::kEndOfFrame;
+  mapping_quality = TimestampMappingQuality::kUnsynchronized;
+  width = 5;
+  height = 3;
+  stride = 16;  // Row padding past width * 2 bytes of YUYV.
+  format = PixelFormat::kYuyv;
+  ASSERT_NE(published, FrameMetadata{});
+
+  std::vector<uint8_t> driver(std::size_t{16} * 3);
+  for (std::size_t i = 0; i < driver.size(); ++i) {
+    driver[i] = static_cast<uint8_t>(7 * i + 1);
+  }
+  Frame frame(0, 0, 0, talos::event::MonotonicTime::from_nanos(0), 0, 0, 0,
+              PixelFormat::kGray8, driver.data(), driver.size());
+  frame.set_metadata(published);
+
+  FrameMailbox mailbox;
+  ASSERT_TRUE(mailbox.Publish(frame));
+  const Frame* taken = mailbox.TakeNewest();
+  ASSERT_NE(taken, nullptr);
+  EXPECT_EQ(taken->metadata(), published);
+  EXPECT_EQ(taken->timestamp_kind(), TimestampKind::kEndOfFrame);
+  EXPECT_EQ(taken->stride(), 16u);
+  ASSERT_TRUE(taken->holds_image());
+  EXPECT_TRUE(std::equal(driver.begin(), driver.end(), taken->data()));
+}
+
 // A producer faster than a consumer that is still processing: the processed
 // frame is never overwritten, the next take is the newest frame, and each
 // replaced frame is counted.
