@@ -181,6 +181,7 @@ STUDIO_TESTS = {
     "store_test": "store.test.ts",
     "subsystems_test": "subsystems.test.tsx",
     "system_test": "system.test.ts",
+    "telemetry_golden_test": "telemetry_golden.test.ts",
     "view_test": "view.test.tsx",
     "vision_test": "vision.test.tsx",
     "worker_test": "worker.test.ts",
@@ -189,13 +190,15 @@ STUDIO_TESTS = {
 # A test's data beyond the sources. review_golden: the review server's golden
 # responses, which //studio/review:review_test holds the server to. system:
 # the Studio bridge's golden graph and update, which
-# //studio/bridge:system_test holds the bridge to. field_glb: the 2026
-# field's glTF binary the field generator builds, read by the path in
-# STUDIO_TEST_ENV.
+# //studio/bridge:system_test holds the bridge to. telemetry_golden: the
+# telemetry encoder's golden stream, which //talOS/telemetry:golden_test
+# holds the encoder to. field_glb: the 2026 field's glTF binary the field
+# generator builds, read by the path in STUDIO_TEST_ENV.
 STUDIO_TEST_DATA = {
     "field_glb_test": ["//talOS/simulation/mujoco/fields/rebuilt_2026:rebuilt_2026_glb"],
     "review_golden_test": ["//studio/review:golden"],
     "system_test": ["//studio/bridge:golden"],
+    "telemetry_golden_test": ["//talOS/telemetry:golden"],
 }
 
 STUDIO_TEST_ENV = {

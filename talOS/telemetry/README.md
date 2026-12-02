@@ -77,6 +77,23 @@ one). A NaN or infinite reading is not absence: it travels as its
 bits, the bridge's JSON spells it `"NaN"`, `"Infinity"` or `"-Infinity"`, and
 Studio shows it as such and plots it as a gap.
 
+A golden stream, [`testdata/golden/stream.bin`](testdata/golden/stream.bin),
+pins these encodings between the two languages: dictionary pages, a
+keyframe and a change-only update over a status message with a field of
+every channel kind (each integer width, 64-bit values past 2^53 and below
+zero, float, double with −0, NaN and the infinities, an enum, a nested
+struct, alerts), written by the channel model and `frames.h`.
+`:golden_test` requires the encoder to reproduce it byte for byte, and
+`//studio:telemetry_golden_test` decodes it with Studio's
+`TelemetryDecoder` against the values the C++ test wrote, so a page or
+sample encoding changed on one side fails the other side's test. For an
+intended change, regenerate it and change the other side in the same
+commit:
+
+```sh
+TALOS_UPDATE_GOLDEN=1 bazel run //talOS/telemetry:golden_test
+```
+
 ## Dictionary protocol
 
 The framework node builds its dictionary once at construction from reflected

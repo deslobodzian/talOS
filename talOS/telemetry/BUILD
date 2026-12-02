@@ -1,7 +1,8 @@
+load("@aspect_bazel_lib//lib:copy_to_bin.bzl", "copy_to_bin")
 load("@flatbuffers//:build_defs.bzl", "flatbuffer_cc_library")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
-load("//talOS/build:contract.bzl", "talos_cc_node")
+load("//talOS/build:contract.bzl", "talos_cc_node", "talos_messages")
 
 package(default_visibility = ["//visibility:private"])
 
@@ -64,6 +65,48 @@ cc_test(
         ":wire",
         "@flatbuffers//:runtime_cc",
         "@googletest//:gtest_main",
+    ],
+)
+
+# The golden telemetry stream's message: a field of every channel kind.
+talos_messages(
+    name = "golden_message",
+    srcs = ["testdata/golden_message.fbs"],
+    include_prefix = "telemetry_golden",
+    visibility = ["//visibility:private"],
+)
+
+# The golden telemetry stream (testdata/golden/stream.bin): dictionary pages,
+# a keyframe and a change-only update over every channel kind, written by the
+# channel model and frames.h. :golden_test regenerates and compares it, and
+# //studio:telemetry_golden_test decodes it with Studio's TelemetryDecoder,
+# so an encoding change on either side fails the other side's test (README.md,
+# "Pages", says how to update it).
+# copy_to_bin, not rules_js's js_library: talOS loads nothing from
+# aspect_rules_js, a development dependency a dependent module does not get.
+# The copies sit in the output tree, where //studio's js_test reads data.
+copy_to_bin(
+    name = "golden",
+    srcs = glob(["testdata/golden/*"]),
+    visibility = ["//studio:__pkg__"],
+)
+
+cc_test(
+    name = "golden_test",
+    size = "small",
+    srcs = ["tests/golden_test.cc"],
+    data = glob(["testdata/golden/*"]),
+    env = {"TALOS_GOLDEN_STREAM": "$(rlocationpath testdata/golden/stream.bin)"},
+    deps = [
+        ":channels",
+        ":config_validation",
+        ":frames",
+        ":golden_message",
+        ":schema",
+        "//talOS/schema:identity",
+        "@flatbuffers//:runtime_cc",
+        "@googletest//:gtest_main",
+        "@rules_cc//cc/runfiles",
     ],
 )
 

@@ -1,0 +1,35 @@
+// The message the shared telemetry golden (testdata/golden/stream.bin) is
+// built from, for //talOS/telemetry:golden_test: one field of every channel
+// kind the channel model has (channels.h), every integer width signed and
+// unsigned, an enum, a nested struct and an alert.
+namespace telemetry_golden;
+
+enum Gear : ubyte { LOW, MID, HIGH }
+
+struct Wheel {
+  gear:Gear;
+  slip_ratio:double;
+}
+
+struct GoldenStatus {
+  alert_error_link_lost:bool;
+  alert_warning_hot:bool;
+  ready:bool;
+  trim_index:byte;
+  step_count:short;
+  fault_id:int;
+  skew_ns:long;
+  flags_mask:ubyte;
+  port_id:ushort;
+  frame_count:uint;
+  sample_time_ns:ulong;
+  uptime_us:long;
+  supply_v:float;
+  current_a:double;
+  zero_m:double;
+  noise_v:double;
+  hot_degc:double;
+  cold_degc:double;
+  gear:Gear;
+  wheel:Wheel;
+}
