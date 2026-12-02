@@ -465,6 +465,11 @@ CI policy:
 - CI runs on pushes to `main`, `hardening/**` and `feature/**` and on pull
   requests to `main`, so a work branch uses one of those prefixes. A pull
   request is not required.
+- Every commit pushed to `main` gets its own run, which a later push
+  neither cancels nor replaces (its concurrency group carries the commit),
+  so each commit on `main` is judged. On any other branch or pull request
+  a newer push cancels the older run, and the newer run's diff-scoped
+  checks cover the whole branch since it left `main`.
 - Linux carries the full per-push gate: build, suite, sanitizers, lint.
 - CI jobs select lanes by the configs above: Linux runs `//...` plain and under `--config=asan` and
   `--config=tsan` (including the pure-C++ full-graph simulation test
