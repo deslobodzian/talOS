@@ -2604,6 +2604,119 @@ class CheckNodeSourcesTest(unittest.TestCase):
         self.assertEqual(failures, 0, out)
 
 
+# The talos package as talOS/python/talos writes it: the C ABI binding
+# imported into public modules, and a C ABI header.
+TALOS_PY = {
+    "talOS/python/talos/__init__.py":
+        'from talos import _abi\n'
+        'from talos._abi import TalosError, lib\n'
+        'from talos._messages import Message, message_type\n'
+        '__all__ = ["Motor", "TalosError", "Message"]\n'
+        'class Motor:\n    pass\n',
+    "talOS/python/talos/_abi.py": 'lib = None\n',
+    "talOS/python/talos/_messages.py": 'class Message:\n    pass\n',
+    "talOS/python/talos/devices.py":
+        'from talos import _abi\nfrom talos._abi import TalosError, lib\n'
+        'class Motor:\n    pass\nclass _OnNode:\n    pass\n',
+    "talOS/python/talos/testing.py":
+        'from talos._abi import lib\nclass Sim:\n    pass\n',
+    "talOS/node_api/node_api.h":
+        'int64_t talos_node_publish(TalosNode* node, const char* topic);\n',
+}
+
+
+def run_python(robot_files):
+    files = {**TALOS_PY, **robot_files}
+    out = io.StringIO()
+    failures = check_layers.run_python_checks(
+        sorted(files), files.__getitem__, out=out)
+    return failures, out.getvalue()
+
+
+class CheckRobotPythonTest(unittest.TestCase):
+    # REQ-CONTRACT-15 (RULES.md 2 and 7): robot Python, its tests
+    # included, reaches talOS only through the public talos API: no private
+    # module or name (a leading underscore), no module's copy of the C ABI
+    # binding (`lib`), no C ABI entry point and no direct load of its
+    # library, however the import is spelled.
+    def test_a_reach_past_the_public_talos_api_is_refused(self):
+        for name, source, said in (
+                ("import", "import talos._abi\n", "`talos._abi` is private"),
+                ("import as", "import talos._abi as a\n", "`talos._abi`"),
+                ("from module", "from talos._abi import lib\n",
+                 "`talos._abi`"),
+                ("from package", "from talos import _abi\n", "`talos._abi`"),
+                ("from package as", "from talos import _messages as m\n",
+                 "`talos._messages`"),
+                ("attribute", "import talos\ntalos._abi.lib\n",
+                 "`talos._abi`"),
+                ("alias attribute", "import talos as t\nt._abi\n",
+                 "`talos._abi`"),
+                ("binding in talos", "import talos\nx = talos.lib\n",
+                 "`talos.lib` is talos._abi's C ABI binding"),
+                ("binding imported", "from talos import lib\n",
+                 "`talos.lib` is talos._abi's C ABI binding"),
+                ("binding in a submodule",
+                 "import talos.devices\ntalos.devices.lib\n",
+                 "`talos.devices.lib`"),
+                ("submodule alias", "from talos import devices as d\n"
+                 "d._OnNode\n", "`talos.devices._OnNode`"),
+                ("underscore on a public class",
+                 "import talos\ntalos.Motor._handle\n", "`_handle`"),
+                ("star from a module without __all__",
+                 "from talos.devices import *\n", "import *` brings in"),
+                ("getattr literal", 'import talos\ngetattr(talos, "_abi")\n',
+                 "`talos._abi`"),
+                ("getattr computed", "import talos\ngetattr(talos, n)\n",
+                 "computed name cannot be checked"),
+                ("vars", "import talos\nvars(talos)\n", "vars() of a talos"),
+                ("import_module",
+                 'import importlib\nimportlib.import_module("talos._abi")\n',
+                 "names a private talos module"),
+                ("__import__", '__import__("talos.devices._x")\n',
+                 "names a private talos module"),
+                ("sys.modules", 'import sys\nsys.modules["talos._abi"]\n',
+                 "names a private talos module"),
+                ("library load",
+                 'import ctypes\nctypes.CDLL("libtalos_node.so")\n',
+                 "names libtalos_node"),
+                ("vendored binding", "lib.talos_node_publish(None, b'x')\n",
+                 "C ABI entry point `talos_node_publish`"),
+                ("a test file", "from talos._abi import lib\n",
+                 "`talos._abi`"),
+                ("syntax error", "import talos\ndef (\n",
+                 "does not parse as Python")):
+            with self.subTest(name):
+                path = ("bench/arm/node_test.py" if name == "a test file"
+                        else "bench/arm/arm.py")
+                failures, out = run_python({path: source})
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+                self.assertIn(path, out)
+        failures, out = run_python({"examples/arm/talos/__init__.py": ""})
+        self.assertEqual(failures, 1, out)
+        self.assertIn("a robot module named `talos` shadows", out)
+
+    # REQ-CONTRACT-15: the public API passes, as do the robot's own private
+    # names, its own relative imports and talOS' own files.
+    def test_the_public_talos_api_passes(self):
+        failures, out = run_python({
+            "bench/arm/arm.py":
+                "import talos\nimport talos.devices as devices\n"
+                "from talos import *\nfrom talos import Motor, devices\n"
+                "from talos.testing import Sim\nfrom . import _helper\n"
+                "from talos import message_type\n"
+                "class Arm:\n"
+                "    def __init__(self, node):\n"
+                "        self._abi = talos.Motor(node, 'm')\n"
+                "        self._abi.lib = devices.Motor\n"
+                "        getattr(self, '_abi')\n"
+                "        talos.TalosError, talos.Message\n",
+            "talOS/python/other.py": "from talos._abi import lib\n"})
+        self.assertEqual(failures, 0, out)
+        self.assertIn("Python talos API check passed (1 robot Python", out)
+
+
 def run_mujoco(file_map):
     out = io.StringIO()
     failures = check_layers.run_mujoco_checks(

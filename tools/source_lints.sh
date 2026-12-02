@@ -35,8 +35,9 @@
 #                "Bazel module" table lists exactly MODULE.bazel's
 #                bazel_deps
 #   layers-src   tools/check_layers.py --source-only: no C++ node source
-#                outside talOS/ bypasses the devices layer (RULES.md 2,
-#                REQ-SAFE-27)
+#                outside talOS/ bypasses the devices layer, and no robot
+#                Python reaches past the public talos API (RULES.md 2,
+#                REQ-SAFE-27, REQ-CONTRACT-15)
 #   wire-byte-order  tools/check_wire_byte_order.py: the wire codecs
 #                tools/wire_codecs.txt lists write multi-byte fields by
 #                shifts, never as the host's object representation, and

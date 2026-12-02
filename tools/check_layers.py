@@ -123,6 +123,26 @@ label (including Bzlmod canonical labels), a `load` from `@mujoco` or
 `MODULE.bazel` or `*.MODULE.bazel` file: only that package may depend on MuJoCo
 (docs/METHODOLOGY.md §13).
 
+It also reads every tracked `.py` file in the same robot trees, their tests
+included (run_python_checks; robot tests have the public talos.testing and
+talos.parity), and refuses a reach past the public `talos` API: an import,
+`from` import, attribute, `getattr`/`hasattr` with a literal name, or
+`import *` that names a private module or name (a leading underscore, such
+as `talos._abi` or `talos._messages`), or the C ABI binding `lib` that
+`talos` and its public modules import from `talos._abi` without exporting
+it; `vars()` or a computed `getattr` on a talos module; a string naming a
+private talos module (an `importlib.import_module`, `__import__` or
+`sys.modules` literal); a string naming libtalos_node, or a C ABI entry
+point (`talos_*` from talOS/node_api/node_api.h) by name, which a vendored
+copy of the binding would use; a robot module named `talos`; and a file
+that does not parse (fail closed). The C ABI itself still refuses
+`/hw/request` topics, output setters outside `update()` and unarmed
+`teleop` lanes; what a private import adds is a forged schema identity
+(`talos_node_publish` with any name and hash) and raw pointers and sizes
+the wrapper never passes. Not seen: a name built at run time (a
+concatenated string, a computed import), and a relative import, which
+names the robot's own package.
+
 Structural enforcement (RULES.md 2): Bazel visibility (checked above
 for every restricted target) prevents robot node code from depending on
 privileged internal or transport targets, and `implementation_deps` on
@@ -3630,6 +3650,263 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
     return failures
 
 
+# Robot Python reaches talOS only through the public `talos` API
+# (ARCHITECTURE.md "Allowed dependencies"; RULES.md 2 and 7). Where that
+# API is read from, and the C ABI header whose entry points robot code
+# never names.
+TALOS_PYTHON_PACKAGE = "talOS/python/talos/"
+NODE_API_HEADER = "talOS/node_api/node_api.h"
+# A string naming a private module or name under `talos` (an
+# importlib.import_module / __import__ / sys.modules literal), and the C
+# ABI's library, which robot code would load only to bypass the wrapper.
+PRIVATE_TALOS_STRING_RE = re.compile(r"\btalos(?:\.[A-Za-z0-9_]+)*\._")
+TALOS_LIBRARY_STRING = "libtalos_node"
+C_ABI_SYMBOL_RE = re.compile(r"\b(talos_[a-z0-9_]+)\s*\(")
+
+
+def talos_python_api(files, read):
+    """The names of the public `talos` modules that hand on the C ABI's
+    ctypes binding without a leading underscore: ({module: names}, [problem]),
+    or (None, []) when this repository holds no talOS/python/talos.
+
+    Each `talos/<name>.py` without a leading underscore is a public module
+    (`__init__.py` is `talos`). A name it binds by importing it from
+    `talos._abi` (`lib`, the loaded libtalos_node) is the private binding's,
+    unless its own `__all__` or talos' exports it (TalosError)."""
+    sources = sorted(path for path in files
+                     if path.startswith(TALOS_PYTHON_PACKAGE) and
+                     path.endswith(".py") and
+                     "/" not in path[len(TALOS_PYTHON_PACKAGE):])
+    if not sources:
+        return None, []
+    blocked, exported, problems = {}, {}, []
+    for path in sources:
+        stem = path[len(TALOS_PYTHON_PACKAGE):-len(".py")]
+        if stem.startswith("_") and stem != "__init__":
+            continue
+        module = "talos" if stem == "__init__" else f"talos.{stem}"
+        try:
+            tree = ast.parse(read(path).removeprefix("﻿"),
+                             filename=path)
+        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+            problems.append(f"{path}: cannot read or parse the talos API: "
+                            f"{exc}")
+            continue
+        names = set()
+        exported[module] = set()
+        for stmt in tree.body:
+            if (isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and
+                    stmt.module == "talos._abi"):
+                names.update(alias.asname or alias.name
+                             for alias in stmt.names)
+            elif (isinstance(stmt, ast.Assign) and
+                  any(isinstance(t, ast.Name) and t.id == "__all__"
+                      for t in stmt.targets)):
+                value = stmt.value
+                if not (isinstance(value, (ast.List, ast.Tuple)) and all(
+                        isinstance(e, ast.Constant) and
+                        isinstance(e.value, str) for e in value.elts)):
+                    problems.append(f"{path}: __all__ is not a literal list "
+                                    f"of strings")
+                    continue
+                exported[module] = {e.value for e in value.elts}
+        blocked[module] = names
+    for module, names in blocked.items():
+        names -= exported[module] | exported.get("talos", set())
+    return blocked, problems
+
+
+def c_abi_symbols(files, read):
+    """The C ABI's entry point names (NODE_API_HEADER), or an empty set when
+    this repository holds none."""
+    if NODE_API_HEADER not in files:
+        return frozenset()
+    try:
+        return frozenset(C_ABI_SYMBOL_RE.findall(read(NODE_API_HEADER)))
+    except (OSError, UnicodeDecodeError):
+        return frozenset()
+
+
+def scan_python_text(path, text, api, symbols=frozenset()):
+    """RULES.md 2 / 7 violations in a robot Python file: a reach past the
+    public `talos` API into a private name (a leading underscore, or a
+    module's C ABI binding, `api` from talos_python_api; None: the leading
+    underscore rule alone) or around it to the C ABI (`symbols`)."""
+    violations = []
+
+    def refuse(node, detail):
+        violations.append(SourceViolation(path, getattr(node, "lineno", 1),
+                                          "python", detail))
+
+    try:
+        tree = ast.parse(text.removeprefix("﻿"), filename=path)
+    except SyntaxError as exc:
+        return [SourceViolation(path, exc.lineno or 1, "python",
+                                f"does not parse as Python ({exc.msg}), so "
+                                f"its imports cannot be checked (fail "
+                                f"closed)")]
+
+    def private(module, name):
+        """Why `name` of `module` is not public, or None."""
+        if name.startswith("_"):
+            return f"`{module}.{name}` is private (a leading underscore)"
+        if api is not None and name in api.get(module, ()):
+            return (f"`{module}.{name}` is talos._abi's C ABI binding, "
+                    f"which {module} only imports")
+        return None
+
+    def is_module(module):
+        return module == "talos" or (api is not None and module in api)
+
+    def resolve(node, module, segments):
+        """Follows `segments` from `module`; refuses a private one."""
+        for segment in segments:
+            if module is None:
+                if segment.startswith("_"):
+                    refuse(node, f"reaches `{segment}` of an object of the "
+                                 f"talos API, which is private")
+                    return None
+                continue
+            why = private(module, segment)
+            if why:
+                refuse(node, f"{why}: robot Python uses only the public "
+                             f"talos API")
+                return None
+            module = (f"{module}.{segment}" if is_module(
+                f"{module}.{segment}") else None)
+        return module
+
+    # Every name bound to a talos module, wherever it is bound.
+    bound = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if parts[0] != "talos":
+                    continue
+                module = resolve(node, "talos", parts[1:])
+                if alias.asname:
+                    if module is not None:
+                        bound[alias.asname] = module
+                else:
+                    bound["talos"] = "talos"
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            parts = (node.module or "").split(".")
+            if parts[0] != "talos":
+                continue
+            before = len(violations)
+            resolve(node, "talos", parts[1:])
+            if len(violations) > before:
+                continue
+            module = ".".join(parts)
+            for alias in node.names:
+                if alias.name == "*":
+                    if api is not None and module != "talos" and (
+                            module in api):
+                        # Without __all__, * also brings what it imports.
+                        refuse(node, f"`from {module} import *` brings in "
+                                     f"names it only imports; name what "
+                                     f"you use")
+                    continue
+                before = len(violations)
+                resolve(node, module, [alias.name])
+                if len(violations) == before:
+                    bound[alias.asname or alias.name] = (
+                        f"{module}.{alias.name}")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            chain = []
+            root = node
+            while isinstance(root, ast.Attribute):
+                chain.append(root.attr)
+                root = root.value
+            if node.attr in symbols:
+                refuse(node, f"names the C ABI entry point `{node.attr}`: "
+                             f"robot Python reaches the C ABI only through "
+                             f"the talos API")
+            if isinstance(root, ast.Name) and root.id in bound:
+                # Judge each chain once, from its outermost attribute.
+                parent_chain = getattr(node, "_talos_seen", False)
+                if not parent_chain:
+                    for inner in ast.walk(node):
+                        if isinstance(inner, ast.Attribute):
+                            inner._talos_seen = True
+                    resolve(node, bound[root.id], list(reversed(chain)))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in ("getattr", "hasattr", "delattr",
+                                "setattr") and node.args and isinstance(
+                                    node.args[0], ast.Name) and (
+                                        node.args[0].id in bound):
+                name = node.args[1] if len(node.args) > 1 else None
+                if isinstance(name, ast.Constant) and isinstance(
+                        name.value, str):
+                    resolve(node, bound[node.args[0].id], [name.value])
+                else:
+                    refuse(node, f"{node.func.id}() on a talos module with a "
+                                 f"computed name cannot be checked (fail "
+                                 f"closed)")
+            elif node.func.id in ("vars", "dir") and node.args and (
+                    isinstance(node.args[0], ast.Name) and
+                    node.args[0].id in bound):
+                refuse(node, f"{node.func.id}() of a talos module reaches "
+                             f"its private names")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if PRIVATE_TALOS_STRING_RE.search(node.value):
+                refuse(node, "names a private talos module or name in a "
+                             "string (a dynamic import of it)")
+            if TALOS_LIBRARY_STRING in node.value:
+                refuse(node, f"names {TALOS_LIBRARY_STRING}, the C ABI's "
+                             f"library: robot Python reaches it only "
+                             f"through the talos API")
+        elif isinstance(node, ast.Name) and node.id in symbols:
+            refuse(node, f"names the C ABI entry point `{node.id}`")
+    return violations
+
+
+def run_python_checks(files, read, out=sys.stdout, is_symlink=None):
+    """Scans every tracked `.py` file in the robot trees the C++ scan reads
+    (_is_in_scanned_tree; their tests included, which have talos.testing
+    and talos.parity) for a reach past the public `talos` API (RULES.md 2
+    and 7). A robot package named `talos` (a vendored copy that
+    would shadow it) is refused. Symlinks are the C++ scan's to report.
+    Returns the failure count."""
+    failures = 0
+    api, problems = talos_python_api(files, read)
+    for problem in problems:
+        failures += 1
+        print(f"VIOLATION {problem} (fail closed)", file=out)
+    symbols = c_abi_symbols(files, read)
+    scanned = 0
+    for path in sorted(files):
+        if not path.endswith(".py") or not _is_in_scanned_tree(path):
+            continue
+        if is_symlink is not None and is_symlink(path):
+            continue
+        scanned += 1
+        parts = path.split("/")
+        if "talos" in parts[:-1] or parts[-1] == "talos.py":
+            failures += 1
+            print(f"VIOLATION {path}: a robot module named `talos` shadows "
+                  f"the framework's (RULES.md 7 / REQ-CONTRACT-15)",
+                  file=out)
+        try:
+            text = read(path)
+        except (OSError, UnicodeDecodeError) as exc:
+            failures += 1
+            print(f"VIOLATION {path}: cannot read Python file: {exc} (fail "
+                  f"closed)", file=out)
+            continue
+        for violation in scan_python_text(path, text, api, symbols):
+            failures += 1
+            print(f"VIOLATION {violation.path}:{violation.line}: "
+                  f"{violation.detail} (RULES.md 2 / REQ-CONTRACT-15)",
+                  file=out)
+    if not failures:
+        print(f"Python talos API check passed ({scanned} robot Python "
+              f"file(s))", file=out)
+    return failures
+
+
 def tracked_files():
     """Returns tracked files from git; fails closed on error or empty index."""
     proc = subprocess.run(
@@ -3670,6 +3947,8 @@ def main(argv=None):
     failures += run_layer_mapping_checks(files)
     failures += run_public_library_deps_checks(files, read_source_file)
     failures += run_source_checks(
+        files, read_source_file, is_symlink=_has_symlink_component)
+    failures += run_python_checks(
         files, read_source_file, is_symlink=_has_symlink_component)
     failures += run_mujoco_checks(
         files, read_source_file, is_symlink=_has_symlink_component)
