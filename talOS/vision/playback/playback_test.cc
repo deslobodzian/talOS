@@ -222,6 +222,52 @@ TEST(RecordedCameraSourceTest, RecordingOfAnotherSizeFailsStartWithItsSize) {
       << reports[0].second;
 }
 
+// REQ-DEV-49: a camera that sets no size plays a recording at the
+// recording's own 640x480; a pipeline calibrated at exactly twice that
+// (1280x960, fx = fy = 1000) drops and counts every frame instead of
+// decoding it at the wrong scale.
+TEST(RecordedCameraSourceTest, PipelineDropsARecordingNotAtItsCalibratedSize) {
+  const auto dir = NewDirectory("calibrated_size");
+  RenderFrame(dir, "0.png", 2.0);
+  RenderFrame(dir, "1.png", 1.5);
+  WriteTimeline(dir, "0.png,0\n1.png,30000000\n");
+  CameraSourceConfig config;
+  config.device_path = std::string(kRecordingDevicePrefix) + dir.string();
+  config.width = 0;
+  config.height = 0;
+  config.fps = 30;
+  RecordedCameraSource source(config, RecordedCameraSource::Pacing::kManual);
+  std::string reason;
+  source.SetConnectionCallback(
+      [&](ConnectionState, std::string_view message) { reason = message; });
+
+  PipelineConfig pipeline_config;
+  pipeline_config.intrinsics = MakeCamera().intrinsics;
+  pipeline_config.intrinsics.fx *= 2;
+  pipeline_config.intrinsics.fy *= 2;
+  pipeline_config.intrinsics.cx *= 2;
+  pipeline_config.intrinsics.cy *= 2;
+  pipeline_config.intrinsics.image_width = 2 * kWidth;
+  pipeline_config.intrinsics.image_height = 2 * kHeight;
+  pipeline_config.mounting = MakeCamera().mounting;
+  pipeline_config.layout = MakeLayout();
+  AprilTagPipeline pipeline(pipeline_config);
+  int delivered = 0;
+  source.SetFrameCallback([&](const Frame& frame) {
+    ++delivered;
+    const auto result = pipeline.ProcessFrame(frame);
+    EXPECT_FALSE(result.success);
+    EXPECT_TRUE(result.detections.empty());
+  });
+  ASSERT_TRUE(source.Start()) << reason;
+
+  constexpr std::int64_t kStart = 5'000'000'000;
+  EXPECT_EQ(source.DeliverUntil(kStart), 1u);
+  EXPECT_EQ(source.DeliverUntil(kStart + 30'000'000), 1u);
+  EXPECT_EQ(delivered, 2);
+  EXPECT_EQ(pipeline.frame_size_rejected_count(), 2u);
+}
+
 TEST(RecordedCameraSourceTest,
      FailedStartOnCorruptFirstFrameLeavesFrameCountZero) {
   const auto dir = NewDirectory("corrupt_first");

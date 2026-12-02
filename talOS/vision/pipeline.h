@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -18,6 +19,8 @@ struct PipelineConfig {
   apriltag::DetectorOptions detector_options{.quad_decimate = 1.0f};
   double min_decision_margin{30.0};
   std::string backend_name{"cpu"};
+  // Its image_width x image_height, the size it was calibrated at, must be
+  // set: ProcessFrame drops a frame of any other size and never scales it.
   CameraIntrinsics intrinsics;
   CameraMounting mounting;
   FieldLayout layout;
@@ -61,11 +64,18 @@ class AprilTagPipeline {
   AprilTagPipeline(AprilTagPipeline&&) noexcept;
   AprilTagPipeline& operator=(AprilTagPipeline&&) noexcept;
 
-  // Not thread-safe: call from one thread at a time.
+  // Not thread-safe: call from one thread at a time. A frame whose width or
+  // height is not the intrinsics' is not decoded: `success` false, an error
+  // naming both sizes, counted in frame_size_rejected_count().
   PipelineResult ProcessFrame(const Frame& frame);
 
   // Name of the backend the next frame runs on, before any deferred switch.
   std::string backend_name() const { return backend_->name(); }
+
+  // Frames ProcessFrame dropped for their size, since construction.
+  std::uint64_t frame_size_rejected_count() const {
+    return frame_size_rejected_count_;
+  }
 
  private:
   struct GpuInit;
@@ -75,6 +85,7 @@ class AprilTagPipeline {
   std::shared_ptr<ComputeBackend> backend_;
   // Shared with the compile thread, which may outlive this pipeline.
   std::shared_ptr<GpuInit> gpu_init_;
+  std::uint64_t frame_size_rejected_count_{0};
 };
 
 }  // namespace talos::vision

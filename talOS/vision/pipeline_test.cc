@@ -6,11 +6,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <future>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "talOS/process/process.h"
@@ -59,6 +61,70 @@ TEST(PipelineTest, DetectionAndCameraRelativePose) {
       << det.T_camera_tag.rotation().rotationMatrix();
   EXPECT_GE(det.secondary_reprojection_error_px, 0);
   EXPECT_TRUE(det.secondary_T_camera_tag.matrix().allFinite());
+}
+
+// REQ-DEV-49: intrinsics that do not carry the size they were calibrated at
+// are refused at construction, the error naming both fields.
+TEST(PipelineTest, RefusesIntrinsicsWithoutTheirCalibratedSize) {
+  for (const auto& [width, height] :
+       {std::pair<std::uint32_t, std::uint32_t>{0, 480}, {640, 0}, {0, 0}}) {
+    auto config = Config();
+    config.intrinsics.image_width = width;
+    config.intrinsics.image_height = height;
+    SCOPED_TRACE(std::format("{}x{}", width, height));
+    try {
+      AprilTagPipeline pipeline(config);
+      ADD_FAILURE() << "constructed without the calibrated size";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      EXPECT_NE(what.find("image_width"), std::string::npos) << what;
+      EXPECT_NE(what.find("image_height"), std::string::npos) << what;
+    }
+  }
+}
+
+// REQ-DEV-49: a frame not at the calibrated 640x480, one pixel off in either
+// dimension or an exact half or double, is dropped undecoded and counted,
+// though each holds the tag the detector finds; the intrinsics are never
+// scaled to it. A frame of the calibrated size after the drops still decodes.
+TEST(PipelineTest, DropsAndCountsAFrameNotAtTheCalibratedSize) {
+  const auto config = Config();
+  AprilTagPipeline pipeline(config);
+  CpuAprilTagBackend detector(config.detector_options);
+  struct Size {
+    std::uint32_t width;
+    std::uint32_t height;
+  };
+  std::uint64_t dropped = 0;
+  for (const Size size : {Size{641, 480}, Size{639, 480}, Size{640, 481},
+                          Size{640, 479}, Size{320, 240}, Size{1280, 960}}) {
+    SCOPED_TRACE(std::format("{}x{}", size.width, size.height));
+    SyntheticCameraSource source(
+        0, "synthetic", {size.width, size.height, 0, PixelFormat::kGray8});
+    source.AddTag({.tag_id = 0,
+                   .center_x = size.width / 2.0,
+                   .center_y = size.height / 2.0,
+                   .size_pixels = 160.0 * size.width / 640});
+    const auto frame = source.GenerateFrame();
+    ASSERT_EQ(detector.Execute(frame).detections.size(), 1u);
+
+    const auto result = pipeline.ProcessFrame(frame);
+    EXPECT_FALSE(result.success);
+    EXPECT_TRUE(result.detections.empty());
+    EXPECT_NE(result.error_message.find(
+                  std::format("{}x{}", size.width, size.height)),
+              std::string::npos)
+        << result.error_message;
+    EXPECT_NE(result.error_message.find("640x480"), std::string::npos)
+        << result.error_message;
+    EXPECT_EQ(pipeline.frame_size_rejected_count(), ++dropped);
+  }
+
+  const auto result = pipeline.ProcessFrame(TagFrame());
+  ASSERT_TRUE(result.success) << result.error_message;
+  ASSERT_EQ(result.detections.size(), 1u);
+  EXPECT_TRUE(result.detections.front().valid);
+  EXPECT_EQ(pipeline.frame_size_rejected_count(), dropped);
 }
 
 TEST(PipelineTest, BackendRejectsFramesLargerThanTheirStorage) {
@@ -148,6 +214,8 @@ TEST(PipelineTest, DoesNotInventASecondPoseWhenAmbiguitySearchFails) {
   config.intrinsics.fx = config.intrinsics.fy = 700;
   config.intrinsics.cx = 640;
   config.intrinsics.cy = 360;
+  config.intrinsics.image_width = 1280;
+  config.intrinsics.image_height = 720;
   config.layout.set_default_tag_size_m(0.1651);
   auto backend = std::make_shared<FixedCornersBackend>();
   backend->detection.id = 0;
@@ -156,7 +224,10 @@ TEST(PipelineTest, DoesNotInventASecondPoseWhenAmbiguitySearchFails) {
                                 250.814423f, 504.358826f, 243.886002f,
                                 498.08548f,  236.256561f};
   AprilTagPipeline pipeline(config, backend);
-  const auto result = pipeline.ProcessFrame({});
+  Frame frame;  // Calibrated size, no pixels: the backend reads none.
+  frame.set_width(1280);
+  frame.set_height(720);
+  const auto result = pipeline.ProcessFrame(frame);
   ASSERT_TRUE(result.success);
   ASSERT_EQ(result.detections.size(), 1);
   EXPECT_DOUBLE_EQ(result.detections[0].ambiguity, 1);

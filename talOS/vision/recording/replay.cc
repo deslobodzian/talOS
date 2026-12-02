@@ -240,6 +240,18 @@ bool ReplayFrames(const std::string& frames_dir,
       config.min_decision_margin = overrides.min_decision_margin.value_or(
           context.detector.min_decision_margin);
       config.intrinsics = context.intrinsics;
+      // The sidecar keeps the calibrated size as the camera's width and
+      // height, not in its intrinsics.
+      if (context.width <= 0 || context.height <= 0) {
+        if (error != nullptr) {
+          *error = stem;
+          error->append(".json: no camera width and height");
+        }
+        return false;
+      }
+      config.intrinsics.image_width = static_cast<std::uint32_t>(context.width);
+      config.intrinsics.image_height =
+          static_cast<std::uint32_t>(context.height);
       config.mounting = CameraMounting::FromExtrinsics(
           context.mounting.x_m, context.mounting.y_m, context.mounting.z_m,
           context.mounting.roll_rad, context.mounting.pitch_rad,
