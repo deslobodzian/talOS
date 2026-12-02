@@ -35,23 +35,18 @@ inline constexpr std::uint32_t kEndpointKeyFlags =
 // by it, so a run differing from its probe in it ran the graph the lint
 // judged.
 inline constexpr std::uint32_t kEndpointUnkeyedFlags = kSourceFlagLatestOnly;
-// Every kSourceFlag names.h declares. A flag added there is either an
-// endpoint attribute the lint judges (kEndpointKeyFlags, and a word in
-// detail::EndpointKeysText) or not (kEndpointUnkeyedFlags, with the reason):
-// add it here and to one of the two, or the asserts below fail.
-inline constexpr std::uint32_t kDeclaredSourceFlags =
-    kSourceFlagExternal | kSourceFlagOptional | kSourceFlagObserver |
-    kSourceFlagLatestOnly | kSourceFlagHardwareRequest |
-    kSourceFlagUntargetedOutputs | kSourceFlagOperatorArming |
-    kSourceFlagInternalDriverStation;
+// Every flag names.h declares (kAllSourceFlags, derived from its count) is
+// either an endpoint attribute the lint judges (kEndpointKeyFlags, and a word
+// in detail::EndpointKeysText) or not (kEndpointUnkeyedFlags, with the
+// reason): a flag added there fails the assert below until it is in one.
 static_assert((kEndpointKeyFlags & kEndpointUnkeyedFlags) == 0,
               "a source flag is both in and out of the endpoint key: "
               "choose one");
-static_assert((kEndpointKeyFlags | kEndpointUnkeyedFlags) ==
-                  kDeclaredSourceFlags,
-              "every declared source flag must be in kEndpointKeyFlags (an "
-              "attribute the live endpoint check compares) or in "
-              "kEndpointUnkeyedFlags (with the reason it is not compared)");
+static_assert((kEndpointKeyFlags | kEndpointUnkeyedFlags) == kAllSourceFlags,
+              "every source flag names.h declares must be in "
+              "kEndpointKeyFlags (an attribute the live endpoint check "
+              "compares) or in kEndpointUnkeyedFlags (with the reason it is "
+              "not compared)");
 
 // One endpoint (a topic end) as compared: its topic, kind (SENDER, WATCHER,
 // ...), message size, alignment and kEndpointKeyFlags. Not compared: the

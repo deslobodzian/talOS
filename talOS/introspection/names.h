@@ -85,39 +85,77 @@ inline constexpr std::string_view kDirectionSuffixes[] = {
 // status, event, telemetry; ObserverReads) that only observers read is read
 // by design, no "published but nothing subscribes to it" finding; an
 // instruction (target, request, command) only observers read still is one.
-inline constexpr std::uint32_t kSourceFlagExternal = 1u << 0;
-inline constexpr std::uint32_t kSourceFlagOptional = 1u << 1;
-inline constexpr std::uint32_t kSourceFlagObserver = 1u << 2;
+//
+// Each flag is `1u << ` its position in SourceFlagBit, and kSourceFlagCount
+// counts the positions, so a new flag (a new position) moves kAllSourceFlags
+// and fails endpoint_key.h's guard until that flag is in or out of the live
+// endpoint key there; a flag written as a literal shift instead escapes that
+// guard. A position never changes: the registry's shared memory and
+// `--describe` carry these bits (the asserts after the last flag).
+enum SourceFlagBit : std::uint32_t {
+  kSourceFlagBitExternal,
+  kSourceFlagBitOptional,
+  kSourceFlagBitObserver,
+  kSourceFlagBitLatestOnly,
+  kSourceFlagBitHardwareRequest,
+  kSourceFlagBitUntargetedOutputs,
+  kSourceFlagBitOperatorArming,
+  kSourceFlagBitInternalDriverStation,
+  kSourceFlagCount,
+};
+inline constexpr std::uint32_t kSourceFlagExternal = 1u
+                                                     << kSourceFlagBitExternal;
+inline constexpr std::uint32_t kSourceFlagOptional = 1u
+                                                     << kSourceFlagBitOptional;
+inline constexpr std::uint32_t kSourceFlagObserver = 1u
+                                                     << kSourceFlagBitObserver;
 // Not about the far end: a watcher that delivers only the newest message
 // (event::EventLoopBase::latest_only), whose dropped count therefore includes
 // the messages it skipped by design, and whose log records at most one
 // message per drain. Set from the loop (introspect::LoopSourceFlags) by the
 // Reporter and by `--describe` (`"latest_only": true`), never declared by a
 // node.
-inline constexpr std::uint32_t kSourceFlagLatestOnly = 1u << 3;
+inline constexpr std::uint32_t kSourceFlagLatestOnly =
+    1u << kSourceFlagBitLatestOnly;
 // Not about the far end either: the publisher the devices layer's flush writes
 // its node's hardware request on (detail::NodeAccess::add_hardware_request),
 // set by the node from that registration, never declared by node code. The
 // graph lint refuses a `/hw/request` writer without it (RULES.md 2). A bit of
 // the existing flags word: an older registry reader ignores it, and an older
 // `--describe`, which never wrote it, reads as "not the flush".
-inline constexpr std::uint32_t kSourceFlagHardwareRequest = 1u << 4;
+inline constexpr std::uint32_t kSourceFlagHardwareRequest =
+    1u << kSourceFlagBitHardwareRequest;
 // A node's hardware request whose node lifted the flush's live-target gate
 // with talos::AllowUntargetedOutputs (REQ-SAFE-42), so its outputs are gated
 // on robot_enabled alone. Set only together with kSourceFlagHardwareRequest.
 // A bit of the existing flags word, like the two above: an older registry
 // reader ignores it, and an older `--describe` reads as "targeted".
-inline constexpr std::uint32_t kSourceFlagUntargetedOutputs = 1u << 5;
+inline constexpr std::uint32_t kSourceFlagUntargetedOutputs =
+    1u << kSourceFlagBitUntargetedOutputs;
 // A target-lane publisher opened through TargetLane with an OperatorArming
 // (detail::NodeAccess::add_target_lane_publisher, REQ-SAFE-14). Absent (0)
 // means unarmed, so an older `--describe` or registry row fails closed when
 // an operator producer writes a teleop-policy target lane.
-inline constexpr std::uint32_t kSourceFlagOperatorArming = 1u << 6;
+inline constexpr std::uint32_t kSourceFlagOperatorArming =
+    1u << kSourceFlagBitOperatorArming;
 // A `/hw/state/driver_station` watcher subscribed solely by internal
 // Target/TargetLane/OperatorArming plumbing, with no explicit DriverStation
 // handle or direct subscription on the node. Absent (0) means an explicit
 // Driver Station reader, so an older binary fails closed.
-inline constexpr std::uint32_t kSourceFlagInternalDriverStation = 1u << 7;
+inline constexpr std::uint32_t kSourceFlagInternalDriverStation =
+    1u << kSourceFlagBitInternalDriverStation;
+// Every source flag: derived from the count, not listed, so a flag added
+// above is in it.
+inline constexpr std::uint32_t kAllSourceFlags = (1u << kSourceFlagCount) - 1u;
+static_assert(kSourceFlagExternal == 0x01 && kSourceFlagOptional == 0x02 &&
+                  kSourceFlagObserver == 0x04 &&
+                  kSourceFlagLatestOnly == 0x08 &&
+                  kSourceFlagHardwareRequest == 0x10 &&
+                  kSourceFlagUntargetedOutputs == 0x20 &&
+                  kSourceFlagOperatorArming == 0x40 &&
+                  kSourceFlagInternalDriverStation == 0x80,
+              "a source flag's bit moved: the registry's shared memory and "
+              "`--describe` carry these bits; add a flag at the end instead");
 
 // The hardware bridge's roster name: the launcher lists the bridge under it
 // (launcher kHardwareNodeName), whatever binary `[robot] hardware_node` names,
