@@ -3222,7 +3222,6 @@ TEST(LauncherBundleTest, ResolveBinaryPrefersOverrideThenBazelBin) {
             "/opt/talos/bundles/current/bin/wrist");
 }
 
-// REQ-DEV-30
 TEST(LauncherBundleTest, RepoMappingResolvesCustomApparentAndCanonicalNames) {
   const RepoMapping mapping = ParseRepoMapping(
       ",my_talos,talos+\n"
