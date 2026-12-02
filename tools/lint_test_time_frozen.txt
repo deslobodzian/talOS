@@ -8,6 +8,4 @@
 # no baseline line, so a baseline line that shrinks or goes takes its line
 # here with it, and cannot later grow back. A tree with no such file (a
 # fixture, another repository) has no baseline.
-talOS/events/realtime_event_loop_test.cc clock 33
-talOS/events/realtime_event_loop_test.cc sleep 44
 talOS/events/replay_test.cc sleep 1

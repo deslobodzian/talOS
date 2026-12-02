@@ -175,7 +175,7 @@ TEST(RealtimeEventLoop, ResamplesClockAfterEachDueTimerCallback) {
   const auto deadline = loop.monotonic_now();
   loop.arm_timer(first_id, deadline, {});
   loop.arm_timer(second_id, deadline, {});
-  loop.run_for(100ms);
+  loop.run_for(kHangBound);  // Bound only; the second timer exits.
   EXPECT_EQ(first_loop_now_before, first_context_now);
   EXPECT_GT(first_finished, first_context_now);
   EXPECT_EQ(first_loop_now_after, first_context_now)
@@ -367,7 +367,7 @@ TEST(RealtimeEventLoop, LatestBacklogDispatchesNewestWithPublicationAge) {
   auto stop = [&](const Context&) { loop.exit(); };
   const auto timer = loop.register_timer("stop", make_thunk(&stop));
   loop.arm_timer(timer, loop.monotonic_now(), {});
-  loop.run_for(100ms);
+  loop.run_for(kHangBound);  // Bound only; the stop timer exits.
   ASSERT_EQ(observed.size(), 1u);
   EXPECT_EQ(observed.front().sequence, 129u);
   EXPECT_EQ(observed.front().dropped, 129u);

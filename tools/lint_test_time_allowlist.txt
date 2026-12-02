@@ -50,8 +50,8 @@ talOS/events/log/log_real_clock_test.cc clock 2 integration: the log writer on i
 talOS/events/log/log_real_clock_test.cc sleep 2 integration: the log writer on its default steady clock; Eventually polls 1 ms apart, and IdleWriterDoesNotPoll counts an idle writer's context switches over a real 500 ms window
 talOS/events/os/poller_test.cc clock 30 integration: the Poller is the OS wait primitive under test and Poller::now its clock: reads bracket a wait_until to show a deadline ends it neither early nor grossly late, or that a wake or a readable fd ended it well before a deadline that only bounds a hang; others set the absolute deadlines it waits for
 talOS/events/os/poller_test.cc sleep 2 integration: real kqueue/epoll timer delivery across threads
-talOS/events/realtime_event_loop_test.cc clock 2 integration: the realtime loop on the real clock; await()'s kHangBound (10 s) deadline only bounds a hang
-talOS/events/realtime_event_loop_test.cc sleep 4 integration: the sleeps are the subject: a handler that takes 10 ms or overruns 22 ms, setup before run(), and a publisher's seeded jitter
+talOS/events/realtime_event_loop_test.cc clock 35 integration: the realtime loop has no clock to inject, Poller::now is its clock: reads set timer deadlines on it, stamp publications 50-500 ms in its past to check a drained message's publication age, busy-wait 2 or 15 ms and stamp the end of a slow callback to show the loop resampled its clock after it, and bracket a run to show another thread, a watched fd or a writer's takeover ended it far inside its hang bound, that the backstop waited its interval, or that setup was not reported as lateness; await()'s kHangBound (10 s) deadline only bounds a hang
+talOS/events/realtime_event_loop_test.cc sleep 48 integration: 38 run_for calls end on the loop's exit from a handler or another thread, their 10-30 s only bounding a hang; four run windows are the subject: a 400 ms recorded run whose replay must match whatever it recorded, 200 ms of an idle ON_PUBLISH loop counted for wakes, 100 ms of a stalled arm counted for drains, and a 5 ms run_until end an overrunning callback crosses; two run_for(1ms) calls are refused without running; the sleeps are the subject: a handler that takes 10 ms or overruns 22 ms, setup before run(), and a publisher's seeded jitter
 talOS/hardware/gateway_endpoint_test.cc clock 2 integration: Endpoint on a real UDP socket; Eventually polls until a 10 s deadline that only bounds a hang (TESTING.md §6.3)
 talOS/hardware/gateway_endpoint_test.cc sleep 1 integration: Endpoint on a real UDP socket; Eventually polls 1 ms apart
 talOS/introspection/registry_process_test.cc clock 1 integration: a child process's RealtimeEventLoop sets its timer on the loop's clock (Poller::now), to poll the registry row until the reporter's thread copies the wake the child's writer could not send
@@ -103,6 +103,4 @@ tools/test_rio_in_the_loop.py sleep 2 fast: //tools:test_rio_in_the_loop_test im
 # tools/lint_test_time_frozen.txt with it. The section is closed: that file
 # holds every (path, kind) it may name and its exact count, so a new hit
 # cannot be added here.
-talOS/events/realtime_event_loop_test.cc clock 33 baseline: Poller::now, recorded unreviewed when the lint learned it
-talOS/events/realtime_event_loop_test.cc sleep 44 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it
 talOS/events/replay_test.cc sleep 1 baseline: a RealtimeEventLoop's run_for, recorded unreviewed when the lint learned it
