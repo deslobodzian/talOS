@@ -277,16 +277,19 @@ Where RULES.md 12 is read too broadly or too narrowly:
    concurrent runs see the same small pid, while the network namespace (and
    `/dev/shm`) is the host's. A name in `/dev/shm` goes through
    `ShmObjectName`, which `TEST_TMPDIR` makes per run.
-   The parent's pid and a thread id repeat the same way, so a test computes
-   no number (a port, a seed, an offset) from any of them: it uses one as
-   text, in a signal or in a comparison. **[enforced:
-   `tools/check_testing_rules.py` refuses arithmetic on a pid (`getpid()`,
-   `getppid()`, a thread id, shell `$$`, `$BASHPID`, `$PPID`, under any
-   alias or through a variable), a pid handed to a byte-order, seeding or
-   division call or used as an address's port, and a pid function passed
-   as a value; a line computing with a pid for another reason is listed
-   with that reason in `tools/pid_arithmetic_exemptions.txt`; a pid that
-   reaches a number through another call is review]**
+   The parent's pid, a thread id, the process group and the session id
+   repeat the same way, so a test computes no number (a port, a seed, an
+   offset) from any of them: it uses one as text, in a signal or in a
+   comparison. **[enforced: `tools/check_testing_rules.py` refuses
+   arithmetic on a pid (`getpid()`, `getppid()`, a thread id, `getpgrp()`,
+   `getpgid()`, `getsid()`, shell `$$`, `$BASHPID`, `$PPID`, under any
+   alias, through a variable or a function of the same file that returns
+   one), a pid handed to a byte-order, seeding or division call or used as
+   an address's port, a pid function passed as a value, and a read of
+   `/proc/self/stat`, `/proc/self/status` or the `/proc/self` link; a line
+   computing with a pid for another reason is listed with that reason in
+   `tools/pid_arithmetic_exemptions.txt`; a pid that reaches a number
+   through another call or another file is review]**
 5. **Randomness is seeded and printed**, settable from the environment
    (`TALOS_SOAK_SEED`).
 6. **A wall-clock bound comes from a requirement.** A perf test or timed e2e

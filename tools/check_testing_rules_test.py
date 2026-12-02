@@ -875,6 +875,64 @@ class PidPortTest(unittest.TestCase):
                     problems[0].startswith(f"{path}:{line}: "), problems)
                 self.assertIn("process id", problems[0])
 
+    # REQ-DEV-25: each passed before: a same-file helper returning a pid,
+    # the process group or session id (the sandbox's PID namespace repeats
+    # them as it does the pid), and the pid read back from /proc/self.
+    def test_pid_helpers_groups_and_proc_self_are_refused(self):
+        cases = {
+            "pkg/def_test.py":
+                ("import os\n\ndef pid():\n    return os.getpid()\n\n"
+                 "n = 20000 + pid() % 1000\n", 6),
+            "pkg/method_test.py":
+                ("import os\n\nclass T:\n    def _pid(self):\n"
+                 "        return os.getpid()\n\n    def port(self):\n"
+                 "        return 20000 + self._pid() % 1000\n", 8),
+            "pkg/lambda_test.py":
+                ("import os\npid = lambda: os.getpid()\n"
+                 "n = 20000 + pid() % 1000\n", 3),
+            "pkg/group_test.py":
+                ("import os\nn = 20000 + os.getpgrp() % 1000\n", 2),
+            "pkg/session_test.py":
+                ("import os\nn = 20000 + os.getsid(0) % 1000\n", 2),
+            "pkg/readlink_test.py":
+                ("import os\nme = int(os.readlink('/proc/self'))\n", 2),
+            "pkg/stat_test.py":
+                ("from pathlib import Path\n"
+                 "me = Path('/proc/self/stat').read_text()\n", 2),
+            "pkg/helper_test.cc":
+                ("static int Pid() { return getpid(); }\n"
+                 "int n = 20000 + Pid() % 1000;\n", 2),
+            "pkg/lambda_test.cc":
+                ("void F() {\n  auto pid = [] { return ::getpid(); };\n"
+                 "  int n = 20000 + pid() % 1000;\n}\n", 3),
+            "pkg/group_test.cc":
+                ("int n = 20000 + getpgrp() % 1000;\n", 1),
+            "pkg/session_test.cc":
+                ("int n = 20000 + getsid(0) % 1000;\n", 1),
+            "pkg/stat_test.cc":
+                ('std::ifstream stat("/proc/self/stat");\n', 1),
+        }
+        for path, (text, line) in cases.items():
+            with self.subTest(path=path):
+                problems, _ = run_pid_ports({path: text})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(
+                    problems[0].startswith(f"{path}:{line}: "), problems)
+        # A helper returning the pid as text, and /proc/self's other
+        # files, stay allowed.
+        problems, _ = run_pid_ports({
+            "pkg/text_test.py":
+                ("import os\n\ndef tag():\n    return str(os.getpid())\n\n"
+                 "name = 'run_' + tag()\n"
+                 "fds = os.listdir('/proc/self/fd')\n"),
+            "pkg/text_test.cc":
+                ('std::string Tag() { return std::to_string(getpid()); }\n'
+                 'std::string n = "run_" + Tag();\n'
+                 'auto exe = std::filesystem::read_symlink('
+                 '"/proc/self/exe");\n'),
+        })
+        self.assertEqual(problems, [])
+
     # REQ-DEV-25
     def test_test_helpers_and_other_languages_are_scanned(self):
         # Each was outside the scan: a suffix it did not read, a test name

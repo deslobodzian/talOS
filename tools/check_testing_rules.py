@@ -39,12 +39,16 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
    JavaScript, TypeScript or shell file with `test`, `harness` or
    `fixture` in any path component (any case), or named in srcs, hdrs,
    data or main (literal or `glob`) of a test rule or `testonly` target.
-   A process id is a call of `getpid`, `getppid` or `gettid` (Python:
-   also `get_native_id` and `current_process().pid`, in any module or
-   under any alias, `X = os.getpid` included; C/C++:
-   `syscall(SYS_getpid)` and its kin; JavaScript `process.pid`; Java
-   `ProcessHandle.current().pid()`), shell `$$`, `$BASHPID` or `$PPID`,
-   or a variable assigned one. Refused, outside comments and strings:
+   A process id is a call of `getpid`, `getppid`, `gettid`, `getpgrp`,
+   `getpgid` or `getsid` (Python: also `get_native_id` and
+   `current_process().pid`, in any module or under any alias,
+   `X = os.getpid` included; C/C++: `syscall(SYS_getpid)` and its kin;
+   JavaScript `process.pid`; Java `ProcessHandle.current().pid()`), shell
+   `$$`, `$BASHPID` or `$PPID`, a variable assigned one, or a call of a
+   function of the same file that returns one (Python: a `def`, method or
+   lambda; C/C++: a function or a lambda bound to a name; a `return` of
+   one from a function the lint cannot name is a finding). Refused,
+   outside comments and strings:
    - a process id as an operand of an arithmetic operator (`+`, `%`, `<<`,
      ..., augmented and unary forms; through parentheses and integer
      casts), or in a shell arithmetic context (`$((...))`, `((...))`,
@@ -55,14 +59,19 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
      template literal;
    - a pid function named without being called or bound (`&getpid`,
      `partial(os.getpid)`, `getattr(os, "getpid")`): what it reaches
-     cannot be followed.
+     cannot be followed;
+   - a read of the process's id from /proc: `/proc/self/stat` or
+     `/proc/self/status` (`thread-self` too) named in code, or
+     `/proc/self` passed to `readlink`, `realpath`, `Path`, ...
+     (Python and C-family; not shell).
    Allowed: text (`str(pid)`, `std::to_string`, `"%d" % pid`, a stream
    `<< pid`, an f-string), signals and comparisons. A line computing with
    a pid for a reason other than a port is listed with its reason in
    tools/pid_arithmetic_exemptions.txt of the linted tree (none when it
    is absent); an entry matching no finding is a finding.
    Not seen: a pid that reaches a number through a call the lint does not
-   list (`int(str(pid)[-3:])`), a container or another file; a helper
+   list (`int(str(pid)[-3:])`), a container, or a function of another
+   file that returns one; a helper
    only a non-test library names, or that a test reaches through a label
    the BUILD scan cannot resolve (a variable, a macro's own list). A test
    source that is not UTF-8, and a Python one that does not parse, is a
@@ -129,8 +138,20 @@ _TEST_PATH_WORDS = ("test", "harness", "fixture")
 _TEST_FILE_ATTRS = ("srcs", "hdrs", "textual_hdrs", "data", "main")
 _C_PREPROCESSED_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp",
                             ".m", ".mm")
-# Python functions returning a process or thread id, by name in any module.
-_PY_PID_FUNCTIONS = frozenset({"getpid", "getppid", "gettid", "get_native_id"})
+# Python functions returning a process, thread, process group or session id,
+# by name in any module. Bazel's sandbox gives each run its own PID
+# namespace, which repeats all of them.
+_PY_PID_FUNCTIONS = frozenset({"getpid", "getppid", "gettid", "get_native_id",
+                               "getpgrp", "getpgid", "getsid"})
+# Those taking the process they ask about (0: this one).
+_PY_PID_ARGUMENT_FUNCTIONS = frozenset({"getpgid", "getsid"})
+# Files that hold the process's own id: /proc/self's stat and status, and
+# the /proc/self link itself where it is read (_PROC_LINK_READERS).
+_PROC_SELF_RE = re.compile(r"^/proc/(?:thread-)?self/stat(?:us)?$")
+_PROC_LINK_RE = re.compile(r"^/proc/(?:thread-)?self/?$")
+_PROC_LINK_READERS = frozenset({"readlink", "realpath", "Path", "PurePath",
+                                "PosixPath", "read_symlink", "canonical",
+                                "weakly_canonical"})
 # `<f>().pid`: multiprocessing's and psutil's process objects.
 _PY_PROCESS_FUNCTIONS = frozenset({"current_process", "parent_process",
                                    "Process"})
@@ -160,16 +181,25 @@ _C_CAST_TYPE_RE = re.compile(
     "|".join(sorted(_C_INTEGER_WORDS)) + r")\s*)+$")
 _C_PID_SOURCE_RE = re.compile(
     r"\bsyscall\s*\(\s*(?:SYS|__NR)_(?:getpid|getppid|gettid)\s*\)"
-    r"|(?:(?:\bstd\s*)?::\s*)?\b(?:getpid|getppid|gettid)\s*\(\s*\)"
+    r"|(?:(?:\bstd\s*)?::\s*)?\b(?:getpid|getppid|gettid|getpgrp)\s*"
+    r"\(\s*\)"
+    r"|(?:(?:\bstd\s*)?::\s*)?\b(?:getpgid|getsid)\s*\([^()]*\)"
     r"|\bprocess\s*\.\s*p?pid\b"
     r"|\bProcessHandle\s*\.\s*current\s*\(\s*\)\s*\.\s*pid\s*\(\s*\)")
 # A pid function named without a call (`&getpid`, `using ::getpid`): the
 # value it reaches cannot be followed.
-_C_PID_REFERENCE_RE = re.compile(r"\b(?:getpid|getppid|gettid)\b(?!\s*\()")
+_C_PID_REFERENCE_RE = re.compile(
+    r"\b(?:getpid|getppid|gettid|getpgrp|getpgid|getsid)\b(?!\s*\()")
+# A string literal naming a _PROC_SELF_RE file, in C-family code.
+_C_PROC_SELF_RE = re.compile(
+    r"\"/proc/(?:thread-)?self/stat(?:us)?\""
+    r"|\b(?:readlink|realpath|read_symlink|canonical|weakly_canonical)\s*"
+    r"\(\s*\"/proc/(?:thread-)?self/?\"")
 _SHELL_PID_NAMES = ("BASHPID", "PPID")
 _HOST_RE = re.compile(r"^(?:|localhost|[0-9a-fA-F.:]*[.:][0-9a-fA-F.:]*)$")
 _PID_HINT_RE = re.compile(
     r"getpid|getppid|gettid|get_native_id|current_process|parent_process"
+    r"|getpgrp|getpgid|getsid|/proc/self|/proc/thread-self"
     r"|\.\s*p?pid\b|\$\$|\$\{\$\}|BASHPID|PPID")
 # Test lines that compute with a process id for a reason other than a
 # port, read from the linted tree's own file: one `<path>\t<the line
@@ -1487,9 +1517,10 @@ def _call_name(func):
 
 class _PyPidUses:
     """A Python test source's process ids: calls of a pid function
-    (`getpid`, `getppid`, `gettid`, `get_native_id`, any module or alias,
-    `X = os.getpid` included), `current_process().pid`, and the variables
-    (`name`, `self.name`) assigned one."""
+    (_PY_PID_FUNCTIONS, any module or alias, `X = os.getpid` included, and
+    a function, method or lambda of the same file that returns a pid),
+    `current_process().pid`, and the variables (`name`, `self.name`)
+    assigned one."""
 
     def __init__(self, tree):
         self.functions = set()
@@ -1505,9 +1536,21 @@ class _PyPidUses:
         assigns = [n for n in ast.walk(tree)
                    if isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
                    and n.value is not None]
+        returns = {}  # a function's name: what its returns give
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                returns.setdefault(node.name, []).extend(
+                    r.value for r in ast.walk(node)
+                    if isinstance(r, ast.Return) and r.value is not None)
         changed = True
         while changed:
             changed = False
+            for name, values in returns.items():
+                if name in self.functions or not any(
+                        self.is_pid(v) for v in values):
+                    continue
+                self.functions |= {name, "self." + name}
+                changed = True
             for node in assigns:
                 targets = (node.targets if isinstance(node, ast.Assign)
                            else [node.target])
@@ -1515,7 +1558,9 @@ class _PyPidUses:
                     key = self._key(target)
                     if key is None:
                         continue
-                    if (self.is_function(node.value) and
+                    if ((self.is_function(node.value) or
+                         isinstance(node.value, ast.Lambda) and
+                         self.is_pid(node.value.body)) and
                             key not in self.functions):
                         self.functions.add(key)
                         changed = True
@@ -1536,7 +1581,8 @@ class _PyPidUses:
         if isinstance(node, ast.Name):
             return node.id in _PY_PID_FUNCTIONS or node.id in self.functions
         if isinstance(node, ast.Attribute):
-            return node.attr in _PY_PID_FUNCTIONS
+            return (node.attr in _PY_PID_FUNCTIONS or
+                    self._key(node) in self.functions)
         return False
 
     def is_pid(self, node):
@@ -1545,7 +1591,10 @@ class _PyPidUses:
                _call_name(node.func) in _PY_NUMBER_CONVERSIONS):
             node = node.args[0]
         if isinstance(node, ast.Call):
-            return not node.args and self.is_function(node.func)
+            return self.is_function(node.func) and (
+                not node.args or
+                _call_name(node.func) not in _PY_PID_FUNCTIONS or
+                _call_name(node.func) in _PY_PID_ARGUMENT_FUNCTIONS)
         if (isinstance(node, ast.Attribute) and node.attr == "pid" and
                 isinstance(node.value, ast.Call) and not node.value.args and
                 _call_name(node.value.func) in _PY_PROCESS_FUNCTIONS):
@@ -1610,6 +1659,14 @@ class _PyPidUses:
                         _HOST_RE.match(node.elts[0].value) and
                         self.is_pid(node.elts[1])):
                     hits.add(node.lineno)
+            elif (isinstance(node, ast.Constant) and
+                  isinstance(node.value, str) and
+                  (_PROC_SELF_RE.match(node.value) or
+                   _PROC_LINK_RE.match(node.value) and
+                   isinstance(self.parents.get(node), ast.Call) and
+                   _call_name(self.parents[node].func) in
+                   _PROC_LINK_READERS)):
+                hits.add(node.lineno)  # a pid read back from /proc
             elif isinstance(node, (ast.Name, ast.Attribute)):
                 if (isinstance(node.ctx, ast.Load) and
                         self.is_function(node) and
@@ -1767,6 +1824,62 @@ def _c_is_arithmetic(s, a, b):
         after.startswith(">>")
 
 
+_C_BLOCK_WORDS = frozenset({"if", "for", "while", "switch", "catch", "else",
+                            "do", "try"})
+# What may stand between a function's `)` and its `{`.
+_C_FUNCTION_SUFFIX_RE = re.compile(
+    r"(?:\s|\bconst\b|\bnoexcept\b|\boverride\b|\bfinal\b|"
+    r"\bmutable\b|\bconstexpr\b|->\s*[\w:<>*&\s]+?)*$")
+
+
+def _c_enclosing_function(s, i):
+    """The name of the function or lambda (`auto name = [...](...) {`)
+    whose body holds `s[i]`, passing over the blocks of statements in it;
+    None when it has no name the lint can follow."""
+    k = i
+    while True:
+        depth = 0
+        while k > 0:
+            k -= 1
+            if s[k] == "}":
+                depth += 1
+            elif s[k] == "{":
+                if depth == 0:
+                    break
+                depth -= 1
+        else:
+            return None
+        suffix = _C_FUNCTION_SUFFIX_RE.search(s, max(0, k - 200), k)
+        j = suffix.start() if suffix else k
+        if j > 0 and s[j - 1] == "]":
+            lambda_open = _match_back(s, j - 1, "[", "]")
+        elif j > 0 and s[j - 1] == ")":
+            open_ = _match_back(s, j - 1, "(", ")")
+            if open_ < 0:
+                return None
+            before = _skip_space_back(s, open_)
+            if before > 0 and s[before - 1] == "]":
+                lambda_open = _match_back(s, before - 1, "[", "]")
+            else:
+                word = _word_before(s, open_)[0]
+                if word in _C_BLOCK_WORDS:
+                    continue  # a statement's block: look further out
+                return word or None
+        else:
+            word = _word_before(s, j)[0]
+            if word in _C_BLOCK_WORDS or (
+                    j > 0 and s[_skip_space_back(s, j) - 1:
+                                _skip_space_back(s, j)] in (";", "{", "}")):
+                continue
+            return None
+        if lambda_open < 0:
+            return None
+        before = _skip_space_back(s, lambda_open)
+        if before > 0 and s[before - 1] == "=":
+            return _word_before(s, before - 1)[0] or None
+        return None
+
+
 def _c_pid_lines(path, text):
     """Line numbers of C, C++, Objective-C, Java or JavaScript code (comments
     and strings removed) computing a number from a process id, and of a pid
@@ -1783,11 +1896,13 @@ def _c_pid_lines(path, text):
     for m in _C_PID_REFERENCE_RE.finditer(stripped):
         hits.add(line_of(m.start()))
     names = set()
+    functions = set()
     spans = [(m.start(), m.end())
              for m in _C_PID_SOURCE_RE.finditer(stripped)]
     seen = set()
     while spans:
         new_names = set()
+        new_functions = set()
         for a0, b0 in spans:
             if (a0, b0) in seen:
                 continue
@@ -1809,11 +1924,19 @@ def _c_pid_lines(path, text):
                         stripped[max(0, left - 3):left] == ":${"):
                     hits.add(line_of(a0))
                     continue
+            elif end == ";" and _word_before(stripped, a)[0] == "return":
+                function = _c_enclosing_function(stripped, a)
+                if function is None:
+                    hits.add(line_of(a0))  # returned where it cannot be seen
+                elif function not in functions:
+                    new_functions.add(function)
+                continue
             else:
                 word = ""
             if word and word not in names and word not in _C_KEYWORDS:
                 new_names.add(word)
         names |= new_names
+        functions |= new_functions
         spans = []
         for name in new_names:
             pattern = re.compile(
@@ -1821,6 +1944,14 @@ def _c_pid_lines(path, text):
                 r"\b(?!\s*\()")
             spans += [(m.start(), m.end())
                       for m in pattern.finditer(stripped)]
+        for name in new_functions:
+            pattern = re.compile(r"(?<![\w.$#])\b" + re.escape(name) +
+                                 r"\s*\(\s*\)")
+            spans += [(m.start(), m.end())
+                      for m in pattern.finditer(stripped)]
+    with_strings = strip_cpp(text)
+    for m in _C_PROC_SELF_RE.finditer(with_strings):
+        hits.add(with_strings.count("\n", 0, m.start()) + 1)
     return hits
 
 
@@ -1917,7 +2048,9 @@ def check_pid_ports(files, read, exemptions=None):
                 problems.append(f"{path}{loc}: cannot parse test source: "
                                 f"{getattr(exc, 'msg', exc)}")
                 continue
-            hits = _py_pid_lines(tree)
+            # Every pid source names a _PID_HINT_RE word.
+            hits = (_py_pid_lines(tree) if _PID_HINT_RE.search(text)
+                    else set())
         elif not _PID_HINT_RE.search(text):
             continue
         elif path.endswith(SHELL_SUFFIXES):
@@ -2162,8 +2295,8 @@ def main():
     print(
         f"testing-rules: {stats['perf']} perf target(s) host-qualified, "
         f"{stats['e2e']} e2e/soak target(s) preserve failure artifacts, "
-        f"{test_sources} test source(s) compute no number from a process "
-        f"id, "
+        f"{test_sources} test source(s) hold no pid arithmetic of the "
+        f"shapes it reads, "
         f"{opt_outs} sanitizer opt-out(s) give their reason"
     )
     return 0
