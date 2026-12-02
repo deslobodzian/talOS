@@ -485,11 +485,14 @@ CI policy:
 What each job runs, and on which trigger, is in
 [`.github/workflows/`](../.github/workflows/); this file does not restate it.
 
+CI's test steps restore a Bazel disk cache saved by runs on `main` and
+pass no `--nocache_test_results`, so a test not tagged `external` whose
+inputs match a result in that cache reports `(cached) PASSED` without
+running; `tools/prepush.sh` passes the flag and runs every test.
 A workstation run misses what only CI's conditions expose: a clean checkout
 with no untracked or uncommitted file, every tracked file read-only (a test
 that copies a source with its mode and then writes the copy fails there;
-copy contents, `shutil.copyfile`), test results never cached from an
-earlier run, and no host package headers: Bazel's autodetected toolchain
+copy contents, `shutil.copyfile`), and no host package headers: Bazel's autodetected toolchain
 searches `/usr/include`, so an include that no declared dependency provides
 compiles against a workstation's installed package and fails in CI
 (`tools/check_host_includes.py`, which CI's Linux job runs after its
