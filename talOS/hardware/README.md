@@ -753,7 +753,13 @@ and retry on the next fresh command; three consecutive global failures latch a
 fault. A
 disabled-to-enabled transition or successful disabled reconfiguration
 (including an identical push) clears the latch. An identical enabled push
-does not clear a fault. A transient status failure requires a fresh valid
+does not clear a fault. A failed configuration (a configure that fails, or
+a changed configuration `Gateway::Reconfigure` refuses as invalid;
+`BeginReconfigure`, the bridge's path, refuses an invalid one without a
+fault) is a fault of its own, kept apart from the latch: no enable clears
+it, whether or not the latch had tripped before, and only a configuration
+in force again does, a successful configure or, after a refused change,
+an identical disabled push of the configuration still in force. A transient status failure requires a fresh valid
 command after recovery.
 
 Outside pending asynchronous configuration, each `Tick` polls

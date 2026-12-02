@@ -106,7 +106,7 @@ Gateway::Gateway(Config config, Backend& backend, uint64_t boot_id)
   state_.epoch = 1;
   PlaceConfiguredDevices(state_, config_);
   configured_ = backend_.Configure(config_);
-  fault_ = !configured_;
+  configuration_fault_ = !configured_;
   if (!configured_) config_error_ = backend_.last_config_error();
   backend_.Neutral();
   unavailable_.clear();
@@ -121,7 +121,7 @@ Gateway::Gateway(Backend& backend, uint64_t boot_id) : backend_{backend} {
   state_.boot_id = boot_id;
   state_.epoch = 1;
   configured_ = false;
-  fault_ = false;
+  configuration_fault_ = false;
   backend_.Neutral();
 }
 bool Gateway::Reconfigure(const Config& config) {
@@ -129,8 +129,8 @@ bool Gateway::Reconfigure(const Config& config) {
   // Repeated pushes never touch devices, including after a restart enabled
   // and while a restore's worker owns the devices it restores.
   if (configured_ && config == config_) {
-    if (enabled_ && fault_) return false;
-    fault_ = false;
+    if (enabled_ && faulted()) return false;
+    configuration_fault_ = false;
     consecutive_apply_failures_ = 0;
     config_error_.reset();
     return true;
@@ -141,7 +141,7 @@ bool Gateway::Reconfigure(const Config& config) {
     return false;
   }
   if (!IsValid(config) || !CheckCeilingsInto(config, {})) {
-    fault_ = true;
+    configuration_fault_ = true;
     return false;
   }
   // Neutralize outputs BEFORE changing devices so no stale setpoint survives
@@ -149,7 +149,7 @@ bool Gateway::Reconfigure(const Config& config) {
   backend_.Neutral();
   if (!backend_.Configure(config)) {
     configured_ = false;
-    fault_ = true;
+    configuration_fault_ = true;
     config_error_ = backend_.last_config_error();
     backend_.Neutral();
     return false;
@@ -181,7 +181,7 @@ void Gateway::CommitConfiguration(const Config& config) {
   state_.config_id = TryConfigurationId(config_);
   PlaceConfiguredDevices(state_, config_);
   configured_ = true;
-  fault_ = false;
+  configuration_fault_ = false;
   consecutive_apply_failures_ = 0;
   config_error_.reset();
   unavailable_.clear();
@@ -294,7 +294,7 @@ bool Gateway::ApplyMotors(std::span<const MotorRequest> requests) {
 
 void Gateway::FailApply() {
   ++state_.counters.apply_failure_count;
-  fault_ = ++consecutive_apply_failures_ >= kConsecutiveApplyFailureLimit;
+  ++consecutive_apply_failures_;
   Invalidate();
 }
 
@@ -624,7 +624,7 @@ void Gateway::Tick(uint64_t now, bool enabled) {
     if (status == Backend::ConfigureStatus::kDone) {
       CommitConfiguration(pending_config_);
     } else {
-      fault_ = true;
+      configuration_fault_ = true;
       config_error_ = backend_.last_config_error();
       backend_.Neutral();
     }
@@ -635,9 +635,15 @@ void Gateway::Tick(uint64_t now, bool enabled) {
   const uint8_t buses = state_.health.can_bus_count;
   const uint8_t bus_index = state_.health.can_bus_index;
   if (enabled != enabled_) {
+    // An enable clears a fault only when its one cause is the apply-failure
+    // latch of the configuration in force (a successful configure restarts
+    // the count), so an enable retries that configuration's outputs. It
+    // resets the count and nothing else: a failed configuration's fault
+    // (configuration_fault_) survives every enable, and only a configuration
+    // in force again clears it (CommitConfiguration, or an identical push of
+    // the one still in force).
     if (enabled && !enabled_ &&
         consecutive_apply_failures_ >= kConsecutiveApplyFailureLimit) {
-      fault_ = false;
       consecutive_apply_failures_ = 0;
     }
     enabled_ = enabled;
@@ -669,8 +675,8 @@ void Gateway::Tick(uint64_t now, bool enabled) {
   // A watchdog stop is not a one-shot: with no accepted command in force,
   // refresh neutral every tick (as disabled/fault do) so a dropped neutral is
   // retried until a fresh command supersedes it.
-  if (!active_ || !enabled_ || !config_.commissioned || fault_ || !healthy_ ||
-      !configured_) {
+  if (!active_ || !enabled_ || !config_.commissioned || faulted() ||
+      !healthy_ || !configured_) {
     backend_.Neutral();
   }
 }
@@ -712,12 +718,12 @@ bool Gateway::Accept(const Command& c, uint64_t sequence, uint64_t now) {
     }
     return false;
   }
-  if (fault_ || configuring_ || !healthy_ || mismatched) {
+  if (faulted() || configuring_ || !healthy_ || mismatched) {
     // During total loss, a latched fault, or an in-progress configure every
     // node flushes neutral (the State carries the hardware fault or
     // unconfigured flags) and the bridge forwards the merge with that state's
     // own epoch: refusing that is the gate working too.
-    const bool loss_neutral = (!healthy_ || fault_ || configuring_) &&
+    const bool loss_neutral = (!healthy_ || faulted() || configuring_) &&
                               !mismatched && DrivesNothing(c, config_);
     if (!superseded_neutral && !loss_neutral) {
       ++state_.counters.rejected_command_count;
@@ -847,7 +853,7 @@ State Gateway::snapshot() const {
   s.flags = (configured_ && config_.commissioned ? kConfigured : 0u) |
             (configured_ && enabled_ ? kEnabled : 0u) |
             (active_ ? kCommandActive : 0u) |
-            (fault_ || (!healthy_ && configured_) ? kHardwareFault : 0u);
+            (faulted() || (!healthy_ && configured_) ? kHardwareFault : 0u);
   return s;
 }
 }  // namespace talos::hardware

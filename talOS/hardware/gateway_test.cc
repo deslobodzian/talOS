@@ -2318,7 +2318,7 @@ TEST(Gateway, NeutralRefusedDuringTotalLossIsNotARejection) {
 }
 
 // While enabled and faulted (e.g. after consecutive global apply failures
-// latch fault_), State carries kHardwareFault, so every node flushes neutral
+// latch a fault), State carries kHardwareFault, so every node flushes neutral
 // and the bridge forwards that merge with the fault's epoch. Refusing those
 // current neutrals is the gate working and must not inflate
 // rejected_command_count; a driving or misidentified command still counts.
@@ -2830,6 +2830,93 @@ TEST(Gateway, IdenticalEnabledConfigPreservesLatchedApplyFault) {
     g.Tick(5000, true);
     EXPECT_FALSE(g.snapshot().flags & kHardwareFault);
     EXPECT_TRUE(g.Accept(Request(g), seq++, 5000));
+  }
+}
+// REQ-SAFE-23: an enable clears only the apply-failure latch. The fault of a
+// failed configuration (refused as invalid, a failed Configure, or a failed
+// asynchronous configure) survives it, whether or not the latch had tripped
+// under the configuration before: the State keeps kHardwareFault and no
+// command drives. Only a configuration in force again clears it: an identical
+// push of the one still in force after a refused change, or a successful
+// configure, which also clears the latch with no failure between (kNone).
+TEST(Gateway, AnEnableKeepsTheFaultOfAFailedConfiguration) {
+  enum class Failure { kNone, kInvalid, kConfigure, kAsyncConfigure };
+  constexpr uint32_t kLimit = Gateway::kConsecutiveApplyFailureLimit;
+  for (const auto failure : {Failure::kNone, Failure::kInvalid,
+                             Failure::kConfigure, Failure::kAsyncConfigure}) {
+    for (const bool latched : {true, false}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "failure " << static_cast<int>(failure) << " latched "
+                   << latched);
+      FakeBackend backend;
+      const auto config = SwerveConfig(true);
+      Gateway g{config, backend, 1};
+      g.Tick(1000, true);
+      uint64_t sequence = 0;
+      if (latched) {
+        backend.apply_ok = false;
+        for (uint32_t i = 0; i < kLimit; ++i) {
+          EXPECT_FALSE(g.Accept(Request(g), ++sequence, 1000));
+        }
+        ASSERT_TRUE(g.snapshot().flags & kHardwareFault);
+        backend.apply_ok = true;
+      }
+      g.Tick(2000, false);
+      auto changed = config;
+      changed.motors[0].slots[0].p = 1;
+      switch (failure) {
+        case Failure::kNone:
+          ASSERT_TRUE(g.Reconfigure(changed));
+          break;
+        case Failure::kInvalid:
+          changed.motors[0].stator_limit_a = 150.0;
+          ASSERT_FALSE(g.Reconfigure(changed));
+          break;
+        case Failure::kConfigure:
+          backend.configure_ok = false;
+          ASSERT_FALSE(g.Reconfigure(changed));
+          break;
+        case Failure::kAsyncConfigure:
+          backend.configure_ok = false;
+          ASSERT_TRUE(g.BeginReconfigure(changed));
+          g.Tick(2500, false);
+          ASSERT_FALSE(g.configuring());
+          break;
+      }
+      backend.configure_ok = true;
+      g.Tick(3000, true);
+      const auto state = g.snapshot();
+      const int applied = backend.applied;
+      if (failure == Failure::kNone) {
+        EXPECT_FALSE(state.flags & kHardwareFault);
+        EXPECT_TRUE(g.Accept(Request(g), ++sequence, 3000));
+        continue;
+      }
+      EXPECT_TRUE(state.flags & kHardwareFault);
+      // A refused change leaves the configuration in force; a failed
+      // configure leaves none. Either way the State still names the
+      // configuration last in force.
+      EXPECT_EQ(g.configured(), failure == Failure::kInvalid);
+      EXPECT_EQ((state.flags & kConfigured) != 0u,
+                failure == Failure::kInvalid);
+      EXPECT_EQ(state.config_id, ConfigurationId(config));
+      EXPECT_FALSE(g.Accept(Request(g), ++sequence, 3000));
+      EXPECT_FALSE(g.snapshot().flags & kCommandActive);
+      EXPECT_EQ(backend.applied, applied);
+      // Enabled, the configuration last in force is refused: faulted when it
+      // is still in force, a change when it is not.
+      EXPECT_FALSE(g.Reconfigure(config));
+      EXPECT_TRUE(g.snapshot().flags & kHardwareFault);
+      g.Tick(4000, false);
+      const int configures = backend.configure_calls;
+      ASSERT_TRUE(g.Reconfigure(config));
+      // Still in force after a refused change: no device traffic.
+      EXPECT_EQ(backend.configure_calls,
+                configures + (failure == Failure::kInvalid ? 0 : 1));
+      g.Tick(5000, true);
+      EXPECT_FALSE(g.snapshot().flags & kHardwareFault);
+      EXPECT_TRUE(g.Accept(Request(g), ++sequence, 5000));
+    }
   }
 }
 // REQ-CONTRACT-02

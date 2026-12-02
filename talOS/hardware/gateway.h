@@ -161,7 +161,11 @@ class Gateway {
   //   restore in progress.
   // - Identical pushes succeed even while enabled (unless faulted) or while a
   //   device restore runs, without device traffic or an epoch change, and
-  //   clear the apply-failure latch.
+  //   clear the fault: the apply-failure latch, and a refused change's
+  //   configuration fault (the configuration pushed again is still in
+  //   force).
+  // - A refused (invalid) or failed change raises a hardware fault that no
+  //   enable clears: only a configuration in force again does.
   // - Neutralizes outputs via Backend::Neutral() BEFORE Backend::Configure()
   //   so no stale setpoint survives a device change; a successful change
   //   invalidates outstanding commands by advancing the epoch.
@@ -173,7 +177,9 @@ class Gateway {
   // genuine disabled-side change blocks.
   bool Reconfigure(const Config& config);
   // Nonblocking configuration path used by Endpoint. Completion is polled on
-  // Tick; no backend reads or writes race device construction.
+  // Tick; no backend reads or writes race device construction. It refuses
+  // an invalid configuration without a fault; a configure that fails raises
+  // Reconfigure's configuration fault.
   bool BeginReconfigure(const Config& config);
   bool configuring() const { return configuring_; }
   void Tick(uint64_t now_us, bool driver_station_enabled);
@@ -191,7 +197,8 @@ class Gateway {
   // (Apply/ApplyOutputs false, every motor failing, or a failed motor the
   // unavailable set cannot hold: IsolateFailedMotors) invalidate commands and
   // retry until the consecutive limit; re-enabling or any successful
-  // Reconfigure clears the apply-failure latch.
+  // Reconfigure clears the apply-failure latch; re-enabling clears no other
+  // fault (a failed configuration's: Reconfigure).
   bool Accept(const Command& command, uint64_t sequence, uint64_t now_us);
   // A command frame whose payload Decode refused (Endpoint::Tick): counted in
   // rejected_command_count like a command Accept refuses; nothing else
@@ -295,7 +302,16 @@ class Gateway {
   Config config_;
   Backend& backend_;
   State state_{};
-  bool configured_{false}, enabled_{false}, active_{false}, fault_{false};
+  // A hardware fault has two causes, each kept on its own so that clearing
+  // one never clears the other: the last configuration failed (refused as
+  // invalid, or its Configure failed), and kConsecutiveApplyFailureLimit
+  // consecutive global apply failures under the configuration in force.
+  bool faulted() const {
+    return configuration_fault_ ||
+           consecutive_apply_failures_ >= kConsecutiveApplyFailureLimit;
+  }
+  bool configured_{false}, enabled_{false}, active_{false};
+  bool configuration_fault_{false};
   bool have_sequence_{false};
   bool healthy_{false};
   bool restoring_{false};
