@@ -231,6 +231,15 @@ class PrepushTest(unittest.TestCase):
         self.git("add", "tools")
         self.git("commit", "-qm", "sanitizer lane")
 
+    def push_origin_main(self, ref):
+        """Points origin/main, in a bare remote made on first use, at ref."""
+        remote = os.path.join(self.tmp, "remote.git")
+        if not os.path.exists(remote):
+            self.git("init", "-q", "--bare", remote)
+            self.git("remote", "add", "origin", remote)
+        self.git("push", "-q", "-f", "origin", f"{ref}:refs/heads/main")
+        self.git("fetch", "-q", "origin")
+
     def full_calls(self):
         """The runs the rio and lane stubs recorded since the last call."""
         if not os.path.exists(self.full_log):
@@ -724,8 +733,17 @@ class PrepushTest(unittest.TestCase):
             self.assertIn(f"prepush: {lane} SKIPPED (this commit has no "
                           "tools/sanitizer_lane.sh", out)
 
-        # An older commit than the tool, checked by --ref: nothing to run.
+        # An older commit than the tool, checked by --ref, with no
+        # origin/main: nothing shows it shares history with the tool's.
         self.add_sanitizer_lane()
+        status, out, _ = self.prepush("--ref", old, "--full", "--skip-studio")
+        self.assertEqual(status, 1, out)
+        self.assertIn("prepush: tsan SKIPPED (this commit has no "
+                      "tools/sanitizer_lane.sh, and with no origin/main "
+                      "nothing shows it predates the tool)", out)
+
+        # Sharing history with origin/main, it predates the tool.
+        self.push_origin_main("HEAD")
         status, out, _ = self.prepush("--ref", old, "--full", "--skip-studio")
         self.assertEqual(status, 0, out)
         self.assertIn("prepush: tsan skipped", out)
@@ -753,11 +771,7 @@ class PrepushTest(unittest.TestCase):
 
         # And a commit with no history of the tool and none shared with
         # origin/main, which has it: nothing shows it predates the tool.
-        remote = os.path.join(self.tmp, "remote.git")
-        self.git("init", "-q", "--bare", remote)
-        self.git("remote", "add", "origin", remote)
-        self.git("push", "-q", "origin", "has_lints:refs/heads/main")
-        self.git("fetch", "-q", "origin")
+        self.push_origin_main("has_lints")
         self.git("checkout", "-q", "--orphan", "unrelated")
         self.git("rm", "-q", "--cached", "tools/source_lints.sh")
         self.git("commit", "-qm", "unrelated root")
@@ -789,6 +803,8 @@ class PrepushTest(unittest.TestCase):
         self.assertEqual(status, 0, out)
         self.assertIn("prepush: scaffold-robot_repo ok", out)
 
+        # Sharing history with origin/main, from before the two examples.
+        self.push_origin_main(f"{old}~2")
         status, out, _ = self.prepush("--ref", old, "--skip-gradle",
                                       "--skip-studio")
         self.assertEqual(status, 0, out)

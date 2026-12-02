@@ -76,9 +76,9 @@
 # test_rio_in_the_loop.py, sanitizer_lane.sh) has that
 # step SKIPPED, unless --ref names another commit than the checkout's HEAD,
 # the upstream it goes to (if any) lacks the tool too, none of its ancestors
-# had it, and it shares history with origin/main when that exists: then it
-# predates the tool, and the line says `skipped`, which does not fail the
-# run.
+# had it, and it shares history with origin/main: then it predates the
+# tool, and the line says `skipped`, which does not fail the run; without
+# origin/main the step is SKIPPED.
 #
 # The worktree is ${TMPDIR:-/tmp}/talos-prepush-<uid>, a fixed path so that
 # every run reuses one Bazel output base; it is removed on exit, interrupt
@@ -308,22 +308,26 @@ fi
 # no_tool NAME PATH: the commit has no PATH, the tool step NAME runs. It
 # predates the tool, nothing to run and not a failure, only when it is
 # checked by --ref as another commit than the checkout's HEAD, the upstream
-# it goes to (if any) lacks PATH too, no ancestor of it ever had PATH, and,
-# when origin/main exists, it shares history with origin/main (whose merge
-# base with it, an ancestor, then lacks PATH too); a commit that deletes or
-# renames the tool, on a branch with an upstream or not, would otherwise
-# pass with the step unrun.
+# it goes to (if any) lacks PATH too, no ancestor of it ever had PATH, and
+# it shares history with origin/main (whose merge base with it, an
+# ancestor, then lacks PATH too); a commit that deletes or renames the
+# tool, on a branch with an upstream or not, or one of an unrelated
+# history, would otherwise pass with the step unrun. Without origin/main
+# nothing shows that the commit shares the tool's history, so the step
+# fails.
 head="$(git -C "$repo" rev-parse --verify --quiet HEAD)"
 no_tool() {
   local had
-  if [ "$commit" != "$head" ] &&
-      { [ -z "$upstream" ] ||
-        ! git -C "$repo" cat-file -e "$upstream:$2" 2>/dev/null; } &&
-      had="$(git -C "$repo" rev-list -1 --full-history "$commit" -- "$2")" &&
-      [ -z "$had" ] &&
-      { ! git -C "$repo" rev-parse --verify --quiet refs/remotes/origin/main >/dev/null ||
-        git -C "$repo" merge-base refs/remotes/origin/main "$commit" >/dev/null 2>&1; }; then
+  if [ "$commit" = "$head" ] ||
+      { [ -n "$upstream" ] &&
+        git -C "$repo" cat-file -e "$upstream:$2" 2>/dev/null; } ||
+      ! had="$(git -C "$repo" rev-list -1 --full-history "$commit" -- "$2")" ||
+      [ -n "$had" ]; then
+    skip "$1" "this commit has no $2"
+  elif git -C "$repo" merge-base refs/remotes/origin/main "$commit" >/dev/null 2>&1; then
     report "$1 skipped (this commit, older than the tool, has no $2)"
+  elif ! git -C "$repo" rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+    skip "$1" "this commit has no $2, and with no origin/main nothing shows it predates the tool"
   else
     skip "$1" "this commit has no $2"
   fi
