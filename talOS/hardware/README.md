@@ -1259,7 +1259,7 @@ python3 tools/test_rio_in_the_loop.py            # sim_gateway at the RoboRIO en
 python3 tools/test_rio_in_the_loop.py --wpilib   # this program, under WPILib simulation
 ```
 
-Each mode drives the module for two seconds, checks from the gateway's exit
+Each mode drives the module, checks from the gateway's exit
 summary that its drive wheel turned and that it ended neutral once the
 target, node and bridge had stopped, and replays the node's log. The
 summary reports the first motor by logical id, so these runs use
@@ -1267,8 +1267,17 @@ summary reports the first motor by logical id, so these runs use
 from that file's `[robot]` tables and `swerve_module` entry; devices, CAN
 ids and buses unchanged). `--wpilib` swaps `sim_gateway` for
 `./gradlew simulateNative` in `controller_processor/rio/` and makes the same
-assertions, because both run the same `talos::hardware::Gateway`, then runs
-two more scenarios: with the Driver Station never enabled, the module must
+assertions, because both run the same `talos::hardware::Gateway`. Its drive
+target holds four seconds, and its Driver Station schedule
+(`TALOS_SIM_DS_SCHEDULE`) disables three seconds after the configuration
+push, while the wheel is driven; read from the program's States at a relay
+in front of the bridge, the State of the tick that observed the disable
+(the first disabled packet's `mode_since_us`) and every State for 500 ms
+after it must show the gateway disabled with no command in force and no
+command taken, every output must read neutral from four status periods
+later, and every driving command that reached the program after the
+disable must be counted rejected. It then runs two more scenarios: with
+the Driver Station never enabled, the module must
 not move at all, and the program, configured and offered the node's
 commands, must take none (no State shows it enabled or a command in force,
 and its last accepted command sequence never moves: the node flushes only

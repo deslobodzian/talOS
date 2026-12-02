@@ -179,6 +179,74 @@ class NeverEnabledJudgmentTest(unittest.TestCase):
                 [gate_state(1, 5, rio.FLAG_CONFIGURED)], [(2, 1), (4, 2)])
 
 
+class DisableWhileDrivenJudgmentTest(unittest.TestCase):
+    DRIVING = rio.FLAG_CONFIGURED | rio.FLAG_ENABLED | rio.FLAG_COMMAND_ACTIVE
+    TURNING = ((1, True, 10.0, 1.2),)
+    STOPPED = ((1, True, 0.0, 0.0),)
+
+    def run_judge(self, after, late_command=False, rejected=1,
+                  before_flags=None):
+        # States every 5 ms; the Driver Station disables at 20 ms, observed
+        # by the tick whose State (sequence 5) is sampled at 21 ms.
+        ds_enabled = rio.DS_ATTACHED | rio.DS_ENABLED
+        driver_station = [
+            {"arrival": 1, "sample_us": 0, "mode_since_us": 1, "boot": 7,
+             "flags": ds_enabled},
+            {"arrival": 9, "sample_us": 20_000, "mode_since_us": 20_000,
+             "boot": 7, "flags": rio.DS_ATTACHED}]
+        before_flags = self.DRIVING if before_flags is None else before_flags
+        states = [gate_state(n, n * 2, before_flags, last_command=3,
+                             sample_us=n * 5_000 - 4_000,
+                             motors=self.TURNING) for n in range(1, 5)]
+        states += after
+        commands = {3: (1_000, [(1, 1)]), 4: (16_000, [(1, 1)])}
+        arrivals = [(3, 3)] + ([(11, 4)] if late_command else [])
+        states[-1] = dict(states[-1], rejected=rejected)
+        return rio.judge_disable(states, commands, arrivals, driver_station,
+                                 status_hz=200)
+
+    def neutral_after(self, flags=0, last_command=3, volts=0.0, count=6):
+        # Sequence 5 on, sampled from 21 ms; settled from 41 ms.
+        return [gate_state(n, n * 2, rio.FLAG_CONFIGURED | flags,
+                           last_command=last_command,
+                           sample_us=n * 5_000 - 4_000,
+                           motors=((1, True, 0.0, volts if n > 5 else 0.0),))
+                for n in range(5, 5 + count)]
+
+    # REQ-DEV-06, REQ-SAFE-18: a disable while driven stops the RoboRIO
+    # program on the tick that observed it, and every output reads neutral
+    # once the voltage signal has settled.
+    def test_a_program_that_stops_on_the_disable_passes(self):
+        measured = self.run_judge(self.neutral_after(), late_command=True)
+        self.assertEqual(measured["stop_after_disable_us"], 1_000)
+        self.assertEqual(measured["late_driving_commands"], 1)
+
+    # REQ-DEV-06, REQ-SAFE-18: the readings of a program that ignores its
+    # Driver Station's disable each fail the run.
+    def test_a_program_ignoring_the_disable_fails(self):
+        for label, after, late, rejected in (
+                ("still enabled",
+                 self.neutral_after(flags=rio.FLAG_ENABLED), False, 1),
+                ("command kept", self.neutral_after(
+                    flags=rio.FLAG_COMMAND_ACTIVE), False, 1),
+                ("command taken",
+                 self.neutral_after(last_command=4), False, 1),
+                ("output driven", self.neutral_after(volts=1.2), False, 1),
+                ("late command not counted",
+                 self.neutral_after(), True, 0)):
+            with self.subTest(label=label), \
+                    self.assertRaises(RuntimeError):
+                self.run_judge(after, late_command=late, rejected=rejected)
+
+    # REQ-DEV-06: a disable that came before the wheel was driven proves
+    # nothing about stopping it.
+    def test_needs_the_wheel_driven_at_the_disable(self):
+        with self.assertRaisesRegex(RuntimeError, "while the wheel was"):
+            self.run_judge(self.neutral_after(),
+                           before_flags=rio.FLAG_CONFIGURED |
+                           rio.FLAG_ENABLED)
+
+
 class NothingRestoredTest(unittest.TestCase):
     def test_refuses_a_program_that_restored_a_configuration(self):
         saved = Path("talos_config.bin")
