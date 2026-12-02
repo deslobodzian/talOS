@@ -2043,10 +2043,9 @@ can_id = 1
     EXPECT_EQ(described.sources[9].flags & kNonLatestMask,
               introspect::naming::kSourceFlagExternal);
 
-    // REQ-SAFE-14: LintGraph must still identify the node as an explicit Driver
-    // Station reader (not masked by the observer on the same topic) and flag
-    // the unarmed teleop lane (not masked by the armed sender on the same
-    // topic).
+    // LintGraph must still identify the node as an explicit Driver Station
+    // reader (not masked by the observer on the same topic) and flag the
+    // unarmed teleop lane (not masked by the armed sender on the same topic).
     const std::vector<introspect::naming::NodeShape> graph = {
         {"hardware_node",
          "//talOS/bridge:hardware_node",
