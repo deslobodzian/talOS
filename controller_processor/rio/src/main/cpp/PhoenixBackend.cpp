@@ -238,15 +238,15 @@ frc::DCMotor MakeSimDcMotor(const hw::MotorConfig& m) {
 // The slowest a master's output status signal may run under a Phoenix
 // Follower ("no slower than 20 Hz", controls/Follower.hpp).
 constexpr double kFollowerSignalMinHz = 20.0;
-// RioLog kMessage indices (rate-limit keys) of this file's lines; Robot.cpp
-// uses 1 to 6, LoopConsole 9 to 12. A licence refusal's line is keyed by its
-// motor (16 to 31),
-// so the logger coalesces no motor's line into another's.
-constexpr uint16_t kConfigureFailedMessage = 0;
-constexpr uint16_t kCanBusReaderMessage = 8;
-constexpr uint16_t kRestoreFailedMessage = 13;
-constexpr uint16_t kProLicenceRefusedMessage = 16;
-static_assert(kProLicenceRefusedMessage + hw::kMaxMotors <= 32);
+// RioLog kMessage indices (rate-limit keys) of this file's lines: RioMessage
+// (RioLog.h). A licence refusal's line is keyed by its motor, so the logger
+// coalesces no motor's line into another's.
+using talos::rio::kCanBusReaderMessage;
+using talos::rio::kConfigureFailedMessage;
+using talos::rio::kProLicenceRefusedMessage;
+using talos::rio::kRestoreFailedMessage;
+static_assert(kProLicenceRefusedMessage + hw::kMaxMotors <=
+              talos::rio::kRioMessageEnd);
 
 // One CAN bus's status, utilization from 0 to 1 (the unit of State's
 // CanBusSample::utilization_frac) and its controller's counters: the

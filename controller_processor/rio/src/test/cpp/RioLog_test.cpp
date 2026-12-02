@@ -633,16 +633,16 @@ TEST(RioLog, ClosePhaseAndCoalesceGuardBackwardClock) {
 // after its failure. Because RioLog's logger thread drains every 20 ms, the
 // first failing line's 1 s rate-limit window can open up to 20 ms after the
 // failure, so the recovery line arrives while that window is still open. With
-// its own RioLog kMessage key (Robot.cpp's kSocketSendRecoveredMessage = 14,
-// distinct from kSocketSendMessage = 6), recovery emits immediately and intact
-// even when a second failing spell starts right after it; sharing one key
-// coalesces or overwrites and drops the recovery line.
+// its own RioLog kMessage key (kSocketSendRecoveredMessage, distinct from
+// kSocketSendMessage), recovery emits immediately and intact even when a
+// second failing spell starts right after it; sharing one key coalesces or
+// overwrites and drops the recovery line.
 // REQ-OPS-28
 TEST(RioLog, SocketSendRecoveryOnOwnKeySurvivesDelayedDrainAndNextFailure) {
   using talos::protocol::UdpStatus;
+  using talos::rio::kSocketSendMessage;
+  using talos::rio::kSocketSendRecoveredMessage;
   using talos::rio::SocketRetry;
-  constexpr uint16_t kSocketSendMessage = 6;
-  constexpr uint16_t kSocketSendRecoveredMessage = 14;
   static_assert(kSocketSendRecoveredMessage != kSocketSendMessage);
 
   std::vector<std::string> lines;

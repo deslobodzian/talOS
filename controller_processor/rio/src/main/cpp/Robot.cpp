@@ -63,12 +63,6 @@ constexpr const char* kConfigPath = "/home/lvuser/talos_config.bin";
 constexpr const char* kConfigPath = "talos_config.bin";
 #endif
 
-// RioLog kMessage index (rate-limit key) of this file's persistence report;
-// 1, 3 to 6 and 14 are SocketLinkTick.h's, 0, 7, 8, 13 and 16 to 31 are
-// PhoenixBackend's (configure failure, CAN bus status, CAN bus reader, restore
-// failure, licence refusals), and 9 to 12 are LoopConsole's.
-constexpr uint16_t kPersistMessage = 2;
-
 // The loop watchdog's SCHED_FIFO priority: above the loop thread's, so it
 // preempts a loop that never sleeps. It is also above the kernel's interrupt
 // threads (kIrqThreadPriority), which it delays on its CPU only for the length
@@ -493,7 +487,7 @@ void Robot::StartCompetition() {
 
     if (persister.Tick(
             !(gateway_->snapshot().flags & talos::hardware::kEnabled)) > 0) {
-      talos::rio::ReportRioMessage(*log_, kPersistMessage,
+      talos::rio::ReportRioMessage(*log_, talos::rio::kPersistMessage,
                                    "cannot persist hardware configuration");
     }
 
@@ -537,7 +531,7 @@ void Robot::StartCompetition() {
   // still waiting for a disabled tick is saved too: the loop has stopped.
   persister.Stop();
   if (persister.Tick(false) > 0) {
-    talos::rio::ReportRioMessage(*log_, kPersistMessage,
+    talos::rio::ReportRioMessage(*log_, talos::rio::kPersistMessage,
                                  "cannot persist hardware configuration");
   }
 

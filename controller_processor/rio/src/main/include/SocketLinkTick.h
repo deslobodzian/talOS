@@ -16,18 +16,8 @@
 
 namespace talos::rio {
 
-// RioLog kMessage indices (rate-limit keys) for socket-link reports in
-// Robot.cpp; 2 is Robot.cpp's kPersistMessage, 0, 7, 8, 13 and 16 to 31 are
-// PhoenixBackend's (configure failure, CAN bus status, CAN bus reader, restore
-// failure, licence refusals), and 9 to 12 are LoopConsole's.
-inline constexpr uint16_t kSocketMessage = 1;
-inline constexpr uint16_t kSocketOpenMessage = 3;
-inline constexpr uint16_t kSocketLostMessage = 4;
-inline constexpr uint16_t kSocketReplacedMessage = 5;
-inline constexpr uint16_t kSocketSendMessage = 6;
-inline constexpr uint16_t kSocketSendRecoveredMessage = 14;
-
-inline void ReportRioMessage(RioLog& log, uint16_t index,
+// Posts a kMessage line keyed by `index` (RioMessage, RioLog.h).
+inline void ReportRioMessage(RioLog& log, RioMessage index,
                              std::string_view text) {
   LogEvent event;
   event.index = index;
