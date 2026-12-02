@@ -4,8 +4,8 @@ REQ-DEV-33 (RULES.md 4): an agent's commit that sets or changes `commissioned`,
 changes a CAN id or bus (including via table header swaps, multiline/inline
 tables, or unicode-escaped keys), re-points `include` or subsystem config
 paths/defaults, or introduces unparseable TOML in a robot config fails;
-the same change in an example, or by a person's commit carrying
-`Commissioned-By: <name>`, passes.
+the same change in an example no robot config points at, or by a person's
+commit carrying `Commissioned-By: <name>`, passes.
 """
 
 import io
@@ -715,6 +715,74 @@ class CheckCommissioningTest(unittest.TestCase):
                 found = check_commissioning.check(seeded)
                 self.assertEqual(len(found), 1, found)
                 self.assertIn(expected, found[0])
+
+    # REQ-DEV-33, RULES.md 4: the robot launches whatever its configs
+    # reach, so a file under an exempt directory that a robot config points
+    # at, directly, through another reached file or through a symlink, is a
+    # robot config: an edit to its CAN id fails, even one meant only for
+    # the example, and so does re-pointing a symlink on the way.
+    def test_exempt_file_a_robot_config_points_at_is_guarded(self):
+        robot = "bench/main_processor/configuration/robot.toml"
+        up = "../../../examples/"
+        motor = "examples/robot/subsystems/motor.toml"
+        hop = "examples/robot/subsystems/hop.toml"
+        cases = (
+            ("one hop", "robot/subsystems/motor.toml", {}, ()),
+            ("two hops", "robot/subsystems/hop.toml",
+             {hop: '[subsystem]\nname = "motor"\ndefaults = "motor.toml"\n'},
+             ()),
+            ("a file symlink", "robot/subsystems/link.toml", {},
+             (("examples/robot/subsystems/link.toml", "motor.toml"),)),
+            ("a directory symlink", "linked/subsystems/motor.toml", {},
+             (("examples/linked", "robot"),)),
+        )
+        for label, pointer, files, links in cases:
+            with self.subTest(case=label):
+                self.git("reset", "--hard", self.base)
+                self.git("clean", "-qfd")
+                self.put(robot, ROBOT + '\n[[subsystems]]\nname = "motor"\n'
+                         f'path = "{up}{pointer}"\n')
+                for path, text in files.items():
+                    self.put(path, text)
+                for link, target in links:
+                    os.symlink(target, os.path.join(self.repo, link))
+                self.commit("bench: use the example motor",
+                            "Commissioned-By: A Person")
+                seeded = self.git("rev-parse", "HEAD").strip()
+                self.put(motor, MOTOR.replace("= 1", "= 4"))
+                self.commit("examples: renumber")
+                found = check_commissioning.check(seeded)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(f"{motor}: changes a CAN id: motors.drive.can_id"
+                              " from 1 to 4", found[0])
+                for link, _ in links:
+                    self.git("reset", "-q", "--hard", seeded)
+                    os.remove(os.path.join(self.repo, link))
+                    os.symlink("elsewhere", os.path.join(self.repo, link))
+                    self.commit("examples: re-point the link")
+                    found = check_commissioning.check(seeded)
+                    self.assertTrue(found)
+                    for line in found:
+                        self.assertIn(f"{link}: non-regular file mode 120000",
+                                      line)
+
+        # The pointer and the edit in one push, without a trailer: each
+        # commit fails, the edit whether it comes with the pointer or after.
+        for together in (True, False):
+            with self.subTest(pointer_with_the_edit=together):
+                self.git("reset", "--hard", self.base)
+                self.git("clean", "-qfd")
+                self.put(robot, ROBOT + '\n[[subsystems]]\nname = "motor"\n'
+                         f'path = "{up}robot/subsystems/motor.toml"\n')
+                if not together:
+                    self.commit("bench: use the example motor")
+                self.put(motor, MOTOR.replace("= 1", "= 4"))
+                self.commit("examples: renumber")
+                found = check_commissioning.check(self.base)
+                self.assertEqual(len(found), 2, found)
+                self.assertIn(f"{robot}: sets a subsystem config pointer",
+                              "\n".join(found))
+                self.assertIn(f"{motor}: changes a CAN id", "\n".join(found))
 
     # REQ-DEV-33: a file no config points at is not a config, whatever it
     # says, so notes and scripts beside a config may mention CAN ids.

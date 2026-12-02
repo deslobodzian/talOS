@@ -52,16 +52,22 @@ exits 2 naming why.
 
 A robot or bench config is any tracked `*.toml` (matched case-insensitively)
 outside an exact-case `examples`, `tests` or `fixtures` directory and outside
-any directory whose name ends in `testdata`, and any file outside those
-directories that such a config, in the commit or one of its parents, points
-at by the loader's rule (its top-level `include`, a `[[subsystems]]` entry's
-`path` or `defaults`, its `[subsystem] defaults`, each relative to the file
-naming it, followed through the files reached), whatever that file's name:
-the loader reads a pointed-at `motor.conf` or `base.inc` as TOML. Examples
-carry placeholder ids (ARCHITECTURE.md "Configuration"), and test fixtures
-are not loaded onto hardware. Any non-exempt tracked symlink (file or directory symlink, with or
-without a `.toml` suffix) also fails closed with `non-regular file mode 120000`,
-since a directory symlink could redirect a config tree into an exempt path.
+any directory whose name ends in `testdata`, and any file that such a config,
+in the commit or one of its parents, points at by the loader's rule (its
+top-level `include`, a `[[subsystems]]` entry's `path` or `defaults`, its
+`[subsystem] defaults`, each relative to the file naming it, followed through
+the files reached and through tracked file and directory symlinks), whatever
+that file's name and wherever it lies: the loader reads a pointed-at
+`motor.conf` or `base.inc` as TOML, and the robot launches with a pointed-at
+example as it is. Examples carry placeholder ids (ARCHITECTURE.md
+"Configuration"), and test fixtures are not loaded onto hardware, so a file
+under those directories that no robot config reaches is exempt; one a robot
+config reaches is not, and an edit meant for the example alone is refused
+there too while the pointer stands. Any non-exempt tracked symlink, and any
+symlink on a reached pointer's way (file or directory symlink, with or
+without a `.toml` suffix), also fails closed with `non-regular file mode
+120000` when a commit changes it, since a directory symlink could redirect a
+config tree into an exempt path.
 
 The override is the person's own: the commit that makes the change carries
 the trailer `Commissioned-By: <name>` (`git commit --trailer
@@ -80,8 +86,8 @@ Accepted bounds:
   suffix (`--config robot.conf`) is not a root, and an absolute pointer or
   one leaving the repository names no tracked file.
 - Any path under exact-case `EXEMPT_DIRECTORIES` (`examples`, `tests`,
-  `fixtures`) or a `*testdata` directory is exempt per REQ-DEV-33, even if real
-  config were placed there.
+  `fixtures`) or a `*testdata` directory that no robot config reaches is
+  exempt per REQ-DEV-33, even if real config were placed there.
 - No diff tells it apart: the trailer vouches for its whole commit, so a
   squash or amend that keeps a person's `Commissioned-By` in its last trailer
   block (the only one read) exempts everything folded into it, whoever wrote
@@ -147,11 +153,12 @@ def is_exempt_path(path):
 
 def is_robot_config(path, reached=frozenset()):
     """Whether a tracked path is a robot or bench config this rule guards:
-    a non-exempt `*.toml`, or a non-exempt file a config points at
-    (`reached`, from `Reach`), whatever its name."""
-    if not (path.lower().endswith(".toml") or path in reached):
-        return False
-    return not is_exempt_path(path)
+    a non-exempt `*.toml`, or a file a robot config points at (`reached`,
+    from `Reach`), whatever its name and wherever it lies: an exempt
+    directory does not exempt a file the robot launches with."""
+    if path in reached:
+        return True
+    return path.lower().endswith(".toml") and not is_exempt_path(path)
 
 
 def pointer_targets(doc, path):
@@ -181,16 +188,52 @@ def pointer_targets(doc, path):
 
 
 class Reach:
-    """The non-`*.toml` files the configs of some revisions point at.
+    """The files the configs of some revisions point at that are not robot
+    configs by name: those without the `*.toml` suffix, those under an
+    exempt directory, and the symlinks on the way.
 
     Every non-exempt tracked `*.toml` of a revision is a root; the files its
-    pointers name (`pointer_targets`), then theirs, are reached. Pointer
-    targets are cached per blob, so each revision costs one `ls-tree`."""
+    pointers name (`pointer_targets`), then theirs, are reached, a pointer
+    through a tracked symlink (file or directory) reaching both the symlink
+    and the file it leads to. Pointer targets are cached per blob, so each
+    revision costs one `ls-tree`."""
+
+    # More symlinks than this on one pointer's way name no file.
+    MAX_LINKS = 40
 
     def __init__(self, pinned):
         self.pinned = pinned
-        self.targets = {}  # blob oid -> pointer targets, None if not TOML
+        self.targets = {}  # (blob oid, directory) -> pointer targets
+        self.link_targets = {}  # symlink blob oid -> its target
         self.by_rev = {}
+
+    def resolve(self, path, tree, links):
+        """The regular file `path` names, following tracked symlinks in it
+        (None if it names none), and the symlinks followed."""
+        via = []
+        for _ in range(self.MAX_LINKS):
+            if path in tree:
+                return path, via
+            parts = path.split("/")
+            for i in range(1, len(parts) + 1):
+                link = "/".join(parts[:i])
+                if link in links:
+                    break
+            else:
+                return None, via
+            via.append(link)
+            oid = links[link]
+            if oid not in self.link_targets:
+                self.link_targets[oid] = git_bytes(
+                    "cat-file", "blob", oid).decode("utf-8", "surrogateescape")
+            target = self.link_targets[oid]
+            if posixpath.isabs(target):
+                return None, via
+            path = posixpath.normpath(posixpath.join(
+                posixpath.dirname(link), target, *parts[i:]))
+            if path == ".." or path.startswith("../"):
+                return None, via
+        return None, via
 
     def blob_targets(self, oid, path):
         key = (oid, posixpath.dirname(path))
@@ -204,11 +247,13 @@ class Reach:
         return self.targets[key]
 
     def of(self, rev):
-        """Non-`*.toml` paths `rev`'s configs reach."""
+        """The paths `rev`'s configs reach that are not robot configs by
+        name."""
         if rev is None:
             return frozenset()
         if rev not in self.by_rev:
             tree = {}
+            links = {}
             raw = git_bytes(*self.pinned, "ls-tree", "-r", "-z",
                             "--full-tree", rev)
             for record in raw.split(b"\0"):
@@ -216,18 +261,23 @@ class Reach:
                     continue
                 meta, path = record.split(b"\t", 1)
                 mode, kind, oid = meta.decode("ascii").split(" ")
+                path = path.decode("utf-8", "surrogateescape")
                 if kind == "blob" and mode in REGULAR_MODES:
-                    tree[path.decode("utf-8", "surrogateescape")] = oid
+                    tree[path] = oid
+                elif kind == "blob" and mode == SYMLINK_MODE:
+                    links[path] = oid
             pending = [p for p in tree if is_robot_config(p)]
             seen = set(pending)
             while pending:
                 path = pending.pop()
                 for target in self.blob_targets(tree[path], path):
-                    if target in tree and target not in seen:
+                    target, via = self.resolve(target, tree, links)
+                    seen.update(via)
+                    if target is not None and target not in seen:
                         seen.add(target)
                         pending.append(target)
             self.by_rev[rev] = frozenset(
-                p for p in seen if not p.lower().endswith(".toml"))
+                p for p in seen if not is_robot_config(p))
         return self.by_rev[rev]
 
     def union(self, revs):
@@ -452,9 +502,9 @@ def compare_merge_guarded(base_map, p1_map, p2_map, merged_map):
 def parse_raw_diff_tree(raw, reached=None):
     """Parse `git diff-tree --no-commit-id -r --no-renames --raw -z
     --no-abbrev` output into {path: (old_entry, new_entry)} for robot configs
-    and non-exempt symlinks. `reached`, called only when a non-exempt file
-    without the `.toml` suffix changed, returns the paths a config points at
-    (`Reach`), which are robot configs too."""
+    and non-exempt symlinks. `reached`, called only when another file
+    changed, returns the paths a config points at that are not robot
+    configs by name (`Reach`), which are robot configs too."""
     tokens = raw.split(b"\0")
     entries = {}
     others = {}
@@ -484,7 +534,7 @@ def parse_raw_diff_tree(raw, reached=None):
                      else (new_mode, new_oid))
         if is_robot_config(path) or (is_symlink and not is_exempt_path(path)):
             entries[path] = (old_entry, new_entry)
-        elif not is_exempt_path(path):
+        else:
             others[path] = (old_entry, new_entry)
     if others and reached is not None:
         pointed_at = reached()
