@@ -8,6 +8,7 @@ already used is refused, and a fixture the template does not match refuses
 the copy. tools/check_robot_repo_scaffold.sh builds and tests what it makes
 of the real fixture, which a Bazel test cannot read (.bazelignore)."""
 
+import datetime
 import io
 import json
 import os
@@ -251,6 +252,55 @@ class NewRobotTest(unittest.TestCase):
         generated[planted] = planted_text
         tags = trace.find_tags(files, lambda p: generated.get(p, ""))
         self.assertIn((planted, 1, "REQ-DEV-23", True), tags)
+
+    # REQ-DEV-23: a robot written at the workspace root passes the
+    # requirement trace on its first commit: new_robot lists its root in
+    # docs/REQUIREMENTS.md's package scope, which the trace requires of every
+    # Bazel package, and every tag of its tests is attached to a test case.
+    def test_generated_robot_passes_the_requirement_trace(self):
+        fixture = ("# Requirements\n\n## Catalogue\n\n## Package scope\n\n"
+                   "| Package | Serves |\n|---|---|\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            work, _, _ = workspace(tmp)
+            docs = os.path.join(work, "docs")
+            if os.path.islink(docs):
+                os.unlink(docs)
+            os.makedirs(docs, exist_ok=True)
+            requirements_path = os.path.join(work, trace.REQUIREMENTS)
+            with open(requirements_path, "w") as f:
+                f.write(fixture)
+            writes, _ = new_robot.plan(work, "my_robot", "gripper", "cpp")
+            generated = {os.path.relpath(path, work): content
+                         for path, _, content in writes}
+            # What the trace reads: the catalogue as new_robot leaves it.
+            requirements = generated.get(trace.REQUIREMENTS, fixture)
+            # A catalogue row for every ID the generated tests tag, so only
+            # the robot's scope and its tags' attachment are judged.
+            ids = sorted({req_id for path, content in generated.items()
+                          for line in content.splitlines()
+                          if trace.TEST_SOURCE.search(path)
+                          and trace.TAG_LINE.match(line)
+                          for req_id in trace.REQ_ID.findall(line)})
+            self.assertTrue(ids)
+            rows = "".join(f"| {req_id} | It. | P1 | ARCH | x | review |\n"
+                           for req_id in ids)
+            generated[trace.REQUIREMENTS] = requirements.replace(
+                "## Catalogue\n", "## Catalogue\n| ID | Requirement | P | "
+                "Source | Observable | Cheapest tier |\n|---|---|---|---|---|"
+                "---|\n" + rows)
+            out = io.StringIO()
+            failures = trace.check(sorted(generated),
+                                   lambda p: generated.get(p, ""),
+                                   datetime.date(2026, 11, 11), out)
+            self.assertEqual(failures, 0, out.getvalue())
+            self.assertNotIn("not attached", out.getvalue())
+            _, entries, _ = trace.parse_requirements(requirements)
+            self.assertEqual(entries, ["my_robot"])
+            # Listed once: planning again over that catalogue adds no row.
+            with open(requirements_path, "w") as f:
+                f.write(requirements)
+            self.assertIsNone(new_robot.scope_entry(os.path.realpath(work),
+                                                    "my_robot"))
 
     # REQ-CONTRACT-35
     def test_robot_with_no_mechanism_passes_the_graph_lint(self):

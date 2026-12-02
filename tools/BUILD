@@ -85,6 +85,8 @@ py_binary(
         "check_layers.py",
         "new_robot.py",
         "new_subsystem.py",
+        # An in-tree robot's row in docs/REQUIREMENTS.md's package scope.
+        "trace.py",
     ],
     deps = [
         ":bazel_query",
@@ -147,6 +149,7 @@ py_test(
         "new_robot_test.py",
         "new_subsystem.py",
         "scaffold_sim_test.py",
+        "trace.py",
         # Its wait for a session to be up, and its ordered stop.
         "//talOS/build:sim_check.py",
     ],

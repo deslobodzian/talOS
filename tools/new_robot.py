@@ -46,6 +46,10 @@ component: check_dir):
 
 plus what `//tools:new_subsystem -- <mech> --robot <DIR>/<name>` writes for
 the first mechanism (its package, subsystem file and [[subsystems]] entry).
+A robot at the workspace root also gets a row of its own in
+docs/REQUIREMENTS.md's "Package scope" table (scope_entry), which
+tools/trace.py --check requires of every Bazel package; one under bench/,
+examples/ or an in-tree robot is in that robot's row already.
 With --no-mechanism the robot has no device (a hardware config with none is
 valid, REQ-CONTRACT-35) and both manifests are generated here.
 The framework's teleop and telemetry nodes are the other
@@ -76,6 +80,7 @@ import tempfile
 from tools import check_layers
 from tools import new_subsystem
 from tools import sync_manifest
+from tools import trace
 from tools.new_subsystem import Refused, fill, rel, shown
 
 # The [robot] values the parser defaults to (talOS/hardware/config.h,
@@ -397,8 +402,41 @@ def plan(root, name, mechanism, lang, kind="velocity", parent="."):
                                                 lang, kind)
             for path, _, content in writes:
                 files[rel(scratch, path)] = content
+    if scoped := scope_entry(real_root, robot):
+        files[trace.REQUIREMENTS] = scoped
     return ([(os.path.join(real_root, path), None, content)
              for path, content in files.items()], can_id)
+
+
+SCOPE_ROW = "| `{robot}` | REQ-DEV-23: a robot `new_robot` wrote |\n"
+
+
+def scope_entry(real_root, robot):
+    """docs/REQUIREMENTS.md with a "Package scope" row for `robot`, which
+    tools/trace.py --check requires of every Bazel package, or None when
+    the workspace has no such file or an entry already holds `robot` (one
+    under bench/, examples/ or an in-tree robot's directory)."""
+    path = os.path.join(real_root, trace.REQUIREMENTS)
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return None
+    _, scope, _ = trace.parse_requirements(text)
+    if trace.in_scope(robot, scope):
+        return None
+    lines = text.splitlines(keepends=True)
+    section, last_row = None, None
+    for number, line in enumerate(lines):
+        if line.startswith("## "):
+            section = line[3:].strip()
+        elif section == "Package scope" and line.startswith("|"):
+            last_row = number
+    if last_row is None:
+        raise Refused(f"{trace.REQUIREMENTS} has no \"Package scope\" table "
+                      f"to list {robot} in")
+    lines.insert(last_row + 1, SCOPE_ROW.format(robot=robot))
+    return "".join(lines)
 
 
 def next_steps(robot, mechanism, can_id, kind, lang):
