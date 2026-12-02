@@ -35,6 +35,15 @@
 // lock and makes no call for a report, so its next poll never waits on one.
 namespace talos::rio {
 
+// Whether the loop thread may take SCHED_FIFO `loop_priority` beside a
+// watchdog thread holding SCHED_FIFO `watchdog_priority`
+// (LoopWatchdog::held_priority(), 0 for none): only strictly below it, so the
+// watchdog still preempts a loop that stops sleeping. Otherwise the loop keeps
+// the default scheduling (Robot.cpp, ScheduleLoopThread).
+constexpr bool LoopMayRunRealtime(int watchdog_priority, int loop_priority) {
+  return loop_priority < watchdog_priority;
+}
+
 // What the watchdog acts on: the RoboRIO's outputs, a recorder in tests.
 class WatchdogOutputs {
  public:

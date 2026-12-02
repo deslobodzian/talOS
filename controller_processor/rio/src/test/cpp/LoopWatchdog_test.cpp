@@ -264,4 +264,24 @@ TEST(LoopWatchdog, StartReportsThePriorityTheKernelGaveTheThread) {
 }
 #endif
 
+// The loop takes its SCHED_FIFO priority only strictly below the one the
+// watchdog thread holds: at the watchdog's priority or above it, or beside a
+// watchdog that holds none (0, refused), a loop that stopped sleeping would
+// keep the watchdog meant to neutralize it from running.
+// REQ-SAFE-25
+TEST(LoopWatchdog, TheLoopRunsRealtimeOnlyBelowTheWatchdog) {
+  constexpr int kLoop = 10;
+  struct Case {
+    int watchdog;
+    bool realtime;
+  };
+  for (const auto& c :
+       {Case{0, false}, Case{kLoop - 1, false}, Case{kLoop, false},
+        Case{kLoop + 1, true}, Case{30, true}}) {
+    SCOPED_TRACE(testing::Message()
+                 << "watchdog " << c.watchdog << ", loop " << kLoop);
+    EXPECT_EQ(talos::rio::LoopMayRunRealtime(c.watchdog, kLoop), c.realtime);
+  }
+}
+
 }  // namespace

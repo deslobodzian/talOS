@@ -146,7 +146,8 @@ void ScheduleLoopThread(int watchdog_priority) {
   if (access(kLoopDefaultSchedulingFile, F_OK) == 0) {
     std::snprintf(reason, sizeof(reason), " (%s present)",
                   kLoopDefaultSchedulingFile);
-  } else if (watchdog_priority <= kLoopPriority) {
+  } else if (!talos::rio::LoopMayRunRealtime(watchdog_priority,
+                                             kLoopPriority)) {
     std::snprintf(reason, sizeof(reason),
                   " (watchdog holds no SCHED_FIFO above %d)", kLoopPriority);
   } else {
