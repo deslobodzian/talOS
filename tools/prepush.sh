@@ -53,11 +53,18 @@
 # dependent-robot_repo and dependent-wrist_repo (`bazel test //...
 # @talos//talOS/configuration:config_fuzz_test` inside examples/robot_repo
 # and examples/wrist_repo, the repositories that depend on talOS) and
-# scaffold-robot_repo (tools/check_robot_repo_scaffold.sh: a robot
-# new_robot writes inside a copy of this checkout, `bazel test`ed; a C++ and a
-# Python subsystem scaffolded into a copy of examples/robot_repo, with and
-# without target coverage required, and into new_robot --standalone's copy
-# of it, then `bazel test //...` in each), robot-repository (when TALOS_ROBOT_REPOSITORY
+# scaffold-robot_repo (tools/check_robot_repo_scaffold.sh: first its
+# examples phase, all that its --examples-only runs, which scaffolds
+# examples/robot_repo's roller and gate again in a copy of it and fails,
+# naming every drifting file, when a file new_subsystem writes for them
+# differs from the fixture's outside the script's example_exclusions; then
+# a robot new_robot writes inside a copy of this checkout, `bazel test`ed
+# and traced; then a C++ and a Python subsystem scaffolded into a copy of
+# examples/robot_repo, with and without target coverage required, and into
+# new_robot --standalone's copy of it (whose prepush.sh, as git's pre-push
+# hook, must refuse a commissioning push), then `bazel test //...` in each,
+# and that copy loaded with talOS held at talos/),
+# robot-repository (when TALOS_ROBOT_REPOSITORY
 # names a robot repository's checkout: tools/check_robot_repository.sh on
 # it; unset, one `skipped` line that does not fail the run; set, empty
 # included, to something that is not a directory, the step FAILED, since it

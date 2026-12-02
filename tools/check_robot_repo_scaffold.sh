@@ -10,12 +10,17 @@
 #
 #   tools/check_robot_repo_scaffold.sh [--examples-only] [BAZEL_FLAG...]
 #
-# First, examples: the fixture's roller/node_test.cc and gate/node_test.py
-# must be what new_subsystem writes for them (roller --lang cpp, gate
-# --lang py). In a copy of the fixture it runs @talos//tools:new_subsystem
-# with --standalone into a scratch directory and diffs each test file
-# against the tracked one; drift fails naming the file and the command
-# that regenerates it. --examples-only stops after this phase.
+# First, examples: the fixture's mechanisms must be what new_subsystem
+# writes for them. In a copy of the fixture it removes roller/, gate/, their
+# subsystem files and their [[subsystems]] entries, runs
+# @talos//tools:new_subsystem for roller --lang cpp, then gate --lang py, as
+# a robot repository does, and diffs every file those runs wrote (each
+# package's sources, tests and testdata/, subsystems/<name>.toml,
+# robot.toml and robot_manifest.bzl) against the fixture's; a file of
+# either package that they no longer write drifts too. Only the files
+# example_exclusions lists, each with its reason, may differ, and each must
+# still be written. Every drifting file is named, with its diff, before the
+# phase fails. --examples-only stops after this phase.
 #
 # Then in_tree: what `bazel run //tools:new_robot -- <name> --mechanism
 # <mech> --lang cpp` writes inside talOS, whose configuration BUILD no other
@@ -86,7 +91,6 @@ tmp="$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)" ||
 copy="$tmp/talos-scaffold-check-$(id -u)"
 in_tree="$tmp/talos-scaffold-in-tree-$(id -u)"
 fresh="$tmp/talos-scaffold-new-$(id -u)"
-generated="$tmp/talos-scaffold-examples-$(id -u)"
 lock="$copy.lock"
 start=$SECONDS
 
@@ -112,7 +116,7 @@ cleanup() {
   fi
   rm -f "$in_tree.index" "$in_tree.index.lock"
   rm -f "$copy".*.out
-  rm -rf "$fresh" "$generated"
+  rm -rf "$fresh"
   rm -rf "$lock"
 }
 trap cleanup EXIT
@@ -268,19 +272,112 @@ append_sim() {
   printf '%s\n' "$block" >> robot_sim.toml
 }
 
-# example_matches NAME LANG FILE: the fixture's NAME/FILE equals what
-# `new_subsystem NAME --lang LANG` writes, generated standalone (the test
-# file a robot repository's scaffold gets too, with talos = "@talos").
-example_matches() {
-  rm -rf "${generated:?}/$1" || return 1
-  bazel run ${bazel_flags[@]+"${bazel_flags[@]}"} @talos//tools:new_subsystem -- \
-    "$1" --lang "$2" --standalone "$generated/$1" --talos-checkout "$talos" \
-    >/dev/null || return 1
-  diff -u "$fixture/$1/$3" "$generated/$1/$3" && return 0
-  echo "examples/robot_repo/$1/$3 is not what new_subsystem writes for it;" \
-    "regenerate it from the talOS checkout: bazel run //tools:new_subsystem" \
-    "-- $1 --lang $2 --standalone /tmp/$1 && cp /tmp/$1/$3" \
-    "examples/robot_repo/$1/$3" >&2
+# The fixture's mechanisms, NAME:LANG, in the order they were scaffolded
+# (each one's placeholder CAN id and teleop button follow from those before).
+examples=(roller:cpp gate:py)
+
+# Files new_subsystem writes for the examples that the fixture deliberately
+# holds otherwise, relative to the fixture; each line says why. Every other
+# file it writes must be the fixture's byte for byte.
+example_exclusions=(
+  # The first mechanism's scaffold gives a robot repository its simulation
+  # config (robot_sim.toml, its manifest, and their tests in BUILD.bazel,
+  # with //:sim retargeted to it); the fixture keeps //:sim on robot.toml
+  # and has no simulation config, so that new_robot --standalone, which
+  # copies it, starts without one.
+  robot_sim.toml
+  robot_sim_manifest.bzl
+  BUILD.bazel
+)
+
+# The examples' files and their [[subsystems]] entries, gone from the copy
+# so that new_subsystem can write them again.
+remove_examples() {
+  local entry name names=()
+  for entry in "${examples[@]}"; do
+    name="${entry%%:*}"
+    names+=("$name")
+    rm -rf "${name:?}" "subsystems/$name.toml" || return 1
+  done
+  awk -v drop="${names[*]}" '
+    BEGIN { n = split(drop, d, " ")
+            for (i = 1; i <= n; i++) skip["name = \"" d[i] "\""] = 1 }
+    { line[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        if (line[i] == "[[subsystems]]" && (line[i + 1] in skip)) {
+          if (out > 0 && kept[out] == "") out--
+          while (i + 1 <= NR && line[i + 1] != "") i++
+          continue
+        }
+        kept[++out] = line[i]
+      }
+      for (i = 1; i <= out; i++) print kept[i]
+    }' robot.toml > robot.toml.new && mv robot.toml.new robot.toml || return 1
+  for name in "${names[@]}"; do
+    ! grep -qxF "name = \"$name\"" robot.toml ||
+      { echo "robot.toml: cannot remove the [[subsystems]] entry of $name" >&2; return 1; }
+  done
+}
+
+# Scaffolds each example into the copy, as a robot repository's
+# `bazel run @talos//tools:new_subsystem -- NAME --lang LANG` does; the
+# paths each run wrote (its `wrote <path>` lines, relative to the
+# repository) are listed in $copy.examples.out.
+scaffold_examples() {
+  local entry out
+  : > "$copy.examples.out" || return 1
+  for entry in "${examples[@]}"; do
+    out="$(bazel run ${bazel_flags[@]+"${bazel_flags[@]}"} \
+      @talos//tools:new_subsystem -- "${entry%%:*}" --lang "${entry#*:}")" ||
+      { printf '%s\n' "$out"; return 1; }
+    sed -n 's|^wrote ||p' <<< "$out" >> "$copy.examples.out"
+  done
+  [ -s "$copy.examples.out" ] ||
+    { echo "new_subsystem printed no \`wrote <path>\` line" >&2; return 1; }
+  # A path it shows absolute is outside the repository.
+  ! grep '^/' "$copy.examples.out" >&2 ||
+    { echo "new_subsystem wrote the paths above outside the repository" >&2; return 1; }
+}
+
+# Each file the scaffolds wrote equals the fixture's, but for
+# example_exclusions, each of which they still write, and each file of an
+# example's package is one they wrote. Names every file that drifts, not
+# only the first.
+examples_match() {
+  local path excluded entry drift=() wrote
+  wrote="$(sort -u "$copy.examples.out")"
+  while IFS= read -r path; do
+    for excluded in "${example_exclusions[@]}"; do
+      [ "$path" = "$excluded" ] && continue 2
+    done
+    if [ ! -f "$fixture/$path" ]; then
+      echo "examples/robot_repo/$path: new_subsystem writes it, the fixture lacks it"
+      drift+=("$path")
+    elif ! diff -u --label "examples/robot_repo/$path" \
+        --label "new_subsystem's $path" "$fixture/$path" "$path"; then
+      drift+=("$path")
+    fi
+  done <<< "$wrote"
+  for excluded in "${example_exclusions[@]}"; do
+    grep -qxF "$excluded" <<< "$wrote" && continue
+    echo "example_exclusions: new_subsystem no longer writes $excluded; drop it"
+    drift+=("$excluded")
+  done
+  for entry in "${examples[@]}"; do
+    while IFS= read -r path; do
+      grep -qxF "$path" <<< "$wrote" && continue
+      echo "examples/robot_repo/$path: new_subsystem no longer writes it"
+      drift+=("$path")
+    done < <(cd "$fixture" && find "${entry%%:*}" -type f | sort)
+  done
+  [ "${#drift[@]}" = 0 ] && return 0
+  printf 'examples/robot_repo drifts from new_subsystem in %s:\n' \
+    "${#drift[@]} file(s)" >&2
+  printf '  examples/robot_repo/%s\n' "${drift[@]}" >&2
+  echo "Carry the diffs above into the fixture (or into new_subsystem's" \
+    "templates), or list a file the fixture changes on purpose, with its" \
+    "reason, in example_exclusions of tools/check_robot_repo_scaffold.sh." >&2
   return 1
 }
 
@@ -306,12 +403,10 @@ copy_talos() {
 }
 
 reset_copy
-mkdir -p "$generated" || die "cannot make $generated"
+phase "examples: remove roller and gate" remove_examples
 bazel_started=1
-phase "examples: roller's node_test.cc is new_subsystem's" \
-  example_matches roller cpp node_test.cc
-phase "examples: gate's node_test.py is new_subsystem's" \
-  example_matches gate py node_test.py
+phase "examples: scaffold roller (cpp) and gate (py)" scaffold_examples
+phase "examples: what new_subsystem wrote is the fixture's" examples_match
 if [ "$examples_only" = 1 ]; then
   echo "scaffold-check: examples passed in $((SECONDS - start)) s"
   exit 0

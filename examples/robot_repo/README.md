@@ -7,8 +7,10 @@ two directories up; in a robot repository, a git submodule) and pinned in
 Its BUILD files and configs name talOS only through `@talos//` labels.
 
 It holds a C++ node (`roller/`) and a Python node (`gate/`), written as
-`@talos//tools:new_subsystem` writes them, each with its Sim test (which
-`tools/check_robot_repo_scaffold.sh` holds equal to the generator's), plus talOS's
+`@talos//tools:new_subsystem` writes them, each with its Sim test (every
+file the generator writes for them, `tools/check_robot_repo_scaffold.sh`
+holds equal to the generator's, but the simulation config the first
+scaffold adds, which this fixture leaves out), plus talOS's
 teleop and telemetry nodes, all listed in `robot.toml`. talOS's own
 `bazel build //...` skips this directory (`.bazelignore`); it is a separate
 workspace. `talos_checks/` checks talOS itself from a dependent repository

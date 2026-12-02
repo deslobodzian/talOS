@@ -35,6 +35,8 @@ can_id = 2
 # `brake` holds it at stop, coast lets it spin down freely.
 inverted = false
 brake = true
+# The gateway configures at most supply_limit_a = 60, stator_limit_a = 100,
+# max_voltage = 12 and max_velocity_rps = 100; config load refuses more.
 supply_limit_a = 40.0
 stator_limit_a = 80.0
 max_voltage = 12.0
