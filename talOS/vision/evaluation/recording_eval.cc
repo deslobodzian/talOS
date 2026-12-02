@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <numbers>
 #include <opencv2/calib3d.hpp>
@@ -267,7 +268,18 @@ Options Parse(int argc, char** argv) {
     } else if (flag == "--mocap") {
       o.mocap_csv = value();
     } else if (flag == "--t-cam-imu") {
-      const auto v = Numbers(value(), 12, 16, "--t-cam-imu");
+      // Row-major 3x4 [R | t], or the same as a 4x4 whose last row must be
+      // 0,0,0,1: any other count or last row is a mistyped transform.
+      const auto v = Numbers(
+          value(), 0, std::numeric_limits<std::size_t>::max(), "--t-cam-imu");
+      if (v.size() != 12 && v.size() != 16) {
+        Die("--t-cam-imu: expected 12 or 16 comma-separated numbers, got " +
+            std::to_string(v.size()));
+      }
+      if (v.size() == 16 &&
+          !(v[12] == 0.0 && v[13] == 0.0 && v[14] == 0.0 && v[15] == 1.0)) {
+        Die("--t-cam-imu: the last row of a 4x4 transform must be 0,0,0,1");
+      }
       Eigen::Matrix3d r;
       r << v[0], v[1], v[2], v[4], v[5], v[6], v[8], v[9], v[10];
       o.T_cam_imu = SE3<double>(SO3<double>::FromMatrixNormalized(r),

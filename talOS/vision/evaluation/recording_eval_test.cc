@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace talos::vision::evaluation {
@@ -99,17 +100,18 @@ class RecordingEvalFixture : public ::testing::Test {
 
   void TearDown() override { fs::remove_all(base_dir_); }
 
-  ProcessResult RunWithMocap(const std::string& csv_content) {
+  ProcessResult RunWithMocap(
+      const std::string& csv_content,
+      const std::string& t_cam_imu = "1,0,0,0,0,1,0,0,0,0,1,0") {
     const fs::path mocap_path = base_dir_ / "mocap.csv";
     {
       std::ofstream out(mocap_path);
       out << csv_content;
     }
-    return RunBinary(
-        bin_, {"--frames", frames_dir_.string(), "--intrinsics",
-               "500,500,320,240", "--aprilgrid", "1,1,0.16,0.3", "--decimate",
-               "1", "--threads", "1", "--mocap", mocap_path.string(),
-               "--t-cam-imu", "1,0,0,0,0,1,0,0,0,0,1,0"});
+    return RunBinary(bin_, {"--frames", frames_dir_.string(), "--intrinsics",
+                            "500,500,320,240", "--aprilgrid", "1,1,0.16,0.3",
+                            "--decimate", "1", "--threads", "1", "--mocap",
+                            mocap_path.string(), "--t-cam-imu", t_cam_imu});
   }
 
   fs::path base_dir_;
@@ -175,6 +177,36 @@ TEST_F(RecordingEvalFixture, RejectsHostileCliAndCalibrationInputsCleanly) {
              bad_pv.string(), "--aprilgrid", "1,1,0.16,0.3"});
   EXPECT_FALSE(pv_res.signaled) << pv_res.output;
   EXPECT_NE(pv_res.exit_code, 0) << pv_res.output;
+}
+
+// Guards: --t-cam-imu takes a 3x4 (12 numbers) or a rigid 4x4 (16, last
+// row 0,0,0,1) and refuses any other count or last row, naming the flag,
+// rather than reading the first 12 numbers of a mistyped transform.
+TEST_F(RecordingEvalFixture, TCamImuAcceptsOnly3x4OrRigid4x4) {
+  const std::string csv =
+      "995000000,0,0,0,1,0,0,0\n"
+      "1015000000,0,0,0,1,0,0,0\n";
+  for (const std::string& accepted :
+       {std::string("1,0,0,0,0,1,0,0,0,0,1,0"),
+        std::string("1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1")}) {
+    const auto res = RunWithMocap(csv, accepted);
+    EXPECT_EQ(res.exit_code, 0) << accepted << "\n" << res.output;
+  }
+  for (const auto& [refused, reason] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"1,0,0,0,0,1,0,0,0,0,1", "expected 12 or 16"},
+           {"1,0,0,0,0,1,0,0,0,0,1,0,0", "got 13"},
+           {"1,0,0,0,0,1,0,0,0,0,1,0,0,0,0", "got 15"},
+           {"1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1,0", "got 17"},
+           {"1,0,0,0,0,1,0,0,0,0,1,0,0,0,1,1", "last row"},
+           {"1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,2", "last row"}}) {
+    const auto res = RunWithMocap(csv, refused);
+    EXPECT_FALSE(res.signaled) << res.output;
+    EXPECT_EQ(res.exit_code, 2) << refused << "\n" << res.output;
+    EXPECT_NE(res.output.find("--t-cam-imu"), std::string::npos) << res.output;
+    EXPECT_NE(res.output.find(reason), std::string::npos) << refused << "\n"
+                                                          << res.output;
+  }
 }
 
 TEST_F(RecordingEvalFixture,
