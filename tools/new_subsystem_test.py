@@ -41,6 +41,8 @@ filegroup(
         "MODULE.bazel",
         "defaults.toml",
         "node_test.cc",
+        "testdata/neighbor.toml",
+        "testdata/robot.toml",
         "testdata/wrist.toml",
         "wrist.cc",
         "wrist.h",
@@ -1018,9 +1020,14 @@ class NewSubsystemTest(unittest.TestCase):
                 os.path.realpath(repo_root),
                 os.path.realpath(target)).replace(os.sep, "/")
 
-            for rel_path in (".bazelversion", "defaults.toml",
-                             "testdata/wrist.toml", "wrist.cc", "wrist.h",
-                             "wrist_message.fbs"):
+            # Every generated file is in the example (and its filegroup),
+            # and all but three are equal whole.
+            self.assertEqual(
+                sorted(generated),
+                sorted(re.findall(r'^        "([^"]+)",$', WRIST_FILEGROUP,
+                                  re.MULTILINE)))
+            for rel_path in sorted(set(generated) - {
+                    "MODULE.bazel", ".bazelrc", "BUILD"}):
                 with self.subTest(golden=rel_path):
                     self.assertEqual(
                         generated[rel_path],
@@ -1037,10 +1044,8 @@ class NewSubsystemTest(unittest.TestCase):
                 read_file(os.path.join(wrist_dir, ".bazelrc")))
 
             # examples/wrist_repo/BUILD differs only in exposing node_test
-            # publicly for //examples/external_subsystem:wrist_tests,
-            # omitting testdata/neighbor.toml (its test uses Sim::FromToml)
-            # and ending with the filegroup that hands its files to this
-            # test.
+            # publicly for //examples/external_subsystem:wrist_tests and
+            # ending with the filegroup that hands its files to this test.
             wrist_build = read_file(os.path.join(wrist_dir, "BUILD"))
             self.assertTrue(wrist_build.endswith(WRIST_FILEGROUP))
             wrist_build_norm = wrist_build[:-len(WRIST_FILEGROUP)].replace(
@@ -1048,31 +1053,7 @@ class NewSubsystemTest(unittest.TestCase):
                 "(//examples/external_subsystem).\n"
                 '    visibility = ["//visibility:public"],\n',
                 "")
-            gen_build_norm = generated["BUILD"].replace(
-                '        "testdata/neighbor.toml",\n', "")
-            self.assertEqual(gen_build_norm, wrist_build_norm)
-
-            # node_test.cc is not compared whole: the example's bodies are
-            # stricter than the scaffold's in places (case 2 drives before
-            # the disable, case 10 drives the current mode's lane, the
-            # non-finite case checks the published velocity) and its
-            # disconnected-feedback case builds its neighbor motor with
-            # Sim::FromToml rather than testdata/neighbor.toml. Its cases
-            # and stated n/a lines are the scaffold's, in order, so a matrix
-            # case the generator adds, renames or drops fails here.
-            def matrix_cases(text):
-                cases = re.findall(
-                    r"^TEST(?:_F)?\(\s*\w+\s*,\s*(\w+)\s*\)", text,
-                    re.MULTILINE)
-                return cases + re.findall(r"^// matrix: n/a .*$", text,
-                                          re.MULTILINE)
-
-            generated_cases = matrix_cases(generated["node_test.cc"])
-            self.assertIn("DisabledRobotGoesNeutral", generated_cases)
-            self.assertEqual(
-                matrix_cases(read_file(os.path.join(wrist_dir,
-                                                    "node_test.cc"))),
-                generated_cases)
+            self.assertEqual(generated["BUILD"], wrist_build_norm)
 
         # Verify both C++ and Python standalone scaffolds expose the Bzlmod
         # module, @<name>//:node in defaults.toml, exports_files, and a

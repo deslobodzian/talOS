@@ -64,12 +64,12 @@ class RollerTest : public ::testing::Test {
       sim.step(20ms);
     }
   }
-  // What the node asked for (the flush sends neutral for an unset motor).
   Mode Request() const {
+    // What the node asked for (the flush sends neutral for an unset motor).
     return hw.motor_request("roller", "roller_motor").mode;
   }
-  // What the gateway applies, after its enable and expiry gates.
   Mode Applied() const {
+    // What the gateway applies, after its enable and expiry gates.
     return hw.applied_motor("roller", "roller_motor").mode;
   }
   State Latest() const {
@@ -105,7 +105,7 @@ TEST_F(RollerTest, DrivesAtALiveLane) {
 TEST_F(RollerTest, DisabledRobotGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
-  ASSERT_EQ(Applied(), Mode::kVelocity);
+  ASSERT_EQ(Applied(), Mode::kVelocity);  // driving before the disable
   hw.enable(false);
   Hold(30.0, 60ms);
   EXPECT_EQ(Request(), Mode::kNeutral);
@@ -191,7 +191,10 @@ TEST_F(RollerTest, DisconnectedFeedbackGoesNeutral) {
   EXPECT_FALSE(state.enabled());
 }
 
-// REQ-SAFE-04
+// REQ-SAFE-04: NaN and either infinity, each sent while driving, go neutral.
+// The flush neutralizes a non-finite demand of any node, so `enabled` false
+// is what shows this node refused it (a check for NaN alone would not), and
+// the state it publishes stays finite.
 TEST_F(RollerTest, NonFiniteDemandGoesNeutral) {
   Teleop();
   for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
@@ -199,7 +202,7 @@ TEST_F(RollerTest, NonFiniteDemandGoesNeutral) {
                            -std::numeric_limits<double>::infinity()}) {
     SCOPED_TRACE(bad);
     Hold(30.0, 40ms);
-    ASSERT_EQ(Applied(), Mode::kVelocity);
+    ASSERT_EQ(Applied(), Mode::kVelocity);  // driving before the bad demand
     Hold(bad, 40ms);
     EXPECT_EQ(Request(), Mode::kNeutral);
     EXPECT_EQ(Applied(), Mode::kNeutral);
@@ -219,6 +222,8 @@ TEST_F(RollerTest, OtherModesLaneIsIgnored) {
   Hold(30.0, 40ms, "auto");  // autonomous's lane, live, in teleop
   EXPECT_EQ(Request(), Mode::kNeutral);
   ReleaseTarget<Target>(sim, "roller", "auto");
+  Hold(30.0, 40ms);  // teleop's lane drives in teleop
+  ASSERT_EQ(Request(), Mode::kVelocity);
 
   hw.set_driver_station(DsPacket(ds::kEnabled | ds::kAutonomous));
   sim.step(10ms);

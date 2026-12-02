@@ -5,6 +5,7 @@ repository: the case names are the matrix's, which talos's
 //tools:check_node_matrix looks for.
 """
 
+import math
 import os
 import unittest
 
@@ -80,7 +81,11 @@ class PositionRawPyTest(unittest.TestCase):
     # devices flush's (REQ-SAFE-02, proved in talOS/devices), not this
     # node's evidence.
     def test_disabled_robot_goes_neutral(self):
-        self.teleop(enabled=False)
+        self.teleop()
+        self.hold(30.0, 0.04)
+        # Driving before the disable.
+        self.assertEqual(self.applied(), talos.Mode.MOTION_MAGIC)
+        self.hw.enable(False)
         self.hold(30.0, 0.06)
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
@@ -150,6 +155,7 @@ class PositionRawPyTest(unittest.TestCase):
         # so the node's own feedback gate is what stops it.
         self.assertTrue(talos.robot_enabled(self.sim.node("position_raw_py")))
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
         state = self.state()
         self.assertFalse(state.connected)
         self.assertFalse(state.enabled)
@@ -157,18 +163,20 @@ class PositionRawPyTest(unittest.TestCase):
     # REQ-SAFE-04: NaN and either infinity, each sent while driving, go
     # neutral. The flush neutralizes a non-finite demand of any node, so
     # `enabled` false is what shows this node refused it (a check for NaN
-    # alone would not).
+    # alone would not), and the state it publishes stays finite.
     def test_non_finite_demand_goes_neutral(self):
         self.teleop()
         for bad in (float("nan"), float("inf"), float("-inf")):
             with self.subTest(demand=bad):
                 self.hold(30.0, 0.04)
                 # Driving before the bad demand.
-                self.assertEqual(self.mode(), talos.Mode.MOTION_MAGIC)
+                self.assertEqual(self.applied(), talos.Mode.MOTION_MAGIC)
                 self.hold(bad, 0.04)
                 self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
                 self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
-                self.assertFalse(self.state().enabled)
+                state = self.state()
+                self.assertFalse(state.enabled)
+                self.assertTrue(math.isfinite(state.position_rot))
 
     # matrix: n/a 9 (the position_raw_py reads no parameters)
 
@@ -181,6 +189,8 @@ class PositionRawPyTest(unittest.TestCase):
         self.hold(30.0, 0.04, source="auto")  # autonomous's lane, in teleop
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.sim.release_target(PositionRawPyTarget, "position_raw_py", "auto")
+        self.hold(30.0, 0.04)  # teleop's lane drives in teleop
+        self.assertEqual(self.mode(), talos.Mode.MOTION_MAGIC)
         self.hw.set_driver_station(enabled=True, autonomous=True)
         self.sim.step(0.02)
         self.hold(30.0, 0.04)  # teleop's lane, live, in autonomous

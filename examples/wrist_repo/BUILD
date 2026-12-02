@@ -43,6 +43,7 @@ cc_test(
     size = "small",
     srcs = ["node_test.cc"],
     data = [
+        "testdata/neighbor.toml",
         "testdata/robot.toml",
         "testdata/wrist.toml",
     ],
@@ -72,6 +73,8 @@ filegroup(
         "MODULE.bazel",
         "defaults.toml",
         "node_test.cc",
+        "testdata/neighbor.toml",
+        "testdata/robot.toml",
         "testdata/wrist.toml",
         "wrist.cc",
         "wrist.h",

@@ -78,6 +78,7 @@ class GateTest(unittest.TestCase):
     def test_disabled_robot_goes_neutral(self):
         self.teleop()
         self.hold(30.0, 0.04)
+        # Driving before the disable.
         self.assertEqual(self.applied(), talos.Mode.VELOCITY)
         self.hw.enable(False)
         self.hold(30.0, 0.06)
@@ -154,12 +155,16 @@ class GateTest(unittest.TestCase):
         self.assertFalse(state.connected)
         self.assertFalse(state.enabled)
 
-    # REQ-SAFE-04
+    # REQ-SAFE-04: NaN and either infinity, each sent while driving, go
+    # neutral. The flush neutralizes a non-finite demand of any node, so
+    # `enabled` false is what shows this node refused it (a check for NaN
+    # alone would not), and the state it publishes stays finite.
     def test_non_finite_demand_goes_neutral(self):
         self.teleop()
         for bad in (float("nan"), float("inf"), float("-inf")):
-            with self.subTest(velocity_rps=bad):
+            with self.subTest(demand=bad):
                 self.hold(30.0, 0.04)
+                # Driving before the bad demand.
                 self.assertEqual(self.applied(), talos.Mode.VELOCITY)
                 self.hold(bad, 0.04)
                 self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
@@ -178,6 +183,8 @@ class GateTest(unittest.TestCase):
         self.hold(30.0, 0.04, source="auto")  # autonomous's lane, in teleop
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.sim.release_target(GateTarget, "gate", "auto")
+        self.hold(30.0, 0.04)  # teleop's lane drives in teleop
+        self.assertEqual(self.mode(), talos.Mode.VELOCITY)
         self.hw.set_driver_station(enabled=True, autonomous=True)
         self.sim.step(0.02)
         self.hold(30.0, 0.04)  # teleop's lane, live, in autonomous

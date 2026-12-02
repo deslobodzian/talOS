@@ -671,7 +671,12 @@ CC_TEST_FIXTURE_END = """\
 };
 """
 
-CC_TEST = CC_TEST_HEAD + """\
+# std::isfinite, for the non-finite demand case. The comment inside
+# Request() and Applied() keeps clang-format from joining either into one
+# line for a short name (examples/wrist_repo), so the file is formatted
+# whatever the name's length.
+CC_TEST = CC_TEST_HEAD.replace("#include <chrono>\n",
+                               "#include <chrono>\n#include <cmath>\n") + """\
 using talos::hardware::Mode;
 using talos::testing::AllocationProbe;
 using talos::testing::DriverStationGeneration;
@@ -704,12 +709,12 @@ class @PASCAL@Test : public ::testing::Test {
       sim.step(20ms);
     }
   }
-  // What the node asked for (the flush sends neutral for an unset motor).
   Mode Request() const {
+    // What the node asked for (the flush sends neutral for an unset motor).
     return hw.motor_request("@NAME@", "@NAME@_motor").mode;
   }
-  // What the gateway applies, after its enable and expiry gates.
   Mode Applied() const {
+    // What the gateway applies, after its enable and expiry gates.
     return hw.applied_motor("@NAME@", "@NAME@_motor").mode;
   }
 """ + CC_TEST_FIXTURE_END + """
@@ -733,9 +738,10 @@ TEST_F(@PASCAL@Test, DrivesAtALiveLane) {
 // devices flush's (REQ-SAFE-02, proved in talOS/devices), not this
 // node's evidence.
 TEST_F(@PASCAL@Test, DisabledRobotGoesNeutral) {
-  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+  Teleop();
+  Hold(30.0, 40ms);
+  ASSERT_EQ(Applied(), Mode::kVelocity);  // driving before the disable
   hw.enable(false);
-  sim.step(10ms);
   Hold(30.0, 60ms);
   EXPECT_EQ(Request(), Mode::kNeutral);
   EXPECT_EQ(Applied(), Mode::kNeutral);
@@ -814,6 +820,7 @@ TEST_F(@PASCAL@Test, DisconnectedFeedbackGoesNeutral) {
   // the node's own feedback gate is what stops it.
   ASSERT_TRUE(talos::robot_enabled(sim.node("@NAME@")));
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
   const State state = Latest();
   EXPECT_FALSE(state.connected());
   EXPECT_FALSE(state.enabled());
@@ -821,7 +828,8 @@ TEST_F(@PASCAL@Test, DisconnectedFeedbackGoesNeutral) {
 
 // REQ-SAFE-04: NaN and either infinity, each sent while driving, go neutral.
 // The flush neutralizes a non-finite demand of any node, so `enabled` false
-// is what shows this node refused it (a check for NaN alone would not).
+// is what shows this node refused it (a check for NaN alone would not), and
+// the state it publishes stays finite.
 TEST_F(@PASCAL@Test, NonFiniteDemandGoesNeutral) {
   Teleop();
   for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
@@ -829,11 +837,13 @@ TEST_F(@PASCAL@Test, NonFiniteDemandGoesNeutral) {
                            -std::numeric_limits<double>::infinity()}) {
     SCOPED_TRACE(bad);
     Hold(30.0, 40ms);
-    ASSERT_EQ(Request(), Mode::kVelocity);  // driving before the bad demand
+    ASSERT_EQ(Applied(), Mode::kVelocity);  // driving before the bad demand
     Hold(bad, 40ms);
     EXPECT_EQ(Request(), Mode::kNeutral);
     EXPECT_EQ(Applied(), Mode::kNeutral);
-    EXPECT_FALSE(Latest().enabled());
+    const State state = Latest();
+    EXPECT_FALSE(state.enabled());
+    EXPECT_TRUE(std::isfinite(state.velocity_rps()));
   }
 }
 
@@ -847,6 +857,8 @@ TEST_F(@PASCAL@Test, OtherModesLaneIsIgnored) {
   Hold(30.0, 40ms, "auto");  // autonomous's lane, live, in teleop
   EXPECT_EQ(Request(), Mode::kNeutral);
   ReleaseTarget<Target>(sim, "@NAME@", "auto");
+  Hold(30.0, 40ms);  // teleop's lane drives in teleop
+  ASSERT_EQ(Request(), Mode::kVelocity);
 
   hw.set_driver_station(DsPacket(ds::kEnabled | ds::kAutonomous));
   sim.step(10ms);
@@ -1498,7 +1510,7 @@ repository: the case names are the matrix's, which talos's
 //tools:check_node_matrix looks for.
 """
 
-''' + PY_TEST_SETUP + '''\
+''' + PY_TEST_SETUP.replace("import os\n", "import math\nimport os\n") + '''\
         self.hw.set_motor("@NAME@", "@NAME@_motor", 0.0, 12.5)
 
     def teleop(self, enabled=True):
@@ -1550,7 +1562,11 @@ repository: the case names are the matrix's, which talos's
     # devices flush's (REQ-SAFE-02, proved in talOS/devices), not this
     # node's evidence.
     def test_disabled_robot_goes_neutral(self):
-        self.teleop(enabled=False)
+        self.teleop()
+        self.hold(30.0, 0.04)
+        # Driving before the disable.
+        self.assertEqual(self.applied(), talos.Mode.VELOCITY)
+        self.hw.enable(False)
         self.hold(30.0, 0.06)
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
@@ -1620,6 +1636,7 @@ repository: the case names are the matrix's, which talos's
         # so the node's own feedback gate is what stops it.
         self.assertTrue(talos.robot_enabled(self.sim.node("@NAME@")))
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
         state = self.state()
         self.assertFalse(state.connected)
         self.assertFalse(state.enabled)
@@ -1627,18 +1644,20 @@ repository: the case names are the matrix's, which talos's
     # REQ-SAFE-04: NaN and either infinity, each sent while driving, go
     # neutral. The flush neutralizes a non-finite demand of any node, so
     # `enabled` false is what shows this node refused it (a check for NaN
-    # alone would not).
+    # alone would not), and the state it publishes stays finite.
     def test_non_finite_demand_goes_neutral(self):
         self.teleop()
         for bad in (float("nan"), float("inf"), float("-inf")):
             with self.subTest(demand=bad):
                 self.hold(30.0, 0.04)
                 # Driving before the bad demand.
-                self.assertEqual(self.mode(), talos.Mode.VELOCITY)
+                self.assertEqual(self.applied(), talos.Mode.VELOCITY)
                 self.hold(bad, 0.04)
                 self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
                 self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
-                self.assertFalse(self.state().enabled)
+                state = self.state()
+                self.assertFalse(state.enabled)
+                self.assertTrue(math.isfinite(state.velocity_rps))
 
     # matrix: n/a 9 (the @NAME@ reads no parameters)
 
@@ -1650,6 +1669,8 @@ repository: the case names are the matrix's, which talos's
         self.hold(30.0, 0.04, source="auto")  # autonomous's lane, in teleop
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.sim.release_target(@PASCAL@Target, "@NAME@", "auto")
+        self.hold(30.0, 0.04)  # teleop's lane drives in teleop
+        self.assertEqual(self.mode(), talos.Mode.VELOCITY)
         self.hw.set_driver_station(enabled=True, autonomous=True)
         self.sim.step(0.02)
         self.hold(30.0, 0.04)  # teleop's lane, live, in autonomous
@@ -3110,6 +3131,8 @@ def mechanism_files(name, lang, kind, raw=False, talos=""):
                 ("velocity_rps=demand", "position_rot=demand"),
                 ("talos.Mode.VELOCITY", "talos.Mode.MOTION_MAGIC"),
                 ("state.velocity_rps, 12.5", "state.position_rot, 0.0"),
+                ("math.isfinite(state.velocity_rps)",
+                 "math.isfinite(state.position_rot)"),
                 ('0.0, 12.5)\n',
                  '0.0, 0.0)\n'
                  '        # Starts at rest on its home switch (closed reads\n'
