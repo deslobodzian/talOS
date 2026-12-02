@@ -5,7 +5,6 @@
 // red, +y away from the scoring table. Expected numbers are the field's own
 // (inches, the drawings' unit), not read from the model.
 
-// REQ-DEV-42
 import assert from 'node:assert/strict';
 import {existsSync, readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
@@ -57,6 +56,7 @@ function nearBox(actual: THREE.Box3, min: number[], max: number[], what: string)
   actual.max.toArray().forEach((v, i) => near(v, max[i], `${what} max[${i}]`));
 }
 
+// REQ-DEV-42
 test('the field GLB loads into the viewport\'s field frame',
      {skip: GLB ? false : 'FIELD_GLB unset: bazel test //studio:field_glb_test'},
      async () => {

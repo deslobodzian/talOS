@@ -4553,9 +4553,9 @@ TEST_F(ReviewTest, OverflowBitmapGeometricGrowthCompactionAndSessionCap) {
     ASSERT_EQ(session->files().size(), 1u);
     EXPECT_EQ(session->files()[0].overflow_source_ids.size(), kCount);
     EXPECT_EQ(session->files()[0].overflow_words_per_cp, 3u);
-    // REQ-OPS-42's overflow term: 8 B a log-file second per 64 sources from
-    // id 63 up (130 of them: 3 words) and 2 B per such source, beside the
-    // 24 B Checkpoint.
+    // The overflow term of REQ-OPS-42: 8 B a log-file second per 64 sources
+    // from id 63 up (130 of them: 3 words) and 2 B per such source, beside
+    // the 24 B Checkpoint.
     EXPECT_EQ(session->index_bytes(),
               session->log_seconds() *
                       (sizeof(Checkpoint) + 3 * sizeof(std::uint64_t)) +

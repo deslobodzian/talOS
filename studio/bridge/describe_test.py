@@ -20,6 +20,8 @@ def testdata(name):
 
 
 class BridgeDescribe(unittest.TestCase):
+    # REQ-DEV-43: the bridge reads the game pieces' topic, as an optional
+    # observer read on the gateway's ring.
     def test_describe_reports_session_topic(self):
         proc = subprocess.run(
             [str(bridge_binary()), "--describe", "--config",
@@ -40,7 +42,7 @@ class BridgeDescribe(unittest.TestCase):
         self.assertTrue(source["schema_hash"].startswith("0x"))
         self.assertEqual(source["alignment"], 8)
         self.assertEqual(source["slots"], 64)
-        # REQ-DEV-43: the MuJoCo gateway's game pieces, read only to show:
+        # The MuJoCo gateway's game pieces, read only to show:
         # optional (no other gateway writes them) and an observer's read, on
         # the gateway's ring, so a session without them lints clean.
         (pieces,) = [s for s in doc["sources"]

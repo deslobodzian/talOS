@@ -7,21 +7,7 @@
 # it, or delete the line); with --base (CI, tools/prepush.sh), so does a line
 # the list at the merge base lacks or a count raised since, so the list only
 # shrinks: attach each tag to the test case that proves its row, or drop it.
-studio/bridge/bandwidth_test.py REQ-OPS-23 1
-studio/bridge/describe_test.py REQ-DEV-43 1
-studio/bridge/missing_pages_test.py REQ-DEV-30 1
-studio/bridge/tests/pieces_test.cc REQ-DEV-43 1
-studio/bridge/tests/registration_test.cc REQ-DEV-43 1
-studio/bridge/webroot_stamp_test.py REQ-DEV-30 1
-studio/review/tests/review_test.cc REQ-OPS-42 1
-studio/tests/agent.test.ts REQ-SAFE-35 1
-studio/tests/alerts.test.ts REQ-OPS-37 1
-studio/tests/browser/drive_browser_test.py REQ-OPS-36 1
 studio/tests/field_glb.test.ts REQ-DEV-42 1
-studio/tests/manifest.test.ts REQ-OPS-11 1
-studio/tests/manifest.test.ts REQ-OPS-30 1
-studio/tests/manifest.test.ts REQ-OPS-41 1
-studio/tests/pieces.test.ts REQ-DEV-43 1
 talOS/bridge/hardware_node_test.cc REQ-OPS-20 2
 talOS/configuration/config_test.cc REQ-SAFE-26 1
 talOS/events/log/log_kill_test.cc REQ-OPS-31 1

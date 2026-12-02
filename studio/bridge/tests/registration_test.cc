@@ -325,8 +325,8 @@ TEST(BridgeRegistration, RegistersAdvancesProgressAndDeduplicatesSystemJson) {
   ASSERT_TRUE(first->realtime().has_value());
   EXPECT_EQ(first->realtime()->tier, talos::process::LoopTier::kObserver);
   EXPECT_TRUE(first->realtime()->requested);
-  // REQ-DEV-43: the telemetry watcher, then the game pieces' optional
-  // observer read, as --describe declares them.
+  // The telemetry watcher, then the game pieces' optional observer read
+  // (REQ-DEV-43), as --describe declares them.
   ASSERT_EQ(first->sources.size(), 2u);
   EXPECT_EQ(first->sources[0].kind, talos::event::SourceKind::WATCHER);
   EXPECT_EQ(first->sources[0].name, topic);

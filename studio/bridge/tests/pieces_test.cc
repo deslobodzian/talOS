@@ -1,4 +1,4 @@
-// REQ-DEV-43: the bridge's game pieces feed (pieces.h). A programmer client
+// The bridge's game pieces feed (pieces.h). A programmer client
 // is sent a keyframe of every piece, then only the pieces whose position,
 // in whole millimetres, or in-play flag changed; one the budget holds back
 // gets one later delta carrying the latest values, never a backlog; and the

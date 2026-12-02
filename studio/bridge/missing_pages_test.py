@@ -54,7 +54,7 @@ class MissingPages(unittest.TestCase):
                         # robot installs its bundle again.
                         self.assertIn("//studio:web_dist", body)
                         self.assertIn("tools/deploy.sh install", body)
-                        # REQ-DEV-30: no directory this bridge cannot know
+                        # No directory this bridge cannot know
                         # exists. `cd talos` was right only for a robot
                         # repository holding talOS as a submodule there.
                         self.assertNotIn("cd talos", body)

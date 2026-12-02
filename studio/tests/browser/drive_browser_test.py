@@ -66,8 +66,9 @@ TELEMETRY_CONFIG = "bench/main_processor/configuration/subsystems/telemetry.toml
 # nodes, the Python nodes load, and the bridge comes up.
 STARTUP_S = 60
 WAIT_MS = 30000
-# REQ-OPS-36: every value stale within 500 ms of its last update; the page's
-# own freshness deadline is STALE_MS (300 ms) + STALE_DRAW_LAG_MS (1 ms).
+# Every value stale within 500 ms of its last update (REQ-OPS-36); the
+# page's own freshness deadline is STALE_MS (300 ms) + STALE_DRAW_LAG_MS
+# (1 ms).
 STALE_MS = 300
 STALE_DRAW_LAG_MS = 1
 STALE_BOUND_MS = 500

@@ -771,7 +771,7 @@ test('oversized RPC WebSocket payloads close only the offending client', async (
   }
 });
 
-// REQ-SAFE-35: the agent is a viewer. It may follow a bridge and answer RPC
+// The agent is a viewer (REQ-SAFE-35). It may follow a bridge and answer RPC
 // over TCP, and nothing else: no UDP socket (the only way it could reach the
 // RoboRIO gateway), no process, and no file opened for writing.
 const AGENT_DIR = fileURLToPath(new URL('../agent/', import.meta.url));
@@ -903,6 +903,7 @@ function assertNoOsUdpOrRawSockets(expectedTcpPort: number): void {
   }
 }
 
+// REQ-SAFE-35
 test('REQ-SAFE-35: no agent source or transitive local import can write or send',
      () => {
        const imported: string[] = [];
@@ -969,6 +970,7 @@ test('REQ-SAFE-35: no agent source or transitive local import can write or send'
        }
      });
 
+// REQ-SAFE-35
 test('REQ-SAFE-35: a running agent opens no datagram socket and no file for writing',
      {timeout: HANG_BOUND_MS}, async () => {
        const opened: string[] = [];

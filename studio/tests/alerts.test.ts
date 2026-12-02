@@ -1,4 +1,4 @@
-// REQ-OPS-37: the alert model (data/alerts.ts). The active list by level, the
+// The alert model (data/alerts.ts). The active list by level, the
 // latch of every alert raised since the current match began until the next,
 // and the 100 ms activation it must show, on sample times the test controls.
 
@@ -47,6 +47,7 @@ function sample(ms: number, on: string[], ds: Ds = {enabled: false},
 const latched = (tracker: AlertTracker) =>
     tracker.latch().alerts.map(a => `${a.channel} x${a.count} @${a.first_ns}`);
 
+// REQ-OPS-37
 test('active alerts are ordered error, warning, info, then by name; absent is not active', () => {
   const active = activeAlerts(sample(0, [INFO, WARNING, ERROR, OTHER_ERROR]));
   assert.deepEqual(active.map(a => a.channel), [OTHER_ERROR, ERROR, WARNING, INFO]);
@@ -58,6 +59,7 @@ test('active alerts are ordered error, warning, info, then by name; absent is no
                    [WARNING]);
 });
 
+// REQ-OPS-37
 // The slowest update spacing that still carries every 100 ms activation is
 // 100 ms. At that spacing, for every phase of the activation against the
 // samples (1 ms steps), the activation is in the latch at the push of the
@@ -83,6 +85,7 @@ test('a 100 ms activation sampled every 100 ms is shown at its first sample, at 
   }
 });
 
+// REQ-OPS-37
 test('the latch keeps a match\'s alerts through its disabled gaps and clears at the next match number', () => {
   const tracker = new AlertTracker();
   const q1 = (enabled: boolean, auto = false) => ({enabled, auto, number: 1, type: 2});
@@ -105,6 +108,7 @@ test('the latch keeps a match\'s alerts through its disabled gaps and clears at 
   assert.deepEqual(latched(tracker), [`${ERROR} x1 @800000000`]);
 });
 
+// REQ-OPS-37
 test('without a match number, auto then teleop is one match and the next enable begins another', () => {
   const tracker = new AlertTracker();
   tracker.push(sample(0, [INFO], {enabled: false}));

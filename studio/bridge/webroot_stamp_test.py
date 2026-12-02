@@ -1,8 +1,8 @@
 """Unit tests for studio/bridge/webroot_stamp.py.
 
-REQ-DEV-30: Studio's webroot content stamp is deterministic over the Studio web
-inputs and telemetry schema, ignores checked-in generated files, supports
-`--list` for repository-rule watching, and fails closed on missing inputs or
+Studio's webroot content stamp is deterministic over the Studio web inputs
+and telemetry schema, ignores checked-in generated files, supports `--list`
+for repository-rule watching, and fails closed on missing inputs or
 malformed stamp files.
 """
 
