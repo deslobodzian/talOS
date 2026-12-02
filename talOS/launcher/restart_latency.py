@@ -4,7 +4,12 @@ Starts the launcher on a config with --sim, SIGKILLs one node --kills times,
 spaced past --restart-window-ms so each is a first restart, and reads each
 restarted run's .tlog: kill -> event-loop origin -> run() -> first tick ->
 first /hw/request/<node> send. Kills are stamped on the node clock
-(CLOCK_MONOTONIC; CLOCK_MONOTONIC_RAW on macOS). Then it SIGKILLs each Python
+(CLOCK_MONOTONIC; CLOCK_MONOTONIC_RAW on macOS) and the wall clock, and
+SIGKILL → origin is split at the killed run's manifest end_wall_ns (the
+launcher's reap) and the new process's start time (its fork): SIGKILL →
+reaped, reaped → fork, fork → origin, with fork → the new run's start_wall_ns
+(spawn returned) beside them (run_boundaries and restart_substages say which
+instant each stamp is and how the clocks are mapped). Then it SIGKILLs each Python
 node --python-kills times and times its spawn (the process start time) to the
 restarted run's event-loop origin, which the node sets right before it claims
 its registry row. The config's nodes must already be built (bazel build).
@@ -18,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import resource
 import shutil
 import signal
 import statistics
@@ -84,12 +90,139 @@ def restart_stages(log, kill_ns, node):
             "total": ms(kill_ns, first_send)}
 
 
-def process_start_ns(pid):
-    """A live process's fork time on the node clock, and its resolution (ns).
+# SIGKILL → origin split at the launcher's reap and the new process's fork.
+# The first three sum to SIGKILL → origin; the last overlaps the third.
+SUBSTAGES = [("kill_to_reaped", "SIGKILL → reaped"),
+             ("reaped_to_fork", "reaped → fork"),
+             ("fork_to_origin", "fork → event-loop origin"),
+             ("fork_to_spawned", "fork → spawn returned (overlaps the row above)")]
+# Largest rate at which NTP slews the wall clock against the node clock.
+_SLEW_PER_NS = 500e-6
+_PAIR_FLOOR_NS = 50_000
 
-    macOS: sysctl KERN_PROC_PID p_starttime (wall clock, microseconds), as
-    talOS/rtms reads it. Linux: /proc/<pid>/stat start, in clock ticks since
-    boot. Returns None once the process is gone.
+
+def clock_pair():
+    """(node clock ns, wall clock ns, half the uncertainty of the pairing ns)."""
+    before = time.time_ns()
+    node = node_clock_ns()
+    after = time.time_ns()
+    return node, (before + after) // 2, (after - before) // 2
+
+
+def _manifest_int(run, index, key):
+    if not isinstance(run, dict) or key not in run:
+        raise ValueError(f"manifest runs[{index}] has no {key}")
+    value = run[key]
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(f"manifest runs[{index}].{key} is not an integer: {value!r}")
+    return value
+
+
+def run_boundaries(node, old_pid, new_pid):
+    """The killed run's end_wall_ns and its successor's start_wall_ns.
+
+    `node` is the member's manifest entry read once its restart was seen.
+    end_wall_ns is stamped by EndRun (talOS/launcher/session.cc:299-307),
+    called from the supervision pass after waitpid, FinishProcessGroup and
+    the run's final delivery counts (launcher.cc:2194-2226): "reaped" below.
+    start_wall_ns is stamped by BeginRun (session.cc:289-297, launcher.cc:1871)
+    once SpawnNode has returned, which SpawnProcess does only on EOF of its
+    error pipe: the node has exec'd and its group guardian has closed its
+    inherited descriptors (spawn.cc:309-310, :353-359), then ChildOutput::Add
+    (child_output.cc:918-922): "spawn returned" below, not the exec alone.
+    Refuses runs that are absent, unfinished, out of order or overlapping.
+    """
+    runs = node.get("runs") if isinstance(node, dict) else None
+    if not isinstance(runs, list):
+        raise ValueError("manifest node entry has no runs list")
+    killed = [i for i, run in enumerate(runs) if _manifest_int(run, i, "pid") == old_pid]
+    if len(killed) != 1:
+        raise ValueError(f"manifest runs[] holds {len(killed)} runs of killed pid {old_pid}")
+    i = killed[0]
+    if i + 1 >= len(runs) or _manifest_int(runs[i + 1], i + 1, "pid") != new_pid:
+        raise ValueError(f"manifest runs[] out of order: run of pid {new_pid} "
+                         f"does not follow the killed run of pid {old_pid}")
+    started = _manifest_int(runs[i], i, "start_wall_ns")
+    reaped = _manifest_int(runs[i], i, "end_wall_ns")
+    spawned = _manifest_int(runs[i + 1], i + 1, "start_wall_ns")
+    if reaped == 0:
+        raise ValueError(f"manifest runs[{i}] (pid {old_pid}) has not ended (end_wall_ns 0)")
+    if reaped < started:
+        raise ValueError(f"manifest runs[{i}] (pid {old_pid}) ends before it starts")
+    if spawned < reaped:
+        raise ValueError(f"manifest runs[] overlap: pid {new_pid} started "
+                         f"{(reaped - spawned) / 1e6:.3f} ms before pid {old_pid} was reaped")
+    return reaped, spawned
+
+
+def restart_substages(kill, reaped_wall, spawned_wall, fork, origin_ns):
+    """Milliseconds of SIGKILL → origin per sub-stage, and the clock check.
+
+    kill: clock_pair() at the kill ("node_ns", "wall_ns", "pair_ns") and again
+    once the restart was seen ("after_node_ns", "after_wall_ns",
+    "after_pair_ns"). reaped_wall and spawned_wall: run_boundaries (wall
+    clock). fork: process_start (ns, "wall" or "node", resolution ns).
+    origin_ns: the restarted run's event-loop origin (node clock).
+
+    SIGKILL → reaped and the spans to and from the launcher's stamps are
+    wall-clock differences. The fork is read in one domain (macOS: wall,
+    Linux: node) and carried into the other with the wall − node offset of
+    the second pair, while SIGKILL → origin uses the first pair, so the sum's
+    residual is the offset's drift between the pairs (an NTP slew or step)
+    plus the pairing uncertainty. Within the tolerance (both pairs'
+    uncertainty, 500 ppm of the time between them, 50 µs) the stage that
+    crosses domains is reported; past it that stage is None and the domains
+    are reported apart. Raises ValueError when the instants are out of order
+    by more than the fork's resolution and the tolerance.
+    """
+    tolerance = (kill["pair_ns"] + kill["after_pair_ns"] + _PAIR_FLOOR_NS +
+                 _SLEW_PER_NS * abs(kill["after_node_ns"] - kill["node_ns"]))
+    offset = kill["after_wall_ns"] - kill["after_node_ns"]
+    fork_ns, domain, resolution = fork
+    fork_wall = fork_ns if domain == "wall" else fork_ns + offset
+    fork_node = fork_ns - offset if domain == "wall" else fork_ns
+    stages = {"kill_to_reaped": reaped_wall - kill["wall_ns"],
+              "reaped_to_fork": fork_wall - reaped_wall,
+              "fork_to_origin": origin_ns - fork_node,
+              "fork_to_spawned": spawned_wall - fork_wall}
+    residual = (stages["kill_to_reaped"] + stages["reaped_to_fork"] +
+                stages["fork_to_origin"] - (origin_ns - kill["node_ns"]))
+    mapped = abs(residual) <= tolerance
+    crossing = (("reaped_to_fork", "fork_to_spawned") if domain == "node"
+                else ("fork_to_origin",))
+    for key, value in stages.items():
+        slack = tolerance + (0 if key == "kill_to_reaped" else resolution)
+        if (mapped or key not in crossing) and value < -slack:
+            raise ValueError(f"{key} is {value / 1e6:.3f} ms: instants out of order")
+    result = {key: (value / 1e6 if mapped or key not in crossing else None)
+              for key, value in stages.items()}
+    result["residual"] = residual / 1e6
+    result["tolerance"] = tolerance / 1e6
+    result["resolution"] = resolution / 1e6
+    return result
+
+
+def kill_stages(log, kill, node, name):
+    """restart_stages and restart_substages of one kill of `name`.
+
+    log: the restarted run's read_tlog; kill: Session.kill's record; node: the
+    member's manifest entry read when the restart was seen.
+    """
+    stages = restart_stages(log, kill["node_ns"], name)
+    reaped, spawned = run_boundaries(node, kill["old_pid"], kill["new_pid"])
+    if kill["fork"] is None:
+        raise ValueError(f"pid {kill['new_pid']} exited before its start time was read")
+    stages.update(restart_substages(kill, reaped, spawned, kill["fork"], log["origin_ns"]))
+    return stages
+
+
+def process_start(pid):
+    """A live process's fork time as (ns, clock, resolution ns), or None.
+
+    macOS: sysctl KERN_PROC_PID p_starttime, wall clock in microseconds, as
+    talOS/rtms reads it ("wall"). Linux: /proc/<pid>/stat start, in clock
+    ticks since boot, less the time suspended: the node clock ("node").
+    Returns None once the process is gone.
     """
     if sys.platform == "darwin":
         libc = ctypes.CDLL(None, use_errno=True)
@@ -102,8 +235,7 @@ def process_start_ns(pid):
         if libc.sysctl(mib, 4, info, ctypes.byref(size), None, 0) != 0 or size.value == 0:
             return None
         seconds, microseconds = struct.unpack_from("=qi", info.raw, 0)  # kp_proc.p_starttime
-        wall = seconds * 1_000_000_000 + microseconds * 1000
-        return wall - (time.time_ns() - node_clock_ns()), 1000
+        return seconds * 1_000_000_000 + microseconds * 1000, "wall", 1000
     try:
         with open(f"/proc/{pid}/stat") as stream:
             fields = stream.read().rsplit(")", 1)[1].split()
@@ -111,7 +243,38 @@ def process_start_ns(pid):
         return None
     hz = os.sysconf("SC_CLK_TCK")
     boot = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-    return int(fields[19]) * 1_000_000_000 // hz - boot, 1_000_000_000 // hz  # field 22
+    return int(fields[19]) * 1_000_000_000 // hz - boot, "node", 1_000_000_000 // hz  # field 22
+
+
+def process_start_ns(pid):
+    """A live process's fork time on the node clock, and its resolution (ns)."""
+    start = process_start(pid)
+    if start is None:
+        return None
+    ns, domain, resolution = start
+    if domain == "wall":
+        ns -= time.time_ns() - node_clock_ns()
+    return ns, resolution
+
+
+def nofile_limit(launcher_pid):
+    """(RLIMIT_NOFILE soft limit, whose) for the launcher.
+
+    Linux reads the launcher's own from /proc/<pid>/limits. macOS exposes no
+    other process's limits, and neither the manifest nor the registry records
+    it: this tool's own is reported, which the launcher inherits through
+    subprocess.Popen and never changes (talOS/launcher calls no setrlimit).
+    """
+    try:
+        with open(f"/proc/{launcher_pid}/limits") as stream:
+            for line in stream:
+                if line.startswith("Max open files"):
+                    return line.split()[3], "the launcher's"
+    except OSError:
+        pass
+    soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    return ("unlimited" if soft == resource.RLIM_INFINITY else str(soft),
+            "this tool's, which the launcher inherits")
 
 
 def is_python(binary):
@@ -255,8 +418,13 @@ class Session:
         raise RuntimeError(f"timed out after {timeout_s} s waiting for {what}")
 
     def kill(self, name, while_down=None):
-        """SIGKILLs a node's current run; returns (kill stamp, restart, new pid).
+        """SIGKILLs a node's current run; returns its record.
 
+        The record: the kill's clock_pair ("node_ns", "wall_ns", "pair_ns")
+        and another once the restart was seen ("after_..."), "old_pid",
+        "new_pid", "restart" (the new run's number), "fork" (process_start of
+        the new pid, read at once) and "node" (the member's manifest entry
+        then, whose runs[] holds at most 32 runs: session.h kMaxRecordedRuns).
         while_down runs after the run has exited and before its restart: the
         launcher is stopped (SIGSTOP) until it returns.
         """
@@ -267,7 +435,7 @@ class Session:
         if while_down is not None:
             os.kill(self.process.pid, signal.SIGSTOP)
         try:
-            stamp = node_clock_ns()
+            stamp = clock_pair()
             os.kill(pid, signal.SIGKILL)
             if while_down is not None:
                 time.sleep(0.2)  # the kernel tears down the run's mappings
@@ -278,7 +446,13 @@ class Session:
         nodes = self.wait(lambda n: n[name]["restart_count"] > count and
                           n[name]["pid"] > 0 and n[name]["pid"] != pid, 10,
                           f"{name} to restart")
-        return stamp, nodes[name]["restart_count"], nodes[name]["pid"]
+        new_pid = nodes[name]["pid"]
+        fork = process_start(new_pid)
+        after = clock_pair()
+        return {"node_ns": stamp[0], "wall_ns": stamp[1], "pair_ns": stamp[2],
+                "after_node_ns": after[0], "after_wall_ns": after[1],
+                "after_pair_ns": after[2], "old_pid": pid, "new_pid": new_pid,
+                "restart": nodes[name]["restart_count"], "fork": fork, "node": nodes[name]}
 
     def stop(self):
         if self.process.poll() is None:
@@ -297,9 +471,10 @@ class Session:
 
 
 def measure(args, workspace, tmp):
-    """Runs the session; returns (kills, python spawns, failures)."""
+    """Runs the session; returns (kills, python spawns, failures, RLIMIT_NOFILE)."""
     session = Session(args, workspace, tmp)
     kills, spawns, failures, loads = [], [], [], []
+    nofile = None
     python = {}
     spacing_s = (args.restart_window_ms + 500) / 1000
     try:
@@ -327,10 +502,11 @@ def measure(args, workspace, tmp):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         if loads:
             time.sleep(1)
+        nofile = nofile_limit(session.process.pid)
         for _ in range(args.kills):
-            stamp, restart, _ = session.kill(args.node)
-            kills.append((stamp, restart))
-            time.sleep(max(0.0, spacing_s - (node_clock_ns() - stamp) / 1e9))
+            kill = session.kill(args.node)
+            kills.append(kill)
+            time.sleep(max(0.0, spacing_s - (node_clock_ns() - kill["node_ns"]) / 1e9))
         for load in loads:
             load.kill()
             load.wait()
@@ -341,50 +517,97 @@ def measure(args, workspace, tmp):
             for _ in range(args.python_kills):
                 evicted = []
                 evict = (lambda: evicted.append(evict_cache(binary))) if args.evict_cache else None
-                stamp, restart, pid = session.kill(name, evict)
+                kill = session.kill(name, evict)
+                restart = kill["restart"]
                 cache = ("warm" if not evicted else "evicted" if evicted[0]
                          else "warm (eviction failed)")
-                start = process_start_ns(pid)
+                start = process_start_ns(kill["new_pid"])
                 if start is None:
                     failures.append(f"{name} restart {restart}: exited before its start was read")
                 else:
                     spawns.append({"node": name, "restart": restart, "cache": cache,
                                    "spawn_ns": start[0], "resolution_ns": start[1]})
-                time.sleep(max(0.0, spacing_s - (node_clock_ns() - stamp) / 1e9))
+                time.sleep(max(0.0, spacing_s - (node_clock_ns() - kill["node_ns"]) / 1e9))
     finally:
         for load in loads:
             load.kill()
             load.wait()
         session.stop()
     stages = []
-    for stamp, restart in kills:
+    for kill in kills:
         try:
-            stages.append(restart_stages(read_tlog(session.tlog(args.node, restart)),
-                                         stamp, args.node))
+            stages.append(kill_stages(read_tlog(session.tlog(args.node, kill["restart"])),
+                                      kill, kill["node"], args.node))
         except (OSError, ValueError) as error:
-            failures.append(f"{args.node} restart {restart}: {error}")
+            failures.append(f"{args.node} restart {kill['restart']}: {error}")
     for spawn in spawns:
         try:
             origin = read_tlog(session.tlog(spawn["node"], spawn["restart"]))["origin_ns"]
             spawn["ms"] = (origin - spawn["spawn_ns"]) / 1e6
         except (OSError, ValueError) as error:
             failures.append(f"{spawn['node']} run {spawn['restart']}: {error}")
-    return stages, [s for s in spawns if "ms" in s], failures
+    return stages, [s for s in spawns if "ms" in s], failures, nofile
 
 
-def report(args, tmp, stages, spawns, failures):
+def percentile_99(values):
+    if len(values) == 1:
+        return values[0]
+    return statistics.quantiles(values, n=100, method="inclusive")[98]
+
+
+def substage_report(stages):
+    """The SIGKILL → origin split: per-stage table, per kill and clock check."""
+    print("\n## SIGKILL → origin, split at the launcher's reap and the new fork")
+    print("Reaped: the run's manifest end_wall_ns (after waitpid and the run's "
+          "bookkeeping). Fork: the new process's start time, resolution "
+          f"{max(s['resolution'] for s in stages):g} ms. Spawn returned: the new "
+          "run's start_wall_ns (exec done and the group guardian's descriptors "
+          "closed).")
+    print("\n| Sub-stage | ms, median (range) | p99 | max |\n|---|---|---|---|")
+    for key, label in SUBSTAGES:
+        values = [s[key] for s in stages if s[key] is not None]
+        if values:
+            print(f"| {label} | {summary(values)} | {percentile_99(values):.1f} | "
+                  f"{max(values):.1f} |")
+        else:
+            print(f"| {label} | n/a | n/a | n/a |")
+    totals = [s["total"] for s in stages]
+    print(f"\nTotal p99 {percentile_99(totals):.1f} ms, max {max(totals):.1f} ms; "
+          f"kills over 100 ms: {sum(t > 100 for t in totals)}; "
+          f"over 300 ms: {sum(t > 300 for t in totals)}")
+    print("\n| Kill | SIGKILL → reaped | reaped → fork | fork → origin | "
+          "fork → spawn returned | total |\n|---|---|---|---|---|---|")
+    for index, s in enumerate(stages, 1):
+        cells = " | ".join("n/a" if s[key] is None else f"{s[key]:.1f}"
+                           for key, _ in SUBSTAGES)
+        print(f"| {index} | {cells} | {s['total']:.1f} |")
+    worst = max(stages, key=lambda s: abs(s["residual"]))
+    unmapped = sum(any(s[key] is None for key, _ in SUBSTAGES) for s in stages)
+    print(f"\nSum of the first three − SIGKILL → origin: max |residual| "
+          f"{abs(worst['residual']):.3f} ms (tolerance {worst['tolerance']:.3f} ms: "
+          "the wall clock's drift against the node clock between the kill and "
+          "the restart's observation)")
+    if unmapped:
+        print(f"{unmapped} kill(s) past the tolerance: the stage crossing clocks "
+              "is n/a; the wall and node stages are reported apart")
+
+
+def report(args, tmp, stages, spawns, failures, nofile=None):
     clock = "CLOCK_MONOTONIC_RAW" if sys.platform == "darwin" else "CLOCK_MONOTONIC"
     load = f"{args.disk_load} writers rewriting and syncing 256 MiB files" if args.disk_load else "idle"
     print(f"# Restart latency: {args.node}, {len(stages)}/{args.kills} SIGKILLs measured")
     print(f"Config: {args.config}; --restart-window-ms {args.restart_window_ms}; disk: {load}")
     print(f"Session and disk load in {tmp} (TMPDIR selects the disk)")
     print(f"Host: {platform.system()} {platform.release()} {platform.machine()}, "
-          f"{os.cpu_count()} CPUs; kill stamps on {clock}")
+          f"{os.cpu_count()} CPUs; kill stamps on {clock} and the wall clock")
+    if nofile is not None:
+        print(f"RLIMIT_NOFILE soft limit: {nofile[0]} ({nofile[1]})")
     if stages:
         print("\n| Stage | ms, median (range) |\n|---|---|")
         for key, label in STAGES:
             print(f"| {label.format(node=args.node)} | {summary([s[key] for s in stages])} |")
         print("\nPer kill, total ms: " + ", ".join(f"{s['total']:.1f}" for s in stages))
+        substage_report(stages)
     if spawns:
         resolution = max(s["resolution_ns"] for s in spawns) / 1e6
         print("\n## Python node spawn → event-loop origin (registry row claimed next)")
@@ -432,12 +655,12 @@ def main():
     args.config = workspace / args.config
     tmp = Path(tempfile.mkdtemp(prefix="talos-restart-latency-"))
     try:
-        stages, spawns, failures = measure(args, workspace, tmp)
+        stages, spawns, failures, nofile = measure(args, workspace, tmp)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"restart_latency: {error}; launcher log and session kept in {tmp}",
               file=sys.stderr)
         return 1
-    report(args, tmp, stages, spawns, failures)
+    report(args, tmp, stages, spawns, failures, nofile)
     if failures or args.keep:
         print(f"Session kept in {tmp}", file=sys.stderr)
     else:

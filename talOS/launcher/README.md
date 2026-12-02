@@ -992,8 +992,28 @@ exec and dynamic loading, config parse and topic attach) depends on the host.
 
 `restart_latency` measures it from the restarted run's `.tlog` on any host:
 SIGKILL → event-loop origin, origin → `run()`, `run()` → first tick, first
-tick → first request and the total, as median (range). The
-config's nodes come from `bazel-bin`, so build them first:
+tick → first request and the total, as median (range). It splits SIGKILL →
+origin at two stamps it reads from the manifest when it sees the restart and
+from the new process, and gives each sub-stage's median (range), p99 and max,
+a row per kill, and how many totals pass 100 ms and 300 ms:
+
+| Sub-stage | From → to | What it holds |
+|---|---|---|
+| SIGKILL → reaped | the kill (wall clock) → the killed run's `runs[].end_wall_ns` | the old process's teardown in the kernel (its files closed before any death notice), the launcher's wakeup, `waitpid` and the run's end bookkeeping |
+| reaped → fork | → the new process's start time | the rest of that supervision pass, the restart's log budget and the spawn's pipes |
+| fork → origin | → the restarted run's event-loop origin (node clock) | the guardian's `fork`, `exec`, dynamic loading and static initialisers, flag parsing |
+| fork → spawn returned | → the new run's `runs[].start_wall_ns` | the launcher's wait for the exec and for the group guardian to close its inherited descriptors; it overlaps fork → origin, since the node does not wait for its guardian, and is not part of the sum |
+
+The first three sum to SIGKILL → origin. The fork is read on one clock (macOS
+wall clock, 1 µs; Linux node clock, one clock tick, 10 ms) and carried to the
+other by the wall − node offset sampled when the restart is seen, so the sum
+differs from SIGKILL → origin by that offset's drift since the kill (an NTP
+slew or step). The tool prints the largest difference and its tolerance; a
+kill past the tolerance shows the sub-stage that crosses clocks as `n/a`. It
+also prints `RLIMIT_NOFILE`'s soft limit: on Linux the launcher's own, on
+macOS its own, which the launcher inherits (neither the manifest nor the
+registry records it). The config's nodes come from `bazel-bin`, so build
+them first:
 
 ```sh
 bazel run //talOS/launcher:restart_latency -- \
