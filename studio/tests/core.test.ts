@@ -904,19 +904,29 @@ test('wire channels cannot impersonate Studio-derived series', () => {
       /Reserved derived\//);
 });
 
+// Each frame's derived pose error, against the frame's chassis estimate
+// (1, 2, yaw 0), is the one its own truth gives, at every frame replay or a
+// seek shows: 5 m, then 10 m and 60 degrees, then 0.
 test('derived series persist in history through seek and replay', () => {
   const decoder = new TelemetryDecoder();
   const coordinator = new Coordinator();
-  for (const sequence of [0n, 1n, 2n])
-    coordinator.timeline.append(decoder.decode(demoPacket(sequence))!);
+  const truths = [[4, 6, 0], [7, 10, -Math.PI / 3], [1, 2, 0]];
+  truths.forEach(([x, y, yaw], i) => coordinator.timeline.append(decoder.decode(
+      valueFrame(BigInt(i), 7, [x, y, yaw, 1], 42n, {dictionary: simPoseChannels}))!));
+  const shown = () => {
+    const channels = coordinator.snapshot()!.channels;
+    return [channels['derived/pose_error_m'],
+            Math.round(channels['derived/heading_error_deg'] * 1e9) / 1e9];
+  };
   coordinator.seek(1000000000n);
   const first = coordinator.snapshot()!;
-  const error = first.channels['derived/pose_error_m'];
-  assert.ok(error > 0);
+  assert.deepEqual(shown(), [5, 0]);
   coordinator.mode = 'REPLAY_PLAYING';
-  coordinator.tick(40000000n);
-  assert.notEqual(coordinator.snapshot()!.channels['derived/pose_error_m'], error);
+  coordinator.tick(20000000n);
+  assert.deepEqual(shown(), [10, 60]);
+  coordinator.tick(20000000n);
+  assert.deepEqual(shown(), [0, 0]);
   coordinator.seek(1000000000n);
-  assert.equal(coordinator.snapshot()!.channels['derived/pose_error_m'], error);
+  assert.deepEqual(shown(), [5, 0]);
   assert.equal(coordinator.timeline.exact(1000000000n), first);
 });
