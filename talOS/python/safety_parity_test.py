@@ -78,35 +78,51 @@ eject_us = 100000
 
 class SafetyParityTest(unittest.TestCase):
     # REQ-SAFE-27: Python/C-ABI cannot bypass the devices flush by calling
-    # talos_publisher_send on the devices layer's /hw/request/<node> slot.
+    # talos_publisher_send on the devices layer's /hw/request/<node> slot:
+    # the send fails and the slot is as it was. The slot is read inside the
+    # same update(), since the flush after it publishes the node's own
+    # request over anything the send could have left.
     def test_publisher_send_refuses_hardware_request_slot(self):
         sim = Sim.from_toml(ROBOT_TOML)
-        hw = SimHardware(sim)
+        _hw = SimHardware(sim)  # its States let the flush send
         results = []
+        # sizeof(talos::hardware::Packet) == 1436.
+        packet_bytes = 1436
+
+        def latest_request():
+            buffer = ctypes.create_string_buffer(packet_bytes)
+            found = _abi.lib.talos_sim_latest_raw(
+                sim._handle, b"/hw/request/roller", buffer, packet_bytes)
+            return found, buffer.raw
 
         class Forged:
             def __init__(self, node):
                 self.node = node
+                self.updates = 0
                 # First output device registers /hw/request/roller at slot 0.
                 self.wheel = talos.Motor(node, "wheel")
 
             def update(self):
-                if results:
+                self.updates += 1
+                # The second update, so the slot holds the first's flush.
+                if self.updates != 2:
                     return
-                # sizeof(talos::hardware::Packet) == 1436.
-                payload = bytes(1436)
+                before = latest_request()
+                payload = b"\xa5" * packet_bytes
                 status = _abi.lib.talos_publisher_send(
                     self.node._handle, 0, payload, len(payload))
                 err = _abi.lib.talos_last_error().decode()
-                results.append((status, err))
+                results.append((status, err, before, latest_request()))
 
         sim.add(Forged, "roller")
-        sim.step(0.02)
+        sim.step(0.03)
         self.assertEqual(len(results), 1)
-        self.assertEqual(results[0][0], _abi.ERR)
-        self.assertIn("hardware request", results[0][1])
-        self.assertEqual(hw.motor_request("roller", "wheel").mode,
-                         talos.Mode.NEUTRAL)
+        status, err, before, after = results[0]
+        self.assertEqual(status, _abi.ERR)
+        self.assertIn("hardware request", err)
+        self.assertEqual(before[0], 1, "no flush before the attempt")
+        self.assertEqual(after, before,
+                         "the refused send changed /hw/request/roller")
 
     # REQ-SAFE-14, REQ-SAFE-09: Python/C-ABI cannot forge an active
     # TargetEnvelope by calling talos_publisher_send on a TargetLane slot

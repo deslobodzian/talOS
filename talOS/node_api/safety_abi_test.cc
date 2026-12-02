@@ -26,18 +26,31 @@ command_timeout_us = 100000
 can_id = 1
 )";
 
+constexpr const char* kRequestTopic = "/hw/request/roller";
+
 struct ForgedWriter {
+  TalosSim* sim = nullptr;
   TalosNode* node = nullptr;
   int64_t motor = -1;
+  int updates = 0;
   int32_t send_status = 0;
   std::string send_error;
   bool attempted = false;
+  // The newest message on the request topic just before and just after the
+  // attempt, inside the same update(), before the flush that follows it.
+  int32_t found_before = -1;
+  int32_t found_after = -1;
+  talos::hardware::Packet before{};
+  talos::hardware::Packet after{};
 };
 
 int32_t ForgedWriterUpdate(void* user) {
   auto& w = *static_cast<ForgedWriter*>(user);
-  if (w.attempted) return 0;
+  // The second update(), so the slot already holds the first one's flush.
+  if (++w.updates != 2) return 0;
   w.attempted = true;
+  w.found_before =
+      talos_sim_latest_raw(w.sim, kRequestTopic, &w.before, sizeof(w.before));
   // Build a non-neutral hardware::Command for motor CAN id 1 and attempt to
   // inject it directly into publisher slot 0 (the devices layer's /hw/request
   // publisher) via talos_publisher_send, bypassing robot_enabled and target
@@ -52,6 +65,8 @@ int32_t ForgedWriterUpdate(void* user) {
       static_cast<uint32_t>(talos::hardware::Encode(cmd, packet.data));
   w.send_status = talos_publisher_send(w.node, 0, &packet, sizeof(packet));
   w.send_error = talos_last_error();
+  w.found_after =
+      talos_sim_latest_raw(w.sim, kRequestTopic, &w.after, sizeof(w.after));
   return 0;
 }
 
@@ -82,23 +97,25 @@ class SafetyAbiTest : public ::testing::Test {
 };
 
 // REQ-SAFE-27: talos_publisher_send refuses to write directly to the devices
-// layer's /hw/request/<node> publisher slot (RULES.md 2).
+// layer's /hw/request/<node> publisher slot (RULES.md 2): it fails, and the
+// slot is as it was. The slot is read inside the same update(): what the
+// hardware applies after the tick cannot show a forged request, since the
+// flush that follows update() publishes the node's own request after it.
 TEST_F(SafetyAbiTest, PublisherSendRefusesHardwareRequestSlot) {
-  ForgedWriter writer;
+  ForgedWriter writer{.sim = sim_};
   ASSERT_NE(talos_sim_add(sim_, "roller", &BuildForgedWriter, &writer), nullptr)
       << talos_last_error();
-  ASSERT_EQ(talos_sim_step(sim_, 20 * kMs), TALOS_OK) << talos_last_error();
+  ASSERT_EQ(talos_sim_step(sim_, 30 * kMs), TALOS_OK) << talos_last_error();
 
-  EXPECT_TRUE(writer.attempted);
+  ASSERT_TRUE(writer.attempted);
   EXPECT_EQ(writer.send_status, TALOS_ERR);
   EXPECT_NE(writer.send_error.find("hardware request"), std::string::npos)
       << writer.send_error;
-
-  TalosMotorRequest req{};
-  ASSERT_EQ(talos_sim_hardware_motor_request(hw_, "roller", "wheel", &req),
-            TALOS_OK);
-  EXPECT_EQ(req.mode, TALOS_MODE_NEUTRAL);
-  EXPECT_DOUBLE_EQ(req.demand, 0.0);
+  ASSERT_EQ(writer.found_before, 1) << "no flush before the attempt";
+  ASSERT_EQ(writer.found_after, 1);
+  EXPECT_EQ(std::memcmp(&writer.before, &writer.after, sizeof(writer.before)),
+            0)
+      << "the refused send changed " << kRequestTopic;
 }
 
 // REQ-SAFE-14, REQ-SAFE-09: talos_publisher_send refuses to write directly to
