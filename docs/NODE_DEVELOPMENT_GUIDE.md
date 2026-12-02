@@ -392,7 +392,10 @@ that tick. A Python node composes the same C++ classes as
 `RollerWithSensor` (`//talOS/python:mechanisms`): the same method names,
 the C++ getters as properties (`phase`, `at_speed`, `position_rot`, ...),
 `state()` returning the `control` message, and a request outside
-`update()` raising `TalosError`.
+`update()` raising `TalosError`. A mechanism whose constructor throws (a bad
+parameter) raises `TalosError` and, like a
+[hosted class](#c-nodes-hosted-from-python), leaves the node unable to
+start, even if it caught the error.
 
 Motor `temperature_c` is device temperature in Celsius; `supply_current_a`
 is supply-side current, not `current` (stator current). All three use 0.1-unit

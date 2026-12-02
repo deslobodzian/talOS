@@ -440,7 +440,10 @@ int32_t talos_operator_arming_disarm(TalosNode* node, int64_t arming);
 // as the node) and addressed by the index the open returns. Each call is the
 // C++ method of the same name: requests (set_goal, hold, stop, clear_fault)
 // and update fail, naming the mechanism, outside the node's update(), and
-// the open fails, naming the key, on a missing or invalid parameter. *_state
+// the open fails, naming the key, on a missing or invalid parameter; once
+// the mechanism's constructor has begun (any open but a NULL node or a NULL
+// or empty name), a failed open also fails the node's start, naming the
+// class, as a failed talos::detail::HostCppNode does. *_state
 // fills what the getters return now (as of the last update(), when they
 // change) and, for position and velocity, `message`, unless it is NULL, with
 // the control message state() returns (control::PositionState,

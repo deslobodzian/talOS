@@ -88,15 +88,31 @@ std::vector<std::unique_ptr<RollerWithSensor>>& All(Mechanisms& all) {
   return all.roller;
 }
 
+// A throw once M's construction has begun fails the node's start, as a
+// hosted class's does (detail::HostCppNode): the constructor has already
+// opened its devices (a hardware request and its flush, a Driver Station
+// reader) and cannot take them back, so a caller that caught the error
+// would otherwise start a node half built. The error still reaches the
+// caller. A refusal before it (no node, no name) leaves the node usable.
 template <class M>
-std::int64_t Open(TalosNode* node, const char* name) {
+std::int64_t Open(TalosNode* node, const char* name, const char* class_name) {
   Node& n = AsNode(node);
-  // Built before the store is attached, so the devices layer it opens is
-  // older and outlives it.
-  auto mechanism = std::make_unique<M>(n, NonNull(name, "mechanism name"));
-  auto& list = All<M>(n.extension<Mechanisms>());
-  list.push_back(std::move(mechanism));
-  return static_cast<std::int64_t>(list.size() - 1);
+  const char* checked = NonNull(name, "mechanism name");
+  if (*checked == '\0') throw std::invalid_argument("empty mechanism name");
+  try {
+    // Built before the store is attached, so the devices layer it opens is
+    // older and outlives it.
+    auto mechanism = std::make_unique<M>(n, checked);
+    auto& list = All<M>(n.extension<Mechanisms>());
+    list.push_back(std::move(mechanism));
+    return static_cast<std::int64_t>(list.size() - 1);
+  } catch (const std::exception& e) {
+    detail::FailHostedNode(n, class_name, e.what());
+    throw;
+  } catch (...) {
+    detail::FailHostedNode(n, class_name, "unknown error");
+    throw;
+  }
 }
 
 // A lookup: it never adds the Mechanisms extension to a node without one.
@@ -149,8 +165,9 @@ extern "C" {
 // --- PositionMechanism -------------------------------------------------------
 
 int64_t talos_position_mechanism_open(TalosNode* node, const char* name) {
-  return Guard<int64_t>(-1,
-                        [&] { return Open<PositionMechanism>(node, name); });
+  return Guard<int64_t>(-1, [&] {
+    return Open<PositionMechanism>(node, name, "PositionMechanism");
+  });
 }
 
 int32_t talos_position_mechanism_set_goal(TalosNode* node, int64_t index,
@@ -220,8 +237,9 @@ int32_t talos_position_mechanism_state(TalosNode* node, int64_t index,
 // --- VelocityMechanism -------------------------------------------------------
 
 int64_t talos_velocity_mechanism_open(TalosNode* node, const char* name) {
-  return Guard<int64_t>(-1,
-                        [&] { return Open<VelocityMechanism>(node, name); });
+  return Guard<int64_t>(-1, [&] {
+    return Open<VelocityMechanism>(node, name, "VelocityMechanism");
+  });
 }
 
 int32_t talos_velocity_mechanism_set_goal(TalosNode* node, int64_t index,
@@ -262,7 +280,9 @@ int32_t talos_velocity_mechanism_state(TalosNode* node, int64_t index,
 // --- RollerWithSensor --------------------------------------------------------
 
 int64_t talos_roller_with_sensor_open(TalosNode* node, const char* name) {
-  return Guard<int64_t>(-1, [&] { return Open<RollerWithSensor>(node, name); });
+  return Guard<int64_t>(-1, [&] {
+    return Open<RollerWithSensor>(node, name, "RollerWithSensor");
+  });
 }
 
 int32_t talos_roller_with_sensor_set_goal(TalosNode* node, int64_t index,

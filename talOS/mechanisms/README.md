@@ -147,7 +147,14 @@ kept driving it, and is taken again only after a longer one (`hold()`
 below).
 
 Each class allocates only in its constructor. A bad parameter throws
-`std::invalid_argument` naming `<name>.<key>` at construction.
+`std::invalid_argument` naming `<name>.<key>` at construction. By then the
+constructor has opened its devices (the motor, so the node's hardware
+request and flush; `PositionMechanism` a Driver Station reader), which stay
+on the node. From Python (`talos.mechanisms`) the error raises `TalosError`
+with that message, and the node then never starts, even if it caught the
+error: its start (`sim.add`, `talos.run`, `--describe`) fails naming the
+class and the error, as for a
+[hosted class](../../docs/NODE_DEVELOPMENT_GUIDE.md#c-nodes-hosted-from-python).
 
 ## PositionMechanism
 

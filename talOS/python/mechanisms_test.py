@@ -247,6 +247,28 @@ class MechanismsTest(unittest.TestCase):
         with self.assertRaisesRegex(talos.TalosError, "tolerance_rot"):
             sim.add(Arm, "arm")
 
+    # REQ-DEV-09: a node that catches a mechanism's construction error and
+    # carries on does not start: the mechanism had already opened its motor
+    # and Driver Station reader. The caller saw the error itself first.
+    def test_a_caught_failed_mechanism_fails_the_nodes_start(self):
+        caught = []
+
+        class CatchingArm:
+            def __init__(self, node):
+                try:
+                    PositionMechanism(node, "arm")
+                except talos.TalosError as err:
+                    caught.append(str(err))
+
+        sim = Sim.from_toml(ROBOT_TOML.replace("tolerance_rot = 0.01",
+                                               "tolerance_rot = -1.0"))
+        with self.assertRaisesRegex(
+                talos.TalosError,
+                r"PositionMechanism .*arm\.tolerance_rot must be > 0"):
+            sim.add(CatchingArm, "arm")
+        self.assertEqual(len(caught), 1)
+        self.assertIn("arm.tolerance_rot must be > 0", caught[0])
+
     # REQ-SAFE-36, REQ-CONTRACT-14: PositionMechanism.homed queries the live
     # motor zero state, matching C++ PositionMechanism::homed() even before
     # arm.update() runs on the tick after a device reset drops the zero.

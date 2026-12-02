@@ -20,7 +20,10 @@
 Each class is the C++ one in talOS/mechanisms, run through
 libtalos_node's C ABI: the same parameters ([<name>] table), the same
 control, homing, readiness and faults (talOS/mechanisms/README.md). Take
-them in __init__; the C++ object lives as long as the node. Requests
+them in __init__; the C++ object lives as long as the node. A constructor
+that fails (a bad parameter) raises TalosError, and the node then never
+starts, even if __init__ caught it: the C++ constructor had already opened
+its devices on the node, so its start fails naming the class. Requests
 (set_goal, hold, stop, clear_fault) and update() are taken only inside the
 node's update() and raise TalosError, naming the mechanism, anywhere else;
 a request lasts that tick only. Call set_goal only with a live talos.Target.

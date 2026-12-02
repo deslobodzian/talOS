@@ -2263,6 +2263,145 @@ eject_us = 100000
   talos_sim_destroy(sim);
 }
 
+// Each mechanism's constructor opens its devices (a hardware request and its
+// flush; PositionMechanism a Driver Station reader) before its parameter
+// checks, so each config below fails after construction has begun.
+constexpr const char* kFailingMechanismsToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.roller.motors.wheel]
+can_id = 9
+
+[subsystems.arm.motors.arm]
+can_id = 1
+[subsystems.arm.arm]
+tolerance_rot = -1.0
+
+[subsystems.shooter.motors.flywheel]
+can_id = 2
+[subsystems.shooter.flywheel]
+at_speed_exit_frac = 2.0
+
+[subsystems.intake.motors.roller]
+can_id = 3
+[subsystems.intake.digital_inputs.beam]
+dio = 1
+[subsystems.intake.roller]
+sensor = "beam"
+eject_v = -6.0
+eject_us = 100000
+)";
+
+using MechanismOpen = int64_t (*)(TalosNode*, const char*);
+
+struct CatchingOpener {
+  MechanismOpen open = nullptr;
+  const char* name = nullptr;
+  bool teleop_lane = false;  // also write roller's teleop lane, unarmed
+  int64_t rc = 0;
+  std::string error;
+};
+
+int32_t BuildCatchingOpener(TalosNode* node, void* user) {
+  auto& c = *static_cast<CatchingOpener*>(user);
+  c.rc = c.open(node, c.name);
+  c.error = talos_last_error();
+  if (c.teleop_lane &&
+      talos_target_lane_open(node, "roller", "teleop", sizeof(float),
+                             alignof(float), &kFloatSchema, -1) < 0) {
+    return 1;
+  }
+  return 0;  // the caller carries on, as a Python node that catches does
+}
+
+// REQ-DEV-09: a mechanism whose construction threw after it began fails its
+// node's start, naming the class and the error, even when the caller caught
+// the error, since what it opened stays on the node; the caller sees the
+// error as before. A caught refusal before construction (no name, an empty
+// one) leaves the node to start.
+TEST(NodeApiMechanisms, CaughtFailedOpenFailsTheNodesStart) {
+  struct Case {
+    const char* node;
+    CatchingOpener opener;
+    const char* class_name;
+    const char* error;
+  };
+  const Case cases[] = {
+      // A Driver Station reader writing an unarmed teleop lane: refused for
+      // the mechanism, not for REQ-SAFE-14, which the node never asked for.
+      {"arm",
+       {&talos_position_mechanism_open, "arm", true},
+       "PositionMechanism",
+       "arm.tolerance_rot must be > 0"},
+      {"shooter",
+       {&talos_velocity_mechanism_open, "flywheel"},
+       "VelocityMechanism",
+       "flywheel.at_speed_exit_frac must be in (0, 1]"},
+      {"intake",
+       {&talos_roller_with_sensor_open, "roller"},
+       "RollerWithSensor",
+       "roller.intake_v"},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.class_name);
+    TalosSim* sim = talos_sim_from_toml(kFailingMechanismsToml);
+    ASSERT_NE(sim, nullptr) << talos_last_error();
+    CatchingOpener opener = c.opener;
+    EXPECT_EQ(talos_sim_add(sim, c.node, &BuildCatchingOpener, &opener),
+              nullptr);
+    const std::string refused = talos_last_error();
+    EXPECT_NE(refused.find(c.class_name), std::string::npos) << refused;
+    EXPECT_NE(refused.find(c.error), std::string::npos) << refused;
+    EXPECT_EQ(refused.find("REQ-SAFE-14"), std::string::npos) << refused;
+    EXPECT_EQ(opener.rc, -1);
+    EXPECT_NE(opener.error.find(c.error), std::string::npos) << opener.error;
+    talos_sim_destroy(sim);
+
+    for (const char* refusal : {static_cast<const char*>(nullptr), ""}) {
+      TalosSim* usable = talos_sim_from_toml(kFailingMechanismsToml);
+      ASSERT_NE(usable, nullptr) << talos_last_error();
+      CatchingOpener before = c.opener;
+      before.name = refusal;
+      before.teleop_lane = false;
+      EXPECT_NE(talos_sim_add(usable, c.node, &BuildCatchingOpener, &before),
+                nullptr)
+          << talos_last_error();
+      EXPECT_EQ(before.rc, -1);
+      EXPECT_EQ(talos_sim_step(usable, 10 * kMs), TALOS_OK)
+          << talos_last_error();
+      talos_sim_destroy(usable);
+    }
+  }
+}
+
+// REQ-DEV-09: the standalone run's --describe constructs the node as a run
+// does, so the same caught failure fails it, naming the class.
+TEST(NodeApiMechanisms, CaughtFailedOpenFailsTheNodesDescribe) {
+  const char* tmp = std::getenv("TEST_TMPDIR");
+  ASSERT_NE(tmp, nullptr);
+  const std::string config = std::string{tmp} + "/failing_mechanisms.toml";
+  std::ofstream{config} << kFailingMechanismsToml;
+  CatchingOpener opener{&talos_position_mechanism_open, "arm", true};
+  std::string prog = "arm";
+  std::string describe = "--describe";
+  std::string flag = "--config";
+  std::string path = config;
+  char* argv[] = {prog.data(), describe.data(), flag.data(), path.data()};
+  ::testing::internal::CaptureStdout();
+  ::testing::internal::CaptureStderr();
+  const int32_t rc = talos_run(4, argv, "arm", "//talOS/node_api:arm",
+                               &BuildCatchingOpener, &opener);
+  const std::string out = ::testing::internal::GetCapturedStdout() +
+                          ::testing::internal::GetCapturedStderr() +
+                          talos_last_error();
+  EXPECT_NE(rc, 0) << out;
+  EXPECT_NE(out.find("PositionMechanism"), std::string::npos) << out;
+  EXPECT_NE(out.find("arm.tolerance_rot must be > 0"), std::string::npos)
+      << out;
+}
+
 // REQ-CONTRACT-13, REQ-OPS-20: talos_motor_hardware_index exposes the
 // configured motor slot index and rejects invalid nodes or non-motor indices.
 TEST(NodeApiStandalone, MotorHardwareIndexReturnsSlotAndRejectsInvalid) {
