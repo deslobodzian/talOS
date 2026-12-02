@@ -299,9 +299,9 @@ std::pair<SharedMemoryPtr, std::uint64_t> MakeAbandonedClosingSegment(
   return {std::move(mapping), segment_id};
 }
 
-// REQ-CONTRACT-36, REQ-OPS-03: destroying an RTMSQueue without calling
-// release_reader() frees its reader slots, wake receivers, and wake arms so
-// repeated open/register/destroy cycles never exhaust MAX_READERS.
+// REQ-CONTRACT-36: destroying an RTMSQueue without calling release_reader()
+// frees its reader slots, wake receivers, and wake arms so repeated
+// open/register/destroy cycles never exhaust MAX_READERS.
 TEST(RingRegistration, DestroyedQueueReleasesReaderSlotsAndWakeArms) {
   static_assert(std::is_nothrow_destructible_v<RTMSQueue>);
   static_assert(std::is_nothrow_move_assignable_v<RTMSQueue>);
@@ -449,8 +449,8 @@ TEST(RingRegistration, MoveAssignmentReleasesOverwrittenQueueReaderSlots) {
   EXPECT_EQ(header->readers[id_b].state.load(std::memory_order_acquire), 0U);
 }
 
-// REQ-OPS-03: a forked child destroying an inherited RTMSQueue must
-// not release its parent's reader slot or wake arm.
+// A forked child destroying an inherited RTMSQueue must not release its
+// parent's reader slot or wake arm.
 TEST(RingRegistration, ForkedChildDestructionPreservesParentReaderSlot) {
   constexpr std::size_t kSlots = 4;
   const std::string path = MakeUniquePath("/ring_fork_close");
