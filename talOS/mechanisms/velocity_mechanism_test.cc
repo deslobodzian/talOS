@@ -407,81 +407,49 @@ TEST_F(VelocityMechanismTest, SpinDownAfterATickWithoutAGoalStartsAtTheWheel) {
   EXPECT_NEAR(flywheel().commanded_rps(), wheel_rps - 10.0, 0.6);
 }
 
-// The same reversal when a CAN gap has left the wheel's sample old: valid
-// (below command_timeout_us) but 25 ms old at its State, past
-// ReadinessAgeBound (20 ms at 200 Hz). The wheel's speed is unknown, so the
-// first goal is neither commanded at once (-80, a full reversal of a
-// spinning flywheel) nor ramped from the old +80: the tick sends neutral and
-// drives nothing, and the next tries again. Once the frames return, reading
-// a braked wheel at 78 rps, the first State carrying one is read on the
-// tick after the next (one more neutral tick: the State goes out after the
-// tick that precedes it), and the reversal starts there at the measured 78
-// and falls 0.5 rps per 5 ms tick. REQ-SAFE-37
-TEST_F(VelocityMechanismTest, SpinDownWaitsForARecentSampleBeforeReversing) {
-  hw.ideal_motors();
-  Drive(80.0, 40ms);
-  ASSERT_DOUBLE_EQ(Applied().demand, 80.0);
-  hw.ideal_motors(false);
-  hw.set_motor("shooter", "flywheel", 0.0, 80.0, 0, /*velocity_age_us=*/25'000);
-  ReleaseTarget<control::VelocityTarget>(sim, "shooter", "teleop");
-  sim.step(5ms);
-  ASSERT_EQ(Applied().mode, Mode::kNeutral);
-
-  Drive(-80.0, 5ms);
-  ASSERT_TRUE(flywheel().connected()) << "the old sample is still valid";
-  EXPECT_EQ(Applied().mode, Mode::kNeutral) << "demand " << Applied().demand;
-  EXPECT_FALSE(flywheel().driving());
-  EXPECT_EQ(flywheel().phase(), VelocityPhase::kStopped);
-  EXPECT_DOUBLE_EQ(flywheel().commanded_rps(), 0.0);
-  EXPECT_DOUBLE_EQ(flywheel().goal_rps(), 0.0);
-  EXPECT_FALSE(flywheel().at_speed());
-
-  hw.set_motor("shooter", "flywheel", 0.0, 78.0);  // frames again
-  int neutral_ticks = 0;
-  for (; neutral_ticks < 10; ++neutral_ticks) {
-    Drive(-80.0, 5ms);
-    if (Applied().mode != Mode::kNeutral) break;
-    EXPECT_FALSE(flywheel().driving());
-  }
-  EXPECT_EQ(neutral_ticks, 1);
-  bool first = true;
-  for (const double expected_rps : {78.0, 77.5, 77.0}) {
-    if (!std::exchange(first, false)) Drive(-80.0, 5ms);
-    EXPECT_EQ(Applied().mode, Mode::kVelocity);
-    EXPECT_NEAR(Applied().demand, expected_rps, 1e-9);
-    EXPECT_NEAR(flywheel().commanded_rps(), expected_rps, 1e-9);
-    EXPECT_DOUBLE_EQ(flywheel().goal_rps(), -80.0);
-  }
-}
-
 // A sample is judged by its age at the tick: its age at its State plus that
 // State's age, so a gap in States (a quiet link, connected() still true
 // below command_timeout_us) ages it as a CAN gap does. The wheel's last
-// sample reads +80 and goal 0 arrives after a stale spell, on a tick whose
+// sample reads +80 and a goal arrives after a stale spell, on a tick whose
 // State is 15 ms old (two States lost): a sample 5'000 us old at that State,
 // 20'000 us at the tick and so exactly ReadinessAgeBound, starts the ramp at
 // 80; one 1 us older sends neutral. Neither do 90 ms without a State (17
-// lost) on a sample 0 us old at it: a ramp from the old +80 would spin a
-// braking wheel back up. States are 5 ms apart here, so the link's part is
-// pinned at 15 ms and the bound's two sides are set in the sample's age.
+// lost) on a sample 0 us old at it, nor a CAN gap that left the sample
+// 25'000 us old at a State the tick reads at once, with goal -80: a ramp
+// from the old +80 would spin a braking wheel back up, and the goal at once
+// would reverse a spinning flywheel. A refused tick drives nothing and
+// reports no goal, and the next tries again: once frames return (a braked
+// wheel at 78 rps after the CAN gap), the first tick that reads a recent
+// sample starts the ramp at the speed it measured and falls 0.5 rps per
+// 5 ms tick. After the CAN gap that takes one more neutral tick, the State
+// already out carrying the old sample. States are 5 ms apart here, so the
+// link's part is pinned and the bound's two sides are set in the sample's
+// age.
 // REQ-SAFE-37
 TEST_F(VelocityMechanismTest, SpinDownStartsOnlyFromASampleRecentAtTheTick) {
   hw.ideal_motors(false);
   struct Row {
     int lost_states;
     std::uint32_t velocity_age_us;
+    double goal_rps;
     bool drives;
+    int neutral_ticks_after;  // before the retry drives
+    double restart_rps;
   };
   for (const Row& row :
-       {Row{2, 5'000, true}, Row{2, 5'001, false}, Row{17, 0, false}}) {
+       {Row{2, 5'000, 0.0, true, 0, 0.0}, Row{2, 5'001, 0.0, false, 0, 80.0},
+        Row{17, 0, 0.0, false, 0, 80.0},
+        Row{0, 25'000, -80.0, false, 1, 78.0}}) {
     SCOPED_TRACE(::testing::Message() << "lost " << row.lost_states << " age "
                                       << row.velocity_age_us);
     sim.step(110ms);  // the lane goes stale: neutral, no previous command
     hw.set_motor("shooter", "flywheel", 0.0, 80.0, 0, row.velocity_age_us);
     sim.step(5ms);  // the last State before the gap carries it
-    hw.lose_states(row.lost_states);
-    sim.step(5ms * row.lost_states);
-    Drive(0.0, 5ms);
+    if (row.lost_states > 0) {
+      hw.lose_states(row.lost_states);
+      sim.step(5ms * row.lost_states);
+    }
+    Drive(row.goal_rps, 5ms);
     ASSERT_EQ(shooter.link_age,
               5ms * (row.lost_states + 1));  // the State this tick read
     ASSERT_TRUE(flywheel().connected());
@@ -489,11 +457,29 @@ TEST_F(VelocityMechanismTest, SpinDownStartsOnlyFromASampleRecentAtTheTick) {
       EXPECT_EQ(Applied().mode, Mode::kVelocity);
       EXPECT_DOUBLE_EQ(Applied().demand, 80.0);
       EXPECT_DOUBLE_EQ(flywheel().commanded_rps(), 80.0);
-    } else {
-      EXPECT_EQ(Applied().mode, Mode::kNeutral)
-          << "demand " << Applied().demand;
+      continue;
+    }
+    EXPECT_EQ(Applied().mode, Mode::kNeutral) << "demand " << Applied().demand;
+    EXPECT_FALSE(flywheel().driving());
+    EXPECT_EQ(flywheel().phase(), VelocityPhase::kStopped);
+    EXPECT_DOUBLE_EQ(flywheel().commanded_rps(), 0.0);
+    EXPECT_DOUBLE_EQ(flywheel().goal_rps(), 0.0);
+    EXPECT_FALSE(flywheel().at_speed());
+
+    hw.set_motor("shooter", "flywheel", 0.0, 78.0);  // frames again
+    int neutral_ticks = 0;
+    for (; neutral_ticks < 10; ++neutral_ticks) {
+      Drive(row.goal_rps, 5ms);
+      if (Applied().mode != Mode::kNeutral) break;
       EXPECT_FALSE(flywheel().driving());
-      EXPECT_DOUBLE_EQ(flywheel().commanded_rps(), 0.0);
+    }
+    EXPECT_EQ(neutral_ticks, row.neutral_ticks_after);
+    for (const double step_rps : {0.0, 0.5, 1.0}) {
+      if (step_rps > 0) Drive(row.goal_rps, 5ms);
+      EXPECT_EQ(Applied().mode, Mode::kVelocity);
+      EXPECT_NEAR(Applied().demand, row.restart_rps - step_rps, 1e-9);
+      EXPECT_NEAR(flywheel().commanded_rps(), row.restart_rps - step_rps, 1e-9);
+      EXPECT_DOUBLE_EQ(flywheel().goal_rps(), row.goal_rps);
     }
   }
 }
