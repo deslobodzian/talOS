@@ -17,7 +17,8 @@
 // "Scripted shooter" says the rest of what a launch does and when a body
 // waits: among others, while it would meet the shooter's previous launch in
 // flight, for at most 0.5 s after that launch, and while its geoms at the
-// exit would overlap a geom it collides with that is not the robot's.
+// exit, or on their first step from it, would overlap a geom it collides
+// with that is not the robot's.
 
 #include <cstddef>
 #include <cstdint>
@@ -64,9 +65,10 @@ class ScriptedShooters final : public WorldRules {
   std::span<const Shooter> shooters() const { return shooters_; }
   // Launches so far, every shooter's.
   uint64_t shots() const { return shots_; }
-  // Launches withheld so far because the body's geoms at the exit would
-  // overlap a geom it collides with off the shooter's robot (a field element,
-  // the floor, another body), counted once per shooter, body and step.
+  // Launches withheld so far because the body's geoms at the exit, or on
+  // their first step from it, would overlap a geom it collides with off the
+  // shooter's robot (a field element, the floor, another body), counted once
+  // per shooter, body and step.
   uint64_t blocked_exits() const { return blocked_exits_; }
 
   // The console report of held launches (README.md "Scripted shooter"):
@@ -123,11 +125,12 @@ class ScriptedShooters final : public WorldRules {
 
   // Launches `body` from `shooter` unless the flywheel is not turning forward,
   // another body is still at the exit, it would meet `leader` (a bodies_
-  // index; -1: none to space from) in flight, or its geoms at the exit would
-  // overlap the world (counted in blocked_exits_; `blocked_geom` set to the
+  // index; -1: none to space from) in flight, or its geoms at the exit or on
+  // their first step from it would overlap the world (counted in
+  // blocked_exits_; `blocked_geom` set to the
   // geom it would overlap, -1 for a pose that is not finite, else left
   // alone). True when it launched.
-  bool Launch(const mjModel_& model, mjData_& data, const Shooter& shooter,
+  bool Launch(mjModel_& model, mjData_& data, const Shooter& shooter,
               const Body& body, int leader, int& blocked_geom);
 
   std::vector<Shooter> shooters_;

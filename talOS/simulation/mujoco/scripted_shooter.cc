@@ -2,6 +2,7 @@
 
 #include <mujoco/mujoco.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -233,23 +234,153 @@ bool MeetsInFlight(const mjModel& m, const mjData& d, int leader_qpos,
   return std::isfinite(dist2) && dist2 < clearance * clearance;
 }
 
+constexpr int kNoOverlap = -2;
+constexpr int kNotFinite = -1;
+
+// Whether the segment from `from` to `from + along` enters geom `geom`, by
+// MuJoCo's ray casts (mj_rayMesh, mj_rayHfield, mju_rayGeom), whose
+// distance is in units of `along`. A plane (a half-space to the capsule
+// query) and an SDF (no public ray cast) are not cast.
+bool SegmentEnters(const mjModel& m, const mjData& d, int geom,
+                   const mjtNum* from, const mjtNum* along) {
+  mjtNum x = -1.0;
+  switch (m.geom_type[geom]) {
+    case mjGEOM_MESH:
+      x = mj_rayMesh(&m, &d, geom, from, along, nullptr);
+      break;
+    case mjGEOM_HFIELD:
+      x = mj_rayHfield(&m, &d, geom, from, along, nullptr);
+      break;
+    case mjGEOM_SPHERE:
+    case mjGEOM_CAPSULE:
+    case mjGEOM_ELLIPSOID:
+    case mjGEOM_CYLINDER:
+    case mjGEOM_BOX:
+      x = mju_rayGeom(At(d.geom_xpos, 3, geom), At(d.geom_xmat, 9, geom),
+                      At(m.geom_size, 3, geom), from, along, m.geom_type[geom],
+                      nullptr);
+      break;
+    default:
+      return false;
+  }
+  return x >= 0.0 && x <= 1.0;
+}
+
+// A segment from `from` to `from + along`; null `from`: none.
+struct Segment {
+  const mjtNum* from{nullptr};
+  const mjtNum* along{nullptr};
+};
+
+// The first geom, in id order, that geom `own` of `body`, posed where
+// d.geom_xpos and d.geom_xmat put it now with bounding radius `own_bound`
+// about `centre`, would overlap (a signed distance below zero,
+// mj_geomDistance), or that `path` would enter (SegmentEnters), among those
+// it collides with by MuJoCo's contype/conaffinity filter that are neither
+// the body's own nor on the robot whose root is `robot_root`; kNoOverlap
+// when none.
+int FirstOverlap(const mjModel& m, mjData& d, int own, int body, int robot_root,
+                 const std::array<mjtNum, 3>& centre, mjtNum own_bound,
+                 Segment path = {}) {
+  const int type = m.geom_contype[own];
+  const int affinity = m.geom_conaffinity[own];
+  for (int other = 0; other < m.ngeom; ++other) {
+    const int other_body = m.geom_bodyid[other];
+    if (other_body == body || m.body_rootid[other_body] == robot_root) {
+      continue;
+    }
+    if ((type & m.geom_conaffinity[other]) == 0 &&
+        (m.geom_contype[other] & affinity) == 0) {
+      continue;
+    }
+    // MuJoCo's own bounding-sphere filter; a plane's bound is 0 (infinite).
+    const mjtNum other_bound = m.geom_rbound[other];
+    if (own_bound > 0.0 && other_bound > 0.0) {
+      const mjtNum* at = At(d.geom_xpos, 3, other);
+      const mjtNum reach = own_bound + other_bound;
+      const mjtNum dx = at[0] - centre[0];
+      const mjtNum dy = at[1] - centre[1];
+      const mjtNum dz = at[2] - centre[2];
+      if (dx * dx + dy * dy + dz * dz > reach * reach) continue;
+    }
+    if (path.from != nullptr &&
+        SegmentEnters(m, d, other, path.from, path.along)) {
+      return other;
+    }
+    if (mj_geomDistance(&m, &d, own, other, 0.0, nullptr) < 0.0) return other;
+  }
+  return kNoOverlap;
+}
+
+// FirstOverlap of the volume geom `own`'s bounding sphere sweeps over
+// `travel` from where d.geom_xpos puts it now: a capsule of the bounding
+// radius whose axis is that path. Exact for a sphere geom (a FUEL), larger
+// than the swept geom for any other. The geom is made that capsule for the
+// queries, in the model (type, size, bounding radius) and the data (pose),
+// and put back bit for bit. The axis is also cast as a ray: MuJoCo's
+// capsule-box distance misses a thin box the axis pierces (deep inside the
+// capsule), and the ray finds every geom the axis enters. kNoOverlap when
+// the geom has no bounding radius or the travel is zero or not finite.
+int SweptOverlap(mjModel& m, mjData& d, int own, int body, int robot_root,
+                 const mjtNum* travel) {
+  const mjtNum radius = m.geom_rbound[own];
+  const mjtNum length = mju_norm3(travel);
+  if (!(radius > 0.0 && std::isfinite(radius)) ||
+      !(length > 0.0 && std::isfinite(length))) {
+    return kNoOverlap;
+  }
+  mjtNum* pose = At(d.geom_xpos, 3, own);
+  mjtNum* frame = At(d.geom_xmat, 9, own);
+  mjtNum* size = At(m.geom_size, 3, own);
+  const int saved_type = m.geom_type[own];
+  const mjtNum saved_bound = m.geom_rbound[own];
+  std::array<mjtNum, 3> saved_pose{};
+  std::array<mjtNum, 9> saved_frame{};
+  std::array<mjtNum, 3> saved_size{};
+  std::copy_n(pose, 3, saved_pose.begin());
+  std::copy_n(frame, 9, saved_frame.begin());
+  std::copy_n(size, 3, saved_size.begin());
+
+  std::array<mjtNum, 3> middle{};
+  for (int k = 0; k < 3; ++k) middle[k] = saved_pose[k] + travel[k] / 2.0;
+  if (!IsFinite(middle.data(), 3)) return kNotFinite;
+  std::array<mjtNum, 4> turn{};
+  mju_quatZ2Vec(turn.data(), travel);  // a capsule's axis is its local z
+  m.geom_type[own] = mjGEOM_CAPSULE;
+  size[0] = radius;
+  size[1] = length / 2.0;
+  m.geom_rbound[own] = radius + length / 2.0;
+  std::copy(middle.begin(), middle.end(), pose);
+  mju_quat2Mat(frame, turn.data());
+  const int overlaps =
+      FirstOverlap(m, d, own, body, robot_root, middle, m.geom_rbound[own],
+                   Segment{saved_pose.data(), travel});
+  m.geom_type[own] = saved_type;
+  m.geom_rbound[own] = saved_bound;
+  std::copy(saved_size.begin(), saved_size.end(), size);
+  std::copy(saved_pose.begin(), saved_pose.end(), pose);
+  std::copy(saved_frame.begin(), saved_frame.end(), frame);
+  return overlaps;
+}
+
 // Whether `body`, its frame's origin moved to `exit` with its orientation
 // kept (as a launch moves it), would overlap a geom it collides with by
 // MuJoCo's contype/conaffinity filter that is neither its own nor on the
-// robot whose root is `robot_root`: a field element, the floor, another
-// body. The robot's own geoms are the model's to keep clear of the exit
-// (README.md "Scripted shooter"). True, too, when a pose is not finite.
+// robot whose root is `robot_root` (a field element, the floor, another
+// body), there or on its first step from there, `travel` (SweptOverlap: a
+// geom thinner than the step is crossed, not met at either end). The
+// robot's own geoms are the model's to keep clear of the exit (README.md
+// "Scripted shooter").
 //
 // mj_geomDistance reads poses from d.geom_xpos and d.geom_xmat, so each of
 // the body's geoms is moved there for its queries and put back bit for bit
-// before returning; it uses only the arena's stack besides. Nothing else of
-// the world is written, and the next step recomputes every geom's pose from
-// qpos anyway. Called only when a launch is otherwise due, not every step.
-// Returns the geom it would overlap, kNoOverlap when none, or kNotFinite.
-constexpr int kNoOverlap = -2;
-constexpr int kNotFinite = -1;
-int ExitOverlapsWorld(const mjModel& m, mjData& d, int robot_root, int body,
-                      const mjtNum* exit) {
+// before returning, as is what SweptOverlap changes; it uses only the
+// arena's stack besides. Nothing else of the world is written, and the next
+// step recomputes every geom's pose from qpos anyway. Called only when a
+// launch is otherwise due, not every step. Returns the geom it would
+// overlap, kNoOverlap when none, or kNotFinite when a pose is not finite.
+int ExitOverlapsWorld(mjModel& m, mjData& d, int robot_root, int body,
+                      const mjtNum* exit, const mjtNum* travel) {
   if ((m.opt.disableflags & (mjDSBL_CONTACT | mjDSBL_CONSTRAINT)) != 0) {
     return kNoOverlap;  // nothing would push the body out
   }
@@ -259,39 +390,17 @@ int ExitOverlapsWorld(const mjModel& m, mjData& d, int robot_root, int body,
   const int count = m.body_geomnum[body];
   if (first < 0 || count <= 0) return kNoOverlap;
   for (int own = first; own < first + count && own < m.ngeom; ++own) {
-    const int type = m.geom_contype[own];
-    const int affinity = m.geom_conaffinity[own];
-    if (type == 0 && affinity == 0) continue;
+    if (m.geom_contype[own] == 0 && m.geom_conaffinity[own] == 0) continue;
     mjtNum* pose = At(d.geom_xpos, 3, own);
     const std::array<mjtNum, 3> saved = {pose[0], pose[1], pose[2]};
     std::array<mjtNum, 3> moved{};
     for (int k = 0; k < 3; ++k) moved[k] = saved[k] + (exit[k] - origin[k]);
     if (!IsFinite(moved.data(), 3)) return kNotFinite;
-    const mjtNum own_bound = m.geom_rbound[own];
-    int overlaps = kNoOverlap;
     for (int k = 0; k < 3; ++k) pose[k] = moved[k];
-    for (int other = 0; other < m.ngeom && overlaps == kNoOverlap; ++other) {
-      const int other_body = m.geom_bodyid[other];
-      if (other_body == body || m.body_rootid[other_body] == robot_root) {
-        continue;
-      }
-      if ((type & m.geom_conaffinity[other]) == 0 &&
-          (m.geom_contype[other] & affinity) == 0) {
-        continue;
-      }
-      // MuJoCo's own bounding-sphere filter; a plane's bound is 0 (infinite).
-      const mjtNum other_bound = m.geom_rbound[other];
-      if (own_bound > 0.0 && other_bound > 0.0) {
-        const mjtNum* centre = At(d.geom_xpos, 3, other);
-        const mjtNum reach = own_bound + other_bound;
-        const mjtNum dx = centre[0] - moved[0];
-        const mjtNum dy = centre[1] - moved[1];
-        const mjtNum dz = centre[2] - moved[2];
-        if (dx * dx + dy * dy + dz * dz > reach * reach) continue;
-      }
-      if (mj_geomDistance(&m, &d, own, other, 0.0, nullptr) < 0.0) {
-        overlaps = other;
-      }
+    int overlaps =
+        FirstOverlap(m, d, own, body, robot_root, moved, m.geom_rbound[own]);
+    if (overlaps == kNoOverlap) {
+      overlaps = SweptOverlap(m, d, own, body, robot_root, travel);
     }
     for (int k = 0; k < 3; ++k) pose[k] = saved[k];
     if (overlaps != kNoOverlap) return overlaps;
@@ -507,7 +616,7 @@ void ScriptedShooters::ReportHolds(const mjModel& model, std::ostream& log) {
   if (wrote) log << std::flush;
 }
 
-bool ScriptedShooters::Launch(const mjModel& model, mjData& data,
+bool ScriptedShooters::Launch(mjModel& model, mjData& data,
                               const Shooter& shooter, const Body& body,
                               int leader, int& blocked_geom) {
   // A flywheel at rest or turning backward launches nothing: the body stays
@@ -588,9 +697,22 @@ bool ScriptedShooters::Launch(const mjModel& model, mjData& data,
   }
   // Not into the world: it waits while its geoms at the exit would overlap
   // one it collides with off this robot (a field element over a robot driving
-  // under it, the floor), which MuJoCo would throw it out of.
-  if (const int geom =
-          ExitOverlapsWorld(model, data, shooter.robot_root, body.body, exit);
+  // under it, the floor), which MuJoCo would throw it out of, or its first
+  // step from the exit would cross one (a plate thinner than the step it
+  // would pass through). The step as MuJoCo integrates a free body in
+  // flight, velocity first: x' = x + (v + g h) h.
+  std::array<mjtNum, 3> travel{};
+  const double h = model.opt.timestep;
+  if (h > 0.0 && std::isfinite(h)) {
+    const bool gravity = (model.opt.disableflags & mjDSBL_GRAVITY) == 0 &&
+                         IsFinite(model.opt.gravity, 3);
+    for (int axis = 0; axis < 3; ++axis) {
+      travel[axis] =
+          (leaves[axis] + (gravity ? model.opt.gravity[axis] * h : 0.0)) * h;
+    }
+  }
+  if (const int geom = ExitOverlapsWorld(model, data, shooter.robot_root,
+                                         body.body, exit, travel.data());
       geom != kNoOverlap) {
     blocked_geom = geom;
     ++blocked_exits_;

@@ -694,6 +694,105 @@ TEST(ScriptedShooter, AnExitClearOfTheWorldByTheRadiusLaunches) {
   }
 }
 
+// REQ-DEV-39: a launch also waits while the body's first step from the exit
+// would cross a world geom: a plate across the path, from 10 um to 2 cm
+// thick, whose near face is anywhere from one radius to one radius plus the
+// step's travel beyond the exit, holds it (the ball would pass through the
+// plate in one step, or end the step inside it), however thin; a plate
+// farther than that lets it go. The ball leaves level along +x at about 72
+// m/s, 0.36 m a step, with no gravity. The check writes nothing it does not
+// restore, of the model or the data.
+TEST(ScriptedShooter, WaitsWhileTheFirstStepWouldCrossAThinPlate) {
+  constexpr double kSpeed = 3000.0;  // the flywheel's, rad/s
+  const auto plate = [](double near_m, double thickness_m) {
+    return FieldBox("plate",
+                    {kExitAt[0] + near_m + thickness_m / 2.0, 0.0, kExitAt[2]},
+                    {thickness_m / 2.0, 0.3, 0.3});
+  };
+  // One step's travel: the launch speed (README.md) times the step.
+  double travel = 0.0;
+  {
+    auto plant = Make("plate_free", Robot(false, "0 0 0.3", kWheel, 0.0),
+                      Field(Ball("ball", {0.0, 0.0, 0.8}, true)));
+    const double inertia =
+        plant->model()->dof_M0[Dof(plant->model(), "flywheel_joint")];
+    const double k = (1.0 + kBeta) / 2.0 * kBallMass * kContactRadius / inertia;
+    const double eta_r = kEfficiency * kContactRadius;
+    travel = eta_r * kSpeed / (1.0 + eta_r * k) * kH;
+    ASSERT_GT(travel, 0.3);
+  }
+  struct Case {
+    double near_m;
+    double thickness_m;
+    bool launches;
+  };
+  std::vector<Case> cases = {
+      // The boundary, 1 um either side of a radius plus one step's travel.
+      {kBallRadius + travel - 1e-6, 0.001, false},
+      {kBallRadius + travel + 1e-6, 0.001, true},
+      // Just beyond the sphere at the exit, which the exit check alone
+      // passed.
+      {kBallRadius + 1e-6, 1e-5, false},
+  };
+  // Thickness log-uniform over [10 um, 2 cm], the near face uniform over
+  // (r, r + travel) or over (r + travel, r + travel + 0.2 m), from a fixed
+  // linear congruential sequence.
+  uint64_t state = 0x5eed;
+  const auto uniform = [&state] {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<double>(state >> 11) * 0x1.0p-53;
+  };
+  for (int n = 0; n < 24; ++n) {
+    const double thickness = 1e-5 * std::pow(2000.0, uniform());
+    const bool beyond = n % 3 == 2;
+    const double near = beyond
+                            ? kBallRadius + travel + 1e-4 + 0.2 * uniform()
+                            : kBallRadius + 1e-4 + (travel - 2e-4) * uniform();
+    cases.push_back({near, thickness, beyond});
+  }
+  for (const Case& row : cases) {
+    SCOPED_TRACE("plate " + Num(row.thickness_m) + " m thick, near face " +
+                 Num(row.near_m) + " m beyond the exit");
+    auto plant = Make("plate", Robot(false, "0 0 0.3", kWheel, 0.0),
+                      Field(Ball("ball", {0.0, 0.0, 0.8}, true) +
+                            plate(row.near_m, row.thickness_m)));
+    std::unique_ptr<WorldRules> rules;
+    ScriptedShooters& shooters = Attach(*plant, rules);
+    mjModel* m = const_cast<mjModel*>(plant->model());
+    mjData* d = Writable(*plant);
+    d->qvel[Dof(m, "flywheel_joint")] = kSpeed;
+    ASSERT_TRUE(plant->Step(1, {})) << plant->failure();
+    EXPECT_EQ(shooters.shots(), row.launches ? 1u : 0u);
+    EXPECT_EQ(shooters.blocked_exits(), row.launches ? 0u : 1u);
+    if (row.launches) continue;
+    ExpectNear(StateOf(*plant, "ball").position, {0.0, 0.0, 0.8},
+               "ball, held in the inlet");
+
+    // A held query leaves the model and the data as it found them.
+    const auto bytes = [](const auto* from, int count) {
+      const auto* begin = reinterpret_cast<const unsigned char*>(from);
+      return std::vector<unsigned char>(begin, begin + count * sizeof(*from));
+    };
+    const auto model_bytes = [&] {
+      return std::vector<std::vector<unsigned char>>{
+          bytes(m->geom_type, m->ngeom), bytes(m->geom_size, 3 * m->ngeom),
+          bytes(m->geom_rbound, m->ngeom), bytes(m->geom_pos, 3 * m->ngeom)};
+    };
+    const auto data_bytes = [&] {
+      return std::vector<std::vector<unsigned char>>{
+          bytes(d->qpos, m->nq), bytes(d->qvel, m->nv),
+          bytes(d->geom_xpos, 3 * m->ngeom), bytes(d->geom_xmat, 9 * m->ngeom),
+          bytes(d->xpos, 3 * m->nbody)};
+    };
+    const auto model_before = model_bytes();
+    const auto data_before = data_bytes();
+    ASSERT_TRUE(shooters.AfterStep(*m, *d, 1000, MatchInput{}));
+    EXPECT_EQ(shooters.blocked_exits(), 2u);
+    EXPECT_TRUE(model_bytes() == model_before);
+    EXPECT_TRUE(data_bytes() == data_before);
+  }
+}
+
 // REQ-DEV-39: only a world geom the body collides with holds a launch: the
 // robot's own geom over the exit (its barrel, which the contract keeps clear
 // of the exit by a radius and the model may not) does not, nor does a field

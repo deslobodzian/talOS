@@ -384,12 +384,22 @@ actuator order, bodies in index order:
   MuJoCo's `mj_geomDistance`) a geom it collides with by MuJoCo's
   contype/conaffinity filter that is not on the flywheel's robot: a field
   element such as a TRENCH arm over a robot driving under it, the floor,
-  another body. MuJoCo would otherwise throw it out of that geom. The
-  robot's own geoms are the model's to keep clear of the exit (above); a
-  geom that collides with nothing, a `<contact><exclude>` and an explicit
-  `<pair>` are not consulted, and with contacts or constraints disabled
-  nothing holds it. The check runs only when a launch is otherwise due,
-  writes nothing it does not restore, and each step a body waits for it
+  another body. MuJoCo would otherwise throw it out of that geom. It waits,
+  too, while its first step from the exit, (v + g·h)·h as MuJoCo
+  integrates a body in flight, would cross such a geom, however thin (a
+  plate it would pass through in one step, or end the step inside): each
+  of its geoms' bounding sphere swept over that step, a capsule (exact for
+  a sphere such as a FUEL, larger than any other geom), is held to the
+  same signed distance, and the capsule's axis is cast as a ray
+  (`mju_rayGeom`, `mj_rayMesh`, `mj_rayHfield`; not into a plane, which
+  the capsule meets as a half-space, nor an SDF) for a thin geom it
+  pierces. The robot's own geoms are the model's to keep clear of the exit
+  (above); a geom that collides with nothing, a `<contact><exclude>` and
+  an explicit `<pair>` are not consulted, and with contacts or constraints
+  disabled nothing holds it. The check runs only when a launch is
+  otherwise due; it makes each of the body's geoms that capsule for its
+  queries (type, size and bounding radius in the model, pose in the data)
+  and puts everything back bit for bit, and each step a body waits for it
   counts in `ScriptedShooters::blocked_exits()`. A hold (the steps in a row
   in which it holds one of a shooter's bodies) is reported on the gateway's
   console once, after the tick it began in: `scripted shooter '<motor>':
@@ -413,7 +423,9 @@ runs every rule in the order added, with the match input last given to
 `SetMatchInput`, which each rule has also observed when it was given
 (`ObserveMatch`, before any step). A rule may write free joints' positions
 and velocities, the velocity of a joint it names and the collision bits of
-geoms its README names. A rule that reports a failure or throws stops the
+geoms its README names; a query may change what it reads and put it back
+bit for bit before it returns, as the scripted shooter's exit check does.
+A rule that reports a failure or throws stops the
 world for good, as an unstable step does, with the rule's text. A rule's
 `Attach` that leaves the world unstable (a bad position, velocity or
 acceleration, a full arena) is refused by `AddRules`, naming the warning,
@@ -454,9 +466,10 @@ match input and failure included. `scripted_shooter_test` (REQ-DEV-39)
 launches from a robot at rest and from one moving and turning, with the
 flywheel's loss; never launches the robot; waits for a forward flywheel, a
 clear exit and an exit clear of the world (inside a TRENCH arm, under the
-floor, a radius from a box or the floor to 1 µm either side, ignoring the
-robot's own geoms and visuals) without writing to the world while it
-waits, reporting each such hold once and its end; refuses each partial
+floor, a radius from a box or the floor to 1 µm either side, a plate 10
+µm to 2 cm thick anywhere its first step would cross and one 1 µm past
+that step, ignoring the robot's own geoms and visuals) without leaving a
+change in the model or the world while it waits, reporting each such hold once and its end; refuses each partial
 contract; and repeats bit for bit with
 no allocation. `gateway_differential_test` runs a
 bound motor against the analytic model, tick for tick through two

@@ -59,8 +59,8 @@ cc_library(
 
 # REQ-DEV-39: launches from a stationary and from a moving, turning robot,
 # the flywheel's momentum debit, robot bodies never launched, one body at a
-# time, no launch into a world geom and each such hold reported once, the
-# contract's refusals, bit-identical runs and no allocation.
+# time, no launch into or through a world geom, each such hold reported once,
+# the contract's refusals, bit-identical runs and no allocation.
 cc_test(
     name = "scripted_shooter_test",
     size = "small",
