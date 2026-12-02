@@ -2574,11 +2574,14 @@ TEST(LauncherGraphTest, ABundleWithoutStudioRecordsWhyTheBridgeIsLeftOut) {
   EXPECT_NE(manifest.find("\"name\": \"beta\""), std::string::npos) << manifest;
   EXPECT_EQ(manifest.find("\"name\": \"studio_bridge\""), std::string::npos)
       << manifest;
-  EXPECT_NE(manifest.find("\"studio_bridge_left_out\": \"this bundle carries "
-                          "no Studio (its talos_bundle sets no studio_bridge "
-                          "and studio_webroot)\",\n"),
-            std::string::npos)
-      << manifest;
+  // Which of REQ-OPS-30's three reasons applies, by its leading words; the
+  // explanation after them is free text.
+  constexpr std::string_view kField = "\"studio_bridge_left_out\": \"";
+  const std::size_t field = manifest.find(kField);
+  ASSERT_NE(field, std::string::npos) << manifest;
+  const std::string_view reason =
+      std::string_view{manifest}.substr(field + kField.size());
+  EXPECT_TRUE(reason.starts_with("this bundle carries no Studio")) << manifest;
   std::filesystem::remove_all(bundle_dir);
 }
 
