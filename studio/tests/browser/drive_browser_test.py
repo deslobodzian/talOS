@@ -726,9 +726,10 @@ def held_port():
     return holder, holder.getsockname()[1]
 
 
-# REQ-OPS-36: keeps this target from failing for a reason that is not the
-# dashboard's without saying so (helpers_test.py does the same for its
-# helpers). Needs no browser, so it runs on every host this target does.
+# REQ-OPS-34: keeps this target from failing on a held HTTP port without
+# surfacing the bridge's port-conflict exit line (helpers_test.py does the
+# same for its helpers). Needs no browser, so it runs on every host this
+# target does.
 class HeldHttpPortIsNamedAtOnce(unittest.TestCase):
     """The bridge's HTTP port is taken by another process before
     the bridge binds it (on a host where many builds share the port
