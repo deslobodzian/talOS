@@ -75,7 +75,7 @@ Climb as far as the change reaches; never skip a rung below it.
 | 1 | main session | `bazel test //touched/package:all` | after integrating each slice |
 | 2 | main session | the affected tests (below), and `--describe-only` on each affected config | before each commit |
 | 3 | main session | RULES.md 11 in full: `tools/prepush.sh` (`--full` for more than 20 commits) | before each push, from a clean worktree of the commits to push |
-| 4 | CI | the workflows on the pushed commit ([TESTING.md §9](TESTING.md#9-lanes-and-ci)) | on push |
+| 4 | CI | the workflows on the pushed commit ([TESTING.md §9](TESTING.md#9-lanes-and-ci)) | on push to `main` or pull request |
 | 5 | bench or robot | the [BENCH.md](BENCH.md) or [BRINGUP.md](BRINGUP.md) check a TODO.md item names, its result recorded in [BENCH_RESULTS.md](BENCH_RESULTS.md) | for a requirement verified by measurement |
 
 Rung 2's affected tests:
@@ -130,7 +130,8 @@ its binaries are built with (`MODULE.bazel`, `third_party/`,
 `--full` ones below and the pnpm checks included) changed a tracked file
 there or left a file git does not ignore. With `--full` it also runs CI's sanitizer
 lanes (`tools/sanitizer_lane.sh tsan` and `asan`, the script CI's sanitizer
-jobs run; 5 to 10 minutes each cold) and CI's soak with its branch seed,
+jobs run; 5 to 10 minutes each cold) and CI's soak with its pull-request seed
+(seed 0),
 for 48 s of enabled cycles rather than CI's 180 s (the shortest run that injects
 every fault kind), and the RoboRIO-in-the-loop check whatever the commits
 touch; after a failed build those steps are SKIPPED. **A push of more
@@ -183,8 +184,8 @@ evidence. A failing check is reported with its output.
 
 ## 6. Push and done
 
-Push when rung 3 is green, to a branch CI runs on
-([TESTING.md §9](TESTING.md#9-lanes-and-ci)). If the last pushed commit's CI
+Push when rung 3 is green, and open a pull request (or draft pull request) so
+CI runs on it ([TESTING.md §9](TESTING.md#9-lanes-and-ci)). If the last pushed commit's CI
 is red, the next commit fixes or reverts it. Rerun only a host failure the
 log shows.
 

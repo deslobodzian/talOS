@@ -75,7 +75,7 @@ jobs:
 
   linux-soak:
     # Multi-seed Linux soak (CI-3): exercises distinct deterministic fault
-    # orders beyond the single per-push seed in continuous-integration.yaml.
+    # orders beyond the single CI seed in continuous-integration.yaml.
     strategy:
       fail-fast: false
       matrix:

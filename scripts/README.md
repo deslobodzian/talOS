@@ -44,7 +44,7 @@ network. The workflow does this for a branch, and then runs one lane:
 gh workflow run "Cloud Build" --ref my-branch -f lane=fast   # replay (default), fast, full, asan, tsan
 ```
 
-Three more lanes check what the per-push workflows do not, and take a count:
+Three more lanes check what the CI workflows do not, and take a count:
 
 ```sh
 gh workflow run "Cloud Build" --ref main -f lane=soak   -f count=8  -f max_minutes=40   # the bench soak, seeds 0 to 7
