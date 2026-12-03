@@ -910,8 +910,8 @@ class _Builder:
         the feeder's roller, a gate whose underside is a piece's diameter less
         `compression_m` above the floor: a piece against it is held while it
         is still and is pushed under, rolling along the floor, while it turns.
-        Behind it a flat pocket, closed at the back and the sides, is the
-        scripted shooter's inlet."""
+        Behind it a flat pocket, closed at the back, the sides and the top, is
+        the scripted shooter's inlet."""
         p = self.p
         hp, fw, fd = p["hopper"], p["flywheel"], p["feeder"]
         d, r = self.diameter, self.radius
@@ -1005,6 +1005,17 @@ class _Builder:
         self.box("gate_wall", "hopper",
                  (gate_x, 0.0, (gate_top + wall_top) / 2),
                  (0.005, width / 2, (wall_top - gate_top) / 2))
+        # Roof over the pocket so a piece held in the inlet cannot ride up
+        # pocket_back on the roller's spin and leave out the top. Flush with
+        # pocket_back's outer face and meeting gate_wall (or stopping behind
+        # the roller when a larger roller rises above pocket_top).
+        roof_back_x = back_x - _PLATE_M
+        roof_front_x = (gate_x - 0.005 if pocket_top >= gate_top
+                        else gate_x - rr - 0.005)
+        self.box("pocket_roof", "hopper",
+                 ((roof_back_x + roof_front_x) / 2, 0.0,
+                  pocket_top + _PLATE_M / 2),
+                 ((roof_front_x - roof_back_x) / 2, width / 2, _PLATE_M / 2))
         # The inlet: the pocket, where the centre of every piece that has
         # cleared the roller is, a row of them abreast.
         motor = fw["motor"]

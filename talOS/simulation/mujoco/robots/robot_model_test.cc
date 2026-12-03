@@ -621,6 +621,108 @@ TEST_P(RobotModelTest, HopperHoldsThenFeedsEveryPreloadToALaunch) {
   }
 }
 
+bool InsideSiteBox(const mjModel* m, const mjData* d, int site,
+                   const mjtNum* point) {
+  const mjtNum* origin = At(d->site_xpos, 3, site);
+  const mjtNum* rotation = At(d->site_xmat, 9, site);
+  const mjtNum* half = At(m->site_size, 3, site);
+  const std::array<mjtNum, 3> delta = {
+      point[0] - origin[0], point[1] - origin[1], point[2] - origin[2]};
+  for (int k = 0; k < 3; ++k) {
+    const mjtNum local = rotation[k] * delta[0] + rotation[3 + k] * delta[1] +
+                         rotation[6 + k] * delta[2];
+    if (!(std::fabs(local) <= half[k])) return false;
+  }
+  return true;
+}
+
+// REQ-DEV-41, REQ-DEV-39: a piece held in the pocket for 0.5 s by the real
+// scripted shooter (exit blocked while the flywheel spins at kFlywheelVolts)
+// while the feeder keeps running at any feed voltage README.md states (2.5, 4,
+// 6 V, plus 12 V stall) stays inside the pocket rather than riding up the back
+// wall and leaving out the top, and launches as soon as the exit clears.
+TEST_P(RobotModelTest, HeldPieceStaysInThePocketForHalfASecond) {
+  constexpr std::array<double, 4> kFeedVolts = {2.5, 4.0, 6.0, 12.0};
+  constexpr double kFlywheelVolts = 4.3;
+  constexpr double kEnterTimeoutS = 2.0;
+  constexpr double kHoldInPocketS = 0.5;
+  const Robot& robot = GetParam();
+  const std::vector<PlantMotor> motors = Motors(robot);
+  const Alone alone = CompileAlone(robot);
+  const int site = mj_name2id(alone.model.get(), mjOBJ_SITE, "preload_4");
+  const int exit_site =
+      mj_name2id(alone.model.get(), mjOBJ_SITE, "flywheel_exit");
+  ASSERT_GE(site, 0);
+  ASSERT_GE(exit_site, 0);
+  std::array<mjtNum, 3> start{};
+  std::array<mjtNum, 3> exit_pos{};
+  mju_copy3(start.data(), At(alone.data->site_xpos, 3, site));
+  mju_copy3(exit_pos.data(), At(alone.data->site_xpos, 3, exit_site));
+  const std::string bodies =
+      "<body name=\"piece_0\" pos=\"" + Xyz(start.data()) +
+      "\"><freejoint/><geom type=\"sphere\" size=\"0.07506\" mass=\"0.215\" "
+      "contype=\"2\" conaffinity=\"15\" friction=\"0.7 0.005 0.0001\" "
+      "solref=\"0.02 1\" solimp=\"0.9 0.95 0.001\"/></body>\n"
+      "<body name=\"exit_blocker\" mocap=\"true\" pos=\"" +
+      Xyz(exit_pos.data()) +
+      "\"><geom type=\"box\" size=\"0.05 0.05 0.05\" contype=\"1\" "
+      "conaffinity=\"2\"/></body>\n";
+  const std::string field =
+      TestField(std::string(robot.name) + "_pocket_hold", bodies);
+  const double stator_nm = 80.0 * kKt;
+  for (const double volts : kFeedVolts) {
+    SCOPED_TRACE(std::to_string(volts) + " V");
+    std::unique_ptr<WorldRules> rules;  // outlives the plant it is in
+    std::unique_ptr<MujocoPlant> plant = Make(robot, field, motors);
+    BindAll(*plant, robot, motors);
+    const mjModel* m = plant->model();
+    mjData* d = const_cast<mjData*>(plant->data());
+    rules = MakeScriptedShooters(*m);
+    ASSERT_NE(rules, nullptr);
+    plant->AddRules(*rules);
+    const auto& shooters = static_cast<const ScriptedShooters&>(*rules);
+    const int inlet = mj_name2id(m, mjOBJ_SITE, "flywheel_inlet");
+    ASSERT_GE(inlet, 0);
+    const int body = mj_name2id(m, mjOBJ_BODY, "piece_0");
+    ASSERT_GE(body, 0);
+    std::vector<PlantDrive> drives(motors.size());
+    // Spin the flywheel and the feeder immediately while exit_blocker holds
+    // the piece in the inlet once it arrives from up the hopper.
+    drives[robot.flywheel] =
+        PlantDrive{kFlywheelVolts, true, -stator_nm, stator_nm};
+    drives[robot.feeder] = PlantDrive{volts, true, -stator_nm, stator_nm};
+    double entered_s = -1.0;
+    const int enter_steps = static_cast<int>(kEnterTimeoutS / kStepS);
+    for (int step = 1; step <= enter_steps && entered_s < 0.0; ++step) {
+      ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
+      if (InsideSiteBox(m, d, inlet, At(d->xpos, 3, body))) {
+        entered_s = step * kStepS;
+      }
+    }
+    ASSERT_GE(entered_s, 0.0) << "piece did not enter the pocket";
+    double max_z = At(d->xpos, 3, body)[2];
+    const int hold_steps = static_cast<int>(kHoldInPocketS / kStepS);
+    for (int step = 1; step <= hold_steps; ++step) {
+      ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
+      const mjtNum* pos = At(d->xpos, 3, body);
+      max_z = std::max(max_z, pos[2]);
+      const bool in_inlet = InsideSiteBox(m, d, inlet, pos);
+      EXPECT_TRUE(in_inlet) << "piece left the pocket after " << step * kStepS
+                            << " s of hold at " << Xyz(pos);
+      if (!in_inlet) break;
+    }
+    EXPECT_EQ(shooters.shots(), 0U);
+    EXPECT_GT(shooters.blocked_exits(), 0U);
+    // Clear the exit blocker: the held piece launches on the next step.
+    d->mocap_pos[2] = 5.0;
+    ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
+    EXPECT_EQ(shooters.shots(), 1U)
+        << "held piece did not launch when the exit cleared";
+    std::cout << robot.name << " at " << volts << " V: entered at " << entered_s
+              << " s, max z " << max_z << " m\n";
+  }
+}
+
 // The pieces of `robot` (named piece_N) outside the swerve example's hopper:
 // between its floor's front edge and the feeder, between its walls, below
 // their top, in the chassis frame.

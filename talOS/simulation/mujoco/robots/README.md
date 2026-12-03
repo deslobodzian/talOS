@@ -127,7 +127,9 @@ reads open on the empty robot; `robot_model_test` does for the examples.
   floor; a wall closes the hopper above the roller, so pieces pass only
   under it. A positive rotation moves its underside rearward. Behind it a
   flat pocket, a piece's diameter plus 2 cm deep, is closed at the back
-  (one piece plus 5 cm high) and the sides, and is the inlet: centres from
+  (one piece plus 5 cm high), the sides and the top (a roof at that height
+  so a piece held in the inlet stays there while the roller spins), and is
+  the inlet: centres from
   its floor to a diameter above it, across its full width, so it holds a
   row of pieces abreast. Pieces on the slope rest against the stopped
   roller: the squeeze, with the floor rising in front of it, holds them
@@ -169,7 +171,7 @@ reads open on the empty robot; `robot_model_test` does for the examples.
 
 Besides the parameters, the generator fixes some shapes: plates 0.01 m
 thick, the belly pan 6 mm thick, the hood in eight segments and 0.20 m
-wide, the pocket's depth and back wall and the hopper's fence above, the
+wide, the pocket's depth, back wall and roof and the hopper's fence above, the
 feeder's roller 1 cm
 shorter than the hopper is wide, the intake's side plates from 0.08 to
 0.32 m, each swerve module's steering body 0.004 kg·m² about every
@@ -268,7 +270,9 @@ at each preload site of either example and the real scripted shooter
 (REQ-DEV-39), its flywheel at 4.3 V, launches nothing in 5 s with the
 feeder stopped, then all eight within 3 s with the feeder at 2.5, 4 and
 6 V, each along the exit's axis and touching no robot geom before the
-carpet; stops the swerve example from 4 m/s with each drive's torque
+carpet; holds a piece arriving into a spinning feeder in the pocket for
+0.5 s at 2.5, 4, 6 and 12 V with the scripted shooter's exit blocked and
+launches it as soon as the exit clears; stops the swerve example from 4 m/s with each drive's torque
 capped for 8 m/s², and tilts it 15° nose down, with all eight preloads still in its
 hopper; and drives it under the 2026 field's
 TRENCH at 6 V, its back bumper beyond the arm within 3 s, touching no
