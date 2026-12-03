@@ -62,6 +62,16 @@ std::string TempDir(const std::string& name) {
   return dir.string();
 }
 
+// Options for a log this process writes and reads back: one chunk, which
+// start() grows to fit the largest record, written synchronously, with no
+// power-loss sync (LogDurability's cases in log_test.cc prove that sync).
+log::LogWriterOptions ReadBackLogOptions() {
+  return {.chunk_bytes = 4096,
+          .chunk_count = 1,
+          .background = false,
+          .sink_ops = {.durable_sync = [](int) { return 0; }}};
+}
+
 // The session's writer of /input/sensor: one reading every 2 ms.
 class Producer {
  public:
@@ -128,12 +138,15 @@ std::vector<float> RecordSession(const std::string& session_dir,
   SimulationEnvironment environment;
   const Loop::Options options{.start = kOrigin};
   Loop producer_loop{environment,
-                     log::LogWriter{session_dir + "/producer.tlog", "producer"},
+                     log::LogWriter{session_dir + "/producer.tlog", "producer",
+                                    ReadBackLogOptions()},
                      options};
   Loop observer_loop{environment,
-                     log::LogWriter{session_dir + "/observer.tlog", "observer"},
+                     log::LogWriter{session_dir + "/observer.tlog", "observer",
+                                    ReadBackLogOptions()},
                      options};
-  Loop consumer_loop{environment, log::LogWriter{live_log, "consumer"},
+  Loop consumer_loop{environment,
+                     log::LogWriter{live_log, "consumer", ReadBackLogOptions()},
                      options};
   Producer producer{producer_loop};
   Observer observer{observer_loop};
@@ -169,7 +182,8 @@ struct Replayed {
 Replayed ReplayConsumer(const RecordedSession& session,
                         const std::string& log_path) {
   SimulationEnvironment environment;
-  Loop loop{environment, log::LogWriter{log_path, "consumer"},
+  Loop loop{environment,
+            log::LogWriter{log_path, "consumer", ReadBackLogOptions()},
             Loop::Options{.start = session.start()}};
   TestRobot<Loop> consumer{loop, kTopics, kGain};
   consumer.control_timer().setup_periodic(session.start() + 1ms, 1ms);
@@ -237,8 +251,10 @@ TEST(InputReplay, ReaderOnlyLogFeedsAtPublicationRatherThanDelayedReceipt) {
   const std::string dir = TempDir("delayed_reader");
   {
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{dir + "/reader.tlog", "reader"},
-              Loop::Options{.tick_period = 10ms, .start = kOrigin}};
+    Loop loop{
+        environment,
+        log::LogWriter{dir + "/reader.tlog", "reader", ReadBackLogOptions()},
+        Loop::Options{.tick_period = 10ms, .start = kOrigin}};
     MessageTimes observed;
     watch<EventsTest::SensorMessage, &MessageTimes::receive>(
         loop, kTopics.sensor, &observed);
@@ -297,7 +313,8 @@ TEST(InputReplay, FeedsAConstructorSendAtItsRunsOrigin) {
     for (const auto& [name, start, value] :
          {std::tuple{"/writer.tlog", kOrigin, 1},
           std::tuple{"/writer_restarted.tlog", restart, 2}}) {
-      Loop loop{environment, log::LogWriter{dir + name, "writer"},
+      Loop loop{environment,
+                log::LogWriter{dir + name, "writer", ReadBackLogOptions()},
                 Loop::Options{.start = start}};
       const InitialSender sender{loop, value};
       loop.run_until(start + 10ms);
@@ -342,10 +359,10 @@ TEST(InputReplay, RefusesATopicRecordedWithAnotherSchemaBeforeDispatch) {
   const RecordedSession session{dir};
 
   SimulationEnvironment environment;
-  Loop loop{
-      environment,
-      log::LogWriter{TempDir("mismatch_out") + "/misreader.tlog", "misreader"},
-      Loop::Options{.start = session.start()}};
+  Loop loop{environment,
+            log::LogWriter{TempDir("mismatch_out") + "/misreader.tlog",
+                           "misreader", ReadBackLogOptions()},
+            Loop::Options{.start = session.start()}};
   Misreader misreader{loop};
   try {
     ReplayInputs(loop, environment, session);
@@ -388,10 +405,10 @@ TEST(InputReplay, ReportsTopicsTheSessionNeverRecorded) {
   const RecordedSession session{dir};
 
   SimulationEnvironment environment;
-  Loop loop{
-      environment,
-      log::LogWriter{TempDir("unrecorded_out") + "/wanderer.tlog", "wanderer"},
-      Loop::Options{.start = session.start()}};
+  Loop loop{environment,
+            log::LogWriter{TempDir("unrecorded_out") + "/wanderer.tlog",
+                           "wanderer", ReadBackLogOptions()},
+            Loop::Options{.start = session.start()}};
   Wanderer wanderer{loop};
   const InputReplayReport report = ReplayInputs(loop, environment, session);
   ASSERT_EQ(report.unrecorded.size(), 1u);
@@ -455,10 +472,13 @@ constexpr Duration kLateRun = 5ms;
 void RecordLateConsumer(const std::string& session_dir) {
   SimulationEnvironment environment;
   Loop producer_loop{environment,
-                     log::LogWriter{session_dir + "/producer.tlog", "producer"},
+                     log::LogWriter{session_dir + "/producer.tlog", "producer",
+                                    ReadBackLogOptions()},
                      Loop::Options{.start = kOrigin}};
   Loop consumer_loop{
-      environment, log::LogWriter{session_dir + "/consumer.tlog", "consumer"},
+      environment,
+      log::LogWriter{session_dir + "/consumer.tlog", "consumer",
+                     ReadBackLogOptions()},
       Loop::Options{.start = kOrigin, .run_start = kOrigin + kLateRun}};
   Producer producer{producer_loop};
   TestRobot<Loop> consumer{consumer_loop, kTopics, kGain};
@@ -536,7 +556,9 @@ TEST(InputReplay, EndsBeforeTheFirstGapOfALogItIsFedFrom) {
     MarkGap(dir + "/producer.tlog", kOrigin + 20ms);
     const RecordedSession session{dir};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/setpoints.tlog", "setpoints"},
+    Loop loop{environment,
+              log::LogWriter{out + "/setpoints.tlog", "setpoints",
+                             ReadBackLogOptions()},
               Loop::Options{.start = session.start()}};
     SetpointWatcher watcher{loop};
     const InputReplayReport report = ReplayInputs(loop, environment, session);
@@ -569,7 +591,9 @@ TEST(InputReplay, EndsBeforeTheFirstGapOfALogItIsFedFrom) {
     ASSERT_GT(received, 0u);
     const RecordedSession session{dir, "observer"};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/observer.tlog", "observer"},
+    Loop loop{environment,
+              log::LogWriter{out + "/observer.tlog", "observer",
+                             ReadBackLogOptions()},
               Loop::Options{.start = session.loop_start(),
                             .run_start = session.run_start()}};
     Observer observer{loop};
@@ -630,7 +654,9 @@ TEST(InputReplay, EndsBeforeTheFirstGapOfALogItIsFedFrom) {
     EXPECT_EQ((session.run_start() - kOrigin).count(),
               std::chrono::nanoseconds{kLateRun}.count());
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/consumer.tlog", "consumer"},
+    Loop loop{environment,
+              log::LogWriter{out + "/consumer.tlog", "consumer",
+                             ReadBackLogOptions()},
               Loop::Options{.start = session.loop_start(),
                             .run_start = session.run_start()}};
     TestRobot<Loop> consumer{loop, kTopics, kGain};
@@ -675,10 +701,12 @@ TEST(InputReplay, AGapAfterTheReplayedRunsExitDoesNotStopIt) {
   {
     SimulationEnvironment environment;
     Loop producer_loop{environment,
-                       log::LogWriter{dir + "/producer.tlog", "producer"},
+                       log::LogWriter{dir + "/producer.tlog", "producer",
+                                      ReadBackLogOptions()},
                        Loop::Options{.start = kOrigin}};
     Loop consumer_loop{environment,
-                       log::LogWriter{dir + "/consumer.tlog", "consumer"},
+                       log::LogWriter{dir + "/consumer.tlog", "consumer",
+                                      ReadBackLogOptions()},
                        Loop::Options{.start = kOrigin}};
     Producer producer{producer_loop};
     Ticker ticker{consumer_loop};
@@ -697,9 +725,11 @@ TEST(InputReplay, AGapAfterTheReplayedRunsExitDoesNotStopIt) {
   EXPECT_EQ(sensor->first_gap->nanos(), gap.start_ns);
 
   SimulationEnvironment environment;
-  Loop loop{environment, log::LogWriter{out + "/consumer.tlog", "consumer"},
-            Loop::Options{.start = session.loop_start(),
-                          .run_start = session.run_start()}};
+  Loop loop{
+      environment,
+      log::LogWriter{out + "/consumer.tlog", "consumer", ReadBackLogOptions()},
+      Loop::Options{.start = session.loop_start(),
+                    .run_start = session.run_start()}};
   TestRobot<Loop> consumer{loop, kTopics, kGain};
   consumer.control_timer().setup_periodic(kOrigin + 1ms, 1ms);
   const InputReplayReport report = ReplayInputs(loop, environment, session);
@@ -807,7 +837,8 @@ struct SensorWriter {
 };
 
 // The manifest `Program`'s registrations make, without running it (its
-// loop's log, at `unused`, is never started, so never created).
+// loop's log, at `unused`, stays background so it is never created without
+// `start()`).
 template <typename Program>
 Manifest ManifestOf(const std::string& unused) {
   SimulationEnvironment environment;
@@ -828,8 +859,7 @@ const MonotonicTime kDrain = kOrigin + 10ms;
 // is after its event time. Returns each record's offset.
 std::vector<std::uint64_t> ReaderLog(const std::string& dir) {
   const std::string path = dir + "/reader.tlog";
-  log::LogWriter writer{path, "reader",
-                        log::LogWriterOptions{.background = false}};
+  log::LogWriter writer{path, "reader", ReadBackLogOptions()};
   writer.start(ManifestOf<SensorWatcher>(dir + "/unused.tlog"), kOrigin);
   for (int i = 1; i <= 4; ++i) {
     const EventsTest::SensorMessage reading{i, 1.0F, 1.0F};
@@ -856,8 +886,7 @@ std::vector<std::uint64_t> ReaderLog(const std::string& dir) {
 // (tick, send, ..., EXIT).
 std::vector<std::uint64_t> WriterLog(const std::string& dir) {
   const std::string path = dir + "/writer.tlog";
-  log::LogWriter writer{path, "writer",
-                        log::LogWriterOptions{.background = false}};
+  log::LogWriter writer{path, "writer", ReadBackLogOptions()};
   writer.start(ManifestOf<SensorWriter>(dir + "/unused.tlog"), kOrigin);
   for (int i = 1; i <= 4; ++i) {
     const Context tick{.kind = EventKind::TIMER,
@@ -899,8 +928,10 @@ TEST(InputReplay, StopsAtOrRefusesDamageByWhenItsLostRecordsWereFed) {
     DamageRecord(dir + "/reader.tlog", offsets[2]);  // the third reading
     const RecordedSession session{dir};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/watcher.tlog", "watcher"},
-              Loop::Options{.start = session.start()}};
+    Loop loop{
+        environment,
+        log::LogWriter{out + "/watcher.tlog", "watcher", ReadBackLogOptions()},
+        Loop::Options{.start = session.start()}};
     SensorWatcher watcher{loop};
     const InputReplayReport report = ReplayInputs(loop, environment, session);
     ASSERT_TRUE(report.stopped_at_gap.has_value());
@@ -925,8 +956,10 @@ TEST(InputReplay, StopsAtOrRefusesDamageByWhenItsLostRecordsWereFed) {
     DamageRecord(dir + "/reader.tlog", offsets[0]);
     const RecordedSession session{dir};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/watcher.tlog", "watcher"},
-              Loop::Options{.start = session.start()}};
+    Loop loop{
+        environment,
+        log::LogWriter{out + "/watcher.tlog", "watcher", ReadBackLogOptions()},
+        Loop::Options{.start = session.start()}};
     SensorWatcher watcher{loop};
     try {
       ReplayInputs(loop, environment, session);
@@ -950,8 +983,10 @@ TEST(InputReplay, StopsAtOrRefusesDamageByWhenItsLostRecordsWereFed) {
     DamageRecord(dir + "/writer.tlog", offsets[5]);  // the third send
     const RecordedSession session{dir};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/watcher.tlog", "watcher"},
-              Loop::Options{.start = session.start()}};
+    Loop loop{
+        environment,
+        log::LogWriter{out + "/watcher.tlog", "watcher", ReadBackLogOptions()},
+        Loop::Options{.start = session.start()}};
     SensorWatcher watcher{loop};
     const InputReplayReport report = ReplayInputs(loop, environment, session);
     ASSERT_TRUE(report.stopped_at_gap.has_value());
@@ -983,8 +1018,10 @@ TEST(InputReplay, StopsAtOrRefusesDamageByWhenItsLostRecordsWereFed) {
     DamageRecord(path, offsets[1]);
     const RecordedSession session{dir};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/watcher.tlog", "watcher"},
-              Loop::Options{.start = session.start()}};
+    Loop loop{
+        environment,
+        log::LogWriter{out + "/watcher.tlog", "watcher", ReadBackLogOptions()},
+        Loop::Options{.start = session.start()}};
     SensorWatcher watcher{loop};
     const InputReplayReport report = ReplayInputs(loop, environment, session);
     ASSERT_TRUE(report.stopped_at_gap.has_value());
@@ -1005,9 +1042,11 @@ TEST(InputReplay, StopsAtOrRefusesDamageByWhenItsLostRecordsWereFed) {
     DamageRecord(dir + "/reader.tlog", offsets[2]);
     const RecordedSession session{dir, "reader"};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/reader.tlog", "reader"},
-              Loop::Options{.start = session.loop_start(),
-                            .run_start = session.run_start()}};
+    Loop loop{
+        environment,
+        log::LogWriter{out + "/reader.tlog", "reader", ReadBackLogOptions()},
+        Loop::Options{.start = session.loop_start(),
+                      .run_start = session.run_start()}};
     SensorWatcher watcher{loop};
     try {
       ReplayInputs(loop, environment, session);
@@ -1034,8 +1073,10 @@ struct WatcherRun {
 WatcherRun ReplayWatcher(const RecordedSession& session,
                          const std::string& out) {
   SimulationEnvironment environment;
-  Loop loop{environment, log::LogWriter{out + "/watcher.tlog", "watcher"},
-            Loop::Options{.start = session.start()}};
+  Loop loop{
+      environment,
+      log::LogWriter{out + "/watcher.tlog", "watcher", ReadBackLogOptions()},
+      Loop::Options{.start = session.start()}};
   SensorWatcher watcher{loop};
   InputReplayReport report = ReplayInputs(loop, environment, session);
   return {std::move(report), watcher.readings};
@@ -1246,7 +1287,9 @@ TEST(InputReplay, RefusesToFeedFromACappedLogOrALogGapRunCutShort) {
     }
     const RecordedSession session{dir};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/consumer.tlog", "consumer"},
+    Loop loop{environment,
+              log::LogWriter{out + "/consumer.tlog", "consumer",
+                             ReadBackLogOptions()},
               Loop::Options{.start = session.start()}};
     TestRobot<Loop> consumer{loop, kTopics, kGain};
     consumer.control_timer().setup_periodic(session.start() + 1ms, 1ms);
@@ -1289,7 +1332,9 @@ TEST(InputReplay, RefusesToFeedFromACappedLogOrALogGapRunCutShort) {
     CreateEmptyFile(dir + "/producer.tlog.capped");
     const RecordedSession session{dir};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/setpoints.tlog", "setpoints"},
+    Loop loop{environment,
+              log::LogWriter{out + "/setpoints.tlog", "setpoints",
+                             ReadBackLogOptions()},
               Loop::Options{.start = session.start()}};
     SetpointWatcher watcher{loop};
     const InputReplayReport report = ReplayInputs(loop, environment, session);
@@ -1335,9 +1380,11 @@ TEST(InputReplay, ARunWhoseLogRotatedPastTenSegmentsKeepsItsTimeline) {
   EXPECT_EQ((session.run_start() - kOrigin).count(),
             std::chrono::nanoseconds{kLateRun}.count());
   SimulationEnvironment environment;
-  Loop loop{environment, log::LogWriter{out + "/consumer.tlog", "consumer"},
-            Loop::Options{.start = session.loop_start(),
-                          .run_start = session.run_start()}};
+  Loop loop{
+      environment,
+      log::LogWriter{out + "/consumer.tlog", "consumer", ReadBackLogOptions()},
+      Loop::Options{.start = session.loop_start(),
+                    .run_start = session.run_start()}};
   TestRobot<Loop> consumer{loop, kTopics, kGain};
   consumer.control_timer().setup_periodic(kOrigin + 1ms, 1ms);
   const InputReplayReport report = ReplayInputs(loop, environment, session);
@@ -1367,8 +1414,10 @@ std::vector<std::int64_t> TimerFirings(const std::string& path) {
 // `<dir>/ticker.tlog` up to kSessionMs after the origin.
 void RecordLateTicker(const std::string& dir) {
   SimulationEnvironment environment;
-  Loop loop{environment, log::LogWriter{dir + "/ticker.tlog", "ticker"},
-            Loop::Options{.start = kOrigin, .run_start = kOrigin + kLateRun}};
+  Loop loop{
+      environment,
+      log::LogWriter{dir + "/ticker.tlog", "ticker", ReadBackLogOptions()},
+      Loop::Options{.start = kOrigin, .run_start = kOrigin + kLateRun}};
   const Ticker ticker{loop};
   loop.run_until(kOrigin + std::chrono::milliseconds{kSessionMs});
   loop.finish();
@@ -1399,9 +1448,11 @@ TEST(InputReplay, RefusesARunStartFromALogWhoseFirstSegmentIsGone) {
     CreateEmptyFile(log::CappedMarkerPath(path));
     const RecordedSession session{dir, "ticker"};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/ticker.tlog", "ticker"},
-              Loop::Options{.start = session.loop_start(),
-                            .run_start = session.run_start()}};
+    Loop loop{
+        environment,
+        log::LogWriter{out + "/ticker.tlog", "ticker", ReadBackLogOptions()},
+        Loop::Options{.start = session.loop_start(),
+                      .run_start = session.run_start()}};
     const Ticker ticker{loop};
     try {
       ReplayInputs(loop, environment, session);
@@ -1438,9 +1489,11 @@ TEST(InputReplay, RefusesARunStartFromALogWhoseFirstSegmentIsGone) {
     const RecordedSession session{dir, "ticker"};
     EXPECT_EQ(session.run_start(), kOrigin + kLateRun);
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/ticker.tlog", "ticker"},
-              Loop::Options{.start = session.loop_start(),
-                            .run_start = session.run_start()}};
+    Loop loop{
+        environment,
+        log::LogWriter{out + "/ticker.tlog", "ticker", ReadBackLogOptions()},
+        Loop::Options{.start = session.loop_start(),
+                      .run_start = session.run_start()}};
     const Ticker ticker{loop};
     const InputReplayReport report = ReplayInputs(loop, environment, session);
     EXPECT_FALSE(report.stopped_at_gap.has_value());
@@ -1468,9 +1521,11 @@ TEST(InputReplay, OneFileOfARotatedLogReadsTheWholeLog) {
     const RecordedSession session{named, "ticker"};
     EXPECT_EQ(session.log_paths(), log::LogSegmentFiles(path));
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/ticker.tlog", "ticker"},
-              Loop::Options{.start = session.loop_start(),
-                            .run_start = session.run_start()}};
+    Loop loop{
+        environment,
+        log::LogWriter{out + "/ticker.tlog", "ticker", ReadBackLogOptions()},
+        Loop::Options{.start = session.loop_start(),
+                      .run_start = session.run_start()}};
     const Ticker ticker{loop};
     const InputReplayReport report = ReplayInputs(loop, environment, session);
     EXPECT_FALSE(report.stopped_at_gap.has_value());
@@ -1525,13 +1580,16 @@ void RecordSlowTicker(const std::string& dir, MonotonicTime exit,
                       std::optional<Duration> rearm = {},
                       Duration late = kLateRun) {
   SimulationEnvironment environment;
-  Loop producer_loop{environment,
-                     log::LogWriter{dir + "/producer.tlog", "producer"},
-                     Loop::Options{.start = kOrigin}};
-  Loop slow_loop{environment, log::LogWriter{dir + "/slow.tlog", "slow"},
-                 Loop::Options{.delivery = Delivery::ON_PUBLISH,
-                               .start = kOrigin,
-                               .run_start = kOrigin + late}};
+  Loop producer_loop{
+      environment,
+      log::LogWriter{dir + "/producer.tlog", "producer", ReadBackLogOptions()},
+      Loop::Options{.start = kOrigin}};
+  Loop slow_loop{
+      environment,
+      log::LogWriter{dir + "/slow.tlog", "slow", ReadBackLogOptions()},
+      Loop::Options{.delivery = Delivery::ON_PUBLISH,
+                    .start = kOrigin,
+                    .run_start = kOrigin + late}};
   const Producer producer{producer_loop};
   SlowTicker slow{slow_loop, rearm};
   for (int ms = 1; ms <= kSessionMs; ++ms) {
@@ -1550,7 +1608,8 @@ std::optional<std::string> ReplaySlowTicker(
     std::optional<Duration> rearm = {}) {
   const RecordedSession session{dir, "slow"};
   SimulationEnvironment environment;
-  Loop loop{environment, log::LogWriter{out + "/slow.tlog", "slow"},
+  Loop loop{environment,
+            log::LogWriter{out + "/slow.tlog", "slow", ReadBackLogOptions()},
             Loop::Options{.delivery = Delivery::ON_PUBLISH,
                           .start = session.loop_start(),
                           .run_start = session.run_start()}};
@@ -1719,9 +1778,11 @@ TEST(InputReplay, ARunStartIsReadFromTheFirstSegmentWithAFiring) {
     ASSERT_TRUE(TimerFirings(path).empty());
     const RecordedSession session{dir, "ticker"};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/ticker.tlog", "ticker"},
-              Loop::Options{.start = session.loop_start(),
-                            .run_start = session.run_start()}};
+    Loop loop{
+        environment,
+        log::LogWriter{out + "/ticker.tlog", "ticker", ReadBackLogOptions()},
+        Loop::Options{.start = session.loop_start(),
+                      .run_start = session.run_start()}};
     const Ticker ticker{loop};
     try {
       ReplayInputs(loop, environment, session);
@@ -1764,6 +1825,7 @@ TEST(InputReplay, RefusesALogWhoseRecorderFailedBeforeItsExit) {
   const std::string out = TempDir("recorder_failed_out");
   const std::string path = dir + "/reader.tlog";
   {
+    // Exercises the writer's own disk-failure path; keep default sync.
     log::LogWriter writer{path, "reader",
                           log::LogWriterOptions{.background = false}};
     writer.start(ManifestOf<SensorWatcher>(dir + "/unused.tlog"), kOrigin);
@@ -1812,8 +1874,10 @@ TEST(InputReplay, RefusesALogWhoseRecorderFailedBeforeItsExit) {
 
   const RecordedSession session{dir};
   SimulationEnvironment environment;
-  Loop loop{environment, log::LogWriter{out + "/watcher.tlog", "watcher"},
-            Loop::Options{.start = session.start()}};
+  Loop loop{
+      environment,
+      log::LogWriter{out + "/watcher.tlog", "watcher", ReadBackLogOptions()},
+      Loop::Options{.start = session.start()}};
   SensorWatcher watcher{loop};
   try {
     ReplayInputs(loop, environment, session);
@@ -1865,8 +1929,7 @@ TEST(InputReplay, LateExitAndOffsetZeroExitOnlyDoNotFabricateTimerFirings) {
     const std::string out = TempDir("late_exit_fired_out");
     const std::string path = dir + "/ticker.tlog";
     {
-      log::LogWriter writer{path, "ticker",
-                            log::LogWriterOptions{.background = false}};
+      log::LogWriter writer{path, "ticker", ReadBackLogOptions()};
       writer.start(ManifestOf<Ticker>(dir + "/unused.tlog"), kOrigin);
       for (int i = 1; i <= 10; ++i) {
         const MonotonicTime deadline =
@@ -1892,9 +1955,11 @@ TEST(InputReplay, LateExitAndOffsetZeroExitOnlyDoNotFabricateTimerFirings) {
     ASSERT_EQ(live.size(), 10u);
     const RecordedSession session{dir, "ticker"};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/ticker.tlog", "ticker"},
-              Loop::Options{.start = session.loop_start(),
-                            .run_start = session.run_start()}};
+    Loop loop{
+        environment,
+        log::LogWriter{out + "/ticker.tlog", "ticker", ReadBackLogOptions()},
+        Loop::Options{.start = session.loop_start(),
+                      .run_start = session.run_start()}};
     const Ticker ticker{loop};
     const InputReplayReport report = ReplayInputs(loop, environment, session);
     EXPECT_FALSE(report.stopped_at_gap.has_value());
@@ -1908,8 +1973,7 @@ TEST(InputReplay, LateExitAndOffsetZeroExitOnlyDoNotFabricateTimerFirings) {
     const std::string out = TempDir("late_exit_unfired_out");
     const std::string path = dir + "/slow.tlog";
     {
-      log::LogWriter writer{path, "slow",
-                            log::LogWriterOptions{.background = false}};
+      log::LogWriter writer{path, "slow", ReadBackLogOptions()};
       writer.start(ManifestOf<SlowTicker>(dir + "/unused.tlog"), kOrigin);
       const EventsTest::SensorMessage reading{1, 1.0F, 1.0F};
       writer.dispatch(Context{.kind = EventKind::MESSAGE,
@@ -1944,8 +2008,7 @@ TEST(InputReplay, LateExitAndOffsetZeroExitOnlyDoNotFabricateTimerFirings) {
     WriterLog(dir);
     const std::string path = dir + "/immediate.tlog";
     {
-      log::LogWriter writer{path, "immediate",
-                            log::LogWriterOptions{.background = false}};
+      log::LogWriter writer{path, "immediate", ReadBackLogOptions()};
       writer.start(ManifestOf<ImmediateTicker>(dir + "/unused.tlog"), kOrigin);
       const MonotonicTime exit_at = kOrigin + kLateRun;
       writer.finish(Context{.kind = EventKind::EXIT,
@@ -1960,7 +2023,8 @@ TEST(InputReplay, LateExitAndOffsetZeroExitOnlyDoNotFabricateTimerFirings) {
       const RecordedSession session{dir, "immediate"};
       SimulationEnvironment environment;
       Loop loop{environment,
-                log::LogWriter{out + "/immediate.tlog", "immediate"},
+                log::LogWriter{out + "/immediate.tlog", "immediate",
+                               ReadBackLogOptions()},
                 Loop::Options{.delivery = Delivery::ON_PUBLISH,
                               .start = session.loop_start(),
                               .run_start = session.run_start()}};
@@ -1997,7 +2061,9 @@ TEST(InputReplay, RefusesTopicFeedsAcrossAnIncompleteHeaderMiddleSegment) {
 
     const RecordedSession session{dir};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/consumer.tlog", "consumer"},
+    Loop loop{environment,
+              log::LogWriter{out + "/consumer.tlog", "consumer",
+                             ReadBackLogOptions()},
               Loop::Options{.start = session.start()}};
     TestRobot<Loop> consumer{loop, kTopics, kGain};
     consumer.control_timer().setup_periodic(session.start() + 1ms, 1ms);
@@ -2024,7 +2090,9 @@ TEST(InputReplay, RefusesTopicFeedsAcrossAnIncompleteHeaderMiddleSegment) {
 
     const RecordedSession session{dir};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/setpoints.tlog", "setpoints"},
+    Loop loop{environment,
+              log::LogWriter{out + "/setpoints.tlog", "setpoints",
+                             ReadBackLogOptions()},
               Loop::Options{.start = session.start()}};
     SetpointWatcher watcher{loop};
     const InputReplayReport report = ReplayInputs(loop, environment, session);
@@ -2054,7 +2122,9 @@ TEST(InputReplay, RefusesTopicFeedsFromALogMissingItsFirstSegmentWithoutMarks) {
 
     const RecordedSession session{dir};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/consumer.tlog", "consumer"},
+    Loop loop{environment,
+              log::LogWriter{out + "/consumer.tlog", "consumer",
+                             ReadBackLogOptions()},
               Loop::Options{.start = session.start()}};
     TestRobot<Loop> consumer{loop, kTopics, kGain};
     consumer.control_timer().setup_periodic(session.start() + 1ms, 1ms);
@@ -2082,7 +2152,9 @@ TEST(InputReplay, RefusesTopicFeedsFromALogMissingItsFirstSegmentWithoutMarks) {
 
     const RecordedSession session{dir};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/consumer.tlog", "consumer"},
+    Loop loop{environment,
+              log::LogWriter{out + "/consumer.tlog", "consumer",
+                             ReadBackLogOptions()},
               Loop::Options{.start = session.start()}};
     TestRobot<Loop> consumer{loop, kTopics, kGain};
     consumer.control_timer().setup_periodic(session.start() + 1ms, 1ms);
@@ -2108,9 +2180,11 @@ TEST(InputReplay, RefusesTopicFeedsFromALogMissingItsFirstSegmentWithoutMarks) {
 
     const RecordedSession session{dir, "ticker"};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/ticker.tlog", "ticker"},
-              Loop::Options{.start = session.loop_start(),
-                            .run_start = session.run_start()}};
+    Loop loop{
+        environment,
+        log::LogWriter{out + "/ticker.tlog", "ticker", ReadBackLogOptions()},
+        Loop::Options{.start = session.loop_start(),
+                      .run_start = session.run_start()}};
     const Ticker ticker{loop};
     try {
       ReplayInputs(loop, environment, session);
@@ -2145,7 +2219,9 @@ TEST(InputReplay, RefusesALogMissingTheSegmentBeforeItsUnnumberedFile) {
 
     const RecordedSession session{dir};
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/consumer.tlog", "consumer"},
+    Loop loop{environment,
+              log::LogWriter{out + "/consumer.tlog", "consumer",
+                             ReadBackLogOptions()},
               Loop::Options{.start = session.start()}};
     TestRobot<Loop> consumer{loop, kTopics, kGain};
     consumer.control_timer().setup_periodic(session.start() + 1ms, 1ms);
@@ -2183,8 +2259,7 @@ TEST(InputReplay, RefusesALogMissingTheSegmentBeforeItsUnnumberedFile) {
     const std::string out = TempDir("missing_before_active_bridge_out");
     const std::string path = dir + "/bridge.tlog";
     {
-      log::LogWriter writer{path, "hardware_node",
-                            log::LogWriterOptions{.background = false}};
+      log::LogWriter writer{path, "hardware_node", ReadBackLogOptions()};
       writer.start(ManifestOf<SensorWriter>(dir + "/unused.tlog"), kOrigin);
       for (int i = 1; i <= 12; ++i) {
         const MonotonicTime at = kOrigin + std::chrono::milliseconds{i};
@@ -2278,7 +2353,7 @@ TEST(InputReplay, OwnLogGapBeforeExitDoesNotClampAwayRealFirings) {
   const MonotonicTime exit_at = kOrigin + kLateRun + 10ms;
   {
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{path, "ticker"},
+    Loop loop{environment, log::LogWriter{path, "ticker", ReadBackLogOptions()},
               Loop::Options{.start = kOrigin, .run_start = kOrigin + kLateRun}};
     const Ticker ticker{loop};
     loop.run_until(exit_at);
@@ -2296,9 +2371,11 @@ TEST(InputReplay, OwnLogGapBeforeExitDoesNotClampAwayRealFirings) {
   const RecordedSession session{dir, "ticker"};
   EXPECT_EQ(session.loop_end(), exit_at);
   SimulationEnvironment environment;
-  Loop loop{environment, log::LogWriter{out + "/ticker.tlog", "ticker"},
-            Loop::Options{.start = session.loop_start(),
-                          .run_start = session.run_start()}};
+  Loop loop{
+      environment,
+      log::LogWriter{out + "/ticker.tlog", "ticker", ReadBackLogOptions()},
+      Loop::Options{.start = session.loop_start(),
+                    .run_start = session.run_start()}};
   const Ticker ticker{loop};
   const InputReplayReport report = ReplayInputs(loop, environment, session);
   EXPECT_FALSE(report.stopped_at_gap.has_value());
@@ -2322,11 +2399,13 @@ TEST(InputReplay, ArmAndDisarmTimerTrackingBeforeLateExit) {
     {
       SimulationEnvironment environment;
       Loop producer_loop{environment,
-                         log::LogWriter{dir + "/producer.tlog", "producer"},
+                         log::LogWriter{dir + "/producer.tlog", "producer",
+                                        ReadBackLogOptions()},
                          Loop::Options{.start = kOrigin}};
-      Loop ticker_loop{environment,
-                       log::LogWriter{dir + "/ticker.tlog", "ticker"},
-                       Loop::Options{.start = kOrigin}};
+      Loop ticker_loop{
+          environment,
+          log::LogWriter{dir + "/ticker.tlog", "ticker", ReadBackLogOptions()},
+          Loop::Options{.start = kOrigin}};
       const Producer producer{producer_loop};
       DisarmingTicker ticker{ticker_loop};
       for (int ms = 1; ms <= 20; ++ms) {
@@ -2342,9 +2421,11 @@ TEST(InputReplay, ArmAndDisarmTimerTrackingBeforeLateExit) {
     // Without DISARM_TIMER tracking, loop_end would be clamped to 10ms - 1ns.
     EXPECT_EQ(session.loop_end(), exit_at);
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/ticker.tlog", "ticker"},
-              Loop::Options{.start = session.loop_start(),
-                            .run_start = session.run_start()}};
+    Loop loop{
+        environment,
+        log::LogWriter{out + "/ticker.tlog", "ticker", ReadBackLogOptions()},
+        Loop::Options{.start = session.loop_start(),
+                      .run_start = session.run_start()}};
     DisarmingTicker ticker{loop, /*watch_sensor=*/true};
     const InputReplayReport report = ReplayInputs(loop, environment, session);
     EXPECT_FALSE(report.stopped_at_gap.has_value());
@@ -2360,8 +2441,7 @@ TEST(InputReplay, ArmAndDisarmTimerTrackingBeforeLateExit) {
     const std::string out = TempDir("arm_before_late_exit_out");
     const std::string path = dir + "/armer.tlog";
     {
-      log::LogWriter writer{path, "armer",
-                            log::LogWriterOptions{.background = false}};
+      log::LogWriter writer{path, "armer", ReadBackLogOptions()};
       writer.start(ManifestOf<ArmingTicker>(dir + "/unused.tlog"), kOrigin);
       const MonotonicTime first_at = kOrigin + 5ms;
       const MonotonicTime second_at = kOrigin + 10ms;
@@ -2393,9 +2473,11 @@ TEST(InputReplay, ArmAndDisarmTimerTrackingBeforeLateExit) {
     // fabricate a firing at 10ms.
     EXPECT_EQ(session.loop_end(), kOrigin + 10ms - 1ns);
     SimulationEnvironment environment;
-    Loop loop{environment, log::LogWriter{out + "/armer.tlog", "armer"},
-              Loop::Options{.start = session.loop_start(),
-                            .run_start = session.run_start()}};
+    Loop loop{
+        environment,
+        log::LogWriter{out + "/armer.tlog", "armer", ReadBackLogOptions()},
+        Loop::Options{.start = session.loop_start(),
+                      .run_start = session.run_start()}};
     ArmingTicker armer{loop};
     const InputReplayReport report = ReplayInputs(loop, environment, session);
     EXPECT_FALSE(report.stopped_at_gap.has_value());
@@ -2425,8 +2507,7 @@ TEST(InputReplay, ArmAndDisarmTimerTrackingBeforeLateExit) {
                                       .period_ns = 0,
                                       .offset_ns = 0,
                                       .armed = false});
-      log::LogWriter writer{path, "crafted",
-                            log::LogWriterOptions{.background = false}};
+      log::LogWriter writer{path, "crafted", ReadBackLogOptions()};
       writer.start(manifest, kOrigin);
       writer.dispatch(Context{.kind = EventKind::ARM_TIMER,
                               .source_id = 1,
@@ -2470,7 +2551,9 @@ TEST(InputReplay, AllowCappedReplaysFromKeptWindowAndWarns) {
     {
       const RecordedSession session{dir};
       SimulationEnvironment env;
-      Loop loop{env, log::LogWriter{out + "/refused.tlog", "consumer"},
+      Loop loop{env,
+                log::LogWriter{out + "/refused.tlog", "consumer",
+                               ReadBackLogOptions()},
                 Loop::Options{.start = session.start()}};
       TestRobot<Loop> consumer{loop, kTopics, kGain};
       consumer.control_timer().setup_periodic(session.start() + 1ms, 1ms);
@@ -2483,7 +2566,7 @@ TEST(InputReplay, AllowCappedReplaysFromKeptWindowAndWarns) {
     const RecordedSession session{dir, {}, opts};
     auto run_once = [&](const std::string& log_path, std::string& stderr_out) {
       SimulationEnvironment env;
-      Loop loop{env, log::LogWriter{log_path, "consumer"},
+      Loop loop{env, log::LogWriter{log_path, "consumer", ReadBackLogOptions()},
                 Loop::Options{.start = session.loop_start(),
                               .run_start = session.run_start()}};
       TestRobot<Loop> consumer{loop, kTopics, kGain};
@@ -2522,7 +2605,9 @@ TEST(InputReplay, AllowCappedReplaysFromKeptWindowAndWarns) {
 
     const RecordedSession session{dir};
     SimulationEnvironment env;
-    Loop loop{env, log::LogWriter{out + "/consumer.tlog", "consumer"},
+    Loop loop{env,
+              log::LogWriter{out + "/consumer.tlog", "consumer",
+                             ReadBackLogOptions()},
               Loop::Options{.start = session.start()}};
     TestRobot<Loop> consumer{loop, kTopics, kGain};
     consumer.control_timer().setup_periodic(session.start() + 1ms, 1ms);
@@ -2551,9 +2636,11 @@ TEST(InputReplay, AllowCappedReplaysFromKeptWindowAndWarns) {
     const InputReplayOptions opts{.allow_capped = true};
     const RecordedSession session{dir, "ticker", opts};
     SimulationEnvironment env;
-    Loop loop{env, log::LogWriter{out + "/ticker.tlog", "ticker"},
-              Loop::Options{.start = session.loop_start(),
-                            .run_start = session.run_start()}};
+    Loop loop{
+        env,
+        log::LogWriter{out + "/ticker.tlog", "ticker", ReadBackLogOptions()},
+        Loop::Options{.start = session.loop_start(),
+                      .run_start = session.run_start()}};
     const Ticker ticker{loop};
     ::testing::internal::CaptureStderr();
     const InputReplayReport report = ReplayInputs(loop, env, session, opts);
@@ -2584,7 +2671,8 @@ TEST(InputReplay, AllowCappedReplaysFromKeptWindowAndWarns) {
     const RecordedSession session{dir, "slow", opts};
     EXPECT_EQ(session.run_start(), kOrigin + 10ms);
     SimulationEnvironment env;
-    Loop loop{env, log::LogWriter{out + "/slow.tlog", "slow"},
+    Loop loop{env,
+              log::LogWriter{out + "/slow.tlog", "slow", ReadBackLogOptions()},
               Loop::Options{.delivery = Delivery::ON_PUBLISH,
                             .start = session.loop_start(),
                             .run_start = session.run_start()}};
@@ -2627,7 +2715,9 @@ TEST(InputReplay, AllowCappedStillRefusesUncappedGapsDamageAndBrokenSegments) {
                                  RecordOffsets(dir + "/observer.tlog").back());
     const RecordedSession session{dir, {}, allow};
     SimulationEnvironment env;
-    Loop loop{env, log::LogWriter{out + "/consumer.tlog", "consumer"},
+    Loop loop{env,
+              log::LogWriter{out + "/consumer.tlog", "consumer",
+                             ReadBackLogOptions()},
               Loop::Options{.start = session.start()}};
     TestRobot<Loop> consumer{loop, kTopics, kGain};
     consumer.control_timer().setup_periodic(session.start() + 1ms, 1ms);
@@ -2649,7 +2739,9 @@ TEST(InputReplay, AllowCappedStillRefusesUncappedGapsDamageAndBrokenSegments) {
                                  RecordOffsets(dir + "/observer.tlog").back());
     const RecordedSession session{dir, {}, allow};
     SimulationEnvironment env;
-    Loop loop{env, log::LogWriter{out + "/consumer.tlog", "consumer"},
+    Loop loop{env,
+              log::LogWriter{out + "/consumer.tlog", "consumer",
+                             ReadBackLogOptions()},
               Loop::Options{.start = session.start()}};
     TestRobot<Loop> consumer{loop, kTopics, kGain};
     consumer.control_timer().setup_periodic(session.start() + 1ms, 1ms);
@@ -2669,9 +2761,11 @@ TEST(InputReplay, AllowCappedStillRefusesUncappedGapsDamageAndBrokenSegments) {
     CreateEmptyFile(log::CappedMarkerPath(path));
     const RecordedSession session{dir, "ticker", allow};
     SimulationEnvironment env;
-    Loop loop{env, log::LogWriter{out + "/ticker.tlog", "ticker"},
-              Loop::Options{.start = session.loop_start(),
-                            .run_start = session.run_start()}};
+    Loop loop{
+        env,
+        log::LogWriter{out + "/ticker.tlog", "ticker", ReadBackLogOptions()},
+        Loop::Options{.start = session.loop_start(),
+                      .run_start = session.run_start()}};
     const Ticker ticker{loop};
     EXPECT_THROW(ReplayInputs(loop, env, session, allow), ReplayError);
     EXPECT_EQ(loop.dispatch_count(), 0u);
@@ -2687,8 +2781,10 @@ TEST(InputReplay, AllowCappedStillRefusesUncappedGapsDamageAndBrokenSegments) {
     CreateEmptyFile(dir + "/reader.tlog.capped");
     const RecordedSession session{dir, {}, allow};
     SimulationEnvironment env;
-    Loop loop{env, log::LogWriter{out + "/watcher.tlog", "watcher"},
-              Loop::Options{.start = session.start()}};
+    Loop loop{
+        env,
+        log::LogWriter{out + "/watcher.tlog", "watcher", ReadBackLogOptions()},
+        Loop::Options{.start = session.start()}};
     SensorWatcher watcher{loop};
     EXPECT_THROW(ReplayInputs(loop, env, session, allow), ReplayError);
     EXPECT_EQ(watcher.readings, 0);
@@ -2705,7 +2801,9 @@ TEST(InputReplay, AllowCappedStillRefusesUncappedGapsDamageAndBrokenSegments) {
     std::filesystem::remove(log::LogSegmentPath(observer, 0));
     const RecordedSession session{dir, {}, allow};
     SimulationEnvironment env;
-    Loop loop{env, log::LogWriter{out + "/consumer.tlog", "consumer"},
+    Loop loop{env,
+              log::LogWriter{out + "/consumer.tlog", "consumer",
+                             ReadBackLogOptions()},
               Loop::Options{.start = session.start()}};
     TestRobot<Loop> consumer{loop, kTopics, kGain};
     consumer.control_timer().setup_periodic(session.start() + 1ms, 1ms);
@@ -2727,7 +2825,9 @@ TEST(InputReplay, AllowCappedStillRefusesUncappedGapsDamageAndBrokenSegments) {
     CreateEmptyFile(log::CappedMarkerPath(observer));
     const RecordedSession session{dir, {}, allow};
     SimulationEnvironment env;
-    Loop loop{env, log::LogWriter{out + "/consumer.tlog", "consumer"},
+    Loop loop{env,
+              log::LogWriter{out + "/consumer.tlog", "consumer",
+                             ReadBackLogOptions()},
               Loop::Options{.start = session.start()}};
     TestRobot<Loop> consumer{loop, kTopics, kGain};
     consumer.control_timer().setup_periodic(session.start() + 1ms, 1ms);
@@ -2854,8 +2954,7 @@ TEST(InputReplay, WritersDamageCoveredByReadersReplaysInFull) {
       const std::string wpath = dir + "/writer.tlog";
       std::uint64_t third_send_offset = 0;
       {
-        log::LogWriter writer{wpath, "writer",
-                              log::LogWriterOptions{.background = false}};
+        log::LogWriter writer{wpath, "writer", ReadBackLogOptions()};
         writer.start(ManifestOf<SensorWriter>(dir + "/unused.tlog"), kOrigin);
         for (int i = 1; i <= 4; ++i) {
           const Context tick{
@@ -2934,13 +3033,14 @@ TEST(InputReplay, DamagedStretchClosesAcrossContiguousSegmentBoundary) {
       // second intact record after the damaged receipt in segment0!
       std::filesystem::remove(rpath);
       {
-        log::LogWriter writer{rpath, "reader",
-                              log::LogWriterOptions{.background = false}};
+        log::LogWriter writer{rpath, "reader", ReadBackLogOptions()};
         // SensorWatcher + timer so segment0 has an intact TIMER after the
         // damaged receipt (making it a damaged stretch, not a tail) while the
         // next intact receipt of /input/sensor is in the active segment.
         SimulationEnvironment env;
-        Loop tmpl{env, log::LogWriter{dir + "/unused.tlog", "tmpl"}};
+        Loop tmpl{env, log::LogWriter{dir + "/unused.tlog", "tmpl",
+                                      log::LogWriterOptions{.chunk_bytes = 4096,
+                                                            .chunk_count = 1}}};
         SensorWatcher w{tmpl};
         tmpl.register_timer("tick", Thunk{});
         writer.start(tmpl.manifest(), kOrigin);
@@ -3012,8 +3112,7 @@ TEST(InputReplay, DamagedStretchClosesAcrossContiguousSegmentBoundary) {
                                  RecordOffsets(dir + "/reader.tlog").back());
     const std::string wpath = dir + "/writer.tlog";
     {
-      log::LogWriter writer{wpath, "writer",
-                            log::LogWriterOptions{.background = false}};
+      log::LogWriter writer{wpath, "writer", ReadBackLogOptions()};
       writer.start(ManifestOf<SensorWriter>(dir + "/unused.tlog"), kOrigin);
       for (int i = 1; i <= 2; ++i) {
         const Context tick{.kind = EventKind::TIMER,
@@ -3076,10 +3175,11 @@ TEST(InputReplay, DamagedStretchClosesAcrossContiguousSegmentBoundary) {
     std::filesystem::resize_file(dir + "/writer.tlog", woff.back());
     const std::string rpath = dir + "/reader.tlog";
     {
-      log::LogWriter writer{rpath, "reader",
-                            log::LogWriterOptions{.background = false}};
+      log::LogWriter writer{rpath, "reader", ReadBackLogOptions()};
       SimulationEnvironment env;
-      Loop tmpl{env, log::LogWriter{dir + "/unused.tlog", "tmpl"}};
+      Loop tmpl{env, log::LogWriter{dir + "/unused.tlog", "tmpl",
+                                    log::LogWriterOptions{.chunk_bytes = 4096,
+                                                          .chunk_count = 1}}};
       SensorWatcher w{tmpl};
       tmpl.register_timer("tick", Thunk{});
       writer.start(tmpl.manifest(), kOrigin);
@@ -3195,9 +3295,11 @@ TEST(InputReplay, CompleteWriterRescuesCappedMarkedOrGappedReader) {
     {
       const RecordedSession session{dir, "reader"};
       SimulationEnvironment env;
-      Loop loop{env, log::LogWriter{out + "/reader.tlog", "reader"},
-                Loop::Options{.start = session.loop_start(),
-                              .run_start = session.run_start()}};
+      Loop loop{
+          env,
+          log::LogWriter{out + "/reader.tlog", "reader", ReadBackLogOptions()},
+          Loop::Options{.start = session.loop_start(),
+                        .run_start = session.run_start()}};
       SensorWatcher watcher{loop};
       if (fault == ReaderFault::kGapRecord) {
         const InputReplayReport report = ReplayInputs(loop, env, session);
@@ -3229,8 +3331,7 @@ TEST(InputReplay, CompleteWriterRescuesCappedMarkedOrGappedReader) {
       // Writer starts at sequence 1 (missing sequence 0), reader also starts
       // at sequence 1 -> held(topic, 0, max_seq + 1) is false.
       {
-        log::LogWriter writer{wpath, "writer",
-                              log::LogWriterOptions{.background = false}};
+        log::LogWriter writer{wpath, "writer", ReadBackLogOptions()};
         writer.start(ManifestOf<SensorWriter>(dir + "/unused.tlog"), kOrigin);
         const Context tick{.kind = EventKind::TIMER,
                            .source_id = 1,
@@ -3249,7 +3350,7 @@ TEST(InputReplay, CompleteWriterRescuesCappedMarkedOrGappedReader) {
       }
       {
         log::LogWriter writer{dir + "/reader.tlog", "reader",
-                              log::LogWriterOptions{.background = false}};
+                              ReadBackLogOptions()};
         writer.start(ManifestOf<SensorWatcher>(dir + "/unused.tlog"), kOrigin);
         const EventsTest::SensorMessage reading{2, 1.0F, 1.0F};
         writer.dispatch(Context{.kind = EventKind::MESSAGE,
@@ -3302,8 +3403,7 @@ TEST(InputReplay, FailClosedOnConflictingOrNonMonotonicSequences) {
     WriterLog(dir);
     const std::string rpath = dir + "/reader.tlog";
     {
-      log::LogWriter writer{rpath, "reader",
-                            log::LogWriterOptions{.background = false}};
+      log::LogWriter writer{rpath, "reader", ReadBackLogOptions()};
       writer.start(ManifestOf<SensorWatcher>(dir + "/unused.tlog"), kOrigin);
       const EventsTest::SensorMessage different{999, 9.0F, 9.0F};
       writer.dispatch(Context{.kind = EventKind::MESSAGE,
@@ -3346,8 +3446,7 @@ TEST(InputReplay, FailClosedOnConflictingOrNonMonotonicSequences) {
     WriterLog(dir);
     const std::string rpath = dir + "/reader.tlog";
     {
-      log::LogWriter writer{rpath, "reader",
-                            log::LogWriterOptions{.background = false}};
+      log::LogWriter writer{rpath, "reader", ReadBackLogOptions()};
       writer.start(ManifestOf<SensorWatcher>(dir + "/unused.tlog"), kOrigin);
       const EventsTest::SensorMessage same{1, 1.0F, 1.0F};
       writer.dispatch(
@@ -3381,8 +3480,7 @@ TEST(InputReplay, FailClosedOnConflictingOrNonMonotonicSequences) {
     const std::string dir = TempDir("nonmono_sender");
     const std::string wpath = dir + "/writer.tlog";
     {
-      log::LogWriter writer{wpath, "writer",
-                            log::LogWriterOptions{.background = false}};
+      log::LogWriter writer{wpath, "writer", ReadBackLogOptions()};
       writer.start(ManifestOf<SensorWriter>(dir + "/unused.tlog"), kOrigin);
       const std::uint64_t seqs[] = {0, 1, 0};
       for (int i = 0; i < 3; ++i) {
@@ -3419,8 +3517,7 @@ TEST(InputReplay, FailClosedOnConflictingOrNonMonotonicSequences) {
     const std::string dir = TempDir("nonmono_reader_seg");
     const std::string rpath = dir + "/reader.tlog";
     {
-      log::LogWriter writer{rpath, "reader",
-                            log::LogWriterOptions{.background = false}};
+      log::LogWriter writer{rpath, "reader", ReadBackLogOptions()};
       writer.start(ManifestOf<SensorWatcher>(dir + "/unused.tlog"), kOrigin);
       const std::uint64_t seqs[] = {0, 1, 0};
       for (int i = 0; i < 3; ++i) {
@@ -3480,8 +3577,7 @@ TEST(InputReplay, AllowCappedClampsLateExitWhenSegmentZeroRotatedOut) {
   const std::string out = TempDir("allow_capped_late_exit_out");
   const std::string path = dir + "/two_timers.tlog";
   {
-    log::LogWriter writer{path, "two_timers",
-                          log::LogWriterOptions{.background = false}};
+    log::LogWriter writer{path, "two_timers", ReadBackLogOptions()};
     writer.start(ManifestOf<TwoTimers>(dir + "/unused.tlog"), kOrigin);
     // In segment 0: timer 1 ("early") fires once and disarms itself; timer 0
     // ("fast") fires at 1..10 ms.
@@ -3539,7 +3635,9 @@ TEST(InputReplay, AllowCappedClampsLateExitWhenSegmentZeroRotatedOut) {
   EXPECT_EQ(session.loop_end(), kOrigin + kLateRun + 11ms - Duration{1});
 
   SimulationEnvironment env;
-  Loop loop{env, log::LogWriter{out + "/two_timers.tlog", "two_timers"},
+  Loop loop{env,
+            log::LogWriter{out + "/two_timers.tlog", "two_timers",
+                           ReadBackLogOptions()},
             Loop::Options{.start = session.loop_start(),
                           .run_start = session.run_start()}};
   TwoTimers prog{loop};
@@ -3707,8 +3805,7 @@ TEST(InputReplay, WrongPayloadSizeRecordDoesNotCloseOpenStretch) {
   std::filesystem::resize_file(dir + "/writer.tlog", woff.back());
   const std::string rpath = dir + "/reader.tlog";
   {
-    log::LogWriter writer{rpath, "reader",
-                          log::LogWriterOptions{.background = false}};
+    log::LogWriter writer{rpath, "reader", ReadBackLogOptions()};
     writer.start(ManifestOf<SensorWatcher>(dir + "/unused.tlog"), kOrigin);
     for (int i = 1; i <= 2; ++i) {
       const EventsTest::SensorMessage reading{i, 1.0F, 1.0F};
@@ -3851,8 +3948,7 @@ TEST(InputReplay, ExtremeGapTimestampsStopAtInt64MinAndDetectInt64Max) {
     const std::string wpath = dir + "/writer.tlog";
     const MonotonicTime near_max = MonotonicTime::max() - 10ms;
     {
-      log::LogWriter writer{wpath, "writer",
-                            log::LogWriterOptions{.background = false}};
+      log::LogWriter writer{wpath, "writer", ReadBackLogOptions()};
       writer.start(ManifestOf<SensorWriter>(dir + "/unused.tlog"), near_max);
       for (int i = 1; i <= 2; ++i) {
         const Context tick{
@@ -3971,8 +4067,7 @@ struct LiveDispatch {
 void WriteProbeLog(const std::string& dir, const std::vector<LiveDispatch>& run,
                    const std::string& file = "probe.tlog",
                    MonotonicTime origin = kOrigin) {
-  log::LogWriter writer{dir + "/" + file, "probe",
-                        log::LogWriterOptions{.background = false}};
+  log::LogWriter writer{dir + "/" + file, "probe", ReadBackLogOptions()};
   writer.start(ManifestOf<Probe<Loop>>(dir + "/unused.tlog"), origin);
   std::uint64_t index = 0;
   for (const LiveDispatch& live : run) {
@@ -4106,16 +4201,6 @@ class TwiceWatcher {
   std::uint16_t prompt_{0};
   std::array<int, 3> values_{};
 };
-
-// Options for a log this process writes and reads back: one chunk, which
-// start() grows to fit the largest record, written synchronously, with no
-// power-loss sync (LogDurability's cases in log_test.cc prove that sync).
-log::LogWriterOptions ReadBackLogOptions() {
-  return {.chunk_bytes = 4096,
-          .chunk_count = 1,
-          .background = false,
-          .sink_ops = {.durable_sync = [](int) { return 0; }}};
-}
 
 // Writes `run` as program P's live log in `dir`, as WriteProbeLog does; a
 // dispatch with no publication time is a firing, and a firing's `sent` its
@@ -5361,7 +5446,8 @@ TEST(InputReplay, ALatestValueWatcherIsFedTheDropsAndSequencesItSawLive) {
   {
     SimulationEnvironment environment;
     Loop producer_loop{environment,
-                       log::LogWriter{dir + "/producer.tlog", "producer"},
+                       log::LogWriter{dir + "/producer.tlog", "producer",
+                                      ReadBackLogOptions()},
                        Loop::Options{.start = kOrigin}};
     Producer producer{producer_loop};
     producer_loop.run_until(kAttach);
@@ -5369,7 +5455,8 @@ TEST(InputReplay, ALatestValueWatcherIsFedTheDropsAndSequencesItSawLive) {
     std::optional<LatestReader<Loop>> reader;
     const auto start = [&](const std::string& file, MonotonicTime origin) {
       reader_loop.emplace(
-          environment, log::LogWriter{dir + "/" + file, "reader"},
+          environment,
+          log::LogWriter{dir + "/" + file, "reader", ReadBackLogOptions()},
           Loop::Options{.delivery = Delivery::BEFORE_TIMERS, .start = origin});
       reader.emplace(*reader_loop);
     };
