@@ -65,10 +65,10 @@ cleanup() {
     rm -rf "$staging"
   fi
 }
-trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+trap cleanup EXIT
 
 command -v python3 >/dev/null 2>&1 || clang18_die "need python3"
 clang18_setup

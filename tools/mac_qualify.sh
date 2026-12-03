@@ -65,10 +65,10 @@ cleanup_log() {
   [ -n "${TEE_PID:-}" ] && wait "$TEE_PID" 2>/dev/null || true
   rm -rf "$LOG_FIFO_DIR"
 }
-trap cleanup_log EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+trap cleanup_log EXIT
 exec > "$LOG_FIFO" 2>&1
 
 if [ "$(uname -s)" = "Darwin" ]; then

@@ -30,10 +30,10 @@ _clang18_install_locked() {
     if [ -n "${_clang18_staging:-}" ]; then rm -rf "$_clang18_staging"; fi
     if [ -n "${_clang18_old:-}" ]; then rm -rf "$_clang18_old"; fi
   }
-  trap cleanup_clang18_install EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
+  trap cleanup_clang18_install EXIT
 
   if clang18_ready "$home"; then
     return 0

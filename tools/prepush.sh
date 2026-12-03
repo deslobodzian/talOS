@@ -213,10 +213,12 @@ cleanup() {
   fi
 }
 install_cleanup_traps() {
-  trap cleanup EXIT
+  # Signal traps before EXIT so bash does not record its terminating handler
+  # as TERM's/HUP's original disposition in forked copies (sim.sh).
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
+  trap cleanup EXIT
 }
 
 # One run at a time owns the worktree path.

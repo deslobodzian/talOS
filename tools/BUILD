@@ -929,3 +929,15 @@ py_test(
     legacy_create_init = False,
     deps = ["@rules_python//python/runfiles"],
 )
+
+# Shell scripts in tools/ and sim.sh must install terminating-signal traps
+# (INT, TERM, HUP, QUIT) before EXIT so bash does not record its terminating
+# handler as the signal's original disposition in forked copies.
+py_test(
+    name = "shell_trap_order_test",
+    size = "small",
+    srcs = ["shell_trap_order_test.py"],
+    data = glob(["*.sh"]) + ["//:sim.sh"],
+    legacy_create_init = False,
+    deps = ["@rules_python//python/runfiles"],
+)

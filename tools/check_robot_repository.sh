@@ -107,10 +107,10 @@ cleanup() {
   fi
   rm -rf "$lock"
 }
-trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+trap cleanup EXIT
 
 if [ -n "$(git --no-optional-locks -C "$source_repo" status --porcelain)" ]; then
   echo "robot-check: $source_repo has uncommitted changes; checking its commit $robot_commit only"
