@@ -598,8 +598,9 @@ py_test(
     main = "check_commissioning_unit_test.py",
 )
 
-# Over 5 s on 4-vCPU CI (6.8 s), integration lane: spawns dozens of real git
-# subprocesses (init, add, commit, diff-tree, merge) on scratch repositories.
+# Over 5 s on 3-vCPU macOS CI (14.0 s after batched git reads; ~2 s on Linux),
+# integration lane: spawns real git subprocesses (init, add, commit,
+# diff-tree, merge) on scratch repositories.
 py_test(
     name = "check_commissioning_test",
     size = "small",
