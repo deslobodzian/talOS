@@ -791,7 +791,7 @@ def check(base=None):
     for entry in git("rev-list", "--parents", "--reverse",
                      *commits).splitlines():
         commit, *parents = entry.split()
-        trailer = git("log", "-1",
+        trailer = git("log", "-1", "--no-show-signature",
                       f"--format=%(trailers:key={TRAILER},valueonly)",
                       commit).strip()
         if trailer:

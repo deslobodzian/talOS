@@ -1292,6 +1292,48 @@ class CheckCommissioningTest(ScratchRepository):
         self.git("remote", "add", "origin", "/nonexistent")
         refused()
 
+    # REQ-DEV-33, RULES.md 4: `log.showSignature=true` on a signed commit must
+    # not leak GPG verification output into the `Commissioned-By:` trailer read
+    # and silently bypass commissioning enforcement.
+    def test_signed_commit_under_log_show_signature_still_fails(self):
+        motor = "bench/main_processor/configuration/subsystems/motor.toml"
+        self.put(motor, MOTOR.replace("= 1", "= 7"))
+        self.git("add", "-A")
+        tree = self.git("write-tree").strip()
+        raw_commit = (
+            f"tree {tree}\n"
+            f"parent {self.base}\n"
+            "author t <t@example.com> 1700000000 +0000\n"
+            "committer t <t@example.com> 1700000000 +0000\n"
+            "gpgsig -----BEGIN PGP SIGNATURE-----\n"
+            " \n"
+            " iQIzBAABCAAdFiEE000000000000000000000000000FAmAAAAAACgkQ\n"
+            " -----END PGP SIGNATURE-----\n"
+            "\n"
+            "bench: signed edit without trailer\n"
+        ).encode("utf-8")
+        proc = subprocess.run(
+            ["git", "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=raw_commit,
+            cwd=self.repo,
+            env=ENV,
+            capture_output=True,
+            check=True,
+        )
+        signed_oid = proc.stdout.decode("ascii").strip()
+        self.git("reset", "--hard", "-q", signed_oid)
+
+        fake_gpg = os.path.join(scratch(), "fake_gpg.sh")
+        with open(fake_gpg, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho 'gpg: Good signature from \"Agent\"' >&2\nexit 0\n")
+        os.chmod(fake_gpg, 0o755)
+        self.git("config", "gpg.program", fake_gpg)
+        self.git("config", "log.showSignature", "true")
+
+        found = check_commissioning.check(self.base)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("from 1 to 7", found[0])
+
 
 TELEOP = '[subsystem]\nname = "teleop"\nnode = "@talos//talOS/teleop:node"\n'
 INTAKE = '[subsystem]\nname = "intake"\n' + MOTOR.replace("drive", "intake")
