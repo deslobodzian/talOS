@@ -773,8 +773,7 @@ TEST(PhoenixBackendHealth, AnAsynchronousConfigureReportsEachBusSimulated) {
 }
 
 // A robot may put some devices on the RoboRIO's own bus and the rest on a
-// CANivore (the remedy for the 2026 robot's 107 % "rio" bus: CAN-1 in its
-// repository's TODO.md).
+// CANivore (splitting devices off an overloaded 107 % "rio" bus).
 // Phoenix refreshes the signals of one CAN network per RefreshAll: one call
 // over both returned InvalidNetwork and refreshed none, so every motor and
 // CAN sensor on both buses read invalid and the gateway saw total feedback

@@ -4,5 +4,3 @@
 # in place, or pointed at an open entry); a line no citation matches fails
 # and under `--base` any line absent at the merge base fails too, so the
 # list only shrinks.
-RT-7 talOS/rtms/rtms.h
-CAN-1 controller_processor/rio/src/test/cpp/PhoenixBackend_test.cpp
