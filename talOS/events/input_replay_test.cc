@@ -4028,7 +4028,7 @@ class Probe {
     tick_.setup_periodic(loop.monotonic_now() + kProbePeriod, kProbePeriod);
   }
 
-  std::uint16_t prompt() const { return prompt_; }
+  std::vector<std::uint16_t> prompts() const { return {prompt_}; }
   std::vector<ProbeSeen> seen;
 
  private:
@@ -4114,7 +4114,7 @@ std::vector<ProbeSeen> ProbeReplayed(const std::string& dir) {
                                              .start = session.loop_start(),
                                              .run_start = session.run_start()}};
   Probe<SimulatedEventLoop<>> probe{loop};
-  loop.set_prompt(probe.prompt());
+  for (const std::uint16_t id : probe.prompts()) loop.set_prompt(id);
   const InputReplayReport report = ReplayInputs(loop, environment, session);
   EXPECT_FALSE(report.stopped_at_gap.has_value());
   return probe.seen;
@@ -4184,7 +4184,7 @@ class TwiceWatcher {
     tick_.setup_periodic(loop.monotonic_now() + kProbePeriod, kProbePeriod);
   }
 
-  std::uint16_t prompt() const { return prompt_; }
+  std::vector<std::uint16_t> prompts() const { return {prompt_}; }
   std::vector<ProbeSeen> seen;
 
  private:
@@ -4274,7 +4274,7 @@ auto ReplayedOf(const std::string& dir, std::size_t cap = 64,
                                              .start = session.loop_start(),
                                              .run_start = session.run_start()}};
   P<SimulatedEventLoop<>> program{loop};
-  loop.set_prompt(program.prompt());
+  for (const std::uint16_t id : program.prompts()) loop.set_prompt(id);
   const InputReplayReport replayed = ReplayInputs(loop, environment, session);
   EXPECT_FALSE(replayed.stopped_at_gap.has_value());
   if (report != nullptr) *report = replayed;
@@ -4323,7 +4323,7 @@ class Flooded {
     tick_.setup_periodic(loop.monotonic_now() + kProbePeriod, kProbePeriod);
   }
 
-  std::uint16_t prompt() const { return prompt_; }
+  std::vector<std::uint16_t> prompts() const { return {prompt_}; }
   std::vector<std::pair<std::uint16_t, int>> seen;
 
  private:
@@ -4406,7 +4406,7 @@ struct Watching {
 };
 using Layout = std::array<Watching, 3>;
 constexpr std::size_t kEchoTopic = 3;
-constexpr std::array<Layout, 5> kLayouts = {{
+constexpr std::array<Layout, 6> kLayouts = {{
     // A node's Subscription, callback and Wake::kAtDrain callback.
     {{{Reads::kLatest, 0}, {Reads::kPrompt, 1}, {Reads::kQuiet, 2}}},
     // The latest value last: a timer pass's second drain can take a newer
@@ -4419,6 +4419,8 @@ constexpr std::array<Layout, 5> kLayouts = {{
     // A topic the program sends at every firing of its first timer and
     // watches, between two recorded ones.
     {{{Reads::kPrompt, 0}, {Reads::kQuiet, kEchoTopic}, {Reads::kLatest, 1}}},
+    // One topic watched twice before a second prompt callback on another topic.
+    {{{Reads::kLatest, 0}, {Reads::kPrompt, 0}, {Reads::kPrompt, 1}}},
 }};
 constexpr std::array<std::string_view, 4> kShapedTopics = {
     "/shaped/first", "/shaped/second", "/shaped/third", "/shaped/echo"};
@@ -4469,7 +4471,7 @@ class Shaped {
       const std::uint16_t id =
           watch<EventsTest::SensorMessage, &Shaped::on_message>(loop, topic,
                                                                 this);
-      if (watching.reads == Reads::kPrompt) prompt_ = id;
+      if (watching.reads == Reads::kPrompt) prompts_.push_back(id);
     }
     for (const Watching& watching : kLayouts.at(kLayout)) {
       if (watching.topic == kEchoTopic) {
@@ -4484,7 +4486,7 @@ class Shaped {
     }
   }
 
-  std::uint16_t prompt() const { return prompt_; }
+  const std::vector<std::uint16_t>& prompts() const { return prompts_; }
   std::vector<ShapedSeen> seen;
 
  private:
@@ -4509,7 +4511,7 @@ class Shaped {
   std::array<Timer<L>, 2> ticks_;
   Sender<L, EventsTest::SensorMessage> echo_;
   int echoes_{0};
-  std::uint16_t prompt_{0};
+  std::vector<std::uint16_t> prompts_;
   std::array<int, 3> values_{};
 };
 
@@ -4523,6 +4525,8 @@ template <typename L>
 using QuietFirst = Shaped<L, 3>;
 template <typename L>
 using Echoing = Shaped<L, 4>;
+template <typename L>
+using TwoPrompts = Shaped<L, 5>;
 
 // How a generated program's live run goes besides its layout and cap.
 struct Generation {
@@ -4990,6 +4994,10 @@ TEST(InputReplay, GeneratedRunsOfEveryDrainShapeReplayAsRecorded) {
     ExpectShapedRunsReplayAsRecorded<WatchedTwice>(
         2, 3, {.restart = true, .late = true});
   }
+  {
+    SCOPED_TRACE("a topic watched twice before a second prompt watcher, cap 2");
+    ExpectShapedRunsReplayAsRecorded<TwoPrompts>(5, 2);
+  }
 }
 
 // REQ-OPS-14: UniformInt produces the exact same sequence across libstdc++
@@ -5100,6 +5108,43 @@ TEST(InputReplay, EachWatcherOfATopicWatchedTwiceTakesWhatItTookLive) {
     ASSERT_EQ(live.at(1).dropped, 4U);
     EXPECT_EQ(ReplayedOf<WatchedTwice>(dir, 2), live);
   }
+  // A second prompt watcher (source 4) taking a message published after the
+  // first drain's time (before or during the follow-up capped drain) must still
+  // run before source 3's fifth message in the third drain.
+  const std::vector<Row> two_prompt_rows = {
+      {"a wake whose next drain takes a second prompt message published before "
+       "that drain began",
+       {{0, at(1ms), at(1005us)},
+        {2, at(1400us), at(1400us), at(1340us), 4, 5, 0, 4},
+        {3, at(1100us), at(1401us), at(1100us), 0, 1},
+        {3, at(1150us), at(1402us), at(1150us), 1, 2},
+        {3, at(1200us), at(1405us), at(1200us), 2, 3},
+        {3, at(1300us), at(1406us), at(1300us), 3, 4},
+        {4, at(1404us), at(1407us), at(1404us), 0, 100},
+        {3, at(1340us), at(1410us), at(1340us), 4, 5},
+        {0, at(2ms), at(2005us)},
+        {1, at(2ms), at(2006us)}}},
+      {"a wake whose next drain takes a second prompt message published during "
+       "that drain after its first dispatch",
+       {{0, at(1ms), at(1005us)},
+        {2, at(1400us), at(1400us), at(1340us), 4, 5, 0, 4},
+        {3, at(1100us), at(1401us), at(1100us), 0, 1},
+        {3, at(1150us), at(1402us), at(1150us), 1, 2},
+        {3, at(1200us), at(1405us), at(1200us), 2, 3},
+        {3, at(1300us), at(1406us), at(1300us), 3, 4},
+        {4, at(1406us), at(1407us), at(1406us), 0, 100},
+        {3, at(1340us), at(1410us), at(1340us), 4, 5},
+        {0, at(2ms), at(2005us)},
+        {1, at(2ms), at(2006us)}}},
+  };
+  for (const Row& row : two_prompt_rows) {
+    SCOPED_TRACE(row.name);
+    WriteLiveLog<TwoPrompts>(dir, row.run);
+    const std::vector<ShapedSeen> live = LiveOf<TwoPrompts>(dir);
+    ASSERT_EQ(live.size(), row.run.size());
+    ASSERT_EQ(live.at(1).dropped, 4U);
+    EXPECT_EQ(ReplayedOf<TwoPrompts>(dir, 2), live);
+  }
   std::filesystem::remove_all(dir);
 }
 
@@ -5121,7 +5166,7 @@ TEST(InputReplay, CountsTheRecordedFiringsItCouldNotMake) {
                                              .start = session.loop_start(),
                                              .run_start = session.run_start()}};
   Probe<SimulatedEventLoop<>> probe{loop};
-  loop.set_prompt(probe.prompt());
+  for (const std::uint16_t id : probe.prompts()) loop.set_prompt(id);
   const InputReplayReport report = ReplayInputs(loop, environment, session);
   EXPECT_EQ(report.unmade_firings, 1U);
   ASSERT_TRUE(report.first_unmade_firing.has_value());
@@ -5160,7 +5205,7 @@ TEST(InputReplay, AFiringAfterADrainThatFeedsNothingIsStillJudged) {
                                              .start = session.loop_start(),
                                              .run_start = session.run_start()}};
   WatchedTwice<SimulatedEventLoop<>> program{loop};
-  loop.set_prompt(program.prompt());
+  for (const std::uint16_t id : program.prompts()) loop.set_prompt(id);
   const InputReplayReport report = ReplayInputs(loop, environment, session);
   EXPECT_EQ(report.unmade_firings, 1U);
   ASSERT_TRUE(report.first_unmade_firing.has_value());
@@ -5384,7 +5429,7 @@ TEST(InputReplay, ASequenceThatRestartedBetweenRunsIsRefused) {
                                       .start = session.loop_start(),
                                       .run_start = session.run_start()}};
     Probe<SimulatedEventLoop<>> probe{loop};
-    loop.set_prompt(probe.prompt());
+    for (const std::uint16_t id : probe.prompts()) loop.set_prompt(id);
     ReplayInputs(loop, environment, session);
     std::ostringstream seen;
     for (const ProbeSeen& dispatch : probe.seen) seen << dispatch << " ";
