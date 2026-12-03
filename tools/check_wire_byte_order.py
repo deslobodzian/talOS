@@ -83,15 +83,16 @@ HOST_REPRESENTATION = re.compile(
 # a codec read or store host-order bytes directly.
 SCALAR_POINTER_TYPE = (
     r"(?:void|char8_t|char16_t|char32_t|wchar_t|"
-    r"long\s+double|double|float|"
-    r"(?:(?:signed|unsigned)\s+)?(?:char|short(?:\s+int)?|"
-    r"long(?:\s+long)?(?:\s+int)?|int)|"
+    r"long\s+double|double\s+long|double|float|"
+    r"(?:(?:signed|unsigned)\s+char|char\s+(?:signed|unsigned)|char)|"
+    r"(?:(?:signed|unsigned|short|long|int)\b"
+    r"(?:\s+(?:signed|unsigned|short|long|int)\b)*)|"
     r"(?:unsigned\s+)?__int128(?:_t)?|__uint128_t|"
     r"(?:(?:::\s*)?std\s*::\s*)?byte|"
     r"(?:(?:::\s*)?(?:std\s*::\s*)?)?(?:u?int(?:_(?:fast|least))?"
     r"(?:8|16|32|64)_t|u?intptr_t|u?intmax_t|size_t|ptrdiff_t)|"
-    r"signed|unsigned)")
-QUALIFIERS = r"(?:(?:const|volatile)\b\s*)*"
+    r"decltype\s*\((?:[^()]|\([^()]*\))*\))")
+QUALIFIERS = r"(?:(?:const|volatile|restrict|__restrict__?)\b\s*)*"
 # A C-style cast is followed by an operand expression, not a prototype's
 # `;`, `,`, `)` or member-function cv/ref/noexcept qualifier.
 CAST_OPERAND = (
@@ -220,8 +221,13 @@ def pointer_casts(code):
     scalars, pointers = scalar_aliases(code)
     types = SCALAR_POINTER_TYPE + (f"|{_names(scalars)}" if scalars else "")
     pointer = rf"{QUALIFIERS}(?:{types})\s*{QUALIFIERS}(?:\*\s*{QUALIFIERS})+"
+    array_pointer = (
+        rf"{QUALIFIERS}(?:{types})\s*{QUALIFIERS}"
+        rf"\(\s*(?:\*\s*{QUALIFIERS})+\)\s*(?:\[[^\]]*\]\s*)+")
     patterns = [rf"\(\s*{pointer}\){CAST_OPERAND}",
-                rf"\bstatic_cast\s*<\s*{pointer}>"]
+                rf"\bstatic_cast\s*<\s*{pointer}>",
+                rf"\(\s*{array_pointer}\){CAST_OPERAND}",
+                rf"\bstatic_cast\s*<\s*{array_pointer}>"]
     if pointers:
         alias = rf"{QUALIFIERS}(?:{_names(pointers)})\s*{QUALIFIERS}"
         # A cast has an operand after it; `void Put(Bytes);` does not.

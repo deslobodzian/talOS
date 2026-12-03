@@ -86,6 +86,13 @@ class CheckWireByteOrderTest(unittest.TestCase):
             "*(unsigned int*)out = v;",
             "*(long double*)out = x;",
             "((uint16_t*)out)[0] = v;",
+            "*(uint32_t* __restrict__)out = v;",
+            "*(uint32_t* restrict)out = v;",
+            "*(long unsigned*)out = v;",
+            "*(decltype(v)*)out = v;",
+            "(*static_cast<decltype(v)*>(vp)) = v;",
+            "(*(uint32_t(*)[1])out)[0] = v;",
+            "(*static_cast<uint32_t(*)[1]>(vp))[0] = v;",
         ]
         for line in cases:
             with self.subTest(line=line):
