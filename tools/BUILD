@@ -281,9 +281,10 @@ py_test(
 # ./sim.sh's stop on the real clock, in the same stub workspace: it waits
 # about 2.4 s for a stub launcher's orderly stop after SIGTERM, still waits
 # for it when a second stop signal arrives during its teardown, still stops
-# when its stop reaches a child it is forking (Linux), stops promptly while
-# it waits for the launcher's graph, and times how soon it leaves after
-# gradlew exits early (integration lane).
+# when its stop reaches a child it is forking (Linux), stops promptly during
+# the build, graph wait, Studio wait and before the main loop, times how soon
+# it leaves after gradlew exits early, and kills its sim.sh groups on SIGTERM
+# (integration lane).
 py_test(
     name = "sim_sh_stop_test",
     size = "small",

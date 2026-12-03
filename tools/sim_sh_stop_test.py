@@ -1,9 +1,10 @@
 """sim.sh's stop on the real clock: the grace it gives the launcher after
 SIGTERM, that a second stop signal during its teardown still leaves it
 waiting for the launcher, that a stop reaching a child it has just forked
-still stops it, that a stop while it waits for the launcher's graph ends it
-promptly, and how promptly it leaves when the WPILib simulation exits
-early.
+still stops it, that stops during the build, graph wait, Studio wait and
+before the main loop end it promptly, how promptly it leaves when the WPILib
+simulation exits early, and that SIGTERM to this test kills the sim.sh groups
+it started.
 
 Each runs sim.sh in sim_sh_test_support's scratch workspace, on stub
 processes that take real time (the integration lane, docs/TESTING.md §9).
@@ -16,6 +17,7 @@ import os
 import select
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -161,11 +163,14 @@ class SimShStopTest(SimShTestCase):
     def _start(self, args, env, stderr=subprocess.STDOUT, cpu=None):
         """sim.sh in its own session, as GNU timeout (without --foreground)
         puts it in its own process group: a group signal reaches sim.sh and
-        what it started, and a hung case kills them all. With `cpu`, sim.sh
-        and what it starts run only on that CPU."""
-        preexec = None
-        if cpu is not None:
-            def preexec():
+        what it started, and a hung case kills them all. Restores SIGINT to
+        SIG_DFL (Bazel's test wrapper starts tests asynchronously with SIGINT
+        ignored, which would otherwise leak to foreground children like
+        `bazel build`). With `cpu`, sim.sh and what it starts run only on
+        that CPU."""
+        def preexec():
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            if cpu is not None:
                 os.sched_setaffinity(0, {cpu})
         proc = subprocess.Popen(
             args, cwd=self.root, env=env, stdout=subprocess.PIPE,
@@ -540,6 +545,209 @@ class SimShStopTest(SimShTestCase):
             seen)
         out = seen + (rest or "")
         self.assertEqual(proc.returncode, 130, out)
+        self.assertEqual(out.count("sim.sh: shutting down"), 1, out)
+        self.assertIn("sim.sh: session logs in", out)
+        with open(pid_file, encoding="utf-8") as f:
+            launcher = int(f.read())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(launcher, 0)
+
+    # REQ-DEV-05
+    def test_stop_during_bazel_build_exits_promptly(self):
+        # A stop (group SIGINT, as Ctrl-C sends) while `bazel build` is
+        # running must end sim.sh promptly via the post-build stop point with
+        # exit 130 and one teardown, without reporting a build failure or
+        # starting the launcher.
+        bin_dir = self._setup_fast_stubs()
+        bazel_pid_file = os.path.join(self.tmp, "bazel_build_pid")
+        launcher_started = os.path.join(self.tmp, "launcher_started")
+        put(os.path.join(bin_dir, "bazel"),
+            "#!/bin/sh\n"
+            '[ "$1" = run ] && exit 0\n'
+            'if [ "$1" = build ]; then\n'
+            '  sp=""\n'
+            '  trap \'[ -n "$sp" ] && kill "$sp" 2>/dev/null; exit 130\' INT\n'
+            '  sleep 30 &\n'
+            '  sp=$!\n'
+            f'  echo $$ > {shlex.quote(bazel_pid_file)}.tmp\n'
+            f'  mv {shlex.quote(bazel_pid_file)}.tmp '
+            f'{shlex.quote(bazel_pid_file)}\n'
+            '  wait "$sp"\n'
+            "  exit 0\n"
+            "fi\n"
+            'echo "bazel stub: $*" >&2; exit 97\n',
+            0o755)
+        put(os.path.join(self.root, "bazel-bin", "talOS", "launcher",
+                         "launcher"),
+            f'#!/bin/sh\necho started > {shlex.quote(launcher_started)}\n'
+            "exit 0\n",
+            0o755)
+        log_root = os.path.join(self.tmp, "sim_logs_build_stop")
+        env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
+        proc = self._start(
+            [STOP_BASH, self.sim, "--config", CONFIG, "--sim-gateway",
+             "--no-studio"], env)
+        seen = self._read_until(proc, b"building", 10)
+        try:
+            with _deadline(10):
+                while not os.path.exists(bazel_pid_file):
+                    if proc.poll() is not None:
+                        rest = proc.stdout.read()
+                        self.fail(
+                            f"sim.sh exited {proc.returncode} before bazel "
+                            f"build started:\n{seen}{rest}")
+                    os.sched_yield()
+        except _Deadline:
+            self.fail(f"the stub bazel build never started:\n{seen}\n"
+                      f"still running:\n{group_listing(proc.pid)}")
+        with open(bazel_pid_file, encoding="utf-8") as f:
+            bazel_pid = int(f.read().strip())
+        os.killpg(proc.pid, signal.SIGINT)
+        rest, _ = self._finish(
+            proc, 10, "sim.sh did not exit after SIGINT during bazel build",
+            seen)
+        out = seen + (rest or "")
+        self.assertEqual(proc.returncode, 130, out)
+        self.assertEqual(out.count("sim.sh: shutting down"), 1, out)
+        self.assertIn("sim.sh: session logs in", out)
+        self.assertNotIn("build failed", out)
+        self.assertNotIn("starting node graph", out)
+        self.assertFalse(os.path.exists(launcher_started), out)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(bazel_pid, 0)
+
+    # REQ-DEV-05
+    def test_stop_during_studio_wait_exits_promptly(self):
+        # A stop while sim.sh polls Studio's HTTP port must end sim.sh
+        # promptly with exit 130 and one teardown instead of waiting out the
+        # 60 s Studio loop. Deleting both stop points in the Studio loop turns
+        # this case red at the 10 s hang bound.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        unused_port = sock.getsockname()[1]
+        sock.close()
+
+        self._setup_fast_stubs()
+        pid_file = os.path.join(self.tmp, "studio_wait_launcher_pid")
+        put(os.path.join(self.root, "bazel-bin", "talOS", "launcher",
+                         "launcher"),
+            "#!/bin/sh\n"
+            'out_dir=""\n'
+            'session_id=""\n'
+            'while [ $# -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    --output-dir) out_dir="$2"; shift ;;\n'
+            '    --session-id) session_id="$2"; shift ;;\n'
+            '  esac\n'
+            '  shift\n'
+            'done\n'
+            f'echo $$ > {shlex.quote(pid_file)}\n'
+            'mkdir -p "$out_dir/$session_id"\n'
+            'printf "{}\\n" > "$out_dir/$session_id/graph.json"\n'
+            'sp=""\n'
+            'trap \'[ -n "$sp" ] && kill "$sp" 2>/dev/null; exit 0\' TERM\n'
+            'sleep 30 &\n'
+            'sp=$!\n'
+            'wait "$sp"\n',
+            0o755)
+        log_root = os.path.join(self.tmp, "sim_logs_studio_wait_stop")
+        env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
+        proc = self._start(
+            [STOP_BASH, self.sim, "--config", CONFIG, "--sim-gateway",
+             "--no-open", "--http-port", str(unused_port)], env)
+        seen = self._read_until(
+            proc, b"declared graph:", 10, signal.SIGINT)
+        rest, _ = self._finish(
+            proc, 10, "sim.sh did not exit after SIGINT in its Studio wait",
+            seen)
+        out = seen + (rest or "")
+        self.assertEqual(proc.returncode, 130, out)
+        self.assertEqual(out.count("sim.sh: shutting down"), 1, out)
+        self.assertIn("sim.sh: session logs in", out)
+        self.assertNotIn("Studio bridge not reachable", out)
+        self.assertNotIn("running. Ctrl-C stops everything.", out)
+        with open(pid_file, encoding="utf-8") as f:
+            launcher = int(f.read())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(launcher, 0)
+
+    # REQ-DEV-05
+    def test_stop_before_main_loop_exits_without_blocking_on_launcher(self):
+        # Deliver SIGTERM while sim.sh is inside its foreground browser-open
+        # command right before the main loop so $STOP is already set when
+        # `while [ -z "$STOP" ]` is first tested. The loop skips its body and
+        # lands directly on the post-loop `[ -z "$STOP" ] || exit`; deleting
+        # that stop point sends sim.sh into `wait "$LAUNCHER_PID"` for 30 s
+        # every time.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(4)
+        self.addCleanup(sock.close)
+        port = sock.getsockname()[1]
+
+        bin_dir = self._setup_fast_stubs()
+        opened = os.path.join(self.tmp, "browser_opened")
+        release = os.path.join(self.tmp, "browser_release")
+        self.addCleanup(put, release, "")
+        opener_script = (
+            "#!/bin/sh\n"
+            f': > {shlex.quote(opened)}.tmp\n'
+            f'mv {shlex.quote(opened)}.tmp {shlex.quote(opened)}\n'
+            f'while [ ! -f {shlex.quote(release)} ]; do sleep 0.01; done\n'
+            "exit 0\n"
+        )
+        for name in ("xdg-open", "open"):
+            put(os.path.join(bin_dir, name), opener_script, 0o755)
+
+        pid_file = os.path.join(self.tmp, "pre_loop_launcher_pid")
+        put(os.path.join(self.root, "bazel-bin", "talOS", "launcher",
+                         "launcher"),
+            "#!/bin/sh\n"
+            'out_dir=""\n'
+            'session_id=""\n'
+            'while [ $# -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    --output-dir) out_dir="$2"; shift ;;\n'
+            '    --session-id) session_id="$2"; shift ;;\n'
+            '  esac\n'
+            '  shift\n'
+            'done\n'
+            f'echo $$ > {shlex.quote(pid_file)}\n'
+            'mkdir -p "$out_dir/$session_id"\n'
+            'printf "{}\\n" > "$out_dir/$session_id/graph.json"\n'
+            'sp=""\n'
+            'trap \'[ -n "$sp" ] && kill "$sp" 2>/dev/null; exit 0\' TERM\n'
+            'sleep 30 &\n'
+            'sp=$!\n'
+            'wait "$sp"\n',
+            0o755)
+        log_root = os.path.join(self.tmp, "sim_logs_pre_loop_stop")
+        env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
+        proc = self._start(
+            [STOP_BASH, self.sim, "--config", CONFIG, "--sim-gateway",
+             "--http-port", str(port)], env)
+        seen = self._read_until(
+            proc, f"Studio on http://localhost:{port}".encode(), 10)
+        try:
+            with _deadline(10):
+                while not os.path.exists(opened):
+                    if proc.poll() is not None:
+                        rest = proc.stdout.read()
+                        self.fail(
+                            f"sim.sh exited {proc.returncode} before browser "
+                            f"open:\n{seen}{rest}")
+                    os.sched_yield()
+        except _Deadline:
+            self.fail(f"stub browser opener never ran:\n{seen}\n"
+                      f"still running:\n{group_listing(proc.pid)}")
+        os.kill(proc.pid, signal.SIGTERM)
+        put(release, "")
+        rest, _ = self._finish(
+            proc, 10,
+            "sim.sh blocked on launcher instead of exiting after main loop",
+            seen)
+        out = seen + (rest or "")
+        self.assertEqual(proc.returncode, 143, out)
         self.assertEqual(out.count("sim.sh: shutting down"), 1, out)
         self.assertIn("sim.sh: session logs in", out)
         with open(pid_file, encoding="utf-8") as f:
