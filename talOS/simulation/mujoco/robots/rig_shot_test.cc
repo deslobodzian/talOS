@@ -77,8 +77,10 @@ config::RobotConfig RigConfig(const std::string& field) {
   const std::filesystem::path dir =
       std::filesystem::path(::testing::TempDir()) / "rig_shot";
   std::filesystem::create_directories(dir);
-  std::filesystem::copy_file(Runfile("RIG_XML"), dir / "robot.xml",
-                             std::filesystem::copy_options::overwrite_existing);
+  // Removed first: the copy keeps the source's mode, so in a read-only
+  // checkout (CI, prepush) a second case could not overwrite the first's.
+  std::filesystem::remove(dir / "robot.xml");
+  std::filesystem::copy_file(Runfile("RIG_XML"), dir / "robot.xml");
   std::ofstream(dir / "robot.toml")
       << "[robot]\nname = \"rig_shot\"\nperiod_us = 5000\n"
          "command_timeout_us = 100000\n\n"
