@@ -105,6 +105,82 @@ std::string ReadFile(const std::string& path) {
                      std::istreambuf_iterator<char>());
 }
 
+int FailedAssertions() {
+  const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+  if (info == nullptr || info->result() == nullptr) return 0;
+  const auto* result = info->result();
+  int failed = 0;
+  for (int i = 0; i < result->total_part_count(); ++i) {
+    if (result->GetTestPartResult(i).failed()) ++failed;
+  }
+  return failed;
+}
+
+std::string CurrentTestName() {
+  const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+  if (info == nullptr) return "closed_output";
+  return std::string{info->test_suite_name()} + "_" + info->name();
+}
+
+// Copies a failing test's session directory into `undeclared_outputs_dir`
+// (Bazel's TEST_UNDECLARED_OUTPUTS_DIR) so CI archives manifest.json,
+// talos.log, and every member log beside the test log (docs/TESTING.md §8.2,
+// TODO.md INC-10). Returns true iff the artifacts were copied elsewhere so the
+// caller may remove `source_dir`; returns false (keeping `source_dir` in place)
+// when `undeclared_outputs_dir` is unset or copying fails. Never throws.
+bool PreserveFailureArtifacts(const std::filesystem::path& source_dir,
+                              const std::string& label,
+                              const char* undeclared_outputs_dir) {
+  std::error_code ec;
+  if (!std::filesystem::exists(source_dir, ec)) {
+    std::cerr << "[closed_output_test] failing session (" << label
+              << ") had no directory at " << source_dir << "\n";
+    return false;
+  }
+  if (undeclared_outputs_dir == nullptr || undeclared_outputs_dir[0] == '\0') {
+    std::cerr << "[closed_output_test] kept failing session (" << label
+              << ") in " << source_dir << "\n";
+    return false;
+  }
+  const std::filesystem::path dest =
+      std::filesystem::path{undeclared_outputs_dir} / label;
+  std::filesystem::create_directories(dest, ec);
+  if (!ec) {
+    std::filesystem::copy(source_dir, dest,
+                          std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::copy_symlinks |
+                              std::filesystem::copy_options::overwrite_existing,
+                          ec);
+  }
+  if (ec) {
+    std::cerr << "[closed_output_test] failed to copy failing session ("
+              << label << ") to " << dest << " (" << ec.message()
+              << "); left in " << source_dir << "\n";
+    return false;
+  }
+  std::cerr << "[closed_output_test] kept failing session (" << label << ") in "
+            << dest << "\n";
+  return true;
+}
+
+void FinishSessionDir(const std::string& output_dir,
+                      const std::string& session_dir, const std::string& label,
+                      int failed_at_start) {
+  std::error_code ec;
+  bool remove_output = true;
+  if (FailedAssertions() > failed_at_start) {
+    const std::filesystem::path source =
+        std::filesystem::exists(session_dir, ec)
+            ? std::filesystem::path{session_dir}
+            : std::filesystem::path{output_dir};
+    remove_output = PreserveFailureArtifacts(
+        source, label, std::getenv("TEST_UNDECLARED_OUTPUTS_DIR"));
+  }
+  if (remove_output) {
+    std::filesystem::remove_all(output_dir, ec);
+  }
+}
+
 // A session of the fixture: a hardware stub that runs until stopped, and
 // alpha, which prints "tick" every 20 ms. Once its stop trap is set, the
 // hardware stub writes "hardware ready" to kEventFd, and each alpha run
@@ -117,22 +193,25 @@ struct Fixture {
   std::string crash;
   std::string crashed;
   std::string session_dir;
+  std::string tag;
+  int failed_at_start{0};
 
-  explicit Fixture(std::string_view tag) {
+  explicit Fixture(std::string_view tag_in)
+      : tag{tag_in}, failed_at_start{FailedAssertions()} {
     options.session_id = GenerateSessionId();
-    options.output_dir = TempPath(std::string{tag} + "_session");
+    options.output_dir = TempPath(tag + "_session");
     options.describe_timeout_ms = 4000;
     // The stubs never take a registry row; nothing here waits for one.
     options.heartbeat_startup_grace_ms = 60000;
-    options.config_path = TempPath(std::string{tag} + "_fixture") + ".toml";
+    options.config_path = TempPath(tag + "_fixture") + ".toml";
     std::ofstream{options.config_path} << kFixtureToml;
-    crash = TempPath(std::string{tag} + "_crash");
-    crashed = TempPath(std::string{tag} + "_crashed");
+    crash = TempPath(tag + "_crash");
+    crashed = TempPath(tag + "_crashed");
     ::remove(crash.c_str());
     ::remove(crashed.c_str());
     const std::string events = std::to_string(kEventFd);
     options.binary_overrides["//talOS/bridge:hardware_node"] =
-        WriteStub(std::string{tag} + "_hardware",
+        WriteStub(tag + "_hardware",
                   "trap 'exit 0' INT TERM\necho 'hardware ready' >&" + events +
                       "\nwhile :; do sleep 0.05; done\n",
                   "hardware_node");
@@ -147,11 +226,14 @@ struct Fixture {
     alpha += "    : > " + crashed + "\n    exit 1\n  fi\n";
     alpha += "  sleep 0.02\ndone\n";
     options.binary_overrides["//example/alpha:node"] =
-        WriteStub(std::string{tag} + "_alpha", alpha, "alpha");
+        WriteStub(tag + "_alpha", alpha, "alpha");
     session_dir = options.output_dir + "/" + std::to_string(options.session_id);
   }
   ~Fixture() {
-    std::filesystem::remove_all(options.output_dir);
+    FinishSessionDir(options.output_dir, session_dir,
+                     CurrentTestName() + "_" + tag + "_" +
+                         std::to_string(options.session_id),
+                     failed_at_start);
     ::remove(crash.c_str());
     ::remove(crashed.c_str());
   }
@@ -495,15 +577,20 @@ TEST(ClosedOutput, MisnamedMemberIsRefusedEvenAllowingGraphErrors) {
         WriteStub(name + "_member_hardware", "exit 0\n", "hardware_node");
     options.binary_overrides["//example/" + name + ":node"] =
         WriteStub(name + "_member", ": > " + ran + "\nexit 0\n", name);
+    const int failed_at_start = FailedAssertions();
     const int status = Launcher{options}.Run();
     const bool started = std::filesystem::exists(ran);
-    const bool session = std::filesystem::exists(
-        options.output_dir + "/" + std::to_string(options.session_id));
-    std::filesystem::remove_all(options.output_dir);
+    const std::string session_dir =
+        options.output_dir + "/" + std::to_string(options.session_id);
+    const bool session = std::filesystem::exists(session_dir);
     ::remove(ran.c_str());
     EXPECT_EQ(status, row.refused ? 1 : 0);
     EXPECT_EQ(started, !row.refused);
     EXPECT_EQ(session, !row.refused);
+    FinishSessionDir(options.output_dir, session_dir,
+                     CurrentTestName() + "_" + name + "_" +
+                         std::to_string(options.session_id),
+                     failed_at_start);
   }
 }
 
@@ -894,18 +981,22 @@ TEST(ClosedOutput, MemberStdoutAndStderrBothLandInNodeLog) {
       "echo 'alpha_stdout_payload'\necho 'alpha_stderr_payload' >&2\nexit 0\n",
       "alpha");
 
+  const int failed_at_start = FailedAssertions();
   const int status = Launcher{options}.Run();
   const std::string session_dir =
       options.output_dir + "/" + std::to_string(options.session_id);
   const std::string alpha_log = ReadFile(NodeOutputPath(session_dir, "alpha"));
-  std::filesystem::remove_all(options.output_dir);
-  ::remove(options.config_path.c_str());
 
   EXPECT_EQ(status, 0);
   EXPECT_NE(alpha_log.find("alpha_stdout_payload\n"), std::string::npos)
       << alpha_log;
   EXPECT_NE(alpha_log.find("alpha_stderr_payload\n"), std::string::npos)
       << alpha_log;
+
+  FinishSessionDir(options.output_dir, session_dir,
+                   CurrentTestName() + "_" + std::to_string(options.session_id),
+                   failed_at_start);
+  ::remove(options.config_path.c_str());
 }
 
 // REQ-OPS-10
