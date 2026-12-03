@@ -1407,7 +1407,11 @@ runs Gradle `--offline`, so the first run needs one online
 `./gradlew simulateNative` beforehand. CI's `rio-in-the-loop` job runs
 `--wpilib` on Linux with `--output-dir`, which puts each scenario's log
 directory under a directory it keeps when the run fails. Ports 5802/5803
-must be free. Both modes fail a run during which the host slept (more than
+must be free, and the run shares its shared-memory namespace's topics with
+any launcher session there, so it first waits up to 30 s for that
+namespace's launcher session lock (an ending session releases it only after
+unlinking its topics), failing with the holder's pid, and holds it for the
+run, so a launcher started meanwhile is refused. Both modes fail a run during which the host slept (more than
 50 ms of sleep), since a frozen host reads as a stalled robot; on macOS the
 harness holds `caffeinate -s` for the run, which also holds off a headless
 Mac's DarkWake maintenance sleep. `--wpilib` also fails when the RoboRIO

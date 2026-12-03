@@ -30,6 +30,13 @@ nonzero boot id (REQ-SAFE-11).
 Logs go to a new directory under the system temporary directory, or under
 --output-dir when given (CI keeps that directory when the run fails).
 
+Its processes share the shared-memory namespace's topics (TALOS_SHM_NAMESPACE,
+else Bazel's TEST_TMPDIR, else the ordinary names) with any launcher session
+in it, so the run first waits, up to 30 s, until no launcher session holds
+that namespace, and holds the launcher's session lock until it ends (a
+launcher started meanwhile is refused); it then needs UDP ports 5802 and 5803
+free.
+
 First build: bazel build //bench/main_processor/swerve_module:all \
                          //talOS/simulation:sim_gateway \
                          //talOS/bridge:hardware_node
@@ -40,6 +47,7 @@ Run from any directory.
 import argparse
 import bisect
 import contextlib
+import fcntl
 import json
 import math
 import os
@@ -54,6 +62,12 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+try:
+    from talOS.memory.shm_name import shm_name
+except ImportError:  # run as python3 tools/test_rio_in_the_loop.py
+    sys.path.append(str(Path(__file__).resolve().parents[1]))
+    from talOS.memory.shm_name import shm_name
 
 # The gateway outlives the bridge and the bridge outlives the node, so the
 # driving scenario's final State comes after commands stop arriving. That
@@ -162,6 +176,14 @@ DRIVEN_VOLTS = 1.0
 DRIVEN_RPS = 1.0
 # Bounds only a hang: every wait below ends on a State or a process exit.
 SILENT_WAIT_SECONDS = 30
+# The launcher's session lock (talOS/launcher/session_lock.h
+# kSessionLockName) and its lock files' mode (talOS/introspection/
+# lock_file.h kLockFileMode). An ending session holds the lock for a
+# fraction of a second past its members' exit; past this bound a running
+# session holds it.
+SESSION_LOCK_NAME = "/talos_session"
+LOCK_FILE_MODE = 0o666
+SESSION_LOCK_SECONDS = 30
 
 # What the scenario decodes of the RoboRIO link, as talOS/hardware/messages.cc
 # and talOS/protocol/frame.h encode it at protocol version 12. A frame of
@@ -519,6 +541,126 @@ def check_ports(ports=(5802, 5803)):
                 raise RuntimeError(
                     f"UDP port {port} is taken ({error.strerror}): another "
                     "gateway, bridge or sim.sh is running") from None
+
+
+class _SessionLockWaitExpired(Exception):
+    pass
+
+
+def _session_lock_wait_expired(_signum, _frame):
+    raise _SessionLockWaitExpired
+
+
+def session_lock_path():
+    """The launcher's session lock file in this process's namespace.
+
+    talos::introspect::LockFilePath(ShmObjectName(kSessionLockName)):
+    talOS/introspection/lock_file.h LockDirectory and LockFilePath,
+    talOS/launcher/session_lock.h kSessionLockName and SessionLock::Acquire,
+    the namespace as talOS/memory/shared_memory_ptr.h ShmObjectName picks it.
+    Held to the launcher by test_rio_in_the_loop_test.
+    """
+    namespace = os.environ.get("TALOS_SHM_NAMESPACE")
+    test_tmpdir = os.environ.get("TEST_TMPDIR")
+    if namespace is None and test_tmpdir:
+        directory = test_tmpdir
+    elif sys.platform.startswith("linux") and os.path.isdir("/dev/shm"):
+        directory = "/dev/shm"
+    else:
+        directory = "/tmp"
+    if namespace is None:
+        namespace = test_tmpdir or ""
+    mapped = shm_name(SESSION_LOCK_NAME, namespace).lstrip("/")
+    return Path(directory) / f"talos-{mapped}.lock"
+
+
+def _open_lock_file(path):
+    """introspect::OpenLockFile(path, O_RDWR): an existing file opened
+    without O_CREAT (fs.protected_regular), else created exclusively."""
+    flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW
+    for _ in range(100):
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            try:
+                fd = os.open(path, flags | os.O_CREAT | os.O_EXCL,
+                             LOCK_FILE_MODE)
+            except FileExistsError:
+                continue
+        status = os.fstat(fd)
+        if status.st_uid == os.geteuid() and (
+                status.st_mode & 0o7777) != LOCK_FILE_MODE:
+            os.fchmod(fd, LOCK_FILE_MODE)
+        return fd
+    raise RuntimeError(f"cannot open the session lock {path}")
+
+
+def _lock_holder(fd):
+    """The pid holding a write-conflicting record lock on fd's file, or
+    None (F_GETLK)."""
+    if sys.platform == "darwin":
+        layout = struct.Struct("@qqihh")  # start, len, pid, type, whence
+        query = layout.pack(0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        _, _, pid, kind, _ = layout.unpack(
+            fcntl.fcntl(fd, fcntl.F_GETLK, query))
+    else:
+        layout = struct.Struct("@hhqqi")  # type, whence, start, len, pid
+        query = layout.pack(fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+        kind, _, _, _, pid = layout.unpack(
+            fcntl.fcntl(fd, fcntl.F_GETLK, query))
+    return None if kind == fcntl.F_UNLCK else pid
+
+
+def hold_session_lock(bound_s=SESSION_LOCK_SECONDS):
+    """Wait for this namespace's launcher session to end, then hold its lock.
+
+    Free UDP ports do not mean the session is over: its members have exited,
+    but its launcher unlinks the session's topic segments after its final
+    manifest and only then releases this lock. A run started in between
+    attaches its node and bridge to those segments, and the target lane that
+    send_target opens after the unlink is a new segment the node never sees.
+    Held for the run, the lock also makes a launcher started meanwhile
+    refuse rather than replace the run's topics.
+
+    The launcher's lock: a POSIX record lock (fcntl, which fcntl.lockf is)
+    on the whole file, released when this process exits. Taken on the file
+    the path still names, since a namespaced launcher unlinks the file
+    before it releases it. Returns the descriptor to keep open; fails after
+    bound_s naming the holder's pid.
+    """
+    path = session_lock_path()
+    previous = signal.signal(signal.SIGALRM, _session_lock_wait_expired)
+    signal.setitimer(signal.ITIMER_REAL, bound_s)
+    fd = -1
+    try:
+        while True:
+            fd = _open_lock_file(path)
+            fcntl.lockf(fd, fcntl.LOCK_EX)
+            # introspect::LockFileIsCurrent; when it is not, lock anew.
+            held = os.fstat(fd)
+            try:
+                named = os.lstat(path)
+            except FileNotFoundError:
+                named = None
+            if named is not None and (held.st_dev, held.st_ino) == (
+                    named.st_dev, named.st_ino):
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                fd, locked = -1, fd
+                return locked
+            os.close(fd)
+            fd = -1
+    except _SessionLockWaitExpired:
+        holder = _lock_holder(fd) if fd >= 0 else None
+        raise RuntimeError(
+            f"a launcher session (pid {holder if holder else 'unknown'}) "
+            f"has held this shared-memory namespace's session lock ({path}) "
+            f"for {bound_s} s: stop it first; this run's topics would be "
+            f"replaced or unlinked under it") from None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if fd >= 0:
+            os.close(fd)
 
 
 def check_nothing_restored(gateway_text, saved):
@@ -1684,7 +1826,12 @@ def main():
     if sys.platform == "darwin":
         caffeinate = subprocess.Popen(
             ["caffeinate", "-s", "-i", "-w", str(os.getpid())])
+    session_lock = -1
     try:
+        # Before the ports: a session's ports free before its topics do.
+        # Held to the end, across every scenario; the run starts no
+        # launcher of its own, so nothing it starts needs the lock.
+        session_lock = hold_session_lock()
         check_ports()
         output, boot = run_driving_scenario(root, args.wpilib,
                                             args.output_dir)
@@ -1707,6 +1854,8 @@ def main():
             print(f"PASS (sim_gateway): separate processes, motion, watchdog "
                   f"stop, replay. Logs: {output}")
     finally:
+        if session_lock >= 0:
+            os.close(session_lock)
         if caffeinate is not None:
             caffeinate.terminate()
             caffeinate.wait()

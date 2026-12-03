@@ -756,7 +756,8 @@ py_test(
 
 # python3 tools/test_rio_in_the_loop.py: its narrowing of the bench config
 # to the subject's subsystem (subject_config), pure text in and out, and its
-# judges of the RoboRIO program's States.
+# judges of the RoboRIO program's States, and its session gate, held to the
+# launcher's own session lock check.
 py_test(
     name = "test_rio_in_the_loop_test",
     size = "small",
@@ -764,8 +765,13 @@ py_test(
         "test_rio_in_the_loop.py",
         "test_rio_in_the_loop_test.py",
     ],
+    data = ["//talOS/launcher"],
     legacy_create_init = False,
     main = "test_rio_in_the_loop_test.py",
+    deps = [
+        "//talOS/memory:shm_name",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 # python3 tools/check_host_includes.py DIR (tools/prepush.sh, after the build)

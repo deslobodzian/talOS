@@ -7,7 +7,10 @@ robot table, and refuse a table it does not know rather than drop it unseen.
 Each scenario's RoboRIO program must start unconfigured: one that restored a
 saved configuration enables on it and refuses the bridge's push of another, so
 the run is refused. The judges of the RoboRIO program's States fail on the
-readings a program without its own Driver Station gate would give.
+readings a program without its own Driver Station gate would give. The run
+waits for, then holds, its shared-memory namespace's launcher session lock,
+the launcher's own, so it never shares topics with a session that is ending
+or starting.
 
 The module's real-clock reads and sleeps are for CI's rio-in-the-loop job;
 this fast test replaces its `time` with fake_time(), so it reads no real clock
@@ -17,12 +20,16 @@ and waits for nothing (tools/lint_test_time_allowlist.txt's `fast:` lines).
 import os
 import signal
 import socket
+import subprocess
+import sys
 import tempfile
 import time
 import types
 import unittest
 from pathlib import Path
 from unittest import mock
+
+from python.runfiles import runfiles
 
 from tools import test_rio_in_the_loop as rio
 
@@ -493,6 +500,138 @@ class PortsTest(unittest.TestCase):
             with self.assertRaises(RuntimeError) as raised:
                 rio.check_ports((port,))
             self.assertIn(str(port), str(raised.exception))
+
+
+HOLD_LOCK = """\
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o666)
+fcntl.lockf(fd, fcntl.LOCK_EX)
+print("held", flush=True)
+sys.stdin.readline()
+"""
+
+TRY_LOCK = """\
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+try:
+    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    sys.exit(1)
+"""
+
+
+class SessionLockTest(unittest.TestCase):
+    """The run waits for, then holds, its namespace's launcher session lock.
+
+    A launcher session that is still ending holds its lock until it has
+    unlinked its topics' segments; a run started before then attaches to
+    segments about to be unlinked, and its target lane splits.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        # Bazel's TEST_TMPDIR namespace, in a directory of this test's own:
+        # the lock file lives there, isolated from every real session.
+        patched = mock.patch.dict(os.environ, {"TEST_TMPDIR": tmp.name})
+        patched.start()
+        self.addCleanup(patched.stop)
+        os.environ.pop("TALOS_SHM_NAMESPACE", None)
+        self.path = rio.session_lock_path()
+        self.assertEqual(self.path.parent, Path(tmp.name))
+
+    def hold_in_child(self):
+        child = subprocess.Popen(
+            [sys.executable, "-c", HOLD_LOCK, str(self.path)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.stdin.close)
+        self.assertEqual(child.stdout.readline(), "held\n")
+        return child
+
+    def held_elsewhere(self):
+        """Whether another process is refused the lock."""
+        return subprocess.run(
+            [sys.executable, "-c", TRY_LOCK, str(self.path)]).returncode != 0
+
+    # REQ-DEV-06
+    def test_waits_for_the_holder_names_it_on_the_bound_then_holds(self):
+        child = self.hold_in_child()
+        # The bound's alarm, delivered while the wait blocks, at once: the
+        # fast lane waits on no clock.
+        with mock.patch.object(rio.fcntl, "lockf",
+                               side_effect=rio._SessionLockWaitExpired), \
+                self.assertRaises(RuntimeError) as raised:
+            rio.hold_session_lock(bound_s=30)
+        self.assertIn(f"pid {child.pid}", str(raised.exception))
+        # The holder ends; the wait ends on its release.
+        child.stdin.close()
+        fd = rio.hold_session_lock(bound_s=30)
+        try:
+            child.wait()
+            self.assertTrue(self.held_elsewhere())
+        finally:
+            os.close(fd)
+        self.assertFalse(self.held_elsewhere())
+
+    # REQ-DEV-06: a namespaced launcher unlinks its lock file before it
+    # releases the lock, so a lock taken on the old file excludes nobody.
+    def test_holds_the_file_the_path_names_when_it_was_replaced(self):
+        real_open = rio._open_lock_file
+        opened = []
+
+        def replaced_after_first_open(path):
+            fd = real_open(path)
+            if not opened:
+                os.unlink(path)
+                os.close(real_open(path))
+            opened.append(fd)
+            return fd
+
+        with mock.patch.object(rio, "_open_lock_file",
+                               side_effect=replaced_after_first_open):
+            fd = rio.hold_session_lock(bound_s=30)
+        self.addCleanup(os.close, fd)
+        self.assertEqual(len(opened), 2)
+        self.assertEqual(os.fstat(fd).st_ino, os.stat(self.path).st_ino)
+        self.assertTrue(self.held_elsewhere())
+
+
+class SessionLockLauncherTest(unittest.TestCase):
+    """The run's session lock is the launcher's: the same file, and a lock
+    the launcher's own check (`launcher --check-session-lock`) is refused."""
+
+    # REQ-DEV-06
+    def test_the_launcher_is_refused_while_the_run_holds_the_lock(self):
+        launcher = runfiles.Create().Rlocation(
+            "_main/talOS/launcher/launcher")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        # Unique to this run: a pid repeats across sandboxes sharing /dev/shm.
+        namespace = tmp.name
+        for env in ({"TEST_TMPDIR": tmp.name},
+                    {"TEST_TMPDIR": tmp.name,
+                     "TALOS_SHM_NAMESPACE": namespace}):
+            with self.subTest(env=env), \
+                    mock.patch.dict(os.environ, env, clear=False):
+                if "TALOS_SHM_NAMESPACE" not in env:
+                    os.environ.pop("TALOS_SHM_NAMESPACE", None)
+                path = rio.session_lock_path()
+                self.addCleanup(path.unlink, missing_ok=True)
+                fd = rio.hold_session_lock(bound_s=30)
+                try:
+                    refused = subprocess.run(
+                        [launcher, "--check-session-lock"],
+                        capture_output=True, text=True, env=dict(os.environ))
+                finally:
+                    os.close(fd)
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertIn(f"pid {os.getpid()}", refused.stderr)
+                self.assertIn(f"({path})", refused.stderr)
+                checked = subprocess.run(
+                    [launcher, "--check-session-lock"],
+                    capture_output=True, text=True, env=dict(os.environ))
+                self.assertEqual(checked.returncode, 0, checked.stderr)
 
 
 class ScenarioProcessControlTest(unittest.TestCase):
