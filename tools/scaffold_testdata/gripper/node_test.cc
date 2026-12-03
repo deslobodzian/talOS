@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -63,12 +64,12 @@ class GripperTest : public ::testing::Test {
       sim.step(20ms);
     }
   }
-  // What the node asked for (the flush sends neutral for an unset motor).
   Mode Request() const {
+    // What the node asked for (the flush sends neutral for an unset motor).
     return hw.motor_request("gripper", "gripper_motor").mode;
   }
-  // What the gateway applies, after its enable and expiry gates.
   Mode Applied() const {
+    // What the gateway applies, after its enable and expiry gates.
     return hw.applied_motor("gripper", "gripper_motor").mode;
   }
   State Latest() const {
@@ -102,9 +103,10 @@ TEST_F(GripperTest, DrivesAtALiveLane) {
 // devices flush's (REQ-SAFE-02, proved in talOS/devices), not this
 // node's evidence.
 TEST_F(GripperTest, DisabledRobotGoesNeutral) {
-  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+  Teleop();
+  Hold(30.0, 40ms);
+  ASSERT_EQ(Applied(), Mode::kVelocity);  // driving before the disable
   hw.enable(false);
-  sim.step(10ms);
   Hold(30.0, 60ms);
   EXPECT_EQ(Request(), Mode::kNeutral);
   EXPECT_EQ(Applied(), Mode::kNeutral);
@@ -126,9 +128,10 @@ TEST_F(GripperTest, StaleLaneGoesNeutral) {
   EXPECT_FALSE(Latest().enabled());  // state keeps publishing
 }
 
-// Matrix case 4: the node keeps running when its lane is released. The neutral
-// request is the devices flush's (Target::get returns no target: REQ-SAFE-41,
-// proved in talOS/devices), not this node's evidence.
+// REQ-CONTRACT-25: matrix case 4, the node's `state` still published,
+// `enabled` false, once its lane is released. The neutral request is the
+// devices flush's (Target::get returns no target: REQ-SAFE-41, proved in
+// talOS/devices), not this node's evidence.
 TEST_F(GripperTest, ReleasedLaneGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
@@ -137,6 +140,9 @@ TEST_F(GripperTest, ReleasedLaneGoesNeutral) {
   ReleaseTarget<Target>(sim, "gripper", "teleop");
   sim.step(40ms);
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  // The node's own evidence: it stopped driving the moment the lane went.
+  EXPECT_FALSE(Latest().enabled());
 }
 
 // REQ-CONTRACT-25: matrix case 5, the node's `state` published, `enabled`
@@ -150,9 +156,10 @@ TEST_F(GripperTest, NeverSentGoesNeutral) {
   EXPECT_FALSE(Latest().enabled());
 }
 
-// Matrix case 6: the node keeps running once the Driver Station view is stale.
-// The neutral request is the devices flush's (Target::get returns no
-// target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
+// REQ-CONTRACT-25: matrix case 6, the node's `state` still published,
+// `enabled` false, once the Driver Station view is stale. The neutral request
+// is the devices flush's (Target::get returns no target: REQ-SAFE-41, proved
+// in talOS/devices), not this node's evidence.
 TEST_F(GripperTest, DriverStationLossGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
@@ -161,6 +168,9 @@ TEST_F(GripperTest, DriverStationLossGoesNeutral) {
   hw.stop_driver_station();  // the bridge stops forwarding DS packets
   Hold(30.0, 160ms);         // past command_timeout_us: the DS is stale
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  // The node's own evidence: it does not keep driving on its last target.
+  EXPECT_FALSE(Latest().enabled());
 }
 
 // REQ-CONTRACT-25
@@ -175,17 +185,31 @@ TEST_F(GripperTest, DisconnectedFeedbackGoesNeutral) {
   // the node's own feedback gate is what stops it.
   ASSERT_TRUE(talos::robot_enabled(sim.node("gripper")));
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
   const State state = Latest();
   EXPECT_FALSE(state.connected());
   EXPECT_FALSE(state.enabled());
 }
 
-// REQ-SAFE-04
+// REQ-SAFE-04: NaN and either infinity, each sent while driving, go neutral.
+// The flush neutralizes a non-finite demand of any node, so `enabled` false
+// is what shows this node refused it (a check for NaN alone would not), and
+// the state it publishes stays finite.
 TEST_F(GripperTest, NonFiniteDemandGoesNeutral) {
   Teleop();
-  Hold(std::numeric_limits<double>::quiet_NaN(), 40ms);
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_FALSE(Latest().enabled());
+  for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity(),
+                           -std::numeric_limits<double>::infinity()}) {
+    SCOPED_TRACE(bad);
+    Hold(30.0, 40ms);
+    ASSERT_EQ(Applied(), Mode::kVelocity);  // driving before the bad demand
+    Hold(bad, 40ms);
+    EXPECT_EQ(Request(), Mode::kNeutral);
+    EXPECT_EQ(Applied(), Mode::kNeutral);
+    const State state = Latest();
+    EXPECT_FALSE(state.enabled());
+    EXPECT_TRUE(std::isfinite(state.velocity_rps()));
+  }
 }
 
 // matrix: n/a 9 (the gripper reads no parameters)
@@ -198,6 +222,8 @@ TEST_F(GripperTest, OtherModesLaneIsIgnored) {
   Hold(30.0, 40ms, "auto");  // autonomous's lane, live, in teleop
   EXPECT_EQ(Request(), Mode::kNeutral);
   ReleaseTarget<Target>(sim, "gripper", "auto");
+  Hold(30.0, 40ms);  // teleop's lane drives in teleop
+  ASSERT_EQ(Request(), Mode::kVelocity);
 
   hw.set_driver_station(DsPacket(ds::kEnabled | ds::kAutonomous));
   sim.step(10ms);

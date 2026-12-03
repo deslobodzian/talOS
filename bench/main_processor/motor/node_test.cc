@@ -97,6 +97,8 @@ class DrivingTest : public MotorTest,
 INSTANTIATE_TEST_SUITE_P(
     Modes, DrivingTest,
     ::testing::Values(Driving{"Velocity", Velocity(), Mode::kVelocity, 10.0},
+                      // Within max_bench_voltage_v (2 V).
+                      Driving{"Voltage", Voltage(1.0), Mode::kVoltage, 1.0},
                       // Within max_bench_torque_current_a (2 A).
                       Driving{"TorqueCurrent", Torque(1.5),
                               Mode::kTorqueCurrent, 1.5}),
@@ -327,14 +329,18 @@ TEST_P(DrivingTest, UpdateDoesNotAllocate) {
 }
 
 // The node's own cap (max_bench_voltage_v, 2 V) holds below the test
-// config's max_voltage (4 V), and scales the teleop axis.
+// config's max_voltage (4 V), and scales the teleop axis. `applied_voltage_v`
+// reports the voltage the motor applies (docs/BENCH.md's cap check).
+// REQ-CONTRACT-25
 TEST_F(MotorTest, VoltageIsClampedAndAxisUsesNodeScale) {
   Enable();
   Send(Voltage(20.0));
   EXPECT_EQ(Applied().mode, Mode::kVoltage);
   EXPECT_DOUBLE_EQ(Applied().demand, 2.0);
+  EXPECT_DOUBLE_EQ(State().applied_voltage_v(), 2.0);
   Send(Voltage(-20.0));
   EXPECT_DOUBLE_EQ(Applied().demand, -2.0);
+  EXPECT_DOUBLE_EQ(State().applied_voltage_v(), -2.0);
   Send(MotorTarget{ControlMode::VOLTAGE, 0.0, 0.0, 0.25, 0.0});
   EXPECT_DOUBLE_EQ(Applied().demand, 0.5);
   EXPECT_EQ(State().source(), TargetSource::TELEOP);
@@ -389,14 +395,19 @@ TEST_F(MotorTest, NeutralModeTargetGoesNeutral) {
   Neutral();
 }
 
+// REQ-CONTRACT-25: each feedback field carries its own signal (distinct
+// values, so a swapped field shows), sampled at the tick that published it.
 TEST_F(MotorTest, ReportsInjectedFeedbackAndAcquisitionAges) {
   Enable();
-  hw.set_motor("motor", "kraken", 4.5, -7.0, 2000, 1000, 42.5, 6.25);
+  hw.set_motor("motor", "kraken", 4.5, -7.0, 2000, 1000, 42.5, 6.25, 12.0);
   sim.step(10ms);
+  EXPECT_EQ(State().sample_time_ns(),
+            static_cast<std::uint64_t>(sim.now().nanos()));
   EXPECT_DOUBLE_EQ(State().position_rot(), 4.5);
   EXPECT_DOUBLE_EQ(State().velocity_rps(), -7.0);
   EXPECT_DOUBLE_EQ(State().temperature_degc(), 42.5);
   EXPECT_DOUBLE_EQ(State().supply_current_a(), 6.3);
+  EXPECT_DOUBLE_EQ(State().stator_current_a(), 12.0);
   EXPECT_TRUE(State().connected());
   EXPECT_TRUE(State().acquisition_valid());
   EXPECT_EQ(State().position_age_us() - State().velocity_age_us(), 1000);
@@ -409,6 +420,7 @@ TEST_F(MotorTest, ReportsInjectedFeedbackAndAcquisitionAges) {
   // reads 0, as PhoenixBackend reports it.
   EXPECT_DOUBLE_EQ(State().temperature_degc(), 42.5);
   EXPECT_DOUBLE_EQ(State().supply_current_a(), 0.0);
+  EXPECT_DOUBLE_EQ(State().stator_current_a(), 0.0);
   sim.step(500ms);
   EXPECT_DOUBLE_EQ(State().temperature_degc(), 0.0);
 }
@@ -445,6 +457,25 @@ TEST_F(MotorTest, ReportsLimitSwitchesAndClearsThemOnStaleState) {
   sim.step(200ms);
   EXPECT_FALSE(State().forward_limit());
   EXPECT_FALSE(State().reverse_limit());
+}
+
+// REQ-CONTRACT-25: `hardware_age_us` is how long before the tick the bridge
+// published the hardware state the feedback came from, in microseconds, and
+// UINT64_MAX (unknown) from the tick that state is command_timeout_us old.
+TEST_F(MotorTest, HardwareAgeIsMicrosecondsUntilStale) {
+  Enable();
+  // SimHardware publishes /hw/state each [robot] period (5 ms) after the
+  // node's tick at that instant, so every tick sees one period's age.
+  EXPECT_EQ(State().hardware_age_us(), 5000U);
+  // The State of this instant still goes out; the next 19 go nowhere, so it
+  // ages by a period a tick to 95 ms, one period under command_timeout_us
+  // (100 ms), then to 100 ms, stale.
+  hw.lose_states(19);
+  sim.step(95ms);
+  EXPECT_EQ(State().hardware_age_us(), 95000U);
+  sim.step(5ms);
+  EXPECT_EQ(State().hardware_age_us(),
+            std::numeric_limits<std::uint64_t>::max());
 }
 
 // REQ-CONTRACT-25: if gateway-to-node clock mapping jitter places an
@@ -541,6 +572,10 @@ struct ModuleLaneReader {
   talos::Target<swerve_module::ModuleTarget> target;
 };
 
+// REQ-SAFE-07: subsystems/motor.toml's [teleop] bindings through the
+// framework teleop node. The release and the disable each come while the
+// motor drives, so the neutral after them is a stop, not a motor that never
+// moved; the disable comes with button 1 held, a live input.
 TEST(BenchTeleop, ConfiguredAxisButtonsReleaseAndDisable) {
   talos::testing::Sim sim{kConfig};
   sim.add<BenchMotor>("motor");
@@ -557,37 +592,90 @@ TEST(BenchTeleop, ConfiguredAxisButtonsReleaseAndDisable) {
     hw.set_driver_station(packet);
     sim.step(20ms);
   };
+  const auto request = [&] { return hw.motor_request("motor", "kraken"); };
+  const auto state = [&] {
+    return sim.latest<MotorState>(topics::kState).value();
+  };
   push();  // Neutral evaluation rearms the producer.
   stick.axes[1] = -1.0;
   push();
-  EXPECT_EQ(hw.motor_request("motor", "kraken").mode, Mode::kVoltage);
-  EXPECT_DOUBLE_EQ(hw.motor_request("motor", "kraken").demand, 2.0);
+  EXPECT_EQ(request().mode, Mode::kVoltage);
+  EXPECT_DOUBLE_EQ(request().demand, 2.0);
   stick.buttons = 2;
   push();
-  EXPECT_EQ(hw.motor_request("motor", "kraken").mode, Mode::kVelocity);
-  EXPECT_DOUBLE_EQ(hw.motor_request("motor", "kraken").demand, 30.0);
+  EXPECT_EQ(request().mode, Mode::kVelocity);
+  EXPECT_DOUBLE_EQ(request().demand, 30.0);
   stick.buttons = 3;
   push();
-  EXPECT_DOUBLE_EQ(hw.motor_request("motor", "kraken").demand, 10.0);
+  EXPECT_DOUBLE_EQ(request().demand, 10.0);
   // Button 3: TORQUE_CURRENT 2 A (the test config turns torque mode on);
   // button 1 wins over it.
   stick.buttons = 4;
   push();
-  EXPECT_EQ(hw.motor_request("motor", "kraken").mode, Mode::kTorqueCurrent);
-  EXPECT_DOUBLE_EQ(hw.motor_request("motor", "kraken").demand, 2.0);
+  EXPECT_EQ(request().mode, Mode::kTorqueCurrent);
+  EXPECT_DOUBLE_EQ(request().demand, 2.0);
   stick.buttons = 5;
   push();
-  EXPECT_EQ(hw.motor_request("motor", "kraken").mode, Mode::kVelocity);
+  ASSERT_EQ(request().mode, Mode::kVelocity);
+  ASSERT_DOUBLE_EQ(request().demand, 10.0);
+  // Release, tick by tick: button 1's 10 rps until the release reaches the
+  // node, then neutral within the packet period, and nothing in between.
   stick.buttons = 0;
   stick.axes[1] = 0.0;
-  push();
-  EXPECT_EQ(hw.motor_request("motor", "kraken").mode, Mode::kNeutral);
+  hw.set_driver_station(packet);
+  bool released = false;
+  for (int tick = 1; tick <= 4; ++tick) {
+    SCOPED_TRACE(::testing::Message() << "release tick " << tick);
+    sim.step(5ms);
+    if (request().mode == Mode::kNeutral) {
+      released = true;
+      EXPECT_EQ(state().mode(), ControlMode::NEUTRAL);
+      EXPECT_EQ(state().source(), TargetSource::NONE);
+    } else {
+      EXPECT_FALSE(released) << "drove again after the release";
+      EXPECT_EQ(request().mode, Mode::kVelocity);
+      EXPECT_DOUBLE_EQ(request().demand, 10.0);
+    }
+  }
+  EXPECT_TRUE(released);
+  // Button 1 held, the robot enabled: it drives, as the gateway applies.
   stick.buttons = 1;
   push();
-  packet.fms.flags = ds::kTeleop | ds::kDsAttached;
+  ASSERT_EQ(request().mode, Mode::kVelocity);
+  ASSERT_DOUBLE_EQ(request().demand, 10.0);
+  ASSERT_EQ(hw.applied_motor("motor", "kraken").mode, Mode::kVelocity);
+  ASSERT_TRUE(state().enabled());
+  ASSERT_EQ(state().source(), TargetSource::TELEOP);
+  // The gateway disables with the button held and the lane live: every tick
+  // whose State shows the robot enabled drives, the first that shows it
+  // disabled is neutral.
   hw.enable(false);
+  int enabled_ticks = 0;
+  bool disabled = false;
+  for (int tick = 1; tick <= 4 && !disabled; ++tick) {
+    SCOPED_TRACE(::testing::Message() << "disable tick " << tick);
+    sim.step(5ms);
+    if (state().enabled()) {
+      ++enabled_ticks;
+      EXPECT_EQ(request().mode, Mode::kVelocity);
+      EXPECT_DOUBLE_EQ(request().demand, 10.0);
+    } else {
+      disabled = true;
+      EXPECT_EQ(request().mode, Mode::kNeutral);
+      EXPECT_EQ(hw.applied_motor("motor", "kraken").mode, Mode::kNeutral);
+      EXPECT_EQ(state().mode(), ControlMode::NEUTRAL);
+      EXPECT_EQ(state().source(), TargetSource::NONE);
+    }
+  }
+  ASSERT_TRUE(disabled);
+  // SimHardware publishes the disabled State after the node's tick at that
+  // instant, so one more tick runs on the last enabled one.
+  EXPECT_EQ(enabled_ticks, 1);
+  // The Driver Station follows, the button still held.
+  packet.fms.flags = ds::kTeleop | ds::kDsAttached;
   push();
-  EXPECT_EQ(hw.motor_request("motor", "kraken").mode, Mode::kNeutral);
+  EXPECT_EQ(request().mode, Mode::kNeutral);
+  EXPECT_EQ(hw.applied_motor("motor", "kraken").mode, Mode::kNeutral);
 }
 
 }  // namespace

@@ -36,15 +36,18 @@ std::optional<uint16_t> ParseListeningPort(std::string_view line) {
 
 }  // namespace
 
-bool DropUnansweredStudioBridge(std::vector<NodeSpec>& specs,
-                                std::vector<NodeDescription>& described) {
+std::optional<std::string> DropUnansweredStudioBridge(
+    std::vector<NodeSpec>& specs, std::vector<NodeDescription>& described) {
   for (std::size_t i = 0; i < specs.size() && i < described.size(); ++i) {
     if (!specs[i].studio_bridge || described[i].answered) continue;
+    std::string reason = described[i].missing ? described[i].error
+                                              : "did not answer --describe (" +
+                                                    described[i].error + ")";
     specs.erase(specs.begin() + static_cast<std::ptrdiff_t>(i));
     described.erase(described.begin() + static_cast<std::ptrdiff_t>(i));
-    return true;
+    return reason;
   }
-  return false;
+  return std::nullopt;
 }
 
 std::string StudioBridgeWatchTopic(const NodeDescription& bridge,

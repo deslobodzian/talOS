@@ -219,7 +219,6 @@ class MainFailClosedAndObserveTest(unittest.TestCase):
             )
             self.assertIn('Nested.cpp', argv_text)
 
-    # REQ-DEV-25
     def test_exit_zero_tool_errors_and_warnings_are_not_ignored(self):
         # Broken .clang-tidy YAML or driver errors often exit 0 after falling
         # back to defaults; they must still fail closed (exit 2) even under

@@ -17,8 +17,9 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
   depends only on //talOS/hardware:config (timeouts and actuator ownership
   via talOS/configuration), never on //talOS/hardware:hardware or any other
   target in talOS/hardware/...;
-- nothing under talOS/ depends on a robot, an example, the bench, a
-  controller processor's program or studio/;
+- nothing under talOS/ depends on a robot, an example, the bench, the
+  scaffold goldens (tools/scaffold_testdata), a controller processor's
+  program or studio/;
 - talOS/geometry never depends on talOS/vision, talOS/trajectory, or
   talOS/aiming; non-testonly talOS/trajectory depends within talOS/ only on
   talOS/geometry; non-testonly talOS/aiming depends within talOS/ only on
@@ -26,14 +27,16 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
 - only talOS/simulation/mujoco/... links or has visibility to C++ libraries
   under talOS/simulation/mujoco/...;
 - every tracked `talOS/<pkg>` package and top-level Bazel root is explicitly
-  mapped to a layer (unmapped packages/roots fail closed);
+  mapped to a layer (unmapped packages/roots fail closed); an in-tree robot,
+  a top-level directory holding `main_processor/configuration/robot.toml` as
+  `new_robot` writes it, is robot code like bench/ without being listed;
 - talOS/python reaches the rest of talOS only through talOS/node_api's C ABI,
   generated messages and schemas, and C++ nodes exported for talos.cpp_node;
-- a robot, example or bench node package depends directly on no rule of
-  another node package but its talos_messages targets and the C++ nodes it
-  exports for talos.cpp_node; this holds for every target of the package,
-  its tests included, so a node's own targets never link another node's
-  class;
+- a robot, example, bench or scaffold golden node package depends directly
+  on no rule of another node package but its talos_messages targets and the
+  C++ nodes it exports for talos.cpp_node; this holds for every target of
+  the package, its tests included, so a node's own targets never link
+  another node's class;
 - outside node packages (under the same roots), only a testonly target
   links a node package's rule other than those and its node binaries: a
   test of several nodes together may link their libraries, and nothing that
@@ -48,7 +51,7 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
   `//talOS/introspection:{registry,reporter}`, `//talOS/launcher:launcher_lib`,
   or internal `//talOS/node:*` targets (anything in `//talOS/node:*` other than
   `//talOS/node:node`);
-- structural Bazel visibility enforcement (RULES.md 2 / ARCH-2): privileged
+- structural Bazel visibility enforcement (RULES.md 2): privileged
   internal targets (`//talOS/node:{access,access_hdr,loop_port}`,
   `//talOS/devices:{access,access_hdr}`,
   `//talOS/rtms:{rtms,wake,process_liveness}`,
@@ -63,8 +66,9 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
   `//talOS/simulation/mujoco/...`) are never
   `//visibility:public` or `//:__subpackages__`, MuJoCo confined targets are
   never visible outside `//talOS/simulation/mujoco/...`, and none are visible
-  to robot/example/bench node packages (except `//talOS/hardware:hardware`
-  and `//talOS/ipc:ipc` for `//bench/main_processor/swerve_module` which hosts
+  to robot/example/bench/scaffold golden node packages (except
+  `//talOS/hardware:hardware` and `//talOS/ipc:ipc` for
+  `//bench/main_processor/swerve_module` which hosts
   the standalone `:send_target` CLI).
 
 The C++ source scan (also run standalone via `--source-only` in
@@ -119,14 +123,148 @@ label (including Bzlmod canonical labels), a `load` from `@mujoco` or
 `MODULE.bazel` or `*.MODULE.bazel` file: only that package may depend on MuJoCo
 (docs/METHODOLOGY.md §13).
 
-Structural enforcement (ARCH-2 / RULES.md 2): Bazel visibility (checked above
+It also reads every tracked `.py` file in the same robot trees, their tests
+included (run_python_checks; robot tests have the public talos.testing and
+talos.parity), and refuses a reach past the public `talos` API: an import,
+`from` import, attribute, `getattr`/`hasattr` with a literal name, or
+`import *` that names a private module or name (a leading underscore, such
+as `talos._abi` or `talos._messages`), or the C ABI binding `lib` that
+`talos` and its public modules import from `talos._abi` without exporting
+it; `vars()` or a computed `getattr` on a talos module; a string (or
+bytes) naming a private talos module (an `importlib.import_module`,
+`__import__` or `sys.modules` literal); a string naming libtalos_node, or a
+C ABI entry point (`talos_*` from talOS/node_api/node_api.h) by name, which
+a vendored copy of the binding or a symbol lookup would use; a robot module
+named `talos`; and a file that does not parse (fail closed). The C ABI
+itself still refuses `/hw/request` topics, output setters outside
+`update()` and unarmed `teleop` lanes; what a private import adds is a
+forged schema identity (`talos_node_publish` with any name and hash) and
+raw pointers and sizes the wrapper never passes.
+
+It also refuses a reach through an object rather than a talos name
+(_scan_python_objects), and refuses outright what it cannot follow:
+- an attribute, or a `getattr`/`hasattr`/`setattr`/`delattr` literal,
+  that hands over a module's or frame's variables (`__globals__`,
+  `__dict__`, `__defaults__`, `f_globals`, ...: PYTHON_STATE_ATTRS), reads
+  or writes fields by a run-time name or binds a function to another object
+  (`__getattribute__`, `__getstate__`, `__reduce_ex__`, `__get__`,
+  `__self__`, `__subclasses__`, ...: PYTHON_REFLECTION_ATTRS), or assigns
+  `__class__`; `__class__`, `__mro__` and `__module__` give only a class or
+  a module's name, so they pass;
+- a private field (`_name`) of an object the file may not have made: a
+  talos object, a parameter, an exception, `super()`, a value a call may
+  have stored in a container or another argument, a same-file function's
+  result, an attribute of any object the file gives such a value, or a
+  `self`/`cls` that is not a method's own receiver (a lambda's, a module
+  function's, a staticmethod's) or belongs to a class extending a talos
+  class (directly or through the file's classes); such a subclass may use
+  only private names it assigns itself and talos does not (talos'
+  private names: talos_private_names). A comprehension, lambda, decorator,
+  walrus, `match` capture or keyword pattern, `with`, `for` or unpacking
+  passes the value on and is followed (a least fixpoint over the file);
+- a computed `getattr` on such an object, unless the name iterates a talos
+  message type's `fields`, and a `str.format`/`format_map` whose format
+  string is not a literal or has a field reading `._name`;
+- `eval`, `exec`, `compile`, `globals`, `locals`, `vars`, `__builtins__`,
+  `__loader__`, `__spec__`; `getattr` and its kin, `__import__`,
+  `importlib.import_module` and `operator.attrgetter`/`methodcaller` other
+  than called directly (an alias, a `functools.partial`, a `map`), and the
+  last two with anything but a literal public name;
+- the modules `builtins`, `code`, `codeop`, `imp`, `pkgutil`, `runpy`,
+  `zipimport`, `importlib.util`/`machinery`/`abc` and every importlib
+  member but `import_module`, `reload`, `invalidate_caches`, `resources`
+  and `metadata`; `ctypes`, `_ctypes` and `cffi`, which read and write the
+  process's memory (a native library is a C++ node's); `from_address` on
+  anything;
+- `gc.get_objects`/`get_referents`/`get_referrers`/`garbage`, the inspect
+  functions that return a module, members or a frame, `types.MethodType`,
+  `string.Formatter`, by attribute or by name; `gc`, `inspect`, `importlib`,
+  `operator`, `string`, `sys` and `types` as a value or by `import *`;
+  `sys.modules` but by a literal name;
+- a talos module used as a value (`x = talos`, `reload(talos)`), and an
+  assignment to an attribute of a talos module or class;
+- a method of the file's classes reached through its class (its name, an
+  alias, a container, a function result, `type()`, `__class__`, `cls`)
+  other than called as `Class.method(self, ...)`, since it would run with
+  any object as self;
+- `importlib.import_module` or `__import__` of a computed name, of any
+  talos module (an import statement is what the check follows), or of a
+  refused module, with a relative name against a computed package failing
+  closed.
+Not seen: a talos object or module reached through a module of the robot's
+own (the scan reads one file at a time: an object imported from it, or a
+value its function returns, is the file's own), a relative `import`
+statement, which names the robot's own package, a third-party module that
+hands over raw memory or another module's namespace (`numpy.ctypeslib`, a
+library re-exporting `builtins`), the process's memory read through a file
+(`/proc/self/mem`), and a talos object's state read back from its pickled
+bytes. A taint the file cannot see is no finding; a construct that could
+carry one it cannot follow is.
+
+Structural enforcement (RULES.md 2): Bazel visibility (checked above
 for every restricted target) prevents robot node code from depending on
 privileged internal or transport targets, and `implementation_deps` on
 `//talOS/node:node` and `//talOS/devices:devices` excludes their headers from
-downstream robot-node compile sandboxes. The static source scan provides fast
-defense-in-depth in `tools/source_lints.sh` without requiring Bazel.
+downstream robot-node compile sandboxes. Every restricted target is visible
+to every talOS package, so any talOS library robot code may depend on could
+hand one on through its own `deps`. Bazel queries do not tell
+`implementation_deps` from `deps` in a path, so both modes read the BUILD
+files instead (run_public_library_deps_checks): from every non-testonly
+talOS library, alias or message macro target whose visibility admits robot
+code (public, a robot, example or bench package, tools/scaffold_testdata,
+a package_group; //talOS/node:node and //talOS/devices:devices must be
+among them), they refuse a privileged target (any restricted one above)
+reached through `deps`. The walk follows `deps` transitively through every
+rule of this repository they name, and an alias by its `actual`, in the
+same package or another, chained, since a `deps` edge hands on the headers
+of everything its target's own `deps` reach (a public wrapper library whose
+`deps` hold a privileged target gives robot code its include path as a
+direct dep would). It also reads the file attributes (FILE_ATTRS: a
+library's `hdrs`, `textual_hdrs` and `srcs`, a filegroup's or genrule's
+`srcs`, a genrule reached by an output's name) and refuses a privileged
+target's own file reached there, since a header listed in a public
+library's `hdrs` reaches robot code with no `deps` edge; and it refuses an
+`exports_files` visible to robot code that exports one, and a `glob()` in
+a file attribute in a package holding a privileged target (fail closed).
+A header a privileged target shares with a library of its package that
+declares it in `hdrs`, joined to it by a dependency either way, is that
+library's unless the source scan forbids robot code to include its path
+(//talOS/vision/capture:capture declares the header its privileged
+:avfoundation implements; //talOS/hardware:codecs re-lists :config's
+config.h). talos_messages is read as its definition in
+talOS/build/contract.bzl expands it, from that body on every run, and
+flatbuffer_cc_library as handing on its `deps` (its own are @flatbuffers
+targets). It fails closed on a missing or unparsable BUILD file, a talOS
+rule of a kind it does not know (a macro may make a library) or with a
+computed name or visibility, a reached rule not found exactly once (made by
+a comprehension), a kind other than the native or rules_cc
+`cc_library`/`objc_library`, a native `alias` or the two macros, and a
+`deps` or `actual` that is not string constants (a loaded name,
+`**kwargs`, a select() of anything but a dict literal of such lists); a
+select() of a dict literal counts every branch, so a privileged target in
+any configuration's branch is refused. It guarantees that no `deps`/`actual`
+path from a talOS target robot code may depend on, within this repository's
+BUILD text, reaches a restricted target; an `implementation_deps` edge ends
+a path, since it hands on no header. Not walked: testonly targets (only a
+test can depend on one, and robot tests reach framework internals through
+//talOS/node:testing by design), binaries, tests, shared libraries and
+nodes (robot code takes no header from them), and the restricted targets
+themselves. Left to the Bazel checks above (the full form, which CI runs):
+a restricted target's own visibility, which keeps robot packages from
+depending on it directly; a robot library outside talOS/ wrapping one its
+package may see (the direct-dependency check); and the link graph, which
+carries the privileged targets by design. The static source scan provides
+fast defense-in-depth in `tools/source_lints.sh` without requiring Bazel.
 
-ALLOWLIST holds any Bazel exceptions (empty since ARCH-2). NON_NODE_CLI_FILES
+A well-formed query that sees nothing would pass every check it judges, so
+the Bazel checks also fail closed on their own blindness (run_controls):
+two dependencies ARCHITECTURE.md requires (talOS/devices reaches talOS/node;
+non-testonly talOS/trajectory depends directly on talOS/geometry) must come
+back through the same queries, each shape of set the checks render (its
+filters) must match a target in at least one check, and the visibility
+queries must report the public `//talOS/node:node`.
+
+ALLOWLIST holds any Bazel exceptions (empty). NON_NODE_CLI_FILES
 maps non-node CLI binaries
 that sit beside a node package to the exact transport/wire headers they may
 include (never exempting `NodeAccess`, `HardwareAccess`, `node/access.h`,
@@ -196,8 +334,15 @@ BESIDE_THE_STACK = (
     "talOS/vision",
 )
 
-# Robot code and what sits beside talOS; talOS never depends on them.
-OUTSIDE_TALOS = ("bench", "controller_processor", "examples", "studio")
+# Robot code and what sits beside talOS; talOS never depends on them. An
+# in-tree robot (robot_roots) joins it, NODE_ROOTS and CC_NODE_DEP_ROOTS
+# without being listed. tools/scaffold_testdata holds new_subsystem's
+# goldens, scaffolded robot nodes built by `bazel build //...`.
+OUTSIDE_TALOS = ("bench", "controller_processor", "examples", "studio",
+                 "tools/scaffold_testdata")
+# What makes a top-level directory an in-tree robot: the layout
+# `new_robot` writes (bench/ has it too).
+ROBOT_CONFIG = "main_processor/configuration/robot.toml"
 
 # Exhaustive package/root registries so newly added talOS/<pkg> packages or
 # top-level robot roots fail closed until explicitly mapped to a layer.
@@ -208,12 +353,13 @@ KNOWN_TALOS_PACKAGES = (
     frozenset(BESIDE_THE_STACK)
 )
 KNOWN_TOP_LEVEL_BUILD_ROOTS = (
-    frozenset(OUTSIDE_TALOS) |
+    frozenset(r for r in OUTSIDE_TALOS if "/" not in r) |
     frozenset({"talOS", "third_party", "tools"})
 )
 
-# Where robot, example and bench node packages live.
-NODE_ROOTS = ("bench", "examples")
+# Where robot, example and bench node packages live, and the scaffold
+# goldens, which are robot nodes as new_subsystem writes them.
+NODE_ROOTS = ("bench", "examples", "tools/scaffold_testdata")
 NODE_GENERATORS = ("talos_cc_node", "talos_py_node", "talos_cc_shared_node")
 
 # Where non-testonly C++ nodes and node libraries outside talOS/ live for the
@@ -293,6 +439,11 @@ RESTRICTED_WIRE_TARGETS = (
 WIRE_CLI_PACKAGES = frozenset({
     "bench/main_processor/swerve_module",
 })
+# The libraries every robot node links. Their privileged dependencies live
+# in `implementation_deps`, whose headers do not reach the nodes' compiles
+# (ARCHITECTURE.md "Allowed dependencies"). run_public_library_deps_checks
+# fails closed unless its walk starts from both.
+PUBLIC_FRAMEWORK_LIBRARIES = ("talOS/node:node", "talOS/devices:devices")
 
 # What talOS/python may depend on directly outside itself.
 PYTHON_GATEWAYS = ("talOS/node_api", "talOS/schema", "talOS/build",
@@ -566,12 +717,28 @@ class SourceViolation:
     header: str = ""
 
 
+def robot_roots(files):
+    """The top-level directories among tracked `files` that hold an in-tree
+    robot (ROBOT_CONFIG), sorted."""
+    return tuple(sorted({
+        path.split("/", 1)[0] for path in files
+        if path.count("/") == ROBOT_CONFIG.count("/") + 1
+        and path.split("/", 1)[1] == ROBOT_CONFIG
+        and path.split("/", 1)[0] != "talOS"}))
+
+
 def recursive(package):
     return package + "/..."
 
 
-def checks(node_packages):
-    """Every check, given the robot, example and bench node packages."""
+def checks(node_packages, robots=()):
+    """Every check, given the robot, example and bench node packages and the
+    in-tree robots' roots (robot_roots)."""
+    outside_talos = OUTSIDE_TALOS + tuple(
+        r for r in robots if r not in OUTSIDE_TALOS)
+    node_roots = NODE_ROOTS + tuple(r for r in robots if r not in NODE_ROOTS)
+    cc_node_dep_roots = CC_NODE_DEP_ROOTS + tuple(
+        r for r in robots if r not in CC_NODE_DEP_ROOTS)
     result = []
     for i, (layer, packages) in enumerate(STACK):
         above = [p for _, higher in STACK[i + 1:] for p in higher]
@@ -589,7 +756,7 @@ def checks(node_packages):
                                 exclude=exclude))
     result.append(Check("talOS/ below robots, examples, bench and studio",
                         "talOS/...",
-                        tuple(recursive(p) for p in OUTSIDE_TALOS)))
+                        tuple(recursive(p) for p in outside_talos)))
     result.append(Check(
         "talOS/geometry below talOS/vision, talOS/trajectory and talOS/aiming",
         "talOS/geometry/...",
@@ -614,7 +781,7 @@ def checks(node_packages):
         kind="direct",
         only_kinds=MUJOCO_CONFINED_KINDS,
         source=Set(
-            ("talOS/...",) + tuple(recursive(p) for p in OUTSIDE_TALOS),
+            ("talOS/...",) + tuple(recursive(p) for p in outside_talos),
             exclude=("talOS/simulation/mujoco/...",),
             rules_only=True,
         ),
@@ -633,7 +800,7 @@ def checks(node_packages):
                 others, kind="direct", rules_only=True,
                 except_generators=SHARED_GENERATORS))
     every_node = tuple(f"{p}:*" for p in node_packages)
-    for root in NODE_ROOTS:
+    for root in node_roots:
         if not every_node:
             break
         # Node binaries are executables a bundle carries, not a class.
@@ -652,7 +819,7 @@ def checks(node_packages):
         kind="direct",
         exclude=FORBIDDEN_NODE_DEPS_EXCLUDE,
         source=Set(
-            tuple(recursive(r) for r in CC_NODE_DEP_ROOTS),
+            tuple(recursive(r) for r in cc_node_dep_roots),
             only_kinds=("cc_library",),
             only_generators=CC_NODE_GENERATORS,
             except_testonly=True,
@@ -681,13 +848,85 @@ def checks(node_packages):
     return result
 
 
+def controls():
+    """Checks whose result must NOT be empty: dependencies ARCHITECTURE.md
+    requires, asked through the same render() and backend calls as the
+    checks (a path, and a direct dependency from a filtered source set), so
+    a query that cannot see a dependency fails the run instead of passing
+    every check it judges."""
+    return (
+        Check("control: talOS/devices depends on talOS/node",
+              "talOS/devices/...", ("talOS/node/...",)),
+        Check("control: non-testonly talOS/trajectory depends directly on "
+              "talOS/geometry",
+              "talOS/trajectory/...", ("talOS/geometry/...",), kind="direct",
+              source=Set(("talOS/trajectory/...",), rules_only=True,
+                         except_testonly=True)),
+    )
+
+
+# The public node API every node package sees (the visibility controls).
+PUBLIC_NODE_API = "talOS/node:node"
+
+
+def _set_shape(target_set):
+    """What render() makes of a Set besides its patterns: its filters."""
+    return (bool(target_set.exclude), target_set.rules_only,
+            target_set.except_generators, target_set.except_testonly,
+            target_set.only_kinds, target_set.only_generators)
+
+
+def run_controls(backend, all_checks, node_samples, out=sys.stdout):
+    """Fails closed when the queries could not see a violation: a control
+    (controls()) that comes back empty, a shape of set (its filters,
+    _set_shape) of which no check's set matches any target, or the
+    visibility queries not seeing the public node API. Returns the failure
+    count."""
+    failures = 0
+    for control in controls():
+        if not control.search(backend, control.to):
+            failures += 1
+            source = control.source or Set((control.frm,))
+            print(f"VIOLATION {control.name} ({render(source)} to "
+                  f"{render(control.target_set(control.to))}): the query "
+                  f"found nothing, so every check it judges would pass "
+                  f"vacuously (fail closed)", file=out)
+    by_shape = {}
+    for check in all_checks:
+        for target_set in (check.source or Set((check.frm,)),
+                           check.target_set(check.to)):
+            by_shape.setdefault(_set_shape(target_set), []).append(
+                (check.name, target_set))
+    for sets in by_shape.values():
+        if not any(backend.members(target_set) for _, target_set in sets):
+            failures += 1
+            name, target_set = sets[0]
+            print(f"VIOLATION no target matches any set shaped like "
+                  f"{render(target_set)} (in {name} and {len(sets) - 1} "
+                  f"more): the checks over those sets would pass vacuously "
+                  f"(fail closed)", file=out)
+    if not backend.public_targets((PUBLIC_NODE_API,)):
+        failures += 1
+        print(f"VIOLATION control: the public-visibility query does not "
+              f"report //{PUBLIC_NODE_API} (fail closed)", file=out)
+    for pkg, target in sorted(node_samples.items())[:1]:
+        if not backend.visible_to(target, (PUBLIC_NODE_API,)):
+            failures += 1
+            print(f"VIOLATION control: the visibility query does not see "
+                  f"//{PUBLIC_NODE_API} from //{pkg} ({target}) (fail "
+                  f"closed)", file=out)
+    return failures
+
+
 def strip_pattern(pattern):
     """The package a single-package or recursive pattern names."""
     return pattern.removesuffix("/...").removesuffix(":*")
 
 
-def run(backend, out=sys.stdout):
-    """Runs every Bazel check against `backend`; returns the failure count."""
+def run(backend, out=sys.stdout, robots=()):
+    """Runs every Bazel check against `backend`, with the in-tree robots'
+    roots (robot_roots; `backend` discovers their node packages); returns the
+    failure count."""
     failures = 0
     used = set()
     node_samples = backend.node_sample_targets()
@@ -696,7 +935,8 @@ def run(backend, out=sys.stdout):
         failures += 1
         print(f"VIOLATION no node packages discovered under NODE_ROOTS "
               f"({', '.join(NODE_ROOTS)}) (fail closed)", file=out)
-    all_checks = checks(node_pkgs)
+    all_checks = checks(node_pkgs, robots)
+    failures += run_controls(backend, all_checks, node_samples, out)
     for check in all_checks:
         frm = strip_pattern(check.frm)
         allowed = [t for t in check.to if (frm, strip_pattern(t)) in ALLOWLIST]
@@ -719,7 +959,7 @@ def run(backend, out=sys.stdout):
         failures += 1
         print(f"STALE allowlist entry {frm} -> {to}: no check covers it",
               file=out)
-    # Structural Bazel visibility checks (RULES.md 2 / ARCH-2): none of the
+    # Structural Bazel visibility checks (RULES.md 2): none of the
     # restricted targets (including every cc_library under
     # talOS/simulation/mujoco/...) may be //visibility:public or
     # //:__subpackages__, and node packages may not see targets restricted to
@@ -762,7 +1002,10 @@ def run(backend, out=sys.stdout):
               file=out)
     else:
         print(f"{len(all_checks) + visibility_checks} layer checks passed, "
-              f"{len(ALLOWLIST)} allowlisted dependencies remain", file=out)
+              f"{len(ALLOWLIST)} allowlisted dependencies remain; their "
+              f"queries see the {len(controls())} control dependencies, "
+              f"the public node API and a target of every set shape",
+              file=out)
     return failures
 
 
@@ -833,7 +1076,11 @@ def _exit_3_is_safe_external_only(stderr):
 
 
 class Bazel:
-    """Answers the checks with `bazel query` in the current workspace."""
+    """Answers the checks with `bazel query` in the current workspace, whose
+    in-tree robots' roots are `robots` (robot_roots)."""
+
+    def __init__(self, robots=()):
+        self.robots = tuple(robots)
 
     def query(self, expr, output="label", allow_external_exit_3=True):
         # --keep_going: some external packages cannot load on every host
@@ -860,7 +1107,8 @@ class Bazel:
 
     def node_sample_targets(self):
         """One generated node rule label per node package under NODE_ROOTS."""
-        roots = " + ".join(f"//{r}/..." for r in NODE_ROOTS)
+        roots = " + ".join(f"//{r}/..." for r in NODE_ROOTS + tuple(
+            r for r in self.robots if r not in NODE_ROOTS))
         generators = "|".join(NODE_GENERATORS)
         labels = sorted(self.query(
             f"attr(generator_function, \"^({generators})$\", {roots})",
@@ -934,6 +1182,9 @@ class Bazel:
         return sorted(self.query(
             f"visible({target_label}, {expr})",
             allow_external_exit_3=False))
+
+    def members(self, target_set):
+        return self.query(render(target_set))
 
     def somepath(self, frm, to):
         return self.query(f"somepath({render(frm)}, {render(to)})")
@@ -2529,12 +2780,730 @@ def run_mujoco_checks(files, read, out=sys.stdout, is_symlink=None):
     return failures
 
 
+def _main_repo_label(pkg, label):
+    """`package:name` of a label written in `pkg`'s BUILD file, or None for
+    one in another repository."""
+    for prefix in ("@@_main//", "@_main//", "@@talos//", "@talos//", "@@//",
+                   "@//"):
+        if label.startswith(prefix):
+            label = "//" + label[len(prefix):]
+            break
+    if label.startswith("@"):
+        return None
+    if label.startswith("//"):
+        body = label[2:]
+        if ":" in body:
+            return body
+        return f"{body}:{body.rsplit('/', 1)[-1]}"
+    return f"{pkg}:{label.removeprefix(':')}"
+
+
+# Rule kinds the public library check knows, each with the files it may be
+# loaded from (None: native). HEADER_KINDS are those whose dependents
+# receive headers, with the attribute that carries them: a cc_library or
+# objc_library hands on its `deps` (not its `implementation_deps`), an alias
+# is its `actual`, and the two message macros hand on what
+# run_public_library_deps_checks' macro_labels says. Every other kind
+# listed makes nothing robot code takes headers from: a binary, a test, a
+# shared library (a `dynamic_deps` edge links, it passes no header), a
+# Python library, a node, a file copy, a test suite, and these talOS ones,
+# read from their definitions: talos_bundle (a rule whose only provider is
+# DefaultInfo: the bundle directory and its run script), talos_graph_test
+# and talos_sim (macros over a py_test or py_binary, a genrule and a
+# private _talos_config_sources rule whose DefaultInfo holds at most the
+# stamp of its generated-directory check), talos_sim_test, and
+# config_source_test's two (config_source_test, an analysis test rule that
+# returns AnalysisTestResultInfo, and config_source_tree, a fixture rule
+# that writes a directory of empty files and returns only DefaultInfo),
+# hosted_framework_test (an analysis test rule; AnalysisTestResultInfo
+# only), and link_refusal_test (a test rule whose only provider is
+# DefaultInfo: its script and the status and messages of a rerun link). A
+# kind not listed, or a listed name loaded from another file,
+# fails closed: a macro may make a library.
+def _rules_cc(kind):
+    return (None, "@rules_cc//cc:defs.bzl", f"@rules_cc//cc:{kind}.bzl")
+
+
+_TALOS_CONTRACT = ("//talOS/build:contract.bzl",
+                   "@talos//talOS/build:contract.bzl")
+_RULES_PYTHON = (None, "@rules_python//python:defs.bzl")
+RULE_SOURCES = {
+    "alias": (None,),
+    "cc_binary": _rules_cc("cc_binary"),
+    "cc_library": _rules_cc("cc_library"),
+    "cc_shared_library": _rules_cc("cc_shared_library"),
+    "cc_test": _rules_cc("cc_test"),
+    "config_source_test": ("//talOS/build:config_source_test.bzl",),
+    "config_source_tree": ("//talOS/build:config_source_test.bzl",),
+    "copy_to_bin": ("@aspect_bazel_lib//lib:copy_to_bin.bzl",),
+    "exports_files": (None,),
+    "filegroup": (None,),
+    "flatbuffer_cc_library": ("@flatbuffers//:build_defs.bzl",),
+    "genrule": (None,),
+    "hosted_framework_test": ("//talOS/build:hosted_framework_test.bzl",),
+    "link_refusal_test": ("//talOS/build:link_refusal_test.bzl",),
+    "objc_library": _rules_cc("objc_library"),
+    "py_binary": _RULES_PYTHON,
+    "py_library": _RULES_PYTHON,
+    "py_test": _RULES_PYTHON,
+    "robot_model_sync_test": ("//talOS/build:robot_model.bzl",),
+    "talos_bundle": _TALOS_CONTRACT,
+    "talos_cc_node": _TALOS_CONTRACT,
+    "talos_cc_shared_node": _TALOS_CONTRACT,
+    "talos_graph_test": _TALOS_CONTRACT,
+    "talos_messages": _TALOS_CONTRACT,
+    "talos_py_node": _TALOS_CONTRACT,
+    "talos_sim": _TALOS_CONTRACT,
+    "talos_sim_test": _TALOS_CONTRACT,
+    "test_suite": (None,),
+}
+HEADER_KINDS = {"alias": "actual", "cc_library": "deps",
+                "flatbuffer_cc_library": "deps", "objc_library": "deps",
+                "talos_messages": "deps"}
+# The attributes whose files a kind hands on or compiles: a header listed
+# in one reaches the compile of whatever depends on the target with no
+# `deps` edge, so the walk reads them as well (a filegroup or a genrule's
+# outputs in a library's `hdrs` hands on its `srcs`).
+FILE_ATTRS = {"cc_library": ("hdrs", "srcs", "textual_hdrs"),
+              "filegroup": ("srcs",), "genrule": ("srcs",),
+              "objc_library": ("hdrs", "non_arc_srcs", "srcs",
+                               "textual_hdrs")}
+# The macros among HEADER_KINDS: the targets a call makes besides its own
+# name are named `<name>_<suffix>`, and the walk reads each as the call.
+MESSAGE_MACROS = ("flatbuffer_cc_library", "talos_messages")
+# Where talos_messages is defined: _talos_messages_model reads its body.
+TALOS_MESSAGES_BZL = "talOS/build/contract.bzl"
+# A visibility a macro gives its targets when the call names none, in place
+# of the package default (talos_messages passes its own default on).
+MACRO_DEFAULT_VISIBILITY = {"talos_messages": ("//visibility:public",)}
+# Visibility that admits no robot code: talOS itself, Studio, the RoboRIO
+# program and the tools package's own scripts. Any other entry (public, a
+# robot, example or bench package, tools/scaffold_testdata's goldens, a
+# package_group) lets robot code depend on the target.
+_FRAMEWORK_ONLY_VISIBILITY = ("//talOS:", "//talOS/", "//studio:",
+                              "//studio/", "//controller_processor/")
+
+
+def _robot_visible(entries):
+    """The entries of a visibility list that admit robot code."""
+    admitted = []
+    for entry in entries:
+        label = entry
+        for prefix in ("@@_main//", "@_main//", "@@talos//", "@talos//",
+                       "@@//", "@//"):
+            if label.startswith(prefix):
+                label = "//" + label[len(prefix):]
+                break
+        if (label in ("//visibility:private", "//tools:__pkg__") or
+                label.startswith(":") or
+                label.startswith(_FRAMEWORK_ONLY_VISIBILITY)):
+            continue
+        admitted.append(entry)
+    return admitted
+
+
+def _eval_label_list(node, bindings, globs=None):
+    """The labels a BUILD attribute lists: what `_eval_starlark_str_seq`
+    reads, with a `select()` of a literal dict read as the union of its
+    branches (every label any configuration could take), or None. With a
+    `globs` list, a `glob()` adds no label and is appended to it (a file
+    attribute's glob matches only its own package's source files)."""
+    if (globs is not None and isinstance(node, ast.Call) and
+            isinstance(node.func, ast.Name) and node.func.id == "glob"):
+        globs.append(node)
+        return []
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and
+            node.func.id == "select" and len(node.args) == 1 and
+            isinstance(node.args[0], ast.Dict) and
+            None not in node.args[0].keys and
+            all(k.arg == "no_match_error" for k in node.keywords)):
+        labels = []
+        for value in node.args[0].values:
+            branch = _eval_label_list(value, bindings, globs)
+            if branch is None:
+                return None
+            labels.extend(branch)
+        return labels
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _eval_label_list(node.left, bindings, globs)
+        right = _eval_label_list(node.right, bindings, globs)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    return _eval_starlark_str_seq(node, bindings)
+
+
+def _rule_kind(func, loads):
+    """The kind of a rule call: its RULE_SOURCES name when it is that rule
+    (native, or loaded from a file RULE_SOURCES gives it), else a
+    description naming what it really is."""
+    if not isinstance(func, ast.Name):
+        return f"`{ast.unparse(func)}`"
+    if func.id not in loads:
+        if None in RULE_SOURCES.get(func.id, ()):
+            return func.id
+        return f"`{func.id}`"
+    source, symbol = loads[func.id]
+    if source in RULE_SOURCES.get(symbol, ()):
+        return symbol
+    return f"`{symbol}` loaded from {source}"
+
+
+def _macro_dep_parts(node):
+    """The parts of a `deps` / `actual` value inside talos_messages' body:
+    ("user", None) for the caller's own `deps`, ("sibling", None) for a
+    target the macro makes (":" + ...), ("fixed", label) for a label it
+    adds itself, or None for anything else."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        if (isinstance(node.left, ast.Constant) and
+                isinstance(node.left.value, str) and
+                node.left.value.startswith(":")):
+            return [("sibling", None)]
+        left = _macro_dep_parts(node.left)
+        right = _macro_dep_parts(node.right)
+        return None if left is None or right is None else left + right
+    if isinstance(node, (ast.List, ast.Tuple)):
+        parts = []
+        for elt in node.elts:
+            part = _macro_dep_parts(elt)
+            if part is None:
+                return None
+            parts.extend(part)
+        return parts
+    if isinstance(node, ast.Name) and node.id == "deps":
+        return [("user", None)]
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        if (node.func.id == "list" and len(node.args) == 1 and
+                not node.keywords and isinstance(node.args[0], ast.Name) and
+                node.args[0].id == "deps"):
+            return [("user", None)]
+        if (node.func.id == "str" and len(node.args) == 1 and
+                not node.keywords):
+            return _macro_dep_parts(node.args[0])
+        if (node.func.id == "Label" and len(node.args) == 1 and
+                not node.keywords and
+                isinstance(node.args[0], ast.Constant) and
+                isinstance(node.args[0].value, str)):
+            return [("fixed", node.args[0].value)]
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        if node.value.startswith(":"):
+            return [("sibling", None)]
+        return [("fixed", node.value)]
+    return None
+
+
+def _talos_messages_model(tracked, read):
+    """The labels talos_messages adds to the `deps` of the libraries it
+    makes, read from its definition (TALOS_MESSAGES_BZL): (labels, None),
+    or (None, why) when the body names a dependency any other way. Its
+    libraries' other `deps` are the call's own `deps`, and the targets it
+    makes itself, whose `deps` are among those read here."""
+    if TALOS_MESSAGES_BZL not in tracked:
+        return None, f"{TALOS_MESSAGES_BZL} is not tracked"
+    try:
+        tree = ast.parse(read(TALOS_MESSAGES_BZL).removeprefix("﻿"),
+                         filename=TALOS_MESSAGES_BZL)
+    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+        return None, f"{TALOS_MESSAGES_BZL}: cannot read or parse: {exc}"
+    defs = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+            and node.name == "talos_messages"]
+    if len(defs) != 1:
+        return None, (f"{TALOS_MESSAGES_BZL}: {len(defs)} definitions of "
+                      f"talos_messages, expected one")
+    fixed = []
+    for node in ast.walk(defs[0]):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute) and isinstance(func.value,
+                                                          ast.Name):
+            callee = func.attr if func.value.id == "native" else None
+        else:
+            callee = func.id if isinstance(func, ast.Name) else None
+        if callee not in HEADER_KINDS:
+            continue
+        for keyword in node.keywords:
+            if keyword.arg is None:
+                return None, (f"{TALOS_MESSAGES_BZL}:{keyword.lineno}: "
+                              f"talos_messages passes **kwargs to {callee}")
+            if keyword.arg not in ("deps", "actual"):
+                continue
+            parts = _macro_dep_parts(keyword.value)
+            if parts is None:
+                return None, (f"{TALOS_MESSAGES_BZL}:{keyword.lineno}: "
+                              f"talos_messages' {callee} {keyword.arg} "
+                              f"`{ast.unparse(keyword.value)}` is not the "
+                              f"caller's deps, a target it makes or a "
+                              f"label constant")
+            fixed.extend(label for kind, label in parts if kind == "fixed")
+    return fixed, None
+
+
+def run_public_library_deps_checks(files, read, out=sys.stdout):
+    """Fails when a privileged target (RESTRICTED_INTERNAL_TARGETS,
+    RESTRICTED_WIRE_TARGETS) is reached through the `deps` of a talOS
+    library robot code may depend on, rather than through its
+    `implementation_deps`: `deps` hands a library's headers, and those of
+    everything its own `deps` reach, to every target that depends on it, so
+    robot code could include the privileged target's headers (RULES.md 2).
+    Every privileged target is visible to every talOS package, so any talOS
+    library could wrap one.
+
+    The walk starts from every rule in a tracked talOS BUILD file of a
+    kind in HEADER_KINDS or FILE_ATTRS that is not testonly, not
+    privileged itself (its visibility is the Bazel visibility check's), and
+    whose visibility (its own, else the macro's default, else the package's
+    `default_visibility`, else private) admits robot code
+    (_robot_visible). //talOS/node:node and //talOS/devices:devices
+    (PUBLIC_FRAMEWORK_LIBRARIES) must be among them. A testonly target is
+    not a start: only a testonly target can depend on it, so nothing that
+    ships does, and a robot's tests may reach framework internals through
+    //talOS/node:testing and the other test fixtures by design.
+
+    It follows `deps` transitively through every rule of this repository
+    they name, an alias by its `actual` (in the package or another,
+    chained), from the BUILD files' text. The message macros are modelled:
+    flatbuffer_cc_library hands on its `deps` (its own are @flatbuffers
+    targets), and talos_messages hands on its `deps` plus the labels its
+    definition in TALOS_MESSAGES_BZL adds, read from that body on every run
+    (_talos_messages_model); a target either makes beside its name
+    (`<name>_<suffix>`) is read as the call. It also follows the FILE_ATTRS
+    attributes (a filegroup, or a genrule by its own or an output's name,
+    by its `srcs`) and refuses a file a privileged target lists
+    (privileged_files) reached there, and a robot-visible `exports_files`
+    of one: a header in a public library's `hdrs` reaches robot code with
+    no `deps` edge. It fails closed when a BUILD
+    file is missing or does not parse, a talOS BUILD file holds a rule of
+    a kind not in RULE_SOURCES (a macro, or a known name loaded from
+    another file) or a library with a computed name or visibility, a
+    reached rule is not found exactly once (one a comprehension makes),
+    its kind is not one of HEADER_KINDS or FILE_ATTRS, its `deps` /
+    `actual` / file attributes are not string constants (a name loaded
+    from a .bzl file, `**kwargs`, a select() that is not a dict literal of
+    such lists; a dict literal's branches count as their union), or a file
+    attribute's glob() is in a package holding a privileged target, whose
+    files it may match. Another repository's labels end the
+    walk. A repository without `talOS/` is not checked."""
+    if not any(path.startswith("talOS/") for path in files):
+        return 0
+    privileged = frozenset(RESTRICTED_INTERNAL_TARGETS +
+                           RESTRICTED_WIRE_TARGETS)
+    tracked = set(files)
+    parsed = {}
+    failures = 0
+
+    def violation(message):
+        nonlocal failures
+        failures += 1
+        print(f"VIOLATION {message}", file=out)
+
+    def package_rules(pkg):
+        """(build, {name: [call]}, bindings, loads, [rule call],
+        default visibility or None when computed, {genrule output: [call]}),
+        or (None, why)."""
+        if pkg in parsed:
+            return parsed[pkg]
+        build = next((f"{pkg}/{base}" for base in ("BUILD", "BUILD.bazel")
+                      if f"{pkg}/{base}" in tracked), None)
+        if build is None:
+            parsed[pkg] = (None, f"no BUILD file in {pkg}/")
+            return parsed[pkg]
+        try:
+            tree = ast.parse(read(build).removeprefix("﻿"),
+                             filename=build)
+        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+            parsed[pkg] = (None, f"{build}: cannot read or parse: {exc}")
+            return parsed[pkg]
+        bindings = _collect_starlark_bindings(tree)
+        loads, rules, calls = {}, {}, []
+        default_visibility = ["//visibility:private"]
+        statements = {id(stmt.value) for stmt in tree.body
+                      if isinstance(stmt, ast.Expr)}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if (isinstance(node.func, ast.Name) and node.func.id == "load" and
+                    node.args and isinstance(node.args[0], ast.Constant)):
+                source = node.args[0].value
+                if source.startswith(":"):
+                    source = f"//{pkg}{source}"
+                for arg in node.args[1:]:
+                    if isinstance(arg, ast.Constant):
+                        loads[arg.value] = (source, arg.value)
+                for keyword in node.keywords:
+                    if keyword.arg and isinstance(keyword.value, ast.Constant):
+                        loads[keyword.arg] = (source, keyword.value.value)
+                continue
+            if isinstance(node.func, ast.Name) and node.func.id == "package":
+                for keyword in node.keywords:
+                    if keyword.arg in (None, "default_visibility"):
+                        default_visibility = (
+                            None if keyword.arg is None else
+                            _eval_starlark_str_seq(keyword.value, bindings))
+                continue
+            named = False
+            for keyword in node.keywords:
+                if keyword.arg == "name":
+                    named = True
+                    name = _eval_starlark_str(keyword.value, bindings)
+                    if name is not None:
+                        rules.setdefault(name, []).append(node)
+            if named or id(node) in statements:
+                calls.append(node)
+        # A genrule's outputs, by name: a label naming one is the genrule.
+        outputs = {}
+        for name, made in rules.items():
+            for call in made:
+                if _rule_kind(call.func, loads) != "genrule":
+                    continue
+                outs = next((k.value for k in call.keywords
+                             if k.arg == "outs"), None)
+                for out_name in (_eval_starlark_str_seq(outs, bindings) or []
+                                 if outs is not None else []):
+                    outputs.setdefault(out_name, []).append(call)
+        parsed[pkg] = (build, rules, bindings, loads, calls,
+                       default_visibility, outputs)
+        return parsed[pkg]
+
+    def keyword_value(call, attr):
+        return next((k.value for k in call.keywords if k.arg == attr), None)
+
+    starts, exported = [], []
+    for build in sorted(f for f in files if f.startswith("talOS/") and
+                        posixpath.basename(f) in STARLARK_BASENAMES):
+        pkg = posixpath.dirname(build)
+        found = package_rules(pkg)
+        if found[0] is None:
+            violation(f"{found[1]} (fail closed)")
+            continue
+        _, _, bindings, loads, calls, default_visibility, _ = found
+        for call in calls:
+            kind = _rule_kind(call.func, loads)
+            if kind not in RULE_SOURCES:
+                violation(f"{build}:{call.lineno}: a rule of kind {kind}, "
+                          f"which the check does not know: it may make a "
+                          f"library robot code takes headers from (fail "
+                          f"closed)")
+                continue
+            if kind == "exports_files":
+                exported.append((build, pkg, call, bindings,
+                                 default_visibility))
+                continue
+            if kind not in HEADER_KINDS and kind not in FILE_ATTRS:
+                continue
+            name_node = keyword_value(call, "name")
+            name = (None if name_node is None else
+                    _eval_starlark_str(name_node, bindings))
+            if name is None:
+                violation(f"{build}:{call.lineno}: a {kind} whose name is "
+                          f"not a string constant, so whether robot code "
+                          f"may depend on it cannot be checked (fail "
+                          f"closed)")
+                continue
+            testonly = keyword_value(call, "testonly")
+            if (isinstance(testonly, ast.Constant) and
+                    testonly.value in (True, 1)):
+                continue
+            label = f"{pkg}:{name}"
+            if label in privileged:
+                continue
+            if any(k.arg is None for k in call.keywords):
+                visibility = None
+            elif keyword_value(call, "visibility") is not None:
+                visibility = _eval_starlark_str_seq(
+                    keyword_value(call, "visibility"), bindings)
+            elif kind in MACRO_DEFAULT_VISIBILITY:
+                visibility = list(MACRO_DEFAULT_VISIBILITY[kind])
+            else:
+                visibility = default_visibility
+            if visibility is None:
+                violation(f"{build}:{call.lineno}: //{label}'s visibility "
+                          f"is not a list of string constants, so whether "
+                          f"robot code may depend on it cannot be checked "
+                          f"(fail closed)")
+                continue
+            if _robot_visible(visibility):
+                starts.append(label)
+    for library in PUBLIC_FRAMEWORK_LIBRARIES:
+        if library not in starts:
+            violation(f"//{library} is not among the libraries robot code "
+                      f"may depend on that the walk starts from, so the "
+                      f"check would pass without reading it (fail closed)")
+
+    messages_model = None
+
+    def macro_labels(kind, build, target, call, bindings, via):
+        """The labels a message macro call hands on, as written, with the
+        line of each, or None after reporting why not."""
+        nonlocal messages_model
+        labels = []
+        node = keyword_value(call, "deps")
+        if any(k.arg is None for k in call.keywords):
+            node = None
+        elif node is None:
+            node = ast.List(elts=[])
+        found = _eval_label_list(node, bindings) if node is not None else None
+        if found is None:
+            violation(f"{build}:{call.lineno}: the {kind} //{target}'s "
+                      f"deps are not a list of string constants, so they "
+                      f"cannot be checked ({via}; fail closed)")
+            return None
+        labels.extend((call.lineno, label) for label in found)
+        if kind == "talos_messages":
+            if messages_model is None:
+                messages_model = _talos_messages_model(tracked, read)
+                if messages_model[0] is None:
+                    violation(f"{messages_model[1]}, so no talos_messages "
+                              f"target can be checked ({via}; fail closed)")
+            if messages_model[0] is None:
+                return None
+            labels.extend((call.lineno, label)
+                          for label in messages_model[0])
+        return labels
+
+    privileged_packages = {target.split(":", 1)[0] for target in privileged}
+    owned = {}
+
+    def edge_labels(pkg, call):
+        """The labels `call` lists in deps and implementation_deps, in
+        `pkg`'s main-repository form; unreadable lists add none."""
+        bindings = package_rules(pkg)[2]
+        labels = set()
+        for attr in ("deps", "implementation_deps"):
+            node = keyword_value(call, attr)
+            for label in (_eval_label_list(node, bindings) or []
+                          if node is not None else []):
+                labels.add(_main_repo_label(pkg, label))
+        return labels
+
+    def shared_header_libraries(pkg, target, call):
+        """The libraries of `pkg`, not privileged, that a privileged
+        target (`call`) depends on or that depend on it, directly."""
+        rules, loads = package_rules(pkg)[1], package_rules(pkg)[3]
+        mine = edge_labels(pkg, call)
+        libraries = []
+        for name, made in sorted(rules.items()):
+            label = f"{pkg}:{name}"
+            if label in privileged or len(made) != 1 or _rule_kind(
+                    made[0].func, loads) not in ("cc_library",
+                                                 "objc_library"):
+                continue
+            if label in mine or target in edge_labels(pkg, made[0]):
+                libraries.append(made[0])
+        return libraries
+
+    def privileged_files(pkg):
+        """{file label: the privileged target of `pkg` that lists it in a
+        FILE_ATTRS attribute}. A header it shares with the `hdrs` or
+        `textual_hdrs` of a library of its package that is not privileged
+        and that it depends on, or that depends on it (through deps or
+        implementation_deps), is that library's, unless its path is one the
+        source scan forbids robot code to include: the library declares
+        it, and the privileged target implements it or re-lists it."""
+        if pkg in owned:
+            return owned[pkg]
+        owned[pkg] = {}
+        found = package_rules(pkg)
+        if pkg not in privileged_packages or found[0] is None:
+            return owned[pkg]
+        build, rules, bindings, loads = found[:4]
+        for target in sorted(t for t in privileged
+                             if t.split(":", 1)[0] == pkg):
+            calls = rules.get(target.split(":", 1)[1], [])
+            if len(calls) > 1:
+                violation(f"{build}: {len(calls)} rules named "
+                          f"'{target.split(':', 1)[1]}', so the files of the "
+                          f"privileged //{target} cannot be told apart "
+                          f"(fail closed)")
+            if len(calls) != 1:
+                # No such target: it lists no file.
+                continue
+            call = calls[0]
+            listed, kind = [], _rule_kind(call.func, loads)
+            for attr in FILE_ATTRS.get(kind, ()):
+                node = keyword_value(call, attr)
+                globs = []
+                if any(k.arg is None for k in call.keywords):
+                    labels = None
+                elif node is None:
+                    labels = []
+                else:
+                    labels = _eval_label_list(node, bindings, globs)
+                if labels is None or globs:
+                    violation(f"{build}:{call.lineno}: the privileged "
+                              f"//{target}'s {attr} are not a list of string "
+                              f"constants, so the files it owns cannot be "
+                              f"told apart (fail closed)")
+                    continue
+                listed.extend(labels)
+            reused = set()
+            for library in shared_header_libraries(pkg, target, call):
+                for attr in ("hdrs", "textual_hdrs"):
+                    node = keyword_value(library, attr)
+                    reused.update(
+                        _main_repo_label(pkg, label) for label in
+                        (_eval_label_list(node, bindings) or []
+                         if node is not None else []))
+            for label in listed:
+                label = _main_repo_label(pkg, label)
+                if label is None or (
+                        label in reused and not _is_forbidden_include(
+                            label.replace(":", "/", 1))):
+                    continue
+                owned[pkg].setdefault(label, target)
+        return owned[pkg]
+
+    # An exported file robot code may name is handed to it with no rule.
+    for build, pkg, call, bindings, default_visibility in exported:
+        node = keyword_value(call, "visibility")
+        visibility = (["//visibility:public"] if node is None else
+                      _eval_starlark_str_seq(node, bindings))
+        names = (_eval_starlark_str_seq(call.args[0], bindings)
+                 if call.args else None)
+        if visibility is None or names is None:
+            violation(f"{build}:{call.lineno}: exports_files whose files or "
+                      f"visibility are not string constants, so what it "
+                      f"hands robot code cannot be checked (fail closed)")
+            continue
+        if not _robot_visible(visibility):
+            continue
+        for name in names:
+            label = _main_repo_label(pkg, name)
+            owner = privileged_files(pkg).get(label)
+            if owner is not None:
+                violation(f"{build}:{call.lineno}: exports_files hands robot "
+                          f"code //{label}, a file of the privileged "
+                          f"//{owner} (RULES.md 2 / REQ-SAFE-27)")
+
+    # A target is judged once, from the first start that reaches it: the
+    # libraries every robot node links first, so a finding names the
+    # shortest chain from them.
+    seen = set()
+    for library in dict.fromkeys(PUBLIC_FRAMEWORK_LIBRARIES +
+                                 tuple(sorted(starts))):
+        if library not in starts:
+            continue
+        # (target, the chain of labels from the start to it, whether it
+        # was reached as a file)
+        stack = [(library, (f"//{library}",), False)]
+        while stack:
+            target, chain, as_file = stack.pop()
+            if target in seen:
+                continue
+            seen.add(target)
+            via = " -> ".join(chain)
+            pkg, name = target.split(":", 1)
+            found = package_rules(pkg)
+            if found[0] is None:
+                violation(f"{via}: {found[1]} (fail closed)")
+                continue
+            build, rules, bindings, loads, _, _, outputs = found
+            calls = rules.get(name, [])
+            if not calls:
+                calls = [
+                    call for maker, made in rules.items()
+                    if name.startswith(maker + "_") for call in made
+                    if _rule_kind(call.func, loads) in MESSAGE_MACROS]
+            if not calls:
+                calls = outputs.get(name, [])
+            if not calls and as_file:
+                # A source file: whose it is was judged where it is listed.
+                continue
+            if len(calls) != 1:
+                violation(f"{build}: {len(calls)} rules named '{name}', "
+                          f"expected one ({via}; fail closed)")
+                continue
+            call = calls[0]
+            kind = _rule_kind(call.func, loads)
+            attr = HEADER_KINDS.get(kind)
+            if attr is None and kind not in FILE_ATTRS:
+                violation(f"{build}:{call.lineno}: //{target} is a {kind}, "
+                          f"whose dependencies the check cannot see ({via}; "
+                          f"fail closed)")
+                continue
+            # (line, label as written, attribute, whether a file attribute)
+            edges = []
+            if kind in MESSAGE_MACROS:
+                found_labels = macro_labels(kind, build, target, call,
+                                            bindings, via)
+                if found_labels is None:
+                    continue
+                edges = [(lineno, label, attr, False)
+                         for lineno, label in found_labels]
+            for keyword in call.keywords if kind not in MESSAGE_MACROS else ():
+                file_attr = keyword.arg in FILE_ATTRS.get(kind, ())
+                if keyword.arg is not None and keyword.arg != attr and (
+                        not file_attr):
+                    continue
+                globs = []
+                if keyword.arg is None:
+                    labels = None
+                elif keyword.arg == "actual":
+                    actual = _eval_starlark_str(keyword.value, bindings)
+                    labels = None if actual is None else [actual]
+                else:
+                    labels = _eval_label_list(keyword.value, bindings,
+                                              globs if file_attr else None)
+                if labels is None:
+                    what = keyword.arg or attr
+                    violation(
+                        f"{build}:{keyword.lineno}: //{target}'s {what} "
+                        f"{'is' if what == 'actual' else 'are'} not "
+                        f"{'a string constant' if what == 'actual' else 'a list of string constants'}, "
+                        f"so they cannot be checked ({via}; fail closed)")
+                    continue
+                if globs and pkg in privileged_packages:
+                    violation(f"{build}:{keyword.lineno}: //{target}'s "
+                              f"{keyword.arg} glob() the package of a "
+                              f"privileged target, whose files it may "
+                              f"match ({via}; fail closed)")
+                edges.extend((keyword.lineno, label, keyword.arg, file_attr)
+                             for label in labels)
+            for lineno, label, edge_attr, file_edge in edges:
+                reached = _main_repo_label(pkg, label)
+                if reached is None:
+                    continue
+                owner = privileged_files(reached.split(":", 1)[0]).get(
+                    reached)
+                if reached in privileged and len(chain) == 1:
+                    violation(f"{build}:{lineno}: //{library} lists the "
+                              f"privileged {label} in {edge_attr}, which "
+                              f"hands its headers to robot code that depends "
+                              f"on it; it belongs in implementation_deps "
+                              f"(RULES.md 2 / REQ-SAFE-27)")
+                elif reached in privileged:
+                    violation(f"{build}:{lineno}: //{library} reaches the "
+                              f"privileged //{reached} through {edge_attr} "
+                              f"({via} -> //{reached}), which hands its "
+                              f"headers to robot code that depends on it; it "
+                              f"belongs in "
+                              f"implementation_deps (RULES.md 2 / "
+                              f"REQ-SAFE-27)")
+                elif owner is not None:
+                    violation(f"{build}:{lineno}: //{library} hands robot "
+                              f"code //{reached}, a file of the privileged "
+                              f"//{owner}, through //{target}'s {edge_attr} "
+                              f"({via} -> //{reached}); a privileged "
+                              f"target's files are its own (RULES.md 2 / "
+                              f"REQ-SAFE-27)")
+                else:
+                    stack.append((reached, chain + (f"//{reached}",),
+                                  file_edge))
+    if not failures:
+        print(f"Public library deps check passed ({len(set(starts))} talOS "
+              f"targets robot code may depend on and the rules and files "
+              f"they reach)", file=out)
+    return failures
+
+
 def run_layer_mapping_checks(files, out=sys.stdout):
     """Fails closed if any tracked `BUILD` / `BUILD.bazel` file lives in an
     unmapped `talOS/<pkg>` package or an unmapped top-level root outside
-    `OUTSIDE_TALOS` (in a repository that owns `talOS/`)."""
+    `OUTSIDE_TALOS` and the in-tree robots (robot_roots) (in a repository that
+    owns `talOS/`)."""
     failures = 0
     has_talos_tree = any(path.startswith("talOS/") for path in files)
+    known_roots = KNOWN_TOP_LEVEL_BUILD_ROOTS | frozenset(robot_roots(files))
     checked = 0
     for path in sorted(files):
         base = os.path.basename(path)
@@ -2559,11 +3528,12 @@ def run_layer_mapping_checks(files, out=sys.stdout):
                       f"`{talos_pkg}` is not assigned to a layer in "
                       f"tools/check_layers.py (RULES.md 5 / REQ-CONTRACT-16)",
                       file=out)
-        elif has_talos_tree and root not in KNOWN_TOP_LEVEL_BUILD_ROOTS:
+        elif has_talos_tree and root not in known_roots:
             failures += 1
             print(f"VIOLATION {path}: unmapped top-level Bazel root `{root}/` "
                   f"is not covered by OUTSIDE_TALOS in tools/check_layers.py "
-                  f"(RULES.md 5 / REQ-CONTRACT-16)", file=out)
+                  f"and holds no {ROBOT_CONFIG} (RULES.md 5 / "
+                  f"REQ-CONTRACT-16)", file=out)
     if not failures:
         print(f"Layer package mapping check passed ({checked} BUILD file(s))",
               file=out)
@@ -2747,6 +3717,1084 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
     return failures
 
 
+# Robot Python reaches talOS only through the public `talos` API
+# (ARCHITECTURE.md "Allowed dependencies"; RULES.md 2 and 7). Where that
+# API is read from, and the C ABI header whose entry points robot code
+# never names.
+TALOS_PYTHON_PACKAGE = "talOS/python/talos/"
+NODE_API_HEADER = "talOS/node_api/node_api.h"
+# A string naming a private module or name under `talos` (an
+# importlib.import_module / __import__ / sys.modules literal), and the C
+# ABI's library, which robot code would load only to bypass the wrapper.
+PRIVATE_TALOS_STRING_RE = re.compile(r"\btalos(?:\.[A-Za-z0-9_]+)*\._")
+TALOS_LIBRARY_STRING = "libtalos_node"
+C_ABI_SYMBOL_RE = re.compile(r"\b(talos_[a-z0-9_]+)\s*\(")
+C_ABI_NAME_RE = re.compile(r"\btalos_[a-z0-9_]+\b")
+
+
+def talos_python_api(files, read):
+    """The names of the public `talos` modules that hand on the C ABI's
+    ctypes binding without a leading underscore: ({module: names}, [problem]),
+    or (None, []) when this repository holds no talOS/python/talos.
+
+    Each `talos/<name>.py` without a leading underscore is a public module
+    (`__init__.py` is `talos`). A name it binds by importing it from
+    `talos._abi` (`lib`, the loaded libtalos_node) is the private binding's,
+    unless its own `__all__` or talos' exports it (TalosError)."""
+    sources = sorted(path for path in files
+                     if path.startswith(TALOS_PYTHON_PACKAGE) and
+                     path.endswith(".py") and
+                     "/" not in path[len(TALOS_PYTHON_PACKAGE):])
+    if not sources:
+        return None, []
+    blocked, exported, problems = {}, {}, []
+    for path in sources:
+        stem = path[len(TALOS_PYTHON_PACKAGE):-len(".py")]
+        if stem.startswith("_") and stem != "__init__":
+            continue
+        module = "talos" if stem == "__init__" else f"talos.{stem}"
+        try:
+            tree = ast.parse(read(path).removeprefix("﻿"),
+                             filename=path)
+        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+            problems.append(f"{path}: cannot read or parse the talos API: "
+                            f"{exc}")
+            continue
+        names = set()
+        exported[module] = set()
+        for stmt in tree.body:
+            if (isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and
+                    stmt.module == "talos._abi"):
+                names.update(alias.asname or alias.name
+                             for alias in stmt.names)
+            elif (isinstance(stmt, ast.Assign) and
+                  any(isinstance(t, ast.Name) and t.id == "__all__"
+                      for t in stmt.targets)):
+                value = stmt.value
+                if not (isinstance(value, (ast.List, ast.Tuple)) and all(
+                        isinstance(e, ast.Constant) and
+                        isinstance(e.value, str) for e in value.elts)):
+                    problems.append(f"{path}: __all__ is not a literal list "
+                                    f"of strings")
+                    continue
+                exported[module] = {e.value for e in value.elts}
+        blocked[module] = names
+    for module, names in blocked.items():
+        names -= exported[module] | exported.get("talos", set())
+    return blocked, problems
+
+
+def c_abi_symbols(files, read):
+    """The C ABI's entry point names (NODE_API_HEADER), or an empty set when
+    this repository holds none."""
+    if NODE_API_HEADER not in files:
+        return frozenset()
+    try:
+        return frozenset(C_ABI_SYMBOL_RE.findall(read(NODE_API_HEADER)))
+    except (OSError, UnicodeDecodeError):
+        return frozenset()
+
+
+def scan_python_text(path, text, api, symbols=frozenset(), talos_names=None):
+    """RULES.md 2 / 7 violations in a robot Python file: a reach past the
+    public `talos` API into a private name (a leading underscore, or a
+    module's C ABI binding, `api` from talos_python_api; None: the leading
+    underscore rule alone) or around it to the C ABI (`symbols`), or into
+    talos state through an object (_scan_python_objects; `talos_names` from
+    talos_private_names)."""
+    violations = []
+
+    def refuse(node, detail):
+        violations.append(SourceViolation(path, getattr(node, "lineno", 1),
+                                          "python", detail))
+
+    try:
+        tree = ast.parse(text.removeprefix("﻿"), filename=path)
+    except SyntaxError as exc:
+        return [SourceViolation(path, exc.lineno or 1, "python",
+                                f"does not parse as Python ({exc.msg}), so "
+                                f"its imports cannot be checked (fail "
+                                f"closed)")]
+
+    def private(module, name):
+        """Why `name` of `module` is not public, or None."""
+        if name.startswith("_"):
+            return f"`{module}.{name}` is private (a leading underscore)"
+        if api is not None and name in api.get(module, ()):
+            return (f"`{module}.{name}` is talos._abi's C ABI binding, "
+                    f"which {module} only imports")
+        return None
+
+    def is_module(module):
+        return module == "talos" or (api is not None and module in api)
+
+    def resolve(node, module, segments):
+        """Follows `segments` from `module`; refuses a private one."""
+        for segment in segments:
+            if module is None:
+                if segment.startswith("_"):
+                    refuse(node, f"reaches `{segment}` of an object of the "
+                                 f"talos API, which is private")
+                    return None
+                continue
+            why = private(module, segment)
+            if why:
+                refuse(node, f"{why}: robot Python uses only the public "
+                             f"talos API")
+                return None
+            module = (f"{module}.{segment}" if is_module(
+                f"{module}.{segment}") else None)
+        return module
+
+    # Every name bound to a talos module, wherever it is bound.
+    bound = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if parts[0] != "talos":
+                    continue
+                module = resolve(node, "talos", parts[1:])
+                if alias.asname:
+                    if module is not None:
+                        bound[alias.asname] = module
+                else:
+                    bound["talos"] = "talos"
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            parts = (node.module or "").split(".")
+            if parts[0] != "talos":
+                continue
+            before = len(violations)
+            resolve(node, "talos", parts[1:])
+            if len(violations) > before:
+                continue
+            module = ".".join(parts)
+            for alias in node.names:
+                if alias.name == "*":
+                    if api is not None and module != "talos" and (
+                            module in api):
+                        # Without __all__, * also brings what it imports.
+                        refuse(node, f"`from {module} import *` brings in "
+                                     f"names it only imports; name what "
+                                     f"you use")
+                    continue
+                before = len(violations)
+                resolve(node, module, [alias.name])
+                if len(violations) == before:
+                    bound[alias.asname or alias.name] = (
+                        f"{module}.{alias.name}")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            chain = []
+            root = node
+            while isinstance(root, ast.Attribute):
+                chain.append(root.attr)
+                root = root.value
+            if node.attr in symbols:
+                refuse(node, f"names the C ABI entry point `{node.attr}`: "
+                             f"robot Python reaches the C ABI only through "
+                             f"the talos API")
+            if isinstance(root, ast.Name) and root.id in bound:
+                # Judge each chain once, from its outermost attribute.
+                parent_chain = getattr(node, "_talos_seen", False)
+                if not parent_chain:
+                    for inner in ast.walk(node):
+                        if isinstance(inner, ast.Attribute):
+                            inner._talos_seen = True
+                    resolve(node, bound[root.id], list(reversed(chain)))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in ("getattr", "hasattr", "delattr",
+                                "setattr") and node.args and isinstance(
+                                    node.args[0], ast.Name) and (
+                                        node.args[0].id in bound):
+                name = node.args[1] if len(node.args) > 1 else None
+                if isinstance(name, ast.Constant) and isinstance(
+                        name.value, str):
+                    resolve(node, bound[node.args[0].id], [name.value])
+                else:
+                    refuse(node, f"{node.func.id}() on a talos module with a "
+                                 f"computed name cannot be checked (fail "
+                                 f"closed)")
+            elif node.func.id in ("vars", "dir") and node.args and (
+                    isinstance(node.args[0], ast.Name) and
+                    node.args[0].id in bound):
+                refuse(node, f"{node.func.id}() of a talos module reaches "
+                             f"its private names")
+        elif isinstance(node, ast.Constant) and isinstance(node.value,
+                                                           (str, bytes)):
+            value = (node.value.decode("latin-1")
+                     if isinstance(node.value, bytes) else node.value)
+            if PRIVATE_TALOS_STRING_RE.search(value):
+                refuse(node, "names a private talos module or name in a "
+                             "string (a dynamic import of it)")
+            if TALOS_LIBRARY_STRING in value:
+                refuse(node, f"names {TALOS_LIBRARY_STRING}, the C ABI's "
+                             f"library: robot Python reaches it only "
+                             f"through the talos API")
+            for name in C_ABI_NAME_RE.findall(value):
+                if name in symbols:
+                    refuse(node, f"names the C ABI entry point `{name}` in "
+                                 f"a string (a symbol lookup of it)")
+        elif isinstance(node, ast.Name) and node.id in symbols:
+            refuse(node, f"names the C ABI entry point `{node.id}`")
+    talos_modules = {name for name, module in bound.items()
+                     if is_module(module)}
+    violations.extend(_scan_python_objects(path, tree, bound, talos_names,
+                                           talos_modules))
+    return violations
+
+
+# Attributes that hand over a module's or a frame's variables, whatever the
+# receiver: a function's globals (talos.devices' `lib` from any talos
+# method), its default values, a namespace's __dict__, a closure's cells, a
+# frame's globals and locals and the frames that lead to them. __class__,
+# __mro__, __bases__ and __module__ lead only to a class or a module's name;
+# reaching that module's state from there takes one of these, vars(),
+# inspect or sys.modules, which are refused.
+PYTHON_STATE_ATTRS = frozenset({
+    "__globals__", "__dict__", "__closure__", "__builtins__",
+    "__defaults__", "__kwdefaults__",
+    "cell_contents", "f_globals", "f_locals", "f_builtins", "f_back",
+    "gi_frame", "cr_frame", "ag_frame", "tb_frame",
+})
+# Methods that read or write an attribute by a name passed at run time, or
+# hand over an object's fields as a value (`__getstate__` is its __dict__),
+# whatever the receiver (`object.__getattribute__(obj, "_handle")`); and
+# what binds a function to another object or lists every class
+# (`__get__`, a bound method's or builtin's `__self__`, which for a builtin
+# is the builtins module, `__subclasses__`).
+PYTHON_REFLECTION_ATTRS = frozenset({
+    "__getattribute__", "__getattr__", "__setattr__", "__delattr__",
+    "__getstate__", "__setstate__", "__reduce__", "__reduce_ex__",
+    "__get__", "__self__", "__subclasses__",
+})
+# Builtins that run code or hand over a namespace under names the scan
+# cannot follow: refused wherever robot Python names them (unless the file
+# binds the name itself).
+PYTHON_REFUSED_BUILTINS = frozenset({
+    "eval", "exec", "compile", "globals", "locals", "vars",
+    "__builtins__", "__loader__", "__spec__",
+})
+# Callables whose arguments name what they reach: judged where called, and
+# refused as a value (an alias, a functools.partial, a map), since the call
+# made through the value cannot be seen.
+PYTHON_DIRECT_CALLS = frozenset({
+    "getattr", "hasattr", "setattr", "delattr", "__import__",
+    "importlib.import_module", "operator.attrgetter", "operator.methodcaller",
+})
+GETATTR_BUILTINS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
+# Modules robot Python never imports: they load or run code by a name the
+# scan cannot follow, hand over the builtins, or read and write the
+# process's memory (ctypes and cffi reach any object's fields and every
+# loaded symbol, libtalos_node's C ABI among them; a native library is a
+# C++ node's).
+PYTHON_REFUSED_MODULES = frozenset({
+    "_ctypes", "builtins", "cffi", "code", "codeop", "ctypes", "imp",
+    "importlib.abc", "importlib.machinery", "importlib.util", "pkgutil",
+    "runpy", "zipimport",
+})
+# Modules some of whose members reach other objects' state: used only as
+# `module.member` (never as a value or by `import *`, which would hide the
+# member), and these members refused. importlib keeps only IMPORTLIB_MEMBERS.
+INSPECT_STATE_FUNCTIONS = frozenset({
+    "currentframe", "getattr_static", "getclosurevars", "getinnerframes",
+    "getmembers", "getmembers_static", "getmodule", "getouterframes",
+    "stack", "trace",
+})
+REFLECTIVE_MODULE_MEMBERS = {
+    # The collector's object walks: every live object, or what one holds.
+    "gc": frozenset({"garbage", "get_objects", "get_referents",
+                     "get_referrers"}),
+    # inspect functions that return a module, an object's members (private
+    # ones included), a function's globals or frames.
+    "inspect": INSPECT_STATE_FUNCTIONS,
+    "importlib": frozenset(),
+    "operator": frozenset(),
+    # A Formatter reads a field's attributes as str.format does, from a
+    # format string the scan does not see.
+    "string": frozenset({"Formatter"}),
+    "sys": frozenset(),
+    # Binds a function to any object as its self.
+    "types": frozenset({"MethodType"}),
+}
+IMPORTLIB_MEMBERS = frozenset({
+    "import_module", "invalidate_caches", "metadata", "reload", "resources",
+})
+# A str.format replacement field that reads a private or dunder attribute
+# (`"{0._handle}".format(motor)`).
+PRIVATE_FORMAT_FIELD_RE = re.compile(r"\{[^{}!:]*\._")
+
+
+def talos_private_names(files, read):
+    """Every private name (a leading underscore, not a dunder) the talos
+    package uses as an attribute, a definition, a variable or a string, with
+    each class's `__x` also as its mangled `_<Class>__x`: the names a robot
+    class extending a talos class must not use, since they may be the base
+    class's own. None when this repository holds no talOS/python/talos or a
+    file of it cannot be read (fail closed: every private name is then
+    refused in such a class)."""
+    sources = sorted(path for path in files
+                     if path.startswith(TALOS_PYTHON_PACKAGE) and
+                     path.endswith(".py") and
+                     "/" not in path[len(TALOS_PYTHON_PACKAGE):])
+    if not sources:
+        return None
+    names = set()
+    for path in sources:
+        try:
+            tree = ast.parse(read(path).removeprefix("﻿"),
+                             filename=path)
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            return None
+        for cls in ast.walk(tree):
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            for node in ast.walk(cls):
+                attr = node.attr if isinstance(node, ast.Attribute) else None
+                if attr and attr.startswith("__") and not attr.endswith("__"):
+                    names.add(f"_{cls.name.lstrip('_')}{attr}")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                names.add(node.attr)
+            elif isinstance(node, ast.Name):
+                names.add(node.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                   ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, ast.Constant) and isinstance(node.value,
+                                                               str):
+                names.add(node.value)
+    return frozenset(name for name in names
+                     if name.isidentifier() and name.startswith("_") and
+                     not (name.startswith("__") and name.endswith("__")))
+
+
+def _scan_python_objects(path, tree, bound, talos_names=None,
+                         talos_modules=frozenset()):
+    """The reaches into talos state that go through an object rather than
+    a name bound to a talos module (scan_python_text's second pass). What it
+    cannot follow (a name, a module or a call it cannot see through) is
+    refused, not passed; `talos_names` is talos_private_names', and
+    `talos_modules` the names bound to a talos module."""
+    violations = []
+
+    def refuse(node, detail):
+        violations.append(SourceViolation(path, getattr(node, "lineno", 1),
+                                          "python", detail))
+
+    parents = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+
+    def method_of(function):
+        """The class whose instances (or, for a classmethod, itself) a
+        function receives as its first argument: one defined in that class's
+        body and not a staticmethod. None otherwise."""
+        cls = parents.get(function)
+        if not isinstance(cls, ast.ClassDef) or not isinstance(
+                function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return None
+        if any(isinstance(d, ast.Name) and d.id == "staticmethod"
+               for d in function.decorator_list):
+            return None
+        return cls
+
+    def self_class(name_node):
+        """The class a `self` or `cls` name is the receiver of: the method
+        binding it as its first argument. None, not the file's own object,
+        when a lambda, a function outside a class body, a staticmethod or a
+        later argument binds it, or nothing does."""
+        node = name_node
+        while node in parents:
+            node = parents[node]
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                     ast.Lambda)):
+                continue
+            args = node.args
+            if name_node.id not in [
+                    a.arg for a in (args.posonlyargs + args.args +
+                                    args.kwonlyargs +
+                                    [a for a in (args.vararg, args.kwarg)
+                                     if a])]:
+                continue
+            first = (args.posonlyargs + args.args)[:1]
+            if first and first[0].arg == name_node.id:
+                return method_of(node)
+            return None
+        return None
+
+    def root(expr):
+        """The Name or `self.attr` an expression's value is part of: ('name',
+        id), ('self', attr), or None."""
+        while isinstance(expr, (ast.Attribute, ast.Subscript, ast.Starred)):
+            if (isinstance(expr, ast.Attribute) and
+                    isinstance(expr.value, ast.Name) and
+                    expr.value.id in ("self", "cls")):
+                return ("self", expr.attr)
+            expr = expr.value
+        if isinstance(expr, ast.Name) and expr.id not in ("self", "cls"):
+            return ("name", expr.id)
+        return None
+
+    # Where each name and each self/cls attribute gets its value in this
+    # file. A function parameter (but self or cls) is the caller's object.
+    # `stashed` holds what a call may have stored in one (keyed by root()).
+    # `attributes` holds every value an attribute of that name is given,
+    # on any object or in a class body.
+    params, values, self_values, modules = set(), {}, {}, {}
+    functions, classes, matches, stashed = {}, {}, [], {}
+    attributes = {}
+    star_talos = False
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.Lambda)):
+            args = node.args
+            for arg in (args.posonlyargs + args.args + args.kwonlyargs +
+                        [a for a in (args.vararg, args.kwarg) if a]):
+                if arg.arg not in ("self", "cls"):
+                    params.add(arg.arg)
+            if not isinstance(node, ast.Lambda):
+                functions.setdefault(node.name, []).append(node)
+        elif isinstance(node, ast.ClassDef):
+            classes.setdefault(node.name, []).append(node)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                modules[name] = alias.name if alias.asname else name
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            for alias in node.names:
+                if alias.name == "*" and (node.module or "").split(
+                        ".")[0] == "talos":
+                    star_talos = True
+                elif node.module in REFLECTIVE_MODULE_MEMBERS:
+                    modules[alias.asname or alias.name] = (
+                        f"{node.module}.{alias.name}")
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            # The exception, with its traceback, is not the file's.
+            values.setdefault(node.name, []).append(None)
+        elif isinstance(node, ast.Match):
+            matches.append(node)
+        elif isinstance(node, ast.Call):
+            # A call may store any argument in its receiver or in another
+            # argument (`box.append(motor)`, `keep(box, motor)`).
+            items = list(node.args) + [k.value for k in node.keywords]
+            keys = [root(item) for item in items]
+            if isinstance(node.func, ast.Attribute):
+                keys.append(root(node.func.value))
+            for key in set(k for k in keys if k is not None):
+                if key[0] == "name" and key[1] in bound:
+                    continue
+                stashed.setdefault(key, []).extend(
+                    item for item in items if root(item) != key)
+        targets, value = [], None
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            value = node.value
+            targets = (node.targets if isinstance(node, ast.Assign)
+                       else [node.target])
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            targets, value = [node.target], node.iter
+        elif isinstance(node, ast.withitem) and node.optional_vars:
+            targets, value = [node.optional_vars], node.context_expr
+        elif isinstance(node, ast.NamedExpr):
+            targets, value = [node.target], node.value
+        in_class_body = isinstance(parents.get(node), ast.ClassDef)
+        for target in targets:
+            for sub in ast.walk(target):
+                if isinstance(sub, ast.Name):
+                    values.setdefault(sub.id, []).append(value)
+                    if in_class_body:
+                        attributes.setdefault(sub.id, []).append(value)
+                elif isinstance(sub, ast.Attribute):
+                    attributes.setdefault(sub.attr, []).append(value)
+                    if (isinstance(sub.value, ast.Name) and
+                            sub.value.id in ("self", "cls")):
+                        self_values.setdefault(sub.attr, []).append(value)
+    # A match statement's captures are its subject, or part of it.
+    for match in matches:
+        for case in match.cases:
+            for sub in ast.walk(case.pattern):
+                for name in (getattr(sub, "name", None),
+                             getattr(sub, "rest", None)):
+                    if isinstance(name, str):
+                        values.setdefault(name, []).append(match.subject)
+
+    file_bound = (set(values) | params | set(functions) | set(classes) |
+                  set(modules) | set(bound))
+
+    def qualname(expr):
+        """The dotted name of a builtin the file does not rebind, of an
+        imported module, or of a member reached from one; else None."""
+        if isinstance(expr, ast.Name):
+            if expr.id in modules:
+                return modules[expr.id]
+            return None if expr.id in file_bound else expr.id
+        if isinstance(expr, ast.Attribute) and isinstance(
+                expr.value, (ast.Name, ast.Attribute)):
+            inner = expr.value
+            if isinstance(inner, ast.Name) and inner.id not in modules:
+                return None
+            base = qualname(inner)
+            return f"{base}.{expr.attr}" if base else None
+        return None
+
+    own_attrs, self_classes = {}, {}
+
+    def class_attrs(cls):
+        """The attributes a class assigns itself: on self or cls in its
+        methods, or in its body."""
+        if id(cls) not in own_attrs:
+            names = set()
+            for node in ast.walk(cls):
+                if (isinstance(node, ast.Attribute) and
+                        isinstance(node.ctx, (ast.Store, ast.Del)) and
+                        isinstance(node.value, ast.Name) and
+                        node.value.id in ("self", "cls") and
+                        receiver_class(node.value) is cls):
+                    names.add(node.attr)
+            for stmt in cls.body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                     ast.ClassDef)):
+                    names.add(stmt.name)
+                for target in (stmt.targets if isinstance(stmt, ast.Assign)
+                               else [getattr(stmt, "target", None)]):
+                    for sub in ast.walk(target) if target else ():
+                        if isinstance(sub, ast.Name):
+                            names.add(sub.id)
+            own_attrs[id(cls)] = names
+        return own_attrs[id(cls)]
+
+    def receiver_class(name_node):
+        if id(name_node) not in self_classes:
+            self_classes[id(name_node)] = self_class(name_node)
+        return self_classes[id(name_node)]
+
+    # What may hold an object this file did not make, as the least fixpoint
+    # over keys: ("name", n) for a name (with a function's results and a
+    # class's bases), ("self", a) for a self/cls attribute and ("attr", a)
+    # for any attribute of that name. A key is tainted when one of its
+    # values may be foreign under the taint found so far.
+    sources = {}
+    for name, items in values.items():
+        sources.setdefault(("name", name), []).extend(items)
+    for key, items in stashed.items():
+        sources.setdefault(key, []).extend(items)
+    for name, items in self_values.items():
+        sources.setdefault(("self", name), []).extend(items)
+    for name, items in attributes.items():
+        sources.setdefault(("attr", name), []).extend(items)
+    for name, nodes in functions.items():
+        for function in nodes:
+            sources.setdefault(("name", name), []).extend(
+                [inner.value for inner in ast.walk(function)
+                 if isinstance(inner, (ast.Return, ast.Yield,
+                                       ast.YieldFrom)) and
+                 inner.value is not None] + function.decorator_list)
+    # ("class", n): a class that may extend talos (its bases, metaclass or
+    # decorators), whose instances, the class itself included, are then
+    # talos objects.
+    for name, nodes in classes.items():
+        for cls in nodes:
+            bases = (cls.bases + [k.value for k in cls.keywords] +
+                     cls.decorator_list)
+            sources.setdefault(("class", name), []).extend(bases)
+            sources.setdefault(("name", name), []).extend(bases)
+    known = set(values) | set(functions) | set(classes) | set(modules) | {
+        key[1] for key in stashed if key[0] == "name"}
+
+    def may_be_foreign(expr, tainted):
+        """Whether `expr` may be an object this file did not make, given the
+        tainted keys: one from talos, a parameter, an exception, `super()`,
+        self outside a method or in a class that extends talos, an unknown
+        name under `from talos import *`, or a tainted key's value."""
+        skip = set()
+        for sub in ast.walk(expr):
+            if id(sub) in skip:
+                continue
+            if isinstance(sub, ast.Attribute) and isinstance(
+                    sub.value, ast.Name) and sub.value.id in ("self", "cls"):
+                skip.add(id(sub.value))
+                cls = receiver_class(sub.value)
+                if cls is None or (("class", cls.name) in tainted and
+                                   sub.attr not in class_attrs(cls)):
+                    return True
+                if sub.attr not in self_values or (
+                        ("self", sub.attr) in tainted):
+                    return True
+            elif isinstance(sub, ast.Attribute):
+                # x.name may be what the file gave any x.name.
+                if ("attr", sub.attr) in tainted:
+                    return True
+            elif isinstance(sub, ast.Call) and qualname(
+                    sub.func) in GETATTR_BUILTINS:
+                # getattr(x, "name") is x.name; a computed name may be any.
+                name = sub.args[1] if len(sub.args) > 1 else None
+                if not (isinstance(name, ast.Constant) and
+                        isinstance(name.value, str)):
+                    return True
+                if may_be_foreign(ast.Attribute(
+                        value=sub.args[0], attr=name.value,
+                        ctx=ast.Load()), tainted):
+                    return True
+                skip.update(id(n) for n in ast.walk(sub))
+            elif isinstance(sub, ast.Name):
+                if sub.id in ("self", "cls"):
+                    cls = receiver_class(sub)
+                    if cls is None or ("class", cls.name) in tainted:
+                        return True
+                    continue
+                if sub.id in bound or sub.id in params:
+                    return True
+                if sub.id == "super" and sub.id not in file_bound:
+                    return True
+                if ("name", sub.id) in tainted:
+                    return True
+                if sub.id not in known and star_talos:
+                    return True
+        return False
+
+    tainted, changed = set(), True
+    while changed:
+        changed = False
+        for key, items in sources.items():
+            if key not in tainted and any(
+                    item is None or may_be_foreign(item, tainted)
+                    for item in items):
+                tainted.add(key)
+                changed = True
+
+    def extends_talos(cls):
+        """Whether a class may extend a talos class: a base (or decorator,
+        or metaclass) that may be one."""
+        return ("class", cls.name) in tainted
+
+    def foreign_self(name_node):
+        """Whether a `self` or `cls` may be an object this file did not
+        make: not a method's receiver, or one of a class extending talos."""
+        cls = receiver_class(name_node)
+        return cls is None or extends_talos(cls)
+
+    def foreign(expr):
+        return may_be_foreign(expr, tainted)
+
+    def message_fields(expr):
+        """Whether `expr` is a name whose every value iterates a talos
+        message type's `fields` (talos.message_type(M).fields), which name
+        its schema's fields: a message type no call is given (a setattr
+        could change its fields). A str cannot be changed, so what a call
+        stores in the name itself does not matter. A name a comprehension
+        around `expr` binds takes its values from there alone (its own
+        scope); any other from every binding in the file."""
+        def message_type(e, seen=frozenset()):
+            if isinstance(e, ast.Name) and e.id not in params and (
+                    e.id not in seen and values.get(e.id) and
+                    ("name", e.id) not in stashed):
+                return all(v is not None and message_type(v, seen | {e.id})
+                           for v in values[e.id])
+            if not isinstance(e, ast.Call):
+                return False
+            func = e.func
+            if isinstance(func, ast.Name):
+                return bound.get(func.id) == "talos.message_type"
+            return (isinstance(func, ast.Attribute) and
+                    func.attr == "message_type" and
+                    isinstance(func.value, ast.Name) and
+                    bound.get(func.value.id) == "talos")
+        if not isinstance(expr, ast.Name) or expr.id in params:
+            return False
+        bindings = values.get(expr.id)
+        scope = expr
+        while scope in parents:
+            scope = parents[scope]
+            if isinstance(scope, (ast.ListComp, ast.SetComp, ast.DictComp,
+                                  ast.GeneratorExp)):
+                # An unpacked target splits a field name: not proven.
+                binds = [g.iter if isinstance(g.target, ast.Name) else None
+                         for g in scope.generators
+                         if any(isinstance(t, ast.Name) and t.id == expr.id
+                                for t in ast.walk(g.target))]
+                if binds:
+                    bindings = binds
+                    break
+            elif isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                    ast.Lambda, ast.ClassDef)):
+                break
+        return bool(bindings) and all(
+            isinstance(v, ast.Attribute) and v.attr == "fields" and
+            message_type(v.value) for v in bindings)
+
+    # The file's methods that take an instance as self (not static or class
+    # methods), and class-body names bound to one: reached through their
+    # class, they run with whatever object the caller passes as self.
+    plain_methods = set()
+    for fn in (f for fs in functions.values() for f in fs):
+        if method_of(fn) is not None and not any(
+                isinstance(d, ast.Name) and d.id == "classmethod"
+                for d in fn.decorator_list):
+            plain_methods.add(fn.name)
+    for cls_nodes in classes.values():
+        for cls in cls_nodes:
+            for stmt in cls.body:
+                if isinstance(stmt, ast.Assign) and any(
+                        isinstance(n, ast.Name) and n.id in plain_methods
+                        for n in ast.walk(stmt.value)):
+                    plain_methods.update(t.id for t in stmt.targets
+                                         if isinstance(t, ast.Name))
+
+    def may_be_class(expr, class_like=None):
+        """Whether `expr` may be a class of this file, rather than an
+        instance: its name (not called), `type(x)`, `x.__class__`, `cls`, or
+        a name or function result whose values may be one (`class_like`, the
+        names found to, as a least fixpoint)."""
+        if class_like is None:
+            class_like = class_names
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Attribute) and sub.attr == "__class__":
+                return True
+            if isinstance(sub, ast.Call) and qualname(sub.func) == "type":
+                return True
+            if not isinstance(sub, ast.Name):
+                continue
+            if sub.id == "cls":  # a classmethod's receiver is a class
+                return True
+            parent = parents.get(sub)
+            called = isinstance(parent, ast.Call) and parent.func is sub
+            if sub.id in classes and not called:
+                return True
+            if sub.id in class_like and (not called or sub.id in functions):
+                return True
+        return False
+
+    class_sources = {}
+    for name, items in values.items():
+        class_sources.setdefault(name, []).extend(
+            v for v in items if v is not None)
+    for name, nodes in functions.items():
+        class_sources.setdefault(name, []).extend(
+            r.value for f in nodes for r in ast.walk(f)
+            if isinstance(r, (ast.Return, ast.Yield)) and r.value is not None)
+    class_names, changed = set(), True
+    while changed:
+        changed = False
+        for name, items in class_sources.items():
+            if name not in class_names and any(
+                    may_be_class(v, class_names) for v in items):
+                class_names.add(name)
+                changed = True
+
+    def judge_attribute(node, receiver, name, store=False, call=None):
+        """Judges `receiver.name` (an attribute, or getattr with a literal
+        name); `call` is the call `node` is the function of, if any."""
+        if name in PYTHON_STATE_ATTRS:
+            refuse(node, f"reads `{name}`, which hands over a module's or "
+                         f"frame's variables (talos' private ones included)")
+            return
+        if name in PYTHON_REFLECTION_ATTRS:
+            refuse(node, f"uses `{name}`, which reads or writes an object's "
+                         f"fields by a name the scan cannot follow")
+            return
+        if name == "__class__" and store:
+            refuse(node, "assigns `__class__`, which gives an object (a talos "
+                         "one included) another class's methods")
+            return
+        if name in plain_methods and may_be_class(receiver):
+            first = call.args[0] if call is not None and call.args else None
+            if not (isinstance(first, ast.Name) and
+                    first.id in ("self", "cls") and
+                    not foreign_self(first)):
+                refuse(node, f"reaches the method `{name}` through its class "
+                             f"other than as `{name}(self, ...)`, so it may "
+                             f"run with any object (a talos one included) "
+                             f"as self")
+                return
+        if not name.startswith("_") or name.startswith("__"):
+            return
+        if isinstance(receiver, ast.Name) and receiver.id in ("self",
+                                                              "cls"):
+            cls = self_class(receiver)
+            if cls is None:
+                refuse(node, f"reaches `{name}` of a `{receiver.id}` that is "
+                             f"not a method's own receiver, so it may be any "
+                             f"object (a talos one included)")
+                return
+            if not extends_talos(cls):
+                return
+            if talos_names is None or name in talos_names:
+                refuse(node, f"uses `{name}` in a class that extends a talos "
+                             f"class, where it may be the base class's "
+                             f"private field: robot Python uses only the "
+                             f"public talos API (rename it)")
+            elif not store and name not in class_attrs(cls):
+                refuse(node, f"reads `{name}`, which this class never assigns "
+                             f"and so inherits from the talos class it "
+                             f"extends: robot Python uses only the public "
+                             f"talos API")
+            return
+        if isinstance(receiver, ast.Name) and receiver.id in bound:
+            return
+        if foreign(receiver):
+            refuse(node, f"reaches `{name}` of an object this file did not "
+                         f"make (a talos object, a parameter or one it "
+                         f"stores): robot Python uses only the public talos "
+                         f"API")
+
+    def literal(node):
+        return (node.value if isinstance(node, ast.Constant) and
+                isinstance(node.value, str) else None)
+
+    def judge_module(node, full):
+        """Refuses a module imported by name at run time that robot Python
+        must not reach that way."""
+        parts = full.split(".")
+        if parts[0] == "talos" and any(p.startswith("_") for p in parts):
+            refuse(node, f"imports `{full}`, which is private: robot Python "
+                         f"uses only the public talos API")
+        elif parts[0] == "talos":
+            refuse(node, f"imports the talos module `{full}` by a name at run "
+                         f"time, whose attributes the check cannot follow: "
+                         f"use an import statement")
+        elif full in PYTHON_REFUSED_MODULES or (
+                parts[0] in REFLECTIVE_MODULE_MEMBERS):
+            refuse(node, f"imports `{full}` by a name at run time, which "
+                         f"hides what it reaches")
+
+    def judge_import(node, full):
+        if full in PYTHON_REFUSED_MODULES or full.split(".")[0] in (
+                PYTHON_REFUSED_MODULES):
+            refuse(node, f"imports `{full}`, which loads or runs code by a "
+                         f"name the scan cannot follow")
+
+    def judge_member(node, full):
+        """Refuses a member of a reflective module that reaches state
+        (`full` is `module.member`)."""
+        module, _, member = full.partition(".")
+        if module == "importlib" and member not in IMPORTLIB_MEMBERS:
+            refuse(node, f"uses `importlib.{member}`, which loads code by a "
+                         f"name the scan cannot follow")
+        elif member in REFLECTIVE_MODULE_MEMBERS.get(module, ()):
+            refuse(node, f"uses {module}.{member}, which reaches modules, "
+                         f"members, frames or memory (talos' private state "
+                         f"included)")
+
+    # sys.modules read by a literal name: what `import name` gives anyway.
+    literal_modules = {id(node.value): node for node in ast.walk(tree)
+                       if isinstance(node, ast.Subscript) and
+                       literal(node.slice) is not None}
+    for node in ast.walk(tree):
+        parent = parents.get(node)
+        called = isinstance(parent, ast.Call) and parent.func is node
+        if isinstance(node, ast.Attribute):
+            judge_attribute(node, node.value, node.attr,
+                            store=not isinstance(node.ctx, ast.Load),
+                            call=parent if called else None)
+            base = node.value
+            while isinstance(base, ast.Attribute):
+                base = base.value
+            if not isinstance(node.ctx, ast.Load) and isinstance(
+                    base, ast.Name) and base.id in bound:
+                refuse(node, f"assigns `{node.attr}` on a talos module or "
+                             f"class, which changes what talos runs")
+            if node.attr == "from_address":
+                refuse(node, "uses from_address, which reads any object's "
+                             "memory (a ctypes type another module hands "
+                             "on)")
+            full = qualname(node)
+            if full and "." in full:
+                if full.count(".") == 1:  # the outer attributes repeat it
+                    judge_member(node, full)
+                if full in PYTHON_DIRECT_CALLS and not called:
+                    refuse(node, f"uses `{full}` as a value, which hides the "
+                                 f"name it reaches: call it directly")
+            if node.attr in ("format", "format_map"):
+                # A format field reads attributes of its arguments.
+                text = literal(node.value)
+                if text is None:
+                    refuse(node, f"calls `{node.attr}` on a format string "
+                                 f"that is not a literal, whose fields the "
+                                 f"scan cannot read (fail closed)")
+                elif PRIVATE_FORMAT_FIELD_RE.search(text):
+                    refuse(node, "a format field reads a private or dunder "
+                                 "attribute (`{0._name}`), which the scan "
+                                 "cannot follow to its object")
+            if (node.attr == "modules" and isinstance(node.value, ast.Name)
+                    and modules.get(node.value.id) == "sys"):
+                if id(node) not in literal_modules:
+                    refuse(node, "uses sys.modules other than by a literal "
+                                 "name, which can reach a talos module's "
+                                 "private state")
+                else:
+                    judge_module(node, literal(
+                        literal_modules[id(node)].slice))
+        elif isinstance(node, ast.Name):
+            full = qualname(node)
+            if node.id in talos_modules and node.id not in params and (
+                    isinstance(node.ctx, ast.Load)) and not (
+                    isinstance(parent, ast.Attribute) and
+                    parent.value is node) and not (
+                        isinstance(parent, ast.Call) and
+                        qualname(parent.func) in GETATTR_BUILTINS and
+                        parent.args and parent.args[0] is node):
+                # Its attributes are judged only as `talos.name`.
+                refuse(node, f"uses the talos module `{node.id}` as a value, "
+                             f"whose attributes (its C ABI binding among "
+                             f"them) the check then cannot follow")
+            if full in PYTHON_REFUSED_BUILTINS:
+                refuse(node, f"uses `{full}`, which runs code or hands over "
+                             f"a namespace under names the scan cannot "
+                             f"follow ({full}() is refused in robot Python)")
+            elif full in PYTHON_DIRECT_CALLS and not called:
+                refuse(node, f"uses `{full}` as a value, which hides the name "
+                             f"it reaches: call it directly")
+            elif (node.id in modules and full in REFLECTIVE_MODULE_MEMBERS
+                  and not (isinstance(parent, ast.Attribute) and
+                           parent.value is node)):
+                refuse(node, f"uses the `{full}` module as a value, which "
+                             f"hides the member it reaches")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                judge_import(node, alias.name)
+                if alias.name.startswith("importlib.") and (
+                        alias.name not in PYTHON_REFUSED_MODULES):
+                    judge_member(node, ".".join(alias.name.split(".")[:2]))
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            module = node.module or ""
+            judge_import(node, module)
+            if module == "sys" and any(a.name == "modules"
+                                       for a in node.names):
+                refuse(node, "imports sys.modules, which can reach a talos "
+                             "module's private state")
+            for alias in node.names:
+                if alias.name == "*" and module.split(".")[0] in (
+                        REFLECTIVE_MODULE_MEMBERS):
+                    refuse(node, f"`from {module} import *` hides which of "
+                                 f"its members reach other objects' state: "
+                                 f"name what you use")
+                elif module in REFLECTIVE_MODULE_MEMBERS:
+                    judge_member(node, f"{module}.{alias.name}")
+        elif isinstance(node, ast.MatchClass):
+            subject = node
+            while subject in parents and not isinstance(subject, ast.Match):
+                subject = parents[subject]
+            for attr in node.kwd_attrs:
+                judge_attribute(node, getattr(subject, "subject", node), attr)
+        elif isinstance(node, ast.Call):
+            name = qualname(node.func)
+            if name in GETATTR_BUILTINS and len(node.args) > 1:
+                field = literal(node.args[1])
+                receiver = node.args[0]
+                if field is not None:
+                    judge_attribute(node, receiver, field,
+                                    store=name in ("setattr", "delattr"))
+                elif message_fields(node.args[1]):
+                    pass
+                elif (isinstance(receiver, ast.Name) and
+                      receiver.id in bound):
+                    pass  # scan_python_text's first pass refuses it
+                elif foreign(receiver):
+                    refuse(node, f"{name}() with a computed name on an object "
+                                 f"this file did not make cannot be checked "
+                                 f"(fail closed)")
+            elif name in ("operator.attrgetter", "operator.methodcaller"):
+                names = (node.args if name == "operator.attrgetter"
+                         else node.args[:1])
+                for arg in names:
+                    text = literal(arg)
+                    if text is None or any(
+                            part.startswith("_") or
+                            part in PYTHON_STATE_ATTRS
+                            for part in text.split(".")):
+                        refuse(node, f"{name}() of a computed, private or "
+                                     f"dunder name reaches what the scan "
+                                     f"cannot follow")
+                        break
+            elif name == "importlib.import_module":
+                package = next((k.value for k in node.keywords
+                                if k.arg == "package"), None)
+                if package is None and len(node.args) > 1:
+                    package = node.args[1]
+                target = literal(node.args[0]) if node.args else None
+                if target is None:
+                    refuse(node, "imports a computed module name, which "
+                                 "cannot be checked (fail closed)")
+                elif target.startswith("."):
+                    base = literal(package) if package is not None else None
+                    if base is None:
+                        refuse(node, "imports a relative name against a "
+                                     "package that cannot be checked (fail "
+                                     "closed)")
+                    else:
+                        level = len(target) - len(target.lstrip("."))
+                        parts = base.split(".")
+                        parts = parts[:len(parts) - (level - 1)]
+                        judge_module(node, ".".join(
+                            parts + [target.lstrip(".")]))
+                else:
+                    judge_module(node, target)
+            elif name == "__import__" and node.args:
+                target = literal(node.args[0])
+                fromlist = next((k.value for k in node.keywords
+                                 if k.arg == "fromlist"), None)
+                if fromlist is None and len(node.args) > 3:
+                    fromlist = node.args[3]
+                if target is None:
+                    refuse(node, "imports a computed module name, which "
+                                 "cannot be checked (fail closed)")
+                    continue
+                judge_module(node, target)
+                if isinstance(fromlist, (ast.List, ast.Tuple)):
+                    for item in fromlist.elts:
+                        if literal(item) is not None:
+                            judge_module(node, f"{target}.{literal(item)}")
+    return violations
+
+
+def run_python_checks(files, read, out=sys.stdout, is_symlink=None):
+    """Scans every tracked `.py` file in the robot trees the C++ scan reads
+    (_is_in_scanned_tree; their tests included, which have talos.testing
+    and talos.parity) for a reach past the public `talos` API (RULES.md 2
+    and 7). A robot package named `talos` (a vendored copy that
+    would shadow it) is refused. Symlinks are the C++ scan's to report.
+    Returns the failure count."""
+    failures = 0
+    api, problems = talos_python_api(files, read)
+    for problem in problems:
+        failures += 1
+        print(f"VIOLATION {problem} (fail closed)", file=out)
+    symbols = c_abi_symbols(files, read)
+    talos_names = talos_private_names(files, read)
+    scanned = 0
+    for path in sorted(files):
+        if not path.endswith(".py") or not _is_in_scanned_tree(path):
+            continue
+        if is_symlink is not None and is_symlink(path):
+            continue
+        scanned += 1
+        parts = path.split("/")
+        if "talos" in parts[:-1] or parts[-1] == "talos.py":
+            failures += 1
+            print(f"VIOLATION {path}: a robot module named `talos` shadows "
+                  f"the framework's (RULES.md 7 / REQ-CONTRACT-15)",
+                  file=out)
+        try:
+            text = read(path)
+        except (OSError, UnicodeDecodeError) as exc:
+            failures += 1
+            print(f"VIOLATION {path}: cannot read Python file: {exc} (fail "
+                  f"closed)", file=out)
+            continue
+        for violation in scan_python_text(path, text, api, symbols,
+                                          talos_names):
+            failures += 1
+            print(f"VIOLATION {violation.path}:{violation.line}: "
+                  f"{violation.detail} (RULES.md 2 / REQ-CONTRACT-15)",
+                  file=out)
+    if not failures:
+        print(f"Python talos API check passed ({scanned} robot Python "
+              f"file(s))", file=out)
+    return failures
+
+
 def tracked_files():
     """Returns tracked files from git; fails closed on error or empty index."""
     proc = subprocess.run(
@@ -2780,11 +4828,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     failures = 0
-    if not args.source_only:
-        failures += run(Bazel())
     files = tracked_files()
+    if not args.source_only:
+        robots = robot_roots(files)
+        failures += run(Bazel(robots), robots=robots)
     failures += run_layer_mapping_checks(files)
+    failures += run_public_library_deps_checks(files, read_source_file)
     failures += run_source_checks(
+        files, read_source_file, is_symlink=_has_symlink_component)
+    failures += run_python_checks(
         files, read_source_file, is_symlink=_has_symlink_component)
     failures += run_mujoco_checks(
         files, read_source_file, is_symlink=_has_symlink_component)

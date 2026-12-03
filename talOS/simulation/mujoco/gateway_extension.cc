@@ -27,6 +27,7 @@
 #include "talOS/hardware/sim_rings.h"
 #include "talOS/simulation/mujoco/fields/rebuilt_2026/rules.h"
 #include "talOS/simulation/mujoco/scripted_shooter.h"
+#include "talOS/simulation/plant_clock.h"
 
 namespace talos::simulation::mujoco {
 
@@ -164,7 +165,7 @@ void MujocoGatewayExtension::Configure(
   // references), and commit only once every check and publisher succeeds.
   std::vector<std::unique_ptr<WorldRules>> new_rules;
   std::unique_ptr<GameRules> new_game;
-  const ScriptedShooters* new_shooters = nullptr;
+  ScriptedShooters* new_shooters = nullptr;
   std::unique_ptr<MujocoPlant> new_plant =
       MakePlant(PlantModel{.field_xml = field_xml,
                            .robot_xml = model.robot_model,
@@ -302,16 +303,13 @@ void MujocoGatewayExtension::Configure(
 
 void MujocoGatewayExtension::ReportClock(std::string_view why) {
   if (options_.log == nullptr || backend_ == nullptr) return;
-  const auto& time = backend_->plant_time();
+  std::array<char, 96> clock{};
+  FormatPlantClock(clock, backend_->plant_time());
   char line[256];
   const char* ptr = why.empty() ? "" : why.data();
   const int len = static_cast<int>(std::min(why.size(), sizeof(line)));
-  std::snprintf(line, sizeof(line),
-                "mujoco_gateway: %.*s: plant time %.3f s stepped, %.3f s "
-                "dropped in %llu ticks\n",
-                len, ptr, static_cast<double>(time.stepped_us) * 1e-6,
-                static_cast<double>(time.dropped_us) * 1e-6,
-                static_cast<unsigned long long>(time.dropped_ticks));
+  std::snprintf(line, sizeof(line), "mujoco_gateway: %.*s: %s\n", len, ptr,
+                clock.data());
   *options_.log << line << std::flush;
 }
 
@@ -367,9 +365,9 @@ MatchInput MatchInputOf(const TickInput& tick) {
   if (tick.driver_station != nullptr) {
     namespace ds = driver_station;
     const uint32_t flags = tick.driver_station->fms.flags;
-    // The gateway's enable (gateway_main.cc GatewayEnabled), and the mode a
-    // Driver Station shows (its bits only while one is attached).
-    input.enabled = (flags & ds::kEnabled) != 0 && (flags & ds::kEStop) == 0;
+    // The gateway's own enable, and the mode a Driver Station shows (its
+    // bits only while one is attached).
+    input.enabled = ds::GatewayEnabled(flags);
     const uint32_t shown = ds::ShownFlags(flags);
     if ((shown & ds::kTest) != 0) {
       input.mode = MatchInput::Mode::kTest;
@@ -404,6 +402,9 @@ void MujocoGatewayExtension::AfterTick(uint64_t now_us) {
     throw std::runtime_error("mujoco_gateway: " + std::string(failure));
   }
   PublishMatch(now_us);
+  if (shooters_ != nullptr && options_.log != nullptr) {
+    shooters_->ReportHolds(*plant_->model(), *options_.log);
+  }
   if (ticks_ % pieces_every_ == 0) PublishPieces(now_us);
   ++ticks_;
   const auto& time = backend_->plant_time();
@@ -492,16 +493,14 @@ void MujocoGatewayExtension::Finish() {
   if (plant_ == nullptr || backend_ == nullptr || options_.summary == nullptr) {
     return;
   }
-  const auto& time = backend_->plant_time();
+  std::array<char, 96> clock{};
+  FormatPlantClock(clock, backend_->plant_time());
   const char* period = ::sim::EnumNameMatchPeriod(match_.period());
   char line[256];
   std::snprintf(line, sizeof(line),
-                "mujoco_gateway: stepped_s=%.3f dropped_s=%.3f "
-                "dropped_ticks=%llu overspeed_excursions=%llu period=%s "
+                "mujoco_gateway: %s overspeed_excursions=%llu period=%s "
                 "blue_points=%u red_points=%u shots=%u\n",
-                static_cast<double>(time.stepped_us) * 1e-6,
-                static_cast<double>(time.dropped_us) * 1e-6,
-                static_cast<unsigned long long>(time.dropped_ticks),
+                clock.data(),
                 static_cast<unsigned long long>(plant_->overspeed_excursions()),
                 period != nullptr ? period : "Unknown",
                 match_.blue_points_count(), match_.red_points_count(),

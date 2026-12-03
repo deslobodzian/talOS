@@ -27,8 +27,11 @@ reasons:
    defers opening a pinned `local_address` that is not yet on the host, closes
    its UDP socket on permanent send/receive errors
    (`SendErrorNeedsNewSocket` / `ReceiveErrorNeedsNewSocket`), removes the dead
-   fd from `poller_`, and reopens and re-adds a new fd on the `kReopenRetryUs`
-   cadence without restarting the loop.
+   fd from `poller_`, and reopens and re-adds a new fd without restarting the
+   loop: on the next pass, then on the `kReopenRetryUs` cadence until the
+   outage ends, when an open socket has sent successfully and then received a
+   decodable gateway datagram (a send alone does not: a route that answers
+   each send with ICMP net unreachable fails the next receive).
 2. **Single-pass merge and seven dynamic deadlines.** Every pass runs one
    ordered `Tick()` (receive UDP frames up to `min(kReceiveBudget, remaining
    window datagram budget)`, read every request topic, enforce trust gates and
@@ -132,3 +135,20 @@ configuration pushes, or `/hw/state` (`REQ-RT-27`):
   within a boot never rolls back (`REQ-SAFE-11`), so a corrupt first frame of a
   brand-new boot fails safe (link goes stale, robot stays neutral) until the
   gateway reboots.
+
+Driver Station packets pass a gate of the same shape. A decoded
+`kDriverStation` frame is forwarded on `/hw/state/driver_station` only when
+its `boot_id` is the accepted `State`'s, its `sample_time_us` is above that
+of the last packet forwarded in this boot, and each of its `sample_time_us`
+and `mode_since_us` is at most the last accepted `State`'s `sample_time_us`
+or ahead of it by
+`delta <= elapsed + elapsed / 500 + 1_000_000` (inclusive, saturating
+unsigned arithmetic; `WithinDriverStationForwardBound`, `node.cc`). Here
+`elapsed` is the bridge time since that `State`'s receipt
+(`max(0, now_us - receipt)`) plus its lag: how far its one-way delay
+(`receipt - sample_time_us`) exceeds `ClockOffsetEstimator::offset_us()`,
+the window's minimum one-way delay, or 0 if it does not. So the bound is
+the `State` gate's 2000 ppm and 1 s (`kMaxSampleJumpMarginUs`), measured
+from the last accepted `State` rather than the prompt anchor. Any other
+packet is dropped, so a corrupt far-future timestamp cannot hold back the
+rest of the boot's packets.

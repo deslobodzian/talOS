@@ -238,6 +238,9 @@ def describe(bundle, prefix, command, *args):
 
 
 class BundleTest(unittest.TestCase):
+    # REQ-OPS-34, REQ-OPS-48, REQ-OPS-53: each installed bundle's boot
+    # command starts its Studio bridge, the installed tree holds no symlink
+    # and its members load from it, and each manifest marks it testonly.
     def test_installed_bundles_describe_with_a_stable_identity(self):
         r = runfiles.Create()
         for name in BUNDLES:
@@ -251,7 +254,7 @@ class BundleTest(unittest.TestCase):
                 self.assertTrue(src and os.path.isdir(src), src)
                 with open(os.path.join(src, "bundle_manifest.toml"), "rb") as f:
                     manifest = tomllib.load(f)
-                # REQ-OPS-53: only the deployable bundle is not testonly, and
+                # Only the deployable bundle is not testonly, and
                 # each manifest says which, for deploy.sh install to refuse.
                 self.assertEqual(manifest.get("testonly", False),
                                  name != "bench/main_processor/bench_bundle",
@@ -259,7 +262,7 @@ class BundleTest(unittest.TestCase):
                 studio = manifest.get("studio")
                 prefix = os.path.join(tmp, "prefix")
                 if studio:
-                    # REQ-OPS-34: a booted robot serves Studio. Both boot
+                    # A booted robot serves Studio. Both boot
                     # services run the same command, with no argument that
                     # asks for or declines the bridge.
                     command = boot_command(prefix, "Linux")
@@ -296,7 +299,7 @@ class BundleTest(unittest.TestCase):
                 self.assertTrue(manifest["config_sha256"])
                 self.assertEqual(graph["config_sha256"],
                                  manifest["config_sha256"])
-                # REQ-OPS-48: an installed bundle holds zero symlinks anywhere
+                # An installed bundle holds zero symlinks anywhere
                 # (deploy.sh preserves any in-bundle symlink, so an internal
                 # link left by bundle_builder would survive here).
                 installed_root = os.path.realpath(where)

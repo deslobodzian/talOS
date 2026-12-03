@@ -1,14 +1,14 @@
 // Run() against real time and loopback UDP (the integration tier,
 // docs/TESTING.md §2): its wakeups, its duties and its registry progress.
 // Bounds are ratios of counts that hold however loaded the host is; the
-// wall-clock StallMeter timing test is isolated in run_timing_test.cc.
+// wall-clock bounds, judged only on a host StallMeter qualifies, are in
+// run_timing_test.cc.
 // Run()'s logic, the exact duty instants included, is tested on synthetic
 // time in hardware_node_test.cc.
 
 #include <gtest/gtest.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -16,7 +16,6 @@
 #include <optional>
 #include <string>
 #include <thread>
-#include <vector>
 
 #include "bridge/bridge_status_generated.h"
 #include "bridge/topics.h"
@@ -59,50 +58,44 @@ void PublishBeforeWait() {
   }
 }
 
-// The launcher kills a running node whose dispatch count stops for its stall
-// timeout (500 ms for the bridge). Run() must store it far more often than
-// its 250 ms full sample (PublishIntrospection), or a 300 ms pause on top of
-// an old sample reads as a stall. With no gateway the count still moves:
-// /hw/status is published every kStatusPeriodUs (20 ms).
-TEST(HardwareNodeTest, RunKeepsRegistryProgressCurrent) {
+// The launcher kills a running node whose dispatch count stops for its
+// heartbeat timeout, so the bridge's loop stores the count on every pass,
+// not only with its 250 ms full sample (PublishIntrospection). Each
+// /hw/status (every kStatusPeriodUs, 20 ms; it moves the count with no
+// gateway) is published by a later pass than the one before it, and every
+// pass stores the count after its work, so once the test has read `seen`
+// statuses the row counts at least `seen - 1` of them: a count of passes,
+// which holds however slowly the host runs. A store only with the full
+// sample lags about twelve statuses, and one that stops, all of them. How
+// soon the count moves in wall time is RunKeepsRegistryProgressCurrent, in
+// the host-qualified run_timing_test.cc.
+// REQ-RT-18
+TEST(HardwareNodeTest, RunStoresRegistryProgressEveryPass) {
   auto cfg = talos::config::ParseRobotConfigString(kTestToml);
   Link link;
   ASSERT_TRUE(link.Open(cfg, /*open_gateway=*/false));
   HardwareNode& node = link.node.value();
-  std::thread runner([&node] { node.Run(1); });
+  ipc::Subscriber<bridge::BridgeStatus> statuses{bridge::topics::kStatus};
   std::optional<introspect::RegistryReader> reader;
-  std::optional<std::uint64_t> last_dispatch;
-  auto last_change = std::chrono::steady_clock::now();
-  std::vector<std::chrono::steady_clock::duration> gaps;
-  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds{1};
-  while (std::chrono::steady_clock::now() < end) {
+  const auto dispatch_count = [&reader]() -> std::optional<std::uint64_t> {
     if (!reader) reader = introspect::RegistryReader::open();
-    if (reader) {
-      for (const auto& row : reader->nodes()) {
-        if (row.name != kNodeName ||
-            row.pid != static_cast<std::uint64_t>(getpid()) ||
-            row.dispatch_count == 0)
-          continue;
-        const auto now = std::chrono::steady_clock::now();
-        if (last_dispatch && row.dispatch_count != *last_dispatch)
-          gaps.push_back(now - last_change);
-        if (!last_dispatch || row.dispatch_count != *last_dispatch) {
-          last_dispatch = row.dispatch_count;
-          last_change = now;
-        }
+    if (!reader) return std::nullopt;
+    for (const auto& row : reader->nodes()) {
+      if (row.name == kNodeName &&
+          row.pid == static_cast<std::uint64_t>(getpid())) {
+        return row.dispatch_count;
       }
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    return std::nullopt;
+  };
+  RunningBridge run{node};
+  for (std::uint64_t seen = 1; seen <= 25; ++seen) {
+    ASSERT_TRUE(WaitFor([&] { return statuses.read().has_value(); }))
+        << "no /hw/status after " << seen - 1;
+    const auto count = dispatch_count();
+    ASSERT_TRUE(count) << "no registry row for the bridge";
+    EXPECT_GE(*count, seen - 1) << "after /hw/status " << seen;
   }
-  runner.join();
-  ASSERT_GT(gaps.size(), 10u);
-  // The launcher kills the bridge once its progress is 500 ms old, and the
-  // soak stops it for 300 ms, so the count must move within 200 ms. The
-  // median tells a 20 ms store from the 250 ms full-sample cadence however
-  // slowly a sanitizer build ticks; the worst gap is the requirement itself.
-  std::sort(gaps.begin(), gaps.end());
-  EXPECT_LT(gaps[gaps.size() / 2], std::chrono::milliseconds{100});
-  EXPECT_LT(gaps.back(), std::chrono::milliseconds{200});
 }
 
 // A request published while Run() is asleep wakes it: the command goes out

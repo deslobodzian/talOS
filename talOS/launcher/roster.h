@@ -49,6 +49,11 @@ struct NodeSpec {
   bool sim_gateway{false};
 };
 
+// How long DescribeGraph waits for the Studio bridge's probe once every
+// other member's first probe has returned (REQ-OPS-30: an observer does not
+// hold the roster's start).
+inline constexpr std::chrono::milliseconds kStudioProbeGrace{1000};
+
 struct LauncherOptions {
   // No default: the framework names no robot, so the caller must say which
   // config to launch. Empty means missing.
@@ -148,7 +153,7 @@ struct LauncherOptions {
   // Probe and lint without spawning anything, as a pre-flight check.
   bool describe_only{false};
   // Acquire and immediately release the namespace's SessionLock, then exit 0
-  // if free or 1 naming the holder on stderr (TOOLS-7). Needs no config.
+  // if free or 1 naming the holder on stderr. Needs no config.
   bool check_session_lock{false};
   // With `describe_only`: also make the refusals a launch with the same
   // options makes before it probes, those that need no lock, shared memory,
@@ -170,6 +175,10 @@ struct LauncherOptions {
   // native wheels (robotpy-wpimath) needs several seconds on its first run
   // from a freshly copied bundle, while macOS checks every new library.
   int describe_timeout_ms{15000};
+  // Internal describe seam: how long DescribeGraph waits for the Studio
+  // bridge's probe once every other member's first probe has returned.
+  // Production always uses kStudioProbeGrace; no flag or config key sets it.
+  std::chrono::milliseconds studio_probe_grace{kStudioProbeGrace};
 
   // Bundle directory assembled by talos_bundle.
   std::string bundle_dir;
@@ -229,8 +238,11 @@ inline constexpr std::string_view kBundleManifest = "bundle_manifest.toml";
 
 // Reads `bundle_manifest.toml` (written by talOS/build/bundle_builder.py) from
 // options.bundle_dir, or from the working directory when that holds one. A
-// [studio] table registers the bundled Studio bridge under its labels and
-// kStudioBridgeName, and its webroot.
+// bundle_dir without a readable manifest is refused (every talos_bundle
+// writes one), naming why; so is a manifest entry in the working directory
+// that cannot be used, and, without a config path, a working directory whose
+// manifest cannot be looked up. A [studio] table registers the bundled Studio
+// bridge under its labels and kStudioBridgeName, and its webroot.
 bool LoadBundle(LauncherOptions& options, std::string& error);
 
 // ---------------------------------------------------------------------------

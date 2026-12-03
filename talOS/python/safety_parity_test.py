@@ -1,7 +1,7 @@
 """Safety, lifetime, and C-ABI parity regression tests for talos Python bindings.
 
 Covers:
-- RULES.md 2 / REQ-SAFE-02: talos_publisher_send refuses /hw/request/<node>
+- RULES.md 2 / REQ-SAFE-27: talos_publisher_send refuses /hw/request/<node>
 - UAF prevention: failed Sim.add() and talos.run() invalidate Node._native
 - Subscription.fresh & HardwareLink.fresh: timedelta, NaN, negative, inf, huge
 - Sentinel-returning ABI getters propagate C errors via _abi.value()
@@ -77,36 +77,52 @@ eject_us = 100000
 
 
 class SafetyParityTest(unittest.TestCase):
-    # REQ-SAFE-02: Python/C-ABI cannot bypass the devices flush by calling
-    # talos_publisher_send on the devices layer's /hw/request/<node> slot.
+    # REQ-SAFE-27: Python/C-ABI cannot bypass the devices flush by calling
+    # talos_publisher_send on the devices layer's /hw/request/<node> slot:
+    # the send fails and the slot is as it was. The slot is read inside the
+    # same update(), since the flush after it publishes the node's own
+    # request over anything the send could have left.
     def test_publisher_send_refuses_hardware_request_slot(self):
         sim = Sim.from_toml(ROBOT_TOML)
-        hw = SimHardware(sim)
+        _hw = SimHardware(sim)  # its States let the flush send
         results = []
+        # sizeof(talos::hardware::Packet) == 1436.
+        packet_bytes = 1436
+
+        def latest_request():
+            buffer = ctypes.create_string_buffer(packet_bytes)
+            found = _abi.lib.talos_sim_latest_raw(
+                sim._handle, b"/hw/request/roller", buffer, packet_bytes)
+            return found, buffer.raw
 
         class Forged:
             def __init__(self, node):
                 self.node = node
+                self.updates = 0
                 # First output device registers /hw/request/roller at slot 0.
                 self.wheel = talos.Motor(node, "wheel")
 
             def update(self):
-                if results:
+                self.updates += 1
+                # The second update, so the slot holds the first's flush.
+                if self.updates != 2:
                     return
-                # sizeof(talos::hardware::Packet) == 1436.
-                payload = bytes(1436)
+                before = latest_request()
+                payload = b"\xa5" * packet_bytes
                 status = _abi.lib.talos_publisher_send(
                     self.node._handle, 0, payload, len(payload))
                 err = _abi.lib.talos_last_error().decode()
-                results.append((status, err))
+                results.append((status, err, before, latest_request()))
 
         sim.add(Forged, "roller")
-        sim.step(0.02)
+        sim.step(0.03)
         self.assertEqual(len(results), 1)
-        self.assertEqual(results[0][0], _abi.ERR)
-        self.assertIn("hardware request", results[0][1])
-        self.assertEqual(hw.motor_request("roller", "wheel").mode,
-                         talos.Mode.NEUTRAL)
+        status, err, before, after = results[0]
+        self.assertEqual(status, _abi.ERR)
+        self.assertIn("hardware request", err)
+        self.assertEqual(before[0], 1, "no flush before the attempt")
+        self.assertEqual(after, before,
+                         "the refused send changed /hw/request/roller")
 
     # REQ-SAFE-14, REQ-SAFE-09: Python/C-ABI cannot forge an active
     # TargetEnvelope by calling talos_publisher_send on a TargetLane slot
@@ -296,6 +312,45 @@ class SafetyParityTest(unittest.TestCase):
                 with self.assertRaises(talos.TalosError):
                     fresh_fn(math.nan)
 
+    # REQ-CONTRACT-14: on a message well inside command_timeout_us
+    # (fresh by default), every bound C++ fresh(Duration) cannot pass (zero
+    # or negative: age < bound never holds) is False in Python too, never
+    # the C ABI's "negative means command_timeout_us" sentinel; positive
+    # bounds of each accepted type compare against the age.
+    def test_fresh_zero_and_negative_bounds_are_never_fresh(self):
+        sim = Sim.from_toml(ROBOT_TOML)
+        hw = SimHardware(sim)  # publishes /hw/state while referenced
+
+        class Watcher:
+            def __init__(self, node):
+                self.sub = node.subscribe(Goal, "/planner/goal")
+                self.link = talos.HardwareLink(node)
+
+        w = sim.add(Watcher, "planner")
+        sim.step(0.01)
+        sim.publish(Goal, "/planner/goal", height_rot=1.0, enabled=True,
+                    tick_count=1)
+        sim.step(0.005)
+
+        for fresh_fn, age in ((w.sub.fresh, w.sub.age),
+                              (w.link.fresh, w.link.age)):
+            with self.subTest(fn=fresh_fn.__qualname__):
+                self.assertLess(age, 0.05)
+                self.assertTrue(fresh_fn())
+                self.assertTrue(fresh_fn(None))
+                for never in (-1, -(10**30), 0, -1.0, 0.0, -0.0,
+                              timedelta(0), timedelta(microseconds=-1)):
+                    with self.subTest(max_age=never):
+                        self.assertFalse(fresh_fn(never))
+                # int seconds, fractional float seconds (not truncated to
+                # 0), timedelta and a bound past int64 nanoseconds (clamped,
+                # not wrapped negative) are compared against the age.
+                for fresh_bound in (1, 0.05, timedelta(milliseconds=50),
+                                    1 << 100):
+                    with self.subTest(max_age=fresh_bound):
+                        self.assertTrue(fresh_fn(fresh_bound))
+                self.assertFalse(fresh_fn(age / 2))
+
     # REQ-CONTRACT-14: sentinel-returning ABI getters check talos_last_error()
     # via _abi.value() so C errors raise TalosError instead of returning
     # sentinels, while valid sentinel results (None session_dir, 0 clock/tick)
@@ -461,6 +516,35 @@ class SafetyParityTest(unittest.TestCase):
         sim_ok.add(Coordinator, "superstructure")
         sim_ok.add(ArmedOperator, "driver")
 
+    # REQ-SAFE-14: a lane a remap moved roller's teleop source to is judged
+    # as that source's at node startup, through the same C++ check: unarmed,
+    # a Python Driver Station reader writing /roller/target/driver is
+    # refused; armed, it starts.
+    def test_operator_producer_lane_a_remap_moved_requires_arming(self):
+        toml = ROBOT_TOML + """
+[subsystems.roller.remap]
+"target/teleop" = "target/driver"
+"""
+
+        class UnarmedMovedLane:
+            def __init__(self, node):
+                self.ds = talos.DriverStation(node)
+                self.lane = talos.TargetLane(node, Goal, "roller", "driver")
+
+        class ArmedMovedLane:
+            def __init__(self, node):
+                self.ds = talos.DriverStation(node)
+                self.arming = talos.OperatorArming(node)
+                self.lane = talos.TargetLane(
+                    node, Goal, "roller", "driver", arming=self.arming)
+
+        sim = Sim.from_toml(toml)
+        with self.assertRaisesRegex(
+                talos.TalosError,
+                r"/roller/target/driver.*OperatorArming.*REQ-SAFE-14"):
+            sim.add(UnarmedMovedLane, "driver")
+        Sim.from_toml(toml).add(ArmedMovedLane, "driver")
+
     # REQ-CONTRACT-14: Node.publish_bytes rejects uint32 overflow instead of
     # silently wrapping max_bytes or slots.
     def test_publish_bytes_rejects_uint32_overflow(self):
@@ -479,9 +563,12 @@ class SafetyParityTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             sim.add(BadSlots, "planner")
 
-    # REQ-CONTRACT-14: _max_age_ns (Subscription.fresh, HardwareLink.fresh) and
-    # Node.publish_bytes reject bool, strings, floats, and negative integers
+    # REQ-CONTRACT-14: _max_age_ns (Subscription.fresh, HardwareLink.fresh)
+    # raises TypeError for bool, str and other non-numbers; Node.publish_bytes
+    # rejects bool and floats (TypeError) and negative integers (ValueError),
     # instead of silently coercing True -> 1s / 1 byte or leaking ctypes errors.
+    # fresh's negative bounds are not errors: they are never fresh
+    # (test_fresh_zero_and_negative_bounds_are_never_fresh).
     def test_max_age_and_publish_bytes_reject_bool_and_invalid_types(self):
         sim = Sim.from_toml(ROBOT_TOML)
         hw = SimHardware(sim)

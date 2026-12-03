@@ -22,10 +22,12 @@ cc_library(
     hdrs = ["gateway_main.h"],
     visibility = ["//talOS/simulation:__subpackages__"],
     deps = [
+        ":plant_clock",
         ":ports",
         ":schedules",
         "//talOS/configuration",
         "//talOS/driver_station",
+        "//talOS/driver_station:sampler",
         "//talOS/driver_station:schedule",
         "//talOS/events:events_core",
         "//talOS/events:events_os",
@@ -75,6 +77,7 @@ cc_test(
     deps = [
         "//talOS/driver_station",
         "//talOS/introspection:describe",
+        "//talOS/introspection:endpoint_key",
         "//talOS/introspection:names",
         "//talOS/introspection:registry",
         "//talOS/msgs:geometry",
@@ -101,10 +104,28 @@ cc_test(
     ],
 )
 
+# The physics backend's clock as both simulators print it (README.md).
+cc_library(
+    name = "plant_clock",
+    hdrs = ["plant_clock.h"],
+    visibility = ["//talOS/simulation:__subpackages__"],
+)
+
+cc_test(
+    name = "plant_clock_test",
+    size = "small",
+    srcs = ["plant_clock_test.cc"],
+    deps = [
+        ":plant_clock",
+        "//talOS/hardware",
+        "@googletest//:gtest_main",
+    ],
+)
+
 # The simulator's fault schedule: parsed from --fault-schedule, resolved
 # against a config's devices and applied to the physics backend. Restricted
 # because schedules.h includes hardware/sim_physics.h and depends on
-# //talOS/hardware (RULES.md 2 / ARCH-2).
+# //talOS/hardware (RULES.md 2).
 cc_library(
     name = "schedules",
     hdrs = ["schedules.h"],
@@ -120,6 +141,7 @@ cc_test(
     srcs = ["schedules_test.cc"],
     deps = [
         ":schedules",
+        "//talOS/hardware",
         "@googletest//:gtest_main",
     ],
 )
@@ -190,7 +212,7 @@ talos_cc_node(
     ],
 )
 
-# Integration (REQ-SAFE-15, REQ-SAFE-22, REQ-OPS-20): replays the physical
+# Integration (REQ-SAFE-14, REQ-SAFE-22, REQ-OPS-20): replays the physical
 # bench's 65 ms CAN/feedback silence (RESET-3) and 410 ms link blackout hole
 # (RT-28) through sim_gateway --physics and hardware_node. Over 1 s: two real-
 # time launcher sessions (~1.5 s and ~2.2 s) over loopback UDP.

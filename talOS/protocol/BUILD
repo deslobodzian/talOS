@@ -38,9 +38,23 @@ cc_test(
 )
 
 cc_test(
+    name = "udp_errors_test",
+    size = "small",
+    srcs = ["udp_errors_test.cc"],
+    deps = [
+        ":protocol",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# Real loopback sockets, a kernel ICMP report waited on with a deadline, a
+# SIGALRM interval timer and a death-test child (integration).
+cc_test(
     name = "udp_test",
     size = "small",
     srcs = ["udp_test.cc"],
+    tags = ["integration"],
     deps = [
         ":protocol",
         ":udp_test_helpers",

@@ -64,12 +64,12 @@ class RollerTest : public ::testing::Test {
       sim.step(20ms);
     }
   }
-  // What the node asked for (the flush sends neutral for an unset motor).
   Mode Request() const {
+    // What the node asked for (the flush sends neutral for an unset motor).
     return hw.motor_request("roller", "roller_motor").mode;
   }
-  // What the gateway applies, after its enable and expiry gates.
   Mode Applied() const {
+    // What the gateway applies, after its enable and expiry gates.
     return hw.applied_motor("roller", "roller_motor").mode;
   }
   State Latest() const {
@@ -105,7 +105,7 @@ TEST_F(RollerTest, DrivesAtALiveLane) {
 TEST_F(RollerTest, DisabledRobotGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
-  ASSERT_EQ(Applied(), Mode::kVelocity);
+  ASSERT_EQ(Applied(), Mode::kVelocity);  // driving before the disable
   hw.enable(false);
   Hold(30.0, 60ms);
   EXPECT_EQ(Request(), Mode::kNeutral);
@@ -128,9 +128,10 @@ TEST_F(RollerTest, StaleLaneGoesNeutral) {
   EXPECT_FALSE(Latest().enabled());  // state keeps publishing
 }
 
-// Matrix case 4: the node keeps running when its lane is released. The neutral
-// request is the devices flush's (Target::get returns no target: REQ-SAFE-41,
-// proved in talOS/devices), not this node's evidence.
+// REQ-CONTRACT-25: matrix case 4, the node's `state` still published,
+// `enabled` false, once its lane is released. The neutral request is the
+// devices flush's (Target::get returns no target: REQ-SAFE-41, proved in
+// talOS/devices), not this node's evidence.
 TEST_F(RollerTest, ReleasedLaneGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
@@ -139,6 +140,9 @@ TEST_F(RollerTest, ReleasedLaneGoesNeutral) {
   ReleaseTarget<Target>(sim, "roller", "teleop");
   sim.step(40ms);
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  // The node's own evidence: it stopped driving the moment the lane went.
+  EXPECT_FALSE(Latest().enabled());
 }
 
 // REQ-CONTRACT-25: matrix case 5, the node's `state` published, `enabled`
@@ -152,9 +156,10 @@ TEST_F(RollerTest, NeverSentGoesNeutral) {
   EXPECT_FALSE(Latest().enabled());
 }
 
-// Matrix case 6: the node keeps running once the Driver Station view is stale.
-// The neutral request is the devices flush's (Target::get returns no
-// target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
+// REQ-CONTRACT-25: matrix case 6, the node's `state` still published,
+// `enabled` false, once the Driver Station view is stale. The neutral request
+// is the devices flush's (Target::get returns no target: REQ-SAFE-41, proved
+// in talOS/devices), not this node's evidence.
 TEST_F(RollerTest, DriverStationLossGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
@@ -163,6 +168,9 @@ TEST_F(RollerTest, DriverStationLossGoesNeutral) {
   hw.stop_driver_station();  // the bridge stops forwarding DS packets
   Hold(30.0, 160ms);         // past command_timeout_us: the DS is stale
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  // The node's own evidence: it does not keep driving on its last target.
+  EXPECT_FALSE(Latest().enabled());
 }
 
 // REQ-CONTRACT-25
@@ -183,7 +191,10 @@ TEST_F(RollerTest, DisconnectedFeedbackGoesNeutral) {
   EXPECT_FALSE(state.enabled());
 }
 
-// REQ-SAFE-04
+// REQ-SAFE-04: NaN and either infinity, each sent while driving, go neutral.
+// The flush neutralizes a non-finite demand of any node, so `enabled` false
+// is what shows this node refused it (a check for NaN alone would not), and
+// the state it publishes stays finite.
 TEST_F(RollerTest, NonFiniteDemandGoesNeutral) {
   Teleop();
   for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
@@ -191,7 +202,7 @@ TEST_F(RollerTest, NonFiniteDemandGoesNeutral) {
                            -std::numeric_limits<double>::infinity()}) {
     SCOPED_TRACE(bad);
     Hold(30.0, 40ms);
-    ASSERT_EQ(Applied(), Mode::kVelocity);
+    ASSERT_EQ(Applied(), Mode::kVelocity);  // driving before the bad demand
     Hold(bad, 40ms);
     EXPECT_EQ(Request(), Mode::kNeutral);
     EXPECT_EQ(Applied(), Mode::kNeutral);
@@ -211,6 +222,8 @@ TEST_F(RollerTest, OtherModesLaneIsIgnored) {
   Hold(30.0, 40ms, "auto");  // autonomous's lane, live, in teleop
   EXPECT_EQ(Request(), Mode::kNeutral);
   ReleaseTarget<Target>(sim, "roller", "auto");
+  Hold(30.0, 40ms);  // teleop's lane drives in teleop
+  ASSERT_EQ(Request(), Mode::kVelocity);
 
   hw.set_driver_station(DsPacket(ds::kEnabled | ds::kAutonomous));
   sim.step(10ms);

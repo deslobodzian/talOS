@@ -166,8 +166,9 @@ TEST(ChoreoTest, MissingAccelerationsAreReported) {
 struct Malformed {
   const char* what;
   std::string json;
-  // The JSON location or key the error must name; nullptr where there is
-  // none (unparseable text). Identifiers, not wording (TESTING.md §4).
+  // The JSON location or key the error must name (for unparseable text, its
+  // line and column); nullptr where there is none. Identifiers, not wording
+  // (TESTING.md §4).
   const char* names;
 };
 
@@ -196,10 +197,14 @@ std::string Sample(std::string_view t, std::string_view x,
 
 // Guards: malformed, unsupported or implausible input returns an error
 // naming the source and the offending location or key, short whatever the
-// input's size; nothing throws or crashes (a node that crashed on its file
-// would crash again on every restart).
+// input's size (a huge token included, which the JSON parser's own message
+// would echo whole); nothing throws or crashes (a node that crashed on its
+// file would crash again on every restart).
 // REQ-DEV-13
 TEST(ChoreoTest, RejectsMalformedInputWithAClearError) {
+  // README "Choreo files": what follows "<source>: " is at most this long.
+  constexpr std::size_t kMaxProblemBytes = 200;
+  constexpr std::string_view kSource = "auto/bad.traj";
   constexpr std::size_t kDeep = 200000;
   constexpr std::size_t kHuge = 1000000;
   const std::string sample_missing_vx =
@@ -208,8 +213,14 @@ TEST(ChoreoTest, RejectsMalformedInputWithAClearError) {
                                     Sample("1", "0") + "," + Sample("2", "0") +
                                     "]";
   const Malformed cases[] = {
-      {"truncated", R"({"version": 1, "trajectory": {)", nullptr},
-      {"empty", "", nullptr},
+      {"truncated", R"({"version": 1, "trajectory": {)", "line 1, column 31"},
+      {"empty", "", "line 1, column 1"},
+      {"invalid token on line 3", "{\n  \"version\": 1,\n  @}",
+       "line 3, column 3"},
+      {"unterminated huge string",
+       R"({"version": 1, "trajectory": {"sampleType": ")" +
+           std::string(kHuge, 'D'),
+       "line 1, column "},
       {"array root", "[]", nullptr},
       {"no version", R"({"trajectory": {"samples": []}})", "\"version\""},
       {"string version", Document(R"("v2025.0.0")", kTwoSamples),
@@ -263,7 +274,10 @@ TEST(ChoreoTest, RejectsMalformedInputWithAClearError) {
       {"y below -100 m", Document("1", "[" + Sample("0", "0", "-100.5") + "]"),
        "trajectory.samples[0]"},
       {"x overflows a double", Document("1", "[" + Sample("0", "1e999") + "]"),
-       nullptr},
+       "line 1, column "},
+      {"x a huge run of digits",
+       Document("1", "[" + Sample("0", "1" + std::string(kHuge, '0')) + "]"),
+       "line 1, column "},
       {"split not an index",
        Document("1", kTwoSamples, "", R"(, "splits": [0, -1])"),
        "trajectory.splits[1]"},
@@ -282,11 +296,12 @@ TEST(ChoreoTest, RejectsMalformedInputWithAClearError) {
   for (const Malformed& c : cases) {
     SCOPED_TRACE(c.what);
     LoadResult result;
-    EXPECT_NO_THROW(result = ParseChoreo(c.json, "auto/bad.traj"));
+    EXPECT_NO_THROW(result = ParseChoreo(c.json, kSource));
     EXPECT_FALSE(result);
     EXPECT_TRUE(result.trajectory.empty());
-    EXPECT_LT(result.error.size(), 300U);
-    EXPECT_EQ(result.error.rfind("auto/bad.traj: ", 0), 0U)
+    EXPECT_LE(result.error.size(), kSource.size() + 2 + kMaxProblemBytes)
+        << result.error.substr(0, 300);
+    EXPECT_EQ(result.error.rfind(std::string{kSource} + ": ", 0), 0U)
         << result.error.substr(0, 300);
     if (c.names != nullptr) {
       EXPECT_NE(result.error.find(c.names), std::string::npos)

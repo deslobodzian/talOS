@@ -1,8 +1,11 @@
 #pragma once
 
-// Helpers shared by the bridge's tests (hardware_node_test.cc, run_test.cc,
-// trust_test.cc): a bridge and fake gateway on loopback ports, the test
-// configs, and requests, States and commands as the two ends exchange them.
+// Helpers shared by the bridge's tests that drive it over UDP
+// (hardware_node_test.cc, run_test.cc, run_timing_test.cc,
+// shutdown_budget_test.cc): a bridge and fake gateway on loopback ports, the
+// test config, and waits for the frames the two ends exchange. These waits
+// read the real clock; the helpers that wait on nothing are in
+// trust_test_support.h, which trust_test.cc uses alone.
 
 #include <netinet/in.h>
 #include <poll.h>
@@ -18,6 +21,7 @@
 #include <thread>
 
 #include "talOS/bridge/node.h"
+#include "talOS/bridge/trust_test_support.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/process/process.h"
 #include "talOS/protocol/udp_test_helpers.h"
@@ -144,48 +148,6 @@ period_us = 5000
 dio = 3
 )";
 
-// A --sim node forces commissioned, which participates in the config ID.
-inline uint64_t NodeConfigId(const talos::config::RobotConfig& cfg) {
-  Config hw = cfg.hardware;
-  hw.commissioned = true;
-  return ConfigurationId(hw);
-}
-
-inline constexpr std::string_view kTrustToml = R"(
-[robot]
-name = "trust_robot"
-period_us = 5000
-
-[subsystems.drivetrain]
-period_us = 5000
-
-[subsystems.drivetrain.motors.drive]
-type = "TalonFX"
-bus = "rio"
-can_id = 1
-
-[subsystems.intake]
-period_us = 5000
-
-[subsystems.intake.motors.roller]
-type = "TalonFX"
-bus = "rio"
-can_id = 2
-
-[subsystems.intake.digital_outputs.beacon]
-dio = 1
-
-[subsystems.intake.pwm_outputs.strip]
-channel = 0
-)";
-
-inline void PublishCommand(ipc::Publisher<talos::hardware::Packet>& pub,
-                           const Command& cmd) {
-  talos::hardware::Packet pkt{};
-  pkt.size = static_cast<uint32_t>(Encode(cmd, pkt.data));
-  pub.write(pkt);
-}
-
 // Sends one controller state frame from a fake gateway, then ticks until the
 // node ingests it, each further Tick only once the bridge's socket is readable
 // (a datagram, or a pending error that Tick consumes alone). False means the
@@ -231,17 +193,6 @@ inline unsigned ReceiveConfigs(protocol::RuntimeUdpPeer& gateway) {
   return 0;
 }
 
-inline State TrustState(uint64_t config_id, uint64_t boot_id, uint64_t epoch,
-                        uint64_t sample_time_us) {
-  State state{};
-  state.config_id = config_id;
-  state.boot_id = boot_id;
-  state.epoch = epoch;
-  state.sample_time_us = sample_time_us;
-  state.flags = kConfigured | kEnabled;
-  return state;
-}
-
 // Polls `done` until it holds; false after kHangBound, a bound on a hang only.
 template <class Done>
 inline bool WaitFor(Done done) {
@@ -272,13 +223,6 @@ inline bool Forwarded(ipc::Subscriber<Packet>& states,
          state.sample_time_us == sample_time_us;
 }
 
-// A command the fake gateway received, with the bridge-clock time it was
-// sent at (the frame header's).
-struct SentCommand {
-  uint64_t sent_us;
-  Command command;
-};
-
 // The next command frame the gateway receives, skipping every other frame;
 // nullopt after kHangBound, a bound on a hang only.
 inline std::optional<SentCommand> NextCommand(
@@ -296,27 +240,6 @@ inline std::optional<SentCommand> NextCommand(
     return sent;
   }
   return std::nullopt;
-}
-
-// The merged command's entry for motor `id`; a neutral default when absent.
-inline MotorRequest MotorOf(const Command& command, uint16_t id) {
-  for (std::size_t i = 0; i < command.count; ++i) {
-    if (command.motors[i].id == id) return command.motors[i];
-  }
-  return MotorRequest{};
-}
-
-// An intake request built on the State of boot 11, epoch 1, sampled at 1000.
-inline Command IntakeRequest(const config::RobotConfig& cfg, double demand) {
-  Command request{};
-  request.config_id = NodeConfigId(cfg);
-  request.boot_id = 11;
-  request.epoch = 1;
-  request.observed_time_us = 1000;
-  request.count = 1;
-  request.motors[0] = {cfg.subsystems.at("intake").motors[0], Mode::kVoltage, 0,
-                       demand, 0.0};
-  return request;
 }
 
 // Runs the bridge's Run() on its own thread until Stop() or destruction,

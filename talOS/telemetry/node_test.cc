@@ -506,6 +506,51 @@ stale_timeout_us = 50000
   EXPECT_TRUE(channels2.contains("demo/status/samples_m/0"));
 }
 
+// REQ-OPS-22: stale_timeout_us is how long a topic whose writer stopped is
+// still carried. Zero or less makes every topic stale at once, so the node
+// publishes nothing; past 500 ms a stopped writer's last value rides every
+// keyframe as current (and past about 106 days the nanosecond conversion
+// wraps negative). Construction refuses both sides, naming the key.
+TEST(TelemetryTest, StaleTimeoutOutsideItsRangeIsRefusedNamingTheKey) {
+  const auto construct = [](std::string_view value) -> std::string {
+    const std::string config = std::string{R"(
+[robot]
+period_us = 10000
+
+[studio]
+topic = "/talos/telemetry"
+
+[subsystems.demo]
+node = "//demo:node"
+
+[subsystems.demo.motors.m]
+can_id = 1
+
+[subsystems.telemetry]
+node = "//talOS/telemetry:node"
+stale_timeout_us = )"} + std::string{value} +
+                               "\n";
+    Sim sim = Sim::FromToml(config);
+    sim.add<ShapesNode>("demo");
+    try {
+      sim.add<Telemetry>("telemetry");
+    } catch (const std::invalid_argument& error) {
+      return error.what();
+    }
+    return "";
+  };
+
+  for (const std::string_view refused :
+       {"0", "-1", "500001", "9223372036854775807"}) {
+    const std::string error = construct(refused);
+    EXPECT_NE(error.find("stale_timeout_us"), std::string::npos)
+        << refused << ": '" << error << "'";
+  }
+  for (const std::string_view accepted : {"1", "500000"}) {
+    EXPECT_EQ(construct(accepted), "") << accepted;
+  }
+}
+
 TEST(TelemetryTest, PoseTopicExtraction) {
   const std::string kConfig = R"(
 [robot]
@@ -1486,7 +1531,7 @@ TEST(TelemetryMatrix, BadParameterFailsConstruction) {
   const std::string overlong_label_str(
       telemetry_wire::kMaxDictionaryStringBytes + 1, 'a');
 
-  // REQ-OPS-38: a 256-byte label is accepted at Telemetry construction.
+  // A 256-byte label is accepted at Telemetry construction.
   {
     Sim sim = Sim::FromToml(R"(
 [robot]
@@ -1514,8 +1559,8 @@ from = "autonomous.exact_len"
     EXPECT_EQ(dict.at("shooter/status/routine_index")->labels,
               (std::vector<std::string>{max_label_str}));
   }
-  // REQ-OPS-38: ApplyLabelSpecs accepts a signed integer (ChannelKind_Int)
-  // channel, not only unsigned integers.
+  // ApplyLabelSpecs accepts a signed integer (ChannelKind_Int) channel, not
+  // only unsigned integers.
   {
     Sim sim = Sim::FromToml(R"(
 [robot]
@@ -1542,8 +1587,8 @@ from = "autonomous.routines"
     EXPECT_EQ(dict.at("signed_int/state/mode_index")->labels,
               (std::vector<std::string>{"preload", "none", "taxi"}));
   }
-  // REQ-OPS-38: non-array `labels` and non-table elements inside `labels` are
-  // refused naming `labels` and `labels[0]`.
+  // Non-array `labels` and non-table elements inside `labels` are refused
+  // naming `labels` and `labels[0]`.
   struct RawLabelsCase {
     const char* what;
     const char* body;
@@ -1572,8 +1617,8 @@ node = "//talOS/telemetry:node"
           << error.what();
     }
   }
-  // REQ-OPS-38: an .fbs enum channel already carries labels from reflection
-  // and must be refused with "already has labels", not overwritten.
+  // An .fbs enum channel already carries labels from reflection and must be
+  // refused with "already has labels", not overwritten.
   {
     Sim sim = Sim::FromToml(R"(
 [robot]

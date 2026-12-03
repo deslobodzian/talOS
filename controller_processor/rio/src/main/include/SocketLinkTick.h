@@ -6,28 +6,18 @@
 #include <cstdio>
 #include <string_view>
 
-#include "DriverStationSampler.h"
 #include "LoopConsole.h"
 #include "RioLog.h"
 #include "RobotSafety.h"
 #include "SocketRetry.h"
 #include "driver_station/driver_station.h"
+#include "driver_station/sampler.h"
 #include "protocol/udp.h"
 
 namespace talos::rio {
 
-// RioLog kMessage indices (rate-limit keys) for socket-link reports in
-// Robot.cpp; 2 is Robot.cpp's kPersistMessage, 0, 7, 8, 13 and 16 to 31 are
-// PhoenixBackend's (configure failure, CAN bus status, CAN bus reader, restore
-// failure, licence refusals), and 9 to 12 are LoopConsole's.
-inline constexpr uint16_t kSocketMessage = 1;
-inline constexpr uint16_t kSocketOpenMessage = 3;
-inline constexpr uint16_t kSocketLostMessage = 4;
-inline constexpr uint16_t kSocketReplacedMessage = 5;
-inline constexpr uint16_t kSocketSendMessage = 6;
-inline constexpr uint16_t kSocketSendRecoveredMessage = 14;
-
-inline void ReportRioMessage(RioLog& log, uint16_t index,
+// Posts a kMessage line keyed by `index` (RioMessage, RioLog.h).
+inline void ReportRioMessage(RioLog& log, RioMessage index,
                              std::string_view text) {
   LogEvent event;
   event.index = index;
@@ -48,7 +38,7 @@ struct SocketLinkTickContext {
   uint64_t ds_refreshed_us{0};
   const driver_station::DriverStationData& driver_station_view;
   SocketRetry& socket_retry;
-  DriverStationSampler& ds_sampler;
+  driver_station::Sampler& ds_sampler;
   RioLog& log;
   LoopConsole& loop_console;
   std::array<uint8_t, protocol::kMaxPayloadSize>& ds_buffer;
@@ -178,9 +168,7 @@ void TickSocketLink(SocketLinkTickContext& ctx, EndpointLike& endpoint,
   };
 
   if (ctx.socket_retry.open()) {
-    const bool enabled = (mode_flags & driver_station::kDsAttached) != 0 &&
-                         (mode_flags & driver_station::kEnabled) != 0 &&
-                         (mode_flags & driver_station::kEStop) == 0;
+    const bool enabled = driver_station::GatewayEnabled(mode_flags);
     // Pre-arm the watchdog before Endpoint::Tick() when enabled with no active
     // command so a stall inside the first Apply()/ApplyOutputs() after enable,
     // disable or recovery is still neutralized (REQ-SAFE-25).
@@ -257,6 +245,40 @@ void TickSocketLink(SocketLinkTickContext& ctx, EndpointLike& endpoint,
     // The socket retry and the gateway's tick.
     ctx.log.ClosePhase(TickPhase::kLink, now_ns());
   }
+}
+
+// TickSocketLink() with the loop watchdog (LoopWatchdog.h) beaten through it,
+// then the console's gateway and send observations, then the tick's post-tick
+// beat: Robot::StartCompetition()'s step from the Driver Station observe to
+// that beat, so SocketRetry_test.cpp drives the beat Robot.cpp makes
+// (REQ-SAFE-25). `watchdog` is a LoopWatchdog, a recorder in tests.
+template <typename EndpointLike, typename GatewayLike, typename OpenInitial,
+          typename WatchdogLike, typename NowNsFn>
+void TickSocketLinkAndBeat(SocketLinkTickContext& ctx, EndpointLike& endpoint,
+                           GatewayLike& gateway,
+                           const OpenInitial& open_initial,
+                           WatchdogLike& watchdog, const NowNsFn& now_ns) {
+  const uint64_t now_us = ctx.now_us;
+  TickSocketLink(
+      ctx, endpoint, gateway, open_initial,
+      [&](uint64_t pre_arm_us) { watchdog.Beat(now_us, pre_arm_us); }, now_ns);
+
+  // A console line for each command expiry this tick found (no State
+  // reaches the main processor when its loss caused the expiry), each
+  // changed configuration it refused while enabled, and any EAGAIN send drop
+  // (including one on an ACK send masked by a State kSocketError).
+  ctx.loop_console.ObserveGateway(gateway);
+  ctx.loop_console.ObserveSendWouldBlock(endpoint.udp_stats().send_would_block);
+
+  // Refines any pre-arm deadline to the accepted command's expiry plus two
+  // periods (one for the tick that sees it and one for that tick's own work
+  // before its beat), or disarms back to 0 when no command is in force (a
+  // tick without one neutralized every output itself), so an on-time loop is
+  // never acted on. Only once the tick's outputs were applied: a tick that
+  // stalls before here leaves the deadline last beaten (the previous tick's,
+  // or this tick's pre-arm) in force.
+  watchdog.Beat(now_us,
+                WatchdogDeadlineUs(gateway.command_expiry_us(), ctx.period_us));
 }
 
 }  // namespace talos::rio

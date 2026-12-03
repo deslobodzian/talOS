@@ -55,13 +55,43 @@ cc_binary(
     ],
 )
 
+cc_library(
+    name = "recorder_test_support",
+    testonly = True,
+    hdrs = ["recorder_test_support.h"],
+    deps = [
+        ":recording",
+        "//talOS/vision:frame",
+        "@googletest//:gtest",
+    ],
+)
+
 cc_test(
     name = "recorder_test",
     size = "small",
     srcs = ["recorder_test.cc"],
     deps = [
         ":recorder",
+        ":recorder_test_support",
         ":recording",
+        "//talOS/vision:frame",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+        "@opencv//:core",
+        "@opencv//:imgcodecs",
+    ],
+)
+
+# A write failure and the size cap, on the recorder's writer thread in real
+# time: the integration lane (docs/TESTING.md §2), kept out of recorder_test.
+cc_test(
+    name = "recorder_real_clock_test",
+    size = "small",
+    srcs = ["recorder_real_clock_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":recorder",
+        ":recorder_test_support",
         "//talOS/vision:frame",
         "@googletest//:gtest",
         "@googletest//:gtest_main",

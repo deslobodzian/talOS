@@ -47,10 +47,14 @@ codecs unchanged, and each supplies only:
   (`PhoenixBackend`; `SimBackend`, `sim::PhysicsSimBackend`, the latter
   with a MuJoCo world as its external plant under the MuJoCo gateway);
 - a fixed-period loop that ticks the `Endpoint` on a monotonic clock
-  (`Gateway::SetClock`) with the Driver Station's enable, observes the same
-  flags in one `driver_station::ModeTracker` every tick, and sends Driver
-  Station packets stamped by it and carrying the gateway's boot id (random
-  and nonzero per program start, the one its State carries);
+  (the RoboRIO program also hands the gateway that clock,
+  `Gateway::SetClock`, so a stalled `Read` is checked against the time it
+  ended; `sim_gateway` and the MuJoCo gateway do not, so their States
+  depend only on the tick times) with the Driver Station's enable,
+  observes the same flags in one `driver_station::ModeTracker` every tick,
+  and sends Driver Station packets stamped by it and carrying the gateway's
+  boot id (random and nonzero per program start, the one its State
+  carries);
 - its Driver Station source (the RoboRIO's NetComm reader, a scripted one in
   simulation);
 - a UDP socket connected to one companion address (built into the RoboRIO
@@ -96,7 +100,8 @@ Allowed dependencies:
   `after_update()`) and the framework hooks in `detail::NodeAccess`
   (`//talOS/node:access`). Privileged framework targets (`//talOS/node:access`,
   `//talOS/node:access_hdr`, `//talOS/node:loop_port`, `//talOS/devices:access`,
-  `//talOS/devices:access_hdr`, `//talOS/hardware:hardware`, `//talOS/ipc:ipc`,
+  `//talOS/devices:access_hdr`, `//talOS/hardware:{hardware,codecs}`,
+  `//talOS/ipc:ipc`,
   `//talOS/rtms:{rtms,wake,process_liveness}`,
   `//talOS/memory:{shared_memory,residency}`,
   `//talOS/events:{events,events_os,input_replay}`,
@@ -108,12 +113,23 @@ Allowed dependencies:
   `//talOS/simulation/mujoco/fields/rebuilt_2026:rules`,
   `//talOS/vision/capture:avfoundation`) are non-public in Bazel, and internal
   transport/wire/access deps of `//talOS/node:node` and
-  `//talOS/devices:devices` live in `implementation_deps`, so robot node code
-  cannot include or link them (RULES.md 2).
+  `//talOS/devices:devices`, and of every other talOS library robot code may
+  depend on, live in `implementation_deps`, so robot node code cannot
+  include them (RULES.md 2; `tools/check_layers.py` walks those libraries'
+  `deps` and the files they list). Two bench packages hold a grant,
+  each for a program there that is no node: `//talOS/hardware:hardware` and
+  `//talOS/ipc:ipc` to `//bench/main_processor/swerve_module` for
+  `:send_target`, a CLI that writes a target lane by hand (only
+  `send_target.cc` may include their headers, `tools/check_layers.py`'s
+  `NON_NODE_CLI_FILES`), and `//talOS/launcher:launcher_lib` to
+  `//bench/main_processor` for `bundle_test`'s `:bundle_test_stop_timeout`.
 - `talOS/` never depends on a robot, an example or `studio/`.
 - Python reaches talOS only through the C ABI in `talOS/node_api`; it does not
   reimplement a wire format, a memory layout, a state machine, or a C++ node
-  (C++ nodes exposed to Python use `TALOS_EXPORT_NODE` and `talos.cpp_node`).
+  (C++ nodes exposed to Python use `TALOS_EXPORT_NODE` and `talos.cpp_node`),
+  except the message struct codec (`talos._messages`), which reads each
+  struct's layout from its `.bfbs` schema and is held byte for byte to
+  flatc's C++ by `//talOS/python:messages_test`.
 - Adding a node in one language never requires modifying code in another
   language: cross-cutting robot wiring (target policies, `teleop`, `telemetry`) is driven by TOML configuration.
 - Nodes share only messages and topic names (`talos_messages`), never each
@@ -142,7 +158,7 @@ Beside the stack:
 | `talOS/teleop` | `:node` framework teleop node; `:deadband` stick deadband calculation; declarative button/axis-to-lane mapping |
 | `talOS/schema` | `talos::Descriptor<M>` (`.bfbs` bytes, name, schema hash), `talos::schema::struct_hash`, the unit-suffix table, field paths (`:field_path`: a struct's scalar by `a/b` path, encoded from TOML by `teleop`, read per tick by `telemetry`); Python `talos_schema` and upstream `reflection` classes |
 | `talOS/build/contract.bzl` | `talos_cc_node`, `talos_py_node`, `talos_cc_shared_node` (C++ nodes for `talos.cpp_node`, linked against `libtalos_node.so`), `talos_messages`, `talos_bundle`, `talos_graph_test` and `talos_sim` (`bazel run` of a config against the simulator; the last three fed by a config's generated `robot_manifest.bzl`, `tools/sync_manifest.py`), `talos_sim_test` (runs a `talos_sim` target and fails unless every member ran once and exited 0 and the bridge received State); each names its own talOS targets by `Label`, so it works with talOS as `@talos` |
-| `talOS/mechanisms` | configured building blocks for robot nodes: `PositionMechanism`, `VelocityMechanism`, `RollerWithSensor`; depends only on `talOS/devices`' public API (handles, `robot_enabled`, `RequireInUpdate`), `talOS/node`, `talOS/configuration`, `//talOS/hardware:config` (a motor's own config: limits, frame, gains) and `//talOS/msgs:control`, and is used by robot code; a node still gates on its own `Target`. `talOS/node_api` wraps the classes in its C ABI, so Python nodes compose them as `talos.mechanisms` |
+| `talOS/mechanisms` | configured building blocks for robot nodes: `PositionMechanism`, `VelocityMechanism`, `RollerWithSensor`; depends only on `talOS/devices`' public API (handles, `robot_enabled`, `RequireInUpdate`), `talOS/node`, `talOS/configuration`, `//talOS/hardware:config` (a motor's own config: limits, frame, gains; and `hardware::OwnerTimeoutUs`, the bridge's owner timeout, which decides when a hold re-latches) and `//talOS/msgs:control`, and is used by robot code; a node still gates on its own `Target`. `talOS/node_api` wraps the classes in its C ABI, so Python nodes compose them as `talos.mechanisms` |
 | `talOS/geometry` | header-only SO2/SE2/SO3/SE3 on Eigen 3.4 (`@eigen3`); C++ drivetrain kinematics and vision transforms |
 | `talOS/aiming` | shooter aiming library (no node): `ShotTable` (distance → flywheel, hood, time of flight; clamped and flagged outside its range), `TargetSolver` (static and shoot-on-the-move aim for a fixed shooter or a turret, bounded time-of-flight iteration) and `ReadinessGate` (ready to fire, first failing reason, tick debounce) |
 | `talOS/trajectory` | time-indexed holonomic trajectories (`sample(t)`, event markers, splits), the Choreo `.traj` loader (`@nlohmann_json`), straight-line moves between two poses (`MakeStraightLine`, trapezoidal, allocation-free into a reserved trajectory), alliance flips (rotate or mirror) and `HolonomicFollower` (feedforward plus PID to a chassis speed); depends only on `talOS/geometry` |
@@ -154,8 +170,11 @@ Live node identity is registered before user construction, with the
 Endpoints and active-reader liveness appear only after the event loop starts;
 the launcher then compares each run's endpoints with its `--describe` probe
 once ([live endpoints](talOS/launcher/README.md#live-endpoints)).
-The launcher enforces a fixed 30-second construction deadline from spawn;
+The launcher enforces a fixed 30-second construction deadline;
 processes with no registry row retain the ordinary 5-second startup grace.
+Both count from a restart's spawn, and for every first run from the start
+of supervision, after the whole roster has been spawned
+([liveness](talOS/launcher/README.md#restarts)).
 Neither initializing nor failed optional nodes block control peers.
 
 
@@ -252,9 +271,15 @@ process and the bridge. Each `get()` records the selected source in the node's
 live registry row, which is how Studio's system view shows who drives each
 subsystem. A missing optional policy lane remains a warning. With
 `[robot] require_target_coverage = true` (default: `commissioned`'s value), every described
-subsystem that reads its own target lanes must have at least one writer among
-each nonempty Driver Station mode's policy sources; missing coverage is a graph
-error naming the subsystem, mode, and lanes. `commissioned = true` requires
+subsystem that reads target lanes must, in each nonempty Driver Station mode,
+read at least one of that mode's policy lanes, as its `--describe` reports it,
+that has a writer; missing coverage is a graph error naming the subsystem,
+mode, and lanes. A `Target` lane a `remap` moved to another name under
+`/<subsystem>/target/` that no other source of its policy uses is that
+source's lane, and its writer covers the source's modes; one moved off the
+subsystem, or onto a name another source uses, covers nothing and is itself
+an error there (a warning without coverage; [NAMING.md](talOS/NAMING.md#topics)).
+`commissioned = true` requires
 target coverage as `require_target_coverage = true` does (the config file's
 `commissioned`, not `--sim`'s in-memory one), and config load refuses it
 beside an explicit `require_target_coverage = false`; a subsystem with no
@@ -292,9 +317,11 @@ when the link recovers from a stale spell (sampled or not); when the
 producer's evaluations stop for `command_timeout_us`; and on `disarm()`. A
 non-bridge node that explicitly reads the Driver Station (constructs
 `talos::DriverStation` / `talos.DriverStation` or directly subscribes to
-`/hw/state/driver_station`) and publishes any target lane in that subsystem's
-`teleop` target policy must open that lane with a `talos::OperatorArming`
-(marking the endpoint `operator_arming`; REQ-SAFE-14). Both node startup
+`/hw/state/driver_station`) and publishes any target lane in a subsystem's
+`teleop` target policy (one named by a `teleop` source, or the lane a `remap`
+moved a subsystem's `Target` to read a `teleop` source from) must open that
+lane with a `talos::OperatorArming` (marking the endpoint `operator_arming`;
+REQ-SAFE-14). Both node startup
 (live runs, standalone binaries, `testing::Sim`, and `--allow-graph-errors`,
 including lazy `DriverStation` or lane opens in `update()`) and `LintGraph`
 refuse an unarmed `teleop`-policy lane on an explicit Driver Station reader,
@@ -430,14 +457,22 @@ configuration/subsystems/*.toml [subsystem] name, node = "//...:node", period_us
 A manifest entry may also set `node = "//...:target"`, which overrides the
 subsystem file's `node`, so one set of subsystem files can serve two manifests
 (see `examples/superstructure/config/`). A single-file `robot.toml` with
-`[subsystems.<name>]` tables also works; most test configs use it. Devices are
+`[subsystems.<name>]` tables also works; most test configs use it. Config
+load refuses a robot config, include, subsystem or defaults file whose name
+does not end in `.toml`, naming the file: `tools/check_commissioning.py`
+finds the configs it guards by that suffix (RULES.md 4), and `talos_bundle`,
+`talos_sim` and `talos_graph_test` fail analysis on a config or config file
+a rule generates rather than one committed (a sim's or graph test's build,
+on a `.toml` inside a generated directory of its runfiles). Devices are
 addressed by name. A subsystem key the framework does not own
 (`config::kFrameworkSubsystemKeys`) is a node's parameter, so config load
 refuses only a framework section spelled in the singular (`target`, `motor`,
-`sensor`, ...), naming the key and its subsystem file (or
-`[subsystems.<name>]` in a single-file config). A node declares its
-parameters by reading them in its constructor (`param`, `param_of`), which
-its `--describe` reports, and the launcher refuses a key no node read
+`sensor`, ...), a `remap` that is not a table and a `[simulation]` section
+(the robot config's, at its top level), naming the key and its subsystem
+file (or `[subsystems.<name>]` in a single-file config). A node
+declares its parameters by reading them in its constructor (`param`,
+`param_of`), which its `--describe` reports, and the launcher refuses a key
+no node read
 ([parameter keys](talOS/launcher/README.md#parameter-keys)).
 `[trajectories]` maps a name to a data file (a Choreo `.traj`), its path
 relative to the file that sets it (a subsystem file's entry overrides its
@@ -464,17 +499,23 @@ manifest fails the build with the regenerate command.
 
 ## Where a new thing goes
 
+talOS ships no mechanism, drivetrain, camera or pose-estimator node for a
+robot to configure: each is robot code, a node the robot's team writes and
+owns (from the scaffold, on `talOS/mechanisms`, or from nothing), never a
+mechanism configured by TOML alone. The framework nodes a robot configures in
+TOML are `teleop` and `telemetry`.
+
 | New thing | Where |
 |---|---|
 | a mechanism | a node package beside the robot config's other nodes, plus a subsystem file and a `[[subsystems]]` entry, then regenerate the manifest; in a robot repository `bazel run @talos//tools:new_subsystem -- <name> --lang cpp\|py`, from its root, does all of it, putting the package in the directory that holds most of the config's own nodes (the repository root, `<name>/`, in one made from the template; `main_processor/<name>/` where they are `//main_processor/<node>:node`), else beside the config ([examples/robot_repo](examples/robot_repo/README.md#add-a-subsystem)); inside talOS `bazel run //tools:new_subsystem -- <name> --lang cpp\|py --robot <robot>` does it for `<robot>/main_processor/<name>/` (walkthrough in [examples/superstructure](examples/superstructure/README.md)). A node is best a thin wrapper over a [`talOS/mechanisms`](talOS/mechanisms/README.md) building block (`talos.mechanisms` in Python), as `examples/superstructure/cpp/elevator.h` and the generated `--type position` node are |
 | a mechanism in its own repository | `bazel run //tools:new_subsystem -- <name> --lang cpp\|py --standalone DIR` writes a Bzlmod repo (overriding `@talos` with this checkout); the robot adds `bazel_dep` + `local_path_override`, a subsystem file naming `@<name>//:node`, and its `[[subsystems]]` entry |
-| a camera | a camera node of the robot's, built on `talOS/vision`, with its calibrated subsystem file `subsystems/<camera>.toml` beside the robot config ([calibration](docs/BRINGUP.md#camera-intrinsics-calibration)), a `[[subsystems]]` entry and regenerated manifest |
+| a camera | a camera node of the robot's, built on `talOS/vision`, that opens its camera only once its loop runs ([devices a node opens itself](docs/NODE_DEVELOPMENT_GUIDE.md#devices-a-node-opens-itself)), with its calibrated subsystem file `subsystems/<camera>.toml` beside the robot config ([calibration](docs/BRINGUP.md#camera-intrinsics-calibration)), a `[[subsystems]]` entry and regenerated manifest |
 | a trajectory | a Choreo `.traj` file (beside its `.chor` project) in a `trajectories/` directory beside the robot config, named in the following node's subsystem file under `[trajectories]` and loaded with `talOS/trajectory`; regenerate the manifest so `CONFIG_FILES`, and the bundle, carry it |
 | a message or topic | the owning package's `.fbs` and `BUILD` declaration via `talos_messages(topics = ...)`, which generates `topics.h` |
 | a producer of an existing target | a `talos::TargetLane` on `/<sub>/target/<source>` (opened with a `talos::OperatorArming` when it maps operator input), and `<source>` in that subsystem's policy (`[robot.targets]` or its `[targets]`); the launcher refuses a lane no mode lists |
 | a device type | `talOS/hardware` (config + wire), `talOS/devices`, `talOS/python/talos/devices.py`, and the RoboRIO program |
 | a node-API feature | `talOS/node`, mirrored in `talOS/node_api` and `talOS/python/talos` |
-| a robot | its own repository (next row): `bazel run //tools:new_robot -- <name> --standalone DIR`, from a talOS checkout, makes one ([docs/FIRST_MECHANISM.md](docs/FIRST_MECHANISM.md)). Inside talOS, for its own tests, a directory at the workspace root like `bench/`: `bazel run //tools:new_robot -- <name> --mechanism <mech> --lang cpp\|py` writes its configuration (teleop, telemetry), simulation config `robot_sim.toml`, manifests, graph tests, bundle and first mechanism; `./sim.sh --config <name>/main_processor/configuration/robot_sim.toml --sim-gateway` runs it |
+| a robot | its own repository (next row): `bazel run //tools:new_robot -- <name> --standalone DIR`, from a talOS checkout, makes one ([docs/FIRST_MECHANISM.md](docs/FIRST_MECHANISM.md)). Inside talOS, for its own tests, a directory at the workspace root like `bench/`: `bazel run //tools:new_robot -- <name> --mechanism <mech> --lang cpp\|py` writes its configuration (teleop, telemetry), simulation config `robot_sim.toml`, manifests, graph tests, bundle and first mechanism, and lists its root in `docs/REQUIREMENTS.md`'s package scope; `./sim.sh --config <name>/main_processor/configuration/robot_sim.toml --sim-gateway` runs it |
 | a robot in its own repository | a Bzlmod repository that pins a talOS checkout with `bazel_dep` + `local_path_override` (one beside the repository, `../talos`, or a git submodule `talos/`; [glossary](docs/GLOSSARY.md)), its configs naming talOS's programs by `@talos//` labels, with `talos_graph_test`, `talos_bundle`, `talos_sim` and `talos_sim_test`; [examples/robot_repo](examples/robot_repo/README.md) is one, and says what it shares with talOS (`talos.bazelrc`, imported by its `.bazelrc`; `.bazelversion`; the default Python); `new_robot --standalone` copies it without its example mechanisms |
 | a controller processor | a sibling of `controller_processor/rio/` speaking `talOS/protocol` |
 | a viewer tab | `studio/` |

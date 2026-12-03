@@ -13,16 +13,29 @@ both are tested the same way because both run the same
 
 The second one is the real RoboRIO program. It is slower to start, because it
 goes through Gradle, but it exercises the actual `Robot` loop and the actual
-Driver Station enable path, so it also runs two scenarios that the
+Driver Station enable path. Its driving scenario disables the Driver Station
+while the wheel is driven, and the program must stop on the tick that
+observed it (judge_disable). It also runs two scenarios that the
 stand-alone gateway cannot: with the Driver Station never enabled, the
-module must not move at all; and with the Driver Station still enabled and
+module must not move at all and the RoboRIO program, configured and offered
+the node's commands, must take none of them (its own Driver Station gate,
+judged from its States at a relay in front of the bridge); and with the
+Driver Station still enabled and
 the wheel driven, the main processor falls silent at once, and the RoboRIO
 program alone must neutralize every output on its first tick at or past the
 command's expiry (REQ-SAFE-16, REQ-SAFE-17, REQ-SAFE-18), judged from its
-own States on its own clock.
+own States on its own clock. Each of the three starts must carry its own
+nonzero boot id (REQ-SAFE-11).
 
 Logs go to a new directory under the system temporary directory, or under
 --output-dir when given (CI keeps that directory when the run fails).
+
+Its processes share the shared-memory namespace's topics (TALOS_SHM_NAMESPACE,
+else Bazel's TEST_TMPDIR, else the ordinary names) with any launcher session
+in it, so the run first waits, up to 30 s, until no launcher session holds
+that namespace, and holds the launcher's session lock until it ends (a
+launcher started meanwhile is refused); it then needs UDP ports 5802 and 5803
+free.
 
 First build: bazel build //bench/main_processor/swerve_module:all \
                          //talOS/simulation:sim_gateway \
@@ -32,6 +45,9 @@ Run from any directory.
 """
 
 import argparse
+import bisect
+import contextlib
+import fcntl
 import json
 import math
 import os
@@ -47,15 +63,32 @@ import threading
 import time
 from pathlib import Path
 
+try:
+    from talOS.memory.shm_name import shm_name
+except ImportError:  # run as python3 tools/test_rio_in_the_loop.py
+    sys.path.append(str(Path(__file__).resolve().parents[1]))
+    from talOS.memory.shm_name import shm_name
+
 # The gateway outlives the bridge and the bridge outlives the node, so the
 # driving scenario's final State comes after commands stop arriving. That
-# State does not single out the gateway's own stop: the target is released at
-# 2 s and the node and bridge exit first, and under --wpilib the Driver
-# Station also disables at 9 s. The silent-main-processor scenario checks the
-# gateway's own stop.
+# State does not single out the gateway's own stop: the target is released
+# and the node and bridge exit first, and under --wpilib the Driver Station
+# has disabled while the wheel was driven (judge_disable). The
+# silent-main-processor scenario checks the gateway's own stop.
 GATEWAY_SECONDS = 10
 BRIDGE_SECONDS = 8
 NODE_SECONDS = 6
+# Under --wpilib the Driver Station's schedule holds teleop this long from the
+# configuration push, then disables. The node starts at the enable and
+# send_target half a second later; its target, held WPILIB_TARGET_SECONDS,
+# drives the wheel from about a second after the push until well past the
+# disable, so the disable lands about two seconds into the drive, with two
+# seconds of target left.
+DRIVEN_DISABLE_SECONDS = 3
+WPILIB_TARGET_SECONDS = 4
+# How long after the disable its States are judged: the stop, the motor
+# voltage settling (four status periods) and a stretch of neutral after it.
+DISABLE_JUDGED_US = 500_000
 
 # Under WPILib the robot's run timer and the bridge both start when the
 # robot's gateway socket opens, after Gradle and the JVM are up, so a cold
@@ -143,6 +176,14 @@ DRIVEN_VOLTS = 1.0
 DRIVEN_RPS = 1.0
 # Bounds only a hang: every wait below ends on a State or a process exit.
 SILENT_WAIT_SECONDS = 30
+# The launcher's session lock (talOS/launcher/session_lock.h
+# kSessionLockName) and its lock files' mode (talOS/introspection/
+# lock_file.h kLockFileMode). An ending session holds the lock for a
+# fraction of a second past its members' exit; past this bound a running
+# session holds it.
+SESSION_LOCK_NAME = "/talos_session"
+LOCK_FILE_MODE = 0o666
+SESSION_LOCK_SECONDS = 30
 
 # What the scenario decodes of the RoboRIO link, as talOS/hardware/messages.cc
 # and talOS/protocol/frame.h encode it at protocol version 12. A frame of
@@ -170,12 +211,21 @@ COUNTERS = struct.Struct("<4I")
 # config, boot, epoch, observed time; motor, digital and PWM counts.
 COMMAND_BASE = struct.Struct("<4Q3H")
 MOTOR_REQUEST = struct.Struct("<HBBdd")
-DIGITAL_OUTPUT_REQUEST_SIZE = 3
+DIGITAL_OUTPUT_REQUEST = struct.Struct("<HB")
+DIGITAL_OUTPUT_REQUEST_SIZE = DIGITAL_OUTPUT_REQUEST.size
 # id, mode (0 no pulse, 1 a pulse), output.
-PWM_REQUEST_SIZE = 11
+PWM_REQUEST = struct.Struct("<HBd")
+PWM_REQUEST_SIZE = PWM_REQUEST.size
 NEUTRAL_MODE = 0
 FLAG_CONFIGURED, FLAG_ENABLED = 1, 2
 FLAG_COMMAND_ACTIVE, FLAG_HARDWARE_FAULT = 4, 8
+# The Driver Station payload's fixed start (talOS/driver_station/
+# driver_station.cc Encode): sample time, mode since, boot, FMS flags.
+DRIVER_STATION_PREFIX = struct.Struct("<3QI")
+DS_ATTACHED, DS_ENABLED, DS_ESTOP = 1, 4, 64
+# The bridge's line for each gateway boot it accepts a State of.
+GATEWAY_BOOT = re.compile(r"^hardware_node: gateway boot (\d+): ",
+                          re.MULTILINE)
 
 
 def host_sleep_seconds():
@@ -239,11 +289,18 @@ class Scenario:
                                "--duration-s", str(seconds)])
 
     def start_wpilib_gateway(self, seconds, enabled=True, disable_after_ms=None,
-                             enable_when_configured=False):
+                             enable_when_configured=False, schedule=None):
         environment = dict(os.environ)
         # The simulated robot has no Driver Station of its own, and it must stop
         # on its own rather than be killed, so that its summary line is written.
-        if enable_when_configured:
+        environment.pop("TALOS_SIM_DS_SCHEDULE", None)
+        if schedule is not None:
+            # SimDriverStation's mode schedule, whose clock starts when a push
+            # acknowledged in this boot configures the gateway; it takes
+            # neither TALOS_SIM_DS nor a disable time.
+            environment.pop("TALOS_SIM_DS", None)
+            environment["TALOS_SIM_DS_SCHEDULE"] = schedule
+        elif enable_when_configured:
             # The gateway refuses hardware configuration while enabled, so an
             # enabled-at-startup robot wedges: the bridge's config push is
             # refused forever and no command is ever accepted. Start disabled
@@ -486,6 +543,126 @@ def check_ports(ports=(5802, 5803)):
                     "gateway, bridge or sim.sh is running") from None
 
 
+class _SessionLockWaitExpired(Exception):
+    pass
+
+
+def _session_lock_wait_expired(_signum, _frame):
+    raise _SessionLockWaitExpired
+
+
+def session_lock_path():
+    """The launcher's session lock file in this process's namespace.
+
+    talos::introspect::LockFilePath(ShmObjectName(kSessionLockName)):
+    talOS/introspection/lock_file.h LockDirectory and LockFilePath,
+    talOS/launcher/session_lock.h kSessionLockName and SessionLock::Acquire,
+    the namespace as talOS/memory/shared_memory_ptr.h ShmObjectName picks it.
+    Held to the launcher by test_rio_in_the_loop_test.
+    """
+    namespace = os.environ.get("TALOS_SHM_NAMESPACE")
+    test_tmpdir = os.environ.get("TEST_TMPDIR")
+    if namespace is None and test_tmpdir:
+        directory = test_tmpdir
+    elif sys.platform.startswith("linux") and os.path.isdir("/dev/shm"):
+        directory = "/dev/shm"
+    else:
+        directory = "/tmp"
+    if namespace is None:
+        namespace = test_tmpdir or ""
+    mapped = shm_name(SESSION_LOCK_NAME, namespace).lstrip("/")
+    return Path(directory) / f"talos-{mapped}.lock"
+
+
+def _open_lock_file(path):
+    """introspect::OpenLockFile(path, O_RDWR): an existing file opened
+    without O_CREAT (fs.protected_regular), else created exclusively."""
+    flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW
+    for _ in range(100):
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            try:
+                fd = os.open(path, flags | os.O_CREAT | os.O_EXCL,
+                             LOCK_FILE_MODE)
+            except FileExistsError:
+                continue
+        status = os.fstat(fd)
+        if status.st_uid == os.geteuid() and (
+                status.st_mode & 0o7777) != LOCK_FILE_MODE:
+            os.fchmod(fd, LOCK_FILE_MODE)
+        return fd
+    raise RuntimeError(f"cannot open the session lock {path}")
+
+
+def _lock_holder(fd):
+    """The pid holding a write-conflicting record lock on fd's file, or
+    None (F_GETLK)."""
+    if sys.platform == "darwin":
+        layout = struct.Struct("@qqihh")  # start, len, pid, type, whence
+        query = layout.pack(0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        _, _, pid, kind, _ = layout.unpack(
+            fcntl.fcntl(fd, fcntl.F_GETLK, query))
+    else:
+        layout = struct.Struct("@hhqqi")  # type, whence, start, len, pid
+        query = layout.pack(fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+        kind, _, _, _, pid = layout.unpack(
+            fcntl.fcntl(fd, fcntl.F_GETLK, query))
+    return None if kind == fcntl.F_UNLCK else pid
+
+
+def hold_session_lock(bound_s=SESSION_LOCK_SECONDS):
+    """Wait for this namespace's launcher session to end, then hold its lock.
+
+    Free UDP ports do not mean the session is over: its members have exited,
+    but its launcher unlinks the session's topic segments after its final
+    manifest and only then releases this lock. A run started in between
+    attaches its node and bridge to those segments, and the target lane that
+    send_target opens after the unlink is a new segment the node never sees.
+    Held for the run, the lock also makes a launcher started meanwhile
+    refuse rather than replace the run's topics.
+
+    The launcher's lock: a POSIX record lock (fcntl, which fcntl.lockf is)
+    on the whole file, released when this process exits. Taken on the file
+    the path still names, since a namespaced launcher unlinks the file
+    before it releases it. Returns the descriptor to keep open; fails after
+    bound_s naming the holder's pid.
+    """
+    path = session_lock_path()
+    previous = signal.signal(signal.SIGALRM, _session_lock_wait_expired)
+    signal.setitimer(signal.ITIMER_REAL, bound_s)
+    fd = -1
+    try:
+        while True:
+            fd = _open_lock_file(path)
+            fcntl.lockf(fd, fcntl.LOCK_EX)
+            # introspect::LockFileIsCurrent; when it is not, lock anew.
+            held = os.fstat(fd)
+            try:
+                named = os.lstat(path)
+            except FileNotFoundError:
+                named = None
+            if named is not None and (held.st_dev, held.st_ino) == (
+                    named.st_dev, named.st_ino):
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                fd, locked = -1, fd
+                return locked
+            os.close(fd)
+            fd = -1
+    except _SessionLockWaitExpired:
+        holder = _lock_holder(fd) if fd >= 0 else None
+        raise RuntimeError(
+            f"a launcher session (pid {holder if holder else 'unknown'}) "
+            f"has held this shared-memory namespace's session lock ({path}) "
+            f"for {bound_s} s: stop it first; this run's topics would be "
+            f"replaced or unlinked under it") from None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if fd >= 0:
+            os.close(fd)
+
+
 def check_nothing_restored(gateway_text, saved):
     """Refuse a RoboRIO program that restored a saved configuration.
 
@@ -618,7 +795,7 @@ def decode_frame(data):
 
 def decode_state(payload):
     """The fields of a State this scenario judges, as a dict."""
-    (_config, _boot, epoch, sample_us, last_command_sequence, _probe,
+    (config, boot, epoch, sample_us, last_command_sequence, _probe,
      sequence, _revision, _program, _dirty, flags, motor_count, sensor_count,
      digital_input_count, digital_output_count, analog_input_count,
      encoder_count, pwm_count) = STATE_BASE.unpack_from(payload)
@@ -653,14 +830,15 @@ def decode_state(payload):
     for _ in range(pwm_count):
         pwm_outputs.append(PWM_SAMPLE.unpack_from(payload, offset))
         offset += PWM_SAMPLE.size
-    _rejected, _neutralized, apply_failures, resets = COUNTERS.unpack_from(
+    rejected, _neutralized, apply_failures, resets = COUNTERS.unpack_from(
         payload, len(payload) - COUNTERS.size)
     return {
         "sequence": sequence, "sample_us": sample_us, "epoch": epoch,
         "flags": flags, "last_command_sequence": last_command_sequence,
         "motors": motors, "digital_outputs": digital_outputs,
         "pwm_outputs": pwm_outputs, "apply_failures": apply_failures,
-        "resets": resets,
+        "resets": resets, "rejected": rejected, "boot": boot,
+        "config": config,
     }
 
 
@@ -683,12 +861,113 @@ def decode_command(payload):
     return observed_us, motors
 
 
+def command_identity(payload):
+    """What Gateway::Accept's count turns on in a Command besides its
+    observation and sequence, as a dict: its config, boot and epoch, its
+    device ids (motors, digital outputs, PWM outputs, in order), and
+    whether it drives nothing by gateway.cc's DrivesNothing (every motor
+    neutral, slot at most 2, zero demand and feedforward; every digital
+    output off; every PWM output off; the ids are compared with a State's
+    by the caller). The payload has passed decode_command."""
+    (config, boot, epoch, _observed, motor_count, digital_count,
+     pwm_count) = COMMAND_BASE.unpack_from(payload)
+    offset = COMMAND_BASE.size
+    nothing = True
+    motor_ids, digital_ids, pwm_ids = [], [], []
+    for _ in range(motor_count):
+        motor_id, mode, slot, demand, feedforward = (
+            MOTOR_REQUEST.unpack_from(payload, offset))
+        motor_ids.append(motor_id)
+        nothing = (nothing and mode == NEUTRAL_MODE and slot <= 2 and
+                   demand == 0 and feedforward == 0)
+        offset += MOTOR_REQUEST.size
+    for _ in range(digital_count):
+        output_id, value = DIGITAL_OUTPUT_REQUEST.unpack_from(payload, offset)
+        digital_ids.append(output_id)
+        nothing = nothing and not value
+        offset += DIGITAL_OUTPUT_REQUEST.size
+    for _ in range(pwm_count):
+        output_id, mode, _output = PWM_REQUEST.unpack_from(payload, offset)
+        pwm_ids.append(output_id)
+        nothing = nothing and mode == 0
+        offset += PWM_REQUEST.size
+    return {"config": config, "boot": boot, "epoch": epoch,
+            "ids": (tuple(motor_ids), tuple(digital_ids), tuple(pwm_ids)),
+            "drives_nothing": nothing}
+
+
+def state_ids(state):
+    """A State's device ids in the order command_identity gives a
+    Command's: the configuration's motors, digital outputs, PWM outputs."""
+    return (tuple(m[0] for m in state["motors"]),
+            tuple(d[0] for d in state["digital_outputs"]),
+            tuple(p[0] for p in state["pwm_outputs"]))
+
+
+def decode_driver_station(payload):
+    """The mode fields of a Driver Station packet, as a dict."""
+    if len(payload) < DRIVER_STATION_PREFIX.size:
+        raise RuntimeError(f"Driver Station packet of {len(payload)} bytes: "
+                           f"update this script's decoder")
+    sample_us, mode_since_us, boot, flags = (
+        DRIVER_STATION_PREFIX.unpack_from(payload))
+    return {"sample_us": sample_us, "mode_since_us": mode_since_us,
+            "boot": boot, "flags": flags}
+
+
+def gateway_boot(bridge_text, states):
+    """The boot id of one scenario's RoboRIO program run.
+
+    The bridge prints a line for each gateway boot it accepts a State of
+    (HardwareNode::ReportGatewayBuild), and every State the relay recorded
+    carries the boot too: both must name the same one, and it is never 0.
+    """
+    printed = {int(boot) for boot in GATEWAY_BOOT.findall(bridge_text)}
+    recorded = {state["boot"] for state in states}
+    if len(printed) != 1 or recorded != printed:
+        raise RuntimeError(
+            f"one RoboRIO program run is one gateway boot, but the bridge "
+            f"reported boots {sorted(printed)} and the States carried "
+            f"{sorted(recorded)}")
+    boot = printed.pop()
+    if boot == 0:
+        raise RuntimeError("the RoboRIO program ran with boot id 0")
+    return boot
+
+
+def check_boots_differ(boots):
+    """Every RoboRIO program start of a run has its own boot id ({scenario:
+    boot id}): a reused one would let a command built against one start's
+    State pass the next start's boot check, and a consumer would order the
+    new start's restarted clock after the old one (REQ-SAFE-11)."""
+    if len(set(boots.values())) != len(boots):
+        raise RuntimeError(f"RoboRIO program starts reused a boot id: "
+                           f"{boots}")
+
+
+def monotonic_us():
+    """CLOCK_MONOTONIC in microseconds: on Linux both Python's monotonic
+    clock and libstdc++'s steady_clock, the RoboRIO program's NowUs()
+    (Robot.cpp), read it, so the relay's times and a State's sample_us
+    compare."""
+    return time.monotonic_ns() // 1000
+
+
+def gateway_enabled(flags):
+    """driver_station::GatewayEnabled: attached, enabled, not e-stopped."""
+    return (flags & (DS_ATTACHED | DS_ENABLED | DS_ESTOP) ==
+            DS_ATTACHED | DS_ENABLED)
+
+
 class Relay:
     """The main processor's end of the RoboRIO link, as the RoboRIO sees it.
 
     It holds 127.0.0.1:5803, where the RoboRIO program sends, and relays
     every datagram both ways between it and a bridge started on other
-    ports, recording each State it receives and each command it forwards.
+    ports, recording each State it receives and each command it forwards,
+    each with its arrival: its place among the frames the relay saw, both
+    ways. A command that arrives after a State reaches the RoboRIO program
+    after the tick that sent that State.
     The cut (`wait(..., cut=True)`) is the main processor dying: from then
     on nothing crosses the relay in either direction, and it only listens. Its
     sends keep leaving without an error, as they would towards a powered-off
@@ -715,8 +994,14 @@ class Relay:
         self.condition = threading.Condition()
         self.forwarding = True
         self.forwarded_after_cut = 0
+        self.arrivals = 0
         self.states = []
         self.commands = {}
+        # (arrival, frame sequence, command_identity with forwarded_us) of
+        # every forwarded command, in order.
+        self.command_arrivals = []
+        # Every Driver Station packet the RoboRIO program sent, in order.
+        self.driver_station = []
         self.driver_station_after_cut = 0
         self.error = None
         self.stopping = threading.Event()
@@ -755,31 +1040,66 @@ class Relay:
             if frame is None:
                 return
             frame_type, _sequence, payload = frame
+            self.arrivals += 1
             if frame_type == STATE_FRAME:
-                self.states.append(decode_state(payload))
+                state = decode_state(payload)
+                state["arrival"] = self.arrivals
+                state["received_us"] = monotonic_us()
+                self.states.append(state)
                 self.condition.notify_all()
-            elif frame_type == DRIVER_STATION_FRAME and not self.forwarding:
-                self.driver_station_after_cut += 1
+            elif frame_type == DRIVER_STATION_FRAME:
+                packet = decode_driver_station(payload)
+                packet["arrival"] = self.arrivals
+                self.driver_station.append(packet)
+                if not self.forwarding:
+                    self.driver_station_after_cut += 1
 
     def _from_bridge(self, data):
         with self.condition:
             if not self.forwarding:
                 return
             frame = decode_frame(data)
-            if frame is not None and frame[0] == COMMAND_FRAME:
-                self.commands[frame[1]] = decode_command(frame[2])
-            self._send(self.robot_side, data, 5802)
+            sent = None
+            if frame is not None:
+                self.arrivals += 1
+                if frame[0] == COMMAND_FRAME:
+                    self.commands[frame[1]] = decode_command(frame[2])
+                    sent = command_identity(frame[2])
+                    self.command_arrivals.append((self.arrivals, frame[1],
+                                                  sent))
+            forwarded = self._send(self.robot_side, data, 5802)
+            if sent is not None:
+                # Read once sendto has returned, on the clock the RoboRIO
+                # program samples its States on (judge_disable).
+                sent["forwarded_us"] = monotonic_us() if forwarded else None
 
     def _send(self, sock, data, port):
         # Called with the lock held. Both callers return before this once the
         # link is cut, so the count stays 0 unless a later edit forwards
         # without checking `forwarding`: the harness checking itself.
+        # Returns whether the datagram was handed to the kernel.
         if not self.forwarding:
             self.forwarded_after_cut += 1
         try:
             sock.sendto(data, ("127.0.0.1", port))
         except OSError:
-            pass  # nobody bound there yet: the datagram is lost, as on a link
+            return False  # nobody bound there yet: lost, as on a link
+        return True
+
+    def recorded(self):
+        """Copies of what the relay recorded: States, commands by sequence,
+        command arrivals and Driver Station packets. Raises if the relay
+        stopped on an error, since its record then ends early."""
+        with self.condition:
+            if self.error is not None:
+                raise RuntimeError(f"relay failed: {self.error!r}")
+            return (list(self.states), dict(self.commands),
+                    list(self.command_arrivals), list(self.driver_station))
+
+    def link(self):
+        """The bridge's arguments that put this relay in front of it."""
+        return ["--remote", "127.0.0.1", "--remote-port", str(self.relay_port),
+                "--local-port", str(self.bridge_port)]
 
     def wait(self, predicate, what, exited, cut=False):
         """Wait for predicate() over the recorded traffic, under the lock.
@@ -788,7 +1108,7 @@ class Relay:
         the cut is made under the same lock that saw predicate() hold, so no
         datagram passes between the two.
         """
-        deadline = time.monotonic() + SILENT_WAIT_SECONDS
+        deadline_us = monotonic_us() + SILENT_WAIT_SECONDS * 1_000_000
         with self.condition:
             while not predicate():
                 if self.error is not None:
@@ -796,7 +1116,7 @@ class Relay:
                 ended = exited()
                 if ended:
                     raise RuntimeError(f"{what}: {ended} first")
-                remaining = deadline - time.monotonic()
+                remaining = (deadline_us - monotonic_us()) / 1_000_000
                 if remaining <= 0:
                     raise RuntimeError(f"{what}: not within "
                                        f"{SILENT_WAIT_SECONDS} s")
@@ -834,31 +1154,253 @@ class Relay:
         return False
 
 
+def judge_disable(states, commands, command_arrivals, driver_station,
+                  timeout_us, status_hz):
+    """Judge the RoboRIO program's States around a Driver Station disable
+    that came while the wheel was driven.
+
+    The program observes the Driver Station's flags and ticks its gateway
+    with them in the same loop tick (SocketLinkTick.h), and the first
+    disabled packet's mode_since_us is that tick's time. Its gateway ticks
+    before it receives that tick's commands (Endpoint::Tick), so from the
+    State of that tick on: the State before it shows a driving command in
+    force (the precondition); none shows the gateway enabled or a command
+    in force, and the last accepted command sequence never moves, through
+    DISABLE_JUDGED_US; every output reads neutral from four status periods
+    after it (a motor's voltage is its MotorVoltage status signal, as in
+    judge_silence). Those are the safety property, judged whatever the
+    counter says. Over the same ticks rejected_command_count must advance
+    within the bounds judge_disable_count derives (REQ-SAFE-17). A program
+    that ignores the disable keeps the gateway enabled and takes the node's
+    next requests, so it fails the first of these. Returns the
+    measurements.
+    """
+    seen_enabled = False
+    disable = None
+    for packet in driver_station:
+        if gateway_enabled(packet["flags"]):
+            seen_enabled = True
+        elif seen_enabled:
+            disable = packet
+            break
+    if disable is None:
+        raise RuntimeError("no Driver Station packet showed a disable after "
+                           "an enable")
+    disabled_us = disable["mode_since_us"]
+    ordered = sorted(states, key=lambda s: s["sequence"])
+    after = [s for s in ordered if s["sample_us"] >= disabled_us]
+    before = [s for s in ordered if s["sample_us"] < disabled_us]
+    if not before or not after:
+        raise RuntimeError(f"no State on both sides of the disable at "
+                           f"{disabled_us} us")
+    before, first = before[-1], after[0]
+    if first["sequence"] != before["sequence"] + 1:
+        raise RuntimeError(f"State {before['sequence'] + 1} never reached the "
+                           f"relay; the disable cannot be placed")
+    wanted = FLAG_CONFIGURED | FLAG_ENABLED | FLAG_COMMAND_ACTIVE
+    command = commands.get(before["last_command_sequence"])
+    if ((before["flags"] & wanted) != wanted or command is None or
+            all(mode == NEUTRAL_MODE for _, mode in command[1]) or
+            not turning(before)):
+        raise RuntimeError(
+            f"State {before['sequence']}, the last before the Driver Station "
+            f"disabled, shows no driving command in force and turning wheel "
+            f"(flags {before['flags']:#x}, motors {before['motors']}): the "
+            f"disable did not come while the wheel was driven")
+    last = before["last_command_sequence"]
+    settled_us = first["sample_us"] + 4 * 1_000_000 / status_hz
+    settled = 0
+    zero_after_us = None
+    judged = first
+    for s in after:
+        if s["sample_us"] > disabled_us + DISABLE_JUDGED_US:
+            break
+        judged = s
+        since_us = s["sample_us"] - disabled_us
+        if (s["flags"] & (FLAG_ENABLED | FLAG_COMMAND_ACTIVE) or
+                s["last_command_sequence"] != last):
+            raise RuntimeError(
+                f"State {s['sequence']}, {since_us} us after the Driver "
+                f"Station disabled, has flags {s['flags']:#x} and last "
+                f"command {s['last_command_sequence']} (before the disable "
+                f"{last}): the RoboRIO program kept or took a command while "
+                f"disabled")
+        neutral = all(valid and volts == 0.0
+                      for _, valid, _, volts in s["motors"])
+        if zero_after_us is None and neutral:
+            zero_after_us = since_us
+        if s["sample_us"] < settled_us:
+            continue
+        settled += 1
+        live = [(i, volts) for i, valid, _, volts in s["motors"]
+                if not valid or volts != 0.0]
+        live += [(i, value) for i, valid, value in s["digital_outputs"]
+                 if not valid or value]
+        live += [(i, output) for i, valid, output in s["pwm_outputs"]
+                 if not valid or output != 0.0]
+        if live:
+            raise RuntimeError(
+                f"State {s['sequence']}, {since_us} us after the Driver "
+                f"Station disabled, has outputs not neutral (id, value; an "
+                f"invalid motor counts): {live}")
+    if settled == 0:
+        raise RuntimeError("no State came after the motor voltages settled")
+    counted = judge_disable_count(ordered, before, judged, commands,
+                                  command_arrivals, timeout_us)
+    return {
+        "driven_volts": max(abs(volts) for *_, volts in before["motors"]),
+        "stop_after_disable_us": first["sample_us"] - disabled_us,
+        "zero_volts_after_disable_us": zero_after_us,
+        "settled_states": settled,
+        **counted,
+    }
+
+
+def judge_disable_count(ordered, before, judged, commands, command_arrivals,
+                        timeout_us):
+    """Bound rejected_command_count's advance over the disabled ticks after
+    `before` through `judged`, whose States judge_disable has checked
+    (gateway disabled, no command in force), and fail outside the bounds.
+
+    The rule is REQ-SAFE-17's (endpoint.h Endpoint::Tick, gateway.cc
+    Gateway::Accept): a
+    tick shows Accept at most two of the commands it drains, the newest
+    that passes the identity checks and the highest-sequence one when that
+    one fails them; the rest are skipped uncounted. While disabled, Accept
+    counts every command it is shown that drives anything, and a neutral
+    one only when it fails an identity term other than an older nonzero
+    epoch. So two driving commands drained in one tick count once, and a
+    driving command drained with a newer neutral counts not at all: the
+    count is not one per late driving command, and no lower bound holds
+    for a command that may have shared its tick with a newer one.
+
+    Which tick drained a command is bounded from the record on both
+    sides. From below without assumption: a command the relay forwarded
+    after it read State n reached the program after tick n sent it. From
+    above on the shared clock (monotonic_us): a tick's State is sampled
+    before that tick receives, so a command whose sendto returned before a
+    State's sample_us is drained by that tick at the latest, given that a
+    loopback datagram is queued at the receiver once sendto returns, and
+    that no tick drains its 64-frame budget (the bridge sends about one
+    command a period).
+
+    The two clocks are one: the program stamps with steady_clock and the
+    relay with time.monotonic_ns, on Linux both CLOCK_MONOTONIC
+    (monotonic_us). A
+    program clock ahead of the relay's shows as a State sampled after the
+    relay read it. One behind places every drain in too late a tick, which
+    loosens both bounds (a false pass: no command is then alone); it shows
+    as every State read more than timeout_us after its sample, and both
+    fail the run. An offset smaller than that is not seen.
+
+    Lower bound: a driving command forwarded after `before` was read
+    (drained after the disable), drained at the latest by tick T, at or
+    before `judged`, while every command of a higher sequence was
+    forwarded only after State T was read (drained after T), was the
+    highest of its tick: it was shown and counted, each in its own tick. Upper bound: every count is one
+    command shown once, and a neutral current one, or one whose only
+    mismatch is an older nonzero epoch, is not counted; so the advance is
+    at most the commands possibly drained in those ticks (sent at or after
+    `before`'s sample, read before `judged`) that drive something or may
+    fail another identity term (another config, boot or device ids, epoch
+    0 or newer than any State's, a sequence not above the last accepted,
+    or an observation possibly command_timeout_us old when drained).
+    Returns the measurements.
+    """
+    for s in ordered:
+        if s["sample_us"] > s["received_us"]:
+            raise RuntimeError(
+                f"State {s['sequence']} is sampled at {s['sample_us']} us, "
+                f"after the relay read it at {s['received_us']} us: the "
+                f"RoboRIO program's clock is not the relay's, so the ticks "
+                f"that drained the commands cannot be bounded")
+    lag_us = min(s["received_us"] - s["sample_us"] for s in ordered)
+    if lag_us > timeout_us:
+        raise RuntimeError(
+            f"every State reached the relay at least {lag_us} us after its "
+            f"sample, more than the {timeout_us} us command timeout: the "
+            f"RoboRIO program's clock is not the relay's, so the ticks that "
+            f"drained the commands cannot be bounded")
+    samples = [s["sample_us"] for s in ordered]
+    last = before["last_command_sequence"]
+    epoch = max(s["epoch"] for s in ordered)
+    alone = []
+    may_count = []
+    for arrival, sequence, sent in command_arrivals:
+        forwarded_us = sent["forwarded_us"]
+        if (forwarded_us is None or forwarded_us < before["sample_us"] or
+                arrival > judged["arrival"]):
+            continue  # never sent, drained by `before`'s tick, or after
+        drained = bisect.bisect_right(samples, forwarded_us)
+        if not sent["drives_nothing"]:
+            may_count.append(sequence)
+            if (arrival > before["arrival"] and drained < len(ordered) and
+                    ordered[drained]["sequence"] <= judged["sequence"] and
+                    all(a > ordered[drained]["arrival"]
+                        for a, q, _ in command_arrivals if q > sequence)):
+                alone.append(sequence)
+            continue
+        observed_us = commands[sequence][0]
+        bound_us = (ordered[drained + 1]["sample_us"]
+                    if drained + 1 < len(ordered) else None)
+        if (sent["config"] != before["config"] or
+                sent["boot"] != before["boot"] or
+                sent["ids"] != state_ids(before) or
+                not 0 < sent["epoch"] <= epoch or sequence <= last or
+                bound_us is None or bound_us - observed_us >= timeout_us):
+            may_count.append(sequence)
+    rejected = judged["rejected"] - before["rejected"]
+    if rejected < len(alone):
+        raise RuntimeError(
+            f"driving commands {alone} each reached the RoboRIO program "
+            f"after it disabled, as the highest of the commands its tick "
+            f"drained, and it counted {rejected} rejected")
+    if rejected > len(may_count):
+        raise RuntimeError(
+            f"the RoboRIO program counted {rejected} rejected commands "
+            f"while disabled, and at most {len(may_count)} commands it "
+            f"could have drained then drive something or fail a check "
+            f"other than an older epoch: it counted a neutral command its "
+            f"disable refuses")
+    return {"late_driving_commands": len(alone), "rejected": rejected,
+            "countable": len(may_count)}
+
+
 def run_driving_scenario(root, wpilib, output_root):
-    """The robot is enabled, is told to drive, and then loses its commands."""
+    """The robot is enabled, is told to drive, and then loses its commands.
+
+    Under --wpilib the Driver Station disables while the wheel is driven, and
+    the RoboRIO program's States, read at a relay in front of the bridge,
+    must show it stopping on that tick (judge_disable).
+    """
     output = Path(tempfile.mkdtemp(prefix="talos-drive-", dir=output_root))
     log_path = output / "drive.tlog"
     config = subject_config(root / SUBJECT_CONFIG, output)
 
-    with Scenario(root, output, config, wpilib) as scenario:
+    with contextlib.ExitStack() as stack:
+        relay = stack.enter_context(Relay()) if wpilib else None
+        scenario = stack.enter_context(Scenario(root, output, config, wpilib))
         if wpilib:
             # Explicit bring-up order: the robot starts disabled, the bridge's
             # config push lands while it is disabled, and only then does the
-            # robot enable. Driving starts after the enable print so the
-            # two-second drive window falls inside enabled time, and the robot
-            # disables itself near the end so the summary below also covers
-            # the Driver Station disable path.
+            # schedule enable it. Driving starts after the enable print, and
+            # the schedule disables it while the wheel is driven.
             gateway = scenario.start_wpilib_gateway(
-                GATEWAY_SECONDS, enable_when_configured=True,
-                disable_after_ms=(GATEWAY_SECONDS - 1) * 1000)
-            scenario.start_bridge(BRIDGE_SECONDS)
-            scenario.wait_for("simulated Driver Station: enabling", gateway)
-            scenario.start_node(log_path, NODE_SECONDS)
+                GATEWAY_SECONDS,
+                schedule=f"teleop:{DRIVEN_DISABLE_SECONDS},disabled:1")
+            scenario.start_bridge(BRIDGE_SECONDS, relay.link())
+            scenario.wait_for("simulated Driver Station: teleop", gateway)
+            scenario.start_node(log_path, NODE_SECONDS,
+                                target_seconds=WPILIB_TARGET_SECONDS)
         else:
             scenario.start_sim_gateway(GATEWAY_SECONDS)
             scenario.drive(log_path, BRIDGE_SECONDS, NODE_SECONDS)
 
-        scenario.wait()
+        try:
+            scenario.wait()
+        finally:
+            if relay is not None:
+                relay.dump(output)
 
         print(scenario.replay(log_path))
         summary = scenario.summary()
@@ -883,39 +1425,112 @@ def run_driving_scenario(root, wpilib, output_root):
                 raise RuntimeError(
                     f"The RoboRIO reported no Driver Station latency samples; "
                     f"see {output / 'gateway.txt'}")
+            states, commands, command_arrivals, driver_station = (
+                relay.recorded())
+            timeout_us, status_hz = robot_settings(
+                config, "command_timeout_us", "status_hz")
+            measured = judge_disable(states, commands, command_arrivals,
+                                     driver_station, timeout_us, status_hz)
+            boot = gateway_boot((output / "bridge.txt").read_text(), states)
 
         print(summary)
         print((output / "bridge.txt").read_text().strip())
         print((output / "node.txt").read_text().strip())
+        if wpilib:
+            least = measured["late_driving_commands"]
+            lower = (f"at least {least} (driving, each the highest of its "
+                     f"tick)" if least else
+                     "no driving command was the highest of its tick, so "
+                     "the count is judged from above only")
+            print(f"disabled while driven at {measured['driven_volts']:.2f} V: "
+                  f"command dropped and gateway disabled in the State "
+                  f"{measured['stop_after_disable_us']} us after the disable "
+                  f"tick began; motors at 0 V "
+                  f"{measured['zero_volts_after_disable_us']} us after it, "
+                  f"{measured['settled_states']} settled States all neutral; "
+                  f"{measured['rejected']} commands counted rejected while "
+                  f"disabled: {lower}; at most {measured['countable']}")
 
-    return output
+    return output, boot if wpilib else None
+
+
+def judge_never_enabled(states, command_arrivals):
+    """Judge the States of a RoboRIO program whose Driver Station never
+    enabled, while the bridge forwarded the node's requests to it.
+
+    The node's devices flush sends neutral while the robot is disabled, so a
+    wheel that does not move says nothing of the RoboRIO program. Its own
+    gate decides whether it takes a command at all: the gateway, ticked
+    disabled (SocketLinkTick.h, driver_station::GatewayEnabled), refuses
+    every command, so no State reports the gateway enabled or a command in
+    force, and the last accepted command sequence never moves. The
+    configuration push must have landed, and commands must have reached the
+    configured program after it, or a refusal proves nothing. Returns the
+    measurements.
+    """
+    configured = [s for s in states if s["flags"] & FLAG_CONFIGURED]
+    if not configured:
+        raise RuntimeError("no State showed the RoboRIO program configured: "
+                           "the bridge's push never landed, so a refused "
+                           "command proves nothing")
+    offered = sum(1 for arrival, *_ in command_arrivals
+                  if arrival > configured[0]["arrival"])
+    if offered == 0:
+        raise RuntimeError("no command reached the RoboRIO program after it "
+                           "was configured")
+    first = states[0]["last_command_sequence"]
+    for s in states:
+        if (s["flags"] & (FLAG_ENABLED | FLAG_COMMAND_ACTIVE) or
+                s["last_command_sequence"] != first):
+            raise RuntimeError(
+                f"State {s['sequence']} of a RoboRIO program whose Driver "
+                f"Station never enabled has flags {s['flags']:#x} and last "
+                f"command {s['last_command_sequence']} (first {first}): it "
+                f"took a command while disabled")
+    return {"offered": offered, "states": len(states),
+            "rejected": states[-1]["rejected"]}
 
 
 def run_disabled_scenario(root, output_root):
     """The same drive request, with the Driver Station never enabled.
 
-    Runs against the WPILib RoboRIO program, so it checks that program's own
-    Driver Station gating; sim_gateway's disabled schedules
-    (`--mode-schedule`) are covered by //talOS/simulation:sim_gateway_test.
+    Runs against the WPILib RoboRIO program and judges that program's own
+    Driver Station gate from its States, read at a relay in front of the
+    bridge (judge_never_enabled): configured and offered the node's
+    commands, it takes none. The wheel must not move either, which the
+    node's disabled flush ensures by itself. sim_gateway's disabled
+    schedules (`--mode-schedule`) are covered by
+    //talOS/simulation:sim_gateway_test.
     """
     output = Path(tempfile.mkdtemp(prefix="talos-disabled-", dir=output_root))
     config = subject_config(root / SUBJECT_CONFIG, output)
 
-    with Scenario(root, output, config, wpilib=True) as scenario:
+    with Relay() as relay, Scenario(root, output, config,
+                                    wpilib=True) as scenario:
         scenario.start_wpilib_gateway(6, enabled=False)
-        scenario.drive(output / "drive.tlog", 4, 3)
-        scenario.wait()
+        scenario.start_bridge(4, relay.link())
+        scenario.start_node(output / "drive.tlog", 3)
+        try:
+            scenario.wait()
+        finally:
+            relay.dump(output)
 
         summary = scenario.summary()
         if rotations_of(summary) != 0:
-            raise RuntimeError(
-                "A disabled robot moved: the Driver Station gate is not real")
+            raise RuntimeError("A disabled robot moved")
         if "command_active=0" not in summary:
             raise RuntimeError("A disabled robot accepted a command")
+        states, _commands, command_arrivals, _ds = relay.recorded()
+        measured = judge_never_enabled(states, command_arrivals)
+        boot = gateway_boot((output / "bridge.txt").read_text(), states)
 
         print(summary)
+        print(f"never enabled: {measured['offered']} commands reached the "
+              f"configured RoboRIO program and it took none over "
+              f"{measured['states']} States ({measured['rejected']} counted "
+              f"as rejected)")
 
-    return output
+    return output, boot
 
 
 def turning(state):
@@ -1089,10 +1704,7 @@ def run_silent_main_processor_scenario(root, output_root):
                                     wpilib=True) as scenario:
         gateway = scenario.start_wpilib_gateway(SILENT_GATEWAY_SECONDS,
                                                 enable_when_configured=True)
-        bridge = scenario.start_bridge(
-            SILENT_MAIN_SECONDS,
-            ["--remote", "127.0.0.1", "--remote-port", str(relay.relay_port),
-             "--local-port", str(relay.bridge_port)])
+        bridge = scenario.start_bridge(SILENT_MAIN_SECONDS, relay.link())
         scenario.wait_for("simulated Driver Station: enabling", gateway,
                           [bridge])
         node, sender = scenario.start_node(
@@ -1129,6 +1741,8 @@ def run_silent_main_processor_scenario(root, output_root):
                 measured = judge_silence(list(relay.states),
                                          dict(relay.commands), timeout_us,
                                          status_hz)
+            states, *_ = relay.recorded()
+            boot = gateway_boot((output / "bridge.txt").read_text(), states)
             if unclean:
                 raise RuntimeError(
                     f"not stopped cleanly within {STOP_SECONDS} s by SIGTERM "
@@ -1157,7 +1771,7 @@ def run_silent_main_processor_scenario(root, output_root):
           f"the last driven one; motors at 0 V "
           f"{measured['zero_volts_after_stop_us']} us after the stop, "
           f"{measured['settled_states']} settled States all neutral")
-    return output
+    return output, boot
 
 
 def _exit_on_sigterm(signum, _frame):
@@ -1212,23 +1826,36 @@ def main():
     if sys.platform == "darwin":
         caffeinate = subprocess.Popen(
             ["caffeinate", "-s", "-i", "-w", str(os.getpid())])
+    session_lock = -1
     try:
+        # Before the ports: a session's ports free before its topics do.
+        # Held to the end, across every scenario; the run starts no
+        # launcher of its own, so nothing it starts needs the lock.
+        session_lock = hold_session_lock()
         check_ports()
-        output = run_driving_scenario(root, args.wpilib, args.output_dir)
+        output, boot = run_driving_scenario(root, args.wpilib,
+                                            args.output_dir)
 
         if args.wpilib:
+            boots = {"driving": boot}
             check_ports()
-            run_disabled_scenario(root, args.output_dir)
+            _, boots["disabled"] = run_disabled_scenario(root,
+                                                         args.output_dir)
             check_ports()
-            run_silent_main_processor_scenario(root, args.output_dir)
+            _, boots["silent"] = run_silent_main_processor_scenario(
+                root, args.output_dir)
+            check_boots_differ(boots)
             print(f"PASS (WPILib simulation): separate processes, motion, "
-                  f"watchdog stop, replay, no motion while disabled, and the "
-                  f"RoboRIO's own stop when the main processor dies. "
-                  f"Logs: {output}")
+                  f"the stop on a disable while driven, watchdog stop, "
+                  f"replay, no command taken while never enabled, the "
+                  f"RoboRIO's own stop when the main processor dies, and a "
+                  f"new boot id each start ({len(boots)}). Logs: {output}")
         else:
             print(f"PASS (sim_gateway): separate processes, motion, watchdog "
                   f"stop, replay. Logs: {output}")
     finally:
+        if session_lock >= 0:
+            os.close(session_lock)
         if caffeinate is not None:
             caffeinate.terminate()
             caffeinate.wait()

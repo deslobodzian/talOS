@@ -1,8 +1,16 @@
+load("@aspect_bazel_lib//lib:copy_to_bin.bzl", "copy_to_bin")
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("//talOS/build:contract.bzl", "talos_cc_node", "talos_cc_shared_node", "talos_messages", "talos_py_node")
+
+# The roster's member names, which //tools:new_subsystem_test holds the
+# scaffold's refused subsystem names to.
+exports_files(
+    ["roster.h"],
+    visibility = ["//tools:__pkg__"],
+)
 
 # One launcher console line composed and handed to its stream in one write.
 cc_library(
@@ -85,6 +93,12 @@ cc_test(
     name = "launcher_retention_test",
     size = "small",
     srcs = ["launcher_retention_test.cc"],
+    # Nine full Launcher::Run() sessions, each spawning describe probes and
+    # members through the shell stubs; each spawn is two fork()s, and under
+    # macOS ASan/TSan one fork costs about 30/375 ms (1.5 ms plain;
+    # docs/BENCH_RESULTS.md), which puts the spawns near the 60 s small
+    # timeout. Not measured for this target itself. The Linux sanitizer
+    # legs still run this test.
     tags = [
         "integration",
         "no_macos_sanitizer",
@@ -154,6 +168,7 @@ cc_library(
         "//talOS/events:events_core",
         "//talOS/hardware:config",
         "//talOS/introspection:describe",
+        "//talOS/introspection:endpoint_key",
         "//talOS/introspection:names",
         "//talOS/rtms",
         "//talOS/schema:identity",
@@ -295,8 +310,21 @@ cc_test(
     ],
 )
 
-# Unit tests for phase-1 graph and roster criticality rules (REQ-SAFE-28),
-# calling DiscoverNodes and LintCriticalNodes directly without spawning.
+cc_library(
+    name = "describe_graph_test_support",
+    testonly = True,
+    hdrs = ["describe_graph_test_support.h"],
+    deps = [
+        ":describe_graph",
+        ":roster",
+        "//talOS/introspection:describe",
+        "//talOS/introspection:names",
+        "@googletest//:gtest",
+    ],
+)
+
+# Tests for phase-1 graph and roster criticality rules (REQ-SAFE-28) and
+# the lints: in process, calling DiscoverNodes and the lints directly.
 cc_test(
     name = "describe_graph_test",
     size = "small",
@@ -305,10 +333,50 @@ cc_test(
         ":describe_graph",
         ":roster",
         "//talOS/configuration",
+        "//talOS/devices",
         "//talOS/events:events_core",
         "//talOS/introspection:names",
+        "//talOS/node",
+        "//talOS/node:access",
+        "//talOS/node:testing",
         "//talOS/schema:identity",
         "//talOS/schema:test_messages",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# The Studio probe's grace, a real poll timeout the probe must answer
+# inside or be cut at: the integration lane (docs/TESTING.md §2), kept out
+# of describe_graph_test.
+cc_test(
+    name = "describe_graph_studio_probe_test",
+    size = "small",
+    srcs = ["describe_graph_studio_probe_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":describe_graph",
+        ":describe_graph_test_support",
+        ":roster",
+        "//talOS/introspection:names",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# DescribeGraph and ProbeDescribe against shell stubs they fork and exec,
+# which answer at once: the integration lane (docs/TESTING.md §2), kept out
+# of describe_graph_test.
+cc_test(
+    name = "describe_graph_process_test",
+    size = "small",
+    srcs = ["describe_graph_process_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":describe_graph",
+        ":describe_graph_test_support",
+        ":roster",
+        "//talOS/events:events_core",
+        "//talOS/introspection:describe",
+        "//talOS/introspection:names",
         "@googletest//:gtest_main",
     ],
 )
@@ -792,6 +860,14 @@ cc_library(
     hdrs = ["testdata/first_exec.h"],
 )
 
+# The gateway's and the bridge's UDP ports for a launcher process test's
+# controller link, below the OS ephemeral range (docs/TESTING.md §6.4).
+cc_library(
+    name = "udp_ports_testing",
+    testonly = True,
+    hdrs = ["testdata/udp_ports.h"],
+)
+
 # What the launcher's process tests wait on instead of a duration: the
 # supervision loop's passes and a supervision clock the test moves ahead.
 cc_library(
@@ -834,15 +910,17 @@ cc_test(
     size = "small",
     srcs = ["launcher_test.cc"],
     data = [
+        ":other_namespace_launch",
         "//talOS/telemetry:node",
     ],
     env = {
+        "TALOS_OTHER_NAMESPACE_LAUNCH": "$(rlocationpath :other_namespace_launch)",
         "TALOS_TELEMETRY": "$(rlocationpath //talOS/telemetry:node)",
     },
     # Independent cases (each writes its own files; a stub is written once
-    # per process). Unsharded, the Mac mini took up to 58.9 s of the 60 s
-    # small limit at ten parallel runs (TODO.md MAC-2); four shards hold
-    # about a quarter each.
+    # per process). Unsharded, the Mac mini took 54 to 58 s of the 60 s
+    # small limit at ten parallel runs (docs/BENCH_RESULTS.md, 2026-11-13);
+    # four shards hold about a quarter each.
     shard_count = 4,
     # Each spawn is two fork()s; under macOS ASan/TSan one fork costs about
     # 30/375 ms (1.5 ms plain), so session timing windows cannot hold there.
@@ -910,6 +988,7 @@ cc_test(
         ":log_budget",
         ":registry_cleanup",
         ":stop_signal_guard",
+        ":udp_ports_testing",
         "//talOS/bridge:messages",
         "//talOS/configuration",
         "//talOS/driver_station",
@@ -957,6 +1036,7 @@ cc_test(
         ":launcher_lib",
         ":registry_cleanup",
         ":stop_signal_guard",
+        ":udp_ports_testing",
         "//talOS/configuration",
         "//talOS/driver_station",
         "//talOS/hardware",
@@ -975,14 +1055,20 @@ talos_cc_node(
 )
 
 # Run as `alpha`: publishes an endpoint its --describe probe did not declare
-# when its config sets `drift = 1` (supervision_test's endpoint check).
+# when its config sets `drift = 1`, or opens beta's teleop lane with an
+# attribute its probe's lacks (or the reverse) as `lane` says
+# (supervision_test's endpoint check).
 talos_cc_node(
     name = "endpoint_drift",
     srcs = ["testdata/endpoint_drift_node.cc"],
     node_name = "alpha",
     node_target = "//example/alpha:node",
     visibility = ["//visibility:private"],
-    deps = [":continuity_message"],
+    deps = [
+        ":continuity_message",
+        "//talOS/devices",
+        "//talOS/msgs:control",
+    ],
 )
 
 # Run as `alpha`: loses one wake notification on its byte topic
@@ -1090,6 +1176,7 @@ cc_test(
         ":registry_cleanup",
         ":stop_signal_guard",
         ":supervision_events",
+        ":udp_ports_testing",
         "//talOS/bridge:messages",
         "//talOS/introspection:registry",
         "//talOS/protocol",
@@ -1164,6 +1251,15 @@ cc_test(
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",
     ],
+)
+
+# Holds a launch's locks in the shared-memory namespace it is started in, for
+# launcher_test's other-namespace retention case.
+cc_binary(
+    name = "other_namespace_launch",
+    testonly = True,
+    srcs = ["testdata/other_namespace_launch.cc"],
+    deps = [":session"],
 )
 
 # Prints the signals it started with ignored or blocked.
@@ -1354,19 +1450,45 @@ cc_test(
     ],
 )
 
-# Adversarial boundary tests for bundle loading, pipes, probes, watchdog
-# intervals, JSON UTF-8 escaping, and CLI numeric flag validation.
+cc_library(
+    name = "launcher_adversarial_test_support",
+    testonly = True,
+    hdrs = ["launcher_adversarial_test_support.h"],
+    deps = ["@googletest//:gtest"],
+)
+
+# Adversarial boundary tests in process: bundle loading, watchdog intervals,
+# a probe's timeout bound and JSON UTF-8 escaping.
 cc_test(
     name = "launcher_adversarial_test",
     size = "small",
     srcs = ["launcher_adversarial_test.cc"],
-    data = [":launcher"],
-    env = {"TALOS_LAUNCHER": "$(rlocationpath :launcher)"},
     deps = [
         ":describe_graph",
+        ":launcher_adversarial_test_support",
         ":launcher_lib",
         ":roster",
         ":session",
+        "//talOS/introspection:describe",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# Adversarial boundary tests that spawn processes: SpawnProcess and its
+# guardian's pipes, a probe with a closed stop descriptor, and the launcher
+# binary's numeric flag validation. Every case forks (docs/TESTING.md §2).
+cc_test(
+    name = "launcher_adversarial_process_test",
+    size = "small",
+    srcs = ["launcher_adversarial_process_test.cc"],
+    data = [":launcher"],
+    env = {"TALOS_LAUNCHER": "$(rlocationpath :launcher)"},
+    tags = ["integration"],
+    deps = [
+        ":describe_graph",
+        ":launcher_adversarial_test_support",
+        ":launcher_lib",
+        ":roster",
         ":spawn",
         "//talOS/introspection:describe",
         "@googletest//:gtest_main",
@@ -1384,8 +1506,12 @@ cc_test(
     srcs = ["launcher_edge_test.cc"],
     data = [":delivery_loss_node"],
     env = {"TALOS_DELIVERY_LOSS_NODE": "$(rlocationpath :delivery_loss_node)"},
-    # Each spawn is two fork()s; see launcher_test.
-    tags = ["no_macos_sanitizer"],
+    # Every case spawns real processes (docs/TESTING.md §2). Each spawn is
+    # two fork()s; see launcher_test.
+    tags = [
+        "integration",
+        "no_macos_sanitizer",
+    ],
     deps = [
         ":child_output",
         ":first_exec",
@@ -1404,4 +1530,29 @@ cc_test(
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",
     ],
+)
+
+# graph.json's one golden: GraphToJson's output for a fixed graph, held byte
+# for byte here and parsed by //studio:declared_test (REQ-CONTRACT-29).
+cc_test(
+    name = "graph_json_golden_test",
+    size = "small",
+    srcs = ["graph_json_golden_test.cc"],
+    data = ["testdata/graph_golden.json"],
+    env = {"TALOS_GRAPH_GOLDEN": "$(rlocationpath testdata/graph_golden.json)"},
+    deps = [
+        ":describe_graph",
+        "//talOS/events:events_core",
+        "//talOS/introspection:names",
+        "@googletest//:gtest_main",
+        "@rules_cc//cc/runfiles",
+    ],
+)
+
+# The same golden in the output tree, where //studio's js_test reads data
+# (it cannot copy another package's source files itself).
+copy_to_bin(
+    name = "graph_golden",
+    srcs = ["testdata/graph_golden.json"],
+    visibility = ["//studio:__pkg__"],
 )

@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 
 #include "messages.h"
@@ -73,6 +74,31 @@ inline double CANcoderAbsoluteRot(double rot) {
   double wrapped = rot - std::floor(rot + 0.5);
   if (wrapped >= 0.5) wrapped -= 1.0;  // rounding at the discontinuity
   return wrapped;
+}
+
+// The motor whose motion turns CANcoder `sensor_id` in a simulated backend,
+// as an index into `motors`: of the motors whose feedback is that remote
+// CANcoder, the first that follows no motor, else the first; nullopt when
+// none reads it. A CANcoder has one reading, which the RoboRIO reports for
+// every TalonFX on it over that TalonFX's own sensor_to_mechanism_ratio (an
+// opposed follower's not negated), so SimBackend and PhysicsSimBackend
+// derive it, and the CANcoder's own sample, from this motor alone, whatever
+// the manifest order. A follower moves with its master's mechanism, and
+// config load refuses follower chains, so when only followers read the
+// CANcoder its reading comes from the first one's master, which is the same
+// motion for every follower of that master.
+inline std::optional<std::size_t> CANcoderDriver(
+    std::span<const MotorConfig> motors, uint16_t sensor_id) {
+  std::optional<std::size_t> first;
+  for (std::size_t i = 0; i < motors.size(); ++i) {
+    if (motors[i].feedback != Feedback::kRemoteCANcoder ||
+        motors[i].feedback_sensor_id != sensor_id) {
+      continue;
+    }
+    if (motors[i].master_id == 0) return i;
+    if (!first) first = i;
+  }
+  return first;
 }
 
 // Whether any motor or CAN sensor in `state` has a valid sample, or none is

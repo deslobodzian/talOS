@@ -21,11 +21,13 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 #include "talOS/memory/residency.h"
 #include "talOS/process/durable_sync.h"
+#include "talOS/process/stop_drain_hook.h"
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -34,6 +36,41 @@
 #include <pthread/qos.h>
 #else
 #include <sched.h>
+#endif
+
+#if defined(__linux__)
+#include <sys/syscall.h>
+
+#include <mutex>
+
+namespace {
+// Every sched_setscheduler call in this binary, with the kernel's answer: on
+// a host that refuses SCHED_FIFO, the policy ConfigureRealtime asked for is
+// observable only here, since the thread's own policy does not change.
+struct SchedAttempt {
+  pid_t pid;
+  int policy;
+  int priority;
+  int error;  // 0 when the kernel granted it
+};
+std::mutex sched_attempts_mutex;
+std::vector<SchedAttempt> sched_attempts;
+}  // namespace
+
+// Link seam: this definition takes the place of glibc's wrapper for every
+// caller in the test binary, records the call and makes the same system call.
+extern "C" int sched_setscheduler(pid_t pid, int policy,
+                                  const sched_param* param) noexcept {
+  const long result = ::syscall(SYS_sched_setscheduler, pid, policy, param);
+  const int error = result == 0 ? 0 : errno;
+  {
+    const std::lock_guard lock{sched_attempts_mutex};
+    sched_attempts.push_back(
+        {pid, policy, param != nullptr ? param->sched_priority : -1, error});
+  }
+  errno = error;
+  return static_cast<int>(result);
+}
 #endif
 
 namespace talos::process {
@@ -97,80 +134,68 @@ TEST(ProcessTest, RepeatedStopsNeverBlockAndStaleWakesAreReadOut) {
   EXPECT_FALSE(ConsumeStopWake());
 }
 
-// A stop requested while ConsumeStopWake() is draining stale bytes from
-// StopFd() may have its wake byte drained too. ConsumeStopWake() must still
-// put a byte back so every other watcher on StopFd() sees the stop
+// Stops requested from the drain seam, and the drain's reads seen there.
+int drain_reads = 0;
+int drain_reads_after_stop = 0;
+void RequestStopAtFirstDrainRead() noexcept {
+  if (++drain_reads == 1) {
+    RequestStop();
+  } else {
+    ++drain_reads_after_stop;
+  }
+}
+
+// Bytes waiting in `fd`, -1 if FIONREAD fails.
+int Pending(int fd) {
+  int pending = 0;
+  return ::ioctl(fd, FIONREAD, &pending) == 0 ? pending : -1;
+}
+
+// A stop requested while ConsumeStopWake() is reading stale bytes out of
+// StopFd() has its wake byte read out with them. ConsumeStopWake() must
+// still report it and leave exactly one wake byte for every other watcher
 // (process.h: "A stop leaves the pipe readable, so every watcher sees it").
+// The drain seam requests the stop right after the drain's first read, with
+// stale bytes still behind it, so the stop's byte is read by the next reads.
 // REQ-OPS-06
 TEST(ProcessTest, ConsumeStopWakePreservesReadabilityWhenStopLandsMidDrain) {
   const int fd = StopFd();
   ASSERT_GE(fd, 0);
   stop_requested.store(false);
-  ASSERT_FALSE(ConsumeStopWake());
-  ASSERT_FALSE(Readable(fd));
-
-  // Push stale bytes into the stop pipe without filling it (8 KiB stays below
-  // macOS's initial 16 KiB and Linux's 64 KiB pipe buffers so RequestStop()'s
-  // write never hits EAGAIN while giving ConsumeStopWake() 128 read(64) calls).
-  constexpr int kStaleBytes = 8 * 1024;
-  constexpr int kMaxTrials = 32;
-  bool observed_mid_drain = false;
-  for (int trial = 0; trial < kMaxTrials && !observed_mid_drain; ++trial) {
+  while (ConsumeStopWake()) {
     stop_requested.store(false);
-    while (ConsumeStopWake()) {
-    }
-    for (int i = 0; i < kStaleBytes; ++i) {
-      RequestStop();
-      stop_requested.store(false);
-    }
-    int initial_pending = 0;
-    ASSERT_EQ(::ioctl(fd, FIONREAD, &initial_pending), 0);
-    ASSERT_EQ(initial_pending, kStaleBytes);
-
-    std::atomic<bool> observer_ready{false};
-    std::atomic<bool> drain_done{false};
-    bool saw_partial_drain = false;
-    std::thread stopper{[&] {
-      observer_ready.store(true, std::memory_order_release);
-      for (;;) {
-        int pending = initial_pending;
-        if (::ioctl(fd, FIONREAD, &pending) == 0 && pending < initial_pending) {
-          saw_partial_drain = pending > 0;
-          RequestStop();
-          return;
-        }
-        if (drain_done.load(std::memory_order_acquire)) {
-          RequestStop();
-          return;
-        }
-      }
-    }};
-
-    while (!observer_ready.load(std::memory_order_acquire)) {
-    }
-    const bool consumed = ConsumeStopWake();
-    drain_done.store(true, std::memory_order_release);
-    stopper.join();
-
-    ASSERT_TRUE(stop_requested.load());
-    // Whether the stop landed mid-drain (consumed == true) or right after the
-    // drain ended (consumed == false), StopFd() must be readable for every
-    // other watcher.
-    EXPECT_TRUE(Readable(fd))
-        << "stop wake lost (consumed=" << consumed
-        << ", saw_partial_drain=" << saw_partial_drain << ")";
-    EXPECT_TRUE(ConsumeStopWake());
-    EXPECT_TRUE(Readable(fd));
-
-    if (consumed && saw_partial_drain) {
-      observed_mid_drain = true;
-    }
   }
-  EXPECT_TRUE(observed_mid_drain);
+  ASSERT_EQ(Pending(fd), 0);
+
+  // More stale bytes than one 64-byte read takes, each left by a stop the
+  // flag was then cleared of.
+  constexpr int kStaleBytes = 200;
+  for (int i = 0; i < kStaleBytes; ++i) {
+    RequestStop();
+    stop_requested.store(false);
+  }
+  ASSERT_EQ(Pending(fd), kStaleBytes);
+
+  drain_reads = 0;
+  drain_reads_after_stop = 0;
+  detail::after_stop_drain_read = RequestStopAtFirstDrainRead;
+  const bool consumed = ConsumeStopWake();
+  detail::after_stop_drain_read = nullptr;
+
+  ASSERT_GE(drain_reads_after_stop, 1)
+      << "the drain ended at the read that saw the stop; the stop's byte was "
+         "never read out";
+  EXPECT_TRUE(stop_requested.load());
+  EXPECT_TRUE(consumed) << "a stop requested during the drain was not reported";
+  EXPECT_EQ(Pending(fd), 1)
+      << "after a drain that read out the stop's byte, the stop pipe must hold "
+         "exactly one wake byte for the other watchers";
+  EXPECT_TRUE(ConsumeStopWake());
+  EXPECT_EQ(Pending(fd), 1);
 
   stop_requested.store(false);
   EXPECT_FALSE(ConsumeStopWake());
-  EXPECT_FALSE(Readable(fd));
+  EXPECT_EQ(Pending(fd), 0);
 }
 
 // First creation of the stop pipe (StopFd()) racing with a concurrent
@@ -478,15 +503,38 @@ TEST(ProcessTest, RealtimeRequestFollowsSimulationUnlessTheEnvironmentSays) {
 // on the memory steps where the OS allows them: a host that grants the policy
 // here also grants the stack lock (no rings are mapped), so a memory step
 // that always failed would break the first equality. An unprivileged Linux
-// host refuses SCHED_FIFO, which exercises the refusal.
+// host refuses SCHED_FIFO, which exercises the refusal; on Linux the test
+// also sees the call itself (the sched_setscheduler seam above), so an
+// implementation that reported a refusal without asking the kernel, or asked
+// for another policy or priority, fails on any host.
 // REQ-RT-08, REQ-RT-09
 TEST(ProcessTest, RealtimeReportsWhatTheOsGrantedForEveryTier) {
   ::unsetenv("TALOS_REALTIME");
   static_assert(noexcept(ConfigureRealtime(RealtimeOptions{})));
   for (const LoopTier tier :
        {LoopTier::kObserver, LoopTier::kControl, LoopTier::kBridge}) {
+#if defined(__linux__)
+    {
+      const std::lock_guard lock{sched_attempts_mutex};
+      sched_attempts.clear();
+    }
+#endif
     const Outcome outcome = ConfigureOnFreshThread(tier);
     const RealtimeOutcome& returned = outcome.returned;
+#if defined(__linux__)
+    {
+      const std::lock_guard lock{sched_attempts_mutex};
+      ASSERT_EQ(sched_attempts.size(), 1u) << TierName(tier);
+      const SchedAttempt& attempt = sched_attempts.front();
+      EXPECT_EQ(attempt.pid, 0) << TierName(tier);  // the calling thread
+      EXPECT_EQ(attempt.policy, SCHED_FIFO | SCHED_RESET_ON_FORK)
+          << TierName(tier);
+      EXPECT_EQ(attempt.priority, PolicyFor({.tier = tier}).fifo_priority)
+          << TierName(tier);
+      EXPECT_EQ(attempt.error != 0, (returned.refused & kStepPolicy) != 0)
+          << TierName(tier) << ": " << std::strerror(attempt.error);
+    }
+#endif
     EXPECT_EQ(returned.tier, tier);
     EXPECT_TRUE(returned.requested);
     EXPECT_EQ((returned.refused & kStepPolicy) == 0, outcome.applied)
@@ -661,9 +709,70 @@ TEST(ProcessTest, DurableSyncFallbackOnlyMasksUnsupportedFullSyncErrors) {
   }
 }
 
+#if defined(__linux__)
+// The calling thread's own nice value (Linux keeps one per thread).
+int ThreadNice() {
+  errno = 0;
+  const int nice =
+      ::getpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)));
+  return errno == 0 ? nice : std::numeric_limits<int>::min();
+}
+
+// A helper thread doing unbounded work (camera capture, detection) runs below
+// a loop thread at the default priority (timeshare at nice 0 under --sim) and
+// never above the thread that created it. The creator takes each starting
+// nice value a host may impose (the default 0, a `nice -n 10` build, 15, and
+// 19, the lowest priority there is); raising one's own nice value needs no
+// privilege, so every case runs on any host, at the host's nice value where
+// that is already higher. Below kBackgroundNice the helper drops to it; at or
+// above it the helper keeps its creator's value.
+// REQ-RT-08, REQ-RT-10
+TEST(ProcessTest, BackgroundThreadRunsBelowItsCreatorAndNeverAbove) {
+  static_assert(noexcept(ConfigureBackgroundThread()));
+  for (const int start : {0, kBackgroundNice, 15, 19}) {
+    SCOPED_TRACE(start);
+    int creator = 0;
+    int inherited = 0;
+    bool before = true;
+    bool returned = false;
+    int after = 0;
+    bool after_background = false;
+    std::thread loop{[&] {
+      if (ThreadNice() < start) {
+        (void)::setpriority(PRIO_PROCESS,
+                            static_cast<id_t>(::syscall(SYS_gettid)), start);
+      }
+      creator = ThreadNice();
+      std::thread helper{[&] {
+        inherited = ThreadNice();
+        before = ThreadIsBackground();
+        returned = ConfigureBackgroundThread();
+        after = ThreadNice();
+        after_background = ThreadIsBackground();
+      }};
+      helper.join();
+    }};
+    loop.join();
+    ASSERT_GE(creator, start) << "raising this thread's nice value failed";
+    ASSERT_EQ(inherited, creator) << "a new thread did not inherit nice";
+
+    EXPECT_EQ(before, creator >= kBackgroundNice);
+    EXPECT_TRUE(returned);
+    EXPECT_TRUE(after_background);
+    if (creator < kBackgroundNice) {
+      EXPECT_EQ(after, kBackgroundNice) << "creator at nice " << creator;
+    } else {
+      EXPECT_EQ(after, creator) << "a helper of a thread at nice " << creator
+                                << " must keep its creator's priority";
+    }
+  }
+}
+#else
 // A helper thread doing unbounded work (camera capture, detection) must run
 // below every loop thread, which runs at the default timeshare priority under
-// --sim.
+// --sim. On macOS a new thread starts at the default QoS (QoS is not
+// inherited, and a process's nice value does not set it), so `before` holds
+// whatever nice value the host runs the test at.
 // REQ-RT-08, REQ-RT-10
 TEST(ProcessTest, BackgroundThreadRunsBelowTheDefaultPriority) {
   static_assert(noexcept(ConfigureBackgroundThread()));
@@ -690,6 +799,7 @@ TEST(ProcessTest, BackgroundThreadRunsBelowTheDefaultPriority) {
   EXPECT_EQ(after_qos, QOS_CLASS_UTILITY);
 #endif
 }
+#endif
 
 // A thread created by a realtime thread that did not set SCHED_RESET_ON_FORK
 // inherits SCHED_FIFO on Linux. The helper must take it out of realtime, and so
@@ -827,9 +937,7 @@ MemlockProbe ProbeMemlockZero() {
   };
   void* r1 = map_page();
   void* r2 = map_page();
-  void* late1 = map_page();
-  void* late2 = map_page();
-  if (r1 == nullptr || r2 == nullptr || late1 == nullptr || late2 == nullptr) {
+  if (r1 == nullptr || r2 == nullptr) {
     std::fprintf(stderr, "mmap failed\n");
     std::fflush(stderr);
     std::_Exit(11);
@@ -861,21 +969,18 @@ MemlockProbe ProbeMemlockZero() {
 
   const RealtimeOutcome outcome =
       ConfigureRealtime({.period = 10ms, .tier = LoopTier::kControl});
-  // Pre-existing ring refusals surface in outcome.refused, not LateLockRefused.
+  // Pre-existing ring refusals surface in outcome.refused, not LateLockRefused;
+  // a mapping made from here on is locked as it is tracked, and its refusal is
+  // the memory layer's (shared_memory_test's
+  // LateSharedMemoryUnderMemlockZeroReportsRefusalOnce).
   const bool after_rt_ok =
       memory::MappingsKeptResident() && !memory::LateLockRefused();
-  // Two late mappings after realtime setup: LateLockRefused flips on the first
-  // and only the first prints.
-  memory::TrackMapping(late1, page);
-  const bool after_late1_ok = memory::LateLockRefused();
-  memory::TrackMapping(late2, page);
-  const bool after_late2_ok = memory::LateLockRefused();
   std::fflush(stderr);
 
   ::dup2(saved_stderr, STDERR_FILENO);
   ::close(saved_stderr);
 
-  for (void* p : {late2, late1, r2, r1}) {
+  for (void* p : {r2, r1}) {
     memory::UntrackMapping(p);
     ::munmap(p, page);
   }
@@ -896,45 +1001,54 @@ MemlockProbe ProbeMemlockZero() {
   const RealtimeGrant expected_grant = (outcome.refused & kStepPolicy) == 0
                                            ? RealtimeGrant::kPartial
                                            : RealtimeGrant::kRefused;
-  const bool outcome_ok = before_rt_ok && after_rt_ok && after_late1_ok &&
-                          after_late2_ok && outcome.requested &&
+  const bool outcome_ok = before_rt_ok && after_rt_ok && outcome.requested &&
                           outcome.tier == LoopTier::kControl &&
                           outcome.grant() == expected_grant &&
                           (outcome.refused & kStepMlockall) != 0 &&
                           (outcome.refused & kStepRingLock) != 0 &&
                           (outcome.refused & kStepStackLock) != 0;
 
+  // The line's outcome, as tokens a person or a grep reads (BENCH.md and the
+  // bench simulation's support.py look for the prefix): the tier, the grant,
+  // each refused step by name with its reason and, for the rings, how many
+  // of how many; the policy step only when it was refused. Wording and order
+  // around them are free.
   const std::string err_text = std::strerror(probe_err);
-  const std::string expected_prefix =
-      std::string{
-          "talos: realtime scheduling incomplete (control tier, "
-          "grant "} +
-      GrantName(outcome.grant()) + "): mlockall (" + err_text +
-      "); ring mlock (2 of 2: " + err_text + "); stack mlock (" + err_text +
-      ")";
-  const std::string expected_late =
-      "talos: shared memory mapped after realtime setup is prefaulted "
-      "but not locked (mlock: " +
-      err_text + "); further refusals are not reported";
-
-  bool lines_ok = lines.size() == 2 && lines[1] == expected_late;
-  if (lines_ok) {
-    if ((outcome.refused & kStepPolicy) == 0) {
-      lines_ok = lines[0] == expected_prefix;
-    } else {
-      lines_ok = lines[0].starts_with(expected_prefix + "; SCHED_FIFO (");
+  const bool policy_refused = (outcome.refused & kStepPolicy) != 0;
+  const std::string line = lines.size() == 1 ? lines[0] : std::string{};
+  std::string missing;
+  const auto require = [&](std::string_view token, bool present) {
+    if ((line.find(token) != std::string::npos) != present) {
+      missing.append(present ? " missing '" : " unexpected '")
+          .append(token)
+          .append("'");
     }
+  };
+  if (!line.starts_with("talos: realtime scheduling incomplete")) {
+    missing.append(" prefix");
   }
+  require("control", true);
+  require(GrantName(expected_grant), true);
+  require("mlockall", true);
+  require("ring mlock", true);
+  require("2 of 2", true);
+  require("stack mlock", true);
+  require("SCHED_FIFO", policy_refused);
+  std::size_t reasons = 0;
+  for (std::size_t at = line.find(err_text); at != std::string::npos;
+       at = line.find(err_text, at + err_text.size())) {
+    ++reasons;
+  }
+  if (reasons < 3) missing.append(" a reason per memory step");
+  const bool lines_ok = lines.size() == 1 && missing.empty();
 
   if (!outcome_ok || !lines_ok) {
-    std::fprintf(
-        stderr,
-        "outcome_ok=%d before_rt=%d after_rt=%d late1=%d late2=%d refused=0x%x "
-        "lines=%zu\ncaptured:\n%s\nexpected0: %s\nexpected1: %s\n",
-        outcome_ok ? 1 : 0, before_rt_ok ? 1 : 0, after_rt_ok ? 1 : 0,
-        after_late1_ok ? 1 : 0, after_late2_ok ? 1 : 0, outcome.refused,
-        lines.size(), captured.c_str(), expected_prefix.c_str(),
-        expected_late.c_str());
+    std::fprintf(stderr,
+                 "outcome_ok=%d before_rt=%d after_rt=%d refused=0x%x "
+                 "lines=%zu\ncaptured:\n%s\nline:%s\n",
+                 outcome_ok ? 1 : 0, before_rt_ok ? 1 : 0, after_rt_ok ? 1 : 0,
+                 outcome.refused, lines.size(), captured.c_str(),
+                 missing.c_str());
     std::fflush(stderr);
     std::_Exit(1);
   }
@@ -944,9 +1058,9 @@ MemlockProbe ProbeMemlockZero() {
 // Under RLIMIT_MEMLOCK=0 on Linux (macOS ignores RLIMIT_MEMLOCK in favor of
 // the system-wide wired limit), mlockall, ring mlock and stack mlock are
 // refused: ConfigureRealtime reports kStepMlockall, kStepRingLock and
-// kStepStackLock in RealtimeOutcome and prints one summary line to stderr, and
-// subsequent TrackMapping calls set LateLockRefused() and print the
-// late-refusal line exactly once. Runs in a re-executed child so
+// kStepStackLock in RealtimeOutcome and prints one summary line to stderr,
+// and leaves mappings kept resident (a later mapping's refusal is the memory
+// layer's, tested in shared_memory_test). Runs in a re-executed child so
 // MappingsKeptResident starts false and RLIMIT_MEMLOCK=0 is isolated to the
 // child.
 // REQ-RT-09

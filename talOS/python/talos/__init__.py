@@ -19,8 +19,16 @@
 The class is built with the node and registers everything in __init__;
 update(), when present, runs every period. This is a thin binding over the
 C++ talos::Node (talOS/node), so both languages behave the same. Times are
-seconds, except where a name ends in _ns (integer nanoseconds, the unit
-message fields such as sample_time_ns carry).
+float seconds (node.now, node.period, Subscription.age, HardwareLink.age,
+StateMachine.time_in_state), except integer nanoseconds in:
+- names ending in _ns (node.now_ns, hardware_sample_time_ns, and message
+  fields such as sample_time_ns);
+- the hardware sample times, integer node-clock nanoseconds or None:
+  HardwareLink.sample_time, Motor and CANcoder position_time and
+  velocity_time, Gyro yaw_time and yaw_rate_time (compare them with
+  node.now_ns, not node.now);
+- Motor and CANcoder position_age and velocity_age, integer nanoseconds or
+  None.
 """
 
 import ctypes
@@ -407,6 +415,11 @@ class StateMachine(_OnNode):
 
     @property
     def time_in_state(self):
+        """Seconds since go() entered the state: elapsed time, so it
+        includes a stall the node did not observe (a state entered 30 ms
+        before a 600 ms stall reads 0.63 s on the first tick back). Do not
+        let it permit an action; see docs/NODE_DEVELOPMENT_GUIDE.md
+        "Durations across a stall"."""
         return _abi.value(lib.talos_state_machine_time_in_state_ns(
             self._node, self._index), 0) / _NS
 
@@ -536,7 +549,12 @@ def cpp_node(library_path, name="main"):
     The library must be a talos_cc_shared_node: it then needs
     libtalos_node.so, which _abi loaded at import, and the loader reuses that
     image (macOS by install name, Linux by soname) rather than a second copy
-    of the framework."""
+    of the framework.
+
+    Built inside a Python node class, the hosted class's update() runs each
+    tick before the Python class's own update(), and several hosted classes
+    run in the order they were built (docs/NODE_DEVELOPMENT_GUIDE.md, "C++
+    nodes hosted from Python")."""
     resolved = _resolve_library(library_path)
     cdll = ctypes.CDLL(resolved)
     fn = getattr(cdll, f"talos_cpp_node_{name}")

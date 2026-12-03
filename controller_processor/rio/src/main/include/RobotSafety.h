@@ -5,7 +5,7 @@
 
 // Safety helpers shared between the RoboRIO main loop (Robot.cpp) and its
 // deterministic unit tests (RobotSafety_test.cpp):
-//   1. Shutdown neutralization order (REQ-SAFE-01, REQ-SAFE-25).
+//   1. Shutdown neutralization order (REQ-SAFE-01).
 //   2. Pre-tick and post-tick LoopWatchdog deadline calculation (REQ-SAFE-25).
 namespace talos::rio {
 

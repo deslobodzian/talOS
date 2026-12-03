@@ -1,0 +1,36 @@
+# The link's wire codecs, which tools/check_wire_byte_order.py reads for any
+# use of a host's object representation (REQ-CONTRACT-03), and the lines in
+# them that copy bytes which are already wire bytes.
+#
+#   codec <path>
+#   exempt <path> <hits> <the line's code, whitespace collapsed>
+#
+# Each exemption sits directly below a comment giving its reason, and must
+# match exactly <hits> lines.
+
+codec talOS/protocol/frame.h
+codec talOS/protocol/frame.cc
+codec talOS/protocol/types.h
+codec talOS/driver_station/little_endian.h
+codec talOS/driver_station/driver_station.h
+codec talOS/driver_station/driver_station.cc
+codec talOS/hardware/messages.h
+codec talOS/hardware/messages.cc
+codec talOS/hardware/config_wire.h
+
+# The caller's payload, already encoded, moved behind the header.
+exempt talOS/protocol/frame.cc 1 std::memmove(out + kFrameHeaderSize, payload, payload_size);
+# A config name's characters, one byte each.
+exempt talOS/hardware/config_wire.h 1 if (!s.empty()) std::memcpy(data.data() + pos, s.data(), s.size());
+# A config name's wire bytes viewed as characters.
+exempt talOS/hardware/config_wire.h 1 reinterpret_cast<const char*>(data.data() + pos), len));
+# A chunk of the already serialized config.
+exempt talOS/hardware/config_wire.h 1 std::memcpy(chunk.data() + sizeof(hdr), serialized.data() + offset,
+# A received chunk's config bytes, into the assembly buffer.
+exempt talOS/hardware/config_wire.h 1 std::memcpy(assembled_buffer_.data() + offset,
+# The persisted config file's ASCII magic, a byte array.
+exempt talOS/hardware/config_wire.h 1 std::memcpy(out.data(), kPersistedConfigMagic.data(),
+# The ACK's reason text, a char array, out.
+exempt talOS/hardware/config_wire.h 1 std::memcpy(out.data() + 9, ack.reason, sizeof(ack.reason));
+# The ACK's reason text, a char array, in.
+exempt talOS/hardware/config_wire.h 1 std::memcpy(out.reason, in.data() + 9, sizeof(out.reason));

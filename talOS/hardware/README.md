@@ -35,8 +35,11 @@ while enabled, `hardware gateway refused configuration <new> while enabled
 with none in force; `Gateway::last_enabled_refusal()`, posted by the
 program's `LoopConsole`), and the bridge pushes again, backing off to once
 every 2 s. Identical pushes may succeed while enabled
-without device traffic, but not while faulted or while
-configuration/restoration is pending.
+without device traffic, and while a device restore runs, but not while
+enabled and faulted or while a configure is pending. A changed
+configuration pushed while a device restore runs is refused, disabled or
+not, with the reason `Backend configuration failed`; the bridge pushes it
+again.
 
 The RoboRIO atomically and durably (synced file, rename, synced directory)
 saves acknowledged configuration bytes, tagged with the magic `TALOSCFG`
@@ -85,8 +88,11 @@ Phoenix MountPoseYaw (rotations in `[-0.5, 0.5)`); `inverted` reverses yaw and
 yaw rate after mounting correction. Both simulation backends use the same
 `(raw_yaw + offset_rot) * sign` convention. The ideal fake has zero raw yaw.
 Steering uses a CANcoder on the same CAN bus as its TalonFX. Different buses
-may reuse CAN addresses. Physics reset restoration preserves physical rotor
-positions while clearing velocity, commands and applied voltage.
+may reuse CAN addresses. A physics device reset (`SimulateDeviceReset`, the
+`reset` fault) restarts a rotor-feedback motor's reported position at 0
+where the mechanism is, as a reset TalonFX's rotor position restarts, and
+keeps the mechanism's position and speed; restoration clears commands and
+applied voltage.
 
 Example addresses and zero gains are not commissioned settings. After matching
 the manifest to the physical robot and tuning it, explicitly set the hardware
@@ -111,9 +117,11 @@ with no device at all, or no motor, is valid: a robot is brought up (link,
 Driver Station, telemetry) before its first mechanism, and with no motor or
 CAN sensor there is no feedback to lose, so no total-loss fault. Configuration
 validation rejects duplicate IDs/names/addresses, invalid numeric values,
-remote encoder references that do not exist on the motor's bus, and a
+remote encoder references that do not exist on the motor's bus, a
 `status_hz` giving fewer than four status periods per `command_timeout_us`
-(feedback that old is invalid; see "Fault scope" below).
+(feedback that old is invalid; see "Fault scope" below), and a
+`[robot] period_us` outside [1000, 20000] µs (the RoboRIO loop's period, which
+its watchdog deadline follows), naming the key and its value.
 
 Device tables reject unknown keys in both runtime parsing and manifest checking.
 CANcoder and Pigeon2 accept `type`, `bus`, `can_id`, `inverted`, and `offset_rot`.
@@ -122,13 +130,80 @@ DutyCycleEncoder accepts `type`, `dio`, and `offset_rot`; `digital_outputs`
 accepts only `dio`, `digital_inputs` accepts `dio` plus the optional
 `sim_motor`, `sim_closed_at_rot`, `sim_closed_above`, `sim_closed_reads` and
 `sim_sensor` keys, and analog inputs and PWM outputs accept only `channel`.
+A motor's or CAN sensor's `can_id` must be in [0, 62] (Phoenix 6 broadcasts
+on 63), an analog input's `channel` in [0, 7] (4 onboard, 4 on the MXP), a
+PWM output's in [0, 19] (0-9 the PWM header, 10-19 the MXP), every key that
+claims a digital channel (a digital input's or output's `dio`, a
+QuadratureEncoder's `dio_a` and `dio_b`, a DutyCycleEncoder's `dio`) in
+[0, 30] (0-9 the DIO header, 10-25 the MXP, 26-30 the SPI header;
+`hardware::kMaxDioChannel`), `[robot] status_hz` in (0, 1000]
+(Phoenix's fastest signal update), a CANcoder's, Pigeon2's or
+DutyCycleEncoder's `offset_rot` in [-0.5, 0.5), and a QuadratureEncoder's
+`counts_per_rev` above 0; a refusal names the device, the key and its
+value. Each device kind's count is capped by the State datagram
+([device caps](../../docs/DATA_FLOW.md#state-frame-growth)); a refusal
+names the kind, the count and the cap.
+
+A RoboRIO pin opens once: the WPILib 2026 HAL allocates PWM and DIO
+channels from one table and throws on a second claim, which would fail the
+RoboRIO's whole configure. So config load and every gateway (`IsValid`)
+allow each digital channel and each PWM channel at most one device, and an
+MXP PWM channel also holds the pin of the
+DIO channel it shares (`hardware::MxpPwmSharedDio`, the HAL's
+`remapMXPPWMChannel`):
+
+| PWM channel | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| shares the pin of DIO | 10 | 11 | 12 | 13 | 18 | 19 | 20 | 21 | 22 | 23 |
+
+PWM header channels 0-9 share no pin, and nor do analog inputs, which
+allow each analog channel at most one input. A pin claimed twice is
+refused naming both devices and the pin (`AI 7` for an analog channel):
+`PWM output
+'light' channel = 14 uses MXP pin DIO 18, which digital input 'home' also
+uses; the RoboRIO opens a pin as PWM or as DIO, not both`.
+The RoboRIO program's gradle suite
+([`PinRule_test.cpp`](../../controller_processor/rio/src/test/cpp/PinRule_test.cpp)) checks this rule and
+the DIO range against WPILib's simulated HAL, opening every DIO and PWM
+channel and pair of them.
+
+A motor's `supply_limit_a`, `stator_limit_a`, `max_voltage` (at most 12),
+`rotor_to_sensor_ratio`, `sensor_to_mechanism_ratio`, `max_velocity_rps`,
+`cruise_velocity_rps`, and `acceleration_rps2` must be finite and above 0,
+and `jerk_rps3` finite and 0 or more (0 leaves Motion Magic's jerk
+unlimited). `cruise_velocity_rps` (default the smaller of 20 and
+`max_velocity_rps`) must be at most `max_velocity_rps`: only velocity
+demands are clamped to `max_velocity_rps`, and a Motion Magic move runs at
+the cruise velocity. A refusal names the motor, the key and its value.
+Every gateway also refuses a configuration past its ceilings: a motor's
+`supply_limit_a` above 60 A, `stator_limit_a` above 100 A, `max_voltage`
+above 12 V or `max_velocity_rps` above 100 rps (`hardware::CheckCeilings`;
+the configuration push is acknowledged `ceiling_exceeded`, and nothing
+configures). Config load runs the same check, so such a config fails at
+load, naming the motor, the key, the value and the ceiling.
 
 Motor tables may specify `follow = "master_motor"` and optional
 `oppose_master = true` (default false). The master must be a motor owned by
 the same subsystem on the same CAN bus; self-follow and follower chains are
 rejected. Followers use the master's output rather than their own demand,
 and neutralize when the master is neutral or loses valid feedback.
-Both simulation backends support same-direction and opposed followers.
+A follower reports its voltage in its master's configured direction, so an
+opposed follower's is opposite in sign to its master's. On rotor feedback so
+are its position and velocity (`PhoenixBackend` undoes the opposition Phoenix
+applies to the follower's signals). On a remote CANcoder `PhoenixBackend`
+passes Phoenix's position through, so a follower reports that CANcoder's
+reading over its own `sensor_to_mechanism_ratio`, opposed or not, if Phoenix
+6 reports it unnegated: an opposed follower on its master's CANcoder would
+report what its master reports, at equal ratios. What Phoenix 6 reports for
+an opposed follower there, and which output sign a following TalonFX judges
+its soft limits by, are unmeasured (TODO.md SIM-27). Both simulation
+backends and the RoboRIO program under WPILib simulation (which writes each
+simulated CANcoder from the motor `CANcoderDriver` picks) support
+same-direction and opposed followers and report them so, whatever the
+motors' order in the configuration (REQ-DEV-47). On the robot a
+CANcoder that only a follower reads gives whatever its mounting gives; the
+simulators take it to turn with the follower's master's mechanism, in the
+CANcoder's own direction (`inverted`) and with its own `offset_rot`.
 
 `foc = true` (default false) makes the RoboRIO send that motor every
 duty-cycle, voltage, velocity, position and Motion Magic request with
@@ -186,7 +261,17 @@ including when that frame survives a CANcoder reset). Config load refuses
 `soft_limits = true` on a `"rezero"` motor: the TalonFX enforces soft limits
 on its own position in every control mode, from thresholds applied once at
 configuration, so after a reset at 30 rotations limits of [0, 50] would allow
-30 rotations past the top, and no rezero moves them.
+30 rotations past the top, and no rezero moves them. On an `"absolute"` motor
+it accepts them only inside the CANcoder's absolute window: `reverse_limit_rot`
+and `forward_limit_rot` times `sensor_to_mechanism_ratio` within [-0.5, 0.5)
+CANcoder rotations, the angle a reset or booted CANcoder rereads (the RoboRIO
+program puts its discontinuity at 0.5). Limits of [0, 3] at a ratio of 1
+would, after a reset at 2.2 (reread as 0.2), allow 2.8 rotations more; the
+refusal names the motor, both limits, the ratio and the bound. Whatever the
+frame, config load refuses a `reverse_limit_rot` that is not below
+`forward_limit_rot` (defaults -1 and 1; checked with `soft_limits` false too)
+and `soft_limits = true` with `continuous_wrap = true` (a wrapping mechanism
+has no travel ends), naming the motor.
 
 `motor_type` names the motor the TalonFX drives: `"kraken_x60"` (the
 default), `"kraken_x44"` or `"falcon_500"`; config load refuses any other
@@ -265,10 +350,11 @@ end-of-travel hard stops, battery sag, chassis dynamics, per-mechanism
 inertia/friction, the robot's start pose and the MuJoCo model:
 - `wheel_radius_m` (positive finite double, default `0.0508` m),
 - `[[simulation.swerve_modules]]` entries (`drive`, `steer`, `x_m`, `y_m`, where
-  `drive` and `steer` name distinct configured motors, no motor appears twice,
-  and `(x_m, y_m)` is finite and nonzero),
-- `[[simulation.hard_stops]]` entries (`motor` naming a configured motor with no
-  duplicates, optional finite `min_rot` and/or `max_rot` with at least one set
+  `drive` and `steer` name distinct configured master motors (a follower is
+  refused, naming its master), no motor appears twice, and `(x_m, y_m)` is
+  finite and nonzero),
+- `[[simulation.hard_stops]]` entries (`motor` naming a configured master motor
+  (a follower is refused, naming its master) with no duplicates, optional finite `min_rot` and/or `max_rot` with at least one set
   and `min_rot < max_rot` when both are set, in mechanism rotations of the
   motor's hardware frame),
 - `[simulation.battery]` (`nominal_voltage_v` finite in `(0, 16]`, default
@@ -344,15 +430,30 @@ message. Rejections before backend configuration need not populate it.
 
 ## Supported Hardware Requests
 
-| Mode | Demand | Feedforward |
-|---|---|---|
-| Neutral | Ignored | Zero |
-| Duty cycle | -1 to +1 | Zero |
-| Voltage | Volts | Zero |
-| Velocity | Mechanism rotations/second | Volts |
-| Position | Mechanism rotations | Volts |
-| Motion Magic position | Mechanism rotations | Volts |
-| Torque current | Stator amperes, within ±`max_torque_current_a` | Zero |
+| Mode | Demand | Demand bound | Feedforward |
+|---|---|---|---|
+| Neutral | Ignored | none | Zero |
+| Duty cycle | Fraction of output | ±1 | Zero |
+| Voltage | Volts | ±`max_voltage` | Zero |
+| Velocity | Mechanism rotations/second | ±`max_velocity_rps` | Volts, ±`max_voltage` |
+| Position | Mechanism rotations | `reverse_limit_rot` to `forward_limit_rot` when `soft_limits`, else none | Volts, ±`max_voltage` |
+| Motion Magic position | Mechanism rotations | as Position | Volts, ±`max_voltage` |
+| Torque current | Stator amperes | ±`max_torque_current_a` | Zero |
+
+`Gateway::Accept` holds every motor's request to its row and neutralizes
+the motor (not clamps it) when the request breaks it: a non-finite demand
+or feedforward, a demand outside its bound, a feedforward above
+`max_voltage` in magnitude, or a nonzero feedforward where the row says
+zero. Each such motor counts in `neutralized_motor_count`, and the other
+motors of the command apply. A gain slot above 2, an unknown mode or a
+motor id out of manifest order instead rejects the whole command
+(`rejected_command_count`). A node's motor cannot normally reach these
+bounds: the devices layer clamps its demand and feedforward to the same
+limits of the same configuration before the flush, and its setters carry no
+feedforward where the row says zero
+([the tick](../../ARCHITECTURE.md#the-tick); `Motor::clamped_count()`), so
+the gateway's check catches a command built outside `talOS/devices` or one
+the devices layer got wrong.
 
 Each closed-loop request selects gain slot 0, 1, or 2. Drive motors use rotor
 feedback divided by the configured mechanism ratio. Steering uses
@@ -466,12 +567,21 @@ Native C++ object layout is never the network format. The payload limit is
 buffer are both sized from that constant.
 
 Each `Endpoint::Tick` drains a bounded batch of frames and hands the gateway
-only the highest-sequence command among them: superseded commands queued while
-the RoboRIO loop stalled are skipped, not applied back-to-back on the CAN bus,
-and are not counted as rejected. `Endpoint::drained()` reports that command
-(its `observed_time_us` and whether `Gateway::Accept` took it), or none when
-the Tick decoded no command; the RoboRIO program ages it for its
-[latency line](#roborio).
+to apply only the highest-sequence command among those that do not fail
+`Gateway::Accept`'s identity check (another configuration id, boot id, epoch
+or motor count, an observation newer than the gateway's last State, or one
+`command_timeout_us` old): superseded commands queued while the RoboRIO loop
+stalled are skipped, not applied back-to-back on the CAN bus, and are not
+counted as rejected. A frame that fails the identity check never displaces
+one that passes, whatever its sequence, and, refused, never advances the
+gateway's sequence memory, so a stray or forged datagram changes neither
+which command of its tick is applied nor whether a later one is. When the
+highest sequence of the batch is such a frame, `Accept` is also shown it,
+before the one to apply, and counts it as refused.
+`Endpoint::drained()` reports the command handed over to apply (its
+`observed_time_us` and whether `Gateway::Accept` took it), else that refused
+one, or none when the Tick decoded no command; the RoboRIO program ages it
+for its [latency line](#roborio).
 
 The gateway publishes its configuration ID, boot ID, control epoch, monotonic
 poll timestamp, last accepted command sequence, the echo of the last clock
@@ -493,9 +603,15 @@ and pneumatics modules share it), then each other bus a motor or sensor
 names (a CANivore), in byte order. A config naming more than three buses
 besides `"rio"` is refused, and so is one naming two buses that differ only
 by case (`"Shooter"` and `"shooter"`, or `"RIO"` beside the implicit
-`"rio"`): Phoenix may resolve them to one bus, whose health and load would
+`"rio"`), or `"*"` (Phoenix's any CANivore) beside another bus but
+`"rio"`: Phoenix may resolve them to one bus, whose health and load would
 then be split over two slots. Names are never folded, since the wire
-carries them as written. Each State carries one slot, `sequence % count`
+carries them as written. Config load cannot tell a CANivore's name from
+its serial number, so spell each physical bus one way in a config: two
+spellings of one CANivore load as two buses, whose `/hw/status` slots each
+show part of its load and health; a CAN id used under both is not refused
+as a duplicate, and a remote sensor or followed motor under the other
+spelling is refused as on another bus. Each State carries one slot, `sequence % count`
 (`HealthSample::can_bus_index`, `can_bus_count`), with the bus's read state,
 utilization, bus-off and transmit-buffer-full counts, receive and transmit
 error counters (saturated at 255) and the failed reads since the
@@ -539,25 +655,35 @@ Commands echo the gateway's boot ID, epoch, and poll timestamp. Expiry is checke
 using only the gateway clock, so it does not assume synchronized host clocks.
 Duplicate/reordered command sequences, old sessions, expired observations, and
 structural errors reject the whole command. Non-finite or out-of-range motor
-demands/feedforward, and a torque-current request the motor's configuration
+demands/feedforward ([bounds](#supported-hardware-requests)), and a
+torque-current request the motor's configuration
 does not allow (above), neutralize only that motor. Per-boot counters report refused
 commands, neutralized motors, apply failures, and device resets. The refused
 count omits two refusals of an all-neutral command (every motor neutral with
 zero demand and feedforward, every digital output off, every PWM output
 off): a current one while the gateway is disabled, uncommissioned,
-unconfigured, faulted or in total feedback loss (below), since the bridge keeps
-forwarding those while the robot cannot drive; and one that passes every other check but carries an earlier epoch
-while no command is in force, since the bridge built it from a State read
+unconfigured, configuring, faulted or in total feedback loss (below), since
+the bridge keeps forwarding those while the robot cannot drive; and one that
+passes every other check but carries an earlier epoch while no command is in
+force, since the bridge built it from a State read
 before this epoch began (at an enable or a disable, for example). Any other
 refused command counts, an earlier-epoch command that drives an output
-included. The bridge applies the same superseded-neutral omission to
+included, and so does a command frame whose payload does not decode, which
+`Endpoint::Tick` drops before `Gateway::Accept` (the command in force keeps
+its own expiry), unless a decoded command drained in the same tick carries a
+higher or equal frame sequence, whichever arrived first. The bridge applies the same superseded-neutral omission to
 `/hw/status` `identity_rejected_count`: an earlier-nonzero-epoch all-neutral
 request of the same configuration, boot, and device ownership with an
 admissible observation age, arriving before that subsystem has had a request
 accepted in the new epoch, is still dropped without merging or refreshing
-silence, while any driving demand, ownership violation, or stale-epoch request
-after a new-epoch acceptance still increments `identity_rejected_count`. Each command supplies every configured motor in manifest
-order.
+silence, while an earlier-epoch request that drives an output or addresses a
+device its subsystem does not own, and any earlier-epoch request after a
+new-epoch acceptance, still increments `identity_rejected_count`. A request of
+the current configuration, boot and epoch with an admissible observation age
+that addresses a device its
+subsystem does not own is dropped the same way and increments
+`ownership_rejected_count` instead. Each command supplies every configured
+motor in manifest order.
 The bridge neutralizes omitted subsystem actuators. `/hw/status` exposes the
 latest accepted health sample, motor fault mask, gateway counters and gateway
 build (`gateway_program`, `gateway_build_id`, `gateway_build_dirty`), the
@@ -639,7 +765,13 @@ and retry on the next fresh command; three consecutive global failures latch a
 fault. A
 disabled-to-enabled transition or successful disabled reconfiguration
 (including an identical push) clears the latch. An identical enabled push
-does not clear a fault. A transient status failure requires a fresh valid
+does not clear a fault. A failed configuration (a configure that fails, or
+a changed configuration `Gateway::Reconfigure` refuses as invalid;
+`BeginReconfigure`, the bridge's path, refuses an invalid one without a
+fault) is a fault of its own, kept apart from the latch: no enable clears
+it, whether or not the latch had tripped before, and only a configuration
+in force again does, a successful configure or, after a refused change,
+an identical disabled push of the configuration still in force. A transient status failure requires a fresh valid
 command after recovery.
 
 Outside pending asynchronous configuration, each `Tick` polls
@@ -650,8 +782,9 @@ rotor-feedback motor whose valid position stepped farther since its last
 valid sample than `Gateway::kMaxRotorRps` (250 rotor rps, twice the fastest
 TalonFX motor's free speed) allows over their interval, divided by
 `sensor_to_mechanism_ratio` (and by `rotor_to_sensor_ratio` when below 1).
-The interval runs from the earlier sample's tick minus its age to when this
-tick's feedback was read (`Gateway::SetClock`, which the RoboRIO program
+The interval runs from the start of the earlier sample's tick (before its
+read, however late that read ran) minus its age to when this tick's feedback
+was read (`Gateway::SetClock`, which the RoboRIO program
 sets; without it, the tick's time), plus `kPositionJumpSlackUs` (20 ms), so a
 held frame, a gap of invalid samples or a late read widens the bound. The
 step is taken modulo `kPositionSpanRot` (32768, the span of Phoenix's
@@ -670,7 +803,14 @@ observations up to the last State that masked the affected motors cannot
 authorize them after recovery.
 `PollRestore()` never blocks: Phoenix reapplies only the affected device chain
 on a worker while ticks, state publication and unrelated outputs continue.
-Failed devices retry after 250 ms, doubling to 2 s. The gateway masks the chain
+Each unavailable device has its own restore backoff
+(`Gateway::kRestoreInitialBackoffUs`, 250 ms, doubling to
+`kRestoreMaxBackoffUs`, 2 s): a device made unavailable afresh (a reset, a
+first send failure, a configure or a restore that leaves it unavailable)
+starts it over, whatever another device's backoff is, a reset or a first
+send failure restoring it at once; each failed restore of it doubles it. One
+restore runs at a time and covers only the unavailable devices whose retry
+time has come; the others stay masked until theirs. The gateway masks the chain
 (`RestoredWith`, `feedback.h`, and any listed CAN sensor) in every State read
 until its restore ends, including the State of the tick in which `PollRestore`
 reports the end, since that State was read before the poll, whatever the
@@ -682,11 +822,29 @@ invalid.
 same unavailable set: their followers and dependents go neutral at once, the
 rest of the command keeps applying (unless the isolation leaves the State
 Accept publishes no valid motion sample: total loss, below, judged there
-too), and restore re-applies the chain's config
-before a fresh command retries the send. A motor that keeps failing is
-re-isolated on that retry, at the restore backoff rate, without a global fault;
-repeat failures do not count as `apply_failure_count`, but the motor stays
-invalid and its demands count in `neutralized_motor_count`.
+too), and restore re-applies the chain's config, at once after the first
+failure, before a fresh command retries the send. The neutral send to a
+newly isolated chain can fail on another motor, which is isolated in turn
+and the pass repeated; every pass but the last isolates one more motor, so
+the passes number at most one more than the motor count. The set holds every configured motor
+and CAN sensor; a send-failed motor the gateway cannot add (only ids a
+backend names outside the configuration can fill it) is a global apply
+failure. A motor that keeps failing
+(a send fails again, neutral or driving, before a driving send of it goes
+out and less than `Gateway::kRepeatSendFailureWindowUs`, 2 s, after its last
+restore ended) is re-isolated on that retry and restored again only after its
+backoff, which doubles, without a global fault; a failure after a driving
+send went out, or 2 s or more after its restore ended, is a first failure
+again. So neither of these backs off, and each restore re-sends the
+chain's configuration over CAN: a motor whose driving sends alternate
+between failing and going out is restored after every failure (every
+fourth tick when a restore takes one tick: it starts on the tick after the
+failure, ends on the next, the tick after that drives, and the next send
+fails), and a device that resets again and again is restored after every
+reset, since a reset restarts its backoff and is restored at once.
+Repeat failures do not count as `apply_failure_count`, and the motor
+is invalid in every State but those read between a restore's end and the
+next send's failure, its demands counting in `neutralized_motor_count`.
 
 Fault scope: stale motor current/voltage zeroes the effort fields but keeps the
 sample valid; an invalid RIO encoder invalidates only that sample. A motor's or
@@ -919,8 +1077,9 @@ Beside it, from the same window (REQ-RT-25):
 
 Every figure is a difference of two readings of the RoboRIO's own clock,
 never a subtraction across processors. The command age is, for each tick
-that drained a command (`Endpoint::drained()`, the newest of the batch), the
-clock read just after the endpoint's tick less the command's
+that drained a command, the one it handed the gateway (`Endpoint::drained()`:
+the newest of the batch that passes the gateway's identity checks, else the
+newest of the batch), the clock read just after the endpoint's tick less the command's
 `observed_time_us`, the `sample_time_us` of the State this gateway sent and
 the command was built from; accepted and refused (`Gateway::Accept`'s
 answer) are counted apart. An accepted age is that State's sample-to-apply
@@ -1072,7 +1231,11 @@ the loop's last tick is at most 20 ms old, it reports the program's mode, so
 a stalled loop still stops the reports. Each tick the loop takes the newest
 snapshot (an atomic load, and an exchange when there is a new one; no lock,
 no WPILib call) and uses that one snapshot for the gateway's enable, the
-mode generation and, when one is due, the whole Driver Station packet. So
+mode generation and, when one is due, the whole Driver Station packet,
+deciding them with the code `sim_gateway` runs: the enable with
+`driver_station::GatewayEnabled` (`talOS/driver_station/driver_station.h`),
+the generation and the packet cadence with `driver_station::Sampler`
+(`talOS/driver_station/sampler.h`). So
 the packet is always one refresh's data: the HAL's cache changes only on a
 refresh, only `talos-ds` refreshes (on the RoboRIO and in desktop
 simulation, whose scripted Driver Station only queues its data and wakes
@@ -1166,7 +1329,7 @@ Build without deploying:
 ```sh
 cd controller_processor/rio
 ./gradlew buildRio -Pcompanion=<ipv4>
-./gradlew phoenixTest   # desktop tests: PhoenixBackend sim, ConfigStore, SimDriverStation, RioLog, CompanionLink, LoopWatchdog, LoopConsole, SocketRetry, LoopSchedule, CanBusHealth, DriverStationReader, DriverStationSampler, RobotSafety; and rioBuildStampTest
+./gradlew phoenixTest   # desktop tests: PhoenixBackend sim, ConfigStore, SimDriverStation, RioLog, CompanionLink, LoopWatchdog, LoopConsole, SocketRetry, LoopSchedule, CanBusHealth, DriverStationReader, RobotSafety; and rioBuildStampTest
 ```
 
 WPILib desktop simulation (`./gradlew simulateNative`) runs the same gateway
@@ -1193,7 +1356,7 @@ python3 tools/test_rio_in_the_loop.py            # sim_gateway at the RoboRIO en
 python3 tools/test_rio_in_the_loop.py --wpilib   # this program, under WPILib simulation
 ```
 
-Each mode drives the module for two seconds, checks from the gateway's exit
+Each mode drives the module, checks from the gateway's exit
 summary that its drive wheel turned and that it ended neutral once the
 target, node and bridge had stopped, and replays the node's log. The
 summary reports the first motor by logical id, so these runs use
@@ -1201,16 +1364,40 @@ summary reports the first motor by logical id, so these runs use
 from that file's `[robot]` tables and `swerve_module` entry; devices, CAN
 ids and buses unchanged). `--wpilib` swaps `sim_gateway` for
 `./gradlew simulateNative` in `controller_processor/rio/` and makes the same
-assertions, because both run the same `talos::hardware::Gateway`, then runs
-two more scenarios: with the Driver Station never enabled, the module must
-not move at all; and with it enabled and the wheel driven, a relay standing
+assertions, because both run the same `talos::hardware::Gateway`. Its drive
+target holds four seconds, and its Driver Station schedule
+(`TALOS_SIM_DS_SCHEDULE`) disables three seconds after the configuration
+push, while the wheel is driven; read from the program's States at a relay
+in front of the bridge, the State of the tick that observed the disable
+(the first disabled packet's `mode_since_us`) and every State for 500 ms
+after it must show the gateway disabled with no command in force and no
+command taken, and every output must read neutral from four status periods
+later. Over those ticks `rejected_command_count` must advance by at least
+the late driving commands each provably the highest-sequence command its
+tick drained, and by at most the commands those ticks could have drained
+that drive something or fail a check other than an older epoch
+(REQ-SAFE-17: a tick counts at most its
+newest identity-passing command and its highest-sequence one, so two late
+commands drained in one tick count once). The relay bounds each command's
+tick from the order it saw frames in and from its own send times on the
+program's clock (`CLOCK_MONOTONIC`). It then runs two more scenarios: with
+the Driver Station never enabled, the module must
+not move at all, and the program, configured and offered the node's
+commands, must take none (no State shows it enabled or a command in force,
+and its last accepted command sequence never moves: the node flushes only
+neutral while disabled, so this, read from the program's States at a relay
+in front of the bridge, is what judges the program's own gate); and with it
+enabled and the wheel driven, a relay standing
 in for the main processor's socket cuts the link at once (the
 main-processor processes then stop cleanly; nothing they send past the cut
 reaches the RoboRIO), and the RoboRIO program alone must neutralize every
 output on its first tick at or past the last command's expiry, which the
 harness reads from the RoboRIO's own States at the relay. That scenario
 runs `robot.toml` whole, so the bench's undriven devices must read neutral
-too. Each `--wpilib` scenario first deletes the simulation's saved
+too. Each `--wpilib` scenario starts the program once, and its boot id (the
+bridge's `gateway boot` line, which every State at the relay must match)
+must be nonzero and differ from the other scenarios' starts. Each `--wpilib`
+scenario first deletes the simulation's saved
 configuration (`controller_processor/rio/talos_config.bin`) and checks that the
 program starts unconfigured (`config=0`), failing if it still restores one:
 `SimDriverStation` waits for a push acknowledged in this boot rather than
@@ -1220,7 +1407,11 @@ runs Gradle `--offline`, so the first run needs one online
 `./gradlew simulateNative` beforehand. CI's `rio-in-the-loop` job runs
 `--wpilib` on Linux with `--output-dir`, which puts each scenario's log
 directory under a directory it keeps when the run fails. Ports 5802/5803
-must be free. Both modes fail a run during which the host slept (more than
+must be free, and the run shares its shared-memory namespace's topics with
+any launcher session there, so it first waits up to 30 s for that
+namespace's launcher session lock (an ending session releases it only after
+unlinking its topics), failing with the holder's pid, and holds it for the
+run, so a launcher started meanwhile is refused. Both modes fail a run during which the host slept (more than
 50 ms of sleep), since a frozen host reads as a stalled robot; on macOS the
 harness holds `caffeinate -s` for the run, which also holds off a headless
 Mac's DarkWake maintenance sleep. `--wpilib` also fails when the RoboRIO
@@ -1235,11 +1426,24 @@ Station latency sample counts are zero).
 Both implement `Backend`, both share the gateway safe-state policy
 (disable/timeout/failure neutralizes every output type), and both step on the
 explicit `sample_time_us` clock, so Gateway ticks with explicit timestamps are
-exactly reproducible.
+exactly reproducible. Physics without a plant advances its models by at most
+50 ms a `Read` (`PhysicsSimBackend::kMaxReadStepUs`); the time past that is
+dropped and counted in `PhysicsSimBackend::plant_time()`, as a plant's is
+(below), never caught up.
 Both publish valid, no-brownout, zero-CAN-load health resting at a charged
 battery's 12.8 V (`kSimRestingSupplyV`, `sim_backend.h`) by default, so a
 healthy simulated robot passes the pre-match battery check;
-`SetPowerHealth(volts, brownout)` injects low-power telemetry. Physics also uses
+`SetPowerHealth(volts, brownout)` injects low-power telemetry. Each reports
+brownout while its flag is set or the supply is below the brownout voltage
+(`SimBrownout`: 6.75 V, `kSimBrownoutVoltageV`, by default, or the physics
+battery model's `brownout_voltage_v`), whatever set the supply. It is a
+plain threshold with no hysteresis: the flag clears as soon as the supply is
+back at or above it. The roboRIO's own brownout (`IsBrownedOut()`, its
+threshold `SetBrownoutVoltage` on a roboRIO 2, "the voltage the roboRIO will
+brownout and disable all outputs") is not modelled beyond the flag: its
+default threshold is not checked against 6.75 V, and neither its exit
+condition nor its disabling of outputs is simulated; neither backend
+changes an output for brownout. Physics also uses
 the reported voltage as its motor supply: a duty-cycle demand applies that
 fraction of it (0.5 is 6.4 V at 12.8 V rest), clamped to `max_voltage` (12 V
 when unset) along with voltage, closed-loop and torque-current modes, and the
@@ -1248,7 +1452,7 @@ motor models keep their 12 V free-speed and stall ratings. With
 internal-resistance voltage sag (`V_batt = V_oc − R_int × max(0, base_current_a
 + Σ supply_current_a_i(V_batt))`, solved via 28-step bisection on `[0, V_oc]`
 so it stays monotone and oscillation-free even under heavy stall load where
-`R_eq < R_int`) and automatic brownout below `brownout_voltage_v`;
+`R_eq < R_int`), the brownout above judged on the sagged supply;
 `SetSupplyVoltage` / `SetPowerHealth` override the bus until
 `ClearSupplyVoltageOverride()` resumes the battery model. Health is observable
 while disabled or without a live command. Both keep each PWM output's last
@@ -1261,19 +1465,19 @@ pulse as 0, as the RoboRIO's `PWM::GetSpeed()` does after `SetDisabled`.
 | Velocity demand | Applies instantly, even with zero gains | P+FF loop produces volts; zero gains stall |
 | Position demand | Teleports (no position-jump reset check) | P-loop ramps through voltage; MotionMagic uses trapezoid profiles |
 | Neutral | Velocity snaps to 0 | Unpowered decay: brake stops fast (shorted-winding electromagnetic braking under a `MechanismSpec`), coast rolls on (no-load + viscous/static friction decay under a `MechanismSpec`) |
-| Gearing/inversion | Ignored | Rotor/gearing division, inversion flips direction; a follower drives in its master's direction (reversed if opposed), ignoring its own `inverted`; a remote-CANcoder motor reports and closes its loops on the CANcoder in the CANcoder's direction |
+| Gearing/inversion | Ignored, but for a CANcoder only followers read (CANcoder position row) | Rotor/gearing division, inversion flips direction; a follower drives in its master's direction (reversed if opposed), ignoring its own `inverted`; a remote-CANcoder motor reports and closes its loops on the CANcoder's reading (CANcoder position row), in the CANcoder's direction |
 | Mechanism inertia | Ignored | Opt-in `SetMechanisms` (`sim::MechanismSpec`, bound from `[[simulation.mechanisms]]` by master motor name; survives `Configure`): 10-substep exact exponential rigid-body ODE reflecting `inertia_kg_m2 / gear_ratio²`, viscous damping, and Coulomb static friction onto the root master shaft, summing active follower torques and re-evaluating current limits each sub-step; motors without a spec keep the legacy first-order lag |
 | Chassis dynamics | Ignored | Opt-in `SetChassisDynamics` (`sim::ChassisDynamics`, bound from `[simulation.chassis]`; survives `Configure`): coupled 2D rigid-body swerve dynamics with chassis mass, rotational inertia (defaulting to `mass_kg × mean(x_i² + y_i²)`), per-wheel friction-circle clamping (`mu × m × g / N`), lateral scrub resistance, excess-torque wheel spin-up (physical odometry slip), and exact SE(2) pose stepping; unset keeps kinematic least-squares chassis integration |
-| Soft limits | Ignored | Clamped, axis stopped at the limit |
+| Soft limits | Ignored | As the TalonFX applies them: output toward a limit the motor's position has reached is neutral (torque current judged by its demand's sign), and the axis is not stopped, so a mechanism arriving fast passes the limit by its momentum and an unpowered one passes it freely; only a hard stop (next row) stops an axis. A motor reporting a CANcoder its own rotor does not turn (a follower on a remote CANcoder) is judged by that reading and by its root master's output in the reading's direction (how the TalonFX gates an opposed follower is unmeasured: TODO.md SIM-27) |
 | Hard stops | Ignored | `SetHardStops` (`sim::HardStop`): physical end-of-travel bounds `[min_rot, max_rot]` per named motor (mechanism rotations in its hardware frame), enforced even when `soft_limits = false` (rezero-frame mechanisms); clamps position and zeroes velocity when driven into a stop so back-EMF drops to 0 and stator current rises to the stall/limited current while allowing motion away from the stop; bound by name, survives a pushed config. `sim_gateway --physics` binds `[[simulation.hard_stops]]` |
-| CANcoder position | Its linked motor's sensor-shaft reading (`mechanism × sensor_to_mechanism_ratio`, with motor initial offset `offset_rot / sensor_to_mechanism_ratio`), position wrapped to [-0.5, 0.5) rotations as the RoboRIO reports it | The linked sensor shaft (`rotor / rotor_to_sensor_ratio = mechanism × sensor_to_mechanism_ratio`), position wrapped the same way; the remote-CANcoder motor divides `offset_rot` by `sensor_to_mechanism_ratio` to match Phoenix 6 |
+| CANcoder position | One reading per CANcoder, taken from the motor that turns it (`CANcoderDriver`, `feedback.h`: the first motor reading it that follows no motor, else the first reading it): that motor's position × its `sensor_to_mechanism_ratio` (it starts at `offset_rot / sensor_to_mechanism_ratio`); for a CANcoder only followers read, their master's travel from its feedback's zero, in its physical direction (its `inverted`, or its CANcoder's), × the follower's ratio, in the CANcoder's direction, plus its `offset_rot`. Every motor reading it, a follower included, neutral or not, reports it over its own `sensor_to_mechanism_ratio`. Position wrapped to [-0.5, 0.5) rotations as the RoboRIO reports it | The same one reading on the sensor shaft of the motor that turns it (`rotor / rotor_to_sensor_ratio = mechanism × sensor_to_mechanism_ratio`; for a CANcoder only followers read, their master's mechanism × the follower's ratio, so a follower's own rotor turns no CANcoder), in the CANcoder's direction plus `offset_rot`, position wrapped the same way; every motor reading it reports it over its own `sensor_to_mechanism_ratio`, so `offset_rot` is divided by that ratio, matching Phoenix 6 |
 | Pigeon yaw | Zero raw yaw, then mounting offset/inversion | True chassis yaw relative to boot, plus optional drift; explicit gyro overrides remain available |
 | Supply voltage | Ignored | Scales free speed; `SetBatteryModel` (`[simulation.battery]`, survives `Configure`) models internal-resistance sag and automatic brownout via 28-step bisection, overridden by `SetSupplyVoltage` / `SetPowerHealth` until `ClearSupplyVoltageOverride()` resumes the battery model |
 | Torque current | Not modelled: velocity and voltage read 0, as for duty cycle | The volts that pass the demand through the winding at the rotor's speed, I R + back-EMF in the motor's direction (`TorqueCurrentVolts`, using the same `R` and `k_e` as `StatorCurrent`), the current clamped to `max_torque_current_a` and `stator_limit_a`, the volts to `max_voltage` and the supply; powered at 0 A, modelled as zero stator current (slowly coasting only under the motor's no-load drag rather than braking; hardware unmeasured: [Supported Hardware Requests](#supported-hardware-requests)). FOC is not modelled |
-| Stator and supply current | Stator zero; supply placeholder `|voltage| / 12 × supply_limit_a` | Winding model with free current and stall torque: `R = 12 V / stall_current`, `k_e = (12 V − free_current × R) / free_speed`, `k_t = stall_torque / stall_current`, `back_emf = k_e × rotor_rps` (`MotorModelFor`: Kraken X60 6000 rpm, 366 A stall, 2.0 A free, 7.09 N·m stall, default; Kraken X44 7530 rpm, 275 A stall, 2.0 A free, 4.05 N·m stall; Falcon 500 6380 rpm, 257 A stall, 1.5 A free, 4.69 N·m stall). Stator current is `|applied_volts − back_emf| / R` (equals `free_current` at 12 V free speed and `stall_current` at 12 V stall), 0 while unpowered. `stator_limit_a` and `supply_limit_a` clamp effective winding voltage before rotor integration and are reflected in `applied_volts_` and reported currents. Supply current follows signed power conservation `(rotor_volts × signed_stator_current) / supply_v` (positive battery draw clamped to `supply_limit_a`, negative regenerative braking kept signed, 0 when unpowered or `supply_v <= 0`). A motor held at a hard stop or soft limit is stalled. The type is the motor's `motor_type` key (above) |
+| Stator and supply current | Stator zero; supply placeholder `|voltage| / 12 × supply_limit_a` | Winding model with free current and stall torque: `R = 12 V / stall_current`, `k_e = (12 V − free_current × R) / free_speed`, `k_t = stall_torque / stall_current`, `back_emf = k_e × rotor_rps` (`MotorModelFor`: Kraken X60 6000 rpm, 366 A stall, 2.0 A free, 7.09 N·m stall, default; Kraken X44 7530 rpm, 275 A stall, 2.0 A free, 4.05 N·m stall; Falcon 500 6380 rpm, 257 A stall, 1.5 A free, 4.69 N·m stall). Stator current is `|applied_volts − back_emf| / R` (equals `free_current` at 12 V free speed and `stall_current` at 12 V stall), 0 while unpowered. `stator_limit_a` and `supply_limit_a` clamp effective winding voltage before rotor integration and are reflected in `applied_volts_` and reported currents. Supply current follows signed power conservation `(rotor_volts × signed_stator_current) / supply_v` (positive battery draw clamped to `supply_limit_a`, negative regenerative braking kept signed, 0 when unpowered or `supply_v <= 0`). A motor held at a hard stop is stalled; one at a soft limit is neutral and draws none. The type is the motor's `motor_type` key (above) |
 | Home switch | None: a digital input reads what `SetDigitalInput` set, false if unset | `SetHomeSwitches` (`sim::HomeSwitch`): a named digital input reads closed exactly while a named motor's reported position is at or beyond a point (below or above it), with no hysteresis, and reads `closed_reads` while closed (default false: normally open); bound by name, it survives a pushed config. `sim_gateway` binds each input's `sim_motor` keys (above); an input without them reads false at every position |
-| Faults | Device resets, digital/analog/encoder setters | Plus frozen feedback (valid) and per-device disconnect (invalid), each read like `PhoenixBackend` when frames stop: ages growing from its last sample, limit bits cleared once that sample is 50 ms old (`kFaultFieldMaxAgeUs`; scaling to `DiagnosticMaxAgeUs(status_hz)` for `< 50 Hz` configs is tracked in `TODO.md`) and temperature 0 once it is 500 ms old (`kTemperatureMaxAgeUs`, `feedback.h`); controller restart |
-| Device restore | The chain `BeginRestoreAfterReset` reapplies (its motors, their followers, motors on a listed remote CANcoder: `RestoredWith`, `feedback.h`) reads invalid until `PollRestore` completes it, as `PhoenixBackend::Read` reports it (the gateway masks it in those States either way); completes at the next poll, unless `SetRestoreFails` fails restores: the chain then stays invalid until one succeeds | The same |
+| Faults | Device resets, digital/analog/encoder setters | Plus frozen feedback (valid) and per-device disconnect (invalid), each read like `PhoenixBackend` when frames stop: ages growing from its last sample, limit and limiter bits cleared and voltage, stator current and supply current 0 once that sample is `DiagnosticMaxAgeUs(status_hz)` old (50 ms at `status_hz >= 50`, `ceil(2.5 s / status_hz)` below), and temperature 0 once it is 500 ms old (`kTemperatureMaxAgeUs`; both `feedback.h`); controller restart |
+| Device restore | The chain `BeginRestoreAfterReset` reapplies (its motors, their followers, motors on a listed remote CANcoder: `RestoredWith`, `feedback.h`) reads invalid until `PollRestore` completes it, as `PhoenixBackend::Read` reports it (the gateway masks it in those States either way); completes at the next poll, unless `SetRestoreFails` fails restores: the chain then stays invalid until one succeeds; positions keep their frame (documented ideal-fake limit) | The same; a reset motor on rotor feedback comes back reporting from 0 where the reset found the mechanism, which keeps moving; one on a remote CANcoder reads the CANcoder on |
 
 Tests live in `sim_physics_test.cc`. The standalone `sim_gateway` runs the
 ideal backend by default and the physics backend with `--physics` (see
@@ -1363,10 +1567,10 @@ the analytic chassis, gyro drift) advances by the same plant time, and every
 motor and CAN sensor sample is `max(lag_us, 0)` µs old. No wall clock is
 read.
 
-A bound motor's soft limits hold its output toward a limit it has reached
-neutral (torque current judged by its demand's sign) and leave the joint
-where it is; an analytic motor is clamped instead. A device reset restarts a
-bound motor's controller but not its joint. `SetWorldInputs` binds a digital
+A bound motor's soft limits gate its output as an analytic motor's do (the
+soft-limit row above) and leave the joint to the plant. A device reset restarts a
+bound motor's controller and, on rotor feedback, its reported frame, as an
+analytic motor's, but not its joint. `SetWorldInputs` binds a digital
 input to a plant sensor by name; it reads `closed_reads` while the sensor is
 closed and ignores `SetDigitalInput`.
 
@@ -1392,7 +1596,8 @@ output (total loss), and world inputs hold their last reading.
 
 | Path | How to run | Motor / chassis model | Driver Station & gamepad | Truth (`/sim/state`) & faults | Use for |
 |---|---|---|---|---|---|
-| Ideal (`SimBackend`) | `sim_gateway` (default, no `--physics`), or `SimHardware` in unit tests | Instant velocity/position; zero gains still move; zero Pigeon2 raw yaw | Scripted `--mode-schedule` / `--joystick-schedule` | None (resets & I/O setters in C++ tests only) | Fast logic, wiring, sequencing, mode/timeout unit tests |
+| Ideal (`SimBackend`) | `sim_gateway` (default, no `--physics`) | Instant velocity/position; zero gains still move; zero Pigeon2 raw yaw | Scripted `--mode-schedule` / `--joystick-schedule` | None (resets & I/O setters in C++ tests only) | Fast logic, wiring, sequencing, mode/timeout unit tests |
+| In-process (`testing::SimHardware`) | `testing::Sim` unit tests (`talOS/devices/testing.h`), with no gateway or bridge process | Its own stand-in for the bridge and gateway (merge, masks, total loss, the gateway's follower resolution); with `ideal_motors()` instant velocity/position, followers moving with their master, remote CANcoders moving with their motor, neutral decaying (tau 50 ms brake, 1 s coast); applied voltage as `SimBackend` reports it, with or without; no config-id or limit checks ([its differences](../devices/testing.h)) | `set_driver_station` | Feedback, connection, reset and reboot setters in the test | Node unit tests and the node test matrix |
 | Lightweight physics (`sim_gateway --physics`) | `./sim.sh --sim-gateway` (or `sim_gateway --physics`) | `sim::PhysicsSimBackend`: winding/current-limit model, gearing, opt-in rigid-body mechanism inertia, battery sag/brownout, hard stops, home switches, kinematic or dynamic mass/traction swerve ground pose & Pigeon2 yaw | Scripted `--mode-schedule` / `--joystick-schedule` (no USB gamepad) | Publishes `/sim/state` for cameras; odometry error (`--wheel-radius-error`, `--wheel-slip-gain`, `--gyro-drift-radps`) & `--fault-schedule` | Headless CI/soak runs, vision/odometry error tests, fault injection, PID/limit/homing/battery-sag verification |
 | MuJoCo physics (the MuJoCo gateway) | `[robot] sim_gateway = "//talOS/simulation/mujoco:sim_gateway"` and a `[simulation.mujoco]` model, under the launcher's `--sim --start-sim-gateway` | The lightweight physics backend with a MuJoCo world as its [external plant](#an-external-plant): bound motors and a free-root chassis move as the robot model on the field model moves ([its README](../simulation/mujoco/README.md#the-mujoco-gateway)) | As `sim_gateway --physics` | As `sim_gateway --physics`; model sensors drive `sim_sensor` digital inputs | Mechanisms with contact, gravity and linkages; game pieces on the field |
 | WPILib desktop sim (`PhoenixBackend`) | `./sim.sh` (or `./gradlew simulateNative` in `controller_processor/rio`) | Real Phoenix 6 simulator + WPILib `LinearSystemId::DCMotorSystem` plant (`KrakenX60`/`KrakenX60FOC` over UDP since `motor_type` is off-wire; `KrakenX44`/`Falcon500` when populated in-process) + inferred swerve/differential Pigeon2 yaw | WPILib Sim GUI with live USB gamepad (or `--headless` scripted schedules) | None (cameras emit invalid observations) | Interactive driving with a USB gamepad, testing real Phoenix 6 closed-loop/FOC/status-signal behaviour, RoboRIO-in-the-loop verification |

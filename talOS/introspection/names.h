@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "talOS/events/manifest.h"
+#include "talOS/schema/identity.h"
 
 namespace talos::introspect::naming {
 
@@ -84,39 +85,77 @@ inline constexpr std::string_view kDirectionSuffixes[] = {
 // status, event, telemetry; ObserverReads) that only observers read is read
 // by design, no "published but nothing subscribes to it" finding; an
 // instruction (target, request, command) only observers read still is one.
-inline constexpr std::uint32_t kSourceFlagExternal = 1u << 0;
-inline constexpr std::uint32_t kSourceFlagOptional = 1u << 1;
-inline constexpr std::uint32_t kSourceFlagObserver = 1u << 2;
+//
+// Each flag is `1u << ` its position in SourceFlagBit, and kSourceFlagCount
+// counts the positions, so a new flag (a new position) moves kAllSourceFlags
+// and fails endpoint_key.h's guard until that flag is in or out of the live
+// endpoint key there; a flag written as a literal shift instead escapes that
+// guard. A position never changes: the registry's shared memory and
+// `--describe` carry these bits (the asserts after the last flag).
+enum SourceFlagBit : std::uint32_t {
+  kSourceFlagBitExternal,
+  kSourceFlagBitOptional,
+  kSourceFlagBitObserver,
+  kSourceFlagBitLatestOnly,
+  kSourceFlagBitHardwareRequest,
+  kSourceFlagBitUntargetedOutputs,
+  kSourceFlagBitOperatorArming,
+  kSourceFlagBitInternalDriverStation,
+  kSourceFlagCount,
+};
+inline constexpr std::uint32_t kSourceFlagExternal = 1u
+                                                     << kSourceFlagBitExternal;
+inline constexpr std::uint32_t kSourceFlagOptional = 1u
+                                                     << kSourceFlagBitOptional;
+inline constexpr std::uint32_t kSourceFlagObserver = 1u
+                                                     << kSourceFlagBitObserver;
 // Not about the far end: a watcher that delivers only the newest message
 // (event::EventLoopBase::latest_only), whose dropped count therefore includes
 // the messages it skipped by design, and whose log records at most one
 // message per drain. Set from the loop (introspect::LoopSourceFlags) by the
 // Reporter and by `--describe` (`"latest_only": true`), never declared by a
 // node.
-inline constexpr std::uint32_t kSourceFlagLatestOnly = 1u << 3;
+inline constexpr std::uint32_t kSourceFlagLatestOnly =
+    1u << kSourceFlagBitLatestOnly;
 // Not about the far end either: the publisher the devices layer's flush writes
 // its node's hardware request on (detail::NodeAccess::add_hardware_request),
 // set by the node from that registration, never declared by node code. The
 // graph lint refuses a `/hw/request` writer without it (RULES.md 2). A bit of
 // the existing flags word: an older registry reader ignores it, and an older
 // `--describe`, which never wrote it, reads as "not the flush".
-inline constexpr std::uint32_t kSourceFlagHardwareRequest = 1u << 4;
+inline constexpr std::uint32_t kSourceFlagHardwareRequest =
+    1u << kSourceFlagBitHardwareRequest;
 // A node's hardware request whose node lifted the flush's live-target gate
 // with talos::AllowUntargetedOutputs (REQ-SAFE-42), so its outputs are gated
 // on robot_enabled alone. Set only together with kSourceFlagHardwareRequest.
 // A bit of the existing flags word, like the two above: an older registry
 // reader ignores it, and an older `--describe` reads as "targeted".
-inline constexpr std::uint32_t kSourceFlagUntargetedOutputs = 1u << 5;
+inline constexpr std::uint32_t kSourceFlagUntargetedOutputs =
+    1u << kSourceFlagBitUntargetedOutputs;
 // A target-lane publisher opened through TargetLane with an OperatorArming
 // (detail::NodeAccess::add_target_lane_publisher, REQ-SAFE-14). Absent (0)
 // means unarmed, so an older `--describe` or registry row fails closed when
 // an operator producer writes a teleop-policy target lane.
-inline constexpr std::uint32_t kSourceFlagOperatorArming = 1u << 6;
+inline constexpr std::uint32_t kSourceFlagOperatorArming =
+    1u << kSourceFlagBitOperatorArming;
 // A `/hw/state/driver_station` watcher subscribed solely by internal
 // Target/TargetLane/OperatorArming plumbing, with no explicit DriverStation
 // handle or direct subscription on the node. Absent (0) means an explicit
 // Driver Station reader, so an older binary fails closed.
-inline constexpr std::uint32_t kSourceFlagInternalDriverStation = 1u << 7;
+inline constexpr std::uint32_t kSourceFlagInternalDriverStation =
+    1u << kSourceFlagBitInternalDriverStation;
+// Every source flag: derived from the count, not listed, so a flag added
+// above is in it.
+inline constexpr std::uint32_t kAllSourceFlags = (1u << kSourceFlagCount) - 1u;
+static_assert(kSourceFlagExternal == 0x01 && kSourceFlagOptional == 0x02 &&
+                  kSourceFlagObserver == 0x04 &&
+                  kSourceFlagLatestOnly == 0x08 &&
+                  kSourceFlagHardwareRequest == 0x10 &&
+                  kSourceFlagUntargetedOutputs == 0x20 &&
+                  kSourceFlagOperatorArming == 0x40 &&
+                  kSourceFlagInternalDriverStation == 0x80,
+              "a source flag's bit moved: the registry's shared memory and "
+              "`--describe` carry these bits; add a flag at the end instead");
 
 // The hardware bridge's roster name: the launcher lists the bridge under it
 // (launcher kHardwareNodeName), whatever binary `[robot] hardware_node` names,
@@ -408,6 +447,10 @@ struct NodeShape {
   // kHardwareBridgeNode, whatever its binary calls itself): the one node
   // that writes the `hw` namespace, except each node's own request.
   bool hardware_bridge{false};
+  // The roster's name for the node, its `[subsystems.<name>]` key (empty
+  // outside a launch: then `name`). Findings print it, and `name` too when
+  // the two differ (detail::ShownName); every check compares `name`.
+  std::string roster_name;
 };
 
 enum class Severity { WARNING, ERROR };
@@ -432,6 +475,14 @@ using TargetSources =
 using TargetModeSources =
     std::map<std::string,
              std::map<std::string, std::vector<std::string>, std::less<>>,
+             std::less<>>;
+
+// Where each subsystem's talos::Target reads each policy source: the
+// relative `target/<source>` its node resolves through
+// [subsystems.<name>.remap], keyed by subsystem, then source. A source absent
+// here is read at `/<subsystem>/target/<source>`.
+using TargetLanes =
+    std::map<std::string, std::map<std::string, std::string, std::less<>>,
              std::less<>>;
 
 // A target lane is `/<subsystem>/target/<source>`: a valid topic name of
@@ -575,6 +626,26 @@ inline std::string TargetLaneTopic(std::string_view subsystem,
 }
 
 namespace detail {
+// A finding names a node by the roster's name for it (its `[subsystems.<name>]`
+// key), and, when its binary describes itself otherwise, by that name too:
+// the user finds the first in the config, and the check judged the second.
+inline const std::string& RosterName(const NodeShape& node) {
+  return node.roster_name.empty() ? node.name : node.roster_name;
+}
+// Empty, or ` (its binary describes itself as '<name>')`.
+inline std::string DescribedAs(const NodeShape& node) {
+  if (node.roster_name.empty() || node.roster_name == node.name) return {};
+  return " (its binary describes itself as '" + node.name + "')";
+}
+// `alpha`, or `alpha (its binary describes itself as 'beta')`.
+inline std::string ShownName(const NodeShape& node) {
+  return RosterName(node) + DescribedAs(node);
+}
+// `'alpha'`, or `'alpha' (its binary describes itself as 'beta')`.
+inline std::string QuotedName(const NodeShape& node) {
+  return "'" + RosterName(node) + "'" + DescribedAs(node);
+}
+
 // Why `node` may not write `source`, a topic of the `hw` namespace, or
 // nullopt (RULES.md 2). The bridge (NodeShape::hardware_bridge) writes the
 // namespace, except the requests:
@@ -584,7 +655,7 @@ namespace detail {
 // all of that.
 inline std::optional<std::string> HardwareWriterProblem(
     const NodeShape& node, const SourceShape& source) {
-  const std::string writer = "is written by '" + node.name + "'";
+  const std::string writer = "is written by " + QuotedName(node);
   if (!IsHardwareRequest(source.name)) {
     if (node.hardware_bridge) return std::nullopt;
     return writer + "; the hw namespace is written only by the hardware " +
@@ -625,15 +696,23 @@ inline constexpr std::size_t kMaxOperatorToActuatorHops = 2;
 // hardware request but reads no target lane of its own, a node whose hardware
 // request is marked untargeted_outputs, or an operator producer whose shortest
 // path to an actuator owner exceeds kMaxOperatorToActuatorHops node hops).
-// Required coverage additionally rejects a target-consuming subsystem with no
-// producer for a nonempty mode policy, and makes untargeted_outputs an error.
+// Required coverage additionally rejects a target-consuming subsystem that, in
+// a nonempty mode, reads no policy source's lane of that mode that has a
+// writer, and makes untargeted_outputs and a Target lane a remap moved where
+// it cannot be tied to its source (off the subsystem, or onto a name another
+// source uses) errors; without it the latter is a warning.
+// `target_lanes` says where each subsystem's Target reads each source; a lane
+// a remap moved to another name under `/<subsystem>/target/` that no other
+// source uses is judged as its source's by the lane policy, operator arming
+// and coverage.
 // Timers are skipped: their names are labels, not topics.
 // A subsystem absent from target_sources is not lane-checked.
 inline std::vector<Diagnostic> LintGraph(
     const std::vector<NodeShape>& nodes,
     const TargetSources& target_sources = {},
     const TargetModeSources& target_mode_sources = {},
-    bool require_target_coverage = false) {
+    bool require_target_coverage = false,
+    const TargetLanes& target_lanes = {}) {
   std::vector<Diagnostic> out;
   const auto add = [&out](Severity severity, std::string subject,
                           std::string message) {
@@ -644,6 +723,61 @@ inline std::vector<Diagnostic> LintGraph(
     for (const auto& name : names)
       joined += (joined.empty() ? "" : ", ") + name;
     return joined;
+  };
+
+  // A subsystem's policy sources in any mode.
+  const auto policy_sources = [&](std::string_view subsystem) {
+    std::vector<std::string> all;
+    const auto add_source = [&all](const std::string& source) {
+      if (std::find(all.begin(), all.end(), source) == all.end())
+        all.push_back(source);
+    };
+    if (const auto it = target_sources.find(subsystem);
+        it != target_sources.end())
+      for (const auto& source : it->second) add_source(source);
+    if (const auto it = target_mode_sources.find(subsystem);
+        it != target_mode_sources.end())
+      for (const auto& [mode, sources] : it->second)
+        for (const auto& source : sources) add_source(source);
+    return all;
+  };
+  // Where `subsystem`'s Target reads `source` (TargetLanes).
+  const auto effective_lane = [&target_lanes](std::string_view subsystem,
+                                              std::string_view source) {
+    if (const auto sub = target_lanes.find(subsystem);
+        sub != target_lanes.end()) {
+      if (const auto lane = sub->second.find(source); lane != sub->second.end())
+        return lane->second;
+    }
+    return detail::JoinTargetLane(subsystem, source);
+  };
+  // Whether `source`'s effective lane is its own alone: its policy name, or
+  // a name a remap gave it under `/<subsystem>/target/` that no other source
+  // of the subsystem reads or is named by. Only such a lane is judged as the
+  // source's (policy, coverage); any other cannot be tied to one source.
+  const auto lane_is_sources = [&](std::string_view subsystem,
+                                   std::string_view source) {
+    const std::string lane = effective_lane(subsystem, source);
+    if (lane == detail::JoinTargetLane(subsystem, source)) return true;
+    if (!IsTargetLane(lane) || detail::Segments(lane)[0] != subsystem)
+      return false;
+    for (const auto& other : policy_sources(subsystem)) {
+      if (other == source) continue;
+      if (lane == detail::JoinTargetLane(subsystem, other) ||
+          lane == effective_lane(subsystem, other))
+        return false;
+    }
+    return true;
+  };
+  // Whether a remap gave `lane`, a lane of `subsystem`, to one of its policy
+  // sources as that source's own.
+  const auto remapped_lane = [&](std::string_view subsystem,
+                                 std::string_view lane) {
+    const auto all = policy_sources(subsystem);
+    return std::any_of(all.begin(), all.end(), [&](const std::string& source) {
+      return effective_lane(subsystem, source) == lane &&
+             lane_is_sources(subsystem, source);
+    });
   };
 
   struct TopicFacts {
@@ -676,18 +810,20 @@ inline std::vector<Diagnostic> LintGraph(
 
   std::vector<std::string> seen_names;
   for (const auto& node : nodes) {
+    const std::string& subject = detail::RosterName(node);
     if (auto problem = CheckNodeName(node.name))
-      add(Severity::ERROR, node.name.empty() ? "<unnamed node>" : node.name,
-          *problem);
+      add(Severity::ERROR, subject.empty() ? "<unnamed node>" : subject,
+          *problem + detail::DescribedAs(node));
     if (!node.target.empty()) {
       if (auto problem = CheckNodeTarget(node.name, node.target))
-        add(Severity::ERROR, node.name, *problem);
+        add(Severity::ERROR, subject, *problem + detail::DescribedAs(node));
     }
     if (std::find(seen_names.begin(), seen_names.end(), node.name) !=
         seen_names.end())
-      add(Severity::ERROR, node.name,
+      add(Severity::ERROR, subject,
           "two nodes are registered under this name; a name identifies one "
-          "process");
+          "process" +
+              detail::DescribedAs(node));
     seen_names.push_back(node.name);
 
     for (const auto& source : node.sources) {
@@ -696,7 +832,7 @@ inline std::vector<Diagnostic> LintGraph(
       if (auto problem = CheckTopicName(source.name)) {
         add(Severity::ERROR,
             source.name.empty() ? "<unnamed topic>" : source.name,
-            *problem + " (declared by " + node.name + ")");
+            *problem + " (declared by " + detail::ShownName(node) + ")");
         continue;
       }
 
@@ -704,7 +840,7 @@ inline std::vector<Diagnostic> LintGraph(
       topic.exempt = topic.exempt || source.external() || source.optional();
       topic.external = topic.external || source.external();
       if (IsSender(source.kind)) {
-        topic.writers.push_back(node.name);
+        topic.writers.push_back(detail::ShownName(node));
         // Only the writing end makes a claim about the subject.
         const auto segments = detail::Segments(source.name);
         const std::string owner{segments[0]};
@@ -722,25 +858,26 @@ inline std::vector<Diagnostic> LintGraph(
               detail::AlertPrefixedFields(source.bfbs, source.schema);
           if (!alerts.error.empty()) {
             add(Severity::ERROR, source.name,
-                alerts.error + " (written by " + node.name + ")");
+                alerts.error + " (written by " + detail::ShownName(node) + ")");
           } else {
             for (const auto& field : alerts.fields) {
               const auto alert = ParseAlertField(field.name);
               if (!alert) {
                 add(Severity::ERROR, source.name,
-                    "field '" + field.path + "' (written by " + node.name +
+                    "field '" + field.path + "' (written by " +
+                        detail::ShownName(node) +
                         ") starts with 'alert_' but is not "
                         "alert_<error|warning|info>_<name>");
               } else if (!field.is_bool) {
                 add(Severity::ERROR, source.name,
                     "alert field '" + field.path + "' (written by " +
-                        node.name +
+                        detail::ShownName(node) +
                         ") is not a bool; an alert is active "
                         "while true");
               } else if (role != "status") {
                 add(Severity::ERROR, source.name,
                     "alert field '" + field.path + "' (written by " +
-                        node.name + ") is in a '" + role +
+                        detail::ShownName(node) + ") is in a '" + role +
                         "' topic; an alert belongs to its node's 'status' "
                         "topic, the health it reports");
               }
@@ -750,13 +887,13 @@ inline std::vector<Diagnostic> LintGraph(
         if (!detail::OneOf(kReservedOwners, owner)) {
           if (detail::OneOf(kOwnerPublishedRoles, role) && owner != node.name)
             add(Severity::ERROR, source.name,
-                "carries the state of '" + owner + "' but is published by '" +
-                    node.name + "'; a '" + role +
+                "carries the state of '" + owner + "' but is published by " +
+                    detail::QuotedName(node) + "; a '" + role +
                     "' topic is published by its own subject");
           if (detail::OneOf(kOwnerConsumedRoles, role) && owner == node.name)
             add(Severity::ERROR, source.name,
-                "is published by '" + node.name +
-                    "', which is also its subject; a '" + role +
+                "is published by " + detail::QuotedName(node) +
+                    ", which is also its subject; a '" + role +
                     "' topic is written by whoever is asking, not by the "
                     "subsystem being asked");
           if (IsTargetLane(source.name) && owner != node.name) {
@@ -764,22 +901,23 @@ inline std::vector<Diagnostic> LintGraph(
             const auto policy = target_sources.find(owner);
             if (policy != target_sources.end() &&
                 std::find(policy->second.begin(), policy->second.end(),
-                          lane_source) == policy->second.end())
+                          lane_source) == policy->second.end() &&
+                !remapped_lane(owner, source.name))
               add(Severity::ERROR, source.name,
-                  "is written by '" + node.name + "', but '" + lane_source +
-                      "' is in no mode of " + owner + "'s target policy, so " +
-                      owner +
+                  "is written by " + detail::QuotedName(node) + ", but '" +
+                      lane_source + "' is in no mode of " + owner +
+                      "'s target policy, so " + owner +
                       " never reads it; list it in [robot.targets] or " +
                       owner + "'s [targets]");
           }
         }
       } else if (!source.observer()) {
-        topic.readers.push_back(node.name);
+        topic.readers.push_back(detail::ShownName(node));
         if (!source.optional() && !source.external())
-          topic.required_readers.push_back(node.name);
+          topic.required_readers.push_back(detail::ShownName(node));
       }
       if (IsReader(source.kind)) {
-        topic.all_readers.push_back(node.name);
+        topic.all_readers.push_back(detail::ShownName(node));
         ++topic.reader_count;
       }
 
@@ -791,7 +929,7 @@ inline std::vector<Diagnostic> LintGraph(
         if (topic.schema.empty()) {
           topic.schema = source.schema;
           topic.schema_hash = source.schema_hash;
-          topic.first_schema_from = node.name;
+          topic.first_schema_from = detail::ShownName(node);
         } else if (topic.schema != source.schema ||
                    topic.schema_hash != source.schema_hash) {
           schema_conflict = true;
@@ -800,13 +938,13 @@ inline std::vector<Diagnostic> LintGraph(
                   schema::Describe(topic.schema, topic.schema_hash) + " by " +
                   topic.first_schema_from + ", " +
                   schema::Describe(source.schema, source.schema_hash) + " by " +
-                  node.name);
+                  detail::ShownName(node));
         }
       }
       if (source.message_bytes != 0) {
         if (topic.message_bytes == 0) {
           topic.message_bytes = source.message_bytes;
-          topic.first_size_from = node.name;
+          topic.first_size_from = detail::ShownName(node);
         } else if (topic.message_bytes != source.message_bytes &&
                    !schema_conflict) {
           add(Severity::ERROR, source.name,
@@ -814,7 +952,7 @@ inline std::vector<Diagnostic> LintGraph(
                   std::to_string(topic.message_bytes) + " bytes by " +
                   topic.first_size_from + ", " +
                   std::to_string(source.message_bytes) + " bytes by " +
-                  node.name);
+                  detail::ShownName(node));
         }
       }
       // Every end opens the segment the launcher creates with the first
@@ -823,7 +961,7 @@ inline std::vector<Diagnostic> LintGraph(
         if (topic.slots == 0) {
           topic.alignment = source.alignment;
           topic.slots = source.slots;
-          topic.first_layout_from = node.name;
+          topic.first_layout_from = detail::ShownName(node);
         } else if (topic.slots != source.slots ||
                    topic.alignment != source.alignment) {
           add(Severity::ERROR, source.name,
@@ -831,7 +969,8 @@ inline std::vector<Diagnostic> LintGraph(
                   " slots aligned to " + std::to_string(topic.alignment) +
                   " by " + topic.first_layout_from + ", " +
                   std::to_string(source.slots) + " slots aligned to " +
-                  std::to_string(source.alignment) + " by " + node.name);
+                  std::to_string(source.alignment) + " by " +
+                  detail::ShownName(node));
         }
       }
     }
@@ -841,11 +980,24 @@ inline std::vector<Diagnostic> LintGraph(
     const std::string owner{detail::Segments(topic.name)[0]};
     if (!detail::OneOf(kReservedOwners, owner) &&
         std::find(seen_names.begin(), seen_names.end(), owner) ==
-            seen_names.end())
+            seen_names.end()) {
+      // A node runs under the name its binary describes itself by, so the
+      // owner is judged against that; a subsystem key whose binary runs
+      // under another name is named as such, not as no node at all.
+      const auto keyed = std::find_if(
+          nodes.begin(), nodes.end(), [&owner](const NodeShape& node) {
+            return detail::RosterName(node) == owner;
+          });
       add(Severity::WARNING, topic.name,
-          "the owner segment names '" + owner +
-              "', which is not a node in this session and not a reserved "
-              "namespace");
+          keyed != nodes.end()
+              ? "the owner segment names '" + owner +
+                    "', a subsystem whose binary describes itself as '" +
+                    keyed->name + "' and runs under that name, so no " +
+                    "node in this session owns '/" + owner + "/...' topics"
+              : "the owner segment names '" + owner +
+                    "', which is not a node in this session and not a "
+                    "reserved namespace");
+    }
     if (owner == "test")
       add(Severity::ERROR, topic.name,
           "the 'test' namespace is for tests; a node in a session must not "
@@ -877,8 +1029,10 @@ inline std::vector<Diagnostic> LintGraph(
               "two ends are spelled differently");
     } else if (topic.writers.empty() && !topic.readers.empty() &&
                IsTargetLane(topic.name)) {
+      // The readers' own policy lane, or one a remap moved a reader to (whose
+      // owner segment then names another node): either way a lane by name.
       add(Severity::WARNING, topic.name,
-          "is in the target policy of " + join(topic.readers) +
+          "is read as a target lane by " + join(topic.readers) +
               " but nothing writes it yet");
     } else if (topic.writers.empty() && !topic.readers.empty() &&
                !topic.external &&
@@ -914,6 +1068,73 @@ inline std::vector<Diagnostic> LintGraph(
     }
   }
 
+  // A node's target-lane reads as its describe reports them, which is where
+  // its talos::Targets resolved `target/<source>`: a lane of its own by
+  // name, or any read of a TargetEnvelope schema. A [subsystems.<name>.remap]
+  // entry can move a Target's lane. Moved to another name under
+  // `/<node>/target/` that no other source of its policy uses, the lane is
+  // its source's (TargetLanes; the lane policy, operator arming and
+  // coverage judge it so). Moved off the subsystem, or onto a name another
+  // source uses, it cannot be tied to one source, so it is a finding of its
+  // own.
+  const auto own_lane = [](const NodeShape& node, const SourceShape& s) {
+    return IsTargetLane(s.name) && detail::Segments(s.name)[0] == node.name;
+  };
+  const auto lane_read = [&own_lane](const NodeShape& node,
+                                     const SourceShape& s) {
+    return IsReader(s.kind) && !s.observer() &&
+           (own_lane(node, s) || !schema::EnvelopeInner(s.schema).empty());
+  };
+  const auto untied = [&](const NodeShape& node, std::string message) {
+    message += " in [subsystems." + detail::RosterName(node) + ".remap]" +
+               detail::DescribedAs(node);
+    if (require_target_coverage)
+      message +=
+          "; [robot] require_target_coverage (which commissioned = true "
+          "sets) refuses it";
+    add(require_target_coverage ? Severity::ERROR : Severity::WARNING,
+        detail::RosterName(node), std::move(message));
+  };
+  for (const auto& node : nodes) {
+    bool consumes_targets = false;
+    for (const auto& source : node.sources) {
+      if (!lane_read(node, source)) continue;
+      consumes_targets = true;
+      if (own_lane(node, source)) continue;
+      untied(node, "reads a target envelope at " + source.name +
+                       ", which is not a lane of its own (/" + node.name +
+                       "/target/<name>): a remap moved a talos::Target's "
+                       "lane off its subsystem, so its target policy, its "
+                       "writer and target coverage cannot judge it; move it "
+                       "under /" +
+                       node.name + "/target/ or remove the entry");
+    }
+    if (!consumes_targets) continue;
+    const auto all = policy_sources(node.name);
+    for (const auto& source : all) {
+      const std::string lane = effective_lane(node.name, source);
+      if (lane_is_sources(node.name, source) || !IsTargetLane(lane) ||
+          detail::Segments(lane)[0] != node.name)
+        continue;
+      const bool read = std::any_of(
+          node.sources.begin(), node.sources.end(), [&](const SourceShape& s) {
+            return lane_read(node, s) && s.name == lane;
+          });
+      if (!read) continue;
+      std::vector<std::string> others;
+      for (const auto& other : all)
+        if (other != source &&
+            (lane == detail::JoinTargetLane(node.name, other) ||
+             lane == effective_lane(node.name, other)))
+          others.push_back(other);
+      untied(node, "reads its '" + source + "' target lane at " + lane +
+                       ", a name a remap gave it that its '" + join(others) +
+                       "' lane also uses, so that lane cannot be tied to one "
+                       "policy source and target coverage does not count it; "
+                       "give each source a name of its own");
+    }
+  }
+
   // The devices flush drives a node's outputs only in a tick in which one of
   // its talos::Targets returned a target (REQ-SAFE-41), unless its
   // constructor lifted that gate (REQ-SAFE-42). Either is a finding about the
@@ -931,61 +1152,85 @@ inline std::vector<Diagnostic> LintGraph(
           "AllowUntargetedOutputs, so the devices flush gates them on "
           "robot_enabled alone, and no Driver Station mode, mode generation "
           "or operator arming reaches them (RULES.md 1); for a test or bench "
-          "fixture only";
+          "fixture only" +
+          detail::DescribedAs(node);
       if (require_target_coverage)
         message +=
             "; [robot] require_target_coverage (which commissioned = true "
             "sets) refuses it: drive the node from a talos::Target";
       add(require_target_coverage ? Severity::ERROR : Severity::WARNING,
-          node.name, std::move(message));
+          detail::RosterName(node), std::move(message));
       continue;
     }
-    // Its own lanes only: a node's Target reads no other subsystem's.
-    const bool reads_a_lane = std::any_of(
-        node.sources.begin(), node.sources.end(),
-        [&node](const SourceShape& s) {
-          return IsReader(s.kind) && !s.observer() && IsTargetLane(s.name) &&
-                 detail::Segments(s.name)[0] == node.name;
-        });
+    // Its own lanes, or a Target lane a remap moved (reported above): a
+    // node's Target reads no other subsystem's lane.
+    const bool reads_a_lane =
+        std::any_of(node.sources.begin(), node.sources.end(),
+                    [&](const SourceShape& s) { return lane_read(node, s); });
     if (!reads_a_lane)
-      add(Severity::WARNING, node.name,
+      add(Severity::WARNING, detail::RosterName(node),
           "writes " + request->name +
               " but reads no target lane of its own and does not opt out, so "
               "the devices flush keeps every output neutral (RULES.md 1); "
               "set each output from the target its talos::Target's get() "
-              "returns");
+              "returns" +
+              detail::DescribedAs(node));
   }
 
+  // A mode is covered when the consumer reads one of its policy sources'
+  // lanes (where its Target reads the source, TargetLanes), as its describe
+  // reports, that lane is the source's alone, and it has a writer: a lane it
+  // does not read (a remap moved it) covers nothing, whoever writes it.
   if (require_target_coverage) {
     for (const auto& node : nodes) {
       const bool consumes_targets =
           std::any_of(node.sources.begin(), node.sources.end(),
-                      [&node](const SourceShape& source) {
-                        return IsReader(source.kind) && !source.observer() &&
-                               IsTargetLane(source.name) &&
-                               detail::Segments(source.name)[0] == node.name;
-                      });
+                      [&](const SourceShape& s) { return lane_read(node, s); });
       if (!consumes_targets) continue;
       const auto policy = target_mode_sources.find(node.name);
       if (policy == target_mode_sources.end()) continue;
+      const auto reads = [&node](const std::string& lane) {
+        return std::any_of(node.sources.begin(), node.sources.end(),
+                           [&](const SourceShape& s) {
+                             return IsReader(s.kind) && !s.observer() &&
+                                    s.name == lane;
+                           });
+      };
       for (const auto& [mode, sources] : policy->second) {
         if (sources.empty()) continue;
-        bool has_writer = false;
+        bool covered = false;
         std::vector<std::string> lanes;
+        std::vector<std::string> unread;
+        std::vector<std::string> untied_lanes;
         for (const auto& source : sources) {
-          lanes.push_back(detail::JoinTargetLane(node.name, source));
+          lanes.push_back(effective_lane(node.name, source));
+          if (!reads(lanes.back())) {
+            unread.push_back(lanes.back());
+            continue;
+          }
+          if (!lane_is_sources(node.name, source)) {
+            untied_lanes.push_back(lanes.back());
+            continue;
+          }
           const auto topic = std::find_if(topics.begin(), topics.end(),
                                           [&lanes](const TopicFacts& facts) {
                                             return facts.name == lanes.back();
                                           });
-          has_writer =
-              has_writer || (topic != topics.end() && !topic->writers.empty());
+          covered =
+              covered || (topic != topics.end() && !topic->writers.empty());
         }
-        if (!has_writer) {
-          add(Severity::ERROR, node.name,
-              "target coverage required for mode '" + mode +
-                  "', but none of its policy lanes has a writer: " +
-                  join(lanes));
+        if (!covered) {
+          std::string message = "target coverage required for mode '" + mode +
+                                "', but none of its policy lanes is both "
+                                "read by it and written: " +
+                                join(lanes);
+          if (!unread.empty())
+            message += " (it does not read " + join(unread) + ")";
+          if (!untied_lanes.empty())
+            message += " (a remap moved " + join(untied_lanes) +
+                       " where it cannot be tied to its source)";
+          message += detail::DescribedAs(node);
+          add(Severity::ERROR, detail::RosterName(node), std::move(message));
         }
       }
     }
@@ -1002,17 +1247,24 @@ inline std::vector<Diagnostic> LintGraph(
     const std::size_t n = nodes.size();
     std::vector<bool> is_operator_producer(n, false);
     std::vector<bool> is_actuator_owner(n, false);
+    // A teleop-policy lane by its name, or the lane where any subsystem's
+    // Target reads a teleop source (TargetLanes), tied to it or not: either
+    // carries operator input to that subsystem in teleop.
     const auto is_teleop_target_lane = [&](std::string_view topic,
                                            std::string_view writer_name) {
       if (!IsTargetLane(topic)) return false;
       const auto segments = detail::Segments(topic);
-      if (segments[0] == writer_name) return false;
-      const auto sub = target_mode_sources.find(segments[0]);
-      if (sub == target_mode_sources.end()) return false;
-      const auto teleop = sub->second.find("teleop");
-      return teleop != sub->second.end() &&
-             std::find(teleop->second.begin(), teleop->second.end(),
-                       segments[2]) != teleop->second.end();
+      for (const auto& [subsystem, policy] : target_mode_sources) {
+        if (subsystem == writer_name) continue;
+        const auto teleop = policy.find("teleop");
+        if (teleop == policy.end()) continue;
+        for (const auto& source : teleop->second) {
+          if ((subsystem == segments[0] && source == segments[2]) ||
+              effective_lane(subsystem, source) == topic)
+            return true;
+        }
+      }
+      return false;
     };
     const auto is_command_role = [](std::string_view role) {
       return role == "target" || role == "request" || role == "command";
@@ -1063,8 +1315,8 @@ inline std::vector<Diagnostic> LintGraph(
               is_teleop_target_lane(source.name, node.name) &&
               (source.flags & kSourceFlagOperatorArming) == 0) {
             add(Severity::ERROR, source.name,
-                "is written by operator producer '" + node.name +
-                    "' without OperatorArming; open it with a "
+                "is written by operator producer " + detail::QuotedName(node) +
+                    " without OperatorArming; open it with a "
                     "talos::OperatorArming (talos.OperatorArming in Python) so "
                     "an input held through a disable, reboot, Driver Station "
                     "dropout or stall cannot drive until released once "
@@ -1134,12 +1386,12 @@ inline std::vector<Diagnostic> LintGraph(
         std::string chain;
         for (std::size_t k = 0; k < path.size(); ++k) {
           if (k > 0) chain += " -> ";
-          chain += nodes[path[k]].name;
+          chain += detail::RosterName(nodes[path[k]]);
         }
-        add(Severity::WARNING, nodes[p].name,
-            "operator producer '" + nodes[p].name +
-                "' reaches actuator owner '" + nodes[a].name + "' in " +
-                std::to_string(dist[a]) + " node hops (limit " +
+        add(Severity::WARNING, detail::RosterName(nodes[p]),
+            "operator producer " + detail::QuotedName(nodes[p]) +
+                " reaches actuator owner " + detail::QuotedName(nodes[a]) +
+                " in " + std::to_string(dist[a]) + " node hops (limit " +
                 std::to_string(kMaxOperatorToActuatorHops) + "): " + chain);
       }
     }

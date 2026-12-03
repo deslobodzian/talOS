@@ -106,19 +106,13 @@ Gateway::Gateway(Config config, Backend& backend, uint64_t boot_id)
   state_.epoch = 1;
   PlaceConfiguredDevices(state_, config_);
   configured_ = backend_.Configure(config_);
-  fault_ = !configured_;
+  configuration_fault_ = !configured_;
   if (!configured_) config_error_ = backend_.last_config_error();
   backend_.Neutral();
   unavailable_.clear();
   for (const uint16_t id : backend_.UnavailableDevices()) {
-    if (unavailable_.size() < unavailable_.capacity()) {
-      unavailable_.push_back(id);
-    }
+    MarkUnavailable(id, kRestoreInitialBackoffUs);
   }
-  restore_waiting_ = !unavailable_.empty();
-  restore_retry_at_ = restore_waiting_ ? kRestoreInitialBackoffUs : 0;
-  restore_backoff_us_ = kRestoreInitialBackoffUs;
-  unattempted_restore_ = false;
 }
 Gateway::Gateway(Backend& backend, uint64_t boot_id) : backend_{backend} {
   if (boot_id == 0) {
@@ -127,25 +121,27 @@ Gateway::Gateway(Backend& backend, uint64_t boot_id) : backend_{backend} {
   state_.boot_id = boot_id;
   state_.epoch = 1;
   configured_ = false;
-  fault_ = false;
+  configuration_fault_ = false;
   backend_.Neutral();
 }
 bool Gateway::Reconfigure(const Config& config) {
-  if (restoring_ || configuring_) return false;
-  // Repeated pushes never touch devices, including after a restart enabled.
+  if (configuring_) return false;
+  // Repeated pushes never touch devices, including after a restart enabled
+  // and while a restore's worker owns the devices it restores.
   if (configured_ && config == config_) {
-    if (enabled_ && fault_) return false;
-    fault_ = false;
+    if (enabled_ && faulted()) return false;
+    configuration_fault_ = false;
     consecutive_apply_failures_ = 0;
     config_error_.reset();
     return true;
   }
+  if (restoring_) return false;
   if (enabled_) {
     RecordEnabledRefusal(config);
     return false;
   }
   if (!IsValid(config) || !CheckCeilingsInto(config, {})) {
-    fault_ = true;
+    configuration_fault_ = true;
     return false;
   }
   // Neutralize outputs BEFORE changing devices so no stale setpoint survives
@@ -153,7 +149,7 @@ bool Gateway::Reconfigure(const Config& config) {
   backend_.Neutral();
   if (!backend_.Configure(config)) {
     configured_ = false;
-    fault_ = true;
+    configuration_fault_ = true;
     config_error_ = backend_.last_config_error();
     backend_.Neutral();
     return false;
@@ -163,8 +159,9 @@ bool Gateway::Reconfigure(const Config& config) {
 }
 
 bool Gateway::BeginReconfigure(const Config& config) {
-  if (configuring_ || restoring_) return false;
+  if (configuring_) return false;
   if (configured_ && config == config_) return Reconfigure(config);
+  if (restoring_) return false;
   if (enabled_) {
     RecordEnabledRefusal(config);
     return false;
@@ -184,20 +181,16 @@ void Gateway::CommitConfiguration(const Config& config) {
   state_.config_id = TryConfigurationId(config_);
   PlaceConfiguredDevices(state_, config_);
   configured_ = true;
-  fault_ = false;
+  configuration_fault_ = false;
   consecutive_apply_failures_ = 0;
   config_error_.reset();
   unavailable_.clear();
+  // The slots now name this configuration's devices.
+  restore_timers_.fill(RestoreTimer{});
   for (const uint16_t id : backend_.UnavailableDevices()) {
-    if (unavailable_.size() < unavailable_.capacity()) {
-      unavailable_.push_back(id);
-    }
+    MarkUnavailable(id, state_.sample_time_us + kRestoreInitialBackoffUs);
   }
-  restore_waiting_ = !unavailable_.empty();
-  restore_retry_at_ =
-      restore_waiting_ ? state_.sample_time_us + kRestoreInitialBackoffUs : 0;
-  restore_backoff_us_ = kRestoreInitialBackoffUs;
-  unattempted_restore_ = false;
+  send_failed_.clear();
   last_requests_.fill(MotorRequest{});
   motor_drives_from_.fill(0);
   position_reference_.fill(PositionReference{});
@@ -229,6 +222,26 @@ void Gateway::ExpireCommand(uint64_t at_us) {
 bool Gateway::DeviceUnavailable(uint16_t id) const {
   return std::find(unavailable_.begin(), unavailable_.end(), id) !=
          unavailable_.end();
+}
+
+Gateway::RestoreTimer& Gateway::RestoreTimerOf(uint16_t id) {
+  for (std::size_t i = 0; i < config_.motors.size(); ++i) {
+    if (config_.motors[i].id == id) return restore_timers_[i];
+  }
+  for (std::size_t i = 0; i < config_.sensors.size(); ++i) {
+    if (config_.sensors[i].id == id) return restore_timers_[kMaxMotors + i];
+  }
+  return restore_timers_.back();
+}
+
+void Gateway::MarkUnavailable(uint16_t id, uint64_t retry_at_us) {
+  if (!DeviceUnavailable(id)) {
+    if (unavailable_.size() == unavailable_.capacity()) return;
+    unavailable_.push_back(id);
+  }
+  auto& timer = RestoreTimerOf(id);
+  timer.retry_at_us = retry_at_us;
+  timer.backoff_us = kRestoreInitialBackoffUs;
 }
 
 void Gateway::MaskMotor(std::size_t i) {
@@ -265,6 +278,13 @@ bool Gateway::MayDrive(std::size_t i) const {
 bool Gateway::ApplyMotors(std::span<const MotorRequest> requests) {
   if (!backend_.Apply(requests)) return false;
   const auto failed = backend_.ApplyFailedDevices();
+  // A driving send that went out: that motor's sends work again.
+  for (const auto& r : requests) {
+    if (r.mode != Mode::kNeutral &&
+        std::find(failed.begin(), failed.end(), r.id) == failed.end()) {
+      send_failed_.erase_value(r.id);
+    }
+  }
   // An empty motor configuration still allows independent DIO/PWM owners.
   return requests.empty() ||
          !std::all_of(requests.begin(), requests.end(), [&](const auto& r) {
@@ -272,10 +292,19 @@ bool Gateway::ApplyMotors(std::span<const MotorRequest> requests) {
          });
 }
 
+void Gateway::FailApply() {
+  ++state_.counters.apply_failure_count;
+  ++consecutive_apply_failures_;
+  Invalidate();
+}
+
 void Gateway::NeutralUnavailable() {
-  // A neutral pass may expose another failing motor; each extra pass isolates
-  // at least one more configured motor, so this is bounded by the motor count.
-  while (true) {
+  // A neutral pass may expose another failing motor. A pass that does not
+  // end here added a configured motor to unavailable_ (IsolateFailedMotors
+  // returns true only then), which nothing in the loop removes, so at most
+  // one pass more than the motor count runs. Past that bound nothing has
+  // isolated the failing motors, and every output goes neutral.
+  for (std::size_t pass = 0; pass <= config_.motors.size(); ++pass) {
     for (std::size_t i = 0; i < config_.motors.size(); ++i) {
       if (!MayDrive(i)) {
         last_requests_[i] = MotorRequest{config_.motors[i].id, Mode::kNeutral};
@@ -283,38 +312,62 @@ void Gateway::NeutralUnavailable() {
     }
     if (!active_) return;
     if (!ApplyMotors({last_requests_.data(), config_.motors.size()})) {
-      ++state_.counters.apply_failure_count;
-      fault_ = ++consecutive_apply_failures_ >= kConsecutiveApplyFailureLimit;
-      Invalidate();
+      FailApply();
       return;
     }
     if (!IsolateFailedMotors()) return;
     MaskUnavailable();
   }
+  if (active_) FailApply();
 }
 
 bool Gateway::IsolateFailedMotors() {
-  const bool was_empty = unavailable_.empty();
+  const uint64_t now = state_.sample_time_us;
   bool isolated = false;
+  bool unmasked = false;
   for (const auto id : backend_.ApplyFailedDevices()) {
     const bool motor =
         std::any_of(config_.motors.begin(), config_.motors.end(),
                     [id](const MotorConfig& m) { return m.id == id; });
     if (!motor || DeviceUnavailable(id)) continue;
+    // The set has room for every configured motor and CAN sensor; only ids a
+    // backend named outside the configuration can fill it.
+    if (unavailable_.size() == unavailable_.capacity()) {
+      unmasked = true;
+      continue;
+    }
     // Same quarantine as a device reset: masked, dependents neutral, restored
     // with backoff, and only a post-isolation observation re-authorizes it.
     restoring_ids_.erase_value(id);
-    if (unavailable_.size() < unavailable_.capacity()) {
+    auto& timer = RestoreTimerOf(id);
+    const bool send_failed = std::find(send_failed_.begin(), send_failed_.end(),
+                                       id) != send_failed_.end();
+    if (!send_failed || now - std::min(now, timer.restored_at_us) >=
+                            kRepeatSendFailureWindowUs) {
+      // A first failure: restored at once.
+      MarkUnavailable(id, now);
+      if (!send_failed && send_failed_.size() < send_failed_.capacity()) {
+        send_failed_.push_back(id);
+      }
+    } else {
+      // It failed again soon after a restore with no driving send of it out
+      // since, so that restore did not fix it: retried as a failed restore
+      // is, after its backoff, which doubles.
       unavailable_.push_back(id);
+      timer.retry_at_us = now + timer.backoff_us;
+      timer.backoff_us = std::min(timer.backoff_us * 2, kRestoreMaxBackoffUs);
     }
-    isolated = true;
+    // Isolated means masked from now on: what NeutralUnavailable's passes
+    // count as progress.
+    if (DeviceUnavailable(id)) {
+      isolated = true;
+    } else {
+      unmasked = true;
+    }
   }
-  if (isolated) {
-    if (was_empty) restore_backoff_us_ = kRestoreInitialBackoffUs;
-    restore_waiting_ = true;
-    unattempted_restore_ = true;
-    restore_retry_at_ = state_.sample_time_us;
-  }
+  // A failing motor left unmasked is not held neutral (MayDrive), so its
+  // failure is a global one: every output neutral.
+  if (unmasked) FailApply();
   return isolated;
 }
 
@@ -337,6 +390,7 @@ void Gateway::PollResets() {
       for (std::size_t i = 0; i < config_.motors.size(); ++i) {
         if (RestoredWith(config_.motors, i, restoring_ids_)) MaskMotor(i);
       }
+      const uint64_t now = state_.sample_time_us;
       if (result == Backend::RestoreStatus::kDone) {
         const auto remaining = backend_.UnavailableDevices();
         unavailable_.erase_if([&](uint16_t id) {
@@ -346,29 +400,22 @@ void Gateway::PollResets() {
                      remaining.end();
         });
         for (auto id : remaining) {
-          if (!DeviceUnavailable(id) &&
-              unavailable_.size() < unavailable_.capacity()) {
-            unavailable_.push_back(id);
+          if (!DeviceUnavailable(id)) {
+            MarkUnavailable(id, now + kRestoreInitialBackoffUs);
           }
         }
       }
-      restore_waiting_ = !unavailable_.empty();
-      if (!restore_waiting_) {
-        restore_backoff_us_ = kRestoreInitialBackoffUs;
-        restore_retry_at_ = 0;
-        unattempted_restore_ = false;
-      } else if (unattempted_restore_) {
-        if (result == Backend::RestoreStatus::kDone &&
-            std::none_of(
-                restoring_ids_.begin(), restoring_ids_.end(),
-                [this](uint16_t id) { return DeviceUnavailable(id); })) {
-          restore_backoff_us_ = kRestoreInitialBackoffUs;
-        }
-        restore_retry_at_ = state_.sample_time_us;
-      } else {
-        restore_retry_at_ = state_.sample_time_us + restore_backoff_us_;
-        restore_backoff_us_ =
-            std::min(restore_backoff_us_ * 2, kRestoreMaxBackoffUs);
+      // A restored device keeps its backoff (a send-failed motor that fails
+      // again soon waits it out: IsolateFailedMotors); one this restore left
+      // unavailable is retried after it, and it doubles. A device reset or
+      // isolated during the restore left restoring_ids_ and keeps the
+      // schedule that gave it.
+      for (const auto id : restoring_ids_) {
+        auto& timer = RestoreTimerOf(id);
+        timer.restored_at_us = now;
+        if (!DeviceUnavailable(id)) continue;
+        timer.retry_at_us = now + timer.backoff_us;
+        timer.backoff_us = std::min(timer.backoff_us * 2, kRestoreMaxBackoffUs);
       }
     }
   }
@@ -378,17 +425,12 @@ void Gateway::PollResets() {
   FindPositionJumps(reset_ids);
   if (!reset_ids.empty()) {
     state_.counters.device_reset_count += reset_ids.size();
-    if (unavailable_.empty()) restore_backoff_us_ = kRestoreInitialBackoffUs;
+    // A reset starts the device's restore over: at once, at the first
+    // backoff, whatever else is unavailable.
     for (auto id : reset_ids) {
       restoring_ids_.erase_value(id);
-      if (!DeviceUnavailable(id) &&
-          unavailable_.size() < unavailable_.capacity()) {
-        unavailable_.push_back(id);
-      }
+      MarkUnavailable(id, state_.sample_time_us);
     }
-    restore_waiting_ = true;
-    unattempted_restore_ = true;
-    restore_retry_at_ = state_.sample_time_us;
   }
   MaskUnavailable();
   // A motor that cannot drive goes neutral in this tick, not at the next
@@ -399,14 +441,20 @@ void Gateway::PollResets() {
                  (last_requests_[i].mode != Mode::kNeutral && !MayDrive(i));
   }
   if (neutralize) NeutralUnavailable();
-  if (!restoring_ && restore_waiting_ &&
-      state_.sample_time_us >= restore_retry_at_) {
-    restore_waiting_ = false;
-    unattempted_restore_ = false;
-    restoring_ = true;
-    ++restore_attempt_count_;
-    restoring_ids_ = unavailable_;
-    backend_.BeginRestoreAfterReset(restoring_ids_);
+  // One restore at a time, of every unavailable device whose own retry time
+  // has come; the others stay masked until theirs.
+  if (!restoring_) {
+    restoring_ids_.clear();
+    for (const auto id : unavailable_) {
+      if (state_.sample_time_us >= RestoreTimerOf(id).retry_at_us) {
+        restoring_ids_.push_back(id);
+      }
+    }
+    if (!restoring_ids_.empty()) {
+      restoring_ = true;
+      ++restore_attempt_count_;
+      backend_.BeginRestoreAfterReset(restoring_ids_);
+    }
   }
 }
 
@@ -416,16 +464,16 @@ void Gateway::PollResets() {
 // "rezero" position frame) whose valid position moved farther since its last
 // valid sample than kMaxRotorRps allows is therefore a reset too. The
 // interval runs from the earliest time the earlier sample can have been taken
-// (its tick minus its age), so a held frame or a gap of invalid samples
-// widens the bound instead of tripping it, to when this tick's feedback was
-// read. A step is taken modulo kPositionSpanRot, so a wrap of Phoenix's
-// fixed-point position is never a jump. Remote CANcoder motors are
-// not checked: the gateway cannot tell an absolute frame from a rezero one,
-// and their position can step legitimately when the TalonFX's remote sensor
-// frames resume.
+// (the start of its tick, before its Read reported the age, minus that age),
+// so a held frame, a gap of invalid samples or a late read widens the bound
+// instead of tripping it, to when this tick's feedback was read. A step is
+// taken modulo kPositionSpanRot, so a wrap of Phoenix's fixed-point position is
+// never a jump. Remote CANcoder motors are not checked: the gateway cannot tell
+// an absolute frame from a rezero one, and their position can step legitimately
+// when the TalonFX's remote sensor frames resume.
 void Gateway::FindPositionJumps(std::vector<uint16_t>& reset_ids) {
   if (!backend_.PositionsArePhysical()) return;
-  const uint64_t now = state_.sample_time_us;
+  const uint64_t now = tick_us_;
   for (std::size_t i = 0; i < config_.motors.size(); ++i) {
     const auto& m = config_.motors[i];
     const auto& sample = state_.motors[i];
@@ -564,6 +612,7 @@ void Gateway::Tick(uint64_t now, bool enabled) {
   // that sees sequence + 1 knows it missed nothing in between.
   ++state_.sequence;
   state_.sample_time_us = now;
+  tick_us_ = now;
   if (configuring_) {
     const auto status = backend_.PollConfigure();
     if (status == Backend::ConfigureStatus::kPending) {
@@ -575,7 +624,7 @@ void Gateway::Tick(uint64_t now, bool enabled) {
     if (status == Backend::ConfigureStatus::kDone) {
       CommitConfiguration(pending_config_);
     } else {
-      fault_ = true;
+      configuration_fault_ = true;
       config_error_ = backend_.last_config_error();
       backend_.Neutral();
     }
@@ -586,9 +635,15 @@ void Gateway::Tick(uint64_t now, bool enabled) {
   const uint8_t buses = state_.health.can_bus_count;
   const uint8_t bus_index = state_.health.can_bus_index;
   if (enabled != enabled_) {
+    // An enable clears a fault only when its one cause is the apply-failure
+    // latch of the configuration in force (a successful configure restarts
+    // the count), so an enable retries that configuration's outputs. It
+    // resets the count and nothing else: a failed configuration's fault
+    // (configuration_fault_) survives every enable, and only a configuration
+    // in force again clears it (CommitConfiguration, or an identical push of
+    // the one still in force).
     if (enabled && !enabled_ &&
         consecutive_apply_failures_ >= kConsecutiveApplyFailureLimit) {
-      fault_ = false;
       consecutive_apply_failures_ = 0;
     }
     enabled_ = enabled;
@@ -620,8 +675,8 @@ void Gateway::Tick(uint64_t now, bool enabled) {
   // A watchdog stop is not a one-shot: with no accepted command in force,
   // refresh neutral every tick (as disabled/fault do) so a dropped neutral is
   // retried until a fresh command supersedes it.
-  if (!active_ || !enabled_ || !config_.commissioned || fault_ || !healthy_ ||
-      !configured_) {
+  if (!active_ || !enabled_ || !config_.commissioned || faulted() ||
+      !healthy_ || !configured_) {
     backend_.Neutral();
   }
 }
@@ -663,12 +718,12 @@ bool Gateway::Accept(const Command& c, uint64_t sequence, uint64_t now) {
     }
     return false;
   }
-  if (fault_ || configuring_ || !healthy_ || mismatched) {
+  if (faulted() || configuring_ || !healthy_ || mismatched) {
     // During total loss, a latched fault, or an in-progress configure every
     // node flushes neutral (the State carries the hardware fault or
     // unconfigured flags) and the bridge forwards the merge with that state's
     // own epoch: refusing that is the gate working too.
-    const bool loss_neutral = (!healthy_ || fault_ || configuring_) &&
+    const bool loss_neutral = (!healthy_ || faulted() || configuring_) &&
                               !mismatched && DrivesNothing(c, config_);
     if (!superseded_neutral && !loss_neutral) {
       ++state_.counters.rejected_command_count;
@@ -715,21 +770,10 @@ bool Gateway::Accept(const Command& c, uint64_t sequence, uint64_t now) {
     if (invalid) requests[i] = MotorRequest{m.id, Mode::kNeutral, 0, 0, 0};
   }
   // Resolve followers after every master has been sanitized, independent of
-  // manifest order. Invalid local/remote feedback or an invalid master demand
-  // must neutralize its followers in the same transaction.
-  for (std::size_t i = 0; i < c.count; ++i) {
-    const auto master_id = config_.motors[i].master_id;
-    if (master_id == 0) continue;
-    const bool valid = may_drive(i);
-    for (std::size_t j = 0; j < c.count; ++j) {
-      if (config_.motors[j].id != master_id) continue;
-      // Backends follow the master's output only for a non-neutral follower
-      // request. Independent follower demands remain ignored.
-      requests[i] = MotorRequest{config_.motors[i].id,
-                                 valid ? requests[j].mode : Mode::kNeutral};
-      break;
-    }
-  }
+  // manifest order (gate.h). Invalid local/remote feedback or an invalid
+  // master demand must neutralize its followers in the same transaction.
+  ResolveFollowers({config_.motors.data(), c.count}, {requests.data(), c.count},
+                   may_drive);
   if (c.digital_output_count != config_.digital_outputs.size() ||
       c.pwm_output_count != config_.pwm_outputs.size()) {
     ++state_.counters.rejected_command_count;
@@ -772,9 +816,7 @@ bool Gateway::Accept(const Command& c, uint64_t sequence, uint64_t now) {
   if (!ApplyMotors({requests.data(), c.count}) ||
       !backend_.ApplyOutputs({digital_outputs.data(), c.digital_output_count},
                              {pwm_outputs.data(), c.pwm_output_count})) {
-    ++state_.counters.apply_failure_count;
-    fault_ = ++consecutive_apply_failures_ >= kConsecutiveApplyFailureLimit;
-    Invalidate();
+    FailApply();
     return false;
   }
   last_requests_ = requests;
@@ -811,7 +853,7 @@ State Gateway::snapshot() const {
   s.flags = (configured_ && config_.commissioned ? kConfigured : 0u) |
             (configured_ && enabled_ ? kEnabled : 0u) |
             (active_ ? kCommandActive : 0u) |
-            (fault_ || (!healthy_ && configured_) ? kHardwareFault : 0u);
+            (faulted() || (!healthy_ && configured_) ? kHardwareFault : 0u);
   return s;
 }
 }  // namespace talos::hardware

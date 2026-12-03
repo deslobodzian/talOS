@@ -117,7 +117,6 @@ class ParityTest(unittest.TestCase):
         with mock.patch.object(_abi.lib, "talos_node_period_ns",
                                return_value=0):
             rig = parity.Rig(EventOk, _config(), "arm", lambda r: [r.sim.now_ns])
-            self.assertEqual(rig._period_ns, 0)
             rig.advance(0.025)
             self.assertEqual(rig.sim.now_ns, 25_000_000)
             self.assertEqual(rig.ticks, [])

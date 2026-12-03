@@ -18,6 +18,23 @@ namespace talos::hardware {
 // passes a pre-match battery check. SetPowerHealth and the physics backend's
 // SetSupplyVoltage override it.
 inline constexpr double kSimRestingSupplyV = 12.8;
+// The default supply below which a simulated backend reports brownout; the
+// physics backend's battery model ([simulation.battery] brownout_voltage_v)
+// may set another. The robot reports frc::RobotController::IsBrownedOut()
+// (HAL_GetBrownedOut), whose threshold the roboRIO 2 takes from
+// SetBrownoutVoltage ("the voltage the roboRIO will brownout and disable
+// all outputs", WPILib 2026 RobotController.h); this value is not checked
+// against the roboRIO's default.
+inline constexpr double kSimBrownoutVoltageV = 6.75;
+// The brownout flag both simulated backends report: set explicitly
+// (SetPowerHealth), or a supply below the brownout voltage, whatever set it.
+// A plain threshold with no hysteresis: the flag clears as soon as the
+// supply is back at or above it. The roboRIO's exit condition and its
+// disabling of outputs are not modelled.
+inline bool SimBrownout(bool explicit_brownout, double supply_v,
+                        double brownout_voltage_v) {
+  return explicit_brownout || supply_v < brownout_voltage_v;
+}
 // The power health a simulated backend reports (HealthSample's power fields).
 struct SimPower {
   bool valid{};
@@ -43,6 +60,59 @@ inline void ReadSimulatedCanBus(HealthSample& health, std::size_t bus_count) {
 inline PwmSample PwmSampleOf(const PwmRequest& request) {
   return {request.id, true,
           request.mode == PwmMode::kPulse ? request.output : 0.0};
+}
+// The ideal motion of a follower whose request is not neutral (its master's
+// mode, ResolveFollowers in gate.h): its master's position, velocity and
+// voltage, sign-flipped for oppose_master. SimBackend and
+// testing::SimHardware's ideal_motors() report it alike, and both report a
+// follower on a remote CANcoder at that CANcoder's reading instead
+// (REQ-DEV-47).
+inline void FollowMasterSample(const MotorConfig& follower,
+                               const MotorSample& master, MotorSample& sample) {
+  const double sign = follower.oppose_master ? -1.0 : 1.0;
+  sample.position_rot = master.position_rot * sign;
+  sample.velocity_rps = master.velocity_rps * sign;
+  sample.voltage = master.voltage * sign;
+}
+// The voltage the ideal SimBackend reports applied by a motor that follows
+// none, from the request it applies: a voltage demand as applied, 0 in every
+// other mode (not modelled) and while neutral. A follower reports its
+// master's (FollowMasterSample). testing::SimHardware reports it alike.
+inline double IdealAppliedVoltage(const MotorRequest& request) {
+  return request.mode == Mode::kVoltage ? request.demand : 0.0;
+}
+// CANcoder rotations per mechanism rotation of a motor with remote-CANcoder
+// feedback: its sensor_to_mechanism_ratio, 1 when that is not a positive
+// finite number. SimBackend turns a CANcoder by its driver's motion times
+// the driver's ratio, and reports a motor reading it over its own ratio
+// (CANcoderReading); testing::SimHardware's ideal_motors() uses it alike.
+inline double SensorToMechanism(const MotorConfig& m) {
+  return std::isfinite(m.sensor_to_mechanism_ratio) &&
+                 m.sensor_to_mechanism_ratio > 0.0
+             ? m.sensor_to_mechanism_ratio
+             : 1.0;
+}
+// The reading a simulated CAN sensor at rest starts at: a CANcoder its
+// offset_rot (its magnet at 0; reported wrapped, CANcoderAbsoluteRot), a
+// Pigeon2 its mount yaw offset_rot, negated when inverted ((raw yaw +
+// offset_rot) * sign, raw yaw 0). SimBackend starts every sensor there and
+// testing::SimHardware alike.
+inline double SimSensorStartRot(const SensorConfig& sensor) {
+  return sensor.kind == SensorKind::kPigeon2 && sensor.inverted
+             ? -sensor.offset_rot
+             : sensor.offset_rot;
+}
+// The position SimBackend starts a motor at: on a remote CANcoder, that
+// CANcoder's start over the motor's ratio (SensorToMechanism); on its rotor,
+// 0. testing::SimHardware starts it alike.
+inline double SimMotorStartRot(const Config& config, const MotorConfig& motor) {
+  if (motor.feedback != Feedback::kRemoteCANcoder) return 0.0;
+  for (const auto& sensor : config.sensors) {
+    if (sensor.id == motor.feedback_sensor_id) {
+      return SimSensorStartRot(sensor) / SensorToMechanism(motor);
+    }
+  }
+  return 0.0;
 }
 // What both simulated backends, the ideal SimBackend and the physics-backed
 // sim::PhysicsSimBackend, do alike with what the gateway hands them: latch
@@ -71,8 +141,11 @@ class SimBackendBase : public Backend {
   }
 
   // Fault injection: the next Tick reports the device as reset, and the
-  // gateway restores it (BeginRestoreAfterReset, PollRestore).
-  void SimulateDeviceReset(uint16_t id) { pending_resets_.push_back(id); }
+  // gateway restores it (BeginRestoreAfterReset, PollRestore). Virtual: the
+  // physics backend also restarts the reset motor's reported frame.
+  virtual void SimulateDeviceReset(uint16_t id) {
+    pending_resets_.push_back(id);
+  }
   bool PollDeviceResets(std::vector<uint16_t>& reset_ids) override {
     reset_ids = pending_resets_;
     pending_resets_.clear();
@@ -121,15 +194,28 @@ class SimBackend final : public SimBackendBase {
     commands_.fill(MotorRequest{});
     samples_.fill(MotorSample{});
     previous_time_ = 0;
+    motor_sensor_.fill(-1);
+    sensor_driver_.fill(-1);
     for (std::size_t i = 0; i < config_.motors.size(); ++i) {
+      samples_[i].position_rot = SimMotorStartRot(config_, config_.motors[i]);
       if (config_.motors[i].feedback == Feedback::kRemoteCANcoder) {
-        for (const auto& sensor : config_.sensors) {
+        for (std::size_t s = 0; s < config_.sensors.size(); ++s) {
+          const auto& sensor = config_.sensors[s];
           if (sensor.id == config_.motors[i].feedback_sensor_id) {
-            samples_[i].position_rot =
-                sensor.offset_rot / SensorToMechanism(config_.motors[i]);
+            if (sensor.kind == SensorKind::kCANcoder) {
+              motor_sensor_[i] = static_cast<int>(s);
+            }
             break;
           }
         }
+      }
+    }
+    for (std::size_t s = 0; s < config_.sensors.size() && s < kMaxSensors;
+         ++s) {
+      if (config_.sensors[s].kind != SensorKind::kCANcoder) continue;
+      if (const auto driver =
+              CANcoderDriver(config_.motors, config_.sensors[s].id)) {
+        sensor_driver_[s] = static_cast<int>(*driver);
       }
     }
     return true;
@@ -155,7 +241,7 @@ class SimBackend final : public SimBackendBase {
         m.position_rot = r.demand;
       else
         m.position_rot += m.velocity_rps * dt;
-      m.voltage = r.mode == Mode::kVoltage ? r.demand : 0;
+      m.voltage = IdealAppliedVoltage(r);
     }
     // Resolve current samples, not last tick's samples, even when a follower
     // precedes its master in the configuration.
@@ -166,14 +252,11 @@ class SimBackend final : public SimBackendBase {
         const auto& cfg = config_.motors[i];
         for (std::size_t j = 0; j < config_.motors.size(); ++j) {
           if (config_.motors[j].id != cfg.master_id || !resolved[j]) continue;
-          const double sign = cfg.oppose_master ? -1.0 : 1.0;
           if (commands_[i].mode == Mode::kNeutral) {
             samples_[i].velocity_rps = 0;
             samples_[i].voltage = 0;
           } else {
-            samples_[i].position_rot = samples_[j].position_rot * sign;
-            samples_[i].velocity_rps = samples_[j].velocity_rps * sign;
-            samples_[i].voltage = samples_[j].voltage * sign;
+            FollowMasterSample(cfg, samples_[j], samples_[i]);
           }
           resolved[i] = true;
           progress = true;
@@ -193,34 +276,34 @@ class SimBackend final : public SimBackendBase {
       samples_[i].supply_current_a = std::abs(samples_[i].voltage) / 12.0 *
                                      config_.motors[i].supply_limit_a;
       state.motors[i] = samples_[i];
+      // A motor whose CANcoder another motor turns, a follower on its
+      // master's or on its own, reports that CANcoder's one reading over
+      // its own ratio, neutral or not, as a TalonFX on a RemoteCANcoder does.
+      if (const int s = motor_sensor_[i]; s >= 0 && !ReadsOwnPosition(i)) {
+        const Reading reading = CANcoderReading(static_cast<std::size_t>(s));
+        const double ratio = SensorToMechanism(config_.motors[i]);
+        state.motors[i].position_rot = reading.position_rot / ratio;
+        state.motors[i].velocity_rps = reading.velocity_rps / ratio;
+      }
       if (restoring_[i]) MarkInvalid(state.motors[i]);
     }
     for (std::size_t i = 0; i < config_.sensors.size(); ++i) {
       const auto& sensor = config_.sensors[i];
       state.sensors[i] = {sensor.id, true, 0, 0};
       if (sensor.kind == SensorKind::kPigeon2) {
-        state.sensors[i].position_rot =
-            sensor.offset_rot * (sensor.inverted ? -1.0 : 1.0);
+        state.sensors[i].position_rot = SimSensorStartRot(sensor);
         continue;  // The ideal fake has no chassis motion.
       }
-      bool linked = false;
-      for (std::size_t j = 0; j < config_.motors.size(); ++j) {
-        if (config_.motors[j].feedback == Feedback::kRemoteCANcoder &&
-            config_.motors[j].feedback_sensor_id == sensor.id) {
-          // Absolute on the sensor shaft (mechanism *
-          // sensor_to_mechanism_ratio), as the RoboRIO reports a CANcoder; the
-          // motor's own mechanism position stays continuous.
-          const double sensor_to_mech = SensorToMechanism(config_.motors[j]);
-          state.sensors[i].position_rot =
-              CANcoderAbsoluteRot(samples_[j].position_rot * sensor_to_mech);
-          state.sensors[i].velocity_rps =
-              samples_[j].velocity_rps * sensor_to_mech;
-          linked = true;
-          break;
-        }
-      }
-      if (!linked) {
-        state.sensors[i].position_rot = CANcoderAbsoluteRot(sensor.offset_rot);
+      if (sensor_driver_[i] >= 0) {
+        // Absolute on the sensor shaft, as the RoboRIO reports a CANcoder;
+        // the motors' own mechanism positions stay continuous.
+        const Reading reading = CANcoderReading(i);
+        state.sensors[i].position_rot =
+            CANcoderAbsoluteRot(reading.position_rot);
+        state.sensors[i].velocity_rps = reading.velocity_rps;
+      } else {
+        state.sensors[i].position_rot =
+            CANcoderAbsoluteRot(SimSensorStartRot(sensor));
       }
     }
     for (std::size_t i = 0; i < config_.digital_inputs.size(); ++i) {
@@ -277,7 +360,8 @@ class SimBackend final : public SimBackendBase {
   // Position demands teleport, so a step says nothing about a reset.
   bool PositionsArePhysical() const override { return false; }
   void SetPowerHealth(double battery_v, bool brownout) {
-    power_ = {true, battery_v, brownout};
+    power_ = {true, battery_v,
+              SimBrownout(brownout, battery_v, kSimBrownoutVoltageV)};
   }
 
   void SetDigitalInput(uint16_t id, bool value) { digital_inputs_[id] = value; }
@@ -289,11 +373,57 @@ class SimBackend final : public SimBackendBase {
   }
 
  private:
-  static double SensorToMechanism(const MotorConfig& m) {
-    return std::isfinite(m.sensor_to_mechanism_ratio) &&
-                   m.sensor_to_mechanism_ratio > 0.0
-               ? m.sensor_to_mechanism_ratio
-               : 1.0;
+  // Motor i's master's index, or i for an independent motor (config refuses
+  // follower chains).
+  std::size_t MechanismOf(std::size_t i) const {
+    const uint16_t master_id = config_.motors[i].master_id;
+    if (master_id == 0) return i;
+    for (std::size_t j = 0; j < config_.motors.size(); ++j) {
+      if (config_.motors[j].id == master_id) return j;
+    }
+    return i;
+  }
+  // Whether motor i's own sample is its position: rotor feedback, or the
+  // remote CANcoder it turns itself (CANcoderDriver) as an independent motor.
+  bool ReadsOwnPosition(std::size_t i) const {
+    const int s = motor_sensor_[i];
+    return s < 0 ||
+           (sensor_driver_[s] == static_cast<int>(i) && MechanismOf(i) == i);
+  }
+  // A CANcoder's continuous reading: sensor-shaft rotations and rps.
+  struct Reading {
+    double position_rot{};
+    double velocity_rps{};
+  };
+  // From its driver (CANcoderDriver). An independent driver's position is
+  // the reading over its ratio: Configure starts it at offset_rot / ratio and
+  // the ideal fake models no inversion. A CANcoder only followers read turns
+  // with their master's mechanism: that master's travel from its own
+  // feedback's zero, in the physical direction (its own `inverted`, or its
+  // CANcoder's), times the driver's ratio, in the CANcoder's own direction
+  // with its own offset, as PhysicsSimBackend turns it.
+  Reading CANcoderReading(std::size_t s) const {
+    const auto driver = static_cast<std::size_t>(sensor_driver_[s]);
+    const double ratio = SensorToMechanism(config_.motors[driver]);
+    const std::size_t root = MechanismOf(driver);
+    if (root == driver) {
+      return {samples_[driver].position_rot * ratio,
+              samples_[driver].velocity_rps * ratio};
+    }
+    const auto& root_config = config_.motors[root];
+    bool root_inverted = root_config.inverted;
+    double root_offset_rot = 0.0;
+    if (const int rs = motor_sensor_[root]; rs >= 0) {
+      root_inverted = config_.sensors[rs].inverted;
+      root_offset_rot =
+          config_.sensors[rs].offset_rot / SensorToMechanism(root_config);
+    }
+    const auto& sensor = config_.sensors[s];
+    const double sign =
+        (root_inverted ? -1.0 : 1.0) * (sensor.inverted ? -1.0 : 1.0);
+    return {sign * (samples_[root].position_rot - root_offset_rot) * ratio +
+                sensor.offset_rot,
+            sign * samples_[root].velocity_rps * ratio};
   }
   struct SimEncoder {
     double position_rot{};
@@ -304,6 +434,10 @@ class SimBackend final : public SimBackendBase {
   SimPower power_{true, kSimRestingSupplyV, false};
   uint64_t previous_time_{};
   std::array<MotorSample, kMaxMotors> samples_{};
+  // Each motor's remote CANcoder, as an index into config_.sensors, and each
+  // CANcoder's CANcoderDriver, as an index into config_.motors; -1 for none.
+  std::array<int, kMaxMotors> motor_sensor_{};
+  std::array<int, kMaxSensors> sensor_driver_{};
   std::unordered_map<uint16_t, bool> digital_inputs_{};
   std::unordered_map<uint16_t, double> analog_inputs_{};
   std::unordered_map<uint16_t, SimEncoder> encoders_{};

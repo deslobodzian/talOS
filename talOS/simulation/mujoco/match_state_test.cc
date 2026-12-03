@@ -31,7 +31,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <vector>
 
 #include "rules_cc/cc/runfiles/runfiles.h"
@@ -41,6 +40,7 @@
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/hardware/sim_rings.h"
 #include "talOS/introspection/describe.h"
+#include "talOS/introspection/endpoint_key.h"
 #include "talOS/introspection/names.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/ipc/subscriber.h"
@@ -213,30 +213,6 @@ int RunDescribe(const std::string& binary, const std::string& out_path) {
   int status = 0;
   if (WaitNoEintr(pid, &status, 0) != pid) return -1;
   return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
-
-using Endpoint = std::tuple<std::string, int, uint32_t, uint32_t, uint32_t>;
-
-// What the launcher's live-endpoint check (EndpointMismatch) compares: kind,
-// name, size, alignment and the linted flags, timers left out, sorted.
-template <typename Source>
-std::vector<Endpoint> Endpoints(const std::vector<Source>& sources) {
-  constexpr uint32_t kLinted =
-      introspect::naming::kSourceFlagExternal |
-      introspect::naming::kSourceFlagOptional |
-      introspect::naming::kSourceFlagObserver |
-      introspect::naming::kSourceFlagUntargetedOutputs |
-      introspect::naming::kSourceFlagOperatorArming |
-      introspect::naming::kSourceFlagInternalDriverStation;
-  std::vector<Endpoint> out;
-  for (const auto& source : sources) {
-    if (source.kind == event::SourceKind::TIMER) continue;
-    out.emplace_back(source.name, static_cast<int>(source.kind),
-                     source.message_bytes, source.alignment,
-                     source.flags & kLinted);
-  }
-  std::sort(out.begin(), out.end());
-  return out;
 }
 
 // One run on the 2026 field. It starts with no schedule start; the first
@@ -599,7 +575,9 @@ TEST_F(MujocoGatewayMatch, LiveRowDeclaresWhatDescribeDeclares) {
   expect_topic(::sim::topics::kPieces, schema::Of<::sim::GamePieces>(),
                sizeof(::sim::GamePieces));
   ASSERT_TRUE(run_->row.has_value()) << run_->log;
-  EXPECT_EQ(Endpoints(run_->row->sources), Endpoints(described.sources));
+  EXPECT_EQ(introspect::naming::LiveEndpointMismatch(described.sources,
+                                                     run_->row->sources),
+            "");
 }
 
 }  // namespace

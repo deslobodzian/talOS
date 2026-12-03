@@ -105,6 +105,19 @@ def _is_hardware_state_frame(packet):
     return magic == _FRAME_MAGIC and frame_type == _FRAME_TYPE_HARDWARE_STATE
 
 
+def _backend_line(stderr):
+    """The gateway's backend line as its key=value fields, plus `source`, the
+    parenthesized word naming where the start pose came from; empty when no
+    line names a backend."""
+    for line in stderr.splitlines():
+        if "backend=" in line:
+            fields = dict(re.findall(r"(\w+)=(\S+)", line))
+            source = re.search(r"\((\w+)\)", line)
+            fields["source"] = source.group(1) if source else None
+            return fields
+    return {}
+
+
 def _path(variable):
     resolved = _RUNFILES.Rlocation(os.environ[variable])
     if resolved is None:
@@ -365,8 +378,10 @@ class MujocoGatewayTest(unittest.TestCase):
                 min_state_frames=10)
         self.assertEqual(rc, 0, stdout + stderr)
         self.assertGreaterEqual(frames, 10, stdout + stderr)
-        self.assertIn("backend=mujoco start_pose=1.907,5.302,2.705 (config)",
-                      stderr)
+        backend = _backend_line(stderr)
+        self.assertEqual(backend.get("backend"), "mujoco", stderr)
+        self.assertEqual(backend.get("start_pose"), "1.907,5.302,2.705", stderr)
+        self.assertEqual(backend.get("source"), "config", stderr)
         self.assertIn("roller", stderr)  # its binding table row
         self.assertIn("sim_gateway: active_ticks=", stdout)
         stepped = re.search(r"stepped_s=(\d+\.\d+)", stdout)

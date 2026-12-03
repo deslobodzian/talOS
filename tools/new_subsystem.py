@@ -64,10 +64,12 @@ import typing
 
 from tools import sync_manifest
 
-# Mirrors talOS/introspection/names.h (CheckSegment, CheckNodeName): no tool
-# runs those checks on a bare name before its package exists.
-# new_subsystem_test parses the header and fails when the two differ; the
-# launcher re-checks every name at --describe-only.
+# check_node_name mirrors talOS/introspection/names.h (CheckSegment,
+# CheckNodeName): no tool runs those checks on a bare name before its package
+# exists. new_subsystem_test parses the header and fails when the two differ,
+# and compares check_node_name's verdicts with CheckNodeName's
+# (//tools:node_name_verdicts) on probe names; the launcher re-checks every
+# name at --describe-only.
 MAX_SEGMENT_BYTES = 24
 MAX_TOPIC_BYTES = 31
 RESERVED_OWNERS = {"hw", "talos", "sim", "replay", "test"}
@@ -81,6 +83,17 @@ ABBREVIATIONS = {
 }
 DIRECTION_SUFFIXES = ("_in", "_out", "_pub", "_sub", "_tx", "_rx", "_topic",
                       "_send", "_recv")
+# The members the launcher adds to a roster itself, and when; it refuses a
+# subsystem of the same name then (talOS/NAMING.md "Nodes"). Held to
+# names.h's kHardwareBridgeNode and talOS/launcher/roster.h's
+# kSimGatewayName and kStudioBridgeName by new_subsystem_test.
+LAUNCHER_MEMBERS = {
+    "hardware_node": "always, as the hardware bridge",
+    "sim_gateway": ("with --start-sim-gateway, which ./sim.sh --sim-gateway "
+                    "and talos_sim pass"),
+    "studio_bridge": ("with --start-studio-bridge, which ./sim.sh passes "
+                      "unless --no-studio"),
+}
 
 # The name is also a C++ namespace and a top-level Python package (the
 # generated messages), so it must not be a keyword or shadow a module every
@@ -110,7 +123,8 @@ PACKAGE_TARGETS = {"messages", "node", "node_bin", "node_test"}
 LONGEST_LANE = "teleop"
 PERIOD_US = 20000
 MAX_CAN_ID = 62  # 63 is the CAN broadcast id
-MAX_DIO = 31  # talOS/hardware/config.cc: DIO channels 0..31
+# talOS/hardware/config.h kMaxDioChannel: the RoboRIO's DIO channels 0..30.
+MAX_DIO = 30
 # The joystick 0 buttons a scaffold's teleop binding may take, lowest first
 # (talOS/teleop/README.md: buttons 1..32). It starts at 3, the button every
 # scaffold took before it skipped the ones a robot already binds.
@@ -120,8 +134,9 @@ TELEOP_BUTTONS = range(3, 33)
 # talOS module's prefix (`@talos//talOS/teleop:node`).
 TELEOP_NODE = "//talOS/teleop:node"
 # Keys of a subsystem file that the framework reads or refuses
-# (talOS/configuration/config_parser.h: kFrameworkSubsystemKeys and
-# CheckSubsystemKeys' singular spellings), and its [subsystem] header. A
+# (talOS/configuration/config_parser.h: kFrameworkSubsystemKeys, the
+# singular spellings in kSections and the robot config's kRobotConfigSections),
+# and its [subsystem] header. A
 # position mechanism's parameter table is [<name>], so <name> cannot be one.
 # new_subsystem_test parses the header and fails when the two differ.
 SUBSYSTEM_FILE_KEYS = {
@@ -129,7 +144,7 @@ SUBSYSTEM_FILE_KEYS = {
     "motors", "sensors", "encoders", "digital_inputs", "digital_outputs",
     "analog_inputs", "pwm_outputs", "trajectories", "target", "motor",
     "sensor", "encoder", "digital_input", "digital_output", "analog_input",
-    "pwm_output", "trajectory",
+    "pwm_output", "trajectory", "simulation",
 }
 
 
@@ -137,8 +152,8 @@ class Refused(Exception):
     pass
 
 
-def check_name(name):
-    """Why `name` cannot name a subsystem, or None."""
+def check_node_name(name):
+    """names.h's CheckNodeName: why `name` cannot name a node, or None."""
     quoted = f"node name '{name}'"
     if not name:
         return "node name is empty"
@@ -163,6 +178,26 @@ def check_name(name):
                     "belongs to the endpoint, not the name")
     if name in RESERVED_OWNERS:
         return f"{quoted} is a reserved topic namespace"
+    return None
+
+
+def check_name(name):
+    """Why `name` cannot name a subsystem, or None: check_node_name, a
+    member the launcher adds, then check_package_name."""
+    if problem := check_node_name(name):
+        return problem
+    if name in LAUNCHER_MEMBERS:
+        return (f"node name '{name}' is a member the launcher adds itself "
+                f"({LAUNCHER_MEMBERS[name]}), and it refuses a subsystem of "
+                "the same name")
+    return check_package_name(name)
+
+
+def check_package_name(name):
+    """Why a name check_node_name accepts cannot name a scaffold's package,
+    or None: it leaves room for a lane and is a name the generated code can
+    use."""
+    quoted = f"node name '{name}'"
     lane = f"/{name}/target/{LONGEST_LANE}"
     if len(lane) > MAX_TOPIC_BYTES:
         return (f"{quoted} leaves no room for a producer lane: '{lane}' is "
@@ -526,6 +561,8 @@ class @PASCAL@ {
     } else if (live && !on_switch) {
       // The push is bounded: a switch that never closes (a cut wire reads
       // open) would otherwise push into the stop while the button is held.
+      // The bound counts every push since the last zero or disable, so
+      // releasing and pressing again does not start a new one.
       if (++push_ticks_ > kMaxPushTicks) {
         failed_ = true;  // pushed long enough to cross the travel: no switch
       } else {
@@ -635,7 +672,12 @@ CC_TEST_FIXTURE_END = """\
 };
 """
 
-CC_TEST = CC_TEST_HEAD + """\
+# std::isfinite, for the non-finite demand case. The comment inside
+# Request() and Applied() keeps clang-format from joining either into one
+# line for a short name (examples/wrist_repo), so the file is formatted
+# whatever the name's length.
+CC_TEST = CC_TEST_HEAD.replace("#include <chrono>\n",
+                               "#include <chrono>\n#include <cmath>\n") + """\
 using talos::hardware::Mode;
 using talos::testing::AllocationProbe;
 using talos::testing::DriverStationGeneration;
@@ -668,12 +710,12 @@ class @PASCAL@Test : public ::testing::Test {
       sim.step(20ms);
     }
   }
-  // What the node asked for (the flush sends neutral for an unset motor).
   Mode Request() const {
+    // What the node asked for (the flush sends neutral for an unset motor).
     return hw.motor_request("@NAME@", "@NAME@_motor").mode;
   }
-  // What the gateway applies, after its enable and expiry gates.
   Mode Applied() const {
+    // What the gateway applies, after its enable and expiry gates.
     return hw.applied_motor("@NAME@", "@NAME@_motor").mode;
   }
 """ + CC_TEST_FIXTURE_END + """
@@ -697,9 +739,10 @@ TEST_F(@PASCAL@Test, DrivesAtALiveLane) {
 // devices flush's (REQ-SAFE-02, proved in talOS/devices), not this
 // node's evidence.
 TEST_F(@PASCAL@Test, DisabledRobotGoesNeutral) {
-  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+  Teleop();
+  Hold(30.0, 40ms);
+  ASSERT_EQ(Applied(), Mode::kVelocity);  // driving before the disable
   hw.enable(false);
-  sim.step(10ms);
   Hold(30.0, 60ms);
   EXPECT_EQ(Request(), Mode::kNeutral);
   EXPECT_EQ(Applied(), Mode::kNeutral);
@@ -721,9 +764,10 @@ TEST_F(@PASCAL@Test, StaleLaneGoesNeutral) {
   EXPECT_FALSE(Latest().enabled());  // state keeps publishing
 }
 
-// Matrix case 4: the node keeps running when its lane is released. The neutral
-// request is the devices flush's (Target::get returns no target: REQ-SAFE-41,
-// proved in talOS/devices), not this node's evidence.
+// REQ-CONTRACT-25: matrix case 4, the node's `state` still published,
+// `enabled` false, once its lane is released. The neutral request is the
+// devices flush's (Target::get returns no target: REQ-SAFE-41, proved in
+// talOS/devices), not this node's evidence.
 TEST_F(@PASCAL@Test, ReleasedLaneGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
@@ -732,6 +776,9 @@ TEST_F(@PASCAL@Test, ReleasedLaneGoesNeutral) {
   ReleaseTarget<Target>(sim, "@NAME@", "teleop");
   sim.step(40ms);
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  // The node's own evidence: it stopped driving the moment the lane went.
+  EXPECT_FALSE(Latest().enabled());
 }
 
 // REQ-CONTRACT-25: matrix case 5, the node's `state` published, `enabled`
@@ -745,9 +792,10 @@ TEST_F(@PASCAL@Test, NeverSentGoesNeutral) {
   EXPECT_FALSE(Latest().enabled());
 }
 
-// Matrix case 6: the node keeps running once the Driver Station view is stale.
-// The neutral request is the devices flush's (Target::get returns no
-// target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
+// REQ-CONTRACT-25: matrix case 6, the node's `state` still published,
+// `enabled` false, once the Driver Station view is stale. The neutral request
+// is the devices flush's (Target::get returns no target: REQ-SAFE-41, proved
+// in talOS/devices), not this node's evidence.
 TEST_F(@PASCAL@Test, DriverStationLossGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
@@ -756,6 +804,9 @@ TEST_F(@PASCAL@Test, DriverStationLossGoesNeutral) {
   hw.stop_driver_station();  // the bridge stops forwarding DS packets
   Hold(30.0, 160ms);         // past command_timeout_us: the DS is stale
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  // The node's own evidence: it does not keep driving on its last target.
+  EXPECT_FALSE(Latest().enabled());
 }
 
 // REQ-CONTRACT-25
@@ -770,17 +821,31 @@ TEST_F(@PASCAL@Test, DisconnectedFeedbackGoesNeutral) {
   // the node's own feedback gate is what stops it.
   ASSERT_TRUE(talos::robot_enabled(sim.node("@NAME@")));
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
   const State state = Latest();
   EXPECT_FALSE(state.connected());
   EXPECT_FALSE(state.enabled());
 }
 
-// REQ-SAFE-04
+// REQ-SAFE-04: NaN and either infinity, each sent while driving, go neutral.
+// The flush neutralizes a non-finite demand of any node, so `enabled` false
+// is what shows this node refused it (a check for NaN alone would not), and
+// the state it publishes stays finite.
 TEST_F(@PASCAL@Test, NonFiniteDemandGoesNeutral) {
   Teleop();
-  Hold(std::numeric_limits<double>::quiet_NaN(), 40ms);
-  EXPECT_EQ(Request(), Mode::kNeutral);
-  EXPECT_FALSE(Latest().enabled());
+  for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity(),
+                           -std::numeric_limits<double>::infinity()}) {
+    SCOPED_TRACE(bad);
+    Hold(30.0, 40ms);
+    ASSERT_EQ(Applied(), Mode::kVelocity);  // driving before the bad demand
+    Hold(bad, 40ms);
+    EXPECT_EQ(Request(), Mode::kNeutral);
+    EXPECT_EQ(Applied(), Mode::kNeutral);
+    const State state = Latest();
+    EXPECT_FALSE(state.enabled());
+    EXPECT_TRUE(std::isfinite(state.velocity_rps()));
+  }
 }
 
 // matrix: n/a 9 (the @NAME@ reads no parameters)
@@ -793,6 +858,8 @@ TEST_F(@PASCAL@Test, OtherModesLaneIsIgnored) {
   Hold(30.0, 40ms, "auto");  // autonomous's lane, live, in teleop
   EXPECT_EQ(Request(), Mode::kNeutral);
   ReleaseTarget<Target>(sim, "@NAME@", "auto");
+  Hold(30.0, 40ms);  // teleop's lane drives in teleop
+  ASSERT_EQ(Request(), Mode::kVelocity);
 
   hw.set_driver_station(DsPacket(ds::kEnabled | ds::kAutonomous));
   sim.step(10ms);
@@ -977,6 +1044,25 @@ TEST_F(@PASCAL@Test, FailureLatchesUntilDisabled) {
   Teleop();  // enabled again: a new homing run
   Hold(1.0, 40ms);
   EXPECT_EQ(Request(), Mode::kVoltage);
+}
+
+// REQ-DEV-01: the push bound counts every press since the last zero or
+// disable. Short presses, each released before the bound, must not add up
+// to more than kMaxPushTicks of pushing into the stop with a cut wire.
+TEST_F(@PASCAL@Test, ShortPressesShareOnePushBound) {
+  StartOffHome();  // the switch never closes, as with a cut wire
+  Teleop();
+  int pushing_ticks = 0;
+  for (int press = 0; press < 5; ++press) {
+    for (int tick = 0; tick < 15; ++tick) {  // a 0.3 s press
+      Hold(1.0, 20ms);
+      if (Request() == Mode::kVoltage) ++pushing_ticks;
+    }
+    ReleaseTarget<Target>(sim, "@NAME@", "teleop");
+    sim.step(40ms);
+  }
+  EXPECT_LE(pushing_ticks, 50);  // kMaxPushTicks, across all five presses
+  EXPECT_EQ(Latest().homing(), @PASCAL@Homing::FAILED);
 }
 
 // REQ-DEV-01
@@ -1365,7 +1451,9 @@ class @PASCAL@:
         elif live and not on_switch:
             # The push is bounded: a switch that never closes (a cut wire
             # reads open) would otherwise push into the stop while the
-            # button is held.
+            # button is held. The bound counts every push since the last
+            # zero or disable, so releasing and pressing again does not
+            # start a new one.
             self.push_ticks += 1
             if self.push_ticks > MAX_PUSH_TICKS:
                 # Pushed long enough to cross the travel: no switch.
@@ -1423,7 +1511,7 @@ repository: the case names are the matrix's, which talos's
 //tools:check_node_matrix looks for.
 """
 
-''' + PY_TEST_SETUP + '''\
+''' + PY_TEST_SETUP.replace("import os\n", "import math\nimport os\n") + '''\
         self.hw.set_motor("@NAME@", "@NAME@_motor", 0.0, 12.5)
 
     def teleop(self, enabled=True):
@@ -1475,7 +1563,11 @@ repository: the case names are the matrix's, which talos's
     # devices flush's (REQ-SAFE-02, proved in talOS/devices), not this
     # node's evidence.
     def test_disabled_robot_goes_neutral(self):
-        self.teleop(enabled=False)
+        self.teleop()
+        self.hold(30.0, 0.04)
+        # Driving before the disable.
+        self.assertEqual(self.applied(), talos.Mode.VELOCITY)
+        self.hw.enable(False)
         self.hold(30.0, 0.06)
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
@@ -1494,9 +1586,10 @@ repository: the case names are the matrix's, which talos's
         self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
         self.assertFalse(self.state().enabled)  # state keeps publishing
 
-    # Matrix case 4: the node keeps running when its lane is released. The
-    # neutral request is the devices flush's (Target::get returns no
-    # target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
+    # REQ-CONTRACT-25: matrix case 4, the node's `state` still published,
+    # `enabled` false, once its lane is released. The neutral request is the
+    # devices flush's (Target::get returns no target: REQ-SAFE-41, proved in
+    # talOS/devices), not this node's evidence.
     def test_released_lane_goes_neutral(self):
         self.teleop()
         self.hold(30.0, 0.04)
@@ -1504,6 +1597,9 @@ repository: the case names are the matrix's, which talos's
         self.sim.release_target(@PASCAL@Target, "@NAME@", "teleop")
         self.sim.step(0.04)
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
+        # The node's own evidence: it stopped driving the moment the lane went.
+        self.assertFalse(self.state().enabled)
 
     # REQ-CONTRACT-25: matrix case 5, the node's `state` published, `enabled`
     # false, while no target was ever sent. The neutral request is the devices
@@ -1515,9 +1611,10 @@ repository: the case names are the matrix's, which talos's
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.assertFalse(self.state().enabled)
 
-    # Matrix case 6: the node keeps running once the Driver Station view is
-    # stale. The neutral request is the devices flush's (Target::get returns no
-    # target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
+    # REQ-CONTRACT-25: matrix case 6, the node's `state` still published,
+    # `enabled` false, once the Driver Station view is stale. The neutral
+    # request is the devices flush's (Target::get returns no target:
+    # REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
     def test_driver_station_loss_goes_neutral(self):
         self.teleop()
         self.hold(30.0, 0.04)
@@ -1525,6 +1622,9 @@ repository: the case names are the matrix's, which talos's
         self.hw.stop_driver_station()
         self.hold(30.0, 0.16)  # past command_timeout_us: the DS is stale
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
+        # The node's own evidence: it does not keep driving on its last target.
+        self.assertFalse(self.state().enabled)
 
     # REQ-CONTRACT-25
     def test_disconnected_feedback_goes_neutral(self):
@@ -1537,16 +1637,28 @@ repository: the case names are the matrix's, which talos's
         # so the node's own feedback gate is what stops it.
         self.assertTrue(talos.robot_enabled(self.sim.node("@NAME@")))
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
         state = self.state()
         self.assertFalse(state.connected)
         self.assertFalse(state.enabled)
 
-    # REQ-SAFE-04
+    # REQ-SAFE-04: NaN and either infinity, each sent while driving, go
+    # neutral. The flush neutralizes a non-finite demand of any node, so
+    # `enabled` false is what shows this node refused it (a check for NaN
+    # alone would not), and the state it publishes stays finite.
     def test_non_finite_demand_goes_neutral(self):
         self.teleop()
-        self.hold(float("nan"), 0.04)
-        self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
-        self.assertFalse(self.state().enabled)
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(demand=bad):
+                self.hold(30.0, 0.04)
+                # Driving before the bad demand.
+                self.assertEqual(self.applied(), talos.Mode.VELOCITY)
+                self.hold(bad, 0.04)
+                self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+                self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
+                state = self.state()
+                self.assertFalse(state.enabled)
+                self.assertTrue(math.isfinite(state.velocity_rps))
 
     # matrix: n/a 9 (the @NAME@ reads no parameters)
 
@@ -1558,6 +1670,8 @@ repository: the case names are the matrix's, which talos's
         self.hold(30.0, 0.04, source="auto")  # autonomous's lane, in teleop
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.sim.release_target(@PASCAL@Target, "@NAME@", "auto")
+        self.hold(30.0, 0.04)  # teleop's lane drives in teleop
+        self.assertEqual(self.mode(), talos.Mode.VELOCITY)
         self.hw.set_driver_station(enabled=True, autonomous=True)
         self.sim.step(0.02)
         self.hold(30.0, 0.04)  # teleop's lane, live, in autonomous
@@ -1714,6 +1828,25 @@ PY_POSITION_RAW_TESTS = '''
         self.hold(1.0, 0.04)
         self.assertEqual(self.mode(), talos.Mode.VOLTAGE)
 
+    # REQ-DEV-01: the push bound counts every press since the last zero or
+    # disable. Short presses, each released before the bound, must not add
+    # up to more than MAX_PUSH_TICKS of pushing into the stop with a cut
+    # wire.
+    def test_short_presses_share_one_push_bound(self):
+        self.start_off_home()  # the switch never closes, as with a cut wire
+        self.teleop()
+        pushing_ticks = 0
+        for _ in range(5):
+            for _ in range(15):  # a 0.3 s press
+                self.hold(1.0, 0.02)
+                if self.mode() == talos.Mode.VOLTAGE:
+                    pushing_ticks += 1
+            self.sim.release_target(@PASCAL@Target, "@NAME@", "teleop")
+            self.sim.step(0.04)
+        # MAX_PUSH_TICKS, across all five presses.
+        self.assertLessEqual(pushing_ticks, 50)
+        self.assertEqual(self.state().homing, @PASCAL@Homing.FAILED)
+
     # REQ-DEV-01
     def test_stuck_switch_stops_within_the_margin(self):
         self.hw.ideal_motors()
@@ -1868,6 +2001,14 @@ bus = "rio"
 can_id = @CAN_ID@
 """
 
+# The gateway's ceilings on the limits a motor's table sets
+# (talOS/hardware/config.h kCeiling*; new_subsystem_test holds the numbers to
+# them).
+MOTOR_LIMIT_CEILINGS = """\
+# The gateway configures at most supply_limit_a = 60, stator_limit_a = 100,
+# max_voltage = 12 and max_velocity_rps = 100; config load refuses more.
+"""
+
 # A position motor's table up to its supply limit.
 POSITION_MOTOR_HEAD = """\
 # Device names are robot-wide, so the motor is named after the subsystem.
@@ -1877,6 +2018,7 @@ POSITION_MOTOR_HEAD = """\
 # `brake` resists motion while no target drives it, coast lets it move freely.
 inverted = false
 brake = true
+""" + MOTOR_LIMIT_CEILINGS + """\
 supply_limit_a = 40.0
 """
 
@@ -1892,6 +2034,7 @@ SUBSYSTEM_TOML = (SUBSYSTEM_FILE_HEADER + "\n" + SUBSYSTEM_TABLE + "\n"
 # `brake` holds it at stop, coast lets it spin down freely.
 inverted = false
 brake = true
+""" + MOTOR_LIMIT_CEILINGS + """\
 supply_limit_a = 40.0
 stator_limit_a = 80.0
 max_voltage = 12.0
@@ -2386,6 +2529,42 @@ TEST_F(@PASCAL@Test, CountsEveryObservationBetweenTicks) {
   EXPECT_EQ(state.observation_rejected_count(), 1u);
 }
 
+// REQ-DEV-01: it follows the tick's most certain observation, from
+// whichever camera: the certain one comes first in one tick and last in the
+// next.
+TEST_F(@PASCAL@Test, FollowsTheMostCertainObservation) {
+  sim.step(20ms);
+  Observe("@CAMERA_A@", 1.0, 2.0, true, /*std_m=*/0.5);
+  Observe("@CAMERA_B@", 3.0, 4.0, true, /*std_m=*/0.05);
+  sim.step(40ms);
+  EXPECT_DOUBLE_EQ(Latest().pose().x_m(), 3.0);
+  EXPECT_DOUBLE_EQ(Latest().pose().y_m(), 4.0);
+  Observe("@CAMERA_A@", 5.0, 6.0, true, /*std_m=*/0.05);
+  Observe("@CAMERA_B@", 7.0, 8.0, true, /*std_m=*/0.5);
+  sim.step(40ms);
+  EXPECT_DOUBLE_EQ(Latest().pose().x_m(), 5.0);
+  EXPECT_DOUBLE_EQ(Latest().pose().y_m(), 6.0);
+}
+
+// REQ-DEV-01: a full queue keeps the newest kMaxPendingObservations and
+// counts the dropped oldest as rejected. The first observation is the most
+// certain of all, so following it would show it was kept; the rest grow
+// more certain, so the node follows the newest.
+TEST_F(@PASCAL@Test, FullQueueDropsTheOldest) {
+  static_assert(@PASCAL@::kMaxPendingObservations == 64);
+  sim.step(20ms);
+  Observe("@CAMERA_A@", 0.0, 0.0, true, /*std_m=*/0.001);
+  for (int i = 1; i <= 64; ++i) {
+    const double x = i;
+    Observe("@CAMERA_A@", x, 0.0, true, /*std_m=*/1.0 / x);
+  }
+  sim.step(40ms);
+  const State state = Latest();
+  EXPECT_DOUBLE_EQ(state.pose().x_m(), 64.0);
+  EXPECT_EQ(state.observation_rejected_count(), 1u);
+  EXPECT_EQ(state.observation_accepted_count(), 64u);
+}
+
 // REQ-CONTRACT-18
 TEST(@PASCAL@Parameters, BadParameterFailsConstruction) {
   const struct {
@@ -2596,6 +2775,40 @@ import math
         state = self.state()
         self.assertEqual((state.observation_accepted_count,
                           state.observation_rejected_count), (2, 1))
+
+    # REQ-DEV-01
+    def test_follows_the_most_certain_observation(self):
+        # It follows the tick's most certain observation, from whichever
+        # camera: the certain one comes first in one tick and last in the
+        # next.
+        self.sim.step(0.02)
+        self.observe("@CAMERA_A@", 1.0, 2.0, std_m=0.5)
+        self.observe("@CAMERA_B@", 3.0, 4.0, std_m=0.05)
+        self.sim.step(0.04)
+        self.assertEqual((self.state().pose_x_m, self.state().pose_y_m),
+                         (3.0, 4.0))
+        self.observe("@CAMERA_A@", 5.0, 6.0, std_m=0.05)
+        self.observe("@CAMERA_B@", 7.0, 8.0, std_m=0.5)
+        self.sim.step(0.04)
+        self.assertEqual((self.state().pose_x_m, self.state().pose_y_m),
+                         (5.0, 6.0))
+
+    # REQ-DEV-01
+    def test_full_queue_drops_the_oldest(self):
+        # A full queue keeps the newest MAX_PENDING_OBSERVATIONS (64) and
+        # counts the dropped oldest as rejected. The first observation is
+        # the most certain of all, so following it would show it was kept;
+        # the rest grow more certain, so the node follows the newest.
+        self.assertEqual(node_py.MAX_PENDING_OBSERVATIONS, 64)
+        self.sim.step(0.02)
+        self.observe("@CAMERA_A@", 0.0, 0.0, std_m=0.001)
+        for i in range(1, 65):
+            self.observe("@CAMERA_A@", float(i), 0.0, std_m=1.0 / i)
+        self.sim.step(0.04)
+        state = self.state()
+        self.assertEqual(state.pose_x_m, 64.0)
+        self.assertEqual((state.observation_accepted_count,
+                          state.observation_rejected_count), (64, 1))
 
     # REQ-CONTRACT-18
     def test_bad_parameter_fails_construction(self):
@@ -2919,6 +3132,8 @@ def mechanism_files(name, lang, kind, raw=False, talos=""):
                 ("velocity_rps=demand", "position_rot=demand"),
                 ("talos.Mode.VELOCITY", "talos.Mode.MOTION_MAGIC"),
                 ("state.velocity_rps, 12.5", "state.position_rot, 0.0"),
+                ("math.isfinite(state.velocity_rps)",
+                 "math.isfinite(state.position_rot)"),
                 ('0.0, 12.5)\n',
                  '0.0, 0.0)\n'
                  '        # Starts at rest on its home switch (closed reads\n'
@@ -3038,16 +3253,58 @@ def int_values(tree, keys):
     return found
 
 
+def table_values(tree, key):
+    """Every value under `key` anywhere in `tree` (nested dicts and
+    lists)."""
+    found = []
+
+    def walk(value):
+        if isinstance(value, dict):
+            for name, item in value.items():
+                if name == key:
+                    found.append(item)
+                else:
+                    walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(tree)
+    return found
+
+
 def used_can_ids(subsystems):
     """Every can_id in the effective [subsystems] view: inherited through
     `include`, layered from `defaults` files, read from custom `path`s."""
     return int_values(subsystems, ("can_id",))
 
 
+def mxp_pwm_shared_dio(channel):
+    """The DIO pin an MXP PWM channel shares (talOS/hardware/config.h
+    MxpPwmSharedDio): PWM 10..13 are DIO 10..13 and PWM 14..19 are DIO
+    18..23; a header PWM channel (0..9) shares none (None)."""
+    if 10 <= channel <= 13:
+        return channel
+    if 14 <= channel <= 19:
+        return channel + 4
+    return None
+
+
 def used_dio_channels(subsystems):
-    """Every DIO channel (dio, dio_a, dio_b) in the effective [subsystems]
-    view."""
-    return int_values(subsystems, ("dio", "dio_a", "dio_b"))
+    """Every DIO pin in the effective [subsystems] view: a DIO channel
+    (dio, dio_a, dio_b) and the pin an MXP PWM output's channel holds."""
+    used = int_values(subsystems, ("dio", "dio_a", "dio_b"))
+    pwm = set()
+    for outputs in table_values(subsystems, "pwm_outputs"):
+        if isinstance(outputs, dict):
+            pwm |= int_values(outputs, ("channel",))
+    return used | {pin for pin in map(mxp_pwm_shared_dio, pwm)
+                   if pin is not None}
+
+
+def free_dio_channel(used):
+    """The lowest DIO channel, 0..MAX_DIO, not in `used`, or None."""
+    return next((i for i in range(MAX_DIO + 1) if i not in used), None)
 
 
 # A binding a subsystem file keeps commented until its gains are tuned, as
@@ -3308,8 +3565,7 @@ def plan(root, robot, name, lang, kind="velocity", raw=False):
                           f"{rel(root, configuration)}")
     dio = None
     if kind == "position":
-        used = used_dio_channels(subsystems)
-        dio = next((i for i in range(MAX_DIO + 1) if i not in used), None)
+        dio = free_dio_channel(used_dio_channels(subsystems))
         if dio is None:
             raise Refused(f"every DIO channel 0..{MAX_DIO} is taken in "
                           f"{rel(root, configuration)}")

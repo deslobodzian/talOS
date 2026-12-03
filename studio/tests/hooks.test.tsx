@@ -8,6 +8,8 @@ import {test} from 'node:test';
 import {renderToStaticMarkup} from 'react-dom/server';
 
 import type {Snapshot} from '../src/core';
+import {usePieces} from '../src/data/hooks';
+import {RecordedSource} from '../src/data/recorded';
 import {createStaticStudio, createWorkerStudio, StudioProvider, WORKER_SILENT_MS} from '../src/data/studio';
 import type {PlaybackState} from '../src/data/types';
 import {StatusStrip} from '../src/shell/StatusStrip';
@@ -341,4 +343,32 @@ test('createWorkerStudio applies worker alert latches and resets them on reset f
   w.deliver({type: 'frames', reset: true, frames: []});
   assert.deepEqual(w.studio.source.alertLatch()?.alerts, []);
   w.crash();
+});
+
+// REQ-DEV-43: a recorded session shows no game pieces, even while the live
+// bridge is still delivering them: the viewport's pieces are the running
+// session's, never laid over a session recorded at another time.
+test('a studio_review session open over live pieces shows none, and closing it shows them again', () => {
+  const studio = createStaticStudio();
+  studio.pieces = {
+    count: 1, radius_m: 0.075, sample_time_ns: '5',
+    positions: new Float32Array([1, 2, 0.075]), in_play: new Uint8Array([1])
+  };
+  function Pieces() {
+    const pieces = usePieces();
+    return <b>{pieces ? `pieces ${pieces.count}` : 'no pieces'}</b>;
+  }
+  const render = () => renderToStaticMarkup(
+    <StudioProvider studio={studio}><Pieces/></StudioProvider>);
+  assert.equal(render(), '<b>pieces 1</b>');
+  const recorded = new RecordedSource(
+      'http://review.test', 's1', [],
+      {start_ns: '0', end_ns: '1000000000', origin_wall_ns: '0',
+       max_series_values: 1024, max_series_channels: 16, gaps: []},
+      async () => new Response('not found', {status: 404}),
+      {now: () => 0, every: () => () => {}});
+  studio.openRecorded(recorded);
+  assert.equal(render(), '<b>no pieces</b>');
+  studio.closeRecorded();
+  assert.equal(render(), '<b>pieces 1</b>');
 });

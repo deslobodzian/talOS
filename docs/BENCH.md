@@ -121,8 +121,15 @@ The RIO program has no built-in team number or companion address, and
 `robot_bench.toml`'s `controller_address` (`10.56.87.2`) is the robot
 network's. So every RIO deploy for this bench passes
 `-PteamNumber=5687 -Pcompanion=10.0.0.37`, and every launch on the Mini
-passes `--remote 10.0.0.72 --local-address 10.0.0.37` (or sets both in an
-untracked overlay config below).
+passes `--remote 10.0.0.72` (or sets `controller_address` in an untracked
+overlay config below), with the Mini's Wi-Fi turned off
+([before leaving the desk](#before-leaving-the-desk), step 6) so the
+datagrams leave by `en0`. Pinning
+`en0` with `--local-address 10.0.0.37` is optional (below); the launches
+in this file do not pin, and the launcher prints
+`[launcher] Controller 10.0.0.72:5802 (local port 5803)`. A pinned launch
+prints `[launcher] Controller 10.0.0.72:5802 (local 10.0.0.37:5803)`
+instead.
 
 The Mini's Wi-Fi is on the same subnet, and the RIO's socket accepts frames
 only from the companion address it was built with
@@ -135,7 +142,7 @@ binds `0.0.0.0` (the launcher emits a `--describe-only` warning on non-loopback
 targets), so a socket reopened while the Ethernet cable is out would send from
 Wi-Fi (`10.0.0.25`), which the RIO ignores, and keep that source after the
 cable returns until the session is restarted (seen on
-[2026-11-17](BENCH_RESULTS.md#2026-11-17), TODO.md RT-27). Still turn the
+[2026-11-17](BENCH_RESULTS.md#2026-11-17), TODO.md RT-27). Pinned or not, turn the
 Mini's Wi-Fi off for an enabled session so no route flap interferes, and check
 that `route -n get 10.0.0.72` names `interface: en0`.
 
@@ -605,7 +612,9 @@ sleep precision. Releasing a lane is not a mechanical brake.
   (slot 1: on the bench, the `Shooter` CANivore all five devices are on;
   slot 0 is the RoboRIO's own bus, and `hardware_node`'s stderr names each
   slot), its `read_state` (`OK`; a `FAILED` or `STALE` slot's figure is an
-  old one) and its four error counters, with the config's `status_hz` at
+  old one) and its five error counters (`bus_off_count`,
+  `transmit_buffer_full_count`, `read_failure_count`, `receive_error_count`,
+  `transmit_error_count`), with the config's `status_hz` at
   200, then at 50 (reconfigure between). For a robot estimate (16 Talon FX and 4
   CANcoders) scale the refresh and devices phases per device (the measured phase over the bench's five devices) by
   20, control per motor (over its three motors) by 16, keep health, other,

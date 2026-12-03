@@ -213,20 +213,10 @@ TEST(RollerWithSensor, TransitionsApplyVoltageOnTheSameTick) {
   EXPECT_TRUE(intake.roller().driving());
   EXPECT_DOUBLE_EQ(intake.roller().output_v(), -8.0);
 
-  // kEjecting -> kIdle goes neutral on the exact tick eject_us expires.
+  // kEjecting -> kIdle (the exact tick: TimedRunEndsOnTheTickItsTimeIsUp).
   intake.Sensor("beam", false);
-  bool finished = false;
-  for (int i = 0; i < 60; ++i) {
-    intake.Drive(Command::EJECT, 5ms);
-    if (intake.roller().phase() == RollerPhase::kIdle) {
-      EXPECT_FALSE(intake.roller().driving());
-      EXPECT_DOUBLE_EQ(intake.roller().output_v(), 0.0);
-      finished = true;
-      break;
-    }
-    EXPECT_DOUBLE_EQ(intake.roller().output_v(), -8.0);
-  }
-  EXPECT_TRUE(finished);
+  intake.Drive(Command::EJECT, 200ms);
+  ASSERT_EQ(intake.roller().phase(), RollerPhase::kIdle);
 
   // kIdle with a piece already present enters kHolding without pulsing
   // intake_v.
@@ -239,6 +229,91 @@ TEST(RollerWithSensor, TransitionsApplyVoltageOnTheSameTick) {
   intake.Drive(Command::INTAKE, 5ms);
   EXPECT_EQ(intake.roller().phase(), RollerPhase::kHolding);
   EXPECT_DOUBLE_EQ(intake.roller().output_v(), 1.0);
+}
+
+// A timed run drives its voltage until its time is up and is neutral on the
+// tick it is: at 5 ms ticks an eject (eject_us 200 ms) drives on the tick it
+// starts and the 39 after it, and the 40th, exactly eject_us later, is
+// neutral; a feed (feed_us 100 ms) likewise ends on the 20th.
+// REQ-SAFE-38
+TEST(RollerWithSensor, TimedRunEndsOnTheTickItsTimeIsUp) {
+  struct Row {
+    Command command;
+    RollerPhase phase;
+    double volts;
+    int ticks;
+  };
+  for (const Row& row : {Row{Command::EJECT, RollerPhase::kEjecting, -8.0, 40},
+                         Row{Command::FEED, RollerPhase::kFeeding, 10.0, 20}}) {
+    SCOPED_TRACE(static_cast<int>(row.command));
+    Rig intake{"intake"};
+    intake.Start();
+    intake.Drive(row.command, 5ms);  // idle_runs: the run starts from kIdle
+    ASSERT_EQ(intake.roller().phase(), row.phase);
+    for (int tick = 1; tick < row.ticks; ++tick) {
+      intake.Drive(row.command, 5ms);
+      ASSERT_EQ(intake.roller().phase(), row.phase) << "tick " << tick;
+      ASSERT_EQ(intake.Applied().mode, Mode::kVoltage) << "tick " << tick;
+      ASSERT_DOUBLE_EQ(intake.Applied().demand, row.volts) << "tick " << tick;
+    }
+    intake.Drive(row.command, 5ms);
+    EXPECT_EQ(intake.roller().phase(), RollerPhase::kIdle);
+    EXPECT_FALSE(intake.roller().driving());
+    EXPECT_EQ(intake.Applied().mode, Mode::kNeutral);
+  }
+}
+
+// An eject or feed asked while intaking with no piece (an unjam) leaves
+// kIntaking on that tick and drives its own voltage, never intake_v, which
+// would pull the jam further in.
+// REQ-SAFE-38
+TEST(RollerWithSensor, IntakingSwitchesToAnEjectOrFeedOnTheTickItIsAsked) {
+  struct Row {
+    Command command;
+    RollerPhase phase;
+    double volts;
+  };
+  for (const Row& row : {Row{Command::EJECT, RollerPhase::kEjecting, -8.0},
+                         Row{Command::FEED, RollerPhase::kFeeding, 10.0}}) {
+    SCOPED_TRACE(static_cast<int>(row.command));
+    Rig intake{"intake"};
+    intake.Start();
+    intake.Drive(Command::INTAKE, 10ms);
+    ASSERT_EQ(intake.roller().phase(), RollerPhase::kIntaking);
+    ASSERT_DOUBLE_EQ(intake.Applied().demand, 6.0);
+    intake.Drive(row.command, 5ms);
+    EXPECT_EQ(intake.roller().phase(), row.phase);
+    EXPECT_EQ(intake.Applied().mode, Mode::kVoltage);
+    EXPECT_DOUBLE_EQ(intake.Applied().demand, row.volts);
+  }
+}
+
+// A timed run leaves only when its time is up (or enable is lost): asked
+// for a command that would drive the other way mid-run, it keeps its own
+// voltage.
+// REQ-SAFE-38
+TEST(RollerWithSensor, ATimedRunKeepsItsVoltageWhateverIsAsked) {
+  struct Row {
+    Command run;
+    Command then;
+    RollerPhase phase;
+    double volts;
+  };
+  for (const Row& row :
+       {Row{Command::EJECT, Command::INTAKE, RollerPhase::kEjecting, -8.0},
+        Row{Command::EJECT, Command::FEED, RollerPhase::kEjecting, -8.0},
+        Row{Command::FEED, Command::EJECT, RollerPhase::kFeeding, 10.0}}) {
+    SCOPED_TRACE(::testing::Message() << static_cast<int>(row.run) << " then "
+                                      << static_cast<int>(row.then));
+    Rig intake{"intake"};
+    intake.Start();
+    intake.Drive(row.run, 5ms);  // idle_runs: the run starts from kIdle
+    ASSERT_EQ(intake.roller().phase(), row.phase);
+    intake.Drive(row.then, 20ms);
+    EXPECT_EQ(intake.roller().phase(), row.phase);
+    EXPECT_EQ(intake.Applied().mode, Mode::kVoltage);
+    EXPECT_DOUBLE_EQ(intake.Applied().demand, row.volts);
+  }
 }
 
 // With idle_runs, an eject asked in kIdle runs once however long it is
@@ -927,6 +1002,67 @@ TEST(RollerWithSensor, UnknownCommandEnumFailsClosedToIdle) {
   EXPECT_EQ(intake.roller().phase(), RollerPhase::kIdle);
   EXPECT_FALSE(intake.roller().driving());
   EXPECT_EQ(intake.Applied().mode, Mode::kNeutral);
+}
+
+// sensor_debounce_us (20 ms) counts only time the node observed: each
+// reading adds the time since the last, at most two periods (10 ms). The
+// indexer's gate reads a piece for two ticks (5 ms counted), then the node
+// pauses: unseen, that reading ends and another begins. A 10 ms pause (two
+// periods) counts 10 ms: 15 ms on the reading back, still intaking, and a
+// piece on the next (20 ms). One tick more (15 ms) and a 60 ms stall count
+// 10 ms too: the piece is confirmed on the second reading back, never on one
+// reading after the stall, so the indexer keeps intake_v until then. A node
+// reading persistently every 15 ms after those two readings counts 15, then
+// 25 ms: a piece on its second late reading, so it still stops intaking on a
+// held piece (counted in full, 20 ms, the first would confirm it).
+// REQ-SAFE-38
+TEST(RollerWithSensor, PieceDebounceCountsOnlyObservedTime) {
+  for (const auto pause : {10ms, 15ms, 60ms}) {
+    SCOPED_TRACE(::testing::Message() << "pause " << pause.count() << " ms");
+    Rig indexer{"indexer"};
+    indexer.Sensor("gate", true);  // inverted: true reads empty
+    indexer.Start();
+    indexer.Drive(Command::INTAKE, 20ms);
+    ASSERT_EQ(indexer.roller().phase(), RollerPhase::kIntaking);
+    indexer.Sensor("gate", false);         // a piece, read from the next tick
+    indexer.Drive(Command::INTAKE, 15ms);  // two ticks read it
+    ASSERT_FALSE(indexer.roller().has_piece());
+    indexer.sim.pause("indexer", pause);
+    for (auto t = 0ms; t < pause; t += 5ms) {
+      if (t == 0ms) indexer.Sensor("gate", true);            // it ends, unseen
+      if (t + 10ms == pause) indexer.Sensor("gate", false);  // another
+      PublishTarget(indexer.sim, "indexer", "teleop",
+                    roller_test::Goal{Command::INTAKE});
+      indexer.sim.step(5ms);
+    }
+    EXPECT_FALSE(indexer.roller().has_piece()) << "on one reading back";
+    EXPECT_EQ(indexer.roller().phase(), RollerPhase::kIntaking);
+    EXPECT_EQ(indexer.Applied().mode, Mode::kVoltage);
+    EXPECT_DOUBLE_EQ(indexer.Applied().demand, 4.0);
+    indexer.Drive(Command::INTAKE, 5ms);
+    EXPECT_TRUE(indexer.roller().has_piece()) << "on the second reading back";
+    EXPECT_EQ(indexer.roller().phase(), RollerPhase::kHolding);
+  }
+  {
+    SCOPED_TRACE("readings persistently 15 ms apart");
+    Rig indexer{"indexer"};
+    indexer.Sensor("gate", true);
+    indexer.Start();
+    indexer.Sensor("gate", false);
+    indexer.Drive(Command::INTAKE, 15ms);  // two ticks read it
+    ASSERT_FALSE(indexer.roller().has_piece());
+    int readings = 0;
+    while (!indexer.roller().has_piece() && readings < 10) {
+      indexer.sim.pause("indexer", 15ms);
+      for (int i = 0; i < 3; ++i) {
+        PublishTarget(indexer.sim, "indexer", "teleop",
+                      roller_test::Goal{Command::INTAKE});
+        indexer.sim.step(5ms);
+      }
+      ++readings;
+    }
+    EXPECT_EQ(readings, 2) << "late readings until a piece";
+  }
 }
 
 }  // namespace

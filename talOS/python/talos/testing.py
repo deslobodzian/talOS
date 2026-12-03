@@ -296,7 +296,9 @@ class SimHardware:
     def ideal_motors(self, on=True):
         """Velocity/position/motion-magic requests are reached each period.
         Neutral decays velocity with tau=50 ms (brake) or 1 s (coast);
-        below 0.01 rps it stops. Voltage/duty-cycle drive is not modeled."""
+        below 0.01 rps it stops. Voltage/duty-cycle drive does not move
+        the motor; a voltage demand is reported as its applied voltage,
+        with or without ideal motors."""
         _abi.ok(lib.talos_sim_hardware_ideal_motors(self._handle, bool(on)))
 
     def set_motor(self, node, device, position, velocity,
@@ -364,8 +366,9 @@ class SimHardware:
         """A disconnected device reports connected False (a motor's sample
         is invalid) and reads 0; a motor's or CAN sensor's ages grow from
         the last state that read it connected, and a motor's limit bits
-        clear 50 ms after it, as on the RoboRIO (which counts the 50 ms
-        from the fault signal's last frame, so it can clear them sooner).
+        clear DiagnosticMaxAgeUs(status_hz) after it (50 ms at status_hz
+        >= 50), as on the RoboRIO (which counts that age from the fault
+        signal's last frame, so it can clear them sooner).
         Every device of `node` named `device`."""
         self._set(lib.talos_sim_hardware_set_connected, node, device,
                   bool(connected))

@@ -25,12 +25,9 @@ namespace talos::rio {
 
 class LoopConsole {
  public:
-  // RioLog kMessage indices (rate-limit keys) of its lines; Robot.cpp uses 1
-  // to 6, PhoenixBackend 0, 7, 8 and 16 to 31.
-  static constexpr uint16_t kCommandExpiryMessage = 9;
-  static constexpr uint16_t kConfigRefusedMessage = 10;
-  static constexpr uint16_t kWatchdogReportsDroppedMessage = 11;
-  static constexpr uint16_t kSocketWouldBlockMessage = 12;
+  // Its lines' RioLog kMessage indices (rate-limit keys) are RioMessage's
+  // (RioLog.h): kCommandExpiryMessage, kConfigRefusedMessage,
+  // kWatchdogReportsDroppedMessage and kSocketWouldBlockMessage.
 
   explicit LoopConsole(RioLog& log) : log_{log} {}
 

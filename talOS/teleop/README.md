@@ -51,8 +51,9 @@ launcher, `--describe-only` and the bundle's manifest check refuse the config
 before any node starts.
 
 Numeric assignments must be finite and representable by their destination
-fields. A nonfinite axis input or an axis output outside its destination field's
-finite range releases the subsystem's entire teleop lane.
+fields. A nonfinite axis in a Driver Station packet reads as 0
+(`Joystick::axis`), a neutral input; an axis output outside its destination
+field's finite range releases the subsystem's entire teleop lane.
 
 `while_held` contributes assignments only while the button is pressed or the
 selected POV matches its direction. `on_toggle` flips a latch on each rising

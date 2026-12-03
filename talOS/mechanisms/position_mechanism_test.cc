@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -212,8 +213,9 @@ struct PositionNode {
 // Start() puts the Driver Station in enabled teleop.
 template <class N = PositionNode>
 struct Rig {
-  explicit Rig(std::string_view subsystem)
-      : sim{Sim::FromToml(kRobotToml)},
+  explicit Rig(std::string_view subsystem,
+               std::string_view robot_toml = kRobotToml)
+      : sim{Sim::FromToml(robot_toml)},
         node{sim.add<N>(subsystem)},
         hw{sim},
         name{subsystem} {
@@ -262,8 +264,7 @@ struct Rig {
   std::string name;
 };
 
-// REQ-SAFE-01: a live goal drives the motor's motion-magic loop; the state
-// reflects it.
+// A live goal drives the motor's motion-magic loop; the state reflects it.
 // REQ-SAFE-36
 TEST(PositionMechanism, DrivesAtALiveLane) {
   Rig arm{"arm"};
@@ -321,7 +322,9 @@ TEST(PositionMechanism, DisconnectedFeedbackGoesNeutral) {
   EXPECT_FALSE(arm.mech().state().connected());
 }
 
-// REQ-SAFE-04
+// A non-finite goal or feedforward drives nothing: the mechanism never hands
+// it to the motor (the flush's own non-finite rule, REQ-SAFE-04, is proved in
+// talOS/devices).
 // REQ-SAFE-36
 TEST(PositionMechanism, NonFiniteDemandGoesNeutral) {
   Rig arm{"arm"};
@@ -509,7 +512,9 @@ TEST(PositionMechanism, RequestDoesNotCarryIntoTheNextTick) {
 // A request lasts one tick even where nothing else gates it: with
 // AllowUntargetedOutputs the devices flush does not neutralize a tick with no
 // target, so the mechanism alone must stop driving when the owner stops
-// asking (both set_goal() and hold()).
+// asking (both set_goal() and hold()). It then sets no motor output that
+// tick, and the tick's request carries the motor neutral.
+// REQ-SAFE-01
 // REQ-SAFE-36
 TEST(PositionMechanism, OneRequestDrivesOneTick) {
   struct OnceNode {
@@ -553,6 +558,7 @@ TEST(PositionMechanism, OneRequestDrivesOneTick) {
     EXPECT_FALSE(arm.mech().driving());
     EXPECT_EQ(arm.mech().phase(), PositionPhase::kReady);
     EXPECT_EQ(arm.Applied().mode, Mode::kNeutral);
+    EXPECT_EQ(arm.hw.motor_request("arm", "arm").mode, Mode::kNeutral);
   }
 }
 
@@ -729,6 +735,16 @@ can_id = 2
        "homing_v = 1.0\nhome_rot = 1.0\nhoming_timeout_us = 500000\n"
        "homing_stall_rps = 0.1\nhoming_stall_us = 50000\n"
        "home_margin_rot = 1.5\n"},
+      // The gain slot indexes the motor's three slots.
+      {"slot", ok + "slot = -1\n"},
+      {"slot", ok + "slot = 3\n"},
+      {"control", ok + "control = \"velocity\"\n"},
+      {"units_per_rot", ok + "units_per_rot = 0.0\n"},
+      {"wrap_rot", ok + "wrap_rot = -1.0\n"},
+      {"stall_velocity_rps", ok + "stall_velocity_rps = -0.1\n"},
+      {"stall_current_a", ok + "stall_current_a = -1.0\n"},
+      // A limit switch with another homing would never be read.
+      {"limit_switch", ok + "limit_switch = \"bottom\"\n"},
   };
   for (const auto& [key, table] : bad) expect_refused(key, toml(table));
   {  // home_margin_rot strictly below travel is accepted in either direction
@@ -896,6 +912,86 @@ TEST(PositionMechanism, StallHomingTreatsAFrameJumpAsANewPush) {
   hood.Drive(0.5, 150ms);  // three times homing_stall_us, under min push
   EXPECT_FALSE(hood.mech().homed());
   hood.ExpectHoming(-1.0);
+}
+
+// Stops the node's ticks for `pause` (Sim::pause: a stopped process, an
+// overrunning update()) while its producer republishes the teleop lane every
+// 5 ms. Runs `at(t)` before the step that starts `t` into the pause; the
+// node's first tick after it runs in the last step. Returns whether the
+// bridge (SimHardware's owner timeout, max(2 x 5 ms, 100 ms / 2) = 50 ms)
+// sent the motor neutral during the pause.
+template <class N, class F>
+bool PauseNode(Rig<N>& rig, std::chrono::milliseconds pause, double goal,
+               F at) {
+  rig.sim.pause(rig.name, pause);
+  bool saw_neutral = false;
+  for (auto t = 0ms; t < pause; t += 5ms) {
+    at(t);
+    PublishTarget(rig.sim, rig.name, "teleop",
+                  control::PositionTarget{goal, 0.0});
+    rig.sim.step(5ms);
+    if (t + 5ms < pause && rig.Applied().mode == Mode::kNeutral) {
+      saw_neutral = true;
+    }
+  }
+  return saw_neutral;
+}
+
+// A stall-homing push counts only time the node observed toward
+// homing_min_push_us. The hood is slow and loaded throughout, so only the
+// minimum push lets its stillness count, and the node pauses 95 ms after
+// the push's first tick. A pause of two periods (10 ms, one missed tick) is
+// observed: the hood homes when an unpaused push would, 250 ms after the
+// first tick (200 ms of push, then 50 ms still). One tick more (15 ms)
+// starts the push over at the first tick back (110 ms), so it homes 250 ms
+// after that, at 360 ms. A 250 ms stall, which the bridge's owner timeout
+// ended in neutral, starts it over too, and homing_timeout_us (500 ms,
+// counting the stall) faults before the new push could zero. Counted as
+// push, the stall would zero the hood 50 ms after it on a slow restart,
+// wherever that was.
+// REQ-SAFE-36
+TEST(PositionMechanism, StallHomingAfterANodeStallStartsANewPush) {
+  struct Row {
+    std::chrono::milliseconds pause;
+    bool bridge_neutralizes;
+    std::optional<std::chrono::milliseconds> homed_at;  // since the first tick
+  };
+  for (const Row& row : {Row{10ms, false, 250ms}, Row{15ms, false, 360ms},
+                         Row{250ms, true, std::nullopt}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "pause " << row.pause.count() << " ms");
+    Rig hood{"hood"};
+    hood.SetMotor(2.3, -0.02, 25.0);  // breaking away: slow, loaded
+    hood.Start();
+    hood.Drive(0.5, 5ms);  // the push's first tick
+    hood.ExpectHoming(-1.0);
+    const Time first_tick = hood.sim.now();
+    hood.Drive(0.5, 95ms);
+    hood.ExpectHoming(-1.0);
+    const bool neutral = PauseNode(hood, row.pause, 0.5, [&](auto t) {
+      if (t == 60ms) hood.SetMotor(2.3, 0.0, 0.0);  // neutral: at rest
+      if (t + 5ms == row.pause) hood.SetMotor(2.3, -0.02, 25.0);
+    });
+    EXPECT_EQ(neutral, row.bridge_neutralizes);
+    while (!hood.mech().homed() &&
+           hood.mech().fault() == PositionFault::kNone &&
+           hood.sim.now() - first_tick < 600ms) {
+      hood.Drive(0.5, 5ms);
+    }
+    const auto at_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        hood.sim.now() - first_tick);
+    if (row.homed_at) {
+      EXPECT_TRUE(hood.mech().homed())
+          << "fault " << static_cast<int>(hood.mech().fault());
+      EXPECT_EQ(at_ms, *row.homed_at);
+    } else {
+      EXPECT_FALSE(hood.mech().homed())
+          << "zeroed at 2.3, " << at_ms.count() << " ms after the first tick";
+      EXPECT_EQ(hood.mech().fault(), PositionFault::kHomingTimeout);
+      EXPECT_EQ(at_ms, 500ms);
+      hood.ExpectNeutral();
+    }
+  }
 }
 
 // Homing can succeed with no motion at all: a hood already resting on its
@@ -1127,16 +1223,14 @@ struct PhysicsRig {
 
 // Stall homing on the physics simulator's motor (sim_gateway --physics):
 // the hood's 1 V push runs it down into a hard stop 0.3 rot below where it
-// starts (the physics soft limit), where the winding model draws 1 V / R,
-// about 30 A on a Kraken X60, past its realistic 20 A homing_stall_current_a,
-// so it homes there well inside homing_timeout_us.
+// starts (the physics backend's [[simulation.hard_stops]]), where the winding
+// model draws 1 V / R, about 30 A on a Kraken X60, past its realistic 20 A
+// homing_stall_current_a, so it homes there well inside homing_timeout_us.
 // REQ-SAFE-36
 TEST(PositionMechanism, StallHomingCompletesOnThePhysicsMotor) {
   PhysicsRig hood{"hood"};
   ASSERT_EQ(hood.motor().motor_type.value, hardware::MotorType::kKrakenX60);
-  hood.motor().soft_limits = true;  // the physical stop
-  hood.motor().reverse_limit_rot = -0.3;
-  hood.motor().forward_limit_rot = 10.0;
+  hood.physics.SetHardStops({{.motor = "hood", .min_rot = -0.3}});
   hood.Configure();
   hood.rig.Start();
   for (int i = 0; i < 100 && !hood.rig.mech().homed(); ++i) hood.Tick(0.5);
@@ -1276,6 +1370,36 @@ TEST(PositionMechanism, DisableWhileSettlingEndsTheHomingRun) {
   EXPECT_EQ(carriage.Applied().mode, Mode::kMotionMagic);
 }
 
+// Homing ends the homing run: a device reset that drops the zero long after
+// (here 600 ms, past homing_timeout_us of 500 ms, enabled throughout) starts
+// a new run with its own timeout, so the carriage pushes home again rather
+// than faulting kHomingTimeout on its first homing tick.
+// REQ-SAFE-36
+TEST(PositionMechanism, LimitSwitchRehomesLongAfterHoming) {
+  Rig carriage{"carriage"};
+  carriage.SetMotor(1.0, -0.5);
+  carriage.hw.set_digital_input("carriage", "carriage_home", true);  // open
+  carriage.Start();
+  carriage.Drive(0.5, 30ms);
+  carriage.ExpectHoming(-1.0);
+  carriage.hw.set_digital_input("carriage", "carriage_home", false);
+  carriage.Drive(0.5, 30ms);  // the switch sets the frame while moving
+  carriage.SetMotor(1.0);     // at rest
+  carriage.Drive(0.5, 20ms);
+  ASSERT_TRUE(carriage.mech().homed());
+
+  carriage.SetMotor(1.5);  // 0.5 into its travel, the switch open
+  carriage.hw.set_digital_input("carriage", "carriage_home", true);
+  carriage.Drive(0.5, 600ms);
+  ASSERT_EQ(carriage.mech().phase(), PositionPhase::kAtGoal);
+
+  carriage.hw.reset_device("carriage", "carriage");
+  carriage.SetMotor(0.0, -0.5);  // the count restarts where it is
+  carriage.Drive(0.5, 30ms);
+  EXPECT_EQ(carriage.mech().fault(), PositionFault::kNone);
+  carriage.ExpectHoming(-1.0);
+}
+
 // Settling after limit-switch zeroing requires home_samples (2) consecutive
 // valid slow feedback readings: one slow reading, a fast reading breaking the
 // run, or a disconnected reading breaking the run leaves the mechanism unhomed
@@ -1339,6 +1463,139 @@ TEST(PositionMechanism,
   carriage.Drive(0.5, 5ms);  // reads 0.0 (slow #2)
   EXPECT_TRUE(carriage.mech().homed());
   EXPECT_EQ(carriage.Applied().mode, Mode::kMotionMagic);
+}
+
+// A CAN gap freezes the motor's velocity: the gateway repeats the last
+// sample with a growing age, valid until command_timeout_us, so a slow
+// reading taken just before the gap would count as rest on every tick of it
+// while the mechanism moves on. A settling reading counts only when its
+// velocity is at most RezeroAgeBound (two status periods, 10 ms at 200 Hz)
+// old at its State: a slow sample exactly that old settles the carriage, one
+// 1 us older never does however long it repeats, and a late reading breaks a
+// run of slow ones as an invalid one does.
+// REQ-SAFE-36
+TEST(PositionMechanism, LimitSwitchSettlingCountsOnlyRecentVelocitySamples) {
+  const auto zeroed_while_moving = [](Rig<>& carriage) {
+    carriage.SetMotor(1.0, -0.5);
+    carriage.hw.set_digital_input("carriage", "carriage_home", true);  // open
+    carriage.Start();
+    carriage.Drive(0.5, 30ms);
+    carriage.hw.set_digital_input("carriage", "carriage_home", false);
+    carriage.Drive(0.5, 30ms);  // the switch sets the frame while moving
+    ASSERT_EQ(carriage.mech().phase(), PositionPhase::kHoming);
+    ASSERT_FALSE(carriage.mech().homed());
+  };
+  struct Row {
+    std::uint32_t velocity_age_us;
+    bool homes;
+  };
+  for (const Row& row : {Row{10'000, true}, Row{10'001, false}}) {
+    SCOPED_TRACE(row.velocity_age_us);
+    Rig carriage{"carriage"};
+    zeroed_while_moving(carriage);
+    carriage.hw.set_motor("carriage", "carriage", 1.0, -0.02, 0,
+                          row.velocity_age_us);
+    carriage.Drive(0.5, 90ms);  // the same slow sample on every State
+    ASSERT_TRUE(carriage.mech().connected());
+    EXPECT_EQ(carriage.mech().homed(), row.homes);
+    if (!row.homes) carriage.ExpectNeutral();
+  }
+
+  // A late reading between two recent slow ones breaks the run (home_samples
+  // is 2), as an invalid one does.
+  Rig carriage{"carriage"};
+  zeroed_while_moving(carriage);
+  carriage.SetMotor(1.0, 0.0);
+  carriage.Drive(0.5, 5ms);  // reads -0.5; publishes 0.0
+  carriage.hw.set_motor("carriage", "carriage", 1.0, 0.0, 0, 50'000);
+  carriage.Drive(0.5, 5ms);  // reads 0.0 (slow #1); publishes the late one
+  carriage.SetMotor(1.0, 0.0);
+  carriage.Drive(0.5, 5ms);  // reads the late one (breaks the run)
+  carriage.Drive(0.5, 5ms);  // reads 0.0 (slow #1)
+  EXPECT_FALSE(carriage.mech().homed());
+  carriage.ExpectNeutral();
+  carriage.Drive(0.5, 5ms);  // reads 0.0 (slow #2)
+  EXPECT_TRUE(carriage.mech().homed());
+}
+
+// Settling dates a velocity sample by its acquisition, the State's
+// publication less the sample's age, not by when the node reads it. At
+// status_hz = 200 (RezeroAgeBound 10 ms) a sample acquired more than half a
+// status period (2.5 ms) after the last distinct one is new; at or under it,
+// the same sample. A 4 ms node reads the 5 ms States at drain delays of 0 to
+// 4 ms, which shift by 1 ms per 25 ms, so the frozen spells below meet every
+// phase. With home_samples = 2:
+//   - one slow sample repeated on three States (ages 0, 5 and 10 ms, read at
+//     varying delays, one State twice) is one reading: never homed;
+//   - two slow samples acquired 2.5 ms apart are one reading: never homed;
+//   - two acquired 2.501 ms apart are two: homed.
+// REQ-SAFE-36
+TEST(PositionMechanism, LimitSwitchSettlingDatesASampleByItsAcquisition) {
+  constexpr const char* kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+status_hz = 200.0
+
+[subsystems.carriage]
+period_us = 4000
+[subsystems.carriage.motors.carriage]
+can_id = 11
+[subsystems.carriage.digital_inputs.carriage_home]
+dio = 1
+[subsystems.carriage.carriage]
+tolerance_rot = 0.01
+min_rot = 0.0
+max_rot = 2.0
+homing = "limit_switch"
+limit_switch = "carriage_home"
+homing_v = -1.0
+home_samples = 2
+home_margin_rot = 0.2
+homing_timeout_us = 500000
+homing_stall_rps = 0.05
+homing_stall_us = 200000
+)";
+  Rig carriage{"carriage", kToml};
+  // One State per call: SimHardware publishes it in this 5 ms step, and the
+  // 4 ms node reads it at least once before the next.
+  const auto state = [&](double velocity_rps, std::uint32_t velocity_age_us) {
+    carriage.hw.set_motor("carriage", "carriage", 1.0, velocity_rps, 0,
+                          velocity_age_us);
+    carriage.Drive(0.5, 5ms);
+  };
+  carriage.SetMotor(1.0, -0.5);
+  carriage.hw.set_digital_input("carriage", "carriage_home", true);  // open
+  carriage.Start();
+  carriage.Drive(0.5, 30ms);
+  carriage.hw.set_digital_input("carriage", "carriage_home", false);
+  carriage.Drive(0.5, 30ms);  // the switch sets the frame while moving
+  ASSERT_EQ(carriage.mech().phase(), PositionPhase::kHoming);
+  ASSERT_FALSE(carriage.mech().homed());
+
+  for (int spell = 0; spell < 4; ++spell) {
+    SCOPED_TRACE("frozen spell " + std::to_string(spell));
+    for (const std::uint32_t age_us : {0U, 5'000U, 10'000U}) {
+      state(-0.02, age_us);
+    }
+    state(-0.5, 0);
+    state(-0.5, 0);
+    EXPECT_FALSE(carriage.mech().homed()) << "a frozen sample counted twice";
+    carriage.ExpectNeutral();
+  }
+
+  state(-0.02, 0);
+  state(-0.02, 2'500);  // acquired 2.5 ms after the last: the same sample
+  state(-0.5, 0);
+  state(-0.5, 0);
+  EXPECT_FALSE(carriage.mech().homed()) << "2.5 ms apart counted twice";
+  carriage.ExpectNeutral();
+
+  state(-0.02, 0);
+  state(-0.02, 2'499);  // acquired 2.501 ms after the last: a new sample
+  state(-0.5, 0);
+  state(-0.5, 0);
+  EXPECT_TRUE(carriage.mech().homed()) << "2.501 ms apart counted once";
 }
 
 // Settling gets its own homing_timeout_us counted from the first live tick
@@ -1457,6 +1714,58 @@ TEST(PositionMechanism, LimitSwitchHomingUpwardAndAStuckSwitch) {
   top.ExpectNeutral();
 }
 
+// The stuck-switch margin is strict: a switch closed exactly home_margin_rot
+// (0.25, exact in binary) into the travel is fine, and one closed the next
+// representable position further in is stuck. The top homes at raw 5.0
+// (home_rot 2.0), so raw 4.75 is exactly 0.25 below home.
+// REQ-SAFE-36
+TEST(PositionMechanism, StuckSwitchMarginIsStrict) {
+  constexpr const char* kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.top.motors.top]
+can_id = 10
+[subsystems.top.digital_inputs.top_switch]
+dio = 0
+[subsystems.top.top]
+tolerance_rot = 0.01
+min_rot = 0.0
+max_rot = 2.0
+homing = "limit_switch"
+limit_switch = "top_switch"
+limit_switch_closed_reads = true
+homing_v = 1.0
+home_rot = 2.0
+home_samples = 2
+home_margin_rot = 0.25
+homing_timeout_us = 500000
+homing_stall_rps = 0.05
+homing_stall_us = 200000
+)";
+  for (const double raw_rot : {4.75, std::nextafter(4.75, 0.0)}) {
+    const bool stuck = raw_rot < 4.75;
+    SCOPED_TRACE(stuck ? "past the margin" : "at the margin");
+    Rig top{"top", kToml};
+    top.SetMotor(5.0);
+    top.hw.set_digital_input("top", "top_switch", true);  // closed
+    top.Start();
+    top.Drive(1.0, 20ms);
+    ASSERT_TRUE(top.mech().homed());
+    top.SetMotor(raw_rot);  // the switch still closed
+    top.Drive(1.0, 20ms);
+    if (stuck) {
+      EXPECT_EQ(top.mech().fault(), PositionFault::kSwitchStuck);
+      top.ExpectNeutral();
+    } else {
+      EXPECT_DOUBLE_EQ(top.mech().position_rot(), 1.75);
+      EXPECT_EQ(top.mech().fault(), PositionFault::kNone);
+      EXPECT_EQ(top.Applied().mode, Mode::kMotionMagic);
+    }
+  }
+}
+
 // A switch reading counts only while its sample is valid
 // (DigitalInput::connected()). An input that stops answering, or a gateway
 // still configuring, sends an invalid sample; SimHardware's reads false,
@@ -1538,23 +1847,74 @@ TEST(PositionMechanism, AbsoluteHomingFollowsTheCancoderAcrossAReset) {
   EXPECT_NEAR(wrist.Applied().demand, 1.0, 1e-9);
 }
 
+// The CANcoder's reading scales by absolute_rot_per_sensor_rot into the
+// frame: sensor * ratio + absolute_offset_rot. A wrist geared so its
+// CANcoder turns twice per wrist turn (ratio 0.5) reading 0.1 is at
+// 0.1 * 0.5 + 0.25 = 0.30; one whose CANcoder turns the other way, 1.5 wrist
+// turns per sensor turn (ratio -1.5), is at 0.1 * -1.5 + 0.25 = 0.10. The
+// motor reads raw 5.0 there, so a goal of 0.35 is raw 5.0 + 0.35 - frame.
+// REQ-SAFE-36
+TEST(PositionMechanism, AbsoluteHomingScalesTheCancoderIntoTheFrame) {
+  struct Row {
+    const char* ratio;
+    const char* travel;  // min_rot, max_rot, absolute_margin_rot
+    double frame_rot;
+  };
+  for (const Row& row : {
+           Row{"0.5",
+               "min_rot = 0.05\nmax_rot = 0.45\nabsolute_margin_rot = 0.02",
+               0.30},
+           Row{"-1.5",
+               "min_rot = 0.0\nmax_rot = 0.5\nabsolute_margin_rot = 0.05",
+               0.10},
+       }) {
+    SCOPED_TRACE(row.ratio);
+    const std::string toml = std::string{R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.wrist.motors.wrist]
+can_id = 8
+[subsystems.wrist.sensors.angle]
+type = "CANcoder"
+can_id = 9
+[subsystems.wrist.wrist]
+tolerance_rot = 0.01
+homing = "absolute"
+absolute_sensor = "angle"
+absolute_offset_rot = 0.25
+absolute_rot_per_sensor_rot = )"} +
+                             row.ratio + "\n" + row.travel + "\n";
+    Rig wrist{"wrist", toml};
+    wrist.SetMotor(5.0);
+    wrist.hw.set_cancoder("wrist", "angle", 0.1, 0.0);
+    wrist.Start();
+    wrist.Drive(0.35, 20ms);
+    ASSERT_TRUE(wrist.mech().homed());
+    EXPECT_NEAR(wrist.mech().position_rot(), row.frame_rot, 1e-9);
+    EXPECT_EQ(wrist.Applied().mode, Mode::kMotionMagic);
+    EXPECT_NEAR(wrist.Applied().demand, 5.0 + 0.35 - row.frame_rot, 1e-9);
+  }
+}
+
 // REQ-SAFE-05: absolute homing pairs the motor's position with the
 // CANcoder's, so it takes the frame only from samples acquired within
-// RezeroAgeBound (10 ms at 200 Hz) of each other. With the CANcoder 30 ms
-// behind (late, yet valid at the gateway) a wrist turning at 1 rot/s would
-// take a frame 0.03 rot off: it stays unhomed and neutral, and homes once
-// the samples line up.
+// RezeroAgeBound (10 ms at 200 Hz) of each other, that bound included. With
+// the CANcoder 10.001 ms behind the motor (late, yet valid at the gateway) a
+// wrist turning at 1 rot/s would take a frame 0.01 rot off: it stays unhomed
+// and neutral, and homes once the samples are 10 ms apart.
 // REQ-SAFE-36
 TEST(PositionMechanism, AbsoluteHomingWaitsForAlignedSamples) {
   Rig wrist{"wrist"};
   wrist.SetMotor(5.0, 1.0);
-  wrist.hw.set_cancoder("wrist", "angle", 0.1, 1.0, 30'000, 0);
+  wrist.hw.set_cancoder("wrist", "angle", 0.1, 1.0, 10'001, 0);
   wrist.Start();
   wrist.Drive(0.35, 80ms);  // the bridge's clock mapping converges in it
   EXPECT_EQ(wrist.mech().phase(), PositionPhase::kUnhomed);
   wrist.ExpectNeutral();
 
-  wrist.hw.set_cancoder("wrist", "angle", 0.1, 1.0, 4'000, 0);
+  wrist.hw.set_cancoder("wrist", "angle", 0.1, 1.0, 10'000, 0);
   wrist.Drive(0.35, 20ms);
   EXPECT_TRUE(wrist.mech().homed());
   EXPECT_NEAR(wrist.mech().position_rot(), 0.35, 1e-9);
@@ -1679,6 +2039,34 @@ TEST(PositionMechanism, MoveTimeoutFaults) {
   lift.ExpectNeutral();
 }
 
+// A fault drives nothing from the tick that raises it: kStall and
+// kMoveTimeout are found after the tick's goal went to the motor, and the
+// request that tick flushes is neutral, not one more push at the goal.
+// REQ-SAFE-36
+TEST(PositionMechanism, TheFaultingTickSendsNeutral) {
+  struct Case {
+    const char* name;
+    double velocity_rps;  // 0: stalls after 200 ms; 1: times out after 1 s
+    PositionFault fault;
+  };
+  for (const Case& c :
+       {Case{"stall", 0.0, PositionFault::kStall},
+        Case{"move timeout", 1.0, PositionFault::kMoveTimeout}}) {
+    SCOPED_TRACE(c.name);
+    Rig lift{"lift"};
+    lift.SetMotor(0.2, c.velocity_rps);
+    lift.Start();
+    for (int tick = 0; tick < 300; ++tick) {
+      lift.Drive(1.5, 5ms);
+      if (lift.mech().fault() != PositionFault::kNone) break;
+      ASSERT_EQ(lift.hw.motor_request("lift", "lift").mode, Mode::kMotionMagic)
+          << "tick " << tick;
+    }
+    ASSERT_EQ(lift.mech().fault(), c.fault);
+    EXPECT_EQ(lift.hw.motor_request("lift", "lift").mode, Mode::kNeutral);
+  }
+}
+
 // Holding at goal (via set_goal() or hold()) past move_timeout_us refreshes the
 // move timer while in tolerance: a bump past tolerance_rot does not fault on
 // the perturbation tick, recovers if returned within move_timeout_us, and still
@@ -1762,6 +2150,116 @@ TEST(PositionMechanism, ArmGravityFollowsTheCosine) {
   EXPECT_NEAR(ff_at(-0.25), 0.0, 1e-9);
 }
 
+// Mechanisms whose parameters differ from the defaults: an arm level at
+// 0.25 rot (gravity_zero_rot) on gain slot 1, a pivot on plain position
+// control in slot 2, and a hoist that stalls only at 20 A or more.
+constexpr const char* kParamsToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.tilt.motors.tilt]
+can_id = 1
+feedback = "RemoteCANcoder"
+feedback_sensor = "tilt_cc"
+position_frame = "absolute"
+[subsystems.tilt.sensors.tilt_cc]
+type = "CANcoder"
+can_id = 2
+[subsystems.tilt.tilt]
+tolerance_rot = 0.01
+gravity = "arm"
+gravity_v = 1.0
+gravity_zero_rot = 0.25
+slot = 1
+
+[subsystems.pivot.motors.pivot]
+can_id = 3
+feedback = "RemoteCANcoder"
+feedback_sensor = "pivot_cc"
+position_frame = "absolute"
+[subsystems.pivot.sensors.pivot_cc]
+type = "CANcoder"
+can_id = 4
+[subsystems.pivot.pivot]
+tolerance_rot = 0.01
+control = "position"
+slot = 2
+
+[subsystems.hoist.motors.hoist]
+can_id = 5
+feedback = "RemoteCANcoder"
+feedback_sensor = "hoist_cc"
+position_frame = "absolute"
+[subsystems.hoist.sensors.hoist_cc]
+type = "CANcoder"
+can_id = 6
+[subsystems.hoist.hoist]
+tolerance_rot = 0.05
+stall_time_us = 200000
+stall_velocity_rps = 0.05
+stall_current_a = 20.0
+)";
+
+// gravity_zero_rot is where the arm is level with gravity_v up: the
+// feedforward is gravity_v * cos(2 pi (position - gravity_zero_rot)), so
+// with gravity_zero_rot = 0.25 it is +1 at 0.25, 0 at 0.0 and 0.5, and -1 at
+// 0.75.
+// REQ-DEV-48
+TEST(PositionMechanism, ArmGravityCountsFromGravityZero) {
+  Rig tilt{"tilt", kParamsToml};
+  tilt.Start();
+  const auto ff_at = [&](double position_rot) {
+    tilt.SetMotor(position_rot);
+    tilt.Drive(position_rot, 20ms);
+    EXPECT_EQ(tilt.Applied().mode, Mode::kMotionMagic);
+    return tilt.Applied().feedforward_v;
+  };
+  EXPECT_NEAR(ff_at(0.25), 1.0, 1e-9);
+  EXPECT_NEAR(ff_at(0.0), 0.0, 1e-9);
+  EXPECT_NEAR(ff_at(0.5), 0.0, 1e-9);
+  EXPECT_NEAR(ff_at(0.75), -1.0, 1e-9);
+}
+
+// The configured gain slot goes out with every request, for motion magic
+// and plain position control alike.
+// REQ-DEV-48
+TEST(PositionMechanism, RequestsCarryTheConfiguredSlot) {
+  Rig tilt{"tilt", kParamsToml};
+  tilt.Start();
+  tilt.Drive(0.2, 20ms);
+  EXPECT_EQ(tilt.Applied().mode, Mode::kMotionMagic);
+  EXPECT_EQ(tilt.Applied().slot, 1);
+
+  Rig pivot{"pivot", kParamsToml};
+  pivot.Start();
+  pivot.Drive(0.2, 20ms);
+  EXPECT_EQ(pivot.Applied().mode, Mode::kPosition);
+  EXPECT_EQ(pivot.Applied().slot, 2);
+}
+
+// A stall needs stator current at or above stall_current_a: a hoist short of
+// its goal and not moving faults after stall_time_us at 20 A, and never at
+// 19.9 A (the State carries current in tenths of an amp, so 19.9 is the
+// largest current below 20 that reaches the node).
+// REQ-SAFE-36
+TEST(PositionMechanism, StallNeedsStallCurrent) {
+  for (const double current_a : {19.9, 20.0}) {
+    SCOPED_TRACE(current_a);
+    Rig hoist{"hoist", kParamsToml};
+    hoist.SetMotor(0.0, 0.0, current_a);
+    hoist.Start();
+    hoist.Drive(1.0, 300ms);
+    if (current_a < 20.0) {
+      EXPECT_EQ(hoist.mech().fault(), PositionFault::kNone);
+      EXPECT_EQ(hoist.Applied().mode, Mode::kMotionMagic);
+    } else {
+      EXPECT_EQ(hoist.mech().fault(), PositionFault::kStall);
+      hoist.ExpectNeutral();
+    }
+  }
+}
+
 // With wrap_rot a turret goes to the equivalent of the goal nearest where it
 // is, inside its limits.
 // REQ-SAFE-36
@@ -1815,6 +2313,7 @@ TEST(PositionMechanism, TurretWrapClampsUnreachableGoalToNearestStop) {
 
 // at_goal needs at_goal_debounce_us of continuous tolerance, and leaves at
 // once.
+// REQ-DEV-48
 TEST(PositionMechanism, AtGoalDebounceEdges) {
   Rig lift{"lift"};
   lift.Start();
@@ -1830,8 +2329,153 @@ TEST(PositionMechanism, AtGoalDebounceEdges) {
   EXPECT_EQ(lift.mech().phase(), PositionPhase::kMoving);
 }
 
+// at_goal_debounce_us (30 ms) counts only time the node observed: each tick
+// adds the time since the last, at most two periods (10 ms). The lift starts
+// in tolerance (1.04, rising at 2 rot/s; ticks 5 ms apart from its goal's
+// first tick count 0, 5, 10, 15 ms), then the node pauses. Unseen, it
+// overshoots to 1.2 and falls back through tolerance (1.03, falling). A
+// 10 ms pause (two periods) counts 10 ms: 25 ms on the tick back, at goal
+// on the next (30 ms). One tick more (15 ms) and a 100 ms stall, which the
+// bridge ended in neutral, count 10 ms too: at goal on the second tick
+// back, not on one sample after the stall. A node ticking persistently
+// every 15 ms counts 0, 10, 20, 30 ms: at goal on its fourth tick in
+// tolerance, 45 ms after the first.
+// REQ-SAFE-36
+// REQ-DEV-48
+TEST(PositionMechanism, AtGoalDebounceCountsOnlyObservedTime) {
+  struct Row {
+    std::chrono::milliseconds pause;
+    bool bridge_neutralizes;
+  };
+  for (const Row& row :
+       {Row{10ms, false}, Row{15ms, false}, Row{100ms, true}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "pause " << row.pause.count() << " ms");
+    Rig lift{"lift"};
+    lift.SetMotor(1.04, 2.0);  // in tolerance, overshooting
+    lift.Start();
+    lift.Drive(1.0, 20ms);
+    ASSERT_EQ(lift.mech().phase(), PositionPhase::kMoving);
+    const bool neutral = PauseNode(lift, row.pause, 1.0, [&](auto t) {
+      if (t == 0ms) lift.SetMotor(1.2, 2.0);  // out of tolerance, unseen
+      if (t + 10ms == row.pause) lift.SetMotor(1.03, -2.0);  // falling back
+    });
+    EXPECT_EQ(neutral, row.bridge_neutralizes);
+    ASSERT_DOUBLE_EQ(lift.mech().position_rot(), 1.03);
+    EXPECT_FALSE(lift.mech().at_goal()) << "at goal on the first tick back";
+    lift.Drive(1.0, 5ms);
+    EXPECT_TRUE(lift.mech().at_goal()) << "the second tick back";
+  }
+  {
+    SCOPED_TRACE("ticks persistently 15 ms apart");
+    Rig lift{"lift"};
+    lift.SetMotor(1.04);
+    lift.Start();
+    lift.Drive(1.0, 5ms);  // the first tick in tolerance
+    int ticks = 1;
+    while (!lift.mech().at_goal() && ticks < 10) {
+      EXPECT_FALSE(PauseNode(lift, 15ms, 1.0, [](auto) {}));
+      ++ticks;
+    }
+    EXPECT_EQ(ticks, 4) << "ticks in tolerance until at goal";
+  }
+}
+
+// at_goal's tolerance includes its bound: a lift exactly tolerance_rot (0.05)
+// from its goal of 0 is at goal after the debounce, on either side, and one
+// representable position further is not.
+// REQ-DEV-48
+TEST(PositionMechanism, AtGoalToleranceIncludesItsBound) {
+  const double past = std::nextafter(0.05, 1.0);
+  for (const double position_rot : {0.05, -0.05, past, -past}) {
+    SCOPED_TRACE(position_rot);
+    Rig lift{"lift"};
+    lift.SetMotor(position_rot);
+    lift.Start();
+    lift.Drive(0.0, 50ms);  // past at_goal_debounce_us (30 ms)
+    ASSERT_EQ(lift.mech().position_rot(), position_rot);
+    EXPECT_EQ(lift.mech().at_goal(), std::abs(position_rot) <= 0.05);
+    EXPECT_EQ(lift.mech().fault(), PositionFault::kNone);
+  }
+}
+
+// A goal more than tolerance_rot from the goal that started the current move
+// is a new move: the move timer (move_timeout_us, 1 s) and the at-goal
+// debounce (at_goal_debounce_us, 30 ms) start over. A goal that moves within
+// tolerance_rot of it (a turret tracking a target) is the same move, and
+// restarts neither. Ticks count from the first tick of each goal sequence, 5
+// ms apart, the lift's feedback constant throughout:
+//   - in tolerance at 1.04 of goals alternating 1.0 and 1.03: at goal on
+//     tick 6 (30 ms);
+//   - goal 1.0 for ticks 0 to 3, then 1.08 (0.08 from 1.0, the lift still in
+//     tolerance): at goal on tick 4 + 6 = 10, not 6;
+//   - short of goals alternating 1.5 and 1.53, moving (no stall): kMoveTimeout
+//     on tick 200 (1 s);
+//   - 180 ticks (900 ms) toward 1.5, then 2.5: kMoveTimeout on tick 180 + 200,
+//     not 200.
+// REQ-SAFE-36
+TEST(PositionMechanism, AGoalBeyondToleranceStartsANewMove) {
+  // The first tick, counted from 0, on which `done` holds, driving goal(i) on
+  // tick i; -1 if not within `ticks`.
+  const auto first_tick = [](Rig<>& lift, auto goal, auto done, int ticks) {
+    for (int i = 0; i < ticks; ++i) {
+      PublishTarget(lift.sim, "lift", "teleop",
+                    control::PositionTarget{goal(i), 0.0});
+      lift.sim.step(5ms);
+      if (done()) return i;
+    }
+    return -1;
+  };
+  {
+    SCOPED_TRACE("a goal moving within tolerance");
+    Rig lift{"lift"};
+    lift.SetMotor(1.04);
+    lift.Start();
+    EXPECT_EQ(first_tick(
+                  lift, [](int i) { return i % 2 == 0 ? 1.0 : 1.03; },
+                  [&] { return lift.mech().at_goal(); }, 40),
+              6);
+  }
+  {
+    SCOPED_TRACE("a goal beyond tolerance mid-debounce");
+    Rig lift{"lift"};
+    lift.SetMotor(1.04);
+    lift.Start();
+    EXPECT_EQ(first_tick(
+                  lift, [](int i) { return i < 4 ? 1.0 : 1.08; },
+                  [&] { return lift.mech().at_goal(); }, 40),
+              10);
+  }
+  {
+    SCOPED_TRACE("a timed-out goal moving within tolerance");
+    Rig lift{"lift"};
+    lift.SetMotor(0.2, 1.0);
+    lift.Start();
+    EXPECT_EQ(
+        first_tick(
+            lift, [](int i) { return i % 2 == 0 ? 1.5 : 1.53; },
+            [&] { return lift.mech().fault() != PositionFault::kNone; }, 400),
+        200);
+    EXPECT_EQ(lift.mech().fault(), PositionFault::kMoveTimeout);
+  }
+  {
+    SCOPED_TRACE("a new goal after 900 ms of the last");
+    Rig lift{"lift"};
+    lift.SetMotor(0.2, 1.0);
+    lift.Start();
+    EXPECT_EQ(
+        first_tick(
+            lift, [](int i) { return i < 180 ? 1.5 : 2.5; },
+            [&] { return lift.mech().fault() != PositionFault::kNone; }, 600),
+        380);
+    EXPECT_EQ(lift.mech().fault(), PositionFault::kMoveTimeout);
+  }
+}
+
 // hold() keeps the position it had when the hold began, not where the
-// mechanism drifts to; a new hold starts from the new position.
+// mechanism drifts to; a new hold starts from the new position, whether the
+// last one ended in neutral or in a goal (a hold after a move holds where the
+// move left the arm, never where the earlier hold was).
 // REQ-SAFE-36
 TEST(PositionMechanism, HoldLatchesThePositionAtTheStart) {
   Rig arm{"arm"};
@@ -1847,6 +2491,193 @@ TEST(PositionMechanism, HoldLatchesThePositionAtTheStart) {
   arm.ExpectNeutral();
   arm.Drive(9.0, 20ms);
   EXPECT_DOUBLE_EQ(arm.Applied().demand, 0.32);
+
+  // Hold, a goal, hold again: every tick live, none neutral.
+  arm.node.hold_mode = false;
+  arm.SetMotor(0.6);
+  arm.Drive(0.6, 20ms);
+  ASSERT_EQ(arm.Applied().mode, Mode::kMotionMagic);
+  ASSERT_DOUBLE_EQ(arm.Applied().demand, 0.6);
+  arm.node.hold_mode = true;
+  arm.Drive(9.0, 20ms);
+  EXPECT_EQ(arm.Applied().mode, Mode::kMotionMagic);
+  EXPECT_DOUBLE_EQ(arm.Applied().demand, 0.6) << "held the earlier hold's";
+}
+
+// A hold latched before a node stall is a position the node saw; what the
+// arm did during the stall it did not see. Only a gap longer than the
+// node's owner timeout (50 ms: a 5 ms period under a 100 ms command
+// timeout) lets the bridge send the arm neutral, so only after one does the
+// first tick back hold where the arm is, when that is more than
+// tolerance_rot (0.01) from the latch, as a hold after a neutral spell
+// does, rather than driving it back to where it was; within tolerance it
+// keeps the latch. Through a shorter gap the bridge held the arm, so the
+// latch stands however far the arm reads from it. The arm holds 0.3, then
+// reads `arm_rot` on the first tick after a pause of `pause`: 10 ms (two
+// periods), 45 ms and 50 ms (exactly the owner timeout) keep the latch;
+// 55 ms (one tick past it) re-latches; a 150 ms stall, which the bridge
+// ended in neutral, re-latches and holds there on the ticks after.
+// REQ-SAFE-36
+TEST(PositionMechanism, HoldAfterANodeStallHoldsWhereTheArmIs) {
+  struct Row {
+    std::chrono::milliseconds pause;
+    double arm_rot;
+    bool bridge_neutralizes;
+    double held_rot;
+  };
+  for (const Row& row :
+       {Row{10ms, 0.2, false, 0.3}, Row{45ms, 0.2, false, 0.3},
+        Row{50ms, 0.2, false, 0.3}, Row{55ms, 0.2, false, 0.2},
+        Row{55ms, 0.295, false, 0.3}, Row{150ms, 0.2, true, 0.2}}) {
+    SCOPED_TRACE(::testing::Message() << "pause " << row.pause.count()
+                                      << " ms, arm at " << row.arm_rot);
+    Rig arm{"arm"};
+    arm.node.hold_mode = true;
+    arm.SetMotor(0.3);
+    arm.Start();
+    arm.Drive(9.0, 20ms);
+    ASSERT_DOUBLE_EQ(arm.Applied().demand, 0.3);
+    const bool neutral = PauseNode(arm, row.pause, 9.0, [&](auto t) {
+      if (t == 0ms) arm.SetMotor(row.arm_rot);
+    });
+    EXPECT_EQ(neutral, row.bridge_neutralizes);
+    EXPECT_EQ(arm.Applied().mode, Mode::kMotionMagic);
+    EXPECT_DOUBLE_EQ(arm.Applied().demand, row.held_rot)
+        << "first tick back, arm at " << arm.mech().position_rot();
+    arm.Drive(9.0, 10ms);
+    EXPECT_DOUBLE_EQ(arm.Applied().demand, row.held_rot) << "two ticks later";
+  }
+}
+
+// A node whose ticks land persistently 45 ms apart, past two periods but
+// within its 50 ms owner timeout, as an overrunning node's do, is held by
+// the bridge throughout. Its hold keeps the latch although the arm sits
+// 0.02 rot below the demand, twice tolerance_rot (gravity against a
+// position hold with no integral term): re-latching where the arm reads on
+// each tick would walk the latch, and the arm with it, down its travel by
+// that error every tick.
+// REQ-SAFE-36
+TEST(PositionMechanism, HoldUnderPersistentTickGapsKeepsItsLatch) {
+  constexpr double kHoldErrorRot = 0.02;
+  Rig arm{"arm"};
+  arm.node.hold_mode = true;
+  arm.SetMotor(0.3);
+  arm.Start();
+  arm.Drive(9.0, 20ms);
+  ASSERT_DOUBLE_EQ(arm.Applied().demand, 0.3);
+  for (int tick = 0; tick < 100; ++tick) {
+    const double sagged_rot = arm.Applied().demand - kHoldErrorRot;
+    EXPECT_FALSE(PauseNode(arm, 45ms, 9.0, [&](auto t) {
+      if (t == 0ms) arm.SetMotor(sagged_rot);
+    }));
+    ASSERT_DOUBLE_EQ(arm.Applied().demand, 0.3) << "tick " << tick;
+  }
+}
+
+// Ticks that land persistently 60 ms apart, past the 50 ms owner timeout,
+// end every gap in the bridge's neutral, so the hold is taken again where
+// the turret reads whenever that is more than tolerance_rot (0.01) from
+// the latch: with the turret 0.03 short of its demand on each tick back
+// (steady-state error plus sag), the latch walks by 0.03 a tick, the way
+// it sags, and stops at min_rot (-0.75). It never holds past where the
+// turret reads nor outside the travel. A stated limit (README.md, hold()).
+// REQ-SAFE-36
+TEST(PositionMechanism,
+     HoldUnderPersistentGapsPastTheOwnerTimeoutWalksByItsError) {
+  constexpr double kHoldErrorRot = 0.03;
+  constexpr double kMinRot = -0.75;
+  Rig turret{"turret"};
+  turret.node.hold_mode = true;
+  turret.SetMotor(-0.6);
+  turret.Start();
+  turret.Drive(0.0, 20ms);
+  ASSERT_DOUBLE_EQ(turret.Applied().demand, -0.6);
+  for (int tick = 0; tick < 10; ++tick) {
+    SCOPED_TRACE(::testing::Message() << "tick " << tick);
+    const double reads_rot = turret.Applied().demand - kHoldErrorRot;
+    EXPECT_TRUE(PauseNode(turret, 60ms, 0.0, [&](auto t) {
+      if (t == 0ms) turret.SetMotor(reads_rot);
+    }));
+    ASSERT_EQ(turret.Applied().mode, Mode::kMotionMagic);
+    EXPECT_DOUBLE_EQ(turret.Applied().demand, std::max(reads_rot, kMinRot));
+  }
+  EXPECT_DOUBLE_EQ(turret.Applied().demand, kMinRot);
+}
+
+// Pins a stated limit that an output-interruption rule would flip
+// (README.md, hold(): the hold does not see a gateway neutral). States are
+// lost for 70 ms, so the arm's requests keep observing the last delivered
+// one, t0, while it is under command_timeout_us old and the robot reads
+// enabled; the arm then pauses 45 ms, within its 50 ms owner timeout. The
+// gateway neutralizes every output when the command's observation is
+// 100 ms old, at t0 + 100 ms, inside the pause, and the arm sags to 0.2.
+// The tick back is no gap past the owner timeout, so the hold keeps its
+// latch and drives the arm back to 0.3.
+// REQ-SAFE-36
+TEST(PositionMechanism, StatedLimitHoldDrivesBackAfterAGatewayNeutralInAGap) {
+  Rig arm{"arm"};
+  arm.node.hold_mode = true;
+  arm.SetMotor(0.3);
+  arm.Start();
+  arm.Drive(9.0, 20ms);
+  ASSERT_DOUBLE_EQ(arm.Applied().demand, 0.3);
+  arm.hw.lose_states(14);
+  arm.Drive(9.0, 60ms);
+  ASSERT_TRUE(robot_enabled(arm.sim.node("arm")));
+  ASSERT_EQ(arm.Applied().mode, Mode::kMotionMagic);
+  EXPECT_TRUE(PauseNode(arm, 45ms, 9.0, [&](auto t) {
+    if (t == 35ms) arm.SetMotor(0.2);  // from the neutral on
+  }));
+  arm.Drive(9.0, 10ms);
+  EXPECT_DOUBLE_EQ(arm.mech().position_rot(), 0.2);
+  EXPECT_EQ(arm.Applied().mode, Mode::kMotionMagic);
+  EXPECT_DOUBLE_EQ(arm.Applied().demand, 0.3) << "the latch, not the arm";
+}
+
+// Pins a stated limit that an output-interruption rule would flip
+// (README.md, hold(): another owner's stale observation). arm and lift both
+// hold; States are lost for 70 ms, and lift pauses within its owner
+// timeout right after a request that observed the last delivered State,
+// t0, so the bridge keeps it merged. The gateway neutralizes every output
+// at t0 + 100 ms, the arm's included, though the arm never missed a tick;
+// it sags to 0.2, and its hold, which saw no gap, drives it back to 0.3.
+// REQ-SAFE-36
+TEST(PositionMechanism, StatedLimitHoldDrivesBackAfterAnotherOwnersNeutral) {
+  Sim sim = Sim::FromToml(kRobotToml);
+  auto& arm = sim.add<PositionNode>("arm");
+  auto& lift = sim.add<PositionNode>("lift");
+  SimHardware hw{sim};
+  hw.enable();
+  arm.hold_mode = true;
+  lift.hold_mode = true;
+  hw.set_motor("arm", "arm", 0.3, 0);
+  hw.set_motor("lift", "lift", 1.0, 0);
+  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+  sim.step(10ms);
+  const auto drive = [&](std::chrono::milliseconds duration) {
+    for (auto t = 0ms; t < duration; t += 5ms) {
+      PublishTarget(sim, "arm", "teleop", control::PositionTarget{9.0, 0.0});
+      PublishTarget(sim, "lift", "teleop", control::PositionTarget{9.0, 0.0});
+      sim.step(5ms);
+    }
+  };
+  drive(20ms);
+  ASSERT_DOUBLE_EQ(hw.applied_motor("arm", "arm").demand, 0.3);
+  hw.lose_states(14);
+  drive(55ms);
+  sim.pause("lift", 50ms);
+  bool arm_neutral = false;
+  for (auto t = 0ms; t < 60ms; t += 5ms) {
+    if (t == 40ms) hw.set_motor("arm", "arm", 0.2, 0);  // the neutral on
+    drive(5ms);
+    arm_neutral |= hw.applied_motor("arm", "arm").mode == Mode::kNeutral;
+  }
+  EXPECT_TRUE(arm_neutral);
+  drive(10ms);
+  EXPECT_DOUBLE_EQ(arm.mech.position_rot(), 0.2);
+  EXPECT_EQ(hw.applied_motor("arm", "arm").mode, Mode::kMotionMagic);
+  EXPECT_DOUBLE_EQ(hw.applied_motor("arm", "arm").demand, 0.3)
+      << "the latch, not the arm";
 }
 
 // Huge finite goals with wrap_rot < 1 must not overflow wrap() into NaN/Inf.

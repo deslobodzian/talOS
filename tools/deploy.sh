@@ -8,18 +8,27 @@
 #   current -> bundles/<stamp>   what boot and `run` start
 #   previous -> bundles/<stamp>  rollback target
 #
-#   ./tools/deploy.sh install <bundle> [--prefix DIR] [--no-warm-up]
+#   ./tools/deploy.sh install <bundle> [--prefix DIR] [--no-warm-up] [--dry-run]
 #   ./tools/deploy.sh enable-boot [--prefix DIR] [--user NAME] [--dry-run]
 #   ./tools/deploy.sh boot-check
 #   ./tools/deploy.sh run [--prefix DIR] [--dry-run] [--] [run.sh arguments]
 #   ./tools/deploy.sh logs [--prefix DIR] [LOG_ROOT]
 #   ./tools/deploy.sh fetch [--prefix DIR] DEST
-#   ./tools/deploy.sh rollback [--prefix DIR] [--no-warm-up]
+#   ./tools/deploy.sh rollback [--prefix DIR] [--no-warm-up] [--dry-run]
 #   ./tools/deploy.sh prune [--prefix DIR] [--keep N]
 #
 # install and rollback select a bundle only once its own launcher accepts it
 # as the boot service will start it: run.sh --describe-only
 # --describe-as-launch (a config with [robot] simulation_only is refused).
+# With --dry-run they still run their refusals (install: test-only bundle,
+# host interpreters; rollback: current and previous present), then print a
+# `+` line for each step after them (copy, warm-up, graph check, link
+# replacement) and copy, run and select nothing.
+#
+# Its Python runs under the `python3` on PATH (the boot service's, for the
+# access check), not $TALOS_PYTHON: it runs on the main processor, whose
+# python3 may be macOS's 3.9, so it needs nothing newer (tomllib, match,
+# `X | Y` annotations, zip(strict=)).
 #
 set -euo pipefail
 
@@ -150,22 +159,45 @@ if not bound > 0:
 
 # bundle_manifest.toml as talOS/build/bundle_builder.py writes it: one
 # `key = <JSON literal>` per line. Read by line, since macOS's python3 (3.9)
-# has no tomllib.
-config = None
-members = []
-section = None
-name = None
-try:
-    with open(os.path.join(bundle, "bundle_manifest.toml"),
-              encoding="utf-8") as f:
-        manifest = f.read().splitlines()
-except OSError as e:
-    warn(f"cannot read bundle_manifest.toml ({e}); nothing warmed")
+# has no tomllib. A manifest the launcher's --bundle refuses (talOS/launcher
+# roster.cc LoadBundle: none, not a regular file, no string config_path, a
+# config_path, node binary or [studio] bridge or webroot that is absolute or
+# leaves the bundle, a [studio] without both) runs no member: the graph
+# check that follows refuses the bundle with the launcher's own reason, and
+# nothing the launcher would not run, outside the bundle included, runs here.
+def refuse(why):
+    warn(f"bundle_manifest.toml {why}; nothing warmed, the graph check "
+         "judges the bundle")
     sys.exit(0)
+
+
+def inside(field, raw):
+    """`raw` as a path inside the bundle, as the launcher resolves it."""
+    if not isinstance(raw, str) or not raw or os.path.isabs(raw):
+        refuse(f"{field} is not a relative path inside the bundle: {raw!r}")
+    norm = os.path.normpath(raw)
+    if norm == os.pardir or norm.startswith(os.pardir + os.sep):
+        refuse(f"{field} escapes the bundle: {raw!r}")
+    return norm
+
+
+manifest_path = os.path.join(bundle, "bundle_manifest.toml")
+if not os.path.isfile(manifest_path):
+    refuse("is missing or not a regular file")
+try:
+    with open(manifest_path, encoding="utf-8") as f:
+        manifest = f.read().splitlines()
+except (OSError, ValueError) as e:
+    refuse(f"cannot be read ({e})")
+config = None
+tables = []  # [[nodes]] and [studio]: (section, its keys), in order
+section = None
 for line in manifest:
     line = line.strip()
     if line.startswith("["):
-        section, name = line, None
+        section = line
+        if section in ("[[nodes]]", "[studio]"):
+            tables.append((section, {}))
         continue
     key, sep, value = line.partition(" = ")
     if not sep:
@@ -174,19 +206,32 @@ for line in manifest:
         value = json.loads(value)
     except ValueError:
         continue
-    if section is None and key == "config_path":
-        config = value
-    elif section == "[[nodes]]" and key == "name":
-        name = value
-    elif section == "[[nodes]]" and key == "binary":
-        members.append((name or value, value, ["--describe"]))
-    elif section == "[studio]" and key == "bridge":
-        members.append(("studio_bridge", value, ["--describe"]))
-if config is None:
-    warn("bundle_manifest.toml names no config_path; nothing warmed")
-    sys.exit(0)
-members = [(label, binary, args + ["--config", config])
-           for label, binary, args in members]
+    if section is None:
+        if key == "config_path":
+            config = value
+    elif section in ("[[nodes]]", "[studio]"):
+        tables[-1][1][key] = value
+if not isinstance(config, str):
+    refuse("names no config_path")
+inside("config_path", config)
+members = []
+for section, table in tables:
+    if section == "[[nodes]]":
+        # As the launcher: an entry without a string name, or without a
+        # string binary, names no member.
+        if isinstance(table.get("name"), str) and \
+                isinstance(table.get("binary"), str):
+            members.append((table["name"],
+                            inside("nodes.binary", table["binary"])))
+        continue
+    if not isinstance(table.get("bridge"), str) or \
+            not isinstance(table.get("webroot"), str):
+        refuse("has a [studio] without both bridge and webroot")
+    inside("[studio].webroot", table["webroot"])
+    members.append(("studio_bridge",
+                    inside("[studio].bridge", table["bridge"])))
+members = [(label, binary, ["--describe", "--config", config])
+           for label, binary in members]
 members.append(("launcher", "launcher", ["--help"]))
 
 # macOS also charges the first load of each newly written native library (a
@@ -1320,7 +1365,8 @@ EOF
 # `current` back to `previous`. Never mixes node versions across bundles, and
 # never selects a `previous` that no longer holds a bundle. Warms `previous`
 # first: one installed by a deploy.sh without the warm-up, and never
-# launched, has never run (an already-run one costs about 10 ms a member).
+# launched, has never run (an already-run one costs only each member's
+# --describe run).
 # Then runs install's graph check on it and refuses, changing neither link,
 # a bundle its launcher refuses, such as one installed by a deploy.sh
 # without the check. A stop selects nothing.

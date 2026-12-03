@@ -1,4 +1,4 @@
-// REQ-DEV-38: the generated MuJoCo model of the 2026 field (REBUILT) keeps
+// The generated MuJoCo model of the 2026 field (REBUILT; REQ-DEV-38) keeps
 // the names and collision bits other simulators rely on, is symmetric, has
 // the manual's dimensions, agrees with the official AprilTag poses, and makes
 // fuel behave as on the field: at rest when staged, through the funnel into
@@ -315,6 +315,7 @@ class FieldTest : public ::testing::Test {
   }
 };
 
+// REQ-DEV-38
 // Counts and constants: 504 free fuel bodies of the manual's size and mass,
 // named as simulators address them, and index ranges that tile them.
 TEST_F(FieldTest, FuelBodiesAndRangesMatchTheContract) {
@@ -381,6 +382,7 @@ TEST_F(FieldTest, CollisionBitsFollowTheContract) {
   }
 }
 
+// REQ-DEV-38
 // Every blue geom and site has a red twin rotated 180 degrees about the
 // field centre (position to 1e-9 m, orientation) with the same shape and
 // contact parameters, and red's staged fuel is blue's rotated.
@@ -533,6 +535,7 @@ TEST_F(FieldTest, OfficialTagsSitOnTheirElements) {
   EXPECT_EQ(checked, 32);
 }
 
+// REQ-DEV-38
 // Staged fuel starts at rest: nothing interpenetrates at t = 0, nothing is
 // unsupported, and nothing slides.
 TEST_F(FieldTest, StagedFuelIsAtRest) {
@@ -567,6 +570,7 @@ class FieldSideTest : public FieldTest,
   }
 };
 
+// REQ-DEV-38
 // A hub keeps what it scores: 60 fuel released over 3 s (20 per second)
 // from 0.3 m above the rim at seeded points over the opening. At least 57
 // pass down through the scoring site; at this rate about 1 in 60 bounces off
@@ -689,6 +693,7 @@ TEST_P(FieldSideTest, HubKeepsWhatItScores) {
   EXPECT_GE(passed, kMinScored) << side << " (seed " << kSeed << ")";
 }
 
+// REQ-DEV-38
 // An exit releases into the neutral zone: a fuel placed at an exit site
 // with 3.0 m/s along the site's +x axis comes to rest on the carpet more
 // than 1.0 m beyond the neutral-zone face, and one placed there at rest
@@ -883,6 +888,7 @@ TEST_P(FieldSideTest, RoofFuelDoesNotScore) {
   EXPECT_LT(p[2], kFuelRadiusM + 5 * kMillimetre) << side;
 }
 
+// REQ-DEV-38
 // The chute feeds: with its door's contype cleared, all 24 of its fuel
 // reach the field side of the alliance wall within 1.5 s; down the 15 degree
 // floor they take about 0.9 s, and the bound leaves margin over that.
@@ -910,6 +916,7 @@ TEST_P(FieldSideTest, ChuteFeedsTheFieldWhenItsDoorOpens) {
 INSTANTIATE_TEST_SUITE_P(Alliances, FieldSideTest,
                          ::testing::Values("blue", "red"));
 
+// REQ-DEV-38
 // Nothing tunnels: a ball at 10 m/s, square to a guardrail, an alliance
 // wall, the net, a hub wall, and straight down onto a funnel and a roof
 // panel, never has its centre cross the plane of the surface it hits. Each
@@ -987,6 +994,7 @@ TEST_F(FieldTest, FastFuelDoesNotTunnel) {
   }
 }
 
+// REQ-DEV-38
 // The dimensions the manual and drawings give, read from the compiled model,
 // each to 1 mm: field, guardrails, hub box, rim, funnel, scoring site and
 // exits, net, bumps, trenches, depots and tower, both alliances.

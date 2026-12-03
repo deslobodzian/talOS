@@ -1,8 +1,10 @@
 #include "talOS/vision/synthetic_source.h"
 
 #include <gtest/gtest.h>
+#include <sys/resource.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cfenv>
 #include <chrono>
 #include <condition_variable>
@@ -11,8 +13,19 @@
 #include <thread>
 #include <vector>
 
+#include "talOS/process/process.h"
+
 namespace talos::vision {
 namespace {
+
+// The nice value this test process started at, read before any test runs.
+// Started at kBackgroundNice or above (`nice -n 10`), every thread is
+// background from its creation, so a thread lowering itself is not seen.
+const int kStartNice = []() noexcept {
+  errno = 0;
+  const int nice = ::getpriority(PRIO_PROCESS, 0);
+  return errno == 0 ? nice : 0;
+}();
 
 TEST(SyntheticCameraSourceTest, RejectsNonFiniteOrNegativeFpsAndClampsPeriod) {
   const double nan = std::numeric_limits<double>::quiet_NaN();
@@ -59,6 +72,55 @@ TEST(SyntheticCameraSourceTest, RejectsNonFiniteOrNegativeFpsAndClampsPeriod) {
     extreme_source.Stop();
     EXPECT_FALSE(extreme_source.IsRunning());
   }
+}
+
+// REQ-RT-10: the delivery worker renders frames below every loop thread. A
+// thread inherits its creator's policy, so the worker lowers itself before
+// its first frame: the first frame's callback, run on the worker, already
+// sees background priority.
+TEST(SyntheticCameraSourceTest, DeliveryWorkerRunsAtBackgroundPriority) {
+  // A fresh thread is not background, so the check below can fail.
+  bool plain_thread_background = true;
+  std::thread baseline{
+      [&] { plain_thread_background = talos::process::ThreadIsBackground(); }};
+  baseline.join();
+  if (plain_thread_background &&
+      kStartNice >= talos::process::kBackgroundNice) {
+    GTEST_SKIP() << "the process started at nice " << kStartNice
+                 << ", already background: the worker lowering itself "
+                    "cannot be seen";
+  }
+  ASSERT_FALSE(plain_thread_background)
+      << "fresh std::thread already runs at background priority";
+
+  SyntheticCameraSource source(0, "background",
+                               {64, 48, 30.0, PixelFormat::kGray8});
+  std::mutex mu;
+  std::condition_variable cv;
+  bool delivered = false;
+  bool first_frame_background = false;
+  std::thread::id delivering_thread;
+  source.SetFrameCallback([&](const Frame&) {
+    const bool background = talos::process::ThreadIsBackground();
+    {
+      std::lock_guard lock(mu);
+      if (delivered) return;
+      first_frame_background = background;
+      delivering_thread = std::this_thread::get_id();
+      delivered = true;
+    }
+    cv.notify_one();
+  });
+  ASSERT_TRUE(source.Start());
+  {
+    std::unique_lock lock(mu);
+    // 10 s hang bound (docs/TESTING.md §6.3).
+    ASSERT_TRUE(
+        cv.wait_for(lock, std::chrono::seconds{10}, [&] { return delivered; }));
+  }
+  source.Stop();
+  EXPECT_NE(delivering_thread, std::this_thread::get_id());
+  EXPECT_TRUE(first_frame_background);
 }
 
 TEST(SyntheticCameraSourceTest, IgnoresNonFiniteTagDescriptorsWithoutUb) {

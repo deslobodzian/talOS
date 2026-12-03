@@ -47,16 +47,19 @@ rules get the tick's match input (`MatchInputOf`), and observe it at once
 (`WorldRules::ObserveMatch`), so the period and match time follow it even on
 a tick whose plant time rounds to no step: the Driver Station's
 mode (its mode bits only while one is attached), the gateway's enable
-(enabled and not e-stopped), the FMS alliance and the schedule clock once
-it has started (`--mode-schedule`, `--schedule-start-file`). The Driver
-Station packets carry the game's match time and game message as of the
-tick they are sent on, after its steps (the gateway's `Stamp` hook); with
-no game they carry 0 and an empty message. After each tick the program
-writes `/sim/state/match` (`sim.MatchState`, `talOS/hardware/sim.fbs`): the
-game's report, the tick's node-clock time as `sample_time_ns` (the clock
-`/sim/state` is stamped on, at the tick's start where `/sim/state` reads it
-after the tick) and the scripted shooters' launches as
-`shots_count`; with no game, period None and zero counts but the shots.
+(`driver_station::GatewayEnabled`: attached, enabled and not e-stopped),
+the FMS alliance and the schedule clock once it has started
+(`--mode-schedule`, `--schedule-start-file`). The Driver Station packets
+carry the game's match time and game message as of the tick they are sent
+on, after its steps (the gateway's `Stamp` hook); with no game they carry
+0 and an empty message. After each tick the program writes
+`/sim/state/match` (`sim.MatchState`, `talOS/hardware/sim.fbs`): the
+game's report, the tick's node-clock time as `sample_time_ns` (the sample
+time of the tick's State and of a Driver Station packet sent on it;
+`/sim/state` of the same tick carries that less the plant's lag, up to
+half a step, [`sim_gateway`](../README.md#true-world-and-injected-odometry-error))
+and the scripted shooters' launches as `shots_count`; with no game, period
+None and zero counts but the shots.
 The topic is declared whatever the config, so the launcher's `--describe`
 probe and the run agree. The same model, config, seed and tick times give
 the same States and the same `/sim/state/match`.
@@ -64,11 +67,12 @@ the same States and the same `/sim/state/match`.
 **The game pieces** (REQ-DEV-43). A field model's contract: every free
 body of it is a game piece, and all are of one radius. The pieces are the
 model's free bodies other than the robot's root (the robot's other bodies
-hang below it), in body order: on `rebuilt_2026` its 504 FUEL, piece *k* being `fuel_k`; on the
+hang below it), in body order: on `rebuilt_2026` its 504 FUEL, `fuel_000` to `fuel_503`, piece *k*
+being `fuel_` and *k* in three zero-padded digits; on the
 flat carpet none. A field of more than 640, or of pieces whose first geoms'
 bounding radii differ, is refused, naming the count or two of the bodies.
 On the first tick and every round(50 ms / `[robot] period_us`)-th after it
-(every 10th, 20 Hz, at 5 ms; 16.7 to 25 Hz over the gateway's 1 to 20 ms
+(every 10th, 20 Hz, at 5 ms; 16.7 to 23.3 Hz over the gateway's 1 to 20 ms
 periods; `PiecesEveryTicks`), the program writes `/sim/telemetry/pieces`
 (`sim.GamePieces`): `sample_time_ns` as `/sim/state/match`'s, the count,
 the radius, each piece's body position (MuJoCo's `xpos`, as `float`) in the
@@ -123,9 +127,11 @@ first tick, after the gateway bound the plant, the binding table (below),
 to stderr. While it runs it prints to stderr, at most
 once a wall second each, the plant's clock when plant time was dropped
 (time dilation: the host ran slower than real time, and the plant does not
-catch up; [the plant's clock](../../hardware/README.md#an-external-plant))
-and the count of overspeed excursions (a bound rotor above 250 rps, logged,
-not fatal). In the plant and the extension, only these reports read the
+catch up; [the plant's clock](../../hardware/README.md#an-external-plant)),
+as `mujoco_gateway: time dilation, the host ran slower than real time: `
+followed by the fields `sim_gateway` prints its clock in
+([the format](../README.md#simulator)), and the count of overspeed
+excursions (a bound rotor above 250 rps, logged, not fatal). In the plant and the extension, only these reports read the
 wall clock. After `sim_gateway`'s
 summary line it prints to stdout `mujoco_gateway: stepped_s=...
 dropped_s=... dropped_ticks=... overspeed_excursions=... period=...
@@ -161,8 +167,6 @@ bound motor matches within the bounds `gateway_differential_test` holds
 (speeds within 0.5 % of free speed per tick, 0.6 % under a binding supply
 limit, positions within |ω|h/2 + 0.5 %). These differ by design:
 
-- soft limits: a bound motor's output toward a reached limit goes neutral
-  and the joint is left where it is; an analytic motor's axis is clamped;
 - hard stops: the model's joint range replaces `[[simulation.hard_stops]]`;
 - regenerative current in deep overspeed is capped at the stator limit,
   also when a sagging battery lowers the voltage ceiling;
@@ -375,6 +379,34 @@ actuator order, bodies in index order:
   another shooter's on the same robot), looks at that body only until it
   falls back to the exit's height, and after 0.5 s launches even while that
   body still blocks the path;
+- not into the world: a body also waits while any of its geoms, moved with
+  its centre to the exit, would overlap (a signed distance below zero,
+  MuJoCo's `mj_geomDistance`) a geom it collides with by MuJoCo's
+  contype/conaffinity filter that is not on the flywheel's robot: a field
+  element such as a TRENCH arm over a robot driving under it, the floor,
+  another body. MuJoCo would otherwise throw it out of that geom. It waits,
+  too, while its first step from the exit, (v + g·h)·h as MuJoCo
+  integrates a body in flight, would cross such a geom, however thin (a
+  plate it would pass through in one step, or end the step inside): each
+  of its geoms' bounding sphere swept over that step, a capsule (exact for
+  a sphere such as a FUEL, larger than any other geom), is held to the
+  same signed distance, and the capsule's axis is cast as a ray
+  (`mju_rayGeom`, `mj_rayMesh`, `mj_rayHfield`; not into a plane, which
+  the capsule meets as a half-space, nor an SDF) for a thin geom it
+  pierces. The robot's own geoms are the model's to keep clear of the exit
+  (above); a geom that collides with nothing, a `<contact><exclude>` and
+  an explicit `<pair>` are not consulted, and with contacts or constraints
+  disabled nothing holds it. The check runs only when a launch is
+  otherwise due; it makes each of the body's geoms that capsule for its
+  queries (type, size and bounding radius in the model, pose in the data)
+  and puts everything back bit for bit, and each step a body waits for it
+  counts in `ScriptedShooters::blocked_exits()`. A hold (the steps in a row
+  in which it holds one of a shooter's bodies) is reported on the gateway's
+  console once, after the tick it began in: `scripted shooter '<motor>':
+  launch held from step <n>: body '<body>' at the exit would overlap geom
+  '<geom>'; ...`, and once more after the tick it ended in, saying whether
+  the shooter launched in that step (`ScriptedShooters::ReportHolds`), so a
+  simulated match that scores less for it says why;
 - a body is launched at most once per step, whichever shooter took it.
 
 A body of the flywheel's own robot (its free root) is never launched, and
@@ -391,7 +423,9 @@ runs every rule in the order added, with the match input last given to
 `SetMatchInput`, which each rule has also observed when it was given
 (`ObserveMatch`, before any step). A rule may write free joints' positions
 and velocities, the velocity of a joint it names and the collision bits of
-geoms its README names. A rule that reports a failure or throws stops the
+geoms its README names; a query may change what it reads and put it back
+bit for bit before it returns, as the scripted shooter's exit check does.
+A rule that reports a failure or throws stops the
 world for good, as an unstable step does, with the rule's text. A rule's
 `Attach` that leaves the world unstable (a bad position, velocity or
 acceleration, a full arena) is refused by `AddRules`, naming the warning,
@@ -430,8 +464,13 @@ stderr only, never to `MUJOCO_LOG.TXT`.
 `plant_test` covers the plant alone, world rules' order, step numbers,
 match input and failure included. `scripted_shooter_test` (REQ-DEV-39)
 launches from a robot at rest and from one moving and turning, with the
-flywheel's loss; never launches the robot; waits for a forward flywheel and
-a clear exit; refuses each partial contract; and repeats bit for bit with
+flywheel's loss; never launches the robot; waits for a forward flywheel, a
+clear exit and an exit clear of the world (inside a TRENCH arm, under the
+floor, a radius from a box or the floor to 1 µm either side, a plate 10
+µm to 2 cm thick anywhere its first step would cross and one 1 µm past
+that step, ignoring the robot's own geoms and visuals) without leaving a
+change in the model or the world while it waits, reporting each such hold once and its end; refuses each partial
+contract; and repeats bit for bit with
 no allocation. `gateway_differential_test` runs a
 bound motor against the analytic model, tick for tick through two
 `Gateway`s, with the bounds above. `gateway_bit_identity_test` (REQ-DEV-37)

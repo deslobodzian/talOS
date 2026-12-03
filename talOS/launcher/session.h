@@ -298,6 +298,10 @@ struct SessionManifest {
   std::optional<uint32_t> command_timeout_us;
   int64_t start_wall_ns{0};
   int64_t end_wall_ns{0};
+  // This is the session end's last version, written once the log summary
+  // has read every log: retention without the session lock removes a
+  // session only then (session_retention.h SessionFacts::finished).
+  bool final_version{false};
   // A stop request arrived before every member was started: the members
   // with no run were never started.
   bool stopped_before_start{false};
@@ -312,6 +316,10 @@ struct SessionManifest {
   // The session directory's `session.lock` was removed while this session held
   // it and locked again on a new file.
   bool directory_lock_retaken{false};
+  // Why the Studio bridge --start-studio-bridge asked for is not in `nodes`
+  // (not built, not in the bundle, or its --describe probe not answered);
+  // empty, and not written, when it is there or was not asked for.
+  std::string studio_bridge_left_out;
   std::size_t declared_topics{0};
   std::vector<NodeProcessInfo> nodes;
 

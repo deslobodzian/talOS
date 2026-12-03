@@ -27,6 +27,13 @@ struct FollowerConfig {
   double max_angular_radps = 6.0;
   double position_tolerance_m = 0.05;
   double heading_tolerance_rad = 0.05;
+  // The longest step (dt_s) the integral and derivative act across: set it
+  // to two of the caller's periods. A longer step is a stalled caller: it
+  // restarts the integral and takes no derivative across the gap, so its
+  // command is the feedforward plus the proportional term alone. Required
+  // (positive) when any ki or kd is set; with neither there is nothing to
+  // restart, and 0 is accepted.
+  double max_step_s = 0;
 };
 
 // Planar chassis velocity with the fields of a robot's chassis target
@@ -57,8 +64,10 @@ struct FollowerOutput {
   // The step's time has reached the end of the trajectory and the measured
   // pose is within both tolerances of its final pose.
   bool finished = false;
-  // False when the time, period or measured pose is not finite: the speeds
-  // are zero and the controller's state is left unchanged.
+  // False when the time, period or measured pose is not finite, the period
+  // is negative, the trajectory is empty, or its sample at the step's time is
+  // not finite: the speeds are zero and the controller's state is left
+  // unchanged.
   bool valid = false;
 };
 
@@ -69,8 +78,9 @@ class HolonomicFollower {
   // (a near-zero dt would otherwise turn noise into a huge command).
   static constexpr double kMinDerivativePeriod_s = 1e-3;
 
-  // Throws std::invalid_argument naming the field when a gain, limit or
-  // tolerance is negative or not finite, or a maximum speed is zero.
+  // Throws std::invalid_argument naming the field when a gain, limit,
+  // tolerance or max_step_s is negative or not finite, a maximum speed is
+  // zero, or max_step_s is zero while a ki or kd is set.
   explicit HolonomicFollower(const FollowerConfig& config = {});
 
   // Clears the integrators and derivative history. Call when starting a
@@ -82,8 +92,15 @@ class HolonomicFollower {
   // The derivative is the change in error (the heading's wrapped, so crossing
   // +-pi is not a 2 pi step) over the time since it was last taken, held
   // while that time is under kMinDerivativePeriod_s; the first step after
-  // construction or reset() only records the error. Deterministic; no
-  // allocation.
+  // construction or reset() only records the error. A `dt_s` over
+  // config().max_step_s (a stalled caller) is such a first step: the
+  // integral restarts at 0 and only the error is recorded, so the command is
+  // the feedforward plus P. Deterministic; no allocation. The reference is
+  // the sample at `t_s` whatever the previous step's was: when `t_s` is
+  // elapsed time and the node stalled, it jumps along the path by the stall,
+  // and the error the jump leaves is commanded at once (up to
+  // max_linear_mps); see docs/NODE_DEVELOPMENT_GUIDE.md "Durations across a
+  // stall".
   FollowerOutput step(const Trajectory& trajectory, double t_s,
                       const geometry::SE2<double>& measured, double dt_s,
                       SpeedsFrame frame);
@@ -112,9 +129,10 @@ class HolonomicFollower {
     bool has_previous = false;
 
     // `angular`: the error is an angle, so its change is wrapped before it
-    // is differentiated.
+    // is differentiated. `stall`: dt_s exceeds max_step_s, so the axis
+    // starts over at this step (P only).
     double update(const PidGains& gains, double error, double dt_s,
-                  bool angular);
+                  bool angular, bool stall);
   };
 
   FollowerConfig config_;

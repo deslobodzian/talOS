@@ -77,15 +77,37 @@ def anchors(text):
     return found
 
 
-def links(text):
-    """(line number, target) for each link in a markdown file."""
+def paragraphs(text):
+    """(first line number, [lines]) for each run of consecutive non-blank
+    lines outside fenced code: a blank line or a fence ends one."""
+    first, run, previous = None, [], None
     for number, line in lines_outside_code(text):
-        line = INLINE_CODE.sub("", line)
-        for match in INLINE_LINK.finditer(line):
-            yield number, match.group(1)
-        match = REFERENCE.match(line)
-        if match:
-            yield number, match.group(1)
+        if not line.strip() or (previous is not None and
+                                number != previous + 1):
+            if run:
+                yield first, run
+            first, run = None, []
+        if line.strip():
+            if not run:
+                first = number
+            run.append(line)
+        previous = number
+    if run:
+        yield first, run
+
+
+def links(text):
+    """(line number, target) for each link in a markdown file: an inline
+    link's text may wrap across the lines of its paragraph, and is named by
+    the line it starts on."""
+    for first, run in paragraphs(text):
+        joined = "\n".join(INLINE_CODE.sub("", line) for line in run)
+        for match in INLINE_LINK.finditer(joined):
+            yield first + joined.count("\n", 0, match.start()), match.group(1)
+        for offset, line in enumerate(run):
+            match = REFERENCE.match(INLINE_CODE.sub("", line))
+            if match:
+                yield first + offset, match.group(1)
 
 
 def check(files, read, out=sys.stdout):

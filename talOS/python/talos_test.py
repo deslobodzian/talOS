@@ -1238,6 +1238,8 @@ class Pilot:
 
 
 class DriverStationTest(unittest.TestCase):
+    # REQ-CONTRACT-44: an accepted out-of-range axis or POV reads in range
+    # in Python.
     def test_reads_what_sim_hardware_forwards(self):
         sim = Sim.from_toml(ROBOT_TOML)
         pilot = sim.add(Pilot, "planner")
@@ -1276,6 +1278,25 @@ class DriverStationTest(unittest.TestCase):
         self.assertFalse(ds.joystick(1).connected)
         with self.assertRaises(IndexError):
             ds.joystick(6)
+
+        # An accepted out-of-range axis or POV reads in range through the C
+        # ABI, both sides of each bound.
+        hw.set_driver_station(
+            enabled=True, teleop=True,
+            joysticks=[Stick(axes=(40.0, -1.5, 1.0, -1.0, 0.5),
+                             povs=(360, -2, 359, 0))])
+        sim.step(0.02)
+        stick = ds.joystick(0)
+        self.assertEqual([stick.axis(i) for i in range(5)],
+                         [1.0, -1.0, 1.0, -1.0, 0.5])
+        self.assertEqual([stick.pov(i) for i in range(4)], [-1, -1, 359, 0])
+        # A station byte outside 1-3 reads 0 (unknown), both bounds.
+        stations = []
+        for byte in (0, 1, 3, 4, 7, 255):
+            hw.set_driver_station(enabled=True, teleop=True, station=byte)
+            sim.step(0.02)
+            stations.append(ds.station)
+        self.assertEqual(stations, [0, 1, 3, 0, 0, 0])
 
         # A DS that is not attached reads as disabled, whatever it says.
         hw.set_driver_station(enabled=True, teleop=True, attached=False,
@@ -1559,6 +1580,35 @@ class TargetTest(unittest.TestCase):
         driver_station(held=False)
         driver_station(held=True)
         self.assertEqual(lift.seen.height_rot, 0.5)
+
+    # REQ-SAFE-14: an arming handle is an index into its own node's table,
+    # so a lane given another node's OperatorArming would gate on whichever
+    # arming of its own node has that index; it is refused instead, as C++
+    # TargetLane refuses it.
+    def test_target_lane_refuses_another_nodes_operator_arming(self):
+        sim = Sim.from_toml(ROBOT_TOML)
+        foreign = sim.add(Operator, "planner").arming
+
+        class Borrower:
+            lend = None
+
+            def __init__(self, node):
+                self.own = talos.OperatorArming(node)  # same index as foreign
+                self.lane = talos.TargetLane(node, Goal, "lift", "align",
+                                             arming=self.lend or self.own)
+
+        class Thief(Borrower):
+            lend = foreign
+
+        with self.assertRaisesRegex(talos.TalosError,
+                                    "lift/target/align: the lane's "
+                                    "OperatorArming belongs to another node"):
+            sim.add(Thief, "follower")
+
+        owner = sim.add(Borrower, "vision")
+        self.assertFalse(owner.own.armed)  # never evaluated: holds a release
+        self.assertFalse(owner.lane.send(height_rot=0.5, enabled=True,
+                                         tick_count=1))
 
     # REQ-OPS-55
     def test_operator_arming_blocker_tracks_held_input_and_clears_on_arm(self):

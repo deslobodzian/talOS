@@ -118,6 +118,27 @@ inline std::optional<uint64_t> CaptureMidpoint(uint64_t stamp_ns,
   return stamp_ns - net_earlier;
 }
 
+// Everything a Frame states about its image apart from the pixel storage:
+// one aggregate, so a copy (Frame's own copies, FrameMailbox::Publish) takes
+// every field with one assignment and none can be left behind.
+struct FrameMetadata {
+  uint32_t camera_id{0};
+  uint64_t session_id{0};
+  uint64_t sequence_number{0};
+  talos::event::MonotonicTime capture_time{
+      talos::event::MonotonicTime::from_nanos(0)};
+  int64_t raw_timestamp_ns{0};
+  ClockDomain clock_domain{ClockDomain::kHostMonotonic};
+  TimestampKind timestamp_kind{TimestampKind::kExposure};
+  TimestampMappingQuality mapping_quality{TimestampMappingQuality::kExact};
+  uint32_t width{0};
+  uint32_t height{0};
+  uint32_t stride{0};
+  PixelFormat format{PixelFormat::kGray8};
+
+  bool operator==(const FrameMetadata&) const = default;
+};
+
 // Carries camera identification, capture timing, dimensions, format,
 // and owned or shared frame buffer memory.
 class Frame {
@@ -182,7 +203,7 @@ class Frame {
         uint32_t stride = 0)
       : Frame(NoStorage{}, camera_id, session_id, sequence_number, capture_time,
               width, height, ResolveStride(width, format, stride), format) {
-    if (const auto total = CheckedMul(stride_, height_)) {
+    if (const auto total = CheckedMul(meta_.stride, meta_.height)) {
       AllocateAlignedOwned(*total);
     }
   }
@@ -221,57 +242,65 @@ class Frame {
     borrowed_size_ = borrowed != nullptr ? borrowed_size : 0;
   }
 
+  // Every metadata field at once; set_metadata() does not touch the pixels.
+  const FrameMetadata& metadata() const { return meta_; }
+  void set_metadata(const FrameMetadata& metadata) { meta_ = metadata; }
+
   // Accessors
-  uint32_t camera_id() const { return camera_id_; }
-  void set_camera_id(uint32_t id) { camera_id_ = id; }
+  uint32_t camera_id() const { return meta_.camera_id; }
+  void set_camera_id(uint32_t id) { meta_.camera_id = id; }
 
-  uint64_t session_id() const { return session_id_; }
-  void set_session_id(uint64_t session) { session_id_ = session; }
+  uint64_t session_id() const { return meta_.session_id; }
+  void set_session_id(uint64_t session) { meta_.session_id = session; }
 
-  uint64_t sequence_number() const { return sequence_number_; }
-  void set_sequence_number(uint64_t seq) { sequence_number_ = seq; }
+  uint64_t sequence_number() const { return meta_.sequence_number; }
+  void set_sequence_number(uint64_t seq) { meta_.sequence_number = seq; }
 
   // Host-mapped source instant, interpreted by timestamp_kind().
   // CaptureMidpoint converts it at the consumer's publication boundary; it is
   // not necessarily an exposure midpoint just because it is in the host clock
   // domain.
-  talos::event::MonotonicTime capture_time() const { return capture_time_; }
+  talos::event::MonotonicTime capture_time() const {
+    return meta_.capture_time;
+  }
   void set_capture_time(talos::event::MonotonicTime time) {
-    capture_time_ = time;
+    meta_.capture_time = time;
   }
 
-  int64_t capture_timestamp_ns() const { return capture_time_.nanos(); }
+  int64_t capture_timestamp_ns() const { return meta_.capture_time.nanos(); }
 
-  int64_t raw_timestamp_ns() const { return raw_timestamp_ns_; }
-  void set_raw_timestamp_ns(int64_t raw_ns) { raw_timestamp_ns_ = raw_ns; }
+  int64_t raw_timestamp_ns() const { return meta_.raw_timestamp_ns; }
+  void set_raw_timestamp_ns(int64_t raw_ns) { meta_.raw_timestamp_ns = raw_ns; }
 
-  ClockDomain clock_domain() const { return clock_domain_; }
-  void set_clock_domain(ClockDomain domain) { clock_domain_ = domain; }
+  ClockDomain clock_domain() const { return meta_.clock_domain; }
+  void set_clock_domain(ClockDomain domain) { meta_.clock_domain = domain; }
 
-  TimestampKind timestamp_kind() const { return timestamp_kind_; }
-  void set_timestamp_kind(TimestampKind kind) { timestamp_kind_ = kind; }
+  TimestampKind timestamp_kind() const { return meta_.timestamp_kind; }
+  void set_timestamp_kind(TimestampKind kind) { meta_.timestamp_kind = kind; }
   bool is_exposure_timestamp() const {
-    return timestamp_kind_ == TimestampKind::kExposure;
+    return meta_.timestamp_kind == TimestampKind::kExposure;
   }
 
-  TimestampMappingQuality mapping_quality() const { return mapping_quality_; }
+  TimestampMappingQuality mapping_quality() const {
+    return meta_.mapping_quality;
+  }
   void set_mapping_quality(TimestampMappingQuality quality) {
-    mapping_quality_ = quality;
+    meta_.mapping_quality = quality;
   }
 
-  uint32_t width() const { return width_; }
-  void set_width(uint32_t width) { width_ = width; }
+  uint32_t width() const { return meta_.width; }
+  void set_width(uint32_t width) { meta_.width = width; }
 
-  uint32_t height() const { return height_; }
-  void set_height(uint32_t height) { height_ = height; }
+  uint32_t height() const { return meta_.height; }
+  void set_height(uint32_t height) { meta_.height = height; }
 
-  uint32_t stride() const { return stride_; }
-  void set_stride(uint32_t stride) { stride_ = stride; }
+  uint32_t stride() const { return meta_.stride; }
+  void set_stride(uint32_t stride) { meta_.stride = stride; }
 
-  PixelFormat format() const { return format_; }
-  void set_format(PixelFormat format) { format_ = format; }
+  PixelFormat format() const { return meta_.format; }
+  void set_format(PixelFormat format) { meta_.format = format; }
 
-  size_t bytes_per_pixel() const { return BytesPerPixel(format_); }
+  size_t bytes_per_pixel() const { return BytesPerPixel(meta_.format); }
 
   // Buffer accessors
   const uint8_t* data() const {
@@ -326,8 +355,8 @@ class Frame {
   // Declared stride * height bytes, however many the storage holds (the
   // storage size only while stride or height is zero); see holds_image().
   size_t size() const {
-    if (stride_ > 0 && height_ > 0) {
-      return CheckedMul(stride_, height_).value_or(0);
+    if (meta_.stride > 0 && meta_.height > 0) {
+      return CheckedMul(meta_.stride, meta_.height).value_or(0);
     }
     return stored_size();
   }
@@ -338,14 +367,14 @@ class Frame {
   // holds: nonzero width and height, a stride covering one row, and at least
   // stride * height stored bytes. Read pixels only from such a frame.
   bool holds_image() const {
-    if (width_ == 0 || height_ == 0) {
+    if (meta_.width == 0 || meta_.height == 0) {
       return false;
     }
-    const auto min_stride = CheckedMul(width_, bytes_per_pixel());
-    if (!min_stride || stride_ < *min_stride) {
+    const auto min_stride = CheckedMul(meta_.width, bytes_per_pixel());
+    if (!min_stride || meta_.stride < *min_stride) {
       return false;
     }
-    const auto required = CheckedMul(stride_, height_);
+    const auto required = CheckedMul(meta_.stride, meta_.height);
     if (!required) {
       return false;
     }
@@ -366,7 +395,7 @@ class Frame {
   Frame Clone() const {
     Frame cloned;
     cloned.CopyMetadataFrom(*this);
-    const auto bytes = CheckedMul(stride_, height_);
+    const auto bytes = CheckedMul(meta_.stride, meta_.height);
     // Never read past the bytes actually stored in the source frame.
     const size_t copied = bytes ? std::min(*bytes, stored_size()) : 0;
     if (copied > 0 && data() != nullptr) {
@@ -423,31 +452,18 @@ class Frame {
   Frame(NoStorage /*tag*/, uint32_t camera_id, uint64_t session_id,
         uint64_t sequence_number, talos::event::MonotonicTime capture_time,
         uint32_t width, uint32_t height, uint32_t stride, PixelFormat format)
-      : camera_id_{camera_id},
-        session_id_{session_id},
-        sequence_number_{sequence_number},
-        capture_time_{capture_time},
-        raw_timestamp_ns_{capture_time.nanos()},
-        width_{width},
-        height_{height},
-        stride_{stride},
-        format_{format} {}
+      : meta_{.camera_id = camera_id,
+              .session_id = session_id,
+              .sequence_number = sequence_number,
+              .capture_time = capture_time,
+              .raw_timestamp_ns = capture_time.nanos(),
+              .width = width,
+              .height = height,
+              .stride = stride,
+              .format = format} {}
 
   // Copies every field but the pixel storage (owned, shared or borrowed).
-  void CopyMetadataFrom(const Frame& other) {
-    camera_id_ = other.camera_id_;
-    session_id_ = other.session_id_;
-    sequence_number_ = other.sequence_number_;
-    capture_time_ = other.capture_time_;
-    raw_timestamp_ns_ = other.raw_timestamp_ns_;
-    clock_domain_ = other.clock_domain_;
-    timestamp_kind_ = other.timestamp_kind_;
-    mapping_quality_ = other.mapping_quality_;
-    width_ = other.width_;
-    height_ = other.height_;
-    stride_ = other.stride_;
-    format_ = other.format_;
-  }
+  void CopyMetadataFrom(const Frame& other) { meta_ = other.meta_; }
 
   static size_t AlignmentOffset(const uint8_t* ptr) {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
@@ -495,20 +511,7 @@ class Frame {
                : 0;
   }
 
-  uint32_t camera_id_{0};
-  uint64_t session_id_{0};
-  uint64_t sequence_number_{0};
-  talos::event::MonotonicTime capture_time_{
-      talos::event::MonotonicTime::from_nanos(0)};
-  int64_t raw_timestamp_ns_{0};
-  ClockDomain clock_domain_{ClockDomain::kHostMonotonic};
-  TimestampKind timestamp_kind_{TimestampKind::kExposure};
-  TimestampMappingQuality mapping_quality_{TimestampMappingQuality::kExact};
-
-  uint32_t width_{0};
-  uint32_t height_{0};
-  uint32_t stride_{0};
-  PixelFormat format_{PixelFormat::kGray8};
+  FrameMetadata meta_;
 
   std::shared_ptr<std::vector<uint8_t>> owned_storage_;
   std::shared_ptr<const std::vector<uint8_t>> shared_storage_;

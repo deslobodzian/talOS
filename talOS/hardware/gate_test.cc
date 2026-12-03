@@ -204,12 +204,15 @@ TEST(GateTest, GatewayReadyNeedsConfiguredAndEnabledWithoutFault) {
 }
 
 TEST(GateTest, NeutralCommandEchoesStateAndCoastsAtMostMaxMotors) {
-  const State state = TestState();
+  State state = TestState();
+  // Nonzero and unlike every other identity word: the gateway refuses a
+  // command whose epoch is not its own, and Command's default epoch is 0.
+  state.epoch = 5;
   const std::array<uint16_t, 2> ids{2, 5};
   const Command command = NeutralCommand(state, ids);
   EXPECT_EQ(command.config_id, state.config_id);
   EXPECT_EQ(command.boot_id, state.boot_id);
-  EXPECT_EQ(command.epoch, state.epoch);
+  EXPECT_EQ(command.epoch, 5u);
   EXPECT_EQ(command.observed_time_us, state.sample_time_us);
   EXPECT_EQ(command.count, 2u);
   EXPECT_EQ(command.motors[0].id, 2u);

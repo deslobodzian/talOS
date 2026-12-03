@@ -136,6 +136,11 @@ void CheckHostNodeOpen(const Node& node);
 void AttachHostedNode(Node& node, std::type_index type,
                       std::shared_ptr<void> object,
                       std::function<void()> update);
+// A hosted class's construction threw after it began: what that constructor
+// registered (timers, callbacks, hooks capturing its this) stays on the
+// node, so NodeAccess::start refuses the node, naming the class.
+void FailHostedNode(Node& node, std::string_view class_name,
+                    std::string_view what) noexcept;
 }  // namespace detail
 
 class Node {
@@ -259,6 +264,8 @@ class Node {
   friend void detail::AttachHostedNode(Node& node, std::type_index type,
                                        std::shared_ptr<void> object,
                                        std::function<void()> update);
+  friend void detail::FailHostedNode(Node& node, std::string_view class_name,
+                                     std::string_view what) noexcept;
   explicit Node(detail::NodeSetup setup);
   struct Impl;
   std::unique_ptr<Impl> impl_;
@@ -333,6 +340,10 @@ class StateMachine {
         detail::NodeDetail::state_machine_previous(*node_, index_));
   }
   void go(S next);  // no-op when next == state()
+  // now() minus when go() entered the state: elapsed time, so it includes
+  // a stall the node did not observe (a state entered 30 ms before a 600 ms
+  // stall reads 630 ms on the first tick back). Do not let it permit an
+  // action; see docs/NODE_DEVELOPMENT_GUIDE.md "Durations across a stall".
   Duration time_in_state() const {
     return detail::NodeDetail::state_machine_time_in_state(*node_, index_);
   }
@@ -406,11 +417,17 @@ InstanceFactory MakeInstance() {
   };
 }
 
+// A throw once T's constructor has begun fails the node for good
+// (FailHostedNode): the constructor's registrations cannot be taken back, and
+// a host that caught the error would otherwise start a node whose callbacks
+// point into the destroyed object. A refusal before it (a second instance)
+// leaves the node usable.
 template <class T>
-std::int32_t HostCppNode(void* raw_node) noexcept {
+std::int32_t HostCppNode(void* raw_node, const char* class_name) noexcept {
   static_assert(std::is_constructible_v<T, Node&>,
                 "a talos node class must be constructible from talos::Node&");
   NodeDetail::set_host_error({});
+  Node* constructing = nullptr;
   try {
     if (raw_node == nullptr) {
       NodeDetail::set_host_error("HostCppNode: null node");
@@ -422,6 +439,7 @@ std::int32_t HostCppNode(void* raw_node) noexcept {
       throw std::logic_error(std::string{node.name()} +
                              ": extension added twice");
     }
+    constructing = &node;
     auto object = std::make_shared<T>(node);
     std::function<void()> update;
     if constexpr (requires(T& t) { t.update(); }) {
@@ -431,10 +449,16 @@ std::int32_t HostCppNode(void* raw_node) noexcept {
     AttachHostedNode(node, typeid(T), std::move(object), std::move(update));
     return 0;
   } catch (const std::exception& e) {
+    if (constructing != nullptr) {
+      FailHostedNode(*constructing, class_name, e.what());
+    }
     NodeDetail::set_host_error(e.what());
     std::fprintf(stderr, "HostCppNode: %s\n", e.what());
     return -1;
   } catch (...) {
+    if (constructing != nullptr) {
+      FailHostedNode(*constructing, class_name, "unknown error");
+    }
     NodeDetail::set_host_error("HostCppNode: unknown error");
     return -1;
   }
@@ -593,7 +617,7 @@ int Run(int argc, char** argv) {
 
 #define TALOS_EXPORT_NODE(Name, Class)                               \
   extern "C" std::int32_t talos_cpp_node_##Name(void* node, void*) { \
-    return ::talos::detail::HostCppNode<Class>(node);                \
+    return ::talos::detail::HostCppNode<Class>(node, #Class);        \
   }
 
 // Defines main() for a node class.

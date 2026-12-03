@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <numbers>
 #include <vector>
 
 #include "talOS/node/allocation_probe.h"
@@ -14,6 +15,8 @@
 namespace talos::vision {
 namespace {
 
+// Guards: the reprojection error is the per-corner pixel RMS that the
+// max_reprojection_error_px gate is stated in.
 TEST(LocalizationTest, ReprojectionErrorCalculation) {
   CameraIntrinsics intr;
   intr.fx = 600.0;
@@ -40,44 +43,71 @@ TEST(LocalizationTest, ReprojectionErrorCalculation) {
       ComputeReprojectionError(perfect_corners, T_cam_tag, intr, tag_size);
   EXPECT_NEAR(err, 0.0, 1e-5);
 
-  // Perturb corners by 2 pixels
+  // The error is the RMS over the four corners of each corner's pixel
+  // distance: sqrt(sum(du^2 + dv^2) / 4). It is gated against
+  // max_reprojection_error_px, so its absolute value is the contract.
+  // One 2 px offset per corner (u, u, v, v): sqrt(4 * 4 / 4) = 2.
   std::array<float, 8> noisy_corners = perfect_corners;
   noisy_corners[0] += 2.0f;
   noisy_corners[2] -= 2.0f;
   noisy_corners[5] += 2.0f;
   noisy_corners[7] -= 2.0f;
+  EXPECT_NEAR(
+      ComputeReprojectionError(noisy_corners, T_cam_tag, intr, tag_size), 2.0,
+      1e-4);
 
-  double noisy_err =
-      ComputeReprojectionError(noisy_corners, T_cam_tag, intr, tag_size);
-  EXPECT_GT(noisy_err, 1.0);
-  EXPECT_LT(noisy_err, 3.0);
+  // Unequal axes: corner 0 off 3 px in u, corner 1 off 4 px in v:
+  // sqrt((9 + 16) / 4) = 2.5. Dropping the v term gives 1.5, the u term 2,
+  // a per-coordinate RMS (/ 8) 1.77.
+  std::array<float, 8> uneven_corners = perfect_corners;
+  uneven_corners[0] += 3.0f;
+  uneven_corners[3] -= 4.0f;
+  EXPECT_NEAR(
+      ComputeReprojectionError(uneven_corners, T_cam_tag, intr, tag_size), 2.5,
+      1e-4);
 }
 
+// Guards: the robot's field pose composes the tag's field pose, the
+// observation and the camera mount in that order, with every rotation
+// applied (T_field_robot = T_field_tag * T_camera_tag^-1 * T_robot_camera^-1).
 TEST(LocalizationTest, RobotFieldPoseWithMountingOffset) {
+  constexpr double kPi = std::numbers::pi;
+  // Tag 5 at field (10, 5, 0.5), its face (+x) pointing back along -x.
   FieldLayout layout;
-  layout.SetTagPose(
-      5, talos::geometry::SE3<double>(talos::geometry::SO3<double>::Identity(),
-                                      Eigen::Vector3d(10.0, 5.0, 0.0)));
+  layout.SetTagPose(5, talos::geometry::SE3<double>(
+                           talos::geometry::SO3<double>(
+                               Eigen::AngleAxisd(kPi, Eigen::Vector3d::UnitZ())
+                                   .toRotationMatrix()),
+                           Eigen::Vector3d(10.0, 5.0, 0.5)));
+  // Camera 0.5 m ahead of and 0.2 m left of the robot centre, looking out
+  // the robot's left side (yaw +pi/2).
+  const CameraMounting mount =
+      CameraMounting::FromExtrinsics(0.5, 0.2, 0.0, 0.0, 0.0, kPi / 2);
+  // The robot at (7.8, 5.5) facing -y (yaw -pi/2): the mount offset turns
+  // into field (+0.2, -0.5), so the camera is at (8.0, 5.0, 0) looking
+  // along +x. The tag is (2, 0, 0.5) ahead of it in the field: in the
+  // optical frame (+x right = field -y, +y down = field -z, +z forward =
+  // field +x) that is (0, -0.5, 2). The tag's axes in the optical frame:
+  // +x (field -x, backward) = (0, 0, -1), +y (field -y, right) = (1, 0, 0),
+  // +z (up) = (0, -1, 0); those are the rotation's columns.
+  Eigen::Matrix3d r_camera_tag;
+  r_camera_tag << 0, 1, 0, 0, 0, -1, -1, 0, 0;
+  const talos::geometry::SE3<double> T_camera_tag(
+      talos::geometry::SO3<double>(r_camera_tag),
+      Eigen::Vector3d(0.0, -0.5, 2.0));
 
-  // Camera mounted 0.5m in front of robot center: T_robot_camera = (0.5, 0.0,
-  // 0.0)
-  CameraMounting mount = CameraMounting::FromOpticalTransform(
-      talos::geometry::SE3<double>(talos::geometry::SO3<double>::Identity(),
-                                   Eigen::Vector3d(0.5, 0.0, 0.0)));
-
-  // Tag observed at (0.0, 0.0, 2.0) relative to camera
-  talos::geometry::SE3<double> T_camera_tag(
-      talos::geometry::SO3<double>::Identity(), Eigen::Vector3d(0.0, 0.0, 2.0));
-
-  RobotPoseEstimate res =
+  const RobotPoseEstimate res =
       ComputeRobotFieldPose(5, 0, T_camera_tag, mount, layout, 0.2, 0.05);
 
-  ASSERT_TRUE(res.validity.valid);
-  // T_field_robot = T_field_tag * T_camera_tag^-1 * T_robot_cam^-1
-  // translation = (10, 5, 0) + (0, 0, -2) + (-0.5, 0, 0) = (9.5, 5.0, -2.0)
-  EXPECT_NEAR(res.T_field_robot.translation().x(), 9.5, 1e-6);
-  EXPECT_NEAR(res.T_field_robot.translation().y(), 5.0, 1e-6);
-  EXPECT_NEAR(res.T_field_robot.translation().z(), -2.0, 1e-6);
+  ASSERT_TRUE(res.validity.valid) << res.validity.message;
+  EXPECT_NEAR(res.T_field_robot.translation().x(), 7.8, 1e-9);
+  EXPECT_NEAR(res.T_field_robot.translation().y(), 5.5, 1e-9);
+  EXPECT_NEAR(res.T_field_robot.translation().z(), 0.0, 1e-9);
+  const Eigen::Matrix3d expected_rotation =
+      Eigen::AngleAxisd(-kPi / 2, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  EXPECT_LT((res.T_field_robot.rotation().rotationMatrix() - expected_rotation)
+                .norm(),
+            1e-9);
 }
 
 TEST(LocalizationTest, ValidityRejections) {
@@ -894,6 +924,116 @@ TEST(LocalizationTest, AmbiguityAnnotationIsSingleTagOnly) {
   AnnotateAmbiguityRejection(detections, multi);
   EXPECT_EQ(detections[0].reject_reason, "ambiguity");
   EXPECT_TRUE(detections[1].reject_reason.empty());
+}
+
+// Guards: the range half of the camera node's gate, which replay re-runs:
+// the limit itself is kept, the next double past it and a non-finite range
+// are dropped and counted, an invalid detection is dropped uncounted, the
+// survivors keep their order and the vector keeps its capacity.
+TEST(LocalizationTest, FilterDetectionsByRangeKeepsTheLimitAndCountsDrops) {
+  constexpr double kMaxRangeM = 8.0;
+  auto at = [](int id, double z, bool valid) {
+    TagDetection3D d;
+    d.tag_id = id;
+    d.valid = valid;
+    d.T_camera_tag = talos::geometry::SE3<double>(
+        talos::geometry::SO3<double>::Identity(), Eigen::Vector3d(0, 0, z));
+    return d;
+  };
+  std::vector<TagDetection3D> detections{
+      at(1, 2.0, true),
+      at(2, kMaxRangeM, true),
+      at(3, std::nextafter(kMaxRangeM, 100.0), true),
+      at(4, std::numeric_limits<double>::quiet_NaN(), true),
+      at(5, std::numeric_limits<double>::infinity(), true),
+      at(6, 2.0, false),
+      at(7, 3.0, true)};
+  const std::size_t capacity = detections.capacity();
+  EXPECT_EQ(FilterDetectionsByRange(detections, kMaxRangeM), 3u);
+  ASSERT_EQ(detections.size(), 3u);
+  EXPECT_EQ(detections[0].tag_id, 1);
+  EXPECT_EQ(detections[1].tag_id, 2);
+  EXPECT_EQ(detections[2].tag_id, 7);
+  EXPECT_EQ(detections.capacity(), capacity);
+
+  std::vector<TagDetection3D> none;
+  EXPECT_EQ(FilterDetectionsByRange(none, kMaxRangeM), 0u);
+  EXPECT_TRUE(none.empty());
+}
+
+// Guards: the publish half of the camera node's gate, which replay re-runs:
+// each limit is accepted at its value and refused one double past it, every
+// non-finite field and an invalid (or zero-tag) estimate are refused, and the
+// solver's own ambiguity gate is not judged a second time.
+TEST(LocalizationTest, AcceptPoseEstimateBoundaries) {
+  constexpr double kLengthM = 16.0;
+  constexpr double kWidthM = 8.0;
+  const PoseValidationOptions validation;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const double tiny = std::numeric_limits<double>::denorm_min();
+  RobotPoseEstimate valid;
+  valid.tag_count = 1;
+  valid.validity = {true, PoseInvalidReason::kValid, "Valid"};
+  valid.T_field_robot = talos::geometry::SE3<double>(
+      talos::geometry::SO3<double>::Identity(), Eigen::Vector3d(4, 2, 0));
+  valid.reprojection_error_px = 1.0;
+  valid.std_devs = {0.02, 0.02, 0.035};
+  auto accepted = [&](const RobotPoseEstimate& e) {
+    return AcceptPoseEstimate(e, validation, kLengthM, kWidthM);
+  };
+  auto at = [&](double x, double y) {
+    RobotPoseEstimate e = valid;
+    e.T_field_robot = talos::geometry::SE3<double>(
+        talos::geometry::SO3<double>::Identity(), Eigen::Vector3d(x, y, 0));
+    return e;
+  };
+  ASSERT_TRUE(accepted(valid));
+
+  // Zero tags: the solver's estimate of nothing is invalid.
+  EXPECT_FALSE(accepted(RobotPoseEstimate{}));
+  RobotPoseEstimate invalid = valid;
+  invalid.validity = {false, PoseInvalidReason::kHighAmbiguity, "x"};
+  EXPECT_FALSE(accepted(invalid));
+  // A valid estimate's ambiguity was the solver's to judge (a floor-resolved
+  // single tag is valid above max_ambiguity).
+  RobotPoseEstimate ambiguous = valid;
+  ambiguous.ambiguity = std::nextafter(validation.max_ambiguity, 1.0);
+  EXPECT_TRUE(accepted(ambiguous));
+
+  RobotPoseEstimate e = valid;
+  e.reprojection_error_px = validation.max_reprojection_error_px;
+  EXPECT_TRUE(accepted(e));
+  e.reprojection_error_px =
+      std::nextafter(validation.max_reprojection_error_px, inf);
+  EXPECT_FALSE(accepted(e));
+  e.reprojection_error_px = nan;
+  EXPECT_FALSE(accepted(e));
+
+  EXPECT_TRUE(accepted(at(0.0, 0.0)));
+  EXPECT_TRUE(accepted(at(kLengthM, kWidthM)));
+  EXPECT_FALSE(accepted(at(-tiny, 2)));
+  EXPECT_FALSE(accepted(at(4, -tiny)));
+  EXPECT_FALSE(accepted(at(std::nextafter(kLengthM, inf), 2)));
+  EXPECT_FALSE(accepted(at(4, std::nextafter(kWidthM, inf))));
+  EXPECT_FALSE(accepted(at(nan, 2)));
+  EXPECT_FALSE(accepted(at(4, inf)));
+
+  e = valid;
+  e.T_field_robot = talos::geometry::SE3<double>(
+      talos::geometry::SO3<double>(Eigen::Matrix3d::Constant(nan)),
+      Eigen::Vector3d(4, 2, 0));
+  EXPECT_FALSE(accepted(e));
+
+  for (double ObservationStdDevs::*field :
+       {&ObservationStdDevs::x_std_m, &ObservationStdDevs::y_std_m,
+        &ObservationStdDevs::yaw_std_rad}) {
+    for (const double bad : {0.0, -0.01, nan, inf}) {
+      e = valid;
+      e.std_devs.*field = bad;
+      EXPECT_FALSE(accepted(e)) << bad;
+    }
+  }
 }
 
 TEST(LocalizationTest, OrderPoseCandidatesHandlesNonFiniteErrors) {

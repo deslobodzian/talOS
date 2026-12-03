@@ -92,6 +92,7 @@ class PhoenixBackend final : public talos::hardware::Backend {
   friend class PhoenixBackendFoc;
   friend class PhoenixBackendFollowerFeedback;
   friend class PhoenixBackendRecovery;
+  friend class PhoenixBackendSharedCancoder;
   friend class PhoenixBackendWatchdog;
 #ifndef __FRC_ROBORIO__
   void ConfigureSimulation(const talos::hardware::Config& c);

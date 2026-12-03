@@ -1,0 +1,236 @@
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <initializer_list>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include "talOS/hardware/config.h"
+#include "talOS/hardware/config_wire.h"
+
+namespace talos::hardware {
+namespace {
+
+// A configuration that arrives in a datagram is decoded and then validated
+// (ConfigAssembler, Gateway::Reconfigure), not parsed: the decoder refuses a
+// non-finite status_hz and otherwise reads it unchecked, so Validate's own
+// (0, 1000] check, which config load's parser shadows, is what refuses a
+// finite rate past it. Each such rate decodes, and IsValid and Validate
+// refuse it naming the key; the edge, 1000, is accepted.
+// REQ-CONTRACT-17
+TEST(ConfigValidate, DecodedStatusRateOutsideItsRangeIsRefused) {
+  Config edge;
+  edge.status_hz = 1000;
+  Config decoded;
+  ASSERT_TRUE(DeserializeConfig(SerializeConfig(edge), decoded));
+  EXPECT_TRUE(IsValid(decoded));
+  EXPECT_NO_THROW(Validate(decoded));
+  for (const double status_hz :
+       {std::nextafter(1000.0, 2000.0), 1e9, 0.0, -0.0, -200.0}) {
+    SCOPED_TRACE(status_hz);
+    Config config;
+    config.status_hz = status_hz;
+    ASSERT_TRUE(DeserializeConfig(SerializeConfig(config), decoded));
+    EXPECT_FALSE(IsValid(decoded));
+    EXPECT_EQ(TryConfigurationId(decoded), 0u);
+    try {
+      Validate(decoded);
+      ADD_FAILURE() << "status_hz " << status_hz << " validated";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      EXPECT_NE(what.find("status_hz"), std::string::npos) << what;
+    }
+  }
+  for (const double status_hz : {std::numeric_limits<double>::quiet_NaN(),
+                                 std::numeric_limits<double>::infinity()}) {
+    Config config;
+    config.status_hz = status_hz;
+    EXPECT_FALSE(DeserializeConfig(SerializeConfig(config), decoded))
+        << status_hz;
+  }
+}
+
+// The RoboRIO's HAL (WPILib 2026 athena) allocates PWM and DIO channels from
+// one table: an MXP PWM channel takes a DIO pin, a second claim of a pin
+// throws, and its whole configure fails. A digital channel past 30 throws
+// too. Every gateway refuses (IsValid) what the HAL cannot open, and Validate
+// names both devices and the pin; each kind that claims a DIO pin (digital
+// input and output, either quadrature channel, a duty-cycle encoder) meets a
+// PWM output at each of PWM 0..19 and DIO 0..31. The pairs are the HAL's
+// remapMXPPWMChannel, written out rather than computed.
+// REQ-CONTRACT-17
+TEST(ConfigValidate, MxpPwmChannelsShareTheirDioPin) {
+  // {PWM channel, the DIO pin it shares}.
+  constexpr std::array<std::pair<int, int>, 10> kSharedPins = {{
+      {10, 10},
+      {11, 11},
+      {12, 12},
+      {13, 13},
+      {14, 18},
+      {15, 19},
+      {16, 20},
+      {17, 21},
+      {18, 22},
+      {19, 23},
+  }};
+  const auto shared = [&](int pwm, int dio) {
+    return std::find(kSharedPins.begin(), kSharedPins.end(),
+                     std::pair{pwm, dio}) != kSharedPins.end();
+  };
+  struct Claimant {
+    std::string_view device;  // as a refusal names it
+    void (*add)(Config&, int dio);
+  };
+  const Claimant kClaimants[] = {
+      {"digital input 'home'",
+       [](Config& c, int dio) {
+         c.digital_inputs.push_back({.id = 2, .name = "home", .dio = dio});
+       }},
+      {"digital output 'light'",
+       [](Config& c, int dio) {
+         c.digital_outputs.push_back({.id = 2, .name = "light", .dio = dio});
+       }},
+      // The other channel on a header pin (0, else 1), which no PWM shares.
+      {"encoder 'quad'",
+       [](Config& c, int dio) {
+         c.encoders.push_back({.id = 2,
+                               .name = "quad",
+                               .kind = EncoderKind::kQuadrature,
+                               .dio_a = dio,
+                               .dio_b = dio == 0 ? 1 : 0});
+       }},
+      {"encoder 'quad'",
+       [](Config& c, int dio) {
+         c.encoders.push_back({.id = 2,
+                               .name = "quad",
+                               .kind = EncoderKind::kQuadrature,
+                               .dio_a = dio == 0 ? 1 : 0,
+                               .dio_b = dio});
+       }},
+      {"encoder 'abs'",
+       [](Config& c, int dio) {
+         c.encoders.push_back({.id = 2,
+                               .name = "abs",
+                               .kind = EncoderKind::kDutyCycle,
+                               .dio_a = dio});
+       }},
+  };
+  int refused_pairs = 0;
+  for (const auto& claimant : kClaimants) {
+    for (int pwm = 0; pwm <= 19; ++pwm) {
+      for (int dio = 0; dio <= 31; ++dio) {
+        Config config;
+        claimant.add(config, dio);
+        config.pwm_outputs.push_back(
+            {.id = 1, .name = "servo", .channel = pwm});
+        const bool pin_shared = shared(pwm, dio);
+        const bool valid = dio <= 30 && !pin_shared;
+        SCOPED_TRACE(std::string{claimant.device} + " at DIO " +
+                     std::to_string(dio) + ", PWM output at " +
+                     std::to_string(pwm));
+        EXPECT_EQ(IsValid(config), valid);
+        if (valid || !pin_shared) continue;
+        ++refused_pairs;
+        try {
+          Validate(config);
+          ADD_FAILURE() << "validated";
+        } catch (const std::invalid_argument& error) {
+          const std::string what = error.what();
+          for (const std::string& named :
+               {std::string{claimant.device}, std::string{"PWM output 'servo'"},
+                "DIO " + std::to_string(dio)}) {
+            EXPECT_NE(what.find(named), std::string::npos)
+                << named << ": " << what;
+          }
+        }
+      }
+    }
+  }
+  EXPECT_EQ(refused_pairs, 5 * 10);
+
+  // Two claims of one pin of a kind, an analog input's included, are
+  // refused naming both devices too.
+  Config two_dio;
+  two_dio.digital_inputs.push_back({.id = 1, .name = "home", .dio = 18});
+  two_dio.digital_outputs.push_back({.id = 2, .name = "light", .dio = 18});
+  Config two_pwm;
+  two_pwm.pwm_outputs.push_back({.id = 1, .name = "left", .channel = 14});
+  two_pwm.pwm_outputs.push_back({.id = 2, .name = "right", .channel = 14});
+  Config two_analog;
+  two_analog.analog_inputs.push_back(
+      {.id = 1, .name = "pressure", .channel = 7});
+  two_analog.analog_inputs.push_back({.id = 2, .name = "range", .channel = 7});
+  for (const auto& [config, named] :
+       {std::pair{
+            two_dio,
+            std::array<std::string_view, 3>{
+                "digital input 'home'", "digital output 'light'", "DIO 18"}},
+        std::pair{two_pwm,
+                  std::array<std::string_view, 3>{
+                      "PWM output 'left'", "PWM output 'right'", "PWM 14"}},
+        std::pair{two_analog, std::array<std::string_view, 3>{
+                                  "analog input 'pressure'",
+                                  "analog input 'range'", "AI 7"}}}) {
+    EXPECT_FALSE(IsValid(config));
+    try {
+      Validate(config);
+      ADD_FAILURE() << named[2] << " claimed twice validated";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      for (const auto name : named) {
+        EXPECT_NE(what.find(name), std::string::npos) << name << ": " << what;
+      }
+    }
+  }
+}
+
+// Phoenix opens the bus "*" as any CANivore, so beside a CANivore's own
+// name it may be the same bus spelled twice: a duplicate CAN id across the
+// two would pass, and its load and health would split over two /hw/status
+// slots. Config load refuses "*" beside any other bus but "rio", naming
+// both spellings and a device on each; "*" alone, or beside "rio", loads.
+// REQ-CONTRACT-17
+TEST(ConfigValidate, WildcardCanBusBesideANamedOneIsRefused) {
+  const auto on_buses = [](std::initializer_list<std::string_view> buses) {
+    Config c;
+    uint16_t id = 1;
+    for (const std::string_view bus : buses) {
+      MotorConfig m;
+      m.id = id;
+      m.name = "motor" + std::to_string(id);
+      m.can_id = id;
+      m.bus = bus;
+      c.motors.push_back(m);
+      ++id;
+    }
+    return c;
+  };
+  for (const auto& config :
+       {on_buses({"*"}), on_buses({"*", "rio"}), on_buses({"rio", "*", "*"})}) {
+    EXPECT_TRUE(IsValid(config));
+    EXPECT_NO_THROW(Validate(config));
+  }
+  for (const auto& config :
+       {on_buses({"*", "rio", "Shooter"}), on_buses({"Shooter", "rio", "*"})}) {
+    EXPECT_FALSE(IsValid(config));
+    try {
+      Validate(config);
+      ADD_FAILURE() << "\"*\" beside \"Shooter\" validated";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      for (const std::string_view named :
+           {"\"*\"", "\"Shooter\"", "motor1", "motor3"}) {
+        EXPECT_NE(what.find(named), std::string::npos) << named << ": " << what;
+      }
+    }
+  }
+}
+
+}  // namespace
+}  // namespace talos::hardware

@@ -11,8 +11,9 @@ hardware_node in a launched session.
    neutralizes its request while the link is stale, the gateway invalidates
    the active command (advancing epoch and clearing command_active while
    State.sequence keeps stepping across the ~82 missed ticks), and once frames
-   resume the link clears alert_error_link_lost and recovers cleanly to active
-   actuation.
+   resume the link clears alert_error_link_lost; the operator's button, held
+   through the blackout, drives nothing until it is released and pressed
+   again, and then actuation recovers cleanly.
 """
 
 import json
@@ -365,7 +366,7 @@ class BenchFaultsTest(unittest.TestCase):
             check=verify,
         )
 
-    # REQ-SAFE-15, REQ-SAFE-22, REQ-OPS-20
+    # REQ-SAFE-14, REQ-SAFE-22, REQ-OPS-20
     def test_410ms_blackout_stale_neutralizes_and_recovers(self):
         """RT-28: a 410 ms outbound UDP blackout exceeds command_timeout_us
         (100 ms) while enabled; the link goes stale (alert_error_link_lost),
@@ -510,6 +511,34 @@ class BenchFaultsTest(unittest.TestCase):
                           "gateway_device_reset_count"):
                 self.assertEqual(
                     last_status[field], "0", f"{field}: {last_status}")
+
+            # The link recovered from a stale spell with button 1 still held,
+            # so teleop's OperatorArming is disarmed (ARCHITECTURE.md
+            # "Targets"): bench_motor stays neutral until the button has been
+            # released and pressed again. The gateway applies the fault and
+            # joystick schedules on one clock: the blackout ends at 1.110 s,
+            # so the first State after the hole is sampled within a 5 ms tick
+            # of it, and the re-press comes at 1.550 s, 440 ms later. A
+            # request published before the bridge published a State sampled
+            # earlier than the re-press cannot have seen it (the gateway sends
+            # its State and Driver Station packets in tick order); 10 ms of
+            # margin covers the tick.
+            repress_us = post["sample_time_us"] + 440_000 - 10_000
+            held_end_ms = max(t for t, st in states
+                              if st["sample_time_us"] < repress_us)
+            held_requests = [
+                (t, req) for t, req in requests if post_ms <= t <= held_end_ms
+            ]
+            self.assertGreaterEqual(
+                len(held_requests), 40,
+                f"too few /hw/request/bench_motor between link recovery at "
+                f"{post_ms:.1f} ms and the re-press at {held_end_ms:.1f} ms")
+            for t, req in held_requests:
+                self.assertEqual(
+                    req["motors"][0]["mode"], "neutral",
+                    f"held stick drove after the link recovered, before its "
+                    f"release and re-press, at {t:.1f} ms: "
+                    f"{req['motors'][0]}")
 
             # After operator re-arming (button released then pressed again),
             # /hw/state recovers to command_active == true with live velocity.

@@ -526,13 +526,8 @@ protocol::UdpStatus HardwareNode::SendToGateway(protocol::FrameType type,
       error != 0 ? protocol::UdpStatus::kSocketError
                  : peer_.SendFrame(type, 0, now_us, payload, payload_size);
   if (status == protocol::UdpStatus::kOk) {
-    if (socket_lost_) {
-      socket_lost_ = false;
-      std::fprintf(stderr,
-                   "hardware_node: the UDP socket to the gateway sends again "
-                   "(%llu reopened so far)\n",
-                   static_cast<unsigned long long>(socket_counters_.reopens));
-    }
+    // Half of what ends an outage; a datagram from the gateway is the other.
+    if (socket_lost_) outage_socket_sent_ = true;
     return status;
   }
   if (status != protocol::UdpStatus::kSocketError) return status;
@@ -567,9 +562,10 @@ void HardwareNode::ReopenSocket(uint64_t now_us) {
           ? peer_.Open(bind_ip, local_port_, remote_ip_.c_str(), remote_port_)
           : peer_.Reopen();
   if (status != protocol::UdpStatus::kOk) return;
+  // The outage goes on until this socket has both sent and heard the gateway.
+  outage_socket_sent_ = false;
   if (socket_never_opened_) {
     socket_never_opened_ = false;
-    socket_lost_ = false;
     std::fprintf(stderr, "hardware_node: UDP socket %s:%u -> %s:%u open\n",
                  bind_ip, static_cast<unsigned>(local_port_),
                  remote_ip_.c_str(), static_cast<unsigned>(remote_port_));
@@ -684,6 +680,18 @@ void HardwareNode::TickWithBudget(uint64_t now_us, int receive_budget) {
       continue;
     }
     if (status != protocol::UdpStatus::kOk) continue;
+    if (socket_lost_ && outage_socket_sent_) {
+      // The socket has sent and heard the gateway: the outage ends, and the
+      // next loss gets its first reopen attempt at once. Not on a send
+      // alone: a route that fails each receive after a successful send
+      // (ICMP net unreachable) would then be reopened on every send.
+      socket_lost_ = false;
+      reopen_attempted_ = false;
+      std::fprintf(stderr,
+                   "hardware_node: the UDP socket to the gateway works again "
+                   "(%llu reopened so far)\n",
+                   static_cast<unsigned long long>(socket_counters_.reopens));
+    }
     version_mismatch_logged_ = false;
     last_version_mismatch_us_.reset();
     mismatched_protocol_version_ = 0;
@@ -856,7 +864,12 @@ void HardwareNode::TickWithBudget(uint64_t now_us, int receive_budget) {
     }
   }
 
-  // 4. Bridge health, on the bridge clock.
+  // 4. Bridge health, on the bridge clock. A State re-selects the clock
+  // exchange as it arrives; through link silence this does, so after every
+  // Tick the mapping rests on no exchange older than its lifetime at now_us,
+  // and the status below never vouches for one. No wake of its own: the
+  // status deadline (NextDutyUs) is when anyone can see the change.
+  clock_.Expire(now_us);
   if (status_pub_ && (statuses_published_ == 0 ||
                       ElapsedUs(now_us, last_status_us_) >= kStatusPeriodUs)) {
     // Source 3: /hw/status in BuildIntrospectionManifest's fixed ids.

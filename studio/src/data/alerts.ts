@@ -11,6 +11,8 @@
 //   - AlertTracker: fed every sample in time order, it keeps the latch, every
 //     alert raised since the current match began, kept until the next match
 //     begins, with its first and latest activation and activation count.
+//     A recording's latch (recorded.ts timelineAlertLatch) applies the same
+//     rule, matchBegins, to timeline.json's mode intervals.
 //
 // When a match begins (the operator-visibility design latches "until the next
 // match number"; where it is silent, this module decides):
@@ -172,15 +174,48 @@ const flag = (sample: AlertSample, name: string) => {
   return v !== undefined && Number.isFinite(v) && v !== 0;
 };
 
+// One Driver Station reading, as the match rule reads it.
+export type MatchReading = {
+  enabled: boolean;
+  autonomous: boolean;
+  teleop: boolean;
+  key: string|null;  // matchKeyOf: (match_type, match_number), null unkeyed
+};
+
+// What the match rule remembers between readings.
+export type MatchState = {
+  key: string|null;
+  wasEnabled: boolean;
+  // The mode of the latest enabled spell of an unkeyed match.
+  spell: 'autonomous'|'other'|null;
+};
+
+export const newMatchState = (): MatchState =>
+    ({key: null, wasEnabled: false, spell: null});
+
+// The match rule in the header, for one reading in time order: whether it
+// begins a match. Updates `state`. AlertTracker (live, imported) and the
+// recorded latch (recorded.ts, from timeline.json's modes) both use it.
+export function matchBegins(state: MatchState, r: MatchReading): boolean {
+  let begins = false;
+  if (r.key !== null) {
+    begins = r.key !== state.key;
+    state.spell = null;
+  } else if (r.enabled && !state.wasEnabled) {
+    begins = !(r.teleop && state.spell === 'autonomous' && state.key === null);
+  }
+  if (r.enabled && r.key === null) state.spell = r.autonomous ? 'autonomous' : 'other';
+  state.wasEnabled = r.enabled;
+  if (begins) state.key = r.key;
+  return begins;
+}
+
 export class AlertTracker {
   // Bumped whenever latch() or active() would return something different.
   version = 0;
 
   private matchStart: string|null = null;
-  private matchKey: string|null = null;
-  private wasEnabled = false;
-  // The mode of the latest enabled spell of an unkeyed match.
-  private spell: 'autonomous'|'other'|null = null;
+  private match: MatchState = newMatchState();
   private readonly last = new Map<string, boolean>();
   private readonly entries = new Map<string, LatchedAlert>();
   private current: ActiveAlert[] = [];
@@ -188,9 +223,7 @@ export class AlertTracker {
 
   reset() {
     this.matchStart = null;
-    this.matchKey = null;
-    this.wasEnabled = false;
-    this.spell = null;
+    this.match = newMatchState();
     this.last.clear();
     this.entries.clear();
     this.current = [];
@@ -207,19 +240,12 @@ export class AlertTracker {
     let begins = false;
     const enabledRaw = sample.channels[DS + 'enabled'];
     if (enabledRaw !== undefined && Number.isFinite(enabledRaw)) {
-      const key = matchKeyOf(sample);
-      const enabled = flag(sample, 'enabled');
-      if (key !== null) {
-        begins = key !== this.matchKey;
-        this.spell = null;
-      } else if (enabled && !this.wasEnabled) {
-        begins = !(flag(sample, 'teleop') && this.spell === 'autonomous' &&
-                   this.matchKey === null);
-      }
-      if (enabled && key === null)
-        this.spell = flag(sample, 'autonomous') ? 'autonomous' : 'other';
-      this.wasEnabled = enabled;
-      if (begins) this.matchKey = key;
+      begins = matchBegins(this.match, {
+        enabled: flag(sample, 'enabled'),
+        autonomous: flag(sample, 'autonomous'),
+        teleop: flag(sample, 'teleop'),
+        key: matchKeyOf(sample)
+      });
     }
 
     if (begins) {
@@ -282,7 +308,7 @@ export class AlertTracker {
   latch(): AlertLatch {
     return this.latchView ??= {
       matchStart_ns: this.matchStart,
-      matchKey: this.matchKey,
+      matchKey: this.match.key,
       alerts: [...this.entries.values()].map(e => ({...e})).sort(compareAlerts)
     };
   }

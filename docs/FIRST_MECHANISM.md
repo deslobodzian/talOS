@@ -41,7 +41,7 @@ cd ../my_robot
 wrote /home/you/my_robot/.bazelignore
 wrote /home/you/my_robot/.bazelrc
 ...
-wrote /home/you/my_robot/subsystems/teleop.toml
+wrote /home/you/my_robot/talos_pin_test.py
 Next:
   cd /home/you/my_robot
   ...
@@ -50,8 +50,11 @@ Next:
 `--standalone DIR` is relative to the directory you run `bazel` from. The
 tool refuses a directory inside the talOS checkout, one that already holds
 files, and a name that breaks the [naming rules](../talOS/NAMING.md#nodes);
-it runs no git command (`git init` when you want history; the repository's
-`README.md` says how to hold talOS as a git submodule instead).
+it does not create, commit to or change a git repository. Its one git
+command, `git ls-files` in the talOS checkout, lists what the copy's source
+(below) tracks; where talOS is not a git checkout or git is missing, it
+copies without that check. `git init` when you want history; the
+repository's `README.md` says how to hold talOS as a git submodule instead.
 
 The repository is a copy of talOS's
 [`examples/robot_repo`](../examples/robot_repo/README.md), the robot
@@ -89,6 +92,17 @@ write its code. What is in it:
   repository, so the two directories move together (absolute, with a
   warning that it holds only on this machine, when they share nothing
   but `/`).
+- `prepush.sh` runs talOS's commissioning check
+  ([bring-up](BRINGUP.md#human-commissioning)) on your commits since
+  `origin/main`: it fails, naming the commit, file and key, on one that
+  adds, changes or removes `commissioned`, a `can_id` or `bus`, an
+  `include`, or a `[[subsystems]]` `path` or `defaults` without the
+  trailer `Commissioned-By: <name>` that the person who made it at the
+  robot adds (`git commit --trailer "Commissioned-By: <name>"`). A commit
+  adding a mechanism's subsystem file is one of those, so its author adds
+  the trailer. It exits 2 while there is no `origin/main`. After the
+  first push, `bash prepush.sh --install` makes it git's `pre-push` hook,
+  so every `git push` runs it first.
 
 ## 3. Add a mechanism
 
@@ -570,7 +584,8 @@ and the state `Latest().at_speed()`.
 at `/drive`. Its bridge is built in your repository from `@talos`; its pages
 are built by talOS's own workspace, in your talOS checkout, once and again
 after each talOS update. `new_robot`'s `Next:` printed the command with your
-checkout's path (here `../talos`). Then run `//:sim` with the bridge (it gathers the bridge and the pages into
+checkout's absolute path; your repository's `README.md` has it relative to
+the repository (here `../talos`), as below. Then run `//:sim` with the bridge (it gathers the bridge and the pages into
 `//:studio_webroot` and runs `robot_sim.toml`):
 
 ```sh
@@ -669,7 +684,9 @@ When a step fails, the launcher's message names the rule; the
 talOS's own tests and its bench robot, `bench/`, keep robots inside the
 talOS workspace. `bazel run //tools:new_robot -- <name> --mechanism
 <mech> --lang cpp|py` (or `--no-mechanism`) writes one there, a directory
-at the workspace root beside `bench/`, and `bazel run //tools:new_subsystem -- <name> --lang cpp|py
+at the workspace root beside `bench/` with its row in
+`docs/REQUIREMENTS.md`'s package scope, which the requirement trace needs
+of every package, and `bazel run //tools:new_subsystem -- <name> --lang cpp|py
 --robot <name>` adds a mechanism to it; `./sim.sh --config
 <name>/main_processor/configuration/robot_sim.toml --sim-gateway` runs it.
 `bazel run //tools:new_robot -- --help` lists the options. A team's robot

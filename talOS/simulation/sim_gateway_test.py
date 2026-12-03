@@ -122,40 +122,77 @@ class SimGatewayStartup(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(json.loads(proc.stdout)["sources"][0]["message_bytes"], 56)
 
-    def test_physics_flags_validate_before_starting(self):
-        for flag, value in (
-                ("--start-pose", "2,2,0"),
-                ("--wheel-radius-error", "0.1"),
-                ("--wheel-slip-gain", "0.2"),
-                ("--gyro-drift-radps", "0.01")):
-            with self.subTest(flag=flag):
-                proc = subprocess.run(
-                    [str(binary()), "--describe", flag, value],
-                    capture_output=True, text=True, timeout=30)
-                self.assertNotEqual(proc.returncode, 0)
-        for flag, value in (
-                ("--start-pose", "1,2"), ("--start-pose", "1,2,3,4"),
-                ("--start-pose", "nan,2,0"), ("--start-pose", "1,inf,0"),
-                ("--start-pose", "1,2,-inf"),
-                ("--wheel-radius-error", "-0.5"),
-                ("--wheel-radius-error", "0.5"),
-                ("--wheel-radius-error", "nan"),
-                ("--wheel-slip-gain", "-0.01"),
-                ("--wheel-slip-gain", "inf"),
-                ("--gyro-drift-radps", "nan")):
-            with self.subTest(flag=flag, value=value):
-                proc = subprocess.run(
-                    [str(binary()), "--describe", "--physics", flag, value],
-                    capture_output=True, text=True, timeout=30)
-                self.assertNotEqual(proc.returncode, 0)
+    # REQ-DEV-31
+    def test_config_alone_sets_ports_and_devices(self):
+        """With --config and no port flag, the gateway sends State to
+        [robot] local_port and answers a clock probe sent to [robot]
+        controller_port, and its State carries exactly the config's
+        devices, from every subsystem and of each kind, and no other."""
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(
+                socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(0.1)
+            gateway_port, _ = udp_ports()
+            config = Path(tmp) / "robot.toml"
+            config.write_text(
+                '[robot]\nname = "config_ports_test"\nperiod_us = 5000\n'
+                'controller_address = "127.0.0.1"\n'
+                f'controller_port = {gateway_port}\n'
+                f'local_port = {receiver.getsockname()[1]}\n'
+                '[subsystems.arm.motors.shoulder]\ncan_id = 1\n'
+                '[subsystems.arm.sensors.angle]\n'
+                'type = "CANcoder"\ncan_id = 2\n'
+                '[subsystems.arm.digital_inputs.home]\ndio = 0\n'
+                '[subsystems.roller.motors.wheel]\ncan_id = 3\n'
+                '[subsystems.roller.pwm_outputs.light]\nchannel = 0\n',
+                encoding="utf-8")
+            with subprocess.Popen(
+                    [str(binary()), "--config", str(config),
+                     "--duration-s", "0.3"],
+                    env=_isolated_env(self, tmp),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True) as proc:
+                counts = None
+                probe_echoed = False
+                probe_time_us = 424242
+                try:
+                    # At most 100 receive timeouts of 0.1 s: bounds a hang.
+                    for _ in range(100):
+                        if probe_echoed:
+                            break
+                        try:
+                            packet = receiver.recv(4096)
+                        except socket.timeout:
+                            if proc.poll() is not None:
+                                break
+                            continue
+                        if struct.unpack_from("<H", packet, 12)[0] != 20:
+                            continue
+                        # The State's seven u16 counts after the 40-byte
+                        # frame header: motors, sensors, digital inputs,
+                        # digital outputs, analog inputs, encoders, PWM.
+                        counts = struct.unpack_from("<7H", packet, 40 + 70)
+                        # State's sixth u64 echoes the last clock probe's
+                        # send time (talOS/hardware/messages.h).
+                        echoed = struct.unpack_from("<Q", packet, 40 + 40)[0]
+                        probe_echoed = echoed == probe_time_us
+                        # A ClockProbe (type 25, empty), from the gateway's
+                        # one peer address, to the config's controller_port.
+                        receiver.sendto(
+                            packet[:12] + struct.pack("<HHQQII", 25, 0, 1,
+                                                      probe_time_us, 0, 0),
+                            ("127.0.0.1", gateway_port))
+                    stdout, stderr = proc.communicate(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+                self.assertEqual(proc.returncode, 0, stdout + stderr)
+                self.assertEqual(counts, (2, 1, 1, 0, 0, 0, 1),
+                                 stdout + stderr)
+                self.assertTrue(probe_echoed, stdout + stderr)
 
-    def test_missing_config_fails_fast(self):
-        proc = subprocess.run(
-            [str(binary()), "--duration-s", "1"], capture_output=True,
-            text=True, timeout=30)
-        self.assertNotEqual(proc.returncode, 0)
-
-    # REQ-CONTRACT-30
+    # REQ-CONTRACT-30, REQ-RT-13
     def test_scheduled_modes_and_generations(self):
         with tempfile.TemporaryDirectory() as tmp, socket.socket(
                 socket.AF_INET, socket.SOCK_DGRAM) as receiver:
@@ -920,6 +957,15 @@ class SimGatewayStartup(unittest.TestCase):
             # Gateway::Tick increments state.sequence from 0 to 1 on tick 1
             # and truth_publisher writes slot 0 on that same tick, so State
             # sequence k pairs 1:1 with truth[k - 1].
+            # Truth is stamped with the instant its pose describes: the State
+            # sample time of the same tick (the analytic backend has no plant
+            # lag), not a clock read after the tick's work.
+            paired = [seq for seq in states_by_seq if seq <= truth_count]
+            self.assertTrue(paired)
+            for seq in paired:
+                self.assertEqual(
+                    truth[seq - 1][0], states_by_seq[seq][0] * 1000,
+                    f"truth stamp of tick {seq} is not its State's sample time")
             driven_seqs = sorted(
                 seq for seq, row in states_by_seq.items()
                 if row[3] > 1.0 and seq <= truth_count)

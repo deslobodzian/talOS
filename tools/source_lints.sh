@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# The source lints, which need no Bazel and take under a second. CI's
+# The source lints, which need no Bazel. CI's
 # "Source lints (no Bazel)" job and tools/prepush.sh's source-lints step
 # both run this script, so they cannot drift apart.
 #
@@ -13,16 +13,29 @@
 #                code, no test retries (docs/TESTING.md §6.1, §8.1;
 #                exceptions in tools/lint_test_time_allowlist.txt, which
 #                may only shrink)
-#   testing-rules  tools/check_testing_rules.py: every perf target carries
-#                host qualification (docs/TESTING.md §6.7) and every e2e/soak
-#                target preserves failure artifacts under
-#                TEST_UNDECLARED_OUTPUTS_DIR (docs/TESTING.md §8.2)
+#   testing-rules  tools/check_testing_rules.py [--base <rev>]: every perf
+#                target carries host qualification (docs/TESTING.md §6.7),
+#                every e2e/soak target preserves failure artifacts under
+#                TEST_UNDECLARED_OUTPUTS_DIR (docs/TESTING.md §8.2), no
+#                test computes a number from a process id or names a
+#                shared path or namespace after one (§6.4; known names in
+#                tools/pid_name_baseline.txt), and every sanitizer opt-out
+#                tag gives its reason (§8.5); with --base,
+#                tools/pid_name_baseline.txt adds no line and raises no
+#                count since the merge base with <rev> (a base without
+#                the list holds none)
 #   links        tools/check_links.py: every relative markdown link and
 #                anchor resolves
-#   trace        tools/trace.py --check: every SAFE, CONTRACT and P0
-#                requirement has a tagged test (docs/TESTING.md §3,
-#                docs/DESIGN.md §6; known gaps in tools/trace_waivers.txt,
-#                which may only shrink)
+#   todo-citations  tools/check_todo_citations.py: every TODO.md entry a
+#                tracked file cites is an open entry there (known citations
+#                in tools/todo_citations_baseline.txt, which may only
+#                shrink)
+#   trace        tools/trace.py --check [--base <rev>]: every SAFE,
+#                CONTRACT and P0 requirement has a tagged test
+#                (docs/TESTING.md §3, docs/DESIGN.md §6; known gaps in
+#                tools/trace_waivers.txt, which may only shrink); with
+#                --base, tools/trace_unattached.txt adds no line and raises
+#                no count since the merge base with <rev>
 #   node-matrix  tools/check_node_matrix.py --baseline
 #                tools/check_node_matrix_baseline.txt: every node test has
 #                its matrix cases (docs/TESTING.md §7; the baseline may only
@@ -31,8 +44,14 @@
 #                "Bazel module" table lists exactly MODULE.bazel's
 #                bazel_deps
 #   layers-src   tools/check_layers.py --source-only: no C++ node source
-#                outside talOS/ bypasses the devices layer (RULES.md 2,
-#                REQ-SAFE-27)
+#                outside talOS/ bypasses the devices layer, and no robot
+#                Python reaches past the public talos API (RULES.md 2,
+#                REQ-SAFE-27, REQ-CONTRACT-15)
+#   wire-byte-order  tools/check_wire_byte_order.py: the wire codecs
+#                tools/wire_codecs.txt lists write multi-byte fields by
+#                shifts, never as the host's object representation, and
+#                every source using a wire byte helper is listed
+#                (REQ-CONTRACT-03)
 #   commissioning  tools/check_commissioning.py --base <rev>: no commit
 #                since the merge base with <rev> sets `commissioned = true`
 #                or changes a CAN id in a robot or bench config (RULES.md 4)
@@ -43,6 +62,10 @@
 #
 # Each lint runs whatever the others find and prints its own output, then
 # `source-lints: <lint> ok` or `source-lints: <lint> FAILED`.
+#
+# The lints run under $TALOS_PYTHON when it is set (an interpreter path:
+# //tools:source_lints_test passes the Python Bazel gave it, so the test
+# does not depend on the host's `python3`), else under `python3`.
 #
 # Exit: 0 every lint passed, 1 one failed, 2 a usage error or the workspace
 # is unreachable.
@@ -61,6 +84,7 @@ fi
 cd "$(dirname "${BASH_SOURCE[0]}")/.." ||
   { echo "source-lints: cannot enter the workspace" >&2; exit 2; }
 
+python="${TALOS_PYTHON:-python3}"
 failed=0
 lint() {  # lint NAME COMMAND...
   local name="$1"
@@ -73,16 +97,18 @@ lint() {  # lint NAME COMMAND...
   fi
 }
 
-lint test-time python3 tools/lint_test_time.py
-lint testing-rules python3 tools/check_testing_rules.py
-lint links python3 tools/check_links.py
-lint trace python3 tools/trace.py --check
-lint node-matrix python3 tools/check_node_matrix.py \
+lint test-time "$python" tools/lint_test_time.py
+lint testing-rules "$python" tools/check_testing_rules.py ${base:+--base "$base"}
+lint links "$python" tools/check_links.py
+lint todo-citations "$python" tools/check_todo_citations.py
+lint trace "$python" tools/trace.py --check ${base:+--base "$base"}
+lint node-matrix "$python" tools/check_node_matrix.py \
   --baseline tools/check_node_matrix_baseline.txt
-lint deps python3 tools/check_deps_listed.py
-lint layers-src python3 tools/check_layers.py --source-only
+lint deps "$python" tools/check_deps_listed.py
+lint layers-src "$python" tools/check_layers.py --source-only
+lint wire-byte-order "$python" tools/check_wire_byte_order.py
 if [ -n "$base" ]; then
-  lint commissioning python3 tools/check_commissioning.py --base "$base"
+  lint commissioning "$python" tools/check_commissioning.py --base "$base"
 else
   echo "source-lints: commissioning not run (no --base)"
 fi

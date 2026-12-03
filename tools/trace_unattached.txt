@@ -1,0 +1,16 @@
+# Requirement tags tools/trace.py --check still counts though no test case
+# holds them (docs/TESTING.md §3): `<path> <REQ-ID> <count>`, the number of
+# such tags of that ID in that file. They are file headers, notes inside a
+# test's body or between tests, and tags of a check script that has no test
+# cases. A tag attached to no test that this list does not hold fails the
+# check, and so does a line whose count is higher than what remains (lower
+# it, or delete the line); with --base (CI, tools/prepush.sh), so does a line
+# the list at the merge base lacks or a count raised since, so the list only
+# shrinks: attach each tag to the test case that proves its row, or drop it.
+talOS/events/log/log_kill_test.cc REQ-OPS-31 1
+talOS/rtms/wake_test.cc REQ-RT-19 1
+tools/test_rio_in_the_loop.py REQ-OPS-29 1
+tools/test_rio_in_the_loop.py REQ-RT-25 1
+tools/test_rio_in_the_loop.py REQ-SAFE-16 1
+tools/test_rio_in_the_loop.py REQ-SAFE-17 1
+tools/test_rio_in_the_loop.py REQ-SAFE-18 1

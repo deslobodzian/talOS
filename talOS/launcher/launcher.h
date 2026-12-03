@@ -210,9 +210,10 @@ class Launcher {
                    StopSignals& stop_signals);
 
   // Replaces manifest.json with the session's state and `procs`. Before the
-  // first node starts, and for the final manifest, it is written here and in
+  // first node starts, and at the session's end, it is written here and in
   // place when this returns; only a `durable` one is synced (the roster
-  // before the first node starts, and the final manifest). Once Run starts
+  // before the first node starts, and the session end's two versions: its
+  // end time before the log summary, then the final manifest). Once Run starts
   // the manifest writer, every version is synced, so a power loss mid-match
   // keeps the lifecycle it had reached, and none is written here: the
   // supervision loop restarts crashed nodes and feeds the service watchdog,
@@ -417,7 +418,7 @@ class Launcher {
 
   // Observer reader on the bridge's declared `/hw/status` topic, opened after
   // session segments are created and destroyed before they are unlinked so
-  // Supervise checks `protocol_version_id` once per bridge run (LOG-16).
+  // Supervise checks `protocol_version_id` once per bridge run.
   struct BridgeStatusObserver;
 
   // Starts `proc`'s pending run: restart `restart_count + 1` into a fresh

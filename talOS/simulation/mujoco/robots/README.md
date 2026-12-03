@@ -17,8 +17,13 @@ bazel run //talOS/simulation/mujoco/robots:generate_robot -- \
 Under `bazel run`, relative paths are from the workspace root. The output
 depends only on the file's contents and name: two runs give the same bytes,
 and every number is written with six significant digits. `--check` writes
-nothing and exits 1, printing the regenerate command and a diff, when
-`--out` is not what the parameters give.
+nothing and exits 1 when `--out` is not what the parameters give, printing
+the regenerate command, and a diff when `--out` exists but differs (a
+missing or non-UTF-8 `--out` gets the command alone).
+`--talos-repository NAME`, talOS's canonical repository name, makes that
+command name the generator by the main repository's name for talOS;
+empty, the default, means talOS is the main repository.
+`robot_model_sync_test` (below) passes it.
 
 The model follows [the rules every robot model meets](../README.md#writing-a-robot-model)
 (one root body, the field's collision bits, one plain `<motor>` per talOS
@@ -52,7 +57,7 @@ each rule below, naming the key (`flywheel.exit_offset_m`,
 | `[motors.<name>]` | one per motor a part names, and each drives a part: `gear`, the config's `rotor_to_sensor_ratio` × `sensor_to_mechanism_ratio`; `rotor_inertia_kg_m2`, J_rotor |
 | `[swerve]` | `wheel_radius_m`, `wheel_mass_kg`, `module_mass_kg`, and `[[swerve.modules]]`: `name`, `x_m`, `y_m` (inside the frame), `drive_motor`, `steer_motor`; at least three modules, not all on one line. Required with `root = "free"`, refused with `"welded"` |
 | `[intake]` | a ramp from the carpet over the front bumper, rollers above it: `motor`; `roller_count` (1 to 8), `roller_radius_m`, `roller_mass_kg`; `roller_first_fraction`, `roller_last_fraction`, the first and last roller's place along the ramp from its lip; `ramp_angle_deg`, `lip_height_m`, `top_above_bumper_m` (the ramp, and the bridge behind it, top out this far above the bumper); `width_m`, no wider than the hopper; `compression_m`, how much a piece is squeezed between roller and ramp |
-| `[hopper]` | needs `[flywheel]` and `[feeder]`: `width_m`, its width across the robot; `step_m`, with an `[intake]` (and only then): how far the floor's front edge is below the intake's bridge, at most a piece's radius; `floor_front_m`, without an intake (and only then): the floor's height at the frame's front; `floor_slope_deg`, how steeply the floor falls toward the rear, down to the feeder, which must leave it above the belly pan; `wall_top_m`, above the feeder |
+| `[hopper]` | needs `[flywheel]` and `[feeder]`: `width_m`, its width across the robot; `step_m`, with an `[intake]` (and only then): how far the floor's front edge is below the intake's bridge, less than a piece's radius; `floor_front_m`, without an intake (and only then): the floor's height at the frame's front; `floor_slope_deg`, how steeply the floor falls toward the rear, down to the feeder, which must leave it above the belly pan; `wall_top_m`, above the feeder |
 | `[feeder]` | the hopper's gate, one roller across it; needs `[hopper]`: `motor`; `ratio`, required when `motor` is the intake's (the feeder is then belted to it at this ratio) and refused otherwise; `x_m`, its axle, with the hopper's floor in front of it and room behind it, inside the frame, for the pocket; `roller_radius_m`, `roller_mass_kg`; `compression_m`, how far its underside is below a piece's diameter above the floor |
 | `[flywheel]` | needs `[hopper]` (its pocket is the inlet): `motor`; `radius_m`, `width_m`, `mass_kg`, `inertia_kg_m2`; `axle_x_m`, `axle_z_m`; `compression_m`, the squeeze between wheel and hood; `hood_start_deg`, where the hood starts about the axle (from +x toward +z); `exit_elevation_deg`, the launch elevation, backward over the robot's rear; `exit_offset_m`, how far beyond the hood's end along the launch axis the exit sits; `efficiency` (0 to 1] |
 | `[[beam_breaks]]` | `name` (no motor's); `position_m`, `[x, y, z]`; `direction`, the beam's direction; `cutoff_m`, the beam's length |
@@ -185,10 +190,10 @@ On `rebuilt_2026` the swerve example stands 0.525 m tall (its hood; the
 hopper's walls and the wall above its feeder, `hopper.wall_top_m`, reach
 0.52 m, and `flywheel.axle_z_m` sets the hood), so it passes under a
 TRENCH, whose arm is 22.25 in (0.565 m) above the carpet. Its exit, a
-site at 0.613 m, is then inside the arm (0.565 to 0.667 m): a launch
-while the exit is inside any geom places the piece inside that geom, and
-MuJoCo throws it out (the scripted shooter does not check the exit against
-the field), so this robot does not shoot under a TRENCH. It does not cross a BUMP reliably: at rest its
+site at 0.613 m, is then inside the arm (0.565 to 0.667 m), so this robot
+does not shoot under a TRENCH: the scripted shooter holds the piece in the
+inlet while it would overlap the arm at the exit
+([scripted shooter](../README.md#writing-a-robot-model)). It does not cross a BUMP reliably: at rest its
 intake ramp's lowest edge is about 5 mm above the carpet
 (`intake.lip_height_m` less the plate's thickness at
 `intake.ramp_angle_deg`), below the BUMP's 0.61 in (15.5 mm) lip, so the

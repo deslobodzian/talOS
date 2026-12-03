@@ -4,6 +4,8 @@
 
 #include <cmath>
 #include <limits>
+#include <opencv2/calib3d.hpp>
+#include <opencv2/core.hpp>
 #include <vector>
 
 namespace talos::vision {
@@ -91,15 +93,148 @@ TEST(CalibrationTest, DistortionAndUndistortRoundTrip) {
   }
 }
 
-TEST(CalibrationTest, CameraMounting) {
-  CameraMounting mount = CameraMounting::Identity();
+// The calibrate tool writes OpenCV's (k1, k2, p1, p2, k3), so distortion is
+// applied and undone in OpenCV's convention, checked against OpenCV itself
+// rather than a round trip through our own pair (a round trip passes with p1
+// and p2 swapped in both). OpenCV's model, for normalized (x, y) and
+// r2 = x^2 + y^2, with radial = 1 + k1 r2 + k2 r2^2 + k3 r2^3:
+//   x' = x radial + 2 p1 x y + p2 (r2 + 2 x^2)
+//   y' = y radial + p1 (r2 + 2 y^2) + 2 p2 x y
+// Points span a 1280x800 image to its corners, where the tangential terms are
+// largest: swapping p1 and p2 moves the corner (0, 0) by 2.5 px in u and 1.0 px
+// in v, over 10^4 times the undistort tolerance (ours and OpenCV's converged
+// inverse agree within 4e-6 px) and 10^6 times the projection one.
+TEST(CalibrationTest, DistortionMatchesOpenCvAcrossTheImage) {
+  CameraIntrinsics intr;
+  intr.fx = 900.0;
+  intr.fy = 905.0;
+  intr.cx = 641.5;
+  intr.cy = 398.25;
+  intr.k1 = -0.12;
+  intr.k2 = 0.03;
+  intr.p1 = 1.5e-3;
+  intr.p2 = -1.0e-3;
+  intr.k3 = -0.004;
+  intr.image_width = 1280;
+  intr.image_height = 800;
+  const cv::Matx33d camera_matrix(intr.fx, 0, intr.cx, 0, intr.fy, intr.cy, 0,
+                                  0, 1);
+  const cv::Vec<double, 5> distortion(intr.k1, intr.k2, intr.p1, intr.p2,
+                                      intr.k3);
 
-  EXPECT_TRUE(mount.T_robot_camera.act(Eigen::Vector3d::UnitZ())
-                  .isApprox(Eigen::Vector3d::UnitX()));
-  const auto yawed =
-      CameraMounting::FromExtrinsics(0, 0, 0, 0, 0, std::acos(-1.0) / 2);
-  EXPECT_TRUE(yawed.T_robot_camera.act(Eigen::Vector3d::UnitZ())
-                  .isApprox(Eigen::Vector3d::UnitY()));
+  // Normalized rays on a 9 x 7 grid whose outer ring lands on the image edges.
+  std::vector<cv::Point3d> rays;
+  for (int i = 0; i <= 8; ++i) {
+    for (int j = 0; j <= 6; ++j) {
+      const double x = (-intr.cx + i * (1279.0 / 8.0)) / intr.fx;
+      const double y = (-intr.cy + j * (799.0 / 6.0)) / intr.fy;
+      const double z = 1.0 + 0.25 * ((i + j) % 4);
+      rays.emplace_back(x * z, y * z, z);
+    }
+  }
+  std::vector<cv::Point2d> opencv_pixels;
+  cv::projectPoints(rays, cv::Vec3d::zeros(), cv::Vec3d::zeros(), camera_matrix,
+                    distortion, opencv_pixels);
+  std::vector<cv::Point2d> opencv_normalized;
+  cv::undistortPoints(
+      opencv_pixels, opencv_normalized, camera_matrix, distortion,
+      cv::noArray(), cv::noArray(),
+      cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 100,
+                       1e-12));
+
+  ASSERT_EQ(opencv_pixels.size(), rays.size());
+  for (size_t n = 0; n < rays.size(); ++n) {
+    const Eigen::Vector3d p(rays[n].x, rays[n].y, rays[n].z);
+    Eigen::Vector2d uv;
+    ASSERT_TRUE(intr.ProjectPoint(p, &uv));
+    EXPECT_NEAR(uv.x(), opencv_pixels[n].x, 1e-6) << "point " << n;
+    EXPECT_NEAR(uv.y(), opencv_pixels[n].y, 1e-6) << "point " << n;
+
+    const Eigen::Vector2d pixel(opencv_pixels[n].x, opencv_pixels[n].y);
+    const Eigen::Vector2d ideal = intr.UndistortPoint(pixel);
+    EXPECT_NEAR(ideal.x(), intr.fx * opencv_normalized[n].x + intr.cx, 1e-4)
+        << "point " << n;
+    EXPECT_NEAR(ideal.y(), intr.fy * opencv_normalized[n].y + intr.cy, 1e-4)
+        << "point " << n;
+  }
+}
+
+// The mount convention (field_sim/sim_camera.h; evaluation/README.md
+// `--mount`): yaw about robot +Z, then pitch about the yawed +Y (positive
+// tips the lens down), then roll about the resulting +X, the lens axis:
+// intrinsic Z-Y'-X'', so the mount rotation is R = Rz(yaw) Ry(pitch)
+// Rx(roll). Its columns are where the camera's own forward (lens), left and
+// up land in the robot frame, and the optical frame (+x right, +y down,
+// +z lens) maps lens = optical +z, left = optical -x, up = optical -y.
+// With c = cos, s = sin, the hand-multiplied product is
+//   R = [ cy cp   cy sp sr - sy cr   cy sp cr + sy sr ]
+//       [ sy cp   sy sp sr + cy cr   sy sp cr - cy sr ]
+//       [ -sp     cp sr              cp cr            ]
+// Rows:
+// - roll +90: Rx(90) takes left (+Y) to +Z and up (+Z) to -Y, so a point on
+//   the optical +y axis (image down) lands on robot +Y (left).
+// - pitch +30: lens (cos 30, 0, -sin 30) looks 30 degrees down; up is
+//   (sin 30, 0, cos 30).
+// - yaw +90: lens +Y, left -X.
+// - roll 180, pitch 20: Ry(20) Rx(180) = Ry(20) diag(1, -1, -1): lens
+//   (cos 20, 0, -sin 20) still looks 20 degrees down, left -Y, up
+//   (-sin 20, 0, -cos 20). The reversed order Rx(180) Ry(20) gives lens
+//   (cos 20, 0, +sin 20), 40 degrees off.
+// - yaw 30, pitch -15, roll 10: the matrix above at those angles,
+//   lens (0.836516303738, 0.482962913145, 0.258819045103) (15 degrees up),
+//   left (-0.531326050727, 0.830396804189, 0.167731259497),
+//   up (-0.133914530204, -0.277827234303, 0.951251242564).
+TEST(CalibrationTest, CameraMountingFollowsIntrinsicYawPitchRoll) {
+  const double deg = std::acos(-1.0) / 180.0;
+  const double c20 = std::cos(20 * deg), s20 = std::sin(20 * deg);
+  struct Row {
+    const char* name;
+    double roll_deg, pitch_deg, yaw_deg;
+    Eigen::Vector3d lens, left, up;
+  };
+  const Row rows[] = {
+      {"identity", 0, 0, 0, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}},
+      {"roll +90", 90, 0, 0, {1, 0, 0}, {0, 0, 1}, {0, -1, 0}},
+      {"pitch +30",
+       0,
+       30,
+       0,
+       {std::sqrt(3.0) / 2, 0, -0.5},
+       {0, 1, 0},
+       {0.5, 0, std::sqrt(3.0) / 2}},
+      {"yaw +90", 0, 0, 90, {0, 1, 0}, {-1, 0, 0}, {0, 0, 1}},
+      {"roll 180, pitch 20",
+       180,
+       20,
+       0,
+       {c20, 0, -s20},
+       {0, -1, 0},
+       {-s20, 0, -c20}},
+      {"yaw 30, pitch -15, roll 10",
+       10,
+       -15,
+       30,
+       {0.836516303738, 0.482962913145, 0.258819045103},
+       {-0.531326050727, 0.830396804189, 0.167731259497},
+       {-0.133914530204, -0.277827234303, 0.951251242564}},
+  };
+  for (const auto& row : rows) {
+    SCOPED_TRACE(row.name);
+    const auto mount =
+        CameraMounting::FromExtrinsics(0.1, -0.2, 0.3, row.roll_deg * deg,
+                                       row.pitch_deg * deg, row.yaw_deg * deg);
+    const auto& rotation = mount.T_robot_camera.rotation();
+    const Eigen::Vector3d lens = rotation.act(Eigen::Vector3d::UnitZ());
+    const Eigen::Vector3d left = rotation.act(-Eigen::Vector3d::UnitX());
+    const Eigen::Vector3d up = rotation.act(-Eigen::Vector3d::UnitY());
+    for (int i = 0; i < 3; ++i) {
+      EXPECT_NEAR(lens(i), row.lens(i), 1e-9) << "lens axis " << i;
+      EXPECT_NEAR(left(i), row.left(i), 1e-9) << "left axis " << i;
+      EXPECT_NEAR(up(i), row.up(i), 1e-9) << "up axis " << i;
+    }
+    EXPECT_TRUE(mount.T_robot_camera.translation().isApprox(
+        Eigen::Vector3d(0.1, -0.2, 0.3)));
+  }
 }
 
 TEST(CalibrationTest, UndistortGuardsNonPositiveRadial) {

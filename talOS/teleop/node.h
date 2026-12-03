@@ -211,11 +211,7 @@ class Teleop {
             }
           }
         } else {
-          const double raw = stick.axis(b.axis);
-          if (!std::isfinite(raw)) {
-            invalid_axis = true;
-            continue;
-          }
+          const double raw = stick.axis(b.axis);  // finite, in [-1, 1]
           if (std::abs(raw) > b.deadband_frac) {
             any_live = true;
             if (!sub.field_set[b.axis_field.field_id]) {

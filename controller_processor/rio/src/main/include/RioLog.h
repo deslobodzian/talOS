@@ -107,7 +107,7 @@ enum class LogKind : uint8_t {
   kNeutralSend,     // NeutralOut send failing/recovered (flag = failed)
   kDeviceReset,     // device reset latched (flag = sensor)
   kCanBusStatus,    // text only; index = bus * 2 + (recovered ? 1 : 0)
-  kMessage,         // text only; index names the message for rate limiting
+  kMessage,         // text only; index is a RioMessage (below)
   kCount,
 };
 
@@ -397,5 +397,44 @@ class RioLog {
   std::atomic<bool> stop_{false};
   std::thread thread_;
 };
+
+// The index (rate-limit key) of every LogKind::kMessage line, one per kind of
+// line, so the logger never coalesces one line into another's. Every poster
+// of a kMessage takes its index from here: a new line takes a free entry or
+// one appended at the end. The values count up from 0 with no gaps, so no
+// two entries share an index; the static_asserts below pin each to the value
+// it has always had.
+enum RioMessage : uint16_t {
+  kConfigureFailedMessage,         // PhoenixBackend.cpp: configure failure
+  kSocketMessage,                  // SocketLinkTick.h: socket open failed
+  kPersistMessage,                 // Robot.cpp: saved configuration
+  kSocketOpenMessage,              // SocketLinkTick.h: open after failures
+  kSocketLostMessage,              // SocketLinkTick.h: socket lost
+  kSocketReplacedMessage,          // SocketLinkTick.h: socket replaced
+  kSocketSendMessage,              // SocketLinkTick.h: send failing
+  kFreeMessage7,                   // unused
+  kCanBusReaderMessage,            // PhoenixBackend.cpp: CAN bus reader
+  kCommandExpiryMessage,           // LoopConsole: command expiry
+  kConfigRefusedMessage,           // LoopConsole: configuration refused
+  kWatchdogReportsDroppedMessage,  // LoopConsole: watchdog reports dropped
+  kSocketWouldBlockMessage,        // LoopConsole: send would block
+  kRestoreFailedMessage,           // PhoenixBackend.cpp: restore failure
+  kSocketSendRecoveredMessage,     // SocketLinkTick.h: sending again
+  kFreeMessage15,                  // unused
+  // PhoenixBackend.cpp: a Pro licence refusal, one key per motor slot, from
+  // here to kRioMessageEnd.
+  kProLicenceRefusedMessage,
+  kRioMessageEnd = kProLicenceRefusedMessage + 16,
+};
+static_assert(kRioMessageEnd <= RioLog::kKeysPerKind);
+static_assert(kConfigureFailedMessage == 0 && kSocketMessage == 1 &&
+              kPersistMessage == 2 && kSocketOpenMessage == 3 &&
+              kSocketLostMessage == 4 && kSocketReplacedMessage == 5 &&
+              kSocketSendMessage == 6 && kCanBusReaderMessage == 8 &&
+              kCommandExpiryMessage == 9 && kConfigRefusedMessage == 10 &&
+              kWatchdogReportsDroppedMessage == 11 &&
+              kSocketWouldBlockMessage == 12 && kRestoreFailedMessage == 13 &&
+              kSocketSendRecoveredMessage == 14 &&
+              kProLicenceRefusedMessage == 16);
 
 }  // namespace talos::rio

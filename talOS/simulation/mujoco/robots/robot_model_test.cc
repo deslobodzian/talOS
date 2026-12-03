@@ -1,12 +1,14 @@
 // The generated example models (REQ-DEV-41) against the plant's rules and
 // the conventions README.md states: each assembles on the flat carpet and the
 // 2026 field, binds every motor its parameter file names and carries a
-// scripted-shooter contract MakeScriptedShooters accepts; each exit and each
-// preload site clears the robot's geoms; each beam break closes on a piece in
-// its path; at rest on the carpet it stays still, warns nothing, reads its
+// scripted-shooter contract MakeScriptedShooters accepts; each motor's joint
+// carries the inertia worked by hand from its parameter file; each exit and
+// each preload site clears the robot's geoms; each beam break closes on a piece
+// in its path; at rest on the carpet it stays still, warns nothing, reads its
 // beam breaks open, and touches the carpet with its wheels alone; and the
 // hopper holds its preloads behind a stopped feeder and feeds every one of
-// them to the inlet through a turning one.
+// them to the inlet through a turning one. A positive steer motor turns a
+// swerve module counter-clockwise.
 
 #include <gtest/gtest.h>
 #include <mujoco/mujoco.h>
@@ -61,11 +63,43 @@ struct Beam {
   double cutoff_m;
 };
 
+// A motor of a parameter file: its name as a config gives it, its gear, and
+// the inertia its joint `<name>_joint` carries, worked by hand from the
+// parameter file (below): the part's own about the joint's axis plus the
+// joint's armature, gear² × rotor_inertia_kg_m2 (README.md "Rotor inertia").
+struct Motor {
+  std::string_view name;
+  double gear;
+  double joint_inertia_kg_m2;
+};
+
+// The examples' parts (examples/*.toml), about each joint's axis. Every
+// rotor_inertia_kg_m2 is 1e-4.
+// A roller: a solid cylinder about its axis, ½ m r², m 0.3 kg, r 0.0254 m.
+constexpr double kRollerKgM2 = 0.5 * 0.3 * 0.0254 * 0.0254;  // 9.6774e-5
+// A swerve wheel: a solid sphere, 2/5 m r², m 0.25 kg, r 0.0508 m.
+constexpr double kWheelKgM2 = 0.4 * 0.25 * 0.0508 * 0.0508;  // 2.58064e-4
+// A swerve module's steering body, about every axis (README.md).
+constexpr double kModuleKgM2 = 0.004;
+// The flywheel: flywheel.inertia_kg_m2, about its spin axis.
+constexpr double kFlywheelSpinKgM2 = 0.0025;
+constexpr double kRotorKgM2 = 1e-4;
+// Drive (G 6.75): the wheel, 2.58064e-4 + 6.75² × 1e-4 = 4.814314e-3.
+constexpr double kDriveJointKgM2 = kWheelKgM2 + 6.75 * 6.75 * kRotorKgM2;
+// Steer (G 12.8) turns the module and its wheel about z:
+// 0.004 + 2.58064e-4 + 12.8² × 1e-4 = 2.0642064e-2.
+constexpr double kSteerJointKgM2 =
+    kModuleKgM2 + kWheelKgM2 + 12.8 * 12.8 * kRotorKgM2;
+// A roller (G 1): 9.6774e-5 + 1e-4 = 1.96774e-4.
+constexpr double kRollerJointKgM2 = kRollerKgM2 + kRotorKgM2;
+// The flywheel (G 1): 0.0025 + 1e-4 = 2.6e-3.
+constexpr double kFlywheelJointKgM2 = kFlywheelSpinKgM2 + kRotorKgM2;
+
 struct Robot {
   const char* name;
   const char* xml_variable;
   // The motors and beam breaks of its parameter file, as a config names them.
-  std::vector<std::pair<std::string_view, double>> motors;  // name, gear
+  std::vector<Motor> motors;
   std::vector<Beam> beams;
   bool free_root;
   std::size_t preloads;
@@ -80,17 +114,17 @@ const std::vector<Robot>& Robots() {
   static const auto* const robots = new std::vector<Robot>{
       {"swerve_robot",
        "SWERVE_ROBOT_XML",
-       {{"front_left_drive", 6.75},
-        {"front_left_steer", 12.8},
-        {"front_right_drive", 6.75},
-        {"front_right_steer", 12.8},
-        {"back_left_drive", 6.75},
-        {"back_left_steer", 12.8},
-        {"back_right_drive", 6.75},
-        {"back_right_steer", 12.8},
-        {"roller", 1.0},
-        {"feeder", 1.0},
-        {"flywheel", 1.0}},
+       {{"front_left_drive", 6.75, kDriveJointKgM2},
+        {"front_left_steer", 12.8, kSteerJointKgM2},
+        {"front_right_drive", 6.75, kDriveJointKgM2},
+        {"front_right_steer", 12.8, kSteerJointKgM2},
+        {"back_left_drive", 6.75, kDriveJointKgM2},
+        {"back_left_steer", 12.8, kSteerJointKgM2},
+        {"back_right_drive", 6.75, kDriveJointKgM2},
+        {"back_right_steer", 12.8, kSteerJointKgM2},
+        {"roller", 1.0, kRollerJointKgM2},
+        {"feeder", 1.0, kRollerJointKgM2},
+        {"flywheel", 1.0, kFlywheelJointKgM2}},
        {{"intake_beam", {0.41925, -0.28, 0.29556}, {0, 1, 0}, 0.54},
         {"beam_break", {-0.21776, -0.27, 0.15}, {0, 1, 0}, 0.54}},
        true,
@@ -99,7 +133,8 @@ const std::vector<Robot>& Robots() {
        10},
       {"shooter_rig",
        "SHOOTER_RIG_XML",
-       {{"roller", 1.0}, {"flywheel", 1.0}},
+       {{"roller", 1.0, kRollerJointKgM2},
+        {"flywheel", 1.0, kFlywheelJointKgM2}},
        {{"intake_beam", {-0.06, -0.27, 0.195}, {0, 1, 0}, 0.54},
         {"beam_break", {-0.21776, -0.27, 0.18}, {0, 1, 0}, 0.54}},
        false,
@@ -125,8 +160,8 @@ std::string Runfile(const char* variable) {
 std::vector<PlantMotor> Motors(const Robot& robot) {
   std::vector<PlantMotor> motors;
   motors.reserve(robot.motors.size());
-  for (const auto& [name, gear] : robot.motors) {
-    motors.push_back(PlantMotor{name, gear, kKt, kKe, kR, kBm});
+  for (const Motor& motor : robot.motors) {
+    motors.push_back(PlantMotor{motor.name, motor.gear, kKt, kKe, kR, kBm});
   }
   return motors;
 }
@@ -219,9 +254,15 @@ class RobotModelTest : public ::testing::TestWithParam<Robot> {};
 
 // REQ-DEV-41: one model assembles on the flat carpet and on the 2026 field
 // (self-contained, the collision contract, names clear of the field's), and
-// every motor its parameter file names binds an actuator whose rotor inertia
-// is the model's armature, not the light free-flight value.
+// every motor its parameter file names binds an actuator that is not light,
+// whose inertia J_act (plant.h's Binding: free flight at the reference pose,
+// armature included) is the joint's inertia worked by hand (Motor: its parts
+// about the axis plus the armature, G² × rotor_inertia_kg_m2) and whose
+// J_rotor is J_act / G². On the welded rig the two are equal; a free
+// chassis's mobility lowers J_act, by at most kFreeChassisFraction (measured:
+// 5.1e-4 for the swerve example's flywheel, 1.1e-4 for its steering).
 TEST_P(RobotModelTest, AssemblesOnEveryWorldAndBindsEveryMotor) {
+  constexpr double kFreeChassisFraction = 1e-3;
   const Robot& robot = GetParam();
   const std::vector<PlantMotor> motors = Motors(robot);
   for (const std::string& field : {std::string(), Runfile("FIELD_XML")}) {
@@ -240,11 +281,84 @@ TEST_P(RobotModelTest, AssemblesOnEveryWorldAndBindsEveryMotor) {
     plant->AddRules(*shooters);
     ASSERT_EQ(plant->bindings().size(), motors.size());
     for (const MujocoPlant::Binding& binding : plant->bindings()) {
-      EXPECT_TRUE(std::isfinite(binding.rotor_inertia_kg_m2))
-          << motors[binding.motor].name;
-      EXPECT_FALSE(binding.light) << motors[binding.motor].name;
+      const Motor& motor = robot.motors[binding.motor];
+      SCOPED_TRACE(std::string(motor.name));
+      EXPECT_FALSE(binding.light);
+      const double hand = motor.joint_inertia_kg_m2;
+      EXPECT_LE(binding.inertia_kg_m2, hand * (1 + 1e-9));
+      EXPECT_GE(binding.inertia_kg_m2,
+                hand * (1 - (robot.free_root ? kFreeChassisFraction : 1e-9)));
+      EXPECT_NEAR(binding.rotor_inertia_kg_m2,
+                  binding.inertia_kg_m2 / (motor.gear * motor.gear),
+                  1e-12 * binding.inertia_kg_m2);
     }
     EXPECT_EQ(plant->chassis().has_value(), robot.free_root);
+  }
+}
+
+// REQ-DEV-41: each motor's joint carries the inertia worked by hand from its
+// parameter file (Motor): on the compiled robot alone, the joint-space
+// inertia on the joint's own coordinate (the diagonal of MuJoCo's mass
+// matrix, its subtree about its axis plus its armature) is that value, and
+// the flywheel body's inertia about its joint's axis is
+// flywheel.inertia_kg_m2. The generator's other principal value of the
+// flywheel (inertia_kg_m2 / 2 + 0.001, 0.00225) about the joint's axis
+// misses both by 10 %. On the welded rig, where nothing else moves with a
+// joint, a torque of kAlphaRadPerS2 times that inertia on every motor's
+// joint at once spins each up at kAlphaRadPerS2: after kSteps of the model's
+// own step h, each joint turns at kAlphaRadPerS2 × kSteps × h.
+TEST_P(RobotModelTest, JointInertiaIsThePartsAboutItsAxisPlusArmature) {
+  constexpr double kAlphaRadPerS2 = 10.0;
+  constexpr int kSteps = 100;
+  const Robot& robot = GetParam();
+  const Alone alone = CompileAlone(robot);
+  const mjModel* m = alone.model.get();
+  mjData* d = alone.data.get();
+  mj_forward(m, d);
+  std::vector<mjtNum> unit(static_cast<std::size_t>(m->nv), 0.0);
+  std::vector<mjtNum> column(unit.size());
+  std::vector<int> dofs;
+  for (const Motor& motor : robot.motors) {
+    SCOPED_TRACE(std::string(motor.name));
+    const int joint = mj_name2id(m, mjOBJ_JOINT,
+                                 (std::string(motor.name) + "_joint").c_str());
+    ASSERT_GE(joint, 0);
+    const int dof = m->jnt_dofadr[joint];
+    dofs.push_back(dof);
+    unit[dof] = 1.0;
+    mj_mulM(m, d, column.data(), unit.data());
+    unit[dof] = 0.0;
+    EXPECT_NEAR(column[dof], motor.joint_inertia_kg_m2,
+                1e-6 * motor.joint_inertia_kg_m2);
+  }
+
+  // The flywheel body's inertia about its joint's axis, from its principal
+  // inertias and their frame, both in the body's frame as the joint's axis.
+  const int flywheel = mj_name2id(m, mjOBJ_JOINT, "flywheel_joint");
+  ASSERT_GE(flywheel, 0);
+  const int body = m->jnt_bodyid[flywheel];
+  std::array<mjtNum, 9> frame{};
+  mju_quat2Mat(frame.data(), At(m->body_iquat, 4, body));
+  const mjtNum* axis = At(m->jnt_axis, 3, flywheel);
+  double spin_kg_m2 = 0.0;
+  for (int k = 0; k < 3; ++k) {
+    const double along =
+        axis[0] * frame[k] + axis[1] * frame[3 + k] + axis[2] * frame[6 + k];
+    spin_kg_m2 += At(m->body_inertia, 3, body)[k] * along * along;
+  }
+  EXPECT_NEAR(spin_kg_m2, kFlywheelSpinKgM2, 1e-6 * kFlywheelSpinKgM2);
+
+  if (robot.free_root) return;  // a free chassis moves with every joint
+  for (std::size_t i = 0; i < robot.motors.size(); ++i) {
+    d->qfrc_applied[dofs[i]] =
+        kAlphaRadPerS2 * robot.motors[i].joint_inertia_kg_m2;
+  }
+  for (int step = 0; step < kSteps; ++step) mj_step(m, d);
+  const double expected = kAlphaRadPerS2 * kSteps * m->opt.timestep;
+  for (std::size_t i = 0; i < robot.motors.size(); ++i) {
+    EXPECT_NEAR(d->qvel[dofs[i]], expected, 1e-6 * expected)
+        << robot.motors[i].name << " after " << kSteps << " steps of "
+        << m->opt.timestep << " s";
   }
 }
 
@@ -625,6 +739,63 @@ TEST(RobotModelSwerveTest, NoseDownTiltKeepsThePreloads) {
     mju_zero(At(d->qvel, 1, dof), 6);
   }
   EXPECT_EQ(OutsideTheHopper(m, d, robot), "");
+}
+
+// The heading of a body's +x axis in the world's x-y plane, CCW+ from above.
+double Heading(const mjData* d, int body) {
+  const mjtNum* frame = At(d->xmat, 9, body);
+  return std::atan2(frame[3], frame[0]);
+}
+
+// REQ-DEV-41: a positive steer motor turns its module counter-clockwise seen
+// from above, the convention the drivetrain code steers by: a module's
+// azimuth is CCW+ from robot forward (talOS/msgs/geometry.fbs
+// SwerveModulePosition) and OptimizeSwerveModule's steer_delta_rad is added
+// to the steer motor's measured angle (talOS/geometry/swerve_module.h). On
+// the flat carpet, every other motor neutral with back-EMF, kSteerVolts on
+// one steer motor for kSteerSteps: its rotor's position rises, and its
+// module's +x axis (the wheel's rolling direction at steer 0), read from the
+// bodies' world orientation and not from the joint, turns CCW relative to the
+// chassis's by more than kTurnRad (measured: 0.72 rad).
+TEST(RobotModelSwerveTest, PositiveSteerTurnsTheModuleCounterClockwise) {
+  constexpr double kSteerVolts = 2.0;
+  constexpr int kSteerSteps = 20;  // 0.1 s
+  constexpr double kTurnRad = 0.1;
+  const Robot& robot = Robots()[0];
+  ASSERT_STREQ(robot.name, "swerve_robot");
+  const std::vector<PlantMotor> motors = Motors(robot);
+  std::unique_ptr<MujocoPlant> plant = Make(robot, "", motors);
+  BindAll(*plant, robot, motors);
+  const mjModel* m = plant->model();
+  const mjData* d = plant->data();
+  std::vector<PlantDrive> drives(motors.size(), PlantDrive{0.0, true});
+  ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
+  for (const std::string_view module : {"front_left", "back_right"}) {
+    SCOPED_TRACE(std::string(module));
+    std::size_t steer = motors.size();
+    for (std::size_t i = 0; i < motors.size(); ++i) {
+      if (motors[i].name == std::string(module) + "_steer") steer = i;
+    }
+    ASSERT_LT(steer, motors.size());
+    const int body =
+        mj_name2id(m, mjOBJ_BODY, (std::string(module) + "_module").c_str());
+    const int chassis = mj_name2id(m, mjOBJ_BODY, "chassis");
+    ASSERT_GE(body, 0);
+    auto relative = [&] {
+      return std::remainder(Heading(d, body) - Heading(d, chassis),
+                            2 * std::numbers::pi);
+    };
+    const double from_rad = relative();
+    const double from_rot = plant->rotor(steer).position_rot;
+    drives[steer] = PlantDrive{kSteerVolts, true};
+    ASSERT_TRUE(plant->Step(kSteerSteps, drives)) << plant->failure();
+    drives[steer] = PlantDrive{0.0, true};
+    EXPECT_GT(plant->rotor(steer).position_rot, from_rot);
+    const double turned_rad = relative() - from_rad;
+    EXPECT_GT(turned_rad, kTurnRad);
+    std::cout << module << " turned " << turned_rad << " rad in "
+              << kSteerSteps * kStepS << " s at " << kSteerVolts << " V\n";
+  }
 }
 
 // REQ-DEV-41: the swerve example passes under a TRENCH of the 2026 field.

@@ -9,7 +9,8 @@ Architecture and configuration invariants live in
 
 **Phase one asks.** Every binary in the config is run with `--describe`, up
 to one probe per hardware thread at a time, so the roster takes about as long
-as its slowest probe (graph readers, described again, as long as theirs). A node
+as its slowest probe (graph readers, described again, as long as theirs; the
+[Studio bridge](#studio-bridge)'s is waited for at most 1 s past the others). A node
 given that flag builds itself on a `SimulatedEventLoop`, prints the manifest its
 constructor registered as JSON, and exits zero. The simulated loop's channels
 live inside the process, so this touches no shared memory, no hardware and no
@@ -172,9 +173,15 @@ lock again once the config is read, runs
 [retention](#session-segments-and-logs) without it if there is still no
 room, then takes it, and is refused if it cannot. Another launch in the same
 state may take the lock and start recording while that retention runs, so
-retention without the lock removes only sessions whose manifest records an
-`end_wall_ns` (their launcher shut down) and no launch that recorded
-nothing. Any other lock failure refuses the launch before retention.
+retention without the lock removes only sessions whose manifest is the
+final version (`final_version`, written after the log summary has read
+every log; in a manifest from before that field, a nonzero `end_wall_ns`),
+and no launch that recorded nothing. It does so on a log root that takes
+no advisory locks too, where no `session.lock` is held to stop it: a
+launcher whose end has made `end_wall_ns` durable is still reading its
+logs. A session whose launcher was killed before its final version is
+removed only by a launch that holds the lock, as one killed before its end
+is. Any other lock failure refuses the launch before retention.
 
 Next, before any probe, the launcher prepares the
 [live registry](../introspection/README.md#prepared-by-the-launcher), so every
@@ -190,7 +197,15 @@ that builds them, `bazel build` of their labels (in a bundle, it says the
 bundle lacks them); it is an error unless every one of them is non-critical.
 The [Studio bridge](#studio-bridge) is neither: a probe of it that does not
 answer, its binary missing or not, is one warning of its own (with the same
-build command or bundle note), and the session runs without it.
+build command or bundle note), and the session runs without it for the
+whole session, its reason in the manifest's `studio_bridge_left_out`
+([session manifest](#session-manifest)). Its probe
+runs beside the others but does not hold the roster: one still running 1 s
+(`kStudioProbeGrace`) after every other member's first probe has returned is
+killed and counts as not answering (`no answer within 1000 ms of the other
+members' probes`), and it is never described a second time with the graph.
+When the launcher cannot make the pipe or thread that probe needs, the bridge
+is not probed at all and counts as not answering (`not probed (pipe: ...)`).
 `--describe-timeout-ms MS` sets the per-binary deadline. A binary that cannot
 be run at all is reported with the step and errno that stopped it, as a spawn
 is ([restarts](#restarts)): `did not answer --describe (execv <path>: Exec
@@ -209,7 +224,9 @@ Each node's describe also lists every parameter key its constructor read with
 `param` or `param_of`, set or not
 ([introspection](../introspection/README.md#describe)). After phase one the
 launcher checks every subsystem table against them (`LintParameterKeys`): a
-key that is not a framework key (`config::kFrameworkSubsystemKeys`) and that
+key that is not a framework key (`config::kFrameworkSubsystemKeys`; config
+load has already refused `[simulation]` there,
+[configuration](../../ARCHITECTURE.md#configuration)) and that
 no node read is an error naming the subsystem, the key as `param` names it
 (`detector.sigma`, `geometry.modules[0].x_m`), the files that set it and,
 when one is close, the nearest key a node read there, one error per key with
@@ -226,9 +243,23 @@ A subsystem whose own node did not answer its probe is not checked, and a
 finding elsewhere stays an error that names that node (it may read the key
 with `param_of`; fix its probe). A subsystem whose node answered without a
 params field (a hand-written describe, or a binary built before the field)
-is not checked either, which is a warning, and while any such node exists
-every finding is a warning. Probes run with the session's `--sim`, so a key a
+is not checked either, which is a warning naming that node; a finding in
+another subsystem stays an error that names it too (it may read the key
+with `param_of`; rebuild it). Probes run with the session's `--sim`, so a key a
 node reads only in simulation is unread on the robot.
+
+## Remap entries
+
+A `[subsystems.<name>.remap]` entry renames a topic its node opens. After
+phase one the launcher checks each string entry against that node's describe
+(`LintRemapEntries`): an entry whose target (a relative one under `/<name>/`)
+is none of the node's ends changed nothing, since its key names no topic the
+node opens, and is a warning naming the subsystem and the key. A subsystem
+whose node did not answer is not checked. The graph lint learns where each
+subsystem's `Target` reads each policy source from the same entries
+(`TargetLanesOf`, resolved as the node resolves `target/<source>`), and
+judges a lane moved within the subsystem as its source's, or a lane moved
+elsewhere as a finding of its own ([NAMING.md](../NAMING.md#topics)).
 
 ## Python actuator periods
 
@@ -295,19 +326,18 @@ enforce that:
 - **Live endpoint comparison.** Once per run of every member that answered
   `--describe`, in the first supervision pass that finds the run's registry row
   active with its sources published, the launcher compares the row's topic ends
-  with the probe's: kind, topic, message size, alignment and the `external`,
-  `optional`, `observer`, `untargeted_outputs`, `operator_arming` and
-  `internal_driver_station` attributes, as multisets.
-  Timers are not endpoints, and the
-  loop's latest-only flag, which a probe reports, is a delivery detail, not an
-  endpoint attribute. The schema hash is not in
-  the registry; it needs no comparison, because every declared topic's
-  session-owned segment was created with its declared schema and an end with
-  another one fails at attach, while an undeclared topic differs by name. A row
+  with the probe's as multisets, by the key
+  [`talOS/introspection/endpoint_key.h`](../introspection/endpoint_key.h)
+  defines (kind, topic, message size, alignment and the graph lint's
+  attributes; timers, the loop's latest-only flag, the schema and ring slots
+  left out, each with its reason there). A row
   publishes its sources once per claim, before it clears `kFlagConstructing`
   (or, for the hardware bridge and the simulation gateway, which never set it,
-  before any source shows), so the comparison never sees a half-written table;
-  a run that registers no source at all is not compared.
+  before any source shows), so the comparison never sees a half-written table.
+  A run that has published no source is not compared while its loop has not
+  started; once it has (`kFlagConstructing` clear and a realtime outcome or a
+  first dispatch in its row), it is compared as publishing none, so every end
+  its probe declared is a difference.
 
 A difference is one error line naming the member, its pid and each end only
 the live run or only the probe holds:
@@ -408,11 +438,12 @@ effective local port the bridge listens on (`[robot] local_port`, or
 `--local-port`), so the two always agree. Unless `--sim-gateway-arg` already
 supplies `--schedule-start-file`, the launcher also passes
 `--schedule-start-file <output_dir>/<session_id>/sim_schedule_start` at runtime
-and writes the node-clock timestamp there atomically once every non-observer
-member's loop has started (its live registry row is active without
-`kFlagConstructing` and has reported its realtime outcome or a dispatch; the
-Studio bridge, an observer, never delays it, nor does a member that has exited
-without a pending non-quarantined restart). Until then `sim_gateway` holds its
+and writes the node-clock timestamp there atomically once the gateway's loop
+and every other running member's loop have started (its live registry row is
+active without `kFlagConstructing` and has reported its realtime outcome or a
+dispatch), observers included: only the Studio bridge never delays it, and a
+member that has exited, or never spawned, delays it only while a restart that
+is not quarantined is pending. Until then `sim_gateway` holds its
 schedules' time-zero state, so a slow-starting node never misses its opening
 mode or joystick window, and a restarted gateway rejoins the same schedule
 partway; passing `--sim-gateway-arg --schedule-start-file` leaves coordination
@@ -521,8 +552,11 @@ The bridge is the one roster member supervised differently (`StudioBridge` in
 `studio_bridge.h`); it waits for the telemetry segment itself (see the
 [bridge README](../../studio/bridge/README.md#publisher-and-serving-constraints)).
 It is an observer: its spawns, exits, liveness kills, restarts and final
-give-up never start, stop, restart or delay another member, and never change
-the launcher's exit status. Its first run spawns with the nodes, and it claims
+give-up never start, stop or restart another member, and never change the
+launcher's exit status. They delay the others only by its probe, at most 1 s
+past theirs ([when a binary does not answer](#when-a-binary-does-not-answer)),
+and by its own spawns: each, like every member's restart, is one fork and
+exec on the supervision thread, which returns once the child has exec'd. Its first run spawns with the nodes, and it claims
 a live registry row (observer tier, updating `heartbeat_monotonic_ns` and
 `dispatch_count` on every loop pass, at least every 250 ms). The launcher
 watches that row with `RunLiveness` (1 s period, `kStudioBridgePeriod`, with
@@ -534,8 +568,8 @@ session is not stopping is a failure, exit 0 included (a server that ends
 before the stop has failed), and so is a spawn that fails; each is restarted
 on a non-critical member's schedule ([restarts](#restarts)): 50 ms, doubling
 to 1 s, at most `max_restarts` starts (default 5) in any restart window
-(default 60 s), inside the supervision loop, so a restart never delays the
-session, another member or the `--duration-s` deadline. Each restart prints
+(default 60 s), inside the supervision loop, so a restart's backoff never
+delays the session, another member or the `--duration-s` deadline. Each restart prints
 the line a node's does:
 
     [launcher] studio_bridge exited (signal 11 SIGSEGV); restart 1 in 50 ms
@@ -889,7 +923,11 @@ including `sim_gateway` and `studio_bridge`) does not fit beside them in the 32
 rows is refused before anything starts, naming the holders.
 
 Construction is visible in the registry before endpoints are available and has
-a fixed deadline from process spawn. See the
+a fixed deadline. It and the startup grace count from a restart's spawn, but
+for every first run from the start of supervision: the launcher spawns the
+roster one member at a time (each a fork and an exec it waits for) and then
+starts supervising, so a member spawned early gets the later members' spawn
+time on top of both. See the
 [registry lifecycle](../introspection/README.md). Construction failures and
 timeouts enter the ordinary restart/quarantine policy.
 `--restart-window-ms MS` overrides the default 60000 ms rolling budget window.
@@ -919,7 +957,14 @@ With `NOTIFY_SOCKET` set, the launcher sends `READY=1` on entry to supervision
 and `WATCHDOG=1` on every loop iteration, using nonblocking Unix datagrams
 (including Linux `@` abstract names), and, when systemd sets `WATCHDOG_USEC`,
 runs an iteration at least every half of it ([supervision passes](#supervision-passes)).
-A hung loop therefore stops feeding the service watchdog. That watchdog is
+A hung loop therefore stops feeding the service watchdog. After
+supervision, until the final manifest is durably written, the session's end
+sends `WATCHDOG=1` at least every half of `WATCHDOG_USEC` from its own thread,
+between bounded steps of its work (before each log file it sums and every
+4096 records, around each of the manifest's two writes,
+[session segments and logs](#session-segments-and-logs)): a long session's
+log summary cannot trip the watchdog before the final manifest records its
+totals, and a summary stuck inside one step still stops the pings. That watchdog is
 the only bound on a deployed session whose launcher hangs: nothing but the
 launcher's stop ends a member that runs well, and a member's guardian acts
 only when the launcher's process ends, so systemd's `WatchdogSec=` (set by
@@ -980,9 +1025,9 @@ pass looks at every one.
 
 ### Restart latency
 
-No dated measurement of this path is recorded
-([BENCH_RESULTS.md](../../docs/BENCH_RESULTS.md#date-not-recorded) has only
-its macOS stalls under disk load, INC-3). What the code fixes is the
+Dated measurements of this path are in
+[BENCH_RESULTS.md](../../docs/BENCH_RESULTS.md#2026-11-22) (INC-3: the Mac
+mini's idle median and the stall under disk load). What the code fixes is the
 backoff before the `fork` ([restarts](#restarts): none for a critical member's
 first crash in the window, else 50 ms doubling to 1 s) and one `period_us`
 from the restarted run's `run()` to its first tick, whose flush sends the
@@ -992,8 +1037,28 @@ exec and dynamic loading, config parse and topic attach) depends on the host.
 
 `restart_latency` measures it from the restarted run's `.tlog` on any host:
 SIGKILL → event-loop origin, origin → `run()`, `run()` → first tick, first
-tick → first request and the total, as median (range). The
-config's nodes come from `bazel-bin`, so build them first:
+tick → first request and the total, as median (range). It splits SIGKILL →
+origin at two stamps it reads from the manifest when it sees the restart and
+from the new process, and gives each sub-stage's median (range), p99 and max,
+a row per kill, and how many totals pass 100 ms and 300 ms:
+
+| Sub-stage | From → to | What it holds |
+|---|---|---|
+| SIGKILL → reaped | the kill (wall clock) → the killed run's `runs[].end_wall_ns` | the old process's teardown in the kernel (its files closed before any death notice), the launcher's wakeup, `waitpid` and the run's end bookkeeping |
+| reaped → fork | → the new process's start time | the rest of that supervision pass, the restart's log budget and the spawn's pipes |
+| fork → origin | → the restarted run's event-loop origin (node clock) | the guardian's `fork`, `exec`, dynamic loading and static initialisers, flag parsing |
+| fork → spawn returned | → the new run's `runs[].start_wall_ns` | the launcher's wait for the exec and for the group guardian to close its inherited descriptors; it overlaps fork → origin, since the node does not wait for its guardian, and is not part of the sum |
+
+The first three sum to SIGKILL → origin. The fork is read on one clock (macOS
+wall clock, 1 µs; Linux node clock, one clock tick, 10 ms) and carried to the
+other by the wall − node offset sampled when the restart is seen, so the sum
+differs from SIGKILL → origin by that offset's drift since the kill (an NTP
+slew or step). The tool prints the largest difference and its tolerance; a
+kill past the tolerance shows the sub-stage that crosses clocks as `n/a`. It
+also prints `RLIMIT_NOFILE`'s soft limit: on Linux the launcher's own, on
+macOS its own, which the launcher inherits (neither the manifest nor the
+registry records it). The config's nodes come from `bazel-bin`, so build
+them first:
 
 ```sh
 bazel run //talOS/launcher:restart_latency -- \
@@ -1053,10 +1118,12 @@ strictly after the last recorded `TIMER` or `MESSAGE` dispatch so a late `EXIT`
 or an offset-0 exit-only run does not fabricate a firing, except for the
 `ARM_TIMER` live-latency and backlog-drain-exit cases in
 [input replay](../events/README.md#replaying-another-sessions-inputs);
-a restarted node replays as one run), and it is handed what it
-received live, at the ticks it received it, so an unchanged node sends what it
-sent, except for what its loop's wake-up latency put into it (`now()`, and
-ages measured from it). The node is never fed across a log gap: the run ends
+a restarted node replays as one run), and a topic it watched live is fed
+from its own receipts, in the drains that delivered them live, those drains
+and its timer firings run in the order its logs recorded them
+([input replay](../events/README.md#replaying-another-sessions-inputs)), so
+an unchanged node sends what it sent, except for what its loop's wake-up
+latency put into it (`now()`, and ages measured from it). The node is never fed across a log gap: the run ends
 just before the earliest gap (GAP record) or damaged stretch in a log it is
 fed a watched topic from (its own logs for a topic it watched live, otherwise
 every log that recorded the topic), the node prints the log, the topic and
@@ -1115,14 +1182,22 @@ neither read nor written.
 ## graph.json
 
 Phase one writes `<output_dir>/<session_id>/graph.json` beside the session's
-`manifest.json`: the session id, the config it came from, the configuration's
-CAN bus slot names (`can_buses`, `hardware::CanBuses`, slot 0 `"rio"` then each
-extra bus in byte order), every node with its
-name, target, whether it answered, and each source's kind, name, message size
-and endpoint attributes, followed by every diagnostic. Studio's bridge serves it
-so a viewer can show the declared graph next to the live one, mark the
-difference, and label `/hw/status` CAN bus slots by bus name.
-It is written to a temporary file and renamed into place, as is the
+`manifest.json`: `describe_version`, the session id (`session_id`), the config
+it came from (`config_path`, `config_sha256`), the configuration's CAN bus
+slot names (`can_buses`, `hardware::CanBuses`, slot 0 `"rio"` then each extra
+bus in byte order; absent when empty), every node (`nodes`) with its `name`,
+`target`, whether it answered (`described`; one that did not carries
+`describe_error`) and each source's `kind`, `name`, `message_bytes`, the
+`external`, `optional` and `observer` flags and, for a non-timer source, its
+`schema`, `schema_hash` (a hex string), `alignment` and `slots`, followed by
+every diagnostic (`diagnostics`: `severity`, `subject`, `message`). The other
+endpoint attributes (`hardware_request`, `untargeted_outputs`,
+`operator_arming`, `internal_driver_station`) are in the probe and the
+[live endpoint comparison](#live-endpoints), not in `graph.json`. Studio's
+bridge serves it so a viewer can show the declared graph next to the live
+one, mark the difference, and label `/hw/status` CAN bus slots by bus name;
+Studio refuses one whose `describe_version` is not the one it reads, naming
+both, and reads one without the key as its own. It is written to a temporary file and renamed into place, as is the
 `declared_graph.json` beside it that graph-reading nodes are described and
 started with as `--graph`. A launch that cannot write either exits 1 before
 anything starts.
@@ -1133,6 +1208,25 @@ anything starts.
 `<output_dir>/<session_id>/manifest.json` says what ran and how each run
 ended (when it is written: [session segments and logs](#session-segments-and-logs)).
 
+- `session_id` (a number), `output_dir` (the session directory,
+  `<output_dir>/<session_id>`), `simulation` (the launch had `--sim`; what
+  [input replay](#replaying-a-session-into-one-node) follows), `start_wall_ns` (wall
+  clock when the manifest is first written, before any member starts) and
+  `end_wall_ns` (wall clock once supervision has ended and every run is
+  reaped; 0 until then, so 0 in a session whose launcher was killed).
+- `final_version`: `true` only in the last version the session's end
+  writes, after the log summary
+  ([session segments and logs](#session-segments-and-logs)); `false` before,
+  so in a session whose launcher was killed or lost power during the
+  summary; absent in a manifest written before the field.
+- per node, `name`, `target` (its Bazel label), `binary_path` (the
+  executable started), `log_path` (its first run's event log; empty for the
+  launcher's simulation gateway, which writes none), `log_paths`,
+  `record_count`, `restart_count` ([restarts](#restarts)), `pid`,
+  `exit_code`, `exit_signal` (its last run's, [restarts](#restarts)),
+  `quarantined` and `retry_at_monotonic_ns` ([restarts](#restarts)),
+  `described` (it answered `--describe` in phase one) and
+  `endpoint_mismatch` ([live endpoints](#live-endpoints)).
 - `config_path`: the config, made absolute against the launcher's working
   directory (also in `graph.json`, and passed to every member as `--config`).
 - `hardware_protocol_version`: the hardware protocol of the launcher's build
@@ -1164,6 +1258,14 @@ ended (when it is written: [session segments and logs](#session-segments-and-log
   launcher-added Studio bridge; `studio_bridge` is `true` only for the
   launcher-added Studio bridge (`--start-studio-bridge`), never for a robot
   subsystem named `studio_bridge`.
+- `studio_bridge_left_out`: present only when `--start-studio-bridge` asked
+  for a bridge the session runs without, and why: `no binary at <path>`,
+  `did not answer --describe (<error>)` (a probe cut at its grace included:
+  [when a binary does not answer](#when-a-binary-does-not-answer)), or,
+  launched from a bundle whose `bundle_manifest.toml` has no `[studio]`
+  table, `this bundle carries no Studio (its talos_bundle sets no
+  studio_bridge and studio_webroot)`. A bridge left later, after its restarts, is a
+  node entry with `recorder_failed` instead ([Studio bridge](#studio-bridge)).
 - per node, `binary_sha256`: the SHA-256 of `binary_path` as the session
   starts, empty if it cannot be read. It covers that file only: not the
   shared libraries a C++ node loads, nor a Python node's runfiles.
@@ -1265,9 +1367,15 @@ bazel run //talOS/launcher:launcher -- --config <path-to>/robot.toml --describe-
 Node targets resolve to `bazel-bin/<package>/<target>`, unless an override
 names the binary. A bundle's `bundle_manifest.toml` (written by
 `talOS/build/bundle_builder.py`, loaded by `--bundle` or found in the working
-directory) lists each node's name, targets, `bin/` copy, its SHA-256 and
+directory; `--bundle` refuses a directory without one as not a bundle, and
+a working directory's `bundle_manifest.toml` that is there but unusable, a
+dangling link say, is refused for the same reason rather than ignored; a
+working directory the launcher may not search launches what `--config`
+names, and without `--config` is refused naming the error) lists each node's name, targets, `bin/` copy, its SHA-256 and
 language, plus the config path and its SHA-256, and in a stamped build the
-source revision ([session manifest](#session-manifest)). The launcher also reads a
+source revision ([session manifest](#session-manifest)). The config path,
+inside the bundle, is the config launched unless `--config` names another; a
+manifest without one, which no `talos_bundle` writes, is refused. The launcher also reads a
 workspace-relative config, so outside a bundle it only makes sense with the
 workspace as its working directory; `bazel run` starts a binary in its
 runfiles tree instead, and `main.cc` chases `BUILD_WORKSPACE_DIRECTORY` back so
@@ -1316,7 +1424,14 @@ the same disk, so the loop hands each version to the manifest writer's thread
 and moves on, and that thread writes the newest one (skipping versions
 superseded while it was busy). A reader therefore sees a version shortly
 after the change it records, not before. A killed launcher leaves its last
-written version (`end_wall_ns = 0` means no normal shutdown). Each node's
+written version (`end_wall_ns = 0` means no normal shutdown). The session's
+end, after supervision, writes and syncs two versions itself: one with
+`end_wall_ns` and every capped log's `log_capped` before the log summary
+reads any log, then, after it, the final one (`final_version: true`) with
+each node's `record_count` and the gaps and damage the summary found. A
+power loss during the summary, which reads every record of every run's log,
+leaves the first: the session's end, with each `record_count` 0 and
+`final_version: false`. Each node's
 event log file is synced with `DurableSync` when its loop ends (the file, not
 its directory), and with a plain `fsync` once a second while it runs (a
 killed node loses only about its last 10 ms, which its writer had not yet
@@ -1580,8 +1695,10 @@ oldest sessions, matches last. At the default 2 GiB, four cameras recording
 256 MiB each fill exactly the half the floor reserves for frames, and one
 such pit session fills the unprotected half, so it goes at the next launch.
 
-Simulation is only permitted with effective remote `127.0.0.1`. `--sim` with a
-different configured or overridden remote is refused before any process starts.
+Simulation is only permitted with effective remote `127.0.0.1` and an
+effective `local_address` (`[robot] local_address` or `--local-address`) that
+is unset or `127.0.0.1`. `--sim` with a different configured or overridden
+remote or local address is refused before any process starts.
 
 
 Before spawning nodes, phase two calls `CreateSessionSegments` (`describe_graph.h`),
@@ -2044,11 +2161,14 @@ disabled node's requests are neutral) waits for the bridge's heartbeat
 measures its reaction. The rows are informational: REQ-RT-20's 1 ms bound is verified by
 the bridge's component test. The bridge's `wait_fallbacks` and stalled request topics reach the
 report as its row's `wake_fallbacks` and `stalled_arms` (delivery loss,
-above). Its five socket and UDP counters (`send_failures`, `socket_reopens`,
-`sequence_gaps`, `decode_failures`, `send_would_block`) are published on
-`/hw/status` and surfaced in `session_report` (`bridge_socket_counters` in
-`--json`, `Bridge UDP/State loss counters:` in Markdown) as well as its exit
-lines; only its other wake counters (`passes`, `udp`, `request`, `deadline`,
+above). Its five socket and State-loss counters are published on
+`/hw/status` as `socket_send_failures_count`, `socket_reopens_count`,
+`state_sequence_gaps_count`, `state_decode_failures_count` and
+`socket_send_would_block_count` and surfaced under those names in
+`session_report` (`bridge_socket_counters` in `--json`, `Bridge UDP/State
+loss counters:` in Markdown); its exit line prints them as `send_failures`,
+`socket_reopens`, `sequence_gaps`, `decode_failures` and `send_would_block`;
+only its other wake counters (`passes`, `udp`, `request`, `deadline`,
 `throttled`) are only in its exit lines on stdout, in its
 [node output](#node-output) log, not in the report.
 Counter deltas sum nonnegative increments and separately count resets.
@@ -2232,20 +2352,31 @@ refresh to its send, are printed on the RoboRIO's console as its
 
 ## If you change the shape of `graph.json`
 
-Studio parses this document in TypeScript (`studio/src/system.ts`), and neither
-language can check the other. `studio/tests/launcher_graph.json` and
-`launcher_graph_faults.json` are real output from
+Studio parses this document in TypeScript (`studio/src/system.ts`). One
+golden holds the two to the same bytes:
+`//talOS/launcher:graph_json_golden_test` requires `GraphToJson`'s output for
+a fixed graph to equal `talOS/launcher/testdata/graph_golden.json` byte for
+byte, and `//studio:declared_test` parses that file and requires every field
+it reads, each set to a value the parser's default would not give. A change
+to the envelope here fails the first; regenerate the golden with
 
-    bazel run @talos//talOS/launcher:launcher -- --describe-only \
-      --config $PWD/main_processor/configuration/robot.toml
+    TALOS_UPDATE_GOLDEN=1 bazel run //talOS/launcher:graph_json_golden_test
 
-in the 2026 robot's repository, with `session_id` and `config_path` pinned,
-and `//studio:declared_test` parses both. A talOS type's schema hash and size
-can be refreshed from this repository's own `--describe-only` graph (the
-bench's); the robot-defined types come only from a run there (the header
-comment of `studio/tests/declared.test.ts`). So a
-change to the envelope here fails there rather than reaching a viewer as a
-silently empty panel. Regenerate the fixtures and fix the parser in the same
-commit; the faults fixture is the same robot with `drivetrain` publishing the
-misspelled `/hw/req/drive` instead of `/hw/request/drivetrain`, which is where
-the diagnostic wording is pinned.
+and fix the parser in the same commit, or the second fails.
+
+`studio/tests/launcher_graph.json` and `launcher_graph_faults.json` are this
+launcher's `--describe-only` output, with `--session-id 1` and paths relative
+to the workspace, for the bench robot
+(`bench/main_processor/configuration/robot.toml`) and for
+`studio/tests/faults/robot.toml` (the bench robot with two nodes that do not
+answer `--describe`, one critical). `//studio:launcher_graph_test` runs the
+launcher on both configs and fails when a fixture differs from its output;
+regenerate both with
+
+    TALOS_UPDATE_GOLDEN=1 bazel run //studio:launcher_graph_test
+
+A graph that changes with the bench robot (a node, topic or message of its)
+fails it too. `//studio:declared_test` parses the golden and both fixtures,
+and requires every key they carry to be read by the parser or named in the
+test's list of ignored keys, and every key the parser reads to be carried by
+one of them or named in the test's list of keys the launcher does not write.

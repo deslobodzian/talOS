@@ -25,7 +25,10 @@ layout talOS's own tests use):
         [--type velocity|position] [--dir DIR] [--dry-run]
     bazel run //tools:new_robot -- <name> --no-mechanism [--dir DIR] [--dry-run]
 
-Writes <DIR>/<name>/ (DIR defaults to the workspace root):
+Writes <DIR>/<name>/ (DIR defaults to the workspace root; otherwise it is
+relative, under bench/, examples/ or an in-tree robot's directory, where
+tools/check_layers.py scans robot code, with no `..` or symlinked
+component: check_dir):
 
     README.md                                     what each file is
     main_processor/configuration/robot.toml       [robot], [robot.targets],
@@ -43,6 +46,11 @@ Writes <DIR>/<name>/ (DIR defaults to the workspace root):
 
 plus what `//tools:new_subsystem -- <mech> --robot <DIR>/<name>` writes for
 the first mechanism (its package, subsystem file and [[subsystems]] entry).
+A robot at the workspace root also gets a row of its own in
+docs/REQUIREMENTS.md's "Package scope" table (scope_entry), which
+tools/trace.py --check requires of every Bazel package; one under bench/,
+examples/ or an in-tree robot is in that robot's row already. --dry-run
+shows that edit as a diff of the catalogue.
 With --no-mechanism the robot has no device (a hardware config with none is
 valid, REQ-CONTRACT-35) and both manifests are generated here.
 The framework's teleop and telemetry nodes are the other
@@ -70,8 +78,10 @@ import subprocess
 import sys
 import tempfile
 
+from tools import check_layers
 from tools import new_subsystem
 from tools import sync_manifest
+from tools import trace
 from tools.new_subsystem import Refused, fill, rel, shown
 
 # The [robot] values the parser defaults to (talOS/hardware/config.h,
@@ -271,9 +281,55 @@ KINDS = ("velocity", "position")
 def check_robot_name(name):
     """Why `name` cannot name a robot, or None. A robot directory is a Bazel
     package and an import root beside talOS/, so it follows the node-name
-    rules."""
-    problem = new_subsystem.check_name(name)
+    rules. It is no node, so it may be the name of a member the launcher
+    adds."""
+    problem = (new_subsystem.check_node_name(name)
+               or new_subsystem.check_package_name(name))
     return problem.replace("node name", "robot name", 1) if problem else None
+
+
+def check_dir(root, parent):
+    """Why `parent` (--dir, relative to the workspace `root`) cannot hold a
+    robot, or None.
+
+    A robot is robot code only where tools/check_layers.py's source scan and
+    node discovery look for it: at the workspace root (the default, which
+    makes it an in-tree robot root), under a top-level robot code root of
+    check_layers.NODE_ROOTS (bench/, examples/) or under an in-tree robot's
+    directory (one holding check_layers.ROBOT_CONFIG). Anywhere else its
+    nodes escape the RULES.md 2 checks (studio/, tools/, talOS/ and
+    controller_processor/ are not scanned, and studio/ sees privileged
+    targets) or the layer mapping refuses the new top-level directory. The
+    path must be relative, without `..` and without a symlinked component,
+    so where it lands is where it reads."""
+    roots = [r for r in check_layers.NODE_ROOTS if "/" not in r]
+    where = (f"a robot goes at the workspace root (the default) or under "
+             f"{', '.join(r + '/' for r in roots)} or an in-tree robot's "
+             f"directory, where tools/check_layers.py scans robot code")
+    real_root = os.path.realpath(root)
+    base = os.path.realpath(os.path.join(root, parent))
+    if base != real_root and not base.startswith(real_root + os.sep):
+        return (f"--dir {parent} is outside the workspace; a robot must be "
+                f"a Bazel package in it: {where}")
+    if os.path.isabs(parent):
+        return (f"--dir {parent} is absolute; give it from the workspace "
+                f"root: {where}")
+    parts = [p for p in parent.replace("\\", "/").split("/")
+             if p not in ("", ".")]
+    if ".." in parts:
+        return f"--dir {parent} has a '..' component: {where}"
+    if not parts:
+        return None
+    if parts[0] not in roots and not os.path.isfile(
+            os.path.join(real_root, parts[0], check_layers.ROBOT_CONFIG)):
+        return f"--dir {parent} is not under robot code: {where}"
+    current = real_root
+    for part in parts:
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            return (f"--dir {parent}: {rel(real_root, current)} is a "
+                    f"symlink: {where}")
+    return None
 
 
 def robot_files(robot, name):
@@ -299,9 +355,11 @@ def robot_files(robot, name):
 
 
 def plan(root, name, mechanism, lang, kind="velocity", parent="."):
-    """([(path, None, content)], placeholder CAN id) for a new robot at
-    <root>/<parent>/<name> with its first mechanism, or with none when
-    `mechanism` is None (CAN id None).
+    """([(path, old content or None, content)], placeholder CAN id) for a
+    new robot at <root>/<parent>/<name> with its first mechanism, or with
+    none when `mechanism` is None (CAN id None). The old content is the
+    catalogue's, for its package-scope row (scope_entry); None for the
+    robot's own files, which are new.
 
     The robot is assembled in a scratch copy of its directory and
     new_subsystem adds the mechanism there, so nothing in the workspace is
@@ -312,11 +370,10 @@ def plan(root, name, mechanism, lang, kind="velocity", parent="."):
             problem := (new_subsystem.check_name(mechanism)
                         or new_subsystem.check_kind(mechanism, lang, kind))):
         raise Refused(problem)
+    if problem := check_dir(root, parent):
+        raise Refused(problem)
     real_root = os.path.realpath(root)
     base = os.path.realpath(os.path.join(root, parent))
-    if base != real_root and not base.startswith(real_root + os.sep):
-        raise Refused(f"--dir {parent} is outside the workspace; a robot "
-                      "must be a Bazel package in it")
     robot_dir = os.path.join(base, name)
     if os.path.exists(robot_dir):
         raise Refused(f"{rel(real_root, robot_dir)} already exists")
@@ -348,8 +405,52 @@ def plan(root, name, mechanism, lang, kind="velocity", parent="."):
                                                 lang, kind)
             for path, _, content in writes:
                 files[rel(scratch, path)] = content
-    return ([(os.path.join(real_root, path), None, content)
+    if scoped := scope_entry(real_root, robot):
+        files[trace.REQUIREMENTS] = scoped
+    # Under `root` as given, not resolved: check_dir refused a symlink below
+    # it, so they are the same files, and a caller names them relative to
+    # the root it gave (a checkout reached through a symlink, macOS's /var).
+    # The catalogue is an edit of a file that exists, so --dry-run shows
+    # its diff; every other file is new.
+    root = os.path.abspath(root)
+    old = {}
+    if trace.REQUIREMENTS in files:
+        with open(os.path.join(real_root, trace.REQUIREMENTS),
+                  encoding="utf-8") as f:
+            old[trace.REQUIREMENTS] = f.read()
+    return ([(os.path.join(root, path), old.get(path), content)
              for path, content in files.items()], can_id)
+
+
+SCOPE_ROW = "| `{robot}` | REQ-DEV-23: a robot `new_robot` wrote |\n"
+
+
+def scope_entry(real_root, robot):
+    """docs/REQUIREMENTS.md with a "Package scope" row for `robot`, which
+    tools/trace.py --check requires of every Bazel package, or None when
+    the workspace has no such file or an entry already holds `robot` (one
+    under bench/, examples/ or an in-tree robot's directory)."""
+    path = os.path.join(real_root, trace.REQUIREMENTS)
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return None
+    _, scope, _ = trace.parse_requirements(text)
+    if trace.in_scope(robot, scope):
+        return None
+    lines = text.splitlines(keepends=True)
+    section, last_row = None, None
+    for number, line in enumerate(lines):
+        if line.startswith("## "):
+            section = line[3:].strip()
+        elif section == "Package scope" and line.startswith("|"):
+            last_row = number
+    if last_row is None:
+        raise Refused(f"{trace.REQUIREMENTS} has no \"Package scope\" table "
+                      f"to list {robot} in")
+    lines.insert(last_row + 1, SCOPE_ROW.format(robot=robot))
+    return "".join(lines)
 
 
 def next_steps(robot, mechanism, can_id, kind, lang):
@@ -402,6 +503,9 @@ TEMPLATE = {
     # The left-out mechanisms' nodes and files go; the rest is checked
     # against the configuration resolver.
     "robot_manifest.bzl": SUBSTITUTE,
+    # talOS's RULES.md 4 check (tools/check_commissioning.py) on the
+    # robot's own history before a push: the robot's real configs are here.
+    "prepush.sh": COPY,
     # The fixture's describes the fixture; the robot gets REPOSITORY_README.
     "README.md": REPLACE,
     # //:sim with Studio's bridge serves /drive: the robot's own Studio
@@ -440,6 +544,7 @@ you add a mechanism.
 | `.bazelrc` | imports talOS's build flags (`talos.bazelrc`) from the same checkout; add this repository's own flags below the import |
 | `.bazelversion` | the Bazel version, talOS's (`talos_pin_test` checks it, the import and the default Python) |
 | `.bazelignore` | keeps `bazel test //...` out of `talos/`, where a git submodule of talOS goes (below); it does nothing while that directory does not exist |
+| `prepush.sh` | talOS's commissioning check on this repository's commits before a push (below) |
 
 ```sh
 bazel test //...                                              # every check above
@@ -453,6 +558,21 @@ The walkthrough is talOS's
 [docs/FIRST_MECHANISM.md](@TALOS@/docs/FIRST_MECHANISM.md).
 Device ids in subsystem files are placeholders until a person checks them
 at the robot and sets `commissioned = true`.
+
+Only a person at the robot sets `commissioned` or changes a CAN id or bus,
+in a commit carrying the trailer `Commissioned-By: <name>`
+(`git commit --trailer "Commissioned-By: <name>"`; talOS's
+[docs/BRINGUP.md](@TALOS@/docs/BRINGUP.md#human-commissioning)).
+`bash prepush.sh` runs talOS's check of that,
+`bazel run @talos//tools:check_commissioning -- --base origin/main`, on
+every commit since `origin/main`: it prints each commit that adds, changes
+or removes `commissioned`, a `can_id` or `bus`, an `include`, or a
+`[[subsystems]]` `path` or `defaults` in a config without the trailer
+(adding a mechanism's subsystem file counts, so that commit needs it too),
+and exits 1. With no `origin/main` it exits 2. After the first push,
+`bash prepush.sh --install` makes it git's `pre-push` hook, so a `git push`
+it refuses sends nothing. `bazel test //...` does not run it: it judges git
+history, which a fresh copy does not have.
 
 `robot_bundle` is what deployment installs on the robot's main processor. It
 carries no Studio, so a deployed robot has no driver dashboard until its
@@ -784,7 +904,9 @@ Next:
     (cd {talos} && bazel build //studio:web_dist)
     bazel run //:sim -- --start-studio-bridge   # http://localhost:5800, /drive
   Nothing is under version control yet: `git init` when you want it
-  (README.md: talOS as a submodule)."""
+  (README.md: talOS as a submodule); after the first push,
+  `bash prepush.sh --install` checks each push for a commissioning
+  change (README.md)."""
 
 
 def main_repository(args):
@@ -826,7 +948,9 @@ def main(argv):
         prog="bazel run //tools:new_robot --",
         description="Start a talos robot: its own repository (--standalone), "
         "or a robot inside talOS with its first mechanism or none: "
-        "configuration, manifest, graph test and bundle.")
+        "configuration, manifest, graph test and bundle, and its row in "
+        "docs/REQUIREMENTS.md's package scope (--dry-run shows that edit "
+        "as a diff).")
     parser.add_argument("name", help="robot name, e.g. my_robot "
                         "(talOS/NAMING.md node-name rules)")
     first = parser.add_mutually_exclusive_group()
@@ -848,7 +972,9 @@ def main(argv):
     parser.add_argument("--dir",
                         help="inside talOS: directory to create the robot "
                         "in, relative to the workspace root (default: the "
-                        "root)")
+                        "root); it must be under bench/, examples/ or an "
+                        "in-tree robot's directory, where the layer checks "
+                        "scan robot code")
     parser.add_argument("--dry-run", action="store_true",
                         help="print every file without writing")
     args = parser.parse_args(argv)

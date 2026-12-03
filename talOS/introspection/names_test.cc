@@ -11,6 +11,8 @@
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -111,6 +113,81 @@ TEST(TopicName, AcceptsAndRejectsPerTheNamingRules) {
            std::string{"/odometry/state_topic"},
        }) {
     EXPECT_TRUE(CheckTopicName(name).has_value()) << name;
+  }
+}
+
+// Every abbreviation is refused as a whole segment in each position of a
+// topic (owner, role, either qualifier), with the reason and the full word;
+// it is not a word filter: the same letters as one `_`-separated word of a
+// longer segment, or as a prefix of one, are accepted, as is the full word.
+// The list is the test's own (NAMING.md's examples among it), held equal to
+// names.h's table as topic_grammar_test holds contract.bzl's: an entry
+// dropped from the table fails here, and one added must be added here.
+// REQ-CONTRACT-08
+TEST(TopicName, EveryAbbreviationIsRefusedAsASegmentInEveryPosition) {
+  const std::set<std::pair<std::string, std::string>> expected{
+      {"tgt", "target"},       {"cmd", "command"},
+      {"req", "request"},      {"ds", "driver_station"},
+      {"st", "state"},         {"stat", "status"},
+      {"pos", "position"},     {"vel", "velocity"},
+      {"acc", "acceleration"}, {"dt", "drivetrain"},
+      {"drive", "drivetrain"}, {"tlm", "telemetry"},
+      {"odom", "odometry"},    {"msg", "message"},
+      {"pkt", "packet"},       {"cfg", "config"},
+      {"idx", "index"},        {"cnt", "count"},
+  };
+  std::set<std::pair<std::string, std::string>> table;
+  for (const auto& [wrong, right] : kAbbreviations)
+    table.emplace(std::string{wrong}, std::string{right});
+  EXPECT_EQ(table, expected);
+  for (const auto& [wrong, right] : expected) {
+    SCOPED_TRACE(wrong);
+    for (const std::string& topic :
+         {"/" + wrong + "/state", "/hw/" + wrong, "/hw/state/" + wrong,
+          "/hw/state/x/" + wrong}) {
+      const auto problem = CheckTopicName(topic);
+      ASSERT_TRUE(problem.has_value()) << topic;
+      EXPECT_NE(problem->find("'" + wrong + "' is an abbreviation; use '" +
+                              right + "'"),
+                std::string::npos)
+          << *problem;
+    }
+    for (const std::string& topic :
+         {"/x_" + wrong + "/state", "/" + wrong + "_x/state",
+          "/hw/state/x_" + wrong, "/hw/state/" + wrong + "_x",
+          "/hw/state/x/" + wrong + "x", "/hw/state/" + right}) {
+      const auto problem = CheckTopicName(topic);
+      EXPECT_FALSE(problem.has_value())
+          << topic << ": " << problem.value_or("");
+    }
+  }
+}
+
+// Every direction suffix names.h lists is refused at the end of a segment in
+// each position (owner, role, either qualifier), with the reason; the same
+// letters inside a segment, or without their underscore, are accepted.
+// REQ-CONTRACT-08
+TEST(TopicName, EveryDirectionSuffixIsRefusedAtTheEndOfAnySegment) {
+  for (const auto suffix_view : kDirectionSuffixes) {
+    const std::string suffix{suffix_view};
+    SCOPED_TRACE(suffix);
+    for (const std::string& topic :
+         {"/x" + suffix + "/state", "/hw/state" + suffix,
+          "/hw/state/x" + suffix, "/hw/state/x/y" + suffix}) {
+      const auto problem = CheckTopicName(topic);
+      ASSERT_TRUE(problem.has_value()) << topic;
+      EXPECT_NE(problem->find("encodes direction in '" + suffix + "'"),
+                std::string::npos)
+          << *problem;
+    }
+    const std::string bare = suffix.substr(1);
+    for (const std::string& topic :
+         {"/x" + suffix + "_y/state", "/hw/state/x" + suffix + "_y",
+          "/hw/state/x/" + bare, "/hw/state/x" + bare}) {
+      const auto problem = CheckTopicName(topic);
+      EXPECT_FALSE(problem.has_value())
+          << topic << ": " << problem.value_or("");
+    }
   }
 }
 
@@ -596,6 +673,240 @@ std::vector<Diagnostic> About(const std::vector<Diagnostic>& diagnostics,
   return out;
 }
 
+// A talos::Target's lane as its node's --describe reports it: an optional
+// read of a TargetEnvelope schema, at whatever name the node resolved
+// `target/<source>` to (a remap can move it).
+SourceShape LaneRead(std::string name) {
+  SourceShape shape = Watcher(std::move(name), 32, kSourceFlagOptional);
+  shape.schema = "talos.TargetEnvelope<lift.LiftTarget>";
+  shape.schema_hash = 0x1234;
+  return shape;
+}
+
+// Coverage judges the lanes the consumer reads, as its describe reports
+// them, not the names its policy would give them: a remap that moved
+// lift's teleop lane leaves the teleop mode uncovered although
+// /lift/target/teleop, which lift no longer reads, has a writer. A Target
+// lane read under a name that is not its own is a finding of its own, an
+// error under coverage and a warning without, since neither its policy nor
+// its writer can be judged; it is not "no target lane" either. The same
+// graph without the remap passes.
+// REQ-CONTRACT-09, REQ-SAFE-41
+TEST(LintGraph, CoverageJudgesTheLanesTheConsumerReads) {
+  const TargetSources sources{{"lift", {"teleop", "auto"}}};
+  const TargetModeSources modes{
+      {"lift", {{"teleop", {"teleop"}}, {"autonomous", {"auto"}}}}};
+  const auto graph = [](std::vector<SourceShape> lift_reads) {
+    lift_reads.push_back(
+        Sender(HardwareRequestTopic("lift"), 32, kSourceFlagHardwareRequest));
+    return std::vector<NodeShape>{
+        {"hardware_node",
+         "//talOS/bridge:hardware_node",
+         {Watcher(HardwareRequestTopic("lift"))},
+         /*hardware_bridge=*/true},
+        {"lift", "//robot/lift:node", std::move(lift_reads)},
+        {"teleop", "//robot/teleop:node", {Sender("/lift/target/teleop")}},
+        {"auto", "//robot/auto:node", {Sender("/lift/target/auto")}},
+    };
+  };
+
+  const auto plain =
+      graph({LaneRead("/lift/target/teleop"), LaneRead("/lift/target/auto")});
+  const auto clean = LintGraph(plain, sources, modes, true);
+  EXPECT_FALSE(HasError(clean)) << Describe(clean);
+  EXPECT_TRUE(About(clean, "lift").empty()) << Describe(clean);
+
+  const auto moved = graph(
+      {LaneRead("/lift_left/target/teleop"), LaneRead("/lift/target/auto")});
+  const auto required = LintGraph(moved, sources, modes, true);
+  const auto lift = About(required, "lift");
+  EXPECT_TRUE(std::any_of(lift.begin(), lift.end(),
+                          [](const Diagnostic& d) {
+                            return d.severity == Severity::ERROR &&
+                                   Names(d.message, "teleop") &&
+                                   Names(d.message, "/lift/target/teleop");
+                          }))
+      << "teleop is uncovered" << Describe(required);
+  EXPECT_TRUE(std::any_of(lift.begin(), lift.end(),
+                          [](const Diagnostic& d) {
+                            return d.severity == Severity::ERROR &&
+                                   Names(d.message, "/lift_left/target/teleop");
+                          }))
+      << "the moved lane is refused" << Describe(required);
+
+  const auto development = LintGraph(moved, sources, modes, false);
+  const auto* warned = Find(development, Severity::WARNING, "lift");
+  ASSERT_NE(warned, nullptr) << Describe(development);
+  EXPECT_TRUE(Names(warned->message, "/lift_left/target/teleop"))
+      << Describe(development);
+  EXPECT_EQ(Find(development, Severity::ERROR, "lift"), nullptr)
+      << Describe(development);
+
+  // Every lane moved: lift still consumes targets, so coverage judges it,
+  // and it is not told that it reads no lane of its own.
+  const auto all_moved = graph({LaneRead("/lift_left/target/teleop"),
+                                LaneRead("/lift_left/target/auto")});
+  const auto everything = LintGraph(all_moved, sources, modes, true);
+  long uncovered = 0;
+  for (const auto& d : About(everything, "lift")) {
+    EXPECT_EQ(d.message.find("reads no target lane"), std::string::npos)
+        << d.ToString();
+    if (d.message.find("target coverage required") != std::string::npos)
+      ++uncovered;
+  }
+  EXPECT_EQ(uncovered, 2) << Describe(everything);
+}
+
+// A remap that moves a talos::Target's lane to another name under its own
+// subsystem, `/<subsystem>/target/<name>`, ties that lane to its policy
+// source (TargetLanes, where the node's Target resolves `target/<source>`):
+// its writer covers the source's modes and passes the lane policy, and an
+// explicit Driver Station reader writing it for a teleop source must arm.
+// Every other remap stays refused under coverage, naming the subsystem, the
+// mode and the effective lane: a writer left at the old name or at a third
+// one, a lane two sources of one subsystem share, a lane moved off the
+// subsystem, and two subsystems moved onto one lane.
+// REQ-CONTRACT-09, REQ-SAFE-14
+TEST(LintGraph, ALaneARemapMovedWithinItsSubsystemIsJudgedAsItsSources) {
+  const TargetSources sources{{"lift", {"teleop", "auto"}},
+                              {"wrist", {"teleop"}}};
+  const TargetModeSources modes{
+      {"lift", {{"teleop", {"teleop"}}, {"autonomous", {"auto"}}}},
+      {"wrist", {{"teleop", {"teleop"}}}}};
+  // lift reads `lift_reads` (as its describe reports them; /lift/target/auto
+  // is written by an autonomous routine), wrist, when present, reads
+  // `wrist_read`, and an explicit Driver Station reader writes `written`.
+  struct Graph {
+    std::vector<std::string> lift_reads;
+    std::string written;
+    std::uint32_t written_flags = kSourceFlagOperatorArming;
+    std::string wrist_read;
+  };
+  const auto build = [](const Graph& g) {
+    std::vector<SourceShape> requests = {Sender("/hw/state/driver_station"),
+                                         Watcher(HardwareRequestTopic("lift"))};
+    std::vector<SourceShape> lift;
+    lift.reserve(g.lift_reads.size() + 1);
+    for (const auto& lane : g.lift_reads) lift.push_back(LaneRead(lane));
+    lift.push_back(
+        Sender(HardwareRequestTopic("lift"), 32, kSourceFlagHardwareRequest));
+    std::vector<SourceShape> driver = {Watcher("/hw/state/driver_station")};
+    if (!g.written.empty())
+      driver.push_back(Sender(g.written, 32, g.written_flags));
+    std::vector<NodeShape> nodes = {
+        {"lift", "//robot/lift:node", std::move(lift)},
+        {"driver", "//robot/driver:node", std::move(driver)},
+        {"routine", "//robot/routine:node", {Sender("/lift/target/auto")}},
+    };
+    if (!g.wrist_read.empty()) {
+      requests.push_back(Watcher(HardwareRequestTopic("wrist")));
+      nodes.push_back(
+          {"wrist",
+           "//robot/wrist:node",
+           {LaneRead(g.wrist_read), Sender(HardwareRequestTopic("wrist"), 32,
+                                           kSourceFlagHardwareRequest)}});
+    }
+    nodes.push_back({"hardware_node", "//talOS/bridge:hardware_node",
+                     std::move(requests), /*hardware_bridge=*/true});
+    return nodes;
+  };
+  // An error about `subject` naming the teleop mode and `lane`.
+  const auto uncovered = [](const std::vector<Diagnostic>& diagnostics,
+                            std::string_view subject, std::string_view lane) {
+    const auto about = About(diagnostics, subject);
+    return std::any_of(about.begin(), about.end(), [&](const Diagnostic& d) {
+      return d.severity == Severity::ERROR &&
+             d.message.find("target coverage required for mode 'teleop'") !=
+                 std::string::npos &&
+             Names(d.message, lane);
+    });
+  };
+  const TargetLanes driver_lane{
+      {"lift",
+       {{"teleop", "/lift/target/driver"}, {"auto", "/lift/target/auto"}}}};
+
+  {
+    SCOPED_TRACE("moved within lift, written at its new name: covered");
+    const auto nodes = build(
+        {{"/lift/target/driver", "/lift/target/auto"}, "/lift/target/driver"});
+    for (const bool coverage : {true, false}) {
+      const auto diagnostics =
+          LintGraph(nodes, sources, modes, coverage, driver_lane);
+      EXPECT_FALSE(HasError(diagnostics)) << coverage << Describe(diagnostics);
+    }
+    // The tied lane is a teleop lane: an unarmed explicit Driver Station
+    // reader writing it is refused, coverage or not.
+    const auto unarmed = build({{"/lift/target/driver", "/lift/target/auto"},
+                                "/lift/target/driver",
+                                0});
+    const auto refused = LintGraph(unarmed, sources, modes, false, driver_lane);
+    const auto* arming = Find(refused, Severity::ERROR, "/lift/target/driver");
+    ASSERT_NE(arming, nullptr) << Describe(refused);
+    EXPECT_NE(arming->message.find("OperatorArming"), std::string::npos)
+        << Describe(refused);
+  }
+  {
+    SCOPED_TRACE("moved within lift, written at the old name");
+    const auto diagnostics =
+        LintGraph(build({{"/lift/target/driver", "/lift/target/auto"},
+                         "/lift/target/teleop"}),
+                  sources, modes, true, driver_lane);
+    EXPECT_TRUE(uncovered(diagnostics, "lift", "/lift/target/driver"))
+        << Describe(diagnostics);
+  }
+  {
+    SCOPED_TRACE("moved within lift, written at a third name");
+    const auto diagnostics =
+        LintGraph(build({{"/lift/target/driver", "/lift/target/auto"},
+                         "/lift/target/joystick"}),
+                  sources, modes, true, driver_lane);
+    EXPECT_TRUE(uncovered(diagnostics, "lift", "/lift/target/driver"))
+        << Describe(diagnostics);
+    EXPECT_NE(Find(diagnostics, Severity::ERROR, "/lift/target/joystick"),
+              nullptr)
+        << "a lane no source reads stays outside the policy"
+        << Describe(diagnostics);
+  }
+  {
+    SCOPED_TRACE("moved onto the auto lane, which the routine writes");
+    const TargetLanes shared{
+        {"lift",
+         {{"teleop", "/lift/target/auto"}, {"auto", "/lift/target/auto"}}}};
+    const auto diagnostics =
+        LintGraph(build({{"/lift/target/auto", "/lift/target/auto"}, ""}),
+                  sources, modes, true, shared);
+    EXPECT_TRUE(uncovered(diagnostics, "lift", "/lift/target/auto"))
+        << Describe(diagnostics);
+  }
+  {
+    SCOPED_TRACE("moved off lift, written at its new name");
+    const TargetLanes away{{"lift",
+                            {{"teleop", "/lift_left/target/teleop"},
+                             {"auto", "/lift/target/auto"}}}};
+    const auto diagnostics =
+        LintGraph(build({{"/lift_left/target/teleop", "/lift/target/auto"},
+                         "/lift_left/target/teleop"}),
+                  sources, modes, true, away);
+    EXPECT_TRUE(uncovered(diagnostics, "lift", "/lift_left/target/teleop"))
+        << Describe(diagnostics);
+  }
+  {
+    SCOPED_TRACE("wrist moved onto lift's moved lane");
+    TargetLanes both = driver_lane;
+    both["wrist"]["teleop"] = "/lift/target/driver";
+    const auto diagnostics =
+        LintGraph(build({{"/lift/target/driver", "/lift/target/auto"},
+                         "/lift/target/driver",
+                         kSourceFlagOperatorArming,
+                         "/lift/target/driver"}),
+                  sources, modes, true, both);
+    EXPECT_TRUE(uncovered(diagnostics, "wrist", "/lift/target/driver"))
+        << Describe(diagnostics);
+    EXPECT_FALSE(uncovered(diagnostics, "lift", "/lift/target/driver"))
+        << Describe(diagnostics);
+  }
+}
+
 // A node that opted out of the flush's live-target gate drives on
 // robot_enabled alone: the lint names it, a warning while the graph does not
 // require target coverage and an error while it does (commissioned = true
@@ -614,6 +925,94 @@ TEST(LintGraph, UntargetedOutputsWarnAndErrorUnderTargetCoverage) {
         << Describe(diagnostics);
     EXPECT_EQ(Errors(diagnostics), coverage ? 1 : 0) << Describe(diagnostics);
   }
+}
+
+// A finding names a node by the roster's name for it, its [subsystems.<name>]
+// key, and adds the name its binary describes itself as when the two differ:
+// the user finds the first in the config, and the lint judged the second.
+// REQ-SAFE-27, REQ-CONTRACT-09
+TEST(LintGraph, AFindingNamesANodeByItsRosterName) {
+  NodeShape alpha{
+      "beta",
+      "//robot/beta:node",
+      {Sender("/hw/state"), Sender("/alpha/state"),
+       Sender(HardwareRequestTopic("beta"), 32,
+              kSourceFlagHardwareRequest | kSourceFlagUntargetedOutputs),
+       LaneRead("/lift/target/teleop")}};
+  alpha.roster_name = "alpha";
+  const std::vector<NodeShape> nodes = {
+      alpha,
+      {"gamma", "//robot/gamma:node", {Sender("/alpha/state")}},
+      {"hardware_node",
+       "//talOS/bridge:hardware_node",
+       {Watcher("/hw/state"), Watcher("/alpha/state"),
+        Watcher(HardwareRequestTopic("beta"))},
+       /*hardware_bridge=*/true},
+  };
+  const auto diagnostics = LintGraph(nodes);
+
+  const auto* hw = Find(diagnostics, Severity::ERROR, "/hw/state");
+  ASSERT_NE(hw, nullptr) << Describe(diagnostics);
+  EXPECT_TRUE(Names(hw->message, "alpha") && Names(hw->message, "beta"))
+      << Describe(diagnostics);
+  const auto state = About(diagnostics, "/alpha/state");
+  const auto finding = [&state](std::string_view words) {
+    const auto it =
+        std::find_if(state.begin(), state.end(), [&](const Diagnostic& d) {
+          return d.message.find(words) != std::string::npos;
+        });
+    return it == state.end() ? std::string{} : it->message;
+  };
+  const std::string writers = finding("writers");
+  EXPECT_TRUE(Names(writers, "alpha") && Names(writers, "beta") &&
+              Names(writers, "gamma"))
+      << Describe(diagnostics);
+  EXPECT_NE(finding("published by 'alpha'"), "") << Describe(diagnostics);
+  // A finding about the node is about its roster name, and the remap it
+  // names is that subsystem's table.
+  EXPECT_TRUE(About(diagnostics, "beta").empty()) << Describe(diagnostics);
+  const auto about_alpha = About(diagnostics, "alpha");
+  EXPECT_EQ(about_alpha.size(), 2U) << Describe(diagnostics);
+  EXPECT_TRUE(std::any_of(about_alpha.begin(), about_alpha.end(),
+                          [](const Diagnostic& d) {
+                            return d.message.find("[subsystems.alpha.remap]") !=
+                                   std::string::npos;
+                          }))
+      << Describe(diagnostics);
+}
+
+// A node runs under the name its binary describes itself by, so a topic's
+// owner segment is judged against that name; one naming the subsystem key of
+// such a node is still warned, but the warning says whose key it is rather
+// than that no node of that name is in the session.
+// REQ-CONTRACT-09
+TEST(LintGraph, AnOwnerSegmentNamingASubsystemKeySaysWhoseItIs) {
+  NodeShape alpha{"beta",
+                  "//robot/beta:node",
+                  {Sender("/alpha/state"), Sender("/beta/status")}};
+  alpha.roster_name = "alpha";
+  const std::vector<NodeShape> nodes = {
+      alpha,
+      {"gamma",
+       "//robot/gamma:node",
+       {Watcher("/alpha/state"), Watcher("/beta/status")}},
+  };
+  const auto diagnostics = LintGraph(nodes);
+  const auto owner = [&diagnostics](std::string_view topic) {
+    for (const auto& d : About(diagnostics, topic))
+      if (d.message.find("owner segment") != std::string::npos)
+        return std::optional<Diagnostic>{d};
+    return std::optional<Diagnostic>{};
+  };
+  // The described name is the owner it runs as: no owner finding.
+  EXPECT_FALSE(owner("/beta/status").has_value()) << Describe(diagnostics);
+  const auto finding = owner("/alpha/state");
+  ASSERT_TRUE(finding.has_value()) << Describe(diagnostics);
+  EXPECT_EQ(finding->severity, Severity::WARNING);
+  EXPECT_EQ(finding->message.find("not a node in this session"),
+            std::string::npos)
+      << finding->message;
+  EXPECT_TRUE(Names(finding->message, "beta")) << finding->message;
 }
 
 // A node that writes its hardware request but reads no target lane never
@@ -1054,8 +1453,8 @@ TEST(LintGraph, AlertFieldsAreBoolsOfAKnownLevelInAStatusTopic) {
     EXPECT_TRUE(diagnostics.empty()) << Describe(diagnostics);
   }
   {
-    // REQ-CONTRACT-09: corrupt or mismatched bfbs must fail closed with
-    // Severity::ERROR rather than silently bypassing alert inspection.
+    // Corrupt or mismatched bfbs must fail closed with Severity::ERROR
+    // rather than silently bypassing alert inspection.
     SCOPED_TRACE("corrupt bfbs is an error");
     SourceShape corrupt = Sender("/shooter/status");
     corrupt.schema = good.name;
@@ -1086,11 +1485,10 @@ TEST(LintGraph, AlertFieldsAreBoolsOfAKnownLevelInAStatusTopic) {
     EXPECT_TRUE(Names(err->message, "shooter")) << err->message;
   }
   {
-    // REQ-CONTRACT-09, REQ-OPS-17: target lanes wrap their payload struct in
-    // talos.TargetEnvelope<M> while carrying M's bfbs. AlertPrefixedFields
-    // unwraps the envelope so valid target lanes pass, illegal alerts inside
-    // target payloads are caught, and malformed/missing inner structs fail
-    // closed.
+    // Target lanes wrap their payload struct in talos.TargetEnvelope<M>
+    // while carrying M's bfbs. AlertPrefixedFields unwraps the envelope so
+    // valid target lanes pass, illegal alerts inside target payloads are
+    // caught, and malformed/missing inner structs fail closed.
     const schema::Identity plain_target =
         schema::Envelope(schema::Of<schema_test::Mixed>());
     {

@@ -1,14 +1,27 @@
 """Fails a commit that commissions a robot or changes a physical CAN address.
 
     python3 tools/check_commissioning.py --base <rev>   # from the workspace
+    python3 tools/check_commissioning.py --unpushed
 
 RULES.md 4: an agent never sets `commissioned = true` or changes a physical
 CAN id (or moves a device to another CAN bus, which changes its physical CAN
 address) in a robot config; a person does that at the robot
 (docs/BRINGUP.md "Human commissioning"). This checks each commit in
 `<rev>..HEAD` (requiring shared history with `<rev>`, a merged branch's commits
-included) on its own. For every non-exempt tracked `*.toml` file (matched case-insensitively)
-that commit changes, it reads the parent and commit blobs directly from git
+included) on its own; with `--unpushed`, each commit reachable from HEAD
+(detached or not, through merges) that no remote-tracking branch of the
+remote named `origin` (`refs/remotes/origin/`, nested names included)
+holds: those are already past the push this guards, and CI judges every
+commit that reaches main, a pull request or a branch it runs on (below).
+Another remote's branch (a peer's, or one named `origin2`) and the
+branch's upstream (which may be on a peer, or a local branch) excuse
+nothing. When
+`origin` has no remote-tracking branch (no such remote, a renamed one, or
+none fetched) it exits 2, since nothing then shows which commits are new
+(talOS's own whole history holds config changes older than this rule, so
+judging all of it would fail every run). For every robot config
+(below) that commit changes, it reads the parent and commit blobs directly
+from git
 (`git cat-file blob`), parses both as TOML 1.0 with `tomllib` (failing closed
 on invalid UTF-8, TOML parse errors, or non-regular file modes), and reports
 any addition, change or removal of:
@@ -47,11 +60,26 @@ exits 2 naming why.
 
 A robot or bench config is any tracked `*.toml` (matched case-insensitively)
 outside an exact-case `examples`, `tests` or `fixtures` directory and outside
-any directory whose name ends in `testdata`: examples carry placeholder ids
-(ARCHITECTURE.md "Configuration"), and test fixtures are not loaded onto
-hardware. Any non-exempt tracked symlink (file or directory symlink, with or
-without a `.toml` suffix) also fails closed with `non-regular file mode 120000`,
-since a directory symlink could redirect a config tree into an exempt path.
+any directory whose name ends in `testdata`, any file a tracked symlink
+leads to whose path through the symlink is such a name (a `robot.toml` file
+symlink's target, whatever its name; a `*.toml` under a directory symlink's
+target, even one under an exempt directory), and any file that such a config,
+in the commit or one of its parents, points at by the loader's rule (its
+top-level `include`, a `[[subsystems]]` entry's `path` or `defaults`, its
+`[subsystem] defaults`, each relative to the file naming it, followed through
+the files reached and through tracked file and directory symlinks), whatever
+that file's name and wherever it lies: the robot launches with a pointed-at
+example as it is (config load refuses a pointed-at `motor.conf` or
+`base.inc`, but a commit to one is judged all the same). Examples carry
+placeholder ids (ARCHITECTURE.md "Configuration"), and test fixtures are
+not loaded onto hardware, so a file
+under those directories that no robot config reaches is exempt; one a robot
+config reaches is not, and an edit meant for the example alone is refused
+there too while the pointer stands. Any non-exempt tracked symlink, and any
+symlink on a reached pointer's way (file or directory symlink, with or
+without a `.toml` suffix), also fails closed with `non-regular file mode
+120000` when a commit changes it, since a directory symlink could redirect a
+config tree into an exempt path.
 
 The override is the person's own: the commit that makes the change carries
 the trailer `Commissioned-By: <name>` (`git commit --trailer
@@ -63,35 +91,53 @@ Accepted bounds:
 
 - Non-exempt `*.toml` files are matched case-insensitively (e.g. `.TOML`,
   `.Toml`), and any non-exempt symlink (file or directory symlink, regardless
-  of extension) fails closed; regular non-TOML files and non-TOML gitlinks
-  (mode `160000`, git submodules; a gitlink at a non-exempt `*.toml` path
-  still fails closed as a non-regular file mode) are not inspected (robot and
-  bench configs are TOML).
+  of extension) fails closed; a regular file of another name that no config
+  points at, and non-TOML gitlinks (mode `160000`, git submodules; a gitlink
+  at a non-exempt `*.toml` path still fails closed as a non-regular file
+  mode), are not inspected: config load refuses a robot config, include,
+  subsystem or defaults file whose name does not end in `.toml`
+  (talOS/configuration/config_parser.cc `ResolveRobotConfig`), so none is
+  launched, and `talos_bundle`, `talos_sim` and `talos_graph_test`
+  (talOS/build/contract.bzl) fail analysis on a config or config file that
+  is not a committed source file (a sim's or graph test's build fails on
+  a `.toml` inside a generated directory of its runfiles), so none ships or
+  loads a config a rule generated. An absolute pointer or one leaving the repository names no
+  tracked file.
 - Any path under exact-case `EXEMPT_DIRECTORIES` (`examples`, `tests`,
-  `fixtures`) or a `*testdata` directory is exempt per REQ-DEV-33, even if real
-  config were placed there.
+  `fixtures`) or a `*testdata` directory that no robot config reaches is
+  exempt per REQ-DEV-33, even if real config were placed there.
 - No diff tells it apart: the trailer vouches for its whole commit, so a
   squash or amend that keeps a person's `Commissioned-By` in its last trailer
   block (the only one read) exempts everything folded into it, whoever wrote
   it. A person's commissioning commit therefore holds nothing but what that
   person checked at the robot.
-- Each changed file is compared on its own parsed TOML rather than resolving
-  cross-file targets; re-pointing `include`, `[[subsystems]]` `path`/`defaults`
-  or `[subsystem]` `defaults` is guarded directly instead.
+- Each changed file is compared on its own parsed TOML rather than merging
+  it with the files it points at; re-pointing `include`, `[[subsystems]]`
+  `path`/`defaults` or `[subsystem]` `defaults` is guarded directly instead.
+- `--unpushed` trusts the name `origin` and the refs under it: a ref made by
+  hand under `refs/remotes/origin/` (`git update-ref`), or a peer's remote
+  renamed to `origin`, cannot be told apart from a fetch of the real one.
 
 Prints each finding as `<commit> <file>: <what>`; exits 1 when there is one,
 2 on a usage, environment or git error. CI's lint job and tools/prepush.sh run
-it through tools/source_lints.sh --base. CI's base covers every commit the
+it through tools/source_lints.sh --base; prepush runs it with `--unpushed`
+itself when it has no base (no origin/main and no upstream). CI's base covers every commit the
 event adds (a pull request's or topic branch's merge base with main; on
 main, the previous tip, or after a force push its merge base with HEAD),
 and the job fails, naming why, when no such base exists
 (.github/workflows/continuous-integration.yaml, "Choose the diff base").
+A robot repository runs it on its own history as `bazel run
+@talos//tools:check_commissioning -- --base origin/main`
+(examples/robot_repo/prepush.sh, which `new_robot --standalone` copies):
+under `bazel run` it judges the git repository of the workspace bazel ran
+in (`BUILD_WORKSPACE_DIRECTORY`), not its runfiles directory.
 """
 
 import argparse
 import json
 import math
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -131,11 +177,185 @@ def is_exempt_path(path):
                for d in directories)
 
 
-def is_robot_config(path):
-    """Whether a tracked path is a robot or bench config this rule guards."""
-    if not path.lower().endswith(".toml"):
-        return False
-    return not is_exempt_path(path)
+def is_robot_config(path, reached=frozenset()):
+    """Whether a tracked path is a robot or bench config this rule guards:
+    a non-exempt `*.toml`, or a file a robot config points at (`reached`,
+    from `Reach`), whatever its name and wherever it lies: an exempt
+    directory does not exempt a file the robot launches with."""
+    if path in reached:
+        return True
+    return path.lower().endswith(".toml") and not is_exempt_path(path)
+
+
+def pointer_targets(doc, path):
+    """The tracked paths a config document at `path` makes the loader read
+    as TOML (talOS/configuration/config_parser.cc): its top-level `include`,
+    each `[[subsystems]]` entry's `path` and `defaults`, and its
+    `[subsystem] defaults`, each relative to the directory of the file that
+    names it. Absolute paths and paths leaving the tree name no tracked file."""
+    named = [doc.get("include")]
+    entries = doc.get("subsystems")
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, dict):
+                named += [entry.get("path"), entry.get("defaults")]
+    header = doc.get("subsystem")
+    if isinstance(header, dict):
+        named.append(header.get("defaults"))
+    directory = posixpath.dirname(path)
+    out = set()
+    for name in named:
+        if not isinstance(name, str) or not name or posixpath.isabs(name):
+            continue
+        target = posixpath.normpath(posixpath.join(directory, name))
+        if target != ".." and not target.startswith("../"):
+            out.add(target)
+    return out
+
+
+class Reach:
+    """The files the configs of some revisions reach that are not robot
+    configs by name: those without the `*.toml` suffix, those under an
+    exempt directory, and the symlinks on the way.
+
+    Every non-exempt tracked `*.toml` of a revision is a root, and so is
+    every file a symlink leads to whose path through it is one
+    (`linked_roots`); the files a root's pointers name (`pointer_targets`),
+    then theirs, are reached, a pointer through a tracked symlink (file or
+    directory) reaching both the symlink and the file it leads to. Pointer
+    targets are cached per blob, so each revision costs one `ls-tree`."""
+
+    # More symlinks than this on one pointer's way name no file.
+    MAX_LINKS = 40
+
+    def __init__(self, pinned):
+        self.pinned = pinned
+        self.targets = {}  # (blob oid, directory) -> pointer targets
+        self.link_targets = {}  # symlink blob oid -> its target
+        self.by_rev = {}
+
+    def resolve(self, path, tree, links, dirs=frozenset()):
+        """The regular file (or, given `dirs`, the directory) `path` names,
+        following tracked symlinks in it (None if it names none), and the
+        symlinks followed."""
+        via = []
+        for _ in range(self.MAX_LINKS):
+            if path in tree or path in dirs:
+                return path, via
+            parts = path.split("/")
+            for i in range(1, len(parts) + 1):
+                link = "/".join(parts[:i])
+                if link in links:
+                    break
+            else:
+                return None, via
+            via.append(link)
+            oid = links[link]
+            if oid not in self.link_targets:
+                self.link_targets[oid] = git_bytes(
+                    "cat-file", "blob", oid).decode("utf-8", "surrogateescape")
+            target = self.link_targets[oid]
+            if posixpath.isabs(target):
+                return None, via
+            path = posixpath.normpath(posixpath.join(
+                posixpath.dirname(link), target, *parts[i:]))
+            if path == ".." or path.startswith("../"):
+                return None, via
+        return None, via
+
+    def blob_targets(self, oid, path):
+        key = (oid, posixpath.dirname(path))
+        if key not in self.targets:
+            try:
+                doc = tomllib.loads(
+                    git_bytes("cat-file", "blob", oid).decode("utf-8"))
+            except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+                doc = {}
+            self.targets[key] = pointer_targets(doc, path)
+        return self.targets[key]
+
+    def of(self, rev):
+        """The paths `rev`'s configs reach that are not robot configs by
+        name."""
+        if rev is None:
+            return frozenset()
+        if rev not in self.by_rev:
+            tree = {}
+            links = {}
+            raw = git_bytes(*self.pinned, "ls-tree", "-r", "-z",
+                            "--full-tree", rev)
+            for record in raw.split(b"\0"):
+                if not record:
+                    continue
+                meta, path = record.split(b"\t", 1)
+                mode, kind, oid = meta.decode("ascii").split(" ")
+                path = path.decode("utf-8", "surrogateescape")
+                if kind == "blob" and mode in REGULAR_MODES:
+                    tree[path] = oid
+                elif kind == "blob" and mode == SYMLINK_MODE:
+                    links[path] = oid
+            pending = [p for p in tree if is_robot_config(p)]
+            seen = set(pending)
+            for target, via in self.linked_roots(tree, links):
+                seen.update(via)
+                if target not in seen:
+                    seen.add(target)
+                    pending.append(target)
+            while pending:
+                path = pending.pop()
+                for target in self.blob_targets(tree[path], path):
+                    target, via = self.resolve(target, tree, links)
+                    seen.update(via)
+                    if target is not None and target not in seen:
+                        seen.add(target)
+                        pending.append(target)
+            self.by_rev[rev] = frozenset(
+                p for p in seen if not is_robot_config(p))
+        return self.by_rev[rev]
+
+    def linked_roots(self, tree, links):
+        """The regular files the launcher opens as robot configs through a
+        tracked symlink, each with the symlinks on its way: a file symlink
+        whose own path is a robot config by name leads to one, and a
+        directory symlink to every file under the directory it leads to
+        whose path through the link is one, nested links included. A link
+        is followed once from a non-exempt path: every path through it
+        ends in its own name, so a second one finds nothing new. Only the
+        exempt links on the way are returned: a change to any other is
+        refused by its mode already."""
+        dirs = {"."}
+        for path in (*tree, *links):
+            parts = path.split("/")
+            dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
+        work = [(link, link) for link in links]
+        followed = set()
+        while work:
+            virtual, link = work.pop()
+            if link in followed or is_exempt_path(virtual + "/"):
+                continue
+            followed.add(link)
+            target, via = self.resolve(link, tree, links, dirs)
+            via = [v for v in via if is_exempt_path(v)]
+            if target is None:
+                continue
+            if target in tree:
+                if is_robot_config(virtual):
+                    yield target, via
+                continue
+            prefix = "" if target == "." else target + "/"
+            for path in tree:
+                if (path.startswith(prefix) and
+                        is_robot_config(virtual + "/" + path[len(prefix):])):
+                    yield path, via
+            work.extend((virtual + "/" + nested[len(prefix):], nested)
+                        for nested in links
+                        if nested.startswith(prefix) and nested != link)
+
+    def union(self, revs):
+        out = set()
+        for rev in revs:
+            out |= self.of(rev)
+        return frozenset(out)
 
 
 def git(*args):
@@ -350,12 +570,15 @@ def compare_merge_guarded(base_map, p1_map, p2_map, merged_map):
     return findings
 
 
-def parse_raw_diff_tree(raw):
+def parse_raw_diff_tree(raw, reached=None):
     """Parse `git diff-tree --no-commit-id -r --no-renames --raw -z
     --no-abbrev` output into {path: (old_entry, new_entry)} for robot configs
-    and non-exempt symlinks."""
+    and non-exempt symlinks. `reached`, called only when another file
+    changed, returns the paths a config points at that are not robot
+    configs by name (`Reach`), which are robot configs too."""
     tokens = raw.split(b"\0")
     entries = {}
+    others = {}
     i = 0
     while i < len(tokens):
         meta = tokens[i]
@@ -376,19 +599,24 @@ def parse_raw_diff_tree(raw):
         path = tokens[i].decode("utf-8", "surrogateescape")
         i += 1
         is_symlink = old_mode == SYMLINK_MODE or new_mode == SYMLINK_MODE
-        if not (is_robot_config(path)
-                or (is_symlink and not is_exempt_path(path))):
-            continue
         old_entry = (None if old_mode == "000000" or set(old_oid) == {"0"}
                      else (old_mode, old_oid))
         new_entry = (None if new_mode == "000000" or set(new_oid) == {"0"}
                      else (new_mode, new_oid))
-        entries[path] = (old_entry, new_entry)
+        if is_robot_config(path) or (is_symlink and not is_exempt_path(path)):
+            entries[path] = (old_entry, new_entry)
+        else:
+            others[path] = (old_entry, new_entry)
+    if others and reached is not None:
+        pointed_at = reached()
+        entries.update((path, pair) for path, pair in others.items()
+                       if path in pointed_at)
     return entries
 
 
-def changed_toml_entries(pinned, rev_a, rev_b):
-    """Map changed non-exempt *.toml (case-insensitive) or symlink path ->
+def changed_toml_entries(pinned, rev_a, rev_b, reached=None):
+    """Map changed non-exempt *.toml (case-insensitive), pointed-at
+    (`reached`, as parse_raw_diff_tree) or symlink path ->
     (old_entry, new_entry). When rev_a is None, diffs root commit rev_b
     against the empty tree."""
     args = [*pinned, "diff-tree", "--no-commit-id", "-r", "--no-renames",
@@ -397,7 +625,7 @@ def changed_toml_entries(pinned, rev_a, rev_b):
         args.extend(["--root", rev_b])
     else:
         args.extend([rev_a, rev_b])
-    return parse_raw_diff_tree(git_bytes(*args))
+    return parse_raw_diff_tree(git_bytes(*args), reached)
 
 
 def tree_entry(pinned, rev, path):
@@ -442,11 +670,11 @@ def load_guarded(entry, side_label=None, parse_toml=True):
     return extract_guarded(doc), None
 
 
-def pair_findings(path, old_entry, new_entry):
+def pair_findings(path, old_entry, new_entry, reached=frozenset()):
     """Findings for one changed config between `old_entry` and `new_entry`."""
     if old_entry == new_entry:
         return []
-    parse_toml = is_robot_config(path)
+    parse_toml = is_robot_config(path, reached)
     new_map, new_err = load_guarded(new_entry, parse_toml=parse_toml)
     old_map, old_err = load_guarded(old_entry, side_label="parent",
                                     parse_toml=parse_toml)
@@ -468,9 +696,10 @@ def merge_bases(p1, p2):
                                         proc.stdout, proc.stderr)
 
 
-def merge_findings(pinned, commit, parents):
+def merge_findings(pinned, commit, parents, reach):
     """The merge's own changes to guarded TOML keys."""
-    per_parent = [changed_toml_entries(pinned, parent, commit)
+    reached = lambda: reach.union([commit, *parents])  # noqa: E731
+    per_parent = [changed_toml_entries(pinned, parent, commit, reached)
                   for parent in parents]
     paths = sorted({path for entries in per_parent for path in entries})
     if not paths:
@@ -492,7 +721,7 @@ def merge_findings(pinned, commit, parents):
                 eb = tree_entry(pinned, base_rev, path)
                 if (em == e1 and e2 == eb) or (em == e2 and e1 == eb):
                     continue
-                parse_toml = is_robot_config(path)
+                parse_toml = is_robot_config(path, reached())
                 m_map, m_err = load_guarded(em, parse_toml=parse_toml)
                 p1_map, p1_err = load_guarded(e1, side_label="first parent",
                                               parse_toml=parse_toml)
@@ -516,48 +745,79 @@ def merge_findings(pinned, commit, parents):
     out = []
     for entries in per_parent:
         for path, (old_entry, new_entry) in sorted(entries.items()):
-            for finding in pair_findings(path, old_entry, new_entry):
+            for finding in pair_findings(path, old_entry, new_entry,
+                                         reached()):
                 if finding not in seen:
                     seen.add(finding)
                     out.append(finding)
     return out
 
 
-def commit_findings(pinned, commit, parents):
+def commit_findings(pinned, commit, parents, reach=None):
+    reach = reach or Reach(pinned)
     if len(parents) > 1:
-        return merge_findings(pinned, commit, parents)
+        return merge_findings(pinned, commit, parents, reach)
     parent = parents[0] if parents else None
-    entries = changed_toml_entries(pinned, parent, commit)
+    reached = lambda: reach.union([commit, parent])  # noqa: E731
+    entries = changed_toml_entries(pinned, parent, commit, reached)
     out = []
     for path in sorted(entries):
         old_entry, new_entry = entries[path]
-        out.extend(pair_findings(path, old_entry, new_entry))
+        out.extend(pair_findings(path, old_entry, new_entry, reached()))
     return out
 
 
-def check(base):
-    """Every finding in base..HEAD (with shared history) not covered by a trailer."""
+def check(base=None):
+    """Every finding not covered by a trailer in base..HEAD (with shared
+    history), or with no base in the commits reachable from HEAD that no
+    branch of the remote `origin` holds (CannotCheck when it has none)."""
     pinned = pinned_git()
-    git("merge-base", base, "HEAD")
+    if base is None:
+        # `refs/remotes/origin` matches whole segments: refs/remotes/origin/*
+        # (nested names included), never refs/remotes/origin2/*.
+        held = sorted(set(git("for-each-ref", "--format=%(objectname)",
+                              "refs/remotes/origin").split()))
+        if not held:
+            raise CannotCheck(
+                "--unpushed: no remote-tracking branch of origin shows which "
+                "commits are new (another remote's, a peer's, has met no CI); "
+                "fetch origin, or pass --base <rev>")
+        commits = ["HEAD", "--not", *held]
+    else:
+        git("merge-base", base, "HEAD")
+        commits = [f"{base}..HEAD"]
+    reach = Reach(pinned)
     found = []
     for entry in git("rev-list", "--parents", "--reverse",
-                     f"{base}..HEAD").splitlines():
+                     *commits).splitlines():
         commit, *parents = entry.split()
         trailer = git("log", "-1",
                       f"--format=%(trailers:key={TRAILER},valueonly)",
                       commit).strip()
         if trailer:
             continue
-        for path, what in commit_findings(pinned, commit, parents):
+        for path, what in commit_findings(pinned, commit, parents, reach):
             found.append(f"{commit[:12]} {path}: {what}")
     return found
 
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--base", required=True,
-                        help="check the commits since the merge base with this")
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--base",
+                       help="check the commits since the merge base with this")
+    which.add_argument("--unpushed", action="store_true",
+                       help="check the commits on no branch of origin")
     args = parser.parse_args(argv)
+    # `bazel run` starts it in the runfiles directory; the repository to
+    # judge is the workspace bazel ran in (a robot repository's prepush.sh).
+    workspace = os.environ.get("BUILD_WORKSPACE_DIRECTORY")
+    if workspace:
+        try:
+            os.chdir(workspace)
+        except OSError as error:
+            print(f"check_commissioning: {error}", file=sys.stderr)
+            return 2
     try:
         found = check(args.base)
     except CannotCheck as error:

@@ -403,7 +403,7 @@ TEST_F(HardwareRecordTest, StateAndCommandNameDevicesOfTheRunConfig) {
   EXPECT_EQ(motor["feedforward_v"], "0.5");
   EXPECT_EQ(Find(command_json.at("motors"), "name", "\"drive\"")["mode"],
             "\"neutral\"");
-  // REQ-SAFE-43: a torque-current demand reads as amperes in its own mode.
+  // A torque-current demand reads as amperes in its own mode.
   auto torque = command;
   torque.motors[1] = {drive_, talos::hardware::Mode::kTorqueCurrent, 0, -2.5,
                       0.0};

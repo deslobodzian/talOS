@@ -1,7 +1,10 @@
 // The gateway's UDP endpoint over a loopback socket: integration tier
 // (docs/TESTING.md §2), kept apart from gateway_test so that target waits on
 // no wall clock. Each wait polls a socket with a deadline that only bounds a
-// hang (§6.3).
+// hang (§6.3). A test that judges what one Tick makes of several frames
+// first moves its link onto a socket pair that delivers each frame before
+// its send returns (Companion::MakeDeliverySynchronous), since loopback UDP
+// does not on every OS.
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -18,7 +21,10 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <limits>
+#include <memory>
 #include <optional>
+#include <random>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -146,6 +152,48 @@ class Companion {
         ::connect(fd_, reinterpret_cast<const sockaddr*>(&address), length) !=
             0)
       return Failed("reconnect");
+    return ::testing::AssertionSuccess();
+  }
+
+  // Puts a connected AF_UNIX datagram pair in place of the link (dup2 onto
+  // the endpoint's socket descriptor), so a frame this companion sends is
+  // queued at the endpoint before SendFrame returns, on every OS: for a test
+  // that judges what one Tick makes of the frames sent before it. Loopback
+  // UDP need not have delivered them by then (macOS hands loopback input to
+  // a kernel thread). The endpoint receives, sends and counts frames as over
+  // UDP; EndpointFd(), Reconnect() and Endpoint::Reopen() no longer apply.
+  ::testing::AssertionResult MakeDeliverySynchronous() {
+    const int endpoint_fd = EndpointFd();
+    if (endpoint_fd < 0)
+      return ::testing::AssertionFailure() << "no endpoint socket";
+    std::array<int, 2> pair{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_DGRAM, 0, pair.data()) != 0)
+      return Failed("socketpair");
+    // Room for a batch of commands one way and the States a test leaves
+    // unread the other (macOS gives a datagram socket 2 KiB by default).
+    const int buffer_bytes = 256 * 1024;
+    for (const int fd : pair) {
+      if (::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer_bytes,
+                       sizeof(buffer_bytes)) != 0 ||
+          ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer_bytes,
+                       sizeof(buffer_bytes)) != 0 ||
+          ::fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+        auto failure = Failed("configure the socket pair");
+        ::close(pair[0]);
+        ::close(pair[1]);
+        return failure;
+      }
+    }
+    if (::dup2(pair[1], endpoint_fd) < 0) {
+      auto failure = Failed("dup2 onto the endpoint's socket");
+      ::close(pair[0]);
+      ::close(pair[1]);
+      return failure;
+    }
+    ::close(pair[1]);
+    ::close(fd_);
+    fd_ = pair[0];
+    port_ = 0;
     return ::testing::AssertionSuccess();
   }
 
@@ -673,6 +721,35 @@ TEST(Endpoint, RestoredGatewayAcknowledgesIdenticalConfigWhileEnabled) {
   EXPECT_TRUE(gateway.Accept(Request(gateway), 1, 2000));
 }
 
+// REQ-SAFE-21: an identical push touches no device, so one that arrives
+// while a device restore runs (a bridge restarted while a motor is
+// missing) is acknowledged as applied, not as a backend failure (which the
+// bridge reports as not configured), and leaves the restore running.
+TEST(Endpoint, IdenticalPushDuringARestoreIsAcknowledged) {
+  const auto config = SwerveConfig(true);
+  FakeBackend backend;
+  Gateway gateway{config, backend, 3011};
+  gateway.Tick(1000, true);
+  backend.resets = {config.motors[0].id};
+  backend.pending_ticks = 1000000;  // The restore outlasts the push.
+  gateway.Tick(1500, true);
+  ASSERT_EQ(backend.restoring_ids, std::vector<uint16_t>{config.motors[0].id});
+  const auto configure_calls = backend.configure_calls;
+  Endpoint endpoint{gateway};
+  Companion companion;
+  ASSERT_TRUE(companion.Connect(endpoint));
+  const auto ack = PushConfig(endpoint, gateway, companion, config, true);
+  ASSERT_TRUE(ack.has_value());
+  EXPECT_EQ(ack->config_id, ConfigurationId(config));
+  EXPECT_EQ(ack->status, ConfigAckStatus::kOk) << ack->reason;
+  EXPECT_EQ(backend.configure_calls, configure_calls);
+  EXPECT_EQ(backend.restoring_ids, std::vector<uint16_t>{config.motors[0].id});
+  EXPECT_TRUE(std::none_of(
+      backend.calls.begin(), backend.calls.end(), [](const auto& call) {
+        return call.kind == FakeBackend::Call::kRestoreFinished;
+      }));
+}
+
 // REQ-SAFE-21: a partial or rejected transfer never replaces the active
 // config. After an accepted push, a transfer that stops one chunk short, one
 // whose bytes fail its CRC, and a changed config pushed while enabled each
@@ -778,7 +855,7 @@ TEST(Endpoint, PartialOrRejectedTransferKeepsTheActiveConfig) {
   EXPECT_TRUE(gateway.Accept(Request(gateway), 1, now_us));
 }
 
-// REQ-SAFE-21, REQ-OPS-20 (TODO.md RESET-4): pushing a changed configuration
+// REQ-SAFE-21, REQ-OPS-20: pushing a changed configuration
 // while the robot is enabled returns kBackendFailed with the reason telling the
 // drive team to disable to accept the new configuration, without changing the
 // wire protocol version or ConfigAckPayload layout.
@@ -871,86 +948,293 @@ TEST(Endpoint, AppliesOnlyTheNewestQueuedCommand) {
   Endpoint endpoint{gateway};
   Companion companion;
   ASSERT_TRUE(companion.Connect(endpoint));
+  // Every frame sent is queued before the next Tick, so that Tick drains
+  // the whole backlog.
+  ASSERT_TRUE(companion.MakeDeliverySynchronous());
   auto command = Request(gateway);
-  // Each command's demand is its sequence, so the applied demand names the
-  // command it came from.
-  const auto send_backlog = [&] {
-    for (int i = 0; i < 5; ++i) {
-      command.motors[0].demand =
-          static_cast<double>(companion.next_send_sequence());
-      std::array<uint8_t, kMaxCommandSize> bytes{};
-      const auto size = Encode(command, bytes);
-      ASSERT_GT(size, 0u);
-      ASSERT_EQ(
-          companion.SendFrame(protocol::FrameType::kHardwareCommand,
-                              protocol::kFlagNone, 1000, bytes.data(), size),
-          protocol::UdpStatus::kOk);
-    }
-  };
-  send_backlog();
-  // Tick until one tick drains at least two queued commands: datagrams may
-  // become readable one at a time, and a tick that drains a single command
-  // proves nothing here. Should they all trickle in, queue another backlog.
-  ASSERT_TRUE(Eventually([&] {
-    const auto sequence_before = gateway.snapshot().last_command_sequence;
-    const int applied_before = backend.applied;
-    EXPECT_EQ(endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
-    const auto sequence = gateway.snapshot().last_command_sequence;
-    if (sequence - sequence_before >= 2) {
-      EXPECT_EQ(backend.applied - applied_before, 1)
-          << "commands " << sequence_before + 1 << " to " << sequence
-          << " were drained by one tick";
-      EXPECT_FALSE(backend.last_requests.empty());
-      if (!backend.last_requests.empty()) {
-        EXPECT_DOUBLE_EQ(backend.last_requests[0].demand,
-                         static_cast<double>(sequence));
-      }
-      return true;
-    }
-    if (sequence == companion.next_send_sequence() - 1) send_backlog();
-    return HasFailure();
-  }));
-  EXPECT_EQ(gateway.snapshot().counters.rejected_command_count, 0u);
-
-  // Arrival order is not sequence order: of a tick's commands the highest
-  // sequence is applied, not the last received. On loopback the higher one
-  // arrives first, so the first tick to apply anything applies it; a lower
-  // one drained with it must not replace it.
-  const uint64_t high = companion.next_send_sequence() + 1;
-  for (const uint64_t sequence : {high, high - 1}) {
-    companion.set_next_send_sequence(sequence);
-    command.motors[0].demand = static_cast<double>(sequence) / 100;
+  const auto send = [&](uint64_t sequence, double demand) {
+    command.motors[0].demand = demand;
     std::array<uint8_t, kMaxCommandSize> bytes{};
     const auto size = Encode(command, bytes);
     ASSERT_GT(size, 0u);
+    companion.set_next_send_sequence(sequence);
     ASSERT_EQ(
         companion.SendFrame(protocol::FrameType::kHardwareCommand,
                             protocol::kFlagNone, 1000, bytes.data(), size),
         protocol::UdpStatus::kOk);
+  };
+  // Each command's demand is its sequence, so the applied demand names the
+  // command it came from.
+  for (uint64_t sequence = 1; sequence <= 5; ++sequence) {
+    send(sequence, static_cast<double>(sequence));
   }
-  const int applied = backend.applied;
-  ASSERT_TRUE(Eventually([&] {
-    EXPECT_EQ(endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
-    return backend.applied != applied || HasFailure();
-  }));
-  EXPECT_EQ(gateway.snapshot().last_command_sequence, high);
+  ASSERT_FALSE(HasFailure());
+  uint64_t received = endpoint.udp_stats().received_frames;
+  int applied = backend.applied;
+  ASSERT_EQ(endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
+  ASSERT_EQ(endpoint.udp_stats().received_frames - received, 5u);
+  EXPECT_EQ(backend.applied - applied, 1);
+  EXPECT_EQ(gateway.snapshot().last_command_sequence, 5u);
   ASSERT_FALSE(backend.last_requests.empty());
-  EXPECT_DOUBLE_EQ(backend.last_requests[0].demand,
-                   static_cast<double>(high) / 100);
+  EXPECT_DOUBLE_EQ(backend.last_requests[0].demand, 5.0);
+  EXPECT_EQ(gateway.snapshot().counters.rejected_command_count, 0u);
+
+  // Arrival order is not sequence order: of a tick's commands the highest
+  // sequence is applied, not the last received. The pair is sent higher
+  // first: the lower one drained with it must not replace it.
+  send(7, 0.07);
+  send(6, 0.06);
+  ASSERT_FALSE(HasFailure());
+  received = endpoint.udp_stats().received_frames;
+  applied = backend.applied;
+  ASSERT_EQ(endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
+  ASSERT_EQ(endpoint.udp_stats().received_frames - received, 2u);
+  EXPECT_EQ(backend.applied - applied, 1);
+  EXPECT_EQ(gateway.snapshot().last_command_sequence, 7u);
+  ASSERT_FALSE(backend.last_requests.empty());
+  EXPECT_DOUBLE_EQ(backend.last_requests[0].demand, 0.07);
+  EXPECT_EQ(gateway.snapshot().counters.rejected_command_count, 0u);
+}
+
+// A command frame the gateway refuses on identity (another boot,
+// configuration, epoch or manifest size, an observation of a State it never
+// published, or one already older than the command timeout) changes neither
+// which command of its tick is applied, whatever its sequence, nor whether
+// any later command is; one that passes identity but fails structure (a
+// motor or output the configuration does not have) displaces every older
+// command of its tick. Differential, over generated batches: one gateway
+// drains each batch whole, a twin drains only the bridge's frames newer than
+// every structure-refused one, and every output, sequence, epoch and
+// acceptance must match; the refused frame the highest-sequence rule alone
+// would pick is still counted, and so is the newest that passes identity.
+// REQ-SAFE-17
+TEST(Endpoint, RefusedCommandFramesChangeNoAppliedCommand) {
+  struct Link {
+    FakeBackend backend;
+    Gateway gateway{backend, 3016};
+    Endpoint endpoint{gateway};
+    Companion companion;
+  };
+  uint64_t now_us = 1000000;
+  const auto make_link = [&] {
+    auto link = std::make_unique<Link>();
+    EXPECT_TRUE(link->gateway.Reconfigure(SwerveConfig(true)));
+    EXPECT_TRUE(link->companion.Connect(link->endpoint));
+    // Every frame of a batch is queued before the Tick that judges it.
+    EXPECT_TRUE(link->companion.MakeDeliverySynchronous());
+    EXPECT_EQ(link->endpoint.Tick(now_us, true), protocol::UdpStatus::kOk);
+    return link;
+  };
+  const auto junk = make_link();
+  const auto clean = make_link();
+  ASSERT_FALSE(HasFailure());
+  enum class Kind {
+    kBridge,
+    kIdentity,   // Refused on identity.
+    kStructure,  // The bridge's identity; refused on structure.
+  };
+  struct Frame {
+    uint64_t sequence;
+    Command command;
+    Kind kind;
+  };
+  std::mt19937_64 random{0x5ec3};  // Fixed: a failing batch reproduces.
+  uint64_t next_sequence = 1;
+  int judged = 0;
+  for (int batch = 0; judged < 200 && batch < 400; ++batch) {
+    now_us += 5000;
+    const bool enabled = random() % 8 != 0;
+    const auto valid = Request(clean->gateway);
+    ASSERT_EQ(valid, Request(junk->gateway)) << "batch " << batch;
+    const uint64_t timeout_us = clean->gateway.config().command_timeout_us;
+    std::vector<Frame> frames;
+    const int valid_count = static_cast<int>(random() % 4);
+    const int structure_count = static_cast<int>(random() % 3);
+    const int junk_count = static_cast<int>(random() % 4);
+    // The bridge's and the structure-refused frames take consecutive
+    // sequences in a random order, so either may be the newer.
+    std::vector<Kind> kinds(static_cast<std::size_t>(valid_count),
+                            Kind::kBridge);
+    kinds.insert(kinds.end(), static_cast<std::size_t>(structure_count),
+                 Kind::kStructure);
+    std::shuffle(kinds.begin(), kinds.end(), random);
+    uint64_t newest_structure = 0;
+    for (int i = 0; i < static_cast<int>(kinds.size()); ++i) {
+      Frame frame{next_sequence++, valid, kinds[static_cast<std::size_t>(i)]};
+      auto& c = frame.command;
+      if (frame.kind == Kind::kBridge) {
+        c.motors[0].demand = 0.001 * (1 + ((batch * 4) + i) % 1000);
+      } else {
+        newest_structure = frame.sequence;
+        c.motors[0].demand = -0.25;
+        switch (random() % 3) {
+          case 0:
+            c.motors[0].id = 65535;
+            break;
+          case 1:
+            c.motors[0].id = c.motors[1].id;
+            break;
+          default:
+            c.digital_output_count = 1;
+            c.digital_outputs[0] = {65535, true};
+            break;
+        }
+      }
+      frames.push_back(frame);
+    }
+    for (int i = 0; i < junk_count; ++i) {
+      Frame frame{0, valid, Kind::kIdentity};
+      auto& c = frame.command;
+      c.motors[0].demand = -0.5;
+      switch (random() % 7) {
+        case 0:
+          c.boot_id += 1 + random() % 1000;
+          break;
+        case 1:
+          c.config_id ^= 1 + random() % 1000;
+          break;
+        case 2:
+          // Past any epoch the tick itself can start (an enable edge).
+          c.epoch += 1000 + random() % 1000;
+          break;
+        case 3:
+          c.epoch = c.epoch > 0 ? c.epoch - 1 : c.epoch + 1;
+          break;
+        case 4:
+          c.count = static_cast<uint16_t>(c.count - 1);
+          break;
+        case 5:
+          // Newer than the State the tick publishes at now_us.
+          c.observed_time_us = now_us + 1 + random() % 1000;
+          break;
+        default:
+          c.observed_time_us = now_us - timeout_us;
+          break;
+      }
+      switch (random() % 3) {
+        case 0:
+          frame.sequence = std::numeric_limits<uint64_t>::max();
+          break;
+        case 1:
+          frame.sequence = next_sequence + random() % 1000;
+          break;
+        default:
+          frame.sequence = random();
+          break;
+      }
+      frames.push_back(frame);
+    }
+    std::shuffle(frames.begin(), frames.end(), random);
+    // What the highest-sequence rule alone picks (the first received of
+    // equal sequences): a refused frame it picks is still counted.
+    const Frame* picked = nullptr;
+    for (const auto& frame : frames) {
+      if (picked == nullptr || frame.sequence > picked->sequence)
+        picked = &frame;
+    }
+    const auto send = [&](Link& link, const Frame& frame) {
+      std::array<uint8_t, kMaxCommandSize> bytes{};
+      const auto size = Encode(frame.command, bytes);
+      ASSERT_GT(size, 0u);
+      link.companion.set_next_send_sequence(frame.sequence);
+      ASSERT_EQ(link.companion.SendFrame(protocol::FrameType::kHardwareCommand,
+                                         protocol::kFlagNone, now_us,
+                                         bytes.data(), size),
+                protocol::UdpStatus::kOk);
+    };
+    const auto received = [](const Link& link) {
+      return link.endpoint.udp_stats().received_frames;
+    };
+    const uint64_t junk_received = received(*junk);
+    const uint64_t clean_received = received(*clean);
+    const uint64_t junk_rejected =
+        junk->gateway.snapshot().counters.rejected_command_count;
+    const uint64_t clean_rejected =
+        clean->gateway.snapshot().counters.rejected_command_count;
+    // What the twin receives: the bridge's frames a structure-refused frame
+    // of this batch has not displaced.
+    const auto to_clean = [&](const Frame& frame) {
+      return frame.kind == Kind::kBridge && frame.sequence > newest_structure;
+    };
+    const auto clean_count = static_cast<uint64_t>(
+        std::count_if(frames.begin(), frames.end(), to_clean));
+    for (const auto& frame : frames) {
+      send(*junk, frame);
+      if (to_clean(frame)) send(*clean, frame);
+    }
+    ASSERT_FALSE(HasFailure());
+    EXPECT_EQ(junk->endpoint.Tick(now_us, enabled), protocol::UdpStatus::kOk);
+    EXPECT_EQ(clean->endpoint.Tick(now_us, enabled), protocol::UdpStatus::kOk);
+    for (Link* link : {junk.get(), clean.get()}) {
+      protocol::DecodedFrame state;
+      while (link->companion.TryReceive(&state) !=
+             protocol::UdpStatus::kWouldBlock) {
+      }
+    }
+    // Each Tick drained its whole batch: none is split across ticks.
+    ASSERT_EQ(received(*junk) - junk_received, frames.size())
+        << "batch " << batch;
+    ASSERT_EQ(received(*clean) - clean_received, clean_count)
+        << "batch " << batch;
+    ++judged;
+    EXPECT_EQ(junk->backend.applied, clean->backend.applied)
+        << "batch " << batch;
+    EXPECT_EQ(junk->backend.last_requests, clean->backend.last_requests)
+        << "batch " << batch;
+    const auto junk_state = junk->gateway.snapshot();
+    const auto clean_state = clean->gateway.snapshot();
+    EXPECT_EQ(junk_state.last_command_sequence,
+              clean_state.last_command_sequence)
+        << "batch " << batch;
+    EXPECT_EQ(junk_state.epoch, clean_state.epoch) << "batch " << batch;
+    EXPECT_EQ(junk_state.flags & kCommandActive,
+              clean_state.flags & kCommandActive)
+        << "batch " << batch;
+    EXPECT_EQ(junk->endpoint.drained().accepted,
+              clean->endpoint.drained().accepted)
+        << "batch " << batch;
+    // Every command here drives, so each one shown to Accept and refused is
+    // counted: the frame the highest sequence picks when it fails the
+    // identity check (refused on identity, or the bridge's own identity when
+    // this tick began a new epoch), and then the newest that passes it, if
+    // Accept refuses that one.
+    const bool bridge_identity = valid.epoch == clean_state.epoch;
+    const uint64_t clean_counted =
+        clean_state.counters.rejected_command_count - clean_rejected;
+    EXPECT_EQ(clean_counted,
+              clean_count > 0 && !clean->endpoint.drained().accepted ? 1u : 0u)
+        << "batch " << batch;
+    const bool picked_fails_identity =
+        picked != nullptr &&
+        (picked->kind == Kind::kIdentity || !bridge_identity);
+    const bool newest_refused = bridge_identity &&
+                                valid_count + structure_count > 0 &&
+                                !junk->endpoint.drained().accepted;
+    const uint64_t junk_counted =
+        (picked_fails_identity ? 1 : 0) + (newest_refused ? 1 : 0);
+    EXPECT_EQ(junk_state.counters.rejected_command_count - junk_rejected,
+              junk_counted)
+        << "batch " << batch;
+    if (HasFailure()) return;
+  }
+  EXPECT_EQ(judged, 200);
 }
 
 // The RoboRIO's latency line ages each drained command's observation on the
 // RoboRIO's own clock, accepted and refused apart, so the endpoint reports
-// the newest command a Tick decoded, what it observed and whether the gateway
-// took it; a Tick that decoded none reports none.
+// the command a Tick handed the gateway (the newest it drained that passes
+// the identity checks, else the newest it drained), what it observed and
+// whether the gateway took it; a Tick that decoded none reports none.
 // REQ-RT-25
-TEST(Endpoint, ReportsTheNewestDrainedCommandAndWhetherItWasAccepted) {
+TEST(Endpoint, ReportsTheCommandHandedToTheGatewayAndWhetherItWasAccepted) {
   SimBackend backend;
   Gateway gateway{backend, 3013};
   ASSERT_TRUE(gateway.Reconfigure(SwerveConfig(true)));
   Endpoint endpoint{gateway};
   Companion companion;
   ASSERT_TRUE(companion.Connect(endpoint));
+  // A command sent is queued before the next Tick, which drains it.
+  ASSERT_TRUE(companion.MakeDeliverySynchronous());
   ASSERT_EQ(endpoint.Tick(5000, true), protocol::UdpStatus::kOk);
   EXPECT_FALSE(endpoint.drained().present);
   auto command = Request(gateway);
@@ -965,12 +1249,10 @@ TEST(Endpoint, ReportsTheNewestDrainedCommandAndWhetherItWasAccepted) {
                                   bytes.data(), size),
               protocol::UdpStatus::kOk);
   };
-  // Ticks at `now_us` until a Tick decodes a command.
+  // Ticks at `now_us`; true when that Tick decoded a command.
   const auto drain = [&](uint64_t now_us, bool enabled) {
-    return Eventually([&] {
-      EXPECT_EQ(endpoint.Tick(now_us, enabled), protocol::UdpStatus::kOk);
-      return endpoint.drained().present;
-    });
+    EXPECT_EQ(endpoint.Tick(now_us, enabled), protocol::UdpStatus::kOk);
+    return endpoint.drained().present;
   };
 
   // Observed at 5000, drained by the tick at 10000 and taken.
@@ -997,18 +1279,268 @@ TEST(Endpoint, ReportsTheNewestDrainedCommandAndWhetherItWasAccepted) {
     for (int i = 0; i < 5; ++i) send(30000 + companion.next_send_sequence());
   };
   send_backlog();
-  ASSERT_TRUE(Eventually([&] {
-    const auto sequence_before = gateway.snapshot().last_command_sequence;
-    EXPECT_EQ(endpoint.Tick(40000, true), protocol::UdpStatus::kOk);
-    const auto sequence = gateway.snapshot().last_command_sequence;
-    if (endpoint.drained().present) {
-      EXPECT_TRUE(endpoint.drained().accepted) << "sequence " << sequence;
-      EXPECT_EQ(endpoint.drained().observed_time_us, 30000 + sequence);
+  const uint64_t received = endpoint.udp_stats().received_frames;
+  ASSERT_TRUE(drain(40000, true));
+  ASSERT_EQ(endpoint.udp_stats().received_frames - received, 5u);
+  const auto sequence = gateway.snapshot().last_command_sequence;
+  EXPECT_EQ(sequence, companion.next_send_sequence() - 1);
+  EXPECT_TRUE(endpoint.drained().accepted) << "sequence " << sequence;
+  EXPECT_EQ(endpoint.drained().observed_time_us, 30000 + sequence);
+}
+
+// A command frame whose payload does not decode (here one trailing byte) is a
+// refused command: it counts in rejected_command_count, reaches no device
+// and leaves the command in force to its own expiry.
+// REQ-SAFE-17
+TEST(Endpoint, CountsACommandWhosePayloadDoesNotDecode) {
+  FakeBackend backend;
+  Gateway gateway{backend, 3015};
+  ASSERT_TRUE(gateway.Reconfigure(SwerveConfig(true)));
+  gateway.Tick(1000, true);
+  Endpoint endpoint{gateway};
+  Companion companion;
+  ASSERT_TRUE(companion.Connect(endpoint));
+  const auto send = [&](const Command& command, bool trailing_byte) {
+    std::array<uint8_t, kMaxCommandSize + 1> bytes{};
+    auto size = Encode(command, std::span{bytes}.first(kMaxCommandSize));
+    ASSERT_GT(size, 0u);
+    if (trailing_byte) ++size;
+    ASSERT_EQ(
+        companion.SendFrame(protocol::FrameType::kHardwareCommand,
+                            protocol::kFlagNone, 1000, bytes.data(), size),
+        protocol::UdpStatus::kOk);
+  };
+  // Ticks until the endpoint has received one more frame.
+  const auto deliver = [&] {
+    const uint64_t received = endpoint.udp_stats().received_frames;
+    return Eventually([&] {
+      EXPECT_EQ(endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
+      return endpoint.udp_stats().received_frames > received;
+    });
+  };
+  const auto command = Request(gateway);
+  send(command, false);
+  ASSERT_TRUE(deliver());
+  ASSERT_TRUE(endpoint.drained().accepted);
+  const auto accepted = gateway.snapshot();
+  ASSERT_TRUE(accepted.flags & kCommandActive);
+  const int applied = backend.applied;
+
+  send(command, true);
+  ASSERT_TRUE(deliver());
+  EXPECT_FALSE(endpoint.drained().present);
+  const auto state = gateway.snapshot();
+  EXPECT_EQ(state.counters.rejected_command_count,
+            accepted.counters.rejected_command_count + 1);
+  EXPECT_EQ(state.last_command_sequence, accepted.last_command_sequence);
+  EXPECT_TRUE(state.flags & kCommandActive);
+  EXPECT_EQ(backend.applied, applied);
+}
+
+// Of one tick's command frames only the highest sequence is judged: an
+// undecodable frame drained with a decoded command of a higher or equal
+// sequence is superseded and not counted, one of a higher sequence is,
+// whichever of the two arrived first; the decoded command is applied either
+// way.
+// REQ-SAFE-17
+TEST(Endpoint, CountsAnUndecodableCommandWhateverItsArrivalOrder) {
+  FakeBackend backend;
+  Gateway gateway{backend, 3017};
+  ASSERT_TRUE(gateway.Reconfigure(SwerveConfig(true)));
+  gateway.Tick(1000, true);
+  Endpoint endpoint{gateway};
+  Companion companion;
+  ASSERT_TRUE(companion.Connect(endpoint));
+  // Both frames of a pair are queued before the Tick that judges them.
+  ASSERT_TRUE(companion.MakeDeliverySynchronous());
+  const auto send = [&](uint64_t sequence, bool undecodable) {
+    std::array<uint8_t, kMaxCommandSize + 1> bytes{};
+    auto size =
+        Encode(Request(gateway), std::span{bytes}.first(kMaxCommandSize));
+    EXPECT_GT(size, 0u);
+    if (undecodable) ++size;  // One trailing byte: Decode refuses it.
+    companion.set_next_send_sequence(sequence);
+    EXPECT_EQ(
+        companion.SendFrame(protocol::FrameType::kHardwareCommand,
+                            protocol::kFlagNone, 1000, bytes.data(), size),
+        protocol::UdpStatus::kOk);
+  };
+  uint64_t next = 10;
+  for (const int offset : {-1, 0, 1}) {
+    for (const bool undecodable_first : {true, false}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "offset " << offset << ", undecodable first "
+                   << undecodable_first);
+      const uint64_t expected = offset > 0 ? 1 : 0;
+      const uint64_t good = next;
+      const uint64_t bad = good + offset;
+      next += 3;
+      const uint64_t received = endpoint.udp_stats().received_frames;
+      const uint64_t rejected =
+          gateway.snapshot().counters.rejected_command_count;
+      if (undecodable_first) send(bad, true);
+      send(good, false);
+      if (!undecodable_first) send(bad, true);
+      ASSERT_EQ(endpoint.Tick(2000, true), protocol::UdpStatus::kOk);
+      ASSERT_EQ(endpoint.udp_stats().received_frames - received, 2u);
+      const auto state = gateway.snapshot();
+      EXPECT_EQ(state.counters.rejected_command_count - rejected, expected);
+      EXPECT_EQ(state.last_command_sequence, good);
+      EXPECT_TRUE(endpoint.drained().accepted);
     }
-    if (sequence - sequence_before >= 2) return true;
-    if (sequence == companion.next_send_sequence() - 1) send_backlog();
-    return HasFailure();
-  }));
+  }
+}
+
+// Of one tick's commands, the newest that passes the identity checks is the
+// tick's command even when Gateway::Accept then refuses its structure (a
+// motor, digital output or PWM output that is not the configuration's): an
+// older valid command drained with it was already replaced by the bridge, so
+// it is never applied in its place, whichever arrived first. The refused one
+// is counted once, nothing is applied, and the command in force before the
+// tick keeps driving, its sequence the one the State echoes, until its own
+// expiry. An older malformed command drained with a newer valid one is
+// superseded: the valid one is applied and nothing is counted.
+// REQ-SAFE-17
+TEST(Endpoint, NewestCommandFailingStructureDisplacesAnOlderValidOne) {
+  auto config = SwerveConfig(true);
+  config.digital_outputs.push_back({40, "solenoid", 1});
+  config.pwm_outputs.push_back({41, "servo", 0});
+  FakeBackend backend;
+  Gateway gateway{backend, 3018};
+  ASSERT_TRUE(gateway.Reconfigure(config));
+  Endpoint endpoint{gateway};
+  Companion companion;
+  ASSERT_TRUE(companion.Connect(endpoint));
+  // Every frame sent is queued before the next Tick, which drains them all.
+  ASSERT_TRUE(companion.MakeDeliverySynchronous());
+  uint64_t now_us = 1000;
+  // Ticks `step_us` later and returns the State that tick sent.
+  const auto tick = [&](uint64_t step_us = 1000) {
+    now_us += step_us;
+    return TickForState(endpoint, companion, now_us, true);
+  };
+  ASSERT_TRUE(tick());
+  // A command the gateway takes, its first motor's demand naming it.
+  const auto valid = [&](double demand) {
+    auto c = Request(gateway);
+    c.motors[0].demand = demand;
+    c.digital_output_count = 1;
+    c.digital_outputs[0] = {40, false};
+    c.pwm_output_count = 1;
+    c.pwm_outputs[0] = {41, PwmMode::kOff, 0.0};
+    return c;
+  };
+  const auto send = [&](uint64_t sequence, const Command& c) {
+    std::array<uint8_t, kMaxCommandSize> bytes{};
+    const auto size = Encode(c, bytes);
+    EXPECT_GT(size, 0u);
+    companion.set_next_send_sequence(sequence);
+    EXPECT_EQ(
+        companion.SendFrame(protocol::FrameType::kHardwareCommand,
+                            protocol::kFlagNone, now_us, bytes.data(), size),
+        protocol::UdpStatus::kOk);
+  };
+  constexpr double kPrior = 0.25, kGood = 0.5, kBad = 0.75;
+  uint64_t next = 1;
+  // Puts a fresh valid command in force: the one a refused command must not
+  // stop.
+  const auto apply_prior = [&] {
+    const uint64_t prior = next++;
+    send(prior, valid(kPrior));
+    const auto state = tick();
+    return state && state->last_command_sequence == prior;
+  };
+  // Every structure error Accept refuses in a command that decodes and passes
+  // the identity checks (a bad slot or mode does not decode; a motor count is
+  // identity).
+  struct Malformation {
+    const char* name;
+    void (*apply)(Command&);
+  };
+  const std::array<Malformation, 6> malformations{{
+      {"unknown motor id", [](Command& c) { c.motors[0].id = 65535; }},
+      {"motor id out of order",
+       [](Command& c) { c.motors[0].id = c.motors[1].id; }},
+      {"digital output count", [](Command& c) { c.digital_output_count = 0; }},
+      {"digital output id", [](Command& c) { c.digital_outputs[0].id = 42; }},
+      {"PWM output count", [](Command& c) { c.pwm_output_count = 0; }},
+      {"PWM output id", [](Command& c) { c.pwm_outputs[0].id = 42; }},
+  }};
+  for (const auto& malformation : malformations) {
+    for (const bool bad_newest : {true, false}) {
+      for (const bool bad_first : {true, false}) {
+        SCOPED_TRACE(::testing::Message()
+                     << malformation.name << ", malformed newest " << bad_newest
+                     << ", malformed first " << bad_first);
+        ASSERT_TRUE(apply_prior());
+        const uint64_t prior = next - 1;
+        const uint64_t good = bad_newest ? next : next + 1;
+        const uint64_t bad = bad_newest ? next + 1 : next;
+        next += 2;
+        auto malformed = valid(kBad);
+        malformation.apply(malformed);
+        const int applied = backend.applied;
+        const uint64_t rejected =
+            gateway.snapshot().counters.rejected_command_count;
+        const uint64_t received = endpoint.udp_stats().received_frames;
+        if (bad_first) send(bad, malformed);
+        send(good, valid(kGood));
+        if (!bad_first) send(bad, malformed);
+        const auto state = tick();
+        ASSERT_TRUE(state);
+        ASSERT_EQ(endpoint.udp_stats().received_frames - received, 2u);
+        EXPECT_TRUE(state->flags & kCommandActive);
+        EXPECT_TRUE(endpoint.drained().present);
+        ASSERT_FALSE(backend.last_requests.empty());
+        if (bad_newest) {
+          // Nothing applied: the prior command still drives.
+          EXPECT_EQ(backend.applied, applied);
+          EXPECT_EQ(state->last_command_sequence, prior);
+          EXPECT_EQ(state->counters.rejected_command_count, rejected + 1);
+          EXPECT_FALSE(endpoint.drained().accepted);
+          EXPECT_DOUBLE_EQ(backend.last_requests[0].demand, kPrior);
+        } else {
+          EXPECT_EQ(backend.applied, applied + 1);
+          EXPECT_EQ(state->last_command_sequence, good);
+          EXPECT_EQ(state->counters.rejected_command_count, rejected);
+          EXPECT_TRUE(endpoint.drained().accepted);
+          EXPECT_DOUBLE_EQ(backend.last_requests[0].demand, kGood);
+        }
+      }
+    }
+  }
+
+  // Across two ticks: a malformed command arriving alone after the one in
+  // force is refused and counted, and the one in force drives to its own
+  // expiry, then the gateway goes neutral.
+  ASSERT_TRUE(apply_prior());
+  const uint64_t prior = next - 1;
+  const int applied = backend.applied;
+  const int neutrals = backend.neutral;
+  const uint64_t rejected = gateway.snapshot().counters.rejected_command_count;
+  auto malformed = valid(kBad);
+  malformations[0].apply(malformed);
+  const uint64_t received = endpoint.udp_stats().received_frames;
+  send(next++, malformed);
+  auto state = tick();
+  ASSERT_TRUE(state);
+  ASSERT_EQ(endpoint.udp_stats().received_frames - received, 1u);
+  EXPECT_FALSE(endpoint.drained().accepted);
+  EXPECT_EQ(state->counters.rejected_command_count, rejected + 1);
+  EXPECT_EQ(state->last_command_sequence, prior);
+  EXPECT_TRUE(state->flags & kCommandActive);
+  EXPECT_EQ(backend.applied, applied);
+  EXPECT_EQ(backend.neutral, neutrals);
+  const uint64_t expiry_us = gateway.command_expiry_us();
+  ASSERT_GT(expiry_us, now_us + 1);
+  state = tick(expiry_us - 1 - now_us);
+  ASSERT_TRUE(state);
+  EXPECT_TRUE(state->flags & kCommandActive);
+  EXPECT_EQ(backend.neutral, neutrals);
+  state = tick(1);
+  ASSERT_TRUE(state);
+  EXPECT_FALSE(state->flags & kCommandActive);
+  EXPECT_GT(backend.neutral, neutrals);
 }
 
 // Encode(state, buffer_) returns 0 when a State cannot be encoded (e.g. an

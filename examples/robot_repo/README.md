@@ -7,7 +7,10 @@ two directories up; in a robot repository, a git submodule) and pinned in
 Its BUILD files and configs name talOS only through `@talos//` labels.
 
 It holds a C++ node (`roller/`) and a Python node (`gate/`), written as
-`@talos//tools:new_subsystem` writes them, each with its Sim test, plus talOS's
+`@talos//tools:new_subsystem` writes them, each with its Sim test (every
+file the generator writes for them, `tools/check_robot_repo_scaffold.sh`
+holds equal to the generator's, but the simulation config the first
+scaffold adds, which this fixture leaves out), plus talOS's
 teleop and telemetry nodes, all listed in `robot.toml`. talOS's own
 `bazel build //...` skips this directory (`.bazelignore`); it is a separate
 workspace. `talos_checks/` checks talOS itself from a dependent repository
@@ -219,6 +222,30 @@ robot repository that adds one, holding only its own rows in talOS's
 numbering and its own package scope table, is checked against it from then
 on, as talOS's is against its own, and an ID in both catalogues fails. The
 test reads files Bazel does not track, so it runs every time (`external`).
+
+## Commissioning
+
+`prepush.sh` runs talOS's commissioning check (RULES.md 4, REQ-DEV-33),
+`bazel run @talos//tools:check_commissioning -- --base origin/main`, on
+the git repository it is in, from the workspace Bazel runs in. It fails
+(exit 1), printing `<commit> <file>: <what>`, on each commit since
+`origin/main` that adds, changes or removes `commissioned`, a `can_id` or
+`bus`, an `include`, or a `[[subsystems]]` `path` or `defaults` in a
+config or a file one points at, unless that commit carries the trailer
+`Commissioned-By: <name>` of the person who made it at the robot
+([docs/BRINGUP.md](../../docs/BRINGUP.md#human-commissioning)). A config
+moved, renamed or added whole counts, so a commit adding a mechanism's
+subsystem file needs the trailer too. It exits 2 when there is no `origin/main` (no
+`origin`, or before the first push) or git cannot run the check.
+`bash prepush.sh --install` writes git's `pre-push` hook to run it, so a
+`git push` it refuses sends nothing; it refuses to replace another hook.
+Here, inside talOS, it judges talOS's history, where this directory is
+an exempt example. `bazel test //...` does not run it: it judges git
+history, which a copy made by `new_robot` does not have yet.
+`tools/check_robot_repo_scaffold.sh` installs it as the hook in the
+repository `new_robot --standalone` makes and checks that a push changing
+no config passes, a push setting `commissioned = true` and a CAN id is
+refused naming both, and with no `origin` it exits 2.
 
 ## What it shares with talOS
 

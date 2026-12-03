@@ -2,8 +2,6 @@
 disabled paths. The behaviour is the C++ classes', proven once in
 //talOS/mechanisms (docs/TESTING.md §4); this proves only that Python
 reaches it.
-
-REQ-SAFE-36, REQ-SAFE-37, REQ-SAFE-38 (the mechanisms' Python reach).
 """
 
 import unittest
@@ -124,6 +122,8 @@ class MechanismsTest(unittest.TestCase):
             self.sim.publish_target(msg, subsystem, "teleop", **fields)
             self.sim.step(0.005)
 
+    # REQ-SAFE-36: from Python, a PositionMechanism drives on a goal and
+    # nothing once its lane is stale.
     def test_position_mechanism_requests_and_state(self):
         self.hold(PositionTarget, "arm", 0.05, position_rot=0.25,
                   feedforward_v=0.5)
@@ -141,10 +141,11 @@ class MechanismsTest(unittest.TestCase):
         self.assertAlmostEqual(arm.goal_rot, 0.25)
         self.assertAlmostEqual(arm.gravity_v, 0.5)
         self.assertAlmostEqual(arm.tolerance_rot, 0.01)
+        # Ideal motors put a motion-magic motor at its demand, at rest.
+        self.assertEqual(arm.velocity_rps, 0.0)
         state = message_type(PositionState).decode
         self.assertEqual(arm.state(), state(message_type(PositionState).encode(
-            {"position_rot": arm.position_rot,
-             "velocity_rps": arm.velocity_rps, "goal_rot": 0.25,
+            {"position_rot": 0.25, "velocity_rps": 0.0, "goal_rot": 0.25,
              "enabled": True, "at_goal": True, "connected": True})))
         self.arm.in_units = True
         self.hold(PositionTarget, "arm", 0.01, position_rot=0.5,
@@ -179,6 +180,8 @@ class MechanismsTest(unittest.TestCase):
         # Read in update() between clear_fault() and the mechanism's update().
         self.assertEqual(node.fault_after_clear, PositionFault.NONE)
 
+    # REQ-SAFE-37: from Python, a VelocityMechanism drives its goal while
+    # enabled and nothing once disabled.
     def test_velocity_mechanism_requests_and_state(self):
         self.hold(VelocityTarget, "shooter", 0.03, velocity_rps=60.0,
                   feedforward_v=1.5)
@@ -204,6 +207,8 @@ class MechanismsTest(unittest.TestCase):
         self.assertEqual(flywheel.phase, VelocityPhase.STOPPED)
         self.assertFalse(flywheel.at_speed)
 
+    # REQ-SAFE-38: from Python, a RollerWithSensor drives each phase's
+    # voltage while asked and nothing once the ask ends.
     def test_roller_with_sensor_requests_and_state(self):
         roller = self.intake.roller
         self.intake.command = RollerCommand.INTAKE
@@ -241,6 +246,28 @@ class MechanismsTest(unittest.TestCase):
                                                "tolerance_rot = -1.0"))
         with self.assertRaisesRegex(talos.TalosError, "tolerance_rot"):
             sim.add(Arm, "arm")
+
+    # REQ-DEV-09: a node that catches a mechanism's construction error and
+    # carries on does not start: the mechanism had already opened its motor
+    # and Driver Station reader. The caller saw the error itself first.
+    def test_a_caught_failed_mechanism_fails_the_nodes_start(self):
+        caught = []
+
+        class CatchingArm:
+            def __init__(self, node):
+                try:
+                    PositionMechanism(node, "arm")
+                except talos.TalosError as err:
+                    caught.append(str(err))
+
+        sim = Sim.from_toml(ROBOT_TOML.replace("tolerance_rot = 0.01",
+                                               "tolerance_rot = -1.0"))
+        with self.assertRaisesRegex(
+                talos.TalosError,
+                r"PositionMechanism .*arm\.tolerance_rot must be > 0"):
+            sim.add(CatchingArm, "arm")
+        self.assertEqual(len(caught), 1)
+        self.assertIn("arm.tolerance_rot must be > 0", caught[0])
 
     # REQ-SAFE-36, REQ-CONTRACT-14: PositionMechanism.homed queries the live
     # motor zero state, matching C++ PositionMechanism::homed() even before

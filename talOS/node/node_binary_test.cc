@@ -2,10 +2,13 @@
 // live registry): node binaries run as the launcher runs them. Its own
 // target, out of node_test's component lane (docs/TESTING.md §2, "One target,
 // one lane").
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -18,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -30,7 +34,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "node_test/node_test_message_generated.h"
@@ -41,6 +45,8 @@
 #include "talOS/events/log/log_reader.h"
 #include "talOS/events/log/log_writer.h"
 #include "talOS/introspection/describe.h"
+#include "talOS/introspection/endpoint_key.h"
+#include "talOS/introspection/lock_file.h"
 #include "talOS/introspection/names.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/introspection/reporter.h"
@@ -114,6 +120,61 @@ std::string TempFile(const std::string& name) {
   return std::string{tmp != nullptr ? tmp : "/tmp"} + "/" + name;
 }
 
+// For its scope, a shared-memory namespace in which no segment exists yet and
+// that no other test run shares: the children this process starts use the
+// framework's own test isolation (with TALOS_SHM_NAMESPACE unset, ShmObjectName
+// and LockDirectory take TEST_TMPDIR as the namespace), pointed at a new
+// directory under this run's TEST_TMPDIR, which also holds their lock files.
+// A pid cannot name it: Bazel's sandbox gives every test run its own PID
+// namespace, where the pid repeats across concurrent runs, while /dev/shm is
+// the host's.
+class FreshShmNamespace {
+ public:
+  explicit FreshShmNamespace(const std::string& tag) {
+    // Fix this process's cached namespace and lock directory first, so later
+    // tests in this binary still share TEST_TMPDIR's with their children.
+    static_cast<void>(ShmObjectName(introspect::kRegistryPath));
+    static_cast<void>(introspect::LockDirectory());
+    std::string pattern = TempFile(tag + "_XXXXXX");
+    if (::mkdtemp(pattern.data()) == nullptr) {
+      throw std::runtime_error("mkdtemp " + pattern + " failed");
+    }
+    ns_ = pattern;
+    Save("TALOS_SHM_NAMESPACE", previous_namespace_);
+    Save("TEST_TMPDIR", previous_tmpdir_);
+    ::unsetenv("TALOS_SHM_NAMESPACE");
+    ::setenv("TEST_TMPDIR", ns_.c_str(), 1);
+  }
+  ~FreshShmNamespace() {
+    Restore("TALOS_SHM_NAMESPACE", previous_namespace_);
+    Restore("TEST_TMPDIR", previous_tmpdir_);
+  }
+  FreshShmNamespace(const FreshShmNamespace&) = delete;
+  FreshShmNamespace& operator=(const FreshShmNamespace&) = delete;
+  FreshShmNamespace(FreshShmNamespace&&) = delete;
+  FreshShmNamespace& operator=(FreshShmNamespace&&) = delete;
+
+  // The namespace, for the two-argument ShmObjectName.
+  const std::string& ns() const { return ns_; }
+
+ private:
+  static void Save(const char* name, std::optional<std::string>& previous) {
+    if (const char* value = std::getenv(name)) previous = value;
+  }
+  static void Restore(const char* name,
+                      const std::optional<std::string>& previous) {
+    if (previous) {
+      ::setenv(name, previous->c_str(), 1);
+    } else {
+      ::unsetenv(name);
+    }
+  }
+
+  std::string ns_;
+  std::optional<std::string> previous_namespace_;
+  std::optional<std::string> previous_tmpdir_;
+};
+
 // Waits up to `timeout` for `child`'s live registry row to appear in
 // `registry_path` (either kRegistryPath or a pre-namespaced ShmObjectName).
 // Sets `exited` and `status` if the child terminates first.
@@ -144,98 +205,92 @@ std::optional<introspect::NodeSnapshot> WaitForLiveRegistryRow(
   return live;
 }
 
-// Compares a node's --describe endpoints against its live registry row using
-// the same multiset key as talos::launcher::EndpointMismatch (talOS/node
-// cannot depend on talOS/launcher per RULES.md 5). Returns empty on match.
-std::string DescribeLiveEndpointMismatch(
-    const std::vector<introspect::naming::SourceShape>& declared,
-    const std::vector<introspect::SourceSnapshot>& live) {
-  using Key =
-      std::tuple<std::string, int, std::uint32_t, std::uint32_t, std::uint32_t>;
-  constexpr std::uint32_t kComparedFlags =
-      introspect::naming::kSourceFlagExternal |
-      introspect::naming::kSourceFlagOptional |
-      introspect::naming::kSourceFlagObserver |
-      introspect::naming::kSourceFlagHardwareRequest |
-      introspect::naming::kSourceFlagUntargetedOutputs |
-      introspect::naming::kSourceFlagOperatorArming |
-      introspect::naming::kSourceFlagInternalDriverStation |
-      introspect::naming::kSourceFlagLatestOnly;
-  std::vector<Key> described_keys;
-  for (const auto& source : declared) {
+// The ends `sources` reports latest-only, as "KIND name", sorted. The
+// launcher's endpoint key (talOS/introspection/endpoint_key.h) leaves this
+// flag out as the loop's delivery detail; this test also holds a node's probe
+// to report it as its run does.
+template <typename Source>
+std::vector<std::string> LatestOnlyEnds(const std::vector<Source>& sources) {
+  std::vector<std::string> out;
+  for (const auto& source : sources) {
     if (source.kind == event::SourceKind::TIMER) continue;
-    described_keys.emplace_back(source.name, static_cast<int>(source.kind),
-                                source.message_bytes, source.alignment,
-                                source.flags & kComparedFlags);
+    if ((source.flags & introspect::naming::kSourceFlagLatestOnly) == 0) {
+      continue;
+    }
+    out.push_back(std::string{event::to_string(source.kind)} + " " +
+                  source.name);
   }
-  std::vector<Key> live_keys;
-  for (const auto& source : live) {
-    if (source.kind == event::SourceKind::TIMER) continue;
-    live_keys.emplace_back(source.name, static_cast<int>(source.kind),
-                           source.message_bytes, source.alignment,
-                           source.flags & kComparedFlags);
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+// For its scope, a segment no process can open under each of `topics` in
+// namespace `ns`: empty and with no permissions, so a create finds the name
+// taken and an attach is refused (as root, finds no segment of its size). A
+// process that opens one fails; one that unlinks one removes it. A segment
+// created and unlinked again within one run leaves no trace afterwards; a
+// trap catches that open while it happens.
+class ShmTraps {
+ public:
+  ShmTraps(const std::string& ns, const std::vector<std::string>& topics) {
+    for (const std::string& topic : topics) {
+      const std::string shm = ShmObjectName(topic, ns);
+      const int fd = ::shm_open(shm.c_str(), O_CREAT | O_EXCL | O_RDWR, 0);
+      if (fd < 0) {
+        throw std::runtime_error("cannot place a trap at " + topic + " (" +
+                                 shm + "): " + std::strerror(errno));
+      }
+      ::close(fd);
+      traps_.push_back({topic, shm});
+    }
   }
-  std::sort(described_keys.begin(), described_keys.end());
-  std::sort(live_keys.begin(), live_keys.end());
-  std::vector<Key> live_only;
-  std::vector<Key> described_only;
-  std::set_difference(live_keys.begin(), live_keys.end(),
-                      described_keys.begin(), described_keys.end(),
-                      std::back_inserter(live_only));
-  std::set_difference(described_keys.begin(), described_keys.end(),
-                      live_keys.begin(), live_keys.end(),
-                      std::back_inserter(described_only));
-  const auto format = [](const std::vector<Key>& keys) {
-    std::string out;
-    for (const auto& [name, kind, bytes, alignment, flags] : keys) {
-      if (!out.empty()) out += ", ";
-      out += event::to_string(static_cast<event::SourceKind>(kind));
-      out += " " + name + " (" + std::to_string(bytes) + " B, align " +
-             std::to_string(alignment) + ", flags " + std::to_string(flags) +
-             ")";
+  ~ShmTraps() {
+    for (const auto& [topic, shm] : traps_) ::shm_unlink(shm.c_str());
+  }
+  ShmTraps(const ShmTraps&) = delete;
+  ShmTraps& operator=(const ShmTraps&) = delete;
+  ShmTraps(ShmTraps&&) = delete;
+  ShmTraps& operator=(ShmTraps&&) = delete;
+
+  // The topics whose trap is gone.
+  std::vector<std::string> removed() const {
+    std::vector<std::string> out;
+    for (const auto& [topic, shm] : traps_) {
+      errno = 0;
+      const int fd = ::shm_open(shm.c_str(), O_RDONLY, 0);
+      if (fd >= 0) ::close(fd);
+      if (fd < 0 && errno == ENOENT) out.push_back(topic);
     }
     return out;
-  };
-  std::string out;
-  if (!live_only.empty()) out = "live only: " + format(live_only);
-  if (!described_only.empty()) {
-    out += (out.empty() ? "" : "; ") + std::string{"described only: "} +
-           format(described_only);
   }
-  return out;
+
+ private:
+  std::vector<std::pair<std::string, std::string>> traps_;
+};
+
+// The names in `directory`, sorted.
+std::vector<std::string> Entries(const std::string& directory) {
+  std::vector<std::string> names;
+  for (const auto& entry : std::filesystem::directory_iterator{directory}) {
+    names.push_back(entry.path().filename().string());
+  }
+  std::sort(names.begin(), names.end());
+  return names;
 }
 
 // REQ-CONTRACT-12, REQ-OPS-06
 TEST(Binary, DescribeListsEveryEndpointIncludingOptionalOnes) {
-  // Prime this process's cached shared-memory namespace before temporarily
-  // overriding TALOS_SHM_NAMESPACE for the child binary below, so later tests
-  // in this binary still share TEST_TMPDIR with their children.
-  static_cast<void>(ShmObjectName(introspect::kRegistryPath));
-  const std::string fresh_ns = "describe_no_shm_" + std::to_string(::getpid());
-  struct ScopedNamespace {
-    std::optional<std::string> previous;
-    explicit ScopedNamespace(const std::string& ns) {
-      if (const char* value = std::getenv("TALOS_SHM_NAMESPACE")) {
-        previous = value;
-      }
-      ::setenv("TALOS_SHM_NAMESPACE", ns.c_str(), 1);
-    }
-    ~ScopedNamespace() {
-      if (previous) {
-        ::setenv("TALOS_SHM_NAMESPACE", previous->c_str(), 1);
-      } else {
-        ::unsetenv("TALOS_SHM_NAMESPACE");
-      }
-    }
-  } scoped_ns{fresh_ns};
+  const FreshShmNamespace scoped_ns{"describe_no_shm"};
+  const std::string& fresh_ns = scoped_ns.ns();
 
-  for (const char* name : {"/test_node/target", "/test_node/state",
-                           "/test_node/frames", introspect::kRegistryPath}) {
-    ::shm_unlink(ShmObjectName(name, fresh_ns).c_str());
-  }
-
+  const std::vector<std::string> trapped{
+      "/test_node/target", "/test_node/state", "/test_node/frames"};
+  std::optional<ShmTraps> traps{std::in_place, fresh_ns, trapped};
   const Result result = RunBinary("--describe " + ConfigFlag());
+  const std::vector<std::string> removed = traps->removed();
+  traps.reset();
   ASSERT_EQ(result.status, 0) << result.output;
+  EXPECT_EQ(removed, std::vector<std::string>{}) << result.output;
   introspect::Description described;
   std::string error;
   ASSERT_TRUE(
@@ -297,25 +352,27 @@ TEST(Binary, DescribeListsEveryEndpointIncludingOptionalOnes) {
     EXPECT_FALSE(source.name.starts_with("/hw/")) << source.name;
   }
 
-  // --describe touches no shared memory: neither any declared topic nor the
-  // registry exists in the fresh namespace after exit 0.
+  // --describe touches no shared memory: every topic it declared was trapped
+  // (the traps are intact, above), and the registry does not exist in the
+  // fresh namespace after exit 0.
   std::vector<std::string> shm_names{std::string{introspect::kRegistryPath}};
   for (const auto& source : described.sources) {
     if (source.kind == event::SourceKind::SENDER ||
         source.kind == event::SourceKind::WATCHER) {
       shm_names.push_back(source.name);
+      EXPECT_NE(std::find(trapped.begin(), trapped.end(), source.name),
+                trapped.end())
+          << source.name << " declared but not trapped";
     }
   }
-  for (const std::string& name : shm_names) {
-    const std::string shm = ShmObjectName(name, fresh_ns);
+  {
+    const std::string registry =
+        ShmObjectName(introspect::kRegistryPath, fresh_ns);
     errno = 0;
-    const int fd = ::shm_open(shm.c_str(), O_RDONLY, 0);
-    if (fd >= 0) {
-      ::close(fd);
-      ::shm_unlink(shm.c_str());
-    }
-    EXPECT_EQ(fd, -1) << name << " (" << shm << ") created by --describe";
-    EXPECT_EQ(errno, ENOENT) << name << " (" << shm << ")";
+    const int fd = ::shm_open(registry.c_str(), O_RDONLY, 0);
+    if (fd >= 0) ::close(fd);
+    EXPECT_EQ(fd, -1) << "the registry (" << registry << ") exists";
+    EXPECT_EQ(errno, ENOENT) << registry;
   }
 
   // Run the same binary live in the fresh namespace and prove --describe
@@ -375,8 +432,192 @@ TEST(Binary, DescribeListsEveryEndpointIncludingOptionalOnes) {
   EXPECT_EQ(live_row->name, described.name);
   EXPECT_EQ(live_row->target, described.target);
   EXPECT_EQ(live_row->declared_source_count, live_row->sources.size());
-  EXPECT_EQ(DescribeLiveEndpointMismatch(described.sources, live_row->sources),
+  EXPECT_EQ(introspect::naming::LiveEndpointMismatch(described.sources,
+                                                     live_row->sources),
             "");
+  EXPECT_EQ(LatestOnlyEnds(live_row->sources),
+            LatestOnlyEnds(described.sources));
+}
+
+// A UDP socket on a loopback port the OS chose, held for its scope: another
+// bind of that port fails meanwhile (neither end sets SO_REUSEADDR).
+class HeldUdpPort {
+ public:
+  HeldUdpPort() : fd_{::socket(AF_INET, SOCK_DGRAM, 0)} {
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof address;
+    if (fd_ < 0 ||
+        ::bind(fd_, reinterpret_cast<sockaddr*>(&address), sizeof address) !=
+            0 ||
+        ::getsockname(fd_, reinterpret_cast<sockaddr*>(&address), &size) != 0) {
+      throw std::runtime_error(std::string{"cannot hold a UDP port: "} +
+                               std::strerror(errno));
+    }
+    port_ = ntohs(address.sin_port);
+  }
+  ~HeldUdpPort() { ::close(fd_); }
+  HeldUdpPort(const HeldUdpPort&) = delete;
+  HeldUdpPort& operator=(const HeldUdpPort&) = delete;
+  HeldUdpPort(HeldUdpPort&&) = delete;
+  HeldUdpPort& operator=(HeldUdpPort&&) = delete;
+
+  std::uint16_t port() const { return port_; }
+
+ private:
+  int fd_;
+  std::uint16_t port_ = 0;
+};
+
+// The keys after "params read:" on the line actuator_node's first update()
+// prints, as "subsystem.key" in read order; nullopt without that line.
+std::optional<std::vector<std::string>> PrintedParams(
+    const std::string& output) {
+  constexpr std::string_view kPrefix = "params read:";
+  const std::size_t at = output.find(kPrefix);
+  if (at == std::string::npos) return std::nullopt;
+  std::istringstream line{output.substr(
+      at + kPrefix.size(), output.find('\n', at) - at - kPrefix.size())};
+  std::vector<std::string> keys;
+  for (std::string key; line >> key;) keys.push_back(key);
+  return keys;
+}
+
+// The launcher probes a node with --describe while its session may already
+// run that node, so the probe must open nothing the running node holds. A
+// node shaped like an actuator (a hardware request, a /hw/state
+// subscription) with a UDP port it binds unless described is probed while a
+// socket holds that port: the probe answers (the node's run, with the port
+// held, cannot start). In a namespace no other process uses, it opens none of
+// the topics it declared, its hardware request among them (each trapped), and
+// leaves no registry or lock file; nor does it run update(). Its params are
+// the keys the running node read under the same config, for two configs that
+// differ in a key read only when another is set.
+// REQ-CONTRACT-12
+TEST(Binary, DescribeOfAnActuatorOpensNothingAndReportsTheRunsParams) {
+  const HeldUdpPort held;
+  struct Row {
+    const char* name;
+    bool homing;
+  };
+  for (const Row& row : {Row{"homing", true}, Row{"no homing", false}}) {
+    SCOPED_TRACE(row.name);
+    const FreshShmNamespace scoped_ns{"describe_actuator"};
+    const std::string& fresh_ns = scoped_ns.ns();
+    const auto write_config = [&row](const std::string& path,
+                                     std::uint16_t port) {
+      std::ofstream{path} << "[robot]\nperiod_us = 5000\n"
+                             "command_timeout_us = 100000\n\n"
+                             "[subsystems.actuator_node]\nperiod_us = 10000\n"
+                             "gain = 0.5\nhoming = "
+                          << (row.homing ? "true" : "false")
+                          << "\nhoming_speed_rps = 2.0\nport = " << port
+                          << "\n\n[subsystems.actuator_node.motors.drive]\n"
+                             "can_id = 1\n\n[subsystems.mechanism]\n"
+                             "ratio = 2.5\n";
+      return "--config '" + path + "'";
+    };
+    const std::string on_held_port =
+        write_config(TempFile("actuator_held.toml"), held.port());
+    const std::string log = " --log '" + TempFile("actuator_node.tlog") + "' ";
+    // The namespace's directory holds its lock files (the registry's among
+    // them): the probe adds none.
+    const std::vector<std::string> before = Entries(fresh_ns);
+
+    // Probes run with the session's --sim.
+    const std::vector<std::string> trapped{"/actuator_node/state", "/hw/state",
+                                           "/hw/request/actuator_node"};
+    std::optional<ShmTraps> traps{std::in_place, fresh_ns, trapped};
+    const Result probe =
+        RunBinary("--describe --sim " + on_held_port, "TALOS_ACTUATOR_NODE");
+    const std::vector<std::string> removed = traps->removed();
+    traps.reset();
+    ASSERT_EQ(probe.status, 0) << probe.output;
+    EXPECT_EQ(removed, std::vector<std::string>{}) << probe.output;
+    EXPECT_EQ(Entries(fresh_ns), before) << probe.output;
+    EXPECT_FALSE(PrintedParams(probe.output).has_value()) << probe.output;
+    introspect::Description described;
+    std::string error;
+    ASSERT_TRUE(
+        introspect::DescribeReader::Parse(probe.output, described, error))
+        << error << "\n"
+        << probe.output;
+    const auto find = [&](std::string_view name) {
+      const auto it =
+          std::find_if(described.sources.begin(), described.sources.end(),
+                       [&](const auto& source) { return source.name == name; });
+      return it == described.sources.end() ? nullptr : &*it;
+    };
+    const auto* request = find("/hw/request/actuator_node");
+    ASSERT_NE(request, nullptr) << probe.output;
+    EXPECT_NE(request->flags & introspect::naming::kSourceFlagHardwareRequest,
+              0u);
+    const auto* state = find("/hw/state");
+    ASSERT_NE(state, nullptr) << probe.output;
+    EXPECT_EQ(state->kind, event::SourceKind::WATCHER);
+
+    std::vector<std::string> shm_names{std::string{introspect::kRegistryPath}};
+    for (const auto& source : described.sources) {
+      if (source.kind == event::SourceKind::SENDER ||
+          source.kind == event::SourceKind::WATCHER) {
+        shm_names.push_back(source.name);
+      }
+    }
+    // Every topic it declared was trapped, and it left no registry.
+    for (const std::string& name : shm_names) {
+      if (name == introspect::kRegistryPath) continue;
+      EXPECT_NE(std::find(trapped.begin(), trapped.end(), name), trapped.end())
+          << name << " declared but not trapped";
+    }
+    {
+      const std::string registry =
+          ShmObjectName(introspect::kRegistryPath, fresh_ns);
+      errno = 0;
+      const int fd = ::shm_open(registry.c_str(), O_RDONLY, 0);
+      if (fd >= 0) ::close(fd);
+      EXPECT_EQ(fd, -1) << "the registry (" << registry << ") exists";
+      EXPECT_EQ(errno, ENOENT) << registry;
+    }
+
+    // The run the probe stood beside: with the port held it cannot start,
+    // so a probe that had bound the port would have failed the same way.
+    const Result refused = RunBinary(
+        "--sim --duration-s 5" + log + on_held_port, "TALOS_ACTUATOR_NODE");
+    EXPECT_EQ(refused.status, 1) << refused.output;
+    EXPECT_NE(refused.output.find(std::to_string(held.port())),
+              std::string::npos)
+        << refused.output;
+
+    // The running node, on a port of its own (0: the same keys): what its
+    // constructor read is what the probe reported.
+    const Result run =
+        RunBinary("--sim --duration-s 5" + log +
+                      write_config(TempFile("actuator_free.toml"), 0),
+                  "TALOS_ACTUATOR_NODE");
+    for (const std::string& name : shm_names) {
+      if (name == introspect::kRegistryPath) {
+        introspect::RemoveRegistryUnlessHeld(
+            0, ShmObjectName(introspect::kRegistryPath, fresh_ns));
+      } else {
+        ::shm_unlink(ShmObjectName(name, fresh_ns).c_str());
+      }
+    }
+    ASSERT_EQ(run.status, 0) << run.output;
+    const auto read = PrintedParams(run.output);
+    ASSERT_TRUE(read.has_value()) << run.output;
+    ASSERT_TRUE(described.params.has_value()) << probe.output;
+    std::vector<std::string> reported;
+    for (const auto& param : *described.params) {
+      reported.push_back(param.subsystem + "." + param.key);
+    }
+    EXPECT_EQ(reported, *read) << probe.output << "\n" << run.output;
+    // The two rows differ in what was read, so the equality is per config.
+    EXPECT_EQ(std::find(read->begin(), read->end(),
+                        "actuator_node.homing_speed_rps") != read->end(),
+              row.homing)
+        << run.output;
+  }
 }
 
 // The launcher's two describe passes and its run, against a node that reads
@@ -1674,24 +1915,8 @@ TEST(Binary, ReplayInputsTouchesNoSharedMemoryAndLeavesSentinelUntouched) {
 
   {
     SCOPED_TRACE("fresh namespace has zero SHM segments after --replay-inputs");
-    const std::string fresh_ns =
-        "replay_inputs_no_shm_" + std::to_string(::getpid());
-    struct ScopedNamespace {
-      std::optional<std::string> previous;
-      explicit ScopedNamespace(const std::string& ns) {
-        if (const char* value = std::getenv("TALOS_SHM_NAMESPACE")) {
-          previous = value;
-        }
-        ::setenv("TALOS_SHM_NAMESPACE", ns.c_str(), 1);
-      }
-      ~ScopedNamespace() {
-        if (previous) {
-          ::setenv("TALOS_SHM_NAMESPACE", previous->c_str(), 1);
-        } else {
-          ::unsetenv("TALOS_SHM_NAMESPACE");
-        }
-      }
-    } scoped_ns{fresh_ns};
+    const FreshShmNamespace scoped_ns{"replay_inputs_no_shm"};
+    const std::string& fresh_ns = scoped_ns.ns();
 
     const char* const topics[] = {"/test_node/target", "/test_node/state",
                                   "/test_node/frames",

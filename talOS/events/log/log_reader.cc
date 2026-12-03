@@ -376,16 +376,28 @@ bool intact_at(Source& source, std::uint64_t offset,
 }
 
 // Whether a record a scan found can follow `last`, the record accepted
-// before the damage, in the log that wrote it: dispatch indices never go
-// back, and a later dispatch was not dispatched earlier. Within one dispatch
-// a READ carries the time it was taken, so a later record of that dispatch
-// may carry an earlier one. An intact record that fails this belongs to
-// another log (old disk blocks a power loss exposed) and is skipped.
+// before the damage, in the log that wrote it. What every writer holds:
+// - `now_ns` never goes back. An event loop's records of one dispatch
+//   (its dispatch record, SENDs, READs, timer operations, HANDLER_EXIT)
+//   all carry that dispatch's frozen now (a READ records Node::now()),
+//   and a later dispatch is not dispatched earlier; a GAP carries the now
+//   capture resumed at, that of the record after it; the bridge stamps
+//   each record with the monotonic clock as it publishes.
+// - dispatch indices never go back, and only a log that writes no
+//   dispatch index (the bridge's, every record 0) has a record of index 0:
+//   an event loop numbers its dispatches, EXIT included, from 1, and its
+//   GAP carries the first dropped record's.
+// An intact record that fails this belongs to another log (old disk blocks
+// a power loss exposed) and is skipped. Records carry no session id, so a
+// record of another log that passes -- a later dispatch at a later time,
+// or in a bridge log any index-0 record at a later time -- is accepted.
 bool can_follow(const RecordHeader& record,
                 const std::optional<RecordHeader>& last) {
-  if (!last || record.dispatch_index == last->dispatch_index) return true;
-  return record.dispatch_index > last->dispatch_index &&
-         record.now_ns >= last->now_ns;
+  if (!last) return true;
+  if (record.now_ns < last->now_ns) return false;
+  if (record.dispatch_index == last->dispatch_index) return true;
+  return last->dispatch_index != 0 &&
+         record.dispatch_index > last->dispatch_index;
 }
 
 // The intact record at `cursor`, or the next one a scan finds that can

@@ -45,6 +45,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "bridge/bridge_status_generated.h"
@@ -54,6 +56,7 @@
 #include "talOS/launcher/launcher.h"
 #include "talOS/launcher/testdata/first_exec.h"
 #include "talOS/launcher/testdata/supervision_events.h"
+#include "talOS/launcher/testdata/udp_ports.h"
 #include "talOS/memory/shared_memory_ptr.h"
 #include "talOS/protocol/types.h"
 #include "talOS/rtms/process_liveness.h"
@@ -387,15 +390,31 @@ pid_t ParsePidLine(std::string_view line) {
   return pid;
 }
 
-// Waits until `done()` holds, `stop` is requested, or `bound` elapses.
-bool WaitFor(const std::stop_token& stop, const std::function<bool()>& done,
-             std::chrono::steady_clock::duration bound = std::chrono::seconds{
-                 kHangSeconds}) {
+// Waits until `done()` holds, `stop` is requested, or `bound` elapses. A
+// caller that does not judge the result casts it to void and says why.
+[[nodiscard]] bool WaitFor(const std::stop_token& stop,
+                           const std::function<bool()>& done,
+                           std::chrono::steady_clock::duration bound =
+                               std::chrono::seconds{kHangSeconds}) {
   const auto give_up = std::chrono::steady_clock::now() + bound;
   while (!stop.stop_requested() && !done() &&
          std::chrono::steady_clock::now() < give_up)
     std::this_thread::sleep_for(2ms);
   return !stop.stop_requested() && done();
+}
+
+// For a driver that has stepped the supervision clock to where the session
+// must end: waits, waking supervision, until the main thread requests stop
+// (it does once RunSession returns) or kHangSeconds pass. True only if the
+// session ended first, so with the clock still held. False means a deadline
+// due at the held time did not fire: the driver's ReleaseOnExit would let the
+// clock run on and fire it late, which a test's other checks cannot see.
+[[nodiscard]] bool SessionEndedWhileHeld(const std::stop_token& stop) {
+  (void)WaitFor(stop, [] {  // stop is the outcome
+    SupervisionWakeup::Wake();
+    return false;
+  });
+  return stop.stop_requested();
 }
 
 // Stop trap paired with kLoopUntilStopped: exits 0 on SIGINT or SIGTERM and
@@ -503,6 +522,82 @@ TEST(Supervision, LiveEndpointMismatchStopsOnlyANonCriticalMember) {
   std::filesystem::remove_all(options.output_dir);
 }
 
+// A critical member's restart whose live endpoints differ from its probe is
+// only reported: stopping the session, or that member, would take the robot
+// down mid-match. alpha's first run matches its probe; once it is up the
+// config gains `drift = 1` and alpha is killed, so its restart publishes
+// /alpha/event. The session runs on until it is stopped: alpha's manifest
+// entry records the mismatch and one restart, its second run ends by the
+// stop rather than the mismatch, and beta's one run is undisturbed.
+// REQ-CONTRACT-11
+TEST(Supervision, ACriticalMembersRestartThatDiffersIsOnlyReported) {
+  auto options = EndpointOptions("endpoint_drift_restart", false);
+  options.max_restarts = 2;
+  // The bridge and beta run until stopped, so no restart but alpha's spends
+  // the budget.
+  options.binary_overrides["//talOS/bridge:hardware_node"] = WriteStub(
+      "endpoint_drift_restart_hardware", "exec sleep 30\n", "hardware_node");
+  options.binary_overrides["//example/beta:node"] =
+      WriteStub("endpoint_drift_restart_beta", "exec sleep 30\n");
+  const uint64_t session = options.session_id;
+  const std::string config_path = options.config_path;
+  // alpha's constructed run, by its registry row.
+  const auto alpha_pid = [session]() -> pid_t {
+    const auto registry = introspect::RegistryReader::open();
+    if (!registry) return 0;
+    for (const auto& node : registry->nodes()) {
+      if (node.name == "alpha" && node.session_id == session &&
+          (node.flags & introspect::kFlagConstructing) == 0 &&
+          ::kill(static_cast<pid_t>(node.pid), 0) == 0)
+        return static_cast<pid_t>(node.pid);
+    }
+    return 0;
+  };
+  pid_t first = 0;
+  std::string seen;
+  const int status = RunSessionUntil(
+      options,
+      [&](const std::string& live) {
+        if (first == 0) {
+          first = alpha_pid();
+          if (first == 0) return false;
+          auto config = toml::parse_file(config_path);
+          config["subsystems"]["alpha"].as_table()->insert_or_assign("drift",
+                                                                     1);
+          const std::string staged = config_path + ".drift";
+          std::ofstream{staged} << config;
+          std::filesystem::rename(staged, config_path);
+          ::kill(first, SIGKILL);
+          return false;
+        }
+        const pid_t now = alpha_pid();
+        return now != 0 && now != first &&
+               ManifestRuns(live, "alpha").size() == 2 &&
+               ManifestEntry(live, "alpha")
+                       .find("\"endpoint_mismatch\": true") !=
+                   std::string::npos;
+      },
+      seen);
+  // 1 is a session the mismatch stopped (Launcher::CheckEndpoints).
+  EXPECT_NE(status, 1);
+  ASSERT_FALSE(seen.empty()) << "no running session recorded the restart's "
+                                "mismatch";
+  const auto manifest = ReadFile(options.output_dir + "/manifest.json");
+  const auto alpha = ManifestEntry(manifest, "alpha");
+  EXPECT_NE(alpha.find("\"endpoint_mismatch\": true"), std::string::npos)
+      << alpha;
+  EXPECT_NE(alpha.find("\"restart_count\": 1"), std::string::npos) << alpha;
+  const auto runs = ManifestRuns(manifest, "alpha");
+  ASSERT_EQ(runs.size(), 2u) << manifest;
+  // Ended by the session's stop ("stop", or "stop_timeout" under a slow
+  // log sync), not killed for the mismatch.
+  EXPECT_NE(runs[1].find("\"reason\": \"stop"), std::string::npos) << runs[1];
+  const auto beta = ManifestRuns(manifest, "beta");
+  ASSERT_EQ(beta.size(), 1u) << manifest;
+  EXPECT_NE(beta[0].find("\"reason\": \"stop\""), std::string::npos) << beta[0];
+  std::filesystem::remove_all(options.output_dir);
+}
+
 // The same node without drift: its live ends (a publication and a
 // latest-only subscription, which the loop flags and the probe does not)
 // compare equal to its probe's. The session is stopped once a whole
@@ -519,6 +614,126 @@ TEST(Supervision, LiveEndpointsThatMatchTheProbeAreNotReported) {
   ASSERT_FALSE(seen.empty()) << "alpha's row was never constructed";
   const auto manifest = ReadFile(options.output_dir + "/manifest.json");
   const auto alpha = ManifestEntry(manifest, "alpha");
+  EXPECT_NE(alpha.find("\"endpoint_mismatch\": false"), std::string::npos)
+      << alpha;
+  std::filesystem::remove_all(options.output_dir);
+}
+
+// alpha, the endpoint drift fixture, also writing beta's teleop lane as
+// `lane` says (testdata/endpoint_drift_node.cc). The lane reads the Driver
+// Station, so the real bridge, which publishes it, runs on two free ports;
+// alpha and beta own no device it would read a hardware request for.
+LauncherOptions LaneOptions(std::string_view tag, std::string_view lane) {
+  auto options = EndpointOptions(tag, false);
+  options.simulation = true;
+  options.remote = "127.0.0.1";
+  std::tie(options.remote_port, options.local_port) =
+      testing::TwoFreeUdpPorts();
+  auto config = toml::parse_file(options.config_path);
+  for (const char* name : {"alpha", "beta"})
+    config["subsystems"][name].as_table()->erase("motors");
+  config["subsystems"]["alpha"].as_table()->insert_or_assign("lane",
+                                                             std::string{lane});
+  std::ofstream{options.config_path} << config;
+  std::string error;
+  std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles{
+      rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
+                                                      &error)};
+  if (!runfiles) throw std::runtime_error(error);
+  const char* bridge = std::getenv("TALOS_BRIDGE");
+  if (bridge == nullptr) throw std::runtime_error("missing bridge runfile");
+  options.binary_overrides["//talOS/bridge:hardware_node"] =
+      runfiles->Rlocation(bridge);
+  return options;
+}
+
+// The ends the launcher's endpoint error line for `member` lists as live
+// only and as described only (Launcher::CheckEndpoints), each empty when
+// the line, or that half of it, is missing.
+std::pair<std::string, std::string> MismatchEnds(std::string_view text,
+                                                 std::string_view member) {
+  const std::string head =
+      "[launcher] error: " + std::string{member} + " (pid ";
+  const std::size_t at = text.find(head);
+  if (at == std::string_view::npos) return {};
+  const std::string_view line = text.substr(at, text.find('\n', at) - at);
+  const auto between = [line](std::string_view open, std::string_view close) {
+    const std::size_t from = line.find(open);
+    if (from == std::string_view::npos) return std::string{};
+    const std::size_t start = from + open.size();
+    return std::string{line.substr(start, line.find(close, start) - start)};
+  };
+  return {between("live only: ", "; described only: "),
+          between("; described only: ", "; ")};
+}
+
+// REQ-SAFE-14 holds in a run only if the launcher holds it to the graph the
+// lint judged: a run whose teleop lane differs from its probe's only in
+// operator_arming, either way, or whose Driver Station watcher differs only
+// in internal_driver_station, is that member's endpoint mismatch. The
+// launcher's error line names alpha and that one end on both sides, the
+// attribute on one side only; the manifest marks alpha; and alpha being
+// critical, the session stops (exit 1) before its duration. The same lane
+// opened alike in probe and run is no mismatch: nothing is reported by the
+// whole supervision pass after alpha's row was constructed, which compares
+// them (Launcher::WatchRun).
+// REQ-SAFE-14, REQ-CONTRACT-11
+TEST(Supervision, AnEndDifferingOnlyInAnArmingAttributeIsAMismatch) {
+  struct Row {
+    std::string_view lane;
+    std::string_view topic;
+    std::string_view attribute;
+    bool probe_has_it;
+  };
+  for (const Row& row : {
+           Row{"armed_in_probe", "/beta/target/teleop", ", operator_arming",
+               true},
+           Row{"armed_live", "/beta/target/teleop", ", operator_arming", false},
+           Row{"driver_station_live", "/hw/state/driver_station",
+               ", internal_driver_station", true},
+       }) {
+    SCOPED_TRACE(std::string{row.lane});
+    auto options = LaneOptions("lane_" + std::string{row.lane}, row.lane);
+    ::testing::internal::CaptureStderr();
+    // 1 is a session the mismatch stopped (Launcher::CheckEndpoints).
+    EXPECT_EQ(RunSession(options), 1);
+    const std::string stderr_text = ::testing::internal::GetCapturedStderr();
+    const auto [live, described] = MismatchEnds(stderr_text, "alpha");
+    const std::string& with = row.probe_has_it ? described : live;
+    const std::string& without = row.probe_has_it ? live : described;
+    // One end, `<KIND> <topic> (<size> B, align <n>)`, on each side, the
+    // same but for the attribute.
+    EXPECT_NE(without.find(std::string{" "} + std::string{row.topic} + " ("),
+              std::string::npos)
+        << stderr_text;
+    EXPECT_EQ(std::count(without.begin(), without.end(), '('), 1)
+        << stderr_text;
+    EXPECT_TRUE(without.ends_with(")")) << stderr_text;
+    const std::string bare =
+        without.ends_with(")") ? without.substr(0, without.size() - 1) : "";
+    EXPECT_EQ(with, bare + std::string{row.attribute} + ")") << stderr_text;
+    const auto manifest = ReadFile(options.output_dir + "/manifest.json");
+    EXPECT_LT(SessionLength(manifest), std::chrono::seconds{kHangSeconds});
+    const auto alpha = ManifestEntry(manifest, "alpha");
+    EXPECT_NE(alpha.find("\"endpoint_mismatch\": true"), std::string::npos)
+        << alpha;
+    std::filesystem::remove_all(options.output_dir);
+  }
+
+  auto options = LaneOptions("lane_armed", "armed");
+  const uint64_t session = options.session_id;
+  std::string seen;
+  ::testing::internal::CaptureStderr();
+  RunSessionUntil(
+      options,
+      [session](const std::string&) { return Registered("alpha", session); },
+      seen);
+  const std::string stderr_text = ::testing::internal::GetCapturedStderr();
+  ASSERT_FALSE(seen.empty()) << "alpha's row was never constructed";
+  EXPECT_EQ(stderr_text.find("live endpoints differ"), std::string::npos)
+      << stderr_text;
+  const auto alpha =
+      ManifestEntry(ReadFile(options.output_dir + "/manifest.json"), "alpha");
   EXPECT_NE(alpha.find("\"endpoint_mismatch\": false"), std::string::npos)
       << alpha;
   std::filesystem::remove_all(options.output_dir);
@@ -544,6 +759,7 @@ TEST(Supervision, HeartbeatingConstructorStillHasAFiniteDeadline) {
   testing::SupervisionPasses passes;
   bool observed_constructing = false;
   bool alive_past_grace = false;
+  bool ended_while_held = false;
   std::jthread driver{[&](const std::stop_token& stop) {
     const testing::SteppedClock::ReleaseOnExit release{clock};
     const auto constructing_heartbeat = [&]() -> std::optional<int64_t> {
@@ -598,10 +814,7 @@ TEST(Supervision, HeartbeatingConstructorStillHasAFiniteDeadline) {
     // construction_deadline, never stalled. Keep the clock held until the
     // session exits so ReleaseOnExit cannot snap time back before the pass.
     clock.HoldAt(start + options.construction_timeout);
-    WaitFor(stop, [&] {
-      SupervisionWakeup::Wake();
-      return false;
-    });
+    ended_while_held = SessionEndedWhileHeld(stop);
   }};
   EXPECT_NE(RunSession(options), 0);
   driver.request_stop();
@@ -610,6 +823,8 @@ TEST(Supervision, HeartbeatingConstructorStillHasAFiniteDeadline) {
       << "alpha never published a moving construction heartbeat";
   EXPECT_TRUE(alive_past_grace)
       << "alpha did not stay alive past startup grace";
+  EXPECT_TRUE(ended_while_held)
+      << "the session did not end at the construction deadline";
   const auto manifest = ReadFile(options.output_dir + "/manifest.json");
   const auto alpha = ManifestEntry(manifest, "alpha");
   EXPECT_NE(alpha.find("\"restart_count\": 0"), std::string::npos) << alpha;
@@ -765,7 +980,7 @@ TEST(Supervision, DeliveryLossOfEachRunReachesTheManifest) {
 }
 
 // What a run loses while the session stops still reaches the final
-// manifest (TODO.md RT-7): the supervision pass stops reading rows for
+// manifest (REQ-OPS-43): the supervision pass stops reading rows for
 // liveness once the session is stopping, so the launcher reads each run's
 // row once more when it reaps the run. alpha and the bridge stubs show
 // zeros until they are stopped, then store their counts in one last sample
@@ -1249,7 +1464,7 @@ StrictReport RunStrictReport(const rules_cc::cc::runfiles::Runfiles& runfiles,
 // cannot send one notification on /alpha/telemetry for want of a
 // descriptor, its registry row counts it, the launcher records it in the
 // session manifest, and session_report --strict rejects the session naming
-// alpha (TODO.md RT-7). The bridge and beta are stubs that lose nothing.
+// alpha. The bridge and beta are stubs that lose nothing.
 // REQ-OPS-43, REQ-RT-19
 TEST(Supervision, AWakeLostOnAByteTopicFailsTheStrictReport) {
 #if defined(__SANITIZE_ADDRESS__)
@@ -1544,6 +1759,7 @@ TEST(Supervision, FailedSpawnAfterCleanExitRetriesWhenPeersExitCleanly) {
   const std::string live = options.output_dir + "/" +
                            std::to_string(options.session_id) +
                            "/manifest.json";
+  bool ended_while_held = false;
   std::jthread driver{[&](const std::stop_token& stop) {
     const testing::SteppedClock::ReleaseOnExit release{clock};
     const auto reaped_runs = [&](const char* name, std::size_t count) {
@@ -1595,15 +1811,14 @@ TEST(Supervision, FailedSpawnAfterCleanExitRetriesWhenPeersExitCleanly) {
     // clean-exit backoff (200 ms for alpha's third start) so RosterContinues
     // ends the session cleanly.
     clock.HoldAt(start + 450ms);
-    WaitFor(stop, [&] {
-      SupervisionWakeup::Wake();
-      return false;
-    });
+    ended_while_held = SessionEndedWhileHeld(stop);
   }};
   EXPECT_EQ(RunSession(options), 0);
   driver.request_stop();
   driver.join();
   ::chmod(alpha_bin.c_str(), 0755);
+  EXPECT_TRUE(ended_while_held)
+      << "the session did not end past the last clean-exit backoff";
   EXPECT_EQ(
       ReadLines(alpha_runs),
       (std::vector<std::string>{options.output_dir + "/alpha.tlog",
@@ -2028,22 +2243,6 @@ TEST(Supervision, ASigintTheStopDidNotSendIsStillACrash) {
   ::remove(alpha_pid.c_str());
 }
 
-// A UDP port nothing holds on any interface now.
-uint16_t FreeUdpPort() {
-  const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_ANY);
-  socklen_t length = sizeof address;
-  const bool bound =
-      fd >= 0 &&
-      ::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) == 0 &&
-      ::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) == 0;
-  if (fd >= 0) ::close(fd);
-  if (!bound) throw std::runtime_error("no free UDP port");
-  return ntohs(address.sin_port);
-}
-
 // The pid of `session`'s hardware_node once its loop has started (its
 // registry row reports the loop's realtime outcome, which the bridge does
 // right before it starts counting its own --duration-s), else 0.
@@ -2075,8 +2274,8 @@ TEST(Supervision, ABoundedSessionEndsAtItsStopNotAtAMembersOwnDuration) {
   options.duration_s = 1;
   options.simulation = true;
   options.remote = "127.0.0.1";
-  options.remote_port = FreeUdpPort();
-  options.local_port = FreeUdpPort();
+  std::tie(options.remote_port, options.local_port) =
+      testing::TwoFreeUdpPorts();
   // The stubs never take a registry row; nothing here waits for one.
   options.heartbeat_startup_grace_ms = 60000;
   // The stubs send no hardware request, so they own no device the real
@@ -2409,18 +2608,25 @@ TEST(Supervision, CrashingNodeQuarantinesUntilTheSessionStops) {
     }
     if (!stop.stop_requested()) ::kill(::getpid(), SIGTERM);
   }};
+  const std::int64_t session_started_ns = introspect::monotonic_now_ns();
   EXPECT_NE(RunSession(options), 0);
   stopper.request_stop();
   stopper.join();
   EXPECT_TRUE(quarantined);
-  // The quarantined row names an absolute retry deadline, about one rolling
-  // window ahead, not a delay or zero.
+  // The quarantined row names an absolute retry deadline one rolling window
+  // after alpha's first start (which followed session_started_ns), plus a
+  // backoff of at most 1 s; not a delay, zero, or a deadline counted from
+  // the quarantine.
   const std::string retry_key = "\"retry_at_monotonic_ns\": ";
   const auto retry_pos = quarantined_entry.find(retry_key);
   ASSERT_NE(retry_pos, std::string::npos) << quarantined_entry;
   const std::int64_t retry_at_ns = std::strtoll(
       quarantined_entry.c_str() + retry_pos + retry_key.size(), nullptr, 10);
-  EXPECT_GT(retry_at_ns, seen_quarantined_ns) << quarantined_entry;
+  const std::int64_t window_ns =
+      std::int64_t{options.restart_window_ms} * 1'000'000;
+  EXPECT_GE(retry_at_ns - session_started_ns, window_ns) << quarantined_entry;
+  EXPECT_LE(retry_at_ns - seen_quarantined_ns, window_ns + 1'000'000'000)
+      << quarantined_entry;
 
   const std::string dir = options.output_dir;
   const std::vector<std::string> expected_logs{dir + "/alpha.tlog",
@@ -2534,10 +2740,12 @@ TEST(Supervision,
       clock.HoldAt(
           SupervisionTime{std::chrono::nanoseconds{quarantine_retry_at}} - 1ms);
       const uint64_t after_before = passes.Started() + 2;
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return passes.Started() >= after_before;
-      });
+      if (!WaitFor(stop, [&] {
+            SupervisionWakeup::Wake();
+            return passes.Started() >= after_before;
+          })) {
+        ADD_FAILURE() << "no two supervision passes before the retry";
+      }
       const std::string before_manifest = ReadFile(live);
       stayed_quarantined_before_deadline =
           ReadLines(alpha_runs).size() == 2 &&
@@ -3001,8 +3209,8 @@ TEST(Supervision, GuardianKeepsNoLockHeldAtSpawn) {
 // its first WATCHDOG. A hung loop consequently cannot keep the unit healthy.
 // REQ-OPS-07
 TEST(Supervision, SendsReadyThenWatchdogDatagrams) {
-  const std::string path = "/tmp/tn_" + std::to_string(::getpid());
-  ::unlink(path.c_str());
+  const testing::SocketDir socket_dir;
+  const std::string path = socket_dir.Path("notify");
   const int socket = ::socket(AF_UNIX, SOCK_DGRAM, 0);
   ASSERT_GE(socket, 0);
   sockaddr_un address{};
@@ -3051,8 +3259,8 @@ TEST(Supervision, SendsReadyThenWatchdogDatagrams) {
 // sent by the loop itself, fails it.
 // REQ-OPS-07
 TEST(Supervision, AStalledLoopStopsFeedingTheServiceWatchdog) {
-  const std::string path = "/tmp/tw_" + std::to_string(::getpid());
-  ::unlink(path.c_str());
+  const testing::SocketDir socket_dir;
+  const std::string path = socket_dir.Path("notify");
   const int socket = ::socket(AF_UNIX, SOCK_DGRAM, 0);
   ASSERT_GE(socket, 0);
   sockaddr_un address{};
@@ -3146,6 +3354,265 @@ TEST(Supervision, AStalledLoopStopsFeedingTheServiceWatchdog) {
   EXPECT_TRUE(resumed) << "no WATCHDOG=1 after the loop resumed";
   ::close(socket);
   ::unlink(path.c_str());
+  std::filesystem::remove_all(options.output_dir);
+}
+
+// The session's end -- the log summary and the final manifest -- runs after
+// supervision and can outlast the unit's WatchdogSec on a long session's
+// logs. alpha leaves its log as named pipes (24 files: 23 kept segments and
+// the log itself), and this test stands in for a slow disk: it holds each
+// pipe 60 ms once the summary opens it. The time on the notify socket
+// without a WATCHDOG=1 (counted only from waits that timed out, so never
+// more than the real gap) must stay under WATCHDOG_USEC (1 s) until every
+// pipe has been read, and the final manifest then records the end. Without
+// beats after supervision the 24 holds alone leave 1.44 s of silence.
+// REQ-OPS-07
+TEST(Supervision, SessionEndFeedsTheServiceWatchdogUntilTheFinalManifest) {
+  const testing::SocketDir socket_dir;
+  const std::string path = socket_dir.Path("notify");
+  const int socket = ::socket(AF_UNIX, SOCK_DGRAM, 0);
+  ASSERT_GE(socket, 0);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+  ASSERT_EQ(::bind(socket, reinterpret_cast<const sockaddr*>(&address),
+                   static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
+                                          path.size() + 1)),
+            0);
+  constexpr int kWatchdogMs = 1000;  // WATCHDOG_USEC below
+  constexpr int kHoldMs = 60;
+  constexpr int kSegments = 23;
+  auto options = BaseOptions("watchdog_tail");
+  options.max_restarts = 0;
+  const std::string session =
+      options.output_dir + "/" + std::to_string(options.session_id);
+  const std::string log = NodeLogPath(session, "alpha", 0);
+  std::vector<std::string> pipes;
+  pipes.reserve(kSegments + 1);
+  for (int k = 0; k < kSegments; ++k)
+    pipes.push_back(session + "/alpha.segment" + std::to_string(k) + ".tlog");
+  pipes.push_back(log);  // made last: the others wait for it
+  std::string make = "set -e\n";
+  for (const auto& pipe : pipes) make += "mkfifo '" + pipe + "'\n";
+  options.binary_overrides["//example/alpha:node"] =
+      WriteStub("watchdog_tail_alpha", make + "exit 0\n");
+  const std::string after_alpha =
+      "while [ ! -p '" + log + "' ]; do sleep 0.01; done\nexit 0\n";
+  options.binary_overrides["//example/beta:node"] =
+      WriteStub("watchdog_tail_beta", after_alpha);
+  options.binary_overrides["//talOS/bridge:hardware_node"] =
+      WriteStub("watchdog_tail_hardware", after_alpha, "hardware_node");
+
+  int quiet_ms = 0;
+  int longest_quiet_ms = 0;
+  // Waits up to `ms` on the notify socket: a timeout adds `ms` of silence,
+  // a WATCHDOG=1 ends it.
+  const auto await_beat = [&](int ms) {
+    pollfd ready{socket, POLLIN, 0};
+    if (::poll(&ready, 1, ms) <= 0) {
+      quiet_ms += ms;
+      longest_quiet_ms = std::max(longest_quiet_ms, quiet_ms);
+      return;
+    }
+    char buffer[64];
+    const auto size = ::recv(socket, buffer, sizeof(buffer), 0);
+    if (size > 0 && std::string_view{buffer, static_cast<std::size_t>(size)} ==
+                        "WATCHDOG=1") {
+      quiet_ms = 0;
+    }
+  };
+  std::size_t served = 0;
+  std::jthread disk{[&] {
+    std::vector<bool> done(pipes.size(), false);
+    // Polled every 5 ms for at most kHangSeconds.
+    for (int round = 0; round < kHangSeconds * 200 && served < pipes.size();
+         ++round) {
+      bool opened = false;
+      for (std::size_t i = 0; i < pipes.size(); ++i) {
+        if (done[i]) continue;
+        // ENXIO until the summary opens it for reading.
+        const int fd =
+            ::open(pipes[i].c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        await_beat(kHoldMs);
+        ::close(fd);  // An empty log: the summary skips it.
+        done[i] = true;
+        ++served;
+        opened = true;
+      }
+      if (!opened) await_beat(5);
+    }
+  }};
+  ::setenv("NOTIFY_SOCKET", path.c_str(), 1);
+  ::setenv("WATCHDOG_USEC", "1000000", 1);
+  const int status = RunSession(options);
+  ::unsetenv("NOTIFY_SOCKET");
+  ::unsetenv("WATCHDOG_USEC");
+  disk.join();
+  EXPECT_EQ(status, 0);
+  ASSERT_EQ(served, pipes.size()) << "the summary did not read every log file";
+  EXPECT_LT(longest_quiet_ms, kWatchdogMs)
+      << "no WATCHDOG=1 for " << longest_quiet_ms
+      << " ms while the session ended";
+  const std::string manifest = ReadFile(options.output_dir + "/manifest.json");
+  EXPECT_NE(manifest.find("\"end_wall_ns\": "), std::string::npos);
+  EXPECT_EQ(manifest.find("\n  \"end_wall_ns\": 0,"), std::string::npos)
+      << manifest;
+  ::close(socket);
+  ::unlink(path.c_str());
+  std::filesystem::remove_all(options.output_dir);
+}
+
+// The session end's pings come from the work itself, between its units, so
+// a unit that does not return starves the service watchdog, as a hung
+// supervision pass does. alpha leaves its log as a named pipe the test opens
+// and holds, writing nothing, once the summary has opened it: the summary's
+// read then does not return. For one whole WATCHDOG_USEC (200 ms: two ping
+// intervals) no WATCHDOG=1 may arrive; a ping from a timer or helper thread
+// fails it. Once the pipe closes the session end pings again.
+// REQ-OPS-07
+TEST(Supervision, AHungSessionEndStopsFeedingTheServiceWatchdog) {
+  const testing::SocketDir socket_dir;
+  const std::string path = socket_dir.Path("notify");
+  const int socket = ::socket(AF_UNIX, SOCK_DGRAM, 0);
+  ASSERT_GE(socket, 0);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+  ASSERT_EQ(::bind(socket, reinterpret_cast<const sockaddr*>(&address),
+                   static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
+                                          path.size() + 1)),
+            0);
+  constexpr int kWatchdogMs = 200;  // WATCHDOG_USEC below
+  auto options = BaseOptions("watchdog_hung_end");
+  options.max_restarts = 0;
+  const std::string log =
+      NodeLogPath(options.output_dir + "/" + std::to_string(options.session_id),
+                  "alpha", 0);
+  options.binary_overrides["//example/alpha:node"] =
+      WriteStub("watchdog_hung_end_alpha", "mkfifo '" + log + "'\nexit 0\n");
+  const std::string after_alpha =
+      "while [ ! -p '" + log + "' ]; do sleep 0.01; done\nexit 0\n";
+  options.binary_overrides["//example/beta:node"] =
+      WriteStub("watchdog_hung_end_beta", after_alpha);
+  options.binary_overrides["//talOS/bridge:hardware_node"] =
+      WriteStub("watchdog_hung_end_hardware", after_alpha, "hardware_node");
+  // Waits at most `ms` for one datagram: its text, or empty.
+  const auto receive = [socket](int ms) -> std::string {
+    pollfd ready{socket, POLLIN, 0};
+    if (::poll(&ready, 1, ms) <= 0) return {};
+    char buffer[64];
+    const auto size = ::recv(socket, buffer, sizeof(buffer), 0);
+    return size > 0 ? std::string(buffer, static_cast<std::size_t>(size))
+                    : std::string{};
+  };
+  bool held = false;
+  std::string while_hung;
+  bool resumed = false;
+  std::jthread disk{[&] {
+    int fd = -1;
+    // Polled every 5 ms for at most kHangSeconds; ENXIO until the summary
+    // opens the pipe for reading.
+    for (int round = 0; round < kHangSeconds * 200 && fd < 0; ++round) {
+      fd = ::open(log.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+      if (fd < 0) (void)receive(5);
+    }
+    if (fd < 0) return;
+    held = true;
+    // Sent before the summary opened the pipe: queued already, drained here.
+    while (!receive(0).empty()) {
+    }
+    while_hung = receive(kWatchdogMs);
+    ::close(fd);  // An empty log: the summary skips it and goes on.
+    while (!resumed) {
+      const std::string message = receive(kHangSeconds * 1000);
+      if (message.empty()) break;
+      resumed = message == "WATCHDOG=1";
+    }
+  }};
+  ::setenv("NOTIFY_SOCKET", path.c_str(), 1);
+  ::setenv("WATCHDOG_USEC", "200000", 1);
+  const int status = RunSession(options);
+  ::unsetenv("NOTIFY_SOCKET");
+  ::unsetenv("WATCHDOG_USEC");
+  disk.join();
+  EXPECT_EQ(status, 0);
+  ASSERT_TRUE(held) << "the summary never opened alpha's log";
+  EXPECT_EQ(while_hung, "")
+      << "a ping went out while the session end was held for " << kWatchdogMs
+      << " ms (WATCHDOG_USEC)";
+  EXPECT_TRUE(resumed) << "no WATCHDOG=1 after the held read returned";
+  ::close(socket);
+  ::unlink(path.c_str());
+  std::filesystem::remove_all(options.output_dir);
+}
+
+// The session's end time is durable before the log summary starts, so a
+// power loss during the summary, which reads every run's log and can take
+// long, leaves a manifest that records the end. alpha leaves its log as a
+// named pipe with a cap marker beside it (CappedMarkerPath); the test holds
+// the pipe once the summary opens it and, while it is held, reads
+// manifest.json and the version the last directory sync made durable: each
+// records a nonzero end_wall_ns and alpha's log_capped, which session_report
+// --strict judges from the manifest alone.
+// REQ-OPS-08
+TEST(Supervision, SessionEndTimeIsDurableBeforeTheLogSummary) {
+  auto options = BaseOptions("end_before_summary");
+  options.max_restarts = 0;
+  const std::string session =
+      options.output_dir + "/" + std::to_string(options.session_id);
+  const std::string log = NodeLogPath(session, "alpha", 0);
+  const std::string live_manifest = session + "/manifest.json";
+  options.binary_overrides["//example/alpha:node"] =
+      WriteStub("end_before_summary_alpha",
+                ": > '" + log + ".capped'\nmkfifo '" + log + "'\nexit 0\n");
+  const std::string after_alpha =
+      "while [ ! -p '" + log + "' ]; do sleep 0.01; done\nexit 0\n";
+  options.binary_overrides["//example/beta:node"] =
+      WriteStub("end_before_summary_beta", after_alpha);
+  options.binary_overrides["//talOS/bridge:hardware_node"] =
+      WriteStub("end_before_summary_hardware", after_alpha, "hardware_node");
+  const auto ended = [](const std::string& text) {
+    return text.find("\n  \"end_wall_ns\": ") != std::string::npos &&
+           text.find("\n  \"end_wall_ns\": 0,") == std::string::npos &&
+           ManifestEntry(text, "alpha").find("\"log_capped\": true") !=
+               std::string::npos;
+  };
+  std::atomic<bool> synced_end{false};
+  options.sync_file = [&](int fd) {
+    const int result = ::fsync(fd);
+    // The directory is synced after the rename: manifest.json is the
+    // version just made durable.
+    struct stat status {};
+    if (::fstat(fd, &status) == 0 && S_ISDIR(status.st_mode))
+      synced_end = ended(ReadFile(live_manifest));
+    return result;
+  };
+  bool held = false;
+  bool on_disk_while_held = false;
+  bool durable_while_held = false;
+  std::jthread disk{[&](const std::stop_token& stop) {
+    int fd = -1;
+    // ENXIO until the summary opens the pipe for reading.
+    held = WaitFor(stop, [&] {
+      if (fd < 0) fd = ::open(log.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+      return fd >= 0;
+    });
+    if (!held) return;
+    on_disk_while_held = ended(ReadFile(live_manifest));
+    durable_while_held = synced_end.load();
+    ::close(fd);  // An empty log: the summary skips it and goes on.
+  }};
+  const int status = RunSession(options);
+  disk.join();
+  EXPECT_EQ(status, 0);
+  ASSERT_TRUE(held) << "the summary never opened alpha's log";
+  EXPECT_TRUE(on_disk_while_held)
+      << "manifest.json did not record the end and alpha's cap while the "
+         "summary ran";
+  EXPECT_TRUE(durable_while_held)
+      << "no synced manifest recorded the end and alpha's cap before the "
+         "summary";
   std::filesystem::remove_all(options.output_dir);
 }
 
@@ -3665,6 +4132,7 @@ TEST(Supervision, StalledLoopIsKilledAndRestartedThoughItsHeartbeatMoves) {
       options.output_dir + "/" + std::to_string(session) + "/manifest.json";
   testing::SupervisionPasses passes;
   bool stepped = false;
+  bool ended_while_held = false;
   std::jthread driver{[&](const std::stop_token& stop) {
     const testing::SteppedClock::ReleaseOnExit release{clock};
     if (!WaitFor(stop, [&] { return Registered("alpha", session); })) return;
@@ -3701,10 +4169,7 @@ TEST(Supervision, StalledLoopIsKilledAndRestartedThoughItsHeartbeatMoves) {
     // Past every clean-exit backoff (100 ms for restart 2) so RosterContinues
     // cancels every pending restart and ends the session at once.
     clock.HoldAt(start + kGrace + 200ms);
-    WaitFor(stop, [&] {
-      SupervisionWakeup::Wake();
-      return false;
-    });
+    ended_while_held = SessionEndedWhileHeld(stop);
   }};
   EXPECT_EQ(RunSession(options), 0);
   driver.request_stop();
@@ -3712,6 +4177,8 @@ TEST(Supervision, StalledLoopIsKilledAndRestartedThoughItsHeartbeatMoves) {
   publisher.request_stop();
   publisher.join();
   EXPECT_TRUE(stepped) << "stalled alpha was not killed and restarted";
+  EXPECT_TRUE(ended_while_held)
+      << "the session did not end past the last clean-exit backoff";
   EXPECT_EQ(ReadLines(runs).size(), 2u);
   const auto manifest = ReadFile(options.output_dir + "/manifest.json");
   const auto alpha = ManifestEntry(manifest, "alpha");
@@ -3758,6 +4225,7 @@ TEST(Supervision, UndescribedNodeAllowedExplicitlyStillMustRegister) {
       options.output_dir + "/" + std::to_string(session) + "/manifest.json";
   testing::SupervisionPasses passes;
   bool stepped = false;
+  bool ended_while_held = false;
   std::jthread driver{[&](const std::stop_token& stop) {
     const testing::SteppedClock::ReleaseOnExit release{clock};
     // Wait until alpha run 0 is up and its peers' run 0s have exited cleanly
@@ -3810,15 +4278,14 @@ TEST(Supervision, UndescribedNodeAllowedExplicitlyStillMustRegister) {
     // Past every clean-exit backoff (100 ms for restart 2) so RosterContinues
     // cancels every pending restart and ends the session at once.
     clock.HoldAt(start + kMinHeartbeatTimeout + 200ms);
-    WaitFor(stop, [&] {
-      SupervisionWakeup::Wake();
-      return false;
-    });
+    ended_while_held = SessionEndedWhileHeld(stop);
   }};
   EXPECT_EQ(RunSession(options), 0);
   driver.request_stop();
   driver.join();
   EXPECT_TRUE(stepped) << "unregistered alpha was not killed and restarted";
+  EXPECT_TRUE(ended_while_held)
+      << "the session did not end past the last clean-exit backoff";
   EXPECT_EQ(ReadLines(runs).size(), 2u);
   const auto manifest = ReadFile(options.output_dir + "/manifest.json");
   const auto alpha = ManifestEntry(manifest, "alpha");
@@ -3970,7 +4437,7 @@ TEST(Supervision, ChildExitAndStopSignalWakeTheSleepingLoop) {
   ::remove(trigger.c_str());
 }
 
-// LOG-9: a launch holds its session directory's session.lock for the whole
+// A launch holds its session directory's session.lock for the whole
 // session, which can outlast a /tmp cleaner's age (3 unused days on macOS,
 // 10 under systemd-tmpfiles) in the default log root /tmp/talos_logs; with
 // the file deleted, a later launch's retention would create one, take it
@@ -4060,8 +4527,8 @@ TEST(Supervision, SessionDirectoryLockIsRefreshedAndRetakenWhileHeld) {
         clock.Advance(kLockFileRefresh);
         *outcome = pass() && SessionDirectoryLock::Held(dir, false);
       }
-      wait([&] { return reports() > 0; });
-      pass();
+      (void)wait([&] { return reports() > 0; });  // count judged below
+      if (!pass()) ADD_FAILURE() << "no pass after the report";
     }
     ::kill(::getpid(), SIGTERM);
   }};
@@ -4077,7 +4544,7 @@ TEST(Supervision, SessionDirectoryLockIsRefreshedAndRetakenWhileHeld) {
   ::remove(runs.c_str());
 }
 
-// LOG-10 / REQ-OPS-11, REQ-OPS-30: lock-loss and retake events during
+// REQ-OPS-11, REQ-OPS-30: lock-loss and retake events during
 // supervision persist immediately into the live manifest and survive into the
 // final manifest, and per-member `critical` and `studio_bridge` flags reflect
 // each member's role (including non-critical subsystems and the launcher-added
@@ -4262,8 +4729,11 @@ TEST(Supervision, StopTimeoutAloneWakesTheLoop) {
         std::this_thread::sleep_for(2ms);
       return done();
     };
-    wait([&] { return ReadLines(runs).size() == 3; },
-         std::chrono::seconds{kHangSeconds});
+    // A node the stop reached before its trap would end as stop.
+    if (!wait([&] { return ReadLines(runs).size() == 3; },
+              std::chrono::seconds{kHangSeconds})) {
+      ADD_FAILURE() << "a node never recorded its start";
+    }
     ::kill(::getpid(), SIGTERM);
     if (!wait([&] { return returned.load(); },
               kStopTimeout + std::chrono::seconds{kHangSeconds})) {
@@ -4467,8 +4937,8 @@ TEST(Supervision, NextSupervisionWakeSelectsEarliestActiveTerm) {
 // after its first pass.
 // REQ-OPS-07, REQ-OPS-45
 TEST(Supervision, WatchdogAloneWakesTheLoop) {
-  const std::string path = "/tmp/tw_wake_" + std::to_string(::getpid());
-  ::unlink(path.c_str());
+  const testing::SocketDir socket_dir;
+  const std::string path = socket_dir.Path("notify");
   const int sock = ::socket(AF_UNIX, SOCK_DGRAM, 0);
   ASSERT_GE(sock, 0);
   sockaddr_un address{};
@@ -4553,11 +5023,9 @@ TEST(Supervision, MemberRestartAloneWakesTheLoop) {
   options.max_restarts = 2;
   options.binary_overrides["//example/alpha:node"] =
       WriteStub("member_restart_wake_alpha",
-                "echo x >> '" + alpha_runs +
-                    "'\n"
-                    "if [ \"$(wc -l < '" +
-                    alpha_runs +
-                    "')\" -le 2 ]; then exit 1; fi\n"
+                "echo x >> '" + alpha_runs + "'\n" +
+                    testing::CountLines("runs", alpha_runs) +
+                    "if [ \"$runs\" -le 2 ]; then exit 1; fi\n"
                     "exec sleep 60\n",
                 "alpha");
   bool restarted = false;
@@ -4707,17 +5175,17 @@ TEST(Supervision, CrashedStudioBridgeRestartsAndNoNodeIsDisturbed) {
   testing::SteppedClock clock;
   const SupervisionTime start = clock.Freeze();
   auto options = BridgeOptions("bridge_crash", runs, clock);
-  options.binary_overrides["//studio/bridge:studio_bridge"] =
-      WriteStub("bridge_crash_bridge",
-                BridgeRun(bridge_runs, "if [ \"$(wc -l < '" + bridge_runs +
-                                           "')\" -eq 1 ]; then\n"
-                                           "  while [ ! -e '" +
-                                           crash +
-                                           "' ]; do sleep 0.01; done\n"
-                                           "  kill -KILL $$\n"
-                                           "fi\n" +
-                                           std::string{kLoopUntilStopped}),
-                "studio_bridge");
+  options.binary_overrides["//studio/bridge:studio_bridge"] = WriteStub(
+      "bridge_crash_bridge",
+      BridgeRun(bridge_runs, testing::CountLines("runs", bridge_runs) +
+                                 "if [ \"$runs\" -eq 1 ]; then\n"
+                                 "  while [ ! -e '" +
+                                 crash +
+                                 "' ]; do sleep 0.01; done\n"
+                                 "  kill -KILL $$\n"
+                                 "fi\n" +
+                                 std::string{kLoopUntilStopped}),
+      "studio_bridge");
   // RunSession rewrites options.output_dir on return; not read concurrently.
   const std::string live = options.output_dir + "/" +
                            std::to_string(options.session_id) +
@@ -4804,24 +5272,22 @@ TEST(Supervision,
   const SupervisionTime start = clock.Freeze();
   auto options = BridgeOptions("bridge_port", runs, clock);
   options.studio_http_port = 0;
-  options.binary_overrides["//studio/bridge:studio_bridge"] =
-      WriteStub("bridge_port_bridge",
-                BridgeRun(bridge_runs, "echo \"$2\" >> '" + bridge_ports +
-                                           "'\n"
-                                           "if [ \"$(wc -l < '" +
-                                           bridge_runs +
-                                           "')\" -eq 1 ]; then\n"
-                                           "  echo 'bridge starting up'\n"
-                                           "  printf 'list'\n"
-                                           "  printf 'ening 43210\\n'\n"
-                                           "  while [ ! -e '" +
-                                           crash +
-                                           "' ]; do sleep 0.01; done\n"
-                                           "  kill -KILL $$\n"
-                                           "fi\n"
-                                           "printf 'listening %s\\n' \"$2\"\n" +
-                                           std::string{kLoopUntilStopped}),
-                "studio_bridge");
+  options.binary_overrides["//studio/bridge:studio_bridge"] = WriteStub(
+      "bridge_port_bridge",
+      BridgeRun(bridge_runs, "echo \"$2\" >> '" + bridge_ports + "'\n" +
+                                 testing::CountLines("runs", bridge_runs) +
+                                 "if [ \"$runs\" -eq 1 ]; then\n"
+                                 "  echo 'bridge starting up'\n"
+                                 "  printf 'list'\n"
+                                 "  printf 'ening 43210\\n'\n"
+                                 "  while [ ! -e '" +
+                                 crash +
+                                 "' ]; do sleep 0.01; done\n"
+                                 "  kill -KILL $$\n"
+                                 "fi\n"
+                                 "printf 'listening %s\\n' \"$2\"\n" +
+                                 std::string{kLoopUntilStopped}),
+      "studio_bridge");
   const std::string session_dir =
       options.output_dir + "/" + std::to_string(options.session_id);
   const std::string live = session_dir + "/manifest.json";
@@ -4914,8 +5380,12 @@ TEST(Supervision, FailingStudioBridgeRestartsBoundedTimesThenIsLeft) {
   std::vector<SupervisionTime> retries;  // Each restart's scheduled start.
   bool left = false;
   bool looked_later = false;
+  bool nodes_ran = false;
   std::jthread driver{[&](const std::stop_token& stop) {
     const testing::SteppedClock::ReleaseOnExit release{clock};
+    // On the held clock the bridge's story takes no wall time, so the stop
+    // could reach a node before its record, and its SIGINT end it there.
+    nodes_ran = WaitFor(stop, [&] { return ReadLines(runs).size() >= 3; });
     const auto bridge_runs_ended = [&](std::size_t count, int64_t& retry_at) {
       const std::string manifest = ReadFile(live);
       retry_at = EntryInteger(ManifestEntry(manifest, "studio_bridge"),
@@ -4925,7 +5395,7 @@ TEST(Supervision, FailingStudioBridgeRestartsBoundedTimesThenIsLeft) {
              history.back().find("\"reason\": \"running\"") ==
                  std::string::npos;
     };
-    for (std::size_t run = 1; run <= 3; ++run) {
+    for (std::size_t run = 1; nodes_ran && run <= 3; ++run) {
       int64_t retry_at = 0;
       if (!WaitFor(stop, [&] {
             return bridge_runs_ended(run, retry_at) && retry_at > 0;
@@ -4956,6 +5426,7 @@ TEST(Supervision, FailingStudioBridgeRestartsBoundedTimesThenIsLeft) {
   }};
   const int status = RunSession(options);
   driver.join();
+  ASSERT_TRUE(nodes_ran) << "a node never recorded its start";
   ASSERT_EQ(retries.size(), 3u)
       << "restart " << retries.size() + 1 << " was never scheduled";
   // The non-critical backoff: kRestartInitialBackoff, doubling.
@@ -5128,7 +5599,9 @@ TEST(Supervision,
                        .find("\"recorder_failed\": true") != std::string::npos;
       });
     }
-    WaitFor(stop, [&] { return ReadLines(runs).size() == 3; });
+    if (!WaitFor(stop, [&] { return ReadLines(runs).size() == 3; })) {
+      ADD_FAILURE() << "the other members did not all start";
+    }
     ::kill(::getpid(), SIGTERM);
   }};
 
@@ -5224,10 +5697,12 @@ TEST(Supervision, StopDuringStudioBridgeBackoffStartsNoBridge) {
       // Past the restart's due time, short of the stop timeout.
       clock.HoldAt(start + kRestartMaxBackoff);
       const uint64_t later = passes.Started() + 2;
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return passes.Started() >= later;
-      });
+      if (!WaitFor(stop, [&] {
+            SupervisionWakeup::Wake();
+            return passes.Started() >= later;
+          })) {
+        ADD_FAILURE() << "no two supervision passes past the restart's due";
+      }
     }
     std::ofstream{release}.close();
     if (!WaitFor(stop, [&] { return returned.load(); })) rescued = true;
@@ -5933,7 +6408,8 @@ TEST(Supervision, SimGatewayEarlyExitStopsScheduleStartPolling) {
       // 300 ms would produce ~15 passes under a 20 ms poll, and at most 1
       // in-flight wake once schedule-start polling stops.
       const uint64_t base = passes.Started();
-      WaitFor(stop, [&] { return passes.Started() - base >= 4; }, 300ms);
+      (void)WaitFor(  // a window: its count is judged
+          stop, [&] { return passes.Started() - base >= 4; }, 300ms);
       passes_after_exit = passes.Started() - base;
     }
     ::kill(::getpid(), SIGTERM);
@@ -6122,10 +6598,12 @@ TEST(Supervision, SimGatewayCrashAndRestartStillStartsSchedule) {
       // every healthy peer's loop_started is observed and we confirm the start
       // file is not written before sim_gateway comes back up.
       const uint64_t after_down = passes.Started() + 2;
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return passes.Started() >= after_down;
-      });
+      if (!WaitFor(stop, [&] {
+            SupervisionWakeup::Wake();
+            return passes.Started() >= after_down;
+          })) {
+        ADD_FAILURE() << "no two supervision passes while sim_gateway is down";
+      }
       wrote_while_down = std::filesystem::exists(start_file);
       // Advance to the pending restart deadline and wake Supervise.
       clock.HoldAt(SupervisionTime{std::chrono::nanoseconds{retry_at}});
@@ -6182,7 +6660,7 @@ std::string WriteDescribedStub(std::string_view tag,
   return testing::WriteWarmStub(path, out.str());
 }
 
-// LOG-16: DescribeGraph counts the launcher as +1 observer reader on /hw/status
+// DescribeGraph counts the launcher as +1 observer reader on /hw/status
 // when the bridge declares it, and Supervise opens /hw/status as an observer
 // reader using the bridge's declared shape, warning once per bridge run to
 // stderr + talos.log when protocol_version_id != protocol::kProtocolVersion
@@ -6260,20 +6738,18 @@ TEST(Supervision, BridgeProtocolMismatchWarnsOncePerRunAndRewarnsOnRestart) {
   options.max_restarts = 2;
   // Run 1 records its pid and waits for `crash_run1`, then exits 1 (triggers
   // immediate restart for critical hardware_node). Run 2 records its pid and
-  // execs sleep until stopped (no bash WCE loop that could swallow SIGINT).
-  options.binary_overrides["//talOS/bridge:hardware_node"] =
-      WriteDescribedStub("proto_warn_hw", bridge_desc,
-                         "echo $$ >> '" + hw_runs +
-                             "'\n"
-                             "if [ \"$(wc -l < '" +
-                             hw_runs +
-                             "')\" -eq 1 ]; then\n"
-                             "  while [ ! -e '" +
-                             crash_run1 +
-                             "' ]; do sleep 0.01; done\n"
-                             "  exit 1\n"
-                             "fi\n"
-                             "exec sleep 86400\n");
+  // execs sleep until stopped; it counts its runs with no child process
+  // (testing::CountLines), since the stop can follow its record at once.
+  options.binary_overrides["//talOS/bridge:hardware_node"] = WriteDescribedStub(
+      "proto_warn_hw", bridge_desc,
+      "echo $$ >> '" + hw_runs + "'\n" + testing::CountLines("runs", hw_runs) +
+          "if [ \"$runs\" -eq 1 ]; then\n"
+          "  while [ ! -e '" +
+          crash_run1 +
+          "' ]; do sleep 0.01; done\n"
+          "  exit 1\n"
+          "fi\n"
+          "exec sleep 86400\n");
   options.binary_overrides["//example/alpha:node"] =
       WriteStub("proto_warn_alpha", "exec sleep 86400\n", "alpha");
   options.binary_overrides["//example/beta:node"] =
@@ -6323,17 +6799,19 @@ TEST(Supervision, BridgeProtocolMismatchWarnsOncePerRunAndRewarnsOnRestart) {
       status_pub.write(payload);
       status_pub.write(payload);
       const uint64_t target_pass = passes.Started() + 2;
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return passes.Started() >= target_pass;
-      });
+      if (!WaitFor(stop, [&] {
+            SupervisionWakeup::Wake();
+            return passes.Started() >= target_pass;
+          })) {
+        ADD_FAILURE() << "no two supervision passes after the publishes";
+      }
       count_after_extra_publishes = count_warnings();
 
       // Crash run 1 and wait for run 2 to start, then publish again.
       std::ofstream{crash_run1}.close();
       if (WaitFor(stop, [&] { return ReadLines(hw_runs).size() == 2; })) {
         // Wait for Supervise to have spawned run 2 and updated manifest.
-        WaitFor(stop, [&] {
+        (void)WaitFor(stop, [&] {  // run 2's warning judged below
           return ManifestRuns(ReadFile(session_dir + "/manifest.json"),
                               "hardware_node")
                      .size() == 2;
@@ -6370,7 +6848,7 @@ TEST(Supervision, BridgeProtocolMismatchWarnsOncePerRunAndRewarnsOnRestart) {
 // RT-12(b) / REQ-OPS-20: two-phase shutdown stops `hardware_node` first and
 // waits for it to exit (up to kBridgeStopTimeout before SIGKILLing a hung
 // bridge) before signaling the remaining actuator-owning nodes.
-// REQ-OPS-20
+// REQ-OPS-20, REQ-OPS-06
 TEST(Supervision, ShutdownStopsHardwareNodeBeforeActuatorOwners) {
   // Case 1: hardware_node exits cleanly on kStopSignal; actuator owners
   // (alpha, beta) receive kStopSignal only after hardware_node has exited.
@@ -6439,10 +6917,12 @@ TEST(Supervision, ShutdownStopsHardwareNodeBeforeActuatorOwners) {
             return !lines.empty() && lines[0] == "hw_int";
           })) {
         const uint64_t after = passes.Started() + 2;
-        WaitFor(stop, [&] {
-          SupervisionWakeup::Wake();
-          return passes.Started() >= after;
-        });
+        if (!WaitFor(stop, [&] {
+              SupervisionWakeup::Wake();
+              return passes.Started() >= after;
+            })) {
+          ADD_FAILURE() << "no two supervision passes after hw_int";
+        }
         events_while_hw_alive = ReadLines(events);
       }
       std::ofstream{release_hw}.close();
@@ -6451,7 +6931,9 @@ TEST(Supervision, ShutdownStopsHardwareNodeBeforeActuatorOwners) {
       // this wait, ReleaseOnExit unfreezes clock to wall time (which on a slow
       // host can already be >= start + kBridgeStopTimeout) and SIGKILLs
       // hardware_node before it finishes writing hw_exit.
-      WaitFor(stop, [&] { return ReadLines(events).size() >= 4; });
+      if (!WaitFor(stop, [&] { return ReadLines(events).size() >= 4; })) {
+        ADD_FAILURE() << "the owners were not stopped with the clock frozen";
+      }
     }};
 
     EXPECT_EQ(RunSession(options), 0);
@@ -6501,6 +6983,7 @@ TEST(Supervision, ShutdownStopsHardwareNodeBeforeActuatorOwners) {
                              "/manifest.json";
     testing::SupervisionPasses passes;
     bool held_before_timeout = false;
+    bool ended_while_held = false;
     std::jthread driver{[&](const std::stop_token& stop) {
       const testing::SteppedClock::ReleaseOnExit release_clock{clock};
       if (!WaitFor(stop, [&] {
@@ -6516,16 +6999,20 @@ TEST(Supervision, ShutdownStopsHardwareNodeBeforeActuatorOwners) {
       // bridge_stop_deadline is deterministically `start + kBridgeStopTimeout`.
       ::kill(::getpid(), SIGTERM);
       const uint64_t after_sigterm = passes.Started() + 2;
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return passes.Started() >= after_sigterm;
-      });
+      if (!WaitFor(stop, [&] {
+            SupervisionWakeup::Wake();
+            return passes.Started() >= after_sigterm;
+          })) {
+        ADD_FAILURE() << "no two supervision passes after SIGTERM";
+      }
       clock.HoldAt(start + kBridgeStopTimeout - 50ms);
       const uint64_t after = passes.Started() + 2;
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return passes.Started() >= after;
-      });
+      if (!WaitFor(stop, [&] {
+            SupervisionWakeup::Wake();
+            return passes.Started() >= after;
+          })) {
+        ADD_FAILURE() << "no two supervision passes at 450 ms";
+      }
       const std::string mid = ReadFile(live);
       const auto mid_hw = ManifestRuns(mid, "hardware_node");
       const auto mid_alpha = ManifestRuns(mid, "alpha");
@@ -6535,13 +7022,17 @@ TEST(Supervision, ShutdownStopsHardwareNodeBeforeActuatorOwners) {
           !mid_alpha.empty() &&
           mid_alpha.back().find("\"running\"") != std::string::npos;
       clock.HoldAt(start + kBridgeStopTimeout);
-      SupervisionWakeup::Wake();
+      ended_while_held = SessionEndedWhileHeld(stop);
     }};
 
     EXPECT_EQ(RunSession(options), -1);
+    driver.request_stop();
     driver.join();
     EXPECT_TRUE(held_before_timeout)
         << "hardware_node or alpha ended before kBridgeStopTimeout";
+    // The bridge's SIGKILL is due at kBridgeStopTimeout, not later.
+    EXPECT_TRUE(ended_while_held)
+        << "the session did not end with the clock held at kBridgeStopTimeout";
     const std::string manifest =
         ReadFile(options.output_dir + "/manifest.json");
     const auto hw = ManifestRuns(manifest, "hardware_node");
@@ -6633,7 +7124,7 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
     testing::SupervisionPasses passes;
     bool owners_signaled_on_quiesced = false;
     bool hw_alive_at_800ms = false;
-    std::atomic<bool> session_done{false};
+    bool ended_while_held = false;
     std::jthread driver{[&](const std::stop_token& stop) {
       const testing::SteppedClock::ReleaseOnExit release_clock{clock};
       if (!WaitFor(stop, [&] {
@@ -6658,10 +7149,14 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
       // s): the quiesced bridge must NOT be SIGKILLed at 500 ms.
       clock.HoldAt(start + 800ms);
       const uint64_t after_800 = passes.Started() + 2;
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return passes.Started() >= after_800;
-      });
+      if (!WaitFor(stop, [&] {
+            SupervisionWakeup::Wake();
+            return passes.Started() >= after_800;
+          })) {
+        ADD_FAILURE() << "no two supervision passes at 800 ms";
+      }
+      // The live manifest lags the supervision loop: a snapshot of another
+      // member needs that member running in the first wait, as case (c)'s.
       const auto mid_hw = ManifestRuns(ReadFile(live), "hardware_node");
       hw_alive_at_800ms =
           !mid_hw.empty() &&
@@ -6670,20 +7165,18 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
       // held until RunSession finishes so ReleaseOnExit cannot jump past
       // kStopTimeout while children are still being reaped.
       std::ofstream{release_hw}.close();
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return session_done.load(std::memory_order_acquire);
-      });
+      ended_while_held = SessionEndedWhileHeld(stop);
     }};
 
     EXPECT_EQ(RunSession(options), 0);
-    session_done.store(true, std::memory_order_release);
     driver.request_stop();
     driver.join();
     EXPECT_TRUE(owners_signaled_on_quiesced)
         << "actuator owners were not signaled immediately on kFlagQuiesced";
     EXPECT_TRUE(hw_alive_at_800ms)
         << "quiesced hardware_node was killed before 800 ms";
+    EXPECT_TRUE(ended_while_held)
+        << "the session did not end with the clock held at 800 ms";
     const auto all_events = ReadLines(events);
     ASSERT_EQ(all_events.size(), 5u);
     EXPECT_EQ(all_events[0], "hw_int");
@@ -6738,7 +7231,7 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
         options.output_dir + "/" + std::to_string(session) + "/manifest.json";
     testing::SupervisionPasses passes;
     bool hw_alive_before_2s = false;
-    std::atomic<bool> session_done{false};
+    bool ended_while_held = false;
     std::jthread driver{[&](const std::stop_token& stop) {
       const testing::SteppedClock::ReleaseOnExit release_clock{clock};
       if (!WaitFor(stop, [&] {
@@ -6769,27 +7262,30 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
       }
       clock.HoldAt(start + kStopTimeout - 100ms);
       const uint64_t after_1900 = passes.Started() + 2;
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return passes.Started() >= after_1900;
-      });
+      if (!WaitFor(stop, [&] {
+            SupervisionWakeup::Wake();
+            return passes.Started() >= after_1900;
+          })) {
+        ADD_FAILURE() << "no two supervision passes at 1.9 s";
+      }
+      // The live manifest lags the supervision loop: a snapshot of another
+      // member needs that member running in the first wait, as case (c)'s.
       const auto mid_hw = ManifestRuns(ReadFile(live), "hardware_node");
       hw_alive_before_2s =
           !mid_hw.empty() &&
           mid_hw.back().find("\"running\"") != std::string::npos;
       clock.HoldAt(start + kStopTimeout);
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return session_done.load(std::memory_order_acquire);
-      });
+      ended_while_held = SessionEndedWhileHeld(stop);
     }};
 
     EXPECT_EQ(RunSession(options), -1);
-    session_done.store(true, std::memory_order_release);
     driver.request_stop();
     driver.join();
     EXPECT_TRUE(hw_alive_before_2s)
         << "quiesced hardware_node ended before kStopTimeout (2 s)";
+    // The SIGKILL is due at kStopTimeout, not later.
+    EXPECT_TRUE(ended_while_held)
+        << "the session did not end with the clock held at kStopTimeout";
     const std::string manifest =
         ReadFile(options.output_dir + "/manifest.json");
     const auto hw = ManifestRuns(manifest, "hardware_node");
@@ -6840,14 +7336,26 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
     testing::SupervisionPasses passes;
     std::vector<std::string> events_before_500ms;
     bool held_before_500ms = false;
-    std::atomic<bool> session_done{false};
+    bool ended_while_held = false;
     std::jthread driver{[&](const std::stop_token& stop) {
       const testing::SteppedClock::ReleaseOnExit release_clock{clock};
+      // The live manifest is written by the launcher's writer thread, behind
+      // the supervision loop (ManifestWriter), and its first version lists
+      // alpha with no run yet: wait until it shows every member running, so
+      // the snapshot below reads this version or a newer one, and a member
+      // not running there has ended rather than not yet appeared.
       if (!WaitFor(stop, [&] {
-            const auto init_hw = ManifestRuns(ReadFile(live), "hardware_node");
-            return ReadLines(ready).size() == 3 &&
-                   Registered("hardware_node", session) && !init_hw.empty() &&
-                   init_hw.back().find("\"running\"") != std::string::npos;
+            if (ReadLines(ready).size() != 3 ||
+                !Registered("hardware_node", session))
+              return false;
+            const std::string init = ReadFile(live);
+            for (const char* name : {"hardware_node", "alpha", "beta"}) {
+              const auto runs = ManifestRuns(init, name);
+              if (runs.empty() ||
+                  runs.back().find("\"running\"") == std::string::npos)
+                return false;
+            }
+            return true;
           })) {
         ::kill(::getpid(), SIGTERM);
         return;
@@ -6859,12 +7367,25 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
           })) {
         return;
       }
+      // The launcher reads the clock for the bridge's deadline after it
+      // signals the bridge, so hw_int can come before that read: two passes
+      // started after it mean the signaling pass has ended, having read
+      // `start`.
+      const uint64_t after_signal = passes.Started() + 2;
+      if (!WaitFor(stop, [&] {
+            SupervisionWakeup::Wake();
+            return passes.Started() >= after_signal;
+          })) {
+        ADD_FAILURE() << "no two supervision passes after the bridge's stop";
+      }
       clock.HoldAt(start + kBridgeStopTimeout - 50ms);
       const uint64_t after_450 = passes.Started() + 2;
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return passes.Started() >= after_450;
-      });
+      if (!WaitFor(stop, [&] {
+            SupervisionWakeup::Wake();
+            return passes.Started() >= after_450;
+          })) {
+        ADD_FAILURE() << "no two supervision passes at 450 ms";
+      }
       events_before_500ms = ReadLines(events);
       const std::string mid = ReadFile(live);
       const auto mid_hw = ManifestRuns(mid, "hardware_node");
@@ -6878,18 +7399,17 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
       // ReleaseOnExit cannot jump to wall time (> kStopTimeout) while alpha
       // and beta are handling SIGINT and exiting.
       clock.HoldAt(start + kBridgeStopTimeout);
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return session_done.load(std::memory_order_acquire);
-      });
+      ended_while_held = SessionEndedWhileHeld(stop);
     }};
 
     EXPECT_EQ(RunSession(options), -1);
-    session_done.store(true, std::memory_order_release);
     driver.request_stop();
     driver.join();
     EXPECT_TRUE(held_before_500ms)
         << "un-quiesced hardware_node or alpha ended before 500 ms";
+    // The bridge's SIGKILL is due at kBridgeStopTimeout, not later.
+    EXPECT_TRUE(ended_while_held)
+        << "the session did not end with the clock held at kBridgeStopTimeout";
     EXPECT_EQ(events_before_500ms, (std::vector<std::string>{"hw_int"}))
         << "actuator owners were signaled before un-quiesced bridge SIGKILL";
     const std::string manifest =
@@ -7160,10 +7680,12 @@ TEST(Supervision, AdvancingDispatchCountPreventsStallKillWithFrozenHeartbeat) {
     if (AdvanceClockWithHealthyNodes(stop, clock, passes, session, now,
                                      target)) {
       const uint64_t after = passes.Started() + 2;
-      WaitFor(stop, [&] {
-        SupervisionWakeup::Wake();
-        return passes.Started() >= after;
-      });
+      if (!WaitFor(stop, [&] {
+            SupervisionWakeup::Wake();
+            return passes.Started() >= after;
+          })) {
+        ADD_FAILURE() << "no two supervision passes past the liveness timeout";
+      }
       const auto current = read_alpha_row();
       final_heartbeat = current.first;
       final_dispatch = current.second;
@@ -7363,8 +7885,8 @@ TEST(Supervision, GuardianIgnoresSighupAndStillKillsOrphanGroup) {
 // overflowing, or malformed WATCHDOG_USEC values instead of turning them into a
 // <= 0 watchdog interval busy-spin, and accepts valid values >= 2 us.
 TEST(Supervision, ServiceNotifierRejectsInvalidOrTinyWatchdogUsec) {
-  const std::string sock_path = "/tmp/twp_" + std::to_string(::getpid());
-  ::unlink(sock_path.c_str());
+  const testing::SocketDir socket_dir;
+  const std::string sock_path = socket_dir.Path("notify");
   const int sock = ::socket(AF_UNIX, SOCK_DGRAM, 0);
   ASSERT_GE(sock, 0);
   sockaddr_un addr{};

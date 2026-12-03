@@ -6,6 +6,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -195,6 +196,8 @@ can_id = 1
             reordered.subsystems.at("sub_a").motors);
 }
 
+// REQ-SAFE-26: position_frame = "absolute" without RemoteCANcoder feedback
+// is refused, naming position_frame.
 TEST(ConfigTest, RejectsParserOwnedErrors) {
   ExpectRejected("[subsystems.test.motors.m2]\nbus = \"rio\"\n");  // no can_id
   ExpectRejected("[subsystems.test.motors.m2]\ncan_id = \"2\"\n");
@@ -221,7 +224,6 @@ can_id = 3
 feedback_sensor = "enc"
 )");  // Rotor feedback naming a sensor.
   // A rotor frame restarts with the TalonFX, so it is never absolute.
-  // REQ-SAFE-26
   ExpectRejectedNaming(
       "[subsystems.test.motors.m2]\ncan_id = 2\nposition_frame = "
       "\"absolute\"\n",
@@ -279,8 +281,21 @@ dio_b = 4
   ExpectRejected("[robot]\nperiod_us = 500\n");
   ExpectRejected(
       "[subsystems.test.sensors.s]\ncan_id = 20\noffset_rot = 0.5\n");
-  ExpectRejected(
-      "[subsystems.test.motors.m2]\ncan_id = 2\nslot0 = { p = -0.5 }\n");
+  // A refused gain names its motor, slot, key and value.
+  for (const auto& [body, named] :
+       {std::pair{"slot0 = { p = -0.5 }\n", "slot0.p = -0.5"},
+        std::pair{"slot2 = { g = -0.25 }\n", "slot2.g = -0.25"}}) {
+    const std::string config =
+        std::string("[subsystems.test.motors.m2]\ncan_id = 2\n") + body;
+    try {
+      static_cast<void>(Parse(config));
+      ADD_FAILURE() << "accepted:\n" << config;
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      EXPECT_NE(what.find("m2"), std::string::npos) << what;
+      EXPECT_NE(what.find(named), std::string::npos) << what;
+    }
+  }
   ExpectRejected(R"(
 [subsystems.test.sensors.imu]
 type = "Pigeon2"
@@ -293,6 +308,254 @@ feedback_sensor = "imu"
   // A robot with no motor is valid (REQ-CONTRACT-35).
   EXPECT_NO_THROW(
       ParseRobotConfigString("[subsystems.test.sensors.s]\ncan_id = 1\n"));
+}
+
+// One key of a minimal valid config at its last accepted value, and just
+// past it. `config` holds '@' where the value goes; a refusal names each of
+// `named`. A row with no `accepted` value checks the refusal only.
+struct Bound {
+  std::string rule;
+  std::string config;
+  std::string accepted;
+  std::string refused;
+  std::vector<std::string> named;
+};
+
+void ExpectBound(const Bound& row) {
+  SCOPED_TRACE("row " + row.rule);
+  const auto with = [&](std::string_view value) {
+    std::string text = row.config;
+    text.replace(text.find('@'), 1, value);
+    return text;
+  };
+  if (!row.accepted.empty()) {
+    EXPECT_NO_THROW(ParseRobotConfigString(with(row.accepted)))
+        << with(row.accepted);
+  }
+  try {
+    static_cast<void>(ParseRobotConfigString(with(row.refused)));
+    ADD_FAILURE() << "accepted:\n" << with(row.refused);
+  } catch (const std::invalid_argument& error) {
+    const std::string what = error.what();
+    for (const auto& named : row.named) {
+      EXPECT_NE(what.find(named), std::string::npos) << named << ": " << what;
+    }
+  }
+}
+
+// TOML spellings of the doubles next to a bound: the smallest normal
+// doubles, since a subnormal's parse is the host C++ library's (libc++'s
+// stream refuses one, libstdc++'s accepts it) and config load promises
+// nothing of it.
+constexpr std::string_view kSmallestPositive = "2.2250738585072014e-308";
+constexpr std::string_view kSmallestNegative = "-2.2250738585072014e-308";
+constexpr std::string_view kLift =
+    "[subsystems.test.motors.lift]\ncan_id = 1\n";
+
+// A row for one key of motor `lift`, set after `base`.
+Bound MotorBound(std::string rule, std::string_view key,
+                 std::string_view accepted, std::string_view refused,
+                 std::string_view base = "") {
+  return {std::move(rule),
+          std::string{kLift} + std::string{base} + std::string{key} + " = @\n",
+          std::string{accepted},
+          std::string{refused},
+          {"lift", std::string{key}}};
+}
+
+// A motor's limits, gearing and Motion Magic profile, each at its edge.
+// Cruise above max_velocity_rps would let a Motion Magic move run faster
+// than the velocity the motor is limited to: only velocity demands are
+// clamped to it.
+// REQ-CONTRACT-17
+TEST(ConfigTest, MotorLimitsGearingAndProfileAreRefusedPastTheirBounds) {
+  std::vector<Bound> rows;
+  for (const std::string_view key :
+       {"supply_limit_a", "stator_limit_a", "max_voltage",
+        "rotor_to_sensor_ratio", "sensor_to_mechanism_ratio",
+        "max_velocity_rps", "cruise_velocity_rps", "acceleration_rps2"}) {
+    rows.push_back(
+        MotorBound(std::string{key} + " > 0", key, kSmallestPositive, "0"));
+    rows.push_back(MotorBound(std::string{key} + " finite", key, "", "nan"));
+  }
+  rows.push_back(MotorBound("max_voltage <= 12", "max_voltage", "12",
+                            "12.000000000000002"));
+  rows.push_back(MotorBound("cruise_velocity_rps <= max_velocity_rps",
+                            "cruise_velocity_rps", "10", "10.000000000000002",
+                            "max_velocity_rps = 10\n"));
+  rows.push_back(
+      MotorBound("jerk_rps3 >= 0", "jerk_rps3", "0", kSmallestNegative));
+  rows.push_back(MotorBound("jerk_rps3 finite", "jerk_rps3", "", "inf"));
+  for (const auto& row : rows) ExpectBound(row);
+}
+
+// The RoboRIO's and Phoenix's ranges, each at its edge: CAN ids 0..62 (63
+// is Phoenix's broadcast), analog channels 0..7, PWM channels 0..19
+// (onboard and MXP), every key that claims a digital channel 0..30 (DIO
+// header, MXP and SPI header), status_hz up to 1000 (Phoenix's fastest
+// signal update), each device kind's cap (docs/DATA_FLOW.md), an offset_rot
+// in [-0.5, 0.5) and a quadrature encoder's counts_per_rev above 0 (a count
+// is divided by it).
+// REQ-CONTRACT-17
+TEST(ConfigTest, HardwareRangesAreRefusedPastTheirBounds) {
+  constexpr std::string_view kMotorCan = "[subsystems.test.motors.lift]\n";
+  constexpr std::string_view kCancoder =
+      "[subsystems.test.sensors.enc]\ncan_id = 1\n";
+  constexpr std::string_view kAnalog = "[subsystems.test.analog_inputs.pot]\n";
+  constexpr std::string_view kPwm = "[subsystems.test.pwm_outputs.light]\n";
+  constexpr std::string_view kDutyCycle =
+      "[subsystems.test.encoders.abs]\ntype = \"DutyCycleEncoder\"\n"
+      "dio = 0\n";
+  constexpr std::string_view kQuadrature =
+      "[subsystems.test.encoders.quad]\ndio_a = 0\ndio_b = 1\n";
+  constexpr std::string_view kRobot =
+      "[subsystems.test.sensors.enc]\ncan_id = 1\n[robot]\n";
+  const auto row = [](std::string rule, std::string_view base,
+                      std::string_view key, std::string_view accepted,
+                      std::string_view refused, std::string_view device) {
+    std::vector<std::string> named{std::string{key} + " = " +
+                                   std::string{refused}};
+    if (!device.empty()) named.emplace_back(device);
+    return Bound{std::move(rule),
+                 std::string{base} + std::string{key} + " = @\n",
+                 std::string{accepted}, std::string{refused}, std::move(named)};
+  };
+  std::vector<Bound> rows = {
+      row("motor can_id <= 62", kMotorCan, "can_id", "62", "63", "lift"),
+      row("motor can_id >= 0", kMotorCan, "can_id", "0", "-1", "lift"),
+      row("sensor offset_rot >= -0.5", kCancoder, "offset_rot", "-0.5",
+          "-0.5000000000000001", "enc"),
+      row("sensor offset_rot < 0.5", kCancoder, "offset_rot",
+          "0.49999999999999994", "0.5", "enc"),
+      row("analog channel <= 7", kAnalog, "channel", "7", "8", "pot"),
+      row("analog channel >= 0", kAnalog, "channel", "0", "-1", "pot"),
+      row("PWM channel <= 19", kPwm, "channel", "19", "20", "light"),
+      row("PWM channel >= 0", kPwm, "channel", "0", "-1", "light"),
+      row("status_hz <= 1000", kRobot, "status_hz", "1000",
+          "1000.0000000000001", ""),
+      row("duty-cycle offset_rot >= -0.5", kDutyCycle, "offset_rot", "-0.5",
+          "-0.5000000000000001", "abs"),
+      row("duty-cycle offset_rot < 0.5", kDutyCycle, "offset_rot",
+          "0.49999999999999994", "0.5", "abs"),
+      row("counts_per_rev > 0", kQuadrature, "counts_per_rev",
+          kSmallestPositive, "0", "quad"),
+  };
+  // Every key that claims a RoboRIO digital channel, in 0..30.
+  const struct {
+    std::string_view base;
+    std::string_view key;
+    std::string_view device;
+  } kDioKeys[] = {
+      {"[subsystems.test.digital_inputs.home]\n", "dio", "home"},
+      {"[subsystems.test.digital_outputs.light]\n", "dio", "light"},
+      {"[subsystems.test.encoders.quad]\ndio_b = 1\n", "dio_a", "quad"},
+      {"[subsystems.test.encoders.quad]\ndio_a = 1\n", "dio_b", "quad"},
+      {"[subsystems.test.encoders.abs]\ntype = \"DutyCycleEncoder\"\n", "dio",
+       "abs"},
+  };
+  for (const auto& dio : kDioKeys) {
+    rows.push_back(
+        row(std::string{dio.device} + " " + std::string{dio.key} + " <= 30",
+            dio.base, dio.key, "30", "31", dio.device));
+    rows.push_back(
+        row(std::string{dio.device} + " " + std::string{dio.key} + " >= 0",
+            dio.base, dio.key, "0", "-1", dio.device));
+  }
+  // The parser's own refusal, before Validate.
+  rows.push_back({"status_hz > 0",
+                  std::string{kRobot} + "status_hz = @\n",
+                  "",
+                  "0",
+                  {"status_hz"}});
+  // `count` devices of `section`, the i-th set up by `keys(i)`.
+  const auto devices = [](std::string_view section, std::size_t count,
+                          const auto& keys) {
+    std::string text;
+    for (std::size_t i = 0; i < count; ++i) {
+      text += "[subsystems.test." + std::string{section} + ".d" +
+              std::to_string(i) + "]\n" + keys(i);
+    }
+    return text;
+  };
+  // One past each kind's cap is refused naming the kind, the count and the
+  // cap. `documented` is the cap docs/DATA_FLOW.md states (its size tags
+  // are held to the constants by tools/data_flow_sizes.cc).
+  const auto cap = [&](std::string_view section, std::string_view kind,
+                       std::size_t documented, std::size_t max,
+                       const auto& keys) {
+    EXPECT_EQ(max, documented) << section;
+    rows.push_back(
+        {std::string{section} + " count <= " + std::to_string(max),
+         "@",
+         devices(section, max, keys),
+         devices(section, max + 1, keys),
+         {"device count", std::to_string(max + 1) + " " + std::string{kind},
+          "the gateway carries at most " + std::to_string(max)}});
+  };
+  const auto numbered = [](const std::string& key, int first) {
+    return [key, first](std::size_t i) {
+      return key + " = " + std::to_string(static_cast<int>(i) + first) + "\n";
+    };
+  };
+  cap("motors", "motors", 16, hardware::kMaxMotors, numbered("can_id", 1));
+  cap("sensors", "sensors", 12, hardware::kMaxSensors, numbered("can_id", 1));
+  cap("digital_inputs", "digital inputs", 8, hardware::kMaxDigitalInputs,
+      numbered("dio", 0));
+  cap("digital_outputs", "digital outputs", 4, hardware::kMaxDigitalOutputs,
+      numbered("dio", 0));
+  cap("analog_inputs", "analog inputs", 4, hardware::kMaxAnalogInputs,
+      numbered("channel", 0));
+  cap("encoders", "encoders", 4, hardware::kMaxEncoders, [](std::size_t i) {
+    return "dio_a = " + std::to_string(2 * i) +
+           "\ndio_b = " + std::to_string(2 * i + 1) + "\n";
+  });
+  cap("pwm_outputs", "PWM outputs", 4, hardware::kMaxPwmOutputs,
+      numbered("channel", 0));
+  for (const auto& bound : rows) ExpectBound(bound);
+}
+
+// The gateway refuses a configuration whose motor limits pass its ceilings
+// (hardware::CheckCeilings), and then nothing configures and the robot never
+// drives. Config load refuses the same limits, naming the motor, the key,
+// the value and the ceiling, and what it accepts at a ceiling the gateway
+// accepts too.
+// REQ-CONTRACT-17
+TEST(ConfigTest, MotorLimitsAboveTheGatewayCeilingsAreRefusedAtLoad) {
+  const struct {
+    std::string_view key;
+    std::string_view at_ceiling;
+    std::string_view past_ceiling;
+    std::string_view ceiling;
+  } kCeilings[] = {
+      {"supply_limit_a", "60", "60.000000000000007", "60"},
+      {"stator_limit_a", "100", "100.00000000000001", "100"},
+      // Phoenix 6's default stator limit.
+      {"stator_limit_a", "100", "120", "100"},
+      {"max_velocity_rps", "100", "100.00000000000001", "100"},
+  };
+  for (const auto& row : kCeilings) {
+    const auto config = [&](std::string_view value) {
+      return std::string{kLift} + std::string{row.key} + " = " +
+             std::string{value} + "\n";
+    };
+    SCOPED_TRACE(config(row.past_ceiling));
+    const auto at = ParseRobotConfigString(config(row.at_ceiling));
+    EXPECT_TRUE(hardware::CheckCeilings(at.hardware).ok)
+        << hardware::CheckCeilings(at.hardware).reason;
+    try {
+      const auto past = ParseRobotConfigString(config(row.past_ceiling));
+      ADD_FAILURE() << "config load accepted what the gateway refuses: "
+                    << hardware::CheckCeilings(past.hardware).reason;
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      for (const auto& named :
+           {std::string{"lift"},
+            std::string{row.key} + " = " + std::string{row.past_ceiling},
+            std::string{row.ceiling}}) {
+        EXPECT_NE(what.find(named), std::string::npos) << named << ": " << what;
+      }
+    }
+  }
 }
 
 // Every node's Driver Station view expires at command_timeout_us, and a packet
@@ -308,6 +571,23 @@ TEST(ConfigTest, CommandTimeoutSpansTwoDriverStationPacketGaps) {
   EXPECT_NO_THROW(Parse(robot_toml(5000, 50000)));
   ExpectRejectedNaming(robot_toml(20000, 79999), "command_timeout_us");
   EXPECT_NO_THROW(Parse(robot_toml(20000, 80000)));
+}
+
+// The RoboRIO loop ticks at [robot] period_us and arms its watchdog from it,
+// so a period past 20000 us would neutralize an expired command, or a stalled
+// loop, that much later; config load refuses a period outside
+// [1000, 20000] us, naming the key and the value. The timeout leaves both
+// the timeout and the actuator owner rules satisfied at every period here.
+// REQ-CONTRACT-17
+TEST(ConfigTest, GatewayPeriodIsBetweenOneAndTwentyMilliseconds) {
+  const auto robot_toml = [](int period_us) {
+    return "[robot]\nperiod_us = " + std::to_string(period_us) +
+           "\ncommand_timeout_us = 100000\n";
+  };
+  EXPECT_NO_THROW(Parse(robot_toml(1000)));
+  EXPECT_NO_THROW(Parse(robot_toml(20000)));
+  ExpectRejectedNaming(robot_toml(999), "period_us = 999");
+  ExpectRejectedNaming(robot_toml(20001), "period_us = 20001");
 }
 
 // The bridge holds an actuator owner's last request for at least two of its
@@ -558,6 +838,64 @@ TEST_F(ManifestTest, RejectsUnknownDeviceKeysInDefaults) {
   EXPECT_THROW(ParseRobotConfig(Robot()), std::invalid_argument);
 }
 
+// tools/check_commissioning.py finds robot configs by the `.toml` suffix, so
+// a robot config, include, subsystem or defaults file of another name would
+// load with nothing judging a commit that commissions it. Each is refused
+// naming the file; the same layout with `.toml` names loads.
+// REQ-DEV-33
+TEST_F(ManifestTest, RefusesAConfigFileWhoseNameDoesNotEndInToml) {
+  const auto layout = [this](std::string_view ext) {
+    const std::string e(ext);
+    Write("robot" + e, "include = \"base" + e +
+                           "\"\n[[subsystems]]\nname = \"arm\"\n"
+                           "path = \"subsystems/arm" +
+                           e + "\"\n");
+    Write("base" + e, "[robot]\ncommissioned = false\n");
+    Write("subsystems/arm" + e, "[subsystem]\nname = \"arm\"\ndefaults = \"d" +
+                                    e + "\"\n[motors.m]\ncan_id = 1\n");
+    Write("subsystems/d" + e, "[motors.m]\ninverted = false\n");
+    return (dir_ / ("robot" + e)).string();
+  };
+  ParseRobotConfig(layout(".toml"));
+  const auto expect_refused = [](const std::string& config,
+                                 const std::string& file) {
+    try {
+      ParseRobotConfig(config);
+      ADD_FAILURE() << file << " was read";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      EXPECT_NE(what.find(file), std::string::npos) << what;
+      EXPECT_NE(what.find(".toml"), std::string::npos) << what;
+    }
+  };
+  for (const std::string ext : {".conf", ".toml.in", ".TOML", ""}) {
+    SCOPED_TRACE(ext);
+    expect_refused(layout(ext), "robot" + ext);
+  }
+  // Each file a .toml robot config points at, in turn.
+  const std::string robot = layout(".toml");
+  Write("robot.toml",
+        "include = \"base.inc\"\n[[subsystems]]\nname = \"arm\"\n"
+        "path = \"subsystems/arm.toml\"\n");
+  Write("base.inc", "[robot]\ncommissioned = false\n");
+  expect_refused(robot, "base.inc");
+  Write("robot.toml",
+        "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.conf\"\n");
+  Write("subsystems/arm.conf", "[subsystem]\nname = \"arm\"\n");
+  expect_refused(robot, "subsystems/arm.conf");
+  Write("robot.toml",
+        "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n"
+        "defaults = \"subsystems/d.txt\"\n");
+  Write("subsystems/d.txt", "[motors.m]\ninverted = false\n");
+  expect_refused(robot, "subsystems/d.txt");
+  Write("robot.toml",
+        "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n");
+  Write("subsystems/arm.toml",
+        "[subsystem]\nname = \"arm\"\ndefaults = \"d.txt\"\n"
+        "[motors.m]\ncan_id = 1\n");
+  expect_refused(robot, "subsystems/d.txt");
+}
+
 // `[target]` for `[targets]` would otherwise parse as a node parameter and
 // leave the subsystem on the default target policy.
 // REQ-CONTRACT-10
@@ -588,6 +926,108 @@ TEST_F(ManifestTest, RefusesASingularSectionNamingTheKeyAndFile) {
                                       "[\"align\"]\n" +
                                       std::string(kMotor)),
                std::invalid_argument);
+}
+
+// [simulation] is the robot config's: in a subsystem's table it would be a
+// node parameter that no simulator reads (the MuJoCo gateway then says the
+// config sets no robot model). Refused naming the file (or table) that sets
+// it and saying where it belongs, in a subsystem file, its [subsystem]
+// header, its defaults file and the single-file form; the robot config's own
+// [simulation] still loads.
+// REQ-CONTRACT-10
+TEST_F(ManifestTest, RefusesSimulationInASubsystemNamingTheFile) {
+  Write("robot.toml",
+        "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n");
+  const auto expect_refused = [this](const std::string& file) {
+    try {
+      ParseRobotConfig(Robot());
+      ADD_FAILURE() << "a [simulation] section in " << file << " was accepted";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      EXPECT_NE(what.find(file), std::string::npos) << what;
+      EXPECT_NE(what.find("[simulation]"), std::string::npos) << what;
+      EXPECT_NE(what.find("robot config"), std::string::npos) << what;
+    }
+  };
+  constexpr std::string_view kPose = "x_m = 1.0\ny_m = 2.0\nyaw_rad = 0.0\n";
+  for (const std::string& section :
+       {std::string("[simulation]\nwheel_radius_m = 0.05\n"),
+        std::string("[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"),
+        "[simulation.start_pose]\n" + std::string(kPose)}) {
+    Write("subsystems/arm.toml", "[subsystem]\nname = \"arm\"\n" + section);
+    expect_refused("subsystems/arm.toml");
+  }
+  Write("subsystems/arm.toml",
+        "[subsystem]\nname = \"arm\"\n"
+        "[subsystem.simulation]\nwheel_radius_m = 0.05\n");
+  expect_refused("subsystems/arm.toml");
+  Write("subsystems/arm.toml",
+        "[subsystem]\nname = \"arm\"\ndefaults = \"base.toml\"\n");
+  Write("subsystems/base.toml",
+        "[simulation.start_pose]\n" + std::string(kPose));
+  expect_refused("subsystems/base.toml");
+  try {
+    ParseRobotConfigString("[subsystems.arm.simulation.start_pose]\n" +
+                           std::string(kPose) + std::string(kMotor));
+    ADD_FAILURE() << "a [simulation] section in [subsystems.arm] was accepted";
+  } catch (const std::invalid_argument& error) {
+    const std::string what = error.what();
+    EXPECT_NE(what.find("[subsystems.arm]"), std::string::npos) << what;
+    EXPECT_NE(what.find("robot config"), std::string::npos) << what;
+  }
+  // The robot config's own [simulation] loads, in either layout.
+  Write("subsystems/arm.toml", "[subsystem]\nname = \"arm\"\n");
+  Write("robot.toml",
+        "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n"
+        "[simulation.start_pose]\n" +
+            std::string(kPose));
+  EXPECT_DOUBLE_EQ(ParseRobotConfig(Robot()).simulation.start_pose->x_m, 1.0);
+  EXPECT_NO_THROW(ParseRobotConfigString(
+      "[simulation.start_pose]\n" + std::string(kPose) + std::string(kMotor)));
+}
+
+// A `remap` that is not a table would remap nothing, silently: the node
+// reads its entries only from a table. Refused naming the key and the file
+// (or table) that sets it, in a subsystem file, its [subsystem] header, its
+// defaults file and the single-file form.
+// REQ-CONTRACT-10
+TEST_F(ManifestTest, RefusesARemapThatIsNotATableNamingTheKeyAndFile) {
+  Write("robot.toml",
+        "[[subsystems]]\nname = \"arm\"\npath = \"subsystems/arm.toml\"\n");
+  const auto expect_refused = [this](const std::string& file) {
+    try {
+      ParseRobotConfig(Robot());
+      ADD_FAILURE() << "a remap array in " << file << " was accepted";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      EXPECT_NE(what.find(file), std::string::npos) << what;
+      EXPECT_NE(what.find("'remap'"), std::string::npos) << what;
+    }
+  };
+  Write("subsystems/arm.toml",
+        "remap = [\"state\", \"/arm/state\"]\n"
+        "[subsystem]\nname = \"arm\"\n");
+  expect_refused("subsystems/arm.toml");
+  Write("subsystems/arm.toml",
+        "[subsystem]\nname = \"arm\"\nremap = \"/arm/state\"\n");
+  expect_refused("subsystems/arm.toml");
+  Write("subsystems/arm.toml",
+        "[subsystem]\nname = \"arm\"\ndefaults = \"base.toml\"\n");
+  Write("subsystems/base.toml", "remap = []\n");
+  expect_refused("subsystems/base.toml");
+  try {
+    ParseRobotConfigString("[subsystems.arm]\nremap = [\"state\"]\n" +
+                           std::string(kMotor));
+    ADD_FAILURE() << "a remap array in [subsystems.arm] was accepted";
+  } catch (const std::invalid_argument& error) {
+    const std::string what = error.what();
+    EXPECT_NE(what.find("[subsystems.arm]"), std::string::npos) << what;
+    EXPECT_NE(what.find("'remap'"), std::string::npos) << what;
+  }
+  // A table is accepted.
+  Write("subsystems/arm.toml",
+        "[subsystem]\nname = \"arm\"\n[remap]\nstate = \"/arm/state\"\n");
+  EXPECT_NO_THROW(ParseRobotConfig(Robot()));
 }
 
 // A [trajectories] entry a node could not open on the robot fails config load
@@ -752,12 +1192,62 @@ feedback = "RemoteCANcoder"
 feedback_sensor = "encoder"
 position_frame = "absolute"
 soft_limits = true
+reverse_limit_rot = -0.5
+forward_limit_rot = 0.25
 )");
   const auto arm = std::find_if(
       absolute.hardware.motors.begin(), absolute.hardware.motors.end(),
       [](const auto& motor) { return motor.name == "arm"; });
   ASSERT_NE(arm, absolute.hardware.motors.end());
   EXPECT_TRUE(arm->soft_limits);
+}
+
+// A CANcoder reset or boot rereads its absolute angle in [-0.5, 0.5)
+// CANcoder rotations (the discontinuity the RoboRIO program configures), so
+// an absolute frame's soft limits hold only inside that window: limits of
+// [0, 3] at ratio 1 reread at 2.2 as 0.2 and allow 2.8 more rotations up. The
+// window is in CANcoder rotations, the limits in mechanism rotations times
+// sensor_to_mechanism_ratio.
+// REQ-SAFE-26
+TEST(ConfigTest, RefusesAbsoluteFrameSoftLimitsOutsideTheCANcoderWindow) {
+  const auto config = [](double ratio, double reverse, double forward) {
+    std::ostringstream body;
+    body << "[subsystems.test.sensors.encoder]\ncan_id = 2\n"
+            "[subsystems.test.motors.winch]\ncan_id = 3\n"
+            "feedback = \"RemoteCANcoder\"\nfeedback_sensor = \"encoder\"\n"
+            "position_frame = \"absolute\"\nsoft_limits = true\n"
+         << "sensor_to_mechanism_ratio = " << ratio << "\n"
+         << "reverse_limit_rot = " << reverse << "\n"
+         << "forward_limit_rot = " << forward << "\n";
+    return body.str();
+  };
+  // Inside the window, at both edges: the reverse edge is in it, the
+  // forward edge is not.
+  EXPECT_NO_THROW(Parse(config(1, -0.5, 0.4999)));
+  EXPECT_NO_THROW(Parse(config(2, -0.25, 0.2499)));
+  EXPECT_NO_THROW(Parse(config(0.5, -1, 0.999)));
+  for (const auto& [ratio, reverse, forward, key] : {
+           std::tuple{1.0, 0.0, 3.0, "forward_limit_rot"},
+           std::tuple{1.0, -1.0, 1.0, "reverse_limit_rot"},
+           std::tuple{1.0, -0.5, 0.5, "forward_limit_rot"},
+           std::tuple{1.0, -0.5001, 0.0, "reverse_limit_rot"},
+           std::tuple{2.0, -0.25, 0.25, "forward_limit_rot"},
+           std::tuple{2.0, -0.2501, 0.0, "reverse_limit_rot"},
+       }) {
+    const std::string body = config(ratio, reverse, forward);
+    SCOPED_TRACE(body);
+    try {
+      static_cast<void>(Parse(body));
+      ADD_FAILURE() << "absolute-frame soft limits outside the window were "
+                       "accepted";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      EXPECT_NE(what.find("winch"), std::string::npos) << what;
+      EXPECT_NE(what.find(key), std::string::npos) << what;
+      EXPECT_NE(what.find("sensor_to_mechanism_ratio"), std::string::npos)
+          << what;
+    }
+  }
 }
 
 // The physics simulator models each motor's windings by its type, so a bench
@@ -2602,14 +3092,14 @@ feedback_sensor = "enc"
                            "position_frame = \"absolute\"\n"
                            "soft_limits = true\n"
                            "reverse_limit_rot = -0.25\n"
-                           "forward_limit_rot = 0.5\n");
+                           "forward_limit_rot = 0.25\n");
   const auto arm =
       std::find_if(valid.hardware.motors.begin(), valid.hardware.motors.end(),
                    [](const auto& motor) { return motor.name == "arm"; });
   ASSERT_NE(arm, valid.hardware.motors.end());
   EXPECT_TRUE(arm->soft_limits);
   EXPECT_DOUBLE_EQ(arm->reverse_limit_rot, -0.25);
-  EXPECT_DOUBLE_EQ(arm->forward_limit_rot, 0.5);
+  EXPECT_DOUBLE_EQ(arm->forward_limit_rot, 0.25);
 }
 
 // REQ-DEV-37, REQ-CONTRACT-17: [simulation.mujoco] robot_model and

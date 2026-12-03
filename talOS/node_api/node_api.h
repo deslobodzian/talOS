@@ -3,7 +3,10 @@
 // talOS node_api: the C door into talos::Node, the devices layer and the test
 // harness, for nodes written in other languages (the Python `talos` package,
 // talOS/python). Each entry point wraps one C++ operation 1:1; no transport,
-// gating, describe or codec logic lives on the far side.
+// gating or describe logic lives on the far side, and no codec but the
+// message struct codec (talos._messages), which reads each struct's layout
+// from its .bfbs schema and encodes the bytes flatc's C++ does
+// (REQ-CONTRACT-15).
 //
 //   libtalos_node.so          node + devices + talos_run
 //   libtalos_node_testing.so  all of the above, plus the Sim / SimHardware
@@ -437,7 +440,10 @@ int32_t talos_operator_arming_disarm(TalosNode* node, int64_t arming);
 // as the node) and addressed by the index the open returns. Each call is the
 // C++ method of the same name: requests (set_goal, hold, stop, clear_fault)
 // and update fail, naming the mechanism, outside the node's update(), and
-// the open fails, naming the key, on a missing or invalid parameter. *_state
+// the open fails, naming the key, on a missing or invalid parameter; once
+// the mechanism's constructor has begun (any open but a NULL node or a NULL
+// or empty name), a failed open also fails the node's start, naming the
+// class, as a failed talos::detail::HostCppNode does. *_state
 // fills what the getters return now (as of the last update(), when they
 // change) and, for position and velocity, `message`, unless it is NULL, with
 // the control message state() returns (control::PositionState,

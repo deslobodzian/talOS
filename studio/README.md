@@ -106,7 +106,7 @@ bridge at `/drive` (REQ-OPS-34). It draws the layout `[studio] dashboard` names
 [telemetry README](../talOS/telemetry/README.md#dashboard-layout)) from the
 `/drive` feed ([bridge README](bridge/README.md#driver-dashboard-feed)). It is
 plain TypeScript with no React, a second entry of the same Vite build
-([`vite.config.mjs`](vite.config.mjs)), so it loads about 55 kB
+([`vite.config.mjs`](vite.config.mjs)), so it loads about 63 kB
 (`assets/drive-*.js`, `assets/drive-*.css` and the chunk it shares with
 Studio, `assets/geometry-*.js`: field geometry, the telemetry decoder and the
 alert model) and makes no request beyond
@@ -148,7 +148,10 @@ What it shows (REQ-OPS-36, REQ-OPS-37, REQ-OPS-38):
   restamps the newest tick): within 100 ms on the 2026 layout (`update_hz`
   20). With none 300 ms after the keyframe the status line reads TELEMETRY.
 - One status line names the failed link, upstream first: the dashboard to
-  bridge link (no socket, or nothing heard for 500 ms), telemetry (messages
+  bridge link (no socket, or nothing heard for 500 ms), a refused launch
+  (LAUNCH REFUSED, with the launcher's reason, over the whole grid: the
+  bridge's `talos.drive.summary` carries `launch_refused` in its
+  [refusal mode](bridge/README.md#driver-dashboard-feed)), telemetry (messages
   but no new tick; or none 1.5 s after connecting, the time a refilling bucket
   may take to send the dictionary, which until then reads as connecting), then
   the hardware bridge (HARDWARE BRIDGE: no `/hw/status` sample, so
@@ -205,8 +208,8 @@ What it shows (REQ-OPS-36, REQ-OPS-37, REQ-OPS-38):
   reads; `listRowsFit` computes from them that the 2026 layout's subsystems
   cell holds 20 rows at 1366x768 (two columns of 10) and 18 at 1280x720
   (two of 9), and its pre-match cell 12 and 10. The
-  [browser check](#driver-dashboard-in-a-browser) sees the 8 subsystem rows
-  and 6 checks of a simulated bench session whole at both sizes, in a
+  [browser check](#driver-dashboard-in-a-browser) sees every subsystem row
+  and check of a simulated bench session whole at both sizes, in a
   layout of its own. A row too narrow gives up its note (restarts, drives) first, then
   its name down to 64 px (ellipsized; the tooltip has the whole name and the
   note); its state word never shrinks or ellipsizes, so a column narrower than
@@ -248,8 +251,8 @@ robot's physics simulation with the Studio bridge and a dashboard of its own
 ([`tests/browser/robot.toml`](tests/browser/robot.toml), the bench's graph as
 `robot_physics_sim.toml` runs it plus `[studio]`, and
 [`tests/browser/dashboard.toml`](tests/browser/dashboard.toml), a 12x8 grid
-filled except for its bottom-right 2x2 corner whose subsystems list holds the
-session's eight rows; the config's
+filled except for its bottom-right 2x2 corner, its comment saying how many
+of the session's subsystem rows each viewport fits; the config's
 `//studio:browser_graph_test` and `//studio:browser_manifest_sync_test` keep
 it launchable). It launches that on ports and a shared-memory namespace of its
 own, opens `/drive` in the host's headless Chromium or Chrome and drives it
@@ -408,7 +411,7 @@ shown in the footer with **Retry**; panels keep what they last showed.
 | Plot | Each channel decimated to the plot's pixel width rounded up to 256, 512, 1024, 2048 or 4096 buckets (so a plot wider than 4096 px gets fewer buckets than pixels), so resizing a plot requests again only where it crosses one, and fetched in as many requests as the server's limit on channels × buckets (its `bounds.json`) needs: the line is each bucket's last sample, at that sample's own publication time, and a bucket of more than one sample also draws its min-to-max range. The window ends at the playhead; "All history" is the session from its start to the playhead. |
 | Field | The pose estimator's pose at the playhead (no pose while its `valid` is false), the trail and camera observations over the window. |
 | 3D Viewport | The chassis pose at the playhead through `useChassis()` (with the same staleness and `pose_topic` rules as Field) and optional local GLB field model (the 2026 field's: [Viewing the field](../talOS/simulation/mujoco/fields/rebuilt_2026/README.md#viewing-the-field)). Under the MuJoCo gateway, the game pieces in play as one instanced sphere mesh of the pieces' radius, in the field frame the GLB is drawn in, from the bridge's [pieces messages](bridge/README.md#game-pieces) (`src/data/pieces.ts`; REQ-DEV-43). The pieces follow the playhead: paused, scrubbed or replaying, the viewport shows them as of the last pieces message at or before the shown frame's time (none before the first), as far back as the timeline is retained and within an estimated 16 MiB of piece history (`MAX_HISTORY_BYTES`, an estimate, not a measure of the heap it takes), oldest dropped first; live, the latest. They are not recorded, so a recorded session shows none, and a new connection (a reconnect included) none until its keyframe, nor any at times before it. A piece out of play (a scored FUEL the game parked, a reserve) is not drawn. |
-| Robot | Every reading at the playhead, stale as live when its sample is a second or more older than the snapshot it came from (the snapshot's own time, as live measures against its frame's: a snapshot still trailing a playing playhead does not age its readings), and the alerts active and latched up to the playhead from `timeline.json`; the live system graph and node selections are live-only and show as absent. |
+| Robot | Every reading at the playhead, stale as live when its sample is a second or more older than the snapshot it came from (the snapshot's own time, as live measures against its frame's: a snapshot still trailing a playing playhead does not age its readings), and the alerts active at the playhead and latched since the match it is in began, by live Studio's match rule over `timeline.json`'s modes (which carry no FMS match number, so a numbered match begins at its enable); the live system graph and node selections are live-only and show as absent. |
 | Subsystems | Discovered subsystem state/status channels, sparklines and demand-vs-measured pairs at the playhead; live registry target selections, liveness, loop rate and latency are absent (`—`) rather than showing stale live state. |
 | Vision | Discovered camera health, FPS, latency, tag count, valid rate, dropped-frame delta, std devs, disagreement and time-aligned observation x/y error against the estimator or sim truth over decimated recorded series. |
 | Events | Chronological events from `timeline.json` and `bounds.json` (`gaps`): Driver Station mode transitions (or a notice when hardware packets were not decoded), alert activations and clears, node restarts and unclean exits from `manifest.json`, and log gaps; clicking an event seeks the recording to its timestamp. |
@@ -437,6 +440,8 @@ pnpm install
 pnpm dev                          # Vite, bound to 127.0.0.1
 pnpm build                        # tsc --noEmit + vite build
 pnpm test                         # node:test via tsx (tests/*.test.ts*)
+pnpm agent                        # the headless JSON-RPC agent (agent/README.md)
+pnpm generate                     # regenerate src/generated after editing talOS/telemetry/telemetry.fbs
 ```
 
 From the repository root:
@@ -600,13 +605,20 @@ again. Each open session's timeline is also bounded by fixed ceilings
 in `modes_dropped`, `alerts_dropped` and `runs_dropped` (`runs_dropped` also
 sums each node's manifest `runs_dropped`). So the heap is the open sessions'
 indexes (24 B per log-file second,
-48 B per GAP record, plus their channel names and bounded timeline), plus that cache, plus one request's ceiling (a
+48 B per GAP record, and, for a log with sources from id 63 up, 8 B per
+log-file second for each 64 of them and 2 B per such source, at most 32 KiB
+of bits per log and 8 MiB per session (`kMaxOverflowBytesPerFile`,
+`kMaxSessionOverflowBytes`), plus their channel metadata, at most 8 MiB
+(`kMaxSessionChannelBytes`), and bounded timeline), plus that cache, plus one request's ceiling (a
 series' 20 MiB; a snapshot's 2 MiB `kMaxSnapshotBytes` and 8,192-channel
-`kMaxSnapshotChannels` cap), plus one read window per log being read (REQ-OPS-42). On a
-generated 203 MiB session (8 logs, 2.75 million records; `bazel run -c opt //studio/review:review_bench`,
-Linux x86-64, a loaded host) the index pass took 0.49 s and kept 66,240 B
-(2,760 log-file seconds), a series of 8 channels over the whole session
-0.46 s, and peak resident memory was 5.7 MiB.
+`kMaxSnapshotChannels` cap), plus one read window per log being read (REQ-OPS-42).
+These hold once a session has opened: while it is indexed, its index
+vectors grow by doubling (a log's end time is in no header), so for an
+instant one can hold up to three times its final size. On a
+generated 197.6 MiB session (8 logs, 2.50 million records; `bazel run -c opt //studio/review:review_bench`,
+Linux x86-64, a loaded host) the index pass took 0.52 s and kept 60,096 B
+(2,504 log-file seconds), a series of 8 channels over the whole session
+0.46 s, and peak resident memory was 5.2 MiB.
 
 The API's shapes are pinned by golden responses for the review tests'
 fixture session, [`review/testdata/golden`](review/testdata/golden):
@@ -629,6 +641,9 @@ Panels are tested through their pure derivations, plus react-dom/server renders
 against `createStaticStudio` only where the rendered output carries a behaviour
 (staleness, unknown versus absent readings, parse errors). The data layer
 (store, events, discovery, robot status, manifest, hooks), the layout tree,
-the command palette and the registry have their own tests. The driver
+the command palette and the registry have their own tests. The telemetry
+decoder is tested against streams C++ wrote, the encoder's and the telemetry
+node's ([golden streams](../talOS/telemetry/README.md#pages)), not only against
+Studio's own encoder. The driver
 dashboard's layout, scrolling and freshness in a real browser are
 [`//studio:drive_browser_test`](#driver-dashboard-in-a-browser)'s.

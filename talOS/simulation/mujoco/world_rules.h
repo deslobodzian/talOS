@@ -19,7 +19,7 @@ namespace talos::simulation::mujoco {
 struct MatchInput {
   enum class Mode : uint8_t { kNone, kAutonomous, kTeleop, kTest };
   Mode mode{Mode::kNone};
-  bool enabled{false};       // the gateway's enable (enabled, not e-stopped)
+  bool enabled{false};       // driver_station::GatewayEnabled of the flags
   bool red_alliance{false};  // fms.alliance
   bool scheduled{false};     // false until the schedules' time zero is reached
   uint64_t schedule_us{0};   // since that time zero
@@ -27,8 +27,10 @@ struct MatchInput {
 
 // Runs inside MujocoPlant::Step after every MuJoCo step that raised no fatal
 // warning. May write qpos/qvel of free joints, qvel of joints it names, and
-// geom_contype/conaffinity of geoms its README names; nothing else. Reads the
-// step's kinematics. No clock, no allocation after Attach, no thread.
+// geom_contype/conaffinity of geoms its README names; nothing else, but for
+// a query that puts back bit for bit, before it returns, what it changed
+// (the scripted shooter's exit check). Reads the step's kinematics. No
+// clock, no allocation after Attach, no thread.
 //
 // What is fresh when AfterStep runs: qpos, qvel and time after the step, and
 // the plant has brought the position and velocity kinematics up to them

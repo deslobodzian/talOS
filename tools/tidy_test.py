@@ -1,10 +1,10 @@
 """Tests for tools/tidy.sh Linux GCC 14 libstdc++ fallback against a throwaway git repo.
 
-REQ-DEV-25: local pre-push checks run clang-tidy-18 on Linux x86_64 hosts whose
-system libstdc++ (such as Arch's GCC 16) clang 18 cannot parse, by using a
-cached pinned Debian GCC 14 sysroot with --gcc-install-dir, while never
-entering the fallback when the native standard library parses (Ubuntu 24.04 CI)
-and preserving exit 3 (`tidy NOT RUN`) on offline, checksum-mismatch, or
+Local pre-push checks run clang-tidy-18 on Linux x86_64 hosts whose system
+libstdc++ (such as Arch's GCC 16) clang 18 cannot parse, by using a cached
+pinned Debian GCC 14 sysroot with --gcc-install-dir, while never entering the
+fallback when the native standard library parses (Ubuntu 24.04 CI) and
+preserving exit 3 (`tidy NOT RUN`) on offline, checksum-mismatch, or
 unsupported-architecture hosts.
 """
 
@@ -231,7 +231,7 @@ class TidyFallbackTest(unittest.TestCase):
         os.makedirs(self.gcc_install_dir, exist_ok=True)
         put(os.path.join(self.gcc14_root, ".ready"), self.fingerprint + "\n")
 
-    # REQ-DEV-25: Ubuntu 24.04 CI parses natively and never enters fallback.
+    # Ubuntu 24.04 CI parses natively and never enters fallback.
     def test_native_probe_ok_skips_fallback(self):
         r = self.run_tidy(STUB_NATIVE_FAIL="0")
         out = r.stdout + r.stderr
@@ -242,7 +242,25 @@ class TidyFallbackTest(unittest.TestCase):
             calls = f.read()
         self.assertNotIn("--gcc-install-dir", calls)
 
-    # REQ-DEV-25: offline Linux x86_64 host without cache exits 3 cleanly.
+    # Exit 3 (`tidy NOT RUN` in prepush, not a failure) is a
+    # host clang 18 cannot run on. A compilation database that bazel fails
+    # to make, on a host where it can, is a tool error that fails prepush
+    # (exit 2); one it makes is analysed.
+    def test_a_failed_database_refresh_is_an_error_not_a_host_limit(self):
+        os.remove(os.path.join(self.repo, "compile_commands.json"))
+        database = json.dumps([{"directory": self.repo, "file": "foo.cc",
+                                "command": "g++ -std=c++23 -c foo.cc"}])
+        put(os.path.join(self.bin_dir, "bazel"),
+            '#!/bin/sh\n[ "$STUB_BAZEL" = fail ] && exit 1\n'
+            f"cat > compile_commands.json <<'EOF'\n{database}\nEOF\n", 0o755)
+        for bazel, status in (("fail", 2), ("ok", 0)):
+            with self.subTest(bazel=bazel):
+                r = self.run_tidy(STUB_BAZEL=bazel)
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, status, out)
+                self.assertNotIn("tidy: cannot run here:", out)
+
+    # Offline Linux x86_64 host without cache exits 3 cleanly.
     def test_offline_fallback_exits_3_with_reason_and_no_partial_cache(self):
         r = self.run_tidy(STUB_NATIVE_FAIL="1", STUB_CURL_MODE="offline")
         out = r.stdout + r.stderr
@@ -254,7 +272,7 @@ class TidyFallbackTest(unittest.TestCase):
         staging = [p for p in os.listdir(talos_cache) if "staging" in p]
         self.assertEqual(staging, [], staging)
 
-    # REQ-DEV-25: SHA-256 mismatch aborts before extraction and exits 3.
+    # SHA-256 mismatch aborts before extraction and exits 3.
     def test_checksum_mismatch_exits_3_and_leaves_no_cache(self):
         r = self.run_tidy(STUB_NATIVE_FAIL="1", STUB_CURL_MODE="corrupt")
         out = r.stdout + r.stderr
@@ -263,7 +281,7 @@ class TidyFallbackTest(unittest.TestCase):
         self.assertIn("SHA-256 mismatch", out)
         self.assertFalse(os.path.exists(self.gcc14_root), out)
 
-    # REQ-DEV-25: valid cached sysroot is reused offline, wraps clang-tidy-18,
+    # Valid cached sysroot is reused offline, wraps clang-tidy-18,
     # passes clean files and catches real findings (exit 1).
     def test_cached_sysroot_wraps_clang_tidy_and_reports_findings(self):
         self.populate_valid_cache()
@@ -286,7 +304,7 @@ class TidyFallbackTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, out)
         self.assertIn("simulated finding", out)
 
-    # REQ-DEV-25: incomplete cache without .ready marker is never trusted.
+    # Incomplete cache without .ready marker is never trusted.
     def test_incomplete_cache_without_marker_is_rejected(self):
         os.makedirs(self.gcc_install_dir, exist_ok=True)
         r = self.run_tidy(STUB_NATIVE_FAIL="1", STUB_CURL_MODE="offline")
@@ -294,7 +312,7 @@ class TidyFallbackTest(unittest.TestCase):
         self.assertEqual(r.returncode, 3, out)
         self.assertTrue(os.path.exists(self.curl_log), out)
 
-    # REQ-DEV-25: non-x86_64 Linux skips amd64 deb download and exits 3.
+    # Non-x86_64 Linux skips amd64 deb download and exits 3.
     def test_non_x86_64_linux_exits_3_without_fetching(self):
         r = self.run_tidy(STUB_NATIVE_FAIL="1", STUB_ARCH="aarch64")
         out = r.stdout + r.stderr
@@ -302,7 +320,7 @@ class TidyFallbackTest(unittest.TestCase):
         self.assertIn("tidy: cannot run here:", out)
         self.assertFalse(os.path.exists(self.curl_log), out)
 
-    # REQ-OPS-33: macOS SDK paths with spaces are not word-split in probe/loop/
+    # macOS SDK paths with spaces are not word-split in probe/loop/
     # diagnostics, and $tmp/probe.cc: is matched as a literal prefix.
     def test_darwin_spaced_sdk_paths_and_literal_probe_prefix(self):
         dev = os.path.join(self.tmp, "Xcode 16.app", "Contents", "Developer")
@@ -356,7 +374,7 @@ class TidyFallbackTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2, out)
         self.assertIn("probe failed for another reason", out)
 
-    # REQ-DEV-25: invoking tidy.sh by relative path from a subdirectory (even
+    # Invoking tidy.sh by relative path from a subdirectory (even
     # with CDPATH set) still resolves sibling clang18.sh.
     def test_relative_invocation_from_subdirectory(self):
         sub = os.path.join(self.repo, "sub")
@@ -372,7 +390,7 @@ class TidyFallbackTest(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-    # REQ-DEV-25: SIGTERM to a running tidy.sh triggers cleanup and removes
+    # SIGTERM to a running tidy.sh triggers cleanup and removes
     # its temporary directory rather than leaking it.
     def test_sigterm_cleans_up_temp_directory(self):
         tidy_tmp = os.path.join(self.tmp, "tidy_sigterm_tmp")

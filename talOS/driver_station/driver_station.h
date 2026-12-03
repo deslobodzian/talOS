@@ -47,6 +47,17 @@ constexpr uint32_t ModeKey(uint32_t flags) {
   return ShownFlags(flags) & kModeFlags;
 }
 
+// A controller processor's enable gate (REQ-SAFE-02): its outputs may drive
+// only while a Driver Station is attached and enables it, and an e-stop
+// disables it even while kEnabled is still set. Every controller processor
+// calls this: the RoboRIO program's link tick (SocketLinkTick.h) and the mode
+// it reports to the Driver Station (ProgramModeOf, DriverStationReader.h),
+// sim_gateway, and the MuJoCo gateway's match referee.
+constexpr bool GatewayEnabled(uint32_t flags) {
+  return (flags & kDsAttached) != 0 && (flags & kEnabled) != 0 &&
+         (flags & kEStop) == 0;
+}
+
 constexpr std::size_t kMaxJoysticks = 6;
 constexpr std::size_t kMaxAxes = 12;
 constexpr std::size_t kMaxPovs = 4;

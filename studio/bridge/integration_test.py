@@ -29,30 +29,59 @@ from talOS.memory.shm_name import shm_name
 # and the lifetime word, then the 64 B-aligned Writer, whose owner process
 # word is at 256 + 8; reader slot i of 32 at 320 + 64 i, its state word at
 # + 8, holding its claimant's process word above two state bits. A process
-# word's low 22 bits are the pid (talOS/rtms/process_liveness.h
-# kProcessPidBits). A segment of another version is skipped: no process of
-# this build can hold it, and its reader table is not at these offsets.
+# word (talOS/rtms/process_liveness.h) holds the pid in its low 22 bits, the
+# low 20 bits of the process's start above them, and its pid namespace's code
+# above that. A segment of another version is skipped: no process of this
+# build can hold it, and its reader table is not at these offsets.
 RTMS_MAGIC = 0x32534D54534F4C41
 RTMS_VERSION = 9
 RTMS_HEADER_BYTES = 2368
 RTMS_WRITER_OWNER = 264
 RTMS_READERS, RTMS_MAX_READERS = 320, 32
 PID_MASK = (1 << 22) - 1
+PROCESS_WORD_MASK = (1 << 62) - 1
+PROCESS_START_SHIFT, PROCESS_NAMESPACE_SHIFT = 22, 42
+PROCESS_START_MASK = PROCESS_NAMESPACE_OPAQUE = (1 << 20) - 1
+INITIAL_PID_NAMESPACE_INODE = 0xEFFFFFFC
 
 
 def parse_rtms_header(header):
-    """(writer_pid_or_None, reader_pids) from an RTMS v9 header, or None."""
+    """(writer word or None, reader words) from an RTMS v9 header, or None."""
     if (len(header) < RTMS_HEADER_BYTES
             or struct.unpack_from("<QQ", header) != (RTMS_MAGIC, RTMS_VERSION)):
         return None
-    owner = struct.unpack_from("<Q", header, RTMS_WRITER_OWNER)[0]
-    readers = {(struct.unpack_from("<Q", header, RTMS_READERS + 64 * i + 8)[0] >> 2) & PID_MASK
+    owner = struct.unpack_from("<Q", header, RTMS_WRITER_OWNER)[0] & PROCESS_WORD_MASK
+    readers = {struct.unpack_from("<Q", header, RTMS_READERS + 64 * i + 8)[0] >> 2
                for i in range(RTMS_MAX_READERS)}
-    return (owner & PID_MASK if owner else None, readers - {0})
+    return (owner or None, readers - {0})
+
+
+def pids_of(parsed):
+    """(writer pid or None, reader pids) of a parse_rtms_header result. A pid
+    names a process only on macOS, which has no pid namespaces: on Linux
+    compare process_word instead."""
+    writer, readers = parsed
+    return (writer & PID_MASK if writer else None, {word & PID_MASK for word in readers})
+
+
+def process_word(pid):
+    """Linux process `pid`'s word as an RTMS segment records it
+    (process_liveness.h OwnProcessWord): its pid, its start in clock ticks
+    since boot (/proc/<pid>/stat field 22) and its pid namespace's code.
+
+    A pid alone does not name a process here: /dev/shm is the host's, while
+    Bazel's sandbox runs each test in its own pid namespace, where the same
+    small pids recur, so another test's segment can record this one's pids."""
+    stat = Path(f"/proc/{pid}/stat").read_text()
+    start = int(stat.rsplit(")", 1)[1].split()[19])
+    offset = os.stat(f"/proc/{pid}/ns/pid").st_ino - INITIAL_PID_NAMESPACE_INODE
+    code = offset + 1 if 0 <= offset < PROCESS_NAMESPACE_OPAQUE - 1 else PROCESS_NAMESPACE_OPAQUE
+    return (pid | (start & PROCESS_START_MASK) << PROCESS_START_SHIFT
+            | code << PROCESS_NAMESPACE_SHIFT)
 
 
 def rtms_segments():
-    """(name, writer pid, reader pids) of every RTMS segment this user can read."""
+    """(name, writer word, reader words) of every RTMS segment this user can read."""
     segments = []
     for entry in os.scandir("/dev/shm"):
         try:
@@ -99,7 +128,7 @@ def darwin_rtms_segment(topic):
     parsed = parse_rtms_header(header)
     if parsed is None:
         raise AssertionError(f"segment {segment} for {topic} is not an RTMS v{RTMS_VERSION} header")
-    return parsed
+    return pids_of(parsed)
 
 
 def darwin_tool(name, fallback):
@@ -212,12 +241,14 @@ class BridgeIntegration(unittest.TestCase):
                     self.assertEqual(frame_of(ws, BINARY)[8:12], b"TLM3")
 
                     if sys.platform.startswith("linux"):
+                        bridge_word = process_word(bridge.pid)
+                        mock_word = process_word(mock.pid)
                         segments = rtms_segments()
-                        written = [name for name, writer, _ in segments if writer == bridge.pid]
+                        written = [name for name, writer, _ in segments if writer == bridge_word]
                         self.assertEqual(written, [], f"bridge pid {bridge.pid} writes {written}")
                         telemetry = [(writer, readers) for _, writer, readers in segments
-                                     if bridge.pid in readers]
-                        self.assertIn((mock.pid, {bridge.pid}), telemetry,
+                                     if bridge_word in readers]
+                        self.assertIn((mock_word, {bridge_word}), telemetry,
                                       f"no segment written by the mock ({mock.pid}) and read by "
                                       f"the bridge ({bridge.pid}): {segments}")
 
@@ -943,7 +974,7 @@ class BridgeIntegration(unittest.TestCase):
                 for process in processes:
                     self.assertEqual(process.returncode, 0)
 
-    # REQ-OPS-34, REQ-OPS-35, REQ-OPS-36, TODO.md DEPLOY-12
+    # REQ-OPS-34, REQ-OPS-35, REQ-OPS-36
     def test_refusal_file_serves_drive_summary_layout_and_ws_without_config(self):
         """With --refusal-file, the bridge binds port 0, serves /drive,
         a minimal /drive/layout.json, /drive/summary.json, and ws /drive with
@@ -1075,12 +1106,14 @@ class BridgeIntegration(unittest.TestCase):
                                 got_summary = True
 
                     if sys.platform.startswith("linux"):
+                        bridge_word = process_word(bridge.pid)
+                        mock_word = process_word(mock.pid)
                         segments = rtms_segments()
-                        written = [name for name, writer, _ in segments if writer == bridge.pid]
+                        written = [name for name, writer, _ in segments if writer == bridge_word]
                         self.assertEqual(written, [], f"bridge pid {bridge.pid} writes {written}")
                         telemetry = [(writer, readers) for _, writer, readers in segments
-                                     if bridge.pid in readers]
-                        self.assertIn((mock.pid, {bridge.pid}), telemetry,
+                                     if bridge_word in readers]
+                        self.assertIn((mock_word, {bridge_word}), telemetry,
                                       f"no segment written by the mock ({mock.pid}) and read by "
                                       f"the bridge ({bridge.pid}): {segments}")
 

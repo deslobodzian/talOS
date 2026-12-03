@@ -10,9 +10,10 @@ robot, REQ-RT-23), which
 requires the same /motor/state bytes and the same requested and applied
 motor output after every step; the `matrix: parity` comments name the steps
 that cover each case. What a parity run cannot compare is tested here:
-construction (case 9), the framework teleop node driving motor.py, and
-torque mode off at the committed config's cap (the scenario's config turns
-it on).
+construction (case 9), the torque-current refusal on a motor without foc
+(which the C++ node refuses at construction), the framework teleop node
+driving motor.py, torque mode off at the committed config's cap (the
+scenario's config turns it on), and values a change to both nodes would keep equal (hardware_age_us).
 """
 
 import math
@@ -58,7 +59,8 @@ class BenchMotorTest(unittest.TestCase):
 
     # REQ-CONTRACT-18. Unlike node_test.cc's, no row for a positive
     # max_bench_torque_current_a on a motor without foc: motor.py cannot
-    # read the motor's config (see its docstring).
+    # read the motor's config (see its docstring), and
+    # test_torque_target_without_foc_raises covers that case.
     def test_bad_parameter_fails_construction(self):
         for key, value in (("max_bench_voltage_v", "0.0"),
                            ("max_bench_voltage_v", "-1.0"),
@@ -82,6 +84,46 @@ class BenchMotorTest(unittest.TestCase):
                 with self.assertRaisesRegex((ValueError, talos.TalosError),
                                             key):
                     sim.add(bench.BenchMotor, "motor")
+
+    # REQ-SAFE-43: with a positive max_bench_torque_current_a on a motor
+    # that allows no torque current (no foc, or no max_torque_current_a),
+    # motor.py constructs, and its first torque-current target raises
+    # TalosError naming the motor and the missing key in update(), where
+    # node_test.cc's BadParameterFailsConstruction refuses the C++ twin at
+    # construction.
+    def test_torque_target_without_foc_raises(self):
+        for kraken, key in (("", "foc = true"),
+                            ("foc = true\n", "max_torque_current_a > 0")):
+            with self.subTest(kraken=kraken):
+                sim = Sim.from_toml(
+                    "[robot]\nperiod_us = 5000\n"
+                    "command_timeout_us = 100000\n"
+                    "[subsystems.motor]\n"
+                    "max_bench_torque_current_a = 2.0\n"
+                    "[subsystems.motor.motors.kraken]\n"
+                    'type = "TalonFX"\ncan_id = 1\n' + kraken)
+                sim.add(bench.BenchMotor, "motor")
+                hw = SimHardware(sim)
+                hw.enable()
+                hw.set_driver_station(enabled=True, teleop=True)
+                sim.step(0.05)
+
+                def send(mode, voltage_v=0.0, torque_current_a=0.0):
+                    sim.publish_target(MotorTarget, "motor", "teleop",
+                                       mode=mode, voltage_v=voltage_v,
+                                       velocity_rps=0.0, voltage_frac=0.0,
+                                       torque_current_a=torque_current_a)
+                    sim.step(0.01)
+
+                # The node drives otherwise, so the raise is the torque
+                # target's and not a node that never runs.
+                send(ControlMode.VOLTAGE, voltage_v=1.0)
+                self.assertEqual(hw.motor_request("motor", "kraken")[:2],
+                                 (VOLTAGE, 1.0))
+                with self.assertRaises(talos.TalosError) as raised:
+                    send(ControlMode.TORQUE_CURRENT, torque_current_a=1.5)
+                self.assertIn("'kraken'", str(raised.exception))
+                self.assertIn(key, str(raised.exception))
 
     # REQ-SAFE-43: the committed bench config drives nothing for a torque
     # target, while a voltage target still drives. (ParityTest runs with
@@ -109,6 +151,36 @@ class BenchMotorTest(unittest.TestCase):
         send(ControlMode.VOLTAGE, voltage_v=1.0)
         self.assertEqual(hw.applied_motor("motor", "kraken")[:2],
                          (VOLTAGE, 1.0))
+        # applied_voltage_v is the voltage the motor
+        # applies, read through talos.Motor.voltage.
+        self.assertEqual(
+            sim.latest(MotorState, topics.STATE).applied_voltage_v, 1.0)
+
+    # REQ-CONTRACT-25: hardware_age_us is how long before the tick the
+    # bridge published the hardware state, in microseconds, and 2**64 - 1
+    # (unknown) from the tick that state is command_timeout_us old.
+    # node_test.cc's HardwareAgeIsMicrosecondsUntilStale pins the C++ node;
+    # ParityTest compares the two, which a change to both would pass.
+    def test_hardware_age_is_microseconds_until_stale(self):
+        sim = Sim(CONFIG)
+        sim.add(bench.BenchMotor, "motor")
+        hw = SimHardware(sim)
+        hw.enable()
+        hw.set_driver_station(enabled=True, teleop=True)
+        sim.step(0.05)
+        # SimHardware publishes /hw/state each period (5 ms) after the
+        # node's tick at that instant, so every tick sees one period's age.
+        self.assertEqual(
+            sim.latest(MotorState, topics.STATE).hardware_age_us, 5000)
+        # The State of this instant still goes out; the next 19 go nowhere:
+        # 95 ms, one period under command_timeout_us, then 100 ms, stale.
+        hw.lose_states(19)
+        sim.step(0.095)
+        self.assertEqual(
+            sim.latest(MotorState, topics.STATE).hardware_age_us, 95000)
+        sim.step(0.005)
+        self.assertEqual(
+            sim.latest(MotorState, topics.STATE).hardware_age_us, 2**64 - 1)
 
     # REQ-CONTRACT-25: clock-mapping jitter putting acquisition time slightly
     # ahead of node.now_ns clamps uint64 ages to 0 instead of wrapping near 2**64.
@@ -150,6 +222,7 @@ class BenchTeleopTest(unittest.TestCase):
     """subsystems/motor.toml's [teleop] bindings through the framework
     teleop node to motor.py, as node_test.cc's BenchTeleop does in C++."""
 
+    # REQ-SAFE-07
     def test_configured_axis_buttons_release_and_disable(self):
         sim = Sim(CONFIG)
         sim.add(bench.BenchMotor, "motor")
@@ -175,8 +248,29 @@ class BenchTeleopTest(unittest.TestCase):
                          (TORQUE_CURRENT, 2.0))
         self.assertEqual(push(axis=-1.0, buttons=(1, 3)).mode, VELOCITY)
         self.assertEqual(push().mode, NEUTRAL)
-        push(buttons=(1,))
+        # The disable comes while button 1 drives, so the neutral after it
+        # is a stop, not a motor that never moved: with the button held,
+        # every tick whose state shows the robot enabled drives and the
+        # first that shows it disabled is neutral.
+        self.assertEqual(push(buttons=(1,))[:2], (VELOCITY, 10.0))
+        self.assertEqual(hw.applied_motor("motor", "kraken").mode, VELOCITY)
         hw.enable(False)
+        enabled_ticks = 0
+        for tick in range(1, 5):
+            sim.step(0.005)
+            state = sim.latest(MotorState, topics.STATE)
+            request = hw.motor_request("motor", "kraken")
+            if not state.enabled:
+                break
+            enabled_ticks += 1
+            self.assertEqual(request[:2], (VELOCITY, 10.0), tick)
+        self.assertFalse(state.enabled)
+        self.assertEqual(request.mode, NEUTRAL)
+        self.assertEqual(hw.applied_motor("motor", "kraken").mode, NEUTRAL)
+        self.assertEqual(state.mode, ControlMode.NEUTRAL)
+        # SimHardware publishes the disabled State after the node's tick at
+        # that instant, so one more tick runs on the last enabled one.
+        self.assertEqual(enabled_ticks, 1)
         self.assertEqual(push(buttons=(1,), enabled=False).mode, NEUTRAL)
 
 

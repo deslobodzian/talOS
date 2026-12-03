@@ -1,5 +1,5 @@
-// REQ-DEV-37: a motor a model actuator binds moves as PhysicsSimBackend's
-// analytic rigid-body mechanism of the same inertia does. Each case runs two
+// A motor a model actuator binds moves as PhysicsSimBackend's analytic
+// rigid-body mechanism of the same inertia does. Each case runs two
 // Gateways tick for tick on explicit 5 ms sample times with the same
 // commands: one over the analytic backend with a [[simulation.mechanisms]]
 // inertia, one over the backend with a MujocoPlant holding one hinge of that
@@ -198,6 +198,7 @@ void ExpectSpeedsWithin(const Trace& trace, double gear, double bound,
   }
 }
 
+// REQ-DEV-37
 // 12 V from rest: every tick within 0.5 % of free speed and the steady
 // state within 0.1 % (a plant missing the no-load drag G^2*b_m is 0.55 %
 // fast there); positions within |w| h / 2 + 0.5 %. G = 5 tells G from G^2,
@@ -227,6 +228,7 @@ TEST(MujocoGatewayDifferential, VoltageSpinUpMatchesTheAnalyticModel) {
   }
 }
 
+// REQ-DEV-37
 // The backend's velocity loop closes on the plant's speed as on the
 // analytic one's: within 0.5 % of free speed every tick.
 TEST(MujocoGatewayDifferential, VelocityLoopMatchesTheAnalyticModel) {
@@ -242,6 +244,7 @@ TEST(MujocoGatewayDifferential, VelocityLoopMatchesTheAnalyticModel) {
   }
 }
 
+// REQ-DEV-37
 // 40 A of torque current accelerates at k_t*40/J on both: the slope within
 // 1 % at J = 0.005 and 0.0005 (a plant that held the tick-start voltage
 // instead of clamping each step is 5.6 % short at 0.0005).
@@ -272,6 +275,7 @@ TEST(MujocoGatewayDifferential, TorqueCurrentSlopeMatchesTheAnalyticModel) {
   }
 }
 
+// REQ-DEV-37
 // From free speed to neutral: a shorted winding (brake) within 0.5 % of free
 // speed every tick, an open one (coast) within 0.1 %; swapped, they differ
 // by most of the free speed.
@@ -286,6 +290,7 @@ TEST(MujocoGatewayDifferential, BrakeAndCoastMatchTheAnalyticModel) {
   }
 }
 
+// REQ-DEV-37
 // A J = 2e-5 roller with armature 0 is below h * b_em / 2: its transient is
 // not the analytic one, but it rises monotonically (an explicit torque held
 // for the tick would oscillate and diverge) to the analytic steady state
@@ -300,6 +305,7 @@ TEST(MujocoGatewayDifferential, LightRollerIsStableAndSettles) {
               RotorRps(trace.analytic.back(), 1.0), 0.001 * kFreeRps);
 }
 
+// REQ-DEV-37
 // The speed changes within a tick while the regime holds the tick-start
 // decision: under a binding 40 A supply limit the limited voltage is held
 // for the tick, so the current falls by k_e*dw/R within it. The design
@@ -326,6 +332,7 @@ TEST(MujocoGatewayDifferential, SupplyLimitedSpinUpMatchesTheAnalyticModel) {
   ExpectSpeedsWithin(trace, 1.0, kH / (2.0 * tau_s) * kFreeRps);
 }
 
+// REQ-DEV-37
 // A torque-current demand drives the joint into its range and holds it
 // there: the torque MuJoCo applies never exceeds k_t times the demand,
 // accelerating or stalled against the limit (where the unclamped winding

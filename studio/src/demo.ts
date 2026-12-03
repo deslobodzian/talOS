@@ -598,9 +598,10 @@ const declaredNode = (node: DemoNode): DeclaredNode => ({
 });
 
 export function demoDeclaredGraph(): string {
-  const graph: DeclaredGraph&{kind: string} = {
+  const graph: Omit<DeclaredGraph, 'version'>&
+      {kind: string; describe_version: number} = {
     kind: 'talos.declared_graph',
-    version: 1,
+    describe_version: 1,
     nodes: DEMO_NODES.map(declaredNode),
     diagnostics: DEMO_DIAGNOSTICS
   };

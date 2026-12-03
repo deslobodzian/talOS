@@ -11,7 +11,12 @@ import {test} from 'node:test';
 import React from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 
-import {AlertLevel} from '../src/data/alerts';
+import {
+  AlertLevel,
+  AlertTracker,
+  type AlertLatch,
+  type AlertSample
+} from '../src/data/alerts';
 import {readingClock, sampleStale} from '../src/data/freshness';
 import {useChannelStale, useChassis, usePlayback} from '../src/data/hooks';
 import {parseManifest} from '../src/data/manifest';
@@ -27,6 +32,7 @@ import {
   RecordedSource,
   restartMarks,
   SERIES_SLOTS,
+  timelineAlertLatch,
   type ReviewClock
 } from '../src/data/recorded';
 import {
@@ -794,6 +800,92 @@ test('RecordedSource derives events, modeBands, alertLatch and respects hardware
   assert.equal(undecoded.events()[0].title, 'Hardware packets not decoded');
   assert.doesNotMatch(undecoded.events()[0].title, /Disabled/);
   undecoded.close();
+});
+
+// What live Studio's AlertTracker is fed for a recorded timeline: one sample
+// every `stepNs` from START up to and including `upTo`, carrying the Driver
+// Station flags of the mode interval holding it (none between intervals) and
+// every alert channel as 1 inside one of its intervals, else 0.
+function samplesFromTimeline(timeline: ReviewTimeline, upTo: bigint,
+                             stepNs: bigint): AlertSample[] {
+  const toLevel = {error: AlertLevel.Error, warning: AlertLevel.Warning,
+                   info: AlertLevel.Info} as const;
+  const levels: Record<string, AlertLevel> = {};
+  for (const a of timeline.alerts) levels[a.channel] = toLevel[a.level];
+  const out: AlertSample[] = [];
+  for (let t = START; t <= upTo; t += stepNs) {
+    const channels: Record<string, number> = {};
+    const mode = timeline.modes.find(m => BigInt(m.start_ns) <= t && t < BigInt(m.end_ns));
+    if (mode) {
+      const enabled = mode.mode === 'auto' || mode.mode === 'teleop' || mode.mode === 'test';
+      channels['hw/state/driver_station/enabled'] = enabled ? 1 : 0;
+      channels['hw/state/driver_station/autonomous'] = mode.mode === 'auto' ? 1 : 0;
+      channels['hw/state/driver_station/teleop'] = mode.mode === 'teleop' ? 1 : 0;
+    }
+    for (const channel of Object.keys(levels)) {
+      channels[channel] = timeline.alerts.some(a => a.channel === channel &&
+          BigInt(a.start_ns) <= t && t < BigInt(a.end_ns)) ? 1 : 0;
+    }
+    out.push({timestamp_ns: t.toString(), channels, alerts: levels});
+  }
+  return out;
+}
+
+const s = (seconds: number) => START + BigInt(Math.round(seconds * 1e9));
+const span = (from: number, to: number) => ({start_ns: s(from).toString(),
+                                              end_ns: s(to).toString()});
+
+// Two unkeyed matches: auto, a disabled gap, then teleop (one match), then
+// disabled and a second teleop enable (the next match). An alert is raised
+// before the first enable, one spans the first match's start, one is raised
+// between the matches and one inside the second.
+const TWO_MATCH_TIMELINE: ReviewTimeline = {
+  ...EMPTY_TIMELINE,
+  modes: [
+    {...span(0, 2), mode: 'disabled', fms: false},
+    {...span(2, 4), mode: 'auto', fms: false},
+    {...span(4, 5), mode: 'disabled', fms: false},
+    {...span(5, 7), mode: 'teleop', fms: false},
+    {...span(7, 8), mode: 'disabled', fms: false},
+    {...span(8, 10), mode: 'teleop', fms: false}
+  ],
+  alerts: [
+    {channel: 'hw/status/alert_error_link_lost', level: 'error', ...span(0.5, 1)},
+    {channel: 'shooter/status/alert_warning_temp_high', level: 'warning', ...span(1.5, 2.5)},
+    {channel: 'intake/status/alert_info_jammed', level: 'info', ...span(7.2, 7.6)},
+    {channel: 'hw/status/alert_error_link_lost', level: 'error', ...span(8.5, 9)}
+  ]
+};
+
+// REQ-OPS-37: a recording latches what live Studio does, every alert raised
+// since the current match began (as AlertTracker decides it) up to the
+// playhead: an alert before the first enable or between matches is not in a
+// later match's latch, one active as a match begins counts as raised then,
+// and teleop after auto continues the match. Differential against
+// AlertTracker fed the same timeline as samples, at playheads before, inside
+// and between matches. Intended difference, not exercised: the timeline
+// carries no FMS match number, so a recording starts a keyed match at its
+// enable, not at the disabled sample where the number changed.
+test('a recording latches alerts since the match at the playhead, as live does', () => {
+  const step = 100_000_000n;
+  const bounds = {...BOUNDS};
+  const view = (latch: AlertLatch) => ({
+    matchStart_ns: latch.matchStart_ns,
+    alerts: latch.alerts.map(a => ({channel: a.channel, level: a.level, first_ns: a.first_ns,
+                                    last_ns: a.last_ns, count: a.count, active: a.active}))
+  });
+  for (const timeline of [TWO_MATCH_TIMELINE, SAMPLE_TIMELINE]) {
+    for (const playhead of [s(0.7), s(1.8), s(2), s(3), s(6), s(7.4), s(8), s(8.7), s(9.5)]) {
+      const tracker = new AlertTracker();
+      for (const sample of samplesFromTimeline(timeline, playhead, step)) tracker.push(sample);
+      assert.deepEqual(view(timelineAlertLatch(bounds, timeline, playhead)),
+                       view(tracker.latch()), `at ${playhead - START} ns`);
+    }
+  }
+  // The second match's latch holds only what was raised in it.
+  const second = timelineAlertLatch(bounds, TWO_MATCH_TIMELINE, s(9.5));
+  assert.equal(second.matchStart_ns, s(8).toString());
+  assert.deepEqual(second.alerts.map(a => a.channel), ['hw/status/alert_error_link_lost']);
 });
 
 // REQ-OPS-41, REQ-OPS-37: Events panel works on recordings and Health panel

@@ -3,7 +3,7 @@ in turn, before install's graph check and before anything is selected.
 
 It is checked on bundles of stubs that record each run. On macOS each newly
 written executable's first exec costs about 100 ms, and seconds under
-parallel load (TODO.md MAC-2), and every installed stub is a new file. So a
+parallel load (docs/BENCH_RESULTS.md, 2026-11-13), and every installed stub is a new file. So a
 stub runs under the default 60 s bound, except in the one case that waits
 out a short bound: there every member has already run once from its
 installed path, so only the stub that never exits can reach it."""
@@ -352,8 +352,8 @@ class WarmUpTest(unittest.TestCase):
                          out + err)
         self.assertEqual(deploy.returncode, 128 + number, out + err)
 
-    # REQ-OPS-47, REQ-OPS-48: a stop during the warm-up kills the running
-    # member and its process group, selects nothing and removes the copy.
+    # A stop during the warm-up kills the running member and its process
+    # group, selects nothing and removes the copy.
     def test_a_stopped_warm_up_kills_its_member_and_removes_the_copy(self):
         self.stop_install(("alpha", "hangs", "omega"), "STUB_FIFO",
                           signal.SIGTERM)
@@ -370,9 +370,9 @@ class WarmUpTest(unittest.TestCase):
         self.assert_dead(hangs_start[0], "hung member alive")
         self.assert_dead(hangs_child[0], "hung member's child alive")
 
-    # REQ-OPS-50, REQ-OPS-48: a stop during install's graph check (SIGINT,
-    # which bash leaves ignored in a background job) stops the launcher,
-    # selects nothing and removes the copy.
+    # A stop during install's graph check (SIGINT, which bash leaves ignored
+    # in a background job) stops the launcher, selects nothing and removes the
+    # copy.
     def test_a_stopped_graph_check_stops_it_and_removes_the_copy(self):
         self.stop_install(("alpha",), "STUB_CHECK_FIFO", signal.SIGINT,
                           "--no-warm-up")

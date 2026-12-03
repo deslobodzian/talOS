@@ -161,8 +161,11 @@ class Trajectory {
 // advances. The first advance() after construction or reset() returns every
 // marker at or before `t_s` (so one at 0.0 fires on the first tick); each
 // later call returns those after the previous call's markers up to `t_s`.
-// It counts markers, not time differences, so none is skipped or repeated.
-// reset() when starting a trajectory or a split. No allocation.
+// It counts markers, not time differences, so none is skipped or repeated:
+// when `t_s` jumps (elapsed time across a node stall), the one call returns
+// every marker in the jumped span, in time order. reset() when starting a
+// trajectory or a split. No allocation. See docs/NODE_DEVELOPMENT_GUIDE.md
+// "Durations across a stall".
 //
 //   cursor.reset();                           // trajectory starts
 //   for (const EventMarker& m : cursor.advance(trajectory, elapsed_s)) ...

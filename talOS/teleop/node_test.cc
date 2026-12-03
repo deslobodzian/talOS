@@ -404,59 +404,84 @@ TEST(TeleopNode, UpdateDoesNotAllocate) {
   EXPECT_NEAR(arm.seen->velocity_rps(), -5.0, 1e-6);
 }
 
+// REQ-CONTRACT-24: an axis output that does not fit its field releases the
+// whole lane, though the button binding is still live, and the lane
+// recovers on the next output that fits. A float field is the one an axis
+// in [-1, 1] (REQ-CONTRACT-44) can overflow: a finite scale past FLT_MAX.
 TEST(TeleopNode, OverflowingAxisOutputReleasesEntireLaneAndRecovers) {
-  for (const std::string field : {"inner/offset_m", "position_m"}) {
-    SCOPED_TRACE(field);
-    const std::string scale = field == "position_m" ? "1e308" : "1e40";
-    const std::string config =
-        "[robot]\nperiod_us = 20000\ncommand_timeout_us = 100000\n"
-        "[subsystems.mechanism]\n"
-        "[subsystems.mechanism.teleop]\n"
-        "defaults = { flag = false, position_m = 0.0, level = 'NONE', "
-        "sample_count = 0, speed_frac = 0.0, "
-        "'inner/mode' = 'OFF', 'inner/offset_m' = 0.0 }\n"
-        "[[subsystems.mechanism.teleop.bindings]]\n"
-        "button = 1\nwhile_held = { flag = true }\n"
-        "[[subsystems.mechanism.teleop.bindings]]\n"
-        "axis = 0\nfield = \"" +
-        field + "\"\nscale = " + scale + "\n[subsystems.teleop]\n";
-    Sim sim = MakeSim(config);
-    auto& mechanism = sim.add<ConsumerNode<schema_test::Mixed>>("mechanism");
-    sim.add<Teleop>("teleop");
-    SimHardware hw{sim};
-    hw.enable();
-    Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick()));
+  const std::string config =
+      "[robot]\nperiod_us = 20000\ncommand_timeout_us = 100000\n"
+      "[subsystems.mechanism]\n"
+      "[subsystems.mechanism.teleop]\n"
+      "defaults = { flag = false, position_m = 0.0, level = 'NONE', "
+      "sample_count = 0, speed_frac = 0.0, "
+      "'inner/mode' = 'OFF', 'inner/offset_m' = 0.0 }\n"
+      "[[subsystems.mechanism.teleop.bindings]]\n"
+      "button = 1\nwhile_held = { flag = true }\n"
+      "[[subsystems.mechanism.teleop.bindings]]\n"
+      "axis = 0\nfield = \"inner/offset_m\"\nscale = 1e40\n"
+      "[subsystems.teleop]\n";
+  Sim sim = MakeSim(config);
+  auto& mechanism = sim.add<ConsumerNode<schema_test::Mixed>>("mechanism");
+  sim.add<Teleop>("teleop");
+  SimHardware hw{sim};
+  hw.enable();
+  Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick()));
 
-    auto push = [&](float axis, std::uint32_t flags = kTeleopEnabled) {
-      Push(hw, sim, DsPacket(flags, MakeStick(axis, 0, 0, 1)));
-    };
-    // Just past the default 0.05 deadband: a small output that fits.
-    constexpr float kSmall = 0.06f;
-    push(kSmall);
-    ASSERT_TRUE(mechanism.seen);
-    EXPECT_TRUE(mechanism.seen->flag());
-    EXPECT_TRUE(std::isfinite(mechanism.seen->position_m()));
-    EXPECT_TRUE(std::isfinite(mechanism.seen->inner().offset_m()));
-    EXPECT_GT(field == "position_m" ? mechanism.seen->position_m()
-                                    : mechanism.seen->inner().offset_m(),
-              0.0);
+  auto push = [&](float axis, std::uint32_t flags = kTeleopEnabled) {
+    Push(hw, sim, DsPacket(flags, MakeStick(axis, 0, 0, 1)));
+  };
+  // Just past the default 0.05 deadband: a small output that fits.
+  constexpr float kSmall = 0.06f;
+  push(kSmall);
+  ASSERT_TRUE(mechanism.seen);
+  EXPECT_TRUE(mechanism.seen->flag());
+  EXPECT_TRUE(std::isfinite(mechanism.seen->position_m()));
+  EXPECT_TRUE(std::isfinite(mechanism.seen->inner().offset_m()));
+  EXPECT_GT(mechanism.seen->inner().offset_m(), 0.0);
 
-    // Float narrowing and double multiplication overflow both fail closed,
-    // even though the button binding is still live.
-    push(4.0f);
-    EXPECT_FALSE(mechanism.seen);
-    push(kSmall);
-    EXPECT_TRUE(mechanism.seen);
-    push(kSmall, ds::kTeleop | ds::kDsAttached);
-    EXPECT_FALSE(mechanism.seen);
-    push(kSmall);
-    EXPECT_FALSE(mechanism.seen);
-    Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick()));
-    push(kSmall);
-    EXPECT_TRUE(mechanism.seen);
-    hw.stop_driver_station();
-    sim.step(150ms);
-    EXPECT_FALSE(mechanism.seen);
+  // Full deflection, 1e40, does not narrow to a float: fail closed, even
+  // though the button binding is still live.
+  push(1.0f);
+  EXPECT_FALSE(mechanism.seen);
+  push(kSmall);
+  EXPECT_TRUE(mechanism.seen);
+  push(kSmall, ds::kTeleop | ds::kDsAttached);
+  EXPECT_FALSE(mechanism.seen);
+  push(kSmall);
+  EXPECT_FALSE(mechanism.seen);
+  Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick()));
+  push(kSmall);
+  EXPECT_TRUE(mechanism.seen);
+  hw.stop_driver_station();
+  sim.step(150ms);
+  EXPECT_FALSE(mechanism.seen);
+}
+
+// REQ-CONTRACT-44: an axis the packet carries past [-1, 1] drives a double
+// field at most at full scale, so the largest finite scale cannot overflow
+// to infinity and the target is sent, not released.
+TEST(TeleopNode, OutOfRangeAxisDrivesAtMostFullScale) {
+  const std::string config =
+      "[robot]\nperiod_us = 20000\ncommand_timeout_us = 100000\n"
+      "[subsystems.mechanism]\n"
+      "[subsystems.mechanism.teleop]\n"
+      "defaults = { flag = false, position_m = 0.0, level = 'NONE', "
+      "sample_count = 0, speed_frac = 0.0, "
+      "'inner/mode' = 'OFF', 'inner/offset_m' = 0.0 }\n"
+      "[[subsystems.mechanism.teleop.bindings]]\n"
+      "axis = 0\nfield = \"position_m\"\nscale = 1e308\n"
+      "[subsystems.teleop]\n";
+  Sim sim = MakeSim(config);
+  auto& mechanism = sim.add<ConsumerNode<schema_test::Mixed>>("mechanism");
+  sim.add<Teleop>("teleop");
+  SimHardware hw{sim};
+  hw.enable();
+  Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick()));
+  for (const float axis : {4.0f, -4.0f}) {
+    Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick(axis)));
+    ASSERT_TRUE(mechanism.seen) << axis;
+    EXPECT_EQ(mechanism.seen->position_m(), std::copysign(1e308, axis));
   }
 }
 
@@ -494,6 +519,7 @@ TEST(TeleopNode, DisabledRobotReleasesItsLanes) {
   EXPECT_EQ(lane_count(), count_after_release);
 }
 
+// REQ-CONTRACT-24
 TEST(TeleopNode, NonTeleopModeReleasesTeleopLane) {
   Sim sim = MakeSim(kRollerToml);
   auto& roller = sim.add<ConsumerNode<control::VelocityTarget>>("roller");
@@ -501,11 +527,29 @@ TEST(TeleopNode, NonTeleopModeReleasesTeleopLane) {
   SimHardware hw{sim};
   hw.enable();
 
-  // Autonomous enabled
+  // Armed and driving in teleop.
+  Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick()));
+  Push(hw, sim, DsPacket(kTeleopEnabled, MakeStick(0, 0, 0, 1)));
+  ASSERT_TRUE(roller.seen.has_value());
+  ASSERT_TRUE(RollerLane(sim).has_value());
+  ASSERT_EQ(RollerLane(sim)->active, 1);
+
+  // Autonomous with the button still held, then neutral (which would arm
+  // an operator producer in a mode that it serves), then pressed again: the
+  // teleop lane itself stays released throughout, whatever the consumer's
+  // policy would select.
   const std::uint32_t kAutoEnabled =
       ds::kEnabled | ds::kAutonomous | ds::kDsAttached;
-  Push(hw, sim, DsPacket(kAutoEnabled, MakeStick(0, 0, 0, 1)));
-  EXPECT_FALSE(roller.seen.has_value());
+  const struct {
+    const char* step;
+    std::uint32_t buttons;
+  } kSteps[] = {{"held", 1}, {"neutral", 0}, {"pressed", 1}};
+  for (const auto& step : kSteps) {
+    SCOPED_TRACE(step.step);
+    Push(hw, sim, DsPacket(kAutoEnabled, MakeStick(0, 0, 0, step.buttons)));
+    ASSERT_TRUE(RollerLane(sim).has_value());
+    EXPECT_EQ(RollerLane(sim)->active, 0);
+  }
 }
 
 // REQ-SAFE-13

@@ -56,6 +56,18 @@ cc_library(
     ],
 )
 
+# The live endpoint check's key and comparison: the launcher's EndpointMismatch
+# and the tests holding a binary's registry row to its --describe share it.
+cc_library(
+    name = "endpoint_key",
+    hdrs = ["endpoint_key.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":names",
+        "//talOS/events:events_core",
+    ],
+)
+
 # The live registry: what is running, and which topics each node publishes and
 # subscribes to. Depends only on the manifest types, so a reader (Studio's
 # bridge, a command-line tool) does not pull in an event loop.
@@ -123,17 +135,68 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "registry_test_support",
+    testonly = True,
+    hdrs = ["registry_test_support.h"],
+    deps = [
+        ":registry",
+        "//talOS/events:events_core",
+        "//talOS/schema:identity",
+        "@googletest//:gtest",
+    ],
+)
+
 cc_test(
     name = "registry_test",
     size = "small",
     srcs = ["registry_test.cc"],
     deps = [
+        ":describe",
         ":names",
         ":registry",
+        ":registry_test_support",
+        "//talOS/events",
+        "//talOS/events:events_core",
+        "//talOS/process",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# The reporter on its own thread in real time (its construction heartbeat,
+# refresh cadence, stop(), what a sample copies into the row, its priority),
+# under a running RealtimeEventLoop: the integration lane (docs/TESTING.md
+# §2), kept out of registry_test.
+cc_test(
+    name = "registry_real_clock_test",
+    size = "small",
+    srcs = ["registry_real_clock_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":names",
+        ":registry",
+        ":registry_test_support",
         ":reporter",
         "//talOS/events",
         "//talOS/events:events_log",
         "//talOS/process",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# The registry across processes (fork, signals, a pid namespace, a child's
+# realtime loop): the integration lane (docs/TESTING.md §2), kept out of
+# registry_test.
+cc_test(
+    name = "registry_process_test",
+    size = "small",
+    srcs = ["registry_process_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":registry",
+        ":registry_test_support",
+        ":reporter",
+        "//talOS/events",
         "//talOS/rtms",
         "//talOS/rtms:wake",
         "@googletest//:gtest_main",

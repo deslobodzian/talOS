@@ -57,6 +57,8 @@ cc_test(
     srcs = ["config_fuzz_test.cc"],
     deps = [
         ":configuration",
+        "//talOS/hardware:codecs",
+        "//talOS/hardware:config",
         "//talOS/protocol:fuzz_corpus",
         "@googletest//:gtest_main",
     ],

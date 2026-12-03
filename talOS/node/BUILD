@@ -23,7 +23,7 @@ cc_library(
 )
 
 # Private header target for node.cc's implementation_deps so talOS/node/access.h
-# never enters downstream robot-node compile sandboxes (ARCH-2 / RULES.md 2).
+# never enters downstream robot-node compile sandboxes (RULES.md 2).
 cc_library(
     name = "access_hdr",
     hdrs = ["access.h"],
@@ -37,7 +37,7 @@ cc_library(
 # The node authoring API: talos::Node, Subscription, Publisher, StateMachine,
 # talos::Run and TALOS_NODE. Generic: no hardware (see //talOS/devices).
 # Internal framework deps stay in implementation_deps so their headers are
-# excluded from downstream robot-node compile sandboxes (ARCH-2 / RULES.md 2).
+# excluded from downstream robot-node compile sandboxes (RULES.md 2).
 cc_library(
     name = "node",
     srcs = ["node.cc"],
@@ -168,6 +168,21 @@ talos_cc_node(
     ],
 )
 
+# A node with an actuator's endpoints, parameters read conditionally and a
+# UDP socket it binds unless described, for the --describe tests.
+talos_cc_node(
+    name = "actuator_node",
+    srcs = ["testdata/actuator_node.cc"],
+    node_name = "actuator_node",
+    visibility = ["//visibility:private"],
+    deps = [
+        ":access",
+        ":test_messages",
+        "//talOS/introspection:describe",
+        "//talOS/process",
+    ],
+)
+
 # A node that prints Node::describing() from its constructor.
 talos_cc_node(
     name = "describing_node",
@@ -195,6 +210,7 @@ cc_test(
     srcs = ["node_binary_test.cc"],
     data = [
         "testdata/robot.toml",
+        ":actuator_node",
         ":blocked_node",
         ":describing_node",
         ":graph_node",
@@ -202,6 +218,7 @@ cc_test(
     ],
     env = {
         "TALOS_TEST_NODE": "$(rlocationpath :test_node)",
+        "TALOS_ACTUATOR_NODE": "$(rlocationpath :actuator_node)",
         "TALOS_BLOCKED_NODE": "$(rlocationpath :blocked_node)",
         "TALOS_DESCRIBING_NODE": "$(rlocationpath :describing_node)",
         "TALOS_GRAPH_NODE": "$(rlocationpath :graph_node)",
@@ -218,6 +235,8 @@ cc_test(
         "//talOS/events:gap_testing",
         "//talOS/events:input_replay",
         "//talOS/introspection:describe",
+        "//talOS/introspection:endpoint_key",
+        "//talOS/introspection:lock_file",
         "//talOS/introspection:names",
         "//talOS/introspection:registry",
         "//talOS/introspection:reporter",
@@ -237,6 +256,31 @@ cc_test(
     env = {"TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)"},
     deps = [
         ":access",
+        ":loop_port",
+        ":node",
+        ":test_messages",
+        ":testing",
+        "//talOS/configuration",
+        "//talOS/events",
+        "//talOS/introspection:describe",
+        "//talOS/memory:shared_memory",
+        "//talOS/process",
+        "//talOS/rtms",
+        "@googletest//:gtest_main",
+        "@rules_cc//cc/runfiles",
+    ],
+)
+
+# A node on the realtime loop and RTMS, on the host's clock: freshness from
+# the slot's publication time and steady-state allocations on the path a live
+# run takes. The integration lane (docs/TESTING.md §2), out of node_test's.
+cc_test(
+    name = "node_real_clock_test",
+    size = "small",
+    srcs = ["node_real_clock_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":access",
         ":allocation_probe",
         ":loop_port",
         ":node",
@@ -245,11 +289,8 @@ cc_test(
         "//talOS/configuration",
         "//talOS/events",
         "//talOS/events:events_log",
-        "//talOS/introspection:describe",
         "//talOS/memory:shared_memory",
-        "//talOS/process",
         "//talOS/rtms",
         "@googletest//:gtest_main",
-        "@rules_cc//cc/runfiles",
     ],
 )

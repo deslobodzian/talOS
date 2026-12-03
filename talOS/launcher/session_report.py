@@ -864,7 +864,7 @@ def controller_link(states, state_source, status_records, status_source):
 
 
 # BridgeStatus UDP socket and incoming State loss counters (REQ-OPS-20,
-# TODO.md RT-17, RT-28), surfaced directly in the report alongside /hw/status.
+# TODO.md RT-28), surfaced directly in the report alongside /hw/status.
 BRIDGE_SOCKET_COUNTERS = (
     "socket_send_failures_count",
     "socket_reopens_count",
@@ -1191,7 +1191,7 @@ def analyze(manifest, records, log_damage=(), output_drops=None,
             # A --config=release bundle's source revision; older manifests lack it.
             "git_revision": git_rev + (" (dirty)" if manifest.get("git_dirty") else ""),
             # Present only when a separate robot repo was stamped against a
-            # talOS git checkout (REPO-4).
+            # talOS git checkout.
             **({"talos_git_revision": talos_revision} if talos_revision else {}),
             # exit_signal is 0 unless a signal killed the node; older manifests lack it.
             "nodes": [{**{k: n.get(k) for k in ("name", "restart_count", "exit_code")},

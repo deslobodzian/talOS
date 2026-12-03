@@ -88,9 +88,9 @@ cc_binary(
 # an 8-core workstation (a smaller host runs it when it has no other test):
 # Bazel then never runs two of them at once, nor much else beside one.
 # Every install copies a bundle as new files, and macOS charges each new
-# file's first exec about 100 ms one file at a time host-wide (MAC-2): three
-# installers at once under a full suite (load about 9) took over 60 s where
-# each alone takes under 30 s.
+# file's first exec about 100 ms one file at a time host-wide
+# (docs/BENCH_RESULTS.md, 2026-11-13): three installers at once under a full
+# suite (load about 9) took over 60 s where each alone takes under 30 s.
 py_library(
     name = "deploy_test_support",
     testonly = True,

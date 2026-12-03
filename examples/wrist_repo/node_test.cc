@@ -43,8 +43,8 @@ std::string Runfile(const char* env) {
   return runfiles->Rlocation(location);
 }
 
-// The node test matrix, docs/TESTING.md §7: the case names are the matrix's,
-// which //tools:check_node_matrix looks for.
+// The node test matrix, docs/TESTING.md §7 in the talos repository: the case
+// names are the matrix's, which talos's //tools:check_node_matrix looks for.
 class WristTest : public ::testing::Test {
  protected:
   using Target = Wrist::Target;
@@ -64,10 +64,14 @@ class WristTest : public ::testing::Test {
       sim.step(20ms);
     }
   }
-  // What the node asked for (the flush sends neutral for an unset motor).
-  Mode Request() const { return hw.motor_request("wrist", "wrist_motor").mode; }
-  // What the gateway applies, after its enable and expiry gates.
-  Mode Applied() const { return hw.applied_motor("wrist", "wrist_motor").mode; }
+  Mode Request() const {
+    // What the node asked for (the flush sends neutral for an unset motor).
+    return hw.motor_request("wrist", "wrist_motor").mode;
+  }
+  Mode Applied() const {
+    // What the gateway applies, after its enable and expiry gates.
+    return hw.applied_motor("wrist", "wrist_motor").mode;
+  }
   State Latest() const {
     const auto state = sim.latest<State>(topics::kState);
     EXPECT_TRUE(state.has_value());
@@ -85,9 +89,9 @@ TEST_F(WristTest, DrivesAtALiveLane) {
   Teleop();
   Hold(30.0, 60ms);
 
-  const auto applied = hw.applied_motor("wrist", "wrist_motor");
-  EXPECT_EQ(applied.mode, Mode::kVelocity);
-  EXPECT_DOUBLE_EQ(applied.demand, 30.0);
+  const auto request = hw.applied_motor("wrist", "wrist_motor");
+  EXPECT_EQ(request.mode, Mode::kVelocity);
+  EXPECT_DOUBLE_EQ(request.demand, 30.0);
   const State state = Latest();
   EXPECT_TRUE(state.enabled());
   EXPECT_DOUBLE_EQ(state.velocity_rps(), 30.0);
@@ -101,7 +105,7 @@ TEST_F(WristTest, DrivesAtALiveLane) {
 TEST_F(WristTest, DisabledRobotGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
-  ASSERT_EQ(Applied(), Mode::kVelocity);
+  ASSERT_EQ(Applied(), Mode::kVelocity);  // driving before the disable
   hw.enable(false);
   Hold(30.0, 60ms);
   EXPECT_EQ(Request(), Mode::kNeutral);
@@ -124,9 +128,10 @@ TEST_F(WristTest, StaleLaneGoesNeutral) {
   EXPECT_FALSE(Latest().enabled());  // state keeps publishing
 }
 
-// Matrix case 4: the node keeps running when its lane is released. The neutral
-// request is the devices flush's (Target::get returns no target: REQ-SAFE-41,
-// proved in talOS/devices), not this node's evidence.
+// REQ-CONTRACT-25: matrix case 4, the node's `state` still published,
+// `enabled` false, once its lane is released. The neutral request is the
+// devices flush's (Target::get returns no target: REQ-SAFE-41, proved in
+// talOS/devices), not this node's evidence.
 TEST_F(WristTest, ReleasedLaneGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
@@ -135,6 +140,9 @@ TEST_F(WristTest, ReleasedLaneGoesNeutral) {
   ReleaseTarget<Target>(sim, "wrist", "teleop");
   sim.step(40ms);
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  // The node's own evidence: it stopped driving the moment the lane went.
+  EXPECT_FALSE(Latest().enabled());
 }
 
 // REQ-CONTRACT-25: matrix case 5, the node's `state` published, `enabled`
@@ -148,9 +156,10 @@ TEST_F(WristTest, NeverSentGoesNeutral) {
   EXPECT_FALSE(Latest().enabled());
 }
 
-// Matrix case 6: the node keeps running once the Driver Station view is stale.
-// The neutral request is the devices flush's (Target::get returns no
-// target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
+// REQ-CONTRACT-25: matrix case 6, the node's `state` still published,
+// `enabled` false, once the Driver Station view is stale. The neutral request
+// is the devices flush's (Target::get returns no target: REQ-SAFE-41, proved
+// in talOS/devices), not this node's evidence.
 TEST_F(WristTest, DriverStationLossGoesNeutral) {
   Teleop();
   Hold(30.0, 40ms);
@@ -159,52 +168,33 @@ TEST_F(WristTest, DriverStationLossGoesNeutral) {
   hw.stop_driver_station();  // the bridge stops forwarding DS packets
   Hold(30.0, 160ms);         // past command_timeout_us: the DS is stale
   EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  // The node's own evidence: it does not keep driving on its last target.
+  EXPECT_FALSE(Latest().enabled());
 }
 
-// REQ-CONTRACT-25: testdata/robot.toml's wrist plus a neighbor motor that
-// stays connected, so losing the wrist's motor is one device lost, as on a
-// robot, which only the node's own feedback gate stops (losing every motor
-// is the gateway's fault, which disables the robot).
-TEST(WristFeedback, DisconnectedFeedbackGoesNeutral) {
-  Sim sim = Sim::FromToml(R"(
-[robot]
-period_us = 20000
-command_timeout_us = 100000
-
-[subsystems.wrist.motors.wrist_motor]
-type = "TalonFX"
-can_id = 1
-
-[subsystems.neighbor.motors.wheel]
-type = "TalonFX"
-can_id = 2
-)");
-  sim.add<Wrist>("wrist");
-  SimHardware hw{sim};
-  hw.enable();
-  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
-  sim.step(10ms);
-  const auto hold = [&](std::chrono::milliseconds duration) {
-    for (auto t = 0ms; t < duration; t += 20ms) {
-      PublishTarget(sim, "wrist", "teleop", Wrist::Target{30.0});
-      sim.step(20ms);
-    }
-  };
-  hold(40ms);
-  ASSERT_EQ(hw.motor_request("wrist", "wrist_motor").mode, Mode::kVelocity);
+// REQ-CONTRACT-25
+TEST_F(WristTest, DisconnectedFeedbackGoesNeutral) {
+  Teleop();
+  Hold(30.0, 40ms);
+  ASSERT_EQ(Request(), Mode::kVelocity);
 
   hw.set_connected("wrist", "wrist_motor", false);
-  hold(40ms);
+  Hold(30.0, 40ms);
+  // The neighbor's motor keeps the robot enabled (testdata/robot.toml), so
+  // the node's own feedback gate is what stops it.
   ASSERT_TRUE(talos::robot_enabled(sim.node("wrist")));
-  EXPECT_EQ(hw.motor_request("wrist", "wrist_motor").mode, Mode::kNeutral);
-  EXPECT_EQ(hw.applied_motor("wrist", "wrist_motor").mode, Mode::kNeutral);
-  const auto state = sim.latest<Wrist::State>(topics::kState);
-  ASSERT_TRUE(state.has_value());
-  EXPECT_FALSE(state->connected());
-  EXPECT_FALSE(state->enabled());
+  EXPECT_EQ(Request(), Mode::kNeutral);
+  EXPECT_EQ(Applied(), Mode::kNeutral);
+  const State state = Latest();
+  EXPECT_FALSE(state.connected());
+  EXPECT_FALSE(state.enabled());
 }
 
-// REQ-SAFE-04
+// REQ-SAFE-04: NaN and either infinity, each sent while driving, go neutral.
+// The flush neutralizes a non-finite demand of any node, so `enabled` false
+// is what shows this node refused it (a check for NaN alone would not), and
+// the state it publishes stays finite.
 TEST_F(WristTest, NonFiniteDemandGoesNeutral) {
   Teleop();
   for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
@@ -212,7 +202,7 @@ TEST_F(WristTest, NonFiniteDemandGoesNeutral) {
                            -std::numeric_limits<double>::infinity()}) {
     SCOPED_TRACE(bad);
     Hold(30.0, 40ms);
-    ASSERT_EQ(Applied(), Mode::kVelocity);
+    ASSERT_EQ(Applied(), Mode::kVelocity);  // driving before the bad demand
     Hold(bad, 40ms);
     EXPECT_EQ(Request(), Mode::kNeutral);
     EXPECT_EQ(Applied(), Mode::kNeutral);

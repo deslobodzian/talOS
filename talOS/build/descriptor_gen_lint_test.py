@@ -625,13 +625,14 @@ class TalosBundleManifestGateContractTest(unittest.TestCase):
                 executable=launcher_exec, repo_mapping_manifest=None)
 
             config_file = types.SimpleNamespace(
-                path="bot/robot.toml", short_path="bot/robot.toml")
+                path="bot/robot.toml", short_path="bot/robot.toml",
+                is_source=True)
             manifest_file = types.SimpleNamespace(
                 path="bot/robot_manifest.bzl",
                 short_path="bot/robot_manifest.bzl")
             sub_file = types.SimpleNamespace(
                 path="bot/subsystems/intake.toml",
-                short_path="bot/subsystems/intake.toml")
+                short_path="bot/subsystems/intake.toml", is_source=True)
 
             ctx = types.SimpleNamespace(
                 label=types.SimpleNamespace(name="bot_bundle"),

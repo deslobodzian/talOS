@@ -1,9 +1,9 @@
 """Tests for tools/prepush.sh with a stub `bazel`, so nothing builds.
 
-REQ-DEV-25: CI tests with every tracked file read-only, and a test that
-rewrote a copy of a source passed on the workstation and failed in CI. The
-pre-push command must test a clean worktree of the commit under CI's
-read-only step, leave the checkout as it was, and fail naming the step.
+CI tests with every tracked file read-only, and a test that rewrote a copy of
+a source passed on the workstation and failed in CI. The pre-push command
+must test a clean worktree of the commit under CI's read-only step, leave the
+checkout as it was, and fail naming the step.
 
 prepush.sh runs against a throwaway repository built here, with TMPDIR in
 the test's own directory, so the worktree it makes is the test's to inspect.
@@ -14,6 +14,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -61,13 +62,28 @@ class PrepushTest(unittest.TestCase):
             '[ "$1" = "${STUB_FAIL:-}" ] && { echo "stub: $1 failed"; exit 1; }\n'
             "exit 0\n",
             0o755)
+        # The host's `python3`, as anything prepush or a tool it calls
+        # starts by that name finds it: each run is recorded in
+        # STUB_HOST_PYTHON_LOG, then handed to this test's own interpreter,
+        # so no case depends on the host's (macOS's is 3.9, without
+        # tomllib).
+        put(os.path.join(cls._bin_dir, "python3"),
+            "#!/bin/sh\n"
+            'echo "$*" >> "$STUB_HOST_PYTHON_LOG"\n'
+            f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+            0o755)
         # The network-namespace probe: STUB_NETNS=no refuses it.
         put(os.path.join(cls._bin_dir, "unshare"),
             '#!/bin/sh\n[ "${STUB_NETNS:-yes}" = yes ]\n', 0o755)
-        # pnpm: records each run; STUB_PNPM_INSTALL=fail fails an install.
+        # pnpm: records each run; STUB_PNPM_INSTALL=fail fails an install,
+        # and a build appends to the file STUB_PNPM_TOUCH names (relative to
+        # studio/), as a build regenerating a tracked file would.
         put(os.path.join(cls._bin_dir, "pnpm"),
             '#!/bin/sh\necho "$*" >> "$STUB_PNPM_LOG"\n'
             '[ "$1" = install ] && [ "${STUB_PNPM_INSTALL:-}" = fail ] && exit 1\n'
+            'if [ "$1" = build ] && [ -n "${STUB_PNPM_TOUCH:-}" ]; then\n'
+            '  chmod u+w "$STUB_PNPM_TOUCH" && echo changed >> "$STUB_PNPM_TOUCH"\n'
+            'fi\n'
             "exit 0\n",
             0o755)
 
@@ -82,6 +98,11 @@ class PrepushTest(unittest.TestCase):
         # STUB_FULL_LOG (full_calls()).
         put(os.path.join(cls._template_repo, "tools", "source_lints.sh"),
             "#!/bin/sh\nexit 0\n", 0o755)
+        # The real commissioning check, which prepush runs itself when no
+        # base reaches source_lints.sh.
+        shutil.copy(r.Rlocation("_main/tools/check_commissioning.py"),
+                    os.path.join(cls._template_repo, "tools",
+                                 "check_commissioning.py"))
         # format.sh and tidy.sh record their working directory, whether the
         # tracked file is writable there, and their arguments in
         # STUB_CLANG_LOG; STUB_FORMAT and STUB_TIDY are their exit codes,
@@ -139,6 +160,7 @@ class PrepushTest(unittest.TestCase):
         self.pnpm_log = os.path.join(self.tmp, "pnpm_calls")
         self.full_log = os.path.join(self.tmp, "full_calls")
         self.clang_log = os.path.join(self.tmp, "clang_calls")
+        self.host_python_log = os.path.join(self.tmp, "host_python_calls")
 
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith("GIT_")
@@ -151,7 +173,11 @@ class PrepushTest(unittest.TestCase):
             GIT_COMMITTER_EMAIL="t@example.com",
             STUB_BAZEL_LOG=self.log, STUB_OUT_PATH=self.out_path,
             STUB_BUILT=self.built, STUB_PNPM_LOG=self.pnpm_log,
-            STUB_CLANG_LOG=self.clang_log, STUB_FULL_LOG=self.full_log)
+            STUB_CLANG_LOG=self.clang_log, STUB_FULL_LOG=self.full_log,
+            STUB_HOST_PYTHON_LOG=self.host_python_log,
+            # prepush's Python tools run under the interpreter Bazel gave
+            # this test, as source_lints_test's lints do.
+            TALOS_PYTHON=sys.executable)
 
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.repo, env=self.env,
@@ -226,6 +252,47 @@ class PrepushTest(unittest.TestCase):
         self.git("add", "tools")
         self.git("commit", "-qm", "sanitizer lane")
 
+    def push_origin_main(self, ref):
+        """Points origin/main, in a bare remote made on first use, at ref.
+
+        A test not about a missing origin/main starts with it, as a clone
+        does: with no remote-tracking branch of origin, prepush's commissioning
+        step cannot tell which commits are new and fails."""
+        self.push_origin(ref, "main")
+
+    def push_fork_main(self, ref):
+        """Points origin/fork_main, a branch of origin other than main (a
+        fork's clone, whose origin has no main), at ref: no origin/main,
+        and still the commits on no branch of origin are known."""
+        self.push_origin(ref, "fork_main")
+
+    def push_origin(self, ref, branch):
+        """Points origin/<branch>, in a bare remote made on first use, at
+        ref."""
+        remote = os.path.join(self.tmp, "remote.git")
+        if not os.path.exists(remote):
+            self.git("init", "-q", "--bare", remote)
+            self.git("remote", "add", "origin", remote)
+        self.git("push", "-q", "-f", "origin", f"{ref}:refs/heads/{branch}")
+        self.git("fetch", "-q", "origin")
+
+    def push_upstream(self, branch, ref="HEAD"):
+        """Pushes ref to origin's branch and makes origin/<branch> the
+        checked-out branch's upstream."""
+        self.push_origin(ref, branch)
+        self.git("branch", f"--set-upstream-to=origin/{branch}")
+
+    def push_peer(self, branch):
+        """Pushes HEAD to branch of `mac`, a peer's remote (not origin),
+        and makes mac/<branch> the checked branch's upstream."""
+        remote = os.path.join(self.tmp, "mac.git")
+        if not os.path.exists(remote):
+            self.git("init", "-q", "--bare", remote)
+            self.git("remote", "add", "mac", remote)
+        self.git("push", "-q", "-f", "mac", f"HEAD:refs/heads/{branch}")
+        self.git("fetch", "-q", "mac")
+        self.git("branch", f"--set-upstream-to=mac/{branch}")
+
     def full_calls(self):
         """The runs the rio and lane stubs recorded since the last call."""
         if not os.path.exists(self.full_log):
@@ -240,6 +307,16 @@ class PrepushTest(unittest.TestCase):
                 for line in self.git("worktree", "list", "--porcelain")
                 .splitlines() if line.startswith("worktree ")]
 
+    def assert_reported(self, out, step, status, *tokens):
+        """The run reported `step` with `status` on one line that names each
+        of `tokens`: what a reader acts on, not the sentence around it."""
+        lines = [line for line in out.splitlines()
+                 if line.startswith(f"prepush: {step} {status}")]
+        self.assertTrue(lines, f"no 'prepush: {step} {status}' line:\n{out}")
+        for token in tokens:
+            self.assertTrue(any(token in line for line in lines),
+                            f"{token!r} not in {lines}")
+
     def assert_cleaned_up(self):
         self.assertEqual(os.listdir(self.tmpdir),
                          [n for n in os.listdir(self.tmpdir)
@@ -250,6 +327,7 @@ class PrepushTest(unittest.TestCase):
 
     # REQ-DEV-25
     def test_builds_and_tests_a_read_only_worktree_then_removes_it(self):
+        self.push_origin_main("HEAD")
         status, out, calls = self.prepush()
         self.assertEqual(status, 0, out)
         steps = {args.split()[0]: (cwd, mode, args) for cwd, mode, args in calls}
@@ -273,6 +351,7 @@ class PrepushTest(unittest.TestCase):
 
     # REQ-DEV-32: a contributor without the robot repository is unaffected.
     def test_robot_repository_is_skipped_without_its_variable(self):
+        self.push_origin_main("HEAD")
         code, out, _ = self.prepush()
         self.assertEqual(code, 0, out)
         self.assertIn(
@@ -283,17 +362,71 @@ class PrepushTest(unittest.TestCase):
     # passes it, the run fails the step rather than skipping it or checking
     # the directory prepush was started in.
     def test_robot_repository_set_empty_fails_the_step(self):
+        self.push_origin_main("HEAD")
         code, out, _ = self.prepush(TALOS_ROBOT_REPOSITORY="")
         self.assertEqual(code, 1, out)
-        self.assertIn("prepush: robot-repository FAILED (TALOS_ROBOT_REPOSITORY"
-                      " names no robot repository: '' is not a directory)",
-                      out)
+        self.assert_reported(out, "robot-repository", "FAILED",
+                             "TALOS_ROBOT_REPOSITORY", "''")
         self.assertNotIn("prepush: robot-repository skipped", out)
         self.assertIn("prepush: test ok", out)
         self.assert_cleaned_up()
 
+    # REQ-DEV-32: set to a directory, the run checks that robot repository
+    # with the commit's own tools/check_robot_repository.sh (its build and
+    # test in a copy, against the worktree's talOS) and fails the step when
+    # the check refuses it: a repository whose MODULE.bazel has no
+    # bazel_dep(name = "talos") would never read this talOS.
+    def test_robot_repository_directory_runs_its_check(self):
+        self.push_origin_main("HEAD")
+        r = runfiles.Create()
+        for name in ("check_robot_repository.sh", "check_copy_lock.sh"):
+            shutil.copy(r.Rlocation(f"_main/tools/{name}"),
+                        os.path.join(self.repo, "tools", name))
+        self.git("add", "tools")
+        self.git("commit", "-qm", "robot check")
+        robot = os.path.join(self.tmp, "robot")
+        copy = os.path.join(self.tmpdir, f"talos-robot-check-{os.getuid()}")
+        for depends in (True, False):
+            with self.subTest(depends_on_talos=depends):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                shutil.rmtree(robot, ignore_errors=True)
+                put(os.path.join(robot, "MODULE.bazel"),
+                    'module(name = "robot")\n' +
+                    ('bazel_dep(name = "talos", version = "0.0.0")\n'
+                     if depends else ""))
+                put(os.path.join(robot, "BUILD"), "")
+                for args in (["init", "-q"], ["add", "."],
+                             ["commit", "-qm", "robot"]):
+                    subprocess.run(["git", *args], cwd=robot, env=self.env,
+                                   capture_output=True, check=True)
+                code, out, calls = self.prepush(TALOS_ROBOT_REPOSITORY=robot)
+                robot_calls = [args.split() for cwd, _, args in calls
+                               if cwd == copy]
+                if depends:
+                    self.assertEqual(code, 0, out)
+                    self.assertRegex(out, r"prepush: robot-repository ok ")
+                    self.assertEqual(
+                        [c[0] for c in robot_calls],
+                        ["build", "test", "shutdown"], out)
+                    for c in robot_calls[:2]:
+                        self.assertEqual(c[-1], "//...", out)
+                        self.assertIn("--nocache_test_results", c, out)
+                        self.assertTrue(
+                            c[1].startswith("--override_module=talos="
+                                            + self.tmpdir + os.sep), c)
+                else:
+                    self.assertEqual(code, 1, out)
+                    self.assertIn("prepush: robot-repository FAILED", out)
+                    self.assertIn(
+                        "has no bazel_dep(name = \"talos\")", out)
+                    self.assertEqual(robot_calls, [], out)
+                self.assertIn("prepush: test ok", out)
+                self.assert_cleaned_up()
+
     # REQ-DEV-25
     def test_a_failing_step_fails_the_run_naming_it(self):
+        self.push_origin_main("HEAD")
         put(os.path.join(self.built, "y.d"),
             "y.o: y.cc /usr/include/toml++/toml.hpp\n")
         status, out, _ = self.prepush(STUB_FAIL="test")
@@ -308,6 +441,7 @@ class PrepushTest(unittest.TestCase):
     def test_a_failing_source_lint_fails_the_run(self):
         # CI's lint job runs tools/source_lints.sh; a pushed commit whose
         # lint failed there passed a prepush that never ran it.
+        self.push_origin_main("HEAD")
         path = "tools/source_lints.sh"
         put(os.path.join(self.repo, path),
             '#!/bin/sh\n[ -w src/a.txt ] && echo "lint: writable"\n'
@@ -363,25 +497,134 @@ class PrepushTest(unittest.TestCase):
             self.assertIn("prepush: test ok", out)
         self.assert_cleaned_up()
 
+    # REQ-DEV-25: with no origin/main and no upstream there is no branch
+    # diff, so format and tidy check every file.
+    def test_format_and_tidy_check_every_file_without_a_base(self):
+        self.push_fork_main("HEAD")
+        status, out, _ = self.prepush()
+        self.assertEqual(status, 0, out)
+        ran = {args.split()[0]: args.split()[1:]
+               for _, _, args in self.clang_calls()}
+        self.assertEqual(ran["format"], ["--check", "--all"], out)
+        self.assertEqual(ran["tidy"], ["--all"], out)
+
+    # REQ-DEV-33, RULES.md 4: a clone with no origin/main and no upstream
+    # (a fork's origin without main, a detached worktree) gives
+    # source_lints.sh no base, so its commissioning lint does not run;
+    # prepush itself judges the commits on no branch of origin, and with
+    # no remote-tracking branch of origin fails naming why.
+    def test_commissioning_is_judged_without_origin_main_or_upstream(self):
+        config = "bench/main_processor/configuration/robot.toml"
+        self.commit(config, "[robot]\ncommissioned = false")
+        status, out, _ = self.prepush()
+        self.assertEqual(status, 1, out)
+        self.assertIn("prepush: commissioning FAILED", out)
+        self.assertIn("no remote-tracking branch of origin", out)
+
+        # The config is on the fork's branch; a clean commit after it
+        # passes.
+        self.push_fork_main("HEAD")
+        self.commit("docs/a.md", "docs")
+        status, out, _ = self.prepush()
+        self.assertEqual(status, 0, out)
+        self.assertIn("prepush: commissioning ok", out)
+
+        self.commit(config, "[robot]\ncommissioned = true")
+        status, out, _ = self.prepush()
+        self.assertEqual(status, 1, out)
+        self.assertIn("prepush: commissioning FAILED", out)
+        self.assertIn(f"{config}: changes commissioned at robot.commissioned "
+                      "from false to true", out)
+        self.assertIn("prepush: test ok", out)
+        self.assert_cleaned_up()
+
+    # REQ-DEV-33, RULES.md 4: a branch whose upstream is a peer's remote
+    # (one that has met no CI) is judged as one with no upstream: only a
+    # branch of origin excuses a commit, and with no remote-tracking branch
+    # of origin the step fails rather than being skipped.
+    def test_a_commit_only_a_peer_remote_holds_is_judged(self):
+        self.add_gradlew()
+        config = "bench/main_processor/configuration/robot.toml"
+        self.commit(config, "[robot]\ncommissioned = false")
+        self.push_peer("feature")
+        status, out, _ = self.prepush()
+        self.assertEqual(status, 1, out)
+        self.assertIn("prepush: commissioning FAILED", out)
+        self.assertIn("no remote-tracking branch of origin", out)
+
+        self.push_fork_main("HEAD")
+        self.commit(config, "[robot]\ncommissioned = true")
+        self.push_peer("feature")
+        status, out, _ = self.prepush("--skip-studio")
+        self.assertEqual(status, 1, out)
+        self.assertIn("prepush: commissioning FAILED", out)
+        self.assertIn(f"{config}: changes commissioned at robot.commissioned "
+                      "from false to true", out)
+        ran = {args.split()[0]: args.split()[1:]
+               for _, _, args in self.clang_calls()}
+        self.assertEqual(ran["format"], ["--check", "--all"], out)
+        # The peer's branch holds every commit, and still the optional
+        # steps run as for a branch with no upstream.
+        self.assertTrue(self.gradle_ran(), out)
+        self.assert_cleaned_up()
+
+    # REQ-DEV-33, RULES.md 4: the commissioning step runs under
+    # $TALOS_PYTHON when set, else `python3`, as the source lints do; an
+    # interpreter that cannot run the check (one older than 3.11, as
+    # macOS's python3) fails the step and the run, never skips it.
+    def test_commissioning_runs_under_talos_python_and_fails_closed(self):
+        self.push_fork_main("HEAD")
+        too_old = os.path.join(self.tmp, "old_python")
+        put(too_old,
+            "#!/bin/sh\n"
+            'case "$1" in *check_commissioning.py)\n'
+            '  echo "check_commissioning: needs Python 3.11 or later'
+            ' (tomllib)" >&2; exit 2;;\n'
+            "esac\n"
+            f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+            0o755)
+        status, out, _ = self.prepush(TALOS_PYTHON=too_old)
+        self.assertEqual(status, 1, out)
+        self.assertIn("prepush: commissioning FAILED", out)
+        self.assertIn("needs Python 3.11 or later", out)
+        self.assertFalse(os.path.exists(self.host_python_log), out)
+        self.assert_cleaned_up()
+
+        env = dict(self.env)
+        del env["TALOS_PYTHON"]
+        proc = subprocess.run(
+            ["bash", self.script, "--skip-gradle", "--skip-studio"],
+            cwd=self.repo, env=env, capture_output=True, text=True,
+            timeout=60)
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("prepush: commissioning ok", out)
+        with open(self.host_python_log, encoding="utf-8") as f:
+            self.assertIn("tools/check_commissioning.py --unpushed",
+                          f.read(), out)
+
     # REQ-DEV-25: tidy.sh cannot run where clang 18 cannot parse the host's
     # standard library (exit 3); prepush says so instead of nothing, and
     # findings fail the run.
     def test_tidy_findings_fail_and_a_host_it_cannot_run_on_is_named(self):
+        self.push_origin_main("HEAD")
         status, out, _ = self.prepush(STUB_TIDY="3")
         self.assertEqual(status, 0, out)
-        self.assertIn("prepush: tidy NOT RUN (clang 18 cannot parse this "
-                      "host's C++ standard library)", out)
+        self.assert_reported(out, "tidy", "NOT RUN", "clang 18")
 
-        status, out, _ = self.prepush(STUB_TIDY="1")
-        self.assertEqual(status, 1, out)
-        self.assertIn("prepush: tidy FAILED", out)
-        self.assertIn("stub: tidy exited 1", out)
+        # Findings (1), and a tool error such as a compilation database
+        # bazel failed to make (2), fail the run.
+        for code in ("1", "2"):
+            status, out, _ = self.prepush(STUB_TIDY=code)
+            self.assertEqual(status, 1, out)
+            self.assertIn("prepush: tidy FAILED", out)
+            self.assertIn(f"stub: tidy exited {code}", out)
 
         # Tidy reads the build's generated headers.
         self.clang_calls()
         status, out, _ = self.prepush(STUB_FAIL="build")
         self.assertEqual(status, 1, out)
-        self.assertIn("prepush: tidy SKIPPED (the build failed)", out)
+        self.assert_reported(out, "tidy", "SKIPPED", "build failed")
         self.assertEqual([a.split()[0] for _, _, a in self.clang_calls()],
                          ["format"], out)
         self.assert_cleaned_up()
@@ -390,6 +633,7 @@ class PrepushTest(unittest.TestCase):
     def test_host_includes_reads_only_this_builds_depfiles(self):
         # A `.d` file an earlier run left in the reused output base, for a
         # target this commit no longer has.
+        self.push_origin_main("HEAD")
         put(os.path.join(self.out_path, "gone.d"),
             "gone.o: gone.cc /usr/include/toml++/toml.hpp\n")
         status, out, _ = self.prepush()
@@ -401,6 +645,7 @@ class PrepushTest(unittest.TestCase):
     def test_tests_require_network_namespaces_where_the_host_allows(self):
         # CI's Linux job allows them and sets TALOS_REQUIRE_NETNS=1, so
         # udp_address_change_test fails rather than skips there.
+        self.push_origin_main("HEAD")
         require = "--test_env=TALOS_REQUIRE_NETNS=1"
         for netns, required in (("yes", True), ("no", False)):
             if os.path.exists(self.log):
@@ -414,8 +659,7 @@ class PrepushTest(unittest.TestCase):
     # REQ-DEV-25
     def test_studio_does_not_use_modules_installed_for_another_lockfile(self):
         put(os.path.join(self.repo, "studio", "node_modules", "m"), "\n")
-        self.git("branch", "pushed")
-        self.git("branch", "--set-upstream-to=pushed")
+        self.push_upstream("pushed")
         self.commit("studio/pnpm-lock.yaml", "lockfile")
         status, out, _ = self.prepush("--skip-gradle",
                                       STUB_PNPM_INSTALL="fail")
@@ -429,6 +673,7 @@ class PrepushTest(unittest.TestCase):
     # pnpm-lock.yaml, and refuses stale node_modules whose recorded lockfile
     # differs.
     def test_studio_reuses_modules_only_when_recorded_lockfile_matches(self):
+        self.push_origin_main("HEAD")
         self.commit("studio/pnpm-lock.yaml", "lockfile-v1")
         put(os.path.join(self.repo, "studio", "node_modules", ".pnpm",
                          "lock.yaml"), "lockfile-v1\n")
@@ -452,6 +697,22 @@ class PrepushTest(unittest.TestCase):
         with open(self.pnpm_log, encoding="utf-8") as f:
             self.assertEqual([line.split()[0] for line in f], ["install"])
 
+    # REQ-DEV-25: a Studio step that rewrites a tracked file (generated
+    # bindings, the lockfile) fails the run naming the file: CI checks out
+    # the commit, not what the step left.
+    def test_a_studio_step_that_changes_the_checkout_fails_the_run(self):
+        self.push_origin_main("HEAD")
+        self.commit("studio/pnpm-lock.yaml", "lockfile-v1")
+        put(os.path.join(self.repo, "studio", "node_modules", ".pnpm",
+                         "lock.yaml"), "lockfile-v1\n")
+        status, out, _ = self.prepush("--skip-gradle",
+                                      STUB_PNPM_TOUCH="pnpm-lock.yaml")
+        self.assertEqual(status, 1, out)
+        self.assertIn("prepush: studio-build ok", out)
+        self.assertIn("prepush: checkout-unchanged FAILED", out)
+        self.assertIn("  |  M studio/pnpm-lock.yaml", out)
+        self.assert_cleaned_up()
+
     # REQ-DEV-25: an unpushed branch with no upstream falls back to the merge
     # base with origin/main for optional steps, and still runs everything when
     # origin/main is absent.
@@ -462,6 +723,7 @@ class PrepushTest(unittest.TestCase):
                          "lock.yaml"), "lockfile-v1\n")
 
         # Neither upstream nor origin/main: every optional step runs.
+        self.push_fork_main("HEAD")
         self.commit("docs/before_remote.md", "docs before remote")
         status, out, _ = self.prepush("--ref", "HEAD",
                                       STUB_PNPM_INSTALL="fail")
@@ -475,21 +737,15 @@ class PrepushTest(unittest.TestCase):
 
         # With origin/main present and no upstream, a doc-only change skips
         # gradle, rio-in-the-loop and studio.
-        remote = os.path.join(self.tmp, "remote.git")
-        self.git("init", "-q", "--bare", remote)
-        self.git("remote", "add", "origin", remote)
-        self.git("push", "-q", "origin", "HEAD:refs/heads/main")
-        self.git("fetch", "-q", "origin")
+        self.push_origin_main("HEAD")
         self.commit("docs/only_docs.md", "docs only")
         status, out, _ = self.prepush("--ref", "HEAD")
         self.assertEqual(status, 0, out)
         self.assertFalse(self.gradle_ran(), out)
         self.assertEqual(self.full_calls(), [], out)
         self.assertFalse(os.path.exists(self.pnpm_log), out)
-        self.assertIn("gradle not needed (nothing under controller_processor/ "
-                      "talOS/ since origin/main)", out)
-        self.assertIn("studio not needed (nothing under studio/ since "
-                      "origin/main)", out)
+        self.assert_reported(out, "gradle", "not needed")
+        self.assert_reported(out, "studio", "not needed")
 
         # Touching talOS/ runs gradle and rio-in-the-loop, still skips studio.
         self.commit("talOS/x.h", "talos header")
@@ -515,14 +771,13 @@ class PrepushTest(unittest.TestCase):
         # build.gradle compiles talOS/driver_station/driver_station.cc and
         # takes headers from all of talOS/.
         self.add_gradlew()
-        self.git("branch", "pushed")
-        self.git("branch", "--set-upstream-to=pushed")
+        self.push_upstream("pushed")
         self.commit("talOS/driver_station/x.h", "driver station")
         status, out, _ = self.prepush("--skip-studio")
         self.assertEqual(status, 0, out)
         self.assertTrue(self.gradle_ran(), out)
 
-        self.git("branch", "-f", "pushed", "HEAD")
+        self.push_origin("HEAD", "pushed")
         self.commit("docs/x.md", "docs")
         status, out, _ = self.prepush("--skip-studio")
         self.assertEqual(status, 0, out)
@@ -533,8 +788,7 @@ class PrepushTest(unittest.TestCase):
         # A RoboRIO-in-the-loop scenario broken by an unpushed change was
         # seen only in CI's job, after the push.
         self.add_gradlew()
-        self.git("branch", "pushed")
-        self.git("branch", "--set-upstream-to=pushed")
+        self.push_upstream("pushed")
         self.commit("talOS/bridge/x.h", "bridge")
         status, out, _ = self.prepush("--skip-studio")
         self.assertEqual(status, 0, out)
@@ -547,7 +801,7 @@ class PrepushTest(unittest.TestCase):
         self.assertTrue(args[2].startswith(self.tmpdir + os.sep), args)
         self.assertIn("prepush: rio-in-the-loop ok", out)
 
-        self.git("branch", "-f", "pushed", "HEAD")
+        self.push_origin("HEAD", "pushed")
         self.commit("docs/x.md", "docs")
         status, out, _ = self.prepush("--skip-studio")
         self.assertEqual(status, 0, out)
@@ -555,7 +809,7 @@ class PrepushTest(unittest.TestCase):
 
         # Anything the scenario's binaries are built from, not only the
         # packages on its command path.
-        self.git("branch", "-f", "pushed", "HEAD")
+        self.push_origin("HEAD", "pushed")
         self.commit("talOS/events/x.h", "events")
         status, out, _ = self.prepush("--skip-studio")
         self.assertEqual(status, 0, out)
@@ -564,8 +818,7 @@ class PrepushTest(unittest.TestCase):
     # REQ-DEV-25
     def test_full_runs_rio_in_the_loop_the_sanitizer_lanes_and_a_soak(self):
         self.add_sanitizer_lane()
-        self.git("branch", "pushed")
-        self.git("branch", "--set-upstream-to=pushed")
+        self.push_upstream("pushed")
         self.commit("docs/x.md", "docs")
         status, out, calls = self.prepush("--full", "--skip-studio")
         self.assertEqual(status, 0, out)
@@ -582,6 +835,7 @@ class PrepushTest(unittest.TestCase):
 
     # REQ-DEV-25
     def test_full_fails_naming_a_failed_lane_and_skips_lanes_after_a_failed_build(self):
+        self.push_origin_main("HEAD")
         self.add_sanitizer_lane()
         status, out, _ = self.prepush("--full", "--skip-studio",
                                       STUB_LANE_FAIL="tsan")
@@ -608,13 +862,9 @@ class PrepushTest(unittest.TestCase):
         # 110 commits passed the default steps and were red in CI on a
         # sanitizer lane and the RoboRIO-in-the-loop job.
         self.add_sanitizer_lane()
-        # What is already on a remote, for the count without an upstream.
-        remote = os.path.join(self.tmp, "remote.git")
-        self.git("init", "-q", "--bare", remote)
-        self.git("remote", "add", "origin", remote)
-        self.git("push", "-q", "origin", "HEAD:refs/heads/main")
-        self.git("branch", "pushed")
-        self.git("branch", "--set-upstream-to=pushed")
+        # What is already on origin, for the count without an upstream.
+        self.push_origin_main("HEAD")
+        self.push_upstream("pushed")
         self.commit_many([(f"docs/{i}.md", f"docs {i}") for i in range(20)])
         status, out, _ = self.prepush()
         self.assertEqual(status, 0, out)
@@ -623,24 +873,33 @@ class PrepushTest(unittest.TestCase):
         self.commit("docs/20.md", "docs 20")
         status, out, _ = self.prepush()
         self.assertEqual(status, 1, out)
-        self.assertIn("prepush: full SKIPPED (21 commits since pushed", out)
+        self.assert_reported(out, "full", "SKIPPED", "21 commits",
+                             "since origin/pushed", "--full")
         self.assertIn("prepush: test ok", out)
 
         status, out, _ = self.prepush("--full", "--skip-studio")
         self.assertEqual(status, 0, out)
 
-        # A new branch: the commits on no remote-tracking branch.
+        # A new branch: the commits on no branch of origin.
         self.git("branch", "--unset-upstream")
         status, out, _ = self.prepush()
         self.assertEqual(status, 1, out)
-        self.assertIn("prepush: full SKIPPED (21 commits on no "
-                      "remote-tracking branch", out)
-        self.assertIn("set an upstream or pass --full", out)
+        self.assert_reported(out, "full", "SKIPPED", "21 commits",
+                             "no branch of origin", "upstream", "--full")
+
+        # Pushed first to a peer's remote, they are still on no branch of
+        # origin: a peer upstream does not lift --full.
+        self.push_peer("feature")
+        status, out, _ = self.prepush()
+        self.assertEqual(status, 1, out)
+        self.assert_reported(out, "full", "SKIPPED", "21 commits",
+                             "no branch of origin", "--full")
 
     # REQ-DEV-25
     def test_a_missing_tool_fails_the_run_unless_the_commit_predates_it(self):
         # A commit that deletes a tool prepush runs must not pass with the
         # step unrun. The fixture has no tools/sanitizer_lane.sh.
+        self.push_fork_main("HEAD")
         self.add_gradlew()
         old = self.git("rev-parse", "HEAD").strip()
         status, out, _ = self.prepush("--full", "--skip-studio")
@@ -649,8 +908,16 @@ class PrepushTest(unittest.TestCase):
             self.assertIn(f"prepush: {lane} SKIPPED (this commit has no "
                           "tools/sanitizer_lane.sh", out)
 
-        # An older commit than the tool, checked by --ref: nothing to run.
+        # An older commit than the tool, checked by --ref, with no
+        # origin/main: nothing shows it shares history with the tool's.
         self.add_sanitizer_lane()
+        status, out, _ = self.prepush("--ref", old, "--full", "--skip-studio")
+        self.assertEqual(status, 1, out)
+        self.assert_reported(out, "tsan", "SKIPPED",
+                             "tools/sanitizer_lane.sh")
+
+        # Sharing history with origin/main, it predates the tool.
+        self.push_origin_main("HEAD")
         status, out, _ = self.prepush("--ref", old, "--full", "--skip-studio")
         self.assertEqual(status, 0, out)
         self.assertIn("prepush: tsan skipped", out)
@@ -664,20 +931,43 @@ class PrepushTest(unittest.TestCase):
         self.git("checkout", "-q", "-")
         status, out, _ = self.prepush("--ref", "deletes_lints")
         self.assertEqual(status, 1, out)
-        self.assertIn("prepush: source-lints SKIPPED (this commit has no "
-                      "tools/source_lints.sh", out)
+        self.assert_reported(out, "source-lints", "SKIPPED",
+                             "tools/source_lints.sh")
 
-    # REQ-OPS-33: deleting or omitting tools/check_robot_repo_scaffold.sh fails
+        # So does a new branch with no upstream yet: its own history had
+        # the tool, so the commit does not predate it.
+        self.git("branch", "--unset-upstream", "deletes_lints")
+        status, out, _ = self.prepush("--ref", "deletes_lints",
+                                      "--skip-gradle", "--skip-studio")
+        self.assertEqual(status, 1, out)
+        self.assert_reported(out, "source-lints", "SKIPPED",
+                             "tools/source_lints.sh")
+
+        # And a commit with no history of the tool and none shared with
+        # origin/main, which has it: nothing shows it predates the tool.
+        self.push_origin_main("has_lints")
+        self.git("checkout", "-q", "--orphan", "unrelated")
+        self.git("rm", "-q", "--cached", "tools/source_lints.sh")
+        self.git("commit", "-qm", "unrelated root")
+        self.git("checkout", "-q", "-f", "has_lints")
+        status, out, _ = self.prepush("--ref", "unrelated", "--skip-gradle",
+                                      "--skip-studio")
+        self.assertEqual(status, 1, out)
+        self.assert_reported(out, "source-lints", "SKIPPED",
+                             "tools/source_lints.sh")
+
+    # Deleting or omitting tools/check_robot_repo_scaffold.sh fails
     # closed on HEAD, and is skipped cleanly only on an older commit predating it.
     def test_missing_scaffold_script_fails_closed_unless_predated(self):
+        self.push_origin_main("HEAD")
         self.commit("examples/robot_repo/MODULE.bazel", "robot_repo")
         self.commit("examples/wrist_repo/MODULE.bazel", "wrist_repo")
         old = self.git("rev-parse", "HEAD").strip()
 
         status, out, _ = self.prepush()
         self.assertEqual(status, 1, out)
-        self.assertIn("prepush: scaffold-robot_repo SKIPPED (this commit has no "
-                      "tools/check_robot_repo_scaffold.sh)", out)
+        self.assert_reported(out, "scaffold-robot_repo", "SKIPPED",
+                             "tools/check_robot_repo_scaffold.sh")
 
         put(os.path.join(self.repo, "tools", "check_robot_repo_scaffold.sh"),
             "#!/bin/sh\nexit 0\n", 0o755)
@@ -688,6 +978,8 @@ class PrepushTest(unittest.TestCase):
         self.assertEqual(status, 0, out)
         self.assertIn("prepush: scaffold-robot_repo ok", out)
 
+        # Sharing history with origin/main, from before the two examples.
+        self.push_origin_main(f"{old}~2")
         status, out, _ = self.prepush("--ref", old, "--skip-gradle",
                                       "--skip-studio")
         self.assertEqual(status, 0, out)
@@ -705,8 +997,7 @@ class PrepushTest(unittest.TestCase):
             "#!/bin/sh\nexit 0\n", 0o755)
         self.git("add", "tools/check_robot_repo_scaffold.sh")
         self.git("commit", "-qm", "scaffold check")
-        self.git("branch", "pushed")
-        self.git("branch", "--set-upstream-to=pushed")
+        self.push_upstream("pushed")
 
         def clear_log():
             if os.path.exists(self.log):
@@ -726,16 +1017,25 @@ class PrepushTest(unittest.TestCase):
         self.assertEqual(dependent_calls(calls, "robot_repo"), [])
         self.assertEqual(dependent_calls(calls, "wrist_repo"), [])
 
-        # Touching MODULE.bazel, third_party/, or studio/ runs config_fuzz_test
-        # inside both dependent repositories (examples/robot_repo depends on
-        # @talos//studio/bridge and @talos//studio:web_dist; REQ-DEV-25,
-        # REQ-DEV-30).
+        # Touching anything the dependents build from @talos runs
+        # config_fuzz_test inside both dependent repositories and the
+        # scaffold check (REQ-DEV-25, REQ-DEV-30): examples/robot_repo
+        # depends on @talos//studio/bridge and @talos//studio:web_dist; its
+        # rio_gradlew_test on @talos//controller_processor/rio:gradlew; its
+        # talos_pin_test on @talos//:MODULE.bazel, which the root BUILD.bazel
+        # exports; and its trace_test reads talOS's docs/REQUIREMENTS.md.
         for path, msg in (("MODULE.bazel", "module change"),
                           ("third_party/tomlplusplus_parser_ub.patch",
                            "toml patch change"),
-                          ("studio/bridge/x.cc", "studio bridge change")):
+                          ("studio/bridge/x.cc", "studio bridge change"),
+                          ("controller_processor/rio/gradlew_runner.py",
+                           "rio runner change"),
+                          ("BUILD.bazel", "root package change"),
+                          ("docs/REQUIREMENTS.md", "catalogue change"),
+                          (".bazelignore", "ignore change"),
+                          (".gitattributes", "archive attributes change")):
             with self.subTest(path=path):
-                self.git("branch", "-f", "pushed", "HEAD")
+                self.push_origin("HEAD", "pushed")
                 self.commit(path, msg)
                 clear_log()
                 status, out, calls = self.prepush()
@@ -744,6 +1044,7 @@ class PrepushTest(unittest.TestCase):
                 shutdown_cwds = [cwd for cwd, _, args in calls
                                  if args == "shutdown"]
                 self.assertIn(wt, shutdown_cwds, calls)
+                self.assertIn("prepush: scaffold-robot_repo ok", out)
                 for dep in ("robot_repo", "wrist_repo"):
                     self.assertIn(f"prepush: dependent-{dep} ok", out)
                     self.assertIn(
@@ -777,12 +1078,12 @@ class PrepushTest(unittest.TestCase):
         # The current branch's upstream already holds the change; the
         # branch checked, whose upstream does not, still runs gradle.
         self.add_gradlew()
-        self.git("branch", "feature_pushed")
+        self.push_origin("HEAD", "feature_pushed")
         change = self.commit("talOS/hardware/x.h", "hardware")
         self.git("branch", "feature", change)
-        self.git("branch", "--set-upstream-to=feature_pushed", "feature")
-        self.git("branch", "current_pushed", change)
-        self.git("branch", "--set-upstream-to=current_pushed")
+        self.git("branch", "--set-upstream-to=origin/feature_pushed",
+                 "feature")
+        self.push_upstream("current_pushed")
         status, out, _ = self.prepush("--ref", "feature", "--skip-studio")
         self.assertEqual(status, 0, out)
         self.assertTrue(self.gradle_ran(), out)
@@ -791,6 +1092,7 @@ class PrepushTest(unittest.TestCase):
     def test_a_relative_tmpdir_from_a_subdirectory(self):
         # TMPDIR names self.tmpdir relative to the subdirectory run from,
         # not to the repository's top level.
+        self.push_origin_main("HEAD")
         cwd = os.path.join(self.repo, "src")
         status, out, calls = self.prepush(
             cwd=cwd, TMPDIR=os.path.relpath(self.tmpdir, cwd))
@@ -824,6 +1126,7 @@ class PrepushTest(unittest.TestCase):
     # REQ-DEV-25: two runs that both read a dead holder's pid must not both
     # take the lock; the retake is one at a time.
     def test_a_dead_holders_lock_is_retaken_by_one_run_only(self):
+        self.push_origin_main("HEAD")
         lock = os.path.join(self.tmpdir, f"talos-prepush-{os.getuid()}.lock")
         dead = subprocess.Popen(["true"])
         dead.wait()
@@ -878,6 +1181,7 @@ class PrepushTest(unittest.TestCase):
     def test_leaves_other_worktrees_registered(self):
         # Another worktree whose directory is missing for now (an unmounted
         # disk): `git worktree prune` would drop its registration.
+        self.push_origin_main("HEAD")
         other = os.path.join(self.tmp, "other")
         self.git("worktree", "add", "-q", "--detach", other)
         os.rename(other, other + ".away")
@@ -889,6 +1193,7 @@ class PrepushTest(unittest.TestCase):
     # REQ-DEV-25: checkout-unchanged must fail closed when `git status` fails
     # with empty stdout rather than treating empty output as a clean tree.
     def test_checkout_unchanged_fails_closed_when_git_status_errors(self):
+        self.push_origin_main("HEAD")
         real_git = shutil.which("git")
         wrap_dir = os.path.join(self.tmp, "wrap_git")
         put(os.path.join(wrap_dir, "git"),
@@ -908,6 +1213,7 @@ class PrepushTest(unittest.TestCase):
     # REQ-DEV-25: each dependent workspace is guarded individually and only
     # started dependents receive bazel shutdown before worktree removal.
     def test_missing_wrist_repo_is_guarded_and_present_dependent_shuts_down(self):
+        self.push_origin_main("HEAD")
         self.commit("examples/robot_repo/MODULE.bazel", "robot_repo")
         put(os.path.join(self.repo, "tools", "check_robot_repo_scaffold.sh"),
             "#!/bin/sh\nexit 0\n", 0o755)
@@ -931,6 +1237,7 @@ class PrepushTest(unittest.TestCase):
     # REQ-DEV-25: a failure while writing $lock/pid cleans up the empty lock
     # directory immediately so future runs are not permanently wedged.
     def test_write_pid_failure_cleans_up_lock_directory(self):
+        self.push_origin_main("HEAD")
         lock = os.path.join(self.tmpdir, f"talos-prepush-{os.getuid()}.lock")
         real_mv = shutil.which("mv")
         wrap_dir = os.path.join(self.tmp, "wrap_mv")
@@ -990,6 +1297,7 @@ class PrepushTest(unittest.TestCase):
     # REQ-DEV-25: CDPATH set in the environment must not corrupt captured cd
     # paths in prepush.sh.
     def test_cdpath_does_not_break_directory_resolution(self):
+        self.push_origin_main("HEAD")
         cwd = os.path.join(self.repo, "src")
         status, out, _ = self.prepush(
             cwd=cwd,

@@ -7,6 +7,18 @@ plus up to TUS_PER_HEADER includers of each changed header (direct or
 transitive; production includers for a production header, falling back to test
 includers when no production TU includes it). Exits 1 if any file has findings
 or a changed in-graph source is missing from the database.
+
+clang-tidy reads only the entries Bazel built (`built_entry`): an entry in a
+configuration Bazel produced nothing in (an analysis test's transition, whose
+targets are analysed and never built), or naming a _virtual_includes
+directory that does not exist, cannot find its generated headers. A changed
+source with only such entries, or a changed header all of whose includers
+have only such entries, fails the run as having no built compile entry.
+
+clang-tidy reports a finding in a header only when .clang-tidy's
+HeaderFilterRegex matches its path, so a changed first-party header outside
+it is printed as a warning (it does not fail the run yet): its includers are
+analyzed, but nothing found in it is shown.
 """
 
 import concurrent.futures
@@ -14,8 +26,10 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
+import tempfile
 import time
 
 SOURCES = ('.c', '.cc', '.cpp')
@@ -45,6 +59,76 @@ TUS_PER_HEADER = 4
 # Test code reads an optional after gtest's ASSERT_TRUE(opt), which this check
 # cannot see through; every other check applies to tests.
 TEST_CHECKS = '-bugprone-unchecked-optional-access'
+
+
+def header_filter(text):
+    """The HeaderFilterRegex of a .clang-tidy file's text, compiled, or None
+    when it sets none (then clang-tidy reports no header)."""
+    m = re.search(r"^HeaderFilterRegex:\s*'((?:[^']|'')*)'\s*$", text, re.M)
+    return re.compile(m.group(1).replace("''", "'")) if m else None
+
+
+def unfiltered(headers, regex):
+    """The first-party headers among `headers` that `regex` (a
+    header_filter) does not match, in which clang-tidy reports nothing.
+    OFF_GRAPH ones are left out: run_rio_clang_tidy.py analyzes the RoboRIO
+    program with a header filter of its own."""
+    return [
+        h
+        for h in headers
+        if ours(h)
+        and not h.startswith(OFF_GRAPH)
+        and not (regex and regex.search(h))
+    ]
+
+
+HEDRON_HEADERS = '.hedron.compile-commands.headers'
+
+
+def built_configurations(root):
+    """The bazel-out configurations under `root` holding any file besides the
+    header lists Hedron's extractor writes while it refreshes the database:
+    the ones Bazel built something in."""
+    out = os.path.join(root, 'bazel-out')
+    try:
+        names = os.listdir(out)
+    except OSError:
+        return set()
+    built = set()
+    for name in names:
+        for _, _, files in os.walk(os.path.join(out, name)):
+            if any(not f.endswith(HEDRON_HEADERS) for f in files):
+                built.add(name)
+                break
+    return built
+
+
+def built_entry(entry, built):
+    """Whether compilation database `entry` can be analysed: a Bazel compile
+    (its `-o` under bazel-out/) in a configuration of `built` whose every
+    _virtual_includes directory exists. An entry with no bazel-out output is
+    not Bazel's and is kept."""
+    args = entry.get('arguments') or shlex.split(entry.get('command', ''))
+    output = next(
+        (args[i + 1] for i, a in enumerate(args[:-1]) if a == '-o'), None
+    )
+    parts = pathlib.PurePosixPath(output or '').parts
+    if len(parts) < 2 or parts[0] != 'bazel-out':
+        return True
+    if parts[1] not in built:
+        return False
+    for i, a in enumerate(args):
+        if a in ('-I', '-iquote', '-isystem') and i + 1 < len(args):
+            path = args[i + 1]
+        elif a.startswith('-I') and len(a) > 2:
+            path = a[2:]
+        else:
+            continue
+        if '_virtual_includes' in path and not os.path.isdir(
+            os.path.join(entry['directory'], path)
+        ):
+            return False
+    return True
 
 
 def git(*args):
@@ -122,14 +206,21 @@ def main():
     with open('compile_commands.json') as f:
         db = json.load(f)
     root = os.path.realpath(os.getcwd())
-    tus = set()
+    built = built_configurations(root)
+    # tus: sources with an entry clang-tidy can analyse; listed: with any.
+    usable, tus, listed = [], set(), set()
     for e in db:
+        ok = built_entry(e, built)
+        if ok:
+            usable.append(e)
         if e['file'].endswith(SOURCES):
             rel = os.path.relpath(
                 os.path.realpath(os.path.join(e['directory'], e['file'])), root
             )
             if ours(rel):
-                tus.add(rel)
+                listed.add(rel)
+                if ok:
+                    tus.add(rel)
 
     changed = [
         rel
@@ -145,17 +236,29 @@ def main():
         )
         if ours(rel) and not rel.startswith(ignored)
     ]
-    targets, missing = [], []
+    targets, missing, unbuilt = [], [], []
     for rel in changed:
         if not rel.endswith(SOURCES):
             continue
         if rel in tus:
             targets.append(rel)
+        elif rel in listed:
+            unbuilt.append(rel)
         elif not rel.startswith(OFF_GRAPH):
             missing.append(rel)
 
     headers = [rel for rel in changed if rel.endswith(HEADERS)]
     if headers:
+        try:
+            with open('.clang-tidy', encoding='utf-8') as f:
+                regex = header_filter(f.read())
+        except OSError:
+            regex = None
+        for header in unfiltered(headers, regex):
+            print(
+                f'::warning file={header}::.clang-tidy HeaderFilterRegex does '
+                'not match this header, so clang-tidy reports nothing in it'
+            )
         # Reverse include graph over tracked files. A quoted include next to
         # its includer resolves there; otherwise to every tracked header whose
         # path ends with the spelling, which over-approximates when two headers
@@ -196,6 +299,8 @@ def main():
             elif found:
                 print(f'{header}: via {", ".join(found)}')
                 targets += found
+            elif select_includers(header, includers, listed)[0]:
+                unbuilt.append(header)
             else:
                 print(f'{header}: no translation unit includes it; not analyzed')
     targets = list(dict.fromkeys(targets))
@@ -206,34 +311,47 @@ def main():
             'database entry; add it to a Bazel target or to OFF_GRAPH in '
             'tools/run_clang_tidy.py'
         )
+    for rel in unbuilt:
+        print(
+            f'::error file={rel}::no built compile entry: every compilation '
+            'database entry for it (or, for a header, its includers) is in a '
+            'configuration Bazel built nothing in or names a _virtual_includes '
+            'directory that does not exist; build its target before clang-tidy'
+        )
     if not targets:
         print('No changed C++ to analyze.')
-        return 1 if missing else 0
+        return 1 if missing or unbuilt else 0
 
-    # One clang-tidy per core: a single process over a large PR's
-    # translation units ran for most of an hour.
-    def tidy(path):
-        checks = [] if production(path) else [f'--checks={TEST_CHECKS}']
-        return subprocess.run(
-            ['clang-tidy-18', '-p', '.', '--quiet', *checks, path],
-            capture_output=True,
-            text=True,
-        )
+    # clang-tidy runs every entry -p holds for a file, so it reads a database
+    # of the built entries only.
+    with tempfile.TemporaryDirectory() as built_db:
+        with open(os.path.join(built_db, 'compile_commands.json'), 'w') as f:
+            json.dump(usable, f)
 
-    failed = 0
-    start = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
-        for path, r in zip(targets, pool.map(tidy, targets)):
-            if r.returncode != 0:
-                failed += 1
-                print(f'::group::{path}')
-                print(r.stdout + r.stderr, end='')
-                print('::endgroup::')
+        # One clang-tidy per core: a single process over a large PR's
+        # translation units ran for most of an hour.
+        def tidy(path):
+            checks = [] if production(path) else [f'--checks={TEST_CHECKS}']
+            return subprocess.run(
+                ['clang-tidy-18', '-p', built_db, '--quiet', *checks, path],
+                capture_output=True,
+                text=True,
+            )
+
+        failed = 0
+        start = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+            for path, r in zip(targets, pool.map(tidy, targets)):
+                if r.returncode != 0:
+                    failed += 1
+                    print(f'::group::{path}')
+                    print(r.stdout + r.stderr, end='')
+                    print('::endgroup::')
     print(
         f'clang-tidy: {len(targets)} files, {failed} with findings, '
         f'{time.monotonic() - start:.1f}s'
     )
-    return 1 if failed or missing else 0
+    return 1 if failed or missing or unbuilt else 0
 
 
 if __name__ == '__main__':

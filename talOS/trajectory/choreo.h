@@ -43,8 +43,8 @@ struct LoadResult {
   explicit operator bool() const { return ok(); }
 };
 
-// Parses `json`; `source` names it in errors (normally the file path).
-// Never throws.
+// Parses `json`; `source` names it in errors (normally the file path). Never
+// throws; how long an error can be: README "Choreo files".
 LoadResult ParseChoreo(std::string_view json, std::string_view source);
 
 // Reads and parses the file at `path`. Never throws.

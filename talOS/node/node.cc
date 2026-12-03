@@ -112,8 +112,15 @@ struct Node::Impl {
   detail::GraphSource graph;
   std::optional<std::filesystem::path> session_dir;
   bool reads_graph = false;
+  // Each hosted class's update() (AttachHostedNode), in hosting order; every
+  // tick runs them all, then update.
+  std::vector<std::function<void()>> hosted_updates;
   // update is a callback through the C ABI (NodeAccess::mark_abi_update).
   bool abi_update = false;
+  // FailHostedNode was called: NodeAccess::start refuses the node, with
+  // hosted_failure as the reason when it could be built.
+  bool hosted_failed = false;
+  std::string hosted_failure;
   // A publisher on a target lane (`/<sub>/target/<source>`) is registered.
   bool writes_target_lane = false;
   // The node constructed a public DriverStation handle or directly subscribed
@@ -193,24 +200,48 @@ struct Node::Impl {
     }
   }
 
-  // REQ-SAFE-14: an explicit Driver Station reader writing any target lane in
-  // the target subsystem's teleop policy (including ShmObjectName-colliding
-  // spellings) must open it with OperatorArming.
-  void CheckTargetLaneArming(std::string_view topic) const {
-    const auto parts = introspect::naming::TargetLaneCollisionParts(topic);
-    if (!parts) return;
-    const auto& teleop = config->TargetsFor(parts->subsystem).teleop;
-    if (std::find(teleop.begin(), teleop.end(), parts->source) ==
-        teleop.end()) {
-      return;
+  // Why `topic` is a teleop-policy target lane, or empty: it is named
+  // /<subsystem>/target/<source> for a source in that subsystem's teleop
+  // policy, or it is where a subsystem's Target reads a teleop source, its
+  // `target/<source>` resolved through that subsystem's remap as the
+  // subsystem's node opens it. Both by ShmObjectName, so a colliding spelling
+  // is the lane it collides with.
+  std::string TeleopLaneReason(std::string_view topic) const {
+    if (const auto parts =
+            introspect::naming::TargetLaneCollisionParts(topic)) {
+      const auto& teleop = config->TargetsFor(parts->subsystem).teleop;
+      if (std::find(teleop.begin(), teleop.end(), parts->source) !=
+          teleop.end()) {
+        return "is in " + std::string{parts->subsystem} +
+               "'s teleop target policy";
+      }
     }
+    const std::string segment = ShmObjectName(topic, "");
+    for (const auto& [subsystem, policy] : config->subsystem_targets) {
+      for (const auto& source : policy.teleop) {
+        const std::string lane =
+            config::ResolveNodeTopic(*config, subsystem, "target/" + source);
+        if (ShmObjectName(lane, "") == segment) {
+          return "is where " + subsystem + "'s Target reads its teleop " +
+                 "source '" + source + "' ([subsystems." + subsystem +
+                 ".remap] moves it there)";
+        }
+      }
+    }
+    return {};
+  }
+
+  // REQ-SAFE-14: an explicit Driver Station reader writing any teleop-policy
+  // target lane (TeleopLaneReason) must open it with OperatorArming.
+  void CheckTargetLaneArming(std::string_view topic) const {
+    const std::string reason = TeleopLaneReason(topic);
+    if (reason.empty()) return;
     throw std::invalid_argument(
-        name + ": target lane '" + std::string{topic} + "' is in " +
-        std::string{parts->subsystem} +
-        "'s teleop target policy and this node reads the Driver Station; open "
-        "it with a talos::OperatorArming (talos.OperatorArming in Python) so "
-        "an input held through a disable, reboot, Driver Station dropout or "
-        "stall cannot drive until released once (REQ-SAFE-14)");
+        name + ": target lane '" + std::string{topic} + "' " + reason +
+        " and this node reads the Driver Station; open it with a "
+        "talos::OperatorArming (talos.OperatorArming in Python) so an input "
+        "held through a disable, reboot, Driver Station dropout or stall "
+        "cannot drive until released once (REQ-SAFE-14)");
   }
 
   void CheckOperatorArming(bool explicit_ds) const {
@@ -274,32 +305,7 @@ struct Node::Impl {
   }
 
   std::string ResolveTopic(std::string_view topic) const {
-    const toml::table* table = Table();
-    const toml::table* remap =
-        table != nullptr ? (*table)["remap"].as_table() : nullptr;
-    auto lookup = [&](std::string_view key) -> std::optional<std::string> {
-      if (remap == nullptr) return std::nullopt;
-      const auto entry = (*remap)[key];
-      if (!entry) return std::nullopt;
-      if (auto s = entry.value_exact<std::string>()) return s;
-      throw std::invalid_argument(name + ": remap entry for '" +
-                                  std::string{topic} + "' must be a string");
-    };
-    const auto direct = lookup(topic);
-    std::string resolved = direct ? *direct : std::string{topic};
-    const bool expanded = !resolved.empty() && resolved.front() != '/';
-    if (expanded) {
-      resolved = "/" + name + "/" + resolved;
-    }
-    if (!direct && expanded) {
-      if (auto remapped = lookup(resolved)) {
-        resolved = *std::move(remapped);
-        if (!resolved.empty() && resolved.front() != '/') {
-          resolved = "/" + name + "/" + resolved;
-        }
-      }
-    }
-    return resolved;
+    return config::ResolveNodeTopic(*config, name, topic);
   }
 
   static void OnMessage(void* object, const event::Context& context,
@@ -338,13 +344,14 @@ struct Node::Impl {
         std::uint64_t& ticks;
         ~Counted() { ++ticks; }
       } counted{impl->ticks};
-      if (impl->update) {
+      if (impl->update || !impl->hosted_updates.empty()) {
         struct InUpdate {
           bool& flag;
           explicit InUpdate(bool& f) : flag{f} { flag = true; }
           ~InUpdate() { flag = false; }
         } in_update{impl->in_update};
-        impl->update();
+        for (const auto& hosted : impl->hosted_updates) hosted();
+        if (impl->update) impl->update();
       }
     }
     for (const auto& hook : impl->after_update) hook();
@@ -514,7 +521,14 @@ bool NodeAccess::abi_update(const Node& node) { return node.impl_->abi_update; }
 void NodeAccess::start(Node& node) {
   Node::Impl& impl = *node.impl_;
   if (impl.started) throw std::logic_error(impl.name + ": started twice");
-  const bool has_tick = impl.update || !impl.after_update.empty();
+  if (impl.hosted_failed) {
+    throw std::logic_error(impl.name + ": " +
+                           (impl.hosted_failure.empty()
+                                ? "a hosted C++ class failed construction"
+                                : impl.hosted_failure));
+  }
+  const bool has_tick =
+      impl.update || !impl.hosted_updates.empty() || !impl.after_update.empty();
   const Time current = node.now();
   if (has_tick && current.nanos() > 0 &&
       impl.period > Duration::max() - Duration{current.nanos()}) {
@@ -708,10 +722,23 @@ void AttachHostedNode(Node& node, std::type_index type,
   if (NodeDetail::find_extension(node, type) != nullptr) {
     throw std::logic_error(impl.name + ": extension added twice");
   }
+  if (update) impl.hosted_updates.reserve(impl.hosted_updates.size() + 1);
   impl.extensions.emplace_back(type, std::move(object));
-  if (update) {
-    impl.update = std::move(update);
-    impl.abi_update = false;
+  if (update) impl.hosted_updates.push_back(std::move(update));
+}
+
+void FailHostedNode(Node& node, std::string_view class_name,
+                    std::string_view what) noexcept {
+  Node::Impl& impl = *node.impl_;
+  if (impl.hosted_failed) return;  // the first failure names the class
+  impl.hosted_failed = true;
+  try {
+    impl.hosted_failure = "hosted C++ class " + std::string{class_name} +
+                          " failed construction (" + std::string{what} +
+                          "), leaving what it registered on the node; the "
+                          "node cannot start";
+  } catch (...) {
+    impl.hosted_failure.clear();
   }
 }
 
@@ -1623,6 +1650,8 @@ class OfflinePort final : public LoopPortFor<Loop> {
 // anything runs; topics nobody recorded are listed. The run ends before the
 // earliest gap or damaged stretch in a log it is fed from, says where, and
 // exits 1 (event::ReplayInputs), as does a run whose own output log has a gap.
+// Recorded timer firings it could not make where they were recorded are
+// counted in a warning naming the first; the exit status is unchanged.
 // A log it would be fed from that may have lost records nothing in it marks or
 // bounds is refused before anything runs (a ReplayError, exit 1): one with a
 // `.capped` marker or whose member the session manifest marks log_capped, a
@@ -1697,6 +1726,25 @@ int RunOnRecordedInputs(const char* node_name, const Flags& flags,
           "session start (topic %s)\n",
           gap.log.c_str(), at, gap.topic.c_str());
     }
+  }
+  // Recorded firings the replayed loop could not make where they were
+  // recorded: what ran around them is not in the recorded order. A warning,
+  // not a failure: an undamaged log of an unchanged program has them (a
+  // restart, a timer armed from a handler).
+  if (report.first_unmade_firing.has_value()) {
+    const event::RecordedFiring& firing = *report.first_unmade_firing;
+    const event::Manifest& manifest = loop.manifest();
+    const std::string timer = firing.timer < manifest.size()
+                                  ? manifest[firing.timer].name
+                                  : std::to_string(firing.timer);
+    std::printf(
+        "replay-inputs: WARNING: %zu recorded timer firings were not made at "
+        "their recorded deadlines (first: timer '%s' at %.6f s after the "
+        "session start), so the dispatches around them did not replay in "
+        "recorded order: the program arms its timers otherwise than it did "
+        "live (a restart, a timer armed from a handler, or changed timers)\n",
+        report.unmade_firings, timer.c_str(),
+        static_cast<double>((firing.deadline - session.start()).count()) / 1e9);
   }
   std::printf(
       "%s: dispatches=%llu recording_failed=%d recording_gaps=%llu "

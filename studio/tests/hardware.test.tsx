@@ -17,7 +17,7 @@ import {
   counterRate,
   flagBands,
 } from '../src/panels/hardware/logic';
-import {decimateMinMax} from '../src/ui/TimeSeriesChart';
+import {decimateMinMax, TimeSeriesChart} from '../src/ui/TimeSeriesChart';
 
 // --- pure logic ------------------------------------------------------------
 
@@ -96,6 +96,78 @@ test('decimateMinMax collapses 12k samples to O(width) spans and keeps a spike',
   const spans = decimateMinMax(undefined, values, 600, 0, 11999).flat();
   assert.ok(spans.length > 0 && spans.length <= 600, `got ${spans.length} spans`);
   assert.ok(spans.some(span => span.yMax >= 1000), 'the spike was averaged away');
+});
+
+// A deterministic generator (mulberry32), so a failure names its case.
+function random(seed: number) {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+test('decimateMinMax keeps every bucket\'s true minimum and maximum, in time order', () => {
+  for (let seed = 1; seed <= 200; seed++) {
+    const rnd = random(seed);
+    const n = 1 + Math.floor(rnd() * 3000);
+    const width = 1 + Math.floor(rnd() * 300);
+    const withTimes = rnd() < 0.5;
+    const times = new Float64Array(n), values = new Float64Array(n);
+    let t = rnd() * 10;
+    for (let i = 0; i < n; i++) {
+      t += withTimes ? rnd() * 0.02 : 1;
+      times[i] = withTimes ? t : i;
+      values[i] = rnd() < 0.01 ? NaN : (rnd() - 0.5) * 20 + (rnd() < 0.005 ? -500 : 0);
+    }
+    const loX = times[0], hiX = times[n - 1] + (withTimes ? 0.01 : 1);
+    const runs = decimateMinMax(withTimes ? times : undefined, values, width, loX, hiX);
+    // The samples of each run (split at a non-finite value), by bucket.
+    const expected: Map<number, number[]>[] = [];
+    let current: Map<number, number[]>|null = null;
+    for (let i = 0; i < n; i++) {
+      if (!Number.isFinite(values[i])) {
+        current = null;
+        continue;
+      }
+      if (current === null) expected.push(current = new Map());
+      const b = Math.min(width - 1, Math.floor((times[i] - loX) / (hiX - loX) * width));
+      current.set(b, [...(current.get(b) ?? []), values[i]]);
+    }
+    const label = `seed ${seed}: n ${n}, width ${width}`;
+    assert.equal(runs.length, expected.length, label);
+    runs.forEach((run, r) => {
+      // One span per non-empty bucket, left to right as the samples came.
+      assert.deepEqual(run.map(s => s.x), [...expected[r].keys()].map(b => b + 0.5), label);
+      for (const span of run) {
+        const samples = expected[r].get(span.x - 0.5)!;
+        assert.equal(span.yMin, Math.min(...samples), `${label}: min at ${span.x}`);
+        assert.equal(span.yMax, Math.max(...samples), `${label}: max at ${span.x}`);
+      }
+    });
+    const finite = [...values].filter(Number.isFinite);
+    if (finite.length > 0) {
+      const spans = runs.flat();
+      assert.equal(Math.min(...spans.map(s => s.yMin)), Math.min(...finite), label);
+      assert.equal(Math.max(...spans.map(s => s.yMax)), Math.max(...finite), label);
+    }
+  }
+});
+
+// The Hardware panel's 2-minute battery chart: 12 000 samples at 10 ms into
+// 600 columns. A one-sample sag to 6.8 V, not first in its column, is drawn:
+// the y domain is 6.8..12.4 V padded by 5 % (6.52..12.68), so 6.8 V lands at
+// 96 - 96 * 0.28 / 6.16 = 91.6 in the 96-high viewBox.
+test('a one-sample battery sag survives the battery chart\'s decimation', () => {
+  const values = new Float64Array(12000).fill(12.4);
+  values[3001] = 6.8;
+  const html = renderToStaticMarkup(
+      <TimeSeriesChart lines={[{name: 'battery_v', color: 'red', values}]} width={600}
+                       height={96}/>);
+  const d = /<path d="([^"]*)"/.exec(html)![1];
+  assert.match(d, /,91\.6L/, 'the sag is not drawn');
+  assert.match(d, /,4\.4/, 'the 12.4 V line is drawn');
 });
 
 test('decimateMinMax breaks runs at NaN gaps', () => {
@@ -255,7 +327,7 @@ test('the hardware panel and chart label CAN buses from the declared graph', () 
   assert.ok(!html.includes('CAN bus 1'), html);
 });
 
-// REQ-OPS-20 (RT-17, RT-28): the five UDP socket and incoming State loss
+// REQ-OPS-20 (TODO.md RT-28): the five UDP socket and incoming State loss
 // counters on /hw/status appear in the Hardware panel's Counters table when
 // declared by the bridge.
 test('the hardware panel displays UDP socket and State loss counters', () => {

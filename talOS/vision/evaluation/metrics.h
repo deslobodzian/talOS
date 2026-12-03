@@ -73,10 +73,12 @@ inline std::size_t LongestDropout(const std::vector<bool>& seen) {
 
 // Jitter of a sampled track about a locally constant-velocity motion: each
 // interior sample's distance from the midpoint of its neighbours, for runs of
-// samples present in consecutive frames (nullopt-free runs). For independent
-// noise of standard deviation sigma per axis, the residual per axis has
-// variance 1.5 sigma^2, so `sigma_estimate` divides the per-axis RMS by
-// sqrt(1.5). Real acceleration also contributes (a * dt^2 / 2 per axis).
+// samples present in consecutive frames (nullopt-free runs). `rms_per_axis`
+// is the root of the summed squared residual over N times `samples` (every
+// scalar residual, no N - 1 correction). For independent noise of standard
+// deviation sigma per axis, the residual per axis has variance 1.5 sigma^2,
+// so `sigma_estimate` divides the per-axis RMS by sqrt(1.5). Real
+// acceleration also contributes (a * dt^2 / 2 per axis).
 struct JitterStats {
   std::size_t samples{0};
   double rms_per_axis{0};

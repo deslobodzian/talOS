@@ -4,6 +4,11 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -28,6 +33,51 @@ bool EqualIgnoringAsciiCase(std::string_view a, std::string_view b) noexcept {
 
 bool Positive(double x) noexcept { return std::isfinite(x) && x > 0; }
 
+// `x` as the shorter of %.15g and %.17g that reads back as `x`, so a value
+// just past a bound is not printed as the bound.
+using NumberText = std::array<char, 32>;
+NumberText FormatNumberInto(double x) noexcept {
+  NumberText text{};
+  std::snprintf(text.data(), text.size(), "%.15g", x);
+  if (std::strtod(text.data(), nullptr) != x) {
+    std::snprintf(text.data(), text.size(), "%.17g", x);
+  }
+  return text;
+}
+
+std::string FormatNumber(double x) { return FormatNumberInto(x).data(); }
+
+// A refused key: "<what> <key> = <value> <rule>", <what> naming the device
+// ("motor 'lift'") or the table ("[robot]").
+[[noreturn]] void ThrowKey(std::string_view what, std::string_view key,
+                           double value, std::string_view rule) {
+  throw std::invalid_argument(std::string{what} + " " + std::string{key} +
+                              " = " + FormatNumber(value) + " " +
+                              std::string{rule});
+}
+
+// The device holding a RoboRIO pin, as a refusal names it: {"digital input",
+// "home"}. An empty name is a free pin.
+using PinOwner = std::pair<std::string_view, std::string_view>;
+
+// A second claim of a pin: "<kind> '<name>' <key> = <channel> uses
+// <pin_kind> <pin>, which <owner kind> '<owner name>' also uses".
+[[noreturn]] void ThrowPinClaimedTwice(std::string_view kind,
+                                       std::string_view name,
+                                       std::string_view key, int channel,
+                                       std::string_view pin_kind, int pin,
+                                       const PinOwner& owner) {
+  std::string why =
+      std::string{kind} + " '" + std::string{name} + "' " + std::string{key} +
+      " = " + std::to_string(channel) + " uses " + std::string{pin_kind} + " " +
+      std::to_string(pin) + ", which " + std::string{owner.first} + " '" +
+      std::string{owner.second} + "' also uses";
+  if (kind == "PWM output" && owner.first != "PWM output") {
+    why += "; the RoboRIO opens a pin as PWM or as DIO, not both";
+  }
+  throw std::invalid_argument(why);
+}
+
 struct Hash {
   uint64_t value{14695981039346656037ull};
   void Add(uint64_t x) noexcept {
@@ -46,8 +96,9 @@ struct Hash {
 bool CanBusesImpl(const Config& c, CanBusList& out, bool throw_on_error) {
   // Each distinct bus with the first device naming it; "rio" is always
   // there. Names compare byte for byte, as the wire carries them, but two
-  // that differ only by case are refused: Phoenix may resolve both to one
-  // CANivore, whose load and health would then be split over two slots.
+  // that differ only by case, or "*" beside another CANivore's name, are
+  // refused: Phoenix may resolve both to one CANivore, whose load and health
+  // would then be split over two slots.
   constexpr std::size_t kCanDeviceCapacity =
       decltype(Config::motors)::kCapacity +
       decltype(Config::sensors)::kCapacity;
@@ -67,6 +118,19 @@ bool CanBusesImpl(const Config& c, CanBusList& out, bool throw_on_error) {
               std::string{first_device} + ") and \"" + std::string{bus} +
               "\" (" + std::string{device} +
               ") differ only by case; spell one bus one way");
+        }
+        return false;
+      }
+      // "*" is any CANivore to Phoenix, so beside a CANivore's own name it
+      // may be one bus spelled twice. ("RIO" was refused against "rio".)
+      if ((name == "*" || bus == "*") && name != "rio" && bus != "rio") {
+        if (throw_on_error) {
+          throw std::invalid_argument(
+              "CAN buses \"" + std::string{name} + "\" (" +
+              std::string{first_device} + ") and \"" + std::string{bus} +
+              "\" (" + std::string{device} +
+              ") may be one CANivore: \"*\" is any CANivore; name each "
+              "CANivore one way");
         }
         return false;
       }
@@ -116,17 +180,46 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     if (throw_on_error) throw std::invalid_argument(message);
     return false;
   };
+  // A refused key of device `name` of `kind` ("motor"), or of [robot] when
+  // `kind` is empty.
+  const auto refuse_key = [throw_on_error](std::string_view kind,
+                                           std::string_view name,
+                                           std::string_view key, double value,
+                                           std::string_view rule) -> bool {
+    if (throw_on_error) {
+      ThrowKey(kind.empty()
+                   ? std::string{"[robot]"}
+                   : std::string{kind} + " '" + std::string{name} + "'",
+               key, value, rule);
+    }
+    return false;
+  };
+  const auto count_fits = [throw_on_error](std::size_t count, std::size_t cap,
+                                           std::string_view kind) -> bool {
+    if (count <= cap) return true;
+    if (throw_on_error) {
+      throw std::invalid_argument(DeviceCountReason(count, kind, cap));
+    }
+    return false;
+  };
   // No device at all is a robot brought up before its first mechanism.
-  if (!(c.motors.size() <= kMaxMotors && c.sensors.size() <= kMaxSensors &&
-        c.digital_inputs.size() <= kMaxDigitalInputs &&
-        c.digital_outputs.size() <= kMaxDigitalOutputs &&
-        c.analog_inputs.size() <= kMaxAnalogInputs &&
-        c.encoders.size() <= kMaxEncoders &&
-        c.pwm_outputs.size() <= kMaxPwmOutputs)) {
-    return fail("invalid hardware device count");
+  if (!(count_fits(c.motors.size(), kMaxMotors, "motors") &&
+        count_fits(c.sensors.size(), kMaxSensors, "sensors") &&
+        count_fits(c.digital_inputs.size(), kMaxDigitalInputs,
+                   "digital inputs") &&
+        count_fits(c.digital_outputs.size(), kMaxDigitalOutputs,
+                   "digital outputs") &&
+        count_fits(c.analog_inputs.size(), kMaxAnalogInputs, "analog inputs") &&
+        count_fits(c.encoders.size(), kMaxEncoders, "encoders") &&
+        count_fits(c.pwm_outputs.size(), kMaxPwmOutputs, "PWM outputs"))) {
+    return false;
   }
+  // The RoboRIO loop's period, which its watchdog deadline follows.
   if (!(c.period_us >= 1000 && c.period_us <= 20000)) {
-    return fail("invalid gateway period");
+    if (throw_on_error) {
+      ThrowKey("[robot]", "period_us", c.period_us, "is outside [1000, 20000]");
+    }
+    return false;
   }
   // Every node's Driver Station view expires at command_timeout_us. The
   // gateway sends a Driver Station packet on its first tick at least
@@ -147,8 +240,9 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     }
     return false;
   }
+  // Phoenix updates a status signal at most 1000 times a second.
   if (!(Positive(c.status_hz) && c.status_hz <= 1000)) {
-    return fail("invalid status frequency");
+    return refuse_key("", "", "status_hz", c.status_hz, "is outside (0, 1000]");
   }
   CanBusList buses{};
   if (!CanBusesImpl(c, buses, throw_on_error)) return false;
@@ -174,9 +268,9 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
   std::array<std::pair<std::string_view, int>, kMaxMotors + kMaxSensors>
       addresses{};
   std::size_t address_count = 0;
-  uint32_t dio_mask = 0;
-  uint32_t analog_mask = 0;
-  uint32_t pwm_mask = 0;
+  std::array<PinOwner, kMaxDioChannel + 1> dio_owners{};
+  std::array<PinOwner, 8> analog_owners{};
+  std::array<PinOwner, 20> pwm_owners{};
 
   const auto insert_id = [&](uint16_t id) {
     for (std::size_t i = 0; i < id_count; ++i) {
@@ -199,11 +293,37 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     addresses[address_count++] = {bus, can};
     return true;
   };
-  const auto claim_channel = [](uint32_t& mask, int ch) {
-    const uint32_t bit = uint32_t{1} << static_cast<unsigned>(ch);
-    if ((mask & bit) != 0) return false;
-    mask |= bit;
-    return true;
+  // `kind` `name`'s `key` = `channel` takes `owners[pin]`, the holder of
+  // `pin_kind` `pin` ("DIO 18"), unless a device already holds it. One
+  // function for every table, not a generic lambda: GCC 16 folds the
+  // instantiations and reports one table's subscript against another's.
+  const auto claim_pin = [&](std::span<PinOwner> owners,
+                             std::string_view pin_kind, int pin,
+                             std::string_view kind, std::string_view name,
+                             std::string_view key, int channel) -> bool {
+    // Every caller refused an out-of-range channel above, naming its key;
+    // this keeps the index inside the table should one stop doing so.
+    if (pin < 0 || static_cast<std::size_t>(pin) >= owners.size()) {
+      return fail("RoboRIO pin outside its owner table");
+    }
+    PinOwner& owner = owners[static_cast<std::size_t>(pin)];
+    if (owner.second.empty()) {
+      owner = {kind, name};
+      return true;
+    }
+    if (throw_on_error) {
+      ThrowPinClaimedTwice(kind, name, key, channel, pin_kind, pin, owner);
+    }
+    return false;
+  };
+  // A key of a device that claims a RoboRIO digital channel: a digital input
+  // or output, either quadrature channel, a duty-cycle encoder.
+  const auto claim_dio = [&](std::string_view kind, std::string_view name,
+                             std::string_view key, int dio) -> bool {
+    if (!(dio >= 0 && dio <= kMaxDioChannel)) {
+      return refuse_key(kind, name, key, dio, "is outside [0, 30]");
+    }
+    return claim_pin(dio_owners, "DIO", dio, kind, name, key, dio);
   };
 
   auto check_base = [&](uint16_t id, const ConfigString& name) -> bool {
@@ -217,12 +337,16 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     return true;
   };
 
-  auto device = [&](uint16_t id, const ConfigString& name,
-                    const ConfigString& bus, int can) -> bool {
+  auto device = [&](std::string_view kind, uint16_t id,
+                    const ConfigString& name, const ConfigString& bus,
+                    int can) -> bool {
     if (!check_base(id, name)) return false;
-    if (bus.empty() || bus.overflowed() || bus.size() > kMaxConfigNameLength ||
-        can < 0 || can > 62) {
-      return fail("invalid CAN address");
+    if (bus.empty() || bus.overflowed() || bus.size() > kMaxConfigNameLength) {
+      return fail("invalid CAN bus name");
+    }
+    // Phoenix 6 addresses a device by an id in 0..62 (63 is broadcast).
+    if (can < 0 || can > 62) {
+      return refuse_key(kind, name.view(), "can_id", can, "is outside [0, 62]");
     }
     if (!insert_address(bus.view(), can)) {
       return fail("duplicate CAN address on a bus");
@@ -231,17 +355,18 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
   };
 
   for (const auto& s : c.sensors) {
-    if (!device(s.id, s.name, s.bus, s.can_id)) return false;
+    if (!device("sensor", s.id, s.name, s.bus, s.can_id)) return false;
     if (!(s.kind == SensorKind::kCANcoder || s.kind == SensorKind::kPigeon2)) {
       return fail("unknown sensor kind");
     }
     if (!(std::isfinite(s.offset_rot) && s.offset_rot >= -0.5 &&
           s.offset_rot < 0.5)) {
-      return fail("invalid encoder offset");
+      return refuse_key("sensor", s.name.view(), "offset_rot", s.offset_rot,
+                        "is outside [-0.5, 0.5)");
     }
   }
   for (const auto& m : c.motors) {
-    if (!device(m.id, m.name, m.bus, m.can_id)) return false;
+    if (!device("motor", m.id, m.name, m.bus, m.can_id)) return false;
     if (m.master_id != 0) {
       if (m.master_id == m.id) return fail("motor cannot follow itself");
       const MotorConfig* master = nullptr;
@@ -256,9 +381,22 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
       }
     }
     if (!(m.master_id == 0 || !m.foc)) return fail("a follower cannot set foc");
-    if (!(Positive(m.supply_limit_a) && Positive(m.stator_limit_a) &&
-          Positive(m.max_voltage) && m.max_voltage <= 12)) {
-      return fail("invalid motor limits");
+    const auto refuse = [&](std::string_view key, double value,
+                            std::string_view rule) -> bool {
+      return refuse_key("motor", m.name.view(), key, value, rule);
+    };
+    constexpr std::string_view kAboveZero = "must be a finite number above 0";
+    if (!Positive(m.supply_limit_a)) {
+      return refuse("supply_limit_a", m.supply_limit_a, kAboveZero);
+    }
+    if (!Positive(m.stator_limit_a)) {
+      return refuse("stator_limit_a", m.stator_limit_a, kAboveZero);
+    }
+    if (!Positive(m.max_voltage)) {
+      return refuse("max_voltage", m.max_voltage, kAboveZero);
+    }
+    if (!(m.max_voltage <= 12)) {
+      return refuse("max_voltage", m.max_voltage, "must be at most 12");
     }
     // TorqueCurrentFOC is a Phoenix Pro request, so the limit needs foc; the
     // TalonFX applies stator_limit_a in torque mode too. The mode drives a
@@ -304,15 +442,33 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
         return fail_torque("exceeds stator_limit_a");
       }
     }
-    if (!(Positive(m.rotor_to_sensor_ratio) &&
-          Positive(m.sensor_to_mechanism_ratio))) {
-      return fail("invalid gearing");
+    if (!Positive(m.rotor_to_sensor_ratio)) {
+      return refuse("rotor_to_sensor_ratio", m.rotor_to_sensor_ratio,
+                    kAboveZero);
     }
-    if (!(Positive(m.max_velocity_rps) && Positive(m.cruise_velocity_rps) &&
-          m.cruise_velocity_rps <= m.max_velocity_rps &&
-          Positive(m.acceleration_rps2) && std::isfinite(m.jerk_rps3) &&
-          m.jerk_rps3 >= 0)) {
-      return fail("invalid motion profile");
+    if (!Positive(m.sensor_to_mechanism_ratio)) {
+      return refuse("sensor_to_mechanism_ratio", m.sensor_to_mechanism_ratio,
+                    kAboveZero);
+    }
+    if (!Positive(m.max_velocity_rps)) {
+      return refuse("max_velocity_rps", m.max_velocity_rps, kAboveZero);
+    }
+    if (!Positive(m.cruise_velocity_rps)) {
+      return refuse("cruise_velocity_rps", m.cruise_velocity_rps, kAboveZero);
+    }
+    // Only velocity demands are clamped to max_velocity_rps: a Motion Magic
+    // move runs at the cruise velocity, which therefore stays within it.
+    if (!(m.cruise_velocity_rps <= m.max_velocity_rps)) {
+      return refuse("cruise_velocity_rps", m.cruise_velocity_rps,
+                    "must be at most max_velocity_rps");
+    }
+    if (!Positive(m.acceleration_rps2)) {
+      return refuse("acceleration_rps2", m.acceleration_rps2, kAboveZero);
+    }
+    // 0 leaves Motion Magic's jerk unlimited.
+    if (!(std::isfinite(m.jerk_rps3) && m.jerk_rps3 >= 0)) {
+      return refuse("jerk_rps3", m.jerk_rps3,
+                    "must be a finite number, 0 or more");
     }
     if (!(std::isfinite(m.reverse_limit_rot) &&
           std::isfinite(m.forward_limit_rot) &&
@@ -323,9 +479,21 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
           m.reverse_limit_switch <= LimitSwitch::kDisabled)) {
       return fail("unknown limit switch type");
     }
-    for (const auto& g : m.slots) {
-      for (double x : {g.p, g.i, g.d, g.s, g.v, g.a, g.g}) {
-        if (!(std::isfinite(x) && x >= 0)) return fail("invalid gain");
+    for (std::size_t slot = 0; slot < m.slots.size(); ++slot) {
+      const auto& g = m.slots[slot];
+      for (const auto& [key, x] :
+           {std::pair{'p', g.p}, std::pair{'i', g.i}, std::pair{'d', g.d},
+            std::pair{'s', g.s}, std::pair{'v', g.v}, std::pair{'a', g.a},
+            std::pair{'g', g.g}}) {
+        if (std::isfinite(x) && x >= 0) continue;
+        if (throw_on_error) {
+          std::ostringstream why;
+          why << "invalid gain for motor '" << m.name.str() << "': slot" << slot
+              << '.' << key << " = " << x
+              << " must be a finite number, 0 or more";
+          throw std::invalid_argument(why.str());
+        }
+        return false;
       }
       if (!(g.gravity_type <= GravityType::kArmCosine)) {
         return fail("unknown gravity type");
@@ -352,46 +520,48 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
   }
   for (const auto& di : c.digital_inputs) {
     if (!check_base(di.id, di.name)) return false;
-    if (!(di.dio >= 0 && di.dio <= 31)) return fail("invalid DIO channel");
-    if (!claim_channel(dio_mask, di.dio)) return fail("duplicate DIO channel");
+    if (!claim_dio("digital input", di.name.view(), "dio", di.dio)) {
+      return false;
+    }
   }
   for (const auto& do_dev : c.digital_outputs) {
     if (!check_base(do_dev.id, do_dev.name)) return false;
-    if (!(do_dev.dio >= 0 && do_dev.dio <= 31)) {
-      return fail("invalid DIO channel");
-    }
-    if (!claim_channel(dio_mask, do_dev.dio)) {
-      return fail("duplicate DIO channel");
+    if (!claim_dio("digital output", do_dev.name.view(), "dio", do_dev.dio)) {
+      return false;
     }
   }
   for (const auto& ai : c.analog_inputs) {
     if (!check_base(ai.id, ai.name)) return false;
+    // The RoboRIO's 4 onboard and 4 MXP analog inputs.
     if (!(ai.channel >= 0 && ai.channel <= 7)) {
-      return fail("invalid analog channel");
+      return refuse_key("analog input", ai.name.view(), "channel", ai.channel,
+                        "is outside [0, 7]");
     }
-    if (!claim_channel(analog_mask, ai.channel)) {
-      return fail("duplicate analog channel");
+    if (!claim_pin(analog_owners, "AI", ai.channel, "analog input",
+                   ai.name.view(), "channel", ai.channel)) {
+      return false;
     }
   }
   for (const auto& enc : c.encoders) {
     if (!check_base(enc.id, enc.name)) return false;
-    if (!(enc.dio_a >= 0 && enc.dio_a <= 31)) {
-      return fail("invalid DIO channel");
+    // A duty-cycle encoder's one channel is its `dio` key.
+    const bool quadrature = enc.kind == EncoderKind::kQuadrature;
+    if (!claim_dio("encoder", enc.name.view(), quadrature ? "dio_a" : "dio",
+                   enc.dio_a)) {
+      return false;
     }
-    if (!claim_channel(dio_mask, enc.dio_a)) {
-      return fail("duplicate DIO channel");
-    }
-    if (enc.kind == EncoderKind::kQuadrature) {
-      if (!(enc.dio_b >= 0 && enc.dio_b <= 31)) {
-        return fail("invalid DIO channel");
-      }
+    if (quadrature) {
       if (enc.dio_a == enc.dio_b) {
         return fail("quadrature encoder dio_a and dio_b must differ");
       }
-      if (!claim_channel(dio_mask, enc.dio_b)) {
-        return fail("duplicate DIO channel");
+      if (!claim_dio("encoder", enc.name.view(), "dio_b", enc.dio_b)) {
+        return false;
       }
-      if (!Positive(enc.counts_per_rev)) return fail("invalid counts_per_rev");
+      if (!Positive(enc.counts_per_rev)) {
+        return refuse_key("encoder", enc.name.view(), "counts_per_rev",
+                          enc.counts_per_rev,
+                          "must be a finite number above 0");
+      }
       if (!std::isfinite(enc.offset_rot)) return fail("invalid encoder offset");
     } else {
       if (enc.kind != EncoderKind::kDutyCycle) {
@@ -402,17 +572,29 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
       }
       if (!(std::isfinite(enc.offset_rot) && enc.offset_rot >= -0.5 &&
             enc.offset_rot < 0.5)) {
-        return fail("invalid encoder offset");
+        return refuse_key("encoder", enc.name.view(), "offset_rot",
+                          enc.offset_rot, "is outside [-0.5, 0.5)");
       }
     }
   }
   for (const auto& pwm : c.pwm_outputs) {
     if (!check_base(pwm.id, pwm.name)) return false;
+    // The RoboRIO's 10 onboard and 10 MXP PWM outputs.
     if (!(pwm.channel >= 0 && pwm.channel <= 19)) {
-      return fail("invalid PWM channel");
+      return refuse_key("PWM output", pwm.name.view(), "channel", pwm.channel,
+                        "is outside [0, 19]");
     }
-    if (!claim_channel(pwm_mask, pwm.channel)) {
-      return fail("duplicate PWM channel");
+    if (!claim_pin(pwm_owners, "PWM", pwm.channel, "PWM output",
+                   pwm.name.view(), "channel", pwm.channel)) {
+      return false;
+    }
+    // An MXP channel's pin is also a DIO, which no DIO device may hold (every
+    // DIO device claimed its pin above).
+    const int shared_dio = MxpPwmSharedDio(pwm.channel);
+    if (shared_dio >= 0 &&
+        !claim_pin(dio_owners, "MXP pin DIO", shared_dio, "PWM output",
+                   pwm.name.view(), "channel", pwm.channel)) {
+      return false;
     }
   }
   return true;
@@ -511,6 +693,13 @@ void Validate(const Config& c) { (void)ValidateImpl(c, true); }
 
 bool IsValid(const Config& c) noexcept { return ValidateImpl(c, false); }
 
+std::string DeviceCountReason(std::size_t count, std::string_view kind,
+                              std::size_t cap) {
+  return "invalid hardware device count: " + std::to_string(count) + " " +
+         std::string{kind} + "; the gateway carries at most " +
+         std::to_string(cap);
+}
+
 CanBusList CanBuses(const Config& c) {
   CanBusList list{};
   (void)CanBusesImpl(c, list, true);
@@ -524,5 +713,48 @@ uint64_t ConfigurationId(const Config& c) {
 
 uint64_t TryConfigurationId(const Config& c) noexcept {
   return IsValid(c) ? HashConfig(c) : 0;
+}
+
+bool CheckCeilingsInto(const Config& config, std::span<char> reason) noexcept {
+  struct Limit {
+    const char* key;
+    double value;
+    double ceiling;
+  };
+  for (const auto& m : config.motors) {
+    for (const Limit& limit :
+         {Limit{"supply_limit_a", m.supply_limit_a, kCeilingMaxSupplyCurrentA},
+          Limit{"stator_limit_a", m.stator_limit_a, kCeilingMaxStatorCurrentA},
+          Limit{"max_voltage", m.max_voltage, kCeilingMaxVoltageV},
+          Limit{"max_velocity_rps", m.max_velocity_rps,
+                kCeilingMaxVelocityRps}}) {
+      if (std::isfinite(limit.value) && limit.value <= limit.ceiling) continue;
+      if (!reason.empty()) {
+        const auto value = FormatNumberInto(limit.value);
+        const auto name = m.name.view();
+        if (std::isfinite(limit.value)) {
+          std::snprintf(reason.data(), reason.size(),
+                        "motor '%.*s' %s = %s is above the gateway's ceiling "
+                        "of %g",
+                        static_cast<int>(name.size()), name.data(), limit.key,
+                        value.data(), limit.ceiling);
+        } else {
+          std::snprintf(reason.data(), reason.size(),
+                        "motor '%.*s' %s = %s is not finite",
+                        static_cast<int>(name.size()), name.data(), limit.key,
+                        value.data());
+        }
+      }
+      return false;
+    }
+  }
+  if (!reason.empty()) reason[0] = '\0';
+  return true;
+}
+
+CeilingCheckResult CheckCeilings(const Config& config) {
+  std::array<char, 256> reason{};
+  if (CheckCeilingsInto(config, reason)) return {};
+  return {false, reason.data()};
 }
 }  // namespace talos::hardware

@@ -56,6 +56,15 @@ void ValidateConfig(const PipelineConfig& config) {
   if (config.gpu_init_timeout < std::chrono::milliseconds::zero()) {
     throw std::invalid_argument("gpu_init_timeout must be non-negative");
   }
+  // Intrinsics hold only at the size they were calibrated at; without it no
+  // frame could be checked against them.
+  if (config.intrinsics.image_width == 0 ||
+      config.intrinsics.image_height == 0) {
+    throw std::invalid_argument(std::format(
+        "intrinsics.image_width and image_height must be the size the "
+        "camera was calibrated at (got {}x{})",
+        config.intrinsics.image_width, config.intrinsics.image_height));
+  }
 }
 
 bool MetalSupports(const apriltag::DetectorOptions& options) {
@@ -128,6 +137,7 @@ AprilTagPipeline& AprilTagPipeline::operator=(
   config_ = std::move(other.config_);
   backend_ = std::move(other.backend_);
   gpu_init_ = std::move(other.gpu_init_);
+  frame_size_rejected_count_ = other.frame_size_rejected_count_;
   return *this;
 }
 
@@ -255,6 +265,17 @@ PipelineResult AprilTagPipeline::ProcessFrame(const Frame& frame) {
     AdoptGpuBackend();
   }
   PipelineResult result;
+  const auto& intrinsics = config_.intrinsics;
+  if (frame.width() != intrinsics.image_width ||
+      frame.height() != intrinsics.image_height) {
+    // Never scaled: the intrinsics would be wrong for a cropped mode.
+    ++frame_size_rejected_count_;
+    result.backend = backend_->name();
+    result.error_message = std::format(
+        "frame {}x{} is not the calibrated {}x{}; dropped", frame.width(),
+        frame.height(), intrinsics.image_width, intrinsics.image_height);
+    return result;
+  }
   auto backend_result = backend_->Execute(frame);
   result.backend = backend_result.effective_backend.empty()
                        ? backend_->name()

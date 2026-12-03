@@ -185,10 +185,10 @@ TEST(RuntimeUdpTest, ReopenKeepsThePortsAndTheSendSequence) {
   EXPECT_EQ(received.header.sequence, 2u);
 }
 
-// REQ-RT-22: sequence_gaps counts actual missed frames on in-order jumps,
-// while out-of-order and duplicate frames increment out_of_order_frames
-// without rolling last_received_sequence backwards (so the next in-order
-// frame creates no phantom gap).
+// sequence_gaps counts actual missed frames on in-order jumps, while
+// out-of-order and duplicate frames increment out_of_order_frames without
+// rolling last_received_sequence backwards (so the next in-order frame
+// creates no phantom gap).
 TEST(RuntimeUdpTest, CountsMissedSequenceGapsAndOutOfOrderWithoutRollback) {
   RuntimeUdpPeer receiver;
   UdpSocketOptions unconnected;
@@ -249,7 +249,7 @@ TEST(RuntimeUdpTest, CountsMissedSequenceGapsAndOutOfOrderWithoutRollback) {
   EXPECT_EQ(receiver.stats().send_would_block, 0u);
 }
 
-// REQ-RT-22: when a peer restarts and resets its send sequence to 1,
+// When a peer restarts and resets its send sequence to 1,
 // RuntimeUdpPeer re-baselines last_received_sequence so later gaps are still
 // counted (both after a long run and after a short run).
 TEST(RuntimeUdpTest, PeerRestartRebaselinesSequenceGapCounting) {
@@ -311,8 +311,8 @@ TEST(RuntimeUdpTest, PeerRestartRebaselinesSequenceGapCounting) {
   ::close(raw_sender);
 }
 
-// REQ-RT-22, REQ-OPS-20: three or more ascending reordered frames during a long
-// run (seq > kReorderWindow) must not trigger short_run_restart, roll
+// REQ-OPS-20: three or more ascending reordered frames during a long run
+// (seq > kReorderWindow) must not trigger short_run_restart, roll
 // last_received_sequence backwards, or invent phantom sequence gaps.
 TEST(RuntimeUdpTest, LongRunAscendingReorderDoesNotTriggerShortRunRestart) {
   RuntimeUdpPeer receiver;
@@ -389,36 +389,6 @@ TEST(RuntimeUdpTest, RecordsLastRecvErrorOnSocketError) {
   DecodedFrame frame;
   EXPECT_EQ(peer.TryReceive(&frame), UdpStatus::kSocketError);
   EXPECT_EQ(peer.stats().last_recv_error, ECONNREFUSED);
-}
-
-// REQ-RT-22: permanent send errors trigger socket replacement, while transient
-// errors such as ICMP port unreachable (ECONNREFUSED) keep it.
-TEST(RuntimeUdpTest, SendErrorNeedsNewSocketClassifiesPermanentAndTransient) {
-  for (const int permanent : {EPIPE, ENOTCONN, EDESTADDRREQ, EBADF, ENOTSOCK,
-                              ENETUNREACH, EADDRNOTAVAIL}) {
-    EXPECT_TRUE(SendErrorNeedsNewSocket(permanent)) << std::strerror(permanent);
-  }
-  for (const int transient : {0, ECONNREFUSED, EAGAIN, EWOULDBLOCK, EINTR,
-                              ENOBUFS, ENETDOWN, EHOSTUNREACH}) {
-    EXPECT_FALSE(SendErrorNeedsNewSocket(transient))
-        << std::strerror(transient);
-  }
-}
-
-// REQ-RT-22: permanent receive errors trigger socket replacement, while
-// transient errors such as ICMP port unreachable (ECONNREFUSED) keep it.
-TEST(RuntimeUdpTest,
-     ReceiveErrorNeedsNewSocketClassifiesPermanentAndTransient) {
-  for (const int permanent :
-       {EBADF, ENOTCONN, ENOTSOCK, EPIPE, ENETUNREACH, EADDRNOTAVAIL}) {
-    EXPECT_TRUE(ReceiveErrorNeedsNewSocket(permanent))
-        << std::strerror(permanent);
-  }
-  for (const int transient : {0, ECONNREFUSED, EAGAIN, EWOULDBLOCK, EINTR,
-                              ENOBUFS, ENETDOWN, EHOSTUNREACH}) {
-    EXPECT_FALSE(ReceiveErrorNeedsNewSocket(transient))
-        << std::strerror(transient);
-  }
 }
 
 // REQ-RT-22: binding an IPv4 local_address that is not assigned to the host

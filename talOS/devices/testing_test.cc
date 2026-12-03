@@ -23,6 +23,7 @@
 #include "talOS/devices/access.h"
 #include "talOS/devices/devices.h"
 #include "talOS/driver_station/driver_station.h"
+#include "talOS/hardware/feedback.h"
 #include "talOS/hardware/packet.h"
 #include "talOS/node/sim_access.h"
 #include "target_test/target_test_message_generated.h"
@@ -571,9 +572,10 @@ TEST_F(SimHardwareTest, ADisconnectedMotorsTemperatureReadsZeroAt500Ms) {
 
 // REQ-DEV-07, REQ-CONTRACT-32: a disconnected motor's frames stopped, as
 // PhoenixBackend::Read reads it: its FaultField's limit bits hold until that
-// field is kFaultFieldMaxAgeUs (50 ms) old, then clear; its position and
-// velocity ages, and a disconnected CANcoder's, grow from the last State that
-// read it connected (the age injected then, plus the sample time since).
+// field is DiagnosticMaxAgeUs (50 ms at this config's 200 Hz) old, then
+// clear; its position and velocity ages, and a disconnected CANcoder's, grow
+// from the last State that read it connected (the age injected then, plus
+// the sample time since).
 // Reconnected, it reads its injected ages and switches again.
 TEST_F(SimHardwareTest, ADisconnectedDeviceAgesAsPhoenixReportsIt) {
   hw.set_motor("mech", "braked", 0, 0, 3000, 1000);
@@ -608,6 +610,55 @@ TEST_F(SimHardwareTest, ADisconnectedDeviceAgesAsPhoenixReportsIt) {
   EXPECT_EQ(Motor("braked").fault_flags, hardware::kMotorForwardHardLimitFlag);
   EXPECT_EQ(Motor("braked").position_age_us, 3000u);
   EXPECT_EQ(Sensor("angle").velocity_age_us, 4000u);
+}
+
+// REQ-DEV-07, REQ-CONTRACT-32: on a slow status bus the limit bits of a
+// disconnected motor clear at the bound PhoenixBackend::Read and
+// PhysicsSimBackend use, DiagnosticMaxAgeUs(status_hz) (250 ms at 10 Hz),
+// not at the 50 ms of a 50 Hz bus.
+TEST(SimHardwareDiagnosticAge, ASlowBusHoldsLimitBitsForItsScaledBound) {
+  auto sim = Sim::FromToml(R"(
+[robot]
+period_us = 5000
+command_timeout_us = 400000
+status_hz = 10.0
+[subsystems.mech.motors.braked]
+can_id = 1
+[subsystems.mech.motors.other]
+can_id = 2
+)");
+  const auto config =
+      config::ParseRobotConfig(detail::SimAccess::config_path(sim));
+  const auto id =
+      detail::HardwareAccess::device_id(config, "mech", Kind::kMotor, "braked");
+  const auto flags = [&] {
+    const auto state = LatestState(sim);
+    for (std::size_t i = 0; i < state.motor_count; ++i) {
+      if (state.motors[i].id == id) return state.motors[i].fault_flags;
+    }
+    ADD_FAILURE() << "no sample of motor braked";
+    return ~0u;
+  };
+  SimHardware hw{sim};
+  sim.step(0ms);
+  hw.enable();
+  hw.set_limit_switches("mech", "braked", true, false);
+  sim.step(5ms);
+  const std::uint64_t read_us = LatestState(sim).sample_time_us;
+  ASSERT_EQ(flags(), hardware::kMotorForwardHardLimitFlag);
+  ASSERT_EQ(hardware::DiagnosticMaxAgeUs(10.0), 250'000u);
+  hw.set_connected("mech", "braked", false);
+  // As in ADisconnectedDeviceAgesAsPhoenixReportsIt: 1 µs of latency puts
+  // the sample 1 µs before the bound.
+  sim.step(245ms);
+  hw.set_gateway_clock(0us, 1us);
+  sim.step(5ms);
+  ASSERT_EQ(LatestState(sim).sample_time_us - read_us, 249'999u);
+  EXPECT_EQ(flags(), hardware::kMotorForwardHardLimitFlag);
+  hw.set_gateway_clock(0us, 5000us);
+  sim.step(5ms);
+  ASSERT_EQ(LatestState(sim).sample_time_us - read_us, 250'000u);
+  EXPECT_EQ(flags(), 0u);
 }
 
 // REQ-DEV-07: a rebooted RoboRIO has never received a frame from a device
@@ -1367,6 +1418,83 @@ dio = 0
   }
 }
 
+// REQ-SAFE-22: followers resolve as Gateway::Accept resolves them. A
+// follower applies its master's mode whatever it was sent itself, neutral
+// while the pair may not drive, and its ideal axis moves with its master's,
+// sign-opposed for oppose_master.
+TEST(SimHardwareFollowers, AFollowerAppliesItsMastersModeNotItsOwn) {
+  constexpr std::string_view kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 50000
+[subsystems.mech.motors.master]
+can_id = 1
+[subsystems.mech.motors.same]
+can_id = 2
+follow = "master"
+[subsystems.mech.motors.opposed]
+can_id = 3
+follow = "master"
+oppose_master = true
+)";
+  auto sim = Sim::FromToml(kToml);
+  const auto config =
+      config::ParseRobotConfig(detail::SimAccess::config_path(sim));
+  const auto& devices = config.subsystems.at("mech");
+  SimHardware hw{sim};
+  hw.ideal_motors();
+  sim.step(0ms);
+  hw.enable();
+  const auto id = [&](std::string_view motor) {
+    return detail::HardwareAccess::device_id(config, "mech", Kind::kMotor,
+                                             motor);
+  };
+  const auto velocity = [&](std::string_view motor) {
+    const auto state = LatestState(sim);
+    for (std::size_t i = 0; i < state.motor_count; ++i) {
+      if (state.motors[i].id == id(motor)) return state.motors[i].velocity_rps;
+    }
+    ADD_FAILURE() << "No state for motor " << motor;
+    return 0.0;
+  };
+  // One velocity demand for the master and one for both followers, neutral
+  // where it is 0.
+  const auto send = [&](double master, double follower) {
+    auto command = DriveAll(LatestState(sim), devices);
+    for (std::size_t i = 0; i < command.count; ++i) {
+      const double demand =
+          command.motors[i].id == id("master") ? master : follower;
+      command.motors[i].mode = demand != 0 ? Mode::kVelocity : Mode::kNeutral;
+      command.motors[i].demand = demand;
+    }
+    SendRequest(sim, "mech", command);
+  };
+
+  // The master set, its followers left unset (neutral): they follow.
+  send(40.0, 0.0);
+  sim.step(5ms);
+  EXPECT_EQ(hw.applied_motor("mech", "same").mode, Mode::kVelocity);
+  EXPECT_EQ(hw.applied_motor("mech", "opposed").mode, Mode::kVelocity);
+  EXPECT_DOUBLE_EQ(velocity("same"), 40.0);
+  EXPECT_DOUBLE_EQ(velocity("opposed"), -40.0);
+
+  // A follower's own demand with its master neutral is ignored.
+  send(0.0, 20.0);
+  sim.step(5ms);
+  EXPECT_EQ(hw.applied_motor("mech", "same").mode, Mode::kNeutral);
+  EXPECT_EQ(hw.applied_motor("mech", "opposed").mode, Mode::kNeutral);
+  EXPECT_NE(velocity("same"), 20.0);
+
+  // A master that may not drive leaves its followers neutral.
+  send(40.0, 40.0);
+  sim.step(5ms);
+  ASSERT_EQ(hw.applied_motor("mech", "same").mode, Mode::kVelocity);
+  hw.set_connected("mech", "master", false);
+  sim.step(5ms);
+  EXPECT_EQ(hw.applied_motor("mech", "same").mode, Mode::kNeutral);
+  EXPECT_EQ(hw.applied_motor("mech", "opposed").mode, Mode::kNeutral);
+}
+
 // REQ-SAFE-22, REQ-SAFE-24, REQ-DEV-07: a CAN brownout resets every CAN
 // device at once. The RoboRIO reads the restoring Pigeon valid, but the
 // gateway masks it with the motor until the restore ends, so no State in
@@ -1587,6 +1715,50 @@ can_id = 1
   sim.step(10ms);
   EXPECT_EQ(hw.applied_motor("lift", "m").mode, Mode::kDutyCycle);
   EXPECT_DOUBLE_EQ(hw.applied_motor("lift", "m").demand, 0.25);
+}
+
+// REQ-DEV-07: a voltage demand reads back as the motor's applied voltage on
+// the next State, as the ideal SimBackend reports it: clamped to the motor's
+// max_voltage by the devices layer, and 0 once the robot is disabled.
+TEST(SimHardwareVoltage, AVoltageDemandReadsBackAsAppliedVoltage) {
+  struct Lift {
+    explicit Lift(Node& n) : target{n}, motor{n, "m"} {}
+    void update() {
+      if (const auto* goal = target.get()) {
+        motor.set_voltage(goal->position_rot());
+      }
+    }
+    Target<target_test::Goal> target;
+    Motor motor;
+  };
+  constexpr std::string_view kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.lift.motors.m]
+can_id = 1
+max_voltage = 8
+)";
+  auto sim = Sim::FromToml(kToml);
+  auto& lift = sim.add<Lift>("lift");
+  SimHardware hw{sim};
+  hw.enable();
+  hw.set_driver_station(
+      DsPacket(driver_station::kEnabled | driver_station::kTeleop));
+  sim.step(10ms);
+
+  PublishTarget(sim, "lift", "teleop", target_test::Goal{6.0});
+  sim.step(20ms);
+  EXPECT_DOUBLE_EQ(lift.motor.voltage(), 6.0);
+
+  PublishTarget(sim, "lift", "teleop", target_test::Goal{-20.0});
+  sim.step(20ms);
+  EXPECT_DOUBLE_EQ(lift.motor.voltage(), -8.0);
+
+  hw.enable(false);
+  sim.step(20ms);
+  EXPECT_EQ(lift.motor.voltage(), 0.0);
 }
 
 // REQ-SAFE-31: a node restarted during a link outage, while no hardware

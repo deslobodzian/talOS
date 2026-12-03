@@ -89,7 +89,7 @@ Every 200 carries `Cache-Control` (REQ-OPS-34):
 |---|---|---|
 | A content-hashed asset: a file directly under `assets/` named `<name>-<hash>.<ext>`, the hash 8 characters of `A-Za-z0-9_-` (what Studio's Vite build emits; the form is all the bridge checks, so a hand-placed `assets/icon-settings.svg` is cached as one) | `public, max-age=31536000, immutable` | its bytes never change under that name |
 | Every other static file: `index.html` and `drive.html` however reached (`/`, `/index.html`, `/drive`, `/drive.html`), a favicon, a file under `assets/` whose name does not have that form | `no-cache` | revalidated on every load, so a deploy's new page, and the asset names it carries, is seen at once |
-| The JSON endpoints (`/channels.json`, `/telemetry.json`, `/system.json`, `/declared.json`, `/manifest.json`, `/drive/layout.json`) | `no-store` | live snapshots with no validator to revalidate against, so never stored |
+| The JSON endpoints (`/channels.json`, `/telemetry.json`, `/system.json`, `/declared.json`, `/manifest.json`, `/drive/layout.json`, `/drive/summary.json`) | `no-store` | live snapshots with no validator to revalidate against, so never stored |
 
 For example:
 
@@ -264,7 +264,8 @@ message, a dictionary page and a telemetry keyframe go first: no pieces
 message goes while one is pending (`ClientFeeds::PiecesMayGo` in
 [`telemetry.h`](telemetry.h)). While a pieces message is owed, the client's
 telemetry updates leave room for it in the client's own bucket
-(`PiecesRoom`, `AffordProgrammerSend` in [`drive.h`](drive.h); the shared
+(`PiecesRoom` in [`pieces.h`](pieces.h), `AffordProgrammerSend` in
+[`drive.h`](drive.h); the shared
 bucket and the shared reservation see only an update's own bytes), so
 telemetry that would fill the share cannot starve the pieces; telemetry
 keeps at least 3/4 of the share, and an update waits at most one pieces
@@ -425,8 +426,9 @@ refills after a dictionary.
 
 A page that connects into a bucket the slot's previous connections drained
 (pages that keep reconnecting) is accepted at once and then waits for its
-dictionary. Meanwhile it hears `talos.drive.heartbeat` every 100 ms (36 B
-each, affordable within 1.5 ms of being due at 24,000 B/s) and possibly a
+dictionary. Meanwhile it hears `talos.drive.heartbeat` every 100 ms (34 B
+each, 32 B of text and a 2-byte WebSocket header, affordable within 1.5 ms
+of being due at 24,000 B/s; `drive.h` asserts the 34 B) and possibly a
 summary; the dictionary pages follow, whole and in order, as soon as the
 bucket holds each, then the keyframe. From an empty bucket that takes at
 most about 0.8 s on the 2026 robot's config at the default 24,000 B/s (its
@@ -490,7 +492,7 @@ identifier `TLM3` ([`telemetry.fbs`](../../talOS/telemetry/telemetry.fbs)).
   new dictionary before its keyframe, including one that waits for the
   slot's bucket), when nothing has been sent for 100 ms. Like any message it
   goes only when the bucket affords it, which a bucket refilling at the
-  layout's rate does within `36 / budget_bytes_per_s` seconds.
+  layout's rate does within `34 / budget_bytes_per_s` seconds.
 - **`talos.drive.summary`**: what the `subsystems` widget needs that
   channels cannot give (a dead node raises no alert). Sent on connect and
   whenever it changes, at most once per 500 ms
@@ -527,7 +529,7 @@ identifier `TLM3` ([`telemetry.fbs`](../../talOS/telemetry/telemetry.fbs)).
   | `refusal_reason` | string (optional) | present with `launch_refused: true`: the launcher's refusal reason, truncated if needed to keep the message within 4,096 bytes |
 
 So a feed client hears something at least every 100 ms (plus the moments
-its bucket needs for a 36 B heartbeat) while the bridge runs and its socket
+its bucket needs for a 34 B heartbeat) while the bridge runs and its socket
 drains: 500 ms of silence means the dashboard-to-bridge
 link, a `sequence_id` that stops advancing means stale telemetry, and the
 RoboRIO link and protocol mismatch are their own alert channels

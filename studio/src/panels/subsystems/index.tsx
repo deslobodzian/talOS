@@ -15,7 +15,7 @@ import {nodeLiveness} from '../../data/freshness';
 import {useChannelStale, useDictionary, useRecorded, useSeries, useSnapshot, useSystem} from '../../data/hooks';
 import type {ChannelInfo} from '../../data/types';
 import type {SystemNode} from '../../system';
-import {rateKey} from '../../system';
+import {MAX_LATENCY_NOTE, rateKey, worstLatency} from '../../system';
 import {channelDisplayName, channelLeaf} from '../../ui/channel';
 import {duration, hertz, number} from '../../ui/formatters';
 import {EmptyState, StatusDot} from '../../ui/primitives';
@@ -61,14 +61,6 @@ function loopRate(node: SystemNode, rates: Record<string, number>): number | und
                         .map(s => rates[rateKey(node.name, s.id)])
                         .filter((r): r is number => r !== undefined && Number.isFinite(r));
   return measured.length ? Math.max(...measured) : undefined;
-}
-
-function worstLatency(node: SystemNode): number | undefined {
-  const latencies = node.sources
-                        .filter(s => s.kind === 'TIMER' || s.kind === 'WATCHER')
-                        .map(s => Number(s.max_latency_ns))
-                        .filter(n => Number.isFinite(n));
-  return latencies.length ? Math.max(...latencies) : undefined;
 }
 
 function ChannelRow(
@@ -231,7 +223,7 @@ function SubsystemCard(
   const disarmedStatus = formatDisarmedStatus(sub, infoBy, snapshot);
   const liveness = node ? nodeLiveness(node, {stale: graphStale}) : null;
   const loop = node ? loopRate(node, rates) : undefined;
-  const latency = node ? worstLatency(node) : undefined;
+  const latency = node ? worstLatency(node) : null;
   const lane = (name: string) =>
       <span key={name}
             className={'lane' + (selection?.selected === name ? ' selected' : '')}>
@@ -271,8 +263,8 @@ function SubsystemCard(
              liveness === 'unknown' ? 'unknown' : '—'}
           </dd></div>
         <div><dt>loop</dt><dd>{node ? hertz(loop) : '—'}</dd></div>
-        <div><dt>latency</dt>
-          <dd>{latency === undefined ? '—' : duration(latency)}</dd></div>
+        <div title={MAX_LATENCY_NOTE}><dt>latency</dt>
+          <dd>{latency === null ? '—' : duration(latency)}</dd></div>
       </dl>
     </div>
 

@@ -24,6 +24,7 @@
 #include <mutex>
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -48,6 +49,11 @@ V4L2Syscalls DefaultSyscalls() {
       .munmap_fn = [](void* addr, size_t len) { return ::munmap(addr, len); },
       .poll_fn = [](pollfd* fds, nfds_t nfds,
                     int timeout) { return ::poll(fds, nfds, timeout); },
+      .clock_gettime_fn =
+          [](clockid_t clock, timespec* now) {
+            return ::clock_gettime(clock, now);
+          },
+      .node_now_ns_fn = [] { return event::Poller::now().nanos(); },
   };
 }
 
@@ -59,6 +65,8 @@ V4L2Syscalls WithDefaults(V4L2Syscalls sys) {
   if (!sys.mmap_fn) sys.mmap_fn = defaults.mmap_fn;
   if (!sys.munmap_fn) sys.munmap_fn = defaults.munmap_fn;
   if (!sys.poll_fn) sys.poll_fn = defaults.poll_fn;
+  if (!sys.clock_gettime_fn) sys.clock_gettime_fn = defaults.clock_gettime_fn;
+  if (!sys.node_now_ns_fn) sys.node_now_ns_fn = defaults.node_now_ns_fn;
   return sys;
 }
 
@@ -678,6 +686,8 @@ class Source final : public CameraSource {
     talos::process::ConfigureBackgroundThread();
     std::string reason = "capture stopped";
     const CameraMode mode = CurrentMode();
+    // The driver's sequence of the previous buffer this stream dequeued.
+    std::optional<uint32_t> previous_sequence;
     while (!stop.stop_requested()) {
       pollfd poll_fd{fd_, POLLIN, 0};
       const int ready = sys_.poll_fn(&poll_fd, 1, 100);
@@ -705,11 +715,18 @@ class Source final : public CameraSource {
         reason = std::string("VIDIOC_DQBUF: ") + std::strerror(errno);
         break;
       }
+      // Frames the driver lost before this dequeue; the frame ids below
+      // stay the source's own count of delivered frames.
+      if (previous_sequence) {
+        dropped_frames_ +=
+            V4L2FramesLostBetween(*previous_sequence, buffer.sequence);
+      }
+      previous_sequence = buffer.sequence;
       timespec now{};
-      clock_gettime(CLOCK_MONOTONIC, &now);
+      sys_.clock_gettime_fn(CLOCK_MONOTONIC, &now);
       const int64_t delivery =
           static_cast<int64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
-      const int64_t node_delivery = event::Poller::now().nanos();
+      const int64_t node_delivery = sys_.node_now_ns_fn();
       const auto resolved = ResolveV4L2Timestamp(
           buffer.flags, buffer.timestamp, delivery, node_delivery, driver_);
       const size_t size = static_cast<size_t>(stride_) * mode.height;
@@ -748,8 +765,9 @@ class Source final : public CameraSource {
         }
       } else {
         // An errored or short driver buffer, or an MJPG frame that is
-        // truncated or does not decode to the mode's size; counted by the
-        // consumer through dropped_frames().
+        // truncated or does not decode to the mode's size; counted, with
+        // the frames lost before the dequeue, by the consumer through
+        // dropped_frames().
         ++dropped_frames_;
       }
       if (Ioctl(sys_, fd_, VIDIOC_QBUF, &buffer) < 0) {

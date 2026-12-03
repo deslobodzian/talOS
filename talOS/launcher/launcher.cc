@@ -200,11 +200,11 @@ DeliveryCounts DeliveryCountsOf(const introspect::NodeRecord& record) {
 // until the next claim (NodeRegistration::release); a killed run leaves its
 // row as its last sample left it. The supervision pass reads rows only
 // while the session runs (WatchRun), so this read, once per reaped run, is
-// what carries the counts a run gained while the session stopped (TODO.md
-// RT-7). A row is the run's only while it carries the run's pid and
-// session and a heartbeat at or after `spawned_ns`, the run's spawn on the
-// host monotonic clock: a claim stores a heartbeat, so a row the run
-// claimed has one, and a row an earlier run of a reused pid left behind
+// what carries the counts a run gained while the session stopped into the
+// session manifest (REQ-OPS-43). A row is the run's only while it carries the
+// run's pid and session and a heartbeat at or after `spawned_ns`, the run's
+// spawn on the host monotonic clock: a claim stores a heartbeat, so a row the
+// run claimed has one, and a row an earlier run of a reused pid left behind
 // does not, even when the run itself claimed none. Of those, the newest
 // heartbeat wins; a row claimed again during the read is passed over. A
 // released row another process claims before the reap is no longer the
@@ -383,28 +383,78 @@ class NamespaceNames {
   bool registry_prepared_{false};
 };
 
+// Feeds the service watchdog from the thread doing the session's end, after
+// supervision: the log summary reads every record of every run's log and can
+// outlast WATCHDOG_USEC. Beat() is called between bounded units of that work
+// (each log file, every kRecordsPerBeat records, each of the manifest's two
+// writes), never from a timer, so a summary that hangs inside one unit still
+// starves the watchdog, as a hung supervision pass does (REQ-OPS-07).
+class SessionEndWatchdog {
+ public:
+  static constexpr std::size_t kRecordsPerBeat = 4096;
+
+  explicit SessionEndWatchdog(const SupervisionClock& clock)
+      : clock_{clock}, interval_{notifier_.watchdog_interval()} {}
+
+  // Sends WATCHDOG=1 when half of WATCHDOG_USEC has passed since the last.
+  void Beat() {
+    if (!interval_) return;
+    const SupervisionTime now = clock_();
+    if (now < next_) return;
+    notifier_.Send("WATCHDOG=1");
+    next_ = ServiceNotifier::NextDeadline(now, *interval_);
+  }
+
+ private:
+  const SupervisionClock& clock_;
+  ServiceNotifier notifier_;
+  std::optional<std::chrono::microseconds> interval_;
+  SupervisionTime next_{SupervisionTime::min()};
+};
+
+// Marks each member whose run's log a byte cap shortened (`<log>.capped`,
+// CappedMarkerPath) though no live row showed it. One stat per log: done
+// before the end time is made durable, so the version written before the
+// log summary already names every capped log.
+void MarkCappedLogs(std::vector<NodeProcessInfo>& procs) {
+  for (auto& proc : procs) {
+    for (const auto& path : proc.log_paths) {
+      std::error_code ec;
+      if (std::filesystem::exists(event::log::CappedMarkerPath(path), ec))
+        proc.log_capped = true;
+    }
+  }
+}
+
 // Totals every run's event log into `procs` once the session has ended --
-// record counts, capped, gapped and damaged logs -- and returns the session's
+// record counts, gapped and damaged logs -- and returns the session's
 // exit status before the endpoint refusal: 0, or the last nonzero exit code of
 // a member whose exit counts (`exit_not_counted`, one per member, false: not
 // the Studio bridge, and its last run did not end by the stop signal the
 // launcher sent it, NodeRun::stopped_by_session).
 int SummarizeLogs(std::vector<NodeProcessInfo>& procs,
-                  const std::vector<bool>& exit_not_counted) {
+                  const std::vector<bool>& exit_not_counted,
+                  SessionEndWatchdog& watchdog) {
+  std::size_t walked = 0;
+  // Only counts: the summary is VisitLog's, as SummarizeLog's is.
+  const event::log::LogVisitor visitor{
+      .manifest = {}, .record = [&](const event::log::LogReader::Record&) {
+        if (++walked % SessionEndWatchdog::kRecordsPerBeat == 0)
+          watchdog.Beat();
+        return true;
+      }};
   int exit_status = 0;
   for (std::size_t i = 0; i < procs.size(); ++i) {
     auto& proc = procs[i];
     // Every run's log: a restarted node's records are the sum of its runs.
     for (const auto& path : proc.log_paths) {
-      std::error_code ec;
-      if (std::filesystem::exists(event::log::CappedMarkerPath(path), ec))
-        proc.log_capped = true;
       bool gapped = false;
       // The segments a capped log kept, then the newest (LogSegmentFiles).
       for (const auto& file : event::log::LogSegmentFiles(path)) {
+        watchdog.Beat();
         // Streamed: shutdown memory does not grow with the logs' size.
         try {
-          const auto summary = event::log::SummarizeLog(file);
+          const auto summary = event::log::VisitLog(file, visitor);
           proc.record_count += summary.record_count;
           if (!summary.damage.clean()) proc.RecordRecorderFailure(path);
           if (summary.gaps > 0) gapped = true;
@@ -1066,11 +1116,14 @@ int Launcher::RunSession(StopSignals& stop_signals) {
                      std::chrono::milliseconds{options_.restart_window_ms}};
 
   auto node_specs = DiscoverNodes(robot_config, options_);
+  // Kept in the session manifest (REQ-OPS-30).
+  std::string studio_bridge_left_out;
   if (options_.start_studio_bridge && BundleWithoutStudio(options_)) {
-    ConsoleLine(std::cerr)
-        << "[launcher] this bundle carries no Studio (its talos_bundle "
-           "sets no studio_bridge and studio_webroot); session runs "
-           "without Studio\n";
+    studio_bridge_left_out =
+        "this bundle carries no Studio (its talos_bundle sets no "
+        "studio_bridge and studio_webroot)";
+    ConsoleLine(std::cerr) << "[launcher] " << studio_bridge_left_out
+                           << "; session runs without Studio\n";
   }
   if (node_specs.empty()) {
     constexpr std::string_view kMessage = "no nodes declared in config";
@@ -1078,20 +1131,22 @@ int Launcher::RunSession(StopSignals& stop_signals) {
     return RefuseLaunch(kMessage, &robot_config, stop_signals);
   }
   // A member's name is its file names (<name>.log, <name>.tlog) and its
-  // registry row. Subsystem keys are unique, so two members of one name are
-  // a subsystem and a member the launcher adds (the hardware bridge, the
-  // sim gateway, the Studio bridge): refused, naming the key, since either
-  // would take the other's files and the launcher's own would be taken for
-  // the robot's node, or the reverse.
-  for (std::size_t i = 0; i < node_specs.size(); ++i) {
-    for (std::size_t j = i + 1; j < node_specs.size(); ++j) {
-      if (node_specs[i].name != node_specs[j].name) continue;
-      const NodeSpec& added =
-          node_specs[i].studio_bridge ? node_specs[i] : node_specs[j];
+  // registry row. A subsystem keyed by the name of a member the launcher
+  // adds (the hardware bridge always, the sim gateway and the Studio bridge
+  // when this roster has them) is refused, naming the key, whether or not
+  // the table has a `node`: with one, either member would take the other's
+  // files and the launcher's own would be taken for the robot's node, or the
+  // reverse; without one, its keys and devices would be judged against the
+  // launcher's member, which reads no subsystem table of its own.
+  if (const toml::table* subsystems =
+          robot_config.toml_data["subsystems"].as_table()) {
+    for (const NodeSpec& spec : node_specs) {
+      const bool added = spec.studio_bridge || spec.sim_gateway ||
+                         spec.name == kHardwareNodeName;
+      if (!added || !subsystems->contains(spec.name)) continue;
       const std::string message =
-          "[subsystems." + node_specs[i].name +
-          "] has the name of the launcher's own " +
-          (added.studio_bridge
+          "[subsystems." + spec.name + "] has the name of the launcher's own " +
+          (spec.studio_bridge
                ? "Studio bridge, which --start-studio-bridge adds"
                : "roster member of that name") +
           "; rename the subsystem";
@@ -1163,7 +1218,7 @@ int Launcher::RunSession(StopSignals& stop_signals) {
     diagnostics = DescribeGraph(
         node_specs, options_, described, TargetSourcesOf(robot_config),
         TargetModeSourcesOf(robot_config), robot_config.require_target_coverage,
-        starts_roster ? process::StopFd() : -1);
+        TargetLanesOf(robot_config), starts_roster ? process::StopFd() : -1);
   } catch (const std::exception& e) {
     ConsoleLine(std::cerr) << "launcher: " << e.what() << "\n";
     return RefuseLaunch(e.what(), &robot_config, stop_signals);
@@ -1176,6 +1231,9 @@ int Launcher::RunSession(StopSignals& stop_signals) {
   }
   for (auto& finding :
        LintParameterKeys(robot_config, described, options_.config_path)) {
+    diagnostics.push_back(std::move(finding));
+  }
+  for (auto& finding : LintRemapEntries(robot_config, described)) {
     diagnostics.push_back(std::move(finding));
   }
   for (auto& finding : LintPythonActuatorPeriods(robot_config, described)) {
@@ -1212,7 +1270,9 @@ int Launcher::RunSession(StopSignals& stop_signals) {
   }
   PrintDeclaredGraph(described, diagnostics, declared_topics, graph_path);
   // Its warning is in the graph above; an observer's absence stops nothing.
-  DropUnansweredStudioBridge(node_specs, described);
+  if (auto reason = DropUnansweredStudioBridge(node_specs, described)) {
+    studio_bridge_left_out = std::move(*reason);
+  }
 
   // Checked after dropping an unanswered Studio bridge so an absent observer
   // never causes an off-by-one capacity refusal.
@@ -1294,6 +1354,7 @@ int Launcher::RunSession(StopSignals& stop_signals) {
   manifest.period_us = robot_config.hardware.period_us;
   manifest.command_timeout_us = robot_config.hardware.command_timeout_us;
   manifest.declared_topics = declared_topics;
+  manifest.studio_bridge_left_out = studio_bridge_left_out;
   manifest.start_wall_ns = WallClockNanos();
   session_manifest_ = manifest;
   PersistManifest({});
@@ -1435,9 +1496,24 @@ int Launcher::RunSession(StopSignals& stop_signals) {
 
   Supervise(manifest, procs, launches, studio, sim_gateway_index,
             status_observer.get(), deadline);
+  // Supervision returns once every run is reaped, after the two-phase stop
+  // (bridge, then the rest): nothing below delays an actuator's stop.
   manifest.end_wall_ns = WallClockNanos();
+  session_manifest_.end_wall_ns = manifest.end_wall_ns;
+  // Supervision's beats end with it; the session's end beats on until its
+  // final manifest is durable.
+  SessionEndWatchdog watchdog{options_.supervision_clock};
+  watchdog.Beat();
+  // The end is durable before the log summary, which reads every run's log
+  // and can take long: a power loss during it keeps a manifest that records
+  // the end, every capped log, and record_count 0 (the summary's totals are
+  // the final version, below).
+  MarkCappedLogs(procs);
+  PersistManifest(procs, /*durable=*/true);
+  watchdog.Beat();
   // Every run has been reaped and its group killed, so the pipes end.
   output_->Stop();
+  watchdog.Beat();
   for (const auto& proc : procs) {
     const std::string path = NodeOutputPath(options_.output_dir, proc.name);
     if (const uint64_t dropped = output_->Dropped(path); dropped != 0)
@@ -1459,12 +1535,16 @@ int Launcher::RunSession(StopSignals& stop_signals) {
     exit_not_counted.push_back(runs.empty() || runs.back().stopped_by_session ||
                                (studio && i == studio->index()));
   }
-  int exit_status = SummarizeLogs(procs, exit_not_counted);
+  int exit_status = SummarizeLogs(procs, exit_not_counted, watchdog);
   if (endpoints_refused_) exit_status = 1;
   manifest.nodes = std::move(procs);
+  // Retention without the session lock removes a session only from here on.
+  manifest.final_version = true;
 
   session_manifest_ = manifest;
+  watchdog.Beat();
   PersistManifest(manifest.nodes, /*durable=*/true);
+  watchdog.Beat();
   PrintManifest(manifest);
   return exit_status;
 }

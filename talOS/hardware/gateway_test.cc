@@ -1178,6 +1178,11 @@ TEST(Gateway, NeutralRefusedWhileUnableToDriveIsNotARejection) {
     with_feedforward.motors[0].feedforward_v = 1;
     EXPECT_FALSE(g.Accept(with_feedforward, 7, 1000));
     EXPECT_EQ(g.snapshot().counters.rejected_command_count, 4u);
+    // Nor is one of the right identity whose observation has expired: only
+    // a current neutral is exempt.
+    EXPECT_FALSE(
+        g.Accept(neutral, 8, 1000 + SwerveConfig().command_timeout_us));
+    EXPECT_EQ(g.snapshot().counters.rejected_command_count, 5u);
     EXPECT_EQ(backend.applied, 0);
   }
 }
@@ -1376,6 +1381,7 @@ TEST(Gateway, PwmRequestsReachTheBackendAsSentAndABadOneRejectsTheCommand) {
 // The RoboRIO's loop watchdog arms on command_expiry_us, so it must be the
 // first tick time that invalidates the command, counted from the older of its
 // acceptance and the State it was built from.
+// REQ-SAFE-16
 TEST(Gateway, CommandExpiryIsTheFirstTickThatInvalidatesTheCommand) {
   FakeBackend backend;
   Gateway g{SwerveConfig(true), backend, 1};
@@ -1390,6 +1396,7 @@ TEST(Gateway, CommandExpiryIsTheFirstTickThatInvalidatesTheCommand) {
   EXPECT_FALSE(g.snapshot().flags & kCommandActive);
   EXPECT_EQ(g.command_expiry_us(), 0u);
 }
+// REQ-SAFE-18
 TEST(Gateway, DisableAndTelemetryFailureInvalidateOutstandingCommands) {
   FakeBackend backend;
   Gateway g{SwerveConfig(true), backend, 1};
@@ -1410,6 +1417,7 @@ TEST(Gateway, DisableAndTelemetryFailureInvalidateOutstandingCommands) {
   EXPECT_FALSE(g.Accept(command, 1, 5000));
   EXPECT_TRUE(g.Accept(Request(g), 0, 5000));
 }
+// REQ-SAFE-22
 TEST(Gateway, InvalidMotorFeedbackIsolatesOnlyThatMotor) {
   FakeBackend backend;
   auto config = SwerveConfig(true);
@@ -1424,6 +1432,7 @@ TEST(Gateway, InvalidMotorFeedbackIsolatesOnlyThatMotor) {
   EXPECT_FALSE(g.snapshot().flags & kHardwareFault);
 }
 
+// REQ-SAFE-22
 TEST(Gateway, NeutralizedMasterAlsoNeutralizesFollowerRegardlessOfOrder) {
   for (bool master_first : {false, true}) {
     auto config = SwerveConfig(true);
@@ -2291,15 +2300,29 @@ TEST(Gateway, NeutralRefusedDuringTotalLossIsNotARejection) {
   ++misidentified.config_id;
   EXPECT_FALSE(g.Accept(misidentified, 5, 6000));
   EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
+  // Nor is a neutral that is not current: its observation is current one
+  // microsecond inside command_timeout_us and expired at it, and one of
+  // another motor count matches no configuration. (No sequence is old here:
+  // the loss's new epoch forgot the last accepted one, and none is accepted
+  // during the loss.)
+  const uint64_t timeout = SwerveConfig().command_timeout_us;
+  EXPECT_FALSE(g.Accept(neutral, 6, 6000 + timeout - 1));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
+  EXPECT_FALSE(g.Accept(neutral, 7, 6000 + timeout));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 3u);
+  auto miscounted = neutral;
+  --miscounted.count;
+  EXPECT_FALSE(g.Accept(miscounted, 8, 6000));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 4u);
   EXPECT_EQ(backend.applied, 0);
 }
 
 // While enabled and faulted (e.g. after consecutive global apply failures
-// latch fault_), State carries kHardwareFault, so every node flushes neutral
+// latch a fault), State carries kHardwareFault, so every node flushes neutral
 // and the bridge forwards that merge with the fault's epoch. Refusing those
 // current neutrals is the gate working and must not inflate
 // rejected_command_count; a driving or misidentified command still counts.
-// REQ-OPS-20
+// REQ-OPS-20, REQ-SAFE-17
 TEST(Gateway, NeutralRefusedWhileFaultedIsNotARejection) {
   FakeBackend backend;
   Gateway g{SwerveConfig(true), backend, 1};
@@ -2332,7 +2355,79 @@ TEST(Gateway, NeutralRefusedWhileFaultedIsNotARejection) {
   ++misidentified.config_id;
   EXPECT_FALSE(g.Accept(misidentified, seq++, now));
   EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
+  // So does a neutral that is not current: expired at command_timeout_us
+  // (current one microsecond inside it), or of another motor count. (No
+  // sequence is old here: the fault's new epoch forgot the last accepted
+  // one, and none is accepted while faulted.)
+  const uint64_t timeout = SwerveConfig().command_timeout_us;
+  EXPECT_FALSE(g.Accept(neutral, seq++, now + timeout - 1));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
+  EXPECT_FALSE(g.Accept(neutral, seq++, now + timeout));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 3u);
+  auto miscounted = neutral;
+  --miscounted.count;
+  EXPECT_FALSE(g.Accept(miscounted, seq++, now));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 4u);
   EXPECT_EQ(backend.applied, applied_before);
+}
+
+// While a configure is in progress, enabled or not, the gateway takes no
+// command and every node flushes neutral: a current neutral (its
+// observation one microsecond inside command_timeout_us) is refused
+// without counting, while one expired at the timeout, or of another motor
+// count, is counted.
+// REQ-SAFE-17
+TEST(Gateway, NeutralRefusedWhileConfiguringIsNotARejection) {
+  struct PendingConfigure : FakeBackend {
+    void BeginConfigure(const Config&) override {}
+    ConfigureStatus PollConfigure() override {
+      return ConfigureStatus::kPending;
+    }
+  } backend;
+  const auto config = SwerveConfig(true);
+  Gateway g{config, backend, 1};
+  g.Tick(1000, false);
+  auto changed = config;
+  changed.motors[0].slots[0].p = 1;
+  ASSERT_TRUE(g.BeginReconfigure(changed));
+  g.Tick(2000, true);
+  ASSERT_TRUE(g.configuring());
+  const auto neutral = AllMotorsNeutral(Request(g));
+  const uint64_t timeout = config.command_timeout_us;
+  EXPECT_FALSE(g.Accept(neutral, 1, 2000));
+  EXPECT_FALSE(g.Accept(neutral, 2, 2000 + timeout - 1));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 0u);
+  EXPECT_FALSE(g.Accept(neutral, 3, 2000 + timeout));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 1u);
+  auto miscounted = neutral;
+  --miscounted.count;
+  EXPECT_FALSE(g.Accept(miscounted, 4, 2000));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 2u);
+  EXPECT_EQ(backend.applied, 0);
+}
+
+// A gateway whose configure failed is unconfigured: enabled and
+// commissioned, it still takes no command, and every node flushes neutral.
+// A current all-neutral command is refused without counting; a command that
+// asks for output counts once. Neither drives: nothing reaches the backend,
+// no command is in force, and each tick sends neutral.
+// REQ-SAFE-17
+TEST(Gateway, NeutralRefusedWhileUnconfiguredIsNotARejection) {
+  FakeBackend backend;
+  backend.configure_ok = false;
+  Gateway g{SwerveConfig(true), backend, 1};
+  g.Tick(1000, true);
+  ASSERT_FALSE(g.configured());
+  const auto neutral = AllMotorsNeutral(Request(g));
+  EXPECT_FALSE(g.Accept(neutral, 1, 1000));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 0u);
+  EXPECT_FALSE(g.Accept(Request(g), 2, 1000));
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 1u);
+  const int neutral_before = backend.neutral;
+  g.Tick(2000, true);
+  EXPECT_EQ(backend.applied, 0);
+  EXPECT_FALSE(g.snapshot().flags & kCommandActive);
+  EXPECT_GT(backend.neutral, neutral_before);
 }
 
 // Total loss is not latched and clears in its own epoch, so a command built
@@ -2568,11 +2663,14 @@ TEST(Gateway, RepeatedConfigurationPushIsIdempotent) {
   EXPECT_EQ(backend.configure_calls, configures + 1);
   EXPECT_NE(g.snapshot().epoch, epoch);
 }
-// While a device restore runs, its worker owns the devices: every push is
-// refused, an identical one while enabled included, until PollRestore ends it.
+// While a device restore runs, its worker owns the devices: a changed push is
+// refused, disabled too, until PollRestore ends it. An identical push touches
+// no device, so it succeeds, enabled or not, and the restore runs on.
 // REQ-SAFE-21
-TEST(Gateway, IdenticalEnabledPushIsRefusedWhileARestoreRuns) {
+TEST(Gateway, OnlyAnIdenticalPushSucceedsWhileARestoreRuns) {
   const auto config = SwerveConfig(true);
+  auto changed = config;
+  changed.motors[0].slots[0].p = 1.0;
   FakeBackend backend;
   Gateway g{config, backend, 1};
   g.Tick(1000, true);
@@ -2581,14 +2679,28 @@ TEST(Gateway, IdenticalEnabledPushIsRefusedWhileARestoreRuns) {
   g.Tick(2000, true);  // Finds the reset and begins its restore.
   ASSERT_EQ(backend.restoring_ids, std::vector<uint16_t>{config.motors[0].id});
   const int configures = backend.configure_calls;
-  EXPECT_FALSE(g.Reconfigure(config));
-  EXPECT_FALSE(g.BeginReconfigure(config));
-  EXPECT_EQ(backend.configure_calls, configures);
-  g.Tick(3000, true);  // Still restoring.
-  EXPECT_FALSE(g.Reconfigure(config));
-  g.Tick(4000, true);  // The restore ends.
+  const int neutrals = backend.neutral;
+  const auto epoch = g.snapshot().epoch;
   EXPECT_TRUE(g.Reconfigure(config));
+  EXPECT_TRUE(g.BeginReconfigure(config));
+  EXPECT_FALSE(g.configuring());
+  EXPECT_EQ(backend.neutral, neutrals);
+  EXPECT_EQ(g.snapshot().epoch, epoch);
+  g.Tick(3000, false);  // Disabled, still restoring.
+  EXPECT_FALSE(g.Reconfigure(changed));
+  EXPECT_FALSE(g.BeginReconfigure(changed));
+  EXPECT_EQ(g.config(), config);
   EXPECT_EQ(backend.configure_calls, configures);
+  g.Tick(4000, false);  // The restore ends.
+  EXPECT_EQ(g.restore_attempt_count(), 1u);
+  EXPECT_EQ(std::count_if(backend.calls.begin(), backend.calls.end(),
+                          [](const auto& call) {
+                            return call.kind ==
+                                   FakeBackend::Call::kRestoreFinished;
+                          }),
+            1);
+  EXPECT_TRUE(g.Reconfigure(changed));
+  EXPECT_EQ(backend.configure_calls, configures + 1);
 }
 // REQ-SAFE-21: a config change applies only while disabled
 TEST(Gateway, ReconfigurationRequiresDisabledOperation) {
@@ -2718,6 +2830,93 @@ TEST(Gateway, IdenticalEnabledConfigPreservesLatchedApplyFault) {
     g.Tick(5000, true);
     EXPECT_FALSE(g.snapshot().flags & kHardwareFault);
     EXPECT_TRUE(g.Accept(Request(g), seq++, 5000));
+  }
+}
+// REQ-SAFE-23: an enable clears only the apply-failure latch. The fault of a
+// failed configuration (refused as invalid, a failed Configure, or a failed
+// asynchronous configure) survives it, whether or not the latch had tripped
+// under the configuration before: the State keeps kHardwareFault and no
+// command drives. Only a configuration in force again clears it: an identical
+// push of the one still in force after a refused change, or a successful
+// configure, which also clears the latch with no failure between (kNone).
+TEST(Gateway, AnEnableKeepsTheFaultOfAFailedConfiguration) {
+  enum class Failure { kNone, kInvalid, kConfigure, kAsyncConfigure };
+  constexpr uint32_t kLimit = Gateway::kConsecutiveApplyFailureLimit;
+  for (const auto failure : {Failure::kNone, Failure::kInvalid,
+                             Failure::kConfigure, Failure::kAsyncConfigure}) {
+    for (const bool latched : {true, false}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "failure " << static_cast<int>(failure) << " latched "
+                   << latched);
+      FakeBackend backend;
+      const auto config = SwerveConfig(true);
+      Gateway g{config, backend, 1};
+      g.Tick(1000, true);
+      uint64_t sequence = 0;
+      if (latched) {
+        backend.apply_ok = false;
+        for (uint32_t i = 0; i < kLimit; ++i) {
+          EXPECT_FALSE(g.Accept(Request(g), ++sequence, 1000));
+        }
+        ASSERT_TRUE(g.snapshot().flags & kHardwareFault);
+        backend.apply_ok = true;
+      }
+      g.Tick(2000, false);
+      auto changed = config;
+      changed.motors[0].slots[0].p = 1;
+      switch (failure) {
+        case Failure::kNone:
+          ASSERT_TRUE(g.Reconfigure(changed));
+          break;
+        case Failure::kInvalid:
+          changed.motors[0].stator_limit_a = 150.0;
+          ASSERT_FALSE(g.Reconfigure(changed));
+          break;
+        case Failure::kConfigure:
+          backend.configure_ok = false;
+          ASSERT_FALSE(g.Reconfigure(changed));
+          break;
+        case Failure::kAsyncConfigure:
+          backend.configure_ok = false;
+          ASSERT_TRUE(g.BeginReconfigure(changed));
+          g.Tick(2500, false);
+          ASSERT_FALSE(g.configuring());
+          break;
+      }
+      backend.configure_ok = true;
+      g.Tick(3000, true);
+      const auto state = g.snapshot();
+      const int applied = backend.applied;
+      if (failure == Failure::kNone) {
+        EXPECT_FALSE(state.flags & kHardwareFault);
+        EXPECT_TRUE(g.Accept(Request(g), ++sequence, 3000));
+        continue;
+      }
+      EXPECT_TRUE(state.flags & kHardwareFault);
+      // A refused change leaves the configuration in force; a failed
+      // configure leaves none. Either way the State still names the
+      // configuration last in force.
+      EXPECT_EQ(g.configured(), failure == Failure::kInvalid);
+      EXPECT_EQ((state.flags & kConfigured) != 0u,
+                failure == Failure::kInvalid);
+      EXPECT_EQ(state.config_id, ConfigurationId(config));
+      EXPECT_FALSE(g.Accept(Request(g), ++sequence, 3000));
+      EXPECT_FALSE(g.snapshot().flags & kCommandActive);
+      EXPECT_EQ(backend.applied, applied);
+      // Enabled, the configuration last in force is refused: faulted when it
+      // is still in force, a change when it is not.
+      EXPECT_FALSE(g.Reconfigure(config));
+      EXPECT_TRUE(g.snapshot().flags & kHardwareFault);
+      g.Tick(4000, false);
+      const int configures = backend.configure_calls;
+      ASSERT_TRUE(g.Reconfigure(config));
+      // Still in force after a refused change: no device traffic.
+      EXPECT_EQ(backend.configure_calls,
+                configures + (failure == Failure::kInvalid ? 0 : 1));
+      g.Tick(5000, true);
+      EXPECT_FALSE(g.snapshot().flags & kHardwareFault);
+      EXPECT_TRUE(g.Accept(Request(g), ++sequence, 5000));
+    }
   }
 }
 // REQ-CONTRACT-02
@@ -2941,9 +3140,9 @@ TEST(ConfigWire, ChunksAndAssemblesConfigLosslessly) {
   }
 }
 
-// REQ-CONTRACT-02: fully capped Config serializes at exact maximum and
-// round-trips through chunk assembly
-TEST(ConfigWire, FullyCappedSerializationMatchesAssemblyLimit) {
+// A valid Config holding every device list at its cap with every name and
+// bus at its longest: it serializes to kMaxSerializedConfigSize.
+Config FullyCappedConfig() {
   Config config;
   config.motors.resize(kMaxMotors);
   config.sensors.resize(kMaxSensors);
@@ -2989,6 +3188,13 @@ TEST(ConfigWire, FullyCappedSerializationMatchesAssemblyLimit) {
   for (std::size_t i = 0; i < config.pwm_outputs.size(); ++i) {
     config.pwm_outputs[i].channel = static_cast<int>(i);
   }
+  return config;
+}
+
+// REQ-CONTRACT-02: fully capped Config serializes at exact maximum and
+// round-trips through chunk assembly
+TEST(ConfigWire, FullyCappedSerializationMatchesAssemblyLimit) {
+  const auto config = FullyCappedConfig();
   ASSERT_NO_THROW(Validate(config));
   EXPECT_EQ(SerializeConfig(config).size(), kMaxSerializedConfigSize);
 
@@ -3121,7 +3327,7 @@ TEST(ConfigWire, ReassemblesOutOfOrderIgnoresDuplicatesAndChecksTheCrc) {
   }
 }
 
-// REQ-CONTRACT-04: oversized chunk metadata is rejected before allocation
+// REQ-CONTRACT-04: oversized chunk metadata is rejected before assembly
 TEST(ConfigWire, RejectsUnboundedChunkMetadataAndRecovers) {
   const auto config = SwerveConfig(false);
   const auto chunks = CreateConfigChunks(config, 200);
@@ -3170,8 +3376,9 @@ TEST(ConfigWire, RejectsUnboundedChunkMetadataAndRecovers) {
     std::memcpy(bad_chunk.data(), &bad_header, sizeof(bad_header));
     ConfigAssembler assembler;
     std::string error;
-    // These headers must be rejected before starting an allocation-backed
-    // transfer, rather than eventually failing CRC or deserialization.
+    // AddChunk refuses each of these headers on its own geometry, before it
+    // starts a transfer or writes any byte into its fixed assembly buffer,
+    // rather than eventually failing CRC or deserialization.
     static_assert(
         noexcept(assembler.AddChunk(std::span<const uint8_t>{}, error)));
     EXPECT_EQ(assembler.AddChunk(bad_chunk, error),
@@ -3182,6 +3389,64 @@ TEST(ConfigWire, RejectsUnboundedChunkMetadataAndRecovers) {
                                        : ConfigAssembler::Status::kIncomplete);
     }
     EXPECT_EQ(assembler.config(), config);
+  }
+}
+
+// A header consistent in every other respect (stride, count, index, final
+// chunk size) but describing a transfer one byte past the assembly buffer is
+// refused, whatever its stride, so no chunk of it is written; a transfer at
+// both ceilings, kMaxSerializedConfigSize bytes in kMaxConfigChunkCount
+// one-byte chunks, assembles. (kMaxConfigChunkCount equals
+// kMaxSerializedConfigSize, and a chunk carries at least one byte, so a
+// consistent header past the count ceiling is past the size ceiling too.)
+// REQ-CONTRACT-04: oversized chunk metadata is rejected
+TEST(ConfigWire, RefusesAConsistentTransferPastTheCeilingsAndRecovers) {
+  const auto config = FullyCappedConfig();
+  ASSERT_NO_THROW(Validate(config));
+  ConfigAssembler assembler;
+  std::string error;
+  {
+    SCOPED_TRACE("at both ceilings");
+    const auto chunks =
+        CreateConfigChunks(config, sizeof(ConfigChunkHeader) + 1);
+    ASSERT_EQ(chunks.size(), kMaxConfigChunkCount);
+    for (std::size_t i = 0; i < chunks.size(); ++i) {
+      ASSERT_EQ(assembler.AddChunk(chunks[i], error),
+                i + 1 == chunks.size() ? ConfigAssembler::Status::kComplete
+                                       : ConfigAssembler::Status::kIncomplete)
+          << i << ": " << error;
+    }
+    EXPECT_EQ(assembler.config(), config);
+  }
+  constexpr uint32_t kPastSize = kMaxSerializedConfigSize + 1;
+  for (const std::size_t stride : {kMaxConfigChunkData, std::size_t{1}}) {
+    const auto count = static_cast<uint32_t>((kPastSize + stride - 1) / stride);
+    for (const uint32_t index : {uint32_t{0}, count - 1}) {
+      ConfigChunkHeader header;
+      header.config_id = ConfigurationId(config) + 1;
+      header.total_bytes = kPastSize;
+      header.chunk_count = static_cast<uint16_t>(count);
+      header.chunk_index = static_cast<uint16_t>(index);
+      header.chunk_bytes = static_cast<uint32_t>(
+          std::min<std::size_t>(stride, kPastSize - index * stride));
+      SCOPED_TRACE(::testing::Message()
+                   << "stride=" << stride << " count=" << count
+                   << " index=" << index << " bytes=" << header.chunk_bytes);
+      ASSERT_EQ(static_cast<std::size_t>(header.chunk_count), count);
+      std::vector<uint8_t> chunk(sizeof(ConfigChunkHeader) + header.chunk_bytes,
+                                 0xa5);
+      EncodeConfigChunkHeader(header, chunk.data());
+      EXPECT_EQ(assembler.AddChunk(chunk, error),
+                ConfigAssembler::Status::kInvalidChunk);
+      const auto chunks = CreateConfigChunks(config);
+      for (std::size_t i = 0; i < chunks.size(); ++i) {
+        EXPECT_EQ(assembler.AddChunk(chunks[i], error),
+                  i + 1 == chunks.size() ? ConfigAssembler::Status::kComplete
+                                         : ConfigAssembler::Status::kIncomplete)
+            << error;
+      }
+      EXPECT_EQ(assembler.config(), config);
+    }
   }
 }
 
@@ -3998,7 +4263,7 @@ TEST(Gateway, WatchdogNeutralRefreshesEveryTickUntilFreshCommand) {
   }
 }
 
-TEST(Gateway, PhysicsResetPreservesPositionAndRejectsOldDemand) {
+TEST(Gateway, PhysicsResetRestartsTheFrameAndRejectsOldDemand) {
   sim::PhysicsSimBackend backend;
   Gateway gateway{SwerveConfig(true), backend, 1};
   gateway.Tick(1000, true);
@@ -4023,12 +4288,14 @@ TEST(Gateway, PhysicsResetPreservesPositionAndRejectsOldDemand) {
   EXPECT_TRUE(gateway.Accept(stale, 200000, 106000));
   gateway.Tick(111000, true);  // Read while restoring, then restored.
   gateway.Tick(116000, true);
-  // Restored where the reset tick left it, past `before` rather than
-  // restarted at zero, and the stale demand drives nothing.
+  // Restored in a frame restarted at the reset, as a reset TalonFX reports
+  // its rotor: only the travel since, below `before`, while the module
+  // still turns, and the stale demand drives nothing.
   const auto restored = gateway.snapshot().motors[0];
   ASSERT_TRUE(restored.valid);
-  EXPECT_GT(restored.position_rot, before);
-  EXPECT_DOUBLE_EQ(restored.velocity_rps, 0.0);
+  EXPECT_GT(restored.position_rot, 0.0);
+  EXPECT_LT(restored.position_rot, before);
+  EXPECT_GT(restored.velocity_rps, 0.0);
   EXPECT_DOUBLE_EQ(restored.voltage, 0.0);
 }
 
@@ -4052,7 +4319,22 @@ TEST(Gateway, ASendFailureThatMasksTheLastValidSampleIsTotalLoss) {
   motor.can_id = 2;
   config.motors.push_back(motor);
   config.digital_outputs = {{21, "solenoid", 1}};
-  FakeBackend backend;
+  // Holds the solenoid as a backend does: as last applied, until Neutral
+  // turns every output off (the Backend contract).
+  class SolenoidBackend : public FakeBackend {
+   public:
+    bool ApplyOutputs(std::span<const DigitalOutputRequest> digital,
+                      std::span<const PwmRequest> pwm) override {
+      solenoid_on = !digital.empty() && digital[0].value;
+      return FakeBackend::ApplyOutputs(digital, pwm);
+    }
+    void Neutral() override {
+      solenoid_on = false;
+      FakeBackend::Neutral();
+    }
+    bool solenoid_on{false};
+  };
+  SolenoidBackend backend;
   Gateway g{config, backend, 1};
   const auto drive = [&g] {
     auto command = Request(g);
@@ -4064,6 +4346,7 @@ TEST(Gateway, ASendFailureThatMasksTheLastValidSampleIsTotalLoss) {
   };
   g.Tick(1000, true);
   ASSERT_TRUE(g.Accept(drive(), 1, 1000));
+  ASSERT_TRUE(backend.solenoid_on);
   backend.resets = {1};
   g.Tick(2000, true);
   ASSERT_FALSE(g.snapshot().motors[0].valid);
@@ -4079,6 +4362,7 @@ TEST(Gateway, ASendFailureThatMasksTheLastValidSampleIsTotalLoss) {
   EXPECT_FALSE(s.flags & kCommandActive);
   EXPECT_EQ(s.epoch, epoch + 1);
   EXPECT_GT(backend.neutral, neutrals);
+  EXPECT_FALSE(backend.solenoid_on);
 }
 
 // One master (id 1) and its follower (id 2), and nothing else.
@@ -4426,8 +4710,8 @@ uint64_t LateReadClock() { return late_read_us; }
 
 // No reset for a step the motor can make: across a wrap of Phoenix's
 // fixed-point position, after a held frame whose age widens the interval, or
-// over a tick whose feedback was read late; nor for any step of a remote
-// CANcoder motor, whose frame may be absolute and steps when its remote
+// over a tick whose feedback was read late or after one; nor for any step of a
+// remote CANcoder motor, whose frame may be absolute and steps when its remote
 // frames resume.
 TEST(Gateway, PositionStepsWithinMotorSpeedOrOnRemoteFeedbackAreNoReset) {
   const auto config = SwerveConfig(true);
@@ -4455,11 +4739,57 @@ TEST(Gateway, PositionStepsWithinMotorSpeedOrOnRemoteFeedbackAreNoReset) {
   late_read_us = 1104000;
   backend.positions[drive_id] = -16377.95;
   g.Tick(1004000, true);
+  // That late read's sample may have been taken when its tick began: 105 ms
+  // of travel to this read, plus the slack, allow 4.6 rotations; this 1.9 is
+  // the motor's free speed, 125 rotor rps, over those 105 ms.
+  late_read_us = 1109000;
+  backend.positions[drive_id] = -16376.05;
+  g.Tick(1109000, true);
   const auto s = g.snapshot();
   EXPECT_EQ(s.counters.device_reset_count, 0u);
   EXPECT_TRUE(s.motors[drive].valid);
   EXPECT_TRUE(s.motors[steer].valid);
   EXPECT_TRUE(backend.restoring_ids.empty());
+}
+
+// The jump bound at a robot's uptime, with both reads late: a sample taken
+// at most its age before its tick began, to when this tick's feedback was
+// read. The drive motor (sensor_to_mechanism_ratio 6.75) turns at most
+// 250 / 6.75 = 37.04 mechanism rps. Its earlier sample, read 30 ms late in
+// the tick at 1000 ms with a 10 ms age, may have been taken at 990 ms; this
+// tick begins at 1035 ms and reads at 1075 ms, so the interval is 1075 - 990
+// + 20 ms of slack = 105 ms and the bound 3.889 rotations. A step of 3.85 is
+// a fast move, no reset; 3.95 is a reset. The bound is the same at any
+// uptime; measured from the earlier read (1020 ms), from this tick's start
+// or without the age or the slack it falls below 3.85.
+// REQ-SAFE-24
+TEST(Gateway, RotorPositionJumpBoundRunsFromTheEarlierTickToThisRead) {
+  const auto config = SwerveConfig(true);
+  const auto drive = MotorIndex(config, Feedback::kRotor);
+  const uint16_t id = config.motors[drive].id;
+  ASSERT_EQ(config.motors[drive].sensor_to_mechanism_ratio, 6.75);
+  ASSERT_EQ(config.motors[drive].rotor_to_sensor_ratio, 1.0);
+  for (const double step : {3.85, 3.95}) {
+    SCOPED_TRACE(step);
+    FakeBackend backend;
+    Gateway g{config, backend, 1};
+    g.SetClock(LateReadClock);
+    backend.positions[id] = 100;
+    backend.position_ages[id] = 10000;
+    late_read_us = 1030000;
+    g.Tick(1000000, true);
+    ASSERT_TRUE(g.snapshot().motors[drive].valid);
+    backend.positions[id] = 100 + step;
+    backend.position_ages[id] = 0;
+    late_read_us = 1075000;
+    g.Tick(1035000, true);
+    const bool reset = step > 3.9;
+    const auto s = g.snapshot();
+    EXPECT_EQ(s.counters.device_reset_count, reset ? 1u : 0u);
+    EXPECT_EQ(s.motors[drive].valid, !reset);
+    EXPECT_EQ(backend.restoring_ids,
+              reset ? std::vector<uint16_t>{id} : std::vector<uint16_t>{});
+  }
 }
 
 // A sample the gateway invalidates carries zero in every measured field, as
@@ -4639,10 +4969,19 @@ TEST(Gateway, DeviceLocalApplyFailureIsolatesOnlyThatChain) {
   }
   EXPECT_EQ(g.snapshot().epoch, epoch);
 
-  // Restore is attempted while the motor still fails: the next fresh
-  // observation retries it once and re-isolates it, still without a fault.
-  now = 250000;
-  g.Tick(now, true);
+  // Restore is attempted, after its backoff, while the motor still fails:
+  // the next fresh observation retries it once and re-isolates it, still
+  // without a fault. The first failure (1 ms) restored it at 6 ms; that
+  // restore ended at 11 ms and the neutral send of that tick failed again,
+  // so the next restore waits the first backoff: 261 ms.
+  const auto attempts = g.restore_attempt_count();
+  while (g.restore_attempt_count() == attempts && now < 3000000) {
+    EXPECT_FALSE(g.snapshot().motors[0].valid);  // Neutral until restored.
+    now += 5000;
+    g.Tick(now, true);
+  }
+  ASSERT_GT(g.restore_attempt_count(), attempts);
+  EXPECT_EQ(now, 11000 + Gateway::kRestoreInitialBackoffUs);
   EXPECT_EQ(backend.restoring_ids, std::vector<uint16_t>{failed_id});
   now += 5000;
   g.Tick(now, true);  // Restored, in a State read before it was.
@@ -4652,7 +4991,10 @@ TEST(Gateway, DeviceLocalApplyFailureIsolatesOnlyThatChain) {
   ASSERT_TRUE(g.Accept(command_at(now), ++sequence, now));
   expect_isolated("failure after restore");
 
-  // Once sends succeed, the backed-off restore recovers the chain.
+  // Once sends succeed, the backed-off restore recovers the chain: the send
+  // at 271 ms failed 5 ms after the 261 ms restore ended, so the restore
+  // waits the doubled backoff.
+  const uint64_t failed_again = now;
   backend.failing_motors.clear();
   const auto restores = g.restore_attempt_count();
   while (g.restore_attempt_count() == restores && now < 3000000) {
@@ -4661,6 +5003,7 @@ TEST(Gateway, DeviceLocalApplyFailureIsolatesOnlyThatChain) {
     g.Tick(now, true);
   }
   ASSERT_GT(g.restore_attempt_count(), restores);
+  EXPECT_EQ(now, failed_again + 2 * Gateway::kRestoreInitialBackoffUs);
   now += 5000;
   g.Tick(now, true);  // Restored, in a State read before it was.
   now += 5000;
@@ -4684,6 +5027,327 @@ TEST(Gateway, DeviceLocalApplyFailureIsolatesOnlyThatChain) {
   EXPECT_FALSE(g.Accept(command_at(now), ++sequence, now));
   EXPECT_EQ(backend.applied, applied);
   EXPECT_FALSE(g.snapshot().flags & kCommandActive);
+}
+
+// The gateway's unavailable set holds every configured motor and CAN sensor,
+// but a backend may name other ids. A send-failed motor the gateway cannot
+// add to the set (full of such ids) cannot be masked, so its send is a global
+// apply failure: Accept returns (no endless isolation pass), every output goes
+// neutral, the command is refused, and the consecutive limit latches a fault.
+// REQ-SAFE-23: a device-local send failure isolates that motor chain, a
+// global apply failure neutralizes every output
+TEST(Gateway, ASendFailedMotorTheUnavailableSetCannotHoldNeutralizesAll) {
+  FakeBackend backend;
+  for (std::size_t i = 0; i < kMaxMotors + kMaxSensors; ++i) {
+    backend.unavailable.push_back(static_cast<uint16_t>(100 + i));
+  }
+  const auto config = SwerveConfig(true);
+  Gateway g{config, backend, 1};
+  backend.failing_motors = {config.motors[0].id};
+  uint64_t now = 1000;
+  for (uint32_t i = 1; i <= Gateway::kConsecutiveApplyFailureLimit; ++i) {
+    g.Tick(now, true);
+    ASSERT_TRUE(g.snapshot().motors[0].valid) << i;
+    const int neutrals = backend.neutral;
+    EXPECT_FALSE(g.Accept(Request(g), i, now)) << i;
+    EXPECT_GT(backend.neutral, neutrals) << i;
+    const auto s = g.snapshot();
+    EXPECT_FALSE(s.flags & kCommandActive) << i;
+    EXPECT_EQ(s.counters.apply_failure_count, i);
+    EXPECT_EQ((s.flags & kHardwareFault) != 0,
+              i == Gateway::kConsecutiveApplyFailureLimit)
+        << i;
+    now += 5000;
+  }
+}
+
+// A motor whose sends keep failing (every send, or only those that drive it)
+// is retried by restore at once after its first failure, then at the restore
+// backoff rate (250 ms, doubling to 2 s), not at the rate restores finish,
+// and reads invalid in every State but one read after a restore ended; the
+// other motors drive on throughout.
+// REQ-SAFE-23: a device-local apply failure neutralizes only its motor chain
+TEST(Gateway, RepeatedSendFailureRetriesAtTheRestoreBackoffRate) {
+  class DriveFailingBackend : public FakeBackend {
+   public:
+    bool Apply(std::span<const MotorRequest> requests) override {
+      const bool ok = FakeBackend::Apply(requests);
+      if (!neutral_sends_fail) {
+        std::erase_if(apply_failed, [&](uint16_t id) {
+          return std::any_of(requests.begin(), requests.end(),
+                             [id](const auto& r) {
+                               return r.id == id && r.mode == Mode::kNeutral;
+                             });
+        });
+      }
+      return ok;
+    }
+    bool neutral_sends_fail{true};
+  };
+  for (const bool neutral_sends_fail : {true, false}) {
+    SCOPED_TRACE(neutral_sends_fail ? "every send fails"
+                                    : "only driving sends fail");
+    DriveFailingBackend backend;
+    backend.neutral_sends_fail = neutral_sends_fail;
+    const auto config = SwerveConfig(true);
+    Gateway g{config, backend, 1};
+    backend.failing_motors = {config.motors[0].id};
+    std::vector<uint64_t> starts;
+    std::size_t valid_states = 0;
+    uint64_t sequence = 0;
+    for (uint64_t now = 1000; now <= 3001000; now += 5000) {
+      const auto restores = g.restore_attempt_count();
+      g.Tick(now, true);
+      if (g.restore_attempt_count() != restores) starts.push_back(now);
+      if (g.snapshot().motors[0].valid) ++valid_states;
+      auto c = Request(g);
+      for (std::size_t i = 0; i < c.count; ++i)
+        c.motors[i] = {config.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+      ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+      EXPECT_FALSE(g.snapshot().motors[0].valid) << now;
+      for (std::size_t m = 1; m < config.motors.size(); ++m)
+        ASSERT_EQ(backend.last_requests[m].mode, Mode::kDutyCycle) << now;
+    }
+    // The first failure (the Accept at 1 ms) restores on the next tick. Each
+    // restore takes one tick; the send that fails next is that tick's neutral
+    // (every send fails) or the next tick's drive (only driving sends fail),
+    // and the next restore starts on the tick its backoff from that failure
+    // ends: 6, 261, 766 and 1771 ms, or 6, 266, 776 and 1786 ms (the next at
+    // 3776 or 3796 ms). The first backoff is 250 ms, then each doubles.
+    ASSERT_EQ(starts.size(), 4u);
+    EXPECT_EQ(starts[0], 6000u);
+    const uint64_t restore_to_failure_us = neutral_sends_fail ? 5000 : 10000;
+    uint64_t backoff = Gateway::kRestoreInitialBackoffUs;
+    for (std::size_t i = 1; i < starts.size(); ++i) {
+      EXPECT_EQ(starts[i] - starts[i - 1], restore_to_failure_us + backoff)
+          << i;
+      backoff = std::min(backoff * 2, Gateway::kRestoreMaxBackoffUs);
+    }
+    // Valid only before the first send and once after each restore.
+    EXPECT_LE(valid_states, starts.size() + 1);
+    EXPECT_FALSE(g.snapshot().flags & kHardwareFault);
+    EXPECT_EQ(g.snapshot().counters.apply_failure_count, 0u);
+  }
+}
+
+// Drives every motor every 5 ms from `now` to `until` (inclusive) with motor
+// `failing`'s every send failing: restores start at 6, 261, 766 and 1771 ms
+// after `now`, and from 771 ms the backoff is at its 2 s ceiling.
+uint64_t FailSendsUntil(Gateway& g, FakeBackend& backend, uint16_t failing,
+                        uint64_t now, uint64_t until, uint64_t& sequence) {
+  backend.failing_motors = {failing};
+  for (; now <= until; now += 5000) {
+    g.Tick(now, true);
+    auto c = Request(g);
+    for (std::size_t i = 0; i < c.count; ++i)
+      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+    EXPECT_TRUE(g.Accept(c, ++sequence, now)) << now;
+  }
+  backend.failing_motors.clear();
+  return now;
+}
+
+// A motor whose restore backed off to 2 s, then recovered (restored, valid,
+// no send failing for more than kRestoreMaxBackoffUs after that restore
+// ended), fails afresh: one later send failure restores it on the next tick,
+// whether the robot was disabled meanwhile or its node only sent neutral.
+// REQ-SAFE-23: a device-local apply failure neutralizes only its motor chain
+TEST(Gateway, OneSendFailureLongAfterARecoveryRestoresAtOnce) {
+  for (const bool disable : {true, false}) {
+    SCOPED_TRACE(disable ? "disabled meanwhile" : "neutral meanwhile");
+    FakeBackend backend;
+    const auto config = SwerveConfig(true);
+    const uint16_t a = config.motors[0].id;
+    Gateway g{config, backend, 1};
+    uint64_t sequence = 0;
+    uint64_t now = FailSendsUntil(g, backend, a, 1000, 2001000, sequence);
+    ASSERT_EQ(g.restore_attempt_count(), 4u);
+    // The bus recovers while nothing drives the motor; its restore due at
+    // 3776 ms succeeds.
+    for (; now <= 10001000; now += 5000) {
+      g.Tick(now, !disable);
+      if (disable) continue;
+      auto c = Request(g);
+      for (std::size_t i = 0; i < c.count; ++i)
+        c.motors[i] = {c.motors[i].id, Mode::kNeutral, 0, 0};
+      ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+    }
+    ASSERT_EQ(g.restore_attempt_count(), 5u);
+    ASSERT_TRUE(g.snapshot().motors[0].valid);
+
+    // One transient failure of its first driving send.
+    g.Tick(now, true);
+    auto c = Request(g);
+    for (std::size_t i = 0; i < c.count; ++i)
+      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+    backend.failing_motors = {a};
+    ASSERT_TRUE(g.Accept(c, ++sequence, now));
+    EXPECT_FALSE(g.snapshot().motors[0].valid);
+    backend.failing_motors.clear();
+    now += 5000;
+    g.Tick(now, true);
+    EXPECT_EQ(g.restore_attempt_count(), 6u);
+    EXPECT_EQ(backend.restoring_ids, std::vector<uint16_t>{a});
+    now += 5000;
+    g.Tick(now, true);  // Restored, in a State read before it was.
+    now += 5000;
+    g.Tick(now, true);
+    EXPECT_TRUE(g.snapshot().motors[0].valid);
+    c = Request(g);
+    for (std::size_t i = 0; i < c.count; ++i)
+      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+    ASSERT_TRUE(g.Accept(c, ++sequence, now));
+    EXPECT_EQ(backend.last_requests[0].mode, Mode::kDutyCycle);
+  }
+}
+
+// A send-failed motor whose restore ended at R, with no driving send of it
+// out since, fails its next driving send at R + 2 s
+// (kRepeatSendFailureWindowUs) less one 5 ms tick or at exactly R + 2 s. The
+// window is half-open: the first is a repeat failure, whose restore waits
+// out its backoff (250 ms after the failure, not on the next tick); the
+// second is outside it, a first failure, restored on the next tick.
+// REQ-SAFE-23: a device-local apply failure neutralizes only its motor chain
+TEST(Gateway, RepeatSendFailureWindowEndsExactlyAtItsLength) {
+  for (const bool inside : {true, false}) {
+    SCOPED_TRACE(inside ? "one tick inside the window" : "at the window's end");
+    FakeBackend backend;
+    const auto config = SwerveConfig(true);
+    const uint16_t a = config.motors[0].id;
+    Gateway g{config, backend, 1};
+    uint64_t sequence = 0;
+    const auto drive_failing = [&](uint64_t now) {
+      auto c = Request(g);
+      for (std::size_t i = 0; i < c.count; ++i)
+        c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+      backend.failing_motors = {a};
+      const bool accepted = g.Accept(c, ++sequence, now);
+      backend.failing_motors.clear();
+      return accepted;
+    };
+    g.Tick(1000, true);
+    ASSERT_TRUE(drive_failing(1000));  // A first failure: restored at once.
+    g.Tick(6000, true);
+    ASSERT_EQ(g.restore_attempt_count(), 1u);
+    const uint64_t restored_at = 11000;
+    g.Tick(restored_at, true);  // The restore ends.
+    // The 2 s the README states, not the constant, so a changed window
+    // fails here.
+    const uint64_t failure_at = restored_at + 2000000 - (inside ? 5000 : 0);
+    uint64_t now = restored_at;
+    while (now < failure_at) {
+      now += 5000;
+      g.Tick(now, true);
+    }
+    ASSERT_EQ(now, failure_at);
+    ASSERT_TRUE(g.snapshot().motors[0].valid);
+    ASSERT_EQ(g.restore_attempt_count(), 1u);
+    ASSERT_TRUE(drive_failing(now));
+    EXPECT_FALSE(g.snapshot().motors[0].valid);
+    uint64_t restore_started = 0;
+    while (restore_started == 0 && now < failure_at + 1000000) {
+      now += 5000;
+      g.Tick(now, true);
+      if (g.restore_attempt_count() == 2) restore_started = now;
+    }
+    EXPECT_EQ(restore_started,
+              failure_at + (inside ? Gateway::kRestoreInitialBackoffUs : 5000));
+    EXPECT_EQ(backend.restoring_ids, std::vector<uint16_t>{a});
+  }
+}
+
+// A send failure after a driving send of the motor went out is a first
+// failure, restored on the next tick, however recently its last restore
+// ended. So a motor whose driving sends alternate between failing and going
+// out never backs off: each failure (1 ms, then every 20 ms) is isolated,
+// restored on the next tick, masked in the tick that restore ends, and
+// drives once more on the tick after, so a restore starts every fourth tick.
+// REQ-SAFE-23: a device-local apply failure neutralizes only its motor chain
+TEST(Gateway, ASendFailureAfterADrivingSendWentOutRestoresAtOnce) {
+  class AlternatingBackend : public FakeBackend {
+   public:
+    bool Apply(std::span<const MotorRequest> requests) override {
+      const bool ok = FakeBackend::Apply(requests);
+      for (const auto& r : requests) {
+        if (r.id == motor && r.mode != Mode::kNeutral &&
+            driving_sends++ % 2 == 0)
+          apply_failed.push_back(r.id);
+      }
+      return ok;
+    }
+    uint16_t motor{};
+    uint64_t driving_sends{};
+  };
+  AlternatingBackend backend;
+  const auto config = SwerveConfig(true);
+  backend.motor = config.motors[0].id;
+  Gateway g{config, backend, 1};
+  std::vector<uint64_t> starts;
+  uint64_t sequence = 0;
+  for (uint64_t now = 1000; now <= 201000; now += 5000) {
+    const auto restores = g.restore_attempt_count();
+    g.Tick(now, true);
+    if (g.restore_attempt_count() != restores) starts.push_back(now);
+    auto c = Request(g);
+    for (std::size_t i = 0; i < c.count; ++i)
+      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+    ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+  }
+  ASSERT_EQ(starts.size(), 10u);
+  for (std::size_t i = 0; i < starts.size(); ++i)
+    EXPECT_EQ(starts[i], 6000 + 20000 * i) << i;
+  EXPECT_EQ(backend.driving_sends, 21u);
+  EXPECT_FALSE(g.snapshot().flags & kHardwareFault);
+}
+
+// Each device keeps its own restore backoff. With motor A's sends failing
+// and its restore backed off to 2 s (next due at 1771 ms), a CANcoder that
+// resets at 1001 ms is restored at once and alone; that restore fails and
+// the next starts 250 ms after it ended, not after A's 2 s, so the steer
+// motor on it drives again from 1266 ms. A's own restore stays where its
+// backoff put it, without the CANcoder.
+// REQ-SAFE-24
+TEST(Gateway, EachDeviceKeepsItsOwnRestoreBackoff) {
+  FakeBackend backend;
+  const auto config = SwerveConfig(true);
+  const uint16_t a = config.motors[0].id;
+  const auto steer = static_cast<std::size_t>(
+      std::find_if(config.motors.begin(), config.motors.end(),
+                   [](const auto& m) { return m.feedback_sensor_id == 9; }) -
+      config.motors.begin());
+  ASSERT_LT(steer, config.motors.size());
+  const uint16_t sensor = 9;
+  Gateway g{config, backend, 1};
+  uint64_t sequence = 0;
+  uint64_t now = FailSendsUntil(g, backend, a, 1000, 996000, sequence);
+  ASSERT_EQ(g.restore_attempt_count(), 3u);
+  backend.failing_motors = {a};
+  std::vector<std::pair<uint64_t, std::vector<uint16_t>>> starts;
+  for (; now <= 1801000; now += 5000) {
+    if (now == 1001000) {
+      backend.resets = {sensor};
+      backend.restore_ok = false;
+    }
+    if (now == 1011000) backend.restore_ok = true;
+    const auto restores = g.restore_attempt_count();
+    g.Tick(now, true);
+    if (g.restore_attempt_count() != restores)
+      starts.emplace_back(now, backend.restoring_ids);
+    if (now >= 1266000) EXPECT_TRUE(g.snapshot().motors[steer].valid) << now;
+    auto c = Request(g);
+    for (std::size_t i = 0; i < c.count; ++i)
+      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+    ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+    if (now >= 1266000) {
+      EXPECT_EQ(backend.last_requests[steer].mode, Mode::kDutyCycle) << now;
+    }
+  }
+  using Start = std::pair<uint64_t, std::vector<uint16_t>>;
+  EXPECT_EQ(starts, (std::vector<Start>{
+                        {1001000, {sensor}},
+                        {1006000 + Gateway::kRestoreInitialBackoffUs, {sensor}},
+                        {1771000, {a}},
+                    }));
 }
 
 // Only a genuinely global failure keeps invalidate + three-strike latch.
@@ -4790,6 +5454,12 @@ TEST(Gateway, PendingRestoreKeepsPollingAndNeutral) {
   EXPECT_EQ(g.snapshot().counters.device_reset_count, 2u);
 }
 
+// Each request that breaks its row of the request table (README "Supported
+// Hardware Requests") neutralizes its motor alone and counts once in
+// neutralized_motor_count, on an enabled gateway: a nonzero feedforward in
+// a mode whose row says zero included, and on a neutral request too, which
+// the gateway sends as the zero-feedforward neutral.
+// REQ-SAFE-47
 TEST(Gateway, RangeErrorsNeutralizeOnlyTheirMotor) {
   SimBackend backend;
   auto config = SwerveConfig(true);
@@ -4798,7 +5468,7 @@ TEST(Gateway, RangeErrorsNeutralizeOnlyTheirMotor) {
   config.motors[0].forward_limit_rot = 2;
   Gateway g{config, backend, 1};
   const double nan = std::numeric_limits<double>::quiet_NaN();
-  const std::array<MotorRequest, 8> invalid{{
+  const std::array<MotorRequest, 11> invalid{{
       {config.motors[0].id, Mode::kVelocity, 0, nan, 0},
       {config.motors[0].id, Mode::kVelocity, 0, 21, 0},
       {config.motors[0].id, Mode::kDutyCycle, 0, 1.1, 0},
@@ -4807,18 +5477,102 @@ TEST(Gateway, RangeErrorsNeutralizeOnlyTheirMotor) {
       {config.motors[0].id, Mode::kMotionMagic, 0, 3, 0},
       {config.motors[0].id, Mode::kVelocity, 0, 1, nan},
       {config.motors[0].id, Mode::kVelocity, 0, 1, 13},
+      {config.motors[0].id, Mode::kDutyCycle, 0, 0.5, 1},
+      {config.motors[0].id, Mode::kVoltage, 0, 6, 2},
+      {config.motors[0].id, Mode::kNeutral, 0, 0, 1},
   }};
   uint64_t now = 1000, sequence = 1;
   for (const auto& request : invalid) {
+    SCOPED_TRACE(::testing::Message()
+                 << "mode " << static_cast<int>(request.mode) << " demand "
+                 << request.demand << " feedforward " << request.feedforward_v);
     g.Tick(now, true);
+    const auto neutralized = g.snapshot().counters.neutralized_motor_count;
     auto command = Request(g);
     command.motors[0] = request;
     ASSERT_TRUE(g.Accept(command, sequence++, now));
+    EXPECT_EQ(g.snapshot().counters.neutralized_motor_count, neutralized + 1);
     g.Tick(++now, true);
+    // SimBackend reports velocity and voltage demands as applied (not duty).
     EXPECT_DOUBLE_EQ(g.snapshot().motors[0].velocity_rps, 0);
+    EXPECT_DOUBLE_EQ(g.snapshot().motors[0].voltage, 0);
     EXPECT_DOUBLE_EQ(g.snapshot().motors[1].velocity_rps, 1);
   }
   EXPECT_EQ(g.snapshot().counters.neutralized_motor_count, invalid.size());
+  EXPECT_EQ(g.snapshot().counters.rejected_command_count, 0u);
+}
+
+// Every bound of the request table is inclusive: a request at exactly its
+// bound reaches the backend as sent and counts nothing (the devices layer
+// clamps a demand to exactly its limit, REQ-SAFE-04), and the first
+// representable value beyond it neutralizes that motor alone, counted once.
+// REQ-SAFE-47
+TEST(Gateway, RangeBoundsAreInclusive) {
+  FakeBackend backend;
+  auto config = SwerveConfig(true);
+  auto& m = config.motors[0];
+  m.soft_limits = true;
+  m.reverse_limit_rot = -2;
+  m.forward_limit_rot = 2;
+  m.foc = true;
+  m.max_torque_current_a = 10;
+  Gateway g{config, backend, 1};
+  const auto beyond = [](double bound) {
+    return std::nextafter(bound, bound * 2);
+  };
+  const double v = m.max_voltage, rps = m.max_velocity_rps,
+               amps = m.max_torque_current_a;
+  const struct {
+    Mode mode;
+    double demand, feedforward_v;
+    bool sent;
+  } rows[] = {
+      {Mode::kVelocity, rps, 0, true},
+      {Mode::kVelocity, -rps, 0, true},
+      {Mode::kVelocity, beyond(rps), 0, false},
+      {Mode::kVelocity, beyond(-rps), 0, false},
+      {Mode::kVoltage, v, 0, true},
+      {Mode::kVoltage, -v, 0, true},
+      {Mode::kVoltage, beyond(v), 0, false},
+      {Mode::kVoltage, beyond(-v), 0, false},
+      {Mode::kDutyCycle, 1, 0, true},
+      {Mode::kDutyCycle, -1, 0, true},
+      {Mode::kDutyCycle, beyond(1), 0, false},
+      {Mode::kDutyCycle, beyond(-1), 0, false},
+      {Mode::kPosition, m.reverse_limit_rot, 0, true},
+      {Mode::kPosition, m.forward_limit_rot, 0, true},
+      {Mode::kPosition, beyond(m.reverse_limit_rot), 0, false},
+      {Mode::kPosition, beyond(m.forward_limit_rot), 0, false},
+      {Mode::kTorqueCurrent, amps, 0, true},
+      {Mode::kTorqueCurrent, -amps, 0, true},
+      {Mode::kTorqueCurrent, beyond(amps), 0, false},
+      {Mode::kTorqueCurrent, beyond(-amps), 0, false},
+      {Mode::kVelocity, 1, v, true},
+      {Mode::kVelocity, 1, -v, true},
+      {Mode::kVelocity, 1, beyond(v), false},
+      {Mode::kPosition, 0, -v, true},
+      {Mode::kPosition, 0, v, true},
+      {Mode::kPosition, 0, beyond(-v), false},
+  };
+  uint64_t now = 1000, sequence = 1;
+  for (const auto& row : rows) {
+    SCOPED_TRACE(::testing::Message()
+                 << "mode " << static_cast<int>(row.mode) << " demand "
+                 << row.demand << " feedforward " << row.feedforward_v);
+    g.Tick(now, true);
+    const auto neutralized = g.snapshot().counters.neutralized_motor_count;
+    auto command = Request(g);
+    const MotorRequest request{m.id, row.mode, 0, row.demand,
+                               row.feedforward_v};
+    command.motors[0] = request;
+    ASSERT_TRUE(g.Accept(command, sequence++, now++));
+    ASSERT_EQ(backend.last_requests.size(), config.motors.size());
+    const MotorRequest neutral{m.id, Mode::kNeutral, 0, 0, 0};
+    EXPECT_EQ(backend.last_requests[0], row.sent ? request : neutral);
+    EXPECT_EQ(backend.last_requests[1], command.motors[1]);
+    EXPECT_EQ(g.snapshot().counters.neutralized_motor_count,
+              neutralized + (row.sent ? 0 : 1));
+  }
   EXPECT_EQ(g.snapshot().counters.rejected_command_count, 0u);
 }
 
@@ -5123,7 +5877,7 @@ uint64_t StallingClock() { return stalling_clock_us; }
 // against the post-Read clock and neutralize the active command, and Accept()
 // must reject a command whose observation is already aged >= command_timeout_us
 // at the current clock even when called with the stale pre-Read `now`.
-// REQ-SAFE-17, REQ-SAFE-18, REQ-SAFE-25
+// REQ-SAFE-17, REQ-SAFE-18
 TEST(Gateway,
      ClockAdvancingAcrossReadExpiresActiveCommandAndRejectsAgedAccept) {
   class StallingReadBackend : public FakeBackend {
@@ -5194,9 +5948,31 @@ TEST(Gateway,
   EXPECT_EQ(g.last_command_expiry().accepted_us, 405000u);
 }
 
-// When a previous restore succeeds and empties `unavailable_`, backoff and
-// retry deadline reset so a later device-local apply failure on a healthy
-// motor starts its first restore immediately instead of waiting up to 2 s.
+// A Tick whose clock is behind the command in force expires it, even when it
+// is behind only the command's acceptance and not the State it observed: no
+// age is measured on a clock that went back. At the acceptance instant the
+// command stays in force.
+// REQ-SAFE-18
+TEST(Gateway, ATickBehindTheCommandsAcceptanceExpiresIt) {
+  FakeBackend backend;
+  Gateway g{SwerveConfig(true), backend, 1};
+  g.Tick(1000, true);
+  ASSERT_TRUE(g.Accept(Request(g), 1, 5000));
+  g.Tick(5000, true);
+  ASSERT_TRUE(g.snapshot().flags & kCommandActive);
+  const auto epoch = g.snapshot().epoch;
+  g.Tick(4999, true);
+  EXPECT_FALSE(g.snapshot().flags & kCommandActive);
+  EXPECT_EQ(g.snapshot().epoch, epoch + 1);
+  EXPECT_EQ(g.last_command_expiry().count, 1u);
+  EXPECT_EQ(g.last_command_expiry().neutral_us, 4999u);
+  EXPECT_EQ(g.last_command_expiry().observed_us, 1000u);
+  EXPECT_EQ(g.last_command_expiry().accepted_us, 5000u);
+}
+
+// Another device's restore backoff, at 2 s when that device recovered, does
+// not carry over: a later device-local apply failure on a healthy motor
+// starts its first restore immediately instead of waiting up to 2 s.
 // REQ-SAFE-23, REQ-SAFE-24
 TEST(Gateway, DeviceLocalIsolationDoesNotInheritStaleRestoreBackoff) {
   FakeBackend backend;

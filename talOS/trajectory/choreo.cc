@@ -1,5 +1,6 @@
 #include "talOS/trajectory/choreo.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -292,21 +293,105 @@ LoadResult Parse(const Json& root) {
   return result;
 }
 
+// Every error is "<source>: <problem>", the problem cut to this many bytes
+// (README "Choreo files"), whatever path produced it.
+constexpr std::size_t kMaxProblemBytes = 200;
+
 LoadResult Fail(std::string_view source, std::string_view problem) {
+  constexpr std::string_view kCut = "...";
   LoadResult result;
-  result.error.append(source).append(": ").append(problem);
+  result.error.append(source).append(": ");
+  if (problem.size() <= kMaxProblemBytes) {
+    result.error.append(problem);
+  } else {
+    result.error.append(problem.substr(0, kMaxProblemBytes - kCut.size()))
+        .append(kCut);
+  }
   return result;
+}
+
+// The parser's reason for `ex`, without the token it was reading: nlohmann's
+// own message ends in "; last read: '<token>'" (a syntax error) or is
+// "number overflow parsing '<token>'", and that token can be the rest of
+// the file.
+std::string ParseReason(const Json::exception& ex) {
+  constexpr int kNumberOverflow = 406;  // out_of_range.406
+  if (ex.id == kNumberOverflow) return "number overflow";
+  std::string_view what = ex.what();
+  // "[json.exception.parse_error.101] parse error at line 1, column 5: ..."
+  if (const auto end = what.find("] "); end != std::string_view::npos) {
+    what.remove_prefix(end + 2);
+  }
+  if (what.starts_with("parse error")) {
+    if (const auto end = what.find(": "); end != std::string_view::npos) {
+      what.remove_prefix(end + 2);
+    }
+  }
+  return std::string{what.substr(0, what.find("; last read"))};
+}
+
+// Records the first parse error of a SAX pass and accepts every value
+// without storing it.
+class ErrorLocator final : public nlohmann::json_sax<Json> {
+ public:
+  bool null() override { return true; }
+  bool boolean(bool /*val*/) override { return true; }
+  bool number_integer(number_integer_t /*val*/) override { return true; }
+  bool number_unsigned(number_unsigned_t /*val*/) override { return true; }
+  bool number_float(number_float_t /*val*/, const string_t& /*s*/) override {
+    return true;
+  }
+  bool string(string_t& /*val*/) override { return true; }
+  bool binary(binary_t& /*val*/) override { return true; }
+  bool start_object(std::size_t /*elements*/) override { return true; }
+  bool key(string_t& /*val*/) override { return true; }
+  bool end_object() override { return true; }
+  bool start_array(std::size_t /*elements*/) override { return true; }
+  bool end_array() override { return true; }
+  bool parse_error(std::size_t position, const std::string& /*last_token*/,
+                   const Json::exception& ex) override {
+    byte_ = position;
+    reason_ = ParseReason(ex);
+    return false;
+  }
+
+  // 1-based index of the last byte read; json.size() + 1 at the end.
+  std::size_t byte() const { return byte_; }
+  const std::string& reason() const { return reason_; }
+
+ private:
+  std::size_t byte_ = 0;
+  std::string reason_ = "unknown parse error";
+};
+
+// "invalid JSON at line L, column C: <reason>" for text Json::parse
+// refused. A second, SAX pass finds the position, since nlohmann's
+// number-overflow error carries none; it runs only on this error path.
+std::string DescribeParseError(std::string_view json) {
+  ErrorLocator locator;
+  Json::sax_parse(json.begin(), json.end(), &locator);
+  const std::size_t before =
+      std::min(locator.byte() == 0 ? 0 : locator.byte() - 1, json.size());
+  const std::string_view read = json.substr(0, before);
+  const auto line = 1 + std::count(read.begin(), read.end(), '\n');
+  const std::size_t newline = read.rfind('\n');
+  const std::size_t column =
+      newline == std::string_view::npos ? before + 1 : before - newline;
+  return "invalid JSON at line " + std::to_string(line) + ", column " +
+         std::to_string(column) + ": " + locator.reason();
 }
 
 }  // namespace
 
 LoadResult ParseChoreo(std::string_view json, std::string_view source) {
   try {
-    return Parse(Json::parse(json.begin(), json.end()));
-  } catch (const Json::parse_error& e) {
-    return Fail(source, std::string("invalid JSON: ") + e.what());
+    Json root = Json::parse(json.begin(), json.end(), nullptr,
+                            /*allow_exceptions=*/false);
+    if (root.is_discarded()) return Fail(source, DescribeParseError(json));
+    return Parse(root);
   } catch (const std::exception& e) {
-    // FormatError, or Trajectory's own validation (std::invalid_argument).
+    // FormatError, Trajectory's own validation (std::invalid_argument) or
+    // an allocation failure; Fail caps whatever the text is.
     return Fail(source, e.what());
   }
 }

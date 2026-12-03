@@ -201,7 +201,7 @@ class BundleBuilderTest(unittest.TestCase):
                     f"--config {shlex.quote('config/config/robot.toml')}",
                     f.read())
 
-    # REQ-OPS-48: run.sh must shell-quote config_rel so metacharacters cannot
+    # run.sh must shell-quote config_rel so metacharacters cannot
     # expand or split when starting the launcher.
     def test_run_script_quotes_config_path_with_shell_metacharacters(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -251,6 +251,7 @@ class BundleBuilderTest(unittest.TestCase):
             with self.subTest(changed):
                 self.assertNotEqual(sha(base), sha(changed))
 
+    # REQ-OPS-25
     def test_manifest_records_binary_digests_and_the_stamped_revision(self):
         empty_sha256 = ("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b"
                         "7852b855")
@@ -269,7 +270,7 @@ class BundleBuilderTest(unittest.TestCase):
             self.assertIn('git_revision = "0123abcd"', manifest)
             self.assertIn("git_dirty = true", manifest)
             self.assertNotIn("talos_git_revision", manifest)
-        # Dual-revision stamp from a separate robot repository (REPO-4).
+        # Dual-revision stamp from a separate robot repository.
         with tempfile.TemporaryDirectory() as tmp:
             status = os.path.join(tmp, "stable-status.txt")
             put(status,
@@ -292,7 +293,7 @@ class BundleBuilderTest(unittest.TestCase):
             self.assertIn('talos_git_revision = "3333cccc"', manifest)
             self.assertIn("talos_git_dirty = false", manifest)
 
-    # REQ-OPS-10, REQ-DEV-30 (REPO-4): workspace_status.sh stamps both the
+    # REQ-OPS-25: workspace_status.sh stamps both the
     # robot repo and talOS when invoked from a separate robot repository,
     # omits STABLE_TALOS_GIT_* in a single repo or vendored tree, and still
     # stamps talOS when the robot directory is outside git.
@@ -555,7 +556,7 @@ class BundleBuilderTest(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn(problem, proc.stderr)
 
-    # REQ-OPS-48: runfile links, runfile relative paths, and config files
+    # Runfile links, runfile relative paths, and config files
     # using parent-directory segments must fail closed instead of reading or
     # writing outside the bundle or config/.
     def test_parent_traversal_in_runfiles_and_config_fails_closed(self):
@@ -777,7 +778,6 @@ class BundleBuilderTest(unittest.TestCase):
             self.assertIn(RUNTIME, proc.stderr)
             self.assertIn("'a'", proc.stderr)
 
-    # REQ-OPS-48
     def test_strips_test_only_wheels_from_python_node_runfiles(self):
         # gtsam's wheel metadata pulls in pytest and its four dependencies
         # (pluggy, iniconfig, pygments, packaging) as test-only wheels (~7 MB).
@@ -874,7 +874,6 @@ class BundleBuilderTest(unittest.TestCase):
             rf.append({"src_path": p, "rf_rel": rf_rel})
         return dict(node(tmp, "a", "//a:node"), language="python", runfiles=rf)
 
-    # REQ-OPS-48
     def test_strips_unused_libpython_shared_libs_when_statically_linked(self):
         # On Linux, rules_python's python3 binary statically links libpython
         # (no libpython* in DT_NEEDED) yet ships a 51 MB libpython3.11.so.1.0
@@ -908,7 +907,6 @@ class BundleBuilderTest(unittest.TestCase):
                                    "python3.11"), "rb") as f:
                 self.assertTrue(f.read(2) == b"#!")
 
-    # REQ-OPS-48
     def test_keeps_libpython_when_needed_or_non_elf_or_corrupt_elf(self):
         # Fail-closed safety checks: keep libpython3*.so* whenever python3
         # itself links libpython, any extension or shared library in the bundle
@@ -958,7 +956,6 @@ class BundleBuilderTest(unittest.TestCase):
                     self.assertTrue(os.path.isfile(
                         os.path.join(rt_lib, "libpython3.11.dylib")))
 
-    # REQ-OPS-48
     def test_elf_needed_libraries_parses_formats_and_fails_closed(self):
         builder_path = runfiles.Create().Rlocation(
             "_main/talOS/build/bundle_builder.py")
@@ -1060,7 +1057,6 @@ class BundleBuilderTest(unittest.TestCase):
                 self.assertNotIn("--no-studio", args)
                 self.assertEqual(args[-2:], ["--duration-s", "1"])
 
-    # REQ-DEV-30
     def test_repo_mapping_maps_custom_apparent_names_for_nodes_and_studio(self):
         # A robot repository with `bazel_dep(name = "talos", repo_name =
         # "my_talos")` names talOS nodes as `@my_talos//...` in its config while
@@ -1109,7 +1105,6 @@ class BundleBuilderTest(unittest.TestCase):
                     manifest["studio"]["targets"],
                     [studio_canon, f"@{apparent}//studio/bridge:studio_bridge"])
 
-    # REQ-DEV-30
     def test_apparent_repo_maps_external_targets_without_main_repo_mapping_rows(self):
         # When 100% of a bundle's targets live in an external repo (`@my_talos`),
         # their `repo_mapping_manifest` files carry no `source == ""` main-repo
@@ -1177,7 +1172,6 @@ class BundleBuilderTest(unittest.TestCase):
             by_name = {n["name"]: n["targets"] for n in manifest["nodes"]}
             self.assertEqual(by_name["arm"], ["@@//arm:node", "//arm:node"])
 
-    # REQ-DEV-30
     def test_launcher_runner_derives_main_repo_without_hardcoding_main(self):
         runner_path = runfiles.Create().Rlocation(
             "_main/talOS/build/launcher_runner.py")
@@ -1241,7 +1235,7 @@ class BundleBuilderTest(unittest.TestCase):
             self.assertEqual(env2["RUNFILES_DIR"], root)
             self.assertTrue(os.path.isfile(os.path.join(work_dir2, "robot.toml")))
 
-    # REQ-DEV-30: workspace() must skip a top-level bazel-bin entry in main_dir
+    # workspace() must skip a top-level bazel-bin entry in main_dir
     # and never let a top-level external/ directory shadow bazel-bin/external.
     def test_launcher_runner_workspace_skips_bazel_bin_and_preserves_external(self):
         runner_path = runfiles.Create().Rlocation(
@@ -1269,7 +1263,7 @@ class BundleBuilderTest(unittest.TestCase):
             self.assertFalse(os.path.exists(
                 os.path.join(work_dir, "bazel-bin", "external", "local.txt")))
 
-    # REQ-DEV-30, REQ-OPS-33: sim() installs signal handlers before Popen,
+    # sim() installs signal handlers before Popen,
     # forwards SIGHUP unless SIG_IGN, and returns 128 + (-rc) for signal exits.
     def test_launcher_runner_sim_signal_handling_and_exit_codes(self):
         runner_path = runfiles.Create().Rlocation(
@@ -1358,9 +1352,10 @@ class BundleBuilderTest(unittest.TestCase):
                 rc = runner.sim(launcher, "_main/robot.toml", [])
             self.assertEqual(rc, 128 + int(signal.SIGKILL))
 
-    # REQ-OPS-48, REQ-DEV-30: Python nodes' repo_mapping_manifest passed in the
+    # REQ-OPS-48: Python nodes' repo_mapping_manifest passed in the
     # node spec is staged to both bin/<name>.runfiles/_repo_mapping and
-    # bin/<name>.repo_mapping, and a missing repo_mapping fails closed.
+    # bin/<name>.repo_mapping, so the node resolves its runfiles from wherever
+    # the bundle is installed, and a missing repo_mapping fails closed.
     def test_python_node_stages_repo_mapping_from_spec(self):
         with tempfile.TemporaryDirectory() as tmp:
             (py,) = self.python_nodes(tmp, {"a": "#!/bin/sh\n"})
@@ -1389,9 +1384,11 @@ class BundleBuilderTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("repo_mapping", proc.stderr)
 
-    # REQ-OPS-48, REQ-OPS-25: empty, path-escaping, or duplicate node["name"]
+    # REQ-OPS-25: empty, path-escaping, or duplicate node["name"]
     # and invalid lib["name"] must fail closed rather than destroying bin/lib/
-    # or silently overwriting another node's binary and runfiles.
+    # or silently overwriting another node's binary and runfiles (a bundle
+    # that kept one of two same-named nodes would not hold each node's
+    # binary).
     def test_invalid_and_duplicate_node_names_fail_closed(self):
         for bad_name in ("", ".", "..", "../escape", "sub/node"):
             with self.subTest(bad_name=bad_name), tempfile.TemporaryDirectory() as tmp:
@@ -1722,8 +1719,8 @@ class DeployTest(unittest.TestCase):
             self.assertNotIn("left no manifest", out)
             self.assertNotIn("talos", summary)
 
-    # REQ-OPS-10 (REPO-4): deploy.sh logs surfaces talos_git_revision when
-    # present in a session's manifest.json and omits it otherwise.
+    # deploy.sh logs surfaces talos_git_revision when present in a session's
+    # manifest.json and omits it otherwise.
     def test_logs_reports_talos_revision_when_present(self):
         second = 1_000_000_000
         with tempfile.TemporaryDirectory() as tmp:

@@ -45,7 +45,9 @@ robot_model_sync_test(
 # REQ-DEV-37, REQ-DEV-39, REQ-DEV-40, REQ-DEV-41: the rig example's shot
 # without processes: its model on the 2026 field, assembled as the MuJoCo
 # gateway assembles it and given its nodes' commands, launches all eight
-# preloads and scores at least seven in TELEOP, the same every run.
+# preloads and scores at least seven in TELEOP, the same every run; each
+# launch leaves at efficiency x the flywheel's surface speed and flies the
+# drag-free ballistic of its launch velocity under 9.81 m/s^2.
 cc_test(
     name = "rig_shot_test",
     size = "small",
@@ -67,6 +69,7 @@ cc_test(
         "//talOS/simulation/mujoco:gateway_extension",
         "//talOS/simulation/mujoco:plant",
         "@googletest//:gtest_main",
+        "@mujoco",
         "@rules_cc//cc/runfiles",
     ],
 )
@@ -93,8 +96,11 @@ py_test(
 )
 
 # REQ-DEV-41: each example model assembles on the flat carpet and the 2026
-# field, binds every motor its parameters name, carries a scripted-shooter
-# contract the shooter accepts, launches clear of itself, closes each beam
+# field, binds every motor its parameters name, gives each motor's joint the
+# inertia worked by hand from its parameters (its parts about the axis plus
+# gear² × rotor inertia), carries a scripted-shooter
+# contract the shooter accepts, launches clear of itself, steers a swerve
+# module counter-clockwise on a positive steer motor, closes each beam
 # on a piece in its path, and rests still with its beams open and only its
 # wheels on the carpet; the shooter rig feeds every preload to its inlet.
 cc_test(

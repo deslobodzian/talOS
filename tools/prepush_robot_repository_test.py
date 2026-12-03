@@ -1,10 +1,10 @@
 """Tests for tools/prepush_robot_repository.sh, prepush's robot-repository step.
 
-REQ-DEV-32: tools/prepush.sh runs the robot repository check when
-TALOS_ROBOT_REPOSITORY names a directory, reports the step skipped when the
-variable is unset, and fails the step when it names no directory: an empty
-value too, which is what `TALOS_ROBOT_REPOSITORY="$MISSPELT" tools/prepush.sh`
-passes, so a typo cannot skip the check it asked for.
+tools/prepush.sh runs the robot repository check when TALOS_ROBOT_REPOSITORY
+names a directory, reports the step skipped when the variable is unset, and
+fails the step when it names no directory: an empty value too, which is what
+`TALOS_ROBOT_REPOSITORY="$MISSPELT" tools/prepush.sh` passes, so a typo cannot
+skip the check it asked for.
 """
 
 import os

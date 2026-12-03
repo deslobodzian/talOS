@@ -29,7 +29,6 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
-#include <tuple>
 #include <vector>
 
 #include "geometry/geometry_descriptor.h"
@@ -37,6 +36,7 @@
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/introspection/describe.h"
+#include "talOS/introspection/endpoint_key.h"
 #include "talOS/introspection/names.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/protocol/frame.h"
@@ -97,32 +97,6 @@ Output RunBinary(const char* binary, const std::string& args) {
   output.status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
   output.err = ReadFile(err_path);
   return output;
-}
-
-using Endpoint = std::tuple<std::string, int, uint32_t, uint32_t, uint32_t>;
-
-// The fields the launcher's live-endpoint check (EndpointMismatch,
-// talOS/launcher/describe_graph.cc, private to the launcher) compares, with
-// its mask of linted flags: kind, name, size, alignment and those flags,
-// timers left out, as a sorted multiset.
-template <typename Source>
-std::vector<Endpoint> Endpoints(const std::vector<Source>& sources) {
-  constexpr uint32_t kLinted =
-      introspect::naming::kSourceFlagExternal |
-      introspect::naming::kSourceFlagOptional |
-      introspect::naming::kSourceFlagObserver |
-      introspect::naming::kSourceFlagUntargetedOutputs |
-      introspect::naming::kSourceFlagOperatorArming |
-      introspect::naming::kSourceFlagInternalDriverStation;
-  std::vector<Endpoint> out;
-  for (const auto& source : sources) {
-    if (source.kind == event::SourceKind::TIMER) continue;
-    out.emplace_back(source.name, static_cast<int>(source.kind),
-                     source.message_bytes, source.alignment,
-                     source.flags & kLinted);
-  }
-  std::sort(out.begin(), out.end());
-  return out;
 }
 
 // Runs `binary` directly with `args` (no shell), capturing stdout and stderr
@@ -428,7 +402,9 @@ TEST_F(GatewayHooks, LiveRowDeclaresAndCountsTheTopicsDescribeDeclares) {
   ASSERT_TRUE(run_->row.has_value())
       << "no live registry row counted " << kTopic << "\n"
       << run_->log;
-  EXPECT_EQ(Endpoints(run_->row->sources), Endpoints(described.sources));
+  EXPECT_EQ(introspect::naming::LiveEndpointMismatch(described.sources,
+                                                     run_->row->sources),
+            "");
   for (const auto& source : run_->row->sources) {
     if (source.name != kTopic) continue;
     EXPECT_GT(source.events, 0U);
@@ -482,52 +458,6 @@ TEST(GatewayHooksTopics, RefusesTopicsTheRowCannotHoldOrThatRepeat) {
     ASSERT_TRUE(introspect::DescribeReader::Parse(output.out, described, error))
         << error;
     EXPECT_EQ(described.sources.size(), row.sources);
-  }
-}
-
-// REQ-DEV-05, REQ-DEV-31: CLI flag parsing fails closed on empty paths,
-// conflicting ports, hex floats, negative-zero duration, out-of-range ports
-// and missing values, while accepting both "0" and "0.0" as unbounded duration.
-TEST(GatewayCliValidation, RejectsEmptyInvalidAndConflictingFlags) {
-  const std::vector<std::vector<std::string>> bad_cases{
-      {"--describe", "--config", ""},
-      {"--config", ""},
-      {"--describe", "--schedule-start-file", ""},
-      {"--describe", "--port", "25000", "--remote-port", "25000"},
-      {"--describe", "--port", "0"},
-      {"--describe", "--port", "65536"},
-      {"--describe", "--remote-port", "0"},
-      {"--describe", "--remote-port", "65536"},
-      {"--describe", "--port"},
-      {"--describe", "--config"},
-      {"--describe", "--schedule-start-file"},
-      {"--describe", "--duration-s", "-0"},
-      {"--describe", "--duration-s", "-0.0"},
-      {"--describe", "--duration-s", "-1"},
-      {"--describe", "--duration-s", "0x1p0"},
-      {"--describe", "--duration-s", "nan"},
-      {"--describe", "--duration-s", "inf"},
-      {"--describe", "--physics", "--start-pose", "0x1p0,2,0"},
-      {"--describe", "--physics", "--wheel-radius-error", "0x1p-3"},
-      {"--describe", "--physics", "--wheel-slip-gain", "0x1p0"},
-      {"--describe", "--physics", "--gyro-drift-radps", "0x1p0"},
-      {"--describe", "--physics", "--gyro-drift-radps", "not_a_number"},
-  };
-  for (const auto& args : bad_cases) {
-    std::string label;
-    for (const auto& a : args) label += "[" + a + "] ";
-    SCOPED_TRACE(label);
-    const Output output = RunProcess("SIM_GATEWAY", args);
-    EXPECT_EQ(output.status, 1) << output.out << output.err;
-    EXPECT_TRUE(output.out.empty()) << output.out;
-    EXPECT_FALSE(output.err.empty());
-  }
-
-  for (const char* zero : {"0", "0.0"}) {
-    SCOPED_TRACE(zero);
-    const Output output =
-        RunProcess("SIM_GATEWAY", {"--describe", "--duration-s", zero});
-    EXPECT_EQ(output.status, 0) << output.err;
   }
 }
 

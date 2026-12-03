@@ -987,7 +987,7 @@ class SessionReportTest(unittest.TestCase):
             node("shooter", "control", "not_requested"),
             node("hardware_node", "bridge", "refused", "policy")]}), {"hardware_node"})
 
-    # REQ-OPS-43, REQ-OPS-16, REQ-RT-19, REQ-RT-20 (TODO.md RT-7): a wake a writer lost
+    # REQ-OPS-43, REQ-OPS-16, REQ-RT-19, REQ-RT-20: a wake a writer lost
     # left a reader asleep until its backstop, a stalled arm left a watcher's
     # publications waiting for timers or the backstop, a request the bridge
     # passed over is one its subsystem never merged, and a wake fallback
@@ -1149,7 +1149,7 @@ class SessionReportTest(unittest.TestCase):
         self.assertIsNone(
             session_report.analyze({"nodes": []}, undecoded)["state_sequence_gaps"])
 
-    # REQ-OPS-20 (TODO.md RT-17, RT-28): BridgeStatus socket/State loss counters
+    # REQ-OPS-20 (TODO.md RT-28): BridgeStatus socket/State loss counters
     # are surfaced in both JSON (`bridge_socket_counters`) and markdown output.
     def test_bridge_socket_and_state_loss_counters(self):
         def status(t, send_fail, reopens, seq_gaps, decode_fail, would_block):
@@ -1203,9 +1203,9 @@ class SessionReportTest(unittest.TestCase):
         self.assertNotIn("Bridge UDP/State loss counters:",
                          session_report.markdown(legacy_report))
 
-    # REQ-OPS-10 (REPO-4): session_report prints `talOS revision:` right after
-    # `Source revision:` when manifest.json carries `talos_git_revision`, and
-    # omits both JSON key and markdown line when absent.
+    # session_report prints `talOS revision:` right after `Source revision:`
+    # when manifest.json carries `talos_git_revision`, and omits both JSON key
+    # and markdown line when absent.
     def test_reports_talos_revision_after_source_revision_when_present(self):
         plain = session_report.analyze(
             {"session_id": 1, "git_revision": "aaaa1111", "nodes": []}, [])

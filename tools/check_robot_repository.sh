@@ -34,6 +34,9 @@
 # failing targets (the test phase's Bazel result lines, or the build
 # phase's ERROR lines).
 #
+# Its Python runs under $TALOS_PYTHON when it is set (an interpreter path),
+# else under `python3`, as tools/source_lints.sh chooses.
+#
 # Exit: 0 build and test passed, 1 either failed, 2 usage or setup error.
 set -uo pipefail
 
@@ -63,7 +66,7 @@ robot_commit="$(git --no-optional-locks -C "$source_repo" rev-parse --short --ve
 # (not `repo_name`) and either quote may delimit it.
 module="$(git --no-optional-locks -C "$source_repo" show 'HEAD:MODULE.bazel' 2>/dev/null)" ||
   die "$source_repo is not a talOS-dependent repository: its commit $robot_commit has no MODULE.bazel"
-python3 -c '
+"${TALOS_PYTHON:-python3}" -c '
 import ast, sys
 try:
     tree = ast.parse(sys.stdin.read(), filename="MODULE.bazel")

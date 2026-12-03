@@ -21,9 +21,12 @@ on:
       - main
 
 # A newer push to the same branch or pull request cancels the older run.
-# Runs on main are never cancelled: each one saves the caches.
+# Every commit pushed to main gets a run of its own that is never
+# cancelled or replaced: GitHub keeps one pending run per group and
+# cancels it when a newer one queues, whatever cancel-in-progress says,
+# so main's group carries the commit and runs on main run side by side.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -338,9 +341,10 @@ jobs:
           //... \
           @talos//talOS/configuration:config_fuzz_test
     - name: Scaffolded subsystems in a copy of the robot repository
-      # new_subsystem's C++ and Python output, built and tested in a copy
-      # of the robot repository with and without target coverage required,
-      # and in the repository new_robot --standalone makes of it.
+      # A robot new_robot writes inside talOS, tested in a copy of this
+      # checkout; new_subsystem's C++ and Python output, built and tested
+      # in a copy of the robot repository with and without target coverage
+      # required, and in the repository new_robot --standalone makes of it.
       run: tools/check_robot_repo_scaffold.sh
     - name: Standalone subsystem repository
       working-directory: examples/wrist_repo
@@ -456,7 +460,8 @@ jobs:
       run: ./gradlew buildRio -Pcompanion=10.0.0.2
 
     - name: Generate RoboRIO compilation database
-      # Export desktop compile_commands.json for clang-tidy-18 (CI-12).
+      # Export the desktop compile_commands.json that tools/run_rio_clang_tidy.py
+      # (step "Run clang-tidy on RoboRIO sources") runs clang-tidy-18 against.
       run: ./gradlew setupCompileCommands
 
     - name: Install clang-tidy
@@ -476,13 +481,16 @@ jobs:
     # The deployed RoboRIO program (Robot.cpp: its Driver Station loop,
     # gateway and Phoenix 6 backend) run as a desktop simulation against the
     # Bazel-built bridge and the bench's swerve module node:
-    # tools/test_rio_in_the_loop.py --wpilib drives, checks the robot ends
-    # neutral after the target, node, bridge and Driver Station have stopped
-    # in turn, replays the node's log, checks a never-enabled robot does not
-    # move, and, with the Driver Station still enabled, cuts the main
+    # tools/test_rio_in_the_loop.py --wpilib drives, disables the Driver
+    # Station while the wheel is driven and checks from the RoboRIO
+    # program's own States that it stops on that tick, checks the robot
+    # ends neutral, replays the node's log, checks a never-enabled robot does not
+    # move and that the RoboRIO program takes none of the commands it is
+    # offered, and, with the Driver Station still enabled, cuts the main
     # processor off mid-drive and checks from the RoboRIO program's own
     # States that it neutralizes every output on its first tick at or past
-    # the command's expiry. -Pheadless (set by the script) loads no
+    # the command's expiry, and that each of its program starts has its own
+    # boot id. -Pheadless (set by the script) loads no
     # simulation GUI, so no display is needed.
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -635,7 +643,7 @@ jobs:
 
     - *diff-base
 
-    - name: Test time, links, requirement trace, node test matrix, deps, commissioning
+    - name: Test time, links, TODO citations, requirement trace, node test matrix, deps, commissioning
       # tools/source_lints.sh, which tools/prepush.sh's source-lints step
       # also runs, so the two cannot drift; its header lists each lint. It
       # runs every lint whatever the others find and prints one line per

@@ -21,6 +21,7 @@
     : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate> {
  @public
   std::function<void(CMSampleBufferRef)> callback;
+  std::function<void()> discarded;
 }
 @end
 @implementation TalosCaptureDelegate
@@ -28,6 +29,15 @@
     didOutputSampleBuffer:(CMSampleBufferRef)sample
            fromConnection:(AVCaptureConnection*)connection {
   if (callback) callback(sample);
+}
+// A frame the output discarded instead of delivering: late (the output
+// discards late frames, alwaysDiscardsLateVideoFrames), out of buffers, or a
+// discontinuity, which stands for at least one frame. Called on the queue
+// frames are delivered on.
+- (void)captureOutput:(AVCaptureOutput*)output
+    didDropSampleBuffer:(CMSampleBufferRef)sample
+         fromConnection:(AVCaptureConnection*)connection {
+  if (discarded) discarded();
 }
 @end
 
@@ -318,11 +328,7 @@ class Source final : public CameraSource {
       }
       output_.videoSettings =
           @{(id)kCVPixelBufferPixelFormatTypeKey : @(requested)};
-      delegate_ = [[TalosCaptureDelegate alloc] init];
-      AVCaptureSession* session = session_;
-      delegate_->callback = [this, session](CMSampleBufferRef sample) {
-        Receive(sample, session);
-      };
+      delegate_ = MakeDelegate(session_);
       // Frame delivery runs at the QoS that
       // talos::process::ConfigureBackgroundThread gives camera workers,
       // below every node loop.
@@ -400,7 +406,77 @@ class Source final : public CameraSource {
 
   uint64_t dropped_frames() const override { return dropped_frames_.load(); }
 
+  AVFoundationDelegateTally TallyForTesting(
+      const std::vector<AVFoundationDelegateEvent>& events) {
+    AVFoundationDelegateTally tally;
+    SetFrameCallback([&tally](const Frame&) { ++tally.delivered; });
+    TalosCaptureDelegate* delegate = MakeDelegate(nil);
+    AVCaptureOutput* output = nil;
+    AVCaptureConnection* connection = nil;
+    running_.store(true, std::memory_order_release);
+    for (const AVFoundationDelegateEvent event : events) {
+      CMSampleBufferRef sample = nullptr;
+      if (event == AVFoundationDelegateEvent::kDelivered) {
+        CVPixelBufferRef pixels = nullptr;
+        CMVideoFormatDescriptionRef format = nullptr;
+        if (CVPixelBufferCreate(kCFAllocatorDefault, 4, 2,
+                                kCVPixelFormatType_OneComponent8, nullptr,
+                                &pixels) == kCVReturnSuccess &&
+            CMVideoFormatDescriptionCreateForImageBuffer(
+                kCFAllocatorDefault, pixels, &format) == noErr) {
+          const CMSampleTimingInfo timing{kCMTimeInvalid, kCMTimeInvalid,
+                                          kCMTimeInvalid};
+          CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pixels,
+                                                   format, &timing, &sample);
+        }
+        if (format) CFRelease(format);
+        if (pixels) CVPixelBufferRelease(pixels);
+      } else {
+        CMSampleBufferCreate(kCFAllocatorDefault, nullptr, true, nullptr,
+                             nullptr, nullptr, 0, 0, nullptr, 0, nullptr,
+                             &sample);
+      }
+      if (!sample) continue;
+      if (event == AVFoundationDelegateEvent::kDiscardedLate) {
+        CMSetAttachment(sample, kCMSampleBufferAttachmentKey_DroppedFrameReason,
+                        kCMSampleBufferDroppedFrameReason_FrameWasLate,
+                        kCMAttachmentMode_ShouldNotPropagate);
+      }
+      if (event == AVFoundationDelegateEvent::kDelivered ||
+          event == AVFoundationDelegateEvent::kUnreadable) {
+        [delegate captureOutput:output
+            didOutputSampleBuffer:sample
+                   fromConnection:connection];
+      } else if ([delegate respondsToSelector:@selector
+                           (captureOutput:didDropSampleBuffer:fromConnection:)]) {
+        // An optional delegate method: AVFoundation asks before it calls.
+        [delegate captureOutput:output
+            didDropSampleBuffer:sample
+                 fromConnection:connection];
+      }
+      CFRelease(sample);
+    }
+    running_.store(false, std::memory_order_release);
+    delegate->callback = {};
+    delegate->discarded = {};
+    SetFrameCallback({});
+    tally.dropped = dropped_frames();
+    return tally;
+  }
+
  private:
+  // The delegate of one capture session, calling back into this source.
+  TalosCaptureDelegate* MakeDelegate(AVCaptureSession* session) {
+    TalosCaptureDelegate* delegate = [[TalosCaptureDelegate alloc] init];
+    delegate->callback = [this, session](CMSampleBufferRef sample) {
+      Receive(sample, session);
+    };
+    delegate->discarded = [this] {
+      // As Receive: nothing is counted once the source has stopped.
+      if (running_.load(std::memory_order_acquire)) ++dropped_frames_;
+    };
+    return delegate;
+  }
   static inline thread_local const Source* t_current_receive_source = nullptr;
 
   bool IsSelfReceive() const { return t_current_receive_source == this; }
@@ -474,7 +550,10 @@ class Source final : public CameraSource {
         dispatch_sync(detached->dispatch, ^{
                       });
       }
-      if (detached->delegate) detached->delegate->callback = {};
+      if (detached->delegate) {
+        detached->delegate->callback = {};
+        detached->delegate->discarded = {};
+      }
       std::lock_guard<std::mutex> lock(detached->op_mutex);
       detached->delegate = nil;
       detached->output = nil;
@@ -569,20 +648,22 @@ class Source final : public CameraSource {
       }
     }
     frame.set_raw_timestamp_ns(raw_timestamp_ns);
-    frame.set_timestamp_kind(TimestampKind::kDelivery);
-    frame.set_mapping_quality(TimestampMappingQuality::kEstimated);
-    if (session.synchronizationClock && CMTIME_IS_NUMERIC(pts)) {
+    const bool host_mapped =
+        session.synchronizationClock && CMTIME_IS_NUMERIC(pts);
+    double age = std::numeric_limits<double>::quiet_NaN();
+    if (host_mapped) {
       const CMTime hostPTS = CMSyncConvertTime(
           pts, session.synchronizationClock, CMClockGetHostTimeClock());
-      const double age = CMTimeGetSeconds(
+      age = CMTimeGetSeconds(
           CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), hostPTS));
-      if (std::isfinite(age) && age >= 0 && age < 5) {
-        frame.set_capture_time(event::MonotonicTime::from_nanos(
-            event::Poller::now().nanos() - static_cast<int64_t>(age * 1e9)));
-        frame.set_timestamp_kind(TimestampKind::kPresentation);
-        frame.set_mapping_quality(TimestampMappingQuality::kInterpolated);
-      }
     }
+    const AVFoundationResolvedTimestamp resolved = ResolveAVFoundationTimestamp(
+        host_mapped, age, event::Poller::now().nanos(),
+        frame.capture_time().nanos());
+    frame.set_capture_time(
+        event::MonotonicTime::from_nanos(resolved.capture_time_ns));
+    frame.set_timestamp_kind(resolved.kind);
+    frame.set_mapping_quality(resolved.quality);
     FrameCallback cb;
     {
       std::lock_guard<std::mutex> lock(callback_mutex_);
@@ -633,6 +714,13 @@ std::vector<CaptureDevice> DiscoverCaptureDevices() {
       result.push_back({uid, name ? name : "", Modes(device)});
     }
     return result;
+  }
+}
+AVFoundationDelegateTally AVFoundationDelegateTallyForTesting(
+    const std::vector<AVFoundationDelegateEvent>& events) {
+  @autoreleasepool {
+    Source source(0, "");
+    return source.TallyForTesting(events);
   }
 }
 std::unique_ptr<CameraSource> CreateCaptureSource(uint32_t id,

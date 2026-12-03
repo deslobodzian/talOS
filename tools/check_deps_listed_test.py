@@ -1,8 +1,7 @@
 """Unit tests for tools/check_deps_listed.py on in-memory files.
 
-REQ-DEV-34 (METHODOLOGY.md §13 rule 5): a bazel_dep
-the §13 "Bazel module" table does not list, and a row naming a module
-MODULE.bazel no longer has, each fail.
+Under METHODOLOGY.md §13 rule 5, a bazel_dep the §13 "Bazel module" table does
+not list, and a row naming a module MODULE.bazel no longer has, each fail.
 """
 
 import unittest

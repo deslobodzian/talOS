@@ -178,10 +178,24 @@ void CheckTopLevelKeys(const toml::table& tbl, const std::string& where = {}) {
 // refuses one no node's --describe reports reading). A framework section
 // spelled in the singular can: `[subsystems.arm.target]` would otherwise
 // leave arm on the default target policy, and `[subsystems.arm.motor.x]`
-// would leave the motor unconfigured, both silently. `where` names the table
-// or the file holding it.
+// would leave the motor unconfigured, both silently, and so would a `remap`
+// that is not a table, which the node reads only as one, and a [simulation]
+// section, which only the robot config's top level sets and no simulator
+// reads from a subsystem. `where` names the table or the file holding it.
 void CheckSubsystemKeys(const toml::table& tbl, const std::string& where) {
   for (auto&& [k, v] : tbl) {
+    if (std::ranges::find(detail::kRobotConfigSections, k.str()) !=
+        std::end(detail::kRobotConfigSections)) {
+      throw std::invalid_argument(
+          where + ": [" + std::string(k.str()) +
+          "] belongs at the top level of the robot config, not in a "
+          "subsystem");
+    }
+    if (k.str() == "remap" && !v.is_table()) {
+      throw std::invalid_argument(where +
+                                  ": 'remap' must be a table of "
+                                  "\"<topic>\" = \"<topic>\"");
+    }
     for (const auto& [wrong, right] : detail::kSections) {
       if (k.str() == wrong) {
         throw std::invalid_argument(where + ": unknown key '" +
@@ -696,6 +710,19 @@ bool IsCANcoder(const RawDevice& d) {
   return s != nullptr && s->kind == hardware::SensorKind::kCANcoder;
 }
 
+// Refuses more than `cap` of `devices` of kind T, naming `kind` ("digital
+// inputs"), the count and the cap.
+template <typename T>
+void CheckDeviceCount(const std::vector<RawDevice>& devices, std::size_t cap,
+                      std::string_view kind) {
+  const auto count = static_cast<std::size_t>(std::ranges::count_if(
+      devices,
+      [](const RawDevice& d) { return std::holds_alternative<T>(d.config); }));
+  if (count > cap) {
+    throw std::invalid_argument(hardware::DeviceCountReason(count, kind, cap));
+  }
+}
+
 // A switch on the TalonFX's own limit input; absent keeps Phoenix's default,
 // an enabled normally open switch.
 hardware::LimitSwitch ReadLimitSwitch(const toml::table& t, const char* key,
@@ -911,6 +938,38 @@ RawDevice ParseMotor(const toml::table& t, const std::string& name) {
         "it, moving the soft limits along the travel. Set soft_limits = "
         "false, or use a remote CANcoder's absolute position frame "
         "(feedback = \"RemoteCANcoder\", position_frame = \"absolute\")");
+  }
+  // An absolute frame survives a CANcoder reset or boot only where the
+  // CANcoder rereads the same angle: its absolute window, [-0.5, 0.5)
+  // CANcoder rotations (the discontinuity the RoboRIO program configures).
+  // Limits reaching past it would, after a reset outside the window, sit
+  // whole CANcoder rotations away from where the mechanism is.
+  if (m.soft_limits && m.absolute_position_frame.value) {
+    const double ratio = m.sensor_to_mechanism_ratio;
+    const double reverse = m.reverse_limit_rot * ratio;
+    const double forward = m.forward_limit_rot * ratio;
+    if (!(std::isfinite(ratio) && ratio > 0 && reverse >= -0.5 &&
+          forward < 0.5)) {
+      std::ostringstream why;
+      why << "soft_limits = true for " << name
+          << " in an absolute position frame needs reverse_limit_rot and "
+             "forward_limit_rot times sensor_to_mechanism_ratio inside the "
+             "CANcoder's absolute window [-0.5, 0.5) rotations, which a "
+             "CANcoder reset rereads: reverse_limit_rot = "
+          << m.reverse_limit_rot
+          << " and forward_limit_rot = " << m.forward_limit_rot
+          << " at sensor_to_mechanism_ratio = " << ratio
+          << " span CANcoder rotations [" << reverse << ", " << forward
+          << "]; ";
+      if (!(std::isfinite(ratio) && ratio > 0)) {
+        why << "sensor_to_mechanism_ratio must be positive";
+      } else if (!(reverse >= -0.5)) {
+        why << "reverse_limit_rot must be at least " << -0.5 / ratio;
+      } else {
+        why << "forward_limit_rot must be below " << 0.5 / ratio;
+      }
+      throw std::invalid_argument(why.str());
+    }
   }
   raw.config = m;
   return raw;
@@ -1762,6 +1821,31 @@ uint16_t ResolveLocalPort(const RobotConfig& config, uint16_t cli_override) {
   return config.local_port;
 }
 
+std::string ResolveNodeTopic(const RobotConfig& config, std::string_view node,
+                             std::string_view topic) {
+  const toml::table* remap =
+      config.GetSubsystemTable(std::string{node}, "remap");
+  const auto lookup = [&](std::string_view key) -> std::optional<std::string> {
+    if (remap == nullptr) return std::nullopt;
+    const auto entry = (*remap)[key];
+    if (!entry) return std::nullopt;
+    if (auto value = entry.value_exact<std::string>()) return value;
+    throw std::invalid_argument(std::string{node} + ": remap entry for '" +
+                                std::string{topic} + "' must be a string");
+  };
+  const auto under_node = [&](std::string resolved) {
+    if (!resolved.empty() && resolved.front() != '/') {
+      resolved = "/" + std::string{node} + "/" + resolved;
+    }
+    return resolved;
+  };
+  if (auto direct = lookup(topic)) return under_node(*std::move(direct));
+  std::string resolved = under_node(std::string{topic});
+  if (resolved == topic) return resolved;  // absolute (or empty) as opened
+  if (auto remapped = lookup(resolved)) return under_node(*std::move(remapped));
+  return resolved;
+}
+
 namespace {
 
 RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
@@ -2407,6 +2491,22 @@ RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
     }
   }
 
+  // The device lists below hold no more than each kind's cap and would
+  // refuse one more without naming it, so each kind's count is refused here
+  // first, naming the kind and the cap. Motors are Validate's: their list
+  // holds twice the cap, so an unvalidated inventory can carry more.
+  CheckDeviceCount<hardware::SensorConfig>(raw_devices, hardware::kMaxSensors,
+                                           "sensors");
+  CheckDeviceCount<hardware::DigitalInputConfig>(
+      raw_devices, hardware::kMaxDigitalInputs, "digital inputs");
+  CheckDeviceCount<hardware::DigitalOutputConfig>(
+      raw_devices, hardware::kMaxDigitalOutputs, "digital outputs");
+  CheckDeviceCount<hardware::AnalogInputConfig>(
+      raw_devices, hardware::kMaxAnalogInputs, "analog inputs");
+  CheckDeviceCount<hardware::EncoderConfig>(raw_devices, hardware::kMaxEncoders,
+                                            "encoders");
+  CheckDeviceCount<hardware::PwmConfig>(raw_devices, hardware::kMaxPwmOutputs,
+                                        "PWM outputs");
   for (const auto& dev : raw_devices) {
     auto& owned = result.subsystems[dev.subsystem];
     std::visit(
@@ -2439,6 +2539,12 @@ RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
 
   if (validate_hardware) {
     hardware::Validate(hw);
+    // Every gateway refuses a configuration past its ceilings when it
+    // arrives, and then nothing configures: refused here instead, by the
+    // same check, naming the motor, the key and the ceiling.
+    if (const auto ceilings = hardware::CheckCeilings(hw); !ceilings.ok) {
+      throw std::invalid_argument(ceilings.reason);
+    }
     // The bridge holds an actuator owner's last request for
     // max(2 x period_us, command_timeout_us / 2), and the merged command
     // carries the oldest observation it holds, which the gateway refuses once
@@ -2486,9 +2592,21 @@ RobotConfig ParseRobotConfigString(std::string_view toml_content) {
 }
 
 toml::table ResolveRobotConfig(const std::string& path,
-                               const ReaderCallback& read,
+                               const ReaderCallback& read_any,
                                const DataFileCallback& data) {
   namespace fs = std::filesystem;
+  // tools/check_commissioning.py finds robot configs by this suffix
+  // (RULES.md 4), so a config file of any other name is never read.
+  const ReaderCallback read = [&read_any](const std::string& file) {
+    if (!file.ends_with(".toml")) {
+      throw std::invalid_argument(
+          file +
+          ": a robot config, include, subsystem or defaults file's name must "
+          "end in .toml (tools/check_commissioning.py judges commits to "
+          "*.toml configs only)");
+    }
+    return read_any(file);
+  };
   toml::table tbl = read(path);
   CheckDocumentStructure(tbl, path);
   // [subsystems.<name>.trajectories] in this file and its include: rebased

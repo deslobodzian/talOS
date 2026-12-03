@@ -8,11 +8,13 @@
 // events, never on time (TESTING.md §6.3); the clock is injected.
 #include "DriverStationReader.h"
 
+#include <frc/DriverStation.h>
 #include <frc/simulation/DriverStationSim.h>
 #include <gtest/gtest.h>
 #include <hal/HAL.h>
 #include <hal/simulation/DriverStationData.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -614,6 +616,38 @@ TEST(DriverStationReader, ProgramModeOfRequiresDsAttached) {
   EXPECT_EQ(ProgramModeOf(ds::kEnabled | ds::kTest), ProgramMode::kDisabled);
 }
 
+// ProgramModeOf reports disabled exactly when driver_station::GatewayEnabled
+// is false: for every combination of the Driver Station flag bits it returns
+// what the expression it held before calling GatewayEnabled (attached,
+// enabled, not e-stopped; then autonomous, test, teleop) returns. A gate that
+// ignored the e-stop or attachment bit, or read another bit, fails here.
+// REQ-SAFE-10
+TEST(DriverStationReader, ProgramModeOfDisablesExactlyWhenTheGatewayIs) {
+  constexpr auto kOldProgramModeOf = [](uint32_t flags) {
+    if ((flags & ds::kDsAttached) == 0 || (flags & ds::kEnabled) == 0 ||
+        (flags & ds::kEStop) != 0) {
+      return ProgramMode::kDisabled;
+    }
+    if ((flags & ds::kAutonomous) != 0) return ProgramMode::kAutonomous;
+    if ((flags & ds::kTest) != 0) return ProgramMode::kTest;
+    return ProgramMode::kTeleop;
+  };
+  constexpr uint32_t kAllFlags = ds::kDsAttached | ds::kFmsAttached |
+                                 ds::kEnabled | ds::kAutonomous | ds::kTeleop |
+                                 ds::kTest | ds::kEStop;
+  static_assert(kAllFlags == 0x7fu, "a new DsFlags bit: widen the sweep");
+  int enabled_count = 0;
+  for (uint32_t flags = 0; flags <= kAllFlags; ++flags) {
+    SCOPED_TRACE(testing::Message() << "flags " << flags);
+    const ProgramMode mode = talos::rio::ProgramModeOf(flags);
+    EXPECT_EQ(mode, kOldProgramModeOf(flags));
+    EXPECT_EQ(mode != ProgramMode::kDisabled, ds::GatewayEnabled(flags));
+    enabled_count += mode != ProgramMode::kDisabled ? 1 : 0;
+  }
+  // Attached and enabled, not e-stopped, any of the other four bits.
+  EXPECT_EQ(enabled_count, 16);
+}
+
 // A zero staleness bound must fail closed to kNoDriverStation even when the
 // snapshot was refreshed at the exact tick timestamp.
 // REQ-SAFE-10, REQ-RT-24
@@ -698,6 +732,113 @@ TEST(DriverStationReader, SnapshotDriverStationSanitizesNonFiniteHalFields) {
   EXPECT_FLOAT_EQ(snapshot.joysticks[0].axes[0], 0.0f);
   EXPECT_TRUE(std::isfinite(snapshot.joysticks[0].axes[1]));
   EXPECT_FLOAT_EQ(snapshot.joysticks[0].axes[1], 0.0f);
+}
+
+// The HAL control word's bits, as the HAL simulation sets them, reach the
+// snapshot as the flags WPILib's getters of them read: attached, FMS,
+// enabled, autonomous, test, teleop (neither) and e-stop. So the gateway's
+// gate drives exactly while attached, enabled and not e-stopped, an e-stop
+// beside the enabled bit included (NetComm may never report both, but the
+// decode must not depend on it). Every one of the 64 control words; a
+// detached Driver Station's word reads all zero from the HAL, as on the
+// RoboRIO, so only the attached half pins the bits beyond the gate.
+// REQ-SAFE-02, REQ-SAFE-10
+TEST(DriverStationReader, SnapshotDecodesEveryHalControlWordBit) {
+  HAL_Initialize(500, 0);
+  struct ResetSim {
+    ~ResetSim() {
+      frc::sim::DriverStationSim::SetDsAttached(true);
+      frc::sim::DriverStationSim::SetFmsAttached(false);
+      frc::sim::DriverStationSim::SetEnabled(false);
+      frc::sim::DriverStationSim::SetEStop(false);
+      frc::sim::DriverStationSim::SetAutonomous(false);
+      frc::sim::DriverStationSim::SetTest(false);
+      frc::sim::DriverStationSim::NotifyNewData();
+    }
+  } reset_sim;
+
+  int gateway_enabled_count = 0;
+  for (uint32_t word = 0; word < 64; ++word) {
+    const bool attached = (word & 1u) != 0;
+    const bool fms = (word & 2u) != 0;
+    const bool enabled = (word & 4u) != 0;
+    const bool estop = (word & 8u) != 0;
+    const bool autonomous = (word & 16u) != 0;
+    const bool test = (word & 32u) != 0;
+    SCOPED_TRACE(testing::Message()
+                 << "attached " << attached << " fms " << fms << " enabled "
+                 << enabled << " estop " << estop << " autonomous "
+                 << autonomous << " test " << test);
+    frc::sim::DriverStationSim::SetFmsAttached(fms);
+    frc::sim::DriverStationSim::SetEnabled(enabled);
+    frc::sim::DriverStationSim::SetEStop(estop);
+    frc::sim::DriverStationSim::SetAutonomous(autonomous);
+    frc::sim::DriverStationSim::SetTest(test);
+    // A new-data notification is a Driver Station packet, so it marks the
+    // Driver Station attached; detach after it, then refresh as the reader's
+    // WPILib calls do.
+    frc::sim::DriverStationSim::NotifyNewData();
+    frc::sim::DriverStationSim::SetDsAttached(attached);
+    frc::DriverStation::RefreshData();
+
+    ds::DriverStationData snapshot{};
+    ds::SnapshotDriverStation(snapshot);
+    const uint32_t flags = snapshot.fms.flags;
+    EXPECT_EQ((flags & ds::kDsAttached) != 0, attached);
+    EXPECT_EQ((flags & ds::kEnabled) != 0, enabled && attached);
+    const bool gateway_enabled = ds::GatewayEnabled(flags);
+    EXPECT_EQ(gateway_enabled, attached && enabled && !estop);
+    gateway_enabled_count += gateway_enabled ? 1 : 0;
+    if (attached) {
+      EXPECT_EQ((flags & ds::kFmsAttached) != 0, fms);
+      EXPECT_EQ((flags & ds::kEStop) != 0, estop);
+      EXPECT_EQ((flags & ds::kAutonomous) != 0, autonomous);
+      EXPECT_EQ((flags & ds::kTest) != 0, test);
+      EXPECT_EQ((flags & ds::kTeleop) != 0, !autonomous && !test);
+    }
+  }
+  // Attached, enabled, not e-stopped; FMS, autonomous and test either way.
+  EXPECT_EQ(gateway_enabled_count, 8);
+}
+
+// Each HAL alliance station reaches the snapshot as its alliance and station
+// number, and an unknown one as no alliance and station 0: a swapped
+// alliance would run every autonomous path mirrored onto the other side of
+// the field.
+// REQ-CONTRACT-45
+TEST(DriverStationReader, SnapshotNamesEachHalAllianceStation) {
+  HAL_Initialize(500, 0);
+  struct ResetSim {
+    ~ResetSim() {
+      frc::sim::DriverStationSim::SetAllianceStationId(
+          HAL_AllianceStationID_kRed1);
+      frc::sim::DriverStationSim::NotifyNewData();
+    }
+  } reset_sim;
+
+  struct Case {
+    HAL_AllianceStationID hal;
+    ds::Alliance alliance;
+    uint8_t station;
+  };
+  constexpr std::array<Case, 7> kCases{{
+      {HAL_AllianceStationID_kRed1, ds::Alliance::kRed, 1},
+      {HAL_AllianceStationID_kRed2, ds::Alliance::kRed, 2},
+      {HAL_AllianceStationID_kRed3, ds::Alliance::kRed, 3},
+      {HAL_AllianceStationID_kBlue1, ds::Alliance::kBlue, 1},
+      {HAL_AllianceStationID_kBlue2, ds::Alliance::kBlue, 2},
+      {HAL_AllianceStationID_kBlue3, ds::Alliance::kBlue, 3},
+      {HAL_AllianceStationID_kUnknown, ds::Alliance::kUnknown, 0},
+  }};
+  for (const auto& c : kCases) {
+    SCOPED_TRACE(testing::Message() << "HAL station " << c.hal);
+    frc::sim::DriverStationSim::SetAllianceStationId(c.hal);
+    frc::sim::DriverStationSim::NotifyNewData();
+    ds::DriverStationData snapshot{};
+    ds::SnapshotDriverStation(snapshot);
+    EXPECT_EQ(snapshot.fms.alliance, c.alliance);
+    EXPECT_EQ(snapshot.fms.station, c.station);
+  }
 }
 
 // Robot.cpp starts the talos-ds helper at SCHED_FIFO priority 5 (below the

@@ -1,22 +1,41 @@
 """Ties tests to requirements: docs/TESTING.md §3, docs/DESIGN.md §6.
 
-    python3 tools/trace.py --check    # CI lint job, from the workspace root
+    python3 tools/trace.py --check [--base REV]  # CI lint job, from the root
     python3 tools/trace.py --report   # requirement -> tagged tests
 
 Standard library only; no Bazel. Over the tracked files:
 
 Tags. A test source is a `*_test.{cc,cpp,py,ts,tsx}`, `test_*.py`, `test.cc`
 or `*.test.{ts,tsx}` file. A tag line is a line of a test source whose text,
-after an optional `//` or `#`, starts with a `REQ-<AREA>-<NN>` ID (a comment
-on the line above a test, or a line of a Python docstring); every ID on that
-line is a tag. An ID mentioned mid-sentence is prose, not a tag. This is the
-reading the existing tags follow (`// REQ-SAFE-09`, `# REQ-A, REQ-B: why`).
+after an optional `//` or `#`, starts with a `REQ-<AREA>-<NN>` ID; every ID on
+that line is a tag. An ID mentioned mid-sentence is prose, not a tag. This is
+the reading the existing tags follow (`// REQ-SAFE-09`, `# REQ-A, REQ-B: why`).
+A tag is attached to a test case when its line is in the comment block
+directly above one, or in a Python test's docstring (`attached_lines` gives
+each language's cases: only ones that run; a disabled, skipped or
+compiled-out case, or one no runner collects, holds none, and the check
+names why); only an attached tag counts. A case whose skip is decided at
+run time (a conditional skip, a skip condition that is no literal) holds
+its tags, and `--report` marks each one and each row all of whose tagged
+cases are such.
 
 `--check` fails on:
 
 - a tag naming an ID docs/REQUIREMENTS.md's catalogue lacks (file:line),
   and every framework catalogue's too (below);
-- a SAFE or CONTRACT requirement, or any P0, with no tagged test and no
+- a tag attached to no test case (file:line) that tools/trace_unattached.txt
+  does not list, and a line of that list whose count is not the number of
+  such tags left (`<path> <REQ-ID> <count>`), or that is listed twice. With
+  `--base REV` (tools/source_lints.sh passes CI's and prepush's), also a
+  line the list at the merge base with REV lacks, or one whose count has
+  risen since, so the list only shrinks (`baseline_growth`; a renamed
+  file's line moves at its count or lower); without it, or when the merge
+  base has no list (the change introduces it), the comparison is not
+  made, and says so. A listed tag still counts, and every unattached
+  tag is printed. A robot repository (`--framework-catalogue`) has no list:
+  its unattached tags are printed and count;
+- a SAFE or CONTRACT requirement, or any P0, with no tagged test, or
+  tagged tests only on cases that may skip at run time, and no
   verification cited: an open TODO.md item's ID (`- [ ] **ID`) in its row,
   or (when its `Cheapest tier` names no runnable tier) a quoted BRINGUP.md
   heading after `BR` or a BENCH.md heading after `BENCH.md` in its
@@ -69,6 +88,7 @@ the future, so the list only shrinks.
 
 import argparse
 import ast
+import bisect
 import datetime
 import os
 import posixpath
@@ -81,6 +101,7 @@ TODO = "TODO.md"
 BENCH = "docs/BENCH.md"
 BRINGUP = "docs/BRINGUP.md"
 WAIVERS = "tools/trace_waivers.txt"
+UNATTACHED = "tools/trace_unattached.txt"
 
 REQ_ID = re.compile(r"\bREQ-[A-Z]+-\d+\b")
 TAG_LINE = re.compile(r"^\s*(?:(?://+|#)\s*)?REQ-[A-Z]+-\d+\b")
@@ -254,16 +275,907 @@ def cited_verification(req, todo_items, bench_headings, bringup_headings):
     return None
 
 
-def find_tags(files, read):
-    """[(path, line number, id)] for every tag in a test source."""
+def find_tags(files, read, reasons=None, may_skip=None):
+    """[(path, line number, id, attached)] for every tag in a test source;
+    `attached` is whether the tag line is one of a test case's own
+    (`attached_lines`). `reasons`, when given, receives `{(path, line):
+    why}` for each tag line above a test case that never runs, and
+    `may_skip` the same for each attached tag line whose case may skip on
+    a condition decided at run time."""
     tags = []
     for path in files:
         if not TEST_SOURCE.search(path):
             continue
-        for number, line in enumerate(read(path).splitlines(), 1):
+        text = read(path)
+        attached, why, maybe = attachment(path, text)
+        for number, line in enumerate(text.splitlines(), 1):
             if TAG_LINE.match(line):
-                tags.extend((path, number, i) for i in REQ_ID.findall(line))
+                tags.extend((path, number, i, number in attached)
+                            for i in REQ_ID.findall(line))
+                if reasons is not None and number in why:
+                    reasons[(path, number)] = why[number]
+                if may_skip is not None and number in maybe:
+                    may_skip[(path, number)] = maybe[number]
     return tags
+
+
+# A gtest case: `TEST`, `TEST_F`, `TEST_P`, `TYPED_TEST`, `TYPED_TEST_P`,
+# its suite and name (the head may wrap), or a fixture class.
+CC_TEST_HEAD = re.compile(
+    r"^\s*(TEST|TEST_F|TEST_P|TYPED_TEST|TYPED_TEST_P)\s*\(\s*(\w+)\s*,"
+    r"\s*(\w+)\s*\)")
+CC_TEST_START = re.compile(
+    r"^\s*(?:TEST|TEST_F|TEST_P|TYPED_TEST|TYPED_TEST_P)\s*\(")
+CC_FIXTURE_HEAD = re.compile(
+    r"^\s*(?:class|struct)\s+(\w+)\s*(?:final\s*)?:\s*(?:public\s+)?"
+    r"(?:::)?testing::(?:Test|TestWithParam)\b")
+CC_DIRECTIVE = re.compile(
+    r"^\s*#\s*(ifdef|ifndef|if|elifdef|elifndef|elif|else|endif)\b(.*)")
+CC_RAW_STRING = re.compile(r'(?:u8|[uUL])?R"([^()\\\s"]{0,16})\(')
+CC_SKIP = re.compile(r"\bGTEST_SKIP\b")
+# A node:test or vitest case or suite, and the calls that disable every case
+# inside them: `.skip`, `.todo`, `.skipIf(...)`, `.runIf(...)`, `x`-prefixed.
+TS_TEST_HEAD = re.compile(r"^\s*(?:it|test|describe)(?:\.only)?\s*\(")
+TS_DISABLED = re.compile(
+    r"\b(?:x(?:describe|it|test)\s*\(|(?:describe|it|test|suite)\s*\.\s*"
+    r"(skip|todo|skipIf|runIf)\b)")
+TS_SKIP_KEY = re.compile(
+    r"""(?:^|[{,])\s*(?:(['"])(skip|todo)\1|(skip|todo))\s*(?::\s*([^,}]*))?"""
+    r"""(?=[,}]|$)""", re.S)
+TS_IF = re.compile(r"\bif\s*\(")
+C_COMMENT = re.compile(r"^\s*//")
+PY_COMMENT = re.compile(r"^\s*#")
+# What str.splitlines() breaks on; masking keeps them so line numbers hold.
+LINE_BREAKS = frozenset("\n\r\v\f\x1c\x1d\x1e\x85  ")
+
+
+def attached_lines(path, text):
+    """Line numbers of `text` on which a tag is attached to a test case that
+    runs:
+
+    - C++ (`.cc`, `.cpp`): the `//` comment block directly above a gtest
+      case, or above a fixture class (`testing::Test` or `TestWithParam`
+      base) that a live `TEST_F`, `TEST_P` or `TYPED_TEST` of the file uses
+      (no blank line between). Comments, string literals and raw strings
+      are no code. Not a case whose suite or name starts with `DISABLED_`,
+      whose body has a `GTEST_SKIP` statement of its own (outside any
+      block, condition or preprocessor branch), or that sits in a preprocessor
+      branch a literal condition rules out (`#if 0`, `#if false`, the
+      `#else` of `#if 1`); a branch on anything else (`#ifdef __linux__`,
+      `#if defined(__APPLE__)`) is a platform guard that compiles on some
+      CI host, and its cases count;
+    - TypeScript: the `//` comment block directly above an `it(`, `test(`
+      or `describe(` call, not one inside a disabled suite's call
+      (`describe.skip(`, `.todo(`, `.skipIf(...)(`, `.runIf(...)(`,
+      `xdescribe(`) or one disabled itself, by its name (`.skip`, `.todo`,
+      `x`) or by a `skip` or `todo` option (any quoting) whose value is a
+      literal true one (`true`, a nonzero integer, a non-empty string), nor
+      one in an `if` branch a literal condition rules out (`if (false)`, the
+      `else` of `if (true)`); an option object with a spread, or options in
+      a variable (a third argument that is not a literal or a function),
+      fail closed;
+    - Python, as unittest collects: the `#` comment block directly above a
+      `test*` method of a `unittest.TestCase` class (its decorators
+      included), a line of its docstring, or the same for the class itself
+      when it has such a method. A class is a TestCase when a base resolves
+      to `unittest.TestCase` (any import alias), names a class ending in
+      `TestCase`, or is a TestCase class of the same file; a method of a
+      plain class of the file counts when a TestCase class there inherits
+      it. Not a case that a skip decorator holds (`skip`, `skipIf`,
+      `skipUnless`, `expectedFailure`, under any import alias, on the method,
+      its class or a base class of the file; `skipIf` / `skipUnless` /
+      `pytest.mark.skipif` skip only on a literal condition that skips, and
+      one made of `sys.platform`, `os.name` and `platform.system()` alone is
+      a platform guard that runs it), whose body or whose class's `setUp` /
+      `setUpClass` has a statement of its own (a `with` block's included)
+      that is a `skipTest(` or `pytest.skip(` call or `raise SkipTest`,
+      that a later definition of the same name replaces or a `del` removes,
+      or that is defined anywhere unittest does not collect (a module-level
+      function, a nested function or class, a method of a class no TestCase
+      inherits, a branch of an `if` whose condition is neither literal nor
+      a platform guard).
+
+    Anything else (a file header, a helper, a note between tests, a tag
+    inside a test's body) is not attached.
+
+    A case may also skip on a condition decided at run time, which
+    `attachment` names: a skip statement of those kinds under a condition,
+    a loop or a preprocessor branch; a skip decorator, `skip` or `todo`
+    option, or enclosing TypeScript `if` whose condition is no literal (a
+    platform guard runs it). Such a case holds its tags."""
+    return attachment(path, text)[0]
+
+
+def attachment(path, text):
+    """(`attached_lines`, {line: why} for each line of the comment block
+    above a test case that never runs, {line: why} for each attached line
+    whose case may skip on a condition decided at run time)."""
+    lines = text.splitlines()
+    if path.endswith(".py"):
+        return _python_attachment(text, lines)
+    if path.endswith((".ts", ".tsx")):
+        return _ts_attachment(text, lines)
+    return _cc_attachment(text, lines)
+
+
+def _blocks_above(lines, heads, comment):
+    """Lines of the comment block directly above each line in `heads`."""
+    attached = set()
+    for head in heads:
+        number = head - 1
+        while number >= 1 and comment.match(lines[number - 1]):
+            attached.add(number)
+            number -= 1
+    return attached
+
+
+def _reasons_above(lines, dead, comment):
+    """{line: why} for the comment block above each `{head line: why}`."""
+    reasons = {}
+    for head, why in dead.items():
+        for number in _blocks_above(lines, {head}, comment):
+            reasons.setdefault(number, why)
+    return reasons
+
+
+def _mask_code(text, cpp):
+    """`text` with every comment, string and character literal (C++ raw
+    strings, TypeScript template literals) blanked to spaces; line breaks
+    stay, so offsets and line numbers are those of `text`."""
+    out = list(text)
+    n = len(text)
+
+    def blank(start, end):
+        for k in range(start, min(end, n)):
+            if out[k] not in LINE_BREAKS:
+                out[k] = " "
+
+    i = 0
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+            blank(i, end)
+            i = end
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            end = n if end < 0 else end + 2
+            blank(i, end)
+            i = end
+            continue
+        if cpp and (i == 0 or not (text[i - 1].isalnum() or
+                                   text[i - 1] == "_")):
+            raw = CC_RAW_STRING.match(text, i)
+            if raw:
+                close = ")" + raw.group(1) + '"'
+                end = text.find(close, raw.end())
+                end = n if end < 0 else end + len(close)
+                blank(i, end)
+                i = end
+                continue
+        if c in "\"'" or (c == "`" and not cpp):
+            if cpp and c == "'":
+                # A digit separator (1'000) is no character literal.
+                k = i - 1
+                while k >= 0 and (text[k].isalnum() or text[k] in "_'"):
+                    k -= 1
+                if text[k + 1:i][:1].isdigit():
+                    i += 1
+                    continue
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == c:
+                    j += 1
+                    break
+                if text[j] == "\n" and c != "`":
+                    break
+                j += 1
+            blank(i, j)
+            i = j
+            continue
+        i += 1
+    return "".join(out)
+
+
+def _cc_literal(condition):
+    """True or False for an `#if` condition that is a literal (`0`, `1`,
+    `false`, `true`, parenthesized), else None."""
+    condition = condition.strip()
+    while condition.startswith("(") and condition.endswith(")"):
+        condition = condition[1:-1].strip()
+    if re.fullmatch(r"(?:0+|0[xX]0+|false)[uUlL]*", condition):
+        return False
+    if re.fullmatch(r"(?:[1-9]\d*|0[xX][0-9a-fA-F]*[1-9a-fA-F][0-9a-fA-F]*|"
+                    r"true)[uUlL]*", condition):
+        return True
+    return None
+
+
+def _cc_dead_lines(masked_lines):
+    """Line numbers in a preprocessor branch a literal condition rules out.
+    Each open conditional holds [this branch dead, a branch was literally
+    taken]."""
+    dead, stack = set(), []
+    for number, line in enumerate(masked_lines, 1):
+        directive = CC_DIRECTIVE.match(line)
+        if directive:
+            kind, condition = directive.group(1), directive.group(2)
+            if kind in ("if", "ifdef", "ifndef"):
+                literal = _cc_literal(condition) if kind == "if" else None
+                stack.append([literal is False, literal is True])
+            elif kind.startswith("elif") and stack:
+                literal = _cc_literal(condition) if kind == "elif" else None
+                taken = stack[-1][1]
+                stack[-1] = [taken or literal is False, taken or literal is True]
+            elif kind == "else" and stack:
+                stack[-1] = [stack[-1][1], True]
+            elif kind == "endif" and stack:
+                stack.pop()
+            continue
+        if any(branch_dead for branch_dead, _ in stack):
+            dead.add(number)
+    return dead
+
+
+def _cc_guarded_lines(masked_lines):
+    """Line numbers in a preprocessor branch that no literal condition
+    selects (`#ifdef X`, `#if defined(Y)`, their `#elif` and `#else`):
+    code there compiles on some hosts or builds only."""
+    guarded, stack = set(), []
+    for number, line in enumerate(masked_lines, 1):
+        directive = CC_DIRECTIVE.match(line)
+        if directive:
+            kind, condition = directive.group(1), directive.group(2)
+            if kind in ("if", "ifdef", "ifndef"):
+                stack.append(kind == "if" and
+                             _cc_literal(condition) is not None)
+            elif kind.startswith("elif") and stack:
+                stack[-1] = (stack[-1] and kind == "elif" and
+                             _cc_literal(condition) is not None)
+            elif kind == "endif" and stack:
+                stack.pop()
+            continue
+        if not all(stack):
+            guarded.add(number)
+    return guarded
+
+
+def _cc_body_skip(masked, starts, number, guarded):
+    """(always, why) for the `GTEST_SKIP` statements in the body of the
+    case whose head starts on line `number`: always when one is a statement
+    of the body itself, outside any block, condition or preprocessor
+    branch; else (False, why) when one sits under a condition, so whether
+    the case runs is decided at run time; None when the body has none."""
+    open_index = masked.find("(", starts[number - 1])
+    brace = _match_paren(masked, open_index) + 1
+    while brace < len(masked) and masked[brace].isspace():
+        brace += 1
+    if brace >= len(masked) or masked[brace] != "{":
+        return None
+    found = None
+    for skip in CC_SKIP.finditer(masked, brace + 1,
+                                 _match_paren(masked, brace)):
+        before = masked[brace + 1:skip.start()]
+        line = bisect.bisect_right(starts, skip.start())
+        statement = before[max(before.rfind(c) for c in ";{}") + 1:]
+        # A directive line between statements (`#endif`) is no condition;
+        # the branch it closes or opens is in `guarded`.
+        code = [s for s in statement.splitlines()
+                if not s.lstrip().startswith("#")]
+        if (before.count("{") == before.count("}") and
+                not "".join(code).strip() and line not in guarded):
+            return True, (f"its body skips unconditionally: GTEST_SKIP() on "
+                          f"line {line}")
+        found = found or (False, f"GTEST_SKIP() on line {line} is "
+                                 f"conditional")
+    return found
+
+
+def _cc_attachment(text, lines):
+    masked = _mask_code(text, cpp=True).splitlines()
+    dead_lines = _cc_dead_lines(masked)
+    guarded = _cc_guarded_lines(masked)
+    masked_text = "\n".join(masked)
+    starts, offset = [], 0
+    for line in masked:
+        starts.append(offset)
+        offset += len(line) + 1
+    never = "in a preprocessor branch a literal condition rules out"
+    heads, dead, maybe, fixtures, used = set(), {}, {}, [], set()
+    for number, line in enumerate(masked, 1):
+        fixture = CC_FIXTURE_HEAD.match(line)
+        if fixture:
+            fixtures.append((number, fixture.group(1)))
+            continue
+        if not CC_TEST_START.match(line):
+            continue
+        # The head and the start of its body.
+        following = " ".join(masked[number - 1:number + 30])
+        match = CC_TEST_HEAD.match(following)
+        if not match:
+            continue
+        skip = _cc_body_skip(masked_text, starts, number, guarded)
+        if number in dead_lines:
+            dead[number] = never
+        elif any(name.startswith("DISABLED_") for name in match.groups()[1:]):
+            dead[number] = "disabled (`DISABLED_`)"
+        elif skip and skip[0]:
+            dead[number] = skip[1]
+        else:
+            heads.add(number)
+            if skip:
+                maybe[number] = skip[1]
+            if match.group(1) != "TEST":
+                used.add(match.group(2))
+    for number, name in fixtures:
+        if number in dead_lines:
+            dead[number] = never
+        elif name not in used:
+            dead[number] = (f"fixture class {name} is the suite of no live "
+                            f"TEST_F, TEST_P or TYPED_TEST")
+        else:
+            heads.add(number)
+    return (_blocks_above(lines, heads, C_COMMENT),
+            _reasons_above(lines, dead, C_COMMENT),
+            _reasons_above(lines, maybe, C_COMMENT))
+
+
+def _match_paren(masked, open_index):
+    """Index of the bracket closing the one at `open_index`, or len."""
+    depth = 0
+    for i in range(open_index, len(masked)):
+        if masked[i] in "([{":
+            depth += 1
+        elif masked[i] in ")]}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return len(masked)
+
+
+def _split_arguments(masked, start, end):
+    """(start, end) of each top-level comma-separated argument."""
+    spans, depth, begin = [], 0, start
+    for i in range(start, end):
+        if masked[i] in "([{":
+            depth += 1
+        elif masked[i] in ")]}":
+            depth -= 1
+        elif masked[i] == "," and depth == 0:
+            spans.append((begin, i))
+            begin = i + 1
+    if masked[begin:end].strip():
+        spans.append((begin, end))
+    return spans
+
+
+def _ts_literal(code):
+    """True or False for a literal JavaScript value's truth (`false`, `0`,
+    `null`, `undefined`, an empty string; `true`, another integer, a
+    non-empty string), parenthesized or not, else None."""
+    code = code.strip()
+    while code.startswith("(") and code.endswith(")"):
+        code = code[1:-1].strip()
+    if re.fullmatch(r"false|null|undefined|0+|''|\"\"|``", code):
+        return False
+    if re.fullmatch(r"true|0*[1-9][\d_]*|'[^'\\]+'|\"[^\"\\]+\"", code):
+        return True
+    return None
+
+
+def _expression_end(masked, index, stops):
+    """Index of the first of `stops` at bracket depth 0 from `index`, or of
+    the bracket that closes an enclosing one."""
+    depth = 0
+    for k in range(index, len(masked)):
+        if masked[k] in "([{":
+            depth += 1
+        elif masked[k] in ")]}":
+            if depth == 0:
+                return k
+            depth -= 1
+        elif depth == 0 and masked[k] in stops:
+            return k
+    return len(masked)
+
+
+def _ts_options_reason(text, masked, open_index, close_index):
+    """(why a case's own options disable it or cannot be read, why they
+    leave it to run time whether it runs), each None when they do not."""
+    arguments = _split_arguments(masked, open_index + 1, close_index)
+    kinds, maybe = [], None
+    for start, end in arguments[1:]:
+        code = masked[start:end].strip()
+        if code.startswith("{"):
+            if re.search(r"(?:^|[{,])\s*\.\.\.", code):
+                return ("its options spread an object the tool cannot read",
+                        None)
+            for key in TS_SKIP_KEY.finditer(text, start, end):
+                name = key.group(2) or key.group(3)
+                value = None  # `{skip}`: a variable's value
+                if key.group(4) is not None:
+                    value_end = _expression_end(masked, key.start(4), ",")
+                    value = _ts_literal(text[key.start(4):value_end])
+                if value is True:
+                    return f"its options set `{name}`", None
+                if value is None:
+                    maybe = maybe or (f"its `{name}` option is decided at "
+                                      f"run time")
+            kinds.append("options")
+        elif (code.startswith(("(", "async", "function")) or
+              re.match(r"\w+\s*=>", code)):
+            kinds.append("function")
+        elif re.fullmatch(r"[\d_.eE+-]+", code):
+            kinds.append("number")
+        else:
+            kinds.append("name")
+    if len(kinds) >= 2 and "name" in kinds:
+        return "its options are in a variable the tool cannot read", None
+    return None, maybe
+
+
+def _ts_branches(text, masked, starts):
+    """(open, close, line, truth) of each branch of an `if` statement: its
+    own (truth True when its condition holds) and its `else`'s; truth is
+    None when the condition is no literal."""
+
+    def statement(index):
+        """(start, end) of the block or statement starting at `index`."""
+        while index < len(masked) and masked[index].isspace():
+            index += 1
+        if index < len(masked) and masked[index] == "{":
+            return index, _match_paren(masked, index)
+        return index, _expression_end(masked, index, ";\n")
+
+    branches = []
+    for match in TS_IF.finditer(masked):
+        open_paren = match.end() - 1
+        close_paren = _match_paren(masked, open_paren)
+        holds = _ts_literal(text[open_paren + 1:close_paren])
+        line = bisect.bisect_right(starts, match.start())
+        begin, end = statement(close_paren + 1)
+        branches.append((begin, end, line, holds))
+        orelse = re.match(r"\s*;?\s*else\b", masked[end + 1:])
+        if orelse:
+            begin, end = statement(end + 1 + orelse.end())
+            branches.append((begin, end, line,
+                             None if holds is None else not holds))
+    return branches
+
+
+def _ts_attachment(text, lines):
+    masked = _mask_code(text, cpp=False)
+    starts, offset = [], 0
+    for line in text.splitlines(keepends=True):
+        starts.append(offset)
+        offset += len(line)
+    # (open, close, line, why) of every call whose cases never run.
+    disabled = []
+    for match in TS_DISABLED.finditer(masked):
+        open_index = (match.end() - 1 if masked[match.end() - 1] == "("
+                      else masked.find("(", match.end()))
+        if open_index < 0:
+            continue
+        if match.group(1) in ("skipIf", "runIf"):
+            open_index = masked.find("(", _match_paren(masked, open_index))
+            if open_index < 0:
+                continue
+        line = bisect.bisect_right(starts, match.start())
+        disabled.append((open_index, _match_paren(masked, open_index), line,
+                         f"inside the disabled call on line {line}"))
+    # (open, close, line, why) of every span whose cases run only on a
+    # condition decided at run time.
+    conditional = []
+    for begin, end, line, holds in _ts_branches(text, masked, starts):
+        if holds is False:
+            disabled.append((begin, end, line, f"inside a branch of the `if` "
+                             f"on line {line} that never runs"))
+        elif holds is None:
+            conditional.append((begin, end, line, f"inside a branch of the "
+                                f"`if` on line {line}"))
+    heads, dead, maybe = set(), {}, {}
+    for number, line in enumerate(masked.splitlines(), 1):
+        head = TS_TEST_HEAD.match(line)
+        if not head:
+            continue
+        open_index = starts[number - 1] + head.end() - 1
+        close_index = _match_paren(masked, open_index)
+        why = next((reason for begin, end, _, reason in disabled
+                    if begin < open_index <= end), None)
+        why, may = ((why, None) if why else
+                    _ts_options_reason(text, masked, open_index, close_index))
+        may = may or next((reason for begin, end, _, reason in conditional
+                           if begin < open_index <= end), None)
+        if why:
+            dead[number] = why
+            disabled.append((open_index, close_index, number,
+                             f"inside the disabled case on line {number}"))
+        else:
+            heads.add(number)
+            if may:
+                maybe[number] = may
+                conditional.append((open_index, close_index, number,
+                                    f"inside the case on line {number}, "
+                                    f"which may skip"))
+    return (_blocks_above(lines, heads, C_COMMENT),
+            _reasons_above(lines, dead, C_COMMENT),
+            _reasons_above(lines, maybe, C_COMMENT))
+
+
+_UNITTEST_SKIPS = frozenset({"skip", "skipIf", "skipUnless",
+                             "expectedFailure"})
+_UNITTEST_CASES = frozenset({"TestCase", "IsolatedAsyncioTestCase"})
+
+
+def _dotted(node):
+    """`a.b.c` for a name or attribute chain, else None."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    return ".".join([node.id] + parts[::-1])
+
+
+def _py_platform(node):
+    """Whether `node` is made of `sys.platform`, `os.name`,
+    `platform.system()` / `platform.machine()`, constants and comparisons,
+    with at least one platform reference."""
+    found = []
+
+    def walk(n):
+        if isinstance(n, ast.Constant):
+            return True
+        if isinstance(n, (ast.Tuple, ast.List)):
+            return all(isinstance(e, ast.Constant) for e in n.elts)
+        if _dotted(n) in ("sys.platform", "os.name"):
+            found.append(n)
+            return True
+        if isinstance(n, ast.Call) and not n.keywords:
+            name = _dotted(n.func)
+            if name in ("platform.system", "platform.machine") and not n.args:
+                found.append(n)
+                return True
+            return (isinstance(n.func, ast.Attribute) and
+                    n.func.attr in ("startswith", "endswith", "lower") and
+                    walk(n.func.value) and all(walk(a) for a in n.args))
+        if isinstance(n, ast.Compare):
+            return walk(n.left) and all(walk(c) for c in n.comparators)
+        if isinstance(n, ast.BoolOp):
+            return all(walk(v) for v in n.values)
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
+            return walk(n.operand)
+        return False
+
+    return walk(node) and bool(found)
+
+
+def _py_condition(node):
+    """True or False for a literal condition, "platform" for a platform
+    guard, None for anything else."""
+    try:
+        return bool(ast.literal_eval(node))
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        pass
+    return "platform" if _py_platform(node) else None
+
+
+class _PyNames:
+    """What a test file's names mean for unittest: the names bound to the
+    module, and names bound to one of its attributes (`from unittest import
+    skip as s`, or a module-level `s = unittest.skip`)."""
+
+    def __init__(self, tree):
+        self.modules = {"unittest"}
+        self.names = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "unittest" and alias.asname:
+                        self.modules.add(alias.asname)
+            elif isinstance(node, ast.ImportFrom) and node.module == "unittest":
+                for alias in node.names:
+                    if alias.name == "*":
+                        self.names.update(
+                            (n, n) for n in _UNITTEST_SKIPS | _UNITTEST_CASES |
+                            {"SkipTest"})
+                    else:
+                        self.names[alias.asname or alias.name] = alias.name
+        for stmt in tree.body:
+            if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and
+                    isinstance(stmt.targets[0], ast.Name)):
+                meaning = self.resolve(stmt.value)
+                if meaning:
+                    self.names[stmt.targets[0].id] = meaning
+
+    def resolve(self, node):
+        """The unittest attribute `node` names (`skip`, `TestCase`), or
+        None."""
+        if isinstance(node, ast.Name):
+            return self.names.get(node.id)
+        if (isinstance(node, ast.Attribute) and
+                isinstance(node.value, ast.Name) and
+                node.value.id in self.modules):
+            return node.attr
+        return None
+
+    def skip_reason(self, decorators):
+        """(why these decorators always skip what they decorate, why they
+        skip it on a condition decided at run time), each or None."""
+        maybe = None
+        for decorator in decorators:
+            call = decorator if isinstance(decorator, ast.Call) else None
+            target = call.func if call else decorator
+            kind = self.resolve(target)
+            name = ast.unparse(target)
+            if kind in ("skip", "expectedFailure") or re.search(
+                    r"(?:^|\.)mark\.(?:skip|xfail)$", name):
+                return f"decorated `@{name}`", None
+            if kind in ("skipIf", "skipUnless") or re.search(
+                    r"(?:^|\.)mark\.skipif$", name):
+                condition = call.args[0] if call and call.args else None
+                value = (_py_condition(condition) if condition is not None
+                         else None)
+                if value is None:
+                    maybe = maybe or (f"`@{name}` skips on a condition "
+                                      f"decided at run time")
+                    continue
+                if value == "platform":
+                    continue
+                if value != (kind == "skipUnless"):
+                    return (f"`@{name}({ast.unparse(condition)})` always "
+                            f"skips", None)
+        return None, maybe
+
+    def is_skip(self, stmt):
+        """Whether a statement skips the running case: a `skipTest(` or
+        `pytest.skip(` call, or `raise SkipTest`."""
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            func = stmt.value.func
+            return ((isinstance(func, ast.Attribute) and
+                     func.attr == "skipTest") or
+                    _dotted(func) == "pytest.skip")
+        if isinstance(stmt, ast.Raise) and stmt.exc is not None:
+            exc = stmt.exc.func if isinstance(stmt.exc, ast.Call) else stmt.exc
+            return self.resolve(exc) == "SkipTest"
+        return False
+
+    def body_skip(self, body):
+        """(why a function body always skips: a skip among its own
+        statements, a `with` block's included; why it may: a skip anywhere
+        else in it, under a condition, a loop or a `try`), each or None."""
+        def top(stmts):
+            for stmt in stmts:
+                if self.is_skip(stmt):
+                    return stmt
+                if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    found = top(stmt.body)
+                    if found:
+                        return found
+            return None
+
+        first = top(body)
+        if first is not None:
+            return f"a skip on line {first.lineno} always runs", None
+        for node in (n for stmt in body for n in ast.walk(stmt)):
+            if self.is_skip(node):
+                return None, f"a conditional skip on line {node.lineno}"
+        return None, None
+
+
+def _py_bound_names(stmt):
+    """Names a module-level statement binds or deletes."""
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return {stmt.name}
+    if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+        return {(a.asname or a.name).split(".")[0] for a in stmt.names}
+    targets = []
+    if isinstance(stmt, (ast.Assign, ast.Delete)):
+        targets = stmt.targets
+    elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+        targets = [stmt.target]
+    return {n.id for t in targets for n in ast.walk(t)
+            if isinstance(n, ast.Name)}
+
+
+def _py_reachable(stmts, why, out):
+    """Appends (statement, why it is never collected or None) for the
+    module-level statements of `stmts`, through `if` and `try`."""
+    for stmt in stmts:
+        if isinstance(stmt, ast.If):
+            value = _py_condition(stmt.test)
+            test = ast.unparse(stmt.test)
+            if value is None:
+                body_why = else_why = (f"defined under `if {test}`, which the "
+                                       f"tool cannot evaluate")
+            elif value == "platform":
+                body_why = else_why = None
+            else:
+                body_why = None if value else f"under `if {test}`, never true"
+                else_why = f"in the `else` of `if {test}`" if value else None
+            _py_reachable(stmt.body, why or body_why, out)
+            _py_reachable(stmt.orelse, why or else_why, out)
+        elif isinstance(stmt, ast.Try):
+            for block in (stmt.body, stmt.orelse, stmt.finalbody):
+                _py_reachable(block, why, out)
+            for handler in stmt.handlers:
+                _py_reachable(handler.body,
+                              why or "defined in an `except` handler", out)
+        else:
+            out.append((stmt, why))
+
+
+def _python_attachment(text, lines):
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return set(), {}, {}
+    names = _PyNames(tree)
+    reachable = []
+    _py_reachable(tree.body, None, reachable)
+    # Each module-level class, and why it is never collected (unreachable,
+    # or replaced by a later binding of its name).
+    classes, class_why = {}, {}
+    for index, (stmt, why) in enumerate(reachable):
+        if not isinstance(stmt, ast.ClassDef):
+            continue
+        later = next((s for s, _ in reachable[index + 1:]
+                      if stmt.name in _py_bound_names(s)), None)
+        if later is not None and not why:
+            why = (f"{stmt.name} is rebound or deleted on line "
+                   f"{later.lineno}, so unittest never sees this one")
+        class_why[stmt] = why
+        if not why:
+            classes[stmt.name] = stmt
+
+    def is_case(cls, seen=()):
+        for base in cls.bases:
+            if names.resolve(base) in _UNITTEST_CASES:
+                return True
+            dotted = _dotted(base) or ""
+            local = classes.get(dotted)
+            if local is not None and local not in seen:
+                if is_case(local, seen + (cls,)):
+                    return True
+            elif dotted.split(".")[-1].endswith("TestCase"):
+                return True
+        return False
+
+    def ancestors(cls, seen=()):
+        """`cls` and its base classes defined in this file, nearest first."""
+        found = [cls]
+        for base in cls.bases:
+            local = classes.get(_dotted(base) or "")
+            if local is not None and local not in seen and local is not cls:
+                found.extend(a for a in ancestors(local, seen + (cls,))
+                             if a not in found)
+        return found
+
+    def class_skip(cls):
+        """(why every case of `cls` never runs, why each may skip at run
+        time), each or None."""
+        maybe = None
+        for klass in ancestors(cls):
+            why, may = names.skip_reason(klass.decorator_list)
+            if why:
+                return f"its class {klass.name} is {why}", None
+            maybe = maybe or (may and f"its class {klass.name}: {may}")
+            for stmt in klass.body:
+                if (isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and stmt.name in ("setUp", "setUpClass")):
+                    why, may = names.body_skip(stmt.body)
+                    if why:
+                        return f"{klass.name}.{stmt.name}: {why}", None
+                    maybe = maybe or (may and
+                                      f"{klass.name}.{stmt.name}: {may}")
+        return None, maybe
+
+    def methods(cls):
+        """{test method: (why it never runs, why it may skip at run time)}
+        of `cls`'s own body."""
+        found = {}
+        body = cls.body
+        for index, stmt in enumerate(body):
+            if not (isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and stmt.name.startswith("test")):
+                continue
+            later = next((s for s in body[index + 1:]
+                          if stmt.name in _py_bound_names(s)), None)
+            if later is not None:
+                found[stmt] = (f"{cls.name}.{stmt.name} is defined again on "
+                               f"line {later.lineno}", None)
+                continue
+            why, may = names.skip_reason(stmt.decorator_list)
+            if not why:
+                in_body, body_may = names.body_skip(stmt.body)
+                why = in_body and f"its body: {in_body}"
+                may = may or body_may
+            found[stmt] = (why, None if why else may)
+        return found
+
+    status = {}  # test-like definition -> why it never runs, or None
+    # A case that runs -> why it may skip at run time, for each live class
+    # that runs it (None when that one runs it whatever happens).
+    maybe_of = {}
+    live_cases = [cls for cls in classes.values()
+                  if is_case(cls) and not class_skip(cls)[0]]
+    for cls in live_cases:
+        class_maybe = class_skip(cls)[1]
+        for klass in ancestors(cls):
+            for method, (why, may) in methods(klass).items():
+                if status.get(method, "unset") is not None:
+                    status[method] = why
+                if why is None:
+                    maybe_of.setdefault(method, []).append(may or class_maybe)
+    for cls in classes.values():
+        if not is_case(cls):
+            continue
+        why, class_maybe = class_skip(cls)
+        live = [m for k in ancestors(cls) for m in methods(k)
+                if status.get(m, "x") is None]
+        if not why and not live:
+            why = f"{cls.name} has no test method that runs"
+        status[cls] = why
+        if not why:
+            # The class's tag may skip when every case under it may.
+            every = all(all(maybe_of[m]) for m in live)
+            maybe_of[cls] = [class_maybe or (maybe_of[live[0]][0]
+                                             if every else None)]
+    for cls, why in class_why.items():
+        if why:
+            status.setdefault(cls, why)
+
+    # Every other test-like definition is one unittest never runs.
+    parents = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+    for node in ast.walk(tree):
+        if node in status:
+            continue
+        parent = parents.get(node)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not node.name.startswith("test"):
+                continue
+            if isinstance(parent, ast.Module):
+                status[node] = ("a module-level function: unittest runs only "
+                                "the test methods of a TestCase class")
+            elif isinstance(parent, ast.ClassDef):
+                status[node] = status.get(parent) or (
+                    f"{parent.name} is not a unittest.TestCase that runs")
+            else:
+                status[node] = "defined where no test runner collects it"
+        elif isinstance(node, ast.ClassDef) and (
+                node.name.startswith("Test") or is_case(node)):
+            status[node] = (class_why.get(node) or
+                            "not a module-level unittest.TestCase that runs")
+
+    heads, dead = {}, {}
+    for node, why in status.items():
+        start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+        own = {n for n in range(start, node.lineno)
+               if PY_COMMENT.match(lines[n - 1])}
+        docstring = node.body[0] if node.body else None
+        if (isinstance(docstring, ast.Expr) and
+                isinstance(docstring.value, ast.Constant) and
+                isinstance(docstring.value.value, str)):
+            own.update(range(docstring.lineno, docstring.end_lineno + 1))
+        own |= _blocks_above(lines, {start}, PY_COMMENT)
+        may = maybe_of.get(node, [None])
+        may = may[0] if all(may) else None
+        for number in own:
+            if why is None:
+                heads.setdefault(number, []).append(may)
+            else:
+                dead.setdefault(number, why)
+    return (set(heads), {n: w for n, w in dead.items() if n not in heads},
+            {n: may[0] for n, may in heads.items() if all(may)})
 
 
 def _parse_build_file(path, text):
@@ -981,6 +1893,86 @@ def parse_waivers(text, today):
     return waivers, errors
 
 
+def parse_unattached_baseline(text):
+    """({(path, id): (count, line number)}, [errors]) from UNATTACHED."""
+    baseline, errors = {}, []
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split()
+        where = f"{UNATTACHED}:{number}"
+        if (len(fields) != 3 or not REQ_ID.fullmatch(fields[1]) or
+                not fields[2].isdigit() or int(fields[2]) < 1):
+            errors.append(f"{where}: want `<path> <REQ-ID> <count>`: {line}")
+            continue
+        key = (fields[0], fields[1])
+        if key in baseline:
+            errors.append(f"{where}: {fields[0]} {fields[1]} is listed twice")
+        baseline[key] = (int(fields[2]), number)
+    return baseline, errors
+
+
+def baseline_growth(current, base, renames):
+    """A failure for each line of UNATTACHED (`current`, as
+    `parse_unattached_baseline` gives it) that the list at the merge base
+    (`base`, the same) lacks or lists with a lower count: the list only
+    shrinks. `renames` maps each path git found renamed since then to its
+    old path; the new path's line may carry the old path's entry, at its
+    count or lower, once the old path's line is gone."""
+    failures = []
+    for (path, req_id), (count, number) in sorted(current.items()):
+        where = f"{UNATTACHED}:{number}: {path} {req_id}"
+        if (path, req_id) in base:
+            was = base[(path, req_id)][0]
+            if count > was:
+                failures.append(
+                    f"{where} lists {count} unattached tag(s), {was} at the "
+                    f"base; the list only shrinks: attach the tag to the "
+                    f"test case it proves (docs/TESTING.md §3)")
+            continue
+        old = renames.get(path)
+        if (old is not None and (old, req_id) in base and
+                (old, req_id) not in current and
+                count <= base[(old, req_id)][0]):
+            continue
+        failures.append(
+            f"{where} is not in the list at the base; the list only "
+            f"shrinks: attach the tag to the test case it proves "
+            f"(docs/TESTING.md §3)")
+    return failures
+
+
+def base_baseline(base):
+    """(merge base, UNATTACHED's text there, {new path: old path} of the
+    renames from it to the work tree) for `--base REV`; ValueError when git
+    cannot say. The text is None when the merge base has no list: the
+    branch introduces it, and its lines are held by the exact counts
+    alone. (The list is read at its one fixed path, so renaming it away
+    leaves no list, and every unattached tag fails.)"""
+
+    def git(*args):
+        proc = subprocess.run(["git", *args], capture_output=True)
+        if proc.returncode:
+            raise ValueError(f"--base {base}: git {' '.join(args)}: "
+                             f"{proc.stderr.decode(errors='replace').strip()}")
+        return proc.stdout.decode(errors="replace")
+
+    rev = git("merge-base", base, "HEAD").strip()
+    text = (git("show", f"{rev}:{UNATTACHED}")
+            if git("ls-tree", rev, "--", UNATTACHED).strip() else None)
+    fields = git("diff", "-M", "--name-status", "-z", rev, "--").split("\0")
+    renames, i = {}, 0
+    while i < len(fields) and fields[i]:
+        if fields[i][:1] in "RC":
+            if fields[i][0] == "R":
+                renames[fields[i + 2]] = fields[i + 1]
+            i += 3
+        else:
+            i += 2
+    return rev, text, renames
+
+
 def framework_ids(catalogue, frameworks, read):
     """({id: the framework catalogue holding it}, [failures]): a framework
     catalogue with no rows, duplicate IDs, or an ID in two catalogues fail."""
@@ -1001,8 +1993,11 @@ def framework_ids(catalogue, frameworks, read):
     return owners, failures
 
 
-def trace(files, read, today, frameworks=()):
-    """(failures, {id: [(path, line)]}, {id: citation}, catalogue)."""
+def trace(files, read, today, frameworks=(), base=None):
+    """(failures, {id: [(path, line)]}, {id: citation}, catalogue,
+    {(path, id): [line]} of tags attached to no test). `base` is
+    `base_baseline`'s answer for `--base`: UNATTACHED is then held to the
+    list at that merge base (`baseline_growth`)."""
     failures = []
     catalogue, scope, duplicates = parse_requirements(read(REQUIREMENTS))
     for number, req_id in duplicates:
@@ -1031,12 +2026,47 @@ def trace(files, read, today, frameworks=()):
     quarantined_sources = {s for _, _, sources, _ in quarantined for s in sources}
     source_lanes = test_source_lanes(files, read)
     tests = {}
-    for path, number, req_id in find_tags(files, read):
+    # A robot repository (one checked against a framework catalogue) only
+    # reports unattached tags; talOS refuses one its baseline does not list.
+    enforce_attachment = not frameworks
+    baseline, errors = parse_unattached_baseline(read(UNATTACHED))
+    failures.extend(errors)
+    unattached, reasons, may_skip = {}, {}, {}
+    for path, number, req_id, attached in find_tags(files, read, reasons,
+                                                    may_skip):
         if req_id not in catalogue and req_id not in framework:
             failures.append(f"{path}:{number}: tag {req_id} is not in "
                             f"{catalogues}")
-        elif req_id in catalogue and path not in quarantined_sources:
+            continue
+        if not attached:
+            unattached.setdefault((path, req_id), []).append(number)
+            if enforce_attachment and (path, req_id) not in baseline:
+                why = reasons.get((path, number))
+                failures.append(
+                    f"{path}:{number}: tag {req_id} is not attached to a "
+                    f"test" + (f" that runs ({why})" if why else "") +
+                    f": put it in the comment directly above the test "
+                    f"case it proves (docs/TESTING.md §3)")
+                continue
+        if req_id in catalogue and path not in quarantined_sources:
             tests.setdefault(req_id, []).append((path, number))
+    if enforce_attachment:
+        for (path, req_id), (count, number) in sorted(baseline.items()):
+            found = len(unattached.get((path, req_id), ()))
+            if found < count:
+                failures.append(
+                    f"{UNATTACHED}:{number}: {path} {req_id} lists {count} "
+                    f"unattached tag(s), {found} remain; lower the count or "
+                    f"delete the line")
+            elif found > count:
+                failures.extend(
+                    f"{path}:{line}: tag {req_id} is not attached to a test "
+                    f"({UNATTACHED}:{number} lists {count} in this file)"
+                    for line in unattached[(path, req_id)])
+        if base is not None and base[1] is not None:
+            _, base_text, renames = base
+            failures.extend(baseline_growth(
+                baseline, parse_unattached_baseline(base_text)[0], renames))
 
     for label, build, _, non_literal_srcs in quarantined:
         if non_literal_srcs:
@@ -1080,7 +2110,11 @@ def trace(files, read, today, frameworks=()):
         if citation:
             citations[req.id] = citation
         has_todo_citation = bool(citation and citation.startswith("TODO.md "))
-        missing_test = req.must_verify() and req.id not in tests and not citation
+        # A case that may skip on a condition decided at run time counts,
+        # but not alone: a row it must verify needs a case that runs.
+        may_only = may_skip_only(tests.get(req.id), may_skip)
+        missing_test = (req.must_verify() and
+                        (req.id not in tests or may_only) and not citation)
         tier_gap_msg = None
         if req.must_verify():
             required, unknown_tiers, has_known_tier = parse_cheapest_tier(
@@ -1115,7 +2149,15 @@ def trace(files, read, today, frameworks=()):
         gap = missing_test or (tier_gap_msg is not None)
         waiver = waivers.pop(req.id, None)
         if gap and not waiver:
-            if missing_test:
+            if missing_test and may_only:
+                path, number = tests[req.id][0]
+                failures.append(
+                    f"{REQUIREMENTS}: {req.id} ({req.priority}, {req.area}) "
+                    f"has tagged tests only on cases that may skip at run "
+                    f"time ({path}:{number}: {may_skip[(path, number)]}); "
+                    f"tag a case that runs whatever the host, or cite an open "
+                    f"TODO.md item or bench section (docs/TESTING.md §3)")
+            elif missing_test:
                 failures.append(
                     f"{REQUIREMENTS}: {req.id} ({req.priority}, {req.area}) has "
                     f"no tagged test and cites no open TODO.md item or bench "
@@ -1154,30 +2196,63 @@ def trace(files, read, today, frameworks=()):
         if todo_id not in todo_items:
             failures.append(f"{WAIVERS}:{number}: {subject}'s {todo_id} is "
                             f"not an open {TODO} item")
-    return failures, tests, citations, catalogue
+    return failures, tests, citations, catalogue, unattached, may_skip
 
 
-def check(files, read, today, out=sys.stdout, frameworks=()):
+def may_skip_only(tagged, may_skip):
+    """Whether every one of the tagged `(path, line)`s is on a case that may
+    skip at run time (`find_tags`' `may_skip`)."""
+    return bool(tagged) and all(tag in may_skip for tag in tagged)
+
+
+def check(files, read, today, out=sys.stdout, frameworks=(), base=None):
     """Prints each failure; returns how many there were."""
-    failures, tests, _, catalogue = trace(files, read, today, frameworks)
+    failures, tests, _, catalogue, unattached, may_skip = trace(
+        files, read, today, frameworks, base)
     for failure in failures:
         print(failure, file=out)
+    listed = [f"{path}:{line} {req_id}"
+              for (path, req_id), lines in sorted(unattached.items())
+              for line in lines]
+    if listed:
+        where = (f"listed in {UNATTACHED}" if not frameworks else
+                 "reported only in a robot repository")
+        print(f"trace: {len(listed)} tag(s) not attached to a test "
+              f"({where}; docs/TESTING.md §3):", file=out)
+        for entry in listed:
+            print(f"    {entry}", file=out)
     if not failures:
         waived = len(parse_waivers(read(WAIVERS), today)[0])
         print(f"trace: {len(catalogue)} requirements, {len(tests)} with "
-              f"tagged tests, {waived} waived; cheapest tier enforced" +
+              f"tagged tests, {waived} waived; cheapest tier enforced; "
+              f"{len(may_skip)} tag line(s) on cases that may skip at run "
+              f"time (--report marks them)" +
               "".join(f"; tags of {path} accepted" for path in frameworks),
               file=out)
+    if not frameworks:
+        if not base:
+            note = "not compared with a base (no --base)"
+        elif base[1] is None:
+            note = (f"introduced since the base {base[0][:12]}: held by "
+                    f"its exact counts only")
+        else:
+            note = f"compared with the list at {base[0][:12]}"
+        print(f"trace: {UNATTACHED} {note}", file=out)
     return len(failures)
 
 
 def report(files, read, today, out=sys.stdout, frameworks=()):
-    failures, tests, citations, catalogue = trace(files, read, today,
-                                                  frameworks)
+    failures, tests, citations, catalogue, _, may_skip = trace(
+        files, read, today, frameworks)
     for req in catalogue.values():
-        print(f"{req.id} {req.priority} [{req.tier}]", file=out)
+        print(f"{req.id} {req.priority} [{req.tier}]" +
+              (" (every tagged case may skip)"
+               if may_skip_only(tests.get(req.id), may_skip) else ""),
+              file=out)
         for path, number in tests.get(req.id, []):
-            print(f"    {path}:{number}", file=out)
+            why = may_skip.get((path, number))
+            print(f"    {path}:{number}" + (f" (may skip: {why})" if why
+                                            else ""), file=out)
         if req.id in citations:
             print(f"    cites {citations[req.id]}", file=out)
         if req.id not in tests and req.id not in citations:
@@ -1230,6 +2305,8 @@ def main():
                         metavar="PATH")
     parser.add_argument("--talos-catalogue", action="store_true")
     parser.add_argument("--root-of", metavar="FILE")
+    parser.add_argument("--base", metavar="REV",
+                        help=f"hold {UNATTACHED} to its merge base with REV")
     args = parser.parse_args()
     frameworks = [os.path.abspath(p) for p in args.framework_catalogue]
     if args.talos_catalogue:
@@ -1241,7 +2318,15 @@ def main():
     if args.report:
         report(files, read_file, today, frameworks=frameworks)
         return 0
-    return 1 if check(files, read_file, today, frameworks=frameworks) else 0
+    base = None
+    if args.base is not None and not frameworks:
+        try:
+            base = base_baseline(args.base)
+        except ValueError as error:
+            print(f"trace: {error}", file=sys.stderr)
+            return 1
+    return 1 if check(files, read_file, today, frameworks=frameworks,
+                      base=base) else 0
 
 
 if __name__ == "__main__":

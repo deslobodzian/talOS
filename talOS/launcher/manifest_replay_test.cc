@@ -174,7 +174,7 @@ TEST(ManifestReplay, InputReplayRefusesAMemberTheLaunchersManifestMarks) {
   }
 }
 
-// Per-run gap_logs and recorder_failed_logs (LOG-28) scope manifest refusals
+// Per-run gap_logs and recorder_failed_logs scope manifest refusals
 // to the run that actually experienced the gap or recorder failure, while
 // legacy manifests without those arrays still fall back to member-wide marks.
 // REQ-OPS-14
@@ -384,7 +384,7 @@ TEST(ManifestReplay, PerRunGapAndRecorderFailedArraysScopeRefusals) {
   }
 }
 
-// LOG-29(c): when the launcher's manifest lists a restarted writer run in
+// When the launcher's manifest lists a restarted writer run in
 // `log_paths` whose file is missing from the session directory, the remaining
 // exited writer run must NOT rescue a capped reader log. REQ-OPS-14
 TEST(ManifestReplay, MissingRestartedWriterLogPreventsRescuingCappedReader) {

@@ -481,39 +481,57 @@ std::pair<Tally, Tally> TallyOf(const GameRules& rules) {
 }
 
 // REQ-DEV-40: a FUEL earns a point within 3 s after its HUB deactivates and
-// not later, after each of the three deactivations: AUTO's end (the point is
-// an AUTO point, and it decides the shift order), the start of the HUB's
-// inactive shift, and TELEOP's end; scored later, it counts in `scored` and
-// earns nothing. Seed 3 would draw blue inactive first on a tie, so red's
-// one AUTO point, earned 2.9 s after AUTO, is what puts red first.
+// not at 3 s or later (README.md "When a HUB counts"), after each of the
+// three deactivations: AUTO's end (the point is an AUTO point, and it decides
+// the shift order), the start of each of the HUB's inactive shifts (red's 1
+// and 3, blue's 2 and 4, each timed from its own start), and TELEOP's end.
+// Each edge is pinned one 5 ms step before 3 s and at exactly 3 s; scored
+// then, a FUEL counts in `scored` and earns nothing. Seed 3 would draw blue
+// inactive first on a tie, so red's one AUTO point, earned 2.995 s after
+// AUTO, is what puts red first.
 TEST(Rebuilt2026Rules, GraceEndsThreeSecondsAfterAHubDeactivates) {
   Game game{.plant = Make("grace")};
   const mjModel* m = game.plant->model();
   const Vec3 down = {0.0, 0.0, -1.0};
   const Vec3 blue = SiteAt(m, "blue_hub_score");
   const Vec3 red = SiteAt(m, "red_hub_score");
-  game.placer.Add({3, 0, red, down});   // 2.9 s after AUTO
-  game.placer.Add({4, 1, blue, down});  // 3.1 s after AUTO
-  game.placer.Add({6, 2, red, down});   // 2.9 s into SHIFT 1
-  game.placer.Add({7, 3, red, down});   // 3.1 s into SHIFT 1
-  game.placer.Add({7, 4, blue, down});  // blue, active in SHIFT 1
-  game.placer.Add({8, 5, blue, down});  // 2.9 s after TELEOP
-  game.placer.Add({9, 6, red, down});   // 3.1 s after TELEOP
+  // SHIFT k's FUEL: 2.995 s into it at step 4 + 2k, 3 s at step 5 + 2k, in
+  // the HUB inactive in it (red in the odd shifts).
+  constexpr int kShifts = 4;
+  const auto shift_step = [](int k, bool late) {
+    return 4 + 2 * k + (late ? 1 : 0);
+  };
+  const auto shift_fuel = [](int k, bool late) {
+    return 20 + 2 * k + (late ? 1 : 0);
+  };
+  const auto red_inactive = [](int k) { return k % 2 == 1; };
+  game.placer.Add({3, 0, red, down});   // 2.995 s after AUTO
+  game.placer.Add({4, 1, blue, down});  // 3 s after AUTO
+  for (int k = 1; k <= kShifts; ++k) {
+    for (const bool late : {false, true}) {
+      game.placer.Add({static_cast<uint64_t>(shift_step(k, late)),
+                       shift_fuel(k, late), red_inactive(k) ? red : blue,
+                       down});
+    }
+  }
+  game.placer.Add({7, 4, blue, down});   // blue, active in SHIFT 1
+  game.placer.Add({14, 5, blue, down});  // 2.995 s after TELEOP
+  game.placer.Add({15, 6, red, down});   // 3 s after TELEOP
   Attach(game, 3);
   const GameRules& rules = *game.rules;
 
   ASSERT_TRUE(Step(game, Input(Mode::kAutonomous, 0.0)));
   ASSERT_TRUE(Step(game, Input(Mode::kAutonomous, 20.0)));  // AUTO's end
   ASSERT_EQ(ReportOf(rules).period(), sim::MatchPeriod::None);
-  ASSERT_TRUE(Step(game, Input(Mode::kNone, 22.9, false)));
+  ASSERT_TRUE(Step(game, Input(Mode::kNone, 22.995, false)));
   auto [b, r] = TallyOf(rules);
-  EXPECT_EQ(r.points, 1u) << "2.9 s after AUTO";
-  EXPECT_EQ(r.auto_points, 1u) << "2.9 s after AUTO";
-  ASSERT_TRUE(Step(game, Input(Mode::kNone, 23.1, false)));
+  EXPECT_EQ(r.points, 1u) << "2.995 s after AUTO";
+  EXPECT_EQ(r.auto_points, 1u) << "2.995 s after AUTO";
+  ASSERT_TRUE(Step(game, Input(Mode::kNone, 23.0, false)));
   std::tie(b, r) = TallyOf(rules);
   EXPECT_EQ(b.scored, 1u);
-  EXPECT_EQ(b.points, 0u) << "3.1 s after AUTO";
-  EXPECT_EQ(b.auto_points, 0u) << "3.1 s after AUTO";
+  EXPECT_EQ(b.points, 0u) << "3 s after AUTO";
+  EXPECT_EQ(b.auto_points, 0u) << "3 s after AUTO";
 
   constexpr double kTeleopStart = 25.0;
   ASSERT_TRUE(Step(game, Input(Mode::kTeleop, kTeleopStart)));
@@ -521,33 +539,49 @@ TEST(Rebuilt2026Rules, GraceEndsThreeSecondsAfterAHubDeactivates) {
   EXPECT_FALSE(match.blue_inactive_first()) << "red's grace AUTO point";
   EXPECT_FALSE(match.tie_drawn());
 
-  // Red, inactive first, deactivates at SHIFT 1, 10 s in.
-  ASSERT_TRUE(Step(game, Input(Mode::kTeleop, kTeleopStart + 12.9)));
-  std::tie(b, r) = TallyOf(rules);
-  EXPECT_EQ(r.points, 2u) << "2.9 s into SHIFT 1";
-  EXPECT_TRUE(ReportOf(rules).red_scoring_active());
-  ASSERT_TRUE(Step(game, Input(Mode::kTeleop, kTeleopStart + 13.1)));
-  std::tie(b, r) = TallyOf(rules);
-  EXPECT_EQ(r.scored, 3u);
-  EXPECT_EQ(r.points, 2u) << "3.1 s into SHIFT 1";
-  EXPECT_FALSE(ReportOf(rules).red_scoring_active());
-  EXPECT_EQ(b.points, 1u) << "the active HUB";
+  // SHIFT k starts 10 + 25 (k - 1) s into TELEOP.
+  for (int k = 1; k <= kShifts; ++k) {
+    const std::string shift = "SHIFT " + std::to_string(k);
+    SCOPED_TRACE(shift + (red_inactive(k) ? ", red" : ", blue"));
+    const double shift_start = kTeleopStart + 10.0 + 25.0 * (k - 1);
+    const Tally before =
+        red_inactive(k) ? TallyOf(rules).second : TallyOf(rules).first;
+    ASSERT_TRUE(Step(game, Input(Mode::kTeleop, shift_start + 2.995)));
+    match = ReportOf(rules);
+    ASSERT_EQ(match.stage_index(), k);
+    Tally now = red_inactive(k) ? TallyOf(rules).second : TallyOf(rules).first;
+    EXPECT_EQ(now.scored, before.scored + 1);
+    EXPECT_EQ(now.points, before.points + 1) << "2.995 s into " << shift;
+    EXPECT_TRUE(red_inactive(k) ? match.red_scoring_active()
+                                : match.blue_scoring_active());
+    ASSERT_TRUE(Step(game, Input(Mode::kTeleop, shift_start + 3.0)));
+    match = ReportOf(rules);
+    now = red_inactive(k) ? TallyOf(rules).second : TallyOf(rules).first;
+    EXPECT_EQ(now.scored, before.scored + 2);
+    EXPECT_EQ(now.points, before.points + 1) << "3 s into " << shift;
+    EXPECT_FALSE(red_inactive(k) ? match.red_scoring_active()
+                                 : match.blue_scoring_active());
+    if (k == 1) EXPECT_EQ(TallyOf(rules).first.points, 1u) << "the active HUB";
+  }
 
-  ASSERT_TRUE(Step(game, Input(Mode::kTeleop, kTeleopStart + 142.9)));
+  std::tie(b, r) = TallyOf(rules);
+  ASSERT_TRUE(Step(game, Input(Mode::kTeleop, kTeleopStart + 142.995)));
   match = ReportOf(rules);
   EXPECT_EQ(match.period(), sim::MatchPeriod::Ended);
-  EXPECT_EQ(match.blue_points_count(), 2u) << "2.9 s after TELEOP";
-  ASSERT_TRUE(Step(game, Input(Mode::kTeleop, kTeleopStart + 143.1)));
-  std::tie(b, r) = TallyOf(rules);
-  EXPECT_EQ(r.scored, 4u);
-  EXPECT_EQ(r.points, 2u) << "3.1 s after TELEOP";
+  EXPECT_EQ(match.blue_points_count(), b.points + 1) << "2.995 s after TELEOP";
+  ASSERT_TRUE(Step(game, Input(Mode::kTeleop, kTeleopStart + 143.0)));
+  const Tally red_after = TallyOf(rules).second;
+  EXPECT_EQ(red_after.scored, r.scored + 1);
+  EXPECT_EQ(red_after.points, r.points) << "3 s after TELEOP";
 }
 
 // REQ-DEV-40: periods are half-open on the schedule clock: AUTO's last step
 // is the one before 20 s; a step exactly 10 s after TELEOP starts is SHIFT 1
-// and one exactly 140 s after is Ended; the time left counts down to the
-// last step. TELEOP starting 1 s after AUTO ends AUTO's assessment: a FUEL
-// 2 s after AUTO's end is a TELEOP point. An Ended match never restarts.
+// and one exactly 140 s after is Ended; every stage of TELEOP (TRANSITION
+// 10 s, SHIFTS 1 to 4 of 25 s, END GAME 30 s) has its last step 5 ms before
+// the next one's first; the time left counts down to the last step. TELEOP
+// starting 1 s after AUTO ends AUTO's assessment: a FUEL 2 s after AUTO's end
+// is a TELEOP point. An Ended match never restarts.
 TEST(Rebuilt2026Rules, PeriodBoundariesAndNoRestart) {
   Game game{.plant = Make("boundaries")};
   game.placer.Add(
@@ -576,6 +610,22 @@ TEST(Rebuilt2026Rules, PeriodBoundariesAndNoRestart) {
        130'005'000},
       {"SHIFT 1's first", Input(Mode::kTeleop, 31.0), P::Teleop, 1,
        130 * kSecondUs},
+      {"SHIFT 1's last step", Input(Mode::kTeleop, 55.995), P::Teleop, 1,
+       105'005'000},
+      {"SHIFT 2's first", Input(Mode::kTeleop, 56.0), P::Teleop, 2,
+       105 * kSecondUs},
+      {"SHIFT 2's last step", Input(Mode::kTeleop, 80.995), P::Teleop, 2,
+       80'005'000},
+      {"SHIFT 3's first", Input(Mode::kTeleop, 81.0), P::Teleop, 3,
+       80 * kSecondUs},
+      {"SHIFT 3's last step", Input(Mode::kTeleop, 105.995), P::Teleop, 3,
+       55'005'000},
+      {"SHIFT 4's first", Input(Mode::kTeleop, 106.0), P::Teleop, 4,
+       55 * kSecondUs},
+      {"SHIFT 4's last step", Input(Mode::kTeleop, 130.995), P::Teleop, 4,
+       30'005'000},
+      {"END GAME's first", Input(Mode::kTeleop, 131.0), P::Teleop, 5,
+       30 * kSecondUs},
       {"TELEOP's last step", Input(Mode::kTeleop, 160.995), P::Teleop, 5, 5000},
       {"Ended", Input(Mode::kTeleop, 161.0), P::Ended, 0, 0},
       {"AUTO again", Input(Mode::kAutonomous, 170.0), P::Ended, 0, 0},
@@ -1061,6 +1111,81 @@ TEST(Rebuilt2026Rules, StepAllocatesNothing) {
   EXPECT_EQ(match.blue_scored_count(), kDropped.size());
   EXPECT_LT(match.pieces_held_count(), 3u) << "nothing released";
   EXPECT_TRUE(game.plant->failure().empty()) << game.plant->failure();
+}
+
+// REQ-DEV-40: AUTO ends at the first step out of autonomous, before its
+// 20 s (README.md "Periods"), whether that step shows no mode, test, or a
+// disabled teleop, and its 3 s grace runs from that step: AUTO 0 to 5 s,
+// grace [5 s, 8 s), so a FUEL at 7.995 s (one 5 ms step before 8 s) is an
+// AUTO point and one at exactly 8 s earns nothing (README.md "When a HUB
+// counts": "3 s or later after that earns nothing"). Between AUTO and
+// TELEOP the period is None with no time left, and a disabled teleop step
+// does not start TELEOP; the next enabled one does. Seed 3 would draw blue
+// inactive first on a tie, so red's one grace point is what puts red first.
+TEST(Rebuilt2026Rules, AutoEndsEarlyAtTheFirstStepOutOfAutonomous) {
+  struct Case {
+    const char* what;
+    MatchInput leaves;  // the first step out of autonomous, at 5 s
+  };
+  for (const Case& row :
+       {Case{"no mode, disabled", Input(Mode::kNone, 5.0, false)},
+        Case{"test, enabled", Input(Mode::kTest, 5.0)},
+        Case{"teleop, disabled", Input(Mode::kTeleop, 5.0, false)}}) {
+    SCOPED_TRACE(row.what);
+    Game game{.plant = Make("auto_early")};
+    const mjModel* m = game.plant->model();
+    const Vec3 down = {0.0, 0.0, -1.0};
+    game.placer.Add({4, 0, SiteAt(m, "red_hub_score"), down});   // 7.995 s
+    game.placer.Add({5, 1, SiteAt(m, "blue_hub_score"), down});  // 8 s
+    Attach(game, 3);
+    const GameRules& rules = *game.rules;
+
+    ASSERT_TRUE(Step(game, Input(Mode::kAutonomous, 0.0)));
+    ASSERT_TRUE(Step(game, Input(Mode::kAutonomous, 4.995)));
+    sim::MatchState match = ReportOf(rules);
+    EXPECT_EQ(match.period(), sim::MatchPeriod::Autonomous);
+    EXPECT_EQ(match.period_remaining_us(), 15'005'000u);
+
+    ASSERT_TRUE(Step(game, row.leaves));  // AUTO's end, at 5 s
+    match = ReportOf(rules);
+    EXPECT_EQ(match.period(), sim::MatchPeriod::None);
+    EXPECT_EQ(match.period_remaining_us(), 0u);
+    EXPECT_EQ(match.stage_index(), 0);
+    EXPECT_EQ(rules.Fms().match_time_s, 0.0F);
+    EXPECT_TRUE(match.blue_scoring_active()) << "0 s into AUTO's grace";
+    EXPECT_TRUE(match.red_scoring_active()) << "0 s into AUTO's grace";
+
+    MatchInput between = row.leaves;
+    between.schedule_us = 7'995'000;
+    ASSERT_TRUE(Step(game, between));
+    auto [b, r] = TallyOf(rules);
+    EXPECT_EQ(r.scored, 1u);
+    EXPECT_EQ(r.points, 1u) << "2.995 s after AUTO's early end";
+    EXPECT_EQ(r.auto_points, 1u) << "2.995 s after AUTO's early end";
+    EXPECT_TRUE(ReportOf(rules).red_scoring_active());
+
+    between.schedule_us = 8'000'000;
+    ASSERT_TRUE(Step(game, between));
+    match = ReportOf(rules);
+    std::tie(b, r) = TallyOf(rules);
+    EXPECT_EQ(b.scored, 1u);
+    EXPECT_EQ(b.points, 0u) << "3 s after AUTO's early end";
+    EXPECT_EQ(b.auto_points, 0u) << "3 s after AUTO's early end";
+    EXPECT_FALSE(match.blue_scoring_active());
+    EXPECT_FALSE(match.red_scoring_active());
+    EXPECT_EQ(match.period(), sim::MatchPeriod::None);
+
+    ASSERT_TRUE(Step(game, Input(Mode::kTeleop, 9.0, false)));
+    EXPECT_EQ(ReportOf(rules).period(), sim::MatchPeriod::None)
+        << "a disabled teleop step";
+    ASSERT_TRUE(Step(game, Input(Mode::kTeleop, 10.0)));
+    match = ReportOf(rules);
+    EXPECT_EQ(match.period(), sim::MatchPeriod::Teleop);
+    EXPECT_EQ(match.period_remaining_us(), 140 * kSecondUs);
+    EXPECT_FALSE(match.tie_drawn());
+    EXPECT_FALSE(match.blue_inactive_first()) << "red's grace AUTO point";
+    EXPECT_EQ(MessageOf(rules.Fms()), "R");
+  }
 }
 
 }  // namespace

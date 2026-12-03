@@ -32,14 +32,22 @@
 // (including remote CANcoder inversion and `offset_rot`), matching
 // PhoenixBackend. A follower ignores its own `inverted`, as under Phoenix 6's
 // Follower request: it drives in its master's configured direction, reversed
-// by `oppose_master`, and reports in its master's frame, as PhoenixBackend
-// reports it. A motor whose feedback is a remote CANcoder reports, and closes
-// its loops on, that CANcoder's reading in the CANcoder's own direction, so a
+// by `oppose_master`, so an opposed follower's rotor turns against its
+// master's. It reports in its master's configured direction, as
+// PhoenixBackend reports it: an opposed follower's voltage is opposite in
+// sign to its master's, and so, under rotor feedback, are its position and
+// velocity. A remote CANcoder has one reading (REQ-DEV-47), in its own
+// direction with its own offset: it turns with the rotor of the independent
+// motor that reads it, or, when only followers read it, with their master's
+// mechanism (CANcoderDriver, feedback.h; CANcoderReading). Every motor that
+// reads it, a follower included, opposed or not, neutral or not, reports and
+// closes its loops on that reading over its own sensor_to_mechanism_ratio,
+// as PhoenixBackend reports a TalonFX on a RemoteCANcoder, so a
 // motor/CANcoder direction mismatch runs away here as on a robot.
 //
-// Sensors cross the hardware boundary. CANcoder samples mirror the linked
-// sensor shaft (rotor / rotor_to_sensor_ratio = mechanism *
-// sensor_to_mechanism_ratio), the position wrapped to [-0.5, 0.5) rotations as
+// Sensors cross the hardware boundary. A CANcoder's sample is that reading
+// (rotor / rotor_to_sensor_ratio = mechanism * sensor_to_mechanism_ratio of
+// the motor that turns it), the position wrapped to [-0.5, 0.5) rotations as
 // the RoboRIO reports it (CANcoderAbsoluteRot). Swerve ground motion determines
 // the true field pose; the Pigeon reports true yaw plus optional drift, unless
 // explicitly overridden.
@@ -56,7 +64,8 @@
 // switches on a TalonFX's own limit inputs via
 // Set{Forward,Reverse}LimitPressed (enforced per MotorConfig's
 // forward_limit_switch and reverse_limit_switch), soft limits from
-// MotorConfig enforced in physics, frozen feedback, per-device disconnect,
+// MotorConfig (output toward a reached limit neutral, as on the TalonFX; no
+// axis is stopped there), frozen feedback, per-device disconnect,
 // supply-voltage change, controller restart.
 //
 // Explicit sim clock, deterministic stepping. Read() derives dt from
@@ -399,7 +408,7 @@ struct BatteryModel {
   double nominal_voltage_v{12.8};
   double internal_resistance_ohm{0.0};
   double base_current_a{0.0};
-  double brownout_voltage_v{6.75};
+  double brownout_voltage_v{kSimBrownoutVoltageV};
 };
 
 // Coupled 2D rigid-body chassis mass and wheel traction model for swerve.
@@ -447,6 +456,7 @@ class PhysicsSimBackend final : public SimBackendBase {
       options_.gyro_drift_radps = 0.0;
     }
     motor_to_sensor_.fill(-1);
+    sensor_driver_.fill(-1);
   }
 
   const WorldState& truth() const { return truth_; }
@@ -591,6 +601,7 @@ class PhysicsSimBackend final : public SimBackendBase {
     BindHardStops();
     BindMechanisms();
     axes_.fill(AxisState{});
+    frame_origin_rot_.fill(0.0);
     profiles_.fill(Profile{});
     gyro_override_ = false;
     modules_.clear();
@@ -644,6 +655,13 @@ class PhysicsSimBackend final : public SimBackendBase {
         }
       }
     }
+    sensor_driver_.fill(-1);
+    for (std::size_t s = 0; s < config.sensors.size() && s < kMaxSensors; ++s) {
+      if (config.sensors[s].kind != SensorKind::kCANcoder) continue;
+      if (const auto driver =
+              CANcoderDriver(config.motors, config.sensors[s].id))
+        sensor_driver_[s] = static_cast<int>(*driver);
+    }
     ConfigureSwerve();
     if (plant_ != nullptr) return BindPlant();
     return true;
@@ -657,23 +675,26 @@ class PhysicsSimBackend final : public SimBackendBase {
   }
 
   // Without a plant, the models advance by the time since the last Read, at
-  // most 50 ms. With one, by the plant time AdvancePlantTime steps, and every
-  // motor and CAN sensor sample is as old as the plant lags the sample time;
-  // after the plant failed, every one reads invalid and Read returns false.
+  // most kMaxReadStepUs; time past that is dropped and counted in
+  // plant_time() as a plant's is. With one, by the plant time
+  // AdvancePlantTime steps, and every motor and CAN sensor sample is as old
+  // as the plant lags the sample time; after the plant failed, every one
+  // reads invalid and Read returns false.
   bool Read(State& state) override {
     ReadSimulatedCanBus(state.health, can_bus_count_);
-    double dt = 0.0;
     uint64_t delta_us = 0;
-    if (previous_time_) {
-      if (state.sample_time_us > *previous_time_) {
-        delta_us = state.sample_time_us - *previous_time_;
-      }
-      dt = static_cast<double>(delta_us) * 1e-6;
-      if (dt > 0.05) dt = 0.05;
+    if (previous_time_ && state.sample_time_us > *previous_time_) {
+      delta_us = state.sample_time_us - *previous_time_;
     }
     previous_time_ = state.sample_time_us;
     if (plant_ == nullptr) {
-      StepModels(dt);
+      const uint64_t stepped_us = std::min(delta_us, kMaxReadStepUs);
+      if (delta_us > stepped_us) {
+        plant_time_.dropped_us += delta_us - stepped_us;
+        ++plant_time_.dropped_ticks;
+      }
+      plant_time_.stepped_us += stepped_us;
+      StepModels(static_cast<double>(stepped_us) * 1e-6);
     } else {
       AdvancePlantTime(delta_us);
     }
@@ -706,28 +727,14 @@ class PhysicsSimBackend final : public SimBackendBase {
         out = HeldSample(i, state.sample_time_us);
         continue;
       }
-      const double gear = Gear(i);
-      const double mech_pos = MechPosition(i);
-      const double mech_vel =
-          axes_[i].rotor_velocity_rps * FeedbackDirection(i) / gear;
       out.valid = true;
-      out.position_rot = mech_pos;
-      out.velocity_rps = mech_vel;
+      out.position_rot = FramePosition(i);
+      out.velocity_rps = MechVelocity(i);
       out.voltage = powered_[i] ? applied_volts_[i] : 0.0;
       out.temperature_c = 25.0;
       out.fault_flags = HardLimitFlags(i);
-      // A bound motor's soft limits gate its output (SoftLimitBlocks); the
-      // plant's joint is never moved.
-      if (!owned_[i] && EnforceSoftLimits(m, out, i) && powered_[i]) {
-        if (commands_[i].mode == Mode::kTorqueCurrent && m.master_id == 0) {
-          applied_volts_[i] = LimitWindingVoltage(
-              i, m, TorqueCurrentVolts(i, m, commands_[i].demand));
-        } else {
-          applied_volts_[i] = LimitWindingVoltage(i, m, applied_volts_[i]);
-        }
-        out.voltage = applied_volts_[i];
-      }
-      // After any limit stops the rotor: a motor held at it is stalled.
+      // Soft limits gate output (SoftLimitBlocks, ReadingSoftLimitBlocks)
+      // and never move an axis; a motor a hard stop holds is stalled.
       out.stator_current_a = StatorCurrent(i, m);
       out.supply_current_a = SupplyCurrent(i, m);
       held_[i] = out;
@@ -758,26 +765,13 @@ class PhysicsSimBackend final : public SimBackendBase {
         out.position_rot = (yaw_rot_ + s.offset_rot) * sign;
         out.velocity_rps = yaw_rate_rps_ * sign;
       } else {
-        // CANcoder sits on the sensor shaft (rotor / rotor_to_sensor_ratio =
-        // mechanism * sensor_to_mechanism_ratio); its own health is independent
-        // of whether the linked motor is connected or frozen.
+        // CANcoder sits on the sensor shaft its driver turns
+        // (CANcoderReading); its own health is independent of whether a
+        // motor reading it is connected or frozen.
         out.valid = true;
-        double pos_rot = 0.0;
-        double vel_rps = 0.0;
-        for (std::size_t j = 0; j < config_.motors.size(); ++j) {
-          if (motor_to_sensor_[j] == static_cast<int>(i)) {
-            const double rotor_to_sensor = RotorToSensor(j);
-            pos_rot = axes_[j].rotor_position_rot / rotor_to_sensor;
-            vel_rps = axes_[j].rotor_velocity_rps / rotor_to_sensor;
-            break;
-          }
-        }
-        if (s.inverted) {
-          pos_rot = -pos_rot;
-          vel_rps = -vel_rps;
-        }
-        out.position_rot = CANcoderAbsoluteRot(pos_rot + s.offset_rot);
-        out.velocity_rps = vel_rps;
+        const SensorReading reading = CANcoderReading(i);
+        out.position_rot = CANcoderAbsoluteRot(reading.position_rot);
+        out.velocity_rps = reading.velocity_rps;
       }
     }
     for (std::size_t i = 0; i < config_.digital_inputs.size(); ++i) {
@@ -786,7 +780,6 @@ class PhysicsSimBackend final : public SimBackendBase {
       state.digital_inputs[i] = {
           id, true, it != digital_inputs_.end() ? it->second : false};
     }
-    // After the motors, so a soft limit has already stopped each axis.
     for (const BoundHomeSwitch& s : bound_home_switches_) {
       const double position_rot = MechPosition(s.motor);
       const bool closed = s.closed_above ? position_rot >= s.closed_at_rot
@@ -894,7 +887,21 @@ class PhysicsSimBackend final : public SimBackendBase {
   void SetEncoder(uint16_t id, double position_rot, double velocity_rps) {
     encoders_[id] = {position_rot, velocity_rps};
   }
-  // Restore only reset motors, preserving positions and unrelated motion.
+  // A TalonFX that resets (a brownout, a power cycle) comes back with its
+  // rotor position restarted at 0 wherever the mechanism is, and the
+  // mechanism moves on: a motor on its own rotor, analytic or bound, then
+  // reports its position from there (FramePosition), as Phoenix reports a
+  // reset TalonFX, while its axis keeps its position and speed. A motor on a
+  // remote CANcoder reseeds from the CANcoder, which did not reset, and reads
+  // on. The gateway finds the reset at its next poll (PollDeviceResets).
+  void SimulateDeviceReset(uint16_t id) override {
+    SimBackendBase::SimulateDeviceReset(id);
+    if (const int i = MotorIndex(id); i >= 0 && motor_to_sensor_[i] < 0) {
+      frame_origin_rot_[i] = MechPosition(static_cast<std::size_t>(i));
+    }
+  }
+  // Restore only the listed devices: their controllers restart (commands,
+  // profiles and output neutral) and nothing moves or stops their axes.
   // The gateway neutralizes dependent motors before starting restoration.
   // The restored chain reads invalid until a PollRestore that succeeds
   // (RestoredWith), as on the robot.
@@ -905,8 +912,6 @@ class PhysicsSimBackend final : public SimBackendBase {
     for (auto id : ids) {
       const int i = MotorIndex(id);
       if (i >= 0) {
-        // The controller restarts; a bound motor's joint moves on.
-        if (!owned_[i]) axes_[i].rotor_velocity_rps = 0.0;
         profiles_[i] = Profile{};
         commands_[i] = MotorRequest{};
         applied_volts_[i] = 0.0;
@@ -941,7 +946,7 @@ class PhysicsSimBackend final : public SimBackendBase {
         std::isfinite(volts) ? std::clamp(volts, 0.0, 16.0) : 0.0;
     supply_voltage_override_ = clamped;
     supply_v_ = clamped;
-    brownout_ = explicit_brownout_;
+    UpdateBrownout();
   }
   double supply_voltage() const { return supply_v_; }
   void SetPowerHealth(double battery_v, bool brownout) {
@@ -952,9 +957,11 @@ class PhysicsSimBackend final : public SimBackendBase {
   // The physical field pose survives a controller restart; subsequent gyro
   // samples measure yaw relative to this restart. Drift restarts at zero.
   // Config/output states and the gateway-owned boot id are unchanged. A
-  // plant's bound motors and chassis keep the plant's motion.
+  // plant's bound motors and chassis keep the plant's motion; every motor
+  // reports from its configured frame again (no reset origin).
   void RestartController() {
     axes_.fill(AxisState{});
+    frame_origin_rot_.fill(0.0);
     profiles_.fill(Profile{});
     gyro_override_ = false;
     commands_.fill(MotorRequest{});
@@ -968,7 +975,7 @@ class PhysicsSimBackend final : public SimBackendBase {
     sensor_connected_.fill(true);
     explicit_brownout_ = false;
     if (supply_voltage_override_) {
-      brownout_ = false;
+      UpdateBrownout();
     } else {
       ApplyRestingBattery();
     }
@@ -1081,7 +1088,11 @@ class PhysicsSimBackend final : public SimBackendBase {
   // number of steps, at most max_steps; time beyond that cap is dropped
   // (counted, never caught up). For non-decreasing sample times,
   // stepped_us + dropped_us + lag_us equals the sample time since the first
-  // Read after SetPlant.
+  // Read after SetPlant. Without a plant, each Read steps its interval up to
+  // kMaxReadStepUs and drops (counts) the rest, lag_us stays 0, and
+  // max_steps 0; a Configure restarts the interval, so the time across one
+  // is in neither count.
+  static constexpr uint64_t kMaxReadStepUs = 50000;
   struct PlantTime {
     uint64_t stepped_us{}, dropped_us{}, dropped_ticks{};
     int32_t lag_us{};  // in [-step_us/2, step_us/2); ages are max(lag_us, 0)
@@ -1305,9 +1316,80 @@ class PhysicsSimBackend final : public SimBackendBase {
     return std::isfinite(offset) ? offset / SensorToMechanism(i) : 0.0;
   }
 
+  // Whether motor i's position and velocity come from its own axis: rotor
+  // feedback, or a remote CANcoder it turns itself (CANcoderDriver) as an
+  // independent motor. Otherwise it reports the CANcoder's one reading, as
+  // every TalonFX on that CANcoder does, and no clamp of its own axis moves
+  // that reading.
+  bool ReadsOwnAxis(std::size_t i) const {
+    const int sensor = motor_to_sensor_[i];
+    return sensor < 0 || (sensor_driver_[sensor] == static_cast<int>(i) &&
+                          ResolveRootMaster(i).first == i);
+  }
+
+  // A CANcoder's continuous reading, before CANcoderAbsoluteRot wraps its
+  // sample: sensor-shaft rotations and rps in its own direction, its offset
+  // added.
+  struct SensorReading {
+    double position_rot{};
+    double velocity_rps{};
+  };
+  // The shaft is its driver's (CANcoderDriver): an independent driver's rotor
+  // / rotor_to_sensor_ratio. A CANcoder that only followers read turns with
+  // their master's mechanism, that mechanism's travel times the driver's
+  // sensor_to_mechanism_ratio, so the follower's own rotor, which turns
+  // against its master's when opposed, never turns a CANcoder. Read by no
+  // motor, it reads its offset.
+  SensorReading CANcoderReading(std::size_t sensor) const {
+    const auto& s = config_.sensors[sensor];
+    double position_rot = 0.0;
+    double velocity_rps = 0.0;
+    if (const int d = sensor_driver_[sensor]; d >= 0) {
+      const auto driver = static_cast<std::size_t>(d);
+      const std::size_t root = ResolveRootMaster(driver).first;
+      if (root == driver) {
+        const double rotor_to_sensor = RotorToSensor(driver);
+        position_rot = axes_[driver].rotor_position_rot / rotor_to_sensor;
+        velocity_rps = axes_[driver].rotor_velocity_rps / rotor_to_sensor;
+      } else {
+        const double scale = SensorToMechanism(driver) / Gear(root);
+        position_rot = axes_[root].rotor_position_rot * scale;
+        velocity_rps = axes_[root].rotor_velocity_rps * scale;
+      }
+    }
+    if (s.inverted) {
+      position_rot = -position_rot;
+      velocity_rps = -velocity_rps;
+    }
+    return {position_rot + s.offset_rot, velocity_rps};
+  }
+
+  // Motor i's reported position and velocity in mechanism units: its own
+  // axis through its feedback frame, else its CANcoder's reading over its own
+  // sensor_to_mechanism_ratio, as Phoenix 6 reports a RemoteCANcoder.
   double MechPosition(std::size_t i) const {
+    if (!ReadsOwnAxis(i)) {
+      return CANcoderReading(static_cast<std::size_t>(motor_to_sensor_[i]))
+                 .position_rot /
+             SensorToMechanism(i);
+    }
     return axes_[i].rotor_position_rot * FeedbackDirection(i) / Gear(i) +
            FeedbackOffset(i);
+  }
+  // Motor i's position as its TalonFX reports and controls it: MechPosition
+  // (where the mechanism is, which hard stops, home switches and the chassis
+  // use) less where it was at the motor's last reset (SimulateDeviceReset).
+  // Reported, held by its closed loops and judged by its soft limits.
+  double FramePosition(std::size_t i) const {
+    return MechPosition(i) - frame_origin_rot_[i];
+  }
+  double MechVelocity(std::size_t i) const {
+    if (!ReadsOwnAxis(i)) {
+      return CANcoderReading(static_cast<std::size_t>(motor_to_sensor_[i]))
+                 .velocity_rps /
+             SensorToMechanism(i);
+    }
+    return axes_[i].rotor_velocity_rps * FeedbackDirection(i) / Gear(i);
   }
 
   static double RotorToSensorOf(const MotorConfig& m) {
@@ -1726,13 +1808,18 @@ class PhysicsSimBackend final : public SimBackendBase {
     return {0.0, true, 0.0, 0.0};
   }
 
-  // A bound motor's soft limits as the TalonFX applies them: output toward a
-  // limit its position has reached is neutral (torque current by its
-  // demand's sign, every other mode by its volts'), and the joint is left
-  // where it is. Analytic motors are clamped instead (EnforceSoftLimits).
+  // A motor's soft limits as the TalonFX applies them, analytic or bound:
+  // output toward a limit its position has reached is neutral (torque
+  // current by its demand's sign, every other mode by its volts'), and the
+  // axis or joint is left to its dynamics, so a mechanism arriving fast or
+  // moving unpowered passes the limit. Only a hard stop (EnforceHardStop)
+  // stops an axis. A motor whose reading its own axis does not turn (a
+  // follower on a remote CANcoder, whose gating is unmeasured) is gated by
+  // ReadingSoftLimitBlocks instead.
   bool SoftLimitBlocks(std::size_t i, double volts) const {
     const auto& m = config_.motors[i];
-    if (!owned_[i] || !m.soft_limits || !std::isfinite(m.reverse_limit_rot) ||
+    if (!ReadsOwnAxis(i) || !m.soft_limits ||
+        !std::isfinite(m.reverse_limit_rot) ||
         !std::isfinite(m.forward_limit_rot)) {
       return false;
     }
@@ -1740,9 +1827,43 @@ class PhysicsSimBackend final : public SimBackendBase {
         commands_[i].mode == Mode::kTorqueCurrent ? commands_[i].demand : volts;
     const double lo = std::min(m.reverse_limit_rot, m.forward_limit_rot);
     const double hi = std::max(m.reverse_limit_rot, m.forward_limit_rot);
-    const double position_rot = MechPosition(i);
+    const double position_rot = FramePosition(i);
     return (output > 0.0 && position_rot >= hi) ||
            (output < 0.0 && position_rot <= lo);
+  }
+
+  // The soft limits of a motor that reports a CANcoder's reading no axis of
+  // its own turns (ReadsOwnAxis false; a follower on its master's CANcoder,
+  // or on its own, which turns with that mechanism), bound or not: output
+  // toward a limit the reading has reached is neutral. The output that
+  // moves the reading is the root master's (`root_volts`, or its
+  // torque-current demand), a follower's included, judged in the reading's
+  // direction: the root's output direction on its rotor times the
+  // CANcoder's own. This follows PhoenixBackend's code (the reading it
+  // reports for a follower); which output sign a following TalonFX, an
+  // opposed one above all, judges its soft limits by is unmeasured
+  // (TODO.md SIM-27).
+  bool ReadingSoftLimitBlocks(std::size_t i, double root_volts) const {
+    const auto& m = config_.motors[i];
+    if (ReadsOwnAxis(i) || !m.soft_limits ||
+        !std::isfinite(m.reverse_limit_rot) ||
+        !std::isfinite(m.forward_limit_rot)) {
+      return false;
+    }
+    const std::size_t root = ResolveRootMaster(i).first;
+    const double output = commands_[root].mode == Mode::kTorqueCurrent
+                              ? commands_[root].demand
+                              : root_volts;
+    const double sensor_direction =
+        config_.sensors[static_cast<std::size_t>(motor_to_sensor_[i])].inverted
+            ? -1.0
+            : 1.0;
+    const double toward = output * Direction(root) * sensor_direction;
+    const double lo = std::min(m.reverse_limit_rot, m.forward_limit_rot);
+    const double hi = std::max(m.reverse_limit_rot, m.forward_limit_rot);
+    const double position_rot = MechPosition(i);
+    return (toward > 0.0 && position_rot >= hi) ||
+           (toward < 0.0 && position_rot <= lo);
   }
 
   // Resolves home_switches_ by name against config_.
@@ -1836,31 +1957,6 @@ class PhysicsSimBackend final : public SimBackendBase {
     return stopped;
   }
 
-  bool EnforceSoftLimits(const MotorConfig& m, MotorSample& out,
-                         std::size_t i) {
-    if (!m.soft_limits || !std::isfinite(m.reverse_limit_rot) ||
-        !std::isfinite(m.forward_limit_rot)) {
-      return false;
-    }
-    const double lo = std::min(m.reverse_limit_rot, m.forward_limit_rot);
-    const double hi = std::max(m.reverse_limit_rot, m.forward_limit_rot);
-    const double gear = Gear(i);
-    bool stopped = false;
-    if (out.position_rot < lo || out.position_rot > hi) {
-      const double clamped = std::clamp(out.position_rot, lo, hi);
-      axes_[i].rotor_position_rot =
-          (clamped - FeedbackOffset(i)) * FeedbackDirection(i) * gear;
-      out.position_rot = clamped;
-      if ((out.position_rot <= lo && out.velocity_rps < 0) ||
-          (out.position_rot >= hi && out.velocity_rps > 0)) {
-        axes_[i].rotor_velocity_rps = 0.0;
-        out.velocity_rps = 0.0;
-        stopped = true;
-      }
-    }
-    return stopped;
-  }
-
   // Output toward an asserted, enabled limit switch is held neutral; volts
   // are in the motor's configured positive (forward) direction (torque current
   // is judged by its demand's sign, matching SoftLimitBlocks).
@@ -1949,10 +2045,15 @@ class PhysicsSimBackend final : public SimBackendBase {
     const double v_oc = battery_model_.nominal_voltage_v;
     const double r_int = battery_model_.internal_resistance_ohm;
     const double base_a = battery_model_.base_current_a;
-    const bool sag_active = r_int > 0.0;
     supply_v_ = std::clamp(v_oc - r_int * base_a, 0.0, 16.0);
-    brownout_ = explicit_brownout_ ||
-                (sag_active && supply_v_ < battery_model_.brownout_voltage_v);
+    UpdateBrownout();
+  }
+  // The one brownout rule, whatever set the supply: the battery model's
+  // sag, a SetSupplyVoltage override (the supply_voltage fault) or
+  // SetPowerHealth.
+  void UpdateBrownout() {
+    brownout_ = SimBrownout(explicit_brownout_, supply_v_,
+                            battery_model_.brownout_voltage_v);
   }
 
   bool DynamicChassisActive() const {
@@ -2145,10 +2246,8 @@ class PhysicsSimBackend final : public SimBackendBase {
       if (m.master_id != 0) continue;
       resolved[i] = true;
       double volts = 0.0;
-      const double gear = Gear(i);
-      const double mech_pos = MechPosition(i);
-      const double mech_vel =
-          axes_[i].rotor_velocity_rps * FeedbackDirection(i) / gear;
+      const double mech_pos = FramePosition(i);
+      const double mech_vel = MechVelocity(i);
       const auto& req = commands_[i];
       bool want_power = false;
       if (profiled[i]) {
@@ -2181,7 +2280,8 @@ class PhysicsSimBackend final : public SimBackendBase {
                      DriveVoltage(req, m, mech_pos, mech_vel, supply, volts);
       }
       want_power = want_power && !LimitSwitchBlocks(i, volts) &&
-                   !SoftLimitBlocks(i, volts);
+                   !SoftLimitBlocks(i, volts) &&
+                   !ReadingSoftLimitBlocks(i, volts);
       powered_out[i] = want_power;
       raw_volts_out[i] = want_power ? volts : 0.0;
       applied_volts_out[i] =
@@ -2201,7 +2301,8 @@ class PhysicsSimBackend final : public SimBackendBase {
         resolved[i] = true;
         progress = true;
         powered_out[i] = commands_[i].mode != Mode::kNeutral &&
-                         FeedbackValid(i) && powered_out[master];
+                         FeedbackValid(i) && powered_out[master] &&
+                         !ReadingSoftLimitBlocks(i, raw_volts_out[master]);
         const double follower_raw =
             applied_volts_out[master] * (m.oppose_master ? -1.0 : 1.0);
         raw_volts_out[i] = powered_out[i] ? follower_raw : 0.0;
@@ -2586,10 +2687,8 @@ class PhysicsSimBackend final : public SimBackendBase {
           std::isfinite(req.feedforward_v) &&
           std::isfinite(m.cruise_velocity_rps) && m.cruise_velocity_rps > 0.0 &&
           std::isfinite(m.acceleration_rps2) && m.acceleration_rps2 > 0.0) {
-        const double gear = Gear(i);
-        const double mech_pos = MechPosition(i);
-        const double mech_vel =
-            axes_[i].rotor_velocity_rps * FeedbackDirection(i) / gear;
+        const double mech_pos = FramePosition(i);
+        const double mech_vel = MechVelocity(i);
         auto& profile = profiles_[i];
         if (!profile.active) profile = {mech_pos, mech_vel, true};
         const double goal =
@@ -2642,12 +2741,10 @@ class PhysicsSimBackend final : public SimBackendBase {
           }
         }
         supply_v_ = std::clamp(v_solved, 0.0, 16.0);
-        brownout_ = explicit_brownout_ ||
-                    (supply_v_ < battery_model_.brownout_voltage_v);
       } else {
         supply_v_ = v_oc;
-        brownout_ = explicit_brownout_;
       }
+      UpdateBrownout();
     }
     ResolveCommandsAtSupply(supply_v_, profile_accel, profiled, powered_,
                             raw_volts, applied_volts_);
@@ -3112,6 +3209,8 @@ class PhysicsSimBackend final : public SimBackendBase {
   double elapsed_s_{};
   std::optional<uint64_t> previous_time_;
   std::array<AxisState, kMaxMotors> axes_{};
+  // MechPosition at each motor's last reset; FramePosition reports from it.
+  std::array<double, kMaxMotors> frame_origin_rot_{};
   std::array<Profile, kMaxMotors> profiles_{};
   std::vector<Module> modules_;
   bool gyro_override_{false};
@@ -3128,6 +3227,9 @@ class PhysicsSimBackend final : public SimBackendBase {
   std::array<uint64_t, kMaxSensors> sensor_read_at_us_{};
   // Filled with -1 by Configure; valid only after Configure.
   std::array<int, kMaxMotors> motor_to_sensor_;
+  // Each CANcoder's CANcoderDriver, -1 when no motor reads it. Filled by
+  // Configure; valid only after Configure.
+  std::array<int, kMaxSensors> sensor_driver_;
   std::unordered_map<uint16_t, bool> digital_inputs_{};
   std::unordered_map<uint16_t, double> analog_inputs_{};
   std::unordered_map<uint16_t, ManualEncoder> encoders_{};

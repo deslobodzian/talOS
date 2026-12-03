@@ -50,6 +50,29 @@ class CheckLinksTest(unittest.TestCase):
                 self.assertEqual(broken, 1, out)
                 self.assertIn(f"README.md:2: {target}:", out)
 
+    # REQ-DEV-44: docs wrap at 79 columns, so a link's text often spans
+    # two lines; the link is checked all the same, and named by the line
+    # it starts on. Lines in another paragraph or a fence never join.
+    def test_link_wrapped_across_lines_is_checked(self):
+        for target in ("missing.md", "GUIDE.md#no-such-heading"):
+            with self.subTest(target):
+                broken, out = check({
+                    "README.md": f"x\nsee [the\nguide]({target}) here\n",
+                    "GUIDE.md": GUIDE})
+                self.assertEqual(broken, 1, out)
+                self.assertIn(f"README.md:2: {target}:", out)
+
+        broken, out = check({
+            "README.md": "[the\nguide](GUIDE.md#notes)\n",
+            "GUIDE.md": GUIDE})
+        self.assertEqual(broken, 0, out)
+
+        for doc in ("[one\n\nparagraph](missing.md)\n",
+                    "[fenced\n```\nx\n```\nlink](missing.md)\n"):
+            with self.subTest(doc=doc):
+                broken, out = check({"README.md": doc})
+                self.assertEqual(broken, 0, out)
+
     def test_inline_triple_backticks_fenced_anchors_and_title_parens(self):
         # An inline triple-backtick code span at line start must not open an
         # unclosed fenced code block that hides every later link.

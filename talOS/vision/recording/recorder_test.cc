@@ -9,6 +9,7 @@
 #include <unistd.h>
 #endif
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cfenv>
@@ -19,6 +20,8 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <opencv2/core.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <optional>
 #include <set>
 #include <string>
@@ -28,91 +31,17 @@
 
 #include "talOS/process/process.h"
 #include "talOS/vision/frame.h"
+#include "talOS/vision/recording/recorder_test_support.h"
 #include "talOS/vision/recording/recording.h"
 
 namespace talos::vision::recording {
 namespace {
 
+using recorder_test::MakeContext;
+using recorder_test::MakeGrayFrame;
+using recorder_test::MakeRecord;
+using recorder_test::RecorderTest;
 using talos::event::MonotonicTime;
-
-CameraContext MakeContext() {
-  CameraContext ctx;
-  ctx.camera = "test_camera";
-  ctx.width = 4;
-  ctx.height = 2;
-  ctx.intrinsics = {.fx = 500.0,
-                    .fy = 501.0,
-                    .cx = 320.0,
-                    .cy = 240.0,
-                    .k1 = 0.1,
-                    .k2 = 0.2,
-                    .p1 = 0.01,
-                    .p2 = 0.02,
-                    .k3 = 0.0};
-  ctx.mounting = {.x_m = 1.0,
-                  .y_m = 2.0,
-                  .z_m = 3.0,
-                  .roll_rad = 0.1,
-                  .pitch_rad = 0.2,
-                  .yaw_rad = 0.3};
-  ctx.detector = {.backend = "cpu",
-                  .decimate = 2.0,
-                  .threads = 2,
-                  .sigma = 0.0,
-                  .refine_edges = true,
-                  .hamming_threshold = 1,
-                  .min_decision_margin = 30.0};
-  return ctx;
-}
-
-FrameRecord MakeRecord(std::uint64_t capture_ns, std::string_view reason) {
-  FrameRecord r;
-  r.capture_ns = capture_ns;
-  r.reason = std::string{reason};
-  DetectionRecord d;
-  d.tag_id = 7;
-  d.hamming = 0;
-  d.decision_margin = 55.0;
-  d.corners_px = {0, 0, 1, 0, 1, 1, 0, 1};
-  d.valid = true;
-  d.reprojection_error_px = 0.25;
-  d.ambiguity = 0.1;
-  r.detections.push_back(d);
-  r.observation = {.valid = true,
-                   .x_m = 1.0,
-                   .y_m = 2.0,
-                   .yaw_rad = 0.1,
-                   .x_std_m = 0.02,
-                   .y_std_m = 0.02,
-                   .yaw_std_rad = 0.03,
-                   .tag_count = 1};
-  r.truth = TruthRecord{1.0, 2.0, 0.1};
-  return r;
-}
-
-Frame MakeGrayFrame() {
-  std::vector<std::uint8_t> data(8, 128);
-  return Frame{0,
-               0,
-               0,
-               MonotonicTime::from_nanos(0),
-               4,
-               2,
-               4,
-               PixelFormat::kGray8,
-               std::move(data)};
-}
-
-class RecorderTest : public ::testing::Test {
- protected:
-  void SetUp() override {
-    dir_ = std::filesystem::path{::testing::TempDir()} /
-           ("talos_recorder_" + std::to_string(::getpid()));
-    std::filesystem::remove_all(dir_);
-  }
-  void TearDown() override { std::filesystem::remove_all(dir_); }
-  std::filesystem::path dir_;
-};
 
 TEST_F(RecorderTest, RejectsMismatchedSizeAndNullDataWithoutWriting) {
   FrameRecorder::Options opts;
@@ -146,32 +75,6 @@ TEST_F(RecorderTest, ConstructorReportsUncreatableDirectory) {
   opts.context = MakeContext();
   EXPECT_THROW(FrameRecorder{std::move(opts)},
                std::filesystem::filesystem_error);
-}
-
-TEST_F(RecorderTest, WriterFailureDropsPairsAndStopsRecording) {
-  FrameRecorder::Options opts;
-  opts.output_dir = dir_ / "frames";
-  opts.context = MakeContext();
-  opts.queue_slots = 4;
-  FrameRecorder rec{std::move(opts)};
-  // Replace the output directory after construction with a regular file:
-  // creates fail deterministically, including when the test runs as root.
-  std::filesystem::remove(dir_ / "frames");
-  std::ofstream{dir_ / "frames"} << "not a directory";
-  const Frame frame = MakeGrayFrame();
-  EXPECT_TRUE(rec.Record(frame, MakeRecord(0, "sampled")));
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds{10};
-  while (rec.dropped() < rec.recorded() &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds{1});
-  }
-  EXPECT_EQ(rec.dropped(), rec.recorded());
-  const auto dropped = rec.dropped();
-  // Same timestamp would otherwise be rate-limited: a stopped recorder must
-  // still count it as dropped.
-  EXPECT_FALSE(rec.Record(frame, MakeRecord(0, "sampled")));
-  EXPECT_EQ(rec.dropped(), dropped + 1);
 }
 
 TEST_F(RecorderTest, SerializeRecordEmitsTheStudioContract) {
@@ -240,6 +143,149 @@ TEST_F(RecorderTest, SerializeRecordEmitsTheStudioContract) {
   EXPECT_NE(SerializeRecord(ctx, r).find("\"truth\":null"), std::string::npos);
 }
 
+// Every sidecar field survives SerializeRecord then ParseRecord. Each field
+// holds its own value (no two equal, none a default; doubles exact in %.17g)
+// so a key read into its neighbour fails, and the pairs a swap in both the
+// writer and the reader would hide (fx/fy, cx/cy, width/height, roll/pitch,
+// x/y) are also checked in the text, each value under its own key, as
+// Studio and the robot's tools read the file. CameraIntrinsics'
+// image_width and image_height are not in the sidecar; its width and height
+// are.
+TEST_F(RecorderTest, SidecarRoundTripsEveryFieldUnderItsOwnKey) {
+  CameraContext ctx;
+  ctx.camera = "front_left";
+  ctx.width = 1280;
+  ctx.height = 800;
+  ctx.intrinsics = {.fx = 612.5,
+                    .fy = 611.25,
+                    .cx = 321.75,
+                    .cy = 243.125,
+                    .k1 = 0.0625,
+                    .k2 = -0.03125,
+                    .p1 = 0.0078125,
+                    .p2 = -0.00390625,
+                    .k3 = 0.015625};
+  ctx.mounting = {.x_m = 0.375,
+                  .y_m = -0.1875,
+                  .z_m = 0.5625,
+                  .roll_rad = 0.046875,
+                  .pitch_rad = -0.21875,
+                  .yaw_rad = 1.5};
+  ctx.detector = {.backend = "metal",
+                  .decimate = 1.75,
+                  .threads = 3,
+                  .sigma = 0.8125,
+                  .refine_edges = false,
+                  .hamming_threshold = 2,
+                  .min_decision_margin = 42.5};
+  FrameRecord rec;
+  rec.capture_ns = 98765432123456789u;
+  rec.reason = "rejected";
+  rec.detections.push_back({.tag_id = 11,
+                            .hamming = 1,
+                            .decision_margin = 37.5,
+                            .corners_px = {10.5f, 20.25f, 30.75f, 40.125f,
+                                           50.5f, 60.25f, 70.75f, 80.125f},
+                            .valid = false,
+                            .reprojection_error_px = 2.25,
+                            .ambiguity = 0.4375,
+                            .reject_reason = "ambiguity"});
+  rec.detections.push_back({.tag_id = 23,
+                            .hamming = 0,
+                            .decision_margin = 88.5,
+                            .corners_px = {110.5f, 120.25f, 130.75f, 140.125f,
+                                           150.5f, 160.25f, 170.75f, 180.125f},
+                            .valid = true,
+                            .reprojection_error_px = 0.3125,
+                            .ambiguity = 0.15625,
+                            .reject_reason = std::nullopt});
+  rec.observation = {.valid = true,
+                     .x_m = 3.25,
+                     .y_m = 5.75,
+                     .yaw_rad = -2.5,
+                     .x_std_m = 0.09375,
+                     .y_std_m = 0.109375,
+                     .yaw_std_rad = 0.140625,
+                     .tag_count = 4};
+  rec.truth = TruthRecord{3.125, 5.875, -2.4375};
+
+  const std::string json = SerializeRecord(ctx, rec);
+  for (const char* key_value :
+       {"\"fx\":612.5", "\"fy\":611.25", "\"cx\":321.75", "\"cy\":243.125",
+        "\"width\":1280", "\"height\":800", "\"roll_rad\":0.046875",
+        "\"pitch_rad\":-0.21875", "\"x_m\":0.375", "\"y_m\":-0.1875",
+        "\"x_m\":3.25", "\"y_m\":5.75", "\"x_std_m\":0.09375",
+        "\"y_std_m\":0.109375", "\"x_m\":3.125", "\"y_m\":5.875"}) {
+    EXPECT_NE(json.find(key_value), std::string::npos)
+        << key_value << " not in " << json;
+  }
+
+  CameraContext c;
+  FrameRecord r;
+  std::string error;
+  ASSERT_TRUE(ParseRecord(json, &c, &r, &error)) << error;
+  EXPECT_EQ(c.camera, ctx.camera);
+  EXPECT_EQ(c.width, ctx.width);
+  EXPECT_EQ(c.height, ctx.height);
+  EXPECT_EQ(c.intrinsics.fx, ctx.intrinsics.fx);
+  EXPECT_EQ(c.intrinsics.fy, ctx.intrinsics.fy);
+  EXPECT_EQ(c.intrinsics.cx, ctx.intrinsics.cx);
+  EXPECT_EQ(c.intrinsics.cy, ctx.intrinsics.cy);
+  EXPECT_EQ(c.intrinsics.k1, ctx.intrinsics.k1);
+  EXPECT_EQ(c.intrinsics.k2, ctx.intrinsics.k2);
+  EXPECT_EQ(c.intrinsics.p1, ctx.intrinsics.p1);
+  EXPECT_EQ(c.intrinsics.p2, ctx.intrinsics.p2);
+  EXPECT_EQ(c.intrinsics.k3, ctx.intrinsics.k3);
+  EXPECT_EQ(c.mounting.x_m, ctx.mounting.x_m);
+  EXPECT_EQ(c.mounting.y_m, ctx.mounting.y_m);
+  EXPECT_EQ(c.mounting.z_m, ctx.mounting.z_m);
+  EXPECT_EQ(c.mounting.roll_rad, ctx.mounting.roll_rad);
+  EXPECT_EQ(c.mounting.pitch_rad, ctx.mounting.pitch_rad);
+  EXPECT_EQ(c.mounting.yaw_rad, ctx.mounting.yaw_rad);
+  EXPECT_EQ(c.detector.backend, ctx.detector.backend);
+  EXPECT_EQ(c.detector.decimate, ctx.detector.decimate);
+  EXPECT_EQ(c.detector.threads, ctx.detector.threads);
+  EXPECT_EQ(c.detector.sigma, ctx.detector.sigma);
+  EXPECT_EQ(c.detector.refine_edges, ctx.detector.refine_edges);
+  EXPECT_EQ(c.detector.hamming_threshold, ctx.detector.hamming_threshold);
+  EXPECT_EQ(c.detector.min_decision_margin, ctx.detector.min_decision_margin);
+  EXPECT_EQ(r.capture_ns, rec.capture_ns);
+  EXPECT_EQ(r.reason, rec.reason);
+  ASSERT_EQ(r.detections.size(), rec.detections.size());
+  for (std::size_t i = 0; i < rec.detections.size(); ++i) {
+    SCOPED_TRACE("detection " + std::to_string(i));
+    const DetectionRecord& want = rec.detections[i];
+    const DetectionRecord& got = r.detections[i];
+    EXPECT_EQ(got.tag_id, want.tag_id);
+    EXPECT_EQ(got.hamming, want.hamming);
+    EXPECT_EQ(got.decision_margin, want.decision_margin);
+    EXPECT_EQ(got.corners_px, want.corners_px);
+    EXPECT_EQ(got.valid, want.valid);
+    EXPECT_EQ(got.reprojection_error_px, want.reprojection_error_px);
+    EXPECT_EQ(got.ambiguity, want.ambiguity);
+    EXPECT_EQ(got.reject_reason, want.reject_reason);
+  }
+  EXPECT_EQ(r.observation.valid, rec.observation.valid);
+  EXPECT_EQ(r.observation.x_m, rec.observation.x_m);
+  EXPECT_EQ(r.observation.y_m, rec.observation.y_m);
+  EXPECT_EQ(r.observation.yaw_rad, rec.observation.yaw_rad);
+  EXPECT_EQ(r.observation.x_std_m, rec.observation.x_std_m);
+  EXPECT_EQ(r.observation.y_std_m, rec.observation.y_std_m);
+  EXPECT_EQ(r.observation.yaw_std_rad, rec.observation.yaw_std_rad);
+  EXPECT_EQ(r.observation.tag_count, rec.observation.tag_count);
+  ASSERT_TRUE(r.truth.has_value());
+  EXPECT_EQ(r.truth->x_m, rec.truth->x_m);
+  EXPECT_EQ(r.truth->y_m, rec.truth->y_m);
+  EXPECT_EQ(r.truth->yaw_rad, rec.truth->yaw_rad);
+
+  // No detections and no truth round-trip as empty and absent.
+  rec.detections.clear();
+  rec.truth.reset();
+  ASSERT_TRUE(ParseRecord(SerializeRecord(ctx, rec), &c, &r, &error)) << error;
+  EXPECT_TRUE(r.detections.empty());
+  EXPECT_FALSE(r.truth.has_value());
+}
+
 TEST_F(RecorderTest, RateLimitsSampledAndRejectedIndependently) {
   FrameRecorder::Options opts;
   opts.output_dir = dir_;
@@ -295,56 +341,6 @@ TEST_F(RecorderTest, QueueOverflowAccountsForEverySubmission) {
   const std::uint64_t dropped = rec.dropped();
   EXPECT_EQ(recorded + dropped, static_cast<std::uint64_t>(kFrames));
   EXPECT_GT(dropped, 0u);
-}
-
-TEST_F(RecorderTest, WritesPairsAtomicallyAndDeletesOldestUnderMaxBytes) {
-  FrameRecorder::Options opts;
-  opts.output_dir = dir_;
-  opts.context = MakeContext();
-  opts.sample_hz = 1e12;
-  opts.rejected_hz = 1e12;
-  opts.queue_slots = 16;  // enough that none are dropped by the queue
-  opts.max_bytes = 2048;  // small: only the newest pairs fit
-  {
-    FrameRecorder rec{std::move(opts)};
-    const Frame frame = MakeGrayFrame();
-    for (int i = 0; i < 6; ++i) {
-      rec.Record(frame, MakeRecord(static_cast<std::uint64_t>(i), "sampled"));
-    }
-    // Destruction drops queued pairs; wait for the newest JSON (committed
-    // after its PNG), rather than assuming a fixed disk/encoder speed.
-    const auto newest = dir_ / "00000000000000000005_sampled.json";
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds{10};
-    while (!std::filesystem::exists(newest) &&
-           std::chrono::steady_clock::now() < deadline) {
-      std::this_thread::sleep_for(std::chrono::milliseconds{1});
-    }
-    ASSERT_TRUE(std::filesystem::exists(newest));
-  }  // destructor
-
-  std::uint64_t total = 0;
-  std::size_t json_count = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(dir_)) {
-    const std::string name = entry.path().filename().string();
-    if (name.size() >= 5 && name.substr(name.size() - 5) == ".json") {
-      ++json_count;
-      const std::string stem = name.substr(0, name.size() - 5);
-      EXPECT_TRUE(std::filesystem::exists(dir_ / (stem + ".png")))
-          << "JSON without its PNG: " << name;
-      total += std::filesystem::file_size(entry.path());
-      total += std::filesystem::file_size(dir_ / (stem + ".png"));
-    }
-    // Atomic writes leave no temporary files behind.
-    EXPECT_EQ(name.find(".tmp"), std::string::npos);
-  }
-  EXPECT_GT(json_count, 0u);
-  EXPECT_LE(total, static_cast<std::uint64_t>(2048));
-  // Oldest pairs are deleted; the newest survives.
-  EXPECT_FALSE(
-      std::filesystem::exists(dir_ / "00000000000000000000_sampled.json"));
-  EXPECT_TRUE(
-      std::filesystem::exists(dir_ / "00000000000000000005_sampled.json"));
 }
 
 // The recorder's destructor must be bounded: on stop it finishes at most the
@@ -462,6 +458,101 @@ TEST_F(RecorderTest, RejectsFramesFailingHoldsImageCheck) {
   ASSERT_TRUE(valid_rgb.holds_image());
   EXPECT_TRUE(rec.Record(valid_rgb, MakeRecord(2, "sampled")));
   EXPECT_EQ(rec.recorded(), 1u);
+}
+
+// The recorded PNG is the frame's 8-bit gray, per format: Gray8 copied row by
+// row through its stride, YUYV's Y bytes (offset 2x of each row; U and V
+// ignored), and RGB, BGR and BGRA as (30 R + 59 G + 11 B) / 100, truncated
+// (recorder.cc ToGray). Every frame is 4x2 with a stride wider than its row
+// and padding bytes that differ from every pixel, so reading the padding
+// (stride ignored), a chroma byte for Y, or R and B swapped changes a value.
+// Expected values are worked by hand: pure red 7650 / 100 = 76, pure green
+// 15045 / 100 = 150, pure blue 2805 / 100 = 28, white 255, (100, 150, 200)
+// 14050 / 100 = 140, (10, 20, 30) 1810 / 100 = 18, (200, 100, 50)
+// 12450 / 100 = 124. R and B swapped gives red 28 and blue 76.
+TEST_F(RecorderTest, PngHoldsEachFormatsGrayThroughItsStride) {
+  struct Row {
+    const char* name;
+    PixelFormat format;
+    std::uint32_t stride;
+    std::vector<std::uint8_t> bytes;
+    std::array<int, 8> gray;
+  };
+  // Pixels of the colour rows, as (R, G, B): red, green, blue, white;
+  // (100, 150, 200), black, (10, 20, 30), (200, 100, 50).
+  const std::array<int, 8> colour_gray{76, 150, 28, 255, 140, 0, 18, 124};
+  const std::vector<Row> rows{
+      {"gray8, stride 6",
+       PixelFormat::kGray8,
+       6,
+       {10, 20, 30, 40, 251, 252,  //
+        50, 60, 70, 80, 253, 254},
+       {10, 20, 30, 40, 50, 60, 70, 80}},
+      {"yuyv, stride 10, extreme chroma",
+       PixelFormat::kYuyv,
+       10,
+       {16, 0,   235, 255, 100, 255, 50, 0, 251, 252,  //
+        1,  255, 2,   0,   3,   255, 4,  0, 253, 254},
+       {16, 235, 100, 50, 1, 2, 3, 4}},
+      {"rgb8, stride 15",
+       PixelFormat::kRgb8,
+       15,
+       {255, 0,   0,   0, 255, 0, 0,  0,  255, 255, 255, 255, 9, 9, 9,
+        100, 150, 200, 0, 0,   0, 10, 20, 30,  200, 100, 50,  9, 9, 9},
+       colour_gray},
+      {"bgr8, stride 15",
+       PixelFormat::kBgr8,
+       15,
+       {0,   0,   255, 0, 255, 0, 255, 0,  0,  255, 255, 255, 9, 9, 9,
+        200, 150, 100, 0, 0,   0, 30,  20, 10, 50,  100, 200, 9, 9, 9},
+       colour_gray},
+      {"bgra8, stride 20",
+       PixelFormat::kBgra8,
+       20,
+       {0,   0,   255, 7,   0,   255, 0, 7, 255, 0,
+        0,   7,   255, 255, 255, 7,   9, 9, 9,   9,  //
+        200, 150, 100, 7,   0,   0,   0, 7, 30,  20,
+        10,  7,   50,  100, 200, 7,   9, 9, 9,   9},
+       colour_gray},
+  };
+
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const Frame frame{0,
+                      0,
+                      0,
+                      MonotonicTime::from_nanos(0),
+                      4,
+                      2,
+                      rows[i].stride,
+                      rows[i].format,
+                      rows[i].bytes};
+    ASSERT_TRUE(frame.holds_image()) << rows[i].name;
+    FrameRecorder::Options opts;
+    opts.output_dir = dir_;
+    opts.context = MakeContext();
+    // One pair per recorder: its destructor finishes the pair in progress,
+    // so the PNG is on disk when it returns.
+    FrameRecorder rec{std::move(opts)};
+    ASSERT_TRUE(rec.Record(frame, MakeRecord(i, "sampled"))) << rows[i].name;
+  }
+
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    SCOPED_TRACE(rows[i].name);
+    const cv::Mat png =
+        cv::imread((dir_ / (RecordStem(i, "sampled") + ".png")).string(),
+                   cv::IMREAD_UNCHANGED);
+    ASSERT_EQ(png.type(), CV_8UC1);
+    ASSERT_EQ(png.cols, 4);
+    ASSERT_EQ(png.rows, 2);
+    std::array<int, 8> gray{};
+    for (int y = 0; y < 2; ++y) {
+      for (int x = 0; x < 4; ++x) {
+        gray[static_cast<std::size_t>(y) * 4 + static_cast<std::size_t>(x)] =
+            png.at<std::uint8_t>(y, x);
+      }
+    }
+    EXPECT_EQ(gray, rows[i].gray);
+  }
 }
 
 #if defined(__linux__)

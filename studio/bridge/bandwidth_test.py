@@ -252,7 +252,6 @@ def probe(binaries, clients, seconds=None, stalled=False, excess=False):
                                     stdout=subprocess.PIPE, text=True)
             processes.append(mock)
             assert mock.stdout.readline().strip() == "ready"
-            started = time.monotonic()
             bridge = subprocess.Popen([str(binaries / "studio_bridge"),
                                        topic, "0", root,
                                        "--config", str(config)],
@@ -260,8 +259,10 @@ def probe(binaries, clients, seconds=None, stalled=False, excess=False):
                                       text=True)
             processes.append(bridge)
             # The bridge reports its port once it listens, so it accepts the
-            # clients below at once.
+            # clients below at once. It has sent nothing before then, so its
+            # egress is measured from here, not from its spawn.
             port = bound_port(bridge)
+            started = time.monotonic()
             if stalled:
                 sock, headers = connect(port, True)
                 sockets.append(sock)
@@ -367,6 +368,15 @@ class BandwidthTest(unittest.TestCase):
         self.assertTrue(result["excess_refused"])
         self.assertEqual(result["stats"]["clients"], 4)
         self.assertGreaterEqual(int(result["stats"]["refused"]), 1)
+        # docs/DATA_FLOW.md "Studio's bridge sends at most
+        # 160,000 B/s": with no dashboard layout every send is charged to one
+        # shared bucket of R = 160,000 B/s (EgressBudget::kBytesPerSecond)
+        # holding at most the 64,000 B burst (EgressBudget::kBurstBytes), so
+        # t seconds after it listens the bridge has sent at most
+        # R x t + 64,000 B. elapsed_s runs from "listening" to after the
+        # last /system.json that egress_bytes comes from, so it is no shorter
+        # than that t. Pongs are not WebSocket sends of the bridge's and are
+        # not counted.
         self.assertLessEqual(int(result["stats"]["egress_bytes"]),
                              160000 * result["elapsed_s"] + 64000)
         for reader in result["readers"]:

@@ -10,19 +10,32 @@ cc_library(
     deps = ["@eigen3//:eigen"],
 )
 
+# recording_eval's calibration inputs: --intrinsics, a PhotonVision
+# calibration and the rectification maps.
+cc_library(
+    name = "recording_eval_inputs",
+    hdrs = ["recording_eval.h"],
+    deps = [
+        "//talOS/vision:calibration",
+        "//talOS/vision/field_sim:json_parser",
+        "@opencv//:calib3d",
+        "@opencv//:core",
+    ],
+)
+
 # Hand-run evaluation of detection and tracking on a recording; README.md.
 cc_binary(
     name = "recording_eval",
     srcs = ["recording_eval.cc"],
     deps = [
         ":metrics",
+        ":recording_eval_inputs",
         "//talOS/geometry",
         "//talOS/vision:calibration",
         "//talOS/vision:localization",
         "//talOS/vision:pipeline",
         "//talOS/vision/field_sim",
         "//talOS/vision/playback",
-        "@opencv//:calib3d",
         "@opencv//:core",
         "@opencv//:imgproc",
     ],
@@ -36,6 +49,20 @@ cc_test(
         ":metrics",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "recording_eval_inputs_test",
+    size = "small",
+    srcs = ["recording_eval_inputs_test.cc"],
+    deps = [
+        ":recording_eval_inputs",
+        "//talOS/vision:calibration",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+        "@opencv//:core",
+        "@opencv//:imgproc",
     ],
 )
 

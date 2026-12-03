@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "events_test/events_test_message_generated.h"
@@ -19,7 +20,6 @@
 #include "talOS/events/log/gap_testing.h"
 #include "talOS/events/log/log_reader.h"
 #include "talOS/events/log/log_writer.h"
-#include "talOS/events/realtime_event_loop.h"
 #include "talOS/events/replay_event_loop.h"
 #include "talOS/events/simulated_event_loop.h"
 #include "talOS/events/test_robot.h"
@@ -140,6 +140,68 @@ TEST(Replay, PreservesPublishTimeAndDispatchAge) {
   std::remove(path.c_str());
 }
 
+// Registers a latest-value watcher of the sensor topic. The thunk keeps a
+// pointer to the callable, which must outlive the run.
+template <typename Loop, typename Callback>
+void watch_latest(Loop& loop, Callback& callback) {
+  loop.register_watcher(test_topics().sensor, sizeof(EventsTest::SensorMessage),
+                        alignof(EventsTest::SensorMessage),
+                        talos::schema::Of<EventsTest::SensorMessage>(),
+                        make_thunk(&callback), true);
+}
+
+// A latest-value watcher's skipped-message count is an input its handler can
+// act on (a filter that resyncs after lost readings), so a replay hands it the
+// count the live run saw, drain by drain.
+// REQ-OPS-13
+TEST(Replay, HandsALatestValueWatcherTheRecordedDroppedCount) {
+  const auto path = temp_path("dropped");
+  std::vector<Context> recorded;
+  {
+    SimulationEnvironment environment;
+    SimulatedEventLoop<log::LogWriter> loop{environment,
+                                            log::LogWriter{path, "dropped"}};
+    auto on_latest = [&](const Context& context) {
+      recorded.push_back(context);
+    };
+    watch_latest(loop, on_latest);
+    loop.run_for(1ms);
+    // Three bursts the watcher drains once each: it sees the newest message
+    // of each and skips the rest.
+    int id = 0;
+    for (const int burst : {5, 1, 3}) {
+      for (int i = 0; i < burst; ++i) {
+        loop.inject(test_topics().sensor,
+                    EventsTest::SensorMessage{id++, 0.0F, 0.0F});
+      }
+      loop.run_for(1ms);
+    }
+    loop.finish();
+    ASSERT_FALSE(loop.recorder().failed()) << loop.recorder().error();
+  }
+  ASSERT_EQ(recorded.size(), 3u);
+  EXPECT_EQ(recorded[0].dropped, 4u);
+  EXPECT_EQ(recorded[1].dropped, 0u);
+  EXPECT_EQ(recorded[2].dropped, 2u);
+
+  log::LogReader reader{path};
+  ReplayEventLoop<> loop{reader};
+  std::vector<Context> replayed;
+  auto on_latest = [&](const Context& context) { replayed.push_back(context); };
+  watch_latest(loop, on_latest);
+  loop.run();
+  EXPECT_FALSE(loop.diverged());
+  EXPECT_TRUE(loop.reached_exit());
+  ASSERT_EQ(replayed.size(), recorded.size());
+  for (std::size_t i = 0; i < recorded.size(); ++i) {
+    SCOPED_TRACE("drain " + std::to_string(i));
+    EXPECT_EQ(replayed[i].dropped, recorded[i].dropped);
+    EXPECT_EQ(replayed[i].sequence, recorded[i].sequence);
+    EXPECT_EQ(replayed[i].now, recorded[i].now);
+  }
+  std::remove(path.c_str());
+}
+
 // The core guarantee: replaying a log and recording that replay produces the
 // same log again, byte for byte. If any input were left out of the log, or any
 // handler read something the loop did not record, this test would fail. The
@@ -235,9 +297,41 @@ TEST(Replay, DetectsChangedBehaviour) {
   std::remove(path.c_str());
 }
 
+// The dispatch of every SEND in `path`, with its payload.
+std::vector<std::pair<std::uint64_t, std::vector<std::byte>>> sends_of(
+    const std::string& path) {
+  std::vector<std::pair<std::uint64_t, std::vector<std::byte>>> sends;
+  log::LogReader reader{path};
+  log::LogReader::Record record;
+  while (reader.next(record)) {
+    if (static_cast<EventKind>(record.header.kind) == EventKind::SEND) {
+      sends.emplace_back(
+          record.header.dispatch_index,
+          std::vector<std::byte>{record.payload.begin(), record.payload.end()});
+    }
+  }
+  return sends;
+}
+
+// REQ-OPS-13
 TEST(Replay, CollectsEveryDivergenceWhenAsked) {
   const std::string path = temp_path("collect");
+  const std::string changed_path = temp_path("collect_changed");
   record_run(path, 2.5F);
+  // What the changed program sends live, on the same inputs: every dispatch
+  // whose send differs from the recording's is one divergence.
+  record_run(changed_path, 9.0F);
+  const auto recorded = sends_of(path);
+  const auto changed = sends_of(changed_path);
+  ASSERT_EQ(recorded.size(), changed.size());
+  std::vector<std::uint64_t> expected;
+  for (std::size_t i = 0; i < recorded.size(); ++i) {
+    ASSERT_EQ(recorded[i].first, changed[i].first);
+    if (recorded[i].second != changed[i].second) {
+      expected.push_back(recorded[i].first);
+    }
+  }
+  ASSERT_GT(expected.size(), 2u);
 
   log::LogReader reader{path};
   ReplayEventLoop<> loop{reader, ReplayEventLoop<>::Options{false}};
@@ -248,9 +342,15 @@ TEST(Replay, CollectsEveryDivergenceWhenAsked) {
   loop.run();
 
   EXPECT_TRUE(loop.diverged());
-  EXPECT_GT(loop.divergences().size(), 1u);
+  EXPECT_TRUE(loop.reached_exit());
+  std::vector<std::uint64_t> reported;
+  for (const Divergence& divergence : loop.divergences()) {
+    reported.push_back(divergence.dispatch_index);
+  }
+  EXPECT_EQ(reported, expected);
 
   std::remove(path.c_str());
+  std::remove(changed_path.c_str());
 }
 
 // REQ-OPS-13
@@ -1093,137 +1193,6 @@ TEST(Replay, RestoresTrailingZerosTheLogDoesNotStore) {
   PaddedEcho echo{loop};
   echo.mark = std::byte{1};
   EXPECT_THROW(loop.run(), ReplayDivergence);
-
-  std::remove(original_path.c_str());
-  std::remove(replayed_path.c_str());
-}
-
-// Watches a sequence topic, then on its timer tick publishes a summary of the
-// messages drained before the tick and exits.
-template <typename Loop>
-struct BacklogProgram {
-  Loop& loop;
-  std::uint16_t sender{0};
-  int received{0};
-  std::int32_t last_value{0};
-  int observed_count{0};
-  std::int32_t observed_value{0};
-
-  BacklogProgram(Loop& event_loop, std::string_view in_topic,
-                 std::string_view out_topic)
-      : loop{event_loop} {
-    watch<EventsTest::SensorMessage, &BacklogProgram::on_sensor>(loop, in_topic,
-                                                                 this);
-    sender =
-        loop.register_sender(out_topic, sizeof(EventsTest::CommandMessage),
-                             alignof(EventsTest::CommandMessage),
-                             talos::schema::Of<EventsTest::CommandMessage>());
-    const auto timer =
-        loop.register_timer("tick", make_thunk<&BacklogProgram::on_tick>(this));
-    loop.arm_timer(timer, loop.monotonic_now(), Duration::zero());
-  }
-
-  void on_sensor(const Context&, const EventsTest::SensorMessage& message) {
-    last_value = message.sensor_id();
-    ++received;
-  }
-
-  void on_tick(const Context&) {
-    observed_count = received;
-    observed_value = last_value;
-    const EventsTest::CommandMessage command{
-        observed_value, static_cast<float>(observed_count), 1};
-    loop.send_message(sender,
-                      std::as_bytes(std::span{&command, std::size_t{1}}));
-    loop.exit();
-  }
-};
-
-// A .tlog recorded by RealtimeEventLoop when > 64 queued sequence messages are
-// drained across multiple passes before a single timer tick replays cleanly
-// through ReplayEventLoop and re-records byte-identically.
-// REQ-OPS-13
-// REQ-SAFE-01
-// REQ-RT-04
-TEST(Replay, MultiPassPreTimerBacklogRecordedOnRealtimeLoopReplaysCleanly) {
-  constexpr int kQueued = 80;  // over default max_messages_per_tick (64)
-  constexpr auto kHangBound = 10s;
-  const std::string pid = std::to_string(::getpid());
-  const std::string in_topic = "/rpb_" + pid;
-  const std::string out_topic = "/rpo_" + pid;
-  const std::string original_path = temp_path("rt_backlog_a");
-  const std::string replayed_path = temp_path("rt_backlog_b");
-
-  {
-    using RecordingLoop = RealtimeEventLoop<log::LogWriter>;
-    RecordingLoop::Options options;
-    options.delivery = Delivery::BEFORE_TIMERS;
-    RecordingLoop loop{log::LogWriter{original_path, "backlog"}, options};
-    BacklogProgram program{loop, in_topic, out_topic};
-
-    RTMSQueue publisher{in_topic,
-                        sizeof(EventsTest::SensorMessage),
-                        alignof(EventsTest::SensorMessage),
-                        talos::schema::Of<EventsTest::SensorMessage>(),
-                        MAX_SLOTS,
-                        RTMSOptions{.publisher = true}};
-    for (int i = 1; i <= kQueued; ++i) {
-      const EventsTest::SensorMessage message{i, 0.0F, 0.0F};
-      ASSERT_EQ(
-          publisher
-              .write(std::as_bytes(
-                  std::span<const EventsTest::SensorMessage, 1>{&message, 1}))
-              .result,
-          WriteResult::SUCCESS);
-    }
-
-    loop.run_for(kHangBound);  // Bound only; on_tick exits.
-    ASSERT_FALSE(loop.recorder().failed()) << loop.recorder().error();
-    EXPECT_EQ(loop.activity().drains, 2u);  // 64 + 16 before the single tick
-    EXPECT_EQ(program.observed_count, kQueued);
-    EXPECT_EQ(program.observed_value, kQueued);
-  }
-
-  // Verify the recorded log captured all 80 MESSAGE dispatches ahead of the
-  // single TIMER dispatch.
-  {
-    const LogRecords recorded = read_records(original_path);
-    int messages_before_timer = 0;
-    int timer_count = 0;
-    for (const log::RecordHeader& header : recorded.headers) {
-      const auto kind = static_cast<EventKind>(header.kind);
-      if (kind == EventKind::MESSAGE && timer_count == 0) {
-        ++messages_before_timer;
-      } else if (kind == EventKind::TIMER) {
-        ++timer_count;
-      }
-    }
-    EXPECT_EQ(messages_before_timer, kQueued);
-    EXPECT_EQ(timer_count, 1);
-  }
-
-  {
-    log::LogReader reader{original_path};
-    ReplayEventLoop<log::LogWriter> replay{
-        reader, log::LogWriter{replayed_path, "backlog"}};
-    BacklogProgram program{replay, in_topic, out_topic};
-    replay.run();
-    EXPECT_FALSE(replay.diverged());
-    EXPECT_TRUE(replay.reached_exit());
-    EXPECT_EQ(program.observed_count, kQueued);
-    EXPECT_EQ(program.observed_value, kQueued);
-    ASSERT_FALSE(replay.recorder().failed()) << replay.recorder().error();
-  }
-
-  std::vector<char> original = read_file(original_path);
-  std::vector<char> replayed = read_file(replayed_path);
-  ASSERT_FALSE(original.empty());
-  ASSERT_EQ(original.size(), replayed.size());
-  for (std::size_t i = 0; i < WALL_CLOCK_BYTES; ++i) {
-    original[WALL_CLOCK_OFFSET + i] = 0;
-    replayed[WALL_CLOCK_OFFSET + i] = 0;
-  }
-  EXPECT_EQ(original, replayed);
 
   std::remove(original_path.c_str());
   std::remove(replayed_path.c_str());

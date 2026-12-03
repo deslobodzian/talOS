@@ -3,8 +3,13 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstdint>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <vector>
+
+#include "talOS/hardware/gateway.h"
 
 namespace talos::simulation {
 namespace {
@@ -54,6 +59,158 @@ TEST(Schedules, FaultIntervalsUseExistingHooksAndRestoreOnTheirEnd) {
   EXPECT_FALSE(backend.PollDeviceResets(resets));
   auto unknown = ParseFaults("0:1:motor_disconnect:missing");
   EXPECT_THROW(ResolveFaults(unknown, config), std::invalid_argument);
+}
+
+// REQ-DEV-05: a fault acts on the device its entry names and on no other.
+// The named devices are the middle of three motors and of three sensors, so
+// a resolver that took the first or last device, or matched off by one,
+// faults a device the schedule never named; an unknown name is refused,
+// naming it.
+TEST(Schedules, FaultActsOnTheNamedDeviceOnlyAmongSeveral) {
+  talos::hardware::Config config;
+  config.motors.push_back({.id = 1, .name = "arm", .can_id = 1});
+  config.motors.push_back({.id = 2, .name = "drive", .can_id = 2});
+  config.motors.push_back({.id = 3, .name = "steer", .can_id = 3});
+  config.sensors.push_back({.id = 4, .name = "absolute", .can_id = 4});
+  config.sensors.push_back({.id = 5, .name = "encoder", .can_id = 5});
+  config.sensors.push_back({.id = 6, .name = "wrist", .can_id = 6});
+  talos::hardware::sim::PhysicsSimBackend backend;
+  ASSERT_TRUE(backend.Configure(config));
+  const std::array<talos::hardware::MotorRequest, 3> request{{
+      {1, talos::hardware::Mode::kVoltage, 0, 6, 0},
+      {2, talos::hardware::Mode::kVoltage, 0, 6, 0},
+      {3, talos::hardware::Mode::kVoltage, 0, 6, 0},
+  }};
+  ASSERT_TRUE(backend.Apply(request));
+  auto events = ParseFaults(
+      "1:2:motor_disconnect:drive|1:2:sensor_disconnect:encoder|"
+      "3:4:freeze:drive|5:6:forward_limit:drive|7:8:reset:drive|"
+      "9:10:reset:encoder");
+  ResolveFaults(events, config);
+  talos::hardware::State state;
+  std::vector<uint16_t> resets;
+
+  // Disconnects: only the named motor and sensor read invalid.
+  ApplyFaults(events, 1, backend);
+  ASSERT_TRUE(backend.Read(state));
+  EXPECT_TRUE(state.motors[0].valid);
+  EXPECT_FALSE(state.motors[1].valid);
+  EXPECT_TRUE(state.motors[2].valid);
+  EXPECT_TRUE(state.sensors[0].valid);
+  EXPECT_FALSE(state.sensors[1].valid);
+  EXPECT_TRUE(state.sensors[2].valid);
+
+  // Freeze: the named motor's sample is held while the others move on.
+  ApplyFaults(events, 2, backend);
+  ASSERT_TRUE(backend.Read(state));
+  ApplyFaults(events, 3, backend);
+  backend.Step(0.1);
+  talos::hardware::State held = state;
+  ASSERT_TRUE(backend.Read(state));
+  EXPECT_NE(state.motors[0].velocity_rps, held.motors[0].velocity_rps);
+  EXPECT_EQ(state.motors[1], held.motors[1]);
+  EXPECT_NE(state.motors[2].velocity_rps, held.motors[2].velocity_rps);
+
+  // Limit switch: only the named motor reports it and stops driving.
+  ApplyFaults(events, 5, backend);
+  backend.Step(0.01);
+  ASSERT_TRUE(backend.Read(state));
+  EXPECT_EQ(state.motors[0].fault_flags, 0u);
+  EXPECT_EQ(state.motors[1].fault_flags,
+            talos::hardware::kMotorForwardHardLimitFlag);
+  EXPECT_EQ(state.motors[2].fault_flags, 0u);
+  EXPECT_GT(backend.applied_voltage(0), 0);
+  EXPECT_DOUBLE_EQ(backend.applied_voltage(1), 0);
+  EXPECT_GT(backend.applied_voltage(2), 0);
+
+  // Resets, of a motor and of a sensor: each resets the named id alone.
+  ApplyFaults(events, 7, backend);
+  ASSERT_TRUE(backend.PollDeviceResets(resets));
+  EXPECT_EQ(resets, std::vector<uint16_t>{2});
+  resets.clear();
+  ApplyFaults(events, 9, backend);
+  ASSERT_TRUE(backend.PollDeviceResets(resets));
+  EXPECT_EQ(resets, std::vector<uint16_t>{5});
+
+  auto unknown = ParseFaults("0:1:motor_disconnect:elbow");
+  try {
+    ResolveFaults(unknown, config);
+    ADD_FAILURE() << "an unknown fault device was accepted";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_NE(std::string(error.what()).find("elbow"), std::string::npos)
+        << error.what();
+  }
+}
+
+// REQ-DEV-05, REQ-DEV-10: a scripted reset of a turning motor is what a
+// TalonFX that browns out or power-cycles does: its output stops, the
+// mechanism does not, and a motor on its own rotor comes back reporting its
+// position from 0 at the reset. Through sim_gateway's gateway, both motors
+// coasting at speed are counted as reset once each and masked until their
+// restore ends; then the rotor-feedback arm reads only the travel since the
+// reset, at the speed it kept, and the wrist on its own CANcoder, which did
+// not reset, reads on in the CANcoder's frame.
+TEST(Schedules, DeviceResetRestartsARotorFrameAndKeepsTheMotion) {
+  talos::hardware::Config config;
+  config.commissioned = true;
+  talos::hardware::MotorConfig arm{.id = 1, .name = "arm", .can_id = 1};
+  arm.bus = "rio";
+  arm.brake = false;
+  talos::hardware::MotorConfig wrist = arm;
+  wrist.id = 2;
+  wrist.name = "wrist";
+  wrist.can_id = 2;
+  wrist.feedback = talos::hardware::Feedback::kRemoteCANcoder;
+  wrist.feedback_sensor_id = 3;
+  config.motors = {arm, wrist};
+  config.sensors.push_back(
+      {.id = 3, .name = "wrist_encoder", .can_id = 3, .bus = "rio"});
+  talos::hardware::sim::PhysicsSimBackend backend;
+  talos::hardware::Gateway gateway(config, backend, 1);
+  uint64_t now_us = 5000;
+  // Spun up through the backend before the gateway's first read (a step
+  // between two of its reads would be a position jump); its disabled tick
+  // makes them neutral, and they coast.
+  const std::array<talos::hardware::MotorRequest, 2> spin{{
+      {1, talos::hardware::Mode::kVoltage, 0, 6, 0},
+      {2, talos::hardware::Mode::kVoltage, 0, 6, 0},
+  }};
+  ASSERT_TRUE(backend.Apply(spin));
+  backend.Step(0.5);
+  gateway.Tick(now_us, false);
+  gateway.Tick(now_us += 5000, false);
+  const talos::hardware::State before = gateway.snapshot();
+  ASSERT_TRUE(before.motors[0].valid);
+  ASSERT_GT(before.motors[0].velocity_rps, 20.0);
+  ASSERT_GT(before.motors[0].position_rot, 5.0);
+
+  auto events = ParseFaults("1:2:reset:arm|1:2:reset:wrist");
+  ResolveFaults(events, config);
+  ApplyFaults(events, 1, backend);
+  gateway.Tick(now_us += 5000, false);
+  const uint64_t reset_us = now_us;
+  EXPECT_EQ(gateway.snapshot().counters.device_reset_count,
+            before.counters.device_reset_count + 2);
+  EXPECT_FALSE(gateway.snapshot().motors[0].valid);
+  EXPECT_FALSE(gateway.snapshot().motors[1].valid);
+  for (int tick = 0; tick < 10 && !gateway.snapshot().motors[0].valid; ++tick) {
+    ApplyFaults(events, 1.0, backend);
+    gateway.Tick(now_us += 5000, false);
+  }
+  const talos::hardware::State after = gateway.snapshot();
+  ASSERT_TRUE(after.motors[0].valid);
+  ASSERT_TRUE(after.motors[1].valid);
+  // Counted once each: the restarted frame is not a second reset.
+  EXPECT_EQ(after.counters.device_reset_count,
+            before.counters.device_reset_count + 2);
+  const double since_reset_s = static_cast<double>(now_us - reset_us) * 1e-6;
+  EXPECT_GT(after.motors[0].velocity_rps, 0.9 * before.motors[0].velocity_rps);
+  EXPECT_GT(after.motors[0].position_rot,
+            0.9 * before.motors[0].velocity_rps * since_reset_s);
+  EXPECT_LE(after.motors[0].position_rot,
+            before.motors[0].velocity_rps * (since_reset_s + 0.005));
+  EXPECT_GT(after.motors[1].velocity_rps, 0.9 * before.motors[1].velocity_rps);
+  EXPECT_GT(after.motors[1].position_rot, before.motors[1].position_rot);
 }
 
 TEST(Schedules, FrozenFeedbackHoldsThenReleasesTheSample) {
@@ -161,6 +318,37 @@ TEST(Schedules, AdjacentFaultsRestoreBeforeActivatingInAnyInputOrder) {
                    talos::hardware::kSimRestingSupplyV);
 }
 
+// REQ-DEV-05: an interval no tick falls inside (shorter than a tick, or
+// spanned by a host stall) still acts, for one tick: the first tick at or
+// after its start applies it, the next restores it. Otherwise a schedule of a
+// 3 ms disconnect at a 5 ms tick acts or not by phase, and a stall skips the
+// fault the schedule names, with nothing said.
+TEST(Schedules, AnIntervalNoTickFallsInsideActsForOneTick) {
+  talos::hardware::Config config;
+  config.motors.push_back({.id = 1, .name = "drive", .can_id = 1});
+  talos::hardware::sim::PhysicsSimBackend backend;
+  ASSERT_TRUE(backend.Configure(config));
+  auto events = ParseFaults(
+      "2:2.003:motor_disconnect:drive|2:2.003:supply_voltage:all:6|"
+      "2:2.065:udp_blackout:bridge");
+  ResolveFaults(events, config);
+  talos::hardware::State state;
+  EXPECT_FALSE(ApplyFaults(events, 1.999, backend));
+  ASSERT_TRUE(backend.Read(state));
+  // The next tick is past every interval's end: a sub-tick interval, and a
+  // 65 ms blackout a 105 ms stall spans.
+  EXPECT_TRUE(ApplyFaults(events, 2.104, backend));
+  ASSERT_FALSE(backend.Read(state));
+  EXPECT_FALSE(state.motors[0].valid);
+  EXPECT_DOUBLE_EQ(backend.supply_voltage(), 6);
+  EXPECT_FALSE(ApplyFaults(events, 2.109, backend));
+  ASSERT_TRUE(backend.Read(state));
+  EXPECT_TRUE(state.motors[0].valid);
+  EXPECT_DOUBLE_EQ(backend.supply_voltage(),
+                   talos::hardware::kSimRestingSupplyV);
+  for (const auto& event : events) EXPECT_TRUE(event.finished);
+}
+
 // REQ-DEV-05: non-finite elapsed_s must fail closed rather than firing every
 // future reset fault, overflowed numbers map to invalid_argument, and an
 // ambiguous motor/sensor fault target is refused.
@@ -242,6 +430,44 @@ TEST(Schedules, SupplyVoltageFaultRestoresConfiguredBatteryModel) {
   // Unloaded after Neutral(): returns to configured resting 12.4 V, not 12.8 V.
   backend.Neutral();
   EXPECT_NEAR(backend.supply_voltage(), kRestingV, 1e-9);
+}
+
+// REQ-DEV-05, REQ-DEV-10: a supply_voltage fault below the brownout voltage
+// reports brownout, as the RoboRIO's IsBrownedOut() does below its
+// threshold, and one at it does not; the threshold judged is the battery
+// model's (6.75 V by default, [simulation.battery] brownout_voltage_v when
+// set), and the flag clears with the fault.
+TEST(Schedules, SupplyVoltageFaultBelowTheBrownoutVoltageReportsBrownout) {
+  struct Case {
+    const char* fault;
+    double brownout_voltage_v;
+    bool browned_out;
+  };
+  for (const Case& c : {Case{"1:2:supply_voltage:all:6.75", 0.0, false},
+                        Case{"1:2:supply_voltage:all:6.74", 0.0, true},
+                        Case{"1:2:supply_voltage:all:5", 0.0, true},
+                        Case{"1:2:supply_voltage:all:8", 8.0, false},
+                        Case{"1:2:supply_voltage:all:7.99", 8.0, true}}) {
+    SCOPED_TRACE(c.fault);
+    talos::hardware::Config config;
+    config.motors.push_back({.id = 1, .name = "drive", .can_id = 1});
+    talos::hardware::sim::PhysicsSimBackend backend;
+    if (c.brownout_voltage_v > 0.0) {
+      backend.SetBatteryModel({.brownout_voltage_v = c.brownout_voltage_v});
+    }
+    ASSERT_TRUE(backend.Configure(config));
+    auto events = ParseFaults(c.fault);
+    ResolveFaults(events, config);
+    talos::hardware::State state;
+    ApplyFaults(events, 1.0, backend);
+    state.sample_time_us = 5000;
+    ASSERT_TRUE(backend.Read(state));
+    EXPECT_EQ(state.health.brownout, c.browned_out);
+    ApplyFaults(events, 2.0, backend);
+    state.sample_time_us = 10000;
+    ASSERT_TRUE(backend.Read(state));
+    EXPECT_FALSE(state.health.brownout);
+  }
 }
 
 }  // namespace

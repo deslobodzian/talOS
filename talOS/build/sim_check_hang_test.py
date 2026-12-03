@@ -13,7 +13,7 @@ both children running.
 RunningInSessionTest is a unit test of the /proc stat reading that listing
 uses, and FailureArtifactsTest verifies that check() preserves launch.log and
 the session directory in TEST_UNDECLARED_OUTPUTS_DIR on failure without
-writing there on pass (docs/TESTING.md §8.2, REQ-DEV-25).
+writing there on pass (docs/TESTING.md §8.2).
 """
 
 import json
@@ -81,7 +81,6 @@ class SimCheckHangTest(unittest.TestCase):
         self.assertEqual(sim_check.session_processes(launch.sid), set(),
                          f"left running of {sorted(pids)}")
 
-    # REQ-DEV-30
     def test_a_check_that_raises_leaves_no_process(self):
         # The launch has no duration of its own that would end it: whatever
         # goes wrong while the check waits, leaving the `with` stops it.
@@ -118,7 +117,7 @@ def stat_line(state, sid, comm=b"python3"):
 
 
 class RunningInSessionTest(unittest.TestCase):
-    # REQ-DEV-30: a process the reaper has taken but the kernel has not yet
+    # A process the reaper has taken but the kernel has not yet
     # removed reads `X` (EXIT_DEAD); counting it left a reaped orphan
     # "left running" in the sandbox's pid namespace.
     def test_an_exited_process_is_not_running(self):
@@ -127,7 +126,6 @@ class RunningInSessionTest(unittest.TestCase):
                 self.assertFalse(
                     sim_check.running_in_session(stat_line(state, 18), 18))
 
-    # REQ-DEV-30
     def test_a_live_process_of_the_session_is_running(self):
         for state in (b"R", b"S", b"D", b"T", b"t", b"I"):
             with self.subTest(state=state):
@@ -136,13 +134,13 @@ class RunningInSessionTest(unittest.TestCase):
         self.assertFalse(
             sim_check.running_in_session(stat_line(b"R", 17), 18))
 
-    # REQ-DEV-30: comm is the executable's name, which may hold anything.
+    # comm is the executable's name, which may hold anything.
     def test_a_comm_with_spaces_and_parentheses_parses(self):
         stat = stat_line(b"S", 18, comm=b"a) b (c) 7 8 9")
         self.assertTrue(sim_check.running_in_session(stat, 18))
         self.assertFalse(sim_check.running_in_session(stat, 9))
 
-    # REQ-DEV-30: empty or truncated /proc/<pid>/stat bytes from a concurrently
+    # Empty or truncated /proc/<pid>/stat bytes from a concurrently
     # exiting process return False instead of raising and aborting SIGKILL
     # cleanup in Launch.finish().
     def test_truncated_or_malformed_stat_returns_false(self):
@@ -246,7 +244,6 @@ class FailureArtifactsTest(unittest.TestCase):
         self.passing_sim = _write_executable(
             self._work.name, "passing_sim.py", PASSING_SIM_STUB)
 
-    # REQ-DEV-25, REQ-DEV-30
     def test_check_preserves_launch_log_and_session_dir_on_failure(self):
         outputs_dir = os.path.join(self._work.name, "undeclared_outputs")
         os.makedirs(outputs_dir)
@@ -282,7 +279,6 @@ class FailureArtifactsTest(unittest.TestCase):
             self.assertTrue(os.path.isfile(
                 os.path.join(second_dir, "launch.log")))
 
-    # REQ-DEV-25, REQ-DEV-30
     def test_check_skips_undeclared_outputs_on_pass(self):
         outputs_dir = os.path.join(self._work.name, "undeclared_outputs_pass")
         os.makedirs(outputs_dir)
@@ -294,7 +290,6 @@ class FailureArtifactsTest(unittest.TestCase):
         self.assertEqual(problems, [], diagnostics)
         self.assertEqual(os.listdir(outputs_dir), [])
 
-    # REQ-DEV-25
     def test_unwritable_outputs_dir_does_not_mask_check_failure(self):
         blocker = os.path.join(self._work.name, "not_a_directory")
         with open(blocker, "w", encoding="utf-8") as f:

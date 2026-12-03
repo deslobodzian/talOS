@@ -157,7 +157,7 @@ TEST(HardwareNodeTest, OnlySimulationForcesCommissioning) {
 // node's wakes to the bridge fail, the bridge reads it only on passes
 // something else starts, and its subsystem merges at a fraction of its rate.
 // Each such skip counts in that subsystem's request row of the bridge's
-// registry row, which the launcher and Studio read (TODO.md RT-7).
+// registry row, which the launcher and Studio read.
 // REQ-RT-20, REQ-OPS-18
 TEST(HardwareNodeTest, ARequestPassedOverBetweenTwoReadsIsCounted) {
   auto cfg = config::ParseRobotConfigString(kTrustToml);
@@ -207,6 +207,8 @@ TEST(HardwareNodeTest, ARequestPassedOverBetweenTwoReadsIsCounted) {
   EXPECT_EQ(bridge->delivery_loss().requests_skipped, 1u);
 }
 
+// REQ-OPS-20: /hw/status carries the gateway's counters, the motor fault
+// mask (a current limiter acting is no fault) and the limit masks.
 TEST(HardwareNodeTest, ReportsLatestGatewayHealthAndConfiguredMotorFaults) {
   auto cfg = config::ParseRobotConfigString(kTrustToml);
   Link link;
@@ -221,7 +223,7 @@ TEST(HardwareNodeTest, ReportsLatestGatewayHealthAndConfiguredMotorFaults) {
   state.motors[0].fault_flags = 5;
   state.motors[1].id = cfg.hardware.motors[0].id;
   state.motors[1].valid = true;
-  // REQ-OPS-20: the gateway's counters, each its own value so a swap shows.
+  // The gateway's counters, each its own value so a swap shows.
   state.counters = {.rejected_command_count = 7,
                     .neutralized_motor_count = 5,
                     .apply_failure_count = 3,
@@ -250,9 +252,9 @@ TEST(HardwareNodeTest, ReportsLatestGatewayHealthAndConfiguredMotorFaults) {
   EXPECT_EQ(node.Status(1002000).motor_fault_mask(), 0u);
   EXPECT_EQ(node.Status(1002000).motor_forward_limit_mask(), 2u);
   EXPECT_EQ(node.Status(1002000).motor_reverse_limit_mask(), 2u);
-  // REQ-OPS-20: the supply or stator current limiter engaging (FaultField
-  // bits 8 and 9), as it does for a few milliseconds on any hard acceleration,
-  // is the limit working as configured, not a fault; with a real fault bit
+  // The supply or stator current limiter engaging (FaultField bits 8 and
+  // 9), as it does for a few milliseconds on any hard acceleration, is the
+  // limit working as configured, not a fault; with a real fault bit
   // beside it the motor is faulted.
   state.motors[0].fault_flags = (1u << 8) | (1u << 9);
   state.sample_time_us++;
@@ -281,10 +283,11 @@ TEST(HardwareNodeTest, ReportsLatestGatewayHealthAndConfiguredMotorFaults) {
 }
 
 // The RoboRIO's States each report one CAN bus, in turn; over the real link
-// /hw/status carries every configured bus's slot with the figures its last
-// report read, and alert_warning_can_bus_unread while one of them fails.
+// /hw/status carries each configured bus in the slot its State named, with
+// that report's reading. What the table keeps and alerts on is
+// CanBusTable's (talOS/hardware/can_buses_test.cc).
 // REQ-OPS-20
-TEST(HardwareNodeTest, PublishesEachCanBusSlotAndAlertsOnAFailingBus) {
+TEST(HardwareNodeTest, PublishesEachCanBusSlotFromTheStateThatReportedIt) {
   auto cfg = config::ParseRobotConfigString(kTrustToml);
   cfg.hardware.motors[1].bus = "Shooter";  // Slots: 0 "rio", 1 "Shooter".
   Link link;
@@ -304,18 +307,11 @@ TEST(HardwareNodeTest, PublishesEachCanBusSlotAndAlertsOnAFailingBus) {
 
   const auto status = node.Status(1'005'000);
   EXPECT_EQ(status.can_bus_count(), 2);
-  const auto& rio = *status.can_buses()->Get(0);
-  EXPECT_EQ(rio.read_state(), bridge::CanBusReadState::OK);
-  EXPECT_FLOAT_EQ(rio.utilization_frac(), 0.04F);
+  EXPECT_EQ(status.can_buses()->Get(0)->read_state(),
+            bridge::CanBusReadState::OK);
   const auto& shooter = *status.can_buses()->Get(1);
   EXPECT_EQ(shooter.read_state(), bridge::CanBusReadState::FAILED);
-  EXPECT_FLOAT_EQ(shooter.utilization_frac(), 0.16F);
   EXPECT_EQ(shooter.bus_off_count(), 2u);
-  EXPECT_EQ(shooter.transmit_buffer_full_count(), 5u);
-  EXPECT_EQ(shooter.receive_error_count(), 96);
-  EXPECT_EQ(shooter.transmit_error_count(), 130);
-  EXPECT_EQ(shooter.read_failure_count(), 3u);
-  EXPECT_TRUE(status.alert_warning_can_bus_unread());
 }
 
 // A gateway backend that configures as the RoboRIO's does, asynchronously:
@@ -1016,19 +1012,16 @@ TEST(HardwareNodeTest, PublishesBridgeStatus) {
             0b01u);
   EXPECT_EQ(node.Status(1001000).commands_sent_count(), 1u);
 
-  // Every 20 ms of bridge time, not every tick: the last publication was the
-  // first tick at 999000.
-  EXPECT_FALSE(status_sub.read().has_value());
-  node.Tick(1018999);
-  EXPECT_FALSE(status_sub.read().has_value());
-  node.Tick(1019000);
+  // A later publication carries the status of its own tick, not the first
+  // one's. Its cadence is PublishesStatusAt50HzWithConvergedClockOffset's.
+  node.Tick(1020000);
   published = status_sub.read();
   ASSERT_TRUE(published.has_value());
   const bridge::BridgeStatus later = published.value_or(bridge::BridgeStatus{});
-  EXPECT_TRUE(later == node.Status(1019000));
-  // The drivetrain, quiet for 18 ms, is still inside its owner timeout.
+  EXPECT_TRUE(later == node.Status(1020000));
+  // The drivetrain, quiet for 19 ms, is still inside its owner timeout.
   EXPECT_EQ(later.timed_out_mask(), 0u);
-  EXPECT_EQ(later.state_age_us(), 19000u);
+  EXPECT_EQ(later.state_age_us(), 20000u);
   EXPECT_TRUE(later.configured());
 }
 
@@ -1229,6 +1222,68 @@ TEST(HardwareNodeTest, OneLostClockProbeLeavesTheMappingValid) {
       }
     }
   }
+}
+
+// A link that falls silent stops vouching for the clock mapping: once the
+// last exchange is more than its one-second lifetime old on the bridge clock,
+// the next /hw/status says clock_offset_valid false and carries no
+// uncertainty or round trip, though no State has arrived to re-select. A
+// mapping frozen at its last values would read as current through the whole
+// outage (Studio's Valid, session_report's valid fraction and drift fit, and
+// a node's sample_time() for the first State after it).
+// REQ-OPS-20, REQ-CONTRACT-23
+TEST(HardwareNodeTest, ASilentLinksClockMappingExpiresAfterOneSecond) {
+  auto cfg = talos::config::ParseRobotConfigString(kTrustToml);
+  Link link;
+  ASSERT_TRUE(link.Open(cfg));
+  HardwareNode& node = link.node.value();
+  protocol::RuntimeUdpPeer& gateway = link.gateway;
+  ipc::Subscriber<bridge::BridgeStatus> status_sub{
+      bridge::topics::kStatus,
+      RTMSOptions{OverflowPolicy::OVERWRITE_OLDEST, ReadMode::SEQUENCE}};
+  const auto latest_status = [&status_sub] {
+    std::optional<bridge::BridgeStatus> latest;
+    while (auto status = status_sub.read()) latest = *status;
+    return latest;
+  };
+
+  // One exchange, completed on the 2'006'000 tick, and eight States.
+  node.Tick(2'000'000);
+  const auto probe = NextProbeUs(gateway);
+  ASSERT_TRUE(probe.has_value());
+  auto state = TrustState(NodeConfigId(cfg), 11, 1, 1000);
+  state.flags = 0;
+  state.clock_probe_time_us = *probe;
+  ASSERT_TRUE(InjectState(node, gateway, state, 2'005'000));
+  constexpr uint64_t kExchangeUs = 2'006'000;
+  node.Tick(kExchangeUs);
+  for (uint64_t i = 1; i < 8; ++i) {
+    state.sample_time_us = 1000 + i * 1000;
+    state.clock_probe_time_us = 0;
+    ASSERT_TRUE(InjectState(node, gateway, state, kExchangeUs + i * 1000));
+  }
+
+  // Then nothing from the gateway. The bridge keeps its own duties: a
+  // status every 20 ms, a probe retry every 100 ms, all unanswered.
+  constexpr uint64_t kLastValidUs =
+      kExchangeUs + ClockOffsetEstimator::kExchangeLifetimeUs;
+  uint64_t now_us = 2'020'000;
+  for (; now_us <= kLastValidUs; now_us += 20'000) {
+    node.Tick(now_us);
+    const auto status = latest_status();
+    ASSERT_TRUE(status.has_value()) << "at bridge " << now_us;
+    ASSERT_TRUE(status->clock_offset_valid()) << "at bridge " << now_us;
+    ASSERT_EQ(status->clock_min_round_trip_us(), 6000u);
+  }
+  // The first status past the lifetime (kLastValidUs + 14 ms).
+  ASSERT_GT(now_us, kLastValidUs);
+  node.Tick(now_us);
+  const auto expired = latest_status();
+  ASSERT_TRUE(expired.has_value());
+  EXPECT_FALSE(expired->clock_offset_valid());
+  EXPECT_EQ(expired->clock_offset_uncertainty_us(), 0u);
+  EXPECT_EQ(expired->clock_min_round_trip_us(), 0u);
+  EXPECT_TRUE(expired->alert_error_link_lost());
 }
 
 // REQ-CONTRACT-04
@@ -1645,7 +1700,7 @@ bool NeverCaughtUp(ipc::Subscriber<Packet>& /*subscriber*/) { return false; }
 // writer keeps tearing) holds the loop awake for kMaxIdlePasses passes, then
 // the loop waits for its next duty anyway: it cannot spin. Each request
 // topic whose failed arm the guard stops holding the loop awake counts once
-// in stalled_arms, which reaches the bridge's registry row (TODO.md RT-7),
+// in stalled_arms, which reaches the bridge's registry row,
 // stays stalled across subsequent passes without re-spinning, and arms fresh
 // again once a read returns a request from that topic.
 // REQ-RT-20, REQ-OPS-43
@@ -1702,7 +1757,7 @@ TEST(HardwareNodeTest, AnArmThatNeverCatchesUpCannotSpinTheLoop) {
   EXPECT_EQ(bridge->delivery_loss().stalled_arms, 3u);
 }
 
-// Guards ARCH-5 / RT-7: each request subscriber tracks its own StallGuard via
+// Each request subscriber tracks its own StallGuard via
 // WakeChannelWait::arm_reader, so steady UDP State datagrams arriving on every
 // tick must NOT reset a stalled request subscriber's guard or hide it from
 // stalled_arms.
@@ -1963,6 +2018,87 @@ TEST(HardwareNodeTest, OnlyASendErrorTheSocketKeepsRepeatingReplacesIt) {
   }
 }
 
+// The reopen limit is per outage. A socket that sent again ended its
+// outage, so a second loss 29 ms after the first reopen is replaced on the
+// next pass too, not kReopenRetryUs after the last attempt: that wait would
+// hold every command back for up to 100 ms, the whole command timeout.
+// REQ-RT-22
+TEST(HardwareNodeTest, EachSocketLossIsReplacedOnTheNextPass) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  Link link;
+  ASSERT_TRUE(link.Open(cfg));
+  HardwareNode& node = link.node.value();
+  protocol::RuntimeUdpPeer& gateway = link.gateway;
+  node.set_seams({.send_error = &TakeSendError});
+
+  // The first loss: the probe fails, and the next pass replaces the socket
+  // and sends it.
+  constexpr uint64_t kLostUs = 1'000'000;
+  pending_send_error = EPIPE;
+  node.Tick(kLostUs);
+  ASSERT_EQ(node.udp_fd(), -1);
+  ASSERT_EQ(node.NextDutyUs(kLostUs), kLostUs + 1'000);
+  node.Tick(kLostUs + 1'000);
+  ASSERT_GE(node.udp_fd(), 0);
+  ASSERT_EQ(node.socket_counters().reopens, 1u);
+  const auto probe = NextProbeUs(gateway);
+  ASSERT_EQ(probe, kLostUs + 1'000);
+
+  // The gateway answers it, so the next probe is due 20 ms after it.
+  auto state = TrustState(NodeConfigId(cfg), 11, 1, 1'000);
+  state.clock_probe_time_us = *probe;
+  ASSERT_TRUE(InjectState(node, gateway, state, kLostUs + 2'000));
+
+  // The second loss, on that probe.
+  const uint64_t second_us = kLostUs + 30'000;
+  pending_send_error = EPIPE;
+  node.Tick(second_us);
+  ASSERT_EQ(node.udp_fd(), -1);
+  ASSERT_EQ(node.socket_counters().last_send_error, EPIPE);
+  EXPECT_EQ(node.NextDutyUs(second_us), second_us + 1'000);
+  node.Tick(second_us + 1'000);
+  ASSERT_GE(node.udp_fd(), 0);
+  EXPECT_EQ(node.socket_counters().reopens, 2u);
+  EXPECT_EQ(NextProbeUs(gateway), second_us + 1'000);
+}
+
+int UnreachableRecvError() { return ENETUNREACH; }
+
+// A socket that sends but never hears the gateway has not ended its outage.
+// A router answering every datagram with ICMP net-unreachable lets each new
+// socket's send succeed, then fails its next receive with ENETUNREACH, which
+// replaces it. For one second of 1 ms passes the route is tried at most once
+// per kReopenRetryUs (attempts at +1 ms, +101 ms, ..., +901 ms), and the
+// outage is reported on stderr once, not twice per cycle from the loop.
+// REQ-RT-22
+TEST(HardwareNodeTest, ASocketThatSendsButNeverHearsKeepsTheReopenLimit) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  Link link;
+  ASSERT_TRUE(link.Open(cfg));
+  HardwareNode& node = link.node.value();
+  node.set_seams({.recv_error = &UnreachableRecvError});
+
+  constexpr uint64_t kLostUs = 1'000'000;
+  ::testing::internal::CaptureStderr();
+  for (uint64_t now_us = kLostUs; now_us < kLostUs + 1'000'000;
+       now_us += 1'000) {
+    node.Tick(now_us);
+  }
+  const std::string text = ::testing::internal::GetCapturedStderr();
+  std::size_t lines = 0;
+  for (std::size_t at = text.find("UDP socket to the gateway");
+       at != std::string::npos;
+       at = text.find("UDP socket to the gateway", at + 1)) {
+    ++lines;
+  }
+  // Every send succeeded (the probe and its retries); every receive failed.
+  EXPECT_EQ(node.socket_counters().send_failures, 0u);
+  EXPECT_GE(node.socket_counters().recv_failures, 10u);
+  EXPECT_EQ(node.socket_counters().reopen_attempts, 10u);
+  EXPECT_EQ(node.socket_counters().reopens, 10u);
+  EXPECT_EQ(lines, 1u) << text;
+}
+
 // This process's bridge row's heartbeat in the live registry, which a
 // liveness sample stamps; 0 while it has no row.
 std::int64_t BridgeHeartbeat(const introspect::RegistryReader& reader) {
@@ -2107,6 +2243,49 @@ TEST(HardwareNodeTest, ARunWhoseOwnLogHasAGapExits1) {
   EXPECT_NE(output.find("recording_gaps=1 "), std::string::npos) << output;
   link.node.reset();
   std::filesystem::remove(log_path);
+}
+
+// The bridge's loop picks the highest tier itself, above every control
+// node, and Run() reports it in the bridge's registry row whether or not
+// the OS was asked for it (TALOS_REALTIME=0 keeps this test process
+// ordinary). A bridge in the control or observer tier would lose its
+// priority over the nodes whose commands it carries.
+// REQ-RT-08
+TEST(HardwareNodeTest, RunReportsTheBridgeLoopTierInItsRow) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  Link link;
+  ASSERT_TRUE(link.Open(cfg));
+  const auto reader = introspect::RegistryReader::open();
+  ASSERT_TRUE(reader.has_value());
+  const char* const previous = std::getenv("TALOS_REALTIME");
+  const std::optional<std::string> saved =
+      previous == nullptr ? std::nullopt : std::optional<std::string>{previous};
+  ::setenv("TALOS_REALTIME", "0", 1);
+  // Stopped before its first wait: Run() reports its tier and returns.
+  process::stop_requested.store(true);
+  ::testing::internal::CaptureStdout();
+  link.node->Run();
+  ::testing::internal::GetCapturedStdout();
+  process::stop_requested.store(false);
+  if (saved) {
+    ::setenv("TALOS_REALTIME", saved->c_str(), 1);
+  } else {
+    ::unsetenv("TALOS_REALTIME");
+  }
+
+  std::optional<process::RealtimeOutcome> realtime;
+  std::uint64_t generation = 0;
+  for (const auto& row : reader->nodes()) {
+    if (row.name != kNodeName ||
+        row.pid != static_cast<std::uint64_t>(getpid()) ||
+        row.generation < generation)
+      continue;
+    generation = row.generation;
+    realtime = row.realtime();
+  }
+  ASSERT_TRUE(realtime.has_value());
+  EXPECT_EQ(realtime->tier, process::LoopTier::kBridge);
+  EXPECT_FALSE(realtime->requested);
 }
 
 // The registry's liveness sample (heartbeat and dispatch count, which the
@@ -2495,7 +2674,7 @@ TEST(HardwareNodeTest, ExitSummaryReportsOwnerTimeoutEpisodes) {
       << output;
 }
 
-// REQ-OPS-20 (TODO.md RT-17, RT-28): /hw/status carries the bridge's UDP
+// REQ-OPS-20 (TODO.md RT-28): /hw/status carries the bridge's UDP
 // socket and incoming State loss counters (socket_send_failures_count,
 // socket_reopens_count, state_sequence_gaps_count, state_decode_failures_count,
 // socket_send_would_block_count).
@@ -2939,7 +3118,7 @@ TEST(HardwareNodeTest, PublishesStatusAt50HzWithConvergedClockOffset) {
   }
 }
 
-// Guards RT-29: a corrupt or spoofed far-future State sample_time_us within an
+// A corrupt or spoofed far-future State sample_time_us within an
 // active boot (including UINT64_MAX) is dropped at the ordering gate (counted
 // in /hw/status clock_ignored_count) without advancing last_sample_time_us_,
 // publishing on /hw/state, refreshing state_age_us, or invalidating active
@@ -3063,7 +3242,7 @@ TEST(HardwareNodeTest, FarFutureStateSampleTimeIsIgnoredWithoutLockingOutBoot) {
   EXPECT_EQ(decoded.sample_time_us, 900'000'000'000ULL);
 }
 
-// Guards RT-29 hardening over loopback UDP:
+// The clock ordering gate over loopback UDP:
 // 1. A delayed buffered State after a >500 s outage never pulls the prompt
 //    anchor backward or locks out the live State immediately behind it.
 // 2. An unseen boot whose initial SO_RCVBUF drain carries only stale frames

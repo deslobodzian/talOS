@@ -120,8 +120,19 @@ class Backend {
 class Gateway {
  public:
   static constexpr uint32_t kConsecutiveApplyFailureLimit = 3;
+  // Each unavailable device has its own restore backoff: a device that
+  // becomes unavailable afresh (a reset, a first send failure, or a
+  // configure or restore leaving it unavailable) starts it at
+  // kRestoreInitialBackoffUs, and each failed restore of it, or repeat send
+  // failure, doubles it up to kRestoreMaxBackoffUs. A restore covers only
+  // the devices whose retry time has come.
   static constexpr uint64_t kRestoreInitialBackoffUs = 250000;
   static constexpr uint64_t kRestoreMaxBackoffUs = 2000000;
+  // A motor's send failure is a repeat (its restore waits out its backoff)
+  // when the motor was isolated for a failed send before, no driving send of
+  // it has gone out since, and its last restore ended less than this long
+  // ago; any other send failure is a first one, restored at once.
+  static constexpr uint64_t kRepeatSendFailureWindowUs = kRestoreMaxBackoffUs;
   // A rotor-feedback motor's valid position steps between samples by at most
   // this rotor speed over their interval plus kPositionJumpSlackUs; a larger
   // step is a reset (PollResets). Twice the fastest TalonFX motor's free
@@ -146,9 +157,15 @@ class Gateway {
   // only: nothing in the gateway or the bridge acts on it.
   void SetBuild(const GatewayBuild& build) { state_.build = build; }
   // Replaces the active hardware configuration. Safe-reconfiguration rules:
-  // - Changed configurations require disabled operation.
-  // - Identical pushes succeed even while enabled without device traffic or
-  //   an epoch change, and clear the apply-failure latch.
+  // - Changed configurations require disabled operation and no device
+  //   restore in progress.
+  // - Identical pushes succeed even while enabled (unless faulted) or while a
+  //   device restore runs, without device traffic or an epoch change, and
+  //   clear the fault: the apply-failure latch, and a refused change's
+  //   configuration fault (the configuration pushed again is still in
+  //   force).
+  // - A refused (invalid) or failed change raises a hardware fault that no
+  //   enable clears: only a configuration in force again does.
   // - Neutralizes outputs via Backend::Neutral() BEFORE Backend::Configure()
   //   so no stale setpoint survives a device change; a successful change
   //   invalidates outstanding commands by advancing the epoch.
@@ -160,7 +177,9 @@ class Gateway {
   // genuine disabled-side change blocks.
   bool Reconfigure(const Config& config);
   // Nonblocking configuration path used by Endpoint. Completion is polled on
-  // Tick; no backend reads or writes race device construction.
+  // Tick; no backend reads or writes race device construction. It refuses
+  // an invalid configuration without a fault; a configure that fails raises
+  // Reconfigure's configuration fault.
   bool BeginReconfigure(const Config& config);
   bool configuring() const { return configuring_; }
   void Tick(uint64_t now_us, bool driver_station_enabled);
@@ -175,10 +194,16 @@ class Gateway {
   // (ApplyFailedDevices) isolates only that motor's chain and the command is
   // still accepted, unless the isolation leaves no valid sample, which is
   // total loss: Accept then returns false. Global apply failures
-  // (Apply/ApplyOutputs false, or every motor failing) invalidate commands and
+  // (Apply/ApplyOutputs false, every motor failing, or a failed motor the
+  // unavailable set cannot hold: IsolateFailedMotors) invalidate commands and
   // retry until the consecutive limit; re-enabling or any successful
-  // Reconfigure clears the apply-failure latch.
+  // Reconfigure clears the apply-failure latch; re-enabling clears no other
+  // fault (a failed configuration's: Reconfigure).
   bool Accept(const Command& command, uint64_t sequence, uint64_t now_us);
+  // A command frame whose payload Decode refused (Endpoint::Tick): counted in
+  // rejected_command_count like a command Accept refuses; nothing else
+  // changes, so the command in force keeps its own expiry.
+  void CountUndecodableCommand() { ++state_.counters.rejected_command_count; }
   // The State to publish. Every invalid motor or CAN-sensor sample carries
   // zero measurements (MarkInvalid), and no floating field is non-finite
   // (ReplaceNonFinite); while unconfigured (configuring, or the last configure
@@ -250,30 +275,66 @@ class Gateway {
   void PollResets();
   void FindPositionJumps(std::vector<uint16_t>& reset_ids);
   bool DeviceUnavailable(uint16_t id) const;
+  struct RestoreTimer;
+  RestoreTimer& RestoreTimerOf(uint16_t id);
+  // Adds `id` to the unavailable set afresh: its restore may start at
+  // `retry_at_us`, and its backoff starts over.
+  void MarkUnavailable(uint16_t id, uint64_t retry_at_us);
   // Marks motor `i`'s sample in this tick's State invalid and drops its
   // position reference.
   void MaskMotor(std::size_t i);
   void MaskUnavailable();
   // MotorMayDrive (gate.h) in this tick's State.
   bool MayDrive(std::size_t i) const;
+  // A global apply failure: counted, a fault at the consecutive limit, and
+  // every output neutral (Invalidate).
+  void FailApply();
+  // Sends neutral to every motor that may not drive while a command is in
+  // force, isolating each motor that fails that send, in at most one pass
+  // more than the motor count.
   void NeutralUnavailable();
   bool ApplyMotors(std::span<const MotorRequest> requests);
+  // Adds each configured motor whose last send failed (ApplyFailedDevices)
+  // to unavailable_, and returns whether it added one. A failed motor it
+  // cannot add is a global apply failure (FailApply).
   bool IsolateFailedMotors();
   void CommitConfiguration(const Config& config);
   Config config_;
   Backend& backend_;
   State state_{};
-  bool configured_{false}, enabled_{false}, active_{false}, fault_{false};
+  // A hardware fault has two causes, each kept on its own so that clearing
+  // one never clears the other: the last configuration failed (refused as
+  // invalid, or its Configure failed), and kConsecutiveApplyFailureLimit
+  // consecutive global apply failures under the configuration in force.
+  bool faulted() const {
+    return configuration_fault_ ||
+           consecutive_apply_failures_ >= kConsecutiveApplyFailureLimit;
+  }
+  bool configured_{false}, enabled_{false}, active_{false};
+  bool configuration_fault_{false};
   bool have_sequence_{false};
   bool healthy_{false};
   bool restoring_{false};
-  bool restore_waiting_{false};
-  bool unattempted_restore_{false};
-  uint64_t restore_retry_at_{};
   bool configuring_{false};
   Config pending_config_;
   FixedVector<uint16_t, kMaxMotors + kMaxSensors> unavailable_;
   FixedVector<uint16_t, kMaxMotors + kMaxSensors> restoring_ids_;
+  // Motors isolated for a failed send (IsolateFailedMotors) with no driving
+  // send of them out since: one that fails again less than
+  // kRepeatSendFailureWindowUs after its last restore's end waits out its
+  // restore backoff before its next restore.
+  FixedVector<uint16_t, kMaxMotors> send_failed_;
+  // One device's restore schedule: when its next restore may start, the
+  // delay after that one if it leaves the device unavailable, and when its
+  // last restore ended.
+  struct RestoreTimer {
+    uint64_t retry_at_us{};
+    uint64_t backoff_us{kRestoreInitialBackoffUs};
+    uint64_t restored_at_us{};
+  };
+  // By configuration slot (motors, then CAN sensors), and one slot shared by
+  // any id the configuration does not name (RestoreTimerOf).
+  std::array<RestoreTimer, kMaxMotors + kMaxSensors + 1> restore_timers_{};
   std::array<MotorRequest, kMaxMotors> last_requests_{};
   // Per motor, the earliest observation time a command may drive it on: one
   // past the last State in which it could not drive (MayDrive false), the
@@ -293,8 +354,8 @@ class Gateway {
   };
   std::array<PositionReference, kMaxMotors> position_reference_{};
   uint64_t (*clock_)() = nullptr;
+  uint64_t tick_us_{};  // This tick's `now`, before its Backend::Read began.
   uint64_t read_us_{};  // When this tick's Backend::Read returned.
-  uint64_t restore_backoff_us_{kRestoreInitialBackoffUs};
   uint32_t restore_attempt_count_{};
   uint32_t consecutive_apply_failures_{};
   uint64_t accepted_at_{}, observed_at_{};

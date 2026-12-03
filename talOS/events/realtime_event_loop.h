@@ -106,7 +106,7 @@ class RealtimeEventLoop
   };
 
   // What the loop's wake channel lost so far, safe to read from any thread
-  // once the run has started (the registry reporter samples it; RT-7):
+  // once the run has started (the registry reporter samples it):
   // notifications this loop's senders failed to send for a reason other than
   // a gone receiver (RTMSQueue::wake_failures(), summed over its senders),
   // and Activity's stalled_arms and wake_fallbacks. Each should stay 0; a
@@ -219,7 +219,9 @@ class RealtimeEventLoop
     // The schedule set up before the run counts from here rather than from
     // the origin: what ran between construction and run() (a node's config,
     // imports and device setup) is not lateness, and would otherwise be
-    // reported as the first dispatch's latency and missed periods. Firings
+    // reported as a timer's first latency and missed periods (a prompt
+    // message published during it still counts its latency from its
+    // publication, see drain_messages). Firings
     // are recorded at the deadlines used and replay takes them from the log,
     // so the manifest's origin-relative offsets and replay are unchanged.
     scheduler_.shift(now - this->start_time());

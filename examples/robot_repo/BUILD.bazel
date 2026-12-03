@@ -71,13 +71,14 @@ py_test(
 )
 
 # Runs every node with --describe and lints the graph, as
-# `launcher --describe-only` does. Launches the Python node //gate:node,
-# which cannot load sanitizer runtimes through ctypes.
+# `launcher --describe-only` does.
 talos_graph_test(
     name = "graph_test",
     config = "robot.toml",
     data = CONFIG_FILES,
     nodes = NODES,
+    # Launches the Python node //gate:node, which cannot load sanitizer
+    # runtimes through ctypes.
     tags = [
         "no_asan",
         "no_tsan",
@@ -93,8 +94,7 @@ talos_bundle(
 
 # e2e: talOS's deploy.sh installs robot_bundle into a scratch prefix, and
 # the installed run.sh describes every node with the build out of reach
-# (bundle_install_test.py says how). About 2 s of real time. Launches a
-# Python node, which cannot load the sanitizer runtimes through ctypes.
+# (bundle_install_test.py says how). About 2 s of real time.
 py_test(
     name = "bundle_install_test",
     size = "small",
@@ -104,6 +104,8 @@ py_test(
         ":robot_bundle",
         "@talos//tools:deploy.sh",
     ],
+    # Launches a Python node, which cannot load the sanitizer runtimes
+    # through ctypes.
     tags = [
         "e2e",
         "no_asan",
@@ -132,12 +134,13 @@ talos_sim(
 # has settled, then 1 s more: every member runs once and exits 0, Studio's
 # bridge records a bound http_port, and the bridge receives State from the
 # simulator (talos_sim_test, talOS/build/contract.bzl). Takes its startup
-# plus ~2 s of real time. Launches the Python node //gate:node, which cannot
-# load sanitizer runtimes through ctypes.
+# plus ~2 s of real time.
 talos_sim_test(
     name = "sim_smoke_test",
     sim = ":sim",
     studio = True,
+    # Launches the Python node //gate:node, which cannot load sanitizer
+    # runtimes through ctypes.
     tags = [
         "no_asan",
         "no_tsan",
@@ -151,13 +154,14 @@ talos_sim_test(
 # over HTTP to verify //:studio_webroot wiring. no-sandbox: the
 # sandbox stages each file of //:studio_webroot as a link out of it, which
 # the bridge does not serve; outside it the webroot is linked whole, as
-# `bazel run //:sim` sees it. Launches the Python node //gate:node, which
-# cannot load sanitizer runtimes through ctypes.
+# `bazel run //:sim` sees it.
 py_test(
     name = "studio_test",
     size = "small",
     srcs = ["studio_test.py"],
     data = [":sim"],
+    # Launches the Python node //gate:node, which cannot load sanitizer
+    # runtimes through ctypes.
     tags = [
         "e2e",
         "exclusive",

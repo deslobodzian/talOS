@@ -2,7 +2,7 @@
 and replays that log with --replay without divergence. One target per
 language runs it (BUILD: scaffold_replay_cc_test on the gripper golden,
 scaffold_replay_py_test on scaffold_py), so the generated node tests run
-the node's class only and spawn no binary (TODO.md TEST-5).
+the node's class only and spawn no binary.
 
 NODE_BINARY is the golden node's runfiles path; its config is the golden
 package's testdata/robot.toml beside it."""

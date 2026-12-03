@@ -2,8 +2,7 @@
 
 RULES.md 9: a docs/DATA_FLOW.md number that differs from the size the code
 defines, a marker naming no size, and a size no marker states each fail; the
-real doc agrees with //tools:data_flow_sizes. No requirement row covers this
-lint yet, so the tests carry no REQ tag.
+real doc agrees with //tools:data_flow_sizes (REQ-DEV-35).
 """
 
 import os

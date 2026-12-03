@@ -4,9 +4,9 @@
 // (README.md): at Configure it assembles the MuJoCo world from the robot
 // config's [simulation.mujoco] and attaches it to the physics backend as its
 // external plant; after each tick it ends the program when the plant has
-// failed, reports time dilation and publishes /sim/state/match and (every
-// PiecesEveryTicks ticks) /sim/telemetry/pieces; at the end it prints the
-// plant's clock.
+// failed, reports time dilation and held scripted launches and publishes
+// /sim/state/match and (every PiecesEveryTicks ticks) /sim/telemetry/pieces;
+// at the end it prints the plant's clock.
 // A library so a component test drives the program's assembly without a
 // process.
 
@@ -47,7 +47,8 @@ inline constexpr uint32_t kMaxGamePieces = 640;
 
 // How many gateway ticks of `period_us` apart /sim/telemetry/pieces is
 // written: round(50 ms / period), at least 1, so 10 at a 5 ms tick (20 Hz)
-// and 16.7 to 25 Hz over the gateway's 1 to 20 ms periods.
+// and 16.7 to 23.3 Hz (period 14286 us, every 3rd tick) over the gateway's
+// 1 to 20 ms periods.
 constexpr uint32_t PiecesEveryTicks(uint32_t period_us) {
   if (period_us == 0) return 1;
   const uint64_t every =
@@ -57,8 +58,9 @@ constexpr uint32_t PiecesEveryTicks(uint32_t period_us) {
 
 // The match input a tick shows the world rules: the Driver Station's mode
 // (its mode bits only while one is attached; test before autonomous before
-// teleop), the gateway's enable (enabled and not e-stopped), the FMS
-// alliance, and the schedule clock once it has started.
+// teleop), the gateway's enable (driver_station::GatewayEnabled: attached,
+// enabled and not e-stopped), the FMS alliance, and the schedule clock once
+// it has started.
 MatchInput MatchInputOf(const TickInput& tick);
 
 // Finds each field model in the Bazel runfiles of the program started as
@@ -113,10 +115,12 @@ class MujocoGatewayExtension final : public GatewayExtension {
   // with the plant's failure() once it has failed, after logging the plant's
   // clock. Otherwise writes /sim/state/match: the game's Report() (all zero,
   // period None, without a game), sample_time_ns the tick's node-clock time,
-  // shots_count the scripted shooters' launches. On the first tick and every
-  // PiecesEveryTicks(period) after it, writes /sim/telemetry/pieces: each
-  // piece's body position (xpos, as float) and the game's InPlay, stamped
-  // with the tick's node-clock time; pieces_count 0 on a field with none.
+  // shots_count the scripted shooters' launches; then logs the scripted
+  // shooters' held launches (ScriptedShooters::ReportHolds). On the first
+  // tick and every PiecesEveryTicks(period) after it, writes
+  // /sim/telemetry/pieces: each piece's body position (xpos, as float) and
+  // the game's InPlay, stamped with the tick's node-clock time; pieces_count
+  // 0 on a field with none.
   void AfterTick(uint64_t now_us) override;
   // /sim/state/match and /sim/telemetry/pieces, whatever the config, so
   // --describe's probe and the run declare the same endpoints.
@@ -144,7 +148,7 @@ class MujocoGatewayExtension final : public GatewayExtension {
   // The rules the plant runs, which outlive its steps.
   std::vector<std::unique_ptr<WorldRules>> rules_;
   std::unique_ptr<GameRules> game_;
-  const ScriptedShooters* shooters_{nullptr};  // in rules_
+  ScriptedShooters* shooters_{nullptr};  // in rules_
   std::unique_ptr<MujocoPlant> plant_;
   std::optional<ipc::Publisher<::sim::MatchState>> publisher_;
   ::sim::MatchState match_{};

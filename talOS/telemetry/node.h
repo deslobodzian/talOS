@@ -47,12 +47,18 @@ inline constexpr BytePublishOptions kTopicOptions{
     .drop_newest = false,
     .external = true};
 
+// The largest `stale_timeout_us`: config load's longest command_timeout_us.
+inline constexpr std::int64_t kMaxStaleTimeoutUs = 500'000;
+
+namespace telemetry_test {
+class FixedStreamId;  // tests/golden_test.cc
+}  // namespace telemetry_test
+
 class Telemetry {
  public:
   explicit Telemetry(Node& node)
       : node_{node},
-        stale_after_{std::chrono::microseconds{
-            node.param<std::int64_t>("stale_timeout_us", 100'000)}},
+        stale_after_{ReadStaleTimeout(node)},
         include_globs_{node.param<std::vector<std::string>>(
             "include", std::vector<std::string>{"*"})},
         exclude_globs_{node.param<std::vector<std::string>>(
@@ -200,6 +206,12 @@ class Telemetry {
   }
 
  private:
+  // The golden test's seam: it replaces stream_id_, drawn at random above,
+  // before the first update(), so the stream the node publishes is the same
+  // bytes on every run (testdata/golden/node_stream.bin). Nothing else
+  // changes it.
+  friend class telemetry_test::FixedStreamId;
+
   // A dictionary channel and the scalar it reads (channels.h).
   struct FieldReader {
     std::size_t channel_index;
@@ -215,6 +227,24 @@ class Telemetry {
     // Each DriverStationChannels() channel's dictionary index, in order.
     std::array<std::size_t, kDriverStationChannelCount> ds_channels{};
   };
+
+  // How long a topic whose writer stopped is still carried: at least 1 us,
+  // since at zero or less no topic is ever fresh and the node publishes
+  // nothing, and at most kMaxStaleTimeoutUs, so a stopped writer's last value
+  // is not shown as current for longer than any node may act on one
+  // (REQ-OPS-22).
+  static Duration ReadStaleTimeout(Node& node) {
+    const auto us = node.param<std::int64_t>("stale_timeout_us", 100'000);
+    if (us < 1 || us > kMaxStaleTimeoutUs) {
+      throw std::invalid_argument(
+          "telemetry: stale_timeout_us = " + std::to_string(us) +
+          " is outside [1, " + std::to_string(kMaxStaleTimeoutUs) +
+          "]: a topic older than it is absent, so at zero or less nothing "
+          "is published and past the bound a stopped writer's last value "
+          "is shown as current");
+    }
+    return std::chrono::microseconds{us};
+  }
 
   // Every [[subsystem.labels]] entry, its `from` read with param_of via
   // ParseLabelSpecs (config_validation.h), recording parameter reads for

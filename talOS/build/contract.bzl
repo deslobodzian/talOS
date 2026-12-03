@@ -811,6 +811,154 @@ def _bundle_label(label):
         return raw[1:]
     return raw
 
+# Config files must be source files of the repository: tools/check_commissioning.py
+# guards RULES.md 4 by reading the committed `.toml` files, so a config a rule
+# generates (a genrule's robot.toml, written from a file of another name or by
+# a script) could deploy `commissioned = true` or physical CAN ids it never
+# judged. A bundle refuses any generated config or config file. A sim or
+# graph test, whose runfiles also hold programs and Studio's pages, refuses
+# at analysis a generated config and any generated `.toml` its `data`, its
+# nodes, its hardware node or the launcher provides or carries in its
+# runfiles (config load reads no other name as a config; a committed `.toml`
+# among them is the check's to judge), and in a build step a `.toml` inside
+# a generated directory among them.
+
+def _generated_files(files, what, every_file):
+    """One line per File of `files` a rule generated (only `.toml`s unless `every_file`)."""
+    return [
+        "%s %s, made by %s" % (what, f.short_path, _bundle_label(f.owner))
+        for f in files
+        if not f.is_source and (every_file or f.extension == "toml")
+    ]
+
+def _runfiles_of(target):
+    info = target[DefaultInfo]
+    return [r for r in [info.default_runfiles, info.data_runfiles] if r]
+
+def _generated_entries(runfiles_list):
+    """The (path, File) pairs of `runfiles_list` that are a generated `.toml` or directory.
+
+    A `.toml` is one by its runfiles path or its file's extension, so a
+    symlink of either name counts.
+    """
+    found = []
+    for f in depset(transitive = [r.files for r in runfiles_list]).to_list():
+        if not f.is_source and (f.is_directory or f.extension == "toml"):
+            found.append((f.short_path, f))
+    entries = depset(transitive = [r.symlinks for r in runfiles_list] +
+                                  [r.root_symlinks for r in runfiles_list])
+    for entry in entries.to_list():
+        f = entry.target_file
+        if not f.is_source and (f.is_directory or f.extension == "toml" or entry.path.endswith(".toml")):
+            found.append((entry.path, f))
+    return found
+
+def _generated_in_runfiles(targets):
+    """What `targets` carry in their runfiles that a rule generated.
+
+    Returns (problems, directories): a line per generated `.toml`, naming
+    each target that carries it, and a dict from each generated directory to
+    the labels of the targets that carry it. One pass over all their
+    runfiles finds nothing in a sim's or graph test's usual case; only then
+    is each target's own runfiles read, to name it.
+    """
+    if not _generated_entries([r for t in targets for r in _runfiles_of(t)]):
+        return [], {}
+    problems = {}
+    directories = {}
+    for target in targets:
+        label = _bundle_label(target.label)
+        for path, f in _generated_entries(_runfiles_of(target)):
+            if f.is_directory:
+                directories.setdefault(f, {})[label] = True
+            else:
+                problems["%s, in the runfiles of %s" % (path, label)] = True
+    return problems.keys(), directories
+
+def _refuse_generated_configs(macro, label, problems):
+    """Fails analysis of `macro` target `label` when `problems` names a generated config file."""
+    if problems:
+        fail(("%s %s: %s is not a source file of the repository. " +
+              "tools/check_commissioning.py judges only committed .toml files, so a " +
+              "generated config could carry commissioned = true or physical CAN ids " +
+              "no check saw (RULES.md 4, REQ-DEV-33): commit the file and name it.") %
+             (macro, _bundle_label(label), "; ".join(problems)))
+
+def _talos_config_sources_impl(ctx):
+    owner = ctx.label.same_package_label(ctx.attr.owner)
+    carried, directories = _generated_in_runfiles([ctx.attr.config] + ctx.attr.data + ctx.attr.programs)
+    _refuse_generated_configs(
+        ctx.attr.macro,
+        owner,
+        _generated_files([ctx.file.config], "config", every_file = True) +
+        _generated_files(ctx.files.data + ctx.files.programs, "config file", every_file = False) +
+        carried,
+    )
+    for target in ctx.attr.data + ctx.attr.programs:
+        for f in target[DefaultInfo].files.to_list():
+            if f.is_directory and not f.is_source:
+                directories.setdefault(f, {})[_bundle_label(target.label)] = True
+
+    # Analysis cannot see a generated directory's files (Studio's built
+    # pages are one), and a config can name a file in one: a build step
+    # looks into each and fails on a .toml there, naming the targets that
+    # brought it. The sim or test carries its stamp, so building them runs it.
+    if not directories:
+        return [DefaultInfo()]
+    stamp = ctx.actions.declare_file(ctx.label.name + ".directories_hold_no_config")
+    check = ctx.file._directory_check
+    pairs = []
+    for directory, labels in directories.items():
+        pairs += [directory.path, ", ".join(labels.keys())]
+    ctx.actions.run_shell(
+        inputs = directories.keys(),
+        tools = [check],
+        outputs = [stamp],
+        command = 'check="$1"; shift; exec /bin/sh "$check" "$@"',
+        arguments = [check.path, stamp.path, "%s %s" % (ctx.attr.macro, _bundle_label(owner))] + pairs,
+        mnemonic = "TalosConfigDirectoryCheck",
+        progress_message = "Looking for configs in the generated directories of %{label}",
+    )
+    return [DefaultInfo(files = depset([stamp]), runfiles = ctx.runfiles(files = [stamp]))]
+
+# What talos_graph_test and talos_sim add to their data, so that their
+# analysis fails on a generated config (_refuse_generated_configs), and
+# their build on a .toml in a generated directory of their runfiles.
+_talos_config_sources = rule(
+    implementation = _talos_config_sources_impl,
+    attrs = {
+        "config": attr.label(mandatory = True, allow_single_file = True),
+        "data": attr.label_list(allow_files = True),
+        "macro": attr.string(mandatory = True),
+        "owner": attr.string(mandatory = True, doc = "The macro target's name"),
+        "programs": attr.label_list(
+            allow_files = True,
+            doc = "The launcher, the hardware node and the nodes the runner carries",
+        ),
+        "_directory_check": attr.label(
+            default = Label("//talOS/build:config_directory_check.sh"),
+            allow_single_file = True,
+        ),
+    },
+)
+
+def _config_sources(name, macro, config, nodes, data, hardware_node, kwargs, testonly):
+    """Declares `name`'s _talos_config_sources; returns its label."""
+    check = name + "_config_sources"
+    _talos_config_sources(
+        name = check,
+        config = config,
+        data = data,
+        macro = macro,
+        owner = name,
+        programs = _launcher_runner_programs(nodes, hardware_node),
+        tags = kwargs.get("tags", []),
+        target_compatible_with = kwargs.get("target_compatible_with"),
+        testonly = testonly,
+        visibility = kwargs.get("visibility"),
+    )
+    return native.package_relative_label(":" + check)
+
 def _resolve_config(ctx, manifest_stamp):
     """Runs the configuration resolver on ctx's config; returns its JSON.
 
@@ -839,6 +987,13 @@ def _resolve_config(ctx, manifest_stamp):
     return resolved
 
 def _talos_bundle_impl(ctx):
+    # The bundle ships these files and nothing else of the config's.
+    _refuse_generated_configs(
+        "talos_bundle",
+        ctx.label,
+        _generated_files([ctx.file.config], "config", every_file = True) +
+        _generated_files(ctx.files.config_files, "config file", every_file = True),
+    )
     bundle_dir = ctx.actions.declare_directory(ctx.label.name)
     run_script = ctx.actions.declare_file(ctx.label.name + ".sh")
 
@@ -1164,7 +1319,11 @@ def talos_bundle(name, config, **kwargs):
 
     The build fails when the config's generated manifest is stale, or when
     `nodes` is not the hardware node ([robot] hardware_node, default
-    //talOS/bridge:hardware_node) plus the manifest's NODES.
+    //talOS/bridge:hardware_node) plus the manifest's NODES. Analysis fails,
+    naming the file and the rule that makes it, when `config` or a file of
+    `config_files` is not a source file of the repository (a genrule's
+    output, directly or through an alias or filegroup):
+    tools/check_commissioning.py judges only committed configs (RULES.md 4).
 
     bundle_manifest.toml records each node binary's SHA-256 and, in a --stamp
     build (--config=release), the source revision and dirty flag that
@@ -1205,17 +1364,24 @@ def talos_bundle(name, config, **kwargs):
 _LAUNCHER = Label("//talOS/launcher:launcher")
 _LAUNCHER_RUNNER = Label("//talOS/build:launcher_runner.py")
 
-def _launcher_runner_data(config, nodes, data, hardware_node = None):
-    """The runner's runfiles: config, launcher, hardware node, nodes, data."""
-    hw = hardware_node if hardware_node != None else _HARDWARE_NODE
+def _unique_labels(items):
     seen = {}
     labels = []
-    for item in [config, _LAUNCHER, hw] + list(nodes) + list(data):
+    for item in items:
         lbl = native.package_relative_label(item)
         if lbl not in seen:
             seen[lbl] = True
             labels.append(lbl)
     return labels
+
+def _launcher_runner_programs(nodes, hardware_node = None):
+    """The programs in the runner's runfiles: launcher, hardware node, nodes."""
+    hw = hardware_node if hardware_node != None else _HARDWARE_NODE
+    return _unique_labels([_LAUNCHER, hw] + list(nodes))
+
+def _launcher_runner_data(config, nodes, data, hardware_node = None):
+    """The runner's runfiles: config, launcher, hardware node, nodes, data."""
+    return _unique_labels([config] + _launcher_runner_programs(nodes, hardware_node) + list(data))
 
 def _rlocation(label):
     """`label`'s runfiles path, as $(rlocationpath) would expand it."""
@@ -1240,7 +1406,10 @@ def talos_graph_test(
 
     The graph must list the hardware node and one node per entry of `nodes`,
     each of them described. The config must be in the main repository; talOS
-    may be the main repository or a dependency (@talos).
+    may be the main repository or a dependency (@talos). Analysis fails, as
+    talos_sim's does, on a config or config file that is not a source file,
+    and so does the build on a `.toml` in a generated directory of its
+    runfiles.
 
     Args:
       name: test target name.
@@ -1269,7 +1438,9 @@ def talos_graph_test(
         srcs = [_LAUNCHER_RUNNER],
         main = _LAUNCHER_RUNNER,
         args = _launcher_runner_args(config) + ["--graph-nodes", str(expected_nodes)],
-        data = _launcher_runner_data(config, nodes, data, hardware_node = hw),
+        data = _launcher_runner_data(config, nodes, data, hardware_node = hw) + [
+            _config_sources(name, "talos_graph_test", config, nodes, data, hw, kwargs, testonly = True),
+        ],
         legacy_create_init = False,
         deps = [Label("@rules_python//python/runfiles")],
         **kwargs
@@ -1291,6 +1462,16 @@ def talos_sim(
     --sim-gateway-arg ...`, `--start-studio-bridge`), and exits with the
     launcher's status. A relative `--output-dir` is taken from where
     `bazel run` was invoked. Nothing is copied per run.
+
+    Analysis fails, naming the file, when `config` is not a source file of
+    the repository, or when a `.toml` file a `data` target, a node, the
+    hardware node or the launcher provides or carries in its runfiles is
+    not (tools/check_commissioning.py judges only committed configs,
+    RULES.md 4); their other files (the programs, the simulator, Studio's
+    pages) may be built. A generated directory among them, whose files
+    analysis cannot see, is looked into by a build step
+    (config_directory_check.sh) that fails, naming the file and the target
+    that brought it, on a file named `*.toml` in any case.
 
     Args:
       name: target name.
@@ -1331,7 +1512,19 @@ def talos_sim(
         name = name,
         srcs = [main_py],
         main = main_py,
-        data = _launcher_runner_data(config, nodes, data, hardware_node = hardware_node) + [_LAUNCHER_RUNNER],
+        data = _launcher_runner_data(config, nodes, data, hardware_node = hardware_node) + [
+            _LAUNCHER_RUNNER,
+            _config_sources(
+                name,
+                "talos_sim",
+                config,
+                nodes,
+                data,
+                hardware_node,
+                kwargs,
+                testonly = kwargs.get("testonly", False),
+            ),
+        ],
         legacy_create_init = False,
         deps = [Label("@rules_python//python/runfiles")],
         **kwargs

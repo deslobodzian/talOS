@@ -101,7 +101,12 @@ struct CameraIntrinsics {
     double x = x_dist;
     double y = y_dist;
 
-    // Iterative Newton-Raphson inversion of distortion
+    // Fixed-point iteration, as OpenCV's undistortPoints: divide out the
+    // radial factor and subtract the tangential shift, both evaluated at the
+    // current estimate (no Jacobian). It runs max_iterations steps with no
+    // tolerance test, and converges only where the distortion map is a
+    // contraction (calibration_test's DistortionMatchesOpenCvAcrossTheImage
+    // checks the default 8 against OpenCV to a 1280x800 image's corners).
     for (int iter = 0; iter < max_iterations; ++iter) {
       const double r2 = x * x + y * y;
       const double r4 = r2 * r2;
@@ -229,8 +234,9 @@ class FieldLayout {
 // in the x=0 plane, centered at the origin). Index order matches the
 // detector's corner order — p[0] is the tag-model-origin corner the decoder
 // starts from — so pairing observed[i] with model[i] is geometrically
-// correct (verified against apriltag-imgs tag36h11-0.png: the real detector
-// starts an upright tag at the bottom-left corner):
+// correct (the real detector starts an upright tag at the bottom-left
+// corner; CpuAprilTagBackendTest.CanonicalTagImagesDecodeWithBottomLeftFirst
+// checks it on the apriltag-imgs images testdata/tag36_11_*.png):
 // p[0]: (0, -s/2, -s/2)  bottom-left as seen facing the tag face
 // p[1]: (0, s/2, -s/2)   bottom-right
 // p[2]: (0, s/2, s/2)    top-right

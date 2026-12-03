@@ -1,8 +1,8 @@
 """Tests for tools/format.sh against a throwaway git repository.
 
-REQ-DEV-36, REQ-DEV-25: the local pre-push checks find what CI finds. CI formats every
-C/C++ file the pushed commits add, so a new file not yet `git add`-ed must
-not pass the local `format.sh --check` and then fail CI's.
+The local pre-push checks find what CI finds. CI formats every C/C++ file the
+pushed commits add, so a new file not yet `git add`-ed must not pass the local
+`format.sh --check` and then fail CI's.
 
 The test proves format.sh's file selection, not clang-format's behaviour,
 so the formatter is a stub placed in format.sh's private cache
@@ -78,14 +78,39 @@ class FormatTest(unittest.TestCase):
                               check=True, capture_output=True,
                               text=True).stdout.strip()
 
+    def run_check(self, *args):
+        if os.path.exists(self.stub_log):
+            os.remove(self.stub_log)
+        r = subprocess.run(["bash", "tools/format.sh", "--check", *args],
+                           cwd=self.repo, env=self.env, capture_output=True,
+                           text=True, check=False)
+        listed = sorted(line.strip() for line in r.stdout.splitlines()
+                        if line.startswith("  "))
+        with open(self.stub_log, encoding="utf-8") as f:
+            given = sorted(f.read().split())
+        return r, listed, given
+
+    # REQ-DEV-36: --check names every changed C/C++ file and
+    # every untracked one git does not ignore, and nothing else.
     def test_check_names_changed_and_untracked_sources_only(self):
         self.git("init", "-q", "-b", "main")
         put(os.path.join(self.repo, ".clang-format"), "BasedOnStyle: Google\n")
         put(os.path.join(self.repo, ".gitignore"), "ignored/\n")
         put(os.path.join(self.repo, "tracked.cc"), GOOD)
+        put(os.path.join(self.repo, "gone.cc"), GOOD)
+        put(os.path.join(self.repo, "third_party", "vendored.h"), BAD)
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "base")
         base = self.git("rev-parse", "HEAD")
+
+        # Committed since the base: every extension CI checks (a), a
+        # vendored file CI skips (f) and a deleted file (g).
+        for name in ("a.c", "b.cpp", "c.hpp"):
+            put(os.path.join(self.repo, name), BAD)              # (a)
+        put(os.path.join(self.repo, "third_party", "x.h"), BAD)  # (f)
+        self.git("rm", "-q", "gone.cc")                         # (g)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
 
         put(os.path.join(self.repo, "tracked.cc"), BAD)          # (a)
         put(os.path.join(self.repo, "new", "bad.cc"), BAD)       # (b)
@@ -93,22 +118,26 @@ class FormatTest(unittest.TestCase):
         put(os.path.join(self.repo, "new", "good.cc"), GOOD)     # (c)
         put(os.path.join(self.repo, "ignored", "bad.cc"), BAD)   # (d)
         put(os.path.join(self.repo, "new", "notes.txt"), BAD)    # (e)
+        put(os.path.join(self.repo, "third_party", "y.hpp"), BAD)  # (f)
 
-        r = subprocess.run(["bash", "tools/format.sh", "--check", "--base",
-                            base], cwd=self.repo, env=self.env,
-                           capture_output=True, text=True, check=False)
+        r, listed, given = self.run_check("--base", base)
         out = r.stdout + r.stderr
         self.assertEqual(r.returncode, 1, out)
-        listed = sorted(line.strip() for line in r.stdout.splitlines()
-                        if line.startswith("  "))
-        self.assertEqual(listed, ["new/bad.cc", "new/bad.h", "tracked.cc"],
-                         out)
-        with open(self.stub_log, encoding="utf-8") as f:
-            given = sorted(f.read().split())
-        self.assertEqual(
-            given, ["new/bad.cc", "new/bad.h", "new/good.cc", "tracked.cc"])
+        bad = ["a.c", "b.cpp", "c.hpp", "new/bad.cc", "new/bad.h",
+               "tracked.cc"]
+        self.assertEqual(listed, bad, out)
+        self.assertEqual(given, sorted(bad + ["new/good.cc"]), out)
 
-    # REQ-OPS-33: failing git diff / git ls-files must fail format.sh (not
+        # --all: every tracked C/C++ file but third_party/, untracked ones
+        # not included.
+        r, listed, given = self.run_check("--all")
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 1, out)
+        tracked = ["a.c", "b.cpp", "c.hpp", "tracked.cc"]
+        self.assertEqual(listed, tracked, out)
+        self.assertEqual(given, tracked, out)
+
+    # Failing git diff / git ls-files must fail format.sh (not
     # silently report "no C/C++ files to check") and clean up its temp file.
     def test_fails_when_git_listing_fails_and_cleans_up_temp_file(self):
         self.git("init", "-q", "-b", "main")
@@ -150,7 +179,7 @@ class FormatTest(unittest.TestCase):
                 self.assertIn(f"simulated git {fail_subcmd} failure", r.stderr)
                 self.assertEqual(os.listdir(fmt_tmp), [])
 
-    # REQ-DEV-36, REQ-DEV-25: invoking format.sh by relative path from a
+    # REQ-DEV-36: invoking format.sh by relative path from a
     # subdirectory (even with CDPATH set) still resolves sibling clang18.sh.
     def test_relative_invocation_from_subdirectory(self):
         self.git("init", "-q", "-b", "main")
@@ -172,7 +201,7 @@ class FormatTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("1 file(s) clean", r.stdout)
 
-    # REQ-DEV-36, REQ-DEV-25: concurrent format.sh runs on a cold or
+    # REQ-DEV-36: concurrent format.sh runs on a cold or
     # version-bumped cache serialize install via lock + staging atomic swap and
     # rewrite staged console-script shebangs to the final cache path.
     def test_concurrent_cold_and_version_bump_setup_is_serialized(self):

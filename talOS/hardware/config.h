@@ -8,6 +8,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <ostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -535,6 +536,27 @@ struct PwmConfig {
   bool operator==(const PwmConfig&) const = default;
 };
 
+// The RoboRIO's channels (WPILib 2026 athena HAL, PortsInternal.h), which
+// Validate holds every configuration to: digital channels 0-30 (0-9 the DIO
+// header, 10-25 the MXP, 26-30 the SPI header), PWM channels 0-19 (0-9 the
+// PWM header, 10-19 the MXP) and analog inputs 0-7 (0-3 onboard, 4-7 the
+// MXP). A digital input or output, either channel of a quadrature encoder and
+// a duty-cycle encoder each claim their DIO pin; analog inputs share nothing.
+inline constexpr int kMaxDioChannel = 30;
+// The DIO channel whose MXP pin PWM channel `pwm` drives, or -1 for a PWM
+// header channel (0-9). The HAL allocates PWM and DIO from one table
+// (remapMXPPWMChannel), so a PWM output and a DIO device on one pin cannot
+// both open.
+constexpr int MxpPwmSharedDio(int pwm) noexcept {
+  return pwm < 10 ? -1 : pwm < 14 ? pwm : pwm + 4;
+}
+static_assert(MxpPwmSharedDio(0) == -1 && MxpPwmSharedDio(9) == -1);
+static_assert(MxpPwmSharedDio(10) == 10 && MxpPwmSharedDio(11) == 11 &&
+              MxpPwmSharedDio(12) == 12 && MxpPwmSharedDio(13) == 13 &&
+              MxpPwmSharedDio(14) == 18 && MxpPwmSharedDio(15) == 19 &&
+              MxpPwmSharedDio(16) == 20 && MxpPwmSharedDio(17) == 21 &&
+              MxpPwmSharedDio(18) == 22 && MxpPwmSharedDio(19) == 23);
+
 struct Devices {
   std::string subsystem;
   std::vector<uint16_t> motors;
@@ -576,14 +598,42 @@ struct Config {
 // Throws before any device is opened. Unknown references and duplicate names,
 // logical IDs, or CAN addresses on a bus are rejected, and so is a config
 // naming more than kMaxCanBuses - 1 CAN buses besides "rio" or two that
-// differ only by case (CanBuses). Allocates nothing on a valid config.
+// differ only by case (CanBuses), a channel outside the RoboRIO's range or a
+// RoboRIO pin claimed twice (an MXP PWM channel claims MxpPwmSharedDio's
+// pin), naming both devices and the pin. Allocates nothing on a valid config.
 void Validate(const Config& config);
 // Non-throwing, allocation-free form of Validate() for the RoboRIO loop.
 bool IsValid(const Config& config) noexcept;
+// The refusal of `count` devices of `kind` (plural, as "digital inputs")
+// past the gateway's `cap` (kMaxMotors, ...): "invalid hardware device
+// count: 9 digital inputs; the gateway carries at most 8". Validate and
+// config load both refuse with it.
+std::string DeviceCountReason(std::size_t count, std::string_view kind,
+                              std::size_t cap);
 uint64_t ConfigurationId(const Config& config);
 // Non-throwing, allocation-free form of ConfigurationId(): returns 0 when
 // IsValid(config) is false.
 uint64_t TryConfigurationId(const Config& config) noexcept;
+
+// The largest motor limits a gateway configures. A configuration with a
+// motor past one, or with one not finite, is refused by the gateway when it
+// arrives (or is restored) and by config load, which runs the same check.
+inline constexpr double kCeilingMaxSupplyCurrentA = 60.0;
+inline constexpr double kCeilingMaxStatorCurrentA = 100.0;
+inline constexpr double kCeilingMaxVoltageV = 12.0;
+inline constexpr double kCeilingMaxVelocityRps = 100.0;
+
+struct CeilingCheckResult {
+  bool ok{true};
+  std::string reason;
+};
+// Whether every motor keeps the ceilings. A nonempty `reason` gets the first
+// one that does not, naming the motor, the key, its value and the ceiling
+// (truncated to fit, NUL-terminated), or "" when all do. Allocation-free,
+// for the RoboRIO loop.
+bool CheckCeilingsInto(const Config& config, std::span<char> reason) noexcept;
+// CheckCeilingsInto with the whole reason.
+CeilingCheckResult CheckCeilings(const Config& config);
 
 // The CAN buses whose health State carries (HealthSample::can_bus) and
 // /hw/status reports, one slot each.
@@ -600,4 +650,23 @@ struct CanBusList {
 // buses when there are more than kMaxCanBuses - 1 besides "rio", or two names
 // (with "rio") that differ only by ASCII case, naming a device on each.
 CanBusList CanBuses(const Config& config);
+
+// How long the bridge's request merge (merge.h) keeps a silent actuator
+// owner's last request, after which its outputs are neutral:
+// max(2 x period_us, command_timeout_us / 2), never more than
+// command_timeout_us. Upper side: a silent owner must leave the merge before
+// its last observation reaches the gateway's limit, which holds while that
+// observation was younger than command_timeout_us minus this timeout when it
+// was admitted. The configuration refuses an actuator owner whose period
+// exceeds a quarter of the timeout, so every validated owner's timeout is
+// exactly half of it; an owner whose last observation was already older stops
+// every output, the cost of tolerating request gaps up to half the timeout.
+// Lower side: one late or missed tick must not brake the subsystem, so never
+// less than two of its periods; with the clamp, that bound only matters for
+// an unvalidated config.
+constexpr std::uint64_t OwnerTimeoutUs(std::uint64_t period_us,
+                                       std::uint64_t command_timeout_us) {
+  return std::min(std::max(2 * period_us, command_timeout_us / 2),
+                  command_timeout_us);
+}
 }  // namespace talos::hardware

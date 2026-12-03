@@ -12,7 +12,7 @@ import {test} from 'node:test';
 import {FIELD_HEIGHT_M} from '../src/panels/field/geometry';
 import {AlertLevel, ChannelKind, type ChannelSpec, dictionaryId, encodeDictionaryPages, encodeValuePages, rawFromDouble} from '../src/encode';
 import {CONNECTING_GRACE_MS, DEAD_AFTER_MS, DECODE_RETRY_MS, DriveModel, type DriveSocket, type Link, RECONNECT_MS, RENDER_MS, REPLACED_CODE, SILENCE_MS, STALE_MS} from '../src/drive/feed';
-import {type Layout, layoutsEqual, parseLayout, trackedChannels} from '../src/drive/layout';
+import {type CheckItem, type Layout, layoutsEqual, parseLayout, trackedChannels} from '../src/drive/layout';
 import {fetchAndParseLayout, type LayoutFetchResult, LayoutReloader} from '../src/drive/reload';
 import {checkPasses, DrawSchedule, esc, GLYPH_PX, gridStyle, listColumns, listRowsFit, METRICS, nameCharsShown, NODE_STATE, outOfView, outOfViewText, Painter, renderDashboard, renderGridWidgets, renderStatus, renderWidget, STALE_DRAW_LAG_MS, type Surface, type Timers} from '../src/drive/view';
 
@@ -1022,10 +1022,21 @@ test('a subsystems widget with a node filter shows every named node', () => {
 // the minimum is low enough for two there too, and every row still fits.
 // Computed from the page's box sizes, which the page writes as the custom
 // properties drive.css lays out with; a browser screenshot verifies it.
+// The exact figures are the ones studio/README.md states.
 test('the 2026 lists fit their cells at 1366x768 and 1280x720', () => {
   const subsystems = LAYOUT.widgets.find(w => w.kind === 'subsystems')!;
   const checks = LAYOUT.widgets.find(w => w.kind === 'checks')!;
   assert.equal(checks.kind, 'checks');
+  const stated = [
+    {page: {width: 1366, height: 768}, nodes: {columns: 2, rows: 10}, checks: 12},
+    {page: {width: 1280, height: 720}, nodes: {columns: 2, rows: 9}, checks: 10}];
+  for (const {page, nodes, checks: checkFit} of stated) {
+    const size = `${page.width}x${page.height}`;
+    const nodeFit = listColumns(LAYOUT, subsystems.at, page, METRICS.node_column);
+    assert.deepEqual({columns: nodeFit.columns, rows: nodeFit.rows}, nodes, `${size}: subsystems`);
+    assert.equal(listRowsFit(LAYOUT, checks.at, page, METRICS.check_column), checkFit,
+                 `${size}: pre-match checks`);
+  }
   for (const page of [{width: 1366, height: 768}, {width: 1280, height: 720}]) {
     const size = `${page.width}x${page.height}`;
     const nodeRows = listRowsFit(LAYOUT, subsystems.at, page, METRICS.node_column);
@@ -1195,18 +1206,35 @@ test('list selectors keep the margin, padding, gap and height listRowsFit models
   for (const list of ['.nodes', '.checks']) {
     const d = declsFor(list);
     assert.equal(d.get('column-gap'), 'var(--drive-list-gap)', `${list} column-gap`);
-    assert.equal(d.get('row-gap'), undefined, `${list} must not set row-gap`);
     assert.equal(d.get('gap'), undefined, `${list} must not set gap (adds row-gap)`);
-    assert.equal(d.get('margin'), undefined, `${list} must not add margin`);
-    assert.equal(d.get('padding'), undefined, `${list} must not add padding`);
   }
 
   for (const item of ['.alerts li', '.nodes li', '.checks li']) {
     const d = declsFor(item);
     assert.equal(d.get('height'), 'var(--drive-row)', `${item} height`);
     assert.equal(d.get('gap'), 'var(--drive-item-gap)', `${item} gap`);
-    assert.equal(d.get('margin'), undefined, `${item} must not add margin`);
-    assert.equal(d.get('padding'), undefined, `${item} must not add padding`);
+  }
+
+  // No rule ending at a list or its rows (`ul`, `.nodes`, `.nodes > li`, a
+  // bare `li`) sets a nonzero margin or padding, shorthand or longhand
+  // (margin-bottom, padding-block, ...), or a row gap.
+  const listOrRow = (s: string) => {
+    const last = s.split(/\s*[\s>+~]\s*/).pop()!;
+    return /^(ul|li)?(\.(nodes|checks|alerts))?$/.test(last) && last !== '';
+  };
+  for (const r of rules) {
+    const selectors = r.selectors.filter(listOrRow);
+    if (!selectors.length) continue;
+    for (const part of r.body.split(';')) {
+      const colon = part.indexOf(':');
+      if (colon < 0) continue;
+      const property = part.slice(0, colon).trim(), value = part.slice(colon + 1).trim();
+      if (/^(margin|padding)(-|$)/.test(property))
+        assert.match(value, /^0(px)?(\s+0(px)?)*$/,
+                     `${selectors.join(', ')} sets ${property}: ${value}`);
+      if (/^(grid-)?row-gap$/.test(property))
+        assert.fail(`${selectors.join(', ')} sets ${property}: ${value}`);
+    }
   }
 });
 
@@ -1353,7 +1381,7 @@ test('a drawing error keeps the status line, says to reload, and clears on recov
   assert.equal(page.status, okStatus, 'the status line was not repainted after a status drawing error');
 });
 
-// REQ-OPS-34, REQ-OPS-36, TODO.md DEPLOY-12: when the bridge runs in refusal
+// REQ-OPS-34, REQ-OPS-36: when the bridge runs in refusal
 // mode (`--refusal-file`) and sends a `talos.drive.summary` with
 // `launch_refused: true` and `refusal_reason`, `/drive` renders a clear
 // `LAUNCH REFUSED` banner with the exact escaped refusal reason instead of
@@ -2081,4 +2109,242 @@ test('fieldWidget aligns trail coordinates by matching timestamp after layout re
       .join(' ');
   assert.equal(match[1], expected,
                `trail paired misaligned indices instead of matching timestamps: ${match[1]}`);
+});
+
+// One widget of the 2026 layout, by kind.
+const widgetOf = (kind: string) => LAYOUT.widgets.find(w => w.kind === kind)!;
+// What a widget's markup tells the driver, as the view writes it: its mode
+// word and each state word with the severity class the view gives it
+// (mode-<kind>, tag-<kind>: drive.css only colours them), the big figure
+// with its ` bad` mark, and whether the widget is marked stale.
+function shown(html: string) {
+  const mode = html.match(/class="big mode mode-(\w+)">([^<]*)</);
+  const big = html.match(/<div class="big( bad)?">(.*?)<\/div>/);
+  return {
+    mode: mode ? `${mode[2]}:${mode[1]}` : null,
+    big: big ? big[2].replace(/<[^>]*>/g, '') + (big[1] ? ':bad' : '') : null,
+    tags: [...html.matchAll(/class="tag tag-(\w+)">([^<]*)</g)].map(m => `${m[2]}:${m[1]}`),
+    stale: /class="w w-\w+ stale"/.test(html)
+  };
+}
+// A model holding a current tick of NOMINAL with `over` applied and the
+// `absent` channels never sent.
+function connectWith(over: Record<string, number>, absent: string[] = []) {
+  const values = {...NOMINAL, ...over};
+  for (const name of absent) delete values[name];
+  const h = harness();
+  h.connect(0, values);
+  return h;
+}
+const DS = (field: string) => `hw/state/driver_station/${field}`;
+
+// REQ-OPS-39, REQ-OPS-36: the match widget's one mode word and its severity
+// for each Driver Station state, the most severe when several hold: no
+// enabled reading is NO DATA; then E-STOP (even while the packet still says
+// enabled and autonomous); then NO DRIVER STATION; then DISABLED; else the
+// enabled mode, AUTO before TEST before TELEOP. A feed that stopped keeps the
+// last word but marks the widget STALE.
+test('the match widget names each Driver Station state, the most severe first', () => {
+  const rows: {name: string; over: Record<string, number>; absent?: string[]; mode: string}[] = [
+    {name: 'nominal autonomous', over: {}, mode: 'AUTO:good'},
+    {name: 'e-stopped while enabled in auto', over: {[DS('estop')]: 1}, mode: 'E-STOP:bad'},
+    {name: 'e-stopped, disabled and no Driver Station',
+     over: {[DS('estop')]: 1, [DS('enabled')]: 0, [DS('connected')]: 0}, mode: 'E-STOP:bad'},
+    {name: 'no Driver Station while the last packet said enabled',
+     over: {[DS('connected')]: 0}, mode: 'NO DRIVER STATION:bad'},
+    {name: 'no Driver Station and disabled',
+     over: {[DS('connected')]: 0, [DS('enabled')]: 0}, mode: 'NO DRIVER STATION:bad'},
+    {name: 'disabled in autonomous', over: {[DS('enabled')]: 0}, mode: 'DISABLED:neutral'},
+    {name: 'teleop', over: {[DS('autonomous')]: 0, [DS('teleop')]: 1}, mode: 'TELEOP:good'},
+    {name: 'test', over: {[DS('autonomous')]: 0, [DS('test')]: 1}, mode: 'TEST:good'},
+    {name: 'test and teleop',
+     over: {[DS('autonomous')]: 0, [DS('test')]: 1, [DS('teleop')]: 1}, mode: 'TEST:good'},
+    {name: 'autonomous and teleop', over: {[DS('teleop')]: 1}, mode: 'AUTO:good'},
+    {name: 'enabled in no mode', over: {[DS('autonomous')]: 0}, mode: 'ENABLED:good'},
+    {name: 'no enabled reading', over: {}, absent: [DS('enabled')], mode: 'NO DATA:neutral'},
+  ];
+  for (const row of rows) {
+    const h = connectWith(row.over, row.absent);
+    const got = shown(renderWidget(widgetOf('match'), h.model, h.clock.now));
+    assert.equal(got.mode, row.mode, row.name);
+    assert.equal(got.stale, false, `${row.name}: a current tick drawn stale`);
+  }
+
+  // No feed yet: no data, marked stale.
+  const none = harness();
+  assert.deepEqual(shown(renderWidget(widgetOf('match'), none.model, 0)),
+                   {mode: 'NO DATA:neutral', big: null, tags: ['STALE:stale'], stale: true});
+  // The feed stops: current through STALE_MS after the last tick, then the
+  // last word stays, marked STALE, never a bare green AUTO.
+  const stopped = connectWith({});
+  stopped.at(STALE_MS);
+  assert.equal(shown(renderWidget(widgetOf('match'), stopped.model, STALE_MS)).stale, false);
+  stopped.at(STALE_MS + 1);
+  assert.deepEqual(shown(renderWidget(widgetOf('match'), stopped.model, STALE_MS + 1)),
+                   {mode: 'AUTO:good', big: null, tags: ['STALE:stale'], stale: true});
+});
+
+// REQ-OPS-39: the battery figure is red and tagged LOW strictly below the
+// layout's warn_below_v (12 V in the 2026 layout), BROWNOUT is its own tag,
+// and a reading the hardware does not vouch for (health_valid 0) is "no
+// reading", never a figure or a verdict.
+test('the power widget marks a low battery, a brownout and an invalid reading', () => {
+  assert.equal((widgetOf('power') as {warn_below_v: number}).warn_below_v, 12);
+  const V = 'hw/status/battery_v', BROWNOUT = 'hw/status/brownout';
+  const VALID = 'hw/status/health_valid';
+  const rows: {name: string; over: Record<string, number>; absent?: string[]; big: string;
+               tags: string[]}[] = [
+    {name: 'nominal', over: {}, big: '12.61 V', tags: []},
+    {name: 'at the bound', over: {[V]: 12}, big: '12.00 V', tags: []},
+    {name: 'just below the bound', over: {[V]: 11.99}, big: '11.99 V:bad', tags: ['LOW:bad']},
+    {name: 'brownout at a good voltage', over: {[BROWNOUT]: 1}, big: '12.61 V',
+     tags: ['BROWNOUT:bad']},
+    {name: 'brownout and low', over: {[V]: 6.8, [BROWNOUT]: 1}, big: '6.80 V:bad',
+     tags: ['LOW:bad', 'BROWNOUT:bad']},
+    {name: 'invalid reading of a low voltage', over: {[V]: 6.8, [BROWNOUT]: 1, [VALID]: 0},
+     big: 'no reading', tags: []},
+    {name: 'no health_valid channel', over: {[V]: 11.99}, absent: [VALID], big: '11.99 V:bad',
+     tags: ['LOW:bad']},
+    {name: 'no battery channel', over: {}, absent: [V], big: 'no data', tags: []},
+  ];
+  for (const row of rows) {
+    const h = connectWith(row.over, row.absent);
+    const got = shown(renderWidget(widgetOf('power'), h.model, h.clock.now));
+    assert.equal(got.big, row.big, row.name);
+    assert.deepEqual(got.tags, row.tags, row.name);
+  }
+});
+
+// REQ-OPS-39: the field widget says when the pose is not to be trusted
+// (POSE NOT VALID, red; NOT LOCALIZED, amber; a flag never received counts
+// as false), both when both hold, and NO POSE without a pose; the robot is
+// still drawn from a pose it has.
+test('the field widget tags an invalid, unlocalized or missing pose', () => {
+  const VALID = 'pose_estimator/state/valid', LOCALIZED = 'pose_estimator/state/localized';
+  const rows: {name: string; over: Record<string, number>; absent?: string[]; tags: string[];
+               robot: boolean}[] = [
+    {name: 'nominal', over: {}, tags: [], robot: true},
+    {name: 'not valid', over: {[VALID]: 0}, tags: ['POSE NOT VALID:bad'], robot: true},
+    {name: 'not localized', over: {[LOCALIZED]: 0}, tags: ['NOT LOCALIZED:warn'], robot: true},
+    {name: 'neither', over: {[VALID]: 0, [LOCALIZED]: 0},
+     tags: ['POSE NOT VALID:bad', 'NOT LOCALIZED:warn'], robot: true},
+    {name: 'flags never received', over: {}, absent: [VALID, LOCALIZED],
+     tags: ['POSE NOT VALID:bad', 'NOT LOCALIZED:warn'], robot: true},
+    {name: 'no yaw', over: {}, absent: ['pose_estimator/state/pose/yaw_rad'],
+     tags: ['NO POSE:neutral'], robot: false},
+  ];
+  for (const row of rows) {
+    const h = connectWith(row.over, row.absent);
+    const html = renderWidget(widgetOf('field'), h.model, h.clock.now);
+    assert.deepEqual(shown(html).tags, row.tags, row.name);
+    assert.equal(html.includes('class="robot"'), row.robot, row.name);
+  }
+});
+
+// REQ-OPS-39: a number widget is red and tagged LOW strictly below
+// warn_below and HIGH strictly above warn_above; a value at either bound, or
+// never received, is neither.
+test('the number widget marks a value outside its warn bounds, the bounds inclusive', () => {
+  const FLYWHEEL = 'shooter/state/flywheel_velocity_rps';
+  const widget = parseLayout({columns: 2, rows: 1, widgets: [
+    {kind: 'number', at: [0, 0, 2, 1], title: 'Flywheel', channels: {channel: FLYWHEEL},
+     precision: 2, warn_below: 50, warn_above: 60}
+  ]}).widgets[0];
+  const rows: {value: number|null; big: string; tags: string[]}[] = [
+    {value: 49.99, big: '49.99 rps:bad', tags: ['LOW:bad']},
+    {value: 50, big: '50.00 rps', tags: []},
+    {value: 55, big: '55.00 rps', tags: []},
+    {value: 60, big: '60.00 rps', tags: []},
+    {value: 60.01, big: '60.01 rps:bad', tags: ['HIGH:bad']},
+    {value: null, big: 'no data', tags: []},
+  ];
+  for (const row of rows) {
+    const h = row.value === null ? connectWith({}, [FLYWHEEL]) :
+                                   connectWith({[FLYWHEEL]: row.value});
+    const got = shown(renderWidget(widget, h.model, h.clock.now));
+    assert.equal(got.big, row.big, `flywheel ${row.value}`);
+    assert.deepEqual(got.tags, row.tags, `flywheel ${row.value}`);
+  }
+});
+
+// REQ-OPS-39: a pre-match check's bounds are inclusive (`at_least` passes at
+// its bound and fails just below; `at_most` the mirror), both together a
+// band, and `equals` compares a bool, a number or an enum label; a check
+// whose channel was never received has no verdict (null).
+test('checkPasses: each condition on both sides of its bound and at it', () => {
+  const V = 'hw/status/battery_v', CONFIGURED = 'hw/status/configured';
+  const INHIBIT = 'intake/state/inhibit';
+  const item = (over: Partial<CheckItem>): CheckItem =>
+      ({label: 'c', channel: V, equals: null, at_least: null, at_most: null, ...over});
+  const least = item({at_least: 12.5}), most = item({at_most: 14});
+  const band = item({at_least: 12.5, at_most: 14});
+  const rows: {name: string; over: Record<string, number>; absent?: string[];
+               item: CheckItem; pass: boolean|null}[] = [
+    // The 2026 layout's "Battery" check is at_least 12.5.
+    {name: 'at_least, far below', over: {[V]: 11}, item: least, pass: false},
+    {name: 'at_least, just below', over: {[V]: 12.49}, item: least, pass: false},
+    {name: 'at_least, at', over: {[V]: 12.5}, item: least, pass: true},
+    {name: 'at_least, just above', over: {[V]: 12.51}, item: least, pass: true},
+    {name: 'at_most, just below', over: {[V]: 13.99}, item: most, pass: true},
+    {name: 'at_most, at', over: {[V]: 14}, item: most, pass: true},
+    {name: 'at_most, just above', over: {[V]: 14.01}, item: most, pass: false},
+    {name: 'band, below', over: {[V]: 12.49}, item: band, pass: false},
+    {name: 'band, low edge', over: {[V]: 12.5}, item: band, pass: true},
+    {name: 'band, high edge', over: {[V]: 14}, item: band, pass: true},
+    {name: 'band, above', over: {[V]: 14.01}, item: band, pass: false},
+    {name: 'equals true, true', over: {[CONFIGURED]: 1},
+     item: item({channel: CONFIGURED, equals: true}), pass: true},
+    {name: 'equals true, false', over: {[CONFIGURED]: 0},
+     item: item({channel: CONFIGURED, equals: true}), pass: false},
+    {name: 'equals false, false', over: {[CONFIGURED]: 0},
+     item: item({channel: CONFIGURED, equals: false}), pass: true},
+    {name: 'equals false, true', over: {[CONFIGURED]: 1},
+     item: item({channel: CONFIGURED, equals: false}), pass: false},
+    {name: 'equals a number, equal', over: {[DS('station')]: 2},
+     item: item({channel: DS('station'), equals: 2}), pass: true},
+    {name: 'equals a number, one more', over: {[DS('station')]: 3},
+     item: item({channel: DS('station'), equals: 2}), pass: false},
+    {name: 'equals a label, that label', over: {[INHIBIT]: 1},
+     item: item({channel: INHIBIT, equals: 'SHOOTER_FULL'}), pass: true},
+    {name: 'equals a label, another label', over: {[INHIBIT]: 0},
+     item: item({channel: INHIBIT, equals: 'SHOOTER_FULL'}), pass: false},
+    {name: 'never received', over: {}, absent: [V], item: least, pass: null},
+  ];
+  for (const row of rows) {
+    const h = connectWith(row.over, row.absent);
+    assert.equal(checkPasses(h.model.latest, row.item), row.pass, row.name);
+  }
+});
+
+// REQ-OPS-39: the field widget draws the robot at its pose in WPILib field
+// coordinates (blue origin, +x away from the blue wall, +y left, yaw
+// counter-clockwise from +x; the Field panel's convention) on an SVG whose y
+// points down, the same for either alliance: the heading's tip, 0.6 m along
+// the robot's +x, lands at (x + 0.6 cos yaw, y + 0.6 sin yaw) on the field,
+// so SVG's rotate, clockwise on screen, takes minus the yaw in degrees.
+test('the field widget draws the robot heading along its yaw, for either alliance', () => {
+  const poses = [
+    {x: 3.2, y: 4.1, yaw: Math.PI / 6, transform: 'translate(3.200 3.969) rotate(-30.0)'},
+    {x: 12.5, y: 1.7, yaw: -2 * Math.PI / 3,
+     transform: 'translate(12.500 6.369) rotate(120.0)'},
+  ];
+  for (const pose of poses) {
+    for (const alliance of [1, 2]) {  // red, blue
+      const h = connectWith({
+        'pose_estimator/state/pose/x_m': pose.x, 'pose_estimator/state/pose/y_m': pose.y,
+        'pose_estimator/state/pose/yaw_rad': pose.yaw, [DS('alliance')]: alliance
+      });
+      const html = renderWidget(widgetOf('field'), h.model, h.clock.now);
+      const what = `pose ${JSON.stringify(pose)}, alliance ${alliance}`;
+      const m = html.match(/<g transform="(translate\(([-\d.]+) ([-\d.]+)\) rotate\(([-\d.]+)\))">/);
+      assert.ok(m, `${what}: no robot in ${html}`);
+      assert.equal(m[1], pose.transform, what);
+      assert.match(html, /<path class="heading" d="M0 0 L0.6 0"\/>/);
+      const [tx, ty, rad] = [Number(m[2]), Number(m[3]), Number(m[4]) * Math.PI / 180];
+      const tip = {x: tx + 0.6 * Math.cos(rad), y: FIELD_HEIGHT_M - (ty + 0.6 * Math.sin(rad))};
+      assert.ok(Math.abs(tip.x - (pose.x + 0.6 * Math.cos(pose.yaw))) < 0.002 &&
+                    Math.abs(tip.y - (pose.y + 0.6 * Math.sin(pose.yaw))) < 0.002,
+                `${what}: heading tip drawn at field (${tip.x}, ${tip.y})`);
+    }
+  }
 });

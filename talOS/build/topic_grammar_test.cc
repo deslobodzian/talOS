@@ -96,11 +96,19 @@ TEST(TopicGrammar, StarlarkTablesMatchNamesH) {
             abbreviations);
   EXPECT_EQ(Entries(probes, "owner_abbreviation", /*expect_ok=*/false),
             abbreviations);
+  EXPECT_EQ(Entries(probes, "last_abbreviation", /*expect_ok=*/false),
+            abbreviations);
+  // An abbreviation is refused as a whole segment, not as one word of one.
+  EXPECT_EQ(Entries(probes, "word_abbreviation", /*expect_ok=*/true),
+            abbreviations);
 
   std::set<std::string> suffixes;
   for (const auto suffix : naming::kDirectionSuffixes) suffixes.emplace(suffix);
   EXPECT_EQ(Entries(probes, "suffix", /*expect_ok=*/false), suffixes);
   EXPECT_EQ(Entries(probes, "owner_suffix", /*expect_ok=*/false), suffixes);
+  EXPECT_EQ(Entries(probes, "last_suffix", /*expect_ok=*/false), suffixes);
+  // A direction suffix is refused only at a segment's end.
+  EXPECT_EQ(Entries(probes, "inner_suffix", /*expect_ok=*/true), suffixes);
 }
 
 }  // namespace

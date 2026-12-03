@@ -103,13 +103,13 @@ class StopPathsTest(unittest.TestCase):
             subprocess.run([fixture, directory] + ([mode] if mode else []), check=True)
             return subprocess.run([binary, directory], capture_output=True, text=True)
 
-    # REQ-SAFE-07, REQ-SAFE-02 (bench evidence, docs/BENCH.md "Reading a
-    # trial"): a recorded session of stop path 2 (teleop stopped 300 ms,
-    # stick held) and stop path 1 (a Driver Station disable) reads as the
-    # lines each trial's Pass column measures between: the lane's PAUSE and
-    # the first neutral request, the disabling packet and State, the first
-    # State at 0 V; and a log's lost records read as a LOG GAP, with the
-    # PAUSE it causes, not as the robot's silence.
+    # Bench evidence (docs/BENCH.md "Reading a trial"): a recorded session of
+    # stop path 2 (teleop stopped 300 ms, stick held) and stop path 1 (a
+    # Driver Station disable) reads as the lines each trial's Pass column
+    # measures between: the lane's PAUSE and the first neutral request, the
+    # disabling packet and State, the first State at 0 V; and a log's lost
+    # records read as a LOG GAP, with the PAUSE it causes, not as the robot's
+    # silence.
     def test_recorded_stop_paths(self):
         result = self.run_tool()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -157,11 +157,11 @@ class StopPathsTest(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn("stop_paths: hardware packets not decoded", result.stderr)
 
-    # REQ-SAFE-02, REQ-SAFE-07, REQ-OPS-21: hardware_node publishes
-    # /hw/state/driver_station via ds_pub_->write(pkt) with zero SEND records
-    # logged; real sessions contain only subscriber MESSAGE records. stop_paths
-    # must select one subscriber's MESSAGE stream (never pooling duplicate
-    # readers) so the Driver Station disable event appears in Stop Path 1.
+    # hardware_node publishes /hw/state/driver_station via ds_pub_->write(pkt)
+    # with zero SEND records logged; real sessions contain only subscriber
+    # MESSAGE records. stop_paths must select one subscriber's MESSAGE stream
+    # (never pooling duplicate readers) so the Driver Station disable event
+    # appears in Stop Path 1.
     def test_reads_driver_station_from_one_subscriber_when_no_send_logged(self):
         files = runfiles.Create()
         fixture = files.Rlocation("_main/talOS/launcher/stop_paths_fixture")

@@ -28,7 +28,17 @@ bazel run //talOS/simulation:sim_gateway -- \
 ```
 
 The gateway prints `active_ticks`, `first_wheel_rotations`,
-`first_wheel_rps` and `command_active` on shutdown. The backend choice is
+`first_wheel_rps` and `command_active` on shutdown, and with `--physics` a
+second line, `sim_gateway: stepped_s=S dropped_s=D dropped_ticks=N`: the
+time the physics models advanced and the time they dropped, in seconds to
+the millisecond, and the ticks that dropped it. A tick more than 50 ms after
+the last (a host stall) advances them 50 ms and drops the rest, never caught
+up; the first drop, and further drops at most once a second, are logged to
+stderr as `sim_gateway: time dilation, the host ran slower than real time:
+stepped_s=S dropped_s=D dropped_ticks=N`, so a mechanism that lags the State
+clock after a stall says why. The MuJoCo gateway reports its plant's clock
+instead, in the same fields
+([its README](mujoco/README.md#the-mujoco-gateway)). The backend choice is
 logged to stderr (`backend=ideal|physics`); with `--physics` the same line
 gives the start pose and where it came from,
 `start_pose=X,Y,YAW (--start-pose|config|default)`.
@@ -43,7 +53,7 @@ the gateway's enable gate follows that same mode. The bridge publishes these
 packets on `/hw/state/driver_station`, just as it does for the RoboRIO.
 Packets are emitted every 20000 µs (50 Hz), and at once on the tick a new mode
 starts, matching the RoboRIO, even when physics and hardware snapshots run at
-200 Hz.
+200 Hz; `talOS/driver_station/sampler.h` decides when.
 The gateway listens on loopback UDP `[robot] controller_port` of its
 `--config` and sends to `[robot] local_port`, the ports a bridge on the same
 config uses; `--port N` and `--remote-port N` override them. The launcher
@@ -51,6 +61,12 @@ passes both flags from the ports it gives the bridge (the config's, or its
 own `--remote-port` and `--local-port`), so neither a launched nor a
 hand-run simulator needs a port argument written by hand, unless the launch
 overrides the config's ports.
+`--describe` prints the gateway's endpoint description (JSON) on stdout and
+exits without opening a socket; it is the launcher's probe, which adds
+`--sim` under a `--sim` launch (`--sim` is accepted only with
+`--describe`). `--session-id N`, an unsigned decimal integer the launcher
+passes, tags the gateway's live registry row with the session (0 when
+omitted).
 The schedules and `--duration-s` count from one time zero on the
 main-processor node clock (`talos::event::Poller::now()`: `CLOCK_MONOTONIC` on
 Linux, `CLOCK_MONOTONIC_RAW` on macOS, which counts host sleep). By default it
@@ -61,7 +77,9 @@ up and time its own actions from the same instant. Under `--sim
 --start-sim-gateway`, the launcher passes
 `--schedule-start-file <session_dir>/sim_schedule_start` automatically (unless
 `--sim-gateway-arg` already supplies `--schedule-start-file`) and writes it
-once every non-observer member's loop has started
+once the gateway's loop and every other running member's loop have started,
+observers included (only the Studio bridge never delays it, and a member that
+exited delays it only while a restart that is not quarantined is pending)
 ([launcher](../launcher/README.md#lightweight-simulation-gateway)). Until the
 file exists and its time arrives, the gateway holds the schedules' time-zero
 state (first mode phase, time-0 joystick and fault events). Content that is not a non-negative integer
@@ -87,6 +105,10 @@ headless WPILib simulation's stand-in Driver Station shares.
 
 `--fault-schedule 'start:end:kind:target[:volts]|...'` requires `--physics`.
 Intervals are half-open `[start,end)`, with finite `0 <= start < end`.
+Each acts on the gateway ticks inside it, and every interval acts for at least
+one tick: one that no tick falls inside (shorter than a tick, or spanned by a
+host stall) acts on the first tick at or after its start and ends on the
+next.
 Device targets use logical TOML device names, not physical CAN IDs.
 
 | Kind | Target | Effect |
@@ -94,8 +116,8 @@ Device targets use logical TOML device names, not physical CAN IDs.
 | `motor_disconnect` | Motor name | Invalid feedback, its ages growing, until the interval ends ([as the RoboRIO reports it](../hardware/README.md#simulation-backends-ideal-vs-physics-backed)) |
 | `sensor_disconnect` | Sensor name | Invalid feedback, its ages growing, until the interval ends |
 | `freeze` | Motor name | Hold feedback, its age growing, until the interval ends; the gateway marks it invalid once it is `command_timeout_us` old |
-| `supply_voltage` | `all` | Require fifth field, volts in `[0,16]`; clear the override (`ClearSupplyVoltageOverride()`) at end so `[simulation.battery]` sag (or the resting 12.8 V default) resumes |
-| `reset` | Motor or sensor name | One device-reset edge on the first tick at/after start |
+| `supply_voltage` | `all` | Require fifth field, volts in `[0,16]`; below `[simulation.battery]` `brownout_voltage_v` (6.75 V by default) the State reports brownout; clear the override (`ClearSupplyVoltageOverride()`) at end so `[simulation.battery]` sag (or the resting 12.8 V default) resumes |
+| `reset` | Motor or sensor name | One device-reset edge on the first tick at/after start; under `--physics` a motor on its own rotor then reports its position from 0 where the mechanism was, which keeps moving ([as a reset TalonFX does](../hardware/README.md#simulation-backends-ideal-vs-physics-backed)) |
 | `udp_blackout` | `bridge` | Drop **all outbound UDP**, including DS, hardware state and config ACKs |
 | `forward_limit` | Motor name | Press the switch on its TalonFX forward limit input until the interval ends |
 | `reverse_limit` | Motor name | Press the switch on its TalonFX reverse limit input until the interval ends |
@@ -140,8 +162,11 @@ with the session ID.
 ## True world and injected odometry error
 
 Only `--physics` publishes `/sim/state` (`geometry.OdometrySample`), every
-physics tick (200 Hz in the robot config). Its timestamp uses the
-main-processor node clock; pose uses the blue-alliance field frame (x
+physics tick (200 Hz in the robot config). Its timestamp,
+`sample_time_ns`, is the instant the pose describes on the main-processor
+node clock: the `sample_time_us` of the same tick's State (under the MuJoCo
+gateway, less the plant's lag behind it, the age that State's motion samples
+carry). Pose uses the blue-alliance field frame (x
 downfield, y left, yaw radians CCW+). Velocity is **field-frame** m/s and
 rad/s. Cameras render from this physical pose, not drivetrain odometry.
 The estimator retains its own independent initial pose; a seed mismatch is
@@ -159,7 +184,8 @@ Physics-only flags (all values must be finite; supplying any without
 
 Nominal wheel radius, swerve module coordinates, mechanical end-of-travel hard
 stops, battery sag, chassis mass/traction dynamics, per-mechanism inertia and
-the start pose come from the optional top-level `[simulation]` table
+the start pose come from the optional top-level `[simulation]` table of the
+robot config (config load refuses one in a subsystem)
 (`wheel_radius_m`, `[[simulation.swerve_modules]]`, `[[simulation.hard_stops]]`,
 `[simulation.battery]`, `[simulation.chassis]`, `[[simulation.mechanisms]]`
 and `[simulation.start_pose]`), falling back to `0.0508` m, ±0.30 m name

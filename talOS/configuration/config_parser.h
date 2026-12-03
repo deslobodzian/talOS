@@ -312,8 +312,9 @@ struct RobotConfig {
 
 // The keys of a [subsystems.<name>] table the framework reads: config load,
 // the launcher, talOS/node (period_us, remap) and the devices layer. Every
-// other key is a parameter of some node (Node::param, param_of), which the
-// launcher checks against the keys the nodes' --describe probes report.
+// other key but those of detail::kRobotConfigSections, which config load
+// refuses there, is a parameter of some node (Node::param, param_of), which
+// the launcher checks against the keys the nodes' --describe probes report.
 inline constexpr std::string_view kFrameworkSubsystemKeys[] = {
     "node",        "critical",       "period_us",       "remap",
     "targets",     "teleop",         "motors",          "sensors",
@@ -345,6 +346,11 @@ inline constexpr std::pair<std::string_view, std::string_view> kSections[] = {
 static_assert(std::ranges::all_of(kSections, [](const auto& section) {
   return IsFrameworkSubsystemKey(section.second);
 }));
+
+// Sections of the robot config's top level that config load refuses in a
+// subsystem's table, where they would be node parameters nothing reads.
+// Kept in the header for tools/new_subsystem_test.py, as kSections is.
+inline constexpr std::string_view kRobotConfigSections[] = {"simulation"};
 
 // Read and parse one TOML file; every error names the file.
 toml::table ParseTomlFile(const std::string& path);
@@ -380,6 +386,17 @@ uint16_t ResolveControllerPort(const RobotConfig& config,
 
 uint16_t ResolveLocalPort(const RobotConfig& config, uint16_t cli_override);
 
+// The topic node `node` opens when it opens `topic`, under its
+// [subsystems.<node>.remap] table: the entry for `topic` as opened, else, for
+// a relative `topic`, the entry for its expansion `/<node>/<topic>`, else that
+// expansion; a relative entry goes under `/<node>/`. The one resolution:
+// talOS/node opens every topic through it, and the launcher's lint and node
+// startup's operator-arming check find where a subsystem's Target reads its
+// `target/<source>` with it.
+// std::invalid_argument when the entry it uses is not a string.
+std::string ResolveNodeTopic(const RobotConfig& config, std::string_view node,
+                             std::string_view topic);
+
 // Parses the canonical single-file view. toml_data keeps the table, which is
 // what GetSubsystemTable answers from. Build-time resolution can parse an
 // incomplete hardware inventory; only runtime requires a deployable inventory.
@@ -390,6 +407,8 @@ RobotConfig ParseRobotConfigString(std::string_view toml_content);
 
 // Resolve once for runtime and build tools. Readers may track dependencies or
 // supply pending file contents without changing include/manifest semantics.
+// A config file (`path`, its include, subsystem and defaults files) whose
+// name does not end in `.toml` is refused before `read` sees it.
 // `data(path, label)` sees every non-TOML file the config names (the
 // effective [trajectories] entries, [studio] dashboard and
 // [simulation.mujoco] robot_model and robot_model_files), resolved against

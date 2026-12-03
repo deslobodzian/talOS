@@ -93,12 +93,22 @@ affected tests (docs only) skips the test step: rung 2 is then
 
 Rung 3 is `tools/prepush.sh [--ref <commit>] [--full]`. It checks the commit out in a
 new worktree under `${TMPDIR:-/tmp}`, makes its tracked files read-only with
-CI's own step, runs CI's source lints (`tools/source_lints.sh`: test time,
-testing rules, links, requirement trace, node test matrix, `bazel_dep`
-listing, `layers-src` (`tools/check_layers.py --source-only`),
-commissioning) and `tools/format.sh --check`
+CI's own step, runs CI's source lints (`tools/source_lints.sh`, whose
+header describes each: `test-time`, `testing-rules`, `links`,
+`todo-citations` (every TODO.md entry a file cites exists), `trace`
+(requirement trace), `node-matrix`, `deps` (`bazel_dep` listing),
+`layers-src` (`tools/check_layers.py --source-only`), `wire-byte-order`
+(no wire codec copies a host's object representation), `commissioning`) and
+`tools/format.sh --check`
 on the branch's diff against its merge base with `origin/main`, as CI's
-clang-format job, then `bazel build //...`, then `tools/check_host_includes.py`
+clang-format job (an upstream counts here and below only when it is a
+branch of `origin`: a peer's or a local one counts as none; with neither
+`origin/main` nor an upstream, format checks
+every file, and a `commissioning` step of its own,
+`tools/check_commissioning.py --unpushed`, judges the commits on no
+`origin` branch (another remote's, a peer's, has met no CI), and fails
+when `origin` has no remote-tracking branch, since nothing then shows
+which commits are new), then `bazel build //...`, then `tools/check_host_includes.py`
 on the `.d` file of every compile in that build, cache hits included (no
 compile read a header from the host's include tree but the C library's,
 the kernel's or the C++ standard library's), then `bazel test //...` with no
@@ -115,22 +125,26 @@ anything under `talOS/` (its
 check (`tools/test_rio_in_the_loop.py --wpilib`, about 30 s) when they touch
 that tool, `bench/`, the RoboRIO program, anything under `talOS/`, or what
 its binaries are built with (`MODULE.bazel`, `third_party/`,
-`.bazelversion`, `talos.bazelrc`), checks that all of these left the worktree unchanged, and runs the pnpm
-checks when they touch `studio/`. With `--full` it also runs CI's sanitizer
+`.bazelversion`, `talos.bazelrc`), runs the pnpm checks when they touch
+`studio/`, and last checks that no step that ran in the worktree (the
+`--full` ones below and the pnpm checks included) changed a tracked file
+there or left a file git does not ignore. With `--full` it also runs CI's sanitizer
 lanes (`tools/sanitizer_lane.sh tsan` and `asan`, the script CI's sanitizer
 jobs run; 5 to 10 minutes each cold) and CI's soak with its branch seed,
 for 48 s of enabled cycles rather than CI's 180 s (the shortest run that injects
 every fault kind), and the RoboRIO-in-the-loop check whatever the commits
 touch; after a failed build those steps are SKIPPED. **A push of more
 than 20 commits runs `tools/prepush.sh --full`**: without it, such a range
-(since the branch's upstream; with none, the commits on no remote-tracking
-branch) is reported first as the step `full` SKIPPED, the other steps still
+(since the branch's upstream; with none, the commits on no branch of
+`origin`) is reported first as the step `full` SKIPPED, the other steps still
 run, and the run exits nonzero. Every robot and example config's
 `--describe-only` runs as its `talos_graph_test`, the bundle test's fixture
 `bench/main_processor/bundle_testdata` included. When the commits to push
-touch `MODULE.bazel`, `REPO.bazel`, `talos.bazelrc`, `.bazelversion`,
-`third_party/`, `talOS/`, `studio/`, `tools/`, `examples/robot_repo/`, or
-`examples/wrist_repo/`, prepush also runs `dependent-robot_repo` and
+touch what those repositories read from talOS (`MODULE.bazel`, the root
+`BUILD.bazel`, `REPO.bazel`, `.bazelignore`, `.gitattributes`,
+`talos.bazelrc`, `.bazelversion`, `third_party/`, `talOS/`, `studio/`,
+`tools/`, `controller_processor/`, `docs/REQUIREMENTS.md`) or
+`examples/robot_repo/` or `examples/wrist_repo/`, prepush also runs `dependent-robot_repo` and
 `dependent-wrist_repo` (`bazel test //... @talos//talOS/configuration:config_fuzz_test`
 in each; CI's `robot-repo` job also sets `--test_env=TALOS_REQUIRE_STUDIO_PAGES=1`) and `scaffold-robot_repo` (`tools/check_robot_repo_scaffold.sh`).
 CI additionally runs `buildifier`, the full `tools/check_layers.py` Bazel
@@ -148,7 +162,10 @@ when its `studio/node_modules/.pnpm/lock.yaml` matches the worktree's
 `studio/pnpm-lock.yaml` (otherwise running an offline `pnpm install`, and
 reporting studio SKIPPED if that fails). It prints one
 line per step and exits nonzero if any failed; the script's header lists
-its flags and steps. With `TALOS_ROBOT_REPOSITORY` set to the checkout of
+its flags and steps. Its Python tools and the source lints run under
+`TALOS_PYTHON` when it is set, else `python3`; the commissioning check
+needs Python 3.11 or later, so on macOS, whose `python3` is 3.9,
+`TALOS_PYTHON` names a newer one, and an older one fails that step. With `TALOS_ROBOT_REPOSITORY` set to the checkout of
 a robot repository that consumes talOS, it also runs
 `tools/check_robot_repository.sh` on it: `bazel build //...` and `bazel
 test //...` in a copy of that repository's committed tree, with `@talos`

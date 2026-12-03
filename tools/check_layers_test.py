@@ -10,8 +10,8 @@ from unittest import mock
 
 from tools import check_layers
 
-# label -> (generator macro or None, [deps]). Every label is a rule. With
-# ARCH-2 resolved, ALLOWLIST is empty and this graph passes with no exceptions.
+# label -> (generator macro or None, [deps]). Every label is a rule.
+# ALLOWLIST is empty and this graph passes with no exceptions.
 GRAPH = {
     "//talOS/memory:residency": (None, []),
     "//talOS/memory:shared_memory": (None, ["//talOS/memory:residency"]),
@@ -215,8 +215,10 @@ def matches(label, pattern):
     return package(label) == root or package(label).startswith(root + "/")
 
 
-# Default restricted visibility table matching the real BUILD files (ARCH-2).
+# Default restricted visibility table matching the real BUILD files,
+# and the public node API the visibility controls look for.
 VISIBILITY = {
+    "//talOS/node:node": ("//visibility:public",),
     "//talOS/node:access": (
         "//talOS/devices:__pkg__", "//talOS/launcher:__pkg__",
         "//talOS/node:__pkg__", "//talOS/node_api:__pkg__",
@@ -361,7 +363,8 @@ class FakeBazel:
             generator, _ = self.graph[label]
             pkg = package(label)
             if (generator in check_layers.NODE_GENERATORS and
-                    pkg.split("/")[0] in check_layers.NODE_ROOTS):
+                    any(matches(label, root + "/...")
+                        for root in check_layers.NODE_ROOTS)):
                 samples.setdefault(pkg, label)
         return samples
 
@@ -543,6 +546,74 @@ class CheckLayersTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 1, out)
                 self.assertIn(f"  {to}\n", out)
 
+    # REQ-SAFE-27, REQ-CONTRACT-16: new_subsystem's goldens under
+    # tools/scaffold_testdata are robot nodes: talOS/ never depends on them,
+    # they share only messages, and no privileged target is visible to them.
+    def test_scaffold_goldens_are_robot_code(self):
+        gripper = "//tools/scaffold_testdata/gripper:gripper"
+        for label, graph, visibility, finding in (
+                ("talOS below them",
+                 with_edge("//talOS/vision:vision", gripper), None,
+                 "talOS/ below robots"),
+                ("a privileged target visible to them", GRAPH,
+                 dict(VISIBILITY, **{"//talOS/rtms:rtms": VISIBILITY[
+                     "//talOS/rtms:rtms"] + (
+                         "//tools/scaffold_testdata:__subpackages__",)}),
+                 "visible to node package //tools/scaffold_testdata/gripper"),
+                ("another node package's class",
+                 with_edge(gripper,
+                           "//bench/main_processor/motor:motor"), None,
+                 "node package tools/scaffold_testdata/gripper shares only "
+                 "messages")):
+            with self.subTest(label=label):
+                failures, out = run(graph, visibility=visibility)
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(finding, out)
+
+    # REQ-CONTRACT-16, REQ-SAFE-27: a well-formed query that sees nothing
+    # (a render() or backend change that drops a filter's operand, swaps a
+    # somepath's arguments or loses the visibility answer) fails the run
+    # instead of passing every check it judges.
+    def test_a_query_that_sees_nothing_fails_closed(self):
+        class Blind(FakeBazel):
+            def __init__(self, blind):
+                super().__init__(GRAPH)
+                self.blind = blind
+
+            def somepath(self, frm, to):
+                return [] if self.blind == "path" else super().somepath(
+                    frm, to)
+
+            def direct(self, frm, to):
+                return [] if self.blind == "direct" else super().direct(
+                    frm, to)
+
+            def members(self, target_set):
+                if self.blind == "testonly" and target_set.except_testonly:
+                    return set()
+                return super().members(target_set)
+
+            def public_targets(self, targets):
+                return [] if self.blind == "public" else (
+                    super().public_targets(targets))
+
+            def visible_to(self, target_label, targets):
+                return [] if self.blind == "visible" else (
+                    super().visible_to(target_label, targets))
+
+        for blind, finding in (
+                ("path", "control: talOS/devices depends on talOS/node"),
+                ("direct", "control: non-testonly talOS/trajectory"),
+                ("testonly", "except attr(testonly, 1,"),
+                ("public", "public-visibility query does not report"),
+                ("visible", "visibility query does not see")):
+            with self.subTest(blind=blind):
+                out = io.StringIO()
+                failures = check_layers.run(Blind(blind), out)
+                self.assertGreaterEqual(failures, 1, out.getvalue())
+                self.assertIn(finding, out.getvalue())
+                self.assertIn("fail closed", out.getvalue())
+
     # REQ-SAFE-27, REQ-CONTRACT-16
     def test_testonly_target_outside_node_may_dep_on_transport(self):
         graph = with_edge("//bench/main_processor/simulation:closed_loop_test",
@@ -711,7 +782,8 @@ class CheckLayersTest(unittest.TestCase):
         # returns empty without leaving dangling graph edges.
         graph = {
             label: (
-                None if (package(label).split("/")[0] in check_layers.NODE_ROOTS
+                None if (any(matches(label, root + "/...")
+                             for root in check_layers.NODE_ROOTS)
                          and val[0] in check_layers.NODE_GENERATORS)
                 else val[0],
                 val[1],
@@ -1832,7 +1904,7 @@ class CheckNodeSourcesTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 1, f"{name}: {out}")
                 self.assertIn("bench/arm/BUILD:1:", out)
 
-    # REQ-CONTRACT-16, REQ-DEV-25
+    # REQ-CONTRACT-16
     def test_bazel_query_exit_3_rejects_ansi_prefixed_and_relative_external_errors(
             self):
         bazel = check_layers.Bazel()
@@ -2532,6 +2604,416 @@ class CheckNodeSourcesTest(unittest.TestCase):
         self.assertEqual(failures, 0, out)
 
 
+# The talos package as talOS/python/talos writes it: the C ABI binding
+# imported into public modules, and a C ABI header.
+TALOS_PY = {
+    "talOS/python/talos/__init__.py":
+        'from talos import _abi\n'
+        'from talos._abi import TalosError, lib\n'
+        'from talos._messages import Message, message_type\n'
+        '__all__ = ["Motor", "TalosError", "Message"]\n'
+        'class Motor:\n    def __init__(self):\n        self._handle = 0\n',
+    "talOS/python/talos/_abi.py": 'lib = None\n',
+    "talOS/python/talos/_messages.py": 'class Message:\n    pass\n',
+    "talOS/python/talos/devices.py":
+        'from talos import _abi\nfrom talos._abi import TalosError, lib\n'
+        'class Motor:\n    pass\nclass _OnNode:\n    pass\n',
+    "talOS/python/talos/testing.py":
+        'from talos._abi import lib\nclass Sim:\n    pass\n',
+    "talOS/node_api/node_api.h":
+        'int64_t talos_node_publish(TalosNode* node, const char* topic);\n',
+}
+
+
+def run_python(robot_files):
+    files = {**TALOS_PY, **robot_files}
+    out = io.StringIO()
+    failures = check_layers.run_python_checks(
+        sorted(files), files.__getitem__, out=out)
+    return failures, out.getvalue()
+
+
+def python_findings(source, path="bench/arm/arm.py"):
+    """The VIOLATION lines run_python prints for one robot file."""
+    _, out = run_python({path: source})
+    return [line for line in out.splitlines()
+            if line.startswith(f"VIOLATION {path}:")]
+
+
+class CheckRobotPythonTest(unittest.TestCase):
+    # REQ-CONTRACT-15 (RULES.md 2 and 7): robot Python, its tests
+    # included, reaches talOS only through the public talos API: no private
+    # module or name (a leading underscore), no module's copy of the C ABI
+    # binding (`lib`), no C ABI entry point and no direct load of its
+    # library, however the import is spelled.
+    def test_a_reach_past_the_public_talos_api_is_refused(self):
+        for name, source, said in (
+                ("import", "import talos._abi\n", "`talos._abi` is private"),
+                ("import as", "import talos._abi as a\n", "`talos._abi`"),
+                ("from module", "from talos._abi import lib\n",
+                 "`talos._abi`"),
+                ("from package", "from talos import _abi\n", "`talos._abi`"),
+                ("from package as", "from talos import _messages as m\n",
+                 "`talos._messages`"),
+                ("attribute", "import talos\ntalos._abi.lib\n",
+                 "`talos._abi`"),
+                ("alias attribute", "import talos as t\nt._abi\n",
+                 "`talos._abi`"),
+                ("binding in talos", "import talos\nx = talos.lib\n",
+                 "`talos.lib` is talos._abi's C ABI binding"),
+                ("binding imported", "from talos import lib\n",
+                 "`talos.lib` is talos._abi's C ABI binding"),
+                ("binding in a submodule",
+                 "import talos.devices\ntalos.devices.lib\n",
+                 "`talos.devices.lib`"),
+                ("submodule alias", "from talos import devices as d\n"
+                 "d._OnNode\n", "`talos.devices._OnNode`"),
+                ("underscore on a public class",
+                 "import talos\ntalos.Motor._handle\n", "`_handle`"),
+                ("star from a module without __all__",
+                 "from talos.devices import *\n", "import *` brings in"),
+                ("getattr literal", 'import talos\ngetattr(talos, "_abi")\n',
+                 "`talos._abi`"),
+                ("getattr computed", "import talos\ngetattr(talos, n)\n",
+                 "computed name cannot be checked"),
+                ("vars", "import talos\nvars(talos)\n", "vars() of a talos"),
+                ("import_module",
+                 'import importlib\nimportlib.import_module("talos._abi")\n',
+                 "names a private talos module"),
+                ("__import__", '__import__("talos.devices._x")\n',
+                 "names a private talos module"),
+                ("sys.modules", 'import sys\nsys.modules["talos._abi"]\n',
+                 "names a private talos module"),
+                ("library load",
+                 'import ctypes\nctypes.CDLL("libtalos_node.so")\n',
+                 "names libtalos_node"),
+                ("vendored binding", "lib.talos_node_publish(None, b'x')\n",
+                 "C ABI entry point `talos_node_publish`"),
+                ("a test file", "from talos._abi import lib\n",
+                 "`talos._abi`"),
+                ("syntax error", "import talos\ndef (\n",
+                 "does not parse as Python")):
+            with self.subTest(name):
+                path = ("bench/arm/node_test.py" if name == "a test file"
+                        else "bench/arm/arm.py")
+                failures, out = run_python({path: source})
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+                self.assertIn(path, out)
+        failures, out = run_python({"examples/arm/talos/__init__.py": ""})
+        self.assertEqual(failures, 1, out)
+        self.assertIn("a robot module named `talos` shadows", out)
+
+    # REQ-CONTRACT-15: a reach into talos' state through an object rather
+    # than a talos module name: a function's globals, a frame, a module's
+    # or instance's __dict__, inspect's module and member lookups,
+    # sys.modules with a computed key, a private field of an object the
+    # file did not make itself, and a relative import resolved in talos.
+    def test_a_reach_through_a_talos_object_is_refused(self):
+        node = ("import talos\nclass A(talos.Node):\n"
+                "    def __init__(self, node):\n"
+                "        self.m = talos.Motor(node, 'x')\n"
+                "    def update(self):\n        {}\n")
+        for name, source, said in (
+                ("method globals",
+                 node.format('lib = self.publish.__globals__["lib"]'),
+                 "`__globals__`"),
+                ("stored talos object's private field",
+                 node.format("self.m._handle"),
+                 "`_handle` of an object this file did not make"),
+                ("getattr on a stored talos object",
+                 node.format('getattr(self.m, "_handle")'),
+                 "`_handle` of an object this file did not make"),
+                ("a parameter's private field",
+                 "def update(node):\n    node._handle\n",
+                 "`_handle` of an object this file did not make"),
+                ("inspect.getmodule",
+                 "import inspect\nimport talos\n"
+                 "inspect.getmodule(talos.Node).lib\n",
+                 "inspect.getmodule"),
+                ("inspect imported by name",
+                 "from inspect import getmembers\n", "inspect.getmembers"),
+                ("relative import_module",
+                 'import importlib\nimportlib.import_module("._abi", '
+                 '"talos")\n', "`talos._abi`"),
+                ("relative import_module, package keyword",
+                 'from importlib import import_module\n'
+                 'import_module("._abi", package="talos.devices")\n',
+                 "`talos.devices._abi`"),
+                ("relative import_module, computed package",
+                 'import importlib\nimportlib.import_module(".x", p)\n',
+                 "cannot be checked"),
+                ("__import__ fromlist",
+                 '__import__("talos", fromlist=["_abi"])\n', "`talos._abi`"),
+                ("module __dict__", "import talos\nx = talos.__dict__\n",
+                 "`__dict__`"),
+                ("vars of an object", "def f(x):\n    vars(x)\n", "vars()"),
+                ("frame globals", "import sys\n"
+                 "sys._getframe(0).f_globals\n", "`f_globals`"),
+                ("sys.modules with a computed key",
+                 "import sys\nimport talos\n"
+                 "sys.modules[talos.Node.__module__]\n", "sys.modules")):
+            with self.subTest(name):
+                failures, out = run_python({"bench/arm/arm.py": source})
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+
+    # REQ-CONTRACT-15: the reach through an object one step further: a
+    # literal getattr of a state attribute, __getattribute__ and
+    # __getstate__, gc's object walks, a talos subclass's inherited private
+    # field, a same-file factory's talos object and a star import of
+    # importlib, each refused at its own line.
+    def test_a_reach_through_reflection_is_refused_at_its_line(self):
+        node = ("import talos\nclass A:\n"
+                "    def __init__(self, node):\n"
+                "        self.m = talos.Motor(node, 'x')\n"
+                "    def update(self):\n        {}\n")
+        for name, source, line, said in (
+                ("literal getattr of __globals__",
+                 "import talos\n"
+                 'lib = getattr(talos.Node.publish, "__globals__")["lib"]\n',
+                 2, "`__globals__`"),
+                ("literal getattr of __globals__ on a stored object",
+                 node.format('getattr(self.m.publish, "__globals__")'), 6,
+                 "`__globals__`"),
+                ("__getattribute__",
+                 node.format('self.m.__getattribute__("_handle")'), 6,
+                 "`__getattribute__`"),
+                ("__getstate__",
+                 node.format('self.m.__getstate__()["_handle"]'), 6,
+                 "`__getstate__`"),
+                ("gc.get_referents",
+                 "import gc\nimport talos\n"
+                 "gc.get_referents(talos.Node.publish)\n", 3,
+                 "gc.get_referents"),
+                ("a talos subclass's inherited private field",
+                 "import talos\nclass M(talos.Motor):\n"
+                 "    def raw(self):\n        return self._handle\n", 4,
+                 "`_handle`"),
+                ("a same-file factory's object",
+                 "import talos\ndef mk():\n"
+                 "    return talos.Motor(None, 'x')\n"
+                 "m = mk()\nm._handle\n", 5,
+                 "`_handle` of an object this file did not make"),
+                ("star import of importlib",
+                 "from importlib import *\n"
+                 'import_module("._abi", "talos")\n', 1, "import *")):
+            with self.subTest(name):
+                findings = python_findings(source)
+                at = [f for f in findings
+                      if f.startswith(f"VIOLATION bench/arm/arm.py:{line}: ")]
+                self.assertTrue(any(said in f for f in at), findings)
+                self.assertTrue(all("(RULES.md 2 / REQ-CONTRACT-15)" in f
+                                    for f in findings), findings)
+
+    # REQ-CONTRACT-15: what the scan cannot follow is refused, not passed:
+    # the reflective builtins and modules as values or under another name,
+    # computed names on an object it cannot prove is the file's own, run-
+    # time code, the module tables, and talos objects passed through a
+    # lambda, comprehension, decorator, walrus, match, container or format
+    # string.
+    def test_a_construct_the_scan_cannot_follow_is_refused(self):
+        node = ("import talos\nclass A:\n"
+                "    def __init__(self, node):\n"
+                "        self.m = talos.Motor(node, 'x')\n"
+                "    def update(self):\n        {}\n")
+        motor = 'talos.Motor(None, "x")'
+        sub = ("import talos\nclass M(talos.Motor):\n"
+               "    def update(self):\n        {}\n")
+        for name, source, said in (
+                ("getattr aliased", "import talos\ng = getattr\n"
+                 'g(talos.Node.publish, "__globals__")\n', "getattr"),
+                ("gc aliased", "import gc as x\nimport talos\n"
+                 "x.get_referents(talos.Node)\n", "gc.get_referents"),
+                ("gc imported by name",
+                 "from gc import get_referents as r\n", "gc.get_referents"),
+                ("gc passed as a value", "import gc\nimport talos\n"
+                 'getattr(gc, "get_" + "referents")\n', "`gc`"),
+                ("operator.attrgetter", "import operator\nimport talos\n"
+                 f'operator.attrgetter("_handle")({motor})\n', "attrgetter"),
+                ("functools.partial of getattr",
+                 "import functools\nimport talos\n"
+                 "functools.partial(getattr, talos.Node.publish)\n",
+                 "getattr"),
+                ("type(obj).__dict__",
+                 f"import talos\ntype({motor}).__dict__\n", "`__dict__`"),
+                ("object.__getattribute__", "import talos\n"
+                 'object.__getattribute__(talos.Node.publish, "__globals__")'
+                 "\n", "`__getattribute__`"),
+                ("concatenated name",
+                 f'import talos\ngetattr({motor}, "_han" + "dle")\n',
+                 "computed name"),
+                ("getattr of a getattr", node.format(
+                    'getattr(getattr(self, "m"), "_handle")'), "`_handle`"),
+                ("eval", "eval(source)\n", "`eval`"),
+                ("exec", "exec(source)\n", "`exec`"),
+                ("compile", 'compile(source, "x", "exec")\n', "`compile`"),
+                ("globals()", 'globals()["talos"]._abi\n', "`globals`"),
+                ("locals()", "locals()\n", "`locals`"),
+                ("vars()", "vars()\n", "`vars`"),
+                ("__builtins__", '__builtins__.getattr\n', "`__builtins__`"),
+                ("builtins", "import builtins\n", "`builtins`"),
+                ("importlib.util",
+                 "import importlib.util\n", "`importlib.util`"),
+                ("sys.modules of talos",
+                 'import sys\nsys.modules["talos"].lib\n', "talos module"),
+                ("import_module of talos", "import importlib\n"
+                 'importlib.import_module("talos").lib\n', "talos module"),
+                ("__import__ of talos", '__import__("talos").lib\n',
+                 "talos module"),
+                ("import_module of a computed name",
+                 "import importlib\nimportlib.import_module(name)\n",
+                 "computed"),
+                ("ctypes", "import ctypes\n"
+                 "ctypes.CDLL('/usr/lib/libSystem.B.dylib')\n", "`ctypes`"),
+                ("ctypes by name", "from ctypes import cast\n", "`ctypes`"),
+                ("ctypes at run time", 'import importlib\n'
+                 'importlib.import_module("ctypes")\n', "`ctypes`"),
+                ("a C ABI name in a string",
+                 'symbol = "talos_node_publish"\n', "talos_node_publish"),
+                ("a C ABI name in bytes",
+                 "symbol = b'talos_node_publish'\n", "talos_node_publish"),
+                ("a robot method run on a talos object",
+                 "import talos\nclass Peek:\n"
+                 "    def leak(self):\n        return self._handle\n"
+                 f"Peek.leak({motor})\n", "method `leak` through its class"),
+                ("a robot method through an aliased class",
+                 "import talos\nclass Peek:\n"
+                 "    def leak(self):\n        return self._handle\n"
+                 f"P = Peek\nP.leak({motor})\n", "method `leak`"),
+                ("a robot method mapped over talos objects",
+                 "import talos\nclass Peek:\n"
+                 "    def leak(self):\n        return self._handle\n"
+                 f"list(map(Peek.leak, [{motor}]))\n", "method `leak`"),
+                ("the talos module aliased",
+                 "import talos\nx = talos\nx.lib\n",
+                 "talos module `talos` as a value"),
+                ("the talos module reloaded", "import importlib\n"
+                 "from talos import devices\n"
+                 "importlib.reload(devices).lib\n",
+                 "talos module `devices` as a value"),
+                ("a robot method through type()",
+                 "import talos\nclass Peek:\n"
+                 "    def leak(self):\n        return self._handle\n"
+                 f"type(Peek()).leak({motor})\n", "method `leak`"),
+                ("a robot method bound by types.MethodType",
+                 "import types\ntypes.MethodType(len, 1)\n",
+                 "types.MethodType"),
+                ("a talos object given a robot class",
+                 f"import talos\nm = {motor}\nm.__class__ = object\n",
+                 "`__class__`"),
+                ("self outside a method",
+                 "def leak(self):\n    return self._handle\n",
+                 "not a method's own receiver"),
+                ("self of a lambda",
+                 "leak = lambda self: self._handle\n",
+                 "not a method's own receiver"),
+                ("self of a staticmethod", "class Peek:\n    @staticmethod\n"
+                 "    def leak(self):\n        return self._handle\n",
+                 "not a method's own receiver"),
+                ("a talos class patched",
+                 "import talos\ntalos.Motor.leak = len\n",
+                 "assigns `leak` on a talos module or class"),
+                ("a builtin's module", "print.__self__.getattr\n",
+                 "`__self__`"),
+                ("every class", "object.__subclasses__()\n",
+                 "`__subclasses__`"),
+                ("a class attribute holding a talos object",
+                 f"import talos\nclass Holder:\n    m = {motor}\n"
+                 "Holder.m._handle\n", "`_handle`"),
+                ("an own object's attribute holding a talos object",
+                 "import talos\nclass Box:\n    pass\n"
+                 f"class A:\n    def __init__(self):\n"
+                 f"        self._box = Box()\n"
+                 f"        self._box.m = {motor}\n"
+                 "    def f(self):\n        return self._box.m._handle\n",
+                 "`_handle`"),
+                ("a generator",
+                 f"import talos\ndef gen():\n    yield {motor}\n"
+                 "for m in gen():\n    m._handle\n", "`_handle`"),
+                ("an exception", "try:\n    pass\nexcept Exception as e:\n"
+                 "    e._handle\n", "`_handle`"),
+                ("try import", "try:\n    import talos as t\n"
+                 "except ImportError:\n    t = None\nt._abi\n",
+                 "`talos._abi`"),
+                ("lambda", f"import talos\n(lambda: {motor})()._handle\n",
+                 "`_handle`"),
+                ("comprehension",
+                 f"import talos\n[m._handle for m in [{motor}]]\n",
+                 "`_handle`"),
+                ("decorator", "import talos\ndef wrap(fn):\n"
+                 f"    return {motor}\n@wrap\ndef f():\n    pass\nf._handle\n",
+                 "`_handle`"),
+                ("walrus", f"import talos\nif (m := {motor}):\n"
+                 "    m._handle\n", "`_handle`"),
+                ("match capture", f"import talos\nmatch {motor}:\n"
+                 "    case m:\n        m._handle\n", "`_handle`"),
+                ("match keyword pattern", f"import talos\nmatch {motor}:\n"
+                 "    case object(_handle=h):\n        pass\n", "`_handle`"),
+                ("container", f"import talos\nbox = []\nbox.append({motor})\n"
+                 "box[0]._handle\n", "`_handle`"),
+                ("format string",
+                 f'import talos\n"{{0._handle}}".format({motor})\n',
+                 "format field"),
+                ("a talos subclass's super()",
+                 sub.format("super()._handle"), "`_handle`"),
+                ("a talos subclass's type(self)",
+                 sub.format("type(self)._handle"), "`_handle`"),
+                ("a talos subclass writing a talos private field",
+                 sub.format("self._handle = 0"), "`_handle`"),
+                ("a talos subclass's computed getattr",
+                 sub.format("getattr(self, name)"), "computed name"),
+                ("a function's default values",
+                 node.format("self.m.publish.__defaults__"),
+                 "`__defaults__`")):
+            with self.subTest(name):
+                findings = python_findings(source)
+                self.assertTrue(any(said in f for f in findings), findings)
+
+    # REQ-CONTRACT-15: the public API passes, as do the robot's own private
+    # names, its own relative imports and talOS' own files.
+    def test_the_public_talos_api_passes(self):
+        failures, out = run_python({
+            "bench/arm/arm.py":
+                "import talos\nimport talos.devices as devices\n"
+                "from talos import *\nfrom talos import Motor, devices\n"
+                "from talos.testing import Sim\nfrom . import _helper\n"
+                "from talos import message_type\n"
+                "class Arm:\n"
+                "    def __init__(self, node):\n"
+                "        self._abi = talos.Motor(node, 'm')\n"
+                "        self._abi.lib = devices.Motor\n"
+                "        getattr(self, '_abi')\n"
+                "        talos.TalosError, talos.Message\n"
+                "        self._state = Local()\n"
+                "        self._state._phase, Local._count, type(self)\n"
+                "class Local:\n    _count = 0\n"
+                "    def __init__(self):\n        self._phase = 0\n"
+                "    def step(self):\n        return self._phase\n"
+                "class Child(Local):\n"
+                "    def step(self):\n"
+                "        return Local.step(self) + self._phase\n"
+                "Local().step(), Child()._phase\n"
+                "import importlib, sys\n"
+                "sys.modules['numpy'], importlib.import_module('numpy')\n"
+                "importlib.import_module('._x', 'arm')\n"
+                "class Turns(talos.Motor):\n"
+                "    def __init__(self, node):\n"
+                "        super().__init__(node, 'm')\n"
+                "        self._turns = 0\n"
+                "    def update(self):\n"
+                "        self._turns += 1\n"
+                "        return self._turns\n"
+                "import gc\ngc.disable()\ngc.collect()\n"
+                "def fields(sim, Status):\n"
+                "    mtype = talos.message_type(Status)\n"
+                "    cur = sim.latest(Status, '/hw/status')\n"
+                "    return {f: getattr(cur, f) for f in mtype.fields}\n",
+            "talOS/python/other.py": "from talos._abi import lib\n"})
+        self.assertEqual(failures, 0, out)
+        self.assertIn("Python talos API check passed (1 robot Python", out)
+
+
 def run_mujoco(file_map):
     out = io.StringIO()
     failures = check_layers.run_mujoco_checks(
@@ -2697,6 +3179,542 @@ class CheckLayerMappingTest(unittest.TestCase):
         self.assertEqual(
             check_layers.run_layer_mapping_checks(standalone, out=out),
             0, out.getvalue())
+
+
+# The public libraries' rules as talOS/node/BUILD and talOS/devices/BUILD
+# write them, with the privileged dependencies in implementation_deps.
+NODE_BUILD = '''\
+PRIVATE = ["//talOS/rtms"]
+
+cc_library(
+    name = "node",
+    srcs = ["node.cc"],
+    hdrs = ["node.h"],
+    implementation_deps = [
+        ":access_hdr",
+        ":loop_port",
+        "//talOS/events",
+        "//talOS/events:input_replay",
+        "//talOS/introspection:reporter",
+    ] + PRIVATE,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":node_detail",
+        "//talOS/events:events_core",
+        "//talOS/ipc:concepts",
+    ],
+)
+
+cc_library(
+    name = "node_detail",
+    hdrs = ["detail.h"],
+    deps = ["//talOS/schema:identity"],
+)
+'''
+DEVICES_BUILD = '''\
+cc_library(
+    name = "devices",
+    implementation_deps = [
+        ":access_hdr",
+        "//talOS/hardware",
+        "//talOS/node:access",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":target_detail",
+        "//talOS/driver_station",
+        "//talOS/node",
+    ],
+)
+
+cc_library(
+    name = "target_detail",
+    hdrs = ["target_detail.h"],
+)
+'''
+# The public rules the two libraries reach through `deps`, which hand their
+# headers on too.
+REACHED_BUILDS = {
+    "talOS/events/BUILD": ('load("@rules_cc//cc:cc_library.bzl", '
+                           '"cc_library")\n'
+                           'cc_library(name = "events_core")\n'),
+    "talOS/ipc/BUILD": 'cc_library(name = "concepts")\n',
+    "talOS/schema/BUILD": 'cc_library(name = "identity")\n',
+    "talOS/driver_station/BUILD": 'cc_library(name = "driver_station")\n',
+}
+
+
+def run_public_library_deps(node_build=NODE_BUILD,
+                            devices_build=DEVICES_BUILD, extra=None,
+                            **reached):
+    """`reached` replaces REACHED_BUILDS entries, keyed by package with `/`
+    as `_` (talOS_events); `extra` adds or replaces files by path."""
+    builds = {"talOS/node/BUILD": node_build,
+              "talOS/devices/BUILD": devices_build, **REACHED_BUILDS,
+              **{f"{key.replace('_', '/', 1)}/BUILD": text
+                 for key, text in reached.items()}, **(extra or {})}
+    out = io.StringIO()
+    failures = check_layers.run_public_library_deps_checks(
+        sorted(builds) + ["talOS/node/node.h"], builds.__getitem__, out=out)
+    return failures, out.getvalue()
+
+
+class PublicLibraryDepsTest(unittest.TestCase):
+    # REQ-SAFE-27: ARCHITECTURE.md "Allowed dependencies": the privileged
+    # dependencies of //talOS/node:node and //talOS/devices:devices stay in
+    # implementation_deps, whose headers no robot node's compile receives.
+    def test_a_privileged_dep_moved_to_deps_fails_naming_both(self):
+        failures, out = run_public_library_deps()
+        self.assertEqual(failures, 0, out)
+        for library, build, privileged in (
+                ("//talOS/node:node",
+                 NODE_BUILD.replace('"//talOS/ipc:concepts",',
+                                    '"//talOS/ipc:concepts",\n'
+                                    '        "//talOS/events",'),
+                 "//talOS/events"),
+                ("//talOS/node:node",
+                 NODE_BUILD.replace('"//talOS/ipc:concepts",',
+                                    '"//talOS/ipc:concepts",\n'
+                                    '        ":loop_port",'), ":loop_port"),
+                ("//talOS/devices:devices",
+                 DEVICES_BUILD.replace('"//talOS/node",',
+                                       '"//talOS/node",\n'
+                                       '        "@talos//talOS/hardware",'),
+                 "@talos//talOS/hardware")):
+            with self.subTest(privileged=privileged):
+                if library == "//talOS/node:node":
+                    failures, out = run_public_library_deps(node_build=build)
+                else:
+                    failures, out = run_public_library_deps(
+                        devices_build=build)
+                self.assertEqual(failures, 1, out)
+                self.assertIn(f"{library} lists the privileged {privileged} "
+                              f"in deps", out)
+
+    # REQ-SAFE-27: deps the scan cannot read, or a library it cannot find,
+    # fail closed.
+    def test_unreadable_deps_or_a_missing_rule_fail_closed(self):
+        for label, node_build in (
+                ("computed deps", NODE_BUILD.replace(
+                    'deps = [\n        ":node_detail",',
+                    'deps = select(BRANCHES) + [\n'
+                    '        ":node_detail",')),
+                ("select branch not constant", NODE_BUILD.replace(
+                    'deps = [\n        ":node_detail",',
+                    'deps = select({"//conditions:default": PICK}) + [\n'
+                    '        ":node_detail",')),
+                ("select dict unpacked", NODE_BUILD.replace(
+                    'deps = [\n        ":node_detail",',
+                    'deps = select({**BRANCHES}) + [\n'
+                    '        ":node_detail",')),
+                ("kwargs", NODE_BUILD.replace(
+                    'visibility = ["//visibility:public"],',
+                    'visibility = ["//visibility:public"],\n    **EXTRA,')),
+                ("renamed rule", NODE_BUILD.replace('name = "node"',
+                                                    'name = "node_lib"'))):
+            with self.subTest(label=label):
+                failures, out = run_public_library_deps(node_build=node_build)
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn("fail closed", out)
+
+    # REQ-SAFE-27 (RULES.md 2): a `deps` edge hands on every header its
+    # target's own `deps` reach, so a privileged target behind an alias, an
+    # alias chain or a public wrapper library in node's or devices' deps
+    # reaches every robot node just as a direct one does.
+    def test_a_privileged_dep_behind_an_alias_or_wrapper_fails(self):
+        node_deps = '        ":node_detail",\n'
+        for name, node_build, reached, said in (
+                ("alias in the package",
+                 NODE_BUILD.replace(node_deps, node_deps +
+                                    '        ":transport",\n') +
+                 'alias(\n    name = "transport",\n'
+                 '    actual = "//talOS/rtms",\n)\n', {},
+                 "//talOS/node:node -> //talOS/node:transport -> "
+                 "//talOS/rtms:rtms"),
+                ("alias chain across packages",
+                 NODE_BUILD.replace(node_deps, node_deps +
+                                    '        "//talOS/events:shim",\n'),
+                 {"talOS_events": REACHED_BUILDS["talOS/events/BUILD"] +
+                  'alias(name = "shim", actual = ":shim2")\n'
+                  'alias(name = "shim2", actual = "@talos//talOS/ipc")\n'},
+                 "//talOS/events:shim2 -> //talOS/ipc:ipc"),
+                ("public wrapper library",
+                 NODE_BUILD.replace(node_deps, node_deps +
+                                    '        ":wrap",\n') +
+                 'cc_library(\n    name = "wrap",\n    hdrs = [],\n'
+                 '    visibility = ["//visibility:public"],\n'
+                 '    deps = ["//talOS/memory:shared_memory"],\n)\n', {},
+                 "//talOS/node:wrap -> //talOS/memory:shared_memory"),
+                ("an existing public dep's own deps",
+                 NODE_BUILD.replace('deps = ["//talOS/schema:identity"]',
+                                    'deps = ["//talOS/schema:identity", '
+                                    '":loop_port"]'), {},
+                 "//talOS/node:node_detail -> //talOS/node:loop_port"),
+                ("a public dep's own deps, in devices",
+                 NODE_BUILD, {"talOS_driver_station":
+                              'cc_library(\n    name = "driver_station",\n'
+                              '    deps = ["//talOS/hardware"],\n)\n'},
+                 "//talOS/driver_station:driver_station -> "
+                 "//talOS/hardware:hardware")):
+            with self.subTest(name):
+                failures, out = run_public_library_deps(node_build=node_build,
+                                                        **reached)
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+                self.assertIn("reaches the privileged", out)
+        # A wrapper's implementation_deps hand on no header: it passes.
+        failures, out = run_public_library_deps(node_build=NODE_BUILD.replace(
+            node_deps, node_deps + '        ":wrap",\n') +
+            'cc_library(\n    name = "wrap",\n'
+            '    implementation_deps = ["//talOS/rtms"],\n)\n')
+        self.assertEqual(failures, 0, out)
+
+    # REQ-SAFE-27: a select() of a literal dict is read as the union of its
+    # branches, so a privileged target in any configuration's branch is
+    # refused, and one whose branches are all public passes.
+    def test_a_select_is_read_as_the_union_of_its_branches(self):
+        node_deps = '        ":node_detail",\n'
+        wrap = NODE_BUILD.replace(node_deps, node_deps + '        ":wrap",\n')
+        failures, out = run_public_library_deps(node_build=wrap + (
+            'cc_library(\n    name = "wrap",\n'
+            '    deps = [":node_detail"] + select({\n'
+            '        "//c:a": [],\n'
+            '        "//conditions:default": ["//talOS/rtms"],\n'
+            '    }),\n)\n'))
+        self.assertEqual(failures, 1, out)
+        self.assertIn("//talOS/node:wrap -> //talOS/rtms:rtms", out)
+        failures, out = run_public_library_deps(node_build=wrap + (
+            'cc_library(\n    name = "wrap",\n'
+            '    deps = select({"//c:a": ["//talOS/schema:identity"]},\n'
+            '                  no_match_error = "x"),\n)\n'))
+        self.assertEqual(failures, 0, out)
+
+    # REQ-SAFE-27: a reached target the scan cannot see into fails closed:
+    # one a .bzl macro makes, one a comprehension names, or a rule kind
+    # loaded under cc_library's name.
+    def test_a_reached_target_the_scan_cannot_read_fails_closed(self):
+        node_deps = '        ":node_detail",\n'
+        wrap = NODE_BUILD.replace(node_deps, node_deps + '        ":wrap",\n')
+        for name, node_build, said in (
+                ("macro", 'load("//talOS/build:x.bzl", "my_alias")\n' + wrap +
+                 'my_alias(name = "wrap", actual = "//talOS/rtms")\n',
+                 "my_alias"),
+                ("comprehension", wrap +
+                 '[cc_library(name = n, deps = ["//talOS/rtms"]) '
+                 'for n in ["wrap"]]\n', "0 rules named 'wrap'"),
+                ("select of a name", wrap +
+                 'cc_library(\n    name = "wrap",\n'
+                 '    deps = select(BRANCHES),\n)\n',
+                 "not a list of string constants"),
+                ("cc_library from another file",
+                 'load("//talOS/build:x.bzl", cc_library = "my_library")\n' +
+                 wrap + 'cc_library(name = "wrap")\n', "my_library"),
+                ("a package with no BUILD",
+                 NODE_BUILD.replace(node_deps, node_deps +
+                                    '        "//talOS/nowhere",\n'),
+                 "no BUILD file in talOS/nowhere/")):
+            with self.subTest(name):
+                failures, out = run_public_library_deps(node_build=node_build)
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+                self.assertIn("fail closed", out)
+
+    # REQ-SAFE-27 (RULES.md 2): every talOS library robot code may depend
+    # on hands its `deps`' headers on, not only node's and devices'; a
+    # privileged target is visible to every talOS package, so any of them
+    # could wrap one.
+    def test_every_robot_visible_talos_library_is_walked(self):
+        for name, builds, said in (
+                ("public cc_library",
+                 {"talOS/mechanisms/BUILD":
+                  'cc_library(\n    name = "mechanisms",\n'
+                  '    visibility = ["//visibility:public"],\n'
+                  '    deps = ["//talOS/rtms"],\n)\n'},
+                 "//talOS/mechanisms:mechanisms lists the privileged "
+                 "//talOS/rtms in deps"),
+                ("public by the package default",
+                 {"talOS/vision/BUILD.bazel":
+                  'package(default_visibility = ["//visibility:public"])\n'
+                  'cc_library(name = "pipeline", deps = [":inner"])\n'
+                  'cc_library(\n    name = "inner",\n'
+                  '    visibility = ["//visibility:private"],\n'
+                  '    deps = ["//talOS/ipc"],\n)\n'},
+                 "//talOS/vision:pipeline -> //talOS/vision:inner -> "
+                 "//talOS/ipc:ipc"),
+                ("visible to one robot package",
+                 {"talOS/teleop/BUILD":
+                  'cc_library(\n    name = "deadband",\n'
+                  '    visibility = ["//bench/arm:__pkg__"],\n'
+                  '    deps = ["//talOS/teleop:teleop"],\n)\n'
+                  'cc_library(name = "teleop")\n'},
+                 "//talOS/teleop:deadband lists the privileged "
+                 "//talOS/teleop:teleop in deps")):
+            with self.subTest(name):
+                failures, out = run_public_library_deps(extra=builds)
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+
+    # REQ-SAFE-27: what robot code cannot depend on, or takes no header
+    # from, is no start: a library visible only inside the framework, a
+    # testonly one (only tests reach it), a privileged target itself (its
+    # visibility is the Bazel check's) and a binary. Each would fail if it
+    # were a start: its deps hold //talOS/rtms.
+    def test_what_robot_code_takes_no_headers_from_is_not_walked(self):
+        rtms = '    deps = ["//talOS/rtms"],\n)\n'
+        for name, build in (
+                ("private", 'cc_library(\n    name = "a",\n' + rtms),
+                ("framework only",
+                 'cc_library(\n    name = "a",\n    visibility = [\n'
+                 '        ":__pkg__",\n        "//controller_processor/rio:'
+                 '__pkg__",\n        "//studio:__subpackages__",\n'
+                 '        "//talOS:__subpackages__",\n'
+                 '        "//tools:__pkg__",\n    ],\n' + rtms),
+                ("testonly",
+                 'cc_library(\n    name = "a",\n    testonly = True,\n'
+                 '    visibility = ["//visibility:public"],\n' + rtms),
+                ("a privileged target",
+                 'cc_library(\n    name = "registry",\n'
+                 '    visibility = ["//bench:__pkg__"],\n' + rtms),
+                ("a binary",
+                 'cc_binary(\n    name = "a",\n'
+                 '    visibility = ["//visibility:public"],\n' + rtms)):
+            with self.subTest(name):
+                failures, out = run_public_library_deps(
+                    extra={"talOS/introspection/BUILD": build})
+                self.assertEqual(failures, 0, out)
+        failures, out = run_public_library_deps(
+            extra={"talOS/introspection/BUILD":
+                   'cc_library(\n    name = "a",\n'
+                   '    visibility = ["//tools:__subpackages__"],\n' + rtms})
+        self.assertEqual(failures, 1, out)
+        self.assertIn("//talOS/introspection:a lists the privileged", out)
+
+    # REQ-SAFE-27: the message macros are read as what they expand to:
+    # flatbuffer_cc_library hands on its deps, and talos_messages its deps
+    # plus the labels its definition adds, read from contract.bzl's body,
+    # under its own default visibility (public), not the package's.
+    def test_message_macros_are_read_as_their_expansion(self):
+        contract = (
+            'def talos_messages(name, srcs, deps = [],\n'
+            '                   visibility = ["//visibility:public"]):\n'
+            '    if not srcs:\n'
+            '        cc_library(name = name, deps = list(deps),\n'
+            '                   visibility = visibility)\n'
+            '        return\n'
+            '    fbs_name = name + "_fbs"\n'
+            '    flatbuffer_cc_library(name = fbs_name, srcs = srcs)\n'
+            '    cc_library(\n'
+            '        name = name,\n'
+            '        deps = [":" + fbs_name, '
+            'str(Label("//talOS/schema:descriptor"))] + list(deps),\n'
+            '        visibility = visibility,\n'
+            '    )\n')
+        messages = ('load("//talOS/build:contract.bzl", "talos_messages")\n'
+                    'package(default_visibility = ["//visibility:private"])\n'
+                    'talos_messages(name = "control", srcs = ["c.fbs"]{})\n')
+        schema = ('cc_library(name = "descriptor", '
+                  'visibility = ["//visibility:public"]{})\n')
+        flatbuffers = ('load("@flatbuffers//:build_defs.bzl", '
+                       '"flatbuffer_cc_library")\n'
+                       'flatbuffer_cc_library(name = "schema", srcs = '
+                       '["t.fbs"], visibility = ["//visibility:public"]{})\n')
+
+        def run(msgs="", desc="", flat="", bzl=contract):
+            return run_public_library_deps(extra={
+                "talOS/build/contract.bzl": bzl,
+                "talOS/build/BUILD": "",
+                "talOS/msgs/BUILD": messages.format(msgs),
+                "talOS/schema/BUILD": (REACHED_BUILDS["talOS/schema/BUILD"] +
+                                       schema.format(desc)),
+                "talOS/telemetry/BUILD": flatbuffers.format(flat)})
+
+        failures, out = run()
+        self.assertEqual(failures, 0, out)
+        for name, kwargs, said in (
+                ("talos_messages deps", {"msgs": ', deps = ["//talOS/rtms"]'},
+                 "//talOS/msgs:control lists the privileged //talOS/rtms"),
+                ("a label the macro adds",
+                 {"desc": ', deps = ["//talOS/ipc"]'},
+                 "//talOS/msgs:control -> //talOS/schema:descriptor -> "
+                 "//talOS/ipc:ipc"),
+                ("the macro adds a privileged label",
+                 {"bzl": contract.replace(
+                     '] + list(deps)', ', str(Label("//talOS/memory:'
+                     'shared_memory"))] + list(deps)')},
+                 "//talOS/msgs:control lists the privileged "
+                 "//talOS/memory:shared_memory"),
+                ("a target the macro makes",
+                 {"flat": ', deps = ["//talOS/msgs:control_fbs"]',
+                  "msgs": ', deps = ["//talOS/rtms"]'},
+                 "//talOS/rtms"),
+                ("flatbuffer_cc_library deps",
+                 {"flat": ', deps = [":inner"])\ncc_library(name = '
+                          '"inner", deps = ["//talOS/rtms"]'},
+                 "//talOS/telemetry:schema -> //talOS/telemetry:inner -> "
+                 "//talOS/rtms:rtms"),
+                ("a macro body it cannot read",
+                 {"bzl": contract.replace("list(deps)", "[d for d in deps]")},
+                 "is not the caller's deps, a target it makes or a label "
+                 "constant"),
+                ("no definition", {"bzl": "def other():\n    pass\n"},
+                 "0 definitions of talos_messages")):
+            with self.subTest(name):
+                failures, out = run(**kwargs)
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+
+    # REQ-SAFE-27: talOS/build's bundle, graph test and analysis test kinds
+    # make no library (RULE_SOURCES says what each makes), so they pass and
+    # are not walked even when public with privileged deps; a new kind
+    # loaded beside them in the same package still fails closed.
+    def test_build_rule_kinds_that_make_no_library_pass(self):
+        load = ('load("//talOS/build:contract.bzl", "talos_bundle", '
+                '"talos_graph_test")\n'
+                'load("//talOS/build:config_source_test.bzl", '
+                '"config_source_test", "config_source_tree")\n'
+                'load("//talOS/build:hosted_framework_test.bzl", '
+                '"hosted_framework_test")\n'
+                'load("//talOS/build:link_refusal_test.bzl", '
+                '"link_refusal_test")\n')
+        public = ('    visibility = ["//visibility:public"],\n'
+                  '    deps = ["//talOS/rtms"],\n)\n')
+        for kind in ("talos_bundle", "talos_graph_test",
+                     "config_source_test", "config_source_tree",
+                     "hosted_framework_test", "link_refusal_test"):
+            with self.subTest(kind):
+                failures, out = run_public_library_deps(extra={
+                    "talOS/build/testdata/config_source/BUILD":
+                        load + f'{kind}(\n    name = "a",\n' + public})
+                self.assertEqual(failures, 0, out)
+        failures, out = run_public_library_deps(extra={
+            "talOS/build/testdata/config_source/BUILD":
+                load.replace('"talos_graph_test")',
+                             '"talos_graph_test", "talos_new_rule")') +
+                'talos_bundle(name = "a")\ntalos_new_rule(name = "b")\n'})
+        self.assertEqual(failures, 1, out)
+        self.assertIn("`talos_new_rule` loaded from //talOS/build:"
+                      "contract.bzl, which the check does not know", out)
+
+    # REQ-SAFE-27: a talOS rule the check cannot classify fails closed even
+    # when private: a macro it does not know may make a public library, and
+    # a computed name or visibility hides whether robot code may depend on
+    # it. node and devices must be among the starts.
+    def test_a_rule_the_check_cannot_classify_fails_closed(self):
+        for name, build, said in (
+                ("unknown macro",
+                 'load("//talOS/build:x.bzl", "my_library")\n'
+                 'my_library(name = "a")\n', "`my_library` loaded from"),
+                ("a known kind loaded from elsewhere",
+                 'load("//talOS/build:x.bzl", "cc_binary")\n'
+                 'cc_binary(name = "a")\n', "`cc_binary` loaded from"),
+                ("computed visibility",
+                 'cc_library(name = "a", visibility = VIS)\n',
+                 "visibility is not a list of string constants"),
+                ("kwargs", 'cc_library(name = "a", **ARGS)\n',
+                 "visibility is not a list of string constants"),
+                ("computed package default",
+                 'package(default_visibility = VIS)\n'
+                 'cc_library(name = "a")\n',
+                 "visibility is not a list of string constants"),
+                ("computed name",
+                 '[cc_library(name = n) for n in ["a"]]\n',
+                 "whose name is not a string constant")):
+            with self.subTest(name):
+                failures, out = run_public_library_deps(
+                    extra={"talOS/process/BUILD": build})
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+                self.assertIn("fail closed", out)
+        failures, out = run_public_library_deps(
+            devices_build=DEVICES_BUILD.replace(
+                '    visibility = ["//visibility:public"],\n', ''))
+        self.assertEqual(failures, 1, out)
+        self.assertIn("//talOS/devices:devices is not among the libraries",
+                      out)
+
+    # REQ-SAFE-27 (RULES.md 2): ways to hand robot code a privileged
+    # target's headers. A `deps` edge (an alias, a header-less re-export),
+    # and a file label with no `deps` edge at all: a filegroup, an exported
+    # file or a genrule's copy in a public library's hdrs or textual_hdrs,
+    # an exported file robot code may name, a public library of the
+    # privileged package declaring the header, a glob there.
+    def test_bypasses_of_the_deps_walk_fail(self):
+        rtms = ('cc_library(\n    name = "rtms",\n    hdrs = ["rtms.h"],\n'
+                '    visibility = ["//talOS:__subpackages__"],\n)\n')
+        talos = '    visibility = ["//talOS:__subpackages__"],\n)\n'
+        public = '    visibility = ["//visibility:public"],\n)\n'
+        for name, rtms_extra, process, said in (
+                ("public alias", "",
+                 'alias(\n    name = "a",\n    actual = "//talOS/rtms",\n' +
+                 public, "//talOS/process:a lists the privileged "
+                 "//talOS/rtms in actual"),
+                ("header-less re-export", "",
+                 'cc_library(\n    name = "a",\n    hdrs = [],\n'
+                 '    deps = ["//talOS/rtms:rtms"],\n' + public,
+                 "//talOS/process:a lists the privileged //talOS/rtms:rtms "
+                 "in deps"),
+                ("filegroup in hdrs",
+                 'filegroup(\n    name = "headers",\n    srcs = ["rtms.h"],\n'
+                 + talos,
+                 'cc_library(\n    name = "a",\n'
+                 '    hdrs = ["//talOS/rtms:headers"],\n' + public,
+                 "//talOS/process:a hands robot code //talOS/rtms:rtms.h, a "
+                 "file of the privileged //talOS/rtms:rtms, through "
+                 "//talOS/rtms:headers's srcs"),
+                ("exported file in textual_hdrs",
+                 'exports_files(\n    ["rtms.h"],\n' + talos,
+                 'cc_library(\n    name = "a",\n'
+                 '    textual_hdrs = ["//talOS/rtms:rtms.h"],\n' + public,
+                 "through //talOS/process:a's textual_hdrs"),
+                ("genrule copy in a select's branch",
+                 'genrule(\n    name = "copy",\n    srcs = ["rtms.h"],\n'
+                 '    outs = ["copy.h"],\n    cmd = "cp $< $@",\n' + talos,
+                 'cc_library(\n    name = "a",\n'
+                 '    hdrs = select({"//c:a": ["//talOS/rtms:copy.h"], '
+                 '"//conditions:default": []}),\n' + public,
+                 "a file of the privileged //talOS/rtms:rtms, through "
+                 "//talOS/rtms:copy.h's srcs"),
+                ("exported to robot code", 'exports_files(["rtms.h"])\n', "",
+                 "exports_files hands robot code //talOS/rtms:rtms.h, a file "
+                 "of the privileged //talOS/rtms:rtms"),
+                ("public library of the privileged package",
+                 'cc_library(\n    name = "view",\n    hdrs = ["rtms.h"],\n'
+                 '    implementation_deps = [":rtms"],\n' + public, "",
+                 "//talOS/rtms:view hands robot code //talOS/rtms:rtms.h"),
+                ("glob in the privileged package",
+                 'cc_library(\n    name = "view",\n'
+                 '    hdrs = glob(["*.h"]),\n' + public, "",
+                 "glob() the package of a privileged target")):
+            with self.subTest(name):
+                failures, out = run_public_library_deps(extra={
+                    "talOS/rtms/BUILD": rtms + rtms_extra,
+                    "talOS/process/BUILD": process})
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+
+    # REQ-SAFE-27: a header a privileged target shares with a library of
+    # its package that declares it (the privileged target implements it,
+    # as //talOS/vision/capture:avfoundation does for :capture, or
+    # re-lists it, as //talOS/hardware:codecs does config.h) is that
+    # library's, while the two are joined by a dependency and the source
+    # scan lets robot code include its path.
+    def test_a_header_shared_with_its_declaring_library_passes(self):
+        capture = (
+            'objc_library(\n    name = "avfoundation",\n'
+            '    hdrs = ["source.h"],\n'
+            '    visibility = ["//talOS/vision/capture:__pkg__"],\n)\n'
+            'cc_library(\n    name = "capture",\n    hdrs = ["source.h"],\n'
+            '    implementation_deps = [":avfoundation"],\n'
+            '    visibility = ["//visibility:public"],\n)\n')
+        failures, out = run_public_library_deps(
+            extra={"talOS/vision/capture/BUILD": capture})
+        self.assertEqual(failures, 0, out)
+        failures, out = run_public_library_deps(extra={
+            "talOS/vision/capture/BUILD": capture.replace(
+                '    implementation_deps = [":avfoundation"],\n', '')})
+        self.assertEqual(failures, 1, out)
+        self.assertIn("a file of the privileged "
+                      "//talOS/vision/capture:avfoundation", out)
 
 
 if __name__ == "__main__":

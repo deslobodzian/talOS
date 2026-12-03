@@ -6,8 +6,12 @@ With --standalone (RobotRepositoryTest), on a stand-in fixture: the
 repository is the fixture as TEMPLATE places it, a directory in talOS or
 already used is refused, and a fixture the template does not match refuses
 the copy. tools/check_robot_repo_scaffold.sh builds and tests what it makes
-of the real fixture, which a Bazel test cannot read (.bazelignore)."""
+of the real fixture, which a Bazel test cannot read (.bazelignore), and runs
+`bazel test` on a robot it writes inside a copy of talOS, whose
+configuration BUILD a test here cannot load."""
 
+import contextlib
+import datetime
 import io
 import json
 import os
@@ -21,9 +25,13 @@ from unittest import mock
 
 from python.runfiles import runfiles
 
+from tools import check_layers
+from tools import check_node_matrix
+from tools import lint_test_time
 from tools import new_robot
 from tools import new_subsystem
 from tools import sync_manifest
+from tools import trace
 
 CONFIG = "my_robot/main_processor/configuration/robot.toml"
 SIM_CONFIG = "my_robot/main_processor/configuration/robot_sim.toml"
@@ -165,6 +173,171 @@ class NewRobotTest(unittest.TestCase):
                     sorted(n["name"] for n in graph["nodes"]),
                     sorted([mechanism, "hardware_node", "telemetry",
                             "teleop"]))
+
+    # REQ-DEV-23, REQ-RT-06: the documented in-tree flow writes a new
+    # top-level root; the repository's lints take it as robot code from its
+    # first commit (check_layers maps it, and holds it below talOS/ and to
+    # the node-package rules; lint_test_time scans its nodes as node code).
+    def test_generated_robot_root_is_robot_code_to_the_lints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, _, _ = workspace(tmp)
+            writes, _ = new_robot.plan(work, "my_robot", "gripper", "cpp")
+        generated = {os.path.relpath(path, work): content
+                     for path, _, content in writes}
+        node_source = "my_robot/main_processor/gripper/gripper.cc"
+        self.assertIn(node_source, generated)
+        # What else the repository holds, as `git ls-files` lists it.
+        files = sorted(generated) + [
+            "bench/main_processor/configuration/robot.toml",
+            "talOS/node/BUILD", "talOS/node/node.h", "tools/BUILD"]
+
+        def read(path):
+            return generated.get(path, "")
+
+        out = io.StringIO()
+        self.assertEqual(
+            check_layers.run_layer_mapping_checks(files, out=out), 0,
+            out.getvalue())
+        self.assertEqual(
+            check_layers.run_source_checks(files, read, exempt_cli_files={},
+                                           out=out), 0,
+            out.getvalue())
+        self.assertEqual(check_layers.robot_roots(files),
+                         ("bench", "my_robot"))
+        below_robots = [c for c in check_layers.checks([], ("my_robot",))
+                        if c.frm == "talOS/..."]
+        self.assertIn("my_robot/...", below_robots[0].to)
+        with mock.patch.object(check_layers.Bazel, "query",
+                               return_value=[]) as query:
+            check_layers.Bazel(("my_robot",)).node_sample_targets()
+        self.assertIn("//my_robot/...", query.call_args.args[0])
+
+        planted = dict(generated)
+        planted[node_source] += (
+            "\nvoid Wait() { std::this_thread::sleep_for(kTick); }\n")
+        hits = lint_test_time.scan(files, lambda p: planted.get(p, ""))
+        self.assertIn((node_source, "sleep"), hits)
+
+    # REQ-DEV-23: the generated robot's node tests are held to the node test
+    # matrix and its requirement tags count in the trace, from its first
+    # commit, with no root listed by hand.
+    def test_generated_robot_tests_are_seen_by_matrix_and_trace(self):
+        planted = "my_robot/main_processor/gripper/gripper_extra_test.cc"
+        planted_text = ("// REQ-DEV-23\n"
+                        "TEST(GripperExtra, Constructs) {}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            work, _, _ = workspace(tmp)
+            writes, _ = new_robot.plan(work, "my_robot", "gripper", "cpp")
+            tree = os.path.join(tmp, "tree")
+            generated = {}
+            for path, _, content in writes:
+                relative = os.path.relpath(path, work)
+                generated[relative] = content
+                os.makedirs(os.path.join(tree, os.path.dirname(relative)),
+                            exist_ok=True)
+                with open(os.path.join(tree, relative), "w") as f:
+                    f.write(content)
+            with open(os.path.join(tree, planted), "w") as f:
+                f.write(planted_text)
+            # The roots that hold no robot, present and empty here.
+            for root in check_node_matrix.NON_ROBOT_ROOTS:
+                os.makedirs(os.path.join(tree, root), exist_ok=True)
+            files = sorted(generated) + [planted]
+
+            found = dict(check_node_matrix.targets(tree, [], files))
+            planted_path = os.path.join(tree, planted)
+            self.assertIn(planted_path, found)
+            _, result = check_node_matrix.check(
+                planted_text, "cpp", found[planted_path])
+            self.assertIn("missing",
+                          {status for status, _ in result.values()})
+
+        generated[planted] = planted_text
+        tags = trace.find_tags(files, lambda p: generated.get(p, ""))
+        self.assertIn((planted, 1, "REQ-DEV-23", True), tags)
+
+    # REQ-DEV-23: a robot written at the workspace root passes the
+    # requirement trace on its first commit: new_robot lists its root in
+    # docs/REQUIREMENTS.md's package scope, which the trace requires of every
+    # Bazel package, and every tag of its tests is attached to a test case.
+    def test_generated_robot_passes_the_requirement_trace(self):
+        fixture = ("# Requirements\n\n## Catalogue\n\n## Package scope\n\n"
+                   "| Package | Serves |\n|---|---|\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            work, _, _ = workspace(tmp)
+            docs = os.path.join(work, "docs")
+            if os.path.islink(docs):
+                os.unlink(docs)
+            os.makedirs(docs, exist_ok=True)
+            requirements_path = os.path.join(work, trace.REQUIREMENTS)
+            with open(requirements_path, "w") as f:
+                f.write(fixture)
+            writes, _ = new_robot.plan(work, "my_robot", "gripper", "cpp")
+            generated = {os.path.relpath(path, work): content
+                         for path, _, content in writes}
+            # What the trace reads: the catalogue as new_robot leaves it.
+            requirements = generated.get(trace.REQUIREMENTS, fixture)
+            # A catalogue row for every ID the generated tests tag, so only
+            # the robot's scope and its tags' attachment are judged.
+            ids = sorted({req_id for path, content in generated.items()
+                          for line in content.splitlines()
+                          if trace.TEST_SOURCE.search(path)
+                          and trace.TAG_LINE.match(line)
+                          for req_id in trace.REQ_ID.findall(line)})
+            self.assertTrue(ids)
+            rows = "".join(f"| {req_id} | It. | P1 | ARCH | x | review |\n"
+                           for req_id in ids)
+            generated[trace.REQUIREMENTS] = requirements.replace(
+                "## Catalogue\n", "## Catalogue\n| ID | Requirement | P | "
+                "Source | Observable | Cheapest tier |\n|---|---|---|---|---|"
+                "---|\n" + rows)
+            out = io.StringIO()
+            failures = trace.check(sorted(generated),
+                                   lambda p: generated.get(p, ""),
+                                   datetime.date(2026, 11, 11), out)
+            self.assertEqual(failures, 0, out.getvalue())
+            self.assertNotIn("not attached", out.getvalue())
+            _, entries, _ = trace.parse_requirements(requirements)
+            self.assertEqual(entries, ["my_robot"])
+            # Listed once: planning again over that catalogue adds no row.
+            with open(requirements_path, "w") as f:
+                f.write(requirements)
+            self.assertIsNone(new_robot.scope_entry(os.path.realpath(work),
+                                                    "my_robot"))
+
+    # REQ-DEV-23: --dry-run shows the package-scope row as an edit of the
+    # catalogue that exists, writes nothing, and the real run names the
+    # catalogue among the files it wrote.
+    def test_dry_run_shows_the_scope_row_as_an_edit(self):
+        fixture = ("# Requirements\n\n## Package scope\n\n"
+                   "| Package | Serves |\n|---|---|\n| `bench` | x |\n")
+        row = new_robot.SCOPE_ROW.format(robot="my_robot")
+        with tempfile.TemporaryDirectory() as work:
+            os.makedirs(os.path.join(work, "docs"))
+            requirements = os.path.join(work, trace.REQUIREMENTS)
+            with open(requirements, "w", encoding="utf-8") as f:
+                f.write(fixture)
+
+            def run(*argv):
+                out = io.StringIO()
+                with mock.patch.dict(
+                        os.environ, {"BUILD_WORKSPACE_DIRECTORY": work}), \
+                        contextlib.redirect_stdout(out):
+                    self.assertEqual(new_robot.main(
+                        ["my_robot", "--no-mechanism", *argv]), 0)
+                return out.getvalue()
+
+            dry = run("--dry-run")
+            self.assertNotIn(f"=== new file {trace.REQUIREMENTS}", dry)
+            self.assertIn(f"+++ b/{trace.REQUIREMENTS}\n", dry)
+            self.assertIn("\n+" + row, dry)
+            self.assertEqual(sorted(os.listdir(work)), ["docs"])
+            with open(requirements, encoding="utf-8") as f:
+                self.assertEqual(f.read(), fixture)
+            self.assertIn(f"wrote {trace.REQUIREMENTS}",
+                          run().splitlines())
+            with open(requirements, encoding="utf-8") as f:
+                self.assertEqual(f.read(), fixture + row)
 
     # REQ-CONTRACT-35
     def test_robot_with_no_mechanism_passes_the_graph_lint(self):
@@ -471,6 +644,88 @@ class NewRobotTest(unittest.TestCase):
                 new_robot.plan(root, "my_robot", "wrist", "py", parent="..")
             self.assertEqual(os.listdir(root), ["taken"])
 
+    # REQ-DEV-23, REQ-SAFE-27: --dir keeps the robot where the layer source
+    # scan and node discovery treat it as robot code. Under studio/, tools/
+    # or talOS/ its nodes would escape both (and studio/ sees privileged
+    # targets), and under a new top-level directory the layer mapping
+    # refuses the tree it would write.
+    def test_dir_outside_robot_code_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            for top in ("bench", "studio", "tools", "talOS", "docs"):
+                os.makedirs(os.path.join(root, top))
+            os.symlink(os.path.join(root, "tools"),
+                       os.path.join(root, "bench", "linked"))
+            for parent in ("studio/x", "tools/x", "talOS/x", "third_party",
+                           "docs", "controller_processor/x", "robots",
+                           "bench/../tools", "bench/linked",
+                           os.path.join(root, "bench"), "/tmp"):
+                with self.subTest(parent=parent), self.assertRaisesRegex(
+                        new_subsystem.Refused, "bench/, examples/"):
+                    new_robot.plan(root, "my_robot", None, None,
+                                   parent=parent)
+            self.assertEqual(sorted(os.listdir(os.path.join(root, "bench"))),
+                             ["linked"])
+
+    # REQ-DEV-23, REQ-SAFE-27: a --dir under a robot code root, like the
+    # documented `--dir examples`, or an in-tree robot's directory, puts
+    # every file the robot needs inside check_layers' own roots.
+    def test_dir_under_robot_code_is_scanned_as_robot_code(self):
+        with tempfile.TemporaryDirectory() as work:
+            for top in ("bench", "examples"):
+                os.makedirs(os.path.join(work, top))
+            for parent in ("examples", "./bench/rigs"):
+                with self.subTest(parent=parent):
+                    writes, _ = new_robot.plan(work, "my_robot", None, None,
+                                               parent=parent)
+                    files = sorted(os.path.relpath(path, work)
+                                   for path, _, _ in writes)
+                    top = parent.removeprefix("./").split("/")[0]
+                    self.assertIn(
+                        f"{parent.removeprefix('./')}/my_robot/main_processor/"
+                        f"configuration/robot.toml", files)
+                    self.assertIn(top, check_layers.NODE_ROOTS)
+                    self.assertTrue(all(
+                        check_layers._is_in_scanned_tree(path)
+                        for path in files), files)
+                    out = io.StringIO()
+                    self.assertEqual(check_layers.run_layer_mapping_checks(
+                        files + ["talOS/node/BUILD"], out=out), 0,
+                        out.getvalue())
+            # An in-tree robot's directory is robot code too
+            # (check_layers.robot_roots).
+            os.makedirs(os.path.join(work, "bot", "main_processor",
+                                     "configuration"))
+            with open(os.path.join(work, "bot",
+                                   check_layers.ROBOT_CONFIG), "w") as f:
+                f.write("[robot]\n")
+            self.assertIsNone(new_robot.check_dir(work, "bot/rigs"))
+            self.assertIsNotNone(new_robot.check_dir(work, "robots"))
+
+    # REQ-DEV-23: a checkout reached through a symlink (macOS's /var, a
+    # linked ~/code) gets its files planned, written and named under the
+    # path it was given, not as a `..` chain or an absolute resolved path.
+    def test_the_workspace_reached_through_a_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "real", "examples"))
+            work = os.path.join(tmp, "link")
+            os.symlink(os.path.join(tmp, "real"), work)
+            writes, _ = new_robot.plan(work, "my_robot", None, None,
+                                       parent="examples")
+            files = [os.path.relpath(path, work) for path, _, _ in writes]
+            self.assertIn(
+                "examples/my_robot/main_processor/configuration/robot.toml",
+                files)
+            out = io.StringIO()
+            with mock.patch.dict(os.environ,
+                                 {"BUILD_WORKSPACE_DIRECTORY": work}), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(new_robot.main(
+                    ["my_robot", "--no-mechanism", "--dir", "examples"]), 0)
+            wrote = [line.removeprefix("wrote ")
+                     for line in out.getvalue().splitlines()
+                     if line.startswith("wrote ")]
+            self.assertEqual(sorted(wrote), sorted(files))
+
 
 FIXTURE_MODULE = '''module(
     name = "robot",
@@ -590,7 +845,7 @@ def write(path, content):
 class RobotRepositoryTest(unittest.TestCase):
     """--standalone: a robot repository copied from talOS's fixture."""
 
-    # REQ-DEV-23, REQ-DEV-30
+    # REQ-DEV-23
     def test_repository_is_the_fixture_without_its_mechanisms(self):
         with tempfile.TemporaryDirectory() as tmp:
             talos, fixture = fake_talos(tmp)
@@ -601,9 +856,9 @@ class RobotRepositoryTest(unittest.TestCase):
                 ".bazelignore", ".bazelrc", ".bazelversion", ".gitignore",
                 "BUILD.bazel",
                 "MODULE.bazel", "README.md", "bundle_install_test.py",
-                "robot.toml", "robot_manifest.bzl", "studio_test.py",
-                "subsystems/telemetry.toml", "subsystems/teleop.toml",
-                "talos_pin_test.py"])
+                "prepush.sh", "robot.toml", "robot_manifest.bzl",
+                "studio_test.py", "subsystems/telemetry.toml",
+                "subsystems/teleop.toml", "talos_pin_test.py"])
             for path, action in new_robot.TEMPLATE.items():
                 if action == new_robot.COPY:
                     with open(os.path.join(fixture, path),
@@ -631,7 +886,7 @@ class RobotRepositoryTest(unittest.TestCase):
             for gone in ("roller", "gate"):
                 self.assertNotIn(gone, files["robot.toml"])
                 self.assertNotIn(gone, files["robot_manifest.bzl"])
-            # REPO-7 / TOOLS-7: README documents the CI Studio build step and
+            # The README documents the CI Studio build step and
             # stale-pin failure behavior.
             readme = files["README.md"]
             self.assertIn("bazel build //studio:web_dist", readme)

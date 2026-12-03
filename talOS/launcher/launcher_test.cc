@@ -74,7 +74,8 @@ std::string TempPath(std::string_view name) {
 constexpr std::chrono::seconds kHang{20};
 
 // Polls `done()` until it holds, `stop` is requested, or `kHang` elapses.
-bool WaitFor(const std::stop_token& stop, const std::function<bool()>& done) {
+[[nodiscard]] bool WaitFor(const std::stop_token& stop,
+                           const std::function<bool()>& done) {
   const auto give_up = std::chrono::steady_clock::now() + kHang;
   while (!stop.stop_requested() && !done() &&
          std::chrono::steady_clock::now() < give_up)
@@ -287,7 +288,7 @@ speed_rps = 40.0
   EXPECT_EQ(findings[0].subject, "shooter");
 }
 
-// ARCH-3: a misspelled parameter used to load and leave the node on its
+// A misspelled parameter would otherwise load and leave the node on its
 // fallback. A key no node's describe reports reading is an error naming its
 // file and the nearest read key; framework sections, an array read by
 // element, an empty table read inside, nested and array-of-table keys and
@@ -372,13 +373,18 @@ offset_m = 0.5
             std::string::npos)
       << failed[0].message;
 
-  // A node that answered without a params field (an older binary): its own
-  // table goes unchecked, and since it may read another table with
-  // param_of, a key nobody else reads is only a warning.
+  // A node that answered without a params field (an older binary): only its
+  // own table goes unchecked, which is a warning naming it; a key nobody
+  // else reads stays an error.
   drivetrain.answered = true;
   const auto unsure = LintParameterKeys(robot, {elevator, drivetrain}, path);
-  EXPECT_EQ(unsure.size(), 4u);
-  EXPECT_FALSE(naming::HasError(unsure));
+  ASSERT_EQ(unsure.size(), 4u);
+  for (const auto& finding : unsure) {
+    EXPECT_EQ(finding.severity, finding.subject == "drivetrain"
+                                    ? naming::Severity::WARNING
+                                    : naming::Severity::ERROR)
+        << finding.message;
+  }
   std::filesystem::remove(path);
 }
 
@@ -494,10 +500,8 @@ TEST(LauncherTest, RestartSharesByteBudgetAndManifestEnospcDoesNotStopIt) {
       "echo \"$cap\" >> '" +
       attempts +
       "'\n"
-      "[ -n \"$cap\" ] || exit 2\n"
-      "runs=$(wc -l < '" +
-      attempts +
-      "')\n"
+      "[ -n \"$cap\" ] || exit 2\n" +
+      testing::CountLines("runs", attempts) +
       "if [ \"$runs\" -eq 1 ]; then\n"
       " dd if=/dev/zero of=\"$log\" bs=1 count=100 2>/dev/null\n"
       // The launcher writes manifest.json.tmp itself and renames it; wait
@@ -1900,71 +1904,133 @@ std::vector<std::string> GraphErrors(const std::string& graph) {
   return errors;
 }
 
-// A node that calls talos::AllowUntargetedOutputs only when it is not
-// describing gives the lint a probe without the opt-out, so the run's live
-// hardware request, which carries it, differs from the probe's. The same
-// opt-out described openly is no mismatch.
-// REQ-SAFE-42, REQ-CONTRACT-11
-TEST(LauncherGraphTest, AnOptOutTheProbeDidNotDescribeIsAnEndpointMismatch) {
-  auto described = Sender("/hw/request/alpha", 64);
-  described.flags = introspect::naming::kSourceFlagHardwareRequest;
-  auto opted_out = described;
-  opted_out.flags |= introspect::naming::kSourceFlagUntargetedOutputs;
+// One way a running node's endpoint can differ from its --describe probe's
+// in a single field EndpointMismatch compares, and the text naming that
+// field in its message.
+struct EndpointFieldCase {
+  std::string_view field;
+  introspect::naming::SourceShape probe;
+  introspect::naming::SourceShape live;
+  std::string_view named;
+};
 
-  const std::string hidden = EndpointMismatch({described}, {opted_out});
-  EXPECT_NE(hidden.find("/hw/request/alpha"), std::string::npos) << hidden;
-  EXPECT_NE(hidden.find("untargeted_outputs"), std::string::npos) << hidden;
-  EXPECT_EQ(EndpointMismatch({opted_out}, {opted_out}), "");
+introspect::naming::SourceShape WithFlags(introspect::naming::SourceShape end,
+                                          std::uint32_t flags) {
+  end.flags = flags;
+  return end;
 }
 
-// REQ-SAFE-27, REQ-CONTRACT-11: EndpointMismatch catches a live node that
-// drops or adds hardware_request on /hw/request/<node> compared to its
-// --describe probe.
-TEST(LauncherGraphTest, DroppedHardwareRequestFlagIsAnEndpointMismatch) {
-  auto described = Sender("/hw/request/alpha", 64);
-  described.flags = introspect::naming::kSourceFlagHardwareRequest;
-  auto raw_live = Sender("/hw/request/alpha", 64);
-
-  const std::string dropped = EndpointMismatch({described}, {raw_live});
-  EXPECT_NE(dropped.find("/hw/request/alpha"), std::string::npos) << dropped;
-  EXPECT_NE(dropped.find("hardware_request"), std::string::npos) << dropped;
-
-  const std::string added = EndpointMismatch({raw_live}, {described});
-  EXPECT_NE(added.find("/hw/request/alpha"), std::string::npos) << added;
-  EXPECT_NE(added.find("hardware_request"), std::string::npos) << added;
-
-  EXPECT_EQ(EndpointMismatch({described}, {described}), "");
+introspect::naming::SourceShape WithLayout(introspect::naming::SourceShape end,
+                                           std::uint32_t bytes,
+                                           std::uint32_t alignment) {
+  end.message_bytes = bytes;
+  end.alignment = alignment;
+  return end;
 }
 
-// REQ-SAFE-14, REQ-CONTRACT-11: EndpointMismatch catches a live node that
-// drops operator_arming on a target lane or drops internal_driver_station on
-// /hw/state/driver_station compared to its --describe probe.
-TEST(LauncherGraphTest,
-     HiddenUnarmedTeleopLaneOrDriverStationIsAnEndpointMismatch) {
-  auto armed = Sender("/alpha/target/teleop", 24);
-  armed.flags = introspect::naming::kSourceFlagOperatorArming;
-  auto unarmed = Sender("/alpha/target/teleop", 24);
-  const std::string dropped_arming = EndpointMismatch({armed}, {unarmed});
-  EXPECT_NE(dropped_arming.find("/alpha/target/teleop"), std::string::npos)
-      << dropped_arming;
-  EXPECT_NE(dropped_arming.find("operator_arming"), std::string::npos)
-      << dropped_arming;
-  EXPECT_EQ(EndpointMismatch({armed}, {armed}), "");
-
-  auto internal_ds = Watcher("/hw/state/driver_station", 1436);
-  internal_ds.flags = introspect::naming::kSourceFlagInternalDriverStation;
-  auto explicit_ds = Watcher("/hw/state/driver_station", 1436);
-  const std::string dropped_internal =
-      EndpointMismatch({internal_ds}, {explicit_ds});
-  EXPECT_NE(dropped_internal.find("/hw/state/driver_station"),
-            std::string::npos)
-      << dropped_internal;
-  EXPECT_NE(dropped_internal.find("internal_driver_station"), std::string::npos)
-      << dropped_internal;
-  EXPECT_EQ(EndpointMismatch({internal_ds}, {internal_ds}), "");
+// Every field EndpointMismatch compares, each differing alone. The lint
+// judged the probe's graph, so a live end that differs from it in any of
+// these ran unchecked: a probe's watcher that runs as a sender is an
+// unlinted second writer; a changed optional, external or observer turns a
+// read the lint exempted into one it never checked, or the reverse; a
+// changed hardware_request, untargeted_outputs, operator_arming or
+// internal_driver_station hides an actuation-gating attribute.
+std::vector<EndpointFieldCase> EndpointFieldCases() {
+  namespace naming = introspect::naming;
+  const auto request = WithFlags(Sender("/hw/request/alpha", 64),
+                                 naming::kSourceFlagHardwareRequest);
+  const auto teleop = Sender("/alpha/target/teleop", 24);
+  const auto station = Watcher("/hw/state/driver_station", 1436);
+  const auto feed = Watcher("/beta/state", 48);
+  return {
+      {"kind", Watcher("/alpha/target/auto", 24),
+       Sender("/alpha/target/auto", 24), "SENDER"},
+      {"message_bytes", feed, WithLayout(feed, 56, feed.alignment), "56 B"},
+      {"alignment", feed, WithLayout(feed, feed.message_bytes, 4), "align 4"},
+      {"external", feed, WithFlags(feed, naming::kSourceFlagExternal),
+       "external"},
+      {"optional", feed, WithFlags(feed, naming::kSourceFlagOptional),
+       "optional"},
+      {"observer", feed, WithFlags(feed, naming::kSourceFlagObserver),
+       "observer"},
+      {"hardware_request", request, Sender("/hw/request/alpha", 64),
+       "hardware_request"},
+      {"untargeted_outputs", request,
+       WithFlags(request, naming::kSourceFlagHardwareRequest |
+                              naming::kSourceFlagUntargetedOutputs),
+       "untargeted_outputs"},
+      {"operator_arming", WithFlags(teleop, naming::kSourceFlagOperatorArming),
+       teleop, "operator_arming"},
+      {"internal_driver_station",
+       WithFlags(station, naming::kSourceFlagInternalDriverStation), station,
+       "internal_driver_station"},
+  };
 }
 
-// SPEC-10 / REQ-SAFE-42, REQ-CONTRACT-11: the launcher passes
+// A live end that differs from the probe's in exactly one compared field is
+// a mismatch naming the topic and that field, whichever side carries it; the
+// same end on both sides is none. (The launcher prefixes the node's name:
+// Launcher::CheckEndpoints.)
+// REQ-CONTRACT-11, REQ-SAFE-14, REQ-SAFE-27, REQ-SAFE-42
+TEST(LauncherGraphTest, EachComparedEndpointFieldIsAnEndpointMismatch) {
+  for (const auto& row : EndpointFieldCases()) {
+    SCOPED_TRACE(std::string{row.field});
+    for (const auto& [probe, live] :
+         {std::pair{row.probe, row.live}, std::pair{row.live, row.probe}}) {
+      const std::string mismatch = EndpointMismatch({probe}, {live});
+      EXPECT_NE(mismatch.find(row.probe.name), std::string::npos) << mismatch;
+      EXPECT_NE(mismatch.find(row.named), std::string::npos) << mismatch;
+      EXPECT_NE(mismatch.find("live only: "), std::string::npos) << mismatch;
+      EXPECT_NE(mismatch.find("described only: "), std::string::npos)
+          << mismatch;
+    }
+    EXPECT_EQ(EndpointMismatch({row.probe}, {row.probe}), "");
+    EXPECT_EQ(EndpointMismatch({row.live}, {row.live}), "");
+  }
+}
+
+// What EndpointMismatch does not compare: timers, latest_only (the loop's
+// delivery detail) and the schema and ring slots, which the registry does
+// not carry. A live end differing only in those is no mismatch.
+// REQ-CONTRACT-11
+TEST(LauncherGraphTest, UncomparedEndpointFieldsAreNoEndpointMismatch) {
+  const auto probe = Watcher("/beta/state", 48);
+  auto live = probe;
+  live.flags = introspect::naming::kSourceFlagLatestOnly;
+  live.schema.clear();
+  live.schema_hash = 0;
+  live.slots = 0;
+  introspect::naming::SourceShape timer;
+  timer.kind = event::SourceKind::TIMER;
+  timer.name = "update";
+  EXPECT_EQ(EndpointMismatch({probe, timer}, {live}), "");
+}
+
+// An end only one side has is a mismatch naming it on that side; a live row
+// holding only part of the node's sources (live_complete false) reports
+// live-only ends and no described-only ones. Ends are multisets: a second
+// copy of one end is an end of its own.
+// REQ-CONTRACT-11
+TEST(LauncherGraphTest, AnEndOnlyOneSideHasIsAnEndpointMismatch) {
+  const auto shared = Watcher("/beta/state", 48);
+  const auto extra = Sender("/alpha/state", 32);
+
+  const std::string live_only = EndpointMismatch({shared}, {shared, extra});
+  EXPECT_EQ(live_only.rfind("live only: ", 0), 0U) << live_only;
+  EXPECT_NE(live_only.find("/alpha/state"), std::string::npos) << live_only;
+  EXPECT_EQ(live_only.find("/beta/state"), std::string::npos) << live_only;
+
+  const std::string described_only =
+      EndpointMismatch({shared, extra}, {shared});
+  EXPECT_EQ(described_only.rfind("described only: ", 0), 0U) << described_only;
+  EXPECT_NE(described_only.find("/alpha/state"), std::string::npos)
+      << described_only;
+  EXPECT_EQ(EndpointMismatch({shared, extra}, {shared}, false), "");
+
+  EXPECT_NE(EndpointMismatch({shared}, {shared, shared}), "");
+}
+
+// REQ-SAFE-42, REQ-CONTRACT-11: the launcher passes
 // --targeted-outputs ONLY when the member's --describe probe answered,
 // --allow-graph-errors is not set, and the probe declared a hardware_request
 // endpoint without untargeted_outputs. Non-actuator nodes, nodes declaring
@@ -2045,6 +2111,12 @@ critical = false
     options.output_dir = out_dir;
     options.session_id = GenerateSessionId();
     options.config_path = config_path;
+    // Every stub exits by itself, and a critical member's clean exit is
+    // restarted unless its peers have all exited by the end of its restart
+    // backoff (RosterContinues): which one a loaded host gives is no part of
+    // what this test judges, so no member restarts and each runs once.
+    // HiddenOptOutRefusesBothFirstRunAndRestart judges the flag on a restart.
+    options.max_restarts = 0;
     options.binary_overrides["//talOS/bridge:hardware_node"] = WriteStubNode(
         "to_norm_hw",
         RecordingStub("hardware_node", "//talOS/bridge:hardware_node", invoked,
@@ -2091,6 +2163,7 @@ critical = false
     options.config_path = config_path;
     options.simulation = true;
     options.allow_graph_errors = true;
+    options.max_restarts = 0;  // Each member runs once, as above.
     options.binary_overrides["//talOS/bridge:hardware_node"] = WriteStubNode(
         "to_allow_hw",
         RecordingStub("hardware_node", "//talOS/bridge:hardware_node", invoked,
@@ -2156,7 +2229,7 @@ critical = false
   ::remove(config_path.c_str());
 }
 
-// SPEC-10 / REQ-SAFE-42, REQ-CONTRACT-11: a critical actuator member whose
+// REQ-SAFE-42, REQ-CONTRACT-11: a critical actuator member whose
 // --describe probe declared hardware_request without untargeted_outputs
 // receives --targeted-outputs on BOTH run 0 and every restart (Restart reuses
 // launch.args), so a member hiding AllowUntargetedOutputs behind
@@ -2271,7 +2344,7 @@ TEST(LauncherGraphTest, HiddenOptOutRefusesBothFirstRunAndRestart) {
   std::filesystem::remove_all(out_dir);
 }
 
-// TOOLS-3: a launch before the build finds no binaries. That is one refusal
+// A launch before the build finds no binaries. That is one refusal
 // carrying the build command for every missing node, not one "did not
 // answer" per node; a binary that exists but does not answer keeps its own.
 // REQ-OPS-01
@@ -2442,6 +2515,33 @@ TEST(LauncherGraphTest, AnUnbuiltStudioBridgeIsAWarningAndLeavesTheSession) {
       << manifest;
   EXPECT_EQ(manifest.find("\"name\": \"studio_bridge\""), std::string::npos)
       << manifest;
+  EXPECT_NE(manifest.find("\"studio_bridge_left_out\": \"no binary at " +
+                          TempPath("never_built_studio_bridge")),
+            std::string::npos)
+      << manifest;
+
+  // A bridge whose probe is cut at its grace is left out the same way, and
+  // the manifest says why.
+  fixture.options.binary_overrides["//studio/bridge:studio_bridge"] =
+      WriteStubNode("studio_late",
+                    "#!/bin/sh\nsleep 10\n" +
+                        DescribingStub("studio_bridge",
+                                       "//studio/bridge:studio_bridge", {})
+                            .substr(std::string_view{"#!/bin/sh\n"}.size()));
+  fixture.options.studio_probe_grace = std::chrono::milliseconds{50};
+  ++fixture.options.session_id;
+  const std::string late_dir = fixture.options.output_dir + "/" +
+                               std::to_string(fixture.options.session_id);
+  EXPECT_EQ(Launcher{fixture.options}.Run(), 0);
+  const std::string late = ReadFile(late_dir + "/manifest.json");
+  EXPECT_EQ(late.find("\"name\": \"studio_bridge\""), std::string::npos)
+      << late;
+  EXPECT_NE(late.find("\"studio_bridge_left_out\": \"did not answer "
+                      "--describe (no answer within 50 ms"),
+            std::string::npos)
+      << late;
+  std::filesystem::remove_all(late_dir);
+  --fixture.options.session_id;
 
   fixture.options.describe_only = true;
   fixture.options.binary_overrides["//example/alpha:node"] =
@@ -2451,6 +2551,44 @@ TEST(LauncherGraphTest, AnUnbuiltStudioBridgeIsAWarningAndLeavesTheSession) {
   EXPECT_EQ(GraphFindings(refused, "error", "alpha").size(), 1u) << refused;
   EXPECT_EQ(GraphFindings(refused, "error", "studio_bridge").size(), 0u)
       << refused;
+}
+
+// REQ-OPS-30: --start-studio-bridge from a bundle whose manifest has no
+// [studio] table starts the session without a bridge, and its manifest says
+// so with the bundle reason, as for an unbuilt or unanswered bridge.
+TEST(LauncherGraphTest, ABundleWithoutStudioRecordsWhyTheBridgeIsLeftOut) {
+  GraphFixture fixture{
+      "studio_unbundled",
+      DescribingStub("alpha", "//example/alpha:node", {Sender("/alpha/state")}),
+      DescribingStub("beta", "//example/beta:node", {Watcher("/alpha/state")})};
+  const std::string bundle_dir = TempPath("studio_unbundled_bundle");
+  std::filesystem::create_directories(bundle_dir);
+  {
+    // A talos_bundle manifest names its config; the fixture's --config still
+    // picks the one the session loads.
+    std::ofstream{bundle_dir + "/bundle_manifest.toml"}
+        << "bundle_version = 1\nconfig_path = \"robot.toml\"\n";
+  }
+  fixture.options.bundle_dir = bundle_dir;  // no [studio] table
+  fixture.options.start_studio_bridge = true;
+
+  EXPECT_EQ(Launcher{fixture.options}.Run(), 0);
+  ASSERT_TRUE(fixture.has_manifest());
+  const std::string manifest = ReadFile(fixture.out_dir + "/manifest.json");
+  EXPECT_NE(manifest.find("\"name\": \"alpha\""), std::string::npos)
+      << manifest;
+  EXPECT_NE(manifest.find("\"name\": \"beta\""), std::string::npos) << manifest;
+  EXPECT_EQ(manifest.find("\"name\": \"studio_bridge\""), std::string::npos)
+      << manifest;
+  // Which of REQ-OPS-30's three reasons applies, by its leading words; the
+  // explanation after them is free text.
+  constexpr std::string_view kField = "\"studio_bridge_left_out\": \"";
+  const std::size_t field = manifest.find(kField);
+  ASSERT_NE(field, std::string::npos) << manifest;
+  const std::string_view reason =
+      std::string_view{manifest}.substr(field + kField.size());
+  EXPECT_TRUE(reason.starts_with("this bundle carries no Studio")) << manifest;
+  std::filesystem::remove_all(bundle_dir);
 }
 
 // The roster is probed in parallel: each of three probes answers only once
@@ -3084,7 +3222,6 @@ TEST(LauncherBundleTest, ResolveBinaryPrefersOverrideThenBazelBin) {
             "/opt/talos/bundles/current/bin/wrist");
 }
 
-// REQ-DEV-30
 TEST(LauncherBundleTest, RepoMappingResolvesCustomApparentAndCanonicalNames) {
   const RepoMapping mapping = ParseRepoMapping(
       ",my_talos,talos+\n"
@@ -3200,7 +3337,7 @@ TEST(LauncherBundleTest, LoadBundleParsesManifestAndOverrides) {
   std::filesystem::remove_all(bundle_dir);
 }
 
-// REQ-OPS-10 (REPO-4): LoadBundle reads dual-revision stamps from
+// REQ-OPS-25: LoadBundle reads dual-revision stamps from
 // bundle_manifest.toml, and SessionManifest::ToJson emits talos_git_revision /
 // talos_git_dirty only when talos_git_revision is non-empty.
 TEST(LauncherBundleTest, LoadBundleAndManifestCarryTalosRevisionWhenPresent) {
@@ -3464,6 +3601,7 @@ TEST(LauncherSessions, TwoLaunchesPreserveBothSessions) {
   std::filesystem::remove_all(options.output_dir);
 }
 
+// REQ-OPS-11
 TEST(LauncherSessions, RetentionDeletesOnlyOldSessions) {
   auto options = SessionFixture("retention");
   std::filesystem::remove_all(options.output_dir);
@@ -3490,6 +3628,7 @@ TEST(LauncherSessions, RetentionDeletesOnlyOldSessions) {
 
 // Retention passes over an old session it cannot read or cannot remove and
 // prunes the rest; neither stops the launch.
+// REQ-OPS-11
 TEST(LauncherSessions, RetentionPassesOverLockedSessions) {
   if (::geteuid() == 0) GTEST_SKIP() << "root reads and removes any directory";
   auto options = SessionFixture("locked_sessions");
@@ -3531,6 +3670,7 @@ TEST(LauncherSessions, RetentionPassesOverLockedSessions) {
 // decide the newest. Only a launch that holds the session lock removes
 // anything: a replay (or --describe-only) runs beside a live session that may
 // look like any of these.
+// REQ-OPS-11
 TEST(LauncherSessions, RetentionPrunesReplayOutputAndAbandonedLaunchesOnly) {
   auto options = SessionFixture("leftovers");
   const std::string root = options.output_dir;
@@ -3588,15 +3728,18 @@ TEST(LauncherSessions, RetentionPrunesReplayOutputAndAbandonedLaunchesOnly) {
   std::filesystem::remove_all(root);
 }
 
-// The manifest a launch at `start_s` on the wall clock leaves in `dir`.
+// The manifest a launch at `start_s` on the wall clock leaves in `dir`: with
+// an `end_s`, its final version unless `summarized` is false (the version
+// its end writes before the log summary).
 void WriteSessionManifest(const std::string& dir, uint64_t id, int64_t start_s,
-                          int64_t end_s = 0) {
+                          int64_t end_s = 0, bool summarized = true) {
   std::filesystem::create_directories(dir);
   SessionManifest manifest;
   manifest.session_id = id;
   manifest.output_dir = dir;
   manifest.start_wall_ns = start_s * 1'000'000'000;
   manifest.end_wall_ns = end_s * 1'000'000'000;
+  manifest.final_version = end_s != 0 && summarized;
   std::ofstream{dir + "/manifest.json"} << manifest.ToJson();
 }
 
@@ -3672,10 +3815,11 @@ void WriteOldFormatSession(const std::string& dir, uint64_t id,
   log.write(reinterpret_cast<const char*>(&old_version), sizeof old_version);
 }
 
-// OBS-1: sessions that ran no match are removed before older ones that did,
+// Sessions that ran no match are removed before older ones that did,
 // or that this build cannot classify, oldest first by the start time their
 // manifests record, whatever the directories' modification times say (a
 // tool reading or touching one moves them).
+// REQ-OPS-11
 TEST(LauncherSessions, RetentionRemovesPitSessionsBeforeAnOlderMatch) {
   auto options = SessionFixture("match_first");
   const std::string root = options.output_dir;
@@ -3719,6 +3863,7 @@ TEST(LauncherSessions, RetentionRemovesPitSessionsBeforeAnOlderMatch) {
 // Only the newest kProtectedMatches unclassifiable sessions are protected:
 // after a log format change makes every older session unclassifiable, the
 // rest go oldest first with the pit sessions, not the newest pit session.
+// REQ-OPS-11
 TEST(LauncherSessions, RetentionProtectsOnlyTheNewestUnclassifiableSessions) {
   auto options = SessionFixture("unknown_floor");
   const std::string root = options.output_dir;
@@ -3872,6 +4017,7 @@ uintmax_t DirectoryBytes(const std::string& dir) {
 // counts only the sessions retention may remove for it: a pit reboot after a
 // match larger than the half older sessions get keeps that match, and keeps
 // pit sessions within that half beside it.
+// REQ-OPS-11
 TEST(LauncherSessions, RetentionKeepsTheNewestMatchesBeyondTheBudgets) {
   auto options = SessionFixture("match_floor");
   const std::string root = options.output_dir;
@@ -3918,6 +4064,7 @@ TEST(LauncherSessions, RetentionKeepsTheNewestMatchesBeyondTheBudgets) {
 // retention's order, a pit session before older matches and the protected
 // matches oldest first, only until removing them frees enough; the launch
 // records each removal in its own session directory.
+// REQ-OPS-11
 TEST(LauncherSessions, RetentionRemovesProtectedMatchesLastForFreeSpace) {
   auto options = SessionFixture("free_floor");
   const std::string root = options.output_dir;
@@ -4015,7 +4162,8 @@ TEST(LauncherSessions, FullDiskLaunchFreesRoomBeforeCreatingItsSession) {
 // root's filesystem (macOS's /tmp after a reboot on a full disk) is held by
 // no launcher, so retention runs without it, then the lock is taken. Another
 // launch in the same state may take it meanwhile and start recording, so
-// that retention removes only sessions whose launcher shut down. Any other
+// that retention removes only sessions whose manifest is the final version
+// (FinalManifestVersionGuardsALogSummaryOnALockLessRoot). Any other
 // lock failure refuses the launch before retention, and a lock still not
 // taken after it refuses the launch with the record on stderr.
 TEST(LauncherSessions, LockFileWithoutRoomPrunesOnlyFinishedSessions) {
@@ -4080,6 +4228,69 @@ TEST(LauncherSessions, LockFileWithoutRoomPrunesOnlyFinishedSessions) {
   ASSERT_EQ(Launcher{options}.Run(), 0);
   EXPECT_FALSE(std::filesystem::exists(dir(1)));
   EXPECT_TRUE(std::filesystem::exists(dir(2) + "/manifest.json"));
+  EXPECT_TRUE(std::filesystem::exists(dir(4) + "/manifest.json"));
+  std::filesystem::remove_all(root);
+}
+
+// A launch's end makes its end_wall_ns durable before the log summary reads
+// every log. Retention without the session lock (lock file without room)
+// passes over that session until its final manifest version, even on a log
+// root that takes no advisory locks, where no session.lock is held to stop
+// it: the launcher is still reading the logs. A session whose launcher died
+// before its final version stays removable by retention that holds the
+// lock, as a session killed before its end is.
+// REQ-OPS-11
+TEST(LauncherSessions, FinalManifestVersionGuardsALogSummaryOnALockLessRoot) {
+  auto options = SessionFixture("final_version");
+  const std::string root = options.output_dir;
+  std::filesystem::remove_all(root);
+  std::string configuration{kFixtureToml};
+  configuration.insert(configuration.find("period_us"),
+                       "log_max_bytes = 10000000\n");
+  std::ofstream{options.config_path} << configuration;
+  options.lock_session_directory = [](int, int) {
+    errno = EOPNOTSUPP;
+    return -1;
+  };
+  const auto dir = [&root](int id) { return root + "/" + std::to_string(id); };
+  // Ended, its launcher still summarizing its logs.
+  WriteSessionManifest(dir(1), 1, 1001, 1101, /*summarized=*/false);
+  WriteDriverStationLog(dir(1), "late", 1, {false}, 1'000'000);
+  WriteSessionManifest(dir(2), 2, 1002, 1102);
+  WriteDriverStationLog(dir(2), "late", 2, {false}, 1'000'000);
+  const uint64_t floor = 10'000'000 + (3 + 1) * kChildOutputLogMaxBytes;
+  // Short of the floor until both are gone.
+  const uintmax_t both = DirectoryBytes(dir(1)) + DirectoryBytes(dir(2));
+  options.available_bytes = [available = floor - both +
+                                         1](const std::filesystem::path&) {
+    return std::optional<uint64_t>{available};
+  };
+  options.acquire_session_lock = [calls = 0](std::string& error,
+                                             bool* no_room) mutable {
+    if (calls++ < 2) {
+      error = "cannot open the session lock: No space left on device";
+      *no_room = true;
+      return std::optional<SessionLock>{};
+    }
+    return SessionLock::Acquire(error, no_room);
+  };
+  options.session_id = 3;
+  ::testing::internal::CaptureStderr();
+  const int unlocked = Launcher{options}.Run();
+  const std::string stderr_text = ::testing::internal::GetCapturedStderr();
+  // Still short of the floor: it warns and runs.
+  EXPECT_EQ(unlocked, 0) << stderr_text;
+  EXPECT_FALSE(std::filesystem::exists(dir(2)));
+  EXPECT_TRUE(std::filesystem::exists(dir(1) + "/manifest.json"))
+      << stderr_text;
+
+  // Its launcher died before the final version: the lock's holder removes it.
+  options.acquire_session_lock = [](std::string& error, bool* no_room) {
+    return SessionLock::Acquire(error, no_room);
+  };
+  options.session_id = 4;
+  ASSERT_EQ(Launcher{options}.Run(), 0);
+  EXPECT_FALSE(std::filesystem::exists(dir(1)));
   EXPECT_TRUE(std::filesystem::exists(dir(4) + "/manifest.json"));
   std::filesystem::remove_all(root);
 }
@@ -4209,65 +4420,92 @@ TEST(LauncherSessions, RetentionKeepsAnotherNamespacesRunningSession) {
                        "log_keep_sessions = 2\n");
   std::ofstream{options.config_path} << configuration;
   const auto dir = [&root](int id) { return root + "/" + std::to_string(id); };
-  // Close-on-exec: no node the launch below starts holds them.
-  int ready[2];
-  int release[2];
-  for (int* fds : {ready, release}) {
-    ASSERT_EQ(::pipe(fds), 0);
-    for (int end = 0; end < 2; ++end) {
-      ASSERT_EQ(::fcntl(fds[end], F_SETFD, FD_CLOEXEC), 0);
-    }
-  }
   // A launch of session `id` in the other namespace, as the launcher starts
-  // one: its namespace's session lock, then its session directory, then an
-  // unfinished manifest and an event log. A running one reports on `ready`,
-  // then runs until `release` closes; the other dies at once, as a killed
-  // launcher does.
-  const std::string other_namespace =
-      "talos_launcher_test_other_" + std::to_string(::getpid());
-  const auto launch = [&](int id, bool runs) {
-    const pid_t child = ::fork();
-    if (child != 0) return child;
-    ::close(ready[0]);
-    ::close(release[1]);
-    ::setenv("TALOS_SHM_NAMESPACE", other_namespace.c_str(), 1);
-    std::string error;
-    const auto namespace_lock = SessionLock::Acquire(error);
-    const std::string lock_path =
-        namespace_lock ? namespace_lock->path() : std::string{};
-    std::error_code created;
-    const auto session = SessionDirectoryLock::Create(
-        dir(id),
-        [](const std::filesystem::path& path, std::error_code& failed) {
-          std::filesystem::create_directories(path, failed);
-        },
-        created);
-    if (!namespace_lock || !session) ::_exit(1);
-    WriteSessionManifest(dir(id), id, 1000 + id);
-    WriteDriverStationLog(dir(id), "late", id, {false}, 4096);
-    // Lock files outside TEST_TMPDIR are not removed with the test.
-    ::unlink(lock_path.c_str());
-    if (runs) {
-      const char byte = 1;
-      if (::write(ready[1], &byte, 1) != 1) ::_exit(1);
-      char unused = 0;
-      while (::read(release[0], &unused, 1) < 0 && errno == EINTR) {
-      }
-    }
-    ::_exit(0);
+  // one: its namespace's session lock, then its session directory (the
+  // other_namespace_launch helper, a fresh process that sets the namespace
+  // before it maps any name: a fork of this process would keep the namespace
+  // this one already cached), then an unfinished manifest and an event log.
+  // A running one holds its locks until its stdin closes; the other dies at
+  // once, as a killed launcher does. Each prints the session lock it took,
+  // which must be the other namespace's. The namespace is named under this
+  // run's TEST_TMPDIR, not after the pid: Bazel's sandbox gives each run its
+  // own pid namespace, where the pid repeats, while the namespace's lock lives
+  // in the host's /dev/shm.
+  std::string runfiles_error;
+  const std::unique_ptr<rules_cc::cc::runfiles::Runfiles> runfiles(
+      rules_cc::cc::runfiles::Runfiles::CreateForTest(BAZEL_CURRENT_REPOSITORY,
+                                                      &runfiles_error));
+  ASSERT_NE(runfiles, nullptr) << runfiles_error;
+  const char* helper_location = std::getenv("TALOS_OTHER_NAMESPACE_LAUNCH");
+  ASSERT_NE(helper_location, nullptr);
+  std::string helper = runfiles->Rlocation(helper_location);
+  ASSERT_FALSE(helper.empty());
+  std::string other_namespace = TempPath("other_namespace");
+  // A session lock's file name holds its namespace's hash (ShmObjectName);
+  // its directory follows the namespace too (introspect::LockDirectory).
+  const auto lock_name = [](const std::string& path) {
+    return std::filesystem::path{path}.filename().string();
   };
-  const pid_t dead = launch(1, false);
-  ASSERT_GT(dead, 0);
+  const std::string other_lock = lock_name(introspect::LockFilePath(
+      ShmObjectName(kSessionLockName, other_namespace)));
+  ASSERT_NE(
+      other_lock,
+      lock_name(introspect::LockFilePath(ShmObjectName(kSessionLockName))))
+      << "the two namespaces share a session lock";
+  struct OtherLaunch {
+    pid_t pid{-1};
+    int input{-1};     // closing it ends a running launch
+    std::string lock;  // the file name of the session lock it took
+  };
+  const auto launch = [&](int id, const char* mode) {
+    OtherLaunch started;
+    // Close-on-exec: no node the launch below starts holds them.
+    int input[2];
+    int output[2];
+    for (int* fds : {input, output}) {
+      if (::pipe(fds) != 0) return started;
+      for (int end = 0; end < 2; ++end) ::fcntl(fds[end], F_SETFD, FD_CLOEXEC);
+    }
+    std::string directory = dir(id);
+    std::string mode_arg{mode};
+    char* const argv[] = {helper.data(), other_namespace.data(),
+                          directory.data(), mode_arg.data(), nullptr};
+    started.pid = ::fork();
+    if (started.pid == 0) {
+      ::dup2(input[0], STDIN_FILENO);
+      ::dup2(output[1], STDOUT_FILENO);
+      ::execv(argv[0], argv);
+      ::_exit(127);
+    }
+    ::close(input[0]);
+    ::close(output[1]);
+    started.input = input[1];
+    // Its one line, read to its newline or its end.
+    char c = 0;
+    for (;;) {
+      const ssize_t got = ::read(output[0], &c, 1);
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0 || c == '\n') break;
+      started.lock.push_back(c);
+    }
+    ::close(output[0]);
+    started.lock = lock_name(started.lock);
+    return started;
+  };
+  const OtherLaunch dead = launch(1, "die");
+  ASSERT_GT(dead.pid, 0);
   int status = 0;
-  ASSERT_EQ(::waitpid(dead, &status, 0), dead);
+  ASSERT_EQ(::waitpid(dead.pid, &status, 0), dead.pid);
+  ::close(dead.input);
   ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
-  const pid_t running = launch(2, true);
-  ASSERT_GT(running, 0);
-  ::close(ready[1]);
-  ::close(release[0]);
-  char byte = 0;
-  ASSERT_EQ(::read(ready[0], &byte, 1), 1) << "the running launch failed";
-  ::close(ready[0]);
+  EXPECT_EQ(dead.lock, other_lock) << "the dead launch's namespace";
+  WriteSessionManifest(dir(1), 1, 1001);
+  WriteDriverStationLog(dir(1), "late", 1, {false}, 4096);
+  const OtherLaunch running = launch(2, "run");
+  ASSERT_GT(running.pid, 0);
+  ASSERT_EQ(running.lock, other_lock) << "the running launch's namespace";
+  WriteSessionManifest(dir(2), 2, 1002);
+  WriteDriverStationLog(dir(2), "late", 2, {false}, 4096);
   // This namespace's own session, newer and finished.
   WriteSessionManifest(dir(3), 3, 1003, 1103);
   WriteDriverStationLog(dir(3), "late", 3, {false});
@@ -4280,8 +4518,8 @@ TEST(LauncherSessions, RetentionKeepsAnotherNamespacesRunningSession) {
   const std::string stderr_text = ::testing::internal::GetCapturedStderr();
   const bool survived = std::filesystem::exists(dir(2));
   const auto after = survived ? DirectoryContents(dir(2)) : decltype(before){};
-  ::close(release[1]);
-  ASSERT_EQ(::waitpid(running, &status, 0), running);
+  ::close(running.input);
+  ASSERT_EQ(::waitpid(running.pid, &status, 0), running.pid);
   EXPECT_EQ(result, 0);
   EXPECT_TRUE(survived) << "retention removed the running session " << dir(2);
   std::vector<std::string> changed;
@@ -4306,7 +4544,7 @@ TEST(LauncherSessions, RetentionKeepsAnotherNamespacesRunningSession) {
   std::filesystem::remove_all(root);
 }
 
-// LOG-9: a launch that locks a session directory after retention listed it
+// A launch that locks a session directory after retention listed it
 // as idle, and before retention removes it (one given that --session-id, or
 // a running one whose refresh locked its removed session.lock again,
 // SessionDirectoryLock::Refresh), keeps it whole: retention removes a
@@ -4848,38 +5086,46 @@ TEST(LauncherSessions, ASubsystemNamedStudioBridgeNeverRunsTheBundledBridge) {
 // claiming the bridge's name and `/hw/state`) would be a second member of that
 // name; it is refused before retention, probes, or spawn, naming the key,
 // even with --sim --allow-graph-errors, which would override the lint's `hw`
-// writer error.
+// writer error. A table of that name without `node` (parameters or devices
+// only) is refused the same way: it names no second member, but its keys
+// would be judged against the bridge's describe, which reports none.
 // REQ-SAFE-28, REQ-CONTRACT-09, REQ-CONTRACT-42
 TEST(LauncherSessions, ASubsystemCannotTakeTheHardwareBridgesName) {
-  auto options = SessionFixture("subsystem_hardware_node");
-  std::filesystem::remove_all(options.output_dir);
-  const std::string invoked = options.output_dir + "_invoked";
-  std::filesystem::remove(invoked);
-  std::ofstream{options.config_path} << FixtureTomlWithRetentionCap()
-                                     << "\n[subsystems.hardware_node]\nnode = "
-                                        "\"//example/hardware_node:node\"\n"
-                                        "period_us = 5000\ncritical = false\n";
-  options.binary_overrides["//example/hardware_node:node"] = WriteStubNode(
-      "subsystem_hardware_node",
-      RecordingStub("hardware_node", "//example/hardware_node:node", invoked,
-                    {Sender("/hw/state")}));
-  const auto seeded = SeedSessionsAboveRetentionCap(options.output_dir);
-  options.simulation = true;
-  options.remote = "127.0.0.1";
-  options.allow_graph_errors = true;
-  ::testing::internal::CaptureStderr();
-  EXPECT_EQ(Launcher{options}.Run(), 1);
-  const std::string refused = ::testing::internal::GetCapturedStderr();
-  EXPECT_NE(refused.find("[subsystems.hardware_node]"), std::string::npos)
-      << refused;
-  EXPECT_EQ(ReadFile(invoked), "") << "the subsystem's binary was run";
-  EXPECT_FALSE(std::filesystem::exists(options.output_dir + "/1"));
-  for (const auto& [dir, contents] : seeded) {
-    EXPECT_TRUE(std::filesystem::exists(dir)) << "retention pruned " << dir;
-    EXPECT_EQ(DirectoryContents(dir), contents) << "retention altered " << dir;
+  for (const std::string_view table :
+       {"node = \"//example/hardware_node:node\"\nperiod_us = 5000\n"
+        "critical = false\n",
+        "gain = 1\n"}) {
+    SCOPED_TRACE(table);
+    auto options = SessionFixture("subsystem_hardware_node");
+    std::filesystem::remove_all(options.output_dir);
+    const std::string invoked = options.output_dir + "_invoked";
+    std::filesystem::remove(invoked);
+    std::ofstream{options.config_path} << FixtureTomlWithRetentionCap()
+                                       << "\n[subsystems.hardware_node]\n"
+                                       << table;
+    options.binary_overrides["//example/hardware_node:node"] = WriteStubNode(
+        "subsystem_hardware_node",
+        RecordingStub("hardware_node", "//example/hardware_node:node", invoked,
+                      {Sender("/hw/state")}));
+    const auto seeded = SeedSessionsAboveRetentionCap(options.output_dir);
+    options.simulation = true;
+    options.remote = "127.0.0.1";
+    options.allow_graph_errors = true;
+    ::testing::internal::CaptureStderr();
+    EXPECT_EQ(Launcher{options}.Run(), 1);
+    const std::string refused = ::testing::internal::GetCapturedStderr();
+    EXPECT_NE(refused.find("[subsystems.hardware_node]"), std::string::npos)
+        << refused;
+    EXPECT_EQ(ReadFile(invoked), "") << "the subsystem's binary was run";
+    EXPECT_FALSE(std::filesystem::exists(options.output_dir + "/1"));
+    for (const auto& [dir, contents] : seeded) {
+      EXPECT_TRUE(std::filesystem::exists(dir)) << "retention pruned " << dir;
+      EXPECT_EQ(DirectoryContents(dir), contents)
+          << "retention altered " << dir;
+    }
+    std::filesystem::remove_all(options.output_dir);
+    std::filesystem::remove(invoked);
   }
-  std::filesystem::remove_all(options.output_dir);
-  std::filesystem::remove(invoked);
 }
 
 // The sim gateway is known by the roster flag --start-sim-gateway sets, not by
@@ -5472,7 +5718,7 @@ TEST(LauncherRemoteTest, SimulationRefusesPhysicalEffectiveRemote) {
   }
 }
 
-// REQ-OPS-25, TODO.md DEPLOY-7: `--sim --remote 127.0.0.1` on a config whose
+// REQ-OPS-25: `--sim --remote 127.0.0.1` on a config whose
 // controller_address is the RoboRIO's. hardware_node refuses --sim without
 // the loopback remote, so its --describe probe must get the effective
 // --remote the launch gives it, not fall back to the config's address. The
@@ -5660,6 +5906,11 @@ TEST(LauncherRemoteTest, LocalAddressResolvesAndForwardsToBridge) {
     }
     options.binary_overrides["//talOS/bridge:hardware_node"] =
         make_recording_bridge("local_addr_bound_hw");
+    // Every stub exits by itself, and a critical member's clean exit is
+    // restarted unless its peers have all exited by the end of its restart
+    // backoff (RosterContinues): which one a loaded host gives is no part of
+    // what this test judges, so no member restarts and each runs once.
+    options.max_restarts = 0;
     options.simulation = true;
     options.remote = "127.0.0.1";
     options.local_address = "127.0.0.1";
@@ -5693,6 +5944,7 @@ TEST(LauncherRemoteTest, LocalAddressResolvesAndForwardsToBridge) {
     ::remove(args_file.c_str());
     auto options = SessionFixture("local_addr_unset");
     std::filesystem::remove_all(options.output_dir);
+    options.max_restarts = 0;  // Each member runs once, as above.
     options.binary_overrides["//talOS/bridge:hardware_node"] =
         make_recording_bridge("local_addr_unset_hw");
     ASSERT_EQ(Launcher{options}.Run(), 0);
@@ -5884,10 +6136,6 @@ PYEOF
 class NotifyCapture {
  public:
   NotifyCapture() {
-    static int serial = 0;
-    path_ = "/tmp/talos_notify_cap_" + std::to_string(::getpid()) + "_" +
-            std::to_string(serial++);
-    ::unlink(path_.c_str());
     fd_ = ::socket(AF_UNIX, SOCK_DGRAM, 0);
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -5903,7 +6151,6 @@ class NotifyCapture {
   ~NotifyCapture() {
     ::unsetenv("NOTIFY_SOCKET");
     if (fd_ >= 0) ::close(fd_);
-    ::unlink(path_.c_str());
   }
   NotifyCapture(const NotifyCapture&) = delete;
   NotifyCapture& operator=(const NotifyCapture&) = delete;
@@ -5936,11 +6183,12 @@ class NotifyCapture {
   }
 
  private:
-  std::string path_;
+  testing::SocketDir dir_;
+  std::string path_ = dir_.Path("notify");
   int fd_{-1};
 };
 
-// REQ-OPS-34, REQ-OPS-36, TODO.md DEPLOY-12: with --serve-refusal and
+// REQ-OPS-34, REQ-OPS-36: with --serve-refusal and
 // --start-studio-bridge, a phase-1 graph refusal writes last_refusal.json in
 // the log root, starts the Studio bridge with --refusal-file serving
 // /drive/summary.json with launch_refused: true and the refusal reason,
@@ -6004,7 +6252,7 @@ TEST(LauncherGraphTest, ServeRefusalStartsBridgeAndServesSummaryUntilStopped) {
   std::filesystem::remove_all(log_root);
 }
 
-// REQ-OPS-34, REQ-OPS-50, TODO.md DEPLOY-12:
+// REQ-OPS-34:
 // 1. Without --serve-refusal, a phase-1 refusal still writes last_refusal.json
 //    and returns 1 immediately without spawning the Studio bridge in refusal
 //    mode (preserving CLI tests like RefusedGraphIsNamedAtOnce).
@@ -6103,7 +6351,7 @@ TEST(LauncherGraphTest,
   }
 }
 
-// REQ-OPS-34, REQ-OPS-50, TODO.md DEPLOY-12: a launcher that does not own the
+// REQ-OPS-34: a launcher that does not own the
 // session lock (refused because another launcher holds it, or refused on a
 // pre-lock CLI error) must exit 1 immediately without overwriting an existing
 // <log_root>/last_refusal.json or spawning a refusal studio_bridge (which
@@ -6191,7 +6439,7 @@ TEST(LauncherGraphTest,
   }
 }
 
-// REQ-OPS-34, TODO.md DEPLOY-12: StopSignals::Install() must be idempotent so
+// REQ-OPS-34: StopSignals::Install() must be idempotent so
 // RefuseLaunch() never clears a stop signal that arrived after RunSession()
 // installed stop handlers; a pending stop must return 1 immediately without
 // spawning the refusal studio_bridge.
@@ -6225,7 +6473,7 @@ TEST(LauncherGraphTest,
   std::filesystem::remove_all(log_root);
 }
 
-// TOOLS-7 / REQ-OPS-20: --check-session-lock checks the namespace SessionLock
+// REQ-OPS-20: --check-session-lock checks the namespace SessionLock
 // without requiring --config or --bundle, exits 0 (and releases the lock) when
 // free, and exits 1 naming the holding process on stderr when held.
 TEST(LauncherTest, CheckSessionLockReportsFreeAndHeldWithoutConfig) {
@@ -6555,7 +6803,7 @@ TEST(LauncherTest, WriteFileAtomicallySyncsTempBeforeRenameAndDirAfterRename) {
   std::filesystem::remove_all(dir);
 }
 
-// REQ-OPS-08, REQ-OPS-33, REQ-OPS-11: when an exception escapes RunSession()
+// REQ-OPS-08, REQ-OPS-11: when an exception escapes RunSession()
 // while ManifestWriter's background thread is active, ManifestWriter must stop
 // and join before SessionDirectoryLock is released and before LauncherOutput is
 // torn down (preventing UAF/race on std::cerr and unlocked directory writes).

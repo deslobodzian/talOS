@@ -18,14 +18,24 @@
 #                  rio-in-the-loop (refused with --full)
 #   --skip-studio  do not run Studio's pnpm checks
 #
+# The upstream below is <ref>@{upstream} only when it is a branch of the
+# remote `origin`: a peer's remote or a local branch has met no CI, so a
+# branch whose upstream is one is checked as a branch with none (the run
+# says so), and only what a branch of origin holds counts as pushed.
+#
 # First, without --full, when more than 20 commits are to push (since
-# <ref>@{upstream}; with no upstream, those on no remote-tracking branch),
-# the line `prepush: full SKIPPED (...)`, naming the way out (pass --full,
-# or set an upstream); the steps still run, and the run exits 1.
+# the upstream; with none, those on no branch of origin), the line
+# `prepush: full SKIPPED (...)`, naming the way out (pass --full, or set an
+# upstream on origin); the steps still run, and the run exits 1.
 # Steps, in order: read-only, source-lints (tools/source_lints.sh, the
-# lints CI's "Source lints (no Bazel)" job runs: test time, links,
-# requirement trace, node test matrix, deps, and commissioning against
-# format's base, not run when format checks every file; under a second),
+# lints CI's "Source lints (no Bazel)" job runs, each described in its
+# header: test-time, testing-rules, links, todo-citations, trace,
+# node-matrix, deps, layers-src, wire-byte-order, and commissioning
+# against format's base, not run when format checks every file),
+# commissioning only when format checks every file (tools/check_commissioning.py
+# --unpushed: the commits on no branch of origin; FAILED, naming the cause,
+# when origin has no remote-tracking branch, since nothing then shows which
+# commits are new: fetch origin, or set an upstream on origin),
 # format
 # (tools/format.sh --check: clang-format 18 on the C/C++ files changed since
 # the merge base with origin/main, else with the upstream, else every file;
@@ -35,24 +45,33 @@
 # (tools/tidy.sh with format's base, CI's clang-tidy selection; where it
 # exits 3, cannot run on this host, the line `prepush: tidy NOT RUN
 # (<its reason>)`, which does not fail the run), then, when the commits to push
-# (<ref>@{upstream}...<ref>, else since the merge base with origin/main,
-# else every file when neither exists) touch MODULE.bazel, REPO.bazel,
-# talos.bazelrc, .bazelversion, third_party/, talOS/, studio/, tools/ or
-# the fixtures,
+# (<upstream>...<ref>, else since the merge base with origin/main,
+# else every file when neither exists) touch what they read from talOS
+# (MODULE.bazel, BUILD.bazel, REPO.bazel, .bazelignore, .gitattributes,
+# talos.bazelrc, .bazelversion, third_party/, talOS/, studio/, tools/,
+# controller_processor/, docs/REQUIREMENTS.md) or the fixtures,
 # dependent-robot_repo and dependent-wrist_repo (`bazel test //...
 # @talos//talOS/configuration:config_fuzz_test` inside examples/robot_repo
 # and examples/wrist_repo, the repositories that depend on talOS) and
-# scaffold-robot_repo (tools/check_robot_repo_scaffold.sh: a C++ and a
-# Python subsystem scaffolded into a copy of examples/robot_repo, with and
-# without target coverage required, and into new_robot --standalone's copy
-# of it, then `bazel test //...` in each), robot-repository (when TALOS_ROBOT_REPOSITORY
+# scaffold-robot_repo (tools/check_robot_repo_scaffold.sh: first its
+# examples phase, all that its --examples-only runs, which scaffolds
+# examples/robot_repo's roller and gate again in a copy of it and fails,
+# naming every drifting file, when a file new_subsystem writes for them
+# differs from the fixture's outside the script's example_exclusions; then
+# a robot new_robot writes inside a copy of this checkout, `bazel test`ed
+# and traced; then a C++ and a Python subsystem scaffolded into a copy of
+# examples/robot_repo, with and without target coverage required, and into
+# new_robot --standalone's copy of it (whose prepush.sh, as git's pre-push
+# hook, must refuse a commissioning push), then `bazel test //...` in each,
+# and that copy loaded with talOS held at talos/),
+# robot-repository (when TALOS_ROBOT_REPOSITORY
 # names a robot repository's checkout: tools/check_robot_repository.sh on
 # it; unset, one `skipped` line that does not fail the run; set, empty
 # included, to something that is not a directory, the step FAILED, since it
 # names no robot repository; tools/prepush_robot_repository.sh decides),
 # gradle (`phoenixTest buildRio -Pcompanion=10.0.0.2 -Pheadless --offline`, when the commits
 # touch controller_processor/ or talOS/, whose headers the RoboRIO
-# program's build.gradle exports), rio-in-the-loop (`python3
+# program's build.gradle exports), rio-in-the-loop (`<python>
 # tools/test_rio_in_the_loop.py --wpilib --output-dir <logs>/rio-in-the-loop`,
 # CI's job of that name, on the build step's bazel-bin; about 30 s with a
 # warm Gradle daemon; under --full, or when the commits touch
@@ -62,18 +81,31 @@
 # jobs; 5 to 10 minutes each cold) and soak (CI's
 # soak_test with seed 0 for TALOS_SOAK_SECONDS=48, the shortest run that
 # injects every fault kind); after a failed build, host-includes, test,
-# tidy, rio-in-the-loop, tsan, asan and soak are SKIPPED; checkout-unchanged, then, when the commits
-# touch studio/,
-# studio-test and studio-build (`pnpm test`, `pnpm build`).
+# tidy, rio-in-the-loop, tsan, asan and soak are SKIPPED; when the commits
+# touch studio/, studio-test and studio-build (`pnpm test`, `pnpm build`);
+# then checkout-unchanged (`git status` in the worktree shows nothing: no
+# step changed a tracked file or left one git does not ignore).
 # Each step prints one line (`prepush: <step> ok`, `prepush: <step> FAILED
 # (see <log>)`, `prepush: <step> SKIPPED (<reason>)`, tidy's `NOT RUN`
 # above); logs stay in a
 # directory under ${TMPDIR:-/tmp}. A commit without the tool a step runs
-# (source_lints.sh, format.sh, tidy.sh, check_robot_repo_scaffold.sh,
-# test_rio_in_the_loop.py, sanitizer_lane.sh) has that
-# step SKIPPED, unless --ref names another commit than the checkout's HEAD
-# and the upstream it goes to (if any) lacks the tool too: then it predates
-# the tool, and the line says `skipped`, which does not fail the run.
+# (source_lints.sh, check_commissioning.py, format.sh, tidy.sh,
+# check_robot_repo_scaffold.sh, test_rio_in_the_loop.py, sanitizer_lane.sh)
+# has that
+# step SKIPPED, unless --ref names another commit than the checkout's HEAD,
+# the upstream it goes to (if any, origin's or not) lacks the tool too,
+# none of its ancestors had it, and it shares history with origin/main:
+# then it predates the
+# tool, and the line says `skipped`, which does not fail the run; without
+# origin/main the step is SKIPPED.
+#
+# Its Python tools (make_sources_read_only.py, check_commissioning.py,
+# check_host_includes.py, test_rio_in_the_loop.py; <python> above) run under
+# $TALOS_PYTHON when it is set (an interpreter path), else under `python3`,
+# the choice tools/source_lints.sh makes for its lints (source-lints runs
+# it with the same environment). An interpreter that cannot run a tool
+# fails that tool's step: the commissioning check needs Python 3.11 or
+# later, newer than macOS's python3 (3.9), so there TALOS_PYTHON names one.
 #
 # The worktree is ${TMPDIR:-/tmp}/talos-prepush-<uid>, a fixed path so that
 # every run reuses one Bazel output base; it is removed on exit, interrupt
@@ -98,6 +130,8 @@
 set -uo pipefail
 
 die() { echo "prepush: $*" >&2; exit 2; }
+# The interpreter choice tools/source_lints.sh makes.
+python="${TALOS_PYTHON:-python3}"
 
 ref=HEAD
 keep=0
@@ -264,10 +298,21 @@ skip() {  # skip NAME REASON: a step that should have run and did not.
 }
 
 # Which optional steps the commits to push need.
-# The range is from the checked branch's upstream (--ref's own when it
-# names a branch), else from the merge base with origin/main; when neither
+# The range is from the checked branch's upstream on origin (--ref's own
+# when it names a branch), else from the merge base with origin/main; when neither
 # exists (or shares no history with the commit), every optional step runs.
-upstream="$(git -C "$repo" rev-parse --abbrev-ref --symbolic-full-name "$ref@{upstream}" 2>/dev/null || true)"
+# Only a branch of origin counts as the upstream (header); the raw one,
+# any_upstream, only makes no_tool stricter.
+any_upstream="$(git -C "$repo" rev-parse --abbrev-ref --symbolic-full-name "$ref@{upstream}" 2>/dev/null || true)"
+upstream_ref="$(git -C "$repo" rev-parse --symbolic-full-name "$ref@{upstream}" 2>/dev/null || true)"
+upstream=""
+case "$upstream_ref" in
+  refs/remotes/origin/?*) upstream="$any_upstream" ;;
+  *)
+    [ -z "$any_upstream" ] ||
+      report "upstream $any_upstream is not a branch of origin: checked as a branch with no upstream"
+    ;;
+esac
 touches_base=""
 touches_from=""
 if [ -n "$upstream" ]; then
@@ -286,15 +331,18 @@ touches() {  # touches PATH...: the pushed range changes something under PATH.
 
 # A long range carries more than the default steps catch (the sanitizer
 # lanes and the soak run only under --full). Without an upstream, the
-# commits to push are those on no remote-tracking branch.
+# commits to push are those on no branch of origin (whole path segments,
+# as check_commissioning.py --unpushed: not origin2/ or origin-peer/).
 if [ -n "$upstream" ]; then
   pushing="$(git -C "$repo" rev-list --count "$upstream..$commit")"
   pushing_from="since $upstream"
   way_out="pass --full"
 else
-  pushing="$(git -C "$repo" rev-list --count "$commit" --not --remotes)"
-  pushing_from="on no remote-tracking branch"
-  way_out="set an upstream or pass --full"
+  pushing="$({ echo "$commit"
+               git -C "$repo" for-each-ref --format='^%(refname)' refs/remotes/origin
+             } | git -C "$repo" rev-list --count --stdin)"
+  pushing_from="on no branch of origin"
+  way_out="set an upstream on origin or pass --full"
 fi
 if [ "$full" = 0 ] && [ "${pushing:-0}" -gt "$full_after_commits" ]; then
   skip full "$pushing commits $pushing_from: docs/DEVELOPMENT.md §5 requires --full for a push of more than $full_after_commits; $way_out"
@@ -302,21 +350,33 @@ fi
 
 # no_tool NAME PATH: the commit has no PATH, the tool step NAME runs. It
 # predates the tool, nothing to run and not a failure, only when it is
-# checked by --ref as another commit than the checkout's HEAD and the
-# upstream it goes to (if any) lacks PATH too; a commit that deletes or
-# renames the tool would otherwise pass with the step unrun.
+# checked by --ref as another commit than the checkout's HEAD, the upstream
+# it goes to (if any, origin's or not: any_upstream) lacks PATH too, no ancestor of it ever had PATH, and
+# it shares history with origin/main (whose merge base with it, an
+# ancestor, then lacks PATH too); a commit that deletes or renames the
+# tool, on a branch with an upstream or not, or one of an unrelated
+# history, would otherwise pass with the step unrun. Without origin/main
+# nothing shows that the commit shares the tool's history, so the step
+# fails.
 head="$(git -C "$repo" rev-parse --verify --quiet HEAD)"
 no_tool() {
-  if [ "$commit" != "$head" ] &&
-      { [ -z "$upstream" ] ||
-        ! git -C "$repo" cat-file -e "$upstream:$2" 2>/dev/null; }; then
+  local had
+  if [ "$commit" = "$head" ] ||
+      { [ -n "$any_upstream" ] &&
+        git -C "$repo" cat-file -e "$any_upstream:$2" 2>/dev/null; } ||
+      ! had="$(git -C "$repo" rev-list -1 --full-history "$commit" -- "$2")" ||
+      [ -n "$had" ]; then
+    skip "$1" "this commit has no $2"
+  elif git -C "$repo" merge-base refs/remotes/origin/main "$commit" >/dev/null 2>&1; then
     report "$1 skipped (this commit, older than the tool, has no $2)"
+  elif ! git -C "$repo" rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+    skip "$1" "this commit has no $2, and with no origin/main nothing shows it predates the tool"
   else
     skip "$1" "this commit has no $2"
   fi
 }
 
-run_step read-only python3 "$tools/make_sources_read_only.py" || {
+run_step read-only "$python" "$tools/make_sources_read_only.py" || {
   echo "prepush: cannot make the worktree read-only; stopping"
   exit 1
 }
@@ -337,8 +397,10 @@ else
 fi
 
 # CI's source lints, from the commit's own script (CI runs the same one).
-# Its commissioning lint diffs against format's base; with none, it does
-# not run.
+# Its commissioning lint diffs against format's base. With none, it does
+# not run, and the commissioning step judges the commits on no branch of
+# origin instead; when origin has no remote-tracking branch, nothing shows
+# which commits are new, and that step fails naming why.
 if [ -f "$wt/tools/source_lints.sh" ]; then
   lint_base=()
   [ "${diff_base[0]}" = --base ] && lint_base=("${diff_base[@]}")
@@ -347,6 +409,14 @@ if [ -f "$wt/tools/source_lints.sh" ]; then
     ${lint_base[@]+"${lint_base[@]}"} || true
 else
   no_tool source-lints tools/source_lints.sh
+fi
+if [ "${diff_base[0]}" != --base ]; then
+  if [ -f "$wt/tools/check_commissioning.py" ]; then
+    run_step commissioning "$python" tools/check_commissioning.py --unpushed ||
+      true
+  else
+    no_tool commissioning tools/check_commissioning.py
+  fi
 fi
 if [ -f "$wt/tools/format.sh" ]; then
   run_step format bash tools/format.sh --check "${diff_base[@]}" || true
@@ -375,7 +445,7 @@ if run_step build sh -c \
      bazel build //... "$@"' "$logs/output_path" "${bazel_flags[@]}"; then
   built=1
   run_step host-includes sh -c \
-    'python3 "$1" "$(cat "$2")"' _ \
+    '"$0" "$1" "$(cat "$2")"' "$python" \
     "$tools/check_host_includes.py" "$logs/output_path" || true
   # The same probe as the test's: a user and network namespace that can
   # create a tap device.
@@ -412,8 +482,9 @@ if run_step build sh -c \
     "${bazel_flags[@]}" || true
   # CI's clang-tidy step, through tools/tidy.sh, which reads the generated
   # headers the build wrote. Its exit 3 is a host it cannot run on (clang 18
-  # cannot parse the host's C++ standard library, or no compilation
-  # database): said plainly, without failing the run, since CI runs it.
+  # cannot parse the host's C++ standard library and no fallback is
+  # available): said plainly, without failing the run, since CI runs it. A
+  # compilation database bazel fails to make is its exit 2, a failure.
   if [ ! -f "$wt/tools/tidy.sh" ]; then
     no_tool tidy tools/tidy.sh
   else
@@ -444,14 +515,23 @@ fi
 # The repositories that depend on talOS as @talos, each its own workspace,
 # as CI's robot-repo job runs them. They write only ignored files (their
 # bazel-* links and lockfiles), which checkout-unchanged then confirms.
-# What they build from talOS: its module file, REPO.bazel (which applies to
-# @talos as to any repository), the toml++ build file and patch in
-# third_party/, and packages under talOS/, studio/ (examples/robot_repo
-# depends on @talos//studio/bridge and @talos//studio:web_dist), and tools/
-# (`bazel query 'buildfiles(deps(//...))'` in each). Each fixture's .bazelrc
+# What they read from talOS: its module file, the root BUILD.bazel that
+# exports it (@talos//:MODULE.bazel, read by robot_repo's talos_pin_test,
+# the RoboRIO stage and Studio's webroot rule), REPO.bazel and .bazelignore
+# (which apply to @talos as to any repository), the build files and patches
+# in third_party/, and packages under talOS/, studio/ (examples/robot_repo
+# depends on @talos//studio/bridge and @talos//studio:web_dist), tools/ and
+# controller_processor/ (its rio_gradlew_test runs
+# @talos//controller_processor/rio:gradlew); robot_repo's trace_test reads
+# talOS's docs/REQUIREMENTS.md (--talos-catalogue). Each fixture's .bazelrc
 # imports talOS's talos.bazelrc, and robot_repo's talos_pin_test compares its
-# .bazelversion with talOS's; talOS's own .bazelrc is not read there.
-dependent_paths=(MODULE.bazel REPO.bazel talos.bazelrc .bazelversion third_party/ talOS/ studio/ tools/ examples/robot_repo/ examples/wrist_repo/)
+# .bazelversion with talOS's; scaffold-robot_repo's `git archive` of the
+# commit applies .gitattributes. Not read there: talOS's own .bazelrc and
+# MODULE.bazel.lock (the root module's only), bench/, the rest of docs/.
+dependent_paths=(MODULE.bazel BUILD.bazel REPO.bazel .bazelignore
+  .gitattributes talos.bazelrc .bazelversion third_party/ talOS/ studio/
+  tools/ controller_processor/ docs/REQUIREMENTS.md examples/robot_repo/
+  examples/wrist_repo/)
 if ! touches "${dependent_paths[@]}"; then
   report "dependents not needed (nothing under ${dependent_paths[*]} since $touches_from)"
 elif [ ! -d "$wt/examples/robot_repo" ] && [ ! -d "$wt/examples/wrist_repo" ]; then
@@ -523,7 +603,10 @@ fi
 # CI's "RoboRIO program in the loop (WPILib sim)" job: the bench's swerve
 # module node and the bridge, from the build step's bazel-bin, against the
 # RoboRIO program under WPILib desktop simulation (Gradle builds it). It
-# binds UDP ports 5802 and 5803, and in the worktree writes only ignored
+# binds UDP ports 5802 and 5803 and holds the launcher session lock of the
+# shared-memory namespace it runs in (so it fails, naming the launcher's
+# pid, beside a launcher session still running there after 30 s), and in
+# the worktree writes only ignored
 # files (Gradle's build/ and .gradle/, the simulation's ctre_sim/ and its
 # saved talos_config.bin), which checkout-unchanged then confirms. Its
 # binaries are built from much of talOS/ (events, rtms, ipc, configuration,
@@ -539,7 +622,7 @@ elif [ ! -f "$wt/tools/test_rio_in_the_loop.py" ]; then
 elif [ "$built" = 0 ]; then
   skip rio-in-the-loop "the build failed"
 else
-  run_step rio-in-the-loop python3 tools/test_rio_in_the_loop.py --wpilib \
+  run_step rio-in-the-loop "$python" tools/test_rio_in_the_loop.py --wpilib \
     --output-dir "$logs/rio-in-the-loop" || true
 fi
 
@@ -567,10 +650,7 @@ else
   report "tsan, asan and soak not run (they run under --full)"
 fi
 
-run_step checkout-unchanged sh -c \
-  'out="$(git status --porcelain --untracked-files=all)" && { [ -z "$out" ] || { printf "%s\n" "$out"; exit 1; }; }' ||
-  true
-
+studio_link=0
 if [ "$skip_studio" = 1 ]; then
   report "studio skipped (--skip-studio)"
 elif ! touches studio/; then
@@ -580,7 +660,8 @@ else
   if [ -d "$repo/studio/node_modules" ] &&
       [ -f "$repo/studio/node_modules/.pnpm/lock.yaml" ] &&
       cmp -s "$repo/studio/node_modules/.pnpm/lock.yaml" "$wt/studio/pnpm-lock.yaml"; then
-    ln -s "$repo/studio/node_modules" "$wt/studio/node_modules"
+    ln -s "$repo/studio/node_modules" "$wt/studio/node_modules" &&
+      studio_link=1
   elif ! run_step studio-install sh -c \
       'CDPATH="" cd -- studio && pnpm install --frozen-lockfile --offline'; then
     studio_ready=0
@@ -591,6 +672,18 @@ else
     run_step studio-build sh -c 'CDPATH="" cd -- studio && pnpm build' || true
   fi
 fi
+
+# Last of the steps that run in the worktree, so it judges what each of
+# them left (the Studio steps' generated files and lockfile included). The
+# link to the checkout's node_modules is prepush's own, and, as a link
+# rather than a directory, studio/.gitignore's `node_modules/` does not
+# cover it: it goes first.
+if [ "$studio_link" = 1 ]; then
+  rm -f "$wt/studio/node_modules"
+fi
+run_step checkout-unchanged sh -c \
+  'out="$(git status --porcelain --untracked-files=all)" && { [ -z "$out" ] || { printf "%s\n" "$out"; exit 1; }; }' ||
+  true
 
 if [ "$failed" = 0 ]; then
   report "all steps passed in $((SECONDS - start)) s"

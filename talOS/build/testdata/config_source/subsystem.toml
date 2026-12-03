@@ -1,0 +1,4 @@
+# config_source_test's source subsystem file, never loaded.
+[subsystem]
+name = "arm"
+node = "//talOS/telemetry:node"

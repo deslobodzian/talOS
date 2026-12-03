@@ -86,11 +86,14 @@ PositionMechanism::PositionMechanism(Node& node, std::string_view name)
     if (!std::isfinite(max_rot_)) params.fail("max_rot", why);
   }
 
-  const hardware::Config& hw = node.extension<HardwareLink>().config().hardware;
+  link_ = &node.extension<HardwareLink>();
+  const hardware::Config& hw = link_->config().hardware;
   const hardware::MotorConfig& motor = MotorConfigOf(node, name);
   // The fastest the motor can turn the mechanism, for telling a homing
   // push's frame jump from motion.
   max_velocity_rps_ = motor.max_velocity_rps;
+  gap_ = ObservationGap(node);
+  owner_timeout_ = OwnerTimeout(node);
   rezero_skew_ = RezeroAgeBound(hw);
   frame_jump_slack_ = std::max<Duration>(
       rezero_skew_ / 2, std::chrono::microseconds{hw.period_us});
@@ -220,8 +223,10 @@ PositionMechanism::PositionMechanism(Node& node, std::string_view name)
   stall_time_ = params.micros("stall_time_us", 0);
   move_timeout_ = params.micros("move_timeout_us", 0);
 
-  at_goal_debounce_state_ = Debounce{at_goal_debounce_};
-  stall_debounce_ = Debounce{stall_time_};
+  // At goal permits (a consumer acts on it): it counts observed time. The
+  // stall fault only stops, so it counts all of a gap.
+  at_goal_debounce_state_ = Debounce{at_goal_debounce_, gap_};
+  stall_debounce_ = Debounce{stall_time_, Duration::max()};
   phase_ = homed() ? PositionPhase::kReady : PositionPhase::kUnhomed;
 }
 
@@ -275,8 +280,27 @@ void PositionMechanism::update() {
   request_ = Request::kStop;
 
   const Time now = node_->now();
+  // More than ObservationGap since the previous update() is a stalled node,
+  // which observed nothing meanwhile. Only past the owner timeout may the
+  // bridge have sent the motor neutral; through a shorter gap it kept the
+  // last demand.
+  const bool after_gap = last_update_ && now - *last_update_ > gap_;
+  const bool after_owner_timeout =
+      last_update_ && now - *last_update_ > owner_timeout_;
+  last_update_ = now;
   connected_ = motor_.connected();
   driving_ = false;
+
+  // A stall-homing push counts only observed time toward homing_min_push_us
+  // and its stillness, so a gap ends the push and its evidence as a lost
+  // goal does: the next live tick starts a new push where the mechanism is.
+  // The homing timeout, which only faults, counts the gap, and so does
+  // limit-switch homing's still time (kHomingStall).
+  if (after_gap && homing_ == Homing::kStall) {
+    push_since_.reset();
+    push_last_age_.reset();
+    homing_still_since_.reset();
+  }
   goal_rot_ = 0;
   gravity_ff_v_ = 0;
 
@@ -304,11 +328,12 @@ void PositionMechanism::update() {
   // not be at a hard stop). A profiled move started then would begin at
   // that speed and overshoot past the switch by v^2 / (2 * acceleration),
   // so the mechanism first settles: it is not homed, and drives nothing,
-  // until its last home_samples readings with valid feedback are all slower
-  // than homing_stall_rps (an invalid one breaks the run). Velocity does not
-  // depend on the frame, and rest is rest whether or not the mechanism is
-  // enabled or has a goal, so every tick's reading counts, before the zero
-  // too: a mechanism already at rest when the switch zeroes it (on a stop,
+  // until its last home_samples distinct velocity samples with valid
+  // feedback are all slower than homing_stall_rps (an invalid or late one
+  // breaks the run; one read again counts once). Velocity does not depend on
+  // the frame, and rest is rest whether or not the mechanism is enabled or
+  // has a goal, so a new sample counts on any tick, before the zero too: a
+  // mechanism already at rest when the switch zeroes it (on a stop,
   // or resting on its switch at power-on) is homed at once. The homing
   // timeout runs only while a live goal waits on the settling (settle()).
   bool switch_closed = false;
@@ -337,10 +362,32 @@ void PositionMechanism::update() {
   position_rot_ = motor_.position();
   velocity_rps_ = motor_.velocity();
   if (limit_switch_.has_value()) {
-    rest_count_ =
-        connected_ && std::abs(velocity_rps_) < homing_stall_rps_
-            ? (rest_count_ < home_samples_ ? rest_count_ + 1 : home_samples_)
-            : 0;
+    // A velocity older than RezeroAgeBound at its State is a late frame:
+    // during a CAN gap the gateway repeats the last sample, valid until
+    // command_timeout_us, and that one slow reading must not count as rest
+    // on every tick of the gap while the mechanism moves on. Nor does a
+    // recent sample count again: a tick that reads the State a previous
+    // tick read, or a later State repeating the same sample, adds nothing.
+    // The sample was acquired its age before its State, which was published
+    // link_->age() ago; a repeat lands at the same instant, give or take the
+    // bridge's delivery jitter, and a new sample at least one status period
+    // later, so one acquired more than half a period (RezeroAgeBound / 4)
+    // after the last distinct one is new. A new sample taken for a repeat
+    // only delays homing, which homing_timeout_us bounds.
+    const std::optional<Duration> velocity_age = motor_.velocity_age();
+    const bool recent =
+        connected_ && velocity_age && *velocity_age <= rezero_skew_;
+    std::optional<Time> sampled_at;
+    if (recent) sampled_at = now - link_->age() - *velocity_age;
+    const bool new_sample =
+        sampled_at &&
+        (!rest_sample_at_ || *sampled_at - *rest_sample_at_ > rezero_skew_ / 4);
+    if (!recent || !(std::abs(velocity_rps_) < homing_stall_rps_)) {
+      rest_count_ = 0;
+    } else if (new_sample && rest_count_ < home_samples_) {
+      ++rest_count_;
+    }
+    if (new_sample || !recent) rest_sample_at_ = sampled_at;
     if (rest_count_ >= home_samples_) settling_ = false;  // at rest: homed
   }
   if (drives_home() && homed()) reset_homing_run();
@@ -378,7 +425,7 @@ void PositionMechanism::update() {
     idle(PositionPhase::kReady);
     return;
   }
-  drive_goal(request, request_rot, request_ff_v, now);
+  drive_goal(request, request_rot, request_ff_v, now, after_owner_timeout);
 }
 
 // One tick of a live homing push. Returns false once this tick has set the
@@ -489,7 +536,8 @@ void PositionMechanism::reset_homing_run() {
 }
 
 void PositionMechanism::drive_goal(Request request, double request_rot,
-                                   double request_ff_v, Time now) {
+                                   double request_ff_v, Time now,
+                                   bool after_owner_timeout) {
   if (!std::isfinite(position_rot_)) {
     idle(PositionPhase::kReady);
     return;
@@ -499,9 +547,22 @@ void PositionMechanism::drive_goal(Request request, double request_rot,
     // Hold the physical position latched when this hold began, clamped to the
     // travel without wrapping: wrapping a held position would spin a turret a
     // full turn on slight overshoot past a stop or on back-drive past half a
-    // turn.
-    if (!held_rot_) {
-      held_rot_ = std::clamp(position_rot_, min_rot_, max_rot_);
+    // turn. After a gap longer than the owner timeout (a stalled node the
+    // bridge may have sent neutral) the latch is a position from before it,
+    // and the mechanism may have sagged unseen: more than tolerance_rot from
+    // the latch, it holds where it is now, as a hold after a neutral spell
+    // does, rather than driving back; within tolerance it keeps the latch.
+    // A shorter gap keeps the latch however far the mechanism reads: the
+    // bridge kept its demand, so a shortfall is most likely the hold's
+    // steady-state error (gravity against a hold with no integral term),
+    // and re-latching at it on each tick of a node ticking persistently
+    // past two periods would walk the latch down by that error every tick.
+    // A neutral the gateway applied without a gap past the owner timeout
+    // (README.md, hold()) is not seen here: the hold drives back.
+    const double here_rot = std::clamp(position_rot_, min_rot_, max_rot_);
+    if (!held_rot_ || (after_owner_timeout &&
+                       std::abs(here_rot - *held_rot_) > tolerance_rot_)) {
+      held_rot_ = here_rot;
     }
     wrapped_goal = *held_rot_;
   } else {

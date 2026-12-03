@@ -4,7 +4,7 @@ Time-indexed holonomic trajectories, a loader for [Choreo](https://choreo.autos)
 `.traj` files, a straight-line generator, alliance flips, and
 `HolonomicFollower`, which turns a trajectory and a measured pose into a
 chassis speed. A library beside the node
-stack: it depends on `talOS/geometry` and `@nlohmann_json` only, never on
+stack: it depends on [`talOS/geometry`](../geometry/README.md) and `@nlohmann_json` only, never on
 `talOS/node` or a robot. REQ-DEV-13 (loading), REQ-DEV-14 (markers, flip), REQ-DEV-15 (follower) and
 REQ-DEV-20 (straight lines) state what it does; REQ-RT-06 covers the per-tick calls.
 
@@ -26,7 +26,9 @@ is converted on load. Velocities are field-relative. Headings are continuous
 along the path, as Choreo writes them (not normalised to (-pi, pi]):
 `sample()`, `Flip()` and the stored samples never wrap them; wrap only a
 difference (`WrapAngle`), as `HolonomicFollower` does for its heading error.
-`pose()` wraps, since `SE2` stores a principal angle.
+`pose()` wraps its heading to (-pi, pi]; an `SE2` keeps the angle it was
+built with ([geometry conventions](../geometry/README.md#conventions)), so
+wrap an `SE2`'s `angle()` before comparing it with a heading.
 
 ## `Trajectory`
 
@@ -128,9 +130,12 @@ returns the original (rotate: heading plus 2 pi).
 `LoadChoreoFile(path)` and `ParseChoreo(json, source)` return a `LoadResult`:
 `trajectory` and `ok()`, or an empty trajectory and `error`, a message that
 starts with the file name and names the JSON location
-(`auto/two_piece.traj: trajectory.samples[3]: missing "vx"`). They never throw
-or crash on malformed input, however deep or large: an error never echoes a
-JSON value, only its type or the first 64 bytes of a string, so a node that
+(`auto/two_piece.traj: trajectory.samples[3]: missing "vx"`), or, for text
+that is not JSON, the line and column where parsing stopped
+(`auto/two_piece.traj: invalid JSON at line 12, column 9: number overflow`).
+They never throw or crash on malformed input, however deep or large: an error
+never echoes a JSON value or token, only its type or the first 64 bytes of a
+string, and what follows the file name is at most 200 bytes, so a node that
 logs it on every restart cannot be taken down by its own file.
 
 Plausibility: a sample with `|x|` or `|y|` above 100 m (`kMaxCoordinate_m`),
@@ -172,6 +177,7 @@ decides what a marker's name does.
 talos::trajectory::FollowerConfig config;   // defaults: kp 2 (x, y), 3 (heading)
 config.translation.ki = 0.5;
 config.translation.integral_limit = 0.5;    // m/s
+config.max_step_s = 2 * 0.020;              // two of the node's periods
 talos::trajectory::HolonomicFollower follower{config};
 
 const auto out = follower.step(trajectory, elapsed_s, measured_pose, dt_s,
@@ -194,16 +200,23 @@ struct (`drivetrain::ChassisTarget`), and
 `FollowerOutput` also carries the reference sample, the errors, `finished`
 (the time has reached the end and the pose is within `position_tolerance_m`
 and `heading_tolerance_rad` of the final pose) and `valid` (false, with zero
-speeds and the controller state untouched, when the time, period or pose is
-not finite). The integral is held within `integral_limit` (output units); 0
-turns it off. The derivative is the change in error since it was last taken
+speeds and the controller state untouched, in the cases
+`FollowerOutput::valid` lists in
+[`holonomic_follower.h`](holonomic_follower.h)). The integral is held within
+`integral_limit` (output units); 0 turns it off. The derivative is the
+change in error since it was last taken
 (the heading's wrapped, so crossing +-pi is not a 2 pi step) over the time
 since then; while that time is under `kMinDerivativePeriod_s` (1 ms) it holds
 its last value, so a near-zero `dt_s` cannot turn noise into a huge command.
 The first step after construction or `reset()` only records the error.
+So does a step whose `dt_s` exceeds `max_step_s`, a stalled caller's: the
+integral restarts at 0, no derivative spans the gap, and the command is the
+feedforward plus P. Set `max_step_s` to two of the caller's periods; it is
+required (positive) when a `ki` or `kd` is set.
 `reset()` clears the integral and derivative when a trajectory starts or the
 robot was disabled. The constructor throws `std::invalid_argument` naming a
-negative or non-finite gain, limit or tolerance. Same inputs, same outputs:
+negative or non-finite gain, limit, tolerance or `max_step_s`, or a zero
+`max_step_s` beside a `ki` or `kd`. Same inputs, same outputs:
 the follower is plain arithmetic, with no clock or global state.
 
 ## Using it from a node
@@ -241,7 +254,16 @@ tick: `follower.step(...)`, send the speeds on the drivetrain's `auto` lane,
 act on each marker in `cursor.advance(trajectory_, elapsed_s)`, and
 `release()` the lane once `finished`. A trajectory built from the live pose
 inside `update()` uses `reserve()` once and `assign()` (or
-`MakeStraightLine()`) per rebuild. The trajectory library does no actuation gating: the
+`MakeStraightLine()`) per rebuild. Pass `dt_s` as `now()` minus the
+previous step, so the follower sees a stall as one step over `max_step_s`.
+`elapsed_s` taken as `now()` minus the start includes the stall: on the
+first tick back the reference jumps along the path by it, the follower
+commands the error that leaves (up to `max_linear_mps`), and `advance()`
+returns every marker in the skipped span in that one call, in time order.
+Advanced instead by each tick's gap capped at `max_step_s`, `elapsed_s`
+counts only observed time and the reference waits where the robot stopped
+([durations across a stall](../../docs/NODE_DEVELOPMENT_GUIDE.md#durations-across-a-stall)).
+The trajectory library does no actuation gating: the
 drivetrain's `Target` and `robot_enabled` still decide whether anything moves.
 
 ## Tests

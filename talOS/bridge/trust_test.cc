@@ -26,7 +26,7 @@
 #include "bridge/topics.h"
 #include "talOS/bridge/in_process_gateway.h"
 #include "talOS/bridge/node.h"
-#include "talOS/bridge/node_test_support.h"
+#include "talOS/bridge/trust_test_support.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/hardware/config_wire.h"
@@ -2305,7 +2305,7 @@ TEST(HardwareNodeTrustTest,
   EXPECT_EQ(TimedOutMask(node, recover_us + owner_timeout_us + 1), 0b11u);
 }
 
-// REQ-OPS-20 (OBS-6, RESET-4): alert_error_hardware_fault is active only while
+// REQ-OPS-20: alert_error_hardware_fault is active only while
 // State is fresh, configured is true, and kHardwareFault is set;
 // alert_error_config_refused_enabled is active only while State is fresh,
 // configured is false, and the gateway refused configuration because the robot
@@ -2768,7 +2768,7 @@ TEST(HardwareNodeTrustTest, NextDutyAndPassGuardBackwardAndNearMaxClocks) {
 // freshness-gated alerts like hardware_fault and disabling link_ready_);
 // alert_error_link_lost must flip true at that exact same boundary so there is
 // no 1 us window where the link is stale yet link_lost is still false.
-// REQ-OPS-20, REQ-SAFE-02
+// REQ-OPS-20
 TEST(HardwareNodeTrustTest, LinkLostAlertMatchesStateFreshBoundary) {
   auto cfg = config::ParseRobotConfigString(kTrustToml);
   const uint64_t config_id = NodeConfigId(cfg);
@@ -2887,13 +2887,20 @@ TEST(HardwareNodeTrustTest,
                       kInitialReceiptUs + 1'000));
   ASSERT_EQ(node.driver_station_packets_received(), 1u);
 
+  // The newest timestamp forwarded at bridge time `now_us`, while the only
+  // State is the prompt first one: its sample time plus the bridge time
+  // elapsed since its receipt, 2000 ppm of that, and the 1 s margin; the
+  // bound itself forwards.
+  constexpr auto max_valid_us = [](uint64_t now_us) {
+    const uint64_t elapsed_us = now_us - kInitialReceiptUs;
+    return kInitialSampleUs + elapsed_us +
+           elapsed_us / ClockOffsetEstimator::kMaxClockDriftDivisor +
+           ClockOffsetEstimator::kMaxSampleJumpMarginUs;
+  };
   // At receipt + 2 ms, any timestamp past elapsed + drift + 1 s margin is
   // dropped without updating last_ds_sample_time_us_.
   constexpr uint64_t kCheckReceiptUs = kInitialReceiptUs + 2'000;
-  constexpr uint64_t kMaxValidUs =
-      kInitialSampleUs + 2'000 +
-      2'000 / ClockOffsetEstimator::kMaxClockDriftDivisor +
-      ClockOffsetEstimator::kMaxSampleJumpMarginUs;
+  constexpr uint64_t kMaxValidUs = max_valid_us(kCheckReceiptUs);
   constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
   EXPECT_FALSE(send_ds(kBoot, kMaxU64, kInitialSampleUs, kCheckReceiptUs));
   EXPECT_FALSE(send_ds(kBoot, kInitialSampleUs + 60'000'000, kInitialSampleUs,
@@ -2911,13 +2918,19 @@ TEST(HardwareNodeTrustTest,
       send_ds(kBoot, 30'000, kInitialSampleUs, kInitialReceiptUs + 3'000));
   EXPECT_EQ(node.driver_station_packets_received(), 2u);
 
+  // Both timestamps exactly at the bound forward.
+  constexpr uint64_t kBoundReceiptUs = kInitialReceiptUs + 4'000;
+  constexpr uint64_t kBoundUs = max_valid_us(kBoundReceiptUs);
+  EXPECT_TRUE(send_ds(kBoot, kBoundUs, kBoundUs, kBoundReceiptUs));
+  EXPECT_EQ(node.driver_station_packets_received(), 3u);
+
   // After a 10 s outage, a live Driver Station packet arriving before any new
   // State is within elapsed bridge time + drift + margin and forwards.
   constexpr uint64_t kOutageUs = 10'000'000;
   EXPECT_TRUE(send_ds(kBoot, kInitialSampleUs + kOutageUs,
                       kInitialSampleUs + kOutageUs,
                       kInitialReceiptUs + kOutageUs));
-  EXPECT_EQ(node.driver_station_packets_received(), 3u);
+  EXPECT_EQ(node.driver_station_packets_received(), 4u);
 
   // A delayed buffered State from before the outage arrives, followed 1 ms
   // later by a live Driver Station packet: accounting for the delayed State's
@@ -2929,11 +2942,11 @@ TEST(HardwareNodeTrustTest,
   EXPECT_TRUE(send_ds(kBoot, kInitialSampleUs + kOutageUs + 20'000,
                       kInitialSampleUs + kOutageUs,
                       kInitialReceiptUs + kOutageUs + 2'000));
-  EXPECT_EQ(node.driver_station_packets_received(), 4u);
+  EXPECT_EQ(node.driver_station_packets_received(), 5u);
   EXPECT_FALSE(send_ds(kBoot, kInitialSampleUs + kOutageUs + 60'020'000,
                        kInitialSampleUs + kOutageUs,
                        kInitialReceiptUs + kOutageUs + 3'000));
-  EXPECT_EQ(node.driver_station_packets_received(), 4u);
+  EXPECT_EQ(node.driver_station_packets_received(), 5u);
 }
 
 // hardware_node CLI numeric flags (--duration-s, --log-max-bytes, --session-id)

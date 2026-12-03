@@ -6,22 +6,28 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
-#include "DriverStationSampler.h"
 #include "LoopConsole.h"
+#include "LoopWatchdog.h"
 #include "RioLog.h"
 #include "SocketLinkTick.h"
 #include "driver_station/driver_station.h"
+#include "driver_station/sampler.h"
 #include "hardware/endpoint.h"
 #include "hardware/gateway.h"
+#include "hardware/messages.h"
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -30,6 +36,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "protocol/frame.h"
 #include "protocol/udp.h"
 #include "protocol/udp_test_helpers.h"
 #endif
@@ -531,9 +538,14 @@ class LoopbackCompanion {
     std::vector<Frame> out;
     std::array<uint8_t, talos::protocol::kMaxFrameSize + 1> buf{};
     for (;;) {
+      sockaddr_in from{};
+      socklen_t from_size = sizeof(from);
       const ssize_t n =
-          ::recvfrom(fd_, buf.data(), buf.size(), 0, nullptr, nullptr);
+          ::recvfrom(fd_, buf.data(), buf.size(), 0,
+                     reinterpret_cast<sockaddr*>(&from), &from_size);
       if (n <= 0) break;
+      peer_ = from;
+      have_peer_ = true;
       talos::protocol::DecodedFrame decoded;
       if (talos::protocol::DecodeFrame(buf.data(), static_cast<std::size_t>(n),
                                        &decoded) !=
@@ -556,9 +568,30 @@ class LoopbackCompanion {
     return out;
   }
 
+  // Sends `command` as a kHardwareCommand frame to the endpoint whose frames
+  // DrainFrames() last received, as the bridge would.
+  bool SendCommand(const talos::hardware::Command& command, uint64_t sequence,
+                   uint64_t now_us) {
+    if (!have_peer_) return false;
+    std::array<uint8_t, talos::protocol::kMaxPayloadSize> payload{};
+    const std::size_t payload_size = talos::hardware::Encode(command, payload);
+    if (payload_size == 0) return false;
+    std::array<uint8_t, talos::protocol::kMaxFrameSize> frame{};
+    const std::size_t frame_size = talos::protocol::EncodeFrame(
+        talos::protocol::FrameType::kHardwareCommand,
+        talos::protocol::kFlagNone, sequence, now_us, payload.data(),
+        payload_size, frame.data(), frame.size());
+    if (frame_size == 0) return false;
+    return ::sendto(fd_, frame.data(), frame_size, 0,
+                    reinterpret_cast<const sockaddr*>(&peer_),
+                    sizeof(peer_)) == static_cast<ssize_t>(frame_size);
+  }
+
  private:
   int fd_{-1};
   uint16_t port_{0};
+  sockaddr_in peer_{};
+  bool have_peer_{false};
 };
 
 // Minimal in-memory hardware backend to observe real Gateway::Tick(now, false)
@@ -574,6 +607,7 @@ class LinkTestBackend final : public talos::hardware::Backend {
   }
   bool Apply(std::span<const talos::hardware::MotorRequest>) override {
     ++apply_calls;
+    if (on_apply) on_apply();
     energized = true;
     return true;
   }
@@ -586,6 +620,8 @@ class LinkTestBackend final : public talos::hardware::Backend {
   bool energized{false};
   int apply_calls{0};
   int neutral_calls{0};
+  // Runs at the start of each Apply(): what the loop has done by then.
+  std::function<void()> on_apply;
 };
 
 // Thin wrapper around a real talos::hardware::Endpoint that counts lifecycle
@@ -706,10 +742,11 @@ class FaultingEndpoint {
 
 // Drives talos::rio::TickSocketLink() (Robot.cpp's production socket-loss tick
 // path) with a real Gateway, real Endpoint, real loopback UDP companion, real
-// SocketRetry, and real DriverStationSampler without NetComm or wall-clock
+// SocketRetry, and real driver_station::Sampler without NetComm or wall-clock
 // sleeps.
 struct SocketLinkHarness {
   static constexpr uint64_t kBootId = 0x1020'3040'5060'7081ULL;
+  static constexpr uint32_t kCommandTimeoutUs = 100'000;
 
   explicit SocketLinkHarness(talos::rio::RioLog::Sink sink = {})
       : gateway{MakeConfig(), backend, kBootId},
@@ -720,7 +757,7 @@ struct SocketLinkHarness {
     talos::hardware::Config config;
     config.commissioned = true;
     config.period_us = static_cast<uint32_t>(kLoopPeriodUs);
-    config.command_timeout_us = 100'000;
+    config.command_timeout_us = kCommandTimeoutUs;
     talos::hardware::MotorConfig motor;
     motor.id = 1;
     motor.name = "drive";
@@ -729,11 +766,11 @@ struct SocketLinkHarness {
     return config;
   }
 
-  void Tick(uint64_t now_us, uint32_t ds_flags) {
+  // The tick's context, with `view` as the Driver Station it reads.
+  talos::rio::SocketLinkTickContext Context(
+      uint64_t now_us, const talos::driver_station::DriverStationData& view) {
     endpoint.current_now_us = now_us;
-    talos::driver_station::DriverStationData view{};
-    view.fms.flags = ds_flags;
-    talos::rio::SocketLinkTickContext ctx{
+    return {
         .now_us = now_us,
         .boot_id = kBootId,
         .period_us = kLoopPeriodUs,
@@ -746,16 +783,36 @@ struct SocketLinkHarness {
         .ds_buffer = ds_buffer,
         .ds_packet = ds_packet,
     };
+  }
+
+  talos::protocol::UdpStatus OpenInitial() {
+    return endpoint.Open("127.0.0.1", 0, "127.0.0.1", companion.port());
+  }
+
+  void Tick(uint64_t now_us, uint32_t ds_flags) {
+    talos::driver_station::DriverStationData view{};
+    view.fms.flags = ds_flags;
+    auto ctx = Context(now_us, view);
     talos::rio::TickSocketLink(
-        ctx, endpoint, gateway,
-        [&] {
-          return endpoint.Open("127.0.0.1", 0, "127.0.0.1", companion.port());
-        },
+        ctx, endpoint, gateway, [&] { return OpenInitial(); },
         [&](uint64_t pre_arm_us) { last_pre_arm_us = pre_arm_us; },
         [&] { return now_us * 1000; });
   }
 
-  bool EnergizeMotor(uint64_t seq, uint64_t now_us) {
+  // The loop's tick through its post-tick beat, as Robot.cpp runs it
+  // (TickSocketLinkAndBeat), beating `watchdog`.
+  template <typename WatchdogLike>
+  void TickAndBeat(uint64_t now_us, uint32_t ds_flags, WatchdogLike& watchdog) {
+    talos::driver_station::DriverStationData view{};
+    view.fms.flags = ds_flags;
+    auto ctx = Context(now_us, view);
+    talos::rio::TickSocketLinkAndBeat(
+        ctx, endpoint, gateway, [&] { return OpenInitial(); }, watchdog,
+        [&] { return now_us * 1000; });
+  }
+
+  // A command driving the motor, built from the gateway's latest State.
+  talos::hardware::Command DriveCommand() const {
     const auto state = gateway.snapshot();
     talos::hardware::Command command{};
     command.config_id = state.config_id;
@@ -765,7 +822,11 @@ struct SocketLinkHarness {
     command.count = state.motor_count;
     command.motors[0] = {state.motors[0].id, talos::hardware::Mode::kDutyCycle,
                          0, 0.25, 0};
-    return gateway.Accept(command, seq, now_us);
+    return command;
+  }
+
+  bool EnergizeMotor(uint64_t seq, uint64_t now_us) {
+    return gateway.Accept(DriveCommand(), seq, now_us);
   }
 
   LoopbackCompanion companion;
@@ -773,7 +834,7 @@ struct SocketLinkHarness {
   talos::hardware::Gateway gateway;
   FaultingEndpoint endpoint;
   SocketRetry socket_retry;
-  talos::rio::DriverStationSampler ds_sampler;
+  talos::driver_station::Sampler ds_sampler;
   talos::rio::RioLog log;
   talos::rio::LoopConsole loop_console{log};
   std::array<uint8_t, talos::protocol::kMaxPayloadSize> ds_buffer{};
@@ -1147,6 +1208,62 @@ TEST(
   EXPECT_EQ(frames[1].ds->mode_since_us, switch2_us);
 }
 
+// A disable and re-enable while the socket is closed (no route to the
+// companion) start a new mode generation: TickSocketLink() observes the Driver
+// Station's mode on every tick, socket or not, so the first packet after the
+// socket returns carries the re-enable's first observation, not the
+// generation of the enable before the disable. Kept, a target stamped before
+// the disable would drive after it.
+// REQ-SAFE-10
+TEST(SocketRetry, TickSocketLinkObservesAModeBounceWhileTheSocketIsClosed) {
+  namespace ds = talos::driver_station;
+  namespace protocol = talos::protocol;
+  constexpr uint32_t kTeleopEnabled =
+      ds::kDsAttached | ds::kEnabled | ds::kTeleop;
+  constexpr uint32_t kTeleopDisabled = ds::kDsAttached | ds::kTeleop;
+
+  SocketLinkHarness h;
+  ASSERT_NE(h.companion.port(), 0);
+
+  h.Tick(kStartUs, kTeleopEnabled);
+  ASSERT_TRUE(h.socket_retry.open());
+  auto frames = h.companion.DrainFrames();
+  ASSERT_EQ(frames.size(), 2u);
+  ASSERT_TRUE(frames[1].ds.has_value());
+  ASSERT_EQ(frames[1].ds->mode_since_us, kStartUs);
+
+  // The route goes: the State send fails for good and the socket closes, and
+  // every reopen fails until the route is back.
+  const uint64_t loss_us = kStartUs + kLoopPeriodUs;
+  h.endpoint.InjectNextTickSend(protocol::UdpStatus::kSocketError, ENETUNREACH);
+  h.Tick(loss_us, kTeleopEnabled);
+  ASSERT_FALSE(h.socket_retry.open());
+  (void)h.companion.DrainFrames();  // The State the fault let out.
+  h.endpoint.fail_reopen = true;
+
+  // Disabled for two ticks, then enabled again, all while closed.
+  const uint64_t disabled_us = loss_us + kLoopPeriodUs;
+  const uint64_t reenabled_us = disabled_us + 2 * kLoopPeriodUs;
+  const uint64_t reopen_us = kStartUs + SocketRetry::kPeriodUs;
+  for (uint64_t now = disabled_us; now < reopen_us; now += kLoopPeriodUs) {
+    h.Tick(now, now < reenabled_us ? kTeleopDisabled : kTeleopEnabled);
+    ASSERT_FALSE(h.socket_retry.open()) << now;
+  }
+  ASSERT_TRUE(h.companion.DrainFrames().empty());
+
+  h.endpoint.fail_reopen = false;
+  h.Tick(reopen_us, kTeleopEnabled);
+  ASSERT_TRUE(h.socket_retry.open());
+  frames = h.companion.DrainFrames();
+  ASSERT_EQ(frames.size(), 2u);
+  ASSERT_EQ(frames[1].type, protocol::FrameType::kDriverStation);
+  ASSERT_TRUE(frames[1].ds.has_value());
+  EXPECT_EQ(frames[1].ds->fms.flags, kTeleopEnabled);
+  EXPECT_EQ(frames[1].ds->mode_since_us, reenabled_us)
+      << "the generation before the disable (" << kStartUs
+      << ") or the reopen's (" << reopen_us << ")";
+}
+
 // REQ-OPS-28: TickSocketLink() must post SendEvent::kRecovered on its own
 // RioLog key (kSocketSendRecoveredMessage != kSocketSendMessage) so a
 // failing -> recovered -> failing sequence within one second surfaces the
@@ -1198,7 +1315,7 @@ TEST(SocketRetry, TickSocketLinkUsesDistinctRioLogKeyForSendRecovery) {
   EXPECT_NE(lines[0].find("socket send failed"), std::string::npos) << lines[0];
 }
 
-// REQ-SAFE-10, REQ-SAFE-25: TickSocketLink() must require kDsAttached (in
+// REQ-SAFE-10: TickSocketLink() must require kDsAttached (in
 // addition to kEnabled and !kEStop) to enable the gateway or pre-arm the
 // watchdog; a detached flag word carrying kEnabled neutralizes active outputs.
 TEST(SocketRetry, TickSocketLinkRequiresDsAttachedToEnable) {
@@ -1230,6 +1347,254 @@ TEST(SocketRetry, TickSocketLinkRequiresDsAttachedToEnable) {
   h.Tick(kStartUs + 2 * kLoopPeriodUs, kDetachedEnabled);
   EXPECT_EQ(h.last_pre_arm_us, 0u);
   EXPECT_EQ(h.gateway.snapshot().flags & hw::kEnabled, 0u);
+}
+
+// The RoboRIO's gate is driver_station::GatewayEnabled, the simulators' gate:
+// for every combination of the Driver Station flag bits, TickSocketLink()
+// ticks the gateway enabled exactly when GatewayEnabled is true, whose
+// truth table driver_station_test pins (attached, enabled, not e-stopped).
+// A link tick that ignored the e-stop or attachment bit, or read another
+// bit, fails here.
+// REQ-SAFE-02, REQ-SAFE-10
+TEST(SocketRetry, TickSocketLinkEnablesExactlyWhenAttachedEnabledAndNoEStop) {
+  namespace ds = talos::driver_station;
+  namespace hw = talos::hardware;
+  constexpr uint32_t kAllFlags = ds::kDsAttached | ds::kFmsAttached |
+                                 ds::kEnabled | ds::kAutonomous | ds::kTeleop |
+                                 ds::kTest | ds::kEStop;
+  static_assert(kAllFlags == 0x7fu, "a new DsFlags bit: widen the sweep");
+
+  SocketLinkHarness h;
+  ASSERT_NE(h.companion.port(), 0);
+  uint64_t now_us = kStartUs;
+  int enabled_count = 0;
+  for (uint32_t flags = 0; flags <= kAllFlags; ++flags) {
+    SCOPED_TRACE(testing::Message() << "flags " << flags);
+    h.Tick(now_us, flags);
+    now_us += kLoopPeriodUs;
+    ASSERT_TRUE(h.socket_retry.open());
+    const bool enabled = (h.gateway.snapshot().flags & hw::kEnabled) != 0;
+    EXPECT_EQ(enabled, ds::GatewayEnabled(flags));
+    enabled_count += enabled ? 1 : 0;
+    h.companion.DrainFrames();
+  }
+  // Attached and enabled, not e-stopped, any of the other four bits.
+  EXPECT_EQ(enabled_count, 16);
+}
+
+// REQ-SAFE-25: the first command applied after enable is applied with the
+// loop watchdog already armed, at the latest expiry that command can get
+// (now + command_timeout_us) plus two loop periods. Unarmed (the pre-arm
+// gone, or run after Endpoint::Tick()), a loop stalled inside that Apply()
+// leaves the motor driving with the watchdog disarmed by the previous
+// tick's post-tick beat; armed late, the stall is neutralized late.
+TEST(SocketRetry, TickSocketLinkArmsTheWatchdogBeforeTheFirstApply) {
+  namespace ds = talos::driver_station;
+  constexpr uint32_t kTeleopEnabled =
+      ds::kDsAttached | ds::kEnabled | ds::kTeleop;
+
+  SocketLinkHarness h;
+  ASSERT_NE(h.companion.port(), 0);
+  std::vector<uint64_t> armed_at_apply;
+  h.backend.on_apply = [&] { armed_at_apply.push_back(h.last_pre_arm_us); };
+
+  // The first enabled tick: the socket opens and the enabled State reaches
+  // the companion, which learns the endpoint's address.
+  h.Tick(kStartUs, kTeleopEnabled);
+  ASSERT_TRUE(h.socket_retry.open());
+  ASSERT_FALSE(h.companion.DrainFrames().empty());
+  ASSERT_EQ(h.backend.apply_calls, 0);
+
+  // The bridge's first command, built from that State, is drained, accepted
+  // and applied inside the next tick's Endpoint::Tick(), with no command in
+  // force when the tick starts.
+  ASSERT_TRUE(
+      h.companion.SendCommand(h.DriveCommand(), /*sequence=*/1, kStartUs));
+  ASSERT_EQ(h.gateway.command_expiry_us(), 0u);
+  h.last_pre_arm_us = 0;
+  const uint64_t next_us = kStartUs + kLoopPeriodUs;
+  h.Tick(next_us, kTeleopEnabled);
+  ASSERT_TRUE(h.endpoint.drained().accepted);
+  ASSERT_EQ(armed_at_apply.size(), 1u);
+  EXPECT_EQ(armed_at_apply[0],
+            next_us + SocketLinkHarness::kCommandTimeoutUs + 2 * kLoopPeriodUs)
+      << "the first Apply() ran with the watchdog unarmed (0) or armed at "
+         "another deadline";
+}
+
+// Counts the loop watchdog's neutralizations.
+class CountingWatchdogOutputs final : public talos::rio::WatchdogOutputs {
+ public:
+  bool Neutralize() override {
+    ++neutralize_calls;
+    return true;
+  }
+  void Report(std::string_view) override {}
+
+  int neutralize_calls{0};
+};
+
+// The loop watchdog as TickSocketLinkAndBeat() beats it: each beat, with the
+// backend's Apply() and Neutral() counts when it came, is passed on to a real
+// LoopWatchdog, which the test polls on its own clock as the watchdog thread
+// would.
+class RecordingWatchdog {
+ public:
+  struct Record {
+    uint64_t now_us{0};
+    uint64_t deadline_us{0};
+    int apply_calls{0};
+    int neutral_calls{0};
+  };
+
+  RecordingWatchdog(const LinkTestBackend& backend,
+                    talos::rio::LoopWatchdog& watchdog)
+      : backend_{backend}, watchdog_{watchdog} {}
+
+  void Beat(uint64_t now_us, uint64_t deadline_us) {
+    beats.push_back(
+        {now_us, deadline_us, backend_.apply_calls, backend_.neutral_calls});
+    watchdog_.Beat(now_us, deadline_us);
+  }
+
+  std::vector<Record> beats;
+
+ private:
+  const LinkTestBackend& backend_;
+  talos::rio::LoopWatchdog& watchdog_;
+};
+
+constexpr uint32_t kTeleopEnabledFlags = talos::driver_station::kDsAttached |
+                                         talos::driver_station::kEnabled |
+                                         talos::driver_station::kTeleop;
+
+// A tick beats the loop watchdog once after its outputs: the tick that
+// applied a command, at that command's expiry plus two loop periods; a tick
+// with no command in force, after its own neutral, at 0 (disarmed). Beaten
+// before the tick, the deadline is the previous command's (or a pre-arm's),
+// which a stall after this tick's Apply() outlives; never beaten, or beaten
+// 0 with a command in force, a stalled loop leaves the outputs driving.
+// REQ-SAFE-25
+TEST(SocketRetry, TickSocketLinkAndBeatBeatsOnceAfterTheTicksOutputs) {
+  SocketLinkHarness h;
+  ASSERT_NE(h.companion.port(), 0);
+  CountingWatchdogOutputs outputs;
+  talos::rio::LoopWatchdog loop_watchdog{outputs};
+  RecordingWatchdog watchdog{h.backend, loop_watchdog};
+
+  // Enabled with no command: the tick neutralizes the outputs itself, and
+  // its last beat, after that neutral, disarms the watchdog.
+  h.TickAndBeat(kStartUs, kTeleopEnabledFlags, watchdog);
+  ASSERT_TRUE(h.socket_retry.open());
+  ASSERT_FALSE(h.companion.DrainFrames().empty());
+  ASSERT_FALSE(watchdog.beats.empty());
+  EXPECT_EQ(watchdog.beats.back().now_us, kStartUs);
+  EXPECT_EQ(watchdog.beats.back().deadline_us, 0u)
+      << "a tick with no command in force left the watchdog armed";
+  EXPECT_GT(watchdog.beats.back().neutral_calls, 0)
+      << "the last beat came before the tick's own neutral";
+
+  // The next tick accepts and applies the bridge's command.
+  ASSERT_TRUE(
+      h.companion.SendCommand(h.DriveCommand(), /*sequence=*/1, kStartUs));
+  watchdog.beats.clear();
+  const uint64_t tick_us = kStartUs + kLoopPeriodUs;
+  h.TickAndBeat(tick_us, kTeleopEnabledFlags, watchdog);
+  ASSERT_TRUE(h.endpoint.drained().accepted);
+  ASSERT_EQ(h.backend.apply_calls, 1);
+  const uint64_t expiry_us = h.gateway.command_expiry_us();
+  ASSERT_NE(expiry_us, 0u);
+  ASSERT_FALSE(watchdog.beats.empty());
+  const auto after_apply =
+      std::count_if(watchdog.beats.begin(), watchdog.beats.end(),
+                    [](const RecordingWatchdog::Record& beat) {
+                      return beat.apply_calls == 1;
+                    });
+  EXPECT_EQ(after_apply, 1) << "beats after the tick's Apply()";
+  const auto& last = watchdog.beats.back();
+  EXPECT_EQ(last.apply_calls, 1) << "the last beat came before the Apply()";
+  EXPECT_EQ(last.now_us, tick_us);
+  EXPECT_EQ(last.deadline_us, expiry_us + 2 * kLoopPeriodUs);
+}
+
+// A loop stalled inside a tick's Apply() has not beaten for that tick: the
+// watchdog holds the previous tick's deadline, the expiry of the command in
+// force then plus two loop periods, and neutralizes at its first poll from
+// that deadline (within one 5 ms poll of it). The loop's next completed tick
+// beats again; the one that finds the command expired re-applies nothing
+// and disarms the watchdog, which then leaves the outputs to the loop, and
+// they drive again only on a fresh command, armed at its own deadline.
+// REQ-SAFE-25
+TEST(SocketRetry, AStalledTickBeatsNothingAndItsNextTickBeatsAgain) {
+  SocketLinkHarness h;
+  ASSERT_NE(h.companion.port(), 0);
+  CountingWatchdogOutputs outputs;
+  talos::rio::LoopWatchdog loop_watchdog{outputs};
+  RecordingWatchdog watchdog{h.backend, loop_watchdog};
+
+  // A command in force after its second tick.
+  h.TickAndBeat(kStartUs, kTeleopEnabledFlags, watchdog);
+  ASSERT_FALSE(h.companion.DrainFrames().empty());
+  ASSERT_TRUE(
+      h.companion.SendCommand(h.DriveCommand(), /*sequence=*/1, kStartUs));
+  h.TickAndBeat(kStartUs + kLoopPeriodUs, kTeleopEnabledFlags, watchdog);
+  ASSERT_EQ(h.backend.apply_calls, 1);
+  ASSERT_NE(h.gateway.command_expiry_us(), 0u);
+  const uint64_t held_deadline_us =
+      h.gateway.command_expiry_us() + 2 * kLoopPeriodUs;
+
+  // The third tick stalls inside the Apply() of the bridge's next command
+  // until the watchdog thread has polled past the held deadline.
+  ASSERT_TRUE(
+      h.companion.SendCommand(h.DriveCommand(), /*sequence=*/2, kStartUs));
+  const std::size_t beats_before_stall = watchdog.beats.size();
+  std::size_t beats_in_stall = 0;
+  int neutralized_before_deadline = -1;
+  int neutralized_at_deadline = -1;
+  h.backend.on_apply = [&] {
+    beats_in_stall = watchdog.beats.size();
+    loop_watchdog.Poll(held_deadline_us - 1);
+    neutralized_before_deadline = outputs.neutralize_calls;
+    loop_watchdog.Poll(held_deadline_us);
+    neutralized_at_deadline = outputs.neutralize_calls;
+  };
+  const uint64_t stalled_tick_us = kStartUs + 2 * kLoopPeriodUs;
+  h.TickAndBeat(stalled_tick_us, kTeleopEnabledFlags, watchdog);
+  h.backend.on_apply = nullptr;
+  ASSERT_EQ(h.backend.apply_calls, 2);
+  EXPECT_EQ(beats_in_stall, beats_before_stall)
+      << "the stalled tick beat before its Apply() returned";
+  EXPECT_EQ(neutralized_before_deadline, 0);
+  EXPECT_EQ(neutralized_at_deadline, 1)
+      << "the stall was not neutralized at the held command's expiry plus "
+         "two loop periods";
+  // Its tick completed late: one beat, after the Apply().
+  ASSERT_EQ(watchdog.beats.size(), beats_before_stall + 1);
+  EXPECT_EQ(watchdog.beats.back().apply_calls, 2);
+  EXPECT_NE(watchdog.beats.back().deadline_us, 0u);
+
+  // The loop resumes on time from the watchdog's clock: its tick finds the
+  // command expired, re-applies nothing, and its beat disarms the watchdog.
+  const uint64_t resumed_us = held_deadline_us + kLoopPeriodUs;
+  ASSERT_LE(h.gateway.command_expiry_us(), resumed_us);
+  h.TickAndBeat(resumed_us, kTeleopEnabledFlags, watchdog);
+  EXPECT_EQ(h.backend.apply_calls, 2) << "a stale demand was re-applied";
+  EXPECT_FALSE(h.backend.energized);
+  EXPECT_EQ(watchdog.beats.back().deadline_us, 0u);
+  const int neutralized_by_resume = outputs.neutralize_calls;
+  loop_watchdog.Poll(resumed_us + 1'000'000);
+  EXPECT_EQ(outputs.neutralize_calls, neutralized_by_resume)
+      << "the watchdog still acts on a loop that resumed";
+
+  // A fresh command, built from the resumed State, drives again.
+  ASSERT_FALSE(h.companion.DrainFrames().empty());
+  ASSERT_TRUE(
+      h.companion.SendCommand(h.DriveCommand(), /*sequence=*/3, resumed_us));
+  const uint64_t fresh_tick_us = resumed_us + kLoopPeriodUs;
+  h.TickAndBeat(fresh_tick_us, kTeleopEnabledFlags, watchdog);
+  EXPECT_EQ(h.backend.apply_calls, 3);
+  EXPECT_EQ(watchdog.beats.back().deadline_us,
+            h.gateway.command_expiry_us() + 2 * kLoopPeriodUs);
 }
 
 // REQ-OPS-28, REQ-RT-22: When a permanent receive error closes the socket on a

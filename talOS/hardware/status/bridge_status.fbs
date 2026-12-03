@@ -51,8 +51,10 @@ struct CanBusStatus {
 // state_age_us is the bridge's monotonic now minus the moment it accepted the
 // last /hw/state frame from the RoboRIO (bridge clock on both sides), and 0
 // before the first frame. states_received_count counts every State whose
-// payload decodes, those then dropped as reordered or of a retired boot
-// included; a State that does not decode is not counted. timed_out_mask has
+// payload decodes with a nonzero boot_id, those then dropped as reordered,
+// far-future or of a retired boot included; one that does not decode, or
+// carries boot_id 0 (which no gateway issues), is dropped uncounted, with
+// one stderr line per stretch of them. timed_out_mask has
 // bit i set while the i-th actuator-owning subsystem, in sorted name order,
 // is silent: the link is ready (a fresh State accepted with
 // state_age_us < command_timeout_us and the current gateway
@@ -152,9 +154,12 @@ struct CanBusStatus {
 // clock_offset_uncertainty_us bounds absolute mapping error assuming
 // nonnegative transport delay and <=1000 ppm relative oscillator drift.
 // clock_min_round_trip_us includes gateway residence and bridge scheduling.
-// Exchanges expire after one second; spread remains a one-way variability
-// diagnostic, never an accuracy bound. No fusion accuracy threshold is
-// specified, so uncertainty is reported rather than arbitrarily gated.
+// Exchanges expire after one second, States or not: through link silence the
+// first status more than a second after the last exchange says
+// clock_offset_valid false with zero uncertainty and round trip. Spread
+// remains a one-way variability diagnostic, never an accuracy bound. No
+// fusion accuracy threshold is specified, so uncertainty is reported rather
+// than arbitrarily gated.
 // Resets count new boots; ignored counts reordered/retired States dropped whole.
 // HardwareLink::sample_time() applies this mapping.
 struct BridgeStatus {

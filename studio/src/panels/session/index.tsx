@@ -24,7 +24,7 @@ import {useMemo, useState, type ReactNode} from 'react';
 
 import {useManifest, useRecorded, useSystem} from '../../data/hooks';
 import type {SessionManifest} from '../../data/manifest';
-import type {SystemGraph} from '../../system';
+import {MAX_LATENCY_NOTE, type SystemGraph} from '../../system';
 import {duration, hertz, integer} from '../../ui/formatters';
 import {EmptyState, StatusDot} from '../../ui/primitives';
 import {GraphFreshnessNotice} from '../../ui/FreshnessNotice';
@@ -233,7 +233,7 @@ function SessionPanel() {
                   <th>Delivery</th>
                   <th className="right">Records</th>
                   <th className="right">Loop</th>
-                  <th className="right">Latency</th>
+                  <th className="right" title={MAX_LATENCY_NOTE}>Latency</th>
                   <th>Log</th>
                 </tr>
               </thead>

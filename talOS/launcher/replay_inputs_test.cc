@@ -718,6 +718,95 @@ TEST_F(ReplayInputsTest, AReplayFedFromTheBridgesLogStopsAtItsGap) {
   std::filesystem::remove_all(root);
 }
 
+// REQ-OPS-14: a restarted node's later run keeps its first run's timer
+// phase on replay, so a firing its second run recorded on another phase
+// cannot be made where it was recorded. The replay says how many such
+// firings there were and names the first (its timer and recorded time), and
+// still exits 0: an unchanged program's restart, or a timer it arms from a
+// handler, does this to an undamaged log. The session is the sampler's two
+// runs, each its log on a gateway session's clock, the second starting
+// 302.5 ms after the first: half its 5 ms period off the first's phase.
+TEST_F(ReplayInputsTest, ARestartedRunsFiringsOffItsFirstRunsPhaseAreReported) {
+  const std::string root = TempPath("restart_phase");
+  const std::string dir = root + "/1";
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(dir);
+  const event::MonotonicTime origin =
+      event::MonotonicTime::from_nanos(2'038'406'047'920);
+  const auto run = [&](std::string_view name, event::MonotonicTime start) {
+    const std::string gateway = root + "/" + std::string{name} + "/1";
+    std::filesystem::create_directories(gateway);
+    {
+      event::SimulationEnvironment environment;
+      GatewayLoop loop{environment,
+                       event::log::LogWriter{gateway + "/hardware_node.tlog",
+                                             "hardware_node",
+                                             event::log::LogWriterOptions{}, 1},
+                       GatewayLoop::Options{.start = start}};
+      RealGateway gateway_node{loop, config::ParseRobotConfig(config_)};
+      loop.run_until(start + std::chrono::milliseconds{100});
+      loop.finish();
+    }
+    const std::string log = root + "/" + std::string{name} + ".tlog";
+    EXPECT_EQ(RunNode(Runfile("TALOS_SAMPLER_NODE"),
+                      {"--replay-inputs", gateway, "--session-id", "1", "--log",
+                       log, "--config", config_}),
+              0);
+    return log;
+  };
+  std::filesystem::rename(run("first", origin), dir + "/replay_sampler.tlog");
+  std::filesystem::rename(
+      run("second", origin + std::chrono::microseconds{302'500}),
+      dir + "/replay_sampler.restart1.tlog");
+  std::ofstream{dir + "/manifest.json"}
+      << "{\n  \"session_id\": 1,\n  \"simulation\": false\n}\n";
+
+  // Every firing of the second run is off the first run's phase.
+  std::size_t firings = 0;
+  std::string first_timer;
+  std::int64_t first_ns = 0;
+  {
+    event::log::LogReader reader{dir + "/replay_sampler.restart1.tlog"};
+    event::log::LogReader::Record record;
+    while (reader.next(record)) {
+      if (record.header.kind !=
+          static_cast<std::uint16_t>(event::EventKind::TIMER)) {
+        continue;
+      }
+      if (firings++ == 0) {
+        first_timer = reader.manifest().at(record.header.source_id).name;
+        first_ns = record.header.event_time_ns;
+      }
+    }
+  }
+  ASSERT_GT(firings, 0U);
+  const std::int64_t session_start_ns =
+      event::log::LogReader{dir + "/replay_sampler.tlog"}.start_time().nanos();
+  std::array<char, 32> at{};
+  std::snprintf(at.data(), at.size(), "%.6f",
+                static_cast<double>(first_ns - session_start_ns) / 1e9);
+
+  const std::string out = TempPath("restart_phase_out");
+  std::filesystem::remove_all(out);
+  ::testing::internal::CaptureStdout();
+  const int status = Replay("replay_sampler", out, dir);
+  const std::string output = ::testing::internal::GetCapturedStdout();
+  EXPECT_EQ(status, 0) << output;
+  const std::size_t warning = output.find("replay-inputs: WARNING: ");
+  ASSERT_NE(warning, std::string::npos) << output;
+  const std::string line =
+      output.substr(warning, output.find('\n', warning) - warning);
+  EXPECT_NE(line.find(" " + std::to_string(firings) + " recorded timer "),
+            std::string::npos)
+      << line;
+  EXPECT_NE(line.find("timer '" + first_timer + "' at " + at.data() + " s"),
+            std::string::npos)
+      << line;
+
+  std::filesystem::remove_all(out);
+  std::filesystem::remove_all(root);
+}
+
 // REQ-OPS-14: a schema mismatch fails before running and names both types.
 TEST_F(ReplayInputsTest, AReaderOfAnotherSchemaIsRefused) {
   Record();

@@ -620,11 +620,14 @@ int32_t BuildRoller(TalosNode* node, void* user) {
       &r);
 }
 
+// REQ-SAFE-42: through the C ABI, a node that opted out in its factory
+// drives on robot_enabled alone, and the opt-out after construction is
+// TALOS_ERR.
 TEST_F(NodeApi, DevicesCommandOnlyWhenEnabled) {
   Roller roller;
   TalosNode* node = talos_sim_add(sim_, "roller", &BuildRoller, &roller);
   ASSERT_NE(node, nullptr) << talos_last_error();
-  // REQ-SAFE-42: the opt-out is the factory's alone.
+  // The opt-out is the factory's alone.
   EXPECT_EQ(talos_allow_untargeted_outputs(node), TALOS_ERR);
   TalosSimHardware* hw = talos_sim_hardware_create(sim_);
   ASSERT_NE(hw, nullptr) << talos_last_error();
@@ -2146,16 +2149,79 @@ eject_us = 100000
   ASSERT_EQ(talos_operator_arming_disarm(arm, arm_ctx.arming), TALOS_OK);
   EXPECT_EQ(talos_operator_arming_armed(arm, arm_ctx.arming), 0);
 
-  arm_ctx.action = ArmCtx::Action::kGoalUnits;
+  // Each forwarded call by its outcome at the C boundary: the state struct
+  // and the motor request of its tick (a call forwarded to the wrong method,
+  // a units conversion dropped, a state field filled from another). Field
+  // by field parity with C++ is differential_parity_test.py's.
+  const auto arm_state = [&] {
+    TalosPositionMechanismState s{};
+    EXPECT_EQ(talos_position_mechanism_state(arm, arm_ctx.mech, &s, nullptr, 0),
+              TALOS_OK);
+    return s;
+  };
+  const auto request = [&](const char* node, const char* device) {
+    TalosMotorRequest r{};
+    EXPECT_EQ(talos_sim_hardware_motor_request(hw, node, device, &r), TALOS_OK);
+    return r;
+  };
+  // The 0.25 goal left the still-closed switch 0.25 from home: latched.
+  EXPECT_EQ(arm_state().fault, TALOS_POSITION_FAULT_SWITCH_STUCK);
+  // The struct's homed, which no binding reads (Python asks
+  // talos_position_mechanism_homed live), on its homed side; the reboot
+  // below pins its unhomed side.
+  EXPECT_EQ(arm_state().homed, 1);
+  ASSERT_EQ(talos_sim_hardware_set_digital_input(hw, "arm", "home_sw", 0),
+            TALOS_OK);
+  arm_ctx.action = ArmCtx::Action::kClear;  // unlatched, no goal: neutral
   ASSERT_EQ(talos_sim_step(sim, 10 * kMs), TALOS_OK) << talos_last_error();
-  arm_ctx.action = ArmCtx::Action::kHold;
+  EXPECT_EQ(arm_state().phase, TALOS_POSITION_PHASE_READY);
+  EXPECT_EQ(request("arm", "arm").mode, TALOS_MODE_NEUTRAL);
+
+  arm_ctx.action = ArmCtx::Action::kGoalUnits;  // 180 deg at 360 per rot
+  // The flywheel's stator and supply currents differ, so a current_a
+  // filled from the wrong one, or from nothing, shows.
+  ASSERT_EQ(talos_sim_hardware_set_motor(hw, "shooter", "flywheel", 0.0, 0.0, 0,
+                                         0, 25.0, 3.0, 12.5),
+            TALOS_OK);
   ASSERT_EQ(talos_sim_step(sim, 10 * kMs), TALOS_OK) << talos_last_error();
-  arm_ctx.action = ArmCtx::Action::kClear;
+  EXPECT_DOUBLE_EQ(arm_state().goal_rot, 0.5);
+  EXPECT_EQ(request("arm", "arm").mode, TALOS_MODE_MOTION_MAGIC);
+  EXPECT_DOUBLE_EQ(request("arm", "arm").demand, 0.5);
+  EXPECT_DOUBLE_EQ(arm_state().position_units,
+                   arm_state().position_rot * 360.0);
+  TalosVelocityMechanismState shooter_state{};
+  ASSERT_EQ(talos_velocity_mechanism_state(shooter, shooter_ctx.mech,
+                                           &shooter_state, nullptr, 0),
+            TALOS_OK);
+  EXPECT_DOUBLE_EQ(shooter_state.goal_rps, 40.0);
+  // The struct's current_a, which no binding reads (Python takes it from
+  // state()'s message): the stator current, as the message carries it.
+  EXPECT_DOUBLE_EQ(shooter_state.current_a, 12.5);
+  EXPECT_EQ(request("shooter", "flywheel").mode, TALOS_MODE_VELOCITY);
+  EXPECT_EQ(request("intake", "roller").mode, TALOS_MODE_VOLTAGE);
+  EXPECT_DOUBLE_EQ(request("intake", "roller").demand, 6.0);  // intake_v
+
+  arm_ctx.action = ArmCtx::Action::kHold;  // holds where it is
   ASSERT_EQ(talos_sim_step(sim, 10 * kMs), TALOS_OK) << talos_last_error();
+  EXPECT_EQ(request("arm", "arm").mode, TALOS_MODE_MOTION_MAGIC);
+  EXPECT_DOUBLE_EQ(request("arm", "arm").demand, arm_state().position_rot);
+  EXPECT_TRUE(arm_state().driving);
+
   arm_ctx.action = ArmCtx::Action::kStop;
   shooter_ctx.stop = true;
   intake_ctx.stop = true;
   ASSERT_EQ(talos_sim_step(sim, 10 * kMs), TALOS_OK) << talos_last_error();
+  EXPECT_EQ(request("arm", "arm").mode, TALOS_MODE_NEUTRAL);
+  EXPECT_FALSE(arm_state().driving);
+  EXPECT_DOUBLE_EQ(arm_state().goal_rot, 0.0);  // not driving a goal
+  EXPECT_NEAR(arm_state().position_rot, 0.5, 1e-9);
+  EXPECT_EQ(request("shooter", "flywheel").mode, TALOS_MODE_NEUTRAL);
+  EXPECT_EQ(request("intake", "roller").mode, TALOS_MODE_NEUTRAL);
+  TalosRollerWithSensorState intake_state{};
+  ASSERT_EQ(
+      talos_roller_with_sensor_state(intake, intake_ctx.mech, &intake_state),
+      TALOS_OK);
+  EXPECT_FALSE(intake_state.driving);
 
   ASSERT_EQ(talos_sim_hardware_set_digital_input(hw, "arm", "home_sw", 0),
             TALOS_OK);
@@ -2172,11 +2238,168 @@ eject_us = 100000
   }
   EXPECT_TRUE(saw_live_drop);
 
+  // Re-homed and driving a position goal, then a gateway reboot drops the
+  // rezero: the same goal homes (homing_v) and sends no position demand
+  // until the frame is set again.
+  ASSERT_EQ(talos_sim_hardware_set_digital_input(hw, "arm", "home_sw", 1),
+            TALOS_OK);
+  arm_ctx.action = ArmCtx::Action::kGoalUnits;
+  ASSERT_EQ(talos_sim_step(sim, 40 * kMs), TALOS_OK) << talos_last_error();
+  ASSERT_EQ(talos_sim_hardware_set_digital_input(hw, "arm", "home_sw", 0),
+            TALOS_OK);
+  EXPECT_EQ(arm_state().fault, TALOS_POSITION_FAULT_SWITCH_STUCK);  // again
+  arm_ctx.action = ArmCtx::Action::kClear;
+  ASSERT_EQ(talos_sim_step(sim, 10 * kMs), TALOS_OK) << talos_last_error();
+  arm_ctx.action = ArmCtx::Action::kGoalUnits;
+  ASSERT_EQ(talos_sim_step(sim, 10 * kMs), TALOS_OK) << talos_last_error();
+  ASSERT_EQ(request("arm", "arm").mode, TALOS_MODE_MOTION_MAGIC);
   ASSERT_EQ(talos_sim_hardware_reboot(hw), TALOS_OK);
   ASSERT_EQ(talos_sim_step(sim, 10 * kMs), TALOS_OK) << talos_last_error();
+  EXPECT_EQ(arm_state().homed, 0);
+  EXPECT_EQ(request("arm", "arm").mode, TALOS_MODE_VOLTAGE);
+  EXPECT_DOUBLE_EQ(request("arm", "arm").demand, -1.0);  // homing_v
 
   talos_sim_hardware_destroy(hw);
   talos_sim_destroy(sim);
+}
+
+// Each mechanism's constructor opens its devices (a hardware request and its
+// flush; PositionMechanism a Driver Station reader) before its parameter
+// checks, so each config below fails after construction has begun.
+constexpr const char* kFailingMechanismsToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.roller.motors.wheel]
+can_id = 9
+
+[subsystems.arm.motors.arm]
+can_id = 1
+[subsystems.arm.arm]
+tolerance_rot = -1.0
+
+[subsystems.shooter.motors.flywheel]
+can_id = 2
+[subsystems.shooter.flywheel]
+at_speed_exit_frac = 2.0
+
+[subsystems.intake.motors.roller]
+can_id = 3
+[subsystems.intake.digital_inputs.beam]
+dio = 1
+[subsystems.intake.roller]
+sensor = "beam"
+eject_v = -6.0
+eject_us = 100000
+)";
+
+using MechanismOpen = int64_t (*)(TalosNode*, const char*);
+
+struct CatchingOpener {
+  MechanismOpen open = nullptr;
+  const char* name = nullptr;
+  bool teleop_lane = false;  // also write roller's teleop lane, unarmed
+  int64_t rc = 0;
+  std::string error;
+};
+
+int32_t BuildCatchingOpener(TalosNode* node, void* user) {
+  auto& c = *static_cast<CatchingOpener*>(user);
+  c.rc = c.open(node, c.name);
+  c.error = talos_last_error();
+  if (c.teleop_lane &&
+      talos_target_lane_open(node, "roller", "teleop", sizeof(float),
+                             alignof(float), &kFloatSchema, -1) < 0) {
+    return 1;
+  }
+  return 0;  // the caller carries on, as a Python node that catches does
+}
+
+// REQ-DEV-09: a mechanism whose construction threw after it began fails its
+// node's start, naming the class and the error, even when the caller caught
+// the error, since what it opened stays on the node; the caller sees the
+// error as before. A caught refusal before construction (no name, an empty
+// one) leaves the node to start.
+TEST(NodeApiMechanisms, CaughtFailedOpenFailsTheNodesStart) {
+  struct Case {
+    const char* node;
+    CatchingOpener opener;
+    const char* class_name;
+    const char* error;
+  };
+  const Case cases[] = {
+      // A Driver Station reader writing an unarmed teleop lane: refused for
+      // the mechanism, not for REQ-SAFE-14, which the node never asked for.
+      {"arm",
+       {&talos_position_mechanism_open, "arm", true},
+       "PositionMechanism",
+       "arm.tolerance_rot must be > 0"},
+      {"shooter",
+       {&talos_velocity_mechanism_open, "flywheel"},
+       "VelocityMechanism",
+       "flywheel.at_speed_exit_frac must be in (0, 1]"},
+      {"intake",
+       {&talos_roller_with_sensor_open, "roller"},
+       "RollerWithSensor",
+       "roller.intake_v"},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.class_name);
+    TalosSim* sim = talos_sim_from_toml(kFailingMechanismsToml);
+    ASSERT_NE(sim, nullptr) << talos_last_error();
+    CatchingOpener opener = c.opener;
+    EXPECT_EQ(talos_sim_add(sim, c.node, &BuildCatchingOpener, &opener),
+              nullptr);
+    const std::string refused = talos_last_error();
+    EXPECT_NE(refused.find(c.class_name), std::string::npos) << refused;
+    EXPECT_NE(refused.find(c.error), std::string::npos) << refused;
+    EXPECT_EQ(refused.find("REQ-SAFE-14"), std::string::npos) << refused;
+    EXPECT_EQ(opener.rc, -1);
+    EXPECT_NE(opener.error.find(c.error), std::string::npos) << opener.error;
+    talos_sim_destroy(sim);
+
+    for (const char* refusal : {static_cast<const char*>(nullptr), ""}) {
+      TalosSim* usable = talos_sim_from_toml(kFailingMechanismsToml);
+      ASSERT_NE(usable, nullptr) << talos_last_error();
+      CatchingOpener before = c.opener;
+      before.name = refusal;
+      before.teleop_lane = false;
+      EXPECT_NE(talos_sim_add(usable, c.node, &BuildCatchingOpener, &before),
+                nullptr)
+          << talos_last_error();
+      EXPECT_EQ(before.rc, -1);
+      EXPECT_EQ(talos_sim_step(usable, 10 * kMs), TALOS_OK)
+          << talos_last_error();
+      talos_sim_destroy(usable);
+    }
+  }
+}
+
+// REQ-DEV-09: the standalone run's --describe constructs the node as a run
+// does, so the same caught failure fails it, naming the class.
+TEST(NodeApiMechanisms, CaughtFailedOpenFailsTheNodesDescribe) {
+  const char* tmp = std::getenv("TEST_TMPDIR");
+  ASSERT_NE(tmp, nullptr);
+  const std::string config = std::string{tmp} + "/failing_mechanisms.toml";
+  std::ofstream{config} << kFailingMechanismsToml;
+  CatchingOpener opener{&talos_position_mechanism_open, "arm", true};
+  std::string prog = "arm";
+  std::string describe = "--describe";
+  std::string flag = "--config";
+  std::string path = config;
+  char* argv[] = {prog.data(), describe.data(), flag.data(), path.data()};
+  ::testing::internal::CaptureStdout();
+  ::testing::internal::CaptureStderr();
+  const int32_t rc = talos_run(4, argv, "arm", "//talOS/node_api:arm",
+                               &BuildCatchingOpener, &opener);
+  const std::string out = ::testing::internal::GetCapturedStdout() +
+                          ::testing::internal::GetCapturedStderr() +
+                          talos_last_error();
+  EXPECT_NE(rc, 0) << out;
+  EXPECT_NE(out.find("PositionMechanism"), std::string::npos) << out;
+  EXPECT_NE(out.find("arm.tolerance_rot must be > 0"), std::string::npos)
+      << out;
 }
 
 // REQ-CONTRACT-13, REQ-OPS-20: talos_motor_hardware_index exposes the

@@ -1,15 +1,18 @@
 """Unit tests for tools/check_commissioning.py on a scratch git repository.
 
-REQ-DEV-33 (RULES.md 4): an agent's commit that sets or changes `commissioned`,
+Under RULES.md 4, an agent's commit that sets or changes `commissioned`,
 changes a CAN id or bus (including via table header swaps, multiline/inline
 tables, or unicode-escaped keys), re-points `include` or subsystem config
-paths/defaults, or introduces unparseable TOML in a robot config fails;
-the same change in an example, or by a person's commit carrying
-`Commissioned-By: <name>`, passes.
+paths/defaults, or introduces unparseable TOML in a robot config fails; the
+same change in an example no robot config points at, or by a person's commit
+carrying `Commissioned-By: <name>`, passes.
 """
 
+import functools
 import io
 import os
+import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -19,31 +22,134 @@ from tools import check_commissioning
 
 MOTOR = "[motors.drive]\ntype = \"TalonFX\"\ncan_id = 1\n"
 ROBOT = "[robot]\ncommissioned = false\n"
+# The test's own git: no user configuration, and no `git maintenance`
+# child after each commit and merge.
+ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+ENV.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+           GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="maintenance.auto",
+           GIT_CONFIG_VALUE_0="false",
+           GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+           GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
 
 
-class CheckCommissioningTest(unittest.TestCase):
+def scratch():
+    return tempfile.mkdtemp(dir=os.environ.get("TEST_TMPDIR"))
+
+
+def is_oid(arg):
+    return re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", arg) is not None
+
+
+def is_pure_read(args):
+    """Whether the arguments alone fix what this read of the checker's
+    prints, in any repository and under any configuration: git's version,
+    the empty tree's id, a blob by its id, or a listing of a commit given
+    by its full id (an object id names its content)."""
+    if args in (("version",), ("hash-object", "-t", "tree", os.devnull)):
+        return True
+    if args[:2] == ("cat-file", "blob") and len(args) == 3:
+        return is_oid(args[2])
+    if args[-5:-1] == ("ls-tree", "-r", "-z", "--full-tree"):
+        return is_oid(args[-1])
+    if args[-6:-3] == ("--literal-pathspecs", "ls-tree", "-z"):
+        return is_oid(args[-3]) and args[-2] == "--"
+    return False
+
+
+def remembering(read):
+    """`read` (the checker's git or git_bytes), answering a pure read
+    (is_pure_read) it has made before, in any test, from memory rather
+    than from another git process: every checker run would otherwise
+    spawn the same few reads again."""
+    answers = {}
+
+    @functools.wraps(read)
+    def wrapper(*args):
+        if not is_pure_read(args):
+            return read(*args)
+        if args not in answers:
+            answers[args] = read(*args)
+        return answers[args]
+
+    return wrapper
+
+
+PURE_READS = {name: remembering(getattr(check_commissioning, name))
+              for name in ("git", "git_bytes")}
+
+
+class ScratchRepository(unittest.TestCase):
+    """Each test gets a scratch git repository, a copy of one its class
+    builds once (`populate`). A slow host spawns a process in tens of
+    milliseconds, so the helpers spawn git only where git must act: a copy
+    replaces `git init` and the base commit, `head()` reads the ref, and
+    the checker answers its pure reads (is_pure_read) from memory."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        root = scratch()
+        cls.fixture = os.path.join(root, "repo")
+        template = os.path.join(root, "template")  # No sample hooks to copy.
+        os.mkdir(template)
+        subprocess.run(["git", "init", "-q", f"--template={template}",
+                        cls.fixture], env=ENV, capture_output=True, check=True)
+        fixture = cls.__new__(cls)
+        fixture.repo = cls.fixture
+        fixture.tracked = None
+        fixture.populate()
+        cls.fixture_base = fixture.head()
+        cls.fixture_files = fixture.files()  # All committed by populate.
+
+    def populate(self):
+        """Commits what every test of the class starts from."""
+        raise NotImplementedError
+
     def setUp(self):
-        self.repo = tempfile.mkdtemp(dir=os.environ.get("TEST_TMPDIR"))
-        self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith("GIT_")}
-        self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-                        GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
-                        GIT_COMMITTER_NAME="t",
-                        GIT_COMMITTER_EMAIL="t@example.com")
-        self.git("init", "-q")
-        for root in ("bench/main_processor/configuration", "examples/robot"):
-            self.put(f"{root}/robot.toml", ROBOT)
-            self.put(f"{root}/subsystems/motor.toml", MOTOR)
-        self.commit("base")
-        self.base = self.git("rev-parse", "HEAD").strip()
+        for name, read in PURE_READS.items():
+            patcher = mock.patch.object(check_commissioning, name, read)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.restart()
+
+    def restart(self):
+        """Starts over in a new copy of the class's repository, at its
+        base commit."""
+        self.repo = os.path.join(scratch(), "repo")
+        shutil.copytree(self.fixture, self.repo, symlinks=True)
+        self.base = self.fixture_base
+        self.tracked = self.fixture_files
         cwd = os.getcwd()
         os.chdir(self.repo)
         self.addCleanup(os.chdir, cwd)
 
-    def git(self, *args):
-        return subprocess.run(["git", *args], cwd=self.repo, env=self.env,
+    def git(self, *args, check=True):
+        # What git tracks is no longer known: commit() asks git again.
+        self.tracked = None
+        return self.run_git(*args, check=check)
+
+    def run_git(self, *args, check=True):
+        return subprocess.run(["git", *args], cwd=self.repo, env=ENV,
                               capture_output=True, text=True,
-                              check=True).stdout
+                              check=check).stdout
+
+    def head(self):
+        """HEAD's commit, read from the ref file git just wrote; through
+        git only when it is elsewhere (packed, or a reftable)."""
+        git_dir = os.path.join(self.repo, ".git")
+        with open(os.path.join(git_dir, "HEAD"), encoding="ascii") as f:
+            ref = f.read().strip()
+        if not ref.startswith("ref: "):
+            return ref
+        try:
+            with open(os.path.join(git_dir, ref[len("ref: "):]),
+                      encoding="ascii") as f:
+                return f.read().strip()
+        except FileNotFoundError:
+            return self.run_git("rev-parse", "HEAD").strip()
+
+    def current_branch(self):
+        return self.run_git("rev-parse", "--abbrev-ref", "HEAD").strip()
 
     def put(self, path, text):
         full = os.path.join(self.repo, path)
@@ -51,12 +157,41 @@ class CheckCommissioningTest(unittest.TestCase):
         with open(full, "w", encoding="utf-8") as f:
             f.write(text)
 
+    def files(self):
+        """The work tree's files and symlinks, the paths git would track."""
+        out = set()
+        for top, dirs, names in os.walk(self.repo):
+            if top == self.repo:
+                dirs.remove(".git")
+            links = [d for d in dirs if os.path.islink(os.path.join(top, d))]
+            rel = os.path.relpath(top, self.repo)
+            out.update(os.path.normpath(os.path.join(rel, name))
+                       for name in names + links)
+        return frozenset(out)
+
     def commit(self, message, *trailers):
-        self.git("add", "-A")
+        """Commits the whole work tree. `commit -a` stages every change to
+        a path git tracks, so `add -A`, another process, runs first only
+        when a path might be untracked: one on disk that the last commit
+        here did not hold, or any path after another git command."""
+        files = self.files()
         args = ["commit", "-qm", message]
+        if self.tracked is None or not files <= self.tracked:
+            self.run_git("add", "-A")
+        else:
+            args[1] = "-aqm"
         for trailer in trailers:
             args += ["--trailer", trailer]
-        self.git(*args)
+        self.run_git(*args)
+        self.tracked = files
+
+
+class CheckCommissioningTest(ScratchRepository):
+    def populate(self):
+        for root in ("bench/main_processor/configuration", "examples/robot"):
+            self.put(f"{root}/robot.toml", ROBOT)
+            self.put(f"{root}/subsystems/motor.toml", MOTOR)
+        self.commit("base")
 
     def edit_configs(self, root):
         self.put(f"{root}/robot.toml", "[robot]\ncommissioned = true\n")
@@ -76,7 +211,7 @@ class CheckCommissioningTest(unittest.TestCase):
                       "from 1 to 7", text)
 
         # Removing or flipping commissioned back to false also fails.
-        self.git("reset", "--hard", self.base)
+        self.restart()
         self.put("bench/main_processor/configuration/robot.toml", "[robot]\n")
         self.commit("bench: remove commissioned")
         found = check_commissioning.check(self.base)
@@ -117,10 +252,11 @@ class CheckCommissioningTest(unittest.TestCase):
              "sets a CAN bus"),
             ("\"bus\" = \"Shooter\"", "sets a CAN bus"),
             ("'bus' = \"Shooter\"", "sets a CAN bus"),
+            ("[[motors]]\ncan_id = 3", "sets a CAN id: motors[0].can_id"),
         )
         for line, expected in cases:
             with self.subTest(line=line):
-                self.git("reset", "--hard", self.base)
+                self.restart()
                 self.put(config, f"{line}\n")
                 self.commit("bench: respell")
                 found = check_commissioning.check(self.base)
@@ -139,7 +275,7 @@ class CheckCommissioningTest(unittest.TestCase):
                       "\"Shooter\"", found[0])
 
         # Changing bus between two values reports the change.
-        before = self.git("rev-parse", "HEAD").strip()
+        before = self.head()
         self.put(motor, MOTOR + "bus = \"rio\"\n")
         self.commit("bench: move bus")
         found = check_commissioning.check(before)
@@ -148,7 +284,7 @@ class CheckCommissioningTest(unittest.TestCase):
                       "\"Shooter\" to \"rio\"", found[0])
 
         # Removing bus falls back to default "rio" and still fails.
-        before = self.git("rev-parse", "HEAD").strip()
+        before = self.head()
         self.put(motor, MOTOR)
         self.commit("bench: remove bus")
         found = check_commissioning.check(before)
@@ -157,12 +293,12 @@ class CheckCommissioningTest(unittest.TestCase):
                       "\"rio\"", found[0])
 
         # A bus edit introduced during merge resolution is caught too.
-        before = self.git("rev-parse", "HEAD").strip()
+        before = self.head()
         self.branch_and_merge(
             lambda: self.put("bench/main_processor/configuration/side.toml",
                              "b = 2\n"),
             lambda: self.put(motor, MOTOR + "bus = \"canivore\"\n"))
-        merge = self.git("rev-parse", "HEAD").strip()[:12]
+        merge = self.head()[:12]
         found = check_commissioning.check(before)
         self.assertEqual(found, [
             f"{merge} {motor}: sets a CAN bus: motors.drive.bus = "
@@ -188,7 +324,7 @@ class CheckCommissioningTest(unittest.TestCase):
         )
         for line, expected in cases:
             with self.subTest(line=line):
-                self.git("reset", "--hard", self.base)
+                self.restart()
                 self.put(config, f"{line}\n")
                 self.commit("bench: unicode escape key")
                 found = check_commissioning.check(self.base)
@@ -200,10 +336,10 @@ class CheckCommissioningTest(unittest.TestCase):
             (r'"\u0062us" = "canivore"', "removes a CAN bus"),
         ):
             with self.subTest(remove=line):
-                self.git("reset", "--hard", self.base)
+                self.restart()
                 self.put(config, f"{line}\n")
                 self.commit("bench: seed", "Commissioned-By: A Person")
-                before = self.git("rev-parse", "HEAD").strip()
+                before = self.head()
                 self.put(config, "ok = 1\n")
                 self.commit("bench: remove escaped key")
                 found = check_commissioning.check(before)
@@ -251,7 +387,7 @@ class CheckCommissioningTest(unittest.TestCase):
             with self.subTest(root=root):
                 self.put(f"{root}/motor.toml", MOTOR)
                 self.commit("bench: add")
-                before = self.git("rev-parse", "HEAD").strip()
+                before = self.head()
                 self.put(f"{root}/motor.toml", MOTOR.replace("= 1", "= 7"))
                 self.commit("bench: renumber")
                 found = check_commissioning.check(before)
@@ -270,11 +406,11 @@ class CheckCommissioningTest(unittest.TestCase):
         """Commits side_edit on a branch and an unrelated change here, then
         merges the branch; resolve() edits the merge result before its
         commit. Returns the branch's commit."""
-        here = self.git("rev-parse", "--abbrev-ref", "HEAD").strip()
+        here = self.current_branch()
         self.git("checkout", "-q", "-b", "side")
         side_edit()
         self.commit("side: change")
-        side = self.git("rev-parse", "HEAD").strip()
+        side = self.head()
         self.git("checkout", "-q", here)
         self.put("bench/main_processor/configuration/notes.toml", "a = 1\n")
         self.commit("bench: notes")
@@ -292,7 +428,7 @@ class CheckCommissioningTest(unittest.TestCase):
             lambda: self.put("bench/main_processor/configuration/side.toml",
                              "b = 2\n"),
             lambda: self.put(motor, MOTOR.replace("= 1", "= 9")))
-        merge = self.git("rev-parse", "HEAD").strip()[:12]
+        merge = self.head()[:12]
         found = check_commissioning.check(self.base)
         self.assertEqual(found, [
             f"{merge} {motor}: changes a CAN id: motors.drive.can_id from "
@@ -313,7 +449,7 @@ class CheckCommissioningTest(unittest.TestCase):
         `old` forked; a merge of the two keeps `old`'s copy of the file.
         Returns (the person's commit, the merge, the config)."""
         motor = "bench/main_processor/configuration/subsystems/motor.toml"
-        here = self.git("rev-parse", "--abbrev-ref", "HEAD").strip()
+        here = self.current_branch()
         self.git("checkout", "-q", "-b", "old")
         self.put("bench/main_processor/configuration/side.toml", "b = 2\n")
         self.commit("old: unrelated")
@@ -321,7 +457,7 @@ class CheckCommissioningTest(unittest.TestCase):
         self.put(motor, MOTOR.replace("= 1", "= 5"))
         self.commit("bench: renumber at the robot",
                     "Commissioned-By: A Person")
-        person = self.git("rev-parse", "HEAD").strip()
+        person = self.head()
         if merge_main_into_branch:
             self.git("checkout", "-q", "old")
             self.git("merge", "-q", "--no-commit", here)
@@ -331,14 +467,14 @@ class CheckCommissioningTest(unittest.TestCase):
             self.git("merge", "-q", "--no-ff", "--no-commit", "old")
             self.git("checkout", "old", "--", motor)
         self.commit("merge")
-        return person, self.git("rev-parse", "HEAD").strip()[:12], motor
+        return person, self.head()[:12], motor
 
     # REQ-DEV-33, RULES.md 4: a merge that takes a branch's stale copy of a
     # config reverts a person's CAN id; the revert is the merge's change.
     def test_merge_reverting_a_commissioned_can_id_fails(self):
         for main_into_branch in (False, True):
             with self.subTest(merge_main_into_branch=main_into_branch):
-                self.setUp()
+                self.restart()
                 person, merge, motor = self.merge_keeps_the_old_id(
                     main_into_branch)
                 found = check_commissioning.check(person)
@@ -350,7 +486,7 @@ class CheckCommissioningTest(unittest.TestCase):
     # (a .gitattributes, which nothing else checks) does not hide a reverted id.
     def test_merge_attribute_does_not_hide_a_reverted_can_id(self):
         motor = "bench/main_processor/configuration/subsystems/motor.toml"
-        here = self.git("rev-parse", "--abbrev-ref", "HEAD").strip()
+        here = self.current_branch()
         self.git("checkout", "-q", "-b", "f")
         self.put(".gitattributes", "*.toml -merge\n")
         self.put(motor, MOTOR.replace("TalonFX", "Kraken"))
@@ -359,11 +495,10 @@ class CheckCommissioningTest(unittest.TestCase):
         self.put(motor, MOTOR.replace("= 1", "= 5"))
         self.commit("bench: renumber at the robot",
                     "Commissioned-By: A Person")
-        person = self.git("rev-parse", "HEAD").strip()
+        person = self.head()
         self.git("checkout", "-q", "f")
-        subprocess.run(["git", "merge", "-q", "--no-commit", here],
-                       cwd=self.repo, env=self.env, capture_output=True,
-                       check=False)  # Conflicts: the file merges as binary.
+        # Conflicts: the file merges as binary.
+        self.git("merge", "-q", "--no-commit", here, check=False)
         self.git("checkout", "--ours", "--", motor)
         self.commit("merge")
         found = check_commissioning.check(person)
@@ -374,17 +509,15 @@ class CheckCommissioningTest(unittest.TestCase):
     # changed the same CAN id requires human commissioning sign-off.
     def test_merge_conflict_on_can_id_fails(self):
         motor = "bench/main_processor/configuration/subsystems/motor.toml"
-        here = self.git("rev-parse", "--abbrev-ref", "HEAD").strip()
+        here = self.current_branch()
         self.git("checkout", "-q", "-b", "side")
         self.put(motor, MOTOR.replace("= 1", "= 6"))
         self.commit("side: renumber", "Commissioned-By: A Person")
         self.git("checkout", "-q", here)
         self.put(motor, MOTOR.replace("= 1", "= 5"))
         self.commit("main: renumber", "Commissioned-By: A Person")
-        person = self.git("rev-parse", "HEAD").strip()
-        subprocess.run(["git", "merge", "-q", "--no-commit", "side"],
-                       cwd=self.repo, env=self.env, capture_output=True,
-                       check=False)
+        person = self.head()
+        self.git("merge", "-q", "--no-commit", "side", check=False)
         self.put(motor, MOTOR.replace("= 1", "= 5"))
         self.commit("merge picking main")
         found = check_commissioning.check(person)
@@ -424,7 +557,7 @@ class CheckCommissioningTest(unittest.TestCase):
     # that changes a robot config is reported rather than skipped.
     def test_octopus_merge_changing_a_config_fails(self):
         motor = "bench/main_processor/configuration/subsystems/motor.toml"
-        here = self.git("rev-parse", "--abbrev-ref", "HEAD").strip()
+        here = self.current_branch()
         for name in ("a", "b"):
             self.git("checkout", "-q", "-b", name, here)
             self.put(f"bench/main_processor/configuration/{name}.toml",
@@ -434,11 +567,139 @@ class CheckCommissioningTest(unittest.TestCase):
         self.git("merge", "-q", "--no-ff", "--no-commit", "a", "b")
         self.put(motor, MOTOR.replace("= 1", "= 9"))
         self.commit("merge a and b")
-        merge = self.git("rev-parse", "HEAD").strip()[:12]
+        merge = self.head()[:12]
         found = check_commissioning.check(self.base)
         self.assertTrue(found, found)
         self.assertTrue(all(line.startswith(merge) for line in found), found)
         self.assertIn(motor, "\n".join(found))
+
+    def criss_cross(self, edit_a, edit_b):
+        """Branches `a` and `b` each commit a note, merge each other's first
+        commit (so they have two merge bases), then run edit_a on `a` and
+        edit_b on `b`; `b` is then merged into `a`. Returns the merge."""
+        directory = "bench/main_processor/configuration"
+        here = self.current_branch()
+        firsts = {}
+        for name in ("a", "b"):
+            self.git("checkout", "-q", "-b", name, here)
+            self.put(f"{directory}/{name}.toml", "x = 1\n")
+            self.commit(f"{name}: note")
+            firsts[name] = self.head()
+        for name, other in (("a", "b"), ("b", "a")):
+            self.git("checkout", "-q", name)
+            self.git("merge", "-q", "--no-ff", "-m", f"merge {other}",
+                     firsts[other])
+        edit_b()
+        self.git("checkout", "-q", "a")
+        edit_a()
+        self.assertEqual(
+            len(self.git("merge-base", "--all", "a", "b").splitlines()), 2)
+        self.git("merge", "-q", "--no-ff", "-m", "merge b", "b")
+        return self.head()[:12]
+
+    # REQ-DEV-33, RULES.md 4: a criss-cross merge (two merge bases) is
+    # compared with every parent, so a guarded key it takes from one side
+    # where the sides differ is the merge's own change, whichever side.
+    def test_criss_cross_merge_differing_from_a_parent_fails(self):
+        directory = "bench/main_processor/configuration"
+        robot = f"{directory}/robot.toml"
+        motor = f"{directory}/subsystems/motor.toml"
+
+        def commission():
+            self.put(robot, "[robot]\ncommissioned = true\n")
+            self.commit("a: commission at the robot",
+                        "Commissioned-By: A Person")
+
+        def renumber():
+            self.put(motor, MOTOR.replace("= 1", "= 5"))
+            self.commit("b: renumber at the robot",
+                        "Commissioned-By: A Person")
+
+        def unrelated(side):
+            def edit():
+                self.put(f"{directory}/{side}2.toml", "y = 2\n")
+                self.commit(f"{side}: unrelated")
+            return edit
+
+        # The first parent's commissioned = true, against the second's false.
+        merge = self.criss_cross(commission, unrelated("b"))
+        self.assertEqual(check_commissioning.check(self.base), [
+            f"{merge} {robot}: changes commissioned at robot.commissioned "
+            "from false to true"])
+
+        # The second parent's CAN id, against the first's.
+        self.restart()
+        merge = self.criss_cross(unrelated("a"), renumber)
+        self.assertEqual(check_commissioning.check(self.base), [
+            f"{merge} {motor}: changes a CAN id: motors.drive.can_id "
+            "from 1 to 5"])
+
+        # A config the sides changed outside its guarded keys passes.
+        self.restart()
+
+        def retype():
+            self.put(motor, MOTOR.replace("TalonFX", "Kraken"))
+            self.commit("a: retype")
+
+        self.criss_cross(retype, unrelated("b"))
+        self.assertEqual(check_commissioning.check(self.base), [])
+
+    # REQ-DEV-33, RULES.md 4: an unrelated-history merge (no merge base) is
+    # compared with every parent, so the configs it brings in are its own.
+    def test_unrelated_history_merge_bringing_in_a_config_fails(self):
+        directory = "bench/main_processor/configuration"
+        motor = f"{directory}/subsystems/motor.toml"
+        here = self.current_branch()
+
+        def merge_orphan(files):
+            """Merges a person's root commit holding this branch's files
+            with `files` written over them."""
+            self.git("checkout", "-q", "--orphan", "other")
+            for path, text in files.items():
+                self.put(path, text)
+            self.commit("other: root", "Commissioned-By: A Person")
+            self.git("checkout", "-q", here)
+            # An add/add conflict on motor.toml.
+            self.git("merge", "-q", "--no-ff", "--no-commit",
+                     "--allow-unrelated-histories", "other", check=False)
+            self.git("checkout", "other", "--", ".")
+            self.commit("merge other")
+            return self.head()[:12]
+
+        second = f"{directory}/second.toml"
+        merge = merge_orphan({second: "[robot]\ncommissioned = true\n"})
+        self.assertEqual(check_commissioning.check(self.base), [
+            f"{merge} {second}: sets commissioned = true at "
+            "robot.commissioned"])
+
+        self.restart()
+        merge = merge_orphan({motor: MOTOR.replace("= 1", "= 7")})
+        self.assertEqual(check_commissioning.check(self.base), [
+            f"{merge} {motor}: changes a CAN id: motors.drive.can_id "
+            "from 1 to 7"])
+
+        self.restart()
+        merge_orphan({f"{directory}/notes.toml": "x = 1\n"})
+        self.assertEqual(check_commissioning.check(self.base), [])
+
+    # REQ-DEV-33, RULES.md 4: parents of a two-parent merge that changed a
+    # CAN id to the same value did not change it differently, so the merge
+    # adds nothing; each parent's own commit is what is checked.
+    def test_merge_of_the_same_can_id_change_reports_only_the_parents(self):
+        motor = "bench/main_processor/configuration/subsystems/motor.toml"
+        here = self.current_branch()
+        self.git("checkout", "-q", "-b", "side")
+        self.put(motor, MOTOR.replace("= 1", "= 5"))
+        self.commit("side: renumber")
+        side = self.head()[:12]
+        self.git("checkout", "-q", here)
+        self.put(motor, "# same id\n" + MOTOR.replace("= 1", "= 5"))
+        self.commit("main: renumber")
+        main = self.head()[:12]
+        self.git("merge", "-q", "--no-ff", "-m", "merge side", "side")
+        found = check_commissioning.check(self.base)
+        self.assertEqual(sorted(line.split()[0] for line in found),
+                         sorted([side, main]), found)
 
     # REQ-DEV-33, RULES.md 4: examples carry placeholder ids.
     def test_example_config_passes(self):
@@ -463,11 +724,11 @@ class CheckCommissioningTest(unittest.TestCase):
         self.assertIn("subsystems.a.motors.lead.can_id", text, found)
 
         # Once present, editing bus or can_id on line 2 must also fail.
-        self.git("reset", "--hard", self.base)
+        self.restart()
         self.put(motor, body)
         self.commit("bench: seed multiline inline table",
                     "Commissioned-By: A Person")
-        before = self.git("rev-parse", "HEAD").strip()
+        before = self.head()
         self.put(motor, body.replace("can_id = 7", "can_id = 9"))
         self.commit("bench: edit line 2 can_id")
         found = check_commissioning.check(before)
@@ -483,7 +744,7 @@ class CheckCommissioningTest(unittest.TestCase):
             'lead = {note="""a"b""", bus = "Shooter", can_id = 8}',
         ):
             with self.subTest(line=line):
-                self.git("reset", "--hard", self.base)
+                self.restart()
                 self.put(config, f"[motors]\n{line}\n")
                 self.commit("bench: triple-quoted inline table")
                 found = check_commissioning.check(self.base)
@@ -508,7 +769,7 @@ class CheckCommissioningTest(unittest.TestCase):
                  '[subsystem]\nname = "motor"\ndefaults = "shared/d.toml"\n'
                  + MOTOR)
         self.commit("bench: seed manifest", "Commissioned-By: A Person")
-        seeded = self.git("rev-parse", "HEAD").strip()
+        seeded = self.head()
 
         cases = (
             ("change include", robot,
@@ -549,6 +810,154 @@ class CheckCommissioningTest(unittest.TestCase):
         self.commit("bench: add teleop defaults")
         self.assertEqual(check_commissioning.check(seeded), [])
 
+    # REQ-DEV-33, RULES.md 4: once a person's commit points a config at a
+    # file without the .toml suffix (which config load refuses), a later
+    # agent commit editing a CAN id or `commissioned` there still fails, and
+    # so does making it unparseable.
+    def test_pointed_at_file_of_any_extension_is_guarded(self):
+        directory = "bench/main_processor/configuration"
+        robot = f"{directory}/robot.toml"
+        conf = f"{directory}/subsystems/motor.conf"
+        inc = f"{directory}/base.inc"
+        self.put(robot, 'include = "base.inc"\n\n[[subsystems]]\n'
+                 'name = "motor"\npath = "subsystems/motor.conf"\n')
+        self.put(inc, ROBOT)
+        self.put(conf, '[subsystem]\nname = "motor"\n' + MOTOR)
+        self.commit("bench: point at .conf and .inc files",
+                    "Commissioned-By: A Person")
+        seeded = self.head()
+
+        cases = (
+            ("a CAN id in a .conf subsystem file", conf,
+             '[subsystem]\nname = "motor"\n' + MOTOR.replace("= 1", "= 4"),
+             "motor.conf: changes a CAN id: motors.drive.can_id from 1 to 4"),
+            ("commissioned in an included .inc", inc,
+             "[robot]\ncommissioned = true\n",
+             "base.inc: changes commissioned at robot.commissioned from "
+             "false to true"),
+            ("an unparseable .conf", conf, "can_id = = 4\n",
+             "motor.conf: invalid TOML"),
+        )
+        for label, target, content, expected in cases:
+            with self.subTest(case=label):
+                self.git("reset", "--hard", seeded)
+                self.put(target, content)
+                self.commit(f"bench: edit {label}")
+                found = check_commissioning.check(seeded)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(expected, found[0])
+
+    # REQ-DEV-33, RULES.md 4: the robot launches whatever its configs
+    # reach, so a file under an exempt directory that a robot config points
+    # at, directly, through another reached file or through a symlink, is a
+    # robot config: an edit to its CAN id fails, even one meant only for
+    # the example, and so does re-pointing a symlink on the way.
+    def test_exempt_file_a_robot_config_points_at_is_guarded(self):
+        robot = "bench/main_processor/configuration/robot.toml"
+        up = "../../../examples/"
+        motor = "examples/robot/subsystems/motor.toml"
+        hop = "examples/robot/subsystems/hop.toml"
+        cases = (
+            ("one hop", "robot/subsystems/motor.toml", {}, ()),
+            ("two hops", "robot/subsystems/hop.toml",
+             {hop: '[subsystem]\nname = "motor"\ndefaults = "motor.toml"\n'},
+             ()),
+            ("a file symlink", "robot/subsystems/link.toml", {},
+             (("examples/robot/subsystems/link.toml", "motor.toml"),)),
+            ("a directory symlink", "linked/subsystems/motor.toml", {},
+             (("examples/linked", "robot"),)),
+        )
+        for label, pointer, files, links in cases:
+            with self.subTest(case=label):
+                self.restart()
+                self.put(robot, ROBOT + '\n[[subsystems]]\nname = "motor"\n'
+                         f'path = "{up}{pointer}"\n')
+                for path, text in files.items():
+                    self.put(path, text)
+                for link, target in links:
+                    os.symlink(target, os.path.join(self.repo, link))
+                self.commit("bench: use the example motor",
+                            "Commissioned-By: A Person")
+                seeded = self.head()
+                self.put(motor, MOTOR.replace("= 1", "= 4"))
+                self.commit("examples: renumber")
+                found = check_commissioning.check(seeded)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(f"{motor}: changes a CAN id: motors.drive.can_id"
+                              " from 1 to 4", found[0])
+                for link, _ in links:
+                    self.git("reset", "-q", "--hard", seeded)
+                    os.remove(os.path.join(self.repo, link))
+                    os.symlink("elsewhere", os.path.join(self.repo, link))
+                    self.commit("examples: re-point the link")
+                    found = check_commissioning.check(seeded)
+                    self.assertTrue(found)
+                    for line in found:
+                        self.assertIn(f"{link}: non-regular file mode 120000",
+                                      line)
+
+        # The pointer and the edit in one push, without a trailer: each
+        # commit fails, the edit whether it comes with the pointer or after.
+        for together in (True, False):
+            with self.subTest(pointer_with_the_edit=together):
+                self.restart()
+                self.put(robot, ROBOT + '\n[[subsystems]]\nname = "motor"\n'
+                         f'path = "{up}robot/subsystems/motor.toml"\n')
+                if not together:
+                    self.commit("bench: use the example motor")
+                self.put(motor, MOTOR.replace("= 1", "= 4"))
+                self.commit("examples: renumber")
+                found = check_commissioning.check(self.base)
+                self.assertEqual(len(found), 2, found)
+                self.assertIn(f"{robot}: sets a subsystem config pointer",
+                              "\n".join(found))
+                self.assertIn(f"{motor}: changes a CAN id", "\n".join(found))
+
+    # REQ-DEV-33, RULES.md 4: a config the launcher opens through a symlink
+    # (a `robot.toml` file symlink, or a directory symlink whose `*.toml`
+    # files are configs by their linked path) is the file it leads to: once
+    # a person committed the link, an edit to that file, whatever its name
+    # and wherever it lies, still fails.
+    def test_file_a_symlinked_config_leads_to_is_guarded(self):
+        cases = (
+            ("a robot.toml file symlink",
+             (("bench/main_processor/configuration/live.toml",
+               "../../../secret/robot.real"),),
+             "secret/robot.real", ROBOT),
+            ("a directory symlink to an example",
+             (("bench/main_processor/live", "../../examples/robot"),),
+             "examples/robot/subsystems/motor.toml", MOTOR),
+            ("a directory symlink through another",
+             (("bench/main_processor/live", "../../examples/hop"),
+              ("examples/hop", "robot")),
+             "examples/robot/robot.toml", ROBOT),
+        )
+        for label, links, target, text in cases:
+            with self.subTest(case=label):
+                self.restart()
+                self.put("secret/robot.real", ROBOT)
+                for link, to in links:
+                    full = os.path.join(self.repo, link)
+                    os.makedirs(os.path.dirname(full), exist_ok=True)
+                    os.symlink(to, full)
+                self.commit("bench: link the config", "Commissioned-By: A")
+                seeded = self.head()
+                self.put(target, text.replace("= false", "= true")
+                         .replace("= 1", "= 4"))
+                self.commit("bench: edit the linked config")
+                found = check_commissioning.check(seeded)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(f" {target}: changes", found[0])
+
+    # REQ-DEV-33: a file no config points at is not a config, whatever it
+    # says, so notes and scripts beside a config may mention CAN ids.
+    def test_file_no_config_points_at_passes(self):
+        directory = "bench/main_processor/configuration"
+        self.put(f"{directory}/NOTES.md", "Set can_id = 3 at the robot.\n")
+        self.put(f"{directory}/spare.conf", "commissioned = true\ncan_id = 3\n")
+        self.commit("bench: notes")
+        self.assertEqual(check_commissioning.check(self.base), [])
+
     # REQ-DEV-33, RULES.md 4: swapping two device table headers remaps physical
     # CAN ids/buses without touching any can_id or bus line.
     def test_swapping_device_table_headers_fails(self):
@@ -565,7 +974,7 @@ class CheckCommissioningTest(unittest.TestCase):
         )
         self.put(config, original)
         self.commit("bench: seed two motors", "Commissioned-By: A Person")
-        seeded = self.git("rev-parse", "HEAD").strip()
+        seeded = self.head()
 
         swapped = (
             "[subsystems.a.motors.follower]\n"
@@ -587,7 +996,7 @@ class CheckCommissioningTest(unittest.TestCase):
                       found)
 
         # Same can_id on different buses (explicit vs default) swapped fails too.
-        self.git("reset", "--hard", self.base)
+        self.restart()
         bus_orig = (
             "[subsystems.a.motors.lead]\n"
             'type = "TalonFX"\n'
@@ -599,7 +1008,7 @@ class CheckCommissioningTest(unittest.TestCase):
         )
         self.put(config, bus_orig)
         self.commit("bench: seed two buses", "Commissioned-By: A Person")
-        seeded_bus = self.git("rev-parse", "HEAD").strip()
+        seeded_bus = self.head()
         bus_swap = (
             "[subsystems.a.motors.follower]\n"
             'type = "TalonFX"\n'
@@ -629,7 +1038,7 @@ class CheckCommissioningTest(unittest.TestCase):
             ("invalid utf-8", b"\xff\xfe[robot]\n"),
         ):
             with self.subTest(case=label):
-                self.git("reset", "--hard", self.base)
+                self.restart()
                 full = os.path.join(self.repo, config)
                 with open(full, "wb") as f:
                     f.write(raw)
@@ -640,7 +1049,7 @@ class CheckCommissioningTest(unittest.TestCase):
                 self.assertIn("invalid TOML", found[0])
 
         # Symlinked .toml fails closed (could point to an exempt directory).
-        self.git("reset", "--hard", self.base)
+        self.restart()
         link = os.path.join(self.repo,
                             "bench/main_processor/configuration/link.toml")
         os.symlink("../../../examples/robot/robot.toml", link)
@@ -650,7 +1059,7 @@ class CheckCommissioningTest(unittest.TestCase):
         self.assertIn("non-regular file mode 120000", found[0])
 
         # Invalid TOML under an exempt directory still passes.
-        self.git("reset", "--hard", self.base)
+        self.restart()
         self.put("examples/robot/robot.toml", "[broken\n")
         self.commit("examples: broken")
         self.assertEqual(check_commissioning.check(self.base), [])
@@ -668,7 +1077,7 @@ class CheckCommissioningTest(unittest.TestCase):
             "FIXTURES/robot/Config.TOML",
         ):
             with self.subTest(path=rel):
-                self.git("reset", "--hard", self.base)
+                self.restart()
                 self.put(rel, "[robot]\ncommissioned = true\n")
                 self.commit(f"bench: add {rel}")
                 found = check_commissioning.check(self.base)
@@ -677,10 +1086,10 @@ class CheckCommissioningTest(unittest.TestCase):
 
         # Verify uppercase EXAMPLES/ is not exempted (remove lowercase
         # examples/ first so macOS APFS creates a real uppercase directory).
-        self.git("reset", "--hard", self.base)
+        self.restart()
         self.git("rm", "-rq", "examples")
         self.commit("remove lowercase examples fixture")
-        no_examples_base = self.git("rev-parse", "HEAD").strip()
+        no_examples_base = self.head()
         upper_ex = "EXAMPLES/robot/extra.toml"
         self.put(upper_ex, "[robot]\ncommissioned = true\n")
         self.commit(f"bench: add {upper_ex}")
@@ -689,12 +1098,12 @@ class CheckCommissioningTest(unittest.TestCase):
         self.assertIn(f" {upper_ex}: sets commissioned = true", found[0])
 
         # Editing a CAN id in a mixed-case .Toml file fails too.
-        self.git("reset", "--hard", self.base)
+        self.restart()
         mixed = "bench/main_processor/configuration/subsystems/Drive.Toml"
         self.put(mixed, MOTOR)
         self.commit("bench: seed mixed-case config",
                     "Commissioned-By: A Person")
-        seeded = self.git("rev-parse", "HEAD").strip()
+        seeded = self.head()
         self.put(mixed, MOTOR.replace("= 1", "= 9"))
         self.commit("bench: edit mixed-case can_id")
         found = check_commissioning.check(seeded)
@@ -703,7 +1112,7 @@ class CheckCommissioningTest(unittest.TestCase):
                       "from 1 to 9", found[0])
 
         # Exact-case exempt directory with uppercase .TOML still passes.
-        self.git("reset", "--hard", self.base)
+        self.restart()
         self.put("examples/robot/EXTRA.TOML", "[robot]\ncommissioned = true\n")
         self.commit("examples: uppercase config")
         self.assertEqual(check_commissioning.check(self.base), [])
@@ -723,11 +1132,12 @@ class CheckCommissioningTest(unittest.TestCase):
 
         # Replacing a non-exempt symlink with a regular non-TOML file fails
         # closed on the parent symlink without parsing the regular file as TOML.
-        self.git("reset", "--hard", self.base)
+        self.restart()
+        link_full = os.path.join(self.repo, link_rel)
         os.makedirs(os.path.dirname(link_full), exist_ok=True)
         os.symlink("../examples/robot/subsystems", link_full)
         self.commit("robot: seed symlink", "Commissioned-By: A Person")
-        seeded = self.git("rev-parse", "HEAD").strip()
+        seeded = self.head()
         os.unlink(link_full)
         self.put(link_rel, "not valid toml = = =\n")
         self.commit("robot: replace symlink with regular file")
@@ -737,7 +1147,7 @@ class CheckCommissioningTest(unittest.TestCase):
                       found[0])
 
         # Introducing a non-exempt directory symlink in a merge fails closed.
-        self.git("reset", "--hard", self.base)
+        self.restart()
 
         def add_merge_symlink():
             target = os.path.join(self.repo, "robot/subsystems")
@@ -748,13 +1158,13 @@ class CheckCommissioningTest(unittest.TestCase):
             lambda: self.put("bench/main_processor/configuration/side.toml",
                              "b = 2\n"),
             add_merge_symlink)
-        merge = self.git("rev-parse", "HEAD").strip()[:12]
+        merge = self.head()[:12]
         found = check_commissioning.check(self.base)
         self.assertEqual(found, [
             f"{merge} robot/subsystems: non-regular file mode 120000"], found)
 
         # A directory symlink under an exempt directory still passes.
-        self.git("reset", "--hard", self.base)
+        self.restart()
         exempt_link = os.path.join(self.repo, "examples/robot/subsystems_link")
         os.symlink("subsystems", exempt_link)
         self.commit("examples: symlink inside exempt dir")
@@ -772,18 +1182,18 @@ class CheckCommissioningTest(unittest.TestCase):
         self.git("checkout", "-q", "-b", "branch_a", self.base)
         self.put(motor, MOTOR.replace("= 1", "= 2"))
         self.commit("a: change motor id")
-        commit_a = self.git("rev-parse", "HEAD").strip()
+        commit_a = self.head()
 
         self.git("checkout", "-q", "-b", "branch_b", self.base)
         self.put(aux, "[motors.aux]\ntype = \"TalonFX\"\ncan_id = 3\n")
         self.commit("b: add aux id")
-        commit_b = self.git("rev-parse", "HEAD").strip()
+        commit_b = self.head()
 
         # Criss-cross merges: base_tip merges B into A; head_branch merges A
         # into B. Both A and B are merge bases of base_tip and head_branch.
         self.git("checkout", "-q", "-b", "base_branch", commit_a)
         self.git("merge", "-q", "--no-ff", "-m", "merge b into a", commit_b)
-        base_tip = self.git("rev-parse", "HEAD").strip()
+        base_tip = self.head()
 
         self.git("checkout", "-q", "-b", "head_branch", commit_b)
         self.git("merge", "-q", "--no-ff", "-m", "merge a into b", commit_a)
@@ -799,7 +1209,7 @@ class CheckCommissioningTest(unittest.TestCase):
         # still caught (and only that commit).
         self.put(motor, MOTOR.replace("= 1", "= 9"))
         self.commit("bench: renumber after criss-cross")
-        head_tip = self.git("rev-parse", "HEAD").strip()[:12]
+        head_tip = self.head()[:12]
         found = check_commissioning.check(base_tip)
         self.assertEqual(len(found), 1, found)
         self.assertTrue(found[0].startswith(head_tip), found)
@@ -816,7 +1226,7 @@ class CheckCommissioningTest(unittest.TestCase):
             ["git", "commit-tree", tree, "-p", self.base],
             input=b"bench: non-utf8 \xff\xfe message\n",
             cwd=self.repo,
-            env=self.env,
+            env=ENV,
             capture_output=True,
             check=True,
         )
@@ -825,6 +1235,179 @@ class CheckCommissioningTest(unittest.TestCase):
         found = check_commissioning.check(self.base)
         self.assertEqual(len(found), 1, found)
         self.assertIn("from 1 to 8", found[0])
+
+    def push(self, remote, rev, branch):
+        """Leaves the remote-tracking `<remote>/<branch>` at rev, as a push
+        of rev to `branch` of `remote` (added on first use) does; the
+        checker reads only that ref, so no remote repository is made."""
+        if remote not in self.git("remote").split():
+            self.git("remote", "add", remote, os.path.join(scratch(), remote))
+        self.git("update-ref", f"refs/remotes/{remote}/{branch}", rev)
+
+    # REQ-DEV-33, RULES.md 4: --unpushed excuses only what an origin branch
+    # holds. A commit only a peer's remote holds (one named like origin
+    # included), or a local or peer upstream, has met no CI, so it is
+    # judged: on a branch, detached, or brought in by a merge.
+    def test_unpushed_judges_a_commit_only_a_peer_remote_holds(self):
+        self.push("origin", self.base, "main")
+        self.edit_configs("bench/main_processor/configuration")
+        self.commit("bench: tidy the config")
+        peer_only = self.head()
+        for remote in ("mac", "origin2", "origin-peer"):
+            self.push(remote, peer_only, "main")
+        self.git("branch", "-q", "local", peer_only)
+        for upstream in ("mac/main", "local"):
+            self.git("branch", "-q", f"--set-upstream-to={upstream}")
+            found = check_commissioning.check()
+            self.assertEqual(len(found), 2, (upstream, found))
+        self.git("checkout", "-q", "--detach")
+        self.assertEqual(len(check_commissioning.check()), 2)
+
+        self.git("checkout", "-q", "-b", "merging", self.base)
+        self.put("README.md", "note\n")
+        self.commit("docs: note")
+        self.git("merge", "-q", "--no-ff", "-m", "merge the peer's", peer_only)
+        found = check_commissioning.check()
+        self.assertEqual([f[:12] for f in found], [peer_only[:12]] * 2, found)
+
+        # Once a branch of origin holds it, origin's CI has it.
+        self.push("origin", peer_only, "feature/tidy")
+        self.assertEqual(check_commissioning.check(), [])
+
+    # REQ-DEV-33, RULES.md 4: with no branch of a remote named origin,
+    # nothing shows which commits are new, and --unpushed fails closed.
+    def test_unpushed_without_an_origin_branch_fails_closed(self):
+        def refused():
+            with self.assertRaisesRegex(check_commissioning.CannotCheck,
+                                        "no remote-tracking branch of origin"):
+                check_commissioning.check()
+
+        refused()
+        self.push("mac", "HEAD", "main")
+        refused()
+        self.push("origin", "HEAD", "main")
+        self.assertEqual(check_commissioning.check(), [])
+        self.git("remote", "rename", "origin", "github")
+        refused()
+        self.git("remote", "add", "origin", "/nonexistent")
+        refused()
+
+
+TELEOP = '[subsystem]\nname = "teleop"\nnode = "@talos//talOS/teleop:node"\n'
+INTAKE = '[subsystem]\nname = "intake"\n' + MOTOR.replace("drive", "intake")
+REPOSITORY_ROBOT = """\
+[robot]
+name = "my_robot"
+commissioned = false
+
+[[subsystems]]
+name = "teleop"
+path = "subsystems/teleop.toml"
+
+[[subsystems]]
+name = "intake"
+path = "subsystems/intake.toml"
+defaults = "fixtures/motor_defaults.toml"
+"""
+REPOSITORY_SIM = 'include = "robot.inc"\n\n[simulation]\nphysics = true\n'
+
+
+class RobotRepositoryTest(ScratchRepository):
+    """A robot repository made by `new_robot --standalone` runs this check
+    as `bazel run @talos//tools:check_commissioning -- --base origin/main`
+    (its prepush.sh): from Bazel's runfiles directory, on the repository
+    `BUILD_WORKSPACE_DIRECTORY` names, whose configs lie at its root."""
+
+    def populate(self):
+        CheckCommissioningTest.populate(self)
+        # The scratch repository becomes the robot's: its configs at the
+        # root, robot_sim.toml including robot.toml through a file of
+        # another name, and a defaults file under an exempt directory.
+        self.git("rm", "-rq", ".")
+        self.put("robot.toml", REPOSITORY_ROBOT)
+        self.put("robot.inc", REPOSITORY_ROBOT)
+        self.put("robot_sim.toml", REPOSITORY_SIM)
+        self.put("subsystems/teleop.toml", TELEOP)
+        self.put("subsystems/intake.toml", INTAKE)
+        self.put("fixtures/motor_defaults.toml", "[motors.intake]\nbus = \"rio\"\n")
+        self.put("README.md", "# my_robot\n")
+        self.commit("my_robot: from new_robot --standalone",
+                    "Commissioned-By: A Person")
+        origin = scratch()
+        self.git("init", "-q", "--bare", origin)
+        self.git("remote", "add", "origin", origin)
+        self.git("push", "-q", "origin", "HEAD:refs/heads/main")
+        self.git("fetch", "-q", "origin")
+
+    def restart(self):
+        super().restart()
+        # Bazel runs the tool in its runfiles directory, in no git work tree.
+        os.chdir(scratch())
+
+    def run_step(self):
+        """(exit status, output) of the step a robot repository runs."""
+        out = io.StringIO()
+        with mock.patch.dict(os.environ,
+                             {"BUILD_WORKSPACE_DIRECTORY": self.repo}), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
+            status = check_commissioning.main(["--base", "origin/main"])
+        return status, out.getvalue()
+
+    # REQ-DEV-33, RULES.md 4: a robot repository's own configs are judged,
+    # whatever the file, directory or spelling, and an unchanged one passes.
+    def test_robot_repository_commits_are_judged_at_its_root(self):
+        cases = (
+            ("README.md", "# my_robot, at the robot\n", None),
+            ("robot.toml",
+             REPOSITORY_ROBOT.replace("commissioned = false",
+                                      "commissioned=true"),
+             "robot.toml: changes commissioned at robot.commissioned from "
+             "false to true"),
+            ("subsystems/intake.toml", INTAKE.replace("= 1", "= 7"),
+             "subsystems/intake.toml: changes a CAN id: "
+             "motors.intake.can_id from 1 to 7"),
+            ("robot_sim.toml", REPOSITORY_SIM + "\n[robot]\ncommissioned = true\n",
+             "robot_sim.toml: sets commissioned = true at robot.commissioned"),
+            ("robot.inc",
+             REPOSITORY_ROBOT.replace("commissioned = false",
+                                      "commissioned = true"),
+             "robot.inc: changes commissioned at robot.commissioned"),
+            ("fixtures/motor_defaults.toml", "[motors.intake]\nbus = \"can1\"\n",
+             "fixtures/motor_defaults.toml: changes a CAN bus: "
+             "motors.intake.bus from \"rio\" to \"can1\""),
+            ("practice/robot.toml", "[robot]\ncommissioned = true\n",
+             "practice/robot.toml: sets commissioned = true"),
+        )
+        for path, text, finding in cases:
+            with self.subTest(path=path):
+                self.restart()
+                self.put(path, text)
+                self.commit("my_robot: edit")
+                status, out = self.run_step()
+                if finding is None:
+                    self.assertEqual((status, out), (0, ""))
+                else:
+                    self.assertEqual(status, 1, out)
+                    self.assertIn(finding, out)
+
+        # A config moved to another directory leaves and arrives judged.
+        self.restart()
+        os.makedirs(os.path.join(self.repo, "main_processor"))
+        self.git("mv", "subsystems/intake.toml",
+                 "main_processor/intake.toml")
+        self.commit("my_robot: move the intake")
+        status, out = self.run_step()
+        self.assertEqual(status, 1, out)
+        self.assertIn("subsystems/intake.toml: removes a CAN id", out)
+        self.assertIn("main_processor/intake.toml: sets a CAN id", out)
+
+    # REQ-DEV-33, RULES.md 4: with no origin/main nothing shows which
+    # commits are new, and the step fails closed.
+    def test_robot_repository_without_origin_fails_closed(self):
+        self.git("remote", "remove", "origin")
+        status, out = self.run_step()
+        self.assertEqual(status, 2, out)
+        self.assertIn("origin/main", out)
 
 
 if __name__ == "__main__":

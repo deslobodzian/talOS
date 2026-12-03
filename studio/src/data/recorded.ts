@@ -24,6 +24,8 @@ import type {DeclaredGraph} from '../system';
 import {
   alertText,
   compareAlerts,
+  matchBegins,
+  newMatchState,
   type AlertLatch,
   type LatchedAlert
 } from './alerts';
@@ -1000,23 +1002,53 @@ export function timelineEvents(bounds: ReviewBounds, timeline: ReviewTimeline): 
   return out;
 }
 
+// The start of the match the playhead is in, by live Studio's rule
+// (alerts.ts matchBegins) over timeline.json's modes in time order; null
+// before the first. The timeline carries no FMS match number, so every
+// reading is unkeyed: a keyed match begins at its enable here, not where its
+// number changed.
+function timelineMatchStart(timeline: ReviewTimeline, playhead: bigint): bigint|null {
+  const state = newMatchState();
+  let matchStart: bigint|null = null;
+  for (const m of timeline.modes) {
+    const start = BigInt(m.start_ns);
+    if (start > playhead) break;
+    const enabled = m.mode === 'auto' || m.mode === 'teleop' || m.mode === 'test';
+    if (matchBegins(state, {enabled, autonomous: m.mode === 'auto',
+                            teleop: m.mode === 'teleop', key: null}))
+      matchStart = start;
+  }
+  return matchStart;
+}
+
+// The latch at the playhead, as live Studio's AlertTracker would hold it:
+// every alert raised since the current match began, one already active when
+// it began counting as raised then; before the first match, every alert
+// since the session began (REQ-OPS-37).
 export function timelineAlertLatch(bounds: ReviewBounds, timeline: ReviewTimeline,
                                    playhead: bigint): AlertLatch {
   const sessionEnd = BigInt(bounds.end_ns);
+  const matchStart = timelineMatchStart(timeline, playhead);
+  const activeAt = (a: ReviewAlertInterval, t: bigint) => {
+    const start = BigInt(a.start_ns), end = BigInt(a.end_ns);
+    return start <= t && (t < end || (alertActiveAtEnd(a, sessionEnd) && t <= end));
+  };
   const byChannel = new Map<string, LatchedAlert>();
   for (const a of timeline.alerts) {
     const start = BigInt(a.start_ns);
     if (start > playhead) continue;
-    const end = BigInt(a.end_ns);
-    const activeAtPlayhead =
-        (start <= playhead && playhead < end) ||
-        (alertActiveAtEnd(a, sessionEnd) && start <= playhead && playhead <= end);
+    let raised = a.start_ns;
+    if (matchStart !== null && start < matchStart) {
+      if (!activeAt(a, matchStart)) continue;
+      raised = matchStart.toString();
+    }
+    const activeAtPlayhead = activeAt(a, playhead);
     const level = TIMELINE_TO_ALERT_LEVEL[a.level];
     const existing = byChannel.get(a.channel);
     if (existing) {
       existing.count++;
-      if (start < BigInt(existing.first_ns)) existing.first_ns = a.start_ns;
-      if (start > BigInt(existing.last_ns)) existing.last_ns = a.start_ns;
+      if (BigInt(raised) < BigInt(existing.first_ns)) existing.first_ns = raised;
+      if (BigInt(raised) > BigInt(existing.last_ns)) existing.last_ns = raised;
       existing.active = existing.active || activeAtPlayhead;
     } else {
       byChannel.set(a.channel, {
@@ -1024,15 +1056,15 @@ export function timelineAlertLatch(bounds: ReviewBounds, timeline: ReviewTimelin
         level,
         owner: a.channel.slice(0, Math.max(0, a.channel.indexOf('/'))),
         text: alertText(a.channel, level),
-        first_ns: a.start_ns,
-        last_ns: a.start_ns,
+        first_ns: raised,
+        last_ns: raised,
         count: 1,
         active: activeAtPlayhead
       });
     }
   }
   return {
-    matchStart_ns: bounds.start_ns,
+    matchStart_ns: matchStart === null ? null : matchStart.toString(),
     matchKey: null,
     alerts: [...byChannel.values()].sort(compareAlerts)
   };

@@ -183,7 +183,7 @@ test('a node card tells a node held back by the target gate from an idle one',
      });
 
 
-// REQ-OPS-18, TODO.md RT-7: a node whose wakes were lost, or a bridge that
+// REQ-OPS-18, REQ-OPS-43: a node whose wakes were lost, or a bridge that
 // skipped requests, says so on its card; a healthy node, or one from a
 // bridge that predates the counters, shows nothing.
 test('a node card shows lost wakes and skipped requests only when nonzero', () => {

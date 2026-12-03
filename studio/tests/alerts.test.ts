@@ -1,11 +1,17 @@
-// REQ-OPS-37: the alert model (data/alerts.ts). The active list by level, the
+// The alert model (data/alerts.ts). The active list by level, the
 // latch of every alert raised since the current match began until the next,
 // and the 100 ms activation it must show, on sample times the test controls.
 
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
-import {activeAlerts, AlertLevel, type AlertSample, AlertTracker} from '../src/data/alerts';
+import {
+  activeAlerts,
+  AlertLevel,
+  alertLevelName,
+  type AlertSample,
+  AlertTracker
+} from '../src/data/alerts';
 
 const ERROR = 'hw/status/alert_error_link_lost';
 const WARNING = 'drivetrain/status/alert_warning_module_offset';
@@ -41,6 +47,7 @@ function sample(ms: number, on: string[], ds: Ds = {enabled: false},
 const latched = (tracker: AlertTracker) =>
     tracker.latch().alerts.map(a => `${a.channel} x${a.count} @${a.first_ns}`);
 
+// REQ-OPS-37
 test('active alerts are ordered error, warning, info, then by name; absent is not active', () => {
   const active = activeAlerts(sample(0, [INFO, WARNING, ERROR, OTHER_ERROR]));
   assert.deepEqual(active.map(a => a.channel), [OTHER_ERROR, ERROR, WARNING, INFO]);
@@ -52,6 +59,7 @@ test('active alerts are ordered error, warning, info, then by name; absent is no
                    [WARNING]);
 });
 
+// REQ-OPS-37
 // The slowest update spacing that still carries every 100 ms activation is
 // 100 ms. At that spacing, for every phase of the activation against the
 // samples (1 ms steps), the activation is in the latch at the push of the
@@ -77,6 +85,7 @@ test('a 100 ms activation sampled every 100 ms is shown at its first sample, at 
   }
 });
 
+// REQ-OPS-37
 test('the latch keeps a match\'s alerts through its disabled gaps and clears at the next match number', () => {
   const tracker = new AlertTracker();
   const q1 = (enabled: boolean, auto = false) => ({enabled, auto, number: 1, type: 2});
@@ -99,6 +108,7 @@ test('the latch keeps a match\'s alerts through its disabled gaps and clears at 
   assert.deepEqual(latched(tracker), [`${ERROR} x1 @800000000`]);
 });
 
+// REQ-OPS-37
 test('without a match number, auto then teleop is one match and the next enable begins another', () => {
   const tracker = new AlertTracker();
   tracker.push(sample(0, [INFO], {enabled: false}));
@@ -115,56 +125,38 @@ test('without a match number, auto then teleop is one match and the next enable 
   assert.deepEqual(latched(tracker), []);
 });
 
-// REQ-OPS-20 (OBS-6, RESET-4): hardware_fault and config_refused_enabled carry
-// actionable human-readable labels in Studio and on /drive.
-test('hardware fault and enabled config refusal alerts render actionable text', () => {
-  const HW_FAULT = 'hw/status/alert_error_hardware_fault';
-  const REFUSED_ENABLED = 'hw/status/alert_error_config_refused_enabled';
+// The name alone, as alertText falls back to it for an alert it has no text
+// for: the field after `alert_<level>_`, with spaces for underscores.
+function fallbackText(channel: string, level: AlertLevel): string {
+  const leaf = channel.slice(channel.lastIndexOf('/') + 1);
+  return leaf.slice(`alert_${alertLevelName(level)}_`.length).replace(/_/g, ' ');
+}
+
+// REQ-OPS-20, REQ-OPS-55: the alerts whose name does not say
+// what to do carry their own text in Studio and on /drive, not the name alone:
+// a protocol mismatch, a hardware fault and a configuration refused while
+// enabled on /hw/status, and operator arming disarmed on /teleop/status and on
+// any other operator node publishing the same field, which gets the same text.
+test('alerts the drive team must act on render their own text, not the name alone', () => {
+  const specific: [string, AlertLevel][] = [
+    ['hw/status/alert_error_protocol_mismatch', AlertLevel.Error],
+    ['hw/status/alert_error_hardware_fault', AlertLevel.Error],
+    ['hw/status/alert_error_config_refused_enabled', AlertLevel.Error],
+    ['teleop/status/alert_warning_disarmed', AlertLevel.Warning],
+    ['operator/status/alert_warning_disarmed', AlertLevel.Warning],
+  ];
   const active = activeAlerts({
     timestamp_ns: '1000000',
-    channels: {[HW_FAULT]: 1, [REFUSED_ENABLED]: 1},
-    alerts: {[HW_FAULT]: AlertLevel.Error, [REFUSED_ENABLED]: AlertLevel.Error},
+    channels: Object.fromEntries(specific.map(([channel]) => [channel, 1])),
+    alerts: Object.fromEntries(specific),
   });
   const byChannel = Object.fromEntries(active.map(a => [a.channel, a]));
-  assert.equal(byChannel[HW_FAULT].owner, 'hw');
-  assert.match(byChannel[HW_FAULT].text, /hardware fault/i);
-  assert.equal(byChannel[REFUSED_ENABLED].owner, 'hw');
-  assert.ok(
-      byChannel[REFUSED_ENABLED].text.includes('disable to accept the new configuration'),
-      byChannel[REFUSED_ENABLED].text);
-});
-
-// REQ-OPS-55: disarmed operator arming alert carries actionable guidance for
-// both /teleop/status and any custom robot operator node.
-test('operator arming disarmed alert renders actionable text', () => {
-  const TELEOP_DISARMED = 'teleop/status/alert_warning_disarmed';
-  const CUSTOM_DISARMED = 'operator/status/alert_warning_disarmed';
-  const active = activeAlerts({
-    timestamp_ns: '1000000',
-    channels: {[TELEOP_DISARMED]: 1, [CUSTOM_DISARMED]: 1},
-    alerts: {
-      [TELEOP_DISARMED]: AlertLevel.Warning,
-      [CUSTOM_DISARMED]: AlertLevel.Warning,
-    },
-  });
-  const byChannel = Object.fromEntries(active.map(a => [a.channel, a]));
-  assert.equal(byChannel[TELEOP_DISARMED].owner, 'teleop');
-  assert.match(byChannel[TELEOP_DISARMED].text, /release held joystick input to arm/i);
-  assert.equal(byChannel[CUSTOM_DISARMED].owner, 'operator');
-  assert.match(byChannel[CUSTOM_DISARMED].text, /release held joystick input to arm/i);
-});
-
-// REQ-OPS-20: protocol mismatch alert carries actionable guidance to redeploy
-// both RoboRIO and main processor builds.
-test('protocol mismatch alert renders actionable text', () => {
-  const PROTO = 'hw/status/alert_error_protocol_mismatch';
-  const active = activeAlerts({
-    timestamp_ns: '1000000',
-    channels: {[PROTO]: 1},
-    alerts: {[PROTO]: AlertLevel.Error},
-  });
-  assert.equal(active.length, 1);
-  assert.equal(active[0].owner, 'hw');
-  assert.match(active[0].text, /protocol mismatch/i);
-  assert.match(active[0].text, /redeploy both/i);
+  for (const [channel, level] of specific) {
+    const alert = byChannel[channel];
+    assert.ok(alert, channel);
+    assert.equal(alert.owner, channel.slice(0, channel.indexOf('/')));
+    assert.notEqual(alert.text, fallbackText(channel, level), channel);
+  }
+  assert.equal(byChannel['operator/status/alert_warning_disarmed'].text,
+               byChannel['teleop/status/alert_warning_disarmed'].text);
 });

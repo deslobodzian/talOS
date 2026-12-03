@@ -14,7 +14,6 @@
 
 #include "ConfigStore.h"
 #include "DriverStationReader.h"
-#include "DriverStationSampler.h"
 #include "LoopConsole.h"
 #include "LoopSchedule.h"
 #include "PhoenixBackend.h"
@@ -22,6 +21,7 @@
 #include "RobotSafety.h"
 #include "SocketLinkTick.h"
 #include "SocketRetry.h"
+#include "driver_station/sampler.h"
 
 #ifdef __linux__
 #include <time.h>
@@ -62,12 +62,6 @@ constexpr const char* kConfigPath = "/home/lvuser/talos_config.bin";
 #else
 constexpr const char* kConfigPath = "talos_config.bin";
 #endif
-
-// RioLog kMessage index (rate-limit key) of this file's persistence report;
-// 1, 3 to 6 and 14 are SocketLinkTick.h's, 0, 7, 8, 13 and 16 to 31 are
-// PhoenixBackend's (configure failure, CAN bus status, CAN bus reader, restore
-// failure, licence refusals), and 9 to 12 are LoopConsole's.
-constexpr uint16_t kPersistMessage = 2;
 
 // The loop watchdog's SCHED_FIFO priority: above the loop thread's, so it
 // preempts a loop that never sleeps. It is also above the kernel's interrupt
@@ -152,7 +146,8 @@ void ScheduleLoopThread(int watchdog_priority) {
   if (access(kLoopDefaultSchedulingFile, F_OK) == 0) {
     std::snprintf(reason, sizeof(reason), " (%s present)",
                   kLoopDefaultSchedulingFile);
-  } else if (watchdog_priority <= kLoopPriority) {
+  } else if (!talos::rio::LoopMayRunRealtime(watchdog_priority,
+                                             kLoopPriority)) {
     std::snprintf(reason, sizeof(reason),
                   " (watchdog holds no SCHED_FIFO above %d)", kLoopPriority);
   } else {
@@ -271,8 +266,9 @@ void Robot::StartCompetition() {
       .dirty = talos::rio::kBuildDirty,
   });
   // The main processor this program sends State to and, its socket being
-  // connected, the only host it accepts frames from: fixed at build time
-  // (-Pcompanion, build.gradle), never learned from a datagram.
+  // connected, the only source address and port it accepts frames from (a
+  // filter, not authentication: talOS/protocol/README.md#trust): fixed at
+  // build time (-Pcompanion, build.gradle), never learned from a datagram.
 #if defined(__FRC_ROBORIO__) && !defined(RUNNING_FRC_TESTS)
   static_assert(talos::rio::kCompanionAddress[0] != '\0',
                 "RoboRIO build requires -Pcompanion=<ipv4>");
@@ -386,10 +382,10 @@ void Robot::StartCompetition() {
   // This tick's Driver Station packet, when one is due.
   talos::driver_station::DriverStationData ds_packet{};
   // Observes every hardware tick, including transitions between DS packets,
-  // and decides and stamps each packet (DriverStationSampler.h). Real and
+  // and decides and stamps each packet (driver_station/sampler.h). Real and
   // desktop Driver Stations are both read back through WPILib, by the
   // reader's thread.
-  talos::rio::DriverStationSampler ds_sampler;
+  talos::driver_station::Sampler ds_sampler;
 
   // Posts the loop's findings no State carries to the logger (LoopConsole.h).
   talos::rio::LoopConsole loop_console{*log_};
@@ -448,30 +444,17 @@ void Robot::StartCompetition() {
         .ds_buffer = ds_buffer,
         .ds_packet = ds_packet,
     };
-    talos::rio::TickSocketLink(
+    // The link, the console's gateway checks and the watchdog's beats: a
+    // pre-arm before the endpoint's tick when one is due, and the post-tick
+    // beat at the command's expiry plus two periods, or 0 with none
+    // (SocketLinkTick.h).
+    talos::rio::TickSocketLinkAndBeat(
         link_ctx, *endpoint_, *gateway_,
         [&] {
           return endpoint_->Open(IsSimulation() ? "127.0.0.1" : "0.0.0.0", 5802,
                                  companion_address, 5803);
         },
-        [&](uint64_t pre_arm_us) { watchdog_->Beat(now_us, pre_arm_us); },
-        NowNs);
-
-    // A console line for each command expiry this tick found (no State
-    // reaches the main processor when its loss caused the expiry), each
-    // changed configuration it refused while enabled, and any EAGAIN send drop
-    // (including one on an ACK send masked by a State kSocketError).
-    loop_console.ObserveGateway(*gateway_);
-    loop_console.ObserveSendWouldBlock(endpoint_->udp_stats().send_would_block);
-
-    // Refines any pre-arm deadline to the accepted command's expiry plus two
-    // periods (one for the tick that sees it and one for that tick's own work
-    // before its beat), or disarms back to 0 when no command is in force (a
-    // tick without one neutralized every output itself), so an on-time loop is
-    // never acted on.
-    const uint64_t expiry_us = gateway_->command_expiry_us();
-    watchdog_->Beat(now_us,
-                    talos::rio::WatchdogDeadlineUs(expiry_us, period_us));
+        *watchdog_, NowNs);
     // A stall report the watchdog dropped is a stall with no Driver Station
     // error: the console says so.
     loop_console.ObserveWatchdog(*watchdog_);
@@ -493,7 +476,7 @@ void Robot::StartCompetition() {
 
     if (persister.Tick(
             !(gateway_->snapshot().flags & talos::hardware::kEnabled)) > 0) {
-      talos::rio::ReportRioMessage(*log_, kPersistMessage,
+      talos::rio::ReportRioMessage(*log_, talos::rio::kPersistMessage,
                                    "cannot persist hardware configuration");
     }
 
@@ -537,7 +520,7 @@ void Robot::StartCompetition() {
   // still waiting for a disabled tick is saved too: the loop has stopped.
   persister.Stop();
   if (persister.Tick(false) > 0) {
-    talos::rio::ReportRioMessage(*log_, kPersistMessage,
+    talos::rio::ReportRioMessage(*log_, talos::rio::kPersistMessage,
                                  "cannot persist hardware configuration");
   }
 

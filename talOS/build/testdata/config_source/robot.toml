@@ -1,0 +1,11 @@
+# config_source_test's source config: analysed by talos_bundle, talos_sim
+# and talos_graph_test, never loaded.
+[robot]
+name = "config_source_test"
+period_us = 5000
+command_timeout_us = 100000
+commissioned = false
+
+[[subsystems]]
+name = "arm"
+path = "subsystem.toml"

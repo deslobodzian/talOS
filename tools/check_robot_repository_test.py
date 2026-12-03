@@ -1,11 +1,10 @@
 """Tests for tools/check_robot_repository.sh with a stub `bazel`.
 
-REQ-DEV-32: a talOS change is checked against a robot repository that
-consumes it. The check must refuse a path that is not a git repository, or
-one whose MODULE.bazel does not depend on talOS, and must never write into
-the robot repository it reads (it builds a copy of its committed tree). The
-Bazel path itself is proved by running the script against a real robot
-repository by hand.
+A talOS change is checked against a robot repository that consumes it. The
+check must refuse a path that is not a git repository, or one whose
+MODULE.bazel does not depend on talOS, and must never write into the robot
+repository it reads (it builds a copy of its committed tree). The Bazel path
+itself is proved by running the script against a real robot repository by hand.
 """
 
 import os
@@ -144,6 +143,8 @@ class CheckRobotRepositoryTest(unittest.TestCase):
                                   result.stderr)
                     self.assertEqual(self.calls(), [])
 
+    # REQ-DEV-32: the check builds a copy of the committed tree and never
+    # writes the robot repository it reads.
     def test_builds_a_copy_and_never_writes_the_source(self):
         def status():
             return subprocess.run(
@@ -231,7 +232,7 @@ class CheckRobotRepositoryTest(unittest.TestCase):
             for args in build_and_test:
                 self.assertIn(flag, args)
 
-    # REQ-OPS-33: two runs that both read a dead holder's pid must not both
+    # Two runs that both read a dead holder's pid must not both
     # remove and retake the copy lock; the retake is serialized via $lock.retake.
     def test_a_dead_holders_lock_is_retaken_by_one_run_only(self):
         lock = os.path.join(

@@ -15,6 +15,22 @@
 #include "RioLog.h"
 
 namespace talos::rio {
+namespace {
+
+// The SCHED_FIFO priority the kernel holds for the calling thread, 0 for
+// any other policy (or off Linux).
+int KernelFifoPriority() {
+#ifdef __linux__
+  sched_param param{};
+  if ((sched_getscheduler(0) & ~SCHED_RESET_ON_FORK) == SCHED_FIFO &&
+      sched_getparam(0, &param) == 0) {
+    return param.sched_priority;
+  }
+#endif
+  return 0;
+}
+
+}  // namespace
 
 LoopWatchdog::~LoopWatchdog() { Stop(); }
 
@@ -128,7 +144,9 @@ void LoopWatchdog::Run(const std::function<uint64_t()>& clock,
   pthread_setname_np(pthread_self(), "talos_watchdog");
 #endif
   if (realtime_priority > 0 &&
-      !frc::SetCurrentThreadPriority(true, realtime_priority)) {
+      !(request_priority_
+            ? request_priority_(realtime_priority)
+            : frc::SetCurrentThreadPriority(true, realtime_priority))) {
     char time[kConsoleTimeSize];
     FormatConsoleTime(clock(), time);
     char text[160];
@@ -138,15 +156,11 @@ void LoopWatchdog::Run(const std::function<uint64_t()>& clock,
                   time, realtime_priority);
     Queue(text);
   }
-#ifdef __linux__
   // What the kernel holds for this thread, not what was asked (nor glibc's
   // cached copy): the loop raises itself only below this.
-  sched_param param{};
-  if ((sched_getscheduler(0) & ~SCHED_RESET_ON_FORK) == SCHED_FIFO &&
-      sched_getparam(0, &param) == 0) {
-    held_priority_.store(param.sched_priority, std::memory_order_release);
-  }
-#endif
+  held_priority_.store(
+      read_held_priority_ ? read_held_priority_() : KernelFifoPriority(),
+      std::memory_order_release);
   requested.set_value();
   while (!stop_.load(std::memory_order_relaxed)) {
     Poll(clock());

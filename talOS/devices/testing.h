@@ -48,9 +48,27 @@
 // refused until a State shows valid feedback again, which clears the fault in
 // that epoch. So reset_device() on every motor and CAN sensor is total loss
 // for the two States it masks them.
+// As on the gateway (hardware::ResolveFollowers, its own rule), a follower
+// applies its master's mode with no demand of its own, whatever it was sent,
+// and neutral while it cannot drive itself; with ideal_motors() a following
+// follower on its rotor reports its master's position and velocity,
+// sign-flipped for oppose_master, as SimBackend does
+// (hardware::FollowMasterSample), and one on a remote CANcoder reports that
+// CANcoder's reading (ideal_motors).
+// Each motor's sample reports the voltage SimBackend reports for its applied
+// output, with or without ideal_motors(): a voltage demand as applied
+// (hardware::IdealAppliedVoltage), 0 in every other mode and while neutral,
+// and a following follower its master's, sign-flipped for oppose_master.
 // Unlike the gateway, enabling or disabling does not start a new epoch, and
 // requests are not checked against the config id, motor limits or soft
-// limits.
+// limits. A request also shows one State sooner than through the gateway:
+// each tick collects the requests published before it and applies them in
+// that tick's State, so a request built from one State moves the ideal
+// motors (and sets the reported voltage) in the next, while the gateway
+// reads its devices before it accepts the command it drains in a tick, so
+// its effect first shows in the State after that one, and a node reading
+// it through the bridge sees it later still
+// (simhardware_differential_test.cc).
 //
 // Each period it also publishes the bridge's /hw/status: the states and
 // Driver Station packets it sent, configured, and the exact simulated gateway
@@ -83,14 +101,40 @@ class SimHardware {
   // Each period, velocity/position/motion-magic requests are reached
   // instantly (velocity integrates into position). Neutral removes drive:
   // velocity decays by min(1, period/tau) each tick, with tau = 50 ms for
-  // brake motors and 1 s for coast motors (the Phoenix desktop sim's
-  // constants), snapping below 0.01 rps. Position integrates the decayed
+  // brake motors (near the Phoenix desktop sim's shorted-winding braking of
+  // a Kraken X60) and 1 s for coast motors (its coast constant), snapping
+  // below 0.01 rps. Position integrates the decayed
   // velocity. Other drive modes (duty cycle, voltage, torque current) are not
   // modeled: the axis keeps its velocity and position. Use the physics
-  // simulator to model them.
+  // simulator to model them. A follower applying its master's mode moves
+  // with its master (above); a neutral one decays as any neutral motor.
+  // A CANcoder that motors read as their remote feedback sensor has one
+  // reading, as SimBackend gives it (REQ-DEV-47). Its driver is the first
+  // reader that follows no motor, else the first reader
+  // (hardware::CANcoderDriver), and the motor that turns it is that driver,
+  // or its master when only followers read it. The reading moves by the
+  // turning motor's motion times the driver's sensor_to_mechanism_ratio
+  // (hardware::SensorToMechanism), negated when only followers read it and
+  // the master's direction (its own CANcoder's `inverted` if it reads one,
+  // else its own) and the CANcoder's `inverted` differ, from where
+  // set_cancoder() on the CANcoder and set_motor() on the turning motor put
+  // the pair (where SimBackend starts them unless scripted, set_motor
+  // below); its velocity is the turning motor's
+  // times the same factor. The CANcoder reports the reading wrapped to
+  // [-0.5, 0.5) (hardware::CANcoderAbsoluteRot), and every reader but a
+  // driver that follows no motor reports the reading over its own ratio,
+  // neutral or not and an opposed follower's not negated, replacing what
+  // set_motor() gave it. That an opposed follower's reading is not negated
+  // follows PhoenixBackend's code; what Phoenix 6 reports there is
+  // unmeasured (REQ-DEV-47).
   void ideal_motors(bool on = true);
 
-  // Feedback. Ages are microseconds before the gateway State sample time;
+  // Feedback. Until set here, each motor and CAN sensor reads where
+  // SimBackend starts it (hardware::SimSensorStartRot, SimMotorStartRot): a
+  // CANcoder its offset_rot, a Pigeon2 its offset_rot negated when inverted,
+  // a motor on a remote CANcoder that CANcoder's offset_rot over its
+  // sensor_to_mechanism_ratio, any other motor 0; every other value is 0.
+  // Ages are microseconds before the gateway State sample time;
   // UINT32_MAX means unknown. Zero preserves simultaneous ideal feedback.
   // As on the gateway (hardware::FeedbackFresh), a motor, CANcoder or gyro
   // whose position or velocity age is command_timeout_us or more, or
@@ -118,7 +162,11 @@ class SimHardware {
                    double position, double velocity);
   // A CANcoder's position goes out wrapped to [-0.5, 0.5) rotations, its
   // absolute position as the RoboRIO reports it
-  // (hardware::CANcoderAbsoluteRot); a gyro's yaw is not wrapped.
+  // (hardware::CANcoderAbsoluteRot); a gyro's yaw is not wrapped. Under
+  // ideal_motors() a remote CANcoder holds the position set here until the
+  // motor that turns it moves, then moves on from it with that motor, and
+  // reads that motor's velocity (ideal_motors); a set_motor() on that motor
+  // moves the motor alone.
   void set_cancoder(std::string_view node, std::string_view device,
                     double position, double velocity,
                     std::uint32_t position_age_us = 0,
@@ -142,7 +190,8 @@ class SimHardware {
   // are the ages injected at that State plus the sample time since (an
   // unknown age stays unknown; UINT32_MAX if no State read it connected this
   // boot); a motor's limit and limiter fault bits are those of that State
-  // until 50 ms after it (hardware::kFaultFieldMaxAgeUs), then clear; its
+  // until hardware::DiagnosticMaxAgeUs(status_hz) after it (50 ms at
+  // status_hz >= 50, as PhoenixBackend reads a FaultField), then clear; its
   // temperature reads 0 from the State 500 ms after it (0 at once if none),
   // as the RoboRIO reports a stale temperature signal. The robot counts both
   // from the signal's last frame, which is older than that State (the
@@ -194,7 +243,8 @@ class SimHardware {
                             std::string_view device) const;
 
   // Applied outputs after per-node expiry, the gateway's merged-observation
-  // check, omitted-output neutralization and the enabled gate. Inspecting
+  // check, omitted-output neutralization, follower resolution and the
+  // enabled gate. Inspecting
   // outputs never refreshes a request. A PWM output's is nullopt while it
   // sends no pulse, its neutral.
   hardware::MotorRequest applied_motor(std::string_view node,

@@ -36,6 +36,7 @@ cc_library(
         ":camera_source",
         ":frame",
         "//talOS/events:events_core",
+        "//talOS/process",
         "@opencv//:core",
         "@opencv//:imgproc",
     ],
@@ -124,6 +125,8 @@ cc_test(
         "//talOS/geometry",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
+        "@opencv//:calib3d",
+        "@opencv//:core",
     ],
 )
 
@@ -147,8 +150,20 @@ cc_test(
     srcs = ["synthetic_source_test.cc"],
     deps = [
         ":synthetic_source",
+        "//talOS/process",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "pipeline_test_support",
+    testonly = True,
+    hdrs = ["pipeline_test_support.h"],
+    deps = [
+        ":compute_backend",
+        ":pipeline",
+        ":synthetic_source",
     ],
 )
 
@@ -159,8 +174,24 @@ cc_test(
     deps = [
         ":compute_backend",
         ":pipeline",
+        ":pipeline_test_support",
         ":synthetic_source",
         "//talOS/vision/metal:metal_apriltag_backend",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# The deferred GPU switch, on the pipeline's background thread in real time:
+# the integration lane (docs/TESTING.md §2), kept out of pipeline_test.
+cc_test(
+    name = "pipeline_real_clock_test",
+    size = "small",
+    srcs = ["pipeline_real_clock_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":pipeline",
+        ":pipeline_test_support",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],

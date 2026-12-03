@@ -1,24 +1,29 @@
-// Unit tests for launcher phase-1 describe, graph, and roster rules
-// (REQ-SAFE-28, REQ-OPS-01, REQ-OPS-03).
+// Unit tests for launcher phase-1 graph and roster rules (REQ-SAFE-28) and
+// its lints, in process. The cases that fork --describe stubs are in
+// describe_graph_process_test.cc (the integration lane).
 #include "talOS/launcher/describe_graph.h"
 
 #include <gtest/gtest.h>
-#include <sys/stat.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "schema_test/shapes_generated.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/devices/target.h"
 #include "talOS/events/manifest.h"
 #include "talOS/introspection/names.h"
 #include "talOS/launcher/roster.h"
+#include "talOS/node/access.h"
+#include "talOS/node/node.h"
+#include "talOS/node/testing.h"
 #include "talOS/schema/identity.h"
 
 namespace talos::launcher {
@@ -625,208 +630,201 @@ labels = []
   EXPECT_TRUE(LintParameterKeys(cfg, {telemetry}, "").empty());
 }
 
-void WriteExecutableStub(const std::filesystem::path& path,
-                         std::string_view script) {
-  std::ofstream out{path, std::ios::binary | std::ios::trunc};
-  ASSERT_TRUE(out.is_open()) << path;
-  out << script;
-  out.close();
-  ASSERT_EQ(::chmod(path.c_str(), 0755), 0) << path;
+// A member the launcher adds reads no subsystem table, so its describe's
+// lack of params says nothing about another subsystem's keys: the bridge
+// answering without them, beside a table of its name, leaves an unread key
+// of `arm` an error. A subsystem's own node without params leaves only its
+// own table unchecked, which is the one warning, naming it: an unread key of
+// `arm`, whose node reports its parameters, stays an error that names the
+// silent node (it may read the key with param_of).
+// REQ-CONTRACT-10, REQ-CONTRACT-42
+TEST(DescribeGraphUnitTest, ASilentNodeLeavesOnlyItsOwnParameterKeysUnchecked) {
+  const auto cfg = config::ParseRobotConfigString(R"(
+[robot]
+period_us = 10000
+[subsystems.hardware_node]
+gain = 1
+[subsystems.arm]
+node = "//example/arm:node"
+homing_vv = 2
+[subsystems.legacy]
+node = "//example/legacy:node"
+gain_typo = 3
+)");
+  NodeDescription bridge{.roster_name = std::string{kHardwareNodeName},
+                         .target = "//talOS/bridge:hardware_node",
+                         .answered = true};
+  NodeDescription arm{
+      .roster_name = "arm", .target = "//example/arm:node", .answered = true};
+  arm.declared.params = std::vector<introspect::ParamRead>{{"arm", "homing_v"}};
+  NodeDescription legacy{.roster_name = "legacy",
+                         .target = "//example/legacy:node",
+                         .answered = true};
+  legacy.declared.params = std::vector<introspect::ParamRead>{};
+  const auto about = [](const std::vector<naming::Diagnostic>& all,
+                        std::string_view subject) {
+    std::vector<naming::Diagnostic> found;
+    for (const auto& d : all)
+      if (d.subject == subject) found.push_back(d);
+    return found;
+  };
+  const auto reporting = LintParameterKeys(cfg, {bridge, arm, legacy}, "");
+  for (const auto& subject : {"arm", "legacy"}) {
+    const auto findings = about(reporting, subject);
+    ASSERT_EQ(findings.size(), 1u) << subject;
+    EXPECT_EQ(findings[0].severity, naming::Severity::ERROR)
+        << findings[0].message;
+  }
+
+  legacy.declared.params.reset();
+  const auto silent = LintParameterKeys(cfg, {bridge, arm, legacy}, "");
+  const auto arm_findings = about(silent, "arm");
+  ASSERT_EQ(arm_findings.size(), 1u);
+  EXPECT_EQ(arm_findings[0].severity, naming::Severity::ERROR)
+      << arm_findings[0].message;
+  EXPECT_NE(arm_findings[0].message.find("homing_vv"), std::string::npos)
+      << arm_findings[0].message;
+  EXPECT_NE(arm_findings[0].message.find("legacy"), std::string::npos)
+      << arm_findings[0].message;
+  const auto legacy_findings = about(silent, "legacy");
+  ASSERT_EQ(legacy_findings.size(), 1u);
+  EXPECT_EQ(legacy_findings[0].severity, naming::Severity::WARNING)
+      << legacy_findings[0].message;
 }
 
-// REQ-OPS-01, REQ-OPS-03: a Pass-2 --graph probe failure clears any Pass-1
-// declared.sources so stale topics never reach GraphToJson, topic counts,
-// session segments, or target-lane criticality checks.
-TEST(DescribeGraphUnitTest,
-     Pass2FailureClearsStalePass1SourcesFromGraphAndTopics) {
-  const std::filesystem::path dir =
-      std::filesystem::path{::testing::TempDir()} /
-      "describe_graph_pass2_failure";
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
+// A remap entry whose key names no topic the node opens changes nothing,
+// silently: the launcher warns, naming the subsystem and the key. An entry
+// that moved a topic (its target appears among the described ends,
+// absolute or relative to the node) is no finding.
+// REQ-CONTRACT-09
+TEST(DescribeGraphUnitTest, ARemapEntryThatChangesNoTopicIsWarned) {
+  const auto cfg = config::ParseRobotConfigString(R"(
+[robot]
+period_us = 10000
+[subsystems.lift]
+node = "//example/lift:node"
+[subsystems.lift.remap]
+"target/teleop" = "/lift_left/target/teleop"
+"status" = "state/main"
+"state/typo" = "state/other"
+)");
+  NodeDescription lift{
+      .roster_name = "lift", .target = "//example/lift:node", .answered = true};
+  lift.declared.sources = {
+      MakeSource(event::SourceKind::WATCHER, "/lift_left/target/teleop"),
+      MakeSource(event::SourceKind::SENDER, "/lift/state/main"),
+  };
+  const auto findings = LintRemapEntries(cfg, {lift});
+  ASSERT_EQ(findings.size(), 1u);
+  EXPECT_EQ(findings[0].severity, naming::Severity::WARNING);
+  EXPECT_EQ(findings[0].subject, "lift");
+  EXPECT_NE(findings[0].message.find("'state/typo'"), std::string::npos)
+      << findings[0].message;
 
-  introspect::Description pass1;
-  pass1.name = "reader";
-  pass1.target = "//example/reader:node";
-  pass1.reads_graph = true;
-  naming::SourceShape state_sender =
-      MakeSource(event::SourceKind::SENDER, "/reader/state");
-  state_sender.message_bytes = 16;
-  state_sender.alignment = 8;
-  state_sender.slots = 16;
-  state_sender.schema = "example.State";
-  state_sender.schema_hash = 0x123456789abcdef0ULL;
-  pass1.sources.push_back(state_sender);
-
-  const std::filesystem::path stub = dir / "reader_stub.sh";
-  ASSERT_NO_FATAL_FAILURE(
-      WriteExecutableStub(stub,
-                          "#!/bin/sh\n"
-                          "for arg in \"$@\"; do\n"
-                          "  if [ \"$arg\" = \"--graph\" ]; then\n"
-                          "    exit 1\n"
-                          "  fi\n"
-                          "done\n"
-                          "cat <<'TALOS_DESCRIBE'\n" +
-                              introspect::DescribeToJson(pass1) +
-                              "TALOS_DESCRIBE\n"
-                              "exit 0\n"));
-
-  NodeSpec spec;
-  spec.name = "reader";
-  spec.target = "//example/reader:node";
-  spec.binary_path = stub.string();
-  spec.critical = false;
-  spec.owns_actuators = false;
-
-  LauncherOptions options;
-  options.config_path = (dir / "robot.toml").string();
-  options.output_dir = dir.string();
-
-  std::vector<NodeDescription> described;
-  const auto diagnostics = DescribeGraph({spec}, options, described);
-  EXPECT_FALSE(naming::HasError(diagnostics));
-  ASSERT_EQ(described.size(), 1u);
-  EXPECT_FALSE(described[0].answered);
-  EXPECT_TRUE(described[0].declared.sources.empty());
-  EXPECT_EQ(CountDeclaredTopics(described), 0u);
-
-  const std::string json =
-      GraphToJson(1, options.config_path, described, diagnostics);
-  EXPECT_NE(json.find("\"described\": false"), std::string::npos) << json;
-  EXPECT_NE(json.find("\"sources\": []"), std::string::npos) << json;
-  EXPECT_EQ(json.find("/reader/state"), std::string::npos) << json;
-
-  // Synthetic unanswered NodeDescription carrying stale sources (including a
-  // target-lane sender and invalid slots = 0) must be ignored by all
-  // downstream helpers.
-  NodeSpec synthetic_spec;
-  synthetic_spec.name = "reader";
-  synthetic_spec.target = "//example/reader:node";
-  synthetic_spec.critical = false;
-  synthetic_spec.owns_actuators = false;
-
-  NodeDescription synthetic{.roster_name = "reader",
-                            .target = "//example/reader:node",
-                            .answered = false,
-                            .error = "probe failed"};
-  naming::SourceShape stale_target =
-      MakeSource(event::SourceKind::SENDER, "/beta/target/teleop");
-  stale_target.message_bytes = 16;
-  stale_target.alignment = 8;
-  stale_target.slots = 0;
-  stale_target.schema = "example.Target";
-  stale_target.schema_hash = 0x1111222233334444ULL;
-  synthetic.declared.sources.push_back(std::move(stale_target));
-
-  EXPECT_EQ(CountDeclaredTopics({synthetic}), 0u);
-  EXPECT_TRUE(LintCriticalNodes({synthetic_spec}, {synthetic}).empty());
-  EXPECT_NO_THROW({
-    const std::vector<RTMSQueue> segments = CreateSessionSegments({synthetic});
-    EXPECT_TRUE(segments.empty());
-  });
-
-  const std::string synthetic_json = GraphToJson(2, "", {synthetic}, {});
-  EXPECT_NE(synthetic_json.find("\"described\": false"), std::string::npos)
-      << synthetic_json;
-  EXPECT_NE(synthetic_json.find("\"sources\": []"), std::string::npos)
-      << synthetic_json;
-  EXPECT_EQ(synthetic_json.find("/beta/target/teleop"), std::string::npos)
-      << synthetic_json;
-
-  std::filesystem::remove_all(dir);
+  lift.answered = false;
+  EXPECT_TRUE(LintRemapEntries(cfg, {lift}).empty());
 }
 
-// REQ-OPS-01: ProbeDescribe refuses a probe that prints valid JSON and then
-// exits non-zero or dies by a fatal signal, clearing `out` rather than
-// keeping parsed or pre-existing fields.
-TEST(DescribeGraphUnitTest,
-     ProbeDescribeRefusesNonZeroExitOrSignalAfterValidJson) {
-  const std::filesystem::path dir =
-      std::filesystem::path{::testing::TempDir()} /
-      "describe_graph_probe_exit_status";
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
+// A subsystem node with one talos::Target, as a consumer opens it.
+struct LaneConsumer {
+  explicit LaneConsumer(Node& node) : target{node} {}
+  void update() {}
+  talos::Target<schema_test::Mixed> target;
+};
 
-  introspect::Description valid;
-  valid.name = "probe_node";
-  valid.target = "//example/probe_node:node";
-  naming::SourceShape state_sender =
-      MakeSource(event::SourceKind::SENDER, "/probe_node/state");
-  state_sender.message_bytes = 16;
-  state_sender.alignment = 8;
-  state_sender.slots = 16;
-  state_sender.schema = "example.State";
-  state_sender.schema_hash = 0x123456789abcdef0ULL;
-  valid.sources.push_back(state_sender);
-  const std::string valid_json = introspect::DescribeToJson(valid);
+// A framework node that reads the declared graph: testing::Sim hands it
+// every node added before it, described as --describe describes it.
+struct GraphReader {
+  explicit GraphReader(Node& node)
+      : graph{*talos::detail::NodeAccess::declared_graph(node)} {}
+  void update() {}
+  talos::detail::DeclaredGraph graph;
+};
 
-  const std::filesystem::path ok_stub = dir / "ok.sh";
-  ASSERT_NO_FATAL_FAILURE(WriteExecutableStub(ok_stub,
-                                              "#!/bin/sh\n"
-                                              "cat <<'TALOS_DESCRIBE'\n" +
-                                                  valid_json +
-                                                  "TALOS_DESCRIBE\n"
-                                                  "exit 0\n"));
+// Differential: TargetLanesOf, the lanes the lint ties to each policy source,
+// are exactly where each node's Target reads them, as its describe reports
+// (a relative key and value, an expanded key, the key as opened winning
+// over its expansion, a lane moved off the subsystem, and none moved). Both
+// resolve through config::ResolveNodeTopic, so this proves the wiring:
+// TargetLanesOf asks it for every policy source's relative `target/<source>`
+// under the subsystem's own name, as each Target opens it. On
+// that graph the lint then counts lift's moved lanes, written at their new
+// names, as covering their modes, and refuses wrist's lane moved off wrist.
+// REQ-CONTRACT-09
+TEST(DescribeGraphUnitTest, TargetLanesAreWhereEachTargetReadsItsSources) {
+  constexpr std::string_view kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+[robot.targets]
+teleop = ["align", "teleop"]
+autonomous = ["auto"]
 
-  const std::filesystem::path exit1_stub = dir / "exit1.sh";
-  ASSERT_NO_FATAL_FAILURE(WriteExecutableStub(exit1_stub,
-                                              "#!/bin/sh\n"
-                                              "cat <<'TALOS_DESCRIBE'\n" +
-                                                  valid_json +
-                                                  "TALOS_DESCRIBE\n"
-                                                  "exit 1\n"));
+[subsystems.lift.remap]
+"target/teleop" = "target/driver"
+"/lift/target/teleop" = "target/ignored"
+"/lift/target/auto" = "/lift/target/routine"
 
-  const std::filesystem::path abrt_stub = dir / "abrt.sh";
-  ASSERT_NO_FATAL_FAILURE(
-      WriteExecutableStub(abrt_stub,
-                          "#!/bin/sh\n"
-                          "cat <<'TALOS_DESCRIBE'\n" +
-                              valid_json +
-                              "TALOS_DESCRIBE\n"
-                              "ulimit -c 0 2>/dev/null || true\n"
-                              "kill -ABRT $$\n"));
+[subsystems.wrist.remap]
+"target/align" = "/left_wrist/target/align"
 
-  // Positive control: the same JSON with exit 0 succeeds.
-  {
-    introspect::Description out;
-    std::string error;
-    EXPECT_TRUE(ProbeDescribe({ok_stub.string(), "--describe"},
-                              std::chrono::seconds{10}, out, error))
-        << error;
-    EXPECT_EQ(out.name, "probe_node");
-    ASSERT_EQ(out.sources.size(), 1u);
+[subsystems.arm]
+)";
+  const auto cfg = config::ParseRobotConfigString(kToml);
+  const naming::TargetLanes lanes = TargetLanesOf(cfg);
+  auto sim = testing::Sim::FromToml(kToml);
+  sim.add<LaneConsumer>("lift");
+  sim.add<LaneConsumer>("wrist");
+  sim.add<LaneConsumer>("arm");
+  const auto& graph = sim.add<GraphReader>("graph_reader").graph;
+
+  std::vector<naming::NodeShape> shapes;
+  for (const auto& described : graph) {
+    SCOPED_TRACE(described.name);
+    std::set<std::string> read;
+    for (const auto& source : described.sources)
+      if (naming::IsReader(source.kind) && !source.observer() &&
+          !schema::EnvelopeInner(source.schema).empty())
+        read.insert(source.name);
+    std::set<std::string> resolved;
+    ASSERT_TRUE(lanes.contains(described.name));
+    for (const auto& [source, lane] : lanes.at(described.name))
+      resolved.insert(lane);
+    EXPECT_EQ(read, resolved);
+    shapes.push_back({described.name, "", described.sources});
   }
+  ASSERT_EQ(shapes.size(), 3u);
+  EXPECT_EQ(lanes.at("lift").at("teleop"), "/lift/target/driver");
+  EXPECT_EQ(lanes.at("arm").at("auto"), "/arm/target/auto");
 
-  // Non-zero exit after valid JSON is refused and clears pre-seeded `out`.
-  {
-    introspect::Description out;
-    out.name = "sentinel";
-    out.sources.push_back(
-        MakeSource(event::SourceKind::SENDER, "/sentinel/state"));
-    std::string error;
-    EXPECT_FALSE(ProbeDescribe({exit1_stub.string(), "--describe"},
-                               std::chrono::seconds{10}, out, error));
-    EXPECT_TRUE(out.sources.empty());
-    EXPECT_TRUE(out.name.empty());
-    EXPECT_NE(error.find("exit code 1"), std::string::npos) << error;
-  }
-
-  // Fatal signal after valid JSON is refused and clears pre-seeded `out`.
-  {
-    introspect::Description out;
-    out.name = "sentinel";
-    out.sources.push_back(
-        MakeSource(event::SourceKind::SENDER, "/sentinel/state"));
-    std::string error;
-    EXPECT_FALSE(ProbeDescribe({abrt_stub.string(), "--describe"},
-                               std::chrono::seconds{10}, out, error));
-    EXPECT_TRUE(out.sources.empty());
-    EXPECT_TRUE(out.name.empty());
-    EXPECT_NE(error.find("SIGABRT"), std::string::npos) << error;
-  }
-
-  std::filesystem::remove_all(dir);
+  shapes.push_back(
+      {"driver",
+       "",
+       {MakeSource(event::SourceKind::SENDER, "/lift/target/driver"),
+        MakeSource(event::SourceKind::SENDER, "/arm/target/teleop"),
+        MakeSource(event::SourceKind::SENDER, "/wrist/target/teleop")}});
+  shapes.push_back(
+      {"routine",
+       "",
+       {MakeSource(event::SourceKind::SENDER, "/lift/target/routine"),
+        MakeSource(event::SourceKind::SENDER, "/arm/target/auto"),
+        MakeSource(event::SourceKind::SENDER, "/wrist/target/auto")}});
+  shapes.push_back(
+      {std::string{kHardwareNodeName},
+       "",
+       {MakeSource(event::SourceKind::SENDER, "/hw/state"),
+        MakeSource(event::SourceKind::SENDER, "/hw/status"),
+        MakeSource(event::SourceKind::SENDER, "/hw/state/driver_station")},
+       /*hardware_bridge=*/true});
+  const auto findings =
+      naming::LintGraph(shapes, TargetSourcesOf(cfg), TargetModeSourcesOf(cfg),
+                        /*require_target_coverage=*/true, lanes);
+  std::vector<std::string> refused;
+  for (const auto& finding : findings)
+    if (finding.severity == naming::Severity::ERROR)
+      refused.push_back(finding.subject);
+  EXPECT_EQ(refused, std::vector<std::string>{"wrist"})
+      << "lift and arm are covered; wrist reads /left_wrist/target/align";
 }
 
 }  // namespace

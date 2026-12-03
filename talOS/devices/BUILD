@@ -12,7 +12,7 @@ cc_library(
 
 # Private header target for devices.cc/target.cc's implementation_deps so
 # talOS/devices/access.h never enters downstream robot-node compile sandboxes
-# (ARCH-2 / RULES.md 2).
+# (RULES.md 2).
 cc_library(
     name = "access_hdr",
     hdrs = ["access.h"],
@@ -31,7 +31,7 @@ cc_library(
 # resolved by that Driver Station's mode.
 # Hardware wire/packet/access deps stay in implementation_deps so their
 # headers are excluded from downstream robot-node compile sandboxes
-# (ARCH-2 / RULES.md 2).
+# (RULES.md 2).
 cc_library(
     name = "devices",
     srcs = [
@@ -116,6 +116,38 @@ cc_test(
         "//talOS/driver_station",
         "//talOS/hardware",
         "//talOS/hardware:bridge_messages",
+        "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# SimHardware against hardware::Gateway over SimBackend on generated
+# follower groups (REQ-DEV-07, REQ-SAFE-22).
+cc_test(
+    name = "follower_differential_test",
+    size = "small",
+    srcs = ["follower_differential_test.cc"],
+    deps = [
+        ":access",
+        ":testing",
+        "//talOS/configuration",
+        "//talOS/hardware",
+        "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# SimHardware against hardware::Gateway over SimBackend on remote-CANcoder
+# motion and request latency (REQ-DEV-07).
+cc_test(
+    name = "simhardware_differential_test",
+    size = "small",
+    srcs = ["simhardware_differential_test.cc"],
+    deps = [
+        ":access",
+        ":testing",
+        "//talOS/configuration",
+        "//talOS/hardware",
         "//talOS/node:testing",
         "@googletest//:gtest_main",
     ],

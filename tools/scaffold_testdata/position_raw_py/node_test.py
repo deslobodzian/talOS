@@ -5,6 +5,7 @@ repository: the case names are the matrix's, which talos's
 //tools:check_node_matrix looks for.
 """
 
+import math
 import os
 import unittest
 
@@ -80,7 +81,11 @@ class PositionRawPyTest(unittest.TestCase):
     # devices flush's (REQ-SAFE-02, proved in talOS/devices), not this
     # node's evidence.
     def test_disabled_robot_goes_neutral(self):
-        self.teleop(enabled=False)
+        self.teleop()
+        self.hold(30.0, 0.04)
+        # Driving before the disable.
+        self.assertEqual(self.applied(), talos.Mode.MOTION_MAGIC)
+        self.hw.enable(False)
         self.hold(30.0, 0.06)
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
@@ -99,9 +104,10 @@ class PositionRawPyTest(unittest.TestCase):
         self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
         self.assertFalse(self.state().enabled)  # state keeps publishing
 
-    # Matrix case 4: the node keeps running when its lane is released. The
-    # neutral request is the devices flush's (Target::get returns no
-    # target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
+    # REQ-CONTRACT-25: matrix case 4, the node's `state` still published,
+    # `enabled` false, once its lane is released. The neutral request is the
+    # devices flush's (Target::get returns no target: REQ-SAFE-41, proved in
+    # talOS/devices), not this node's evidence.
     def test_released_lane_goes_neutral(self):
         self.teleop()
         self.hold(30.0, 0.04)
@@ -109,6 +115,9 @@ class PositionRawPyTest(unittest.TestCase):
         self.sim.release_target(PositionRawPyTarget, "position_raw_py", "teleop")
         self.sim.step(0.04)
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
+        # The node's own evidence: it stopped driving the moment the lane went.
+        self.assertFalse(self.state().enabled)
 
     # REQ-CONTRACT-25: matrix case 5, the node's `state` published, `enabled`
     # false, while no target was ever sent. The neutral request is the devices
@@ -120,9 +129,10 @@ class PositionRawPyTest(unittest.TestCase):
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.assertFalse(self.state().enabled)
 
-    # Matrix case 6: the node keeps running once the Driver Station view is
-    # stale. The neutral request is the devices flush's (Target::get returns no
-    # target: REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
+    # REQ-CONTRACT-25: matrix case 6, the node's `state` still published,
+    # `enabled` false, once the Driver Station view is stale. The neutral
+    # request is the devices flush's (Target::get returns no target:
+    # REQ-SAFE-41, proved in talOS/devices), not this node's evidence.
     def test_driver_station_loss_goes_neutral(self):
         self.teleop()
         self.hold(30.0, 0.04)
@@ -130,6 +140,9 @@ class PositionRawPyTest(unittest.TestCase):
         self.hw.stop_driver_station()
         self.hold(30.0, 0.16)  # past command_timeout_us: the DS is stale
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
+        # The node's own evidence: it does not keep driving on its last target.
+        self.assertFalse(self.state().enabled)
 
     # REQ-CONTRACT-25
     def test_disconnected_feedback_goes_neutral(self):
@@ -142,16 +155,28 @@ class PositionRawPyTest(unittest.TestCase):
         # so the node's own feedback gate is what stops it.
         self.assertTrue(talos.robot_enabled(self.sim.node("position_raw_py")))
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+        self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
         state = self.state()
         self.assertFalse(state.connected)
         self.assertFalse(state.enabled)
 
-    # REQ-SAFE-04
+    # REQ-SAFE-04: NaN and either infinity, each sent while driving, go
+    # neutral. The flush neutralizes a non-finite demand of any node, so
+    # `enabled` false is what shows this node refused it (a check for NaN
+    # alone would not), and the state it publishes stays finite.
     def test_non_finite_demand_goes_neutral(self):
         self.teleop()
-        self.hold(float("nan"), 0.04)
-        self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
-        self.assertFalse(self.state().enabled)
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(demand=bad):
+                self.hold(30.0, 0.04)
+                # Driving before the bad demand.
+                self.assertEqual(self.applied(), talos.Mode.MOTION_MAGIC)
+                self.hold(bad, 0.04)
+                self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
+                self.assertEqual(self.applied(), talos.Mode.NEUTRAL)
+                state = self.state()
+                self.assertFalse(state.enabled)
+                self.assertTrue(math.isfinite(state.position_rot))
 
     # matrix: n/a 9 (the position_raw_py reads no parameters)
 
@@ -164,6 +189,8 @@ class PositionRawPyTest(unittest.TestCase):
         self.hold(30.0, 0.04, source="auto")  # autonomous's lane, in teleop
         self.assertEqual(self.mode(), talos.Mode.NEUTRAL)
         self.sim.release_target(PositionRawPyTarget, "position_raw_py", "auto")
+        self.hold(30.0, 0.04)  # teleop's lane drives in teleop
+        self.assertEqual(self.mode(), talos.Mode.MOTION_MAGIC)
         self.hw.set_driver_station(enabled=True, autonomous=True)
         self.sim.step(0.02)
         self.hold(30.0, 0.04)  # teleop's lane, live, in autonomous
@@ -246,6 +273,25 @@ class PositionRawPyTest(unittest.TestCase):
         self.teleop()  # enabled again: a new homing run
         self.hold(1.0, 0.04)
         self.assertEqual(self.mode(), talos.Mode.VOLTAGE)
+
+    # REQ-DEV-01: the push bound counts every press since the last zero or
+    # disable. Short presses, each released before the bound, must not add
+    # up to more than MAX_PUSH_TICKS of pushing into the stop with a cut
+    # wire.
+    def test_short_presses_share_one_push_bound(self):
+        self.start_off_home()  # the switch never closes, as with a cut wire
+        self.teleop()
+        pushing_ticks = 0
+        for _ in range(5):
+            for _ in range(15):  # a 0.3 s press
+                self.hold(1.0, 0.02)
+                if self.mode() == talos.Mode.VOLTAGE:
+                    pushing_ticks += 1
+            self.sim.release_target(PositionRawPyTarget, "position_raw_py", "teleop")
+            self.sim.step(0.04)
+        # MAX_PUSH_TICKS, across all five presses.
+        self.assertLessEqual(pushing_ticks, 50)
+        self.assertEqual(self.state().homing, PositionRawPyHoming.FAILED)
 
     # REQ-DEV-01
     def test_stuck_switch_stops_within_the_margin(self):

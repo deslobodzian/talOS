@@ -2,8 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
+#include <stop_token>
 #include <vector>
 
 namespace talos::process {
@@ -36,12 +38,18 @@ TEST(HostQualificationTest, ComputePercentilesSortsAndComputesNearestRank) {
   EXPECT_DOUBLE_EQ(p.max_us, 100.0);
 }
 
-TEST(HostQualificationTest, StallMeterTakesAtLeastOneSampleOnImmediateStop) {
-  StallMeter meter;
-  const std::uint64_t worst = meter.Stop();
-  EXPECT_GE(meter.samples(), 1u);
-  // Stopping a second time is a no-op returning the same recorded overrun.
-  EXPECT_EQ(meter.Stop(), worst);
+// REQ-RT-07, REQ-OPS-31: a timed test calls its host qualified on
+// StallMeter's word, so the meter must have measured before Stop() returns.
+// The loop is handed a stop already requested, as when Stop() wins the race
+// with the meter thread's start, which a test of the threaded class could
+// only hit by chance.
+TEST(HostQualificationTest, StallMeterTakesOneSampleWhenStoppedBeforeTheFirst) {
+  std::stop_source stopped;
+  stopped.request_stop();
+  std::atomic<std::int64_t> worst_us{0};
+  std::atomic<std::uint64_t> samples{0};
+  detail::MeasureSleepOverruns(stopped.get_token(), worst_us, samples);
+  EXPECT_EQ(samples.load(), 1u);
 }
 
 }  // namespace

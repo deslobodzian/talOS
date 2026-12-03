@@ -19,6 +19,16 @@ std::span<const std::byte> as_bytes(const void* data, std::size_t size) {
   return {reinterpret_cast<const std::byte*>(data), size};
 }
 
+// The sink's seams, reading Options::clock's time unless a test set `now`.
+LogFileSinkOps SinkOps(LogWriterOptions& options) {
+  LogFileSinkOps ops = std::move(options.sink_ops);
+  if (options.clock != nullptr && !ops.now) {
+    LogWriterClock* clock = options.clock;
+    ops.now = [clock] { return clock->now(); };
+  }
+  return ops;
+}
+
 }  // namespace
 
 std::chrono::nanoseconds ParseLogWindowUs(const std::string& value) {
@@ -57,6 +67,14 @@ void LogWriter::Wakeup::wait_until(
       semaphore_, remaining.count() <= 0
                       ? DISPATCH_TIME_NOW
                       : ::dispatch_time(DISPATCH_TIME_NOW, remaining.count()));
+}
+
+bool LogWriter::Wakeup::try_wait() noexcept {
+  return ::dispatch_semaphore_wait(semaphore_, DISPATCH_TIME_NOW) == 0;
+}
+
+void LogWriter::Wakeup::wait() noexcept {
+  ::dispatch_semaphore_wait(semaphore_, DISPATCH_TIME_FOREVER);
 }
 
 #else
@@ -100,6 +118,19 @@ void LogWriter::Wakeup::wait_until(
 #endif
 }
 
+bool LogWriter::Wakeup::try_wait() noexcept {
+  int result = 0;
+  do {
+    result = ::sem_trywait(&semaphore_);
+  } while (result != 0 && errno == EINTR);
+  return result == 0;
+}
+
+void LogWriter::Wakeup::wait() noexcept {
+  while (::sem_wait(&semaphore_) != 0 && errno == EINTR) {
+  }
+}
+
 #endif
 
 LogWriter::State::State(std::string path, LogFileSinkOps ops)
@@ -107,8 +138,7 @@ LogWriter::State::State(std::string path, LogFileSinkOps ops)
 
 LogWriter::LogWriter(std::string_view path, std::string_view process_name,
                      Options options, std::uint64_t session_id)
-    : state_{std::make_unique<State>(std::string{path},
-                                     std::move(options.sink_ops))} {
+    : state_{std::make_unique<State>(std::string{path}, SinkOps(options))} {
   if (options.chunk_bytes == 0) {
     options.chunk_bytes = DEFAULT_CHUNK_BYTES;
   }
@@ -320,8 +350,7 @@ LogWriter::State::Take LogWriter::State::take(
         writer_idle.exchange(false, std::memory_order_seq_cst)) {
       wake.post();
     }
-  } else if (started && std::chrono::steady_clock::now() - sink.last_sync() >=
-                            options.sync_interval) {
+  } else if (started && now() - sink.last_sync() >= options.sync_interval) {
     submit_active();
     sync(/*durable=*/false);
   }
@@ -551,10 +580,31 @@ void LogWriter::State::drain() noexcept {
   sync(/*durable=*/true);
 }
 
+std::chrono::steady_clock::time_point LogWriter::State::now() const noexcept {
+  return options.clock != nullptr ? options.clock->now()
+                                  : std::chrono::steady_clock::now();
+}
+
+void LogWriter::State::sleep_until(
+    std::chrono::steady_clock::time_point deadline, bool idle) noexcept {
+  if (options.clock == nullptr) {
+    wake.wait_until(deadline);
+    return;
+  }
+  // A post already made ends the sleep at once, as the timed wait's would.
+  if (wake.try_wait()) return;
+  options.clock->asleep(deadline, idle);
+  wake.wait();
+  options.clock->awake();
+}
+
 void LogWriter::State::start_writer() {
   if (writer.joinable()) return;
 
   State* raw = this;
+  if (options.clock != nullptr) {
+    options.clock->attach([raw] { raw->wake.post(); });
+  }
   writer = std::thread{[raw] {
     process::ConfigureBackgroundThread();
     // Before any chunk, so the prefix leads the file. Records handed over
@@ -569,7 +619,7 @@ void LogWriter::State::start_writer() {
     bool streaming = false;
 
     for (;;) {
-      const auto now = std::chrono::steady_clock::now();
+      const auto now = raw->now();
       const auto next = raw->completed.load(std::memory_order_relaxed);
       const bool submitted =
           next != raw->submitted.load(std::memory_order_seq_cst);
@@ -668,7 +718,7 @@ void LogWriter::State::start_writer() {
         if (raw->options.before_timed_wait) {
           raw->options.before_timed_wait(deadline - now);
         }
-        raw->wake.wait_until(deadline);
+        raw->sleep_until(deadline, /*idle=*/false);
         raw->wakeups.fetch_add(1, std::memory_order_relaxed);
       } else {
         // An empty timed wake ends the stream: the next record finds the
@@ -681,7 +731,7 @@ void LogWriter::State::start_writer() {
              chunk->committed.load(std::memory_order_seq_cst) ==
                  chunk->written) &&
             !raw->stopping.load()) {
-          raw->wake.wait_until(sync_at);
+          raw->sleep_until(sync_at, /*idle=*/true);
           raw->wakeups.fetch_add(1, std::memory_order_relaxed);
         }
         raw->writer_idle.store(false, std::memory_order_seq_cst);

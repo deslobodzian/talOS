@@ -369,9 +369,13 @@ class Joystick {
   int axis_count() const { return data_.axis_count; }
   int button_count() const { return data_.button_count; }
   int pov_count() const { return data_.pov_count; }
-  double axis(int index) const;   // [-1, 1]; 0 past axis_count
+  // [-1, 1], whatever the packet carried (clamped; non-finite reads 0); 0
+  // past axis_count.
+  double axis(int index) const;
   bool button(int number) const;  // 1-based, as the DS numbers them
-  int pov(int index = 0) const;   // degrees clockwise from up; -1 centred
+  // Degrees clockwise from up, in [0, 360); -1 centred, past pov_count, or
+  // any other value the packet carried.
+  int pov(int index = 0) const;
   std::string_view name() const;
 
  private:
@@ -407,9 +411,13 @@ class DriverStation {
   bool estop() const;
   bool fms_attached() const;
 
-  driver_station::Alliance alliance() const;  // kUnknown until the first
-  int station() const;                        // 1-3; 0 unknown
-  double match_time() const;                  // seconds, as the DS counts
+  // kUnknown until the first packet, and for a byte outside the enum
+  // (data() keeps the byte as sent).
+  driver_station::Alliance alliance() const;
+  // 1-3; 0 until the first packet, and for a byte outside 1-3 (data() keeps
+  // the byte as sent).
+  int station() const;
+  double match_time() const;  // seconds, as the DS counts
 
   Joystick joystick(std::size_t port) const;  // port < kMaxJoysticks
 

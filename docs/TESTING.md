@@ -72,8 +72,45 @@ above it: `// REQ-SAFE-09` (C++), `# REQ-SAFE-09` (Python),
 `// REQ-SAFE-09` (TypeScript). The `REQ-` prefix keeps catalogue IDs apart
 from TODO.md item IDs (`REQ-RT-01` is not `RT-1`). The catalogue never lists
 test names; the tags are the link. A tag line starts with its first ID
-(`// REQ-SAFE-01, REQ-SAFE-02: why` tags both; a line of a Python docstring
-counts too); an ID later in a sentence is prose, not a tag.
+(`// REQ-SAFE-01, REQ-SAFE-02: why` tags both); an ID later in a sentence is
+prose, not a tag. A tag counts only when it is attached to a test case: in
+the comment block directly above it, with no blank line between (several
+tags may stack), or in a line of a Python test's own docstring. The case is
+one that runs: a gtest `TEST`, `TEST_F`, `TEST_P` or `TYPED_TEST`, or a
+fixture class one of them uses; a `test*` method of a Python
+`unittest.TestCase` class, or that class (above its decorators), as unittest
+collects them (not a module-level or nested function, nor a method of a class
+no TestCase inherits); or a TypeScript `test(`, `it(` or `describe(`. A
+disabled, skipped or compiled-out one holds none: `DISABLED_`, a
+`GTEST_SKIP()` that is a statement of the body itself (outside any block,
+condition or preprocessor branch), an `#if` branch a literal `0`, `false` or
+`1` rules out (a platform guard such as `#ifdef __linux__` compiles on some
+CI host and counts); a unittest `skip` or `expectedFailure`, or a `skipIf`,
+`skipUnless` or `pytest.mark.skipif` on a literal condition that skips, under
+any import alias, on the method, its class or a base class, and a
+`self.skipTest(`, `pytest.skip(` or `raise SkipTest` that is a statement of
+the method or its class's `setUp` / `setUpClass` itself (a `with` block's
+included); `.skip`, `.todo`, an `x` prefix, a `skip` or `todo` option of a
+literal true value, a call inside a disabled suite (`describe.skip(`,
+`.skipIf(...)(`) or an `if` branch a literal rules out (`if (false)`); and
+options the tool cannot read (a spread, a variable) fail closed. Comments and
+string literals, raw strings included, are no code. A case whose skip is
+decided at run time (one of those skips under a condition, a loop or a
+preprocessor branch, or a skip condition, option or enclosing `if` that is no
+literal; a `sys.platform` guard counts as running) holds its tags:
+`tools/trace.py --report` marks each such tag, and each row whose every tagged
+case is one, and a SAFE, CONTRACT or P0 row whose every tagged case is one
+counts as untested. An early return is not seen. A file header, a helper, a
+note between tests or inside a test's
+body is not a tag of any test. **[enforced: `tools/trace.py --check`, which
+names why a tag above a case that never runs does not count; the tags it
+counts today though no case holds them are listed in
+`tools/trace_unattached.txt`, which only shrinks: with `--base <rev>`, which
+CI's lint job and `tools/prepush.sh` pass through `tools/source_lints.sh`, a
+line absent from the list at the merge base with `<rev>` or a count raised
+since fails (a renamed file's line moves at its count or lower); a change
+that introduces the list, absent at its merge base, is held by the exact
+counts alone, and the check says so]**
 
 - Every SAFE, CONTRACT, and P0 requirement has a tagged test at its cheapest
   tier or below, or names the bench procedure ([BENCH.md](BENCH.md)) or open
@@ -186,10 +223,48 @@ Where RULES.md 12 is read too broadly or too narrowly:
    tests included (`setTimeout`, `Date.now`, `performance.now`), and the
    test helpers they include (`*_test_support`, `*_test_helpers`,
    `*_testing`, the `testing` Sim headers and module, headers under a
-   `testdata` directory); a test of
+   `testdata` directory), for sleeps (`sleep_for`, `sleep_until`,
+   `usleep`, `nanosleep`, any `sleep(` call, `asyncio.sleep` included, a
+   `poll`, `ppoll` or `select` on no descriptor with a nonzero timeout,
+   `select.select([], [], [], t)`, `threading.Timer`, a
+   `RealtimeEventLoop`'s `run_for`, judged by the nearest declaration of
+   the loop's name or of the accessor returning it, through a smart
+   pointer or an `auto` initializer too, so a `SimulatedEventLoop`'s is
+   none) and clock reads
+   (`steady_clock`, `system_clock` and `high_resolution_clock::now`,
+   `clock_gettime`, `gettimeofday`, `timespec_get`, `Poller::now`, Python
+   `time.time`,
+   `time.monotonic`, `time.clock_gettime`, `time.perf_counter`,
+   `time.process_time` and their `_ns` forms); a test of
    a higher tier that uses the real clock is listed with its reason and its
    number of hit lines, which may only shrink, in
-   `tools/lint_test_time_allowlist.txt`]**
+   `tools/lint_test_time_allowlist.txt`; the reason starts with the test's
+   lane (`integration:`), which must be the cheapest lane among the tags of
+   the Bazel test rules that run the file (list it, or depend on a library
+   that lists it), and a `fast:` line is a fast-lane breach still open
+   unless its reason shows nothing waits a duration on it (a
+   `setTimeout(0)` turn, a clock read that is itself the test's subject). A
+   claim no rule the lint can read runs fails: list the file literally in
+   its rule's `srcs` (the lint also reads the BUILD file's own names, `+`,
+   `select()`, `glob()` and comprehensions; a name loaded from a `.bzl`
+   file, or a test macro whose name does not end `_test`, it cannot), and
+   one it cannot follow (a binary that builds a helper) is printed as an
+   `unverified lane claim` and counted. A test outside Bazel names its
+   build instead of a lane: `gradle:` for a GradleRIO test under a
+   `build.gradle`'s `src/test/`, `script:` for a program a CI workflow runs
+   that no Bazel test owns; each is checked against where the file is, so
+   a Bazel test cannot take one. Hits a
+   widened pattern found are a `baseline:` section of that file, observed
+   and not yet reviewed, and closed: `tools/lint_test_time_frozen.txt`
+   holds its keys and exact counts, so a new hit cannot join it, a key
+   whose baseline line is gone fails until it is deleted, and a lowered
+   line fails until its frozen count is lowered with it. The lint does not see a timed wait on a
+   descriptor, a condition variable or a future (`poll`/`select`/
+   `epoll_wait` on a descriptor, `wait_for`, `wait_until`,
+   `Event.wait(t)`), a timeout argument (`subprocess`'s `timeout=`,
+   `settimeout`), `alarm`, or a `sleep` in a shell script a test writes or
+   runs: in this tree these are mostly bounds on a hang (item 3), and
+   telling one from a wait an assertion depends on is review]**
 2. **Logic with a deadline takes its clock as a parameter**, so the policy
    (supervision deadlines, restart windows, retry intervals) is a component
    test in milliseconds and integration keeps one real spawn per mechanism.
@@ -199,14 +274,49 @@ Where RULES.md 12 is read too broadly or too narrowly:
    `sleep(100ms); EXPECT(...)` is banned.
 4. **Ports are bound at 0** and read back. `exclusive` is for tests that own
    a host-wide resource (the whole-graph e2e tests), not for fixed ports.
-   Studio's bridge accepts `--studio-http-port 0` and the launcher records
-   its bound port as `http_port` in `manifest.json`. The accepted exception
+   `studio_bridge` takes its HTTP port as its second positional argument
+   (0 included) and prints the port it bound (`listening <port>`); the
+   launcher's `--studio-http-port 0` passes 0 to the bridge it starts and
+   records the bound port as `http_port` in `manifest.json`. The accepted
+   exception
    is the gateway UDP link (`--remote-port`, `--local-port`,
    `sim_gateway --port`), where both ends open mutually `connect()`ed UDP
    sockets and refuse port 0: tests reserve and release UDP ports below the
    OS ephemeral range (`20000..31999`) before the launch and report bind
    failures directly (`HardwareNode::Open()` names failed binds, and
    `//studio:drive_browser_test` names the member's failed-bind log line).
+   They pick them from a random start (`talOS/build/udp_ports.py`,
+   `talOS/launcher/testdata/udp_ports.h`), never from the process id: under
+   Bazel's Linux sandbox every test run has its own PID namespace, where
+   concurrent runs see the same small pid, while the network namespace (and
+   `/dev/shm`) is the host's. A name in `/dev/shm` goes through
+   `ShmObjectName`, which `TEST_TMPDIR` makes per run.
+   The parent's pid, a thread id, the process group and the session id
+   repeat the same way, so a test computes no number (a port, a seed, an
+   offset) from any of them: it uses one as text, in a signal or in a
+   comparison. **[enforced: `tools/check_testing_rules.py` refuses
+   arithmetic on a pid (`getpid()`, `getppid()`, a thread id, `getpgrp()`,
+   `getpgid()`, `getsid()`, shell `$$`, `$BASHPID`, `$PPID`, under any
+   alias, through a variable or a function of the same file that returns
+   one), a pid handed to a byte-order, seeding or division call or used as
+   an address's port, a pid function passed as a value, and a read of
+   `/proc/self/stat`, `/proc/self/status` or the `/proc/self` link; a line
+   computing with a pid for another reason is listed with that reason in
+   `tools/pid_arithmetic_exemptions.txt`; a pid that reaches a number
+   through another call or another file is review]** A name built from a
+   pid collides the same way once it leaves the run's `TEST_TMPDIR`: a
+   test does not set `TALOS_SHM_NAMESPACE` from one (`TEST_TMPDIR` already
+   isolates the run) nor name a path in `/tmp` or `/dev/shm` after one,
+   except in a function that names `TEST_TMPDIR`, as the fallback for a
+   run outside Bazel. **[enforced, observing: `tools/check_testing_rules.py`
+   finds such a name (Python, C-family and shell; through variables,
+   helpers returning a pid and constants naming the directory or the
+   variable, of the same file) and fails on a file whose count differs
+   from its line in `tools/pid_name_baseline.txt`, today's hits; with
+   `--base <rev>`, which CI's lint job and `tools/prepush.sh` pass through
+   `tools/source_lints.sh`, also on a line that list lacked or held lower
+   at the merge base with `<rev>` (a merge base without the list holds no
+   line); a name built through another file is review]**
 5. **Randomness is seeded and printed**, settable from the environment
    (`TALOS_SOAK_SEED`).
 6. **A wall-clock bound comes from a requirement.** A perf test or timed e2e
@@ -241,7 +351,8 @@ Where RULES.md 12 is read too broadly or too narrowly:
 Every node gets a `Sim`/`SimHardware` (C++) or `talos.testing` (Python) test
 file with these cases, under these names (Python: `test_<snake_case>`).
 `bazel run //tools:check_node_matrix -- [PATH...]` reports each node test's
-cases as present, n/a, parity (below) or missing and fails on a missing one. **[enforced:
+cases as present, may skip (case 12, below), n/a, parity (below) or missing
+and fails on a missing one. **[enforced:
 the CI lint job and `tools/prepush.sh` run it (`tools/source_lints.sh`) with `--baseline tools/check_node_matrix_baseline.txt`,
 a list of known-missing cases that only shrinks and is empty today]**
 
@@ -268,15 +379,53 @@ Required cases by role:
 | producer (`TargetLane` writer: `teleop`, a robot's driver or autonomous node) | 1 as `SendsAtALiveInput`; 2 and 6 as `DisabledRobotReleasesItsLanes` and `DriverStationLossReleasesItsLanes`; 9; 11 as `NewGenerationDisarms`; 12 |
 | observer (the bench `gyro`, a camera node, an estimator) | 1 as `PublishesFromALiveInput`; 3 as `StaleInputClearsValidity` (`state` still published, validity cleared, when its input is stale); 9; 12 |
 
-The lint checks the node packages under `examples`, `bench`, and
-`tools/scaffold_testdata` and every package their configs' manifests launch. It
-takes the role from the package's sources (a `Motor`, `DigitalOutput`,
-`PwmOutput` or a `talos::mechanisms` block owning a motor: actuator; else a
-`TargetLane`, `OperatorArming` or `detail::TargetAccess`: producer; else
-observer). A
+The lint checks the node packages under `examples`,
+`tools/scaffold_testdata` and every in-tree robot's root (a tracked
+top-level directory other than `talOS` holding
+`main_processor/configuration/robot.toml`, as `new_robot` writes it: `bench`
+and any robot it generated), and every package their configs' manifests
+launch. A
+package is an actuator when any TOML config runs its node with a motor,
+digital output or PWM output, resolving the node as config load does (its
+subsystem file merged over that file's `defaults`, or the entry's, either
+file naming the node in `[subsystem]` or at its top level; a robot config's
+`[subsystems]` entry after its `include`s, whose `node` wins), or when its
+sources construct a `Motor`, `DigitalOutput`, `PwmOutput` or a
+`talos::mechanisms` block owning a motor, however the namespace is spelled;
+else a producer when they hold a `TargetLane`, `OperatorArming` or
+`detail::TargetAccess`; else an observer. A
 `// matrix: role <role> (reason)` comment overrides it, never away from
 actuator; a Python package that only wraps C++ nodes (`talos.cpp_node`) is
-checked in its C++ package. A package whose node rules all set
+checked in its C++ package. A case is present only when its test asserts
+and is never skipped: the part of it that runs (up to an unconditional
+`return`) holds an assertion (`EXPECT_*`, `ASSERT_*`, `FAIL`,
+`ADD_FAILURE`; in Python `assert`, an `assert*` or `fail` call, `raises`;
+an assertion of a literal truth, such as `EXPECT_TRUE(true)` or
+`assert True`, is none) or calls a function that does, and nothing
+disables it (`DISABLED_`) or always skips it (a `GTEST_SKIP` in a
+statement that runs whenever the body does, directly, through a function it
+calls, or in its fixture's `SetUp`; in Python a skip decorator, or a skip
+in the test, a function it calls or its class's `setUp`). A function
+called is one of the test file, by name, or one whose body the lint finds
+in another file: in C++ a header a quoted `#include` of the test (or of a
+header it reaches) names, resolved from the including file's directory,
+its Bazel repository's root or the workspace, a name the test file defines
+being the test file's and one two headers define asserting only when both
+do; in Python a module-level function of a module a module-level import
+names. A helper it cannot find (an include or import that resolves to no
+workspace file, a declaration whose body is in a `.cc`, a method of an
+imported class) is not followed, and the case is missing. A C++ case
+counts only when a test of its name is compiled, and runs, on both Linux
+and macOS: the lint decides a preprocessor condition only when it is a
+literal (`#if 0`, `#if 1`) or tests the host's platform macro
+(`__linux__`, `__APPLE__`), so a case under a build macro, a compound
+condition or one platform alone (without a twin for the other, or the
+`#else`) is missing. A case whose skip is decided at run time (a
+`GTEST_SKIP`, or a call of a function holding one, under a condition or a
+loop, or in its fixture's `SetUp` so), as `tools/trace.py` reads one
+(§3), is missing, but for case 12, whose skip under a sanitizer is
+expected (below): the lint counts it and marks it `ok?`, may skip.
+A package whose node rules all set
 `testonly = True` is a test fixture, such as the bundle test's
 `bench/main_processor/bundle_testdata`: no robot's bundle can carry it
 (Bazel refuses a target that is not testonly depending on one, and
@@ -356,8 +505,15 @@ of `examples/robot_repo`), and in the repository
 `bazel run //tools:new_robot -- <name> --standalone DIR` makes of that
 fixture, which also fails when the fixture has a tracked file
 `new_robot`'s template does not place, and whose packages load with talOS
-held at `talos/` as its README's submodule would be **[enforced: CI's robot-repo job and
-`tools/prepush.sh`]**.
+held at `talos/` as its README's submodule would be; the same script runs
+`bazel run //tools:new_robot -- <name> --mechanism <mech> --lang cpp` in a
+copy of the talOS checkout and `bazel test //<name>/...` on what it wrote,
+its configuration `BUILD` included, and first fails, naming every
+drifting file, when a file `new_subsystem` writes for the fixture's
+`roller/` and `gate/` (their sources, tests and `testdata/`, subsystem
+files, `robot.toml` and manifest) differs from the fixture's, outside the
+script's commented `example_exclusions` **[enforced: CI's robot-repo job
+and `tools/prepush.sh`]**.
 
 ## 8. Flakes
 
@@ -400,13 +556,19 @@ the host can run it. It is never noise.
    host, the host is unqualified for that test (§6.7).
 5. **A sanitizer changes time, not truth.** A test that fails only under a
    sanitizer by timeout either has a wall-clock wait (wrong tier) or needs
-   `no_asan`/`no_tsan`/`no_macos_sanitizer` with the reason on the same line.
+   `no_asan`/`no_tsan`/`no_macos_sanitizer`, written as that literal, with
+   its reason, five words or more (a word is two or more letters; three of
+   them different words of four or more), in a comment on the tag's line or
+   directly above it (above the `tags` list that holds it included; the
+   rule's own leading comment does not count). **[enforced:
+   `tools/check_testing_rules.py` (CI lint job and `tools/prepush.sh` via
+   `tools/source_lints.sh`)]**
 
 ## 9. Lanes and CI
 
 A **lane** is a set of tests run together at one cost. Lanes, by tier:
 
-| Lane | Tiers | Budget per target |
+| Lane | Tiers | Budget per test action |
 |---|---|---|
 | fast | unit, component, contract, bounded fuzz | 5 s |
 | heavy | CPU-bound deterministic component or contract (calibration, render-and-detect) | 120 s |
@@ -414,6 +576,10 @@ A **lane** is a set of tests run together at one cost. Lanes, by tier:
 | e2e | e2e, `exclusive` | 180 s |
 | perf | perf, `exclusive` | 60 s |
 | soak | soak, `manual` | set by `TALOS_SOAK_SECONDS` |
+
+A budget holds for each test action: one run of a target, or one shard of
+a sharded target (`shard_count`), so a sharded target's total time may be
+its shard count times the budget.
 
 A target's lane is its tag: `heavy`, `integration`, `e2e` or `perf`. An
 untagged test is in the fast lane, so a new test lands there unless its rule
@@ -462,6 +628,11 @@ CI policy:
 - CI runs on pushes to `main`, `hardening/**` and `feature/**` and on pull
   requests to `main`, so a work branch uses one of those prefixes. A pull
   request is not required.
+- Every commit pushed to `main` gets its own run, which a later push
+  neither cancels nor replaces (its concurrency group carries the commit),
+  so each commit on `main` is judged. On any other branch or pull request
+  a newer push cancels the older run, and the newer run's diff-scoped
+  checks cover the whole branch since it left `main`.
 - Linux carries the full per-push gate: build, suite, sanitizers, lint.
 - CI jobs select lanes by the configs above: Linux runs `//...` plain and under `--config=asan` and
   `--config=tsan` (including the pure-C++ full-graph simulation test
@@ -485,21 +656,27 @@ CI policy:
 What each job runs, and on which trigger, is in
 [`.github/workflows/`](../.github/workflows/); this file does not restate it.
 
+CI's test steps restore a Bazel disk cache saved by runs on `main` and
+pass no `--nocache_test_results`, so a test not tagged `external` whose
+inputs match a result in that cache reports `(cached) PASSED` without
+running; `tools/prepush.sh` passes the flag and runs every test.
 A workstation run misses what only CI's conditions expose: a clean checkout
 with no untracked or uncommitted file, every tracked file read-only (a test
 that copies a source with its mode and then writes the copy fails there;
-copy contents, `shutil.copyfile`), test results never cached from an
-earlier run, and no host package headers: Bazel's autodetected toolchain
+copy contents, `shutil.copyfile`), and no host package headers: Bazel's autodetected toolchain
 searches `/usr/include`, so an include that no declared dependency provides
 compiles against a workstation's installed package and fails in CI
 (`tools/check_host_includes.py`, which CI's Linux job runs after its
 build, reads the build's `.d` files for it).
 `tools/prepush.sh`, the pre-push rung
 ([DEVELOPMENT.md §5](DEVELOPMENT.md#5-verification-ladder)), reproduces
-them. CI's source lints (test time, testing rules (`perf` host qualification
-and `e2e`/`soak` failure artifacts), links, requirement trace, node test
+them. CI's source lints (test time, testing rules (`perf` host qualification,
+`e2e`/`soak` failure artifacts, no number or shared name from a process
+id, its pid-name baseline held to the diff base), links, TODO.md citations
+(`tools/check_todo_citations.py`), requirement trace, node test
 matrix, METHODOLOGY.md §13's `bazel_dep` table, `layers-src`
-(`tools/check_layers.py --source-only`), and the RULES.md 4
+(`tools/check_layers.py --source-only`), the wire codecs' byte order
+(`tools/check_wire_byte_order.py`), and the RULES.md 4
 commissioning check against the diff base) are
 one script, `tools/source_lints.sh`, which CI's lint job and
 prepush's `source-lints` step both run. One doc check needs the compiler
@@ -511,8 +688,16 @@ prints from the defining headers (RULES.md 9). CI's sanitizer jobs are
 runs. Prepush also runs CI's clang-format and clang-tidy checks
 (`tools/format.sh`, `tools/tidy.sh`, which says when this host cannot run
 it), CI's RoboRIO-in-the-loop check, and under `--full`
-a short soak seed. The main clang-tidy pass covers what Bazel builds, the
-sources and headers in its `compile_commands.json`. The RoboRIO program's own
+a short soak seed. The main clang-tidy pass covers what Bazel builds: the
+sources in its `compile_commands.json`, and the headers they include where
+`.clang-tidy`'s `HeaderFilterRegex` matches them. It reads only the entries
+Bazel built (not those of a configuration it built nothing in, such as an
+analysis test's transition, nor one naming a missing `_virtual_includes`
+directory), and fails naming a changed file left with none ("no built
+compile entry"). It names a changed header
+the filter does not match with a warning, and
+`//tools:run_clang_tidy_header_filter_test` holds the first-party
+directories outside it to a baseline. The RoboRIO program's own
 sources under `controller_processor/rio/src` are built by Gradle with compiler
 warnings (`-Wall -Wextra -pedantic -Werror -Wno-unused-parameter` for the
 RoboRIO and the Linux and macOS desktop builds, macOS adding

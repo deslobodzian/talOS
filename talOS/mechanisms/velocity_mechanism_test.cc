@@ -13,6 +13,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -32,25 +33,19 @@
 #include "talOS/node/testing.h"
 
 namespace talos::mechanisms {
-namespace detail {
-double StepSpinDown(double goal_rps, double previous_rps, double max_rps,
-                    double spin_down_rps2, double dt_s);
-bool StepVelocityReadiness(bool was_at_speed, int& entry_ticks,
-                           double velocity_rps, double goal_rps,
-                           double entry_rps, double exit_rps,
-                           int entry_tick_count, bool velocity_recent);
-}  // namespace detail
 namespace {
 
 using namespace std::chrono_literals;
 using hardware::Mode;
 using testing::DsPacket;
 using testing::PublishTarget;
+using testing::ReleaseTarget;
 using testing::Sim;
 using testing::SimHardware;
 namespace ds = driver_station;
 
-// Exit band: max(2, 0.1 * |goal|), 6 rps at 60. The neighbor's wheel stays
+// Exit band: max(2, 0.1 * |goal|), 6 rps at 60. The gain slot is 2, not the
+// default, so a request that dropped it would show. The neighbor's wheel stays
 // connected, so a lost flywheel is the loss of one device, as on a robot,
 // and only the mechanism's own feedback gate stops it; losing every device
 // is the gateway's fault (SimHardwareTotalLoss), which disables the robot.
@@ -67,6 +62,7 @@ at_speed_entry_rps = 2.0
 at_speed_exit_frac = 0.1
 at_speed_entry_tick_count = 3
 spin_down_rps2 = 100.0
+slot = 2
 
 [subsystems.neighbor.motors.wheel]
 can_id = 2
@@ -74,8 +70,15 @@ can_id = 2
 
 // A robot node around one VelocityMechanism, driven by its teleop lane.
 struct Shooter {
-  explicit Shooter(Node& node) : flywheel{node, "flywheel"}, target{node} {}
+  explicit Shooter(Node& node)
+      : flywheel{node, "flywheel"},
+        target{node},
+        link{&node.extension<HardwareLink>()},
+        node{&node} {}
   void update() {
+    link_age = link->age();  // the State this tick reads, for the tests
+    tick_gap = node->now() - last_tick;
+    last_tick = node->now();
     if (const control::VelocityTarget* t = target.get()) {
       flywheel.set_goal(t->velocity_rps(), t->feedforward_v());
     } else {
@@ -85,6 +88,11 @@ struct Shooter {
   }
   VelocityMechanism flywheel;
   Target<control::VelocityTarget> target;
+  const HardwareLink* link;
+  Node* node;
+  Duration link_age{};
+  Time last_tick{};
+  Duration tick_gap{};  // since the previous update()
 };
 
 class VelocityMechanismTest : public ::testing::Test {
@@ -124,8 +132,8 @@ class VelocityMechanismTest : public ::testing::Test {
   SimHardware hw{sim};
 };
 
-// REQ-SAFE-01: a live goal drives the velocity loop with its feedforward
-// and reaches at_speed.
+// A live goal drives the velocity loop with its feedforward on its
+// configured gain slot and reaches at_speed.
 // REQ-SAFE-37
 TEST_F(VelocityMechanismTest, DrivesAtALiveLane) {
   hw.ideal_motors();
@@ -133,6 +141,7 @@ TEST_F(VelocityMechanismTest, DrivesAtALiveLane) {
   EXPECT_EQ(Applied().mode, Mode::kVelocity);
   EXPECT_DOUBLE_EQ(Applied().demand, 60.0);
   EXPECT_DOUBLE_EQ(Applied().feedforward_v, 1.5);
+  EXPECT_EQ(Applied().slot, 2) << "the configured gain slot";
   EXPECT_TRUE(flywheel().at_speed());
   const control::VelocityState state = flywheel().state();
   EXPECT_DOUBLE_EQ(state.velocity_rps(), 60.0);
@@ -163,6 +172,109 @@ TEST_F(VelocityMechanismTest, AtSpeedNeedsConsecutiveEntryTicks) {
   EXPECT_TRUE(flywheel().at_speed());
 }
 
+// At speed counts only ticks the node observed in a row: a driving tick more
+// than two periods after the last (a stalled node, which the bridge's owner
+// timeout may have sent neutral while the wheel coasted) loses at speed and
+// counts as the first entry tick. From two entry ticks, or at speed, the
+// node pauses; the wheel stays in the entry band (59, or coasting to 58.5
+// during a 100 ms stall the bridge ended in neutral). A 10 ms pause (two
+// periods) is observed: at speed on the tick back. One tick more (15 ms) and
+// the stall restart the count: at speed two ticks after the tick back.
+// REQ-SAFE-37
+TEST_F(VelocityMechanismTest, AtSpeedRestartsAfterANodeStall) {
+  struct Row {
+    std::chrono::milliseconds pause;
+    bool bridge_neutralizes;
+    bool at_speed_back;
+  };
+  for (const bool start_at_speed : {false, true}) {
+    for (const Row& row : {Row{10ms, false, true}, Row{15ms, false, false},
+                           Row{100ms, true, false}}) {
+      SCOPED_TRACE(::testing::Message()
+                   << (start_at_speed ? "at speed" : "two entry ticks")
+                   << ", pause " << row.pause.count() << " ms");
+      sim.step(110ms);  // the lane goes stale: readiness starts over
+      SetVelocity(59.0);
+      Drive(60.0, start_at_speed ? 15ms : 10ms);
+      ASSERT_EQ(flywheel().at_speed(), start_at_speed);
+      sim.pause("shooter", row.pause);
+      bool saw_neutral = false;
+      for (auto t = 0ms; t < row.pause; t += 5ms) {
+        if (t == 60ms) hw.set_motor("shooter", "flywheel", 0.0, 58.5);
+        PublishTarget(sim, "shooter", "teleop",
+                      control::VelocityTarget{60.0, 0.0});
+        sim.step(5ms);
+        if (t + 5ms < row.pause && Applied().mode == Mode::kNeutral) {
+          saw_neutral = true;
+        }
+      }
+      EXPECT_EQ(saw_neutral, row.bridge_neutralizes);
+      ASSERT_EQ(shooter.tick_gap, row.pause);
+      ASSERT_EQ(Applied().mode, Mode::kVelocity);
+      EXPECT_EQ(flywheel().at_speed(), row.at_speed_back)
+          << "on the tick back, at " << flywheel().velocity_rps();
+      if (!row.at_speed_back) {
+        Drive(60.0, 5ms);
+        EXPECT_FALSE(flywheel().at_speed()) << "one tick later";
+        Drive(60.0, 5ms);
+        EXPECT_TRUE(flywheel().at_speed()) << "two ticks later";
+      }
+    }
+  }
+}
+
+// A node whose ticks land persistently more than two periods apart (15 ms,
+// or 45 ms, within the 50 ms owner timeout, so the bridge applies every
+// command and the ideal wheel stays at 60) counts each tick as the first
+// entry tick: with at_speed_entry_tick_count 3 it is never at speed, and
+// with 1 it is at speed on every tick. A stated limit (README.md,
+// VelocityMechanism).
+// REQ-SAFE-37
+TEST(VelocityMechanism, AtSpeedUnderPersistentTickGapsNeedsAnEntryCountOfOne) {
+  struct Row {
+    int entry_tick_count;
+    std::chrono::milliseconds gap;
+    bool at_speed;
+  };
+  for (const Row& row :
+       {Row{3, 15ms, false}, Row{3, 45ms, false}, Row{1, 15ms, true}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "entry count " << row.entry_tick_count << ", ticks "
+                 << row.gap.count() << " ms apart");
+    std::string toml = kRobotToml;
+    const std::string from = "at_speed_entry_tick_count = 3";
+    toml.replace(
+        toml.find(from), from.size(),
+        "at_speed_entry_tick_count = " + std::to_string(row.entry_tick_count));
+    Sim sim = Sim::FromToml(toml);
+    auto& shooter = sim.add<Shooter>("shooter");
+    SimHardware hw{sim};
+    hw.enable();
+    hw.ideal_motors();
+    hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+    sim.step(10ms);
+    for (int tick = 0; tick < 8; ++tick) {
+      PublishTarget(sim, "shooter", "teleop",
+                    control::VelocityTarget{60.0, 0.0});
+      sim.step(5ms);
+    }
+    ASSERT_TRUE(shooter.flywheel.at_speed());
+    for (int tick = 0; tick < 30; ++tick) {
+      sim.pause("shooter", row.gap);
+      for (auto t = 0ms; t < row.gap; t += 5ms) {
+        PublishTarget(sim, "shooter", "teleop",
+                      control::VelocityTarget{60.0, 0.0});
+        sim.step(5ms);
+        ASSERT_EQ(hw.applied_motor("shooter", "flywheel").mode,
+                  Mode::kVelocity);
+      }
+      ASSERT_EQ(shooter.tick_gap, row.gap);
+      ASSERT_DOUBLE_EQ(shooter.flywheel.velocity_rps(), 60.0);
+      EXPECT_EQ(shooter.flywheel.at_speed(), row.at_speed) << "tick " << tick;
+    }
+  }
+}
+
 // Once at speed it stays inside the exit band, leaves past it, and must
 // re-enter the entry band for the full count.
 // REQ-SAFE-37
@@ -184,6 +296,25 @@ TEST_F(VelocityMechanismTest, ExitBandHysteresis) {
   EXPECT_FALSE(flywheel().at_speed());
   Drive(60.0, 10ms);
   EXPECT_TRUE(flywheel().at_speed());
+}
+
+// At a low goal the exit band is the entry band, never narrower: at 10 rps,
+// 0.1 * |goal| is 1 rps, below the 2 rps entry band, so the exit band is
+// 2 rps. Entered 1.5 rps off, at speed holds there and at exactly 2 rps off,
+// and is lost 2.1 rps off.
+// REQ-SAFE-37
+TEST_F(VelocityMechanismTest, ExitBandIsNeverNarrowerThanTheEntryBand) {
+  SetVelocity(8.5);
+  Drive(10.0, 15ms);  // three entry ticks
+  ASSERT_TRUE(flywheel().at_speed());
+  Drive(10.0, 20ms);
+  EXPECT_TRUE(flywheel().at_speed()) << "1.5 rps off, inside max(2, 1)";
+  SetVelocity(8.0);
+  Drive(10.0, 20ms);
+  EXPECT_TRUE(flywheel().at_speed()) << "2 rps off, on the exit band";
+  SetVelocity(7.9);
+  Drive(10.0, 5ms);
+  EXPECT_FALSE(flywheel().at_speed()) << "2.1 rps off, past the exit band";
 }
 
 // A changed goal restarts readiness, even inside the entry band.
@@ -356,50 +487,326 @@ TEST_F(VelocityMechanismTest, SpinDownLimitsALiveDropButNotNeutral) {
   ExpectNeutral();
 }
 
-// Negative dt during spin-down must never accelerate away from goal or past
-// +-max_rps, and a NaN velocity while at_speed must drop readiness immediately.
-// REQ-SAFE-37
-TEST(VelocityMechanismGuards, NegativeDtSpinDownAndNaNReadiness) {
-  // Positive speed winding down with negative dt must hold previous, not ramp
-  // up past max_rps.
-  EXPECT_DOUBLE_EQ(
-      detail::StepSpinDown(/*goal_rps=*/0.0, /*previous_rps=*/80.0,
-                           /*max_rps=*/80.0,
-                           /*spin_down_rps2=*/100.0, /*dt_s=*/-0.5),
-      80.0);
-  // Negative speed winding down with negative dt must hold previous, not ramp
-  // more negative past -max_rps.
-  EXPECT_DOUBLE_EQ(
-      detail::StepSpinDown(/*goal_rps=*/0.0,
-                           /*previous_rps=*/-80.0,
-                           /*max_rps=*/80.0,
-                           /*spin_down_rps2=*/100.0, /*dt_s=*/-0.5),
-      -80.0);
-  // Out-of-bounds previous command is clamped to [-max_rps, max_rps].
-  EXPECT_DOUBLE_EQ(detail::StepSpinDown(/*goal_rps=*/0.0,
-                                        /*previous_rps=*/120.0,
-                                        /*max_rps=*/80.0,
-                                        /*spin_down_rps2=*/100.0, /*dt_s=*/0.0),
-                   80.0);
-  // Opposite-sign tiny velocities whose product underflows to -0.0 still
-  // engage spin-down rather than jumping instantaneously across zero on dt=0.
-  EXPECT_DOUBLE_EQ(detail::StepSpinDown(/*goal_rps=*/-1e-200,
-                                        /*previous_rps=*/1e-200,
-                                        /*max_rps=*/80.0,
-                                        /*spin_down_rps2=*/100.0, /*dt_s=*/0.0),
-                   1e-200);
+// A tick that drives nothing leaves the wheel spinning, so the goal after
+// it is ramped from the measured velocity, not commanded at once: a wheel at
+// +80 rps released for one tick and then sent -80 (shoot, then unjam). At
+// 100 rps/s the reversal takes 1.6 s; 0.1 s into it the command has fallen
+// 10 rps. REQ-SAFE-37
+TEST_F(VelocityMechanismTest, SpinDownAfterATickWithoutAGoalStartsAtTheWheel) {
+  hw.ideal_motors();
+  Drive(80.0, 40ms);
+  ASSERT_DOUBLE_EQ(Applied().demand, 80.0);
+  ReleaseTarget<control::VelocityTarget>(sim, "shooter", "teleop");
+  sim.step(5ms);
+  ASSERT_EQ(Applied().mode, Mode::kNeutral);
+  Drive(-80.0, 5ms);
+  EXPECT_EQ(Applied().mode, Mode::kVelocity);
+  EXPECT_DOUBLE_EQ(flywheel().goal_rps(), -80.0);
+  const double wheel_rps = flywheel().velocity_rps();
+  ASSERT_GT(wheel_rps, 70.0) << "one neutral tick leaves the wheel spinning";
+  EXPECT_DOUBLE_EQ(flywheel().commanded_rps(), wheel_rps)
+      << "the reversal starts at the wheel's speed";
+  Drive(-80.0, 100ms);
+  EXPECT_NEAR(flywheel().commanded_rps(), wheel_rps - 10.0, 0.6);
+}
 
-  // NaN or Inf velocity while latched at_speed drops readiness and resets
-  // entry_ticks.
-  const double nan = std::numeric_limits<double>::quiet_NaN();
-  const double inf = std::numeric_limits<double>::infinity();
-  for (const double bad_vel : {nan, inf, -inf}) {
-    int entry_ticks = 3;
-    EXPECT_FALSE(detail::StepVelocityReadiness(
-        /*was_at_speed=*/true, entry_ticks, bad_vel, /*goal_rps=*/60.0,
-        /*entry_rps=*/2.0, /*exit_rps=*/6.0, /*entry_tick_count=*/3,
-        /*velocity_recent=*/true));
-    EXPECT_EQ(entry_ticks, 0);
+// A sample is judged by its age at the tick: its age at its State plus that
+// State's age, so a gap in States (a quiet link, connected() still true
+// below command_timeout_us) ages it as a CAN gap does. The wheel's last
+// sample reads +80 and a goal arrives after a stale spell, on a tick whose
+// State is 15 ms old (two States lost): a sample 5'000 us old at that State,
+// 20'000 us at the tick and so exactly ReadinessAgeBound, starts the ramp at
+// 80; one 1 us older sends neutral. Neither do 90 ms without a State (17
+// lost) on a sample 0 us old at it, nor a CAN gap that left the sample
+// 25'000 us old at a State the tick reads at once, with goal -80: a ramp
+// from the old +80 would spin a braking wheel back up, and the goal at once
+// would reverse a spinning flywheel. A refused tick drives nothing and
+// reports no goal, and the next tries again: once frames return (a braked
+// wheel at 78 rps after the CAN gap), the first tick that reads a recent
+// sample starts the ramp at the speed it measured and falls 0.5 rps per
+// 5 ms tick. After the CAN gap that takes one more neutral tick, the State
+// already out carrying the old sample. States are 5 ms apart here, so the
+// link's part is pinned and the bound's two sides are set in the sample's
+// age.
+// REQ-SAFE-37
+TEST_F(VelocityMechanismTest, SpinDownStartsOnlyFromASampleRecentAtTheTick) {
+  hw.ideal_motors(false);
+  struct Row {
+    int lost_states;
+    std::uint32_t velocity_age_us;
+    double goal_rps;
+    bool drives;
+    int neutral_ticks_after;  // before the retry drives
+    double restart_rps;
+  };
+  for (const Row& row :
+       {Row{2, 5'000, 0.0, true, 0, 0.0}, Row{2, 5'001, 0.0, false, 0, 80.0},
+        Row{17, 0, 0.0, false, 0, 80.0},
+        Row{0, 25'000, -80.0, false, 1, 78.0}}) {
+    SCOPED_TRACE(::testing::Message() << "lost " << row.lost_states << " age "
+                                      << row.velocity_age_us);
+    sim.step(110ms);  // the lane goes stale: neutral, no previous command
+    hw.set_motor("shooter", "flywheel", 0.0, 80.0, 0, row.velocity_age_us);
+    sim.step(5ms);  // the last State before the gap carries it
+    if (row.lost_states > 0) {
+      hw.lose_states(row.lost_states);
+      sim.step(5ms * row.lost_states);
+    }
+    Drive(row.goal_rps, 5ms);
+    ASSERT_EQ(shooter.link_age,
+              5ms * (row.lost_states + 1));  // the State this tick read
+    ASSERT_TRUE(flywheel().connected());
+    if (row.drives) {
+      EXPECT_EQ(Applied().mode, Mode::kVelocity);
+      EXPECT_DOUBLE_EQ(Applied().demand, 80.0);
+      EXPECT_DOUBLE_EQ(flywheel().commanded_rps(), 80.0);
+      continue;
+    }
+    EXPECT_EQ(Applied().mode, Mode::kNeutral) << "demand " << Applied().demand;
+    EXPECT_FALSE(flywheel().driving());
+    EXPECT_EQ(flywheel().phase(), VelocityPhase::kStopped);
+    EXPECT_DOUBLE_EQ(flywheel().commanded_rps(), 0.0);
+    EXPECT_DOUBLE_EQ(flywheel().goal_rps(), 0.0);
+    EXPECT_FALSE(flywheel().at_speed());
+
+    hw.set_motor("shooter", "flywheel", 0.0, 78.0);  // frames again
+    int neutral_ticks = 0;
+    for (; neutral_ticks < 10; ++neutral_ticks) {
+      Drive(row.goal_rps, 5ms);
+      if (Applied().mode != Mode::kNeutral) break;
+      EXPECT_FALSE(flywheel().driving());
+    }
+    EXPECT_EQ(neutral_ticks, row.neutral_ticks_after);
+    for (const double step_rps : {0.0, 0.5, 1.0}) {
+      if (step_rps > 0) Drive(row.goal_rps, 5ms);
+      EXPECT_EQ(Applied().mode, Mode::kVelocity);
+      EXPECT_NEAR(Applied().demand, row.restart_rps - step_rps, 1e-9);
+      EXPECT_NEAR(flywheel().commanded_rps(), row.restart_rps - step_rps, 1e-9);
+      EXPECT_DOUBLE_EQ(flywheel().goal_rps(), row.goal_rps);
+    }
+  }
+}
+
+// A stalled node (a paused process, a slow tick, a garbage-collection pause)
+// stops sending requests, and once its last one is older than the bridge's
+// owner timeout, max(2 x 5 ms, 100 ms / 2) = 50 ms here, the bridge sends the
+// wheel neutral and it slows: the last command no longer says where the
+// wheel is. A ramp continued from it on resume would spin a braking wheel
+// back up (here +69.5 commanded on a wheel at 40, for goal 0). So more than
+// two node periods since the last driving tick (10 ms; at most the owner
+// timeout in any valid config) restart the ramp from a recent measured
+// velocity, one period's step (0.5 rps) toward the goal, else the tick
+// sends neutral as one that drove nothing.
+// The wheel is commanded +80 and then 79.5 on goal 0 (one 5 ms step at
+// 100 rps/s) while it measures 60; the node then stalls for `stall`, and the
+// first tick after it reads the wheel at `wheel_rps`. A gap of exactly two
+// periods continues the ramp from 79.5 (10 ms: 78.5); one tick more
+// restarts it one step below the wheel, however long the stall, and the
+// tick after ramps on from there by one step, not two. REQ-SAFE-37
+TEST_F(VelocityMechanismTest, SpinDownAfterANodeStallStartsAtTheWheel) {
+  hw.ideal_motors(false);
+  struct Row {
+    std::chrono::milliseconds stall;
+    double wheel_rps;
+    std::uint32_t velocity_age_us;
+    bool bridge_neutralizes;
+    bool drives;
+    double commanded_rps;
+  };
+  for (const Row& row : {
+           Row{0ms, 60.0, 0, false, true, 79.0},
+           Row{5ms, 60.0, 0, false, true, 79.0},
+           Row{10ms, 60.0, 0, false, true, 78.5},
+           Row{15ms, 60.0, 0, false, true, 59.5},
+           Row{100ms, 40.0, 0, true, true, 39.5},
+           Row{100ms, 40.0, 25'000, true, false, 0.0},
+       }) {
+    SCOPED_TRACE(::testing::Message()
+                 << "stall " << row.stall.count() << " ms, sample age "
+                 << row.velocity_age_us);
+    sim.step(110ms);  // the lane goes stale: neutral, no previous command
+    hw.set_motor("shooter", "flywheel", 0.0, 80.0);
+    sim.step(5ms);
+    Drive(80.0, 5ms);
+    ASSERT_DOUBLE_EQ(Applied().demand, 80.0);
+    hw.set_motor("shooter", "flywheel", 0.0, 60.0);
+    Drive(0.0, 5ms);
+    ASSERT_DOUBLE_EQ(Applied().demand, 79.5) << "a live drop ramps";
+
+    bool saw_neutral = false;
+    if (row.stall > 0ms) {
+      sim.pause("shooter", row.stall);
+      // The wheel as the first tick after the stall reads it.
+      hw.set_motor("shooter", "flywheel", 0.0, row.wheel_rps, 0,
+                   row.velocity_age_us);
+      for (auto t = 0ms; t < row.stall; t += 5ms) {
+        PublishTarget(sim, "shooter", "teleop",
+                      control::VelocityTarget{0.0, 0.0});
+        sim.step(5ms);
+        if (t + 5ms < row.stall && Applied().mode == Mode::kNeutral) {
+          saw_neutral = true;
+        }
+      }
+    } else {
+      Drive(0.0, 5ms);
+    }
+    EXPECT_EQ(saw_neutral, row.bridge_neutralizes);
+    ASSERT_TRUE(flywheel().connected());
+    if (row.drives) {
+      EXPECT_EQ(Applied().mode, Mode::kVelocity);
+      EXPECT_NEAR(Applied().demand, row.commanded_rps, 1e-9);
+      EXPECT_NEAR(flywheel().commanded_rps(), row.commanded_rps, 1e-9);
+      EXPECT_DOUBLE_EQ(flywheel().goal_rps(), 0.0);
+      Drive(0.0, 5ms);  // and ramps on from there
+      EXPECT_NEAR(Applied().demand, row.commanded_rps - 0.5, 1e-9);
+    } else {
+      EXPECT_EQ(Applied().mode, Mode::kNeutral)
+          << "demand " << Applied().demand;
+      EXPECT_FALSE(flywheel().driving());
+      EXPECT_DOUBLE_EQ(flywheel().commanded_rps(), 0.0);
+    }
+  }
+}
+
+// A node whose ticks land persistently more than two periods apart but
+// within the bridge's owner timeout (an update() that overruns, ticks 15 ms
+// apart at period 5 ms; the owner timeout is 50 ms, so the bridge applies
+// every command) restarts the ramp on every tick. Each restart starts at
+// the measured wheel and still steps one period's worth toward the goal,
+// 0.5 rps at 100 rps/s, so the command approaches a lower goal on every
+// tick and reaches it within |wheel - goal| / 0.5 ticks: from 60 rps to 0,
+// 120. A restart that steps nothing would command the measured speed every
+// tick and hold the wheel there. The step is one period's, never the real
+// gap's (no jump), and a goal above the wheel is not ramped at all
+// (spin_down_rps2 limits only a winding down): commanded at once, never
+// past it. The motors are ideal, so the wheel measures the last command.
+// REQ-SAFE-37
+TEST_F(VelocityMechanismTest, SpinDownUnderPersistentTickGapsReachesTheGoal) {
+  hw.ideal_motors();
+  struct Row {
+    double wheel_rps;
+    double goal_rps;
+  };
+  for (const Row& row :
+       {Row{60.0, 0.0}, Row{-60.0, 0.0}, Row{60.0, 20.0}, Row{20.0, 60.0}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "wheel " << row.wheel_rps << " goal " << row.goal_rps);
+    sim.step(110ms);  // the lane goes stale: the next goal starts afresh
+    Drive(row.wheel_rps, 40ms);
+    ASSERT_NEAR(flywheel().velocity_rps(), row.wheel_rps, 1e-9);
+    const bool winding_down = std::abs(row.goal_rps) < std::abs(row.wheel_rps);
+    const int bound_ticks =
+        winding_down ? static_cast<int>(std::ceil(
+                           std::abs(row.wheel_rps - row.goal_rps) / 0.5 - 1e-9))
+                     : 1;
+    double previous_rps = row.wheel_rps;
+    int ticks = 0;
+    while (std::abs(previous_rps - row.goal_rps) > 1e-9 &&
+           ticks < bound_ticks + 5) {
+      sim.pause("shooter", 15ms);
+      for (int i = 0; i < 3; ++i) {
+        PublishTarget(sim, "shooter", "teleop",
+                      control::VelocityTarget{row.goal_rps, 0.0});
+        sim.step(5ms);
+      }
+      ++ticks;
+      ASSERT_EQ(shooter.tick_gap, 15ms);
+      ASSERT_EQ(Applied().mode, Mode::kVelocity) << "tick " << ticks;
+      const double measured_rps = previous_rps;  // ideal: the last command
+      const double commanded_rps = flywheel().commanded_rps();
+      EXPECT_DOUBLE_EQ(Applied().demand, commanded_rps);
+      if (winding_down) {
+        EXPECT_NEAR(std::abs(commanded_rps - measured_rps),
+                    std::min(0.5, std::abs(measured_rps - row.goal_rps)), 1e-9)
+            << "tick " << ticks << ": one period's step from the wheel";
+        ASSERT_LT(std::abs(commanded_rps - row.goal_rps),
+                  std::abs(measured_rps - row.goal_rps))
+            << "tick " << ticks << " did not approach the goal";
+      } else {
+        EXPECT_DOUBLE_EQ(commanded_rps, row.goal_rps);
+      }
+      previous_rps = commanded_rps;
+    }
+    EXPECT_NEAR(previous_rps, row.goal_rps, 1e-9);
+    EXPECT_LE(ticks, bound_ticks);
+  }
+}
+
+// Without spin_down_rps2 there is no ramp and no start to measure: the first
+// goal after a tick that drove nothing is commanded at once, whatever the
+// sample's age, so a CAN or link gap below command_timeout_us costs no tick.
+// REQ-SAFE-37
+TEST(VelocityMechanismNoSpinDown, FirstGoalIgnoresTheSampleAge) {
+  auto sim = Sim::FromToml(R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.shooter.motors.flywheel]
+can_id = 1
+max_velocity_rps = 80.0
+
+[subsystems.neighbor.motors.wheel]
+can_id = 2
+)");
+  auto& shooter = sim.add<Shooter>("shooter");
+  SimHardware hw{sim};
+  hw.enable();
+  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+  hw.set_motor("shooter", "flywheel", 0.0, 80.0, 0, /*velocity_age_us=*/50'000);
+  sim.step(10ms);
+  hw.lose_states(2);
+  sim.step(10ms);
+  PublishTarget(sim, "shooter", "teleop", control::VelocityTarget{-80.0, 0});
+  sim.step(5ms);
+  ASSERT_EQ(shooter.link_age, 15ms);
+  ASSERT_TRUE(shooter.flywheel.connected());
+  EXPECT_EQ(hw.applied_motor("shooter", "flywheel").mode, Mode::kVelocity);
+  EXPECT_DOUBLE_EQ(hw.applied_motor("shooter", "flywheel").demand, -80.0);
+}
+
+// Spin-down is the same on either side of zero: from a recent measured
+// velocity a live goal of 0, or of the opposite sign, is approached at
+// spin_down_rps2 (100 rps/s: 0.5 rps per 5 ms tick), the command never
+// crosses zero on the way and never grows in magnitude, and a wheel at
+// exactly zero asked for 0 is commanded 0. The first tick starts at the
+// wheel's speed, clamped to max_velocity_rps (80) when the wheel measures
+// faster; the next two each step 0.5 rps toward the goal.
+// REQ-SAFE-37
+TEST_F(VelocityMechanismTest, SpinDownIsSymmetricInSign) {
+  struct Row {
+    double wheel_rps;
+    double goal_rps;
+    std::array<double, 3> commanded_rps;
+  };
+  for (const Row& row : {
+           Row{-80.0, 0.0, {-80.0, -79.5, -79.0}},
+           Row{-80.0, 80.0, {-80.0, -79.5, -79.0}},
+           Row{-0.3, 0.0, {-0.3, 0.0, 0.0}},
+           Row{0.0, 0.0, {0.0, 0.0, 0.0}},
+           Row{0.3, 0.0, {0.3, 0.0, 0.0}},
+           Row{80.0, 0.0, {80.0, 79.5, 79.0}},
+           Row{80.0, -80.0, {80.0, 79.5, 79.0}},
+           Row{120.0, 0.0, {80.0, 79.5, 79.0}},
+           Row{-120.0, 0.0, {-80.0, -79.5, -79.0}},
+       }) {
+    SCOPED_TRACE(::testing::Message()
+                 << "wheel " << row.wheel_rps << " goal " << row.goal_rps);
+    sim.step(110ms);  // the lane goes stale: the next goal starts afresh
+    ASSERT_EQ(Applied().mode, Mode::kNeutral);
+    SetVelocity(row.wheel_rps);
+    double previous_rps = row.wheel_rps;
+    for (const double expected_rps : row.commanded_rps) {
+      Drive(row.goal_rps, 5ms);
+      EXPECT_EQ(Applied().mode, Mode::kVelocity);
+      EXPECT_NEAR(Applied().demand, expected_rps, 1e-9);
+      EXPECT_NEAR(flywheel().commanded_rps(), expected_rps, 1e-9);
+      EXPECT_GE(flywheel().commanded_rps() * row.wheel_rps, 0.0)
+          << "crossed zero";
+      EXPECT_LE(std::abs(flywheel().commanded_rps()), std::abs(previous_rps))
+          << "grew in magnitude";
+      previous_rps = flywheel().commanded_rps();
+    }
   }
 }
 
@@ -439,7 +846,9 @@ TEST_F(VelocityMechanismTest, DisconnectedFeedbackGoesNeutral) {
   EXPECT_FALSE(flywheel().state().connected());
 }
 
-// REQ-SAFE-04
+// A non-finite goal or feedforward drives nothing: the mechanism's own gate,
+// before any setter (the flush's non-finite rule, REQ-SAFE-04, is proved in
+// talOS/devices).
 // REQ-SAFE-37
 TEST_F(VelocityMechanismTest, NonFiniteDemandGoesNeutral) {
   Drive(std::numeric_limits<double>::quiet_NaN(), 30ms);
@@ -605,7 +1014,8 @@ TEST(VelocityMechanismRequest, RequestIsTiedToItsUpdate) {
 // A request lasts one tick even where nothing else gates it: with
 // AllowUntargetedOutputs the devices flush does not neutralize a tick with no
 // target, so the mechanism alone must stop driving when the owner stops
-// asking.
+// asking, and the motor it then leaves unset is sent neutral.
+// REQ-SAFE-01
 // REQ-SAFE-37
 TEST(VelocityMechanismRequest, OneRequestDrivesOneTick) {
   struct OnceNode {

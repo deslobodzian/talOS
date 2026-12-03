@@ -1,6 +1,6 @@
 """Source-level guard that the RoboRIO loop makes no Driver Station NetComm call.
 
-REQ-RT-24: the RoboRIO loop (Robot.cpp) reads whole Driver Station snapshots
+The RoboRIO loop (Robot.cpp) reads whole Driver Station snapshots
 from its DriverStationReader helper thread and makes no Driver Station NetComm
 refresh or mode-observation call on the loop thread.
 """

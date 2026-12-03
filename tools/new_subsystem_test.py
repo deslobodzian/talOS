@@ -7,11 +7,14 @@ import io
 import os
 import posixpath
 import re
+import subprocess
 import tempfile
 import textwrap
 import tomllib
 import unittest
 from unittest import mock
+
+from python.runfiles import runfiles
 
 from tools import new_subsystem
 
@@ -21,6 +24,31 @@ filegroup(
     name = "golden",
     srcs = glob(["**"]),
     visibility = ["//tools:__pkg__"],
+)
+"""
+
+# examples/wrist_repo/BUILD's last target, which hands its files to
+# test_standalone_matches_wrist_repo_and_exports_module_and_defaults.
+WRIST_FILEGROUP = """
+# The files //tools:new_subsystem_test compares with plan_standalone's
+# output; only this target is not generated.
+filegroup(
+    name = "scaffold_files",
+    srcs = [
+        ".bazelrc",
+        ".bazelversion",
+        "BUILD",
+        "MODULE.bazel",
+        "defaults.toml",
+        "node_test.cc",
+        "testdata/neighbor.toml",
+        "testdata/robot.toml",
+        "testdata/wrist.toml",
+        "wrist.cc",
+        "wrist.h",
+        "wrist_message.fbs",
+    ],
+    visibility = ["@talos//tools:__pkg__"],
 )
 """
 
@@ -61,6 +89,17 @@ class NewSubsystemTest(unittest.TestCase):
         self.assertIsNotNone(new_subsystem.check_name("a" * 17))
         self.assertIsNone(new_subsystem.check_name("a" * 16))
 
+    # REQ-DEV-01: a member the launcher adds itself cannot name a subsystem
+    # (talOS/NAMING.md "Nodes"): hardware_node always, sim_gateway and
+    # studio_bridge under the flags ./sim.sh and talos_sim pass, so a
+    # scaffold of that name would write a graph its own sim run refuses.
+    def test_check_name_refuses_members_the_launcher_adds(self):
+        for name in ("hardware_node", "sim_gateway", "studio_bridge"):
+            with self.subTest(name=name):
+                problem = new_subsystem.check_name(name)
+                self.assertIsNotNone(problem)
+                self.assertIn("the launcher adds", problem)
+
     def test_check_name_uses_the_rules_of_names_h(self):
         # check_name copies talOS/introspection/names.h's limits and lists;
         # a rule changed on one side only fails here.
@@ -88,6 +127,47 @@ class NewSubsystemTest(unittest.TestCase):
         self.assertEqual(set(strings("kDirectionSuffixes")),
                          set(new_subsystem.DIRECTION_SUFFIXES))
 
+    # REQ-DEV-01: check_node_name is names.h's CheckNodeName, verdict and
+    # message, on names at and across each of its rules' boundaries.
+    def test_check_node_name_agrees_with_names_h(self):
+        n = new_subsystem
+        probes = ["wrist", "climber_arm_2", "", "Wrist", "wRist", "1wrist",
+                  "_wrist", "wrist-arm", "wrist arm", "wrist__arm", "wrist_",
+                  "a" * n.MAX_SEGMENT_BYTES, "a" * (n.MAX_SEGMENT_BYTES + 1),
+                  "a" * 17, "wrist_inner", "z9", "a_b_c"]
+        probes += list(n.ABBREVIATIONS) + [a + "s" for a in n.ABBREVIATIONS]
+        probes += list(n.RESERVED_OWNERS) + [o + "_x" for o in
+                                             n.RESERVED_OWNERS]
+        for suffix in n.DIRECTION_SUFFIXES:
+            probes += [suffix, suffix[1:], "wrist" + suffix,
+                       "wrist" + suffix + "x"]
+        probes += list(n.LAUNCHER_MEMBERS) + list(n.PACKAGE_TARGETS)
+        verdicts = subprocess.run(
+            [os.environ["NODE_NAME_VERDICTS"]], input="\n".join(probes) + "\n",
+            capture_output=True, text=True, check=True).stdout.splitlines()
+        self.assertEqual(len(verdicts), len(probes))
+        for name, verdict in zip(probes, verdicts):
+            with self.subTest(name=name):
+                self.assertEqual(n.check_node_name(name) or "ok", verdict)
+
+    # REQ-DEV-01: the names check_name refuses as launcher members are the
+    # ones the launcher adds.
+    def test_launcher_members_are_the_roster_names(self):
+        with open(os.path.join("talOS", "introspection", "names.h"),
+                  encoding="utf-8") as f:
+            names = f.read()
+        with open(os.path.join("talOS", "launcher", "roster.h"),
+                  encoding="utf-8") as f:
+            roster = f.read()
+
+        def value(text, constant):
+            return re.search(rf'\b{constant} =\s*"([^"]*)";', text).group(1)
+
+        self.assertEqual(set(new_subsystem.LAUNCHER_MEMBERS), {
+            value(names, "kHardwareBridgeNode"),
+            value(roster, "kSimGatewayName"),
+            value(roster, "kStudioBridgeName")})
+
     # REQ-DEV-01
     def test_subsystem_file_keys_are_the_keys_of_config_parser_h(self):
         # A position node's parameter table is [<name>], so check_kind
@@ -105,9 +185,37 @@ class NewSubsystemTest(unittest.TestCase):
         framework = strings(
             r"\bkFrameworkSubsystemKeys\[\] = \{(.*?)\};")
         pairs = strings(r"\bkSections\[\] = \{(.*?)\};")
-        self.assertTrue(framework and pairs)
+        robot = strings(r"\bkRobotConfigSections\[\] = \{(.*?)\};")
+        self.assertTrue(framework and pairs and robot)
         self.assertEqual(new_subsystem.SUBSYSTEM_FILE_KEYS,
-                         {"subsystem", *framework, *pairs[::2]})
+                         {"subsystem", *framework, *pairs[::2], *robot})
+
+    # REQ-DEV-01
+    def test_motor_limit_ceilings_comment_states_the_gateways_ceilings(self):
+        # The generated subsystem file tells a student where config load
+        # refuses a raised limit; the numbers are config.h's kCeiling*, so a
+        # ceiling changed there fails here instead of leaving the comment
+        # wrong.
+        with open(os.path.join("talOS", "hardware", "config.h"),
+                  encoding="utf-8") as f:
+            header = f.read()
+
+        def ceiling(name):
+            return float(re.search(
+                rf"\b{name} = ([0-9.]+);", header).group(1))
+
+        stated = {key: float(value) for key, value in re.findall(
+            r"(\w+) = ([0-9.]+)", new_subsystem.MOTOR_LIMIT_CEILINGS)}
+        self.assertEqual(stated, {
+            "supply_limit_a": ceiling("kCeilingMaxSupplyCurrentA"),
+            "stator_limit_a": ceiling("kCeilingMaxStatorCurrentA"),
+            "max_voltage": ceiling("kCeilingMaxVoltageV"),
+            "max_velocity_rps": ceiling("kCeilingMaxVelocityRps"),
+        })
+        for template in (new_subsystem.SUBSYSTEM_TOML,
+                         new_subsystem.POSITION_SUBSYSTEM_TOML,
+                         new_subsystem.POSITION_RAW_SUBSYSTEM_TOML):
+            self.assertIn(new_subsystem.MOTOR_LIMIT_CEILINGS, template)
 
     def test_plan_scaffolds_into_custom_robot_and_assigns_lowest_free_can_id(self):
         with tempfile.TemporaryDirectory() as root:
@@ -406,6 +514,60 @@ class NewSubsystemTest(unittest.TestCase):
                     self.assertGreater(params[key], 0, key)
                 self.assertEqual(
                     subsystem["digital_inputs"]["wrist_home"]["dio"], 2)
+
+    # REQ-DEV-01: the home switch's channel must load. The RoboRIO has DIO
+    # 0..30, and an MXP PWM channel holds its DIO pin (PWM 10..13 on DIO
+    # 10..13, PWM 14..19 on DIO 18..23; header PWM 0..9 on none), so the
+    # picker skips those and refuses a robot with no channel left.
+    def test_plan_picks_a_dio_channel_config_load_accepts(self):
+        def plan_position(devices):
+            with tempfile.TemporaryDirectory() as root:
+                configuration = os.path.join(root, "bot", "main_processor",
+                                             "configuration")
+                os.makedirs(os.path.join(configuration, "subsystems"))
+                for path, text in (
+                        ("BUILD", ""),
+                        ("robot.toml",
+                         '[robot]\nname = "bot"\n\n[[subsystems]]\n'
+                         'name = "shooter"\npath = "subsystems/shooter.toml"\n'),
+                        ("subsystems/shooter.toml",
+                         '[subsystem]\nname = "shooter"\n' + devices)):
+                    with open(os.path.join(configuration, path), "w",
+                              encoding="utf-8") as f:
+                        f.write(text)
+                writes, _ = new_subsystem.plan(root, "bot", "wrist", "py",
+                                               kind="position")
+                subsystem = tomllib.loads(next(
+                    new for path, _, new in writes
+                    if path == os.path.join(configuration, "subsystems",
+                                            "wrist.toml")))
+                return subsystem["digital_inputs"]["wrist_home"]["dio"]
+
+        # Up to the gateway's caps, leaving the switch one digital input:
+        # seven digital inputs, then quadrature encoders, then digital
+        # outputs, DIO 0..last.
+        def taken(last):
+            dio = list(range(last + 1))
+            text = "".join(f"[digital_inputs.b{pin}]\ndio = {pin}\n"
+                           for pin in dio[:7])
+            pairs = dio[7:15]
+            text += "".join(f"[encoders.e{a}]\ndio_a = {a}\ndio_b = {b}\n"
+                            for a, b in zip(pairs[::2], pairs[1::2]))
+            return text + "".join(f"[digital_outputs.d{pin}]\ndio = {pin}\n"
+                                  for pin in dio[15:])
+
+        # DIO 0..17 taken; MXP PWM 14 holds DIO 18, header PWM 5 none.
+        self.assertEqual(plan_position(
+            taken(17) + "[pwm_outputs.light]\nchannel = 14\n"
+            "[pwm_outputs.fan]\nchannel = 5\n"), 19)
+        # DIO 0..9 taken; MXP PWM 10 holds DIO 10.
+        self.assertEqual(plan_position(
+            taken(8) + "[digital_outputs.d9]\ndio = 9\n"
+            "[pwm_outputs.light]\nchannel = 10\n"), 11)
+        # Device caps keep a loadable robot from holding all 31, so the
+        # last channel and the refusal are pinned on the picker itself.
+        self.assertEqual(new_subsystem.free_dio_channel(set(range(30))), 30)
+        self.assertIsNone(new_subsystem.free_dio_channel(set(range(31))))
 
     def test_position_name_cannot_shadow_a_subsystem_file_key(self):
         # A position node's parameter table is [<name>] in its subsystem
@@ -890,8 +1052,11 @@ class NewSubsystemTest(unittest.TestCase):
         # local_path_override by //examples/external_subsystem), and both C++
         # and Python standalone repos must declare module(name = ...), export
         # defaults.toml with node = "@<name>//:node", and keep :node public.
-        repo_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-        wrist_dir = os.path.join(repo_root, "examples", "wrist_repo")
+        # Both trees come from the runfiles (the test's data), so an edit to
+        # either reruns it.
+        r = runfiles.Create()
+        repo_root = os.path.dirname(r.Rlocation("_main/talos.bazelrc"))
+        wrist_dir = os.path.dirname(r.Rlocation("wrist/MODULE.bazel"))
 
         def read_file(path):
             with open(path, encoding="utf-8") as f:
@@ -909,9 +1074,14 @@ class NewSubsystemTest(unittest.TestCase):
                 os.path.realpath(repo_root),
                 os.path.realpath(target)).replace(os.sep, "/")
 
-            for rel_path in (".bazelversion", "defaults.toml",
-                             "testdata/wrist.toml", "wrist.cc", "wrist.h",
-                             "wrist_message.fbs"):
+            # Every generated file is in the example (and its filegroup),
+            # and all but three are equal whole.
+            self.assertEqual(
+                sorted(generated),
+                sorted(re.findall(r'^        "([^"]+)",$', WRIST_FILEGROUP,
+                                  re.MULTILINE)))
+            for rel_path in sorted(set(generated) - {
+                    "MODULE.bazel", ".bazelrc", "BUILD"}):
                 with self.subTest(golden=rel_path):
                     self.assertEqual(
                         generated[rel_path],
@@ -929,16 +1099,15 @@ class NewSubsystemTest(unittest.TestCase):
 
             # examples/wrist_repo/BUILD differs only in exposing node_test
             # publicly for //examples/external_subsystem:wrist_tests and
-            # omitting testdata/neighbor.toml (its test uses Sim::FromToml).
+            # ending with the filegroup that hands its files to this test.
             wrist_build = read_file(os.path.join(wrist_dir, "BUILD"))
-            wrist_build_norm = wrist_build.replace(
+            self.assertTrue(wrist_build.endswith(WRIST_FILEGROUP))
+            wrist_build_norm = wrist_build[:-len(WRIST_FILEGROUP)].replace(
                 "    # Run from the consuming workspace too "
                 "(//examples/external_subsystem).\n"
                 '    visibility = ["//visibility:public"],\n',
                 "")
-            gen_build_norm = generated["BUILD"].replace(
-                '        "testdata/neighbor.toml",\n', "")
-            self.assertEqual(gen_build_norm, wrist_build_norm)
+            self.assertEqual(generated["BUILD"], wrist_build_norm)
 
         # Verify both C++ and Python standalone scaffolds expose the Bzlmod
         # module, @<name>//:node in defaults.toml, exports_files, and a
@@ -1179,7 +1348,7 @@ class NewSubsystemTest(unittest.TestCase):
                     self.assertIn("--config $PWD/cfg/robot_sim.toml --sim",
                                   run)
 
-    # REQ-DEV-01, REQ-DEV-23, REQ-DEV-30
+    # REQ-DEV-01, REQ-DEV-23
     def test_standalone_scaffold_retargets_sim_and_is_idempotent(self):
         # Scaffolding a first mechanism into a standalone robot repository
         # retargets root `talos_sim(name = "sim")` from robot.toml /
@@ -1427,7 +1596,7 @@ class NewSubsystemTest(unittest.TestCase):
         # A generated node_test runs the node's class on Sim; the binary's
         # logged run and replay is proved once per language by
         # //tools:scaffold_replay_cc_test and :scaffold_replay_py_test
-        # (TEST-5). A node_test without the binary in its runfiles cannot
+        # A node_test without the binary in its runfiles cannot
         # spawn it.
         for lang in ("cpp", "py"):
             for kind, raw in (("velocity", False), ("position", False),
@@ -1615,7 +1784,7 @@ class NewSubsystemTest(unittest.TestCase):
                     self.assertIn("\nNext:\n", out.getvalue())
                     self.assertNotIn("joystick", out.getvalue())
 
-    # REQ-DEV-01, REQ-DEV-30
+    # REQ-DEV-01
     def test_talos_module_and_build_templates_support_custom_repo_name(self):
         # talos_module() reads sync_manifest.talos_repo_prefix() (backed by
         # _repo_mapping) and inspects BUILD_WORKSPACE_DIRECTORY/MODULE.bazel's

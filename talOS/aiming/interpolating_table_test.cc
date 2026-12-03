@@ -142,8 +142,27 @@ TEST(InterpolatingTable, ValidationErrors) {
   }
   EXPECT_EQ(Table::Validate(too_many).error, TableError::kTooManyRows);
 
-  EXPECT_THROW(Table(std::span<const Row>{}), std::invalid_argument);
-  EXPECT_THROW(Table{too_many}, std::invalid_argument);
+  // A table-level problem blames no row (row 0 is fine or absent): the
+  // message gives the count, and for too many rows the capacity.
+  const auto construction_error = [](std::span<const Row> bad_rows) {
+    try {
+      const Table table(bad_rows);
+    } catch (const std::invalid_argument& e) {
+      return std::string(e.what());
+    }
+    return std::string("no throw");
+  };
+  const std::string empty_error = construction_error({});
+  EXPECT_NE(empty_error.find("no rows"), std::string::npos) << empty_error;
+  EXPECT_EQ(empty_error.find("row 0"), std::string::npos) << empty_error;
+  const std::string too_many_error = construction_error(too_many);
+  EXPECT_NE(too_many_error.find(std::to_string(too_many.size()) + " rows"),
+            std::string::npos)
+      << too_many_error;
+  EXPECT_NE(too_many_error.find(std::to_string(Table::capacity())),
+            std::string::npos)
+      << too_many_error;
+  EXPECT_EQ(too_many_error.find("row 0"), std::string::npos) << too_many_error;
   const auto expect_throw_with_row = [](std::span<const Row> bad_rows,
                                         const char* expected_row) {
     try {

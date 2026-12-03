@@ -78,6 +78,18 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "log_test_support",
+    testonly = True,
+    hdrs = ["log/log_test_support.h"],
+    deps = [
+        ":events_core",
+        ":events_log",
+        "//talOS/schema:identity",
+        "@googletest//:gtest",
+    ],
+)
+
 cc_test(
     name = "log_test",
     size = "small",
@@ -86,8 +98,40 @@ cc_test(
     deps = [
         ":events_log",
         ":gap_testing",
+        ":log_test_support",
         "//talOS/process",
         "//talOS/process:durable_sync",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# The log's cases that depend on the background writer's write_interval and
+# sync_interval, or on a write completing, on a clock the test drives
+# (ManualLogClock): the fast lane.
+cc_test(
+    name = "log_writer_clock_test",
+    size = "small",
+    srcs = ["log/log_writer_clock_test.cc"],
+    deps = [
+        ":events_log",
+        ":log_test_support",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# The log's cases that need the real clock: the writer's semaphore timing out
+# on the steady clock, and an idle writer's context switches over a real
+# window: the integration lane (docs/TESTING.md §2), kept out of log_test.
+cc_test(
+    name = "log_real_clock_test",
+    size = "small",
+    srcs = ["log/log_real_clock_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":events_log",
+        ":log_test_support",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],
@@ -147,10 +191,13 @@ cc_library(
     ],
 )
 
+# The kernel's timers and wakes on the real clock across threads: the
+# integration tier (docs/TESTING.md §2).
 cc_test(
     name = "poller_test",
     size = "small",
     srcs = ["os/poller_test.cc"],
+    tags = ["integration"],
     deps = [
         ":events_os",
         "@googletest//:gtest",
@@ -248,6 +295,7 @@ cc_test(
     deps = [
         ":events",
         ":events_test_message",
+        ":input_replay",
         ":test_robot",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
@@ -268,10 +316,13 @@ cc_test(
     ],
 )
 
+# The realtime loop on the real clock, its threads and its wakes: the
+# integration tier (docs/TESTING.md §2).
 cc_test(
     name = "realtime_event_loop_test",
     size = "small",
     srcs = ["realtime_event_loop_test.cc"],
+    tags = ["integration"],
     deps = [
         ":events",
         ":events_test_message",

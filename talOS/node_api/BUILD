@@ -143,6 +143,18 @@ cc_test(
     ],
 )
 
+# A C ABI node's steady-state update() allocates nothing (RULES.md 3).
+cc_test(
+    name = "allocation_test",
+    size = "small",
+    srcs = ["allocation_test.cc"],
+    deps = [
+        ":node_api_testing",
+        "//talOS/node:allocation_probe",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "safety_abi_test",
     size = "small",
@@ -164,6 +176,7 @@ talos_cc_shared_node(
         "//talOS/devices",
         "//talOS/hardware",
         "//talOS/node:access",
+        "//talOS/python:test_messages",
     ],
 )
 
@@ -192,15 +205,11 @@ py_test(
     size = "small",
     srcs = ["cpp_node_test.py"],
     data = [
-        "BUILD",
         ":libframework_probe.so",
         ":libtalos_node.so",
-        "//talOS/build:contract.bzl",
     ],
     env = {
-        "TALOS_CONTRACT_BZL": "$(rlocationpath //talOS/build:contract.bzl)",
         "TALOS_FRAMEWORK_LIB": "$(rlocationpath :libtalos_node.so)",
-        "TALOS_NODE_API_BUILD": "$(rlocationpath BUILD)",
         "TALOS_PROBE_LIB": "$(rlocationpath :libframework_probe.so)",
     },
     legacy_create_init = False,
@@ -210,6 +219,7 @@ py_test(
         "no_tsan",
     ],
     deps = [
+        "//talOS/python:test_messages_py",
         "//talOS/python:testing",
         "@rules_python//python/runfiles",
     ],

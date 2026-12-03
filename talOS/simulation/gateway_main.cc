@@ -32,6 +32,7 @@
 #include "sim/topics.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/driver_station/driver_station.h"
+#include "talOS/driver_station/sampler.h"
 #include "talOS/driver_station/schedule.h"
 #include "talOS/events/os/poller.h"
 #include "talOS/hardware/config_error.h"
@@ -43,6 +44,7 @@
 #include "talOS/ipc/publisher.h"
 #include "talOS/memory/residency.h"
 #include "talOS/process/process.h"
+#include "talOS/simulation/plant_clock.h"
 #include "talOS/simulation/ports.h"
 #include "talOS/simulation/schedules.h"
 
@@ -63,17 +65,6 @@ constexpr const char* kUsage =
 
 // Shared-memory slot contract: docs/DATA_FLOW.md.
 static_assert(sizeof(geometry::OdometrySample) == 56);
-
-// REQ-SAFE-02: matches Robot.cpp's enable gate — e-stop disables the gateway
-// even if kEnabled is still set in the control word.
-constexpr bool GatewayEnabled(uint32_t ds_flags) {
-  return (ds_flags & ds::kEnabled) != 0 && (ds_flags & ds::kEStop) == 0;
-}
-static_assert(GatewayEnabled(ds::kDsAttached | ds::kEnabled | ds::kTeleop));
-static_assert(!GatewayEnabled(ds::kDsAttached | ds::kEnabled | ds::kTeleop |
-                              ds::kEStop));
-static_assert(!GatewayEnabled(ds::kDsAttached | ds::kTeleop));
-static_assert(!GatewayEnabled(ds::kDsAttached | ds::kEStop));
 
 // Next loop deadline on the node clock after a tick finishes at `end`, with
 // `deadline` the previous deadline and `period` the configured tick period.
@@ -103,10 +94,15 @@ static_assert(
                      std::chrono::milliseconds{5}) ==
     talos::event::MonotonicTime::from_nanos(205'000'000));
 
-double FiniteNumber(const std::string& text) {
+// Each value parser takes the flag it parses for, so a refusal names it.
+double FiniteNumber(std::string_view flag, const std::string& text) {
+  const auto refuse = [&] {
+    return std::invalid_argument(std::string{flag} +
+                                 " must be a finite decimal number: " + text);
+  };
   if (text.empty() ||
       std::isspace(static_cast<unsigned char>(text.front())) != 0) {
-    throw std::invalid_argument("number must be finite: " + text);
+    throw refuse();
   }
   std::string_view digits{text};
   if (digits.front() == '+' || digits.front() == '-') {
@@ -114,22 +110,23 @@ double FiniteNumber(const std::string& text) {
   }
   if (digits.size() >= 2 && digits[0] == '0' &&
       (digits[1] == 'x' || digits[1] == 'X')) {
-    throw std::invalid_argument("number must be finite: " + text);
+    throw refuse();
   }
   std::size_t used = 0;
   double value = 0.0;
   try {
     value = std::stod(text, &used);
   } catch (const std::exception&) {
-    throw std::invalid_argument("number must be finite: " + text);
+    throw refuse();
   }
   if (used != text.size() || !std::isfinite(value)) {
-    throw std::invalid_argument("number must be finite: " + text);
+    throw refuse();
   }
   return value;
 }
 
 talos::config::SimulationStartPose StartPose(const std::string& text) {
+  constexpr std::string_view kFlag = "--start-pose";
   const auto first = text.find(',');
   const auto second =
       first == std::string::npos ? first : text.find(',', first + 1);
@@ -137,9 +134,10 @@ talos::config::SimulationStartPose StartPose(const std::string& text) {
       text.find(',', second + 1) != std::string::npos) {
     throw std::invalid_argument("--start-pose needs X_M,Y_M,YAW_RAD");
   }
-  return {.x_m = FiniteNumber(text.substr(0, first)),
-          .y_m = FiniteNumber(text.substr(first + 1, second - first - 1)),
-          .yaw_rad = FiniteNumber(text.substr(second + 1))};
+  return {
+      .x_m = FiniteNumber(kFlag, text.substr(0, first)),
+      .y_m = FiniteNumber(kFlag, text.substr(first + 1, second - first - 1)),
+      .yaw_rad = FiniteNumber(kFlag, text.substr(second + 1))};
 }
 
 std::string Shortest(double value) {
@@ -150,7 +148,7 @@ std::string Shortest(double value) {
 }
 
 double DurationSeconds(const std::string& text) {
-  const double value = FiniteNumber(text);
+  const double value = FiniteNumber("--duration-s", text);
   if (value < 0.0 || std::signbit(value)) {
     throw std::invalid_argument("--duration-s must be finite and nonnegative");
   }
@@ -206,19 +204,23 @@ bool AllAsciiDigits(const std::string& text) {
   });
 }
 
-uint16_t Port(const std::string& text) {
+uint16_t Port(std::string_view flag, const std::string& text) {
+  const auto refuse = [&] {
+    return std::invalid_argument(std::string{flag} +
+                                 " must be between 1 and 65535: " + text);
+  };
   if (!AllAsciiDigits(text)) {
-    throw std::invalid_argument("port must be between 1 and 65535");
+    throw refuse();
   }
   std::size_t used = 0;
   int value = 0;
   try {
     value = std::stoi(text, &used);
   } catch (const std::out_of_range&) {
-    throw std::invalid_argument("port must be between 1 and 65535");
+    throw refuse();
   }
   if (used != text.size() || value <= 0 || value > 65535) {
-    throw std::invalid_argument("port must be between 1 and 65535");
+    throw refuse();
   }
   return static_cast<uint16_t>(value);
 }
@@ -343,6 +345,18 @@ void PrintSummary(uint64_t active_ticks,
   std::fflush(stdout);
 }
 
+// The analytic physics backend's clock (PhysicsSimBackend::plant_time()):
+// what its models stepped and what a Read longer than its cap dropped. An
+// extension with a plant reports the plant's clock itself.
+void ReportPhysicsClock(
+    std::FILE* out, const char* prefix,
+    const talos::hardware::sim::PhysicsSimBackend& backend) {
+  std::array<char, 96> clock{};
+  talos::simulation::FormatPlantClock(clock, backend.plant_time());
+  std::fprintf(out, "%s%s\n", prefix, clock.data());
+  std::fflush(out);
+}
+
 // Ensures backend outputs are neutralised and the UDP socket is closed on any
 // exit path from the live run, including when a hook or poller throws.
 struct CleanupGuard {
@@ -396,13 +410,25 @@ int Run(int argc, char** argv,
     }
     const auto require_value = [&](int& index, const char* flag) {
       if (index + 1 >= argc || argv[index + 1] == nullptr) {
-        throw std::invalid_argument(kUsage);
+        throw std::invalid_argument(std::string{flag} + " needs a value\n" +
+                                    kUsage);
       }
       const std::string value{argv[++index]};
       if (value.empty()) {
         throw std::invalid_argument(std::string{flag} + " must not be empty");
       }
       return value;
+    };
+    // The schedule parsers are shared with tests and harnesses and do not know
+    // the flag; a refusal names it here.
+    const auto parse_schedule = [&](int& index, const char* flag,
+                                    const auto& parse) {
+      const std::string value = require_value(index, flag);
+      try {
+        return parse(value);
+      } catch (const std::invalid_argument& e) {
+        throw std::invalid_argument(std::string{flag} + ": " + e.what());
+      }
     };
     for (int i = 1; i < argc; ++i) {
       if (argv[i] == nullptr) {
@@ -419,64 +445,64 @@ int Run(int argc, char** argv,
       }
       if (arg == "--physics") {
         physics = true;
-      } else if (arg == "--start-pose" && i + 1 < argc) {
+      } else if (arg == "--start-pose") {
         physics_options = true;
         start_pose_flag = StartPose(require_value(i, "--start-pose"));
-      } else if (arg == "--wheel-radius-error" && i + 1 < argc) {
+      } else if (arg == "--wheel-radius-error") {
         physics_options = true;
-        options.wheel_radius_error_frac =
-            FiniteNumber(require_value(i, "--wheel-radius-error"));
+        options.wheel_radius_error_frac = FiniteNumber(
+            "--wheel-radius-error", require_value(i, "--wheel-radius-error"));
         if (options.wheel_radius_error_frac <= -0.5 ||
             options.wheel_radius_error_frac >= 0.5) {
           throw std::invalid_argument(
               "--wheel-radius-error must be > -0.5 and < 0.5");
         }
-      } else if (arg == "--wheel-slip-gain" && i + 1 < argc) {
+      } else if (arg == "--wheel-slip-gain") {
         physics_options = true;
-        options.wheel_slip_gain =
-            FiniteNumber(require_value(i, "--wheel-slip-gain"));
+        options.wheel_slip_gain = FiniteNumber(
+            "--wheel-slip-gain", require_value(i, "--wheel-slip-gain"));
         if (options.wheel_slip_gain < 0.0) {
           throw std::invalid_argument("--wheel-slip-gain must be nonnegative");
         }
-      } else if (arg == "--gyro-drift-radps" && i + 1 < argc) {
+      } else if (arg == "--gyro-drift-radps") {
         physics_options = true;
-        options.gyro_drift_radps =
-            FiniteNumber(require_value(i, "--gyro-drift-radps"));
-      } else if (arg == "--session-id" && i + 1 < argc) {
+        options.gyro_drift_radps = FiniteNumber(
+            "--gyro-drift-radps", require_value(i, "--gyro-drift-radps"));
+      } else if (arg == "--session-id") {
         session_id = SessionId(require_value(i, "--session-id"));
-      } else if (arg == "--schedule-start-file" && i + 1 < argc) {
+      } else if (arg == "--schedule-start-file") {
         schedule_start_file = require_value(i, "--schedule-start-file");
-      } else if (arg == "--port" && i + 1 < argc) {
-        port_flag = Port(require_value(i, "--port"));
-      } else if (arg == "--remote-port" && i + 1 < argc) {
-        remote_port_flag = Port(require_value(i, "--remote-port"));
-      } else if (arg == "--duration-s" && i + 1 < argc) {
+      } else if (arg == "--port") {
+        port_flag = Port("--port", require_value(i, "--port"));
+      } else if (arg == "--remote-port") {
+        remote_port_flag =
+            Port("--remote-port", require_value(i, "--remote-port"));
+      } else if (arg == "--duration-s") {
         duration_s = DurationSeconds(require_value(i, "--duration-s"));
-      } else if (arg == "--mode-schedule" && i + 1 < argc) {
-        phases = ds::ParseModeSchedule(require_value(i, "--mode-schedule"));
-      } else if (arg == "--joystick-schedule" && i + 1 < argc) {
+      } else if (arg == "--mode-schedule") {
+        phases = parse_schedule(i, "--mode-schedule", ds::ParseModeSchedule);
+      } else if (arg == "--joystick-schedule") {
         joysticks =
-            ds::ParseJoystickSchedule(require_value(i, "--joystick-schedule"));
-      } else if (arg == "--fault-schedule" && i + 1 < argc) {
+            parse_schedule(i, "--joystick-schedule", ds::ParseJoystickSchedule);
+      } else if (arg == "--fault-schedule") {
         physics_options = true;
-        faults = talos::simulation::ParseFaults(
-            require_value(i, "--fault-schedule"));
-      } else if (arg == "--alliance" && i + 1 < argc) {
+        faults = parse_schedule(i, "--fault-schedule",
+                                talos::simulation::ParseFaults);
+      } else if (arg == "--alliance") {
         const std::string value = require_value(i, "--alliance");
         if (value == "blue") {
           alliance = ds::Alliance::kBlue;
         } else if (value == "red") {
           alliance = ds::Alliance::kRed;
         } else {
-          throw std::invalid_argument("alliance must be blue or red");
+          throw std::invalid_argument("--alliance must be blue or red: " +
+                                      value);
         }
-      } else if (arg == "--config" && i + 1 < argc) {
-        if (argv[i + 1] == nullptr || argv[i + 1][0] == '\0') {
-          throw std::invalid_argument("--config path must not be empty");
-        }
-        config_path = argv[++i];
+      } else if (arg == "--config") {
+        require_value(i, "--config");
+        config_path = argv[i];
       } else {
-        throw std::invalid_argument(kUsage);
+        throw std::invalid_argument("unknown argument " + arg + "\n" + kUsage);
       }
     }
     if (saw_sim && !describe) {
@@ -588,6 +614,8 @@ int Run(int argc, char** argv,
                 : static_cast<talos::hardware::Backend&>(ideal);
     const std::string backend_name =
         physics ? std::string{program.backend_name} : std::string{"ideal"};
+    // An extension's plant reports its own clock (GatewayExtension::Finish).
+    const bool analytic_physics = physics && extension == nullptr;
     if (physics) {
       // Shortest round-trip text, so the line repeats the pose exactly.
       const std::string pose = Shortest(options.start_x_m) + "," +
@@ -658,6 +686,9 @@ int Run(int argc, char** argv,
     if (talos::process::stop_requested.load()) {
       backend.Neutral();
       PrintSummary(0, gateway.snapshot());
+      if (analytic_physics) {
+        ReportPhysicsClock(stdout, "sim_gateway: ", physics_backend);
+      }
       if (extension != nullptr) extension->Finish();
       std::fflush(stdout);
       return 0;
@@ -722,20 +753,23 @@ int Run(int argc, char** argv,
     if (!schedule_start_file) start_ns = next.nanos();
     std::size_t phase = 0;
     std::size_t joystick_event = 0;
-    ds::ModeTracker mode_tracker;
+    // The Driver Station generations and packet cadence (sampler.h).
+    ds::Sampler ds_sampler;
+    ds::DriverStationData ds_packet;
     ds::DriverStationData driver_station;
     driver_station.fms.alliance = alliance;
     driver_station.boot_id = boot_id;
     std::array<uint8_t, talos::protocol::kMaxPayloadSize> ds_buffer{};
     uint64_t active_ticks = 0;
-    bool ds_sent = false;
-    uint64_t last_ds_us = 0;
-    uint32_t last_ds_mode = 0;  // ModeKey of the last packet sent
     bool socket_open = true;
     uint64_t next_reopen_us = 0;
     bool reopen_error_logged = false;
     constexpr uint64_t kSocketReopenPeriodUs = 100'000;
     uint64_t ticks = 0;
+    uint64_t reported_dropped_us = 0;
+    uint64_t dropped_logged_us = 0;
+    bool dropped_logged = false;
+    constexpr uint64_t kDroppedReportPeriodUs = 1'000'000;
     uint64_t truth_samples = 0;
     uint64_t truth_dropped = 0;
     uint64_t truth_sequence = 0;
@@ -780,10 +814,12 @@ int Run(int argc, char** argv,
       const uint64_t now =
           static_cast<uint64_t>(std::max<int64_t>(0, tick_time.nanos()) / 1000);
       driver_station.sample_time_us = now;
-      driver_station.fms.flags =
+      driver_station.fms.flags = ds::ShownFlags(
           phases.empty() ? ds::kDsAttached | ds::kEnabled | ds::kTeleop
-                         : phases[phase].flags;
-      mode_tracker.Stamp(driver_station);
+                         : phases[phase].flags);
+      // Every tick, socket open or not, so a new mode's generation starts on
+      // the tick that first sees it.
+      ds_sampler.Observe(driver_station.fms.flags, now);
       if (extension != nullptr) {
         std::optional<uint64_t> schedule_us;
         if (start_ns && tick_time.nanos() >= *start_ns) {
@@ -818,7 +854,7 @@ int Run(int argc, char** argv,
       }
       if (socket_open) {
         const auto tick_status =
-            endpoint.Tick(now, GatewayEnabled(driver_station.fms.flags));
+            endpoint.Tick(now, ds::GatewayEnabled(driver_station.fms.flags));
         const bool tick_broken =
             endpoint.receive_needs_reopen() ||
             (tick_status == talos::protocol::UdpStatus::kSocketError &&
@@ -857,52 +893,69 @@ int Run(int argc, char** argv,
         std::end(driver_station.fms.game_specific_message)[-1] = '\0';
       }
       if (truth_publisher) {
-        const auto sample_time = talos::event::Poller::now();
+        // The instant the pose describes: the sample time of this tick's
+        // State, less the plant's lag behind it (the age its motion samples
+        // carry; 0 without a plant), not a clock read after the tick's work.
+        const uint64_t state_us = gateway.snapshot().sample_time_us;
+        const uint64_t lag_us = static_cast<uint64_t>(
+            std::max<int32_t>(physics_backend.plant_time().lag_us, 0));
+        const uint64_t truth_ns =
+            (state_us - std::min(state_us, lag_us)) * 1000;
         const auto& truth = physics_backend.truth();
         const auto status = truth_publisher->write(geometry::OdometrySample{
-            static_cast<uint64_t>(sample_time.nanos()),
-            geometry::Pose2d{truth.x_m, truth.y_m, truth.yaw_rad},
+            truth_ns, geometry::Pose2d{truth.x_m, truth.y_m, truth.yaw_rad},
             geometry::Twist2d{truth.vx_mps, truth.vy_mps, truth.omega_radps}});
         if (status == WriteResult::SUCCESS) {
           ++truth_samples;
           truth_sequence = status.sequence;
-          last_truth_ns = sample_time.nanos();
+          last_truth_ns = static_cast<int64_t>(truth_ns);
         } else {
           ++truth_dropped;
         }
       }
-      // Match the RoboRIO: a DS snapshot every 20 ms, independently of the
+      // As the RoboRIO: a DS snapshot every 20 ms, independently of the
       // hardware/physics tick rate, and one at once on the tick that observes
-      // a new mode. Only advance the cadence once a send succeeds so a
-      // transient EAGAIN/kWouldBlock retries on the next tick instead of
-      // delaying a mode transition by 20 ms.
-      const uint32_t mode = ds::ModeKey(driver_station.fms.flags);
-      if (socket_open &&
-          (!ds_sent || mode != last_ds_mode ||
-           (now >= last_ds_us && now - last_ds_us >= ds::kSamplePeriodUs))) {
-        const auto ds_size = ds::Encode(driver_station, ds_buffer);
-        if (ds_size > 0) {
-          const auto ds_status =
-              endpoint.SendFrame(talos::protocol::FrameType::kDriverStation,
-                                 now, ds_buffer.data(), ds_size);
-          if (ds_status == talos::protocol::UdpStatus::kOk) {
-            ds_sent = true;
-            last_ds_us = now;
-            last_ds_mode = mode;
-          } else if (ds_status == talos::protocol::UdpStatus::kSocketError &&
-                     talos::protocol::SendErrorNeedsNewSocket(
-                         endpoint.udp_stats().last_send_error)) {
-            std::fprintf(stderr,
-                         "sim_gateway: simulation UDP socket broken on DS send "
-                         "(%s); reopening\n",
-                         std::strerror(endpoint.udp_stats().last_send_error));
-            endpoint.Close();
-            socket_open = false;
-            next_reopen_us = now;
-          }
+      // a new mode (ds::Sampler). A packet that does not go out is reverted,
+      // so a transient EAGAIN retries on the next tick instead of delaying a
+      // mode transition by 20 ms.
+      if (ds_sampler.Sample(driver_station, now, boot_id, socket_open,
+                            ds_packet)) {
+        const auto ds_size = ds::Encode(ds_packet, ds_buffer);
+        const auto ds_status =
+            ds_size > 0
+                ? endpoint.SendFrame(talos::protocol::FrameType::kDriverStation,
+                                     now, ds_buffer.data(), ds_size)
+                : talos::protocol::UdpStatus::kOk;
+        if (ds_size == 0 || ds_status != talos::protocol::UdpStatus::kOk) {
+          ds_sampler.RevertSample();
+        }
+        if (ds_status == talos::protocol::UdpStatus::kSocketError &&
+            talos::protocol::SendErrorNeedsNewSocket(
+                endpoint.udp_stats().last_send_error)) {
+          std::fprintf(stderr,
+                       "sim_gateway: simulation UDP socket broken on DS send "
+                       "(%s); reopening\n",
+                       std::strerror(endpoint.udp_stats().last_send_error));
+          endpoint.Close();
+          socket_open = false;
+          next_reopen_us = now;
         }
       }
       if (extension != nullptr) extension->AfterTick(now);
+      // A tick longer than the analytic backend's cap (a host stall) drops
+      // the time past it: say so, at most once a second of the node clock.
+      if (analytic_physics &&
+          physics_backend.plant_time().dropped_us > reported_dropped_us &&
+          (!dropped_logged ||
+           now - dropped_logged_us >= kDroppedReportPeriodUs)) {
+        ReportPhysicsClock(stderr,
+                           "sim_gateway: time dilation, the host ran slower "
+                           "than real time: ",
+                           physics_backend);
+        reported_dropped_us = physics_backend.plant_time().dropped_us;
+        dropped_logged_us = now;
+        dropped_logged = true;
+      }
       ++ticks;
       if (registration) {
         registration->begin_sample();
@@ -951,6 +1004,9 @@ int Run(int argc, char** argv,
     }
     cleanup.Release();
     PrintSummary(active_ticks, gateway.snapshot());
+    if (analytic_physics) {
+      ReportPhysicsClock(stdout, "sim_gateway: ", physics_backend);
+    }
     if (extension != nullptr) extension->Finish();
     std::fflush(stdout);
   } catch (const std::exception& e) {

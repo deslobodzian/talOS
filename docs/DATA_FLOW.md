@@ -51,7 +51,7 @@ shared-memory topics only; its repository documents their rates.
 | Devices ↔ RIO backend | CAN / local DIO, analog, encoder, PWM; no IP port | Gateway samples/applies on `Config.period_us`: 5000 µs = 200 Hz. Phoenix motion feedback requests `status_hz`; voltage/stator-current/supply-current/fault diagnostics request `min(status_hz, 50)` Hz; device temperature requests `min(status_hz, 4)` Hz. A motor another motor follows also requests its duty cycle, and both its voltage and duty cycle at 20 Hz or more, the slowest a Phoenix follower's leader output may run. Shared vendor frames apply their highest requested rate: under the vendor library's simulation, where every signal but the fault field shares one frame, voltage/current/temperature remain 200 Hz with 200 Hz feedback and the fault field applies 50 Hz; the rates a physical bus applies have not been measured. Disabled one-shot neutral refresh remains every hardware tick. |
 | Driver Station ↔ RIO | WPILib/FRC native control/status over radio; not talOS UDP | DS produces new data at 50 Hz. The RIO program's `talos-ds` thread refreshes WPILib's cache on each new DS packet, or 20000 µs after the last without one, snapshots it whole and reports the program's mode while the hardware loop ticks; the loop observes the mode generation each hardware tick from the latest snapshot, and sends that snapshot as the DriverStation packet, as no Driver Station (no mode, no joystick input) once its refresh is `command_timeout_us` old ([hardware README](../talOS/hardware/README.md#roborio)); snapshot cadence is in row DriverStation (24). Native FRC packet layouts are external to this repo. |
 | RIO → hardware_node: State (type 20) | UDP source gateway 5802 → bridge 5803, wired robot switch | One snapshot per gateway tick, 200 Hz; echoes clock probe send time only after a subsequent gateway tick. |
-| hardware_node → RIO: Command (21) | UDP 5803 → 5802 | The bridge sleeps until a gateway datagram, a `/hw/request/<node>` publication or its next time-driven duty, and merges each request when it is published, within a CPU budget of 8 passes and 64 received datagrams per 1000 µs window (`HardwareNode::kDatagramBudget`), past which it sleeps through input to the window's end (`HardwareNode::kCpuWindowUs`); one pass receives at most 32 (`HardwareNode::kReceiveBudget`). While the latest State says the gateway can take a command (configured and commissioned, enabled, no fault), send immediately when the merged command changes, its observation included, so one command per accepted request that changes the merge; actuator nodes publish on their own `period_us`, each request carrying a new observation or demand, so in `robot.toml` at most motor 200 + swerve_module 200 = 400 commands/s, each a 138 B frame (3 motors: 98 B payload) ≈ 55 kB/s (in `robot_py.toml`, whose Python motor runs at 20000 µs, 50 + 200 = 250/s ≈ 34.5 kB/s). Otherwise heartbeat `clamp(command_timeout_us / 5, 5000, 20000)` µs: 20000 µs = 50 Hz with the configured 100000 µs timeout. While the latest State says it cannot (disabled, unconfigured, uncommissioned or faulted), a change of the observation alone waits for that heartbeat, so the bridge sends exactly one command per heartbeat (50/s × 138 B ≈ 6.9 kB/s) plus one at once per change of a demand, output or identity word, whatever the owners' periods and phases (`HardwareNode::CommandDueUs`). Only after observed state and while a subsystem request is active. The RIO receives at most 64 frames per 5000 µs hardware tick and applies only the highest-sequence command of each tick's batch (`endpoint.h` `kReceiveBudget`), about 2 commands per tick at 400/s, so a backlog queued during a RIO stall is skipped, not replayed. |
+| hardware_node → RIO: Command (21) | UDP 5803 → 5802 | The bridge sleeps until a gateway datagram, a `/hw/request/<node>` publication or its next time-driven duty, and merges each request when it is published, within a CPU budget of 8 passes and 64 received datagrams per 1000 µs window (`HardwareNode::kDatagramBudget`), past which it sleeps through input to the window's end (`HardwareNode::kCpuWindowUs`); one pass receives at most 32 (`HardwareNode::kReceiveBudget`). While the latest State says the gateway can take a command (configured and commissioned, enabled, no fault), send immediately when the merged command changes, its observation included, so one command per accepted request that changes the merge; actuator nodes publish on their own `period_us`, each request carrying a new observation or demand, so in `robot.toml` at most motor 200 + swerve_module 200 = 400 commands/s, each a 138 B frame (3 motors: 98 B payload) ≈ 55 kB/s (in `robot_py.toml`, whose Python motor runs at 20000 µs, 50 + 200 = 250/s ≈ 34.5 kB/s). Otherwise heartbeat `clamp(command_timeout_us / 5, 5000, 20000)` µs: 20000 µs = 50 Hz with the configured 100000 µs timeout. While the latest State says it cannot (disabled, unconfigured, uncommissioned or faulted), a change of the observation alone waits for that heartbeat, so the bridge sends exactly one command per heartbeat (50/s × 138 B ≈ 6.9 kB/s) plus one at once per change of a demand, output or identity word, whatever the owners' periods and phases (`HardwareNode::CommandDueUs`). Only after observed state and while a subsystem request is active. The RIO receives at most 64 frames per 5000 µs hardware tick and applies only the highest-sequence command of each tick's batch among those that pass the gateway's identity check (`endpoint.h` `kReceiveBudget`; [endpoint](../talOS/hardware/README.md#runtime-contract)), about 2 commands per tick at 400/s, so a backlog queued during a RIO stall is skipped, not replayed. |
 | hardware_node → RIO: Config chunks (22) | UDP 5803 → 5802 | Whole config push on observed boot/config mismatch or while unacknowledged; retry on State after ≥50000 µs, doubling after rejected ACKs from 100 ms to 2 s. A changed boot ID pushes immediately and resets backoff. Commands continue during backoff; no pushes after successful matching acknowledgment. |
 | RIO → hardware_node: ConfigAck (23) | UDP 5802 → 5803 | On completed assembly and asynchronous reconfiguration, or rejected chunk/config; no per-chunk ACK for incomplete assemblies. An assembly completed while a configure is pending (every boot restore) gets no ACK; the bridge's ≥50000 µs retry pushes again. Per-device degraded configure succeeds, with invalid samples identifying unavailable devices. An ACK whose send fails is sent again at the start of each later gateway tick until a send succeeds or a newer transfer completes: its ACK replaces the old one, and one whose configure is pending drops it, so only the newest completed transfer's ACK goes out. |
 | RIO → hardware_node: DriverStation (24) | UDP 5802 → 5803 | 50 Hz on real RIO and standalone `sim_gateway`, independently of the hardware tick: snapshots are ≥20000 µs apart, except that the tick observing a new mode sends one at once. An enabled mode switch (autonomous to teleop) changes no State; only the new generation retires the old mode's target lanes. |
@@ -61,7 +61,7 @@ shared-memory topics only; its repository documents their rates.
 | target producers (`teleop`) → actuator nodes | Shared-memory target lanes | On the producer's `period_us`, `teleop`'s 5000 µs (200 Hz); mode/freshness policy selects one lane. |
 | `sim_gateway --physics` → simulated sensors (a robot's simulated cameras) / telemetry | Shared-memory `/sim/state` | Every physics/hardware tick (200 Hz); main-processor node-clock timestamp, true field pose and field-frame velocity. No writer under ideal or WPILib/RoboRIO simulation. |
 | The MuJoCo gateway → telemetry | Shared-memory `/sim/state/match` | Every tick (200 Hz at a 5 ms `[robot] period_us`, else as the period gives); `sample_time_ns` on the main-processor node clock at the tick's start, the match its field's game referees (period None without a game). No other writer. |
-| The MuJoCo gateway → studio_bridge | Shared-memory `/sim/telemetry/pieces` | The first tick and every round(50 ms / period)-th after it: every 10th, 20 Hz, at a 5 ms `[robot] period_us`, 16.7 to 25 Hz over the gateway's 1 to 20 ms periods; `sample_time_ns` as `/sim/state/match`, each game piece's position and whether it is in play (`pieces_count` 0 without a field). Only `studio_bridge` reads it (optional, an observer, latest only); telemetry observes state and status topics only, so the telemetry feed and its recording carry no piece positions (REQ-DEV-43). No other writer. |
+| The MuJoCo gateway → studio_bridge | Shared-memory `/sim/telemetry/pieces` | The first tick and every round(50 ms / period)-th after it: every 10th, 20 Hz, at a 5 ms `[robot] period_us`, 16.7 to 23.3 Hz over the gateway's 1 to 20 ms periods; `sample_time_ns` as `/sim/state/match`, each game piece's position and whether it is in play (`pieces_count` 0 without a field). Only `studio_bridge` reads it (optional, an observer, latest only); telemetry observes state and status topics only, so the telemetry feed and its recording carry no piece positions (REQ-DEV-43). No other writer. |
 | Any publisher → the loop of a reader asleep on its topic (wake) | AF_UNIX datagram, Linux abstract address / macOS `/tmp/talos-wake-<id>`; no port ([talOS/rtms](../talOS/rtms/README.md#wake-channel)) | 1 byte, at most one per reader sleep per topic: a write sends one to each reader slot armed since the last publication (a reader of a prompt subscription under `Delivery::ON_PUBLISH`, the bridge's reader of each `/hw/request/<node>`, or `studio_bridge`'s readers of `/talos/telemetry` and `/sim/telemetry/pieces`, between its drain and its next block), none when no reader is armed; a writer taking over a topic sends one to every reader with a receiver. A lost datagram costs a node's loop up to its 1 s backstop, the bridge up to its longest wait, 10000 µs (`HardwareNode::kMaxWaitUs`), and `studio_bridge` up to its next duty, at most its 250 ms graph refresh ([Studio bridge](../studio/bridge/README.md#waking)). A send that fails other than to a gone receiver counts in the writer's registry row (`wake_failures`), and a request the bridge's latest-value read passes over in its subsystem's request row (`requests_skipped`; [wake loss](../talOS/introspection/README.md#wake-loss)). |
 | Nodes → telemetry → studio_bridge | Shared-memory states/statuses → `/talos/telemetry` byte topic | Telemetry period 10000 µs = 100 Hz, each tick as one or more value pages; dictionary pages before the first tick and every 100th (1 Hz at this rate). |
 | studio_bridge ↔ browser/agent | HTTP + WebSocket, configured port 5800 | Per client: graph, dictionary pages and a keyframe on connection, then change-only telemetry updates of at most one per producer tick and system-graph value updates of at most one per 500 ms (the whole graph again when its structure changes), deferred and coalesced when the egress budget is short. Under the MuJoCo gateway, game pieces messages too: a keyframe of every piece, then the pieces whose millimetre position or in-play flag changed, at most one per `/sim/telemetry/pieces` message, only while the client's graph and telemetry have nothing waiting (below). HTTP requests are not the value stream. |
@@ -76,9 +76,12 @@ defunct, an invalid descriptor, or one whose source address left the host), the
 bridge removes the descriptor from its poller, closes the socket and opens a new
 one on the same addresses and ports (`Reopen()`, which keeps the frame sequence
 the gateway's replay gate checks): on its next pass, at most 1000 µs later, then
-at most every 100000 µs (`HardwareNode::kReopenRetryUs`). When `[robot]
-local_address` (or `--local-address IP`) pins a specific local IPv4 address that
-is not yet on the host at startup (`EADDRNOTAVAIL` / `ENETUNREACH`), the bridge
+at most every 100000 µs (`HardwareNode::kReopenRetryUs`) until the outage
+ends, so the next loss is again replaced on the next pass. An outage ends when
+an open socket has sent successfully and then received a decodable gateway
+datagram; a send alone does not end it, since a route that answers each
+datagram with ICMP net unreachable fails the next receive. When `[robot] local_address` (or `--local-address IP`) pins a specific
+local IPv4 address that is not yet on the host at startup (`EADDRNOTAVAIL` / `ENETUNREACH`), the bridge
 starts with the socket closed and retries opening it on that same 100000 µs
 cadence without falling back to `0.0.0.0`. While it is closed nothing is sent or
 received, so the RoboRIO neutralizes at its command timeout and `/hw/status`
@@ -87,7 +90,7 @@ RoboRIO at all, each new socket's open fails and is retried on that
 cadence. Any other send or receive error (`ECONNREFUSED` while the RoboRIO
 program is down, for one) keeps the socket, and a failed send's duty is retried
 1000 µs later. The bridge prints the errno once per
-outage and one line when a send succeeds again; its exit line counts
+outage and one line when it ends; its exit line counts
 `send_failures` and `socket_reopens`. The RoboRIO program replaces its own
 socket by the same rules (`protocol::SendErrorNeedsNewSocket` and
 `protocol::ReceiveErrorNeedsNewSocket`), on its 100 ms open-retry cadence
@@ -170,10 +173,10 @@ State/Command maxima use caps **M=<!-- size: caps.motors -->16, S=<!-- size: cap
 PWM=<!-- size: caps.pwm_outputs -->4** (`talOS/hardware/config.h`). The <!-- size: state.prefix_bytes -->84-byte State prefix is seven u64,
 the gateway build (<!-- size: state.gateway_build_bytes -->10: u64 revision, u8 program, u8 dirty), u32 flags and
 seven u16 counts; its <!-- size: state.suffix_bytes -->47-byte suffix is health (<!-- size: state.health_bytes -->31) + four u32 counters
-(<!-- size: state.counters_bytes -->16). Health is valid u8, battery f64, brownout u8, then one CAN bus's slot:
-bus count u8, bus index u8, read state u8, utilization f32, bus-off u32,
-transmit-buffer-full u32, receive and transmit error counters u8 (saturated
-at 255), failed reads u32 (<!-- size: state.can_bus_bytes -->19 B). All of a robot's bus slots, up to four
+(<!-- size: state.counters_bytes -->16). Health is valid u8, battery f64, brownout u8, bus count u8, bus index u8
+and one CAN bus's slot (1 + 8 + 1 + 1 + 1 + 19 = 31); the slot is read state u8,
+utilization f32, bus-off u32, transmit-buffer-full u32, receive and transmit
+error counters u8 (saturated at 255), failed reads u32 (<!-- size: state.can_bus_bytes -->19 B). All of a robot's bus slots, up to four
 (`hardware::kMaxCanBuses`: "rio" and three more), would not fit the
 headroom, so each State carries one, slot `sequence % count`, and the bridge
 assembles `/hw/status` `can_buses` from consecutive States
@@ -214,9 +217,11 @@ These are codec sizes (`talOS/hardware/messages.h`, `messages.cc`), not native
 struct padding. Position, velocity and voltage remain binary64. Motor stator
 current, supply current and device temperature use signed little-endian int16
 in 0.1 A / 0.1 °C units, rounded to nearest (ties away from zero), saturated
-to [-3276.8, 3276.7]; nonfinite inputs fail encoding.
+to [-3276.8, 3276.7]; `hardware::Encode` sends a non-finite one as 0, the
+motor still valid (`hardware::ReplaceNonFinite`, `gateway.h`).
 Two Python tests decode these layouts inline and change with them:
-`tools/test_rio_in_the_loop.py` (frame header, State, Command) and
+`tools/test_rio_in_the_loop.py` (frame header, State, Command, the Driver
+Station payload's sample time, mode generation, boot id and flags) and
 `talOS/simulation/sim_gateway_test.py` (State counts and digital inputs, the
 Driver Station payload).
 
@@ -266,7 +271,8 @@ rejected. Completion/backend failure or malformed data produces the <!-- size: c
 with status/reason (`config_wire.h`, `endpoint.h`); decoding requires that exact
 length (rejecting truncated or trailing-byte payloads).
 Hardware configuration assembly rejects serialized totals above <!-- size: config.max_serialized_bytes -->**10,227 B**
-(`kMaxSerializedConfigSize`) before allocation. Chunk data is limited to
+(`kMaxSerializedConfigSize`) from the chunk header, before writing any chunk
+of the transfer into its fixed assembly buffer. Chunk data is limited to
 <!-- size: config.chunk_data_bytes -->**1,408 B**; chunk counts cannot exceed <!-- size: config.max_chunk_count -->10,227 or the serialized byte count.
 Transfer metadata and chunk geometry must remain consistent, and assembler
 exceptions reject the transfer without escaping the gateway safety loop.
@@ -283,7 +289,13 @@ Sequence numbers still expose datagram gaps.
 Every multi-byte field on the link, frame header, chunk header and ACK
 included, is written little-endian byte by byte, never as the host's object
 representation (`frame.cc`, `config_wire.h`); the packed structs only fix the
-sizes asserted above.
+sizes asserted above. A float field is IEEE-754, binary64 in the hardware
+payloads and binary32 in the Driver Station's, its bits sent as a
+little-endian integer; a build whose `double` or `float` is not IEEE-754
+fails (`talOS/driver_station/little_endian.h`). Every host CI runs is
+little-endian, so no golden vector can tell a field written by shifts from
+one copied as the host holds it; `tools/check_wire_byte_order.py` (a source
+lint) refuses such a copy in the codecs `tools/wire_codecs.txt` lists.
 
 ## Main-processor shared-memory slots
 
@@ -346,7 +358,7 @@ separate.
 | `/<estimator>/state`: a `new_subsystem --type estimator` node → telemetry | <!-- size: pose_estimate.slot_bytes -->80 | <!-- size: pose_estimate.bytes -->72 B geometry.PoseEstimate (`talOS/msgs/layout_asserts.cc`); `valid` = fresh usable odometry, `localized` = established field-frame trust; `localized` sits in existing payload padding |
 | `/sim/state`: physics sim_gateway → telemetry and a robot's simulated sensors | <!-- size: odometry_sample.slot_bytes -->64 | <!-- size: odometry_sample.bytes -->56 B geometry.OdometrySample: sample_time_ns + Pose2d + Twist2d; 200 Hz, always valid while published; absent with ideal or WPILib/RoboRIO simulation |
 | `/sim/state/match`: the MuJoCo gateway, each tick, from its field's game rules (period None without a game) → telemetry | <!-- size: match_state.slot_bytes -->72 | <!-- size: match_state.bytes -->64 B sim.MatchState (`talOS/hardware/sim.fbs`): sample_time_ns, schedule_time_us, period_remaining_us, seven u32 counts (points, AUTO points and scored per alliance, shots), two u16 piece counts, the period and stage, four flags, 2 B tail padding; declared in `//talOS/hardware:sim_messages` |
-| `/sim/telemetry/pieces`: the MuJoCo gateway, every round(50 ms / period)-th tick → studio_bridge | <!-- size: game_pieces.slot_bytes -->8344 × <!-- size: game_pieces.slot_count -->8 slots | <!-- size: game_pieces.bytes -->8336 B sim.GamePieces (`talOS/hardware/sim.fbs`): sample_time_ns, u32 pieces_count, f32 radius_m, then x_m, y_m and z_m as 640 f32 each and 640 bool in_play; ring = <!-- size: game_pieces.ring_bytes -->66752 B of slot storage: its one reader takes only the newest message, and eight slots take 320 ms to lap at 25 Hz, the fastest rate, against a copy of microseconds (`kPiecesSlots`, `talOS/hardware/sim_rings.h`, read by the gateway, `studio_bridge` and both `--describe`s); declared in `//talOS/hardware:sim_messages` |
+| `/sim/telemetry/pieces`: the MuJoCo gateway, every round(50 ms / period)-th tick → studio_bridge | <!-- size: game_pieces.slot_bytes -->8344 × <!-- size: game_pieces.slot_count -->8 slots | <!-- size: game_pieces.bytes -->8336 B sim.GamePieces (`talOS/hardware/sim.fbs`): sample_time_ns, u32 pieces_count, f32 radius_m, then x_m, y_m and z_m as 640 f32 each and 640 bool in_play; ring = <!-- size: game_pieces.ring_bytes -->66752 B of slot storage: its one reader takes only the newest message, and eight slots take 343 ms to lap at 23.3 Hz, the fastest rate, against a copy of microseconds (`kPiecesSlots`, `talOS/hardware/sim_rings.h`, read by the gateway, `studio_bridge` and both `--describe`s); declared in `//talOS/hardware:sim_messages` |
 | `/talos/telemetry`: telemetry → studio_bridge | <!-- size: telemetry.slot_stride_bytes -->16392 × <!-- size: telemetry.slot_count -->64 slots | <!-- size: telemetry.dictionary_page_bytes -->16384 B byte payload capacity; ring = <!-- size: telemetry.ring_bytes -->1049088 B of slot storage; the writer overwrites, so a reader more than 63 pages behind (about 0.3 s at 100 Hz with the bench's two value pages a tick) is lapped and counts the missed pages, and a stalled reader never stops publication; the bridge never applies a tick it lost a page of |
 
 Sources: `talOS/hardware/packet.h`, `talOS/hardware/status/bridge_status.fbs`,
@@ -417,7 +429,10 @@ bound instead of requiring extra receive/transmit wire stamps.
 Every exchange of the last second is kept (up to 64), and each State uses the
 minimum-RTT one that is at most one second old, so the next best is already
 held when the selected one expires and validity does not lapse while probes
-are answered. A new boot clears them; eight ordered States and an unexpired
+are answered. Each bridge pass expires them too, so through link silence the
+first `/hw/status` more than one second after the last exchange carries
+`clock_offset_valid` false and zero uncertainty and round trip. A new boot
+clears them; eight ordered States and an unexpired
 exchange are required for `clock_offset_valid` /
 `HardwareLink::sample_time()`. One-way spread remains
 diagnostic only: constant delay produces zero spread but nonzero error.
@@ -512,7 +527,9 @@ channel is excluded for precision either.
 
 Every bench state and status channel is published; the telemetry config
 excludes nothing. The declared graphs report their pages at
-construction (`MeasurePages` in `talOS/telemetry/frames.h`):
+construction (`MeasurePages` in `talOS/telemetry/frames.h`), and the
+launcher's `--describe-only` prints them as its `telemetry:` line (for the
+physics row with `--sim --start-sim-gateway --sim-gateway-arg --physics`):
 
 | Graph | Channels | Value pages per tick (worst case) | Dictionary |
 |---|---:|---:|---:|
@@ -563,8 +580,9 @@ pieces (a 504-piece delta, 8,098 B framed: 0.29 s at 28,000 B/s, 0.20 s at
 40,000 B/s, and about 4.6 s at `max_clients` = 64 with the default layout,
 R = 1,750 B/s, long enough that Studio marks that client's readings stale
 meanwhile; ten moving FUEL, 194 B: 7 ms and 5 ms); and a message of N
-changed pieces goes at min(20, R/4 / its bytes) a second: 10 moving FUEL at
-20 Hz at either share, 100 at 4.3 Hz (28,000 B/s) or 6.1 Hz (40,000 B/s),
+changed pieces goes at min(F, R/4 / its bytes) a second, F the pieces
+rate (20 Hz at a 5 ms period, at most 23.3 Hz): 10 moving FUEL at F at
+either share, 100 at 4.3 Hz (28,000 B/s) or 6.1 Hz (40,000 B/s),
 all 504 at 0.86 or 1.2 Hz, each message carrying the latest positions. Once
 motion stops, the client holds the latest positions within one message's
 bytes / (R/4) plus 50 ms (1.21 s for all 504 at 28,000 B/s). A message the

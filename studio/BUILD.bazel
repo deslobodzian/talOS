@@ -3,10 +3,12 @@ load("@rules_python//python:defs.bzl", "py_library", "py_test")
 load("@studio_npm//:defs.bzl", "npm_link_all_packages")
 load("@studio_npm//studio:typescript/package_json.bzl", tsc_bin = "bin")
 load("@studio_npm//studio:vite/package_json.bzl", vite_bin = "bin")
+load("//bench/main_processor/configuration:robot_manifest.bzl", BENCH_CONFIG_FILES = "CONFIG_FILES", BENCH_NODES = "NODES")
 load("//studio/bridge:webroot.bzl", "stamped_web_dist")
 load("//talOS/build:contract.bzl", "talos_graph_test")
 load("//tools:sync_manifest.bzl", "manifest_sync_test")
 load(":tests/browser/robot_manifest.bzl", BROWSER_CONFIG_FILES = "CONFIG_FILES", BROWSER_NODES = "NODES")
+load(":tests/faults/robot_manifest.bzl", FAULTS_CONFIG_FILES = "CONFIG_FILES", FAULTS_NODES = "NODES")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -178,24 +180,31 @@ STUDIO_TESTS = {
     "robot_panel_test": "robot_panel.test.tsx",
     "robot_test": "robot.test.ts",
     "session_test": "session.test.tsx",
+    "status_tones_test": "status_tones.test.tsx",
     "store_test": "store.test.ts",
     "subsystems_test": "subsystems.test.tsx",
     "system_test": "system.test.ts",
+    "telemetry_golden_test": "telemetry_golden.test.ts",
     "view_test": "view.test.tsx",
     "vision_test": "vision.test.tsx",
     "worker_test": "worker.test.ts",
 }
 
-# A test's data beyond the sources. review_golden: the review server's golden
+# A test's data beyond the sources. declared: the launcher's golden
+# graph.json, which //talOS/launcher:graph_json_golden_test holds GraphToJson
+# to. review_golden: the review server's golden
 # responses, which //studio/review:review_test holds the server to. system:
 # the Studio bridge's golden graph and update, which
-# //studio/bridge:system_test holds the bridge to. field_glb: the 2026
-# field's glTF binary the field generator builds, read by the path in
-# STUDIO_TEST_ENV.
+# //studio/bridge:system_test holds the bridge to. telemetry_golden: the
+# telemetry encoder's and node's golden streams, which
+# //talOS/telemetry:golden_test holds them to. field_glb: the 2026 field's glTF binary the field
+# generator builds, read by the path in STUDIO_TEST_ENV.
 STUDIO_TEST_DATA = {
+    "declared_test": ["//talOS/launcher:graph_golden"],
     "field_glb_test": ["//talOS/simulation/mujoco/fields/rebuilt_2026:rebuilt_2026_glb"],
     "review_golden_test": ["//studio/review:golden"],
     "system_test": ["//studio/bridge:golden"],
+    "telemetry_golden_test": ["//talOS/telemetry:golden"],
 }
 
 STUDIO_TEST_ENV = {
@@ -258,7 +267,10 @@ py_test(
         "no_asan",
         "no_tsan",
     ],
-    deps = [":browser_helpers"],
+    deps = [
+        ":browser_helpers",
+        "//talOS/build:udp_ports",
+    ],
 )
 
 # tests/browser/robot.toml's generated manifest is current, and its graph
@@ -282,6 +294,59 @@ talos_graph_test(
         "no_asan",
         "no_tsan",
     ],
+)
+
+# studio/tests/launcher_graph.json and launcher_graph_faults.json, which
+# declared_test parses, are the launcher's --describe-only output for the
+# bench robot and for tests/faults/robot.toml, byte for byte
+# (REQ-CONTRACT-29). Regenerate both with
+# `TALOS_UPDATE_GOLDEN=1 bazel run //studio:launcher_graph_test`.
+py_test(
+    name = "launcher_graph_test",
+    size = "small",
+    srcs = ["tests/launcher_graph_test.py"],
+    args = [
+        "--launcher",
+        "$(rlocationpath //talOS/launcher:launcher)",
+        "--runner",
+        "$(rlocationpath //talOS/build:launcher_runner.py)",
+        "--fixture",
+        "$(rlocationpath //bench/main_processor/configuration:robot.toml)=studio/tests/launcher_graph.json",
+        "--fixture",
+        "$(rlocationpath tests/faults/robot.toml)=studio/tests/launcher_graph_faults.json",
+    ],
+    # The faults config reads the bench's files and launches its nodes, so
+    # each label is kept once.
+    data = {
+        label: True
+        for label in [
+            "tests/faults/robot.toml",
+            "tests/launcher_graph.json",
+            "tests/launcher_graph_faults.json",
+            "//bench/main_processor/configuration:robot.toml",
+            "//talOS/bridge:hardware_node",
+            "//talOS/build:launcher_runner.py",
+            "//talOS/launcher:launcher",
+        ] + BENCH_CONFIG_FILES + BENCH_NODES + FAULTS_CONFIG_FILES + FAULTS_NODES
+    }.keys(),
+    legacy_create_init = False,
+    main = "tests/launcher_graph_test.py",
+    # Launches a Python node (gyro); ctypes cannot load sanitizer runtimes
+    # in Python.
+    tags = [
+        "no_asan",
+        "no_tsan",
+    ],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+# tests/faults/robot.toml's generated manifest is current. Regenerate with
+# `bazel run //tools:sync_manifest -- studio/tests/faults/robot.toml`.
+manifest_sync_test(
+    name = "faults_manifest_sync_test",
+    config = "tests/faults/robot.toml",
+    config_files = FAULTS_CONFIG_FILES,
+    manifest = "tests/faults/robot_manifest.bzl",
 )
 
 # children.py and watch.py on their own: no browser, no robot, not e2e, so

@@ -638,7 +638,7 @@ const declaredNode = (over: Json = {}): Json => ({
 });
 const declaredDocument = (over: Json = {}): Json => ({
   kind: 'talos.declared_graph',
-  version: 1,
+  describe_version: 1,
   nodes: [declaredNode()],
   diagnostics: [{
     severity: 'warning',

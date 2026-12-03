@@ -28,8 +28,40 @@
 // sends is its own new output. A program that was in the session (its logs
 // carry its process name) runs on its own recorded timeline: its loop's
 // origin and run start, so its timers fire at the recorded deadlines, and it
-// is handed what it received live, at the drains it received it in.
+// is handed what it received live, at the drains it received it in, which
+// run with its firings in the order its logs recorded them.
 namespace talos::event {
+
+namespace detail {
+// The simulated topic's and loop's private hooks input replay feeds a
+// program its recorded sequences and drop counts with
+// (SimulatedChannel::skip_to, SimulatedEventLoop::next_sequence and
+// set_next_sequence), and makes a late firing count the periods it missed
+// live with (SimulatedEventLoop::run_timers_found_at); their comments say
+// what misuse breaks. Only
+// //talOS/events:input_replay, which is not public, declares it, so neither
+// robot code nor testing::Sim reaches them.
+struct InputReplayAccess {
+  static void skip_to(SimulatedChannel& channel, std::uint64_t sequence) {
+    channel.skip_to(sequence);
+  }
+  template <RecorderPolicy Recorder>
+  static std::uint64_t next_sequence(const SimulatedEventLoop<Recorder>& loop,
+                                     std::uint16_t id) {
+    return loop.next_sequence(id);
+  }
+  template <RecorderPolicy Recorder>
+  static void set_next_sequence(SimulatedEventLoop<Recorder>& loop,
+                                std::uint16_t id, std::uint64_t sequence) {
+    loop.set_next_sequence(id, sequence);
+  }
+  template <RecorderPolicy Recorder>
+  static bool run_timers_found_at(SimulatedEventLoop<Recorder>& loop,
+                                  std::uint16_t id, MonotonicTime found) {
+    return loop.run_timers_found_at(id, found);
+  }
+};
+}  // namespace detail
 
 // Options controlling RecordedSession and ReplayInputs.
 struct InputReplayOptions {
@@ -92,8 +124,8 @@ struct RecordedTopic {
   // or accepted-SEND sequence (> prev + 1) for a sender present on both
   // sides), or a damaged
   // stretch (its byte offset) before which no receipt bounds the topic's lost
-  // records (the replayed program's own receipts, fed at their drains'
-  // event times, which need not follow the log's order; a reader's topic
+  // records (the replayed program's own receipts, fed with their drains,
+  // whose event times need not follow the log's order; a reader's topic
   // with no intact receipt before it, unless an intact receipt of it
   // follows the stretch in its file and the session's logs hold every
   // message of the topic before that receipt's sequence). Empty when none.
@@ -109,24 +141,108 @@ struct RecordedTopic {
 };
 
 struct RecordedMessage {
-  MonotonicTime time;  // producer's publish time, not a reader's receipt
+  // The producer's publish time, not a reader's receipt; for the replayed
+  // program's own receipt no later than `delivered`.
+  MonotonicTime time;
   // When the replayed program is to see it: `time`, or for its own receipt
-  // the deadline of the live drain that delivered it.
+  // the instant its live drain is repeated at (RecordedSession).
   MonotonicTime delivered;
   std::uint32_t topic{0};  // index into RecordedSession::topics()
   std::uint64_t sequence{0};
   std::size_t offset{0};  // of its payload in the session's byte store
+  // For the replayed program's own receipt, its live drain, counted from 1
+  // along its runs; 0 for a message fed at its publication time.
+  std::uint64_t drain{0};
+  // For the replayed program's own receipt, where it goes out in its drain:
+  // its first receipt's place among the program's recorded dispatches, or
+  // that of a later message of its topic received before it; 0 for a
+  // message fed at its publication time.
+  std::size_t position{0};
+};
+
+// Where one of the replayed program's watchers stood live before its first
+// receipt in a drain: that receipt's sequence less its dropped count.
+struct RecordedCursor {
+  std::uint32_t topic{0};  // index into RecordedSession::topics()
+  // Which of the program's watchers of the topic, in registration order.
+  std::uint16_t watcher{0};
+  std::uint64_t next_sequence{0};
+};
+
+// One receipt of one of the replayed program's watchers in a drain. Every
+// readable .tlog version (7 and 8) records each receipt as its own MESSAGE
+// record naming its watcher (source id), sequence and dropped count (aux),
+// so the receipts of two watchers of one topic that took different messages
+// in one drain are told apart.
+struct RecordedReceipt {
+  std::uint32_t topic{0};  // index into RecordedSession::topics()
+  // Which of the program's watchers of the topic, in registration order.
+  std::uint16_t watcher{0};
+  std::uint64_t sequence{0};
+  // Its place among the program's recorded dispatches, counted as
+  // RecordedMessage::position is.
+  std::size_t position{0};
+};
+
+// One of the replayed program's own live drains (RecordedMessage::drain
+// counts them from 1), as ReplayInputs repeats it.
+struct RecordedDrain {
+  // When it runs: its live time, but never before the drain or firing
+  // recorded before it, nor after the firing recorded after it.
+  MonotonicTime instant;
+  // Whether it was a timer pass's: stamped with the deadline of the firing
+  // recorded next, as the replayed drain then stamps it.
+  bool timer_pass{false};
+  // Whether the live loop ran it right after the drain before it in
+  // drains(), in one run, with no firing or other drain between: the drain
+  // a live loop makes at once after one that stopped at the cap, or that
+  // left a watcher a message out (a latest-value watcher took a later one).
+  bool follows{false};
+  // Each watcher with a receipt in it, where it stood live.
+  std::vector<RecordedCursor> cursors;
+  // Every receipt in it, in recorded order.
+  std::vector<RecordedReceipt> receipts;
+};
+
+// A timer firing in the replayed program's own logs, after its first
+// `drains_before` live drains (RecordedMessage::drain) and before the next.
+struct RecordedFiring {
+  MonotonicTime deadline;
+  std::uint16_t timer{0};  // its source id
+  std::uint64_t drains_before{0};
+  // The last deadline it coalesced: `deadline` plus its cycles (the
+  // record's Context::sequence) less one times the timer's period as its
+  // log last armed it (its manifest's, or its last ARM_TIMER's), saturated;
+  // `deadline` for a firing on time. The live loop found it due no earlier,
+  // and before the next deadline, so a loop that finds it due there counts
+  // the same cycles.
+  MonotonicTime coalesced_through;
 };
 
 // Every message one session's logs recorded, by topic.
 //
 // A topic the replayed program watched live is fed from its own logs'
-// receipts alone: what it saw, when it saw it. Each is delivered at the
-// drain that delivered it live (its MESSAGE record's event time), with the
-// publish time the transport stamped. The replayed loop runs every drain at
-// its deadline, without the live loop's wake-up latency, so a receipt
-// published after its drain's deadline (during that latency) is published
-// at that deadline.
+// receipts alone: what it saw, in the drains that delivered it, which
+// ReplayInputs repeats in the recorded order of the program's dispatches
+// (firings() holds its timer firings). A drain is a stretch of receipts
+// (a second watcher's receipt of a message included) with one event time
+// (and, unless it is a timer pass's deadline, the prompt receipts just
+// before them that were dispatched at or after that time, which carry
+// their publication times instead; a prompt receipt moves none)
+// whose source ids never go down, between firings, delivered at that event
+// time, but never before the drain or firing
+// recorded before it, nor after the firing recorded after it: the
+// realtime loop stamps a woken drain when it saw the wake, later than a
+// prompt message's publication time it stamps that message with, and a
+// wake can run after a deadline passed, before that timer. A message is fed
+// once, in the drain of its first receipt, in recorded order (position),
+// except that a topic's messages go out in sequence order: one a
+// latest-value watcher skipped goes out with the later message it took. A
+// drain holds each of its receipts, by watcher (drains()), so ReplayInputs
+// splits it by what each watcher took there. A
+// receipt keeps the publish time the transport stamped unless that is after
+// its drain's instant, as when it was published during a wake-up latency
+// past a deadline: it is then published at that instant.
 //
 // Every other topic is fed from all logs: a message's time is its producer's
 // publish time, preserved in both SEND and MESSAGE records even when only a
@@ -182,9 +298,11 @@ class RecordedSession {
   // std::runtime_error on an unreadable log, on logs from two sessions, on a
   // topic the logs record with two schemas, and on a manifest.json beside them
   // that is not JSON; throws ReplayError if two records share `(topic,
-  // sequence)` with differing publish times or payloads or if a single log
-  // observes a non-monotonic sequence on a topic (e.g. a segment re-created
-  // outside a launcher session restarting at 0). A log's damaged records are
+  // sequence)` with differing publish times or payloads, if a single log
+  // observes a non-monotonic sequence on a topic, or if a run of `replayed`
+  // receives a topic's sequence no higher than an earlier run of it did
+  // (e.g. a segment re-created outside a launcher session restarting at 0),
+  // naming that run's log. A log's damaged records are
   // skipped (log::LogReader) and mark a loss or a refusal (above); what was
   // skipped is printed to stderr as a warning naming the file and byte
   // offsets.
@@ -270,8 +388,17 @@ class RecordedSession {
   // The topic called `name`, or null when no log recorded it.
   const RecordedTopic* find(std::string_view name) const;
 
-  // In feed order: delivered, then time, then topic name, then sequence.
+  // In feed order: delivered, then drain, then position, then time, then
+  // topic name, then sequence.
   const std::vector<RecordedMessage>& messages() const { return messages_; }
+  // The replayed program's own timer firings, in its logs' order (its runs
+  // oldest first); empty for a program the session did not log.
+  const std::vector<RecordedFiring>& firings() const { return firings_; }
+  // The replayed program's own live drains, in its logs' order, each
+  // RecordedMessage::drain's at [drain - 1], one whose every message goes
+  // out with an earlier drain (a watcher taking what another took first)
+  // too.
+  const std::vector<RecordedDrain>& drains() const { return drains_; }
   std::span<const std::byte> payload(const RecordedMessage& message) const {
     return {bytes_.data() + message.offset,
             topics_[message.topic].message_bytes};
@@ -293,6 +420,8 @@ class RecordedSession {
   std::string run_start_capped_reason_;
   std::vector<RecordedTopic> topics_;
   std::vector<RecordedMessage> messages_;
+  std::vector<RecordedFiring> firings_;
+  std::vector<RecordedDrain> drains_;
   std::vector<std::byte> bytes_;
 };
 
@@ -322,6 +451,16 @@ struct InputReplayReport {
   // Set when the run ended before a loss (a gap or damage) in a log it was
   // fed from.
   std::optional<Gap> stopped_at_gap;
+  // The program's own recorded firings (RecordedSession::firings) the
+  // replayed loop could not make where they were recorded: their timer was
+  // not due at the recorded deadline (the program arms it otherwise now),
+  // so the dispatches around them do not run in their recorded order. An
+  // undamaged log of an unchanged program has them too: a restarted
+  // program's later runs keep its first run's phase, and a timer a handler
+  // arms relative to its now() fires a dispatch latency early.
+  std::size_t unmade_firings{0};
+  // The first of them, in recorded order; set when unmade_firings is not 0.
+  std::optional<RecordedFiring> first_unmade_firing;
 };
 
 // The topic `registration` (a watcher of the program) reads, matched against
@@ -337,7 +476,20 @@ void WarnCappedReplay(const std::vector<std::string>& capped_logs);
 
 // Runs `loop` to session.loop_end(), publishing every recorded message on a
 // topic the program watches with its recorded publish time, just before the
-// first drain at or after its `delivered` time, which delivers it. It never
+// first drain at or after its `delivered` time, which delivers it; the
+// program's own receipts drain by drain (RecordedMessage::drain) and its
+// recorded firings (RecordedSession::firings) in their recorded order, each
+// firing once, counting the periods it missed live as if found due at its
+// RecordedFiring::coalesced_through (run_timers_found_at), each drain
+// (RecordedSession::drains) by SimulatedEventLoop::drain_now, stamped
+// as a timer pass or as a wake as the live drain was, each receipt at its
+// recorded sequence (SimulatedChannel::skip_to) and each watcher that has
+// read all that went out starting the drain where it stood live
+// (RecordedDrain::cursors, SimulatedEventLoop::set_next_sequence), so it
+// counts the messages it skipped as it did live, and each drain split over
+// drains at its instant by its receipts (RecordedDrain::receipts), so each
+// watcher, of a topic watched twice too, takes there what it took live. It
+// never
 // feeds across a loss: when a topic it feeds has a first_gap at or before
 // loop_end(), the run ends one nanosecond before the earliest such loss (the
 // first fed topic's on a tie), feeding nothing delivered at or after it, and
@@ -392,6 +544,8 @@ InputReplayReport ReplayInputs(SimulatedEventLoop<Recorder>& loop,
 
   std::vector<SimulatedChannel*> channels(session.topics().size(), nullptr);
   std::vector<std::size_t> fed_index(session.topics().size(), 0);
+  // The program's watchers of each fed topic, in registration order.
+  std::vector<std::vector<std::uint16_t>> watchers(session.topics().size());
   const Manifest& manifest = loop.manifest();
   const auto sends = [&](std::string_view topic) {
     for (const Registration& registration : manifest) {
@@ -427,6 +581,7 @@ InputReplayReport ReplayInputs(SimulatedEventLoop<Recorder>& loop,
     }
     const auto index =
         static_cast<std::size_t>(topic - session.topics().data());
+    watchers[index].push_back(registration.id);
     if (channels[index] != nullptr) continue;  // watched twice
     channels[index] = &environment.channel(
         registration.name, registration.message_bytes, registration.schema);
@@ -458,27 +613,210 @@ InputReplayReport ReplayInputs(SimulatedEventLoop<Recorder>& loop,
           : session.loop_end();
 
   if (!gap_at_min && end >= session.run_start()) {
-    std::optional<MonotonicTime> instant;
-    for (const RecordedMessage& message : session.messages()) {
-      if (message.delivered > end) break;
-      SimulatedChannel* channel = channels[message.topic];
-      if (channel == nullptr) continue;
-      // Everything due before the message's delivery happens first; then the
-      // clock stands at it, so the drain there, a timer's or a wake's, is the
-      // first to see it. Every message of one instant goes out before that
-      // drain runs.
-      if (instant != message.delivered) {
-        if (message.delivered > session.run_start()) {
-          loop.run_until(message.delivered - Duration{1});
-          if (loop.monotonic_now() < message.delivered) {
-            loop.advance_until(message.delivered);
+    // Starts the run and runs nothing: what is due from the run start on
+    // waits for the steps below.
+    if (session.run_start() > MonotonicTime::min()) {
+      loop.run_until(session.run_start() - Duration{1});
+    }
+    const std::vector<RecordedMessage>& messages = session.messages();
+    const std::vector<RecordedFiring>& firings = session.firings();
+    std::size_t next_firing = 0;
+    std::uint64_t fed_drains = 0;
+    // Everything due before `at` happens first; then the clock stands at
+    // it, so the drain there, a timer's or a wake's, is the first to see
+    // what goes out now. Every message of one instant goes out before that
+    // drain runs.
+    const auto reach = [&](MonotonicTime at) {
+      if (at > loop.monotonic_now()) {
+        loop.run_until(at - Duration{1});
+        if (loop.monotonic_now() < at) loop.advance_until(at);
+      }
+    };
+    // The program's recorded firings after the drains fed so far, before
+    // `until` (through it when `inclusive`), each where it was recorded:
+    // its timer runs, after the timers due before it, once, counting the
+    // periods it missed as the live loop that found it due at its last
+    // coalesced deadline did, its next deadline on its phase after them.
+    const auto fire = [&](MonotonicTime until, bool inclusive) {
+      for (; next_firing < firings.size(); ++next_firing) {
+        const RecordedFiring& firing = firings[next_firing];
+        if (firing.drains_before > fed_drains || firing.deadline > end ||
+            firing.deadline > until ||
+            (!inclusive && firing.deadline == until)) {
+          break;
+        }
+        reach(firing.deadline);
+        if (!detail::InputReplayAccess::run_timers_found_at(
+                loop, firing.timer,
+                std::max(loop.monotonic_now(), firing.coalesced_through)) &&
+            report.unmade_firings++ == 0) {
+          report.first_unmade_firing = firing;
+        }
+      }
+    };
+    // The program's own receipt goes out at the sequence its writer gave it
+    // live.
+    const auto publish = [&](const RecordedMessage& message) {
+      SimulatedChannel& channel = *channels[message.topic];
+      if (message.drain != 0) {
+        detail::InputReplayAccess::skip_to(channel, message.sequence);
+      }
+      channel.publish(session.payload(message), message.time);
+      ++report.fed[fed_index[message.topic]].messages;
+    };
+    const std::vector<RecordedDrain>& drains = session.drains();
+    const std::size_t cap = loop.max_messages_per_tick();
+    // The program's watcher of a fed topic that a drain's record names, or
+    // none when the program has no such watcher.
+    const auto watcher_of =
+        [&](std::uint32_t topic,
+            std::uint16_t watcher) -> std::optional<std::uint16_t> {
+      if (channels[topic] == nullptr || watcher >= watchers[topic].size()) {
+        return std::nullopt;
+      }
+      return watchers[topic][watcher];
+    };
+    // Whether the last step was one of the program's own drains.
+    bool after_drain = false;
+    // One of the program's own live drains, `messages[i, last)` its own,
+    // after the firings recorded before it, its messages going out in its
+    // recorded order (RecordedMessage::position). Live drains at one time
+    // whose source ids do not go down between them (a timer pass's repeated
+    // drains past the cap, or a latest value taken again) are one here, so
+    // it is split over drains at its instant by its receipts
+    // (RecordedDrain::receipts), as the replayed loop takes them: a drain
+    // ends before a watcher's receipt that a latest-value watcher would
+    // take again, or that a sequence watcher would take past
+    // max_messages_per_tick. Every message goes out before the drain that
+    // holds the first receipt of it or of a later message of its topic, so
+    // where two watchers of a topic took different messages in one drain
+    // (a latest-value watcher a later one than a sequence watcher stopped
+    // at the cap), each takes there what it took live, and the sequence
+    // watcher the rest in the drains after. The loop drains again while a
+    // watcher has yet to take a message it received there (the replayed
+    // program no longer reading it as live). A drain the live loop made at
+    // once after the one before it (RecordedDrain::follows), which left a
+    // watcher a message out, runs at its instant with nothing between:
+    // the replayed loop, whose dispatches take no time, would otherwise
+    // drain that message itself at the earlier instant, before this
+    // drain's messages are out. Each drain is stamped as a timer pass
+    // stamps when the live drain was one (RecordedDrain::timer_pass), else
+    // as a wake.
+    const auto run_drain = [&](std::uint64_t drain, std::size_t& i,
+                               std::size_t last) {
+      const RecordedDrain& live = drains[drain - 1];
+      fed_drains = drain - 1;
+      fire(MonotonicTime::max(), /*inclusive=*/true);
+      if (live.follows && after_drain && live.instant > loop.monotonic_now() &&
+          loop.next_deadline() <= loop.monotonic_now()) {
+        loop.advance_until(live.instant);
+      } else {
+        reach(live.instant);
+      }
+      // Each watcher that has read all that went out starts where it stood
+      // live, so it counts what it skipped as it did live.
+      for (const RecordedCursor& cursor : live.cursors) {
+        const std::optional<std::uint16_t> id =
+            watcher_of(cursor.topic, cursor.watcher);
+        if (!id) continue;
+        const std::uint64_t unread =
+            detail::InputReplayAccess::next_sequence(loop, *id);
+        if (unread == channels[cursor.topic]->next_sequence() &&
+            cursor.next_sequence >= unread) {
+          detail::InputReplayAccess::set_next_sequence(loop, *id,
+                                                       cursor.next_sequence);
+        }
+      }
+      // Where the replayed loop's drains end: the positions of the receipts
+      // each starts with after the first.
+      std::vector<std::size_t> ends;
+      std::vector<std::pair<std::uint16_t, std::size_t>> taken;
+      for (const RecordedReceipt& receipt : live.receipts) {
+        const std::optional<std::uint16_t> id =
+            watcher_of(receipt.topic, receipt.watcher);
+        if (!id) continue;
+        auto count =
+            std::find_if(taken.begin(), taken.end(),
+                         [&](const auto& t) { return t.first == *id; });
+        if (count != taken.end() &&
+            (loop.latest_only(*id) || (cap != 0 && count->second >= cap))) {
+          ends.push_back(receipt.position);
+          taken.clear();
+          count = taken.end();
+        }
+        if (count == taken.end()) {
+          taken.emplace_back(*id, 1);
+        } else {
+          ++count->second;
+        }
+      }
+      const bool woken = !live.timer_pass;
+      std::size_t next_end = 0;
+      for (; i < last; ++i) {
+        const RecordedMessage& part = messages[i];
+        if (channels[part.topic] == nullptr) continue;
+        for (; next_end < ends.size() && part.position >= ends[next_end];
+             ++next_end) {
+          loop.drain_now(woken);
+        }
+        publish(part);
+      }
+      for (; next_end <= ends.size(); ++next_end) loop.drain_now(woken);
+      // Whether every watcher has taken every message it received here.
+      const auto settled = [&] {
+        for (const RecordedReceipt& receipt : live.receipts) {
+          const std::optional<std::uint16_t> id =
+              watcher_of(receipt.topic, receipt.watcher);
+          if (id && detail::InputReplayAccess::next_sequence(loop, *id) <=
+                        receipt.sequence) {
+            return false;
           }
         }
-        instant = message.delivered;
+        return true;
+      };
+      // Each drain that does not settle takes at least one of them.
+      for (std::size_t pass = 0; pass < live.receipts.size() && !settled();
+           ++pass) {
+        loop.drain_now(woken);
       }
-      channel->publish(session.payload(message), message.time);
-      ++report.fed[fed_index[message.topic]].messages;
+      fed_drains = drain;
+      after_drain = true;
+    };
+    // The next of the program's own drains to run, from 1. One whose every
+    // message went out with an earlier one has none of its own: it runs
+    // in its place, before the next drain or a message fed at a later time.
+    std::uint64_t next_drain = 1;
+    const auto run_drains_before = [&](std::uint64_t drain,
+                                       MonotonicTime until) {
+      for (; next_drain < drain && drains[next_drain - 1].instant < until;
+           ++next_drain) {
+        std::size_t none = 0;
+        run_drain(next_drain, none, 0);
+      }
+    };
+    for (std::size_t i = 0; i < messages.size();) {
+      const RecordedMessage& message = messages[i];
+      if (message.delivered > end) break;
+      if (message.drain == 0) {
+        run_drains_before(drains.size() + 1, message.delivered);
+        fire(message.delivered, /*inclusive=*/false);
+        reach(message.delivered);
+        if (channels[message.topic] != nullptr) publish(message);
+        after_drain = false;
+        ++i;
+        continue;
+      }
+      std::size_t last = i;
+      while (last < messages.size() && messages[last].drain == message.drain) {
+        ++last;
+      }
+      run_drains_before(message.drain, MonotonicTime::max());
+      run_drain(message.drain, i, last);
+      next_drain = message.drain + 1;
     }
+    run_drains_before(drains.size() + 1,
+                      end == MonotonicTime::max() ? end : end + Duration{1});
+    fire(end, /*inclusive=*/true);
     loop.run_until(end);
   } else {
     // Nothing in [run_start, end] (e.g. an offset-0 timer whose run's only

@@ -62,11 +62,43 @@ while 1 ([NAMING.md](../NAMING.md#topics) states which fields are alerts);
 never shared between offsets: Studio refuses a dictionary page whose strings,
 counted per reference, outgrow the page.
 
-A channel whose topic was not published this tick (stale or never sent) is
-*absent*: a producer tick, a keyframe, does not carry it. Absence is never a
-frozen last value. A NaN or infinite reading is not absence: it travels as its
+A channel whose topic has published nothing in the last `stale_timeout_us`
+(a telemetry node parameter, default 100000 µs), or never published, is
+*absent*: a producer tick, a keyframe, does not carry it. Until then every
+tick carries the topic's latest value, so a topic published more slowly than
+the telemetry node ticks is not absent between its publications, and the
+last value of a writer that stopped is carried, unmarked, for up to
+`stale_timeout_us` after its last publication before it becomes absent.
+Construction refuses, naming the key, a `stale_timeout_us` below 1 (no
+topic would ever be fresh, so the node would publish nothing) or above
+500000, the longest `command_timeout_us` config load accepts (a stopped
+writer's value would be shown as current longer than any node may act on
+one). A NaN or infinite reading is not absence: it travels as its
 bits, the bridge's JSON spells it `"NaN"`, `"Infinity"` or `"-Infinity"`, and
 Studio shows it as such and plots it as a gap.
+
+Two golden streams in [`testdata/golden/`](testdata/golden/) pin these
+encodings between the two languages, over a status message with a field of
+every channel kind (each integer width, 64-bit values past 2^53 and below
+zero, float, double with −0, NaN and the infinities, an enum, a nested
+struct, alerts). `stream.bin`, written by the channel model and `frames.h`,
+holds dictionary pages, a keyframe and the Studio bridge's change-only
+update (a changed value, an `absent` channel, a full six-axis chassis).
+`node_stream.bin` is what the telemetry node's own `update()` publishes on
+a simulated clock, its stream id fixed through a test seam (production
+draws it at random): a pose topic and four status topics, so a tick of
+every channel takes two value pages, then ticks as topics go stale, down
+to the last keyframe of `pose/valid` and a tick that publishes nothing.
+`:golden_test` requires C++ to reproduce both byte for byte, and
+`//studio:telemetry_golden_test` decodes both with Studio's
+`TelemetryDecoder` against the values the C++ test's messages and script
+give, so a page or sample encoding changed on one side, or a change in
+what the node puts in a frame, fails a test. For an intended change,
+regenerate them and change the other side in the same commit:
+
+```sh
+TALOS_UPDATE_GOLDEN=1 bazel run //talOS/telemetry:golden_test
+```
 
 ## Dictionary protocol
 
@@ -166,8 +198,9 @@ to 8 are the node's own.
    (`alert_<error|warning|info>_<name>`, [NAMING.md](../NAMING.md#topics))
    carries that level in `alert`; every other channel, an alert-shaped field
    on another role included, carries `None`, so the dashboard's alerts and
-   `session_report`'s agree. Its value is read like any bool, so a stale
-   alert topic is absent, never a frozen "active" or "clear".
+   `session_report`'s agree. Its value is read like any bool, so an alert
+   topic is absent once it is older than `stale_timeout_us` (above), not
+   held at its last "active" or "clear".
 6. **Include/exclude globs**: In `telemetry.toml`, `include` selects whole
    topics only (default `["*"]`). `exclude` takes precedence and matches both
    whole topics and individual dictionary channel names: excluding a topic

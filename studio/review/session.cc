@@ -1120,6 +1120,9 @@ std::unique_ptr<Session> Session::Open(const fs::path& dir) {
       log_file.overflow_bits = std::move(compact);
       log_file.overflow_words_per_cp = used_words;
     }
+    // The checkpoints grew by doubling while the file was indexed; keep
+    // only one per log-file second (REQ-OPS-42).
+    log_file.checkpoints.shrink_to_fit();
     log_file.overflow_bits.shrink_to_fit();
     log_file.overflow_source_ids.shrink_to_fit();
   }
@@ -1343,11 +1346,13 @@ std::size_t Session::log_seconds() const {
 }
 
 std::size_t Session::index_bytes() const {
-  std::size_t bytes =
-      log_seconds() * sizeof(Checkpoint) + gaps_.size() * sizeof(Gap);
+  // Capacity, not size: the heap the index holds, which is what REQ-OPS-42
+  // bounds.
+  std::size_t bytes = gaps_.capacity() * sizeof(Gap);
   for (const LogFile& file : files_) {
-    bytes += file.overflow_bits.size() * sizeof(std::uint64_t) +
-             file.overflow_source_ids.size() * sizeof(std::uint16_t);
+    bytes += file.checkpoints.capacity() * sizeof(Checkpoint) +
+             file.overflow_bits.capacity() * sizeof(std::uint64_t) +
+             file.overflow_source_ids.capacity() * sizeof(std::uint16_t);
   }
   return bytes;
 }

@@ -1,14 +1,18 @@
-// REQ-DEV-37: a model that owns the chassis (its root body has a free joint)
-// replaces the analytic chassis, so MujocoGatewayExtension::Configure
-// refuses each analytic chassis key and odometry-error flag, naming it; a
-// welded-root model keeps the analytic chassis and accepts them. The robot
-// starts at the start pose the program resolves.
+// MujocoGatewayExtension's hooks. REQ-DEV-37: a model that owns the chassis
+// (its root body has a free joint) refuses each analytic chassis key and
+// odometry-error flag, naming it, where a welded-root model accepts them; the
+// robot starts at the start pose the program resolves; a refused Configure
+// can be retried, a second one after success cannot; and the hooks survive
+// null optional callbacks and short Counts spans. REQ-DEV-40: the match input
+// is the tick's Driver Station. REQ-DEV-43: PiecesEveryTicks rounds the 50 ms
+// pieces period to the nearest tick, without overflow at its bounds.
 
 #include "talOS/simulation/mujoco/gateway_extension.h"
 
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -179,7 +183,8 @@ TEST(MujocoGatewayExtension, RobotStartsAtTheFlagElseTheConfigsPose) {
 
 // REQ-DEV-40: the match input a tick shows the rules is the Driver Station's
 // mode (its bits only while one is attached), the gateway's own enable
-// (enabled and not e-stopped), the FMS alliance and the schedule clock.
+// (driver_station::GatewayEnabled: attached, enabled and not e-stopped), the
+// FMS alliance and the schedule clock.
 TEST(MujocoGatewayExtension, MatchInputIsTheTicksDriverStation) {
   namespace ds = driver_station;
   using Mode = MatchInput::Mode;
@@ -222,11 +227,11 @@ TEST(MujocoGatewayExtension, MatchInputIsTheTicksDriverStation) {
        ds::Alliance::kRed,
        7,
        {Mode::kTeleop, true, true, true, 7}},
-      {"no Driver Station: no mode",
+      {"no Driver Station: no mode, not enabled",
        ds::kEnabled | ds::kTeleop,
        ds::Alliance::kBlue,
        7,
-       {Mode::kNone, true, false, true, 7}},
+       {Mode::kNone, false, false, true, 7}},
       {"test and autonomous: test",
        kOn | ds::kTest | ds::kAutonomous,
        ds::Alliance::kBlue,
@@ -328,6 +333,43 @@ TEST(MujocoGatewayExtension, PiecesEveryTicksHandlesBoundariesWithoutOverflow) {
   EXPECT_EQ(PiecesEveryTicks(100'000), 1u);
   EXPECT_EQ(PiecesEveryTicks(100'001), 1u);
   EXPECT_EQ(PiecesEveryTicks(std::numeric_limits<uint32_t>::max()), 1u);
+}
+
+// REQ-DEV-43: PiecesEveryTicks rounds 50 ms / period to the nearest tick,
+// not down or up: 12 ms (4.17) is every 4th tick, 9 ms (5.56) every 6th,
+// and 14285 and 14286 us fall either side of 3.5. Over every period the
+// hardware config accepts (1000 to 20000 us), /sim/telemetry/pieces then
+// runs at 16.7 to 23.3 Hz, the band DATA_FLOW.md states, fastest at
+// 14286 us and slowest at 20000 us; ceil would give 15 Hz at 16666 us and
+// floor 25 Hz at 10001 us.
+TEST(MujocoGatewayExtension, PiecesEveryTicksRoundsToTheNearestTick) {
+  EXPECT_EQ(PiecesEveryTicks(12'000), 4u);
+  EXPECT_EQ(PiecesEveryTicks(9'000), 6u);
+  EXPECT_EQ(PiecesEveryTicks(14'285), 4u);
+  EXPECT_EQ(PiecesEveryTicks(14'286), 3u);
+  double fastest_hz = 0.0;
+  double slowest_hz = std::numeric_limits<double>::infinity();
+  uint32_t fastest_at = 0;
+  uint32_t slowest_at = 0;
+  for (uint32_t period_us = 1'000; period_us <= 20'000; ++period_us) {
+    const uint32_t every = PiecesEveryTicks(period_us);
+    const double ticks = 50'000.0 / period_us;
+    ASSERT_LE(std::abs(static_cast<double>(every) - ticks), 0.5)
+        << period_us << " us";
+    const double hz = 1e6 / (static_cast<double>(period_us) * every);
+    if (hz > fastest_hz) {
+      fastest_hz = hz;
+      fastest_at = period_us;
+    }
+    if (hz < slowest_hz) {
+      slowest_hz = hz;
+      slowest_at = period_us;
+    }
+  }
+  EXPECT_EQ(fastest_at, 14'286u);
+  EXPECT_NEAR(fastest_hz, 23.3, 0.05);
+  EXPECT_EQ(slowest_at, 20'000u);
+  EXPECT_NEAR(slowest_hz, 16.7, 0.05);
 }
 
 }  // namespace

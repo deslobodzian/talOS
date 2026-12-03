@@ -149,16 +149,6 @@ TEST_F(TargetTest, HigherPriorityLaneWinsAndReleaseFallsThroughInOneTick) {
   EXPECT_EQ(Seen(), std::nullopt);
 }
 
-// REQ-SAFE-07: a lane is selected only while fresh
-TEST_F(TargetTest, StaleLaneIsNull) {
-  Hold("teleop", 1.0, 20ms);
-  ASSERT_EQ(Seen(), 1.0);
-  sim.step(90ms);
-  EXPECT_EQ(Seen(), 1.0);  // still younger than command_timeout_us
-  sim.step(10ms);          // 100 ms since it arrived
-  EXPECT_EQ(Seen(), std::nullopt);
-}
-
 struct PausableProducer {
   explicit PausableProducer(Node& node) : lane{node, "lift", "teleop"} {}
   void update() { lane.send(Goal{0.5}); }
@@ -486,6 +476,42 @@ TEST_F(TargetTest, TargetFromAProducerWithNoModeIsRejected) {
   EXPECT_EQ(Seen(), std::nullopt);
 }
 
+// REQ-SAFE-07, REQ-SAFE-12: a generation of 0 never matches, even while the
+// consumer is enabled and in a mode. A gateway that does not stamp through
+// driver_station::ModeTracker can open a boot with teleop packets stamped
+// mode_since_us = 0, which a node takes (ordering starts over in a new
+// boot): the generation the lift drains is then 0, the stamp of a producer
+// with no mode or a stale view too. Once that boot's packets carry a
+// generation, a lane stamped with it drives.
+TEST_F(TargetTest, AZeroGenerationInAModeNeverMatchesALaneStampedZero) {
+  const auto last = sim.latest<hardware::Packet>(hardware::kDriverStationTopic);
+  ASSERT_TRUE(last.has_value());
+  ds::DriverStationData data{};
+  ASSERT_TRUE(ds::Decode(last->bytes(), data));
+  hw.stop_driver_station();
+  hw.reboot();
+  data.boot_id += 1;
+  // The new boot's teleop packets stamped `generation`, every 5 ms for
+  // 30 ms, beside an align lane (the lift's first) stamped the same.
+  const auto hold = [&](std::uint64_t generation) {
+    data.mode_since_us = generation;
+    for (auto t = 0ms; t < 30ms; t += 5ms) {
+      data.sample_time_us += 5000;
+      hardware::Packet packet{};
+      packet.size = static_cast<std::uint32_t>(ds::Encode(data, packet.data));
+      sim.publish(hardware::kDriverStationTopic, packet);
+      PublishTarget(sim, "lift", "align", Goal{0.25}, generation);
+      sim.step(5ms);
+    }
+  };
+  hold(0);
+  ASSERT_TRUE(robot_enabled(sim.node("lift")));
+  EXPECT_EQ(Seen(), std::nullopt);
+  hold(1);
+  EXPECT_EQ(Seen(), 0.25);
+  EXPECT_EQ(lift.source, "align");
+}
+
 // REQ-SAFE-07: a lane is selected only while robot_enabled
 TEST_F(TargetTest, RobotDisabledIsNull) {
   Hold("teleop", 1.0, 20ms);
@@ -625,7 +651,7 @@ TEST(Target, HardwareStateNotReadyIsNullWithFreshTeleopAndTarget) {
   EXPECT_EQ(lift.source, "");
 }
 
-// REQ-SAFE-41, REQ-RT-04: Target::get() and Target::source() must run on the
+// REQ-SAFE-41: Target::get() and Target::source() must run on the
 // node's loop thread so unsynchronized target/hardware state and the
 // live-target flush gate cannot be raced from a worker thread.
 TEST_F(TargetTest, TargetGetAndSourceRefuseOffLoopThread) {
@@ -1290,6 +1316,90 @@ TEST(TargetLane, OperatorProducerTeleopLaneRequiresOperatorArming) {
   }
 }
 
+// REQ-SAFE-14: a lane a remap moved a teleop source to is the lane the
+// consumer's Target reads in teleop, so node startup judges its writer as
+// that source's, whatever the lane is named: with lift's teleop moved to
+// /lift/target/driver (which a published target there shows lift selects as
+// "teleop"), or off lift to a topic that is no target lane, an explicit
+// Driver Station reader writing it unarmed is refused naming the lane, and an
+// armed one starts. Lift's auto moved the same way stays an autonomous lane.
+TEST(TargetLane, AnUnarmedWriterOfALaneARemapGaveATeleopSourceIsRefused) {
+  const std::string toml = std::string{kRobotToml} + R"(
+[subsystems.lift.remap]
+"target/teleop" = "target/driver"
+"/lift/target/align" = "/operator/command/lift"
+"target/auto" = "target/routine"
+)";
+  const auto expect_refused = [&toml](const auto& add,
+                                      std::string_view expected_topic) {
+    auto sim = Sim::FromToml(toml);
+    sim.add<Consumer<Goal>>("lift");
+    try {
+      add(sim);
+      ADD_FAILURE() << "expected std::invalid_argument for " << expected_topic;
+    } catch (const std::invalid_argument& e) {
+      const std::string msg{e.what()};
+      EXPECT_NE(msg.find("producer"), std::string::npos) << msg;
+      EXPECT_NE(msg.find(expected_topic), std::string::npos) << msg;
+      EXPECT_NE(msg.find("OperatorArming"), std::string::npos) << msg;
+      EXPECT_NE(msg.find("REQ-SAFE-14"), std::string::npos) << msg;
+    }
+  };
+
+  {
+    SCOPED_TRACE("the moved lane is the one lift reads as teleop");
+    auto sim = Sim::FromToml(toml);
+    auto& lift = sim.add<Consumer<Goal>>("lift");
+    SimHardware hw{sim};
+    hw.enable();
+    hw.set_driver_station(DsPacket(kTeleop));
+    sim.step(10ms);
+    PublishTarget(sim, "lift", "driver", Goal{1.5});
+    sim.step(5ms);
+    EXPECT_EQ(lift.source, "teleop");
+    ASSERT_TRUE(lift.seen.has_value());
+    EXPECT_EQ(lift.seen.value_or(Goal{}).position_rot(), 1.5);
+  }
+
+  struct UnarmedMovedLane {
+    explicit UnarmedMovedLane(Node& n) : ds{n}, lane{n, "lift", "driver"} {}
+    DriverStation ds;
+    TargetLane<Goal> lane;
+  };
+  expect_refused([](Sim& sim) { sim.add<UnarmedMovedLane>("producer"); },
+                 "/lift/target/driver");
+
+  struct UnarmedOffSubsystem {
+    explicit UnarmedOffSubsystem(Node& n)
+        : ds{n},
+          pub{n.publish<TargetEnvelope<Goal>>("/operator/command/lift")} {}
+    DriverStation ds;
+    Publisher<TargetEnvelope<Goal>> pub;
+  };
+  expect_refused([](Sim& sim) { sim.add<UnarmedOffSubsystem>("producer"); },
+                 "/operator/command/lift");
+
+  {
+    SCOPED_TRACE("armed, and a moved autonomous lane, start");
+    struct ArmedMovedLane {
+      explicit ArmedMovedLane(Node& n)
+          : ds{n}, arming{n}, lane{n, "lift", "driver", arming} {}
+      DriverStation ds;
+      OperatorArming arming;
+      TargetLane<Goal> lane;
+    };
+    struct MovedAutoLane {
+      explicit MovedAutoLane(Node& n) : ds{n}, lane{n, "lift", "routine"} {}
+      DriverStation ds;
+      TargetLane<Goal> lane;
+    };
+    auto sim = Sim::FromToml(toml);
+    sim.add<Consumer<Goal>>("lift");
+    EXPECT_NO_THROW(sim.add<ArmedMovedLane>("producer"));
+    EXPECT_NO_THROW(sim.add<MovedAutoLane>("autonomous"));
+  }
+}
+
 // An operator producer that sends whenever joystick 0's button 1 is held and
 // ignores what evaluate() says: its arming alone holds the lane released.
 // Its 20 ms period samples the Driver Station less often than the 5 ms
@@ -1846,7 +1956,7 @@ struct Latching {
   std::optional<Goal> latched;
 };
 
-// REQ-SAFE-41
+// REQ-SAFE-41, REQ-SAFE-07
 TEST(TargetGate, ATickWithoutALiveTargetIsNeutralWhateverUpdateSet) {
   enum class Loss { kReleased, kStale, kEarlierGeneration };
   for (const Loss loss :
@@ -2625,8 +2735,8 @@ TEST(Target, TargetGetRefusesCrossBootStateAndDriverStation) {
   }
 }
 
-// REQ-RT-04, REQ-RT-06: device handle construction refuses off-loop-thread
-// calls and refuses registering new devices after NodeAccess::start().
+// Device handle construction refuses off-loop-thread calls and refuses
+// registering new devices after NodeAccess::start().
 TEST(Target, DeviceHandlesRefuseOffLoopThreadAndPostStart) {
   constexpr const char* kDeviceGuardToml = R"(
 [robot]
@@ -2724,7 +2834,7 @@ dio = 1
       nullptr);
 }
 
-// REQ-CONTRACT-14, REQ-RT-04, REQ-RT-06: invalid-index TargetAccess lookups
+// REQ-CONTRACT-14: invalid-index TargetAccess lookups
 // fail cleanly without lazily attaching Targets, and target_sources /
 // target_bytes refuse off-loop-thread calls.
 TEST(Target, InvalidTargetLookupsDoNotAttachExtensionAndRefuseOffLoopThread) {

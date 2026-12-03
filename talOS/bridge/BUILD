@@ -58,14 +58,31 @@ cc_binary(
     ],
 )
 
-# The bridge and fake gateway on loopback ports, the test configs, and the
-# frames the two ends exchange, for the test targets below.
+# The trust config and the requests, States and commands the bridge and
+# gateway exchange, with no wait: all trust_test takes, so the fast lane
+# compiles no real-clock wait (docs/TESTING.md §2).
+cc_library(
+    name = "trust_test_support",
+    testonly = True,
+    hdrs = ["trust_test_support.h"],
+    deps = [
+        "//talOS/configuration",
+        "//talOS/hardware:codecs",
+        "//talOS/hardware:config",
+        "//talOS/ipc",
+    ],
+)
+
+# The bridge and fake gateway on loopback ports and the waits for the frames
+# the two ends exchange, which read the real clock: for the integration tests
+# below.
 cc_library(
     name = "node_test_support",
     testonly = True,
     hdrs = ["node_test_support.h"],
     deps = [
         ":node_lib",
+        ":trust_test_support",
         "//talOS/configuration",
         "//talOS/ipc",
         "//talOS/protocol",
@@ -98,7 +115,7 @@ cc_test(
         ":in_process_gateway",
         ":messages",
         ":node_lib",
-        ":node_test_support",
+        ":trust_test_support",
         "//talOS/configuration",
         "//talOS/driver_station",
         "//talOS/hardware",
@@ -142,10 +159,35 @@ cc_test(
     ],
 )
 
+# hardware_node --describe as the launcher runs it, a child process beside
+# a held UDP port, trapped shared-memory names and a loopback controller:
+# the integration tier (docs/TESTING.md §2).
+cc_test(
+    name = "describe_test",
+    size = "small",
+    srcs = ["describe_test.cc"],
+    data = [":hardware_node"],
+    env = {"HARDWARE_NODE": "$(rlocationpath :hardware_node)"},
+    tags = ["integration"],
+    deps = [
+        ":messages",
+        ":node_test_support",
+        "//talOS/hardware",
+        "//talOS/introspection:describe",
+        "//talOS/introspection:registry",
+        "//talOS/memory:shared_memory",
+        "//talOS/protocol",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+        "@rules_cc//cc/runfiles",
+    ],
+)
+
 # Run() on real time and loopback UDP: the integration tier
 # (docs/TESTING.md §2), kept out of node_test's synthetic-time logic tests.
 # Its bounds are ratios of counts and event-driven waits; the wall-clock
-# StallMeter timing test lives in run_timing_test with `exclusive`.
+# bounds, host-qualified by StallMeter, live in run_timing_test with
+# `exclusive`.
 cc_test(
     name = "run_test",
     size = "medium",
@@ -178,6 +220,7 @@ cc_test(
         ":node_lib",
         ":node_test_support",
         "//talOS/hardware:merge",
+        "//talOS/introspection:registry",
         "//talOS/ipc",
         "//talOS/process",
         "//talOS/process:host_qualification",

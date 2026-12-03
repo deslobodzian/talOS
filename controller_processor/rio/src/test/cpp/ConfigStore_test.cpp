@@ -776,7 +776,7 @@ TEST(ConfigPersister, TheSaverThreadNeitherAllocatesNorFrees) {
   std::filesystem::remove_all(unrenamable);
 }
 
-// Guards TEST-20: configuration transfer, validation, enabled refusal,
+// Configuration transfer, validation, enabled refusal,
 // reconfiguration commit, persistence handover, and RioLog's default console
 // sink all execute with zero heap allocations and zero frees, even when every
 // device and bus name exceeds std::string's SSO threshold.

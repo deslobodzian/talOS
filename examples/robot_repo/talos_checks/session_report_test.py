@@ -1,8 +1,4 @@
-"""session_report runs from a repository that depends on talOS.
-
-REQ-DEV-30 (a robot repository uses talOS only through @talos// labels),
-REQ-OPS-16 (session_report is the session acceptance tool).
-"""
+"""session_report runs from a repository that depends on talOS."""
 
 import json
 import os
@@ -14,6 +10,8 @@ from python.runfiles import runfiles
 
 
 class SessionReportTest(unittest.TestCase):
+    # session_report runs as @talos// from a repository that
+    # depends on talOS.
     def test_reports_a_recorded_session(self):
         files = runfiles.Create()
         fixture = files.Rlocation(os.environ["SESSION_REPORT_FIXTURE"])

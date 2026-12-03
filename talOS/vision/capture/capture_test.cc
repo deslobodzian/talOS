@@ -1,13 +1,16 @@
 #include <gtest/gtest.h>
+#include <sys/resource.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cfenv>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <limits>
 #include <map>
 #include <memory>
@@ -17,9 +20,11 @@
 #include <opencv2/imgproc.hpp>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "talOS/process/process.h"
 #include "talOS/vision/capture/avfoundation_source.h"
 #include "talOS/vision/capture/v4l2_source.h"
 
@@ -76,13 +81,24 @@ TEST(Capture, LinuxDriverTimestampSanityChecksZeroFutureAndStale) {
     EXPECT_EQ(r.raw_timestamp_ns, 99'988'000'000LL);
     EXPECT_EQ(r.kind, TimestampKind::kStartOfExposure);
   }
-  // Exact boundary age == 0: accepted.
+  // The window is (delivery - 5 s, delivery]. Its closed end, age == 0:
+  // accepted.
   {
     const timeval tv{100, 0};
     const auto r = ResolveV4L2Timestamp(kMonoSoe, tv, kDeliveryNs,
                                         kNodeDeliveryNs, "rkisp1");
     EXPECT_EQ(r.capture_time_ns, kNodeDeliveryNs);
     EXPECT_EQ(r.raw_timestamp_ns, kDeliveryNs);
+    EXPECT_EQ(r.kind, TimestampKind::kStartOfExposure);
+  }
+  // Inside its open end, 1 us (the timestamp's resolution) short of 5 s:
+  // accepted.
+  {
+    const timeval tv{95, 1};
+    const auto r = ResolveV4L2Timestamp(kMonoSoe, tv, kDeliveryNs,
+                                        kNodeDeliveryNs, "rkisp1");
+    EXPECT_EQ(r.capture_time_ns, kNodeDeliveryNs - 4'999'999'000LL);
+    EXPECT_EQ(r.raw_timestamp_ns, 95'000'001'000LL);
     EXPECT_EQ(r.kind, TimestampKind::kStartOfExposure);
   }
   // Zero driver timestamp (even when delivery_ns < 5 s): falls back.
@@ -94,9 +110,9 @@ TEST(Capture, LinuxDriverTimestampSanityChecksZeroFutureAndStale) {
     EXPECT_EQ(r.raw_timestamp_ns, 2'000'000'000LL);
     EXPECT_EQ(r.kind, TimestampKind::kDelivery);
   }
-  // Future driver timestamp (1 ms ahead of delivery): falls back.
+  // Future driver timestamp (1 us ahead of delivery): falls back.
   {
-    const timeval future{100, 1'000};
+    const timeval future{100, 1};
     const auto r = ResolveV4L2Timestamp(kMonoSoe, future, kDeliveryNs,
                                         kNodeDeliveryNs, "rkisp1");
     EXPECT_EQ(r.capture_time_ns, kNodeDeliveryNs);
@@ -120,12 +136,77 @@ TEST(Capture, LinuxDriverTimestampSanityChecksZeroFutureAndStale) {
     EXPECT_EQ(r.raw_timestamp_ns, kDeliveryNs);
     EXPECT_EQ(r.kind, TimestampKind::kDelivery);
   }
-  // Non-monotonic buffer flags: always falls back.
-  {
+  // A stamp not in CLOCK_MONOTONIC (type UNKNOWN, or COPY: a memory-to-memory
+  // device's copy of its output buffer's stamp) falls back, though it lies in
+  // the window.
+  for (const uint32_t type :
+       {V4L2_BUF_FLAG_TIMESTAMP_UNKNOWN, V4L2_BUF_FLAG_TIMESTAMP_COPY}) {
+    SCOPED_TRACE(testing::Message() << "timestamp type " << type);
     const timeval tv{99, 990'000};
-    const auto r = ResolveV4L2Timestamp(V4L2_BUF_FLAG_TSTAMP_SRC_SOE, tv,
+    const auto r = ResolveV4L2Timestamp(type | V4L2_BUF_FLAG_TSTAMP_SRC_SOE, tv,
                                         kDeliveryNs, kNodeDeliveryNs, "rkisp1");
     EXPECT_EQ(r.capture_time_ns, kNodeDeliveryNs);
+    EXPECT_EQ(r.raw_timestamp_ns, kDeliveryNs);
+    EXPECT_EQ(r.kind, TimestampKind::kDelivery);
+  }
+}
+
+// The driver stamp is whole microseconds, but the monotonic reading it is
+// judged against is nanoseconds: the window (delivery - 5 s, delivery] holds
+// to the nanosecond at both ends.
+TEST(Capture, LinuxDriverTimestampWindowHoldsToTheNanosecond) {
+  constexpr uint32_t kMonoSoe =
+      V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
+  constexpr timeval kStamp{100, 0};
+  constexpr int64_t kStampNs = 100'000'000'000LL;
+  constexpr int64_t kNodeDeliveryNs = 200'000'000'000LL;
+  const struct {
+    int64_t age_ns;  // delivery_ns - the driver's stamp.
+    bool accepted;
+  } cases[] = {
+      {-1, false},  // The monotonic read 1 ns before the stamp.
+      {0, true},
+      {kMaxV4L2DriverTimestampAgeNs - 1, true},
+      {kMaxV4L2DriverTimestampAgeNs, false},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(testing::Message() << "age_ns " << c.age_ns);
+    const auto r = ResolveV4L2Timestamp(kMonoSoe, kStamp, kStampNs + c.age_ns,
+                                        kNodeDeliveryNs, "rkisp1");
+    if (c.accepted) {
+      EXPECT_EQ(r.capture_time_ns, kNodeDeliveryNs - c.age_ns);
+      EXPECT_EQ(r.raw_timestamp_ns, kStampNs);
+      EXPECT_EQ(r.kind, TimestampKind::kStartOfExposure);
+    } else {
+      EXPECT_EQ(r.capture_time_ns, kNodeDeliveryNs);
+      EXPECT_EQ(r.raw_timestamp_ns, kStampNs + c.age_ns);
+      EXPECT_EQ(r.kind, TimestampKind::kDelivery);
+    }
+  }
+}
+
+// The node clock is read apart from the monotonic one and may read less than
+// the stamp's age (just after boot, or a node clock behind it). The mapped
+// time is then never negative: down to an age equal to the node reading the
+// stamp maps, to 0 at that edge; 1 ns more falls back to the readings.
+TEST(Capture, LinuxDriverTimestampNeverMapsBeforeTheNodeClocksZero) {
+  constexpr uint32_t kMonoSoe =
+      V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
+  constexpr timeval kStamp{100, 0};
+  constexpr int64_t kStampNs = 100'000'000'000LL;
+  constexpr int64_t kAgeNs = 30'000'000;
+  constexpr int64_t kDeliveryNs = kStampNs + kAgeNs;
+  {
+    const auto r =
+        ResolveV4L2Timestamp(kMonoSoe, kStamp, kDeliveryNs, kAgeNs, "rkisp1");
+    EXPECT_EQ(r.capture_time_ns, 0);
+    EXPECT_EQ(r.raw_timestamp_ns, kStampNs);
+    EXPECT_EQ(r.kind, TimestampKind::kStartOfExposure);
+  }
+  {
+    const auto r = ResolveV4L2Timestamp(kMonoSoe, kStamp, kDeliveryNs,
+                                        kAgeNs - 1, "rkisp1");
+    EXPECT_EQ(r.capture_time_ns, kAgeNs - 1);
     EXPECT_EQ(r.raw_timestamp_ns, kDeliveryNs);
     EXPECT_EQ(r.kind, TimestampKind::kDelivery);
   }
@@ -540,6 +621,220 @@ TEST(Capture, LinuxDisconnectReleasesDeviceAllowsSelfStopAndSetMode) {
   }
 }
 
+// What a dequeued buffer becomes: a frame of the driver's padded row stride
+// and pixels, stamped from the driver's monotonic timestamp (not the time the
+// capture thread dequeued it), or a counted drop when the driver flags the
+// buffer as errored. Each buffer's stamp is judged against a CLOCK_MONOTONIC
+// read made after its own dequeue and mapped onto the node clock read with
+// it; one whose stamp is after that read is still delivered, at the node
+// clock's reading, as a delivery stamp. Frames the driver lost before the
+// dequeue: LinuxDriverSequenceGapsCountAsDropped.
+TEST(Capture, LinuxDeliveredFrameKeepsDriverStrideStampAndCountsErrors) {
+  constexpr uint32_t kStride = FakeV4L2State::kWidth + 16;  // Row padding.
+  constexpr size_t kPaddedSize =
+      static_cast<size_t>(kStride) * FakeV4L2State::kHeight;
+  // Every buffer carries the driver stamp 99.97 s. The monotonic clock reads
+  // 30 ms and 123 ns after it at the first two dequeues and 1 ns before it
+  // at the third; the node clock reads 200 s, 201 s and 202 s.
+  constexpr int64_t kDriverNs = 99'970'000'000;
+  constexpr int64_t kMonotonicNs[3] = {kDriverNs + 30'000'123,
+                                       kDriverNs + 30'000'123, kDriverNs - 1};
+  constexpr int64_t kNodeNs[3] = {200'000'000'000, 201'000'000'000,
+                                  202'000'000'000};
+  CameraSourceConfig config;
+  config.device_path = "/dev/fakevideo0";
+  config.width = FakeV4L2State::kWidth;
+  config.height = FakeV4L2State::kHeight;
+  config.fps = FakeV4L2State::kFps;
+  config.format = PixelFormat::kGray8;
+
+  FakeV4L2State state;
+  std::vector<uint8_t> padded(kPaddedSize);
+  for (size_t i = 0; i < padded.size(); ++i) {
+    padded[i] = static_cast<uint8_t>(7 * i + 1);
+  }
+  std::atomic<int> polls{0};
+  auto sys = state.Syscalls([&](pollfd* fds, nfds_t, int) {
+    if (polls.fetch_add(1) < 3) {
+      fds[0].revents = POLLIN;
+      return 1;
+    }
+    return 0;
+  });
+  auto base_ioctl = sys.ioctl_fn;
+  std::atomic<int> dequeues{0};
+  // NOLINTNEXTLINE(google-runtime-int): glibc ioctl request type
+  sys.ioctl_fn = [&, base_ioctl](int fd, unsigned long req, void* arg) {
+    if (req == VIDIOC_DQBUF) {
+      auto* b = static_cast<v4l2_buffer*>(arg);
+      const int n = dequeues.fetch_add(1);
+      b->index = 0;
+      b->bytesused = kPaddedSize;
+      b->flags =
+          V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
+      if (n == 1) b->flags |= V4L2_BUF_FLAG_ERROR;  // The second is errored.
+      b->timestamp.tv_sec = static_cast<time_t>(kDriverNs / 1'000'000'000);
+      b->timestamp.tv_usec =
+          static_cast<suseconds_t>(kDriverNs % 1'000'000'000 / 1'000);
+      return 0;
+    }
+    const int result = base_ioctl(fd, req, arg);
+    if (req == VIDIOC_S_FMT) {
+      auto* format = static_cast<v4l2_format*>(arg);
+      format->fmt.pix.bytesperline = kStride;
+      format->fmt.pix.sizeimage = kPaddedSize;
+    } else if (req == VIDIOC_QUERYBUF) {
+      static_cast<v4l2_buffer*>(arg)->length = kPaddedSize;
+    }
+    return result;
+  };
+  // Both clocks are read on the capture thread, after each DQBUF.
+  std::atomic<int> clock_reads{0};
+  std::atomic<int> node_reads{0};
+  std::atomic<bool> other_clock_read{false};
+  sys.clock_gettime_fn = [&](clockid_t clock, timespec* now) {
+    if (clock != CLOCK_MONOTONIC) other_clock_read = true;
+    const int64_t ns = kMonotonicNs[std::min(clock_reads.fetch_add(1), 2)];
+    now->tv_sec = static_cast<time_t>(ns / 1'000'000'000);
+    now->tv_nsec = static_cast<decltype(now->tv_nsec)>(ns % 1'000'000'000);
+    return 0;
+  };
+  sys.node_now_ns_fn = [&] {
+    return kNodeNs[std::min(node_reads.fetch_add(1), 2)];
+  };
+  sys.mmap_fn = [&](void*, size_t, int, int, int, off_t) -> void* {
+    std::lock_guard lock(state.mu);
+    ++state.active_mmaps;
+    return padded.data();
+  };
+  struct Received {
+    FrameMetadata metadata;
+    std::vector<uint8_t> pixels;
+  };
+  std::mutex mu;
+  std::condition_variable cv;
+  std::vector<Received> received;
+  auto source = CreateV4L2CameraSourceForTest(config, std::move(sys));
+  source->SetFrameCallback([&](const Frame& frame) {
+    Received r{frame.metadata(),
+               std::vector<uint8_t>(frame.data(), frame.data() + frame.size())};
+    {
+      std::lock_guard lock(mu);
+      received.push_back(std::move(r));
+    }
+    cv.notify_one();
+  });
+  ASSERT_TRUE(source->Start());
+  {
+    std::unique_lock lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds{10},
+                            [&] { return received.size() == 2; }));
+  }
+  source->Stop();
+
+  EXPECT_EQ(source->dropped_frames(), 1u);
+  EXPECT_EQ(clock_reads.load(), 3);
+  EXPECT_EQ(node_reads.load(), 3);
+  EXPECT_FALSE(other_clock_read.load());
+  std::lock_guard lock(mu);
+  ASSERT_EQ(received.size(), 2u);
+  for (size_t i = 0; i < 2; ++i) {
+    const Received& r = received[i];
+    EXPECT_EQ(r.metadata.sequence_number, i);
+    EXPECT_EQ(r.metadata.width, FakeV4L2State::kWidth);
+    EXPECT_EQ(r.metadata.stride, kStride);
+    EXPECT_EQ(r.pixels, padded);
+    EXPECT_EQ(r.metadata.mapping_quality, TimestampMappingQuality::kEstimated);
+  }
+  // In the window: the driver's stamp, placed 30 ms and 123 ns before the
+  // node clock's reading.
+  EXPECT_EQ(received[0].metadata.raw_timestamp_ns, kDriverNs);
+  EXPECT_EQ(received[0].metadata.capture_time.nanos(), kNodeNs[0] - 30'000'123);
+  EXPECT_EQ(received[0].metadata.timestamp_kind,
+            TimestampKind::kStartOfExposure);
+  // 1 ns after the monotonic read: the two reads themselves.
+  EXPECT_EQ(received[1].metadata.raw_timestamp_ns, kMonotonicNs[2]);
+  EXPECT_EQ(received[1].metadata.capture_time.nanos(), kNodeNs[2]);
+  EXPECT_EQ(received[1].metadata.timestamp_kind, TimestampKind::kDelivery);
+}
+
+// The source's dropped_frames() after it dequeues, in each stream (one
+// Start() to Stop()), buffers carrying the given driver sequence numbers,
+// every one delivered.
+uint64_t DroppedOverSequences(
+    const std::vector<std::vector<uint32_t>>& streams) {
+  CameraSourceConfig config;
+  config.device_path = "/dev/fakevideo0";
+  config.width = FakeV4L2State::kWidth;
+  config.height = FakeV4L2State::kHeight;
+  config.fps = FakeV4L2State::kFps;
+  config.format = PixelFormat::kGray8;
+  FakeV4L2State state;
+  std::vector<uint32_t> script;
+  for (const auto& stream : streams) {
+    script.insert(script.end(), stream.begin(), stream.end());
+  }
+  std::atomic<size_t> queued{0};
+  std::atomic<size_t> dequeued{0};
+  auto sys = state.Syscalls([&](pollfd* fds, nfds_t, int) {
+    if (dequeued.load() < queued.load()) {
+      fds[0].revents = POLLIN;
+      return 1;
+    }
+    return 0;
+  });
+  auto base_ioctl = sys.ioctl_fn;
+  // NOLINTNEXTLINE(google-runtime-int): glibc ioctl request type
+  sys.ioctl_fn = [&, base_ioctl](int fd, unsigned long req, void* arg) {
+    if (req == VIDIOC_DQBUF) {
+      auto* b = static_cast<v4l2_buffer*>(arg);
+      b->index = 0;
+      b->bytesused = FakeV4L2State::kBufSize;
+      b->flags = 0;
+      b->sequence = script.at(dequeued.fetch_add(1));
+      return 0;
+    }
+    return base_ioctl(fd, req, arg);
+  };
+  auto source = CreateV4L2CameraSourceForTest(config, std::move(sys));
+  std::mutex mu;
+  std::condition_variable cv;
+  size_t received = 0;
+  source->SetFrameCallback([&](const Frame&) {
+    {
+      std::lock_guard lock(mu);
+      ++received;
+    }
+    cv.notify_one();
+  });
+  for (const auto& stream : streams) {
+    queued.fetch_add(stream.size());
+    EXPECT_TRUE(source->Start());
+    {
+      std::unique_lock lock(mu);
+      EXPECT_TRUE(cv.wait_for(lock, std::chrono::seconds{10},
+                              [&] { return received == queued.load(); }));
+    }
+    source->Stop();
+  }
+  return source->dropped_frames();
+}
+
+// A frame the driver lost before the dequeue, a gap in
+// v4l2_buffer.sequence, counts as dropped.
+// Where no gap can be inferred nothing counts: the first buffer of a stream,
+// a driver that numbers every buffer 0, the count wrapping at 2^32, and a
+// count that restarts (in the stream, or with a new stream).
+TEST(Capture, LinuxDriverSequenceGapsCountAsDropped) {
+  EXPECT_EQ(DroppedOverSequences({{5, 6, 9}}), 2u);
+  EXPECT_EQ(DroppedOverSequences({{1000}}), 0u);
+  EXPECT_EQ(DroppedOverSequences({{0, 0, 0}}), 0u);
+  EXPECT_EQ(DroppedOverSequences({{0xFFFFFFFE, 0xFFFFFFFF, 0}}), 0u);
+  EXPECT_EQ(DroppedOverSequences({{0xFFFFFFFF, 2}}), 2u);
+  EXPECT_EQ(DroppedOverSequences({{7, 8, 0, 1}}), 0u);
+  EXPECT_EQ(DroppedOverSequences({{100, 101}, {500, 501}}), 0u);
+}
+
 // FIELD-4 (no REQ row covers live capture modes yet): a live camera opens
 // only the configured size and rate. Scenario: an Arducam OV9281 (uvcvideo)
 // offers YUYV 1280x800 at 20/15 fps and 640x480 at 30/20 fps; asked for
@@ -775,7 +1070,165 @@ TEST(Capture, LinuxControlsRejectNonFiniteAndHugeFiniteValues) {
     EXPECT_EQ(error.rfind(c.control, 0), 0u) << error;
   }
 }
+
+// The nice value this test process started at, read before any test runs.
+// Started at kBackgroundNice or above (`nice -n 10`), every thread is
+// background from its creation, so a thread lowering itself is not seen.
+const int kStartNice = []() noexcept {
+  errno = 0;
+  const int nice = ::getpriority(PRIO_PROCESS, 0);
+  return errno == 0 ? nice : 0;
+}();
+
+// REQ-RT-10: the capture thread runs below every loop thread. Start() may be
+// called from a node's SCHED_FIFO loop thread, whose policy a new thread
+// inherits, so the thread lowers itself before it touches the device: its
+// first poll, before any dequeue, and the frame callback, both run on it,
+// already see background priority.
+TEST(Capture, LinuxCaptureThreadRunsAtBackgroundPriority) {
+  // A fresh thread is not background, so the checks below can fail.
+  bool plain_thread_background = true;
+  std::thread baseline{
+      [&] { plain_thread_background = talos::process::ThreadIsBackground(); }};
+  baseline.join();
+  if (plain_thread_background &&
+      kStartNice >= talos::process::kBackgroundNice) {
+    GTEST_SKIP() << "the process started at nice " << kStartNice
+                 << ", already background: the capture thread lowering "
+                    "itself cannot be seen";
+  }
+  ASSERT_FALSE(plain_thread_background)
+      << "fresh std::thread already runs at background priority";
+
+  CameraSourceConfig config;
+  config.device_path = "/dev/fakevideo0";
+  config.width = FakeV4L2State::kWidth;
+  config.height = FakeV4L2State::kHeight;
+  config.fps = FakeV4L2State::kFps;
+  config.format = PixelFormat::kGray8;
+  FakeV4L2State state;
+  std::atomic<int> polls{0};
+  std::atomic<bool> first_poll_background{false};
+  std::thread::id polling_thread;
+  // One frame is ready at the first poll; later polls time out.
+  auto sys = state.Syscalls([&](pollfd* fds, nfds_t, int) {
+    if (polls.fetch_add(1) == 0) {
+      polling_thread = std::this_thread::get_id();
+      first_poll_background = talos::process::ThreadIsBackground();
+      fds[0].revents = POLLIN;
+      return 1;
+    }
+    return 0;
+  });
+  auto base_ioctl = sys.ioctl_fn;
+  // NOLINTNEXTLINE(google-runtime-int): glibc ioctl request type
+  sys.ioctl_fn = [base_ioctl](int fd, unsigned long req, void* arg) {
+    if (req == VIDIOC_DQBUF) {
+      auto* b = static_cast<v4l2_buffer*>(arg);
+      b->index = 0;
+      b->bytesused = FakeV4L2State::kBufSize;
+      return 0;
+    }
+    return base_ioctl(fd, req, arg);
+  };
+  std::mutex mu;
+  std::condition_variable cv;
+  bool delivered = false;
+  bool frame_background = false;
+  std::thread::id delivering_thread;
+  auto source = CreateV4L2CameraSourceForTest(config, std::move(sys));
+  source->SetFrameCallback([&](const Frame&) {
+    const bool background = talos::process::ThreadIsBackground();
+    {
+      std::lock_guard lock(mu);
+      if (delivered) return;
+      frame_background = background;
+      delivering_thread = std::this_thread::get_id();
+      delivered = true;
+    }
+    cv.notify_one();
+  });
+  ASSERT_TRUE(source->Start());
+  {
+    std::unique_lock lock(mu);
+    ASSERT_TRUE(
+        cv.wait_for(lock, std::chrono::seconds{10}, [&] { return delivered; }));
+  }
+  source->Stop();
+
+  std::lock_guard lock(mu);
+  EXPECT_NE(delivering_thread, std::this_thread::get_id());
+  EXPECT_EQ(polling_thread, delivering_thread);
+  EXPECT_TRUE(first_poll_background.load())
+      << "the capture thread polled the device before lowering itself";
+  EXPECT_TRUE(frame_background);
+}
 #endif
+// AVFoundation's PTS age, in double seconds, is accepted in [0 s, 5 s) and
+// mapped back from the node clock read after the host clock; anything else
+// falls back to the node clock read when the frame was built. Every age here
+// is exactly representable (0, 2^-30, 1/4, 5 - 2^-50, 5, the smallest
+// subnormal), so each expected nanosecond is exact.
+TEST(Capture, AVFoundationPresentationAgeWindowHoldsAtBothEnds) {
+  constexpr int64_t kNodeNowNs = 10'000'000'000;
+  constexpr int64_t kNodeDeliveryNs = 9'990'000'000;
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  const struct {
+    const char* what;
+    bool host_mapped;
+    double age_s;
+    std::optional<int64_t> capture_time_ns;  // nullopt: falls back.
+  } cases[] = {
+      {"same instant", true, 0.0, kNodeNowNs},
+      // 2^-30 s is 0.93 ns: the product truncates, it does not round.
+      {"under 1 ns", true, 0x1p-30, kNodeNowNs},
+      {"quarter second", true, 0.25, kNodeNowNs - 250'000'000},
+      // (5 - 2^-50) * 1e9 rounds to 5e9 - 2^-20, which truncates.
+      {"just under 5 s", true, std::nextafter(5.0, 0.0),
+       kNodeNowNs - 4'999'999'999},
+      {"5 s", true, kMaxAVFoundationPresentationAgeS, std::nullopt},
+      {"PTS one step ahead", true, -std::numeric_limits<double>::denorm_min(),
+       std::nullopt},
+      {"NaN", true, kNan, std::nullopt},
+      {"+inf", true, kInf, std::nullopt},
+      {"-inf", true, -kInf, std::nullopt},
+      {"no host mapping", false, 0.25, std::nullopt},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.what);
+    const auto r = ResolveAVFoundationTimestamp(c.host_mapped, c.age_s,
+                                                kNodeNowNs, kNodeDeliveryNs);
+    if (c.capture_time_ns) {
+      EXPECT_EQ(r, (AVFoundationResolvedTimestamp{
+                       *c.capture_time_ns, TimestampKind::kPresentation,
+                       TimestampMappingQuality::kInterpolated}));
+    } else {
+      EXPECT_EQ(r, (AVFoundationResolvedTimestamp{
+                       kNodeDeliveryNs, TimestampKind::kDelivery,
+                       TimestampMappingQuality::kEstimated}));
+    }
+  }
+}
+// The node clock is read apart from the host clock and may read less than
+// the PTS's age (a node clock near its zero: in a test, or just after boot,
+// since macOS's mach_continuous_time-based reading is otherwise large). The
+// mapped time is then never negative: down to an age equal to the node
+// reading the PTS maps, to 0 at that edge; 1 ns more falls back to the
+// delivery reading, as the V4L2 path does.
+TEST(Capture, AVFoundationStampNeverMapsBeforeTheNodeClocksZero) {
+  constexpr double kAgeS = 0.25;
+  constexpr int64_t kAgeNs = 250'000'000;
+  constexpr int64_t kNodeDeliveryNs = 200'000'000;
+  EXPECT_EQ(
+      ResolveAVFoundationTimestamp(true, kAgeS, kAgeNs, kNodeDeliveryNs),
+      (AVFoundationResolvedTimestamp{0, TimestampKind::kPresentation,
+                                     TimestampMappingQuality::kInterpolated}));
+  EXPECT_EQ(
+      ResolveAVFoundationTimestamp(true, kAgeS, kAgeNs - 1, kNodeDeliveryNs),
+      (AVFoundationResolvedTimestamp{kNodeDeliveryNs, TimestampKind::kDelivery,
+                                     TimestampMappingQuality::kEstimated}));
+}
 TEST(Capture, FrameDurationIsOneTheRangeAccepts) {
   // An Arducam OV9281 (UVC) reports single-rate ranges through AVFoundation,
   // measured: 1 / fps itself (1000 / 60000) is refused with an exception.
@@ -876,5 +1329,30 @@ TEST(Capture, ConnectionCallbackCanReplaceItselfWhileInvoked) {
   EXPECT_TRUE(invoked);
   EXPECT_FALSE(expired_during_callback);
 }
+
+#if defined(__APPLE__)
+// A frame AVFoundation discards before delivering it (late, with
+// alwaysDiscardsLateVideoFrames
+// set; out of buffers; a discontinuity) counts as dropped whatever reason it
+// carries, as a buffer the source cannot read does, and a delivered frame
+// does not. The source's own capture delegate is called as AVFoundation
+// calls it, with made sample buffers and no camera.
+TEST(Capture, MacFramesAVFoundationDiscardsCountAsDropped) {
+  using Event = AVFoundationDelegateEvent;
+  using Tally = AVFoundationDelegateTally;
+  EXPECT_EQ(AVFoundationDelegateTallyForTesting({Event::kDelivered}),
+            (Tally{.delivered = 1, .dropped = 0}));
+  EXPECT_EQ(AVFoundationDelegateTallyForTesting({Event::kUnreadable}),
+            (Tally{.delivered = 0, .dropped = 1}));
+  EXPECT_EQ(AVFoundationDelegateTallyForTesting({Event::kDiscarded}),
+            (Tally{.delivered = 0, .dropped = 1}));
+  EXPECT_EQ(AVFoundationDelegateTallyForTesting({Event::kDiscardedLate}),
+            (Tally{.delivered = 0, .dropped = 1}));
+  EXPECT_EQ(AVFoundationDelegateTallyForTesting(
+                {Event::kDelivered, Event::kDiscardedLate, Event::kDelivered,
+                 Event::kDiscarded, Event::kUnreadable, Event::kDelivered}),
+            (Tally{.delivered = 3, .dropped = 3}));
+}
+#endif
 }  // namespace
 }  // namespace talos::vision

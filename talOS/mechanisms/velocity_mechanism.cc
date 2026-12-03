@@ -56,8 +56,10 @@ VelocityMechanism::VelocityMechanism(Node& node, std::string_view name)
     : node_{&node},
       label_{"VelocityMechanism '" + std::string{name} + "'"},
       motor_{node, name},
-      velocity_age_bound_{
-          ReadinessAgeBound(node.extension<HardwareLink>().config().hardware)},
+      link_{&node.extension<HardwareLink>()},
+      velocity_age_bound_{ReadinessAgeBound(link_->config().hardware)},
+      period_{node.period()},
+      ramp_gap_{ObservationGap(node)},
       max_rps_{MotorConfigOf(node, name).max_velocity_rps} {
   const Params params{node, name};
   entry_rps_ = params.positive("at_speed_entry_rps", 2.0);
@@ -98,28 +100,63 @@ void VelocityMechanism::update() {
   driving_ = false;
   goal_rps_ = 0;
   commanded_rps_ = 0;
-  if (!spin) {
+  // Spin-down: a live goal smaller than (or opposite to) the last command is
+  // approached at no more than spin_down_rps2. A tick that drove nothing
+  // left the wheel spinning, so the first goal after it starts from the
+  // measured velocity. More than ramp_gap_ (two periods) since the last
+  // driving tick counts as such a tick: the node stalled, and once its last
+  // request was older than the bridge's owner timeout, which is at least
+  // two periods in any valid config, the bridge sent the wheel neutral and
+  // it slowed, so a ramp from the last command would spin it back up. The
+  // start is taken only from a sample recent at this tick
+  // (ramp_start_recent): a CAN gap freezes the frame, and a link gap the
+  // State, both valid until command_timeout_us, while a braking wheel slows
+  // on, and a ramp from the old speed would spin the wheel back up toward
+  // it. Without one the wheel's speed is unknown, so the tick sends neutral
+  // (commanding the goal at once could reverse a spinning wheel) and drives
+  // nothing, and the next tick tries again. Without spin_down_rps2 the goal
+  // is commanded at once.
+  //
+  // A restart after a stall still steps one period toward the goal from the
+  // measured velocity: a node whose ticks land persistently more than
+  // ramp_gap_ apart, yet within the owner timeout, restarts on every tick,
+  // and a restart that stepped nothing would command the measured speed
+  // each tick and hold the wheel there instead of winding it down. One
+  // period's step is a normal tick's; the real gap's could jump. After a
+  // tick that drove nothing the wheel was neutral, the next tick continues
+  // the ramp, so its restart steps nothing.
+  const bool after_gap = last_drive_ && now - *last_drive_ > ramp_gap_;
+  std::optional<double> commanded;
+  if (spin) {
+    const double goal_rps = std::clamp(request_rps_, -max_rps_, max_rps_);
+    if (last_drive_ && !after_gap) {
+      commanded = detail::StepSpinDown(
+          goal_rps, last_commanded_rps_, max_rps_, spin_down_rps2_,
+          std::chrono::duration<double>(now - *last_drive_).count());
+    } else if (!(spin_down_rps2_ > 0)) {
+      commanded = goal_rps;
+    } else if (const double measured_rps = motor_.velocity();
+               ramp_start_recent() && std::isfinite(measured_rps)) {
+      const double step_s =
+          last_drive_ ? std::chrono::duration<double>(period_).count() : 0.0;
+      commanded = detail::StepSpinDown(goal_rps, measured_rps, max_rps_,
+                                       spin_down_rps2_, step_s);
+    }
+    if (commanded) goal_rps_ = goal_rps;
+  }
+  if (!commanded) {
     last_drive_.reset();
   } else {
-    goal_rps_ = std::clamp(request_rps_, -max_rps_, max_rps_);
-    double commanded = goal_rps_;
-    // Spin-down: a live goal smaller than (or opposite to) the last command
-    // is approached at no more than spin_down_rps2.
-    if (last_drive_) {
-      commanded = detail::StepSpinDown(
-          goal_rps_, last_commanded_rps_, max_rps_, spin_down_rps2_,
-          std::chrono::duration<double>(now - *last_drive_).count());
-    }
-    commanded_rps_ = commanded;
-    last_commanded_rps_ = commanded;
+    commanded_rps_ = *commanded;
+    last_commanded_rps_ = *commanded;
     last_drive_ = now;
-    motor_.set_velocity(commanded, request_ff_v_, slot_);
+    motor_.set_velocity(*commanded, request_ff_v_, slot_);
     driving_ = true;
   }
   velocity_rps_ = motor_.velocity();
   velocity_recent_ = velocity_recent();
   current_a_ = motor_.current();
-  readiness(goal_rps_);
+  readiness(goal_rps_, after_gap);
 }
 
 // The velocity's age at its State against ReadinessAgeBound; an unknown age
@@ -129,16 +166,31 @@ bool VelocityMechanism::velocity_recent() const {
   return age && *age <= velocity_age_bound_;
 }
 
+// The velocity's age at this tick, its age at its State plus that State's
+// (HardwareLink::age, by the node's clock), against ReadinessAgeBound; an
+// unknown age is never recent.
+bool VelocityMechanism::ramp_start_recent() const {
+  const std::optional<Duration> age = motor_.velocity_age();
+  return age && *age <= velocity_age_bound_ &&
+         link_->age() <= velocity_age_bound_ - *age;
+}
+
 // The shooter's readiness rule: consecutive ticks inside the entry band of
-// the clamped goal to enter, the wider exit band to stay.
-void VelocityMechanism::readiness(double requested_rps) {
+// the clamped goal to enter, the wider exit band to stay. A driving tick
+// after a gap (more than ramp_gap_ since the last driving tick: a stalled
+// node) loses at speed and starts the count over at itself, as a changed
+// goal does: at speed is a permit, and the ticks before the gap are not
+// consecutive observations, even when the bridge kept the wheel's demand
+// through it (a gap within the owner timeout).
+void VelocityMechanism::readiness(double requested_rps, bool after_gap) {
   bool at_speed = phase_ == VelocityPhase::kAtSpeed;
   if (!driving_ || std::abs(goal_rps_) <= kTargetEpsilonRps) {
     at_speed = false;
     entry_ticks_ = 0;
     readiness_goal_rps_ = 0;
   } else {
-    if (std::abs(requested_rps - readiness_goal_rps_) > kTargetEpsilonRps) {
+    if (after_gap ||
+        std::abs(requested_rps - readiness_goal_rps_) > kTargetEpsilonRps) {
       at_speed = false;
       entry_ticks_ = 0;
       readiness_goal_rps_ = requested_rps;

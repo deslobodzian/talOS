@@ -4,49 +4,29 @@
 
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <future>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
+#include <utility>
 #include <vector>
 
 #include "talOS/process/process.h"
 #include "talOS/vision/metal/metal_apriltag_backend.h"
+#include "talOS/vision/pipeline_test_support.h"
 #include "talOS/vision/synthetic_source.h"
 
 namespace talos::vision {
 namespace {
 
-PipelineConfig Config() {
-  PipelineConfig config;
-  config.intrinsics.fx = 500;
-  config.intrinsics.fy = 500;
-  config.intrinsics.cx = 320;
-  config.intrinsics.cy = 240;
-  config.intrinsics.image_width = 640;
-  config.intrinsics.image_height = 480;
-  config.mounting = CameraMounting::Identity();
-  config.layout.set_default_tag_size_m(0.20);
-  config.layout.SetTagPose(
-      0, talos::geometry::SE3<double>(talos::geometry::SO3<double>::Identity(),
-                                      Eigen::Vector3d(3, 0, 0.5)));
-  config.validation_options.max_ambiguity = 1;
-  return config;
-}
-
-Frame TagFrame() {
-  SyntheticCameraSource source(0, "synthetic",
-                               {640, 480, 0, PixelFormat::kGray8});
-  source.AddTag(
-      {.tag_id = 0, .center_x = 320, .center_y = 240, .size_pixels = 160});
-  return source.GenerateFrame();
-}
+using pipeline_test::Config;
+using pipeline_test::Gate;
+using pipeline_test::SlowGpuBackend;
+using pipeline_test::TagFrame;
 
 TEST(PipelineTest, DetectionAndCameraRelativePose) {
   AprilTagPipeline pipeline(Config());
@@ -60,8 +40,91 @@ TEST(PipelineTest, DetectionAndCameraRelativePose) {
   EXPECT_NEAR(det.center_y, 240, 5);
   EXPECT_GE(det.decision_margin, 30);
   EXPECT_TRUE(det.valid) << "margin=" << det.decision_margin;
+  // Where TagFrame() put the tag: centred, facing the camera, its 8-module
+  // black border 160 px * 8 / 10 = 128 px wide. A 0.20 m tag that spans
+  // 128 px at fx = fy = 500 is 500 * 0.20 / 128 = 0.78125 m away on the
+  // optical axis (camera optical frame: +x right, +y down, +z forward).
+  // The layout tag frame has +x out of the face (toward the camera,
+  // optical -z) and +z up (optical -y), so +y = z cross x is optical +x.
+  // Tolerances: 1 cm, about a pixel of border width; 0.05 per rotation
+  // entry, about 3 degrees.
+  const Eigen::Vector3d t = det.T_camera_tag.translation();
+  EXPECT_NEAR(t.x(), 0.0, 0.01);
+  EXPECT_NEAR(t.y(), 0.0, 0.01);
+  EXPECT_NEAR(t.z(), 0.78125, 0.01);
+  Eigen::Matrix3d facing_camera;
+  facing_camera << 0, 1, 0, 0, 0, -1, -1, 0, 0;
+  EXPECT_LT((det.T_camera_tag.rotation().rotationMatrix() - facing_camera)
+                .cwiseAbs()
+                .maxCoeff(),
+            0.05)
+      << det.T_camera_tag.rotation().rotationMatrix();
   EXPECT_GE(det.secondary_reprojection_error_px, 0);
   EXPECT_TRUE(det.secondary_T_camera_tag.matrix().allFinite());
+}
+
+// REQ-DEV-49: intrinsics that do not carry the size they were calibrated at
+// are refused at construction, the error naming both fields.
+TEST(PipelineTest, RefusesIntrinsicsWithoutTheirCalibratedSize) {
+  for (const auto& [width, height] :
+       {std::pair<std::uint32_t, std::uint32_t>{0, 480}, {640, 0}, {0, 0}}) {
+    auto config = Config();
+    config.intrinsics.image_width = width;
+    config.intrinsics.image_height = height;
+    SCOPED_TRACE(std::format("{}x{}", width, height));
+    try {
+      AprilTagPipeline pipeline(config);
+      ADD_FAILURE() << "constructed without the calibrated size";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      EXPECT_NE(what.find("image_width"), std::string::npos) << what;
+      EXPECT_NE(what.find("image_height"), std::string::npos) << what;
+    }
+  }
+}
+
+// REQ-DEV-49: a frame not at the calibrated 640x480, one pixel off in either
+// dimension or an exact half or double, is dropped undecoded and counted,
+// though each holds the tag the detector finds; the intrinsics are never
+// scaled to it. A frame of the calibrated size after the drops still decodes.
+TEST(PipelineTest, DropsAndCountsAFrameNotAtTheCalibratedSize) {
+  const auto config = Config();
+  AprilTagPipeline pipeline(config);
+  CpuAprilTagBackend detector(config.detector_options);
+  struct Size {
+    std::uint32_t width;
+    std::uint32_t height;
+  };
+  std::uint64_t dropped = 0;
+  for (const Size size : {Size{641, 480}, Size{639, 480}, Size{640, 481},
+                          Size{640, 479}, Size{320, 240}, Size{1280, 960}}) {
+    SCOPED_TRACE(std::format("{}x{}", size.width, size.height));
+    SyntheticCameraSource source(
+        0, "synthetic", {size.width, size.height, 0, PixelFormat::kGray8});
+    source.AddTag({.tag_id = 0,
+                   .center_x = size.width / 2.0,
+                   .center_y = size.height / 2.0,
+                   .size_pixels = 160.0 * size.width / 640});
+    const auto frame = source.GenerateFrame();
+    ASSERT_EQ(detector.Execute(frame).detections.size(), 1u);
+
+    const auto result = pipeline.ProcessFrame(frame);
+    EXPECT_FALSE(result.success);
+    EXPECT_TRUE(result.detections.empty());
+    EXPECT_NE(result.error_message.find(
+                  std::format("{}x{}", size.width, size.height)),
+              std::string::npos)
+        << result.error_message;
+    EXPECT_NE(result.error_message.find("640x480"), std::string::npos)
+        << result.error_message;
+    EXPECT_EQ(pipeline.frame_size_rejected_count(), ++dropped);
+  }
+
+  const auto result = pipeline.ProcessFrame(TagFrame());
+  ASSERT_TRUE(result.success) << result.error_message;
+  ASSERT_EQ(result.detections.size(), 1u);
+  EXPECT_TRUE(result.detections.front().valid);
+  EXPECT_EQ(pipeline.frame_size_rejected_count(), dropped);
 }
 
 TEST(PipelineTest, BackendRejectsFramesLargerThanTheirStorage) {
@@ -151,6 +214,8 @@ TEST(PipelineTest, DoesNotInventASecondPoseWhenAmbiguitySearchFails) {
   config.intrinsics.fx = config.intrinsics.fy = 700;
   config.intrinsics.cx = 640;
   config.intrinsics.cy = 360;
+  config.intrinsics.image_width = 1280;
+  config.intrinsics.image_height = 720;
   config.layout.set_default_tag_size_m(0.1651);
   auto backend = std::make_shared<FixedCornersBackend>();
   backend->detection.id = 0;
@@ -159,83 +224,14 @@ TEST(PipelineTest, DoesNotInventASecondPoseWhenAmbiguitySearchFails) {
                                 250.814423f, 504.358826f, 243.886002f,
                                 498.08548f,  236.256561f};
   AprilTagPipeline pipeline(config, backend);
-  const auto result = pipeline.ProcessFrame({});
+  Frame frame;  // Calibrated size, no pixels: the backend reads none.
+  frame.set_width(1280);
+  frame.set_height(720);
+  const auto result = pipeline.ProcessFrame(frame);
   ASSERT_TRUE(result.success);
   ASSERT_EQ(result.detections.size(), 1);
   EXPECT_DOUBLE_EQ(result.detections[0].ambiguity, 1);
   EXPECT_TRUE(std::isinf(result.detections[0].secondary_reprojection_error_px));
-}
-
-// Stands in for Metal: its construction blocks until the gate opens, like
-// pipeline compilation waiting on Apple's compiler-cache lock (INC-7).
-struct Gate {
-  std::mutex mutex;
-  std::condition_variable cv;
-  bool open = false;
-  void Open() {
-    {
-      std::lock_guard lock(mutex);
-      open = true;
-    }
-    cv.notify_all();
-  }
-  void Wait() {
-    std::unique_lock lock(mutex);
-    cv.wait(lock, [this] { return open; });
-  }
-};
-
-class SlowGpuBackend : public ComputeBackend {
- public:
-  explicit SlowGpuBackend(const std::shared_ptr<Gate>& gate) { gate->Wait(); }
-  std::string name() const override { return "metal"; }
-  std::string device_info() const override { return "test gpu"; }
-  bool supports_gpu() const override { return true; }
-  BackendExecutionResult Execute(const Frame& frame) override {
-    auto result = cpu_.Execute(frame);
-    result.effective_backend = "metal";
-    return result;
-  }
-
- private:
-  CpuAprilTagBackend cpu_;
-};
-
-TEST(PipelineTest, DeferredGpuInitNeverBlocksConstruction) {
-  auto gate = std::make_shared<Gate>();
-  auto config = Config();
-  config.backend_name = "auto";
-  config.deferred_gpu_init = true;
-  config.gpu_backend_factory = [gate](const apriltag::DetectorOptions&) {
-    return std::make_shared<SlowGpuBackend>(gate);
-  };
-  // Returns while the GPU backend is still blocked, and detects on the CPU.
-  AprilTagPipeline pipeline(config);
-  const auto frame = TagFrame();
-  auto result = pipeline.ProcessFrame(frame);
-  ASSERT_TRUE(result.success) << result.error_message;
-  EXPECT_EQ(result.backend, "cpu");
-  EXPECT_EQ(result.detections.size(), 1);
-  // Once the GPU backend exists, the next frame runs on it.
-  gate->Open();
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (pipeline.backend_name() != "metal" &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    result = pipeline.ProcessFrame(frame);
-  }
-  EXPECT_EQ(pipeline.ProcessFrame(frame).backend, "metal");
-
-  // A required GPU waits only gpu_init_timeout, then construction fails.
-  auto stuck = std::make_shared<Gate>();
-  config.backend_name = "metal";
-  config.gpu_init_timeout = std::chrono::milliseconds(20);
-  config.gpu_backend_factory = [stuck](const apriltag::DetectorOptions&) {
-    return std::make_shared<SlowGpuBackend>(stuck);
-  };
-  EXPECT_THROW(AprilTagPipeline{config}, std::invalid_argument);
-  stuck->Open();
 }
 
 void ExpectInvalid(const PipelineConfig& config, const char* field) {

@@ -21,17 +21,66 @@ the constructor; `update()` runs every period.
 | `now().nanos()` | `node.now_ns` | the node clock in integer ns, for a message time such as `sample_time_ns` (`round(node.now * 1e9)` is exact only below 2^51 ns, 26 days of node clock) |
 | `session_dir()` → `std::optional<std::filesystem::path>` | `node.session_dir` → `str \| None` | the session output directory the launcher started this node under (the parent of `--log`), `nullopt`/`None` without `--log` (tests) and in every offline run, `--log` or not (`--describe`, `--replay`, `--replay-inputs`). Nodes that record per-session artifacts (e.g. vision frame recording) write under `<session_dir>/<artifact>/`; state a node keeps per session or across restarts (an autonomous node's routine selection and progress, for one) is gated on it, so a replay never reads or writes the robot's copy |
 | `trajectory_path("name")` → `std::filesystem::path` | `node.trajectory_path("name")` → `str` | the absolute path of this subsystem's [`[trajectories]`](#parameters) entry; an undeclared name is an error naming the subsystem and `trajectories.<name>` |
-| `describing()` → `bool` | `node.describing` → `bool` | true only while the binary builds the node for `--describe`, the launcher's probe, which has a deadline (`--describe-timeout-ms`) and never runs `update()`, `every()` or a callback; false under `Sim`, `--sim`, `--replay` and on the robot (a `talos.cpp_node` shares its host's node). Use it to skip building heavy native backends (a pose estimator need not import wpimath or GTSAM then) and to open no device: the probe must touch no shared memory, hardware, network or camera. Validate every parameter and declare every subscription, publication and `AllowUntargetedOutputs` opt-out either way: the endpoints must be identical, since the launcher builds the graph from the probe, [passes `--targeted-outputs` to every run of a targeted actuator node](../talOS/launcher/README.md#live-endpoints) (refusing `AllowUntargetedOutputs` at construction, restarts included) and compares each run's live endpoints with the probe |
+| `describing()` → `bool` | `node.describing` → `bool` | true only while the binary builds the node for `--describe`, the launcher's probe, which has a deadline (`--describe-timeout-ms`) and never runs `update()`, `every()` or a callback; false under `Sim`, `--sim`, `--replay` and on the robot (a `talos.cpp_node` shares its host's node). Use it to skip building heavy native backends (a pose estimator need not import wpimath or GTSAM then) and to open no device: the probe must touch no shared memory, hardware, network or camera, and a device the node opens itself is its own to keep out ([devices a node opens itself](#devices-a-node-opens-itself)). Validate every parameter and declare every subscription, publication and `AllowUntargetedOutputs` opt-out either way: the endpoints must be identical, since the launcher builds the graph from the probe, [passes `--targeted-outputs` to every run of a targeted actuator node](../talOS/launcher/README.md#live-endpoints) (refusing `AllowUntargetedOutputs` at construction, restarts included) and compares each run's live endpoints with the probe |
 | `sub.value()`, `sub->field()`, `has_value()` | `sub.value` (`None` before the first), `has_value` | |
 | `sub.fresh()`, `fresh(max_age)`, `age()`, `updated()` | `sub.fresh()`, `fresh(max_age)`, `age`, `updated` | fresh: younger than `[robot] command_timeout_us` |
 | `pub.send(M{...})` | `pub.send(field=value, ...)` or `send(message)` | Python names every field, as the C++ constructor takes every one: an omitted field raises `TypeError` naming it (also for `TargetLane.send`, `sim.publish`, `sim.publish_target`) |
-| `StateMachine<S> sm{node, S::A}`: `state()`, `is()`, `go()`, `previous()`, `time_in_state()`, `just_entered()` | `talos.StateMachine(node, A, states=S)`: same, `is_()`; `states=` (optional) makes reprs and errors show names | |
+| `StateMachine<S> sm{node, S::A}`: `state()`, `is()`, `go()`, `previous()`, `time_in_state()`, `just_entered()` | `talos.StateMachine(node, A, states=S)`: same, `is_()`; `states=` (optional) makes reprs and errors show names | `time_in_state()` includes a stall ([durations across a stall](#durations-across-a-stall)) |
 | `node.publish_bytes(topic, max_bytes, {.drop_newest, .external})` → `send(span<const byte>)` | `node.publish_bytes(topic, max_bytes, drop_newest=..., external=...)` → `send(bytes)` | variable-length feed outside the loop (not logged); used by telemetry |
 | `TALOS_NODE(Class)` in one `.cc` | `talos_py_node(class_name = ...)` | |
 
-Message, schema identity, relative topic and remapping contracts are in
-[Architecture: Topics and messages](../ARCHITECTURE.md#topics-and-messages)
-and [Configuration](../ARCHITECTURE.md#configuration).
+Message and schema identity contracts are in
+[Architecture: Topics and messages](../ARCHITECTURE.md#topics-and-messages).
+A relative topic (no leading `/`, such as `state` or `target/teleop`)
+expands to `/<node>/<topic>`. `[subsystems.<name>.remap]` redirects a topic
+the node opens: a key is the topic as the node opens it, or else its
+expanded name, and its value is a string topic, a relative one expanding
+against the node's name (`"target/teleop" = "/lift/target/teleop"`). It
+applies to every topic the node opens, its `Target` lanes and its Driver
+Station subscription included, and never to the hardware request the
+devices layer writes on `/hw/request/<node>`; `publish` and `publish_bytes`
+refuse a topic that resolves under `/hw/request`. A `remap` that is not a
+table is refused at config load, naming the key and the file. A value that
+is not a string is refused when the node opens that topic, naming the node
+and the topic.
+
+### Durations across a stall
+
+A node's clock runs while the node does not. After a stall (the process
+paused, or one tick that ran very late; `testing::Sim::pause` models both)
+the first tick back sees `now()` advanced by the whole stall but `tick()`
+by one, since overdue timers coalesce, and nothing the node commanded was
+driven for most of it (the bridge holds a silent node's last request for
+its owner timeout, then sends neutral). So a duration taken as `now()`
+minus a start includes time the node never observed:
+
+- `StateMachine::time_in_state()` (`time_in_state` in Python) is `now()`
+  minus the time `go()` entered the state: a state entered 30 ms before a
+  600 ms stall reads 630 ms on the first tick back.
+- `aiming::ReadinessGate` counts ticks the caller numbers; numbered by
+  `tick()`, a stall is one tick and a settling streak continues across it
+  ([readiness](../talOS/aiming/README.md#readiness)).
+- `trajectory::HolonomicFollower::step` and `EventCursor::advance` use the
+  elapsed time the caller passes: from `now()`, the reference jumps along
+  the path by the stall and every marker in the skipped span fires on the
+  first tick back ([using it from a node](../talOS/trajectory/README.md#using-it-from-a-node)).
+  The follower's integral and derivative never span a step longer than its
+  `max_step_s` (two of the caller's periods): that step commands the
+  feedforward plus P.
+
+The rule: a duration that permits an action (fire, release a piece,
+advance a sequence step) counts only time the node observed, by counting
+ticks or by adding each tick's gap capped at two periods; a duration that
+stops or faults (a give-up timeout, a stall detector) may use elapsed time,
+since a stall only makes it act sooner. For `talOS/mechanisms`' own
+durations see [talOS/mechanisms](../talOS/mechanisms/README.md).
+
+```cpp
+// update(): spin up for 500 ms of observed time, then fire
+spun_ = sm.just_entered() ? Duration{} : spun_ + std::min(node.now() - last_, 2 * node.period());
+last_ = node.now();
+if (sm.is(Mode::kSpinup) && spun_ >= 500ms) sm.go(Mode::kFire);
+```
 
 ### Parameters
 
@@ -75,6 +124,30 @@ would drive a 25% duty cycle). They throw `std::logic_error` there
 (`TalosError` in Python), naming the device; an `every()` or callback stores
 what it decided and `update()` applies it. Sends and `rezero` stay legal
 anywhere on the loop thread.
+
+### Devices a node opens itself
+
+The launcher builds every node with `--describe` before each launch, while
+a node of the session before may still hold the same camera or port, and
+the probe runs the constructor but never the loop. The framework keeps its
+own shared memory, registry and hardware link out of the probe; a camera, a
+socket or a file the node opens itself it keeps out on its own, since
+nothing in `talOS/node` or `talOS/vision` checks it. Open such a device
+only once the loop runs (from `update()`, or on a worker that waits for
+`update()` to hand it the time), or skip it when `describing()`. A camera
+source opens nothing when it is made
+(`talos::vision::playback::CreateCameraSource`); its `Start()` opens the
+camera, or indexes and decodes a `recording:` directory:
+
+```cpp
+state_ = node.publish<geometry::PoseObservation>("state");  // either way
+if (!node.describing()) {
+  worker_ = std::thread([this] { Capture(); });  // Capture() calls Start()
+}
+```
+
+In Python, `if not node.describing:` guards a `socket.socket(...)` or a
+camera library's open the same way.
 
 ### When messages arrive
 
@@ -195,7 +268,9 @@ unbounded helper (capture, detection, encoding) still competes at normal
 priority with timeshare (`--sim`) loops. A helper
 thread calls `talos::process::ConfigureBackgroundThread()` first: on Linux it
 leaves any inherited realtime policy for `SCHED_OTHER` at nice
-`kBackgroundNice` (10), which threads it creates inherit; on macOS it sets
+`kBackgroundNice` (10), or the higher nice value the thread already has (so
+in a process started under `nice -n 10` or more, timeshare loops and their
+helpers share one priority), which threads it creates inherit; on macOS it sets
 `QOS_CLASS_UTILITY`, which new threads do not inherit, so each thread calls it
 itself (a dispatch queue takes the QoS in its attributes). In the vision
 node the camera worker, the Metal compile thread and the frame recorder call
@@ -204,6 +279,18 @@ capture queue is created at that QoS, and the AprilTag detector pool's
 threads, which the library creates, each call it from a task
 (`EnsureBackgroundWorkerPool`). Threads a Python node starts have no such
 call: start none whose work is unbounded.
+
+A library may start a thread pool of its own from the thread that first needs
+it, and on Linux the pool's threads take that thread's nice value (and
+`SCHED_OTHER`, by the reset above, when it is a realtime loop). OpenCV does:
+in `talOS/vision` only converting an RGB, BGR or BGRA frame to gray starts
+its pool (gray, YUYV and MJPEG capture never do). So call an
+image-processing library from a worker thread that called
+`ConfigureBackgroundThread()`, never from `update()` (RULES.md 3): on Linux
+a pool created from that worker inherits its background priority, and one
+created from any other thread does not. A Python node's numpy, on Linux,
+starts its BLAS threads when the node imports it, before its loop goes
+realtime, so they run at the priority the process started with.
 
 A Python node's `update()` also needs the interpreter lock, which a worker
 thread holding it gives up only at the switch interval
@@ -275,7 +362,7 @@ Handles are named by their device key in the subsystem config
 |---|---|
 | `talos::Motor m{node, "roller"}`: `set_duty_cycle`, `set_voltage`, `set_velocity`, `set_position`, `set_motion_magic` (`ff_volts`, `slot`), `set_torque_current` (stator amperes; throws `std::invalid_argument` naming the motor and the key unless its `[motors.*]` sets `foc = true` and `max_torque_current_a > 0`, [Configuration](../talOS/hardware/README.md#configuration); 0 A is a driving request, not neutral: [what is known of 0 A](../talOS/hardware/README.md#supported-hardware-requests)), `stop`; `position()`, `velocity()`, `voltage()`, `current()` (stator A), `temperature_c()`, `supply_current_a()`, `connected()`, `clamped_count()`, `hardware_index()` (slot index in configured motor order, `0..kMaxMotors-1`, matching `/hw/status` `motor_fault_mask` bit), `forward_limit()`, `reverse_limit()` | `talos.Motor(node, "roller")`, getters as properties (`set_torque_current` raises `TalosError` where C++ throws); demands/feedforward clamp to configured limits (torque current to ±`max_torque_current_a`), non-finite input neutralizes the motor; `clamped_count` counts adjusted setter calls; `hardware_index` is the motor's slot bit in `/hw/status` `motor_fault_mask` |
 | `CANcoder`, `Gyro` (`yaw`, `yaw_rate`), `Encoder`, `DigitalInput` (`get()`), `AnalogInput` (`voltage()`), `DigitalOutput`, `PwmOutput` (`set()`, `stop()`) | same names; `DigitalInput.value`; DIO/PWM commands, like motor commands, are gated on `robot_enabled` and a live `Target` (false/off while disabled, while state is stale, and in a tick in which no `Target` returned a target: see [Targets](#targets)). A PWM output's neutral is off, no pulse: a servo goes limp and a PWM motor controller sees no signal. `set(0.0)` is the 1.5 ms centre pulse, which holds a motor controller at neutral but drives a servo to centre, so it counts as actuation; `stop()`, a non-finite `set()` and not setting it in `update()` send no pulse |
-| `talos::DriverStation ds{node}`: `connected()`, `enabled()`, `autonomous()`, `teleop()`, `test()`, `estop()`, `alliance()`, `match_time()`, `joystick(port)` → `axis(i)`, `button(n)` (1-based), `pov(i)` | `talos.DriverStation(node)`, same as properties/methods |
+| `talos::DriverStation ds{node}`: `connected()`, `enabled()`, `autonomous()`, `teleop()`, `test()`, `estop()`, `alliance()`, `station()`, `match_time()`, `joystick(port)` → `axis(i)`, `button(n)` (1-based), `pov(i)`. Every accepted packet reads in range: `axis` in [-1, 1] (outside it clamped, non-finite 0), `pov` -1 (centred, absent, or not a direction in [0, 360)) or degrees clockwise from up, `alliance()` an `Alliance` enumerator (an unknown byte `kUnknown`), `station()` 1-3 or 0 (unknown, or any other byte) | `talos.DriverStation(node)`, same as properties/methods (`alliance` an unknown byte `Alliance.UNKNOWN`) |
 | `talos::robot_enabled(node)` | `talos.robot_enabled(node)` |
 | `talos::AllowUntargetedOutputs(node)` (constructor only; a test or bench fixture with no producer): outputs drive on `robot_enabled` alone, and `--describe` marks the hardware request `untargeted_outputs`. Refused with `std::logic_error` after construction or when the binary is started with `--targeted-outputs` (passed by the launcher whenever `--describe` declared a `hardware_request` without `untargeted_outputs`, unless `--allow-graph-errors` is set; ignored under `--describe`) | `talos.allow_untargeted_outputs(node)` (in `__init__`; later or under `--targeted-outputs` raises `TalosError`) |
 | `node.extension<talos::HardwareLink>().sample_time()`: node-clock `Time` the latest hardware state was sampled at, `nullopt` while stale or before the bridge's clock mapping converges (8 states) | `talos.hardware_sample_time_ns(node)` (int ns, or `None`) |
@@ -305,7 +392,10 @@ that tick. A Python node composes the same C++ classes as
 `RollerWithSensor` (`//talOS/python:mechanisms`): the same method names,
 the C++ getters as properties (`phase`, `at_speed`, `position_rot`, ...),
 `state()` returning the `control` message, and a request outside
-`update()` raising `TalosError`.
+`update()` raising `TalosError`. A mechanism whose constructor throws (a bad
+parameter) raises `TalosError` and, like a
+[hosted class](#c-nodes-hosted-from-python), leaves the node unable to
+start, even if it caught the error.
 
 Motor `temperature_c` is device temperature in Celsius; `supply_current_a`
 is supply-side current, not `current` (stator current). All three use 0.1-unit
@@ -336,7 +426,8 @@ connected, the RoboRIO reports them only from a TalonFX FaultField signal under
 `DiagnosticMaxAgeUs(status_hz)` old (50 ms at `status_hz >= 50` Hz, scaling to
 2.5 periods of `min(status_hz, 50)` Hz for slower configs) and reports them
 clear once that signal is staler. SimHardware `set_limit_switches(node, device,
-forward, reverse)` asserts them (keeping the fixed 50 ms baseline); it does not
+forward, reverse)` asserts them (a disconnected motor's clear at the same
+bound); it does not
 stop the request or the ideal motor.
 
 ### Rezero and position frames
@@ -367,8 +458,10 @@ Motor position and gyro yaw subtract the offset; velocity/rate are unchanged.
 Motor position and motion-magic goals translate back to hardware coordinates
 before clamping. Configured soft limits remain in the **hardware frame**,
 which no rezero moves, so config load accepts `soft_limits = true` only with
-`position_frame = "absolute"` (below); the gateway's safety checks are never
-bypassed.
+`position_frame = "absolute"` (below), and only with limits inside the
+CANcoder's absolute window, `reverse_limit_rot` and `forward_limit_rot` times
+`sensor_to_mechanism_ratio` within [-0.5, 0.5) CANcoder rotations; the
+gateway's safety checks are never bypassed.
 `zeroed()` (`zeroed` property in Python) is true while a rezero holds. The
 offset lives in the node, so a restarted node starts unzeroed. A zero is
 dropped when its hardware frame may have restarted, except an
@@ -449,8 +542,9 @@ Driver Station dropout or stall of the producer does not drive until it has
 been released once (the full list:
 [Architecture: Targets](../ARCHITECTURE.md#targets)). Any node that reads
 `DriverStation` (or directly subscribes to `/hw/state/driver_station`) and
-publishes a lane listed in the target subsystem's `teleop` policy **must** open
-that lane with `OperatorArming` (REQ-SAFE-14); otherwise both node startup
+publishes a lane listed in the target subsystem's `teleop` policy, or the lane
+a `remap` moved one of those sources to, **must** open that lane with
+`OperatorArming` (REQ-SAFE-14); otherwise both node startup
 (live runs and `testing::Sim`) and `LintGraph` refuse it. Coordinators that
 use `Target`/`TargetLane` without reading `DriverStation`, and `DriverStation`
 readers that write only `autonomous` lanes, need no `OperatorArming`:
@@ -596,6 +690,27 @@ carry a private copy of the framework (its own statics and extension type
 identities) running against Python's `Node`. A library listing a target the
 framework already links but does not export fails at analysis.
 
+A Python class may host several C++ classes and have an `update()` of its
+own. Each tick runs every hosted class's `update()`, in the order the
+classes were hosted, then the Python class's `update()`, all inside the one
+tick (so each may call `Target::get` and set outputs; the devices flush
+follows them all). A Python class with its own `update()` is a Python node
+for [the 20 ms actuator rule](../talOS/launcher/README.md#python-actuator-periods),
+whatever it hosts.
+
+A hosted class whose constructor throws raises `TalosError` with the
+constructor's message. What that constructor registered (`every()`
+timers, `subscribe` callbacks, `after_update` hooks) stays on the node and
+cannot be taken back, so the node then never starts: catching the error does
+not save it, and the node's start (`sim.add`, `talos.run`) fails naming the
+class, as a `TALOS_NODE` binary whose constructor throws exits. `--describe`
+starts the node too, so such a node fails the launcher's probe, in
+`--describe-only` as in a launch
+([a failed probe](../talOS/launcher/README.md#when-a-binary-does-not-answer)),
+rather than running without the class. Hosting a
+second instance of a class the node already hosts is refused before
+construction and leaves the node usable.
+
 ## Testing
 
 Which cases every node tests, and how: [TESTING.md](TESTING.md#7-the-node-test-matrix).
@@ -628,8 +743,8 @@ ReleaseTarget<ShooterTarget>(sim, "shooter", "teleop");
 `stop_driver_station()` (the DS goes silent), `set_connected(node, device,
 false)` (the device reports disconnected; as on the RoboRIO, a motor's or CAN
 sensor's ages grow from the last State that read it connected and a motor's
-limit bits clear 50 ms after it; the robot counts the 50 ms from the fault
-signal's last frame, so it can clear them sooner), `reset_device(node, device)` (the
+limit bits clear `DiagnosticMaxAgeUs(status_hz)` after it; the robot counts
+that age from the fault signal's last frame, so it can clear them sooner), `reset_device(node, device)` (the
 gateway reports that motor, CANcoder or gyro reset and masks it, with its
 followers and remote-sensor consumers, for two States; any other name throws),
 `lose_states(count)` (the next gateway ticks publish nothing), `reboot()` (a
@@ -660,11 +775,38 @@ or a follower of an invalid master) raises the hardware fault
 (`robot_enabled` false) and starts a new epoch with every output neutral,
 digital and PWM included, until feedback returns: `reset_device` on every
 motor and CAN sensor (a CAN brownout) is total loss until the restore ends.
-Inspection never refreshes
+As on the gateway, by its own function, a follower applies its master's mode
+whatever it was sent itself (neutral while it cannot drive), and with
+`ideal_motors()` one on its rotor moves with its master, sign-flipped for
+`oppose_master`, as the simulated gateway reports it (one on a remote
+CANcoder reports the CANcoder's reading, below). A motor's `voltage()` reads what the
+ideal simulated gateway reports for its applied output, with or without
+`ideal_motors()`: a `set_voltage` demand (after the clamp to `max_voltage`),
+0 in every other mode and while neutral or disabled, and a follower its
+master's, sign-flipped for `oppose_master`. Inspection never refreshes
 freshness. With `ideal_motors()`, neutral velocity decays each tick by
 `min(1, period/tau)`, with `tau = 50 ms` for brake and `1 s` for coast;
 velocity below `0.01 rps` snaps to zero. Position continues integrating during
-decay. Python exposes the same accessors.
+decay. With `ideal_motors()` a remote CANcoder has one reading, as the
+simulated gateway gives it: it turns with the first motor reading it that
+follows none (else with the first reader's master), by that motor's motion
+times the first such reader's `sensor_to_mechanism_ratio`, from where
+`set_cancoder` and `set_motor` last put the pair; the CANcoder reports it
+wrapped to [-0.5, 0.5), and every other motor reading it, followers
+included, reports it over its own ratio, an opposed follower's not negated
+([talOS/devices/testing.h](../talOS/devices/testing.h) has the direction
+rule; that an opposed follower's reading is not negated follows
+`PhoenixBackend`'s code and is unmeasured on the robot, REQ-DEV-47). Until
+scripted, each CANcoder reads its `offset_rot`, a Pigeon2 its `offset_rot`
+(negated when `inverted`), and a motor on a remote CANcoder that offset over
+its `sensor_to_mechanism_ratio`, where the ideal simulated gateway starts
+them. A request shows one State sooner than on the
+robot: `SimHardware` applies a request built from one State in the next,
+while the gateway reads its devices before it accepts the command it drains,
+so its effect first shows a State later, and later still for a node reading
+it through the bridge. A control loop tested on `SimHardware` therefore has
+at least one period less delay than it will have on the robot or under
+`sim_gateway`. Python exposes the same accessors.
 
 Python: `from talos.testing import Sim, SimHardware` (`//talOS/python:testing`),
 the same methods (`Sim.from_toml`, `sim.add(Cls, name)`, `sim.remove(name)`,

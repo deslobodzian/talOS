@@ -159,5 +159,188 @@ class MainSymlinkRootTest(unittest.TestCase):
         self.assertEqual(seen_cmds[0][-1], src_rel)
 
 
+class MainHeaderFilterTest(unittest.TestCase):
+    # A changed first-party header that .clang-tidy's
+    # HeaderFilterRegex does not match is named, since clang-tidy would
+    # analyze its includers and report nothing found in it. The warning
+    # observes: the run's verdict is the analysis's.
+    def test_changed_header_outside_header_filter_is_named(self):
+        files = {
+            ".bazelignore": "",
+            ".clang-tidy": "Checks: '-*'\nHeaderFilterRegex: "
+                           "'^((\\./)?(talOS|studio/bridge)/)'\n",
+            "talOS/a.h": "",
+            "talOS/a.cc": '#include "talOS/a.h"\n',
+            "studio/review/b.h": "",
+            "studio/review/b.cc": '#include "studio/review/b.h"\n',
+            "third_party/c.h": "",
+            "controller_processor/rio/d.h": "",
+        }
+        changed = ["talOS/a.h", "studio/review/b.h", "third_party/c.h",
+                   "controller_processor/rio/d.h"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            for rel, text in files.items():
+                os.makedirs(os.path.join(root, os.path.dirname(rel)),
+                            exist_ok=True)
+                with open(os.path.join(root, rel), "w", encoding="utf-8") as f:
+                    f.write(text)
+            with open(os.path.join(root, "compile_commands.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump([{"directory": root, "file": rel}
+                           for rel in files if rel.endswith(".cc")], f)
+
+            def listing(*args):
+                return changed if args[0] == "diff" else [
+                    rel for rel in files if rel.endswith((".h", ".cc"))]
+
+            def tidy(cmd, **_):
+                return subprocess.CompletedProcess(cmd, 0, stdout="",
+                                                   stderr="")
+
+            saved_cwd = os.getcwd()
+            os.chdir(root)
+            out = io.StringIO()
+            try:
+                with (
+                    mock.patch.object(sys, "argv",
+                                      ["run_clang_tidy.py", "HEAD~1"]),
+                    mock.patch.object(run_clang_tidy, "git",
+                                      side_effect=listing),
+                    mock.patch.object(subprocess, "run", side_effect=tidy),
+                    redirect_stdout(out),
+                ):
+                    rc = run_clang_tidy.main()
+            finally:
+                os.chdir(saved_cwd)
+
+        warned = [line for line in out.getvalue().splitlines()
+                  if line.startswith("::warning")]
+        self.assertEqual(len(warned), 1, out.getvalue())
+        self.assertIn("file=studio/review/b.h::", warned[0])
+        self.assertIn("HeaderFilterRegex", warned[0])
+        self.assertEqual(rc, 0, out.getvalue())
+
+
+class MainBuiltEntriesTest(unittest.TestCase):
+    BUILT = "k8-fastbuild"
+    UNBUILT = "k8-fastbuild-ST-0123456789ab"
+
+    @staticmethod
+    def entry(root, rel, cfg, *extra):
+        obj = f"bazel-out/{cfg}/bin/talOS/x/_objs/x/{os.path.basename(rel)}.o"
+        return {
+            "directory": root,
+            "file": rel,
+            "arguments": ["clang", *extra, "-c", rel, "-o", obj],
+        }
+
+    def run_main(self, files, db, changed):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            for rel, text in files.items():
+                os.makedirs(os.path.join(root, os.path.dirname(rel)),
+                            exist_ok=True)
+                with open(os.path.join(root, rel), "w", encoding="utf-8") as f:
+                    f.write(text)
+            with open(os.path.join(root, "compile_commands.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(db(root), f)
+
+            def listing(*args):
+                return changed if args[0] == "diff" else [
+                    rel for rel in files if rel.endswith((".h", ".cc"))]
+
+            analysed = {}
+
+            def tidy(cmd, **_):
+                with open(os.path.join(cmd[cmd.index("-p") + 1],
+                                       "compile_commands.json"),
+                          encoding="utf-8") as f:
+                    entries = json.load(f)
+                analysed[cmd[-1]] = [
+                    e["arguments"][-1].split("/")[1]
+                    for e in entries if e["file"] == cmd[-1]
+                ]
+                return subprocess.CompletedProcess(cmd, 0, stdout="",
+                                                   stderr="")
+
+            saved_cwd = os.getcwd()
+            os.chdir(root)
+            out = io.StringIO()
+            try:
+                with (
+                    mock.patch.object(sys, "argv",
+                                      ["run_clang_tidy.py", "HEAD~1"]),
+                    mock.patch.object(run_clang_tidy, "git",
+                                      side_effect=listing),
+                    mock.patch.object(subprocess, "run", side_effect=tidy),
+                    redirect_stdout(out),
+                ):
+                    rc = run_clang_tidy.main()
+            finally:
+                os.chdir(saved_cwd)
+        return rc, analysed, out.getvalue()
+
+    def outputs(self):
+        # A built configuration holds an output; an unbuilt one holds only
+        # the header lists Hedron's extractor writes during the refresh.
+        return {
+            ".bazelignore": "",
+            f"bazel-out/{self.BUILT}/bin/talOS/x/gen.h": "",
+            f"bazel-out/{self.UNBUILT}/bin/talOS/x/_objs/x/"
+            "a.cc.o.hedron.compile-commands.headers": "[]",
+        }
+
+    # REQ-DEV-25: clang-tidy reads only compilation database entries Bazel
+    # built: one in a configuration it built nothing in (an analysis test's
+    # transition), or naming a _virtual_includes directory it never made,
+    # cannot find its generated headers. A changed file left with no such
+    # entry fails the run by name; it is never passed unanalysed.
+    def test_file_is_analysed_only_through_its_built_entry(self):
+        files = {**self.outputs(), "talOS/x/a.cc": ""}
+        rc, analysed, out = self.run_main(
+            files,
+            lambda root: [
+                self.entry(root, "talOS/x/a.cc", self.BUILT),
+                self.entry(root, "talOS/x/a.cc", self.UNBUILT),
+            ],
+            ["talOS/x/a.cc"],
+        )
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(analysed, {"talOS/x/a.cc": [self.BUILT]}, out)
+
+    # REQ-DEV-25: a changed source or header with no built entry fails
+    # the run by name instead of passing unanalysed.
+    def test_file_with_no_built_entry_fails_by_name(self):
+        files = {
+            **self.outputs(),
+            "talOS/x/a.cc": "",
+            "talOS/x/b.cc": "",
+            "talOS/x/c.h": "",
+            "talOS/x/d.cc": '#include "talOS/x/c.h"\n',
+        }
+        missing_dir = f"bazel-out/{self.BUILT}/bin/talOS/y/_virtual_includes/y"
+        rc, analysed, out = self.run_main(
+            files,
+            lambda root: [
+                self.entry(root, "talOS/x/a.cc", self.UNBUILT),
+                self.entry(root, "talOS/x/b.cc", self.BUILT,
+                           f"-I{missing_dir}"),
+                self.entry(root, "talOS/x/d.cc", self.UNBUILT),
+            ],
+            ["talOS/x/a.cc", "talOS/x/b.cc", "talOS/x/c.h"],
+        )
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(analysed, {}, out)
+        errors = sorted(line for line in out.splitlines()
+                        if line.startswith("::error"))
+        self.assertEqual(len(errors), 3, out)
+        for rel, line in zip(["talOS/x/a.cc", "talOS/x/b.cc", "talOS/x/c.h"],
+                             errors):
+            self.assertIn(f"file={rel}::", line)
+            self.assertIn("no built compile entry", line)
+
+
 if __name__ == "__main__":
     unittest.main()

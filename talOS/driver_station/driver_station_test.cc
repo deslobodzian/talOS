@@ -236,6 +236,7 @@ uint64_t Stamp(ModeTracker& tracker, uint64_t time_us, uint32_t flags) {
 
 constexpr uint32_t kTeleopEnabled = kDsAttached | kEnabled | kTeleop;
 
+// REQ-SAFE-10
 TEST(ModeTrackerTest, GenerationIsTheFirstSampleOfEachMode) {
   ModeTracker tracker;
   EXPECT_EQ(Stamp(tracker, 1000, kDsAttached | kTeleop), 1000u);
@@ -250,6 +251,7 @@ TEST(ModeTrackerTest, GenerationIsTheFirstSampleOfEachMode) {
   EXPECT_EQ(Stamp(tracker, 1140, kTeleopEnabled | kEStop), 1140u);
 }
 
+// REQ-SAFE-10
 TEST(ModeTrackerTest, FlapBetweenPublishedSamplesStartsANewGeneration) {
   // Hardware ticks observe any mode-flag change and its reversal before the
   // next 20 ms packet; the packet carries the generation of the return.
@@ -265,6 +267,7 @@ TEST(ModeTrackerTest, FlapBetweenPublishedSamplesStartsANewGeneration) {
   }
 }
 
+// REQ-SAFE-10
 TEST(ModeTrackerTest, SteadyHardwareTicksKeepThePublishedGeneration) {
   // kFmsAttached is not a mode flag.
   ModeTracker tracker;
@@ -275,11 +278,27 @@ TEST(ModeTrackerTest, SteadyHardwareTicksKeepThePublishedGeneration) {
   EXPECT_EQ(Stamp(tracker, 40000, kTeleopEnabled), 20000u);
 }
 
+// REQ-SAFE-02: a gateway is enabled only while a Driver Station is attached
+// and enables it; an e-stop disables it even with kEnabled still set. Each
+// bit is pinned on both sides of the gate.
+TEST(GatewayEnabledTest, RequiresAttachedEnabledAndNoEStop) {
+  constexpr uint32_t kOn = kDsAttached | kEnabled;
+  for (const uint32_t mode : {uint32_t{0}, uint32_t{kAutonomous},
+                              uint32_t{kTeleop}, uint32_t{kTest}}) {
+    SCOPED_TRACE(mode);
+    EXPECT_TRUE(GatewayEnabled(kOn | mode));
+    EXPECT_TRUE(GatewayEnabled(kOn | mode | kFmsAttached));
+    EXPECT_FALSE(GatewayEnabled(kEnabled | mode));
+    EXPECT_FALSE(GatewayEnabled(kDsAttached | mode));
+    EXPECT_FALSE(GatewayEnabled(kOn | mode | kEStop));
+  }
+}
+
 // REQ-SAFE-10
 TEST(ModeTrackerTest, DetachedDriverStationShowsNoMode) {
   // Bench, RoboRIO 2026 image, no Driver Station attached: WPILib's HAL
   // reports teleop as its default control word, so every packet carried
-  // kTeleop with kDsAttached clear (TODO RT-16). A detached packet must name
+  // kTeleop with kDsAttached clear. A detached packet must name
   // no mode, and the hardware ticks that observe the raw flags must agree
   // with the packets on the generation.
   ModeTracker tracker;
@@ -323,6 +342,7 @@ TEST(ModeTrackerTest, DetachedWithEnabledSetStripsModeBitsAndTracksEnabled) {
   EXPECT_EQ(attached.mode_since_us, 1060u);
 }
 
+// REQ-SAFE-10
 TEST(ModeTrackerTest, GenerationIsNeverZeroAndAlwaysMovesForward) {
   ModeTracker tracker;
   // A sampler whose clock starts at 0 still stamps a generation no target

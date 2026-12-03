@@ -458,7 +458,7 @@ void NodeRegistration::release() {
     // claim's sweep rather than risking a reclaimed slot. The row keeps its
     // last sample, sources included, until a claim takes it (claim says which
     // first): the launcher reads a reaped run's final delivery loss and event
-    // log flags there (DeliveryLossOf; TODO.md RT-7).
+    // log flags there (DeliveryLossOf).
     try {
       const RegistryLock lock{mapping_.path()};
       if (owns_slot()) {

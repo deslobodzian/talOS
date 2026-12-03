@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -36,6 +37,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -1673,6 +1675,42 @@ TEST_F(PhoenixBackendRecovery, AppliesConfiguredHardwareLimitSwitches) {
   EXPECT_FALSE(limits.ReverseLimitEnable);
 }
 
+// The TalonFX enforces soft limits itself, so a motor's must reach the
+// device: both enabled, each threshold its own config value in mechanism
+// rotations, which the device compares after its SensorToMechanismRatio (so
+// a non-unity ratio leaves the thresholds as configured); and a motor
+// without soft limits has both disabled.
+// REQ-SAFE-48
+TEST_F(PhoenixBackendRecovery, AppliesConfiguredSoftLimits) {
+  EnsureHal();
+  hw::Config config;
+  auto arm = TestMotor(1, "arm", 1);
+  arm.sensor_to_mechanism_ratio = 4.0;
+  arm.soft_limits = true;
+  arm.reverse_limit_rot = -0.125;
+  arm.forward_limit_rot = 0.375;
+  config.motors = {arm, TestMotor(2, "roller", 2)};
+  PhoenixBackend backend(true);
+  ASSERT_TRUE(backend.Configure(config));
+  ASSERT_TRUE(AwaitReady(backend, config));
+  const auto applied_limits = [&](std::size_t i) {
+    ctre::phoenix6::configs::TalonFXConfiguration applied;
+    EXPECT_TRUE(AwaitAnswer([&] {
+                  return Motor(backend, i).GetConfigurator().Refresh(applied);
+                }).IsOK());
+    return applied.SoftwareLimitSwitch;
+  };
+
+  const auto arm_limits = applied_limits(0);
+  EXPECT_DOUBLE_EQ(arm_limits.ForwardSoftLimitThreshold.value(), 0.375);
+  EXPECT_DOUBLE_EQ(arm_limits.ReverseSoftLimitThreshold.value(), -0.125);
+  EXPECT_TRUE(arm_limits.ForwardSoftLimitEnable);
+  EXPECT_TRUE(arm_limits.ReverseSoftLimitEnable);
+  const auto roller_limits = applied_limits(1);
+  EXPECT_FALSE(roller_limits.ForwardSoftLimitEnable);
+  EXPECT_FALSE(roller_limits.ReverseSoftLimitEnable);
+}
+
 TEST_F(PhoenixBackendRecovery, StaleHealthDoesNotInvalidateMotionFeedback) {
   EnsureHal();
   EnabledDs ds;
@@ -1971,11 +2009,131 @@ class PhoenixBackendWatchdog : public ::testing::Test {
                                          std::size_t i) {
     return backend.motors_[i]->GetAppliedControl()->GetName();
   }
+  // Puts `device` in motor slot `i`'s place and returns the one it held,
+  // which still owns the signals Read refreshes for that slot.
+  static std::unique_ptr<ctre::phoenix6::hardware::TalonFX> SwapMotor(
+      PhoenixBackend& backend, std::size_t i,
+      std::unique_ptr<ctre::phoenix6::hardware::TalonFX> device) {
+    return std::exchange(backend.motors_[i], std::move(device));
+  }
 };
+
+class PhoenixBackendWatchdogSendFailure
+    : public PhoenixBackendWatchdog,
+      public ::testing::WithParamInterface<std::size_t> {
+ protected:
+  // Test-only fault injection: a TalonFX handle every control request of
+  // which fails as Phoenix fails one to a device that has left the bus
+  // (Phoenix desktop simulation answers every send to a constructed device).
+  class UnpluggedTalonFX final : public ctre::phoenix6::hardware::TalonFX {
+   public:
+    using TalonFX::TalonFX;
+
+   protected:
+    ctre::phoenix::StatusCode SetControlPrivate(
+        const ctre::phoenix6::controls::ControlRequest& /*request*/) override {
+      return ctre::phoenix::StatusCode::EcuIsNotPresent;
+    }
+  };
+  // A CAN id no motor of the test's configuration has.
+  static constexpr int kUnpluggedCanId = 62;
+};
+
+// A motor whose NeutralOut send fails (its CAN device gone) holds back no
+// other output, in any slot: Neutral() still sends every other motor
+// NeutralOut, sets DIO false and PWM off, and counts the one failure; the
+// watchdog's neutral does the same and reports the failed send.
+// REQ-SAFE-03, REQ-SAFE-25
+TEST_P(PhoenixBackendWatchdogSendFailure,
+       AFailedNeutralSendHoldsBackNoOtherOutput) {
+  EnsureHal();
+  EnabledDs ds;
+  hw::Config c;
+  c.motors = {TestMotor(10, "left", 1), TestMotor(20, "middle", 2),
+              TestMotor(30, "right", 3)};
+  hw::DigitalOutputConfig d;
+  d.id = 40;
+  d.name = "solenoid";
+  d.dio = 5;
+  c.digital_outputs.push_back(d);
+  hw::PwmConfig p;
+  p.id = 50;
+  p.name = "servo";
+  p.channel = 0;
+  c.pwm_outputs.push_back(p);
+  PhoenixBackend backend(true);
+  ASSERT_TRUE(backend.Configure(c));
+  ASSERT_TRUE(AwaitReady(backend, c));
+  const std::array<hw::MotorRequest, 3> commands{
+      Request(10, hw::Mode::kVoltage, 6.0),
+      Request(20, hw::Mode::kVoltage, 6.0),
+      Request(30, hw::Mode::kVoltage, 6.0)};
+  hw::State state;
+  PumpReads(backend, state, commands, 5);
+
+  const std::size_t dead = GetParam();
+  auto unplugged = std::make_unique<UnpluggedTalonFX>(
+      kUnpluggedCanId, ctre::phoenix6::CANBus{"rio"});
+  ASSERT_FALSE(
+      unplugged->SetControl(ctre::phoenix6::controls::NeutralOut{}).IsOK());
+  auto device = SwapMotor(backend, dead, std::move(unplugged));
+
+  frc::sim::PWMSim pwm_sim{0};
+  const auto drive = [&] {
+    ASSERT_TRUE(backend.ApplyOutputs(
+        std::array<hw::DigitalOutputRequest, 1>{{{40, true}}},
+        std::array<hw::PwmRequest, 1>{{{50, hw::PwmMode::kPulse, 0.75}}}));
+    ASSERT_TRUE(backend.Apply(commands));
+    for (std::size_t i = 0; i < c.motors.size(); ++i) {
+      if (i != dead) {
+        ASSERT_EQ(AppliedControl(backend, i), "VoltageOut") << i;
+      }
+    }
+    ASSERT_TRUE(backend.Read(state));
+    ASSERT_TRUE(state.digital_outputs[0].value);
+    ASSERT_GT(pwm_sim.GetPulseMicrosecond(), 0);
+  };
+  const auto expect_neutral = [&] {
+    for (std::size_t i = 0; i < c.motors.size(); ++i) {
+      if (i != dead) {
+        EXPECT_EQ(AppliedControl(backend, i), "NeutralOut") << i;
+      }
+    }
+    ASSERT_TRUE(backend.Read(state));
+    EXPECT_FALSE(state.digital_outputs[0].value);
+    EXPECT_EQ(pwm_sim.GetPulseMicrosecond(), 0);
+  };
+  {
+    SCOPED_TRACE("Neutral");
+    ASSERT_NO_FATAL_FAILURE(drive());
+    const uint64_t failures = backend.neutral_send_failure_count();
+    backend.Neutral();
+    EXPECT_EQ(backend.neutral_send_failure_count(), failures + 1);
+    expect_neutral();
+  }
+  {
+    SCOPED_TRACE("WatchdogNeutral");
+    ASSERT_NO_FATAL_FAILURE(drive());
+    const uint64_t failures = backend.neutral_send_failure_count();
+    bool sent = true;
+    std::thread watchdog{[&] { sent = backend.WatchdogNeutral(); }};
+    watchdog.join();
+    EXPECT_FALSE(sent);
+    EXPECT_EQ(backend.neutral_send_failure_count(), failures)
+        << "the watchdog wrote the loop thread's count";
+    expect_neutral();
+  }
+  SwapMotor(backend, dead, std::move(device));
+  backend.Neutral();
+}
+
+INSTANTIATE_TEST_SUITE_P(DeadSlot, PhoenixBackendWatchdogSendFailure,
+                         ::testing::Range<std::size_t>(0, 3));
 
 // The loop watchdog's neutral, from its own thread: while a configure holds
 // the device lists it touches nothing and says so; otherwise every TalonFX
 // takes NeutralOut, DIO goes false and PWM disabled.
+// REQ-SAFE-25
 TEST_F(PhoenixBackendWatchdog, NeutralizesEveryOutputUnlessAConfigureHoldsIt) {
   EnsureHal();
   EnabledDs ds;
@@ -2013,8 +2171,20 @@ TEST_F(PhoenixBackendWatchdog, NeutralizesEveryOutputUnlessAConfigureHoldsIt) {
     return sent;
   };
   {
-    const std::lock_guard configuring{DevicesMutex(backend)};
-    EXPECT_FALSE(neutral_from_another_thread());
+    // The watchdog never waits on the lock: the loop may be stalled holding
+    // it. A real thread blocks on a real mutex, so no simulated clock can
+    // bound this; the deadline is spent only by a watchdog that waits, and
+    // it then fails here instead of hanging the suite.
+    std::unique_lock configuring{DevicesMutex(backend)};
+    std::promise<bool> sent;
+    auto returned = sent.get_future();
+    std::thread watchdog{[&] { sent.set_value(backend.WatchdogNeutral()); }};
+    const auto status = returned.wait_for(kReadyTimeout);
+    configuring.unlock();  // A watchdog that waited on it returns now.
+    watchdog.join();
+    ASSERT_EQ(status, std::future_status::ready)
+        << "WatchdogNeutral() waited on the configure's lock";
+    EXPECT_FALSE(returned.get());
   }
   ASSERT_TRUE(backend.Read(state));
   EXPECT_TRUE(state.digital_outputs[0].value);
@@ -2067,6 +2237,18 @@ class PhoenixBackendFoc : public ::testing::Test {
   static void PushRestoreOp(PhoenixBackend& backend, uint16_t id,
                             std::function<bool()> op) {
     backend.restore_operations_.push_back({id, std::move(op)});
+  }
+  // Inserts `op` into the restore pass at `index`, in Configure's order: one
+  // configuration per device, then the licence reads, then the signal rates.
+  static void InsertRestoreOp(PhoenixBackend& backend, std::size_t index,
+                              uint16_t id, std::function<bool()> op) {
+    auto& operations = backend.restore_operations_;
+    operations.insert(operations.begin() + static_cast<std::ptrdiff_t>(index),
+                      {id, std::move(op)});
+  }
+  // Only on the thread that refuses (the restore worker), or after it.
+  static bool LicenceRefused(const PhoenixBackend& backend, std::size_t i) {
+    return backend.licence_refused_[i];
   }
   // Configures until no device's answer was lost to a stalled simulator
   // (AwaitAnswer's rule), so the first configure error is the one under
@@ -2430,6 +2612,150 @@ TEST_F(PhoenixBackendFoc, AFailedRestoreLeavesOnlyItsDeviceUnavailable) {
   ASSERT_TRUE(ApplySent(backend, commands));
   EXPECT_EQ(AppliedControl(backend, 0), "NeutralOut");
   EXPECT_EQ(AppliedControl(backend, 1), "VoltageOut");
+}
+
+// A restore's worker reapplies a chain's configuration while the loop keeps
+// ticking: each tick reads, polls the restore and the reset latches, sends
+// neutral and applies a command, in the order Gateway::Tick and then the
+// Endpoint's Accept call them. Here the pass reapplies the arm's TalonFX
+// configuration, reads the lift's licence unlicensed (refusing the lift and
+// its follower), then waits until the loop has ticked kHeldTicks times
+// beside it, and then reapplies the chain's signal rates. Only the restore's
+// future orders the worker's bookkeeping before the loop's PollRestore takes
+// it, so this is the case `./gradlew phoenixTest -Ptsan` judges it by. The
+// wait comes before the worker's next Phoenix call: the sanitizer sees the
+// mutexes Phoenix locks inside each call, and once the worker had made one,
+// the loop's next call would order the loop after the refusal. Every held
+// tick returns while the worker waits (the wait gives up at kReadyTimeout,
+// so a tick that waited for the worker ends the pass with too few held
+// ticks) and reads the chain invalid. The pass ends as one does: the lift
+// and its follower failed, out of the restore loop, and the arm
+// reconfigured and driving.
+// REQ-SAFE-24
+TEST_F(PhoenixBackendFoc, ARestoreRunsOnItsWorkerBesideTheLoopsTicks) {
+  EnsureHal();
+  EnabledDs ds;
+  hw::Config config;
+  auto lift = TestMotor(10, "lift", 1);
+  lift.foc = true;
+  auto follower = TestMotor(20, "follower", 2);
+  follower.master_id = 10;
+  auto arm = TestMotor(30, "arm", 3);
+  arm.slots[0].p = 3;
+  config.motors = {lift, follower, arm, TestMotor(40, "roller", 4)};
+  // Declared before the backend, whose destruction waits for the worker: the
+  // worker's held operation reaches them.
+  std::atomic<bool> held{false};
+  bool refused_when_held = false;
+  std::promise<void> release;
+  const std::shared_future<void> released = release.get_future().share();
+  Console console;
+  PhoenixBackend backend(true, console.log());
+  ASSERT_TRUE(backend.Configure(config));
+  ASSERT_TRUE(AwaitReady(backend, config));
+  std::optional<bool> lift_licence;  // No answer at configure.
+  SetProLicensed(backend, [&lift_licence](std::size_t i) {
+    return i == 0 ? lift_licence : std::optional<bool>{true};
+  });
+  ASSERT_TRUE(ConfigureAnswered(backend, config));
+  const auto contains = [](std::span<const uint16_t> ids, uint16_t id) {
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+  };
+  ASSERT_TRUE(contains(backend.UnavailableDevices(), 10));
+  ctre::phoenix6::configs::TalonFXConfiguration defaults;
+  ASSERT_TRUE(AwaitAnswer([&] {
+                return Motor(backend, 2).GetConfigurator().Apply(defaults);
+              }).IsOK());
+
+  // After each motor's configuration and the lift's and the follower's
+  // licence reads. `held` is relaxed: it tells the loop the worker got there
+  // without ordering the two threads, so it hides no race from the
+  // sanitizer.
+  InsertRestoreOp(backend, config.motors.size() + 2, 10,
+                  [&backend, &held, &refused_when_held, released] {
+                    refused_when_held = LicenceRefused(backend, 0);
+                    held.store(true, std::memory_order_relaxed);
+                    (void)released.wait_for(kReadyTimeout);
+                    return true;
+                  });
+  // Lets the worker go on every way out of the test, before the backend's
+  // destruction waits for it.
+  struct Release {
+    std::promise<void>& promise;
+    bool done{false};
+    void operator()() {
+      if (!done) promise.set_value();
+      done = true;
+    }
+    ~Release() { (*this)(); }
+  } release_worker{release};
+  lift_licence = false;
+  std::vector<uint16_t> ids = backend.UnavailableDevices();
+  if (!contains(ids, 30)) ids.push_back(30);
+  const std::array<hw::MotorRequest, 4> commands{
+      Request(10, hw::Mode::kVoltage, 6.0),
+      Request(20, hw::Mode::kVoltage, 0.0),
+      Request(30, hw::Mode::kVoltage, 6.0),
+      Request(40, hw::Mode::kVoltage, 6.0)};
+  constexpr int kHeldTicks = 20;
+  int held_ticks = 0;
+  int ticks = 0;
+  int refused_applies = 0;
+  std::vector<int> chain_valid_ticks;
+  std::vector<uint16_t> reset_ids;
+  auto status = hw::Backend::RestoreStatus::kPending;
+  hw::State state;
+  backend.BeginRestoreAfterReset(ids);
+  const bool ended = ReadUntil(backend, state, [&] {
+    ++ticks;
+    status = backend.PollRestore();
+    backend.PollDeviceResets(reset_ids);
+    backend.Neutral();
+    if (!backend.Apply(commands) || !backend.ApplyOutputs({}, {}))
+      ++refused_applies;
+    if (status != hw::Backend::RestoreStatus::kPending) return true;
+    // Read before PollRestore, so a pending pass's tick read its chain
+    // restoring.
+    if (state.motors[0].valid || state.motors[1].valid || state.motors[2].valid)
+      chain_valid_ticks.push_back(ticks);
+    // Counted until the release; the signal rates follow it.
+    if (held_ticks < kHeldTicks && held.load(std::memory_order_relaxed) &&
+        ++held_ticks == kHeldTicks)
+      release_worker();
+    return false;
+  });
+  ASSERT_TRUE(ended) << "restore still pending after " << ticks << " ticks";
+  EXPECT_TRUE(refused_when_held)
+      << "the worker was held before it read the lift's licence";
+  EXPECT_EQ(held_ticks, kHeldTicks) << "the pass ended after " << held_ticks
+                                    << " ticks beside the held worker";
+  EXPECT_EQ(refused_applies, 0);
+  EXPECT_TRUE(chain_valid_ticks.empty())
+      << "the restoring chain read valid in " << chain_valid_ticks.size()
+      << " of " << ticks << " ticks, first tick " << chain_valid_ticks.front();
+  ASSERT_EQ(status, hw::Backend::RestoreStatus::kDone);
+  const auto unavailable = backend.UnavailableDevices();
+  EXPECT_FALSE(contains(unavailable, 10));
+  EXPECT_FALSE(contains(unavailable, 20));
+
+  // A device whose answer a stalled simulator lost in this pass is restored
+  // by the next one, as the gateway's backoff retries it.
+  ASSERT_TRUE(RestoreUnavailable(backend));
+  ctre::phoenix6::configs::TalonFXConfiguration applied;
+  ASSERT_TRUE(AwaitAnswer([&] {
+                return Motor(backend, 2).GetConfigurator().Refresh(applied);
+              }).IsOK());
+  EXPECT_DOUBLE_EQ(applied.Slot0.kP, 3);
+  PumpReads(backend, state, commands, 30);
+  EXPECT_FALSE(state.motors[0].valid);
+  EXPECT_FALSE(state.motors[1].valid);
+  EXPECT_TRUE(state.motors[2].valid);
+  EXPECT_GT(state.motors[2].voltage, 3.0);
+  EXPECT_GT(state.motors[3].voltage, 3.0);
+  ASSERT_TRUE(ApplySent(backend, commands));
+  EXPECT_EQ(AppliedControl(backend, 0), "NeutralOut");
+  EXPECT_EQ(AppliedControl(backend, 1), "NeutralOut");
+  EXPECT_EQ(AppliedControl(backend, 2), "VoltageOut");
 }
 
 namespace {
@@ -3482,3 +3808,140 @@ TEST_F(PhoenixBackendFoc,
   EXPECT_EQ(AppliedControl(backend, 0), "NeutralOut")
       << "follower stayed active when master TorqueCurrent was disallowed";
 }
+
+// A remote CANcoder has one reading, as on the robot, where the one physical
+// CANcoder turns with the mechanism: UpdateSimulation writes it only from its
+// driver (hw::CANcoderDriver), the master's mechanism over the driver's ratio.
+// Every motor reading it reports that reading over its own
+// sensor_to_mechanism_ratio, and the CANcoder's sample is that reading,
+// whatever the motors' order and whichever way the follower turns. The rotor
+// plants are pinned and stepped by 0 s, so the readings settle exactly rather
+// than racing Phoenix's wall-clock frames.
+#ifndef __FRC_ROBORIO__
+enum class CancoderLayout { kSharedFollowerFirst, kSharedFollowerLast, kOwn };
+
+class PhoenixBackendSharedCancoder
+    : public ::testing::TestWithParam<std::tuple<CancoderLayout, bool>> {
+ protected:
+  static constexpr double kTauRad = 2.0 * 3.14159265358979323846;
+  // The master's mechanism travel and rate, which the pinned plants carry.
+  static constexpr double kTravelRot = 0.06;
+  static constexpr double kRateRps = 1.5;
+  static constexpr double kMasterRatio = 2.0;
+  static constexpr double kFollowerRatio = 5.0;
+
+  // Pins master and follower rotor plants as one rigid mechanism at
+  // kTravelRot moving kRateRps (the follower's rotor as fast as the master's,
+  // against it when opposed), then steps the simulation by 0 s.
+  static void PinPlants(PhoenixBackend& backend, std::size_t master,
+                        std::size_t follower, bool opposed) {
+    auto& m = backend.sim_plants_[master];
+    auto& f = backend.sim_plants_[follower];
+    const double sign = opposed ? -1.0 : 1.0;
+    m.state(0) = kTravelRot * kTauRad;
+    m.state(1) = kRateRps * kTauRad;
+    f.state(0) = sign * m.state(0) * m.gear_ratio / f.gear_ratio;
+    f.state(1) = sign * m.state(1) * m.gear_ratio / f.gear_ratio;
+    backend.UpdateSimulation(0.0);
+  }
+
+  // Read steps the plants on the wall clock; these tests step them.
+  static void StepOnlyByHand(PhoenixBackend& backend, bool by_hand) {
+    backend.is_simulation_ = !by_hand;
+  }
+};
+
+// REQ-DEV-47
+TEST_P(PhoenixBackendSharedCancoder, OneReadingWhateverTheOrder) {
+  EnsureHal();
+  EnabledDs ds;
+  const auto [layout, opposed] = GetParam();
+  const bool shared = layout != CancoderLayout::kOwn;
+  hw::Config config;
+  hw::SensorConfig sensor{30, "encoder", hw::SensorKind::kCANcoder, 3, "rio"};
+  sensor.offset_rot = shared ? 0.2 : -0.35;
+  config.sensors.push_back(sensor);
+  auto master = TestMotor(10, "master", 1);
+  if (shared) {
+    master.feedback = hw::Feedback::kRemoteCANcoder;
+    master.feedback_sensor_id = sensor.id;
+    master.sensor_to_mechanism_ratio = kMasterRatio;
+  } else {
+    // On its rotor, geared as the follower is, so both rotors turn alike.
+    master.sensor_to_mechanism_ratio = kFollowerRatio;
+  }
+  auto follower = TestMotor(20, "follower", 2);
+  follower.master_id = master.id;
+  follower.oppose_master = opposed;
+  follower.feedback = hw::Feedback::kRemoteCANcoder;
+  follower.feedback_sensor_id = sensor.id;
+  follower.sensor_to_mechanism_ratio = kFollowerRatio;
+  const bool follower_first = layout == CancoderLayout::kSharedFollowerFirst;
+  if (follower_first) {
+    config.motors = {follower, master};
+  } else {
+    config.motors = {master, follower};
+  }
+  const std::size_t mi = follower_first ? 1 : 0;
+  const std::size_t fi = 1 - mi;
+
+  PhoenixBackend backend(true);
+  ASSERT_TRUE(backend.Configure(config));
+  ASSERT_TRUE(AwaitReady(backend, config));
+  StepOnlyByHand(backend, true);
+  PinPlants(backend, mi, fi, opposed);
+
+  // The driver's reading: the master's mechanism times the ratio of the
+  // motor that turns the CANcoder (the master when it reads it, else the
+  // follower), in the CANcoder's direction with its offset.
+  const double driver_ratio = shared ? kMasterRatio : kFollowerRatio;
+  const double want_position =
+      std::remainder(kTravelRot * driver_ratio + sensor.offset_rot, 1.0);
+  const double want_velocity = kRateRps * driver_ratio;
+  // Phoenix's status frames carry fixed point (a TalonFX velocity in steps of
+  // 1/512 rps, times a ratio up to 5 here); positions compare on the circle
+  // the CANcoder's absolute position wraps on. A wrong sign or ratio is off
+  // by at least 0.6 rps and 0.04 rot.
+  const auto near = [](double a, double b) { return std::abs(a - b) < 2e-2; };
+  const auto near_rot = [](double a, double b) {
+    return std::abs(std::remainder(a - b, 1.0)) < 2e-3;
+  };
+  hw::State state;
+  const auto agrees = [&] {
+    const auto& s = state.sensors[0];
+    const auto& m = state.motors[mi];
+    const auto& f = state.motors[fi];
+    const bool master_ok =
+        shared ? near_rot(m.position_rot * kMasterRatio, want_position) &&
+                     near(m.velocity_rps * kMasterRatio, want_velocity)
+               : near(m.position_rot, kTravelRot) &&
+                     near(m.velocity_rps, kRateRps);
+    return near_rot(s.position_rot, want_position) &&
+           near(s.velocity_rps, want_velocity) && master_ok &&
+           near_rot(f.position_rot * kFollowerRatio, want_position) &&
+           near(f.velocity_rps * kFollowerRatio, want_velocity);
+  };
+  EXPECT_TRUE(ReadUntil(backend, state,
+                        [&] {
+                          return FeedbackFresh(state) &&
+                                 state.sensors[0].valid &&
+                                 state.motors[0].valid &&
+                                 state.motors[1].valid && agrees();
+                        }))
+      << "want CANcoder " << want_position << " rot, " << want_velocity
+      << " rps; got CANcoder " << state.sensors[0].position_rot << " rot, "
+      << state.sensors[0].velocity_rps << " rps; master "
+      << state.motors[mi].position_rot << " rot, "
+      << state.motors[mi].velocity_rps << " rps; follower "
+      << state.motors[fi].position_rot << " rot, "
+      << state.motors[fi].velocity_rps << " rps";
+  StepOnlyByHand(backend, false);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    LayoutAndDirection, PhoenixBackendSharedCancoder,
+    ::testing::Combine(::testing::Values(CancoderLayout::kSharedFollowerFirst,
+                                         CancoderLayout::kSharedFollowerLast,
+                                         CancoderLayout::kOwn),
+                       ::testing::Bool()));
+#endif  // __FRC_ROBORIO__

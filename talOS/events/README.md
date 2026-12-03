@@ -24,9 +24,10 @@ loop clock:
 5. **Stable identities.** Sources are numbered in registration order, and the
    log header carries a manifest of them. Replay refuses a log whose manifest
    does not match the program.
-6. **Fixed dispatch order.** Expired timers first, ordered by (deadline, id),
-   then watched topics in registration order. The id tiebreak matters: two
-   timers due in the same iteration must never swap.
+6. **Fixed dispatch order.** Expired timers run in (deadline, id) order,
+   each after a drain that dispatches the watched topics in registration
+   order. The id tiebreak matters: two timers due in the same iteration must
+   never swap.
 7. **Shared handlers.** The loop implementations use CRTP and callback thunks;
    a program templated on the loop can register the same handlers for real,
    simulated and replay execution.
@@ -291,10 +292,19 @@ period or phase, is rejected before any dispatch.
 The realtime loop runs that schedule from the moment `run()` starts: a timer
 armed for the origin plus 1 ms first comes due 1 ms into the run. Whatever ran
 between construction and `run()` (a node's config parsing, imports, device
-setup) is therefore not reported as the first dispatch's `latency()`, missed
-periods or `SourceCounters::max_latency_ns`. The log records each firing at
-the deadline the loop used, and replay takes firings from the log, so replay is
-unaffected.
+setup) is therefore not reported as a timer's first `latency()`, missed
+periods or `SourceCounters::max_latency_ns`. A message can be: one
+published after its watcher attached, at registration, and before `run()`
+waits in the topic for the run's first drain. When that drain is a woken
+one, a prompt watcher's message in it is stamped with its publication
+time, as any prompt message in a woken drain is, so its `latency()`, and
+that watcher's `max_latency_ns`, count from its publication, construction
+included
+(`RealtimeEventLoop.QuietBacklogPreservesPublishEventTimeForConcurrentPromptBacklog`).
+When it is a timer pass's (a timer armed for the origin is due as the run
+starts), every message in it is stamped with the deadline, the run start.
+The log records each firing at the deadline the loop used, and replay takes
+firings from the log, so replay is unaffected.
 
 After `run()` starts, `monotonic_now()` outside a dispatch returns the loop's
 current time instead, so a harness stepping a simulation sees time where it left
@@ -357,8 +367,11 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   naming the topic and sequence whenever two records share `(topic, sequence)`
   with differing `publish_time_ns` or differing payload bytes, or whenever a
   single log (including across contiguous segments) observes a non-monotonic
-  sequence on a source. Logs from two sessions, or a topic recorded with two
-  schemas, are refused.
+  sequence on a source, or whenever a run of the replayed program receives a
+  topic's sequence no higher than an earlier run of it received (each run
+  reads from the writer's next publication, so its message would otherwise
+  be fed in a run that never received it), naming that run's log. Logs from
+  two sessions, or a topic recorded with two schemas, are refused.
 - A program the session ran (logs carrying its process name) replays on its
   own recorded timeline. Each process's log has its own origin, and its
   loop's schedule counts from when its `run()` began, after construction
@@ -374,13 +387,105 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   restarted program replays as one run, through the time it was down. Such a
   run's log is refused (below) when it holds no record of its run, or a loss
   that may hold its firings. A run with no timer starts at its origin. A
-  topic it watched live is fed from its own receipts alone, each at the drain
-  that delivered it live (its `MESSAGE` record's event time), with its
-  recorded publication time; the replayed drain runs at its deadline, without
-  the live loop's wake-up latency, so a message published during that latency
-  is stamped with the deadline. A message one live drain missed, and the next
-  took, is taken by that next drain again. A watcher that took only the
-  newest message sees no skipped message, so its dropped count is zero. The
+  topic it watched live, and does not send itself, is fed from its own
+  receipts alone, in the drains that delivered them live, and those drains
+  and its timer firings run in the order its logs recorded them
+  (`InputReplay.AProgramsOwnRunReplaysInItsRecordedDispatchOrder`,
+  `InputReplay.GeneratedRunsOfEveryDrainShapeReplayAsRecorded`). A drain is
+  rebuilt from the receipts between firings: a new one starts where the
+  source ids go down; a receipt stamped with its publication time (a prompt
+  message in a woken drain) joins the drain before it when it was published
+  by then, and any other joins one of its own event time, taking with it,
+  unless that drain is a timer pass's (its time is the deadline, which can
+  be earlier than those dispatches), the prompt receipts before it that
+  were dispatched at or after that time (the loop reads a woken drain's
+  time before its first dispatch, so those were taken in its drain, not the
+  one before). Only a receipt with a drain time of its own moves them: a
+  drain the cap cut whose next receipt is another prompt watcher's is still
+  rebuilt as the drain before it and one more
+  (`RecordedSession::drains()`, `RecordedMessage::drain`). Each drain runs
+  at its instant (`SimulatedEventLoop::drain_now`), stamped as a timer
+  pass's when it was one live (it ran at the deadline of the firing
+  recorded next), else as a wake's. Its instant is its event time, but never before the drain or
+  firing recorded before it nor after the firing recorded after it, since
+  the live event times need not follow the log's order: a woken drain is
+  stamped when the loop saw the wake, after the publication time it stamps
+  a prompt message in it with, and a wake that finds a prompt topic
+  readable drains before an expired timer. A topic's messages go out in
+  sequence order, each with the drain that first received it or the first
+  drain that received a later one (a topic watched twice, whose
+  latest-value watcher took a newer message first); within a drain they go
+  out in its recorded order (`RecordedMessage::position`), each at the
+  transport sequence its writer gave it, and a watcher that has read all
+  that went out starts a drain where it stood live before its first
+  receipt there (that receipt's sequence less its dropped count,
+  `RecordedDrain::cursors`), so a handler sees its live
+  `Context::sequence` and `Context::dropped`, a latest-value watcher's
+  skipped messages and a restarted run's attach included
+  (`InputReplay.ALatestValueWatcherIsFedTheDropsAndSequencesItSawLive`).
+  A firing the live loop made a period or more late (`cycles` above 1)
+  coalesced the deadlines it missed, and replays so: once, at its
+  deadline, counting the periods it missed (`Context::sequence`, its
+  source's dropped counter) as a loop that found it due at the last
+  deadline they coalesced would (`RecordedFiring::coalesced_through`: its
+  deadline plus its cycles less one of the timer's recorded periods), so
+  its timer's next deadline is on its live phase and the deadlines between
+  never fire
+  (`InputReplay.ALateFiringReplaysOnceWithItsCyclesOnItsPhase`).
+  A drain is split over drains at its instant by its receipts
+  (`RecordedDrain::receipts`): every readable `.tlog` version (7 and 8)
+  records each receipt as its own `MESSAGE` record naming its watcher,
+  sequence and dropped count, so the log always says which watcher took
+  what (a log that lost records ends the replay before the loss, below). A
+  replayed drain ends before a receipt that a latest-value watcher would
+  take again or a sequence watcher would take past the replayed loop's
+  `max_messages_per_tick`, and each message goes out before the drain
+  holding the first receipt of it or of a later message of its topic. So
+  where a topic's two watchers took different messages in one live drain (a
+  latest-value watcher a later one than its sequence watcher, stopped at
+  the cap, took), each takes there the message it took live, with its
+  sequence and dropped count, and the sequence watcher takes the rest in
+  the drains after, in the live order of their handlers. A live drain whose
+  every message went out with an earlier one (a watcher taking what another
+  took first) runs in its place too, and one the live loop made at once
+  after the drain before it (`RecordedDrain::follows`) runs at its own
+  instant with nothing between, since the replayed loop's dispatches take
+  no time and it would otherwise drain what was left out at the earlier
+  instant (`InputReplay.EachWatcherOfATopicWatchedTwiceTakesWhatItTookLive`).
+  So each handler sees the values it saw live, and its `event_time` too,
+  except:
+  - a message published during the wake-up latency past a deadline and
+    drained live before that timer is published, and stamped, at the
+    deadline, and a watcher that is not prompt, in a drain after one at a
+    later instant, is stamped with that instant. The first is handled at
+    the deadline with the deadline as its publish time, earlier than live,
+    so its age is not the one it had live, when handled or after: a
+    `Subscription::age()` or `fresh()` judged within a wake-up latency of
+    `command_timeout_us` can give the other answer on replay (fresh when
+    handled where it was stale live, stale later where it was fresh). A
+    firing runs at its deadline, a late one too, so its handler's `now()`
+    is earlier than live by its latency, for a late one at least the
+    periods it missed;
+  - a watcher of a topic the program also sends sees what the replayed
+    program sends, not what the log recorded;
+  - a message that became readable during a live drain, after a
+    latest-value watcher of its topic had its turn, and that a later
+    watcher of the topic took in that drain, reaches the latest-value
+    watcher in that replayed drain, in place of or after the message it
+    took live: the replayed loop's watchers of a topic share one channel;
+  - the order holds only for each recorded firing the replayed loop makes at
+    its recorded deadline: a timer a handler armed relative to its `now()`
+    fires a dispatch latency earlier (below), and a restarted program's
+    later runs keep the first run's phase, so their firings and drains
+    interleave by time alone.
+    `InputReplayReport::unmade_firings` counts the recorded firings whose
+    timer was not due at their deadline (`first_unmade_firing` is the
+    first). The replay still succeeds: a node binary prints
+    `replay-inputs: WARNING: <n> recorded timer firings were not made at
+    their recorded deadlines (first: timer '<name>' at <t> s after the
+    session start), ...` and its exit status is unchanged.
+
+  The
   replay ends at the program's last record (`loop_end()`). For a single-run log
   whose own records have no `GAP`, damaged stretch, or broken segment carry
   (after any own-log loss, tracked timer state is invalidated so a stale
@@ -443,9 +548,9 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   the stretch's byte offset. A node binary prints `replay-inputs: stopped
   before damaged records in <log> at byte <offset>, <t> s after the session
   start (topic <name>)` and exits 1. Nothing bounds the replayed program's
-  own receipts, fed at their drains' event times (a tick's deadline, or a
-  prompt watcher's publication time, which need not follow the log's
-  order), nor a reader's topic with no intact receipt before the stretch:
+  own receipts, whose drains' event times (a tick's deadline, or a prompt
+  watcher's publication time) need not follow the log's order, nor a
+  reader's topic with no intact receipt before the stretch:
   such a log is refused (below), naming it and the offset. A writer's damaged
   stretch (for accepted sends, ignoring refused sends with `aux != 0`) or
   another program's reader's damaged stretch is no loss when an intact
@@ -546,9 +651,10 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
 Replay feeds a topic the program did not watch live from the session origin,
 including messages it would have missed during startup; its output may differ
 from the live log at the beginning. An unchanged program replayed from its
-own session sends what it sent live, at the same deadlines, except for what
+own session dispatches in its recorded order and sends what it sent live,
+at the same deadlines, except where its firings differ (above) and for what
 the live loop's wake-up latency put into it (`now()` at a dispatch is the
-deadline, not the deadline plus that latency).
+deadline or the drain's instant, not that plus the latency).
 Pass an explicit `--session-id` to keep that header field stable. The log's
 wall-clock start timestamp remains informational.
 
@@ -578,7 +684,13 @@ manifest's largest message; never more than `kMaxRecordPayloadBytes`, 1 MiB),
 is skipped: the reader scans to the next record magic whose header and checksum
 validate, and counts what it skipped (`LogReader::damage()`), so one damaged
 record, or a garbage or zero-filled tail left by a power loss, costs only
-itself. `--replay-inputs` warns with the file and byte offsets and, fed
+itself. A scan resumes only at a record that can follow the last one read:
+its `now_ns` not earlier, and its dispatch index the same or later, and 0
+after a 0 (an event loop numbers its dispatches from 1; the bridge's log
+numbers none, every record 0). An intact record of another log that a
+power loss exposed is skipped as damage when it goes back in time or index;
+records carry no session id, so one that does not (in the bridge's log, any
+index-0 record with a later time) is read as this log's. `--replay-inputs` warns with the file and byte offsets and, fed
 from a log with records missing between intact ones, stops before them as
 before a gap ([input replay](#replaying-another-sessions-inputs)); exact
 replay (`ReplayEventLoop`, `--replay`) refuses such a log, and replays a

@@ -5,18 +5,69 @@
 
 Each PATH is a node test file (`*_test.cc`, `*_test.py`) or a directory,
 relative to the workspace. With none it checks every node package under
-examples, bench and tools/scaffold_testdata, and every package a config's
-manifest (`*_manifest.bzl` `NODES`) under them launches, such as
-//talOS/teleop and //talOS/telemetry. A node package is a directory whose
+examples, tools/scaffold_testdata and each in-tree robot's root (a
+top-level directory holding main_processor/configuration/robot.toml, as
+`new_robot` writes it: bench, and any robot it generated; the rule is
+check_layers.robot_roots over `git ls-files`, which must list something),
+and every package a config's manifest (`*_manifest.bzl` `NODES`) under them
+launches, such as //talOS/teleop and //talOS/telemetry. A node package is a directory whose
 BUILD file declares a node (talos_cc_node, talos_py_node,
 talos_cc_shared_node). Each of its test files in the language of its nodes (a
 Python test of a C++ node tests the binding), or each file given, is checked
 for the cases its role requires, by the matrix's names (Python:
-test_<snake_case>). The role comes from the package's non-test sources:
+test_<snake_case>). A test counts only when it asserts and is not skipped:
+the part of it that runs (up to an unconditional return) holds an assertion
+(C++: an `EXPECT_*`/`ASSERT_*` macro, `FAIL`, `ADD_FAILURE`; Python: an
+`assert`, an `assert*` or `fail` call, `raises`) or calls a function that
+does; and nothing disables it (C++: `DISABLED_`) or always skips it (C++: a
+`GTEST_SKIP` in a statement that runs whenever the body does, directly,
+through a function it calls, or in its fixture's or a base fixture's SetUp;
+Python: a skip decorator on it or its class, or a skip in it, in a function
+it calls, or in its class's setUp). An assertion of a literal truth
+(`EXPECT_TRUE(true)`, `ASSERT_FALSE(0)`, `assert True`, `assertTrue(True)`)
+is no assertion. A function called is one of the file, matched by name, or
+one another file holds whose body the lint finds (`Sources`): C++, a
+function of a header a quoted `#include` of the test, or of a header it
+reaches, names, resolved from the including file's directory, then its
+Bazel repository's root, then the workspace (a name the test file defines
+is the test file's; one two headers define asserts only when both
+definitions do); Python, a module-level function of a module a
+module-level import names (`from m import f`, `import m` then `m.f`). An
+include or import that resolves to no file in the workspace, a declaration
+whose body is elsewhere, and a method of an imported class are not
+followed: such a case is missing.
 
-- actuator: it constructs a Motor, DigitalOutput or PwmOutput, or a
-  talOS/mechanisms block that owns a Motor (PositionMechanism,
-  VelocityMechanism, RollerWithSensor);
+C++ is read on each host a talOS build runs on (HOSTS: Linux, macOS). A
+preprocessor condition is decided there when it is a literal (`#if 0`, `#if
+1`, as tools/trace.py reads one) or a test of the host's platform macro
+(`#ifdef __linux__`, `#if !defined(__APPLE__)`); a case counts only when on
+every host a test of its name is compiled outside any branch the lint
+cannot decide (a build macro, a compound or continued condition, an `#else`
+after one) and runs. So a Linux-only case needs a macOS twin (its own
+`#ifdef __APPLE__`, or the `#else`). A skip decided at run time, as
+tools/trace.py reads one (a `GTEST_SKIP`, or a call of a function holding
+one, under a condition or a loop, or a fixture's SetUp doing so), leaves the
+case "may skip": counted for case 12 (MAY_SKIP), whose test a build that
+cannot count allocations skips, and printed as such; missing for every
+other case, since each guards a SAFE, CONTRACT or P0 row, which trace.py
+refuses to rest only on cases that may skip. A skip on a guarded line is
+read as compiled. Not seen: an
+assertion that cannot fail in any other way (`EXPECT_EQ(1, 1)`); and one
+after a conditional return (`if (x) return;`), which counts though it may
+never run. The lint narrows a test that proves nothing to these; whether a
+case asserts what the matrix asks is for review. The role comes from the
+package's non-test sources and its configs, the stricter of the two:
+
+- actuator: a TOML config in the workspace runs the package's node with a
+  motor, digital output or PWM output (`[motors.*]`, `[digital_outputs.*]`,
+  `[pwm_outputs.*]` in its subsystem file, that file's or the entry's
+  `defaults` file, a `[subsystems.<name>]` table or a `[[subsystems]]`
+  entry after the config's `include`s; the node resolved as config load
+  resolves it, from either file's `[subsystem]` header or top level, the
+  entry's `node` winning), or its sources construct a Motor, DigitalOutput or
+  PwmOutput (`talos::`, `talos.`, `using namespace talos;`, a namespace
+  alias of talos, `using talos::Motor;`), or a talOS/mechanisms block that
+  owns a Motor (PositionMechanism, VelocityMechanism, RollerWithSensor);
 - producer: otherwise it writes target lanes (TargetLane, OperatorArming,
   detail::TargetAccess);
 - observer: otherwise;
@@ -49,9 +100,9 @@ Comments in the test file, each on its own line (`//` in C++, `#` in Python):
   cannot be claimed: a parity run compares neither construction nor
   allocation. A claim that does not hold fails, naming the case.
 
-Case 12 never applies to a Python node. Prints one row per test file, then
-each missing case or bad comment; exits 1 when there is any, 2 on a bad
-argument.
+Case 12 never applies to a Python node. Prints one row per test file (`ok?`
+for a case that may skip), then each case that may skip, missing case or
+bad comment; exits 1 when one is missing or bad, 2 on a bad argument.
 
 `--baseline FILE` (relative to the workspace) lists cases known to be
 missing, one test file (or node package without one) per line:
@@ -66,8 +117,18 @@ import ast
 import os
 import re
 import sys
+import tomllib
 
-DEFAULT_ROOTS = ("examples", "bench", "tools/scaffold_testdata")
+try:  # under Bazel the workspace root is on sys.path
+    from tools import check_layers
+    from tools import trace
+except ModuleNotFoundError:  # python3 tools/<script>.py: tools/ is sys.path[0]
+    import check_layers
+    import trace  # tools/trace.py, ahead of the standard library's
+
+# Roots that hold node packages but no robot; every in-tree robot's root
+# (check_layers.robot_roots) is checked besides them.
+NON_ROBOT_ROOTS = ("examples", "tools/scaffold_testdata")
 
 # Case number -> name, per role. The observer's stale-input case takes the
 # number of the actuator's stale case.
@@ -105,7 +166,7 @@ CASES = {
 # Not a role: a package of testonly nodes only (is_fixture), skipped.
 FIXTURE = "fixture"
 PYTHON_EXEMPT = {12: "a Python tick allocates in the interpreter"}
-CELL = {"present": "ok", "n/a": "na", "parity": "pa",
+CELL = {"present": "ok", "may skip": "ok?", "n/a": "na", "parity": "pa",
         "missing": "MISSING"}
 
 NODE_RULE_LANG = {
@@ -147,8 +208,55 @@ PARITY_CLAIM = re.compile(
 # boundary of the node's period) and at each step's end (talos.parity), not
 # a constructor or an allocation count.
 NOT_PARITY = {9: "construction", 12: "allocation"}
-CC_TEST = re.compile(r"^\s*TEST(?:_F|_P)?\(\s*\w+\s*,\s*(\w+)\s*\)",
+CC_TEST = re.compile(r"^\s*TEST(?:_F|_P)?\(\s*(\w+)\s*,\s*(\w+)\s*\)\s*\{",
                      re.MULTILINE)
+# What makes a C++ test assert: a gtest assertion (EXPECT_EQ, ASSERT_THAT,
+# EXPECT_DEATH, ...) or an explicit failure.
+CC_ASSERTION = re.compile(r"\b(?:(?:EXPECT|ASSERT)_[A-Z_]+|FAIL|ADD_FAILURE"
+                          r"(?:_AT)?)\s*\(")
+# An assertion of a literal truth, which cannot fail: no assertion at all.
+CC_LITERAL_TRUTH = re.compile(
+    r"\b(?:EXPECT|ASSERT)_(?:TRUE\s*\(\s*(?:true|1)|FALSE\s*\(\s*(?:false|0))"
+    r"\s*\)")
+CC_SKIP = re.compile(r"\bGTEST_SKIP\s*\(")
+CC_RETURN = re.compile(r"\breturn\b")
+CC_CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+# A function or member function defined in the file (its name, then its
+# parameter list, qualifiers and body), or a lambda bound to a name.
+CC_FUNCTION = re.compile(
+    r"\b([A-Za-z_]\w*)\s*\((?:[^(){};]|\([^(){};]*\))*\)"
+    r"(?:\s*(?:const|noexcept|override|final|&|&&))*"
+    r"(?:\s*->\s*[\w:<>,\s*&]+?)?\s*\{"
+    r"|\b([A-Za-z_]\w*)\s*=\s*\[[^\]]*\]\s*"
+    r"(?:\((?:[^(){};]|\([^(){};]*\))*\))?[^{;=]*\{")
+CC_CLASS = re.compile(r"\b(?:class|struct)\s+(\w+)\s*(?:final\s*)?"
+                      r"(?::\s*([^{;]*))?\{")
+CC_SET_UP = re.compile(r"\bSetUp(?:TestSuite|TestCase)?\s*\(\s*\)[^{;]*\{")
+CC_KEYWORDS = frozenset({"if", "for", "while", "switch", "catch", "return",
+                         "sizeof", "TEST", "TEST_F", "TEST_P"})
+# A statement that runs only under a condition starts with one of these.
+CC_CONDITIONAL = re.compile(r"^(?:if|else|for|while|switch|case|default|do)"
+                            r"\b")
+# ... unless the condition is a literal truth.
+CC_ALWAYS = re.compile(r"^if\s*(?:constexpr\s*)?\(\s*(?:true|1)\s*\)\s*$")
+# The hosts a talOS build runs on (ARCHITECTURE.md: a Linux or macOS host),
+# each with the platform macro that selects it. The lint decides a
+# preprocessor condition on a host only when it is a literal or a test of
+# one of these macros (`#ifdef __linux__`, `#if !defined(__APPLE__)`).
+HOSTS = {"Linux": "__linux__", "macOS": "__APPLE__"}
+CC_DEFINED = re.compile(r"(!?)\s*defined\s*(?:\(\s*(\w+)\s*\)|\s+(\w+))")
+CC_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"\n]+)"')
+# A line's state on a host (_host_lines).
+CODE, GUARDED, DEAD = "code", "guarded", "dead"
+# Cases whose test may rest on a skip decided at run time: a build that
+# cannot count allocations (a sanitizer's) skips case 12, which guards
+# REQ-RT-06 (P1). Every other case guards a SAFE, CONTRACT or P0 row, which
+# tools/trace.py refuses to rest only on cases that may skip.
+MAY_SKIP = {12}
+# A Python test asserts with an assert statement, a unittest assertion
+# (assertEqual, assertRaises, ...), talos.parity's assert_same_behaviour,
+# fail(), or pytest.raises.
+PY_ASSERTION_CALL = re.compile(r"^(?:assert\w*|fail|raises)$")
 PY_TEST = re.compile(r"^\s*def\s+(test_\w+)\s*\(", re.MULTILINE)
 
 
@@ -275,38 +383,644 @@ def _strip_cpp_comments_and_strings(text):
     return "".join(out)
 
 
-def _cpp_test_names(text):
-    return set(CC_TEST.findall(_strip_cpp_comments_and_strings(text)))
+def _host_condition(kind, condition, host):
+    """True or False when the directive `kind` (`if`, `ifdef`, `elif`, ...)
+    on `condition` is decided on `host`: a literal (trace's `_cc_literal`)
+    or a test of a platform macro of HOSTS; else None."""
+    condition = condition.strip()
+    while condition.startswith("(") and condition.endswith(")"):
+        condition = condition[1:-1].strip()
+    if kind in ("ifdef", "ifndef", "elifdef", "elifndef"):
+        if condition not in HOSTS.values():
+            return None
+        return (condition == HOSTS[host]) == kind.endswith("ifdef")
+    literal = trace._cc_literal(condition)
+    if literal is not None:
+        return literal
+    test = CC_DEFINED.fullmatch(condition)
+    macro = test and (test.group(2) or test.group(3))
+    if macro not in HOSTS.values():
+        return None
+    return (macro == HOSTS[host]) != bool(test.group(1))
 
 
-def _python_test_names(text):
-    """Active (non-skipped, non-docstring) Python `test_*` functions/methods."""
-    text = text.removeprefix("\ufeff")
+def _host_lines(lines, host):
+    """The state of each of `lines` (comments and strings stripped) when
+    compiled on `host`: CODE, compiled; DEAD, not compiled (a conditional
+    directive, or in a branch ruled out there); GUARDED, in a branch whose
+    condition the lint cannot decide there (`#ifdef TALOS_X`, an `#else`
+    after one), compiled or not by the build. Each open conditional holds
+    [this branch's value, an earlier branch was taken, an earlier branch's
+    value was undecided]."""
+    states, stack, continued = [], [], False
+    for line in lines:
+        if continued:  # a directive's backslash-continued condition
+            continued = line.rstrip().endswith("\\")
+            states.append(DEAD)
+            continue
+        directive = trace.CC_DIRECTIVE.match(line)
+        if not directive:
+            branches = [group[0] for group in stack]
+            states.append(DEAD if False in branches else
+                          GUARDED if None in branches else CODE)
+            continue
+        kind, condition = directive.groups()
+        continued = line.rstrip().endswith("\\")
+        value = None if continued else _host_condition(kind, condition, host)
+        if kind in ("if", "ifdef", "ifndef"):
+            stack.append([value, False, False])
+        elif stack and kind != "endif":  # #elif..., #else
+            branch, taken, unsure = stack[-1]
+            taken, unsure = taken or branch is True, unsure or branch is None
+            value = True if kind == "else" else value
+            stack[-1] = [False if taken else
+                         value if not unsure or value is False else None,
+                         taken, unsure]
+        elif stack:
+            stack.pop()
+        states.append(DEAD)
+    return states
+
+
+def _project(text, states, keep):
+    """`text` with each line whose state is not in `keep` blanked to
+    spaces, so offsets and line numbers stay those of `text`."""
+    return "\n".join(line if state in keep else " " * len(line)
+                     for line, state in zip(text.split("\n"), states))
+
+
+def _block_end(text, start):
+    """The index just past the `}` closing the `{` at `start - 1`."""
+    depth, i = 1, start
+    while i < len(text) and depth:
+        depth += {"{": 1, "}": -1}.get(text[i], 0)
+        i += 1
+    return i
+
+
+def _unconditional(body, position):
+    """Whether the statement at `position` of a function `body` (the text
+    inside its braces) runs whenever the body runs: neither it nor a block
+    enclosing it is the branch of an if, loop or switch, a lambda's body or
+    a call's argument (`if (true)` counts as no condition)."""
+    def plain(prefix):
+        prefix = prefix.strip()
+        return not CC_CONDITIONAL.match(prefix) or bool(
+            CC_ALWAYS.match(prefix))
+
+    statement, parens, blocks = 0, 0, []
+    for i in range(position):
+        ch = body[i]
+        if ch == "(":
+            parens += 1
+        elif ch == ")":
+            parens -= 1
+        elif ch == "{":
+            # A bare block, `try` or `if (true)` always runs; any other
+            # (a branch, a loop, a lambda, an initializer) may not.
+            prefix = body[statement:i].strip()
+            blocks.append(parens == 0 and (
+                prefix in ("", "try") or bool(CC_ALWAYS.match(prefix))))
+            statement = i + 1
+        elif ch == "}":
+            if blocks:
+                blocks.pop()
+            statement = i + 1
+        elif ch == ";" and parens == 0:
+            statement = i + 1
+    return parens == 0 and all(blocks) and plain(body[statement:position])
+
+
+def _first_unconditional(body, pattern):
+    """The position of the first match of `pattern` in `body` that runs
+    whenever the body runs, or None."""
+    return next((m.start() for m in pattern.finditer(body)
+                 if _unconditional(body, m.start())), None)
+
+
+def _cpp_functions(text):
+    """{name: [body]} of the functions, member functions and named lambdas
+    `text` (comments and strings stripped) defines."""
+    functions = {}
+    for match in CC_FUNCTION.finditer(text):
+        name = match.group(1) or match.group(2)
+        if name in CC_KEYWORDS:
+            continue
+        functions.setdefault(name, []).append(
+            text[match.end():_block_end(text, match.end()) - 1])
+    return functions
+
+
+def _live(body):
+    """The part of `body` that runs: up to its first unconditional return."""
+    end = _first_unconditional(body, CC_RETURN)
+    return body if end is None else body[:end]
+
+
+def _cpp_skips_and_asserts(units):
+    """({names that always skip}, {names that assert}) among the functions
+    of `units` ([{name: [body]}], the test file's first, then each file its
+    includes reach): a function skips when a body of it takes a GTEST_SKIP,
+    or calls a function that skips, unconditionally; it asserts when the
+    part of it that runs holds an assertion or a call of a function that
+    asserts, by name, to a fixed point. A name the test file defines is
+    the test file's; one only included files define asserts only when a
+    definition in each of them does, so of two headers' functions of one
+    name the one that asserts is not taken for the other."""
+    own = units[0]
+    definitions = {}
+    for functions in units:
+        for name, bodies in functions.items():
+            if functions is own or name not in own:
+                definitions.setdefault(name, []).append(bodies)
+    skips, asserts = set(), set()
+    changed = True
+    while changed:
+        changed = False
+        for name, files in definitions.items():
+            if name not in skips and any(_skips(body, skips)
+                                         for bodies in files
+                                         for body in bodies):
+                skips.add(name)
+                changed = True
+            if name not in asserts and all(
+                    any(_asserts(body, asserts) for body in bodies)
+                    for bodies in files):
+                asserts.add(name)
+                changed = True
+    return skips, asserts
+
+
+def _skips(body, skips):
+    if _first_unconditional(body, CC_SKIP) is not None:
+        return True
+    return any(m.group(1) in skips and _unconditional(body, m.start())
+               for m in CC_CALL.finditer(body))
+
+
+def _asserts(body, asserts):
+    body = _live(body)
+    body = CC_LITERAL_TRUTH.sub("", body)
+    return bool(CC_ASSERTION.search(body)) or any(
+        m.group(1) in asserts for m in CC_CALL.finditer(body))
+
+
+def _without_named_lambdas(body):
+    """`body` with the bodies of the lambdas it binds to a name blanked: a
+    skip there is taken only through a call of that name."""
+    for match in CC_FUNCTION.finditer(body):
+        if match.group(2):
+            end = _block_end(body, match.end()) - 1
+            body = body[:match.end()] + " " * (end - match.end()) + body[end:]
+    return body
+
+
+def _may_skip(body, may):
+    """(offset, what) of the first statement of `body` that may skip: a
+    GTEST_SKIP, or a call of a function in `may`; else None."""
+    body = _without_named_lambdas(body)
+    found = [(m.start(), "GTEST_SKIP()") for m in CC_SKIP.finditer(body)]
+    found += [(m.start(), f"{m.group(1)}(), which may skip,")
+              for m in CC_CALL.finditer(body) if m.group(1) in may]
+    return min(found) if found else None
+
+
+def _cpp_may_skip(units):
+    """{names} of the functions of `units` ([{name: [body]}], read with
+    guarded lines kept) whose body has a GTEST_SKIP, or calls such a
+    function, anywhere, to a fixed point."""
+    may = set()
+    changed = True
+    while changed:
+        changed = False
+        for functions in units:
+            for name, bodies in functions.items():
+                if name not in may and any(_may_skip(body, may)
+                                           for body in bodies):
+                    may.add(name)
+                    changed = True
+    return may
+
+
+def _cpp_classes(text):
+    """[(class, [base], [SetUp body])] of the classes `text` defines."""
+    classes = []
+    for match in CC_CLASS.finditer(text):
+        body = text[match.end():_block_end(text, match.end()) - 1]
+        classes.append((match.group(1), re.findall(
+            r"(\w+)\s*(?:<[^>]*>)?\s*(?:,|$)", match.group(2) or ""),
+            [body[set_up.end():_block_end(body, set_up.end()) - 1]
+             for set_up in CC_SET_UP.finditer(body)]))
+    return classes
+
+
+def _fixtures(classes, skipping):
+    """{fixture: why} of `classes` (_cpp_classes') whose SetUp (or
+    SetUpTestSuite) `skipping(body)` holds for, or that derive from one
+    that does: every TEST_F of theirs takes it."""
+    bases, found = {}, {}
+    for name, parents, set_ups in classes:
+        bases.setdefault(name, []).extend(parents)
+        if any(skipping(body) for body in set_ups):
+            found.setdefault(name, f"fixture {name}'s SetUp")
+    changed = True
+    while changed:
+        changed = False
+        for name, parents in bases.items():
+            parent = next((p for p in parents if p in found), None)
+            if name not in found and parent:
+                found[name] = found[parent]
+                changed = True
+    return found
+
+
+def _cpp_file(raw, host):
+    """What the analysis reads of one C++ file compiled on `host`, its
+    comments and strings stripped: the lines compiled there (`sure`), and
+    those with the guarded ones (`maybe`), the functions of each, the
+    classes of `maybe`, and its quoted `#include`s outside dead lines, each
+    with its line's state."""
+    stripped = _strip_cpp_comments_and_strings(raw)
+    states = _host_lines(stripped.split("\n"), host)
+    unit = {"includes": []}
+    for raw_line, line, state in zip(raw.split("\n"), stripped.split("\n"),
+                                     states):
+        include = CC_INCLUDE.match(raw_line)
+        # The stripped line keeps the directive unless it is commented.
+        if include and state != DEAD and "include" in line:
+            unit["includes"].append((include.group(1), state))
+    for key, keep in (("sure", (CODE,)), ("maybe", (CODE, GUARDED))):
+        unit[key] = _project(stripped, states, keep)
+        unit[f"{key}_functions"] = _cpp_functions(unit[key])
+    unit["maybe_classes"] = _cpp_classes(unit["maybe"])
+    return unit
+
+
+def _cpp_units(text, path, sources, host):
+    """[_cpp_file] of the test file `text` and of each file its quoted
+    `#include`s reach (Sources.include) on `host`, the test file first. A
+    file reached only through a guarded include has no sure part."""
+    units, seen = [], set()
+
+    def visit(file_path, unit, certain):
+        units.append(unit if certain else dict(
+            unit, sure=" " * len(unit["sure"]), sure_functions={}))
+        if sources is None or file_path is None:
+            return
+        for name, state in unit["includes"]:
+            target = sources.include(file_path, name)
+            if target and target not in seen:
+                seen.add(target)
+                included = sources.cpp(target, host)
+                if included is not None:
+                    visit(target, included, certain and state == CODE)
+
+    if path is not None:
+        seen.add(os.path.realpath(path))
+    visit(path, _cpp_file(text, host), True)
+    return units
+
+
+def _host_cases(units):
+    """({test name: why}, {guarded test names}) of the test file, the first
+    of `units` (_cpp_units' for one host). Listed: each test compiled
+    there that asserts (_cpp_skips_and_asserts) and is neither disabled
+    (DISABLED_) nor always skipped (its body takes a GTEST_SKIP, or calls a
+    function that does, in a statement that runs whenever the body runs, or
+    its fixture's SetUp does, a guarded line read as compiled); why is ""
+    when nothing in it may skip, else the first statement that may (a
+    GTEST_SKIP, or a call of a function with one, under a condition or a
+    loop), or its fixture's SetUp that may. A name listed with "" once is
+    present.
+    Guarded: the tests compiled there only under a condition the lint
+    cannot decide."""
+    _, asserts = _cpp_skips_and_asserts(
+        [unit["sure_functions"] for unit in units])
+    # A skip on a guarded line is read as compiled: always taken when its
+    # statement runs whenever the body does.
+    skips, _ = _cpp_skips_and_asserts(
+        [unit["maybe_functions"] for unit in units])
+    may = _cpp_may_skip([unit["maybe_functions"] for unit in units])
+    classes = [c for unit in units for c in unit["maybe_classes"]]
+    skipped = _fixtures(classes, lambda body: _skips(body, skips))
+    may_fixtures = _fixtures(classes,
+                             lambda body: _may_skip(body, may) is not None)
+    sure, maybe = units[0]["sure"], units[0]["maybe"]
+    cases = {}
+    for match in CC_TEST.finditer(sure):
+        suite, name = match.group(1), match.group(2)
+        body = sure[match.end():_block_end(sure, match.end()) - 1]
+        compiled = maybe[match.end():_block_end(maybe, match.end()) - 1]
+        if (suite.startswith("DISABLED_") or name.startswith("DISABLED_")
+                or suite in skipped or _skips(compiled, skips)
+                or not _asserts(body, asserts)):
+            continue
+        skip = _may_skip(compiled, may)
+        why = ""
+        if skip:
+            line = maybe.count("\n", 0, match.end() + skip[0]) + 1
+            why = f"{skip[1]} on line {line} is conditional"
+        elif suite in may_fixtures:
+            why = f"{may_fixtures[suite]} may skip"
+        if cases.get(name) != "":
+            cases[name] = why
+    guarded = {match.group(2) for match in CC_TEST.finditer(maybe)
+               if not sure[match.start():match.end()].strip()}
+    return cases, guarded
+
+
+def _cpp_cases(text, path=None, sources=None):
+    """{test name: (status, why)} of the C++ tests `text` defines, read on
+    each of HOSTS (_host_cases): "present" when on every host a test of
+    that name runs and nothing in it may skip; "may skip", with why, when
+    on every host one runs but may skip at run time; "missing", with why,
+    when on some host none runs: none is compiled there, or only under a
+    condition the lint cannot decide. A test that never runs is not
+    listed. `path` and `sources` (Sources) let it follow includes."""
+    found, guarded = {}, {}
+    for host in HOSTS:
+        found[host], guarded[host] = _host_cases(
+            _cpp_units(text, path, sources, host))
+    cases = {}
+    for name in set().union(*found.values(), *guarded.values()):
+        absent = [host for host in HOSTS if name not in found[host]]
+        if absent:
+            cases[name] = ("missing", "; ".join(
+                f"compiled on {host} only under a preprocessor condition "
+                f"the lint cannot decide" if name in guarded[host] else
+                f"none runs on {host}" for host in absent))
+            continue
+        why = next((found[host][name] for host in HOSTS
+                    if found[host][name]), "")
+        cases[name] = ("may skip", why) if why else ("present", "")
+    return cases
+
+
+def _cpp_test_names(text, path=None, sources=None):
+    """The C++ tests of `text` that run on every host (_cpp_cases), whether
+    or not they may skip at run time."""
+    return {name for name, (status, _) in _cpp_cases(
+        text, path, sources).items() if status != "missing"}
+
+
+def _py_literal_truth(node):
+    """`assert True`, `assertTrue(1)`, `assertFalse(False)`: an assertion
+    of a constant, which cannot fail."""
+    if isinstance(node, ast.Assert):
+        return isinstance(node.test, ast.Constant) and bool(node.test.value)
+    if not isinstance(node, ast.Call) or callee(node) not in (
+            "assertTrue", "assertFalse"):
+        return False
+    args = node.args
+    return (len(args) == 1 and isinstance(args[0], ast.Constant)
+            and bool(args[0].value) == (callee(node) == "assertTrue"))
+
+
+def _py_live(fn):
+    """Nodes of `fn` that run: its statements before its first top-level
+    return, outside nested functions and classes."""
+    for stmt in fn.body:
+        if isinstance(stmt, ast.Return):
+            break
+        yield stmt
+        if not isinstance(stmt, (*FUNCTION, ast.ClassDef)):
+            yield from own_nodes(stmt)
+
+
+def _dotted(node):
+    """`a.b.c` for a chain of names and attributes, else None."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _dotted(node.value)
+        return base and f"{base}.{node.attr}"
+    return None
+
+
+def _py_imports(tree, path, sources):
+    """({local name: (module file, function name)}, {local or dotted name:
+    module file}) of the module-level imports of `tree` (the file at
+    `path`) that Sources.module resolves: `from m import f [as g]`, `from p
+    import m [as n]` (a module), `import m [as n]`."""
+    functions, modules = {}, {}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                found = sources.module(path, alias.name)
+                if found:
+                    modules[alias.asname or alias.name] = found
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                local = alias.asname or alias.name
+                base = f"{node.module}." if node.module else ""
+                found = sources.module(path, base + alias.name, node.level)
+                if found:
+                    modules[local] = found
+                elif (found := sources.module(path, node.module or "",
+                                              node.level)):
+                    functions[local] = (found, alias.name)
+    return functions, modules
+
+
+def _py_analysis(tree, path=None, sources=None):
+    """(functions, skips, asserts, outside) of a parsed Python file: its
+    {name: [def]}, the names that skip (a skip call or `raise SkipTest`
+    among the statements that run, or a call of a function that skips)
+    and that assert (an assert statement or assertion call, not of a
+    literal truth, or a call of a function that asserts), by name in the
+    file and through the module-level imports Sources resolves (in a file
+    at `path`), to a fixed point; `outside(call)` is (asserts, skips) of
+    the imported function a call names, (False, False) for any other. A
+    name the file defines is the file's, never an import's."""
+    functions = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions.setdefault(node.name, []).append(node)
+    imported, modules = (_py_imports(tree, path, sources)
+                         if sources is not None and path is not None
+                         else ({}, {}))
+
+    def outside(call):
+        name = _dotted(call.func)
+        if not name or name in functions:
+            return False, False
+        target = imported.get(name)
+        if target is None and "." in name:
+            prefix, attribute = name.rsplit(".", 1)
+            target = prefix in modules and (modules[prefix], attribute)
+        if not target:
+            return False, False
+        asserting, skipping = sources.summary(target[0])
+        return target[1] in asserting, target[1] in skipping
+
+    skips, asserts = set(), set()
+
+    def skipping(fn):
+        return any(_is_skip_node(n) or (isinstance(n, ast.Call) and (
+            callee(n) in skips or outside(n)[1])) for n in _py_live(fn))
+
+    def asserting(fn):
+        return any(not _py_literal_truth(n) and (isinstance(n, ast.Assert) or (
+            isinstance(n, ast.Call) and (
+                PY_ASSERTION_CALL.match(callee(n) or "")
+                or callee(n) in asserts or outside(n)[0])))
+            for n in _py_live(fn))
+
+    changed = True
+    while changed:
+        changed = False
+        for name, fns in functions.items():
+            if name not in skips and any(skipping(fn) for fn in fns):
+                skips.add(name)
+                changed = True
+            if name not in asserts and any(asserting(fn) for fn in fns):
+                asserts.add(name)
+                changed = True
+    return functions, skips, asserts, outside, skipping, asserting
+
+
+def _python_test_names(text, path=None, sources=None):
+    """The Python `test_*` functions and methods `text` defines that assert
+    something and are not skipped. A test asserts when the part of it that
+    runs (up to a `return` among its own statements) holds an assert
+    statement, an assertion call (PY_ASSERTION_CALL) or a call of a function
+    that asserts: one of the file, by name, or one a module-level import
+    names (`from m import f`, `m.f` after `import m`) that Sources finds,
+    to a fixed point (_py_analysis). It is skipped by a skip decorator on
+    it or its class, a skip call or `raise SkipTest` in it or in such a
+    function it calls, or in its class's setUp or setUpClass. A def inside
+    a docstring is no test."""
+    text = text.removeprefix("﻿")
     try:
         tree = ast.parse(text)
     except SyntaxError as error:
         raise MatrixError(f"cannot parse the file: {error}") from error
+    _, skips, _, outside, skipping, asserting = _py_analysis(
+        tree, path, sources)
     names = set()
 
     def is_skipped_scope(node):
         return any(callee(d) in SKIPS for d in getattr(node, "decorator_list", ()))
 
+    def set_up_skips(cls):
+        return any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   and s.name in ("setUp", "setUpClass") and skipping(s)
+                   for s in cls.body)
+
     def has_skip_call(fn):
-        return any(_is_skip_node(n) for n in own_nodes(fn))
+        return any(_is_skip_node(n) or (isinstance(n, ast.Call) and (
+            callee(n) in skips or outside(n)[1])) for n in own_nodes(fn))
 
     def collect(body, class_skipped=False):
         for stmt in body:
             if isinstance(stmt, ast.ClassDef):
-                collect(stmt.body, class_skipped or is_skipped_scope(stmt))
+                collect(stmt.body, class_skipped or is_skipped_scope(stmt)
+                        or set_up_skips(stmt))
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if not stmt.name.startswith("test_"):
                     continue
                 if class_skipped or is_skipped_scope(stmt) or has_skip_call(stmt):
                     continue
-                names.add(stmt.name)
+                if asserting(stmt):
+                    names.add(stmt.name)
 
     collect(tree.body)
     return names
+
+
+class Sources:
+    """The files a test reaches outside itself, read from `workspace`: the
+    headers its quoted `#include`s name and the modules its imports name.
+    A name resolves to the first existing file among: (an include) the
+    including file's directory; then the root of the Bazel repository the
+    file is in (_repository_root) and the workspace. A file outside the
+    workspace, or none, resolves to None and is not followed."""
+
+    def __init__(self, workspace):
+        self.workspace = os.path.realpath(workspace)
+        self.texts, self.summaries, self.units = {}, {}, {}
+
+    def text(self, path):
+        if path not in self.texts:
+            try:
+                self.texts[path] = read(path)
+            except (OSError, UnicodeDecodeError):
+                self.texts[path] = None
+        return self.texts[path]
+
+    def cpp(self, path, host):
+        """_cpp_file of the C++ file `path` on `host`, or None."""
+        if (path, host) not in self.units:
+            text = self.text(path)
+            self.units[path, host] = (None if text is None else
+                                      _cpp_file(text, host))
+        return self.units[path, host]
+
+    def _first(self, candidates):
+        for candidate in candidates:
+            real = os.path.realpath(candidate)
+            if os.path.isfile(real) and os.path.commonpath(
+                    [self.workspace, real]) == self.workspace:
+                return real
+        return None
+
+    def _roots(self, path):
+        path = os.path.realpath(path)
+        return [_repository_root(self.workspace, path), self.workspace]
+
+    def include(self, includer, name):
+        """The file `#include "name"` in `includer` reads, or None."""
+        if os.path.isabs(name):
+            return None
+        return self._first(
+            os.path.join(root, name) for root in
+            [os.path.dirname(os.path.realpath(includer))]
+            + self._roots(includer))
+
+    def module(self, importer, dotted, level=0):
+        """The file of module `dotted` (relative `level` dots up) imported
+        by `importer`, or None."""
+        parts = dotted.split(".") if dotted else []
+        if level:
+            base = os.path.dirname(os.path.realpath(importer))
+            for _ in range(level - 1):
+                base = os.path.dirname(base)
+            bases = [base]
+        else:
+            bases = self._roots(importer)
+        if not parts and not level:
+            return None
+        return self._first(
+            candidate for base in bases for candidate in (
+                os.path.join(base, *parts) + ".py",
+                os.path.join(base, *parts, "__init__.py")))
+
+    def summary(self, path):
+        """({functions that assert}, {functions that skip}) among the
+        module-level functions of the Python file `path` (_py_analysis);
+        empty for a file that cannot be read or parsed, or while it is
+        being read (an import cycle)."""
+        if path not in self.summaries:
+            self.summaries[path] = (set(), set())
+            text = self.text(path)
+            try:
+                tree = ast.parse((text or "").removeprefix("﻿"))
+            except SyntaxError:
+                return self.summaries[path]
+            _, skips, asserts, _, _, _ = _py_analysis(tree, path, self)
+            top = {node.name for node in tree.body if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            self.summaries[path] = (asserts & top, skips & top)
+        return self.summaries[path]
+
+
+CC_USING_NAMESPACE = re.compile(r"\busing\s+namespace\s+(?:::)?talos"
+                                r"(?:\s*::\s*mechanisms)?\s*;")
+CC_USING_DECLARATION = re.compile(
+    rf"\busing\s+(?:::)?talos\s*::\s*(?:mechanisms\s*::\s*)?"
+    rf"(?:{ACTUATORS}|{MECHANISMS})\s*;")
+CC_NAMESPACE_ALIAS = re.compile(r"\bnamespace\s+(\w+)\s*=\s*(?:::)?talos"
+                                r"(?:\s*::\s*mechanisms)?\s*;")
 
 
 def infer_role(sources):
@@ -314,6 +1028,16 @@ def infer_role(sources):
     sources = [text.removeprefix("\ufeff") for text in sources]
     if any(p.search(text) for p in ACTUATOR for text in sources):
         return "actuator"
+    for text in sources:
+        # C++ that names the device without `talos::` in front.
+        if CC_USING_DECLARATION.search(text) or (
+                CC_USING_NAMESPACE.search(text) and
+                re.search(rf"\b(?:{ACTUATORS}|{MECHANISMS})\b", text)):
+            return "actuator"
+        for alias in CC_NAMESPACE_ALIAS.findall(text):
+            if re.search(rf"\b{re.escape(alias)}\s*::\s*(?:mechanisms\s*::\s*)?"
+                         rf"(?:{ACTUATORS}|{MECHANISMS})\b", text):
+                return "actuator"
     for text in sources:
         for alias in TALOS_IMPORT_ALIAS.findall(text):
             if re.search(
@@ -460,9 +1184,10 @@ def scenario_steps(text):
     return steps, unread
 
 
-def parity_claims(text, role, sibling):
+def parity_claims(text, role, sibling, path=None, sources=None):
     """{case: detail} from a Python test's `matrix: parity` comments, each
-    checked; `sibling(name)` is the text of a file beside the test, or None.
+    checked; `sibling(name)` is the text of a file beside the test, or None;
+    `path` and `sources` let the C++ file's includes be followed.
     Raises MatrixError naming the case of a claim that does not hold."""
     claims = {}
     steps_run = unread = None
@@ -493,7 +1218,8 @@ def parity_claims(text, role, sibling):
             raise MatrixError(f"matrix: parity {case}: no C++ test file "
                               f"{cc_file}")
         name = CASES[role][case]
-        if name not in _cpp_test_names(cc_text):
+        cc_path = path and os.path.join(os.path.dirname(path), cc_file)
+        if name not in _cpp_test_names(cc_text, cc_path, sources):
             raise MatrixError(f"matrix: parity {case}: {cc_file} has no "
                               f"test {name}")
         for step in steps:
@@ -507,15 +1233,26 @@ def parity_claims(text, role, sibling):
             for case, (test, steps) in claims.items()}
 
 
-def check(text, lang, role, sibling=lambda name: None):
+def check(text, lang, role, sibling=lambda name: None, path=None,
+          sources=None):
     """(role, {case: (status, detail)}) for one test file's text, `role`
-    being the package's inferred role: status is "present", "n/a", "parity"
-    or "missing"; detail is the case's name in `lang`, the n/a reason or
-    the parity claim. `sibling(name)` reads a file beside the test (None
-    when there is none), for a parity claim's C++ test. Raises MatrixError
-    for a role override or a parity claim the rules refuse."""
+    being the package's inferred role: status is "present", "may skip"
+    (a case of MAY_SKIP whose test runs but may skip at run time), "n/a",
+    "parity" or "missing"; detail is the case's name in `lang` (with why it
+    may skip, or why it is missing when a test of that name exists), the
+    n/a reason or the parity claim. `sibling(name)` reads a file beside the
+    test (None when there is none), for a parity claim's C++ test; `path`,
+    the test file's, and `sources` (Sources) let helpers in the files it
+    includes or imports be followed. Raises MatrixError for a role override
+    or a parity claim the rules refuse."""
     text = text.removeprefix("\ufeff")
-    names = _python_test_names(text) if lang == "py" else _cpp_test_names(text)
+    if lang == "py":
+        cases = {name: ("present", "")
+                 for name in _python_test_names(text, path, sources)}
+    else:
+        cases = _cpp_cases(text, path, sources)
+    names = {name for name, (status, _) in cases.items()
+             if status != "missing"}
     for match in ROLE.finditer(text):
         override, why = match.group(1), reason(match.group(2))
         if override not in CASES:
@@ -538,12 +1275,17 @@ def check(text, lang, role, sibling=lambda name: None):
     if lang == "py":
         for case, why in PYTHON_EXEMPT.items():
             not_applicable.setdefault(case, why)
-        parity = parity_claims(text, role, sibling)
+        parity = parity_claims(text, role, sibling, path, sources)
     result = {}
     for case, name in CASES[role].items():
         name = f"test_{snake(name)}" if lang == "py" else name
-        if name in names:
+        status, why = cases.get(name, ("missing", ""))
+        if status == "may skip":
+            why = f"may skip at run time: {why}"
+        if status == "present":
             result[case] = ("present", name)
+        elif status == "may skip" and case in MAY_SKIP:
+            result[case] = ("may skip", f"{name} ({why})")
         elif case in parity:
             result[case] = ("parity", parity[case])
         elif not_applicable.get(case):
@@ -551,7 +1293,7 @@ def check(text, lang, role, sibling=lambda name: None):
         elif case in not_applicable:
             result[case] = ("missing", f"{name} (n/a without a reason)")
         else:
-            result[case] = ("missing", name)
+            result[case] = ("missing", f"{name} ({why})" if why else name)
     return role, result
 
 
@@ -653,15 +1395,184 @@ def node_packages(workspace, root):
     return found
 
 
-def targets(workspace, paths):
-    """[(test file, or a node package without one, its inferred role)]; a
-    package of testonly nodes (is_fixture) is listed with FIXTURE."""
+# Subsystem sections that give a node an output (ARCHITECTURE.md "The tick":
+# a subsystem owning a motor, digital output or PWM output).
+OUTPUT_SECTIONS = ("motors", "digital_outputs", "pwm_outputs")
+CONFIG_LABEL = re.compile(r"(@talos)?//([\w./+-]*)(?::[\w./+-]+)?")
+REPOSITORY_MARKERS = ("MODULE.bazel", "REPO.bazel", "WORKSPACE",
+                      "WORKSPACE.bazel")
+# Includes and defaults deeper than this are a cycle or a mistake the
+# config loader refuses; the lint stops reading there.
+CONFIG_DEPTH = 8
+
+
+def _owns_outputs(table):
+    return isinstance(table, dict) and any(
+        isinstance(table.get(key), dict) and table[key]
+        for key in OUTPUT_SECTIONS)
+
+
+class _Configs:
+    """Reads TOML files once each; unreadable ones read as None."""
+
+    def __init__(self):
+        self.docs = {}
+
+    def load(self, path):
+        path = os.path.normpath(path)
+        if path not in self.docs:
+            try:
+                with open(path, "rb") as f:
+                    self.docs[path] = tomllib.load(f)
+            except (OSError, ValueError):
+                self.docs[path] = None
+        return self.docs[path]
+
+    def _own(self, path):
+        """(node or None, owns an output) of one subsystem file alone: its
+        `node` in its [subsystem] header or at its top level (config load
+        refuses both), and an output section in either."""
+        doc = self.load(path)
+        if not isinstance(doc, dict):
+            return None, False
+        header = doc.get("subsystem")
+        header = header if isinstance(header, dict) else {}
+        node = next((value for value in (header.get("node"), doc.get("node"))
+                     if isinstance(value, str)), None)
+        return node, _owns_outputs(doc) or _owns_outputs(header)
+
+    def subsystem_file(self, path, defaults=None):
+        """(node or None, owns an output) of a subsystem file merged over
+        its defaults file as config load merges them
+        (talOS/configuration/config_parser.cc): `defaults` (a
+        `[[subsystems]]` entry's) or else the file's `[subsystem] defaults`,
+        whose own defaults config load refuses; the file's node wins over
+        the defaults file's, and an output in either counts."""
+        node, owns = self._own(path)
+        doc = self.load(path)
+        header = doc.get("subsystem") if isinstance(doc, dict) else None
+        if defaults is None and isinstance(header, dict) and isinstance(
+                header.get("defaults"), str):
+            defaults = os.path.join(os.path.dirname(path), header["defaults"])
+        if defaults is not None:
+            base_node, base_owns = self._own(defaults)
+            node = node or base_node
+            owns = owns or base_owns
+        return node, owns
+
+    def robot_config(self, path, depth=0):
+        """{name: (node or None, owns an output)} of the subsystems a robot
+        config declares, after its `include`s, an entry overriding the
+        included entry of its name field by field."""
+        doc = self.load(path)
+        entries = {}
+        if not isinstance(doc, dict) or depth > CONFIG_DEPTH:
+            return entries
+        here = os.path.dirname(path)
+        includes = doc.get("include")
+        for include in ([includes] if isinstance(includes, str) else
+                        includes if isinstance(includes, list) else []):
+            if isinstance(include, str):
+                entries.update(self.robot_config(os.path.join(here, include),
+                                                 depth + 1))
+        subsystems = doc.get("subsystems")
+        if isinstance(subsystems, dict):  # [subsystems.<name>] tables
+            subsystems = [dict(table, name=name)
+                          for name, table in subsystems.items()
+                          if isinstance(table, dict)]
+        for entry in subsystems if isinstance(subsystems, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            node, owns = entries.get(entry.get("name"), (None, False))
+            defaults = entry.get("defaults")
+            if isinstance(entry.get("path"), str):
+                node, owns = self.subsystem_file(
+                    os.path.join(here, entry["path"]),
+                    os.path.join(here, defaults)
+                    if isinstance(defaults, str) else None)
+            owns = owns or _owns_outputs(entry)
+            if isinstance(entry.get("node"), str):
+                node = entry["node"]
+            entries[entry.get("name")] = (node, owns)
+        return entries
+
+
+def _repository_root(workspace, path):
+    """The root of the Bazel repository `path` is in: the nearest directory
+    up to `workspace` holding a MODULE.bazel (or REPO.bazel, WORKSPACE)."""
+    directory = os.path.dirname(path)
+    while (os.path.commonpath([workspace, directory]) == workspace and
+           directory != workspace):
+        if any(os.path.isfile(os.path.join(directory, marker))
+               for marker in REPOSITORY_MARKERS):
+            return directory
+        directory = os.path.dirname(directory)
+    return workspace
+
+
+def output_owners(workspace, files=()):
+    """{real path of a node package: True} for every package a subsystem
+    in a TOML config (`files` when given, else every `.toml` under
+    `workspace`) runs with a motor, digital output or PWM output: in a
+    subsystem file merged over its defaults file (`subsystem_file`: the node
+    and the outputs may each come from either), a `[subsystems.<name>]`
+    table, or a `[[subsystems]]` entry (its `path`, `defaults` and `node`,
+    after the config's `include`s). A label names a package of the
+    config's own Bazel repository, or with `@talos//` of `workspace`."""
+    workspace = os.path.abspath(workspace)
+    if files:
+        tomls = [os.path.join(workspace, f) for f in files
+                 if f.endswith(".toml")]
+    else:
+        tomls = []
+        for directory, dirs, names in os.walk(workspace):
+            dirs[:] = [d for d in dirs if not d.startswith((".", "bazel-"))
+                       and d not in ("node_modules", "third_party")]
+            tomls += [os.path.join(directory, f) for f in names
+                      if f.endswith(".toml")]
+    configs = _Configs()
+    owners = {}
+    for path in tomls:
+        found = [configs.subsystem_file(path)]
+        found += configs.robot_config(path).values()
+        for node, owns in found:
+            match = CONFIG_LABEL.fullmatch(node or "")
+            if not owns or not match:
+                continue
+            root = (workspace if match.group(1) else
+                    _repository_root(workspace, path))
+            owners[os.path.realpath(os.path.join(root, match.group(2)))] = True
+    return owners
+
+
+def config_role(role, package, owners):
+    """The stricter of the sources' `role` and the config's: a package a
+    config runs with an output is an actuator. A fixture stays one, and so
+    does a hosted Python package, which the C++ package it wraps answers
+    for."""
+    if role in (FIXTURE, "hosted"):
+        return role
+    return "actuator" if owners.get(os.path.realpath(package)) else role
+
+
+def default_roots(files):
+    """The roots checked when no PATH is given: NON_ROBOT_ROOTS and the
+    in-tree robots among the tracked `files`."""
+    return NON_ROBOT_ROOTS + check_layers.robot_roots(files)
+
+
+def targets(workspace, paths, files=()):
+    """[(test file, or a node package without one, its inferred role)] for
+    `paths`, or with none for default_roots(files); a package of testonly
+    nodes (is_fixture) is listed with FIXTURE."""
     found, seen = [], set()
-    for path in paths or DEFAULT_ROOTS:
+    owners = output_owners(workspace, files)
+    for path in paths or default_roots(files):
         full = os.path.join(workspace, path)
         if os.path.isfile(full):
-            found.append((full, infer_role(
-                package_sources(os.path.dirname(full)))))
+            package = os.path.dirname(full)
+            found.append((full, config_role(
+                infer_role(package_sources(package)), package, owners)))
         elif os.path.isdir(full):
             for package in node_packages(workspace, full):
                 key = os.path.realpath(package)
@@ -671,7 +1582,8 @@ def targets(workspace, paths):
                 if is_fixture(package):
                     found.append((package, FIXTURE))
                     continue
-                role = infer_role(package_sources(package))
+                role = config_role(infer_role(package_sources(package)),
+                                   package, owners)
                 # A test in another language than the package's nodes (a
                 # Python test of a C++ node's binding) is not a node test.
                 languages = node_languages(package)
@@ -714,7 +1626,14 @@ def main(argv):
     args = parser.parse_args(argv)
     workspace = os.environ.get("BUILD_WORKSPACE_DIRECTORY", os.getcwd())
     try:
-        found = targets(workspace, args.paths)
+        files = []
+        if not args.paths:
+            os.chdir(workspace)
+            files = check_layers.tracked_files()
+        found = targets(workspace, args.paths, files)
+    except RuntimeError as error:  # git ls-files failed or listed nothing
+        print(f"check_node_matrix: {error}", file=sys.stderr)
+        return 2
     except FileNotFoundError as missing:
         print(f"check_node_matrix: no such file or directory: {missing}",
               file=sys.stderr)
@@ -737,6 +1656,7 @@ def main(argv):
             return 2
     failed = False
     missing, checked = set(), set()
+    sources = Sources(workspace)
     for path, role in found:
         shown = os.path.relpath(path, workspace)
         checked.add(shown)
@@ -751,7 +1671,7 @@ def main(argv):
         else:
             try:
                 role, result = check(read(path), language(path), role,
-                                     beside(path))
+                                     beside(path), path, sources)
             except MatrixError as error:
                 failed = True
                 print(f"{shown}  [{role}]  {error}")
@@ -760,6 +1680,8 @@ def main(argv):
                          for case, (status, _) in result.items())
         print(f"{shown}  [{role}]  {cells}")
         for case, (status, detail) in result.items():
+            if status == "may skip":
+                print(f"  case {case}: {detail}")
             if status != "missing":
                 continue
             missing.add((shown, case))

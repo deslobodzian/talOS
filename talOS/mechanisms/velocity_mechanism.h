@@ -27,7 +27,15 @@
 // sends neutral (the motor coasts or brakes as its `brake` config says), and
 // a request whose tick ended without update() is dropped. Call set_goal() only
 // with a live talos::Target. spin_down_rps2 limits how fast a *live* goal
-// winds down; losing the goal is neutral at once.
+// winds down; losing the goal is neutral at once, and the first goal after a
+// tick that drove nothing, or more than two node periods after the last
+// driving tick (a stalled node, which the bridge's owner timeout may have
+// sent neutral), winds down from the measured velocity if that
+// sample is finite and at most ReadinessAgeBound old at the tick (its
+// Motor::velocity_age plus HardwareLink::age); otherwise that tick drives
+// nothing (neutral) and the next tries again. After such a gap the tick
+// steps one node period's worth toward the goal from the measured velocity,
+// so a node whose ticks are persistently that far apart still winds down.
 
 #include <cstdint>
 #include <optional>
@@ -42,7 +50,7 @@
 namespace talos::mechanisms {
 
 enum class VelocityPhase : std::uint8_t {
-  kStopped,     // no goal this tick (neutral)
+  kStopped,     // drove nothing this tick (neutral)
   kSpinningUp,  // driving, not at speed
   kAtSpeed,     // see at_speed()
 };
@@ -68,7 +76,10 @@ class VelocityMechanism {
   // Entered after at_speed_entry_tick_count consecutive ticks within
   // at_speed_entry_rps of the clamped goal; kept while within the exit band,
   // max(at_speed_entry_rps, at_speed_exit_frac * |goal|); lost when the
-  // error leaves it, the asked goal changes, or the goal stops. A tick
+  // error leaves it, the clamped goal changes by more than
+  // kTargetEpsilonRps, the goal stops, or a driving tick comes more than two
+  // node periods after the last (a stalled node), which counts as the first
+  // entry tick again. A tick
   // counts only on a recent velocity sample: Motor::velocity_age(), read
   // from its State and so known without the bridge's clock mapping, at most
   // ReadinessAgeBound (four status periods). Any other sample, an unknown age
@@ -89,13 +100,21 @@ class VelocityMechanism {
   control::VelocityState state() const;
 
  private:
-  void readiness(double requested_rps);
+  void readiness(double requested_rps, bool after_gap);
   bool velocity_recent() const;
+  bool ramp_start_recent() const;
 
   Node* node_;
   std::string label_;  // "VelocityMechanism '<name>'", for errors
   Motor motor_;
+  const HardwareLink* link_;
   Duration velocity_age_bound_;  // ReadinessAgeBound of [robot] status_hz
+  Duration period_;              // the node's period: a restart's one step
+  // The longest gap since the last driving tick a spin-down ramp continues
+  // across: ObservationGap, two of the node's periods, at most the bridge's
+  // owner timeout (command_timeout_us / 2 for every actuator owner the
+  // config accepts, whose period_us is at most a quarter of it).
+  Duration ramp_gap_;
 
   double max_rps_{0};
   double entry_rps_{0};
@@ -117,7 +136,7 @@ class VelocityMechanism {
   double current_a_{0};
   double goal_rps_{0};
   double commanded_rps_{0};
-  double readiness_goal_rps_{0};  // the asked goal readiness counts toward
+  double readiness_goal_rps_{0};  // the clamped goal readiness counts toward
   int entry_ticks_{0};
   double last_commanded_rps_{0};
   std::optional<Time> last_drive_;  // when the last driving tick ran

@@ -252,17 +252,18 @@ Rules:
 
 - Use `node.now()` only. Never `steady_clock`, `time.time()` or sleeps. This is
   what makes `Sim` and replay match the robot. **[enforced:
-  `tools/lint_test_time.py` over the node packages under `bench/`, `examples/`
-  and `tools/scaffold_testdata/` and the framework nodes, `talOS/teleop` and
-  `talOS/telemetry`]**
+  `tools/lint_test_time.py` over the node packages under `bench/`, `examples/`,
+  `tools/scaffold_testdata/` and an in-tree robot's root (a top-level
+  directory holding `main_processor/configuration/robot.toml`) and the
+  framework nodes, `talOS/teleop` and `talOS/telemetry`]**
 - Estimators integrate on measurement sample times (`sample_time_ns`), never
   on arrival or publish time, and call wpimath's time-taking entry points
   (`UpdateWithTime`/`updateWithTime`), never `Update()`/`update()`, which read
   WPILib's own clock. **[review]**
 - No randomness in decisions. Telemetry stream ids are the one exception.
   **[enforced: `tools/lint_test_time.py` over the node packages under `bench/`,
-  `examples/` and `tools/scaffold_testdata/` and the framework nodes,
-  `talOS/teleop` and `talOS/telemetry`, with telemetry's construction-only
+  `examples/`, `tools/scaffold_testdata/` and an in-tree robot's root and the
+  framework nodes, `talOS/teleop` and `talOS/telemetry`, with telemetry's construction-only
   `RandomStreamId` (`std::random_device`) allowlisted in
   `tools/lint_test_time_allowlist.txt`]**
 - **Tune offline on recorded inputs.** A node's output is a function of its
@@ -299,7 +300,7 @@ Rules:
 | Rule | Budget | Status |
 |---|---|---|
 | `update()` p99 wall time | ≤ 10 % of `period_us` | **[enforced]** on representative bench, framework, and mechanism C++ nodes (`motor`, `swerve_module`, `teleop`, `telemetry`, and a composite `PositionMechanism`/`VelocityMechanism`/`RollerWithSensor` node): `//bench/main_processor:update_p99_perf_test` (`REQ-RT-07`, `perf` lane) measures `update()` + devices-flush entry-to-exit wall-clock p99 with `talos::event::steady_now()` and host qualification (`StallMeter`, failing distinctly as `[HOST_UNQUALIFIED]` on a stalled host); **[review]** for other nodes; the 10 % budget's end-to-end derivation remains open (`TODO.md` `SPEC-4`). Registry / Studio `max_latency` measures maximum dispatch-start lateness, not callback duration or p99. Benchmark clocks must not replace `node.now()` in control logic. |
-| Allocations, locks, file or socket I/O, logging, `print` in `update()` | none (allocate in the constructor, reuse members); one exception, inside talOS: a publish may send one 1-byte wake datagram to each reader armed on that topic, non-blocking, and connects that reader's endpoint on first use or when the reader's receiver changes ([data flow](DATA_FLOW.md#link-rates-and-endpoints)) | allocations [enforced: `talos::testing::AllocationProbe` (`//talOS/node:allocation_probe`) counts the loop thread's allocations over a window of steady-state ticks in the bench `motor` and `swerve_module`, `talOS/teleop`, `talOS/telemetry` and the examples' C++ node tests and the `talOS/mechanisms` blocks' tests, and over the bridge's `Tick()` on a live gateway link in `talOS/bridge/hardware_node_test.cc` (`//talOS/bridge:node_test`); macOS and glibc, skipped under sanitizers ([TESTING.md §7](TESTING.md#7-the-node-test-matrix))]; direct blocking I/O, logging, `print`, and locks in node packages [enforced: `tools/lint_test_time.py` `io` and `lock` kinds over the node packages under `bench/`, `examples/`, `tools/scaffold_testdata/`, `talOS/teleop`, and `talOS/telemetry`, with construction-only uses tracked in `tools/lint_test_time_allowlist.txt`]; indirect I/O or locks through helper libraries or unenumerated syscalls and Python allocations [review] |
+| Allocations, locks, file or socket I/O, logging, `print` in `update()` | none (allocate in the constructor, reuse members); one exception, inside talOS: a publish may send one 1-byte wake datagram to each reader armed on that topic, non-blocking, and connects that reader's endpoint on first use or when the reader's receiver changes ([data flow](DATA_FLOW.md#link-rates-and-endpoints)) | allocations [enforced: `talos::testing::AllocationProbe` (`//talOS/node:allocation_probe`) counts the loop thread's allocations over a window of steady-state ticks in the bench `motor` and `swerve_module`, `talOS/teleop`, `talOS/telemetry` and the examples' C++ node tests and the `talOS/mechanisms` blocks' tests, over the C ABI calls a binding's `update()` makes for an operator producer and its consumer (`//talOS/node_api:allocation_test`), and over the bridge's `Tick()` on a live gateway link in `talOS/bridge/hardware_node_test.cc` (`//talOS/bridge:node_test`); macOS and glibc, skipped under sanitizers ([TESTING.md §7](TESTING.md#7-the-node-test-matrix))]; direct blocking I/O, logging, `print`, and locks in node packages [enforced: `tools/lint_test_time.py` `io` and `lock` kinds over the node packages under `bench/`, `examples/`, `tools/scaffold_testdata/`, an in-tree robot's root, `talOS/teleop`, and `talOS/telemetry`, with construction-only uses tracked in `tools/lint_test_time_allowlist.txt`]; indirect I/O or locks through helper libraries or unenumerated syscalls and Python allocations [review] |
 | Python nodes | cost memory (≈ 30 MB) and add GC/interpreter jitter: a Python node whose own subsystem owns a motor, digital output or PWM output runs at `period_us` ≥ 20000, so hard 5 ms actuator loops belong in C++ (a `talos.cpp_node` counts as C++); 20 ms supervisory/estimator nodes monitor age and watchdog timeouts | the actuator period [enforced: the launcher's graph lint, `--describe-only` and `talos_graph_test` ([launcher](../talOS/launcher/README.md#python-actuator-periods))]; the rest [review] |
 | Hops on a control path | each timer-drained hop adds up to one consumer period; keep driver input → actuator to ≤ 2 node hops | [enforced: the launcher's graph lint warns on an operator producer → actuator owner path longer than two node hops ([NAMING.md](../talOS/NAMING.md#topics), `REQ-CONTRACT-09`, `REQ-RT-16`)]; producer → consumer is one hop (`Target` resolves lanes in the consumer) |
 | Per-tick work | O(devices), never O(history); bound every loop | [review] |
@@ -364,6 +365,11 @@ either). A module no BUILD or `.bzl` file of this repository loads is a
 root pin: it sets the lowest version the module graph may resolve for
 the dependencies that use it (Bzlmod picks the highest version any module
 asks for; only an override, such as `single_version_override`, fixes one).
+FlatBuffers ships generated code and runtime as one version, so the `flatc`
+Bazel builds is the `flatbuffers` `bazel_dep`'s version, the Python runtime
+`talOS/python/requirements.txt` pins is that version, and Studio's npm
+`flatbuffers` is an exact pin its lockfile resolves, equal to that version
+or to the recorded known pair (`//tools:flatbuffers_versions_test`).
 
 | Bazel module | For |
 |---|---|

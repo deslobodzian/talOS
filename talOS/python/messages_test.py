@@ -126,11 +126,14 @@ class CppBytesTest(unittest.TestCase):
         cls.golden = golden_bytes()
 
 
+    # REQ-CONTRACT-15: the codec talos._messages builds from the .bfbs
+    # schema encodes the bytes flatc C++ structs hold.
     def test_encoding_matches_cpp_byte_for_byte(self):
         for label, (cls, fields) in GOLDEN_VALUES.items():
             self.assertEqual(message_type(cls).encode(fields),
                              self.golden[label], label)
 
+    # REQ-CONTRACT-15: talos._messages decodes flatc C++ bytes to their values.
     def test_decoding_cpp_bytes_reads_the_values(self):
         for label, (cls, fields) in GOLDEN_VALUES.items():
             mtype = message_type(cls)

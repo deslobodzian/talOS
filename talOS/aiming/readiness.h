@@ -87,9 +87,13 @@ class ReadinessGate {
   explicit ReadinessGate(const ReadinessLimits& limits);
 
   // Call once per control tick. tick_index is the caller's own tick
-  // counter, increasing by one per tick it runs: a passing streak continues
-  // only from tick_index - 1, so ticks the caller skipped (disabled,
-  // paused, not solving) restart the settle count instead of counting.
+  // counter: a passing streak continues only from tick_index - 1, so a
+  // tick the caller ran without calling Update (disabled, not solving)
+  // restarts the settle count. The count is of ticks, not time: numbered by
+  // Node::tick(), a stall (the node paused, or one late tick) is one tick,
+  // and a streak continues across it; numbered from the clock (now() over
+  // the period), a stall skips numbers and restarts the count. See
+  // docs/NODE_DEVELOPMENT_GUIDE.md "Durations across a stall".
   Readiness Update(const ReadinessInput& input, std::uint64_t tick_index);
   // Forget the passing streak (e.g. on a new target).
   void Reset() { passing_tick_count_ = 0; }

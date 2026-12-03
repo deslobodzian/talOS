@@ -12,13 +12,16 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "RioLog.h"
@@ -45,18 +48,19 @@ class RecordingOutputs final : public talos::rio::WatchdogOutputs {
 
 // The poll period talOS/hardware/README.md "RoboRIO" states ("checks every
 // 5 ms"): the watchdog acts within it of a deadline passing, the margin
-// REQ-SAFE-25 holds the program to.
-// REQ-SAFE-25
+// the program is held to by REQ-SAFE-25.
 static_assert(LoopWatchdog::kPollPeriod == std::chrono::milliseconds{5});
 
-// Expiry plus one 5 ms period: the deadline Robot.cpp beats.
+// A deadline after a 100 ms command expiry. Robot.cpp beats the expiry plus
+// two loop periods (WatchdogDeadlineUs, RobotSafety.h); these tests need only
+// some deadline past the expiry.
 constexpr uint64_t kDeadlineAfterUs = 105'000;
 constexpr uint64_t kPeriodUs = 5'000;
 
 // A loop that beats every period with a command in force is never touched,
 // however long it runs; a missing beat is acted on only once its deadline
 // has passed.
-// REQ-SAFE-25
+// REQ-SAFE-25, REQ-OPS-24
 TEST(LoopWatchdog, ActsOnlyOnceTheLastArmedDeadlinePasses) {
   RecordingOutputs outputs;
   LoopWatchdog watchdog{outputs};
@@ -261,5 +265,123 @@ TEST(LoopWatchdog, StartReportsThePriorityTheKernelGaveTheThread) {
   watchdog.Stop();
 }
 #endif
+
+// The loop takes its SCHED_FIFO priority only strictly below the one the
+// watchdog thread holds: at the watchdog's priority or above it, or beside a
+// watchdog that holds none (0, refused), a loop that stopped sleeping would
+// keep the watchdog meant to neutralize it from running.
+// REQ-SAFE-25
+TEST(LoopWatchdog, TheLoopRunsRealtimeOnlyBelowTheWatchdog) {
+  constexpr int kLoop = 10;
+  struct Case {
+    int watchdog;
+    bool realtime;
+  };
+  for (const auto& c :
+       {Case{0, false}, Case{kLoop - 1, false}, Case{kLoop, false},
+        Case{kLoop + 1, true}, Case{30, true}}) {
+    SCOPED_TRACE(testing::Message()
+                 << "watchdog " << c.watchdog << ", loop " << kLoop);
+    EXPECT_EQ(talos::rio::LoopMayRunRealtime(c.watchdog, kLoop), c.realtime);
+  }
+}
+
+}  // namespace
+
+namespace talos::rio {
+
+// Stands in for the watchdog thread's realtime request and its read-back of
+// what the kernel then holds, which on the desktop never reach the kernel.
+class LoopWatchdogPriority : public ::testing::Test {
+ protected:
+  // `request` answers the thread's request for SCHED_FIFO at a priority (true
+  // when granted); `held` is the SCHED_FIFO priority the kernel then holds
+  // for it (0 for none).
+  static void SetPriorityCalls(LoopWatchdog& watchdog,
+                               std::function<bool(int)> request,
+                               std::function<int()> held) {
+    watchdog.request_priority_ = std::move(request);
+    watchdog.read_held_priority_ = std::move(held);
+  }
+};
+
+}  // namespace talos::rio
+
+namespace {
+
+using talos::rio::LoopWatchdogPriority;
+
+// Robot.cpp's loop priority (kLoopPriority), which only the RoboRIO build
+// defines, and the watchdog's (kWatchdogPriority).
+constexpr int kLoopPriority = 10;
+constexpr int kWatchdogPriority = 30;
+
+// The kernel refuses the watchdog thread its realtime priority (no
+// CAP_SYS_NICE, an RLIMIT_RTPRIO below it): the refusal is reported once,
+// stamped with the clock's time and naming the priority asked, and Start
+// returns with the watchdog holding no SCHED_FIFO priority, not the one it
+// asked for, which is what Robot.cpp hands LoopMayRunRealtime
+// (ScheduleLoopThread(watchdog_->held_priority())): the loop stays at the
+// default scheduling, where a loop that stopped sleeping cannot starve the
+// watchdog meant to neutralize it.
+// REQ-SAFE-25, REQ-OPS-24
+TEST_F(LoopWatchdogPriority, ARefusedPriorityIsReportedAndKeepsTheLoopDefault) {
+  constexpr uint64_t kNowUs = 7'000'000;
+  RecordingOutputs outputs;
+  LoopWatchdog watchdog{outputs};
+  std::vector<int> asked;  // the watchdog thread's, read after Stop joins it
+  SetPriorityCalls(
+      watchdog,
+      [&asked](int priority) {
+        asked.push_back(priority);
+        return false;
+      },
+      [] { return 0; });
+  watchdog.Start([] { return kNowUs; }, kWatchdogPriority);
+  const int held = watchdog.held_priority();
+  watchdog.Stop();  // delivers the queued report
+
+  EXPECT_EQ(asked, std::vector<int>{kWatchdogPriority});
+  EXPECT_EQ(held, 0) << "asked SCHED_FIFO " << kWatchdogPriority
+                     << ", refused; the kernel holds none";
+  EXPECT_FALSE(talos::rio::LoopMayRunRealtime(held, kLoopPriority))
+      << "watchdog holds " << held << ", loop " << kLoopPriority;
+  ASSERT_EQ(outputs.reports.size(), 1u);
+  const std::string& report = outputs.reports[0];
+  EXPECT_EQ(report.rfind(talos::rio::ConsoleTime(kNowUs), 0), 0u) << report;
+  EXPECT_NE(report.find("refused"), std::string::npos) << report;
+  EXPECT_NE(report.find(std::to_string(kWatchdogPriority)), std::string::npos)
+      << report;
+}
+
+// The kernel grants the watchdog thread its SCHED_FIFO priority: Start
+// returns only once that request is made and its outcome read back, so the
+// held_priority() Robot.cpp reads right after Start (ScheduleLoopThread) is
+// the granted priority, and the loop runs realtime below it (where it does
+// relative to that priority is TheLoopRunsRealtimeOnlyBelowTheWatchdog's);
+// nothing is reported.
+// REQ-SAFE-25
+TEST_F(LoopWatchdogPriority, AGrantedPriorityIsHeldWhenStartReturns) {
+  RecordingOutputs outputs;
+  LoopWatchdog watchdog{outputs};
+  std::atomic<int> requests{0};
+  SetPriorityCalls(
+      watchdog,
+      [&requests](int) {
+        requests.fetch_add(1);
+        return true;
+      },
+      [] { return kWatchdogPriority; });
+  watchdog.Start([] { return uint64_t{0}; }, kWatchdogPriority);
+  const int held = watchdog.held_priority();
+  const int requests_at_return = requests.load();
+  watchdog.Stop();
+
+  EXPECT_EQ(requests_at_return, 1) << "Start returned before the request";
+  EXPECT_EQ(held, kWatchdogPriority) << "held_priority() when Start returned";
+  EXPECT_TRUE(talos::rio::LoopMayRunRealtime(held, kLoopPriority))
+      << "watchdog holds " << held << ", loop " << kLoopPriority;
+  EXPECT_TRUE(outputs.reports.empty()) << outputs.reports[0];
+}
 
 }  // namespace

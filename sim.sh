@@ -340,10 +340,32 @@ descendants() {
 
 CLEANED=0
 cleanup() {
+  # Only sim.sh's own process cleans up. bash 5.3.0 to 5.3.11 can run this
+  # in a just-forked child (such as the `sleep 0.5 &` below) that a SIGTERM
+  # reaches before it has reset the copied traps; that copy would signal the
+  # launcher and then `wait` forever on a process that is not its child,
+  # leaving sim.sh blocked in `wait "$SLEEP_PID"` with INT and TERM ignored.
+  # Returning here lets the copy die of its signal. bash 3.2 (macOS's
+  # /bin/bash) has no BASHPID, and an environment variable of that name is an
+  # ordinary one there, so the check is skipped on bash before 4.
+  if [ "${BASH_VERSINFO[0]}" -ge 4 ] && [ "$BASHPID" != "$$" ]; then
+    return
+  fi
   [ "$CLEANED" = "1" ] && return
   CLEANED=1
-  trap - EXIT INT TERM
-  [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null
+  # A further SIGINT or SIGTERM (a second Ctrl-C, or GNU timeout's signal to
+  # the whole process group after its first to sim.sh) is ignored from here,
+  # so sim.sh always stops its launcher and returns only once it has ended
+  # its session. What cleanup starts inherits the ignore; nothing it starts
+  # needs a signal to end.
+  trap - EXIT
+  trap '' INT TERM
+  if [ -n "$SLEEP_PID" ]; then
+    # Reaped here, quietly: bash would otherwise report the killed sleep
+    # ("Terminated: 15") when it next collects a child.
+    kill "$SLEEP_PID" 2>/dev/null
+    wait "$SLEEP_PID" 2>/dev/null
+  fi
   echo ""
   echo "sim.sh: shutting down"
   # Reverse start order, so the node graph stops before the controller.
@@ -400,9 +422,18 @@ cleanup() {
   wait 2>/dev/null
   echo "sim.sh: session logs in $SESSION_DIR (launcher/RIO output in $LOG_DIR)"
 }
+# A stop signal: cleanup, then exit with status $1. It ignores the next
+# signal first, as cleanup does; one that arrived before that and runs this
+# again inside the first cleanup returns to it rather than exiting.
+on_stop() {
+  trap '' INT TERM
+  [ "$CLEANED" = "1" ] && return
+  cleanup
+  exit "$1"
+}
 trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
+trap 'on_stop 130' INT
+trap 'on_stop 143' TERM
 
 track() { PIDS="$PIDS $1"; NAMES="$NAMES $2"; }
 
@@ -587,5 +618,15 @@ fi
 
 say "running. Ctrl-C stops everything."
 # Wait on the launcher: when the node graph exits (--duration-s, or a fault),
-# the whole session is over and the trap tears down the rest.
+# the whole session is over and the trap tears down the rest. In sleeps of
+# 0.5 s, not one wait on the launcher: bash 3.2 (macOS's /bin/bash) runs the
+# trap of a SIGINT or SIGTERM that arrives just before a `wait` starts only
+# when that wait returns, which for the launcher is the end of the session.
+while kill -0 "$LAUNCHER_PID" 2>/dev/null; do
+  sleep 0.5 &
+  SLEEP_PID=$!
+  wait "$SLEEP_PID" 2>/dev/null
+  SLEEP_PID=""
+done
+# The launcher's exit status is this script's.
 wait "$LAUNCHER_PID" 2>/dev/null

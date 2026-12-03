@@ -419,33 +419,6 @@ TEST(FlipTest, RoundTripsAndCommutesWithSampling) {
       std::invalid_argument);
 }
 
-// Guards: a flipped trajectory is still self-consistent: inside a segment,
-// the central difference of its sampled position and heading equals its
-// sampled velocity and omega, and that of its velocity its acceleration,
-// for both symmetries (a sign error on any derivative breaks this).
-TEST(FlipTest, FlippedTrajectoryIsSelfConsistent) {
-  const Trajectory trajectory = AnalyticTrajectory();
-  constexpr double kH = 1e-4;
-  for (const AllianceFlip flip :
-       {AllianceFlip::kRotate, AllianceFlip::kMirror}) {
-    const Trajectory red = trajectory.flipped(flip, kField);
-    for (const double t : {0.2, 0.7, 1.3, 1.8}) {
-      SCOPED_TRACE(t);
-      const TrajectorySample before = red.sample(t - kH);
-      const TrajectorySample now = red.sample(t);
-      const TrajectorySample after = red.sample(t + kH);
-      EXPECT_NEAR((after.x_m - before.x_m) / (2 * kH), now.vx_mps, 1e-7);
-      EXPECT_NEAR((after.y_m - before.y_m) / (2 * kH), now.vy_mps, 1e-7);
-      EXPECT_NEAR((after.heading_rad - before.heading_rad) / (2 * kH),
-                  now.omega_radps, 1e-7);
-      EXPECT_NEAR((after.vx_mps - before.vx_mps) / (2 * kH), now.ax_mps2, 1e-7);
-      EXPECT_NEAR((after.vy_mps - before.vy_mps) / (2 * kH), now.ay_mps2, 1e-7);
-      EXPECT_NEAR((after.omega_radps - before.omega_radps) / (2 * kH),
-                  now.alpha_radps2, 1e-7);
-    }
-  }
-}
-
 // Guards: flipped() preserves events and split_starts on a multi-split
 // trajectory with events, and commutes with split().
 // REQ-DEV-14

@@ -41,11 +41,14 @@ talos_graph_test(
     tags = ["no_macos_sanitizer"],
 )
 
-# e2e (REQ-OPS-30, REQ-SAFE-31): pure-C++ full-graph simulation
+# e2e (REQ-OPS-30): pure-C++ full-graph simulation
 # (launcher + hardware_node + sim_gateway --physics + studio_bridge +
 # swerve_module + motor + teleop + telemetry) running disabled -> teleop
-# driving -> disabled cleanly under plain, ASan, and TSan (TODO.md CI-3).
-# Runs ~3.2 s of scripted session plus startup/shutdown; e2e lane.
+# driving -> disabled cleanly under plain, ASan, and TSan (TODO.md CI-3),
+# then a second launch without studio_bridge holding the stick through a
+# disable and the re-enable after it (REQ-SAFE-14, REQ-SAFE-17, REQ-SAFE-18).
+# Runs ~3.2 s and ~2.6 s of scripted session, each plus startup/shutdown;
+# e2e lane.
 py_test(
     name = "cpp_full_graph_sim_test",
     size = "medium",
@@ -146,6 +149,9 @@ py_test(
     ],
 )
 
+# soak_test.py's SIGTERM cleanup under a fake launcher: a real SIGTERM to a
+# real child process that must unwind and kill a process group holding a
+# SIGSTOPped grandchild, so the integration lane (docs/TESTING.md §2, §9).
 py_test(
     name = "soak_sigterm_test",
     size = "small",
@@ -156,6 +162,23 @@ py_test(
     ],
     imports = ["."],
     main = "soak_sigterm_test.py",
+    tags = ["integration"],
+    deps = [
+        "//talOS/build:udp_ports",
+        "//talOS/launcher:tlog_read",
+    ],
+)
+
+# support.log_baseline_ns, the soak's time origin, on .tlog files a SIGKILL
+# cut short: files in a temporary directory, no process.
+py_test(
+    name = "log_baseline_test",
+    size = "small",
+    srcs = [
+        "log_baseline_test.py",
+        "support.py",
+    ],
+    imports = ["."],
     deps = [
         "//talOS/build:udp_ports",
         "//talOS/launcher:tlog_read",

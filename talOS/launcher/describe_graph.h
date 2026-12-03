@@ -67,6 +67,12 @@ naming::TargetSources TargetSourcesOf(const config::RobotConfig& robot_config);
 naming::TargetModeSources TargetModeSourcesOf(
     const config::RobotConfig& robot_config);
 
+// Where each subsystem's talos::Target reads each of its policy sources: the
+// relative `target/<source>` resolved through [subsystems.<name>.remap] by
+// config::ResolveNodeTopic, which the node opens it through, for LintGraph to
+// judge a moved lane as its source's.
+naming::TargetLanes TargetLanesOf(const config::RobotConfig& robot_config);
+
 // The robot configuration's CAN bus names in `/hw/status` `can_buses` slot
 // order (hardware::CanBuses: slot 0 "rio", then each extra bus in byte order).
 std::vector<std::string> CanBusNamesOf(const config::RobotConfig& robot_config);
@@ -87,16 +93,26 @@ std::vector<naming::Diagnostic> LintParameterUnits(
 // or a key inside it when it is an empty table; a read under a scalar
 // ("recording.enabled" where `recording = false`) reads nothing the config
 // set. A subsystem whose own node did not answer, or answered without a
-// params field (a binary built before it), is not checked. Only the latter
-// turns findings in other tables into warnings, since such a binary may read
-// them with param_of; a failed probe is already a finding of its own, so a
-// key nobody else reads stays an error that names it. Roster members that
-// are not subsystems (the bridge, the sim gateway, Studio's bridge) read no
-// parameters.
+// params field (a binary built before it), is not checked, the latter with
+// a warning naming that node. A key in another table that nobody else reads
+// stays an error, naming each such node (it may read the key with param_of:
+// fix its probe, or rebuild it). Roster members that are not subsystems (the
+// bridge, the sim gateway, Studio's bridge) read no parameters.
 std::vector<naming::Diagnostic> LintParameterKeys(
     const config::RobotConfig& robot_config,
     const std::vector<NodeDescription>& described,
     const std::string& config_path = {});
+
+// One warning per `[subsystems.<name>.remap]` entry that changed no topic of
+// that subsystem's node: the topic it maps to (a relative value under
+// `/<name>/`, as the node resolves it) is none of the ends the node's
+// --describe reports, so its key names no topic the node opens (a
+// misspelled key, or a topic the node no longer uses). A subsystem whose node
+// did not answer is not checked. A `remap` that is not a table, or an entry
+// that is not a string, is not judged here.
+std::vector<naming::Diagnostic> LintRemapEntries(
+    const config::RobotConfig& robot_config,
+    const std::vector<NodeDescription>& described);
 
 // The shortest period_us of a Python node that owns actuators
 // (docs/METHODOLOGY.md §10): a Python update() carries the interpreter's and
@@ -166,7 +182,12 @@ std::string DeclaredGraphPath(const LauncherOptions& options);
 // Studio's bridge (NodeSpec::studio_bridge), an observer, is in neither: a
 // probe of it that did not answer, its binary missing or not, is one warning
 // (StudioBridgeFinding), never an error, and Run leaves it out of the
-// session (DropUnansweredStudioBridge).
+// session (DropUnansweredStudioBridge). Its probe runs beside the first pass
+// but is not joined with it: once the other first probes have returned it
+// is waited for at most `options.studio_probe_grace` (kStudioProbeGrace),
+// then killed and counted as not answering; it is never probed again with
+// the graph. Without the pipe or thread that cut needs it is not probed at
+// all and counts as not answering, so no path holds the roster on it.
 //
 // `stop_fd` is ProbeDescribe's: once it reads ready, every running probe is
 // killed and none is started, so the result describes no roster and the
@@ -181,7 +202,8 @@ std::vector<naming::Diagnostic> DescribeGraph(
     std::vector<NodeDescription>& out,
     const naming::TargetSources& target_sources = {},
     const naming::TargetModeSources& target_mode_sources = {},
-    bool require_target_coverage = false, int stop_fd = -1);
+    bool require_target_coverage = false,
+    const naming::TargetLanes& target_lanes = {}, int stop_fd = -1);
 
 // The one finding for roster members whose binary is missing, or nullopt when
 // none is. Its subject lists their names. Outside a bundle its message ends
@@ -203,19 +225,11 @@ naming::Diagnostic StudioBridgeFinding(const NodeSpec& spec, bool missing,
                                        const std::string& bundle_dir);
 
 // How a run's live endpoints differ from what its --describe probe declared,
-// or empty when they agree. An endpoint is a topic end: its kind (SENDER,
-// WATCHER, ...), topic, message size, alignment and the graph lint's
-// attributes (external, optional, observer, and the hardware request's
-// untargeted_outputs, so an opt-out the probe did not describe is caught).
-// Timers are not endpoints, and kSourceFlagLatestOnly, which a probe
-// reports, is the loop's delivery detail, not an endpoint attribute. The
-// schema is not compared because the registry does not carry it: a
-// declared topic's session segment was created with its declared schema, so
-// a live end with another one already failed at attach, and an undeclared
-// topic differs here by name. Ends are compared as multisets.
-// `live_complete` is false when the registry row held only part of the
-// node's sources (kMaxSourcesPerNode): only live-only ends are reported
-// then.
+// or empty when they agree: naming::LiveEndpointMismatch, whose
+// talOS/introspection/endpoint_key.h is the one definition of what an
+// endpoint is compared by and why the rest is not. `live_complete` is false
+// when the registry row held only part of the node's sources
+// (kMaxSourcesPerNode): only live-only ends are reported then.
 std::string EndpointMismatch(const std::vector<naming::SourceShape>& declared,
                              const std::vector<naming::SourceShape>& live,
                              bool live_complete = true);

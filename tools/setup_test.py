@@ -1,7 +1,7 @@
 """Tests for tools/setup.sh syntax and --check component detection.
 
-REQ-DEV-12: tools/setup.sh installs a working dev environment on Linux, macOS
-and Windows inside WSL2.
+tools/setup.sh installs a working dev environment on Linux, macOS and Windows
+inside WSL2.
 
 Runs tools/setup.sh from a scratch repository copy against a controlled PATH
 containing only minimal POSIX utilities plus per-tool stubs, so every passing,

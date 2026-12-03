@@ -45,12 +45,14 @@ from `bazel run //tools:sync_manifest -- bench/main_processor/configuration/robo
 in a robot repository `bazel run @talos//tools:sync_manifest -- <config>`).
 The build fails unless `nodes` is exactly what the config launches: its
 subsystems' nodes and its hardware node, `[robot] hardware_node` or by default
-`//talOS/bridge:hardware_node`. A robot viewed with Studio also sets
+`//talOS/bridge:hardware_node`, and fails on a `config` or `config_files`
+file that is not a source file of the repository
+([commissioning](BRINGUP.md#human-commissioning)). A robot viewed with Studio also sets
 `studio_bridge` (`//studio/bridge:studio_bridge`) and `studio_webroot`
 (`//studio:web_dist`, the built site), both or neither; the build fails when
 `studio_bridge` is not the config's `[studio] bridge` (when it sets one) or
 the site has no `index.html` or `drive.html`. The bench robot and `tools/new_robot`'s robots
-inside talOS set both, which add about 2.5 MB; a robot repository made by
+inside talOS set both, which add about 3 MB; a robot repository made by
 `new_robot --standalone` sets neither, so its deployed robot has no driver
 dashboard until someone builds the pages and adds
 `studio_bridge = "@talos//studio/bridge:studio_bridge"` and
@@ -68,7 +70,7 @@ It writes the bundle directory `bazel-bin/<package>/<name>/`
 | `lib/` | any shared libraries C++ nodes link, one copy per name; no C++ WPILib libraries are staged. `talos_cc_node` binaries carry the rpath `@loader_path/../lib` (macOS) or `$ORIGIN/../lib` (Linux) |
 | `studio/` | with `studio_bridge` and `studio_webroot` only: the bridge binary (`studio/studio_bridge`) and the site it serves (`studio/webroot/`) |
 | `config/` | the robot config and every file it reads (`include`, `path`, `defaults`), at the same paths relative to each other as in the source tree |
-| `bundle_manifest.toml` | node names, targets, binaries, each binary's SHA-256 (`binary_sha256`), languages, config SHA-256; in a stamped build `git_revision` and `git_dirty` (and, when a separate robot repository is built against a talOS git checkout, `talos_git_revision` and `talos_git_dirty`); from a `testonly` `talos_bundle`, `testonly = true` ([install](#on-the-main-processor) refuses it); with Studio, a `[studio]` table naming its bridge (path, SHA-256, label) and webroot |
+| `bundle_manifest.toml` | node names, targets, binaries, each binary's SHA-256 (`binary_sha256`), languages, config SHA-256; in a stamped build `git_revision` and `git_dirty` (and, when a separate robot repository is built against a talOS git checkout, `talos_git_revision` and `talos_git_dirty`); from a `testonly` `talos_bundle`, `testonly = true` ([install](#on-the-main-processor) refuses it); with Studio, a `[studio]` table with its bridge's path (`bridge`), SHA-256 (`bridge_sha256`) and label spellings (`targets`), and its `webroot` |
 
 The bundle holds no symlinks. Bazel may restore a tree artifact from its
 disk or remote cache with each symlink in it replaced by a copy of its
@@ -162,13 +164,13 @@ simulation. A launch that changes the ports with `--remote-port` and
 ## On the main processor
 
 ```sh
-./tools/deploy.sh install <bundle> [--prefix /opt/talos] [--no-warm-up]
+./tools/deploy.sh install <bundle> [--prefix /opt/talos] [--no-warm-up] [--dry-run]
 ./tools/deploy.sh enable-boot [--prefix /opt/talos] [--user talos] [--dry-run]
 ./tools/deploy.sh boot-check
 ./tools/deploy.sh run [--prefix /opt/talos] [--dry-run] [--] [run.sh arguments]
 ./tools/deploy.sh logs [--prefix /opt/talos] [LOG_ROOT]
 ./tools/deploy.sh fetch [--prefix /opt/talos] DEST
-./tools/deploy.sh rollback [--prefix /opt/talos] [--no-warm-up]
+./tools/deploy.sh rollback [--prefix /opt/talos] [--no-warm-up] [--dry-run]
 ./tools/deploy.sh prune [--prefix /opt/talos] [--keep 3]
 ```
 
@@ -218,7 +220,10 @@ A relative `--prefix` is resolved against the working directory.
   the copy read-only and syncs it, warms it or checks its graph) stops
   that step's processes, selects nothing, removes the copy and exits 128
   plus the signal's number, so no stray `bundles/<stamp>` is left for
-  `prune` to count among the newest.
+  `prune` to count among the newest. `--dry-run` still runs the test-only
+  and interpreter refusals, then prints a `+` line for each step after
+  them (directory, copy, read-only, `sync`, warm-up, graph check, link
+  replacement) and copies, runs and selects nothing.
 - **enable-boot** starts `<prefix>/current/run.sh --serve-refusal` at
   boot as `--user` (default `talos`; the account must exist), so a booted
   robot serves the Studio its bundle carries ([above](#build-a-bundle)) and
@@ -317,12 +322,16 @@ A relative `--prefix` is resolved against the working directory.
   its own config. It refuses when `current` is missing or `previous` no longer
   holds a bundle. It [warms](#warm-up) `previous` before selecting it: one
   installed by a `deploy.sh` without the warm-up and never launched has never
-  run. A bundle that has already run needs none, and its warm-up costs about
-  10 ms a member. It then runs install's [graph check](#graph-check) on
+  run. A bundle that has already run needs none, and its warm-up costs
+  only each member's `--describe` run, without the first-exec charge. It then runs install's [graph check](#graph-check) on
   `previous` and, when the launcher refuses it (one installed by a
   `deploy.sh` without the check, say), exits 1 with `deploy: error: not
   rolled back: the launcher refuses <bundle>; current stays <bundle>`,
-  changing neither link. Selection does not change already-running processes: a
+  changing neither link. `--dry-run` checks `current` and `previous` as
+  above, then prints a `+` line for the warm-up, the graph check and each
+  link replacement, and ends `deploy: would roll back: current -> <target>`,
+  running and changing nothing.
+  Selection does not change already-running processes: a
   running launcher restarts nodes from the bundle it started in.
   With the robot disabled, activate install/rollback with
   `sudo systemctl restart talos` on Linux, or
@@ -361,13 +370,13 @@ recovery and what is synced to disk when, see [session segments and logs](../tal
 macOS charges the first exec, and first load, of every newly written
 executable file about 100 ms, one file at a time host-wide; the charge is per
 file and paid only by running or loading it, not by reading it. A fresh
-install is thousands of new files (2,347 in the Linux bundle of the
-two-mechanism robot [FIRST_MECHANISM.md](FIRST_MECHANISM.md) builds, 2,286
-of them its Python runtime), and a first launch would pay the charge of
+install is thousands of new files (about 2,350 in the Linux bundle of
+the two-mechanism robot [FIRST_MECHANISM.md](FIRST_MECHANISM.md) builds,
+all but about 60 of them its Python runtime), and a first launch would pay the charge of
 every file it runs or loads inside the launcher's per-probe `--describe`
 deadline ([below](#supervision-and-service-recovery)), every probe at once;
 a probe that missed its deadline on the Mac mini right after a build is in
-[BENCH_RESULTS.md](BENCH_RESULTS.md#2026-11-13) (MAC-2).
+[BENCH_RESULTS.md](BENCH_RESULTS.md#2026-11-13).
 
 So `install` and `rollback` run every member of the bundle they are about to
 select once, one at a time, from its final path: each `[[nodes]]` binary of
@@ -389,10 +398,16 @@ socket or registry row, so the warm-up touches no hardware and no network
 and can run beside a running robot. On the Mac mini it took about 11 s for
 the 2026 robot's 14-member bundle, 58 native libraries (about 4.5 s without
 them), and the first `--describe-only` after it 0.4 to 0.5 s idle
-([BENCH_RESULTS.md](BENCH_RESULTS.md#2026-11-13): DEPLOY-10, MAC-2). A
+([BENCH_RESULTS.md](BENCH_RESULTS.md#2026-11-13): DEPLOY-10). A
 member that exits nonzero, or is still running after 60 s (then its process group is killed),
 is a `deploy: warning: warm-up: <name>: ...` line and the command still
-succeeds: the [graph check](#graph-check) that follows judges the members. The warm-up's last line counts what finished, members that
+succeeds: the [graph check](#graph-check) that follows judges the members.
+A `bundle_manifest.toml` the launcher's `--bundle` refuses (none, no string
+`config_path`, a `config_path`, node `binary` or `[studio]` `bridge` or
+`webroot` that is absolute or leaves the bundle, a `[studio]` without both)
+runs no member, so nothing outside the bundle runs: the warm-up warns
+`nothing warmed` and the graph check refuses the bundle with the launcher's
+reason; `current` stays where it was. The warm-up's last line counts what finished, members that
 exited 0 and native libraries whose load returned (failing or not), and
 names each member that did not with how it ended:
 `deploy: warmed 4 of 5 members and 40 of 58 native libraries in 6.2 s; not
@@ -557,8 +572,8 @@ and can be passed through `run.sh`.
 The Linux unit sets `TimeoutStartSec=1200` (20 minutes), independently of
 the running watchdog. Description probes use the per-probe deadline above;
 larger graphs or deadline overrides must fit the unit's startup budget.
-Watchdog notifications begin only after READY, from the supervision loop,
-never an independent heartbeat.
+Watchdog notifications begin only after READY, from the supervision loop
+and then from the session's end, never an independent heartbeat.
 
 On Linux the launcher sends `READY=1` when the graph has started and enters
 supervision, then `WATCHDOG=1` on each supervision iteration, which runs at
@@ -566,6 +581,12 @@ least every half of the unit's watchdog interval (1.5 s) and, while nodes
 run, at least every quarter of their shortest heartbeat timeout (125 ms at
 its 500 ms floor;
 [supervision passes](../talOS/launcher/README.md#supervision-passes)).
+Once supervision ends, the session's end (a durable manifest recording the
+end, then summing every run's log, then the final manifest's durable write)
+sends `WATCHDOG=1` at least every 1.5 s between its bounded steps (each log
+file, every 4096 records, each manifest write), so a long session's logs do
+not trip the watchdog before the final manifest records their totals, while
+a summary stuck inside one step still does.
 With `WatchdogSec=3`, systemd treats three seconds without a
 notification as a hung launcher and restarts it, leaving ample scheduling
 headroom: the loop never waits for a disk sync. A stalled loop cannot be

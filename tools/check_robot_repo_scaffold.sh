@@ -6,11 +6,33 @@
 # simulation block each `Next:` prints to the robot_sim.toml the first
 # scaffold wrote, and runs `bazel test //...`: the graph tests of robot.toml
 # and robot_sim.toml, node tests and sim smoke test included.
-# REQ-DEV-01, REQ-DEV-23, REQ-DEV-30.
+# REQ-DEV-01, REQ-DEV-02, REQ-DEV-23, REQ-DEV-30.
 #
-#   tools/check_robot_repo_scaffold.sh [BAZEL_FLAG...]
+#   tools/check_robot_repo_scaffold.sh [--examples-only] [BAZEL_FLAG...]
 #
-# Three variants run in one copy, reset between them:
+# First, examples: the fixture's mechanisms must be what new_subsystem
+# writes for them. In a copy of the fixture it removes roller/, gate/, their
+# subsystem files and their [[subsystems]] entries, runs
+# @talos//tools:new_subsystem for roller --lang cpp, then gate --lang py, as
+# a robot repository does, and diffs every file those runs wrote (each
+# package's sources, tests and testdata/, subsystems/<name>.toml,
+# robot.toml and robot_manifest.bzl) against the fixture's; a file of
+# either package that they no longer write drifts too. Only the files
+# example_exclusions lists, each with its reason, may differ, and each must
+# still be written. Every drifting file is named, with its diff, before the
+# phase fails. --examples-only stops after this phase.
+#
+# Then in_tree: what `bazel run //tools:new_robot -- <name> --mechanism
+# <mech> --lang cpp` writes inside talOS, whose configuration BUILD no other
+# check loads (REQ-DEV-23). In a copy of this checkout's tracked files as
+# they are on disk, it runs new_robot for a robot with a C++ mechanism, then
+# `bazel test //<robot>/...`, as the robot's README says: its manifest
+# sync and graph tests, the mechanism's node test and its bundle, built;
+# then tools/trace.py --check on the copy, the robot's package-scope row
+# included, under $TALOS_PYTHON when it is set (an interpreter path), else
+# `python3`, as tools/source_lints.sh runs it.
+#
+# Then three variants run in one copy of the fixture, reset between them:
 #   plain      the fixture as it is (target coverage not required);
 #   coverage   [robot] require_target_coverage = true set before scaffolding,
 #              as a commissioned robot resolves it. The fixture's own
@@ -26,7 +48,13 @@
 #              build reuses that output base (its talOS path, relative to
 #              a sibling or absolute, holds there too). It runs `bazel test
 #              //...` on the generated repository before scaffolding any
-#              mechanisms, then scaffolds intake and feeder and tests again.
+#              mechanisms. Then its prepush.sh, as git's pre-push hook
+#              (`--install`) in a scratch git history pushed to a scratch
+#              origin: a push changing no config passes, one setting
+#              `commissioned = true` in robot.toml and a CAN id in a
+#              subsystem file is refused naming each file and key, and
+#              with no origin it exits 2; the history is removed after.
+#              Then it scaffolds intake and feeder and tests again.
 #              Then talOS goes in as its README's git submodule would: a
 #              `git archive` of this checkout at talos/, the overrides
 #              pointed there, and `bazel build --nobuild //...`, which loads
@@ -38,17 +66,21 @@
 # `bazel test` (tools/prepush.sh passes its --disk_cache and
 # --nocache_test_results; CI's disk cache comes from its bazelrc).
 #
-# The copy is ${TMPDIR:-/tmp}/talos-scaffold-check-<uid>, a fixed path so
-# that every run reuses one Bazel output base; one run holds it at a time.
-# On every exit its Bazel server is shut down and the copy removed. Each
+# The copies are ${TMPDIR:-/tmp}/talos-scaffold-check-<uid> and, for
+# in_tree, talos-scaffold-in-tree-<uid> beside it, TMPDIR resolved through
+# its symlinks (macOS's /var is one), fixed paths so that every
+# run reuses their Bazel output bases; one run holds them at a time. On
+# every exit their Bazel servers are shut down and the copies removed. Each
 # phase prints its time.
 #
 # Exit: 0 every variant passed, 1 a phase failed, 2 usage or setup error.
 set -uo pipefail
 
 die() { echo "scaffold-check: $*" >&2; exit 2; }
+examples_only=0
 case "${1:-}" in
   -h|--help) sed -n '2,/^set /p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
+  --examples-only) examples_only=1; shift ;;
 esac
 bazel_flags=("$@")
 
@@ -58,6 +90,7 @@ fixture="$talos/examples/robot_repo"
 tmp="$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)" ||
   die "TMPDIR is not a directory: ${TMPDIR:-/tmp}"
 copy="$tmp/talos-scaffold-check-$(id -u)"
+in_tree="$tmp/talos-scaffold-in-tree-$(id -u)"
 fresh="$tmp/talos-scaffold-new-$(id -u)"
 lock="$copy.lock"
 start=$SECONDS
@@ -71,10 +104,18 @@ mount_flag="$(sandbox_mount_talos "$talos")"
 
 bazel_started=0
 cleanup() {
-  if [ "$bazel_started" = 1 ] && [ -d "$copy" ]; then
-    (cd "$copy" && bazel shutdown >/dev/null 2>&1)
+  if [ "$bazel_started" = 1 ]; then
+    local dir
+    for dir in "$in_tree" "$copy"; do
+      [ -d "$dir" ] && (cd "$dir" && bazel shutdown >/dev/null 2>&1)
+    done
   fi
   remove_copy
+  if [ -e "$in_tree" ]; then
+    chmod -R u+w "$in_tree" 2>/dev/null
+    rm -rf "$in_tree"
+  fi
+  rm -f "$in_tree.index" "$in_tree.index.lock"
   rm -f "$copy".*.out
   rm -rf "$fresh"
   rm -rf "$lock"
@@ -83,14 +124,15 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# phase NAME COMMAND...: runs COMMAND in the copy, its output shown, and
-# prints its time; exits 1 when it fails.
+# phase NAME COMMAND...: runs COMMAND in $here (the copy it works on), its
+# output shown, and prints its time; exits 1 when it fails.
+here="$copy"
 phase() {
   local name="$1"
   shift
   local t0=$SECONDS
   echo "scaffold-check: $name"
-  if (cd "$copy" && "$@"); then
+  if (cd "$here" && "$@"); then
     echo "scaffold-check: $name ok ($((SECONDS - t0)) s)"
     return 0
   fi
@@ -155,6 +197,45 @@ new_robot() {
     rm -rf "$fresh"
 }
 
+# The generated repository's prepush.sh, git's pre-push hook there, runs
+# talOS's commissioning check (REQ-DEV-33, RULES.md 4) on its own history.
+# Git runs with no global or system config, so no hooksPath or identity of
+# the host's applies.
+commissioning_step() {
+  local origin="$fresh.origin.git" out status
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    GIT_AUTHOR_NAME=scaffold GIT_AUTHOR_EMAIL=scaffold@example.com \
+    GIT_COMMITTER_NAME=scaffold GIT_COMMITTER_EMAIL=scaffold@example.com
+  rm -rf .git "$origin" && git init -q --bare "$origin" && git init -q &&
+    git add -A && git commit -qm "my_robot: new_robot --standalone" &&
+    git remote add origin "$origin" &&
+    git push -q origin HEAD:refs/heads/main && git fetch -q origin &&
+    bash prepush.sh --install || return 1
+  printf '\n%s\n' 'A note.' >> README.md &&
+    git commit -qam "docs: a note" &&
+    git push -q origin HEAD:refs/heads/main ||
+    { echo "prepush.sh refused a push that changes no config" >&2; return 1; }
+  sed 's/^commissioned = false$/commissioned = true/' robot.toml \
+    > robot.toml.new && mv robot.toml.new robot.toml &&
+    printf '%s\n' '' '[motors.spare]' 'type = "TalonFX"' 'can_id = 9' \
+      >> subsystems/teleop.toml &&
+    git commit -qam "my_robot: tidy the config" || return 1
+  if out="$(git push origin HEAD:refs/heads/main 2>&1)"; then
+    echo "prepush.sh let a push set commissioned = true and a CAN id" >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
+  grep -qF 'robot.toml: changes commissioned at robot.commissioned from false to true' <<< "$out" &&
+    grep -qF 'subsystems/teleop.toml: sets a CAN id: motors.spare.can_id = 9' <<< "$out" ||
+    { echo "prepush.sh's refusal names not both robot.toml's commissioned and teleop.toml's can_id" >&2; return 1; }
+  git remote remove origin
+  bash prepush.sh
+  status=$?
+  [ "$status" = 2 ] ||
+    { echo "prepush.sh with no origin exited $status, not 2" >&2; return 1; }
+  git reset -q --hard HEAD~2 && rm -rf .git "$origin"
+}
+
 # talOS held at talos/ as a submodule is, the overrides and .bazelrc's
 # import pointed there, and every package of //... loaded.
 as_submodule() {
@@ -192,6 +273,164 @@ append_sim() {
   printf '%s\n' "$block" >> robot_sim.toml
 }
 
+# The fixture's mechanisms, NAME:LANG, in the order they were scaffolded
+# (each one's placeholder CAN id and teleop button follow from those before).
+examples=(roller:cpp gate:py)
+
+# Files new_subsystem writes for the examples that the fixture deliberately
+# holds otherwise, relative to the fixture; each line says why. Every other
+# file it writes must be the fixture's byte for byte.
+example_exclusions=(
+  # The first mechanism's scaffold gives a robot repository its simulation
+  # config (robot_sim.toml, its manifest, and their tests in BUILD.bazel,
+  # with //:sim retargeted to it); the fixture keeps //:sim on robot.toml
+  # and has no simulation config, so that new_robot --standalone, which
+  # copies it, starts without one.
+  robot_sim.toml
+  robot_sim_manifest.bzl
+  BUILD.bazel
+)
+
+# The examples' files and their [[subsystems]] entries, gone from the copy
+# so that new_subsystem can write them again.
+remove_examples() {
+  local entry name names=()
+  for entry in "${examples[@]}"; do
+    name="${entry%%:*}"
+    names+=("$name")
+    rm -rf "${name:?}" "subsystems/$name.toml" || return 1
+  done
+  awk -v drop="${names[*]}" '
+    BEGIN { n = split(drop, d, " ")
+            for (i = 1; i <= n; i++) skip["name = \"" d[i] "\""] = 1 }
+    { line[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        if (line[i] == "[[subsystems]]" && (line[i + 1] in skip)) {
+          if (out > 0 && kept[out] == "") out--
+          while (i + 1 <= NR && line[i + 1] != "") i++
+          continue
+        }
+        kept[++out] = line[i]
+      }
+      for (i = 1; i <= out; i++) print kept[i]
+    }' robot.toml > robot.toml.new && mv robot.toml.new robot.toml || return 1
+  for name in "${names[@]}"; do
+    ! grep -qxF "name = \"$name\"" robot.toml ||
+      { echo "robot.toml: cannot remove the [[subsystems]] entry of $name" >&2; return 1; }
+  done
+}
+
+# Scaffolds each example into the copy, as a robot repository's
+# `bazel run @talos//tools:new_subsystem -- NAME --lang LANG` does; the
+# paths each run wrote (its `wrote <path>` lines, relative to the
+# repository) are listed in $copy.examples.out.
+scaffold_examples() {
+  local entry out
+  : > "$copy.examples.out" || return 1
+  for entry in "${examples[@]}"; do
+    out="$(bazel run ${bazel_flags[@]+"${bazel_flags[@]}"} \
+      @talos//tools:new_subsystem -- "${entry%%:*}" --lang "${entry#*:}")" ||
+      { printf '%s\n' "$out"; return 1; }
+    sed -n 's|^wrote ||p' <<< "$out" >> "$copy.examples.out"
+  done
+  [ -s "$copy.examples.out" ] ||
+    { echo "new_subsystem printed no \`wrote <path>\` line" >&2; return 1; }
+  # A path it shows absolute is outside the repository.
+  ! grep '^/' "$copy.examples.out" >&2 ||
+    { echo "new_subsystem wrote the paths above outside the repository" >&2; return 1; }
+}
+
+# Each file the scaffolds wrote equals the fixture's, but for
+# example_exclusions, each of which they still write, and each file of an
+# example's package is one they wrote. Names every file that drifts, not
+# only the first.
+examples_match() {
+  local path excluded entry drift=() wrote
+  wrote="$(sort -u "$copy.examples.out")"
+  while IFS= read -r path; do
+    for excluded in "${example_exclusions[@]}"; do
+      [ "$path" = "$excluded" ] && continue 2
+    done
+    if [ ! -f "$fixture/$path" ]; then
+      echo "examples/robot_repo/$path: new_subsystem writes it, the fixture lacks it"
+      drift+=("$path")
+    elif ! diff -u --label "examples/robot_repo/$path" \
+        --label "new_subsystem's $path" "$fixture/$path" "$path"; then
+      drift+=("$path")
+    fi
+  done <<< "$wrote"
+  for excluded in "${example_exclusions[@]}"; do
+    grep -qxF "$excluded" <<< "$wrote" && continue
+    echo "example_exclusions: new_subsystem no longer writes $excluded; drop it"
+    drift+=("$excluded")
+  done
+  for entry in "${examples[@]}"; do
+    while IFS= read -r path; do
+      grep -qxF "$path" <<< "$wrote" && continue
+      echo "examples/robot_repo/$path: new_subsystem no longer writes it"
+      drift+=("$path")
+    done < <(cd "$fixture" && find "${entry%%:*}" -type f | sort)
+  done
+  [ "${#drift[@]}" = 0 ] && return 0
+  printf 'examples/robot_repo drifts from new_subsystem in %s:\n' \
+    "${#drift[@]} file(s)" >&2
+  printf '  examples/robot_repo/%s\n' "${drift[@]}" >&2
+  echo "Carry the diffs above into the fixture (or into new_subsystem's" \
+    "templates), or list a file the fixture changes on purpose, with its" \
+    "reason, in example_exclusions of tools/check_robot_repo_scaffold.sh." >&2
+  return 1
+}
+
+# This checkout's tracked files, as they are on disk (a deleted one left
+# out), at $in_tree: a workspace new_robot can write into. git writes them,
+# from a scratch index that `add -u` brings up to the working tree, so no
+# tar or cp flag differs between GNU and BSD hosts, and the files are
+# writable whatever the checkout's modes (tools/prepush.sh's is read-only).
+copy_talos() {
+  local index="$in_tree.index" status
+  if [ -e "$in_tree" ]; then
+    chmod -R u+w "$in_tree" 2>/dev/null
+    rm -rf "$in_tree" || return 1
+  fi
+  mkdir -p "$in_tree" &&
+    cp "$(git -C "$talos" rev-parse --path-format=absolute --git-path index)" \
+      "$index" || return 1
+  (cd "$talos" && GIT_INDEX_FILE="$index" git add -u &&
+    GIT_INDEX_FILE="$index" git checkout-index -a --prefix="$in_tree/")
+  status=$?
+  rm -f "$index"
+  return "$status"
+}
+
+reset_copy
+phase "examples: remove roller and gate" remove_examples
+bazel_started=1
+phase "examples: scaffold roller (cpp) and gate (py)" scaffold_examples
+phase "examples: what new_subsystem wrote is the fixture's" examples_match
+if [ "$examples_only" = 1 ]; then
+  echo "scaffold-check: examples passed in $((SECONDS - start)) s"
+  exit 0
+fi
+
+in_tree_robot=scaffold_bot
+here="$tmp"
+phase "in_tree: copy this checkout" copy_talos
+here="$in_tree"
+bazel_started=1
+phase "in_tree: new_robot $in_tree_robot --mechanism intake --lang cpp" \
+  bazel run ${bazel_flags[@]+"${bazel_flags[@]}"} //tools:new_robot -- \
+  "$in_tree_robot" --mechanism intake --lang cpp
+phase "in_tree: bazel test //$in_tree_robot/..." \
+  bazel test --test_output=errors ${bazel_flags[@]+"${bazel_flags[@]}"} \
+  "//$in_tree_robot/..."
+# The trace lists what git tracks: the copy, robot included, as its first
+# commit would hold it.
+phase "in_tree: tools/trace.py --check" sh -c \
+  'git init -q && git add -A && "${TALOS_PYTHON:-python3}" tools/trace.py --check'
+(cd "$in_tree" && bazel shutdown >/dev/null 2>&1)
+here="$copy"
+
 for variant in plain coverage new_robot; do
   reset_copy
   if [ "$variant" = coverage ]; then
@@ -202,6 +441,8 @@ for variant in plain coverage new_robot; do
     phase "$variant: new_robot --standalone" new_robot
     phase "$variant: bazel test //... (as generated)" \
       bazel test --test_output=errors ${bazel_flags[@]+"${bazel_flags[@]}"} //...
+    phase "$variant: prepush.sh refuses a commissioning push" \
+      commissioning_step
   fi
   phase "$variant: scaffold intake (cpp)" scaffold intake cpp
   phase "$variant: scaffold feeder (py)" scaffold feeder py

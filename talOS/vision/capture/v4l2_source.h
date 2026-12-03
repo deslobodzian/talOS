@@ -6,6 +6,7 @@
 #include <linux/videodev2.h>
 #include <poll.h>
 #include <sys/time.h>
+#include <time.h>
 
 #include <algorithm>
 #include <cmath>
@@ -240,6 +241,18 @@ inline TimestampKind V4L2TimestampKind(uint32_t flags,
                               : TimestampKind::kStartOfExposure;
 }
 
+// Frames the driver lost between two successive dequeued buffers of one
+// stream, from their v4l2_buffer.sequence values: the step less one, counted
+// modulo 2^32 so a wrap from 0xFFFFFFFF to 0 loses nothing. A sequence that
+// repeats (a driver that numbers every buffer 0) or goes back (the driver
+// restarted its count) gives no gap to infer: 0.
+inline constexpr uint32_t V4L2FramesLostBetween(uint32_t previous,
+                                                uint32_t current) {
+  const uint32_t step = current - previous;
+  constexpr uint32_t kMaxForward = std::numeric_limits<int32_t>::max();
+  return step == 0 || step > kMaxForward ? 0 : step - 1;
+}
+
 inline constexpr int64_t kMaxV4L2DriverTimestampAgeNs = 5'000'000'000LL;
 
 struct V4L2ResolvedTimestamp {
@@ -251,7 +264,8 @@ struct V4L2ResolvedTimestamp {
 
 // Maps a V4L2 buffer timestamp into the node clock domain. A monotonic driver
 // timestamp is trusted only when it is nonzero and lies in
-// [delivery - 5 s, delivery] (matching AVFoundation's sanity window); zero,
+// (delivery - 5 s, delivery]: younger than 5 s and not after delivery
+// (matching AVFoundation's sanity window); zero,
 // future, stale, or malformed timestamps fall back to `node_delivery_ns` with
 // TimestampKind::kDelivery.
 inline V4L2ResolvedTimestamp ResolveV4L2Timestamp(
@@ -297,6 +311,13 @@ struct V4L2Syscalls {
   std::function<void*(void*, size_t, int, int, int, off_t)> mmap_fn;
   std::function<int(void*, size_t)> munmap_fn;
   std::function<int(pollfd*, nfds_t, int)> poll_fn;
+  // Reads the clock each dequeued buffer's driver timestamp is judged
+  // against (CLOCK_MONOTONIC, the clock of a buffer flagged
+  // V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC), as clock_gettime does.
+  std::function<int(clockid_t, timespec*)> clock_gettime_fn;
+  // The node clock in nanoseconds (event::Poller::now), which the accepted
+  // driver timestamp is mapped into.
+  std::function<int64_t()> node_now_ns_fn;
 };
 
 std::unique_ptr<CameraSource> CreateV4L2CameraSourceForTest(

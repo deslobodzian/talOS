@@ -2,6 +2,13 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("//talOS/build:contract.bzl", "talos_messages")
 
+# //tools:new_subsystem_test compares the scaffold's ceilings comment with the
+# header's kCeiling* constants.
+exports_files(
+    ["config.h"],
+    visibility = ["//tools:__pkg__"],
+)
+
 # BridgeStatus (namespace bridge) and its topic (/hw/status): lives in
 # //talOS/hardware/status so its generated topics.h does not collide with
 # :sim_messages below.
@@ -54,6 +61,7 @@ cc_library(
     srcs = ["merge.cc"],
     hdrs = ["merge.h"],
     visibility = ["//talOS:__subpackages__"],
+    deps = [":config"],
 )
 
 # Simulation ground truth (reserved owner `sim`), written only by a simulator,
@@ -209,6 +217,18 @@ cc_test(
     ],
 )
 
+# REQ-DEV-47: a follower and the CANcoders it reads in each simulated
+# backend, judged against what the RoboRIO reports.
+cc_test(
+    name = "follower_feedback_test",
+    size = "small",
+    srcs = ["follower_feedback_test.cc"],
+    deps = [
+        ":hardware",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "sim_physics_test",
     size = "small",
@@ -250,6 +270,16 @@ cc_test(
         ":clock_offset",
         ":hardware",
         "//talOS/protocol:fuzz_corpus",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "config_validate_test",
+    size = "small",
+    srcs = ["config_validate_test.cc"],
+    deps = [
+        ":hardware",
         "@googletest//:gtest_main",
     ],
 )

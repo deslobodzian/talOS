@@ -9,7 +9,8 @@ load("@rules_python//python:defs.bzl", "py_test")
 # The MuJoCo world behind the MuJoCo gateway (REQ-DEV-37): the robot MJCF
 # attached to a field MJCF or a flat carpet, stepped as an ExternalPlant of
 # PhysicsSimBackend. Visible only inside this package tree, so @mujoco stays
-# behind it (TODO.md SIM-11).
+# behind it (the full tools/check_layers.py run refuses a library here that
+# is visible outside the tree).
 cc_library(
     name = "plant",
     srcs = ["plant.cc"],
@@ -58,7 +59,8 @@ cc_library(
 
 # REQ-DEV-39: launches from a stationary and from a moving, turning robot,
 # the flywheel's momentum debit, robot bodies never launched, one body at a
-# time, the contract's refusals, bit-identical runs and no allocation.
+# time, no launch into or through a world geom, each such hold reported once,
+# the contract's refusals, bit-identical runs and no allocation.
 cc_test(
     name = "scripted_shooter_test",
     size = "small",
@@ -147,6 +149,7 @@ cc_library(
         "//talOS/hardware:sim_rings",
         "//talOS/ipc",
         "//talOS/simulation:gateway_main",
+        "//talOS/simulation:plant_clock",
         "//talOS/simulation/mujoco/fields/rebuilt_2026:rules",
         "@mujoco",
         "@rules_cc//cc/runfiles",
@@ -340,6 +343,7 @@ cc_test(
         "//talOS/hardware:sim_messages",
         "//talOS/hardware:sim_rings",
         "//talOS/introspection:describe",
+        "//talOS/introspection:endpoint_key",
         "//talOS/introspection:names",
         "//talOS/introspection:registry",
         "//talOS/ipc",

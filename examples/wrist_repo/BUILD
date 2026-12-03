@@ -43,6 +43,7 @@ cc_test(
     size = "small",
     srcs = ["node_test.cc"],
     data = [
+        "testdata/neighbor.toml",
         "testdata/robot.toml",
         "testdata/wrist.toml",
     ],
@@ -59,4 +60,25 @@ cc_test(
         "@talos//talOS/node:allocation_probe",
         "@talos//talOS/node:testing",
     ],
+)
+
+# The files //tools:new_subsystem_test compares with plan_standalone's
+# output; only this target is not generated.
+filegroup(
+    name = "scaffold_files",
+    srcs = [
+        ".bazelrc",
+        ".bazelversion",
+        "BUILD",
+        "MODULE.bazel",
+        "defaults.toml",
+        "node_test.cc",
+        "testdata/neighbor.toml",
+        "testdata/robot.toml",
+        "testdata/wrist.toml",
+        "wrist.cc",
+        "wrist.h",
+        "wrist_message.fbs",
+    ],
+    visibility = ["@talos//tools:__pkg__"],
 )

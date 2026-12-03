@@ -6,6 +6,7 @@
 import type {ReactNode} from 'react';
 
 import {useChannelStale, usePlayback, useRobotStatus} from '../data/hooks';
+import {LINK_AGE_WARN_US} from '../data/robot';
 import {FreshnessNotice} from '../ui/FreshnessNotice';
 import {duration, number} from '../ui/formatters';
 import {MODE_LABEL} from '../panels/robot';
@@ -60,7 +61,7 @@ export function StatusStrip() {
           unknown={power.brownout === null}
           value={power.brownout === null ? '—' : power.brownout ? 'yes' : 'no'}/>
     <Item label="Link age" channel="hw/status/state_age_us" tone={
-      stateAgeUs !== null && stateAgeUs > 200000 ? 'warn' : undefined}
+      stateAgeUs !== null && stateAgeUs > LINK_AGE_WARN_US ? 'warn' : undefined}
       unknown={stateAgeUs === null}
       value={stateAgeUs === null ? '—' : duration(stateAgeUs * 1e3)}/>
     <Item label="Nodes" unknown={nodes === null}

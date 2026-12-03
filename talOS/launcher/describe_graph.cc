@@ -17,17 +17,18 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
-#include <tuple>
 #include <utility>
 
 #include "bridge/topics.h"
 #include "talOS/hardware/config.h"
+#include "talOS/introspection/endpoint_key.h"
 #include "talOS/launcher/console_line.h"
 #include "talOS/launcher/session.h"
 #include "talOS/launcher/spawn.h"
@@ -343,6 +344,21 @@ naming::TargetModeSources TargetModeSourcesOf(
   return sources;
 }
 
+naming::TargetLanes TargetLanesOf(const config::RobotConfig& robot_config) {
+  naming::TargetLanes lanes;
+  for (const auto& [subsystem, policy] : robot_config.subsystem_targets) {
+    auto& by_source = lanes[subsystem];
+    for (const auto& source : policy.Sources()) {
+      // The relative `target/<source>` its Target opens, resolved as the node
+      // resolves it.
+      by_source.emplace(source,
+                        config::ResolveNodeTopic(robot_config, subsystem,
+                                                 "target/" + source));
+    }
+  }
+  return lanes;
+}
+
 std::vector<std::string> CanBusNamesOf(
     const config::RobotConfig& robot_config) {
   const hardware::CanBusList buses = hardware::CanBuses(robot_config.hardware);
@@ -406,7 +422,13 @@ std::vector<naming::Diagnostic> LintParameterKeys(
     list += (list.empty() ? "" : ", ") + name;
   };
   for (const auto& node : described) {
-    if (!subsystems->contains(node.roster_name)) continue;
+    // The hardware bridge is always the launcher's own member, never a
+    // subsystem's node (Launcher::Run refuses a subsystem of its name), so
+    // its describe without params says nothing about any subsystem's keys.
+    if (!subsystems->contains(node.roster_name) ||
+        node.roster_name == kHardwareNodeName) {
+      continue;
+    }
     if (!node.answered || !node.declared.params) {
       unchecked.push_back(node.roster_name);
       append(node.answered ? silent : failed, node.roster_name);
@@ -480,11 +502,43 @@ std::vector<naming::Diagnostic> LintParameterKeys(
                    "param_of, fix its probe)";
       }
       if (!silent.empty()) {
-        message += " (a warning while " + silent + " reports no parameters)";
+        message += " (" + silent +
+                   " reports no parameters; if it reads this key with "
+                   "param_of, rebuild it so its --describe reports them)";
       }
+      findings.push_back({naming::Severity::ERROR, name, std::move(message)});
+    }
+  }
+  return findings;
+}
+
+std::vector<naming::Diagnostic> LintRemapEntries(
+    const config::RobotConfig& robot_config,
+    const std::vector<NodeDescription>& described) {
+  std::vector<naming::Diagnostic> findings;
+  for (const auto& node : described) {
+    if (!node.answered || node.roster_name == kHardwareNodeName) continue;
+    const toml::table* table = robot_config.GetSubsystemTable(node.roster_name);
+    const toml::table* remap =
+        table != nullptr ? (*table)["remap"].as_table() : nullptr;
+    if (remap == nullptr) continue;
+    for (const auto& [key, value] : *remap) {
+      const auto* to = value.as_string();
+      if (to == nullptr) continue;
+      std::string topic = to->get();
+      if (!topic.starts_with('/')) topic = "/" + node.roster_name + "/" + topic;
+      const bool used = std::ranges::any_of(
+          node.declared.sources, [&topic](const naming::SourceShape& source) {
+            return source.kind != event::SourceKind::TIMER &&
+                   source.name == topic;
+          });
+      if (used) continue;
       findings.push_back(
-          {silent.empty() ? naming::Severity::ERROR : naming::Severity::WARNING,
-           name, std::move(message)});
+          {naming::Severity::WARNING, node.roster_name,
+           "remap entry '" + std::string{key.str()} + "' = '" + to->get() +
+               "' changes no topic: the node opens nothing at " + topic +
+               ", so it opens no topic named '" + std::string{key.str()} +
+               "'; fix the key or delete the entry"});
     }
   }
   return findings;
@@ -770,13 +824,14 @@ std::vector<naming::Diagnostic> DescribeGraph(
     std::vector<NodeDescription>& out,
     const naming::TargetSources& target_sources,
     const naming::TargetModeSources& target_mode_sources,
-    bool require_target_coverage, int stop_fd) {
+    bool require_target_coverage, const naming::TargetLanes& target_lanes,
+    int stop_fd) {
   out.clear();
   out.reserve(specs.size());
 
   std::vector<naming::Diagnostic> probe_findings;
   const auto probe = [&](const NodeSpec& spec, NodeDescription& described,
-                         const std::string& graph_path) {
+                         const std::string& graph_path, int probe_stop_fd) {
     // A node whose topics depend on its configuration must describe the
     // configuration this session will use.
     std::vector<std::string> args{spec.binary_path, "--describe", "--config",
@@ -793,7 +848,7 @@ std::vector<naming::Diagnostic> DescribeGraph(
           args, std::chrono::milliseconds{options.describe_timeout_ms},
           described.declared, described.error,
           injected == options.probe_spawn_failures.end() ? 0 : injected->second,
-          stop_fd);
+          probe_stop_fd);
     } catch (const std::exception& e) {
       described.answered = false;
       described.error = e.what();
@@ -816,8 +871,86 @@ std::vector<naming::Diagnostic> DescribeGraph(
       described.error = "no binary at " + spec.binary_path;
     }
   }
-  ForEachInParallel(specs.size(),
-                    [&](std::size_t i) { probe(specs[i], out[i], ""); });
+  // The Studio bridge, an observer, is probed beside the roster but not
+  // joined with it (REQ-OPS-30): once the other first probes have returned,
+  // its own is waited for at most options.studio_probe_grace, then cut short
+  // through a stop pipe of its own, and it is left out like any probe that
+  // did not answer. A launch stop cuts it short at once.
+  std::vector<std::size_t> roster;
+  std::optional<std::size_t> studio;
+  for (std::size_t i = 0; i < specs.size(); ++i) {
+    if (!studio && specs[i].studio_bridge && !out[i].missing) {
+      studio = i;
+    } else {
+      roster.push_back(i);
+    }
+  }
+  int cut[2] = {-1, -1};
+  int done[2] = {-1, -1};
+  std::thread studio_probe;
+  if (studio) {
+    bool piped = false;
+    std::string unprobed;
+    {
+      // No probe has spawned yet, but a spawn's pipes are made under it.
+      const std::lock_guard<std::mutex> spawning{SpawnMutex()};
+      piped = CloseOnExecPipe(cut) && CloseOnExecPipe(done);
+      if (!piped) unprobed = std::string{"pipe: "} + std::strerror(errno);
+    }
+    if (piped) {
+      try {
+        studio_probe = std::thread{[&, index = *studio] {
+          probe(specs[index], out[index], "", cut[0]);
+          const char byte = 0;
+          while (::write(done[1], &byte, 1) < 0 && errno == EINTR) {
+          }
+        }};
+      } catch (const std::system_error& e) {
+        unprobed = std::string{"thread: "} + e.what();
+      }
+    }
+    if (!studio_probe.joinable()) {
+      // Without a pipe or thread its probe could not be cut short, so it is
+      // left out unprobed rather than probed with the roster, which it could
+      // hold for the whole describe timeout.
+      out[*studio].answered = false;
+      out[*studio].error = "not probed (" + unprobed + ")";
+      studio.reset();
+    }
+  }
+  ForEachInParallel(roster.size(), [&](std::size_t k) {
+    probe(specs[roster[k]], out[roster[k]], "", stop_fd);
+  });
+  if (studio_probe.joinable()) {
+    std::array<::pollfd, 2> waiting{
+        {{done[0], POLLIN, 0}, {stop_fd, POLLIN, 0}}};
+    int ready = 0;
+    do {
+      ready = ::poll(waiting.data(), waiting.size(),
+                     static_cast<int>(options.studio_probe_grace.count()));
+    } while (ready < 0 && errno == EINTR);
+    const bool answered_in_time =
+        ready > 0 && (waiting[0].revents & POLLIN) != 0;
+    if (!answered_in_time) {
+      const char byte = 0;
+      while (::write(cut[1], &byte, 1) < 0 && errno == EINTR) {
+      }
+    }
+    studio_probe.join();
+    if (!answered_in_time && !out[*studio].answered &&
+        !StopWithin(stop_fd, std::chrono::milliseconds{0})) {
+      out[*studio].error =
+          "no answer within " +
+          std::to_string(options.studio_probe_grace.count()) +
+          " ms of the other members' probes; the probe was killed";
+    }
+  }
+  for (int& fd : cut) {
+    if (fd >= 0) ::close(fd);
+  }
+  for (int& fd : done) {
+    if (fd >= 0) ::close(fd);
+  }
   const bool any_reader =
       std::any_of(out.begin(), out.end(), [](const NodeDescription& node) {
         return node.answered && node.declared.reads_graph;
@@ -858,12 +991,16 @@ std::vector<naming::Diagnostic> DescribeGraph(
       throw std::runtime_error("cannot write the declared graph " + graph_path +
                                " (" + error + ")");
     }
+    // The Studio bridge keeps its one probe: a second, joined, could hold
+    // the roster as the first may not.
     std::vector<std::size_t> readers;
     for (std::size_t i = 0; i < specs.size(); ++i) {
-      if (out[i].answered && out[i].declared.reads_graph) readers.push_back(i);
+      if (out[i].answered && out[i].declared.reads_graph &&
+          !specs[i].studio_bridge)
+        readers.push_back(i);
     }
     ForEachInParallel(readers.size(), [&](std::size_t k) {
-      probe(specs[readers[k]], out[readers[k]], graph_path);
+      probe(specs[readers[k]], out[readers[k]], graph_path, stop_fd);
     });
   }
 
@@ -878,7 +1015,7 @@ std::vector<naming::Diagnostic> DescribeGraph(
     const auto& spec = specs[i];
     if (described.answered) {
       // The bridge is known by its roster name, `hardware_node`, which no
-      // subsystem can take (Launcher::Run refuses two members of one name),
+      // subsystem can take (Launcher::Run refuses a subsystem of that name),
       // so a replacement bridge binary that describes itself by another
       // name still owns `hw`.
       auto sources = described.declared.sources;
@@ -899,13 +1036,36 @@ std::vector<naming::Diagnostic> DescribeGraph(
         }
       }
       shapes.push_back({described.declared.name, described.declared.target,
-                        std::move(sources), spec.name == kHardwareNodeName});
+                        std::move(sources), spec.name == kHardwareNodeName,
+                        spec.name});
       if (described.declared.name != described.roster_name) {
-        probe_findings.push_back(
-            {naming::Severity::WARNING, described.roster_name,
-             "the config calls this node '" + described.roster_name +
-                 "' but the binary describes itself as '" +
-                 described.declared.name + "'"});
+        // A subsystem's node runs under the name it was built with, so it
+        // reads another subsystem's table (none: not its period_us, params
+        // or target policy) and target coverage, keyed by the subsystem,
+        // never judges it. The launcher's own members are known by their
+        // roster slot whatever their binary calls itself.
+        const bool subsystem = spec.name != kHardwareNodeName &&
+                               !spec.sim_gateway && !spec.studio_bridge;
+        std::string message = "the config calls this node '" +
+                              described.roster_name +
+                              "' but the binary describes itself as '" +
+                              described.declared.name + "'";
+        if (subsystem) {
+          message +=
+              ", the name it runs as: it reads no [subsystems." +
+              described.roster_name +
+              "] table (period_us, parameters, target policy) and target "
+              "coverage does not judge it; name the node '" +
+              described.roster_name + "' (node_name in its BUILD rule)";
+          if (require_target_coverage)
+            message +=
+                "; [robot] require_target_coverage (which commissioned = "
+                "true sets) refuses it";
+        }
+        probe_findings.push_back({subsystem && require_target_coverage
+                                      ? naming::Severity::ERROR
+                                      : naming::Severity::WARNING,
+                                  described.roster_name, std::move(message)});
       }
     } else if (spec.studio_bridge) {
       probe_findings.push_back(StudioBridgeFinding(
@@ -930,8 +1090,9 @@ std::vector<naming::Diagnostic> DescribeGraph(
     probe_findings.push_back(std::move(*finding));
   }
 
-  auto diagnostics = naming::LintGraph(
-      shapes, target_sources, target_mode_sources, require_target_coverage);
+  auto diagnostics =
+      naming::LintGraph(shapes, target_sources, target_mode_sources,
+                        require_target_coverage, target_lanes);
   diagnostics.insert(diagnostics.end(), probe_findings.begin(),
                      probe_findings.end());
   return diagnostics;
@@ -1001,67 +1162,7 @@ naming::Diagnostic StudioBridgeFinding(const NodeSpec& spec, bool missing,
 std::string EndpointMismatch(const std::vector<naming::SourceShape>& declared,
                              const std::vector<naming::SourceShape>& live,
                              bool live_complete) {
-  using Key =
-      std::tuple<std::string, int, std::uint32_t, std::uint32_t, std::uint32_t>;
-  constexpr std::uint32_t kLinted =
-      naming::kSourceFlagExternal | naming::kSourceFlagOptional |
-      naming::kSourceFlagObserver | naming::kSourceFlagHardwareRequest |
-      naming::kSourceFlagUntargetedOutputs | naming::kSourceFlagOperatorArming |
-      naming::kSourceFlagInternalDriverStation;
-  const auto keys = [](const std::vector<naming::SourceShape>& sources) {
-    std::vector<Key> out;
-    for (const auto& source : sources) {
-      if (source.kind == event::SourceKind::TIMER) continue;
-      out.emplace_back(source.name, static_cast<int>(source.kind),
-                       source.message_bytes, source.alignment,
-                       source.flags & kLinted);
-    }
-    std::sort(out.begin(), out.end());
-    return out;
-  };
-  const auto text = [](const std::vector<Key>& ends) {
-    std::string out;
-    for (const auto& [name, kind, bytes, alignment, flags] : ends) {
-      if (!out.empty()) out += ", ";
-      out += event::to_string(static_cast<event::SourceKind>(kind));
-      out += " " + name + " (" + std::to_string(bytes) + " B, align " +
-             std::to_string(alignment);
-      if ((flags & naming::kSourceFlagExternal) != 0) out += ", external";
-      if ((flags & naming::kSourceFlagOptional) != 0) out += ", optional";
-      if ((flags & naming::kSourceFlagObserver) != 0) out += ", observer";
-      if ((flags & naming::kSourceFlagHardwareRequest) != 0) {
-        out += ", hardware_request";
-      }
-      if ((flags & naming::kSourceFlagUntargetedOutputs) != 0) {
-        out += ", untargeted_outputs";
-      }
-      if ((flags & naming::kSourceFlagOperatorArming) != 0) {
-        out += ", operator_arming";
-      }
-      if ((flags & naming::kSourceFlagInternalDriverStation) != 0) {
-        out += ", internal_driver_station";
-      }
-      out += ")";
-    }
-    return out;
-  };
-  const auto described = keys(declared);
-  const auto running = keys(live);
-  std::vector<Key> live_only;
-  std::vector<Key> described_only;
-  std::set_difference(running.begin(), running.end(), described.begin(),
-                      described.end(), std::back_inserter(live_only));
-  if (live_complete) {
-    std::set_difference(described.begin(), described.end(), running.begin(),
-                        running.end(), std::back_inserter(described_only));
-  }
-  std::string out;
-  if (!live_only.empty()) out = "live only: " + text(live_only);
-  if (!described_only.empty()) {
-    out += (out.empty() ? "" : "; ") + std::string{"described only: "} +
-           text(described_only);
-  }
-  return out;
+  return naming::LiveEndpointMismatch(declared, live, live_complete);
 }
 
 std::size_t CountDeclaredTopics(const std::vector<NodeDescription>& described) {

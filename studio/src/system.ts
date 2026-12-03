@@ -122,6 +122,30 @@ export const deliveryLoss = (node: SystemNode): [DeliveryCounter, string][] =>
     DELIVERY_COUNTERS.filter(key => (node.delivery?.[key] ?? '0') !== '0')
         .map(key => [key, node.delivery![key]]);
 
+// What a source's max latency can include (talOS/events README "latency"): a
+// message published while its node was constructing waits in the topic for
+// the loop's first drain, and when a prompt watcher is woken by it, its
+// latency counts from publication, so the node's construction time lands in
+// that watcher's max. The registry row records no first dispatch nor a
+// construction time, so the maximum cannot be discounted; every view that
+// shows it says so with this note.
+export const MAX_LATENCY_NOTE =
+    'Worst dispatch latency since the node started. A watcher’s worst can ' +
+    'include the node’s construction: a message published before its loop ' +
+    'started counts from publication.';
+
+// The worst latency a dispatch measured, across the node's sources
+// (MAX_LATENCY_NOTE says what it includes). A sender or fetcher never
+// measures one, so it contributes nothing; reporting a number here would be
+// inventing one.
+export function worstLatency(node: SystemNode): number|null {
+  const latencies = node.sources
+                        .filter(s => s.kind === 'TIMER' || s.kind === 'WATCHER')
+                        .map(s => Number(s.max_latency_ns))
+                        .filter(n => Number.isFinite(n));
+  return latencies.length ? Math.max(...latencies) : null;
+}
+
 export type SystemTopic = {
   name: string; message_bytes: number; publishers: string[];
   subscribers: string[];
@@ -613,9 +637,19 @@ export function parseDeclaredGraph(text: string): DeclaredGraph {
     if (root.kind !== undefined && root.kind !== DECLARED_KIND)
       fail('unexpected document kind');
 
+    // The launcher writes introspect::kDescribeVersion as `describe_version`.
+    // A graph of another version is refused rather than read as this one; a
+    // graph without the key is judged on its contents, as one without a kind.
+    const version = root.describe_version === undefined ?
+        DECLARED_VERSION :
+        num(root, 'describe_version');
+    if (version !== DECLARED_VERSION)
+      fail(`describe_version ${version} is not the describe_version ` +
+           `${DECLARED_VERSION} this Studio reads: open it with a Studio ` +
+           `built from the launcher's revision`);
+
     return {
-      version: root.version === undefined ? DECLARED_VERSION :
-                                            num(root, 'version'),
+      version,
       nodes: list(root, 'nodes', MAX_NODES)
                  .map((entry, i) => parseDeclaredNode(entry, `nodes[${i}]`)),
       // A launcher with nothing to report may leave the list out; absent and

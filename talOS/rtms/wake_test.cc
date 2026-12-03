@@ -264,10 +264,12 @@ TEST(Wake, AReceiverWhoseFileVanishesAfterBindEndsUpReachable) {
 }
 
 // End to end on the address receivers really use: after a receiver's process
-// is killed, its file is gone once the reclaim runs past the age guard (on
-// Linux there never was one). "Now" is the dead file's own creation plus the
-// guard, so no file younger than it, such as another test's receiver mid-bind,
-// is judged.
+// is killed, its file is left at /tmp/talos-wake-<id> (on Linux there never
+// was one), and the reclaim, run past the age guard, removes it. The reclaim
+// runs on a private directory the file is moved into, not on /tmp: its "now"
+// is the file's change time plus the guard, a clock step that would judge
+// every /tmp file as old as that, such as a parallel run's killed receiver
+// file before that run looks for it, or a live receiver mid-bind.
 // REQ-RT-19
 TEST(Wake, AReceiverKilledWithSigkillLeavesNoFileOnceReclaimed) {
   int id_pipe[2];
@@ -300,15 +302,22 @@ TEST(Wake, AReceiverKilledWithSigkillLeavesNoFileOnceReclaimed) {
   char name[64];
   std::snprintf(name, sizeof(name), "/tmp/talos-wake-%016llx",
                 static_cast<unsigned long long>(id));
-  const std::int64_t created = ChangedAt(name);
-#if !defined(__linux__)
-  ASSERT_GE(created, 0) << name << " was never made";
+#if defined(__linux__)
+  EXPECT_FALSE(Exists(name)) << name << " made on Linux";
+#else
+  ASSERT_TRUE(Exists(name)) << name << " was never made";
+  std::string directory = "/tmp/talos-wake-test-XXXXXX";
+  ASSERT_NE(::mkdtemp(directory.data()), nullptr);
+  const std::string moved = directory + std::strrchr(name, '/');
+  ASSERT_EQ(::rename(name, moved.c_str()), 0) << name << " -> " << moved;
+  const std::int64_t created = ChangedAt(moved);
+  EXPECT_EQ(talos::ReclaimDeadWakeFiles(directory.c_str(),
+                                        created + talos::kWakeFileReclaimAgeS),
+            1u);
+  EXPECT_FALSE(Exists(moved)) << name << " outlived its killed receiver";
+  ::unlink(moved.c_str());
+  ::rmdir(directory.c_str());
 #endif
-  if (created >= 0) {
-    (void)talos::ReclaimDeadWakeFiles("/tmp",
-                                      created + talos::kWakeFileReclaimAgeS);
-  }
-  EXPECT_FALSE(Exists(name)) << name << " outlived its killed receiver";
 }
 
 }  // namespace

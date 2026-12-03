@@ -21,6 +21,10 @@
 
 namespace talos::event {
 
+namespace detail {
+struct InputReplayAccess;  // input_replay.h
+}  // namespace detail
+
 // A bounded overwriting topic, with the same retained window as RTMS.
 class SimulatedChannel {
  public:
@@ -31,9 +35,31 @@ class SimulatedChannel {
   std::uint64_t next_sequence() const { return count_; }
   std::uint64_t oldest_sequence() const {
     // RTMS reserves the potentially in-progress writer slot even when idle.
-    return count_ >= MAX_SLOTS ? count_ - MAX_SLOTS + 1 : 0;
+    return std::max(floor_, count_ >= MAX_SLOTS ? count_ - MAX_SLOTS + 1 : 0);
   }
 
+ private:
+  // Input replay's hook (input_replay.h, detail::InputReplayAccess, the
+  // only caller): numbers the next publication `sequence`, as a writer
+  // whose messages before it no reader can read any longer, as if lapped:
+  // a watcher behind them takes `sequence` next and counts them in its
+  // Context::dropped, as RTMS counts lapped messages. Misused, a topic's
+  // sequences jump and messages published before are lost to every reader
+  // that had not taken them. A sequence below next_sequence() throws
+  // std::invalid_argument; next_sequence() itself changes nothing.
+  friend struct detail::InputReplayAccess;
+  void skip_to(std::uint64_t sequence) {
+    if (sequence < count_) {
+      throw std::invalid_argument(
+          "a simulated topic's sequence cannot go back");
+    }
+    if (sequence == count_) return;
+    floor_ = sequence;
+    count_ = sequence;
+  }
+  std::uint64_t floor_{0};  // the oldest sequence skip_to left readable
+
+ public:
   std::uint64_t publish(std::span<const std::byte> bytes,
                         MonotonicTime publish_time) {
     const std::size_t slot = count_ % MAX_SLOTS;
@@ -183,6 +209,9 @@ class SimulatedEventLoop
     options_.delivery = delivery;
   }
   Delivery delivery() const { return options_.delivery; }
+  std::size_t max_messages_per_tick() const {
+    return options_.max_messages_per_tick;
+  }
 
   using SendOutcome = typename Base::SendOutcome;
 
@@ -363,32 +392,37 @@ class SimulatedEventLoop
       Expiration expiration{};
       while (this->running_state() &&
              scheduler_.pop_expired(now_, expiration)) {
-        if (expiration.id == INTERNAL_POLL_TIMER_ID) {
-          drain_messages(expiration.deadline);
-          continue;
-        }
-        // Under every delivery, as on the realtime loop: repeat bounded
-        // sequence drains (up to one full ring plus one confirming pass)
-        // before dispatch_timer so update() + Flush() never actuate on stale
-        // state while a flooded topic still cannot starve timers.
-        const std::size_t max_passes =
-            options_.max_messages_per_tick == 0
-                ? 1
-                : (MAX_SLOTS - 1) / options_.max_messages_per_tick + 2;
-        for (std::size_t pass = 0; pass < max_passes; ++pass) {
-          if (!drain_messages(expiration.deadline) || !this->running_state()) {
-            break;
-          }
-        }
-        if (!this->running_state()) break;
-        this->dispatch_timer(expiration.id, expiration.deadline, now_,
-                             expiration.cycles);
+        fire(expiration);
       }
     }
 
     if (now_ < end) {
       now_ = end;
     }
+  }
+
+  // Input replay's steps (input_replay.h), between run_until() calls, to
+  // repeat a recorded run's drains and firings in its recorded order.
+  //
+  // Runs the timers due by now, in (deadline, id) order, each after its
+  // drains, as run_until() runs them, through the first firing of timer
+  // `id`, and returns whether it fired; false when none of them was `id`.
+  // Nothing else due now runs. Throws std::logic_error before the first
+  // run_until().
+  bool run_timers_through(std::uint16_t id) {
+    return run_timers_found_at(id, now_);
+  }
+
+  // One drain now, as the realtime loop's woken drain (a wake, a failed arm
+  // or its backstop): every watcher in registration order, a prompt
+  // watcher's message (Delivery::ON_PUBLISH) stamped with its publication
+  // time, any other with now. With `woken` false, every message is stamped
+  // with now, as a timer pass's drain at its deadline stamps it. Nothing
+  // else runs. Throws std::logic_error before the first run_until().
+  void drain_now(bool woken = true) {
+    typename Base::RunScope in_run{*this};
+    require_started();
+    if (this->running_state()) drain_messages(now_, woken);
   }
 
   // Ends the run and closes the log. Call once, after the last run_until.
@@ -402,6 +436,61 @@ class SimulatedEventLoop
   ~SimulatedEventLoop() { finish(); }
 
  private:
+  // Input replay's hooks (input_replay.h, detail::InputReplayAccess, the
+  // only caller): watcher `id`'s next unread sequence, and moving it on, as
+  // a reader that attached there (or last took the message before it): the
+  // next message it takes counts those between in its Context::dropped
+  // (sequence less the cursor). Misused, a watcher skips messages it should
+  // have received and reports them dropped. Moving it back, or naming a
+  // source that is not a watcher, throws std::invalid_argument; a sequence
+  // past the topic's next publication leaves it reading from there.
+  friend struct detail::InputReplayAccess;
+  std::uint64_t next_sequence(std::uint16_t id) const {
+    require_watcher(id);
+    return cursors_[id].sequence;
+  }
+  void set_next_sequence(std::uint16_t id, std::uint64_t sequence) {
+    require_watcher(id);
+    if (sequence < cursors_[id].sequence) {
+      throw std::invalid_argument(
+          "a simulated watcher's next sequence cannot go back");
+    }
+    cursors_[id].sequence = sequence;
+  }
+  // Input replay's hook (input_replay.h, detail::InputReplayAccess, the
+  // only caller): run_timers_through(id), but as a loop that overran and
+  // found those timers due only at `found`: each counts the periods it
+  // missed by then (Context::sequence, its source's dropped counter) and
+  // its next deadline that many periods on, on its phase, so the deadlines
+  // between never fire. The clock stays at now: each fires at now, stamped
+  // with its deadline, after its drains, and a timer due after now does not
+  // run. Misused, a timer skips deadlines it should have fired at and
+  // reports them missed. A `found` before now throws std::invalid_argument,
+  // since missed periods cannot be taken back; now itself is
+  // run_timers_through(id).
+  bool run_timers_found_at(std::uint16_t id, MonotonicTime found) {
+    typename Base::RunScope in_run{*this};
+    require_started();
+    if (found < now_) {
+      throw std::invalid_argument(
+          "a simulated loop cannot find its timers due before now");
+    }
+    Expiration expiration{};
+    while (this->running_state() && scheduler_.next_deadline() <= now_ &&
+           scheduler_.pop_expired(found, expiration)) {
+      fire(expiration);
+      if (expiration.id == id) return true;
+    }
+    return false;
+  }
+  void require_watcher(std::uint16_t id) const {
+    if (id >= this->sources().size() ||
+        this->sources()[id].registration.kind != SourceKind::WATCHER) {
+      throw std::invalid_argument("source " + std::to_string(id) +
+                                  " is not a watcher of this loop");
+    }
+  }
+
   struct Cursor {
     SimulatedChannel* channel{nullptr};
     std::uint64_t sequence{0};
@@ -416,6 +505,36 @@ class SimulatedEventLoop
   }
 
   bool running_state() const { return this->running(); }
+
+  void require_started() const {
+    if (!started_) {
+      throw std::logic_error("a simulated loop steps only once it has run");
+    }
+  }
+
+  // A popped expiration: a poll tick's drain, or a timer after its drains.
+  void fire(const Expiration& expiration) {
+    if (expiration.id == INTERNAL_POLL_TIMER_ID) {
+      drain_messages(expiration.deadline);
+      return;
+    }
+    // Under every delivery, as on the realtime loop: repeat bounded
+    // sequence drains (up to one full ring plus one confirming pass)
+    // before dispatch_timer so update() + Flush() never actuate on stale
+    // state while a flooded topic still cannot starve timers.
+    const std::size_t max_passes =
+        options_.max_messages_per_tick == 0
+            ? 1
+            : (MAX_SLOTS - 1) / options_.max_messages_per_tick + 2;
+    for (std::size_t pass = 0; pass < max_passes; ++pass) {
+      if (!drain_messages(expiration.deadline) || !this->running_state()) {
+        break;
+      }
+    }
+    if (!this->running_state()) return;
+    this->dispatch_timer(expiration.id, expiration.deadline, now_,
+                         expiration.cycles);
+  }
 
   void on_register(const Registration& registration) {
     cursors_.resize(registration.id + 1);

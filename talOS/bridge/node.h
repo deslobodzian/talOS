@@ -94,7 +94,7 @@ struct SubsystemTracker {
   // one waited unread, the sum of ipc::Received::dropped over this topic's
   // reads. Its registry source row's `dropped`. Normally 0; nonzero when the
   // node's wakes to the bridge fail or the bridge falls behind, and this
-  // subsystem merges at a fraction of its rate (TODO.md RT-7).
+  // subsystem merges at a fraction of its rate.
   uint64_t requests_skipped{0};
   // Per-topic wake-arm stall guard (WakeChannelWait::arm_reader): reset on a
   // clean arm or when Tick() reads a request from this topic; trips once in
@@ -261,18 +261,22 @@ class HardwareNode {
   // the socket may never recover from (protocol::SendErrorNeedsNewSocket /
   // protocol::ReceiveErrorNeedsNewSocket: a socket shut down or defunct, or
   // its source address gone from the host) closes it; Tick() then opens a new
-  // one on the same addresses and ports (RuntimeUdpPeer::Reopen): the first
-  // attempt on the next Tick (NextDutyUs: kRetryUs later at the latest), then
-  // at most once per kReopenRetryUs, which is also the cadence while the
-  // network has no route to the gateway or a pinned local_address is not yet
-  // on the host and each attempt fails.
+  // one on the same addresses and ports (RuntimeUdpPeer::Reopen): each
+  // outage's first attempt on the next Tick (NextDutyUs: kRetryUs later at
+  // the latest), then at most once per kReopenRetryUs. The outage, and that
+  // limit, end only when an open socket has sent successfully and then
+  // received a decodable datagram from the gateway: a socket that sends but
+  // whose receive then fails (an ICMP net unreachable for each datagram) is
+  // still retried at most once per kReopenRetryUs, as is one while the
+  // network has no route to the gateway or a pinned local_address is not
+  // yet on the host and each attempt fails.
   // While it is closed nothing is sent or received, so the gateway times
   // the command out and /hw/status's state_age_us grows, as for any lost
   // link. Any other send or receive error (ECONNREFUSED while the gateway is
   // down, ENOBUFS, ...) keeps the socket: it clears by itself, and a failed
   // send duty is retried kRetryUs later.
   // stderr gets one line when an outage starts, with its errno, and one when
-  // a send succeeds again. Read only while Run() is not running.
+  // it ends. Read only while Run() is not running.
   struct SocketCounters {
     uint64_t send_failures{0};    // sends that failed, of either kind
     int last_send_error{0};       // the errno of the last send error; 0 before
@@ -549,14 +553,20 @@ class HardwareNode {
   Wakeups wakeups_{};
   SocketCounters socket_counters_{};
   // An outage: from a send/receive that closed the socket (or a pinned
-  // local_address unavailable at Open()) until recovery.
+  // local_address unavailable at Open()) until an open socket has sent and
+  // then received a decodable gateway datagram. The socket may be open
+  // meanwhile.
   bool socket_lost_{false};
+  // The socket opened in this outage has sent successfully; cleared on each
+  // (re)open.
+  bool outage_socket_sent_{false};
   // True when Open() deferred socket creation because a pinned local_address
   // was not yet on the host (EADDRNOTAVAIL/ENETUNREACH); cleared once the
   // initial peer_.Open() succeeds.
   bool socket_never_opened_{false};
-  // The last reopen attempt, on the bridge clock; none yet while
-  // !reopen_attempted_.
+  // The last reopen attempt of the current outage, on the bridge clock; none
+  // yet while !reopen_attempted_, which the outage's end (socket_lost_
+  // cleared) restores. A successful open or send does not.
   bool reopen_attempted_{false};
   uint64_t last_reopen_us_{0};
 

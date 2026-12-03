@@ -26,6 +26,15 @@ py_binary(
     deps = [":sync_manifest_lib"],
 )
 
+# naming::CheckNodeName's verdict on each name read from stdin, which
+# new_subsystem_test compares with new_subsystem.check_node_name.
+cc_binary(
+    name = "node_name_verdicts",
+    testonly = True,
+    srcs = ["node_name_verdicts.cc"],
+    deps = ["//talOS/introspection:names"],
+)
+
 py_test(
     name = "new_subsystem_test",
     size = "small",
@@ -34,8 +43,14 @@ py_test(
         "new_subsystem_test.py",
     ],
     data = [
+        ":node_name_verdicts",
+        # plan_standalone reads them from the talOS root it is given.
+        "//:.bazelversion",
+        "//:talos.bazelrc",
         "//talOS/configuration:config_parser.h",
+        "//talOS/hardware:config.h",
         "//talOS/introspection:names.h",
+        "//talOS/launcher:roster.h",
         "//tools/scaffold_testdata/gripper:golden",
         "//tools/scaffold_testdata/localizer:golden",
         "//tools/scaffold_testdata/position_cpp:golden",
@@ -44,7 +59,9 @@ py_test(
         "//tools/scaffold_testdata/position_raw_py:golden",
         "//tools/scaffold_testdata/py_localizer:golden",
         "//tools/scaffold_testdata/scaffold_py:golden",
+        "@wrist//:scaffold_files",
     ],
+    env = {"NODE_NAME_VERDICTS": "$(rootpath :node_name_verdicts)"},
     legacy_create_init = False,
     main = "new_subsystem_test.py",
     # Its only instrumented code is the configuration resolver, which it
@@ -54,6 +71,32 @@ py_test(
     # thread; its library runs under TSan in //talOS/configuration:test and
     # :config_fuzz_test.
     tags = ["no_tsan"],  # ~70 resolver starts; single-threaded; see above
+    deps = [
+        ":sync_manifest_lib",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# hardware::kMaxDioChannel and MxpPwmSharedDio's verdict on every PWM
+# channel, which new_subsystem_pins_test compares with new_subsystem's copy.
+cc_binary(
+    name = "dio_pin_verdicts",
+    testonly = True,
+    srcs = ["dio_pin_verdicts.cc"],
+    deps = ["//talOS/hardware:config"],
+)
+
+py_test(
+    name = "new_subsystem_pins_test",
+    size = "small",
+    srcs = [
+        "new_subsystem.py",
+        "new_subsystem_pins_test.py",
+    ],
+    data = [":dio_pin_verdicts"],
+    env = {"DIO_PIN_VERDICTS": "$(rootpath :dio_pin_verdicts)"},
+    legacy_create_init = False,
+    main = "new_subsystem_pins_test.py",
     deps = [":sync_manifest_lib"],
 )
 
@@ -61,26 +104,38 @@ py_test(
 # Creates DIR, outside this checkout, as a robot repository depending on
 # talOS: a copy of examples/robot_repo as new_robot.py's TEMPLATE places it.
 # bazel run //tools:new_robot -- <name> --mechanism M --lang cpp|py [--dir DIR]
-# Writes a robot directory at the workspace root, like bench/: its
+# Writes a robot directory at the workspace root, like bench/ (or under
+# bench/, examples/ or an in-tree robot with --dir): its
 # configuration (teleop, telemetry),
 # generated manifest, graph test and bundle, and its first mechanism through
 # new_subsystem.
 py_binary(
     name = "new_robot",
     srcs = [
+        # --dir is held to the layer checks' robot code roots.
+        "check_layers.py",
         "new_robot.py",
         "new_subsystem.py",
+        # An in-tree robot's row in docs/REQUIREMENTS.md's package scope.
+        "trace.py",
     ],
-    deps = [":sync_manifest_lib"],
+    deps = [
+        ":bazel_query",
+        ":sync_manifest_lib",
+    ],
 )
 
 py_test(
     name = "new_robot_test",
     size = "small",
     srcs = [
+        "check_layers.py",
+        "check_node_matrix.py",
+        "lint_test_time.py",
         "new_robot.py",
         "new_robot_test.py",
         "new_subsystem.py",
+        "trace.py",
     ],
     data = [
         "//talOS/bridge:hardware_node",
@@ -102,6 +157,7 @@ py_test(
         "no_tsan",
     ],
     deps = [
+        ":bazel_query",
         ":sync_manifest_lib",
         "//talOS/python:talos",
         "@rules_python//python/runfiles",
@@ -119,10 +175,14 @@ py_test(
     size = "medium",
     timeout = "short",
     srcs = [
+        "check_layers.py",
+        "check_node_matrix.py",
+        "lint_test_time.py",
         "new_robot.py",
         "new_robot_test.py",
         "new_subsystem.py",
         "scaffold_sim_test.py",
+        "trace.py",
         # Its wait for a session to be up, and its ordered stop.
         "//talOS/build:sim_check.py",
     ],
@@ -148,6 +208,7 @@ py_test(
         "no_macos_sanitizer",
     ],
     deps = [
+        ":bazel_query",
         ":sync_manifest_lib",
         "//talOS/memory:shm_name",
         "@rules_python//python/runfiles",
@@ -203,12 +264,35 @@ py_library(
 py_test(
     name = "sim_sh_test",
     size = "small",
-    srcs = ["sim_sh_test.py"],
+    srcs = [
+        "sim_sh_test.py",
+        "sim_sh_test_support.py",
+    ],
     data = ["//:sim.sh"],
     legacy_create_init = False,
     shard_count = 4,
     deps = [
         ":sharded_test_loader",
+        ":sync_manifest_lib",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# ./sim.sh's stop on the real clock, in the same stub workspace: it waits
+# about 2.4 s for a stub launcher's orderly stop after SIGTERM, still waits
+# for it when a second stop signal arrives during its cleanup, and times
+# how soon it leaves after gradlew exits early (integration lane).
+py_test(
+    name = "sim_sh_stop_test",
+    size = "small",
+    srcs = [
+        "sim_sh_stop_test.py",
+        "sim_sh_test_support.py",
+    ],
+    data = ["//:sim.sh"],
+    legacy_create_init = False,
+    tags = ["integration"],
+    deps = [
         ":sync_manifest_lib",
         "@rules_python//python/runfiles",
     ],
@@ -246,26 +330,37 @@ py_test(
 )
 
 # bazel run //tools:check_node_matrix -- [--baseline FILE] [PATH...]
-# Reports each node test's docs/TESTING.md §7 matrix cases: present, n/a
-# with its reason, covered by a parity run, or missing (exit 1). CI (the lint job) runs it with
+# Reports each node test's docs/TESTING.md §7 matrix cases: present, may
+# skip (case 12), n/a with its reason, covered by a parity run, or missing
+# (exit 1). CI (the lint job) runs it with
 # --baseline check_node_matrix_baseline.txt, the missing cases that may only
-# shrink.
+# shrink. It reads preprocessor literals as trace.py does.
 py_binary(
     name = "check_node_matrix",
-    srcs = ["check_node_matrix.py"],
+    srcs = [
+        "check_layers.py",
+        "check_node_matrix.py",
+        "trace.py",
+    ],
+    deps = [":bazel_query"],
 )
 
 py_test(
     name = "check_node_matrix_test",
     size = "small",
     srcs = [
+        "check_layers.py",
         "check_node_matrix.py",
         "check_node_matrix_test.py",
         "new_subsystem.py",
+        "trace.py",
     ],
     legacy_create_init = False,
     main = "check_node_matrix_test.py",
-    deps = [":sync_manifest_lib"],
+    deps = [
+        ":bazel_query",
+        ":sync_manifest_lib",
+    ],
 )
 
 # The `bazel query --keep_going` exit-3 classifier check_layers.py and
@@ -300,6 +395,7 @@ py_test(
     srcs = [
         "lint_test_time.py",
         "lint_test_time_test.py",
+        "trace.py",
     ],
     legacy_create_init = False,
     main = "lint_test_time_test.py",
@@ -308,8 +404,9 @@ py_test(
 # python3 tools/check_testing_rules.py (CI: the lint job)
 # Enforces docs/TESTING.md §6.7 (perf targets depend unconditionally on
 # //talOS/process:host_qualification, use StallMeter, and record
-# host_unqualified/[HOST_UNQUALIFIED]) and §8.2 (e2e/soak targets and
-# talos_sim_test preserve failure artifacts under TEST_UNDECLARED_OUTPUTS_DIR).
+# host_unqualified/[HOST_UNQUALIFIED]), §8.2 (e2e/soak targets and
+# talos_sim_test preserve failure artifacts under TEST_UNDECLARED_OUTPUTS_DIR)
+# and §6.4 (no test computes a number from a process id).
 py_test(
     name = "check_testing_rules_test",
     size = "small",
@@ -349,6 +446,22 @@ py_test(
     main = "check_links_test.py",
 )
 
+# python3 tools/check_todo_citations.py (CI: the lint job)
+# Every TODO.md entry a tracked file cites is an open entry of TODO.md;
+# known citations in todo_citations_baseline.txt, which may only shrink.
+# The test runs the script on throwaway git repositories (git must be on
+# PATH).
+py_test(
+    name = "check_todo_citations_test",
+    size = "small",
+    srcs = [
+        "check_todo_citations.py",
+        "check_todo_citations_test.py",
+    ],
+    legacy_create_init = False,
+    main = "check_todo_citations_test.py",
+)
+
 # python3 tools/trace.py --check (CI: the lint job)
 # Every SAFE, CONTRACT and P0 requirement has a tagged test or a cited
 # verification; gaps are listed with their TODO item in trace_waivers.txt.
@@ -375,6 +488,47 @@ py_test(
     ],
     legacy_create_init = False,
     main = "check_deps_listed_test.py",
+)
+
+# python3 tools/check_wire_byte_order.py (CI: the lint job)
+# REQ-CONTRACT-03: the wire codecs tools/wire_codecs.txt lists write every
+# multi-byte field by shifts, never as the host's object representation,
+# which no golden vector on a little-endian host can tell apart.
+py_test(
+    name = "check_wire_byte_order_test",
+    size = "small",
+    srcs = [
+        "check_wire_byte_order.py",
+        "check_wire_byte_order_test.py",
+        # Its notion of a test source.
+        "lint_test_time.py",
+    ],
+    legacy_create_init = False,
+    main = "check_wire_byte_order_test.py",
+)
+
+# flatc (the binary Bazel resolves, which must be MODULE.bazel's bazel_dep
+# version) and the runtimes its bindings run on: the Python pin equals it,
+# and Studio's npm flatbuffers equals it or the recorded pair.
+py_test(
+    name = "flatbuffers_versions_test",
+    size = "small",
+    srcs = ["flatbuffers_versions_test.py"],
+    data = [
+        "//:MODULE.bazel",
+        "//studio:package.json",
+        "//studio:pnpm-lock.yaml",
+        "//talOS/python:requirements.txt",
+        "@flatbuffers//:flatc",
+    ],
+    env = {
+        "FLATC": "$(rootpath @flatbuffers//:flatc)",
+        "MODULE_BAZEL": "$(rootpath //:MODULE.bazel)",
+        "PYTHON_REQUIREMENTS": "$(rootpath //talOS/python:requirements.txt)",
+        "STUDIO_PACKAGE_JSON": "$(rootpath //studio:package.json)",
+        "STUDIO_PNPM_LOCK": "$(rootpath //studio:pnpm-lock.yaml)",
+    },
+    legacy_create_init = False,
 )
 
 # bazel run //tools:data_flow_sizes
@@ -422,6 +576,14 @@ py_test(
 # RULES.md 4: no commit since the merge base sets `commissioned = true` or
 # changes a CAN id in a robot or bench config without the person's
 # `Commissioned-By: <name>` trailer.
+# A robot repository runs the same check on its own history with
+# `bazel run @talos//tools:check_commissioning -- --base origin/main`
+# (examples/robot_repo/prepush.sh), from the workspace bazel ran in.
+py_binary(
+    name = "check_commissioning",
+    srcs = ["check_commissioning.py"],
+)
+
 # Fast-lane unit tests (no git subprocesses) for REQ-DEV-33.
 py_test(
     name = "check_commissioning_unit_test",
@@ -476,7 +638,10 @@ py_test(
     size = "small",
     srcs = ["prepush_test.py"],
     data = [
+        "check_commissioning.py",
+        "check_copy_lock.sh",
         "check_host_includes.py",
+        "check_robot_repository.sh",
         "make_sources_read_only.py",
         "prepush.sh",
         "prepush_robot_repository.sh",
@@ -488,6 +653,58 @@ py_test(
         ":sharded_test_loader",
         "@rules_python//python/runfiles",
     ],
+)
+
+# python3 tools/make_sources_read_only.py (CI's read-only source step,
+# tools/prepush.sh's read-only step) clears the write bits of every tracked
+# file. The test runs it in a throwaway repository.
+py_test(
+    name = "make_sources_read_only_test",
+    size = "small",
+    srcs = ["make_sources_read_only_test.py"],
+    data = ["make_sources_read_only.py"],
+    legacy_create_init = False,
+    deps = ["@rules_python//python/runfiles"],
+)
+
+# tools/sanitizer_lane.sh asan|tsan [BAZEL_FLAG...] (CI's sanitizer jobs,
+# tools/prepush.sh --full) runs the instrumented suite. The test runs it with
+# a stub bazel.
+py_test(
+    name = "sanitizer_lane_test",
+    size = "small",
+    srcs = ["sanitizer_lane_test.py"],
+    data = ["sanitizer_lane.sh"],
+    legacy_create_init = False,
+    deps = ["@rules_python//python/runfiles"],
+)
+
+# tools/source_lints.sh [--base REV] (CI's lint job, tools/prepush.sh's
+# source-lints step) runs the lints that need no Bazel. The test runs it, with
+# the real lints, against a throwaway repository that breaks one at a time.
+# Over 5 s: runs the script (ten lint processes) and git in a temporary
+# repository for each of about a dozen cases; integration lane.
+py_test(
+    name = "source_lints_test",
+    size = "small",
+    srcs = ["source_lints_test.py"],
+    data = [
+        "bazel_query.py",
+        "check_commissioning.py",
+        "check_deps_listed.py",
+        "check_layers.py",
+        "check_links.py",
+        "check_node_matrix.py",
+        "check_testing_rules.py",
+        "check_todo_citations.py",
+        "check_wire_byte_order.py",
+        "lint_test_time.py",
+        "source_lints.sh",
+        "trace.py",
+    ],
+    legacy_create_init = False,
+    tags = ["integration"],
+    deps = ["@rules_python//python/runfiles"],
 )
 
 # tools/check_robot_repository.sh PATH [BAZEL_FLAG...] (tools/prepush.sh,
@@ -538,7 +755,9 @@ py_test(
 )
 
 # python3 tools/test_rio_in_the_loop.py: its narrowing of the bench config
-# to the subject's subsystem (subject_config), pure text in and out.
+# to the subject's subsystem (subject_config), pure text in and out, and its
+# judges of the RoboRIO program's States, and its session gate, held to the
+# launcher's own session lock check.
 py_test(
     name = "test_rio_in_the_loop_test",
     size = "small",
@@ -546,8 +765,13 @@ py_test(
         "test_rio_in_the_loop.py",
         "test_rio_in_the_loop_test.py",
     ],
+    data = ["//talOS/launcher"],
     legacy_create_init = False,
     main = "test_rio_in_the_loop_test.py",
+    deps = [
+        "//talOS/memory:shm_name",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 # python3 tools/check_host_includes.py DIR (tools/prepush.sh, after the build)
@@ -578,6 +802,22 @@ py_test(
     main = "run_clang_tidy_test.py",
 )
 
+# The tracked first-party headers .clang-tidy's HeaderFilterRegex
+# does not match (clang-tidy reports nothing in them) are exactly a baseline.
+# Reads .clang-tidy and `git ls-files` from the source tree beside this file,
+# which are not Bazel inputs, so it is never cached (`external`).
+py_test(
+    name = "run_clang_tidy_header_filter_test",
+    size = "small",
+    srcs = [
+        "run_clang_tidy.py",
+        "run_clang_tidy_header_filter_test.py",
+    ],
+    legacy_create_init = False,
+    main = "run_clang_tidy_header_filter_test.py",
+    tags = ["external"],
+)
+
 # tools/tidy.sh (CI's clang-tidy selection locally, with Linux x86_64 GCC 14
 # libstdc++ fallback when clang 18 cannot parse the host standard library).
 py_test(
@@ -599,7 +839,7 @@ py_test(
 
 # python3 tools/run_rio_clang_tidy.py (CI's rio-adapter job)
 # Sanitizes GradleRIO's compile_commands.json and runs clang-tidy-18 over
-# controller_processor/rio/src/main/cpp and src/main/include (CI-12).
+# controller_processor/rio/src/main/cpp and src/main/include.
 py_test(
     name = "run_rio_clang_tidy_test",
     size = "small",
@@ -639,12 +879,16 @@ py_test(
 )
 
 # tools/deploy.sh argument validation, prefix checks, and rollback safety
-# (REQ-OPS-50, REQ-OPS-54) with stub bundles.
+# (REQ-OPS-50, REQ-OPS-54) with stub bundles, and install's refusal of a
+# manifest the real launcher refuses (REQ-OPS-47, REQ-OPS-50).
 py_test(
     name = "deploy_test",
     size = "small",
     srcs = ["deploy_test.py"],
-    data = ["deploy.sh"],
+    data = [
+        "deploy.sh",
+        "//talOS/launcher",
+    ],
     legacy_create_init = False,
     deps = ["@rules_python//python/runfiles"],
 )

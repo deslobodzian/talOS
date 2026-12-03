@@ -3,7 +3,6 @@
 // the viewport draws, in the field frame the field model is drawn in, with
 // pieces out of play not drawn.
 
-// REQ-DEV-43
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
@@ -13,6 +12,7 @@ import {KEYFRAME_EVERY, MAX_HISTORY_BYTES, MAX_PIECES, PiecesDecoder, PiecesHist
 import {FIELD_MODEL_ROTATION_X} from '../src/panels/pose3d/field_model';
 import {type PieceRecord, piecesMessage} from './pieces_message';
 
+// REQ-DEV-43
 test('a keyframe, then a delta, decode to the latest view', () => {
   const decoder = new PiecesDecoder();
   // A delta before any keyframe is no view.
@@ -43,6 +43,7 @@ test('a keyframe, then a delta, decode to the latest view', () => {
   assert.equal(decoder.snapshot()!.sample_time_ns, '20');
 });
 
+// REQ-DEV-43
 test('the instances are the pieces in play, where the field model has them', () => {
   const decoder = new PiecesDecoder();
   decoder.apply(piecesMessage(true, 3, 0.075, 1n, [

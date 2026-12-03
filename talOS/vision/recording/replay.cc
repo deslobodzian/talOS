@@ -15,6 +15,7 @@
 #include <tuple>
 #include <vector>
 
+#include "talOS/vision/localization.h"
 #include "talOS/vision/pipeline.h"
 #include "talOS/vision/recording/recording.h"
 
@@ -27,41 +28,6 @@ std::string ReadFile(const std::string& path) {
     throw std::runtime_error("cannot read " + path);
   }
   return {std::istreambuf_iterator<char>{in}, {}};
-}
-
-// The camera node's range filter (vision::Vision::FilterDetections).
-std::uint32_t FilterDetections(std::vector<TagDetection3D>& detections,
-                               double max_range_m) {
-  std::uint32_t rejected = 0;
-  std::size_t accepted = 0;
-  for (std::size_t i = 0; i < detections.size(); ++i) {
-    const auto& detection = detections[i];
-    if (!detection.valid) {
-      continue;
-    }
-    const double range = detection.T_camera_tag.translation().norm();
-    if (!std::isfinite(range) || range > max_range_m) {
-      ++rejected;
-      continue;
-    }
-    if (accepted != i) {
-      detections[accepted] = std::move(detections[i]);
-    }
-    ++accepted;
-  }
-  detections.resize(accepted);
-  return rejected;
-}
-
-// The camera node's acceptance gate (vision::Vision::AcceptEstimate).
-bool AcceptEstimate(const RobotPoseEstimate& e, double max_reprojection_px,
-                    double field_length_m, double field_width_m) {
-  const auto& t = e.T_field_robot.translation();
-  return e.validity.valid && t.allFinite() &&
-         e.T_field_robot.rotation().rotationMatrix().allFinite() &&
-         std::isfinite(e.reprojection_error_px) &&
-         e.reprojection_error_px <= max_reprojection_px && t.x() >= 0 &&
-         t.y() >= 0 && t.x() <= field_length_m && t.y() <= field_width_m;
 }
 
 double WrapAngle(double rad) {
@@ -240,6 +206,18 @@ bool ReplayFrames(const std::string& frames_dir,
       config.min_decision_margin = overrides.min_decision_margin.value_or(
           context.detector.min_decision_margin);
       config.intrinsics = context.intrinsics;
+      // The sidecar keeps the calibrated size as the camera's width and
+      // height, not in its intrinsics.
+      if (context.width <= 0 || context.height <= 0) {
+        if (error != nullptr) {
+          *error = stem;
+          error->append(".json: no camera width and height");
+        }
+        return false;
+      }
+      config.intrinsics.image_width = static_cast<std::uint32_t>(context.width);
+      config.intrinsics.image_height =
+          static_cast<std::uint32_t>(context.height);
       config.mounting = CameraMounting::FromExtrinsics(
           context.mounting.x_m, context.mounting.y_m, context.mounting.z_m,
           context.mounting.roll_rad, context.mounting.pitch_rad,
@@ -300,7 +278,7 @@ bool ReplayFrames(const std::string& frames_dir,
                          ? std::optional<std::string>{}
                          : std::optional<std::string>{d.reject_reason});
       }
-      FilterDetections(detections, overrides.max_range_m);
+      FilterDetectionsByRange(detections, overrides.max_range_m);
       const RobotPoseEstimate estimate =
           SolveMultiTagRobotPose(detections, 0, config.mounting, layout.layout,
                                  config.intrinsics, config.validation_options);
@@ -316,9 +294,8 @@ bool ReplayFrames(const std::string& frames_dir,
       }
       const bool accepted =
           result.success &&
-          AcceptEstimate(estimate,
-                         config.validation_options.max_reprojection_error_px,
-                         layout.dims.length_m, layout.dims.width_m);
+          AcceptPoseEstimate(estimate, config.validation_options,
+                             layout.dims.length_m, layout.dims.width_m);
 
       ++stats->frames;
       if (recorded.observation.valid) {

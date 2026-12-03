@@ -1,10 +1,10 @@
 """Tests //controller_processor/rio:gradlew staging, stamping and forwarding.
 
-REQ-DEV-30, REQ-OPS-25, REQ-CONTRACT-30: the Bazel-exported gradlew runner
-stages controller_processor/rio and its talOS sources into a cache directory
-without mutating the checkout, stamps -PtalosRevision/-PtalosDirty from the
-talOS checkout, forwards the caller's .wpilib/wpilib_preferences.json and CLI
-arguments, and preserves mtimes for unchanged files.
+The Bazel-exported gradlew runner stages controller_processor/rio and its
+talOS sources into a cache directory without mutating the checkout, stamps
+-PtalosRevision/-PtalosDirty from the talOS checkout, forwards the caller's
+.wpilib/wpilib_preferences.json and CLI arguments, and preserves mtimes for
+unchanged files.
 """
 
 import fcntl
@@ -39,6 +39,43 @@ def _make_fake_jdk(root, extra_script=""):
         )
     os.chmod(java, 0o755)
     return jdk
+
+
+def _talos_root():
+    """The talOS checkout the runner stamps from: the directory of the
+    MODULE.bazel in the runner's runfiles, resolved as the runner does."""
+    repo = os.environ["RIO_GRADLEW"].split("/", 1)[0]
+    module = runfiles.Create().Rlocation(f"{repo}/MODULE.bazel")
+    assert module and os.path.isfile(module), module
+    return os.path.dirname(os.path.realpath(module))
+
+
+def _git(root, *args):
+    proc = subprocess.run(
+        ["git", "-C", root, *args], capture_output=True, text=True, check=False
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _expected_stamp(root):
+    """The stamp a checkout's own git reports, computed apart from the
+    runner: its HEAD's first 16 hex digits and whether its tree is dirty, or
+    nothing when root is not the top of a git work tree."""
+    top = _git(root, "rev-parse", "--show-toplevel")
+    if not top or os.path.realpath(top) != os.path.realpath(root):
+        return []
+    head = _git(root, "rev-parse", "HEAD")
+    status = _git(root, "--no-optional-locks", "status", "--porcelain")
+    dirty = "false" if status == "" else "true"
+    return [f"-PtalosRevision={head[:16]}", f"-PtalosDirty={dirty}"]
+
+
+def _stamp_args(gargs):
+    return [
+        a
+        for a in gargs
+        if a.startswith(("-PtalosRevision=", "-PtalosDirty="))
+    ]
 
 
 class GradlewRunnerTest(unittest.TestCase):
@@ -110,7 +147,7 @@ class GradlewRunnerTest(unittest.TestCase):
         with open(out_json, encoding="utf-8") as f:
             return json.load(f), cache_dir
 
-    # REQ-DEV-30, REQ-CONTRACT-30
+    # REQ-CONTRACT-30
     def test_stages_project_and_talos_sources_and_forwards_args(self):
         with tempfile.TemporaryDirectory() as tmp:
             result, cache = self._run_gradlew(
@@ -158,17 +195,12 @@ class GradlewRunnerTest(unittest.TestCase):
             self.assertIn("buildRio", gargs)
             self.assertIn("-Pcompanion=10.0.0.2", gargs)
             self.assertIn("--offline", gargs)
-            rev_args = [a for a in gargs if a.startswith("-PtalosRevision=")]
-            dirty_args = [a for a in gargs if a.startswith("-PtalosDirty=")]
-            if rev_args:
-                self.assertRegex(
-                    rev_args[0], r"^-PtalosRevision=[0-9a-f]{16}$"
-                )
-                self.assertIn(
-                    dirty_args[0], ("-PtalosDirty=true", "-PtalosDirty=false")
-                )
+            # This test runs from a talOS git work tree (as the refusal test
+            # below requires), so a revision exists and must be stamped.
+            expected = _expected_stamp(_talos_root())
+            self.assertNotEqual(expected, [], _talos_root())
+            self.assertEqual(_stamp_args(gargs), expected, gargs)
 
-    # REQ-DEV-30, REQ-OPS-25
     def test_forwards_caller_wpilib_preferences_and_resets_when_absent(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = os.path.join(tmp, "cache")
@@ -243,7 +275,28 @@ class GradlewRunnerTest(unittest.TestCase):
                         f"Gradle should not have been invoked for {cli_args}",
                     )
 
-    # REQ-DEV-30, REQ-OPS-25
+    # REQ-CONTRACT-30: with no git history to read (GIT_DIR names an empty
+    # directory, as for a talOS copy), the runner adds no stamp and forwards
+    # the caller's own -PtalosRevision/-PtalosDirty, which build.gradle then
+    # stamps; in a git work tree the same arguments are refused (above).
+    def test_no_revision_adds_no_stamp_and_forwards_the_callers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            no_git = os.path.join(tmp, "no_git")
+            os.makedirs(no_git)
+            result, _ = self._run_gradlew(
+                tmp,
+                ["buildRio"],
+                extra_env={"GIT_DIR": no_git},
+            )
+            self.assertEqual(_stamp_args(result["gradle_args"]), [])
+            supplied = ["-PtalosRevision=0123456789abcdef", "-PtalosDirty=false"]
+            result, _ = self._run_gradlew(
+                tmp,
+                ["buildRio", *supplied],
+                extra_env={"GIT_DIR": no_git},
+            )
+            self.assertEqual(_stamp_args(result["gradle_args"]), supplied)
+
     def test_distinct_cache_dirs_per_caller_workspace_and_prefs(self):
         with tempfile.TemporaryDirectory() as tmp:
             xdg = os.path.join(tmp, "xdg")
@@ -306,7 +359,6 @@ class GradlewRunnerTest(unittest.TestCase):
             ) as f:
                 self.assertNotIn("teamNumber", json.load(f))
 
-    # REQ-DEV-25, REQ-DEV-30
     def test_flock_held_while_gradle_runs_and_released_on_exit(self):
         probe_lock_script = (
             "lock_path = os.environ['EXPECTED_LOCK_PATH']\n"
@@ -337,7 +389,6 @@ class GradlewRunnerTest(unittest.TestCase):
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
-    # REQ-DEV-25, REQ-DEV-30
     def test_sigterm_forwarded_to_gradle_and_releases_lock(self):
         # Block SIGTERM before signalling readiness and consume it with
         # sigwait() rather than signal.pause(): pause() sleeps forever if
