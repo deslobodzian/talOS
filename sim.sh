@@ -342,7 +342,13 @@ CLEANED=0
 cleanup() {
   [ "$CLEANED" = "1" ] && return
   CLEANED=1
-  trap - EXIT INT TERM
+  # A further SIGINT or SIGTERM (a second Ctrl-C, or GNU timeout's signal to
+  # the whole process group after its first to sim.sh) is ignored from here,
+  # so sim.sh always stops its launcher and returns only once it has ended
+  # its session. What cleanup starts inherits the ignore; nothing it starts
+  # needs a signal to end.
+  trap - EXIT
+  trap '' INT TERM
   if [ -n "$SLEEP_PID" ]; then
     # Reaped here, quietly: bash would otherwise report the killed sleep
     # ("Terminated: 15") when it next collects a child.
@@ -405,9 +411,18 @@ cleanup() {
   wait 2>/dev/null
   echo "sim.sh: session logs in $SESSION_DIR (launcher/RIO output in $LOG_DIR)"
 }
+# A stop signal: cleanup, then exit with status $1. It ignores the next
+# signal first, as cleanup does; one that arrived before that and runs this
+# again inside the first cleanup returns to it rather than exiting.
+on_stop() {
+  trap '' INT TERM
+  [ "$CLEANED" = "1" ] && return
+  cleanup
+  exit "$1"
+}
 trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
+trap 'on_stop 130' INT
+trap 'on_stop 143' TERM
 
 track() { PIDS="$PIDS $1"; NAMES="$NAMES $2"; }
 

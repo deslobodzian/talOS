@@ -1,5 +1,7 @@
 """sim.sh's stop on the real clock: the grace it gives the launcher after
-SIGTERM, and how promptly it leaves when the WPILib simulation exits early.
+SIGTERM, that a second stop signal during its cleanup still leaves it
+waiting for the launcher, and how promptly it leaves when the WPILib
+simulation exits early.
 
 Each runs sim.sh in sim_sh_test_support's scratch workspace, on stub
 processes that take real time (the integration lane, docs/TESTING.md §9).
@@ -121,6 +123,99 @@ class SimShStopTest(SimShTestCase):
             f"launcher was SIGKILLed before completing a {stop_s} s "
             f"shutdown:\n{out}",
         )
+
+    def _assert_second_signal_waits_for_launcher(self, first, second,
+                                                 expected_rc):
+        """`first` to sim.sh, then `second(pid)` once its cleanup has begun;
+        sim.sh must still stop and wait for its launcher."""
+        self._setup_fast_stubs()
+        pid_file = os.path.join(self.tmp, "launcher_pid")
+        release = os.path.join(self.tmp, "launcher_release")
+        exited = os.path.join(self.tmp, "launcher_exited")
+        # A launcher whose orderly stop lasts until the test releases it: it
+        # is still ending when the second signal arrives. SIGINT reaches it
+        # ignored (an asynchronous command of a non-interactive shell), so
+        # only sim.sh's TERM stops it.
+        put(os.path.join(self.root, "bazel-bin", "talOS", "launcher",
+                         "launcher"),
+            "#!/bin/sh\n"
+            'out_dir=""\n'
+            'session_id=""\n'
+            'while [ $# -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    --output-dir) out_dir="$2"; shift ;;\n'
+            '    --session-id) session_id="$2"; shift ;;\n'
+            '  esac\n'
+            '  shift\n'
+            'done\n'
+            f'echo $$ > {shlex.quote(pid_file)}\n'
+            'mkdir -p "$out_dir/$session_id"\n'
+            'printf "{}\\n" > "$out_dir/$session_id/graph.json"\n'
+            'sp=""\n'
+            f'trap \'[ -n "$sp" ] && kill "$sp" 2>/dev/null; '
+            f'while [ ! -f {shlex.quote(release)} ]; do sleep 0.01; done; '
+            f'echo done > {shlex.quote(exited)}; exit 0\' TERM\n'
+            'sleep 30 &\n'
+            'sp=$!\n'
+            'wait "$sp"\n',
+            0o755)
+        log_root = os.path.join(self.tmp, f"sim_logs_twice_{first.name}")
+        env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
+        # Its own process group, as GNU timeout (without --foreground) puts
+        # it in: the group signal below reaches sim.sh and its launcher.
+        proc = subprocess.Popen(
+            [STOP_BASH, self.sim, "--config", CONFIG, "--sim-gateway",
+             "--no-studio"],
+            cwd=self.root, env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        self.addCleanup(put, release, "")
+        seen = []
+        try:
+            for line in proc.stdout:
+                seen.append(line)
+                if "running. Ctrl-C stops everything." in line:
+                    break
+            else:
+                self.fail(f"sim.sh exited before running: {''.join(seen)}")
+            proc.send_signal(first)
+            for line in proc.stdout:
+                seen.append(line)
+                if "sim.sh: shutting down" in line:
+                    break
+            else:
+                self.fail(f"sim.sh printed no cleanup line: {''.join(seen)}")
+            # sim.sh is in its cleanup and its launcher is still ending.
+            second(proc.pid)
+            put(release, "")
+            rest, _ = proc.communicate(timeout=10)
+            out = "".join(seen) + (rest or "")
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            self.fail("sim.sh did not exit after its launcher did")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, expected_rc, out)
+        self.assertIn("sim.sh: session logs in", out)
+        self.assertTrue(os.path.exists(exited), out)
+        with open(pid_file, encoding="utf-8") as f:
+            launcher = int(f.read())
+        # Reaped by sim.sh before it returned, not left running or orphaned.
+        with self.assertRaises(ProcessLookupError):
+            os.kill(launcher, 0)
+
+    # REQ-DEV-05: GNU timeout -s INT (without --foreground) signals sim.sh,
+    # then its whole process group; the second SIGINT lands in cleanup.
+    def test_group_sigint_during_cleanup_still_waits_for_launcher(self):
+        self._assert_second_signal_waits_for_launcher(
+            signal.SIGINT, lambda pid: os.killpg(pid, signal.SIGINT), 130)
+
+    # REQ-DEV-05: a second SIGTERM (or Ctrl-C) while sim.sh is stopping.
+    def test_second_sigterm_during_cleanup_still_waits_for_launcher(self):
+        self._assert_second_signal_waits_for_launcher(
+            signal.SIGTERM, lambda pid: os.kill(pid, signal.SIGTERM), 143)
 
     # REQ-DEV-05, REQ-DEV-06
     def test_wpilib_early_exit_without_failure_marker_exits_promptly(self):
