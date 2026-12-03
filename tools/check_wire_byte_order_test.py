@@ -72,6 +72,20 @@ class CheckWireByteOrderTest(unittest.TestCase):
             "const auto* p = (uint8_t const* volatile)&h;",
             "auto* p = static_cast<const ::uint8_t* const>(pointer);",
             "auto* p = static_cast<char8_t*>(pointer);",
+            # Compiler-builtin and bounds-checked memory copies.
+            "__builtin_memcpy(out, &value, 4);",
+            "memcpy_s(out, 8, &value, 4);",
+            "__builtin_memmove(out, &value, 4);",
+            "memmove_s(out, 8, &value, 4);",
+            # C-style and static_cast to wider scalar pointers (stores & loads).
+            "*(uint32_t*)p = v;",
+            "*(const uint16_t*)p;",
+            "*static_cast<uint32_t*>(vp) = v;",
+            "auto x = *static_cast<const std::uint64_t*>(vp);",
+            "*(::std::int32_t*)out = v;",
+            "*(unsigned int*)out = v;",
+            "*(long double*)out = x;",
+            "((uint16_t*)out)[0] = v;",
         ]
         for line in cases:
             with self.subTest(line=line):
@@ -93,6 +107,9 @@ class CheckWireByteOrderTest(unittest.TestCase):
             "using B = ::std::uint8_t;\nPut((const B*)&h, 8);",
             "typedef char8_t U8;\nusing P = const U8*;\nPut((P)(&h), 8);",
             "using Bytes = const uint8_t*;\nPut(static_cast<Bytes>(v), 8);",
+            "using Word = uint32_t;\n*(Word*)out = v;",
+            "using WordPtr = uint32_t*;\n*(WordPtr)out = v;",
+            "using WordPtr = uint32_t*;\n*static_cast<WordPtr>(vp) = v;",
         ]
         for code in cases:
             with self.subTest(code=code):
@@ -113,7 +130,10 @@ class CheckWireByteOrderTest(unittest.TestCase):
                 "void Put(Bytes);\n"
                 "Bytes Begin(Bytes data) { return data; }\n"
                 "using Word = uint32_t;\n"
-                "auto w = (Word)value;\n")
+                "auto w = (Word)value;\n"
+                "void PutU32(uint32_t*);\n"
+                "void PutConst(const uint32_t*) const;\n"
+                "constexpr auto kPtrSize = sizeof(uint32_t*) + 1;\n")
         self.assertEqual(run({CODEC: GOOD + code}), [])
 
     # REQ-CONTRACT-03
