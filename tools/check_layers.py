@@ -5104,7 +5104,10 @@ def main(argv=None):
 
     failures = 0
     files = tracked_files(root=root)
-    standalone = not any(p.startswith("talOS/") for p in files)
+    talos_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    target_root = os.path.realpath(root if root is not None else os.getcwd())
+    standalone = (target_root != talos_root
+                  and not any(p.startswith("talOS/") for p in files))
     if not args.source_only:
         if standalone:
             print("check_layers: standalone robot repository requires "
@@ -5124,7 +5127,6 @@ def main(argv=None):
         is_symlink=symlink_check)
     talos_files, talos_read = None, None
     if standalone:
-        talos_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         if os.path.isdir(os.path.join(talos_root, "talOS", "python", "talos")):
             talos_files = [
                 os.path.relpath(os.path.join(d, f), talos_root).replace(
