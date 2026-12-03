@@ -9,10 +9,12 @@
 # From the workspace that holds this script, whatever the working
 # directory, it runs, in order:
 #
-#   test-time    tools/lint_test_time.py: no wall clock in tests or node
-#                code, no test retries (docs/TESTING.md §6.1, §8.1;
-#                exceptions in tools/lint_test_time_allowlist.txt, which
-#                may only shrink)
+#   test-time    tools/lint_test_time.py [--base <rev>]: no wall clock in
+#                tests or node code, no test retries (docs/TESTING.md §6.1,
+#                §8.1; exceptions in tools/lint_test_time_allowlist.txt); with
+#                --base, tools/lint_test_time_frozen.txt adds no key and
+#                raises no count since the merge base with <rev> (a base
+#                without the file holds none)
 #   testing-rules  tools/check_testing_rules.py [--base <rev>]: every perf
 #                target carries host qualification (docs/TESTING.md §6.7),
 #                every e2e/soak target preserves failure artifacts under
@@ -99,7 +101,7 @@ lint() {  # lint NAME COMMAND...
   fi
 }
 
-lint test-time "$python" tools/lint_test_time.py
+lint test-time "$python" tools/lint_test_time.py ${base:+--base "$base"}
 lint testing-rules "$python" tools/check_testing_rules.py ${base:+--base "$base"}
 lint links "$python" tools/check_links.py
 lint todo-citations "$python" tools/check_todo_citations.py ${base:+--base "$base"}

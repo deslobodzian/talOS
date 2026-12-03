@@ -257,8 +257,10 @@ Where RULES.md 12 is read too broadly or too narrowly:
    widened pattern found are a `baseline:` section of that file, observed
    and not yet reviewed, and closed: `tools/lint_test_time_frozen.txt`
    holds its keys and exact counts, so a new hit cannot join it, a key
-   whose baseline line is gone fails until it is deleted, and a lowered
-   line fails until its frozen count is lowered with it. The lint does not see a timed wait on a
+   whose baseline line is gone fails until it is deleted, a lowered
+   line fails until its frozen count is lowered with it, and under
+   `--base` (CI and prepush) each frozen count is held to the merge base so
+   one commit cannot raise both files together. The lint does not see a timed wait on a
    descriptor, a condition variable or a future (`poll`/`select`/
    `epoll_wait` on a descriptor, `wait_for`, `wait_until`,
    `Event.wait(t)`), a timeout argument (`subprocess`'s `timeout=`,
@@ -672,7 +674,8 @@ compiles against a workstation's installed package and fails in CI
 build, reads the build's `.d` files for it).
 `tools/prepush.sh`, the pre-push rung
 ([DEVELOPMENT.md §5](DEVELOPMENT.md#5-verification-ladder)), reproduces
-them. CI's source lints (test time, testing rules (`perf` host qualification,
+them. CI's source lints (test time (its frozen baseline held to the diff base),
+testing rules (`perf` host qualification,
 `e2e`/`soak` failure artifacts, no number or shared name from a process
 id, its pid-name baseline held to the diff base), links, TODO.md citations
 (`tools/check_todo_citations.py`, its baseline held to the diff base), requirement trace, node test
