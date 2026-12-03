@@ -124,9 +124,9 @@ std::string CurrentTestName() {
 
 // Copies a failing test's session directory into `undeclared_outputs_dir`
 // (Bazel's TEST_UNDECLARED_OUTPUTS_DIR) so CI archives manifest.json,
-// talos.log, and every member log beside the test log (docs/TESTING.md §8.2,
-// TODO.md INC-10). Returns true iff the artifacts were copied elsewhere so the
-// caller may remove `source_dir`; returns false (keeping `source_dir` in place)
+// talos.log, and every member log beside the test log (docs/TESTING.md
+// §8.2). Returns true iff the artifacts were copied elsewhere so the caller
+// may remove `source_dir`; returns false (keeping `source_dir` in place)
 // when `undeclared_outputs_dir` is unset or copying fails. Never throws.
 bool PreserveFailureArtifacts(const std::filesystem::path& source_dir,
                               const std::string& label,
@@ -187,7 +187,9 @@ void FinishSessionDir(const std::string& output_dir,
 // "alpha <run>"; run 1 also writes "alpha 1 ticked" once it has printed
 // twenty ticks. Once `crash` exists, run 0 exits 1. A stop signalled before
 // both are ready could end a stub by the signal rather than its trap. Each
-// alpha run starts with a 16 KiB line, more than a terminal holds.
+// alpha run starts with a 16 KiB line, more than a terminal holds. With
+// `slow_hardware_stop` the hardware stub exits 1 s after its stop signal,
+// later than the launcher's bridge stop deadline.
 struct Fixture {
   LauncherOptions options;
   std::string crash;
@@ -196,13 +198,22 @@ struct Fixture {
   std::string tag;
   int failed_at_start{0};
 
-  explicit Fixture(std::string_view tag_in)
+  explicit Fixture(std::string_view tag_in, bool slow_hardware_stop = false)
       : tag{tag_in}, failed_at_start{FailedAssertions()} {
     options.session_id = GenerateSessionId();
     options.output_dir = TempPath(tag + "_session");
     options.describe_timeout_ms = 4000;
     // The stubs never take a registry row; nothing here waits for one.
     options.heartbeat_startup_grace_ms = 60000;
+    // The supervision clock is held at one instant, so no supervision
+    // deadline passes: a member's stop latency never decides a verdict
+    // here, and alpha restarts only because a critical member's first
+    // restart has no backoff. The stop deadlines are proven on a stepped
+    // clock (supervision_test, launcher_test). A session whose members
+    // never stop ends at kHangMs, where the test kills the launcher.
+    options.supervision_clock = [] {
+      return SupervisionTime{std::chrono::hours{1}};
+    };
     options.config_path = TempPath(tag + "_fixture") + ".toml";
     std::ofstream{options.config_path} << kFixtureToml;
     crash = TempPath(tag + "_crash");
@@ -210,9 +221,14 @@ struct Fixture {
     ::remove(crash.c_str());
     ::remove(crashed.c_str());
     const std::string events = std::to_string(kEventFd);
+    static_assert(kBridgeStopTimeout < std::chrono::seconds{1},
+                  "the slow stub must outlast the bridge stop deadline");
+    const std::string hardware_trap = slow_hardware_stop
+                                          ? "trap 'sleep 1; exit 0' INT TERM"
+                                          : "trap 'exit 0' INT TERM";
     options.binary_overrides["//talOS/bridge:hardware_node"] =
         WriteStub(tag + "_hardware",
-                  "trap 'exit 0' INT TERM\necho 'hardware ready' >&" + events +
+                  hardware_trap + "\necho 'hardware ready' >&" + events +
                       "\nwhile :; do sleep 0.05; done\n",
                   "hardware_node");
     std::string alpha = "trap 'exit 0' INT TERM\nrun=0\n";
@@ -524,6 +540,7 @@ TEST(ClosedOutput, HangupStopsTheSessionUnlessIgnoredAtStart) {
     }
     const bool ended = AwaitEnd(launcher.events, events);
     ::close(launcher.events);
+    if (!ended) ::kill(launcher.pid, SIGKILL);
     const int status = Reap(launcher.pid);
     const std::string manifest =
         ReadFile(fixture.session_dir + "/manifest.json");
@@ -1168,7 +1185,12 @@ TEST(ClosedOutput, SessionOutlivesAnUnreadSeparateStderr) {
   for (const Row row :
        {Row{"stderr_closed", true}, Row{"stderr_full", false}}) {
     SCOPED_TRACE(row.name);
-    Fixture fixture{row.name};
+    // In stderr_full the hardware stub acts on its stop later than the
+    // bridge stop deadline, and the session still ends cleanly because the
+    // fixture holds the supervision clock. On a real clock the launcher
+    // kills the stub at kBridgeStopTimeout (run `stop_timeout`, exit 255),
+    // as a loaded host made it do in CI run 47139214903, job 144369779643.
+    Fixture fixture{row.name, /*slow_hardware_stop=*/!row.closed};
     // Ensure the launcher writes to std::cerr during the live session so the
     // separate closed/full stderr descriptor is actually exercised.
     fixture.options.member_spawned = [](const std::string& name) {
