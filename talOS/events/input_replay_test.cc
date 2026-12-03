@@ -5415,3 +5415,6 @@ TEST(InputReplay, ALatestValueWatcherIsFedTheDropsAndSequencesItSawLive) {
 
 }  // namespace
 }  // namespace talos::event
+
+// EVIDENCE RUN ONLY: fails so CI prints this target's per-case times.
+TEST(ZzEvidence, FailsSoTheLogIsPrinted) { FAIL() << "evidence run"; }
