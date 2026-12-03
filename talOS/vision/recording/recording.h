@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "talOS/vision/calibration.h"
+#include "talOS/vision/localization.h"
 
 namespace talos::vision::recording {
 
@@ -102,6 +103,8 @@ struct CameraContext {
   CameraIntrinsics intrinsics;
   Extrinsics mounting;
   DetectorParams detector;
+  // Solver noise/prior options; omitted in legacy sidecars (defaults apply).
+  PoseSolverOptions solver;
 };
 
 // Serializes one sidecar JSON document (without a trailing newline).

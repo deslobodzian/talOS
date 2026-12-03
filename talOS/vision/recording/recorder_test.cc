@@ -178,6 +178,14 @@ TEST_F(RecorderTest, SidecarRoundTripsEveryFieldUnderItsOwnKey) {
                   .refine_edges = false,
                   .hamming_threshold = 2,
                   .min_decision_margin = 42.5};
+  ctx.solver = {.pixel_std_px = 0.625,
+                .floor_z_std_m = 0.1875,
+                .floor_tilt_std_rad = 0.125,
+                .huber_delta_px = 3.5,
+                .min_xy_std_m = 0.03125,
+                .min_yaw_std_rad = 0.0625,
+                .mount_angle_std_rad = 0.0234375,
+                .mount_translation_std_m = 0.015625};
   FrameRecord rec;
   rec.capture_ns = 98765432123456789u;
   rec.reason = "rejected";
@@ -210,12 +218,30 @@ TEST_F(RecorderTest, SidecarRoundTripsEveryFieldUnderItsOwnKey) {
   rec.truth = TruthRecord{3.125, 5.875, -2.4375};
 
   const std::string json = SerializeRecord(ctx, rec);
-  for (const char* key_value :
-       {"\"fx\":612.5", "\"fy\":611.25", "\"cx\":321.75", "\"cy\":243.125",
-        "\"width\":1280", "\"height\":800", "\"roll_rad\":0.046875",
-        "\"pitch_rad\":-0.21875", "\"x_m\":0.375", "\"y_m\":-0.1875",
-        "\"x_m\":3.25", "\"y_m\":5.75", "\"x_std_m\":0.09375",
-        "\"y_std_m\":0.109375", "\"x_m\":3.125", "\"y_m\":5.875"}) {
+  for (const char* key_value : {"\"fx\":612.5",
+                                "\"fy\":611.25",
+                                "\"cx\":321.75",
+                                "\"cy\":243.125",
+                                "\"width\":1280",
+                                "\"height\":800",
+                                "\"roll_rad\":0.046875",
+                                "\"pitch_rad\":-0.21875",
+                                "\"x_m\":0.375",
+                                "\"y_m\":-0.1875",
+                                "\"pixel_std_px\":0.625",
+                                "\"floor_z_std_m\":0.1875",
+                                "\"floor_tilt_std_rad\":0.125",
+                                "\"huber_delta_px\":3.5",
+                                "\"min_xy_std_m\":0.03125",
+                                "\"min_yaw_std_rad\":0.0625",
+                                "\"mount_angle_std_rad\":0.0234375",
+                                "\"mount_translation_std_m\":0.015625",
+                                "\"x_m\":3.25",
+                                "\"y_m\":5.75",
+                                "\"x_std_m\":0.09375",
+                                "\"y_std_m\":0.109375",
+                                "\"x_m\":3.125",
+                                "\"y_m\":5.875"}) {
     EXPECT_NE(json.find(key_value), std::string::npos)
         << key_value << " not in " << json;
   }
@@ -249,6 +275,15 @@ TEST_F(RecorderTest, SidecarRoundTripsEveryFieldUnderItsOwnKey) {
   EXPECT_EQ(c.detector.refine_edges, ctx.detector.refine_edges);
   EXPECT_EQ(c.detector.hamming_threshold, ctx.detector.hamming_threshold);
   EXPECT_EQ(c.detector.min_decision_margin, ctx.detector.min_decision_margin);
+  EXPECT_EQ(c.solver.pixel_std_px, ctx.solver.pixel_std_px);
+  EXPECT_EQ(c.solver.floor_z_std_m, ctx.solver.floor_z_std_m);
+  EXPECT_EQ(c.solver.floor_tilt_std_rad, ctx.solver.floor_tilt_std_rad);
+  EXPECT_EQ(c.solver.huber_delta_px, ctx.solver.huber_delta_px);
+  EXPECT_EQ(c.solver.min_xy_std_m, ctx.solver.min_xy_std_m);
+  EXPECT_EQ(c.solver.min_yaw_std_rad, ctx.solver.min_yaw_std_rad);
+  EXPECT_EQ(c.solver.mount_angle_std_rad, ctx.solver.mount_angle_std_rad);
+  EXPECT_EQ(c.solver.mount_translation_std_m,
+            ctx.solver.mount_translation_std_m);
   EXPECT_EQ(r.capture_ns, rec.capture_ns);
   EXPECT_EQ(r.reason, rec.reason);
   ASSERT_EQ(r.detections.size(), rec.detections.size());
@@ -284,6 +319,34 @@ TEST_F(RecorderTest, SidecarRoundTripsEveryFieldUnderItsOwnKey) {
   ASSERT_TRUE(ParseRecord(SerializeRecord(ctx, rec), &c, &r, &error)) << error;
   EXPECT_TRUE(r.detections.empty());
   EXPECT_FALSE(r.truth.has_value());
+
+  // Legacy sidecars without "solver" (or with only a subset of solver keys)
+  // default omitted fields to PoseSolverOptions{}.
+  const std::string legacy_json =
+      "{\"format_version\":1,\"camera\":\"legacy\",\"width\":640,"
+      "\"height\":480}";
+  const PoseSolverOptions defaults;
+  ASSERT_TRUE(ParseRecord(legacy_json, &c, &r, &error)) << error;
+  EXPECT_EQ(c.solver.pixel_std_px, defaults.pixel_std_px);
+  EXPECT_EQ(c.solver.floor_z_std_m, defaults.floor_z_std_m);
+  EXPECT_EQ(c.solver.floor_tilt_std_rad, defaults.floor_tilt_std_rad);
+  EXPECT_EQ(c.solver.huber_delta_px, defaults.huber_delta_px);
+  EXPECT_EQ(c.solver.min_xy_std_m, defaults.min_xy_std_m);
+  EXPECT_EQ(c.solver.min_yaw_std_rad, defaults.min_yaw_std_rad);
+  EXPECT_EQ(c.solver.mount_angle_std_rad, defaults.mount_angle_std_rad);
+  EXPECT_EQ(c.solver.mount_translation_std_m, defaults.mount_translation_std_m);
+
+  const std::string partial_solver_json =
+      "{\"format_version\":1,\"solver\":{\"floor_z_std_m\":0.5}}";
+  ASSERT_TRUE(ParseRecord(partial_solver_json, &c, &r, &error)) << error;
+  EXPECT_EQ(c.solver.floor_z_std_m, 0.5);
+  EXPECT_EQ(c.solver.pixel_std_px, defaults.pixel_std_px);
+  EXPECT_EQ(c.solver.floor_tilt_std_rad, defaults.floor_tilt_std_rad);
+  EXPECT_EQ(c.solver.huber_delta_px, defaults.huber_delta_px);
+  EXPECT_EQ(c.solver.min_xy_std_m, defaults.min_xy_std_m);
+  EXPECT_EQ(c.solver.min_yaw_std_rad, defaults.min_yaw_std_rad);
+  EXPECT_EQ(c.solver.mount_angle_std_rad, defaults.mount_angle_std_rad);
+  EXPECT_EQ(c.solver.mount_translation_std_m, defaults.mount_translation_std_m);
 }
 
 TEST_F(RecorderTest, RateLimitsSampledAndRejectedIndependently) {
@@ -874,6 +937,8 @@ TEST_F(RecorderTest, ParseRecordRoundTripsSubnormalDoublesAndValidatesSchema) {
           "{\"format_version\":1,\"intrinsics\":123}",
           "{\"format_version\":1,\"mounting\":[]}",
           "{\"format_version\":1,\"detector\":\"cpu\"}",
+          "{\"format_version\":1,\"solver\":[]}",
+          "{\"format_version\":1,\"solver\":null}",
           "{\"format_version\":1,\"detections\":{}}",
           "{\"format_version\":1,\"detections\":[42]}",
           R"({"format_version":1,"detections":[{"tag_id":1,"corners_px":"bad"}]})",
