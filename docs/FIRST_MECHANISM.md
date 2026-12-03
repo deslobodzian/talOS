@@ -94,15 +94,20 @@ write its code. What is in it:
   but `/`).
 - `prepush.sh` runs talOS's commissioning check
   ([bring-up](BRINGUP.md#human-commissioning)) on your commits since
-  `origin/main`: it fails, naming the commit, file and key, on one that
+  `origin/main` (`bash prepush.sh` checks `origin/main..HEAD`, and the
+  installed `pre-push` hook checks every pushed ref git gives it on stdin):
+  it fails, naming the commit, file and key, on one that
   adds, changes or removes `commissioned`, a `can_id` or `bus`, an
   `include`, or a `[[subsystems]]` `path` or `defaults` without the
   trailer `Commissioned-By: <name>` that the person who made it at the
   robot adds (`git commit --trailer "Commissioned-By: <name>"`). A commit
   adding a mechanism's subsystem file is one of those, so its author adds
-  the trailer. It exits 2 while there is no `origin/main`. After the
-  first push, `bash prepush.sh --install` makes it git's `pre-push` hook,
-  so every `git push` runs it first.
+  the trailer. It exits 2 while there is no remote `main` (or if an older
+  hook without `--hook` is still in use). After the first push,
+  `bash prepush.sh --install` makes it git's `pre-push` hook (moving any
+  existing custom hook to `pre-push.local` beside it and buffering stdin
+  once so both hooks receive git's stdin pipe unchanged), so every
+  `git push` runs it first.
 
 ## 3. Add a mechanism
 

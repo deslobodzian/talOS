@@ -50,10 +50,21 @@
 #              //...` on the generated repository before scaffolding any
 #              mechanisms. Then its prepush.sh, as git's pre-push hook
 #              (`--install`) in a scratch git history pushed to a scratch
-#              origin: a push changing no config passes, one setting
+#              origin: a push changing no config passes, pushing a non-HEAD
+#              branch `tune` (and an annotated tag pointing at it) setting
 #              `commissioned = true` in robot.toml and a CAN id in a
-#              subsystem file is refused naming each file and key, and
-#              with no origin it exits 2; the history is removed after.
+#              subsystem file while HEAD stays on clean `main` is refused
+#              naming each file and key, an up-to-date push of `main` while
+#              checked out on dirty `tune` passes (empty stdin), pushing a
+#              clean branch and deleting a remote branch still pass while
+#              `tune` stays local, `--install` chains an existing
+#              stdin-draining custom hook via `pre-push.local` (idempotent on a
+#              second `--install`, refusing `tune` and passing an up-to-date
+#              push), a custom hook invoking `prepush.sh` without `--hook` and
+#              an older `prepush.sh --install` hook both fail closed directing
+#              `--install`, `--hook </dev/null` exits 2, and with no origin
+#              `bash prepush.sh </dev/null` exits 2; the history is removed
+#              after.
 #              Then it scaffolds intake and feeder and tests again.
 #              Then talOS goes in as its README's git submodule would: a
 #              `git archive` of this checkout at talos/, the overrides
@@ -210,30 +221,120 @@ commissioning_step() {
     git add -A && git commit -qm "my_robot: new_robot --standalone" &&
     git remote add origin "$origin" &&
     git push -q origin HEAD:refs/heads/main && git fetch -q origin &&
+    git branch -M main &&
     bash prepush.sh --install || return 1
   printf '\n%s\n' 'A note.' >> README.md &&
     git commit -qam "docs: a note" &&
     git push -q origin HEAD:refs/heads/main ||
     { echo "prepush.sh refused a push that changes no config" >&2; return 1; }
-  sed 's/^commissioned = false$/commissioned = true/' robot.toml \
-    > robot.toml.new && mv robot.toml.new robot.toml &&
+  git fetch -q origin || return 1
+  # Dirty branch `tune` plus an annotated tag `v1` pointing to it, while HEAD
+  # returns to clean `main`: pushing `tune`, `main tune`, or `v1` must fail.
+  git checkout -q -b tune &&
+    sed 's/^commissioned = false$/commissioned = true/' robot.toml \
+      > robot.toml.new && mv robot.toml.new robot.toml &&
     printf '%s\n' '' '[motors.spare]' 'type = "TalonFX"' 'can_id = 9' \
       >> subsystems/teleop.toml &&
-    git commit -qam "my_robot: tidy the config" || return 1
-  if out="$(git push origin HEAD:refs/heads/main 2>&1)"; then
-    echo "prepush.sh let a push set commissioned = true and a CAN id" >&2
+    git commit -qam "my_robot: tidy the config" &&
+    git tag -a v1 -m "release v1" &&
+    git checkout -q main || return 1
+  if out="$(git push origin tune 2>&1)"; then
+    echo "prepush.sh let a non-HEAD branch push set commissioned = true and a CAN id" >&2
     return 1
   fi
   printf '%s\n' "$out"
   grep -qF 'robot.toml: changes commissioned at robot.commissioned from false to true' <<< "$out" &&
     grep -qF 'subsystems/teleop.toml: sets a CAN id: motors.spare.can_id = 9' <<< "$out" ||
     { echo "prepush.sh's refusal names not both robot.toml's commissioned and teleop.toml's can_id" >&2; return 1; }
+  if out="$(git push origin v1 2>&1)"; then
+    echo "prepush.sh let an annotated tag push carry an uncommissioned commit" >&2
+    return 1
+  fi
+  # Clean branch push and deletion still pass while dirty `tune` stays local,
+  # and an up-to-date push of `main` while checked out on dirty `tune` passes
+  # (git sends empty stdin when nothing is being pushed).
+  git branch scratch_clean &&
+    git push -q origin scratch_clean &&
+    git push -q origin --delete scratch_clean ||
+    { echo "prepush.sh refused a clean branch push or deletion" >&2; return 1; }
+  git checkout -q tune &&
+    git push -q origin main &&
+    git checkout -q main ||
+    { echo "prepush.sh refused an up-to-date push while checked out on dirty tune" >&2; return 1; }
+  # `--install` chains an existing stdin-draining custom hook via
+  # `pre-push.local`, buffers stdin once so BOTH `pre-push.local` receives
+  # git's exact stdin and dirty `tune` is still refused from clean `main` while
+  # up-to-date `main` passes, and is idempotent (without re-chaining
+  # `pre-push.local`) on a second `--install`.
+  local hook local_hook local_seen before_local tune_oid zero_oid expected_line
+  hook="$(git rev-parse --path-format=absolute --git-path hooks)/pre-push" &&
+    local_hook="$hook.local" &&
+    local_seen="$copy.local_hook.out" &&
+    tune_oid="$(git rev-parse refs/heads/tune)" || return 1
+  zero_oid="$(printf '%040d' 0)"
+  printf '#!/bin/sh\ncat > "%s"\n' "$local_seen" > "$hook" &&
+    chmod +x "$hook" || return 1
+  bash prepush.sh --install >/dev/null ||
+    { echo "prepush.sh --install failed to chain a custom hook" >&2; return 1; }
+  [ -x "$local_hook" ] ||
+    { echo "prepush.sh --install did not move existing hook to $local_hook" >&2; return 1; }
+  before_local="$(cat "$local_hook")" || return 1
+  bash prepush.sh --install >/dev/null ||
+    { echo "second prepush.sh --install failed on chained hook" >&2; return 1; }
+  [ "$(cat "$local_hook")" = "$before_local" ] ||
+    { echo "second prepush.sh --install modified $local_hook" >&2; return 1; }
+  if out="$(git push origin tune 2>&1)"; then
+    echo "chained pre-push.local hook let dirty tune pass" >&2
+    return 1
+  fi
+  grep -qF 'robot.toml: changes commissioned' <<< "$out" ||
+    { echo "chained hook refusal did not name robot.toml: $out" >&2; return 1; }
+  expected_line="refs/heads/tune $tune_oid refs/heads/tune $zero_oid"
+  [ "$(cat "$local_seen")" = "$expected_line" ] ||
+    { echo "pre-push.local did not receive git's exact stdin (got: $(cat "$local_seen"))" >&2; return 1; }
+  git push -q origin main ||
+    { echo "chained hook refused an up-to-date push" >&2; return 1; }
+  [ ! -s "$local_seen" ] ||
+    { echo "pre-push.local saw non-empty stdin on up-to-date push" >&2; return 1; }
+  rm -f "$local_hook" "$local_seen"
+  # A custom hook invoking `prepush.sh` without `--hook` (old manual advice)
+  # must be refused by `--install` (directing removal of that line) AND fail
+  # closed on `git push` when git's pre-push lines arrive on stdin; an older
+  # auto-generated hook must also fail closed until `--install` upgrades it.
+  printf '%s\n' '#!/bin/sh' 'bash ./prepush.sh || exit 1' > "$hook" &&
+    chmod +x "$hook" || return 1
+  if out="$(bash prepush.sh --install 2>&1)"; then
+    echo "prepush.sh --install chained a custom hook invoking prepush.sh without --hook" >&2
+    return 1
+  fi
+  grep -qF -- 'remove that line' <<< "$out" ||
+    { echo "refusal of unhooked custom hook did not instruct removing the line: $out" >&2; return 1; }
+  if out="$(git push origin tune 2>&1)"; then
+    echo "custom hook omitting --hook let dirty tune pass" >&2
+    return 1
+  fi
+  grep -qF -- 'without --hook' <<< "$out" ||
+    { echo "custom hook without --hook did not name the cause: $out" >&2; return 1; }
+  printf '%s\n' '#!/bin/sh' '# Written by prepush.sh --install.' \
+    'exec bash ./prepush.sh' > "$hook" && chmod +x "$hook" || return 1
+  if out="$(git push origin tune 2>&1)"; then
+    echo "prepush.sh let an older installed hook pass dirty tune" >&2
+    return 1
+  fi
+  grep -qF -- '--install' <<< "$out" ||
+    { echo "older hook refusal did not direct re-running --install: $out" >&2; return 1; }
+  bash prepush.sh --install >/dev/null || return 1
+  # `--hook` requires git's stdin pipe (refuses /dev/null).
+  bash prepush.sh --hook origin </dev/null >/dev/null 2>&1
+  status=$?
+  [ "$status" = 2 ] ||
+    { echo "prepush.sh --hook </dev/null exited $status, not 2" >&2; return 1; }
   git remote remove origin
-  bash prepush.sh
+  bash prepush.sh </dev/null
   status=$?
   [ "$status" = 2 ] ||
     { echo "prepush.sh with no origin exited $status, not 2" >&2; return 1; }
-  git reset -q --hard HEAD~2 && rm -rf .git "$origin"
+  git reset -q --hard HEAD~1 && rm -rf .git "$origin"
 }
 
 # talOS held at talos/ as a submodule is, the overrides and .bazelrc's
