@@ -126,9 +126,10 @@ cc_test(
     ],
 )
 
-# One writer and four reader threads, each on its own mapping of one segment,
-# spinning on the ring under 5 s steady_clock hang bounds: the integration
-# lane (docs/TESTING.md §2), kept out of rtms_test.
+# One writer and four reader threads, each on its own mapping of one 16-slot
+# DROP_NEWEST segment across 40 wraps (exercising cross-mapping BUFFER_FULL
+# backpressure under 5 s steady_clock hang bounds): the integration lane
+# (docs/TESTING.md §2), kept out of rtms_test.
 cc_test(
     name = "rtms_multi_reader_test",
     size = "small",
