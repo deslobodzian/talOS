@@ -9,8 +9,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -801,19 +801,29 @@ autonomous = ["auto"]
   std::vector<naming::NodeShape> shapes;
   for (const auto& described : graph) {
     SCOPED_TRACE(described.name);
-    std::set<std::string> read;
-    for (const auto& source : described.sources)
+    // Target opens one non-observer envelope reader per source in
+    // policy.Sources() order (talOS/devices/target.cc). Comparing per-source
+    // maps rather than flat topic sets catches swapped or miskeyed sources.
+    const std::vector<std::string> policy_sources =
+        cfg.TargetsFor(described.name).Sources();
+    std::vector<std::string> read;
+    for (const auto& source : described.sources) {
       if (naming::IsReader(source.kind) && !source.observer() &&
-          !schema::EnvelopeInner(source.schema).empty())
-        read.insert(source.name);
-    std::set<std::string> resolved;
+          !schema::EnvelopeInner(source.schema).empty()) {
+        read.push_back(source.name);
+      }
+    }
+    ASSERT_EQ(read.size(), policy_sources.size());
+    naming::TargetLanes::mapped_type read_by_source;
+    for (std::size_t i = 0; i < policy_sources.size(); ++i) {
+      read_by_source.emplace(policy_sources[i], read[i]);
+    }
     ASSERT_TRUE(lanes.contains(described.name));
-    for (const auto& [source, lane] : lanes.at(described.name))
-      resolved.insert(lane);
-    EXPECT_EQ(read, resolved);
+    EXPECT_EQ(lanes.at(described.name), read_by_source);
     shapes.push_back({described.name, "", described.sources});
   }
   ASSERT_EQ(shapes.size(), 3u);
+  EXPECT_EQ(lanes.size(), 3u);
   EXPECT_EQ(lanes.at("lift").at("teleop"), "/lift/target/driver");
   EXPECT_EQ(lanes.at("arm").at("auto"), "/arm/target/auto");
 
