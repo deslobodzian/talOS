@@ -17,8 +17,8 @@ have only such entries, fails the run as having no built compile entry.
 
 clang-tidy reports a finding in a header only when .clang-tidy's
 HeaderFilterRegex matches its path, so a changed first-party header outside
-it is printed as a warning (it does not fail the run yet): its includers are
-analyzed, but nothing found in it is shown.
+it fails the run as an error (its includers are still analyzed, but nothing
+found in it would be shown).
 """
 
 import concurrent.futures
@@ -248,15 +248,17 @@ def main():
             missing.append(rel)
 
     headers = [rel for rel in changed if rel.endswith(HEADERS)]
+    unfiltered_headers = []
     if headers:
         try:
             with open('.clang-tidy', encoding='utf-8') as f:
                 regex = header_filter(f.read())
         except OSError:
             regex = None
-        for header in unfiltered(headers, regex):
+        unfiltered_headers = unfiltered(headers, regex)
+        for header in unfiltered_headers:
             print(
-                f'::warning file={header}::.clang-tidy HeaderFilterRegex does '
+                f'::error file={header}::.clang-tidy HeaderFilterRegex does '
                 'not match this header, so clang-tidy reports nothing in it'
             )
         # Reverse include graph over tracked files. A quoted include next to
@@ -320,7 +322,7 @@ def main():
         )
     if not targets:
         print('No changed C++ to analyze.')
-        return 1 if missing or unbuilt else 0
+        return 1 if missing or unbuilt or unfiltered_headers else 0
 
     # clang-tidy runs every entry -p holds for a file, so it reads a database
     # of the built entries only.
@@ -351,7 +353,7 @@ def main():
         f'clang-tidy: {len(targets)} files, {failed} with findings, '
         f'{time.monotonic() - start:.1f}s'
     )
-    return 1 if failed or missing or unbuilt else 0
+    return 1 if failed or missing or unbuilt or unfiltered_headers else 0
 
 
 if __name__ == '__main__':

@@ -711,10 +711,10 @@ sources in its `compile_commands.json`, and the headers they include where
 Bazel built (not those of a configuration it built nothing in, such as an
 analysis test's transition, nor one naming a missing `_virtual_includes`
 directory), and fails naming a changed file left with none ("no built
-compile entry"). It names a changed header
-the filter does not match with a warning, and
-`//tools:run_clang_tidy_header_filter_test` holds the first-party
-directories outside it to a baseline. The RoboRIO program's own
+compile entry"). It fails naming any changed first-party header
+the filter does not match, and
+`//tools:run_clang_tidy_header_filter_test` verifies that every tracked
+first-party header is covered. The RoboRIO program's own
 sources under `controller_processor/rio/src` are built by Gradle with compiler
 warnings (`-Wall -Wextra -pedantic -Werror -Wno-unused-parameter` for the
 RoboRIO and the Linux and macOS desktop builds, macOS adding
