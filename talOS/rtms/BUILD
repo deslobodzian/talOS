@@ -106,6 +106,26 @@ cc_library(
     ],
 )
 
+# Real-process and multi-thread RTMS cases (forked children for crashed-writer,
+# dead-reader, process-identity, descriptor-limit, and 32-reader fan-out cases,
+# plus the threaded wake race): the integration lane (docs/TESTING.md §2), kept
+# out of fast-lane rtms_test.
+cc_test(
+    name = "rtms_process_test",
+    size = "small",
+    srcs = ["rtms_process_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":process_liveness",
+        ":rtms",
+        ":rtms_test_support",
+        ":test_message_fbs",
+        ":wake",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
 # One writer and four reader threads, each on its own mapping of one segment,
 # spinning on the ring under 5 s steady_clock hang bounds: the integration
 # lane (docs/TESTING.md §2), kept out of rtms_test.
