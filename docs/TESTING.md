@@ -675,7 +675,7 @@ build, reads the build's `.d` files for it).
 them. CI's source lints (test time, testing rules (`perf` host qualification,
 `e2e`/`soak` failure artifacts, no number or shared name from a process
 id, its pid-name baseline held to the diff base), links, TODO.md citations
-(`tools/check_todo_citations.py`), requirement trace, node test
+(`tools/check_todo_citations.py`, its baseline held to the diff base), requirement trace, node test
 matrix, METHODOLOGY.md §13's `bazel_dep` table, `layers-src`
 (`tools/check_layers.py --source-only`), the wire codecs' byte order
 (`tools/check_wire_byte_order.py`), and the RULES.md 4

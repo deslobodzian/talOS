@@ -1,6 +1,6 @@
 """Checks that every TODO.md entry a tracked file cites still exists.
 
-    python3 tools/check_todo_citations.py   # anywhere in the work tree
+    python3 tools/check_todo_citations.py [--base REV]  # anywhere in the work tree
 
 A citation is an area ID of TODO.md's form, `<FAMILY>-<N>` (capitals, a
 hyphen, digits), in any tracked file but the ones SKIPPED names, the
@@ -18,7 +18,12 @@ text, or as an entry ticked `[x]`, is not held: nothing tracks it.
 
 tools/todo_citations_baseline.txt (BASELINE) lists known citations, one
 `<ID> <path>` per line: every citation of that ID in that file passes. A
-line that no citation matches fails, so the list only shrinks.
+line that no citation matches fails, and with `--base REV`
+(tools/source_lints.sh passes CI's and prepush's) a line that the baseline
+at the merge base with `REV` lacks fails too (a renamed file may carry its
+old path's ID once the old line is gone; a base without the file holds no
+line), so the list only shrinks. Without `--base` growth is not checked
+and the summary says so.
 
 Symbolic links are not followed (the file a tracked link names is checked
 as itself when it is tracked), and a tracked file missing from the work
@@ -26,7 +31,8 @@ tree has nothing to cite.
 
 Prints each finding as `file:line: cites <ID>, which TODO.md does not hold`.
 Exit: 0 none, 1 a finding, 2 it cannot check (not in a git work tree, no
-TODO.md, a file it cannot read, a malformed baseline line).
+TODO.md, a file it cannot read, a malformed or symlinked baseline, bad
+arguments or unreachable `--base`).
 """
 
 import os
@@ -100,11 +106,66 @@ def parse_baseline(text):
     return listed
 
 
-def check(files, read, out=sys.stdout):
+def baseline_growth(current, base, renames=None):
+    """Findings for lines of BASELINE (`current`, {(ID, path): line}) that
+    the baseline at the merge base (`base`, {(ID, path): line} or set)
+    lacks: the list only shrinks. `renames` maps each path git found renamed
+    since the base to its old path; a renamed path may carry its old path's
+    ID once the old path's line is gone."""
+    renames = renames or {}
+    problems = []
+    for (entry, path), number in sorted(current.items(),
+                                        key=lambda item: item[1]):
+        if (entry, path) in base:
+            continue
+        old = renames.get(path)
+        if old is not None and (entry, old) in base and (entry,
+                                                         old) not in current:
+            continue
+        problems.append(
+            f"{BASELINE}:{number}: {entry} {path}: is not in the baseline at "
+            f"the base; the list only shrinks")
+    return problems
+
+
+def base_baseline(root, base):
+    """({(ID, path): line} of BASELINE at the merge base with `base`,
+    {new path: old path} of renames from it to the work tree) for
+    `--base REV`; CannotCheck when git cannot say or the base list is
+    malformed or not a regular file. A merge base with no baseline holds no
+    line, so every line a branch introduces fails under --base."""
+    rev = git(root, "merge-base", base, "HEAD").strip()
+    ls = git(root, "ls-tree", rev, "--", BASELINE).strip()
+    if not ls:
+        return {}, {}
+    parts = ls.split(None, 3)
+    if len(parts) < 3 or parts[1] != "blob" or parts[0] == "120000":
+        raise CannotCheck(
+            f"--base {base}: {BASELINE} at {rev} is not a regular file")
+    try:
+        entries = parse_baseline(git(root, "show", f"{rev}:{BASELINE}"))
+    except CannotCheck as error:
+        raise CannotCheck(f"--base {base}: {rev}: {error}") from error
+    fields = git(root, "diff", "-M", "--name-status", "-z", rev,
+                 "--").split("\0")
+    renames, i = {}, 0
+    while i < len(fields) and fields[i]:
+        if fields[i][:1] in "RC":
+            if fields[i][0] == "R":
+                renames[fields[i + 2]] = fields[i + 1]
+            i += 3
+        else:
+            i += 2
+    return entries, renames
+
+
+def check(files, read, out=sys.stdout, base=None):
     """Prints each finding; returns how many there were. `files` is every
     tracked path; `read` returns a file's text, or None for a file with
-    nothing to check (binary, a link, missing). CannotCheck when TODO.md
-    or the baseline cannot be read."""
+    nothing to check (binary, a link, missing). `base` is `base_baseline`'s
+    answer for `--base`: BASELINE is then held to the list at the merge
+    base (`baseline_growth`). CannotCheck when TODO.md or the baseline
+    cannot be read."""
     if TODO not in files or read(TODO) is None:
         raise CannotCheck(f"no {TODO} to hold the citations")
     held, unlisted = held_entries(read(TODO))
@@ -112,7 +173,10 @@ def check(files, read, out=sys.stdout):
     pattern = citation_pattern(families)
     baseline = {}
     if BASELINE in files:
-        baseline = parse_baseline(read(BASELINE) or "")
+        baseline_text = read(BASELINE)
+        if baseline_text is None:
+            raise CannotCheck(f"cannot read {BASELINE}")
+        baseline = parse_baseline(baseline_text)
 
     findings, matched = 0, set()
     for number, entry in unlisted:
@@ -144,10 +208,21 @@ def check(files, read, out=sys.stdout):
             findings += 1
             print(f"{BASELINE}:{number}: {entry} {path}: no such citation "
                   f"is left; delete the line", file=out)
-    print(f"{findings} finding(s)" if findings else
-          f"every cited {TODO} entry exists" +
-          (f" ({len(baseline)} baseline line(s))" if baseline else ""),
-          file=out)
+    if base is not None:
+        base_entries, renames = base
+        for problem in baseline_growth(baseline, base_entries, renames):
+            findings += 1
+            print(problem, file=out)
+    if findings:
+        print(f"{findings} finding(s)", file=out)
+    else:
+        details = []
+        if baseline:
+            details.append(f"{len(baseline)} baseline line(s)")
+        if base is None:
+            details.append("baseline growth not compared: no --base")
+        suffix = f" ({'; '.join(details)})" if details else ""
+        print(f"every cited {TODO} entry exists{suffix}", file=out)
     return findings
 
 
@@ -184,10 +259,20 @@ def reader(root):
     return read
 
 
-def main():
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    base = None
+    if args:
+        if len(args) != 2 or args[0] != "--base" or not args[1]:
+            print("usage: check_todo_citations.py [--base REV]",
+                  file=sys.stderr)
+            return 2
+        base = args[1]
     try:
         root = git(os.getcwd(), "rev-parse", "--show-toplevel").strip()
-        return 1 if check(tracked_files(root), reader(root)) else 0
+        base_state = base_baseline(root, base) if base is not None else None
+        return 1 if check(tracked_files(root), reader(root),
+                          base=base_state) else 0
     except CannotCheck as error:
         print(f"check_todo_citations: cannot check: {error}", file=sys.stderr)
         return 2

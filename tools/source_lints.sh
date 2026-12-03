@@ -26,10 +26,12 @@
 #                the list holds none)
 #   links        tools/check_links.py: every relative markdown link and
 #                anchor resolves
-#   todo-citations  tools/check_todo_citations.py: every TODO.md entry a
-#                tracked file cites is an open entry there (known citations
-#                in tools/todo_citations_baseline.txt, which may only
-#                shrink)
+#   todo-citations  tools/check_todo_citations.py [--base <rev>]: every
+#                TODO.md entry a tracked file cites is an open entry there
+#                (known citations in tools/todo_citations_baseline.txt); with
+#                --base, the baseline adds no line since the merge base with
+#                <rev> (a base without the list holds none), so it only
+#                shrinks
 #   trace        tools/trace.py --check [--base <rev>]: every SAFE,
 #                CONTRACT and P0 requirement has a tagged test
 #                (docs/TESTING.md §3, docs/DESIGN.md §6; known gaps in
@@ -100,7 +102,7 @@ lint() {  # lint NAME COMMAND...
 lint test-time "$python" tools/lint_test_time.py
 lint testing-rules "$python" tools/check_testing_rules.py ${base:+--base "$base"}
 lint links "$python" tools/check_links.py
-lint todo-citations "$python" tools/check_todo_citations.py
+lint todo-citations "$python" tools/check_todo_citations.py ${base:+--base "$base"}
 lint trace "$python" tools/trace.py --check ${base:+--base "$base"}
 lint node-matrix "$python" tools/check_node_matrix.py \
   --baseline tools/check_node_matrix_baseline.txt

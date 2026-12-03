@@ -221,6 +221,25 @@ class SourceLintsTest(unittest.TestCase):
             {s: "ok" for s in STEPS if s != "testing-rules"}, out)
         self.assertEqual(code, 1, out)
 
+    # Under --base the TODO-citation baseline only shrinks, so a commit that
+    # adds a dead citation and its baseline line together passes without
+    # --base and fails todo-citations under --base.
+    def test_todo_citations_holds_its_baseline_to_its_base(self):
+        dead = "TOOLS" + "-2"
+        self.commit({
+            "docs/CITES.md": f"# Cites\n\n{dead}\n",
+            "tools/todo_citations_baseline.txt": f"{dead} docs/CITES.md\n",
+        })
+        code, status, out = self.lints()
+        self.assertEqual(status.get("todo-citations"), "ok", out)
+        code, status, out = self.lints("--base", self.base)
+        self.assertRegex(status.get("todo-citations", ""), r"^FAILED\b", out)
+        self.assertIn(f"{dead} docs/CITES.md", out)
+        self.assertEqual(
+            {s: v for s, v in status.items() if s != "todo-citations"},
+            {s: "ok" for s in STEPS if s != "todo-citations"}, out)
+        self.assertEqual(code, 1, out)
+
     # REQ-DEV-25: commissioning diffs against --base; without one (prepush
     # with no origin/main and no upstream) the script says it did not run
     # rather than passing it, and a --base naming nothing is a usage error.
