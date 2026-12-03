@@ -1,5 +1,7 @@
 #include <App.h>
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -83,6 +85,40 @@ struct ScopedFd {
   ScopedFd(const ScopedFd&) = delete;
   ScopedFd& operator=(const ScopedFd&) = delete;
 };
+
+// On macOS/BSD, uSockets sets SO_REUSEADDR on explicit ports (port != 0),
+// which lets a wildcard `[::]:port` bind succeed alongside an active
+// `127.0.0.1:port` or `[::1]:port` listener; the kernel then routes loopback
+// traffic to the specific listener instead of the bridge (REQ-OPS-34).
+// Probing each loopback address with SO_REUSEADDR and without SO_REUSEPORT
+// still allows TIME_WAIT reuse while failing EADDRINUSE against any active
+// listener on that address.
+bool LoopbackPortHeld(int port) {
+  if (port <= 0 || port > 65535) return false;
+  const auto probe = [](int family, const sockaddr* address, socklen_t length) {
+    const ScopedFd fd{::socket(family, SOCK_STREAM, 0)};
+    if (fd.fd < 0) return false;
+    if (family == AF_INET6) {
+      const int v6only = 1;
+      ::setsockopt(fd.fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof v6only);
+    }
+    const int reuse = 1;
+    ::setsockopt(fd.fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
+    return ::bind(fd.fd, address, length) != 0 && errno == EADDRINUSE;
+  };
+  sockaddr_in v4{};
+  v4.sin_family = AF_INET;
+  v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  v4.sin_port = htons(static_cast<std::uint16_t>(port));
+  if (probe(AF_INET, reinterpret_cast<const sockaddr*>(&v4), sizeof v4)) {
+    return true;
+  }
+  sockaddr_in6 v6{};
+  v6.sin6_family = AF_INET6;
+  v6.sin6_addr = in6addr_loopback;
+  v6.sin6_port = htons(static_cast<std::uint16_t>(port));
+  return probe(AF_INET6, reinterpret_cast<const sockaddr*>(&v6), sizeof v6);
+}
 
 int OpenShmReadOnly(const std::string& segment) {
   int fd = -1;
@@ -1074,6 +1110,7 @@ int main(int argc, char** argv) try {
   std::string config_path;
   std::string refusal_file;
   std::string refusal_reason;
+  std::string listen_host;
   std::uint64_t session_id = 0;
   bool bad_session_id = false;
   bool bad_option = false;
@@ -1117,8 +1154,18 @@ int main(int argc, char** argv) try {
     static constexpr std::string_view kRefusalFile = "--refusal-file";
     static constexpr std::string_view kRefusalReason = "--refusal-reason";
     static constexpr std::string_view kIdleTimeoutS = "--idle-timeout-s";
+    static constexpr std::string_view kHost = "--host";
     if (argument == "--sim") {
       simulation = true;
+      continue;
+    }
+    if (argument == kHost && i + 1 < argc) {
+      parse_nonempty(argv[++i], listen_host);
+      continue;
+    }
+    if (argument.starts_with(kHost) && argument.size() > kHost.size() &&
+        argument[kHost.size()] == '=') {
+      parse_nonempty(argument.substr(kHost.size() + 1), listen_host);
       continue;
     }
     if (argument == kConfig && i + 1 < argc) {
@@ -1217,6 +1264,8 @@ int main(int argc, char** argv) try {
            "       [--refusal-reason TEXT] fallback refusal text on /drive\n"
            "       [--idle-timeout-s S]  client idle timeout, 8 to 960 "
            "(default 16)\n"
+           "       [--host ADDR]         bind address (default: every "
+           "interface)\n"
            "       [--sim]               simulation mode (timeshare unless "
            "TALOS_REALTIME=1)\n"
            "       [--describe]          print the --describe envelope and "
@@ -1595,11 +1644,23 @@ int main(int argc, char** argv) try {
   // connections between two sessions. SO_REUSEADDR stays, so a restart
   // rebinds while the dead run's connections linger in TIME_WAIT.
   const int http_port = count > 2 ? port(at(2)) : 5800;
+  const bool wildcard_host =
+      listen_host.empty() || listen_host == "0.0.0.0" || listen_host == "::";
+  if (wildcard_host && http_port != 0 && LoopbackPortHeld(http_port)) {
+    throw std::runtime_error("cannot listen on port " +
+                             std::to_string(http_port) +
+                             " (another process holds it?)");
+  }
   bool listening = false;
-  app.listen(http_port, LIBUS_LISTEN_EXCLUSIVE_PORT, [&](auto* token) {
+  const auto on_listen = [&](auto* token) {
     listening = token != nullptr;
     bridge.listener = token;
-  });
+  };
+  if (listen_host.empty()) {
+    app.listen(http_port, LIBUS_LISTEN_EXCLUSIVE_PORT, on_listen);
+  } else {
+    app.listen(listen_host, http_port, LIBUS_LISTEN_EXCLUSIVE_PORT, on_listen);
+  }
   if (!listening) {
     throw std::runtime_error("cannot listen on port " +
                              std::to_string(http_port) +

@@ -332,6 +332,7 @@ py_test(
         "integration",
         "local",
     ],
+    deps = [":bridge_client"],
 )
 
 cc_test(

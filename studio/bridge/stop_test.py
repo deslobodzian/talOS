@@ -36,7 +36,8 @@ class BridgeStop(unittest.TestCase):
         # No publisher: the bridge serves HTTP and waits for the segment.
         self.bridge = subprocess.Popen(
             [str(workspace / "studio/bridge/studio_bridge"),
-             f"/test/telemetry/s{os.getpid()}", "0", webroot.name],
+             f"/test/telemetry/s{os.getpid()}", "0", webroot.name,
+             "--host", "127.0.0.1"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.reap)
         # "listening" is printed after the stop handlers are installed.

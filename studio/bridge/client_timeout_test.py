@@ -153,7 +153,8 @@ class ClientTimeout(unittest.TestCase):
                 # No publisher: the graph alone keeps the healthy client fed.
                 bridge = subprocess.Popen(
                     [str(binaries / "studio_bridge"), f"/test/telemetry/i{os.getpid()}",
-                     "0", webroot, "--config", str(Path(configs, "robot.toml"))],
+                     "0", webroot, "--host", "127.0.0.1",
+                     "--config", str(Path(configs, "robot.toml"))],
                     stdout=subprocess.PIPE, text=True)
                 processes.append(bridge)
                 port = bound_port(bridge)
