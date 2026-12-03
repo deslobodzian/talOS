@@ -27,15 +27,22 @@ it calls, or in its class's setUp). An assertion of a literal truth
 (`EXPECT_TRUE(true)`, `ASSERT_FALSE(0)`, `assert True`, `assertTrue(True)`)
 is no assertion. A function called is one of the file, matched by name, or
 one another file holds whose body the lint finds (`Sources`): C++, a
-function of a header a quoted `#include` of the test, or of a header it
-reaches, names, resolved from the including file's directory, then its
-Bazel repository's root, then the workspace (a name the test file defines
-is the test file's; one two headers define asserts only when both
-definitions do); Python, a module-level function of a module a
-module-level import names (`from m import f`, `import m` then `m.f`). An
-include or import that resolves to no file in the workspace, a declaration
-whose body is elsewhere, and a method of an imported class are not
-followed: such a case is missing.
+free function or fixture method of a header a quoted `#include` of the
+test (or of a header or paired source file it reaches) names, or of that
+header's paired `.cc`/`.cpp`/`.cxx` implementation file, resolved from
+the including file's directory, then its Bazel repository's root, then
+the workspace (a name the test file defines is the test file's; one two
+headers define asserts only when both definitions do; a class member
+counts only for `TEST_F`/`TEST_P` of that class or a derived class, and
+a declaration-only header with no definition in its paired source file
+never borrows another header's definition); Python, a module-level
+function of a module a module-level import names (`from m import f`,
+`import m` then `m.f`) or a method inherited through an imported base
+class / mixin (`self.check()`, `super().check()`, following MRO,
+overrides, `setUp`/`setUpClass`, and class skip decorators). An include
+or import that resolves to no file in the workspace, a declaration whose
+body is in no paired source file, and a method of a non-base imported
+class are not followed: such a case is missing.
 
 C++ is read on each host a talOS build runs on (HOSTS: Linux, macOS). A
 preprocessor condition is decided there when it is a literal (`#if 0`, `#if
@@ -114,6 +121,7 @@ the baseline only shrinks. CI runs it this way.
 
 import argparse
 import ast
+import functools
 import os
 import re
 import sys
@@ -444,13 +452,18 @@ def _project(text, states, keep):
                      for line, state in zip(text.split("\n"), states))
 
 
+_BRACES = re.compile(r"[{}]")
+_PUNCT = re.compile(r"[(){};]")
+
+
 def _block_end(text, start):
     """The index just past the `}` closing the `{` at `start - 1`."""
-    depth, i = 1, start
-    while i < len(text) and depth:
-        depth += {"{": 1, "}": -1}.get(text[i], 0)
-        i += 1
-    return i
+    depth = 1
+    for m in _BRACES.finditer(text, start):
+        depth += 1 if m.group() == "{" else -1
+        if depth == 0:
+            return m.end()
+    return len(text)
 
 
 def _unconditional(body, position):
@@ -464,8 +477,9 @@ def _unconditional(body, position):
             CC_ALWAYS.match(prefix))
 
     statement, parens, blocks = 0, 0, []
-    for i in range(position):
-        ch = body[i]
+    for m in _PUNCT.finditer(body, 0, position):
+        ch = m.group()
+        i = m.start()
         if ch == "(":
             parens += 1
         elif ch == ")":
@@ -481,7 +495,7 @@ def _unconditional(body, position):
             if blocks:
                 blocks.pop()
             statement = i + 1
-        elif ch == ";" and parens == 0:
+        elif parens == 0:
             statement = i + 1
     return parens == 0 and all(blocks) and plain(body[statement:position])
 
@@ -747,6 +761,8 @@ def _cpp_parse(text):
 
 def _live(body):
     """The part of `body` that runs: up to its first unconditional return."""
+    if "return" not in body:
+        return body
     end = _first_unconditional(body, CC_RETURN)
     return body if end is None else body[:end]
 
@@ -754,6 +770,8 @@ def _live(body):
 def _without_named_lambdas(body):
     """`body` with the bodies of the lambdas it binds to a name blanked: a
     skip or assertion there is taken only through a call of that name."""
+    if "[" not in body:
+        return body
     for match in CC_NAMED_LAMBDA.finditer(body):
         end = _block_end(body, match.end()) - 1
         body = body[:match.end()] + " " * (end - match.end()) + body[end:]
@@ -762,6 +780,8 @@ def _without_named_lambdas(body):
 
 def _local_lambdas(body):
     """{name: [lambda body]} for named lambdas declared inside `body`."""
+    if "[" not in body:
+        return {}
     found = {}
     for match in CC_NAMED_LAMBDA.finditer(body):
         name = match.group(1)
@@ -773,6 +793,8 @@ def _local_lambdas(body):
 
 
 def _skips(body, skips):
+    if not skips and "GTEST_SKIP" not in body:
+        return False
     lambdas = _local_lambdas(body)
     if lambdas:
         local = set(skips)
@@ -785,10 +807,25 @@ def _skips(body, skips):
                     changed = True
         skips = local
         body = _without_named_lambdas(body)
-    if _first_unconditional(body, CC_SKIP) is not None:
+    if "GTEST_SKIP" in body and _first_unconditional(body, CC_SKIP) is not None:
         return True
+    if not skips:
+        return False
     return any(m.group(1) in skips and _unconditional(body, m.start())
                for m in CC_CALL.finditer(body))
+
+
+@functools.lru_cache(maxsize=16384)
+def _body_assert_summary(body):
+    """`(direct, calls)` for a C++ body without local lambdas, else `None`."""
+    if _local_lambdas(body):
+        return None
+    live = _live(body)
+    cleaned = CC_LITERAL_TRUTH.sub("", live)
+    direct = bool(CC_ASSERTION.search(cleaned))
+    calls = frozenset() if direct else frozenset(
+        m.group(1) for m in CC_CALL.finditer(cleaned))
+    return direct, calls
 
 
 def _asserts(body, asserts):
@@ -807,13 +844,16 @@ def _asserts(body, asserts):
         body = _without_named_lambdas(body)
     body = _live(body)
     body = CC_LITERAL_TRUTH.sub("", body)
-    return bool(CC_ASSERTION.search(body)) or any(
-        m.group(1) in asserts for m in CC_CALL.finditer(body))
+    return bool(CC_ASSERTION.search(body)) or (
+        bool(asserts) and any(
+            m.group(1) in asserts for m in CC_CALL.finditer(body)))
 
 
 def _may_skip(body, may):
     """(offset, what) of the first statement of `body` that may skip: a
     GTEST_SKIP, or a call of a function in `may`; else None."""
+    if not may and "GTEST_SKIP" not in body:
+        return None
     lambdas = _local_lambdas(body)
     if lambdas:
         local = set(may)
@@ -827,9 +867,11 @@ def _may_skip(body, may):
                     changed = True
         may = local
     body = _without_named_lambdas(body)
-    found = [(m.start(), "GTEST_SKIP()") for m in CC_SKIP.finditer(body)]
-    found += [(m.start(), f"{m.group(1)}(), which may skip,")
-              for m in CC_CALL.finditer(body) if m.group(1) in may]
+    found = ([(m.start(), "GTEST_SKIP()") for m in CC_SKIP.finditer(body)]
+             if "GTEST_SKIP" in body else [])
+    if may:
+        found += [(m.start(), f"{m.group(1)}(), which may skip,")
+                  for m in CC_CALL.finditer(body) if m.group(1) in may]
     return min(found) if found else None
 
 
@@ -874,7 +916,7 @@ def _ancestors(cls, bases):
     return order
 
 
-def _cpp_skips_and_asserts(parsed_units):
+def _cpp_skips_and_asserts(parsed_units, need_skips=True, need_asserts=True):
     """Computes free-function and per-class method skip/assert sets across
     `parsed_units` (the test file first, then each reached file):
     - Free functions see only free functions (never class members). A free
@@ -908,57 +950,82 @@ def _cpp_skips_and_asserts(parsed_units):
                 if name not in cls_methods and (idx == 0 or name not in own_cls):
                     method_defs.setdefault((cls, name), []).append([])
 
-    all_classes = (set(bases) | {c for c, _ in method_defs}
+    methods_by_cls = {}
+    for cls, name in method_defs:
+        methods_by_cls.setdefault(cls, []).append(name)
+
+    all_classes = (set(bases) | set(methods_by_cls)
                    | {c for _, _, _, _, su in resolved for c in su})
     chain = {c: _ancestors(c, bases) for c in all_classes}
 
     free_skips, free_asserts = set(), set()
-    method_skips, method_asserts = set(), set()  # (cls, name)
+    method_skips_by_cls = {}   # cls -> set[name]
+    method_asserts_by_cls = {}  # cls -> set[name]
 
     def visible_skips(cls):
-        return free_skips | {
-            m for anc in chain.get(cls, (cls,))
-            for c, m in method_skips if c == anc}
+        visible = set(free_skips)
+        for anc in chain.get(cls, (cls,)):
+            s = method_skips_by_cls.get(anc)
+            if s:
+                visible.update(s)
+        return visible
 
     def visible_asserts(cls):
         # Nearest class in cls's inheritance chain that defines/declares m wins.
         visible = set(free_asserts)
         decided = set()
         for anc in chain.get(cls, (cls,)):
-            for c, m in method_defs:
-                if c == anc and m not in decided:
+            names = methods_by_cls.get(anc)
+            if not names:
+                continue
+            asserted = method_asserts_by_cls.get(anc, ())
+            for m in names:
+                if m not in decided:
                     decided.add(m)
-                    if (c, m) in method_asserts:
+                    if m in asserted:
                         visible.add(m)
         return visible
+
+    def body_asserts(body, allowed):
+        info = _body_assert_summary(body)
+        if info is None:
+            return _asserts(body, allowed)
+        direct, calls = info
+        return direct or (bool(allowed) and not calls.isdisjoint(allowed))
 
     changed = True
     while changed:
         changed = False
         for name, files in free_defs.items():
-            if name not in free_skips and any(_skips(body, free_skips)
-                                              for bodies in files
-                                              for body in bodies):
+            if need_skips and name not in free_skips and any(
+                    _skips(body, free_skips)
+                    for bodies in files for body in bodies):
                 free_skips.add(name)
                 changed = True
-            if name not in free_asserts and files and all(
-                    any(_asserts(body, free_asserts) for body in bodies)
+            if need_asserts and name not in free_asserts and files and all(
+                    any(body_asserts(body, free_asserts) for body in bodies)
                     for bodies in files):
                 free_asserts.add(name)
                 changed = True
-        for (cls, name), files in method_defs.items():
-            v_skips = visible_skips(cls)
-            if (cls, name) not in method_skips and any(
-                    _skips(body, v_skips)
-                    for bodies in files for body in bodies):
-                method_skips.add((cls, name))
-                changed = True
-            v_asserts = visible_asserts(cls)
-            if (cls, name) not in method_asserts and files and all(
-                    any(_asserts(body, v_asserts) for body in bodies)
-                    for bodies in files):
-                method_asserts.add((cls, name))
-                changed = True
+        for cls, names in methods_by_cls.items():
+            v_skips = visible_skips(cls) if need_skips else None
+            v_asserts = visible_asserts(cls) if need_asserts else None
+            c_skips = method_skips_by_cls.setdefault(cls, set())
+            c_asserts = method_asserts_by_cls.setdefault(cls, set())
+            for name in names:
+                files = method_defs[(cls, name)]
+                if need_skips and name not in c_skips and any(
+                        _skips(body, v_skips)
+                        for bodies in files for body in bodies):
+                    c_skips.add(name)
+                    v_skips.add(name)
+                    changed = True
+                if need_asserts and name not in c_asserts and files and all(
+                        any(body_asserts(body, v_asserts) for body in bodies)
+                        for bodies in files):
+                    c_asserts.add(name)
+                    v_asserts.add(name)
+                    changed = True
     return (free_skips, free_asserts, visible_skips, visible_asserts,
             resolved, bases)
 
@@ -970,12 +1037,16 @@ def _cpp_may_skip(parsed_units):
     all_classes = (set(bases) | {c for _, _, ms, _, _ in resolved for c in ms}
                    | {c for _, _, _, _, su in resolved for c in su})
     chain = {c: _ancestors(c, bases) for c in all_classes}
-    free_may, method_may = set(), set()
+    free_may = set()
+    method_may_by_cls = {}
 
     def visible_may(cls):
-        return free_may | {
-            m for anc in chain.get(cls, (cls,))
-            for c, m in method_may if c == anc}
+        visible = set(free_may)
+        for anc in chain.get(cls, (cls,)):
+            s = method_may_by_cls.get(anc)
+            if s:
+                visible.update(s)
+        return visible
 
     changed = True
     while changed:
@@ -988,10 +1059,12 @@ def _cpp_may_skip(parsed_units):
                     changed = True
             for cls, ms in methods.items():
                 v_may = visible_may(cls)
+                c_may = method_may_by_cls.setdefault(cls, set())
                 for name, bodies in ms.items():
-                    if (cls, name) not in method_may and any(
+                    if name not in c_may and any(
                             _may_skip(b, v_may) is not None for b in bodies):
-                        method_may.add((cls, name))
+                        c_may.add(name)
+                        v_may.add(name)
                         changed = True
     return free_may, visible_may
 
@@ -1030,31 +1103,90 @@ def _cpp_file(raw, host):
         # The stripped line keeps the directive unless it is commented.
         if include and state != DEAD and "include" in line:
             unit["includes"].append((include.group(1), state))
-    for key, keep in (("sure", (CODE,)), ("maybe", (CODE, GUARDED))):
-        unit[key] = _project(stripped, states, keep)
-        unit[f"{key}_parsed"] = _cpp_parse(unit[key])
+    unit["sure"] = _project(stripped, states, (CODE,))
+    unit["maybe"] = _project(stripped, states, (CODE, GUARDED))
+    unit["sure_parsed"] = _cpp_parse(unit["sure"])
+    unit["maybe_parsed"] = (
+        unit["sure_parsed"] if unit["maybe"] == unit["sure"]
+        else _cpp_parse(unit["maybe"]))
     return unit
+
+
+def _merge_cpp_parsed(a, b):
+    """Combines two `_cpp_parse` dicts (a header and its paired `.cc`) into
+    one logical unit so definitions in the implementation resolve
+    declarations in the header."""
+    merged = {
+        "free": {k: list(v) for k, v in a["free"].items()},
+        "free_decls": set(a["free_decls"]) | set(b["free_decls"]),
+        "methods": {c: {m: list(bs) for m, bs in ms.items()}
+                    for c, ms in a["methods"].items()},
+        "method_decls": {c: set(ds) for c, ds in a["method_decls"].items()},
+        "out_of_line": list(a["out_of_line"]) + list(b["out_of_line"]),
+        "bases": {c: list(ps) for c, ps in a["bases"].items()},
+        "classes": set(a["classes"]) | set(b["classes"]),
+        "namespaces": set(a["namespaces"]) | set(b["namespaces"]),
+        "set_ups": {c: list(bs) for c, bs in a["set_ups"].items()},
+    }
+    for k, v in b["free"].items():
+        merged["free"].setdefault(k, []).extend(v)
+    for c, ms in b["methods"].items():
+        dst = merged["methods"].setdefault(c, {})
+        for m, bs in ms.items():
+            dst.setdefault(m, []).extend(bs)
+    for c, ds in b["method_decls"].items():
+        merged["method_decls"].setdefault(c, set()).update(ds)
+    for c, ps in b["bases"].items():
+        merged["bases"].setdefault(c, []).extend(ps)
+    for c, bs in b["set_ups"].items():
+        merged["set_ups"].setdefault(c, []).extend(bs)
+    return merged
 
 
 def _cpp_units(text, path, sources, host):
     """[_cpp_file] of the test file `text` and of each file its quoted
-    `#include`s reach (Sources.include) on `host`, the test file first. A
-    file reached only through a guarded include has no sure part."""
+    `#include`s reach (Sources.include, paired with any matching
+    `.cc`/`.cpp`/`.cxx` implementation file via Sources.cpp_implementation)
+    on `host`, the test file first. A file reached only through a guarded
+    include has no sure part."""
     units, seen = [], set()
     empty_parsed = _cpp_parse("")
 
     def visit(file_path, unit, certain):
-        units.append(unit if certain else dict(
-            unit, sure=" " * len(unit["sure"]), sure_parsed=empty_parsed))
+        impl_path = (sources.cpp_implementation(file_path)
+                     if sources is not None and file_path is not None
+                     else None)
+        impl_unit = None
+        if impl_path and impl_path not in seen:
+            seen.add(impl_path)
+            impl_unit = sources.cpp(impl_path, host)
+        if impl_unit is not None:
+            units.append({
+                "includes": list(unit["includes"]),
+                "sure": unit["sure"],
+                "maybe": unit["maybe"],
+                "sure_parsed": (
+                    _merge_cpp_parsed(unit["sure_parsed"],
+                                      impl_unit["sure_parsed"])
+                    if certain else empty_parsed),
+                "maybe_parsed": _merge_cpp_parsed(unit["maybe_parsed"],
+                                                  impl_unit["maybe_parsed"]),
+            })
+        else:
+            units.append(unit if certain else dict(
+                unit, sure=" " * len(unit["sure"]), sure_parsed=empty_parsed))
         if sources is None or file_path is None:
             return
-        for name, state in unit["includes"]:
-            target = sources.include(file_path, name)
-            if target and target not in seen:
-                seen.add(target)
-                included = sources.cpp(target, host)
-                if included is not None:
-                    visit(target, included, certain and state == CODE)
+        for inc_path, inc_unit in ((file_path, unit), (impl_path, impl_unit)):
+            if inc_unit is None:
+                continue
+            for name, state in inc_unit["includes"]:
+                target = sources.include(inc_path, name)
+                if target and target not in seen:
+                    seen.add(target)
+                    included = sources.cpp(target, host)
+                    if included is not None:
+                        visit(target, included, certain and state == CODE)
 
     if path is not None:
         seen.add(os.path.realpath(path))
@@ -1076,12 +1208,14 @@ def _host_cases(units):
     Guarded: the tests compiled there only under a condition the lint
     cannot decide."""
     _, free_asserts, _, visible_asserts, _, _ = _cpp_skips_and_asserts(
-        [unit["sure_parsed"] for unit in units])
+        [unit["sure_parsed"] for unit in units],
+        need_skips=False, need_asserts=True)
     # A skip on a guarded line is read as compiled: always taken when its
     # statement runs whenever the body does.
     (free_skips, _, visible_skips, _, maybe_resolved,
      maybe_bases) = _cpp_skips_and_asserts(
-         [unit["maybe_parsed"] for unit in units])
+         [unit["maybe_parsed"] for unit in units],
+         need_skips=True, need_asserts=False)
     free_may, visible_may = _cpp_may_skip(
         [unit["maybe_parsed"] for unit in units])
     skipped = _fixtures(
@@ -1213,20 +1347,19 @@ def _py_imports(tree, path, sources):
     return functions, modules
 
 
-def _py_analysis(tree, path=None, sources=None):
-    """(functions, skips, asserts, outside) of a parsed Python file: its
-    {name: [def]}, the names that skip (a skip call or `raise SkipTest`
-    among the statements that run, or a call of a function that skips)
-    and that assert (an assert statement or assertion call, not of a
-    literal truth, or a call of a function that asserts), by name in the
-    file and through the module-level imports Sources resolves (in a file
-    at `path`), to a fixed point; `outside(call)` is (asserts, skips) of
-    the imported function a call names, (False, False) for any other. A
-    name the file defines is the file's, never an import's."""
-    functions = {}
-    for node in ast.walk(tree):
+def _py_top_functions(tree):
+    """{name: [def]} of top-level functions in `tree`."""
+    found = {}
+    for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            functions.setdefault(node.name, []).append(node)
+            found.setdefault(node.name, []).append(node)
+    return found
+
+
+def _py_module_analysis(tree, path=None, sources=None):
+    """(top_functions, top_skips, top_any_skips, top_asserts, outside) for
+    module-level functions and imports of `tree`."""
+    functions = _py_top_functions(tree)
     imported, modules = (_py_imports(tree, path, sources)
                          if sources is not None and path is not None
                          else ({}, {}))
@@ -1234,21 +1367,26 @@ def _py_analysis(tree, path=None, sources=None):
     def outside(call):
         name = _dotted(call.func)
         if not name or name in functions:
-            return False, False
+            return False, False, False
         target = imported.get(name)
         if target is None and "." in name:
             prefix, attribute = name.rsplit(".", 1)
             target = prefix in modules and (modules[prefix], attribute)
         if not target:
-            return False, False
-        asserting, skipping = sources.summary(target[0])
-        return target[1] in asserting, target[1] in skipping
+            return False, False, False
+        asserting, skipping, any_skipping = sources.summary(target[0])
+        return (target[1] in asserting, target[1] in skipping,
+                target[1] in any_skipping)
 
-    skips, asserts = set(), set()
+    skips, any_skips, asserts = set(), set(), set()
 
     def skipping(fn):
         return any(_is_skip_node(n) or (isinstance(n, ast.Call) and (
             callee(n) in skips or outside(n)[1])) for n in _py_live(fn))
+
+    def has_any_skip(fn):
+        return any(_is_skip_node(n) or (isinstance(n, ast.Call) and (
+            callee(n) in any_skips or outside(n)[2])) for n in own_nodes(fn))
 
     def asserting(fn):
         return any(not _py_literal_truth(n) and (isinstance(n, ast.Assert) or (
@@ -1264,58 +1402,306 @@ def _py_analysis(tree, path=None, sources=None):
             if name not in skips and any(skipping(fn) for fn in fns):
                 skips.add(name)
                 changed = True
+            if name not in any_skips and any(has_any_skip(fn) for fn in fns):
+                any_skips.add(name)
+                changed = True
             if name not in asserts and any(asserting(fn) for fn in fns):
                 asserts.add(name)
                 changed = True
-    return functions, skips, asserts, outside, skipping, asserting
+    return (functions, skips, any_skips, asserts, outside, skipping,
+            has_any_skip, asserting, imported, modules)
+
+
+def _resolve_py_base(mod_path, base_expr, local_classes, imported, modules,
+                     sources, seen=frozenset()):
+    """Resolves a base-class expression in `mod_path` to
+    `(target_mod_path, ast.ClassDef)`, or None if unresolved."""
+    name = _dotted(base_expr)
+    if not name:
+        return None
+    if "." not in name:
+        if name in local_classes:
+            return mod_path, local_classes[name]
+        if sources is None or name not in imported:
+            return None
+        tgt_file, orig = imported[name]
+    else:
+        if sources is None:
+            return None
+        prefix, orig = name.rsplit(".", 1)
+        if prefix not in modules:
+            return None
+        tgt_file = modules[prefix]
+    key = (tgt_file, orig)
+    if key in seen:
+        return None
+    info = sources.py_module(tgt_file)
+    if info is None:
+        return None
+    _, tgt_imported, tgt_modules, tgt_classes = info
+    if orig in tgt_classes:
+        return tgt_file, tgt_classes[orig]
+    if orig in tgt_imported:
+        return _resolve_py_base(
+            tgt_file, ast.Name(id=orig), tgt_classes, tgt_imported,
+            tgt_modules, sources, seen | {key})
+    return None
+
+
+def _c3_merge(seqs):
+    """Python C3 linearization merge; returns None on an inconsistent MRO."""
+    result = []
+    seqs = [list(s) for s in seqs if s]
+    while seqs:
+        for seq in seqs:
+            cand = seq[0]
+            if all(cand not in other[1:] for other in seqs):
+                result.append(cand)
+                for other in seqs:
+                    if other[0] == cand:
+                        other.pop(0)
+                seqs = [s for s in seqs if s]
+                break
+        else:
+            return None
+    return result
+
+
+def _py_mro(mod_path, cls_node, local_classes, imported, modules, sources):
+    """[(mod_path, ast.ClassDef)] for `cls_node` and its resolved transitive
+    base classes in Python C3 MRO order; returns None on a cycle or
+    inconsistent hierarchy (fail closed)."""
+    by_key = {}
+    memo = {}
+    active = set()
+
+    def linearize(cur_path, cur_cls, cur_classes, cur_imported, cur_modules):
+        key = (cur_path, cur_cls.name)
+        if key in memo:
+            return memo[key]
+        if key in active:
+            return None
+        active.add(key)
+        by_key[key] = (cur_path, cur_cls)
+        parent_mros = []
+        parent_keys = []
+        for base_expr in cur_cls.bases:
+            resolved = _resolve_py_base(
+                cur_path, base_expr, cur_classes, cur_imported, cur_modules,
+                sources)
+            if resolved is None:
+                continue
+            b_path, b_cls = resolved
+            b_key = (b_path, b_cls.name)
+            if b_path == cur_path:
+                b_mro = linearize(
+                    b_path, b_cls, cur_classes, cur_imported, cur_modules)
+            else:
+                info = sources.py_module(b_path) if sources else None
+                if info is None:
+                    continue
+                _, b_imp, b_mod, b_cls_map = info
+                b_mro = linearize(b_path, b_cls, b_cls_map, b_imp, b_mod)
+            if b_mro is None:
+                active.discard(key)
+                return None
+            parent_mros.append(b_mro)
+            parent_keys.append(b_key)
+        active.discard(key)
+        merged = _c3_merge([*parent_mros, parent_keys]) if parent_keys else []
+        if merged is None:
+            return None
+        memo[key] = [key, *merged]
+        return memo[key]
+
+    keys = linearize(mod_path, cls_node, local_classes, imported, modules)
+    return None if keys is None else [by_key[k] for k in keys]
+
+
+def _py_call_kind(call):
+    """Classifies a call inside a Python method:
+    ('self', attr) for `self.attr(...)` or `cls.attr(...)`,
+    ('super', attr) for `super(...).attr(...)`, or ('other', None)."""
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        if isinstance(func.value, ast.Name) and func.value.id in ("self",
+                                                                  "cls"):
+            return "self", func.attr
+        if isinstance(func.value, ast.Call) and callee(func.value) == "super":
+            return "super", func.attr
+    return "other", None
 
 
 def _python_test_names(text, path=None, sources=None):
-    """The Python `test_*` functions and methods `text` defines that assert
-    something and are not skipped. A test asserts when the part of it that
-    runs (up to a `return` among its own statements) holds an assert
-    statement, an assertion call (PY_ASSERTION_CALL) or a call of a function
-    that asserts: one of the file, by name, or one a module-level import
-    names (`from m import f`, `m.f` after `import m`) that Sources finds,
-    to a fixed point (_py_analysis). It is skipped by a skip decorator on
-    it or its class, a skip call or `raise SkipTest` in it or in such a
-    function it calls, or in its class's setUp or setUpClass. A def inside
-    a docstring is no test."""
+    """The Python `test_*` functions and methods `text` defines (or inherits
+    from resolved base classes) that assert something and are not skipped. A
+    test asserts when the part of it that runs (up to a `return` among its
+    own statements) holds an assert statement, an assertion call
+    (PY_ASSERTION_CALL) or a call of a helper that asserts: a module-level
+    function of the file or of an imported module, or a method of the test
+    class or a resolved base class / mixin (`self.check()`, `super().check()`,
+    respecting MRO overrides). It is skipped by a skip decorator on it, its
+    class, or a resolved base class, a skip call or `raise SkipTest` in it or
+    a helper it calls, or in the winning MRO `setUp` / `setUpClass`."""
     text = text.removeprefix("﻿")
     try:
         tree = ast.parse(text)
     except SyntaxError as error:
         raise MatrixError(f"cannot parse the file: {error}") from error
-    _, skips, _, outside, skipping, asserting = _py_analysis(
-        tree, path, sources)
+    (_, _, top_any_skips, top_asserts, top_outside, _,
+     top_has_any_skip, top_asserting, imported, modules) = _py_module_analysis(
+         tree, path, sources)
+    local_classes = {node.name: node for node in tree.body
+                     if isinstance(node, ast.ClassDef)}
     names = set()
 
     def is_skipped_scope(node):
-        return any(callee(d) in SKIPS for d in getattr(node, "decorator_list", ()))
+        return any(callee(d) in SKIPS
+                   for d in getattr(node, "decorator_list", ()))
 
-    def set_up_skips(cls):
-        return any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
-                   and s.name in ("setUp", "setUpClass") and skipping(s)
-                   for s in cls.body)
+    mod_cache = {}
 
-    def has_skip_call(fn):
-        return any(_is_skip_node(n) or (isinstance(n, ast.Call) and (
-            callee(n) in skips or outside(n)[1])) for n in own_nodes(fn))
+    def mod_env(m_path):
+        if m_path == path:
+            return top_any_skips, top_asserts, top_outside
+        if m_path not in mod_cache:
+            info = sources.py_module(m_path) if sources else None
+            if info is None:
+                mod_cache[m_path] = (set(), set(), lambda c: (False, False, False))
+            else:
+                m_tree = info[0]
+                _, _, m_any, m_ass, m_out, _, _, _, _, _ = _py_module_analysis(
+                    m_tree, m_path, sources)
+                mod_cache[m_path] = (m_any, m_ass, m_out)
+        return mod_cache[m_path]
 
-    def collect(body, class_skipped=False):
-        for stmt in body:
+    def collect_class(cls_node, outer_skipped=False):
+        mro = _py_mro(path, cls_node, local_classes, imported, modules,
+                      sources)
+        if mro is None:
+            return  # inconsistent or cyclic MRO (fail closed)
+        class_skipped = outer_skipped or any(
+            is_skipped_scope(c) for _, c in mro)
+        # Collect methods in MRO order (last def per class body wins, matching
+        # Python's class dict): name -> [(mro_idx, m_path, fn_node)].
+        mro_methods = {}
+        entries = []  # (mro_idx, m_path, name, fn_node)
+        for mro_idx, (m_path, c_node) in enumerate(mro):
+            cls_defs = {}
+            for stmt in c_node.body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    cls_defs[stmt.name] = stmt
+            for name, stmt in cls_defs.items():
+                mro_methods.setdefault(name, []).append(
+                    (mro_idx, m_path, stmt))
+                entries.append((mro_idx, m_path, name, stmt))
+
+        m_asserts = set()    # (mro_idx, name)
+        m_any_skips = set()  # (mro_idx, name)
+
+        def resolve_method_call(mro_idx, call):
+            kind, attr = _py_call_kind(call)
+            if kind == "self":
+                candidates = mro_methods.get(attr)
+                if candidates:
+                    return candidates[0][0], attr
+                return None
+            if kind == "super":
+                for c_idx, _, _ in mro_methods.get(attr, ()):
+                    if c_idx > mro_idx:
+                        return c_idx, attr
+                return None
+            return None
+
+        def method_asserts(mro_idx, m_path, fn_node):
+            _, m_top_asserts, m_outside = mod_env(m_path)
+            for n in _py_live(fn_node):
+                if _py_literal_truth(n):
+                    continue
+                if isinstance(n, ast.Assert):
+                    return True
+                if isinstance(n, ast.Call):
+                    if PY_ASSERTION_CALL.match(callee(n) or ""):
+                        return True
+                    target = resolve_method_call(mro_idx, n)
+                    if target is not None:
+                        if target in m_asserts:
+                            return True
+                    else:
+                        kind, _ = _py_call_kind(n)
+                        if kind == "other":
+                            if isinstance(n.func, ast.Name) and (
+                                    n.func.id in m_top_asserts):
+                                return True
+                            if m_outside(n)[0]:
+                                return True
+            return False
+
+        def method_any_skips(mro_idx, m_path, fn_node):
+            m_top_skips, _, m_outside = mod_env(m_path)
+            for n in own_nodes(fn_node):
+                if _is_skip_node(n):
+                    return True
+                if isinstance(n, ast.Call):
+                    target = resolve_method_call(mro_idx, n)
+                    if target is not None:
+                        if target in m_any_skips:
+                            return True
+                    else:
+                        kind, _ = _py_call_kind(n)
+                        if kind == "other":
+                            if isinstance(n.func, ast.Name) and (
+                                    n.func.id in m_top_skips):
+                                return True
+                            if m_outside(n)[2]:
+                                return True
+            return False
+
+        changed = True
+        while changed:
+            changed = False
+            for mro_idx, m_path, m_name, fn_node in entries:
+                key = (mro_idx, m_name)
+                if key not in m_any_skips and method_any_skips(
+                        mro_idx, m_path, fn_node):
+                    m_any_skips.add(key)
+                    changed = True
+                if key not in m_asserts and method_asserts(
+                        mro_idx, m_path, fn_node):
+                    m_asserts.add(key)
+                    changed = True
+
+        for hook in ("setUp", "setUpClass"):
+            if hook in mro_methods:
+                top_idx = mro_methods[hook][0][0]
+                if (top_idx, hook) in m_any_skips:
+                    class_skipped = True
+
+        for m_name, candidates in mro_methods.items():
+            if not m_name.startswith("test_"):
+                continue
+            win_idx, _, win_fn = candidates[0]
+            if (class_skipped or is_skipped_scope(win_fn) or
+                    (win_idx, m_name) in m_any_skips):
+                continue
+            if (win_idx, m_name) in m_asserts:
+                names.add(m_name)
+
+        # Nested classes inside cls_node.
+        for stmt in cls_node.body:
             if isinstance(stmt, ast.ClassDef):
-                collect(stmt.body, class_skipped or is_skipped_scope(stmt)
-                        or set_up_skips(stmt))
-            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if not stmt.name.startswith("test_"):
-                    continue
-                if class_skipped or is_skipped_scope(stmt) or has_skip_call(stmt):
-                    continue
-                if asserting(stmt):
-                    names.add(stmt.name)
+                collect_class(stmt, class_skipped)
 
-    collect(tree.body)
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ClassDef):
+            collect_class(stmt, False)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not stmt.name.startswith("test_"):
+                continue
+            if is_skipped_scope(stmt) or top_has_any_skip(stmt):
+                continue
+            if top_asserting(stmt):
+                names.add(stmt.name)
     return names
 
 
@@ -1329,7 +1715,8 @@ class Sources:
 
     def __init__(self, workspace):
         self.workspace = os.path.realpath(workspace)
-        self.texts, self.summaries, self.units = {}, {}, {}
+        self.texts, self.summaries, self.units, self.py_mods = {}, {}, {}, {}
+        self._impls, self._includes, self._repo_roots = {}, {}, {}
 
     def text(self, path):
         if path not in self.texts:
@@ -1341,11 +1728,25 @@ class Sources:
 
     def cpp(self, path, host):
         """_cpp_file of the C++ file `path` on `host`, or None."""
-        if (path, host) not in self.units:
-            text = self.text(path)
-            self.units[path, host] = (None if text is None else
-                                      _cpp_file(text, host))
-        return self.units[path, host]
+        text = self.text(path)
+        if text is None:
+            return None
+        key = (path, host) if ("__linux__" in text or "__APPLE__" in text) else (path, None)
+        if key not in self.units:
+            self.units[key] = _cpp_file(text, host)
+        return self.units[key]
+
+    def cpp_implementation(self, header):
+        """Paired C++ source file (`.cc`, `.cpp`, `.cxx`) beside `header`,
+        or None."""
+        if header not in self._impls:
+            stem, ext = os.path.splitext(header)
+            if ext not in (".h", ".hh", ".hpp", ".hxx"):
+                self._impls[header] = None
+            else:
+                self._impls[header] = self._first(
+                    stem + suffix for suffix in (".cc", ".cpp", ".cxx"))
+        return self._impls[header]
 
     def _first(self, candidates):
         for candidate in candidates:
@@ -1356,17 +1757,23 @@ class Sources:
         return None
 
     def _roots(self, path):
-        path = os.path.realpath(path)
-        return [_repository_root(self.workspace, path), self.workspace]
+        real = os.path.realpath(path)
+        if real not in self._repo_roots:
+            self._repo_roots[real] = [
+                _repository_root(self.workspace, real), self.workspace]
+        return self._repo_roots[real]
 
     def include(self, includer, name):
         """The file `#include "name"` in `includer` reads, or None."""
         if os.path.isabs(name):
             return None
-        return self._first(
-            os.path.join(root, name) for root in
-            [os.path.dirname(os.path.realpath(includer))]
-            + self._roots(includer))
+        key = (includer, name)
+        if key not in self._includes:
+            self._includes[key] = self._first(
+                os.path.join(root, name) for root in
+                [os.path.dirname(os.path.realpath(includer))]
+                + self._roots(includer))
+        return self._includes[key]
 
     def module(self, importer, dotted, level=0):
         """The file of module `dotted` (relative `level` dots up) imported
@@ -1386,22 +1793,40 @@ class Sources:
                 os.path.join(base, *parts) + ".py",
                 os.path.join(base, *parts, "__init__.py")))
 
-    def summary(self, path):
-        """({functions that assert}, {functions that skip}) among the
-        module-level functions of the Python file `path` (_py_analysis);
-        empty for a file that cannot be read or parsed, or while it is
-        being read (an import cycle)."""
-        if path not in self.summaries:
-            self.summaries[path] = (set(), set())
+    def py_module(self, path):
+        """(tree, imported_symbols, imported_modules, classes) of Python file
+        `path`, or None if unreadable or unparsable."""
+        if path not in self.py_mods:
+            self.py_mods[path] = None
             text = self.text(path)
-            try:
-                tree = ast.parse((text or "").removeprefix("﻿"))
-            except SyntaxError:
+            if text is not None:
+                try:
+                    tree = ast.parse(text.removeprefix("﻿"))
+                except SyntaxError:
+                    return None
+                imported, modules = _py_imports(tree, path, self)
+                classes = {n.name: n for n in tree.body
+                           if isinstance(n, ast.ClassDef)}
+                self.py_mods[path] = (tree, imported, modules, classes)
+        return self.py_mods[path]
+
+    def summary(self, path):
+        """({functions that assert}, {functions that always skip},
+        {functions that may skip}) among the module-level functions of the
+        Python file `path`; empty for a file that cannot be read or parsed,
+        or while it is being read (an import cycle)."""
+        if path not in self.summaries:
+            self.summaries[path] = (set(), set(), set())
+            info = self.py_module(path)
+            if info is None:
                 return self.summaries[path]
-            _, skips, asserts, _, _, _ = _py_analysis(tree, path, self)
+            tree = info[0]
+            _, skips, any_skips, asserts, _, _, _, _, _, _ = _py_module_analysis(
+                tree, path, self)
             top = {node.name for node in tree.body if isinstance(
                 node, (ast.FunctionDef, ast.AsyncFunctionDef))}
-            self.summaries[path] = (asserts & top, skips & top)
+            self.summaries[path] = (asserts & top, skips & top,
+                                    any_skips & top)
         return self.summaries[path]
 
 

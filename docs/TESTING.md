@@ -409,13 +409,21 @@ statement that runs whenever the body does, directly, through a function it
 calls, or in its fixture's `SetUp`; in Python a skip decorator, or a skip
 in the test, a function it calls or its class's `setUp`). A function
 called is one of the test file, by name, or one whose body the lint finds
-in another file: in C++ a header a quoted `#include` of the test (or of a
-header it reaches) names, resolved from the including file's directory,
-its Bazel repository's root or the workspace, a name the test file defines
-being the test file's and one two headers define asserting only when both
-do; in Python a module-level function of a module a module-level import
-names. A helper it cannot find (an include or import that resolves to no
-workspace file, a declaration whose body is in a `.cc`, a method of an
+in another file: in C++ a free function or fixture method in a header a
+quoted `#include` of the test (or of a header or paired source file it
+reaches) names, or in that header's paired `.cc`/`.cpp`/`.cxx`
+implementation file, resolved from the including file's directory, its
+Bazel repository's root or the workspace (a name the test file defines
+being the test file's, one two headers define asserting only when both
+do, a class member counting only for `TEST_F`/`TEST_P` of that class or a
+derived class, and a declaration-only header with no definition in a
+paired source file never borrowing another header's definition); in
+Python a module-level function of a module a module-level import names,
+or a method inherited from an imported base class or mixin
+(`self.check()`, `super().check()`, following MRO, overrides,
+`setUp`/`setUpClass`, and class skip decorators). A helper it cannot find
+(an include or import that resolves to no workspace file, a declaration
+with no paired source file defining it, or a method of an unrelated
 imported class) is not followed, and the case is missing. A C++ case
 counts only when a test of its name is compiled, and runs, on both Linux
 and macOS: the lint decides a preprocessor condition only when it is a
