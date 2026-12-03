@@ -36,31 +36,34 @@ permissions:
   contents: read
 
 jobs:
-  linux:
-    name: Linux (build, test, clang-tidy)
+  changes:
+    name: Classify changed paths (observing)
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 5
     env:
-      TESTLOGS: linux
-      # The diff base step checks the whole branch on a manual dispatch on a
-      # topic branch, so clang-tidy checks again what an earlier run left failing.
       DIFF_SCOPE: branch
+    outputs:
+      rio_adapter: ${{ steps.classify.outputs.rio_adapter }}
+      rio_in_the_loop: ${{ steps.classify.outputs.rio_in_the_loop }}
+      robot_repo: ${{ steps.classify.outputs.robot_repo }}
+      buildifier: ${{ steps.classify.outputs.buildifier }}
+      cpp: ${{ steps.classify.outputs.cpp }}
+      sanitizers: ${{ steps.classify.outputs.sanitizers }}
     steps:
     - name: Checkout Repository
       uses: actions/checkout@v7
       with:
-        # Full history is needed to diff against the PR base / push base.
         fetch-depth: 0
 
     - &diff-base
       name: Choose the diff base
-      # Reused by buildifier, clang-format, clang-tidy and the source lints'
+      # Reused by changes, buildifier, clang-format, clang-tidy and the source lints'
       # commissioning check. A pull request
       # checks every file its branch changed since it left the base branch,
       # so a commit whose earlier run was cancelled or failed is checked
       # again by every later run. A manual dispatch on a topic branch does the
       # same, against the merge base with main, in a job that sets DIFF_SCOPE=branch
-      # (every job that uses it: buildifier, clang-format, lint and the
+      # (every job that uses it: changes, buildifier, clang-format, lint and the
       # Linux job's clang-tidy). Otherwise (main) a push
       # checks the commits it pushed; on main, `before` is the old tip,
       # which is the merge base of what was merged. A new branch (all-zero
@@ -116,6 +119,56 @@ jobs:
         echo "Commissioning base: $commissioning_base${gap:+ (gap: $gap)}"
         echo "COMMISSIONING_BASE=$commissioning_base" >> "$GITHUB_ENV"
         echo "COMMISSIONING_GAP=$gap" >> "$GITHUB_ENV"
+
+    - name: Classify changed paths for downstream jobs
+      id: classify
+      env:
+        EVENT: ${{ github.event_name }}
+        BASE_REF: ${{ github.base_ref }}
+      run: |
+        # Run the merge base's copy of tools/ci_changes.py so a pull request
+        # cannot weaken the classifier judging itself (AGENTS.md Verification
+        # practice 4). While observing, a missing or failing base copy warns
+        # and reports all keys as true rather than blocking merges (CI-20).
+        if git cat-file -e "${BASE:?}:tools/ci_changes.py" 2>/dev/null; then
+          git show "${BASE:?}:tools/ci_changes.py" > "$RUNNER_TEMP/ci_changes.py"
+          rm -f "$RUNNER_TEMP/ci_changes.out"
+          if python3 "$RUNNER_TEMP/ci_changes.py" \
+            --event "$EVENT" \
+            --base-ref "$BASE_REF" \
+            --base-sha "$BASE" \
+            --github-output "$RUNNER_TEMP/ci_changes.out"; then
+            cat "$RUNNER_TEMP/ci_changes.out" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::ci_changes (observing): base copy exited nonzero; falling back to all-true"
+            for k in rio_adapter rio_in_the_loop robot_repo buildifier cpp sanitizers; do
+              echo "$k=true" >> "$GITHUB_OUTPUT"
+            done
+          fi
+        else
+          echo "ci_changes (observing): tools/ci_changes.py absent at $BASE; running all"
+          for k in rio_adapter rio_in_the_loop robot_repo buildifier cpp sanitizers; do
+            echo "$k=true" >> "$GITHUB_OUTPUT"
+          done
+        fi
+
+  linux:
+    name: Linux (build, test, clang-tidy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      TESTLOGS: linux
+      # The diff base step checks the whole branch on a manual dispatch on a
+      # topic branch, so clang-tidy checks again what an earlier run left failing.
+      DIFF_SCOPE: branch
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v7
+      with:
+        # Full history is needed to diff against the PR base / push base.
+        fetch-depth: 0
+
+    - *diff-base
 
     - name: Setup bazel-action
       uses: bazel-contrib/setup-bazel@0.19.0
@@ -666,9 +719,13 @@ jobs:
     # together if renamed.
     name: CI gate
     # The one check to require: it fails unless every job above succeeded.
+    # While `changes` is in observing mode (AGENTS.md Verification practice 9),
+    # no job may skip; `CI gate` logs what `changes` would have skipped and
+    # warns if any such job did not succeed.
     # A cancelled run skips it rather than passing it.
     if: ${{ !cancelled() }}
     needs:
+      - changes
       - linux
       - sanitizers
       - robot-repo
@@ -684,15 +741,52 @@ jobs:
     steps:
     - name: Every required job passed
       env:
+        EVENT: ${{ github.event_name }}
+        BASE_REF: ${{ github.base_ref }}
         NEEDS: ${{ toJSON(needs) }}
       run: |
         python3 - <<'EOF'
         import json, os, sys
+        event = os.environ['EVENT']
+        base_ref = os.environ.get('BASE_REF', '')
+        needs = json.loads(os.environ['NEEDS'])
+        changes = needs.get('changes', {})
+        outputs = changes.get('outputs') or {}
+        gated_keys = {
+            'sanitizers': 'sanitizers',
+            'robot-repo': 'robot_repo',
+            'rio-adapter': 'rio_adapter',
+            'rio-in-the-loop': 'rio_in_the_loop',
+            'buildifier': 'buildifier',
+            # Observes clang-format only; linux's clang-tidy steps stay outside
+            # the later skip flip unless linux exposes its tidy outcome (CI-20).
+            'clang-format': 'cpp',
+        }
+        observing = (
+            event == 'pull_request'
+            and base_ref == 'main'
+            and changes.get('result') == 'success'
+        )
         failed = False
-        for job, need in sorted(json.loads(os.environ['NEEDS']).items()):
+        for job, need in sorted(needs.items()):
             result = need['result']
             ok = result == 'success'
             failed |= not ok
-            print(f"{job}: {result}{'' if ok else '  <- not passed'}")
+            would_skip = (
+                observing
+                and job in gated_keys
+                and outputs.get(gated_keys[job]) == 'false'
+            )
+            if would_skip and not ok:
+                print(
+                    f"::warning::ci_changes false negative: would have skipped "
+                    f"{job}, but it finished with {result}"
+                )
+            note = ''
+            if not ok:
+                note = '  <- not passed'
+            elif would_skip:
+                note = '  (observing: would skip)'
+            print(f"{job}: {result}{note}")
         sys.exit(1 if failed else 0)
         EOF
