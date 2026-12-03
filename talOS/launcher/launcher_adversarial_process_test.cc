@@ -198,8 +198,12 @@ TEST(LauncherAdversarial, SpawnGuardianClosesInheritedFdsBeforeReturn) {
 // member outlives the check and the write end is close-on-exec, so only the
 // guardian, which never execs, could still hold it.
 TEST(LauncherAdversarial, SpawnGuardianClosesAHighDescriptorAndAFullTable) {
-  constexpr int kHighDescriptor = 16000;
-  constexpr int kTableSize = 16384;
+  // Above the padded table (kGuardianListedDescriptors + 64 descriptors) and
+  // below 10240, the per-process descriptor limit of a small macOS host
+  // (kern.maxfilesperproc), which a raised RLIMIT_NOFILE does not lift.
+  constexpr int kHighDescriptor = 8000;
+  constexpr int kTableSize = 8192;
+  static_assert(kHighDescriptor > kGuardianListedDescriptors + 64 + 16);
   rlimit original{};
   ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &original), 0);
   ASSERT_TRUE(original.rlim_max == RLIM_INFINITY ||
