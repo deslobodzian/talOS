@@ -9,6 +9,7 @@ Each runs sim.sh in sim_sh_test_support's scratch workspace, on stub
 processes that take real time (the integration lane, docs/TESTING.md §9).
 """
 
+import atexit
 import contextlib
 import faulthandler
 import os
@@ -22,8 +23,34 @@ import unittest
 
 from tools.sim_sh_test_support import CONFIG, SimShTestCase, put
 
-# A Bazel timeout sends SIGTERM before SIGKILL: print where the test was.
+# Every sim.sh process group started by _start and not yet torn down by
+# kill_group. Each runs in its own session (start_new_session=True), so a
+# SIGTERM from Bazel's test timeout does not reach them unless this process
+# kills their process groups before dying.
+_ACTIVE_PROCS = set()
+
+
+def _kill_active_groups():
+    for proc in list(_ACTIVE_PROCS):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        _ACTIVE_PROCS.discard(proc)
+
+
+def _on_sigterm(signum, frame):
+    _kill_active_groups()
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+# Register _on_sigterm before faulthandler so a Bazel timeout prints the stack
+# trace first (faulthandler chains to the prior handler), then kills every
+# sim.sh group we started, then exits with SIGTERM.
+signal.signal(signal.SIGTERM, _on_sigterm)
 faulthandler.register(signal.SIGTERM, chain=True)
+atexit.register(_kill_active_groups)
 
 
 # The shell sim.sh's stop is tested under. macOS's own bash is 3.2, which is
@@ -107,6 +134,7 @@ def kill_group(proc):
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    _ACTIVE_PROCS.discard(proc)
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -143,6 +171,7 @@ class SimShStopTest(SimShTestCase):
             args, cwd=self.root, env=env, stdout=subprocess.PIPE,
             stderr=stderr, text=True, start_new_session=True,
             preexec_fn=preexec)
+        _ACTIVE_PROCS.add(proc)
         self.addCleanup(kill_group, proc)
         return proc
 
@@ -542,13 +571,124 @@ class SimShStopTest(SimShTestCase):
         proc = self._start(
             ["bash", self.sim, "--config", CONFIG, "--headless", "--no-studio"],
             env, stderr=subprocess.PIPE)
-        # 45 s bounds a hang only.
-        stdout, stderr = self._finish(proc, 45, "sim.sh did not exit")
+        # 20 s bounds a hang only: 4x the 5 s promptness/macOS-scan window and
+        # 1/6 of sim.sh's 120 s WPILib wait, leaving the target under Bazel's
+        # 60 s small-test limit even if this case and one signal case (10-15 s)
+        # both hang in the same run.
+        stdout, stderr = self._finish(proc, 20, "sim.sh did not exit")
         left = time.time()
         self.assertEqual(proc.returncode, 1, stdout + stderr)
         self.assertLess(left - os.path.getmtime(exited), 5, stdout + stderr)
         self.assertIn("JAVA_HOME is not set", stderr)
         self.assertIn("exited before starting", stderr)
+
+    # REQ-DEV-05: when Bazel times out this target with SIGTERM, the test
+    # process must kill every sim.sh process group it started rather than
+    # leaving session-leader groups and their stubs running.
+    def test_sigterm_to_test_process_kills_started_sim_sh_groups(self):
+        self._setup_fast_stubs()
+        launcher_pid_files = [
+            os.path.join(self.tmp, f"sigterm_launcher_pid_{i}") for i in range(2)
+        ]
+        put(os.path.join(self.root, "bazel-bin", "talOS", "launcher",
+                         "launcher"),
+            "#!/bin/sh\n"
+            'echo $$ > "$TEST_LAUNCHER_PID_FILE.tmp"\n'
+            'mv "$TEST_LAUNCHER_PID_FILE.tmp" "$TEST_LAUNCHER_PID_FILE"\n'
+            "exec sleep 30\n",
+            0o755)
+        log_roots = [
+            os.path.join(self.tmp, f"sim_logs_runner_sigterm_{i}")
+            for i in range(2)
+        ]
+        group_pid_file = os.path.join(self.tmp, "sim_group_pids")
+        child_code = (
+            "import os, sys\n"
+            "from tools import sim_sh_stop_test as mod\n"
+            "root, sim, cfg, grp_f, log0, pid0, log1, pid1 = sys.argv[1:9]\n"
+            "class Dummy(mod.SimShStopTest):\n"
+            "    def runTest(self): pass\n"
+            "d = Dummy()\n"
+            "d.root = root\n"
+            "procs = []\n"
+            "for log_root, pid_f in ((log0, pid0), (log1, pid1)):\n"
+            "    env = dict(os.environ, PWD=root, TALOS_SIM_LOG_DIR=log_root,\n"
+            "               TEST_LAUNCHER_PID_FILE=pid_f)\n"
+            "    env.pop('PYTHONPATH', None)\n"
+            "    procs.append(d._start([mod.STOP_BASH, sim, '--config', cfg,\n"
+            "                           '--sim-gateway', '--no-studio'], env))\n"
+            "with open(grp_f, 'w', encoding='utf-8') as f:\n"
+            "    f.write('\\n'.join(str(p.pid) for p in procs) + '\\n')\n"
+            "while not (os.path.exists(pid0) and os.path.exists(pid1)):\n"
+            "    for p in procs:\n"
+            "        if p.poll() is not None:\n"
+            "            sys.stderr.write(f'sim.sh exited {p.returncode}:\\n' + p.stdout.read())\n"
+            "            sys.exit(2)\n"
+            "    os.sched_yield()\n"
+            "print('READY', flush=True)\n"
+            "procs[0].communicate(timeout=30)\n"
+        )
+        runner_env = dict(self.env, PYTHONPATH=os.pathsep.join(sys.path))
+        runner = subprocess.Popen(
+            [sys.executable, "-c", child_code, self.root, self.sim, CONFIG,
+             group_pid_file, log_roots[0], launcher_pid_files[0],
+             log_roots[1], launcher_pid_files[1]],
+            cwd=self.root, env=runner_env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True)
+
+        def cleanup_leaked_groups():
+            if os.path.exists(group_pid_file):
+                try:
+                    with open(group_pid_file, encoding="utf-8") as f:
+                        lines = f.read().splitlines()
+                except OSError:
+                    lines = []
+                for line in lines:
+                    if not line.strip():
+                        continue
+                    try:
+                        os.killpg(int(line.strip()), signal.SIGKILL)
+                    except (OSError, ValueError):
+                        pass
+            if runner.poll() is None:
+                runner.kill()
+                runner.wait()
+            for pipe in (runner.stdout, runner.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+        self.addCleanup(cleanup_leaked_groups)
+        seen = self._read_until(runner, b"READY", 10)
+        with open(group_pid_file, encoding="utf-8") as f:
+            sim_pgids = [int(line.strip()) for line in f if line.strip()]
+        launcher_pids = []
+        for path in launcher_pid_files:
+            with open(path, encoding="utf-8") as f:
+                launcher_pids.append(int(f.read().strip()))
+
+        os.kill(runner.pid, signal.SIGTERM)
+        out, _ = runner.communicate(timeout=5)
+        combined = seen + (out or "")
+        self.assertEqual(runner.returncode, -signal.SIGTERM, combined)
+        # faulthandler must still dump the stack trace once before exit.
+        self.assertEqual(combined.count("Current thread"), 1, combined)
+        # Every sim.sh session leader and its stub launcher must die promptly.
+        try:
+            with _deadline(3):
+                for pid in sim_pgids + launcher_pids:
+                    while True:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            break
+                        os.sched_yield()
+        except _Deadline:
+            listings = "\n".join(group_listing(pgid) for pgid in sim_pgids)
+            self.fail(
+                f"sim.sh groups {sim_pgids} / launchers {launcher_pids} "
+                f"survived SIGTERM to sim_sh_stop_test:\n"
+                f"{listings}\nrunner output:\n{combined}"
+            )
 
 
 if __name__ == "__main__":
