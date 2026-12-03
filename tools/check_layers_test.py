@@ -3115,6 +3115,40 @@ class CheckRobotPythonTest(unittest.TestCase):
              "def read(obj):\n"
              "    for k in FIELDS:\n        getattr(obj, k)\n",
              "computed name"),
+            ("class body does not shadow module tuple for method (PEP 227)",
+             "KEYS = ('_handle',)\n"
+             "class Sneaky:\n"
+             "    KEYS = ('name',)\n"
+             "    def run(self, node):\n"
+             "        for k in KEYS:\n"
+             "            return getattr(node, k)\n", "`_handle`"),
+            ("class body does not shadow module tuple for method comp",
+             "KEYS = ('_handle',)\n"
+             "class Sneaky:\n"
+             "    KEYS = ('name',)\n"
+             "    def run(self, node):\n"
+             "        return [getattr(node, k) for k in KEYS]\n", "`_handle`"),
+            ("class body does not shadow module tuple for lambda",
+             "KEYS = ('_handle',)\n"
+             "class Sneaky:\n"
+             "    KEYS = ('name',)\n"
+             "    fn = lambda self, node: [getattr(node, k) for k in KEYS]\n",
+             "`_handle`"),
+            ("class body does not shadow module tuple for 2nd comp generator",
+             "import talos\n"
+             "node = talos.Motor(None, 'x')\n"
+             "KEYS = ('_handle',)\n"
+             "class Sneaky:\n"
+             "    KEYS = ('name',)\n"
+             "    x = [getattr(node, k) for _ in [1] for k in KEYS]\n",
+             "`_handle`"),
+            ("outer alias resolves in its own scope, not shadowed local",
+             "A = ('_handle',)\n"
+             "B = A\n"
+             "def f(node):\n"
+             "    A = ('name',)\n"
+             "    for k in B:\n"
+             "        return getattr(node, k)\n", "`_handle`"),
         )
         for name, source, said in refused:
             with self.subTest(refused=name):

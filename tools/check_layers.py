@@ -3854,7 +3854,7 @@ def _literal_string_tuple_names(tree, parents, expr):
         name = node.id
         if name in mutated_scope_names:
             return None
-        for scope in scope_chain:
+        for j, scope in enumerate(scope_chain):
             if name in _scope_params(scope):
                 return None
             rhs_list = []
@@ -3906,7 +3906,8 @@ def _literal_string_tuple_names(tree, parents, expr):
             if rhs_list:
                 out = []
                 for rhs in rhs_list:
-                    resolved = _tuple_strings(rhs, scope_chain, seen | {name})
+                    resolved = _tuple_strings(rhs, scope_chain[j:],
+                                              seen | {name})
                     if resolved is None:
                         return None
                     out.extend(resolved)
@@ -3925,7 +3926,11 @@ def _literal_string_tuple_names(tree, parents, expr):
                    for g in cur.generators):
                 enclosing_comp = cur
         elif isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef,
-                              ast.Lambda, ast.ClassDef, ast.Module)):
+                              ast.Lambda, ast.Module)):
+            scope_chain.append(cur)
+        elif isinstance(cur, ast.ClassDef) and not scope_chain:
+            # PEP 227: a class body is never an enclosing lexical scope for
+            # functions, lambdas, or nested classes defined inside it.
             scope_chain.append(cur)
     if not scope_chain or scope_chain[-1] is not tree:
         scope_chain.append(tree)
@@ -3936,13 +3941,17 @@ def _literal_string_tuple_names(tree, parents, expr):
                for sub in ast.walk(enclosing_comp)):
             return None
         out = []
-        for g in enclosing_comp.generators:
+        non_class_scopes = [s for s in scope_chain
+                            if not isinstance(s, ast.ClassDef)]
+        for gen_idx, g in enumerate(enclosing_comp.generators):
             if target_name not in _bound_names(g.target):
                 continue
             if not (isinstance(g.target, ast.Name) and
                     g.target.id == target_name):
                 return None
-            resolved = _tuple_strings(g.iter, scope_chain)
+            # Only the outermost generator's iter evaluates in a class body.
+            gen_scopes = scope_chain if gen_idx == 0 else non_class_scopes
+            resolved = _tuple_strings(g.iter, gen_scopes)
             if resolved is None:
                 return None
             out.extend(resolved)
