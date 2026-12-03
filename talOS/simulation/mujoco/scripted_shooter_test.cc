@@ -530,7 +530,7 @@ TEST(ScriptedShooter, WaitsWhileTheExitIsInsideATrenchArm) {
   EXPECT_NEAR(d->qvel[wheel], 300.0, 1e-9) << "the flywheel paid for a launch";
 
   // The query leaves the world as it found it.
-  const auto copy = [](const mjtNum* from, int count) {
+  const auto copy = [](const mjtNum* from, mjtSize count) {
     return std::vector<mjtNum>(from, from + count);
   };
   const auto same = [](const std::vector<mjtNum>& before, const mjtNum* now) {
@@ -769,7 +769,7 @@ TEST(ScriptedShooter, WaitsWhileTheFirstStepWouldCrossAThinPlate) {
                "ball, held in the inlet");
 
     // A held query leaves the model and the data as it found them.
-    const auto bytes = [](const auto* from, int count) {
+    const auto bytes = [](const auto* from, mjtSize count) {
       const auto* begin = reinterpret_cast<const unsigned char*>(from);
       return std::vector<unsigned char>(begin, begin + count * sizeof(*from));
     };
