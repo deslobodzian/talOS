@@ -501,8 +501,8 @@ inline void AnnotateAmbiguityRejection(std::vector<TagDetection3D>& detections,
 
 // The camera node's gate, in two halves: FilterDetectionsByRange picks what a
 // localization solve is given, AcceptPoseEstimate what of its result is
-// published. A camera node and every offline re-run of one (frame replay)
-// call these two, so a replay accepts exactly what the node would.
+// published. A camera node and every offline re-run of one (frame replay and
+// recording_eval) call these two, so offline runs accept what the node would.
 
 // Compacts `detections` in place to the solve's input: each detection that
 // is `valid` and whose camera-to-tag range (`T_camera_tag`'s translation
@@ -530,29 +530,49 @@ inline std::uint32_t FilterDetectionsByRange(
   return rejected;
 }
 
+// Field rectangle bounds (metres) for AcceptPoseEstimate.
+struct FieldBounds {
+  double length_m{0.0};
+  double width_m{0.0};
+};
+
 // True when a solved `estimate` is published as the camera's observation:
 // `validity.valid`; a finite `T_field_robot` (translation and rotation); a
 // finite `reprojection_error_px` at most
 // `validation.max_reprojection_error_px`, the limit itself accepted; finite,
-// positive `std_devs` (x, y and yaw); and a field position inside
-// [0, field_length_m] x [0, field_width_m], edges included. Every other gate
-// (the single-tag ambiguity gate, a detection's distance and height) is the
-// solver's, already reflected in `validity`. Pass the same `validation` the
-// estimate was solved with.
+// positive `std_devs` (x, y and yaw); and, when `field_bounds` is set, a
+// field position inside [0, length_m] x [0, width_m], edges included. Pass
+// `std::nullopt` only for off-field evaluation (an aprilgrid or a layout
+// without field dimensions), never in a robot camera node or frame replay.
+// Every other gate (the single-tag ambiguity gate, a detection's distance and
+// height) is the solver's, already reflected in `validity`. Pass the same
+// `validation` the estimate was solved with.
+inline bool AcceptPoseEstimate(const RobotPoseEstimate& estimate,
+                               const PoseValidationOptions& validation,
+                               std::optional<FieldBounds> field_bounds) {
+  const auto& t = estimate.T_field_robot.translation();
+  const auto& s = estimate.std_devs;
+  if (!(estimate.validity.valid && t.allFinite() &&
+        estimate.T_field_robot.rotation().rotationMatrix().allFinite() &&
+        std::isfinite(estimate.reprojection_error_px) &&
+        estimate.reprojection_error_px <=
+            validation.max_reprojection_error_px &&
+        std::isfinite(s.x_std_m) && s.x_std_m > 0 && std::isfinite(s.y_std_m) &&
+        s.y_std_m > 0 && std::isfinite(s.yaw_std_rad) && s.yaw_std_rad > 0)) {
+    return false;
+  }
+  if (!field_bounds.has_value()) {
+    return true;
+  }
+  return t.x() >= 0 && t.y() >= 0 && t.x() <= field_bounds->length_m &&
+         t.y() <= field_bounds->width_m;
+}
+
 inline bool AcceptPoseEstimate(const RobotPoseEstimate& estimate,
                                const PoseValidationOptions& validation,
                                double field_length_m, double field_width_m) {
-  const auto& t = estimate.T_field_robot.translation();
-  const auto& s = estimate.std_devs;
-  return estimate.validity.valid && t.allFinite() &&
-         estimate.T_field_robot.rotation().rotationMatrix().allFinite() &&
-         std::isfinite(estimate.reprojection_error_px) &&
-         estimate.reprojection_error_px <=
-             validation.max_reprojection_error_px &&
-         std::isfinite(s.x_std_m) && s.x_std_m > 0 &&
-         std::isfinite(s.y_std_m) && s.y_std_m > 0 &&
-         std::isfinite(s.yaw_std_rad) && s.yaw_std_rad > 0 && t.x() >= 0 &&
-         t.y() >= 0 && t.x() <= field_length_m && t.y() <= field_width_m;
+  return AcceptPoseEstimate(estimate, validation,
+                            FieldBounds{field_length_m, field_width_m});
 }
 inline Eigen::Vector3d FloorResidual(const talos::geometry::SE3<double>& p) {
   const auto r = p.rotation().rotationMatrix();

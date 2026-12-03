@@ -16,6 +16,7 @@
 
 #include "talOS/vision/calibration.h"
 #include "talOS/vision/field_sim/json_parser.h"
+#include "talOS/vision/localization.h"
 
 namespace talos::vision::evaluation {
 
@@ -122,6 +123,29 @@ inline void RectifyMaps(const CameraIntrinsics& k,
                                 cv::Size(width, height), CV_16SC2, *map1,
                                 *map2);
   }
+}
+
+// Returns the field rectangle when both dimensions are finite and positive,
+// or std::nullopt for off-field evaluation (--aprilgrid, --detect-only, or a
+// layout without field dimensions).
+inline std::optional<FieldBounds> FieldBoundsFromDims(double length_m,
+                                                      double width_m) {
+  if (std::isfinite(length_m) && length_m > 0.0 && std::isfinite(width_m) &&
+      width_m > 0.0) {
+    return FieldBounds{length_m, width_m};
+  }
+  return std::nullopt;
+}
+
+// True when `recording_eval` counts `estimate` as published: delegates to
+// `AcceptPoseEstimate` (localization.h) so evaluation enforces the same
+// validity, translation/rotation finiteness, reprojection, and std-dev gates
+// as the camera node and frame replay. When `field_bounds` is empty (off-field
+// mode), only the field-rectangle bounds are omitted.
+inline bool ShouldPublishEstimate(const RobotPoseEstimate& estimate,
+                                  const PoseValidationOptions& validation,
+                                  std::optional<FieldBounds> field_bounds) {
+  return AcceptPoseEstimate(estimate, validation, field_bounds);
 }
 
 }  // namespace talos::vision::evaluation
