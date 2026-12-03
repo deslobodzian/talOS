@@ -36,6 +36,7 @@ import uuid
 
 from python.runfiles import runfiles
 from talOS.build.udp_ports import udp_ports
+from talOS.introspection.lock_file import lock_file_path
 from talOS.launcher.tlog_read import SEND, TIMER, node_clock_ns, read_tlog
 from talOS.memory.shm_name import shm_name
 
@@ -322,10 +323,9 @@ REGISTRY = "/talos_registry.6"  # talOS/introspection/registry.h kRegistryPath
 SESSION_LOCK = "/talos_session"  # talOS/launcher/session_lock.h kSessionLockName
 
 
-def lock_file(topic, namespace):
-    """talos::introspect::LockFilePath (talOS/introspection/lock_file.h) under TALOS_SHM_NAMESPACE."""
-    directory = "/dev/shm" if sys.platform.startswith("linux") and os.path.isdir("/dev/shm") else "/tmp"
-    return Path(directory) / ("talos-" + shm_name(topic, namespace)[1:] + ".lock")
+def lock_file(topic, namespace=None):
+    """talos::introspect::LockFilePath (talOS/introspection/lock_file.h)."""
+    return lock_file_path(topic, namespace)
 
 
 def remove_segments(session, namespace):

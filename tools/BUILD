@@ -772,7 +772,7 @@ py_test(
     legacy_create_init = False,
     main = "test_rio_in_the_loop_test.py",
     deps = [
-        "//talOS/memory:shm_name",
+        "//talOS/introspection:lock_file_py",
         "@rules_python//python/runfiles",
     ],
 )

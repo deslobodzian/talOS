@@ -1,5 +1,7 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
 
 package(default_visibility = ["//visibility:private"])
 
@@ -92,6 +94,37 @@ cc_library(
     name = "lock_file",
     hdrs = ["lock_file.h"],
     visibility = ["//visibility:public"],
+)
+
+# Python twin of introspect::LockDirectory and LockFilePath (lock_file.h),
+# for tools that hold or clean up a session's lock files.
+py_library(
+    name = "lock_file_py",
+    srcs = ["lock_file.py"],
+    visibility = ["//visibility:public"],
+    deps = ["//talOS/memory:shm_name"],
+)
+
+cc_binary(
+    name = "lock_file_probe",
+    testonly = True,
+    srcs = ["testdata/lock_file_probe.cc"],
+    deps = [
+        ":lock_file",
+        "//talOS/memory:shared_memory",
+    ],
+)
+
+py_test(
+    name = "lock_file_test",
+    size = "small",
+    srcs = ["lock_file_test.py"],
+    data = [":lock_file_probe"],
+    legacy_create_init = False,
+    deps = [
+        ":lock_file_py",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 # Publishes a running loop into the registry. Separate target because a reader
