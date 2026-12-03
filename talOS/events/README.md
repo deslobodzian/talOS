@@ -395,10 +395,14 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   rebuilt from the receipts between firings: a new one starts where the
   source ids go down; a receipt stamped with its publication time (a prompt
   message in a woken drain) joins the drain before it when it was published
-  by then, and any other joins one of its own event time, taking with it
-  the prompt receipts before it that were dispatched at or after that time
-  (the loop reads a woken drain's time before its first dispatch, so those
-  were taken in its drain, not the one before)
+  by then, and any other joins one of its own event time, taking with it,
+  unless that drain is a timer pass's (its time is the deadline, which can
+  be earlier than those dispatches), the prompt receipts before it that
+  were dispatched at or after that time (the loop reads a woken drain's
+  time before its first dispatch, so those were taken in its drain, not the
+  one before). Only a receipt with a drain time of its own moves them: a
+  drain the cap cut whose next receipt is another prompt watcher's is still
+  rebuilt as the drain before it and one more
   (`RecordedSession::drains()`, `RecordedMessage::drain`). Each drain runs
   at its instant (`SimulatedEventLoop::drain_now`), stamped as a timer
   pass's when it was one live (it ran at the deadline of the firing

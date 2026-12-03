@@ -226,8 +226,9 @@ struct RecordedFiring {
 // ReplayInputs repeats in the recorded order of the program's dispatches
 // (firings() holds its timer firings). A drain is a stretch of receipts
 // (a second watcher's receipt of a message included) with one event time
-// (and the prompt receipts just before them that were dispatched at or
-// after that time, which carry their publication times instead)
+// (and, unless it is a timer pass's deadline, the prompt receipts just
+// before them that were dispatched at or after that time, which carry
+// their publication times instead; a prompt receipt moves none)
 // whose source ids never go down, between firings, delivered at that event
 // time, but never before the drain or firing
 // recorded before it, nor after the firing recorded after it: the

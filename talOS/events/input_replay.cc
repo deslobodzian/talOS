@@ -1223,11 +1223,15 @@ RecordedSession::RecordedSession(const std::string& path,
     // only such prompt receipts published by then when that time is no
     // later than the previous receipt's dispatch and is not the deadline of
     // the firing recorded next (a timer pass's drain, which stamps a prompt
-    // message with the deadline too). So the prompt messages of one woken
-    // drain, stamped each with its own publication time, stay in it, and
-    // live drains merged here (prompt receipts alone, or at one time) take
-    // the same messages in the same order once ReplayInputs splits them
-    // where a live drain stopped at the cap or took a latest value again.
+    // message with the deadline too). Such a receipt that starts a drain
+    // after one of another time also takes that drain's last prompt
+    // receipts dispatched at or after its own time (below); a prompt
+    // receipt and a timer pass's drain take none. So the prompt messages of
+    // one woken drain, stamped each with its own publication time, stay in
+    // it, and live drains merged here (prompt receipts alone, or at one
+    // time) take the same messages in the same order once ReplayInputs
+    // splits them where a live drain stopped at the cap or took a latest
+    // value again.
     struct Drain {
       std::size_t first{0};  // in the script
       std::optional<MonotonicTime> time;
