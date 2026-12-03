@@ -811,7 +811,10 @@ struct SensorWriter {
 template <typename Program>
 Manifest ManifestOf(const std::string& unused) {
   SimulationEnvironment environment;
-  Loop loop{environment, log::LogWriter{unused, "manifest"}};
+  Loop loop{environment,
+            log::LogWriter{
+                unused, "manifest",
+                log::LogWriterOptions{.chunk_bytes = 4096, .chunk_count = 1}}};
   Program program{loop};
   return loop.manifest();
 }
@@ -4104,6 +4107,16 @@ class TwiceWatcher {
   std::array<int, 3> values_{};
 };
 
+// Options for a log this process writes and reads back: one chunk, which
+// start() grows to fit the largest record, written synchronously, with no
+// power-loss sync (LogDurability's cases in log_test.cc prove that sync).
+log::LogWriterOptions ReadBackLogOptions() {
+  return {.chunk_bytes = 4096,
+          .chunk_count = 1,
+          .background = false,
+          .sink_ops = {.durable_sync = [](int) { return 0; }}};
+}
+
 // Writes `run` as program P's live log in `dir`, as WriteProbeLog does; a
 // dispatch with no publication time is a firing, and a firing's `sent` its
 // send on P's sender, numbered from 0 along the log.
@@ -4111,8 +4124,7 @@ template <template <typename> class P>
 void WriteLiveLog(const std::string& dir, const std::vector<LiveDispatch>& run,
                   const std::string& file = "probe.tlog",
                   MonotonicTime origin = kOrigin) {
-  log::LogWriter writer{dir + "/" + file, "probe",
-                        log::LogWriterOptions{.background = false}};
+  log::LogWriter writer{dir + "/" + file, "probe", ReadBackLogOptions()};
   const Manifest manifest = ManifestOf<P<Loop>>(dir + "/unused.tlog");
   const auto sender = std::find_if(
       manifest.begin(), manifest.end(), [](const Registration& registration) {
@@ -4817,6 +4829,9 @@ void ExpectShapedRunsReplayAsRecorded(std::size_t layout, std::size_t small_cap,
     }
     ASSERT_EQ(replayed, live)
         << "first difference at dispatch " << first << ":" << around.str();
+    // The next seed creates its logs rather than truncating these.
+    std::filesystem::remove(dir + "/probe.tlog");
+    std::filesystem::remove(dir + "/probe.restart1.tlog");
   }
   std::filesystem::remove_all(dir);
 }
