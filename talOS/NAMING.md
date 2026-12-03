@@ -36,8 +36,9 @@ doubled or trailing `_`.
   entry may move that lane to another name of its own subsystem,
   `/<subsystem>/target/<name>`, that no other source of its policy uses
   (`naming::TargetLanes`, from `launcher::TargetLanesOf`): the graph lint
-  then judges that lane as the source's (lane policy, operator arming,
-  target coverage). A lane moved off its subsystem, or onto a name another
+  then judges that lane as the source's (lane policy, target coverage;
+  operator arming below judges every resolved `teleop` lane, tied or not and
+  whatever its shape). A lane moved off its subsystem, or onto a name another
   of its sources uses, is tied to no source. See
   [target lanes](../ARCHITECTURE.md#targets).
 
@@ -77,9 +78,10 @@ policy) that writes any `teleop`-policy target lane without the
 `operator_arming` attribute (opened via `TargetLane` with `talos::OperatorArming`
 / `talos.OperatorArming`; REQ-SAFE-14, enforced at node startup as well,
 regardless of `--allow-graph-errors`). To the lint and to node startup alike a
-`teleop`-policy lane is one named by a `teleop` source or the lane where a
-subsystem's `Target` reads a `teleop` source, remapped or not, each resolving
-`target/<source>` through `config::ResolveNodeTopic`, as the node does. Under
+`teleop`-policy lane of a configured subsystem is one named by a `teleop` source
+or the lane where that subsystem's `Target` reads a `teleop` source, remapped or
+not, each resolving `target/<source>` through `config::ResolveNodeTopic`, as the
+node does. Under
 `[robot] require_target_coverage` (which `commissioned = true` sets) it also
 rejects a node whose hardware request carries the `untargeted_outputs`
 attribute (its constructor called `talos::AllowUntargetedOutputs`, so its

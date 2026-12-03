@@ -37,10 +37,12 @@ const NodeSpec* FindSpec(const std::vector<NodeSpec>& specs,
   return it == specs.end() ? nullptr : &*it;
 }
 
-naming::SourceShape MakeSource(event::SourceKind kind, std::string name) {
+naming::SourceShape MakeSource(event::SourceKind kind, std::string name,
+                               std::uint32_t flags = 0) {
   naming::SourceShape source;
   source.kind = kind;
   source.name = std::move(name);
+  source.flags = flags;
   return source;
 }
 
@@ -825,6 +827,69 @@ autonomous = ["auto"]
       refused.push_back(finding.subject);
   EXPECT_EQ(refused, std::vector<std::string>{"wrist"})
       << "lift and arm are covered; wrist reads /left_wrist/target/align";
+}
+
+// End-to-end through config::ResolveNodeTopic -> TargetLanesOf -> LintGraph:
+// a teleop source remapped onto a non-lane-shaped topic still requires
+// OperatorArming on any explicit Driver Station reader writing that topic
+// (REQ-SAFE-14, REQ-CONTRACT-09).
+TEST(DescribeGraphUnitTest,
+     TargetLanesOfRefusesUnarmedWriterOfNonLaneRemappedTeleopSource) {
+  constexpr std::string_view kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+[robot.targets]
+teleop = ["teleop"]
+
+[subsystems.lift.remap]
+"target/teleop" = "/operator/command/lift"
+)";
+  const auto cfg = config::ParseRobotConfigString(kToml);
+  const naming::TargetLanes lanes = TargetLanesOf(cfg);
+  ASSERT_EQ(lanes.at("lift").at("teleop"), "/operator/command/lift");
+
+  auto make_shapes = [](std::uint32_t writer_flags) {
+    return std::vector<naming::NodeShape>{
+        {"driver",
+         "",
+         {MakeSource(event::SourceKind::WATCHER, "/hw/state/driver_station"),
+          MakeSource(event::SourceKind::SENDER, "/operator/command/lift",
+                     writer_flags)}},
+        {"lift",
+         "",
+         {MakeSource(event::SourceKind::WATCHER, "/operator/command/lift"),
+          MakeSource(event::SourceKind::SENDER, "/hw/request/lift",
+                     naming::kSourceFlagHardwareRequest)}},
+        {std::string{kHardwareNodeName},
+         "",
+         {MakeSource(event::SourceKind::SENDER, "/hw/state/driver_station"),
+          MakeSource(event::SourceKind::WATCHER, "/hw/request/lift")},
+         /*hardware_bridge=*/true},
+    };
+  };
+
+  const auto unarmed = naming::LintGraph(
+      make_shapes(0), TargetSourcesOf(cfg), TargetModeSourcesOf(cfg),
+      /*require_target_coverage=*/false, lanes);
+  const auto arming_err = std::find_if(
+      unarmed.begin(), unarmed.end(), [](const naming::Diagnostic& d) {
+        return d.severity == naming::Severity::ERROR &&
+               d.subject == "/operator/command/lift" &&
+               d.message.find("OperatorArming") != std::string::npos &&
+               d.message.find("REQ-SAFE-14") != std::string::npos;
+      });
+  EXPECT_NE(arming_err, unarmed.end());
+
+  const auto armed = naming::LintGraph(
+      make_shapes(naming::kSourceFlagOperatorArming), TargetSourcesOf(cfg),
+      TargetModeSourcesOf(cfg), /*require_target_coverage=*/false, lanes);
+  const auto armed_err =
+      std::find_if(armed.begin(), armed.end(), [](const naming::Diagnostic& d) {
+        return d.severity == naming::Severity::ERROR &&
+               d.subject == "/operator/command/lift";
+      });
+  EXPECT_EQ(armed_err, armed.end());
 }
 
 }  // namespace
