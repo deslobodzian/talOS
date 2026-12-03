@@ -690,7 +690,11 @@ runs. Prepush also runs CI's clang-format and clang-tidy checks
 it), CI's RoboRIO-in-the-loop check, and under `--full`
 a short soak seed. The main clang-tidy pass covers what Bazel builds: the
 sources in its `compile_commands.json`, and the headers they include where
-`.clang-tidy`'s `HeaderFilterRegex` matches them. It names a changed header
+`.clang-tidy`'s `HeaderFilterRegex` matches them. It reads only the entries
+Bazel built (not those of a configuration it built nothing in, such as an
+analysis test's transition, nor one naming a missing `_virtual_includes`
+directory), and fails naming a changed file left with none ("no built
+compile entry"). It names a changed header
 the filter does not match with a warning, and
 `//tools:run_clang_tidy_header_filter_test` holds the first-party
 directories outside it to a baseline. The RoboRIO program's own
