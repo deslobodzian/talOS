@@ -51,9 +51,30 @@ def is_pure_read(args):
         return is_oid(args[2])
     if args[-5:-1] == ("ls-tree", "-r", "-z", "--full-tree"):
         return is_oid(args[-1])
-    if args[-6:-3] == ("--literal-pathspecs", "ls-tree", "-z"):
-        return is_oid(args[-3]) and args[-2] == "--"
+    if "--literal-pathspecs" in args:
+        idx = args.index("--literal-pathspecs")
+        if (args[idx:idx + 3] == ("--literal-pathspecs", "ls-tree", "-z")
+                and idx + 4 < len(args)
+                and is_oid(args[idx + 3])
+                and args[idx + 4] == "--"):
+            return True
     return False
+
+
+def remembering_blob_read(read):
+    """Cache `BlobBatch.read(oid)` by full object id across tests so identical
+    blobs are read once without even starting `git cat-file --batch`."""
+    answers = {}
+
+    @functools.wraps(read)
+    def wrapper(self, oid):
+        if not is_oid(oid):
+            return read(self, oid)
+        if oid not in answers:
+            answers[oid] = read(self, oid)
+        return answers[oid]
+
+    return wrapper
 
 
 def remembering(read):
@@ -76,6 +97,7 @@ def remembering(read):
 
 PURE_READS = {name: remembering(getattr(check_commissioning, name))
               for name in ("git", "git_bytes")}
+PURE_BLOB_READ = remembering_blob_read(check_commissioning.BlobBatch.read)
 
 
 class ScratchRepository(unittest.TestCase):
@@ -110,6 +132,10 @@ class ScratchRepository(unittest.TestCase):
             patcher = mock.patch.object(check_commissioning, name, read)
             patcher.start()
             self.addCleanup(patcher.stop)
+        blob_patcher = mock.patch.object(
+            check_commissioning.BlobBatch, "read", PURE_BLOB_READ)
+        blob_patcher.start()
+        self.addCleanup(blob_patcher.stop)
         self.restart()
 
     def restart(self):
@@ -149,6 +175,11 @@ class ScratchRepository(unittest.TestCase):
             return self.run_git("rev-parse", "HEAD").strip()
 
     def current_branch(self):
+        git_dir = os.path.join(self.repo, ".git")
+        with open(os.path.join(git_dir, "HEAD"), encoding="ascii") as f:
+            ref = f.read().strip()
+        if ref.startswith("ref: refs/heads/"):
+            return ref[len("ref: refs/heads/"):]
         return self.run_git("rev-parse", "--abbrev-ref", "HEAD").strip()
 
     def put(self, path, text):
@@ -1333,6 +1364,59 @@ class CheckCommissioningTest(ScratchRepository):
         found = check_commissioning.check(self.base)
         self.assertEqual(len(found), 1, found)
         self.assertIn("from 1 to 7", found[0])
+
+    # REQ-DEV-33, RULES.md 4: a malformed --base (such as a trailing dot that
+    # would synthesize `<rev>...HEAD` if concatenated with `..HEAD`, a range,
+    # or an empty/flag-like rev) must exit 2 rather than passing silently.
+    def test_malformed_base_revisions_fail_closed(self):
+        base_branch = self.current_branch()
+        self.git("checkout", "-q", "-b", "topic", self.base)
+        self.put("README.md", "ahead of base\n")
+        self.commit("docs: ahead of base")
+        for bad_base in (
+            f"{base_branch}.",
+            f"{self.base}.",
+            "HEAD~1.",
+            f"{base_branch}..HEAD",
+            f"{base_branch}...HEAD",
+            "",
+            "--all",
+        ):
+            with self.subTest(base=bad_base):
+                with mock.patch("sys.stderr", new_callable=io.StringIO):
+                    self.assertEqual(
+                        check_commissioning.main([f"--base={bad_base}"]), 2)
+
+    # REQ-DEV-33, RULES.md 4: `i18n.logOutputEncoding=UTF-16` must not re-encode
+    # `git log`'s NUL-framed commit/trailer stream and break commissioning checks.
+    def test_utf16_log_output_encoding_still_reports_findings(self):
+        motor = "bench/main_processor/configuration/subsystems/motor.toml"
+        self.put(motor, MOTOR.replace("= 1", "= 8"))
+        self.commit("bench: edit under utf16 logOutputEncoding")
+        self.git("config", "i18n.logOutputEncoding", "UTF-16")
+        found = check_commissioning.check(self.base)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("from 1 to 8", found[0])
+
+    # REQ-DEV-33, RULES.md 4: in a linked worktree (where `.git` is a gitfile),
+    # a rule in the common git dir's `info/attributes` still fails closed.
+    def test_linked_worktree_reads_common_info_attributes(self):
+        wt = os.path.join(scratch(), "linked_wt")
+        self.git("worktree", "add", "-q", "-b", "wt_branch", wt, self.base)
+        self.assertTrue(os.path.isfile(os.path.join(wt, ".git")))
+        info = os.path.join(self.repo, ".git", "info", "attributes")
+        os.makedirs(os.path.dirname(info), exist_ok=True)
+        with open(info, "w", encoding="utf-8") as f:
+            f.write("*.toml -merge\n")
+        prev = os.getcwd()
+        os.chdir(wt)
+        try:
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(
+                    check_commissioning.main(["--base", self.base]), 2)
+            self.assertIn("info/attributes sets attributes", err.getvalue())
+        finally:
+            os.chdir(prev)
 
 
 TELEOP = '[subsystem]\nname = "teleop"\nnode = "@talos//talOS/teleop:node"\n'
