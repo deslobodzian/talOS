@@ -9,6 +9,7 @@ without spawning git. Full end-to-end git-repository tests live in
 `//tools:check_commissioning_test` (integration lane).
 """
 
+import io
 import tomllib
 import unittest
 from unittest import mock
@@ -302,36 +303,41 @@ class CheckCommissioningUnitTest(unittest.TestCase):
         )
 
     # REQ-DEV-33, RULES.md 4: `Commissioned-By:` exempts only its own commit,
-    # and a blank trailer value does not exempt a commit.
+    # a blank trailer value does not exempt a commit, and shared-history
+    # verification runs whenever the range is empty or contains a root commit.
     def test_commissioned_by_trailer_enforcement(self):
         c1 = "a" * 40
         c2 = "b" * 40
         c3 = "c" * 40
         base = "0" * 40
-        trailers = {
-            c1: "A Person\n",
-            c2: "\n",
-            c3: "   \n",
-        }
+        raw_log = b"\0".join([
+            f"COMMIT {c1} {base}".encode(),
+            b"A Person\n",
+            b"",
+            f"COMMIT {c2} {c1}".encode(),
+            b"\n",
+            b"",
+            f"COMMIT {c3} {c2}".encode(),
+            b"   \n",
+            b"",
+        ])
 
-        def fake_git(*args):
-            if args[:2] == ("merge-base", base):
-                return base + "\n"
-            if args[:3] == ("rev-list", "--parents", "--reverse"):
-                return f"{c1} {base}\n{c2} {c1}\n{c3} {c2}\n"
-            if args[0] == "log":
-                return trailers[args[-1]]
-            raise AssertionError(f"unexpected git call: {args}")
+        def fake_git_bytes(*args):
+            self.assertEqual(args[0], "log")
+            return raw_log
 
-        def fake_findings(_pinned, commit, _parents, _reach):
+        def fake_findings(_pinned, commit, _parents, _reach,
+                          raw_records=None, read_blob=None):
             return [(f"bench/{commit[:4]}.toml", "sets commissioned = true")]
 
         with mock.patch.object(cc, "pinned_git", return_value=()), \
-                mock.patch.object(cc, "git", side_effect=fake_git), \
+                mock.patch.object(cc, "git") as mocked_git, \
+                mock.patch.object(cc, "git_bytes", side_effect=fake_git_bytes), \
                 mock.patch.object(cc, "commit_findings",
                                   side_effect=fake_findings):
             found = cc.check(base)
 
+        mocked_git.assert_not_called()
         self.assertEqual(
             found,
             [
@@ -339,6 +345,116 @@ class CheckCommissioningUnitTest(unittest.TestCase):
                 f"{c3[:12]} bench/{c3[:4]}.toml: sets commissioned = true",
             ],
         )
+
+        # Empty range or a parentless (root/shallow) commit verifies merge-base.
+        for label, stream in (
+            ("empty", b""),
+            ("root", b"\0".join([f"COMMIT {c1} ".encode(), b"A Person\n", b""])),
+        ):
+            with self.subTest(range=label):
+                with mock.patch.object(cc, "pinned_git", return_value=()), \
+                        mock.patch.object(cc, "git", return_value=base + "\n") as mg, \
+                        mock.patch.object(cc, "git_bytes", return_value=stream):
+                    self.assertEqual(cc.check(base), [])
+                mg.assert_called_once_with("merge-base", base, "HEAD")
+
+    # REQ-DEV-33, RULES.md 4: NUL-framed log/diff-tree/cat-file parsers handle
+    # adversarial filenames and trailers and fail closed on corrupt streams.
+    def test_parse_log_stream_batch_diff_tree_and_blob_batch_fail_closed(self):
+        c0 = "0" * 40
+        c1 = "1" * 40
+        c2 = "2" * 40
+        m = "3" * 40
+        b1 = "4" * 40
+        b2 = "5" * 40
+        zero = "0" * 40
+
+        log_raw = b"\0".join([
+            f"COMMIT {c0} ".encode(),
+            b"",
+            b"",
+            f"COMMIT {c1} {c0}".encode(),
+            b"COMMIT :evil\n",
+            f"\n:000000 100644 {zero} {b1} A".encode(),
+            b":colon.toml",
+            f":000000 100644 {zero} {b2} A".encode(),
+            b"COMMIT fake.toml",
+            b"",
+            f"COMMIT {m} {c1} {c2}".encode(),
+            b"",
+            b"",
+        ])
+        parsed = cc.parse_log_stream(log_raw)
+        self.assertEqual(len(parsed), 3)
+        self.assertEqual(parsed[0], (c0, [], False, []))
+        self.assertEqual(parsed[1][:3], (c1, [c0], True))
+        self.assertEqual([p for _, p in parsed[1][3]],
+                         [b":colon.toml", b"COMMIT fake.toml"])
+        self.assertEqual(parsed[2], (m, [c1, c2], False, []))
+
+        for bad_log in (
+            f"COMMIT {c0} ".encode(),  # missing trailing NUL
+            b"NOTCOMMIT " + c0.encode() + b"\0\0",
+            b"COMMIT not-an-oid\0\0",
+            f"COMMIT {c0} \0".encode(),  # missing trailer
+            b"\0".join([f"COMMIT {c0} ".encode(), b"", b"", b""]),  # extra NUL
+            b"\0".join([f"COMMIT {m} {c1} {c2}".encode(), b"",
+                        f"\n:100644 100644 {b1} {b2} M".encode(),
+                        b"a.toml", b""]),  # diff record on merge commit
+            b"\0".join([f"COMMIT {c1} {c0}".encode(), b"",
+                        f"\n:100644 100644 {b1} {b2} M".encode(), b""]),  # missing path
+        ):
+            with self.subTest(bad_log=bad_log):
+                with self.assertRaises(cc.CannotCheck):
+                    cc.parse_log_stream(bad_log)
+
+        # Duplicate path in one diff fails closed.
+        dup_rec = f":100644 100644 {b1} {b2} M".encode()
+        with self.assertRaises(cc.CannotCheck):
+            cc._filter_raw_records([(dup_rec, b"a.toml"), (dup_rec, b"a.toml")])
+
+        # Batched diff-tree matches empty and non-empty parent diffs 1:1.
+        queries = [(m, c1), (m, c2)]
+        batch_raw = b"\0".join([
+            m.encode(),
+            m.encode(),
+            f":100644 000000 {b1} {zero} D".encode(),
+            b"b.toml",
+            b"",
+        ])
+        batched = cc.parse_batch_diff_tree(batch_raw, queries)
+        self.assertEqual(batched[(m, c1)], [])
+        self.assertEqual([p for _, p in batched[(m, c2)]], [b"b.toml"])
+        for bad_batch in (
+            m.encode() + b"\0",  # missing second query
+            b"\0".join([c1.encode(), m.encode(), b""]),  # wrong commit header
+            b"\0".join([m.encode(), m.encode(), m.encode(), b""]),  # trailing
+            b"\0".join([m.encode(), f":100644 100644 {b1} {b2} M".encode(), b""]),
+        ):
+            with self.subTest(bad_batch=bad_batch):
+                with self.assertRaises(cc.CannotCheck):
+                    cc.parse_batch_diff_tree(bad_batch, queries)
+
+        # BlobBatch fails closed on invalid OID or malformed cat-file stream.
+        with self.assertRaises(cc.CannotCheck):
+            cc.BlobBatch().read("not-an-oid")
+        for bad_stream in (
+            b"",
+            f"{b1} missing\n".encode(),
+            f"{b1} tree 10\n".encode(),
+            f"{b1} blob 5\nhi\n".encode(),  # truncated
+            f"{b1} blob 2\nhiX".encode(),  # missing trailing newline
+        ):
+            with self.subTest(bad_blob_stream=bad_stream):
+                batch = cc.BlobBatch()
+                fake_proc = mock.Mock(
+                    stdin=io.BytesIO(),
+                    stdout=io.BytesIO(bad_stream),
+                    stderr=io.BytesIO(b"err"),
+                )
+                with mock.patch.object(batch, "_start", return_value=fake_proc):
+                    with self.assertRaises(cc.CannotCheck):
+                        batch.read(b1)
 
 
 if __name__ == "__main__":

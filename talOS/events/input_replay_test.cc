@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -4475,6 +4476,29 @@ constexpr Duration kRestartAfter = 30ms;
 // began: replay runs that drain at another instant (the deadline, or the
 // latest publication), so their event_time is not compared. Each run lasts
 // kShapedSpan.
+// Reduces raw std::mt19937 output directly (its 32-bit sequence is standardized
+// by C++, unlike std::uniform_int_distribution, which differs between libc++
+// and libstdc++), so Linux and macOS draw the exact same sequence per seed.
+std::int64_t UniformInt(std::mt19937& random, std::int64_t low,
+                        std::int64_t high) {
+  if (low > high) {
+    throw std::logic_error("UniformInt: low > high");
+  }
+  const std::uint64_t diff =
+      static_cast<std::uint64_t>(high) - static_cast<std::uint64_t>(low);
+  constexpr std::uint64_t kRange = std::uint64_t{1} << 32;
+  if (diff >= kRange) {
+    throw std::logic_error("UniformInt: span exceeds 32 bits");
+  }
+  const std::uint64_t span_size = diff + 1u;
+  const std::uint64_t limit = kRange - (kRange % span_size);
+  std::uint64_t draw = 0;
+  do {
+    draw = random();
+  } while (draw >= limit);
+  return low + static_cast<std::int64_t>(draw % span_size);
+}
+
 std::vector<ShapedLog> GenerateShapedRun(const Layout& layout, std::size_t cap,
                                          std::uint32_t seed,
                                          const Generation& generation = {}) {
@@ -4482,7 +4506,7 @@ std::vector<ShapedLog> GenerateShapedRun(const Layout& layout, std::size_t cap,
   constexpr Duration kPollPeriod = 333us;
   std::mt19937 random{seed};
   const auto uniform = [&](std::int64_t low, std::int64_t high) {
-    return std::uniform_int_distribution<std::int64_t>{low, high}(random);
+    return UniformInt(random, low, high);
   };
   const Duration span =
       generation.restart ? kRestartAfter + kShapedSpan : kShapedSpan;
@@ -4866,6 +4890,21 @@ TEST(InputReplay, GeneratedRunsOfEveryDrainShapeReplayAsRecorded) {
     ExpectShapedRunsReplayAsRecorded<WatchedTwice>(
         2, 3, {.restart = true, .late = true});
   }
+}
+
+// REQ-OPS-14: UniformInt produces the exact same sequence across libstdc++
+// and libc++ for fixed seeds, keeping generated shaped runs host-independent.
+TEST(InputReplay, PortableUniformDrawsMatchFixedSeeds) {
+  auto draw_six = [](std::uint32_t seed) {
+    std::mt19937 rng{seed};
+    std::array<std::int64_t, 6> out{};
+    for (std::int64_t& value : out) {
+      value = UniformInt(rng, 5, 40);
+    }
+    return out;
+  };
+  EXPECT_EQ(draw_six(1), (std::array<std::int64_t, 6>{18, 28, 5, 37, 12, 6}));
+  EXPECT_EQ(draw_six(33), (std::array<std::int64_t, 6>{5, 12, 37, 15, 11, 22}));
 }
 
 // A timer pass whose first drain stops at the cap on a quiet topic (cap 2)

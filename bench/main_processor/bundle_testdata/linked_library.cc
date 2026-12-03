@@ -1,7 +1,7 @@
-// bundle_test only: a C++ node whose binary needs libfixture_library.so, a
-// shared library the bundle stages in lib/ and the node finds there through
-// talos_cc_node's rpath. Not a robot node: it owns no device and publishes
-// nothing.
+// relocation_bundle_test only: a C++ node whose binary needs
+// libfixture_library.so, a shared library the bundle stages in lib/ and the
+// node finds there through talos_cc_node's rpath. Not a robot node: it owns no
+// device and publishes nothing.
 #include "bench/main_processor/bundle_testdata/fixture_library.h"
 #include "talOS/node/node.h"
 

@@ -22,7 +22,7 @@ none fetched) it exits 2, since nothing then shows which commits are new
 judging all of it would fail every run). For every robot config
 (below) that commit changes, it reads the parent and commit blobs directly
 from git
-(`git cat-file blob`), parses both as TOML 1.0 with `tomllib` (failing closed
+(`git cat-file --batch`), parses both as TOML 1.0 with `tomllib` (failing closed
 on invalid UTF-8, TOML parse errors, or non-regular file modes), and reports
 any addition, change or removal of:
 
@@ -164,6 +164,18 @@ KIND_LABEL = {
 # `--attr-source` (2.40) reads attributes from a tree instead of the work
 # tree, which is HEAD, the commit being checked.
 NEEDED_GIT = (2, 40)
+OID_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+DIFF_FLAGS = (
+    "--no-renames",
+    "--raw",
+    "-z",
+    "--no-abbrev",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-relative",
+    "--ignore-submodules=none",
+)
+TREE_ENTRY_BATCH = 200
 
 
 class CannotCheck(Exception):
@@ -228,8 +240,10 @@ class Reach:
     # More symlinks than this on one pointer's way name no file.
     MAX_LINKS = 40
 
-    def __init__(self, pinned):
+    def __init__(self, pinned, read_blob=None):
         self.pinned = pinned
+        self._read_blob = (read_blob if read_blob is not None
+                           else lambda oid: git_bytes("cat-file", "blob", oid))
         self.targets = {}  # (blob oid, directory) -> pointer targets
         self.link_targets = {}  # symlink blob oid -> its target
         self.by_rev = {}
@@ -252,8 +266,8 @@ class Reach:
             via.append(link)
             oid = links[link]
             if oid not in self.link_targets:
-                self.link_targets[oid] = git_bytes(
-                    "cat-file", "blob", oid).decode("utf-8", "surrogateescape")
+                self.link_targets[oid] = self._read_blob(oid).decode(
+                    "utf-8", "surrogateescape")
             target = self.link_targets[oid]
             if posixpath.isabs(target):
                 return None, via
@@ -267,8 +281,7 @@ class Reach:
         key = (oid, posixpath.dirname(path))
         if key not in self.targets:
             try:
-                doc = tomllib.loads(
-                    git_bytes("cat-file", "blob", oid).decode("utf-8"))
+                doc = tomllib.loads(self._read_blob(oid).decode("utf-8"))
             except (UnicodeDecodeError, tomllib.TOMLDecodeError):
                 doc = {}
             self.targets[key] = pointer_targets(doc, path)
@@ -369,6 +382,112 @@ def git_bytes(*args):
                           check=True).stdout
 
 
+def git_bytes_input(data, *args):
+    return subprocess.run(["git", *args], input=data, capture_output=True,
+                          check=True).stdout
+
+
+def _read_exact(stream, size):
+    chunks = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise CannotCheck("truncated git cat-file --batch output")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+class BlobBatch:
+    """Lazy `git cat-file --batch` reader with a per-run OID cache."""
+
+    def __init__(self):
+        self._proc = None
+        self._cache = {}
+
+    def _start(self):
+        if self._proc is None:
+            self._proc = subprocess.Popen(
+                ["git", "cat-file", "--batch"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        return self._proc
+
+    def read(self, oid):
+        if oid in self._cache:
+            return self._cache[oid]
+        if not OID_RE.fullmatch(oid):
+            raise CannotCheck(f"unexpected blob oid: {oid!r}")
+        proc = self._start()
+        try:
+            proc.stdin.write(f"{oid}\n".encode("ascii"))
+            proc.stdin.flush()
+            header = proc.stdout.readline()
+            if not header:
+                stderr = proc.stderr.read().decode("utf-8", "replace").strip()
+                raise CannotCheck(
+                    f"git cat-file --batch exited unexpectedly: {stderr}")
+            parts = header.decode("utf-8", "replace").rstrip("\r\n").split(" ")
+            if len(parts) != 3 or parts[0] != oid or parts[1] != "blob":
+                raise CannotCheck(
+                    f"git cat-file --batch: "
+                    f"{header.decode('utf-8', 'replace').strip()}")
+            try:
+                size = int(parts[2])
+            except ValueError as err:
+                raise CannotCheck(
+                    f"git cat-file --batch: invalid size {parts[2]!r}") from err
+            if size < 0:
+                raise CannotCheck(
+                    f"git cat-file --batch: negative size {size}")
+            data = _read_exact(proc.stdout, size + 1)
+            if data[-1:] != b"\n":
+                raise CannotCheck(
+                    "git cat-file --batch: missing trailing newline")
+        except (OSError, CannotCheck) as err:
+            self.close()
+            if isinstance(err, CannotCheck):
+                raise
+            raise CannotCheck(f"git cat-file --batch failed: {err}") from err
+        blob = data[:-1]
+        self._cache[oid] = blob
+        return blob
+
+    def close(self):
+        if self._proc is None:
+            return
+        proc, self._proc = self._proc, None
+        try:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        finally:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def _info_attributes_path():
+    """Locate `info/attributes` without spawning git for a standard repo root;
+    fall back to `git rev-parse --git-path` for worktrees, subdirs or env
+    overrides."""
+    if not any(k in os.environ
+               for k in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")):
+        if (os.path.isdir(".git") and not os.path.islink(".git")
+                and os.path.isfile(os.path.join(".git", "HEAD"))
+                and not os.path.exists(os.path.join(".git", "commondir"))):
+            return os.path.join(".git", "info", "attributes")
+    return git("rev-parse", "--git-path", "info/attributes").strip()
+
+
 def pinned_git():
     """The git options every tree diff here runs with: attributes from the
     empty tree (git knows its id without storing it, so nothing is written)
@@ -383,7 +502,7 @@ def pinned_git():
         raise CannotCheck(
             f"needs git {'.'.join(map(str, NEEDED_GIT))} or later "
             f"(--attr-source); this is {version.strip()}")
-    info = git("rev-parse", "--git-path", "info/attributes").strip()
+    info = _info_attributes_path()
     try:
         with open(info, encoding="utf-8", errors="replace") as f:
             rules = [r for r in f.read().splitlines()
@@ -570,39 +689,38 @@ def compare_merge_guarded(base_map, p1_map, p2_map, merged_map):
     return findings
 
 
-def parse_raw_diff_tree(raw, reached=None):
-    """Parse `git diff-tree --no-commit-id -r --no-renames --raw -z
-    --no-abbrev` output into {path: (old_entry, new_entry)} for robot configs
-    and non-exempt symlinks. `reached`, called only when another file
-    changed, returns the paths a config points at that are not robot
-    configs by name (`Reach`), which are robot configs too."""
-    tokens = raw.split(b"\0")
+def _parse_raw_record(meta, path_bytes):
+    if not meta.startswith(b":"):
+        raise CannotCheck(
+            f"unexpected diff-tree record: {meta.decode('utf-8', 'replace')!r}")
+    fields = meta[1:].decode("ascii").split(" ")
+    if len(fields) != 5:
+        raise CannotCheck(f"unexpected diff-tree fields: {fields!r}")
+    old_mode, new_mode, old_oid, new_oid, status = fields
+    if status.startswith(("R", "C")):
+        raise CannotCheck(f"unexpected rename/copy status {status!r}")
+    path = path_bytes.decode("utf-8", "surrogateescape")
+    old_entry = (None if old_mode == "000000" or set(old_oid) == {"0"}
+                 else (old_mode, old_oid))
+    new_entry = (None if new_mode == "000000" or set(new_oid) == {"0"}
+                 else (new_mode, new_oid))
+    return path, old_entry, new_entry
+
+
+def _filter_raw_records(records, reached=None):
+    """Filter parsed `(:meta, path)` raw diff records into
+    `{path: (old_entry, new_entry)}` for robot configs and non-exempt symlinks.
+    `reached`, called only when another file changed, returns the paths a
+    config points at that are not robot configs by name (`Reach`)."""
     entries = {}
     others = {}
-    i = 0
-    while i < len(tokens):
-        meta = tokens[i]
-        i += 1
-        if not meta:
-            continue
-        if not meta.startswith(b":"):
-            raise CannotCheck(
-                f"unexpected diff-tree record: {meta.decode('utf-8', 'replace')!r}")
-        fields = meta[1:].decode("ascii").split(" ")
-        if len(fields) != 5:
-            raise CannotCheck(f"unexpected diff-tree fields: {fields!r}")
-        old_mode, new_mode, old_oid, new_oid, status = fields
-        if status.startswith(("R", "C")):
-            raise CannotCheck(f"unexpected rename/copy status {status!r}")
-        if i >= len(tokens):
-            raise CannotCheck("truncated diff-tree output")
-        path = tokens[i].decode("utf-8", "surrogateescape")
-        i += 1
+    for meta, path_bytes in records:
+        path, old_entry, new_entry = _parse_raw_record(meta, path_bytes)
+        if path in entries or path in others:
+            raise CannotCheck(f"duplicate diff-tree path: {path!r}")
+        old_mode = old_entry[0] if old_entry else "000000"
+        new_mode = new_entry[0] if new_entry else "000000"
         is_symlink = old_mode == SYMLINK_MODE or new_mode == SYMLINK_MODE
-        old_entry = (None if old_mode == "000000" or set(old_oid) == {"0"}
-                     else (old_mode, old_oid))
-        new_entry = (None if new_mode == "000000" or set(new_oid) == {"0"}
-                     else (new_mode, new_oid))
         if is_robot_config(path) or (is_symlink and not is_exempt_path(path)):
             entries[path] = (old_entry, new_entry)
         else:
@@ -614,13 +732,152 @@ def parse_raw_diff_tree(raw, reached=None):
     return entries
 
 
+def parse_raw_diff_tree(raw, reached=None):
+    """Parse `git diff-tree --no-commit-id -r --no-renames --raw -z
+    --no-abbrev` output into {path: (old_entry, new_entry)} for robot configs
+    and non-exempt symlinks. `reached`, called only when another file
+    changed, returns the paths a config points at that are not robot
+    configs by name (`Reach`), which are robot configs too."""
+    tokens = raw.split(b"\0")
+    records = []
+    i = 0
+    while i < len(tokens):
+        meta = tokens[i]
+        i += 1
+        if not meta:
+            continue
+        if not meta.startswith(b":"):
+            raise CannotCheck(
+                f"unexpected diff-tree record: {meta.decode('utf-8', 'replace')!r}")
+        if i >= len(tokens):
+            raise CannotCheck("truncated diff-tree output")
+        records.append((meta, tokens[i]))
+        i += 1
+    return _filter_raw_records(records, reached)
+
+
+def parse_log_stream(raw):
+    """Parse NUL-framed `git log --raw -z --diff-merges=off` output into
+    `[(commit, parents, has_trailer, raw_records), ...]`. Fails closed on
+    any unexpected or truncated framing."""
+    if not raw:
+        return []
+    if not raw.endswith(b"\0"):
+        raise CannotCheck("truncated git log output")
+    tokens = raw.split(b"\0")
+    end = len(tokens) - 1  # trailing NUL leaves one final empty token
+    commits = []
+    i = 0
+    while i < end:
+        header = tokens[i]
+        i += 1
+        if not header.startswith(b"COMMIT "):
+            raise CannotCheck(
+                f"unexpected git log header: "
+                f"{header.decode('utf-8', 'replace')!r}")
+        try:
+            oids = header[len(b"COMMIT "):].decode("ascii").split()
+        except UnicodeDecodeError as err:
+            raise CannotCheck(f"non-ASCII git log header: {err}") from err
+        if not oids or not all(OID_RE.fullmatch(oid) for oid in oids):
+            raise CannotCheck(f"unexpected git log commit ids: {oids!r}")
+        commit, parents = oids[0], oids[1:]
+        if i >= end:
+            raise CannotCheck("truncated git log trailer")
+        trailer = tokens[i]
+        i += 1
+        has_trailer = bool(trailer.strip())
+        records = []
+        first_record = True
+        while i < end:
+            tok = tokens[i]
+            if tok == b"":
+                i += 1
+                if i >= end:
+                    raise CannotCheck(
+                        "unexpected trailing empty token in git log")
+                break
+            if first_record and tok.startswith(b"\n:"):
+                meta = tok[1:]
+            elif not first_record and tok.startswith(b":"):
+                meta = tok
+            else:
+                raise CannotCheck(
+                    f"unexpected git log record: "
+                    f"{tok.decode('utf-8', 'replace')!r}")
+            i += 1
+            if i >= end:
+                raise CannotCheck("truncated git log diff entry")
+            records.append((meta, tokens[i]))
+            i += 1
+            first_record = False
+        if len(parents) > 1 and records:
+            raise CannotCheck(
+                f"unexpected diff records on merge commit {commit[:12]}")
+        commits.append((commit, parents, has_trailer, records))
+    return commits
+
+
+def parse_batch_diff_tree(raw, queries):
+    """Parse `git diff-tree -r --raw -z --no-abbrev --always --stdin` output
+    for ordered `(commit, parent)` `queries` into `{(commit, parent): records}`."""
+    if not queries:
+        if raw:
+            raise CannotCheck("unexpected batch diff-tree output")
+        return {}
+    if not raw.endswith(b"\0"):
+        raise CannotCheck("truncated batch diff-tree output")
+    tokens = raw.split(b"\0")
+    end = len(tokens) - 1
+    out = {}
+    i = 0
+    for commit, parent in queries:
+        if i >= end:
+            raise CannotCheck("missing batch diff-tree record")
+        header = tokens[i]
+        i += 1
+        if header != commit.encode("ascii"):
+            raise CannotCheck(
+                f"unexpected batch diff-tree header: "
+                f"{header.decode('utf-8', 'replace')!r} (expected {commit!r})")
+        records = []
+        while i < end and tokens[i].startswith(b":"):
+            meta = tokens[i]
+            i += 1
+            if i >= end:
+                raise CannotCheck("truncated batch diff-tree entry")
+            records.append((meta, tokens[i]))
+            i += 1
+        out[(commit, parent)] = records
+    if i != end:
+        raise CannotCheck("trailing batch diff-tree output")
+    return out
+
+
+def batch_diff_tree(pinned, queries):
+    """Run one `git diff-tree --stdin --always` for all `(commit, parent)`
+    merge queries, returning `{(commit, parent): raw_records}`."""
+    unique = list(dict.fromkeys(queries))
+    if not unique:
+        return {}
+    for commit, parent in unique:
+        if not OID_RE.fullmatch(commit) or not OID_RE.fullmatch(parent):
+            raise CannotCheck(
+                f"unexpected diff-tree query: {(commit, parent)!r}")
+    stdin_bytes = "".join(
+        f"{commit} {parent}\n" for commit, parent in unique).encode("ascii")
+    raw = git_bytes_input(
+        stdin_bytes, *pinned, "diff-tree", "-r", *DIFF_FLAGS,
+        "--root", "--always", "--stdin")
+    return parse_batch_diff_tree(raw, unique)
+
+
 def changed_toml_entries(pinned, rev_a, rev_b, reached=None):
     """Map changed non-exempt *.toml (case-insensitive), pointed-at
     (`reached`, as parse_raw_diff_tree) or symlink path ->
     (old_entry, new_entry). When rev_a is None, diffs root commit rev_b
     against the empty tree."""
-    args = [*pinned, "diff-tree", "--no-commit-id", "-r", "--no-renames",
-            "--raw", "-z", "--no-abbrev"]
+    args = [*pinned, "diff-tree", "--no-commit-id", "-r", *DIFF_FLAGS]
     if rev_a is None:
         args.extend(["--root", rev_b])
     else:
@@ -628,26 +885,34 @@ def changed_toml_entries(pinned, rev_a, rev_b, reached=None):
     return parse_raw_diff_tree(git_bytes(*args), reached)
 
 
+def tree_entries(pinned, rev, paths):
+    """Return `{path: (mode, oid)}` for every non-tree path in `paths` at `rev`."""
+    out = {}
+    ordered = list(dict.fromkeys(paths))
+    for start in range(0, len(ordered), TREE_ENTRY_BATCH):
+        chunk = ordered[start:start + TREE_ENTRY_BATCH]
+        wanted = set(chunk)
+        raw = git_bytes(*pinned, "--literal-pathspecs", "ls-tree", "-z",
+                        rev, "--", *chunk)
+        for record in raw.split(b"\0"):
+            if not record:
+                continue
+            meta, entry_path = record.split(b"\t", 1)
+            decoded = entry_path.decode("utf-8", "surrogateescape")
+            if decoded not in wanted:
+                continue
+            mode, obj_type, oid = meta.decode("ascii").split(" ")
+            if obj_type != "tree":
+                out[decoded] = (mode, oid)
+    return out
+
+
 def tree_entry(pinned, rev, path):
     """Return (mode, oid) for `path` at `rev`, or None if absent or a tree."""
-    raw = git_bytes(*pinned, "--literal-pathspecs", "ls-tree", "-z",
-                    rev, "--", path)
-    if not raw:
-        return None
-    for record in raw.split(b"\0"):
-        if not record:
-            continue
-        meta, entry_path = record.split(b"\t", 1)
-        if entry_path.decode("utf-8", "surrogateescape") != path:
-            continue
-        mode, obj_type, oid = meta.decode("ascii").split(" ")
-        if obj_type == "tree":
-            return None
-        return mode, oid
-    return None
+    return tree_entries(pinned, rev, [path]).get(path)
 
 
-def load_guarded(entry, side_label=None, parse_toml=True):
+def load_guarded(entry, side_label=None, parse_toml=True, read_blob=None):
     """Load and parse a git tree entry (mode, oid) into (guarded_map, error).
     Fails closed on non-regular file modes, invalid UTF-8, or invalid TOML."""
     if entry is None:
@@ -658,7 +923,8 @@ def load_guarded(entry, side_label=None, parse_toml=True):
         return None, f"non-regular file mode {mode}{suffix}"
     if not parse_toml:
         return {}, None
-    raw = git_bytes("cat-file", "blob", oid)
+    raw = (read_blob(oid) if read_blob is not None
+           else git_bytes("cat-file", "blob", oid))
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as err:
@@ -670,14 +936,17 @@ def load_guarded(entry, side_label=None, parse_toml=True):
     return extract_guarded(doc), None
 
 
-def pair_findings(path, old_entry, new_entry, reached=frozenset()):
+def pair_findings(path, old_entry, new_entry, reached=frozenset(),
+                  read_blob=None, parse_toml=None):
     """Findings for one changed config between `old_entry` and `new_entry`."""
     if old_entry == new_entry:
         return []
-    parse_toml = is_robot_config(path, reached)
-    new_map, new_err = load_guarded(new_entry, parse_toml=parse_toml)
+    if parse_toml is None:
+        parse_toml = is_robot_config(path, reached)
+    new_map, new_err = load_guarded(new_entry, parse_toml=parse_toml,
+                                    read_blob=read_blob)
     old_map, old_err = load_guarded(old_entry, side_label="parent",
-                                    parse_toml=parse_toml)
+                                    parse_toml=parse_toml, read_blob=read_blob)
     errors = [err for err in (new_err, old_err) if err is not None]
     if errors:
         return [(path, err) for err in errors]
@@ -696,19 +965,28 @@ def merge_bases(p1, p2):
                                         proc.stdout, proc.stderr)
 
 
-def merge_findings(pinned, commit, parents, reach):
+def merge_findings(pinned, commit, parents, reach, parent_raws=None,
+                   read_blob=None):
     """The merge's own changes to guarded TOML keys."""
     reached = lambda: reach.union([commit, *parents])  # noqa: E731
-    per_parent = [changed_toml_entries(pinned, parent, commit, reached)
-                  for parent in parents]
+    if parent_raws is None:
+        per_parent = [changed_toml_entries(pinned, parent, commit, reached)
+                      for parent in parents]
+    else:
+        per_parent = [_filter_raw_records(records, reached)
+                      for records in parent_raws]
     paths = sorted({path for entries in per_parent for path in entries})
     if not paths:
         return []
+
+    def is_config(path):
+        return is_robot_config(path) or path in reached()
 
     if len(parents) == 2:
         bases = merge_bases(parents[0], parents[1])
         if len(bases) == 1:
             base_rev = bases[0]
+            base_entries = tree_entries(pinned, base_rev, paths)
             out = []
             for path in paths:
                 if path in per_parent[0]:
@@ -718,17 +996,21 @@ def merge_findings(pinned, commit, parents, reach):
                 else:
                     e2, em = per_parent[1][path]
                     e1 = em
-                eb = tree_entry(pinned, base_rev, path)
+                eb = base_entries.get(path)
                 if (em == e1 and e2 == eb) or (em == e2 and e1 == eb):
                     continue
-                parse_toml = is_robot_config(path, reached())
-                m_map, m_err = load_guarded(em, parse_toml=parse_toml)
+                parse_toml = is_config(path)
+                m_map, m_err = load_guarded(em, parse_toml=parse_toml,
+                                            read_blob=read_blob)
                 p1_map, p1_err = load_guarded(e1, side_label="first parent",
-                                              parse_toml=parse_toml)
+                                              parse_toml=parse_toml,
+                                              read_blob=read_blob)
                 p2_map, p2_err = load_guarded(e2, side_label="second parent",
-                                              parse_toml=parse_toml)
+                                              parse_toml=parse_toml,
+                                              read_blob=read_blob)
                 b_map, b_err = load_guarded(eb, side_label="merge base",
-                                            parse_toml=parse_toml)
+                                            parse_toml=parse_toml,
+                                            read_blob=read_blob)
                 errors = [e for e in (m_err, p1_err, p2_err, b_err)
                           if e is not None]
                 if errors:
@@ -746,25 +1028,92 @@ def merge_findings(pinned, commit, parents, reach):
     for entries in per_parent:
         for path, (old_entry, new_entry) in sorted(entries.items()):
             for finding in pair_findings(path, old_entry, new_entry,
-                                         reached()):
+                                         read_blob=read_blob,
+                                         parse_toml=is_config(path)):
                 if finding not in seen:
                     seen.add(finding)
                     out.append(finding)
     return out
 
 
-def commit_findings(pinned, commit, parents, reach=None):
-    reach = reach or Reach(pinned)
+def commit_findings(pinned, commit, parents, reach=None, raw_records=None,
+                    read_blob=None):
+    reach = reach or Reach(pinned, read_blob=read_blob)
     if len(parents) > 1:
-        return merge_findings(pinned, commit, parents, reach)
+        return merge_findings(pinned, commit, parents, reach,
+                              read_blob=read_blob)
     parent = parents[0] if parents else None
     reached = lambda: reach.union([commit, parent])  # noqa: E731
-    entries = changed_toml_entries(pinned, parent, commit, reached)
+    if raw_records is None:
+        entries = changed_toml_entries(pinned, parent, commit, reached)
+    else:
+        entries = _filter_raw_records(raw_records, reached)
     out = []
     for path in sorted(entries):
         old_entry, new_entry = entries[path]
-        out.extend(pair_findings(path, old_entry, new_entry, reached()))
+        parse_toml = is_robot_config(path) or path in reached()
+        out.extend(pair_findings(path, old_entry, new_entry,
+                                 read_blob=read_blob, parse_toml=parse_toml))
     return out
+
+
+def _check_commits(pinned, rev_args, require_shared_base=None):
+    """Judge every un-trailered commit in `rev_args` using a single NUL-framed
+    `git log` (and one batched `diff-tree --stdin` for any merge commits)."""
+    if (require_shared_base is not None
+            and (not require_shared_base
+                 or require_shared_base.startswith(("-", "^"))
+                 or any(tok in require_shared_base
+                        for tok in ("..", "^@", "^!", "^-", ":")))):
+        git("merge-base", require_shared_base, "HEAD")
+    raw_log = git_bytes(
+        *pinned, "log", "--reverse", *DIFF_FLAGS,
+        "--root", "--no-show-signature", "--diff-merges=off",
+        "--encoding=UTF-8",
+        f"--format=format:COMMIT %H %P%x00"
+        f"%(trailers:key={TRAILER},valueonly)%x00",
+        *rev_args, "--")
+    commits = parse_log_stream(raw_log)
+    if require_shared_base is not None and (
+            not commits or any(not parents for _, parents, _, _ in commits)):
+        # A non-empty `base..HEAD` whose commits all have at least one parent
+        # in the finite DAG must have a minimal commit whose parent lies in
+        # `anc(base)`, proving shared history without a separate `merge-base`.
+        # Otherwise (empty range, root commit, or shallow boundary) verify it.
+        git("merge-base", require_shared_base, "HEAD")
+    unchecked = [(commit, parents, raw_records)
+                 for commit, parents, has_trailer, raw_records in commits
+                 if not has_trailer]
+    if not unchecked:
+        return []
+    merge_queries = [
+        (commit, parent)
+        for commit, parents, _ in unchecked
+        if len(parents) > 1
+        for parent in parents
+    ]
+    merge_diffs = (batch_diff_tree(pinned, merge_queries)
+                   if merge_queries else {})
+    blobs = BlobBatch()
+    try:
+        reach = Reach(pinned, read_blob=blobs.read)
+        found = []
+        for commit, parents, raw_records in unchecked:
+            if len(parents) > 1:
+                parent_raws = [merge_diffs[(commit, parent)]
+                               for parent in parents]
+                findings = merge_findings(pinned, commit, parents, reach,
+                                          parent_raws=parent_raws,
+                                          read_blob=blobs.read)
+            else:
+                findings = commit_findings(pinned, commit, parents, reach,
+                                           raw_records=raw_records,
+                                           read_blob=blobs.read)
+            for path, what in findings:
+                found.append(f"{commit[:12]} {path}: {what}")
+        return found
+    finally:
+        blobs.close()
 
 
 def check(base=None):
@@ -782,23 +1131,9 @@ def check(base=None):
                 "--unpushed: no remote-tracking branch of origin shows which "
                 "commits are new (another remote's, a peer's, has met no CI); "
                 "fetch origin, or pass --base <rev>")
-        commits = ["HEAD", "--not", *held]
-    else:
-        git("merge-base", base, "HEAD")
-        commits = [f"{base}..HEAD"]
-    reach = Reach(pinned)
-    found = []
-    for entry in git("rev-list", "--parents", "--reverse",
-                     *commits).splitlines():
-        commit, *parents = entry.split()
-        trailer = git("log", "-1",
-                      f"--format=%(trailers:key={TRAILER},valueonly)",
-                      commit).strip()
-        if trailer:
-            continue
-        for path, what in commit_findings(pinned, commit, parents, reach):
-            found.append(f"{commit[:12]} {path}: {what}")
-    return found
+        return _check_commits(pinned, ["HEAD", "--not", *held])
+    return _check_commits(pinned, ["HEAD", "--not", base],
+                          require_shared_base=base)
 
 
 def main(argv):
