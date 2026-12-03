@@ -786,6 +786,7 @@ TEST(LintGraph, ALaneARemapMovedWithinItsSubsystemIsJudgedAsItsSources) {
     std::vector<SourceShape> requests = {Sender("/hw/state/driver_station"),
                                          Watcher(HardwareRequestTopic("lift"))};
     std::vector<SourceShape> lift;
+    lift.reserve(g.lift_reads.size() + 1);
     for (const auto& lane : g.lift_reads) lift.push_back(LaneRead(lane));
     lift.push_back(
         Sender(HardwareRequestTopic("lift"), 32, kSourceFlagHardwareRequest));
