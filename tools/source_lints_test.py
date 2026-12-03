@@ -261,6 +261,32 @@ class SourceLintsTest(unittest.TestCase):
             {s: "ok" for s in STEPS if s != "test-time"}, out)
         self.assertEqual(code, 1, out)
 
+    # Under --base the trace unattached list only shrinks even when the base
+    # lacks the file: a commit that introduces an unattached tag and lists it
+    # passes without --base and fails trace under --base.
+    def test_trace_holds_its_unattached_baseline_to_its_base(self):
+        self.commit({
+            "docs/REQUIREMENTS.md":
+                "# Requirements\n\n## Catalogue\n\n### OPS\n\n"
+                "| ID | Requirement | P | Source | Observable | Cheapest tier |\n"
+                "|---|---|---|---|---|---|\n"
+                "| REQ-OPS-01 | Works. | P2 | ARCH | x | unit |\n\n"
+                "## Package scope\n\n"
+                "| Package | Rows |\n|---|---|\n| `bench`, `tools` | none |\n",
+            "tools/unattached_test.py": "# REQ-OPS-01\npass\n",
+            "tools/trace_unattached.txt":
+                "tools/unattached_test.py REQ-OPS-01 1\n",
+        })
+        code, status, out = self.lints()
+        self.assertEqual(status.get("trace"), "ok", out)
+        code, status, out = self.lints("--base", self.base)
+        self.assertRegex(status.get("trace", ""), r"^FAILED\b", out)
+        self.assertIn("is not in the list at the base", out)
+        self.assertEqual(
+            {s: v for s, v in status.items() if s != "trace"},
+            {s: "ok" for s in STEPS if s != "trace"}, out)
+        self.assertEqual(code, 1, out)
+
     # REQ-DEV-25: commissioning diffs against --base; without one (prepush
     # with no origin/main and no upstream) the script says it did not run
     # rather than passing it, and a --base naming nothing is a usage error.

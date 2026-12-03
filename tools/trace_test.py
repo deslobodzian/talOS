@@ -1414,16 +1414,31 @@ class TagAttachmentTest(unittest.TestCase):
         self.assertEqual(trace.check(sorted(files), files.get, TODAY, out,
                                      base=("0" * 40, "", {})), 1)
         self.assertIn("is not in the list at the base", out.getvalue())
-        # A branch that introduces the list has none at its base: its lines
-        # are held by the exact counts alone, and the check says so.
+        # A merge base that lacks the unattached list holds no lines: every
+        # item introduced or swapped in fails, even when its count is exact.
         out = io.StringIO()
         self.assertEqual(trace.check(sorted(files), files.get, TODAY, out,
-                                     base=("0" * 40, None, {})), 0)
-        self.assertIn("introduced since the base", out.getvalue())
+                                     base=("0" * 40, None, {})), 1)
+        self.assertIn("is not in the list at the base", out.getvalue())
+        swapped = tree(**{
+            "talOS/node/other_test.cc": UNATTACHED_CC["file header"],
+            trace.UNATTACHED: "talOS/node/other_test.cc REQ-SAFE-01 1\n",
+        })
+        out = io.StringIO()
+        self.assertEqual(trace.check(sorted(swapped), swapped.get, TODAY, out,
+                                     base=("0" * 40, "", {})), 1)
+        self.assertIn("other_test.cc REQ-SAFE-01 is not in the list at the base",
+                      out.getvalue())
+        # Malformed lines in the base list fail closed.
+        out = io.StringIO()
+        self.assertEqual(
+            trace.check(sorted(files), files.get, TODAY, out,
+                        base=("0" * 40, "malformed line\n", {})), 2)
+        self.assertIn("malformed line", out.getvalue())
 
     # `--base`: the list at the merge base, and the renames since, come from
-    # git; the work tree's renames count, and a base without the list has
-    # none (None), not an empty one.
+    # git; the work tree's renames count, a base without the list holds an
+    # empty one (""), and a symlinked list or option-like rev fails closed.
     def test_the_base_list_and_renames_come_from_git(self):
         env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
@@ -1458,7 +1473,15 @@ class TagAttachmentTest(unittest.TestCase):
             rev, text, renames = trace.base_baseline("HEAD")
             with self.assertRaises(ValueError):
                 trace.base_baseline("no-such-revision")
-        self.assertEqual(first[1:], (None, {}))
+            with self.assertRaises(ValueError):
+                trace.base_baseline("--all")
+            os.unlink(trace.UNATTACHED)
+            os.symlink("a_test.cc", trace.UNATTACHED)
+            git("add", trace.UNATTACHED)
+            git("commit", "-qm", "symlink list")
+            with self.assertRaises(ValueError):
+                trace.base_baseline("HEAD")
+        self.assertEqual(first[1:], ("", {}))
         self.assertEqual((len(rev), text), (40, listed))
         self.assertEqual(renames, {"talOS/b_test.cc": "talOS/a_test.cc"})
 
