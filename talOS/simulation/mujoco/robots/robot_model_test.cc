@@ -508,7 +508,10 @@ std::string PreloadPieces(const Robot& robot) {
 }
 
 // REQ-DEV-41, REQ-DEV-39: from preloads to launches on a generated model,
-// with the real scripted shooter (MakeScriptedShooters, AddRules). A piece
+// with the real scripted shooter (MakeScriptedShooters, AddRules). Both
+// examples keep only a single layer of FUEL over the gate (see README.md
+// "Hopper and feeder", pinned on a strictly single-layer floor hopper in
+// SingleLayerHopperFeedsEveryPiece below). A piece
 // of the field's FUEL at every preload site; the flywheel at kFlywheelVolts
 // from the start (about 34 rps); 2 s to settle and kHoldS more with the
 // feeder's motor neutral, in which nothing launches; then the feeder at each
@@ -618,6 +621,84 @@ TEST_P(RobotModelTest, HopperHoldsThenFeedsEveryPreloadToALaunch) {
                                                   "flywheel_joint")]] /
                      (2 * std::numbers::pi)
               << " rps\n";
+  }
+}
+
+// REQ-DEV-41: pins talOS/simulation/mujoco/robots/README.md ("Hopper and
+// feeder"): "Only a single layer of FUEL over the gate is promised to feed:
+// a hopper that stacks pieces above the feeder roller can arch and stop
+// feeding, and the generator does not refuse that layout."
+// Six FUEL placed in a single layer on the sloped floor (the two floor rows
+// preload_0..5, with no upper layer pushing down and staggered +/-2 cm in y
+// to break lateral symmetry) all sit below the feeder roller's underside and
+// feed to six launches within kFeedS at each of README.md's feed voltages.
+TEST_P(RobotModelTest, SingleLayerHopperFeedsEveryPiece) {
+  constexpr std::size_t kFloorPieces = 6;
+  constexpr std::array<double, 3> kFeedVolts = {2.5, 4.0, 6.0};
+  constexpr double kFlywheelVolts = 4.3;
+  constexpr double kFeedS = 3.0;
+  constexpr double kStaggerYM = 0.02;
+  const Robot& robot = GetParam();
+  const std::vector<PlantMotor> motors = Motors(robot);
+  const Alone alone = CompileAlone(robot);
+  const int roller_geom =
+      mj_name2id(alone.model.get(), mjOBJ_GEOM, "feeder_roller_geom");
+  ASSERT_GE(roller_geom, 0);
+  const double roller_bottom_z = At(alone.data->geom_xpos, 3, roller_geom)[2] -
+                                 At(alone.model->geom_size, 3, roller_geom)[0];
+  std::string pieces;
+  std::vector<std::array<mjtNum, 3>> centres;
+  for (std::size_t k = 0; k < kFloorPieces; ++k) {
+    const int site = mj_name2id(alone.model.get(), mjOBJ_SITE,
+                                ("preload_" + std::to_string(k)).c_str());
+    ASSERT_GE(site, 0);
+    std::array<mjtNum, 3> centre{};
+    mju_copy3(centre.data(), At(alone.data->site_xpos, 3, site));
+    // Stagger row 1 (+y) and row 2 (-y) to avoid relying on exact symmetry.
+    centre[1] += (k < 3 ? kStaggerYM : -kStaggerYM);
+    // Gate-row pieces sit below the roller's underside, and no piece overlaps
+    // another in plan view (strictly one layer, no stacking).
+    if (k < 3) {
+      ASSERT_LT(centre[2], roller_bottom_z)
+          << "preload_" << k << " is above the gate roller";
+    }
+    for (std::size_t prev = 0; prev < centres.size(); ++prev) {
+      ASSERT_GE(std::hypot(centre[0] - centres[prev][0],
+                           centre[1] - centres[prev][1]),
+                2.0 * kPieceRadiusM - 1e-3)
+          << "preload_" << k << " is stacked over preload_" << prev;
+    }
+    centres.push_back(centre);
+    pieces += "<body name=\"piece_" + std::to_string(k) + "\" pos=\"" +
+              Xyz(centre.data()) +
+              "\"><freejoint/><geom type=\"sphere\" size=\"0.07506\" "
+              "mass=\"0.215\" contype=\"2\" conaffinity=\"15\" "
+              "friction=\"0.7 0.005 0.0001\" solref=\"0.02 1\" "
+              "solimp=\"0.9 0.95 0.001\"/></body>\n";
+  }
+  const std::string field =
+      TestField(std::string(robot.name) + "_single_layer", pieces);
+  const double stator_nm = 80.0 * kKt;
+  for (const double volts : kFeedVolts) {
+    SCOPED_TRACE(std::to_string(volts) + " V");
+    std::unique_ptr<WorldRules> rules;  // outlives the plant it is in
+    std::unique_ptr<MujocoPlant> plant = Make(robot, field, motors);
+    BindAll(*plant, robot, motors);
+    rules = MakeScriptedShooters(*plant->model());
+    ASSERT_NE(rules, nullptr);
+    plant->AddRules(*rules);
+    const auto& shooters = static_cast<const ScriptedShooters&>(*rules);
+    std::vector<PlantDrive> drives(motors.size());
+    drives[robot.flywheel] =
+        PlantDrive{kFlywheelVolts, true, -stator_nm, stator_nm};
+    // Settle on the sloped floor for 1 s with the feeder stopped.
+    ASSERT_TRUE(plant->Step(static_cast<int>(1.0 / kStepS), drives))
+        << plant->failure();
+    EXPECT_EQ(shooters.shots(), 0U);
+    drives[robot.feeder] = PlantDrive{volts, true, -stator_nm, stator_nm};
+    ASSERT_TRUE(plant->Step(static_cast<int>(kFeedS / kStepS), drives))
+        << plant->failure();
+    EXPECT_EQ(shooters.shots(), kFloorPieces);
   }
 }
 

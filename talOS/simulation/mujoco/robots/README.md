@@ -138,7 +138,10 @@ reads open on the empty robot; `robot_model_test` does for the examples.
   1 in roller) all eight preloads enter the pocket in under 1 s at 2.5 to
   6 V and none passes in 5 s while it is stopped, nor while the swerve
   robot drives back and forth at 6 to 9 m/s²; `robot_model_test` holds the
-  first two. A feeder belted to the intake (`ratio`) turns while the intake
+  first two. Only a single layer of FUEL over the gate is promised to feed:
+  a hopper that stacks pieces above the feeder roller can arch and stop
+  feeding, and the generator does not refuse that layout. A feeder belted
+  to the intake (`ratio`) turns while the intake
   collects; at ratio -1, a robot that feeds by reversing its intake, it
   pushes the waiting pieces forward into the intake and stops it
   collecting, so the swerve example's feeder has its own motor. The model
@@ -270,7 +273,9 @@ at each preload site of either example and the real scripted shooter
 (REQ-DEV-39), its flywheel at 4.3 V, launches nothing in 5 s with the
 feeder stopped, then all eight within 3 s with the feeder at 2.5, 4 and
 6 V, each along the exit's axis and touching no robot geom before the
-carpet; holds a piece arriving into a spinning feeder in the pocket for
+carpet; feeds a staggered single-layer hopper of six FUEL on the floor of
+either example to six launches at 2.5, 4 and 6 V (pinning the single-layer
+feed promise above); holds a piece arriving into a spinning feeder in the pocket for
 0.5 s at 2.5, 4, 6 and 12 V with the scripted shooter's exit blocked and
 launches it as soon as the exit clears; stops the swerve example from 4 m/s with each drive's torque
 capped for 8 m/s², and tilts it 15° nose down, with all eight preloads still in its
