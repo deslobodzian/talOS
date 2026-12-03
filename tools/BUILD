@@ -851,6 +851,25 @@ py_test(
     main = "run_rio_clang_tidy_test.py",
 )
 
+# python3 tools/ci_changes.py (.github/workflows/continuous-integration.yaml)
+# Observing-mode PR path classifier for CI jobs, held to tools/prepush.sh's
+# path lists and the workflow's buildifier/clang-format globs and CI gate.
+py_test(
+    name = "ci_changes_test",
+    size = "small",
+    srcs = [
+        "ci_changes.py",
+        "ci_changes_test.py",
+    ],
+    data = [
+        "prepush.sh",
+        "//:.github/workflows/continuous-integration.yaml",
+    ],
+    legacy_create_init = False,
+    main = "ci_changes_test.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
 # python3 tools/retry_unacquired.py (.github/workflows/retry-unacquired.yaml)
 # Fail-closed retry decider for unacquired hosted macOS runners (CI-11).
 py_test(
