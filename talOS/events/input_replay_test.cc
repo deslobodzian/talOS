@@ -4901,9 +4901,14 @@ TEST(InputReplay, ATopicWatchedTwiceKeepsTheDrainsOfOneTimerPassApart) {
 // two; the callback takes the rest two at a time in the drains after. Rows:
 // a wake, followed at once by a drain in which the latest-value watcher
 // takes a sixth message published meanwhile, and the callback stops at the
-// cap again, the drain after it taking the rest; and one timer pass of
-// three drains. Replayed, each watcher sees the values, sequences and
-// dropped counts it saw live, in the live order of the two handlers.
+// cap again, the drain after it taking the rest; a wake whose next drain,
+// begun at 1404 us, takes the callback's third and fourth and then a quiet
+// topic's message (source 4), stamped with that drain's time, before the
+// drain after it takes the callback's fifth (the callback's receipts carry
+// their publication times, so only when each was dispatched tells which
+// drain took it); and one timer pass of three drains. Replayed, each
+// watcher sees the values, sequences and dropped counts it saw live, in the
+// live order of the handlers.
 // REQ-OPS-14
 TEST(InputReplay, EachWatcherOfATopicWatchedTwiceTakesWhatItTookLive) {
   const std::string dir = TempDir("watched_twice_capped");
@@ -4923,6 +4928,17 @@ TEST(InputReplay, EachWatcherOfATopicWatchedTwiceTakesWhatItTookLive) {
         {3, at(1300us), at(1407us), at(1300us), 3, 4},
         {3, at(1340us), at(1410us), at(1340us), 4, 5},
         {3, at(1403us), at(1411us), at(1403us), 5, 6},
+        {0, at(2ms), at(2005us)},
+        {1, at(2ms), at(2006us)}}},
+      {"a wake whose next drain also takes a quiet topic's message",
+       {{0, at(1ms), at(1005us)},
+        {2, at(1400us), at(1400us), at(1340us), 4, 5, 0, 4},
+        {3, at(1100us), at(1401us), at(1100us), 0, 1},
+        {3, at(1150us), at(1402us), at(1150us), 1, 2},
+        {3, at(1200us), at(1405us), at(1200us), 2, 3},
+        {3, at(1300us), at(1406us), at(1300us), 3, 4},
+        {4, at(1404us), at(1407us), at(1390us), 0, 100},
+        {3, at(1340us), at(1410us), at(1340us), 4, 5},
         {0, at(2ms), at(2005us)},
         {1, at(2ms), at(2006us)}}},
       {"a timer pass",

@@ -1266,10 +1266,48 @@ RecordedSession::RecordedSession(const std::string& path,
                                      next_firing[k] != dispatch.event_time;
       }
       if (!joins) {
+        // A woken drain's receipt with a time of its own, after a drain of
+        // another time whose last receipts are prompt ones: those carry
+        // their publication times, so they joined that drain whichever
+        // drain took them. The live loop read this drain's time before its
+        // first dispatch, so the ones dispatched at or after it are this
+        // drain's: a sequence watcher's stopped at the cap in the drain
+        // before, taken here before this later watcher's message. Left
+        // behind, they would be a drain of their own in the replay, and
+        // that watcher a drain ahead from here on.
+        std::size_t begins = k;
+        if (previous != nullptr && dispatch.source >= previous->source &&
+            !prompt && drains.back().time.has_value() &&
+            next_firing[k] != dispatch.event_time) {
+          Drain& before = drains.back();
+          while (begins > before.first + 1 &&
+                 script[begins - 1].event_time ==
+                     MonotonicTime::from_nanos(
+                         own_publish_ns[script[begins - 1].receipt]) &&
+                 script[begins - 1].now >= dispatch.event_time) {
+            --begins;
+          }
+          if (begins < k) {
+            before.published = MonotonicTime::min();
+            for (std::size_t j = before.first; j < begins; ++j) {
+              const MonotonicTime sent =
+                  MonotonicTime::from_nanos(own_publish_ns[script[j].receipt]);
+              if (script[j].event_time == sent) {
+                before.published = std::max(before.published, sent);
+              }
+            }
+          }
+        }
         drains.push_back(
-            {.first = k,
+            {.first = begins,
              .after_firing = after_firing,
              .follows = previous != nullptr && !run_starts.contains(k)});
+        for (std::size_t j = begins; j < k; ++j) {
+          drains.back().published = std::max(
+              drains.back().published,
+              MonotonicTime::from_nanos(own_publish_ns[script[j].receipt]));
+          drain_at[j] = drains.size();
+        }
       }
       Drain& current = drains.back();
       if (prompt) {
