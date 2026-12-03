@@ -1,0 +1,729 @@
+"""Unit, git-integration, and workflow-contract tests for tools/ci_changes.py."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from python.runfiles import Runfiles
+
+from tools import ci_changes
+
+
+def _runfile(rel_path: str) -> str:
+    rf = Runfiles.Create()
+    assert rf is not None
+    resolved = rf.Rlocation(f"_main/{rel_path}")
+    assert resolved and os.path.isfile(resolved), f"missing runfile: {rel_path}"
+    return resolved
+
+
+def _git(repo: str, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+    }
+    proc = subprocess.run(
+        ["git", "-C", repo, *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _write(repo: str, rel: str, content: str) -> None:
+    full = os.path.join(repo, rel)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+def _workflow_text() -> str:
+    with open(
+        _runfile(".github/workflows/continuous-integration.yaml"),
+        encoding="utf-8",
+    ) as f:
+        return f.read()
+
+
+class ClassifyChangesTest(unittest.TestCase):
+    def test_non_pr_events_enable_every_key(self) -> None:
+        for event in ("push", "workflow_dispatch", "schedule", "unknown"):
+            flags, _ = ci_changes.classify_changes(
+                ["docs/BENCH.md"], event=event, base_ref="main"
+            )
+            self.assertEqual(flags, ci_changes.all_true(), event)
+
+    def test_non_main_pr_base_fails_closed_to_all_true(self) -> None:
+        for base_ref in ("hardening/audit-wave-3", "feature/stacked"):
+            flags, _ = ci_changes.classify_changes(
+                ["docs/BENCH.md"], event="pull_request", base_ref=base_ref
+            )
+            self.assertEqual(flags, ci_changes.all_true(), base_ref)
+
+    def test_empty_diff_fails_closed_to_all_true(self) -> None:
+        flags, _ = ci_changes.classify_changes(
+            [], event="pull_request", base_ref="main"
+        )
+        self.assertEqual(flags, ci_changes.all_true())
+
+    def test_pure_docs_pr_recommends_skipping_unrelated_jobs(self) -> None:
+        flags, _ = ci_changes.classify_changes(
+            ["docs/BENCH.md", "README.md"], event="pull_request", base_ref="main"
+        )
+        self.assertEqual(
+            flags,
+            {
+                "rio_adapter": False,
+                "rio_in_the_loop": False,
+                "robot_repo": False,
+                "buildifier": False,
+                "cpp": False,
+                "sanitizers": False,
+            },
+        )
+
+    def test_requirements_doc_triggers_robot_repo_only(self) -> None:
+        flags, _ = ci_changes.classify_changes(
+            ["docs/REQUIREMENTS.md"], event="pull_request", base_ref="main"
+        )
+        self.assertTrue(flags["robot_repo"])
+        self.assertFalse(flags["rio_adapter"])
+        self.assertFalse(flags["rio_in_the_loop"])
+        self.assertFalse(flags["buildifier"])
+        self.assertFalse(flags["cpp"])
+        self.assertFalse(flags["sanitizers"])
+
+    def test_studio_frontend_web_assets_skip_cpp_rio_and_sanitizers(self) -> None:
+        flags, _ = ci_changes.classify_changes(
+            [
+                "studio/src/app.ts",
+                "studio/src/panels/drive.tsx",
+                "studio/src/style.css",
+                "studio/tests/core.test.ts",
+                "studio/agent/server.ts",
+                "studio/package.json",
+                "studio/pnpm-lock.yaml",
+            ],
+            event="pull_request",
+            base_ref="main",
+        )
+        self.assertTrue(flags["robot_repo"])
+        self.assertFalse(flags["rio_adapter"])
+        self.assertFalse(flags["rio_in_the_loop"])
+        self.assertFalse(flags["buildifier"])
+        self.assertFalse(flags["cpp"])
+        self.assertFalse(flags["sanitizers"])
+
+    def test_studio_non_web_paths_fail_closed_to_sanitizers(self) -> None:
+        non_web_paths = (
+            "studio/tests/faults/robot.toml",
+            "studio/tests/browser/robot.toml",
+            "studio/tests/browser/robot_manifest.bzl",
+            "studio/tests/faults/robot_manifest.bzl",
+            "studio/tests/browser/helpers_test.py",
+            "studio/tests/launcher_graph_test.py",
+            "studio/tests/foo_test.cc",
+            "studio/src/native.cc",
+            "studio/src/BUILD.bazel",
+            "studio/agent/examples/rpc_client.py",
+            "studio/BUILD.bazel",
+        )
+        for path in non_web_paths:
+            with self.subTest(path=path):
+                flags, _ = ci_changes.classify_changes(
+                    [path], event="pull_request", base_ref="main"
+                )
+                self.assertTrue(flags["sanitizers"], path)
+                self.assertTrue(flags["robot_repo"], path)
+
+    def test_studio_cpp_triggers_cpp_robot_repo_and_sanitizers(self) -> None:
+        flags, _ = ci_changes.classify_changes(
+            ["studio/bridge/main.cc"], event="pull_request", base_ref="main"
+        )
+        self.assertTrue(flags["cpp"])
+        self.assertTrue(flags["robot_repo"])
+        self.assertTrue(flags["sanitizers"])
+        self.assertFalse(flags["rio_adapter"])
+        self.assertFalse(flags["rio_in_the_loop"])
+        self.assertFalse(flags["buildifier"])
+
+    def test_nested_clang_tidy_module_bazel_and_bazelrc_trigger_dependents(self) -> None:
+        for path in ("studio/bridge/.clang-tidy", "MODULE.bazel", "user.bazelrc"):
+            with self.subTest(path=path):
+                flags, _ = ci_changes.classify_changes(
+                    [path], event="pull_request", base_ref="main"
+                )
+                self.assertTrue(flags["cpp"], path)
+                self.assertTrue(flags["sanitizers"], path)
+
+        bazelrc_flags, _ = ci_changes.classify_changes(
+            ["user.bazelrc"], event="pull_request", base_ref="main"
+        )
+        self.assertTrue(bazelrc_flags["rio_in_the_loop"])
+        self.assertTrue(bazelrc_flags["robot_repo"])
+
+    def test_unknown_file_and_sim_sh_trigger_sanitizers(self) -> None:
+        for path in ("unexpected_new_top_level_file.bin", "sim.sh"):
+            with self.subTest(path=path):
+                flags, _ = ci_changes.classify_changes(
+                    [path], event="pull_request", base_ref="main"
+                )
+                self.assertTrue(flags["sanitizers"], path)
+
+    def test_self_change_triggers_every_key(self) -> None:
+        for path in (
+            "tools/ci_changes.py",
+            ".github/workflows/continuous-integration.yaml",
+        ):
+            flags, _ = ci_changes.classify_changes(
+                [path], event="pull_request", base_ref="main"
+            )
+            self.assertEqual(flags, ci_changes.all_true(), path)
+
+    def test_buildifier_and_starlark_detection(self) -> None:
+        flags, _ = ci_changes.classify_changes(
+            ["bench/main_processor/BUILD"],
+            event="pull_request",
+            base_ref="main",
+        )
+        self.assertTrue(flags["buildifier"])
+        self.assertTrue(flags["rio_in_the_loop"])
+        self.assertTrue(flags["sanitizers"])
+        self.assertFalse(flags["cpp"])
+        self.assertFalse(flags["rio_adapter"])
+        self.assertFalse(flags["robot_repo"])
+
+        # REPO.bazel is excluded from buildifier (buildifier treats it as .bzl),
+        # but still triggers bazel-dependent jobs and sanitizers.
+        repo_flags, _ = ci_changes.classify_changes(
+            ["REPO.bazel"],
+            event="pull_request",
+            base_ref="main",
+        )
+        self.assertFalse(repo_flags["buildifier"])
+        self.assertTrue(repo_flags["rio_in_the_loop"])
+        self.assertTrue(repo_flags["robot_repo"])
+        self.assertTrue(repo_flags["sanitizers"])
+
+
+class GitDiffAdversarialTest(unittest.TestCase):
+    def _init_repo(self, root: str) -> str:
+        _git(root, "init", "-b", "main")
+        _write(root, "docs/guide.md", "hello\n")
+        _write(root, "talOS/core.cc", "int f() { return 0; }\n")
+        _git(root, "add", ".")
+        _git(root, "commit", "-m", "base")
+        return _git(root, "rev-parse", "HEAD")
+
+    def test_rename_from_docs_to_tools_triggers_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self._init_repo(tmp)
+            os.makedirs(os.path.join(tmp, "tools"), exist_ok=True)
+            _git(tmp, "mv", "docs/guide.md", "tools/guide.py")
+            _git(tmp, "commit", "-m", "move docs to tools")
+            paths = ci_changes.git_changed_paths(tmp, base)
+            self.assertIn("docs/guide.md", paths)
+            self.assertIn("tools/guide.py", paths)
+            flags, _ = ci_changes.classify_changes(
+                paths, event="pull_request", base_ref="main"
+            )
+            self.assertTrue(flags["robot_repo"])
+            self.assertTrue(flags["sanitizers"])
+
+    def test_rename_from_cpp_to_docs_triggers_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self._init_repo(tmp)
+            _git(tmp, "mv", "talOS/core.cc", "docs/core.md")
+            _git(tmp, "commit", "-m", "move cpp to docs")
+            paths = ci_changes.git_changed_paths(tmp, base)
+            self.assertIn("talOS/core.cc", paths)
+            self.assertIn("docs/core.md", paths)
+            flags, _ = ci_changes.classify_changes(
+                paths, event="pull_request", base_ref="main"
+            )
+            self.assertTrue(flags["cpp"])
+            self.assertTrue(flags["rio_adapter"])
+            self.assertTrue(flags["rio_in_the_loop"])
+            self.assertTrue(flags["robot_repo"])
+            self.assertTrue(flags["sanitizers"])
+
+    def test_spaces_and_quotes_in_filename_not_bypassed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self._init_repo(tmp)
+            weird = 'talOS/weird "quoted" name.cc'
+            _write(tmp, weird, "int g() { return 1; }\n")
+            _git(tmp, "add", weird)
+            _git(tmp, "commit", "-m", "quoted filename")
+            paths = ci_changes.git_changed_paths(tmp, base)
+            self.assertEqual(paths, [weird])
+            flags, _ = ci_changes.classify_changes(
+                paths, event="pull_request", base_ref="main"
+            )
+            self.assertTrue(flags["cpp"])
+            self.assertTrue(flags["sanitizers"])
+
+    def test_merge_commit_sees_all_branch_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self._init_repo(tmp)
+            _git(tmp, "checkout", "-b", "side")
+            _write(tmp, "controller_processor/rio/src/x.cpp", "// change\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "rio change")
+            _git(tmp, "checkout", "main")
+            _write(tmp, "docs/other.md", "doc\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "doc change")
+            _git(tmp, "merge", "--no-ff", "side", "-m", "merge side")
+            paths = ci_changes.git_changed_paths(tmp, base)
+            flags, _ = ci_changes.classify_changes(
+                paths, event="pull_request", base_ref="main"
+            )
+            self.assertTrue(flags["rio_adapter"])
+            self.assertTrue(flags["cpp"])
+            self.assertTrue(flags["sanitizers"])
+
+    def test_empty_commit_and_cli_github_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self._init_repo(tmp)
+            _git(tmp, "commit", "--allow-empty", "-m", "empty")
+            out_file = os.path.join(tmp, "gh_out")
+            rc = ci_changes.main([
+                "--event", "pull_request",
+                "--base-ref", "main",
+                "--base-sha", base,
+                "--repo", tmp,
+                "--github-output", out_file,
+            ])
+            self.assertEqual(rc, 0)
+            with open(out_file, encoding="utf-8") as f:
+                lines = dict(line.strip().split("=", 1) for line in f if line.strip())
+            self.assertEqual(lines, {k: "true" for k in ci_changes.OUTPUT_KEYS})
+
+    def test_main_fails_closed_on_git_error_without_writing_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self._init_repo(tmp)
+            for bad_base in (
+                "0000000000000000000000000000000000000000",
+                "--cached",
+                "",
+            ):
+                with self.subTest(bad_base=bad_base):
+                    out_file = os.path.join(tmp, f"gh_out_{len(bad_base)}")
+                    err = io.StringIO()
+                    with mock.patch("sys.stderr", err):
+                        rc = ci_changes.main([
+                            "--event", "pull_request",
+                            "--base-ref", "main",
+                            f"--base-sha={bad_base}",
+                            "--repo", tmp,
+                            "--github-output", out_file,
+                        ])
+                    self.assertNotEqual(rc, 0)
+                    self.assertIn("ci_changes:", err.getvalue())
+                    self.assertFalse(os.path.exists(out_file))
+
+
+class ContractParityTest(unittest.TestCase):
+    def _parse_bash_array(self, script_text: str, name: str) -> list[str]:
+        m = re.search(rf"^{re.escape(name)}=\((.*?)\)", script_text, re.M | re.S)
+        self.assertIsNotNone(m, f"array {name} missing from tools/prepush.sh")
+        return m.group(1).split()
+
+    def test_prepush_path_lists_are_subsets_of_ci_changes(self) -> None:
+        with open(_runfile("tools/prepush.sh"), encoding="utf-8") as f:
+            prepush = f.read()
+        mapping = {
+            "dependent_paths": ci_changes.ROBOT_REPO_PATHS,
+            "rio_paths": ci_changes.RIO_ADAPTER_PATHS,
+            "rio_loop_paths": ci_changes.RIO_IN_THE_LOOP_PATHS,
+        }
+        for array_name, ci_tuple in mapping.items():
+            for entry in self._parse_bash_array(prepush, array_name):
+                self.assertIn(
+                    entry,
+                    ci_tuple,
+                    f"tools/prepush.sh {array_name} entry {entry!r} missing from ci_changes.py",
+                )
+
+    def test_workflow_declares_outputs_observing_mode_and_glob_parity(self) -> None:
+        wf = _workflow_text()
+        self.assertIn("name: Continuous Integration", wf)
+        self.assertIn("name: CI gate", wf)
+        for key in ci_changes.OUTPUT_KEYS:
+            self.assertIn(f"{key}: ${{{{ steps.classify.outputs.{key} }}}}", wf)
+        # Observing mode (AGENTS.md Verification practice 9): no downstream job
+        # skips based on `needs.changes.outputs.*` yet.
+        self.assertNotIn("needs.changes.outputs.", wf)
+
+        # CI gate's gated_keys values must cover OUTPUT_KEYS exactly.
+        gate_m = re.search(r"gated_keys\s*=\s*\{(.*?)\}", wf, re.S)
+        self.assertIsNotNone(gate_m, "gated_keys dict missing from CI gate")
+        gated_dict = dict(re.findall(r"'([^']+)'\s*:\s*'([^']+)'", gate_m.group(1)))
+        self.assertEqual(set(gated_dict.values()), set(ci_changes.OUTPUT_KEYS))
+
+        # Bidirectional parity between buildifier job globs and BUILDIFIER_*.
+        bf_m = re.search(
+            r"Check changed Starlark files.*?git diff --name-only --diff-filter=d -z \"\$BASE\" HEAD -- \\\n(.*?)\|\s*xargs",
+            wf,
+            re.S,
+        )
+        self.assertIsNotNone(bf_m, "buildifier git diff block missing from workflow")
+        bf_globs = re.findall(r"'([^']+)'", bf_m.group(1))
+        self.assertTrue(bf_globs)
+        for glob in bf_globs:
+            sample = glob.replace("*", "pkg/sub")
+            self.assertTrue(
+                ci_changes.is_buildifier_path(sample),
+                f"buildifier glob {glob!r} ({sample!r}) not matched by is_buildifier_path",
+            )
+        for name in ci_changes.BUILDIFIER_BASENAMES:
+            self.assertIn(name, bf_globs)
+            self.assertIn(f"*/{name}", bf_globs)
+        for suffix in ci_changes.BUILDIFIER_SUFFIXES:
+            self.assertIn(f"*{suffix}", bf_globs)
+
+        # Every positive extension glob in clang-format's git diff matches is_cpp_path.
+        cf_m = re.search(
+            r"Check changed C/C\+\+ files.*?git diff --name-only --diff-filter=d -z \"\$BASE\" HEAD -- \\\n(.*?)\|\s*xargs",
+            wf,
+            re.S,
+        )
+        self.assertIsNotNone(cf_m, "clang-format git diff block missing from workflow")
+        cf_globs = re.findall(r"'([^']+)'", cf_m.group(1))
+        for glob in cf_globs:
+            if glob.startswith(":!"):
+                continue
+            sample = "talOS/" + glob.replace("*", "sample")
+            self.assertTrue(
+                ci_changes.is_cpp_path(sample),
+                f"clang-format glob {glob!r} ({sample!r}) not matched by is_cpp_path",
+            )
+
+    def test_ci_gate_script_enforces_observing_mode_and_flags_false_negatives(
+        self,
+    ) -> None:
+        wf = _workflow_text()
+        m = re.search(
+            r"name: Every required job passed[\s\S]*?python3 - <<'EOF'\n([\s\S]*?)\n        EOF",
+            wf,
+        )
+        self.assertIsNotNone(m, "CI gate python block missing from workflow")
+        gate_script = "\n".join(
+            line[8:] if line.startswith("        ") else line
+            for line in m.group(1).splitlines()
+        )
+
+        def base_needs(
+            changes_outputs: dict[str, str] | None = None,
+            overrides: dict[str, str] | None = None,
+        ) -> dict[str, dict[str, object]]:
+            jobs = (
+                "changes",
+                "linux",
+                "sanitizers",
+                "robot-repo",
+                "macos",
+                "soak",
+                "rio-adapter",
+                "rio-in-the-loop",
+                "buildifier",
+                "clang-format",
+                "lint",
+            )
+            needs: dict[str, dict[str, object]] = {
+                j: {"result": "success"} for j in jobs
+            }
+            needs["changes"] = {
+                "result": "success",
+                "outputs": changes_outputs
+                or {k: "true" for k in ci_changes.OUTPUT_KEYS},
+            }
+            for job, res in (overrides or {}).items():
+                needs[job]["result"] = res
+            return needs
+
+        def run_gate(
+            event: str, base_ref: str, needs: dict[str, dict[str, object]]
+        ) -> subprocess.CompletedProcess[str]:
+            env = {
+                **os.environ,
+                "EVENT": event,
+                "BASE_REF": base_ref,
+                "NEEDS": json.dumps(needs),
+            }
+            return subprocess.run(
+                [sys.executable, "-c", gate_script],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        # Passing PR where `changes` would have skipped sanitizers: passes and logs.
+        all_false = {k: "false" for k in ci_changes.OUTPUT_KEYS}
+        ok = run_gate("pull_request", "main", base_needs(all_false))
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertIn("sanitizers: success  (observing: would skip)", ok.stdout)
+
+        # In observing mode, a skipped job STILL fails CI gate even when
+        # `changes` output `'false'`.
+        skipped = run_gate(
+            "pull_request", "main", base_needs(all_false, {"sanitizers": "skipped"})
+        )
+        self.assertNotEqual(skipped.returncode, 0, skipped.stdout)
+        self.assertIn("::warning::ci_changes false negative:", skipped.stdout)
+
+        # A job `changes` would have skipped that fails emits a false-negative
+        # warning AND fails CI gate.
+        false_neg = run_gate(
+            "pull_request",
+            "main",
+            base_needs(all_false, {"rio-adapter": "failure"}),
+        )
+        self.assertNotEqual(false_neg.returncode, 0, false_neg.stdout)
+        self.assertIn(
+            "::warning::ci_changes false negative: would have skipped rio-adapter, "
+            "but it finished with failure",
+            false_neg.stdout,
+        )
+
+        # Stacked PR (non-main base) never logs observing would-skip notes.
+        stacked = run_gate("pull_request", "hardening/wave", base_needs(all_false))
+        self.assertEqual(stacked.returncode, 0, stacked.stdout + stacked.stderr)
+        self.assertNotIn("would skip", stacked.stdout)
+
+        # Failure in `changes` itself fails CI gate.
+        bad_changes = run_gate(
+            "pull_request", "main", base_needs(overrides={"changes": "failure"})
+        )
+        self.assertNotEqual(bad_changes.returncode, 0, bad_changes.stdout)
+
+    def test_classify_step_runs_merge_base_copy_not_pr_head(self) -> None:
+        wf = _workflow_text()
+        m = re.search(
+            r"name: Classify changed paths for downstream jobs[\s\S]*?run:\s*\|\n((?:        [^\n]*\n)+)",
+            wf,
+        )
+        self.assertIsNotNone(m, "Classify changed paths run block missing from workflow")
+        script = "\n".join(
+            line[8:] if line.startswith("        ") else line
+            for line in m.group(1).splitlines()
+        )
+        with open(ci_changes.__file__, encoding="utf-8") as f:
+            real_classifier = f.read()
+
+        def run_step(repo: str, base_sha: str) -> tuple[dict[str, str], str]:
+            gh_out = os.path.join(repo, ".gh_out")
+            if os.path.exists(gh_out):
+                os.unlink(gh_out)
+            with tempfile.TemporaryDirectory() as runner_tmp:
+                env = {
+                    **os.environ,
+                    "EVENT": "pull_request",
+                    "BASE_REF": "main",
+                    "BASE": base_sha,
+                    "GITHUB_OUTPUT": gh_out,
+                    "RUNNER_TEMP": runner_tmp,
+                }
+                proc = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", script],
+                    cwd=repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            with open(gh_out, encoding="utf-8") as f:
+                outputs = dict(line.strip().split("=", 1) for line in f if line.strip())
+            return outputs, proc.stdout + proc.stderr
+
+        # Case 1: `$BASE` lacks tools/ci_changes.py; HEAD's malicious copy is ignored.
+        with tempfile.TemporaryDirectory() as tmp:
+            _git(tmp, "init", "-b", "main")
+            _write(tmp, "README.md", "v1\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "base without classifier")
+            base = _git(tmp, "rev-parse", "HEAD")
+            _write(tmp, "tools/ci_changes.py", "raise SystemExit(99)\n")
+            _write(tmp, "talOS/node.cc", "// edit\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "pr adding broken classifier")
+            outputs, _ = run_step(tmp, base)
+            self.assertEqual(outputs, {k: "true" for k in ci_changes.OUTPUT_KEYS})
+
+        # Case 2: `$BASE` holds the real classifier; tampering HEAD's copy
+        # cannot bypass classification.
+        with tempfile.TemporaryDirectory() as tmp:
+            _git(tmp, "init", "-b", "main")
+            _write(tmp, "tools/ci_changes.py", real_classifier)
+            _write(tmp, "docs/guide.md", "v1\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "base with classifier")
+            base = _git(tmp, "rev-parse", "HEAD")
+            _write(
+                tmp,
+                "tools/ci_changes.py",
+                "import sys; [print(f'{k}=false') for k in ('sanitizers',)]\n",
+            )
+            _write(tmp, "talOS/node.cc", "// edit\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "pr tampering classifier")
+            outputs, _ = run_step(tmp, base)
+            self.assertEqual(outputs, {k: "true" for k in ci_changes.OUTPUT_KEYS})
+
+        # Case 3: docs-only PR against `$BASE` holding the real classifier.
+        with tempfile.TemporaryDirectory() as tmp:
+            _git(tmp, "init", "-b", "main")
+            _write(tmp, "tools/ci_changes.py", real_classifier)
+            _write(tmp, "docs/guide.md", "v1\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "base with classifier")
+            base = _git(tmp, "rev-parse", "HEAD")
+            _write(tmp, "docs/guide.md", "v2\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "docs only")
+            outputs, _ = run_step(tmp, base)
+            self.assertEqual(outputs, {k: "false" for k in ci_changes.OUTPUT_KEYS})
+
+        # Case 4: crashing `$BASE` copy warns and falls back to clean all-true
+        # rather than failing `changes` or corrupting `$GITHUB_OUTPUT`.
+        with tempfile.TemporaryDirectory() as tmp:
+            _git(tmp, "init", "-b", "main")
+            _write(
+                tmp,
+                "tools/ci_changes.py",
+                "import sys\n"
+                "out = sys.argv[sys.argv.index('--github-output') + 1]\n"
+                "open(out, 'w').write('sanitizers=false\\n')\n"
+                "raise SystemExit(1)\n",
+            )
+            _write(tmp, "docs/guide.md", "v1\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "base with crashing classifier")
+            base = _git(tmp, "rev-parse", "HEAD")
+            _write(tmp, "tools/ci_changes.py", real_classifier)
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "fix classifier")
+            outputs, log = run_step(tmp, base)
+            self.assertEqual(outputs, {k: "true" for k in ci_changes.OUTPUT_KEYS})
+            self.assertIn(
+                "::warning::ci_changes (observing): base copy exited nonzero",
+                log,
+            )
+
+    def test_diff_base_step_handles_pull_request_dispatch_and_push_on_main(
+        self,
+    ) -> None:
+        wf = _workflow_text()
+        m = re.search(
+            r"- &diff-base[\s\S]*?run:\s*\|\n((?:        [^\n]*\n)+)", wf
+        )
+        self.assertIsNotNone(m, "&diff-base run block missing from workflow")
+        script = "\n".join(
+            line[8:] if line.startswith("        ") else line
+            for line in m.group(1).splitlines()
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            _git(tmp, "init", "-b", "main")
+            _write(tmp, "README.md", "v1\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "c1")
+            c1 = _git(tmp, "rev-parse", "HEAD")
+
+            # Create a topic branch from c1, then advance main to c2 so
+            # origin/main != merge-base(origin/main, topic).
+            _git(tmp, "checkout", "-b", "topic")
+            _write(tmp, "docs/topic.md", "topic1\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "t1")
+            _write(tmp, "docs/topic.md", "topic2\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "t2")
+            topic_head = _git(tmp, "rev-parse", "HEAD")
+
+            _git(tmp, "checkout", "main")
+            _write(tmp, "README.md", "v2\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "c2")
+            c2 = _git(tmp, "rev-parse", "HEAD")
+            _git(tmp, "update-ref", "refs/remotes/origin/main", c2)
+
+            def run_diff_base(
+                event: str,
+                before: str,
+                base_ref: str = "",
+                github_ref: str = "refs/heads/main",
+            ) -> dict[str, str]:
+                gh_env = os.path.join(tmp, f"gh_env_{event}_{len(before)}_{base_ref}")
+                if os.path.exists(gh_env):
+                    os.unlink(gh_env)
+                env = {
+                    **os.environ,
+                    "EVENT": event,
+                    "BEFORE": before,
+                    "BASE_REF": base_ref,
+                    "GITHUB_REF": github_ref,
+                    "GITHUB_ENV": gh_env,
+                    "DIFF_SCOPE": "branch",
+                }
+                proc = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", script],
+                    cwd=tmp,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                with open(gh_env, encoding="utf-8") as f:
+                    return dict(
+                        line.rstrip("\n").split("=", 1) for line in f if "=" in line
+                    )
+
+            # Pull request on topic branch targeting main: BASE is merge-base c1
+            # (not origin/main tip c2 and not HEAD~1), with no gap.
+            _git(tmp, "checkout", "topic")
+            pr = run_diff_base(
+                "pull_request", "", base_ref="main", github_ref="refs/pull/1/merge"
+            )
+            self.assertEqual(pr["BASE"], c1)
+            self.assertEqual(pr["COMMISSIONING_BASE"], c1)
+            self.assertEqual(pr["COMMISSIONING_GAP"], "")
+            self.assertNotEqual(pr["BASE"], topic_head)
+
+            # Manual dispatch on main (empty BEFORE): diffs HEAD~1..HEAD, no gap.
+            _git(tmp, "checkout", "main")
+            dispatch = run_diff_base("workflow_dispatch", "")
+            self.assertEqual(dispatch["BASE"], c1)
+            self.assertEqual(dispatch["COMMISSIONING_BASE"], c1)
+            self.assertEqual(dispatch["COMMISSIONING_GAP"], "")
+
+            # Push to main creating main (all-zero BEFORE): must record a gap.
+            create_push = run_diff_base("push", "0" * 40)
+            self.assertNotEqual(create_push["COMMISSIONING_GAP"], "")
+
+            # Fast-forward push to main with valid BEFORE: no gap, base is BEFORE.
+            ff_push = run_diff_base("push", c1)
+            self.assertEqual(ff_push["BASE"], c1)
+            self.assertEqual(ff_push["COMMISSIONING_BASE"], c1)
+            self.assertEqual(ff_push["COMMISSIONING_GAP"], "")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -124,7 +124,7 @@ and defines `--config=dev` (`-O1` + the fast test lane; see
 caveat when alternating with default `-O3` builds or `tools/tidy.sh`).
 
 CI runs the C++ suite with AddressSanitizer + UndefinedBehaviorSanitizer and
-ThreadSanitizer, one leg per sanitizer: on Linux on every push
+ThreadSanitizer, one leg per sanitizer: on Linux in CI
 (`continuous-integration.yaml`), on macOS nightly (`nightly.yaml`). Run sanitizer builds in their own output
 bases so they do not evict the default build's cache (`--config=asan`/`tsan` already filter the
 `no_asan`/`no_tsan` tags):

@@ -8,6 +8,7 @@ exports_files([
 exports_files(
     [
         ".bazelversion",
+        ".github/workflows/continuous-integration.yaml",
         "sim.sh",
         "talos.bazelrc",
     ],
