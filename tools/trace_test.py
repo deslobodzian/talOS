@@ -962,6 +962,12 @@ ATTACHED_CC = {
                                 "// REQ-SAFE-01\nTEST(Node, B) {}\n"),
     "after a raw string": ('TEST(Node, A) { auto s = R"x(")x"; }\n'
                            "// REQ-SAFE-01\nTEST(Node, B) {}\n"),
+    "derived fixture overrides skipping SetUp": (
+        "class Base : public ::testing::Test {\n"
+        "  void SetUp() override { GTEST_SKIP(); }\n};\n"
+        "class Derived : public Base {\n"
+        "  void SetUp() override {}\n};\n"
+        "// REQ-SAFE-01\nTEST_F(Derived, Holds) {}\n"),
 }
 UNATTACHED_PY = {
     "module docstring": ('"""Tests.\n\nREQ-SAFE-01\n"""\n\n\n'
@@ -1026,6 +1032,9 @@ ATTACHED_TS = {
                                 "});\n"),
     "it": "// REQ-SAFE-01\n  it('x', () => {});\n",
     "describe": "// REQ-SAFE-01\ndescribe('x', () => {});\n",
+    "true && test": "// REQ-SAFE-01\ntrue && test('x', () => {});\n",
+    "other.skip() in body": (
+        "// REQ-SAFE-01\ntest('x', (t) => {\n  other.skip();\n});\n"),
 }
 
 # Cases that never run, each with a tag directly above it: (file, source,
@@ -1186,6 +1195,57 @@ NEVER_RUN = {
         "a/node_test.cc",
         "// REQ-SAFE-01\nclass F : public ::testing::Test {};\n"
         "TEST(Other, X) {}\n", "suite of no live"),
+    "fixture SetUp skips unconditionally": (
+        "a/node_test.cc",
+        "class F : public ::testing::Test {\n"
+        "  void SetUp() override { GTEST_SKIP(); }\n};\n"
+        "// REQ-SAFE-01\nTEST_F(F, X) {}\n", "SetUp"),
+    "derived fixture inherits skipping SetUp": (
+        "a/node_test.cc",
+        "class Base : public ::testing::Test {\n"
+        "  void SetUp() override { GTEST_SKIP(); }\n};\n"
+        "class Derived : public Base {};\n"
+        "// REQ-SAFE-01\nTEST_F(Derived, X) {}\n", "SetUp"),
+    "fixture SetUpTestSuite skips unconditionally": (
+        "a/node_test.cc",
+        "class F : public ::testing::Test {\n"
+        "  static void SetUpTestSuite() { GTEST_SKIP(); }\n};\n"
+        "// REQ-SAFE-01\nTEST_F(F, X) {}\n", "SetUpTestSuite"),
+    "node:test t.skip() unconditionally": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('x', (t) => {\n  t.skip('later');\n});\n",
+        "t.skip()"),
+    "node:test expression-arrow t.skip()": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('x', (t) => t.skip());\n", "t.skip()"),
+    "TS false && test()": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\nfalse && test('x', () => {});\n", "&&"),
+    "TS false && on previous line": (
+        "a/node.test.ts",
+        "false &&\n// REQ-SAFE-01\ntest('x', () => {});\n", "&&"),
+    "TS test inside false && describe()": (
+        "a/node.test.ts",
+        "false && describe('s', () => {\n  // REQ-SAFE-01\n"
+        "  test('x', () => {});\n});\n", "disabled case on line 1"),
+    "TS true || test()": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntrue || test('x', () => {});\n", "||"),
+    "TS false && parenthesized test()": (
+        "a/node.test.ts",
+        "false && (\n  // REQ-SAFE-01\n  test('x', () => {})\n);\n", "&&"),
+    "fixture out-of-line SetUp skips unconditionally": (
+        "a/node_test.cc",
+        "class F : public ::testing::Test { void SetUp() override; };\n"
+        "void F::SetUp() { GTEST_SKIP(); }\n"
+        "// REQ-SAFE-01\nTEST_F(F, X) {}\n", "SetUp"),
+    "derived fixture calls Base::SetUp() that skips": (
+        "a/node_test.cc",
+        "class Base : public ::testing::Test {\n"
+        "  void SetUp() override { GTEST_SKIP(); }\n};\n"
+        "class Derived : public Base {\n"
+        "  void SetUp() override { Base::SetUp(); }\n};\n"
+        "// REQ-SAFE-01\nTEST_F(Derived, X) {}\n", "SetUp"),
 }
 
 
@@ -1243,6 +1303,29 @@ MAY_SKIP = {
         "a/node.test.ts",
         "describe('s', {skip: !GLB}, () => {\n  // REQ-SAFE-01\n"
         "  it('x', () => {});\n});\n", "case on line 1"),
+    "conditional GTEST_SKIP in fixture SetUp": (
+        "a/node_test.cc",
+        "class F : public ::testing::Test {\n"
+        "  void SetUp() override { if (Slow()) GTEST_SKIP(); }\n};\n"
+        "// REQ-SAFE-01\nTEST_F(F, X) {}\n", "SetUp"),
+    "conditional GTEST_SKIP in derived fixture SetUp": (
+        "a/node_test.cc",
+        "class Base : public ::testing::Test {\n"
+        "  void SetUp() override { if (Slow()) GTEST_SKIP(); }\n};\n"
+        "class Derived : public Base {};\n"
+        "// REQ-SAFE-01\nTEST_F(Derived, X) {}\n", "SetUp"),
+    "conditional t.skip() in node:test": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('x', async (t) => {\n"
+        "  if (slow) { t.skip('host'); return; }\n});\n",
+        "t.skip() on line 3 is conditional"),
+    "TS cond && test()": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\nprocess.env.CI && test('x', () => {});\n", "&&"),
+    "TS test inside cond && describe()": (
+        "a/node.test.ts",
+        "process.env.CI && describe('s', () => {\n  // REQ-SAFE-01\n"
+        "  test('x', () => {});\n});\n", "case on line 1"),
 }
 
 

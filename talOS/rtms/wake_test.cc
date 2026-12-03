@@ -239,6 +239,8 @@ TEST(Wake, ASocketFileYoungerThanTheGuardIsKeptThoughItRefuses) {
       << " s guard";
 }
 
+int g_removed_after_bind = 0;
+
 // Should a file still vanish while its receiver binds (a reclaim that
 // passed the age guard against a receiver stalled in bind), the receiver
 // notices and binds afresh, so senders always reach it. The seam removes
@@ -247,7 +249,6 @@ TEST(Wake, ASocketFileYoungerThanTheGuardIsKeptThoughItRefuses) {
 // assertions hold there too, and the seam's call count is checked on macOS
 // only.
 // REQ-RT-19
-int g_removed_after_bind = 0;
 TEST(Wake, AReceiverWhoseFileVanishesAfterBindEndsUpReachable) {
   g_removed_after_bind = 0;
   talos::detail::after_wake_bind_for_testing = [](const char* path) {

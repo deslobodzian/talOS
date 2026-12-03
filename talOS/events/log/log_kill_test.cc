@@ -128,7 +128,7 @@ std::uint64_t IntactPrefix(const std::string& path, bool& in_order) {
 TEST(LogKill, KilledWriterKeepsRecordsWrittenBeforeTheKill) {
   constexpr auto kExpectedWriteInterval = std::chrono::milliseconds{10};
   ASSERT_EQ(LogWriter::Options{}.write_interval, kExpectedWriteInterval);
-  // REQ-OPS-31: 10 ms write_interval plus writer scheduling delay; 100 ms is
+  // 10 ms write_interval plus writer scheduling delay (REQ-OPS-31); 100 ms is
   // generous against scheduling jitter while catching 250 ms–1 s regressions.
   constexpr auto kFlushBound = std::chrono::milliseconds{100};
   constexpr auto kPostSeenWindow = std::chrono::milliseconds{150};

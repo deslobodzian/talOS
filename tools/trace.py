@@ -17,7 +17,10 @@ compiled-out case, or one no runner collects, holds none, and the check
 names why); only an attached tag counts. A case whose skip is decided at
 run time (a conditional skip, a skip condition that is no literal) holds
 its tags, and `--report` marks each one and each row all of whose tagged
-cases are such.
+cases are such. Constructs outside what the check reads and left to review:
+a skip inside a helper function (outside the case's own body and a C++/Python
+fixture's `SetUp`/`setUp`/`setUpClass`), a C++ macro alias for `GTEST_SKIP`,
+and an early `return`.
 
 `--check` fails on:
 
@@ -309,13 +312,28 @@ CC_TEST_START = re.compile(
 CC_FIXTURE_HEAD = re.compile(
     r"^\s*(?:class|struct)\s+(\w+)\s*(?:final\s*)?:\s*(?:public\s+)?"
     r"(?:::)?testing::(?:Test|TestWithParam)\b")
+CC_CLASS_DEF = re.compile(
+    r"\b(?:class|struct)\s+(?:alignas\s*\([^)]*\)\s*)*(\w+)\s*"
+    r"(?:final\s*)?(?::\s*([^{;]*))?\{")
+CC_SETUP_DEF = re.compile(
+    r"\bvoid\s+(SetUp(?:TestSuite|TestCase)?)\s*\(\s*(?:void\s*)?\)[^{;]*\{")
+CC_OUT_OF_LINE_SETUP = re.compile(
+    r"\bvoid\s+(\w+)\s*::\s*(SetUp(?:TestSuite|TestCase)?)\s*\(\s*"
+    r"(?:void\s*)?\)[^{;]*\{")
 CC_DIRECTIVE = re.compile(
     r"^\s*#\s*(ifdef|ifndef|if|elifdef|elifndef|elif|else|endif)\b(.*)")
 CC_RAW_STRING = re.compile(r'(?:u8|[uUL])?R"([^()\\\s"]{0,16})\(')
 CC_SKIP = re.compile(r"\bGTEST_SKIP\b")
 # A node:test or vitest case or suite, and the calls that disable every case
 # inside them: `.skip`, `.todo`, `.skipIf(...)`, `.runIf(...)`, `x`-prefixed.
-TS_TEST_HEAD = re.compile(r"^\s*(?:it|test|describe)(?:\.only)?\s*\(")
+TS_TEST_HEAD = re.compile(r"^\s*(it|test|describe)(?:\.only)?\s*\(")
+TS_SHORTCIRCUIT_HEAD = re.compile(
+    r"^\s*[^;{}]*?(?:&&|\|\|)\s*(it|test|describe)(?:\.only)?\s*\(")
+TS_ARROW_CB = re.compile(
+    r"^\s*(?:async\s+)?(?:\(\s*([A-Za-z_$][\w$]*)[^)]*\)|"
+    r"([A-Za-z_$][\w$]*))\s*=>\s*")
+TS_FUNC_CB = re.compile(
+    r"^\s*(?:async\s+)?function\b[^(]*\(\s*([A-Za-z_$][\w$]*)[^)]*\)\s*")
 TS_DISABLED = re.compile(
     r"\b(?:x(?:describe|it|test)\s*\(|(?:describe|it|test|suite)\s*\.\s*"
     r"(skip|todo|skipIf|runIf)\b)")
@@ -338,20 +356,24 @@ def attached_lines(path, text):
       base) that a live `TEST_F`, `TEST_P` or `TYPED_TEST` of the file uses
       (no blank line between). Comments, string literals and raw strings
       are no code. Not a case whose suite or name starts with `DISABLED_`,
-      whose body has a `GTEST_SKIP` statement of its own (outside any
-      block, condition or preprocessor branch), or that sits in a preprocessor
-      branch a literal condition rules out (`#if 0`, `#if false`, the
-      `#else` of `#if 1`); a branch on anything else (`#ifdef __linux__`,
-      `#if defined(__APPLE__)`) is a platform guard that compiles on some
-      CI host, and its cases count;
+      whose body or fixture `SetUp` / `SetUpTestSuite` / `SetUpTestCase`
+      (same-file inheritance included) has a `GTEST_SKIP` statement of its
+      own (outside any block, condition or preprocessor branch), or that
+      sits in a preprocessor branch a literal condition rules out (`#if 0`,
+      `#if false`, the `#else` of `#if 1`); a branch on anything else
+      (`#ifdef __linux__`, `#if defined(__APPLE__)`) is a platform guard
+      that compiles on some CI host, and its cases count;
     - TypeScript: the `//` comment block directly above an `it(`, `test(`
       or `describe(` call, not one inside a disabled suite's call
       (`describe.skip(`, `.todo(`, `.skipIf(...)(`, `.runIf(...)(`,
       `xdescribe(`) or one disabled itself, by its name (`.skip`, `.todo`,
-      `x`) or by a `skip` or `todo` option (any quoting) whose value is a
-      literal true one (`true`, a nonzero integer, a non-empty string), nor
-      one in an `if` branch a literal condition rules out (`if (false)`, the
-      `else` of `if (true)`); an option object with a spread, or options in
+      `x`), by a `skip` or `todo` option (any quoting) whose value is a
+      literal true one (`true`, a nonzero integer, a non-empty string), by
+      an unconditional `<ctx>.skip()` statement in its callback body
+      (node:test's `t.skip()`), by an enclosing `if` branch a literal
+      condition rules out (`if (false)`, the `else` of `if (true)`), or by
+      a short-circuit guard a literal rules out (`false && test(...)`,
+      `true || test(...)`); an option object with a spread, or options in
       a variable (a third argument that is not a literal or a function),
       fail closed;
     - Python, as unittest collects: the `#` comment block directly above a
@@ -380,9 +402,12 @@ def attached_lines(path, text):
 
     A case may also skip on a condition decided at run time, which
     `attachment` names: a skip statement of those kinds under a condition,
-    a loop or a preprocessor branch; a skip decorator, `skip` or `todo`
-    option, or enclosing TypeScript `if` whose condition is no literal (a
-    platform guard runs it). Such a case holds its tags."""
+    a loop or a preprocessor branch (including a gtest fixture's `SetUp` or
+    a node:test callback's `<ctx>.skip()`); a skip decorator, `skip` or
+    `todo` option, enclosing TypeScript `if`, or short-circuit `&&`/`||`
+    guard whose condition is no literal (a platform guard runs it). Such a
+    case holds its tags. Left to review (not read): a skip inside a helper
+    function, a C++ macro alias for `GTEST_SKIP`, and an early `return`."""
     return attachment(path, text)[0]
 
 
@@ -545,18 +570,9 @@ def _cc_guarded_lines(masked_lines):
     return guarded
 
 
-def _cc_body_skip(masked, starts, number, guarded):
-    """(always, why) for the `GTEST_SKIP` statements in the body of the
-    case whose head starts on line `number`: always when one is a statement
-    of the body itself, outside any block, condition or preprocessor
-    branch; else (False, why) when one sits under a condition, so whether
-    the case runs is decided at run time; None when the body has none."""
-    open_index = masked.find("(", starts[number - 1])
-    brace = _match_paren(masked, open_index) + 1
-    while brace < len(masked) and masked[brace].isspace():
-        brace += 1
-    if brace >= len(masked) or masked[brace] != "{":
-        return None
+def _cc_brace_skip(masked, starts, brace, guarded):
+    """(always, line) for `GTEST_SKIP` statements inside the `{ ... }` block
+    starting at `brace`, or None if none appears."""
     found = None
     for skip in CC_SKIP.finditer(masked, brace + 1,
                                  _match_paren(masked, brace)):
@@ -569,11 +585,157 @@ def _cc_body_skip(masked, starts, number, guarded):
                 if not s.lstrip().startswith("#")]
         if (before.count("{") == before.count("}") and
                 not "".join(code).strip() and line not in guarded):
-            return True, (f"its body skips unconditionally: GTEST_SKIP() on "
-                          f"line {line}")
-        found = found or (False, f"GTEST_SKIP() on line {line} is "
-                                 f"conditional")
+            return True, line
+        found = found or (False, line)
     return found
+
+
+def _cc_body_skip(masked, starts, number, guarded):
+    """(always, why) for the `GTEST_SKIP` statements in the body of the
+    case whose head starts on line `number`: always when one is a statement
+    of the body itself, outside any block, condition or preprocessor
+    branch; else (False, why) when one sits under a condition, so whether
+    the case runs is decided at run time; None when the body has none."""
+    open_index = masked.find("(", starts[number - 1])
+    brace = _match_paren(masked, open_index) + 1
+    while brace < len(masked) and masked[brace].isspace():
+        brace += 1
+    if brace >= len(masked) or masked[brace] != "{":
+        return None
+    skip = _cc_brace_skip(masked, starts, brace, guarded)
+    if skip is None:
+        return None
+    always, line = skip
+    if always:
+        return True, (f"its body skips unconditionally: GTEST_SKIP() on "
+                      f"line {line}")
+    return False, f"GTEST_SKIP() on line {line} is conditional"
+
+
+def _cc_fixture_skips(masked, starts, dead_lines, guarded):
+    """({fixture: why} always skipping, {fixture: why} may skip) for fixture
+    classes in `masked` whose `SetUp`, `SetUpTestSuite` or `SetUpTestCase`
+    (or an inherited one not overridden by the class) contains `GTEST_SKIP`."""
+    bases = {}
+    own_bodies = {}  # (cls, kind) -> [(brace, body_text, skip)]
+    classes = set()
+    for match in CC_CLASS_DEF.finditer(masked):
+        line = bisect.bisect_right(starts, match.start())
+        if line in dead_lines:
+            continue
+        name = match.group(1)
+        classes.add(name)
+        base_str = match.group(2) or ""
+        parsed_bases = []
+        for seg in base_str.split(","):
+            seg = re.sub(r"<[^>]*>", "", seg).strip()
+            seg = re.sub(r"\b(?:public|protected|private|virtual)\b", "",
+                         seg).strip()
+            ident = seg.split("::")[-1].strip()
+            if ident and re.fullmatch(r"\w+", ident):
+                parsed_bases.append(ident)
+        bases.setdefault(name, []).extend(parsed_bases)
+        open_brace = match.end() - 1
+        close_brace = _match_paren(masked, open_brace)
+        for setup in CC_SETUP_DEF.finditer(masked, open_brace + 1, close_brace):
+            s_line = bisect.bisect_right(starts, setup.start())
+            if s_line in dead_lines:
+                continue
+            prefix = masked[open_brace + 1:setup.start()]
+            if prefix.count("{") != prefix.count("}"):
+                continue
+            kind = setup.group(1)
+            s_brace = setup.end() - 1
+            s_close = _match_paren(masked, s_brace)
+            skip = _cc_brace_skip(masked, starts, s_brace, guarded)
+            own_bodies.setdefault((name, kind), []).append(
+                (s_brace, masked[s_brace + 1:s_close], skip))
+    for setup in CC_OUT_OF_LINE_SETUP.finditer(masked):
+        s_line = bisect.bisect_right(starts, setup.start())
+        if s_line in dead_lines:
+            continue
+        name, kind = setup.group(1), setup.group(2)
+        classes.add(name)
+        s_brace = setup.end() - 1
+        s_close = _match_paren(masked, s_brace)
+        skip = _cc_brace_skip(masked, starts, s_brace, guarded)
+        own_bodies.setdefault((name, kind), []).append(
+            (s_brace, masked[s_brace + 1:s_close], skip))
+
+    # Effective skip per (cls, kind): (always, why), propagating from bases
+    # when cls does not define `kind` or calls `Base::kind()`.
+    eff = {}
+    for (name, kind), items in own_bodies.items():
+        for _, _, skip in items:
+            if skip is None:
+                continue
+            always, line = skip
+            if always:
+                eff[(name, kind)] = (
+                    True, f"fixture {name}'s {kind} skips unconditionally: "
+                          f"GTEST_SKIP() on line {line}")
+                break
+            eff.setdefault(
+                (name, kind),
+                (False, f"fixture {name}'s {kind} may skip: "
+                        f"GTEST_SKIP() on line {line} is conditional"))
+    kinds = ("SetUp", "SetUpTestSuite", "SetUpTestCase")
+    changed = True
+    while changed:
+        changed = False
+        for name in classes:
+            for kind in kinds:
+                cur = eff.get((name, kind))
+                if cur and cur[0]:
+                    continue
+                own = own_bodies.get((name, kind))
+                for base in bases.get(name, ()):
+                    b_eff = eff.get((base, kind))
+                    if b_eff is None:
+                        continue
+                    if own:
+                        call_pat = re.compile(
+                            rf"\b{re.escape(base)}\s*::\s*{kind}\s*\(")
+                        if not any(call_pat.search(body)
+                                   for _, body, _ in own):
+                            continue
+                        # Calling Base::SetUp() from Derived::SetUp() propagates
+                        # unconditionally only if Base always skips and the call
+                        # is unconditional; conservatively mark conditional if
+                        # guarded or inside a block.
+                        b_always, b_why = b_eff
+                        if b_always:
+                            uncond = False
+                            for _, body, _ in own:
+                                m = call_pat.search(body)
+                                if m:
+                                    pre = body[:m.start()]
+                                    stmt = pre[max(pre.rfind(c)
+                                                   for c in ";{}") + 1:]
+                                    code = [s for s in stmt.splitlines()
+                                            if not s.lstrip().startswith("#")]
+                                    if (pre.count("{") == pre.count("}") and
+                                            not "".join(code).strip()):
+                                        uncond = True
+                                        break
+                            cand = (True, b_why) if uncond else (False, b_why)
+                        else:
+                            cand = (False, b_why)
+                    else:
+                        cand = b_eff
+                    if cur is None or (cand[0] and not cur[0]):
+                        eff[(name, kind)] = cand
+                        cur = cand
+                        changed = True
+    always_map, may_map = {}, {}
+    for (name, _), (always, why) in eff.items():
+        if always:
+            always_map.setdefault(name, why)
+        else:
+            may_map.setdefault(name, why)
+    for name in always_map:
+        may_map.pop(name, None)
+    return always_map, may_map
 
 
 def _cc_attachment(text, lines):
@@ -585,6 +747,8 @@ def _cc_attachment(text, lines):
     for line in masked:
         starts.append(offset)
         offset += len(line) + 1
+    fixture_always, fixture_may = _cc_fixture_skips(
+        masked_text, starts, dead_lines, guarded)
     never = "in a preprocessor branch a literal condition rules out"
     heads, dead, maybe, fixtures, used = set(), {}, {}, [], set()
     for number, line in enumerate(masked, 1):
@@ -599,27 +763,36 @@ def _cc_attachment(text, lines):
         match = CC_TEST_HEAD.match(following)
         if not match:
             continue
+        macro, suite = match.group(1), match.group(2)
         skip = _cc_body_skip(masked_text, starts, number, guarded)
         if number in dead_lines:
             dead[number] = never
         elif any(name.startswith("DISABLED_") for name in match.groups()[1:]):
             dead[number] = "disabled (`DISABLED_`)"
+        elif macro != "TEST" and suite in fixture_always:
+            dead[number] = fixture_always[suite]
         elif skip and skip[0]:
             dead[number] = skip[1]
         else:
             heads.add(number)
             if skip:
                 maybe[number] = skip[1]
-            if match.group(1) != "TEST":
-                used.add(match.group(2))
+            elif macro != "TEST" and suite in fixture_may:
+                maybe[number] = fixture_may[suite]
+            if macro != "TEST":
+                used.add(suite)
     for number, name in fixtures:
         if number in dead_lines:
             dead[number] = never
+        elif name in fixture_always:
+            dead[number] = fixture_always[name]
         elif name not in used:
             dead[number] = (f"fixture class {name} is the suite of no live "
                             f"TEST_F, TEST_P or TYPED_TEST")
         else:
             heads.add(number)
+            if name in fixture_may:
+                maybe[number] = fixture_may[name]
     return (_blocks_above(lines, heads, C_COMMENT),
             _reasons_above(lines, dead, C_COMMENT),
             _reasons_above(lines, maybe, C_COMMENT))
@@ -748,6 +921,141 @@ def _ts_branches(text, masked, starts):
     return branches
 
 
+def _ts_shortcircuit_reason(text, masked, call_start):
+    """(why a short-circuit `&&`/`||` guard before `call_start` prevents the
+    case from running, why it leaves it to run time), each None when no
+    guard precedes the call or a literal guard lets it run."""
+    j = call_start - 1
+    while j >= 0 and (masked[j].isspace() or masked[j] == "("):
+        j -= 1
+    if j < 1 or masked[j - 1:j + 1] not in ("&&", "||"):
+        return None, None
+    op = masked[j - 1:j + 1]
+    k = j - 2
+    while k >= 0 and masked[k].isspace():
+        k -= 1
+    lhs_end = k + 1
+    depth = 0
+    while k >= 0:
+        ch = masked[k]
+        if ch in ")]}":
+            depth += 1
+        elif ch in "([{":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and ch in ";,=":
+            break
+        elif depth == 0 and ch == "\n":
+            prev = masked[:k].rstrip()
+            if (masked[k + 1:lhs_end].strip() and
+                    not prev.endswith(("&&", "||", "(", "[", "!", "?"))):
+                break
+        k -= 1
+    lhs = text[k + 1:lhs_end].strip()
+    holds = _ts_literal(lhs)
+    if holds is None and op in lhs:
+        # Chained `a && false` or `a || true` at top level.
+        parts, buf, d, idx = [], [], 0, 0
+        while idx < len(lhs):
+            c = lhs[idx]
+            if c in "([{":
+                d += 1
+            elif c in ")]}":
+                d = max(0, d - 1)
+            if d == 0 and lhs[idx:idx + 2] == op:
+                parts.append("".join(buf))
+                buf = []
+                idx += 2
+                continue
+            buf.append(c)
+            idx += 1
+        parts.append("".join(buf))
+        if op == "&&" and any(_ts_literal(p) is False for p in parts):
+            holds = False
+        elif op == "||" and any(_ts_literal(p) is True for p in parts):
+            holds = True
+    if op == "&&":
+        if holds is False:
+            return f"guarded by `{op}` whose condition is false", None
+        if holds is None:
+            return None, f"guarded by `{op}` decided at run time"
+    else:
+        if holds is True:
+            return f"guarded by `{op}` whose condition is true", None
+        if holds is None:
+            return None, f"guarded by `{op}` decided at run time"
+    return None, None
+
+
+def _ts_body_skip(masked, starts, open_index, close_index):
+    """(why a node:test callback's `<ctx>.skip()` always skips, why it may
+    skip at run time), each None when none appears."""
+    arguments = _split_arguments(masked, open_index + 1, close_index)
+    if len(arguments) < 2:
+        return None, None
+    arg_start, arg_end = arguments[-1]
+    snippet = masked[arg_start:arg_end]
+    cb = TS_ARROW_CB.match(snippet) or TS_FUNC_CB.match(snippet)
+    if not cb:
+        return None, None
+    param = cb.group(1) or (cb.group(2) if cb.lastindex and cb.lastindex >= 2
+                            else None)
+    if not param:
+        return None, None
+    body_start = arg_start + cb.end()
+    skip_pat = re.compile(rf"\b{re.escape(param)}\s*\.\s*skip\s*\(")
+    if body_start < arg_end and masked[body_start] == "{":
+        body_end = _match_paren(masked, body_start)
+        maybe = None
+        for m in skip_pat.finditer(masked, body_start + 1, body_end):
+            # Ignore property access like `other.t.skip(`.
+            pre_idx = m.start() - 1
+            while pre_idx > body_start and masked[pre_idx].isspace():
+                pre_idx -= 1
+            if pre_idx > body_start and masked[pre_idx] == ".":
+                continue
+            line = bisect.bisect_right(starts, m.start())
+            before = masked[body_start + 1:m.start()]
+            if (before.count("{") == before.count("}") and
+                    before.count("(") == before.count(")")):
+                stmt = before[max(before.rfind(c) for c in ";{}") + 1:]
+                non_empty = [ln.strip() for ln in stmt.splitlines()
+                             if ln.strip()]
+                tail = non_empty[-1] if non_empty else ""
+                prev = non_empty[-2] if len(non_empty) >= 2 else ""
+                uncond = (
+                    (not non_empty)
+                    or (len(non_empty) == 1
+                        and tail in ("return", "await", "return await"))
+                    or (tail in ("return", "await", "return await")
+                        and not prev.endswith(("&&", "||", "?", ":", "else"))
+                        and not re.match(r"^(?:if|for|while)\b", prev))
+                    or (stmt.endswith("\n")
+                        and not tail.endswith(("&&", "||", "?", ":", "else"))
+                        and not re.match(r"^(?:if|for|while)\b", tail)))
+                if uncond:
+                    return (f"its body skips unconditionally: {param}.skip() "
+                            f"on line {line}", None)
+            maybe = maybe or f"{param}.skip() on line {line} is conditional"
+        return None, maybe
+    # Expression-bodied arrow: `(t) => t.skip(...)`
+    maybe = None
+    for m in skip_pat.finditer(masked, body_start, arg_end):
+        pre_idx = m.start() - 1
+        while pre_idx >= body_start and masked[pre_idx].isspace():
+            pre_idx -= 1
+        if pre_idx >= body_start and masked[pre_idx] == ".":
+            continue
+        line = bisect.bisect_right(starts, m.start())
+        prefix = masked[body_start:m.start()].strip()
+        if prefix in ("", "void", "await"):
+            return (f"its body skips unconditionally: {param}.skip() on "
+                    f"line {line}", None)
+        maybe = maybe or f"{param}.skip() on line {line} is conditional"
+    return None, maybe
+
+
 def _ts_attachment(text, lines):
     masked = _mask_code(text, cpp=False)
     starts, offset = [], 0
@@ -780,17 +1088,29 @@ def _ts_attachment(text, lines):
                                 f"`if` on line {line}"))
     heads, dead, maybe = set(), {}, {}
     for number, line in enumerate(masked.splitlines(), 1):
-        head = TS_TEST_HEAD.match(line)
+        head = TS_TEST_HEAD.match(line) or TS_SHORTCIRCUIT_HEAD.match(line)
         if not head:
             continue
+        kind = head.group(1)
+        call_start = starts[number - 1] + head.start(1)
         open_index = starts[number - 1] + head.end() - 1
         close_index = _match_paren(masked, open_index)
         why = next((reason for begin, end, _, reason in disabled
                     if begin < open_index <= end), None)
-        why, may = ((why, None) if why else
-                    _ts_options_reason(text, masked, open_index, close_index))
-        may = may or next((reason for begin, end, _, reason in conditional
-                           if begin < open_index <= end), None)
+        sc_why, sc_may = ((None, None) if why else
+                          _ts_shortcircuit_reason(text, masked, call_start))
+        why = why or sc_why
+        opt_why, opt_may = ((None, None) if why else
+                            _ts_options_reason(text, masked, open_index,
+                                               close_index))
+        why = why or opt_why
+        body_why, body_may = (
+            (None, None) if (why or kind == "describe") else
+            _ts_body_skip(masked, starts, open_index, close_index))
+        why = why or body_why
+        may = (sc_may or opt_may or body_may or
+               next((reason for begin, end, _, reason in conditional
+                     if begin < open_index <= end), None))
         if why:
             dead[number] = why
             disabled.append((open_index, close_index, number,
