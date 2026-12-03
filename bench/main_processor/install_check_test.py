@@ -34,8 +34,9 @@ class InstallCheckTest(unittest.TestCase):
             current = os.path.join(prefix, "current")
 
             # The graph check is the subject, not the warm-up (warm_up_test's,
-            # and bundle_test's for every real bundle): without it the check
-            # pays each member's first exec itself, about 2 s on macOS.
+            # and bundle_test's / relocation_bundle_test's for every real
+            # bundle): without it the check pays each member's first exec
+            # itself, about 2 s on macOS.
             def install(bundle, to=prefix):
                 return subprocess.run(
                     ["bash", deploy_script(), "install", bundle,

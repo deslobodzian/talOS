@@ -13,7 +13,7 @@ exports_files([
     "mechanisms/native_wheel.toml",
 ])
 
-# bundle_test only: a Python node importing native wheels (numpy, and the
+# relocation_bundle_test only: a Python node importing native wheels (numpy, and the
 # gtsam and robotpy-wpimath that talOS pins for robot repositories and no
 # other talOS target loads), so relocation_bundle carries wheels' extension
 # modules and the shared libraries they bundle. testonly: no robot bundle
@@ -31,7 +31,7 @@ talos_py_node(
     ],
 )
 
-# bundle_test only: a C++ node whose binary links a shared library
+# relocation_bundle_test only: a C++ node whose binary links a shared library
 # dynamically, so relocation_bundle stages that library in lib/ and the
 # installed node must load it from there (talos_cc_node's rpath); the bench
 # robot's C++ nodes link everything statically. testonly, as native_wheel.

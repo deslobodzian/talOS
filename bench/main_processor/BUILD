@@ -28,7 +28,7 @@ talos_bundle(
     nodes = ["//talOS/bridge:hardware_node"] + PY_NODES,
 )
 
-# bundle_test only: a config reaching its files through `include`,
+# relocation_bundle_test only: a config reaching its files through `include`,
 # parent-directory `defaults`, a custom `path` and an entry `node`.
 talos_bundle(
     name = "relocation_bundle",
@@ -40,7 +40,7 @@ talos_bundle(
 
 # relocation_bundle's config, described and linted like every robot
 # config's: a graph error in it would otherwise surface only as an install
-# failure inside bundle_test.
+# failure inside relocation_bundle_test.
 talos_graph_test(
     name = "relocation_graph_test",
     config = "//bench/main_processor/bundle_testdata:robot.toml",
@@ -81,10 +81,10 @@ cc_binary(
     linkshared = True,
 )
 
-# The deploy.sh that bundle_test, install_check_test and warm_up_test
-# install with.
+# The deploy.sh that bundle_test, relocation_bundle_test, install_check_test
+# and warm_up_test install with.
 #
-# Each of the three carries "cpu:7", more than half of a 12-CPU Mac mini or
+# Each of the four carries "cpu:7", more than half of a 12-CPU Mac mini or
 # an 8-core workstation (a smaller host runs it when it has no other test):
 # Bazel then never runs two of them at once, nor much else beside one.
 # Every install copies a bundle as new files, and macOS charges each new
@@ -99,10 +99,20 @@ py_library(
     deps = ["@rules_python//python/runfiles"],
 )
 
-# Over 5 s: three real installs, each paying deploy.sh's warm-up and graph
-# check for every member (on macOS, a new file's first exec and native
-# library load: about 27 s there, docs/DEPLOYMENT.md "Warm-up"; 5.4-12.2 s on
-# Linux CI); integration lane.
+py_library(
+    name = "bundle_test_support",
+    testonly = True,
+    srcs = ["bundle_test_support.py"],
+    deps = [
+        ":deploy_test_support",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# Over 5 s: two real installs (bench_bundle and bench_py_bundle), each paying
+# deploy.sh's warm-up and graph check for every member, plus Studio HTTP
+# serving (relocation_bundle is tested in relocation_bundle_test); integration
+# lane.
 py_test(
     name = "bundle_test",
     size = "small",
@@ -111,7 +121,6 @@ py_test(
         ":bench_bundle",
         ":bench_py_bundle",
         ":bundle_test_stop_timeout",
-        ":relocation_bundle",
     ],
     legacy_create_init = False,
     # Launches Python nodes; ctypes cannot load sanitizer runtimes in Python.
@@ -122,9 +131,30 @@ py_test(
         "no_tsan",
     ],
     deps = [
+        ":bundle_test_support",
         ":deploy_test_support",
         "@rules_python//python/runfiles",
     ],
+)
+
+# Over 5 s: real install of relocation_bundle, paying deploy.sh's warm-up and
+# graph check (on macOS, 59 native libraries' first exec/load,
+# docs/DEPLOYMENT.md "Warm-up"), plus native-wheel and staged-lib/ load
+# checks; integration lane.
+py_test(
+    name = "relocation_bundle_test",
+    size = "small",
+    srcs = ["relocation_bundle_test.py"],
+    data = [":relocation_bundle"],
+    legacy_create_init = False,
+    # Launches Python nodes; ctypes cannot load sanitizer runtimes in Python.
+    tags = [
+        "cpu:7",
+        "integration",
+        "no_asan",
+        "no_tsan",
+    ],
+    deps = [":bundle_test_support"],
 )
 
 # Over 5 s: three real installs of bench_bundle, each paying deploy.sh's

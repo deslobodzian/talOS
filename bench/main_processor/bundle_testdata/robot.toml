@@ -1,4 +1,4 @@
-# Bundle relocation case for //bench/main_processor:bundle_test: a config one
+# Bundle relocation case for //bench/main_processor:relocation_bundle_test: a config one
 # directory away from the bench config it builds on, using every way a config
 # reaches another file, plus a Python node importing a native wheel and a C++
 # node linking a shared library. Not a robot configuration.

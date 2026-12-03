@@ -1,4 +1,4 @@
-"""NativeWheel: //bench/main_processor:bundle_test's Python node that
+"""NativeWheel: //bench/main_processor:relocation_bundle_test's Python node that
 imports third-party native wheels from @pypi, so the installed bundle
 carries wheels' extension modules and the shared libraries they bundle or
 depend on: numpy; gtsam; and robotpy-wpimath with its robotpy-native

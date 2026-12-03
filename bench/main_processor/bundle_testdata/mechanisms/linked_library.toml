@@ -1,4 +1,4 @@
-# //bench/main_processor:bundle_test's C++ node that links a shared library
+# //bench/main_processor:relocation_bundle_test's C++ node that links a shared library
 # (../linked_library.cc). No devices.
 [subsystem]
 name = "linked_library"
