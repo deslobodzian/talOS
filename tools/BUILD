@@ -257,10 +257,15 @@ py_library(
     srcs = ["sharded_test_loader.py"],
 )
 
-# ./sim.sh --config: which file a path names, and its refusals (missing,
-# outside the repository, ambiguous, stale manifest), with a stub bazel and
-# resolver so nothing builds or starts. Sharded across 4 actions to stay well
-# under the fast lane's 5 s budget on CI.
+# ./sim.sh on a stub bazel, resolver, gradlew and launcher so nothing real
+# builds or starts: --config path resolution and refusals (missing, outside the
+# repository, ambiguous, stale manifest, resolver errors), failed-build
+# diagnostics, WPILib pre-/post-build session-lock checks (including stale
+# pre-build launcher fallback), CLI flags (--duration-s, --http-port default
+# from [studio] http_port, --mode-schedule, --joystick-schedule, --gateway-arg,
+# default log dir), stop signals during the WPILib wait, clean launcher exit
+# skipping teardown sleep, and Studio wait early exit. Sharded across 4 actions
+# to stay well under the fast lane's 5 s budget on CI.
 py_test(
     name = "sim_sh_test",
     size = "small",
