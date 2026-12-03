@@ -340,6 +340,17 @@ descendants() {
 
 CLEANED=0
 cleanup() {
+  # Only sim.sh's own process cleans up. bash 5.3.0 to 5.3.11 can run this
+  # in a just-forked child (such as the `sleep 0.5 &` below) that a SIGTERM
+  # reaches before it has reset the copied traps; that copy would signal the
+  # launcher and then `wait` forever on a process that is not its child,
+  # leaving sim.sh blocked in `wait "$SLEEP_PID"` with INT and TERM ignored.
+  # Returning here lets the copy die of its signal. bash 3.2 (macOS's
+  # /bin/bash) has no BASHPID, and an environment variable of that name is an
+  # ordinary one there, so the check is skipped on bash before 4.
+  if [ "${BASH_VERSINFO[0]}" -ge 4 ] && [ "$BASHPID" != "$$" ]; then
+    return
+  fi
   [ "$CLEANED" = "1" ] && return
   CLEANED=1
   # A further SIGINT or SIGTERM (a second Ctrl-C, or GNU timeout's signal to

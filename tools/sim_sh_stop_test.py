@@ -7,7 +7,9 @@ Each runs sim.sh in sim_sh_test_support's scratch workspace, on stub
 processes that take real time (the integration lane, docs/TESTING.md §9).
 """
 
+import faulthandler
 import os
+import select
 import shlex
 import signal
 import subprocess
@@ -16,6 +18,9 @@ import time
 import unittest
 
 from tools.sim_sh_test_support import CONFIG, SimShTestCase, put
+
+# A Bazel timeout sends SIGTERM before SIGKILL: print where the test was.
+faulthandler.register(signal.SIGTERM, chain=True)
 
 
 # The shell sim.sh's stop is tested under. macOS's own bash is 3.2, which is
@@ -26,35 +31,120 @@ from tools.sim_sh_test_support import CONFIG, SimShTestCase, put
 STOP_BASH = "/bin/bash" if sys.platform == "darwin" else "bash"
 
 
-def signal_at_output(proc, marker, signum):
-    """Sends `signum` to `proc` the moment `marker` appears on its stdout.
+class _Deadline(Exception):
+    pass
 
-    Returns (the output read so far, whether the marker appeared before
-    stdout ended). It spins on a non-blocking read rather than sleeping in
-    one, so the signal follows the write of `marker` by microseconds: it
-    arrives while the script is between that write and its next command.
-    """
-    fd = proc.stdout.fileno()
-    os.set_blocking(fd, False)
-    seen = b""
+
+def _raise_deadline(signum, frame):
+    raise _Deadline()
+
+
+def group_listing(pgid):
+    """The live processes of process group `pgid`, one `ps` row each."""
     try:
-        while marker not in seen:
-            try:
-                chunk = os.read(fd, 4096)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                return seen.decode(errors="replace"), False
-            seen += chunk
-        # Not Popen.send_signal: it polls the child first, a system call
-        # the script would run on through.
-        os.kill(proc.pid, signum)
-    finally:
-        os.set_blocking(fd, True)
-    return seen.decode(errors="replace"), True
+        ps = subprocess.run(
+            ["ps", "-A", "-o", "pid,ppid,pgid,stat,args"],
+            capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"(ps failed: {e})"
+    rows = ps.stdout.splitlines()
+    alive = [r for r in rows[1:]
+             if len(r.split()) > 2 and r.split()[2] == str(pgid)]
+    return "\n".join(rows[:1] + alive)
+
+
+def kill_group(proc):
+    """SIGKILLs `proc`'s process group (it leads its own session) and reaps
+    `proc`."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            pipe.close()
 
 
 class SimShStopTest(SimShTestCase):
+    def _start(self, args, env, stderr=subprocess.STDOUT):
+        """sim.sh in its own session, as GNU timeout (without --foreground)
+        puts it in its own process group: a group signal reaches sim.sh and
+        what it started, and a hung case kills them all."""
+        proc = subprocess.Popen(
+            args, cwd=self.root, env=env, stdout=subprocess.PIPE,
+            stderr=stderr, text=True, start_new_session=True)
+        self.addCleanup(kill_group, proc)
+        return proc
+
+    def _read_until(self, proc, marker, deadline_s, signum=None, before=""):
+        """Reads `proc`'s stdout until `marker` appears and returns what it
+        read; fails, with the output (after `before`, what was read earlier)
+        and what was still running, if stdout ends first or `deadline_s`
+        passes.
+
+        With `signum`, sends it to `proc` the moment `marker` appears: the
+        read wakes as soon as the marker is written, so the signal follows it
+        by microseconds and arrives while the script is between that write
+        and its next command. The deadline is an interval timer, not a
+        polled clock.
+        """
+        fd = proc.stdout.fileno()
+        seen = b""
+        why = f"{deadline_s} s passed"
+        previous = signal.signal(signal.SIGALRM, _raise_deadline)
+        signal.setitimer(signal.ITIMER_REAL, deadline_s)
+        try:
+            while marker not in seen:
+                select.select([fd], [], [], None)
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    why = "sim.sh's output ended"
+                    break
+                seen += chunk
+            if marker in seen and signum is not None:
+                # Before the timer is cleared, so nothing lies between the
+                # read and the signal. Not Popen.send_signal: it polls the
+                # child first, a system call the script would run on through.
+                os.kill(proc.pid, signum)
+                signum = None
+        except _Deadline:
+            pass
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        if marker in seen and signum is not None:
+            # The deadline fell between the read and the signal above.
+            os.kill(proc.pid, signum)
+        text = seen.decode(errors="replace")
+        if marker not in seen:
+            self.fail(f"{why} before {marker.decode()!r}:\n{before}{text}\n"
+                      f"still running:\n{group_listing(proc.pid)}")
+        return text
+
+    def _finish(self, proc, timeout_s, why, seen=""):
+        """The rest of `proc`'s output once it exits within `timeout_s`;
+        otherwise fails with `why`, the output and what was still running,
+        after killing the group."""
+        try:
+            return proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            listing = group_listing(proc.pid)
+            kill_group(proc)
+            try:
+                out, err = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired as e:
+                out, err = e.output, e.stderr
+            if isinstance(out, bytes):
+                out = out.decode(errors="replace")
+            if isinstance(err, bytes):
+                err = err.decode(errors="replace")
+            self.fail(f"{why}:\n{seen}{out or ''}{err or ''}\n"
+                      f"still running:\n{listing}")
+
     # REQ-DEV-05, REQ-OPS-03, REQ-OPS-06, REQ-OPS-08
     def test_sigterm_allows_launcher_its_full_stop_time(self):
         # The launcher's orderly stop gives hardware_node kBridgeStopTimeout
@@ -97,26 +187,14 @@ class SimShStopTest(SimShTestCase):
             0o755)
         log_root = os.path.join(self.tmp, "sim_logs_graceful")
         env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
-        proc = subprocess.Popen(
+        proc = self._start(
             [STOP_BASH, self.sim, "--config", CONFIG, "--sim-gateway",
-             "--no-studio"],
-            cwd=self.root, env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True)
-        try:
-            seen, running = signal_at_output(
-                proc, b"running. Ctrl-C stops everything.", signal.SIGTERM)
-            if not running:
-                self.fail(f"sim.sh exited before running: {seen}")
-            rest, _ = proc.communicate(timeout=10)
-            out = seen + (rest or "")
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            self.fail("sim.sh did not exit after SIGTERM")
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+             "--no-studio"], env)
+        seen = self._read_until(
+            proc, b"running. Ctrl-C stops everything.", 10, signal.SIGTERM)
+        rest, _ = self._finish(proc, 10, "sim.sh did not exit after SIGTERM",
+                               seen)
+        out = seen + (rest or "")
         self.assertEqual(proc.returncode, 143, out)
         self.assertTrue(
             os.path.exists(clean_marker),
@@ -161,42 +239,22 @@ class SimShStopTest(SimShTestCase):
             0o755)
         log_root = os.path.join(self.tmp, f"sim_logs_twice_{first.name}")
         env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
-        # Its own process group, as GNU timeout (without --foreground) puts
-        # it in: the group signal below reaches sim.sh and its launcher.
-        proc = subprocess.Popen(
+        # Its own process group (_start): the group signal below reaches
+        # sim.sh and its launcher.
+        proc = self._start(
             [STOP_BASH, self.sim, "--config", CONFIG, "--sim-gateway",
-             "--no-studio"],
-            cwd=self.root, env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, start_new_session=True)
+             "--no-studio"], env)
         self.addCleanup(put, release, "")
-        seen = []
-        try:
-            for line in proc.stdout:
-                seen.append(line)
-                if "running. Ctrl-C stops everything." in line:
-                    break
-            else:
-                self.fail(f"sim.sh exited before running: {''.join(seen)}")
-            proc.send_signal(first)
-            for line in proc.stdout:
-                seen.append(line)
-                if "sim.sh: shutting down" in line:
-                    break
-            else:
-                self.fail(f"sim.sh printed no cleanup line: {''.join(seen)}")
-            # sim.sh is in its cleanup and its launcher is still ending.
-            second(proc.pid)
-            put(release, "")
-            rest, _ = proc.communicate(timeout=10)
-            out = "".join(seen) + (rest or "")
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            self.fail("sim.sh did not exit after its launcher did")
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+        seen = self._read_until(
+            proc, b"running. Ctrl-C stops everything.", 10, first)
+        seen += self._read_until(proc, b"sim.sh: shutting down", 10,
+                                 before=seen)
+        # sim.sh is in its cleanup and its launcher is still ending.
+        second(proc.pid)
+        put(release, "")
+        rest, _ = self._finish(
+            proc, 10, "sim.sh did not exit after its launcher did", seen)
+        out = seen + (rest or "")
         self.assertEqual(proc.returncode, expected_rc, out)
         self.assertIn("sim.sh: session logs in", out)
         self.assertTrue(os.path.exists(exited), out)
@@ -238,16 +296,16 @@ class SimShStopTest(SimShTestCase):
             0o755)
         log_root = os.path.join(self.tmp, "sim_logs_rio_early")
         env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
-        proc = subprocess.run(
+        proc = self._start(
             ["bash", self.sim, "--config", CONFIG, "--headless", "--no-studio"],
-            cwd=self.root, env=env, capture_output=True, text=True,
-            timeout=45)  # bounds a hang only
+            env, stderr=subprocess.PIPE)
+        # 45 s bounds a hang only.
+        stdout, stderr = self._finish(proc, 45, "sim.sh did not exit")
         left = time.time()
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertLess(left - os.path.getmtime(exited), 5,
-                        proc.stdout + proc.stderr)
-        self.assertIn("JAVA_HOME is not set", proc.stderr)
-        self.assertIn("exited before starting", proc.stderr)
+        self.assertEqual(proc.returncode, 1, stdout + stderr)
+        self.assertLess(left - os.path.getmtime(exited), 5, stdout + stderr)
+        self.assertIn("JAVA_HOME is not set", stderr)
+        self.assertIn("exited before starting", stderr)
 
 
 if __name__ == "__main__":
