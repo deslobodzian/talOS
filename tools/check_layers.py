@@ -151,20 +151,27 @@ It also refuses a reach through an object rather than a talos name
   `__self__`, `__subclasses__`, ...: PYTHON_REFLECTION_ATTRS), or assigns
   `__class__`; `__class__`, `__mro__` and `__module__` give only a class or
   a module's name, so they pass;
-- a private field (`_name`) of an object the file may not have made: a
-  talos object, a parameter, an exception, `super()`, a value a call may
-  have stored in a container or another argument, a same-file function's
-  result, an attribute of any object the file gives such a value, or a
-  `self`/`cls` that is not a method's own receiver (a lambda's, a module
-  function's, a staticmethod's) or belongs to a class extending a talos
-  class (directly or through the file's classes); such a subclass may use
-  only private names it assigns itself and talos does not (talos'
-  private names: talos_private_names). A comprehension, lambda, decorator,
-  walrus, `match` capture or keyword pattern, `with`, `for` or unpacking
-  passes the value on and is followed (a least fixpoint over the file);
-- a computed `getattr` on such an object, unless the name iterates a talos
-  message type's `fields`, and a `str.format`/`format_map` whose format
-  string is not a literal or has a field reading `._name`;
+- a private field (`_name`) that matches a talos private name
+  (`talos_private_names`; any private name when that set is unavailable) of
+  an object the file may not have made: a talos object, a parameter, an
+  exception, `super()`, a value a call may have stored in a container or
+  another argument, a same-file function's result, an attribute of any
+  object the file gives such a value, or a `self`/`cls` that is not a
+  method's own receiver (a lambda's, a module function's, a staticmethod's)
+  or belongs to a class extending a talos class (directly or through the
+  file's classes); such a subclass may use only private names it assigns
+  itself and talos does not. A private name not used by talos on an object
+  that is not a talos module (`other._x`) passes, while any private
+  attribute on a talos module/class or any talos private name on a foreign
+  object still fails. A comprehension, lambda, decorator, walrus, `match`
+  capture or keyword pattern, `with`, `for` or unpacking passes the value on
+  and is followed (a least fixpoint over the file);
+- a computed `getattr` on such an object (or on a talos module), unless the
+  name iterates a talos message type's `fields` or a literal tuple of
+  strings (directly or through an unmutated constant tuple binding, with
+  every element judged by the same attribute rules), and a
+  `str.format`/`format_map` whose format string is not a literal or has a
+  field reading `._name`;
 - `eval`, `exec`, `compile`, `globals`, `locals`, `vars`, `__builtins__`,
   `__loader__`, `__spec__`; `getattr` and its kin, `__import__`,
   `importlib.import_module` and `operator.attrgetter`/`methodcaller` other
@@ -3795,6 +3802,204 @@ def c_abi_symbols(files, read):
         return frozenset()
 
 
+def _literal_string_tuple_names(tree, parents, expr):
+    """When `expr` is a name proven to iterate only literal tuples of strings
+    (directly or through an unmutated constant tuple binding) with no other
+    binding, parameter shadowing, or global/nonlocal mutation in its scope,
+    returns the tuple of those string names; otherwise None."""
+    if not isinstance(expr, ast.Name):
+        return None
+    target_name = expr.id
+
+    mutated_scope_names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            mutated_scope_names.update(node.names)
+
+    def _scope_params(scope):
+        if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                  ast.Lambda)):
+            return set()
+        args = scope.args
+        return {a.arg for a in (args.posonlyargs + args.args + args.kwonlyargs +
+                                [a for a in (args.vararg, args.kwarg) if a])}
+
+    def _iter_scope_nodes(scope):
+        stack = list(ast.iter_child_nodes(scope))
+        while stack:
+            node = stack.pop()
+            yield node
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.Lambda, ast.ClassDef)):
+                continue
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp,
+                                 ast.GeneratorExp)):
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.NamedExpr):
+                        yield sub
+                continue
+            stack.extend(ast.iter_child_nodes(node))
+
+    def _bound_names(target):
+        return {sub.id for sub in ast.walk(target) if isinstance(sub, ast.Name)}
+
+    def _tuple_strings(node, scope_chain, seen=frozenset()):
+        if isinstance(node, ast.Tuple):
+            if all(isinstance(el, ast.Constant) and isinstance(el.value, str)
+                   for el in node.elts):
+                return tuple(el.value for el in node.elts)
+            return None
+        if not isinstance(node, ast.Name) or node.id in seen:
+            return None
+        name = node.id
+        if name in mutated_scope_names:
+            return None
+        for scope in scope_chain:
+            if name in _scope_params(scope):
+                return None
+            rhs_list = []
+            has_other = False
+            for st in _iter_scope_nodes(scope):
+                if isinstance(st, ast.Assign):
+                    matching = [t for t in st.targets
+                                if name in _bound_names(t)]
+                    if matching:
+                        if all(isinstance(t, ast.Name) and t.id == name
+                               for t in matching):
+                            rhs_list.append(st.value)
+                        else:
+                            has_other = True
+                elif isinstance(st, ast.AnnAssign):
+                    if name in _bound_names(st.target):
+                        if (isinstance(st.target, ast.Name) and
+                                st.target.id == name and
+                                st.value is not None):
+                            rhs_list.append(st.value)
+                        else:
+                            has_other = True
+                elif isinstance(st, (ast.AugAssign, ast.NamedExpr)):
+                    if name in _bound_names(st.target):
+                        has_other = True
+                elif isinstance(st, (ast.For, ast.AsyncFor)):
+                    if name in _bound_names(st.target):
+                        has_other = True
+                elif isinstance(st, ast.withitem) and st.optional_vars:
+                    if name in _bound_names(st.optional_vars):
+                        has_other = True
+                elif isinstance(st, ast.ExceptHandler) and st.name == name:
+                    has_other = True
+                elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                     ast.ClassDef)) and st.name == name:
+                    has_other = True
+                elif isinstance(st, (ast.Import, ast.ImportFrom)):
+                    if any((a.asname or a.name.split(".")[0]) == name
+                           for a in st.names):
+                        has_other = True
+                elif isinstance(st, ast.Match):
+                    for case in st.cases:
+                        for sub in ast.walk(case.pattern):
+                            if getattr(sub, "name", None) == name or (
+                                    getattr(sub, "rest", None) == name):
+                                has_other = True
+            if has_other:
+                return None
+            if rhs_list:
+                out = []
+                for rhs in rhs_list:
+                    resolved = _tuple_strings(rhs, scope_chain, seen | {name})
+                    if resolved is None:
+                        return None
+                    out.extend(resolved)
+                return tuple(out)
+        return None
+
+    scope_chain = []
+    cur = expr
+    enclosing_comp = None
+    while cur in parents:
+        cur = parents[cur]
+        if (enclosing_comp is None and
+                isinstance(cur, (ast.ListComp, ast.SetComp, ast.DictComp,
+                                 ast.GeneratorExp))):
+            if any(target_name in _bound_names(g.target)
+                   for g in cur.generators):
+                enclosing_comp = cur
+        elif isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef,
+                              ast.Lambda, ast.ClassDef, ast.Module)):
+            scope_chain.append(cur)
+    if not scope_chain or scope_chain[-1] is not tree:
+        scope_chain.append(tree)
+
+    if enclosing_comp is not None:
+        if any(isinstance(sub, ast.NamedExpr) and
+               target_name in _bound_names(sub.target)
+               for sub in ast.walk(enclosing_comp)):
+            return None
+        out = []
+        for g in enclosing_comp.generators:
+            if target_name not in _bound_names(g.target):
+                continue
+            if not (isinstance(g.target, ast.Name) and
+                    g.target.id == target_name):
+                return None
+            resolved = _tuple_strings(g.iter, scope_chain)
+            if resolved is None:
+                return None
+            out.extend(resolved)
+        return tuple(out)
+
+    if target_name in mutated_scope_names:
+        return None
+    for idx, scope in enumerate(scope_chain):
+        if target_name in _scope_params(scope):
+            return None
+        iters = []
+        has_other = False
+        for st in _iter_scope_nodes(scope):
+            if isinstance(st, (ast.For, ast.AsyncFor)):
+                if target_name in _bound_names(st.target):
+                    if (isinstance(st.target, ast.Name) and
+                            st.target.id == target_name):
+                        iters.append(st.iter)
+                    else:
+                        has_other = True
+            elif isinstance(st, ast.Assign):
+                if any(target_name in _bound_names(t) for t in st.targets):
+                    has_other = True
+            elif isinstance(st, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+                if target_name in _bound_names(st.target):
+                    has_other = True
+            elif isinstance(st, ast.withitem) and st.optional_vars:
+                if target_name in _bound_names(st.optional_vars):
+                    has_other = True
+            elif isinstance(st, ast.ExceptHandler) and st.name == target_name:
+                has_other = True
+            elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef)) and st.name == target_name:
+                has_other = True
+            elif isinstance(st, (ast.Import, ast.ImportFrom)):
+                if any((a.asname or a.name.split(".")[0]) == target_name
+                       for a in st.names):
+                    has_other = True
+            elif isinstance(st, ast.Match):
+                for case in st.cases:
+                    for sub in ast.walk(case.pattern):
+                        if getattr(sub, "name", None) == target_name or (
+                                getattr(sub, "rest", None) == target_name):
+                            has_other = True
+        if has_other:
+            return None
+        if iters:
+            out = []
+            for it in iters:
+                resolved = _tuple_strings(it, scope_chain[idx:])
+                if resolved is None:
+                    return None
+                out.extend(resolved)
+            return tuple(out)
+    return None
+
+
 def scan_python_text(path, text, api, symbols=frozenset(), talos_names=None):
     """RULES.md 2 / 7 violations in a robot Python file: a reach past the
     public `talos` API into a private name (a leading underscore, or a
@@ -3847,6 +4052,10 @@ def scan_python_text(path, text, api, symbols=frozenset(), talos_names=None):
         return module
 
     # Every name bound to a talos module, wherever it is bound.
+    parents = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
     bound = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -3911,10 +4120,24 @@ def scan_python_text(path, text, api, symbols=frozenset(), talos_names=None):
                 if isinstance(name, ast.Constant) and isinstance(
                         name.value, str):
                     resolve(node, bound[node.args[0].id], [name.value])
+                    if node.func.id in ("setattr", "delattr"):
+                        refuse(node, f"{node.func.id}() assigns or deletes "
+                                     f"`{name.value}` on a talos module or "
+                                     f"class, which changes what talos runs")
                 else:
-                    refuse(node, f"{node.func.id}() on a talos module with a "
-                                 f"computed name cannot be checked (fail "
-                                 f"closed)")
+                    names = _literal_string_tuple_names(tree, parents, name)
+                    if names is not None:
+                        for attr_name in names:
+                            resolve(node, bound[node.args[0].id], [attr_name])
+                        if node.func.id in ("setattr", "delattr"):
+                            refuse(node, f"{node.func.id}() assigns or deletes "
+                                         f"attributes on a talos module or "
+                                         f"class, which changes what talos "
+                                         f"runs")
+                    else:
+                        refuse(node, f"{node.func.id}() on a talos module with a "
+                                     f"computed name cannot be checked (fail "
+                                     f"closed)")
             elif node.func.id in ("vars", "dir") and node.args and (
                     isinstance(node.args[0], ast.Name) and
                     node.args[0].id in bound):
@@ -4144,7 +4367,7 @@ def _scan_python_objects(path, tree, bound, talos_names=None,
     # on any object or in a class body.
     params, values, self_values, modules = set(), {}, {}, {}
     functions, classes, matches, stashed = {}, {}, [], {}
-    attributes = {}
+    attributes, imported_non_talos = {}, set()
     star_talos = False
 
     for node in ast.walk(tree):
@@ -4163,14 +4386,22 @@ def _scan_python_objects(path, tree, bound, talos_names=None,
             for alias in node.names:
                 name = alias.asname or alias.name.split(".")[0]
                 modules[name] = alias.name if alias.asname else name
-        elif isinstance(node, ast.ImportFrom) and node.level == 0:
-            for alias in node.names:
-                if alias.name == "*" and (node.module or "").split(
-                        ".")[0] == "talos":
-                    star_talos = True
-                elif node.module in REFLECTIVE_MODULE_MEMBERS:
-                    modules[alias.asname or alias.name] = (
-                        f"{node.module}.{alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0:
+                for alias in node.names:
+                    if alias.name == "*" and (node.module or "").split(
+                            ".")[0] == "talos":
+                        star_talos = True
+                    elif node.module in REFLECTIVE_MODULE_MEMBERS:
+                        modules[alias.asname or alias.name] = (
+                            f"{node.module}.{alias.name}")
+                    elif ((node.module or "").split(".")[0] != "talos" and
+                          alias.name != "*"):
+                        imported_non_talos.add(alias.asname or alias.name)
+            else:
+                for alias in node.names:
+                    if alias.name != "*":
+                        imported_non_talos.add(alias.asname or alias.name)
         elif isinstance(node, ast.ExceptHandler) and node.name:
             # The exception, with its traceback, is not the file's.
             values.setdefault(node.name, []).append(None)
@@ -4300,8 +4531,9 @@ def _scan_python_objects(path, tree, bound, talos_names=None,
                      cls.decorator_list)
             sources.setdefault(("class", name), []).extend(bases)
             sources.setdefault(("name", name), []).extend(bases)
-    known = set(values) | set(functions) | set(classes) | set(modules) | {
-        key[1] for key in stashed if key[0] == "name"}
+    known = (set(values) | set(functions) | set(classes) | set(modules) |
+             imported_non_talos | {
+                 key[1] for key in stashed if key[0] == "name"})
 
     def may_be_foreign(expr, tainted):
         """Whether `expr` may be an object this file did not make, given the
@@ -4533,7 +4765,7 @@ def _scan_python_objects(path, tree, bound, talos_names=None,
             return
         if isinstance(receiver, ast.Name) and receiver.id in bound:
             return
-        if foreign(receiver):
+        if foreign(receiver) and (talos_names is None or name in talos_names):
             refuse(node, f"reaches `{name}` of an object this file did not "
                          f"make (a talos object, a parameter or one it "
                          f"stores): robot Python uses only the public talos "
@@ -4688,6 +4920,14 @@ def _scan_python_objects(path, tree, bound, talos_names=None,
                                     store=name in ("setattr", "delattr"))
                 elif message_fields(node.args[1]):
                     pass
+                elif (tuple_names := _literal_string_tuple_names(
+                        tree, parents, node.args[1])) is not None:
+                    if not (isinstance(receiver, ast.Name) and
+                            receiver.id in bound):
+                        for attr_name in tuple_names:
+                            judge_attribute(
+                                node, receiver, attr_name,
+                                store=name in ("setattr", "delattr"))
                 elif (isinstance(receiver, ast.Name) and
                       receiver.id in bound):
                     pass  # scan_python_text's first pass refuses it
