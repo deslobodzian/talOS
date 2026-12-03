@@ -147,6 +147,8 @@ bus = "rio"
 can_id = 2
 )";
 
+  static_assert(kBridgeStopTimeout < std::chrono::seconds{1},
+                "the slow stub must outlast the bridge stop deadline");
   const std::string hardware_stub = config + ".hardware.sh";
   introspect::Description hardware;
   hardware.name = "hardware_node";
@@ -162,8 +164,11 @@ can_id = 2
          << "done\n"
          // Alive until the session stops it: an exited stub restarts, and a
          // stop that lands before its exec makes the session status nonzero.
-         << "trap 'exit 0' INT TERM\n"
-         << "while :; do sleep 0.05; done\n";
+         // Sleeps past kBridgeStopTimeout on stop to prove the test verdict
+         // does not depend on how soon the stub acts on its stop signal.
+         << "trap 'sleep 1; exit 0' INT TERM\n"
+         << "while :; do sleep 86400 </dev/null >/dev/null 2>&1 & "
+            "_sleep_pid=$!; wait $_sleep_pid; done\n";
   talos::launcher::testing::WriteWarmStub(hardware_stub, script.str(), 0700);
 
   LauncherOptions options;
@@ -175,11 +180,23 @@ can_id = 2
   // step depends on how fast this build starts a node (sanitizers are slow).
   options.duration_s = 60;
   options.describe_timeout_ms = 4000;
+  // The hardware_node stub never claims a registry row; heartbeat grace is
+  // tested in supervision_test, not here.
+  options.heartbeat_startup_grace_ms = 60000;
   options.binary_overrides["//talOS/bridge:hardware_node"] = hardware_stub;
   options.binary_overrides["//talOS/launcher:continuity_source"] =
       Runfile("TALOS_SOURCE_NODE");
   options.binary_overrides["//talOS/launcher:continuity_sink"] =
       Runfile("TALOS_SINK_NODE");
+  // Drive supervision on a virtual clock that advances only while waiting for
+  // continuity_source's restart backoff, then stays frozen so no stop deadline
+  // can turn a slow hardware_node stub into stop_timeout.
+  std::atomic<std::int64_t> virtual_ms{0};
+  options.supervision_clock = [&virtual_ms] {
+    return SupervisionTime{
+        std::chrono::hours{1} +
+        std::chrono::milliseconds{virtual_ms.load(std::memory_order_acquire)}};
+  };
 
   int status = -1;
   std::atomic<bool> ended{false};
@@ -189,9 +206,14 @@ can_id = 2
   }};
 
   // The restart's clean exit: its log is complete.
+  const std::string first_log = out_dir + "/1/continuity_source.tlog";
   const std::string restart_log =
       out_dir + "/1/continuity_source.restart1.tlog";
   while (!LogFinished(restart_log) && !ended) {
+    if (std::filesystem::exists(first_log) &&
+        !std::filesystem::exists(restart_log)) {
+      virtual_ms.fetch_add(50, std::memory_order_acq_rel);
+    }
     std::this_thread::sleep_for(20ms);
   }
   if (!LogFinished(restart_log)) {
