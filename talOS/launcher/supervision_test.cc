@@ -3388,6 +3388,7 @@ TEST(Supervision, SessionEndFeedsTheServiceWatchdogUntilTheFinalManifest) {
       options.output_dir + "/" + std::to_string(options.session_id);
   const std::string log = NodeLogPath(session, "alpha", 0);
   std::vector<std::string> pipes;
+  pipes.reserve(kSegments + 1);
   for (int k = 0; k < kSegments; ++k)
     pipes.push_back(session + "/alpha.segment" + std::to_string(k) + ".tlog");
   pipes.push_back(log);  // made last: the others wait for it
