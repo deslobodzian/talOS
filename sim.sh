@@ -338,26 +338,42 @@ descendants() {
   is_alive "$1" && echo "$1"
 }
 
-CLEANED=0
-cleanup() {
-  # Only sim.sh's own process cleans up. bash 5.3.0 to 5.3.11 can run this
-  # in a just-forked child (such as the `sleep 0.5 &` below) that a SIGTERM
-  # reaches before it has reset the copied traps; that copy would signal the
-  # launcher and then `wait` forever on a process that is not its child,
-  # leaving sim.sh blocked in `wait "$SLEEP_PID"` with INT and TERM ignored.
-  # Returning here lets the copy die of its signal. bash 3.2 (macOS's
-  # /bin/bash) has no BASHPID, and an environment variable of that name is an
-  # ordinary one there, so the check is skipped on bash before 4.
+# A stop signal (SIGINT, SIGTERM) does nothing in sim.sh but record the
+# status to exit with; the first one decides it. sim.sh acts on it at its
+# next stop point (`[ -z "$STOP" ] || exit`: when the current wait, build or
+# step returns), and its EXIT trap then tears down once and exits with
+# $STOP. A just-forked copy of sim.sh that the signal reaches before it has
+# reset its traps dies of it (bash 5.2 and later; see the trap order
+# below), loses it (a `( ... )` subshell's copy on bash 5.2 to 5.3.11), or
+# runs the handler (bash 3.2 to 5.1, and bash 3.2's command substitutions
+# running a pending trap), which only sets that copy's own $STOP.
+STOP=""
+teardown() {
+  # Absorbs bash's deferred job wait: entered while a fork is still being
+  # made (in a just-forked copy, say), bash 5.2 and 5.3 can replace the
+  # status of the first command run here with 127 ("wait_for: No record of
+  # process N"), which would turn the check below into a fall-through.
+  :
+  # On bash 4 and later only sim.sh's own process tears down. A just-forked
+  # child (such as the `sleep 0.5 &` below) that a signal sim.sh does not
+  # trap (SIGHUP) reaches before it has reset the copied traps runs this
+  # EXIT trap on bash before 5.3.12; it returns here, and the copy then
+  # ends, of its signal or, when it inherited a set $STOP, by the trap's
+  # `exit "$STOP"`, without signalling the launcher or waiting on what it
+  # did not start. bash 3.2 (macOS's /bin/bash) has no BASHPID, and an
+  # environment variable of that name is an ordinary one there, so the
+  # check is skipped on bash before 4, where such a copy tears down too.
   if [ "${BASH_VERSINFO[0]}" -ge 4 ] && [ "$BASHPID" != "$$" ]; then
     return
   fi
-  [ "$CLEANED" = "1" ] && return
-  CLEANED=1
-  # A further SIGINT or SIGTERM (a second Ctrl-C, or GNU timeout's signal to
-  # the whole process group after its first to sim.sh) is ignored from here,
-  # so sim.sh always stops its launcher and returns only once it has ended
-  # its session. What cleanup starts inherits the ignore; nothing it starts
-  # needs a signal to end.
+  # Once: the EXIT trap is removed here. A further SIGINT or SIGTERM (a
+  # second Ctrl-C, or GNU timeout's signal to the whole process group after
+  # its first to sim.sh) is ignored from here. The handlers would only set
+  # $STOP, but the ignore is also inherited by what teardown runs (pgrep,
+  # ps, sleep 0.1), so a group signal cannot kill those and cut short its
+  # snapshot of the process trees or its 5 s poll: after a second SIGINT or
+  # SIGTERM sim.sh still stops its launcher and returns only once it has
+  # ended its session. Nothing teardown starts needs a signal to end.
   trap - EXIT
   trap '' INT TERM
   if [ -n "$SLEEP_PID" ]; then
@@ -419,21 +435,22 @@ cleanup() {
       done
     fi
   fi
-  wait 2>/dev/null
+  # Each pid sim.sh started, not a bare `wait`: in a forked copy, whose job
+  # table lists sim.sh's children, that one loops forever on bash 5.3 before
+  # 5.3.10.
+  for p in $PIDS; do wait "$p" 2>/dev/null; done
   echo "sim.sh: session logs in $SESSION_DIR (launcher/RIO output in $LOG_DIR)"
 }
-# A stop signal: cleanup, then exit with status $1. It ignores the next
-# signal first, as cleanup does; one that arrived before that and runs this
-# again inside the first cleanup returns to it rather than exiting.
-on_stop() {
-  trap '' INT TERM
-  [ "$CLEANED" = "1" ] && return
-  cleanup
-  exit "$1"
-}
-trap cleanup EXIT
-trap 'on_stop 130' INT
-trap 'on_stop 143' TERM
+# The order is load-bearing for TERM: when the first EXIT trap is set, bash
+# records the current handler of every terminating signal not yet trapped
+# as that signal's "original" disposition (INT's was recorded, as it then
+# was, when the shell started). With TERM trapped first, a just-forked copy that
+# TERM reaches before it resets its traps dies of it on bash 5.2 and later;
+# with TERM trapped after, on bash 5.2 to 5.3.11 that copy would run this
+# EXIT trap instead.
+trap ': "${STOP:=130}"' INT
+trap ': "${STOP:=143}"' TERM
+trap 'teardown; [ -z "$STOP" ] || exit "$STOP"' EXIT
 
 track() { PIDS="$PIDS $1"; NAMES="$NAMES $2"; }
 
@@ -452,9 +469,13 @@ fi
 # output goes to the session's build.log; a failure prints its last 60 lines
 # (the errors and the compiler output before them) and the log's path.
 BUILD_LOG="$LOG_DIR/build.log"
+[ -z "$STOP" ] || exit
 # shellcheck disable=SC2086
-if ! bazel build --noshow_progress --ui_event_filters=-info --show_result=0 \
-  $BUILD_TARGETS > "$BUILD_LOG" 2>&1; then
+bazel build --noshow_progress --ui_event_filters=-info --show_result=0 \
+  $BUILD_TARGETS > "$BUILD_LOG" 2>&1
+BUILD_STATUS=$?
+[ -z "$STOP" ] || exit
+if [ "$BUILD_STATUS" != 0 ]; then
   tail -60 "$BUILD_LOG" >&2
   die "build failed (full output: $BUILD_LOG)"
 fi
@@ -475,7 +496,7 @@ if [ "$WANT_RIO" = "1" ]; then
   esac
   [ -x "$RIO_DIR/gradlew" ] || die "no gradlew at $RIO_DIR"
   # --no-daemon keeps the build, and the simulation it runs, inside this
-  # script's process tree; a Gradle daemon is detached, so cleanup could
+  # script's process tree; a Gradle daemon is detached, so teardown could
   # never reach a simulation it started.
   GRADLE_ARGS=(simulateNative --no-daemon)
   [ "$HEADLESS" = "1" ] && GRADLE_ARGS+=(-Pheadless)
@@ -490,6 +511,7 @@ if [ "$WANT_RIO" = "1" ]; then
     RIO_ENV+=("TALOS_SIM_JOYSTICK_SCHEDULE=$JOYSTICK_SCHEDULE")
   fi
   say "starting WPILib simulation (log: $LOG_DIR/rio.log)"
+  [ -z "$STOP" ] || exit
   if [ "$HEADLESS" = "1" ] && [ -n "$MODE_SCHEDULE" ]; then
     say "  headless: Driver Station schedule $MODE_SCHEDULE (from configuration)"
     ( cd "$RIO_DIR" && env ${RIO_ENV[@]+"${RIO_ENV[@]}"} TALOS_SIM_DS_SCHEDULE="$MODE_SCHEDULE" ./gradlew "${GRADLE_ARGS[@]}" ) \
@@ -510,6 +532,7 @@ if [ "$WANT_RIO" = "1" ]; then
   SIM_UP=0
   RIO_EXITED=0
   for (( _i = 0; _i < 240; _i++ )); do
+    [ -z "$STOP" ] || exit
     if grep -q "Robot program starting" "$LOG_DIR/rio.log" 2>/dev/null; then
       SIM_UP=1
       break
@@ -529,6 +552,7 @@ if [ "$WANT_RIO" = "1" ]; then
     sleep 0.5 &
     SLEEP_PID=$!
     wait "$SLEEP_PID" 2>/dev/null
+    [ -z "$STOP" ] || exit
     SLEEP_PID=""
   done
   if [ "$SIM_UP" != "1" ]; then
@@ -563,12 +587,14 @@ if [ "$WANT_GATEWAY" = "1" ]; then
 fi
 # Bash 3.2 treats an empty array as unset under nounset; the + expansion
 # preserves each forwarded argument without expanding an unset array.
+[ -z "$STOP" ] || exit
 ./bazel-bin/talOS/launcher/launcher "${LAUNCH_ARGS[@]}" ${GATEWAY_ARGS[@]+"${GATEWAY_ARGS[@]}"} > "$LOG_DIR/launcher.log" 2>&1 &
 LAUNCHER_PID=$!
 track "$LAUNCHER_PID" "launcher"
 
 GRAPH="$SESSION_DIR/graph.json"
 for (( _i = 0; _i < 60; _i++ )); do
+  [ -z "$STOP" ] || exit
   [ -f "$GRAPH" ] && break
   # A launcher that already exited (a refused graph, or another session in
   # this shared-memory namespace) said why in its log: show it now.
@@ -576,6 +602,7 @@ for (( _i = 0; _i < 60; _i++ )); do
   sleep 0.5 &
   SLEEP_PID=$!
   wait "$SLEEP_PID" 2>/dev/null
+  [ -z "$STOP" ] || exit
   SLEEP_PID=""
 done
 if [ ! -f "$GRAPH" ]; then
@@ -593,6 +620,7 @@ if [ "$WANT_STUDIO" = "1" ]; then
   URL="http://localhost:${HTTP_PORT}"
   STUDIO_UP=0
   for (( _i = 0; _i < 60; _i++ )); do
+    [ -z "$STOP" ] || exit
     if (echo > /dev/tcp/127.0.0.1/"$HTTP_PORT") 2>/dev/null; then
       STUDIO_UP=1
       break
@@ -601,6 +629,7 @@ if [ "$WANT_STUDIO" = "1" ]; then
     sleep 1 &
     SLEEP_PID=$!
     wait "$SLEEP_PID" 2>/dev/null
+    [ -z "$STOP" ] || exit
     SLEEP_PID=""
   done
   if [ "$STUDIO_UP" = "1" ]; then
@@ -618,15 +647,17 @@ fi
 
 say "running. Ctrl-C stops everything."
 # Wait on the launcher: when the node graph exits (--duration-s, or a fault),
-# the whole session is over and the trap tears down the rest. In sleeps of
+# the whole session is over and the EXIT trap tears down the rest. In sleeps of
 # 0.5 s, not one wait on the launcher: bash 3.2 (macOS's /bin/bash) runs the
 # trap of a SIGINT or SIGTERM that arrives just before a `wait` starts only
 # when that wait returns, which for the launcher is the end of the session.
-while kill -0 "$LAUNCHER_PID" 2>/dev/null; do
+while [ -z "$STOP" ] && kill -0 "$LAUNCHER_PID" 2>/dev/null; do
   sleep 0.5 &
   SLEEP_PID=$!
   wait "$SLEEP_PID" 2>/dev/null
+  [ -z "$STOP" ] || exit
   SLEEP_PID=""
 done
+[ -z "$STOP" ] || exit
 # The launcher's exit status is this script's.
 wait "$LAUNCHER_PID" 2>/dev/null

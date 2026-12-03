@@ -563,7 +563,7 @@ class SimShConfigTest(SimShTestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertFalse(
             os.path.exists(post_sleep_log),
-            "cleanup() should not sleep after the launcher already exited",
+            "teardown should not sleep after the launcher already exited",
         )
 
     # REQ-DEV-05, REQ-DEV-06

@@ -625,19 +625,21 @@ integration, e2e and perf)]**
 
 CI policy:
 
-- CI runs on pushes to `main`, `hardening/**` and `feature/**` and on pull
-  requests to `main`, so a work branch uses one of those prefixes. A pull
-  request is not required.
+- CI runs on pushes to `main`, on pull requests to `main`, `hardening/**`, or
+  `feature/**`, and on manual `workflow_dispatch`. A pushed branch without a
+  pull request gets no automatic CI; open a draft pull request or dispatch the
+  workflow manually when you want CI on a branch.
 - Every commit pushed to `main` gets its own run, which a later push
   neither cancels nor replaces (its concurrency group carries the commit),
-  so each commit on `main` is judged. On any other branch or pull request
-  a newer push cancels the older run, and the newer run's diff-scoped
-  checks cover the whole branch since it left `main`.
-- Linux carries the full per-push gate: build, suite, sanitizers, lint.
+  so each commit on `main` is judged. On a pull request or manual dispatch
+  a newer run on the same ref cancels the older run, and the newer run's
+  diff-scoped checks cover the whole branch (since the merge base with the
+  pull request's base branch, or with `main` on a manual dispatch).
+- Linux carries the full CI gate: build, suite, sanitizers, lint.
 - CI jobs select lanes by the configs above: Linux runs `//...` plain and under `--config=asan` and
   `--config=tsan` (including the pure-C++ full-graph simulation test
   `//bench/main_processor/simulation:cpp_full_graph_sim_test`); hosted macOS runs
-  only the build and `--config=no_e2e` on each push; macOS sanitizers and the
+  only the build and `--config=no_e2e` on each CI run; macOS sanitizers and the
   multi-seed Linux and macOS soaks (seeds `0`, `1`, `2`) run nightly.
 - The Linux suite sets `TALOS_REQUIRE_NETNS=1` and
   `TALOS_REQUIRE_BROWSER=1`, so a test that would skip for want of a

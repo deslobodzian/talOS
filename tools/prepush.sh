@@ -627,9 +627,9 @@ else
 fi
 
 # CI's sanitizer jobs, from the commit's own tools/sanitizer_lane.sh (CI
-# runs the same one), and one soak seed: CI's soak with the seed its branch
-# pushes use, for 48 s of enabled cycles rather than 180 s, the shortest run
-# that injects every fault kind once (bench/main_processor/simulation/README.md).
+# runs the same one), and one soak seed: CI's pull-request soak seed (seed 0),
+# for 48 s of enabled cycles rather than 180 s, the shortest run that injects
+# every fault kind once (bench/main_processor/simulation/README.md).
 if [ "$full" = 1 ] && [ "$built" = 0 ]; then
   for step in tsan asan soak; do skip "$step" "the build failed"; done
 elif [ "$full" = 1 ]; then

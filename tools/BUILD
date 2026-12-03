@@ -280,8 +280,10 @@ py_test(
 
 # ./sim.sh's stop on the real clock, in the same stub workspace: it waits
 # about 2.4 s for a stub launcher's orderly stop after SIGTERM, still waits
-# for it when a second stop signal arrives during its cleanup, and times
-# how soon it leaves after gradlew exits early (integration lane).
+# for it when a second stop signal arrives during its teardown, still stops
+# when its stop reaches a child it is forking (Linux), stops promptly while
+# it waits for the launcher's graph, and times how soon it leaves after
+# gradlew exits early (integration lane).
 py_test(
     name = "sim_sh_stop_test",
     size = "small",
@@ -849,6 +851,25 @@ py_test(
     ],
     legacy_create_init = False,
     main = "run_rio_clang_tidy_test.py",
+)
+
+# python3 tools/ci_changes.py (.github/workflows/continuous-integration.yaml)
+# Observing-mode PR path classifier for CI jobs, held to tools/prepush.sh's
+# path lists and the workflow's buildifier/clang-format globs and CI gate.
+py_test(
+    name = "ci_changes_test",
+    size = "small",
+    srcs = [
+        "ci_changes.py",
+        "ci_changes_test.py",
+    ],
+    data = [
+        "prepush.sh",
+        "//:.github/workflows/continuous-integration.yaml",
+    ],
+    legacy_create_init = False,
+    main = "ci_changes_test.py",
+    deps = ["@rules_python//python/runfiles"],
 )
 
 # python3 tools/retry_unacquired.py (.github/workflows/retry-unacquired.yaml)
