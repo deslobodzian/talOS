@@ -107,10 +107,12 @@ std::int64_t Open(TalosNode* node, const char* name, const char* class_name) {
     list.push_back(std::move(mechanism));
     return static_cast<std::int64_t>(list.size() - 1);
   } catch (const std::exception& e) {
-    detail::FailHostedNode(n, class_name, e.what());
+    detail::FailHostedNode(n, class_name, e.what(),
+                           detail::HostedFailureKind::kMechanism);
     throw;
   } catch (...) {
-    detail::FailHostedNode(n, class_name, "unknown error");
+    detail::FailHostedNode(n, class_name, "unknown error",
+                           detail::HostedFailureKind::kMechanism);
     throw;
   }
 }
