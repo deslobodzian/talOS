@@ -708,20 +708,38 @@ node = "//example/lift:node"
 [subsystems.lift.remap]
 "target/teleop" = "/lift_left/target/teleop"
 "status" = "state/main"
+"state/main" = "/other/state"
 "state/typo" = "state/other"
+"empty" = ""
 )");
   NodeDescription lift{
       .roster_name = "lift", .target = "//example/lift:node", .answered = true};
   lift.declared.sources = {
       MakeSource(event::SourceKind::WATCHER, "/lift_left/target/teleop"),
       MakeSource(event::SourceKind::SENDER, "/lift/state/main"),
+      // "/lift/" would falsely match "empty" = "" under manual "/<node>/"
+      // prefixing, whereas config::ResolveNodeTopic keeps an empty value empty.
+      MakeSource(event::SourceKind::SENDER, "/lift/"),
   };
   const auto findings = LintRemapEntries(cfg, {lift});
-  ASSERT_EQ(findings.size(), 1u);
-  EXPECT_EQ(findings[0].severity, naming::Severity::WARNING);
-  EXPECT_EQ(findings[0].subject, "lift");
-  EXPECT_NE(findings[0].message.find("'state/typo'"), std::string::npos)
-      << findings[0].message;
+  ASSERT_EQ(findings.size(), 3u);
+  const auto find_key = [&findings](std::string_view key) {
+    return std::find_if(findings.begin(), findings.end(),
+                        [key](const naming::Diagnostic& d) {
+                          return d.severity == naming::Severity::WARNING &&
+                                 d.subject == "lift" &&
+                                 d.message.find("'" + std::string{key} + "'") !=
+                                     std::string::npos;
+                        });
+  };
+  EXPECT_NE(find_key("state/typo"), findings.end());
+  EXPECT_NE(find_key("state/main"), findings.end());
+  const auto empty_it = find_key("empty");
+  ASSERT_NE(empty_it, findings.end());
+  EXPECT_EQ(empty_it->message.find("/lift/"), std::string::npos)
+      << empty_it->message;
+  EXPECT_EQ(find_key("status"), findings.end());
+  EXPECT_EQ(find_key("target/teleop"), findings.end());
 
   lift.answered = false;
   EXPECT_TRUE(LintRemapEntries(cfg, {lift}).empty());
