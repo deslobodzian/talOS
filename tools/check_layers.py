@@ -4989,20 +4989,25 @@ def _scan_python_objects(path, tree, bound, talos_names=None,
     return violations
 
 
-def run_python_checks(files, read, out=sys.stdout, is_symlink=None):
+def run_python_checks(files, read, out=sys.stdout, is_symlink=None,
+                      talos_files=None, talos_read=None):
     """Scans every tracked `.py` file in the robot trees the C++ scan reads
     (_is_in_scanned_tree; their tests included, which have talos.testing
     and talos.parity) for a reach past the public `talos` API (RULES.md 2
     and 7). A robot package named `talos` (a vendored copy that
     would shadow it) is refused. Symlinks are the C++ scan's to report.
-    Returns the failure count."""
+    `talos_files`/`talos_read`, when given, provide the talOS repository's
+    API metadata when checking a standalone robot repository. Returns the
+    failure count."""
     failures = 0
-    api, problems = talos_python_api(files, read)
+    meta_files = files if talos_files is None else talos_files
+    meta_read = read if talos_read is None else talos_read
+    api, problems = talos_python_api(meta_files, meta_read)
     for problem in problems:
         failures += 1
         print(f"VIOLATION {problem} (fail closed)", file=out)
-    symbols = c_abi_symbols(files, read)
-    talos_names = talos_private_names(files, read)
+    symbols = c_abi_symbols(meta_files, meta_read)
+    talos_names = talos_private_names(meta_files, meta_read)
     scanned = 0
     for path in sorted(files):
         if not path.endswith(".py") or not _is_in_scanned_tree(path):
@@ -5035,26 +5040,38 @@ def run_python_checks(files, read, out=sys.stdout, is_symlink=None):
     return failures
 
 
-def tracked_files():
-    """Returns tracked files from git; fails closed on error or empty index."""
+def tracked_files(root=None):
+    """Returns tracked files from git (excluding gitlink submodule entries);
+    fails closed on error or empty index."""
     proc = subprocess.run(
-        ["git", "ls-files", "-z"],
+        ["git", "ls-files", "-s", "-z"], cwd=root,
         capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
             f"git ls-files failed ({proc.returncode}): {proc.stderr.strip()}")
-    files = [path for path in proc.stdout.split("\0") if path]
+    files = []
+    for entry in proc.stdout.split("\0"):
+        if not entry:
+            continue
+        meta, sep, path = entry.partition("\t")
+        if not sep or not path:
+            continue
+        mode = meta.split()[0]
+        if mode == "160000":
+            continue  # git submodule directory, not a source file
+        files.append(path)
     if not files:
         raise RuntimeError(
             "git ls-files returned no tracked files (fail closed)")
     return files
 
 
-def read_source_file(path):
-    if _has_symlink_component(path):
+def read_source_file(path, root=None):
+    full = os.path.join(root, path) if root is not None else path
+    if _has_symlink_component(full, root=root):
         raise OSError(f"refusing symlink path: {path}")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags)
+    fd = os.open(full, flags)
     with os.fdopen(fd, "r", encoding="utf-8-sig") as f:
         return f.read()
 
@@ -5065,21 +5082,53 @@ def main(argv=None):
     parser.add_argument(
         "--source-only", action="store_true",
         help="Run only the C++ node-source bypass scan (no Bazel needed).")
+    parser.add_argument(
+        "--root", metavar="DIR",
+        help="Check the git repository rooted at DIR (standalone robot repos "
+             "without talOS/ run source, Python, and MuJoCo checks).")
     args = parser.parse_args(argv)
+    root = args.root
+    if root is not None and not os.path.isdir(root):
+        print(f"check_layers: --root is not a directory: {root}",
+              file=sys.stderr)
+        return 2
 
     failures = 0
-    files = tracked_files()
+    files = tracked_files(root=root)
+    standalone = not any(p.startswith("talOS/") for p in files)
     if not args.source_only:
+        if standalone:
+            print("check_layers: standalone robot repository requires "
+                  "--source-only", file=sys.stderr)
+            return 2
         robots = robot_roots(files)
         failures += run(Bazel(robots), robots=robots)
-    failures += run_layer_mapping_checks(files)
-    failures += run_public_library_deps_checks(files, read_source_file)
+    reader = (lambda p: read_source_file(p, root=root))
+    symlink_check = (lambda p: _has_symlink_component(
+        os.path.join(root, p) if root is not None else p, root=root))
+    if not standalone:
+        failures += run_layer_mapping_checks(files)
+        failures += run_public_library_deps_checks(files, reader)
     failures += run_source_checks(
-        files, read_source_file, is_symlink=_has_symlink_component)
+        files, reader,
+        exempt_cli_files={} if standalone else None,
+        is_symlink=symlink_check)
+    talos_files, talos_read = None, None
+    if standalone:
+        talos_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if os.path.isdir(os.path.join(talos_root, "talOS", "python", "talos")):
+            talos_files = [
+                os.path.relpath(os.path.join(d, f), talos_root).replace(
+                    os.sep, "/")
+                for sub in ("talOS/python/talos", "talOS/node_api")
+                for d, _, fs in os.walk(os.path.join(talos_root, sub))
+                for f in fs
+            ]
+            talos_read = (lambda p: read_source_file(p, root=talos_root))
     failures += run_python_checks(
-        files, read_source_file, is_symlink=_has_symlink_component)
-    failures += run_mujoco_checks(
-        files, read_source_file, is_symlink=_has_symlink_component)
+        files, reader, is_symlink=symlink_check,
+        talos_files=talos_files, talos_read=talos_read)
+    failures += run_mujoco_checks(files, reader, is_symlink=symlink_check)
     return 1 if failures else 0
 
 

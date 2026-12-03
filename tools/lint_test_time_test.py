@@ -1514,6 +1514,17 @@ class LintTestTimeTest(unittest.TestCase):
                     code, out = run(*bad)
                     self.assertNotEqual(code, 0, out)
 
+    # Standalone robot repositories hold main_processor/configuration/robot.toml
+    # at repo root; node packages under main_processor/ are still scanned.
+    def test_standalone_root_robot_config_scans_main_processor_nodes(self):
+        failures, out = lint({
+            "main_processor/configuration/robot.toml": "[robot]\n",
+            "main_processor/arm/BUILD": NODE_BUILD,
+            "main_processor/arm/arm.cc": "std::cout << 1;\n",
+        })
+        self.assertEqual(failures, 1, out)
+        self.assertIn("main_processor/arm/arm.cc:1: io", out)
+
 
 if __name__ == "__main__":
     unittest.main()

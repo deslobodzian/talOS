@@ -4,6 +4,7 @@ import collections
 import io
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -3120,6 +3121,49 @@ class CheckRobotPythonTest(unittest.TestCase):
                 failures, out = run_python({"bench/arm/arm.py": source})
                 self.assertGreaterEqual(failures, 1, out)
                 self.assertIn(said, out)
+
+    # Standalone robot repositories (without talOS/) can run --source-only with
+    # --root and still catch C++ and Python layer bypasses.
+    def test_standalone_root_source_only_checks_external_robot_repo(self):
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "check_layers.py")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "robot")
+            os.makedirs(os.path.join(repo, "main_processor", "arm"))
+            subprocess.run(["git", "init", "-q", "--template="], cwd=repo,
+                           env=env, check=True)
+            with open(os.path.join(repo, "main_processor", "arm", "arm.py"),
+                      "w") as f:
+                f.write("import talos\n")
+            subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+            proc = subprocess.run(
+                [sys.executable, script, "--source-only", "--root", repo],
+                cwd=tmp, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            with open(os.path.join(repo, "main_processor", "arm", "arm.py"),
+                      "w") as f:
+                f.write("import talos._abi\n")
+            proc = subprocess.run(
+                [sys.executable, script, "--source-only", "--root", repo],
+                cwd=tmp, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("`talos._abi`", proc.stdout + proc.stderr)
+            with open(os.path.join(repo, "main_processor", "arm", "arm.py"),
+                      "w") as f:
+                f.write("import talos\n")
+            with open(os.path.join(repo, "main_processor", "arm", "arm.cc"),
+                      "w") as f:
+                f.write('#include "talOS/rtms/ring.h"\n')
+            subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+            proc = subprocess.run(
+                [sys.executable, script, "--source-only", "--root", repo],
+                cwd=tmp, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("talOS/rtms/ring.h", proc.stdout + proc.stderr)
 
 
 def run_mujoco(file_map):

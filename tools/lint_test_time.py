@@ -439,13 +439,16 @@ def _build_declares_node(text):
 
 
 def node_packages(files, read):
-    """Directories under NODE_ROOTS or an in-tree robot's root whose BUILD
-    declares a node, and the framework nodes' packages."""
+    """Directories under NODE_ROOTS, an in-tree robot's root, or a standalone
+    robot's root (`main_processor/configuration/robot.toml` at top level)
+    whose BUILD declares a node, and the framework nodes' packages."""
     packages = set(FRAMEWORK_NODE_PACKAGES)
     roots = NODE_ROOTS + tuple(
         path.split("/", 1)[0] + "/" for path in files
         if path.count("/") == ROBOT_CONFIG.count("/") + 1
         and path.split("/", 1)[1] == ROBOT_CONFIG)
+    if ROBOT_CONFIG in files:
+        roots += ("main_processor/",)
     for path in files:
         if (path.startswith(roots) and
                 os.path.basename(path) in ("BUILD", "BUILD.bazel") and
