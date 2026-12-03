@@ -873,10 +873,62 @@ class CheckNodeMatrixTest(unittest.TestCase):
                  '#ifdef TALOS_CHECKS\n#include "pkg/check.h"\n#endif\n',
                  {"pkg/check.h": asserting}, False),
                 ("a header outside the workspace", '#include "../../out.h"\n',
-                 {"../out.h": asserting}, False)):
+                 {"../out.h": asserting}, False),
+                ("only a class member of that name in an included header",
+                 '#include "pkg/b.h"\n',
+                 {"pkg/b.h": "struct Helper {\n"
+                             "  void Check() { EXPECT_TRUE(Published()); }\n"
+                             "};\n"}, False),
+                ("an out-of-line class member of that name",
+                 '#include "pkg/b.h"\n',
+                 {"pkg/b.h": "struct Helper { void Check(); };\n"
+                             "inline void Helper::Check() {\n"
+                             "  EXPECT_TRUE(Published());\n}\n"}, False),
+                ("a free declaration beside another header's class member",
+                 '#include "pkg/a.h"\n#include "pkg/b.h"\n',
+                 {"pkg/a.h": "void Check();\n",
+                  "pkg/a.cc": "void Check() { Publish(); }\n",
+                  "pkg/b.h": "struct Helper {\n"
+                             "  void Check() { EXPECT_TRUE(Published()); }\n"
+                             "};\n"}, False),
+                ("a declaration-only header beside an asserting header",
+                 '#include "pkg/a.h"\n#include "pkg/b.h"\n',
+                 {"pkg/a.h": "void Check();\n",
+                  "pkg/b.h": asserting}, False),
+                ("forward declaration and asserting definition in one header",
+                 '#include "pkg/check.h"\n',
+                 {"pkg/check.h": "void Check();\n" + asserting}, True)):
             with self.subTest(why):
                 status = observer_case(head + case, files)
                 self.assertEqual(status == "present", counts)
+        # A TEST_F may still call a member of its own fixture (or a base of
+        # it) defined in an included header, while an unrelated class's member
+        # does not count.
+        fixture_files = {
+            "pkg/fix.h": (
+                "class BaseObs : public ::testing::Test {\n"
+                " protected:\n"
+                "  void Check() { EXPECT_TRUE(Published()); }\n"
+                "};\n"
+                "class ObsFixture : public BaseObs {};\n"
+                "struct Other {\n"
+                "  void Check() { EXPECT_TRUE(Published()); }\n"
+                "};\n"
+            ),
+        }
+        self.assertEqual(
+            observer_case(
+                '#include "pkg/fix.h"\n'
+                "TEST_F(ObsFixture, PublishesFromALiveInput) { Check(); }\n",
+                fixture_files),
+            "present")
+        self.assertEqual(
+            observer_case(
+                '#include "pkg/fix.h"\n'
+                "class Unrelated : public ::testing::Test {};\n"
+                "TEST_F(Unrelated, PublishesFromALiveInput) { Check(); }\n",
+                fixture_files),
+            "missing")
 
     # REQ-SAFE-07: a Python case whose assertions are in a function of
     # another module counts only when a module-level import resolves to

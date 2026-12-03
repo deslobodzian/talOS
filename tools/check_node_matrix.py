@@ -208,7 +208,7 @@ PARITY_CLAIM = re.compile(
 # boundary of the node's period) and at each step's end (talos.parity), not
 # a constructor or an allocation count.
 NOT_PARITY = {9: "construction", 12: "allocation"}
-CC_TEST = re.compile(r"^\s*TEST(?:_F|_P)?\(\s*(\w+)\s*,\s*(\w+)\s*\)\s*\{",
+CC_TEST = re.compile(r"^\s*(TEST(?:_F|_P)?)\(\s*(\w+)\s*,\s*(\w+)\s*\)\s*\{",
                      re.MULTILINE)
 # What makes a C++ test assert: a gtest assertion (EXPECT_EQ, ASSERT_THAT,
 # EXPECT_DEATH, ...) or an explicit failure.
@@ -220,20 +220,15 @@ CC_LITERAL_TRUTH = re.compile(
     r"\s*\)")
 CC_SKIP = re.compile(r"\bGTEST_SKIP\s*\(")
 CC_RETURN = re.compile(r"\breturn\b")
-CC_CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
-# A function or member function defined in the file (its name, then its
-# parameter list, qualifiers and body), or a lambda bound to a name.
-CC_FUNCTION = re.compile(
-    r"\b([A-Za-z_]\w*)\s*\((?:[^(){};]|\([^(){};]*\))*\)"
-    r"(?:\s*(?:const|noexcept|override|final|&|&&))*"
-    r"(?:\s*->\s*[\w:<>,\s*&]+?)?\s*\{"
-    r"|\b([A-Za-z_]\w*)\s*=\s*\[[^\]]*\]\s*"
+CC_CALL = re.compile(r"(?:\bthis\s*->\s*|(?<![.>]))\b([A-Za-z_]\w*)\s*\(")
+# A named lambda bound inside a scope or body.
+CC_NAMED_LAMBDA = re.compile(
+    r"\b([A-Za-z_]\w*)\s*=\s*\[[^\]]*\]\s*"
     r"(?:\((?:[^(){};]|\([^(){};]*\))*\))?[^{;=]*\{")
-CC_CLASS = re.compile(r"\b(?:class|struct)\s+(\w+)\s*(?:final\s*)?"
-                      r"(?::\s*([^{;]*))?\{")
-CC_SET_UP = re.compile(r"\bSetUp(?:TestSuite|TestCase)?\s*\(\s*\)[^{;]*\{")
 CC_KEYWORDS = frozenset({"if", "for", "while", "switch", "catch", "return",
-                         "sizeof", "TEST", "TEST_F", "TEST_P"})
+                         "sizeof", "alignof", "decltype", "noexcept",
+                         "requires", "static_assert", "TEST", "TEST_F",
+                         "TEST_P"})
 # A statement that runs only under a condition starts with one of these.
 CC_CONDITIONAL = re.compile(r"^(?:if|else|for|while|switch|case|default|do)"
                             r"\b")
@@ -498,17 +493,256 @@ def _first_unconditional(body, pattern):
                  if _unconditional(body, m.start())), None)
 
 
-def _cpp_functions(text):
-    """{name: [body]} of the functions, member functions and named lambdas
-    `text` (comments and strings stripped) defines."""
-    functions = {}
-    for match in CC_FUNCTION.finditer(text):
-        name = match.group(1) or match.group(2)
-        if name in CC_KEYWORDS:
+def _blank_preprocessor(text):
+    """Blanks `#...` preprocessor directive lines (including backslash
+    continuations) while keeping newlines, so directives never merge into
+    the next C++ declaration."""
+    out = []
+    continued = False
+    for line in text.split("\n"):
+        if continued or line.lstrip().startswith("#"):
+            continued = line.rstrip().endswith("\\")
+            out.append(" " * len(line))
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _strip_leading_template(header):
+    """Strips a leading `template <...>` clause from a C++ declaration or
+    definition header."""
+    s = header.lstrip()
+    while s.startswith("template"):
+        rest = s[len("template"):]
+        if rest and (rest[0].isalnum() or rest[0] == "_"):
+            break
+        rest = rest.lstrip()
+        if not rest.startswith("<"):
+            break
+        depth, i = 1, 1
+        while i < len(rest) and depth:
+            if rest[i] == "<":
+                depth += 1
+            elif rest[i] == ">":
+                depth -= 1
+            i += 1
+        s = rest[i:].lstrip()
+    return s
+
+
+def _strip_leading_attributes(header):
+    """Strips leading C++11 `[[...]]` attributes."""
+    s = header.lstrip()
+    while s.startswith("[["):
+        end = s.find("]]", 2)
+        if end == -1:
+            break
+        s = s[end + 2:].lstrip()
+    return s
+
+
+def _parse_func_sig(header, require_return_type=False):
+    """Parses `(qual, name)` from a C++ function header (before `{` or `;`),
+    or None if `header` is not a function signature."""
+    s = _strip_leading_attributes(_strip_leading_template(header))
+    if not s:
+        return None
+    # Reject variable/alias/control statements; `operator` handled separately.
+    if re.match(r"^(?:using|typedef|friend|namespace|return|static_assert|"
+                r"if|for|while|switch|catch|else|do|enum|union)\b", s):
+        return None
+    # Locate the function name and parameter list `(...)` outside template
+    # args and before any `=` or `:` initializer list.
+    depth_angle = 0
+    i, n = 0, len(s)
+    paren_pos = None
+    while i < n:
+        ch = s[i]
+        if ch == "<":
+            depth_angle += 1
+        elif ch == ">" and depth_angle > 0:
+            depth_angle -= 1
+        elif ch == "=" and depth_angle == 0:
+            return None  # variable initializer before `(`
+        elif ch == "(" and depth_angle == 0:
+            prefix = s[:i].rstrip()
+            m = re.search(r"((?:[A-Za-z_]\w*(?:<[^<>]*>)?\s*::\s*)*)"
+                          r"(~?[A-Za-z_]\w*)$", prefix)
+            if m and m.group(2) not in CC_KEYWORDS:
+                paren_pos = i
+                qual_raw, name = m.group(1), m.group(2)
+                before_name = prefix[:m.start()].strip()
+                break
+            # Skip parenthesized specifier like `alignas(...)` or `decltype(...)`.
+            close = _find_matching(s, i, "(", ")")
+            i = close
             continue
-        functions.setdefault(name, []).append(
-            text[match.end():_block_end(text, match.end()) - 1])
-    return functions
+        i += 1
+    if paren_pos is None or name.startswith("~"):
+        return None
+    if require_return_type and not before_name:
+        return None
+    close = _find_matching(s, paren_pos, "(", ")")
+    tail = s[close:].strip()
+    if tail and not re.match(
+            r"^(?:(?:const|volatile|override|final|&|&&|"
+            r"noexcept(?:\s*\([^)]*\))?|requires\b[^:{;]*|"
+            r"->\s*[^:{;=]+)\s*)*"
+            r"(?::[\s\S]*|=\s*(?:0|default|delete))?$", tail):
+        return None
+    qual = None
+    if qual_raw:
+        # Take the innermost non-empty qualifier segment before `::`.
+        segs = [seg.strip() for seg in qual_raw.split("::") if seg.strip()]
+        if segs:
+            last = re.sub(r"<[^>]*>", "", segs[-1]).strip()
+            if last:
+                qual = last
+    return qual, name
+
+
+def _find_matching(text, open_pos, open_ch, close_ch):
+    """Index just past the matching `close_ch` for `open_ch` at `open_pos`."""
+    depth = 1
+    i = open_pos + 1
+    n = len(text)
+    while i < n and depth:
+        ch = text[i]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+        i += 1
+    return i
+
+
+def _cpp_parse(text):
+    """Brace-aware parse of stripped C++ `text` into free function
+    definitions, free function declarations, class/struct hierarchies and
+    member definitions/declarations, out-of-line qualified definitions, and
+    namespace names."""
+    cleaned = _blank_preprocessor(text)
+    result = {
+        "free": {},
+        "free_decls": set(),
+        "methods": {},
+        "method_decls": {},
+        "out_of_line": [],
+        "bases": {},
+        "classes": set(),
+        "namespaces": set(),
+        "set_ups": {},
+    }
+
+    def walk(segment, scope_kind, class_name):
+        i, n = 0, len(segment)
+        stmt_start = 0
+        parens = 0
+        while i < n:
+            ch = segment[i]
+            if ch == "(":
+                parens += 1
+                i += 1
+                continue
+            if ch == ")":
+                parens = max(0, parens - 1)
+                i += 1
+                continue
+            if parens > 0:
+                i += 1
+                continue
+            if ch == ":" and scope_kind == "class":
+                # Reset statement start after `public:` / `protected:` / `private:`.
+                if (i + 1 >= n or segment[i + 1] != ":") and (
+                        i == 0 or segment[i - 1] != ":"):
+                    if segment[stmt_start:i].strip() in (
+                            "public", "protected", "private"):
+                        stmt_start = i + 1
+                        i += 1
+                        continue
+            if ch == ";":
+                stmt = segment[stmt_start:i].strip()
+                stmt_start = i + 1
+                i += 1
+                if not stmt:
+                    continue
+                s = _strip_leading_attributes(_strip_leading_template(stmt))
+                fwd = re.match(r"^(?:class|struct)\s+(\w+)\s*$", s)
+                if fwd:
+                    result["classes"].add(fwd.group(1))
+                    continue
+                sig = _parse_func_sig(stmt, require_return_type=True)
+                if sig is not None:
+                    qual, name = sig
+                    if scope_kind == "class":
+                        result["method_decls"].setdefault(
+                            class_name, set()).add(name)
+                    elif not qual:
+                        result["free_decls"].add(name)
+                continue
+            if ch == "{":
+                header = segment[stmt_start:i].strip()
+                close = _find_matching(segment, i, "{", "}")
+                body = segment[i + 1:close - 1]
+                stmt_start = close
+                i = close
+                s = _strip_leading_attributes(_strip_leading_template(header))
+                ns = re.match(r"^(?:inline\s+)?namespace\b([^;{}]*)$", s)
+                if ns:
+                    for seg in re.findall(r"\b([A-Za-z_]\w*)\b", ns.group(1)):
+                        if seg != "inline":
+                            result["namespaces"].add(seg)
+                    walk(body, "namespace", None)
+                    continue
+                if re.match(r'^extern\s+"[^"]*"\s*$', s):
+                    walk(body, "namespace", None)
+                    continue
+                cls = re.match(
+                    r"^(?:class|struct)\s+(?:alignas\s*\([^)]*\)\s*)*"
+                    r"(\w+)\s*(?:final\s*)?(?::\s*([\s\S]*))?$", s)
+                if cls:
+                    cname = cls.group(1)
+                    bases = re.findall(
+                        r"(\w+)\s*(?:<[^>]*>)?\s*(?:,|$)",
+                        cls.group(2) or "")
+                    result["classes"].add(cname)
+                    result["bases"].setdefault(cname, []).extend(bases)
+                    walk(body, "class", cname)
+                    continue
+                if re.match(r"^(?:enum(?:\s+(?:class|struct))?|union)\b", s):
+                    continue
+                if re.match(r"^TEST(?:_F|_P)?\s*\(", s):
+                    continue
+                lam = CC_NAMED_LAMBDA.search(header + "{")
+                if lam:
+                    lname = lam.group(1)
+                    if lname not in CC_KEYWORDS:
+                        if scope_kind == "class":
+                            result["methods"].setdefault(
+                                class_name, {}).setdefault(
+                                    lname, []).append(body)
+                        else:
+                            result["free"].setdefault(lname, []).append(body)
+                    continue
+                sig = _parse_func_sig(header, require_return_type=False)
+                if sig is not None:
+                    qual, name = sig
+                    if scope_kind == "class":
+                        result["methods"].setdefault(
+                            class_name, {}).setdefault(name, []).append(body)
+                        if name in ("SetUp", "SetUpTestSuite",
+                                    "SetUpTestCase"):
+                            result["set_ups"].setdefault(
+                                class_name, []).append(body)
+                    elif qual:
+                        result["out_of_line"].append((qual, name, body))
+                    else:
+                        result["free"].setdefault(name, []).append(body)
+                continue
+            i += 1
+
+    walk(cleaned, "namespace", None)
+    return result
 
 
 def _live(body):
@@ -517,41 +751,40 @@ def _live(body):
     return body if end is None else body[:end]
 
 
-def _cpp_skips_and_asserts(units):
-    """({names that always skip}, {names that assert}) among the functions
-    of `units` ([{name: [body]}], the test file's first, then each file its
-    includes reach): a function skips when a body of it takes a GTEST_SKIP,
-    or calls a function that skips, unconditionally; it asserts when the
-    part of it that runs holds an assertion or a call of a function that
-    asserts, by name, to a fixed point. A name the test file defines is
-    the test file's; one only included files define asserts only when a
-    definition in each of them does, so of two headers' functions of one
-    name the one that asserts is not taken for the other."""
-    own = units[0]
-    definitions = {}
-    for functions in units:
-        for name, bodies in functions.items():
-            if functions is own or name not in own:
-                definitions.setdefault(name, []).append(bodies)
-    skips, asserts = set(), set()
-    changed = True
-    while changed:
-        changed = False
-        for name, files in definitions.items():
-            if name not in skips and any(_skips(body, skips)
-                                         for bodies in files
-                                         for body in bodies):
-                skips.add(name)
-                changed = True
-            if name not in asserts and all(
-                    any(_asserts(body, asserts) for body in bodies)
-                    for bodies in files):
-                asserts.add(name)
-                changed = True
-    return skips, asserts
+def _without_named_lambdas(body):
+    """`body` with the bodies of the lambdas it binds to a name blanked: a
+    skip or assertion there is taken only through a call of that name."""
+    for match in CC_NAMED_LAMBDA.finditer(body):
+        end = _block_end(body, match.end()) - 1
+        body = body[:match.end()] + " " * (end - match.end()) + body[end:]
+    return body
+
+
+def _local_lambdas(body):
+    """{name: [lambda body]} for named lambdas declared inside `body`."""
+    found = {}
+    for match in CC_NAMED_LAMBDA.finditer(body):
+        name = match.group(1)
+        if name in CC_KEYWORDS:
+            continue
+        found.setdefault(name, []).append(
+            body[match.end():_block_end(body, match.end()) - 1])
+    return found
 
 
 def _skips(body, skips):
+    lambdas = _local_lambdas(body)
+    if lambdas:
+        local = set(skips)
+        changed = True
+        while changed:
+            changed = False
+            for name, bodies in lambdas.items():
+                if name not in local and any(_skips(b, local) for b in bodies):
+                    local.add(name)
+                    changed = True
+        skips = local
+        body = _without_named_lambdas(body)
     if _first_unconditional(body, CC_SKIP) is not None:
         return True
     return any(m.group(1) in skips and _unconditional(body, m.start())
@@ -559,25 +792,40 @@ def _skips(body, skips):
 
 
 def _asserts(body, asserts):
+    lambdas = _local_lambdas(body)
+    if lambdas:
+        local = set(asserts)
+        changed = True
+        while changed:
+            changed = False
+            for name, bodies in lambdas.items():
+                if name not in local and all(
+                        _asserts(b, local) for b in bodies):
+                    local.add(name)
+                    changed = True
+        asserts = local
+        body = _without_named_lambdas(body)
     body = _live(body)
     body = CC_LITERAL_TRUTH.sub("", body)
     return bool(CC_ASSERTION.search(body)) or any(
         m.group(1) in asserts for m in CC_CALL.finditer(body))
 
 
-def _without_named_lambdas(body):
-    """`body` with the bodies of the lambdas it binds to a name blanked: a
-    skip there is taken only through a call of that name."""
-    for match in CC_FUNCTION.finditer(body):
-        if match.group(2):
-            end = _block_end(body, match.end()) - 1
-            body = body[:match.end()] + " " * (end - match.end()) + body[end:]
-    return body
-
-
 def _may_skip(body, may):
     """(offset, what) of the first statement of `body` that may skip: a
     GTEST_SKIP, or a call of a function in `may`; else None."""
+    lambdas = _local_lambdas(body)
+    if lambdas:
+        local = set(may)
+        changed = True
+        while changed:
+            changed = False
+            for name, bodies in lambdas.items():
+                if name not in local and any(
+                        _may_skip(b, local) is not None for b in bodies):
+                    local.add(name)
+                    changed = True
+        may = local
     body = _without_named_lambdas(body)
     found = [(m.start(), "GTEST_SKIP()") for m in CC_SKIP.finditer(body)]
     found += [(m.start(), f"{m.group(1)}(), which may skip,")
@@ -585,51 +833,184 @@ def _may_skip(body, may):
     return min(found) if found else None
 
 
-def _cpp_may_skip(units):
-    """{names} of the functions of `units` ([{name: [body]}], read with
-    guarded lines kept) whose body has a GTEST_SKIP, or calls such a
-    function, anywhere, to a fixed point."""
-    may = set()
+def _resolve_cpp_units(parsed_units):
+    """Resolves out-of-line qualified definitions across `parsed_units`
+    ([_cpp_parse]), returning per-unit `(free_defs, free_decls, methods,
+    method_decls, set_ups)` plus the merged class inheritance map."""
+    all_classes = set().union(*(u["classes"] for u in parsed_units))
+    all_namespaces = set().union(*(u["namespaces"] for u in parsed_units))
+    bases = {}
+    resolved = []
+    for u in parsed_units:
+        free = {k: list(v) for k, v in u["free"].items()}
+        methods = {c: {m: list(bs) for m, bs in ms.items()}
+                   for c, ms in u["methods"].items()}
+        set_ups = {c: list(bs) for c, bs in u["set_ups"].items()}
+        for c, parents in u["bases"].items():
+            bases.setdefault(c, []).extend(parents)
+        for qual, name, body in u["out_of_line"]:
+            if qual in all_classes or qual not in all_namespaces:
+                methods.setdefault(qual, {}).setdefault(name, []).append(body)
+                if name in ("SetUp", "SetUpTestSuite", "SetUpTestCase"):
+                    set_ups.setdefault(qual, []).append(body)
+            else:
+                free.setdefault(name, []).append(body)
+        resolved.append((free, u["free_decls"], methods, u["method_decls"],
+                         set_ups))
+    return resolved, bases
+
+
+def _ancestors(cls, bases):
+    """`cls` followed by its transitive base classes, cycle-safe."""
+    order, seen = [], set()
+    queue = [cls]
+    while queue:
+        cur = queue.pop(0)
+        if cur in seen:
+            continue
+        seen.add(cur)
+        order.append(cur)
+        queue.extend(bases.get(cur, ()))
+    return order
+
+
+def _cpp_skips_and_asserts(parsed_units):
+    """Computes free-function and per-class method skip/assert sets across
+    `parsed_units` (the test file first, then each reached file):
+    - Free functions see only free functions (never class members). A free
+      function declared without a body in a reached unit contributes an empty
+      definition list so it cannot borrow another header's definition.
+    - Class methods see free functions and methods of their own class and
+      its transitive base classes (never unrelated classes)."""
+    resolved, bases = _resolve_cpp_units(parsed_units)
+    own_free = resolved[0][0]
+    free_defs = {}
+    for idx, (free, free_decls, _, _, _) in enumerate(resolved):
+        for name, bodies in free.items():
+            if idx == 0 or name not in own_free:
+                free_defs.setdefault(name, []).append(bodies)
+        for name in free_decls:
+            if name not in free and (idx == 0 or name not in own_free):
+                free_defs.setdefault(name, []).append([])
+
+    own_methods = resolved[0][2]
+    method_defs = {}  # (cls, name) -> [[bodies], ...]
+    for idx, (_, _, methods, method_decls, _) in enumerate(resolved):
+        for cls, ms in methods.items():
+            own_cls = own_methods.get(cls, {})
+            for name, bodies in ms.items():
+                if idx == 0 or name not in own_cls:
+                    method_defs.setdefault((cls, name), []).append(bodies)
+        for cls, decls in method_decls.items():
+            own_cls = own_methods.get(cls, {})
+            cls_methods = methods.get(cls, {})
+            for name in decls:
+                if name not in cls_methods and (idx == 0 or name not in own_cls):
+                    method_defs.setdefault((cls, name), []).append([])
+
+    all_classes = (set(bases) | {c for c, _ in method_defs}
+                   | {c for _, _, _, _, su in resolved for c in su})
+    chain = {c: _ancestors(c, bases) for c in all_classes}
+
+    free_skips, free_asserts = set(), set()
+    method_skips, method_asserts = set(), set()  # (cls, name)
+
+    def visible_skips(cls):
+        return free_skips | {
+            m for anc in chain.get(cls, (cls,))
+            for c, m in method_skips if c == anc}
+
+    def visible_asserts(cls):
+        # Nearest class in cls's inheritance chain that defines/declares m wins.
+        visible = set(free_asserts)
+        decided = set()
+        for anc in chain.get(cls, (cls,)):
+            for c, m in method_defs:
+                if c == anc and m not in decided:
+                    decided.add(m)
+                    if (c, m) in method_asserts:
+                        visible.add(m)
+        return visible
+
     changed = True
     while changed:
         changed = False
-        for functions in units:
-            for name, bodies in functions.items():
-                if name not in may and any(_may_skip(body, may)
-                                           for body in bodies):
-                    may.add(name)
+        for name, files in free_defs.items():
+            if name not in free_skips and any(_skips(body, free_skips)
+                                              for bodies in files
+                                              for body in bodies):
+                free_skips.add(name)
+                changed = True
+            if name not in free_asserts and files and all(
+                    any(_asserts(body, free_asserts) for body in bodies)
+                    for bodies in files):
+                free_asserts.add(name)
+                changed = True
+        for (cls, name), files in method_defs.items():
+            v_skips = visible_skips(cls)
+            if (cls, name) not in method_skips and any(
+                    _skips(body, v_skips)
+                    for bodies in files for body in bodies):
+                method_skips.add((cls, name))
+                changed = True
+            v_asserts = visible_asserts(cls)
+            if (cls, name) not in method_asserts and files and all(
+                    any(_asserts(body, v_asserts) for body in bodies)
+                    for bodies in files):
+                method_asserts.add((cls, name))
+                changed = True
+    return (free_skips, free_asserts, visible_skips, visible_asserts,
+            resolved, bases)
+
+
+def _cpp_may_skip(parsed_units):
+    """(free_may, visible_may_fn) of functions/methods that may skip at run
+    time across `parsed_units`."""
+    resolved, bases = _resolve_cpp_units(parsed_units)
+    all_classes = (set(bases) | {c for _, _, ms, _, _ in resolved for c in ms}
+                   | {c for _, _, _, _, su in resolved for c in su})
+    chain = {c: _ancestors(c, bases) for c in all_classes}
+    free_may, method_may = set(), set()
+
+    def visible_may(cls):
+        return free_may | {
+            m for anc in chain.get(cls, (cls,))
+            for c, m in method_may if c == anc}
+
+    changed = True
+    while changed:
+        changed = False
+        for free, _, methods, _, _ in resolved:
+            for name, bodies in free.items():
+                if name not in free_may and any(
+                        _may_skip(b, free_may) is not None for b in bodies):
+                    free_may.add(name)
                     changed = True
-    return may
+            for cls, ms in methods.items():
+                v_may = visible_may(cls)
+                for name, bodies in ms.items():
+                    if (cls, name) not in method_may and any(
+                            _may_skip(b, v_may) is not None for b in bodies):
+                        method_may.add((cls, name))
+                        changed = True
+    return free_may, visible_may
 
 
-def _cpp_classes(text):
-    """[(class, [base], [SetUp body])] of the classes `text` defines."""
-    classes = []
-    for match in CC_CLASS.finditer(text):
-        body = text[match.end():_block_end(text, match.end()) - 1]
-        classes.append((match.group(1), re.findall(
-            r"(\w+)\s*(?:<[^>]*>)?\s*(?:,|$)", match.group(2) or ""),
-            [body[set_up.end():_block_end(body, set_up.end()) - 1]
-             for set_up in CC_SET_UP.finditer(body)]))
-    return classes
-
-
-def _fixtures(classes, skipping):
-    """{fixture: why} of `classes` (_cpp_classes') whose SetUp (or
-    SetUpTestSuite) `skipping(body)` holds for, or that derive from one
-    that does: every TEST_F of theirs takes it."""
-    bases, found = {}, {}
-    for name, parents, set_ups in classes:
-        bases.setdefault(name, []).extend(parents)
-        if any(skipping(body) for body in set_ups):
-            found.setdefault(name, f"fixture {name}'s SetUp")
+def _fixtures(resolved, bases, skipping_for):
+    """{fixture: why} of classes whose SetUp (or SetUpTestSuite)
+    `skipping_for(cls, body)` holds for, or that derive from one that does."""
+    found = {}
+    for _, _, _, _, set_ups in resolved:
+        for cls, bodies in set_ups.items():
+            if any(skipping_for(cls, body) for body in bodies):
+                found.setdefault(cls, f"fixture {cls}'s SetUp")
     changed = True
     while changed:
         changed = False
-        for name, parents in bases.items():
+        for cls, parents in bases.items():
             parent = next((p for p in parents if p in found), None)
-            if name not in found and parent:
-                found[name] = found[parent]
+            if cls not in found and parent:
+                found[cls] = found[parent]
                 changed = True
     return found
 
@@ -637,8 +1018,8 @@ def _fixtures(classes, skipping):
 def _cpp_file(raw, host):
     """What the analysis reads of one C++ file compiled on `host`, its
     comments and strings stripped: the lines compiled there (`sure`), and
-    those with the guarded ones (`maybe`), the functions of each, the
-    classes of `maybe`, and its quoted `#include`s outside dead lines, each
+    those with the guarded ones (`maybe`), the parsed declarations and
+    definitions of each, and its quoted `#include`s outside dead lines, each
     with its line's state."""
     stripped = _strip_cpp_comments_and_strings(raw)
     states = _host_lines(stripped.split("\n"), host)
@@ -651,8 +1032,7 @@ def _cpp_file(raw, host):
             unit["includes"].append((include.group(1), state))
     for key, keep in (("sure", (CODE,)), ("maybe", (CODE, GUARDED))):
         unit[key] = _project(stripped, states, keep)
-        unit[f"{key}_functions"] = _cpp_functions(unit[key])
-    unit["maybe_classes"] = _cpp_classes(unit["maybe"])
+        unit[f"{key}_parsed"] = _cpp_parse(unit[key])
     return unit
 
 
@@ -661,10 +1041,11 @@ def _cpp_units(text, path, sources, host):
     `#include`s reach (Sources.include) on `host`, the test file first. A
     file reached only through a guarded include has no sure part."""
     units, seen = [], set()
+    empty_parsed = _cpp_parse("")
 
     def visit(file_path, unit, certain):
         units.append(unit if certain else dict(
-            unit, sure=" " * len(unit["sure"]), sure_functions={}))
+            unit, sure=" " * len(unit["sure"]), sure_parsed=empty_parsed))
         if sources is None or file_path is None:
             return
         for name, state in unit["includes"]:
@@ -694,37 +1075,47 @@ def _host_cases(units):
     present.
     Guarded: the tests compiled there only under a condition the lint
     cannot decide."""
-    _, asserts = _cpp_skips_and_asserts(
-        [unit["sure_functions"] for unit in units])
+    _, free_asserts, _, visible_asserts, _, _ = _cpp_skips_and_asserts(
+        [unit["sure_parsed"] for unit in units])
     # A skip on a guarded line is read as compiled: always taken when its
     # statement runs whenever the body does.
-    skips, _ = _cpp_skips_and_asserts(
-        [unit["maybe_functions"] for unit in units])
-    may = _cpp_may_skip([unit["maybe_functions"] for unit in units])
-    classes = [c for unit in units for c in unit["maybe_classes"]]
-    skipped = _fixtures(classes, lambda body: _skips(body, skips))
-    may_fixtures = _fixtures(classes,
-                             lambda body: _may_skip(body, may) is not None)
+    (free_skips, _, visible_skips, _, maybe_resolved,
+     maybe_bases) = _cpp_skips_and_asserts(
+         [unit["maybe_parsed"] for unit in units])
+    free_may, visible_may = _cpp_may_skip(
+        [unit["maybe_parsed"] for unit in units])
+    skipped = _fixtures(
+        maybe_resolved, maybe_bases,
+        lambda cls, body: _skips(body, visible_skips(cls)))
+    may_fixtures = _fixtures(
+        maybe_resolved, maybe_bases,
+        lambda cls, body: _may_skip(body, visible_may(cls)) is not None)
     sure, maybe = units[0]["sure"], units[0]["maybe"]
     cases = {}
     for match in CC_TEST.finditer(sure):
-        suite, name = match.group(1), match.group(2)
+        macro, suite, name = match.group(1), match.group(2), match.group(3)
         body = sure[match.end():_block_end(sure, match.end()) - 1]
         compiled = maybe[match.end():_block_end(maybe, match.end()) - 1]
+        is_fixture = macro in ("TEST_F", "TEST_P")
+        allowed_asserts = (visible_asserts(suite) if is_fixture
+                           else free_asserts)
+        allowed_skips = visible_skips(suite) if is_fixture else free_skips
+        allowed_may = visible_may(suite) if is_fixture else free_may
         if (suite.startswith("DISABLED_") or name.startswith("DISABLED_")
-                or suite in skipped or _skips(compiled, skips)
-                or not _asserts(body, asserts)):
+                or (is_fixture and suite in skipped)
+                or _skips(compiled, allowed_skips)
+                or not _asserts(body, allowed_asserts)):
             continue
-        skip = _may_skip(compiled, may)
+        skip = _may_skip(compiled, allowed_may)
         why = ""
         if skip:
             line = maybe.count("\n", 0, match.end() + skip[0]) + 1
             why = f"{skip[1]} on line {line} is conditional"
-        elif suite in may_fixtures:
+        elif is_fixture and suite in may_fixtures:
             why = f"{may_fixtures[suite]} may skip"
         if cases.get(name) != "":
             cases[name] = why
-    guarded = {match.group(2) for match in CC_TEST.finditer(maybe)
+    guarded = {match.group(3) for match in CC_TEST.finditer(maybe)
                if not sure[match.start():match.end()].strip()}
     return cases, guarded
 
