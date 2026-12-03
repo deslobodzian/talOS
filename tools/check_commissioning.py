@@ -2,6 +2,7 @@
 
     python3 tools/check_commissioning.py --base <rev>   # from the workspace
     python3 tools/check_commissioning.py --unpushed
+    python3 tools/check_commissioning.py --pre-push [--remote <name>]
 
 RULES.md 4: an agent never sets `commissioned = true` or changes a physical
 CAN id (or moves a device to another CAN bus, which changes its physical CAN
@@ -126,11 +127,24 @@ event adds (a pull request's or topic branch's merge base with main; on
 main, the previous tip, or after a force push its merge base with HEAD),
 and the job fails, naming why, when no such base exists
 (.github/workflows/continuous-integration.yaml, "Choose the diff base").
-A robot repository runs it on its own history as `bazel run
-@talos//tools:check_commissioning -- --base origin/main`
-(examples/robot_repo/prepush.sh, which `new_robot --standalone` copies):
-under `bazel run` it judges the git repository of the workspace bazel ran
-in (`BUILD_WORKSPACE_DIRECTORY`), not its runfiles directory.
+A robot repository runs it on its own history through
+`examples/robot_repo/prepush.sh` (which `new_robot --standalone` copies):
+`bash prepush.sh` runs `--base origin/main` on `HEAD` (exiting 2 if an
+earlier `prepush.sh --install` hook without `--hook` is still installed or if
+non-tty stdin carries pre-push-shaped lines), while the installed git
+`pre-push` hook runs `--pre-push [--remote=<name>]`, reading git's
+`<local_ref> <local_oid> <remote_ref> <remote_oid>` lines from stdin and
+checking each pushed ref's new commits (skipping deletions, peeling tags to
+their commits, using the remote's `main` branch when creating a new ref or
+when the remote object is absent locally, exiting 0 without judging `HEAD`
+when stdin is empty because git sends no lines when nothing is being pushed,
+and failing closed on malformed lines, non-commit objects, or missing or
+unrelated history). Git's stdin pipe must reach `--pre-push` unchanged (any
+wrapper that drains or drops stdin before it passes silently; `prepush.sh
+--install` chains an existing custom hook via `pre-push.local` so stdin is
+buffered once, and `prepush.sh --hook` refuses non-pipe stdin). Under
+`bazel run` it judges the git repository of the workspace bazel ran in
+(`BUILD_WORKSPACE_DIRECTORY`), not its runfiles directory.
 """
 
 import argparse
@@ -1057,7 +1071,8 @@ def commit_findings(pinned, commit, parents, reach=None, raw_records=None,
     return out
 
 
-def _check_commits(pinned, rev_args, require_shared_base=None):
+def _check_commits(pinned, rev_args, require_shared_base=None, seen=None,
+                   blobs=None, reach=None):
     """Judge every un-trailered commit in `rev_args` using a single NUL-framed
     `git log` (and one batched `diff-tree --stdin` for any merge commits)."""
     if (require_shared_base is not None
@@ -1081,9 +1096,14 @@ def _check_commits(pinned, rev_args, require_shared_base=None):
         # `anc(base)`, proving shared history without a separate `merge-base`.
         # Otherwise (empty range, root commit, or shallow boundary) verify it.
         git("merge-base", require_shared_base, "HEAD")
-    unchecked = [(commit, parents, raw_records)
-                 for commit, parents, has_trailer, raw_records in commits
-                 if not has_trailer]
+    unchecked = []
+    for commit, parents, has_trailer, raw_records in commits:
+        if seen is not None:
+            if commit in seen:
+                continue
+            seen.add(commit)
+        if not has_trailer:
+            unchecked.append((commit, parents, raw_records))
     if not unchecked:
         return []
     merge_queries = [
@@ -1094,9 +1114,12 @@ def _check_commits(pinned, rev_args, require_shared_base=None):
     ]
     merge_diffs = (batch_diff_tree(pinned, merge_queries)
                    if merge_queries else {})
-    blobs = BlobBatch()
+    own_blobs = blobs is None
+    if own_blobs:
+        blobs = BlobBatch()
     try:
-        reach = Reach(pinned, read_blob=blobs.read)
+        if reach is None:
+            reach = Reach(pinned, read_blob=blobs.read)
         found = []
         for commit, parents, raw_records in unchecked:
             if len(parents) > 1:
@@ -1113,7 +1136,89 @@ def _check_commits(pinned, rev_args, require_shared_base=None):
                 found.append(f"{commit[:12]} {path}: {what}")
         return found
     finally:
-        blobs.close()
+        if own_blobs:
+            blobs.close()
+
+
+def parse_pre_push_lines(text):
+    """Parse git pre-push stdin `<local_ref> <local_oid> <remote_ref> <remote_oid>`
+    lines into `(local_ref, local_oid, remote_ref, remote_oid)` tuples. Splits
+    from the right so local revision expressions containing spaces (such as
+    `HEAD^{/a note}`) are preserved, and fails closed on blank, truncated,
+    extra-field, tab/padding, mixed-length, or non-hex lines."""
+    updates = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if "\t" in line or "\r" in line:
+            raise CannotCheck(
+                f"--pre-push: malformed stdin line {lineno}: {line!r}")
+        parts = line.rsplit(" ", 3)
+        if len(parts) != 4 or any(not part for part in parts):
+            raise CannotCheck(
+                f"--pre-push: malformed stdin line {lineno}: {line!r}")
+        local_ref, local_oid, remote_ref, remote_oid = parts
+        if local_ref != local_ref.strip():
+            raise CannotCheck(
+                f"--pre-push: malformed stdin line {lineno}: {line!r}")
+        local_oid = local_oid.lower()
+        remote_oid = remote_oid.lower()
+        if (not OID_RE.fullmatch(local_oid) or
+                not OID_RE.fullmatch(remote_oid) or
+                len(local_oid) != len(remote_oid)):
+            raise CannotCheck(
+                f"--pre-push: invalid object id on line {lineno}: {line!r}")
+        updates.append((local_ref, local_oid, remote_ref, remote_oid))
+    return updates
+
+
+def _is_zero_oid(oid):
+    return set(oid) == {"0"}
+
+
+def _try_resolve_commit(rev):
+    proc = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "--end-of-options",
+         f"{rev}^{{commit}}"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        check=False)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _resolve_commit(rev, label):
+    oid = _try_resolve_commit(rev)
+    if oid is None:
+        raise CannotCheck(f"--pre-push: {label} ({rev}) is not a commit")
+    return oid
+
+
+def _require_shared_history(base, commit, label):
+    proc = subprocess.run(
+        ["git", "merge-base", base, commit],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        check=False)
+    if proc.returncode == 0:
+        return
+    detail = proc.stderr.strip() or (
+        f"no common history between {label} ({commit[:12]}) and {base[:12]}"
+        if proc.returncode == 1 else f"git merge-base exited {proc.returncode}")
+    raise CannotCheck(f"--pre-push: {detail}")
+
+
+def _resolve_remote_main(remote):
+    candidates = []
+    if remote:
+        remotes = set(git("remote").splitlines())
+        if remote in remotes:
+            candidates.append(f"refs/remotes/{remote}/main")
+    if "refs/remotes/origin/main" not in candidates:
+        candidates.append("refs/remotes/origin/main")
+    for ref in candidates:
+        oid = _try_resolve_commit(ref)
+        if oid is not None:
+            return oid
+    wanted = " or ".join(candidates)
+    raise CannotCheck(
+        f"--pre-push: no remote main branch ({wanted}) shows which commits "
+        f"are new; fetch first")
 
 
 def check(base=None):
@@ -1136,6 +1241,48 @@ def check(base=None):
                           require_shared_base=base)
 
 
+def check_pre_push(stdin_text, remote=None):
+    """Check every pushed ref's new commits from git pre-push stdin lines.
+
+    Deletions (all-zero local OID) are skipped. Empty stdin returns no
+    findings (git passes no lines when nothing is being pushed, such as
+    "Everything up-to-date"; `--pre-push` never falls back to judging HEAD).
+    Existing remote refs check `<remote_oid>..<local_commit>` when
+    `<remote_oid>` is present locally as a commit, requiring shared history;
+    new remote refs (all-zero remote OID) or unfetched remote OIDs check
+    `<remote>/main..<local_commit>` (falling back to `origin/main`, failing
+    closed if absent or unrelated)."""
+    pinned = pinned_git()
+    updates = parse_pre_push_lines(stdin_text)
+    if not updates:
+        return []
+
+    remote_main = None
+    seen = set()
+    found = []
+    blobs = BlobBatch()
+    try:
+        reach = Reach(pinned, read_blob=blobs.read)
+        for local_ref, local_oid, _remote_ref, remote_oid in updates:
+            if _is_zero_oid(local_oid):
+                continue
+            local_commit = _resolve_commit(local_oid, local_ref)
+            base = None
+            if not _is_zero_oid(remote_oid):
+                base = _try_resolve_commit(remote_oid)
+            if base is None:
+                if remote_main is None:
+                    remote_main = _resolve_remote_main(remote)
+                base = remote_main
+            _require_shared_history(base, local_commit, local_ref)
+            found.extend(_check_commits(
+                pinned, [local_commit, "--not", base],
+                seen=seen, blobs=blobs, reach=reach))
+        return found
+    finally:
+        blobs.close()
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     which = parser.add_mutually_exclusive_group(required=True)
@@ -1143,7 +1290,15 @@ def main(argv):
                        help="check the commits since the merge base with this")
     which.add_argument("--unpushed", action="store_true",
                        help="check the commits on no branch of origin")
+    which.add_argument("--pre-push", action="store_true",
+                       help="read git pre-push ref lines from stdin and check "
+                            "each pushed ref's new commits")
+    parser.add_argument("--remote",
+                        help="remote name git passed to pre-push "
+                             "(with --pre-push)")
     args = parser.parse_args(argv)
+    if args.remote is not None and not args.pre_push:
+        parser.error("--remote requires --pre-push")
     # `bazel run` starts it in the runfiles directory; the repository to
     # judge is the workspace bazel ran in (a robot repository's prepush.sh).
     workspace = os.environ.get("BUILD_WORKSPACE_DIRECTORY")
@@ -1154,7 +1309,10 @@ def main(argv):
             print(f"check_commissioning: {error}", file=sys.stderr)
             return 2
     try:
-        found = check(args.base)
+        if args.pre_push:
+            found = check_pre_push(sys.stdin.read(), remote=args.remote)
+        else:
+            found = check(args.base)
     except CannotCheck as error:
         print(f"check_commissioning: {error}", file=sys.stderr)
         return 2

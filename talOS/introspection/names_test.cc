@@ -2178,6 +2178,137 @@ TEST(LintGraph, OperatorProducerTeleopLaneWithoutArmingIsAnError) {
     const auto diagnostics = LintGraph(nodes, {{"arm", {"teleop"}}}, modes);
     EXPECT_TRUE(diagnostics.empty()) << Describe(diagnostics);
   }
+
+  {
+    SCOPED_TRACE(
+        "remapped teleop lane on a non-lane-shaped topic still requires "
+        "OperatorArming (command role, state role, and self-remap), while "
+        "armed or autonomous-only remaps pass");
+    const TargetSources sources{{"lift", {"teleop", "auto"}}};
+    const TargetModeSources modes{
+        {"lift", {{"teleop", {"teleop"}}, {"autonomous", {"auto"}}}}};
+
+    // Unarmed explicit DS reader writing /operator/command/lift where lift's
+    // Target reads target/teleop -> refused regardless of coverage.
+    {
+      const TargetLanes remapped{{"lift",
+                                  {{"teleop", "/operator/command/lift"},
+                                   {"auto", "/lift/target/auto"}}}};
+      const std::vector<NodeShape> unarmed = {
+          bridge({Watcher("/hw/request/lift")}),
+          {"driver",
+           "//robot/driver:node",
+           {Watcher("/hw/state/driver_station"),
+            Sender("/operator/command/lift")}},
+          {"lift",
+           "//robot/lift:node",
+           {LaneRead("/operator/command/lift"),
+            Sender("/hw/request/lift", 32, kSourceFlagHardwareRequest)}},
+      };
+      for (const bool coverage : {false, true}) {
+        const auto diagnostics =
+            LintGraph(unarmed, sources, modes, coverage, remapped);
+        const auto* err =
+            Find(diagnostics, Severity::ERROR, "/operator/command/lift");
+        ASSERT_NE(err, nullptr) << coverage << Describe(diagnostics);
+        EXPECT_TRUE(Names(err->message, "driver")) << err->message;
+        EXPECT_NE(err->message.find("OperatorArming"), std::string::npos)
+            << err->message;
+        EXPECT_NE(err->message.find("REQ-SAFE-14"), std::string::npos)
+            << err->message;
+      }
+
+      // Armed writer on the same remapped non-lane topic produces no
+      // OperatorArming error.
+      const std::vector<NodeShape> armed = {
+          bridge({Watcher("/hw/request/lift")}),
+          {"driver",
+           "//robot/driver:node",
+           {Watcher("/hw/state/driver_station"),
+            Sender("/operator/command/lift", 32, kSourceFlagOperatorArming)}},
+          {"lift",
+           "//robot/lift:node",
+           {LaneRead("/operator/command/lift"),
+            Sender("/hw/request/lift", 32, kSourceFlagHardwareRequest)}},
+      };
+      const auto armed_diags =
+          LintGraph(armed, sources, modes, false, remapped);
+      EXPECT_EQ(Find(armed_diags, Severity::ERROR, "/operator/command/lift"),
+                nullptr)
+          << Describe(armed_diags);
+    }
+
+    // Non-command role (/driver/state) remapped as lift's teleop lane is also
+    // refused unarmed.
+    {
+      const TargetLanes state_remap{
+          {"lift",
+           {{"teleop", "/driver/state"}, {"auto", "/lift/target/auto"}}}};
+      const std::vector<NodeShape> nodes = {
+          bridge({Watcher("/hw/request/lift")}),
+          {"driver",
+           "//robot/driver:node",
+           {Watcher("/hw/state/driver_station"), Sender("/driver/state")}},
+          {"lift",
+           "//robot/lift:node",
+           {LaneRead("/driver/state"),
+            Sender("/hw/request/lift", 32, kSourceFlagHardwareRequest)}},
+      };
+      const auto diagnostics =
+          LintGraph(nodes, sources, modes, false, state_remap);
+      const auto* err = Find(diagnostics, Severity::ERROR, "/driver/state");
+      ASSERT_NE(err, nullptr) << Describe(diagnostics);
+      EXPECT_TRUE(Names(err->message, "driver")) << err->message;
+      EXPECT_NE(err->message.find("OperatorArming"), std::string::npos)
+          << err->message;
+    }
+
+    // Self-remap: lift itself reading DS explicitly and publishing /lift/state
+    // while its Target reads target/teleop on /lift/state is refused unarmed,
+    // matching node startup (TeleopLaneReason).
+    {
+      const TargetLanes self_remap{
+          {"lift", {{"teleop", "/lift/state"}, {"auto", "/lift/target/auto"}}}};
+      const std::vector<NodeShape> nodes = {
+          bridge({Watcher("/hw/request/lift")}),
+          {"lift",
+           "//robot/lift:node",
+           {Watcher("/hw/state/driver_station"), LaneRead("/lift/state"),
+            Sender("/lift/state"),
+            Sender("/hw/request/lift", 32, kSourceFlagHardwareRequest)}},
+      };
+      const auto diagnostics =
+          LintGraph(nodes, sources, modes, false, self_remap);
+      const auto* err = Find(diagnostics, Severity::ERROR, "/lift/state");
+      ASSERT_NE(err, nullptr) << Describe(diagnostics);
+      EXPECT_TRUE(Names(err->message, "lift")) << err->message;
+      EXPECT_NE(err->message.find("OperatorArming"), std::string::npos)
+          << err->message;
+    }
+
+    // Non-lane-shaped remap of an autonomous-only source requires no arming.
+    {
+      const TargetLanes auto_remap{{"lift",
+                                    {{"teleop", "/lift/target/teleop"},
+                                     {"auto", "/operator/command/auto"}}}};
+      const std::vector<NodeShape> nodes = {
+          bridge({Watcher("/hw/request/lift")}),
+          {"autonomous",
+           "//robot/autonomous:node",
+           {Watcher("/hw/state/driver_station"),
+            Sender("/operator/command/auto")}},
+          {"lift",
+           "//robot/lift:node",
+           {LaneRead("/operator/command/auto"),
+            Sender("/hw/request/lift", 32, kSourceFlagHardwareRequest)}},
+      };
+      const auto diagnostics =
+          LintGraph(nodes, sources, modes, false, auto_remap);
+      EXPECT_EQ(Find(diagnostics, Severity::ERROR, "/operator/command/auto"),
+                nullptr)
+          << Describe(diagnostics);
+    }
+  }
 }
 
 TEST(HardwareConfig, SensorVelocityLimitIsAdvisoryAndUsesMechanismRatio) {

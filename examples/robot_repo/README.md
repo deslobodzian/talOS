@@ -225,27 +225,57 @@ test reads files Bazel does not track, so it runs every time (`external`).
 
 ## Commissioning
 
-`prepush.sh` runs talOS's commissioning check (RULES.md 4, REQ-DEV-33),
-`bazel run @talos//tools:check_commissioning -- --base origin/main`, on
-the git repository it is in, from the workspace Bazel runs in. It fails
-(exit 1), printing `<commit> <file>: <what>`, on each commit since
-`origin/main` that adds, changes or removes `commissioned`, a `can_id` or
-`bus`, an `include`, or a `[[subsystems]]` `path` or `defaults` in a
-config or a file one points at, unless that commit carries the trailer
-`Commissioned-By: <name>` of the person who made it at the robot
+`prepush.sh` runs talOS's commissioning check (RULES.md 4, REQ-DEV-33) on
+the git repository it is in, from the workspace Bazel runs in: `bash
+prepush.sh` runs `bazel run @talos//tools:check_commissioning -- --base
+origin/main` on `HEAD` (exiting 2 if an older `prepush.sh --install` hook
+without `--hook` is still installed or if non-tty stdin carries
+pre-push-shaped lines from a custom hook that omitted `--hook`), while
+`bash prepush.sh --install` installs git's `pre-push` hook running
+`prepush.sh --hook "$@"`, which requires git's stdin pipe (`[ -p /dev/stdin ]`)
+and invokes `check_commissioning --pre-push` to read git's pushed-ref lines
+from stdin and check every pushed ref's new commits (skipping deletions,
+peeling tags to commits, using the remote's `main` branch for new refs or
+unfetched remote commits, and exiting 0 without judging `HEAD` when stdin is
+empty because git sends no lines when nothing is being pushed). Git's stdin
+pipe must reach `--hook` unchanged: any wrapper that drains or drops stdin
+before `--hook` passes silently. It fails (exit 1), printing
+`<commit> <file>: <what>`, on each checked commit that adds, changes or
+removes `commissioned`, a `can_id` or `bus`, an `include`, or a
+`[[subsystems]]` `path` or `defaults` in a config or a file one points at,
+unless that commit carries the trailer `Commissioned-By: <name>` of the person
+who made it at the robot
 ([docs/BRINGUP.md](../../docs/BRINGUP.md#human-commissioning)). A config
 moved, renamed or added whole counts, so a commit adding a mechanism's
-subsystem file needs the trailer too. It exits 2 when there is no `origin/main` (no
-`origin`, or before the first push) or git cannot run the check.
-`bash prepush.sh --install` writes git's `pre-push` hook to run it, so a
-`git push` it refuses sends nothing; it refuses to replace another hook.
+subsystem file needs the trailer too. It exits 2 when there is no remote
+`main` (no `origin`, or before the first push), on malformed stdin or
+unrelated histories, on a stale pre-upgrade hook or non-pipe `--hook` stdin,
+or when git cannot run the check. `bash prepush.sh --install` upgrades an earlier `prepush.sh --install` hook
+in place, moves an existing executable custom hook to `pre-push.local` beside
+it and installs a wrapper that buffers stdin once and runs both hooks (undo
+with `mv <pre-push.local> <pre-push>` using the paths `--install` printed;
+`core.hooksPath` differs from `.git/hooks/`), refuses symlinks, an
+already-existing `pre-push.local`, or a custom hook that already invokes
+`prepush.sh` without `--hook`, and is idempotent on re-run, so a `git push`
+it refuses sends nothing. After updating `prepush.sh` in an existing clone,
+remove any `bash ./prepush.sh` line from your own hook and re-run
+`bash prepush.sh --install`. Exposures no local hook closes: a pre-upgrade
+`bash ./prepush.sh` line placed behind an earlier stdin-draining hook, a user
+wrapper that drains or drops stdin before `--hook`, `git push --no-verify`,
+and clones where `bash prepush.sh --install` was never run.
 Here, inside talOS, it judges talOS's history, where this directory is
 an exempt example. `bazel test //...` does not run it: it judges git
 history, which a copy made by `new_robot` does not have yet.
 `tools/check_robot_repo_scaffold.sh` installs it as the hook in the
 repository `new_robot --standalone` makes and checks that a push changing
-no config passes, a push setting `commissioned = true` and a CAN id is
-refused naming both, and with no `origin` it exits 2.
+no config passes, pushing a non-HEAD branch (and an annotated tag pointing
+to it) setting `commissioned = true` and a CAN id is refused naming both,
+pushing a clean branch, deleting a remote branch, and an up-to-date push of
+`main` while checked out on the dirty branch still pass, `--install` chains
+an existing stdin-draining custom hook via `pre-push.local` (idempotent on
+re-run), both a custom hook omitting `--hook` and an older installed hook
+fail closed until `--install` upgrades it, `--hook </dev/null` exits 2, and
+with no `origin` `bash prepush.sh </dev/null` exits 2.
 
 ## What it shares with talOS
 

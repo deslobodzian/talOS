@@ -1887,19 +1887,24 @@ TEST(RealtimeEventLoop,
   EXPECT_EQ(order, expected);
 }
 
-// An overrunning callback that pushes Poller::now() past run_until(end) must
-// not cause timers with deadline > end to be dispatched before run_until exits.
+// An overrunning callback that pushes the loop's clock past run_until(end)
+// must not cause timers with deadline > end to be dispatched before run_until
+// exits. Uses Options::now so end is fixed before the run starts and no OS
+// preemption can skip `first`.
 TEST(RealtimeEventLoop, RunUntilDoesNotDispatchTimersPastEndAfterOverrun) {
-  RealtimeEventLoop<> loop;
-  loop.set_delivery(Delivery::BEFORE_TIMERS);
+  static thread_local MonotonicTime fake_now{};
+  fake_now = MonotonicTime::from_nanos(1'000'000'000);
+
+  RealtimeEventLoop<>::Options options;
+  options.delivery = Delivery::BEFORE_TIMERS;
+  options.now = [] { return fake_now; };
+  RealtimeEventLoop<> loop{options};
 
   bool first_fired = false;
   bool past_end_fired = false;
   auto on_first = [&](const Context&) {
     first_fired = true;
-    const MonotonicTime until = Poller::now() + 15ms;
-    while (Poller::now() < until) {
-    }
+    fake_now += 15ms;
   };
   auto on_past_end = [&](const Context&) { past_end_fired = true; };
 
@@ -1907,10 +1912,10 @@ TEST(RealtimeEventLoop, RunUntilDoesNotDispatchTimersPastEndAfterOverrun) {
   const auto past_end_id =
       loop.register_timer("past_end", make_thunk(&on_past_end));
   const MonotonicTime origin = loop.monotonic_now();
-  loop.arm_timer(first_id, origin + 1ms, Duration::zero());
+  loop.arm_timer(first_id, origin, Duration::zero());
   loop.arm_timer(past_end_id, origin + 10ms, Duration::zero());
 
-  loop.run_for(5ms);
+  loop.run_until(origin + 5ms);
   EXPECT_TRUE(first_fired);
   EXPECT_FALSE(past_end_fired)
       << "timer with deadline > end fired after overrunning callback";

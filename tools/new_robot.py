@@ -565,14 +565,29 @@ in a commit carrying the trailer `Commissioned-By: <name>`
 [docs/BRINGUP.md](@TALOS@/docs/BRINGUP.md#human-commissioning)).
 `bash prepush.sh` runs talOS's check of that,
 `bazel run @talos//tools:check_commissioning -- --base origin/main`, on
-every commit since `origin/main`: it prints each commit that adds, changes
+every commit in `origin/main..HEAD`: it prints each commit that adds, changes
 or removes `commissioned`, a `can_id` or `bus`, an `include`, or a
 `[[subsystems]]` `path` or `defaults` in a config without the trailer
 (adding a mechanism's subsystem file counts, so that commit needs it too),
 and exits 1. With no `origin/main` it exits 2. After the first push,
-`bash prepush.sh --install` makes it git's `pre-push` hook, so a `git push`
-it refuses sends nothing. `bazel test //...` does not run it: it judges git
-history, which a fresh copy does not have.
+`bash prepush.sh --install` makes it git's `pre-push` hook (`prepush.sh
+--hook "$@"`, which requires git's stdin pipe and runs `check_commissioning
+--pre-push` on the pushed refs git passes on stdin — including non-HEAD
+branches and tags, skipping deletions, and exiting 0 without judging `HEAD`
+when stdin is empty because nothing is pushed), so a `git push` it refuses
+sends nothing. If an executable custom `pre-push` hook already exists, `--install` moves it
+to `pre-push.local` beside it and installs a wrapper that buffers stdin once
+and feeds both hooks (undo with `mv <pre-push.local> <pre-push>` using the
+paths `--install` printed; `core.hooksPath` differs from `.git/hooks/`);
+git's stdin pipe must reach `--hook` unchanged (any wrapper that drops stdin
+passes silently). After updating `prepush.sh` in an existing clone, remove
+any `bash ./prepush.sh` line from your own hook and re-run
+`bash prepush.sh --install` (`--install` refuses to chain a custom hook that
+still has that line, and `git push` exits 2 on an older installed hook or a
+custom hook omitting `--hook`). Local hooks do not cover `--no-verify`,
+clones without `--install`, a wrapper dropping stdin, or a pre-upgrade
+`bash ./prepush.sh` line behind a stdin-draining hook. `bazel test //...` does
+not run it: it judges git history, which a fresh copy does not have.
 
 `robot_bundle` is what deployment installs on the robot's main processor. It
 carries no Studio, so a deployed robot has no driver dashboard until its

@@ -456,6 +456,46 @@ class CheckCommissioningUnitTest(unittest.TestCase):
                     with self.assertRaises(cc.CannotCheck):
                         batch.read(b1)
 
+    # REQ-DEV-33, RULES.md 4: git pre-push stdin parser accepts valid SHA-1 and
+    # SHA-256 ref-update lines (including deletions and local revisions with
+    # spaces) and fails closed on malformed lines, wrong field counts, mixed
+    # hash lengths, or non-hex OIDs.
+    def test_parse_pre_push_lines(self):
+        a40 = "a" * 40
+        z40 = "0" * 40
+        a64 = "A" * 64
+        z64 = "0" * 64
+        self.assertEqual(cc.parse_pre_push_lines(""), [])
+        self.assertEqual(
+            cc.parse_pre_push_lines(
+                f"refs/heads/tune {a40} refs/heads/tune {z40}\n"
+                f"(delete) {z40} refs/heads/old {a40}\n"
+                f"HEAD^{{/a note}} {a40} refs/heads/tune {z40}\n"
+                f"refs/tags/v1 {a64} refs/tags/v1 {z64}\n"
+            ),
+            [
+                ("refs/heads/tune", a40, "refs/heads/tune", z40),
+                ("(delete)", z40, "refs/heads/old", a40),
+                ("HEAD^{/a note}", a40, "refs/heads/tune", z40),
+                ("refs/tags/v1", a64.lower(), "refs/tags/v1", z64),
+            ],
+        )
+        for bad in (
+            "\n",
+            f"refs/heads/tune {a40} refs/heads/tune\n",
+            f"refs/heads/tune {a40} refs/heads/tune {z40} extra\n",
+            f"refs/heads/tune  {a40} refs/heads/tune {z40}\n",
+            f" refs/heads/tune {a40} refs/heads/tune {z40}\n",
+            f"refs/heads/tune\t{a40}\trefs/heads/tune\t{z40}\n",
+            f"refs/heads/tune not-an-oid refs/heads/tune {z40}\n",
+            f"refs/heads/tune {'g' * 40} refs/heads/tune {z40}\n",
+            f"refs/heads/tune {a40} refs/heads/tune {z64}\n",
+            f"refs/heads/tune --all refs/heads/tune {z40}\n",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(cc.CannotCheck):
+                    cc.parse_pre_push_lines(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

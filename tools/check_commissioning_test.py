@@ -1535,6 +1535,215 @@ class RobotRepositoryTest(ScratchRepository):
         self.assertEqual(status, 2, out)
         self.assertIn("origin/main", out)
 
+    def run_pre_push(self, stdin_text, remote="origin"):
+        """(exit status, output) of `check_commissioning --pre-push`."""
+        out = io.StringIO()
+        argv = ["--pre-push"]
+        if remote is not None:
+            argv.append(f"--remote={remote}")
+        with mock.patch.dict(os.environ,
+                             {"BUILD_WORKSPACE_DIRECTORY": self.repo}), \
+                mock.patch("sys.stdin", io.StringIO(stdin_text)), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
+            status = check_commissioning.main(argv)
+        return status, out.getvalue()
+
+    # REQ-DEV-33, RULES.md 4: --pre-push checks the refs git gives on stdin
+    # rather than HEAD: a dirty non-HEAD branch, multi-ref push, lightweight
+    # and annotated tags, force-push, and orphan branch are all caught; a
+    # clean ref, deletion-only push, and already-up-to-date push pass; empty
+    # stdin judges HEAD and malformed stdin fails closed.
+    def test_pre_push_checks_pushed_refs_not_head(self):
+        zero = "0" * 40
+        main_oid = self.head()
+
+        # Commit a commissioned change on branch `tune`, then check out clean
+        # `main`: HEAD has nothing new, so --base origin/main would pass.
+        self.git("checkout", "-q", "-b", "tune")
+        self.put("robot.toml",
+                 REPOSITORY_ROBOT.replace("commissioned = false",
+                                          "commissioned = true"))
+        self.commit("my_robot: enable commissioned on tune")
+        tune_oid = self.head()
+        self.git("tag", "-a", "v1", "-m", "release v1", tune_oid)
+        ann_tag_oid = self.run_git("rev-parse", "refs/tags/v1").strip()
+        self.git("tag", "v1-light", tune_oid)
+        self.git("checkout", "-q", "main")
+        self.put("README.md", "# my_robot clean\n")
+        self.commit("docs: note on main")
+        clean_main = self.head()
+
+        # 1. Pushing dirty new branch `tune` while HEAD is on clean `main` fails.
+        status, out = self.run_pre_push(
+            f"refs/heads/tune {tune_oid} refs/heads/tune {zero}\n")
+        self.assertEqual(status, 1, out)
+        self.assertIn("robot.toml: changes commissioned at robot.commissioned "
+                      "from false to true", out)
+
+        # 2. Pushing only clean `main` passes even while dirty `tune` exists
+        # locally, and pushing both `main` and `tune` fails on `tune`.
+        status, out = self.run_pre_push(
+            f"refs/heads/main {clean_main} refs/heads/main {main_oid}\n")
+        self.assertEqual((status, out), (0, ""))
+        status, out = self.run_pre_push(
+            f"refs/heads/main {clean_main} refs/heads/main {main_oid}\n"
+            f"refs/heads/tune {tune_oid} refs/heads/tune {zero}\n")
+        self.assertEqual(status, 1, out)
+        self.assertIn(tune_oid[:12], out)
+
+        # 3. Annotated and lightweight tags pointing to dirty `tune` fail, and
+        # pushing both `tune` and `v1` reports the dirty commit once.
+        for label, line in (
+            ("annotated", f"refs/tags/v1 {ann_tag_oid} refs/tags/v1 {zero}\n"),
+            ("lightweight",
+             f"refs/tags/v1-light {tune_oid} refs/tags/v1-light {zero}\n"),
+        ):
+            with self.subTest(tag=label):
+                status, out = self.run_pre_push(line)
+                self.assertEqual(status, 1, out)
+                self.assertIn("robot.toml: changes commissioned", out)
+        status, out = self.run_pre_push(
+            f"refs/heads/tune {tune_oid} refs/heads/tune {zero}\n"
+            f"refs/tags/v1 {ann_tag_oid} refs/tags/v1 {zero}\n")
+        self.assertEqual(status, 1, out)
+        self.assertEqual(out.count(tune_oid[:12]), 1, out)
+
+        # 4. Updating an existing remote branch checks its new commits; an
+        # unfetched remote OID falls back to remote main and still catches it.
+        status, out = self.run_pre_push(
+            f"refs/heads/tune {tune_oid} refs/heads/tune {main_oid}\n")
+        self.assertEqual(status, 1, out)
+        status, out = self.run_pre_push(
+            f"refs/heads/tune {tune_oid} refs/heads/tune {'f' * 40}\n")
+        self.assertEqual(status, 1, out)
+
+        # 5. Deletion-only push passes even if HEAD were dirty; deletion plus
+        # a dirty branch still fails on the dirty branch.
+        self.git("checkout", "-q", "tune")
+        status, out = self.run_pre_push(
+            f"(delete) {zero} refs/heads/old {main_oid}\n")
+        self.assertEqual((status, out), (0, ""))
+        status, out = self.run_pre_push(
+            f"(delete) {zero} refs/heads/old {main_oid}\n"
+            f"refs/heads/tune {tune_oid} refs/heads/tune {zero}\n")
+        self.assertEqual(status, 1, out)
+
+        # 6. Empty stdin means git has no refs to push (e.g. "Everything
+        # up-to-date"): exit 0 without judging HEAD, even while checked out on
+        # dirty `tune`, whereas a blank line fails closed (exit 2).
+        status, out = self.run_pre_push("")
+        self.assertEqual((status, out), (0, ""))
+        status, out = self.run_pre_push("\n")
+        self.assertEqual(status, 2, out)
+        # Local revision expressions with spaces still parse and get checked.
+        self.git("checkout", "-q", "main")
+        status, out = self.run_pre_push(
+            f"HEAD^{{/a note}} {tune_oid} refs/heads/tune {zero}\n")
+        self.assertEqual(status, 1, out)
+        self.assertIn("robot.toml: changes commissioned", out)
+
+        # 7. Pushing a new branch to a named remote other than `origin` uses
+        # that remote's `main` (even when `origin` is absent), and URL pushes
+        # fall back to `origin/main`.
+        upstream = scratch()
+        self.git("init", "-q", "--bare", upstream)
+        self.git("remote", "add", "upstream", upstream)
+        self.git("push", "-q", "upstream", f"{main_oid}:refs/heads/main")
+        self.git("fetch", "-q", "upstream")
+        status, out = self.run_pre_push(
+            f"refs/heads/tune {tune_oid} refs/heads/tune {zero}\n",
+            remote=upstream)
+        self.assertEqual(status, 1, out)
+
+        # 8. Orphan branch (no merge base with remote main, naming the cause),
+        # tag to a blob, malformed stdin, --remote without --pre-push, and
+        # missing remote main all fail closed (exit 2).
+        self.git("checkout", "-q", "--orphan", "orphan")
+        self.put("robot.toml", "[robot]\ncommissioned = true\n")
+        self.commit("orphan: commissioned")
+        orphan_oid = self.head()
+        self.git("checkout", "-q", "main")
+        status, out = self.run_pre_push(
+            f"refs/heads/orphan {orphan_oid} refs/heads/orphan {zero}\n")
+        self.assertEqual(status, 2, out)
+        self.assertIn("no common history", out)
+
+        blob_oid = self.run_git("rev-parse", "HEAD:README.md").strip()
+        self.git("tag", "-a", "blobtag", "-m", "blob", blob_oid)
+        blob_tag_oid = self.run_git("rev-parse", "refs/tags/blobtag").strip()
+        status, out = self.run_pre_push(
+            f"refs/tags/blobtag {blob_tag_oid} refs/tags/blobtag {zero}\n")
+        self.assertEqual(status, 2, out)
+
+        status, out = self.run_pre_push("malformed\n")
+        self.assertEqual(status, 2, out)
+
+        with self.assertRaises(SystemExit) as bad_args:
+            with mock.patch("sys.stderr", io.StringIO()):
+                check_commissioning.main(["--base", "origin/main",
+                                          "--remote=origin"])
+        self.assertEqual(bad_args.exception.code, 2)
+
+        # Removing `origin` still lets `upstream` resolve `upstream/main`.
+        self.git("remote", "remove", "origin")
+        status, out = self.run_pre_push(
+            f"refs/heads/tune {tune_oid} refs/heads/tune {zero}\n",
+            remote="upstream")
+        self.assertEqual(status, 1, out)
+        # Removing `upstream` too leaves no remote main -> fail closed (exit 2)
+        # for a real push, while empty stdin (nothing pushed) still exits 0.
+        self.git("remote", "remove", "upstream")
+        status, out = self.run_pre_push(
+            f"refs/heads/tune {tune_oid} refs/heads/tune {zero}\n")
+        self.assertEqual(status, 2, out)
+        status, out = self.run_pre_push("")
+        self.assertEqual((status, out), (0, ""))
+
+    # REQ-DEV-33, RULES.md 4: --pre-push shares the batched log reader so a
+    # pushed signed commit under log.showSignature=true or non-UTF-8
+    # i18n.logOutputEncoding=UTF-16 still reports findings (exit 1).
+    def test_pre_push_resists_show_signature_and_utf16_log_encoding(self):
+        zero = "0" * 40
+        main_oid = self.head()
+        self.git("checkout", "-q", "-b", "signed_tune")
+        self.put("robot.toml",
+                 REPOSITORY_ROBOT.replace("commissioned = false",
+                                          "commissioned = true"))
+        self.git("add", "-A")
+        tree = self.run_git("write-tree").strip()
+        raw_commit = (
+            f"tree {tree}\n"
+            f"parent {main_oid}\n"
+            "author t <t@example.com> 1700000000 +0000\n"
+            "committer t <t@example.com> 1700000000 +0000\n"
+            "gpgsig -----BEGIN PGP SIGNATURE-----\n"
+            " \n"
+            " iQIzBAABCAAdFiEE000000000000000000000000000FAmAAAAAACgkQ\n"
+            " -----END PGP SIGNATURE-----\n"
+            "\n"
+            "my_robot: signed edit without trailer\n"
+        ).encode("utf-8")
+        proc = subprocess.run(
+            ["git", "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=raw_commit, cwd=self.repo, env=ENV,
+            capture_output=True, check=True)
+        signed_oid = proc.stdout.decode("ascii").strip()
+        self.git("reset", "--hard", "-q", signed_oid)
+        self.git("checkout", "-q", "main")
+
+        fake_gpg = os.path.join(scratch(), "fake_gpg_pre_push.sh")
+        with open(fake_gpg, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho 'gpg: Good signature from \"Agent\"' >&2\nexit 0\n")
+        os.chmod(fake_gpg, 0o755)
+        self.git("config", "gpg.program", fake_gpg)
+        self.git("config", "log.showSignature", "true")
+        self.git("config", "i18n.logOutputEncoding", "UTF-16")
+
+        status, out = self.run_pre_push(
+            f"refs/heads/signed_tune {signed_oid} refs/heads/signed_tune {zero}\n")
+        self.assertEqual(status, 1, out)
+        self.assertIn("robot.toml: changes commissioned", out)
+
 
 if __name__ == "__main__":
     unittest.main()

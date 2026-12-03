@@ -85,8 +85,14 @@ class RealtimeEventLoop
     // constructor (a test throws from it to reach the POLL fallback).
     // `arm_wake` stands in for RTMSQueue::arm_wake before each block (a test
     // reports unread data the read never returns, to reach the stall guard).
+    // `now` stands in for Poller::now() (a test drives the loop's clock so an
+    // overrun past run_until(end) cannot race an OS preemption at start); only
+    // for runs that never block in the poller or drain publications, since
+    // Poller::wait_until() and RTMS publication timestamps still use the OS
+    // clock.
     WakeReceiver (*make_wake_receiver)(){nullptr};
     bool (*arm_wake)(RTMSQueue& queue, std::size_t reader_id){nullptr};
+    MonotonicTime (*now)(){nullptr};
   };
 
   // How often the loop has done each thing so far, for measuring what a
@@ -122,12 +128,12 @@ class RealtimeEventLoop
   // its initial schedule out of monotonic_now() during setup and have replay
   // arrive at the same numbers.
   explicit RealtimeEventLoop(Options options = Options{}) : options_{options} {
-    this->set_start_time(Poller::now());
+    this->set_start_time(clock_now());
   }
 
   explicit RealtimeEventLoop(Recorder recorder, Options options = Options{})
       : Base{std::move(recorder)}, options_{options} {
-    this->set_start_time(Poller::now());
+    this->set_start_time(clock_now());
   }
 
   // Chosen once the program has registered everything and before run(): the
@@ -186,7 +192,7 @@ class RealtimeEventLoop
 
   using SendOutcome = typename Base::SendOutcome;
 
-  MonotonicTime now_impl() const { return Poller::now(); }
+  MonotonicTime now_impl() const { return clock_now(); }
 
   void arm_timer(std::uint16_t id, MonotonicTime deadline, Duration period) {
     this->arm_scheduled_timer(scheduler_, id, deadline, period);
@@ -199,7 +205,7 @@ class RealtimeEventLoop
   // Runs until exit() is called.
   void run() { run_until(MonotonicTime::max()); }
 
-  void run_for(Duration duration) { run_until(Poller::now() + duration); }
+  void run_for(Duration duration) { run_until(clock_now() + duration); }
 
   void run_until(MonotonicTime end) {
     if (options_.tick_period <= Duration::zero()) {
@@ -215,7 +221,7 @@ class RealtimeEventLoop
       start_wakeups();
     }
 
-    MonotonicTime now = Poller::now();
+    MonotonicTime now = clock_now();
     // The schedule set up before the run counts from here rather than from
     // the origin: what ran between construction and run() (a node's config,
     // imports and device setup) is not lateness, and would otherwise be
@@ -231,7 +237,7 @@ class RealtimeEventLoop
     }
 
     while (keep_running()) {
-      now = Poller::now();
+      now = clock_now();
 
       if (now >= end) {
         break;
@@ -239,7 +245,7 @@ class RealtimeEventLoop
 
       Expiration expiration{};
       while (keep_running()) {
-        now = Poller::now();
+        now = clock_now();
         if (!scheduler_.pop_expired(std::min(now, end), expiration)) break;
         if (expiration.id == INTERNAL_POLL_TIMER_ID) {
           drain_messages(expiration.deadline, now);
@@ -259,10 +265,10 @@ class RealtimeEventLoop
           if (!drain_messages(expiration.deadline, now) || !keep_running()) {
             break;
           }
-          now = Poller::now();
+          now = clock_now();
         }
         if (!keep_running()) break;
-        now = Poller::now();
+        now = clock_now();
         this->dispatch_timer(expiration.id, expiration.deadline, now,
                              expiration.cycles);
       }
@@ -280,7 +286,7 @@ class RealtimeEventLoop
       // publish-time event_time while quiet watchers keep drain time.
       if (backlog_) {
         const bool woken = backlog_woken_ || has_unread_prompt();
-        const MonotonicTime at = Poller::now();
+        const MonotonicTime at = clock_now();
         drain_messages(at, at, woken);
         continue;
       }
@@ -296,14 +302,17 @@ class RealtimeEventLoop
       }
 
       if (const auto drain = wait_for_publication(deadline)) {
-        drain_messages(*drain, Poller::now(), /*woken=*/true);
+        drain_messages(*drain, clock_now(), /*woken=*/true);
       }
     }
 
-    this->end_run(Poller::now());
+    this->end_run(clock_now());
   }
 
  private:
+  MonotonicTime clock_now() const {
+    return options_.now != nullptr ? options_.now() : Poller::now();
+  }
   struct Transport {
     Transport() = default;
     Transport(const Transport&) = delete;
@@ -411,10 +420,10 @@ class RealtimeEventLoop
                                            *transport.reader_id)
                        : transport.queue->arm_wake(*transport.reader_id);
           })) {
-        return Poller::now();
+        return clock_now();
       }
     }
-    const MonotonicTime now = Poller::now();
+    const MonotonicTime now = clock_now();
     const MonotonicTime backstop =
         options_.wake_backstop < MonotonicTime::max() - now
             ? now + options_.wake_backstop
@@ -428,7 +437,7 @@ class RealtimeEventLoop
         return std::nullopt;
       }
       wake_wait_.drain();
-      return Poller::now();
+      return clock_now();
     }
     if (reason == Poller::WakeReason::DEADLINE && backstop < deadline) {
       return backstop;
@@ -584,7 +593,7 @@ class RealtimeEventLoop
 
         transport.next_sequence = info.sequence + 1;
         transport.stall_guard.reset();
-        now = Poller::now();
+        now = clock_now();
         const MonotonicTime published =
             MonotonicTime::from_nanos(info.publish_time_ns);
         const MonotonicTime event_time = woken && transport.prompt

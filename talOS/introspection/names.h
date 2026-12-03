@@ -703,8 +703,9 @@ inline constexpr std::size_t kMaxOperatorToActuatorHops = 2;
 // source uses) errors; without it the latter is a warning.
 // `target_lanes` says where each subsystem's Target reads each source; a lane
 // a remap moved to another name under `/<subsystem>/target/` that no other
-// source uses is judged as its source's by the lane policy, operator arming
-// and coverage.
+// source uses is judged as its source's by the lane policy and coverage, and
+// operator arming judges every resolved `teleop`-policy lane, tied or not and
+// whatever its shape.
 // Timers are skipped: their names are labels, not topics.
 // A subsystem absent from target_sources is not lane-checked.
 inline std::vector<Diagnostic> LintGraph(
@@ -1247,19 +1248,22 @@ inline std::vector<Diagnostic> LintGraph(
     const std::size_t n = nodes.size();
     std::vector<bool> is_operator_producer(n, false);
     std::vector<bool> is_actuator_owner(n, false);
-    // A teleop-policy lane by its name, or the lane where any subsystem's
-    // Target reads a teleop source (TargetLanes), tied to it or not: either
-    // carries operator input to that subsystem in teleop.
-    const auto is_teleop_target_lane = [&](std::string_view topic,
-                                           std::string_view writer_name) {
-      if (!IsTargetLane(topic)) return false;
-      const auto segments = detail::Segments(topic);
+    // A configured subsystem's teleop-policy lane by its name, or the lane
+    // where that subsystem's Target reads a teleop source (TargetLanes,
+    // resolved through config::ResolveNodeTopic), tied to it or not and
+    // whatever its shape: either carries operator input to that subsystem in
+    // teleop, matching node startup's TeleopLaneReason for configured
+    // subsystems (REQ-SAFE-14).
+    const auto is_teleop_target_lane = [&](std::string_view topic) {
+      const bool lane_shaped = IsTargetLane(topic);
+      const auto segments = lane_shaped ? detail::Segments(topic)
+                                        : std::vector<std::string_view>{};
       for (const auto& [subsystem, policy] : target_mode_sources) {
-        if (subsystem == writer_name) continue;
         const auto teleop = policy.find("teleop");
         if (teleop == policy.end()) continue;
         for (const auto& source : teleop->second) {
-          if ((subsystem == segments[0] && source == segments[2]) ||
+          if ((lane_shaped && subsystem == segments[0] &&
+               source == segments[2]) ||
               effective_lane(subsystem, source) == topic)
             return true;
         }
@@ -1292,8 +1296,8 @@ inline std::vector<Diagnostic> LintGraph(
             (source.flags & kSourceFlagInternalDriverStation) == 0) {
           reads_driver_station = true;
         }
-        const bool teleop_lane = IsSender(source.kind) &&
-                                 is_teleop_target_lane(source.name, node.name);
+        const bool teleop_lane =
+            IsSender(source.kind) && is_teleop_target_lane(source.name);
         if (teleop_lane) writes_teleop_lane = true;
         if (!IsSender(source.kind) && !IsReader(source.kind)) continue;
         if (CheckTopicName(source.name)) continue;
@@ -1311,8 +1315,7 @@ inline std::vector<Diagnostic> LintGraph(
       if (reads_driver_station && writes_teleop_lane) {
         is_operator_producer[i] = true;
         for (const auto& source : node.sources) {
-          if (IsSender(source.kind) &&
-              is_teleop_target_lane(source.name, node.name) &&
+          if (IsSender(source.kind) && is_teleop_target_lane(source.name) &&
               (source.flags & kSourceFlagOperatorArming) == 0) {
             add(Severity::ERROR, source.name,
                 "is written by operator producer " + detail::QuotedName(node) +
