@@ -1,7 +1,8 @@
 """sim.sh's stop on the real clock: the grace it gives the launcher after
 SIGTERM, that a second stop signal during its teardown still leaves it
 waiting for the launcher, that a stop reaching a child it has just forked
-still stops it, and how promptly it leaves when the WPILib simulation exits
+still stops it, that a stop while it waits for the launcher's graph ends it
+promptly, and how promptly it leaves when the WPILib simulation exits
 early.
 
 Each runs sim.sh in sim_sh_test_support's scratch workspace, on stub
@@ -340,7 +341,7 @@ class SimShStopTest(SimShTestCase):
         self._assert_second_signal_waits_for_launcher(
             signal.SIGTERM, lambda pid: os.kill(pid, signal.SIGTERM), 143)
 
-    # REQ-DEV-05, REQ-OPS-03, REQ-OPS-06, REQ-OPS-08
+    # REQ-DEV-05
     @unittest.skipUnless(
         sys.platform.startswith("linux"),
         "holds a child mid-fork by its /proc signal masks, which only Linux "
@@ -353,23 +354,39 @@ class SimShStopTest(SimShTestCase):
         # was recorded after the EXIT trap ran that trap, a second teardown
         # (bash's deferred job wait defeated its BASHPID guard), and on bash
         # 5.3.0 to 5.3.9 then spun in a bare `wait`, leaving sim.sh blocked
-        # in `wait` on it with INT and TERM ignored: this target timed out
-        # on CI's bash 5.3.9. The copy must instead die of the SIGTERM, and
-        # sim.sh exit 130 after one teardown with its launcher ended.
+        # in `wait` on it with INT and TERM ignored. The copy must instead
+        # die of the SIGTERM, and sim.sh exit 130 after one teardown with
+        # its launcher ended. Against the sim.sh whose EXIT trap was set
+        # first, this case passes on bash 5.3.12 and later and failed on
+        # GitHub's bash 5.3.9 (CI run 47105078830: "wait_for: No record of
+        # process N", sim.sh in do_wait, its copy running).
         #
         # The copy is held stopped while it still blocks SIGTERM (inside
         # bash's make_child, before restore_sigmask) until that SIGTERM is
         # pending in it, so the signal lands in the window every run. sim.sh
         # runs on one CPU and this test polls from another, which is what
-        # lets the poll stop a copy that early. A copy found past the window
-        # is let go and the next fork tried, at most `forks` of them, one
-        # per 0.5 s sleep: 20 (at most 15 s with the bound below) keeps even
-        # a case that fails to set up inside the target's 60 s beside the
-        # others, while a copy was held within two forks in each of 20
-        # parallel runs on an 8-CPU host. The forks only set up the
+        # lets the poll stop a copy that early: a host with one CPU, or
+        # without /proc's children lists, cannot set the case up, and skips
+        # it. A fork first seen after its exec is not counted; one held past
+        # the window is let go and the next tried. The setup is bounded by a
+        # 15 s deadline and at most 20 held-and-rejected forks, which keeps
+        # even a case that fails to set up inside the target's 60 s beside
+        # the others, while a copy was held within two forks in each of 20
+        # parallel runs on an 8-CPU host. A capable host that cannot set it
+        # up in that bound fails the case. The forks only set up the
         # precondition; once a copy is held, its stop is asserted once.
-        forks = 20
         cpus = sorted(os.sched_getaffinity(0))
+        if len(cpus) < 2:
+            self.fail("EVIDENCE RUN: would skip: " + f"needs two CPUs to poll sim.sh's forks from "
+                          f"another; this test may run on {len(cpus)}")
+        me = os.getpid()
+        try:
+            with open(f"/proc/{me}/task/{me}/children", encoding="utf-8"):
+                pass
+        except OSError as e:
+            self.fail("EVIDENCE RUN: would skip: " + f"finds sim.sh's forks in /proc/<pid>/task/<pid>/"
+                          f"children, which this host does not offer: {e}")
+        forks = 20
         self.addCleanup(os.sched_setaffinity, 0, set(cpus))
         os.sched_setaffinity(0, {cpus[0]})
         self._setup_fast_stubs()
@@ -406,7 +423,7 @@ class SimShStopTest(SimShTestCase):
         held = None
         tried = 0
         try:
-            with _deadline(forks * 0.5 + 5):
+            with _deadline(15):
                 while held is None and tried < forks:
                     for child in _children(proc.pid):
                         if child in known:
@@ -429,7 +446,7 @@ class SimShStopTest(SimShTestCase):
             pass
         if held is None:
             self.fail(f"no fork of sim.sh's main loop was held with SIGTERM "
-                      f"still blocked: {tried} tried of {forks}:\n{seen}\n"
+                      f"still blocked: {tried} held and let go, of at most {forks}:\n{seen}\n"
                       f"still running:\n{group_listing(proc.pid)}")
         try:
             with _deadline(10):
@@ -453,6 +470,49 @@ class SimShStopTest(SimShTestCase):
         self.assertEqual(out.count("sim.sh: shutting down"), 1, out)
         self.assertIn("sim.sh: session logs in", out)
         self.assertNotIn("wait_for:", out)
+        with open(pid_file, encoding="utf-8") as f:
+            launcher = int(f.read())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(launcher, 0)
+
+    # REQ-DEV-05
+    def test_stop_during_graph_wait_exits_promptly(self):
+        # A stop while sim.sh waits for its launcher's graph.json must end
+        # sim.sh at its next 0.5 s wait, not after the 30 s it gives the
+        # launcher to write it. The stub launcher never writes it; the
+        # SIGINT goes once the launcher has started (its pid file), so it
+        # lands in that wait rather than before the launcher starts. 10 s
+        # bounds a hang only, a third of the 30 s the wait would take.
+        self._setup_fast_stubs()
+        pid_file = os.path.join(self.tmp, "launcher_pid")
+        put(os.path.join(self.root, "bazel-bin", "talOS", "launcher",
+                         "launcher"),
+            "#!/bin/sh\n"
+            f'echo $$ > {shlex.quote(pid_file)}.tmp\n'
+            f'mv {shlex.quote(pid_file)}.tmp {shlex.quote(pid_file)}\n'
+            "exec sleep 30\n",
+            0o755)
+        log_root = os.path.join(self.tmp, "sim_logs_graph_wait")
+        env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
+        proc = self._start(
+            [STOP_BASH, self.sim, "--config", CONFIG, "--sim-gateway",
+             "--no-studio"], env)
+        seen = self._read_until(proc, b"starting node graph", 10)
+        try:
+            with _deadline(10):
+                while not os.path.exists(pid_file):
+                    os.sched_yield()
+        except _Deadline:
+            self.fail(f"the stub launcher never started:\n{seen}\n"
+                      f"still running:\n{group_listing(proc.pid)}")
+        os.kill(proc.pid, signal.SIGINT)
+        rest, _ = self._finish(
+            proc, 10, "sim.sh did not exit after SIGINT in its graph wait",
+            seen)
+        out = seen + (rest or "")
+        self.assertEqual(proc.returncode, 130, out)
+        self.assertEqual(out.count("sim.sh: shutting down"), 1, out)
+        self.assertIn("sim.sh: session logs in", out)
         with open(pid_file, encoding="utf-8") as f:
             launcher = int(f.read())
         with self.assertRaises(ProcessLookupError):
