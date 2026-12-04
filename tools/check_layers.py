@@ -3843,6 +3843,18 @@ def _literal_string_tuple_names(tree, parents, expr):
     def _bound_names(target):
         return {sub.id for sub in ast.walk(target) if isinstance(sub, ast.Name)}
 
+    def _class_stmt_index(node, cls):
+        direct = {id(stmt): idx for idx, stmt in enumerate(cls.body)}
+        cur = node
+        while cur is not None:
+            idx = direct.get(id(cur))
+            if idx is not None:
+                return idx
+            if cur is cls:
+                return None
+            cur = parents.get(cur)
+        return None
+
     def _tuple_strings(node, scope_chain, seen=frozenset()):
         if isinstance(node, ast.Tuple):
             if all(isinstance(el, ast.Constant) and isinstance(el.value, str)
@@ -3857,6 +3869,19 @@ def _literal_string_tuple_names(tree, parents, expr):
         for j, scope in enumerate(scope_chain):
             if name in _scope_params(scope):
                 return None
+            class_body = None
+            node_stmt_idx = None
+            if isinstance(scope, ast.ClassDef):
+                # Class-body statements execute sequentially and fall back to
+                # enclosing scopes if a binding has not run yet (a later
+                # statement, a conditional branch, or after `del`). Accept
+                # class bindings only when every binding of `name` in the class
+                # body is an unconditional top-level statement strictly before
+                # `node`.
+                node_stmt_idx = _class_stmt_index(node, scope)
+                if node_stmt_idx is None:
+                    return None
+                class_body = {id(s): idx for idx, s in enumerate(scope.body)}
             rhs_list = []
             has_other = False
             for st in _iter_scope_nodes(scope):
@@ -3864,19 +3889,31 @@ def _literal_string_tuple_names(tree, parents, expr):
                     matching = [t for t in st.targets
                                 if name in _bound_names(t)]
                     if matching:
-                        if all(isinstance(t, ast.Name) and t.id == name
-                               for t in matching):
+                        if (class_body is not None and
+                                (id(st) not in class_body or
+                                 class_body[id(st)] >= node_stmt_idx)):
+                            has_other = True
+                        elif all(isinstance(t, ast.Name) and t.id == name
+                                 for t in matching):
                             rhs_list.append(st.value)
                         else:
                             has_other = True
                 elif isinstance(st, ast.AnnAssign):
                     if name in _bound_names(st.target):
-                        if (isinstance(st.target, ast.Name) and
+                        if (class_body is not None and
+                                (id(st) not in class_body or
+                                 class_body[id(st)] >= node_stmt_idx)):
+                            has_other = True
+                        elif (isinstance(st.target, ast.Name) and
                                 st.target.id == name and
                                 st.value is not None):
                             rhs_list.append(st.value)
                         else:
                             has_other = True
+                elif isinstance(st, ast.Delete):
+                    if any(isinstance(t, ast.Name) and t.id == name
+                           for t in st.targets):
+                        has_other = True
                 elif isinstance(st, (ast.AugAssign, ast.NamedExpr)):
                     if name in _bound_names(st.target):
                         has_other = True

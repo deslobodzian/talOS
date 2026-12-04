@@ -3052,6 +3052,12 @@ class CheckRobotPythonTest(unittest.TestCase):
              "import talos\n"
              "for k in ('Motor', 'Message'):\n"
              "    getattr(talos, k)\n"),
+            ("class body binds tuple unconditionally before comprehension",
+             "import talos\n"
+             "node = talos.Motor(None, 'x')\n"
+             "class Good:\n"
+             "    FIELDS = ('position', 'velocity')\n"
+             "    vals = [getattr(node, k) for k in FIELDS]\n"),
         )
         for name, source in allowed:
             with self.subTest(allowed=name):
@@ -3149,6 +3155,46 @@ class CheckRobotPythonTest(unittest.TestCase):
              "    A = ('name',)\n"
              "    for k in B:\n"
              "        return getattr(node, k)\n", "`_handle`"),
+            ("class body sequential rebind after alias reads module tuple",
+             "import talos\n"
+             "A = ('_handle',)\n"
+             "node = talos.Node()\n"
+             "class Sneaky:\n"
+             "    B = A\n"
+             "    A = ('name',)\n"
+             "    vals = [getattr(node, k) for k in B]\n", "computed name"),
+            ("class body reads module tuple before later class assignment",
+             "import talos\n"
+             "A = ('_handle',)\n"
+             "node = talos.Node()\n"
+             "class Sneaky:\n"
+             "    vals = [getattr(node, k) for k in A]\n"
+             "    A = ('name',)\n", "computed name"),
+            ("class body conditional binding can fall through to module tuple",
+             "import talos\n"
+             "A = ('_handle',)\n"
+             "node = talos.Node()\n"
+             "class Sneaky:\n"
+             "    if cond:\n"
+             "        A = ('name',)\n"
+             "    vals = [getattr(node, k) for k in A]\n", "computed name"),
+            ("class body inside function reads outer tuple before rebind",
+             "import talos\n"
+             "def f(node):\n"
+             "    A = ('_handle',)\n"
+             "    class Sneaky:\n"
+             "        B = A\n"
+             "        A = ('name',)\n"
+             "        vals = [getattr(node, k) for k in B]\n",
+             "computed name"),
+            ("class body deletes local binding falling through to module tuple",
+             "import talos\n"
+             "A = ('_handle',)\n"
+             "node = talos.Node()\n"
+             "class Sneaky:\n"
+             "    A = ('name',)\n"
+             "    del A\n"
+             "    vals = [getattr(node, k) for k in A]\n", "computed name"),
         )
         for name, source, said in refused:
             with self.subTest(refused=name):
