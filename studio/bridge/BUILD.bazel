@@ -87,6 +87,23 @@ cc_test(
     ],
 )
 
+# WebSocket Origin validation shared by studio_bridge's /telemetry and /drive
+# upgrade handlers. Header-only so edge cases are unit-tested without sockets.
+cc_library(
+    name = "origin",
+    hdrs = ["origin.h"],
+)
+
+cc_test(
+    name = "origin_test",
+    size = "small",
+    srcs = ["tests/origin_test.cc"],
+    deps = [
+        ":origin",
+        "@googletest//:gtest_main",
+    ],
+)
+
 # Static HTTP file serving shared by :studio_bridge and //studio/review:
 # MIME lookup, hashed-asset Cache-Control, path containment, symlink-escape
 # detection and bounded file reading.
@@ -218,6 +235,7 @@ cc_binary(
     visibility = ["//visibility:public"],
     deps = [
         ":drive",
+        ":origin",
         ":pieces",
         ":static_files",
         ":system",

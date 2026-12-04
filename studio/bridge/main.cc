@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "drive.h"
+#include "origin.h"
 #include "pieces.h"
 #include "sim/sim_descriptor.h"
 #include "sim/sim_generated.h"
@@ -1416,7 +1417,38 @@ int main(int argc, char** argv) try {
   // receives keeps it by answering the pings, as browsers do.
   behavior.idleTimeout = static_cast<unsigned short>(idle_timeout_s);
   behavior.sendPingsAutomatically = true;
+  // Browser Origin check on WebSocket upgrades: non-browser clients (CLI,
+  // studio/agent) omit Origin and stay allowed; when an Origin header is
+  // present, require a single valid http(s) Origin matching the request Host
+  // (or a loopback host) to reject cross-origin browser hijacks.
+  const auto check_ws_origin = [](auto* response, auto* request) -> bool {
+    std::string_view origin;
+    int origin_count = 0;
+    std::string_view host;
+    int host_count = 0;
+    for (const auto& [key, value] : *request) {
+      if (key == "origin") {
+        ++origin_count;
+        origin = value;
+      } else if (key == "host") {
+        ++host_count;
+        host = value;
+      }
+    }
+    if (origin_count == 0) return true;
+    if (origin_count == 1 && host_count == 1 &&
+        studio::AllowedWebSocketOrigin(origin, host)) {
+      return true;
+    }
+    response->writeStatus("403 Forbidden")
+        ->writeHeader("Content-Type", "text/plain; charset=utf-8")
+        ->writeHeader("X-Content-Type-Options", "nosniff")
+        ->writeHeader("Cache-Control", kLiveCacheControl)
+        ->end("cross-origin WebSocket upgrade refused\n");
+    return false;
+  };
   behavior.upgrade = [&](auto* response, auto* request, auto* context) {
+    if (!check_ws_origin(response, request)) return;
     if (bridge.clients.clients().size() >= bridge.max_clients) {
       ++bridge.refused;
       response->writeStatus("503 Studio client limit")
@@ -1466,6 +1498,7 @@ int main(int argc, char** argv) try {
   drive_behavior.idleTimeout = behavior.idleTimeout;
   drive_behavior.sendPingsAutomatically = true;
   drive_behavior.upgrade = [&](auto* response, auto* request, auto* context) {
+    if (!check_ws_origin(response, request)) return;
     if (!bridge.layout && !bridge.refusal_mode) {
       response->writeStatus("404 Not Found")->end();
       return;

@@ -1226,6 +1226,76 @@ class BridgeIntegration(unittest.TestCase):
                 for process in processes:
                     self.assertEqual(process.returncode, 0)
 
+    def test_websocket_origin_check_allows_same_host_loopback_and_cli_rejects_cross_origin(self):
+        """WebSocket upgrades allow absent/same-host/loopback Origin and reject cross-origin (403)."""
+        workspace = Path(os.environ["TEST_SRCDIR"]) / os.environ.get("TEST_WORKSPACE", "_main")
+        bridge_bin = workspace / "studio/bridge/studio_bridge"
+        topic = f"/test/telemetry/o{os.getpid()}"
+        processes = []
+
+        def raw_upgrade(port, path, host, extra_headers=""):
+            key = base64.b64encode(os.urandom(16)).decode()
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n"
+                f"{extra_headers}\r\n"
+            ).encode()
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as ws:
+                ws.sendall(req)
+                headers = b""
+                while not headers.endswith(b"\r\n\r\n"):
+                    headers += receive(ws, 1)
+                return headers
+
+        with tempfile.TemporaryDirectory() as webroot:
+            try:
+                bridge = subprocess.Popen(
+                    [str(bridge_bin), topic, "0", webroot,
+                     "--host", "127.0.0.1", "--refusal-reason", "test"],
+                    stdout=subprocess.PIPE, text=True,
+                )
+                processes.append(bridge)
+                port = bound_port(bridge)
+                for path in ("/telemetry", "/drive"):
+                    # Non-browser client omitting Origin: allowed.
+                    self.assertIn(
+                        b"101 Switching Protocols",
+                        raw_upgrade(port, path, f"10.0.0.2:{port}"),
+                        f"{path} without Origin",
+                    )
+                    # Same-host browser Origin: allowed.
+                    self.assertIn(
+                        b"101 Switching Protocols",
+                        raw_upgrade(port, path, f"10.0.0.2:{port}",
+                                    f"Origin: http://10.0.0.2:{port}\r\n"),
+                        f"{path} matching Host Origin",
+                    )
+                    # Loopback dev-server Origin: allowed.
+                    self.assertIn(
+                        b"101 Switching Protocols",
+                        raw_upgrade(port, path, f"10.0.0.2:{port}",
+                                    "Origin: http://127.0.0.1:5173\r\n"),
+                        f"{path} loopback Origin",
+                    )
+                    # Cross-origin browser hijack: refused 403.
+                    for bad in (
+                        "Origin: https://evil.example\r\n",
+                        "Origin: null\r\n",
+                        "Origin: \r\n",
+                        "Origin: http://localhost.evil.example:5800\r\n",
+                        f"Origin: http://10.0.0.2:{port}\r\nOrigin: https://evil.example\r\n",
+                    ):
+                        reply = raw_upgrade(port, path, f"10.0.0.2:{port}", bad)
+                        self.assertIn(b"403 Forbidden", reply, f"{path} {bad!r}: {reply!r}")
+            finally:
+                stop(processes)
+                for process in processes:
+                    self.assertEqual(process.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
