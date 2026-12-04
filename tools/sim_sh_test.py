@@ -487,10 +487,15 @@ class SimShConfigTest(SimShTestCase):
 
         log_root = os.path.join(self.tmp, f"sim_logs_sig_{sig.name}")
         env = dict(self.env, PWD=self.root, TALOS_SIM_LOG_DIR=log_root)
+
+        def preexec():
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+
         proc = subprocess.Popen(
             ["bash", self.sim, "--config", CONFIG, "--headless", "--no-studio"],
             cwd=self.root, env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True)
+            stderr=subprocess.STDOUT, text=True,
+            start_new_session=True, preexec_fn=preexec)
         seen = []
         try:
             for line in proc.stdout:
@@ -499,17 +504,29 @@ class SimShConfigTest(SimShTestCase):
                     break
             else:
                 self.fail(f"sim.sh exited before WPILib wait: {''.join(seen)}")
-            proc.send_signal(sig)
+            if sig == signal.SIGINT:
+                # Group SIGINT (Ctrl-C) reaches synchronous grep/ps children in
+                # the WPILib wait loop so Bash WCE cannot discard the trap; the
+                # async gradlew subshell ignores SIGINT.
+                os.killpg(proc.pid, sig)
+            else:
+                os.kill(proc.pid, sig)
             rest, _ = proc.communicate(timeout=8)
             out = "".join(seen) + (rest or "")
         except subprocess.TimeoutExpired:
-            proc.kill()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             proc.communicate()
             self.fail(
                 f"sim.sh did not exit after {sig.name} during WPILib wait loop")
         finally:
             if proc.poll() is None:
-                proc.kill()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 proc.wait()
         self.assertEqual(proc.returncode, expected_rc, out)
         self.assertIn("sim.sh: shutting down", out)

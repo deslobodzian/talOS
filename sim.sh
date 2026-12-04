@@ -313,9 +313,20 @@ NAMES=""
 SLEEP_PID=""
 
 # True while PID exists and is not an exited zombie waiting for wait().
+# On Linux, read /proc/$1/stat in-process rather than spawning $(ps ...):
+# keeping the graph-wait polling loop free of synchronous child commands
+# avoids Bash 5.2's Wait-and-Cooperative-Exit (WCE) discarding a single-PID
+# SIGINT when ps exits 0 without seeing the signal.
 is_alive() {
   kill -0 "$1" 2>/dev/null || return 1
-  local state
+  local state=""
+  if [ -r /proc/self/stat ]; then
+    { IFS= read -r -d '' state < "/proc/$1/stat" || [ -n "$state" ]; } 2>/dev/null || return 1
+    case "${state##*") "}" in
+      ""|Z*|X*|x*) return 1 ;;
+    esac
+    return 0
+  fi
   if state="$(ps -o stat= -p "$1" 2>/dev/null)"; then
     case "$state" in
       ""|Z*|*" "Z*) return 1 ;;
