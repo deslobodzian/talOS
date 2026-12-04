@@ -71,7 +71,10 @@ device kinds are TalonFX, CANcoder, Pigeon2 and the RoboRIO's digital,
 analog, encoder and PWM I/O; a controller with other devices adds a device
 type ([where a new thing goes](#where-a-new-thing-goes)). The RoboRIO
 program's saved configuration, companion-link report and console log are
-its own; the bridge relies on none of them.
+its own; the bridge relies on none of them. For 2027 FRC Systemcore hardware,
+the two-processor split stays in place: `controller_processor/rio` will be
+ported to Systemcore (`MrcLibDs` + SocketCAN CAN-FD + SmartIO + Phoenix 6
+`26.70+`) when 2027 hardware arrives.
 
 See [Data flow and byte budgets](docs/DATA_FLOW.md) for every transport,
 producer/consumer, rate, dynamic payload, and shared-memory slot size.

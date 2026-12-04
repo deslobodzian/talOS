@@ -289,7 +289,8 @@ Output Dir: /tmp/talos_logs/8357740337952040940
 ```
 
 The first `bazel test //...` in a new repository compiles what it needs of
-talOS: 169 s on an eight-core Linux workstation after `bazel clean --expunge`, with every download already in Bazel's repository cache and other builds loading the host (224 s in another run on the same machine); without cached downloads, longer. Later runs take seconds. The launcher plays the Driver Station
+talOS: a few minutes cold (longer without cached downloads), and seconds on
+later cached runs. The launcher plays the Driver Station
 and the RoboRIO with `sim_gateway`: disabled for 1 s, then teleop
 (`--mode-schedule`), with joystick 0's button 3 (bit 2 of the mask,
 `buttons=4`) held from second 3 to second 6

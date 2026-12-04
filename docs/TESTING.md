@@ -327,9 +327,10 @@ Where RULES.md 12 is read too broadly or too narrowly:
    (`TALOS_SOAK_SEED`).
 6. **A wall-clock bound comes from a requirement.** A perf test or timed e2e
    assertion states, beside the constant, the requirement ID, the number and
-   its derivation. Several current bounds (timer lateness, state cadence,
-   target age, the simulated request gap) have no end-to-end budget behind
-   them (TODO.md SPEC-4). **A bound is never widened to make a run pass**; the requirement
+   its derivation. Adopted engineering budgets (`REQ-RT-07` 10 % `update()` p99,
+   `REQ-RT-14` 30 ms simulated `RESTARTED_GAP_MS`, `REQ-RT-15` 4–6 ms
+   `/hw/state` median and 25 ms target age) sit beside the manifest-derived
+   cadence and timeout bounds. **A bound is never widened to make a run pass**; the requirement
    changes first, in its own commit, with the reason.
 7. **Timed tests check their host.** Before judging, a perf or timed e2e test
    verifies its preconditions: realtime granted (`talos: realtime scheduling

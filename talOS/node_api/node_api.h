@@ -488,7 +488,7 @@ enum {  // talos::mechanisms::RollerPhase
 typedef struct TalosPositionMechanismState {
   int32_t phase;  // TALOS_POSITION_PHASE_*
   int32_t fault;  // TALOS_POSITION_FAULT_*
-  int32_t homed;
+  int32_t homed;  // Retained for C ABI callers (Python calls _homed() live).
   int32_t at_goal;
   int32_t driving;
   int32_t connected;
@@ -518,7 +518,8 @@ int32_t talos_position_mechanism_state(TalosNode* node, int64_t index,
                                        TalosPositionMechanismState* out,
                                        void* message, uint32_t message_size);
 
-// current_a is VelocityMechanism::state()'s (stator amps).
+// current_a is VelocityMechanism::state()'s (stator amps), retained for C ABI
+// callers (Python reads it from VelocityState).
 typedef struct TalosVelocityMechanismState {
   int32_t phase;  // TALOS_VELOCITY_PHASE_*
   int32_t at_speed;

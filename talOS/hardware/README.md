@@ -131,7 +131,10 @@ accepts only `dio`, `digital_inputs` accepts `dio` plus the optional
 `sim_motor`, `sim_closed_at_rot`, `sim_closed_above`, `sim_closed_reads` and
 `sim_sensor` keys, and analog inputs and PWM outputs accept only `channel`.
 A motor's or CAN sensor's `can_id` must be in [0, 62] (Phoenix 6 broadcasts
-on 63), an analog input's `channel` in [0, 7] (4 onboard, 4 on the MXP), a
+on 63), and `(bus, can_id)` must be unique across all CAN device models on a
+bus (TalonFX, CANcoder, Pigeon2)—intentionally stricter than Phoenix 6's
+per-model CAN ID scoping so no two physical devices on one bus share a number
+during wiring or bring-up. An analog input's `channel` must be in [0, 7] (4 onboard, 4 on the MXP), a
 PWM output's in [0, 19] (0-9 the PWM header, 10-19 the MXP), every key that
 claims a digital channel (a digital input's or output's `dio`, a
 QuadratureEncoder's `dio_a` and `dio_b`, a DutyCycleEncoder's `dio`) in
@@ -1063,9 +1066,11 @@ mode report are the reader's, outside every phase, below), and
 the console's checks (`LoopConsole`), watchdog beat, companion report and
 config persister (loop). A tick's
 phases sum to its work, the time the loop timing line's longest work
-measures. `PhoenixBackend` takes one
-steady-clock reading per phase boundary, ten per disabled tick, and adds
-them on the loop thread without locks; the window passes to the logger at
+measures. `PhoenixBackend` takes one steady-clock reading per phase boundary—10 on a
+configured disabled tick (5 in `Read`, 2 in `PollDeviceResets`, 3 in `Neutral`)
+and 11 on an enabled tick that applies a command (plus 4 in the loop's own
+boundaries, or 6 on a tick that sends a Driver Station packet)—and adds them on
+the loop thread without locks; the window passes to the logger at
 the loop's next tick ([bench measurement](../../docs/BENCH.md#fault-injection-and-timing)).
 `State` has no field for these, so they are RIO-local.
 

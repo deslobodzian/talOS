@@ -435,10 +435,16 @@ dictionary. Meanwhile it hears `talos.drive.heartbeat` every 100 ms (34 B
 each, 32 B of text and a 2-byte WebSocket header, affordable within 1.5 ms
 of being due at 24,000 B/s; `drive.h` asserts the 34 B) and possibly a
 summary; the dictionary pages follow, whole and in order, as soon as the
-bucket holds each, then the keyframe. From an empty bucket that takes at
-most about 0.8 s on the 2026 robot's config at the default 24,000 B/s (its
-11,496 B dictionary, a keyframe of at most 2,592 B and one 4,096 B
-summary, framed, at the rate less the heartbeats). Text messages can
+bucket holds each, then the keyframe. From an empty bucket at rate `B`
+(`budget_bytes_per_s`), refilling takes at most `(D + K + S) / (B - 340)` s:
+`D` is the sum of framed dictionary pages (each payload at most 16,384 B plus
+10 B framing; `--describe-only`'s `telemetry:` line prints a graph's dictionary
+bytes), `K` is the framed masked keyframe (at most `ceil(M / 83) × 1,210` B for
+`M` masked channels, capped at 30,250 B at 2,048 channels), `S` is any
+interleaved summary (at most 4,106 B framed, at most once per 500 ms), and
+340 B/s is the 34 B heartbeat every 100 ms
+([Data flow](../../docs/DATA_FLOW.md#telemetry-studio-and-the-radio-boundary)).
+Text messages can
 arrive between two dictionary pages; the binary pages stay in order. The
 page shows that time as connected with no telemetry yet, never as a lost
 link.

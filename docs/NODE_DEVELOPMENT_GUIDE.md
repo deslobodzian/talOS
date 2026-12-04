@@ -210,7 +210,7 @@ lane (`teleop`, a driver or autonomous node), is a control node; every other nod
   included, sleeps. On a kernel without
   PREEMPT_RT timers expire in hard interrupt context, but softirq work
   deferred to `ksoftirqd` (`SCHED_OTHER`), such as network receive under
-  load, waits behind every loop on that CPU (TODO.md RT-4).
+  load, waits behind every loop on that CPU (TODO.md FIELD-6).
 - macOS: the bridge and control nodes run under the Mach time-constraint
   policy for their period (the bridge, which has none, for 1 ms after each
   wakeup; computation half of it, constraint all of it);

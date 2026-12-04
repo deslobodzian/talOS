@@ -63,7 +63,9 @@ Commit format: [AGENTS.md "Commit log"](../AGENTS.md#commit-log-the-projects-rea
 `Why:` names the REQ ID; `Tests:` gives each test's behaviour, a defect's
 red evidence, and the rung and OS reached; `Deferred:` lists the TODO.md IDs
 added. A requirement change, a rule change and a bound change each get their
-own commit.
+own commit. For RULES.md 4 commissioning changes, the plain-text
+`Commissioned-By: <name>` trailer checked by `tools/check_commissioning.py` is
+accepted as human-review evidence without requiring GPG commit signing.
 
 ## 5. Verification ladder
 

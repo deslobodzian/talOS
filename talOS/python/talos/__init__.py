@@ -29,6 +29,10 @@ StateMachine.time_in_state), except integer nanoseconds in:
   node.now_ns, not node.now);
 - Motor and CANcoder position_age and velocity_age, integer nanoseconds or
   None.
+
+These un-suffixed integer-nanosecond hardware accessors beside float-second
+ages (HardwareLink.age, Subscription.age) are intentional, documented
+exceptions retained for Python API stability.
 """
 
 import ctypes

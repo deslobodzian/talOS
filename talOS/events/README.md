@@ -680,6 +680,9 @@ run must not write into a live robot's shared memory.
 
 `[FileHeader][ManifestEntry × n][schema block][Record ...]`, little-endian,
 append-only, with a CRC on the manifest and schema blocks, and on every record.
+`FileHeader`'s own identity fields (`session_id`, start timestamps,
+`process_name`) are unchecksummed, and `RecordHeader` carries no `session_id`;
+both are accepted limits of `.tlog` format version 8 (no v9 format break).
 The schema block carries each manifest entry's topic schema
 (`talOS/schema/identity.h`): its name and embedded `.bfbs` reflection schema
 bytes. Stored payloads omit trailing zero bytes; readers restore the declared

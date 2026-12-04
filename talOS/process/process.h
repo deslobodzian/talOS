@@ -97,7 +97,7 @@ struct RealtimeOptions {
 // on that CPU, a lower tier included, until it sleeps. On a kernel without
 // PREEMPT_RT hrtimers expire in hard interrupt context, but softirq work
 // deferred to ksoftirqd (SCHED_OTHER), such as network receive under load,
-// waits behind every loop on that CPU. TODO.md RT-4.
+// waits behind every loop on that CPU. TODO.md FIELD-6.
 inline constexpr int kObserverFifoPriority = 40;
 inline constexpr int kControlFifoPriority = 45;
 inline constexpr int kBridgeFifoPriority = 49;

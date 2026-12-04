@@ -51,7 +51,8 @@ release all controls, and explicitly re-enable only after checking recovery.
   `bench/main_processor/configuration/robot_bench.toml`: it includes the base
   [robot config](../bench/main_processor/configuration/robot.toml) and sets
   the controller address to the robot network's `10.56.87.2`, so on this
-  bench every launch passes `--remote 10.0.0.72`. Record interface, subnet
+  bench every launch passes `--remote 10.0.0.72 --local-address 10.0.0.37`.
+  Record interface, subnet
   and connectivity results.
 - [ ] On the Mini, in a clean checkout nobody else is working in, run
   `bazel build //...` and `bazel test //...`. Expected: success on the
@@ -90,7 +91,7 @@ release all controls, and explicitly re-enable only after checking recovery.
   bundle remains available. Record installed version and config hash. Never
   edit the installed bundle; rebuild/reinstall changes.
 - [ ] Start it by hand:
-  `./tools/deploy.sh run --prefix "$HOME/talos-bench" -- --remote 10.0.0.72 --output-dir "$HOME/talos-bench/logs" --duration-s 30`,
+  `./tools/deploy.sh run --prefix "$HOME/talos-bench" -- --remote 10.0.0.72 --local-address 10.0.0.37 --output-dir "$HOME/talos-bench/logs" --duration-s 30`,
   then `./tools/deploy.sh logs --prefix "$HOME/talos-bench"`. `deploy.sh run`
   starts the selected bundle's `run.sh` with every argument after `--`
   unchanged, under the boot service's realtime limits on Linux (it stops,
@@ -121,15 +122,12 @@ The RIO program has no built-in team number or companion address, and
 `robot_bench.toml`'s `controller_address` (`10.56.87.2`) is the robot
 network's. So every RIO deploy for this bench passes
 `-PteamNumber=5687 -Pcompanion=10.0.0.37`, and every launch on the Mini
-passes `--remote 10.0.0.72` (or sets `controller_address` in an untracked
-overlay config below), with the Mini's Wi-Fi turned off
-([before leaving the desk](#before-leaving-the-desk), step 6) so the
-datagrams leave by `en0`. Pinning
-`en0` with `--local-address 10.0.0.37` is optional (below); the launches
-in this file do not pin, and the launcher prints
-`[launcher] Controller 10.0.0.72:5802 (local port 5803)`. A pinned launch
-prints `[launcher] Controller 10.0.0.72:5802 (local 10.0.0.37:5803)`
-instead.
+passes `--remote 10.0.0.72 --local-address 10.0.0.37` (or sets
+`controller_address` and `local_address` in an untracked overlay config below),
+pinning `hardware_node`'s gateway UDP socket to `en0` (`10.0.0.37`) and
+printing `[launcher] Controller 10.0.0.72:5802 (local 10.0.0.37:5803)`, with
+the Mini's Wi-Fi turned off ([before leaving the desk](#before-leaving-the-desk),
+step 6) as well.
 
 The Mini's Wi-Fi is on the same subnet, and the RIO's socket accepts frames
 only from the companion address it was built with
@@ -171,7 +169,7 @@ include = "robot.toml"
 
 [robot]
 controller_address = "<roborio-ipv4>"
-local_address = "<main-processor-ipv4>"  # optional; pins the companion interface
+local_address = "<main-processor-ipv4>"  # pins the companion interface
 commissioned = false
 ```
 
@@ -187,7 +185,7 @@ bazel run //talOS/launcher -- --config $PWD/bench/main_processor/configuration/r
 
 Expected: the launcher prints `Controller <roborio-ipv4>:5802`, and
 `/hw/status` counts States received. On this bench the same launch from a
-checkout is `--config $PWD/bench/main_processor/configuration/robot_bench.toml --remote 10.0.0.72`,
+checkout is `--config $PWD/bench/main_processor/configuration/robot_bench.toml --remote 10.0.0.72 --local-address 10.0.0.37`,
 which also takes a commissioning commit's `commissioned = true`. To watch it in Studio, build
 `//studio/bridge:studio_bridge //studio:web_dist` too and add
 `--start-studio-bridge`; the launcher then runs the
@@ -212,7 +210,7 @@ unchanged; run it against the RIO with:
 
 ```sh
 bazel build //talOS/bridge:hardware_node //bench/main_processor/motor:node_py //bench/main_processor/swerve_module:node //bench/main_processor/gyro:node //talOS/teleop:node //talOS/telemetry:node
-bazel run //talOS/launcher -- --config $PWD/bench/main_processor/configuration/robot_py.toml --remote <roborio-ipv4> --output-dir /tmp/bench-rio-py
+bazel run //talOS/launcher -- --config $PWD/bench/main_processor/configuration/robot_py.toml --remote <roborio-ipv4> --local-address <main-processor-ipv4> --output-dir /tmp/bench-rio-py
 ```
 
 [`robot_physics_sim.toml`](../bench/main_processor/configuration/robot_physics_sim.toml)
@@ -678,7 +676,7 @@ full realtime grant, an enabled session `session_report --strict` passes,
 every stop path a macOS main processor can run timed with the motor
 turning, and every session kept. It is
 written for the [bench network](#bench-network) as it is: the Mac mini as
-main processor (an installed bundle, launched by hand with `--remote`), the
+main processor (an installed bundle, launched by hand with `--remote` and `--local-address`), the
 Linux workstation as the Driver Station only, and the RoboRIO at `10.0.0.72`
 built with `-Pcompanion=10.0.0.37`. It runs sessions A, B, C1, C2 and D, and
 an optional E; each trial is read afterwards from the session's logs
@@ -844,14 +842,14 @@ Mini between sessions.
 
 Robot code green on the Driver Station, robot disabled, `ping -c 3 "$RIO"`
 answered. In T1:
-`./tools/deploy.sh run --prefix "$PREFIX" -- --no-studio --remote "$RIO" --output-dir "$ROOT/A" --duration-s 120`.
+`./tools/deploy.sh run --prefix "$PREFIX" -- --no-studio --remote "$RIO" --local-address "$ME" --output-dir "$ROOT/A" --duration-s 120`.
 While it runs, robot disabled, the driver deflects what they take for axis
 1 and holds it, then centres it; then holds buttons 1, 2, 3 and 6 in turn,
 each about 2 s, one at a time. Nothing may move.
 Every launch passes `--no-studio`, so nothing but the robot runs on the
 Mini.
 
-- [ ] Launcher output: `[launcher] Controller 10.0.0.72:5802 (local port 5803)`,
+- [ ] Launcher output: `[launcher] Controller 10.0.0.72:5802 (local 10.0.0.37:5803)`,
   one `[launcher] Started <name> (pid <n>, ...)` per member, and no
   `[launcher] warning: ... loop runs without its realtime grant` line.
   `grep -l 'realtime scheduling incomplete' "$S"/*.log` prints nothing.
@@ -902,7 +900,7 @@ Any failure here ends the hour: fix it at the desk.
 
 ### Session B: enabled acceptance (10 min)
 
-In T1: `./tools/deploy.sh run --prefix "$PREFIX" -- --no-studio --remote "$RIO" --output-dir "$ROOT/B" --duration-s 420`.
+In T1: `./tools/deploy.sh run --prefix "$PREFIX" -- --no-studio --remote "$RIO" --local-address "$ME" --output-dir "$ROOT/B" --duration-s 420`.
 Enable teleop with the stick released; the first spell is commissioning's
 first enabled step (axis 1 slightly, then centre). Then drive in spells of
 about 20 s separated by 10 s released, for at least 3 minutes enabled.
@@ -934,7 +932,7 @@ last time before the 420 s end. No other fault in this session.
 C1 runs stop paths 2 to 4 and ends with the robot disabled and Ctrl-C in
 T1; C2 runs paths 6 to 8. Each launch, in T1, without
 `--duration-s`:
-`./tools/deploy.sh run --prefix "$PREFIX" -- --no-studio --remote "$RIO" --output-dir "$ROOT/C1"`
+`./tools/deploy.sh run --prefix "$PREFIX" -- --no-studio --remote "$RIO" --local-address "$ME" --output-dir "$ROOT/C1"`
 (`C2` for the second). Take the pids from T1's `Started` lines; after a
 restart the manifest holds each node's newest:
 `python3 -c 'import json,sys; [print(n["name"], n["pid"]) for n in json.load(open(sys.argv[1]))["nodes"]]' "$S/manifest.json"`.
@@ -964,7 +962,7 @@ have measured. The Driver Station log's `companion lost: no frame for
 ### Session D: relaunch and e-stop (10 min)
 
 At once after C2, the robot still enabled and the stick released, in T1:
-`./tools/deploy.sh run --prefix "$PREFIX" -- --no-studio --remote "$RIO" --output-dir "$ROOT/D"`.
+`./tools/deploy.sh run --prefix "$PREFIX" -- --no-studio --remote "$RIO" --local-address "$ME" --output-dir "$ROOT/D"`.
 
 - [ ] Control returns (TODO.md ARCH-4, a process restart): the dead time is
   the first State with `active=True` in session D (`sample_us`, the
@@ -1043,7 +1041,7 @@ Each trial is a few lines of `stop_paths.txt`. Where `kraken_v` reads
 ```markdown
 ## YYYY-MM-DD
 
-- **BENCH-8, TIME-3, BENCH-2 (b), ARCH-4 (REQ-RT-15, REQ-SAFE-02, -07, -15,
+- **BENCH-8, BENCH-2 (b), ARCH-4 (REQ-RT-15, REQ-SAFE-02, -07, -15,
   -16, -18, -29): enabled stop paths at a <cap> V cap.** Bench, RoboRIO
   build <gateway_build_id>, Kraken X44 id 1 on CANivore `Shooter`,
   commissioned, teleop at about <volts> V; Mac mini (<hw.ncpu> cores,
@@ -1110,7 +1108,7 @@ deflection, the spotter keeps the disable and e-stop. Each launch gets its
 own output root and `S` as there.
 
 1. **The saved configuration survives a reboot.** Robot disabled. In T1:
-   `./tools/deploy.sh run --prefix "$PREFIX" -- --no-studio --remote "$RIO" --output-dir "$ROOT/F1" --duration-s 60`.
+   `./tools/deploy.sh run --prefix "$PREFIX" -- --no-studio --remote "$RIO" --local-address "$ME" --output-dir "$ROOT/F1" --duration-s 60`.
    Once the console shows `companion connected`, in T2:
    `ssh admin@10.0.0.72 'ls -l /home/lvuser/talos_config.bin; md5sum /home/lvuser/talos_config.bin'`.
    Expected: the file is listed and its checksum printed; record it. After
@@ -1134,7 +1132,7 @@ own output root and `S` as there.
    with this Driver Station, the same pass applies to it.
 3. **A stick held through a disable and an enable stays released**
    (REQ-SAFE-13). In T1:
-   `./tools/deploy.sh run --prefix "$PREFIX" -- --no-studio --remote "$RIO" --output-dir "$ROOT/F3"`.
+   `./tools/deploy.sh run --prefix "$PREFIX" -- --no-studio --remote "$RIO" --local-address "$ME" --output-dir "$ROOT/F3"`.
    Enable with the stick released, drive at about half deflection, and,
    the stick held, the spotter disables, then re-enables after about 2 s;
    the driver keeps holding for 3 s more, then centres the stick and pushes

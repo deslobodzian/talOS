@@ -115,10 +115,10 @@ the check in the same commit (RULES.md 9).
 | `command_timeout_us` range; actuator `period_us` limit | ARCHITECTURE.md "The tick" | **[enforced]** config load refuses |
 | Owner timeout | ARCHITECTURE.md "The tick" | **[enforced]** bridge and `SimHardware` share `//talOS/hardware:merge` |
 | `update()` allocates nothing | METHODOLOGY.md §10 | **[enforced]** C++ (`AllocationProbe`); **[review]** Python |
-| `update()` p99 duration | METHODOLOGY.md §10 | **[enforced]** on representative bench, framework, and mechanism C++ nodes (`//bench/main_processor:update_p99_perf_test`, `REQ-RT-07`, `perf` lane); end-to-end budget derivation open (**[gap: SPEC-4]**) |
+| `update()` p99 duration | METHODOLOGY.md §10 | **[enforced]** on representative bench, framework, and mechanism C++ nodes (`//bench/main_processor:update_p99_perf_test`, `REQ-RT-07`, `perf` lane); adopted engineering budget (`REQ-RT-07`) |
 | Node hops from driver input to actuator | METHODOLOGY.md §10 | **[enforced]** `LintGraph` warning (`names.h`, `REQ-RT-16`) |
-| `/hw/request` gap in simulation | the [bench simulation README](../bench/main_processor/simulation/README.md) | asserted in simulation by the bench `soak_test` (`manual`); no requirement states it (**[gap: SPEC-4]**) |
-| Target age at the selecting tick | launcher README "Session measurements" | `session_report --strict` on a recorded session; bench run open (TIME-3) |
+| `/hw/request` gap in simulation | the [bench simulation README](../bench/main_processor/simulation/README.md) | asserted in simulation by the bench `soak_test` (`manual`); adopted 30 ms engineering budget (`REQ-RT-14`) |
+| Target age at the selecting tick | launcher README "Session measurements" | `session_report --strict` on a recorded session; adopted ≤ 25 ms engineering budget (`REQ-RT-15`), bench run open (BENCH-8) |
 | Per-target lane time budgets (fast, heavy, integration, e2e, perf) | [TESTING.md §9](TESTING.md#9-lanes-and-ci) | **[enforced]** `tools/slow_tests.py --check --bep` in CI's Linux job |
 
 ## 6. Scope: serve a requirement or go
