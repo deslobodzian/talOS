@@ -28,7 +28,7 @@ Breaking one of these is a review blocker.
 ## Contracts
 
 5. Layers depend only downward (rtms → events → node → devices → robot code)
-   as ARCHITECTURE.md "Allowed dependencies" states; `talOS/` never depends on
+   as [ARCHITECTURE.md "Layers"](ARCHITECTURE.md#layers) states; `talOS/` never depends on
    a robot, an example or `studio/`. New code goes where "Where a new thing
    goes" says; do not invent a layer or package convention.
 6. A cross-layer feature lands whole in one change: a node-API feature in
@@ -40,7 +40,7 @@ Breaking one of these is a review blocker.
    Python through `talOS/node_api`; a C++ node used from Python goes through
    `TALOS_EXPORT_NODE` and `talos.cpp_node`. Adding or changing a node in one
    language never requires editing another: cross-cutting wiring (target
-   lanes, `driver` / `teleop`, `telemetry`) is TOML.
+   lanes, `teleop`, `telemetry`) is TOML.
 8. Messages are FlatBuffers structs; topic names come from the package's
    `talos_messages(topics = ...)` and follow NAMING.md. One writer per topic:
    each producer of a target writes its own `/<sub>/target/<source>` lane with
@@ -69,7 +69,7 @@ Breaking one of these is a review blocker.
     Before each push it runs, from a clean worktree of the commits to be
     pushed (`tools/prepush.sh` does this): `bazel build //...` and `bazel test --test_output=errors //...`;
     launcher `--describe-only` on every affected config for topic, node or
-    config changes; `./gradlew phoenixTest` and `./gradlew buildRio` for
+    config changes; `./gradlew phoenixTest` and `./gradlew buildRio -Pcompanion=<ipv4>` for
     RoboRIO program changes; `pnpm test` and `pnpm build` for `studio/`
     changes. Subagents do not run these unless their brief names one narrow
     target. Report a failing check with its output; never call unverified
