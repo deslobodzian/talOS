@@ -691,12 +691,12 @@ CI policy:
 What each job runs, and on which trigger, is in
 [`.github/workflows/`](../.github/workflows/); this file does not restate it.
 
-CI's test steps read a shared Bazel cache (the private `bazel-remote` cache
-on trusted Linux GCP Spot VMs, or a GitHub Actions Bazel disk cache on
-hosted Linux fallback and macOS, both populated by runs on `main`) and
-pass no `--nocache_test_results`, so a test not tagged `external` whose
-inputs match a result in that cache reports `(cached) PASSED` without
-running; `tools/prepush.sh` passes the flag and runs every test.
+CI and nightly test steps reuse a shared Bazel build cache (the private
+`bazel-remote` cache on trusted Linux GCP Spot VMs, or a GitHub Actions Bazel
+disk cache on hosted Linux fallback and macOS, both populated by runs on
+`main`) while passing `--nocache_test_results`, so every test action executes
+fresh (matching `tools/prepush.sh`) and a slow cached result from `main`
+cannot poison `Lane budgets` on later runs.
 A workstation run misses what only CI's conditions expose: a clean checkout
 with no untracked or uncommitted file, every tracked file read-only (a test
 that copies a source with its mode and then writes the copy fails there;

@@ -340,6 +340,31 @@ class GcpSpotRunTest(unittest.TestCase):
                     val = int(stripped.split(":", 1)[1].strip().strip("'\""))
                     self.assertGreaterEqual(val, 50, f"{rel}: {stripped}")
 
+    def test_ci_and_nightly_bazel_test_steps_pass_nocache_test_results(self) -> None:
+        for rel in (
+            ".github/workflows/continuous-integration.yaml",
+            ".github/workflows/nightly.yaml",
+            ".github/workflows/soak.yaml",
+        ):
+            lines = _repo_file(rel).read_text(encoding="utf-8").splitlines()
+            i = 0
+            found = 0
+            while i < len(lines):
+                stripped = lines[i].split("#", 1)[0].strip()
+                if stripped.startswith("bazel test ") or stripped.startswith("bash tools/sanitizer_lane.sh "):
+                    found += 1
+                    cmd = stripped
+                    while cmd.endswith("\\") and i + 1 < len(lines):
+                        i += 1
+                        cmd = cmd[:-1] + " " + lines[i].split("#", 1)[0].strip()
+                    self.assertIn(
+                        "--nocache_test_results",
+                        cmd,
+                        f"{rel}:{i + 1}: missing --nocache_test_results in: {cmd}",
+                    )
+                i += 1
+            self.assertGreater(found, 0, f"expected at least one Bazel test command in {rel}")
+
 
 if __name__ == "__main__":
     unittest.main()

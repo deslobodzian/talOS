@@ -218,6 +218,7 @@ jobs:
           # Cap concurrent test actions to physical cores (nproc / 2 on SMT VMs)
           # so timed fast/integration tests do not contend across hyperthreads.
           bazel test //... --noshow_progress --test_output=errors \
+            --nocache_test_results \
             --local_test_jobs="$(( ($(nproc) + 1) / 2 ))" \
             --experimental_inmemory_dotd_files=false '--remote_download_regex=.*\.d$' \
             --test_env=TALOS_REQUIRE_NETNS=1 \
@@ -340,6 +341,7 @@ jobs:
       run: |
         set -o pipefail
         bazel test //... --noshow_progress --test_output=errors \
+          --nocache_test_results \
           --experimental_inmemory_dotd_files=false '--remote_download_regex=.*\.d$' \
           --test_env=TALOS_REQUIRE_NETNS=1 \
           --test_env=TALOS_REQUIRE_BROWSER=1 \
@@ -348,9 +350,8 @@ jobs:
 
     - name: Lane budgets (docs/TESTING.md §9)
       # Each test action's time against its lane's budget, from this
-      # invocation's build events (a cached result keeps the time of the
-      # run that produced it). Enforces every lane (fast, heavy, integration,
-      # e2e, perf) against docs/TESTING.md §9's budgets.
+      # invocation's uncached build events. Enforces every lane (fast, heavy,
+      # integration, e2e, perf) against docs/TESTING.md §9's budgets.
       if: ${{ env.USE_GCP != 'true' && !cancelled() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure') }}
       run: >-
         python3 tools/slow_tests.py --check
@@ -456,7 +457,7 @@ jobs:
         script: |
           set -o pipefail
           rc=0
-          bash tools/sanitizer_lane.sh "$SANITIZER" 2>&1 \
+          bash tools/sanitizer_lane.sh "$SANITIZER" --nocache_test_results 2>&1 \
             | tee "$RUNNER_TEMP/bazel-test.log" || rc=$?
           if [ "$rc" -ne 0 ]; then
             cp "$RUNNER_TEMP/bazel-test.log" "$ARTIFACTS_DIR/" || true
@@ -487,7 +488,7 @@ jobs:
         set -o pipefail
         # tools/sanitizer_lane.sh, which tools/prepush.sh --full also runs,
         # so the two cannot drift; its header says what it runs.
-        bash tools/sanitizer_lane.sh ${{ matrix.sanitizer }} 2>&1 \
+        bash tools/sanitizer_lane.sh ${{ matrix.sanitizer }} --nocache_test_results 2>&1 \
           | tee "$RUNNER_TEMP/bazel-test.log"
     - *collect-failed-tests
     - *upload-failed-tests
@@ -528,7 +529,7 @@ jobs:
           echo "==> Robot repository (examples/robot_repo)"
           (
             cd examples/robot_repo
-            bazel test --test_output=errors \
+            bazel test --test_output=errors --nocache_test_results \
               --test_env=TALOS_REQUIRE_STUDIO_PAGES=1 \
               //... \
               @talos//talOS/configuration:config_fuzz_test
@@ -538,7 +539,7 @@ jobs:
           echo "==> Standalone subsystem repository (examples/wrist_repo)"
           (
             cd examples/wrist_repo
-            bazel test --test_output=errors //... \
+            bazel test --test_output=errors --nocache_test_results //... \
               @talos//talOS/configuration:config_fuzz_test
           )
     - name: Setup bazel-action (hosted fork-PR fallback)
@@ -558,7 +559,7 @@ jobs:
       if: ${{ env.USE_GCP != 'true' }}
       working-directory: examples/robot_repo
       run: |
-        bazel test --test_output=errors \
+        bazel test --test_output=errors --nocache_test_results \
           --test_env=TALOS_REQUIRE_STUDIO_PAGES=1 \
           //... \
           @talos//talOS/configuration:config_fuzz_test
@@ -573,7 +574,7 @@ jobs:
       if: ${{ env.USE_GCP != 'true' }}
       working-directory: examples/wrist_repo
       run: |
-        bazel test --test_output=errors //... \
+        bazel test --test_output=errors --nocache_test_results //... \
           @talos//talOS/configuration:config_fuzz_test
 
   macos:
@@ -614,6 +615,7 @@ jobs:
       run: |
         set -o pipefail
         bazel test --noshow_progress --test_output=errors \
+          --nocache_test_results \
           --config=no_e2e //... 2>&1 \
           | tee "$RUNNER_TEMP/bazel-test.log"
 
@@ -697,7 +699,7 @@ jobs:
           top -b -d 1 -w 200 -o %CPU 2>&1 \
             | awk '/^top -/ { n = 0 } n++ < 47' > "$host/top.log" &
           bazel test //bench/main_processor/simulation:soak_test \
-            --noshow_progress --test_output=all \
+            --noshow_progress --test_output=all --nocache_test_results \
             --test_env=TALOS_SOAK_SECONDS=180 \
             --test_env=TALOS_SOAK_SEED="$SOAK_SEED"
 
@@ -735,7 +737,7 @@ jobs:
         top -b -d 1 -w 200 -o %CPU 2>&1 \
           | awk '/^top -/ { n = 0 } n++ < 47' > "$host/top.log" &
         bazel test //bench/main_processor/simulation:soak_test \
-          --noshow_progress --test_output=all \
+          --noshow_progress --test_output=all --nocache_test_results \
           --test_env=TALOS_SOAK_SECONDS=180 \
           --test_env=TALOS_SOAK_SEED="$SOAK_SEED"
 
