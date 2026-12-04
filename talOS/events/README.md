@@ -400,10 +400,11 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   be earlier than those dispatches), the prompt receipts before it that
   were dispatched at or after that time (the loop reads a woken drain's
   time before its first dispatch, so those were taken in its drain, not the
-  one before). Only a receipt with a drain time of its own moves them: a
-  drain the cap cut whose next receipt is another prompt watcher's is still
-  rebuilt as the drain before it and one more
-  (`RecordedSession::drains()`, `RecordedMessage::drain`). Each drain runs
+  one before). Only a receipt with a drain time of its own moves them in
+  `RecordedSession` (`RecordedSession::drains()`, `RecordedMessage::drain`);
+  a drain the cap cut whose next receipt is another prompt watcher's is left
+  as two recorded drains there and folded back into the capped drain's final
+  pass by `ReplayInputs` (below). Each drain runs
   at its instant (`SimulatedEventLoop::drain_now`), stamped as a timer
   pass's when it was one live (it ran at the deadline of the firing
   recorded next), else as a wake's. Its instant is its event time, but never before the drain or
@@ -451,7 +452,13 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   after the drain before it (`RecordedDrain::follows`) runs at its own
   instant with nothing between, since the replayed loop's dispatches take
   no time and it would otherwise drain what was left out at the earlier
-  instant (`InputReplay.EachWatcherOfATopicWatchedTwiceTakesWhatItTookLive`).
+  instant; when a woken drain's final pass stops a sequence watcher at
+  `max_messages_per_tick` with unread messages still in its channel, a
+  following woken drain whose receipts belong only to later watchers (such
+  as a second prompt watcher whose message was published after the earlier
+  drain's time, or during the follow-up drain itself) is folded into that
+  final pass before `drain_now` so both watchers still run in their live
+  order (`InputReplay.EachWatcherOfATopicWatchedTwiceTakesWhatItTookLive`).
   So each handler sees the values it saw live, and its `event_time` too,
   except:
   - a message published during the wake-up latency past a deadline and

@@ -859,8 +859,41 @@ class CheckNodeMatrixTest(unittest.TestCase):
                 ("the test file's own asserting helper, a header's of that "
                  "name not", '#include "pkg/check.h"\n' + asserting,
                  {"pkg/check.h": silent}, True),
-                ("a declaration, its body in a source file",
+                ("a declaration, its body in a paired source file",
                  '#include "pkg/check.h"\n',
+                 {"pkg/check.h": "void Check();\n",
+                  "pkg/check.cc": "void Check() { EXPECT_TRUE(Ok()); }\n"},
+                 True),
+                ("a declaration, its paired source file asserts nothing",
+                 '#include "pkg/check.h"\n',
+                 {"pkg/check.h": "void Check();\n",
+                  "pkg/check.cc": "void Check() { Publish(); }\n"},
+                 False),
+                ("a declaration, its paired source file skips",
+                 '#include "pkg/check.h"\n',
+                 {"pkg/check.h": "void Check();\n",
+                  "pkg/check.cc": "void Check() { GTEST_SKIP();\n"
+                                  "  EXPECT_TRUE(Ok()); }\n"},
+                 False),
+                ("a declaration, its paired source file lacks the function",
+                 '#include "pkg/check.h"\n',
+                 {"pkg/check.h": "void Check();\n",
+                  "pkg/check.cc": "void Other() { EXPECT_TRUE(Ok()); }\n"},
+                 False),
+                ("a declaration with no paired source file",
+                 '#include "pkg/check.h"\n',
+                 {"pkg/check.h": "void Check();\n"},
+                 False),
+                ("two-hop through a paired source file's include and .cc",
+                 '#include "pkg/a.h"\n',
+                 {"pkg/a.h": "void Check();\n",
+                  "pkg/a.cc": '#include "pkg/b.h"\n'
+                              "void Check() { Inner(); }\n",
+                  "pkg/b.h": "void Inner();\n",
+                  "pkg/b.cc": "void Inner() { ASSERT_TRUE(Ok()); }\n"},
+                 True),
+                ("an include under a condition, even with an asserting .cc",
+                 '#ifdef TALOS_CHECKS\n#include "pkg/check.h"\n#endif\n',
                  {"pkg/check.h": "void Check();\n",
                   "pkg/check.cc": "void Check() { EXPECT_TRUE(Ok()); }\n"},
                  False),
@@ -873,10 +906,132 @@ class CheckNodeMatrixTest(unittest.TestCase):
                  '#ifdef TALOS_CHECKS\n#include "pkg/check.h"\n#endif\n',
                  {"pkg/check.h": asserting}, False),
                 ("a header outside the workspace", '#include "../../out.h"\n',
-                 {"../out.h": asserting}, False)):
+                 {"../out.h": asserting}, False),
+                ("only a class member of that name in an included header",
+                 '#include "pkg/b.h"\n',
+                 {"pkg/b.h": "struct Helper {\n"
+                             "  void Check() { EXPECT_TRUE(Published()); }\n"
+                             "};\n"}, False),
+                ("an out-of-line class member of that name",
+                 '#include "pkg/b.h"\n',
+                 {"pkg/b.h": "struct Helper { void Check(); };\n"
+                             "inline void Helper::Check() {\n"
+                             "  EXPECT_TRUE(Published());\n}\n"}, False),
+                ("a free declaration beside another header's class member",
+                 '#include "pkg/a.h"\n#include "pkg/b.h"\n',
+                 {"pkg/a.h": "void Check();\n",
+                  "pkg/a.cc": "void Check() { Publish(); }\n",
+                  "pkg/b.h": "struct Helper {\n"
+                             "  void Check() { EXPECT_TRUE(Published()); }\n"
+                             "};\n"}, False),
+                ("a declaration-only header beside an asserting header",
+                 '#include "pkg/a.h"\n#include "pkg/b.h"\n',
+                 {"pkg/a.h": "void Check();\n",
+                  "pkg/b.h": asserting}, False),
+                ("forward declaration and asserting definition in one header",
+                 '#include "pkg/check.h"\n',
+                 {"pkg/check.h": "void Check();\n" + asserting}, True)):
             with self.subTest(why):
                 status = observer_case(head + case, files)
                 self.assertEqual(status == "present", counts)
+        # A TEST_F may still call a member of its own fixture (or a base of
+        # it) defined in an included header, while an unrelated class's member
+        # does not count.
+        fixture_files = {
+            "pkg/fix.h": (
+                "class BaseObs : public ::testing::Test {\n"
+                " protected:\n"
+                "  void Check() { EXPECT_TRUE(Published()); }\n"
+                "};\n"
+                "class ObsFixture : public BaseObs {};\n"
+                "struct Other {\n"
+                "  void Check() { EXPECT_TRUE(Published()); }\n"
+                "};\n"
+            ),
+        }
+        self.assertEqual(
+            observer_case(
+                '#include "pkg/fix.h"\n'
+                "TEST_F(ObsFixture, PublishesFromALiveInput) { Check(); }\n",
+                fixture_files),
+            "present")
+        self.assertEqual(
+            observer_case(
+                '#include "pkg/fix.h"\n'
+                "class Unrelated : public ::testing::Test {};\n"
+                "TEST_F(Unrelated, PublishesFromALiveInput) { Check(); }\n",
+                fixture_files),
+            "missing")
+        # Fixture method declared in a header and defined out-of-line in its
+        # paired .cc counts for TEST_F of that fixture, not plain TEST.
+        fixture_cc_files = {
+            "pkg/fix.h": (
+                "class ObsFixture : public ::testing::Test {\n"
+                " protected:\n"
+                "  void Check();\n"
+                "};\n"
+            ),
+            "pkg/fix.cc": (
+                '#include "pkg/fix.h"\n'
+                "void ObsFixture::Check() { EXPECT_TRUE(Published()); }\n"
+            ),
+        }
+        self.assertEqual(
+            observer_case(
+                '#include "pkg/fix.h"\n'
+                "TEST_F(ObsFixture, PublishesFromALiveInput) { Check(); }\n",
+                fixture_cc_files),
+            "present")
+        self.assertEqual(
+            observer_case(
+                '#include "pkg/fix.h"\n'
+                "TEST(Obs, PublishesFromALiveInput) { Check(); }\n",
+                fixture_cc_files),
+            "missing")
+        # Conditional skip inside a paired .cc helper propagates as may skip.
+        self.assertEqual(
+            observer_case(
+                '#include "pkg/check.h"\n' + case,
+                {"pkg/check.h": "void Check();\n",
+                 "pkg/check.cc": "void Check() { if (cond) GTEST_SKIP();\n"
+                                 "  EXPECT_TRUE(Published()); }\n"}),
+            "missing")
+        # Whitespace or comments between `.` / `->` and a member call must not
+        # match an unrelated free function (or `this->` fixture method), while
+        # `this -> Check()` on the fixture itself still counts.
+        free_check = {"pkg/check.h": "inline void Check() { EXPECT_TRUE(Published()); }\n"}
+        for why, call_stmt in (
+                ("spaced dot member call", "S s; s . Check();"),
+                ("multiline dot member call", "S s; s.\n  Check();"),
+                ("spaced arrow member call", "S* s = nullptr; s -> Check();"),
+                ("multiline arrow member call", "S* s = nullptr; s->\n  Check();"),
+                ("commented dot member call", "S s; s . /* gap */ Check();"),
+                ("identifier ending in this arrow call",
+                 "S* foo_this = nullptr; foo_this -> Check();")):
+            with self.subTest(member_call=why):
+                self.assertEqual(
+                    observer_case(
+                        '#include "pkg/check.h"\n'
+                        "struct S { void Check() {} };\n"
+                        f"TEST(Obs, PublishesFromALiveInput) {{ {call_stmt} }}\n",
+                        free_check),
+                    "missing")
+        for why, call_stmt, expected in (
+                ("spaced this-> fixture call", "this -> Check();", "present"),
+                ("multiline this-> fixture call", "this->\n  Check();", "present"),
+                ("chained this->s-> member call", "this->s -> Check();", "missing")):
+            with self.subTest(this_call=why):
+                self.assertEqual(
+                    observer_case(
+                        "struct S { void Check() {} };\n"
+                        "class ObsF : public ::testing::Test {\n"
+                        " protected:\n"
+                        "  S* s = nullptr;\n"
+                        "  void Check() { EXPECT_TRUE(Published()); }\n"
+                        "};\n"
+                        f"TEST_F(ObsF, PublishesFromALiveInput) {{ {call_stmt} }}\n",
+                        {}),
+                    expected)
 
     # REQ-SAFE-07: a Python case whose assertions are in a function of
     # another module counts only when a module-level import resolves to
@@ -937,6 +1092,137 @@ class CheckNodeMatrixTest(unittest.TestCase):
                         "class ObsTest(unittest.TestCase):\n"
                         "    def test_publishes_from_a_live_input(self):\n"
                         f"        {call}\n")
+                status = observer_case(text, files, lang="py")
+                self.assertEqual(status == "present", counts)
+
+        # Imported Python mixin base classes: self.check() and super().check()
+        # follow the base-class MRO (respecting overrides, skips, and setUp).
+        mixin_asserting = {
+            "pkg/mixins.py": (
+                "class CheckMixin:\n"
+                "    def check(self):\n"
+                "        self.assertTrue(self.published)\n"
+            ),
+        }
+        for why, imports, bases, extra, body, files, counts in (
+                ("from-import mixin self.check()",
+                 "from pkg.mixins import CheckMixin",
+                 "CheckMixin, unittest.TestCase", "",
+                 "self.check()", mixin_asserting, True),
+                ("module-qualified mixin self.check()",
+                 "from pkg import mixins",
+                 "mixins.CheckMixin, unittest.TestCase", "",
+                 "self.check()", mixin_asserting, True),
+                ("relative-import mixin self.check()",
+                 "from .mixins import CheckMixin",
+                 "CheckMixin, unittest.TestCase", "",
+                 "self.check()", mixin_asserting, True),
+                ("two-hop mixin inheritance and helper call",
+                 "from pkg.sub import SubMixin",
+                 "SubMixin, unittest.TestCase", "",
+                 "self.check()",
+                 {"pkg/sub.py": "from pkg.base import BaseMixin\n"
+                                "class SubMixin(BaseMixin):\n"
+                                "    def check(self):\n"
+                                "        self.inner()\n",
+                  "pkg/base.py": "class BaseMixin:\n"
+                                 "    def inner(self):\n"
+                                 "        assert self.published\n"},
+                 True),
+                ("mixin method calls subclass asserting hook",
+                 "from pkg.mixins import CheckMixin",
+                 "CheckMixin, unittest.TestCase",
+                 "    def verify(self):\n        assert self.published\n",
+                 "self.check()",
+                 {"pkg/mixins.py": "class CheckMixin:\n"
+                                   "    def check(self):\n"
+                                   "        self.verify()\n"},
+                 True),
+                ("mixin method asserts nothing",
+                 "from pkg.mixins import CheckMixin",
+                 "CheckMixin, unittest.TestCase", "",
+                 "self.check()",
+                 {"pkg/mixins.py": "class CheckMixin:\n"
+                                   "    def check(self):\n"
+                                   "        self.step()\n"},
+                 False),
+                ("mixin method asserts literal truth",
+                 "from pkg.mixins import CheckMixin",
+                 "CheckMixin, unittest.TestCase", "",
+                 "self.check()",
+                 {"pkg/mixins.py": "class CheckMixin:\n"
+                                   "    def check(self):\n"
+                                   "        assert True\n"},
+                 False),
+                ("mixin method skips",
+                 "from pkg.mixins import CheckMixin",
+                 "CheckMixin, unittest.TestCase", "",
+                 "self.check()",
+                 {"pkg/mixins.py": "class CheckMixin:\n"
+                                   "    def check(self):\n"
+                                   "        self.skipTest('later')\n"
+                                   "        assert self.published\n"},
+                 False),
+                ("mixin setUp skips",
+                 "from pkg.mixins import CheckMixin",
+                 "CheckMixin, unittest.TestCase", "",
+                 "self.check()",
+                 {"pkg/mixins.py": "class CheckMixin:\n"
+                                   "    def setUp(self):\n"
+                                   "        self.skipTest('later')\n"
+                                   "    def check(self):\n"
+                                   "        assert self.published\n"},
+                 False),
+                ("mixin decorated with skip",
+                 "from pkg.mixins import CheckMixin",
+                 "CheckMixin, unittest.TestCase", "",
+                 "self.check()",
+                 {"pkg/mixins.py": "import unittest\n"
+                                   "@unittest.skip('later')\n"
+                                   "class CheckMixin:\n"
+                                   "    def check(self):\n"
+                                   "        assert self.published\n"},
+                 False),
+                ("subclass overrides mixin check with no-op",
+                 "from pkg.mixins import CheckMixin",
+                 "CheckMixin, unittest.TestCase",
+                 "    def check(self):\n        pass\n",
+                 "self.check()", mixin_asserting, False),
+                ("subclass override delegates via super().check()",
+                 "from pkg.mixins import CheckMixin",
+                 "CheckMixin, unittest.TestCase",
+                 "    def check(self):\n        super().check()\n",
+                 "self.check()", mixin_asserting, True),
+                ("mixin not in bases does not count",
+                 "from pkg.mixins import CheckMixin",
+                 "unittest.TestCase", "",
+                 "self.check()", mixin_asserting, False),
+                ("diamond MRO: Right's no-op overrides Base's assert",
+                 "from pkg.diamond import Left, Right",
+                 "Left, Right, unittest.TestCase", "",
+                 "self.check()",
+                 {"pkg/diamond.py": (
+                     "class Base:\n    def check(self):\n"
+                     "        assert self.published\n"
+                     "class Left(Base):\n    pass\n"
+                     "class Right(Base):\n    def check(self):\n"
+                     "        pass\n")},
+                 False),
+                ("duplicate def in mixin: last no-op overrides earlier assert",
+                 "from pkg.mixins import CheckMixin",
+                 "CheckMixin, unittest.TestCase", "",
+                 "self.check()",
+                 {"pkg/mixins.py": (
+                     "class CheckMixin:\n"
+                     "    def check(self):\n        assert self.published\n"
+                     "    def check(self):\n        pass\n")},
+                 False)):
+            with self.subTest(mixin=why):
+                text = (f"import unittest\n{imports}\n"
+                        f"class ObsTest({bases}):\n"
+                        f"{extra}"
+                        "    def test_publishes_from_a_live_input(self):\n"
+                        f"        {body}\n")
                 status = observer_case(text, files, lang="py")
                 self.assertEqual(status == "present", counts)
 

@@ -84,9 +84,11 @@ config tree into an exempt path.
 
 The override is the person's own: the commit that makes the change carries
 the trailer `Commissioned-By: <name>` (`git commit --trailer
-"Commissioned-By: <name>"`). A trailer on a later commit does not cover an
-earlier one, so it marks exactly the commit a person checked at the robot.
-Agents never write this trailer.
+"Commissioned-By: <name>"`), parsed directly from the raw commit message's
+final trailer block (`%B`) so local `trailer.*` git config (`trailer.<k>.key`,
+`trailer.separators`, ...) has no effect. A trailer on a later commit does not
+cover an earlier one, so it marks exactly the commit a person checked at the
+robot. Agents never write this trailer.
 
 Accepted bounds:
 
@@ -162,6 +164,10 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fails closed
     tomllib = None
 
 TRAILER = "Commissioned-By"
+TRAILER_LINE_RE = re.compile(r"([A-Za-z0-9-]+):(.*)")
+CHERRY_PICK_RE = re.compile(
+    r"\(cherry picked from commit [0-9a-fA-F]{4,64}\)"
+)
 EXEMPT_DIRECTORIES = {"examples", "tests", "fixtures"}
 GUARDED_KEYS = frozenset({"commissioned", "can_id", "bus", "include"})
 REGULAR_MODES = frozenset({"100644", "100755"})
@@ -770,6 +776,69 @@ def parse_raw_diff_tree(raw, reached=None):
     return _filter_raw_records(records, reached)
 
 
+def has_commissioned_by_trailer(message):
+    """Whether raw commit message `message` (bytes or str) carries a non-empty
+    `Commissioned-By: <name>` trailer in its final trailer block.
+
+    Parsed directly from the raw commit message (`%B`) rather than git's
+    `%(trailers:...)`, so local `trailer.*` git config (`trailer.<k>.key`,
+    `trailer.separators`, ...) has no effect. Only ASCII `:` separates a
+    trailer key (`[A-Za-z0-9-]+`) from its value, the trailer block must be
+    separated from a non-empty subject/body by a blank line, every logical
+    entry in that final block must be a `Key: value` trailer (with optional
+    indented RFC-822 continuation lines) or a git cherry-pick line, and the
+    `Commissioned-By` value must contain at least one printable non-space
+    character."""
+    if isinstance(message, bytes):
+        text = message.decode("utf-8", "replace")
+    else:
+        text = message
+    # Split strictly on ASCII LF (after CRLF normalization); str.splitlines()
+    # splits on bare CR and Unicode line separators, which git does not.
+    lines = text.replace("\r\n", "\n").split("\n")
+
+    def is_blank(line):
+        return line.strip(" \t") == ""
+
+    end = len(lines)
+    while end > 0 and is_blank(lines[end - 1]):
+        end -= 1
+    if end == 0:
+        return False
+
+    start = end
+    while start > 0 and not is_blank(lines[start - 1]):
+        start -= 1
+    if start == 0 or not any(not is_blank(line) for line in lines[:start]):
+        return False
+
+    trailers = []
+    current_index = None
+    for line in lines[start:end]:
+        if line[:1] in (" ", "\t"):
+            if current_index is None:
+                return False
+            key, val = trailers[current_index]
+            trailers[current_index] = (key, val + "\n" + line)
+            continue
+        match = TRAILER_LINE_RE.fullmatch(line)
+        if match:
+            trailers.append((match.group(1), match.group(2)))
+            current_index = len(trailers) - 1
+            continue
+        if CHERRY_PICK_RE.fullmatch(line):
+            current_index = None
+            continue
+        return False
+
+    target = TRAILER.lower()
+    return any(
+        key.lower() == target
+        and any(ch.isprintable() and not ch.isspace() for ch in val)
+        for key, val in trailers
+    )
+
+
 def parse_log_stream(raw):
     """Parse NUL-framed `git log --raw -z --diff-merges=off` output into
     `[(commit, parents, has_trailer, raw_records), ...]`. Fails closed on
@@ -797,10 +866,10 @@ def parse_log_stream(raw):
             raise CannotCheck(f"unexpected git log commit ids: {oids!r}")
         commit, parents = oids[0], oids[1:]
         if i >= end:
-            raise CannotCheck("truncated git log trailer")
-        trailer = tokens[i]
+            raise CannotCheck("truncated git log message")
+        message = tokens[i]
         i += 1
-        has_trailer = bool(trailer.strip())
+        has_trailer = has_commissioned_by_trailer(message)
         records = []
         first_record = True
         while i < end:
@@ -1085,8 +1154,7 @@ def _check_commits(pinned, rev_args, require_shared_base=None, seen=None,
         *pinned, "log", "--reverse", *DIFF_FLAGS,
         "--root", "--no-show-signature", "--diff-merges=off",
         "--encoding=UTF-8",
-        f"--format=format:COMMIT %H %P%x00"
-        f"%(trailers:key={TRAILER},valueonly)%x00",
+        "--format=format:COMMIT %H %P%x00%B%x00",
         *rev_args, "--")
     commits = parse_log_stream(raw_log)
     if require_shared_base is not None and (

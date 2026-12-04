@@ -28,8 +28,9 @@ import difflib
 import json
 import os
 import posixpath
-import sys
+import shlex
 import subprocess
+import sys
 import tempfile
 
 from python.runfiles import runfiles
@@ -120,7 +121,19 @@ def manifest_path(config):
     return posixpath.join(posixpath.dirname(config), f"{stem}_manifest.bzl")
 
 
-def _resolved(root, config, overrides=None, available=None):
+RESOLVER_TIMEOUT_SECONDS = 30
+
+
+def _decode_output(data):
+    if not data:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _resolved(root, config, overrides=None, available=None,
+              timeout=RESOLVER_TIMEOUT_SECONDS):
     """Call the runtime resolver, supplying pending files without editing disk."""
     resolver = runfiles.Create()
     tool = resolver.Rlocation(
@@ -142,7 +155,23 @@ def _resolved(root, config, overrides=None, available=None):
             with open(allowed, "w", encoding="utf-8") as output:
                 output.write("".join(path + "\n" for path in sorted(available)))
             command.append(allowed)
-        result = subprocess.run(command, cwd=root, text=True, capture_output=True)
+        try:
+            result = subprocess.run(
+                command, cwd=root, text=True, capture_output=True,
+                timeout=timeout)
+        except subprocess.TimeoutExpired as err:
+            stdout = _decode_output(err.stdout).strip()
+            stderr = _decode_output(err.stderr).strip()
+            output_parts = []
+            if stdout:
+                output_parts.append(f"stdout:\n{stdout}")
+            if stderr:
+                output_parts.append(f"stderr:\n{stderr}")
+            detail = "\n".join(output_parts) if output_parts else "no output"
+            raise ManifestError(
+                f"configuration resolver timed out after {err.timeout} s: "
+                f"{shlex.join(command)}\n{detail}"
+            ) from err
     if result.returncode:
         message = result.stderr.strip()
         if "UNLISTED:" in message:

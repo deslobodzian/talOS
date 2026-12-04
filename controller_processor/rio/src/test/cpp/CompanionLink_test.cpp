@@ -92,7 +92,8 @@ TEST(CompanionReporter, ReportsEachLinkChangeOnce) {
   reporter.Poll(last_frame + CompanionReporter::kLinkTimeoutUs - 1);
   EXPECT_TRUE(sink.Take().empty());
   for (int i = 0; i < 5; ++i) {
-    reporter.Poll(last_frame + CompanionReporter::kLinkTimeoutUs + i * 100'000);
+    reporter.Poll(last_frame + CompanionReporter::kLinkTimeoutUs +
+                  static_cast<uint64_t>(i) * 100'000u);
   }
   reports = sink.Take();
   ASSERT_EQ(reports.size(), 1u);

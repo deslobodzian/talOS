@@ -600,7 +600,7 @@ class LinkTestBackend final : public talos::hardware::Backend {
  public:
   bool Configure(const talos::hardware::Config&) override { return true; }
   bool Read(talos::hardware::State& state) override {
-    for (uint8_t i = 0; i < state.motor_count; ++i) {
+    for (uint16_t i = 0; i < state.motor_count; ++i) {
       state.motors[i].valid = true;
     }
     return true;

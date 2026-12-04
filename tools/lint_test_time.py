@@ -1,7 +1,7 @@
 """Lints tests and node code for wall-clock time, randomness, blocking I/O,
 locks, and test retries.
 
-    python3 tools/lint_test_time.py   # from the workspace root
+    python3 tools/lint_test_time.py [--base REV] [--root DIR] [--allowlist PATH]
 
 RULES.md 3, docs/TESTING.md §6.1 and §8.1, docs/METHODOLOGY.md §9 and §10
 (REQ-RT-06, REQ-RT-17). Over the tracked files it finds:
@@ -91,7 +91,12 @@ is closed: a `baseline:` line fails unless the tree's
 tools/lint_test_time_frozen.txt holds its path and kind with exactly its
 count, and a frozen key with no `baseline:` line fails, so the frozen set
 shrinks with the baseline and a lowered line cannot grow back; a tree
-without that file has no baseline. A reviewed line for a test
+without that file has no baseline. With `--base REV` (tools/source_lints.sh
+passes CI's and prepush's), each frozen entry is also held to its count at
+the merge base with `REV` (a base without the file holds no entry; a true
+rename may keep its old count or lower once the old key is gone), so one
+commit cannot raise both files together; without `--base` the summary says
+no base comparison ran. A reviewed line for a test
 source, test helper or Studio test fails unless its reason's first word is
 a lane (`integration: ...`; fast, heavy, integration, e2e, perf, soak) or
 names the build that runs it outside Bazel (`gradle:`, `script:`). Node
@@ -434,13 +439,16 @@ def _build_declares_node(text):
 
 
 def node_packages(files, read):
-    """Directories under NODE_ROOTS or an in-tree robot's root whose BUILD
-    declares a node, and the framework nodes' packages."""
+    """Directories under NODE_ROOTS, an in-tree robot's root, or a standalone
+    robot's root (`main_processor/configuration/robot.toml` at top level)
+    whose BUILD declares a node, and the framework nodes' packages."""
     packages = set(FRAMEWORK_NODE_PACKAGES)
     roots = NODE_ROOTS + tuple(
         path.split("/", 1)[0] + "/" for path in files
         if path.count("/") == ROBOT_CONFIG.count("/") + 1
         and path.split("/", 1)[1] == ROBOT_CONFIG)
+    if ROBOT_CONFIG in files:
+        roots += ("main_processor/",)
     for path in files:
         if (path.startswith(roots) and
                 os.path.basename(path) in ("BUILD", "BUILD.bazel") and
@@ -1611,14 +1619,90 @@ def parse_allowlist(text):
     return entries, errors, reasons, baseline
 
 
-def lint(files, read, allowlist_text, out=sys.stdout):
+def frozen_growth(current, base, renames=None):
+    """Findings for lines of FROZEN (`current`, {(path, kind): count}) that
+    the frozen baseline at the merge base (`base`, the same) lacks or holds
+    at a lower count: the baseline only shrinks, so one commit cannot raise
+    a baseline count in both ALLOWLIST and FROZEN together. `renames` maps
+    each path git found renamed since the base to its old path; a renamed
+    path may carry its old path's count or lower once the old key is gone."""
+    renames = renames or {}
+    failures = []
+    for (path, kind), count in sorted(current.items()):
+        if (path, kind) in base:
+            was = base[(path, kind)]
+            if count > was:
+                failures.append(
+                    f"{FROZEN}: `{path} {kind}` count {count} is above {was} "
+                    f"at the base; the baseline only shrinks")
+            continue
+        old = renames.get(path)
+        if old is not None and (old, kind) in base and (old,
+                                                        kind) not in current:
+            was = base[(old, kind)]
+            if count > was:
+                failures.append(
+                    f"{FROZEN}: `{path} {kind}` (renamed from `{old}`) count "
+                    f"{count} is above {was} at the base; the baseline only "
+                    f"shrinks")
+            continue
+        failures.append(
+            f"{FROZEN}: `{path} {kind} {count}` is not in the frozen list at "
+            f"the base; the baseline only shrinks")
+    return failures
+
+
+def base_frozen(base, root=None):
+    """({(path, kind): count} of FROZEN at the merge base with `base`,
+    {new path: old path} of renames from it to the work tree) for
+    `--base REV`; ValueError when git cannot say or the base file is
+    malformed or not a regular file. A merge base without FROZEN holds no
+    entry, so every line a branch introduces fails under --base."""
+
+    def git(*args):
+        proc = subprocess.run(["git", *args], cwd=root, capture_output=True)
+        if proc.returncode:
+            raise ValueError(f"--base {base}: git {' '.join(args)}: "
+                             f"{proc.stderr.decode(errors='replace').strip()}")
+        return proc.stdout.decode("utf-8", errors="replace")
+
+    rev = git("merge-base", base, "HEAD").strip()
+    ls = git("ls-tree", rev, "--", FROZEN).strip()
+    if not ls:
+        return {}, {}
+    parts = ls.split(None, 3)
+    if len(parts) < 3 or parts[1] != "blob" or parts[0] == "120000":
+        raise ValueError(
+            f"--base {base}: {FROZEN} at {rev} is not a regular file")
+    counts, errors = parse_frozen(git("show", f"{rev}:{FROZEN}"))
+    if errors:
+        raise ValueError(f"--base {base}: {FROZEN} at {rev} does not parse: "
+                         f"{errors[0]}")
+    fields = git("diff", "-M", "--name-status", "-z", rev, "--").split("\0")
+    renames, i = {}, 0
+    while i < len(fields) and fields[i]:
+        if fields[i][:1] in "RC":
+            if fields[i][0] == "R":
+                renames[fields[i + 2]] = fields[i + 1]
+            i += 3
+        else:
+            i += 2
+    return counts, renames
+
+
+def lint(files, read, allowlist_text, out=sys.stdout, base=None):
     """Prints each failure; returns how many there were. The frozen
-    baseline is the tree's own FROZEN file, read through `read`."""
+    baseline is the tree's own FROZEN file, read through `read`. `base` is
+    `base_frozen`'s answer for `--base`: FROZEN is then held against the
+    merge base (`frozen_growth`)."""
     hits = scan(files, read)
     allowed, errors, reasons, baseline = parse_allowlist(allowlist_text)
     frozen_set, frozen_errors = parse_frozen(
         read(FROZEN) if FROZEN in files else "")
     errors += frozen_errors
+    if base is not None:
+        base_counts, renames = base
+        errors += frozen_growth(frozen_set, base_counts, renames)
     for error in errors:
         print(error, file=out)
     failures = len(errors)
@@ -1731,29 +1815,89 @@ def lint(files, read, allowlist_text, out=sys.stdout):
         print(f"{ALLOWLIST}: stale entry `{path} {kind}`: no such hit left; "
               f"delete the line", file=out)
     if not failures:
+        note = (" (frozen baseline held to base)" if base is not None
+                else " (frozen baseline not compared: no --base)")
         print(f"no new test-time or retry hits ({len(allowed)} allowlisted, "
-              f"{unverified} unverified lane claims)", file=out)
+              f"{unverified} unverified lane claims){note}", file=out)
     return failures
 
 
-def tracked_files():
-    listing = subprocess.run(["git", "ls-files", "-z"], capture_output=True,
-                             check=True).stdout.decode()
+def tracked_files(root=None):
+    listing = subprocess.run(["git", "ls-files", "-z"], cwd=root,
+                             capture_output=True, check=True).stdout.decode()
     return [path for path in listing.split("\0")
             if path and not path.startswith("third_party/")]
 
 
-def read_file(path):
+def read_file(path, root=None):
+    full = os.path.join(root, path) if root is not None else path
     try:
-        with open(path, encoding="utf-8-sig", errors="replace") as f:
+        with open(full, encoding="utf-8-sig", errors="replace") as f:
             return f.read()
     except (FileNotFoundError, IsADirectoryError):
         return ""
 
 
-def main():
-    files = tracked_files()
-    return 1 if lint(files, read_file, read_file(ALLOWLIST)) else 0
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    base, root, allowlist_path = None, None, None
+    i = 0
+    while i < len(args):
+        flag = args[i]
+        if flag in ("--base", "--root", "--allowlist"):
+            if i + 1 >= len(args) or not args[i + 1]:
+                print(
+                    "usage: lint_test_time.py [--base REV] [--root DIR] "
+                    "[--allowlist PATH]", file=sys.stderr)
+                return 2
+            value = args[i + 1]
+            if flag == "--base":
+                base = value
+            elif flag == "--root":
+                root = value
+            else:
+                allowlist_path = value
+            i += 2
+        else:
+            print(
+                "usage: lint_test_time.py [--base REV] [--root DIR] "
+                "[--allowlist PATH]", file=sys.stderr)
+            return 2
+    if root is not None and not os.path.isdir(root):
+        print(f"lint_test_time: --root is not a directory: {root}",
+              file=sys.stderr)
+        return 2
+    try:
+        files = tracked_files(root)
+    except subprocess.CalledProcessError as exc:
+        print(f"lint_test_time: git ls-files failed: "
+              f"{exc.stderr.decode(errors='replace').strip()}",
+              file=sys.stderr)
+        return 2
+    frozen_full = os.path.join(root, FROZEN) if root is not None else FROZEN
+    if FROZEN in files and os.path.islink(frozen_full):
+        print(f"lint_test_time: refusing symlinked {FROZEN}", file=sys.stderr)
+        return 2
+    base_state = None
+    if base is not None:
+        try:
+            base_state = base_frozen(base, root=root)
+        except ValueError as exc:
+            print(f"lint_test_time: {exc}", file=sys.stderr)
+            return 2
+    if allowlist_path is not None:
+        try:
+            with open(allowlist_path, encoding="utf-8-sig",
+                      errors="replace") as f:
+                allowlist_text = f.read()
+        except OSError as exc:
+            print(f"lint_test_time: cannot read --allowlist {allowlist_path}: "
+                  f"{exc}", file=sys.stderr)
+            return 2
+    else:
+        allowlist_text = read_file(ALLOWLIST, root=root)
+    reader = (lambda p: read_file(p, root=root))
+    return 1 if lint(files, reader, allowlist_text, base=base_state) else 0
 
 
 if __name__ == "__main__":

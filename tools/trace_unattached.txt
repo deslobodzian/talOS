@@ -7,8 +7,6 @@
 # it, or delete the line); with --base (CI, tools/prepush.sh), so does a line
 # the list at the merge base lacks or a count raised since, so the list only
 # shrinks: attach each tag to the test case that proves its row, or drop it.
-talOS/events/log/log_kill_test.cc REQ-OPS-31 1
-talOS/rtms/wake_test.cc REQ-RT-19 1
 tools/test_rio_in_the_loop.py REQ-OPS-29 1
 tools/test_rio_in_the_loop.py REQ-RT-25 1
 tools/test_rio_in_the_loop.py REQ-SAFE-16 1

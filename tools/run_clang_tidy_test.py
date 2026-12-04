@@ -161,22 +161,21 @@ class MainSymlinkRootTest(unittest.TestCase):
 
 class MainHeaderFilterTest(unittest.TestCase):
     # A changed first-party header that .clang-tidy's
-    # HeaderFilterRegex does not match is named, since clang-tidy would
-    # analyze its includers and report nothing found in it. The warning
-    # observes: the run's verdict is the analysis's.
-    def test_changed_header_outside_header_filter_is_named(self):
+    # HeaderFilterRegex does not match fails the run as an error, since
+    # clang-tidy would analyze its includers and report nothing found in it.
+    def test_changed_header_outside_header_filter_fails(self):
         files = {
             ".bazelignore": "",
             ".clang-tidy": "Checks: '-*'\nHeaderFilterRegex: "
                            "'^((\\./)?(talOS|studio/bridge)/)'\n",
             "talOS/a.h": "",
             "talOS/a.cc": '#include "talOS/a.h"\n',
-            "studio/review/b.h": "",
-            "studio/review/b.cc": '#include "studio/review/b.h"\n',
+            "studio/other/b.h": "",
+            "studio/other/b.cc": '#include "studio/other/b.h"\n',
             "third_party/c.h": "",
             "controller_processor/rio/d.h": "",
         }
-        changed = ["talOS/a.h", "studio/review/b.h", "third_party/c.h",
+        changed = ["talOS/a.h", "studio/other/b.h", "third_party/c.h",
                    "controller_processor/rio/d.h"]
         with tempfile.TemporaryDirectory() as tmp:
             root = os.path.realpath(tmp)
@@ -214,12 +213,51 @@ class MainHeaderFilterTest(unittest.TestCase):
             finally:
                 os.chdir(saved_cwd)
 
-        warned = [line for line in out.getvalue().splitlines()
-                  if line.startswith("::warning")]
-        self.assertEqual(len(warned), 1, out.getvalue())
-        self.assertIn("file=studio/review/b.h::", warned[0])
-        self.assertIn("HeaderFilterRegex", warned[0])
-        self.assertEqual(rc, 0, out.getvalue())
+        errors = [line for line in out.getvalue().splitlines()
+                  if line.startswith("::error")]
+        self.assertEqual(len(errors), 1, out.getvalue())
+        self.assertIn("file=studio/other/b.h::", errors[0])
+        self.assertIn("HeaderFilterRegex", errors[0])
+        self.assertEqual(rc, 1, out.getvalue())
+
+    def test_unincluded_header_outside_header_filter_still_fails(self):
+        files = {
+            ".bazelignore": "",
+            ".clang-tidy": "Checks: '-*'\nHeaderFilterRegex: "
+                           "'^((\\./)?talOS/)'\n",
+            "studio/other/orphan.h": "",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            for rel, text in files.items():
+                os.makedirs(os.path.join(root, os.path.dirname(rel)),
+                            exist_ok=True)
+                with open(os.path.join(root, rel), "w", encoding="utf-8") as f:
+                    f.write(text)
+            with open(os.path.join(root, "compile_commands.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump([], f)
+
+            def listing(*args):
+                return ["studio/other/orphan.h"]
+
+            saved_cwd = os.getcwd()
+            os.chdir(root)
+            out = io.StringIO()
+            try:
+                with (
+                    mock.patch.object(sys, "argv",
+                                      ["run_clang_tidy.py", "HEAD~1"]),
+                    mock.patch.object(run_clang_tidy, "git",
+                                      side_effect=listing),
+                    redirect_stdout(out),
+                ):
+                    rc = run_clang_tidy.main()
+            finally:
+                os.chdir(saved_cwd)
+
+        self.assertEqual(rc, 1, out.getvalue())
+        self.assertIn("::error file=studio/other/orphan.h::", out.getvalue())
 
 
 class MainBuiltEntriesTest(unittest.TestCase):
@@ -287,6 +325,7 @@ class MainBuiltEntriesTest(unittest.TestCase):
         # the header lists Hedron's extractor writes during the refresh.
         return {
             ".bazelignore": "",
+            ".clang-tidy": "Checks: '-*'\nHeaderFilterRegex: '^((\\./)?talOS/)'\n",
             f"bazel-out/{self.BUILT}/bin/talOS/x/gen.h": "",
             f"bazel-out/{self.UNBUILT}/bin/talOS/x/_objs/x/"
             "a.cc.o.hedron.compile-commands.headers": "[]",

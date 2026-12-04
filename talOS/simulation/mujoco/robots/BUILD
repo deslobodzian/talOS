@@ -102,7 +102,8 @@ py_test(
 # contract the shooter accepts, launches clear of itself, steers a swerve
 # module counter-clockwise on a positive steer motor, closes each beam
 # on a piece in its path, and rests still with its beams open and only its
-# wheels on the carpet; the shooter rig feeds every preload to its inlet.
+# wheels on the carpet; both examples hold a piece in the pocket for 0.5 s
+# while the feeder spins and feed every preload to its inlet.
 cc_test(
     name = "robot_model_test",
     size = "small",

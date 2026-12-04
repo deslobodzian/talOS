@@ -299,9 +299,54 @@ std::pair<SharedMemoryPtr, std::uint64_t> MakeAbandonedClosingSegment(
   return {std::move(mapping), segment_id};
 }
 
-// REQ-CONTRACT-36: destroying an RTMSQueue without calling release_reader()
-// frees its reader slots, wake receivers, and wake arms so repeated
-// open/register/destroy cycles never exhaust MAX_READERS.
+// REQ-CONTRACT-36: an RTMS topic admits 32 simultaneous readers (the cap
+// written literally, not MAX_READERS, so a smaller table fails here), refuses a
+// 33rd registration with std::nullopt, and admits a new reader once a slot is
+// released.
+TEST(RingRegistration,
+     AdmitsThirtyTwoSimultaneousReadersAndRefusesThirtyThird) {
+  constexpr std::size_t kRequiredReaders = 32;
+  constexpr std::size_t kSlots = 4;
+  const std::string path = MakeUniquePath("/ring_cap_32");
+  ::shm_unlink(ShmObjectName(path).c_str());
+  RTMSQueue publisher{
+      path,
+      sizeof(DropNewestPayload),
+      alignof(DropNewestPayload),
+      kDropNewestSchema,
+      kSlots,
+      RTMSOptions{.overflow_policy = OverflowPolicy::DROP_NEWEST,
+                  .read_mode = ReadMode::SEQUENCE,
+                  .publisher = true},
+  };
+
+  std::vector<RTMSQueue> readers;
+  readers.reserve(kRequiredReaders);
+  std::array<bool, kRequiredReaders> seen{};
+  std::size_t first_slot = kRequiredReaders;
+  for (std::size_t i = 0; i < kRequiredReaders; ++i) {
+    readers.push_back(OpenSubscriber(path, kSlots));
+    const std::optional<std::size_t> slot = readers.back().register_reader();
+    ASSERT_TRUE(slot.has_value()) << "reader " << i << " was refused";
+    ASSERT_LT(*slot, kRequiredReaders);
+    EXPECT_FALSE(seen[*slot]) << "duplicate reader slot " << *slot;
+    seen[*slot] = true;
+    if (i == 0) first_slot = *slot;
+  }
+
+  RTMSQueue extra = OpenSubscriber(path, kSlots);
+  EXPECT_FALSE(extra.register_reader().has_value())
+      << "a 33rd reader claimed a slot";
+
+  readers.front().release_reader(first_slot);
+  const std::optional<std::size_t> reclaimed = extra.register_reader();
+  ASSERT_TRUE(reclaimed.has_value()) << "released slot was not reusable";
+  EXPECT_EQ(*reclaimed, first_slot);
+}
+
+// Destroying an RTMSQueue without calling release_reader() frees its reader
+// slots, wake receivers, and wake arms so repeated open/register/destroy cycles
+// never exhaust MAX_READERS.
 TEST(RingRegistration, DestroyedQueueReleasesReaderSlotsAndWakeArms) {
   static_assert(std::is_nothrow_destructible_v<RTMSQueue>);
   static_assert(std::is_nothrow_move_assignable_v<RTMSQueue>);

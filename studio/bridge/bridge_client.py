@@ -2,9 +2,15 @@
 system graph's fast-value order, and a bridge process's port and stop."""
 import base64
 import os
+import shutil
 import signal
 import struct
 import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def receive(sock, count):
@@ -123,3 +129,59 @@ def any_frame(sock):
     elif length == 127:
         length = struct.unpack("!Q", receive(sock, 8))[0]
     return first, receive(sock, length)
+
+
+def http_open(url, timeout=3):
+    """Opens `url` directly without consulting host or environment proxies."""
+    return _NO_PROXY_OPENER.open(url, timeout=timeout)
+
+
+def _describe_port_listeners(port):
+    """Best-effort summary of processes listening on TCP `port` for failure diagnostics."""
+    commands = []
+    if sys.platform == "darwin":
+        lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+        commands.append([lsof, "-n", "-P", f"-iTCP:{port}", "-sTCP:LISTEN"])
+    else:
+        ss = shutil.which("ss")
+        if ss:
+            commands.append([ss, "-tlpn", f"sport = :{port}"])
+        lsof = shutil.which("lsof")
+        if lsof:
+            commands.append([lsof, "-n", "-P", f"-iTCP:{port}", "-sTCP:LISTEN"])
+    for cmd in commands:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            out = (proc.stdout + proc.stderr).strip()
+            if out:
+                return f"{' '.join(cmd)}:\n{out}"
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return "(listener inspection unavailable)"
+
+
+def assert_http_status(test_case, url, expected_code, port, timeout=3):
+    """Fetches `url` expecting `HTTPError` with `expected_code`, reporting
+    headers, body snippet, and port listener ownership on any mismatch."""
+    try:
+        with http_open(url, timeout=timeout) as resp:
+            body = resp.read(512)
+            test_case.fail(
+                f"expected HTTP {expected_code} from {url}, got {resp.status}\n"
+                f"headers={dict(resp.headers.items())}\n"
+                f"body={body!r}\n"
+                f"listeners:\n{_describe_port_listeners(port)}"
+            )
+    except urllib.error.HTTPError as err:
+        try:
+            body = err.read()
+        finally:
+            err.close()
+        if err.code != expected_code:
+            test_case.fail(
+                f"expected HTTP {expected_code} from {url}, got {err.code} ({err.reason})\n"
+                f"headers={dict(err.headers.items()) if err.headers else {}}\n"
+                f"body={body[:512]!r}\n"
+                f"listeners:\n{_describe_port_listeners(port)}"
+            )
+        return err, body

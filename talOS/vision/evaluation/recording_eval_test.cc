@@ -759,5 +759,69 @@ TEST_F(MocapInterpolation, NoTruthOutsideTheTrackOrAcrossAGapOver20Ms) {
   }
 }
 
+// Guards: recording_eval applies field-rectangle bounds with --layout (and
+// reports "field bounds on") and runs in explicit off-field mode without the
+// field rectangle on --aprilgrid (reporting "field bounds off (off-field)").
+TEST_F(RecordingEvalFixture,
+       FieldLayoutEnforcesFieldBoundsAndAprilGridReportsOffFieldMode) {
+  const fs::path dir = base_dir_ / "bounds_frames";
+  fs::create_directories(dir);
+  WriteTwoTagBmp(dir / "frame_0.bmp", 0);
+  {
+    std::ofstream ts(dir / "timestamps.csv");
+    ts << "filename,pts_ns\nframe_0.bmp,1000000000\n";
+  }
+
+  // Solved robot x is ~2.09 m: inside a 16x8 m field, outside a 1x8 m field.
+  auto write_layout = [&](const fs::path& path, double length_m) {
+    std::ofstream out(path);
+    out << R"({"field": {"length": )" << length_m << R"(, "width": 8.0},
+      "tags": [
+        {"ID": 0, "pose": {"translation": {"x": 6.0, "y": 4.546875, "z": 0.65625},
+          "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
+        {"ID": 1, "pose": {"translation": {"x": 6.0, "y": 3.453125, "z": 0.65625},
+          "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
+      ]})";
+  };
+  const fs::path in_bounds_layout = base_dir_ / "in_bounds_layout.json";
+  const fs::path out_of_bounds_layout = base_dir_ / "out_of_bounds_layout.json";
+  write_layout(in_bounds_layout, 16.0);
+  write_layout(out_of_bounds_layout, 1.0);
+
+  const auto in_res = RunBinary(
+      bin_, {"--frames", dir.string(), "--intrinsics", "1000,1000,320,240",
+             "--layout", in_bounds_layout.string(), "--tag-size-m", "0.5",
+             "--mount", "0,0,0.5,0,0,0", "--decimate", "1", "--threads", "1"});
+  ASSERT_EQ(in_res.exit_code, 0) << in_res.output;
+  EXPECT_NE(in_res.output.find("field bounds on;"), std::string::npos)
+      << in_res.output;
+  EXPECT_NE(in_res.output.find("frames the node would publish valid: 1"),
+            std::string::npos)
+      << in_res.output;
+
+  const auto out_res = RunBinary(
+      bin_, {"--frames", dir.string(), "--intrinsics", "1000,1000,320,240",
+             "--layout", out_of_bounds_layout.string(), "--tag-size-m", "0.5",
+             "--mount", "0,0,0.5,0,0,0", "--decimate", "1", "--threads", "1"});
+  ASSERT_EQ(out_res.exit_code, 0) << out_res.output;
+  EXPECT_NE(out_res.output.find("field bounds on;"), std::string::npos)
+      << out_res.output;
+  EXPECT_NE(out_res.output.find("frames the node would publish valid: 0"),
+            std::string::npos)
+      << out_res.output;
+
+  const auto grid_res =
+      RunBinary(bin_, {"--frames", frames_dir_.string(), "--intrinsics",
+                       "500,500,320,240", "--aprilgrid", "1,1,0.16,0.3",
+                       "--decimate", "1", "--threads", "1"});
+  ASSERT_EQ(grid_res.exit_code, 0) << grid_res.output;
+  EXPECT_NE(grid_res.output.find("field bounds off (off-field);"),
+            std::string::npos)
+      << grid_res.output;
+  EXPECT_NE(grid_res.output.find("frames the node would publish valid: 2"),
+            std::string::npos)
+      << grid_res.output;
+}
+
 }  // namespace
 }  // namespace talos::vision::evaluation

@@ -1,4 +1,5 @@
-"""Tests for sim.sh --config, failed-build diagnostics and its stops.
+"""Tests for sim.sh --config, failed-build diagnostics, WPILib session-lock
+checks, CLI flags and fast-path stops.
 
 Each runs sim.sh in sim_sh_test_support's scratch workspace. The cases that
 wait on sim.sh's real-time stop are //tools:sim_sh_stop_test's.

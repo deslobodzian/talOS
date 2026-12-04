@@ -1032,8 +1032,24 @@ TEST(LocalizationTest, AcceptPoseEstimateBoundaries) {
       e = valid;
       e.std_devs.*field = bad;
       EXPECT_FALSE(accepted(e)) << bad;
+      EXPECT_FALSE(AcceptPoseEstimate(e, validation, std::nullopt)) << bad;
     }
   }
+
+  // Off-field mode (std::nullopt) lifts only the field rectangle: finite
+  // coordinates outside [0, L] x [0, W] are accepted, while non-finite
+  // translation/rotation, invalid flags and reprojection failures still fail.
+  EXPECT_TRUE(AcceptPoseEstimate(at(-1.0, 2.0), validation, std::nullopt));
+  EXPECT_TRUE(
+      AcceptPoseEstimate(at(kLengthM + 5.0, -3.0), validation, std::nullopt));
+  EXPECT_FALSE(AcceptPoseEstimate(at(nan, 2.0), validation, std::nullopt));
+  EXPECT_FALSE(AcceptPoseEstimate(at(4.0, inf), validation, std::nullopt));
+  EXPECT_FALSE(AcceptPoseEstimate(invalid, validation, std::nullopt));
+  e = valid;
+  e.T_field_robot = talos::geometry::SE3<double>(
+      talos::geometry::SO3<double>(Eigen::Matrix3d::Constant(nan)),
+      Eigen::Vector3d(4, 2, 0));
+  EXPECT_FALSE(AcceptPoseEstimate(e, validation, std::nullopt));
 }
 
 TEST(LocalizationTest, OrderPoseCandidatesHandlesNonFiniteErrors) {

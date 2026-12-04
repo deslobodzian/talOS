@@ -518,15 +518,14 @@ std::vector<naming::Diagnostic> LintRemapEntries(
   std::vector<naming::Diagnostic> findings;
   for (const auto& node : described) {
     if (!node.answered || node.roster_name == kHardwareNodeName) continue;
-    const toml::table* table = robot_config.GetSubsystemTable(node.roster_name);
     const toml::table* remap =
-        table != nullptr ? (*table)["remap"].as_table() : nullptr;
+        robot_config.GetSubsystemTable(node.roster_name, "remap");
     if (remap == nullptr) continue;
     for (const auto& [key, value] : *remap) {
       const auto* to = value.as_string();
       if (to == nullptr) continue;
-      std::string topic = to->get();
-      if (!topic.starts_with('/')) topic = "/" + node.roster_name + "/" + topic;
+      const std::string topic =
+          config::ResolveNodeTopic(robot_config, node.roster_name, key.str());
       const bool used = std::ranges::any_of(
           node.declared.sources, [&topic](const naming::SourceShape& source) {
             return source.kind != event::SourceKind::TIMER &&

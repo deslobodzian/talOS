@@ -136,11 +136,18 @@ void CheckHostNodeOpen(const Node& node);
 void AttachHostedNode(Node& node, std::type_index type,
                       std::shared_ptr<void> object,
                       std::function<void()> update);
-// A hosted class's construction threw after it began: what that constructor
-// registered (timers, callbacks, hooks capturing its this) stays on the
-// node, so NodeAccess::start refuses the node, naming the class.
-void FailHostedNode(Node& node, std::string_view class_name,
-                    std::string_view what) noexcept;
+// What failed during node construction (FailHostedNode): a hosted C++ node
+// class (HostCppNode) or a mechanism opened through the C ABI.
+enum class HostedFailureKind : std::uint8_t {
+  kClass,
+  kMechanism,
+};
+// A hosted class's or mechanism's construction threw after it began: what that
+// constructor registered (timers, callbacks, hooks capturing its this) stays on
+// the node, so NodeAccess::start refuses the node, naming what failed.
+void FailHostedNode(
+    Node& node, std::string_view class_name, std::string_view what,
+    HostedFailureKind kind = HostedFailureKind::kClass) noexcept;
 }  // namespace detail
 
 class Node {
@@ -265,7 +272,8 @@ class Node {
                                        std::shared_ptr<void> object,
                                        std::function<void()> update);
   friend void detail::FailHostedNode(Node& node, std::string_view class_name,
-                                     std::string_view what) noexcept;
+                                     std::string_view what,
+                                     detail::HostedFailureKind kind) noexcept;
   explicit Node(detail::NodeSetup setup);
   struct Impl;
   std::unique_ptr<Impl> impl_;

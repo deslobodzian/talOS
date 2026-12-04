@@ -96,9 +96,11 @@ inline constexpr std::chrono::seconds kStopTimeout{2};
 // run's version has been checked.
 inline constexpr std::chrono::milliseconds kBridgeProtocolPoll{20};
 
-// How often Supervise checks whether every non-observer member's loop has
-// started while waiting to write kSimScheduleStartFile. Stops once written or
-// once sim_gateway exits with no pending restart.
+// How often Supervise checks whether `sim_gateway` and every other running or
+// restarting non-quarantined member except `studio_bridge` (observers
+// included) have started their loops while waiting to write
+// kSimScheduleStartFile. Stops once written or once sim_gateway exits with no
+// pending restart.
 inline constexpr std::chrono::milliseconds kSimScheduleStartPoll{20};
 
 // How often Supervise polls `hardware_node`'s registry row for kFlagQuiesced

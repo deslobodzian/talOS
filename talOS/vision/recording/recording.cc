@@ -427,6 +427,26 @@ bool ReadIntrinsics(const Json& o, CameraIntrinsics* out) {
   return true;
 }
 
+bool ReadSolverOptions(const Json& o, PoseSolverOptions* out) {
+  const PoseSolverOptions defaults;
+  const auto get = [&](const char* k, double fallback) {
+    const Json* v = o.Find(k);
+    return v != nullptr ? v->AsDouble(fallback) : fallback;
+  };
+  out->pixel_std_px = get("pixel_std_px", defaults.pixel_std_px);
+  out->floor_z_std_m = get("floor_z_std_m", defaults.floor_z_std_m);
+  out->floor_tilt_std_rad =
+      get("floor_tilt_std_rad", defaults.floor_tilt_std_rad);
+  out->huber_delta_px = get("huber_delta_px", defaults.huber_delta_px);
+  out->min_xy_std_m = get("min_xy_std_m", defaults.min_xy_std_m);
+  out->min_yaw_std_rad = get("min_yaw_std_rad", defaults.min_yaw_std_rad);
+  out->mount_angle_std_rad =
+      get("mount_angle_std_rad", defaults.mount_angle_std_rad);
+  out->mount_translation_std_m =
+      get("mount_translation_std_m", defaults.mount_translation_std_m);
+  return true;
+}
+
 bool FailParse(std::string* error, const char* message) {
   if (error != nullptr) {
     *error = message;
@@ -509,6 +529,22 @@ std::string SerializeRecord(const CameraContext& context,
   AppendInt(out, context.detector.hamming_threshold);
   out += ",\"min_decision_margin\":";
   AppendDouble(out, context.detector.min_decision_margin);
+  out += "},\"solver\":{\"pixel_std_px\":";
+  AppendDouble(out, context.solver.pixel_std_px);
+  out += ",\"floor_z_std_m\":";
+  AppendDouble(out, context.solver.floor_z_std_m);
+  out += ",\"floor_tilt_std_rad\":";
+  AppendDouble(out, context.solver.floor_tilt_std_rad);
+  out += ",\"huber_delta_px\":";
+  AppendDouble(out, context.solver.huber_delta_px);
+  out += ",\"min_xy_std_m\":";
+  AppendDouble(out, context.solver.min_xy_std_m);
+  out += ",\"min_yaw_std_rad\":";
+  AppendDouble(out, context.solver.min_yaw_std_rad);
+  out += ",\"mount_angle_std_rad\":";
+  AppendDouble(out, context.solver.mount_angle_std_rad);
+  out += ",\"mount_translation_std_m\":";
+  AppendDouble(out, context.solver.mount_translation_std_m);
   out += "},\"detections\":[";
   for (std::size_t i = 0; i < record.detections.size(); ++i) {
     const auto& d = record.detections[i];
@@ -658,6 +694,12 @@ bool ParseRecord(std::string_view json, CameraContext* context,
         det->Find("min_decision_margin") != nullptr
             ? det->Find("min_decision_margin")->AsDouble()
             : 30.0;
+  }
+  if (const Json* solver = root.Find("solver"); solver != nullptr) {
+    if (solver->type != Json::Type::kObject) {
+      return FailParse(error, "solver must be an object");
+    }
+    ReadSolverOptions(*solver, &context->solver);
   }
   if (const Json* dets = root.Find("detections"); dets != nullptr) {
     if (dets->type != Json::Type::kArray) {

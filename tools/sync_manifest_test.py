@@ -4,6 +4,7 @@ import contextlib
 import io
 import os
 import json
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -252,6 +253,48 @@ class SyncManifestTest(unittest.TestCase):
             '[[subsystems]]\nname = "x"\npath = "/etc/x.toml"\n')
         with self.assertRaises(sync_manifest.ManifestError):
             sync_manifest.resolve(self.root, "bot/abs.toml")
+
+    # REQ-DEV-23: a hung C++ resolver must time out and raise ManifestError
+    # naming the command and any output captured so far rather than blocking
+    # silently until Bazel's test timeout.
+    def test_resolver_timeout_fails_naming_command_and_partial_output(self):
+        seen_kwargs = {}
+
+        def fake_run(cmd, **kwargs):
+            seen_kwargs.update(kwargs)
+            raise subprocess.TimeoutExpired(
+                cmd=cmd,
+                timeout=kwargs.get("timeout"),
+                output=b"partial stdout\n",
+                stderr=b"partial stderr\n",
+            )
+
+        with mock.patch.object(sync_manifest.subprocess, "run",
+                               side_effect=fake_run):
+            with self.assertRaises(sync_manifest.ManifestError) as caught:
+                sync_manifest.resolve(self.root, "bot/robot.toml")
+
+        self.assertIsNotNone(seen_kwargs.get("timeout"))
+        self.assertGreater(seen_kwargs["timeout"], 0)
+        self.assertLess(seen_kwargs["timeout"], 60)
+        message = str(caught.exception)
+        self.assertIn("resolve", message)
+        self.assertIn("bot/robot.toml", message)
+        self.assertIn("partial stdout", message)
+        self.assertIn("partial stderr", message)
+
+        # Also handle TimeoutExpired with no captured output.
+        def fake_silent_timeout(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(
+                cmd=cmd, timeout=kwargs.get("timeout"), output=None, stderr=None
+            )
+
+        with mock.patch.object(sync_manifest.subprocess, "run",
+                               side_effect=fake_silent_timeout):
+            with self.assertRaises(sync_manifest.ManifestError) as silent:
+                sync_manifest.resolve(self.root, "bot/robot.toml")
+        self.assertIn("timed out", str(silent.exception))
+        self.assertIn("bot/robot.toml", str(silent.exception))
 
     def test_talos_repo_prefix_reads_custom_apparent_name_from_repo_mapping(self):
         with mock.patch.object(sync_manifest, "current_repository",

@@ -244,6 +244,24 @@ class ContractTest(unittest.TestCase):
                     math.degrees(math.atan2(z, -x)),
                     flywheel["exit_elevation_deg"], places=4)
                 self.assertEqual(sites[motor + "_inlet"].get("type"), "box")
+                geoms = {g.get("name"): g for g in model.iter("geom")}
+                self.assertIn("pocket_roof", geoms)
+
+    # REQ-DEV-41: a larger feeder roller whose top exceeds pocket_top stops
+    # pocket_roof behind the roller rather than intersecting it.
+    def test_pocket_roof_clears_large_feeder_roller(self):
+        params = copy.deepcopy(example("shooter_rig"))
+        params.pop("preload", None)
+        params["feeder"]["x_m"] = -0.08
+        params["feeder"]["roller_radius_m"] = 0.05
+        model = ET.fromstring(generate_robot.generate(params, "large.toml"))
+        geoms = {g.get("name"): g for g in model.iter("geom")}
+        roof = geoms["pocket_roof"]
+        rx, _, _ = map(float, roof.get("pos").split())
+        hx, _, _ = map(float, roof.get("size").split())
+        self.assertGreater(hx, 0.0)
+        # Rear face of feeder roller is at x_m - roller_radius_m = -0.13.
+        self.assertLessEqual(rx + hx, -0.08 - 0.05 + 1e-6)
 
 
 class OutputTest(unittest.TestCase):

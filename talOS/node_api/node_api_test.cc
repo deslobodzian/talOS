@@ -2352,7 +2352,10 @@ TEST(NodeApiMechanisms, CaughtFailedOpenFailsTheNodesStart) {
     EXPECT_EQ(talos_sim_add(sim, c.node, &BuildCatchingOpener, &opener),
               nullptr);
     const std::string refused = talos_last_error();
-    EXPECT_NE(refused.find(c.class_name), std::string::npos) << refused;
+    EXPECT_NE(refused.find(std::string{"mechanism "} + c.class_name),
+              std::string::npos)
+        << refused;
+    EXPECT_EQ(refused.find("hosted C++ class"), std::string::npos) << refused;
     EXPECT_NE(refused.find(c.error), std::string::npos) << refused;
     EXPECT_EQ(refused.find("REQ-SAFE-14"), std::string::npos) << refused;
     EXPECT_EQ(opener.rc, -1);
@@ -2397,7 +2400,8 @@ TEST(NodeApiMechanisms, CaughtFailedOpenFailsTheNodesDescribe) {
                           ::testing::internal::GetCapturedStderr() +
                           talos_last_error();
   EXPECT_NE(rc, 0) << out;
-  EXPECT_NE(out.find("PositionMechanism"), std::string::npos) << out;
+  EXPECT_NE(out.find("mechanism PositionMechanism"), std::string::npos) << out;
+  EXPECT_EQ(out.find("hosted C++ class"), std::string::npos) << out;
   EXPECT_NE(out.find("arm.tolerance_rot must be > 0"), std::string::npos)
       << out;
 }

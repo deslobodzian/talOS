@@ -305,7 +305,8 @@ class RTMSQueue {
   // (WakeOutcome::FAILED: no descriptor left, a permission refused, an
   // unexpected errno). Process-local; the first is also logged to stderr
   // with the topic and the error. Safe to read from any thread while the
-  // writer publishes (a node's registry reporter sums it; RT-7).
+  // writer publishes (a node's registry reporter sums it from its reporting
+  // thread).
   std::uint64_t wake_failures() const {
     return wake_failures_.load(std::memory_order_relaxed);
   }

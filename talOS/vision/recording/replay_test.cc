@@ -480,5 +480,105 @@ TEST_F(ReplayTest, RmsIsPerAxisAgainstTruthBeforeAndAfter) {
   EXPECT_NEAR(stats.rms_yaw_after, std::sqrt(0.125), 0.03);
 }
 
+// Guards: non-default PoseSolverOptions recorded in the sidecar survive record
+// -> replay and govern SolveMultiTagRobotPose. A robot elevated 0.45 m above
+// the floor viewing two tags is accepted under the default floor prior
+// (floor_z_std_m = 0.05 m), whereas a tight floor prior (floor_z_std_m =
+// 0.001 m, floor_tilt_std_rad = 0.001 rad) in CameraContext::solver pulls the
+// joint solve down to z = 0 and rejects the frame on reprojection error.
+// Stripping "solver" (legacy sidecar) still parses and replays using default
+// PoseSolverOptions{}, accepting the frame with low RMS error (not failing or
+// zero-initializing solver noise into kInvalidCovariance).
+TEST_F(ReplayTest, RecordedSolverOptionsSurviveReplayAndLegacySidecarsDefault) {
+  auto layout = MakeLayout();
+  layout.layout.SetTagPose(
+      kTagId + 1,
+      talos::geometry::SE3<double>(layout.layout.GetTagPose(kTagId)->rotation(),
+                                   Eigen::Vector3d(3.5, 2.5, 0.5)));
+  const auto camera = MakeCamera();
+  const talos::geometry::SE3<double> elevated_pose(
+      talos::geometry::SO3<double>::Identity(),
+      Eigen::Vector3d(2.0, 2.25, 0.45));
+
+  std::vector<std::uint8_t> gray(static_cast<std::size_t>(kWidth) * kHeight);
+  field_sim::RenderScratch scratch;
+  ASSERT_GT(field_sim::RenderInstantaneousFieldView(
+                layout.layout, patterns_, camera, elevated_pose, kTagSize,
+                field_sim::SimRenderOptions{}, &gray, &scratch.detections),
+            0);
+  const Frame frame{0,
+                    0,
+                    0,
+                    MonotonicTime::from_nanos(0),
+                    kWidth,
+                    kHeight,
+                    kWidth,
+                    PixelFormat::kGray8,
+                    std::move(gray)};
+
+  FrameRecorder::Options opts;
+  opts.output_dir = dir_;
+  opts.sample_hz = 1e12;
+  opts.rejected_hz = 1e12;
+  opts.context.camera = "test_camera";
+  opts.context.width = kWidth;
+  opts.context.height = kHeight;
+  opts.context.intrinsics = camera.intrinsics;
+  opts.context.mounting = {0.0, 0.0, 0.5, 0.0, 0.0, 0.0};
+  opts.context.detector = {.backend = "cpu"};
+  opts.context.solver.floor_z_std_m = 0.001;
+  opts.context.solver.floor_tilt_std_rad = 0.001;
+
+  FrameRecord record;
+  record.capture_ns = 1'000'000;
+  record.reason = "sampled";
+  record.observation.valid = false;
+  record.truth = TruthRecord{2.0, 2.25, 0.0};
+  {
+    FrameRecorder recorder{std::move(opts)};
+    ASSERT_TRUE(recorder.Record(frame, record));
+  }
+
+  ReplayStats tight_stats;
+  std::string error;
+  ASSERT_TRUE(ReplayFrames(dir_.string(), layout, DetectorOverrides{},
+                           &tight_stats, &error))
+      << error;
+  EXPECT_EQ(tight_stats.frames, 1u);
+  EXPECT_EQ(tight_stats.valid_after, 0u);
+
+  // Strip the "solver" section to simulate a legacy sidecar written before
+  // solver options were recorded: replay must succeed using default
+  // PoseSolverOptions{}, accepting the frame near the elevated pose.
+  std::filesystem::path sidecar;
+  for (const auto& entry : std::filesystem::directory_iterator(dir_)) {
+    if (entry.path().extension() == ".json") {
+      sidecar = entry.path();
+    }
+  }
+  ASSERT_FALSE(sidecar.empty());
+  std::string json;
+  {
+    std::ifstream in(sidecar);
+    json.assign(std::istreambuf_iterator<char>{in}, {});
+  }
+  const std::size_t start = json.find(",\"solver\":{");
+  ASSERT_NE(start, std::string::npos) << json;
+  const std::size_t end = json.find('}', start);
+  ASSERT_NE(end, std::string::npos) << json;
+  json.erase(start, end - start + 1);
+  std::ofstream(sidecar, std::ios::trunc) << json;
+
+  ReplayStats legacy_stats;
+  error.clear();
+  ASSERT_TRUE(ReplayFrames(dir_.string(), layout, DetectorOverrides{},
+                           &legacy_stats, &error))
+      << error;
+  EXPECT_EQ(legacy_stats.frames, 1u);
+  EXPECT_EQ(legacy_stats.valid_after, 1u);
+  EXPECT_LT(legacy_stats.rms_x_after, 0.05);
+  EXPECT_LT(legacy_stats.rms_y_after, 0.05);
+}
+
 }  // namespace
 }  // namespace talos::vision::recording

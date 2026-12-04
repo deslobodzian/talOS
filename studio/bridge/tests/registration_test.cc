@@ -286,8 +286,9 @@ TEST(BridgeRegistration, RegistersAdvancesProgressAndDeduplicatesSystemJson) {
 
   int stdout_pipe[2]{-1, -1};
   ASSERT_EQ(::pipe(stdout_pipe), 0);
-  const std::vector<std::string> args = {binary,  topic,          "0",
-                                         webroot, "--session-id", "12345"};
+  const std::vector<std::string> args = {binary,         topic,    "0",
+                                         webroot,        "--host", "127.0.0.1",
+                                         "--session-id", "12345"};
   std::vector<char*> argv;
   argv.reserve(args.size() + 1);
   for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
@@ -411,7 +412,8 @@ TEST(BridgeRegistration, StandaloneDoesNotRegisterARow) {
 
   int stdout_pipe[2]{-1, -1};
   ASSERT_EQ(::pipe(stdout_pipe), 0);
-  const std::vector<std::string> args = {binary, topic, "0", webroot};
+  const std::vector<std::string> args = {binary,  topic,    "0",
+                                         webroot, "--host", "127.0.0.1"};
   std::vector<char*> argv;
   argv.reserve(args.size() + 1);
   for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
@@ -650,8 +652,9 @@ TEST(BridgeRegistration, RealtimeSchedulingHonorsEnvironmentAndSim) {
     SCOPED_TRACE(c.label);
     const std::string topic =
         "/test/telemetry/rt_" + std::to_string(::getpid());
-    std::vector<std::string> args = {binary,  topic,          "0",
-                                     webroot, "--session-id", "12345"};
+    std::vector<std::string> args = {binary,         topic,    "0",
+                                     webroot,        "--host", "127.0.0.1",
+                                     "--session-id", "12345"};
     if (c.simulation) args.push_back("--sim");
     std::vector<char*> argv;
     argv.reserve(args.size() + 1);
@@ -745,7 +748,8 @@ TEST(BridgeRegistration, StandaloneRecoversFromUnlinkedAndReplacedRegistry) {
 
   int stdout_pipe[2]{-1, -1};
   ASSERT_EQ(::pipe(stdout_pipe), 0);
-  const std::vector<std::string> args = {binary, topic, "0", webroot};
+  const std::vector<std::string> args = {binary,  topic,    "0",
+                                         webroot, "--host", "127.0.0.1"};
   std::vector<char*> argv;
   argv.reserve(args.size() + 1);
   for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));

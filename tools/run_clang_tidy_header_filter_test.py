@@ -18,10 +18,9 @@ import unittest
 from tools import run_clang_tidy
 
 # Directories (first two path components) holding tracked first-party
-# headers that HeaderFilterRegex does not match. Lower it when the filter
-# covers one; never add to it to admit a new root: name the root in
-# .clang-tidy instead.
-BASELINE = {"studio/review", "tools/scaffold_testdata"}
+# headers that HeaderFilterRegex does not match. Empty: every tracked
+# first-party header root must be named in .clang-tidy.
+BASELINE = set()
 
 
 class HeaderFilterBaselineTest(unittest.TestCase):

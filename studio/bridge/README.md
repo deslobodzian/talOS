@@ -34,9 +34,11 @@ either way. Once listening, the
 bridge prints `listening <port>` on stdout; port 0 asks the OS for a free port,
 which that line reports (how the bridge tests avoid racing other processes for
 a port). The port is held exclusively (uSockets' `LIBUS_LISTEN_EXCLUSIVE_PORT`:
-`SO_REUSEADDR`, never `SO_REUSEPORT`), so a port another listener holds, such
-as another session's bridge, is refused: the bridge prints `cannot listen on
-port <port>` and exits 1 (`//studio/bridge:listen_test`).
+`SO_REUSEADDR`, never `SO_REUSEPORT`; on wildcard binds for an explicit port,
+the bridge also checks `127.0.0.1:<port>` and `[::1]:<port>` so macOS/BSD's
+`SO_REUSEADDR` cannot overlap an active loopback listener), so a port another
+listener holds, such as another session's bridge, is refused: the bridge prints
+`cannot listen on port <port>` and exits 1 (`//studio/bridge:listen_test`).
 
 These named options are removed before positional parsing:
 
@@ -51,6 +53,10 @@ These named options are removed before positional parsing:
   `--manifest` is read).
 - `--idle-timeout-s S` or `--idle-timeout-s=S`: a client's idle timeout, 8 to
   960 s (default 16; see [WebSocket operating limits](#websocket-operating-limits)).
+- `--host ADDR` or `--host=ADDR`: bind address (default: wildcard on every
+  interface). Loopback tests pass `--host 127.0.0.1` with port 0 so no
+  competing `127.0.0.1` `SO_REUSEADDR` listener can overlap a wildcard bind on
+  macOS/BSD. Ignored in `--describe`.
 - `--declared PATH` or `--declared=PATH`: cache the file at startup for
   `/declared.json`.
 - `--manifest PATH` or `--manifest=PATH`: read the file on each

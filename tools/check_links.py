@@ -1,9 +1,10 @@
 """Checks that every relative link in the tracked markdown files resolves.
 
-    python3 tools/check_links.py   # from the workspace root
+    python3 tools/check_links.py [--root DIR]   # from the workspace root
 
 For each `[text](target)` and `[label]: target` outside code, a relative
-target must name a tracked file or directory, and a `#anchor` (on its own,
+target must name a tracked file or directory (including files inside
+initialized git submodules), and a `#anchor` (on its own,
 or after a markdown file) must name a heading of that file, by GitHub's
 rules: the heading's text, lowercased, with every character but letters,
 digits, spaces, `-` and `_` dropped and each space made a `-`; a repeated
@@ -110,12 +111,14 @@ def links(text):
                 yield first + offset, match.group(1)
 
 
-def check(files, read, out=sys.stdout):
+def check(files, read, out=sys.stdout, targets=None):
     """Prints each broken link among the markdown `files`; returns the
-    number of them. `files` is every tracked path; `read` returns a file's
-    text."""
-    tracked = set(files)
-    directories = {os.path.dirname(p) for p in files}
+    number of them. `files` is every tracked path in the checked repository;
+    `targets`, when given, is the wider set of valid link targets (for
+    example including files inside initialized git submodules); `read`
+    returns a file's text."""
+    tracked = set(files if targets is None else targets) | set(files)
+    directories = {os.path.dirname(p) for p in tracked}
     for path in list(directories):
         while path:
             path = os.path.dirname(path)
@@ -160,19 +163,38 @@ def check(files, read, out=sys.stdout):
     return broken
 
 
-def tracked_files():
-    listing = subprocess.run(["git", "ls-files", "-z"], capture_output=True,
+def tracked_files(root=None, recurse_submodules=False):
+    cmd = ["git", "ls-files"]
+    if recurse_submodules:
+        cmd.append("--recurse-submodules")
+    cmd.append("-z")
+    listing = subprocess.run(cmd, cwd=root, capture_output=True,
                              check=True).stdout.decode()
     return [p for p in listing.split("\0") if p]
 
 
-def read_file(path):
-    with open(path, encoding="utf-8", errors="replace") as f:
+def read_file(path, root=None):
+    full = os.path.join(root, path) if root is not None else path
+    with open(full, encoding="utf-8", errors="replace") as f:
         return f.read()
 
 
-def main():
-    return 1 if check(tracked_files(), read_file) else 0
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    root = None
+    if args:
+        if len(args) != 2 or args[0] != "--root" or not args[1]:
+            print("usage: check_links.py [--root DIR]", file=sys.stderr)
+            return 2
+        root = args[1]
+        if not os.path.isdir(root):
+            print(f"check_links: --root is not a directory: {root}",
+                  file=sys.stderr)
+            return 2
+    files = tracked_files(root)
+    targets = tracked_files(root, recurse_submodules=True)
+    reader = (lambda p: read_file(p, root=root))
+    return 1 if check(files, reader, targets=targets) else 0
 
 
 if __name__ == "__main__":

@@ -254,6 +254,7 @@ def probe(binaries, clients, seconds=None, stalled=False, excess=False):
             assert mock.stdout.readline().strip() == "ready"
             bridge = subprocess.Popen([str(binaries / "studio_bridge"),
                                        topic, "0", root,
+                                       "--host", "127.0.0.1",
                                        "--config", str(config)],
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       text=True)

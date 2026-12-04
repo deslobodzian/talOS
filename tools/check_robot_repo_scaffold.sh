@@ -131,9 +131,9 @@ cleanup() {
   rm -rf "$fresh"
   rm -rf "$lock"
 }
-trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap cleanup EXIT
 
 # phase NAME COMMAND...: runs COMMAND in $here (the copy it works on), its
 # output shown, and prints its time; exits 1 when it fails.
