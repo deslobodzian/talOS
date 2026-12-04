@@ -621,10 +621,12 @@ everyday loop at default `-O3`, and `bazel test --config=dev //...` runs the
 same fast lane with `-O1` for faster C++ edit-compile-test iteration (it uses
 separate analysis and action cache keys from the default `-O3` build, so
 alternating between `--config=dev` and default `-O3` builds or `tools/tidy.sh`
-discards and rebuilds Bazel's analysis cache); `--config=heavy`,
-`--config=integration`, `--config=e2e` and `--config=perf` run one lane, and
-`--config=no_e2e` every lane but e2e.
-`bazel test //...` runs every lane but the soak; it is what runs before a
+discards and rebuilds Bazel's analysis cache); `--config=heavy`, `--config=integration`, `--config=e2e` and `--config=perf`
+run one lane, `--config=ci` runs every deterministic lane (omitting host-timing
+`perf` and `manual` soak), `--config=ci_macos` omits both `e2e` and `perf`,
+and `--config=no_e2e` runs every lane but `e2e`.
+`bazel test //...` runs every lane locally (including `perf`, excluding `manual`
+soak); it is what runs before a
 push ([DEVELOPMENT.md §5](DEVELOPMENT.md#5-verification-ladder)).
 End-to-end simulation tests run on the real clock (`sim_gateway`, the launcher
 and each node process use host time; talOS does not maintain a discrete-event
@@ -644,9 +646,9 @@ millisecond) over the threshold; `--bep FILE` reads one invocation's
 `--build_event_json_file` instead, and no test result at all is an error.
 With `--check` it exits 1 when an action exceeds its lane's budget above
 (lane tags from `--lanes FILE`, the `--bep` file, or `bazel query`, where a
-failed query or one finding no lane-tagged test is an error).
-**[enforced: the Linux job, after the suite, for every lane (fast, heavy,
-integration, e2e and perf)]**
+failed query or one finding no lane-tagged test is an error); run it locally
+on a quiet workstation when profiling slow tests rather than as a CI failure
+gate, so cloud VM CPU speed variance never breaks deterministic CI.
 
 CI policy:
 
@@ -660,21 +662,26 @@ CI policy:
   a newer run on the same ref cancels the older run, and the newer run's
   diff-scoped checks cover the whole branch (since the merge base with the
   pull request's base branch, or with `main` on a manual dispatch).
-- Linux carries the full CI gate: build, suite, sanitizers, lint. When the
-  repository's GCP variables are set and the ref is trusted (pushes to `main`,
-  same-repo pull requests, or `workflow_dispatch`), the heavy Linux jobs
-  (`linux`, `sanitizers`, `robot-repo`, `soak`, `rio-adapter`,
-  `rio-in-the-loop`, and nightly `linux-soak`) run on ephemeral Google Cloud
-  Spot VMs booted from the pre-baked `talos-ci-linux` image against the
-  private `bazel-remote` cache (`scripts/README.md`, uploading only from
-  `main`); external fork pull requests fall back to GitHub's hosted
-  `ubuntu-latest` runners with no GCP access. Lightweight jobs (`changes`,
-  `lint`, `buildifier`, `clang-format`, `gate`) remain on `ubuntu-latest`.
-- CI jobs select lanes by the configs above: Linux runs `//...` plain and under `--config=asan` and
-  `--config=tsan` (including the pure-C++ full-graph simulation test
-  `//bench/main_processor/simulation:cpp_full_graph_sim_test`); hosted macOS runs
-  only the build and `--config=no_e2e` on each CI run; macOS sanitizers and the
-  multi-seed Linux and macOS soaks (seeds `0`, `1`, `2`) run nightly.
+- Linux carries the full deterministic CI gate: build, suite, sanitizers, lint.
+  When the repository's GCP variables are set and the ref is trusted (pushes to
+  `main`, same-repo pull requests, or `workflow_dispatch`), the intense Bazel
+  C++ jobs (`linux`, `sanitizers`, `robot-repo`, and nightly `linux-soak`) run
+  on ephemeral Google Cloud Spot VMs booted from the pre-baked `talos-ci-linux`
+  image against the private `bazel-remote` cache (`scripts/README.md`,
+  uploading only from `main`); external fork pull requests fall back to
+  GitHub's hosted `ubuntu-latest` runners with no GCP access. Lightweight and
+  self-contained jobs (`changes`, `lint`, `buildifier`, `clang-format`,
+  `rio-adapter`, `rio-in-the-loop`, `gate`) stay on GitHub `ubuntu-latest` so
+  GCP Spot vCPU quota remains reserved for heavy Bazel builds.
+- CI runs deterministic lanes only, keeping compute- and host-timing-dependent
+  `perf` tests for quiet local workstations / bench hosts (`bazel test
+  --config=perf //...`) and wall-clock soaks for `nightly.yaml` and manual
+  `soak.yaml`: Linux runs `--config=ci //...` plain and under `--config=asan`
+  and `--config=tsan` (including the pure-C++ full-graph simulation test
+  `//bench/main_processor/simulation:cpp_full_graph_sim_test`, while excluding
+  `perf`); hosted macOS runs the build and `--config=ci_macos //...` (excluding
+  `e2e` and `perf`); macOS sanitizers and the multi-seed Linux and macOS soaks
+  (seeds `0`, `1`, `2`) run nightly.
 - The Linux suite sets `TALOS_REQUIRE_NETNS=1` and
   `TALOS_REQUIRE_BROWSER=1`, so a test that would skip for want of a
   network namespace or a browser fails there instead.
@@ -696,8 +703,7 @@ CI and nightly test steps reuse a shared Bazel build cache (the private
 `bazel-remote` cache on trusted Linux GCP Spot VMs, or a GitHub Actions Bazel
 disk cache on hosted Linux fallback and macOS, both populated by runs on
 `main`) while passing `--nocache_test_results`, so every test action executes
-fresh (matching `tools/prepush.sh`) and a slow cached result from `main`
-cannot poison `Lane budgets` on later runs.
+fresh (matching `tools/prepush.sh`).
 A workstation run misses what only CI's conditions expose: a clean checkout
 with no untracked or uncommitted file, every tracked file read-only (a test
 that copies a source with its mode and then writes the copy fails there;

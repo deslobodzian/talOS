@@ -36,13 +36,15 @@ PROJECT_ID=my-project scripts/build-ci-image.sh --apply
 ```
 
 After step 4, set the three repository variables `setup-gcp-wif.sh` prints on
-each authorized repository. Default machine types (`c2d-standard-8` for
-`linux`, `c2d-standard-4` for `sanitizers`/`soak`/`robot-repo`/`rio-*`,
-`c2d-standard-16` for manual `ci-cd.yml`) fit the project's `CPUS_ALL_REGIONS`
-quota (32 vCPUs, 31 free beside the cache VM) and can be overridden via
-repository variables (`GCP_LINUX_MACHINE_TYPE`, `GCP_SANITIZER_MACHINE_TYPE`,
-`GCP_SOAK_MACHINE_TYPE`, `GCP_AUX_MACHINE_TYPE`) once global CPU quota is
-raised.
+each authorized repository. Default machine types (`c2d-standard-16` for
+`linux`, `c2d-standard-4` for `sanitizers`, `robot-repo`, and nightly
+`linux-soak`, `c2d-standard-16` for manual `ci-cd.yml`) fit the project's
+`CPUS_ALL_REGIONS` quota (30 vCPUs peak including the cache VM <= 32 vCPUs)
+while lightweight and GradleRIO jobs (`changes`, `lint`, `buildifier`,
+`clang-format`, `rio-adapter`, `rio-in-the-loop`, `gate`) run on GitHub
+`ubuntu-latest`. Machine types can be overridden via repository variables
+(`GCP_LINUX_MACHINE_TYPE`, `GCP_SANITIZER_MACHINE_TYPE`,
+`GCP_SOAK_MACHINE_TYPE`, `GCP_AUX_MACHINE_TYPE`).
 
 ## Access
 

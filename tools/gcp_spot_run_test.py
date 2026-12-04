@@ -314,9 +314,11 @@ class GcpSpotRunTest(unittest.TestCase):
     def test_workflows_guard_external_fork_prs_from_gcp_access(self) -> None:
         ci = _repo_file(".github/workflows/continuous-integration.yaml").read_text(encoding="utf-8")
         guard = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
-        # Every GCP-backed heavy Linux job in continuous-integration.yaml must carry the fork guard.
+        # Every GCP-backed intense Bazel job in continuous-integration.yaml
+        # (linux, sanitizers, robot-repo) must carry the fork guard; simple/fast
+        # and GradleRIO jobs stay on GitHub runners.
         gcp_uses = ci.count("uses: ./.github/actions/gcp-spot-run")
-        self.assertEqual(gcp_uses, 6)
+        self.assertEqual(gcp_uses, 3)
         self.assertEqual(ci.count(guard), gcp_uses)
         # No pull_request_target anywhere (would expose WIF OIDC to untrusted fork code),
         # and no workflow_call reusable workflow may declare id-token: write (GitHub Actions
@@ -370,6 +372,15 @@ class GcpSpotRunTest(unittest.TestCase):
         self.assertNotIn("apt-get install -y clang-format-18", ci)
         self.assertNotIn("apt-get install -y clang-tidy-18", ci)
         self.assertEqual(ci.count("path: ~/.cache/talos/clang-18"), 3)
+
+    def test_ci_runs_deterministic_configs_and_keeps_lightweight_jobs_on_github(self) -> None:
+        ci = _repo_file(".github/workflows/continuous-integration.yaml").read_text(encoding="utf-8")
+        self.assertIn("bazel test --config=ci //...", ci)
+        self.assertIn("--config=ci_macos //...", ci)
+        self.assertNotIn("slow_tests.py --check", ci)
+        self.assertNotIn("\n  soak:\n", ci)
+        self.assertNotIn("talos-rioadapt-", ci)
+        self.assertNotIn("talos-rioloop-", ci)
 
 
 if __name__ == "__main__":

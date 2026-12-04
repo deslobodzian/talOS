@@ -553,7 +553,7 @@ you add a mechanism.
 | `.bazelrc` | imports talOS's build flags (`talos.bazelrc`) from the same checkout; add this repository's own flags below the import |
 | `.bazelversion` | the Bazel version, talOS's (`talos_pin_test` checks it, the import and the default Python) |
 | `.bazelignore` | keeps `bazel test //...` out of `talos/`, where a git submodule of talOS goes (below); it does nothing while that directory does not exist |
-| `.github/workflows/ci.yaml` | CI workflow running `bazel test //...` and `python3 talos/tools/check_commissioning.py --base` on every push and pull request once talOS is pinned as `talos/` |
+| `.github/workflows/ci.yaml` | CI workflow running `bazel test --config=ci //...` and `python3 talos/tools/check_commissioning.py --base` on every push and pull request once talOS is pinned as `talos/` |
 | `prepush.sh` | talOS's commissioning check on this repository's commits before a push (below) |
 
 ```sh
