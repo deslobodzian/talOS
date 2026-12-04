@@ -8355,8 +8355,16 @@ TEST(Supervision, AdvancingDispatchCountPreventsStallKillWithFrozenHeartbeat) {
   std::jthread driver{[&](const std::stop_token& stop) {
     const testing::SteppedClock::ReleaseOnExit release{clock};
     if (!WaitFor(stop, [&] {
+          // The live manifest lags the supervision loop on ManifestWriter's
+          // thread: wait for alpha's initial "running" entry before stepping
+          // past the liveness timeout so the snapshot below never reads the
+          // pre-spawn manifest.
+          const auto init_alpha = ManifestRuns(ReadFile(live), "alpha");
           return Registered("hardware_node", session) &&
-                 Registered("alpha", session) && Registered("beta", session);
+                 Registered("alpha", session) && Registered("beta", session) &&
+                 !init_alpha.empty() &&
+                 init_alpha.front().find("\"reason\": \"running\"") !=
+                     std::string::npos;
         })) {
       ::kill(::getpid(), SIGTERM);
       return;
