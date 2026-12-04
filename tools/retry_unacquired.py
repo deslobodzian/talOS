@@ -1,4 +1,4 @@
-"""Fail-closed retry decider for unacquired hosted GitHub Actions jobs (CI-11).
+"""Fail-closed retry decider for unacquired hosted GitHub Actions jobs.
 
     python3 tools/retry_unacquired.py --repo OWNER/REPO --run-id ID --attempt N [--apply]
 

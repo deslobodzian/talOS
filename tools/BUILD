@@ -888,7 +888,7 @@ py_test(
 )
 
 # python3 tools/retry_unacquired.py (.github/workflows/retry-unacquired.yaml)
-# Fail-closed retry decider for unacquired hosted macOS runners (CI-11).
+# Fail-closed retry decider for unacquired hosted macOS runners.
 py_test(
     name = "retry_unacquired_test",
     size = "small",

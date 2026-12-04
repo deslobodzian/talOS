@@ -1,4 +1,4 @@
-"""Unit tests for tools/retry_unacquired.py (CI-11)."""
+"""Unit tests for tools/retry_unacquired.py."""
 
 import json
 import unittest
