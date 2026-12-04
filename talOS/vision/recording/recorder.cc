@@ -94,10 +94,18 @@ ScopedFd OpenOutputDirNoFollow(const std::filesystem::path& dir) {
 }
 
 // Converts `frame`'s pixels to 8-bit grayscale into `dst` (width*height
-// bytes). Reads the caller's frame once, writes the preallocated slot once.
-// YUYV keeps each pixel's Y byte; RGB, BGR and BGRA are
-// (30 R + 59 G + 11 B) / 100, truncated, which can differ by a gray level
-// from the OpenCV conversion the detector runs (compute_backend.cc).
+// bytes). Reads the caller's frame once, writes the preallocated slot once
+// without allocating. YUYV keeps each pixel's Y byte; RGB, BGR and BGRA use
+// OpenCV's exact BT.601 15-bit fixed-point RGB2Gray<uchar> coefficients
+// (RY15=9798, GY15=19235, BY15=3735, shift=15) so recorded PNGs are
+// bit-identical to the grayscale images the live detector runs on
+// (compute_backend.cc).
+constexpr std::uint8_t RgbToGrayBt601(std::uint8_t r, std::uint8_t g,
+                                      std::uint8_t b) noexcept {
+  return static_cast<std::uint8_t>(
+      (9798u * r + 19235u * g + 3735u * b + 16384u) >> 15);
+}
+
 void ToGray(const Frame& frame, std::uint8_t* dst) {
   const std::uint32_t w = frame.width();
   const std::uint32_t h = frame.height();
@@ -134,7 +142,7 @@ void ToGray(const Frame& frame, std::uint8_t* dst) {
                              c2 = row[offset + 2];
           const std::uint8_t r = bgr ? c2 : c0;
           const std::uint8_t b = bgr ? c0 : c2;
-          out[x] = static_cast<std::uint8_t>((30 * r + 59 * c1 + 11 * b) / 100);
+          out[x] = RgbToGrayBt601(r, c1, b);
         }
       }
       break;
@@ -147,7 +155,7 @@ void ToGray(const Frame& frame, std::uint8_t* dst) {
           const std::size_t offset = 4 * static_cast<std::size_t>(x);
           const std::uint8_t b = row[offset], g = row[offset + 1],
                              r = row[offset + 2];
-          out[x] = static_cast<std::uint8_t>((30 * r + 59 * g + 11 * b) / 100);
+          out[x] = RgbToGrayBt601(r, g, b);
         }
       }
       break;

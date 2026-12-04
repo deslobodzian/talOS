@@ -80,6 +80,7 @@ cc_test(
         "@googletest//:gtest_main",
         "@opencv//:core",
         "@opencv//:imgcodecs",
+        "@opencv//:imgproc",
     ],
 )
 
