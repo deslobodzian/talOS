@@ -48,6 +48,14 @@ both versions, since it cannot read that bridge's updates.
 [`src/data/studio.ts`](src/data/studio.ts) also invalidates the live clock and
 system graph when the worker has posted nothing for one second.
 
+Link-age warning thresholds are named in [`src/data/robot.ts`](src/data/robot.ts):
+`LINK_AGE_WARN_US` (200 ms) warns on sustained link lag in the status strip and
+Robot panel, while `HARDWARE_STATE_AGE_WARN_US` (20 ms) warns on finer per-tick
+RoboRIO state lag in the Hardware link panel. When a channel is `STALE`, the
+status strip mutes healthy green (`ok`) items such as `Enabled` to the neutral
+`stale` tone alongside `· STALE`, while panel stats (`ChannelStat`, e.g. the
+Robot panel's `Enabled` reading) switch to `warn`.
+
 ### Producer restarts
 
 A new telemetry `stream_id` is a restarted producer. Within one launcher

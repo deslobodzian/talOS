@@ -8,9 +8,13 @@ import type {ChannelInfo, DriverStationMode, SystemState} from './types';
 import {discoverEstimators} from './discovery';
 import {liveNodeCount} from './freshness';
 
-// The status strip and the Robot panel warn on a `link.stateAge_us` above
-// this (the Hardware panel's State age stat has its own, 20 ms).
-export const LINK_AGE_WARN_US = 200000;
+// Link-health warning threshold (200 ms) used by the status strip and the Robot
+// panel's Link card: flags sustained link lag approaching command_timeout_us.
+export const LINK_AGE_WARN_US = 200_000;
+
+// Hardware link-jitter warning threshold (20 ms) used by the Hardware panel's
+// State age stat: flags per-tick RoboRIO state lag well below LINK_AGE_WARN_US.
+export const HARDWARE_STATE_AGE_WARN_US = 20_000;
 
 export type RobotStatus = {
   ds: {
