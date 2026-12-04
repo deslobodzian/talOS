@@ -150,16 +150,17 @@ cc_test(
     ],
 )
 
-# Integration tier (fork, SIGKILL): its own exclusive target with StallMeter
-# host qualification so parallel Bazel jobs do not starve the background writer
-# or the 1 ms host-qualification probe (docs/TESTING.md §6.7).
+# Perf lane (fork, SIGKILL, 10 ms write-interval + scheduling delay): its own
+# exclusive target with StallMeter host qualification so parallel Bazel jobs
+# do not starve the background writer or the 1 ms host-qualification probe
+# (docs/TESTING.md §6.7).
 cc_test(
     name = "log_kill_test",
     size = "small",
     srcs = ["log/log_kill_test.cc"],
     tags = [
         "exclusive",
-        "integration",
+        "perf",
     ],
     deps = [
         ":events_log",

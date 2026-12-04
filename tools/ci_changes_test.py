@@ -441,7 +441,6 @@ class ContractParityTest(unittest.TestCase):
                 "sanitizers",
                 "robot-repo",
                 "macos",
-                "soak",
                 "rio-adapter",
                 "rio-in-the-loop",
                 "buildifier",

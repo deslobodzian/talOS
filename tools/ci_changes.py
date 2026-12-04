@@ -19,7 +19,7 @@ Classification semantics:
    copy warns and falls back to all-true so an observer bug cannot block merges.
 2. Rename expansion (`--no-renames`) emits both old and new paths, and `-z`
    avoids quoting issues on paths containing spaces, quotes, or newlines.
-3. `linux`, `macos`, `soak`, and `lint` are never classified here.
+3. `linux`, `macos`, and `lint` are never classified here.
 4. `sanitizers` uses a strict skip-allowlist (markdown docs, exact non-C++
    dotfiles/workflows, and strict web-asset extensions under `studio/src/` and
    top-level `studio/`, `studio/tests/`, `studio/agent/`); any unknown path or

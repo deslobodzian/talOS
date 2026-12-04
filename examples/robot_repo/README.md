@@ -265,7 +265,7 @@ wrapper that drains or drops stdin before `--hook`, `git push --no-verify`,
 and clones where `bash prepush.sh --install` was never run.
 `.github/workflows/ci.yaml` (copied by `new_robot --standalone`) closes those
 exposures in CI by running `python3 talos/tools/check_commissioning.py --base`
-and `bazel test --test_output=errors --nocache_test_results //...` on every
+and `bazel test --config=ci --test_output=errors --nocache_test_results //...` on every
 push to `main` and every pull request once talOS is pinned as the `talos/`
 submodule.
 Here, inside talOS, it judges talOS's history, where this directory is

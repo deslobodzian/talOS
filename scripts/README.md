@@ -2,7 +2,7 @@
 
 A Bazel remote cache, a pre-baked Linux CI image (`talos-ci-linux`), and
 on-demand Spot build VMs in Google Cloud (`us-east4`), used by default for the
-heavy Linux jobs in `.github/workflows/continuous-integration.yaml` and
+intense Bazel Linux jobs in `.github/workflows/continuous-integration.yaml` and
 `.github/workflows/nightly.yaml` (trusted repository pushes, same-repo pull
 requests, and manual dispatches; external fork pull requests fall back to
 GitHub's hosted `ubuntu-latest` runners with no GCP access), as well as the
@@ -36,13 +36,15 @@ PROJECT_ID=my-project scripts/build-ci-image.sh --apply
 ```
 
 After step 4, set the three repository variables `setup-gcp-wif.sh` prints on
-each authorized repository. Default machine types (`c2d-standard-8` for
-`linux`, `c2d-standard-4` for `sanitizers`/`soak`/`robot-repo`/`rio-*`,
-`c2d-standard-16` for manual `ci-cd.yml`) fit the project's `CPUS_ALL_REGIONS`
-quota (32 vCPUs, 31 free beside the cache VM) and can be overridden via
-repository variables (`GCP_LINUX_MACHINE_TYPE`, `GCP_SANITIZER_MACHINE_TYPE`,
-`GCP_SOAK_MACHINE_TYPE`, `GCP_AUX_MACHINE_TYPE`) once global CPU quota is
-raised.
+each authorized repository. Default machine types (`c2d-standard-16` for
+`linux`, `c2d-standard-4` for `sanitizers`, `robot-repo`, and nightly
+`linux-soak`, `c2d-standard-16` for manual `ci-cd.yml`) fit the project's
+`CPUS_ALL_REGIONS` quota (30 vCPUs peak including the cache VM <= 32 vCPUs)
+while lightweight and GradleRIO jobs (`changes`, `lint`, `buildifier`,
+`clang-format`, `rio-adapter`, `rio-in-the-loop`, `gate`) run on GitHub
+`ubuntu-latest`. Machine types can be overridden via repository variables
+(`GCP_LINUX_MACHINE_TYPE`, `GCP_SANITIZER_MACHINE_TYPE`,
+`GCP_SOAK_MACHINE_TYPE`, `GCP_AUX_MACHINE_TYPE`).
 
 ## Access
 
@@ -81,12 +83,14 @@ gh workflow run "Cloud Build" --ref main -f lane=rtprio                         
 ```
 
 Concurrent Spot jobs share the project's `CPUS_ALL_REGIONS` quota (32 vCPUs
-total, 31 free beside `bazel-remote-cache`): default machine sizing runs
-`c2d-standard-8` (`linux`) and `c2d-standard-4` (`sanitizers`, `soak`,
-`robot-repo`, `rio-*`), and `scripts/gcp-spot-run.sh` fails over across
-`BUILD_ZONES` and waits up to `--quota-wait-seconds` (default 720 s) when concurrent jobs contend
-for CPU quota or Spot capacity. `soak` takes about four minutes a
-seed. `stress` reports a test that fails
+total, 30 free beside the 2-vCPU `e2-medium` `bazel-remote-cache`): default
+machine sizing runs `c2d-standard-16` (`linux`) and `c2d-standard-4`
+(`sanitizers`, `robot-repo`, and nightly `linux-soak` — 30 vCPUs peak <= 32,
+while lightweight and GradleRIO jobs run on GitHub `ubuntu-latest`), and
+`scripts/gcp-spot-run.sh` fails over across `BUILD_ZONES` and waits up to
+`--quota-wait-seconds` (default 720 s) when concurrent jobs contend for CPU
+quota or Spot capacity. `soak` takes about four minutes a seed. `stress`
+reports a test that fails
 even once, which is a flake to fix ([docs/TESTING.md §8](../docs/TESTING.md#8-flakes)).
 `rtprio` raises the realtime limit before Bazel starts and fails unless
 `ProcessTest.BackgroundThreadLeavesAnInheritedRealtimePolicy`, which skips

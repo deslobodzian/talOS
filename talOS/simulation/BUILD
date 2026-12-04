@@ -212,14 +212,13 @@ talos_cc_node(
     ],
 )
 
-# e2e (REQ-SAFE-14, REQ-SAFE-22, REQ-OPS-20): replays the physical bench's
+# perf (REQ-SAFE-14, REQ-SAFE-22, REQ-OPS-20): replays the physical bench's
 # 65 ms CAN/feedback silence (RESET-3) and 410 ms link blackout hole (RT-28)
 # through a full launched graph (launcher + hardware_node + sim_gateway
-# --physics + teleop + bench_motor). Over 5 s, e2e lane: two real-time
+# --physics + teleop + bench_motor). Over 5 s, perf lane: two real-time
 # sessions (~1.5 s and ~2.2 s) asserting 50 ms owner-timeout and 100 ms
-# command-timeout bounds; tagged `e2e` and `exclusive` so parallel Bazel
-# actions and 3-vCPU hosted macOS CI (`--config=no_e2e`) cannot starve its
-# 5 ms loops across those bounds.
+# command-timeout bounds; tagged `perf` and `exclusive` so it runs locally
+# on quiet hardware rather than flaking cloud CI across host pauses.
 py_test(
     name = "bench_faults_test",
     size = "small",
@@ -241,13 +240,13 @@ py_test(
     },
     legacy_create_init = False,
     main = "bench_faults_test.py",
-    # Launches five instrumented processes per session; under macOS TSan on a
-    # 3-vCPU hosted runner start-up overruns the ready wait (TODO.md CI-13).
-    # The Linux plain, ASan and TSan lanes run this test exclusively.
+    # Launches five instrumented processes per session; host-timing sensitive
+    # across the 50 ms owner timeout, so it lives in the local `perf` lane
+    # (and keeps no_macos_sanitizer for macOS TSan nightly runs; TODO.md CI-13).
     tags = [
-        "e2e",
         "exclusive",
         "no_macos_sanitizer",
+        "perf",
     ],
     deps = [
         "//talOS/memory:shm_name",

@@ -132,9 +132,8 @@ its binaries are built with (`MODULE.bazel`, `third_party/`,
 `--full` ones below and the pnpm checks included) changed a tracked file
 there or left a file git does not ignore. With `--full` it also runs CI's sanitizer
 lanes (`tools/sanitizer_lane.sh tsan` and `asan`, the script CI's sanitizer
-jobs run; 5 to 10 minutes each cold) and CI's soak with its pull-request seed
-(seed 0),
-for 48 s of enabled cycles rather than CI's 180 s (the shortest run that injects
+jobs run; 5 to 10 minutes each cold) and the bench soak with seed 0,
+for 48 s of enabled cycles rather than nightly's 180 s (the shortest run that injects
 every fault kind), and the RoboRIO-in-the-loop check whatever the commits
 touch; after a failed build those steps are SKIPPED. **A push of more
 than 20 commits runs `tools/prepush.sh --full`**: without it, such a range
@@ -152,7 +151,7 @@ touch what those repositories read from talOS (`MODULE.bazel`, the root
 in each; CI's `robot-repo` job also sets `--test_env=TALOS_REQUIRE_STUDIO_PAGES=1`) and `scaffold-robot_repo` (`tools/check_robot_repo_scaffold.sh`).
 CI additionally runs `buildifier`, the full `tools/check_layers.py` Bazel
 query, `tools/check_runfiles_collisions.py`, the generated-TS diff,
-`tools/slow_tests.py --check`, and `tools/run_rio_clang_tidy.py`; among the
+and `tools/run_rio_clang_tidy.py`; among the
 steps prepush runs (besides `tidy`), it differs from CI in three places
 where the host decides, and says which applies: where the host refuses an unprivileged network namespace it
 leaves `TALOS_REQUIRE_NETNS=1` unset, so

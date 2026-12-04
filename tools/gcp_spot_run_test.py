@@ -314,9 +314,11 @@ class GcpSpotRunTest(unittest.TestCase):
     def test_workflows_guard_external_fork_prs_from_gcp_access(self) -> None:
         ci = _repo_file(".github/workflows/continuous-integration.yaml").read_text(encoding="utf-8")
         guard = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
-        # Every GCP-backed heavy Linux job in continuous-integration.yaml must carry the fork guard.
+        # Every GCP-backed intense Bazel job in continuous-integration.yaml
+        # (linux, sanitizers, robot-repo) must carry the fork guard; simple/fast
+        # and GradleRIO jobs stay on GitHub runners.
         gcp_uses = ci.count("uses: ./.github/actions/gcp-spot-run")
-        self.assertEqual(gcp_uses, 6)
+        self.assertEqual(gcp_uses, 3)
         self.assertEqual(ci.count(guard), gcp_uses)
         # No pull_request_target anywhere (would expose WIF OIDC to untrusted fork code),
         # and no workflow_call reusable workflow may declare id-token: write (GitHub Actions
@@ -370,6 +372,54 @@ class GcpSpotRunTest(unittest.TestCase):
         self.assertNotIn("apt-get install -y clang-format-18", ci)
         self.assertNotIn("apt-get install -y clang-tidy-18", ci)
         self.assertEqual(ci.count("path: ~/.cache/talos/clang-18"), 3)
+
+    def test_ci_runs_deterministic_configs_and_keeps_lightweight_jobs_on_github(self) -> None:
+        ci = _repo_file(".github/workflows/continuous-integration.yaml").read_text(encoding="utf-8")
+        # Split into top-level job blocks under `jobs:` without external YAML deps.
+        jobs_section = ci.split("\njobs:\n", 1)[1]
+        jobs: dict[str, str] = {}
+        current: str | None = None
+        buf: list[str] = []
+        for line in jobs_section.splitlines():
+            if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
+                if current is not None:
+                    jobs[current] = "\n".join(buf)
+                current = line.strip()[:-1]
+                buf = []
+            elif current is not None:
+                buf.append(line)
+        if current is not None:
+            jobs[current] = "\n".join(buf)
+
+        def uncommented(text: str) -> str:
+            return "\n".join(ln.split("#", 1)[0] for ln in text.splitlines())
+
+        self.assertNotIn("soak", jobs)
+        self.assertNotIn("slow_tests.py --check", uncommented(ci))
+
+        # Both linux paths (GCP Spot and hosted fork-PR fallback) run --config=ci.
+        linux_code = uncommented(jobs["linux"])
+        self.assertEqual(linux_code.count("bazel test --config=ci //..."), 2)
+
+        # macOS runs --config=ci_macos (excluding both e2e and perf).
+        self.assertIn("--config=ci_macos //...", uncommented(jobs["macos"]))
+
+        # Nightly macOS sanitizers must preserve -perf when overriding --test_tag_filters.
+        nightly = uncommented(_repo_file(".github/workflows/nightly.yaml").read_text(encoding="utf-8"))
+        self.assertIn("--test_tag_filters=-no_${{ matrix.sanitizer }},-no_macos_sanitizer,-perf", nightly)
+
+        # Intense Bazel jobs use GCP Spot; lightweight/GradleRIO jobs stay on GitHub without id-token: write.
+        gcp_jobs = {"linux", "sanitizers", "robot-repo"}
+        gh_jobs = {"changes", "macos", "rio-adapter", "rio-in-the-loop", "buildifier", "clang-format", "lint", "gate"}
+        self.assertEqual(set(jobs), gcp_jobs | gh_jobs)
+        for name in gcp_jobs:
+            body = uncommented(jobs[name])
+            self.assertIn("uses: ./.github/actions/gcp-spot-run", body, name)
+            self.assertIn("id-token: write", body, name)
+        for name in gh_jobs:
+            body = uncommented(jobs[name])
+            self.assertNotIn("gcp-spot-run", body, name)
+            self.assertNotIn("id-token: write", body, name)
 
 
 if __name__ == "__main__":

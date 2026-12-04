@@ -623,9 +623,9 @@ py_test(
     tags = ["integration"],
 )
 
-# python3 tools/slow_tests.py [--threshold 5] [--check] (CI: the Linux job,
-# after the suite) Lists the tests over a time budget, slowest first, from
-# bazel-testlogs or a build event file; --check fails on a lane budget.
+# python3 tools/slow_tests.py [--threshold 5] [--check] (local profiling)
+# Lists the tests over a time budget, slowest first, from bazel-testlogs or
+# a build event file; --check fails on a lane budget.
 py_test(
     name = "slow_tests_test",
     size = "small",

@@ -1,8 +1,7 @@
-// Run() wall-clock timing against real time and loopback UDP (the integration
-// tier, docs/TESTING.md §2, §6.7): isolated into an exclusive target so
-// parallel Bazel jobs on 3-vCPU macOS CI do not starve StallMeter's 1 ms
-// host-qualification probe. What holds on any host, counted rather than
-// timed, is in run_test.cc.
+// Run() wall-clock timing against real time and loopback UDP (the perf lane,
+// docs/TESTING.md §2, §6.7, §9): isolated into an exclusive perf target so
+// parallel Bazel jobs do not starve StallMeter's 1 ms host-qualification
+// probe. What holds on any host, counted rather than timed, is in run_test.cc.
 
 #include <gtest/gtest.h>
 #include <unistd.h>
