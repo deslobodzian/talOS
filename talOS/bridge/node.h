@@ -604,7 +604,8 @@ class HardwareNode {
   std::array<uint64_t, kRecentProbes> recent_probes_us_{};
   std::size_t next_recent_probe_{0};
   // The probe the current boot's entering State echoed (0 for the first boot
-  // after this bridge started, entered on its first State). Only a newer
+  // after this bridge started unless that State answered one of this bridge's
+  // recent probes). Only a newer
   // echo answers: a gateway that drained an older probe was reached before
   // the current boot was, so its delayed States cannot retire the boot.
   uint64_t entering_probe_us_{0};
