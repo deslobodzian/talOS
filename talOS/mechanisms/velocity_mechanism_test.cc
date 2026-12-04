@@ -275,6 +275,135 @@ TEST(VelocityMechanism, AtSpeedUnderPersistentTickGapsNeedsAnEntryCountOfOne) {
   }
 }
 
+// A gateway neutral (another owner's stale observation expiring the merged
+// command and bumping the epoch) resets at_speed() even with zero tick gap at
+// the shooter, so the wheel must re-confirm for at_speed_entry_tick_count
+// consecutive ticks before reporting at_speed() again.
+// REQ-SAFE-37
+TEST(VelocityMechanism, AtSpeedRestartsAfterAGatewayNeutralWithoutATickGap) {
+  struct Neighbor {
+    explicit Neighbor(Node& node) : wheel{node, "wheel"}, target{node} {}
+    void update() {
+      if (const auto* t = target.get()) {
+        wheel.set_velocity(t->velocity_rps());
+      } else {
+        wheel.stop();
+      }
+    }
+    Motor wheel;
+    Target<control::VelocityTarget> target;
+  };
+  Sim sim = Sim::FromToml(kRobotToml);
+  auto& shooter = sim.add<Shooter>("shooter");
+  sim.add<Neighbor>("neighbor");
+  SimHardware hw{sim};
+  hw.enable();
+  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+  hw.set_motor("shooter", "flywheel", 0.0, 60.0);
+  sim.step(10ms);
+
+  const auto drive = [&](std::chrono::milliseconds duration) {
+    for (auto t = 0ms; t < duration; t += 5ms) {
+      PublishTarget(sim, "shooter", "teleop",
+                    control::VelocityTarget{60.0, 0.0});
+      PublishTarget(sim, "neighbor", "teleop",
+                    control::VelocityTarget{10.0, 0.0});
+      sim.step(5ms);
+    }
+  };
+  drive(25ms);
+  ASSERT_TRUE(shooter.flywheel.at_speed());
+
+  // Lose States for 70 ms, then pause neighbor for 50 ms so its stale
+  // observation expires the merged command at t0 + 100 ms while shooter keeps
+  // ticking every 5 ms.
+  hw.lose_states(14);
+  drive(55ms);
+  sim.pause("neighbor", 50ms);
+  const std::uint64_t before = shooter.link->output_interruptions();
+  bool saw_neutral = false;
+  bool dropped_at_speed = false;
+  for (auto t = 0ms; t < 60ms; t += 5ms) {
+    drive(5ms);
+    ASSERT_EQ(shooter.tick_gap, 5ms);
+    if (hw.applied_motor("shooter", "flywheel").mode == Mode::kNeutral) {
+      saw_neutral = true;
+    }
+    if (shooter.link->output_interruptions() > before) {
+      EXPECT_FALSE(shooter.flywheel.at_speed())
+          << "first tick after gateway neutral must restart entry count";
+      dropped_at_speed = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(saw_neutral);
+  ASSERT_TRUE(dropped_at_speed);
+  drive(5ms);
+  EXPECT_FALSE(shooter.flywheel.at_speed()) << "second entry tick";
+  drive(5ms);
+  EXPECT_TRUE(shooter.flywheel.at_speed()) << "third entry tick";
+}
+
+// A gateway neutral without a tick gap also restarts spin_down_rps2 from the
+// measured wheel speed (stepping one period toward the goal) instead of
+// continuing from the pre-neutral command and spinning a slowed wheel back up.
+// REQ-SAFE-37
+TEST(VelocityMechanism,
+     SpinDownRestartsFromMeasuredVelocityAfterAGatewayNeutral) {
+  struct Neighbor {
+    explicit Neighbor(Node& node) : wheel{node, "wheel"}, target{node} {}
+    void update() {
+      if (const auto* t = target.get()) {
+        wheel.set_velocity(t->velocity_rps());
+      } else {
+        wheel.stop();
+      }
+    }
+    Motor wheel;
+    Target<control::VelocityTarget> target;
+  };
+  Sim sim = Sim::FromToml(kRobotToml);
+  auto& shooter = sim.add<Shooter>("shooter");
+  sim.add<Neighbor>("neighbor");
+  SimHardware hw{sim};
+  hw.enable();
+  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+  hw.set_motor("shooter", "flywheel", 0.0, 80.0);
+  sim.step(10ms);
+
+  const auto drive = [&](double goal_rps, std::chrono::milliseconds duration) {
+    for (auto t = 0ms; t < duration; t += 5ms) {
+      PublishTarget(sim, "shooter", "teleop",
+                    control::VelocityTarget{goal_rps, 0.0});
+      PublishTarget(sim, "neighbor", "teleop",
+                    control::VelocityTarget{10.0, 0.0});
+      sim.step(5ms);
+    }
+  };
+  drive(80.0, 15ms);
+  ASSERT_DOUBLE_EQ(hw.applied_motor("shooter", "flywheel").demand, 80.0);
+  hw.lose_states(14);
+  drive(0.0, 55ms);
+  sim.pause("neighbor", 50ms);
+  const std::uint64_t before = shooter.link->output_interruptions();
+  bool restarted = false;
+  for (auto t = 0ms; t < 60ms; t += 5ms) {
+    if (t == 40ms) hw.set_motor("shooter", "flywheel", 0.0, 40.0);
+    drive(0.0, 5ms);
+    ASSERT_EQ(shooter.tick_gap, 5ms);
+    if (shooter.link->output_interruptions() > before) {
+      // Measured wheel is 40 rps; one 5 ms step at 100 rps/s gives 39.5, not
+      // the ~70 rps pre-neutral ramp value.
+      EXPECT_EQ(hw.applied_motor("shooter", "flywheel").mode, Mode::kVelocity);
+      EXPECT_NEAR(shooter.flywheel.commanded_rps(), 39.5, 1e-9);
+      EXPECT_NEAR(hw.applied_motor("shooter", "flywheel").demand, 39.5, 1e-9);
+      restarted = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(restarted);
+}
+
 // Once at speed it stays inside the exit band, leaves past it, and must
 // re-enter the entry band for the full count.
 // REQ-SAFE-37

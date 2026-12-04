@@ -93,7 +93,6 @@ PositionMechanism::PositionMechanism(Node& node, std::string_view name)
   // push's frame jump from motion.
   max_velocity_rps_ = motor.max_velocity_rps;
   gap_ = ObservationGap(node);
-  owner_timeout_ = OwnerTimeout(node);
   rezero_skew_ = RezeroAgeBound(hw);
   frame_jump_slack_ = std::max<Duration>(
       rezero_skew_ / 2, std::chrono::microseconds{hw.period_us});
@@ -281,12 +280,8 @@ void PositionMechanism::update() {
 
   const Time now = node_->now();
   // More than ObservationGap since the previous update() is a stalled node,
-  // which observed nothing meanwhile. Only past the owner timeout may the
-  // bridge have sent the motor neutral; through a shorter gap it kept the
-  // last demand.
+  // which observed nothing meanwhile.
   const bool after_gap = last_update_ && now - *last_update_ > gap_;
-  const bool after_owner_timeout =
-      last_update_ && now - *last_update_ > owner_timeout_;
   last_update_ = now;
   connected_ = motor_.connected();
   driving_ = false;
@@ -425,7 +420,7 @@ void PositionMechanism::update() {
     idle(PositionPhase::kReady);
     return;
   }
-  drive_goal(request, request_rot, request_ff_v, now, after_owner_timeout);
+  drive_goal(request, request_rot, request_ff_v, now);
 }
 
 // One tick of a live homing push. Returns false once this tick has set the
@@ -536,8 +531,7 @@ void PositionMechanism::reset_homing_run() {
 }
 
 void PositionMechanism::drive_goal(Request request, double request_rot,
-                                   double request_ff_v, Time now,
-                                   bool after_owner_timeout) {
+                                   double request_ff_v, Time now) {
   if (!std::isfinite(position_rot_)) {
     idle(PositionPhase::kReady);
     return;
@@ -547,23 +541,24 @@ void PositionMechanism::drive_goal(Request request, double request_rot,
     // Hold the physical position latched when this hold began, clamped to the
     // travel without wrapping: wrapping a held position would spin a turret a
     // full turn on slight overshoot past a stop or on back-drive past half a
-    // turn. After a gap longer than the owner timeout (a stalled node the
-    // bridge may have sent neutral) the latch is a position from before it,
-    // and the mechanism may have sagged unseen: more than tolerance_rot from
-    // the latch, it holds where it is now, as a hold after a neutral spell
-    // does, rather than driving back; within tolerance it keeps the latch.
-    // A shorter gap keeps the latch however far the mechanism reads: the
-    // bridge kept its demand, so a shortfall is most likely the hold's
-    // steady-state error (gravity against a hold with no integral term),
-    // and re-latching at it on each tick of a node ticking persistently
-    // past two periods would walk the latch down by that error every tick.
-    // A neutral the gateway applied without a gap past the owner timeout
-    // (README.md, hold()) is not seen here: the hold drives back.
+    // turn. When HardwareLink::output_interruptions() advances (a gateway boot
+    // or epoch change such as a command expiry, or a request gap past the
+    // node's owner timeout), outputs may have gone neutral and the mechanism
+    // may have sagged unseen: more than tolerance_rot from the latch, it holds
+    // where it is now rather than driving back; within tolerance it keeps the
+    // latch. Without an output interruption the latch stands however far the
+    // mechanism reads: a shortfall is steady-state error (gravity against a
+    // hold with no integral term), so a node ticking persistently past two
+    // periods within its owner timeout does not walk the latch down.
+    const std::uint64_t interruptions = link_->output_interruptions();
+    const bool interrupted =
+        held_rot_.has_value() && interruptions != held_interruptions_;
     const double here_rot = std::clamp(position_rot_, min_rot_, max_rot_);
-    if (!held_rot_ || (after_owner_timeout &&
-                       std::abs(here_rot - *held_rot_) > tolerance_rot_)) {
+    if (!held_rot_ ||
+        (interrupted && std::abs(here_rot - *held_rot_) > tolerance_rot_)) {
       held_rot_ = here_rot;
     }
+    held_interruptions_ = interruptions;
     wrapped_goal = *held_rot_;
   } else {
     held_rot_.reset();

@@ -141,10 +141,10 @@ still confirm, more slowly), and at speed starts its count over. What stops or f
 `kStall`, `kHomingStall`) counts all of it, so a stall can trip them early.
 Two periods (`ObservationGap` in `params.h`) are at most the owner timeout
 in any config the loader accepts; a gap of exactly two periods (one missed
-tick) is observed time. A hold, which drives rather than permits, keeps its
-latch through any gap up to the owner timeout, through which the bridge
-keeps its demand, and is taken again only after a longer one; the gateway
-can still have sent it neutral meanwhile (`hold()` below).
+tick) is observed time. A hold, which drives rather than permits, keeps its latch until
+`HardwareLink::output_interruptions()` advances (a gateway boot or epoch
+change, such as a command expiry, or a request gap longer than the node's
+owner timeout), and is taken again only then (`hold()` below).
 
 Each class allocates only in its constructor. A bad parameter throws
 `std::invalid_argument` naming `<name>.<key>` at construction. By then the
@@ -263,37 +263,25 @@ switch reads closed, on a valid sample, with the homed mechanism more than
 `home_margin_rot` into its travel); `kStall`; `kMoveTimeout`.
 
 `hold()` drives to the position the mechanism had when the current run of
-`hold()` calls began; it too needs a live target. After a gap between
-ticks longer than the node's owner timeout (`OwnerTimeout` in `params.h`,
-the bridge's `hardware::OwnerTimeoutUs`), after which the bridge may have
-sent the motor neutral, it holds where the mechanism is when that is more
-than `tolerance_rot` from the latch (it moved unseen, perhaps sagging in
-neutral), as a hold after a neutral spell does, rather than driving it
-back; within tolerance it keeps the latch. Through a shorter gap the bridge
-kept the hold's demand, so the latch stands however far the mechanism
-reads from it, and a node ticking persistently past two periods within the
-owner timeout does not walk the latch down by the hold's steady-state
-error.
+`hold()` calls began; it too needs a live target. When
+`HardwareLink::output_interruptions()` advances (a gateway boot or epoch
+change such as a command expiry, or a request gap longer than the node's
+owner timeout), outputs may have gone neutral and the mechanism may have
+sagged unseen: if it now reads more than `tolerance_rot` from the latch,
+`hold()` re-latches where it is rather than driving it back; within
+tolerance it keeps the latch. Without an output interruption the latch
+stands however far the mechanism reads from it, so a node ticking
+persistently past two periods within its owner timeout does not walk the
+latch down by the hold's steady-state error.
 
 A node whose ticks land persistently more than its owner timeout apart is
-sent neutral by the bridge in every gap, so whenever the mechanism reads
+sent neutral by the bridge in every gap (advancing `output_interruptions()`
+each tick), so whenever the mechanism reads
 more than `tolerance_rot` from the latch on the tick back (the hold's
 steady-state error plus what it sagged) the hold is taken again where it
 reads (clamped to the travel), every tick: the latch walks by that error
 each tick, the way the mechanism sags, until `min_rot` or `max_rot` or a
 stop, while `/hw/status` raises `alert_warning_owner_timed_out`.
-
-The bridge keeping a demand does not make the gateway apply it: the
-gateway neutralizes every output once the oldest State any owner still
-merged built its request from is `command_timeout_us` old (ARCHITECTURE.md
-"The tick"). So when the node's last request before a gap observed a State
-already about half the timeout old (States lost or late on the link),
-a gap shorter than the owner timeout can end in neutral, and another owner
-gone silent on such a request neutralizes this one's motor with no gap here
-at all. The hold does not see such a neutral: on the next tick whose
-request the gateway accepts, it drives the mechanism from where it sagged
-back to its latch (along Motion Magic's profile; a position step under
-`control = "position"`), as it would correct a bump of that size.
 
 ## Writing the arm yourself
 
@@ -412,13 +400,15 @@ is `control::VelocityState` (`requested_rps` is the clamped goal).
 | `at_speed_entry_rps` | rot/s | 2.0 | entry band around the clamped goal |
 | `at_speed_entry_tick_count` | ticks | 3 | consecutive ticks in the entry band, none after a node stall but the first, to become at speed |
 | `at_speed_exit_frac` | fraction | 0.1, in (0, 1] | stays at speed while the error is within `max(at_speed_entry_rps, at_speed_exit_frac * |goal|)` |
-| `spin_down_rps2` | rot/s² | 0 (off) | a live goal smaller than (or opposite to) the last command is approached at most this fast; losing the goal is neutral at once, and the first goal after a tick that drove nothing (a lost goal, a disable, a node start, or more than two node periods since the last driving tick: a stalled node, which the bridge's owner timeout may have sent neutral while the wheel slowed) is approached from the measured velocity, so a wheel that kept spinning is not reversed at once, nor a braking one spun back up toward an old command. Two periods are at most the owner timeout in any config the loader accepts (an actuator owner's `period_us` is at most a quarter of `command_timeout_us`, so the owner timeout is half of it); a gap of exactly two periods (one missed tick) continues the ramp, and a tick restarting after a longer one steps one node period at this rate toward the goal from the measured velocity, so a node whose ticks land persistently past two periods (an overrunning `update()`) still winds the wheel down, and a long stall gives no jump. Only from a finite sample at most `ReadinessAgeBound` old at that tick (`Motor::velocity_age()` plus `HardwareLink::age()`), since a frame frozen by a CAN gap, or a State by a link gap, stays valid while a braking wheel slows; without one the tick drives nothing (neutral, `kStopped`) and the next tries again, so the first goal waits for a recent sample: no tick with States `[robot] period_us` = 5 ms apart and frames at 200 Hz, but a `[robot] period_us` near `ReadinessAgeBound` can hold it neutral for as long as each State arrives too old |
+| `spin_down_rps2` | rot/s² | 0 (off) | a live goal smaller than (or opposite to) the last command is approached at most this fast; losing the goal is neutral at once, and the first goal after a tick that drove nothing (a lost goal, a disable, a node start, more than two node periods since the last driving tick, or an advance of `HardwareLink::output_interruptions()`, i.e. a gateway neutral or owner timeout) is approached from the measured velocity, so a wheel that kept spinning is not reversed at once, nor a braking one spun back up toward an old command. Two periods are at most the owner timeout in any config the loader accepts (an actuator owner's `period_us` is at most a quarter of `command_timeout_us`, so the owner timeout is half of it); a gap of exactly two periods (one missed tick) without an output interruption continues the ramp, and a tick restarting after a longer gap or output interruption steps one node period at this rate toward the goal from the measured velocity, so a node whose ticks land persistently past two periods (an overrunning `update()`) still winds the wheel down, and a long stall gives no jump. Only from a finite sample at most `ReadinessAgeBound` old at that tick (`Motor::velocity_age()` plus `HardwareLink::age()`), since a frame frozen by a CAN gap, or a State by a link gap, stays valid while a braking wheel slows; without one the tick drives nothing (neutral, `kStopped`) and the next tries again, so the first goal waits for a recent sample: no tick with States `[robot] period_us` = 5 ms apart and frames at 200 Hz, but a `[robot] period_us` near `ReadinessAgeBound` can hold it neutral for as long as each State arrives too old |
 | `slot` | | 0 | gain slot |
 
 A goal of at most 1e-3 rot/s is never at speed, and a change of the clamped
 goal by more than 1e-3 rot/s restarts the entry count (asked goals beyond
 `max_velocity_rps` that clamp to the same goal do not). So does a driving
-tick more than two node periods after the last (a stalled node): it loses
+tick more than two node periods after the last (a stalled node), or an
+advance of `HardwareLink::output_interruptions()` (a gateway neutral or
+owner timeout): it loses
 at speed and counts as the first entry tick, so a node ticking persistently
 that far apart is at speed only with an `at_speed_entry_tick_count` of 1,
 even with the wheel at speed and its demand kept by the bridge (a gap
@@ -500,7 +490,7 @@ paused without a goal, hold on an unhomed mechanism, stall and limit-switch
 homing on the physics simulator's motor and home switch, settling after
 limit-switch homing (no overshoot past a switch with no hard stop on the
 physics simulator, a timeout when it never comes to rest, a disable ending
-the run), gravity for elevator and arm, a hold after a node stall (re-latched only past the owner timeout, kept through persistent gaps within it, walking by its error under persistent gaps past it, and driving back after a gateway neutral it does not see), turret wrap, at-goal and at-speed edges (the at-goal debounce, at speed across a node stall, and never at speed under persistent gaps with an entry count above 1)
+the run), gravity for elevator and arm, a hold after a node stall or gateway neutral (re-latched on `HardwareLink::output_interruptions()`, including a gateway command expiry during a short gap or caused by another owner, kept through persistent gaps within the owner timeout, and walking by its error under persistent gaps past it), turret wrap, at-goal and at-speed edges (the at-goal debounce, at speed across a node stall or gateway neutral without a tick gap, and never at speed under persistent gaps with an entry count above 1)
 (including at speed lost on a velocity sample past `ReadinessAgeBound` or
 of unknown age, and reached before the clock mapping converges, REQ-DEV-22), spin-down (including a first goal held neutral until its sample is recent at the tick, and a ramp restarted one step from the wheel after a node stall, or on every tick of a node whose ticks land persistently past two periods), faults, the roller's phases, an invalid piece-sensor sample
 (a held piece kept, intaking neutral, a debounce started over), the piece

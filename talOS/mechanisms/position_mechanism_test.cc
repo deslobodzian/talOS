@@ -2604,17 +2604,16 @@ TEST(PositionMechanism,
   EXPECT_DOUBLE_EQ(turret.Applied().demand, kMinRot);
 }
 
-// Pins a stated limit that an output-interruption rule would flip
-// (README.md, hold(): the hold does not see a gateway neutral). States are
-// lost for 70 ms, so the arm's requests keep observing the last delivered
-// one, t0, while it is under command_timeout_us old and the robot reads
-// enabled; the arm then pauses 45 ms, within its 50 ms owner timeout. The
-// gateway neutralizes every output when the command's observation is
-// 100 ms old, at t0 + 100 ms, inside the pause, and the arm sags to 0.2.
-// The tick back is no gap past the owner timeout, so the hold keeps its
-// latch and drives the arm back to 0.3.
+// HardwareLink::output_interruptions() reports a gateway neutral even with
+// no node tick gap past the owner timeout: States are lost for 70 ms, so the
+// arm's requests keep observing the last delivered one, t0, while it is under
+// command_timeout_us old and the robot reads enabled; the arm then pauses
+// 45 ms, within its 50 ms owner timeout. The gateway neutralizes every output
+// when the command's observation is 100 ms old, at t0 + 100 ms, inside the
+// pause, advancing the epoch while the arm sags to 0.2. On the tick back,
+// output_interruptions() has advanced, so hold() re-latches at 0.2.
 // REQ-SAFE-36
-TEST(PositionMechanism, StatedLimitHoldDrivesBackAfterAGatewayNeutralInAGap) {
+TEST(PositionMechanism, HoldRelatchesAfterAGatewayNeutralInAGap) {
   Rig arm{"arm"};
   arm.node.hold_mode = true;
   arm.SetMotor(0.3);
@@ -2631,18 +2630,17 @@ TEST(PositionMechanism, StatedLimitHoldDrivesBackAfterAGatewayNeutralInAGap) {
   arm.Drive(9.0, 10ms);
   EXPECT_DOUBLE_EQ(arm.mech().position_rot(), 0.2);
   EXPECT_EQ(arm.Applied().mode, Mode::kMotionMagic);
-  EXPECT_DOUBLE_EQ(arm.Applied().demand, 0.3) << "the latch, not the arm";
+  EXPECT_DOUBLE_EQ(arm.Applied().demand, 0.2) << "re-latched at the sagged arm";
 }
 
-// Pins a stated limit that an output-interruption rule would flip
-// (README.md, hold(): another owner's stale observation). arm and lift both
-// hold; States are lost for 70 ms, and lift pauses within its owner
-// timeout right after a request that observed the last delivered State,
-// t0, so the bridge keeps it merged. The gateway neutralizes every output
-// at t0 + 100 ms, the arm's included, though the arm never missed a tick;
-// it sags to 0.2, and its hold, which saw no gap, drives it back to 0.3.
+// Another owner's stale observation expires the gateway's merged command
+// (bumping the epoch) with no tick gap at arm at all: arm and lift both hold;
+// States are lost for 70 ms, and lift pauses within its owner timeout right
+// after a request observing t0, so the bridge keeps it merged. At t0 + 100 ms
+// the gateway neutralizes every output and arm sags to 0.2; on its next tick
+// arm sees output_interruptions() advance and re-latches at 0.2.
 // REQ-SAFE-36
-TEST(PositionMechanism, StatedLimitHoldDrivesBackAfterAnotherOwnersNeutral) {
+TEST(PositionMechanism, HoldRelatchesAfterAnotherOwnersNeutral) {
   Sim sim = Sim::FromToml(kRobotToml);
   auto& arm = sim.add<PositionNode>("arm");
   auto& lift = sim.add<PositionNode>("lift");
@@ -2676,8 +2674,8 @@ TEST(PositionMechanism, StatedLimitHoldDrivesBackAfterAnotherOwnersNeutral) {
   drive(10ms);
   EXPECT_DOUBLE_EQ(arm.mech.position_rot(), 0.2);
   EXPECT_EQ(hw.applied_motor("arm", "arm").mode, Mode::kMotionMagic);
-  EXPECT_DOUBLE_EQ(hw.applied_motor("arm", "arm").demand, 0.3)
-      << "the latch, not the arm";
+  EXPECT_DOUBLE_EQ(hw.applied_motor("arm", "arm").demand, 0.2)
+      << "re-latched at the sagged arm";
 }
 
 // Huge finite goals with wrap_rot < 1 must not overflow wrap() into NaN/Inf.
