@@ -262,10 +262,13 @@ including when that frame survives a CANcoder reset). Config load refuses
 on its own position in every control mode, from thresholds applied once at
 configuration, so after a reset at 30 rotations limits of [0, 50] would allow
 30 rotations past the top, and no rezero moves them. On an `"absolute"` motor
-it accepts them only inside the CANcoder's absolute window: `reverse_limit_rot`
-and `forward_limit_rot` times `sensor_to_mechanism_ratio` within [-0.5, 0.5)
-CANcoder rotations, the angle a reset or booted CANcoder rereads (the RoboRIO
-program puts its discontinuity at 0.5). Limits of [0, 3] at a ratio of 1
+it accepts them only inside the CANcoder's exact half-open absolute window:
+`reverse_limit_rot` and `forward_limit_rot` times `sensor_to_mechanism_ratio`
+within [-0.5, 0.5) CANcoder rotations, the angle a reset or booted CANcoder
+rereads (the RoboRIO program puts its discontinuity at 0.5; config load
+imposes no additional margin inside [-0.5, 0.5) — mechanism travel overshoot
+margin is enforced by `PositionMechanism`'s `absolute_margin_rot`). Limits
+of [0, 3] at a ratio of 1
 would, after a reset at 2.2 (reread as 0.2), allow 2.8 rotations more; the
 refusal names the motor, both limits, the ratio and the bound. Whatever the
 frame, config load refuses a `reverse_limit_rot` that is not below

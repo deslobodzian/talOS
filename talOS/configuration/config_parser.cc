@@ -2696,6 +2696,29 @@ toml::table ResolveRobotConfig(const std::string& path,
         }
         table_sources = std::move(manifest_sources);
       }
+    } else if (auto* base_tables = base["subsystems"].as_table()) {
+      // The include's [subsystems.<name>] tables under this file's
+      // [[subsystems]] entries: expand the entries beside them, which the
+      // merge below would otherwise let replace every table. An entry over a
+      // table has no defined winner, so it is refused.
+      if (auto* child_subs = tbl["subsystems"].as_array()) {
+        std::map<std::string, TrajectorySources> manifest_sources;
+        toml::table expanded =
+            ExpandManifest(*child_subs, path, /*paths_normalized=*/true, read,
+                           data, &manifest_sources);
+        for (auto&& [name, sub] : expanded) {
+          if (base_tables->contains(name.str())) {
+            throw std::invalid_argument(
+                path + ": [[subsystems]] entry '" + std::string(name.str()) +
+                "' names a subsystem " + inc_file + " defines as [subsystems." +
+                std::string(name.str()) + "]; define it in one form");
+          }
+        }
+        tbl.insert_or_assign("subsystems", std::move(expanded));
+        for (auto& [subsystem, entries] : manifest_sources) {
+          table_sources[subsystem] = std::move(entries);
+        }
+      }
     }
     MergeTables(base, tbl);
     tbl = std::move(base);

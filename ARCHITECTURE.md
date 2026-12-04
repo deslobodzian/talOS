@@ -454,7 +454,12 @@ configuration/subsystems/*.toml [subsystem] name, node = "//...:node", period_us
 A manifest entry may also set `node = "//...:target"`, which overrides the
 subsystem file's `node`, so one set of subsystem files can serve two manifests
 (see `examples/superstructure/config/`). A single-file `robot.toml` with
-`[subsystems.<name>]` tables also works; most test configs use it. Config
+`[subsystems.<name>]` tables also works; most test configs use it. A config
+may `include` one other (which includes none): its keys merge over that
+file's, and the subsystems of both are kept whichever form each uses, a
+`[subsystems.<name>]` table merging over an included entry of its name;
+config load refuses an entry naming a subsystem the included file defines
+as a table, naming both files. Config
 load refuses a robot config, include, subsystem or defaults file whose name
 does not end in `.toml`, naming the file: `tools/check_commissioning.py`
 finds the configs it guards by that suffix (RULES.md 4), and `talos_bundle`,
