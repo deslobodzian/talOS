@@ -271,6 +271,11 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
   std::array<PinOwner, kMaxDioChannel + 1> dio_owners{};
   std::array<PinOwner, 8> analog_owners{};
   std::array<PinOwner, 20> pwm_owners{};
+  struct CancoderOwner {
+    uint16_t root_master_id{};
+    std::string_view motor_name;
+  };
+  std::array<CancoderOwner, kMaxSensors> cancoder_owners{};
 
   const auto insert_id = [&](uint16_t id) {
     for (std::size_t i = 0; i < id_count; ++i) {
@@ -504,13 +509,31 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
       return fail("unknown feedback source");
     }
     if (m.feedback == Feedback::kRemoteCANcoder) {
-      bool found = false;
-      for (const auto& s : c.sensors) {
-        found |= s.id == m.feedback_sensor_id &&
-                 s.kind == SensorKind::kCANcoder && s.bus == m.bus;
+      std::size_t sensor_index = c.sensors.size();
+      for (std::size_t si = 0; si < c.sensors.size(); ++si) {
+        const auto& s = c.sensors[si];
+        if (s.id == m.feedback_sensor_id && s.kind == SensorKind::kCANcoder &&
+            s.bus == m.bus) {
+          sensor_index = si;
+          break;
+        }
       }
-      if (!found) {
+      if (sensor_index == c.sensors.size()) {
         return fail("remote CANcoder must exist on the motor's CAN bus");
+      }
+      const uint16_t root_master_id = m.master_id != 0 ? m.master_id : m.id;
+      auto& owner = cancoder_owners[sensor_index];
+      if (owner.root_master_id == 0) {
+        owner = {root_master_id, m.name.view()};
+      } else if (owner.root_master_id != root_master_id) {
+        if (throw_on_error) {
+          throw std::invalid_argument(
+              "remote CANcoder '" + c.sensors[sensor_index].name +
+              "' cannot be read by independent motors '" +
+              std::string{owner.motor_name} + "' and '" + m.name +
+              "'; only a master and its followers may share a CANcoder");
+        }
+        return false;
       }
     } else {
       if (m.feedback_sensor_id != 0) {

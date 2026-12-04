@@ -117,7 +117,9 @@ with no device at all, or no motor, is valid: a robot is brought up (link,
 Driver Station, telemetry) before its first mechanism, and with no motor or
 CAN sensor there is no feedback to lose, so no total-loss fault. Configuration
 validation rejects duplicate IDs/names/addresses, invalid numeric values,
-remote encoder references that do not exist on the motor's bus, a
+remote encoder references that do not exist on the motor's bus, a remote
+CANcoder read by independent motors (only a master and its followers may share
+one; a refusal names the CANcoder and both motors), a
 `status_hz` giving fewer than four status periods per `command_timeout_us`
 (feedback that old is invalid; see "Fault scope" below), and a
 `[robot] period_us` outside [1000, 20000] µs (the RoboRIO loop's period, which
