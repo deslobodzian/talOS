@@ -16,6 +16,7 @@ import faulthandler
 import os
 import select
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -180,17 +181,19 @@ class SimShStopTest(SimShTestCase):
         self.addCleanup(kill_group, proc)
         return proc
 
-    def _read_until(self, proc, marker, deadline_s, signum=None, before=""):
+    def _read_until(self, proc, marker, deadline_s, signum=None, before="",
+                    group=False):
         """Reads `proc`'s stdout until `marker` appears and returns what it
         read; fails, with the output (after `before`, what was read earlier)
         and what was still running, if stdout ends first or `deadline_s`
         passes.
 
-        With `signum`, sends it to `proc` the moment `marker` appears: the
-        read wakes as soon as the marker is written, so the signal follows it
-        by microseconds and arrives while the script is between that write
-        and its next command. The deadline is an interval timer, not a
-        polled clock.
+        With `signum`, sends it to `proc` (or its process group when `group`
+        is true, matching Ctrl-C) the moment `marker` appears: the read wakes
+        as soon as the marker is written, so the signal follows it by
+        microseconds and arrives while the script is between that write and
+        its next command. The deadline is an interval timer, not a polled
+        clock.
         """
         fd = proc.stdout.fileno()
         seen = b""
@@ -209,7 +212,10 @@ class SimShStopTest(SimShTestCase):
                 # Before the timer is cleared, so nothing lies between the
                 # read and the signal. Not Popen.send_signal: it polls the
                 # child first, a system call the script would run on through.
-                os.kill(proc.pid, signum)
+                if group:
+                    os.killpg(proc.pid, signum)
+                else:
+                    os.kill(proc.pid, signum)
                 signum = None
         except _Deadline:
             pass
@@ -218,7 +224,10 @@ class SimShStopTest(SimShTestCase):
             signal.signal(signal.SIGALRM, previous)
         if marker in seen and signum is not None:
             # The deadline fell between the read and the signal above.
-            os.kill(proc.pid, signum)
+            if group:
+                os.killpg(proc.pid, signum)
+            else:
+                os.kill(proc.pid, signum)
         text = seen.decode(errors="replace")
         if marker not in seen:
             self.fail(f"{why} before {marker.decode()!r}:\n{before}{text}\n"
@@ -517,7 +526,19 @@ class SimShStopTest(SimShTestCase):
         # SIGINT goes once the launcher has started (its pid file), so it
         # lands in that wait rather than before the launcher starts. 10 s
         # bounds a hang only, a third of the 30 s the wait would take.
-        self._setup_fast_stubs()
+        bin_dir = self._setup_fast_stubs()
+        ps_called = os.path.join(self.tmp, "ps_called")
+        if sys.platform.startswith("linux"):
+            real_ps = shutil.which("ps")
+            self.assertIsNotNone(real_ps)
+            # On Linux, is_alive must read /proc/<pid>/stat in-process rather
+            # than spawning $(ps ...), which lets Bash 5.2 WCE discard a
+            # single-PID SIGINT when ps exits 0 without seeing the signal.
+            put(os.path.join(bin_dir, "ps"),
+                "#!/bin/sh\n"
+                f': > {shlex.quote(ps_called)}\n'
+                f'exec {shlex.quote(real_ps)} "$@"\n',
+                0o755)
         pid_file = os.path.join(self.tmp, "launcher_pid")
         put(os.path.join(self.root, "bazel-bin", "talOS", "launcher",
                          "launcher"),
@@ -539,7 +560,15 @@ class SimShStopTest(SimShTestCase):
         except _Deadline:
             self.fail(f"the stub launcher never started:\n{seen}\n"
                       f"still running:\n{group_listing(proc.pid)}")
-        os.kill(proc.pid, signal.SIGINT)
+        if sys.platform.startswith("linux"):
+            # No synchronous child runs in the Linux graph wait, so even a
+            # single-PID SIGINT must always be delivered to sim.sh's trap.
+            os.kill(proc.pid, signal.SIGINT)
+        else:
+            # macOS has no /proc so is_alive falls back to ps; use Ctrl-C
+            # group SIGINT so ps sees the signal too (the async stub launcher
+            # ignores SIGINT).
+            os.killpg(proc.pid, signal.SIGINT)
         rest, _ = self._finish(
             proc, 10, "sim.sh did not exit after SIGINT in its graph wait",
             seen)
@@ -547,6 +576,11 @@ class SimShStopTest(SimShTestCase):
         self.assertEqual(proc.returncode, 130, out)
         self.assertEqual(out.count("sim.sh: shutting down"), 1, out)
         self.assertIn("sim.sh: session logs in", out)
+        if sys.platform.startswith("linux"):
+            self.assertFalse(
+                os.path.exists(ps_called),
+                "sim.sh invoked ps on Linux instead of reading /proc/<pid>/stat",
+            )
         with open(pid_file, encoding="utf-8") as f:
             launcher = int(f.read())
         with self.assertRaises(ProcessLookupError):
@@ -655,8 +689,12 @@ class SimShStopTest(SimShTestCase):
         proc = self._start(
             [STOP_BASH, self.sim, "--config", CONFIG, "--sim-gateway",
              "--no-open", "--http-port", str(unused_port)], env)
+        # Use group SIGINT (as Ctrl-C sends) so any synchronous subshell in the
+        # Studio wait loop (`(echo > /dev/tcp/...)`, or `ps` on macOS) receives
+        # SIGINT too instead of triggering Bash WCE; the async stub launcher
+        # ignores SIGINT.
         seen = self._read_until(
-            proc, b"declared graph:", 10, signal.SIGINT)
+            proc, b"declared graph:", 10, signal.SIGINT, group=True)
         rest, _ = self._finish(
             proc, 10, "sim.sh did not exit after SIGINT in its Studio wait",
             seen)
