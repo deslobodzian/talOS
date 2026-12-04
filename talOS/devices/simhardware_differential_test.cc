@@ -826,7 +826,7 @@ max_voltage = 12.0
   sim.step(5ms);
   ASSERT_TRUE(gateway.Accept(CommandFor(gateway.snapshot(), order, drive_6v), 1,
                              now_us));
-  gateway.Tick(now_us += kPeriodUs, true);
+  gateway.Tick(now_us + kPeriodUs, true);
 
   const auto sim_state = LatestState(sim);
   const auto gw_state = gateway.snapshot();
@@ -918,7 +918,7 @@ can_id = 3
   hardware::SimBackend rebooted_backend;
   hardware::Gateway rebooted_gateway{gateway_config, rebooted_backend,
                                      kBootId + 1};
-  rebooted_gateway.Tick(now_us += kPeriodUs, true);
+  rebooted_gateway.Tick(now_us + kPeriodUs, true);
   const auto post_gw = rebooted_gateway.snapshot();
 
   // Both boots start a fresh boot_id, restarted sequence, and neutral outputs

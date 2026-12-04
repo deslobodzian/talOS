@@ -387,6 +387,9 @@ TEST(ConfigValidate, SlotGainsAllowFiniteNegativeSAndGOnly) {
       case 'g':
         g.g = value;
         break;
+      default:
+        ADD_FAILURE() << "unexpected gain key: " << key;
+        break;
     }
     c.motors.push_back(m);
     return c;

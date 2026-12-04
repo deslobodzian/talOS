@@ -126,7 +126,7 @@ TEST(ClockOffset, AnUnseenBootEntersOnlyOnAnAnsweredProbe) {
                               kBridgeStartUs + 5000 * i,
                               /*answers_probe=*/false));
   }
-  EXPECT_FALSE(clock.Observe(99, 7, kBridgeStartUs + 5000 * 19 + 1000,
+  EXPECT_FALSE(clock.Observe(99, 7, kBridgeStartUs + 5000ULL * 19 + 1000,
                              /*answers_probe=*/false));
   for (std::uint64_t i = 20; i < 220; ++i) {
     ASSERT_TRUE(clock.Observe(3, kGatewayStartUs + 5000 * i,
@@ -137,10 +137,10 @@ TEST(ClockOffset, AnUnseenBootEntersOnlyOnAnAnsweredProbe) {
   EXPECT_EQ(clock.boot_id(), 3u);
   EXPECT_EQ(clock.resets_count(), 0u);
   EXPECT_EQ(clock.window_count(), Estimator::kWindowSamples);
-  const std::uint64_t at_us = kBridgeStartUs + 5000 * 221;
+  const std::uint64_t at_us = kBridgeStartUs + 5000ULL * 221;
   EXPECT_TRUE(clock.Observe(99, 8, at_us, /*answers_probe=*/true));
   EXPECT_EQ(clock.boot_id(), 99u);
-  EXPECT_FALSE(clock.Observe(3, kGatewayStartUs + 5000 * 221, at_us + 1,
+  EXPECT_FALSE(clock.Observe(3, kGatewayStartUs + 5000ULL * 221, at_us + 1,
                              /*answers_probe=*/true));
   EXPECT_EQ(clock.boot_id(), 99u);
 }

@@ -418,6 +418,7 @@ class SessionEndWatchdog {
   SupervisionTime next_{SupervisionTime::min()};
 
   void Send(SupervisionTime now) {
+    if (!interval_) return;
     notifier_.Send("WATCHDOG=1");
     next_ = ServiceNotifier::NextDeadline(now, *interval_);
   }
