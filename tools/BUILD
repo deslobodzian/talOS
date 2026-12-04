@@ -385,7 +385,11 @@ py_test(
     ],
     legacy_create_init = False,
     main = "check_layers_test.py",
-    deps = [":bazel_query"],
+    shard_count = 4,
+    deps = [
+        ":bazel_query",
+        ":sharded_test_loader",
+    ],
 )
 
 # python3 tools/lint_test_time.py (CI: the lint job)
@@ -705,8 +709,12 @@ py_test(
         "trace.py",
     ],
     legacy_create_init = False,
+    shard_count = 4,
     tags = ["integration"],
-    deps = ["@rules_python//python/runfiles"],
+    deps = [
+        ":sharded_test_loader",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 # tools/check_robot_repository.sh PATH [BAZEL_FLAG...] (tools/prepush.sh,
@@ -924,6 +932,26 @@ py_test(
     data = [
         "clang18.sh",
         "setup.sh",
+    ],
+    legacy_create_init = False,
+    deps = ["@rules_python//python/runfiles"],
+)
+
+# scripts/gcp-spot-run.sh and GCP Spot CI workflows: verifies git bundle
+# transport (detached HEAD, shallow clones, submodules), multi-zone/quota
+# retry, guaranteed VM cleanup, artifact retrieval, and fork-PR guards.
+py_test(
+    name = "gcp_spot_run_test",
+    size = "small",
+    srcs = ["gcp_spot_run_test.py"],
+    data = [
+        "//:.github/actions/gcp-spot-run/action.yml",
+        "//:.github/workflows/ci-cd.yml",
+        "//:.github/workflows/continuous-integration.yaml",
+        "//:.github/workflows/nightly.yaml",
+        "//:.github/workflows/soak.yaml",
+        "//:scripts/gcp-cicd.env.sh",
+        "//:scripts/gcp-spot-run.sh",
     ],
     legacy_create_init = False,
     deps = ["@rules_python//python/runfiles"],

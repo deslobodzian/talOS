@@ -8,7 +8,15 @@ exports_files([
 exports_files(
     [
         ".bazelversion",
+        ".github/actions/gcp-spot-run/action.yml",
+        ".github/workflows/ci-cd.yml",
         ".github/workflows/continuous-integration.yaml",
+        ".github/workflows/nightly.yaml",
+        ".github/workflows/soak.yaml",
+        "scripts/build-ci-image.sh",
+        "scripts/gcp-cicd.env.sh",
+        "scripts/gcp-spot-run.sh",
+        "scripts/setup-gcp-wif.sh",
         "sim.sh",
         "talos.bazelrc",
     ],

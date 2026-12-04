@@ -21,6 +21,7 @@ import tempfile
 import unittest
 
 from python.runfiles import runfiles
+from tools import sharded_test_loader
 
 STEPS = ("test-time", "testing-rules", "links", "todo-citations", "trace",
          "node-matrix", "deps", "layers-src", "wire-byte-order",
@@ -179,28 +180,55 @@ class SourceLintsTest(unittest.TestCase):
         return proc.returncode, status, out
 
     def test_a_clean_repository_passes_every_step(self):
+        self.assertEqual(sorted(VIOLATIONS), sorted(STEPS))
         code, status, out = self.lints("--base", self.base)
         self.assertEqual(list(status), list(STEPS), out)
         self.assertEqual(set(status.values()), {"ok"}, out)
         self.assertEqual(code, 0, out)
 
+    def _assert_failing_step(self, step):
+        self.commit(VIOLATIONS[step])
+        code, status, out = self.lints("--base", self.base)
+        self.assertEqual(list(status), list(STEPS), out)
+        self.assertRegex(status[step], r"^FAILED\b", out)
+        self.assertEqual(
+            {s: v for s, v in status.items() if s != step},
+            {s: "ok" for s in STEPS if s != step}, out)
+        self.assertEqual(code, 1, out)
+
     # REQ-DEV-25 (each lint's own requirement, such as REQ-DEV-33 for
     # commissioning, REQ-DEV-44 for links and REQ-SAFE-27 for layers-src,
     # is its own test's): a failed lint fails the run naming it, and the
     # others still run and report.
-    def test_each_failing_lint_fails_the_run_and_the_others_still_run(self):
-        self.assertEqual(sorted(VIOLATIONS), sorted(STEPS))
-        for step in STEPS:
-            with self.subTest(step=step):
-                self.fresh_repo()
-                self.commit(VIOLATIONS[step])
-                code, status, out = self.lints("--base", self.base)
-                self.assertEqual(list(status), list(STEPS), out)
-                self.assertRegex(status[step], r"^FAILED\b", out)
-                self.assertEqual(
-                    {s: v for s, v in status.items() if s != step},
-                    {s: "ok" for s in STEPS if s != step}, out)
-                self.assertEqual(code, 1, out)
+    def test_failing_test_time(self):
+        self._assert_failing_step("test-time")
+
+    def test_failing_testing_rules(self):
+        self._assert_failing_step("testing-rules")
+
+    def test_failing_links(self):
+        self._assert_failing_step("links")
+
+    def test_failing_todo_citations(self):
+        self._assert_failing_step("todo-citations")
+
+    def test_failing_trace(self):
+        self._assert_failing_step("trace")
+
+    def test_failing_node_matrix(self):
+        self._assert_failing_step("node-matrix")
+
+    def test_failing_deps(self):
+        self._assert_failing_step("deps")
+
+    def test_failing_layers_src(self):
+        self._assert_failing_step("layers-src")
+
+    def test_failing_wire_byte_order(self):
+        self._assert_failing_step("wire-byte-order")
+
+    def test_failing_commissioning(self):
+        self._assert_failing_step("commissioning")
 
     # Under --base the pid-name baseline only shrinks, so a
     # commit that adds a hit and raises its line together passes the exact
@@ -239,4 +267,4 @@ class SourceLintsTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(testLoader=sharded_test_loader.bazel_test_loader())

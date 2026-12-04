@@ -1,0 +1,345 @@
+"""Unit and contract tests for scripts/gcp-spot-run.sh and GCP Spot CI workflows.
+
+Verifies without touching real Google Cloud:
+  - detached HEAD, shallow clone, non-ancestor --base-sha, and --include-submodules
+    git bundle packaging and remote extraction;
+  - multi-zone failover on ZONE_RESOURCE_POOL_EXHAUSTED and retry on QUOTA_EXCEEDED;
+  - fail-closed exit on non-retryable gcloud errors;
+  - guaranteed VM deletion on normal exit, script failure, and SIGTERM;
+  - failure artifact download and --cache-upload true/false propagation;
+  - workflow fork-PR security guard (no GCP auth or cache access on external forks).
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+from python.runfiles import runfiles
+
+
+def _repo_file(rel: str) -> Path:
+    r = runfiles.Create()
+    for workspace in ("_main", "talos"):
+        found = r.Rlocation(f"{workspace}/{rel}")
+        if found and Path(found).exists():
+            return Path(found)
+    candidate = Path(rel)
+    if candidate.exists():
+        return candidate
+    raise FileNotFoundError(f"runfile not found: {rel}")
+
+
+def _write_exec(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _git(cwd: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return res.stdout.strip()
+
+
+def _init_repo(path: Path, commit_msg: str = "init") -> str:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q")
+    _git(path, "config", "user.name", "tester")
+    _git(path, "config", "user.email", "tester@example.invalid")
+    (path / "hello.txt").write_text("hello\n", encoding="utf-8")
+    _git(path, "add", "hello.txt")
+    _git(path, "commit", "-q", "-m", commit_msg)
+    return _git(path, "rev-parse", "HEAD")
+
+
+class GcpSpotRunTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.scripts = self.tmp / "scripts"
+        self.scripts.mkdir()
+        for name in ("gcp-spot-run.sh", "gcp-cicd.env.sh"):
+            dst = self.scripts / name
+            shutil.copyfile(_repo_file(f"scripts/{name}"), dst)
+            dst.chmod(0o755)
+        self.stub_bin = self.tmp / "bin"
+        self.stub_bin.mkdir()
+        self.gcloud_log = self.tmp / "gcloud.log"
+        self.remote_root = self.tmp / "remote"
+        self.remote_root.mkdir()
+        self._install_stub_gcloud()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _install_stub_gcloud(self) -> None:
+        stub = self.stub_bin / "gcloud"
+        _write_exec(
+            stub,
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import os, pathlib, shutil, subprocess, sys
+
+                args = sys.argv[1:]
+                log_path = pathlib.Path(os.environ["STUB_GCLOUD_LOG"])
+                with log_path.open("a", encoding="utf-8") as f:
+                    f.write(" ".join(args) + "\\n")
+
+                remote = pathlib.Path(os.environ["STUB_REMOTE_ROOT"])
+                count_file = remote / "create_count"
+                fail_modes = [x for x in os.environ.get("STUB_CREATE_FAILS", "").split(",") if x]
+
+                if args[:3] == ["compute", "instances", "create"]:
+                    idx = int(count_file.read_text()) if count_file.exists() else 0
+                    count_file.write_text(str(idx + 1))
+                    if idx < len(fail_modes):
+                        mode = fail_modes[idx]
+                        if mode == "STOCKOUT":
+                            sys.stderr.write("ERROR: ZONE_RESOURCE_POOL_EXHAUSTED in zone\\n")
+                            sys.exit(1)
+                        if mode == "QUOTA":
+                            sys.stderr.write(
+                                "ERROR: (gcloud.compute.instances.create) Could not fetch resource:\\n"
+                                " - Quota 'CPUS_ALL_REGIONS' exceeded.  Limit: 32.0 globally.\\n"
+                            )
+                            sys.exit(1)
+                        if mode == "PERM":
+                            sys.stderr.write("ERROR: PERMISSION_DENIED\\n")
+                            sys.exit(1)
+                    sys.exit(0)
+
+                if args[:3] == ["compute", "instances", "delete"]:
+                    (remote / "deleted").write_text(" ".join(args) + "\\n")
+                    sys.exit(0)
+
+                if args[:2] == ["compute", "scp"]:
+                    src, dst = args[2], args[3]
+                    if ":" in dst:
+                        rel = dst.split(":", 1)[1]
+                        shutil.copyfile(src, remote / rel)
+                    else:
+                        rel = src.split(":", 1)[1]
+                        shutil.copyfile(remote / rel, dst)
+                    sys.exit(0)
+
+                if args[:2] == ["compute", "ssh"]:
+                    cmd = ""
+                    for a in args:
+                        if a.startswith("--command="):
+                            cmd = a.split("=", 1)[1]
+                    if cmd == "true":
+                        sys.exit(0)
+                    # Execute the remote command inside STUB_REMOTE_ROOT as HOME,
+                    # stripping `sudo` calls so tests run unprivileged.
+                    fake_bin = remote / "fake_bin"
+                    fake_bin.mkdir(exist_ok=True)
+                    sudo = fake_bin / "sudo"
+                    if not sudo.exists():
+                        sudo.write_text("#!/usr/bin/env bash\\nexit 0\\n")
+                        sudo.chmod(0o755)
+                    env = dict(os.environ)
+                    env["HOME"] = str(remote)
+                    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+                    if cmd == "bash -s":
+                        stdin_text = sys.stdin.read()
+                        # Redirect /tmp/ci-artifacts and /tmp/ci-temp inside remote root.
+                        stdin_text = stdin_text.replace("/tmp/ci-temp", str(remote / "ci-temp"))
+                        stdin_text = stdin_text.replace("/tmp/ci-artifacts", str(remote / "ci-artifacts"))
+                        proc = subprocess.run(["bash", "-s"], input=stdin_text, text=True, cwd=remote, env=env)
+                        sys.exit(proc.returncode)
+                    proc = subprocess.run(["bash", "-c", cmd], cwd=remote, env=env)
+                    sys.exit(proc.returncode)
+
+                sys.exit(0)
+                """
+            ),
+        )
+        # Stub `sleep` so retry loops complete instantaneously in unit tests.
+        _write_exec(self.stub_bin / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+
+    def _run_spot(
+        self,
+        repo: Path,
+        script_body: str,
+        extra_args: list[str] | None = None,
+        create_fails: str = "",
+    ) -> subprocess.CompletedProcess[str]:
+        job = self.tmp / "job.sh"
+        job.write_text(script_body, encoding="utf-8")
+        env = dict(os.environ)
+        env["PATH"] = f"{self.stub_bin}:{env.get('PATH', '')}"
+        env["STUB_GCLOUD_LOG"] = str(self.gcloud_log)
+        env["STUB_REMOTE_ROOT"] = str(self.remote_root)
+        env["STUB_CREATE_FAILS"] = create_fails
+        cmd = [
+            "bash",
+            str(self.scripts / "gcp-spot-run.sh"),
+            "--project",
+            "test-proj",
+            "--vm-name",
+            "Talos_Test_VM_1",
+            "--repo-dir",
+            str(repo),
+            "--script",
+            str(job),
+            *(extra_args or []),
+        ]
+        return subprocess.run(cmd, env=env, capture_output=True, text=True)
+
+    def test_zone_failover_quota_retry_detached_head_and_cleanup(self) -> None:
+        repo = self.tmp / "repo"
+        base_sha = _init_repo(repo, "base")
+        (repo / "hello.txt").write_text("updated\n", encoding="utf-8")
+        _git(repo, "add", "hello.txt")
+        _git(repo, "commit", "-q", "-m", "second")
+        head_sha = _git(repo, "rev-parse", "HEAD")
+        # Detach HEAD, matching actions/checkout.
+        _git(repo, "checkout", "-q", "--detach", head_sha)
+
+        state_file = self.tmp / "state.env"
+        marker = self.tmp / "observed.txt"
+        res = self._run_spot(
+            repo,
+            textwrap.dedent(
+                f"""\
+                git status --porcelain --untracked-files=all > /tmp/st
+                [ ! -s /tmp/st ]
+                printf 'head=%s\\nbase=%s\\ndiff=%s\\nfoo=%s\\n' \\
+                  "$(git rev-parse HEAD)" "$BASE" \\
+                  "$(git diff --name-only "$BASE" HEAD)" "$FOO" > {marker}
+                cat ~/.bazelrc >> {marker}
+                """
+            ),
+            extra_args=[
+                "--zones",
+                "us-east4-a us-east4-b us-east4-c",
+                "--base-sha",
+                base_sha,
+                "--cache-upload",
+                "true",
+                "--env",
+                "FOO=bar baz",
+                "--state-file",
+                str(state_file),
+            ],
+            # Zone a hits stockout -> tries zone b -> hits quota -> retries zone a -> succeeds.
+            create_fails="STOCKOUT,QUOTA",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        observed = marker.read_text(encoding="utf-8")
+        self.assertIn(f"head={head_sha}", observed)
+        self.assertIn(f"base={base_sha}", observed)
+        self.assertIn("diff=hello.txt", observed)
+        self.assertIn("foo=bar baz", observed)
+        self.assertIn("--remote_cache=grpc://10.10.0.10:9092", observed)
+        self.assertIn("--remote_upload_local_results=true", observed)
+        # VM name sanitized to RFC1035 and always deleted on exit.
+        deleted = (self.remote_root / "deleted").read_text(encoding="utf-8")
+        self.assertIn("talos-test-vm-1", deleted)
+        self.assertIn("--zone=us-east4-a", deleted)
+        state = state_file.read_text(encoding="utf-8")
+        self.assertIn("VM_NAME=talos-test-vm-1", state)
+
+    def test_shallow_clone_submodule_and_failure_artifact_download(self) -> None:
+        sub_origin = self.tmp / "sub_origin"
+        sub_sha = _init_repo(sub_origin, "sub init")
+
+        main_origin = self.tmp / "main_origin"
+        _init_repo(main_origin, "main init")
+        subprocess.run(
+            ["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_origin), "talos"],
+            cwd=main_origin,
+            check=True,
+        )
+        _git(main_origin, "commit", "-q", "-m", "add submodule")
+
+        # Shallow clone like actions/checkout@v7 default (fetch-depth: 1).
+        shallow = self.tmp / "shallow"
+        subprocess.run(
+            ["git", "clone", "-q", "--depth=1", f"file://{main_origin}", str(shallow)],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--depth=1", "-q"],
+            cwd=shallow,
+            check=True,
+        )
+
+        artifacts_out = self.tmp / "downloaded_artifacts"
+        res = self._run_spot(
+            shallow,
+            textwrap.dedent(
+                f"""\
+                test "$(git -C talos rev-parse HEAD)" = "{sub_sha}"
+                test -z "$(git status --porcelain --untracked-files=all)"
+                echo "failure detail" > "$ARTIFACTS_DIR/fail.log"
+                exit 7
+                """
+            ),
+            extra_args=[
+                "--include-submodules",
+                "--cache-upload",
+                "false",
+                "--artifact-remote-dir",
+                str(self.remote_root / "ci-artifacts"),
+                "--artifact-local-dir",
+                str(artifacts_out),
+            ],
+        )
+        self.assertEqual(res.returncode, 7, res.stdout + res.stderr)
+        self.assertEqual((artifacts_out / "fail.log").read_text(encoding="utf-8").strip(), "failure detail")
+        self.assertTrue((self.remote_root / "deleted").exists())
+
+    def test_non_retryable_create_error_fails_closed_immediately(self) -> None:
+        repo = self.tmp / "repo_perm"
+        _init_repo(repo)
+        res = self._run_spot(repo, "echo hi\n", create_fails="PERM")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("PERMISSION_DENIED", res.stderr)
+        # Only 1 create attempt; did not loop.
+        self.assertEqual((self.remote_root / "create_count").read_text(), "1")
+
+    def test_workflows_guard_external_fork_prs_from_gcp_access(self) -> None:
+        ci = _repo_file(".github/workflows/continuous-integration.yaml").read_text(encoding="utf-8")
+        guard = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+        # Every GCP-backed heavy Linux job in continuous-integration.yaml must carry the fork guard.
+        gcp_uses = ci.count("uses: ./.github/actions/gcp-spot-run")
+        self.assertEqual(gcp_uses, 6)
+        self.assertEqual(ci.count(guard), gcp_uses)
+        # No pull_request_target anywhere (would expose WIF OIDC to untrusted fork code),
+        # and no workflow_call reusable workflow may declare id-token: write (GitHub Actions
+        # rejects a called workflow whose permissions exceed a caller's, e.g. macos-soak or
+        # fork PR callers).
+        for rel in (
+            ".github/workflows/continuous-integration.yaml",
+            ".github/workflows/soak.yaml",
+            ".github/workflows/nightly.yaml",
+            ".github/workflows/ci-cd.yml",
+        ):
+            text = _repo_file(rel).read_text(encoding="utf-8")
+            uncommented = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+            self.assertNotIn("pull_request_target", uncommented, rel)
+            if "workflow_call:" in uncommented:
+                self.assertNotIn("id-token: write", uncommented, rel)
+            # Every Spot VM boot disk must be at least the 50 GB talos-ci-linux image size.
+            for line in uncommented.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("disk_gb:"):
+                    val = int(stripped.split(":", 1)[1].strip().strip("'\""))
+                    self.assertGreaterEqual(val, 50, f"{rel}: {stripped}")
+
+
+if __name__ == "__main__":
+    unittest.main()

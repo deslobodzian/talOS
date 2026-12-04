@@ -1,7 +1,8 @@
 # Minutes of the bench's simulated graph under SIGKILL/SIGSTOP chaos
-# (bench/main_processor/simulation/README.md). Called by
-# continuous-integration.yaml (Linux, every CI run) and nightly.yaml (Linux and
-# macOS, multi-seed matrix).
+# (bench/main_processor/simulation/README.md). Called by nightly.yaml for the
+# hosted macOS multi-seed soak (Linux soaks in continuous-integration.yaml and
+# nightly.yaml run directly on GCP Spot VMs with hosted fork-PR fallback so no
+# workflow_call job ever requests id-token: write above a caller's ceiling).
 # The target is `manual`, so `bazel test //...` never runs it.
 name: Soak
 
@@ -66,6 +67,8 @@ jobs:
           mkdir -p "$logs"
           cp -R "$host" "$logs/host" || true
         }
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
         trap finish EXIT
         if [ "$RUNNER_OS" = macOS ]; then
           vm_stat 1 2>&1 | perl -MPOSIX -ne \
@@ -78,9 +81,9 @@ jobs:
             # A thread's row omits USER and TT, so %CPU is its second field.
             ps -A -M | awk 'NR > 1 { print (($1 ~ /^[0-9]+$/) ? $2 : $4) "\t" $0 }' \
               | sort -rn | head -60 | cut -c1-160
-          done > "$host/threads.log" 2>&1 &
+          done > "$host/threads.log" &
         else
-          vmstat -t 1 > "$host/vmstat.log" 2>&1 &
+          vmstat -t 1 > "$host/vmstat.log" &
           top -b -d 1 -w 200 -o %CPU 2>&1 \
             | awk '/^top -/ { n = 0 } n++ < 47' > "$host/top.log" &
         fi

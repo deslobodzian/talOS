@@ -4353,7 +4353,8 @@ TEST_F(ReviewTest,
     const Response ex_ch =
         review.Get("/review/confine_extra_tlog/channels.json", "");
     ASSERT_EQ(ex_ch.status, 200) << ex_ch.body;
-    for (const auto& ch : json::parse(ex_ch.body)["channels"]) {
+    const json ex_ch_json = json::parse(ex_ch.body);
+    for (const auto& ch : ex_ch_json["channels"]) {
       const std::string name = ch["name"];
       EXPECT_FALSE(name.starts_with("leaked/")) << name;
     }

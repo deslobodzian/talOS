@@ -635,7 +635,16 @@ CI policy:
   a newer run on the same ref cancels the older run, and the newer run's
   diff-scoped checks cover the whole branch (since the merge base with the
   pull request's base branch, or with `main` on a manual dispatch).
-- Linux carries the full CI gate: build, suite, sanitizers, lint.
+- Linux carries the full CI gate: build, suite, sanitizers, lint. When the
+  repository's GCP variables are set and the ref is trusted (pushes to `main`,
+  same-repo pull requests, or `workflow_dispatch`), the heavy Linux jobs
+  (`linux`, `sanitizers`, `robot-repo`, `soak`, `rio-adapter`,
+  `rio-in-the-loop`, and nightly Linux `soak`) run on ephemeral Google Cloud
+  Spot VMs booted from the pre-baked `talos-ci-linux` image against the
+  private `bazel-remote` cache (`scripts/README.md`, uploading only from
+  `main`); external fork pull requests fall back to GitHub's hosted
+  `ubuntu-latest` runners with no GCP access. Lightweight jobs (`changes`,
+  `lint`, `buildifier`, `clang-format`, `gate`) remain on `ubuntu-latest`.
 - CI jobs select lanes by the configs above: Linux runs `//...` plain and under `--config=asan` and
   `--config=tsan` (including the pure-C++ full-graph simulation test
   `//bench/main_processor/simulation:cpp_full_graph_sim_test`); hosted macOS runs

@@ -189,6 +189,9 @@ class ClassifyChangesTest(unittest.TestCase):
         for path in (
             "tools/ci_changes.py",
             ".github/workflows/continuous-integration.yaml",
+            ".github/actions/gcp-spot-run/action.yml",
+            "scripts/gcp-spot-run.sh",
+            "scripts/gcp-cicd.env.sh",
         ):
             flags, _ = ci_changes.classify_changes(
                 [path], event="pull_request", base_ref="main"
