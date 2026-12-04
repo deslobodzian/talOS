@@ -1,6 +1,7 @@
 #include "rtms.h"
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -27,8 +28,12 @@
 #include <system_error>
 #include <utility>
 
+#include "talOS/memory/lock_file.h"
 #include "talOS/memory/shared_memory_ptr.h"
 #include "talOS/rtms/process_liveness.h"
+
+using talos::memory::kNameLockWaitAttempts;
+using talos::memory::ShmNameLock;
 
 namespace {
 
@@ -148,6 +153,32 @@ std::string ValidatePath(std::string_view path) {
 
 std::uint64_t OwnPid() { return static_cast<std::uint64_t>(::getpid()); }
 
+// Counts the forks this process descends through: a pthread_atfork child
+// handler bumps it, so a queue that records it at open() tells a forked
+// child's copy of itself with one relaxed load, where getpid() would be a
+// system call on every write. Registered at the first open(), before any
+// queue can be copied by a fork.
+std::atomic<std::uint64_t> fork_generation{0};
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
+              "bumped in a forked child, where only lock-free operations are "
+              "safe");
+void BumpForkGeneration() {
+  fork_generation.fetch_add(1, std::memory_order_relaxed);
+}
+std::uint64_t ForkGeneration() {
+  return fork_generation.load(std::memory_order_relaxed);
+}
+std::uint64_t RegisterForkGeneration() {
+  static const bool registered =
+      ::pthread_atfork(nullptr, nullptr, &BumpForkGeneration) == 0;
+  if (!registered) {
+    throw std::runtime_error(
+        "RTMS: cannot register the fork handler that keeps a forked child "
+        "off its parent's queues");
+  }
+  return ForkGeneration();
+}
+
 // This process as the segment records it (process_liveness.h).
 std::uint64_t OwnProcess() { return talos::OwnProcessWord(); }
 
@@ -205,6 +236,7 @@ class HeaderView {
     } while (fd == -1 && errno == EINTR);
     if (fd == -1) {
       failed_ = errno != ENOENT;
+      error_ = errno;
       return;
     }
     present_ = true;
@@ -217,6 +249,7 @@ class HeaderView {
       } while (fstat_rc < 0 && errno == EINTR);
       if (fstat_rc < 0) {
         failed_ = true;
+        error_ = errno;
         break;
       }
       if (info.st_size >= 0 &&
@@ -235,6 +268,7 @@ class HeaderView {
         writable_ = write;
       } else {
         failed_ = true;
+        error_ = errno;
       }
     }
     ::close(fd);
@@ -257,12 +291,15 @@ class HeaderView {
   // Whether the name could not be checked: shm_open failed other than for
   // an absent name, or fstat or mmap failed.
   bool failed() const { return failed_; }
+  // The errno of that failure.
+  int error() const { return error_; }
 
  private:
   RTMSHeader* header_{nullptr};
   bool writable_{false};
   bool present_{false};
   bool failed_{false};
+  int error_{0};
 };
 
 // Why a session owner cannot replace `path`: the claimant `claimant` (a
@@ -300,8 +337,13 @@ std::runtime_error SessionClaimantError(const std::string& path,
 // session owner's close(). Among processes of one build only the claimant
 // unlinks a closing segment, and a session owner's open() replaces a
 // standalone segment only as its claimant (RTMSQueue::replace_for_session),
-// so none of them can replace the name between the check and the unlink; an
-// shm_unlink from outside talOS in that interval is not excluded.
+// so none of them can replace the name between the check and the unlink.
+// Nor can the other unlinks talOS makes (RTMSQueue::UnlinkOutright): a failed
+// creator's of the object it created, and a session owner's of an object that
+// published no header of this build or of a previous session's segment: each
+// holds the name's creation lock (ShmNameLock), and none removes a published
+// standalone segment. An shm_unlink from outside talOS in that interval is
+// not excluded.
 // `on_verified` is RTMSQueue::on_unlink_verified_.
 bool UnlinkIfSame(const std::string& path, std::uint64_t segment_id,
                   void (*on_verified)(std::uint64_t)) {
@@ -374,6 +416,15 @@ bool ReleaseCountedLifetime(RTMSHeader& header) noexcept {
 void (*RTMSQueue::on_reclaim_wait_)(std::uint64_t, int) = nullptr;
 void (*RTMSQueue::on_unlink_verified_)(std::uint64_t) = nullptr;
 void (*RTMSQueue::on_session_claimed_)(std::uint64_t) = nullptr;
+void (*RTMSQueue::on_segment_created_)() = nullptr;
+void (*RTMSQueue::on_name_lock_wait_)() = nullptr;
+void (*RTMSQueue::on_outright_unlink_)(const char*) = nullptr;
+
+void RTMSQueue::UnlinkOutright(const char* name) noexcept {
+  if (on_outright_unlink_ != nullptr) on_outright_unlink_(name);
+  (void)::shm_unlink(name);
+}
+int RTMSQueue::name_lock_wait_attempts_ = kNameLockWaitAttempts;
 int RTMSQueue::claimant_wait_attempts_ = kClaimantWaitAttempts;
 
 RTMSQueue::RTMSQueue(std::string_view path, std::size_t message_size,
@@ -446,8 +497,30 @@ void RTMSQueue::open(const talos::schema::Identity& schema) {
                schema.name;
   };
 
+  // A session owner holds the name's creation lock from its first look at
+  // the name to its segment's publication: no creator acts on the name
+  // meanwhile, so it unlinks outright only the object it looked at, and a
+  // creator's unlink cannot remove its segment. In a shared-memory namespace
+  // it removes the lock file before releasing it, however open() ends.
+  struct SessionLock {
+    std::optional<ShmNameLock> lock;
+    bool namespaced{false};
+    ~SessionLock() {
+      if (lock && namespaced) lock->RemoveFile();
+    }
+  } session_lock;
+  fork_generation_ = RegisterForkGeneration();
   if (options_.session_owner) {
-    replace_for_session();
+    const std::string name = ShmObjectName(path_);
+    session_lock.namespaced = name.starts_with("/~");
+    try {
+      session_lock.lock.emplace(ShmNameLock::Acquire(
+          name, name_lock_wait_attempts_, on_name_lock_wait_));
+    } catch (const std::runtime_error& e) {
+      throw std::runtime_error("RTMS: a session cannot create " + path_ + ": " +
+                               e.what());
+    }
+    replace_for_session(*session_lock.lock);
   }
 
   // How often this open() has waited for a live claimant, whatever segment,
@@ -460,22 +533,27 @@ void RTMSQueue::open(const talos::schema::Identity& schema) {
     }
     SharedMemoryPtr ptr;
     try {
-      ptr = SharedMemoryPtr{path_, total_bytes_};
-    } catch (const std::runtime_error&) {
+      ptr = session_lock.lock
+                ? SharedMemoryPtr{path_, total_bytes_, *session_lock.lock}
+                : SharedMemoryPtr{path_, total_bytes_, on_name_lock_wait_};
+    } catch (const std::runtime_error& e) {
       if (!options_.session_owner) {
         ThrowIfVersionMismatch(path_);
       }
-      throw;
+      throw std::runtime_error("RTMS: cannot open " + path_ + ": " + e.what());
     }
     auto* header = static_cast<RTMSHeader*>(ptr.ptr());
 
     if (ptr.mode() == SharedMemoryMode::CREATE) {
+      // ptr holds the name's creation lock until the magic is published
+      // (finish_creation) or the object unlinked (abandon_creation), so no
+      // other creator or session owner acts on the name meanwhile.
       std::uint64_t segment_id = 0;
       try {
+        if (on_segment_created_ != nullptr) on_segment_created_();
         segment_id = NewSegmentId();
       } catch (...) {
-        ptr = SharedMemoryPtr{};
-        ::shm_unlink(ShmObjectName(path_).c_str());
+        ptr.abandon_creation(&RTMSQueue::UnlinkOutright);
         throw;
       }
       // Learned about this, pretty cool, it creates the object at
@@ -507,6 +585,7 @@ void RTMSQueue::open(const talos::schema::Identity& schema) {
       }
       // Last, so an attacher that sees the magic sees everything above.
       header->magic.store(kRtmsMagic, std::memory_order_release);
+      ptr.finish_creation();
       owner_process_ = self;
       ptr_ = std::move(ptr);
       header_ = header;
@@ -635,7 +714,7 @@ void RTMSQueue::open(const talos::schema::Identity& schema) {
       Remedy(path_));
 }
 
-void RTMSQueue::replace_for_session() {
+void RTMSQueue::replace_for_session(ShmNameLock& lock) {
   const std::string name = ShmObjectName(path_);
   // How often this open() has waited for a live claimant, whatever segment,
   // and how many other passes it has made (kSessionReplacePasses).
@@ -643,20 +722,31 @@ void RTMSQueue::replace_for_session() {
   int replace_passes = 0;
   for (;;) {
     const HeaderView view{path_, HeaderView::Access::kWrite};
-    if (!view.present() && !view.failed()) return;  // nothing to replace
+    // An object the session cannot look at is not the session's to unlink:
+    // it may be another process's published segment.
+    if (view.failed()) {
+      throw std::runtime_error(
+          "RTMS: a session cannot replace " + path_ +
+          ": it cannot open or map " + name + " (" +
+          std::strerror(view.error()) +
+          "); remove it with shm_unlink as its owner, then start the session "
+          "again");
+    }
+    if (!view.present()) return;  // nothing to replace
     RTMSHeader* header = view.writable_header();
-    // Not a segment whose lifetime word this build can read (it could not be
-    // checked, is too small, never published its magic, or is of another
-    // version), or a previous session's: no standalone claimant of this
-    // build unlinks it, so the session does.
+    // Not a segment whose lifetime word this build can read (too small,
+    // never published its magic, or of another version), or a previous
+    // session's: no standalone claimant of this build unlinks it, so the
+    // session does. Under the name's creation lock no creator of this build
+    // acts on the name, so the object it unlinks is the one it looked at.
     if (header == nullptr || !WaitInitialized(*header) ||
         header->version != kRtmsVersion) {
-      ::shm_unlink(name.c_str());
+      UnlinkOutright(name.c_str());
       return;
     }
     std::uint64_t word = header->lifetime.load(std::memory_order_acquire);
     if ((word & kLifetimeSessionOwned) != 0) {
-      ::shm_unlink(name.c_str());
+      UnlinkOutright(name.c_str());
       return;
     }
     // A standalone segment. Its live claimant is the one process that
@@ -673,7 +763,17 @@ void RTMSQueue::replace_for_session() {
       if (on_reclaim_wait_ != nullptr) {
         on_reclaim_wait_(segment_id, claimant_waits);
       }
+      // Claimants take no lock; creators of the name may proceed meanwhile
+      // and are looked at, under the lock retaken, on the next pass.
+      { const ShmNameLock released = std::move(lock); }
       SleepInitRetry();
+      try {
+        lock = ShmNameLock::Acquire(name, name_lock_wait_attempts_,
+                                    on_name_lock_wait_);
+      } catch (const std::runtime_error& e) {
+        throw std::runtime_error("RTMS: a session cannot create " + path_ +
+                                 ": " + e.what());
+      }
       continue;
     }
     // Attached queues (a count), or a claimant that died or gave its claim
@@ -748,6 +848,7 @@ RTMSQueue::RTMSQueue(RTMSQueue&& other) noexcept
       ptr_{std::move(other.ptr_)},
       counted_{std::exchange(other.counted_, false)},
       owner_process_{std::exchange(other.owner_process_, 0)},
+      fork_generation_{other.fork_generation_},
       registered_{std::exchange(other.registered_, {})},
       wake_senders_{std::move(other.wake_senders_)},
       wakes_sent_{std::exchange(other.wakes_sent_, 0)},
@@ -770,6 +871,7 @@ RTMSQueue& RTMSQueue::operator=(RTMSQueue&& other) noexcept {
     ptr_ = std::move(other.ptr_);
     counted_ = std::exchange(other.counted_, false);
     owner_process_ = std::exchange(other.owner_process_, 0);
+    fork_generation_ = other.fork_generation_;
     registered_ = std::exchange(other.registered_, {});
     wake_senders_ = std::move(other.wake_senders_);
     wakes_sent_ = std::exchange(other.wakes_sent_, 0);
@@ -781,6 +883,10 @@ RTMSQueue& RTMSQueue::operator=(RTMSQueue&& other) noexcept {
 }
 
 RTMSQueue::~RTMSQueue() { close(); }
+
+bool RTMSQueue::opened_here() const {
+  return fork_generation_ == ForkGeneration();
+}
 
 std::string_view RTMSQueue::schema_name() const {
   return std::string_view{
@@ -848,7 +954,9 @@ WriteStatus RTMSQueue::write(std::span<const std::byte> message) {
 
 WriteStatus RTMSQueue::write(std::span<const std::byte> message,
                              std::int64_t publish_time_ns) {
-  if (header_ == nullptr) {
+  // A forked child's copy of the queue never writes: it would write beside
+  // its parent under the parent's writer claim, two writers on one ring.
+  if (header_ == nullptr || !opened_here()) {
     return {WriteResult::FAILURE, 0};
   }
   // Low-level queues may omit publisher at construction; their first write
@@ -975,19 +1083,18 @@ bool RTMSQueue::select_sequence(const Reader& reader, MessageInfo& info) const {
 
   // Published position P may already be writing sequence P, into the slot of
   // P - slots, so only the last `slots - 1` published sequences are
-  // guaranteed intact. Under DROP_NEWEST the writer refuses to pass the
-  // slowest reader, so this reader may also take P - slots while the
-  // reliable-publication marker shows that slot's write completed: the full
-  // ring, nothing skipped. Otherwise a reader `slots` or more behind was
-  // lapped -- the writer overwrites, whatever this end's policy assumed --
-  // and skips to the oldest intact sequence, reporting the rest as dropped,
-  // rather than failing every read from then on.
+  // guaranteed intact. A DROP_NEWEST writer refuses to pass the slowest
+  // reader, whatever that reader's own policy, so a reader may also take
+  // P - slots while the reliable-publication marker shows that slot's write
+  // completed (the writer's policy: the marker is revoked before any
+  // overwrite): the full ring, nothing skipped. Otherwise a reader `slots`
+  // or more behind was lapped -- the writer overwrites, whatever this end's
+  // policy assumed -- and skips to the oldest intact sequence, reporting the
+  // rest as dropped, rather than failing every read from then on.
   const std::uint64_t distance = writer_position - message_sequence;
-  const bool full_ring =
-      options_.overflow_policy == OverflowPolicy::DROP_NEWEST &&
-      distance == header_->slots &&
-      header_->writer.reliable_sequence.load(std::memory_order_acquire) ==
-          writer_position;
+  const bool full_ring = distance == header_->slots &&
+                         header_->writer.reliable_sequence.load(
+                             std::memory_order_acquire) == writer_position;
   if (distance >= header_->slots && !full_ring) {
     message_sequence = writer_position - header_->slots + 1;
   }
@@ -1129,6 +1236,10 @@ bool RTMSQueue::activate_reader_slot(std::size_t reader_id,
 }
 
 std::optional<std::size_t> RTMSQueue::register_reader() {
+  // A forked child's copy claims nothing: it could never read the slot
+  // (holds_reader) nor release it (close), and a DROP_NEWEST writer would
+  // stall at it while the child lived.
+  if (header_ == nullptr || !opened_here()) return std::nullopt;
   for (int pass = 0; pass < 2; ++pass) {
     for (std::size_t i = 0; i < MAX_READERS; ++i) {
       const std::optional<std::uint64_t> current = claim_reader_slot(i);

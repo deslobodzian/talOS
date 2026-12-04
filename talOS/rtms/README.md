@@ -21,7 +21,9 @@ slot being copied is a well-defined seqlock free of C++ data races, so
 `//talOS/rtms:ring_lap_test` runs under ThreadSanitizer on one mapping
 ([TESTING.md §2](../../docs/TESTING.md#where-a-behaviour-is-tested)). A reader the
 writer laps skips to the oldest message still intact and counts the skipped ones
-as dropped, whatever overflow policy the reader assumed.
+as dropped, whatever overflow policy the reader assumed. Likewise a reader a
+`DROP_NEWEST` writer holds back for, a full ring behind, reads the oldest
+message the writer kept for it, none dropped, whatever its own policy.
 
 ## Schema identity
 
@@ -56,9 +58,55 @@ whose last holder was killed otherwise stays and is reused; every attach,
 publisher or reader, refuses one of another version, layout or schema, which a
 launcher session replaces or `shm_unlink` removes.
 
-A session replaces the segment a name holds when it creates its own. A previous
-session's segment, one that is not of this build's format (too small, no magic,
-another version), or a name it cannot open or map, it unlinks. A standalone
+A queue creates a segment only under the name's creation lock, an `flock` on
+`<lock-dir>/talos-<mapped name>.lock` (the registry lock's
+[file rules and directory](../introspection/README.md#the-segment)): it opens
+the name first and attaches if it exists, taking no lock; only when the name
+is absent does it take the lock, create the object exclusively and hold the
+lock until the header's magic is published, or, when it fails before then
+(the object cannot be sized or mapped, no segment id), until it has unlinked
+the object it created. So a creator's unlink removes only its own object: no
+other creator, nor a session, creates under the name in between. The kernel
+releases the lock when its holder dies, so a killed creator leaves no stale
+lock, only its unpublished object (below). A creator stopped while it holds
+the lock (SIGSTOP, a debugger) has almost always created its object already
+(its create follows the lock by microseconds), so another opener finds the
+name, attaches to that unpublished object and fails after about 50 ms: `RTMS:
+cannot open <topic>: ...` while the object is unsized, `RTMS shared memory
+<topic> is not a talOS segment of this build's format (or its creator died
+initializing it) ...` once it is sized. Only an opener that finds the name
+still absent waits for the lock, and fails after about a second with `RTMS:
+cannot open <topic>: the creation lock <lock file> of shared memory <name> is
+still held after 4000 waits of 250 us: a process creating that name is stopped
+or stuck (stop it, then retry)`; a session, which takes the lock before it
+looks, always gets the lock refusal (below). A create costs one lock acquisition more, about 6 us
+measured on a Linux workstation (about 13 us in a shared-memory namespace,
+where the creator also removes the lock file once it has published or given
+up the segment); an attach costs nothing more. Outside a namespace the lock
+files persist, one per topic name ever created, as the
+[registry's](../introspection/README.md#the-segment) do.
+
+A session replaces the segment a name holds when it creates its own, holding
+the name's creation lock from its first look at the name until its segment is
+published, except while it waits for a recorded process (below). A previous
+session's segment, or one that is not of this build's format (too small, no
+magic, another version), it unlinks: under the lock no creator of this build
+acts on the name, so the object it unlinks is the one it looked at, and a
+creator's unlink cannot remove its segment. A build that takes no creation
+lock has the same layout version, so it shares a namespace with this one
+without a refusal, and against its creators neither guarantee holds: one of
+them can still remove or replace a session's segment unseen, so run one build
+per shared-memory namespace. A name it cannot open or map
+(another user's object it may not read, a failed `mmap`) refuses the launch
+with `RTMS: a session cannot replace <topic>: it cannot open or map <name>
+(<error>); remove it with shm_unlink as its owner, then start the session
+again`, leaving the object: find its owner with `ls -l /dev/shm` on Linux
+(the object's owner and mode). A creator holding the lock for longer than
+about a second (stopped between its create and its publication) refuses it
+with `RTMS: a session cannot create <topic>: the creation lock <lock file> of
+shared memory <name> is still held after 4000 waits of 250 us: a process
+creating that name is stopped or stuck (stop it, then retry)`: find the
+holder with `fuser <lock file>` (Linux) or `lsof <lock file>`. A standalone
 segment it unlinks only as the one process recorded to unlink it, so that no
 standalone queue's close or reclaim can unlink the name after the session's
 segment is created: while the recorded process lives the session waits for it
@@ -90,7 +138,15 @@ process, is refused with the topic and both pids. A dead publisher's claim is
 reclaimed on open, allowing crash restarts without disconnecting live readers.
 Closing the publisher releases its claim.
 Low-level queues opened without `publisher` claim ownership on their first
-write, so omitting that option cannot bypass the single-writer guard.
+write, so omitting that option cannot bypass the single-writer guard. Nor can
+a fork: a forked child's copy of a queue (a Python `multiprocessing` worker
+started by fork, say) is not its attachment, so its `write` returns `FAILURE`
+and publishes nothing, its reads return `INACTIVE`, `register_reader` claims
+no slot (`nullopt`), its wake calls and `release_reader` leave its parent's
+slot alone, and its close releases none of its parent's claims; it opens a queue
+of its own to use the topic. A `pthread_atfork` child handler marks the copies
+by a counter, so the check costs a write one relaxed load where `getpid()`
+would be a system call (about 0.3 us measured on a Linux workstation).
 
 A writer or reader claim records its process as the pid plus the low 20 bits
 of the process start time (`/proc/<pid>/stat` clock ticks on Linux, wrapping

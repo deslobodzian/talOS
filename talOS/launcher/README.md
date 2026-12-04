@@ -149,7 +149,10 @@ segment would otherwise stay in shared memory (`/dev/shm` on Linux) until
 reboot, and so would the lock files in the lock directory, except under
 Bazel, whose `TEST_TMPDIR` holds them and is removed with the test.
 Outside a namespace the ordinary names, one set per host that tools and
-hand-run nodes share, are left in place.
+hand-run nodes share, are left in place. In a namespace a topic's creation
+lock file goes with its creator, which removes it once it has created the
+segment or given it up; only a creator killed in between leaves it
+([segment lifetime](../rtms/README.md#segment-lifetime)).
 
 The session owns, creates and unlinks only the topics its probes declared
 (`DescribeGraph`). A run that opens an undeclared topic (a member whose live
@@ -1707,6 +1710,9 @@ Before spawning nodes, phase two calls `CreateSessionSegments` (`describe_graph.
 which creates every declared topic as a session-owned RTMS segment with its
 schema name, schema hash, alignment, and slots. Nodes only attach. When the
 session ends, the launcher destroys its queues and unlinks all session segments.
+A topic the session cannot create refuses the launch with the RTMS error
+naming it; the cases and their wording are in
+[segment lifetime](../rtms/README.md#segment-lifetime).
 
 `log_dump` reads embedded topic descriptors and decodes recorded payloads
 without the original robot build. Log format details live in

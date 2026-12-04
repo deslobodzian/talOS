@@ -41,6 +41,7 @@ cc_library(
     deps = [
         ":process_liveness",
         ":wake",
+        "//talOS/memory:lock_file",
         "//talOS/memory:shared_memory",
         "//talOS/schema:identity",
     ],
@@ -171,6 +172,8 @@ cc_test(
     deps = [
         ":ring_test_payload",
         ":rtms",
+        "//talOS/memory:lock_file",
+        "//talOS/memory:shared_memory",
         "//talOS/schema:identity",
         "@googletest//:gtest_main",
     ],

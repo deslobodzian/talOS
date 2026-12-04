@@ -88,12 +88,14 @@ cc_library(
     ],
 )
 
-# Lock files beside a shared-memory namespace: the registry's writer lock and
-# the launcher's one-session-per-namespace lock.
+# Lock files beside a shared-memory namespace, for the registry's writer lock
+# and the launcher's one-session-per-namespace lock: //talOS/memory:lock_file's
+# helpers under talos::introspect.
 cc_library(
     name = "lock_file",
     hdrs = ["lock_file.h"],
-    visibility = ["//visibility:public"],
+    visibility = ["//talOS:__subpackages__"],
+    deps = ["//talOS/memory:lock_file"],
 )
 
 # Python twin of introspect::LockDirectory and LockFilePath (lock_file.h),

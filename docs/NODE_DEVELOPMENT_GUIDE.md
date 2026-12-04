@@ -243,7 +243,13 @@ limit) the node prints one line to stderr (`talos: realtime scheduling
 incomplete`, naming its tier, grant and the refused steps) and runs anyway,
 with whatever it could take; a ring or stack it could not lock stays
 prefaulted. A ring mapped after that line whose lock is refused is reported
-once more per process, on stderr only. `ConfigureRealtime` returns the outcome
+once more per process, on stderr only, except on Linux once `mlockall`
+succeeded: the kernel then locks every new mapping itself, so a ring past
+`RLIMIT_MEMLOCK` cannot be mapped at all and opening it fails (unless the
+process has `CAP_IPC_LOCK`, which exempts it from the limit), which is why
+the boot service and `deploy.sh run` take an unlimited limit
+([DEPLOYMENT.md](DEPLOYMENT.md#on-the-main-processor),
+[INSTALL.md](INSTALL.md#realtime-grant-for-deploysh-run)). `ConfigureRealtime` returns the outcome
 (`talOS/process` `realtime_outcome.h`: the tier, whether it asked, the refused
 steps, and from them the grant: `full`, `partial` when only a memory step was
 refused, `refused` when the scheduling policy was, or `not_requested`), and

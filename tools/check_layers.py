@@ -399,6 +399,7 @@ _PRIVILEGED_FRAMEWORK_LIBRARIES = (
     "talOS/bridge:node_lib",
     "talOS/introspection:registry",
     "talOS/introspection:reporter",
+    "talOS/introspection:lock_file",
     "talOS/launcher:launcher_lib",
     "talOS/simulation:schedules",
     "talOS/simulation:gateway_main",
@@ -434,6 +435,7 @@ RESTRICTED_INTERNAL_TARGETS = (
     "talOS/rtms:process_liveness",
     "talOS/memory:shared_memory",
     "talOS/memory:residency",
+    "talOS/memory:lock_file",
     *_PRIVILEGED_FRAMEWORK_LIBRARIES,
     "talOS/vision/capture:avfoundation",
 )
