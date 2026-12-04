@@ -35,7 +35,15 @@ DEFAULT_DB = pathlib.Path(
     'linuxx86-64release/compile_commands.json'
 )
 DEFAULT_SRC_DIR = pathlib.Path('controller_processor/rio/src/main/cpp')
-DEFAULT_HEADER_FILTER = r'^.*(controller_processor/rio/src/main/include|talOS)/.*'
+DEFAULT_TEST_SRC_DIR = pathlib.Path('controller_processor/rio/src/test/cpp')
+DEFAULT_SRC_DIRS = (DEFAULT_SRC_DIR, DEFAULT_TEST_SRC_DIR)
+DEFAULT_HEADER_FILTER = (
+    r'^.*(controller_processor/rio/src/(?:main|test)/include|talOS)/.*'
+)
+# Test code reads an optional after gtest's ASSERT_TRUE(opt), which this check
+# cannot see through; every other check applies to tests (matches
+# tools/run_clang_tidy.py).
+TEST_CHECKS = '-bugprone-unchecked-optional-access'
 
 # Host GCC and system header directories stripped from GradleRIO's command
 # lines so Clang resolves its own resource intrinsics (xmmintrin.h) and
@@ -136,9 +144,35 @@ def sanitize_database(entries, gcc_install_dir=''):
     return cleaned
 
 
-def collect_sources(src_dir, entries):
-    """Return sorted absolute source paths and any sources missing from the DB."""
-    sources = sorted(p.resolve() for p in src_dir.rglob('*.cpp'))
+def is_test_source(path):
+    """True when `path` is a test source (matching tools/run_clang_tidy.py)."""
+    p = pathlib.Path(path)
+    return bool(
+        {'test', 'tests', 'testing', 'testdata'}.intersection(p.parts)
+        or p.stem in {'test', 'testing'}
+        or p.stem.endswith(('_test', '_testing'))
+        or 'fuzz' in p.stem
+    )
+
+
+def collect_sources(src_dirs, entries):
+    """Return sorted deduplicated absolute source paths and any missing from DB.
+
+    `src_dirs` may be one pathlib.Path or an iterable of pathlib.Path.
+    """
+    if isinstance(src_dirs, (str, os.PathLike)):
+        dirs = (pathlib.Path(src_dirs),)
+    else:
+        dirs = tuple(pathlib.Path(d) for d in src_dirs)
+    seen = set()
+    sources = []
+    for src_dir in dirs:
+        for p in sorted(src_dir.rglob('*.cpp')):
+            resolved = p.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                sources.append(resolved)
+    sources.sort()
     db_files = {_resolve_entry_file(entry) for entry in entries}
     missing = [p for p in sources if p not in db_files]
     return sources, missing
@@ -174,6 +208,8 @@ def run_one(tidy_bin, db_dir, source, header_filter=DEFAULT_HEADER_FILTER):
     cmd = [tidy_bin, '-p', str(db_dir)]
     if header_filter:
         cmd.append(f'--header-filter={header_filter}')
+    if is_test_source(source):
+        cmd.append(f'--checks={TEST_CHECKS}')
     cmd.append(str(source))
     proc = subprocess.run(
         cmd,
@@ -194,9 +230,11 @@ def main(argv=None):
     )
     parser.add_argument(
         '--src-dir',
+        action='append',
         type=pathlib.Path,
-        default=DEFAULT_SRC_DIR,
-        help='Directory containing RoboRIO C++ sources to analyze.',
+        default=None,
+        help='Directory containing RoboRIO C++ sources to analyze (repeatable; '
+             'defaults to src/main/cpp and src/test/cpp).',
     )
     parser.add_argument(
         '--header-filter',
@@ -265,15 +303,31 @@ def main(argv=None):
         )
         return 2
 
-    sources, missing = collect_sources(args.src_dir, cleaned)
-    if not sources:
-        print(
-            f'rio-clang-tidy: no *.cpp files under {args.src_dir}',
-            file=sys.stderr,
-        )
-        return 2
+    src_dirs = tuple(args.src_dir) if args.src_dir else DEFAULT_SRC_DIRS
+    for src_dir in src_dirs:
+        if not src_dir.is_dir():
+            print(
+                f'rio-clang-tidy: source directory not found: {src_dir}',
+                file=sys.stderr,
+            )
+            return 2
+        if not any(src_dir.rglob('*.cpp')):
+            print(
+                f'rio-clang-tidy: no *.cpp files under {src_dir}',
+                file=sys.stderr,
+            )
+            return 2
+
+    sources, missing = collect_sources(src_dirs, cleaned)
     if missing:
-        names = ', '.join(str(p.relative_to(args.src_dir.resolve())) for p in missing)
+        repo_root = pathlib.Path.cwd().resolve()
+        labels = []
+        for p in missing:
+            try:
+                labels.append(str(p.relative_to(repo_root)))
+            except ValueError:
+                labels.append(str(p))
+        names = ', '.join(labels)
         print(
             f'rio-clang-tidy: sources missing from {args.db}: {names}',
             file=sys.stderr,

@@ -2718,9 +2718,10 @@ TEST_F(PhoenixBackendFoc, ARestoreRunsOnItsWorkerBesideTheLoopsTicks) {
     if (state.motors[0].valid || state.motors[1].valid || state.motors[2].valid)
       chain_valid_ticks.push_back(ticks);
     // Counted until the release; the signal rates follow it.
-    if (held_ticks < kHeldTicks && held.load(std::memory_order_relaxed) &&
-        ++held_ticks == kHeldTicks)
-      release_worker();
+    if (held_ticks < kHeldTicks && held.load(std::memory_order_relaxed)) {
+      ++held_ticks;
+      if (held_ticks == kHeldTicks) release_worker();
+    }
     return false;
   });
   ASSERT_TRUE(ended) << "restore still pending after " << ticks << " ticks";
@@ -3471,7 +3472,8 @@ TEST_F(PhoenixBackendRecovery,
   // the chain unavailable, and reports RestoreStatus::kFailed on PollRestore.
   SetRestoreLauncher(
       backend,
-      [](RestoreTask) -> std::future<std::optional<std::vector<uint16_t>>> {
+      [](const RestoreTask&)
+          -> std::future<std::optional<std::vector<uint16_t>>> {
         throw std::system_error(
             std::make_error_code(std::errc::resource_unavailable_try_again),
             "injected EAGAIN");

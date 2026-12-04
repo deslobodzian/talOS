@@ -301,6 +301,72 @@ class MainFailClosedAndObserveTest(unittest.TestCase):
                 0,
             )
 
+    def test_defaults_cover_main_and_test_dirs_and_apply_test_checks_only_to_tests(self):
+        self.assertEqual(
+            rio_tidy.DEFAULT_SRC_DIRS,
+            (
+                pathlib.Path('controller_processor/rio/src/main/cpp'),
+                pathlib.Path('controller_processor/rio/src/test/cpp'),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            main_dir = tmp_path / 'src' / 'main' / 'cpp'
+            test_dir = tmp_path / 'src' / 'test' / 'cpp'
+            main_dir.mkdir(parents=True)
+            test_dir.mkdir(parents=True)
+            prod_src = main_dir / 'Robot.cpp'
+            test_src = test_dir / 'Robot_test.cpp'
+            prod_src.write_text('int a = 0;\n', encoding='utf-8')
+            test_src.write_text('int b = 0;\n', encoding='utf-8')
+            db = tmp_path / 'compile_commands.json'
+            entries = [
+                {
+                    'directory': str(tmp_path),
+                    'file': str(src),
+                    'arguments': ['/usr/bin/g++', str(src)],
+                }
+                for src in (prod_src, test_src)
+            ]
+            db.write_text(json.dumps(entries), encoding='utf-8')
+            log_path = tmp_path / 'calls.txt'
+            fake = _write_fake_tidy(
+                tmp_path,
+                f'printf "%s\\n" "$*" >> "{log_path}"\nexit 0\n',
+            )
+            rc = rio_tidy.main([
+                '--db', str(db),
+                '--src-dir', str(main_dir),
+                '--src-dir', str(test_dir),
+                '--tidy-bin', fake,
+                '--jobs', '1',
+            ])
+            self.assertEqual(rc, 0)
+            calls = log_path.read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(calls), 2, calls)
+            prod_call = next(c for c in calls if 'Robot.cpp' in c)
+            test_call = next(c for c in calls if 'Robot_test.cpp' in c)
+            self.assertNotIn('--checks=', prod_call)
+            self.assertIn(f'--checks={rio_tidy.TEST_CHECKS}', test_call)
+
+    def test_missing_or_empty_src_dir_fails_closed_even_under_observe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            src_dir, db = self._make_fixture(tmp_path, sources=('A.cpp',))
+            empty_dir = tmp_path / 'empty'
+            empty_dir.mkdir()
+            fake = _write_fake_tidy(tmp_path, 'exit 0\n')
+            for bad_dir in (tmp_path / 'nonexistent', empty_dir):
+                with self.subTest(bad_dir=bad_dir.name):
+                    rc = rio_tidy.main([
+                        '--db', str(db),
+                        '--src-dir', str(src_dir),
+                        '--src-dir', str(bad_dir),
+                        '--tidy-bin', fake,
+                        '--observe',
+                    ])
+                    self.assertEqual(rc, 2)
+
 
 if __name__ == '__main__':
     unittest.main()
