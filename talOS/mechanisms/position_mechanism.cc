@@ -222,10 +222,13 @@ PositionMechanism::PositionMechanism(Node& node, std::string_view name)
   stall_time_ = params.micros("stall_time_us", 0);
   move_timeout_ = params.micros("move_timeout_us", 0);
 
-  // At goal permits (a consumer acts on it): it counts observed time. The
-  // stall fault only stops, so it counts all of a gap.
+  // At goal and stall-homing stillness permit an action: they count observed
+  // time (at most ObservationGap per tick). The stall fault and limit-switch
+  // kHomingStall only fault, so they count all of a gap.
   at_goal_debounce_state_ = Debounce{at_goal_debounce_, gap_};
   stall_debounce_ = Debounce{stall_time_, Duration::max()};
+  homing_still_debounce_ = Debounce{
+      homing_stall_time_, homing_ == Homing::kStall ? gap_ : Duration::max()};
   phase_ = homed() ? PositionPhase::kReady : PositionPhase::kUnhomed;
 }
 
@@ -279,22 +282,21 @@ void PositionMechanism::update() {
   request_ = Request::kStop;
 
   const Time now = node_->now();
-  // More than ObservationGap since the previous update() is a stalled node,
-  // which observed nothing meanwhile.
-  const bool after_gap = last_update_ && now - *last_update_ > gap_;
-  last_update_ = now;
   connected_ = motor_.connected();
   driving_ = false;
 
-  // A stall-homing push counts only observed time toward homing_min_push_us
-  // and its stillness, so a gap ends the push and its evidence as a lost
-  // goal does: the next live tick starts a new push where the mechanism is.
-  // The homing timeout, which only faults, counts the gap, and so does
-  // limit-switch homing's still time (kHomingStall).
-  if (after_gap && homing_ == Homing::kStall) {
+  // A stall-homing push stays powered through tick gaps within the node's
+  // owner timeout (the bridge holds homing_v_) and resets only when
+  // HardwareLink::output_interruptions() advances (a gateway boot/epoch change
+  // or a request gap past owner timeout), on a lost goal/disable/disconnect,
+  // or on a frame jump. Stillness under load (homing_still_debounce_) caps
+  // each tick at ObservationGap so unobserved gaps cannot falsely confirm rest
+  // while persistent jitter still progresses.
+  if (homing_ == Homing::kStall && push_since_ &&
+      link_->output_interruptions() != push_interruptions_) {
     push_since_.reset();
     push_last_age_.reset();
-    homing_still_since_.reset();
+    homing_still_debounce_.reset();
   }
   goal_rot_ = 0;
   gravity_ff_v_ = 0;
@@ -406,7 +408,7 @@ void PositionMechanism::update() {
     if (!drives_home() || !live || request != Request::kGoal) {
       push_since_.reset();
       push_last_age_.reset();
-      homing_still_since_.reset();
+      homing_still_debounce_.reset();
       idle(PositionPhase::kUnhomed);
       return;
     }
@@ -449,11 +451,15 @@ bool PositionMechanism::home(Time now) {
        !(std::abs(position_rot_ - push_last_rot_) <= max_jump_rot))) {
     push_since_.reset();
     push_last_age_.reset();
-    homing_still_since_.reset();
+    homing_still_debounce_.reset();
   }
   if (!push_since_ && std::isfinite(position_rot_)) {
     push_since_ = now;
     push_start_rot_ = position_rot_;
+    push_interruptions_ = link_->output_interruptions();
+  }
+  if (push_since_) {
+    push_interruptions_ = link_->output_interruptions();
   }
   push_last_rot_ = position_rot_;
   push_last_at_ = now;
@@ -482,13 +488,7 @@ bool PositionMechanism::home(Time now) {
         (moved ||
          (push_since_.has_value() && now - *push_since_ >= homing_min_push_));
   }
-  if (!still_counts) {
-    homing_still_since_.reset();
-  } else if (!homing_still_since_) {
-    homing_still_since_ = now;
-  }
-  const bool still = homing_still_since_.has_value() &&
-                     now - *homing_still_since_ >= homing_stall_time_;
+  const bool still = homing_still_debounce_.update(still_counts, now);
   if (homing_ == Homing::kStall && still) {
     motor_.rezero(home_rot_);  // pushed still against the stop: home
     if (motor_.zeroed()) {
@@ -527,7 +527,7 @@ void PositionMechanism::reset_homing_run() {
   homing_since_.reset();
   push_since_.reset();
   push_last_age_.reset();
-  homing_still_since_.reset();
+  homing_still_debounce_.reset();
 }
 
 void PositionMechanism::drive_goal(Request request, double request_rot,

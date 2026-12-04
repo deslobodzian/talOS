@@ -218,7 +218,6 @@ class PositionMechanism {
   std::uint64_t request_tick_{0};  // node.tick() of the update() it came from
 
   // State.
-  std::optional<Time> last_update_;  // the previous update()'s now()
   PositionPhase phase_{PositionPhase::kUnhomed};
   PositionFault fault_{PositionFault::kNone};
   bool driving_{false};
@@ -230,11 +229,12 @@ class PositionMechanism {
   int home_count_{0};  // consecutive closed switch readings while unzeroed
   std::optional<Time> homing_since_;  // first push since a zero or disable
   std::optional<Time> push_since_;    // start of the current, unbroken push
-  double push_start_rot_{0};          // position where that push began
-  double push_last_rot_{0};           // position at the last push tick
+  std::uint64_t push_interruptions_{0};
+  double push_start_rot_{0};  // position where that push began
+  double push_last_rot_{0};   // position at the last push tick
   Time push_last_at_{};
   std::optional<Duration> push_last_age_;
-  std::optional<Time> homing_still_since_;
+  Debounce homing_still_debounce_;
   // A limit switch has set the frame and the mechanism has not yet come to
   // rest: home_samples consecutive valid samples below homing_stall_rps.
   bool settling_{false};
