@@ -316,6 +316,9 @@ class HardwareNode {
   // The gateway-to-node clock mapping, fed by every decoded /hw/state frame.
   // It is also the State ordering gate: a frame it ignores is dropped.
   const ClockOffsetEstimator& clock() const { return clock_; }
+  // The bridge-clock send time of the last clock probe sent (0 before any):
+  // what a gateway that received it echoes in State clock_probe_time_us.
+  uint64_t last_probe_send_us() const { return last_probe_send_us_; }
 
   // The /hw/status message as of `now_us` (the bridge's monotonic clock, the
   // same one Tick() receives). Tick() publishes it every kStatusPeriodUs.
@@ -591,6 +594,31 @@ class HardwareNode {
   ClockOffsetEstimator clock_;
   uint64_t last_probe_send_us_{};
   bool probe_waiting_{false};
+  // Boot admission (ClockOffsetEstimator::Observe's answers_probe): the send
+  // times of the last kRecentProbes probes. Once a boot is current, a State
+  // of an unseen boot enters its boot only when it echoes one of them sent
+  // less than command_timeout_us before its receipt and after
+  // entering_probe_us_: its gateway is the one this bridge's datagrams
+  // reach, now. A one-way datagram cannot.
+  static constexpr std::size_t kRecentProbes = 32;
+  std::array<uint64_t, kRecentProbes> recent_probes_us_{};
+  std::size_t next_recent_probe_{0};
+  // The probe the current boot's entering State echoed (0 for the first boot
+  // after this bridge started, entered on its first State). Only a newer
+  // echo answers: a gateway that drained an older probe was reached before
+  // the current boot was, so its delayed States cannot retire the boot.
+  uint64_t entering_probe_us_{0};
+  // Receipt time of the last State dropped for want of that answer; while
+  // one came within command_timeout_us, a probe is due every kProbePeriodUs
+  // whether or not the last one was answered, so the new boot can answer.
+  std::optional<uint64_t> unanswered_boot_receipt_us_;
+  // When the last "answers none of this bridge's recent clock probes" line
+  // was printed.
+  std::optional<uint64_t> unanswered_boot_logged_us_;
+  static constexpr uint64_t kUnansweredBootLogPeriodUs = 10'000'000;
+  bool AnswersRecentProbe(uint64_t echo_us, uint64_t now_us) const;
+  bool UnansweredBootPending(uint64_t now_us) const;
+  uint64_t ProbeRetryUs(uint64_t now_us) const;
   // Set once a frame of another protocol version is logged, until a frame
   // of this version arrives.
   bool version_mismatch_logged_{false};
@@ -643,11 +671,28 @@ class HardwareNode {
   // Clock probes: one outstanding, at most every kProbePeriodUs. An
   // unanswered probe (or a lost echo) is replaced after kProbeRetryUs, well
   // inside ClockOffsetEstimator::kExchangeLifetimeUs, so one lost datagram
-  // never leaves the estimator without an unexpired exchange. An echo whose
-  // round trip exceeds the retry interval is therefore never used.
+  // never leaves the estimator without an unexpired exchange; after
+  // kProbePeriodUs instead while an unseen boot's State has gone unanswered
+  // within command_timeout_us (ProbeRetryUs), so a rebooted gateway can
+  // answer one at once. An echo whose round trip exceeds the retry interval
+  // is therefore never used as an exchange (it still admits a boot while
+  // its probe is in recent_probes_us_).
   static constexpr uint64_t kProbePeriodUs = 20'000;
   static constexpr uint64_t kProbeRetryUs = 100'000;
   static_assert(kProbeRetryUs * 5 <= ClockOffsetEstimator::kExchangeLifetimeUs);
+  // Probes go out at least kProbePeriodUs apart, so the oldest of the ring's
+  // kRecentProbes is at least kRecentProbes - 1 periods older than the
+  // newest: the ring holds every probe sent within the longest command
+  // timeout config load accepts.
+  static_assert((kRecentProbes - 1) * kProbePeriodUs >= kMaxCommandTimeoutUs);
+  // A State that enters a boot on an answer arrives less than
+  // command_timeout_us after the probe it echoes was sent, and its sample was
+  // taken after that, so the anchor it sets is less than the timeout stale
+  // and a later State's sample runs ahead of elapsed bridge time by less than
+  // that, inside the forward-jump margin: a boot entered on an answer never
+  // starts from a stale anchor (README "Boot Admission").
+  static_assert(kMaxCommandTimeoutUs <
+                ClockOffsetEstimator::kMaxSampleJumpMarginUs);
   uint64_t heartbeat_us_{20000};
   Command last_sent_cmd_{};
   uint64_t last_send_us_{0};

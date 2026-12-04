@@ -111,6 +111,7 @@ cc_shared_library(
         "//talOS/events:input_replay",
         "//talOS/hardware",
         "//talOS/hardware:config",
+        "//talOS/hardware:merge",
         "//talOS/mechanisms",
         "//talOS/memory:residency",
         "//talOS/node",

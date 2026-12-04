@@ -7,6 +7,8 @@ against Python mirrors tick-for-tick and byte-for-byte across:
 - DriverStation, Target, TargetLane, OperatorArming (with ArmingBlocker),
 - StateMachine, Node.session_dir / Sim.set_session_dir, Sim.pause / Sim.resume,
 - SimHardware.reset_device / SimHardware.reboot,
+- HardwareLink.output_interruptions across a reboot and a pause past the
+  owner timeout,
 - all 3 talOS/mechanisms classes (PositionMechanism including hold(),
   limit-switch homing and every phase and fault; VelocityMechanism with
   spin-down, across a node stall too; RollerWithSensor), every field of
@@ -289,6 +291,7 @@ class PyDevicesRig:
             | (int(self.link.enabled) << 11)
             | (int(self.link.fresh()) << 12)
             | (int(self.sm.just_entered) << 13)
+            | (min(self.link.output_interruptions, 0xFFFF) << 16)
         )
         self.state.send(
             sample_time_ns=sample_time_ns,
@@ -544,6 +547,24 @@ class DifferentialParityTest(unittest.TestCase):
                 rig.advance(wait_after_s)
             return run
 
+        def pause_past_the_owner_timeout(pause_s, wait_after_s):
+            # The rig's owner timeout: max(2 x 10 ms, 100 ms / 2) = 50 ms.
+            def run(rig):
+                rig.sim.pause(rig.node, pause_s)
+                rig.advance(pause_s + wait_after_s)
+            return run
+
+        def expect_output_interruptions(count):
+            # The count each side's rig packs into /rig/state, checked on
+            # each side so the comparison cannot pass on two zeros.
+            def run(rig):
+                state = rig.sim.latest(PoseEstimate, "/rig/state")
+                read = state.observation_accepted_count >> 16
+                if read != count:
+                    raise AssertionError(
+                        f"output_interruptions {read}, expected {count}")
+            return run
+
         def goal(action, height_rot=0.0, enabled=True, source="teleop",
                  then=0.02):
             return parity.send(Goal, source, then=then, height_rot=height_rot,
@@ -586,13 +607,21 @@ class DifferentialParityTest(unittest.TestCase):
             ("rezero again before reboot",
              goal(1, height_rot=0.5, enabled=False)),
             ("reboot drops zeros and neutralizes until new boot",
+             # Disabled baseline -> enable advanced the epoch once (+1).
+             expect_output_interruptions(1),
              reboot_and_wait(0.03),
-             goal(2, height_rot=1.0, enabled=True)),
+             goal(2, height_rot=1.0, enabled=True),
+             expect_output_interruptions(2)),
             ("stop motor + digital_output false + pwm stop",
              goal(4, height_rot=0.0, enabled=False)),
             ("pause and resume mid-run",
              goal(3, height_rot=4.0, enabled=True, then=0.01),
-             pause_and_resume(0.06, 0.03, 0.03)),
+             pause_and_resume(0.06, 0.03, 0.03),
+             expect_output_interruptions(2)),
+            ("pause past the owner timeout",
+             goal(3, height_rot=4.0, enabled=True, then=0.01),
+             pause_past_the_owner_timeout(0.07, 0.03),
+             expect_output_interruptions(3)),
             ("autonomous lane switch",
              parity.driver_station(
                  enabled=True, autonomous=True, alliance=talos.Alliance.BLUE,

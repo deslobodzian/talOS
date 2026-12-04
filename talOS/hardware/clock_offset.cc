@@ -25,12 +25,17 @@ bool WithinClockRateBound(std::uint64_t delta_a, std::uint64_t delta_b) {
 
 bool ClockOffsetEstimator::Observe(std::uint64_t boot_id,
                                    std::uint64_t sample_time_us,
-                                   std::uint64_t receipt_us) {
+                                   std::uint64_t receipt_us,
+                                   bool answers_probe) {
   if (boots_.retired(boot_id)) {
     ++ignored_;
     return false;
   }
   if (!boots_.current(boot_id)) {
+    if (!boots_.empty() && !answers_probe) {
+      ++ignored_;
+      return false;
+    }
     if (!boots_.empty()) ++resets_;
     boots_.Enter(boot_id);
     next_ = 0;

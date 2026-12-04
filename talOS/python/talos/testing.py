@@ -352,7 +352,8 @@ class SimHardware:
 
     def set_gateway_clock(self, offset=0.0, latency=0.0):
         """From now on the gateway clock reads sim time + `offset` seconds,
-        and each state is sampled `latency` seconds before it goes out."""
+        and each state, and the Driver Station packet sent with it, is
+        sampled `latency` seconds before it goes out."""
         offset_ns = _abi.duration_ns(offset, "offset")
         latency_ns = _abi.duration_ns(latency, "latency")
         handle = self._handle

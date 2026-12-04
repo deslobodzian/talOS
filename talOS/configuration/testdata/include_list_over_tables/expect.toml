@@ -1,4 +1,5 @@
-# A list child replaces an included single-file [subsystems] view.
+# A list child adds its entries beside an included single-file
+# [subsystems] view; the include's tables stay (REQ-CONTRACT-46).
 accept = true
-nodes = ["//c:node"]
+nodes = ["//a:node", "//c:node"]
 files = ["base.toml", "c.toml"]

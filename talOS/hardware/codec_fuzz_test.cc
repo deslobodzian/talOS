@@ -619,7 +619,7 @@ TEST(HardwareCodecFuzzTest, SeededCodecMutationsAndRoundTrips) {
       if (i & 1) {
         est.ObserveExchange(boot, t1, t2, t4);
       } else {
-        (void)est.Observe(boot, t1, t2);
+        (void)est.Observe(boot, t1, t2, /*answers_probe=*/false);
       }
     }
   }

@@ -102,10 +102,11 @@ class PositionMechanism {
   // The same goal in configured units (position_rot * units_per_rot).
   void set_goal_units(double position_units, double feedforward_v = 0);
   // Drive to the position held when this run of hold() calls began, or,
-  // on the first tick after a gap longer than the node's owner timeout
-  // (OwnerTimeout: the bridge may have sent the motor neutral), to where the
-  // mechanism is when that is more than tolerance_rot from it. On an
-  // unhomed mechanism it is neutral and never starts homing.
+  // when HardwareLink::output_interruptions() advances (a gateway boot or
+  // epoch change or a request gap past the node's owner timeout: the motor
+  // may have gone neutral), to where the mechanism is when that is more than
+  // tolerance_rot from it. On an unhomed mechanism it is neutral and never
+  // starts homing.
   void hold(double feedforward_v = 0);
   // Drive nothing: neutral. The same as not calling set_goal()/hold().
   void stop();
@@ -122,10 +123,13 @@ class PositionMechanism {
   // and for a limit switch only once the mechanism has come to rest after
   // the switch set the frame (see settle()).
   bool homed() const;
-  // Within tolerance_rot of this tick's goal_rot() (kAtGoal), not of what
-  // the owner asked for: under hold() that is the latch, so at the
-  // mechanism's own position, a sagged one after a re-latch included. To
-  // act on reaching a particular position, also compare goal_rot() with it.
+  // Within tolerance_rot of this tick's goal_rot() (kAtGoal) on a position
+  // sample whose Motor::position_age() plus HardwareLink::age() is at most
+  // ReadinessAgeBound (an unknown or older age drops at_goal and restarts
+  // at_goal_debounce_us), not of what the owner asked for: under hold() that
+  // is the latch, so at the mechanism's own position, a sagged one after a
+  // re-latch included. To act on reaching a particular position, also compare
+  // goal_rot() with it.
   bool at_goal() const { return phase_ == PositionPhase::kAtGoal; }
   // An output (a goal, or homing) went out this tick.
   bool driving() const { return driving_; }
@@ -160,7 +164,7 @@ class PositionMechanism {
   void fault(PositionFault reason);
   void idle(PositionPhase phase);
   void drive_goal(Request request, double request_rot, double request_ff_v,
-                  Time now, bool after_owner_timeout);
+                  Time now);
   double wrap(double goal) const;
   double gravity_at(double position_rot) const;
   bool drives_home() const {
@@ -195,10 +199,10 @@ class PositionMechanism {
   double homing_stall_current_a_{0};
   Duration homing_min_push_{};
   double homing_min_travel_rot_{0};
-  Duration gap_{};               // ObservationGap: a stalled node past it
-  Duration owner_timeout_{};     // OwnerTimeout: maybe neutral past it
-  double max_velocity_rps_{0};   // the motor's, for frame-jump detection
-  Duration rezero_skew_{};       // RezeroAgeBound: homing sample ages
+  Duration gap_{};                  // ObservationGap: a stalled node past it
+  double max_velocity_rps_{0};      // the motor's, for frame-jump detection
+  Duration rezero_skew_{};          // RezeroAgeBound: homing sample ages
+  Duration readiness_age_bound_{};  // ReadinessAgeBound: at_goal sample+link
   Duration frame_jump_slack_{};  // 1 status/gateway period for CAN/UDP jitter
   bool switch_closed_reads_{false};
   int home_samples_{1};
@@ -218,7 +222,6 @@ class PositionMechanism {
   std::uint64_t request_tick_{0};  // node.tick() of the update() it came from
 
   // State.
-  std::optional<Time> last_update_;  // the previous update()'s now()
   PositionPhase phase_{PositionPhase::kUnhomed};
   PositionFault fault_{PositionFault::kNone};
   bool driving_{false};
@@ -230,11 +233,12 @@ class PositionMechanism {
   int home_count_{0};  // consecutive closed switch readings while unzeroed
   std::optional<Time> homing_since_;  // first push since a zero or disable
   std::optional<Time> push_since_;    // start of the current, unbroken push
-  double push_start_rot_{0};          // position where that push began
-  double push_last_rot_{0};           // position at the last push tick
+  std::uint64_t push_interruptions_{0};
+  double push_start_rot_{0};  // position where that push began
+  double push_last_rot_{0};   // position at the last push tick
   Time push_last_at_{};
   std::optional<Duration> push_last_age_;
-  std::optional<Time> homing_still_since_;
+  Debounce homing_still_debounce_;
   // A limit switch has set the frame and the mechanism has not yet come to
   // rest: home_samples consecutive valid samples below homing_stall_rps.
   bool settling_{false};
@@ -243,6 +247,7 @@ class PositionMechanism {
   // so a sample read on several ticks counts once.
   std::optional<Time> rest_sample_at_;
   std::optional<double> held_rot_;
+  std::uint64_t held_interruptions_{0};
   std::optional<double> goal_anchor_rot_;  // move timer restarts past it
   Time goal_since_{};
   Debounce at_goal_debounce_state_;

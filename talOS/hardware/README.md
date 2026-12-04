@@ -267,10 +267,13 @@ including when that frame survives a CANcoder reset). Config load refuses
 on its own position in every control mode, from thresholds applied once at
 configuration, so after a reset at 30 rotations limits of [0, 50] would allow
 30 rotations past the top, and no rezero moves them. On an `"absolute"` motor
-it accepts them only inside the CANcoder's absolute window: `reverse_limit_rot`
-and `forward_limit_rot` times `sensor_to_mechanism_ratio` within [-0.5, 0.5)
-CANcoder rotations, the angle a reset or booted CANcoder rereads (the RoboRIO
-program puts its discontinuity at 0.5). Limits of [0, 3] at a ratio of 1
+it accepts them only inside the CANcoder's exact half-open absolute window:
+`reverse_limit_rot` and `forward_limit_rot` times `sensor_to_mechanism_ratio`
+within [-0.5, 0.5) CANcoder rotations, the angle a reset or booted CANcoder
+rereads (the RoboRIO program puts its discontinuity at 0.5; config load
+imposes no additional margin inside [-0.5, 0.5) — mechanism travel overshoot
+margin is enforced by `PositionMechanism`'s `absolute_margin_rot`). Limits
+of [0, 3] at a ratio of 1
 would, after a reset at 2.2 (reread as 0.2), allow 2.8 rotations more; the
 refusal names the motor, both limits, the ratio and the bound. Whatever the
 frame, config load refuses a `reverse_limit_rot` that is not below
@@ -737,8 +740,12 @@ Nodes read the gateway's poll timestamp in their own clock through
 `talos.hardware_sample_time_ns(node)`). The bridge keeps the mapping
 (`talOS/hardware/clock_offset.h`) and publishes it on `/hw/status`. Empty clock
 probes run at most 50 Hz even while disabled/uncommissioned, with one probe
-outstanding at a time and an unanswered probe replaced after 100 ms, so one
-lost probe or echo never outlasts the exchange already held.
+outstanding at a time and an unanswered probe replaced after 100 ms (20 ms
+while a State of an unseen gateway boot has gone unanswered within
+`command_timeout_us`, so a rebooted gateway answers one at once), so one
+lost probe or echo never outlasts the exchange already held. The echo is
+also how the bridge admits a new gateway boot
+([boot admission](../bridge/README.md#boot-admission)).
 A later State echoes the probe's bridge-clock send time; its gateway sample
 lies causally between that send and bridge receipt. The midpoint of the
 minimum-RTT interval estimates
@@ -748,7 +755,8 @@ expire after one second. Eight ordered States and a live exchange are required.
 `clock_offset_spread_us`, the one-way delay spread over the sample window, is
 diagnostic, not an accuracy bound. No fusion
 accuracy threshold is specified: measure uncertainty against fusion requirements
-on the bench. New boots reset the mapping; reordered, retired-boot, and
+on the bench. Entering a new boot resets the mapping; reordered,
+retired-boot, unanswered unseen-boot, and
 isolated or inconsistent far-future `sample_time_us` States (exceeding elapsed
 bridge time plus `ClockOffsetEstimator`'s 1 s jitter margin and 2000 ppm drift
 bound without the next `State` past the bound confirming it at a consistent

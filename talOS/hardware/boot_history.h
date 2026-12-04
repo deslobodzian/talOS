@@ -4,13 +4,19 @@
 // kRetiredBoots it left. Every gateway program start picks a fresh random
 // boot id and restarts its sample clock, so a stream's ordering (sample and
 // mode times) holds only within one boot. A boot id that is neither current
-// nor retired is a genuine reboot: the stream enters it and starts its
-// ordering over. A retired boot id is a datagram delayed from a boot the
-// gateway has left; it must never be taken for current again.
+// nor retired is a reboot, or a datagram from something that is not the
+// gateway: a stream that reads only what the bridge published (the devices
+// layer) enters it and starts its ordering over; the bridge, which reads the
+// network, enters it only on a State that answers one of its clock probes
+// (ClockOffsetEstimator::Observe). A retired boot id is a datagram delayed
+// from a boot the gateway has left; it must never be taken for current
+// again.
 //
 //   if (boots.retired(id)) drop;
-//   else if (!boots.current(id)) { boots.Enter(id); restart ordering; }
-//   else if (not newer than the last accepted) drop;
+//   else if (!boots.current(id)) {
+//     if (the bridge, a boot current, and no answer) drop;
+//     else { boots.Enter(id); restart ordering; }
+//   } else if (not newer than the last accepted) drop;
 
 #include <algorithm>
 #include <array>

@@ -138,19 +138,13 @@ inline const hardware::MotorConfig& MotorConfigOf(Node& node,
 // stall then only stops something early.
 inline Duration ObservationGap(const Node& node) { return 2 * node.period(); }
 
-// The bridge's owner timeout for this node (hardware::OwnerTimeoutUs, the
-// bridge's own rule): through a gap between update() ticks no longer than
-// this the bridge keeps the node's last demand; after a longer one it sends
-// the motors neutral (and a held mechanism may sag) while nothing here
-// watches. The gateway can still neutralize every output during a shorter
-// gap, or with none (a merged command whose oldest observation reaches
-// command_timeout_us: ARCHITECTURE.md "The tick"), which nothing here sees.
-inline Duration OwnerTimeout(Node& node) {
-  const auto period_us =
-      std::chrono::duration_cast<std::chrono::microseconds>(node.period());
-  return std::chrono::microseconds{hardware::OwnerTimeoutUs(
-      static_cast<std::uint64_t>(period_us.count()),
-      node.extension<HardwareLink>().config().hardware.command_timeout_us)};
+// Whether a feedback sample acquired `sample_age` before its State, which
+// arrived `link_age` before this tick, is at most `bound` old at this tick.
+// An unknown sample age (nullopt) or a link age past `bound` is never recent.
+inline bool SampleRecentAtTick(std::optional<Duration> sample_age,
+                               Duration link_age, Duration bound) {
+  return sample_age.has_value() && *sample_age <= bound &&
+         link_age <= bound - *sample_age;
 }
 
 // True once a condition has held continuously for `delay` (at once for a

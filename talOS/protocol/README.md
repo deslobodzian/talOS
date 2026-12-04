@@ -40,10 +40,19 @@ host there that forges an end's address can:
 
 - send configuration chunks the gateway applies while disabled (a push
   carries no identity the gateway checks beyond its own consistency);
-- with one State of an unseen boot id, retire the boot the bridge is in, so
-  the bridge drops every later State of the real gateway until
-  `hardware_node` restarts or the RoboRIO reboots
-  ([boot history](../hardware/boot_history.h));
+- send States of an unseen boot id, which the bridge drops once it is in a
+  boot unless they echo one of its own clock probes sent less than
+  `command_timeout_us` before they arrive and after the one its boot was
+  entered on
+  ([boot admission](../bridge/README.md#boot-admission)); a host that sees
+  the probes, or guesses a recent probe's send time, can echo one, and its
+  boot is then entered and the real gateway's retired until
+  `hardware_node` restarts or the gateway reboots; and the first State
+  `hardware_node` receives after it starts enters its boot unanswered, so a
+  forged one arriving first after a restart of `hardware_node` makes the
+  nodes that were already in the real boot retire it: the bridge enters the
+  real boot again on its first answer, but those nodes ignore it and stay
+  neutral until they restart;
 - knowing the identity words a State carries (boot id, configuration id,
   epoch, a recent sample time), command the outputs while the Driver Station
   has the robot enabled, or, with Driver Station frames of that boot id,

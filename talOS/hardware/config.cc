@@ -229,12 +229,14 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
   // every Target with it. That also covers two gateway periods.
   const uint64_t min_timeout_us =
       2 * (driver_station::kSamplePeriodUs + c.period_us);
-  if (c.command_timeout_us < min_timeout_us || c.command_timeout_us > 500000) {
+  if (c.command_timeout_us < min_timeout_us ||
+      c.command_timeout_us > kMaxCommandTimeoutUs) {
     if (throw_on_error) {
       throw std::invalid_argument(
           "command_timeout_us " + std::to_string(c.command_timeout_us) +
-          " is outside [" + std::to_string(min_timeout_us) +
-          ", 500000]: it must span two Driver Station packet gaps of up to " +
+          " is outside [" + std::to_string(min_timeout_us) + ", " +
+          std::to_string(kMaxCommandTimeoutUs) +
+          "]: it must span two Driver Station packet gaps of up to " +
           std::to_string(driver_station::kSamplePeriodUs) +
           " us + period_us each");
     }

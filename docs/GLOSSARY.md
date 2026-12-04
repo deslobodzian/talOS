@@ -98,7 +98,9 @@ sources count in each mode, highest priority first.
 [Node guide: targets](NODE_DEVELOPMENT_GUIDE.md#targets).
 
 **Generation.** The time the Driver Station entered its current mode
-(`mode_since_us`). A target stamped with an earlier generation never actuates.
+(`mode_since_us`). A target stamped with an earlier generation does not
+actuate, except across a mode switch while enabled whose packets are lost,
+until a later packet arrives or the held one expires.
 [Targets](../ARCHITECTURE.md#targets).
 
 **Operator arming.** `OperatorArming`: a joystick producer's lane sends nothing

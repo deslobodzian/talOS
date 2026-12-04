@@ -4448,10 +4448,17 @@ TEST(Supervision, ChildExitAndStopSignalWakeTheSleepingLoop) {
 // session (as a cleaner that ran before a refresh would), it is locked again
 // at the next refresh, so retention finds it held, and that is reported
 // once in talos.log however often it happens. Only the test moves the
-// clock; each wait only bounds a hang.
+// clock; each wait only bounds a hang. The session file thread refreshes, so
+// each look waits for the refreshes it expects to have returned.
 // REQ-OPS-11, REQ-OPS-45
 TEST(Supervision, SessionDirectoryLockIsRefreshedAndRetakenWhileHeld) {
   auto options = BaseOptions("lock_refresh");
+  std::atomic<int> refreshes{0};
+  options.session_file_job = [&refreshes](SessionFileJob kind,
+                                          const std::function<void()>& run) {
+    run();
+    if (kind == SessionFileJob::kLockRefresh) ++refreshes;
+  };
   options.max_restarts = 0;
   // Hours pass on the supervision clock: nothing else may fall due.
   options.duration_s = 1'000'000;
@@ -4512,20 +4519,25 @@ TEST(Supervision, SessionDirectoryLockIsRefreshedAndRetakenWhileHeld) {
         return passes.Started() >= after;
       });
     };
-    started =
-        wait([&] { return ReadLines(runs).size() == 3; }) && pass() && age();
+    const auto refreshed = [&](int count) {
+      return wait([&] { return refreshes.load() >= count; });
+    };
+    started = wait([&] { return ReadLines(runs).size() == 3; }) &&
+              refreshed(1) && age();
     const std::chrono::nanoseconds half =
         std::chrono::nanoseconds{kLockFileRefresh} / 2;
     if (started) {
       clock.Advance(half);
-      aged_before_due = pass() && aged();
+      aged_before_due = pass() && refreshes.load() == 1 && aged();
       clock.Advance(half);
-      touched_when_due = pass() && !aged();
+      touched_when_due = refreshed(2) && !aged();
       // Removed twice, each time refreshed into a lock retention sees.
+      int expected = 2;
       for (bool* outcome : {&retaken, &retaken_again}) {
         ::unlink(lock.c_str());
         clock.Advance(kLockFileRefresh);
-        *outcome = pass() && SessionDirectoryLock::Held(dir, false);
+        *outcome =
+            refreshed(++expected) && SessionDirectoryLock::Held(dir, false);
       }
       (void)wait([&] { return reports() > 0; });  // count judged below
       if (!pass()) ADD_FAILURE() << "no pass after the report";
@@ -5079,12 +5091,19 @@ TEST(Supervision, StudioBridgeSettleAloneWakesTheLoop) {
 // with every other deadline hours further out, advancing the clock once to
 // 300 ms before kLockFileRefresh runs one pass that leaves session.lock aged
 // and puts the loop to sleep; with no further synthetic wake, the sleeping
-// loop must wake on its own 300 ms later and touch session.lock.
+// loop must wake on its own 300 ms later and touch session.lock (on the
+// session file thread, whose first refresh has returned before the aging).
 // REQ-OPS-11, REQ-OPS-45
 TEST(Supervision, LockRefreshAloneWakesTheLoop) {
   const auto runs = TempPath("lock_refresh_wake_runs");
   ::remove(runs.c_str());
   auto options = NothingDueOptions("lock_refresh_wake", runs);
+  std::atomic<int> refreshes{0};
+  options.session_file_job = [&refreshes](SessionFileJob kind,
+                                          const std::function<void()>& run) {
+    run();
+    if (kind == SessionFileJob::kLockRefresh) ++refreshes;
+  };
   // Hours past kLockFileRefresh so only next_lock_refresh falls due.
   options.duration_s = 1'000'000;
   options.heartbeat_periods = 10'000'000;
@@ -5117,7 +5136,8 @@ TEST(Supervision, LockRefreshAloneWakesTheLoop) {
       });
     };
     started = WaitFor(stop, [&] { return ReadLines(runs).size() == 3; }) &&
-              pass() && age();
+              WaitFor(stop, [&] { return refreshes.load() >= 1; }) && pass() &&
+              age();
     if (started) {
       const uint64_t before_advance = passes.Started();
       // One advance + wake lands 300 ms before next_lock_refresh; no further
@@ -6846,10 +6866,10 @@ TEST(Supervision, BridgeProtocolMismatchWarnsOncePerRunAndRewarnsOnRestart) {
   ::remove(crash_run1.c_str());
 }
 
-// Two-phase shutdown (REQ-OPS-06, REQ-OPS-20): stops `hardware_node` first and
+// Two-phase shutdown (REQ-OPS-06): stops `hardware_node` first and
 // waits for it to exit (up to kBridgeStopTimeout before SIGKILLing a hung
 // bridge) before signaling the remaining actuator-owning nodes.
-// REQ-OPS-20, REQ-OPS-06
+// REQ-OPS-06
 TEST(Supervision, ShutdownStopsHardwareNodeBeforeActuatorOwners) {
   // Case 1: hardware_node exits cleanly on kStopSignal; actuator owners
   // (alpha, beta) receive kStopSignal only after hardware_node has exited.
@@ -7051,7 +7071,7 @@ TEST(Supervision, ShutdownStopsHardwareNodeBeforeActuatorOwners) {
   }
 }
 
-// REQ-OPS-20, REQ-OPS-06: two-phase shutdown decouples bridge quiescence
+// REQ-OPS-06: two-phase shutdown decouples bridge quiescence
 // (kBridgeStopTimeout, 500 ms) from `.tlog` flush (kStopTimeout, 2 s):
 // (a) a quiesced bridge stalling past 500 ms and exiting 0 at 800 ms lets
 //     actuator owners stop immediately on kFlagQuiesced without a 500 ms
@@ -7431,6 +7451,675 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
     std::filesystem::remove_all(options.output_dir);
     for (const auto* p : {&ready, &events, &release_hw}) ::remove(p->c_str());
   }
+}
+
+// A registering hardware_node (quiesce_bridge `hang`) that appends "hw" to
+// `ready` once up and "hw_int" to `events` on the stop's signal, then holds
+// the stop's first phase until `release` exists: with the supervision clock
+// held, its 500 ms SIGKILL never falls due, so the session cannot end before
+// the test lets it.
+std::string HeldBridge(std::string_view tag, const std::string& ready,
+                       const std::string& events, const std::string& release) {
+  return WriteStub(std::string{tag} + "_hardware",
+                   "exec " + RunfileBinary("TALOS_QUIESCE_BRIDGE") + " hang '" +
+                       ready + "' '" + events + "' '" + release + "' \"$@\"\n",
+                   "hardware_node");
+}
+
+// Whether the stop's signal reached HeldBridge.
+bool BridgeSignaled(const std::string& events) {
+  const auto lines = ReadLines(events);
+  return !lines.empty() && lines[0] == "hw_int";
+}
+
+// A FIFO with no reader stands in for a disk that stops answering: opening it
+// to write blocks until a reader opens it (the test's open, without
+// O_NONBLOCK, as a session file's create is).
+//
+// alpha's first run writes 100 B of log and crashes, its second fills the cap
+// it was given and crashes, and its third runs. Restart 2's trim must delete
+// alpha.tlog to keep the earlier runs within half of alpha's share, and makes
+// its marker, alpha.tlog.capped, first: a FIFO here, so the trim holds. The
+// supervision loop does not wait for it: restart 2 spawns with half the share
+// (as restart 1 did), passes go on, and a stop reaches hardware_node, while
+// alpha.tlog is still there (the marker comes before the deletion). Once the
+// FIFO is read, the trim deletes it and the manifest says alpha's log was
+// capped. Restart 2 is due on the held clock only when the test moves it,
+// which it does once restart 1's trim has returned: a trim not yet begun is
+// replaced by the member's next one (SessionFileWorker::Post), so restart 2's
+// would otherwise be the only trim that runs.
+// REQ-OPS-07, REQ-OPS-09, REQ-SAFE-29
+TEST(Supervision, RestartIsNotHeldByItsLogTrim) {
+  const std::string tag = "trim_held";
+  const auto attempts = TempPath(tag + "_attempts");
+  const auto ready = TempPath(tag + "_ready");
+  const auto events = TempPath(tag + "_events");
+  const auto release = TempPath(tag + "_release");
+  for (const auto* path : {&attempts, &ready, &events, &release})
+    ::remove(path->c_str());
+  testing::SteppedClock clock;
+  clock.Freeze();
+  auto options = BaseOptions(tag, "log_max_bytes = 1200\n");
+  options.duration_s = 3600;
+  options.heartbeat_periods = 1'000'000;
+  options.heartbeat_startup_grace_ms = 3'600'000;
+  options.construction_timeout = 1h;
+  options.supervision_clock = clock.clock();
+  options.binary_overrides["//talOS/bridge:hardware_node"] =
+      HeldBridge(tag, ready, events, release);
+  options.binary_overrides["//example/alpha:node"] = WriteStub(
+      tag + "_alpha",
+      "log=''\ncap=''\n"
+      "while [ $# -gt 0 ]; do\n"
+      " case \"$1\" in\n"
+      " --log) shift; log=\"$1\" ;;\n"
+      " --log-max-bytes) shift; cap=\"$1\" ;;\n"
+      " esac\n shift\ndone\n"
+      "echo \"$cap\" >> '" +
+          attempts + "'\nruns=$(wc -l < '" + attempts +
+          "')\n"
+          "if [ \"$runs\" -eq 1 ]; then\n"
+          " dd if=/dev/zero of=\"$log\" bs=100 count=1 2>/dev/null; exit 1\n"
+          "fi\n"
+          "if [ \"$runs\" -eq 2 ]; then\n"
+          " dd if=/dev/zero of=\"$log\" bs=\"$cap\" count=1 2>/dev/null; exit "
+          "1\n"
+          "fi\n" +
+          std::string{kStopTrap} + std::string{kLoopUntilStopped},
+      "alpha");
+  options.binary_overrides["//example/beta:node"] = WriteStub(
+      tag + "_beta", std::string{kStopTrap} + std::string{kLoopUntilStopped},
+      "beta");
+  const std::string session =
+      options.output_dir + "/" + std::to_string(options.session_id);
+  const std::string first_log = session + "/alpha.tlog";
+  const std::string marker = first_log + ".capped";
+  const std::string live = session + "/manifest.json";
+  options.session_segments_created = [marker] {
+    ::mkfifo(marker.c_str(), 0600);
+  };
+  std::atomic<int> trims{0};
+  std::atomic<int> trims_returned{0};
+  options.session_file_job = [&trims, &trims_returned](
+                                 SessionFileJob kind,
+                                 const std::function<void()>& run) {
+    if (kind == SessionFileJob::kRestartTrim) ++trims;
+    run();
+    if (kind == SessionFileJob::kRestartTrim) ++trims_returned;
+  };
+
+  testing::SupervisionPasses passes;
+  bool second_crashed = false;
+  bool first_trimmed = false;
+  bool restarted = false;
+  bool passes_ran = false;
+  bool stop_reached = false;
+  bool marked_first = false;
+  bool trimmed = false;
+  std::jthread driver{[&](const std::stop_token& stop) {
+    const testing::SteppedClock::ReleaseOnExit release_clock{clock};
+    int64_t retry_at = 0;
+    second_crashed = WaitFor(stop, [&] {
+      const std::string manifest = ReadFile(live);
+      if (ManifestRuns(manifest, "alpha").size() != 2) return false;
+      retry_at = EntryInteger(ManifestEntry(manifest, "alpha"),
+                              "retry_at_monotonic_ns");
+      return retry_at > 0 && ReadLines(ready).size() == 1;
+    });
+    first_trimmed = second_crashed &&
+                    WaitFor(stop, [&] { return trims_returned.load() == 1; });
+    if (first_trimmed) {
+      clock.HoldAt(SupervisionTime{std::chrono::nanoseconds{retry_at}});
+      restarted =
+          WaitFor(stop, [&] { return ReadLines(attempts).size() == 3; });
+    }
+    if (restarted && WaitFor(stop, [&] { return trims.load() >= 2; })) {
+      const uint64_t after = passes.Started() + 2;
+      passes_ran = WaitFor(stop, [&] {
+        SupervisionWakeup::Wake();
+        return passes.Started() >= after;
+      });
+      ::kill(::getpid(), SIGTERM);
+      stop_reached = WaitFor(stop, [&] { return BridgeSignaled(events); });
+      marked_first = std::filesystem::exists(first_log);
+    }
+    // Lets the marker's create return, whatever the launcher did above.
+    const int reader =
+        ::open(marker.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    trimmed =
+        WaitFor(stop, [&] { return !std::filesystem::exists(first_log); });
+    if (reader >= 0) ::close(reader);
+    if (!stop_reached) ::kill(::getpid(), SIGTERM);
+    std::ofstream{release}.close();
+  }};
+  RunSession(options);
+  driver.join();
+
+  ASSERT_TRUE(second_crashed)
+      << "alpha's second run did not end in a pending restart";
+  ASSERT_TRUE(first_trimmed) << "restart 1's trim never returned";
+  ASSERT_TRUE(restarted)
+      << "restart 2 waited for its log trim, held in creating " << marker;
+  EXPECT_TRUE(passes_ran) << "no supervision pass while the trim was held";
+  EXPECT_TRUE(stop_reached)
+      << "the stop did not reach hardware_node while the trim was held";
+  EXPECT_TRUE(marked_first)
+      << first_log << " was deleted before " << marker << " was made";
+  EXPECT_TRUE(trimmed) << first_log << " was not deleted once " << marker
+                       << " was made";
+  std::istringstream caps{ReadFile(attempts)};
+  uint64_t share = 0;
+  uint64_t first_restart = 0;
+  uint64_t second_restart = 0;
+  ASSERT_TRUE(caps >> share >> first_restart >> second_restart);
+  // Restart 1's half holds the first run's 100 B, so only restart 2 trims.
+  EXPECT_GE(share, 200u);
+  // RestartLogCap: half the share, however much the earlier runs left.
+  EXPECT_EQ(first_restart, share / 2);
+  EXPECT_EQ(second_restart, share / 2);
+  const std::string alpha =
+      ManifestEntry(ReadFile(options.output_dir + "/manifest.json"), "alpha");
+  EXPECT_NE(alpha.find("\"log_capped\": true"), std::string::npos) << alpha;
+  EXPECT_EQ(EntryInteger(alpha, "restart_count"), 2) << alpha;
+  std::filesystem::remove_all(options.output_dir);
+  for (const auto* path : {&attempts, &ready, &events, &release})
+    ::remove(path->c_str());
+}
+
+// The simulator's schedule start file is written once every non-observer
+// member's loop has started; its temporary file is a FIFO with no reader
+// here, so the write holds. Supervision passes go on and a stop reaches
+// hardware_node meanwhile; once the FIFO is read, the stamp is the
+// launcher's and sim_schedule_start exists.
+// REQ-OPS-07, REQ-DEV-10
+TEST(Supervision, SimScheduleStartDoesNotHoldSupervision) {
+  const std::string tag = "schedule_held";
+  const auto ready = TempPath(tag + "_ready");
+  const auto events = TempPath(tag + "_events");
+  const auto release = TempPath(tag + "_release");
+  for (const auto* path : {&ready, &events, &release}) ::remove(path->c_str());
+  testing::SteppedClock clock;
+  clock.Freeze();
+  auto options =
+      BaseOptions(tag, "sim_gateway = \"//example/sim_gateway:node\"\n");
+  options.simulation = true;
+  options.remote = "127.0.0.1";
+  options.start_sim_gateway = true;
+  options.max_restarts = 0;
+  options.duration_s = 3600;
+  options.heartbeat_periods = 1'000'000;
+  options.heartbeat_startup_grace_ms = 3'600'000;
+  options.construction_timeout = 1h;
+  options.supervision_clock = clock.clock();
+  UseHealthyRegisteringNodes(options, tag);
+  options.binary_overrides["//talOS/bridge:hardware_node"] =
+      HeldBridge(tag, ready, events, release);
+  options.binary_overrides["//example/sim_gateway:node"] =
+      WriteStub(tag + "_gateway",
+                "exec " + RunfileBinary("TALOS_DELIVERY_LOSS_NODE") +
+                    " sim_gateway //example/sim_gateway:node 0,0,0,0,run --log "
+                    "/dev/null \"$@\"\n",
+                "sim_gateway");
+  const std::string start_file = options.output_dir + "/" +
+                                 std::to_string(options.session_id) + "/" +
+                                 std::string{kSimScheduleStartFile};
+  const std::string temporary = start_file + ".tmp";
+  options.session_segments_created = [temporary] {
+    ::mkfifo(temporary.c_str(), 0600);
+  };
+  std::atomic<bool> entered{false};
+  options.session_file_job = [&entered](SessionFileJob kind,
+                                        const std::function<void()>& run) {
+    if (kind == SessionFileJob::kScheduleStart) entered = true;
+    run();
+  };
+
+  testing::SupervisionPasses passes;
+  bool held = false;
+  bool passes_ran = false;
+  bool stop_reached = false;
+  bool written = false;
+  std::string stamp;
+  std::jthread driver{[&](const std::stop_token& stop) {
+    const testing::SteppedClock::ReleaseOnExit release_clock{clock};
+    held = WaitFor(stop, [&] { return entered.load(); });
+    if (held) {
+      const uint64_t after = passes.Started() + 2;
+      passes_ran = WaitFor(stop, [&] {
+        SupervisionWakeup::Wake();
+        return passes.Started() >= after;
+      });
+      ::kill(::getpid(), SIGTERM);
+      stop_reached = WaitFor(stop, [&] { return BridgeSignaled(events); });
+    }
+    // Lets the write go on, whatever the launcher did above.
+    const int reader =
+        ::open(temporary.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (reader >= 0) {
+      (void)WaitFor(stop, [&] {  // the stamp is judged below
+        char buffer[64];
+        for (ssize_t size; (size = ::read(reader, buffer, sizeof buffer)) > 0;)
+          stamp.append(buffer, static_cast<std::size_t>(size));
+        return stamp.ends_with('\n');
+      });
+      ::close(reader);
+    }
+    written =
+        WaitFor(stop, [&] { return std::filesystem::exists(start_file); });
+    if (!held) ::kill(::getpid(), SIGTERM);
+    std::ofstream{release}.close();
+  }};
+  RunSession(options);
+  driver.join();
+
+  ASSERT_TRUE(held) << "the schedule start was never written";
+  EXPECT_TRUE(passes_ran)
+      << "no supervision pass while the schedule start's write was held";
+  EXPECT_TRUE(stop_reached)
+      << "the stop did not reach hardware_node while the write was held";
+  EXPECT_TRUE(written) << start_file << " was not written once read";
+  ASSERT_TRUE(stamp.ends_with('\n')) << "stamp: " << stamp;
+  stamp.pop_back();
+  EXPECT_TRUE(!stamp.empty() &&
+              std::all_of(stamp.begin(), stamp.end(),
+                          [](char c) { return c >= '0' && c <= '9'; }))
+      << stamp;
+  std::filesystem::remove_all(options.output_dir);
+  for (const auto* path : {&ready, &events, &release}) ::remove(path->c_str());
+}
+
+// The hourly lock refresh finds session.lock removed and must lock the file
+// the path names again: its flock does not return (a lock daemon or network
+// server that stopped answering; the flock seam holds it). A stop that arrives
+// meanwhile reaches hardware_node all the same. When the flock returns, the
+// retake is recorded in the live manifest.
+// REQ-OPS-07, REQ-OPS-06, REQ-OPS-11
+TEST(Supervision, LockRefreshDoesNotHoldTheStop) {
+  const std::string tag = "lock_held";
+  const auto ready = TempPath(tag + "_ready");
+  const auto events = TempPath(tag + "_events");
+  const auto release = TempPath(tag + "_release");
+  const auto runs = TempPath(tag + "_runs");
+  for (const auto* path : {&ready, &events, &release, &runs})
+    ::remove(path->c_str());
+  testing::SteppedClock clock;
+  const SupervisionTime start = clock.Freeze();
+  auto options = BaseOptions(tag);
+  options.max_restarts = 0;
+  options.duration_s = 1'000'000;
+  options.heartbeat_periods = 1'000'000;
+  options.heartbeat_startup_grace_ms = 1'000'000'000;
+  options.construction_timeout = 1000h;
+  options.supervision_clock = clock.clock();
+  options.binary_overrides["//talOS/bridge:hardware_node"] =
+      HeldBridge(tag, ready, events, release);
+  for (const std::string name : {"alpha", "beta"}) {
+    options.binary_overrides["//example/" + name + ":node"] =
+        WriteStub(tag + "_" + name, TrappedRun(runs, kLoopUntilStopped), name);
+  }
+  // Once armed, a flock waits at the gate until the test opens it.
+  struct Gate {
+    std::mutex mutex;
+    std::condition_variable opened;
+    bool armed{false};
+    bool reached{false};
+    bool open{false};
+  };
+  auto gate = std::make_shared<Gate>();
+  options.lock_session_directory = [gate](int fd, int operation) {
+    {
+      std::unique_lock lock{gate->mutex};
+      if (gate->armed) {
+        gate->reached = true;
+        gate->opened.wait(lock, [&gate] { return gate->open; });
+      }
+    }
+    return ::flock(fd, operation);
+  };
+  const auto with_gate = [&gate](const auto& change) {
+    const std::lock_guard lock{gate->mutex};
+    change(*gate);
+  };
+  const std::string dir =
+      options.output_dir + "/" + std::to_string(options.session_id);
+  const std::string lock = dir + "/" + std::string{kSessionDirectoryLockFile};
+  const std::string live = dir + "/manifest.json";
+
+  bool started = false;
+  bool held = false;
+  bool stop_reached = false;
+  bool recorded = false;
+  std::jthread driver{[&](const std::stop_token& stop) {
+    const testing::SteppedClock::ReleaseOnExit release_clock{clock};
+    started = WaitFor(stop, [&] {
+      return ReadLines(ready).size() == 1 && ReadLines(runs).size() == 2;
+    });
+    if (started) {
+      with_gate([](Gate& g) { g.armed = true; });
+      ::unlink(lock.c_str());
+      clock.HoldAt(start + kLockFileRefresh);
+      held = WaitFor(stop, [&] {
+        bool reached = false;
+        with_gate([&reached](Gate& g) { reached = g.reached; });
+        return reached;
+      });
+    }
+    if (held) {
+      ::kill(::getpid(), SIGTERM);
+      stop_reached = WaitFor(stop, [&] { return BridgeSignaled(events); });
+    }
+    with_gate([](Gate& g) {
+      g.open = true;
+      g.opened.notify_all();
+    });
+    recorded =
+        held && WaitFor(stop, [&] {
+          return ReadFile(live).find("\"directory_lock_retaken\": true") !=
+                 std::string::npos;
+        });
+    if (!held) ::kill(::getpid(), SIGTERM);
+    std::ofstream{release}.close();
+  }};
+  RunSession(options);
+  driver.join();
+
+  ASSERT_TRUE(started) << "not every member started";
+  ASSERT_TRUE(held) << "the refresh never locked " << lock << " again";
+  EXPECT_TRUE(stop_reached) << "the stop waited for the lock refresh's flock";
+  EXPECT_TRUE(recorded)
+      << "the retake did not reach the live manifest once the flock returned";
+  std::filesystem::remove_all(options.output_dir);
+  for (const auto* path : {&ready, &events, &release, &runs})
+    ::remove(path->c_str());
+}
+
+// The session file thread starts before any member: a host that refuses it a
+// thread (EAGAIN) refuses the launch with no member started, and the session
+// ends through its final manifest with exit status 1. Started after the
+// members, the exception would leave RunSession with every member running,
+// and their guardians would kill every group at once as the launcher exits:
+// no bridge-first stop, no final manifest.
+// REQ-OPS-07, REQ-OPS-06
+TEST(Supervision, AFileThreadTheHostRefusesStartsNoMember) {
+  const std::string tag = "file_thread_refused";
+  const auto runs = TempPath(tag + "_runs");
+  ::remove(runs.c_str());
+  auto options = BaseOptions(tag);
+  options.max_restarts = 0;
+  for (const std::string name : {"hardware_node", "alpha", "beta"}) {
+    const std::string target = name == "hardware_node"
+                                   ? "//talOS/bridge:hardware_node"
+                                   : "//example/" + name + ":node";
+    options.binary_overrides[target] =
+        WriteStub(tag + "_" + name, RecordLogArgThen(runs, "exit 0\n"), name);
+  }
+  options.start_session_file_thread = [](SessionFileWorker&) {
+    throw std::system_error{EAGAIN, std::generic_category(),
+                            "cannot create the session file thread"};
+  };
+  int status = -1;
+  try {
+    status = RunSession(options);
+  } catch (const std::exception& e) {
+    ADD_FAILURE() << "the refused thread left RunSession: " << e.what();
+    options.output_dir += "/" + std::to_string(options.session_id);
+  }
+  EXPECT_EQ(status, 1);
+  EXPECT_TRUE(ReadLines(runs).empty()) << "a member ran: " << ReadFile(runs);
+  const std::string manifest = ReadFile(options.output_dir + "/manifest.json");
+  EXPECT_NE(manifest.find("\"final_version\": true"), std::string::npos)
+      << manifest;
+  for (const std::string name : {"hardware_node", "alpha", "beta"})
+    EXPECT_TRUE(ManifestRuns(manifest, name).empty()) << name;
+  std::filesystem::remove_all(options.output_dir);
+  ::remove(runs.c_str());
+}
+
+// The session end's drain of the file thread can take its whole 1 s
+// (kSessionFileDrain) when a job does not return, here the lock refresh, held
+// by the seam for the whole session. The end then beats at once, so the work
+// after the drain gets a whole WATCHDOG_USEC (3 s, the unit's WatchdogSec)
+// rather than what the drain left of it. Judged where that work writes: at
+// the end's first durable manifest sync after the drain, the last WATCHDOG=1
+// must be younger than half the drain (without the beat, the whole drain has
+// passed since the last one). Silence is counted only from 5 ms waits that
+// timed out, so never more than the real gap, and every datagram already sent
+// is read before it is judged.
+// REQ-OPS-07
+TEST(Supervision, SessionEndBeatsOnceTheFileThreadDrainEnds) {
+  const testing::SocketDir socket_dir;
+  const std::string path = socket_dir.Path("notify");
+  const int socket = ::socket(AF_UNIX, SOCK_DGRAM, 0);
+  ASSERT_GE(socket, 0);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+  ASSERT_EQ(::bind(socket, reinterpret_cast<const sockaddr*>(&address),
+                   static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
+                                          path.size() + 1)),
+            0);
+  constexpr int kHalfDrainMs = static_cast<int>(kSessionFileDrain.count()) / 2;
+  const std::string tag = "drain_beat";
+  auto options = BaseOptions(tag);
+  options.max_restarts = 0;
+  options.heartbeat_startup_grace_ms = 60'000;
+  for (const std::string name : {"hardware_node", "alpha", "beta"}) {
+    const std::string target = name == "hardware_node"
+                                   ? "//talOS/bridge:hardware_node"
+                                   : "//example/" + name + ":node";
+    options.binary_overrides[target] =
+        WriteStub(tag + "_" + name, kRunUntilStopped, name);
+  }
+  // Shared with the held refresh, which the file thread may still be leaving
+  // when this test returns.
+  struct Shared {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool refresh_held{false};
+    bool session_over{false};
+    int quiet_ms{0};  // since the last WATCHDOG=1 read
+    bool armed{false};
+    std::optional<int> quiet_at_sync_ms;
+    // Reads every datagram already sent, with `mutex` held, so no beat sent
+    // before a judgement is missed by it.
+    void Read(int socket) {
+      char buffer[64];
+      for (ssize_t size;
+           (size = ::recv(socket, buffer, sizeof(buffer), MSG_DONTWAIT)) > 0;) {
+        if (std::string_view{buffer, static_cast<std::size_t>(size)} ==
+            "WATCHDOG=1")
+          quiet_ms = 0;
+      }
+    }
+  };
+  const auto shared = std::make_shared<Shared>();
+  options.session_file_job = [shared](SessionFileJob kind,
+                                      const std::function<void()>& run) {
+    if (kind != SessionFileJob::kLockRefresh) {
+      run();
+      return;
+    }
+    std::unique_lock lock{shared->mutex};
+    shared->refresh_held = true;
+    shared->changed.notify_all();
+    shared->changed.wait(lock, [&] { return shared->session_over; });
+  };
+  const auto session_thread = std::this_thread::get_id();
+  options.sync_file = [shared, session_thread, socket](int fd) {
+    {
+      const std::lock_guard lock{shared->mutex};
+      if (shared->armed && !shared->quiet_at_sync_ms &&
+          std::this_thread::get_id() == session_thread) {
+        shared->Read(socket);
+        shared->quiet_at_sync_ms = shared->quiet_ms;
+      }
+    }
+    return process::DurableSync(fd);
+  };
+  std::atomic<bool> receiving{true};
+  std::jthread receiver{[&] {
+    while (receiving.load()) {
+      pollfd ready{socket, POLLIN, 0};
+      const bool timed_out = ::poll(&ready, 1, 5) == 0;
+      const std::lock_guard lock{shared->mutex};
+      if (timed_out) shared->quiet_ms += 5;
+      shared->Read(socket);
+    }
+  }};
+  bool stopped = false;
+  std::jthread driver{[&] {
+    std::unique_lock lock{shared->mutex};
+    if (shared->changed.wait_for(lock, std::chrono::seconds{kHangSeconds},
+                                 [&] { return shared->refresh_held; })) {
+      shared->armed = true;
+      stopped = true;
+    }
+    lock.unlock();
+    ::kill(::getpid(), SIGTERM);
+  }};
+  ::setenv("NOTIFY_SOCKET", path.c_str(), 1);
+  ::setenv("WATCHDOG_USEC", "3000000", 1);
+  const int status = RunSession(options);
+  ::unsetenv("NOTIFY_SOCKET");
+  ::unsetenv("WATCHDOG_USEC");
+  driver.join();
+  receiving = false;
+  receiver.join();
+  std::optional<int> quiet_at_sync_ms;
+  {
+    const std::lock_guard lock{shared->mutex};
+    shared->session_over = true;
+    quiet_at_sync_ms = shared->quiet_at_sync_ms;
+  }
+  shared->changed.notify_all();
+  EXPECT_EQ(status, 0);
+  ASSERT_TRUE(stopped) << "the lock refresh never ran";
+  ASSERT_TRUE(quiet_at_sync_ms.has_value())
+      << "the end made no durable manifest write";
+  EXPECT_LT(*quiet_at_sync_ms, kHalfDrainMs)
+      << "the end's durable manifest write began " << *quiet_at_sync_ms
+      << " ms after the last WATCHDOG=1: the drain did not end with one";
+  ::close(socket);
+  ::unlink(path.c_str());
+  std::filesystem::remove_all(options.output_dir);
+}
+
+// A restart's trim still in its call when the session end's drain gives up
+// may go on deleting the member's earlier runs' files, and creating their
+// markers, after the end looked for markers and while it sums the logs. The
+// end therefore marks that member log_capped itself, says so, and does not
+// read the earlier runs' logs (a file deleted under the summary would read as
+// damage, recorder_failed). alpha crashes once, so restart 1 posts a trim,
+// which the seam holds for the whole session; the final manifest must say
+// alpha's log was capped and not that its recorder failed.
+// REQ-OPS-07, REQ-OPS-09, REQ-SAFE-29
+TEST(Supervision, AnAbandonedTrimMarksItsMemberCapped) {
+  const std::string tag = "trim_abandoned";
+  const auto attempts = TempPath(tag + "_attempts");
+  ::remove(attempts.c_str());
+  auto options = BaseOptions(tag);
+  options.heartbeat_startup_grace_ms = 60'000;
+  options.binary_overrides["//talOS/bridge:hardware_node"] =
+      WriteStub(tag + "_hardware", kRunUntilStopped, "hardware_node");
+  options.binary_overrides["//example/beta:node"] =
+      WriteStub(tag + "_beta", kRunUntilStopped, "beta");
+  options.binary_overrides["//example/alpha:node"] =
+      WriteStub(tag + "_alpha",
+                std::string{kStopTrap} + "echo run >> '" + attempts +
+                    "'\n"
+                    "[ \"$(wc -l < '" +
+                    attempts + "')\" -eq 1 ] && exit 1\n" +
+                    std::string{kLoopUntilStopped},
+                "alpha");
+  // Shared with the held trim, which the file thread may still be leaving
+  // when this test returns.
+  struct Shared {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool trim_held{false};
+    bool session_over{false};
+  };
+  const auto shared = std::make_shared<Shared>();
+  options.session_file_job = [shared](SessionFileJob kind,
+                                      const std::function<void()>& run) {
+    if (kind != SessionFileJob::kRestartTrim) {
+      run();
+      return;
+    }
+    std::unique_lock lock{shared->mutex};
+    shared->trim_held = true;
+    shared->changed.notify_all();
+    shared->changed.wait(lock, [&] { return shared->session_over; });
+  };
+  bool held = false;
+  std::jthread driver{[&](const std::stop_token& stop) {
+    held = WaitFor(stop, [&] {
+      const std::lock_guard lock{shared->mutex};
+      return shared->trim_held && ReadLines(attempts).size() == 2;
+    });
+    ::kill(::getpid(), SIGTERM);
+  }};
+  RunSession(options);
+  driver.join();
+  {
+    const std::lock_guard lock{shared->mutex};
+    shared->session_over = true;
+  }
+  shared->changed.notify_all();
+
+  ASSERT_TRUE(held) << "restart 1's trim never began";
+  const std::string alpha =
+      ManifestEntry(ReadFile(options.output_dir + "/manifest.json"), "alpha");
+  EXPECT_NE(alpha.find("\"log_capped\": true"), std::string::npos)
+      << "a trim left deleting was not recorded: " << alpha;
+  EXPECT_NE(alpha.find("\"recorder_failed\": false"), std::string::npos)
+      << alpha;
+  const std::string talos_log =
+      ReadFile(options.output_dir + "/" + std::string{kLauncherOutputFile});
+  EXPECT_NE(talos_log.find("alpha: a restart's log trim was still running"),
+            std::string::npos)
+      << talos_log;
+  std::filesystem::remove_all(options.output_dir);
+  ::remove(attempts.c_str());
+}
+
+// Run puts the caller's stop dispositions back only after the session lock
+// is released, so a stop after Run returns finds no session it would leave
+// locked. The lock refresh on the session file thread shares the lock, so
+// RunSession's end must drop the launcher's own reference too: with the
+// Launcher still alive after Run, no descriptor of this process may still
+// hold the lock file.
+// REQ-OPS-02, REQ-OPS-07
+TEST(Supervision, RunReleasesTheSessionLockBeforeItReturns) {
+  const std::string tag = "lock_released";
+  auto options = BaseOptions(tag);
+  options.max_restarts = 0;
+  for (const std::string name : {"alpha", "beta"}) {
+    options.binary_overrides["//example/" + name + ":node"] =
+        WriteStub(tag + "_" + name, "exit 0\n", name);
+  }
+  struct stat lock_file {};
+  bool acquired = false;
+  options.acquire_session_lock = [&](std::string& error, bool* no_room) {
+    auto lock = SessionLock::Acquire(error, no_room);
+    if (lock) acquired = ::stat(lock->path().c_str(), &lock_file) == 0;
+    return lock;
+  };
+  Launcher launcher{options};
+  launcher.Run();
+  options.output_dir += "/" + std::to_string(options.session_id);
+  ASSERT_TRUE(acquired);
+  std::vector<int> holding;
+  for (int fd = 0; fd < 1024; ++fd) {
+    struct stat open_file {};
+    if (::fstat(fd, &open_file) == 0 && open_file.st_dev == lock_file.st_dev &&
+        open_file.st_ino == lock_file.st_ino)
+      holding.push_back(fd);
+  }
+  EXPECT_TRUE(holding.empty())
+      << "the session lock is still open on " << holding.size()
+      << " descriptor(s) after Run returned";
+  std::filesystem::remove_all(options.output_dir);
 }
 
 // FIELD-5 (software part): late ring mlock refusal recorded into a live

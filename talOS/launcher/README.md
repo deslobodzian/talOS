@@ -149,7 +149,10 @@ segment would otherwise stay in shared memory (`/dev/shm` on Linux) until
 reboot, and so would the lock files in the lock directory, except under
 Bazel, whose `TEST_TMPDIR` holds them and is removed with the test.
 Outside a namespace the ordinary names, one set per host that tools and
-hand-run nodes share, are left in place.
+hand-run nodes share, are left in place. In a namespace a topic's creation
+lock file goes with its creator, which removes it once it has created the
+segment or given it up; only a creator killed in between leaves it
+([segment lifetime](../rtms/README.md#segment-lifetime)).
 
 The session owns, creates and unlinks only the topics its probes declared
 (`DescribeGraph`). A run that opens an undeclared topic (a member whose live
@@ -438,7 +441,9 @@ effective local port the bridge listens on (`[robot] local_port`, or
 `--local-port`), so the two always agree. Unless `--sim-gateway-arg` already
 supplies `--schedule-start-file`, the launcher also passes
 `--schedule-start-file <output_dir>/<session_id>/sim_schedule_start` at runtime
-and writes the node-clock timestamp there atomically once the gateway's loop
+and writes the node-clock timestamp there atomically, from the
+[session file thread](#session-file-thread) with the time a pass stamped,
+once the gateway's loop
 and every other running member's loop have started (its live registry row is
 active without `kFlagConstructing` and has reported its realtime outcome or a
 dispatch), observers included: only the Studio bridge never delays it, and a
@@ -961,7 +966,8 @@ A hung loop therefore stops feeding the service watchdog. After
 supervision, until the final manifest is durably written, the session's end
 sends `WATCHDOG=1` at least every half of `WATCHDOG_USEC` from its own thread,
 between bounded steps of its work (before each log file it sums and every
-4096 records, around each of the manifest's two writes,
+4096 records, around each of the manifest's two writes, and at once when the
+[session file thread](#session-file-thread)'s drain ends,
 [session segments and logs](#session-segments-and-logs)): a long session's
 log summary cannot trip the watchdog before the final manifest records its
 totals, and a summary stuck inside one step still stops the pings. That watchdog is
@@ -973,7 +979,11 @@ the guardians, every member. A session run by hand, or under launchd, which
 has no watchdog, has no such bound: its members run until the launcher is
 killed. The loop waits on no
 lock a node can hold: its registry attach is read-only, which
-[takes no lock](../introspection/README.md#the-segment).
+[takes no lock](../introspection/README.md#the-segment). Nor does it wait on
+the disk, but for the exec of a member it spawns: the session files it
+decides on are written by threads it never waits for
+([session files](#session-file-thread)), so a disk that stops answering
+delays no restart, stall kill, stop or `WATCHDOG=1`.
 See [deployment](../../docs/DEPLOYMENT.md) for the generated systemd watchdog
 policy and macOS's launchd limitations.
 
@@ -998,7 +1008,9 @@ handlers write one byte to a self-pipe the loop sleeps on
 (`SupervisionWakeup` in `spawn.h`), on Linux and macOS alike, so a signal
 that lands between a pass's last look and its sleep is not lost, whichever
 thread runs the handler. The sleep adds no thread, takes no lock a node can
-hold and touches no disk. The times it sleeps until:
+hold and touches no disk; a pass's file work goes to the
+[session file thread](#session-file-thread), whose finished jobs wake the
+loop to record what they found. The times it sleeps until:
 
 | Deadline | Decides |
 |---|---|
@@ -1023,6 +1035,46 @@ makes one pass per shortest look interval among its members, 8 a second when
 every timeout is the 500 ms floor, whatever the number of members, since each
 pass looks at every one.
 
+### Session file thread
+
+A pass decides on session files but writes none itself, so a disk, or a
+network log root's lock service, that stops answering holds no restart,
+stall kill, stop or `WATCHDOG=1` (REQ-OPS-07). Two threads write them, each
+with signals blocked: the manifest writer, which the pass hands each
+manifest version ([session segments and logs](#session-segments-and-logs)),
+and the session file thread (`SessionFileWorker`,
+`session_file_worker.h`), below every node's loop
+(`ConfigureBackgroundThread`), which runs the pass's other file jobs. The
+session file thread starts before the first member: a host that refuses it
+a thread refuses the launch (`cannot start the session file thread (...);
+nothing was started`), with no member started, a final manifest and exit
+status 1.
+
+| Job | Posted by |
+|---|---|
+| a restart's log trim (`TrimRunLogs`: the earlier runs' oldest files, `<log>.capped` first) | each restart of a member with an event log |
+| the line naming a capped log, which says whether it stopped or rotates (`CappedLogStopped` reads its directory) | a run's row first showing `kFlagLogCapped` |
+| `sim_schedule_start`, stamped when the job runs | the pass that sees every member's loop started ([simulation gateway](#lightweight-simulation-gateway)) |
+| the lock refresh ([one session per namespace](#one-session-per-namespace)) | its hourly deadline |
+
+A post never waits: it holds the job queue's mutex only to put the job in
+its member's slot, which replaces a job of the same kind and member not yet
+begun (a later trim covers every earlier run), so at most two jobs per member
+and two more are ever pending, whatever the disk does. A job returns what it
+found, a member's `log_capped`, a lock flag, a console line, and the next
+pass records it in the manifest and prints the line. At the session's end
+the jobs left run before the capped logs are looked at, for at most 1 s
+(`kSessionFileDrain`, under half of `WatchdogSec`), the end's `WATCHDOG=1`
+sent before and between them and, whatever the last one's age, once the
+drain ends, so the work after it gets a whole `WATCHDOG_USEC`; a job still
+in its call then is left to the
+thread, which the process exit ends, with a warning naming how many were
+left, and what it finds is dropped. A restart's trim left so may still
+delete its member's earlier runs' files and make their markers: that member
+is recorded `log_capped` (with a line saying why), and the log summary reads
+only its last run's log, so a file deleted under it is not counted as
+damage (`recorder_failed`).
+
 ### Restart latency
 
 Dated measurements of this path are in
@@ -1045,7 +1097,7 @@ a row per kill, and how many totals pass 100 ms and 300 ms:
 | Sub-stage | From → to | What it holds |
 |---|---|---|
 | SIGKILL → reaped | the kill (wall clock) → the killed run's `runs[].end_wall_ns` | the old process's teardown in the kernel (its files closed before any death notice), the launcher's wakeup, `waitpid` and the run's end bookkeeping |
-| reaped → fork | → the new process's start time | the rest of that supervision pass, the restart's log budget and the spawn's pipes |
+| reaped → fork | → the new process's start time | the rest of that supervision pass and the spawn's pipes (the restart's log trim runs on the [session file thread](#session-file-thread), not before the fork) |
 | fork → origin | → the restarted run's event-loop origin (node clock) | the guardian's `fork`, `exec`, dynamic loading and static initialisers, flag parsing |
 | fork → spawn returned | → the new run's `runs[].start_wall_ns` | the launcher's wait for the exec and for the group guardian to close its inherited descriptors; it overlaps fork → origin, since the node does not wait for its guardian, and is not part of the sum |
 
@@ -1427,7 +1479,8 @@ and moves on, and that thread writes the newest one (skipping versions
 superseded while it was busy). A reader therefore sees a version shortly
 after the change it records, not before. A killed launcher leaves its last
 written version (`end_wall_ns = 0` means no normal shutdown). The session's
-end, after supervision, writes and syncs two versions itself: one with
+end, after supervision and the [session file thread](#session-file-thread)'s
+last jobs, writes and syncs two versions itself: one with
 `end_wall_ns` and every capped log's `log_capped` before the log summary
 reads any log, then, after it, the final one (`final_version: true`) with
 each node's `record_count` and the gaps and damage the summary found. A
@@ -1498,12 +1551,27 @@ prefix, and the log keeps about two records' worth of time (a 20 KB prefix
 with 100 B records at 100 Hz keeps about 20 ms). No window is passed
 (segments end on bytes only) when the floors do not fit or no member's rate
 is known. Time-ended segments are smaller, never more numerous: a log still
-holds at most n segment files of at most share / n bytes. Restarts share their member's remaining budget, but never
-get less than half of its share: to make that room the launcher deletes the
-earlier runs' oldest log files (never the newest file of the run that just
-ended) and marks those runs `log_capped`. A restarted run gets the same
-window; with less than its member's share, its segments may end on bytes
-first. Older sessions are retained within
+holds at most n segment files of at most share / n bytes. Each restart gets
+half of its member's share (`RestartLogCap`), whatever the earlier runs left,
+so the restart need not read the disk to know it: what a run wrote is known
+only from its files (no registry row or launcher count carries a log's
+bytes), and reading them before a restart's fork would put the disk back on
+the supervision loop. The cost is a run restarted after a short one: after
+an early crash that wrote a tenth of the share, a restarted run that needs
+eight tenths gets half and rotates away its oldest records while the rest
+of the share stays unused (with the earlier runs' sizes read, it got nine
+tenths). To keep every run within
+the share, the [session file thread](#session-file-thread) deletes the
+earlier runs' oldest log files until they hold at most the other half
+(never the newest file of the run that just ended), creating each shortened
+run's `<log>.capped` before its first deletion, so a crash between the two
+leaves the run marked, and marks those runs `log_capped` in the manifest,
+which replay refuses on as it does on the marker: on a disk too full for the
+marker the file is deleted all the same, and `log_capped` alone records
+it. The new run starts without
+waiting for that, and its earlier runs can hold more than half the share
+until it is done. A restarted run gets the same window; with less than its
+member's share, its segments may end on bytes first. Older sessions are retained within
 the other half, every file in them counted (event logs, output logs, camera
 frames, metadata), except the protected matches below.
 
@@ -1549,7 +1617,7 @@ so no launch writes into a directory being removed. A
 `.talos-removing-<session_id>` directory a removal cut short goes at the
 next launch's retention; if a concurrent sweep removes the tree first
 (`ENOENT`), both `remove_idle` and the leftover sweep treat it cleanly as
-removed without reporting an error (`launcher_retention_test.cc`). The supervision loop touches its `session.lock`
+removed without reporting an error (`launcher_retention_test.cc`). The session touches its `session.lock`
 hourly, with the session lock (one `futimens` on the held descriptor, which
 writes and syncs nothing itself), and with it the session's files a launch
 writes once and may leave for days (`manifest.json` in a quiet session,
@@ -1560,10 +1628,14 @@ days (macOS's after 3, systemd-tmpfiles' after 10) never deletes them under a
 long session in the default `/tmp/talos_logs`. A member's `<name>.log`, a
 finished run's event log and `talos.log` are not touched: a cleaner can still
 delete one that has been quiet that long. The touches, and the `fstat` and
-`lstat` that check the lock file, run one after another on the supervision
-thread; on a network log root each is a call to the server, which a dead
-server blocks for as long as the mount retries it (without end on a hard
-mount), and with it supervision and the watchdog's ping. If the path stops naming the
+`lstat` that check the lock file, run one after another on the
+[session file thread](#session-file-thread); on a network log root each is a
+call to the server, which a dead server blocks for as long as the mount
+retries it (without end on a hard mount), and with it that thread, so no
+later refresh, trim or line runs, while supervision and the watchdog's ping
+go on. A refused launch serving its refusal page
+([`--serve-refusal`](#refusal-visibility---serve-refusal)) refreshes on its
+own loop, which such a call holds, ping included. If the path stops naming the
 locked file (removed by hand, or by a cleaner before a refresh), retention
 could take the directory from then on; the next refresh locks the file the
 path names (creating it, never the directory), says so once on stderr, and
@@ -1591,9 +1663,9 @@ from then on. Until that refresh it is not: once the daemon answers again, a
 retention from another namespace whose probe now locks can take the unheld lock
 and remove the running session, a window of up to one refresh period (an hour).
 The retry is a `flock` on the
-supervision thread, against a lock service that has just failed: on a
+session file thread, against a lock service that has just failed: on a
 network filesystem (a hard-mounted NFS root) that call can block through its
-RPC retries, and with it supervision and the service watchdog's ping, so the
+RPC retries, and with it every later job of that thread, so the
 log root should be on a local disk. Whether a log root supports advisory locks,
 takes none, or has an unavailable lock service (`ENOLCK`) is decided once by
 retention, and once by the session directory's creation, by a shared lock of
@@ -1707,6 +1779,9 @@ Before spawning nodes, phase two calls `CreateSessionSegments` (`describe_graph.
 which creates every declared topic as a session-owned RTMS segment with its
 schema name, schema hash, alignment, and slots. Nodes only attach. When the
 session ends, the launcher destroys its queues and unlinks all session segments.
+A topic the session cannot create refuses the launch with the RTMS error
+naming it; the cases and their wording are in
+[segment lifetime](../rtms/README.md#segment-lifetime).
 
 `log_dump` reads embedded topic descriptors and decodes recorded payloads
 without the original robot build. Log format details live in

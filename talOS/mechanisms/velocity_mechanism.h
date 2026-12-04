@@ -28,14 +28,15 @@
 // a request whose tick ended without update() is dropped. Call set_goal() only
 // with a live talos::Target. spin_down_rps2 limits how fast a *live* goal
 // winds down; losing the goal is neutral at once, and the first goal after a
-// tick that drove nothing, or more than two node periods after the last
-// driving tick (a stalled node, which the bridge's owner timeout may have
-// sent neutral), winds down from the measured velocity if that
-// sample is finite and at most ReadinessAgeBound old at the tick (its
+// tick that drove nothing, more than two node periods after the last driving
+// tick (a stalled node), or an advance of HardwareLink::output_interruptions()
+// (a gateway neutral or owner timeout) winds down from the measured velocity
+// if that sample is finite and at most ReadinessAgeBound old at the tick (its
 // Motor::velocity_age plus HardwareLink::age); otherwise that tick drives
-// nothing (neutral) and the next tries again. After such a gap the tick
-// steps one node period's worth toward the goal from the measured velocity,
-// so a node whose ticks are persistently that far apart still winds down.
+// nothing (neutral) and the next tries again. After such a gap or interruption
+// the tick steps one node period's worth toward the goal from the measured
+// velocity, so a node whose ticks are persistently that far apart still winds
+// down.
 
 #include <cstdint>
 #include <optional>
@@ -77,15 +78,16 @@ class VelocityMechanism {
   // at_speed_entry_rps of the clamped goal; kept while within the exit band,
   // max(at_speed_entry_rps, at_speed_exit_frac * |goal|); lost when the
   // error leaves it, the clamped goal changes by more than
-  // kTargetEpsilonRps, the goal stops, or a driving tick comes more than two
-  // node periods after the last (a stalled node), which counts as the first
-  // entry tick again. A tick
-  // counts only on a recent velocity sample: Motor::velocity_age(), read
-  // from its State and so known without the bridge's clock mapping, at most
-  // ReadinessAgeBound (four status periods). Any other sample, an unknown age
-  // included, loses at_speed and restarts the entry count, so a velocity
-  // frozen by a CAN gap, which the gateway keeps valid up to
-  // command_timeout_us, does not hold it.
+  // kTargetEpsilonRps, the goal stops, a driving tick comes more than two
+  // node periods after the last (a stalled node), or
+  // HardwareLink::output_interruptions() advances (a gateway neutral or owner
+  // timeout), which counts as the first entry tick again. A tick
+  // counts only on a recent velocity sample at this tick:
+  // Motor::velocity_age() plus HardwareLink::age() (known without the bridge's
+  // clock mapping) at most ReadinessAgeBound (four status periods). Any other
+  // sample, an unknown age included, loses at_speed and restarts the entry
+  // count, so a velocity frozen by a CAN or link gap, which the gateway keeps
+  // valid up to command_timeout_us, does not hold it.
   bool at_speed() const { return phase_ == VelocityPhase::kAtSpeed; }
   bool driving() const { return driving_; }
   bool connected() const { return connected_; }
@@ -100,9 +102,8 @@ class VelocityMechanism {
   control::VelocityState state() const;
 
  private:
-  void readiness(double requested_rps, bool after_gap);
+  void readiness(double requested_rps, bool after_gap_or_interruption);
   bool velocity_recent() const;
-  bool ramp_start_recent() const;
 
   Node* node_;
   std::string label_;  // "VelocityMechanism '<name>'", for errors
@@ -140,6 +141,7 @@ class VelocityMechanism {
   int entry_ticks_{0};
   double last_commanded_rps_{0};
   std::optional<Time> last_drive_;  // when the last driving tick ran
+  std::uint64_t last_drive_interruptions_{0};
 };
 
 }  // namespace talos::mechanisms

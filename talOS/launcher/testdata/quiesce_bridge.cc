@@ -1,6 +1,6 @@
 // A hardware_node stub that claims a registry row under the launcher's
 // --session-id so supervision_test can exercise two-phase shutdown with
-// kFlagQuiesced (REQ-OPS-20, REQ-OPS-06).
+// kFlagQuiesced (REQ-OPS-06).
 //
 // quiesce_bridge <mode> <ready_file> <events_file> <release_file>
 //                <launcher args...>

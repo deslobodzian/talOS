@@ -49,6 +49,7 @@ cc_library(
         "//talOS/hardware",
         "//talOS/hardware:boot_history",
         "//talOS/hardware:bridge_messages",
+        "//talOS/hardware:merge",
         "//talOS/introspection:names",
         "//talOS/node:access",
     ],

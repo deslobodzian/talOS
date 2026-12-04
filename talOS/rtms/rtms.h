@@ -142,7 +142,9 @@ struct RTMSOptions {
   // This queue creates the segment for a session and is the only one that
   // removes it (the launcher; see "Segment lifetime" below). It replaces the
   // segment the name held, as that segment's claimant when it is a
-  // standalone one, and its destructor unlinks the segment.
+  // standalone one, holding the name's creation lock from its first look at
+  // the name to its segment's publication, and its destructor unlinks the
+  // segment.
   bool session_owner{false};
 };
 
@@ -251,8 +253,13 @@ static_assert(MAX_READERS <= 64, "Writer::waiters has one bit per slot");
 // tests) the first queue to open a name creates the segment and the last
 // one to close it unlinks it; a segment whose last holder was killed stays
 // until a launcher session replaces it, someone unlinks it, or the machine
-// restarts, and is reused meanwhile. The last holder marks the segment
-// closing and claims its unlink in one step (kLifetimeClaimantMask). Among
+// restarts, and is reused meanwhile. A queue that creates the segment holds
+// the name's creation lock (ShmNameLock, talOS/memory/lock_file.h) from its
+// exclusive create until the header's magic is published, or until it has
+// unlinked the object it created when it fails before then, so that unlink
+// removes only its own object; an attach takes no lock. The last holder marks
+// the segment closing and claims its unlink in one step
+// (kLifetimeClaimantMask). Among
 // processes of one build, a queue that opens the name meanwhile waits for
 // that unlink while the claimant lives, however long it is descheduled
 // (failing after about a second in all, a bound for a stopped claimant), and
@@ -267,7 +274,12 @@ static_assert(MAX_READERS <= 64, "Writer::waiters has one bit per slot");
 // claimant: it waits for a live claimant to unlink it as an opener does
 // (throwing after the same wait), and otherwise claims it, from no claimant,
 // a dead one or the queues still attached, and unlinks it; those queues keep
-// their mapping of the unlinked segment until they close.
+// their mapping of the unlinked segment until they close. A session owner
+// holds the name's creation lock from its first look at the name until its
+// segment is published, so the object it unlinks outright (one that
+// published no header of this build, or a previous session's) is the one it
+// looked at, and it refuses a name it cannot open or map rather than unlink
+// it.
 class RTMSQueue {
  public:
   RTMSQueue(std::string_view path, std::size_t message_size,
@@ -305,8 +317,8 @@ class RTMSQueue {
   // (WakeOutcome::FAILED: no descriptor left, a permission refused, an
   // unexpected errno). Process-local; the first is also logged to stderr
   // with the topic and the error. Safe to read from any thread while the
-  // writer publishes (a node's registry reporter sums it from its reporting
-  // thread).
+  // writer publishes: the event loop and the bridge sum it over their
+  // senders into the wake loss of their registry row.
   std::uint64_t wake_failures() const {
     return wake_failures_.load(std::memory_order_relaxed);
   }
@@ -373,6 +385,26 @@ class RTMSQueue {
   // holds (from its count, or from no claimant or a dead one), just before
   // it unlinks it.
   static void (*on_session_claimed_)(std::uint64_t segment_id);
+  // Test-only hook, like on_reclaim_wait_: invoked by open() once it has
+  // created the segment's object, before it initializes the header, while it
+  // holds the name's creation lock; a test blocks in it or throws from it (a
+  // creator that fails after creating the name).
+  static void (*on_segment_created_)();
+  // Test-only hook, like on_reclaim_wait_: invoked by open() before each
+  // wait for a name's creation lock that another holder has.
+  static void (*on_name_lock_wait_)();
+  // Test-only hook, like on_reclaim_wait_: invoked by UnlinkOutright() with
+  // the name, just before its shm_unlink.
+  static void (*on_outright_unlink_)(const char* name);
+  // The one place open() unlinks a name without checking which segment it
+  // holds: a failed creator's object (through abandon_creation), and the
+  // object a session owner looked at and replaces (one of no build's format,
+  // or a previous session's). Each caller holds the name's creation lock.
+  static void UnlinkOutright(const char* name) noexcept;
+  // Test-only seam, like claimant_wait_attempts_: how many times a session
+  // owner waits for a name's creation lock another holder has before it
+  // gives up. kNameLockWaitAttempts (lock_file.h) in production.
+  static int name_lock_wait_attempts_;
   // Test-only seam, like the hooks above (lowered only by tests, through
   // RegistrationPeer): how many times one open(), a standalone opener's or a
   // session owner's, waits for live claimants before it gives up.
@@ -386,6 +418,8 @@ class RTMSQueue {
   // claim of the slot by another queue of this process, with the same word,
   // does not revive it.
   bool holds_reader(std::uint64_t reader_id) {
+    // A forked child's copy holds nothing: the slot is its parent's.
+    if (!opened_here()) return false;
     const std::uint64_t word =
         header_->readers[reader_id].state.load(std::memory_order_acquire);
     if (word != 0 && word == registered_[reader_id]) return true;
@@ -393,11 +427,14 @@ class RTMSQueue {
     return false;
   }
 
-  // A session owner's first step: makes the name free for the session's
-  // segment, unlinking what it holds; a standalone segment only as its
-  // claimant, after waiting for a live one to unlink it. Throws when a live
-  // claimant does not within the wait.
-  void replace_for_session();
+  // A session owner's first step, under `lock`, the name's creation lock:
+  // makes the name free for the session's segment, unlinking what it holds;
+  // a standalone segment only as its claimant, after waiting for a live one
+  // to unlink it (`lock` released during each wait and retaken). Throws when
+  // a live claimant does not within the wait, when the lock is not retaken
+  // within its wait, and for an object it cannot open or map, which it
+  // leaves.
+  void replace_for_session(talos::memory::ShmNameLock& lock);
   // Maps the segment (creating it when absent), initializes or validates the
   // header, and joins its lifetime. Retries while a closing segment's live
   // claimant unlinks it, and claims and unlinks one whose claimant died.
@@ -451,6 +488,12 @@ class RTMSQueue {
   SharedMemoryPtr ptr_;
   bool counted_{false};  // this queue holds one count of header_->lifetime
   std::uint64_t owner_process_{0};  // process word that opened this attachment
+  // The process's fork generation (rtms.cc ForkGeneration) when this
+  // attachment was opened: a forked child's copy differs, and its writes,
+  // reads and wake arms are refused without a system call.
+  std::uint64_t fork_generation_{0};
+  // Whether this process opened the attachment (not a forked child's copy).
+  bool opened_here() const;
   // The state word register_reader() claimed each reader slot with, 0 for a
   // slot this queue does not hold.
   std::array<std::uint64_t, MAX_READERS> registered_{};

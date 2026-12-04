@@ -1910,6 +1910,48 @@ node = "//py:extra"
                std::invalid_argument);
 }
 
+// An include takes the whole robot whichever form either file lists its
+// subsystems in: a base of [subsystems.<name>] tables keeps them under a
+// file that adds [[subsystems]] entries, and a name both files define is
+// refused, naming both, since neither form says which one wins.
+// REQ-CONTRACT-46
+TEST_F(ManifestTest, IncludeKeepsBaseSubsystemTablesUnderAManifest) {
+  Write("subsystems/probe.toml",
+        "[subsystem]\nname = \"probe\"\n[motors.spin]\ncan_id = 2\n");
+  Write("subsystems/arm.toml",
+        "[subsystem]\nname = \"arm\"\n[motors.other]\ncan_id = 3\n");
+  Write("robot.toml",
+        "[subsystems.arm]\nnode = \"//robot/arm:node\"\n"
+        "[subsystems.arm.motors.lift]\ncan_id = 1\n");
+  Write("robot_bench.toml",
+        "include = \"robot.toml\"\n[[subsystems]]\nname = \"probe\"\n"
+        "path = \"subsystems/probe.toml\"\n");
+  const auto cfg = ParseRobotConfig((dir_ / "robot_bench.toml").string());
+  const auto* arm = cfg.GetSubsystemTable("arm");
+  ASSERT_NE(arm, nullptr) << "the base's [subsystems.arm] was dropped";
+  EXPECT_EQ((*arm)["node"].value_or(std::string{}), "//robot/arm:node");
+  EXPECT_NE(cfg.GetSubsystemTable("probe"), nullptr);
+  std::vector<std::string> motors;
+  for (const auto& motor : cfg.hardware.motors) {
+    motors.emplace_back(motor.name.str());
+  }
+  EXPECT_NE(std::find(motors.begin(), motors.end(), "lift"), motors.end());
+  EXPECT_NE(std::find(motors.begin(), motors.end(), "spin"), motors.end());
+
+  Write("robot_clash.toml",
+        "include = \"robot.toml\"\n[[subsystems]]\nname = \"arm\"\n"
+        "path = \"subsystems/arm.toml\"\n");
+  try {
+    ParseRobotConfig((dir_ / "robot_clash.toml").string());
+    ADD_FAILURE() << "a subsystem defined in both forms was accepted";
+  } catch (const std::invalid_argument& error) {
+    const std::string what = error.what();
+    EXPECT_NE(what.find("arm"), std::string::npos) << what;
+    EXPECT_NE(what.find("robot_clash.toml"), std::string::npos) << what;
+    EXPECT_NE(what.find("robot.toml"), std::string::npos) << what;
+  }
+}
+
 // `[robot] simulation_only` reaches the config through an
 // include like any [robot] key, and an including file may set it true over a
 // deployable base. Once a file sets it true, a file including that one

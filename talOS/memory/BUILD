@@ -11,7 +11,19 @@ cc_library(
         "//talOS:__subpackages__",
         "//tools:__pkg__",
     ],
-    deps = [":residency"],
+    deps = [
+        ":lock_file",
+        ":residency",
+    ],
+)
+
+# Lock files beside a shared-memory namespace: each name's creation lock
+# (ShmNameLock), and the helpers the registry's and the launcher's session
+# lock use (through //talOS/introspection:lock_file).
+cc_library(
+    name = "lock_file",
+    hdrs = ["lock_file.h"],
+    visibility = ["//talOS:__subpackages__"],
 )
 
 # Prefaulting and locking memory a realtime loop touches; SharedMemoryPtr
@@ -28,6 +40,7 @@ cc_test(
     size = "small",
     srcs = ["shared_memory_test.cc"],
     deps = [
+        ":lock_file",
         ":residency",
         ":shared_memory",
         "@googletest//:gtest",

@@ -33,6 +33,7 @@
 #include "talOS/launcher/roster.h"
 #include "talOS/launcher/service_notifier.h"
 #include "talOS/launcher/session.h"
+#include "talOS/launcher/session_file_worker.h"
 #include "talOS/launcher/session_lock.h"
 #include "talOS/launcher/session_retention.h"
 #include "talOS/launcher/spawn.h"
@@ -76,13 +77,37 @@ std::string_view RunEndReason(std::string_view kill_reason, bool stopping,
 // one. Reads the log's directory.
 bool CappedLogStopped(const std::string& log_path);
 
+// The byte cap of a member's restarted run: half of the member's share
+// `share` of the session budget, whatever its earlier runs used, so a restart
+// knows it without reading the disk (only the runs' files say what they
+// wrote) and a run restarted after one that used the whole share still
+// records the match's tail. A run restarted after a short one gets less than
+// the share left (README "Session segments and logs"). Never 0, which the
+// writer reads as unbounded.
+inline constexpr uint64_t RestartLogCap(uint64_t share) {
+  return share / 2 > 0 ? share / 2 : 1;
+}
+
+// Makes room for a restarted run capped at `cap` within `share`: deletes the
+// oldest files (whole segments, oldest run first) of `run_logs`, the member's
+// earlier runs, until they total at most `share - cap`, never the newest file
+// of the last run. Each run it shortens gets its `<log>.capped` marker
+// (event::log::CappedMarkerPath) before its first file is deleted, so a crash
+// between the two leaves the run marked; a marker the full disk has no room
+// for does not keep the file. Returns whether it deleted a file, which the
+// launcher records as the member's `log_capped`, marker or not. Reads and
+// writes the session directory, so the session file thread runs it
+// (SessionFileJob::kRestartTrim).
+bool TrimRunLogs(const std::vector<std::string>& run_logs, uint64_t share,
+                 uint64_t cap);
+
 // The signal a stopping session sends every running member's group, once.
 inline constexpr int kStopSignal = SIGINT;
 
 // How long a stopping session gives `hardware_node` after its kStopSignal to
 // quiesce (exit or set introspect::kFlagQuiesced) before SIGKILLing it and
 // waiting for reap before signaling the remaining members (two-phase shutdown,
-// REQ-OPS-20). A quiesced bridge still flushing its `.tlog` shares
+// REQ-OPS-06). A quiesced bridge still flushing its `.tlog` shares
 // kStopTimeout with the remaining members.
 inline constexpr std::chrono::milliseconds kBridgeStopTimeout{500};
 
@@ -108,7 +133,7 @@ inline constexpr std::chrono::milliseconds kSimScheduleStartPoll{20};
 // wakes immediately if the bridge exits).
 inline constexpr std::chrono::milliseconds kBridgeQuiescePoll{5};
 
-// Two-phase shutdown state inside Launcher::Supervise (REQ-OPS-20).
+// Two-phase shutdown state inside Launcher::Supervise (REQ-OPS-06).
 enum class SupervisionStopPhase { kNone, kBridge, kAllSignaled };
 
 // The timed deadlines a single pass of Launcher::Supervise considers when
@@ -309,7 +334,7 @@ class Launcher {
     std::vector<std::string> args;
     std::size_t log_arg{0};  // Index of the --log value in args; 0 for none.
     // Bytes all of this member's runs may log together (its share of the
-    // session budget); a restart gets what earlier runs left.
+    // session budget); a restart gets half of it (RestartLogCap).
     uint64_t log_budget{0};
     // Its restarts across runs: backoff, rolling budget, quarantine.
     RestartSchedule restart;
@@ -410,24 +435,30 @@ class Launcher {
   void SpawnFailed(NodeProcessInfo& proc, NodeLaunch& launch,
                    SupervisionTime now, const std::string& error);
 
-  // The byte cap for a member's next run: what its earlier runs left of its
-  // share `budget`, but never less than half of it, so a run restarted after
-  // one that used the whole share still records the match's tail. To make
-  // that room it deletes the earlier runs' oldest files (whole segments,
-  // oldest run first), never the newest file of the last run, and marks each
-  // run it shortened capped (`<log>.capped`, `log_capped`).
-  static uint64_t RestartLogBudget(NodeProcessInfo& proc, uint64_t budget);
+  // Hands `job` to the session file thread (SessionFileWorker::Post), which
+  // replaces a pending job of the same kind and member; never waits. Its
+  // result reaches the manifest and the console through ApplySessionFiles.
+  void PostSessionFile(SessionFileJob kind, std::size_t member,
+                       SessionFileWorker::Job job);
+
+  // Records what the session file thread's finished jobs found (Take): its
+  // lines on stdout and stderr, a member's log_capped, the lock flags in
+  // `manifest` and session_manifest_. Returns whether the manifest changed.
+  bool ApplySessionFiles(SessionManifest& manifest,
+                         std::vector<NodeProcessInfo>& procs);
 
   // Observer reader on the bridge's declared `/hw/status` topic, opened after
   // session segments are created and destroyed before they are unlinked so
   // Supervise checks `protocol_version_id` once per bridge run.
   struct BridgeStatusObserver;
 
-  // Starts `proc`'s pending run: restart `restart_count + 1` into a fresh
-  // event log or, when no run has spawned yet, the first. The attempt counts
-  // against the rolling budget whether or not it spawns.
-  void Restart(NodeProcessInfo& proc, NodeLaunch& launch, SupervisionTime now,
-               BridgeStatusObserver* status_observer);
+  // Starts `proc`, roster member `member`'s, pending run: restart
+  // `restart_count + 1` into a fresh event log capped at RestartLogCap or,
+  // when no run has spawned yet, the first. A restart posts its earlier
+  // runs' trim (TrimRunLogs) and spawns without waiting for it. The attempt
+  // counts against the rolling budget whether or not it spawns.
+  void Restart(std::size_t member, NodeProcessInfo& proc, NodeLaunch& launch,
+               SupervisionTime now, BridgeStatusObserver* status_observer);
 
   // Checks the bridge's live `/hw/status` `protocol_version_id` once per
   // bridge run, warning once to stderr + talos.log when it differs from
@@ -450,15 +481,16 @@ class Launcher {
   // which also makes the member recorder_failed (NodeProcessInfo::
   // RecordLogGap); or reached its byte share (kFlagLogCapped): it either
   // stopped there too or deletes its oldest records as it records on, which
-  // the line says (CappedLogStopped). Reported once per member and kind (a
-  // gap once per run's log), and recorded as the member's recorder_failed,
+  // the line says (CappedLogStopped, which reads the log's directory, so the
+  // session file thread writes that line). Reported once per member and kind
+  // (a gap once per run's log), and recorded as the member's recorder_failed,
   // log_gap or log_capped while the node still runs -- in the live manifest
   // Studio reads, and so in the final one, where a run killed during a gap
   // leaves no GAP record to find. Called by each supervision pass that reads
-  // the run's row, and once more when the run is reaped, from the row it
-  // left. Returns whether `proc` changed.
-  static bool NoteRecording(NodeProcessInfo& proc, NodeLaunch& launch,
-                            uint32_t flags);
+  // the run's row of `proc`, roster member `member`, and once more when the
+  // run is reaped, from the row it left. Returns whether `proc` changed.
+  bool NoteRecording(std::size_t member, NodeProcessInfo& proc,
+                     NodeLaunch& launch, uint32_t flags);
 
   // Compares a run's published endpoints with its member's probe. The graph
   // lint checked only what the probe declared (Node::describing() must not
@@ -507,7 +539,7 @@ class Launcher {
   // stopped past the startup grace, judged at the times the supervision
   // clock reads around that row read (RunLiveness::Watch). Returns whether
   // `proc` changed.
-  bool WatchRun(NodeProcessInfo& proc, NodeLaunch& launch,
+  bool WatchRun(std::size_t member, NodeProcessInfo& proc, NodeLaunch& launch,
                 const introspect::RegistryMapping* registry,
                 BridgeStatusObserver* status_observer);
 
@@ -528,15 +560,17 @@ class Launcher {
   SessionManifest session_manifest_;
   // Set by Run from --max-restarts or the config, and the window.
   RestartLimits restart_limits_{};
-  // Held by Run for the session, refreshed by Supervise; null without one.
-  const SessionLock* session_lock_{nullptr};
+  // Held by Run for the session, refreshed by Supervise through the session
+  // file thread (which shares it, so a refresh still in its call when the
+  // session ends finds it alive); null without one.
+  std::shared_ptr<const SessionLock> session_lock_;
   // The new session directory's lock (CreateSessionDirectory), held until
   // Run returns, so no launch's retention, in any shared-memory namespace,
   // removes the directory while this launch writes it; refreshed by
-  // Supervise with the session lock. Declared before the output and manifest
-  // writers so exception unwinding destroys them while the directory stays
-  // locked.
-  std::optional<SessionDirectoryLock> session_directory_;
+  // Supervise with the session lock, and shared with the session file thread
+  // as it is. Declared before the output and manifest writers so exception
+  // unwinding destroys them while the directory stays locked.
+  std::shared_ptr<SessionDirectoryLock> session_directory_;
   // The launcher's stdout and stderr while Run runs; empty otherwise.
   std::optional<LauncherOutput> launcher_output_;
   // Drains every member's output for the session (Run), echoing through
@@ -545,6 +579,10 @@ class Launcher {
   // Declared after session_directory_ and launcher_output_ so its background
   // thread stops and joins before either is destroyed on exception unwind.
   std::unique_ptr<ManifestWriter> manifest_writer_;  // PersistManifest
+  // The session's file jobs, off the supervision thread (PostSessionFile):
+  // made for Supervise, drained at the session's end (kSessionFileDrain).
+  // Its jobs share what they touch, so one left in its call outlives it.
+  std::unique_ptr<SessionFileWorker> session_files_;
   // A critical member's first run's live endpoints differed from its probe
   // and --allow-graph-errors was not given (CheckEndpoints): Supervise stops
   // the session and Run returns 1.

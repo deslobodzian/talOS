@@ -581,15 +581,22 @@ least every half of the unit's watchdog interval (1.5 s) and, while nodes
 run, at least every quarter of their shortest heartbeat timeout (125 ms at
 its 500 ms floor;
 [supervision passes](../talOS/launcher/README.md#supervision-passes)).
-Once supervision ends, the session's end (a durable manifest recording the
+Once supervision ends, the session's end (the session file thread's last
+jobs, for at most 1 s; a durable manifest recording the
 end, then summing every run's log, then the final manifest's durable write)
-sends `WATCHDOG=1` at least every 1.5 s between its bounded steps (each log
-file, every 4096 records, each manifest write), so a long session's logs do
-not trip the watchdog before the final manifest records their totals, while
-a summary stuck inside one step still does.
+sends `WATCHDOG=1` at least every 1.5 s between its bounded steps (each file
+job, each log file, every 4096 records, each manifest write), and once more
+as the file thread's drain ends, so the durable manifest after it has the
+whole 3 s rather than what the drain left; a long session's logs do not
+trip the watchdog before the final manifest records their totals, while a
+summary stuck inside one step still does.
 With `WatchdogSec=3`, systemd treats three seconds without a
 notification as a hung launcher and restarts it, leaving ample scheduling
-headroom: the loop never waits for a disk sync. A stalled loop cannot be
+headroom: the loop makes no file call but a spawn's, whose wait for the
+exec it shares with every restart (manifest versions, log trims, the lock
+refresh and the simulator's start file are written by threads it never
+waits for;
+[session file thread](../talOS/launcher/README.md#session-file-thread)). A stalled loop cannot be
 masked by an independent watchdog thread. `Restart=always` starts a fresh
 session after either a watchdog failure or a launcher exit, however often:
 `StartLimitIntervalSec=0` lifts systemd's start-rate limit (five starts in ten
