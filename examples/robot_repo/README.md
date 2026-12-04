@@ -32,7 +32,7 @@ this fixture means saying there whether a robot repository gets the file.
 
 ```sh
 cd examples/robot_repo
-bazel test //...                       # graph test, node tests, sim smoke, Studio, bundle install, pin, trace and talos_checks (session_report, rio_gradlew_test, tomlplusplus_compile_check)
+bazel test //...                       # graph test, node tests, sim smoke, Studio, bundle install, pin, trace and talos_checks (session_report_test, rio_gradlew_test, tomlplusplus_compile_check)
 bazel build //:robot_bundle            # the deployable bundle (--config=release records the revision)
 bazel run //:sim -- --duration-s 10    # the robot against the simulator
 bazel run //:sim -- --start-studio-bridge   # with Studio (below)
@@ -241,7 +241,7 @@ empty because git sends no lines when nothing is being pushed). Git's stdin
 pipe must reach `--hook` unchanged: any wrapper that drains or drops stdin
 before `--hook` passes silently. It fails (exit 1), printing
 `<commit> <file>: <what>`, on each checked commit that adds, changes or
-removes `commissioned`, a `can_id` or `bus`, an `include`, or a
+removes `commissioned`, a `can_id` or `bus`, an `include`, `[subsystem] defaults`, or a
 `[[subsystems]]` `path` or `defaults` in a config or a file one points at,
 unless that commit carries the trailer `Commissioned-By: <name>` of the person
 who made it at the robot
@@ -309,6 +309,6 @@ every time (`external`); it runs no Bazel.
 Nothing is copied for talOS's patched toml++: talOS fetches it as its own
 patched archive. talOS's OpenCV patch is a `single_version_override`, which
 applies only in talOS's own workspace, so a repository that depends on talOS
-builds OpenCV unpatched; it differs only under `--config=tsan`. Its MuJoCo
-patch is one too, so a dependent builds MuJoCo unpatched, which differs only
+builds OpenCV unpatched; it differs only under `--config=tsan`. Its three MuJoCo
+patches are in one too, so a dependent builds MuJoCo unpatched, which differs only
 under `--config=asan` ([docs/INSTALL.md](../../docs/INSTALL.md)).

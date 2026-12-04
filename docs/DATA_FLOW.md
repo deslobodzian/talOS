@@ -219,11 +219,12 @@ current, supply current and device temperature use signed little-endian int16
 in 0.1 A / 0.1 °C units, rounded to nearest (ties away from zero), saturated
 to [-3276.8, 3276.7]; `hardware::Encode` sends a non-finite one as 0, the
 motor still valid (`hardware::ReplaceNonFinite`, `gateway.h`).
-Two Python tests decode these layouts inline and change with them:
+Three Python tests decode these layouts inline and change with them:
 `tools/test_rio_in_the_loop.py` (frame header, State, Command, the Driver
-Station payload's sample time, mode generation, boot id and flags) and
+Station payload's sample time, mode generation, boot id and flags),
 `talOS/simulation/sim_gateway_test.py` (State counts and digital inputs, the
-Driver Station payload).
+Driver Station payload), and `talOS/simulation/mujoco/mujoco_gateway_test.py`
+(frame header magic and frame type).
 
 ### Actual bench robot
 

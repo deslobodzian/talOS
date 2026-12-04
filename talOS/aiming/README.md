@@ -3,7 +3,7 @@
 Shooter aiming maths as a library: where to point, how fast to spin, and
 whether to fire, for a robot standing still or moving. No node, no topics,
 no clock: a node feeds it a pose and publishes the results. No node uses it
-yet (TODO.md AIM-1). It serves REQ-DEV-16 to REQ-DEV-19. `//talOS/aiming`, include
+yet ([FEATURES.md](../../FEATURES.md)). It serves REQ-DEV-16 to REQ-DEV-19. `//talOS/aiming`, include
 `talOS/aiming/target_solver.h` and `talOS/aiming/readiness.h`.
 
 | Piece | Header | What it does |
@@ -106,8 +106,9 @@ the standing shot at the **virtual target** `V = T - v_e t` with
 ```
 V_0 = T
 k = 1, 2, ...:  aim at V_{k-1} -> s_k, phi_k, e_k;  t_k = tof(s_k)
-                stop when |t_k - t_{k-1}| <= time_of_flight_tolerance_s (k >= 2)
                 V_k = T - v_e(e_k) t_k
+                stop when k >= 2, |t_k - t_{k-1}| <= time_of_flight_tolerance_s,
+                and |V_k - V_{k-1}| <= kVirtualTargetTolerance_m (1e-4 m)
 ```
 
 for at most `max_iteration_count` iterations (default 20, tolerance 1 ms).

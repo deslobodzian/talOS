@@ -144,7 +144,9 @@ across calls. This is not coverage-guided fuzzing.
 
 Tests loading native libraries into an uninstrumented Python process via ctypes
 carry `no_asan` and `no_tsan`, with the reason beside each BUILD tag.
-`talOS/launcher` session tests that time fork-heavy launches carry
+18 fork-heavy or session-launching tests across 6 packages (`talOS/launcher`,
+`talOS/build`, `bench/main_processor/simulation`, `talOS/mechanisms`,
+`talOS/simulation`, and `tools`) carry
 `no_macos_sanitizer`: under macOS ASan/TSan one `fork()` costs about 30/375 ms,
 so their windows cannot hold. The nightly macOS sanitizer legs filter that tag (locally, add
 `--test_tag_filters=-no_asan,-no_macos_sanitizer` or the `tsan` equivalent);
@@ -194,6 +196,12 @@ Third-party patches in `third_party/` that sanitizer runs depend on:
   regression cases for empty/missing-scan inputs, marker lengths < 2, truncated DHT
   segments, and directory paths, plus a multi-component `RST` decode check; intact
   photographs are decoded in `//talOS/vision/apriltag:cpu_apriltag_backend_test`.
+- `third_party/uws_security_and_ub.patch`: fixes three null-pointer UBs in
+  uWebSockets v20.51.0 (Safari 15 upgrade `memset` without
+  `Sec-WebSocket-Extensions`, `>= 16 KiB` `formatMessage` `memcpy`, and
+  `BackPressure::append` on partial drain) caught by UBSan under
+  `--config=asan`, plus RFC 9110/9112 header and chunk-hex hardening. Applied
+  to `uWebSockets` via `http_archive` in `MODULE.bazel`.
 
 The three MuJoCo patches are, like OpenCV's, a root-only
 `single_version_override`: a repository that depends on talOS builds MuJoCo

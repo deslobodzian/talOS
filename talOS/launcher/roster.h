@@ -255,7 +255,9 @@ inline constexpr std::string_view kSimGatewayName = "sim_gateway";
 inline constexpr std::string_view kStudioBridgeName = "studio_bridge";
 // File in the session directory where the launcher writes the node-clock
 // timestamp (decimal nanoseconds) that starts sim_gateway's schedules once
-// every non-observer member's loop has started (PrepareLaunch, Supervise).
+// `sim_gateway` and every other running or restarting non-quarantined member
+// except `studio_bridge` (observers included) have started their loops
+// (PrepareLaunch, Supervise).
 inline constexpr std::string_view kSimScheduleStartFile = "sim_schedule_start";
 
 // Resolves a node target to an executable path: an override (bundle manifest

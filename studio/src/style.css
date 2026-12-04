@@ -14,7 +14,7 @@
  *   6. Page tabs
  *   7. Workspace layout (splits, panels, chrome)
  *   8. Shared primitives (stat list, chips, badges, tables, toolbar, empty)
- *   9. Channel picker (shared)
+ *   9. Overlays and shared row primitives
  *  10. Timeline footer
  *  11. Responsive
  *
@@ -895,7 +895,9 @@ th.sortable i {
   font-size: 10px;
   color: var(--text-3);
 }
-/* --- 9f. Channel names (plot, subsystems) --- */
+/* --- 9. Overlays and shared row primitives -------------------------------- */
+
+/* Channel names (plot, subsystems). */
 
 .channel-name {
   overflow: hidden;
@@ -908,7 +910,7 @@ th.sortable i {
   display: block;
 }
 
-/* --- 9g. Command palette & shortcuts overlay ------------------------------ */
+/* Command palette & shortcuts overlay. */
 
 .palette-backdrop {
   position: fixed;

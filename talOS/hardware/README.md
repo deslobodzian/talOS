@@ -1329,7 +1329,7 @@ Build without deploying:
 ```sh
 cd controller_processor/rio
 ./gradlew buildRio -Pcompanion=<ipv4>
-./gradlew phoenixTest   # desktop tests: PhoenixBackend sim, ConfigStore, SimDriverStation, RioLog, CompanionLink, LoopWatchdog, LoopConsole, SocketRetry, LoopSchedule, CanBusHealth, DriverStationReader, RobotSafety; and rioBuildStampTest
+./gradlew phoenixTest   # desktop tests: PhoenixBackend sim, ConfigStore, ConfigPersister, SimDriverStation, RioLog, CompanionLink, LoopWatchdog, LoopConsole, SocketRetry, LoopSchedule, CanBusHealth, CanBusSampler, DriverStationReader, RobotSafety, PinRule; and rioBuildStampTest
 ```
 
 WPILib desktop simulation (`./gradlew simulateNative`) runs the same gateway
@@ -1642,7 +1642,8 @@ leaves config/output states intact. `SetGyro`/`SetChassisYawRate` override only
 the reported gyro until configuration or controller restart, without
 teleporting the robot or changing its module-derived ground motion.
 
-Only `sim_gateway --physics` publishes truth on `/sim/state`
+`sim_gateway --physics` and the MuJoCo gateway (`//talOS/simulation/mujoco:sim_gateway`,
+which runs with physics enabled) publish truth on `/sim/state`
 (`geometry.OdometrySample`) each hardware tick. It uses the main-processor node
 clock, blue-alliance field coordinates (x downfield, y left, yaw CCW+), and
 field-frame velocity. Its default start pose is `2,2,0`; the backend's default

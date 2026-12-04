@@ -275,7 +275,7 @@ TEST(DriverStationReader, ALoopReadIsOneWholeRefreshAndNeverWaitsForOne) {
 // torn or mixed snapshot on this host. It cannot catch a memory-ordering
 // error: on the x86-64 test host a relaxed exchange compiles like an
 // acquire-release one. Ordering is covered only by a thread sanitizer run or
-// an ARM host (TODO.md BENCH-3).
+// an ARM host.
 // REQ-RT-24
 TEST(DriverStationReader, ReadsDuringConstantRefreshesSeeOnlyWholeRefreshes) {
   constexpr int kRefreshes = 10'000;

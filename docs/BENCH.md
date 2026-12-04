@@ -142,7 +142,7 @@ binds `0.0.0.0` (the launcher emits a `--describe-only` warning on non-loopback
 targets), so a socket reopened while the Ethernet cable is out would send from
 Wi-Fi (`10.0.0.25`), which the RIO ignores, and keep that source after the
 cable returns until the session is restarted (seen on
-[2026-11-17](BENCH_RESULTS.md#2026-11-17), TODO.md RT-27). Pinned or not, turn the
+[2026-11-17](BENCH_RESULTS.md#2026-11-17), TODO.md BENCH-8). Pinned or not, turn the
 Mini's Wi-Fi off for an enabled session so no route flap interferes, and check
 that `route -n get 10.0.0.72` names `interface: en0`.
 
@@ -484,7 +484,7 @@ rps): about 21 rps at 2 V, where button 3 levels as button 2 does; a raised
   55 ms (the 50 ms owner timeout, then the next gateway tick); `kill -CONT`
   and release. Hold button 3 and disable: `NeutralOut` at once. Record the
   stop times.
-- [ ] What the motor does at exactly 0 A (TODO.md DEVICES-12). As a further
+- [ ] What the motor does at exactly 0 A (TODO.md DEVICES-5). As a further
   local change set button 3's binding to `torque_current_a = 0.0`. Spin the
   rotor with the axis (voltage), then hold button 3 with the axis still
   deflected (the button wins): Tuner X control mode `TorqueCurrentFOC` at
@@ -995,7 +995,7 @@ operation](#boot-operation)). The interrupted session's manifest is
 unfinished and its logs end at their last sync: keep it as it is. The cold
 boot to the first accepted request without a person needs the boot service
 on the robot network's addresses, which on the Mini also needs FileVault
-off (TODO.md DEPLOY-8).
+off (TODO.md FIELD-5).
 
 ### Reading a trial
 
@@ -1178,7 +1178,7 @@ Record each step, dated, in [BENCH_RESULTS.md](BENCH_RESULTS.md).
 The boot service runs `run.sh --serve-refusal` (passing no `--remote` override), so it uses
 `robot_bench.toml`'s robot-network address (`10.56.87.2`) and cannot reach
 this bench's RoboRIO ([bench network](#bench-network)); on the Mini it also
-needs FileVault off (TODO.md DEPLOY-8). These checks run on the robot
+needs FileVault off (TODO.md FIELD-5). These checks run on the robot
 network's addresses, with the bundle installed under the default prefix
 (`sudo ./tools/deploy.sh install bazel-bin/bench/main_processor/bench_bundle`)
 and a RoboRIO program built with `-Pcompanion=10.56.87.11` (and deployed with

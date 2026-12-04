@@ -328,22 +328,27 @@ CAN id in `1..62` and a home switch with the lowest unused DIO channel in
 `0..30` (a pin an MXP PWM output holds counts as used), both explicitly marked as placeholders. The rest of its homing
 setup is placeholder too: `max_rot = 0.001` confines every target to within
 0.001 rotations of the switch until you set the measured travel, and
-`homing_v = -0.5` (with `homing_timeout_us`, 3 s by default) needs its
+`homing_v = -0.5` (with `homing_timeout_us`, generated as 3 s in the template) needs its
 direction checked before the first enable. The generator appends the
 subsystem name and path to `robot.toml` and regenerates that config's
 manifest plus manifests of configs that include it. In simulation the robot
 runs `robot_sim.toml`, the simulation-only config, which includes
-`robot.toml`, which never reads it back; the generator's `Next:` prints it
-(or, once it exists, the block to append to it), its manifest command and
-the launcher command that runs it. The wrist moves there only with that
+`robot.toml`, which never reads it back; when `BUILD` can be updated, the
+generator creates `robot_sim.toml`, `robot_sim_manifest.bzl`,
+`sim_manifest_sync_test`, and `sim_graph_test` automatically, retargets
+`talos_sim(name = "sim")` to `robot_sim.toml`, and `Next:` prints the block to
+append to `robot_sim.toml` plus the `bazel run //:sim -- --duration-s ...`
+command that runs it (falling back to printing `robot_sim.toml`, its manifest
+command, and a `@talos//talOS/launcher` command only when `BUILD` cannot be
+edited). The wrist moves there only with that
 block: on a robot with no other binding, a teleop binding on button 3 (`position_rot = 1.0`), a
 `[targets]` override for an autonomous policy with no writer, a simulated
-travel (`max_rot`), a simulated home switch on `wrist_home` that closes just
+travel (`max_rot`, `home_margin_rot`), a simulated home switch on `wrist_home` that closes just
 below where the motor starts (`sim_motor`, `sim_closed_at_rot`; see
 [the hardware README](../../talOS/hardware/README.md)), so homing drives to
 it, and simulated `slot0` gains.
 `subsystems/wrist.toml` keeps its binding commented and its gains zero, so
-none of these values reaches the robot. `Next:`'s launcher command holds
+none of these values reaches the robot. `Next:`'s simulation command holds
 button 3 from second 3 to second 6.
 
 The Python variant puts `wrist.py` and `node_test.py` in the same package,

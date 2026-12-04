@@ -230,9 +230,11 @@ whether or not it asked. It is bits 5 to 12 of `flags` (`kFlagRealtimeMask`):
 the loop tier plus one (0 until the node reports, which a reader sees as
 unreported, never as a grant), whether it asked, and the `process::kStep*`
 steps the OS refused. `RealtimeOf(flags)` and `NodeSnapshot::realtime()`
-decode it to a `process::RealtimeOutcome`, whose `grant()` is `full`,
-`partial` (only a memory step refused), `refused` (the scheduling policy
-refused: the loop runs at timeshare) or `not_requested`. Like the event log
+decode it to a `process::RealtimeOutcome`, whose `grant()` returns a
+`process::RealtimeGrant` (`kFull`, `kPartial` — only a memory step refused —
+`kRefused` — the scheduling policy refused: the loop runs at timeshare — or
+`kNotRequested`; `process::GrantName` formats them as `"full"`, `"partial"`,
+`"refused"`, and `"not_requested"`). Like the event log
 flags, these are bits every earlier writer left clear and every earlier reader
 ignores, so the layout and version are unchanged. A ring whose lock is refused
 after the loop starts sets `memory::LateLockRefused()` and is recorded in the
@@ -435,16 +437,18 @@ Naming rules and whole-graph linting live in [NAMING.md](../NAMING.md).
 bazel test //talOS/introspection/...
 ```
 
-`registry_test` uses forked children stopped at startup-only injection hooks,
-then SIGKILLed before the initialization or ACTIVE commit. `waitpid(WUNTRACED)`
-synchronizes the kill without sleeps. The tests verify initialization recovery,
-all 32 slots remaining usable after an abandoned claim, and eight concurrent
-processes holding distinct registrations across the entire registry. A
-SIGKILLed claimant's row is freed by the next claim, before its heartbeat ages
-out; on Linux, where the test may create one, a claimant running as pid 1 of
-its own pid namespace keeps its row through that claim; and `PrepareRegistry`
-gives the segment and lock file their modes under a restrictive umask and
-refuses a segment it cannot open read-write.
+`registry_process_test` (integration lane) uses forked children stopped at
+startup-only injection hooks, then SIGKILLed before the initialization or
+ACTIVE commit. `waitpid(WUNTRACED)` synchronizes the kill without sleeps. It
+verifies initialization recovery, all 32 slots remaining usable after an
+abandoned claim, and eight concurrent processes holding distinct registrations
+across the entire registry; a SIGKILLed claimant's row is freed by the next
+claim, before its heartbeat ages out, and on Linux, where the test may create
+one, a claimant running as pid 1 of its own pid namespace keeps its row
+through that claim. `registry_test` covers single-process registration,
+`PrepareRegistry` (file modes under a restrictive umask and refusing a segment
+it cannot open read-write), and snapshot/flag decoding; `registry_real_clock_test`
+covers real-clock `Reporter` timing.
 
 `:registry` is the segment and both ends of it, and depends only on
 `//talOS/events:events_core`, `:names`, `:lock_file`,

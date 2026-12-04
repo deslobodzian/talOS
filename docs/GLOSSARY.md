@@ -53,7 +53,7 @@ in `robot.toml` and a subsystem file. Its name is the node name.
 [names of nodes](../talOS/NAMING.md#nodes).
 
 **Topic.** A named shared-memory slot holding the latest message of one fixed
-size. Names are `/owner/role[/qualifier]`.
+size. Names are `/owner/role[/qualifier[/qualifier]]`.
 [Topics and messages](../ARCHITECTURE.md#topics-and-messages),
 [names of topics](../talOS/NAMING.md#topics).
 

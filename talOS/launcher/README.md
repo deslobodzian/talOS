@@ -203,7 +203,7 @@ whole session, its reason in the manifest's `studio_bridge_left_out`
 runs beside the others but does not hold the roster: one still running 1 s
 (`kStudioProbeGrace`) after every other member's first probe has returned is
 killed and counts as not answering (`no answer within 1000 ms of the other
-members' probes`), and it is never described a second time with the graph.
+members' probes; the probe was killed`), and it is never described a second time with the graph.
 When the launcher cannot make the pipe or thread that probe needs, the bridge
 is not probed at all and counts as not answering (`not probed (pipe: ...)`).
 `--describe-timeout-ms MS` sets the per-binary deadline. A binary that cannot
@@ -1070,7 +1070,8 @@ It runs the session on loopback ports it picks (the launcher passes them to
 the simulator it starts) under its own
 `TALOS_SHM_NAMESPACE`,
 kills `--node` (required: a critical node that sends its
-`/hw/request/<node>`) `--kills` times (default 10), spaced
+`/hw/request/<node>`) `--kills` times (default 10), after waiting `--settle-s`
+seconds (default 3.0) for the session to stabilize, spaced
 500 ms past `--restart-window-ms` (default 1500), and removes the session and
 its segments afterwards (`--keep` keeps the directory). The session lives in
 `TMPDIR`, which selects the disk (a tmpfs `/tmp` is not one). `--disk-load N`
@@ -1221,7 +1222,7 @@ ended (when it is written: [session segments and logs](#session-segments-and-log
   summary; absent in a manifest written before the field.
 - per node, `name`, `target` (its Bazel label), `binary_path` (the
   executable started), `log_path` (its first run's event log; empty for the
-  launcher's simulation gateway, which writes none), `log_paths`,
+  launcher's simulation gateway and Studio bridge, which write none), `log_paths`,
   `record_count`, `restart_count` ([restarts](#restarts)), `pid`,
   `exit_code`, `exit_signal` (its last run's, [restarts](#restarts)),
   `quarantined` and `retry_at_monotonic_ns` ([restarts](#restarts)),
@@ -1386,6 +1387,7 @@ header:
 
 | Library | Files | Holds |
 |---|---|---|
+| `:console_line` | `console_line.h` | single-write launcher console line formatting |
 | `:session` | `session.h`, `session_lock.h`, `file_digest.h` | manifest.json and run history, atomic writes, the session lock and session directory lock |
 | `:session_retention` | `session_retention.h` | session classification and what retention reads of a recorded session |
 | `:log_budget` | `log_budget.h` | each member's share of the session's event-log budget |
@@ -1657,10 +1659,10 @@ decode, cannot be classified. The verdict is cached in the session's
 the session's event log bytes change or this build's log format, `Packet`
 size, Driver Station codec sizes or hardware protocol differs. A session
 recorded under a hardware protocol other than this build's (its bridge's
-version, else its manifest's) is `unknown` without its Driver Station
-packets being read
-([which logs a build can read](#which-logs-a-build-can-read)). A session's
-logs are therefore read once while that file can be written.
+version, else its manifest's) returns `unknown` without reading Driver Station
+packets or writing `session_class`
+([which logs a build can read](#which-logs-a-build-can-read)). Any other
+session's logs are therefore read once while that file can be written.
 
 A directory named
 by a session id that holds nothing, or only what a launch writes before it
@@ -1747,7 +1749,8 @@ A damaged log does not stop the dump: its intact records are merged (the
 reader skips a damaged record or a tail with no intact record, as a power loss
 can leave; see [log format](../events/README.md#log-format)), and once it ends
 `log_dump` prints `warning: damaged log <path>: <what was skipped, with byte
-offsets>` on stderr, which `session_report` reads.
+offsets>` (or `warning: skipping <path>: ...` for an incomplete log header) on
+stderr, which `session_report` reads.
 
 A log gap, the records an event-log writer dropped and capture resumed after
 (a GAP record; [log format](../events/README.md#log-format)), is a record of
@@ -2237,8 +2240,8 @@ naming `period_us`, and `state_p99_bound_ms` null; without
 and the manifest shows a finished session (`end_wall_ns` nonzero) with no
 recording node (non-empty `log_path`) `quarantined`, `recorder_failed`,
 `log_capped` or `log_gap`, and no log gap (above); host processes without
-an event log (`studio_bridge`, `sim_gateway`) are not acceptance evidence and are exempt, with no log
-`log_dump` reports damaged (above), each named with its file and byte offsets,
+an event log (`studio_bridge`, `sim_gateway`) are not acceptance evidence and are exempt, with no manifest-listed event log missing on disk (`<node>: missing log <name>`), with no log
+`log_dump` reports damaged or skipped (above), each named with its file and byte offsets,
 and with every bridge and control loop holding its full realtime grant. Off
 `--sim` a `partial`, `refused` or `not_requested` outcome fails; under `--sim`
 only a loop that asked (`TALOS_REALTIME=1`) and was refused a step does.
