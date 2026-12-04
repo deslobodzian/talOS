@@ -5201,12 +5201,11 @@ TEST(Gateway, OneSendFailureLongAfterARecoveryRestoresAtOnce) {
   }
 }
 
-// A send-failed motor whose restore ended at R, with no driving send of it
-// out since, fails its next driving send at R + 2 s
-// (kRepeatSendFailureWindowUs) less one 5 ms tick or at exactly R + 2 s. The
-// window is half-open: the first is a repeat failure, whose restore waits
-// out its backoff (250 ms after the failure, not on the next tick); the
-// second is outside it, a first failure, restored on the next tick.
+// A send-failed motor whose restore ended at R fails its next driving send at
+// R + 2 s (kRepeatRestoreWindowUs) less one 5 ms tick or at exactly R + 2 s.
+// The window is half-open: the first is a repeat failure, whose restore waits
+// out its backoff (250 ms after the failure, not on the next tick); the second
+// is outside it, a first failure, restored on the next tick.
 // REQ-SAFE-23: a device-local apply failure neutralizes only its motor chain
 TEST(Gateway, RepeatSendFailureWindowEndsExactlyAtItsLength) {
   for (const bool inside : {true, false}) {
@@ -5256,18 +5255,19 @@ TEST(Gateway, RepeatSendFailureWindowEndsExactlyAtItsLength) {
   }
 }
 
-// A send failure after a driving send of the motor went out is a first
-// failure, restored on the next tick, however recently its last restore
-// ended. So a motor whose driving sends alternate between failing and going
-// out never backs off: each failure (1 ms, then every 20 ms) is isolated,
-// restored on the next tick, masked in the tick that restore ends, and
-// drives once more on the tick after, so a restore starts every fourth tick.
+// A single successful driving send does not reset restore backoff: a motor
+// whose driving sends alternate between failing and succeeding restores at
+// once on its first failure, then backs off exponentially (250 ms, 500 ms,
+// 1 s, capped at 2 s) for each repeat failure inside kRepeatRestoreWindowUs
+// (2 s) of its last restore. Once driving sends stay healthy for the full
+// 2 s window, a subsequent single failure restores at once again.
 // REQ-SAFE-23: a device-local apply failure neutralizes only its motor chain
-TEST(Gateway, ASendFailureAfterADrivingSendWentOutRestoresAtOnce) {
+TEST(Gateway, AlternatingSendFailuresBackOffUntilSustainedHealthyWindow) {
   class AlternatingBackend : public FakeBackend {
    public:
     bool Apply(std::span<const MotorRequest> requests) override {
       const bool ok = FakeBackend::Apply(requests);
+      if (!alternating) return ok;
       for (const auto& r : requests) {
         if (r.id == motor && r.mode != Mode::kNeutral &&
             driving_sends++ % 2 == 0)
@@ -5277,6 +5277,7 @@ TEST(Gateway, ASendFailureAfterADrivingSendWentOutRestoresAtOnce) {
     }
     uint16_t motor{};
     uint64_t driving_sends{};
+    bool alternating{true};
   };
   AlternatingBackend backend;
   const auto config = SwerveConfig(true);
@@ -5284,7 +5285,7 @@ TEST(Gateway, ASendFailureAfterADrivingSendWentOutRestoresAtOnce) {
   Gateway g{config, backend, 1};
   std::vector<uint64_t> starts;
   uint64_t sequence = 0;
-  for (uint64_t now = 1000; now <= 201000; now += 5000) {
+  for (uint64_t now = 1000; now <= 3821000; now += 5000) {
     const auto restores = g.restore_attempt_count();
     g.Tick(now, true);
     if (g.restore_attempt_count() != restores) starts.push_back(now);
@@ -5293,11 +5294,137 @@ TEST(Gateway, ASendFailureAfterADrivingSendWentOutRestoresAtOnce) {
       c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
     ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
   }
-  ASSERT_EQ(starts.size(), 10u);
-  for (std::size_t i = 0; i < starts.size(); ++i)
-    EXPECT_EQ(starts[i], 6000 + 20000 * i) << i;
-  EXPECT_EQ(backend.driving_sends, 21u);
+  // Failure 1 at 1 ms -> restore 1 at 6 ms (ends 11 ms); 16 ms drives OK;
+  // Failure 2 at 21 ms -> +250 ms -> restore 2 at 271 ms (ends 276 ms);
+  // 281 ms drives OK; Failure 3 at 286 ms -> +500 ms -> restore 3 at 786 ms;
+  // 796 ms drives OK; Failure 4 at 801 ms -> +1000 ms -> restore 4 at 1801 ms;
+  // 1811 ms drives OK; Failure 5 at 1816 ms -> +2000 ms -> restore 5 at 3816
+  // (ends 3821 ms).
+  EXPECT_EQ(starts,
+            (std::vector<uint64_t>{6000, 271000, 786000, 1801000, 3816000}));
   EXPECT_FALSE(g.snapshot().flags & kHardwareFault);
+  EXPECT_EQ(g.snapshot().counters.apply_failure_count, 0u);
+
+  // Stop alternating right after restore 5 ended at 3821 ms and drive cleanly
+  // through the 2 s sustained-healthy window; a fresh single failure at
+  // 5821 ms then restores at once on the next tick.
+  backend.alternating = false;
+  uint64_t now = 3826000;
+  for (; now < 5821000; now += 5000) {
+    g.Tick(now, true);
+    auto c = Request(g);
+    for (std::size_t i = 0; i < c.count; ++i)
+      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+    ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+  }
+  ASSERT_EQ(now, 5821000u);
+  g.Tick(now, true);
+  ASSERT_EQ(g.restore_attempt_count(), 5u);
+  ASSERT_TRUE(g.snapshot().motors[0].valid);
+  backend.failing_motors = {backend.motor};
+  {
+    auto c = Request(g);
+    for (std::size_t i = 0; i < c.count; ++i)
+      c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+    ASSERT_TRUE(g.Accept(c, ++sequence, now));
+  }
+  backend.failing_motors.clear();
+  now += 5000;
+  g.Tick(now, true);
+  EXPECT_EQ(g.restore_attempt_count(), 6u);
+  EXPECT_EQ(backend.restoring_ids, std::vector<uint16_t>{backend.motor});
+}
+
+// A device's first reset restores at once, while repeated rapid resets inside
+// kRepeatRestoreWindowUs (2 s) of its last restore back off exponentially
+// (250 ms, 500 ms, 1 s, capped at 2 s) while keeping the device neutral and
+// isolated; resets arriving while waiting out backoff do not bypass or reset
+// the timer, and other healthy devices are unaffected. Once the device stays
+// healthy for the full 2 s window, a subsequent reset restores at once again.
+// REQ-SAFE-24
+TEST(Gateway, RepeatedRapidResetsBackOffAfterImmediateFirstRestore) {
+  // Part 1: motor 0 resets on the first healthy tick after each restore.
+  {
+    FakeBackend backend;
+    const auto config = SwerveConfig(true);
+    const uint16_t a = config.motors[0].id;
+    const uint16_t b = config.motors[1].id;
+    Gateway g{config, backend, 1};
+    std::vector<uint64_t> starts;
+    uint64_t sequence = 0;
+    uint64_t now = 1000;
+    g.Tick(now, true);
+    for (now = 6000; now <= 3901000; now += 5000) {
+      if (g.snapshot().motors[0].valid && now != 16000 && now != 281000 &&
+          now != 796000 && now != 1811000) {
+        // Inject a reset on tick 6 ms (first) and 5 ms after each recovery.
+        if (now == 6000 || now == 21000 || now == 286000 || now == 801000 ||
+            now == 1816000) {
+          backend.resets = {a};
+        }
+      }
+      // Inject an extra flapping reset while waiting out the 250 ms backoff:
+      // it must neither trigger an immediate restore nor delay the scheduled
+      // 271 ms restore.
+      if (now == 51000) backend.resets = {a};
+      const auto restores = g.restore_attempt_count();
+      g.Tick(now, true);
+      if (g.restore_attempt_count() != restores) starts.push_back(now);
+      auto c = Request(g);
+      for (std::size_t i = 0; i < c.count; ++i)
+        c.motors[i] = {c.motors[i].id, Mode::kDutyCycle, 0, 0.2};
+      ASSERT_TRUE(g.Accept(c, ++sequence, now)) << now;
+      EXPECT_EQ(backend.last_requests[1].mode, Mode::kDutyCycle) << now;
+    }
+    EXPECT_EQ(starts,
+              (std::vector<uint64_t>{6000, 271000, 786000, 1801000, 3816000}));
+    EXPECT_EQ(g.snapshot().counters.device_reset_count, 6u);
+    EXPECT_FALSE(g.snapshot().flags & kHardwareFault);
+
+    // Another device (b) still restores immediately while a's recent window is
+    // active.
+    now = 3906000;
+    backend.resets = {b};
+    g.Tick(now, true);
+    EXPECT_EQ(g.restore_attempt_count(), 6u);
+    EXPECT_EQ(backend.restoring_ids, std::vector<uint16_t>{b});
+
+    // After a stays healthy for >= 2 s past its 3821 ms restore end, a fresh
+    // reset on a restores immediately again.
+    for (now = 3911000; now < 5821000; now += 5000) g.Tick(now, true);
+    ASSERT_TRUE(g.snapshot().motors[0].valid);
+    backend.resets = {a};
+    g.Tick(5821000, true);
+    EXPECT_EQ(g.restore_attempt_count(), 7u);
+    EXPECT_EQ(backend.restoring_ids, std::vector<uint16_t>{a});
+  }
+
+  // Part 2: continuous resets arriving every tick during pending restores are
+  // rate-limited by backoff instead of spinning unboundedly.
+  {
+    FakeBackend backend;
+    backend.pending_ticks = 1;
+    const auto config = SwerveConfig(true);
+    const uint16_t a = config.motors[0].id;
+    Gateway g{config, backend, 1};
+    g.Tick(1000, true);
+    std::vector<uint64_t> starts;
+    for (uint64_t now = 6000; now <= 2006000; now += 5000) {
+      backend.resets = {a};
+      const auto restores = g.restore_attempt_count();
+      g.Tick(now, true);
+      if (g.restore_attempt_count() != restores) starts.push_back(now);
+      EXPECT_FALSE(g.snapshot().motors[0].valid) << now;
+    }
+    // Attempt 1 at 6 ms (interrupted at 11 ms -> immediate retry 2 at 16 ms),
+    // then interrupted again -> 250 ms, 500 ms, 1 s backoffs (at most 5 starts
+    // across 2 s instead of ~200).
+    ASSERT_GE(starts.size(), 3u);
+    EXPECT_LE(starts.size(), 5u);
+    EXPECT_EQ(starts[0], 6000u);
+    EXPECT_EQ(starts[1], 16000u);
+    EXPECT_GE(starts[2] - starts[1], Gateway::kRestoreInitialBackoffUs);
+  }
 }
 
 // Each device keeps its own restore backoff. With motor A's sends failing
