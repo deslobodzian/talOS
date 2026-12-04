@@ -279,9 +279,9 @@ bool ReplayFrames(const std::string& frames_dir,
                          : std::optional<std::string>{d.reject_reason});
       }
       FilterDetectionsByRange(detections, overrides.max_range_m);
-      const RobotPoseEstimate estimate =
-          SolveMultiTagRobotPose(detections, 0, config.mounting, layout.layout,
-                                 config.intrinsics, config.validation_options);
+      const RobotPoseEstimate estimate = SolveMultiTagRobotPose(
+          detections, 0, config.mounting, layout.layout, config.intrinsics,
+          config.validation_options, context.solver);
       // The lone detection behind a single-tag ambiguity rejection was tallied
       // as "(valid)" before filtering; reattribute it to the ambiguity gate so
       // the "after" column matches the recorder's new truthful sidecar.

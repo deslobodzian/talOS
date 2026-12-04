@@ -574,7 +574,7 @@ ctx.onmessage = ({data}) => {
         const importedDictionaries = new Map<string, Dictionary>();
         // A value page before the dictionary is refused by the decoder.
         for (const f of importDecoder.decodeAll(bytes)) {
-          if (!imported.append(f))
+          if (!imported.append(f, 0))
             throw Error('Log sequence/timestamps must strictly increase');
           importedDictionaries.set(dictionaryKey(f),
                                    importDecoder.currentDictionary()!);

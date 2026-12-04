@@ -93,8 +93,8 @@ PositionMechanism::PositionMechanism(Node& node, std::string_view name)
   // push's frame jump from motion.
   max_velocity_rps_ = motor.max_velocity_rps;
   gap_ = ObservationGap(node);
-  owner_timeout_ = OwnerTimeout(node);
   rezero_skew_ = RezeroAgeBound(hw);
+  readiness_age_bound_ = ReadinessAgeBound(hw);
   frame_jump_slack_ = std::max<Duration>(
       rezero_skew_ / 2, std::chrono::microseconds{hw.period_us});
   // One gravity source: the controller's slot g (with its gravity_type) or
@@ -223,10 +223,13 @@ PositionMechanism::PositionMechanism(Node& node, std::string_view name)
   stall_time_ = params.micros("stall_time_us", 0);
   move_timeout_ = params.micros("move_timeout_us", 0);
 
-  // At goal permits (a consumer acts on it): it counts observed time. The
-  // stall fault only stops, so it counts all of a gap.
+  // At goal and stall-homing stillness permit an action: they count observed
+  // time (at most ObservationGap per tick). The stall fault and limit-switch
+  // kHomingStall only fault, so they count all of a gap.
   at_goal_debounce_state_ = Debounce{at_goal_debounce_, gap_};
   stall_debounce_ = Debounce{stall_time_, Duration::max()};
+  homing_still_debounce_ = Debounce{
+      homing_stall_time_, homing_ == Homing::kStall ? gap_ : Duration::max()};
   phase_ = homed() ? PositionPhase::kReady : PositionPhase::kUnhomed;
 }
 
@@ -280,26 +283,21 @@ void PositionMechanism::update() {
   request_ = Request::kStop;
 
   const Time now = node_->now();
-  // More than ObservationGap since the previous update() is a stalled node,
-  // which observed nothing meanwhile. Only past the owner timeout may the
-  // bridge have sent the motor neutral; through a shorter gap it kept the
-  // last demand.
-  const bool after_gap = last_update_ && now - *last_update_ > gap_;
-  const bool after_owner_timeout =
-      last_update_ && now - *last_update_ > owner_timeout_;
-  last_update_ = now;
   connected_ = motor_.connected();
   driving_ = false;
 
-  // A stall-homing push counts only observed time toward homing_min_push_us
-  // and its stillness, so a gap ends the push and its evidence as a lost
-  // goal does: the next live tick starts a new push where the mechanism is.
-  // The homing timeout, which only faults, counts the gap, and so does
-  // limit-switch homing's still time (kHomingStall).
-  if (after_gap && homing_ == Homing::kStall) {
+  // A stall-homing push stays powered through tick gaps within the node's
+  // owner timeout (the bridge holds homing_v_) and resets only when
+  // HardwareLink::output_interruptions() advances (a gateway boot/epoch change
+  // or a request gap past owner timeout), on a lost goal/disable/disconnect,
+  // or on a frame jump. Stillness under load (homing_still_debounce_) caps
+  // each tick at ObservationGap so unobserved gaps cannot falsely confirm rest
+  // while persistent jitter still progresses.
+  if (homing_ == Homing::kStall && push_since_ &&
+      link_->output_interruptions() != push_interruptions_) {
     push_since_.reset();
     push_last_age_.reset();
-    homing_still_since_.reset();
+    homing_still_debounce_.reset();
   }
   goal_rot_ = 0;
   gravity_ff_v_ = 0;
@@ -411,7 +409,7 @@ void PositionMechanism::update() {
     if (!drives_home() || !live || request != Request::kGoal) {
       push_since_.reset();
       push_last_age_.reset();
-      homing_still_since_.reset();
+      homing_still_debounce_.reset();
       idle(PositionPhase::kUnhomed);
       return;
     }
@@ -425,7 +423,7 @@ void PositionMechanism::update() {
     idle(PositionPhase::kReady);
     return;
   }
-  drive_goal(request, request_rot, request_ff_v, now, after_owner_timeout);
+  drive_goal(request, request_rot, request_ff_v, now);
 }
 
 // One tick of a live homing push. Returns false once this tick has set the
@@ -454,11 +452,15 @@ bool PositionMechanism::home(Time now) {
        !(std::abs(position_rot_ - push_last_rot_) <= max_jump_rot))) {
     push_since_.reset();
     push_last_age_.reset();
-    homing_still_since_.reset();
+    homing_still_debounce_.reset();
   }
   if (!push_since_ && std::isfinite(position_rot_)) {
     push_since_ = now;
     push_start_rot_ = position_rot_;
+    push_interruptions_ = link_->output_interruptions();
+  }
+  if (push_since_) {
+    push_interruptions_ = link_->output_interruptions();
   }
   push_last_rot_ = position_rot_;
   push_last_at_ = now;
@@ -487,13 +489,7 @@ bool PositionMechanism::home(Time now) {
         (moved ||
          (push_since_.has_value() && now - *push_since_ >= homing_min_push_));
   }
-  if (!still_counts) {
-    homing_still_since_.reset();
-  } else if (!homing_still_since_) {
-    homing_still_since_ = now;
-  }
-  const bool still = homing_still_since_.has_value() &&
-                     now - *homing_still_since_ >= homing_stall_time_;
+  const bool still = homing_still_debounce_.update(still_counts, now);
   if (homing_ == Homing::kStall && still) {
     motor_.rezero(home_rot_);  // pushed still against the stop: home
     if (motor_.zeroed()) {
@@ -532,12 +528,11 @@ void PositionMechanism::reset_homing_run() {
   homing_since_.reset();
   push_since_.reset();
   push_last_age_.reset();
-  homing_still_since_.reset();
+  homing_still_debounce_.reset();
 }
 
 void PositionMechanism::drive_goal(Request request, double request_rot,
-                                   double request_ff_v, Time now,
-                                   bool after_owner_timeout) {
+                                   double request_ff_v, Time now) {
   if (!std::isfinite(position_rot_)) {
     idle(PositionPhase::kReady);
     return;
@@ -547,23 +542,24 @@ void PositionMechanism::drive_goal(Request request, double request_rot,
     // Hold the physical position latched when this hold began, clamped to the
     // travel without wrapping: wrapping a held position would spin a turret a
     // full turn on slight overshoot past a stop or on back-drive past half a
-    // turn. After a gap longer than the owner timeout (a stalled node the
-    // bridge may have sent neutral) the latch is a position from before it,
-    // and the mechanism may have sagged unseen: more than tolerance_rot from
-    // the latch, it holds where it is now, as a hold after a neutral spell
-    // does, rather than driving back; within tolerance it keeps the latch.
-    // A shorter gap keeps the latch however far the mechanism reads: the
-    // bridge kept its demand, so a shortfall is most likely the hold's
-    // steady-state error (gravity against a hold with no integral term),
-    // and re-latching at it on each tick of a node ticking persistently
-    // past two periods would walk the latch down by that error every tick.
-    // A neutral the gateway applied without a gap past the owner timeout
-    // (README.md, hold()) is not seen here: the hold drives back.
+    // turn. When HardwareLink::output_interruptions() advances (a gateway boot
+    // or epoch change such as a command expiry, or a request gap past the
+    // node's owner timeout), outputs may have gone neutral and the mechanism
+    // may have sagged unseen: more than tolerance_rot from the latch, it holds
+    // where it is now rather than driving back; within tolerance it keeps the
+    // latch. Without an output interruption the latch stands however far the
+    // mechanism reads: a shortfall is steady-state error (gravity against a
+    // hold with no integral term), so a node ticking persistently past two
+    // periods within its owner timeout does not walk the latch down.
+    const std::uint64_t interruptions = link_->output_interruptions();
+    const bool interrupted =
+        held_rot_.has_value() && interruptions != held_interruptions_;
     const double here_rot = std::clamp(position_rot_, min_rot_, max_rot_);
-    if (!held_rot_ || (after_owner_timeout &&
-                       std::abs(here_rot - *held_rot_) > tolerance_rot_)) {
+    if (!held_rot_ ||
+        (interrupted && std::abs(here_rot - *held_rot_) > tolerance_rot_)) {
       held_rot_ = here_rot;
     }
+    held_interruptions_ = interruptions;
     wrapped_goal = *held_rot_;
   } else {
     held_rot_.reset();
@@ -595,8 +591,11 @@ void PositionMechanism::drive_goal(Request request, double request_rot,
     stall_debounce_.reset();
   }
   const bool near = std::abs(position_rot_ - goal) <= tolerance_rot_;
-  phase_ = at_goal_debounce_state_.update(near, now) ? PositionPhase::kAtGoal
-                                                     : PositionPhase::kMoving;
+  const bool position_recent = SampleRecentAtTick(
+      motor_.position_age(), link_->age(), readiness_age_bound_);
+  phase_ = at_goal_debounce_state_.update(near && position_recent, now)
+               ? PositionPhase::kAtGoal
+               : PositionPhase::kMoving;
   if (near) {
     // Refresh the move timer while in tolerance so move_timeout_us measures
     // continuous time spent away from goal, not cumulative time since the goal

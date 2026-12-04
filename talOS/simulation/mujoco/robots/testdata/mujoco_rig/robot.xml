@@ -41,6 +41,7 @@
         <geom name="feeder_roller_geom" type="cylinder" size="0.0254 0.275" xyaxes="1 0 0 0 0 1" mass="0.3" friction="1.2 0.005 0.0001" condim="3" solref="0.01 1" solimp="0.9 0.95 0.002" priority="2" />
       </body>
       <geom name="gate_wall" type="box" pos="-0.12 0 0.500214" size="0.005 0.28 0.199786" />
+      <geom name="pocket_roof" type="box" pos="-0.22526 0 0.309629" size="0.10026 0.28 0.005" />
       <site name="flywheel_motor_inlet" type="box" pos="-0.21776 0 0.179569" size="0.09776 0.28 0.07506" rgba="0 0 1 0.3" group="4" />
       <site name="feeder_beam" pos="-0.06 -0.27 0.195" zaxis="0 1 0" size="0.01" rgba="1 0 0 1" />
       <site name="shooter_beam" pos="-0.12 -0.27 0.1796" zaxis="0 1 0" size="0.01" rgba="1 0 0 1" />

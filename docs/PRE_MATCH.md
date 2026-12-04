@@ -61,7 +61,9 @@ check below.
   condition (`hw link lost`, `hw Protocol mismatch — RoboRIO and main processor builds differ; redeploy both`, `hw not configured`, `hw uncommissioned`,
   `hw motor fault`, `hw hardware fault (total feedback loss or gateway fault)`,
   `hw config refused while enabled: disable to accept the new configuration`,
-  `hw owner timed out`, `hw brownout`, `hw can bus unread`; what each means:
+  `hw owner timed out`, `hw brownout`, `hw can bus unread`, and
+  `teleop Operator arming disarmed — release held joystick input to arm`; what
+  each `hw` alert means:
   [bridge_status.fbs](../talOS/hardware/status/bridge_status.fbs)). `hardware fault`:
   the gateway reports `kHardwareFault` (total feedback loss across configured
   motors/sensors or three consecutive backend apply failures). `config refused
@@ -75,9 +77,11 @@ check below.
 - [ ] Field: the robot drawn at its starting position, with no `POSE NOT
   VALID` (the layout's `valid` channel false) or `NOT LOCALIZED` (its
   `localized` channel false) tag.
-- [ ] Subsystems: every node `UP`, none `FAILING`, and `restarts` not
+- [ ] Subsystems: every node `UP`, none `HELD` or `FAILING`, and `restarts` not
   rising between checks (hover a name whose row is too narrow to show them).
-  `DOWN`: not running; in red, a critical node. `FAILING`: the node failed
+  `HELD`: the node is alive, but its devices flush is holding outputs neutral
+  with no live target (shown in amber above `UP`). `DOWN`: not running; in red,
+  a critical node. `FAILING`: the node failed
   too often and the launcher paused its restarts (quarantined); it is not
   running. `unknown`: the bridge could not read the live registry, so the
   rows say nothing.
@@ -128,7 +132,8 @@ the bridge's live registry row, kills a hung bridge, and restarts it up to
 `max_restarts` times per restart window before giving up:
 [Studio bridge](../talOS/launcher/README.md#studio-bridge)). Play the match
 without it; never restart anything during a match. Between matches, with the
-robot disabled, restart the service (`sudo systemctl restart talos` on Linux:
+robot disabled, restart the service (`sudo systemctl restart talos` on Linux,
+`sudo launchctl kickstart -k system/org.talos.robot` on macOS:
 [DEPLOYMENT.md](DEPLOYMENT.md#on-the-main-processor)) and reopen `/drive`.
 That restarts every node, so go through this checklist again.
 

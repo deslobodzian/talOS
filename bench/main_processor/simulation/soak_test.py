@@ -93,7 +93,7 @@ TRANSITION_S = 1.0  # disabled gap between teleop and autonomous legs
 # (kStartupGrace in talOS/launcher/launcher.h); a restarted or resumed owner
 # must publish its first /hw/request within that startup window.
 RESTART_LIMIT_MS = 5000
-# No end-to-end gap budget yet (TODO SPEC-4): 6 x swerve_module's
+# Adopted engineering budget (REQ-RT-14): 6 x swerve_module's
 # 5 ms period_us (30 ms, inside its 50 ms owner_timeout under the bench's
 # 100 ms command_timeout_us), proving the restarted owner flushes neutral
 # continuously across the 300 ms frozen-producer window.

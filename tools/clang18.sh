@@ -4,8 +4,9 @@
 # The tools are the PyPI wheels clang-format / clang-tidy (the upstream LLVM
 # 18 binaries for Linux x86_64/aarch64 and macOS arm64) installed into a
 # private venv under ${XDG_CACHE_HOME:-~/.cache}/talos/clang-18, so no system
-# package is needed. CI installs Ubuntu's clang-{format,tidy}-18 packages;
-# the wheels are 18.1.8, the same major release.
+# package is needed. Hosted CI jobs restore and reuse the same cache via
+# actions/cache@v4; GCP Spot VMs pre-bake Ubuntu's clang-tidy-18 package of
+# the same major release (18.1.8).
 # Its Python (the venv, the shebang rewrite, the flock fallback) runs on the
 # host's python3 and needs nothing past 3.9, macOS's.
 
@@ -30,10 +31,10 @@ _clang18_install_locked() {
     if [ -n "${_clang18_staging:-}" ]; then rm -rf "$_clang18_staging"; fi
     if [ -n "${_clang18_old:-}" ]; then rm -rf "$_clang18_old"; fi
   }
-  trap cleanup_clang18_install EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
+  trap cleanup_clang18_install EXIT
 
   if clang18_ready "$home"; then
     return 0

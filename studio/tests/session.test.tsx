@@ -449,3 +449,25 @@ test('a graph version mismatch leaves the running count unknown and names both v
        assert.ok(html.includes(`data-bridge-version="${SYSTEM_GRAPH_VERSION + 1}"`));
        assert.ok(html.includes(`data-page-version="${SYSTEM_GRAPH_VERSION}"`));
      });
+
+// REQ-OPS-30: when manifest.json records studio_bridge_left_out, the Session
+// panel renders a notice explaining why live Studio was absent for the session,
+// and omits the notice when the field is absent or empty.
+test('SessionPanel renders studio_bridge_left_out notice when present and omits it when absent',
+     () => {
+       const absent = renderPanel(createStaticStudio({
+         manifest: manifest([mnode({name: 'a'})])
+       }));
+       assert.ok(!absent.includes('data-notice="studio-bridge-left-out"'));
+
+       const reason = 'did not answer --describe (timed out after 1s) <tag>';
+       const withReason = renderPanel(createStaticStudio({
+         manifest: {
+           ...manifest([mnode({name: 'a'})]),
+           studio_bridge_left_out: reason
+         }
+       }));
+       assert.ok(withReason.includes('data-notice="studio-bridge-left-out"'));
+       assert.ok(withReason.includes('Live Studio bridge was left out for this session:'));
+       assert.ok(withReason.includes('did not answer --describe (timed out after 1s) &lt;tag&gt;'));
+     });

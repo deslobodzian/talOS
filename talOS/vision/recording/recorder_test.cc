@@ -22,6 +22,7 @@
 #include <mutex>
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 #include <optional>
 #include <set>
 #include <string>
@@ -178,6 +179,14 @@ TEST_F(RecorderTest, SidecarRoundTripsEveryFieldUnderItsOwnKey) {
                   .refine_edges = false,
                   .hamming_threshold = 2,
                   .min_decision_margin = 42.5};
+  ctx.solver = {.pixel_std_px = 0.625,
+                .floor_z_std_m = 0.1875,
+                .floor_tilt_std_rad = 0.125,
+                .huber_delta_px = 3.5,
+                .min_xy_std_m = 0.03125,
+                .min_yaw_std_rad = 0.0625,
+                .mount_angle_std_rad = 0.0234375,
+                .mount_translation_std_m = 0.015625};
   FrameRecord rec;
   rec.capture_ns = 98765432123456789u;
   rec.reason = "rejected";
@@ -210,12 +219,30 @@ TEST_F(RecorderTest, SidecarRoundTripsEveryFieldUnderItsOwnKey) {
   rec.truth = TruthRecord{3.125, 5.875, -2.4375};
 
   const std::string json = SerializeRecord(ctx, rec);
-  for (const char* key_value :
-       {"\"fx\":612.5", "\"fy\":611.25", "\"cx\":321.75", "\"cy\":243.125",
-        "\"width\":1280", "\"height\":800", "\"roll_rad\":0.046875",
-        "\"pitch_rad\":-0.21875", "\"x_m\":0.375", "\"y_m\":-0.1875",
-        "\"x_m\":3.25", "\"y_m\":5.75", "\"x_std_m\":0.09375",
-        "\"y_std_m\":0.109375", "\"x_m\":3.125", "\"y_m\":5.875"}) {
+  for (const char* key_value : {"\"fx\":612.5",
+                                "\"fy\":611.25",
+                                "\"cx\":321.75",
+                                "\"cy\":243.125",
+                                "\"width\":1280",
+                                "\"height\":800",
+                                "\"roll_rad\":0.046875",
+                                "\"pitch_rad\":-0.21875",
+                                "\"x_m\":0.375",
+                                "\"y_m\":-0.1875",
+                                "\"pixel_std_px\":0.625",
+                                "\"floor_z_std_m\":0.1875",
+                                "\"floor_tilt_std_rad\":0.125",
+                                "\"huber_delta_px\":3.5",
+                                "\"min_xy_std_m\":0.03125",
+                                "\"min_yaw_std_rad\":0.0625",
+                                "\"mount_angle_std_rad\":0.0234375",
+                                "\"mount_translation_std_m\":0.015625",
+                                "\"x_m\":3.25",
+                                "\"y_m\":5.75",
+                                "\"x_std_m\":0.09375",
+                                "\"y_std_m\":0.109375",
+                                "\"x_m\":3.125",
+                                "\"y_m\":5.875"}) {
     EXPECT_NE(json.find(key_value), std::string::npos)
         << key_value << " not in " << json;
   }
@@ -249,6 +276,15 @@ TEST_F(RecorderTest, SidecarRoundTripsEveryFieldUnderItsOwnKey) {
   EXPECT_EQ(c.detector.refine_edges, ctx.detector.refine_edges);
   EXPECT_EQ(c.detector.hamming_threshold, ctx.detector.hamming_threshold);
   EXPECT_EQ(c.detector.min_decision_margin, ctx.detector.min_decision_margin);
+  EXPECT_EQ(c.solver.pixel_std_px, ctx.solver.pixel_std_px);
+  EXPECT_EQ(c.solver.floor_z_std_m, ctx.solver.floor_z_std_m);
+  EXPECT_EQ(c.solver.floor_tilt_std_rad, ctx.solver.floor_tilt_std_rad);
+  EXPECT_EQ(c.solver.huber_delta_px, ctx.solver.huber_delta_px);
+  EXPECT_EQ(c.solver.min_xy_std_m, ctx.solver.min_xy_std_m);
+  EXPECT_EQ(c.solver.min_yaw_std_rad, ctx.solver.min_yaw_std_rad);
+  EXPECT_EQ(c.solver.mount_angle_std_rad, ctx.solver.mount_angle_std_rad);
+  EXPECT_EQ(c.solver.mount_translation_std_m,
+            ctx.solver.mount_translation_std_m);
   EXPECT_EQ(r.capture_ns, rec.capture_ns);
   EXPECT_EQ(r.reason, rec.reason);
   ASSERT_EQ(r.detections.size(), rec.detections.size());
@@ -284,6 +320,34 @@ TEST_F(RecorderTest, SidecarRoundTripsEveryFieldUnderItsOwnKey) {
   ASSERT_TRUE(ParseRecord(SerializeRecord(ctx, rec), &c, &r, &error)) << error;
   EXPECT_TRUE(r.detections.empty());
   EXPECT_FALSE(r.truth.has_value());
+
+  // Legacy sidecars without "solver" (or with only a subset of solver keys)
+  // default omitted fields to PoseSolverOptions{}.
+  const std::string legacy_json =
+      "{\"format_version\":1,\"camera\":\"legacy\",\"width\":640,"
+      "\"height\":480}";
+  const PoseSolverOptions defaults;
+  ASSERT_TRUE(ParseRecord(legacy_json, &c, &r, &error)) << error;
+  EXPECT_EQ(c.solver.pixel_std_px, defaults.pixel_std_px);
+  EXPECT_EQ(c.solver.floor_z_std_m, defaults.floor_z_std_m);
+  EXPECT_EQ(c.solver.floor_tilt_std_rad, defaults.floor_tilt_std_rad);
+  EXPECT_EQ(c.solver.huber_delta_px, defaults.huber_delta_px);
+  EXPECT_EQ(c.solver.min_xy_std_m, defaults.min_xy_std_m);
+  EXPECT_EQ(c.solver.min_yaw_std_rad, defaults.min_yaw_std_rad);
+  EXPECT_EQ(c.solver.mount_angle_std_rad, defaults.mount_angle_std_rad);
+  EXPECT_EQ(c.solver.mount_translation_std_m, defaults.mount_translation_std_m);
+
+  const std::string partial_solver_json =
+      "{\"format_version\":1,\"solver\":{\"floor_z_std_m\":0.5}}";
+  ASSERT_TRUE(ParseRecord(partial_solver_json, &c, &r, &error)) << error;
+  EXPECT_EQ(c.solver.floor_z_std_m, 0.5);
+  EXPECT_EQ(c.solver.pixel_std_px, defaults.pixel_std_px);
+  EXPECT_EQ(c.solver.floor_tilt_std_rad, defaults.floor_tilt_std_rad);
+  EXPECT_EQ(c.solver.huber_delta_px, defaults.huber_delta_px);
+  EXPECT_EQ(c.solver.min_xy_std_m, defaults.min_xy_std_m);
+  EXPECT_EQ(c.solver.min_yaw_std_rad, defaults.min_yaw_std_rad);
+  EXPECT_EQ(c.solver.mount_angle_std_rad, defaults.mount_angle_std_rad);
+  EXPECT_EQ(c.solver.mount_translation_std_m, defaults.mount_translation_std_m);
 }
 
 TEST_F(RecorderTest, RateLimitsSampledAndRejectedIndependently) {
@@ -462,14 +526,14 @@ TEST_F(RecorderTest, RejectsFramesFailingHoldsImageCheck) {
 
 // The recorded PNG is the frame's 8-bit gray, per format: Gray8 copied row by
 // row through its stride, YUYV's Y bytes (offset 2x of each row; U and V
-// ignored), and RGB, BGR and BGRA as (30 R + 59 G + 11 B) / 100, truncated
-// (recorder.cc ToGray). Every frame is 4x2 with a stride wider than its row
-// and padding bytes that differ from every pixel, so reading the padding
-// (stride ignored), a chroma byte for Y, or R and B swapped changes a value.
-// Expected values are worked by hand: pure red 7650 / 100 = 76, pure green
-// 15045 / 100 = 150, pure blue 2805 / 100 = 28, white 255, (100, 150, 200)
-// 14050 / 100 = 140, (10, 20, 30) 1810 / 100 = 18, (200, 100, 50)
-// 12450 / 100 = 124. R and B swapped gives red 28 and blue 76.
+// ignored), and RGB, BGR and BGRA by OpenCV's BT.601 15-bit fixed-point
+// rounding ((9798 R + 19235 G + 3735 B + 16384) >> 15; recorder.cc ToGray).
+// Every frame is 4x2 with a stride wider than its row and padding bytes that
+// differ from every pixel, so reading the padding (stride ignored), a chroma
+// byte for Y, or R and B swapped changes a value. Expected values are worked
+// by hand: pure red 76, pure green 150, pure blue 29, white 255,
+// (100, 150, 200) 141, black 0, (10, 20, 30) 18, (200, 100, 50) 124. R and B
+// swapped gives red 29 and blue 76.
 TEST_F(RecorderTest, PngHoldsEachFormatsGrayThroughItsStride) {
   struct Row {
     const char* name;
@@ -480,7 +544,7 @@ TEST_F(RecorderTest, PngHoldsEachFormatsGrayThroughItsStride) {
   };
   // Pixels of the colour rows, as (R, G, B): red, green, blue, white;
   // (100, 150, 200), black, (10, 20, 30), (200, 100, 50).
-  const std::array<int, 8> colour_gray{76, 150, 28, 255, 140, 0, 18, 124};
+  const std::array<int, 8> colour_gray{76, 150, 29, 255, 141, 0, 18, 124};
   const std::vector<Row> rows{
       {"gray8, stride 6",
        PixelFormat::kGray8,
@@ -552,6 +616,183 @@ TEST_F(RecorderTest, PngHoldsEachFormatsGrayThroughItsStride) {
       }
     }
     EXPECT_EQ(gray, rows[i].gray);
+  }
+}
+
+// Recorded grayscale PNGs match the detector's OpenCV cv::cvtColor conversion
+// bit-for-bit across every supported PixelFormat (Gray8, RGB8, BGR8, BGRA8,
+// YUYV), including pure R/G/B (76/150/29), edge values (0, 1, 127, 128, 254,
+// 255), dense RGB combinations, and padded strides.
+TEST_F(RecorderTest, RecordedGrayMatchesOpenCvAcrossAllPixelFormats) {
+  // Build an exhaustive grid of edge/boundary values (8^3 = 512) plus a
+  // uniform 17^3 = 4913 RGB grid packed into a 128 x 43 image (5504 pixels).
+  constexpr std::uint32_t kWidth = 128;
+  constexpr std::uint32_t kHeight = 43;
+  constexpr std::size_t kPixels = static_cast<std::size_t>(kWidth) * kHeight;
+  std::vector<std::array<std::uint8_t, 3>> rgb_pixels;
+  rgb_pixels.reserve(kPixels);
+  constexpr std::array<std::uint8_t, 8> kEdges = {0,   1,   2,   127,
+                                                  128, 253, 254, 255};
+  for (std::uint8_t r : kEdges) {
+    for (std::uint8_t g : kEdges) {
+      for (std::uint8_t b : kEdges) {
+        rgb_pixels.push_back({r, g, b});
+      }
+    }
+  }
+  for (int r = 0; r <= 255; r += 16) {
+    for (int g = 0; g <= 255; g += 16) {
+      for (int b = 0; b <= 255; b += 16) {
+        rgb_pixels.push_back({static_cast<std::uint8_t>(r),
+                              static_cast<std::uint8_t>(g),
+                              static_cast<std::uint8_t>(b)});
+      }
+    }
+  }
+  // Ensure explicit pure R/G/B and black/white are at known early indices too.
+  while (rgb_pixels.size() < kPixels) {
+    const std::size_t k = rgb_pixels.size();
+    rgb_pixels.push_back({static_cast<std::uint8_t>((k * 37) & 0xff),
+                          static_cast<std::uint8_t>((k * 73) & 0xff),
+                          static_cast<std::uint8_t>((k * 131) & 0xff)});
+  }
+  rgb_pixels.resize(kPixels);
+
+  const auto record_and_read = [&](const Frame& frame, std::uint64_t ns) {
+    CameraContext ctx = MakeContext();
+    ctx.width = static_cast<int>(frame.width());
+    ctx.height = static_cast<int>(frame.height());
+    FrameRecorder::Options opts;
+    opts.output_dir = dir_;
+    opts.context = ctx;
+    {
+      FrameRecorder rec{std::move(opts)};
+      EXPECT_TRUE(rec.Record(frame, MakeRecord(ns, "sampled")));
+    }
+    return cv::imread((dir_ / (RecordStem(ns, "sampled") + ".png")).string(),
+                      cv::IMREAD_UNCHANGED);
+  };
+
+  // Check RGB8, BGR8, BGRA8 against cv::cvtColor with non-zero stride padding.
+  const struct {
+    const char* name;
+    PixelFormat format;
+    int cv_type;
+    int cv_code;
+    std::uint32_t bpp;
+    std::uint64_t ns;
+  } colour_cases[] = {
+      {"rgb8", PixelFormat::kRgb8, CV_8UC3, cv::COLOR_RGB2GRAY, 3, 100},
+      {"bgr8", PixelFormat::kBgr8, CV_8UC3, cv::COLOR_BGR2GRAY, 3, 200},
+      {"bgra8", PixelFormat::kBgra8, CV_8UC4, cv::COLOR_BGRA2GRAY, 4, 300},
+  };
+  for (const auto& c : colour_cases) {
+    SCOPED_TRACE(c.name);
+    const std::uint32_t stride = kWidth * c.bpp + 7;
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(stride) * kHeight,
+                                  0xA5);
+    for (std::uint32_t y = 0; y < kHeight; ++y) {
+      std::uint8_t* row = buf.data() + static_cast<std::size_t>(y) * stride;
+      for (std::uint32_t x = 0; x < kWidth; ++x) {
+        const auto [r, g, b] =
+            rgb_pixels[static_cast<std::size_t>(y) * kWidth + x];
+        std::uint8_t* px = row + static_cast<std::size_t>(x) * c.bpp;
+        if (c.format == PixelFormat::kRgb8) {
+          px[0] = r;
+          px[1] = g;
+          px[2] = b;
+        } else if (c.format == PixelFormat::kBgr8) {
+          px[0] = b;
+          px[1] = g;
+          px[2] = r;
+        } else {
+          px[0] = b;
+          px[1] = g;
+          px[2] = r;
+          px[3] = static_cast<std::uint8_t>((x + y) & 0xff);
+        }
+      }
+    }
+    const Frame frame{0,      0,       0,      MonotonicTime::from_nanos(0),
+                      kWidth, kHeight, stride, c.format,
+                      buf};
+    const cv::Mat png = record_and_read(frame, c.ns);
+    ASSERT_EQ(png.type(), CV_8UC1);
+    ASSERT_EQ(png.cols, static_cast<int>(kWidth));
+    ASSERT_EQ(png.rows, static_cast<int>(kHeight));
+
+    cv::Mat src_mat(static_cast<int>(kHeight), static_cast<int>(kWidth),
+                    c.cv_type, buf.data(), stride);
+    cv::Mat expected;
+    cv::cvtColor(src_mat, expected, c.cv_code);
+
+    int mismatches = 0;
+    for (int y = 0; y < static_cast<int>(kHeight); ++y) {
+      for (int x = 0; x < static_cast<int>(kWidth); ++x) {
+        const std::uint8_t got = png.at<std::uint8_t>(y, x);
+        const std::uint8_t want = expected.at<std::uint8_t>(y, x);
+        if (got != want) {
+          if (mismatches < 5) {
+            const auto [r, g, b] =
+                rgb_pixels[static_cast<std::size_t>(y) * kWidth +
+                           static_cast<std::size_t>(x)];
+            ADD_FAILURE() << c.name << " mismatch at (" << x << "," << y
+                          << ") RGB=(" << int{r} << "," << int{g} << ","
+                          << int{b} << "): got " << int{got} << " vs OpenCV "
+                          << int{want};
+          }
+          ++mismatches;
+        }
+      }
+    }
+    EXPECT_EQ(mismatches, 0);
+  }
+
+  // Check YUYV (even width) against cv::COLOR_YUV2GRAY_YUYV with padded stride.
+  {
+    const std::uint32_t stride = kWidth * 2 + 6;
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(stride) * kHeight,
+                                  0x5A);
+    for (std::uint32_t y = 0; y < kHeight; ++y) {
+      std::uint8_t* row = buf.data() + static_cast<std::size_t>(y) * stride;
+      for (std::uint32_t x = 0; x < kWidth; ++x) {
+        row[static_cast<std::size_t>(x) * 2] =
+            static_cast<std::uint8_t>((y * kWidth + x) & 0xff);
+        row[static_cast<std::size_t>(x) * 2 + 1] =
+            static_cast<std::uint8_t>((255 - (x + y)) & 0xff);
+      }
+    }
+    const Frame frame{0,      0,       0,      MonotonicTime::from_nanos(0),
+                      kWidth, kHeight, stride, PixelFormat::kYuyv,
+                      buf};
+    const cv::Mat png = record_and_read(frame, 400);
+    cv::Mat src_mat(static_cast<int>(kHeight), static_cast<int>(kWidth),
+                    CV_8UC2, buf.data(), stride);
+    cv::Mat expected;
+    cv::cvtColor(src_mat, expected, cv::COLOR_YUV2GRAY_YUYV);
+    ASSERT_EQ(png.size(), expected.size());
+    EXPECT_EQ(cv::countNonZero(png != expected), 0);
+  }
+
+  // Check Gray8 identity with padded stride.
+  {
+    const std::uint32_t stride = kWidth + 5;
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(stride) * kHeight,
+                                  0xCC);
+    for (std::uint32_t y = 0; y < kHeight; ++y) {
+      std::uint8_t* row = buf.data() + static_cast<std::size_t>(y) * stride;
+      for (std::uint32_t x = 0; x < kWidth; ++x) {
+        row[x] = static_cast<std::uint8_t>((y * 17 + x) & 0xff);
+      }
+    }
+    const Frame frame{0,      0,       0,      MonotonicTime::from_nanos(0),
+                      kWidth, kHeight, stride, PixelFormat::kGray8,
+                      buf};
+    const cv::Mat png = record_and_read(frame, 500);
+    cv::Mat expected(static_cast<int>(kHeight), static_cast<int>(kWidth),
+                     CV_8UC1, buf.data(), stride);
+    ASSERT_EQ(png.size(), expected.size());
+    EXPECT_EQ(cv::countNonZero(png != expected), 0);
   }
 }
 
@@ -874,6 +1115,8 @@ TEST_F(RecorderTest, ParseRecordRoundTripsSubnormalDoublesAndValidatesSchema) {
           "{\"format_version\":1,\"intrinsics\":123}",
           "{\"format_version\":1,\"mounting\":[]}",
           "{\"format_version\":1,\"detector\":\"cpu\"}",
+          "{\"format_version\":1,\"solver\":[]}",
+          "{\"format_version\":1,\"solver\":null}",
           "{\"format_version\":1,\"detections\":{}}",
           "{\"format_version\":1,\"detections\":[42]}",
           R"({"format_version":1,"detections":[{"tag_id":1,"corners_px":"bad"}]})",

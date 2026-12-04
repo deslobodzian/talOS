@@ -7,7 +7,9 @@
 // path, node?, defaults? } entries are an include over it: each file (path
 // relative to robot.toml) maps its [subsystem] header and tables to
 // [subsystems.<name>], optionally layered over a `defaults` TOML file, the
-// entry's `node` winning; then it parses as one file.
+// entry's `node` winning; then it parses as one file. An include keeps the
+// subsystems of both files in either form: a table merges over an included
+// entry of its name, and an entry naming an included table is refused.
 //
 // Device tables per subsystem: motors (type "TalonFX"), sensors (type
 // "CANcoder" or "Pigeon2"), digital_inputs, digital_outputs, analog_inputs,
@@ -179,8 +181,8 @@ struct SimulationMujocoConfig {
   // is signed 64-bit; a negative one is refused).
   std::uint64_t seed{1};
   // Whether MuJoCo puts resting free bodies to sleep (the robot's never
-  // sleep): off unless a file sets it.
-  bool sleeping{false};
+  // sleep): on by default unless a file sets sleeping = false.
+  bool sleeping{true};
   bool operator==(const SimulationMujocoConfig&) const = default;
 };
 

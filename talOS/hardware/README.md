@@ -117,7 +117,9 @@ with no device at all, or no motor, is valid: a robot is brought up (link,
 Driver Station, telemetry) before its first mechanism, and with no motor or
 CAN sensor there is no feedback to lose, so no total-loss fault. Configuration
 validation rejects duplicate IDs/names/addresses, invalid numeric values,
-remote encoder references that do not exist on the motor's bus, a
+remote encoder references that do not exist on the motor's bus, a remote
+CANcoder read by independent motors (only a master and its followers may share
+one; a refusal names the CANcoder and both motors), a
 `status_hz` giving fewer than four status periods per `command_timeout_us`
 (feedback that old is invalid; see "Fault scope" below), and a
 `[robot] period_us` outside [1000, 20000] µs (the RoboRIO loop's period, which
@@ -131,7 +133,10 @@ accepts only `dio`, `digital_inputs` accepts `dio` plus the optional
 `sim_motor`, `sim_closed_at_rot`, `sim_closed_above`, `sim_closed_reads` and
 `sim_sensor` keys, and analog inputs and PWM outputs accept only `channel`.
 A motor's or CAN sensor's `can_id` must be in [0, 62] (Phoenix 6 broadcasts
-on 63), an analog input's `channel` in [0, 7] (4 onboard, 4 on the MXP), a
+on 63), and `(bus, can_id)` must be unique across all CAN device models on a
+bus (TalonFX, CANcoder, Pigeon2)—intentionally stricter than Phoenix 6's
+per-model CAN ID scoping so no two physical devices on one bus share a number
+during wiring or bring-up. An analog input's `channel` must be in [0, 7] (4 onboard, 4 on the MXP), a
 PWM output's in [0, 19] (0-9 the PWM header, 10-19 the MXP), every key that
 claims a digital channel (a digital input's or output's `dio`, a
 QuadratureEncoder's `dio_a` and `dio_b`, a DutyCycleEncoder's `dio`) in
@@ -262,10 +267,13 @@ including when that frame survives a CANcoder reset). Config load refuses
 on its own position in every control mode, from thresholds applied once at
 configuration, so after a reset at 30 rotations limits of [0, 50] would allow
 30 rotations past the top, and no rezero moves them. On an `"absolute"` motor
-it accepts them only inside the CANcoder's absolute window: `reverse_limit_rot`
-and `forward_limit_rot` times `sensor_to_mechanism_ratio` within [-0.5, 0.5)
-CANcoder rotations, the angle a reset or booted CANcoder rereads (the RoboRIO
-program puts its discontinuity at 0.5). Limits of [0, 3] at a ratio of 1
+it accepts them only inside the CANcoder's exact half-open absolute window:
+`reverse_limit_rot` and `forward_limit_rot` times `sensor_to_mechanism_ratio`
+within [-0.5, 0.5) CANcoder rotations, the angle a reset or booted CANcoder
+rereads (the RoboRIO program puts its discontinuity at 0.5; config load
+imposes no additional margin inside [-0.5, 0.5) — mechanism travel overshoot
+margin is enforced by `PositionMechanism`'s `absolute_margin_rot`). Limits
+of [0, 3] at a ratio of 1
 would, after a reset at 2.2 (reread as 0.2), allow 2.8 rotations more; the
 refusal names the motor, both limits, the ratio and the bound. Whatever the
 frame, config load refuses a `reverse_limit_rot` that is not below
@@ -387,8 +395,9 @@ inertia/friction, the robot's start pose and the MuJoCo model:
   today `"rebuilt_2026"`; absent or `""` is flat carpet) and `seed`
   (optional, default 1: the seed the MuJoCo gateway gives the field's game
   rules to draw from, an integer from 0 to 2^63 - 1, the non-negative range
-  of a TOML integer) and `sleeping` (optional boolean, default false: true
+  of a TOML integer) and `sleeping` (optional boolean, default true: true
   lets MuJoCo put resting game pieces to sleep, the robot's bodies never;
+  false keeps every resting game piece awake;
   [what it changes](../simulation/mujoco/README.md#when-the-host-cannot-hold-real-time)).
   The file
   that sets `robot_model` sets the whole model: `robot_model_files` comes
@@ -416,6 +425,9 @@ default) in `PhysicsOptions` and binds `swerve_modules` (`SetSwerveModules`), `h
 pushed config.
 
 Each `[subsystems.<sub>.motors.<motor>.slot0]` (also `slot1`, `slot2`) accepts
+gains `p`, `i`, `d`, `v`, and `a` (finite and 0 or more), `s` and `g` (any
+finite number, negative values included, matching Phoenix 6 for e.g. an
+over-sprung arm), and
 `gravity_type = "ElevatorStatic"` (default; alias `"Elevator"`) or
 `gravity_type = "ArmCosine"` (alias `"Arm"`). Gain `g` supplies constant
 elevator compensation or cosine arm compensation, respectively, with the arm
@@ -728,8 +740,12 @@ Nodes read the gateway's poll timestamp in their own clock through
 `talos.hardware_sample_time_ns(node)`). The bridge keeps the mapping
 (`talOS/hardware/clock_offset.h`) and publishes it on `/hw/status`. Empty clock
 probes run at most 50 Hz even while disabled/uncommissioned, with one probe
-outstanding at a time and an unanswered probe replaced after 100 ms, so one
-lost probe or echo never outlasts the exchange already held.
+outstanding at a time and an unanswered probe replaced after 100 ms (20 ms
+while a State of an unseen gateway boot has gone unanswered within
+`command_timeout_us`, so a rebooted gateway answers one at once), so one
+lost probe or echo never outlasts the exchange already held. The echo is
+also how the bridge admits a new gateway boot
+([boot admission](../bridge/README.md#boot-admission)).
 A later State echoes the probe's bridge-clock send time; its gateway sample
 lies causally between that send and bridge receipt. The midpoint of the
 minimum-RTT interval estimates
@@ -739,7 +755,8 @@ expire after one second. Eight ordered States and a live exchange are required.
 `clock_offset_spread_us`, the one-way delay spread over the sample window, is
 diagnostic, not an accuracy bound. No fusion
 accuracy threshold is specified: measure uncertainty against fusion requirements
-on the bench. New boots reset the mapping; reordered, retired-boot, and
+on the bench. Entering a new boot resets the mapping; reordered,
+retired-boot, unanswered unseen-boot, and
 isolated or inconsistent far-future `sample_time_us` States (exceeding elapsed
 bridge time plus `ClockOffsetEstimator`'s 1 s jitter margin and 2000 ppm drift
 bound without the next `State` past the bound confirming it at a consistent
@@ -805,10 +822,18 @@ authorize them after recovery.
 on a worker while ticks, state publication and unrelated outputs continue.
 Each unavailable device has its own restore backoff
 (`Gateway::kRestoreInitialBackoffUs`, 250 ms, doubling to
-`kRestoreMaxBackoffUs`, 2 s): a device made unavailable afresh (a reset, a
-first send failure, a configure or a restore that leaves it unavailable)
-starts it over, whatever another device's backoff is, a reset or a first
-send failure restoring it at once; each failed restore of it doubles it. One
+`kRestoreMaxBackoffUs`, 2 s) and sustained-healthy window
+(`Gateway::kRepeatRestoreWindowUs`, 2 s): a device made unavailable afresh (a
+first reset or send failure, one 2 s or more after its last restore ended, or a
+configure or restore that leaves it unavailable) starts its backoff over at
+250 ms, whatever another device's backoff is, with a fresh reset or send
+failure restoring at once; each failed restore of it, and each repeat send
+failure or repeat reset less than `Gateway::kRepeatRestoreWindowUs` (2 s) after
+its last restore ended (even if driving sends succeeded in between), waits out
+its backoff and doubles it up to 2 s. A flapping reset arriving while the
+device is already waiting out backoff leaves its schedule unchanged; a first
+reset interrupting an in-flight restore retries once the in-flight restore
+ends, while further mid-restore resets inside the 2 s window back off. One
 restore runs at a time and covers only the unavailable devices whose retry
 time has come; the others stay masked until theirs. The gateway masks the chain
 (`RestoredWith`, `feedback.h`, and any listed CAN sensor) in every State read
@@ -822,26 +847,19 @@ invalid.
 same unavailable set: their followers and dependents go neutral at once, the
 rest of the command keeps applying (unless the isolation leaves the State
 Accept publishes no valid motion sample: total loss, below, judged there
-too), and restore re-applies the chain's config, at once after the first
+too), and restore re-applies the chain's config, at once after a fresh
 failure, before a fresh command retries the send. The neutral send to a
 newly isolated chain can fail on another motor, which is isolated in turn
 and the pass repeated; every pass but the last isolates one more motor, so
 the passes number at most one more than the motor count. The set holds every configured motor
 and CAN sensor; a send-failed motor the gateway cannot add (only ids a
 backend names outside the configuration can fill it) is a global apply
-failure. A motor that keeps failing
-(a send fails again, neutral or driving, before a driving send of it goes
-out and less than `Gateway::kRepeatSendFailureWindowUs`, 2 s, after its last
-restore ended) is re-isolated on that retry and restored again only after its
-backoff, which doubles, without a global fault; a failure after a driving
-send went out, or 2 s or more after its restore ended, is a first failure
-again. So neither of these backs off, and each restore re-sends the
-chain's configuration over CAN: a motor whose driving sends alternate
-between failing and going out is restored after every failure (every
-fourth tick when a restore takes one tick: it starts on the tick after the
-failure, ends on the next, the tick after that drives, and the next send
-fails), and a device that resets again and again is restored after every
-reset, since a reset restarts its backoff and is restored at once.
+failure. Repeat send failures (including alternating failures where single
+driving sends succeed in between) and rapid repeated resets within 2 s of the
+device's last restore are therefore both rate-limited by that device's
+exponential backoff (250 ms to 2 s) without raising a global fault, while a
+failure or reset 2 s or more after its last restore ended is a fresh one,
+restored at once.
 Repeat failures do not count as `apply_failure_count`, and the motor
 is invalid in every State but those read between a restore's end and the
 next send's failure, its demands counting in `neutralized_motor_count`.
@@ -1063,9 +1081,11 @@ mode report are the reader's, outside every phase, below), and
 the console's checks (`LoopConsole`), watchdog beat, companion report and
 config persister (loop). A tick's
 phases sum to its work, the time the loop timing line's longest work
-measures. `PhoenixBackend` takes one
-steady-clock reading per phase boundary, ten per disabled tick, and adds
-them on the loop thread without locks; the window passes to the logger at
+measures. `PhoenixBackend` takes one steady-clock reading per phase boundary—10 on a
+configured disabled tick (5 in `Read`, 2 in `PollDeviceResets`, 3 in `Neutral`)
+and 11 on an enabled tick that applies a command (plus 4 in the loop's own
+boundaries, or 6 on a tick that sends a Driver Station packet)—and adds them on
+the loop thread without locks; the window passes to the logger at
 the loop's next tick ([bench measurement](../../docs/BENCH.md#fault-injection-and-timing)).
 `State` has no field for these, so they are RIO-local.
 
@@ -1329,7 +1349,7 @@ Build without deploying:
 ```sh
 cd controller_processor/rio
 ./gradlew buildRio -Pcompanion=<ipv4>
-./gradlew phoenixTest   # desktop tests: PhoenixBackend sim, ConfigStore, SimDriverStation, RioLog, CompanionLink, LoopWatchdog, LoopConsole, SocketRetry, LoopSchedule, CanBusHealth, DriverStationReader, RobotSafety; and rioBuildStampTest
+./gradlew phoenixTest   # desktop tests: PhoenixBackend sim, ConfigStore, ConfigPersister, SimDriverStation, RioLog, CompanionLink, LoopWatchdog, LoopConsole, SocketRetry, LoopSchedule, CanBusHealth, CanBusSampler, DriverStationReader, RobotSafety, PinRule; and rioBuildStampTest
 ```
 
 WPILib desktop simulation (`./gradlew simulateNative`) runs the same gateway
@@ -1642,7 +1662,8 @@ leaves config/output states intact. `SetGyro`/`SetChassisYawRate` override only
 the reported gyro until configuration or controller restart, without
 teleporting the robot or changing its module-derived ground motion.
 
-Only `sim_gateway --physics` publishes truth on `/sim/state`
+`sim_gateway --physics` and the MuJoCo gateway (`//talOS/simulation/mujoco:sim_gateway`,
+which runs with physics enabled) publish truth on `/sim/state`
 (`geometry.OdometrySample`) each hardware tick. It uses the main-processor node
 clock, blue-alliance field coordinates (x downfield, y left, yaw CCW+), and
 field-frame velocity. Its default start pose is `2,2,0`; the backend's default

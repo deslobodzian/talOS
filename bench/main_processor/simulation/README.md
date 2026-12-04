@@ -5,11 +5,13 @@ bazel test --test_output=errors --test_env=TALOS_SOAK_SECONDS=180 \
   //bench/main_processor/simulation:soak_test
 ```
 
-`soak_test` is tagged `manual` (`bazel test //...` and `:all` skip it); the
-[soak workflow](../../../.github/workflows/soak.yaml) runs it for 180 s of
-enabled cycles on Linux for pull requests and non-main manual runs (seed 0)
-and for pushes to `main` (seed 1), and nightly on both Linux and macOS across
-deterministic fault-order seeds `0`, `1`, and `2` (`nightly.yaml`).
+`soak_test` is tagged `manual` (`bazel test //...` and `:all` skip it); CI runs
+it for 180 s of enabled cycles on Linux for pull requests and non-main manual
+runs (seed 0) and for pushes to `main` (seed 1) in
+[continuous-integration.yaml](../../../.github/workflows/continuous-integration.yaml),
+and nightly across deterministic fault-order seeds `0`, `1`, and `2` on Linux in
+[nightly.yaml](../../../.github/workflows/nightly.yaml) and on macOS via
+[soak.yaml](../../../.github/workflows/soak.yaml).
 `robot_soak_graph_test` runs `--describe-only` on the soak config in regular
 `bazel test //...`.
 

@@ -41,9 +41,14 @@ const talos::schema::Identity kSchema{"test.RingWords", 0x52494e47};
 // The run stays inside the overwrite window (kSlots - 1 publications, so no
 // slot is written twice), where the ring promises a hand-off free of races: a
 // reader copies a slot only after acquiring the sequence the writer released
-// once the slot was filled. Under --config=tsan a publication made visible
-// before its slot is filled is reported as a data race whether or not a copy
-// happens to tear; the payload check is the oracle the plain build has. Slot
+// once the slot was filled. Under --config=tsan the hand-off is checked free
+// of data races, and the payload check catches any copy that is not the
+// message it was published as. Neither proves the publication is ordered after
+// the fill: the slot words are relaxed atomics, and the thread sanitizer
+// reports only races with a non-atomic access, while on x86 the hardware
+// orders the stores whatever the code asks, so a weakened sequence store
+// passes here (a weakly ordered host, such as Apple Silicon, may catch it by
+// chance). Slot
 // reuse when a writer laps its reader (using relaxed atomic word copies under
 // the seqlock) is covered under ThreadSanitizer by //talOS/rtms:ring_lap_test.
 TEST(RingHandoff, EveryReaderGetsEveryMessageIntactOnOneMapping) {

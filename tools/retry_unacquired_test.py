@@ -1,4 +1,4 @@
-"""Unit tests for tools/retry_unacquired.py (CI-11)."""
+"""Unit tests for tools/retry_unacquired.py."""
 
 import json
 import unittest
@@ -60,6 +60,7 @@ def _run_meta(
     conclusion="failure",
     pull_requests=None,
     head_repo="owner/repo",
+    head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 ):
     return {
         "id": run_id,
@@ -67,6 +68,7 @@ def _run_meta(
         "run_attempt": attempt,
         "event": event,
         "head_branch": head_branch,
+        "head_sha": head_sha,
         "status": status,
         "conclusion": conclusion,
         "pull_requests": pull_requests if pull_requests is not None else [],
@@ -252,6 +254,137 @@ class RetryUnacquiredTest(unittest.TestCase):
         self.assertEqual(len(calls), 4)
         self.assertFalse(calls[0][1])
         self.assertFalse(calls[1][1])
+
+    def test_main_push_retries_earlier_commit_while_blocking_same_sha_supersede(self):
+        sha_old = "1111111111111111111111111111111111111111"
+        sha_new = "2222222222222222222222222222222222222222"
+        main_old = _run_meta(
+            run_id=100, event="push", head_branch="main", head_sha=sha_old
+        )
+        main_newer_commit = _run_meta(
+            run_id=101, event="push", head_branch="main", head_sha=sha_new
+        )
+        main_same_sha_newer = _run_meta(
+            run_id=102, event="push", head_branch="main", head_sha=sha_old
+        )
+        # Newer commit on main has its own concurrency group: earlier commit retries.
+        ok, reason = retry_unacquired.check_run_freshness(
+            100, 1, main_old, [main_newer_commit, main_old], repo="owner/repo"
+        )
+        self.assertTrue(ok, reason)
+
+        # A newer run for the SAME main SHA still refuses.
+        stale, reason2 = retry_unacquired.check_run_freshness(
+            100, 1, main_old, [main_same_sha_newer, main_newer_commit, main_old],
+            repo="owner/repo",
+        )
+        self.assertFalse(stale)
+        self.assertIn("newer run 102", reason2)
+
+        # Missing head_sha on a main push fails closed.
+        no_sha = _run_meta(run_id=100, event="push", head_branch="main", head_sha="")
+        bad, reason3 = retry_unacquired.check_run_freshness(
+            100, 1, no_sha, [no_sha], repo="owner/repo"
+        )
+        self.assertFalse(bad)
+        self.assertIn("lacks head_sha", reason3)
+
+        # Scheduled runs on main (Nightly) share one concurrency group and stay newest-only.
+        sched_old = _run_meta(
+            run_id=200, event="schedule", head_branch="main", head_sha=sha_old
+        )
+        sched_new = _run_meta(
+            run_id=201, event="schedule", head_branch="main", head_sha=sha_new
+        )
+        sched_ok, sched_reason = retry_unacquired.check_run_freshness(
+            200, 1, sched_old, [sched_new, sched_old], repo="owner/repo"
+        )
+        self.assertFalse(sched_ok)
+        self.assertIn("newer run 201", sched_reason)
+
+    def test_evaluate_run_queries_head_sha_for_main_push(self):
+        sha_old = "3333333333333333333333333333333333333333"
+        calls = []
+
+        def fake_api(endpoint, *, paginate=True):
+            calls.append((endpoint, paginate))
+            if endpoint == "/repos/owner/repo/actions/runs/300":
+                return json.dumps(
+                    _run_meta(run_id=300, workflow_id=7, attempt=1,
+                              event="push", head_branch="main", head_sha=sha_old)
+                )
+            if endpoint == (
+                "/repos/owner/repo/actions/workflows/7/runs"
+                f"?branch=main&event=push&head_sha={sha_old}&per_page=10"
+            ):
+                return json.dumps({
+                    "workflow_runs": [
+                        _run_meta(run_id=300, workflow_id=7,
+                                  event="push", head_branch="main", head_sha=sha_old)
+                    ]
+                })
+            if "/jobs" in endpoint:
+                return json.dumps({
+                    "jobs": [_unacquired(2, "macOS (build, test)"),
+                             _job(3, "CI gate", "failure")]
+                })
+            if "/check-runs/2/annotations" in endpoint:
+                return json.dumps(UNACQUIRED_ANN)
+            raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+        retry, reason = retry_unacquired.evaluate_run(
+            "owner/repo", run_id=300, attempt=1, api_get=fake_api
+        )
+        self.assertTrue(retry, reason)
+        self.assertTrue(any(f"head_sha={sha_old}" in ep for ep, _ in calls), calls)
+        self.assertEqual(len(calls), 4)
+
+    def test_pr_freshness_matches_across_asymmetric_pull_requests_list(self):
+        # Older run carries pull_requests=[42], newer run on same fork PR has
+        # pull_requests=[] (as GitHub's list endpoint sometimes returns for forks).
+        old_with_pr = _run_meta(
+            run_id=400, event="pull_request", head_branch="fix-x",
+            head_repo="fork/repo", pull_requests=[{"number": 42}],
+        )
+        new_without_pr = _run_meta(
+            run_id=401, event="pull_request", head_branch="fix-x",
+            head_repo="fork/repo", pull_requests=[],
+        )
+        ok1, reason1 = retry_unacquired.check_run_freshness(
+            400, 1, old_with_pr, [new_without_pr, old_with_pr]
+        )
+        self.assertFalse(ok1)
+        self.assertIn("newer run 401", reason1)
+
+        # Reverse asymmetry: older run lacks pull_requests, newer run carries [42].
+        old_without_pr = _run_meta(
+            run_id=410, event="pull_request", head_branch="fix-y",
+            head_repo="fork/repo", pull_requests=[],
+        )
+        new_with_pr = _run_meta(
+            run_id=411, event="pull_request", head_branch="fix-y",
+            head_repo="fork/repo", pull_requests=[{"number": 42}],
+        )
+        ok2, reason2 = retry_unacquired.check_run_freshness(
+            410, 1, old_without_pr, [new_with_pr, old_without_pr]
+        )
+        self.assertFalse(ok2)
+        self.assertIn("newer run 411", reason2)
+
+        # Ambiguous newer PR run (no PR numbers and no comparable head) fails closed.
+        old_only_pr = _run_meta(
+            run_id=420, event="pull_request", head_branch="",
+            head_repo="", pull_requests=[{"number": 42}],
+        )
+        new_only_head = _run_meta(
+            run_id=421, event="pull_request", head_branch="fix-z",
+            head_repo="fork/repo", pull_requests=[],
+        )
+        ok3, reason3 = retry_unacquired.check_run_freshness(
+            420, 1, old_only_pr, [new_only_head, old_only_pr]
+        )
+        self.assertFalse(ok3)
+        self.assertIn("ambiguous PR identity", reason3)
 
 
 if __name__ == "__main__":

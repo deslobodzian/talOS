@@ -518,7 +518,9 @@ class SessionDirectoryLock {
   // and exclusively locked; -1 when it cannot be. Retries briefly on
   // EWOULDBLOCK or a replaced inode so a concurrent SessionDirectoryLock::Held
   // shared-lock probe landing between open and flock does not look like a lost
-  // lock while staying well inside a supervision pass.
+  // lock, for about 10 ms at most when every call answers (a running
+  // session's refresh is on its session file thread; a refused launch's, on
+  // its loop).
   int TakeCurrent(const FlockFunction& lock) const {
     constexpr int kAttempts = 10;
     for (int attempt = 0; attempt < kAttempts; ++attempt) {

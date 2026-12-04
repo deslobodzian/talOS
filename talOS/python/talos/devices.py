@@ -148,6 +148,18 @@ class HardwareLink(_OnNode):
         """Gateway sample time as integer node-clock nanoseconds, or None."""
         return hardware_sample_time_ns(self._owner)
 
+    @property
+    def output_interruptions(self) -> int:
+        """How many times this node's outputs may have gone neutral whatever
+        it requested: an int that never decreases, already advanced in the
+        update() that builds the first request able to drive after one
+        (HardwareLink::output_interruptions in talOS/devices/devices.h says
+        what it counts and what it does not)."""
+        count = ctypes.c_uint64()
+        _abi.ok(lib.talos_hardware_output_interruptions(self._node,
+                                                        ctypes.byref(count)))
+        return count.value
+
 
 class _Device(_OnNode):
     _KIND = None
@@ -540,8 +552,11 @@ class Target(_OnNode):
     get() returns the message of the first lane, in the current Driver
     Station mode's priority order ([robot.targets], the subsystem's
     [targets]), that is active, fresh and stamped with the current mode
-    generation, while robot_enabled(node); otherwise None. `source` names
-    that lane, or "".
+    generation, while robot_enabled(node) and the Driver Station packet that
+    generation came from was sampled no earlier than where the node's
+    hardware States bound the start of the enable spell the latest shows
+    (ARCHITECTURE.md "Targets"); otherwise None. `source` names that lane,
+    or "".
 
     Motion magic needs a position frame: position_frame = "absolute" on a
     remote CANcoder, or a rezero first (docs/NODE_DEVELOPMENT_GUIDE.md,
@@ -682,8 +697,10 @@ class TargetLane(_OnNode):
 
     send() stamps the mode generation this node's Driver Station shows (0,
     which no consumer accepts, while it shows no mode), so a target from an
-    earlier enable or mode never drives this one. A lane of operator input
-    takes arming=OperatorArming(node): while that is not armed, send()
+    earlier enable or mode does not drive this one (ARCHITECTURE.md
+    "Targets" states the enabled mode switch it leaves open). A lane of
+    operator input takes arming=OperatorArming(node): while that is not
+    armed, send()
     publishes a release and returns False. Any node that reads DriverStation
     (or directly subscribes to /hw/state/driver_station) and writes a lane in
     the target subsystem's teleop policy must pass arming=OperatorArming(node);

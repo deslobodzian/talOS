@@ -3,7 +3,7 @@
 # talos developer environment: install (or just check) what building, testing
 # and simulating this repo needs, on Linux (apt, dnf, pacman) and macOS
 # (Homebrew). Development only; robot deployment is tools/deploy.sh. Windows
-# Windows users run this script inside a WSL2 Ubuntu shell. Reference: docs/INSTALL.md.
+# users run this script inside a WSL2 Ubuntu shell. Reference: docs/INSTALL.md.
 #
 #   ./tools/setup.sh [--check] [--yes] [--no-studio] [--no-rio] [--no-lint] [--verify]
 #
@@ -31,7 +31,8 @@ ROBOT_CONFIG="bench/main_processor/configuration/robot.toml"
 # Pins. Bazel itself, Python 3.11, Node 22.14.0 and pnpm inside Bazel are
 # hermetic (MODULE.bazel); these are the tools that live outside it.
 BAZELISK_VERSION="v1.30.0"
-# CI reads BUILDIFIER_VERSION and BUILDIFIER_SHA256_amd64 from these lines.
+# CI reads BUILDIFIER_VERSION and BUILDIFIER_SHA256_amd64 from these lines, and
+# scripts/build-ci-image.sh reads BAZELISK_*, BUILDIFIER_*, PNPM_VERSION, and NODE_MAJOR.
 BUILDIFIER_VERSION="8.2.1"
 # sha256 of the GitHub release assets, checked before anything is installed.
 BAZELISK_SHA256_amd64="a248ae2b2b62b5baebb748f6fba7203bff1a27e5d01b55399a8406744cb539e8"
@@ -134,7 +135,7 @@ detect_os() {
       DISTRO="macOS $v"
       major="${v%%.*}"; rest="${v#*.}"; minor="${rest%%.*}"
       [ "$rest" = "$v" ] && minor=0
-      # .bazelrc sets -mmacosx-version-min=13.4 for C++23 libc++.
+      # talos.bazelrc (imported by .bazelrc) sets --macos_minimum_os=13.4 for C++23 libc++.
       if [ "$major" -lt 13 ] || { [ "$major" -eq 13 ] && [ "$minor" -lt 4 ]; }; then
         die "macOS 13.4 or newer is required (C++23 libc++); this is $v"
       fi

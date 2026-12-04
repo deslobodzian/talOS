@@ -55,7 +55,7 @@ shared-memory topics only; its repository documents their rates.
 | hardware_node → RIO: Config chunks (22) | UDP 5803 → 5802 | Whole config push on observed boot/config mismatch or while unacknowledged; retry on State after ≥50000 µs, doubling after rejected ACKs from 100 ms to 2 s. A changed boot ID pushes immediately and resets backoff. Commands continue during backoff; no pushes after successful matching acknowledgment. |
 | RIO → hardware_node: ConfigAck (23) | UDP 5802 → 5803 | On completed assembly and asynchronous reconfiguration, or rejected chunk/config; no per-chunk ACK for incomplete assemblies. An assembly completed while a configure is pending (every boot restore) gets no ACK; the bridge's ≥50000 µs retry pushes again. Per-device degraded configure succeeds, with invalid samples identifying unavailable devices. An ACK whose send fails is sent again at the start of each later gateway tick until a send succeeds or a newer transfer completes: its ACK replaces the old one, and one whose configure is pending drops it, so only the newest completed transfer's ACK goes out. |
 | RIO → hardware_node: DriverStation (24) | UDP 5802 → 5803 | 50 Hz on real RIO and standalone `sim_gateway`, independently of the hardware tick: snapshots are ≥20000 µs apart, except that the tick observing a new mode sends one at once. An enabled mode switch (autonomous to teleop) changes no State; only the new generation retires the old mode's target lanes. |
-| hardware_node → RIO: ClockProbe (25) | UDP 5803 → 5802 | Empty payload; bridge send time in frame header. At most 50 Hz, one outstanding, replaced after 100 ms unanswered (a lost probe or echo), well inside the 1 s exchange lifetime; independent of enable, commissioning and active requests. |
+| hardware_node → RIO: ClockProbe (25) | UDP 5803 → 5802 | Empty payload; bridge send time in frame header. At most 50 Hz, one outstanding, replaced after 100 ms unanswered (a lost probe or echo), well inside the 1 s exchange lifetime, or after 20 ms while a State of an unseen gateway boot has gone unanswered within `command_timeout_us` (still at most 50 Hz); independent of enable, commissioning and active requests. |
 | hardware_node → device-owning nodes / DS consumers / telemetry | Shared-memory `/hw/state`, `/hw/state/driver_station`, `/hw/status`; no port | State/DS when their frame arrives; bridge status first tick then every 20000 µs (50 Hz, `node.h`'s `kStatusPeriodUs`). Consumers run at their own periods. |
 | actuator-owning nodes (`motor`, `swerve_module`) → hardware_node | Shared-memory `/hw/request/<node>` | Devices-layer flush each update, on the node's `period_us`: 5000 µs (200 Hz) for both (20000 µs for the Python motor of `robot_py.toml`). A node that owns only inputs (`gyro`) publishes no request. Bridge neutralizes an owner silent past its [owner timeout](../ARCHITECTURE.md#the-tick) (50 ms for each of these). |
 | target producers (`teleop`) → actuator nodes | Shared-memory target lanes | On the producer's `period_us`, `teleop`'s 5000 µs (200 Hz); mode/freshness policy selects one lane. |
@@ -186,7 +186,10 @@ when the count is 0), an unknown read state and a utilization that is not
 finite. Command prefix is four u64 + three u16 counts = <!-- size: command.prefix_bytes -->38.
 The sixth u64 is `clock_probe_time_us`, echoing a probe received before the
 current gateway tick began. Zero means no probe yet. It does not affect
-command acceptance, ACK sequence, epoch, or actuator watchdogs.
+command acceptance, ACK sequence, epoch, or actuator watchdogs at the
+gateway; the bridge enters a gateway boot other than its first only on a
+State whose echo is one of its recent probes
+([boot admission](../talOS/bridge/README.md#boot-admission)).
 The seventh u64 is `sequence`, the gateway's tick count within its boot,
 incremented at the top of every `Gateway::Tick` whether or not that tick's
 State is sent; the devices layer takes `sequence + 1` as proof that no State
@@ -219,11 +222,12 @@ current, supply current and device temperature use signed little-endian int16
 in 0.1 A / 0.1 °C units, rounded to nearest (ties away from zero), saturated
 to [-3276.8, 3276.7]; `hardware::Encode` sends a non-finite one as 0, the
 motor still valid (`hardware::ReplaceNonFinite`, `gateway.h`).
-Two Python tests decode these layouts inline and change with them:
+Three Python tests decode these layouts inline and change with them:
 `tools/test_rio_in_the_loop.py` (frame header, State, Command, the Driver
-Station payload's sample time, mode generation, boot id and flags) and
+Station payload's sample time, mode generation, boot id and flags),
 `talOS/simulation/sim_gateway_test.py` (State counts and digital inputs, the
-Driver Station payload).
+Driver Station payload), and `talOS/simulation/mujoco/mujoco_gateway_test.py`
+(frame header magic and frame type).
 
 ### Actual bench robot
 
@@ -272,7 +276,12 @@ with status/reason (`config_wire.h`, `endpoint.h`); decoding requires that exact
 length (rejecting truncated or trailing-byte payloads).
 Hardware configuration assembly rejects serialized totals above <!-- size: config.max_serialized_bytes -->**10,227 B**
 (`kMaxSerializedConfigSize`) from the chunk header, before writing any chunk
-of the transfer into its fixed assembly buffer. Chunk data is limited to
+of the transfer into its fixed assembly buffer. Six legacy boolean fields in
+`DeserializeConfig` (`commissioned`, motor `inverted`/`brake`/`continuous_wrap`/
+`soft_limits`, and sensor `inverted`) intentionally decode leniently as
+`(byte == 1)`, and `DecodeConfigAck` accepts any `uint8_t` status byte (newer
+flags `oppose_master` and `foc` still reject `> 1`), keeping
+`kProtocolVersion` unchanged without a protocol bump. Chunk data is limited to
 <!-- size: config.chunk_data_bytes -->**1,408 B**; chunk counts cannot exceed <!-- size: config.max_chunk_count -->10,227 or the serialized byte count.
 Transfer metadata and chunk geometry must remain consistent, and assembler
 exceptions reject the transfer without escaping the gateway safety loop.
@@ -357,7 +366,7 @@ separate.
 | `/<camera>/state`: a robot's camera node → a `new_subsystem --type estimator` node/telemetry | <!-- size: pose_observation.slot_bytes -->72 | <!-- size: pose_observation.bytes -->64 B geometry.PoseObservation, including padding |
 | `/<estimator>/state`: a `new_subsystem --type estimator` node → telemetry | <!-- size: pose_estimate.slot_bytes -->80 | <!-- size: pose_estimate.bytes -->72 B geometry.PoseEstimate (`talOS/msgs/layout_asserts.cc`); `valid` = fresh usable odometry, `localized` = established field-frame trust; `localized` sits in existing payload padding |
 | `/sim/state`: physics sim_gateway → telemetry and a robot's simulated sensors | <!-- size: odometry_sample.slot_bytes -->64 | <!-- size: odometry_sample.bytes -->56 B geometry.OdometrySample: sample_time_ns + Pose2d + Twist2d; 200 Hz, always valid while published; absent with ideal or WPILib/RoboRIO simulation |
-| `/sim/state/match`: the MuJoCo gateway, each tick, from its field's game rules (period None without a game) → telemetry | <!-- size: match_state.slot_bytes -->72 | <!-- size: match_state.bytes -->64 B sim.MatchState (`talOS/hardware/sim.fbs`): sample_time_ns, schedule_time_us, period_remaining_us, seven u32 counts (points, AUTO points and scored per alliance, shots), two u16 piece counts, the period and stage, four flags, 2 B tail padding; declared in `//talOS/hardware:sim_messages` |
+| `/sim/state/match`: the MuJoCo gateway, each tick, from its field's game rules (period None without a game) → telemetry | <!-- size: match_state.slot_bytes -->72 | <!-- size: match_state.bytes -->64 B sim.MatchState (`talOS/hardware/sim.fbs`): sample_time_ns, schedule_time_us, period_remaining_us, seven u32 counts (points, AUTO points and scored per alliance, shots), two u16 piece counts, the period and stage, four flags, 2 B tail padding; declared in `//talOS/hardware:sim_messages` (scripted-shooter exit holds are reported on the gateway console only via `ScriptedShooters::ReportHolds`, intentionally omitted from `sim.MatchState`) |
 | `/sim/telemetry/pieces`: the MuJoCo gateway, every round(50 ms / period)-th tick → studio_bridge | <!-- size: game_pieces.slot_bytes -->8344 × <!-- size: game_pieces.slot_count -->8 slots | <!-- size: game_pieces.bytes -->8336 B sim.GamePieces (`talOS/hardware/sim.fbs`): sample_time_ns, u32 pieces_count, f32 radius_m, then x_m, y_m and z_m as 640 f32 each and 640 bool in_play; ring = <!-- size: game_pieces.ring_bytes -->66752 B of slot storage: its one reader takes only the newest message, and eight slots take 343 ms to lap at 23.3 Hz, the fastest rate, against a copy of microseconds (`kPiecesSlots`, `talOS/hardware/sim_rings.h`, read by the gateway, `studio_bridge` and both `--describe`s); declared in `//talOS/hardware:sim_messages` |
 | `/talos/telemetry`: telemetry → studio_bridge | <!-- size: telemetry.slot_stride_bytes -->16392 × <!-- size: telemetry.slot_count -->64 slots | <!-- size: telemetry.dictionary_page_bytes -->16384 B byte payload capacity; ring = <!-- size: telemetry.ring_bytes -->1049088 B of slot storage; the writer overwrites, so a reader more than 63 pages behind (about 0.3 s at 100 Hz with the bench's two value pages a tick) is lapped and counts the missed pages, and a stalled reader never stops publication; the bridge never applies a tick it lost a page of |
 

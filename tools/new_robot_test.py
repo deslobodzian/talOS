@@ -853,7 +853,8 @@ class RobotRepositoryTest(unittest.TestCase):
             files = {rel_path(target, path): content for path, content in
                      new_robot.plan_repository(talos, target, "my_robot")}
             self.assertEqual(sorted(files), [
-                ".bazelignore", ".bazelrc", ".bazelversion", ".gitignore",
+                ".bazelignore", ".bazelrc", ".bazelversion",
+                ".github/workflows/ci.yaml", ".gitignore",
                 "BUILD.bazel",
                 "MODULE.bazel", "README.md", "bundle_install_test.py",
                 "prepush.sh", "robot.toml", "robot_manifest.bzl",
@@ -1075,6 +1076,20 @@ class RobotRepositoryTest(unittest.TestCase):
             # Renamed into place: no scratch directory is left beside it.
             self.assertEqual(os.listdir(os.path.join(tmp, "real")),
                              ["my_robot"])
+
+    # REQ-DEV-23, REQ-DEV-33: generated robot Next: instructions remind the
+    # author to attach Commissioned-By on the first commit adding robot configs,
+    # and standalone README/Next: document the copied .github/workflows/ci.yaml.
+    def test_next_steps_instruct_commissioned_by_trailer_and_standalone_ci(self):
+        for steps in (
+            new_robot.next_steps("my_robot", None, None, "velocity", None),
+            new_robot.next_steps("my_robot", "intake", 1, "velocity", "cpp"),
+            new_robot.repository_next_steps("/tmp/my_robot", "/tmp/talos"),
+        ):
+            self.assertIn('Commissioned-By: <name>', steps)
+        self.assertIn(".github/workflows/ci.yaml",
+                      new_robot.repository_next_steps("/tmp/my_robot", "/tmp/talos"))
+        self.assertIn(".github/workflows/ci.yaml", new_robot.REPOSITORY_README)
 
 
 def rel_path(base, path):

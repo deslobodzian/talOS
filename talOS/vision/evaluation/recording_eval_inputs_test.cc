@@ -1,13 +1,18 @@
 #include <gtest/gtest.h>
 
+#include <Eigen/Core>
 #include <array>
+#include <limits>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "talOS/geometry/se3.h"
+#include "talOS/geometry/so3.h"
 #include "talOS/vision/evaluation/recording_eval.h"
+#include "talOS/vision/localization.h"
 
 namespace talos::vision::evaluation {
 namespace {
@@ -81,6 +86,90 @@ TEST(RecordingEvalInputs, EquidistantRectificationUsesTheFisheyeModel) {
   // The fixed-point maps resolve 1/32 px.
   EXPECT_NEAR(x.at<float>(155, 530), 516.549, 0.05);
   EXPECT_NEAR(y.at<float>(155, 530), 161.389, 0.05);
+}
+
+// Guards: recording_eval's publish gate delegates to AcceptPoseEstimate,
+// rejecting invalid rotation, std devs, reprojection and validity identically
+// to the camera node and frame replay in both on-field and off-field modes,
+// and FieldBoundsFromDims enables bounds only for positive finite dimensions.
+TEST(
+    RecordingEvalInputs,
+    ShouldPublishEstimateRejectsInvalidRotationAndStdDevsLikeAcceptPoseEstimate) {
+  constexpr double kLengthM = 16.0;
+  constexpr double kWidthM = 8.0;
+  const PoseValidationOptions validation;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+
+  const auto on_field = FieldBoundsFromDims(kLengthM, kWidthM);
+  ASSERT_TRUE(on_field.has_value());
+  EXPECT_EQ(on_field->length_m, kLengthM);
+  EXPECT_EQ(on_field->width_m, kWidthM);
+  EXPECT_FALSE(FieldBoundsFromDims(0.0, kWidthM).has_value());
+  EXPECT_FALSE(FieldBoundsFromDims(kLengthM, 0.0).has_value());
+  EXPECT_FALSE(FieldBoundsFromDims(-1.0, kWidthM).has_value());
+  EXPECT_FALSE(FieldBoundsFromDims(nan, kWidthM).has_value());
+  EXPECT_FALSE(FieldBoundsFromDims(kLengthM, inf).has_value());
+
+  RobotPoseEstimate valid;
+  valid.tag_count = 1;
+  valid.validity = {true, PoseInvalidReason::kValid, "Valid"};
+  valid.T_field_robot = talos::geometry::SE3<double>(
+      talos::geometry::SO3<double>::Identity(), Eigen::Vector3d(4.0, 2.0, 0.0));
+  valid.reprojection_error_px = 1.0;
+  valid.std_devs = {0.02, 0.02, 0.035};
+
+  ASSERT_TRUE(ShouldPublishEstimate(valid, validation, on_field));
+  ASSERT_TRUE(ShouldPublishEstimate(valid, validation, std::nullopt));
+
+  // Off-field translation: rejected on a field, accepted in off-field mode.
+  RobotPoseEstimate off_field = valid;
+  off_field.T_field_robot =
+      talos::geometry::SE3<double>(talos::geometry::SO3<double>::Identity(),
+                                   Eigen::Vector3d(-1.0, 2.0, 0.0));
+  EXPECT_FALSE(ShouldPublishEstimate(off_field, validation, on_field));
+  EXPECT_FALSE(AcceptPoseEstimate(off_field, validation, kLengthM, kWidthM));
+  EXPECT_TRUE(ShouldPublishEstimate(off_field, validation, std::nullopt));
+
+  // Non-finite rotation must be rejected in both modes, matching replay/node.
+  RobotPoseEstimate bad_rot = valid;
+  bad_rot.T_field_robot = talos::geometry::SE3<double>(
+      talos::geometry::SO3<double>(Eigen::Matrix3d::Constant(nan)),
+      Eigen::Vector3d(4.0, 2.0, 0.0));
+  EXPECT_FALSE(AcceptPoseEstimate(bad_rot, validation, kLengthM, kWidthM));
+  EXPECT_FALSE(ShouldPublishEstimate(bad_rot, validation, on_field));
+  EXPECT_FALSE(ShouldPublishEstimate(bad_rot, validation, std::nullopt));
+
+  // Non-finite or non-positive std devs must be rejected in both modes.
+  for (double ObservationStdDevs::*field :
+       {&ObservationStdDevs::x_std_m, &ObservationStdDevs::y_std_m,
+        &ObservationStdDevs::yaw_std_rad}) {
+    for (const double bad : {0.0, -0.01, nan, inf}) {
+      RobotPoseEstimate e = valid;
+      e.std_devs.*field = bad;
+      EXPECT_FALSE(AcceptPoseEstimate(e, validation, kLengthM, kWidthM));
+      EXPECT_FALSE(ShouldPublishEstimate(e, validation, on_field)) << bad;
+      EXPECT_FALSE(ShouldPublishEstimate(e, validation, std::nullopt)) << bad;
+    }
+  }
+
+  // Non-finite translation, bad reprojection, and invalid flag stay rejected
+  // even in off-field mode.
+  RobotPoseEstimate bad_t = valid;
+  bad_t.T_field_robot = talos::geometry::SE3<double>(
+      talos::geometry::SO3<double>::Identity(), Eigen::Vector3d(nan, 2.0, 0.0));
+  EXPECT_FALSE(ShouldPublishEstimate(bad_t, validation, on_field));
+  EXPECT_FALSE(ShouldPublishEstimate(bad_t, validation, std::nullopt));
+
+  RobotPoseEstimate bad_reproj = valid;
+  bad_reproj.reprojection_error_px = validation.max_reprojection_error_px + 0.1;
+  EXPECT_FALSE(ShouldPublishEstimate(bad_reproj, validation, on_field));
+  EXPECT_FALSE(ShouldPublishEstimate(bad_reproj, validation, std::nullopt));
+
+  RobotPoseEstimate invalid = valid;
+  invalid.validity = {false, PoseInvalidReason::kHighAmbiguity, "ambiguous"};
+  EXPECT_FALSE(ShouldPublishEstimate(invalid, validation, on_field));
+  EXPECT_FALSE(ShouldPublishEstimate(invalid, validation, std::nullopt));
 }
 
 }  // namespace

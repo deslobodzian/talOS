@@ -16,7 +16,7 @@ The first-launch pages are defined in [`src/layout/presets.ts`](src/layout/prese
 | System | System, Session, Health, Timing |
 | Signals | Plot, Inspector |
 
-Spatial (Field, 3D pose) and Tools (Agent, Frames) are additional presets.
+Spatial (Field, 3D Viewport) and Tools (Agent, Frames) are additional presets.
 The complete panel list is [`src/panels/registry.ts`](src/panels/registry.ts).
 
 ## Frontend structure
@@ -47,6 +47,14 @@ a bridge of different builds) is not stale: the page shows no graph and names
 both versions, since it cannot read that bridge's updates.
 [`src/data/studio.ts`](src/data/studio.ts) also invalidates the live clock and
 system graph when the worker has posted nothing for one second.
+
+Link-age warning thresholds are named in [`src/data/robot.ts`](src/data/robot.ts):
+`LINK_AGE_WARN_US` (200 ms) warns on sustained link lag in the status strip and
+Robot panel, while `HARDWARE_STATE_AGE_WARN_US` (20 ms) warns on finer per-tick
+RoboRIO state lag in the Hardware link panel. When a channel is `STALE`, the
+status strip mutes healthy green (`ok`) items such as `Enabled` to the neutral
+`stale` tone alongside `· STALE`, while panel stats (`ChannelStat`, e.g. the
+Robot panel's `Enabled` reading) switch to `warn`.
 
 ### Producer restarts
 
@@ -163,9 +171,10 @@ What it shows (REQ-OPS-36, REQ-OPS-37, REQ-OPS-38):
   has them (`/drive/layout.json` lists both in `"channels"` whatever the
   widgets); a graph without the hardware bridge has no such channels and
   reports none.
-- A drawing error keeps the last grid, marks every widget stale with a
-  dashed red border, and says DRAWING ERROR on the status line until a draw
-  succeeds.
+- A widget drawing error keeps the top status line live, keeps the last grid,
+  marks every widget stale with a dashed red border, and shows a `DRAWING ERROR`
+  row beneath the status line until a draw succeeds (if drawing the status line
+  itself throws, `DRAWING ERROR` replaces the status line).
 - On every WebSocket reconnect (and on a mid-connection session or telemetry
   dictionary/stream change), `/drive/layout.json` is re-fetched with
   `cache: 'no-store'`. An unchanged layout keeps the existing grid elements and
@@ -258,8 +267,8 @@ it launchable). It launches that on ports and a shared-memory namespace of its
 own, opens `/drive` in the host's headless Chromium or Chrome and drives it
 over the DevTools protocol with no dependency beyond Python
 ([`tests/browser/`](tests/browser/): `cdp.py` the client, `probe.js` the
-checks run in the page, `watch.py` the file-change wait for the bridge's
-`listening` line; `//studio:browser_helpers_test` tests `children.py` and
+checks run in the page, `watch.py` the file-change wait for `studio_bridge`'s
+`http_port` in `manifest.json`; `//studio:browser_helpers_test` tests `children.py` and
 `watch.py` on their own, in every lane). Once every subsystems row reads UP and the status line
 reads OK, it asserts from the live DOM:
 
@@ -394,7 +403,10 @@ is a warning-coloured band over the slider, at least a sliver wide, whose
 tooltip names the process, the duration, the records, dispatches and sends
 lost, and whether the stop closed it; the status line adds `· N log gaps`
 (nothing when there are none). The Session panel lists a run whose manifest
-sets `log_gap` with the problem "log gap", beside "recorder failed"; its
+sets `log_gap` with the problem "log gap", beside "recorder failed", and shows
+a notice banner with `studio_bridge_left_out` when `--start-studio-bridge` left
+the live bridge out for the whole session at start (REQ-OPS-30; also listed
+under Attention in the recorded Health panel); its
 Delivery column shows the manifest's nonzero delivery counts (wake failures,
 stalled arms, wake fallbacks, and the bridge's skipped requests per
 subsystem; [the manifest's fields](../talOS/launcher/README.md#session-manifest)),
@@ -415,10 +427,10 @@ shown in the footer with **Retry**; panels keep what they last showed.
 | Subsystems | Discovered subsystem state/status channels, sparklines and demand-vs-measured pairs at the playhead; live registry target selections, liveness, loop rate and latency are absent (`—`) rather than showing stale live state. |
 | Vision | Discovered camera health, FPS, latency, tag count, valid rate, dropped-frame delta, std devs, disagreement and time-aligned observation x/y error against the estimator or sim truth over decimated recorded series. |
 | Events | Chronological events from `timeline.json` and `bounds.json` (`gaps`): Driver Station mode transitions (or a notice when hardware packets were not decoded), alert activations and clears, node restarts and unclean exits from `manifest.json`, and log gaps; clicking an event seeks the recording to its timestamp. |
-| Health | Recorded playback status, `bounds.json` log gaps, active and latched alerts at the playhead, node run history and restarts from `timeline.json`, and the session's declared graph (`declared.json`, when present); explicitly notes that live registry liveness is not present in recordings rather than fabricating live rows. |
+| Health | Recorded playback status, `bounds.json` log gaps, active and latched alerts at the playhead, node run history and restarts from `timeline.json`, any `manifest.json` `studio_bridge_left_out` notice under Attention, and the session's declared graph (`declared.json`, when present); explicitly notes that live registry liveness is not present in recordings rather than fabricating live rows. |
 | Inspector | Every channel's value, unit and sample age at the playhead via `DataSource.channelSample`, with 30 s sparklines fetched only for visible expanded numeric channels (capped to 64 channels per render on large recorded dictionaries). |
 | Hardware link | `/hw/status` power, CAN bus utilization (labeled from `declared.json`'s `can_buses`), link age, clock offset, counters and fault/limit bitmasks at the playhead (or the `hardware_not_decoded` notice when hardware packets were not decoded). |
-| Session | The recording's `manifest.json` header and process table (restarts, exit codes/signals/reasons, recorder status, delivery loss, record counts, log paths) merged with `declared.json`; live registry columns (`Alive`, `Loop`, `Latency`) show `—`. |
+| Session | The recording's `manifest.json` header (including a `studio_bridge_left_out` banner when live Studio was left out at start) and process table (restarts, exit codes/signals/reasons, recorder status, delivery loss, record counts, log paths) merged with `declared.json`; live registry columns (`Alive`, `Loop`, `Latency`) show `—`. |
 | Frames | Offline local-disk camera frame browser (works identically with or without a recording open). |
 | System, Timing, Agent (live-only) | Live-only (`recorded: false`): System and Timing read the live shared-memory registry, and Agent queries the live telemetry worker/headless agent, none of which are stored in `.tlog` recordings. |
 
@@ -465,9 +477,11 @@ the commands a student types. A webroot that does not exist or holds no
 feeds, logs each missing page at startup, and answers `/` and `/drive` with
 503 naming the folder, the build command and, for a robot, installing a
 rebuilt bundle and restarting the service. The build command names a
-directory only when the webroot says which: `studio_webroot` writes
-`NOT_BUILT.txt` there with the talOS checkout its `studio_web` `path` lies
-in, and the bridge answers with that line; otherwise it names the checkout
+directory only when the webroot says which: `studio_web` writes
+`NOT_BUILT.txt` with the talOS checkout its `path` lies in (and `STALE.txt`
+when `STUDIO_STAMP.txt` does not match pinned `@talos`, which `studio_webroot`
+fails closed on), `studio_webroot` copies `NOT_BUILT.txt` into the webroot,
+and the bridge answers with that line; otherwise it names the checkout
 the workspace uses, as MODULE.bazel's `talos` override says. The bridge
 serves only files inside its webroot's real tree: a page that links out of
 it (as each file does in a sandboxed Bazel test's runfiles; `bazel run`

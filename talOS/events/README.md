@@ -204,7 +204,7 @@ environment see each other's prompt publications through `next_deadline()`:
 a loop already run to an instant is due there again when another publishes
 to it at that instant (`talos::testing::Sim` runs it again). The node layer
 chooses delivery timing and which watchers are prompt: see
-`NodeAccess::require_immediate_delivery` in `talOS/node/access.h`. A
+`NodeDetail::require_immediate_delivery` in `talOS/node/node_detail.h`. A
 `Node::subscribe` callback opened with `talos::Wake::kAtDrain` is a sequence
 watcher that is not prompt: its messages wait for a timer's drain or another
 watcher's wake, and a backlog over the cap drains again at once, as above.
@@ -400,10 +400,11 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   be earlier than those dispatches), the prompt receipts before it that
   were dispatched at or after that time (the loop reads a woken drain's
   time before its first dispatch, so those were taken in its drain, not the
-  one before). Only a receipt with a drain time of its own moves them: a
-  drain the cap cut whose next receipt is another prompt watcher's is still
-  rebuilt as the drain before it and one more
-  (`RecordedSession::drains()`, `RecordedMessage::drain`). Each drain runs
+  one before). Only a receipt with a drain time of its own moves them in
+  `RecordedSession` (`RecordedSession::drains()`, `RecordedMessage::drain`);
+  a drain the cap cut whose next receipt is another prompt watcher's is left
+  as two recorded drains there and folded back into the capped drain's final
+  pass by `ReplayInputs` (below). Each drain runs
   at its instant (`SimulatedEventLoop::drain_now`), stamped as a timer
   pass's when it was one live (it ran at the deadline of the firing
   recorded next), else as a wake's. Its instant is its event time, but never before the drain or
@@ -451,7 +452,13 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   after the drain before it (`RecordedDrain::follows`) runs at its own
   instant with nothing between, since the replayed loop's dispatches take
   no time and it would otherwise drain what was left out at the earlier
-  instant (`InputReplay.EachWatcherOfATopicWatchedTwiceTakesWhatItTookLive`).
+  instant; when a woken drain's final pass stops a sequence watcher at
+  `max_messages_per_tick` with unread messages still in its channel, a
+  following woken drain whose receipts belong only to later watchers (such
+  as a second prompt watcher whose message was published after the earlier
+  drain's time, or during the follow-up drain itself) is folded into that
+  final pass before `drain_now` so both watchers still run in their live
+  order (`InputReplay.EachWatcherOfATopicWatchedTwiceTakesWhatItTookLive`).
   So each handler sees the values it saw live, and its `event_time` too,
   except:
   - a message published during the wake-up latency past a deadline and
@@ -499,7 +506,7 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   replay runs the handler at `E` and arms for `E + P`, so a live `EXIT` in
   `[E + P, E + latency + P)` is not clamped below `E + P`; and (2) a timer that
   came due between the realtime loop's timer pass and a following backlog drain
-  (`drain_messages(at, at)`) whose handler called `exit()` has its deadline
+  (`drain_messages(at, at, woken)`) whose handler called `exit()` has its deadline
   before that drain's `event_time`, so it escapes the `> last_event` filter.
 - `ReplayInputs` runs the loop on its virtual clock to `loop_end()`, the end
   of the session for a program it did not run (or to a gap, below). Each
@@ -673,6 +680,9 @@ run must not write into a live robot's shared memory.
 
 `[FileHeader][ManifestEntry × n][schema block][Record ...]`, little-endian,
 append-only, with a CRC on the manifest and schema blocks, and on every record.
+`FileHeader`'s own identity fields (`session_id`, start timestamps,
+`process_name`) are unchecksummed, and `RecordHeader` carries no `session_id`;
+both are accepted limits of `.tlog` format version 8 (no v9 format break).
 The schema block carries each manifest entry's topic schema
 (`talOS/schema/identity.h`): its name and embedded `.bfbs` reflection schema
 bytes. Stored payloads omit trailing zero bytes; readers restore the declared
@@ -797,8 +807,9 @@ is what a node's and the bridge's exit status say, and the registry row's
 gap bit ([event log state](../introspection/README.md#event-log-state)),
 which the launcher reads in each supervision pass and once more from the row
 a run left when it reaps it, marks the member. A writer given
-`LogWriterOptions::gap_flags` (a node's or the bridge's, pointed at its
-row) ORs its bit into that word as it drops the gap's first record, while
+`LogWriterOptions::gap_flags` (or attached post-construction via
+`LogWriter::set_gap_flags`, as nodes and the bridge do once their registry
+row is claimed) ORs its bit into that word as it drops the gap's first record, while
 the word's owner (the row's generation) is still the one it was given, so
 a run killed at any point after that is marked.
 

@@ -3,6 +3,7 @@
 // DriverStation, Target/TargetLane/OperatorArming, StateMachine, session_dir,
 // and mechanisms).
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -106,7 +107,10 @@ class DevicesRig {
         (static_cast<std::uint32_t>(drive_.reverse_limit()) << 10U) |
         (static_cast<std::uint32_t>(link_.enabled()) << 11U) |
         (static_cast<std::uint32_t>(link_.fresh()) << 12U) |
-        (static_cast<std::uint32_t>(sm_.just_entered()) << 13U);
+        (static_cast<std::uint32_t>(sm_.just_entered()) << 13U) |
+        (static_cast<std::uint32_t>(
+             std::min<std::uint64_t>(link_.output_interruptions(), 0xFFFFU))
+         << 16U);
 
     state_.send(geometry::PoseEstimate{
         sample_time_ns,

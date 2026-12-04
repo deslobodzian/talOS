@@ -25,26 +25,42 @@
 //   - is active (the producer did not release it),
 //   - is fresh (younger than [robot] command_timeout_us), and
 //   - carries the consumer's current mode generation,
-// and only while robot_enabled(node). Otherwise it returns null: neutral.
+// and only while robot_enabled(node) and the Driver Station packet that
+// generation came from was sampled no earlier than where the node's hardware
+// States bound the start of the enable spell the latest shows. Otherwise it
+// returns null: neutral.
 // The devices flush enforces it: a tick in which no Target of the node
 // returned a target from a get() or source() made during that update() sends
 // every output neutral, whatever update() set (devices.h;
 // AllowUntargetedOutputs exempts a test or bench fixture).
 //
-// The mode generation is the invariant that a target issued under an earlier
-// Driver Station enable or mode never actuates. The sampler on the far side of
-// the link (the RoboRIO program, SimHardware) stamps every Driver Station
-// packet with mode_since_us, the sample time of the first packet in the
-// current mode (driver_station::ModeTracker); a disable, re-enable, mode
-// switch, e-stop or re-attach starts a new one. TargetLane::send stamps the
-// producer's own view of it into the envelope: the generation of the packet
-// its node drained last, or 0 while that view is stale, disabled or in no
-// mode. Target accepts an envelope only when that stamp is nonzero and equal
-// to the generation of the packet the consumer drained last. Receipt time
-// would not do: a target queued before a mode change and the packet that
-// changed the mode can land in one drain and share a timestamp. A Driver
-// Station that drops and comes back in the same mode keeps its generation, so
-// a producer that kept talking drives again as soon as its lane is fresh.
+// The mode generation, with the spell bound below, is what keeps a target
+// issued under an earlier Driver Station enable or mode from actuating. The
+// sampler on the far side of the link (the RoboRIO program, SimHardware)
+// stamps every Driver Station packet with mode_since_us, the sample time of
+// the first packet in the current mode (driver_station::ModeTracker); a
+// disable, re-enable, mode switch, e-stop or re-attach starts a new one.
+// TargetLane::send stamps the producer's own view of it into the envelope:
+// the generation of the packet its node drained last, or 0 while that view
+// is stale, disabled or in no mode. Target accepts an envelope only when that
+// stamp is nonzero and equal to the generation of the packet the consumer
+// drained last. Receipt time would not do: a target queued before a mode
+// change and the packet that changed the mode can land in one drain and share
+// a timestamp. A Driver Station that drops and comes back in the same mode
+// keeps its generation, so a producer that kept talking drives again as soon
+// as its lane is fresh.
+//
+// The generation is only as new as the packet the consumer holds: when the
+// packets of a disable and of the re-enable after it are lost while a State
+// of the new enable arrives, the consumer still holds a fresh packet from
+// before the disable. So Target also refuses a packet sampled before where
+// the States HardwareLink accepted bound the start of the enable spell the
+// latest shows, on the gateway clock; a packet from before the disable that
+// preceded that spell never selects (ARCHITECTURE.md "Targets" gives the
+// bound, what it costs and what it assumes of the gateway). A mode switch
+// while enabled starts no spell: the old mode's lanes drive until a packet
+// that shows the switch arrives (20 ms more for each one lost) or the held
+// packet expires, command_timeout_us after its publication.
 //
 // Target subscribes without a callback, so the node keeps draining right
 // before its timer; selection runs on every get().

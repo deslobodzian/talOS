@@ -76,6 +76,26 @@ cc_library(
     ],
 )
 
+# The thread the supervision loop hands its session file jobs to: a restart's
+# log trim, a capped log's line, the schedule start file, the lock refresh
+# (REQ-OPS-07).
+cc_library(
+    name = "session_file_worker",
+    srcs = ["session_file_worker.cc"],
+    hdrs = ["session_file_worker.h"],
+    deps = ["//talOS/process"],
+)
+
+cc_test(
+    name = "session_file_worker_test",
+    size = "small",
+    srcs = ["session_file_worker_test.cc"],
+    deps = [
+        ":session_file_worker",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "session_retention_test",
     size = "small",
@@ -144,6 +164,7 @@ cc_library(
     hdrs = ["roster.h"],
     deps = [
         ":session",
+        ":session_file_worker",
         ":supervision_policy",
         "//talOS/configuration",
         "//talOS/introspection:names",
@@ -522,6 +543,7 @@ cc_library(
         ":log_budget",
         ":roster",
         ":session",
+        ":session_file_worker",
         ":sleep_guard",
         ":spawn",
         ":supervision_policy",
@@ -807,6 +829,7 @@ py_binary(
     deps = [
         ":tlog_read",
         "//talOS/build:udp_ports",
+        "//talOS/introspection:lock_file_py",
         "//talOS/memory:shm_name",
         "@rules_python//python/runfiles",
     ],
@@ -823,6 +846,7 @@ py_test(
     deps = [
         ":tlog_read",
         "//talOS/build:udp_ports",
+        "//talOS/introspection:lock_file_py",
         "//talOS/memory:shm_name",
         "@rules_python//python/runfiles",
     ],

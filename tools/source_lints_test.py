@@ -42,10 +42,6 @@ CLEAN = {
     "tools/lint_test_time_allowlist.txt": "",
     "tools/check_node_matrix_baseline.txt": "",
     "tools/wire_codecs.txt": "",
-    # One pid-derived shared name, baselined: the testing-rules step's
-    # --base case raises it.
-    "tools/pid_name_baseline.txt": "tools/pid_name_test.py 1\n",
-    "tools/pid_name_test.py": 'import os\na = f"/tmp/a_{os.getpid()}"\n',
     "tools/scaffold_testdata/README.md": "# Scaffold\n",
     "examples/README.md": "# Examples\n",
     "bench/main_processor/configuration/robot.toml":
@@ -230,23 +226,90 @@ class SourceLintsTest(unittest.TestCase):
     def test_failing_commissioning(self):
         self._assert_failing_step("commissioning")
 
-    # Under --base the pid-name baseline only shrinks, so a
-    # commit that adds a hit and raises its line together passes the exact
-    # count alone and fails the testing-rules step only with --base.
-    def test_testing_rules_holds_the_pid_name_baseline_to_its_base(self):
+    # Any pid-derived shared name in a test source fails testing-rules
+    # unconditionally (even without --base and even if a baseline file is
+    # added).
+    def test_testing_rules_refuses_pid_derived_shared_names(self):
         self.commit({
-            "tools/pid_name_baseline.txt": "tools/pid_name_test.py 2\n",
+            "tools/pid_name_baseline.txt": "tools/pid_name_test.py 1\n",
             "tools/pid_name_test.py":
-                'import os\na = f"/tmp/a_{os.getpid()}"\n'
-                'b = f"/tmp/b_{os.getpid()}"\n'})
+                'import os\na = f"/tmp/a_{os.getpid()}"\n'})
         code, status, out = self.lints()
-        self.assertEqual(status.get("testing-rules"), "ok", out)
+        self.assertRegex(status.get("testing-rules", ""), r"^FAILED\b", out)
+        self.assertIn("tools/pid_name_test.py:2:", out)
+        self.assertEqual(code, 1, out)
         code, status, out = self.lints("--base", self.base)
         self.assertRegex(status.get("testing-rules", ""), r"^FAILED\b", out)
-        self.assertIn("tools/pid_name_test.py 2`, 1 at the base", out)
+        self.assertIn("tools/pid_name_test.py:2:", out)
         self.assertEqual(
             {s: v for s, v in status.items() if s != "testing-rules"},
             {s: "ok" for s in STEPS if s != "testing-rules"}, out)
+        self.assertEqual(code, 1, out)
+
+    # Under --base the TODO-citation baseline only shrinks, so a commit that
+    # adds a dead citation and its baseline line together passes without
+    # --base and fails todo-citations under --base.
+    def test_todo_citations_holds_its_baseline_to_its_base(self):
+        dead = "TOOLS" + "-2"
+        self.commit({
+            "docs/CITES.md": f"# Cites\n\n{dead}\n",
+            "tools/todo_citations_baseline.txt": f"{dead} docs/CITES.md\n",
+        })
+        code, status, out = self.lints()
+        self.assertEqual(status.get("todo-citations"), "ok", out)
+        code, status, out = self.lints("--base", self.base)
+        self.assertRegex(status.get("todo-citations", ""), r"^FAILED\b", out)
+        self.assertIn(f"{dead} docs/CITES.md", out)
+        self.assertEqual(
+            {s: v for s, v in status.items() if s != "todo-citations"},
+            {s: "ok" for s in STEPS if s != "todo-citations"}, out)
+        self.assertEqual(code, 1, out)
+
+    # Under --base the test-time frozen baseline only shrinks, so a commit
+    # that adds a hit and lists it in both the allowlist and the frozen file
+    # passes without --base and fails test-time under --base.
+    def test_test_time_holds_its_frozen_baseline_to_its_base(self):
+        self.commit({
+            "tools/wait_test.py": "import time\n\ntime." + "sleep(1)\n",
+            "tools/lint_test_time_allowlist.txt":
+                "tools/wait_test.py sleep 1 baseline: observed\n",
+            "tools/lint_test_time_frozen.txt":
+                "tools/wait_test.py sleep 1\n",
+        })
+        code, status, out = self.lints()
+        self.assertEqual(status.get("test-time"), "ok", out)
+        code, status, out = self.lints("--base", self.base)
+        self.assertRegex(status.get("test-time", ""), r"^FAILED\b", out)
+        self.assertIn("not in the frozen list at the base", out)
+        self.assertEqual(
+            {s: v for s, v in status.items() if s != "test-time"},
+            {s: "ok" for s in STEPS if s != "test-time"}, out)
+        self.assertEqual(code, 1, out)
+
+    # Under --base the trace unattached list only shrinks even when the base
+    # lacks the file: a commit that introduces an unattached tag and lists it
+    # passes without --base and fails trace under --base.
+    def test_trace_holds_its_unattached_baseline_to_its_base(self):
+        self.commit({
+            "docs/REQUIREMENTS.md":
+                "# Requirements\n\n## Catalogue\n\n### OPS\n\n"
+                "| ID | Requirement | P | Source | Observable | Cheapest tier |\n"
+                "|---|---|---|---|---|---|\n"
+                "| REQ-OPS-01 | Works. | P2 | ARCH | x | unit |\n\n"
+                "## Package scope\n\n"
+                "| Package | Rows |\n|---|---|\n| `bench`, `tools` | none |\n",
+            "tools/unattached_test.py": "# REQ-OPS-01\npass\n",
+            "tools/trace_unattached.txt":
+                "tools/unattached_test.py REQ-OPS-01 1\n",
+        })
+        code, status, out = self.lints()
+        self.assertEqual(status.get("trace"), "ok", out)
+        code, status, out = self.lints("--base", self.base)
+        self.assertRegex(status.get("trace", ""), r"^FAILED\b", out)
+        self.assertIn("is not in the list at the base", out)
+        self.assertEqual(
+            {s: v for s, v in status.items() if s != "trace"},
+            {s: "ok" for s in STEPS if s != "trace"}, out)
         self.assertEqual(code, 1, out)
 
     # REQ-DEV-25: commissioning diffs against --base; without one (prepush

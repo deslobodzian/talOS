@@ -7,11 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import urllib.error
-import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridge_client import bound_port
+from bridge_client import assert_http_status, bound_port, http_open
 
 # Bounds only a hang: the bridge answers and stops in milliseconds.
 HANG_S = 20
@@ -34,7 +32,8 @@ class MissingPages(unittest.TestCase):
             # No publisher: the bridge serves HTTP and waits for the segment.
             bridge = subprocess.Popen(
                 [str(workspace / "studio/bridge/studio_bridge"),
-                 f"/test/telemetry/p{os.getpid()}", "0", str(webroot)],
+                 f"/test/telemetry/p{os.getpid()}", "0", str(webroot),
+                 "--host", "127.0.0.1"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
                 try:
@@ -45,11 +44,10 @@ class MissingPages(unittest.TestCase):
                               f"{bridge.stderr.read()!r}")
                 for path in ("/", "/drive"):
                     with self.subTest(path=path):
-                        with self.assertRaises(urllib.error.HTTPError) as answer:
-                            urllib.request.urlopen(f"http://127.0.0.1:{port}{path}",
-                                                   timeout=HANG_S)
-                        self.assertEqual(answer.exception.code, 503)
-                        body = answer.exception.read().decode()
+                        _, body_bytes = assert_http_status(
+                            self, f"http://127.0.0.1:{port}{path}", 503, port,
+                            timeout=HANG_S)
+                        body = body_bytes.decode()
                         # Both remedies: a checkout builds the pages, a
                         # robot installs its bundle again.
                         self.assertIn("//studio:web_dist", body)
@@ -59,10 +57,9 @@ class MissingPages(unittest.TestCase):
                         # repository holding talOS as a submodule there.
                         self.assertNotIn("cd talos", body)
                 # Any other file is simply absent.
-                with self.assertRaises(urllib.error.HTTPError) as other:
-                    urllib.request.urlopen(f"http://127.0.0.1:{port}/favicon.svg",
-                                           timeout=HANG_S)
-                self.assertEqual(other.exception.code, 404)
+                assert_http_status(
+                    self, f"http://127.0.0.1:{port}/favicon.svg", 404, port,
+                    timeout=HANG_S)
                 bridge.send_signal(signal.SIGINT)
                 bridge.wait(timeout=HANG_S)
                 self.assertEqual(bridge.returncode, 0)
@@ -98,26 +95,25 @@ class MissingPages(unittest.TestCase):
             Path(webroot, "leak.txt").symlink_to(Path(outside, "secret.txt"))
             bridge = subprocess.Popen(
                 [str(workspace / "studio/bridge/studio_bridge"),
-                 f"/test/telemetry/p{os.getpid()}", "0", str(webroot)],
+                 f"/test/telemetry/p{os.getpid()}", "0", str(webroot),
+                 "--host", "127.0.0.1"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
                 port = bound_port(bridge)
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/",
-                                            timeout=HANG_S) as page:
+                with http_open(f"http://127.0.0.1:{port}/",
+                               timeout=HANG_S) as page:
                     self.assertEqual(page.read().decode(), "<html>inside</html>")
-                with self.assertRaises(urllib.error.HTTPError) as drive:
-                    urllib.request.urlopen(f"http://127.0.0.1:{port}/drive",
-                                           timeout=HANG_S)
-                self.assertEqual(drive.exception.code, 503)
-                body = drive.exception.read().decode()
+                _, drive_body = assert_http_status(
+                    self, f"http://127.0.0.1:{port}/drive", 503, port,
+                    timeout=HANG_S)
+                body = drive_body.decode()
                 self.assertNotIn("OUTSIDE-SECRET", body)
                 self.assertNotIn("not built", body)
                 self.assertIn(f"links to {Path(outside, 'drive.html').resolve()}", body)
-                with self.assertRaises(urllib.error.HTTPError) as leak:
-                    urllib.request.urlopen(f"http://127.0.0.1:{port}/leak.txt",
-                                           timeout=HANG_S)
-                self.assertEqual(leak.exception.code, 404)
-                self.assertNotIn("OUTSIDE-SECRET", leak.exception.read().decode())
+                _, leak_body = assert_http_status(
+                    self, f"http://127.0.0.1:{port}/leak.txt", 404, port,
+                    timeout=HANG_S)
+                self.assertNotIn("OUTSIDE-SECRET", leak_body.decode())
                 bridge.send_signal(signal.SIGINT)
                 bridge.wait(timeout=HANG_S)
                 self.assertEqual(bridge.returncode, 0)

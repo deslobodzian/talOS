@@ -28,7 +28,14 @@ int MakeResident(void* address, std::size_t size) noexcept;
 // From now on, every SharedMemoryPtr mapping in this process is made
 // resident when it is mapped, and the ones mapped already are made resident
 // now; the result covers those. Idempotent. A later mapping that mlock
-// refuses is reported once per process on stderr and kept anyway.
+// refuses is reported once per process on stderr and kept anyway, on macOS
+// and on Linux where mlockall was refused. On Linux after a successful
+// mlockall(MCL_FUTURE) the kernel locks each new mapping itself, so one past
+// RLIMIT_MEMLOCK, in a process without CAP_IPC_LOCK (which exempts it from
+// the limit), is not made at all: its mmap fails (EAGAIN) and the queue's
+// open throws. Hence the deployment's unlimited RLIMIT_MEMLOCK
+// (docs/DEPLOYMENT.md's LimitMEMLOCK=infinity, docs/INSTALL.md's grant for
+// deploy.sh run).
 Residency KeepMappingsResident() noexcept;
 
 // Whether KeepMappingsResident has been called in this process.

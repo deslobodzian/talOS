@@ -120,6 +120,8 @@ struct Node::Impl {
   // FailHostedNode was called: NodeAccess::start refuses the node, with
   // hosted_failure as the reason when it could be built.
   bool hosted_failed = false;
+  detail::HostedFailureKind hosted_failure_kind =
+      detail::HostedFailureKind::kClass;
   std::string hosted_failure;
   // A publisher on a target lane (`/<sub>/target/<source>`) is registered.
   bool writes_target_lane = false;
@@ -522,10 +524,13 @@ void NodeAccess::start(Node& node) {
   Node::Impl& impl = *node.impl_;
   if (impl.started) throw std::logic_error(impl.name + ": started twice");
   if (impl.hosted_failed) {
-    throw std::logic_error(impl.name + ": " +
-                           (impl.hosted_failure.empty()
-                                ? "a hosted C++ class failed construction"
-                                : impl.hosted_failure));
+    const char* fallback =
+        impl.hosted_failure_kind == detail::HostedFailureKind::kMechanism
+            ? "a mechanism failed construction"
+            : "a hosted C++ class failed construction";
+    throw std::logic_error(
+        impl.name + ": " +
+        (impl.hosted_failure.empty() ? fallback : impl.hosted_failure));
   }
   const bool has_tick =
       impl.update || !impl.hosted_updates.empty() || !impl.after_update.empty();
@@ -728,12 +733,16 @@ void AttachHostedNode(Node& node, std::type_index type,
 }
 
 void FailHostedNode(Node& node, std::string_view class_name,
-                    std::string_view what) noexcept {
+                    std::string_view what, HostedFailureKind kind) noexcept {
   Node::Impl& impl = *node.impl_;
-  if (impl.hosted_failed) return;  // the first failure names the class
+  if (impl.hosted_failed) return;  // the first failure names what failed
   impl.hosted_failed = true;
+  impl.hosted_failure_kind = kind;
+  const char* prefix = kind == HostedFailureKind::kMechanism
+                           ? "mechanism "
+                           : "hosted C++ class ";
   try {
-    impl.hosted_failure = "hosted C++ class " + std::string{class_name} +
+    impl.hosted_failure = std::string{prefix} + std::string{class_name} +
                           " failed construction (" + std::string{what} +
                           "), leaving what it registered on the node; the "
                           "node cannot start";

@@ -52,9 +52,10 @@ codecs unchanged, and each supplies only:
   ended; `sim_gateway` and the MuJoCo gateway do not, so their States
   depend only on the tick times) with the Driver Station's enable,
   observes the same flags in one `driver_station::ModeTracker` every tick,
-  and sends Driver Station packets stamped by it and carrying the gateway's
-  boot id (random and nonzero per program start, the one its State
-  carries);
+  and sends Driver Station packets stamped by it, sampled at the start of
+  the tick that observed them (on its States' clock, so never after that
+  tick's State), and carrying the gateway's boot id (random and nonzero per
+  program start, the one its State carries);
 - its Driver Station source (the RoboRIO's NetComm reader, a scripted one in
   simulation);
 - a UDP socket connected to one companion address (built into the RoboRIO
@@ -71,7 +72,10 @@ device kinds are TalonFX, CANcoder, Pigeon2 and the RoboRIO's digital,
 analog, encoder and PWM I/O; a controller with other devices adds a device
 type ([where a new thing goes](#where-a-new-thing-goes)). The RoboRIO
 program's saved configuration, companion-link report and console log are
-its own; the bridge relies on none of them.
+its own; the bridge relies on none of them. For 2027 FRC Systemcore hardware,
+the two-processor split stays in place: `controller_processor/rio` will be
+ported to Systemcore (`MrcLibDs` + SocketCAN CAN-FD + SmartIO + Phoenix 6
+`26.70+`) when 2027 hardware arrives.
 
 See [Data flow and byte budgets](docs/DATA_FLOW.md) for every transport,
 producer/consumer, rate, dynamic payload, and shared-memory slot size.
@@ -103,11 +107,11 @@ Allowed dependencies:
   `//talOS/devices:access_hdr`, `//talOS/hardware:{hardware,codecs}`,
   `//talOS/ipc:ipc`,
   `//talOS/rtms:{rtms,wake,process_liveness}`,
-  `//talOS/memory:{shared_memory,residency}`,
+  `//talOS/memory:{shared_memory,residency,lock_file}`,
   `//talOS/events:{events,events_os,input_replay}`,
   `//talOS/telemetry:{telemetry,channels}`, `//talOS/teleop:teleop`,
   `//talOS/node_api:node_api`, `//talOS/bridge:node_lib`,
-  `//talOS/introspection:{registry,reporter}`,
+  `//talOS/introspection:{registry,reporter,lock_file}`,
   `//talOS/launcher:launcher_lib`, `//talOS/simulation:{schedules,gateway_main}`,
   `//talOS/simulation/mujoco:{gateway_extension,game,plant,scripted_shooter,world_rules}`,
   `//talOS/simulation/mujoco/fields/rebuilt_2026:rules`,
@@ -158,7 +162,7 @@ Beside the stack:
 | `talOS/teleop` | `:node` framework teleop node; `:deadband` stick deadband calculation; declarative button/axis-to-lane mapping |
 | `talOS/schema` | `talos::Descriptor<M>` (`.bfbs` bytes, name, schema hash), `talos::schema::struct_hash`, the unit-suffix table, field paths (`:field_path`: a struct's scalar by `a/b` path, encoded from TOML by `teleop`, read per tick by `telemetry`); Python `talos_schema` and upstream `reflection` classes |
 | `talOS/build/contract.bzl` | `talos_cc_node`, `talos_py_node`, `talos_cc_shared_node` (C++ nodes for `talos.cpp_node`, linked against `libtalos_node.so`), `talos_messages`, `talos_bundle`, `talos_graph_test` and `talos_sim` (`bazel run` of a config against the simulator; the last three fed by a config's generated `robot_manifest.bzl`, `tools/sync_manifest.py`), `talos_sim_test` (runs a `talos_sim` target and fails unless every member ran once and exited 0 and the bridge received State); each names its own talOS targets by `Label`, so it works with talOS as `@talos` |
-| `talOS/mechanisms` | configured building blocks for robot nodes: `PositionMechanism`, `VelocityMechanism`, `RollerWithSensor`; depends only on `talOS/devices`' public API (handles, `robot_enabled`, `RequireInUpdate`), `talOS/node`, `talOS/configuration`, `//talOS/hardware:config` (a motor's own config: limits, frame, gains; and `hardware::OwnerTimeoutUs`, the bridge's owner timeout, which decides when a hold re-latches) and `//talOS/msgs:control`, and is used by robot code; a node still gates on its own `Target`. `talOS/node_api` wraps the classes in its C ABI, so Python nodes compose them as `talos.mechanisms` |
+| `talOS/mechanisms` | configured building blocks for robot nodes: `PositionMechanism`, `VelocityMechanism`, `RollerWithSensor`; depends only on `talOS/devices`' public API (handles, `HardwareLink::output_interruptions()`, `robot_enabled`, `RequireInUpdate`), `talOS/node`, `talOS/configuration`, `//talOS/hardware:config` (a motor's own config: limits, frame, gains) and `//talOS/msgs:control`, and is used by robot code; a node still gates on its own `Target`. `talOS/node_api` wraps the classes in its C ABI, so Python nodes compose them as `talos.mechanisms` |
 | `talOS/geometry` | header-only SO2/SE2/SO3/SE3 on Eigen 3.4 (`@eigen3`); C++ drivetrain kinematics and vision transforms |
 | `talOS/aiming` | shooter aiming library (no node): `ShotTable` (distance → flywheel, hood, time of flight; clamped and flagged outside its range), `TargetSolver` (static and shoot-on-the-move aim for a fixed shooter or a turret, bounded time-of-flight iteration) and `ReadinessGate` (ready to fire, first failing reason, tick debounce) |
 | `talOS/trajectory` | time-indexed holonomic trajectories (`sample(t)`, event markers, splits), the Choreo `.traj` loader (`@nlohmann_json`), straight-line moves between two poses (`MakeStraightLine`, trapezoidal, allocation-free into a reserved trajectory), alliance flips (rotate or mirror) and `HolonomicFollower` (feedforward plus PID to a chassis speed); depends only on `talOS/geometry` |
@@ -258,7 +262,10 @@ has nothing to say). The consumer resolves its own lanes with
 `talos::Target<M>`: `get()` returns the first lane, in the priority order the
 config gives for the current Driver Station mode, that is active, fresh and
 stamped with the consumer's current mode generation, and only while
-`robot_enabled(node)`; otherwise null, and the node goes neutral. The devices
+`robot_enabled(node)` and the Driver Station packet that generation came from
+was sampled no earlier than where the node's hardware States bound the start
+of the enable spell the latest shows (below); otherwise null, and the node
+goes neutral. The devices
 flush enforces it: a tick in which no Target of the node returned a target
 sends every output neutral, whatever `update()` set.
 `talos::AllowUntargetedOutputs(node)` (`talos.allow_untargeted_outputs`)
@@ -274,20 +281,19 @@ subsystem. A missing optional policy lane remains a warning. With
 subsystem that reads target lanes must, in each nonempty Driver Station mode,
 read at least one of that mode's policy lanes, as its `--describe` reports it,
 that has a writer; missing coverage is a graph error naming the subsystem,
-mode, and lanes. A `Target` lane a `remap` moved to another name under
-`/<subsystem>/target/` that no other source of its policy uses is that
-source's lane, and its writer covers the source's modes; one moved off the
-subsystem, or onto a name another source uses, covers nothing and is itself
-an error there (a warning without coverage; [NAMING.md](talOS/NAMING.md#topics)).
+mode, and lanes. Coverage judges remapped `Target` lanes by their policy source under
+[NAMING.md](talOS/NAMING.md#topics)'s remap-tying rule (an untied remap
+covers no mode and is itself a graph finding).
 `commissioned = true` requires
 target coverage as `require_target_coverage = true` does (the config file's
 `commissioned`, not `--sim`'s in-memory one), and config load refuses it
 beside an explicit `require_target_coverage = false`; a subsystem with no
 producer for a mode yet empties that mode in its `[targets]`.
 
-The mode generation is what keeps a target issued under an earlier enable or
-mode from ever actuating. The RoboRIO program (and `SimHardware`,
-`send_joystick`) stamps each Driver Station packet with `mode_since_us` via one
+The mode generation, with the spell bound below, is what keeps a target
+issued under an earlier enable or mode from actuating, except across a mode
+switch while enabled whose packets are lost (below). The RoboRIO program
+(and `SimHardware`, `send_joystick`) stamps each Driver Station packet with `mode_since_us` via one
 `driver_station::ModeTracker`: the time of the first observation in the current
 mode; the RoboRIO observes every hardware tick independently of the 20 ms packet
 publication cadence. Disabling, re-enabling, switching mode,
@@ -305,6 +311,46 @@ change and the packet that changes the mode can be drained together, at one
 instant. A Driver Station link that drops and returns in the same mode keeps
 its generation.
 
+The generation is only as new as the packet the consumer holds. If every
+packet of a disable and of the re-enable after it is lost before the bridge
+while a State of the new enable arrives, the consumer still holds a fresh
+packet from before the disable, and the producer, blind to the same loss,
+still stamps its generation. So `Target::get` also refuses a packet sampled
+before where the States the node accepted bound the start of the enable
+spell the latest shows, on the gateway clock: on the first State it accepts
+of a gateway boot (its own start, or a new boot), that State's sample time;
+on an enable edge between consecutive States (`sequence` + 1), 1 µs after
+the disabled State's; after a sequence gap holding a new epoch or an enable
+edge, the new State's; otherwise where it was. A packet sampled before the
+disable that preceded that spell is never selected. A packet of a later
+spell than the held State shows (States lost while packets arrive) is, and
+the gateway refuses the requests built from that older State by their
+epoch. A packet with boot id 0 (`send_joystick`), which the boot check
+exempts, is held to this bound like any other. This rests on what every
+controller processor does ([two processors](#two-processors)): a packet is
+sampled at its tick's start, no later than that tick's State and after the
+previous one's; its enable and its packet's mode come from the same flags in
+one tick, except
+that a tick with its socket closed runs the gateway disabled and sends
+nothing (the epoch moves, the generation does not); and the shared
+`hardware::Gateway` starts a new epoch on each enable and disable edge,
+except while a configuration is in progress, when its States show neither
+configured nor enabled and the commit starts one. Each exception only
+refuses more. (`testing::SimHardware` keeps the packet timing and the epoch
+on each edge; a test sets its enable and its packet apart.) A normal enable,
+and a new epoch between consecutive enabled States, add no neutral tick.
+After a State gap holding an edge or a new epoch (a socket reopen is one), a
+gateway boot, or the node's start, the node is neutral until a packet
+sampled no earlier than that State arrives: up to 20 ms plus one gateway
+tick, and 20 ms more for each such packet lost; once the held packet
+expires, `command_timeout_us` after its publication, the node is neutral
+with or without the gate until a newer packet arrives. A mode switch while
+enabled starts no spell and no epoch, and the State does not carry the
+mode: until a packet that shows the switch arrives (20 ms more for each one
+lost), or the held packet expires `command_timeout_us` after its
+publication, the old mode's producers keep stamping the old generation and
+its lanes keep driving.
+
 The generation does not stop a producer from turning a joystick held through
 a disable into a new target of the next generation. A producer of operator
 input therefore opens its lanes with a `talos::OperatorArming` (`target.h`;
@@ -312,21 +358,24 @@ input therefore opens its lanes with a `talos::OperatorArming` (`target.h`;
 evaluates it on every reading of its inputs. An evaluation that finds every input neutral, while the Driver Station shows a mode, arms it;
 until then the lane's `send()` goes out as a release. It disarms at startup;
 when the Driver Station shows no mode, a new generation or a new gateway
-boot (so after a disable, however brief, even one no evaluation sampled);
+boot (so after a disable, however brief, even one no evaluation sampled,
+once a packet of the new generation arrives; until then its lane carries an
+older generation, which no `Target::get` selects once its hardware State
+shows the new enable spell, and the gateway refuses by epoch the requests
+built from an older State);
 when the link recovers from a stale spell (sampled or not); when the
-producer's evaluations stop for `command_timeout_us`; and on `disarm()`. A
+producer's evaluations stop for `command_timeout_us`; and on `disarm()`. Any
 non-bridge node that explicitly reads the Driver Station (constructs
 `talos::DriverStation` / `talos.DriverStation` or directly subscribes to
-`/hw/state/driver_station`) and publishes any target lane in a subsystem's
-`teleop` target policy (one named by a `teleop` source, or the lane a `remap`
-moved a subsystem's `Target` to read a `teleop` source from) must open that
-lane with a `talos::OperatorArming` (marking the endpoint `operator_arming`;
-REQ-SAFE-14). Both node startup
-(live runs, standalone binaries, `testing::Sim`, and `--allow-graph-errors`,
-including lazy `DriverStation` or lane opens in `update()`) and `LintGraph`
-refuse an unarmed `teleop`-policy lane on an explicit Driver Station reader,
-and the launcher's live endpoint check (`EndpointMismatch`) compares both
-`operator_arming` and `internal_driver_station`. Nodes that subscribe to
+`/hw/state/driver_station`) must open every `teleop`-policy target lane it
+publishes with a `talos::OperatorArming` (marking the endpoint
+`operator_arming`; REQ-SAFE-14; lane resolution and graph-lint rules in
+[NAMING.md](talOS/NAMING.md#topics)). Node startup refuses an unarmed
+`teleop`-policy lane on such a node across live runs, standalone binaries,
+`testing::Sim`, and `--allow-graph-errors` (including lazy `DriverStation`
+or lane opens in `update()`), and the launcher's live endpoint check
+(`EndpointMismatch`) compares both `operator_arming` and
+`internal_driver_station`. Nodes that subscribe to
 `/hw/state/driver_station` only through internal `Target`/`TargetLane`/
 `OperatorArming` plumbing (such as coordinators like `Superstructure`, whose
 watcher carries `internal_driver_station`), and explicit Driver Station
@@ -457,7 +506,12 @@ configuration/subsystems/*.toml [subsystem] name, node = "//...:node", period_us
 A manifest entry may also set `node = "//...:target"`, which overrides the
 subsystem file's `node`, so one set of subsystem files can serve two manifests
 (see `examples/superstructure/config/`). A single-file `robot.toml` with
-`[subsystems.<name>]` tables also works; most test configs use it. Config
+`[subsystems.<name>]` tables also works; most test configs use it. A config
+may `include` one other (which includes none): its keys merge over that
+file's, and the subsystems of both are kept whichever form each uses, a
+`[subsystems.<name>]` table merging over an included entry of its name;
+config load refuses an entry naming a subsystem the included file defines
+as a table, naming both files. Config
 load refuses a robot config, include, subsystem or defaults file whose name
 does not end in `.toml`, naming the file: `tools/check_commissioning.py`
 finds the configs it guards by that suffix (RULES.md 4), and `talos_bundle`,

@@ -604,11 +604,13 @@ void HardwareNode::TickWithBudget(uint64_t now_us, int receive_budget) {
        (last_probe_send_us_ == 0 ||
         ElapsedUs(now_us, last_probe_send_us_) >= kProbePeriodUs)) ||
       (probe_waiting_ &&
-       ElapsedUs(now_us, last_probe_send_us_) > kProbeRetryUs)) {
+       ElapsedUs(now_us, last_probe_send_us_) > ProbeRetryUs(now_us))) {
     if (SendToGateway(protocol::FrameType::kClockProbe, now_us, nullptr, 0) ==
         protocol::UdpStatus::kOk) {
       last_probe_send_us_ = now_us;
       probe_waiting_ = true;
+      recent_probes_us_[next_recent_probe_] = now_us;
+      next_recent_probe_ = (next_recent_probe_ + 1) % kRecentProbes;
     }
   }
   // 1. Process incoming UDP frames from Gateway, at most `limit`
@@ -947,21 +949,54 @@ void HardwareNode::HandleGatewayFrame(const protocol::DecodedFrame& frame,
     state_decode_failure_logged_ = false;
 
     ++states_received_;
-    // Ordering and forward-jump gate first, before anything is touched: the
-    // clock mapping takes a State only when it opens a boot never seen or is
-    // strictly newer than the last accepted one of its gateway boot without an
-    // unconfirmed jump past elapsed bridge time + ClockOffsetEstimator's jitter
-    // and drift bound (a subsequent State past the bound that is physically
-    // consistent with the pending candidate re-syncs the anchor to recover
-    // from unseen-boot stall/tail-drop; duplicates and reordered frames return
-    // early without clearing the candidate, while normal accepted frames or a
-    // boot change clear it). A
-    // duplicate, a reordered frame (with whatever older epoch or enable edge it
-    // carries), an isolated or inconsistent corrupt far-future timestamp, or a
-    // datagram delayed from a retired boot is dropped whole, counted in
+    // Boot admission, then the ordering and forward-jump gate, before
+    // anything is touched. A State of a boot this bridge has left is dropped
+    // whatever it echoes. Once a boot is current, a State of an unseen boot
+    // enters it only when it echoes one of this bridge's recent clock probes
+    // newer than the one the current boot was entered on
+    // (AnswersRecentProbe): its gateway is the one this bridge's datagrams
+    // reach now, which a stray, a forged datagram, a second gateway that
+    // never received them or a gateway reached before the current one is
+    // not (REQ-SAFE-11). Within the current boot the
+    // clock mapping takes a State only when it is strictly newer than the
+    // last accepted one without an unconfirmed jump past elapsed bridge time
+    // + ClockOffsetEstimator's jitter and drift bound (a subsequent State
+    // past the bound that is physically consistent with the pending
+    // candidate re-syncs the anchor to recover from a stall/tail-drop;
+    // duplicates and reordered frames return early without clearing the
+    // candidate, while normal accepted frames or a boot change clear it). A
+    // duplicate, a reordered frame (with whatever older epoch or enable edge
+    // it carries), an isolated or inconsistent corrupt far-future timestamp,
+    // a datagram delayed from a retired boot, or a State of an unseen boot
+    // that answers no probe is dropped whole, counted in
     // clock_ignored_count: it must not advance or roll back the identity,
-    // refresh freshness, invalidate healthy requests or trigger a config push.
-    if (!clock_.Observe(state.boot_id, state.sample_time_us, now_us)) {
+    // refresh freshness, invalidate healthy requests or trigger a config
+    // push.
+    if (!clock_.Observe(
+            state.boot_id, state.sample_time_us, now_us,
+            AnswersRecentProbe(state.clock_probe_time_us, now_us))) {
+      if (state.boot_id != clock_.boot_id() && !clock_.retired(state.boot_id)) {
+        // An unseen boot that has not answered a probe: a stray, or a real
+        // reboot that has not received one yet. Probes go out every
+        // kProbePeriodUs while this lasts (ProbeRetryUs), so a reboot
+        // answers within a few gateway ticks. One line per episode, and at
+        // most one every kUnansweredBootLogPeriodUs, so strays spaced just
+        // past the timeout cannot flood the log.
+        if (!UnansweredBootPending(now_us) &&
+            (!unanswered_boot_logged_us_ ||
+             ElapsedUs(now_us, *unanswered_boot_logged_us_) >=
+                 kUnansweredBootLogPeriodUs)) {
+          unanswered_boot_logged_us_ = now_us;
+          std::fprintf(stderr,
+                       "hardware_node: gateway boot %llu answers none of "
+                       "this bridge's recent clock probes; its States are "
+                       "dropped and the bridge stays on boot %llu until one "
+                       "does\n",
+                       static_cast<unsigned long long>(state.boot_id),
+                       static_cast<unsigned long long>(clock_.boot_id()));
+        }
+        unanswered_boot_receipt_us_ = now_us;
+      }
       return;
     }
     if (probe_waiting_ && state.clock_probe_time_us != 0 &&
@@ -992,6 +1027,14 @@ void HardwareNode::HandleGatewayFrame(const protocol::DecodedFrame& frame,
       }
       // The new boot's Driver Station clock restarted with it.
       last_ds_sample_time_us_.reset();
+      // The boot that was waiting for an answer (if this is not it, its next
+      // unanswered State starts a new episode).
+      unanswered_boot_receipt_us_.reset();
+      entering_probe_us_ =
+          (last_boot_id_ != 0 ||
+           AnswersRecentProbe(state.clock_probe_time_us, now_us))
+              ? state.clock_probe_time_us
+              : 0;
       ReportGatewayBuild(state);
     }
     // Configured means the current gateway boot acknowledged our config.
@@ -1264,6 +1307,26 @@ void HardwareNode::ReportLogFailure() {
   }
 }
 
+bool HardwareNode::AnswersRecentProbe(uint64_t echo_us, uint64_t now_us) const {
+  if (echo_us == 0 || echo_us > now_us ||
+      now_us - echo_us >= config_.command_timeout_us ||
+      echo_us <= entering_probe_us_) {
+    return false;
+  }
+  return std::find(recent_probes_us_.begin(), recent_probes_us_.end(),
+                   echo_us) != recent_probes_us_.end();
+}
+
+bool HardwareNode::UnansweredBootPending(uint64_t now_us) const {
+  return unanswered_boot_receipt_us_ &&
+         ElapsedUs(now_us, *unanswered_boot_receipt_us_) <
+             config_.command_timeout_us;
+}
+
+uint64_t HardwareNode::ProbeRetryUs(uint64_t now_us) const {
+  return UnansweredBootPending(now_us) ? kProbePeriodUs : kProbeRetryUs;
+}
+
 bool HardwareNode::StateFresh(uint64_t now_us) const {
   if (!state_accepted_) return false;
   const uint64_t age_us =
@@ -1312,7 +1375,7 @@ uint64_t HardwareNode::NextDutyUs(uint64_t now_us) const {
     next_us = std::min(
         next_us, at_us > now_us ? at_us : SaturatingAdd(now_us, kRetryUs));
   };
-  // Clock probe: every kProbePeriodUs, replaced once more than kProbeRetryUs
+  // Clock probe: every kProbePeriodUs, replaced once more than ProbeRetryUs
   // goes unanswered. A closed socket's reopen stands in for it, and for the
   // command below: neither can go out before it.
   const bool socket_closed = socket_lost_ && !peer_.IsOpen();
@@ -1324,7 +1387,7 @@ uint64_t HardwareNode::NextDutyUs(uint64_t now_us) const {
             ? now_us
             : SaturatingAdd(last_probe_send_us_, kProbePeriodUs));
   } else {
-    due(SaturatingAdd(last_probe_send_us_, kProbeRetryUs + 1));
+    due(SaturatingAdd(last_probe_send_us_, ProbeRetryUs(now_us) + 1));
   }
   if (status_pub_) {
     due(statuses_published_ == 0

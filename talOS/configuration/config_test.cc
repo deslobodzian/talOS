@@ -284,7 +284,7 @@ dio_b = 4
   // A refused gain names its motor, slot, key and value.
   for (const auto& [body, named] :
        {std::pair{"slot0 = { p = -0.5 }\n", "slot0.p = -0.5"},
-        std::pair{"slot2 = { g = -0.25 }\n", "slot2.g = -0.25"}}) {
+        std::pair{"slot2 = { v = -0.25 }\n", "slot2.v = -0.25"}}) {
     const std::string config =
         std::string("[subsystems.test.motors.m2]\ncan_id = 2\n") + body;
     try {
@@ -296,6 +296,10 @@ dio_b = 4
       EXPECT_NE(what.find(named), std::string::npos) << what;
     }
   }
+  // Negative finite s and g are accepted (e.g., over-sprung arms).
+  EXPECT_NO_THROW(
+      static_cast<void>(Parse("[subsystems.test.motors.m2]\ncan_id = 2\n"
+                              "slot2 = { s = -0.1, g = -0.25 }\n")));
   ExpectRejected(R"(
 [subsystems.test.sensors.imu]
 type = "Pigeon2"
@@ -1450,20 +1454,22 @@ TEST_F(ManifestTest, SimulationMujocoSeedDefaultsToOneAndTakesTheFullRange) {
   }
 }
 
-// [simulation.mujoco] sleeping: off when no file sets it, on when one does,
-// an include's value kept unless robot.toml sets its own.
+// [simulation.mujoco] sleeping: on by default when no file sets it, off when
+// a file sets sleeping = false, and an include's value is kept unless
+// robot.toml sets its own.
 // REQ-DEV-37
-TEST_F(ManifestTest, SimulationMujocoSleepingIsOffUnlessAFileSetsIt) {
+TEST_F(ManifestTest, SimulationMujocoSleepingIsOnUnlessAFileSetsIt) {
   Write("robot.xml", "<mujoco/>\n");
   const struct {
     const char* robot_line;  // robot.toml's, after robot_model
     const char* base;        // base.toml, included when set
     bool sleeping;
   } cases[] = {
-      {"", nullptr, false},
+      {"", nullptr, true},
       {"sleeping = true\n", nullptr, true},
       {"sleeping = false\n", nullptr, false},
-      {"", "[simulation.mujoco]\nsleeping = true\n", true},
+      {"", "[simulation.mujoco]\nsleeping = false\n", false},
+      {"sleeping = true\n", "[simulation.mujoco]\nsleeping = false\n", true},
       {"sleeping = false\n", "[simulation.mujoco]\nsleeping = true\n", false},
   };
   for (const auto& c : cases) {
@@ -1902,6 +1908,48 @@ node = "//py:extra"
   Write("bad_missing.toml", "include = \"missing.toml\"\n");
   EXPECT_THROW(ParseRobotConfig((dir_ / "bad_missing.toml").string()),
                std::invalid_argument);
+}
+
+// An include takes the whole robot whichever form either file lists its
+// subsystems in: a base of [subsystems.<name>] tables keeps them under a
+// file that adds [[subsystems]] entries, and a name both files define is
+// refused, naming both, since neither form says which one wins.
+// REQ-CONTRACT-46
+TEST_F(ManifestTest, IncludeKeepsBaseSubsystemTablesUnderAManifest) {
+  Write("subsystems/probe.toml",
+        "[subsystem]\nname = \"probe\"\n[motors.spin]\ncan_id = 2\n");
+  Write("subsystems/arm.toml",
+        "[subsystem]\nname = \"arm\"\n[motors.other]\ncan_id = 3\n");
+  Write("robot.toml",
+        "[subsystems.arm]\nnode = \"//robot/arm:node\"\n"
+        "[subsystems.arm.motors.lift]\ncan_id = 1\n");
+  Write("robot_bench.toml",
+        "include = \"robot.toml\"\n[[subsystems]]\nname = \"probe\"\n"
+        "path = \"subsystems/probe.toml\"\n");
+  const auto cfg = ParseRobotConfig((dir_ / "robot_bench.toml").string());
+  const auto* arm = cfg.GetSubsystemTable("arm");
+  ASSERT_NE(arm, nullptr) << "the base's [subsystems.arm] was dropped";
+  EXPECT_EQ((*arm)["node"].value_or(std::string{}), "//robot/arm:node");
+  EXPECT_NE(cfg.GetSubsystemTable("probe"), nullptr);
+  std::vector<std::string> motors;
+  for (const auto& motor : cfg.hardware.motors) {
+    motors.emplace_back(motor.name.str());
+  }
+  EXPECT_NE(std::find(motors.begin(), motors.end(), "lift"), motors.end());
+  EXPECT_NE(std::find(motors.begin(), motors.end(), "spin"), motors.end());
+
+  Write("robot_clash.toml",
+        "include = \"robot.toml\"\n[[subsystems]]\nname = \"arm\"\n"
+        "path = \"subsystems/arm.toml\"\n");
+  try {
+    ParseRobotConfig((dir_ / "robot_clash.toml").string());
+    ADD_FAILURE() << "a subsystem defined in both forms was accepted";
+  } catch (const std::invalid_argument& error) {
+    const std::string what = error.what();
+    EXPECT_NE(what.find("arm"), std::string::npos) << what;
+    EXPECT_NE(what.find("robot_clash.toml"), std::string::npos) << what;
+    EXPECT_NE(what.find("robot.toml"), std::string::npos) << what;
+  }
 }
 
 // `[robot] simulation_only` reaches the config through an

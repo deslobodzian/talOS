@@ -553,7 +553,7 @@ int Run(const Options& o) {
   const bool rectify = !map1.empty();
 
   field_sim::FieldLayoutData field;
-  bool field_bounds = false;
+  std::optional<FieldBounds> field_bounds;
   if (o.aprilgrid) {
     field.layout = AprilGridLayout(*o.aprilgrid, o.grid_variant);
   } else {
@@ -561,7 +561,7 @@ int Run(const Options& o) {
                                             o.tag_size_m, &field, &error)) {
       Die(error);
     }
-    field_bounds = field.dims.length_m > 0 && field.dims.width_m > 0;
+    field_bounds = FieldBoundsFromDims(field.dims.length_m, field.dims.width_m);
   }
   const auto mounting = CameraMounting::FromExtrinsics(
       o.mount[0], o.mount[1], o.mount[2], o.mount[3], o.mount[4], o.mount[5]);
@@ -629,15 +629,11 @@ int Run(const Options& o) {
     f.solve_ms = t3 - t2;
   }
 
-  // The node publishes an estimate (AcceptEstimate) when it is valid, within
-  // the reprojection gate and, on a field, inside the field rectangle.
+  // The camera node's publish gate (AcceptPoseEstimate in localization.h),
+  // or its explicit off-field mode when no field rectangle is present
+  // (--aprilgrid or --detect-only).
   auto published = [&](const RobotPoseEstimate& e) {
-    const auto& t = e.T_field_robot.translation();
-    return e.validity.valid && t.allFinite() &&
-           e.reprojection_error_px <= validation.max_reprojection_error_px &&
-           (!field_bounds ||
-            (t.x() >= 0 && t.y() >= 0 && t.x() <= field.dims.length_m &&
-             t.y() <= field.dims.width_m));
+    return ShouldPublishEstimate(e, validation, field_bounds);
   };
   const auto& optical = mounting.T_robot_camera;
 
@@ -828,9 +824,10 @@ int Run(const Options& o) {
                          : "");
   out.Line(
       "detector: decimate %.1f threads %d sigma %.1f refine %d hamming<=%d "
-      "margin>=%.0f; floor prior %s; layout tags %zu",
+      "margin>=%.0f; floor prior %s; field bounds %s; layout tags %zu",
       o.decimate, o.threads, o.sigma, o.refine_edges ? 1 : 0, o.hamming,
-      o.min_margin, o.floor_prior ? "on" : "off", field.layout.size());
+      o.min_margin, o.floor_prior ? "on" : "off",
+      field_bounds.has_value() ? "on" : "off (off-field)", field.layout.size());
   if (o.detect_only) {
     out.Line(
         "DETECT-ONLY: no tag layout; every pose, range, reprojection, "

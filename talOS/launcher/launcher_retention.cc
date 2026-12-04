@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -513,9 +514,12 @@ bool Launcher::CreateSessionDirectory(const config::RobotConfig& config,
                                       const std::string& record) {
   const std::filesystem::path current{options_.output_dir};
   std::error_code error;
-  session_directory_ =
+  auto created =
       SessionDirectoryLock::Create(current, options_.create_session_directory,
                                    error, options_.lock_session_directory);
+  session_directory_ =
+      created ? std::make_shared<SessionDirectoryLock>(std::move(*created))
+              : nullptr;
   if (!session_directory_) {
     std::cerr << "launcher: cannot create the session directory "
               << current.string() << " (" << error.message() << ")";

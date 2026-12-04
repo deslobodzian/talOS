@@ -112,10 +112,10 @@ py_library(
 # Over 5 s: two real installs (bench_bundle and bench_py_bundle), each paying
 # deploy.sh's warm-up and graph check for every member, plus Studio HTTP
 # serving (relocation_bundle is tested in relocation_bundle_test); integration
-# lane.
+# lane. Sized medium (300 s) for macOS first-exec margin (~42 s on Mac mini).
 py_test(
     name = "bundle_test",
-    size = "small",
+    size = "medium",
     srcs = ["bundle_test.py"],
     data = [
         ":bench_bundle",

@@ -6,11 +6,12 @@ import org.gradle.language.cpp.tasks.CppCompile
 // hardware gateway. Everything else in talOS builds with Bazel, and the tests
 // for the gateway live there (//talOS/hardware:gateway_test). The GradleRIO
 // tests (src/test/cpp) cover only this program's own sources: desktop
-// simulation regressions for the Phoenix backend, the config store, the
-// simulated Driver Station, the Driver Station reader, the logger, the
-// companion link reporter, the loop watchdog, the loop's wake schedule, the
-// loop's Driver Station generations and packet cadence and the loop's console
-// lines;
+// simulation regressions for the Phoenix backend, the config store and
+// persister, the simulated Driver Station, the Driver Station reader, the
+// logger, the companion link reporter, the loop watchdog, socket retry, the
+// loop's wake schedule, the loop's Driver Station generations and packet
+// cadence, the loop's console lines, CAN bus health and sampling, and the
+// simulated HAL pin rule;
 // there is no command-based framework.
 plugins {
     id "cpp"
@@ -673,11 +674,11 @@ model {
     }
     testSuites {
         // Desktop tests of this program's sources (src/test/cpp): the
-        // PhoenixBackend simulation regressions, ConfigStore,
+        // PhoenixBackend simulation regressions, ConfigStore, ConfigPersister,
         // SimDriverStation, DriverStationReader, RobotSafety, RioLog,
         // CompanionLink, LoopWatchdog, SocketRetry, LoopSchedule, LoopConsole,
-        // CanBusHealth and PinRule (talOS's pin rule against the simulated
-        // HAL).
+        // CanBusHealth, CanBusSampler and PinRule (talOS's pin rule against
+        // the simulated HAL).
         // The suite itself is auto-created per component by the google-test
         // plugin; this only points it at our sources and dependencies.
         frcUserProgramTest {
@@ -701,15 +702,15 @@ tasks.register("buildRio") {
 }
 
 // Stable entry point for the desktop tests in src/test/cpp (PhoenixBackend
-// simulation regressions, ConfigStore, SimDriverStation,
+// simulation regressions, ConfigStore, ConfigPersister, SimDriverStation,
 // DriverStationReader, RobotSafety, RioLog, CompanionLink, LoopWatchdog,
-// SocketRetry, LoopSchedule, LoopConsole, CanBusHealth, PinRule). The
-// google-test plugin creates one RunTestExecutable task per desktop variant
-// (runFrcUserProgramTest<Platform><BuildType>GoogleTestExe),
+// SocketRetry, LoopSchedule, LoopConsole, CanBusHealth, CanBusSampler,
+// PinRule). The google-test plugin creates one RunTestExecutable task per
+// desktop variant (runFrcUserProgramTest<Platform><BuildType>GoogleTestExe),
 // so CI pins this aggregator instead of a platform-specific variant name.
 // It also runs rioBuildStampTest, the build's own revision-stamp check.
 tasks.register("phoenixTest") {
-    description = 'Run the RoboRIO program desktop tests (PhoenixBackend sim, ConfigStore, SimDriverStation, DriverStationReader, RobotSafety, RioLog, CompanionLink, LoopWatchdog, SocketRetry, LoopSchedule, LoopConsole, CanBusHealth, PinRule) and rioBuildStampTest'
+    description = 'Run the RoboRIO program desktop tests (PhoenixBackend sim, ConfigStore, ConfigPersister, SimDriverStation, DriverStationReader, RobotSafety, RioLog, CompanionLink, LoopWatchdog, SocketRetry, LoopSchedule, LoopConsole, CanBusHealth, CanBusSampler, PinRule) and rioBuildStampTest'
     group = 'verification'
     def runTasks = tasks.matching { it.name.startsWith('runFrcUserProgramTest') }
     dependsOn runTasks, 'rioBuildStampTest'

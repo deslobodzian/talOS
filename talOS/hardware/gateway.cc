@@ -190,7 +190,6 @@ void Gateway::CommitConfiguration(const Config& config) {
   for (const uint16_t id : backend_.UnavailableDevices()) {
     MarkUnavailable(id, state_.sample_time_us + kRestoreInitialBackoffUs);
   }
-  send_failed_.clear();
   last_requests_.fill(MotorRequest{});
   motor_drives_from_.fill(0);
   position_reference_.fill(PositionReference{});
@@ -232,6 +231,12 @@ Gateway::RestoreTimer& Gateway::RestoreTimerOf(uint16_t id) {
     if (config_.sensors[i].id == id) return restore_timers_[kMaxMotors + i];
   }
   return restore_timers_.back();
+}
+
+bool Gateway::WithinRepeatRestoreWindow(const RestoreTimer& timer,
+                                        uint64_t now_us) {
+  return timer.has_restored && now_us - std::min(now_us, timer.restored_at_us) <
+                                   kRepeatRestoreWindowUs;
 }
 
 void Gateway::MarkUnavailable(uint16_t id, uint64_t retry_at_us) {
@@ -278,13 +283,6 @@ bool Gateway::MayDrive(std::size_t i) const {
 bool Gateway::ApplyMotors(std::span<const MotorRequest> requests) {
   if (!backend_.Apply(requests)) return false;
   const auto failed = backend_.ApplyFailedDevices();
-  // A driving send that went out: that motor's sends work again.
-  for (const auto& r : requests) {
-    if (r.mode != Mode::kNeutral &&
-        std::find(failed.begin(), failed.end(), r.id) == failed.end()) {
-      send_failed_.erase_value(r.id);
-    }
-  }
   // An empty motor configuration still allows independent DIO/PWM owners.
   return requests.empty() ||
          !std::all_of(requests.begin(), requests.end(), [&](const auto& r) {
@@ -340,19 +338,14 @@ bool Gateway::IsolateFailedMotors() {
     // with backoff, and only a post-isolation observation re-authorizes it.
     restoring_ids_.erase_value(id);
     auto& timer = RestoreTimerOf(id);
-    const bool send_failed = std::find(send_failed_.begin(), send_failed_.end(),
-                                       id) != send_failed_.end();
-    if (!send_failed || now - std::min(now, timer.restored_at_us) >=
-                            kRepeatSendFailureWindowUs) {
-      // A first failure: restored at once.
+    if (!WithinRepeatRestoreWindow(timer, now)) {
+      // A first failure (or outside the sustained-healthy window): restored
+      // at once.
       MarkUnavailable(id, now);
-      if (!send_failed && send_failed_.size() < send_failed_.capacity()) {
-        send_failed_.push_back(id);
-      }
     } else {
-      // It failed again soon after a restore with no driving send of it out
-      // since, so that restore did not fix it: retried as a failed restore
-      // is, after its backoff, which doubles.
+      // It failed again inside kRepeatRestoreWindowUs of its last restore
+      // (even if driving sends succeeded in between): retried as a failed
+      // restore is, after its backoff, which doubles.
       unavailable_.push_back(id);
       timer.retry_at_us = now + timer.backoff_us;
       timer.backoff_us = std::min(timer.backoff_us * 2, kRestoreMaxBackoffUs);
@@ -405,14 +398,15 @@ void Gateway::PollResets() {
           }
         }
       }
-      // A restored device keeps its backoff (a send-failed motor that fails
-      // again soon waits it out: IsolateFailedMotors); one this restore left
-      // unavailable is retried after it, and it doubles. A device reset or
-      // isolated during the restore left restoring_ids_ and keeps the
-      // schedule that gave it.
+      // A restored device keeps its backoff and records when its restore
+      // ended (a send failure or reset within kRepeatRestoreWindowUs waits
+      // out that backoff); one this restore left unavailable is retried after
+      // it, and it doubles. A device reset or isolated during the restore left
+      // restoring_ids_ and keeps the schedule that gave it.
       for (const auto id : restoring_ids_) {
         auto& timer = RestoreTimerOf(id);
         timer.restored_at_us = now;
+        timer.has_restored = true;
         if (!DeviceUnavailable(id)) continue;
         timer.retry_at_us = now + timer.backoff_us;
         timer.backoff_us = std::min(timer.backoff_us * 2, kRestoreMaxBackoffUs);
@@ -424,12 +418,44 @@ void Gateway::PollResets() {
   if (!backend_.PollDeviceResets(reset_ids)) reset_ids.clear();
   FindPositionJumps(reset_ids);
   if (!reset_ids.empty()) {
+    const uint64_t now = state_.sample_time_us;
     state_.counters.device_reset_count += reset_ids.size();
-    // A reset starts the device's restore over: at once, at the first
-    // backoff, whatever else is unavailable.
     for (auto id : reset_ids) {
-      restoring_ids_.erase_value(id);
-      MarkUnavailable(id, state_.sample_time_us);
+      const bool was_restoring =
+          std::find(restoring_ids_.begin(), restoring_ids_.end(), id) !=
+          restoring_ids_.end();
+      if (was_restoring) restoring_ids_.erase_value(id);
+      const bool already_unavailable = DeviceUnavailable(id);
+      auto& timer = RestoreTimerOf(id);
+      if (already_unavailable && !was_restoring) {
+        // Already masked and waiting out its scheduled restore: preserve the
+        // schedule so flapping resets neither bypass backoff nor defer a due
+        // retry forever.
+        continue;
+      }
+      if (!WithinRepeatRestoreWindow(timer, now)) {
+        // First reset (or outside kRepeatRestoreWindowUs): restore at once.
+        // If it interrupted an in-flight restore, record this attempt so
+        // further resets inside the window back off rather than spinning.
+        if (was_restoring) {
+          timer.restored_at_us = now;
+          timer.has_restored = true;
+        }
+        MarkUnavailable(id, now);
+      } else {
+        // Repeat reset inside kRepeatRestoreWindowUs: rate-limit restores by
+        // exponential backoff while keeping the device isolated and neutral.
+        if (!already_unavailable) {
+          if (unavailable_.size() == unavailable_.capacity()) continue;
+          unavailable_.push_back(id);
+        }
+        if (was_restoring) {
+          timer.restored_at_us = now;
+          timer.has_restored = true;
+        }
+        timer.retry_at_us = now + timer.backoff_us;
+        timer.backoff_us = std::min(timer.backoff_us * 2, kRestoreMaxBackoffUs);
+      }
     }
   }
   MaskUnavailable();

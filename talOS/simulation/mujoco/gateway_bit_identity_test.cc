@@ -282,7 +282,7 @@ config::RobotConfig GameConfig(uint64_t seed, bool sleeping = false) {
          "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
          "field = \"rebuilt_2026\"\nseed = "
       << seed << "\n"
-      << (sleeping ? "sleeping = true\n" : "");
+      << (sleeping ? "" : "sleeping = false\n");
   return config::ParseRobotConfig((dir / "robot.toml").string());
 }
 
@@ -512,11 +512,14 @@ TEST(MujocoGatewayBitIdentity, AOneMicrosecondShiftChangesWhatFollows) {
                           << " left every later State identical";
 }
 
-// REQ-DEV-37: with [simulation.mujoco] sleeping = true, two game runs give
-// the same States and matches every tick and end in the same world, bit for
-// bit, the same trees asleep; and some do sleep, or the run proves nothing
-// about sleeping.
+// REQ-DEV-37: with [simulation.mujoco] sleeping left at its default (true),
+// two game runs give the same States and matches every tick and end in the
+// same world, bit for bit, the same trees asleep; and some do sleep, or the
+// run proves nothing about sleeping.
 TEST(MujocoGatewayBitIdentity, GameRunsWithSleepingOnGiveIdenticalWorlds) {
+  const config::RobotConfig default_cfg = GameConfig(1, true);
+  ASSERT_TRUE(default_cfg.simulation.mujoco.has_value());
+  ASSERT_TRUE(default_cfg.simulation.mujoco->sleeping);
   GameWorld first_world;
   GameWorld second_world;
   const std::vector<GameTick> a = RunGame(1, 0, kGameTicks, true, &first_world);

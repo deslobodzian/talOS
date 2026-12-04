@@ -15,12 +15,11 @@ import sys
 import tempfile
 import time
 import unittest
-import urllib.error
-import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridge_client import (BINARY, CLOSE, TEXT, any_frame, bound_port, fast_slots,
-                           frame_of, receive, stop, upgrade)
+from bridge_client import (BINARY, CLOSE, TEXT, any_frame, assert_http_status,
+                           bound_port, fast_slots, frame_of, http_open, receive,
+                           stop, upgrade)
 from talOS.memory.shm_name import shm_name
 
 
@@ -230,7 +229,8 @@ class BridgeIntegration(unittest.TestCase):
                                         stdout=subprocess.PIPE, text=True)
                 processes.append(mock)
                 self.assertEqual(mock.stdout.readline().strip(), "ready")
-                bridge = subprocess.Popen([str(binaries / "studio_bridge"), topic, "0", webroot],
+                bridge = subprocess.Popen([str(binaries / "studio_bridge"), topic, "0", webroot,
+                                           "--host", "127.0.0.1"],
                                           stdout=subprocess.PIPE, text=True)
                 processes.append(bridge)
                 port = bound_port(bridge)
@@ -406,7 +406,8 @@ class BridgeIntegration(unittest.TestCase):
                 # The bridges start before the publisher: each serves HTTP and
                 # waits for the telemetry segment, then attaches to it.
                 bridge = subprocess.Popen([str(binaries / "studio_bridge"), topic,
-                                           "0", webroot, "--declared", str(declared),
+                                           "0", webroot, "--host", "127.0.0.1",
+                                           "--declared", str(declared),
                                            "--manifest", str(manifest)],
                                           stdout=subprocess.PIPE, text=True)
                 processes.append(bridge)
@@ -414,7 +415,7 @@ class BridgeIntegration(unittest.TestCase):
                 # /declared.json does then. Started here so both are up while
                 # the deadline loop below waits.
                 bare = subprocess.Popen([str(binaries / "studio_bridge"), topic,
-                                         "0", webroot],
+                                         "0", webroot, "--host", "127.0.0.1"],
                                         stdout=subprocess.PIPE, text=True)
                 processes.append(bare)
                 http_port = bound_port(bridge)
@@ -427,7 +428,7 @@ class BridgeIntegration(unittest.TestCase):
                                         stdout=subprocess.PIPE, text=True)
                 processes.append(mock)
                 self.assertEqual(mock.stdout.readline().strip(), "ready")
-                with urllib.request.urlopen(f"http://127.0.0.1:{http_port}/", timeout=3) as response:
+                with http_open(f"http://127.0.0.1:{http_port}/", timeout=3) as response:
                     self.assertEqual(response.read(), b"studio integration")
                 with ws:
                     ws.settimeout(5)
@@ -467,7 +468,7 @@ class BridgeIntegration(unittest.TestCase):
                     self.assertNotEqual(following, packet)
 
                     # The self-describing JSON views of the same feed.
-                    with urllib.request.urlopen(
+                    with http_open(
                             f"http://127.0.0.1:{http_port}/channels.json", timeout=3) as response:
                         channels_doc = json.loads(response.read())
                     self.assertEqual(channels_doc["kind"], "talos.telemetry.channels")
@@ -478,7 +479,7 @@ class BridgeIntegration(unittest.TestCase):
                                    if c["name"] == "intake/inhibit")
                     self.assertIn("TARGET_STALE", inhibit["labels"])
 
-                    with urllib.request.urlopen(
+                    with http_open(
                             f"http://127.0.0.1:{http_port}/telemetry.json", timeout=3) as response:
                         telemetry_doc = json.loads(response.read())
                     self.assertEqual(telemetry_doc["kind"], "talos.telemetry")
@@ -520,7 +521,7 @@ class BridgeIntegration(unittest.TestCase):
                     self.assertGreater(int(graph["bridge"]["frames_forwarded"]), 0)
                     self.assertEqual(graph["bridge"]["clients"], 1)
 
-                with urllib.request.urlopen(
+                with http_open(
                         f"http://127.0.0.1:{http_port}/system.json", timeout=3) as response:
                     graph = json.loads(response.read())
                     self.assertEqual(graph["kind"], "talos.system_graph")
@@ -541,7 +542,7 @@ class BridgeIntegration(unittest.TestCase):
                 # Served verbatim: the bridge never parses it, and re-emitting
                 # the launcher's bytes unchanged is the one transformation that
                 # cannot be subtly wrong.
-                with urllib.request.urlopen(
+                with http_open(
                         f"http://127.0.0.1:{http_port}/declared.json", timeout=3) as response:
                     self.assertEqual(response.read(), declared_bytes)
                     self.assertEqual(response.headers["Content-Type"], "application/json")
@@ -549,14 +550,14 @@ class BridgeIntegration(unittest.TestCase):
                 # The session manifest is served the same way, but re-read per
                 # request: rewriting the file changes what /manifest.json
                 # returns, because the launcher keeps it current in place.
-                with urllib.request.urlopen(
+                with http_open(
                         f"http://127.0.0.1:{http_port}/manifest.json", timeout=3) as response:
                     self.assertEqual(response.read(), manifest_bytes)
                     self.assertEqual(response.headers["Content-Type"], "application/json")
                 updated_manifest_bytes = manifest_bytes.replace(b'"restart_count":0',
                                                                 b'"restart_count":1')
                 manifest.write_bytes(updated_manifest_bytes)
-                with urllib.request.urlopen(
+                with http_open(
                         f"http://127.0.0.1:{http_port}/manifest.json", timeout=3) as response:
                     self.assertEqual(response.read(), updated_manifest_bytes)
 
@@ -564,15 +565,11 @@ class BridgeIntegration(unittest.TestCase):
                 # declared graph was given" and "the declared graph is empty"
                 # are different statements, and a viewer that could not tell
                 # them apart would draw a session with no nodes in it.
-                with self.assertRaises(urllib.error.HTTPError) as absent:
-                    urllib.request.urlopen(
-                        f"http://127.0.0.1:{bare_port}/declared.json", timeout=3)
-                self.assertEqual(absent.exception.code, 404)
+                assert_http_status(self, f"http://127.0.0.1:{bare_port}/declared.json",
+                                   404, bare_port)
                 # Without --manifest the manifest is likewise 404.
-                with self.assertRaises(urllib.error.HTTPError) as absent_manifest:
-                    urllib.request.urlopen(
-                        f"http://127.0.0.1:{bare_port}/manifest.json", timeout=3)
-                self.assertEqual(absent_manifest.exception.code, 404)
+                assert_http_status(self, f"http://127.0.0.1:{bare_port}/manifest.json",
+                                   404, bare_port)
                 with socket.create_connection(("127.0.0.1", http_port), timeout=3) as http:
                     http.sendall(b"GET /%2e%2e/secret HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                     self.assertIn(b"400 Bad Request", http.recv(1024))
@@ -613,10 +610,8 @@ class BridgeIntegration(unittest.TestCase):
                 oversized = Path(webroot, "oversized.js")
                 with oversized.open("wb") as handle:
                     handle.truncate(4 * 1024 * 1024 + 1)
-                with self.assertRaises(urllib.error.HTTPError) as too_large:
-                    urllib.request.urlopen(
-                        f"http://127.0.0.1:{http_port}/oversized.js", timeout=3)
-                self.assertEqual(too_large.exception.code, 413)
+                assert_http_status(self, f"http://127.0.0.1:{http_port}/oversized.js",
+                                   413, http_port)
             finally:
                 stop(processes)
                 for process in processes:
@@ -652,15 +647,17 @@ class BridgeIntegration(unittest.TestCase):
                 processes.append(mock)
                 self.assertEqual(mock.stdout.readline().strip(), "ready")
                 bridge = subprocess.Popen([str(binaries / "studio_bridge"), topic, "0", webroot,
+                                           "--host", "127.0.0.1",
                                            "--config", str(Path(configs, "robot.toml"))],
                                           stdout=subprocess.PIPE, text=True)
                 processes.append(bridge)
-                bare = subprocess.Popen([str(binaries / "studio_bridge"), topic, "0", webroot],
+                bare = subprocess.Popen([str(binaries / "studio_bridge"), topic, "0", webroot,
+                                         "--host", "127.0.0.1"],
                                         stdout=subprocess.PIPE, text=True)
                 processes.append(bare)
                 port, bare_port = bound_port(bridge), bound_port(bare)
 
-                with urllib.request.urlopen(
+                with http_open(
                         f"http://127.0.0.1:{port}/drive/layout.json", timeout=3) as response:
                     layout = json.loads(response.read())
                 self.assertEqual(layout["title"], "Pit")
@@ -670,10 +667,8 @@ class BridgeIntegration(unittest.TestCase):
                                  ["drive/velocity",
                                   "hw/status/alert_error_link_lost",
                                   "hw/status/alert_error_protocol_mismatch"])
-                with self.assertRaises(urllib.error.HTTPError) as absent:
-                    urllib.request.urlopen(f"http://127.0.0.1:{bare_port}/drive/layout.json",
-                                           timeout=3)
-                self.assertEqual(absent.exception.code, 404)
+                assert_http_status(self, f"http://127.0.0.1:{bare_port}/drive/layout.json",
+                                   404, bare_port)
                 with socket.create_connection(("127.0.0.1", bare_port), timeout=10) as ws:
                     self.assertIn(b" 404 ", upgrade(ws, "/drive").split(b"\r\n")[0])
 
@@ -757,6 +752,7 @@ class BridgeIntegration(unittest.TestCase):
                 processes.append(mock)
                 self.assertEqual(mock.stdout.readline().strip(), "ready")
                 bridge = subprocess.Popen([str(binaries / "studio_bridge"), topic, "0", webroot,
+                                           "--host", "127.0.0.1",
                                            "--config", str(Path(configs, "robot.toml"))],
                                           stdout=subprocess.PIPE, text=True)
                 processes.append(bridge)
@@ -861,6 +857,7 @@ class BridgeIntegration(unittest.TestCase):
                 processes.append(mock)
                 self.assertEqual(mock.stdout.readline().strip(), "ready")
                 bridge = subprocess.Popen([str(binaries / "studio_bridge"), topic, "0", webroot,
+                                           "--host", "127.0.0.1",
                                            "--config", str(Path(configs, "robot.toml"))],
                                           stdout=subprocess.PIPE, text=True)
                 processes.append(bridge)
@@ -874,8 +871,8 @@ class BridgeIntegration(unittest.TestCase):
                     self.assertEqual(frame_of(ws, BINARY)[8:12], b"TLM3")
 
                 def cache_control(path):
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}",
-                                                timeout=3) as response:
+                    with http_open(f"http://127.0.0.1:{port}{path}",
+                                   timeout=3) as response:
                         return response.headers.get("Cache-Control")
 
                 immutable = "public, max-age=31536000, immutable"
@@ -922,7 +919,8 @@ class BridgeIntegration(unittest.TestCase):
                                         text=True)
                 processes.append(mock)
                 self.assertEqual(mock.stdout.readline().strip(), "ready")
-                bridge = subprocess.Popen([str(binaries / "studio_bridge"), topic, "0", webroot],
+                bridge = subprocess.Popen([str(binaries / "studio_bridge"), topic, "0", webroot,
+                                           "--host", "127.0.0.1"],
                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                           text=True)
                 processes.append(bridge)
@@ -995,22 +993,23 @@ class BridgeIntegration(unittest.TestCase):
             }))
             bridge = subprocess.Popen(
                 [bridge_bin, "/talos/telemetry", "0", str(webroot),
+                 "--host", "127.0.0.1",
                  "--refusal-file", str(refusal_path)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             processes = [bridge]
             try:
                 port = bound_port(bridge)
-                with urllib.request.urlopen(
+                with http_open(
                         f"http://127.0.0.1:{port}/drive", timeout=3) as resp:
                     self.assertEqual(resp.status, 200)
                     self.assertIn(b"drive", resp.read())
-                with urllib.request.urlopen(
+                with http_open(
                         f"http://127.0.0.1:{port}/drive/layout.json", timeout=3) as resp:
                     layout = json.loads(resp.read())
                     self.assertEqual(layout["columns"], 1)
                     self.assertEqual(layout["rows"], 1)
                     self.assertEqual(layout["widgets"], [])
-                with urllib.request.urlopen(
+                with http_open(
                         f"http://127.0.0.1:{port}/drive/summary.json", timeout=3) as resp:
                     summary = json.loads(resp.read())
                     self.assertEqual(summary["kind"], "talos.drive.summary")
@@ -1083,6 +1082,7 @@ class BridgeIntegration(unittest.TestCase):
                 self.assertEqual(mock.stdout.readline().strip(), "ready")
                 bridge = subprocess.Popen(
                     [str(binaries / "studio_bridge"), topic, "0", webroot,
+                     "--host", "127.0.0.1",
                      "--config", str(Path(configs, "robot.toml")),
                      "--session-id", session_id],
                     stdout=subprocess.PIPE, text=True)
@@ -1213,7 +1213,7 @@ class BridgeIntegration(unittest.TestCase):
                         )
 
                 # Confirm --session-id actually claimed its live registry row.
-                with urllib.request.urlopen(
+                with http_open(
                         f"http://127.0.0.1:{port}/system.json", timeout=3) as response:
                     graph = json.loads(response.read())
                 self.assertTrue(graph["registry"]["available"])
@@ -1221,6 +1221,76 @@ class BridgeIntegration(unittest.TestCase):
                 self.assertEqual(len(bridge_nodes), 1, graph["nodes"])
                 self.assertTrue(bridge_nodes[0]["alive"])
                 self.assertEqual(str(bridge_nodes[0]["session_id"]), session_id)
+            finally:
+                stop(processes)
+                for process in processes:
+                    self.assertEqual(process.returncode, 0)
+
+    def test_websocket_origin_check_allows_same_host_loopback_and_cli_rejects_cross_origin(self):
+        """WebSocket upgrades allow absent/same-host/loopback Origin and reject cross-origin (403)."""
+        workspace = Path(os.environ["TEST_SRCDIR"]) / os.environ.get("TEST_WORKSPACE", "_main")
+        bridge_bin = workspace / "studio/bridge/studio_bridge"
+        topic = f"/test/telemetry/o{os.getpid()}"
+        processes = []
+
+        def raw_upgrade(port, path, host, extra_headers=""):
+            key = base64.b64encode(os.urandom(16)).decode()
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n"
+                f"{extra_headers}\r\n"
+            ).encode()
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as ws:
+                ws.sendall(req)
+                headers = b""
+                while not headers.endswith(b"\r\n\r\n"):
+                    headers += receive(ws, 1)
+                return headers
+
+        with tempfile.TemporaryDirectory() as webroot:
+            try:
+                bridge = subprocess.Popen(
+                    [str(bridge_bin), topic, "0", webroot,
+                     "--host", "127.0.0.1", "--refusal-reason", "test"],
+                    stdout=subprocess.PIPE, text=True,
+                )
+                processes.append(bridge)
+                port = bound_port(bridge)
+                for path in ("/telemetry", "/drive"):
+                    # Non-browser client omitting Origin: allowed.
+                    self.assertIn(
+                        b"101 Switching Protocols",
+                        raw_upgrade(port, path, f"10.0.0.2:{port}"),
+                        f"{path} without Origin",
+                    )
+                    # Same-host browser Origin: allowed.
+                    self.assertIn(
+                        b"101 Switching Protocols",
+                        raw_upgrade(port, path, f"10.0.0.2:{port}",
+                                    f"Origin: http://10.0.0.2:{port}\r\n"),
+                        f"{path} matching Host Origin",
+                    )
+                    # Loopback dev-server Origin: allowed.
+                    self.assertIn(
+                        b"101 Switching Protocols",
+                        raw_upgrade(port, path, f"10.0.0.2:{port}",
+                                    "Origin: http://127.0.0.1:5173\r\n"),
+                        f"{path} loopback Origin",
+                    )
+                    # Cross-origin browser hijack: refused 403.
+                    for bad in (
+                        "Origin: https://evil.example\r\n",
+                        "Origin: null\r\n",
+                        "Origin: \r\n",
+                        "Origin: http://localhost.evil.example:5800\r\n",
+                        f"Origin: http://10.0.0.2:{port}\r\nOrigin: https://evil.example\r\n",
+                    ):
+                        reply = raw_upgrade(port, path, f"10.0.0.2:{port}", bad)
+                        self.assertIn(b"403 Forbidden", reply, f"{path} {bad!r}: {reply!r}")
             finally:
                 stop(processes)
                 for process in processes:

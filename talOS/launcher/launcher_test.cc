@@ -471,6 +471,32 @@ std::string NodeDescribeThenSleep(
          std::to_string(sleep_s) + "\n";
 }
 
+// A restart's trim makes room on a disk that may be full: when a run's
+// `.capped` marker cannot be created (here a dangling link, which fails the
+// create as ENOSPC or EDQUOT would), its oldest file is deleted all the same,
+// and the trim says it capped the run, which reaches the manifest's
+// `log_capped` (the flag replay refuses on without the marker). The newest
+// file, the last earlier run's, is kept.
+// REQ-OPS-09, REQ-SAFE-29
+TEST(TrimRunLogs, DeletesEvenWhenItsMarkerCannotBeMade) {
+  const auto root = TempPath("trim_no_marker");
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root);
+  const std::string first = root + "/alpha.tlog";
+  const std::string second = root + "/alpha.restart1.tlog";
+  std::ofstream{first} << std::string(600, 'a');
+  std::ofstream{second} << std::string(400, 'b');
+  std::filesystem::create_symlink(root + "/missing/capped",
+                                  event::log::CappedMarkerPath(first));
+  // Share 1000, cap 500: the earlier runs' 1000 B must come down to 500.
+  EXPECT_TRUE(TrimRunLogs({first, second}, 1000, 500))
+      << "a run that lost a file was not reported capped";
+  EXPECT_FALSE(std::filesystem::exists(first))
+      << "the trim kept a file it had no marker for, on a full disk";
+  EXPECT_TRUE(std::filesystem::exists(second));
+  std::filesystem::remove_all(root);
+}
+
 // REQ-OPS-09
 TEST(LauncherTest, RestartSharesByteBudgetAndManifestEnospcDoesNotStopIt) {
   const auto root = TempPath("budget_restart");
@@ -538,17 +564,17 @@ TEST(LauncherTest, RestartSharesByteBudgetAndManifestEnospcDoesNotStopIt) {
   Launcher launcher{options};
   launcher.Run();
   stopper.request_stop();
-  // The first restart gets alpha's rate-weighted share less the 100 bytes
-  // its first run wrote. The second, with the share used up, gets half of
-  // it: the first run's log is deleted (and marked capped) to make room,
-  // the second run's, the newest, is kept, and half is the floor.
+  // Each restart gets half of alpha's rate-weighted share (RestartLogCap),
+  // however much the earlier runs left. To make room for the second, the
+  // first run's log is deleted (and marked capped): the second run's, the
+  // newest, is kept.
   std::istringstream caps{ReadFile(attempts)};
   uint64_t first = 0;
   uint64_t second = 0;
   uint64_t third = 0;
   ASSERT_TRUE(caps >> first >> second >> third);
   EXPECT_GT(first, 200u);
-  EXPECT_EQ(second, first - 100);
+  EXPECT_EQ(second, first / 2);
   EXPECT_EQ(third, first / 2);
   EXPECT_FALSE(std::filesystem::exists(session + "/alpha.tlog"));
   EXPECT_TRUE(std::filesystem::exists(session + "/alpha.tlog.capped"));
@@ -2487,11 +2513,10 @@ TEST(LauncherGraphTest, MissingNonCriticalBinariesWarnAndLaunchProceeds) {
   ::remove(beta_runs.c_str());
 }
 
-// REQ-OPS-30, DEPLOY-4: --start-studio-bridge from a checkout that has not
-// built the bridge runs the session without Studio, with one warning
-// carrying the build command, not a refused graph: the bridge is an
-// observer, critical for no other member. A missing critical node is still
-// a refusal beside it.
+// REQ-OPS-30: --start-studio-bridge from a checkout that has not built the
+// bridge runs the session without Studio, with one warning carrying the build
+// command, not a refused graph: the bridge is an observer, critical for no
+// other member. A missing critical node is still a refusal beside it.
 TEST(LauncherGraphTest, AnUnbuiltStudioBridgeIsAWarningAndLeavesTheSession) {
   GraphFixture fixture{
       "studio_unbuilt",

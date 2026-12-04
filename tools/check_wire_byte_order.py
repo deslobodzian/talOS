@@ -14,12 +14,17 @@ so this reads the codec sources instead:
 
 - In each codec file tools/wire_codecs.txt lists, outside comments and
   string literals, no construct that exposes or reorders an object's bytes:
-  `memcpy`, `memmove`, `reinterpret_cast`, a pointer `static_cast` or a
-  C-style cast to a byte, char or void pointer (`(const uint8_t*)&h`,
-  `(const ::std::uint8_t* const)&h`, `(char8_t*)&h`, the cast broken
-  across lines, or through a byte or byte-pointer alias the same file
-  declares with `using` or `typedef`: `using Bytes = const uint8_t*;`
-  then `(Bytes)&h`), `std::as_bytes`, `std::as_writable_bytes`,
+  `memcpy`, `memmove`, `bcopy` (including compiler builtins and
+  bounds-checked forms such as `__builtin_memcpy`, `memcpy_s`,
+  `__builtin_memmove`, `memmove_s`), `reinterpret_cast`, a pointer
+  `static_cast` or a C-style cast to a byte, char, void, or wider integer
+  or floating-point pointer (`(const uint8_t*)&h`,
+  `(const ::std::uint8_t* const)&h`, `(char8_t*)&h`, `*(uint32_t*)p = v`,
+  `*static_cast<uint32_t*>(vp) = v`, the cast broken across lines, or
+  through an alias the same file declares with `using` or `typedef`:
+  `using Bytes = const uint8_t*;` then `(Bytes)&h`, or
+  `using WordPtr = uint32_t*;` then `*(WordPtr)p = v`), `std::as_bytes`,
+  `std::as_writable_bytes`,
   `start_lifetime_as`, `union`, byte swaps (`byteswap`,
   `__builtin_bswap*`, `hton*`/`ntoh*`, `htole*`, `be*toh`, ...),
   `std::endian`; and `std::bit_cast` only to a 16-, 32- or 64-bit
@@ -67,16 +72,33 @@ HELPERS = re.compile(
     r"GetLittleEndian|WriteUInt|ReadUInt)\b")
 
 HOST_REPRESENTATION = re.compile(
-    r"\b(?:memcpy|memmove|reinterpret_cast|as_bytes|as_writable_bytes|"
+    r"\b(?:(?:__builtin_)?_*w?mem(?:p?cpy|move)(?:_[A-Za-z0-9_]+)?|bcopy|"
+    r"reinterpret_cast|as_bytes|as_writable_bytes|"
     r"start_lifetime_as(?:_array)?|union|byteswap|__builtin_bswap\d*|"
     r"bswap_\d+|_byteswap_\w+|OSSwap\w+|"
     r"hton[ls]|ntoh[ls]|htobe\d+|htole\d+|be\d+toh|le\d+toh)\b"
     r"|\bstd::endian\b")
-# A byte, char or void type, with or without `std::` or a leading `::`.
-BYTE_TYPE = (r"(?:void|char8_t|char|unsigned\s+char|signed\s+char|"
-             r"(?:(?:::\s*)?std\s*::\s*)?byte|"
-             r"(?:(?:::\s*)?(?:std\s*::\s*)?)?u?int8_t)")
-QUALIFIERS = r"(?:(?:const|volatile)\b\s*)*"
+# A byte, char, void, or wider integer/floating-point scalar type, with or
+# without `std::` or a leading `::`. Casting a pointer to any of these lets
+# a codec read or store host-order bytes directly.
+SCALAR_POINTER_TYPE = (
+    r"(?:void|char8_t|char16_t|char32_t|wchar_t|"
+    r"long\s+double|double\s+long|double|float|"
+    r"(?:(?:signed|unsigned)\s+char|char\s+(?:signed|unsigned)|char)|"
+    r"(?:(?:signed|unsigned|short|long|int)\b"
+    r"(?:\s+(?:signed|unsigned|short|long|int)\b)*)|"
+    r"(?:unsigned\s+)?__int128(?:_t)?|__uint128_t|"
+    r"(?:(?:::\s*)?std\s*::\s*)?byte|"
+    r"(?:(?:::\s*)?(?:std\s*::\s*)?)?(?:u?int(?:_(?:fast|least))?"
+    r"(?:8|16|32|64)_t|u?intptr_t|u?intmax_t|size_t|ptrdiff_t)|"
+    r"decltype\s*\((?:[^()]|\([^()]*\))*\))")
+QUALIFIERS = r"(?:(?:const|volatile|restrict|__restrict__?)\b\s*)*"
+# A C-style cast is followed by an operand expression, not a prototype's
+# `;`, `,`, `)` or member-function cv/ref/noexcept qualifier.
+CAST_OPERAND = (
+    r"(?=\s*(?!const\b|volatile\b|noexcept\b|override\b|final\b)"
+    r"[\w&(*:+\-!~\"'])")
+TYPE_OPERATOR_BEFORE = re.compile(r"\b(?:sizeof|alignof)$")
 # `using Name = type;` and `typedef type Name;`.
 ALIAS = re.compile(
     r"\busing\s+(?P<using>[A-Za-z_]\w*)\s*=\s*(?P<used>[^;{}()=]*?)\s*;"
@@ -167,44 +189,49 @@ def _names(names):
                     for name in sorted(names, key=len, reverse=True))
 
 
-def byte_aliases(code):
-    """({alias of a byte type}, {alias of a pointer to one}) that `code`
-    declares, an alias of an alias included."""
+def scalar_aliases(code):
+    """({alias of a scalar/byte/void type}, {alias of a pointer to one}) that
+    `code` declares, an alias of an alias included."""
     declared = []
     for m in ALIAS.finditer(code):
         name = m.group("using") or m.group("typedef")
         declared.append((name, " ".join(
             (m.group("used") or m.group("defined") or "").split())))
-    bytes_, pointers = set(), set()
+    scalars, pointers = set(), set()
     while True:
-        types = BYTE_TYPE + (f"|{_names(bytes_)}" if bytes_ else "")
+        types = SCALAR_POINTER_TYPE + (f"|{_names(scalars)}" if scalars else "")
         shape = re.compile(
-            rf"{QUALIFIERS}(?:{types})\s*{QUALIFIERS}(?P<pointer>\*)?"
-            rf"\s*{QUALIFIERS}")
+            rf"{QUALIFIERS}(?:{types})\s*{QUALIFIERS}"
+            rf"(?P<pointer>(?:\*\s*{QUALIFIERS})+)?")
         grown = False
         for name, type_ in declared:
             m = shape.fullmatch(type_)
-            if m and name not in bytes_ | pointers:
-                (pointers if m.group("pointer") else bytes_).add(name)
+            if m and name not in scalars | pointers:
+                (pointers if m.group("pointer") else scalars).add(name)
                 grown = True
         if not grown:
-            return bytes_, pointers
+            return scalars, pointers
 
 
-def byte_pointer_casts(code):
-    """A regex for a C-style or static_cast to a pointer to a byte, char or
-    void type, or to such a type's alias that `code` declares; whitespace,
-    line breaks included, may fall anywhere a C++ token boundary allows."""
-    bytes_, pointers = byte_aliases(code)
-    types = BYTE_TYPE + (f"|{_names(bytes_)}" if bytes_ else "")
-    pointer = rf"{QUALIFIERS}(?:{types})\s*{QUALIFIERS}\*\s*{QUALIFIERS}"
-    patterns = [rf"\(\s*{pointer}\)",
-                rf"\bstatic_cast\s*<\s*{QUALIFIERS}(?:{types})\s*"
-                rf"{QUALIFIERS}\*"]
+def pointer_casts(code):
+    """A regex for a C-style or static_cast to a pointer to a byte, char,
+    void, or wider integer/floating-point type, or to such a type's alias
+    that `code` declares; whitespace, line breaks included, may fall
+    anywhere a C++ token boundary allows."""
+    scalars, pointers = scalar_aliases(code)
+    types = SCALAR_POINTER_TYPE + (f"|{_names(scalars)}" if scalars else "")
+    pointer = rf"{QUALIFIERS}(?:{types})\s*{QUALIFIERS}(?:\*\s*{QUALIFIERS})+"
+    array_pointer = (
+        rf"{QUALIFIERS}(?:{types})\s*{QUALIFIERS}"
+        rf"\(\s*(?:\*\s*{QUALIFIERS})+\)\s*(?:\[[^\]]*\]\s*)+")
+    patterns = [rf"\(\s*{pointer}\){CAST_OPERAND}",
+                rf"\bstatic_cast\s*<\s*{pointer}>",
+                rf"\(\s*{array_pointer}\){CAST_OPERAND}",
+                rf"\bstatic_cast\s*<\s*{array_pointer}>"]
     if pointers:
         alias = rf"{QUALIFIERS}(?:{_names(pointers)})\s*{QUALIFIERS}"
         # A cast has an operand after it; `void Put(Bytes);` does not.
-        patterns += [rf"\(\s*{alias}\)(?=\s*[\w&(*:+\-!~\"'])",
+        patterns += [rf"\(\s*{alias}\){CAST_OPERAND}",
                      rf"\bstatic_cast\s*<\s*{alias}>"]
     return re.compile("|".join(patterns))
 
@@ -214,7 +241,10 @@ def check_codec(path, text):
     lines = code_lines(text)
     code = "\n".join(lines)
     found = {}
-    for m in byte_pointer_casts(code).finditer(code):
+    for m in pointer_casts(code).finditer(code):
+        if m.group(0).startswith("(") and TYPE_OPERATOR_BEFORE.search(
+                code[:m.start()].rstrip()):
+            continue
         number = code.count("\n", 0, m.start()) + 1
         found.setdefault(number, []).append(" ".join(m.group(0).split()))
     hits = []

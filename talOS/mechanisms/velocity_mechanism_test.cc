@@ -275,6 +275,135 @@ TEST(VelocityMechanism, AtSpeedUnderPersistentTickGapsNeedsAnEntryCountOfOne) {
   }
 }
 
+// A gateway neutral (another owner's stale observation expiring the merged
+// command and bumping the epoch) resets at_speed() even with zero tick gap at
+// the shooter, so the wheel must re-confirm for at_speed_entry_tick_count
+// consecutive ticks before reporting at_speed() again.
+// REQ-SAFE-37
+TEST(VelocityMechanism, AtSpeedRestartsAfterAGatewayNeutralWithoutATickGap) {
+  struct Neighbor {
+    explicit Neighbor(Node& node) : wheel{node, "wheel"}, target{node} {}
+    void update() {
+      if (const auto* t = target.get()) {
+        wheel.set_velocity(t->velocity_rps());
+      } else {
+        wheel.stop();
+      }
+    }
+    Motor wheel;
+    Target<control::VelocityTarget> target;
+  };
+  Sim sim = Sim::FromToml(kRobotToml);
+  auto& shooter = sim.add<Shooter>("shooter");
+  sim.add<Neighbor>("neighbor");
+  SimHardware hw{sim};
+  hw.enable();
+  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+  hw.set_motor("shooter", "flywheel", 0.0, 60.0);
+  sim.step(10ms);
+
+  const auto drive = [&](std::chrono::milliseconds duration) {
+    for (auto t = 0ms; t < duration; t += 5ms) {
+      PublishTarget(sim, "shooter", "teleop",
+                    control::VelocityTarget{60.0, 0.0});
+      PublishTarget(sim, "neighbor", "teleop",
+                    control::VelocityTarget{10.0, 0.0});
+      sim.step(5ms);
+    }
+  };
+  drive(25ms);
+  ASSERT_TRUE(shooter.flywheel.at_speed());
+
+  // Lose States for 70 ms, then pause neighbor for 50 ms so its stale
+  // observation expires the merged command at t0 + 100 ms while shooter keeps
+  // ticking every 5 ms.
+  hw.lose_states(14);
+  drive(55ms);
+  sim.pause("neighbor", 50ms);
+  const std::uint64_t before = shooter.link->output_interruptions();
+  bool saw_neutral = false;
+  bool dropped_at_speed = false;
+  for (auto t = 0ms; t < 60ms; t += 5ms) {
+    drive(5ms);
+    ASSERT_EQ(shooter.tick_gap, 5ms);
+    if (hw.applied_motor("shooter", "flywheel").mode == Mode::kNeutral) {
+      saw_neutral = true;
+    }
+    if (shooter.link->output_interruptions() > before) {
+      EXPECT_FALSE(shooter.flywheel.at_speed())
+          << "first tick after gateway neutral must restart entry count";
+      dropped_at_speed = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(saw_neutral);
+  ASSERT_TRUE(dropped_at_speed);
+  drive(5ms);
+  EXPECT_FALSE(shooter.flywheel.at_speed()) << "second entry tick";
+  drive(5ms);
+  EXPECT_TRUE(shooter.flywheel.at_speed()) << "third entry tick";
+}
+
+// A gateway neutral without a tick gap also restarts spin_down_rps2 from the
+// measured wheel speed (stepping one period toward the goal) instead of
+// continuing from the pre-neutral command and spinning a slowed wheel back up.
+// REQ-SAFE-37
+TEST(VelocityMechanism,
+     SpinDownRestartsFromMeasuredVelocityAfterAGatewayNeutral) {
+  struct Neighbor {
+    explicit Neighbor(Node& node) : wheel{node, "wheel"}, target{node} {}
+    void update() {
+      if (const auto* t = target.get()) {
+        wheel.set_velocity(t->velocity_rps());
+      } else {
+        wheel.stop();
+      }
+    }
+    Motor wheel;
+    Target<control::VelocityTarget> target;
+  };
+  Sim sim = Sim::FromToml(kRobotToml);
+  auto& shooter = sim.add<Shooter>("shooter");
+  sim.add<Neighbor>("neighbor");
+  SimHardware hw{sim};
+  hw.enable();
+  hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+  hw.set_motor("shooter", "flywheel", 0.0, 80.0);
+  sim.step(10ms);
+
+  const auto drive = [&](double goal_rps, std::chrono::milliseconds duration) {
+    for (auto t = 0ms; t < duration; t += 5ms) {
+      PublishTarget(sim, "shooter", "teleop",
+                    control::VelocityTarget{goal_rps, 0.0});
+      PublishTarget(sim, "neighbor", "teleop",
+                    control::VelocityTarget{10.0, 0.0});
+      sim.step(5ms);
+    }
+  };
+  drive(80.0, 15ms);
+  ASSERT_DOUBLE_EQ(hw.applied_motor("shooter", "flywheel").demand, 80.0);
+  hw.lose_states(14);
+  drive(0.0, 55ms);
+  sim.pause("neighbor", 50ms);
+  const std::uint64_t before = shooter.link->output_interruptions();
+  bool restarted = false;
+  for (auto t = 0ms; t < 60ms; t += 5ms) {
+    if (t == 40ms) hw.set_motor("shooter", "flywheel", 0.0, 40.0);
+    drive(0.0, 5ms);
+    ASSERT_EQ(shooter.tick_gap, 5ms);
+    if (shooter.link->output_interruptions() > before) {
+      // Measured wheel is 40 rps; one 5 ms step at 100 rps/s gives 39.5, not
+      // the ~70 rps pre-neutral ramp value.
+      EXPECT_EQ(hw.applied_motor("shooter", "flywheel").mode, Mode::kVelocity);
+      EXPECT_NEAR(shooter.flywheel.commanded_rps(), 39.5, 1e-9);
+      EXPECT_NEAR(hw.applied_motor("shooter", "flywheel").demand, 39.5, 1e-9);
+      restarted = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(restarted);
+}
+
 // Once at speed it stays inside the exit band, leaves past it, and must
 // re-enter the entry band for the full count.
 // REQ-SAFE-37
@@ -353,30 +482,46 @@ TEST_F(VelocityMechanismTest, UnchangedClampedGoalKeepsReadiness) {
   EXPECT_TRUE(flywheel().at_speed());
 }
 
-// A CAN gap freezes the flywheel's velocity: the gateway keeps reporting the
-// last value, in band, with a growing age, and keeps it valid until that age
-// reaches command_timeout_us (100 ms). at_speed must not ride on it: a
-// sample at most four status periods old at its State (ReadinessAgeBound,
-// 20 ms at the default 200 Hz) keeps it, one 1 us older drops it on that
-// tick while the goal still drives, an unknown age (UINT32_MAX, which the
-// gateway also marks invalid) drops it, and a fresh sample must then qualify
-// again for the full entry count.
+// A CAN or link gap freezes the flywheel's velocity: the gateway keeps
+// reporting the last value, in band, with a growing age, and keeps it valid
+// until that age reaches command_timeout_us (100 ms). at_speed must not ride
+// on it: velocity_age plus HardwareLink::age() at most four status periods
+// (ReadinessAgeBound, 20 ms at the default 200 Hz; link_age is 5 ms on a
+// steady tick here, and grows 5 ms per lost State) keeps it, 1 us older
+// drops it on that tick while the goal still drives, an unknown age
+// (UINT32_MAX, which the gateway also marks invalid) drops it, and a fresh
+// sample must then qualify again for the full entry count.
 // REQ-DEV-22
 TEST_F(VelocityMechanismTest, AtSpeedDropsOnAVelocitySampleOlderThanTheBound) {
   EXPECT_FALSE(flywheel().at_speed()) << "no velocity sample yet";
   struct Row {
+    int lost_states;
     std::uint32_t velocity_age_us;
     bool at_speed;
     bool driving;
   };
-  for (const Row& row : {Row{20'000, true, true}, Row{20'001, false, true},
-                         Row{UINT32_MAX, false, false}}) {
-    SCOPED_TRACE(row.velocity_age_us);
+  for (const Row& row : {
+           Row{0, 15'000, true, true},   // 5 ms link + 15 ms sample = 20 ms
+           Row{0, 15'001, false, true},  // 5 ms link + 15.001 ms sample
+           Row{2, 5'000, true, true},    // 15 ms link + 5 ms sample = 20 ms
+           Row{2, 5'001, false, true},   // 15 ms link + 5.001 ms sample
+           Row{3, 0, true, true},        // 20 ms link + 0 ms sample = 20 ms
+           Row{4, 0, false, true},       // 25 ms link + 0 ms sample
+           Row{0, UINT32_MAX, false, false},
+       }) {
+    SCOPED_TRACE(::testing::Message() << "lost=" << row.lost_states
+                                      << " age=" << row.velocity_age_us);
     SetVelocity(60.0);
     Drive(60.0, 20ms);
     ASSERT_TRUE(flywheel().at_speed());
     hw.set_motor("shooter", "flywheel", 0.0, 60.0, 0, row.velocity_age_us);
-    Drive(60.0, 10ms);
+    Drive(60.0, 5ms);  // State published with the scripted velocity_age_us
+    if (row.lost_states > 0) {
+      hw.lose_states(row.lost_states);
+      Drive(60.0, 5ms * row.lost_states);
+    }
+    Drive(60.0, 5ms);
+    ASSERT_EQ(shooter.link_age, 5ms * (row.lost_states + 1));
     // The neighbor keeps the robot enabled: the flywheel's gate decides.
     ASSERT_TRUE(robot_enabled(sim.node("shooter")));
     EXPECT_EQ(flywheel().at_speed(), row.at_speed);
@@ -394,8 +539,9 @@ TEST_F(VelocityMechanismTest, AtSpeedDropsOnAVelocitySampleOlderThanTheBound) {
 }
 
 // ReadinessAgeBound scales with [robot] status_hz: at status_hz = 100 (four
-// status periods = 40'000 us), a 40'000 us velocity sample keeps at_speed
-// while 40'001 us drops it while still driving.
+// status periods = 40'000 us, link_age = 5'000 us on a steady tick), a
+// 35'000 us velocity sample keeps at_speed while 35'001 us drops it while
+// still driving.
 // REQ-DEV-22
 TEST(VelocityMechanismStatusRate, ReadinessAgeBoundFollowsConfiguredStatusHz) {
   auto sim = Sim::FromToml(R"(
@@ -435,7 +581,7 @@ can_id = 2
     std::uint32_t velocity_age_us;
     bool at_speed;
   };
-  for (const Row& row : {Row{40'000, true}, Row{40'001, false}}) {
+  for (const Row& row : {Row{35'000, true}, Row{35'001, false}}) {
     SCOPED_TRACE(row.velocity_age_us);
     hw.set_motor("shooter", "flywheel", 0.0, 60.0);
     sim.step(5ms);
@@ -1120,6 +1266,43 @@ can_id = 1
       ADD_FAILURE() << "constructed";
     } catch (const std::invalid_argument& e) {
       EXPECT_NE(std::string{e.what()}.find("flywheel." + key),
+                std::string::npos)
+          << e.what();
+    }
+  }
+}
+
+// spin_down_rps2 > 0 requires a recent measured velocity at the first goal
+// (velocity_age + link_age <= ReadinessAgeBound), so construction refuses
+// [robot] period_us >= ReadinessAgeBound instead of silently holding the
+// first goal neutral. At status_hz = 200 (bound 20'000 us) and status_hz =
+// 400 (bound 10'000 us), period_us one microsecond below the bound constructs,
+// period_us at the bound throws naming flywheel.spin_down_rps2, and
+// spin_down_rps2 = 0 at the bound still constructs.
+// REQ-SAFE-37
+TEST(VelocityMechanismConfig, SpinDownRefusesSlowRobotPeriodAtReadinessBound) {
+  const auto build = [](int period_us, double status_hz,
+                        double spin_down_rps2) {
+    const std::string toml =
+        "[robot]\nperiod_us = " + std::to_string(period_us) +
+        "\ncommand_timeout_us = 200000\nstatus_hz = " +
+        std::to_string(status_hz) +
+        "\n[subsystems.shooter.motors.flywheel]\ncan_id = 1\n"
+        "[subsystems.shooter.flywheel]\nspin_down_rps2 = " +
+        std::to_string(spin_down_rps2) + "\n";
+    auto sim = Sim::FromToml(toml);
+    sim.add<Shooter>("shooter");
+  };
+  for (const auto& [status_hz, bound_us] :
+       {std::pair{200.0, 20'000}, std::pair{400.0, 10'000}}) {
+    SCOPED_TRACE(::testing::Message() << "status_hz=" << status_hz);
+    EXPECT_NO_THROW(build(bound_us - 1, status_hz, 100.0));
+    EXPECT_NO_THROW(build(bound_us, status_hz, 0.0));
+    try {
+      build(bound_us, status_hz, 100.0);
+      ADD_FAILURE() << "constructed at period_us == ReadinessAgeBound";
+    } catch (const std::invalid_argument& e) {
+      EXPECT_NE(std::string{e.what()}.find("flywheel.spin_down_rps2"),
                 std::string::npos)
           << e.what();
     }

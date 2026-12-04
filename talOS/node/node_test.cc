@@ -2529,7 +2529,7 @@ struct StateWriter {
   Publisher<Count> state;
 };
 
-// REQ-RT-19, REQ-CONTRACT-05: after start, every subscribe (plain,
+// REQ-RT-19: after start, every subscribe (plain,
 // Wake::kAtDrain, Wake::kOnPublish), publish and publish_bytes throws, and
 // throws before it registers anything: the loop's manifest (every watcher and
 // sender, so every shared-memory segment the node would open), its delivery

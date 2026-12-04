@@ -1,4 +1,4 @@
-"""Fail-closed retry decider for unacquired hosted GitHub Actions jobs (CI-11).
+"""Fail-closed retry decider for unacquired hosted GitHub Actions jobs.
 
     python3 tools/retry_unacquired.py --repo OWNER/REPO --run-id ID --attempt N [--apply]
 
@@ -15,10 +15,14 @@ check-run annotations via `gh api` and reruns failed/cancelled jobs
 1. `1 <= attempt < max_attempts` (default 3, capping auto-retries at 2);
 2. the run is still completed at `run_attempt == attempt` (so re-running an
    older retry workflow event cannot bypass the attempt cap);
-3. the run is still the newest run for its workflow, event, and branch/PR (so
-   a rerun cannot re-enter the concurrency group and cancel or displace a newer
-   commit's run; a ~1 s TOCTOU window remains between the freshness query and
-   `gh run rerun`);
+3. the run is still the newest run for its concurrency group: for `push` runs
+   on `main` (where `Continuous Integration` gives each `head_sha` its own
+   concurrency group and never cancels in-progress runs), the newest run for
+   its workflow, event, `main`, and `head_sha`, so earlier `main` commits can
+   still retry safely; for pull requests and non-`main` branches/events, the
+   newest run for its workflow, event, and branch/PR (so a rerun cannot
+   re-enter the concurrency group and cancel or displace a newer commit's run;
+   a ~1 s TOCTOU window remains between the freshness query and `gh run rerun`);
 4. at least one job failed to acquire a runner (zero steps, no runner, and a
    check-run annotation matching "not acquired by runner"); and
 5. every other non-success/non-skipped job in the attempt is either also
@@ -64,21 +68,47 @@ def is_unacquired_candidate(job: dict[str, Any]) -> bool:
     return True
 
 
-def _pr_identity(run: dict[str, Any]) -> tuple[Any, ...]:
-    """Stable identity for a pull_request run's concurrency group."""
+def _pr_numbers(run: dict[str, Any]) -> set[int]:
+    """Pull request numbers attached to a workflow run (may be empty on fork PR lists)."""
     prs = run.get("pull_requests")
-    if isinstance(prs, list) and prs:
-        numbers = tuple(
-            sorted(pr["number"] for pr in prs if isinstance(pr, dict) and isinstance(pr.get("number"), int))
-        )
-        if numbers:
-            return ("pr", numbers)
+    if not isinstance(prs, list):
+        return set()
+    return {
+        pr["number"]
+        for pr in prs
+        if isinstance(pr, dict) and isinstance(pr.get("number"), int)
+    }
+
+
+def _pr_head(run: dict[str, Any]) -> tuple[str, str] | None:
+    """Case-folded `(head_repository.full_name, head_branch)` for a PR run."""
     head_repo = run.get("head_repository")
     repo_name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
     head_branch = run.get("head_branch")
-    if repo_name and head_branch:
-        return ("head", repo_name, head_branch)
-    return ()
+    if (
+        isinstance(repo_name, str)
+        and repo_name
+        and isinstance(head_branch, str)
+        and head_branch
+    ):
+        return (repo_name.lower(), head_branch)
+    return None
+
+
+def _same_pr_group(a: dict[str, Any], b: dict[str, Any]) -> bool | None:
+    """Compare two pull_request runs' concurrency groups; None means ambiguous."""
+    nums_a, nums_b = _pr_numbers(a), _pr_numbers(b)
+    if nums_a and nums_b:
+        return bool(nums_a & nums_b)
+    head_a, head_b = _pr_head(a), _pr_head(b)
+    if head_a is not None and head_b is not None:
+        return head_a == head_b
+    return None
+
+
+def _is_per_commit_main_push(run_meta: dict[str, Any]) -> bool:
+    """True when `run_meta` is a push to `main` (each SHA owns its concurrency group)."""
+    return run_meta.get("event") == "push" and run_meta.get("head_branch") == "main"
 
 
 def check_run_freshness(
@@ -88,7 +118,7 @@ def check_run_freshness(
     recent_workflow_runs: list[dict[str, Any]],
     repo: str | None = None,
 ) -> tuple[bool, str]:
-    """Verify `run_id` is still at `attempt` and is the newest run for its ref."""
+    """Verify `run_id` is still at `attempt` and is the newest run for its group."""
     current_attempt = run_meta.get("run_attempt")
     if current_attempt != attempt:
         return (
@@ -110,14 +140,24 @@ def check_run_freshness(
 
     event = run_meta.get("event")
     if event == "pull_request":
-        want_id = _pr_identity(run_meta)
-        if not want_id:
+        if not _pr_numbers(run_meta) and _pr_head(run_meta) is None:
             return False, "refusing to retry: pull_request run lacks PR identity"
-        matching = [
-            r
-            for r in recent_workflow_runs
-            if r.get("event") == "pull_request" and _pr_identity(r) == want_id
-        ]
+        matching: list[dict[str, Any]] = []
+        for r in recent_workflow_runs:
+            if r.get("event") != "pull_request":
+                continue
+            same = _same_pr_group(run_meta, r)
+            if same is None:
+                # Fail closed if a run that could be newer cannot be distinguished
+                # from this PR's concurrency group.
+                if r.get("id") != run_id:
+                    return (
+                        False,
+                        f"refusing to retry: pull_request run {r.get('id')} has ambiguous PR identity",
+                    )
+                continue
+            if same:
+                matching.append(r)
         if not matching:
             return False, f"refusing to retry: run {run_id} not found among recent PR runs"
         newest = matching[0]
@@ -130,6 +170,15 @@ def check_run_freshness(
                 for r in same_event
                 if isinstance(r.get("head_repository"), dict)
                 and str(r["head_repository"].get("full_name") or "").lower() == want_repo
+            ]
+        if _is_per_commit_main_push(run_meta):
+            head_sha = run_meta.get("head_sha")
+            if not isinstance(head_sha, str) or not head_sha:
+                return False, f"refusing to retry: push run {run_id} on main lacks head_sha"
+            same_event = [
+                r
+                for r in same_event
+                if r.get("head_branch") == "main" and r.get("head_sha") == head_sha
             ]
         if not same_event:
             return (
@@ -288,9 +337,15 @@ def evaluate_run(
                 return False, f"refusing to retry: run {run_id} missing head_branch"
             encoded_branch = urllib.parse.quote(branch, safe="")
             encoded_event = urllib.parse.quote(event, safe="")
+            extra_query = ""
+            if _is_per_commit_main_push(run_meta):
+                head_sha = run_meta.get("head_sha")
+                if not isinstance(head_sha, str) or not head_sha:
+                    return False, f"refusing to retry: push run {run_id} on main lacks head_sha"
+                extra_query = f"&head_sha={urllib.parse.quote(head_sha, safe='')}"
             recent_endpoint = (
                 f"/repos/{repo}/actions/workflows/{workflow_id}/runs"
-                f"?branch={encoded_branch}&event={encoded_event}&per_page=10"
+                f"?branch={encoded_branch}&event={encoded_event}{extra_query}&per_page=10"
             )
         recent_payload = json.loads(api_get(recent_endpoint, paginate=False))
         recent_runs = (

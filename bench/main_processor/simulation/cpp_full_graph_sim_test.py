@@ -568,7 +568,10 @@ class CppFullGraphSimTest(unittest.TestCase):
         # (softirq work handed to ksoftirqd on a loaded host), the one
         # host-timing allowance left: no record says which tick drained a
         # refused command (State's last_command_sequence advances only on
-        # an accepted one, and sim_gateway logs no frames).
+        # an accepted one, and sim_gateway logs no frames). This 2.5 ms e2e
+        # loopback slack is accepted rather than widening hardware::Endpoint
+        # on the RoboRIO path, because deterministic component tests
+        # (//talOS/hardware:gateway_test) prove REQ-SAFE-17 at exact ticks.
         # Nothing is counted before tick k (the stick was steady), at the
         # re-enable (only neutral commands are in flight across it) or at
         # the last disable (the stick was released 150 ms before it).

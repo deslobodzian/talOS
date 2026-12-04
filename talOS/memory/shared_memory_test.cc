@@ -1,5 +1,6 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -13,11 +14,13 @@
 #include <format>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include "talOS/memory/lock_file.h"
 #include "talOS/memory/residency.h"
 
 #if defined(__linux__)
@@ -41,8 +44,36 @@ bool unlink_after_exists = false;
 bool unlink_after_attach = false;
 std::size_t recreate_after_attach_size = 0;
 unsigned char recreate_after_attach_sentinel = 0;
+// Set to have the next attach that finds the name absent create it, as
+// another creator would just after (the exclusive create then finds it).
+bool create_after_absent = false;
 // Number of EINTR failures to inject into fstat().
 int fail_fstat_eintr = 0;
+// Set to record, at each shm_unlink the mapping makes, whether the name's
+// creation lock is held then (by the mapping: this probe takes it through
+// another open file description, which flock refuses).
+bool probe_lock_at_unlink = false;
+int unlinks_probed = 0;
+int unlinks_under_lock = 0;
+
+// Whether the creation lock of the shared-memory object `name` is free: a
+// lock on a description of its own, taken and released at once.
+bool NameLockFree(const char* name) {
+  const int fd =
+      talos::memory::OpenLockFile(talos::memory::LockFilePath(name), O_RDONLY);
+  if (fd < 0) return false;
+  const bool free = ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+  ::close(fd);
+  return free;
+}
+
+int TestShmUnlink(const char* name) {
+  if (probe_lock_at_unlink) {
+    ++unlinks_probed;
+    if (!NameLockFree(name)) ++unlinks_under_lock;
+  }
+  return ::shm_unlink(name);
+}
 
 int TestTruncate(int fd, off_t size) {
   if (std::exchange(fail_truncate, false)) {
@@ -81,6 +112,12 @@ int TestShmOpen(const char* name, int oflag, mode_t mode) {
       std::exchange(unlink_after_exists, false)) {
     ::shm_unlink(name);
     errno = EEXIST;
+  }
+  if (fd == -1 && errno == ENOENT && (oflag & O_CREAT) == 0 &&
+      std::exchange(create_after_absent, false)) {
+    const int created = ::shm_open(name, O_CREAT | O_RDWR | O_EXCL, 0666);
+    if (created != -1) ::close(created);
+    errno = ENOENT;
   }
   if (fd != -1 && (oflag & O_CREAT) == 0 &&
       std::exchange(unlink_after_attach, false)) {
@@ -125,6 +162,7 @@ int TestFstat(int fd, struct stat* st) {
 #define munmap TestUnmap
 #define shm_open TestShmOpen
 #define fstat TestFstat
+#define shm_unlink TestShmUnlink
 #include "shared_memory_ptr.h"
 #undef ftruncate
 #undef close
@@ -132,33 +170,230 @@ int TestFstat(int fd, struct stat* st) {
 #undef munmap
 #undef shm_open
 #undef fstat
+#undef shm_unlink
 
+namespace {
+
+// Probes the creation lock at every unlink a mapping makes, for one scope.
+struct ProbeUnlinks {
+  ProbeUnlinks() {
+    probe_lock_at_unlink = true;
+    unlinks_probed = 0;
+    unlinks_under_lock = 0;
+  }
+  ~ProbeUnlinks() { probe_lock_at_unlink = false; }
+  ProbeUnlinks(const ProbeUnlinks&) = delete;
+  ProbeUnlinks& operator=(const ProbeUnlinks&) = delete;
+};
+
+// A failed creator unlinked the name once, under the name's creation lock,
+// and the lock and the name are both free once the creation threw: no other
+// creator, nor a session replacing the name, can have created a segment
+// there between the failure and the unlink for the unlink to remove.
+void ExpectUnlinkedUnderTheLock(const std::string& name) {
+  EXPECT_EQ(unlinks_probed, 1) << "the failed creator did not unlink once";
+  EXPECT_EQ(unlinks_under_lock, unlinks_probed)
+      << "the failed creator unlinked the name without its creation lock";
+  EXPECT_TRUE(NameLockFree(name.c_str()))
+      << "the failed creator kept the creation lock";
+  const int fd = shm_open(name.c_str(), O_RDWR, 0666);
+  EXPECT_EQ(fd, -1) << "the failed creator left its object";
+  if (fd != -1) ::close(fd);
+}
+
+}  // namespace
+
+// REQ-OPS-03: a creator whose ftruncate fails unlinks the object it created,
+// under the name's creation lock, then releases the lock.
 TEST(SharedMemory, FailedCreatorTruncateRemovesPublishedName) {
   const std::string path = "/truncate_" + std::to_string(::getpid());
   const auto name = ShmObjectName(path);
   shm_unlink(name.c_str());
   fail_truncate = true;
-  EXPECT_THROW((SharedMemoryPtr{path, 4096}), std::runtime_error);
-  const int fd = shm_open(name.c_str(), O_RDWR, 0666);
-  EXPECT_EQ(fd, -1);
-  if (fd != -1) ::close(fd);
+  {
+    const ProbeUnlinks probe;
+    EXPECT_THROW((SharedMemoryPtr{path, 4096}), std::runtime_error);
+    ExpectUnlinkedUnderTheLock(name);
+  }
   shm_unlink(name.c_str());
 }
 
+// REQ-OPS-03: a creator whose close of the descriptor fails after a
+// successful mmap unmaps it and unlinks the object it created, under the
+// name's creation lock, so an uninitialized segment is not leaked.
 TEST(SharedMemory, FailedCloseUnmapsSuccessfulMapping) {
   const std::string path = "/close_" + std::to_string(::getpid());
   const auto name = ShmObjectName(path);
   shm_unlink(name.c_str());
   const int before = unmap_calls;
   fail_close = true;
-  EXPECT_THROW((SharedMemoryPtr{path, 4096}), std::runtime_error);
-  EXPECT_EQ(unmap_calls, before + 1);
-  // A failed CREATE must also unlink the published name so an uninitialized
-  // segment is not leaked.
+  {
+    const ProbeUnlinks probe;
+    EXPECT_THROW((SharedMemoryPtr{path, 4096}), std::runtime_error);
+    EXPECT_EQ(unmap_calls, before + 1);
+    ExpectUnlinkedUnderTheLock(name);
+  }
+  shm_unlink(name.c_str());
+}
+
+// REQ-OPS-03: a creator holds the name's creation lock until it publishes or
+// gives up. Giving up unlinks its object under the lock, then releases it;
+// publishing releases the lock and keeps the name, and a later give-up is
+// no longer the creator's to make.
+TEST(SharedMemory, CreationHoldsTheLockUntilFinishedOrAbandoned) {
+  const std::string path = "/creation_" + std::to_string(::getpid());
+  const auto name = ShmObjectName(path);
+  shm_unlink(name.c_str());
+  {
+    SharedMemoryPtr abandoned{path, 4096};
+    ASSERT_EQ(abandoned.mode(), SharedMemoryMode::CREATE);
+    EXPECT_FALSE(NameLockFree(name.c_str()))
+        << "the creator released the lock before publishing";
+    const ProbeUnlinks probe;
+    abandoned.abandon_creation();
+    EXPECT_EQ(abandoned.ptr(), nullptr);
+    ExpectUnlinkedUnderTheLock(name);
+  }
+  SharedMemoryPtr finished{path, 4096};
+  ASSERT_EQ(finished.mode(), SharedMemoryMode::CREATE);
+  finished.finish_creation();
+  EXPECT_TRUE(NameLockFree(name.c_str()));
+  finished.abandon_creation();
   const int fd = shm_open(name.c_str(), O_RDWR, 0666);
-  EXPECT_EQ(fd, -1);
+  EXPECT_NE(fd, -1) << "a published segment was unlinked by its creator";
   if (fd != -1) ::close(fd);
   shm_unlink(name.c_str());
+}
+
+// How many times NameLockStaysExclusiveAcrossItsFileRemoval's holders remove
+// the lock file while the waiter waits.
+constexpr int kFileRemovals = 2;
+
+// The holders a waiter's on_wait drives in
+// NameLockStaysExclusiveAcrossItsFileRemoval: on each of the waiter's first
+// kFileRemovals waits the current holder removes the lock file and releases
+// (a namespaced creator, done), and a new holder takes the name by a new
+// file; on the next wait the last holder releases.
+struct FileSwapLocks {
+  std::string mapped;
+  std::optional<talos::memory::ShmNameLock> holder;
+  int waits{0};
+  int removals{0};
+  bool last_released{false};
+};
+FileSwapLocks* g_swap = nullptr;
+
+void SwapLockFileOnWait() {
+  ++g_swap->waits;
+  if (!g_swap->holder) return;
+  if (g_swap->removals < kFileRemovals) {
+    g_swap->holder->RemoveFile();  // as a namespaced creator does once done
+    g_swap->holder.reset();
+    g_swap->holder.emplace(
+        talos::memory::ShmNameLock::Acquire(g_swap->mapped, 0));
+    ++g_swap->removals;
+  } else {
+    g_swap->holder.reset();
+    g_swap->last_released = true;
+  }
+}
+
+// REQ-OPS-03: a name's creation lock stays exclusive when its holder removes
+// the lock file (a creator in a shared-memory namespace, once done) while
+// another waits on the file's old inode and a new opener takes the name by a
+// new file, however often that repeats during the wait (twice here). The
+// waiter must never return holding a removed file while another holds the
+// file the path names: it waits again each time, and returns only once the
+// last holder has released.
+TEST(SharedMemory, NameLockStaysExclusiveAcrossItsFileRemoval) {
+  FileSwapLocks swap;
+  swap.mapped = "/~lockswap" + std::to_string(::getpid());
+  g_swap = &swap;
+  // Unconditional: a failed run leaves no lock file behind either.
+  struct Clear {
+    std::string lock_file;
+    ~Clear() {
+      g_swap = nullptr;
+      ::unlink(lock_file.c_str());
+    }
+  } clear{talos::memory::LockFilePath(swap.mapped)};
+  swap.holder.emplace(talos::memory::ShmNameLock::Acquire(swap.mapped, 0));
+
+  std::optional<talos::memory::ShmNameLock> b;
+  std::string error;
+  try {
+    b.emplace(talos::memory::ShmNameLock::Acquire(swap.mapped, 8,
+                                                  SwapLockFileOnWait));
+  } catch (const std::runtime_error& e) {
+    error = e.what();
+  }
+
+  ASSERT_TRUE(error.empty()) << error;
+  ASSERT_TRUE(b.has_value());
+  EXPECT_EQ(swap.removals, kFileRemovals);
+  EXPECT_GE(swap.waits, kFileRemovals + 1)
+      << "the waiter took a removed file's lock without waiting for the new "
+         "file's holder";
+  EXPECT_TRUE(swap.last_released)
+      << "the waiter returned while another holder had the name's lock";
+  EXPECT_FALSE(NameLockFree(swap.mapped.c_str()))
+      << "the waiter does not hold the lock the path names";
+  b->RemoveFile();
+}
+
+// A lock file is opened by a predictable path in a shared directory, where
+// another local user can plant a hard link to a file this user owns
+// (O_NOFOLLOW stops only a symlink). Once the owner replaces that file by
+// rename, as editors and shells save, the planted link is the old inode's only
+// link. Opening the lock path must leave that inode's mode alone: only a lock
+// file the open itself creates is given kLockFileMode.
+TEST(SharedMemory, LockFileOpenWidensOnlyAFileItCreated) {
+  const std::string mapped = "/~linked" + std::to_string(::getpid());
+  const std::string path = talos::memory::LockFilePath(mapped);
+  const std::string target = path + ".target";
+  const std::string saved = path + ".saved";
+  struct Cleanup {
+    std::string path;
+    std::string target;
+    std::string saved;
+    void run() const {
+      ::unlink(path.c_str());
+      ::unlink(target.c_str());
+      ::unlink(saved.c_str());
+    }
+    ~Cleanup() { run(); }
+  } cleanup{path, target, saved};
+  cleanup.run();
+  const auto make_private = [](const std::string& file) {
+    const int fd = ::open(file.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd == -1) return false;
+    const bool made = ::fchmod(fd, 0600) == 0;
+    ::close(fd);
+    return made;
+  };
+  ASSERT_TRUE(make_private(target)) << std::strerror(errno);
+  ASSERT_EQ(::link(target.c_str(), path.c_str()), 0) << std::strerror(errno);
+  // The owner saves a new version over its file by rename.
+  ASSERT_TRUE(make_private(saved)) << std::strerror(errno);
+  ASSERT_EQ(::rename(saved.c_str(), target.c_str()), 0) << std::strerror(errno);
+  struct stat orphan {};
+  ASSERT_EQ(::stat(path.c_str(), &orphan), 0);
+  ASSERT_EQ(orphan.st_nlink, 1U);
+
+  const int fd = talos::memory::OpenLockFile(path, O_RDONLY);
+  if (fd != -1) ::close(fd);
+  ASSERT_EQ(::stat(path.c_str(), &orphan), 0);
+  EXPECT_EQ(orphan.st_mode & 07777, 0600)
+      << "opening the lock path widened the mode of a file it did not create";
+
+  ::unlink(path.c_str());
+  const int own = talos::memory::OpenLockFile(path, O_RDONLY);
+  ASSERT_NE(own, -1) << std::strerror(errno);
+  struct stat lock {};
+  ASSERT_EQ(::fstat(own, &lock), 0);
+  ::close(own);
+  EXPECT_EQ(lock.st_mode & 07777, talos::memory::kLockFileMode)
+      << "a lock file the open created keeps its umask's mode";
 }
 
 // REQ-CONTRACT-21: requesting a zero-byte mapping fails upfront without
@@ -260,19 +495,20 @@ TEST(SharedMemory, AttachRecoversWhenZeroByteSegmentIsUnlinked) {
   }
 }
 
-// REQ-OPS-03: an mmap failure during CREATE unlinks the newly created name so
-// no zero-initialized orphan remains; during ATTACH it leaves the existing
-// segment untouched.
+// REQ-OPS-03: an mmap failure during CREATE unlinks the newly created name,
+// under its creation lock, so no zero-initialized orphan remains; during
+// ATTACH it leaves the existing segment untouched.
 TEST(SharedMemory, FailedMmapUnlinksOnlyOnCreate) {
   const std::string path = "/mmap_fail_" + std::to_string(::getpid());
   const auto name = ShmObjectName(path);
   shm_unlink(name.c_str());
 
   fail_mmap = true;
-  EXPECT_THROW((SharedMemoryPtr{path, 4096}), std::runtime_error);
-  const int after_create_fail = shm_open(name.c_str(), O_RDWR, 0666);
-  EXPECT_EQ(after_create_fail, -1);
-  if (after_create_fail != -1) ::close(after_create_fail);
+  {
+    const ProbeUnlinks probe;
+    EXPECT_THROW((SharedMemoryPtr{path, 4096}), std::runtime_error);
+    ExpectUnlinkedUnderTheLock(name);
+  }
 
   SharedMemoryPtr existing{path, 4096};
   ASSERT_EQ(existing.mode(), SharedMemoryMode::CREATE);
@@ -316,18 +552,18 @@ TEST(SharedMemory, AttachRejectsUndersizedSegmentWithoutUnlinking) {
   shm_unlink(name.c_str());
 }
 
-// A name the exclusive create finds can be unlinked by its last holder before
-// the attach that follows. The name is then free, so the mapping creates it
-// rather than failing.
+// A name absent at the attach can be created by another process before the
+// exclusive create that follows, and unlinked by its last holder before the
+// attach after that. The name is then free, so the mapping creates it rather
+// than failing.
 TEST(SharedMemory, ANameUnlinkedBetweenCreateAndAttachIsCreated) {
   const std::string path = "/vanish_" + std::to_string(::getpid());
   const auto name = ShmObjectName(path);
   shm_unlink(name.c_str());
-  const int fd = shm_open(name.c_str(), O_CREAT | O_RDWR, 0666);
-  ASSERT_NE(fd, -1);
-  ::close(fd);
+  create_after_absent = true;
   unlink_after_exists = true;
   SharedMemoryPtr mapping{path, 4096};
+  EXPECT_FALSE(create_after_absent) << "the create was never injected";
   EXPECT_FALSE(unlink_after_exists) << "the unlink was never injected";
   EXPECT_EQ(mapping.mode(), SharedMemoryMode::CREATE);
   EXPECT_NE(mapping.ptr(), nullptr);

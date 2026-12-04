@@ -42,7 +42,7 @@ inline Frame TagFrame() {
 }
 
 // Stands in for Metal: its construction blocks until the gate opens, like
-// pipeline compilation waiting on Apple's compiler-cache lock (INC-7).
+// pipeline compilation waiting on Apple's compiler-cache lock.
 struct Gate {
   std::mutex mutex;
   std::condition_variable cv;

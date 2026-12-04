@@ -63,14 +63,14 @@ times the time and adds a source of nondeterminism.
 | Supervision: restart, quarantine, deadlines | component with an injected clock for the policy; integration for one real spawn or kill per mechanism | a policy test should not wait out a real deadline |
 | No node moves a motor while disabled, whole graph | e2e, judged from the log | only the session log sees every process |
 | A latency number a requirement states | perf, on a qualified host (§6) | a shared runner cannot hold it |
-| The shared-memory ring's slot hand-off and torn-read guard | component, writer and reader threads on one `RTMSQueue` (`//talOS/rtms:ring_handoff_test`, `:ring_lap_test`) | the thread sanitizer tracks memory by address, and two queues in one process map a segment at two addresses, so it judges the ring only on one mapping. Both targets run under ThreadSanitizer: `:ring_handoff_test` proves a slot is filled before its publication is visible, and `:ring_lap_test` proves the atomic-word seqlock ([RTMS](../talOS/rtms/README.md)) has no data races under concurrent lapping or `DROP_NEWEST` reuse while checking every accepted message's words and time |
+| The shared-memory ring's slot hand-off and torn-read guard | component, writer and reader threads on one `RTMSQueue` (`//talOS/rtms:ring_handoff_test`, `:ring_lap_test`) | the thread sanitizer tracks memory by address, and two queues in one process map a segment at two addresses, so it judges the ring only on one mapping. Both targets run under ThreadSanitizer: `:ring_handoff_test` checks that every reader receives every published message intact with the hand-off free of data races (it does not prove a publication is ordered after its slot's fill: the slot words are relaxed atomics, which the sanitizer does not report, and x86 orders the stores anyway), and `:ring_lap_test` proves the atomic-word seqlock ([RTMS](../talOS/rtms/README.md)) has no data races under concurrent lapping or `DROP_NEWEST` reuse while checking every accepted message's words and time |
 
 ## 3. Requirements and traceability
 
 A test that guards a requirement carries its ID in a comment on the line
 above it: `// REQ-SAFE-09` (C++), `# REQ-SAFE-09` (Python),
 `// REQ-SAFE-09` (TypeScript). The `REQ-` prefix keeps catalogue IDs apart
-from TODO.md item IDs (`REQ-RT-01` is not `RT-1`). The catalogue never lists
+from TODO.md item IDs (`REQ-RT-05` is not `RT-5`). The catalogue never lists
 test names; the tags are the link. A tag line starts with its first ID
 (`// REQ-SAFE-01, REQ-SAFE-02: why` tags both); an ID later in a sentence is
 prose, not a tag. A tag counts only when it is attached to a test case: in
@@ -82,35 +82,39 @@ fixture class one of them uses; a `test*` method of a Python
 collects them (not a module-level or nested function, nor a method of a class
 no TestCase inherits); or a TypeScript `test(`, `it(` or `describe(`. A
 disabled, skipped or compiled-out one holds none: `DISABLED_`, a
-`GTEST_SKIP()` that is a statement of the body itself (outside any block,
-condition or preprocessor branch), an `#if` branch a literal `0`, `false` or
-`1` rules out (a platform guard such as `#ifdef __linux__` compiles on some
-CI host and counts); a unittest `skip` or `expectedFailure`, or a `skipIf`,
-`skipUnless` or `pytest.mark.skipif` on a literal condition that skips, under
-any import alias, on the method, its class or a base class, and a
-`self.skipTest(`, `pytest.skip(` or `raise SkipTest` that is a statement of
-the method or its class's `setUp` / `setUpClass` itself (a `with` block's
-included); `.skip`, `.todo`, an `x` prefix, a `skip` or `todo` option of a
-literal true value, a call inside a disabled suite (`describe.skip(`,
-`.skipIf(...)(`) or an `if` branch a literal rules out (`if (false)`); and
-options the tool cannot read (a spread, a variable) fail closed. Comments and
-string literals, raw strings included, are no code. A case whose skip is
-decided at run time (one of those skips under a condition, a loop or a
-preprocessor branch, or a skip condition, option or enclosing `if` that is no
-literal; a `sys.platform` guard counts as running) holds its tags:
+`GTEST_SKIP()` that is a statement of the body or its fixture's `SetUp` /
+`SetUpTestSuite` / `SetUpTestCase` itself (outside any block, condition or
+preprocessor branch; same-file fixture inheritance included), an `#if` branch a
+literal `0`, `false` or `1` rules out (a platform guard such as `#ifdef
+__linux__` compiles on some CI host and counts); a unittest `skip` or
+`expectedFailure`, or a `skipIf`, `skipUnless` or `pytest.mark.skipif` on a
+literal condition that skips, under any import alias, on the method, its class
+or a base class, and a `self.skipTest(`, `pytest.skip(` or `raise SkipTest`
+that is a statement of the method or its class's `setUp` / `setUpClass` itself
+(a `with` block's included); `.skip`, `.todo`, an `x` prefix, a `skip` or
+`todo` option of a literal true value, an unconditional node:test
+`<ctx>.skip()` statement in the callback body, a call inside a disabled suite
+(`describe.skip(`, `.skipIf(...)(`), an `if` branch a literal rules out
+(`if (false)`), or a short-circuit guard a literal rules out
+(`false && test(...)`, `true || test(...)`); and options the tool cannot read
+(a spread, a variable) fail closed. Comments and string literals, raw strings
+included, are no code. A case whose skip is decided at run time (one of those
+skips under a condition, a loop or a preprocessor branch, or a skip condition,
+option, enclosing `if` or short-circuit `&&`/`||` guard that is no literal; a
+`sys.platform` guard counts as running) holds its tags:
 `tools/trace.py --report` marks each such tag, and each row whose every tagged
 case is one, and a SAFE, CONTRACT or P0 row whose every tagged case is one
-counts as untested. An early return is not seen. A file header, a helper, a
-note between tests or inside a test's
+counts as untested. A skip in a helper function, a C++ macro alias for
+`GTEST_SKIP`, and an early return are outside what it reads (review). A file
+header, a helper, a note between tests or inside a test's
 body is not a tag of any test. **[enforced: `tools/trace.py --check`, which
 names why a tag above a case that never runs does not count; the tags it
 counts today though no case holds them are listed in
 `tools/trace_unattached.txt`, which only shrinks: with `--base <rev>`, which
 CI's lint job and `tools/prepush.sh` pass through `tools/source_lints.sh`, a
 line absent from the list at the merge base with `<rev>` or a count raised
-since fails (a renamed file's line moves at its count or lower); a change
-that introduces the list, absent at its merge base, is held by the exact
-counts alone, and the check says so]**
+since fails (a renamed file's line moves at its count or lower; a merge base
+that lacks the list holds an empty one, so any line introduced fails)]**
 
 - Every SAFE, CONTRACT, and P0 requirement has a tagged test at its cheapest
   tier or below, or names the bench procedure ([BENCH.md](BENCH.md)) or open
@@ -257,8 +261,10 @@ Where RULES.md 12 is read too broadly or too narrowly:
    widened pattern found are a `baseline:` section of that file, observed
    and not yet reviewed, and closed: `tools/lint_test_time_frozen.txt`
    holds its keys and exact counts, so a new hit cannot join it, a key
-   whose baseline line is gone fails until it is deleted, and a lowered
-   line fails until its frozen count is lowered with it. The lint does not see a timed wait on a
+   whose baseline line is gone fails until it is deleted, a lowered
+   line fails until its frozen count is lowered with it, and under
+   `--base` (CI and prepush) each frozen count is held to the merge base so
+   one commit cannot raise both files together. The lint does not see a timed wait on a
    descriptor, a condition variable or a future (`poll`/`select`/
    `epoll_wait` on a descriptor, `wait_for`, `wait_until`,
    `Event.wait(t)`), a timeout argument (`subprocess`'s `timeout=`,
@@ -308,22 +314,19 @@ Where RULES.md 12 is read too broadly or too narrowly:
    test does not set `TALOS_SHM_NAMESPACE` from one (`TEST_TMPDIR` already
    isolates the run) nor name a path in `/tmp` or `/dev/shm` after one,
    except in a function that names `TEST_TMPDIR`, as the fallback for a
-   run outside Bazel. **[enforced, observing: `tools/check_testing_rules.py`
-   finds such a name (Python, C-family and shell; through variables,
+   run outside Bazel. **[enforced: `tools/check_testing_rules.py`
+   refuses such a name (Python, C-family and shell; through variables,
    helpers returning a pid and constants naming the directory or the
-   variable, of the same file) and fails on a file whose count differs
-   from its line in `tools/pid_name_baseline.txt`, today's hits; with
-   `--base <rev>`, which CI's lint job and `tools/prepush.sh` pass through
-   `tools/source_lints.sh`, also on a line that list lacked or held lower
-   at the merge base with `<rev>` (a merge base without the list holds no
-   line); a name built through another file is review]**
+   variable, of the same file); a name built through another file is
+   review]**
 5. **Randomness is seeded and printed**, settable from the environment
    (`TALOS_SOAK_SEED`).
 6. **A wall-clock bound comes from a requirement.** A perf test or timed e2e
    assertion states, beside the constant, the requirement ID, the number and
-   its derivation. Several current bounds (timer lateness, state cadence,
-   target age, the simulated request gap) have no end-to-end budget behind
-   them (TODO.md SPEC-4). **A bound is never widened to make a run pass**; the requirement
+   its derivation. Adopted engineering budgets (`REQ-RT-07` 10 % `update()` p99,
+   `REQ-RT-14` 30 ms simulated `RESTARTED_GAP_MS`, `REQ-RT-15` 4–6 ms
+   `/hw/state` median and 25 ms target age) sit beside the manifest-derived
+   cadence and timeout bounds. **A bound is never widened to make a run pass**; the requirement
    changes first, in its own commit, with the reason.
 7. **Timed tests check their host.** Before judging, a perf or timed e2e test
    verifies its preconditions: realtime granted (`talos: realtime scheduling
@@ -407,13 +410,21 @@ statement that runs whenever the body does, directly, through a function it
 calls, or in its fixture's `SetUp`; in Python a skip decorator, or a skip
 in the test, a function it calls or its class's `setUp`). A function
 called is one of the test file, by name, or one whose body the lint finds
-in another file: in C++ a header a quoted `#include` of the test (or of a
-header it reaches) names, resolved from the including file's directory,
-its Bazel repository's root or the workspace, a name the test file defines
-being the test file's and one two headers define asserting only when both
-do; in Python a module-level function of a module a module-level import
-names. A helper it cannot find (an include or import that resolves to no
-workspace file, a declaration whose body is in a `.cc`, a method of an
+in another file: in C++ a free function or fixture method in a header a
+quoted `#include` of the test (or of a header or paired source file it
+reaches) names, or in that header's paired `.cc`/`.cpp`/`.cxx`
+implementation file, resolved from the including file's directory, its
+Bazel repository's root or the workspace (a name the test file defines
+being the test file's, one two headers define asserting only when both
+do, a class member counting only for `TEST_F`/`TEST_P` of that class or a
+derived class, and a declaration-only header with no definition in a
+paired source file never borrowing another header's definition); in
+Python a module-level function of a module a module-level import names,
+or a method inherited from an imported base class or mixin
+(`self.check()`, `super().check()`, following MRO, overrides,
+`setUp`/`setUpClass`, and class skip decorators). A helper it cannot find
+(an include or import that resolves to no workspace file, a declaration
+with no paired source file defining it, or a method of an unrelated
 imported class) is not followed, and the case is missing. A C++ case
 counts only when a test of its name is compiled, and runs, on both Linux
 and macOS: the lint decides a preprocessor condition only when it is a
@@ -564,6 +575,20 @@ the host can run it. It is never noise.
    `tools/check_testing_rules.py` (CI lint job and `tools/prepush.sh` via
    `tools/source_lints.sh`)]**
 
+   Under `./gradlew phoenixTest -Ptsan`, CTRE's prebuilt simulator library
+   (`libCTRE_PhoenixTools_Sim.so`) is not built with ThreadSanitizer, and
+   [`tsan_suppressions.txt`](../controller_processor/rio/tsan_suppressions.txt)
+   suppresses races with a frame in that library without hiding its mutexes
+   (`called_from_lib` breaks its condition-variable waits). ThreadSanitizer
+   still models those simulator mutex locks as happens-before synchronization,
+   so a data race on talOS memory can be hidden whenever both threads pass
+   through a Phoenix simulator call sharing a vendor mutex between the two
+   accesses. A `-Ptsan` test guarding a race beside Phoenix calls must hold
+   the racing accesses concurrent with no intervening Phoenix call (as
+   `PhoenixBackendFoc.ARestoreRunsOnItsWorkerBesideTheLoopsTicks` holds the
+   restore worker before its next Phoenix call) and be verified with a mutant
+   that fails red under `-Ptsan`. **[review]**
+
 ## 9. Lanes and CI
 
 A **lane** is a set of tests run together at one cost. Lanes, by tier:
@@ -639,7 +664,7 @@ CI policy:
   repository's GCP variables are set and the ref is trusted (pushes to `main`,
   same-repo pull requests, or `workflow_dispatch`), the heavy Linux jobs
   (`linux`, `sanitizers`, `robot-repo`, `soak`, `rio-adapter`,
-  `rio-in-the-loop`, and nightly Linux `soak`) run on ephemeral Google Cloud
+  `rio-in-the-loop`, and nightly `linux-soak`) run on ephemeral Google Cloud
   Spot VMs booted from the pre-baked `talos-ci-linux` image against the
   private `bazel-remote` cache (`scripts/README.md`, uploading only from
   `main`); external fork pull requests fall back to GitHub's hosted
@@ -667,10 +692,12 @@ CI policy:
 What each job runs, and on which trigger, is in
 [`.github/workflows/`](../.github/workflows/); this file does not restate it.
 
-CI's test steps restore a Bazel disk cache saved by runs on `main` and
-pass no `--nocache_test_results`, so a test not tagged `external` whose
-inputs match a result in that cache reports `(cached) PASSED` without
-running; `tools/prepush.sh` passes the flag and runs every test.
+CI and nightly test steps reuse a shared Bazel build cache (the private
+`bazel-remote` cache on trusted Linux GCP Spot VMs, or a GitHub Actions Bazel
+disk cache on hosted Linux fallback and macOS, both populated by runs on
+`main`) while passing `--nocache_test_results`, so every test action executes
+fresh (matching `tools/prepush.sh`) and a slow cached result from `main`
+cannot poison `Lane budgets` on later runs.
 A workstation run misses what only CI's conditions expose: a clean checkout
 with no untracked or uncommitted file, every tracked file read-only (a test
 that copies a source with its mode and then writes the copy fails there;
@@ -681,10 +708,11 @@ compiles against a workstation's installed package and fails in CI
 build, reads the build's `.d` files for it).
 `tools/prepush.sh`, the pre-push rung
 ([DEVELOPMENT.md §5](DEVELOPMENT.md#5-verification-ladder)), reproduces
-them. CI's source lints (test time, testing rules (`perf` host qualification,
+them. CI's source lints (test time (its frozen baseline held to the diff base),
+testing rules (`perf` host qualification,
 `e2e`/`soak` failure artifacts, no number or shared name from a process
-id, its pid-name baseline held to the diff base), links, TODO.md citations
-(`tools/check_todo_citations.py`), requirement trace, node test
+id), links, TODO.md citations
+(`tools/check_todo_citations.py`, its baseline held to the diff base), requirement trace, node test
 matrix, METHODOLOGY.md §13's `bazel_dep` table, `layers-src`
 (`tools/check_layers.py --source-only`), the wire codecs' byte order
 (`tools/check_wire_byte_order.py`), and the RULES.md 4
@@ -705,18 +733,20 @@ sources in its `compile_commands.json`, and the headers they include where
 Bazel built (not those of a configuration it built nothing in, such as an
 analysis test's transition, nor one naming a missing `_virtual_includes`
 directory), and fails naming a changed file left with none ("no built
-compile entry"). It names a changed header
-the filter does not match with a warning, and
-`//tools:run_clang_tidy_header_filter_test` holds the first-party
-directories outside it to a baseline. The RoboRIO program's own
+compile entry"). It fails naming any changed first-party header
+the filter does not match, and
+`//tools:run_clang_tidy_header_filter_test` verifies that every tracked
+first-party header is covered. The RoboRIO program's own
 sources under `controller_processor/rio/src` are built by Gradle with compiler
 warnings (`-Wall -Wextra -pedantic -Werror -Wno-unused-parameter` for the
 RoboRIO and the Linux and macOS desktop builds, macOS adding
 `-Wno-unknown-warning-option -Wno-character-conversion`; `/W3 /WX` on Windows),
 and the CI `rio-adapter` job also runs `tools/run_rio_clang_tidy.py`
 against GradleRIO's `setupCompileCommands` desktop database over
-`controller_processor/rio/src/main/cpp` and `src/main/include`, failing on
-any clang-tidy finding or setup, tool, or parse error. When each runs,
+`controller_processor/rio/src/main/cpp` and `src/test/cpp` (with header
+filtering covering `controller_processor/rio/src/main/include` and included
+`talOS/` headers), failing on any clang-tidy finding or setup, tool, or parse
+error. When each runs,
 and the more-than-20-commits rule for
 `--full`, are in [DEVELOPMENT.md §5](DEVELOPMENT.md#5-verification-ladder).
 

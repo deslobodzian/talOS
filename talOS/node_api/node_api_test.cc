@@ -1518,6 +1518,36 @@ TEST_F(NodeApi, HardwareFreshnessAndAge) {
   EXPECT_GE(age, 100 * kMs);
 }
 
+// HardwareLink::output_interruptions through the C ABI: TALOS_ERR for a
+// null node or out, leaving *out as it was; 0 before any request and
+// through steady ticks; a gateway reboot counted once.
+// REQ-CONTRACT-14
+TEST_F(NodeApi, HardwareOutputInterruptions) {
+  Roller roller;
+  TalosNode* node = talos_sim_add(sim_, "roller", &BuildRoller, &roller);
+  ASSERT_NE(node, nullptr) << talos_last_error();
+  uint64_t count = 7;
+  EXPECT_EQ(talos_hardware_output_interruptions(nullptr, &count), TALOS_ERR);
+  EXPECT_EQ(talos_hardware_output_interruptions(node, nullptr), TALOS_ERR);
+  EXPECT_EQ(count, 7u);
+  ASSERT_EQ(talos_hardware_output_interruptions(node, &count), TALOS_OK)
+      << talos_last_error();
+  EXPECT_EQ(count, 0u);
+
+  TalosSimHardware* hw = talos_sim_hardware_create(sim_);
+  ASSERT_NE(hw, nullptr) << talos_last_error();
+  ASSERT_EQ(talos_sim_hardware_enable(hw, 1), TALOS_OK);
+  ASSERT_EQ(talos_sim_step(sim_, 100 * kMs), TALOS_OK) << talos_last_error();
+  ASSERT_EQ(talos_hardware_output_interruptions(node, &count), TALOS_OK);
+  EXPECT_EQ(count, 0u);
+
+  ASSERT_EQ(talos_sim_hardware_reboot(hw), TALOS_OK);
+  ASSERT_EQ(talos_sim_step(sim_, 100 * kMs), TALOS_OK) << talos_last_error();
+  ASSERT_EQ(talos_hardware_output_interruptions(node, &count), TALOS_OK);
+  EXPECT_EQ(count, 1u);
+  talos_sim_hardware_destroy(hw);
+}
+
 // --- Driver Station ------------------------------------------------------
 
 int32_t BuildPilot(TalosNode* node, void* user) {
@@ -2352,7 +2382,10 @@ TEST(NodeApiMechanisms, CaughtFailedOpenFailsTheNodesStart) {
     EXPECT_EQ(talos_sim_add(sim, c.node, &BuildCatchingOpener, &opener),
               nullptr);
     const std::string refused = talos_last_error();
-    EXPECT_NE(refused.find(c.class_name), std::string::npos) << refused;
+    EXPECT_NE(refused.find(std::string{"mechanism "} + c.class_name),
+              std::string::npos)
+        << refused;
+    EXPECT_EQ(refused.find("hosted C++ class"), std::string::npos) << refused;
     EXPECT_NE(refused.find(c.error), std::string::npos) << refused;
     EXPECT_EQ(refused.find("REQ-SAFE-14"), std::string::npos) << refused;
     EXPECT_EQ(opener.rc, -1);
@@ -2397,7 +2430,8 @@ TEST(NodeApiMechanisms, CaughtFailedOpenFailsTheNodesDescribe) {
                           ::testing::internal::GetCapturedStderr() +
                           talos_last_error();
   EXPECT_NE(rc, 0) << out;
-  EXPECT_NE(out.find("PositionMechanism"), std::string::npos) << out;
+  EXPECT_NE(out.find("mechanism PositionMechanism"), std::string::npos) << out;
+  EXPECT_EQ(out.find("hosted C++ class"), std::string::npos) << out;
   EXPECT_NE(out.find("arm.tolerance_rot must be > 0"), std::string::npos)
       << out;
 }

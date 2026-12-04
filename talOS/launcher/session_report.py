@@ -1153,6 +1153,15 @@ def analyze(manifest, records, log_damage=(), output_drops=None,
                          if ds else "no Driver Station packet recorded")
     issues = [] if manifest.get("end_wall_ns") else [
         "session unfinished (end_wall_ns = 0: no normal shutdown)"]
+    # A manifest written before final_version existed omits the key and is
+    # accepted (matching session_retention.cc); one carrying final_version !=
+    # True stopped before the end-of-session log summary finished (REQ-OPS-08).
+    if "final_version" in manifest and manifest["final_version"] is not True:
+        issues.append(
+            "session summary incomplete (final_version = false: end-of-session log summary did not finish)"
+            if manifest["final_version"] is False else
+            f"session summary incomplete (final_version = {manifest['final_version']!r}: expected true)"
+        )
     # Only recording nodes (non-empty log_path) are acceptance evidence. Host
     # processes without an event log (studio_bridge, sim_gateway) are not.
     issues += [f"{n.get('name')}: {flag}" for n in manifest_nodes if n.get("log_path")

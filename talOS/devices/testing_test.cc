@@ -115,8 +115,8 @@ void SendRequest(Sim& sim, std::string_view node,
 class SimHardwareTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    sim.step(0ms);
     hw.enable();
+    sim.step(0ms);
   }
 
   std::uint16_t Id(std::string_view node, Kind kind,
@@ -242,6 +242,27 @@ TEST_F(SimHardwareTest,
   sim.step(3ms);  // First hardware tick after the deadline also sees neutral.
   EXPECT_FALSE(State().digital_outputs[0].value);
   EXPECT_DOUBLE_EQ(State().pwm_outputs[0].output, 0.0);
+}
+
+// REQ-SAFE-18, REQ-SAFE-07: as on the gateway (Gateway::Tick), a tick that
+// finds the enable changed starts a new epoch, so a request built from a
+// State before a disable never drives after the re-enable, however young
+// its observation; one built from a State of the new spell drives.
+TEST_F(SimHardwareTest, AnEnableEdgeStartsANewEpoch) {
+  sim.step(5ms);
+  const auto before = Drive();
+  Send("mech", before);
+  ASSERT_EQ(hw.applied_motor("mech", "braked").mode, Mode::kVelocity);
+  hw.enable(false);
+  sim.step(5ms);
+  hw.enable(true);
+  sim.step(5ms);
+  Send("mech", before);  // observed 10 ms ago: younger than the timeout
+  EXPECT_EQ(hw.applied_motor("mech", "braked").mode, Mode::kNeutral);
+  EXPECT_FALSE(hw.applied_digital_output("mech", "led"));
+  EXPECT_EQ(hw.applied_pwm("mech", "servo"), std::nullopt);
+  Send("mech", Drive());
+  EXPECT_EQ(hw.applied_motor("mech", "braked").mode, Mode::kVelocity);
 }
 
 // The merged command carries the oldest observation of any node still merged,
@@ -1391,8 +1412,8 @@ dio = 0
         config::ParseRobotConfig(detail::SimAccess::config_path(sim));
     const auto& devices = config.subsystems.at("mech");
     SimHardware hw{sim};
-    sim.step(0ms);
     hw.enable();
+    sim.step(0ms);
     SendRequest(sim, "mech", DriveAll(LatestState(sim), devices));
     sim.step(5ms);
     ASSERT_TRUE(hw.applied_digital_output("mech", "led"));
@@ -1443,8 +1464,8 @@ oppose_master = true
   const auto& devices = config.subsystems.at("mech");
   SimHardware hw{sim};
   hw.ideal_motors();
-  sim.step(0ms);
   hw.enable();
+  sim.step(0ms);
   const auto id = [&](std::string_view motor) {
     return detail::HardwareAccess::device_id(config, "mech", Kind::kMotor,
                                              motor);

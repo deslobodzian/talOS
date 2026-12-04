@@ -63,7 +63,9 @@ Commit format: [AGENTS.md "Commit log"](../AGENTS.md#commit-log-the-projects-rea
 `Why:` names the REQ ID; `Tests:` gives each test's behaviour, a defect's
 red evidence, and the rung and OS reached; `Deferred:` lists the TODO.md IDs
 added. A requirement change, a rule change and a bound change each get their
-own commit.
+own commit. For RULES.md 4 commissioning changes, the plain-text
+`Commissioned-By: <name>` trailer checked by `tools/check_commissioning.py` is
+accepted as human-review evidence without requiring GPG commit signing.
 
 ## 5. Verification ladder
 
@@ -178,8 +180,9 @@ the step FAILED. So does a repository whose `MODULE.bazel` has no
 `bazel_dep(name = "talos")`: nothing there would be checked against talOS.
 
 A local macOS run does not exercise the Linux paths (`epoll`, glibc
-allocation counting, `clang-tidy`): say so in `Tests:`; such a change is
-verified at rung 4. A timing result from a busy or sleeping host is not
+allocation counting, Linux-only sources, `tools/run_rio_clang_tidy.py`, and
+`clang-tidy` when no installed macOS SDK is parseable by clang 18): say so
+in `Tests:`; such a change is verified at rung 4. A timing result from a busy or sleeping host is not
 evidence. A failing check is reported with its output.
 
 ## 6. Push and done

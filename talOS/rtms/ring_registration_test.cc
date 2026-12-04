@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <initializer_list>
 #include <latch>
 #include <limits>
 #include <mutex>
@@ -31,6 +32,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "talOS/memory/lock_file.h"
 #include "talOS/memory/shared_memory_ptr.h"
 #include "talOS/rtms/ring_test_payload.h"
 #include "talOS/rtms/rtms.h"
@@ -94,6 +96,26 @@ class RegistrationPeer {
 
   static void SetOnSessionClaimed(void (*callback)(std::uint64_t)) {
     RTMSQueue::on_session_claimed_ = callback;
+  }
+
+  static void SetOnSegmentCreated(void (*callback)()) {
+    RTMSQueue::on_segment_created_ = callback;
+  }
+
+  static void SetOnNameLockWait(void (*callback)()) {
+    RTMSQueue::on_name_lock_wait_ = callback;
+  }
+
+  static void SetOnOutrightUnlink(void (*callback)(const char*)) {
+    RTMSQueue::on_outright_unlink_ = callback;
+  }
+
+  static int NameLockWaitAttempts() {
+    return RTMSQueue::name_lock_wait_attempts_;
+  }
+
+  static void SetNameLockWaitAttempts(int attempts) {
+    RTMSQueue::name_lock_wait_attempts_ = attempts;
   }
 
   static int ClaimantWaitAttempts() {
@@ -202,6 +224,53 @@ TEST(RingRegistration, ReaderRegisteredAcrossAFullRingStartsAtTheWriter) {
       << Describe(read, info, copy, kNext);
 }
 
+// REQ-CONTRACT-36: a DROP_NEWEST writer refuses to pass its slowest reader,
+// whatever that reader's own policy. A reader opened OVERWRITE_OLDEST (as
+// every event-loop subscription and Studio's bridge are) exactly a ring
+// behind has its oldest unread message held for it, intact: it reads that
+// message, none dropped, rather than skip it.
+TEST(RingRegistration,
+     OverwriteOldestReaderAFullRingBehindReadsTheHeldMessage) {
+  constexpr std::size_t kSlots = 4;
+  const std::string path = "/ring_policy_mix_" + std::to_string(::getpid());
+  ::shm_unlink(ShmObjectName(path).c_str());
+  RTMSQueue writer{path,
+                   sizeof(DropNewestPayload),
+                   alignof(DropNewestPayload),
+                   kDropNewestSchema,
+                   kSlots,
+                   RTMSOptions{.overflow_policy = OverflowPolicy::DROP_NEWEST,
+                               .read_mode = ReadMode::SEQUENCE,
+                               .publisher = true}};
+  RTMSQueue reader{
+      path,
+      sizeof(DropNewestPayload),
+      alignof(DropNewestPayload),
+      kDropNewestSchema,
+      kSlots,
+      RTMSOptions{.overflow_policy = OverflowPolicy::OVERWRITE_OLDEST,
+                  .read_mode = ReadMode::SEQUENCE}};
+  const std::optional<std::size_t> id = reader.register_reader();
+  ASSERT_TRUE(id.has_value());
+  ASSERT_NO_FATAL_FAILURE(WriteSequences(writer, 0, kSlots));
+  DropNewestPayload refused{};
+  FillRingPayload(refused, kSlots);
+  ASSERT_EQ(
+      writer.write(std::as_bytes(std::span{refused}), RingPublishTime(kSlots))
+          .result,
+      WriteResult::BUFFER_FULL)
+      << "the writer passed its slowest reader";
+
+  DropNewestPayload copy{};
+  MessageInfo info{};
+  ASSERT_EQ(
+      reader.read_next(*id, std::as_writable_bytes(std::span{copy}), info),
+      ReadResult::OK);
+  EXPECT_EQ(info.sequence, 0U) << "the held oldest message was skipped";
+  EXPECT_EQ(info.dropped, 0U);
+  EXPECT_EQ(FirstForeignWord(copy, 0), kDropNewestWords);
+}
+
 // REQ-CONTRACT-36: a reader registered while fewer than a ring of messages
 // were published starts where its claim found the writer and receives each
 // of them, none dropped.
@@ -299,9 +368,54 @@ std::pair<SharedMemoryPtr, std::uint64_t> MakeAbandonedClosingSegment(
   return {std::move(mapping), segment_id};
 }
 
-// REQ-CONTRACT-36: destroying an RTMSQueue without calling release_reader()
-// frees its reader slots, wake receivers, and wake arms so repeated
-// open/register/destroy cycles never exhaust MAX_READERS.
+// REQ-CONTRACT-36: an RTMS topic admits 32 simultaneous readers (the cap
+// written literally, not MAX_READERS, so a smaller table fails here), refuses a
+// 33rd registration with std::nullopt, and admits a new reader once a slot is
+// released.
+TEST(RingRegistration,
+     AdmitsThirtyTwoSimultaneousReadersAndRefusesThirtyThird) {
+  constexpr std::size_t kRequiredReaders = 32;
+  constexpr std::size_t kSlots = 4;
+  const std::string path = MakeUniquePath("/ring_cap_32");
+  ::shm_unlink(ShmObjectName(path).c_str());
+  RTMSQueue publisher{
+      path,
+      sizeof(DropNewestPayload),
+      alignof(DropNewestPayload),
+      kDropNewestSchema,
+      kSlots,
+      RTMSOptions{.overflow_policy = OverflowPolicy::DROP_NEWEST,
+                  .read_mode = ReadMode::SEQUENCE,
+                  .publisher = true},
+  };
+
+  std::vector<RTMSQueue> readers;
+  readers.reserve(kRequiredReaders);
+  std::array<bool, kRequiredReaders> seen{};
+  std::size_t first_slot = kRequiredReaders;
+  for (std::size_t i = 0; i < kRequiredReaders; ++i) {
+    readers.push_back(OpenSubscriber(path, kSlots));
+    const std::optional<std::size_t> slot = readers.back().register_reader();
+    ASSERT_TRUE(slot.has_value()) << "reader " << i << " was refused";
+    ASSERT_LT(*slot, kRequiredReaders);
+    EXPECT_FALSE(seen[*slot]) << "duplicate reader slot " << *slot;
+    seen[*slot] = true;
+    if (i == 0) first_slot = *slot;
+  }
+
+  RTMSQueue extra = OpenSubscriber(path, kSlots);
+  EXPECT_FALSE(extra.register_reader().has_value())
+      << "a 33rd reader claimed a slot";
+
+  readers.front().release_reader(first_slot);
+  const std::optional<std::size_t> reclaimed = extra.register_reader();
+  ASSERT_TRUE(reclaimed.has_value()) << "released slot was not reusable";
+  EXPECT_EQ(*reclaimed, first_slot);
+}
+
+// Destroying an RTMSQueue without calling release_reader() frees its reader
+// slots, wake receivers, and wake arms so repeated open/register/destroy cycles
+// never exhaust MAX_READERS.
 TEST(RingRegistration, DestroyedQueueReleasesReaderSlotsAndWakeArms) {
   static_assert(std::is_nothrow_destructible_v<RTMSQueue>);
   static_assert(std::is_nothrow_move_assignable_v<RTMSQueue>);
@@ -1503,27 +1617,54 @@ TEST(RingRegistration, SessionOwnerClaimsAClosingSegmentFromADeadClaimant) {
       ExpectNameHoldsSessionSegment(path, kSlots, *session));
 }
 
-// The standalone queue a test's on_session_claimed_ opens on a name it has
-// just unlinked, and the path it does so for (once).
-std::optional<RTMSQueue>* g_recreated = nullptr;
+// What a test's on_session_claimed_ recreates the name from: the claimed
+// segment's header, the path, and the recreated segment's id (0 until then).
+const RTMSHeader* g_recreated_from = nullptr;
 const std::string* g_recreated_path = nullptr;
+std::uint64_t g_recreated_id = 0;
 
 // on_session_claimed_: the first time, the segment the session owner has just
-// claimed leaves the name (its claimant's unlink) and a standalone queue
-// creates another there, before the session owner's unlink.
+// claimed leaves the name (its claimant's unlink) and a process that takes no
+// creation lock (another build) creates another there, a standalone segment
+// of the same layout with one queue attached, before the session owner's
+// unlink. Its mapping is left in place, as that process's would be.
 void RecreateAtClaim(std::uint64_t /*segment_id*/) {
-  if (g_recreated->has_value()) return;
-  ::shm_unlink(ShmObjectName(*g_recreated_path).c_str());
-  g_recreated->emplace(OpenSubscriber(*g_recreated_path, 4));
+  if (g_recreated_id != 0) return;
+  const std::string name = ShmObjectName(*g_recreated_path);
+  ::shm_unlink(name.c_str());
+  const int fd = ::shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0666);
+  if (fd == -1) return;
+  const auto bytes = static_cast<std::size_t>(g_recreated_from->total_bytes);
+  void* mapped = MAP_FAILED;
+  if (::ftruncate(fd, static_cast<off_t>(bytes)) == 0) {
+    mapped = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  }
+  ::close(fd);
+  if (mapped == MAP_FAILED) return;
+  auto* header = static_cast<RTMSHeader*>(mapped);
+  header->version = g_recreated_from->version;
+  header->segment_id = g_recreated_from->segment_id ^ 0x5a5a5a5aULL;
+  header->total_bytes = g_recreated_from->total_bytes;
+  header->slots = g_recreated_from->slots;
+  header->message_bytes = g_recreated_from->message_bytes;
+  header->message_alignment = g_recreated_from->message_alignment;
+  header->data_offset = g_recreated_from->data_offset;
+  header->slot_stride = g_recreated_from->slot_stride;
+  header->schema_hash = g_recreated_from->schema_hash;
+  std::memcpy(header->schema_name, g_recreated_from->schema_name,
+              sizeof(header->schema_name));
+  header->lifetime.store(1, std::memory_order_relaxed);
+  header->magic.store(kRtmsMagic, std::memory_order_release);
+  g_recreated_id = header->segment_id;
 }
 
 // REQ-OPS-03: a launcher session claims a closing segment whose claimant died,
 // but meanwhile the name came to hold another segment (the dead claimant had
-// unlinked the claimed one, and a standalone queue created a new one), so
-// the session owner's unlink of the claimed segment unlinks nothing. It looks
-// at the name again and replaces the new segment too: its open succeeds and
-// the name holds the session's segment, while the standalone queue keeps its
-// own.
+// unlinked the claimed one, and a process that takes no creation lock created
+// a new one), so the session owner's unlink of the claimed segment unlinks
+// nothing. It looks at the name again and replaces the new segment too: its
+// open succeeds and the name holds the session's segment. (A creator that
+// takes the lock cannot create there while the session holds it.)
 TEST(RingRegistration, SessionOwnerReplacesASegmentCreatedDuringItsClaim) {
   constexpr std::size_t kSlots = 4;
   std::uint64_t dead_word = 0;
@@ -1534,13 +1675,13 @@ TEST(RingRegistration, SessionOwnerReplacesASegmentCreatedDuringItsClaim) {
   auto [old_mapping, old_segment_id] =
       MakeAbandonedClosingSegment(path, kSlots, kLifetimeClosing | dead_word);
 
-  std::optional<RTMSQueue> recreated;
-  g_recreated = &recreated;
+  g_recreated_from = static_cast<const RTMSHeader*>(old_mapping.ptr());
   g_recreated_path = &path;
+  g_recreated_id = 0;
   struct HookGuard {
     ~HookGuard() {
       RegistrationPeer::SetOnSessionClaimed(nullptr);
-      g_recreated = nullptr;
+      g_recreated_from = nullptr;
       g_recreated_path = nullptr;
     }
   } guard;
@@ -1555,12 +1696,11 @@ TEST(RingRegistration, SessionOwnerReplacesASegmentCreatedDuringItsClaim) {
   }
   RegistrationPeer::SetOnSessionClaimed(nullptr);
 
-  ASSERT_TRUE(recreated.has_value()) << "the name was never recreated";
+  ASSERT_NE(g_recreated_id, 0U) << "the name was never recreated";
   ASSERT_TRUE(error.empty()) << "the session owner's open: " << error;
   ASSERT_TRUE(session.has_value());
   EXPECT_NE(RegistrationPeer::Header(*session)->segment_id, old_segment_id);
-  EXPECT_NE(RegistrationPeer::Header(*recreated)->segment_id,
-            RegistrationPeer::Header(*session)->segment_id);
+  EXPECT_NE(g_recreated_id, RegistrationPeer::Header(*session)->segment_id);
   ASSERT_NO_FATAL_FAILURE(
       ExpectNameHoldsSessionSegment(path, kSlots, *session));
 }
@@ -1770,6 +1910,604 @@ TEST(RingRegistration, SessionOwnerWaitsForLiveClaimantUnderSignalDelivery) {
   EXPECT_EQ(outcome.named->lifetime, kLifetimeClosing | talos::OwnProcessWord())
       << "the session owner changed the claim";
   EXPECT_EQ(outcome.waits, kHeldWaitAttempts);
+}
+
+// Holds the first open() that creates a segment in on_segment_created_
+// (after its create, before it initializes the header) until released, then
+// lets it throw there (`fail`: a creator that fails after creating the name)
+// or go on; records whether any open waited for a name's creation lock.
+// With `hand_off`, the first such wait releases the creation and returns
+// only once the creator's open has ended (`creator_done`), so the waiter's
+// next attempt finds the lock free however long the creator took: the order
+// is forced, never raced against the wait's bound.
+struct CreationHold {
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::atomic<bool> taken{false};
+  bool entered{false};
+  bool released{false};
+  bool lock_waited{false};
+  bool fail{false};
+  bool hand_off{false};
+  bool creator_done{false};
+};
+CreationHold* g_creation = nullptr;
+
+constexpr std::string_view kInjectedCreatorFailure =
+    "injected: the creator failed after creating the name";
+
+void HoldFirstCreation() {
+  if (g_creation->taken.exchange(true)) return;
+  std::unique_lock lock{g_creation->mutex};
+  g_creation->entered = true;
+  g_creation->changed.notify_all();
+  g_creation->changed.wait(lock, [] { return g_creation->released; });
+  if (g_creation->fail) {
+    throw std::runtime_error(std::string{kInjectedCreatorFailure});
+  }
+}
+
+void NoteNameLockWait() {
+  std::unique_lock lock{g_creation->mutex};
+  g_creation->lock_waited = true;
+  if (g_creation->hand_off) g_creation->released = true;
+  g_creation->changed.notify_all();
+  if (g_creation->hand_off) {
+    g_creation->changed.wait(lock, [] { return g_creation->creator_done; });
+  }
+}
+
+struct CreationHoldGuard {
+  explicit CreationHoldGuard(CreationHold& hold) {
+    g_creation = &hold;
+    RegistrationPeer::SetOnSegmentCreated(HoldFirstCreation);
+    RegistrationPeer::SetOnNameLockWait(NoteNameLockWait);
+  }
+  ~CreationHoldGuard() { Clear(); }
+  CreationHoldGuard(const CreationHoldGuard&) = delete;
+  CreationHoldGuard& operator=(const CreationHoldGuard&) = delete;
+  static void Clear() {
+    RegistrationPeer::SetOnSegmentCreated(nullptr);
+    RegistrationPeer::SetOnNameLockWait(nullptr);
+    g_creation = nullptr;
+  }
+};
+
+// Releases a held creation and joins its thread however the scope ends.
+struct ReleaseCreationAndJoin {
+  ReleaseCreationAndJoin(CreationHold& hold_in, std::thread& creator_in)
+      : hold{hold_in}, creator{creator_in} {}
+  ReleaseCreationAndJoin(const ReleaseCreationAndJoin&) = delete;
+  ReleaseCreationAndJoin& operator=(const ReleaseCreationAndJoin&) = delete;
+  ~ReleaseCreationAndJoin() {
+    {
+      const std::lock_guard lock{hold.mutex};
+      hold.released = true;
+      hold.changed.notify_all();
+    }
+    if (creator.joinable()) creator.join();
+  }
+  CreationHold& hold;
+  std::thread& creator;
+};
+
+// REQ-OPS-03: a standalone queue creates a name and fails before it
+// publishes the segment (held, then thrown from on_segment_created_) while a
+// launcher session opens the name. Its unlink of the object it created must
+// not remove the session's segment: the creator holds the name's creation
+// lock from its create to its unlink, so the session creates only after it.
+// The creator fails once the session owner has returned or has waited for
+// that lock (whose wait then lasts until the creator's open has ended), and
+// a queue opened afterwards is on the session's segment.
+TEST(RingRegistration, FailedCreatorLeavesTheSessionsSegment) {
+  constexpr std::size_t kSlots = 4;
+  const std::string path = MakeUniquePath("/ring_failed_create");
+  ::shm_unlink(ShmObjectName(path).c_str());
+
+  CreationHold hold;
+  hold.fail = true;
+  hold.hand_off = true;
+  CreationHoldGuard guard{hold};
+  std::string creator_error;
+  std::thread creator{[&] {
+    try {
+      (void)OpenSubscriber(path, kSlots);
+    } catch (const std::exception& e) {
+      creator_error = e.what();
+    }
+    const std::lock_guard lock{hold.mutex};
+    hold.creator_done = true;
+    hold.changed.notify_all();
+  }};
+  std::optional<RTMSQueue> session;
+  std::string error;
+  {
+    const ReleaseCreationAndJoin finish{hold, creator};
+    {
+      std::unique_lock lock{hold.mutex};
+      hold.changed.wait(lock, [&] { return hold.entered; });
+    }
+    bool session_returned = false;
+    std::thread owner{[&] {
+      try {
+        session.emplace(OpenSessionPublisher(path, kSlots));
+      } catch (const std::exception& e) {
+        error = e.what();
+      }
+      const std::lock_guard lock{hold.mutex};
+      session_returned = true;
+      hold.changed.notify_all();
+    }};
+    {
+      std::unique_lock lock{hold.mutex};
+      hold.changed.wait(lock,
+                        [&] { return hold.lock_waited || session_returned; });
+      hold.released = true;
+      hold.changed.notify_all();
+    }
+    owner.join();
+  }
+  CreationHoldGuard::Clear();
+
+  EXPECT_NE(creator_error.find(kInjectedCreatorFailure), std::string::npos)
+      << "the creator did not fail as injected: " << creator_error;
+  ASSERT_TRUE(error.empty()) << "the session owner's open: " << error;
+  ASSERT_TRUE(session.has_value());
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectNameHoldsSessionSegment(path, kSlots, *session));
+}
+
+// Unlinks a shared-memory name when a test scope ends, however it ends.
+struct UnlinkNameAtExit {
+  std::string name;
+  ~UnlinkNameAtExit() { ::shm_unlink(name.c_str()); }
+};
+
+// What on_outright_unlink_ saw: how many outright unlinks open() made, and
+// how many of them while the name's creation lock was held.
+std::atomic<int> g_outright_unlinks{0};
+std::atomic<int> g_outright_unlinks_under_lock{0};
+
+void NoteOutrightUnlink(const char* name) {
+  g_outright_unlinks.fetch_add(1);
+  const int fd =
+      talos::memory::OpenLockFile(talos::memory::LockFilePath(name), O_RDONLY);
+  if (fd < 0) return;
+  // An open file description of its own: refused while any holder, this
+  // process's included, has the lock.
+  if (::flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
+    g_outright_unlinks_under_lock.fetch_add(1);
+  }
+  ::close(fd);
+}
+
+void ThrowAtCreation() {
+  throw std::runtime_error(std::string{kInjectedCreatorFailure});
+}
+
+// The name on_reclaim_wait_ swaps (once): the live claimant's unlink of the
+// segment the session waits for, then an object of no format a creator left
+// there, before the session's next look.
+const std::string* g_swapped_path = nullptr;
+
+void SwapForUnsizedAtWait(std::uint64_t /*segment_id*/, int /*wait_count*/) {
+  if (g_swapped_path == nullptr) return;
+  const std::string name = ShmObjectName(*std::exchange(g_swapped_path, {}));
+  ::shm_unlink(name.c_str());
+  const int unsized = ::shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0666);
+  if (unsized != -1) ::close(unsized);
+}
+
+// REQ-OPS-03: every unlink open() makes without checking which segment the
+// name holds is made while the name's creation lock is held, so no creator
+// or session owner of this build acts on the name between it and the look
+// that justified it: a creator that fails after its create (its own
+// object), and a session owner replacing an object of no build's format or
+// a previous session's segment.
+TEST(RingRegistration, OutrightUnlinksHoldTheNameLock) {
+  constexpr std::size_t kSlots = 4;
+  struct HookGuard {
+    HookGuard() {
+      g_outright_unlinks = 0;
+      g_outright_unlinks_under_lock = 0;
+      RegistrationPeer::SetOnOutrightUnlink(NoteOutrightUnlink);
+    }
+    ~HookGuard() {
+      RegistrationPeer::SetOnOutrightUnlink(nullptr);
+      RegistrationPeer::SetOnSegmentCreated(nullptr);
+    }
+    HookGuard(const HookGuard&) = delete;
+    HookGuard& operator=(const HookGuard&) = delete;
+  } guard;
+
+  {
+    SCOPED_TRACE("a creator that fails after its create");
+    const std::string path = MakeUniquePath("/ring_out_fail");
+    const std::string name = ShmObjectName(path);
+    ::shm_unlink(name.c_str());
+    RegistrationPeer::SetOnSegmentCreated(ThrowAtCreation);
+    EXPECT_THROW((void)OpenSubscriber(path, kSlots), std::runtime_error);
+    RegistrationPeer::SetOnSegmentCreated(nullptr);
+    EXPECT_EQ(g_outright_unlinks.load(), 1)
+        << "the failed creator's unlink bypassed UnlinkOutright";
+    EXPECT_EQ(g_outright_unlinks_under_lock.load(), g_outright_unlinks.load())
+        << "the failed creator unlinked its object after releasing the lock";
+    const int left = ::shm_open(name.c_str(), O_RDONLY, 0);
+    EXPECT_EQ(left, -1) << "the failed creator left its object";
+    if (left != -1) ::close(left);
+    ::shm_unlink(name.c_str());
+  }
+  {
+    SCOPED_TRACE("a session replacing an object of no build's format");
+    g_outright_unlinks = 0;
+    g_outright_unlinks_under_lock = 0;
+    const std::string path = MakeUniquePath("/ring_out_size");
+    const std::string name = ShmObjectName(path);
+    const UnlinkNameAtExit unlink_at_exit{name};
+    ::shm_unlink(name.c_str());
+    const int unsized =
+        ::shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0666);
+    ASSERT_NE(unsized, -1) << std::strerror(errno);
+    ::close(unsized);
+    RTMSQueue session = OpenSessionPublisher(path, kSlots);
+    EXPECT_EQ(g_outright_unlinks.load(), 1)
+        << "the session's unlink bypassed UnlinkOutright";
+    EXPECT_EQ(g_outright_unlinks_under_lock.load(), g_outright_unlinks.load())
+        << "the session unlinked the object without the lock";
+  }
+  {
+    SCOPED_TRACE("a session replacing a previous session's segment");
+    const std::string path = MakeUniquePath("/ring_out_prev");
+    ::shm_unlink(ShmObjectName(path).c_str());
+    RTMSQueue previous = OpenSessionPublisher(path, kSlots);
+    g_outright_unlinks = 0;
+    g_outright_unlinks_under_lock = 0;
+    RTMSQueue session = OpenSessionPublisher(path, kSlots);
+    EXPECT_EQ(g_outright_unlinks.load(), 1)
+        << "the session's unlink bypassed UnlinkOutright";
+    EXPECT_EQ(g_outright_unlinks_under_lock.load(), g_outright_unlinks.load())
+        << "the session unlinked the previous segment without the lock";
+  }
+  {
+    SCOPED_TRACE("a session that waited for a live claimant");
+    const std::string path = MakeUniquePath("/ring_out_wait");
+    const UnlinkNameAtExit unlink_at_exit{ShmObjectName(path)};
+    auto [claimed_mapping, claimed_segment_id] = MakeAbandonedClosingSegment(
+        path, kSlots, kLifetimeClosing | talos::OwnProcessWord());
+    g_swapped_path = &path;
+    struct WaitHookGuard {
+      WaitHookGuard() {
+        RegistrationPeer::SetOnReclaimWait(SwapForUnsizedAtWait);
+      }
+      ~WaitHookGuard() {
+        RegistrationPeer::SetOnReclaimWait(nullptr);
+        g_swapped_path = nullptr;
+      }
+      WaitHookGuard(const WaitHookGuard&) = delete;
+      WaitHookGuard& operator=(const WaitHookGuard&) = delete;
+    } wait_guard;
+    g_outright_unlinks = 0;
+    g_outright_unlinks_under_lock = 0;
+    RTMSQueue session = OpenSessionPublisher(path, kSlots);
+    EXPECT_EQ(g_swapped_path, nullptr) << "the session never waited";
+    EXPECT_NE(RegistrationPeer::Header(session)->segment_id,
+              claimed_segment_id);
+    EXPECT_EQ(g_outright_unlinks.load(), 1)
+        << "the session's unlink after its wait bypassed UnlinkOutright";
+    EXPECT_EQ(g_outright_unlinks_under_lock.load(), g_outright_unlinks.load())
+        << "the session unlinked the object it found after its wait without "
+           "the lock";
+  }
+}
+
+// The race SessionOwnerUnlinksOnlyTheObjectItLookedAt forces from the session
+// owner's on_outright_unlink_: a standalone queue opened, then closed, on the
+// name, held once its close is about to unlink or once its open waits for the
+// name's creation lock.
+struct ViewedRace {
+  const std::string* path{nullptr};
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::atomic<bool> taken{false};
+  bool held{false};
+  bool released{false};
+  std::thread closer;
+  std::uint64_t closer_segment_id{0};
+  std::string closer_error;
+};
+ViewedRace* g_race = nullptr;
+
+void NoteCloserHeld() {
+  const std::lock_guard lock{g_race->mutex};
+  g_race->held = true;
+  g_race->changed.notify_all();
+}
+
+// The closer waits for the test, once held.
+void HoldCloser() {
+  std::unique_lock lock{g_race->mutex};
+  g_race->held = true;
+  g_race->changed.notify_all();
+  g_race->changed.wait(lock, [] { return g_race->released; });
+}
+
+// on_unlink_verified_: the closer's unlink of its own segment, checked and
+// not yet made, waits for the test.
+void HoldCloserUnlink(std::uint64_t /*segment_id*/) { HoldCloser(); }
+
+// on_name_lock_wait_: the closer's open, waiting for the lock the session
+// holds, waits for the test (until the session owner has returned) before it
+// tries again, so it never runs out its ~1 s bound however long the session
+// takes.
+void HoldCloserAtLock() { HoldCloser(); }
+
+// on_outright_unlink_ (the session owner's thread, first call): the object the
+// session looked at leaves the name (its failed creator's unlink), and a
+// standalone queue opens the name and closes it, before the session's own
+// unlink; returns once that queue is held.
+void RaceAtSessionView(const char* /*name*/) {
+  if (g_race->taken.exchange(true)) return;
+  ::shm_unlink(ShmObjectName(*g_race->path).c_str());
+  g_race->closer = std::thread{[] {
+    try {
+      std::optional<RTMSQueue> queue;
+      queue.emplace(OpenSubscriber(*g_race->path, 4));
+      g_race->closer_segment_id = RegistrationPeer::Header(*queue)->segment_id;
+      queue.reset();
+    } catch (const std::exception& e) {
+      g_race->closer_error = e.what();
+    }
+    NoteCloserHeld();
+  }};
+  std::unique_lock lock{g_race->mutex};
+  g_race->changed.wait(lock, [] { return g_race->held; });
+}
+
+// REQ-OPS-03: a launcher session opens a name holding an object a creator
+// killed before sizing it. Between the session's look at that object and its
+// outright unlink of it, the object leaves the name and a standalone queue
+// opens the name and closes it. The session must unlink only the object it
+// looked at, never the queue's segment, whose closer would then unlink the
+// session's: it holds the name's creation lock from its look to its create,
+// so the queue cannot create there meanwhile and attaches to the session's
+// segment instead. The queue is held at its unlink (or at the lock) until the
+// session owner has returned.
+TEST(RingRegistration, SessionOwnerUnlinksOnlyTheObjectItLookedAt) {
+  constexpr std::size_t kSlots = 4;
+  const std::string path = MakeUniquePath("/ring_session_view");
+  const std::string name = ShmObjectName(path);
+  ::shm_unlink(name.c_str());
+  const int killed_creator =
+      ::shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0666);
+  ASSERT_NE(killed_creator, -1) << std::strerror(errno);
+  ::close(killed_creator);
+
+  ViewedRace race;
+  race.path = &path;
+  g_race = &race;
+  struct HookGuard {
+    ~HookGuard() {
+      RegistrationPeer::SetOnOutrightUnlink(nullptr);
+      RegistrationPeer::SetOnUnlinkVerified(nullptr);
+      RegistrationPeer::SetOnNameLockWait(nullptr);
+      {
+        const std::lock_guard lock{g_race->mutex};
+        g_race->released = true;
+        g_race->changed.notify_all();
+      }
+      if (g_race->closer.joinable()) g_race->closer.join();
+      g_race = nullptr;
+    }
+  };
+  std::optional<RTMSQueue> session;
+  std::string error;
+  {
+    const HookGuard guard;
+    RegistrationPeer::SetOnOutrightUnlink(RaceAtSessionView);
+    RegistrationPeer::SetOnUnlinkVerified(HoldCloserUnlink);
+    RegistrationPeer::SetOnNameLockWait(HoldCloserAtLock);
+    try {
+      session.emplace(OpenSessionPublisher(path, kSlots));
+    } catch (const std::exception& e) {
+      error = e.what();
+    }
+    RegistrationPeer::SetOnOutrightUnlink(nullptr);
+  }
+
+  ASSERT_TRUE(race.taken.load()) << "the session never looked at the object";
+  ASSERT_TRUE(error.empty()) << "the session owner's open: " << error;
+  ASSERT_TRUE(session.has_value());
+  ASSERT_TRUE(race.closer_error.empty()) << race.closer_error;
+  EXPECT_EQ(race.closer_segment_id,
+            RegistrationPeer::Header(*session)->segment_id)
+      << "the standalone queue created a segment while the session replaced "
+         "the name";
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectNameHoldsSessionSegment(path, kSlots, *session));
+}
+
+// Expects a launch refusal to name each of `facts`, whatever its sentence.
+void ExpectRefusalNames(const std::string& error,
+                        std::initializer_list<std::string> facts) {
+  for (const std::string& fact : facts) {
+    EXPECT_NE(error.find(fact), std::string::npos)
+        << "the refusal does not name \"" << fact << "\": " << error;
+  }
+}
+
+// REQ-OPS-03: a launcher session finds the name holding an object it cannot
+// open (mode 0: shm_open refuses it, EACCES). It refuses the launch naming
+// the topic, rather than unlink an object it never looked at, and the name
+// still holds that object.
+TEST(RingRegistration, SessionOwnerRefusesANameItCannotOpen) {
+  if (::geteuid() == 0) GTEST_SKIP() << "root opens a mode-0 object";
+  constexpr std::size_t kSlots = 4;
+  const std::string path = MakeUniquePath("/ring_session_mode");
+  const std::string name = ShmObjectName(path);
+  ::shm_unlink(name.c_str());
+  const int unreadable = ::shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0);
+  ASSERT_NE(unreadable, -1) << std::strerror(errno);
+  ::close(unreadable);
+
+  std::string error;
+  try {
+    RTMSQueue session = OpenSessionPublisher(path, kSlots);
+  } catch (const std::runtime_error& e) {
+    error = e.what();
+  }
+
+  const int reopened = ::shm_open(name.c_str(), O_RDONLY, 0);
+  const int reopen_error = errno;
+  if (reopened != -1) ::close(reopened);
+  ::shm_unlink(name.c_str());
+  EXPECT_FALSE(error.empty()) << "the session owner's open returned";
+  // The launch refusal carries what an operator acts on: the topic, the
+  // object and why it could not be looked at, and the remedy.
+  ExpectRefusalNames(error, {path, name, std::strerror(EACCES), "shm_unlink"});
+  EXPECT_EQ(reopened, -1);
+  EXPECT_EQ(reopen_error, EACCES)
+      << "the name no longer holds the object: " << std::strerror(reopen_error);
+}
+
+// Sets how many times a session owner waits for a held creation lock,
+// restoring the production bound on destruction.
+struct NameLockAttemptsGuard {
+  explicit NameLockAttemptsGuard(int attempts)
+      : saved{RegistrationPeer::NameLockWaitAttempts()} {
+    RegistrationPeer::SetNameLockWaitAttempts(attempts);
+  }
+  ~NameLockAttemptsGuard() { RegistrationPeer::SetNameLockWaitAttempts(saved); }
+  NameLockAttemptsGuard(const NameLockAttemptsGuard&) = delete;
+  NameLockAttemptsGuard& operator=(const NameLockAttemptsGuard&) = delete;
+  int saved;
+};
+
+// REQ-OPS-03: a launcher session opens a name whose standalone creator holds
+// the name's creation lock longer than the session waits (a creator stopped
+// between its create and its publication). The session refuses, naming the
+// topic and the lock file, and leaves the creator's object: once released,
+// the creator publishes it and the name holds it.
+TEST(RingRegistration, SessionOwnerRefusesANameLockHeldPastTheWait) {
+  constexpr std::size_t kSlots = 4;
+  const std::string path = MakeUniquePath("/ring_session_lock");
+  ::shm_unlink(ShmObjectName(path).c_str());
+
+  CreationHold hold;
+  CreationHoldGuard guard{hold};
+  const NameLockAttemptsGuard attempts{kHeldWaitAttempts};
+  std::optional<RTMSQueue> creator_queue;
+  std::string creator_error;
+  std::thread creator{[&] {
+    try {
+      creator_queue.emplace(OpenSubscriber(path, kSlots));
+    } catch (const std::exception& e) {
+      creator_error = e.what();
+    }
+  }};
+  std::string error;
+  {
+    const ReleaseCreationAndJoin finish{hold, creator};
+    {
+      std::unique_lock lock{hold.mutex};
+      hold.changed.wait(lock, [&] { return hold.entered; });
+    }
+    try {
+      RTMSQueue session = OpenSessionPublisher(path, kSlots);
+    } catch (const std::runtime_error& e) {
+      error = e.what();
+    }
+  }
+  CreationHoldGuard::Clear();
+
+  EXPECT_FALSE(error.empty()) << "the session owner's open returned";
+  // The launch refusal carries what an operator acts on: the topic, the
+  // object, the lock file whose holder to find, and the remedy.
+  ExpectRefusalNames(
+      error, {path, ShmObjectName(path),
+              talos::memory::LockFilePath(ShmObjectName(path)), "stop it"});
+  ASSERT_TRUE(creator_error.empty()) << creator_error;
+  ASSERT_TRUE(creator_queue.has_value());
+  const std::optional<NamedSegment> named = SegmentAtName(path);
+  ASSERT_TRUE(named.has_value()) << "the creator's object was unlinked";
+  EXPECT_EQ(named->segment_id,
+            RegistrationPeer::Header(*creator_queue)->segment_id)
+      << "the name holds another segment";
+}
+
+// What a forked child saw using its parent's queues.
+struct ForkedUseReport {
+  int write_result{-1};
+  int read_result{-1};
+  std::uint64_t writer_sequence_after{0};
+  bool registered{true};
+  bool armed{true};
+};
+
+// REQ-CONTRACT-36 (the topic's 32 readers, each reading every message): a
+// forked child inherits its parent's queue objects, with the parent's writer
+// claim and reader slot, without having opened them (a Python multiprocessing
+// worker started by fork). It can claim no reader slot through the copy (one
+// it could never read or release, lost to the 32), its read reports the slot
+// as not held and its wake and release calls leave the parent's slot alone,
+// so the parent's reader is not moved past messages it has not read. Its
+// write is refused and publishes nothing, so the ring never has two writers
+// (no requirement row states that half yet). The parent's own write and read
+// still work.
+TEST(RingRegistration, ForkedChildCannotUseItsParentsClaims) {
+  constexpr std::size_t kSlots = 4;
+  const std::string path = MakeUniquePath("/ring_fork_use");
+  ::shm_unlink(ShmObjectName(path).c_str());
+  RTMSQueue writer = OpenPublisher(path, kSlots);
+  RTMSQueue reader = OpenSubscriber(path, kSlots);
+  const std::optional<std::size_t> id = reader.register_reader();
+  ASSERT_TRUE(id.has_value());
+  ASSERT_NO_FATAL_FAILURE(WriteSequences(writer, 0, 1));
+  constexpr std::uint64_t kWakeId = 0xBEEFU;
+  reader.set_reader_wake(*id, kWakeId);
+  const RTMSHeader* header = RegistrationPeer::Header(reader);
+
+  ForkedUseReport report{};
+  ASSERT_NO_FATAL_FAILURE(RunChild(
+      [&] {
+        ForkedUseReport seen{};
+        DropNewestPayload message{};
+        FillRingPayload(message, 1);
+        seen.write_result = static_cast<int>(
+            writer.write(std::as_bytes(std::span{message}), RingPublishTime(1))
+                .result);
+        DropNewestPayload copy{};
+        MessageInfo info{};
+        seen.read_result = static_cast<int>(reader.read_next(
+            *id, std::as_writable_bytes(std::span{copy}), info));
+        seen.writer_sequence_after = writer.writer_sequence();
+        seen.registered = reader.register_reader().has_value();
+        reader.set_reader_wake(*id, 0xDEADU);
+        seen.armed = reader.arm_wake(*id);
+        reader.release_reader(*id);
+        return seen;
+      },
+      report));
+
+  EXPECT_EQ(report.write_result, static_cast<int>(WriteResult::FAILURE))
+      << "the child wrote through its parent's writer claim";
+  EXPECT_EQ(report.writer_sequence_after, 1U);
+  EXPECT_EQ(report.read_result, static_cast<int>(ReadResult::INACTIVE))
+      << "the child read through its parent's reader slot";
+  EXPECT_EQ(writer.writer_sequence(), 1U);
+  EXPECT_FALSE(report.registered)
+      << "the child claimed a reader slot through its parent's queue";
+  EXPECT_FALSE(report.armed) << "the child armed its parent's reader's wake";
+  EXPECT_EQ(header->readers[*id].wake_id.load(std::memory_order_acquire),
+            kWakeId)
+      << "the child replaced its parent's reader's wake";
+
+  DropNewestPayload copy{};
+  MessageInfo info{};
+  ASSERT_EQ(
+      reader.read_next(*id, std::as_writable_bytes(std::span{copy}), info),
+      ReadResult::OK);
+  EXPECT_EQ(info.sequence, 0U) << "the child moved the parent's cursor";
+  ASSERT_NO_FATAL_FAILURE(WriteSequences(writer, 1, 1));
 }
 
 }  // namespace

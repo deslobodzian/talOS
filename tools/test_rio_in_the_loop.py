@@ -34,8 +34,9 @@ Its processes share the shared-memory namespace's topics (TALOS_SHM_NAMESPACE,
 else Bazel's TEST_TMPDIR, else the ordinary names) with any launcher session
 in it, so the run first waits, up to 30 s, until no launcher session holds
 that namespace, and holds the launcher's session lock until it ends (a
-launcher started meanwhile is refused); it then needs UDP ports 5802 and 5803
-free.
+launcher started meanwhile is refused; under TALOS_SHM_NAMESPACE a lock file
+this run created is removed before releasing it); it then needs UDP ports
+5802 and 5803 free.
 
 First build: bazel build //bench/main_processor/swerve_module:all \
                          //talOS/simulation:sim_gateway \
@@ -64,10 +65,10 @@ import time
 from pathlib import Path
 
 try:
-    from talOS.memory.shm_name import shm_name
+    from talOS.introspection.lock_file import lock_file_path
 except ImportError:  # run as python3 tools/test_rio_in_the_loop.py
     sys.path.append(str(Path(__file__).resolve().parents[1]))
-    from talOS.memory.shm_name import shm_name
+    from talOS.introspection.lock_file import lock_file_path
 
 # The gateway outlives the bridge and the bridge outlives the node, so the
 # driving scenario's final State comes after commands stop arriving. That
@@ -449,11 +450,11 @@ class Scenario:
             raise RuntimeError(
                 f"The RoboRIO loop watchdog reported a stalled loop; see "
                 f"{self.output / 'gateway.txt'}")
-        # REQ-OPS-29: every clean exit flushes the final partial window, so
-        # every WPILib scenario emits at least one tick phases line (with
-        # ticks > 0) and one latency line. Every scenario pushes the subject
-        # config (two TalonFX and a CANcoder) before it exits, so the last
-        # window's device counts, those of its last tick, are not 0.
+        # Every clean exit flushes the final partial window, so every WPILib
+        # scenario emits at least one tick phases line (with ticks > 0) and
+        # one latency line. Every scenario pushes the subject config (two
+        # TalonFX and a CANcoder) before it exits, so the last window's
+        # device counts, those of its last tick, are not 0.
         phases = [tuple(map(int, groups))
                   for groups in TICK_PHASES.findall(text)]
         if not phases or any(ticks <= 0 for ticks, _m, _s in phases):
@@ -554,45 +555,79 @@ def _session_lock_wait_expired(_signum, _frame):
 def session_lock_path():
     """The launcher's session lock file in this process's namespace.
 
-    talos::introspect::LockFilePath(ShmObjectName(kSessionLockName)):
-    talOS/introspection/lock_file.h LockDirectory and LockFilePath,
-    talOS/launcher/session_lock.h kSessionLockName and SessionLock::Acquire,
-    the namespace as talOS/memory/shared_memory_ptr.h ShmObjectName picks it.
-    Held to the launcher by test_rio_in_the_loop_test.
+    Delegates to talOS/introspection/lock_file.py (`lock_file_path`), matching
+    talOS/introspection/lock_file.h LockDirectory and LockFilePath and
+    talOS/launcher/session_lock.h kSessionLockName. Held to C++ by
+    //talOS/introspection:lock_file_test and to the launcher by
+    test_rio_in_the_loop_test.
     """
-    namespace = os.environ.get("TALOS_SHM_NAMESPACE")
-    test_tmpdir = os.environ.get("TEST_TMPDIR")
-    if namespace is None and test_tmpdir:
-        directory = test_tmpdir
-    elif sys.platform.startswith("linux") and os.path.isdir("/dev/shm"):
-        directory = "/dev/shm"
-    else:
-        directory = "/tmp"
-    if namespace is None:
-        namespace = test_tmpdir or ""
-    mapped = shm_name(SESSION_LOCK_NAME, namespace).lstrip("/")
-    return Path(directory) / f"talos-{mapped}.lock"
+    return lock_file_path(SESSION_LOCK_NAME)
 
 
 def _open_lock_file(path):
     """introspect::OpenLockFile(path, O_RDWR): an existing file opened
-    without O_CREAT (fs.protected_regular), else created exclusively."""
+    without O_CREAT (fs.protected_regular), else created exclusively.
+    Returns (fd, created)."""
     flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW
     for _ in range(100):
+        created = False
         try:
             fd = os.open(path, flags)
         except FileNotFoundError:
             try:
                 fd = os.open(path, flags | os.O_CREAT | os.O_EXCL,
                              LOCK_FILE_MODE)
+                created = True
             except FileExistsError:
                 continue
         status = os.fstat(fd)
         if status.st_uid == os.geteuid() and (
                 status.st_mode & 0o7777) != LOCK_FILE_MODE:
             os.fchmod(fd, LOCK_FILE_MODE)
-        return fd
+        return fd, created
     raise RuntimeError(f"cannot open the session lock {path}")
+
+
+def _lock_file_is_current(fd, path):
+    """introspect::LockFileIsCurrent: True while `path` names `fd`'s inode."""
+    held = os.fstat(fd)
+    try:
+        named = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino)
+
+
+class SessionLock:
+    """Held launcher session lock.
+
+    Closing releases the POSIX record lock; when this process created the lock
+    file under TALOS_SHM_NAMESPACE and the path still names the locked inode,
+    the file is unlinked before closing so namespaced runs do not accumulate
+    lock files in /dev/shm or /tmp.
+    """
+
+    def __init__(self, fd, path, *, created, unlink_on_close):
+        self.fd = fd
+        self.path = path
+        self.created = created
+        self._unlink_on_close = unlink_on_close
+
+    def close(self):
+        if self.fd < 0:
+            return
+        fd, self.fd = self.fd, -1
+        try:
+            if self._unlink_on_close and _lock_file_is_current(fd, self.path):
+                self.path.unlink(missing_ok=True)
+        finally:
+            os.close(fd)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
 
 
 def _lock_holder(fd):
@@ -625,28 +660,29 @@ def hold_session_lock(bound_s=SESSION_LOCK_SECONDS):
     The launcher's lock: a POSIX record lock (fcntl, which fcntl.lockf is)
     on the whole file, released when this process exits. Taken on the file
     the path still names, since a namespaced launcher unlinks the file
-    before it releases it. Returns the descriptor to keep open; fails after
+    before it releases it. Returns a SessionLock context manager (removing a
+    lock file it created under TALOS_SHM_NAMESPACE on close); fails after
     bound_s naming the holder's pid.
     """
     path = session_lock_path()
+    unlink_on_close = bool(os.environ.get("TALOS_SHM_NAMESPACE"))
     previous = signal.signal(signal.SIGALRM, _session_lock_wait_expired)
     signal.setitimer(signal.ITIMER_REAL, bound_s)
     fd = -1
     try:
         while True:
-            fd = _open_lock_file(path)
+            fd, created = _open_lock_file(path)
             fcntl.lockf(fd, fcntl.LOCK_EX)
             # introspect::LockFileIsCurrent; when it is not, lock anew.
-            held = os.fstat(fd)
-            try:
-                named = os.lstat(path)
-            except FileNotFoundError:
-                named = None
-            if named is not None and (held.st_dev, held.st_ino) == (
-                    named.st_dev, named.st_ino):
+            if _lock_file_is_current(fd, path):
                 signal.setitimer(signal.ITIMER_REAL, 0)
                 fd, locked = -1, fd
-                return locked
+                return SessionLock(
+                    locked,
+                    path,
+                    created=created,
+                    unlink_on_close=unlink_on_close and created,
+                )
             os.close(fd)
             fd = -1
     except _SessionLockWaitExpired:
@@ -1411,8 +1447,8 @@ def run_driving_scenario(root, wpilib, output_root):
             raise RuntimeError(
                 "The gateway did not neutralize after communication stopped")
         if wpilib:
-            # REQ-RT-25: driving must record both accepted commands and
-            # Driver Station packets across the run's latency windows.
+            # Driving must record both accepted commands and Driver Station
+            # packets across the run's latency windows.
             gateway_text = (output / "gateway.txt").read_text()
             latencies = RIO_LATENCY.findall(gateway_text)
             accepted = sum(int(a) for a, _r, _ds in latencies)
@@ -1668,11 +1704,11 @@ def judge_silence(states, commands, timeout_us, status_hz):
     }
 
 
-# REQ-SAFE-16, REQ-SAFE-17, REQ-SAFE-18: composition evidence that the
-# RoboRIO program's own loop (Robot.cpp, its Endpoint, Gateway and Phoenix
-# backend, on its real clock) stops a driven robot when the main processor
-# dies, the Driver Station still enabled. gateway_test.cc pins the expiry tick
-# and the neutral refresh on a fake clock; nothing below this runs Robot.cpp.
+# Composition evidence that the RoboRIO program's own loop (Robot.cpp, its
+# Endpoint, Gateway and Phoenix backend, on its real clock) stops a driven
+# robot when the main processor dies, the Driver Station still enabled.
+# gateway_test.cc pins the expiry tick and the neutral refresh on a fake clock;
+# nothing below this runs Robot.cpp.
 def run_silent_main_processor_scenario(root, output_root):
     """The main processor dies while the robot drives, enabled.
 
@@ -1826,7 +1862,7 @@ def main():
     if sys.platform == "darwin":
         caffeinate = subprocess.Popen(
             ["caffeinate", "-s", "-i", "-w", str(os.getpid())])
-    session_lock = -1
+    session_lock = None
     try:
         # Before the ports: a session's ports free before its topics do.
         # Held to the end, across every scenario; the run starts no
@@ -1854,8 +1890,8 @@ def main():
             print(f"PASS (sim_gateway): separate processes, motion, watchdog "
                   f"stop, replay. Logs: {output}")
     finally:
-        if session_lock >= 0:
-            os.close(session_lock)
+        if session_lock is not None:
+            session_lock.close()
         if caffeinate is not None:
             caffeinate.terminate()
             caffeinate.wait()

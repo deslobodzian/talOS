@@ -356,7 +356,7 @@ void PrintLogGap(const std::string& member, const std::string& log) {
 // when members may still run.
 class NamespaceNames {
  public:
-  NamespaceNames(const std::optional<SessionLock>& session_lock,
+  NamespaceNames(const std::shared_ptr<const SessionLock>& session_lock,
                  uint64_t session_id)
       : session_lock_{session_lock}, session_id_{session_id} {}
   NamespaceNames(const NamespaceNames&) = delete;
@@ -378,7 +378,7 @@ class NamespaceNames {
   }
 
  private:
-  const std::optional<SessionLock>& session_lock_;
+  const std::shared_ptr<const SessionLock>& session_lock_;
   uint64_t session_id_;
   bool registry_prepared_{false};
 };
@@ -401,8 +401,14 @@ class SessionEndWatchdog {
     if (!interval_) return;
     const SupervisionTime now = clock_();
     if (now < next_) return;
-    notifier_.Send("WATCHDOG=1");
-    next_ = ServiceNotifier::NextDeadline(now, *interval_);
+    Send(now);
+  }
+
+  // Sends WATCHDOG=1 now, whenever the last went out: after a unit of work
+  // that may have used most of an interval (the file thread's drain), so the
+  // next unit starts with a whole WATCHDOG_USEC.
+  void BeatNow() {
+    if (interval_) Send(clock_());
   }
 
  private:
@@ -410,6 +416,12 @@ class SessionEndWatchdog {
   ServiceNotifier notifier_;
   std::optional<std::chrono::microseconds> interval_;
   SupervisionTime next_{SupervisionTime::min()};
+
+  void Send(SupervisionTime now) {
+    if (!interval_) return;
+    notifier_.Send("WATCHDOG=1");
+    next_ = ServiceNotifier::NextDeadline(now, *interval_);
+  }
 };
 
 // Marks each member whose run's log a byte cap shortened (`<log>.capped`,
@@ -431,9 +443,13 @@ void MarkCappedLogs(std::vector<NodeProcessInfo>& procs) {
 // exit status before the endpoint refusal: 0, or the last nonzero exit code of
 // a member whose exit counts (`exit_not_counted`, one per member, false: not
 // the Studio bridge, and its last run did not end by the stop signal the
-// launcher sent it, NodeRun::stopped_by_session).
+// launcher sent it, NodeRun::stopped_by_session). Of a member whose restart's
+// trim may still be deleting its earlier runs' files (`trim_left`), only the
+// last run's log is read: a file deleted under the summary would read as
+// damage.
 int SummarizeLogs(std::vector<NodeProcessInfo>& procs,
                   const std::vector<bool>& exit_not_counted,
+                  const std::vector<bool>& trim_left,
                   SessionEndWatchdog& watchdog) {
   std::size_t walked = 0;
   // Only counts: the summary is VisitLog's, as SummarizeLog's is.
@@ -448,6 +464,7 @@ int SummarizeLogs(std::vector<NodeProcessInfo>& procs,
     auto& proc = procs[i];
     // Every run's log: a restarted node's records are the sum of its runs.
     for (const auto& path : proc.log_paths) {
+      if (trim_left[i] && path != proc.log_paths.back()) continue;
       bool gapped = false;
       // The segments a capped log kept, then the newest (LogSegmentFiles).
       for (const auto& file : event::log::LogSegmentFiles(path)) {
@@ -482,70 +499,64 @@ struct LockRefreshState {
   bool directory_lock_lost_reported{false};
 };
 
-// Refreshes the held session lock and session directory lock, logging each
-// transition once and recording manifest flags when `manifest` and
-// `session_manifest` are provided (Supervise; RefuseLaunch passes nullptr).
-// Returns whether any manifest field changed.
-bool RefreshSessionLocks(const SessionLock* session_lock,
-                         std::optional<SessionDirectoryLock>& session_directory,
-                         const FlockFunction& lock_session_directory,
-                         LockRefreshState& state,
-                         SessionManifest* manifest = nullptr,
-                         SessionManifest* session_manifest = nullptr) {
-  bool manifest_changed = false;
+// What one refresh of the session's locks found: each transition, once
+// (LockRefreshState), and the lines that say so, for whoever records it.
+struct LockRefresh {
+  bool session_lock_lost{false};
+  bool directory_lock_retaken{false};
+  bool directory_lock_lost{false};
+  std::string lines;
+};
+
+// Refreshes the held session lock and session directory lock (either may be
+// null). The supervision loop runs it on the session file thread, and
+// records what it returns in the manifest; RefuseLaunch runs it on its own.
+LockRefresh RefreshSessionLocks(const SessionLock* session_lock,
+                                SessionDirectoryLock* session_directory,
+                                const FlockFunction& lock_session_directory,
+                                LockRefreshState& state) {
+  LockRefresh found;
   if (session_lock != nullptr && !session_lock->Refresh() &&
       !state.lock_lost_reported) {
     state.lock_lost_reported = true;
-    if (manifest != nullptr) manifest->session_lock_lost = true;
-    if (session_manifest != nullptr) session_manifest->session_lock_lost = true;
-    manifest_changed = manifest != nullptr || session_manifest != nullptr;
-    ConsoleLine(std::cerr)
-        << "[launcher] the session lock " << session_lock->path()
-        << " was removed; a second launcher in this namespace "
-           "would no longer be refused\n";
+    found.session_lock_lost = true;
+    found.lines += "[launcher] the session lock " + session_lock->path() +
+                   " was removed; a second launcher in this namespace "
+                   "would no longer be refused\n";
   }
   using Refreshed = SessionDirectoryLock::Refreshed;
   // An unheld session.lock is retried only here, at supervision/refusal start
   // and then hourly: between two tries a retention whose probe locks again may
-  // remove this session, and on a network log root this flock can block
-  // supervision and the watchdog ping (README "Session segments and logs").
+  // remove this session, and on a network log root this flock can block the
+  // session file thread (RefuseLaunch's loop and its watchdog ping, there)
+  // without end (README "Session segments and logs").
   const Refreshed directory =
-      session_directory ? session_directory->Refresh(lock_session_directory)
-                        : Refreshed::kHeld;
-  if (session_directory && directory == Refreshed::kTaken) {
+      session_directory != nullptr
+          ? session_directory->Refresh(lock_session_directory)
+          : Refreshed::kHeld;
+  if (session_directory != nullptr && directory == Refreshed::kTaken) {
     // Once: a lock taken stays held.
-    ConsoleLine(std::cerr)
-        << "[launcher] locked " << session_directory->path()
-        << ", which could not be locked when the session started; "
-           "retention passes over this session from now on\n";
-  } else if (session_directory && directory == Refreshed::kRetaken &&
+    found.lines += "[launcher] locked " + session_directory->path() +
+                   ", which could not be locked when the session started; "
+                   "retention passes over this session from now on\n";
+  } else if (session_directory != nullptr && directory == Refreshed::kRetaken &&
              !state.directory_lock_retaken_reported) {
     state.directory_lock_retaken_reported = true;
-    if (manifest != nullptr) manifest->directory_lock_retaken = true;
-    if (session_manifest != nullptr) {
-      session_manifest->directory_lock_retaken = true;
-    }
-    manifest_changed = manifest != nullptr || session_manifest != nullptr;
-    ConsoleLine(std::cerr)
-        << "[launcher] " << session_directory->path()
-        << " was removed while this session held it; locked it "
-           "again on a new file, so retention passes over this "
-           "session again\n";
-  } else if (session_directory && directory == Refreshed::kLost &&
+    found.directory_lock_retaken = true;
+    found.lines += "[launcher] " + session_directory->path() +
+                   " was removed while this session held it; locked it "
+                   "again on a new file, so retention passes over this "
+                   "session again\n";
+  } else if (session_directory != nullptr && directory == Refreshed::kLost &&
              !state.directory_lock_lost_reported) {
     state.directory_lock_lost_reported = true;
-    if (manifest != nullptr) manifest->directory_lock_lost = true;
-    if (session_manifest != nullptr) {
-      session_manifest->directory_lock_lost = true;
-    }
-    manifest_changed = manifest != nullptr || session_manifest != nullptr;
-    ConsoleLine(std::cerr)
-        << "[launcher] " << session_directory->path()
-        << " was removed and cannot be locked again (retention "
-           "holds it, or the session directory was moved away); "
-           "retention may remove this running session\n";
+    found.directory_lock_lost = true;
+    found.lines += "[launcher] " + session_directory->path() +
+                   " was removed and cannot be locked again (retention "
+                   "holds it, or the session directory was moved away); "
+                   "retention may remove this running session\n";
   }
-  return manifest_changed;
+  return found;
 }
 
 }  // namespace
@@ -734,7 +745,7 @@ int Launcher::RefuseLaunch(std::string_view reason,
   SupervisionTime next_watchdog = SupervisionTime::max();
   SupervisionTime next_lock_refresh = SupervisionTime::min();
   const bool refreshes_locks =
-      session_lock_ != nullptr || session_directory_.has_value();
+      session_lock_ != nullptr || session_directory_ != nullptr;
   LockRefreshState lock_refresh_state;
   const auto deadline_after = [](SupervisionTime start, int duration_s) {
     if (duration_s <= 0) return SupervisionTime::max();
@@ -799,8 +810,10 @@ int Launcher::RefuseLaunch(std::string_view reason,
     const SupervisionTime now = options_.supervision_clock();
     if (refreshes_locks && now >= next_lock_refresh) {
       next_lock_refresh = now + kLockFileRefresh;
-      RefreshSessionLocks(session_lock_, session_directory_,
-                          options_.lock_session_directory, lock_refresh_state);
+      const LockRefresh refresh = RefreshSessionLocks(
+          session_lock_.get(), session_directory_.get(),
+          options_.lock_session_directory, lock_refresh_state);
+      if (!refresh.lines.empty()) ConsoleLine(std::cerr) << refresh.lines;
     }
     // Notify systemd READY=1 only once the bridge is alive and has announced
     // its listening port, so an immediate EADDRINUSE exit never falsely
@@ -847,7 +860,9 @@ int Launcher::Run() {
   // reaped every member's run and killed its group (or no member was
   // spawned, and DescribeGraph reaped every probe), and after RunSession's
   // locals have unlinked the session's topic segments and released the
-  // session lock; and after the output drains have stopped and the session
+  // session lock (but for a lock refresh the session's end left in its call
+  // on the session file thread, which holds it until that call returns);
+  // and after the output drains have stopped and the session
   // directory's lock is released, below. Until then a stop is the
   // launcher's orderly one: none is lost, and none takes a default action
   // (ending the launcher) while a member, a probe or a segment of the
@@ -999,9 +1014,20 @@ int Launcher::RunSession(StopSignals& stop_signals) {
         return true;
       };
   session_lock_ = nullptr;
-  std::optional<SessionLock> session_lock;
+  // Shared with a lock refresh the session file thread may still be in.
+  std::shared_ptr<const SessionLock> session_lock;
   // Destroyed before the lock, after the topic segments (declared later).
   NamespaceNames namespace_names{session_lock, options_.session_id};
+  // The launcher's own reference goes with RunSession's locals, so the lock
+  // is released when they are (Run's stop dispositions come back after).
+  struct DropSessionLock {
+    std::shared_ptr<const SessionLock>& held;
+    explicit DropSessionLock(std::shared_ptr<const SessionLock>& lock)
+        : held{lock} {}
+    DropSessionLock(const DropSessionLock&) = delete;
+    DropSessionLock& operator=(const DropSessionLock&) = delete;
+    ~DropSessionLock() { held = nullptr; }
+  } drop_session_lock{session_lock_};
   // The lock file is absent and the log root's full filesystem has no room
   // to create it (SessionLock::Acquire, LockSharesLogFilesystem): retention,
   // which may free that room, runs without the lock (Pruning::kUnlocked),
@@ -1012,10 +1038,14 @@ int Launcher::RunSession(StopSignals& stop_signals) {
   // for room retention can free.
   const auto take_lock = [&] {
     bool no_room = false;
-    session_lock = options_.acquire_session_lock(lock_error, &no_room);
-    session_lock_ = session_lock ? &*session_lock : nullptr;
+    if (auto taken = options_.acquire_session_lock(lock_error, &no_room)) {
+      session_lock = std::make_shared<const SessionLock>(std::move(*taken));
+    } else {
+      session_lock = nullptr;
+    }
+    session_lock_ = session_lock;
     lock_needs_room = !session_lock && no_room && LockSharesLogFilesystem();
-    return session_lock.has_value() || lock_needs_room;
+    return session_lock != nullptr || lock_needs_room;
   };
   if (starts_roster) {
     if (!take_lock()) {
@@ -1463,13 +1493,30 @@ int Launcher::RunSession(StopSignals& stop_signals) {
   // the final manifest, as any stop does: a member it finds not yet started
   // is never started, and has no run.
   std::vector<NodeLaunch> launches(procs.size());
+  // Supervision's file work (TrimRunLogs, a capped log's line, the schedule
+  // start file, the lock refresh) runs on this thread, never on its own.
+  // Started before any member: a host that refuses a thread (EAGAIN) then
+  // refuses the launch with nothing running, rather than ending RunSession
+  // by an exception with every member up, which no two-phase stop would end.
+  session_files_ = std::make_unique<SessionFileWorker>(
+      procs.size(), options_.session_file_job,
+      [] { SupervisionWakeup::Wake(); });
+  bool file_thread_refused = false;
+  try {
+    options_.start_session_file_thread(*session_files_);
+  } catch (const std::system_error& e) {
+    file_thread_refused = true;
+    ConsoleLine(std::cerr) << "[launcher] cannot start the session file "
+                              "thread ("
+                           << e.what() << "); nothing was started\n";
+  }
   const auto stop_skips_start = [&] {
     if (!process::stop_requested.load()) return false;
     manifest.stopped_before_start = true;
     session_manifest_.stopped_before_start = true;
     return true;
   };
-  for (std::size_t i = 0; i < procs.size(); ++i) {
+  for (std::size_t i = 0; i < procs.size() && !file_thread_refused; ++i) {
     if (studio && i == studio->index()) continue;
     if (stop_skips_start()) break;
     auto& proc = procs[i];
@@ -1490,12 +1537,15 @@ int Launcher::RunSession(StopSignals& stop_signals) {
                            << pid << ", target " << proc.target << ")\n";
     if (options_.member_spawned) options_.member_spawned(proc.name);
   }
-  if (studio && !stop_skips_start())
+  if (studio && !file_thread_refused && !stop_skips_start())
     studio->Start(procs[studio->index()], options_.supervision_clock);
   PersistManifest(procs);
 
-  Supervise(manifest, procs, launches, studio, sim_gateway_index,
-            status_observer.get(), deadline);
+  // Nothing runs when the file thread was refused: nothing to supervise.
+  if (!file_thread_refused) {
+    Supervise(manifest, procs, launches, studio, sim_gateway_index,
+              status_observer.get(), deadline);
+  }
   // Supervision returns once every run is reaped, after the two-phase stop
   // (bridge, then the rest): nothing below delays an actuator's stop.
   manifest.end_wall_ns = WallClockNanos();
@@ -1504,6 +1554,39 @@ int Launcher::RunSession(StopSignals& stop_signals) {
   // final manifest is durable.
   SessionEndWatchdog watchdog{options_.supervision_clock};
   watchdog.Beat();
+  // The file jobs supervision posted finish before the capped logs are
+  // looked at, for kSessionFileDrain at most: a disk that stopped answering
+  // leaves a job in its call, and the thread with it, rather than holding
+  // the end. Its results are dropped then.
+  if (!session_files_->Stop([&watchdog] { watchdog.Beat(); })) {
+    ConsoleLine(std::cerr)
+        << "[launcher] warning: " << session_files_->left()
+        << " session file job(s) (a restart's log trim, a capped log's "
+           "line, the schedule start file or the lock refresh) did not "
+           "finish within "
+        << kSessionFileDrain.count()
+        << " ms of the session's end; not waiting for them\n";
+  }
+  // The drain may have taken its whole bound since the last beat.
+  watchdog.BeatNow();
+  ApplySessionFiles(manifest, procs);
+  // A trim left in its call may still delete the member's earlier runs'
+  // files, and make their markers after MarkCappedLogs looked: the member is
+  // capped, and the summary reads only its last run.
+  std::vector<bool> trim_left(procs.size(), false);
+  if (const auto in_call = session_files_->left_in_call();
+      in_call && in_call->kind == SessionFileJob::kRestartTrim &&
+      in_call->member < procs.size()) {
+    NodeProcessInfo& proc = procs[in_call->member];
+    trim_left[in_call->member] = true;
+    proc.log_capped = true;
+    ConsoleLine(std::cerr)
+        << "[launcher] " << proc.name
+        << ": a restart's log trim was still running when the session ended; "
+           "its log is recorded as capped and its earlier runs' records are "
+           "not counted\n";
+  }
+  session_files_.reset();
   // The end is durable before the log summary, which reads every run's log
   // and can take long: a power loss during it keeps a manifest that records
   // the end, every capped log, and record_count 0 (the summary's totals are
@@ -1535,8 +1618,8 @@ int Launcher::RunSession(StopSignals& stop_signals) {
     exit_not_counted.push_back(runs.empty() || runs.back().stopped_by_session ||
                                (studio && i == studio->index()));
   }
-  int exit_status = SummarizeLogs(procs, exit_not_counted, watchdog);
-  if (endpoints_refused_) exit_status = 1;
+  int exit_status = SummarizeLogs(procs, exit_not_counted, trim_left, watchdog);
+  if (endpoints_refused_ || file_thread_refused) exit_status = 1;
   manifest.nodes = std::move(procs);
   // Retention without the session lock removes a session only from here on.
   manifest.final_version = true;
@@ -1875,7 +1958,8 @@ void Launcher::SpawnFailed(NodeProcessInfo& proc, NodeLaunch& launch,
        << delay.count() << " ms\n";
 }
 
-uint64_t Launcher::RestartLogBudget(NodeProcessInfo& proc, uint64_t budget) {
+bool TrimRunLogs(const std::vector<std::string>& run_logs, uint64_t share,
+                 uint64_t cap) {
   struct File {
     std::string path;
     std::string run;  // The run's log path, for its cap marker.
@@ -1883,7 +1967,7 @@ uint64_t Launcher::RestartLogBudget(NodeProcessInfo& proc, uint64_t budget) {
   };
   std::vector<File> files;
   uint64_t used = 0;
-  for (const auto& run : proc.log_paths) {
+  for (const auto& run : run_logs) {
     for (auto& file : event::log::LogSegmentFiles(run)) {
       std::error_code error;
       const auto bytes = std::filesystem::file_size(file, error);
@@ -1892,24 +1976,64 @@ uint64_t Launcher::RestartLogBudget(NodeProcessInfo& proc, uint64_t budget) {
       files.push_back({std::move(file), run, bytes});
     }
   }
-  const uint64_t floor = budget / 2;
+  const uint64_t room = share > cap ? share - cap : 0;
+  bool capped = false;
+  const std::string* marked_run = nullptr;
   // The last file is the newest of the run that just ended: kept.
-  for (std::size_t i = 0;
-       i + 1 < files.size() && (used >= budget || budget - used < floor); ++i) {
+  for (std::size_t i = 0; i + 1 < files.size() && used > room; ++i) {
+    if (marked_run == nullptr || *marked_run != files[i].run) {
+      // Before the deletion, so a crash after it leaves the run marked. A
+      // marker the disk has no room for (ENOSPC, EDQUOT) does not keep the
+      // file: the run is reported capped (`log_capped`) all the same.
+      const std::ofstream marker{event::log::CappedMarkerPath(files[i].run)};
+      marked_run = &files[i].run;
+    }
     std::error_code error;
     if (!std::filesystem::remove(files[i].path, error) || error) continue;
     used -= files[i].bytes;
-    // Creating the marker is the point; the stream closes at once.
-    const std::ofstream marker{event::log::CappedMarkerPath(files[i].run)};
-    proc.log_capped = true;
+    capped = true;
   }
-  // 0 means unbounded to the writer, so never less than 1.
-  return std::max<uint64_t>(
-      {1, floor, used >= budget ? uint64_t{0} : budget - used});
+  return capped;
 }
 
-void Launcher::Restart(NodeProcessInfo& proc, NodeLaunch& launch,
-                       SupervisionTime now,
+void Launcher::PostSessionFile(SessionFileJob kind, std::size_t member,
+                               SessionFileWorker::Job job) {
+  if (session_files_) session_files_->Post(kind, member, std::move(job));
+}
+
+bool Launcher::ApplySessionFiles(SessionManifest& manifest,
+                                 std::vector<NodeProcessInfo>& procs) {
+  if (!session_files_) return false;
+  bool changed = false;
+  for (const SessionFileResult& result : session_files_->Take()) {
+    if (!result.notice.empty()) ConsoleLine(std::cout) << result.notice;
+    if (!result.warning.empty()) ConsoleLine(std::cerr) << result.warning;
+    if (result.log_capped && result.member < procs.size() &&
+        !procs[result.member].log_capped) {
+      procs[result.member].log_capped = true;
+      changed = true;
+    }
+    if (result.session_lock_lost) {
+      manifest.session_lock_lost = true;
+      session_manifest_.session_lock_lost = true;
+      changed = true;
+    }
+    if (result.directory_lock_retaken) {
+      manifest.directory_lock_retaken = true;
+      session_manifest_.directory_lock_retaken = true;
+      changed = true;
+    }
+    if (result.directory_lock_lost) {
+      manifest.directory_lock_lost = true;
+      session_manifest_.directory_lock_lost = true;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+void Launcher::Restart(std::size_t member, NodeProcessInfo& proc,
+                       NodeLaunch& launch, SupervisionTime now,
                        BridgeStatusObserver* status_observer) {
   if (launch.restart.quarantined())
     ConsoleLine(std::cout) << "[launcher] " << proc.name
@@ -1926,8 +2050,20 @@ void Launcher::Restart(NodeProcessInfo& proc, NodeLaunch& launch,
   if (launch.log_arg != 0) {
     launch.args[launch.log_arg] =
         NodeLogPath(options_.output_dir, proc.name, restart);
-    launch.args[launch.log_arg + 2] =
-        std::to_string(RestartLogBudget(proc, launch.log_budget));
+    // A first run, whose first spawn failed, keeps PrepareLaunch's cap, the
+    // whole share. A restart's earlier runs' room is made on the session file
+    // thread; a later restart's trim, of every earlier run, replaces one not
+    // yet begun.
+    if (restart > 0) {
+      const uint64_t cap = RestartLogCap(launch.log_budget);
+      launch.args[launch.log_arg + 2] = std::to_string(cap);
+      PostSessionFile(SessionFileJob::kRestartTrim, member,
+                      [runs = proc.log_paths, share = launch.log_budget, cap] {
+                        SessionFileResult result;
+                        result.log_capped = TrimRunLogs(runs, share, cap);
+                        return result;
+                      });
+    }
   }
   if (proc.name == kHardwareNodeName && status_observer != nullptr) {
     // Discard any unread status written by the prior bridge run before the new
@@ -2000,8 +2136,8 @@ bool Launcher::NoteRealtime(NodeProcessInfo& proc, NodeLaunch& launch,
   return proc.RecordRealtime(*launch.realtime_seen);
 }
 
-bool Launcher::NoteRecording(NodeProcessInfo& proc, NodeLaunch& launch,
-                             uint32_t flags) {
+bool Launcher::NoteRecording(std::size_t member, NodeProcessInfo& proc,
+                             NodeLaunch& launch, uint32_t flags) {
   const std::string& log =
       proc.log_paths.empty() ? proc.log_path : proc.log_paths.back();
   // Once per run's log: each run that dropped records is named.
@@ -2028,12 +2164,20 @@ bool Launcher::NoteRecording(NodeProcessInfo& proc, NodeLaunch& launch,
   }
   if ((fresh & introspect::kFlagLogCapped) != 0) {
     proc.log_capped = true;
-    ConsoleLine(std::cerr)
-        << "[launcher] " << proc.name << " event log " << log
-        << " reached its byte budget; "
-        << (CappedLogStopped(log)
-                ? "the rest of this run is not recorded\n"
-                : "it keeps recording, deleting its oldest records\n");
+    // Which of the two the line says is in the log's directory.
+    PostSessionFile(SessionFileJob::kCappedLine, member,
+                    [line = "[launcher] " + proc.name + " event log " + log +
+                            " reached its byte budget; ",
+                     log] {
+                      SessionFileResult result;
+                      result.warning =
+                          line +
+                          (CappedLogStopped(log)
+                               ? "the rest of this run is not recorded\n"
+                               : "it keeps recording, deleting its oldest "
+                                 "records\n");
+                      return result;
+                    });
   }
   return true;
 }
@@ -2084,7 +2228,8 @@ bool Launcher::RosterContinues(const std::vector<NodeProcessInfo>& procs,
   return false;
 }
 
-bool Launcher::WatchRun(NodeProcessInfo& proc, NodeLaunch& launch,
+bool Launcher::WatchRun(std::size_t member, NodeProcessInfo& proc,
+                        NodeLaunch& launch,
                         const introspect::RegistryMapping* registry,
                         BridgeStatusObserver* status_observer) {
   CheckBridgeProtocol(proc, launch, status_observer);
@@ -2128,7 +2273,7 @@ bool Launcher::WatchRun(NodeProcessInfo& proc, NodeLaunch& launch,
   const LivenessCheck check = launch.liveness.Watch(options_.supervision_clock,
                                                     read_row, launch.limits);
   if (row_loop_started) launch.loop_started = true;
-  if (NoteRecording(proc, launch, recording)) changed = true;
+  if (NoteRecording(member, proc, launch, recording)) changed = true;
   if (NoteRealtime(proc, launch, recording)) changed = true;
   // Kept every pass, posted only when a count first leaves 0: a later
   // increase rides the next version the launcher posts anyway (at the
@@ -2216,8 +2361,9 @@ void Launcher::Supervise(SessionManifest& manifest,
   notifier.Send("READY=1");
   auto next_lock_refresh = std::chrono::steady_clock::time_point::min();
   const bool refreshes_locks =
-      session_lock_ != nullptr || session_directory_.has_value();
-  LockRefreshState lock_refresh_state;
+      session_lock_ != nullptr || session_directory_ != nullptr;
+  // Only the session file thread's refreshes touch it, one at a time.
+  const auto lock_refresh_state = std::make_shared<LockRefreshState>();
   for (;;) {
     notifier.Send("WATCHDOG=1");
     const auto now = options_.supervision_clock();
@@ -2233,15 +2379,24 @@ void Launcher::Supervise(SessionManifest& manifest,
     };
     // A pass posts at most one manifest version, after its restarts (see
     // the post below).
-    bool manifest_changed = false;
+    bool manifest_changed = ApplySessionFiles(manifest, procs);
     if (refreshes_locks && now >= next_lock_refresh) {
       next_lock_refresh = now + kLockFileRefresh;
-      if (RefreshSessionLocks(session_lock_, session_directory_,
-                              options_.lock_session_directory,
-                              lock_refresh_state, &manifest,
-                              &session_manifest_)) {
-        manifest_changed = true;
-      }
+      // Its flock can wait without end on a network log root: the session
+      // file thread waits for it, with what it shares, not this loop.
+      PostSessionFile(
+          SessionFileJob::kLockRefresh, 0,
+          [session_lock = session_lock_, session_directory = session_directory_,
+           lock = options_.lock_session_directory, state = lock_refresh_state] {
+            const LockRefresh refresh = RefreshSessionLocks(
+                session_lock.get(), session_directory.get(), lock, *state);
+            SessionFileResult result;
+            result.session_lock_lost = refresh.session_lock_lost;
+            result.directory_lock_retaken = refresh.directory_lock_retaken;
+            result.directory_lock_lost = refresh.directory_lock_lost;
+            result.warning = refresh.lines;
+            return result;
+          });
     }
     // Read-only, the attach takes no lock (RegistryMapping): no node can
     // stall this loop, and with it the service watchdog.
@@ -2266,7 +2421,7 @@ void Launcher::Supervise(SessionManifest& manifest,
                           options_.supervision_clock, stopping))
           manifest_changed = true;
       } else if (!stopping && !launch.heartbeat_killed) {
-        if (WatchRun(proc, launch, registry ? &*registry : nullptr,
+        if (WatchRun(i, proc, launch, registry ? &*registry : nullptr,
                      status_observer))
           manifest_changed = true;
       }
@@ -2285,7 +2440,7 @@ void Launcher::Supervise(SessionManifest& manifest,
           // A run that ended before a supervision pass saw its row's event
           // log flags (one killed during a gap) or late realtime refusal is
           // marked from them here.
-          NoteRecording(proc, launch, flags);
+          NoteRecording(i, proc, launch, flags);
           NoteRealtime(proc, launch, flags);
         }
       }
@@ -2344,7 +2499,7 @@ void Launcher::Supervise(SessionManifest& manifest,
               << " finished with the rest of the roster; not "
                  "restarted\n";
         } else {
-          Restart(procs[i], launch, now, status_observer);
+          Restart(i, procs[i], launch, now, status_observer);
         }
         manifest_changed = true;
       }
@@ -2381,19 +2536,28 @@ void Launcher::Supervise(SessionManifest& manifest,
           }
         }
         if (roster_ready) {
-          const std::string path =
-              options_.output_dir + "/" + std::string{kSimScheduleStartFile};
-          const std::string stamp =
-              std::to_string(event::Poller::now().nanos()) + "\n";
-          std::string write_error;
-          if (WriteFileAtomically(path, stamp, SyncFunction{}, write_error)) {
-            ConsoleLine(std::cout)
-                << "[launcher] Started sim_gateway schedule (" << path << ")\n";
-          } else {
-            ConsoleLine(std::cerr)
-                << "[launcher] cannot write " << path << " (" << write_error
-                << "); sim_gateway schedule not started\n";
-          }
+          // Stamped and written by the session file thread: stamped when
+          // the job runs, so its time in the queue does not make the
+          // simulator's schedule late (it skips what is already past).
+          PostSessionFile(
+              SessionFileJob::kScheduleStart, 0,
+              [path = options_.output_dir + "/" +
+                      std::string{kSimScheduleStartFile}] {
+                const std::string stamp =
+                    std::to_string(event::Poller::now().nanos()) + "\n";
+                SessionFileResult result;
+                std::string write_error;
+                if (WriteFileAtomically(path, stamp, SyncFunction{},
+                                        write_error)) {
+                  result.notice = "[launcher] Started sim_gateway schedule (" +
+                                  path + ")\n";
+                } else {
+                  result.warning = "[launcher] cannot write " + path + " (" +
+                                   write_error +
+                                   "); sim_gateway schedule not started\n";
+                }
+                return result;
+              });
           sim_schedule_done = true;
         } else {
           sim_schedule_polling = waiting_for_running_loop;
@@ -2416,10 +2580,10 @@ void Launcher::Supervise(SessionManifest& manifest,
         manifest_changed = true;
     }
     // Posted after the pass's restarts and the bridge's: the manifest
-    // writer's create in the session directory can stall a restart's
-    // directory reads (RestartLogBudget) and fork for tens to hundreds of
-    // milliseconds while nodes write to the same disk, and the version
-    // posted here carries every change of the pass anyway.
+    // writer's create in the session directory can stall a restart's fork
+    // for tens to hundreds of milliseconds while nodes write to the same
+    // disk, and the version posted here carries every change of the pass
+    // anyway.
     if (manifest_changed) PersistManifest(procs);
 
     bool all_done = true;
@@ -2442,7 +2606,7 @@ void Launcher::Supervise(SessionManifest& manifest,
       return;
     }
 
-    // Two-phase shutdown (REQ-OPS-20): stop `hardware_node` first so the
+    // Two-phase shutdown (REQ-OPS-06): stop `hardware_node` first so the
     // bridge sends its shutdown neutral, closes its waits and UDP socket, and
     // stops forwarding before actuator owners exit. Bound quiescence at
     // kBridgeStopTimeout (SIGKILL and wait for reap if hung without quiescing);

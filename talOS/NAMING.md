@@ -103,10 +103,8 @@ misspelled or the owner does not publish it in this configuration; the
 finding names the readers and the owner), a node whose hardware request carries `untargeted_outputs` without
 that coverage, or a node that writes its hardware request but reads no target
 lane of its own and has not opted out (its outputs never drive; REQ-SAFE-41), is a
-warning; each of the last two names the node. The graph lint also warns when an operator producer (a non-bridge node reading
-`/hw/state/driver_station` explicitly — not `observer` and not
-`internal_driver_station` — and writing a target lane in a subsystem's `teleop`
-policy) has a shortest command-flow path (non-`/hw`, non-observer `target`,
+warning; each of the last two names the node. The graph lint also warns when an operator producer (defined above) has a
+shortest command-flow path (non-`/hw`, non-observer `target`,
 `request`, or `command` topics, starting from its `teleop`-policy target lanes
 or command/request topics and not expanding past an actuator owner) to an
 actuator owner (a node writing its `/hw/request/<node>`) longer than two node

@@ -25,6 +25,8 @@ inline constexpr std::size_t kMaxAnalogInputs = 4;
 inline constexpr std::size_t kMaxEncoders = 4;
 inline constexpr std::size_t kMaxPwmOutputs = 4;
 inline constexpr std::size_t kMaxConfigNameLength = 63;
+// The longest Config::command_timeout_us config load accepts (Validate).
+inline constexpr uint32_t kMaxCommandTimeoutUs = 500'000;
 
 // Inline NUL-terminated string bounded to `Capacity` bytes so hardware::Config
 // copies, deserialization, and reconfiguration on the RoboRIO loop never

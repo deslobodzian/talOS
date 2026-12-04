@@ -69,7 +69,7 @@ class SessionReportTest(unittest.TestCase):
         self.assertEqual(report["nodes"][0]["exit_signal"], 9)
         self.assertEqual(verdicts["target age at tick"], "PASS")
 
-    # REQ-RT-15, REQ-OPS-16 (TODO.md SPEC-4): the /hw/state cadence is judged
+    # REQ-RT-15, REQ-OPS-16: the /hw/state cadence is judged
     # against the recorded config, not the bench's. A robot with period_us
     # 10000 and command_timeout_us 250000 publishes a State every 10 ms with
     # one 150 ms enabled hole: p99 10 ms is under 2 x 10 ms, and 150 ms is
@@ -1229,7 +1229,7 @@ class SessionReportTest(unittest.TestCase):
                 self.assertEqual(lines[src_idx + 1],
                                  "talOS revision: bbbb2222" + suffix)
 
-    # REQ-RT-15, REQ-OPS-16 (TODO.md SPEC-4): exact verdict boundaries for
+    # REQ-RT-15, REQ-OPS-16: exact verdict boundaries for
     # overall/enabled /hw/state median ([4.0, 6.0] ms), p99 (< 2 x period_us),
     # and enabled state gaps (< command_timeout_us), across bench bounds,
     # tighter-than-bench bounds, and a non-1:10 period/timeout ratio.
@@ -1313,7 +1313,7 @@ class SessionReportTest(unittest.TestCase):
                 self.assertEqual(report["enabled_gap_bound_ms"], 250.0)
                 self.assertEqual(verdicts["enabled state gaps"], expected)
 
-    # REQ-OPS-16 (TODO.md SPEC-4): invalid, out-of-uint32-range, or partially
+    # REQ-OPS-16: invalid, out-of-uint32-range, or partially
     # absent manifest bounds fail closed per field as NOT MEASURED without
     # raising (e.g. OverflowError on huge ints) or conflating the two keys.
     def test_recorded_bound_validation_and_partial_manifests(self):
@@ -1674,6 +1674,54 @@ class SessionReportTest(unittest.TestCase):
             self.assertEqual(
                 session_report.missing_logs(directory, hostile),
                 ["hostile: missing log bad\x00.tlog", "hostile: missing log /"],
+            )
+
+    # REQ-OPS-08, REQ-OPS-16: --strict refuses a manifest whose final_version is
+    # false (or non-true) because the end-of-session log summary never finished,
+    # while accepting final_version=true and older manifests omitting the key.
+    def test_strict_refuses_non_final_manifest_and_accepts_legacy_omission(self):
+        def record(process, kind, topic, now, age_ms=0, **extra):
+            return dict(process=process, kind=kind, topic=topic, now_ms=now,
+                        event_ms=now, publish_ms=now - age_ms, decoded="", **extra)
+        lane = record("lift", "MESSAGE", "/lift/target/teleop", 50)
+        lane["decoded"] = "{mode_since_us: 1200, active: true, message: {position_rot: 0.5}}"
+        passing = [
+            record("hardware_node", "SEND", "/hw/state/driver_station", 0, ds_enabled=True),
+            lane,
+            record("lift", "READ", "/lift/target/teleop", 51, 1),
+            *[record("hardware_node", "SEND", "/hw/state", t) for t in range(0, 105, 5)],
+        ]
+        legacy = {"end_wall_ns": 1, "nodes": [], **BENCH_BOUNDS}
+        self.assertEqual(
+            session_report.strict_failures(session_report.analyze(legacy, passing)), [])
+        final_true = {**legacy, "final_version": True}
+        self.assertEqual(
+            session_report.strict_failures(session_report.analyze(final_true, passing)), [])
+
+        final_false = {**legacy, "final_version": False}
+        failures = session_report.strict_failures(session_report.analyze(final_false, passing))
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("final_version = false", failures[0])
+
+        for bad in (None, 0, "true"):
+            with self.subTest(final_version=bad):
+                bad_failures = session_report.strict_failures(
+                    session_report.analyze({**legacy, "final_version": bad}, passing))
+                self.assertEqual(len(bad_failures), 1, bad_failures)
+                self.assertIn("expected true", bad_failures[0])
+
+        with tempfile.TemporaryDirectory() as directory:
+            shutil.copytree(self._default_fixture_dir, directory, dirs_exist_ok=True)
+            manifest_path = pathlib.Path(directory) / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["final_version"] = False
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            result = self.run_in_process("--json", "--strict", directory)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertTrue(
+                any("final_version = false" in i for i in report["session_issues"]),
+                report["session_issues"],
             )
 
 

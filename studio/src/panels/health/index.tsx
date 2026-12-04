@@ -88,6 +88,14 @@ function RecordedHealthPanel({recorded}: {recorded: RecordedSource}) {
 
   const problems = useMemo(() => {
     const out: Problem[] = [];
+    if (recorded.manifest?.studio_bridge_left_out) {
+      out.push({
+        severity: 'note',
+        text: `Live Studio bridge was left out for this session: ${
+            recorded.manifest.studio_bridge_left_out}`,
+        code: 'studio-bridge-left-out'
+      });
+    }
     if (timeline.hardware_not_decoded) {
       out.push({
         severity: 'warn',
@@ -153,7 +161,7 @@ function RecordedHealthPanel({recorded}: {recorded: RecordedSource}) {
       });
     }
     return out;
-  }, [bounds, timeline, declared, latchedAlerts]);
+  }, [bounds, timeline, declared, recorded.manifest, latchedAlerts]);
 
   return <div className="overview">
     <section className="panel">

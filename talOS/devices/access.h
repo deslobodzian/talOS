@@ -114,6 +114,11 @@ struct HardwareAccess {
   static void note_live_target(HardwareLink& link);
   // Boot id of the latest accepted hardware state, or 0 before any state.
   static std::uint64_t boot_id(const HardwareLink& link);
+  // The earliest gateway-clock sample_time_us a Driver Station packet of the
+  // latest accepted state's boot may carry for a Target to select: the start
+  // of the enable spell that state shows, as far as the states seen bound
+  // it. 0 before any state.
+  static std::uint64_t spell_from_us(const HardwareLink& link);
 };
 
 // The Driver Station mode a target policy is keyed by: none while the DS is

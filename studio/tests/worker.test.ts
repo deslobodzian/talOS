@@ -798,3 +798,48 @@ test('stale manifest and declared fetches from a prior reconnect never clear man
     globalThis.fetch = async () => new Response('', {status: 404});
   }
 });
+
+// REQ-OPS-23: importing a recorded log ignores wall-clock import time, so
+// get_latest reports null arrival age independent of Date.now().
+test('replay import leaves get_latest arrival age null independent of wall clock', () => {
+  const specs = [{name: 'x', unit: 'm', kind: ChannelKind.Double}];
+  const dictId = dictionaryId(specs);
+  const chassis = {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0};
+  const log = concatPages([
+    ...encodeDictionaryPages(
+        {streamId: 99n, sequenceId: 1n, timestampNs: 1_000_000_000n,
+         dictionaryId: dictId, channelCount: 1},
+        specs),
+    ...encodeValuePages(
+        {streamId: 99n, sequenceId: 1n, timestampNs: 1_000_000_000n,
+         dictionaryId: dictId, channelCount: 1},
+        chassis, true, [[0, rawFromDouble(1.5)]]),
+    ...encodeValuePages(
+        {streamId: 99n, sequenceId: 2n, timestampNs: 2_000_000_000n,
+         dictionaryId: dictId, channelCount: 1},
+        chassis, false, [[0, rawFromDouble(2.5)]])
+  ]);
+
+  const realDateNow = Date.now;
+  let fakeWallMs = 1_700_000_000_000;
+  Date.now = () => fakeWallMs;
+  try {
+    send({type: 'import', buffer: log.slice().buffer});
+    advance(8);
+    assert.equal(playback!.connection, 'replay');
+
+    fakeWallMs += 123_456;
+    rpcResponse = null;
+    send({type: 'rpc', id: 77,
+          request: {jsonrpc: '2.0', id: 77, method: 'get_latest'}});
+    const answer = rpcResponse as {
+      result?: {timestamp_ns: string; age_ms: number|null; age_ns: string|null};
+    };
+    assert.ok(answer?.result, 'get_latest returned a result');
+    assert.equal(answer.result.timestamp_ns, '2000000000');
+    assert.equal(answer.result.age_ms, null);
+    assert.equal(answer.result.age_ns, null);
+  } finally {
+    Date.now = realDateNow;
+  }
+});

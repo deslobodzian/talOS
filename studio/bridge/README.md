@@ -34,9 +34,11 @@ either way. Once listening, the
 bridge prints `listening <port>` on stdout; port 0 asks the OS for a free port,
 which that line reports (how the bridge tests avoid racing other processes for
 a port). The port is held exclusively (uSockets' `LIBUS_LISTEN_EXCLUSIVE_PORT`:
-`SO_REUSEADDR`, never `SO_REUSEPORT`), so a port another listener holds, such
-as another session's bridge, is refused: the bridge prints `cannot listen on
-port <port>` and exits 1 (`//studio/bridge:listen_test`).
+`SO_REUSEADDR`, never `SO_REUSEPORT`; on wildcard binds for an explicit port,
+the bridge also checks `127.0.0.1:<port>` and `[::1]:<port>` so macOS/BSD's
+`SO_REUSEADDR` cannot overlap an active loopback listener), so a port another
+listener holds, such as another session's bridge, is refused: the bridge prints
+`cannot listen on port <port>` and exits 1 (`//studio/bridge:listen_test`).
 
 These named options are removed before positional parsing:
 
@@ -51,7 +53,10 @@ These named options are removed before positional parsing:
   `--manifest` is read).
 - `--idle-timeout-s S` or `--idle-timeout-s=S`: a client's idle timeout, 8 to
   960 s (default 16; see [WebSocket operating limits](#websocket-operating-limits)).
-  Tests pass 8 to keep their runtime short.
+- `--host ADDR` or `--host=ADDR`: bind address (default: wildcard on every
+  interface). Loopback tests pass `--host 127.0.0.1` with port 0 so no
+  competing `127.0.0.1` `SO_REUSEADDR` listener can overlap a wildcard bind on
+  macOS/BSD. Ignored in `--describe`.
 - `--declared PATH` or `--declared=PATH`: cache the file at startup for
   `/declared.json`.
 - `--manifest PATH` or `--manifest=PATH`: read the file on each
@@ -78,10 +83,10 @@ The manual runtime command still takes its topic positionally.
 | `/system.json` | Node registry and bridge statistics | Reports `registry.available: false` when the registry cannot be opened |
 | `/declared.json` | Startup copy of the declared graph file | 404 if absent, empty or unreadable |
 | `/manifest.json` | Current manifest file | 404 if absent or unreadable; 413 above 1 MiB (Studio's own manifest limit) |
-| `/telemetry` | WebSocket: binary telemetry and [game pieces](#game-pieces), text system graphs | Excess clients receive 503 |
-| `/drive/layout.json` | The driver dashboard's layout (`DashboardLayoutJson`) | 404 without a layout (unless `--refusal-file`) |
-| `/drive/summary.json` | Latest `talos.drive.summary` JSON | 404 without a layout (unless `--refusal-file`) |
-| `/drive` | WebSocket upgrade: the [driver dashboard feed](#driver-dashboard-feed); any other GET: `drive.html` from the web directory | 404 without a layout (the upgrade, unless `--refusal-file`); 503 without the file (the page) |
+| `/telemetry` | WebSocket: binary telemetry and [game pieces](#game-pieces), text system graphs | 403 on cross-origin browser upgrades; excess clients receive 503 |
+| `/drive/layout.json` | The driver dashboard's layout (`DashboardLayoutJson`) | 404 without a layout (unless `--refusal-file` or `--refusal-reason`) |
+| `/drive/summary.json` | Latest `talos.drive.summary` JSON | 404 without a layout (unless `--refusal-file` or `--refusal-reason`) |
+| `/drive` | WebSocket upgrade: the [driver dashboard feed](#driver-dashboard-feed); any other GET: `drive.html` from the web directory | 403 on cross-origin browser upgrades; 404 without a layout (the upgrade, unless `--refusal-file` or `--refusal-reason`); 503 without the file (the page) |
 
 Every 200 carries `Cache-Control` (REQ-OPS-34):
 
@@ -304,7 +309,13 @@ and without the MuJoCo gateway.
 
 ## WebSocket operating limits
 
-Run one bridge per robot. Extra `/telemetry` upgrades past
+Run one bridge per robot. WebSocket upgrades on `/telemetry` and `/drive` check
+the browser `Origin` header (`origin.h`): requests without an `Origin` header
+(CLI tools, `studio/agent`) are allowed, while requests carrying an `Origin`
+header must provide a single `http://` or `https://` origin whose host matches
+the request's `Host` or is loopback (`localhost`, `127.0.0.1`, `[::1]`); cross-origin,
+`null`, malformed, or duplicate `Origin` headers receive HTTP **403 Forbidden**.
+Extra `/telemetry` upgrades past
 `[studio] max_clients` receive HTTP **503 Studio client limit**,
 `Retry-After: 5`, and `Studio client limit reached`. Driver dashboard clients
 (`/drive`) are not counted against it and are never refused; they have their
@@ -325,7 +336,7 @@ until the bridge's 16 s idle timeout closes it, at most 16 s after the last
 data it sent; a client that only receives keeps its slot by answering the
 bridge's pings, as browsers do (the same Data flow section gives the
 derivation). [`client_timeout_test.py`](client_timeout_test.py) checks both
-at the 8 s timeout. What its send
+at the default 16 s idle timeout (8 s ping margin). What its send
 buffer already holds is stale when it resumes, so reconnect a stalled viewer
 for fresh data.
 The graph's bridge statistics include `clients`, `refused`, `ws_drops`,
@@ -430,10 +441,16 @@ dictionary. Meanwhile it hears `talos.drive.heartbeat` every 100 ms (34 B
 each, 32 B of text and a 2-byte WebSocket header, affordable within 1.5 ms
 of being due at 24,000 B/s; `drive.h` asserts the 34 B) and possibly a
 summary; the dictionary pages follow, whole and in order, as soon as the
-bucket holds each, then the keyframe. From an empty bucket that takes at
-most about 0.8 s on the 2026 robot's config at the default 24,000 B/s (its
-11,496 B dictionary, a keyframe of at most 2,592 B and one 4,096 B
-summary, framed, at the rate less the heartbeats). Text messages can
+bucket holds each, then the keyframe. From an empty bucket at rate `B`
+(`budget_bytes_per_s`), refilling takes at most `(D + K + S) / (B - 340)` s:
+`D` is the sum of framed dictionary pages (each payload at most 16,384 B plus
+10 B framing; `--describe-only`'s `telemetry:` line prints a graph's dictionary
+bytes), `K` is the framed masked keyframe (at most `ceil(M / 83) × 1,210` B for
+`M` masked channels, capped at 30,250 B at 2,048 channels), `S` is any
+interleaved summary (at most 4,106 B framed, at most once per 500 ms), and
+340 B/s is the 34 B heartbeat every 100 ms
+([Data flow](../../docs/DATA_FLOW.md#telemetry-studio-and-the-radio-boundary)).
+Text messages can
 arrive between two dictionary pages; the binary pages stay in order. The
 page shows that time as connected with no telemetry yet, never as a lost
 link.

@@ -9,27 +9,27 @@
 # From the workspace that holds this script, whatever the working
 # directory, it runs, in order:
 #
-#   test-time    tools/lint_test_time.py: no wall clock in tests or node
-#                code, no test retries (docs/TESTING.md §6.1, §8.1;
-#                exceptions in tools/lint_test_time_allowlist.txt, which
-#                may only shrink)
-#   testing-rules  tools/check_testing_rules.py [--base <rev>]: every perf
+#   test-time    tools/lint_test_time.py [--base <rev>]: no wall clock in
+#                tests or node code, no test retries (docs/TESTING.md §6.1,
+#                §8.1; exceptions in tools/lint_test_time_allowlist.txt); with
+#                --base, tools/lint_test_time_frozen.txt adds no key and
+#                raises no count since the merge base with <rev> (a base
+#                without the file holds none)
+#   testing-rules  tools/check_testing_rules.py: every perf
 #                target carries host qualification (docs/TESTING.md §6.7),
 #                every e2e/soak target preserves failure artifacts under
 #                TEST_UNDECLARED_OUTPUTS_DIR (docs/TESTING.md §8.2), no
 #                test computes a number from a process id or names a
-#                shared path or namespace after one (§6.4; known names in
-#                tools/pid_name_baseline.txt), and every sanitizer opt-out
-#                tag gives its reason (§8.5); with --base,
-#                tools/pid_name_baseline.txt adds no line and raises no
-#                count since the merge base with <rev> (a base without
-#                the list holds none)
+#                shared path or namespace after one (§6.4), and every
+#                sanitizer opt-out tag gives its reason (§8.5)
 #   links        tools/check_links.py: every relative markdown link and
 #                anchor resolves
-#   todo-citations  tools/check_todo_citations.py: every TODO.md entry a
-#                tracked file cites is an open entry there (known citations
-#                in tools/todo_citations_baseline.txt, which may only
-#                shrink)
+#   todo-citations  tools/check_todo_citations.py [--base <rev>]: every
+#                TODO.md entry a tracked file cites is an open entry there
+#                (known citations in tools/todo_citations_baseline.txt); with
+#                --base, the baseline adds no line since the merge base with
+#                <rev> (a base without the list holds none), so it only
+#                shrinks
 #   trace        tools/trace.py --check [--base <rev>]: every SAFE,
 #                CONTRACT and P0 requirement has a tagged test
 #                (docs/TESTING.md §3, docs/DESIGN.md §6; known gaps in
@@ -97,10 +97,10 @@ lint() {  # lint NAME COMMAND...
   fi
 }
 
-lint test-time "$python" tools/lint_test_time.py
-lint testing-rules "$python" tools/check_testing_rules.py ${base:+--base "$base"}
+lint test-time "$python" tools/lint_test_time.py ${base:+--base "$base"}
+lint testing-rules "$python" tools/check_testing_rules.py
 lint links "$python" tools/check_links.py
-lint todo-citations "$python" tools/check_todo_citations.py
+lint todo-citations "$python" tools/check_todo_citations.py ${base:+--base "$base"}
 lint trace "$python" tools/trace.py --check ${base:+--base "$base"}
 lint node-matrix "$python" tools/check_node_matrix.py \
   --baseline tools/check_node_matrix_baseline.txt

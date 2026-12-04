@@ -51,7 +51,7 @@ file that is not a source file of the repository
 `studio_bridge` (`//studio/bridge:studio_bridge`) and `studio_webroot`
 (`//studio:web_dist`, the built site), both or neither; the build fails when
 `studio_bridge` is not the config's `[studio] bridge` (when it sets one) or
-the site has no `index.html` or `drive.html`. The bench robot and `tools/new_robot`'s robots
+the site has no `index.html` or `drive.html`. The bench robot and `//tools:new_robot`'s robots
 inside talOS set both, which add about 3 MB; a robot repository made by
 `new_robot --standalone` sets neither, so its deployed robot has no driver
 dashboard until someone builds the pages and adds
@@ -398,7 +398,7 @@ socket or registry row, so the warm-up touches no hardware and no network
 and can run beside a running robot. On the Mac mini it took about 11 s for
 the 2026 robot's 14-member bundle, 58 native libraries (about 4.5 s without
 them), and the first `--describe-only` after it 0.4 to 0.5 s idle
-([BENCH_RESULTS.md](BENCH_RESULTS.md#2026-11-13): DEPLOY-10). A
+([BENCH_RESULTS.md](BENCH_RESULTS.md#2026-11-13)). A
 member that exits nonzero, or is still running after 60 s (then its process group is killed),
 is a `deploy: warning: warm-up: <name>: ...` line and the command still
 succeeds: the [graph check](#graph-check) that follows judges the members.
@@ -581,15 +581,22 @@ least every half of the unit's watchdog interval (1.5 s) and, while nodes
 run, at least every quarter of their shortest heartbeat timeout (125 ms at
 its 500 ms floor;
 [supervision passes](../talOS/launcher/README.md#supervision-passes)).
-Once supervision ends, the session's end (a durable manifest recording the
+Once supervision ends, the session's end (the session file thread's last
+jobs, for at most 1 s; a durable manifest recording the
 end, then summing every run's log, then the final manifest's durable write)
-sends `WATCHDOG=1` at least every 1.5 s between its bounded steps (each log
-file, every 4096 records, each manifest write), so a long session's logs do
-not trip the watchdog before the final manifest records their totals, while
-a summary stuck inside one step still does.
+sends `WATCHDOG=1` at least every 1.5 s between its bounded steps (each file
+job, each log file, every 4096 records, each manifest write), and once more
+as the file thread's drain ends, so the durable manifest after it has the
+whole 3 s rather than what the drain left; a long session's logs do not
+trip the watchdog before the final manifest records their totals, while a
+summary stuck inside one step still does.
 With `WatchdogSec=3`, systemd treats three seconds without a
 notification as a hung launcher and restarts it, leaving ample scheduling
-headroom: the loop never waits for a disk sync. A stalled loop cannot be
+headroom: the loop makes no file call but a spawn's, whose wait for the
+exec it shares with every restart (manifest versions, log trims, the lock
+refresh and the simulator's start file are written by threads it never
+waits for;
+[session file thread](../talOS/launcher/README.md#session-file-thread)). A stalled loop cannot be
 masked by an independent watchdog thread. `Restart=always` starts a fresh
 session after either a watchdog failure or a launcher exit, however often:
 `StartLimitIntervalSec=0` lifts systemd's start-rate limit (five starts in ten
@@ -699,6 +706,7 @@ rejects frames of another protocol version (currently 12; see
 when that happens; the RoboRIO reports it in the Driver Station message log
 (a `talos companion link` error naming both versions,
 [RoboRIO](../talOS/hardware/README.md#roborio)), and the driver dashboard's
-status line shows the RoboRIO link lost.
+status line shows `PROTOCOL MISMATCH` (`RoboRIO and main processor protocol
+versions differ; redeploy both`; [PRE_MATCH.md](PRE_MATCH.md#driver-dashboard-top-to-bottom)).
 Robot bring-up checklist: [BRINGUP.md](BRINGUP.md); before each match:
 [PRE_MATCH.md](PRE_MATCH.md).

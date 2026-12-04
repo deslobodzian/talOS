@@ -17,8 +17,11 @@ Heartbeats and stale-slot checks use host monotonic time; `start_wall_ns` is
 human-facing wall time.
 
 Writers serialize segment creation, sizing and initialization with an exclusive
-`flock` on a regular file, `<lock-dir>/talos-<mapped-name>.lock` (`lock_file.h`;
-the mapped name without its leading slash). The name is the exact
+`flock` on a regular file, `<lock-dir>/talos-<mapped-name>.lock`
+([`talOS/memory/lock_file.h`](../memory/lock_file.h), re-exported by
+`lock_file.h` here; the mapped name without its leading slash). RTMS topics
+take the same kind of lock, per topic name, to create a segment
+([segment lifetime](../rtms/README.md#segment-lifetime)). The name is the exact
 `ShmObjectName` result used for the segment, so `TALOS_SHM_NAMESPACE` and
 `TEST_TMPDIR` isolate the lock and the segment together; no second namespace or
 temp-directory rule applies. The directory is the test's `TEST_TMPDIR` under
@@ -30,7 +33,8 @@ world-writable, so an existing lock file is opened without `O_CREAT` and with
 `O_NONBLOCK`, verifying `S_ISREG` via `fstat` so a pre-existing FIFO or
 directory fails closed without blocking: Linux's
 `fs.protected_regular` refuses `O_CREAT` on another user's file there, even to root. Its creator gives it mode `0666`
-whatever its umask. A writer that locked a file something unlinked meanwhile
+whatever its umask; an opener never changes the mode of a file it did not
+create. A writer that locked a file something unlinked meanwhile
 (a `/tmp` cleaner) locks the file the path now names instead.
 The lock is opened independently for each acquisition, serializing threads as
 well as processes, and is close-on-exec. The kernel releases it on close or
@@ -50,7 +54,10 @@ the opener to retry. It cannot repair an incomplete segment and reports that a
 writer must initialize it. A process holding the lock, even one stopped while
 holding it, therefore cannot block a reader such as the launcher's supervision
 loop. Outside a shared-memory namespace lock files deliberately persist,
-even across explicit segment unlinks. A launcher session in a namespace
+even across explicit segment unlinks; so do the topics' creation lock files,
+one per topic name ever created, while in a namespace a topic's creator
+removes its lock file once it has published or given up the segment. A
+launcher session in a namespace
 removes the registry segment and its registry and session lock files once its
 members are reaped (`RemoveRegistryUnlessHeld`), unless the registry holds a
 row of another session; it unlinks the registry lock while holding it, and a
@@ -230,9 +237,11 @@ whether or not it asked. It is bits 5 to 12 of `flags` (`kFlagRealtimeMask`):
 the loop tier plus one (0 until the node reports, which a reader sees as
 unreported, never as a grant), whether it asked, and the `process::kStep*`
 steps the OS refused. `RealtimeOf(flags)` and `NodeSnapshot::realtime()`
-decode it to a `process::RealtimeOutcome`, whose `grant()` is `full`,
-`partial` (only a memory step refused), `refused` (the scheduling policy
-refused: the loop runs at timeshare) or `not_requested`. Like the event log
+decode it to a `process::RealtimeOutcome`, whose `grant()` returns a
+`process::RealtimeGrant` (`kFull`, `kPartial` — only a memory step refused —
+`kRefused` — the scheduling policy refused: the loop runs at timeshare — or
+`kNotRequested`; `process::GrantName` formats them as `"full"`, `"partial"`,
+`"refused"`, and `"not_requested"`). Like the event log
 flags, these are bits every earlier writer left clear and every earlier reader
 ignores, so the layout and version are unchanged. A ring whose lock is refused
 after the loop starts sets `memory::LateLockRefused()` and is recorded in the
@@ -419,9 +428,10 @@ A node runs on when it cannot register (above), but the launcher kills a node
 that has no row once its startup grace ends, so a registry its nodes cannot
 open would restart the whole roster forever. Before it starts any node, the
 launcher therefore calls `PrepareRegistry`: it opens the segment read-write,
-creating and initializing it when absent or uncommitted, gives the segment and
-its lock file their modes, and opens the lock file as every writer must. Nodes
-run as the launcher's user, so what it can open they can. It waits for the
+creating and initializing it when absent or uncommitted, gives the segment its
+mode (and the lock file its mode when it creates it), and opens the lock file as
+every writer must. Nodes run as the launcher's user, so what it can open they
+can. It waits for the
 lock only to create or initialize the segment, and at most
 `kRegistryLockWait` (5 s). Anything it cannot open -- typically a segment or
 lock file another user created with a narrower mode -- refuses the launch with
@@ -435,16 +445,18 @@ Naming rules and whole-graph linting live in [NAMING.md](../NAMING.md).
 bazel test //talOS/introspection/...
 ```
 
-`registry_test` uses forked children stopped at startup-only injection hooks,
-then SIGKILLed before the initialization or ACTIVE commit. `waitpid(WUNTRACED)`
-synchronizes the kill without sleeps. The tests verify initialization recovery,
-all 32 slots remaining usable after an abandoned claim, and eight concurrent
-processes holding distinct registrations across the entire registry. A
-SIGKILLed claimant's row is freed by the next claim, before its heartbeat ages
-out; on Linux, where the test may create one, a claimant running as pid 1 of
-its own pid namespace keeps its row through that claim; and `PrepareRegistry`
-gives the segment and lock file their modes under a restrictive umask and
-refuses a segment it cannot open read-write.
+`registry_process_test` (integration lane) uses forked children stopped at
+startup-only injection hooks, then SIGKILLed before the initialization or
+ACTIVE commit. `waitpid(WUNTRACED)` synchronizes the kill without sleeps. It
+verifies initialization recovery, all 32 slots remaining usable after an
+abandoned claim, and eight concurrent processes holding distinct registrations
+across the entire registry; a SIGKILLed claimant's row is freed by the next
+claim, before its heartbeat ages out, and on Linux, where the test may create
+one, a claimant running as pid 1 of its own pid namespace keeps its row
+through that claim. `registry_test` covers single-process registration,
+`PrepareRegistry` (file modes under a restrictive umask and refusing a segment
+it cannot open read-write), and snapshot/flag decoding; `registry_real_clock_test`
+covers real-clock `Reporter` timing.
 
 `:registry` is the segment and both ends of it, and depends only on
 `//talOS/events:events_core`, `:names`, `:lock_file`,

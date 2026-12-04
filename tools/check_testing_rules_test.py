@@ -46,7 +46,6 @@ def run_pid_ports(file_map):
 
 
 class PerfHostQualificationTest(unittest.TestCase):
-    # REQ-RT-07
     def test_compliant_cpp_perf_target_passes(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -69,7 +68,6 @@ cc_test(
         self.assertEqual(problems, [])
         self.assertEqual(stats["perf"], 1)
 
-    # REQ-RT-07
     def test_perf_target_inside_talos_process_accepts_relative_dep(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -86,7 +84,6 @@ cc_test(
         self.assertEqual(problems, [])
         self.assertEqual(stats["perf"], 1)
 
-    # REQ-RT-07
     def test_perf_target_missing_host_qualification_dep_fails(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -107,7 +104,6 @@ cc_test(
         self.assertIn("//talOS/process:host_qualification", problems[0])
         self.assertIn("//pkg:missing_dep_perf_test", problems[0])
 
-    # REQ-RT-07
     def test_perf_target_select_dep_only_in_one_branch_fails_closed(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -127,7 +123,6 @@ cc_test(
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("//talOS/process:host_qualification", problems[0])
 
-    # REQ-RT-07
     def test_perf_target_select_dep_in_every_branch_or_concat_passes(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -156,7 +151,6 @@ cc_test(
         self.assertEqual(problems, [])
         self.assertEqual(stats["perf"], 2)
 
-    # REQ-RT-07
     def test_perf_tag_hidden_in_select_or_variable_still_checked(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -179,7 +173,6 @@ cc_test(
         self.assertTrue(any("StallMeter" in p for p in problems), problems)
         self.assertTrue(any("[HOST_UNQUALIFIED]" in p for p in problems), problems)
 
-    # REQ-RT-07
     def test_perf_comments_and_strings_cannot_spoof_stall_meter_or_marker(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -202,7 +195,6 @@ int main() { return 0; }
         self.assertTrue(any("[HOST_UNQUALIFIED]" in p for p in problems), problems)
         self.assertTrue(any('"host_unqualified"' in p for p in problems), problems)
 
-    # REQ-RT-07
     def test_non_perf_targets_not_flagged(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -331,7 +323,6 @@ py_test(
         self.assertEqual(len(problems), 2, problems)
         self.assertTrue(all("sim_check.py" in p for p in problems), problems)
 
-    # REQ-RT-07
     def test_perf_tag_added_via_aug_assign_caught(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -352,7 +343,6 @@ cc_test(
         self.assertTrue(any("StallMeter" in p for p in problems), problems)
         self.assertTrue(any("[HOST_UNQUALIFIED]" in p for p in problems), problems)
 
-    # REQ-RT-07
     def test_perf_tag_cleared_after_call_still_checked_in_statement_order(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -373,7 +363,6 @@ LANE_TAGS = []
         self.assertTrue(any("StallMeter" in p for p in problems), problems)
         self.assertTrue(any("[HOST_UNQUALIFIED]" in p for p in problems), problems)
 
-    # REQ-RT-07
     def test_aug_assign_with_non_literal_rhs_fails_closed(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -392,7 +381,6 @@ cc_test(
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("statically resolvable", problems[0])
 
-    # REQ-RT-07
     def test_cpp14_digit_separators_do_not_corrupt_strip_cpp(self):
         # Digit separator before StallMeter must not start a fake char literal.
         code_with_sep = "if (dt > 1'000) { StallMeter m; }\n"
@@ -465,7 +453,6 @@ py_test(
         self.assertTrue(any("cannot parse BUILD file" in p for p in problems))
         self.assertTrue(any("statically resolvable" in p for p in problems))
 
-    # REQ-RT-07
     def test_aliased_test_rules_and_sim_test_tags_fail_closed(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -1058,9 +1045,8 @@ class PidPortTest(unittest.TestCase):
                       problems[0])
 
 
-def run_pid_names(file_map, baseline=None):
-    return checker.check_pid_names(list(file_map), file_map.__getitem__,
-                                   {} if baseline is None else baseline)
+def run_pid_names(file_map):
+    return checker.check_pid_names(list(file_map), file_map.__getitem__)
 
 
 class PidNameTest(unittest.TestCase):
@@ -1126,14 +1112,14 @@ class PidNameTest(unittest.TestCase):
         }
         for path, (text, line) in cases.items():
             with self.subTest(path=path):
-                problems, _ = run_pid_names({path: text})
+                problems = run_pid_names({path: text})
                 self.assertEqual(len(problems), 1, problems)
                 self.assertTrue(problems[0].startswith(f"{path}:{line}: "),
                                 problems)
         # A function that first checks TEST_TMPDIR is unset, a name under
         # TEST_TMPDIR, a namespace from elsewhere, and a pid only logged
         # pass.
-        problems, _ = run_pid_names({
+        problems = run_pid_names({
             "pkg/guarded_test.cc":
                 ('struct Ns {\n  Ns() {\n'
                  '    if (std::getenv("TEST_TMPDIR") == nullptr) {\n'
@@ -1155,91 +1141,19 @@ class PidNameTest(unittest.TestCase):
         })
         self.assertEqual(problems, [])
 
-    # The lint starts by observing: today's hits are its
-    # baseline, by file and exact count, so a new one fails and a fixed one
-    # must lower its line.
-    def test_the_baseline_holds_exact_counts(self):
+    def test_pid_named_shared_paths_are_refused_unconditionally(self):
+        # The rule is refusing with no baseline file; introducing a stale
+        # pid_name_baseline.txt cannot suppress a pid-derived shared name.
         path = "pkg/path_test.py"
-        text = ('import os\na = f"/tmp/a_{os.getpid()}"\n'
-                'b = f"/tmp/b_{os.getpid()}"\n')
-        files = {path: text}
-        problems, baselined = run_pid_names(files, {path: 2})
-        self.assertEqual((problems, baselined), ([], 2))
-        for count in (1, 3):
-            with self.subTest(count=count):
-                problems, _ = run_pid_names(files, {path: count})
-                self.assertTrue(problems)
-                self.assertTrue(all(p.startswith(path) for p in problems),
-                                problems)
-        # The tree's own file is the default; a malformed line fails.
-        files[checker.PID_NAME_BASELINE] = f"# path count\n{path} 2\n"
-        problems, baselined = checker.check_pid_names(list(files),
-                                                      files.__getitem__)
-        self.assertEqual((problems, baselined), ([], 2))
-        files[checker.PID_NAME_BASELINE] = f"{path} two\n"
-        problems, _ = checker.check_pid_names(list(files), files.__getitem__)
-        self.assertTrue(problems[0].startswith(
-            f"{checker.PID_NAME_BASELINE}:1:"), problems)
-
-    # The baseline only shrinks. Against the list at the merge
-    # base a new line or a raised count fails, so a commit cannot add a hit
-    # and raise its line together; a lowered or deleted line passes.
-    def test_the_baseline_only_shrinks_from_its_base(self):
-        base = {"pkg/a_test.cc": 2, "pkg/b_test.cc": 1}
-        self.assertEqual(checker.pid_name_baseline_growth(
-            {"pkg/a_test.cc": 1}, base), [])
-        self.assertEqual(checker.pid_name_baseline_growth(base, base), [])
-        for current in ({"pkg/a_test.cc": 3, "pkg/b_test.cc": 1},
-                        {"pkg/a_test.cc": 2, "pkg/c_test.cc": 1}):
-            with self.subTest(current=current):
-                problems = checker.pid_name_baseline_growth(current, base)
-                self.assertEqual(len(problems), 1, problems)
-                self.assertTrue(problems[0].startswith(
-                    f"{checker.PID_NAME_BASELINE}: "), problems)
-
-    # A merge base without the list holds no line, so a branch
-    # that introduces the list with a line in it fails under --base, and
-    # one that introduces it empty (comments only) passes.
-    def test_a_base_without_the_list_holds_no_line(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith("GIT_")}
-        env.update(HOME=tmp.name, GIT_CONFIG_GLOBAL=os.devnull,
-                   GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t",
-                   GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
-                   GIT_COMMITTER_EMAIL="t@example.com")
-
-        def git(*args):
-            subprocess.run(["git", *args], cwd=tmp.name, env=env,
-                           check=True, capture_output=True)
-
-        git("init", "-q", "--template=")
-        git("commit", "-q", "--allow-empty", "-m", "base")
-        os.makedirs(os.path.join(tmp.name, "tools"))
-        with open(os.path.join(tmp.name, checker.PID_NAME_BASELINE), "w",
-                  encoding="utf-8") as f:
-            f.write("# header\npkg/a_test.cc 1\n")
-        git("add", ".")
-        git("commit", "-q", "-m", "list")
-        old_cwd, old_env = os.getcwd(), dict(os.environ)
-        try:
-            os.chdir(tmp.name)
-            os.environ.clear()
-            os.environ.update(env)
-            base, renames = checker.pid_name_base("HEAD~1")
-            here, _ = checker.pid_name_base("HEAD")
-        finally:
-            os.chdir(old_cwd)
-            os.environ.clear()
-            os.environ.update(old_env)
-        self.assertEqual(base, {})
-        self.assertEqual(here, {"pkg/a_test.cc": 1})
-        problems = checker.pid_name_baseline_growth(
-            {"pkg/a_test.cc": 1}, base, renames)
-        self.assertEqual(len(problems), 1, problems)
-        self.assertIn("not in the list at the base", problems[0])
-        self.assertEqual(checker.pid_name_baseline_growth({}, base), [])
+        files = {
+            path: ('import os\na = f"/tmp/a_{os.getpid()}"\n'
+                   'b = f"/tmp/b_{os.getpid()}"\n'),
+            "tools/pid_name_baseline.txt": f"{path} 2\n",
+        }
+        problems = run_pid_names(files)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(problems[0].startswith(f"{path}:2: "), problems)
+        self.assertTrue(problems[1].startswith(f"{path}:3: "), problems)
 
 
 def sanitizer_build(tags_block, above_rule=""):

@@ -4,7 +4,7 @@
 # $CACHE_IP:9092 (scripts/gcp-cicd.env.sh).
 #
 # Guarantees:
-#   - Signal traps (INT/TERM/HUP) are registered before EXIT (TOOLS-62) and
+#   - Signal traps (INT/TERM/HUP) are registered before EXIT and
 #     always delete the VM; --state-file records VM_NAME/VM_ZONE so a caller's
 #     `if: always()` step can also delete it if this process is SIGKILLed; and
 #     --max-run-duration + --instance-termination-action=DELETE caps lifetime
@@ -140,7 +140,7 @@ cleanup() {
   rm -rf "$WORK_TMP"
   exit "$rc"
 }
-# Trap terminating signals BEFORE EXIT (TOOLS-62).
+# Trap terminating signals BEFORE EXIT.
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP

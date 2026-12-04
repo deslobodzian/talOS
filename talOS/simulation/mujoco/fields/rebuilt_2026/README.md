@@ -171,8 +171,9 @@ Fuel index ranges, also `<custom><numeric>` entries
 | `red_chute` | 432-455 | rotated from blue |
 | `reserve` | 456-503 | a robot's preloads: parked on the carpet outside the field at y = -2.0 m, x = 1.0 m + 0.2 m per ball |
 
-Staged fuel starts clear of the carpet by 0.5 mm, with no two balls
-touching.
+Staged `neutral` and `*_depot` fuel starts clear of the carpet by 0.5 mm,
+`*_chute` starts clear of the sloped chute floor by 0.1 mm, and `reserve`
+starts on the carpet (`z = radius`), with no two balls touching.
 
 ## Elements
 
@@ -239,9 +240,10 @@ rule](../../world_rules.h) a `MujocoPlant` runs after every MuJoCo step
 (`MujocoPlant::AddRules`), REQ-DEV-40. The MuJoCo gateway adds it to a config
 whose `field` is `rebuilt_2026` ([the
 match](../../README.md#the-mujoco-gateway)). It reads only this model's
-contract: the FUEL range numerics above, `*_hub_score`, `*_hub_exit_0..3`,
-and a robot model's sites `preload_0` to `preload_7`; `Attach` refuses a
-model without one of them, naming it. It sees the plant's `MatchInput`
+contract: the FUEL range numerics above, `*_hub_score`, and `*_hub_exit_0..3`
+(`Attach` refuses a model missing any of these, naming it), plus optional
+robot preload sites `preload_0` to `preload_7` (if present, non-finite
+coordinates are refused). It sees the plant's `MatchInput`
 (Driver Station mode and enable, and the schedule clock's time once it has
 started) when the plant is given it (`ObserveMatch`, whether or not a step
 follows) and again with each step, the plant's step count, and nothing else:
@@ -253,7 +255,7 @@ Studio does not draw it (REQ-DEV-43).
 - **Scoring.** A FUEL that is in play, whose centre is inside a
   `*_hub_score` cylinder with finite kinematics and any downward velocity at
   the end of a step, scores for that HUB's alliance: it counts once in
-  `<alliance>_scored`,
+  `<alliance>_scored_count`,
   and earns a point if the HUB counts then (below). In the same step it is
   held: parked with no velocity at slot k, its index, at
   (0.5 + 0.2 (k mod 80), -2.5 - 0.2 floor(k / 80), radius + 0.0005) m,

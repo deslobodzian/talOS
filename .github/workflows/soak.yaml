@@ -49,9 +49,9 @@ jobs:
     - name: Soak
       env:
         SOAK_SEED: ${{ inputs.seed }}
-      # Records the host once a second for the test's duration into host/
-      # beside the test's logs, which a failure keeps: paging (vm_stat,
-      # vmstat), the busiest processes (top) and, on macOS, the busiest
+      # Records the macOS host once a second for the test's duration into host/
+      # beside the test's logs, which a failure keeps: paging (vm_stat),
+      # the busiest processes (top), and the busiest
       # threads with their priority and policy (ps -M: T timeshare, R
       # realtime), which macOS top cannot show. A stall of the whole
       # host shows there and in no log of the test's own. The test's `long`
@@ -70,25 +70,19 @@ jobs:
         trap 'exit 130' INT
         trap 'exit 143' TERM
         trap finish EXIT
-        if [ "$RUNNER_OS" = macOS ]; then
-          vm_stat 1 2>&1 | perl -MPOSIX -ne \
-            '$| = 1; print strftime("%H:%M:%S ", localtime), $_' \
-            > "$host/vm_stat.log" &
-          top -l 0 -s 1 -o cpu -n 30 -stats pid,command,cpu,state,threads \
-            > "$host/top.log" 2>&1 &
-          while sleep 1; do
-            date +%T
-            # A thread's row omits USER and TT, so %CPU is its second field.
-            ps -A -M | awk 'NR > 1 { print (($1 ~ /^[0-9]+$/) ? $2 : $4) "\t" $0 }' \
-              | sort -rn | head -60 | cut -c1-160
-          done > "$host/threads.log" &
-        else
-          vmstat -t 1 > "$host/vmstat.log" &
-          top -b -d 1 -w 200 -o %CPU 2>&1 \
-            | awk '/^top -/ { n = 0 } n++ < 47' > "$host/top.log" &
-        fi
+        vm_stat 1 2>&1 | perl -MPOSIX -ne \
+          '$| = 1; print strftime("%H:%M:%S ", localtime), $_' \
+          > "$host/vm_stat.log" &
+        top -l 0 -s 1 -o cpu -n 30 -stats pid,command,cpu,state,threads \
+          > "$host/top.log" 2>&1 &
+        while sleep 1; do
+          date +%T
+          # A thread's row omits USER and TT, so %CPU is its second field.
+          ps -A -M | awk 'NR > 1 { print (($1 ~ /^[0-9]+$/) ? $2 : $4) "\t" $0 }' \
+            | sort -rn | head -60 | cut -c1-160
+        done > "$host/threads.log" &
         bazel test //bench/main_processor/simulation:soak_test \
-          --noshow_progress --test_output=all \
+          --noshow_progress --test_output=all --nocache_test_results \
           --test_env=TALOS_SOAK_SECONDS=180 \
           --test_env=TALOS_SOAK_SEED="$SOAK_SEED"
 

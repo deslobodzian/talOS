@@ -1,7 +1,7 @@
 # Automatically reruns failed/cancelled jobs of Continuous Integration or
 # Nightly when every non-passing job (other than the `CI gate` aggregator)
 # failed before acquiring a hosted runner (0 steps, no runner, and the
-# check-run annotation reports "not acquired by Runner"; CI-11). Never retries
+# check-run annotation reports "not acquired by Runner"). Never retries
 # real build/test failures or user/concurrency cancellations, and caps retries
 # at run_attempt < 3.
 #

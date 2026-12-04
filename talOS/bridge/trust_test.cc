@@ -563,7 +563,8 @@ TEST(HardwareNodeTrustTest, RequiresFreshRequestsAfterControllerTransitions) {
 
   // Reboot: new boot id. Without fresh requests nothing merges and nothing is
   // sent; the cached demands are neutralized.
-  ASSERT_TRUE(gateway.Deliver(TrustState(config_id, 12, 1, 2000), 1002000));
+  ASSERT_TRUE(gateway.Deliver(
+      Answering(node, TrustState(config_id, 12, 1, 2000)), 1002000));
   const uint64_t sent_after_reboot = node.commands_sent();
   node.Tick(1003000);
   EXPECT_TRUE(node.is_subsystem_timed_out("drivetrain"));
@@ -631,11 +632,13 @@ TEST(HardwareNodeTrustTest, RequiresFreshRequestsAfterControllerTransitions) {
 }
 
 // A State is accepted only when it is newer than the last one accepted in its
-// gateway boot, or opens a boot the bridge has not seen. A duplicate, a
-// reordered sample (even one carrying an older epoch or enable edge) and a
-// datagram delayed from a boot the gateway has since left are dropped before
-// they reach identity, freshness, the cached requests, /hw/state or the config
-// push. A genuine new boot still recovers.
+// gateway boot, or opens a boot the bridge has not seen with an answer to one
+// of its probes. A duplicate, a reordered sample (even one carrying an older
+// epoch or enable edge) and a datagram delayed from a boot the gateway has
+// since left, even one echoing a probe the bridge just sent (as the left
+// boot's gateway did until it stopped), are dropped before they reach
+// identity, freshness, the cached requests, /hw/state or the config push. A
+// genuine new boot still recovers.
 // REQ-SAFE-11
 TEST(HardwareNodeTrustTest, ReorderedAndRetiredBootStatesChangeNothing) {
   auto cfg = talos::config::ParseRobotConfigString(kTrustToml);
@@ -668,7 +671,8 @@ TEST(HardwareNodeTrustTest, ReorderedAndRetiredBootStatesChangeNothing) {
   // Boot 10 ran for a long time; boot 11 restarts the gateway clock low.
   ASSERT_TRUE(
       gateway.Deliver(TrustState(config_id, 10, 1, 900'000'000), 1000000));
-  ASSERT_TRUE(gateway.Deliver(TrustState(config_id, 11, 2, 1000), 1001000));
+  ASSERT_TRUE(gateway.Deliver(
+      Answering(node, TrustState(config_id, 11, 2, 1000)), 1001000));
   ASSERT_TRUE(gateway.Deliver(TrustState(config_id, 11, 2, 2000), 1002000));
   // Configured, so nothing but a transition pushes the configuration again.
   ConfigAckPayload ack{};
@@ -694,7 +698,9 @@ TEST(HardwareNodeTrustTest, ReorderedAndRetiredBootStatesChangeNothing) {
   State duplicate_new_epoch = TrustState(config_id, 11, 3, 2000);
   State older_disabled = TrustState(config_id, 11, 1, 1500);
   older_disabled.flags = kConfigured;
-  State retired = TrustState(config_id, 10, 1, 900'005'000);
+  const State retired =
+      Answering(node, TrustState(config_id, 10, 1, 900'005'000));
+  ASSERT_NE(retired.clock_probe_time_us, 0u);
   uint64_t now_us = 1003000;
   for (const State& stale : {duplicate_new_epoch, older_disabled, retired}) {
     ASSERT_TRUE(gateway.Deliver(stale, now_us));
@@ -725,18 +731,24 @@ TEST(HardwareNodeTrustTest, ReorderedAndRetiredBootStatesChangeNothing) {
   EXPECT_EQ(node.identity_rejected(), rejected_before + 2);
   EXPECT_DOUBLE_EQ(node.current_command().motors[0].demand, 16.0);
 
-  // A genuine reboot: a boot never seen before is accepted, published, pushes
-  // the configuration and invalidates every cached request.
-  ASSERT_TRUE(gateway.Deliver(TrustState(config_id, 12, 1, 500), 1010000));
+  // A genuine reboot: a boot never seen before, answering a probe sent after
+  // the one boot 11 was entered on (as a gateway started since then does), is
+  // accepted, published, pushes the configuration and invalidates every
+  // cached request.
+  const uint64_t entered_on_us = node.last_probe_send_us();
+  node.Tick(1020000);
+  ASSERT_GT(node.last_probe_send_us(), entered_on_us);
+  ASSERT_TRUE(gateway.Deliver(
+      Answering(node, TrustState(config_id, 12, 1, 500)), 1021000));
   EXPECT_TRUE(state_sub.read());
   EXPECT_EQ(drain_configs(), 1u);
-  node.Tick(1010100);
+  node.Tick(1021100);
   EXPECT_TRUE(node.is_subsystem_timed_out("drivetrain"));
   EXPECT_TRUE(node.is_subsystem_timed_out("intake"));
   EXPECT_EQ(node.current_command().motors[0].mode, Mode::kNeutral);
-  EXPECT_EQ(node.Status(1010100).clock_boot_id(), 12u);
+  EXPECT_EQ(node.Status(1021100).clock_boot_id(), 12u);
   publish(12, 1, 500, 18.0);
-  node.Tick(1010200);
+  node.Tick(1021200);
   EXPECT_FALSE(node.is_subsystem_timed_out("drivetrain"));
   EXPECT_DOUBLE_EQ(node.current_command().motors[0].demand, 18.0);
 }
@@ -785,7 +797,8 @@ TEST(HardwareNodeTrustTest,
   EXPECT_EQ(send(kBootC, 500, 1002000), std::nullopt);
 
   // Boot B: its State is accepted, so its low-uptime packets go through.
-  ASSERT_TRUE(gateway.Deliver(TrustState(config_id, kBootB, 1, 1000), 1003000));
+  ASSERT_TRUE(gateway.Deliver(
+      Answering(node, TrustState(config_id, kBootB, 1, 1000)), 1003000));
   EXPECT_EQ(send(kBootB, 1000, 1004000), kBootB);
   EXPECT_EQ(send(kBootB, 21000, 1005000), kBootB);
   // A's packet, delayed past the reboot, and B's own reordered one: dropped.
@@ -793,6 +806,482 @@ TEST(HardwareNodeTrustTest,
   EXPECT_EQ(send(kBootB, 11000, 1007000), std::nullopt);
   EXPECT_EQ(send(kBootB, 41000, 1008000), kBootB);
   EXPECT_EQ(node.driver_station_packets_received(), 4u);
+}
+
+// The gateway end of the boot-admission cases below: a State stream of one
+// boot every 5 ms, each State echoing the bridge's latest clock probe as a
+// gateway at the bridge's peer address does, and a merged intake demand
+// renewed on every State, so a boot switch shows as a neutral merge.
+struct BootRig {
+  explicit BootRig(const config::RobotConfig& cfg)
+      : cfg{cfg}, bridge{cfg}, config_id{NodeConfigId(cfg)} {
+    Acknowledge(bridge, config_id, now_us - 500);
+  }
+  // Boot `boot` sampled at `sample_us`, received now; false when the node
+  // did not count it received.
+  bool Stream(uint64_t boot, uint64_t sample_us, bool answering = true) {
+    State state = TrustState(config_id, boot, 1, sample_us);
+    if (answering) state = Answering(bridge.node, state);
+    return bridge.gateway.Deliver(state, now_us);
+  }
+  void Request(uint64_t boot, uint64_t observed_us, double demand) {
+    Command request = IntakeRequest(cfg, demand);
+    request.boot_id = boot;
+    request.observed_time_us = observed_us;
+    PublishCommand(intake_pub, request);
+    bridge.node.Tick(now_us);
+  }
+  double Demand() const {
+    return MotorOf(bridge.node.current_command(),
+                   cfg.subsystems.at("intake").motors[0])
+        .demand;
+  }
+  // A Driver Station packet of `boot`, received now; whether it was
+  // forwarded.
+  bool DriverStationPacket(uint64_t boot, uint64_t sample_us) {
+    driver_station::DriverStationData data{};
+    data.boot_id = boot;
+    data.sample_time_us = sample_us;
+    data.mode_since_us = sample_us;
+    data.fms.flags = driver_station::kDsAttached;
+    std::array<uint8_t, driver_station::kMaxEncodedSize> payload{};
+    const auto size = driver_station::Encode(data, payload);
+    EXPECT_GT(size, 0u);
+    bridge.gateway.Receive(protocol::FrameType::kDriverStation, now_us,
+                           std::span<const uint8_t>{payload.data(), size});
+    bridge.node.Tick(now_us);
+    return ds_sub.read().has_value();
+  }
+
+  const config::RobotConfig& cfg;
+  Bridge bridge;
+  const uint64_t config_id;
+  uint64_t now_us = 1'000'000;
+  ipc::Publisher<Packet> intake_pub{RequestTopic("intake")};
+  ipc::Subscriber<Packet> state_sub{kStateTopic};
+  ipc::Subscriber<Packet> ds_sub{kDriverStationTopic};
+};
+
+// One State of an unseen boot, from a host that forged the gateway's address
+// or a second gateway that never received this bridge's probes, does not cut
+// the robot off its live boot: it echoes no probe this bridge sent (here
+// none, then a guessed one), so it is dropped whole and every later State of
+// the live boot is published as before, with no reboot handling (merged
+// demands kept, no configuration push) and no Driver Station packet of the
+// stray boot forwarded.
+// REQ-SAFE-11
+TEST(HardwareNodeTrustTest, OneStrayStateOfAnUnseenBootDoesNotCutOffTheBoot) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  BootRig rig{cfg};
+  HardwareNode& node = rig.bridge.node;
+  uint64_t sample_us = 1000;
+  ASSERT_TRUE(rig.Stream(3, sample_us));
+  rig.Request(3, sample_us, 4.0);
+  ASSERT_DOUBLE_EQ(rig.Demand(), 4.0);
+  (void)rig.bridge.gateway.TakeSent();
+  while (rig.state_sub.read()) {
+  }
+  const uint64_t ignored_before = node.Status(rig.now_us).clock_ignored_count();
+
+  State stray = TrustState(rig.config_id, 99, 1, 7);
+  rig.now_us += 1000;
+  ASSERT_TRUE(rig.bridge.gateway.Deliver(stray, rig.now_us));
+  stray.clock_probe_time_us = node.last_probe_send_us() + 1;  // a guess
+  stray.sample_time_us = 8;
+  rig.now_us += 1000;
+  ASSERT_TRUE(rig.bridge.gateway.Deliver(stray, rig.now_us));
+  EXPECT_FALSE(rig.DriverStationPacket(99, 8));
+  EXPECT_FALSE(rig.state_sub.read().has_value());
+
+  for (int i = 0; i < 200; ++i) {
+    rig.now_us += 5000;
+    sample_us += 5000;
+    ASSERT_TRUE(rig.Stream(3, sample_us, /*answering=*/i % 2 == 0));
+    ASSERT_TRUE(rig.state_sub.read().has_value()) << "State " << i;
+    rig.Request(3, sample_us, 4.0);
+    ASSERT_DOUBLE_EQ(rig.Demand(), 4.0) << "State " << i;
+  }
+  EXPECT_TRUE(rig.DriverStationPacket(3, sample_us));
+  const bridge::BridgeStatus status = node.Status(rig.now_us);
+  EXPECT_EQ(status.clock_boot_id(), 3u);
+  EXPECT_EQ(status.clock_resets_count(), 0u);
+  EXPECT_EQ(status.clock_ignored_count(), ignored_before + 2);
+  EXPECT_FALSE(status.alert_error_link_lost());
+  EXPECT_TRUE(status.configured());
+  EXPECT_EQ(ConfigPushes(rig.bridge.gateway.TakeSent()), 0u);
+}
+
+// Strays of unseen boots during a link outage longer than command_timeout_us
+// (one every 50 ms, each a new boot id, one echoing a probe sent before the
+// outage) do not retire the boot: when it returns, its next State is
+// published at once. A rule that entered an unseen boot once the current one
+// had been silent for the timeout would have retired it here. The strays'
+// episode ends command_timeout_us after the last: an unanswered probe is then
+// replaced after kProbeRetryUs again, not every kProbePeriodUs.
+// REQ-SAFE-11
+TEST(HardwareNodeTrustTest, StraysDuringAnOutageDoNotRetireTheBoot) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  BootRig rig{cfg};
+  HardwareNode& node = rig.bridge.node;
+  uint64_t sample_us = 1000;
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_TRUE(rig.Stream(3, sample_us));
+    rig.now_us += 5000;
+    sample_us += 5000;
+  }
+  const uint64_t old_probe_us = node.last_probe_send_us();
+  ASSERT_NE(old_probe_us, 0u);
+  // 300 ms of silence from boot 3, a stray every 50 ms throughout.
+  uint64_t last_stray_us = 0;
+  for (uint64_t k = 1; k <= 6; ++k) {
+    rig.now_us += 50'000;
+    last_stray_us = rig.now_us;
+    State stray = TrustState(rig.config_id, 100 + k, 1, 10 * k);
+    if (k == 3) stray.clock_probe_time_us = old_probe_us;
+    ASSERT_TRUE(rig.bridge.gateway.Deliver(stray, rig.now_us));
+    EXPECT_EQ(node.clock().boot_id(), 3u) << "stray " << k;
+  }
+  EXPECT_TRUE(node.Status(rig.now_us).alert_error_link_lost());
+  while (rig.state_sub.read()) {
+  }
+  rig.now_us += 5000;
+  sample_us += 305'000;
+  ASSERT_TRUE(rig.Stream(3, sample_us, /*answering=*/false));
+  EXPECT_TRUE(rig.state_sub.read().has_value());
+  EXPECT_FALSE(node.Status(rig.now_us).alert_error_link_lost());
+  EXPECT_EQ(node.Status(rig.now_us).clock_resets_count(), 0u);
+
+  // Boot 3 answers no probe for 500 ms: past the episode, its probes go out
+  // kProbeRetryUs apart.
+  const uint64_t episode_end_us =
+      last_stray_us + cfg.hardware.command_timeout_us;
+  std::vector<uint64_t> retries;
+  for (int i = 0; i < 100; ++i) {
+    rig.now_us += 5000;
+    sample_us += 5000;
+    ASSERT_TRUE(rig.Stream(3, sample_us, /*answering=*/false));
+    for (const uint64_t probe_us : ClockProbes(rig.bridge.gateway.TakeSent())) {
+      if (probe_us >= episode_end_us) retries.push_back(probe_us);
+    }
+  }
+  ASSERT_GE(retries.size(), 3u);
+  for (std::size_t i = 1; i < retries.size(); ++i) {
+    EXPECT_GE(retries[i] - retries[i - 1], 100'000u) << "retry " << i;
+  }
+}
+
+// A real reboot: the new boot's States are dropped until one answers a probe
+// of this bridge's, which it sends within kProbePeriodUs of the first, the
+// old boot having stopped answering. That State is published, pushes the
+// configuration and drops every merged demand; a late datagram of the boot
+// left is dropped even when it echoes a recent probe, and so is its Driver
+// Station packet. Entering the boot ends the unanswered episode, so the probe
+// retry is kProbeRetryUs again at once.
+// REQ-SAFE-11, REQ-SAFE-18
+TEST(HardwareNodeTrustTest, ARebootIsEnteredOnTheFirstStateAnsweringAProbe) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  BootRig rig{cfg};
+  HardwareNode& node = rig.bridge.node;
+  uint64_t sample_us = 900'000'000;
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_TRUE(rig.Stream(3, sample_us));
+    rig.Request(3, sample_us, 4.0);
+    rig.now_us += 5000;
+    sample_us += 5000;
+  }
+  ASSERT_DOUBLE_EQ(rig.Demand(), 4.0);
+  // Boot 3 stops; 250 ms later boot 4, its clock restarted low, sends States
+  // every 5 ms that answer no probe until it has received one.
+  rig.now_us += 250'000;
+  (void)rig.bridge.gateway.TakeSent();
+  while (rig.state_sub.read()) {
+  }
+  const uint64_t first_us = rig.now_us;
+  uint64_t boot4_us = 1000;
+  ASSERT_TRUE(rig.Stream(4, boot4_us, /*answering=*/false));
+  EXPECT_FALSE(rig.state_sub.read().has_value());
+  EXPECT_EQ(node.clock().boot_id(), 3u);
+  EXPECT_EQ(ConfigPushes(rig.bridge.gateway.TakeSent()), 0u);
+  // The bridge probes within kProbePeriodUs; boot 4 answers on its next State.
+  const uint64_t probe_before = node.last_probe_send_us();
+  while (node.last_probe_send_us() == probe_before) {
+    rig.now_us += 1000;
+    ASSERT_LE(rig.now_us - first_us, 20'000u + 1000u) << "no probe";
+    if ((rig.now_us - first_us) % 5000 == 0) {
+      boot4_us += 5000;
+      ASSERT_TRUE(rig.Stream(4, boot4_us, /*answering=*/false));
+    } else {
+      node.Tick(rig.now_us);
+    }
+  }
+  rig.now_us += 1000;
+  boot4_us += 5000;
+  ASSERT_TRUE(rig.Stream(4, boot4_us));
+  EXPECT_TRUE(rig.state_sub.read().has_value());
+  EXPECT_EQ(node.clock().boot_id(), 4u);
+  EXPECT_EQ(ConfigPushes(rig.bridge.gateway.TakeSent()), 1u);
+  EXPECT_EQ(rig.Demand(), 0.0);
+  EXPECT_TRUE(rig.DriverStationPacket(4, boot4_us));
+
+  // Boot 3's late datagrams: dropped, whatever probe they echo.
+  State late = Answering(node, TrustState(rig.config_id, 3, 1, sample_us));
+  rig.now_us += 1000;
+  ASSERT_TRUE(rig.bridge.gateway.Deliver(late, rig.now_us));
+  EXPECT_FALSE(rig.state_sub.read().has_value());
+  EXPECT_EQ(node.clock().boot_id(), 4u);
+  EXPECT_FALSE(rig.DriverStationPacket(3, sample_us));
+  rig.Request(4, boot4_us, 5.0);
+  EXPECT_DOUBLE_EQ(rig.Demand(), 5.0);
+
+  // Entered, boot 4 ends the unanswered episode: when it then answers no
+  // probe, one is replaced after kProbeRetryUs, not kProbePeriodUs.
+  (void)rig.bridge.gateway.TakeSent();
+  std::vector<uint64_t> probes;
+  for (int i = 0; i < 40; ++i) {
+    rig.now_us += 5000;
+    boot4_us += 5000;
+    ASSERT_TRUE(rig.Stream(4, boot4_us, /*answering=*/false));
+    for (const uint64_t probe_us : ClockProbes(rig.bridge.gateway.TakeSent())) {
+      probes.push_back(probe_us);
+    }
+  }
+  ASSERT_GE(probes.size(), 2u);
+  EXPECT_GE(probes[1] - probes[0], 100'000u);
+}
+
+// An unseen boot's State answers a probe only while that probe was sent less
+// than command_timeout_us before the State arrived: echoing one sent exactly
+// the timeout earlier, it is dropped and the live boot kept; echoing the next
+// probe 1 us inside the timeout, it enters its boot, though that probe is no
+// longer the latest the bridge sent (a newer one may be in flight when the
+// echo of an older one returns).
+// REQ-SAFE-11
+TEST(HardwareNodeTrustTest, AnEchoAnswersOnlyWhileItsProbeIsInsideTheTimeout) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  BootRig rig{cfg};
+  HardwareNode& node = rig.bridge.node;
+  const uint64_t timeout_us = cfg.hardware.command_timeout_us;
+  uint64_t sample_us = 1000;
+  (void)rig.bridge.gateway.TakeSent();
+  for (int i = 0; i < 80; ++i) {
+    ASSERT_TRUE(rig.Stream(3, sample_us));
+    rig.now_us += 5000;
+    sample_us += 5000;
+  }
+  const std::vector<uint64_t> probes =
+      ClockProbes(rig.bridge.gateway.TakeSent());
+  // The oldest probe sent within the timeout of now, and the one after it;
+  // a later one follows both.
+  std::size_t first = 0;
+  while (first < probes.size() && probes[first] + timeout_us < rig.now_us) {
+    ++first;
+  }
+  ASSERT_LT(first + 2, probes.size());
+  const uint64_t old_probe_us = probes[first];
+  const uint64_t next_probe_us = probes[first + 1];
+  while (rig.state_sub.read()) {
+  }
+  const uint64_t ignored_before = node.Status(rig.now_us).clock_ignored_count();
+
+  State reboot = TrustState(rig.config_id, 4, 1, 1000);
+  reboot.clock_probe_time_us = old_probe_us;
+  rig.now_us = old_probe_us + timeout_us;
+  ASSERT_TRUE(rig.bridge.gateway.Deliver(reboot, rig.now_us));
+  EXPECT_FALSE(rig.state_sub.read().has_value());
+  EXPECT_EQ(node.clock().boot_id(), 3u);
+  EXPECT_EQ(node.Status(rig.now_us).clock_ignored_count(), ignored_before + 1);
+
+  reboot.clock_probe_time_us = next_probe_us;
+  reboot.sample_time_us += 5000;
+  rig.now_us = next_probe_us + timeout_us - 1;
+  ASSERT_NE(node.last_probe_send_us(), next_probe_us);
+  ASSERT_TRUE(rig.bridge.gateway.Deliver(reboot, rig.now_us));
+  EXPECT_TRUE(rig.state_sub.read().has_value());
+  EXPECT_EQ(node.clock().boot_id(), 4u);
+  EXPECT_EQ(node.Status(rig.now_us).clock_resets_count(), 1u);
+}
+
+// An unseen boot's echo answers only when it is newer than the probe that
+// entered the current boot: after boot 5 enters on probe p2, a delayed State
+// of boot 4 echoing the older p1, and one of boot 6 echoing p2 itself, are
+// dropped though both probes are inside the timeout, so a gateway that died
+// before the live one started cannot retire it; boot 6 echoing p3 enters.
+// REQ-SAFE-11
+TEST(HardwareNodeTrustTest,
+     AnEchoNoNewerThanTheOneThatEnteredTheBootIsRefused) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  BootRig rig{cfg};
+  HardwareNode& node = rig.bridge.node;
+  uint64_t sample_us = 1000;
+  (void)rig.bridge.gateway.TakeSent();
+  for (int i = 0; i < 20; ++i) {
+    ASSERT_TRUE(rig.Stream(3, sample_us));
+    rig.now_us += 5000;
+    sample_us += 5000;
+  }
+  const std::vector<uint64_t> probes =
+      ClockProbes(rig.bridge.gateway.TakeSent());
+  ASSERT_GE(probes.size(), 3u);
+  const uint64_t p1 = probes[probes.size() - 3];
+  const uint64_t p2 = probes[probes.size() - 2];
+  const uint64_t p3 = probes[probes.size() - 1];
+  ASSERT_LT(rig.now_us + 2000 - p1, cfg.hardware.command_timeout_us);
+  while (rig.state_sub.read()) {
+  }
+  const auto deliver = [&](uint64_t boot, uint64_t echo_us) {
+    State state = TrustState(rig.config_id, boot, 1, 1000);
+    state.clock_probe_time_us = echo_us;
+    rig.now_us += 1000;
+    EXPECT_TRUE(rig.bridge.gateway.Deliver(state, rig.now_us));
+    return rig.state_sub.read().has_value();
+  };
+
+  EXPECT_TRUE(deliver(5, p2));
+  EXPECT_EQ(node.clock().boot_id(), 5u);
+  EXPECT_FALSE(deliver(4, p1)) << "an older echo entered boot 4";
+  EXPECT_EQ(node.clock().boot_id(), 5u);
+  EXPECT_FALSE(deliver(6, p2)) << "the echo that entered boot 5 entered 6";
+  EXPECT_EQ(node.clock().boot_id(), 5u);
+  EXPECT_TRUE(deliver(6, p3));
+  EXPECT_EQ(node.clock().boot_id(), 6u);
+}
+
+// Even for the very first boot a bridge enters (last_boot_id_ == 0), if that
+// boot's first accepted State echoed one of this bridge's recent probes p1,
+// an unseen boot replaying p1 cannot retire it; only a newer probe p2 can.
+// Conversely, an unvalidated/bogus echo on boot 1's first State (which does
+// not match any recent probe) must not lock out future reboots.
+// REQ-SAFE-11
+TEST(HardwareNodeTrustTest,
+     FirstBootEchoingRecentProbeCannotBeRetiredByReplayingIt) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  {
+    BootRig rig{cfg};
+    HardwareNode& node = rig.bridge.node;
+    // BootRig's constructor already ticked at now_us - 500, sending probe p1
+    // before any gateway State arrived.
+    const uint64_t p1 = node.last_probe_send_us();
+    ASSERT_NE(p1, 0u);
+
+    State boot1 = TrustState(rig.config_id, 1, 1, 1000);
+    boot1.clock_probe_time_us = p1;
+    rig.now_us += 1000;
+    ASSERT_TRUE(rig.bridge.gateway.Deliver(boot1, rig.now_us));
+    ASSERT_TRUE(rig.state_sub.read().has_value());
+    ASSERT_EQ(node.clock().boot_id(), 1u);
+
+    // Replaying p1 under an unseen boot_id must be rejected.
+    State stray = TrustState(rig.config_id, 2, 1, 1000);
+    stray.clock_probe_time_us = p1;
+    rig.now_us += 1000;
+    ASSERT_TRUE(rig.bridge.gateway.Deliver(stray, rig.now_us));
+    EXPECT_FALSE(rig.state_sub.read().has_value());
+    EXPECT_EQ(node.clock().boot_id(), 1u);
+
+    // A newer probe sent after boot 1 allows a real reboot to enter.
+    rig.now_us += 25'000;
+    node.Tick(rig.now_us);
+    const uint64_t p2 = node.last_probe_send_us();
+    ASSERT_GT(p2, p1);
+    State reboot = TrustState(rig.config_id, 2, 1, 2000);
+    reboot.clock_probe_time_us = p2;
+    rig.now_us += 1000;
+    ASSERT_TRUE(rig.bridge.gateway.Deliver(reboot, rig.now_us));
+    EXPECT_TRUE(rig.state_sub.read().has_value());
+    EXPECT_EQ(node.clock().boot_id(), 2u);
+  }
+  {
+    BootRig rig{cfg};
+    HardwareNode& node = rig.bridge.node;
+    State bogus_boot1 = TrustState(rig.config_id, 1, 1, 1000);
+    bogus_boot1.clock_probe_time_us = UINT64_MAX;
+    rig.now_us += 1000;
+    ASSERT_TRUE(rig.bridge.gateway.Deliver(bogus_boot1, rig.now_us));
+    ASSERT_TRUE(rig.state_sub.read().has_value());
+    ASSERT_EQ(node.clock().boot_id(), 1u);
+
+    rig.now_us += 120'000;
+    node.Tick(rig.now_us);
+    const uint64_t p_valid = node.last_probe_send_us();
+    ASSERT_NE(p_valid, 0u);
+    State reboot = TrustState(rig.config_id, 2, 1, 2000);
+    reboot.clock_probe_time_us = p_valid;
+    rig.now_us += 1000;
+    ASSERT_TRUE(rig.bridge.gateway.Deliver(reboot, rig.now_us));
+    EXPECT_TRUE(rig.state_sub.read().has_value());
+    EXPECT_EQ(node.clock().boot_id(), 2u);
+  }
+}
+
+// Probes lost on their way to the gateway while its States still arrive
+// (loss in one direction only): a rebooted gateway, which has received no
+// probe, answers none, so its boot is not entered and nothing of it is
+// published however long that lasts, while the bridge keeps a probe going
+// out every kProbePeriodUs. Once probes get through, the gateway echoes the
+// first it drains on its next tick (as hardware::Endpoint does), and the
+// boot is entered within kProbePeriodUs plus two gateway ticks of that.
+// REQ-SAFE-11
+TEST(HardwareNodeTrustTest, ARebootWhoseProbesAreLostIsEnteredOnceOneArrives) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  BootRig rig{cfg};
+  HardwareNode& node = rig.bridge.node;
+  constexpr uint64_t kGatewayPeriodUs = 5000;
+  uint64_t sample_us = 900'000'000;
+  for (int i = 0; i < 20; ++i) {
+    ASSERT_TRUE(rig.Stream(3, sample_us));
+    rig.now_us += kGatewayPeriodUs;
+    sample_us += kGatewayPeriodUs;
+  }
+  while (rig.state_sub.read()) {
+  }
+  (void)rig.bridge.gateway.TakeSent();
+
+  // Boot 4 ticks every 5 ms, the bridge every 1 ms. Its State echoes the
+  // probe it drained on an earlier tick (0: none yet), and it drains the
+  // probes sent since its last tick only while `probes_arrive`.
+  uint64_t boot4_us = 1000;
+  uint64_t drained_probe_us = 0;
+  std::vector<uint64_t> probes_sent;
+  const auto run_until = [&](uint64_t until_us, bool probes_arrive) {
+    for (; rig.now_us < until_us; rig.now_us += 1000) {
+      if (rig.now_us % kGatewayPeriodUs != 0) {
+        node.Tick(rig.now_us);
+        continue;
+      }
+      State state = TrustState(rig.config_id, 4, 1, boot4_us);
+      state.clock_probe_time_us = drained_probe_us;
+      boot4_us += kGatewayPeriodUs;
+      for (const uint64_t probe_us :
+           ClockProbes(rig.bridge.gateway.TakeSent())) {
+        probes_sent.push_back(probe_us);
+        if (probes_arrive) drained_probe_us = probe_us;
+      }
+      ASSERT_TRUE(rig.bridge.gateway.Deliver(state, rig.now_us));
+      if (node.clock().boot_id() == 4) return;
+    }
+  };
+  const uint64_t lossy_from_us = rig.now_us;
+  run_until(lossy_from_us + 2'000'000, /*probes_arrive=*/false);
+  for (const uint64_t probe_us : ClockProbes(rig.bridge.gateway.TakeSent())) {
+    probes_sent.push_back(probe_us);  // lost too
+  }
+  EXPECT_EQ(node.clock().boot_id(), 3u);
+  EXPECT_FALSE(rig.state_sub.read().has_value());
+  // A probe every kProbePeriodUs (plus the 1 ms tick) to the end.
+  ASSERT_GE(probes_sent.size(), 2u);
+  for (std::size_t i = 1; i < probes_sent.size(); ++i) {
+    EXPECT_LE(probes_sent[i] - probes_sent[i - 1], 20'000u + 1000u)
+        << "probe " << i << " at " << probes_sent[i] - lossy_from_us;
+  }
+  // The last tick ran 1 ms ago.
+  EXPECT_LE(rig.now_us - probes_sent.back(), 20'000u + 2000u);
+
+  const uint64_t healed_us = rig.now_us;
+  run_until(healed_us + 200'000, /*probes_arrive=*/true);
+  ASSERT_EQ(node.clock().boot_id(), 4u);
+  EXPECT_TRUE(rig.state_sub.read().has_value());
+  // The bridge's 1 ms tick adds up to one step.
+  EXPECT_LE(rig.now_us - healed_us, 20'000u + (2 * kGatewayPeriodUs) + 1000u);
 }
 
 // A timed-out subsystem neutralizes exactly its own motors, digital outputs
@@ -1236,6 +1725,7 @@ TEST(HardwareNodeTrustTest, NotReadyIdentityChangeSendsAtOnce) {
       // Keep epoch and sample_time_us unchanged so only boot_id differs.
       next_state.boot_id = 12;
       next_state.sample_time_us = 1'000;
+      next_state = Answering(node, next_state);
       ASSERT_TRUE(gateway.Deliver(next_state, kStartUs + 4'000));
     } else {
       // Gateway briefly reports a foreign config_id, then returns to ours
@@ -1475,7 +1965,7 @@ TEST(HardwareNodeTrustTest, TheHeartbeatIsAFifthOfTheTimeoutAtMost20Ms) {
 // request, which must keep dropping their demands; /hw/status must not
 // report it as an owner timeout. Seen: a timed_out_mask bit for one status
 // at the disabled-to-enabled edge in 3 to 5 of 10 sim runs, which Studio's
-// link-timeout-mask detector warns on (TODO.md RT-12). An owner that does go
+// link-timeout-mask detector warns on (REQ-OPS-20). An owner that does go
 // silent sets its bit one microsecond past its owner timeout, clears it with
 // its next accepted request, and counts one owner-timeout episode however
 // many ticks pass in it.
@@ -1701,7 +2191,15 @@ TEST(HardwareNodeTrustTest,
   // owner timeout (boot 12 keeps publishing States every 5 ms throughout).
   State boot12 = TrustState(config_id, 12, 1, 500);
   now_us += 1000;
+  // Boot 12 answers the probe the bridge sends once it hears an unanswered
+  // boot (every kProbePeriodUs while it does).
   ASSERT_TRUE(rig.gateway.Deliver(boot12, now_us));
+  EXPECT_EQ(node.clock().boot_id(), 11u);
+  now_us += 20'000;
+  node.Tick(now_us);
+  boot12.sample_time_us += 20'000;
+  ASSERT_TRUE(rig.gateway.Deliver(Answering(node, boot12), now_us));
+  ASSERT_EQ(node.clock().boot_id(), 12u);
   EXPECT_TRUE(node.Status(now_us).alert_error_not_configured());
   EXPECT_EQ(TimedOutMask(node, now_us), 0u);
   const uint64_t reready_us = now_us + (2 * owner_timeout_us);
@@ -2225,7 +2723,7 @@ TEST(HardwareNodeTrustTest, DropsDriverStationPacketsBeforeStateAndDuplicates) {
   EXPECT_EQ(node.driver_station_packets_received(), 3u);
 }
 
-// Guards RT-12: when the gateway link goes stale (state_age_us >=
+// Guards REQ-OPS-20: when the gateway link goes stale (state_age_us >=
 // command_timeout_us), timed_out_mask and alert_warning_owner_timed_out must
 // not raise (link_lost explains the outage), and when fresh States of the same
 // boot return, owner silence restarts from the return so owners get a full
@@ -2368,7 +2866,8 @@ TEST(HardwareNodeTrustTest,
            "disable to accept the new configuration", now_us);
   ASSERT_TRUE(node.Status(now_us).alert_error_config_refused_enabled());
   now_us += 1000;
-  ASSERT_TRUE(gateway.Deliver(TrustState(config_id + 1, 12, 1, 1000), now_us));
+  ASSERT_TRUE(gateway.Deliver(
+      Answering(node, TrustState(config_id + 1, 12, 1, 1000)), now_us));
   EXPECT_FALSE(node.Status(now_us).alert_error_config_refused_enabled());
 
   // 5. Re-raise on boot 12, then kOk clears it; hardware_fault does not raise
@@ -2405,13 +2904,13 @@ TEST(HardwareNodeTrustTest,
   EXPECT_EQ(Alerts(node.Status(now_us)), Names{});
 }
 
-// Guards RT-12 item (a) (REQ-OPS-20): at a fresh enable edge (epoch bump,
-// before any request is accepted from a subsystem in the new epoch), an
-// in-flight all-neutral request carrying the earlier nonzero epoch is still
-// refused (never merges or refreshes silence), but does not increment
-// identity_rejected_count. Any driving output, wrong device ownership, or
-// stale-epoch neutral arriving after a new-epoch request was already accepted
-// still increments identity_rejected_count.
+// Guards REQ-OPS-20: at a fresh enable edge (epoch bump, before any request is
+// accepted from a subsystem in the new epoch), an in-flight all-neutral request
+// carrying the earlier nonzero epoch is still refused (never merges or
+// refreshes silence), but does not increment identity_rejected_count. Any
+// driving output, wrong device ownership, or stale-epoch neutral arriving after
+// a new-epoch request was already accepted still increments
+// identity_rejected_count.
 TEST(
     HardwareNodeTrustTest,
     SupersededNeutralAtEnableEdgeIsRefusedWithoutIncrementingIdentityRejected) {
@@ -2815,8 +3314,9 @@ TEST(HardwareNodeTrustTest, ConfigAckBeforeFirstStateSuppressesRedundantPush) {
     EXPECT_TRUE(rig.node.is_configured());
     EXPECT_EQ(ConfigPushes(rig.gateway.TakeSent()), 0u);
 
-    ASSERT_TRUE(rig.gateway.Deliver(TrustState(config_id, 12, 1, 1'000),
-                                    kStartUs + 1'000));
+    ASSERT_TRUE(rig.gateway.Deliver(
+        Answering(rig.node, TrustState(config_id, 12, 1, 1'000)),
+        kStartUs + 1'000));
     EXPECT_FALSE(rig.node.is_configured());
     EXPECT_EQ(ConfigPushes(rig.gateway.TakeSent()), 1u);
   }

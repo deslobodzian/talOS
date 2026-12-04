@@ -203,6 +203,11 @@ inline std::vector<uint8_t> SerializeConfig(const Config& c) {
   return buf;
 }
 
+// Six legacy bool flags (commissioned, motor inverted/brake/continuous_wrap/
+// soft_limits, sensor inverted) intentionally decode leniently as (byte == 1)
+// (bytes other than 1 read false) rather than rejecting > 1 like newer flags
+// (oppose_master, foc), preserving protocol::kProtocolVersion compatibility
+// (docs/DATA_FLOW.md).
 inline bool DeserializeConfig(std::span<const uint8_t> bytes,
                               Config& out) noexcept {
   Config c{};
@@ -757,6 +762,9 @@ inline std::size_t EncodeConfigAck(const ConfigAckPayload& ack,
   return sizeof(ConfigAckPayload);
 }
 
+// Intentionally lenient: accepts any uint8_t status byte without rejecting
+// unknown enum values, preserving protocol::kProtocolVersion compatibility
+// (docs/DATA_FLOW.md).
 inline bool DecodeConfigAck(std::span<const uint8_t> in,
                             ConfigAckPayload& out) {
   if (in.size() != sizeof(ConfigAckPayload)) return false;

@@ -12,8 +12,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -300,6 +303,8 @@ node = "//talOS/launcher:replay_sampler"
 [subsystems.replay_graph_reader]
 node = "//talOS/launcher:replay_graph_reader"
 )";
+    static_assert(kBridgeStopTimeout < std::chrono::seconds{1},
+                  "the slow stub must outlast the bridge stop deadline");
     introspect::Description hardware;
     hardware.name = "hardware_node";
     hardware.target = "//talOS/bridge:hardware_node";
@@ -315,9 +320,12 @@ node = "//talOS/launcher:replay_graph_reader"
            << "done\n"
            // Alive until the session ends: an exited stub restarts, and the
            // end's SIGINT landing before the restart's trap ends it by the
-           // signal rather than the exit 0 its handler gives.
-           << "trap 'exit 0' INT TERM\n"
-           << "while :; do sleep 0.05; done\n";
+           // signal rather than the exit 0 its handler gives. Sleeps past
+           // kBridgeStopTimeout on stop to prove the recording verdict does
+           // not depend on how soon the stub acts on its stop signal.
+           << "trap 'sleep 1; exit 0' INT TERM\n"
+           << "while :; do sleep 86400 </dev/null >/dev/null 2>&1 & "
+              "_sleep_pid=$!; wait $_sleep_pid; done\n";
     talos::launcher::testing::WriteWarmStub(stub, script.str(), 0700);
   }
 
@@ -352,7 +360,7 @@ node = "//talOS/launcher:replay_graph_reader"
   // The recorded session, shared by the suite: recorded by the first test
   // that needs it and read by each. A test that changes a session changes a
   // copy of it (CopyOfSession). Recording it once per test only repeated
-  // its 2 s.
+  // its startup and readings.
   void Record() {
     if (!recorded_) {
       std::filesystem::remove_all(session_dir_);
@@ -360,8 +368,67 @@ node = "//talOS/launcher:replay_graph_reader"
       options.config_path = record_config_;
       options.output_dir =
           std::filesystem::path{session_dir_}.parent_path().string();
-      options.duration_s = 2;
-      recorded_ = Launcher{options}.Run();
+      // Hold the supervision clock at one instant and stop once every
+      // recorded node has published what the suite asserts, so neither a slow
+      // host nor a slow hardware_node stub can trigger a stop deadline.
+      options.heartbeat_startup_grace_ms = 60000;
+      options.supervision_clock = [] {
+        return SupervisionTime{std::chrono::hours{1}};
+      };
+      int status = -1;
+      std::atomic<bool> ended{false};
+      std::jthread session{[&] {
+        status = Launcher{options}.Run();
+        ended = true;
+      }};
+      std::optional<introspect::RegistryReader> registry;
+      std::optional<std::uint64_t> sampler_done_dispatches;
+      const auto source_events = [](const introspect::NodeSnapshot& node,
+                                    std::string_view topic) -> std::uint64_t {
+        for (const auto& src : node.sources) {
+          if (src.kind == event::SourceKind::SENDER && src.name == topic) {
+            return src.events;
+          }
+        }
+        return 0;
+      };
+      while (!ended.load(std::memory_order_acquire)) {
+        if (!registry) registry = introspect::RegistryReader::open();
+        if (registry) {
+          std::uint64_t source_sent = 0;
+          std::uint64_t sampler_sent = 0;
+          std::uint64_t sampler_dispatches = 0;
+          std::uint64_t graph_reader_sent = 0;
+          for (const auto& node : registry->nodes()) {
+            if (node.session_id != 1 || !node.alive) continue;
+            if (node.name == "replay_source") {
+              source_sent = source_events(node, "/replay_source/state");
+            } else if (node.name == "replay_sampler") {
+              sampler_sent = source_events(node, "/replay_sampler/state");
+              sampler_dispatches = node.dispatch_count;
+            } else if (node.name == "replay_graph_reader") {
+              graph_reader_sent =
+                  source_events(node, "/replay_graph_reader/state");
+            }
+          }
+          if (source_sent >= kReadings && sampler_sent >= 1 &&
+              graph_reader_sent >= 1 &&
+              std::filesystem::exists(session_dir_ +
+                                      "/replay_graph_reader.record")) {
+            if (!sampler_done_dispatches) {
+              sampler_done_dispatches = sampler_dispatches;
+            } else if (sampler_dispatches >= *sampler_done_dispatches + 2) {
+              break;
+            }
+          }
+        }
+        std::this_thread::yield();
+      }
+      if (!ended.load(std::memory_order_acquire)) {
+        ::kill(::getpid(), SIGTERM);
+      }
+      session.join();
+      recorded_ = status;
     }
     ASSERT_EQ(*recorded_, 0);
   }

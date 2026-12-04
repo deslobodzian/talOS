@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -2942,6 +2943,289 @@ can_id = 12
   EXPECT_NE(alpha.first.hardware_index(), beta.second.hardware_index());
   EXPECT_NE(beta.second.hardware_index(), beta.third.hardware_index());
   EXPECT_NE(alpha.first.hardware_index(), beta.third.hardware_index());
+}
+
+// --- HardwareLink::output_interruptions ------------------------------------
+
+// One motor and nothing else, so a flushed request is a whole command the
+// gateway takes as it is (no digital or PWM outputs for a bridge to merge).
+// Owner timeout max(2 x 5 ms, 100 ms / 2) = 50 ms.
+constexpr const char* kOneMotorToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.mech.motors.a]
+can_id = 1
+)";
+constexpr Duration kOwnerTimeout = 50ms;
+
+// Drives motor a on every tick and keeps what each update() read.
+struct Interrupted {
+  explicit Interrupted(Node& n)
+      : node{n}, a{n, "a"}, link{n.extension<HardwareLink>()} {
+    AllowUntargetedOutputs(n);
+  }
+  void update() {
+    a.set_duty_cycle(0.5);
+    reads.push_back({node.now(), link.output_interruptions()});
+  }
+  struct Read {
+    Time at;
+    std::uint64_t count;
+  };
+  Node& node;
+  Motor a;
+  HardwareLink& link;
+  std::vector<Read> reads;
+};
+
+// No state, so no request: 0. Then a steady enabled run, a state every
+// period, changes nothing. Mutation: counting each accepted state (or each
+// tick) instead of an interruption fails the second half.
+// REQ-SAFE-18
+TEST(Devices, OutputInterruptionsStayZeroWithoutAnInterruption) {
+  auto sim = Sim::FromToml(kOneMotorToml);
+  auto& mech = sim.add<Interrupted>("mech");
+  sim.step(50ms);
+  EXPECT_EQ(Sent(sim), 0u);
+  ASSERT_FALSE(mech.reads.empty());
+  EXPECT_EQ(mech.reads.back().count, 0u);
+
+  SimHardware hw{sim};
+  hw.enable();
+  sim.step(500ms);
+  EXPECT_EQ(hw.applied_motor("mech", "a").mode, Mode::kDutyCycle);
+  for (const Interrupted::Read& read : mech.reads) {
+    ASSERT_EQ(read.count, 0u) << "at " << read.at.nanos() << " ns";
+  }
+  EXPECT_EQ(mech.link.output_interruptions(), 0u);
+}
+
+// A request gap of exactly the owner timeout keeps the demand at the bridge
+// (MergeOwner::Expire is strict), so it is not counted; 1 us more counts
+// once, in the update() whose request ends the gap. Mutation: >= for > fails
+// the first row; dropping the gap term fails the second.
+// REQ-SAFE-15
+TEST(Devices, OutputInterruptionsCountARequestGapPastTheOwnerTimeout) {
+  for (const auto& [gap, counted] :
+       {std::pair{Duration{kOwnerTimeout}, false},
+        std::pair{Duration{kOwnerTimeout + 1us}, true}}) {
+    SCOPED_TRACE(::testing::Message() << "gap " << gap.count() << " ns");
+    auto sim = Sim::FromToml(kOneMotorToml);
+    auto& mech = sim.add<Interrupted>("mech");
+    SimHardware hw{sim};
+    hw.enable();
+    sim.step(100ms);
+    ASSERT_EQ(mech.link.output_interruptions(), 0u);
+    const Time last = mech.reads.back().at;
+    ASSERT_EQ(last, sim.now());  // the update() at this instant has run
+    sim.pause("mech", gap);
+    sim.step(gap + 1ms);
+    const auto after = std::find_if(
+        mech.reads.begin(), mech.reads.end(),
+        [&](const Interrupted::Read& read) { return read.at > last; });
+    ASSERT_NE(after, mech.reads.end());
+    ASSERT_EQ(after->at - last, gap);
+    EXPECT_EQ(after->count, counted ? 1u : 0u);
+    EXPECT_EQ(mech.link.output_interruptions(), counted ? 1u : 0u);
+  }
+}
+
+// The bridge sends the outputs neutral once a silent owner's last request is
+// more than 50 ms old; the update() that builds the first request after the
+// gap, which drives again, reads the count advanced. Mutation: counting
+// only at the flush (no pending pair) fails it.
+// REQ-SAFE-15
+TEST(Devices, OutputInterruptionsAdvanceBeforeTheRequestThatDrivesAfterIt) {
+  auto sim = Sim::FromToml(kOneMotorToml);
+  auto& mech = sim.add<Interrupted>("mech");
+  SimHardware hw{sim};
+  hw.enable();
+  sim.step(100ms);
+  ASSERT_EQ(hw.applied_motor("mech", "a").mode, Mode::kDutyCycle);
+  ASSERT_EQ(mech.reads.back().at, sim.now());
+  const std::size_t before = mech.reads.size();
+  sim.pause("mech", 60ms);
+  sim.step(55ms);
+  ASSERT_EQ(mech.reads.size(), before);  // still paused
+  EXPECT_EQ(hw.applied_motor("mech", "a").mode, Mode::kNeutral);
+  sim.step(5ms);  // resumes: its update() runs, and its request drives
+  ASSERT_EQ(mech.reads.size(), before + 1);
+  EXPECT_EQ(hw.applied_motor("mech", "a").mode, Mode::kDutyCycle);
+  EXPECT_EQ(mech.reads.back().count, 1u);
+}
+
+// Records what the gateway applies to motor a, so a test can tell the first
+// command that drives it from one held neutral.
+class RecordingBackend final : public hardware::Backend {
+ public:
+  explicit RecordingBackend(const hardware::State& read) : read_{read} {}
+  bool Configure(const hardware::Config& /*config*/) override { return true; }
+  bool Read(hardware::State& state) override {
+    state.motors = read_.motors;
+    return true;
+  }
+  bool Apply(std::span<const hardware::MotorRequest> requests) override {
+    applied = requests.empty() ? Mode::kNeutral : requests[0].mode;
+    return true;
+  }
+  std::span<const std::uint16_t> ApplyFailedDevices() const override {
+    return {};
+  }
+  void Neutral() override { applied = Mode::kNeutral; }
+
+  Mode applied = Mode::kNeutral;
+
+ private:
+  hardware::State read_;
+};
+
+// A real hardware::Gateway in the bridge's place for the node's one motor.
+// Each Period() steps the sim one period (the node's update() at its end
+// runs on the State published before), then ticks the gateway, offers it
+// the request that update() sent (after the tick, as the RoboRIO's endpoint
+// does) and publishes the gateway's State. Its clock is the sim's plus 1 s.
+class GatewayLoop {
+ public:
+  GatewayLoop(Sim& sim, const hardware::Config& config)
+      : sim_{sim}, config_{config}, backend_{ValidFeedback()} {
+    gateway_.emplace(config_, backend_, boot_id_);
+  }
+
+  // A RoboRIO reboot: a new gateway, a new boot id, epoch 1 again.
+  void Reboot() { gateway_.emplace(config_, backend_, ++boot_id_); }
+
+  // One gateway period. Returns whether the gateway accepted the request
+  // the node's update() just sent and it drove motor a. `deliver` false
+  // loses the State, as over a link outage.
+  bool Period(bool enabled, bool deliver = true) {
+    sim_.step(5ms);
+    const auto now_us =
+        static_cast<std::uint64_t>(sim_.now().nanos() / 1000) + 1'000'000;
+    gateway_->Tick(now_us, enabled);
+    bool drove = false;
+    const std::uint64_t sent = Sent(sim_);
+    for (; cursor_ < sent; ++cursor_) {
+      Packet packet{};
+      detail::SimAccess::read_raw(sim_, kRequestTopic, sizeof packet, cursor_,
+                                  &packet);
+      hardware::Command command{};
+      if (!hardware::Decode(packet.bytes(), command)) continue;
+      drove = gateway_->Accept(command, ++sequence_, now_us) &&
+              backend_.applied != Mode::kNeutral;
+    }
+    if (deliver) {
+      Packet packet{};
+      packet.size = static_cast<std::uint32_t>(
+          hardware::Encode(gateway_->snapshot(), packet.data));
+      sim_.publish(hardware::kStateTopic, packet);
+    }
+    return drove;
+  }
+
+  std::uint64_t epoch() const { return gateway_->snapshot().epoch; }
+
+ private:
+  static hardware::State ValidFeedback() {
+    hardware::State read{};
+    read.motors[0].id = 1;
+    read.motors[0].valid = true;
+    return read;
+  }
+
+  Sim& sim_;
+  hardware::Config config_;
+  RecordingBackend backend_;
+  std::uint64_t boot_id_ = 1;
+  std::optional<hardware::Gateway> gateway_;
+  std::uint64_t cursor_ = 0;
+  std::uint64_t sequence_ = 0;
+};
+
+// Against the real gateway: a reboot into the same epoch number (only the
+// boot differs), a disabled spell (its disable and its enable each start an
+// epoch) and a reboot into another epoch number (both differ: still once)
+// each advance the count, by what the contract says, in the update() whose
+// request is the first the gateway lets drive again. Mutations: comparing
+// the epoch alone misses the first reboot; adding a boot term to an epoch
+// term counts the second reboot twice; counting only at the flush is one
+// update() late.
+// REQ-SAFE-18
+TEST(Devices, OutputInterruptionsCountEachGatewayEpochAndBootOnce) {
+  auto sim = Sim::FromToml(kOneMotorToml);
+  auto& mech = sim.add<Interrupted>("mech");
+  ASSERT_TRUE(mech.link.config().hardware.commissioned);
+  GatewayLoop gateway{sim, mech.link.config().hardware};
+  for (int i = 0; i < 10; ++i) gateway.Period(true);
+  ASSERT_TRUE(gateway.Period(true));
+  ASSERT_EQ(mech.reads.back().count, 0u);
+
+  // Runs the loop until the gateway lets a request drive; returns the count
+  // the update() that sent it read.
+  const auto first_drive = [&] {
+    for (int i = 0; i < 10; ++i) {
+      if (gateway.Period(true)) return mech.reads.back().count;
+    }
+    ADD_FAILURE() << "no request drove";
+    return std::uint64_t{0};
+  };
+  const auto drives_steadily = [&](std::uint64_t count) {
+    for (int i = 0; i < 10; ++i) ASSERT_TRUE(gateway.Period(true));
+    EXPECT_EQ(mech.reads.back().count, count);
+  };
+
+  {
+    SCOPED_TRACE("reboot, same epoch number");
+    const std::uint64_t epoch = gateway.epoch();
+    gateway.Reboot();
+    EXPECT_EQ(first_drive(), 1u);
+    ASSERT_EQ(gateway.epoch(), epoch);
+    drives_steadily(1);
+  }
+  {
+    SCOPED_TRACE("disabled spell");
+    for (int i = 0; i < 6; ++i) EXPECT_FALSE(gateway.Period(false));
+    EXPECT_EQ(first_drive(), 3u);
+    drives_steadily(3);
+  }
+  {
+    SCOPED_TRACE("reboot, another epoch number");
+    const std::uint64_t epoch = gateway.epoch();
+    gateway.Reboot();
+    EXPECT_EQ(first_drive(), 4u);
+    ASSERT_NE(gateway.epoch(), epoch);
+    drives_steadily(4);
+  }
+}
+
+// The gateway expires a command whose State is command_timeout_us old with
+// no request gap at the node past its owner timeout: States lost after t0,
+// the node ticks enabled to t0 + 60 ms on t0's State, pauses 45 ms, and the
+// gateway invalidates at t0 + 100 ms. Its first update() back reads the
+// count advanced, and that request drives. Mutation: dropping the epoch term
+// fails it (45 ms is under the owner timeout).
+// REQ-SAFE-18
+TEST(Devices, OutputInterruptionsCountACommandExpiryWithoutARequestGap) {
+  auto sim = Sim::FromToml(kOneMotorToml);
+  auto& mech = sim.add<Interrupted>("mech");
+  GatewayLoop gateway{sim, mech.link.config().hardware};
+  for (int i = 0; i < 10; ++i) gateway.Period(true);
+  ASSERT_TRUE(gateway.Period(true));  // t0: its State is the last delivered
+  const std::uint64_t epoch = gateway.epoch();
+  ASSERT_EQ(mech.reads.back().count, 0u);
+
+  for (int i = 0; i < 12; ++i) {
+    ASSERT_TRUE(gateway.Period(true, /*deliver=*/false)) << "period " << i;
+  }
+  ASSERT_TRUE(mech.link.enabled());  // t0 + 60 ms on t0's State
+  sim.pause("mech", 45ms);
+  for (int i = 0; i < 8; ++i) EXPECT_FALSE(gateway.Period(true));
+  ASSERT_GT(gateway.epoch(), epoch);  // expired at t0 + 100 ms
+  ASSERT_TRUE(gateway.Period(true));  // the update() at t0 + 105 ms
+  EXPECT_EQ(mech.reads.back().count, 1u);
+  ASSERT_GE(mech.reads.size(), 2u);
+  EXPECT_EQ(mech.reads.back().at - mech.reads[mech.reads.size() - 2].at, 45ms);
 }
 
 }  // namespace
