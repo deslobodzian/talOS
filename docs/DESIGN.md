@@ -119,7 +119,7 @@ the check in the same commit (RULES.md 9).
 | Node hops from driver input to actuator | METHODOLOGY.md §10 | **[enforced]** `LintGraph` warning (`names.h`, `REQ-RT-16`) |
 | `/hw/request` gap in simulation | the [bench simulation README](../bench/main_processor/simulation/README.md) | asserted in simulation by the bench `soak_test` (`manual`); adopted 30 ms engineering budget (`REQ-RT-14`) |
 | Target age at the selecting tick | launcher README "Session measurements" | `session_report --strict` on a recorded session; adopted ≤ 25 ms engineering budget (`REQ-RT-15`), bench run open (BENCH-8) |
-| Per-target lane time budgets (fast, heavy, integration, e2e, perf) | [TESTING.md §9](TESTING.md#9-lanes-and-ci) | local profiling via `tools/slow_tests.py --check --bep` (removed from CI gating so VM CPU speed variance does not break deterministic CI) |
+| Per-target lane time budgets (fast, heavy, integration, e2e, perf) | [TESTING.md §9](TESTING.md#9-lanes-and-ci) | local profiling via `tools/slow_tests.py --check --bep` |
 
 ## 6. Scope: serve a requirement or go
 

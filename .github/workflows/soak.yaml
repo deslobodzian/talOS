@@ -1,8 +1,8 @@
 # Minutes of the bench's simulated graph under SIGKILL/SIGSTOP chaos
 # (bench/main_processor/simulation/README.md). Called by nightly.yaml for the
-# hosted macOS multi-seed soak (Linux soaks in continuous-integration.yaml and
-# nightly.yaml run directly on GCP Spot VMs with hosted fork-PR fallback so no
-# workflow_call job ever requests id-token: write above a caller's ceiling).
+# hosted macOS multi-seed soak (Linux soaks in nightly.yaml run directly on
+# GCP Spot VMs with hosted fallback so no workflow_call job ever requests
+# id-token: write above a caller's ceiling).
 # The target is `manual`, so `bazel test //...` never runs it.
 name: Soak
 

@@ -212,14 +212,13 @@ talos_cc_node(
     ],
 )
 
-# e2e (REQ-SAFE-14, REQ-SAFE-22, REQ-OPS-20): replays the physical bench's
+# perf (REQ-SAFE-14, REQ-SAFE-22, REQ-OPS-20): replays the physical bench's
 # 65 ms CAN/feedback silence (RESET-3) and 410 ms link blackout hole (RT-28)
 # through a full launched graph (launcher + hardware_node + sim_gateway
-# --physics + teleop + bench_motor). Over 5 s, e2e lane: two real-time
+# --physics + teleop + bench_motor). Over 5 s, perf lane: two real-time
 # sessions (~1.5 s and ~2.2 s) asserting 50 ms owner-timeout and 100 ms
-# command-timeout bounds; tagged `e2e` and `exclusive` so parallel Bazel
-# actions and 3-vCPU hosted macOS CI (`--config=no_e2e`) cannot starve its
-# 5 ms loops across those bounds.
+# command-timeout bounds; tagged `perf` and `exclusive` so it runs locally
+# on quiet hardware rather than flaking cloud CI across host pauses.
 py_test(
     name = "bench_faults_test",
     size = "small",

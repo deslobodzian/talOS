@@ -44,7 +44,7 @@ jobs:
         set -o pipefail
         bazel test --config=${{ matrix.sanitizer }} \
           --nocache_test_results \
-          --test_tag_filters=-no_${{ matrix.sanitizer }},-no_macos_sanitizer \
+          --test_tag_filters=-no_${{ matrix.sanitizer }},-no_macos_sanitizer,-perf \
           --test_output=errors //... 2>&1 \
           | tee "$RUNNER_TEMP/bazel-test.log"
     - name: Collect the failed tests' logs and outputs
@@ -75,8 +75,8 @@ jobs:
         if-no-files-found: ignore
 
   linux-soak:
-    # Multi-seed Linux soak: exercises distinct deterministic fault
-    # orders beyond the single CI seed in continuous-integration.yaml. Runs
+    # Multi-seed Linux soak: exercises distinct deterministic fault orders
+    # nightly (wall-clock soaks run nightly rather than per-PR). Runs
     # directly on GCP Spot VMs when GCP_PROJECT_ID is set (hosted fallback
     # otherwise), keeping soak.yaml strictly contents: read for macos-soak.
     name: Soak (Linux, seed ${{ matrix.seed }})

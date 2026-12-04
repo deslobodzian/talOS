@@ -78,7 +78,7 @@
 # tools/test_rio_in_the_loop.py, bench/, controller_processor/, talOS/,
 # MODULE.bazel, third_party/, .bazelversion or talos.bazelrc), under
 # --full only tsan and asan (tools/sanitizer_lane.sh, CI's sanitizer
-# jobs; 5 to 10 minutes each cold) and soak (CI's
+# jobs; 5 to 10 minutes each cold) and soak (the bench
 # soak_test with seed 0 for TALOS_SOAK_SECONDS=48, the shortest run that
 # injects every fault kind); after a failed build, host-includes, test,
 # tidy, rio-in-the-loop, tsan, asan and soak are SKIPPED; when the commits
@@ -631,8 +631,8 @@ else
 fi
 
 # CI's sanitizer jobs, from the commit's own tools/sanitizer_lane.sh (CI
-# runs the same one), and one soak seed: CI's pull-request soak seed (seed 0),
-# for 48 s of enabled cycles rather than 180 s, the shortest run that injects
+# runs the same one), and one soak seed (seed 0),
+# for 48 s of enabled cycles rather than nightly's 180 s, the shortest run that injects
 # every fault kind once (bench/main_processor/simulation/README.md).
 if [ "$full" = 1 ] && [ "$built" = 0 ]; then
   for step in tsan asan soak; do skip "$step" "the build failed"; done

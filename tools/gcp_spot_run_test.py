@@ -375,12 +375,51 @@ class GcpSpotRunTest(unittest.TestCase):
 
     def test_ci_runs_deterministic_configs_and_keeps_lightweight_jobs_on_github(self) -> None:
         ci = _repo_file(".github/workflows/continuous-integration.yaml").read_text(encoding="utf-8")
-        self.assertIn("bazel test --config=ci //...", ci)
-        self.assertIn("--config=ci_macos //...", ci)
-        self.assertNotIn("slow_tests.py --check", ci)
-        self.assertNotIn("\n  soak:\n", ci)
-        self.assertNotIn("talos-rioadapt-", ci)
-        self.assertNotIn("talos-rioloop-", ci)
+        # Split into top-level job blocks under `jobs:` without external YAML deps.
+        jobs_section = ci.split("\njobs:\n", 1)[1]
+        jobs: dict[str, str] = {}
+        current: str | None = None
+        buf: list[str] = []
+        for line in jobs_section.splitlines():
+            if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
+                if current is not None:
+                    jobs[current] = "\n".join(buf)
+                current = line.strip()[:-1]
+                buf = []
+            elif current is not None:
+                buf.append(line)
+        if current is not None:
+            jobs[current] = "\n".join(buf)
+
+        def uncommented(text: str) -> str:
+            return "\n".join(ln.split("#", 1)[0] for ln in text.splitlines())
+
+        self.assertNotIn("soak", jobs)
+        self.assertNotIn("slow_tests.py --check", uncommented(ci))
+
+        # Both linux paths (GCP Spot and hosted fork-PR fallback) run --config=ci.
+        linux_code = uncommented(jobs["linux"])
+        self.assertEqual(linux_code.count("bazel test --config=ci //..."), 2)
+
+        # macOS runs --config=ci_macos (excluding both e2e and perf).
+        self.assertIn("--config=ci_macos //...", uncommented(jobs["macos"]))
+
+        # Nightly macOS sanitizers must preserve -perf when overriding --test_tag_filters.
+        nightly = uncommented(_repo_file(".github/workflows/nightly.yaml").read_text(encoding="utf-8"))
+        self.assertIn("--test_tag_filters=-no_${{ matrix.sanitizer }},-no_macos_sanitizer,-perf", nightly)
+
+        # Intense Bazel jobs use GCP Spot; lightweight/GradleRIO jobs stay on GitHub without id-token: write.
+        gcp_jobs = {"linux", "sanitizers", "robot-repo"}
+        gh_jobs = {"changes", "macos", "rio-adapter", "rio-in-the-loop", "buildifier", "clang-format", "lint", "gate"}
+        self.assertEqual(set(jobs), gcp_jobs | gh_jobs)
+        for name in gcp_jobs:
+            body = uncommented(jobs[name])
+            self.assertIn("uses: ./.github/actions/gcp-spot-run", body, name)
+            self.assertIn("id-token: write", body, name)
+        for name in gh_jobs:
+            body = uncommented(jobs[name])
+            self.assertNotIn("gcp-spot-run", body, name)
+            self.assertNotIn("id-token: write", body, name)
 
 
 if __name__ == "__main__":

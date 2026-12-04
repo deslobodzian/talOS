@@ -494,8 +494,9 @@ TEMPLATE = {
     # --config=release, from talOS's checkout.
     ".bazelrc": SUBSTITUTE,
     ".bazelversion": COPY,
-    # Repository CI: runs bazel test //... and talos/tools/check_commissioning.py
-    # --base on every push and pull request once talOS is pinned as talos/.
+    # Repository CI: runs bazel test --config=ci //... and
+    # talos/tools/check_commissioning.py --base on every push and pull request
+    # once talOS is pinned as talos/.
     ".github/workflows/ci.yaml": COPY,
     # .bazelrc's import, .bazelversion and the default Python agree with the
     # talOS @talos is: every robot repository checks its own pin.
@@ -597,7 +598,7 @@ still has that line, and `git push` exits 2 on an older installed hook or a
 custom hook omitting `--hook`). Local hooks do not cover `--no-verify`,
 clones without `--install`, a wrapper dropping stdin, or a pre-upgrade
 `bash ./prepush.sh` line behind a stdin-draining hook. `.github/workflows/ci.yaml`
-runs `python3 talos/tools/check_commissioning.py --base` and `bazel test //...`
+runs `python3 talos/tools/check_commissioning.py --base` and `bazel test --config=ci //...`
 in GitHub Actions on every push and pull request once talOS is pinned as the
 `talos/` submodule, closing those local-hook exposures. `bazel test //...` does
 not run commissioning checks: they judge git history, which a fresh copy does not have.

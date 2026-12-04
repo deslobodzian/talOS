@@ -5,11 +5,9 @@ bazel test --test_output=errors --test_env=TALOS_SOAK_SECONDS=180 \
   //bench/main_processor/simulation:soak_test
 ```
 
-`soak_test` is tagged `manual` (`bazel test //...` and `:all` skip it); CI runs
-it for 180 s of enabled cycles on Linux for pull requests and non-main manual
-runs (seed 0) and for pushes to `main` (seed 1) in
-[continuous-integration.yaml](../../../.github/workflows/continuous-integration.yaml),
-and nightly across deterministic fault-order seeds `0`, `1`, and `2` on Linux in
+`soak_test` is tagged `manual` (`bazel test //...` and `:all` skip it); it
+runs nightly for 180 s of enabled cycles across deterministic fault-order
+seeds `0`, `1`, and `2` on Linux in
 [nightly.yaml](../../../.github/workflows/nightly.yaml) and on macOS via
 [soak.yaml](../../../.github/workflows/soak.yaml).
 `robot_soak_graph_test` runs `--describe-only` on the soak config in regular
@@ -51,7 +49,7 @@ prints.
 It runs `TALOS_SOAK_SECONDS` (3 to 600; the test refuses more, so a run fits
 Bazel's 900 s `long` timeout) of enabled 3 s cycles framed by 2 s disabled
 lead/tail legs. For runs of four or more cycles (including 48 s in prepush and
-180 s in CI), the schedule passes through an initial teleop leg, a 1 s disabled
+180 s in nightly), the schedule passes through an initial teleop leg, a 1 s disabled
 transition, an autonomous leg (~20% of enabled time, at least 6 s, or 9 s at
 36 s+), a 1 s disabled transition, and the remaining teleop leg. During teleop
 cycles the stick is centred for the first 0.5 s and driving the rest (the

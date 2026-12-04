@@ -206,8 +206,8 @@ cc_test(
 )
 
 # Run() wall-clock timing on real time and loopback UDP: isolated from
-# run_test with `exclusive` so parallel Bazel jobs on 3-vCPU macOS CI do not
-# starve its 1 ms StallMeter host-qualification probe (docs/TESTING.md §6.7).
+# run_test in the exclusive `perf` lane so parallel Bazel jobs do not starve
+# its 1 ms StallMeter host-qualification probe (docs/TESTING.md §6.7).
 cc_test(
     name = "run_timing_test",
     size = "medium",

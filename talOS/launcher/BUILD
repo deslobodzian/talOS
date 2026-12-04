@@ -728,11 +728,10 @@ py_test(
     legacy_create_init = False,
     main = "session_report_live_test.py",
     # Launches five processes and asserts wall-clock 5 ms cadence p99 < 10 ms
-    # (session_report --strict): needs exclusive CPU (a 3-vCPU hosted macOS
-    # runner running parallel targets stalls 5 ms ticks) and perf host
+    # (session_report --strict): needs exclusive CPU and perf host
     # qualification (docs/TESTING.md §6.7), and sanitizer instrumentation cannot
-    # hold the 5 ms wall-clock bound (cf. TODO.md CI-13). Both Linux and macOS
-    # CI run it.
+    # hold the 5 ms wall-clock bound (cf. TODO.md CI-13). Runs locally via
+    # `--config=perf` or `bazel test //...` (excluded from deterministic CI).
     tags = [
         "exclusive",
         "no_asan",

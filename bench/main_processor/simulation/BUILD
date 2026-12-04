@@ -113,8 +113,8 @@ talos_graph_test(
 # actuator owner (python_motor), auto_producer, and the Studio bridge
 # (--start-studio-bridge and the [studio] defaults) under SIGKILL/SIGSTOP
 # chaos; see soak_test.py.
-# Manual: `bazel test //...` skips it, and the CI soak job runs it on its own
-# (TALOS_SOAK_SECONDS sets the enabled soak length).
+# Manual: `bazel test //...` skips it, and nightly / manual soak workflows run
+# it on its own (TALOS_SOAK_SECONDS sets the enabled soak length).
 py_test(
     name = "soak_test",
     size = "large",
