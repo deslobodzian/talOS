@@ -18,6 +18,7 @@
 #include "talOS/introspection/names.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/launcher/session.h"
+#include "talOS/launcher/session_file_worker.h"
 #include "talOS/launcher/session_lock.h"
 #include "talOS/launcher/session_retention.h"
 #include "talOS/launcher/supervision_policy.h"
@@ -119,7 +120,8 @@ struct LauncherOptions {
   std::function<std::optional<SessionLock>(std::string& error, bool* no_room)>
       acquire_session_lock{SessionLock::Acquire};
   // Internal session seam: the flock(2) every SessionDirectoryLock of the
-  // launch (its own, retention's) is taken with; ::flock in production.
+  // launch (its own, retention's) is taken with; ::flock in production. A
+  // running session's refresh calls it on the session file thread.
   FlockFunction lock_session_directory{::flock};
   // Internal retention seam: creates the session directory and its parents,
   // setting the error when it cannot; std::filesystem::create_directories in
@@ -144,6 +146,17 @@ struct LauncherOptions {
   // member's name right after its first run was spawned, before the next
   // member's. Empty in production.
   std::function<void(const std::string& member)> member_spawned;
+  // Internal supervision seam: runs each session file job (its `run`) on the
+  // session file thread (SessionFileWorker), which the supervision loop
+  // never waits for; production runs it at once. A test sees a job begin or
+  // end here.
+  SessionFileWorker::Runner session_file_job{
+      [](SessionFileJob, const std::function<void()>& run) { run(); }};
+  // Internal start-up seam: starts the session file thread
+  // (SessionFileWorker::Start, which throws std::system_error when the host
+  // refuses a thread). A test makes it throw.
+  std::function<void(SessionFileWorker&)> start_session_file_thread{
+      [](SessionFileWorker& worker) { worker.Start(); }};
 
   // Launch a graph the linter called broken anyway. The default is refusal:
   // two spellings of one topic are silent at runtime. Only with `simulation`:
@@ -257,7 +270,8 @@ inline constexpr std::string_view kStudioBridgeName = "studio_bridge";
 // timestamp (decimal nanoseconds) that starts sim_gateway's schedules once
 // `sim_gateway` and every other running or restarting non-quarantined member
 // except `studio_bridge` (observers included) have started their loops
-// (PrepareLaunch, Supervise).
+// (PrepareLaunch, Supervise), stamped and written by the session file thread
+// (SessionFileJob::kScheduleStart).
 inline constexpr std::string_view kSimScheduleStartFile = "sim_schedule_start";
 
 // Resolves a node target to an executable path: an override (bundle manifest
