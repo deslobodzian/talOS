@@ -118,6 +118,7 @@ cc_test(
         "SHOOTER_RIG_XML": "$(rlocationpath examples/shooter_rig.xml)",
         "SWERVE_ROBOT_XML": "$(rlocationpath examples/swerve_robot.xml)",
     },
+    shard_count = 4,
     deps = [
         "//talOS/hardware",
         "//talOS/simulation/mujoco:plant",
