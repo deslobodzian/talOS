@@ -189,8 +189,16 @@ function SessionPanel() {
         <h2>Session</h2><span>MANIFEST</span>
       </div>
       {manifest ?
-          <SessionHeader manifest={manifest} graph={graph}
-                         copied={copied} onCopy={copyPath}/> :
+          <>
+            {manifest.studio_bridge_left_out &&
+              <p className="session-notice" role="status"
+                 data-notice="studio-bridge-left-out">
+                Live Studio bridge was left out for this session:{' '}
+                {manifest.studio_bridge_left_out}
+              </p>}
+            <SessionHeader manifest={manifest} graph={graph}
+                           copied={copied} onCopy={copyPath}/>
+          </> :
        error ? <EmptyState>{error}</EmptyState> :
        <EmptyState>
          {recorded ?

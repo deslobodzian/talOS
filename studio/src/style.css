@@ -369,6 +369,9 @@ header {
   color: var(--faint);
   font-style: italic;
 }
+.status-item.stale b {
+  color: var(--muted);
+}
 .status-item.ok b {
   color: var(--ok);
 }

@@ -14,7 +14,7 @@
 import {useMemo} from 'react';
 
 import {useDictionary, useRecorded, useSeries, useSnapshot, useSystem} from '../../data/hooks';
-import {canBuses, canBusReading, canBusUnread, type CanBus} from '../../data/robot';
+import {canBuses, canBusReading, canBusUnread, HARDWARE_STATE_AGE_WARN_US, type CanBus} from '../../data/robot';
 import {durationUs, integer} from '../../ui/formatters';
 import {DataTable, type Column} from '../../ui/DataTable';
 import {EmptyState, StatList} from '../../ui/primitives';
@@ -381,7 +381,7 @@ function HardwarePanel() {
                   `mismatch (expected ${count(protocolVersion)})`) :
               count(protocolVersion)}
         </Stat>
-        <Stat label="State age" channel={`${HW}state_age_us`} tone={stateAgeUs !== undefined && stateAgeUs > 20000 ? 'warn' : undefined}>
+        <Stat label="State age" channel={`${HW}state_age_us`} tone={stateAgeUs !== undefined && stateAgeUs > HARDWARE_STATE_AGE_WARN_US ? 'warn' : undefined}>
           {micros(stateAgeUs)}
         </Stat>
       </StatList>

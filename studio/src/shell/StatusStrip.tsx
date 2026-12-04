@@ -14,11 +14,15 @@ import {MODE_LABEL} from '../panels/robot';
 function Item({label, value, tone, unknown, channel}: {
   label: string; value: ReactNode; tone?: string; unknown?: boolean; channel?: string;
 }) {
-  const stale = useChannelStale(channel ?? '');
-  return <span className={'status-item' + (tone ? ' ' + tone : '') +
+  const channelStale = useChannelStale(channel ?? '');
+  const stale = Boolean(channel) && channelStale;
+  // A stale reading never keeps a green healthy tone ("ok"): mute to stale/neutral.
+  const resolvedTone = stale && tone === 'ok' ? undefined : tone;
+  return <span className={'status-item' + (resolvedTone ? ' ' + resolvedTone : '') +
+                         (stale && !unknown ? ' stale' : '') +
                          (unknown ? ' unknown' : '')}>
     <small>{label}</small>
-    <b>{unknown ? '—' : value}{channel && stale && <em className="text-warn"> · STALE</em>}</b>
+    <b>{unknown ? '—' : value}{stale && <em className="text-warn"> · STALE</em>}</b>
   </span>;
 }
 

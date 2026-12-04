@@ -8,6 +8,7 @@ import {test} from 'node:test';
 import {renderToStaticMarkup} from 'react-dom/server';
 
 import type {Snapshot} from '../src/core';
+import {HARDWARE_STATE_AGE_WARN_US, LINK_AGE_WARN_US} from '../src/data/robot';
 import {createStaticStudio, type Studio, StudioProvider} from '../src/data/studio';
 import {hardwarePanel} from '../src/panels/hardware';
 import {robotPanel} from '../src/panels/robot';
@@ -56,15 +57,18 @@ test('the status strip warns on a battery below 11.5 V', () => {
   }
 });
 
-// The strip and the Robot panel warn on a link age over 200 ms; the Hardware
-// panel's State age stat over 20 ms (hardware/index.tsx), for the same channel.
+// The strip and the Robot panel warn on a link age over LINK_AGE_WARN_US
+// (200 ms); the Hardware panel's State age stat over HARDWARE_STATE_AGE_WARN_US
+// (20 ms), for the same channel.
 test('link age warns past its threshold in the strip, Robot and Hardware panels', () => {
+  assert.equal(LINK_AGE_WARN_US, 200_000);
+  assert.equal(HARDWARE_STATE_AGE_WARN_US, 20_000);
   const cases: [number, number, boolean][] = [];
-  for (const limit of [200000, 20000])
+  for (const limit of [LINK_AGE_WARN_US, HARDWARE_STATE_AGE_WARN_US])
     cases.push([limit, limit - 1, false], [limit, limit, false], [limit, limit + 1, true]);
   for (const [limit, ageUs, warn] of cases) {
     const studio = studioOf({'hw/status/state_age_us': ageUs});
-    if (limit === 200000) {
+    if (limit === LINK_AGE_WARN_US) {
       assert.equal(stripItem(studio, 'Link age').classes.includes('warn'), warn, `strip ${ageUs} us`);
       assert.equal(panelStat(studio, robotPanel, 'State age').tone, warn ? 'warn' : '',
                    `robot ${ageUs} us`);
@@ -89,7 +93,14 @@ test('a reading a second old is marked STALE where it is shown', () => {
       const item = stripItem(studio, label);
       assert.equal(item.text.endsWith(' · STALE'), stale, `strip ${label} at ${age} ns`);
     }
-    assert.match(stripItem(studio, 'Enabled').text, /^yes/);
+    const enabledStrip = stripItem(studio, 'Enabled');
+    assert.match(enabledStrip.text, /^yes/);
+    assert.equal(enabledStrip.classes.includes('ok'), !stale,
+                 `strip Enabled healthy green tone at ${age} ns`);
+    assert.equal(enabledStrip.classes.includes('stale'), stale,
+                 `strip Enabled stale tone at ${age} ns`);
+    assert.equal(enabledStrip.classes.includes('warn'), false,
+                 `strip Enabled keeps neutral stale tone at ${age} ns`);
     for (const label of ['Enabled', 'State age']) {
       const stat = panelStat(studio, robotPanel, label);
       assert.equal(stat.text.endsWith(' · STALE'), stale, `robot ${label} at ${age} ns`);

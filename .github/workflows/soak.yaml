@@ -82,7 +82,7 @@ jobs:
             | sort -rn | head -60 | cut -c1-160
         done > "$host/threads.log" &
         bazel test //bench/main_processor/simulation:soak_test \
-          --noshow_progress --test_output=all \
+          --noshow_progress --test_output=all --nocache_test_results \
           --test_env=TALOS_SOAK_SECONDS=180 \
           --test_env=TALOS_SOAK_SEED="$SOAK_SEED"
 

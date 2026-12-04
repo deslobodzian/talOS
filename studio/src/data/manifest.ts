@@ -91,6 +91,9 @@ export type SessionManifest = {
   session_lock_lost?: boolean;
   directory_lock_lost?: boolean;
   directory_lock_retaken?: boolean;
+  // Present only when --start-studio-bridge left the bridge out at start
+  // (REQ-OPS-30): why live Studio was absent for the whole session.
+  studio_bridge_left_out?: string;
   nodes: ManifestNode[];
 };
 
@@ -344,6 +347,8 @@ export function parseManifest(raw: string): SessionManifest {
               {directory_lock_lost: bool(source, 'directory_lock_lost')} : {}),
       ...('directory_lock_retaken' in source ?
               {directory_lock_retaken: bool(source, 'directory_lock_retaken')} : {}),
+      ...('studio_bridge_left_out' in source ?
+              {studio_bridge_left_out: path(source, 'studio_bridge_left_out')} : {}),
       nodes: list(source, 'nodes', MAX_NODES).map(
           (entry, i) => parseNode(entry, `nodes[${i}]`))
     };

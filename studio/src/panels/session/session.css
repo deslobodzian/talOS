@@ -48,6 +48,17 @@
 
 /* --- Session header: a responsive key/value grid over the panel width ------ */
 
+.session-notice {
+  margin: 12px 14px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-left: 2px solid #8a4a58;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 157, 176, 0.06);
+  color: #ffd4dc;
+  font-size: 11px;
+}
+
 .session-fields {
   margin: 0;
   display: grid;

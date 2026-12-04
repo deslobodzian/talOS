@@ -43,6 +43,7 @@ jobs:
       run: |
         set -o pipefail
         bazel test --config=${{ matrix.sanitizer }} \
+          --nocache_test_results \
           --test_tag_filters=-no_${{ matrix.sanitizer }},-no_macos_sanitizer \
           --test_output=errors //... 2>&1 \
           | tee "$RUNNER_TEMP/bazel-test.log"
@@ -130,7 +131,7 @@ jobs:
           top -b -d 1 -w 200 -o %CPU 2>&1 \
             | awk '/^top -/ { n = 0 } n++ < 47' > "$host/top.log" &
           bazel test //bench/main_processor/simulation:soak_test \
-            --noshow_progress --test_output=all \
+            --noshow_progress --test_output=all --nocache_test_results \
             --test_env=TALOS_SOAK_SECONDS=180 \
             --test_env=TALOS_SOAK_SEED="$SOAK_SEED"
 
@@ -168,7 +169,7 @@ jobs:
         top -b -d 1 -w 200 -o %CPU 2>&1 \
           | awk '/^top -/ { n = 0 } n++ < 47' > "$host/top.log" &
         bazel test //bench/main_processor/simulation:soak_test \
-          --noshow_progress --test_output=all \
+          --noshow_progress --test_output=all --nocache_test_results \
           --test_env=TALOS_SOAK_SECONDS=180 \
           --test_env=TALOS_SOAK_SEED="$SOAK_SEED"
 

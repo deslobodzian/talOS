@@ -83,10 +83,10 @@ The manual runtime command still takes its topic positionally.
 | `/system.json` | Node registry and bridge statistics | Reports `registry.available: false` when the registry cannot be opened |
 | `/declared.json` | Startup copy of the declared graph file | 404 if absent, empty or unreadable |
 | `/manifest.json` | Current manifest file | 404 if absent or unreadable; 413 above 1 MiB (Studio's own manifest limit) |
-| `/telemetry` | WebSocket: binary telemetry and [game pieces](#game-pieces), text system graphs | Excess clients receive 503 |
+| `/telemetry` | WebSocket: binary telemetry and [game pieces](#game-pieces), text system graphs | 403 on cross-origin browser upgrades; excess clients receive 503 |
 | `/drive/layout.json` | The driver dashboard's layout (`DashboardLayoutJson`) | 404 without a layout (unless `--refusal-file` or `--refusal-reason`) |
 | `/drive/summary.json` | Latest `talos.drive.summary` JSON | 404 without a layout (unless `--refusal-file` or `--refusal-reason`) |
-| `/drive` | WebSocket upgrade: the [driver dashboard feed](#driver-dashboard-feed); any other GET: `drive.html` from the web directory | 404 without a layout (the upgrade, unless `--refusal-file` or `--refusal-reason`); 503 without the file (the page) |
+| `/drive` | WebSocket upgrade: the [driver dashboard feed](#driver-dashboard-feed); any other GET: `drive.html` from the web directory | 403 on cross-origin browser upgrades; 404 without a layout (the upgrade, unless `--refusal-file` or `--refusal-reason`); 503 without the file (the page) |
 
 Every 200 carries `Cache-Control` (REQ-OPS-34):
 
@@ -309,7 +309,13 @@ and without the MuJoCo gateway.
 
 ## WebSocket operating limits
 
-Run one bridge per robot. Extra `/telemetry` upgrades past
+Run one bridge per robot. WebSocket upgrades on `/telemetry` and `/drive` check
+the browser `Origin` header (`origin.h`): requests without an `Origin` header
+(CLI tools, `studio/agent`) are allowed, while requests carrying an `Origin`
+header must provide a single `http://` or `https://` origin whose host matches
+the request's `Host` or is loopback (`localhost`, `127.0.0.1`, `[::1]`); cross-origin,
+`null`, malformed, or duplicate `Origin` headers receive HTTP **403 Forbidden**.
+Extra `/telemetry` upgrades past
 `[studio] max_clients` receive HTTP **503 Studio client limit**,
 `Retry-After: 5`, and `Studio client limit reached`. Driver dashboard clients
 (`/drive`) are not counted against it and are never refused; they have their

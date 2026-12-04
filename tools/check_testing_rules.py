@@ -2,7 +2,7 @@
 (perf host qualification), §8.2 (e2e/soak failure artifact preservation)
 and §8.5 (a sanitizer opt-out gives its reason).
 
-    python3 tools/check_testing_rules.py [--base REV]   # from the root
+    python3 tools/check_testing_rules.py   # from the root
 
 Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
 (outside third_party/):
@@ -90,16 +90,8 @@ Standard library only; no Bazel. Over the tracked BUILD / BUILD.bazel files
    is found once, where it is built: its later uses are not counted
    again. Not seen: a name, directory, key or pid helper defined in
    another file, a pid in a container or brace initializer (`v{getpid()}`),
-   and a C-family helper the lint cannot name (an unbound lambda).
-   Observing: a file passes
-   while its hits equal its count in tools/pid_name_baseline.txt of the
-   linted tree (none when it is absent), so a fixed hit lowers its line,
-   and a line with no hit left fails. With `--base REV`, a line that the
-   list at the merge base with REV lacks, or whose count has risen since,
-   fails too, so the list only shrinks (a renamed file's line moves at
-   its count or lower). A merge base with no list holds no line, so
-   every line of a list the branch introduces fails under --base. Without
-   --base the comparison is not made and the summary says so.
+   and a C-family helper the lint cannot name (an unbound lambda). Any hit
+   is refused.
 
 4. A sanitizer opt-out gives its reason (docs/TESTING.md §8.5): every
    `no_asan`, `no_tsan` or `no_macos_sanitizer` string in a tracked BUILD,
@@ -2118,85 +2110,6 @@ _SHARED_DIR_RE = re.compile(r"^/(?:tmp|dev/shm)(?:/|$)")
 _C_SHARED_DIR_RE = re.compile(r"\"/(?:tmp|dev/shm)(?:/|\")")
 # Python calls whose first argument starts the path they build.
 _PY_PATH_BUILDERS = frozenset({"join", "Path", "PurePath", "PosixPath"})
-# Today's hits, from the linted tree's own file: one `<path> <count>` per
-# file, exact (docs/TESTING.md §6.4). A tree without it has none.
-PID_NAME_BASELINE = "tools/pid_name_baseline.txt"
-
-
-def parse_pid_name_baseline(text):
-    """({path: count}, [errors]) from PID_NAME_BASELINE's text."""
-    baseline, errors = {}, []
-    for number, line in enumerate(text.removeprefix("﻿").split("\n"),
-                                  1):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        fields = line.split()
-        if (len(fields) != 2 or not fields[1].isdigit() or
-                int(fields[1]) < 1 or fields[0] in baseline):
-            errors.append(f"{PID_NAME_BASELINE}:{number}: want one "
-                          f"`<path> <count>` per file, each once: {line}")
-            continue
-        baseline[fields[0]] = int(fields[1])
-    return baseline, errors
-
-
-def pid_name_baseline_growth(current, base, renames=None):
-    """Problems for lines of the baseline (`current`, {path: count}) that
-    the baseline at the merge base (`base`, the same) lacks or holds at a
-    lower count: the list only shrinks, so a commit cannot add a hit and
-    raise its line together (AGENTS.md "Verification practice" 4). A file
-    renamed since (`renames`, {new path: old path}) keeps its old line's
-    count or less."""
-    renames = renames or {}
-    problems = []
-    for path, count in sorted(current.items()):
-        old = path if path in base else renames.get(path)
-        if old not in base:
-            problems.append(
-                f"{PID_NAME_BASELINE}: `{path} {count}` is not in the list "
-                "at the base; the list only shrinks: name it under "
-                "TEST_TMPDIR instead")
-        elif count > base[old]:
-            problems.append(
-                f"{PID_NAME_BASELINE}: `{path} {count}`, {base[old]} at the "
-                "base; the list only shrinks: name the new one under "
-                "TEST_TMPDIR instead")
-    return problems
-
-
-def pid_name_base(base):
-    """({path: count} of PID_NAME_BASELINE at the merge base with `base`,
-    {new path: old path} of the renames from it to the work tree) for
-    `--base REV`; ValueError when git cannot say. A merge base with no
-    list holds no line, so every line of the work tree's list is growth:
-    the list cannot be introduced with hits in it under --base."""
-
-    def git(*args):
-        proc = subprocess.run(["git", *args], capture_output=True)
-        if proc.returncode:
-            raise ValueError(f"--base {base}: git {' '.join(args)}: "
-                             f"{proc.stderr.decode(errors='replace').strip()}")
-        return proc.stdout.decode("utf-8", errors="replace")
-
-    rev = git("merge-base", base, "HEAD").strip()
-    if not git("ls-tree", rev, "--", PID_NAME_BASELINE).strip():
-        return {}, {}
-    counts, errors = parse_pid_name_baseline(
-        git("show", f"{rev}:{PID_NAME_BASELINE}"))
-    if errors:
-        raise ValueError(f"--base {base}: the list at {rev} does not "
-                         f"parse: {errors[0]}")
-    fields = git("diff", "-M", "--name-status", "-z", rev, "--").split("\0")
-    renames, i = {}, 0
-    while i < len(fields) and fields[i]:
-        if fields[i][:1] in "RC":
-            if fields[i][0] == "R":
-                renames[fields[i + 2]] = fields[i + 1]
-            i += 3
-        else:
-            i += 2
-    return counts, renames
 
 
 def _py_pid_name_lines(tree):
@@ -2404,22 +2317,15 @@ def _shell_pid_name_lines(text):
             shared.search(line)}
 
 
-def check_pid_names(files, read, baseline=None, test_build_files=None):
+def check_pid_names(files, read, test_build_files=None):
     """docs/TESTING.md §6.4: a test names nothing outside its TEST_TMPDIR
     after its process id: not TALOS_SHM_NAMESPACE (ShmObjectName already
     isolates a run by TEST_TMPDIR) and not a path in /tmp or /dev/shm,
     unless the function that does it names TEST_TMPDIR (the fallback for a
-    run outside Bazel). It starts by observing: a file's hits pass while
-    they equal its count in `baseline` ({path: count}; by default the
-    tree's own PID_NAME_BASELINE). Returns (problems, number of baselined
-    hits)."""
+    run outside Bazel). Refuses every hit; returns the list of problems."""
     problems = []
-    if baseline is None:
-        baseline, problems = parse_pid_name_baseline(
-            read(PID_NAME_BASELINE) if PID_NAME_BASELINE in files else "")
     if test_build_files is None:
         test_build_files = _test_build_files(files, read)
-    found = {}
     for path in sorted(files):
         if not _is_test_source(path, test_build_files):
             continue
@@ -2438,27 +2344,14 @@ def check_pid_names(files, read, baseline=None, test_build_files=None):
             hits = _shell_pid_name_lines(text)
         else:
             hits = _c_pid_name_lines(path, text)
-        if hits:
-            found[path] = sorted(hits)
-    baselined = 0
-    for path in sorted(set(found) | set(baseline)):
-        lines = found.get(path, [])
-        if len(lines) == baseline.get(path, 0):
-            baselined += len(lines)
-            continue
-        if path in baseline:
-            problems.append(
-                f"{path}: {len(lines)} pid-derived name(s), and "
-                f"{PID_NAME_BASELINE} says {baseline[path]}: set its line "
-                f"to {len(lines)}" + (", or delete it" if not lines else ""))
-        for lineno in lines:
+        for lineno in sorted(hits):
             problems.append(
                 f"{path}:{lineno}: names a TALOS_SHM_NAMESPACE or a /tmp or "
                 "/dev/shm path after the process id, which repeats across "
                 "concurrent sandboxed test runs (docs/TESTING.md §6.4): "
                 "name it under TEST_TMPDIR, from a random value, or only "
                 "where TEST_TMPDIR is unset")
-    return problems, baselined
+    return problems
 
 
 SANITIZER_OPT_OUTS = frozenset({"no_asan", "no_tsan", "no_macos_sanitizer"})
@@ -2670,13 +2563,9 @@ def tracked_files():
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
-    base = None
     if args:
-        if len(args) != 2 or args[0] != "--base" or not args[1]:
-            print("usage: check_testing_rules.py [--base REV]",
-                  file=sys.stderr)
-            return 2
-        base = args[1]
+        print("usage: check_testing_rules.py", file=sys.stderr)
+        return 2
     files = tracked_files()
 
     def read(path):
@@ -2688,20 +2577,8 @@ def main(argv=None):
     pid_port_problems, test_sources = check_pid_ports(
         files, read, test_build_files=test_build_files)
     problems += pid_port_problems
-    pid_name_problems, baselined_names = check_pid_names(
+    problems += check_pid_names(
         files, read, test_build_files=test_build_files)
-    problems += pid_name_problems
-    growth = "not compared: no --base"
-    if base is not None:
-        try:
-            base_counts, renames = pid_name_base(base)
-        except ValueError as exc:
-            print(exc)
-            return 1
-        current, _ = parse_pid_name_baseline(
-            read(PID_NAME_BASELINE) if PID_NAME_BASELINE in files else "")
-        problems += pid_name_baseline_growth(current, base_counts, renames)
-        growth = "none added or raised since the base"
     sanitizer_problems, opt_outs = check_sanitizer_reasons(files, read)
     problems += sanitizer_problems
     for problem in problems:
@@ -2711,9 +2588,8 @@ def main(argv=None):
     print(
         f"testing-rules: {stats['perf']} perf target(s) host-qualified, "
         f"{stats['e2e']} e2e/soak target(s) preserve failure artifacts, "
-        f"{test_sources} test source(s) hold no pid arithmetic of the "
-        f"shapes it reads, {baselined_names} pid-derived shared name(s) "
-        f"in {PID_NAME_BASELINE} and none new ({growth}), "
+        f"{test_sources} test source(s) hold no pid arithmetic or "
+        f"pid-derived shared name of the shapes it reads, "
         f"{opt_outs} sanitizer opt-out(s) give their reason"
     )
     return 0

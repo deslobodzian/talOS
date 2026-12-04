@@ -263,6 +263,11 @@ remove any `bash ./prepush.sh` line from your own hook and re-run
 `bash ./prepush.sh` line placed behind an earlier stdin-draining hook, a user
 wrapper that drains or drops stdin before `--hook`, `git push --no-verify`,
 and clones where `bash prepush.sh --install` was never run.
+`.github/workflows/ci.yaml` (copied by `new_robot --standalone`) closes those
+exposures in CI by running `python3 talos/tools/check_commissioning.py --base`
+and `bazel test --test_output=errors --nocache_test_results //...` on every
+push to `main` and every pull request once talOS is pinned as the `talos/`
+submodule.
 Here, inside talOS, it judges talOS's history, where this directory is
 an exempt example. `bazel test //...` does not run it: it judges git
 history, which a copy made by `new_robot` does not have yet.

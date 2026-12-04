@@ -314,15 +314,11 @@ Where RULES.md 12 is read too broadly or too narrowly:
    test does not set `TALOS_SHM_NAMESPACE` from one (`TEST_TMPDIR` already
    isolates the run) nor name a path in `/tmp` or `/dev/shm` after one,
    except in a function that names `TEST_TMPDIR`, as the fallback for a
-   run outside Bazel. **[enforced, observing: `tools/check_testing_rules.py`
-   finds such a name (Python, C-family and shell; through variables,
+   run outside Bazel. **[enforced: `tools/check_testing_rules.py`
+   refuses such a name (Python, C-family and shell; through variables,
    helpers returning a pid and constants naming the directory or the
-   variable, of the same file) and fails on a file whose count differs
-   from its line in `tools/pid_name_baseline.txt`, today's hits; with
-   `--base <rev>`, which CI's lint job and `tools/prepush.sh` pass through
-   `tools/source_lints.sh`, also on a line that list lacked or held lower
-   at the merge base with `<rev>` (a merge base without the list holds no
-   line); a name built through another file is review]**
+   variable, of the same file); a name built through another file is
+   review]**
 5. **Randomness is seeded and printed**, settable from the environment
    (`TALOS_SOAK_SEED`).
 6. **A wall-clock bound comes from a requirement.** A perf test or timed e2e
@@ -696,12 +692,12 @@ CI policy:
 What each job runs, and on which trigger, is in
 [`.github/workflows/`](../.github/workflows/); this file does not restate it.
 
-CI's test steps read a shared Bazel cache (the private `bazel-remote` cache
-on trusted Linux GCP Spot VMs, or a GitHub Actions Bazel disk cache on
-hosted Linux fallback and macOS, both populated by runs on `main`) and
-pass no `--nocache_test_results`, so a test not tagged `external` whose
-inputs match a result in that cache reports `(cached) PASSED` without
-running; `tools/prepush.sh` passes the flag and runs every test.
+CI and nightly test steps reuse a shared Bazel build cache (the private
+`bazel-remote` cache on trusted Linux GCP Spot VMs, or a GitHub Actions Bazel
+disk cache on hosted Linux fallback and macOS, both populated by runs on
+`main`) while passing `--nocache_test_results`, so every test action executes
+fresh (matching `tools/prepush.sh`) and a slow cached result from `main`
+cannot poison `Lane budgets` on later runs.
 A workstation run misses what only CI's conditions expose: a clean checkout
 with no untracked or uncommitted file, every tracked file read-only (a test
 that copies a source with its mode and then writes the copy fails there;
@@ -715,7 +711,7 @@ build, reads the build's `.d` files for it).
 them. CI's source lints (test time (its frozen baseline held to the diff base),
 testing rules (`perf` host qualification,
 `e2e`/`soak` failure artifacts, no number or shared name from a process
-id, its pid-name baseline held to the diff base), links, TODO.md citations
+id), links, TODO.md citations
 (`tools/check_todo_citations.py`, its baseline held to the diff base), requirement trace, node test
 matrix, METHODOLOGY.md §13's `bazel_dep` table, `layers-src`
 (`tools/check_layers.py --source-only`), the wire codecs' byte order

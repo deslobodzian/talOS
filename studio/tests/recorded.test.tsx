@@ -1726,3 +1726,33 @@ test('StatusStrip and RobotPanel ignore live system state during recorded playba
 
   studio.closeRecorded();
 });
+
+// REQ-OPS-30: recorded Health panel lists manifest.studio_bridge_left_out under
+// Attention so reviewers see why live Studio was absent in that session.
+test('RecordedHealthPanel surfaces manifest studio_bridge_left_out under Attention', () => {
+  const server = fakeServer(echoSnapshot);
+  const reason = 'this bundle carries no Studio (its talos_bundle sets no studio_bridge and studio_webroot)';
+  const manifest = {
+    session_id: '42',
+    config_path: '/robot.toml',
+    config_sha256: 'abc',
+    output_dir: '/tmp/session',
+    simulation: false,
+    start_wall_ns: '1000',
+    end_wall_ns: '2000',
+    studio_bridge_left_out: reason,
+    nodes: []
+  };
+  const rec = new RecordedSource(SERVER, 's1', [], BOUNDS, server.fetchFn,
+                                 fakeClock().clock, EMPTY_TIMELINE, null, manifest);
+  const studio = createStaticStudio({});
+  studio.openRecorded(rec);
+  const html = renderToStaticMarkup(
+      <StudioProvider studio={studio}>
+        <healthPanel.component config={healthPanel.defaultConfig}
+                               setConfig={() => {}} instanceId="hl"/>
+      </StudioProvider>);
+  assert.ok(html.includes('data-code="studio-bridge-left-out"'), html);
+  assert.ok(html.includes(reason), html);
+  studio.closeRecorded();
+});
