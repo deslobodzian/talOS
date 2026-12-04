@@ -121,18 +121,20 @@ class Gateway {
  public:
   static constexpr uint32_t kConsecutiveApplyFailureLimit = 3;
   // Each unavailable device has its own restore backoff: a device that
-  // becomes unavailable afresh (a reset, a first send failure, or a
-  // configure or restore leaving it unavailable) starts it at
-  // kRestoreInitialBackoffUs, and each failed restore of it, or repeat send
-  // failure, doubles it up to kRestoreMaxBackoffUs. A restore covers only
-  // the devices whose retry time has come.
+  // becomes unavailable afresh (a first reset or send failure, or one at
+  // least kRepeatRestoreWindowUs after its last restore ended, or a configure
+  // or restore leaving it unavailable) starts it at kRestoreInitialBackoffUs,
+  // and each failed restore of it, or repeat send failure or reset within
+  // kRepeatRestoreWindowUs, doubles it up to kRestoreMaxBackoffUs. A restore
+  // covers only the devices whose retry time has come.
   static constexpr uint64_t kRestoreInitialBackoffUs = 250000;
   static constexpr uint64_t kRestoreMaxBackoffUs = 2000000;
-  // A motor's send failure is a repeat (its restore waits out its backoff)
-  // when the motor was isolated for a failed send before, no driving send of
-  // it has gone out since, and its last restore ended less than this long
-  // ago; any other send failure is a first one, restored at once.
-  static constexpr uint64_t kRepeatSendFailureWindowUs = kRestoreMaxBackoffUs;
+  // A device's send failure or reset is a repeat (its restore waits out its
+  // backoff) when its last restore ended (or was interrupted by a reset) less
+  // than this long ago, even if driving sends succeeded in between; any
+  // failure or reset outside this sustained-healthy window is a first one,
+  // restored at once.
+  static constexpr uint64_t kRepeatRestoreWindowUs = kRestoreMaxBackoffUs;
   // A rotor-feedback motor's valid position steps between samples by at most
   // this rotor speed over their interval plus kPositionJumpSlackUs; a larger
   // step is a reset (PollResets). Twice the fastest TalonFX motor's free
@@ -277,6 +279,8 @@ class Gateway {
   bool DeviceUnavailable(uint16_t id) const;
   struct RestoreTimer;
   RestoreTimer& RestoreTimerOf(uint16_t id);
+  static bool WithinRepeatRestoreWindow(const RestoreTimer& timer,
+                                        uint64_t now_us);
   // Adds `id` to the unavailable set afresh: its restore may start at
   // `retry_at_us`, and its backoff starts over.
   void MarkUnavailable(uint16_t id, uint64_t retry_at_us);
@@ -319,18 +323,15 @@ class Gateway {
   Config pending_config_;
   FixedVector<uint16_t, kMaxMotors + kMaxSensors> unavailable_;
   FixedVector<uint16_t, kMaxMotors + kMaxSensors> restoring_ids_;
-  // Motors isolated for a failed send (IsolateFailedMotors) with no driving
-  // send of them out since: one that fails again less than
-  // kRepeatSendFailureWindowUs after its last restore's end waits out its
-  // restore backoff before its next restore.
-  FixedVector<uint16_t, kMaxMotors> send_failed_;
   // One device's restore schedule: when its next restore may start, the
-  // delay after that one if it leaves the device unavailable, and when its
-  // last restore ended.
+  // delay after that one if it leaves the device unavailable or fails/resets
+  // again inside kRepeatRestoreWindowUs, and when its last restore ended (or
+  // was interrupted by a reset).
   struct RestoreTimer {
     uint64_t retry_at_us{};
     uint64_t backoff_us{kRestoreInitialBackoffUs};
     uint64_t restored_at_us{};
+    bool has_restored{false};
   };
   // By configuration slot (motors, then CAN sensors), and one slot shared by
   // any id the configuration does not name (RestoreTimerOf).

@@ -284,7 +284,7 @@ dio_b = 4
   // A refused gain names its motor, slot, key and value.
   for (const auto& [body, named] :
        {std::pair{"slot0 = { p = -0.5 }\n", "slot0.p = -0.5"},
-        std::pair{"slot2 = { g = -0.25 }\n", "slot2.g = -0.25"}}) {
+        std::pair{"slot2 = { v = -0.25 }\n", "slot2.v = -0.25"}}) {
     const std::string config =
         std::string("[subsystems.test.motors.m2]\ncan_id = 2\n") + body;
     try {
@@ -296,6 +296,10 @@ dio_b = 4
       EXPECT_NE(what.find(named), std::string::npos) << what;
     }
   }
+  // Negative finite s and g are accepted (e.g., over-sprung arms).
+  EXPECT_NO_THROW(
+      static_cast<void>(Parse("[subsystems.test.motors.m2]\ncan_id = 2\n"
+                              "slot2 = { s = -0.1, g = -0.25 }\n")));
   ExpectRejected(R"(
 [subsystems.test.sensors.imu]
 type = "Pigeon2"
@@ -1450,20 +1454,22 @@ TEST_F(ManifestTest, SimulationMujocoSeedDefaultsToOneAndTakesTheFullRange) {
   }
 }
 
-// [simulation.mujoco] sleeping: off when no file sets it, on when one does,
-// an include's value kept unless robot.toml sets its own.
+// [simulation.mujoco] sleeping: on by default when no file sets it, off when
+// a file sets sleeping = false, and an include's value is kept unless
+// robot.toml sets its own.
 // REQ-DEV-37
-TEST_F(ManifestTest, SimulationMujocoSleepingIsOffUnlessAFileSetsIt) {
+TEST_F(ManifestTest, SimulationMujocoSleepingIsOnUnlessAFileSetsIt) {
   Write("robot.xml", "<mujoco/>\n");
   const struct {
     const char* robot_line;  // robot.toml's, after robot_model
     const char* base;        // base.toml, included when set
     bool sleeping;
   } cases[] = {
-      {"", nullptr, false},
+      {"", nullptr, true},
       {"sleeping = true\n", nullptr, true},
       {"sleeping = false\n", nullptr, false},
-      {"", "[simulation.mujoco]\nsleeping = true\n", true},
+      {"", "[simulation.mujoco]\nsleeping = false\n", false},
+      {"sleeping = true\n", "[simulation.mujoco]\nsleeping = false\n", true},
       {"sleeping = false\n", "[simulation.mujoco]\nsleeping = true\n", false},
   };
   for (const auto& c : cases) {

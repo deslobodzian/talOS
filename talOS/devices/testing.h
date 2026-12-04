@@ -61,14 +61,24 @@
 // and a following follower its master's, sign-flipped for oppose_master.
 // Unlike the gateway, enabling or disabling does not start a new epoch, and
 // requests are not checked against the config id, motor limits or soft
-// limits. A request also shows one State sooner than through the gateway:
-// each tick collects the requests published before it and applies them in
-// that tick's State, so a request built from one State moves the ideal
-// motors (and sets the reported voltage) in the next, while the gateway
-// reads its devices before it accepts the command it drains in a tick, so
-// its effect first shows in the State after that one, and a node reading
-// it through the bridge sees it later still
-// (simhardware_differential_test.cc).
+// limits. Three further differences from hardware::Gateway over
+// hardware::SimBackend are intentional and pinned in
+// simhardware_differential_test.cc:
+// 1. Latency (1 State earlier): each tick collects the requests published
+//    before it and applies them in that tick's State, so a request built from
+//    one State moves the ideal motors (and sets the reported voltage) in the
+//    next, while the gateway reads its devices before it accepts the command
+//    it drains in a tick, so its effect first shows in the State after that
+//    one, and a node reading it through the bridge sees it later still.
+// 2. Unscripted motor defaults: until set_motor() scripts them, SimHardware
+//    reports temperature_c = 0 and supply_current_a = 0 (whatever voltage is
+//    applied), whereas SimBackend reports placeholder ambient 25 °C and
+//    |voltage| / 12 * supply_limit_a (talOS/hardware/sim_backend.h).
+// 3. reboot() feedback continuity: reboot() starts a new boot without
+//    re-running Backend::Configure, so scripted and ideal motor/sensor
+//    positions and velocities carry on across the reboot (only disconnected
+//    last-frame history clears), whereas a rebooted Gateway + SimBackend runs
+//    Configure and restarts feedback at SimMotorStartRot / SimSensorStartRot.
 //
 // Each period it also publishes the bridge's /hw/status: the states and
 // Driver Station packets it sent, configured, and the exact simulated gateway
@@ -218,9 +228,11 @@ class SimHardware {
   // A RoboRIO reboot: every output goes neutral until a node sends a request
   // built from a State of the new boot, later states and Driver Station
   // packets carry a new boot id, the tick sequence and device reset count
-  // start over, and the Driver Station mode generation restarts. Feedback and
-  // the gateway clock carry on, but a device disconnected since before the
-  // reboot has had no frame this boot (set_connected).
+  // start over, and the Driver Station mode generation restarts. Unlike a
+  // rebooted Gateway + SimBackend (which re-runs Configure and restarts every
+  // device at SimMotorStartRot / SimSensorStartRot), feedback and the gateway
+  // clock carry on without Configure, except that a device disconnected since
+  // before the reboot has had no frame this boot (set_connected).
   void reboot();
 
   // The Driver Station packet to forward from now on, stamped with the sim

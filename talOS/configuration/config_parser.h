@@ -179,8 +179,8 @@ struct SimulationMujocoConfig {
   // is signed 64-bit; a negative one is refused).
   std::uint64_t seed{1};
   // Whether MuJoCo puts resting free bodies to sleep (the robot's never
-  // sleep): off unless a file sets it.
-  bool sleeping{false};
+  // sleep): on by default unless a file sets sleeping = false.
+  bool sleeping{true};
   bool operator==(const SimulationMujocoConfig&) const = default;
 };
 

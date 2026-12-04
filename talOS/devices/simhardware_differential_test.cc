@@ -51,7 +51,8 @@
 // CANcoder from there by different arithmetic, so its positions are
 // compared to 1e-12 rotations (around the circle) rather than bit for bit.
 //
-// Intended differences, not compared:
+// Intended differences from hardware::Gateway + hardware::SimBackend,
+// documented in testing.h and pinned below:
 // - a neutral motor's motion (as in follower_differential_test.cc), so
 //   positions are compared only under a position demand and velocities only
 //   under a velocity demand;
@@ -59,7 +60,16 @@
 //   collects it, the gateway one State later (Endpoint::Tick reads the
 //   backend before it accepts the command it drains). The motion comparison
 //   lets the gateway accept each command one tick before the tick it
-//   compares; SimHardwareLatency pins the difference itself.
+//   compares; SimHardwareLatency pins the difference itself;
+// - unscripted motor defaults: SimHardware reports temperature_c == 0 and
+//   supply_current_a == 0, whereas SimBackend reports 25 °C and
+//   |voltage| / 12 * supply_limit_a (pinned by
+//   SimHardwareDifferences.UnscriptedMotorDefaultsDifferFromSimBackend);
+// - reboot() feedback continuity: SimHardware::reboot() preserves scripted
+//   and ideal feedback without re-running Configure, whereas a rebooted
+//   Gateway + SimBackend re-runs Configure and resets positions to
+//   SimMotorStartRot / SimSensorStartRot (pinned by
+//   SimHardwareDifferences.RebootPreservesFeedbackUnlikeFreshGatewayConfigure).
 
 #include <gtest/gtest.h>
 
@@ -756,6 +766,183 @@ can_id = 1
 
   EXPECT_EQ(sim_first, 1);
   EXPECT_EQ(gateway_first, 2);
+}
+
+// REQ-DEV-07: unscripted motors in SimHardware report temperature_c == 0 and
+// supply_current_a == 0 both at rest and under applied voltage, whereas
+// hardware::SimBackend reports placeholder ambient 25 °C and
+// |voltage| / 12 * supply_limit_a (testing.h, sim_backend.h). Both agree on
+// the applied voltage itself.
+TEST(SimHardwareDifferences, UnscriptedMotorDefaultsDifferFromSimBackend) {
+  constexpr std::string_view kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 50000
+[subsystems.mech.motors.motor]
+can_id = 1
+supply_limit_a = 40.0
+max_voltage = 12.0
+)";
+  auto sim = Sim::FromToml(kToml);
+  const auto config =
+      config::ParseRobotConfig(detail::SimAccess::config_path(sim));
+  const auto motor =
+      detail::HardwareAccess::device_id(config, "mech", Kind::kMotor, "motor");
+  const std::vector<std::uint16_t> order{motor};
+
+  SimHardware hw{sim};
+  hw.ideal_motors();
+  hw.enable();
+  sim.step(5ms);
+
+  hardware::Config gateway_config = config.hardware;
+  gateway_config.commissioned = true;
+  hardware::SimBackend backend;
+  hardware::Gateway gateway{gateway_config, backend, kBootId};
+  std::uint64_t now_us = 1000;
+  gateway.Tick(now_us, true);
+
+  // At rest (neutral): SimHardware reports 0 °C / 0 A; SimBackend 25 °C / 0 A.
+  {
+    const auto sim_state = LatestState(sim);
+    const auto gw_state = gateway.snapshot();
+    const auto* sim_m = MotorOf(sim_state, motor);
+    const auto* gw_m = MotorOf(gw_state, motor);
+    ASSERT_NE(sim_m, nullptr);
+    ASSERT_NE(gw_m, nullptr);
+    EXPECT_DOUBLE_EQ(sim_m->voltage, 0.0);
+    EXPECT_DOUBLE_EQ(gw_m->voltage, 0.0);
+    EXPECT_DOUBLE_EQ(sim_m->temperature_c, 0.0);
+    EXPECT_DOUBLE_EQ(sim_m->supply_current_a, 0.0);
+    EXPECT_DOUBLE_EQ(gw_m->temperature_c, 25.0);
+    EXPECT_DOUBLE_EQ(gw_m->supply_current_a, 0.0);
+  }
+
+  // Under a 6.0 V demand (with supply_limit_a = 40.0 A): both report 6.0 V,
+  // SimHardware keeps 0 °C / 0 A, and SimBackend reports 25 °C / 20.0 A.
+  const std::map<std::uint16_t, hardware::MotorRequest> drive_6v{
+      {motor, {.id = motor, .mode = Mode::kVoltage, .demand = 6.0}}};
+  SendRequest(sim, "mech", CommandFor(LatestState(sim), order, drive_6v));
+  sim.step(5ms);
+  ASSERT_TRUE(gateway.Accept(CommandFor(gateway.snapshot(), order, drive_6v), 1,
+                             now_us));
+  gateway.Tick(now_us += kPeriodUs, true);
+
+  const auto sim_state = LatestState(sim);
+  const auto gw_state = gateway.snapshot();
+  const auto* sim_m = MotorOf(sim_state, motor);
+  const auto* gw_m = MotorOf(gw_state, motor);
+  ASSERT_NE(sim_m, nullptr);
+  ASSERT_NE(gw_m, nullptr);
+  EXPECT_DOUBLE_EQ(sim_m->voltage, 6.0);
+  EXPECT_DOUBLE_EQ(gw_m->voltage, 6.0);
+  EXPECT_DOUBLE_EQ(sim_m->temperature_c, 0.0);
+  EXPECT_DOUBLE_EQ(sim_m->supply_current_a, 0.0);
+  EXPECT_DOUBLE_EQ(gw_m->temperature_c, 25.0);
+  EXPECT_DOUBLE_EQ(gw_m->supply_current_a, 6.0 / 12.0 * 40.0);
+}
+
+// REQ-DEV-07: SimHardware::reboot() starts a new boot (new boot_id, epoch 1,
+// sequence restarted, outputs neutral) while keeping scripted and ideal
+// motor/sensor feedback without re-running Configure, whereas a rebooted
+// hardware::Gateway + hardware::SimBackend runs Configure and restarts every
+// motor and CANcoder at SimMotorStartRot / SimSensorStartRot (testing.h).
+TEST(SimHardwareDifferences,
+     RebootPreservesFeedbackUnlikeFreshGatewayConfigure) {
+  constexpr std::string_view kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 50000
+[subsystems.mech.sensors.angle]
+type = "CANcoder"
+can_id = 2
+offset_rot = 0.25
+[subsystems.mech.motors.arm]
+can_id = 1
+feedback = "RemoteCANcoder"
+feedback_sensor = "angle"
+sensor_to_mechanism_ratio = 2.0
+[subsystems.mech.motors.wheel]
+can_id = 3
+)";
+  auto sim = Sim::FromToml(kToml);
+  const auto config =
+      config::ParseRobotConfig(detail::SimAccess::config_path(sim));
+  const auto arm =
+      detail::HardwareAccess::device_id(config, "mech", Kind::kMotor, "arm");
+  const auto wheel =
+      detail::HardwareAccess::device_id(config, "mech", Kind::kMotor, "wheel");
+  const auto angle = detail::HardwareAccess::device_id(
+      config, "mech", Kind::kCANcoder, "angle");
+  const auto& subsystem_order = config.subsystems.at("mech").motors;
+  std::vector<std::uint16_t> gateway_order;
+  for (const auto& m : config.hardware.motors) gateway_order.push_back(m.id);
+
+  SimHardware hw{sim};
+  hw.ideal_motors();
+  hw.enable();
+  sim.step(5ms);
+
+  hardware::Config gateway_config = config.hardware;
+  gateway_config.commissioned = true;
+  hardware::SimBackend backend;
+  hardware::Gateway gateway{gateway_config, backend, kBootId};
+  std::uint64_t now_us = 1000;
+  gateway.Tick(now_us, true);
+
+  // Move both motors away from their Configure start positions (wheel: 0 ->
+  // 3.5 rot; arm: 0.125 -> 1.25 rot, which puts angle at 2.5 -> -0.5 rot).
+  const std::map<std::uint16_t, hardware::MotorRequest> move{
+      {arm, {.id = arm, .mode = Mode::kPosition, .demand = 1.25}},
+      {wheel, {.id = wheel, .mode = Mode::kPosition, .demand = 3.5}},
+  };
+  SendRequest(sim, "mech", CommandFor(LatestState(sim), subsystem_order, move));
+  sim.step(5ms);
+  ASSERT_TRUE(gateway.Accept(
+      CommandFor(gateway.snapshot(), gateway_order, move), 1, now_us));
+  gateway.Tick(now_us += kPeriodUs, true);
+
+  const auto pre_sim = LatestState(sim);
+  const auto pre_gw = gateway.snapshot();
+  ASSERT_DOUBLE_EQ(MotorOf(pre_sim, wheel)->position_rot, 3.5);
+  ASSERT_DOUBLE_EQ(MotorOf(pre_gw, wheel)->position_rot, 3.5);
+  ASSERT_DOUBLE_EQ(MotorOf(pre_sim, arm)->position_rot, 1.25);
+  ASSERT_DOUBLE_EQ(MotorOf(pre_gw, arm)->position_rot, 1.25);
+
+  // Reboot both sides: SimHardware calls reboot(); the gateway starts a new
+  // boot over a fresh SimBackend (running Configure).
+  hw.reboot();
+  sim.step(5ms);
+  const auto post_sim = LatestState(sim);
+
+  hardware::SimBackend rebooted_backend;
+  hardware::Gateway rebooted_gateway{gateway_config, rebooted_backend,
+                                     kBootId + 1};
+  rebooted_gateway.Tick(now_us += kPeriodUs, true);
+  const auto post_gw = rebooted_gateway.snapshot();
+
+  // Both boots start a fresh boot_id, restarted sequence, and neutral outputs
+  // (the fresh Gateway's first enabled tick also advances epoch 1 -> 2).
+  EXPECT_NE(post_sim.boot_id, pre_sim.boot_id);
+  EXPECT_NE(post_gw.boot_id, pre_gw.boot_id);
+  EXPECT_EQ(post_sim.epoch, 1u);
+  EXPECT_EQ(post_gw.epoch, 2u);
+  EXPECT_EQ(post_sim.sequence, 1u);
+  EXPECT_EQ(post_gw.sequence, 1u);
+  EXPECT_EQ(hw.applied_motor("mech", "wheel").mode, Mode::kNeutral);
+  EXPECT_EQ(hw.applied_motor("mech", "arm").mode, Mode::kNeutral);
+
+  // Kept difference: SimHardware preserves the pre-reboot feedback without
+  // Configure, whereas the rebooted Gateway + SimBackend re-runs Configure and
+  // resets every device to SimMotorStartRot / SimSensorStartRot.
+  EXPECT_DOUBLE_EQ(MotorOf(post_sim, wheel)->position_rot, 3.5);
+  EXPECT_DOUBLE_EQ(MotorOf(post_sim, arm)->position_rot, 1.25);
+  EXPECT_LE(CircularDistance(SensorOf(post_sim, angle)->position_rot, -0.5),
+            1e-12);
+
+  EXPECT_DOUBLE_EQ(MotorOf(post_gw, wheel)->position_rot, 0.0);
+  EXPECT_DOUBLE_EQ(MotorOf(post_gw, arm)->position_rot, 0.25 / 2.0);
+  EXPECT_DOUBLE_EQ(SensorOf(post_gw, angle)->position_rot, 0.25);
 }
 
 }  // namespace

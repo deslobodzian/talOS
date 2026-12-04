@@ -117,7 +117,9 @@ with no device at all, or no motor, is valid: a robot is brought up (link,
 Driver Station, telemetry) before its first mechanism, and with no motor or
 CAN sensor there is no feedback to lose, so no total-loss fault. Configuration
 validation rejects duplicate IDs/names/addresses, invalid numeric values,
-remote encoder references that do not exist on the motor's bus, a
+remote encoder references that do not exist on the motor's bus, a remote
+CANcoder read by independent motors (only a master and its followers may share
+one; a refusal names the CANcoder and both motors), a
 `status_hz` giving fewer than four status periods per `command_timeout_us`
 (feedback that old is invalid; see "Fault scope" below), and a
 `[robot] period_us` outside [1000, 20000] µs (the RoboRIO loop's period, which
@@ -390,8 +392,9 @@ inertia/friction, the robot's start pose and the MuJoCo model:
   today `"rebuilt_2026"`; absent or `""` is flat carpet) and `seed`
   (optional, default 1: the seed the MuJoCo gateway gives the field's game
   rules to draw from, an integer from 0 to 2^63 - 1, the non-negative range
-  of a TOML integer) and `sleeping` (optional boolean, default false: true
+  of a TOML integer) and `sleeping` (optional boolean, default true: true
   lets MuJoCo put resting game pieces to sleep, the robot's bodies never;
+  false keeps every resting game piece awake;
   [what it changes](../simulation/mujoco/README.md#when-the-host-cannot-hold-real-time)).
   The file
   that sets `robot_model` sets the whole model: `robot_model_files` comes
@@ -419,6 +422,9 @@ default) in `PhysicsOptions` and binds `swerve_modules` (`SetSwerveModules`), `h
 pushed config.
 
 Each `[subsystems.<sub>.motors.<motor>.slot0]` (also `slot1`, `slot2`) accepts
+gains `p`, `i`, `d`, `v`, and `a` (finite and 0 or more), `s` and `g` (any
+finite number, negative values included, matching Phoenix 6 for e.g. an
+over-sprung arm), and
 `gravity_type = "ElevatorStatic"` (default; alias `"Elevator"`) or
 `gravity_type = "ArmCosine"` (alias `"Arm"`). Gain `g` supplies constant
 elevator compensation or cosine arm compensation, respectively, with the arm
@@ -808,10 +814,18 @@ authorize them after recovery.
 on a worker while ticks, state publication and unrelated outputs continue.
 Each unavailable device has its own restore backoff
 (`Gateway::kRestoreInitialBackoffUs`, 250 ms, doubling to
-`kRestoreMaxBackoffUs`, 2 s): a device made unavailable afresh (a reset, a
-first send failure, a configure or a restore that leaves it unavailable)
-starts it over, whatever another device's backoff is, a reset or a first
-send failure restoring it at once; each failed restore of it doubles it. One
+`kRestoreMaxBackoffUs`, 2 s) and sustained-healthy window
+(`Gateway::kRepeatRestoreWindowUs`, 2 s): a device made unavailable afresh (a
+first reset or send failure, one 2 s or more after its last restore ended, or a
+configure or restore that leaves it unavailable) starts its backoff over at
+250 ms, whatever another device's backoff is, with a fresh reset or send
+failure restoring at once; each failed restore of it, and each repeat send
+failure or repeat reset less than `Gateway::kRepeatRestoreWindowUs` (2 s) after
+its last restore ended (even if driving sends succeeded in between), waits out
+its backoff and doubles it up to 2 s. A flapping reset arriving while the
+device is already waiting out backoff leaves its schedule unchanged; a first
+reset interrupting an in-flight restore retries once the in-flight restore
+ends, while further mid-restore resets inside the 2 s window back off. One
 restore runs at a time and covers only the unavailable devices whose retry
 time has come; the others stay masked until theirs. The gateway masks the chain
 (`RestoredWith`, `feedback.h`, and any listed CAN sensor) in every State read
@@ -825,26 +839,19 @@ invalid.
 same unavailable set: their followers and dependents go neutral at once, the
 rest of the command keeps applying (unless the isolation leaves the State
 Accept publishes no valid motion sample: total loss, below, judged there
-too), and restore re-applies the chain's config, at once after the first
+too), and restore re-applies the chain's config, at once after a fresh
 failure, before a fresh command retries the send. The neutral send to a
 newly isolated chain can fail on another motor, which is isolated in turn
 and the pass repeated; every pass but the last isolates one more motor, so
 the passes number at most one more than the motor count. The set holds every configured motor
 and CAN sensor; a send-failed motor the gateway cannot add (only ids a
 backend names outside the configuration can fill it) is a global apply
-failure. A motor that keeps failing
-(a send fails again, neutral or driving, before a driving send of it goes
-out and less than `Gateway::kRepeatSendFailureWindowUs`, 2 s, after its last
-restore ended) is re-isolated on that retry and restored again only after its
-backoff, which doubles, without a global fault; a failure after a driving
-send went out, or 2 s or more after its restore ended, is a first failure
-again. So neither of these backs off, and each restore re-sends the
-chain's configuration over CAN: a motor whose driving sends alternate
-between failing and going out is restored after every failure (every
-fourth tick when a restore takes one tick: it starts on the tick after the
-failure, ends on the next, the tick after that drives, and the next send
-fails), and a device that resets again and again is restored after every
-reset, since a reset restarts its backoff and is restored at once.
+failure. Repeat send failures (including alternating failures where single
+driving sends succeed in between) and rapid repeated resets within 2 s of the
+device's last restore are therefore both rate-limited by that device's
+exponential backoff (250 ms to 2 s) without raising a global fault, while a
+failure or reset 2 s or more after its last restore ended is a fresh one,
+restored at once.
 Repeat failures do not count as `apply_failure_count`, and the motor
 is invalid in every State but those read between a restore's end and the
 next send's failure, its demands counting in `neutralized_motor_count`.

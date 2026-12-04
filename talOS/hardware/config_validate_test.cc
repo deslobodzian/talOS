@@ -232,5 +232,220 @@ TEST(ConfigValidate, WildcardCanBusBesideANamedOneIsRefused) {
   }
 }
 
+// Two independent motor groups cannot share a remote CANcoder: only a master
+// and its followers drive one physical shaft. A master and its follower(s)
+// sharing a CANcoder remain accepted in any manifest order, while two
+// independent masters (or motors belonging to different master groups) are
+// refused by IsValid and Validate, naming the CANcoder and both motors.
+// REQ-CONTRACT-17
+TEST(ConfigValidate, RemoteCancoderCannotBeSharedByIndependentMotors) {
+  const auto make_cancoder = [] {
+    SensorConfig s;
+    s.id = 10;
+    s.name = "arm_cc";
+    s.kind = SensorKind::kCANcoder;
+    s.can_id = 10;
+    s.bus = "rio";
+    return s;
+  };
+  const auto make_motor = [](uint16_t id, std::string_view name, int can_id,
+                             uint16_t master_id, uint16_t sensor_id) {
+    MotorConfig m;
+    m.id = id;
+    m.name = name;
+    m.can_id = can_id;
+    m.bus = "rio";
+    m.master_id = master_id;
+    if (sensor_id != 0) {
+      m.feedback = Feedback::kRemoteCANcoder;
+      m.feedback_sensor_id = sensor_id;
+    }
+    return m;
+  };
+
+  // Accepted: master + follower on same CANcoder (master first and follower
+  // first), and two followers of one master on the same CANcoder.
+  {
+    Config master_first;
+    master_first.sensors.push_back(make_cancoder());
+    master_first.motors.push_back(make_motor(1, "left", 1, 0, 10));
+    master_first.motors.push_back(make_motor(2, "right", 2, 1, 10));
+    EXPECT_TRUE(IsValid(master_first));
+    EXPECT_NO_THROW(Validate(master_first));
+
+    Config follower_first;
+    follower_first.sensors.push_back(make_cancoder());
+    follower_first.motors.push_back(make_motor(2, "right", 2, 1, 10));
+    follower_first.motors.push_back(make_motor(1, "left", 1, 0, 10));
+    EXPECT_TRUE(IsValid(follower_first));
+    EXPECT_NO_THROW(Validate(follower_first));
+
+    Config two_followers_same_master;
+    two_followers_same_master.sensors.push_back(make_cancoder());
+    two_followers_same_master.motors.push_back(
+        make_motor(1, "master", 1, 0, 0));
+    two_followers_same_master.motors.push_back(
+        make_motor(2, "follow_a", 2, 1, 10));
+    two_followers_same_master.motors.push_back(
+        make_motor(3, "follow_b", 3, 1, 10));
+    EXPECT_TRUE(IsValid(two_followers_same_master));
+    EXPECT_NO_THROW(Validate(two_followers_same_master));
+  }
+
+  const auto expect_refused = [](const Config& config,
+                                 std::string_view first_motor,
+                                 std::string_view second_motor) {
+    EXPECT_FALSE(IsValid(config));
+    EXPECT_EQ(TryConfigurationId(config), 0u);
+    try {
+      Validate(config);
+      ADD_FAILURE() << "independent motors sharing CANcoder validated";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      for (const std::string_view named :
+           {std::string_view{"arm_cc"}, first_motor, second_motor}) {
+        EXPECT_NE(what.find(named), std::string::npos) << named << ": " << what;
+      }
+    }
+  };
+
+  // Refused: two independent master motors reading the same CANcoder.
+  {
+    Config two_masters;
+    two_masters.sensors.push_back(make_cancoder());
+    two_masters.motors.push_back(make_motor(1, "arm_a", 1, 0, 10));
+    two_masters.motors.push_back(make_motor(2, "arm_b", 2, 0, 10));
+    expect_refused(two_masters, "arm_a", "arm_b");
+    Config decoded;
+    ASSERT_TRUE(DeserializeConfig(SerializeConfig(two_masters), decoded));
+    expect_refused(decoded, "arm_a", "arm_b");
+  }
+
+  // Refused: master A and a follower of independent master B sharing a
+  // CANcoder.
+  {
+    Config master_and_other_follower;
+    master_and_other_follower.sensors.push_back(make_cancoder());
+    master_and_other_follower.motors.push_back(
+        make_motor(1, "arm_a", 1, 0, 10));
+    master_and_other_follower.motors.push_back(make_motor(2, "arm_b", 2, 0, 0));
+    master_and_other_follower.motors.push_back(
+        make_motor(3, "arm_b_follow", 3, 2, 10));
+    expect_refused(master_and_other_follower, "arm_a", "arm_b_follow");
+  }
+
+  // Refused: two followers of different independent masters sharing a
+  // CANcoder.
+  {
+    Config followers_of_different_masters;
+    followers_of_different_masters.sensors.push_back(make_cancoder());
+    followers_of_different_masters.motors.push_back(
+        make_motor(1, "arm_a", 1, 0, 0));
+    followers_of_different_masters.motors.push_back(
+        make_motor(2, "arm_a_follow", 2, 1, 10));
+    followers_of_different_masters.motors.push_back(
+        make_motor(3, "arm_b", 3, 0, 0));
+    followers_of_different_masters.motors.push_back(
+        make_motor(4, "arm_b_follow", 4, 3, 10));
+    expect_refused(followers_of_different_masters, "arm_a_follow",
+                   "arm_b_follow");
+  }
+}
+
+// Phoenix 6 accepts negative static (kS) and gravity (kG) feedforward gains
+// (e.g., an over-sprung arm), while proportional/integral/derivative and
+// velocity/acceleration gains remain non-negative, and every gain must be
+// finite. Validate names the motor, slot and key on every refusal.
+// REQ-CONTRACT-17
+TEST(ConfigValidate, SlotGainsAllowFiniteNegativeSAndGOnly) {
+  const auto with_gain = [](std::size_t slot, char key, double value) {
+    Config c;
+    MotorConfig m;
+    m.id = 1;
+    m.name = "arm";
+    m.can_id = 1;
+    auto& g = m.slots[slot];
+    switch (key) {
+      case 'p':
+        g.p = value;
+        break;
+      case 'i':
+        g.i = value;
+        break;
+      case 'd':
+        g.d = value;
+        break;
+      case 's':
+        g.s = value;
+        break;
+      case 'v':
+        g.v = value;
+        break;
+      case 'a':
+        g.a = value;
+        break;
+      case 'g':
+        g.g = value;
+        break;
+    }
+    c.motors.push_back(m);
+    return c;
+  };
+  const auto expect_refused = [](const Config& c, std::size_t slot, char key) {
+    EXPECT_FALSE(IsValid(c));
+    EXPECT_EQ(TryConfigurationId(c), 0u);
+    try {
+      Validate(c);
+      ADD_FAILURE() << "slot" << slot << "." << key << " validated";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      const std::string field = "slot" + std::to_string(slot) + "." + key;
+      EXPECT_NE(what.find("arm"), std::string::npos) << what;
+      EXPECT_NE(what.find(field), std::string::npos) << what;
+    }
+  };
+
+  // Finite negative s and g are accepted across all slots and round-trip on
+  // the wire.
+  for (std::size_t slot = 0; slot < 3; ++slot) {
+    for (const char key : {'s', 'g'}) {
+      for (const double value :
+           {-0.0, -std::numeric_limits<double>::min(), -0.25, -12.0}) {
+        SCOPED_TRACE("slot" + std::to_string(slot) + "." + key + "=" +
+                     std::to_string(value));
+        const Config c = with_gain(slot, key, value);
+        EXPECT_TRUE(IsValid(c));
+        EXPECT_NO_THROW(Validate(c));
+        Config decoded;
+        ASSERT_TRUE(DeserializeConfig(SerializeConfig(c), decoded));
+        EXPECT_TRUE(IsValid(decoded));
+      }
+      for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity(),
+                               -std::numeric_limits<double>::infinity()}) {
+        SCOPED_TRACE("slot" + std::to_string(slot) + "." + key);
+        expect_refused(with_gain(slot, key, bad), slot, key);
+      }
+    }
+  }
+
+  // p, i, d, v, a accept 0 (including -0.0) and positive finite values, and
+  // refuse any negative or non-finite value.
+  for (const char key : {'p', 'i', 'd', 'v', 'a'}) {
+    for (const double ok : {0.0, -0.0, 0.5}) {
+      const Config c = with_gain(1, key, ok);
+      EXPECT_TRUE(IsValid(c));
+      EXPECT_NO_THROW(Validate(c));
+    }
+    for (const double bad : {-std::numeric_limits<double>::min(), -0.5,
+                             std::numeric_limits<double>::quiet_NaN(),
+                             std::numeric_limits<double>::infinity(),
+                             -std::numeric_limits<double>::infinity()}) {
+      SCOPED_TRACE(std::string("slot2.") + key);
+      expect_refused(with_gain(2, key, bad), 2, key);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace talos::hardware
