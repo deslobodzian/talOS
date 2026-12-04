@@ -373,11 +373,62 @@ Handles are named by their device key in the subsystem config
 | `talos::AllowUntargetedOutputs(node)` (constructor only; a test or bench fixture with no producer): outputs drive on `robot_enabled` alone, and `--describe` marks the hardware request `untargeted_outputs`. Refused with `std::logic_error` after construction or when the binary is started with `--targeted-outputs` (passed by the launcher whenever `--describe` declared a `hardware_request` without `untargeted_outputs`, unless `--allow-graph-errors` is set; ignored under `--describe`) | `talos.allow_untargeted_outputs(node)` (in `__init__`; later or under `--targeted-outputs` raises `TalosError`) |
 | `node.extension<talos::HardwareLink>().sample_time()`: node-clock `Time` the latest hardware state was sampled at, `nullopt` while stale or before the bridge's clock mapping converges (8 states) | `talos.hardware_sample_time_ns(node)` (int ns, or `None`) |
 | `node.extension<talos::HardwareLink>().enabled()`, `.fresh()` / `.fresh(max_age)`, and `.age()` | `link = talos.HardwareLink(node)`; `link.enabled`; `link.fresh()` / `link.fresh(max_age)` (`None` uses command timeout; seconds or `datetime.timedelta`); `link.age` (float seconds, `math.inf` before the first state); `link.sample_time` (int ns or `None`) |
+| `node.extension<talos::HardwareLink>().output_interruptions()`: how many times the node's outputs may have gone neutral whatever it requested ([output interruptions](#output-interruptions)) | `link.output_interruptions` (int) |
 | `Motor` / `CANcoder`: `position_time()`, `velocity_time()`; `Gyro`: `yaw_time()`, `yaw_rate_time()` | same names as properties: integer node-clock nanoseconds, or `None` |
 | `Motor` / `CANcoder`: `position_age()`, `velocity_age()`: the sample's age at the State it arrived in, `std::optional<Duration>`, read from that State (no clock mapping needed); `nullopt` unless `connected()` or when the age is unknown | same names as properties: integer nanoseconds, or `None` |
 
 Actuator flush and disable semantics are in
 [Architecture: The tick](../ARCHITECTURE.md#the-tick).
+
+### Output interruptions
+
+`HardwareLink::output_interruptions()` (C `talos_hardware_output_interruptions`,
+Python `HardwareLink.output_interruptions`) counts the times the node's
+outputs may have gone neutral whatever it requested, for a node that keeps
+something across ticks only while its outputs were driven (a hold's latch, a
+ramp, a debounce). It counts each pair of consecutive hardware requests the
+flush sent (the last one paired with a request built now) across which:
+
+- the latched hardware state is of another gateway boot or epoch than the
+  state the earlier request echoed. Every gateway invalidation neutralizes
+  every output and starts an epoch (a command expiry, a disable or an
+  enable, total feedback loss, an apply failure, a reconfiguration; the
+  RoboRIO's loop watchdog acts only past an expiry, which the next gateway
+  tick invalidates), and a request drives only in the boot and epoch it
+  echoes; or
+- more than the node's owner timeout
+  ([The tick](../ARCHITECTURE.md#the-tick)) passed between the `now()` of the
+  `update()`s that built them: the bridge may have timed the node out, which
+  starts no epoch. Exactly the owner timeout is not counted, as the bridge
+  keeps the demand then.
+
+A pair counts once, however many of these hold. The count is 0 until the
+node's first request and across it and never decreases: compare it with a
+value read earlier. Read inside `update()`, it already counts the pair that
+update's own request closes, so the `update()` that builds the first request
+able to drive after a neutral it counts reads it advanced.
+
+Not counted:
+
+- a bridge timeout the node's clock cannot see. The bridge times requests as
+  it takes them, after each `update()` ran to its flush and after its own
+  latency, so a gap over the owner timeout only by the later `update()`'s run
+  plus that latency, less the earlier one's, is not counted; that neutral
+  lasted at most as long;
+- a motor the gateway neutralizes alone for invalid feedback (a device
+  reset, its remote CANcoder's or master's, a failed send), which starts no
+  epoch; its `connected()` reads false in the states that mask it;
+- a hardware bridge restart shorter than `command_timeout_us`: the new bridge
+  merges the node's outputs neutral until its next request arrives;
+- the flush's own neutral (no `robot_enabled` or no live target), which
+  `robot_enabled` and `Target::get()` already show.
+
+It is a function of the node's latched states and its `update()` times, so a
+replay reproduces it. Both the robot gateway and `testing::SimHardware` start
+an epoch on each enable and disable, so a disabled spell advances it twice
+(disable and enable) when a request went out between them, alongside command
+expiry, total feedback loss, `reboot()`, and a request gap past the owner
+timeout.
 
 ### Mechanism building blocks
 

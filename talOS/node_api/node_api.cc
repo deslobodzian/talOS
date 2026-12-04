@@ -735,6 +735,14 @@ int32_t talos_hardware_age(TalosNode* node, int64_t* out_ns) {
   });
 }
 
+int32_t talos_hardware_output_interruptions(TalosNode* node, uint64_t* out) {
+  return Guard<int32_t>(TALOS_ERR, [&] {
+    if (out == nullptr) throw std::invalid_argument("null out");
+    *out = EnsureLink(node).output_interruptions();
+    return TALOS_OK;
+  });
+}
+
 int32_t talos_motor_set(TalosNode* node, int64_t index, int32_t mode,
                         double demand, double ff_volts, int32_t slot) {
   return Guard<int32_t>(TALOS_ERR, [&] {

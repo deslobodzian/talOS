@@ -24,6 +24,7 @@
 #include "talOS/hardware/boot_history.h"
 #include "talOS/hardware/feedback.h"
 #include "talOS/hardware/gate.h"
+#include "talOS/hardware/merge.h"
 #include "talOS/hardware/packet.h"
 #include "talOS/introspection/names.h"
 #include "talOS/node/access.h"
@@ -245,7 +246,31 @@ struct HardwareLink::Impl {
   // maps the newest state.
   Subscription<::bridge::BridgeStatus> bridge_status;
 
+  // output_interruptions(): the bridge's owner timeout for this node, the
+  // gateway boot and epoch the last request the flush sent echoed and the
+  // node.now() of the update() that built it (valid once `flushed`), and
+  // the request pairs counted up to that request.
+  Duration owner_timeout{};
+  bool flushed = false;
+  std::uint64_t flushed_boot_id = 0;
+  std::uint64_t flushed_epoch = 0;
+  Time flushed_at{};
+  std::uint64_t interruptions = 0;
+
   explicit Impl(Node& n) : node{n} {}
+
+  // Whether the pair of the last request sent and one built now counts
+  // (HardwareLink::output_interruptions). Within one boot the epoch only
+  // grows, and a retired boot's state is never latched again, so once true
+  // it stays true until the next request is sent.
+  bool InterruptedSinceFlush() const {
+    return flushed &&
+           (state.boot_id != flushed_boot_id || state.epoch != flushed_epoch ||
+            node.now() - flushed_at > owner_timeout);
+  }
+  std::uint64_t Interruptions() const {
+    return interruptions + (InterruptedSinceFlush() ? 1 : 0);
+  }
 
   bool Fresh() const {
     return have_state && node.now() - state_published < timeout;
@@ -558,6 +583,13 @@ struct HardwareLink::Impl {
       if (packet.size > 0) {
         detail::NodeAccess::publisher_send(node, request, &packet,
                                            sizeof packet);
+        // This request closes the pair InterruptedSinceFlush judged, with
+        // the same state and node.now() update() read it with.
+        interruptions = Interruptions();
+        flushed = true;
+        flushed_boot_id = command.boot_id;
+        flushed_epoch = command.epoch;
+        flushed_at = node.now();
       }
     }
     // Outputs held back: enabled, not targeted, and update() set one
@@ -588,6 +620,12 @@ HardwareLink::HardwareLink(Node& node) : impl_{std::make_unique<Impl>(node)} {
   impl.config_id = hardware::ConfigurationId(impl.config.hardware);
   impl.timeout =
       std::chrono::microseconds{impl.config.hardware.command_timeout_us};
+  // The bridge's rule for this subsystem, from the same period it takes.
+  impl.owner_timeout = std::chrono::microseconds{hardware::OwnerTimeoutUs(
+      static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(node.period())
+              .count()),
+      impl.config.hardware.command_timeout_us)};
   impl.state_subscription = detail::NodeAccess::add_subscription(
       node, hardware::kStateTopic, sizeof(Packet), alignof(Packet),
       schema::Of<Packet>(), /*optional=*/false,
@@ -610,6 +648,10 @@ Duration HardwareLink::age() const { return impl_->Age(); }
 
 std::optional<Time> HardwareLink::sample_time() const {
   return impl_->SampleTime();
+}
+
+std::uint64_t HardwareLink::output_interruptions() const {
+  return impl_->Interruptions();
 }
 
 const config::RobotConfig& HardwareLink::config() const {

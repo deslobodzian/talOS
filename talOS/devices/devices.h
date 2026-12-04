@@ -113,6 +113,47 @@ class HardwareLink {
   // clock_offset_uncertainty_us, assuming <=1000 ppm relative clock drift.
   // No application-specific fusion accuracy threshold is imposed here.
   std::optional<Time> sample_time() const;
+  // How many times in this node's life its outputs may have gone neutral
+  // whatever it requested. It counts the pairs of consecutive hardware
+  // requests this node's flush sent (the last one paired with a request
+  // built now, while none has followed it) across which either
+  //   - the latched hardware state is of another gateway boot or epoch than
+  //     the state the earlier request echoed. Every gateway invalidation
+  //     neutralizes every output and starts an epoch (a command expiry, a
+  //     disable or an enable, total feedback loss, an apply failure, a
+  //     reconfiguration; the RoboRIO's loop watchdog acts only past an
+  //     expiry, which the next gateway tick then invalidates), a reboot
+  //     starts a boot, and a request drives only in the boot and epoch it
+  //     echoes; or
+  //   - more than the node's owner timeout (hardware::OwnerTimeoutUs of
+  //     node.period() and command_timeout_us; ARCHITECTURE.md "The tick")
+  //     passed between the node.now() of the update()s that built them: the
+  //     bridge may have timed the node out, which starts no epoch.
+  // A pair counts once, however many of these hold. 0 until the node's
+  // first request and across it; it never decreases, so compare it with a
+  // value read earlier. Read inside update(), it already counts the pair
+  // that update()'s own request closes: the update() that builds the first
+  // request able to drive after a neutral it counts reads it advanced.
+  // Not counted:
+  //   - a bridge timeout the node's clock cannot see: the bridge times its
+  //     requests as it takes them, after each update() ran to its flush and
+  //     after its own wake-up latency, so a gap over the owner timeout only
+  //     by the later update()'s run plus that latency, minus the earlier
+  //     one's, is not counted (the neutral lasted at most that long);
+  //   - a motor the gateway neutralizes alone (invalid feedback: a device
+  //     reset, its remote CANcoder's or master's, a failed send), which
+  //     starts no epoch; its connected() reads false in the states that
+  //     mask it;
+  //   - a hardware bridge restart shorter than command_timeout_us: the new
+  //     bridge merges this node's outputs neutral until its next request
+  //     arrives;
+  //   - the flush's own neutral (a tick without robot_enabled() or a live
+  //     target), which robot_enabled() and Target::get() already show.
+  // A function of the node's latched states and its update() times, so a
+  // replay reproduces it. Both the robot gateway and testing::SimHardware
+  // start an epoch on each enable and disable, so a disabled spell with a
+  // request sent during it advances the count twice (disable and enable).
+  std::uint64_t output_interruptions() const;
   const config::RobotConfig& config() const;  // parsed node.config_path()
 
  private:

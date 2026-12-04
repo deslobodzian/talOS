@@ -148,6 +148,18 @@ class HardwareLink(_OnNode):
         """Gateway sample time as integer node-clock nanoseconds, or None."""
         return hardware_sample_time_ns(self._owner)
 
+    @property
+    def output_interruptions(self) -> int:
+        """How many times this node's outputs may have gone neutral whatever
+        it requested: an int that never decreases, already advanced in the
+        update() that builds the first request able to drive after one
+        (HardwareLink::output_interruptions in talOS/devices/devices.h says
+        what it counts and what it does not)."""
+        count = ctypes.c_uint64()
+        _abi.ok(lib.talos_hardware_output_interruptions(self._node,
+                                                        ctypes.byref(count)))
+        return count.value
+
 
 class _Device(_OnNode):
     _KIND = None

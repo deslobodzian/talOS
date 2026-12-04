@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define TALOS_NODE_ABI_VERSION 41u
+#define TALOS_NODE_ABI_VERSION 42u
 
 enum {
   TALOS_OK = 0,
@@ -230,6 +230,10 @@ int32_t talos_hardware_fresh(TalosNode* node, int64_t max_age_ns);
 // HardwareLink::age: 1 with *out_ns set to the age (ns) of the latest
 // accepted hardware state, 0 when none has arrived, TALOS_ERR on error.
 int32_t talos_hardware_age(TalosNode* node, int64_t* out_ns);
+// HardwareLink::output_interruptions: TALOS_OK with *out set to how many
+// times this node's outputs may have gone neutral whatever it requested
+// (talOS/devices/devices.h), TALOS_ERR on error.
+int32_t talos_hardware_output_interruptions(TalosNode* node, uint64_t* out);
 
 // One motor command for the flush after this update() (Motor::set_* /
 // stop). TALOS_MODE_TORQUE_CURRENT is Motor::set_torque_current: it fails,
