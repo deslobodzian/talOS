@@ -52,9 +52,10 @@ codecs unchanged, and each supplies only:
   ended; `sim_gateway` and the MuJoCo gateway do not, so their States
   depend only on the tick times) with the Driver Station's enable,
   observes the same flags in one `driver_station::ModeTracker` every tick,
-  and sends Driver Station packets stamped by it and carrying the gateway's
-  boot id (random and nonzero per program start, the one its State
-  carries);
+  and sends Driver Station packets stamped by it, sampled at the start of
+  the tick that observed them (on its States' clock, so never after that
+  tick's State), and carrying the gateway's boot id (random and nonzero per
+  program start, the one its State carries);
 - its Driver Station source (the RoboRIO's NetComm reader, a scripted one in
   simulation);
 - a UDP socket connected to one companion address (built into the RoboRIO
@@ -258,7 +259,10 @@ has nothing to say). The consumer resolves its own lanes with
 `talos::Target<M>`: `get()` returns the first lane, in the priority order the
 config gives for the current Driver Station mode, that is active, fresh and
 stamped with the consumer's current mode generation, and only while
-`robot_enabled(node)`; otherwise null, and the node goes neutral. The devices
+`robot_enabled(node)` and the Driver Station packet that generation came from
+was sampled no earlier than where the node's hardware States bound the start
+of the enable spell the latest shows (below); otherwise null, and the node
+goes neutral. The devices
 flush enforces it: a tick in which no Target of the node returned a target
 sends every output neutral, whatever `update()` set.
 `talos::AllowUntargetedOutputs(node)` (`talos.allow_untargeted_outputs`)
@@ -283,9 +287,10 @@ target coverage as `require_target_coverage = true` does (the config file's
 beside an explicit `require_target_coverage = false`; a subsystem with no
 producer for a mode yet empties that mode in its `[targets]`.
 
-The mode generation is what keeps a target issued under an earlier enable or
-mode from ever actuating. The RoboRIO program (and `SimHardware`,
-`send_joystick`) stamps each Driver Station packet with `mode_since_us` via one
+The mode generation, with the spell bound below, is what keeps a target
+issued under an earlier enable or mode from actuating, except across a mode
+switch while enabled whose packets are lost (below). The RoboRIO program
+(and `SimHardware`, `send_joystick`) stamps each Driver Station packet with `mode_since_us` via one
 `driver_station::ModeTracker`: the time of the first observation in the current
 mode; the RoboRIO observes every hardware tick independently of the 20 ms packet
 publication cadence. Disabling, re-enabling, switching mode,
@@ -303,6 +308,46 @@ change and the packet that changes the mode can be drained together, at one
 instant. A Driver Station link that drops and returns in the same mode keeps
 its generation.
 
+The generation is only as new as the packet the consumer holds. If every
+packet of a disable and of the re-enable after it is lost before the bridge
+while a State of the new enable arrives, the consumer still holds a fresh
+packet from before the disable, and the producer, blind to the same loss,
+still stamps its generation. So `Target::get` also refuses a packet sampled
+before where the States the node accepted bound the start of the enable
+spell the latest shows, on the gateway clock: on the first State it accepts
+of a gateway boot (its own start, or a new boot), that State's sample time;
+on an enable edge between consecutive States (`sequence` + 1), 1 µs after
+the disabled State's; after a sequence gap holding a new epoch or an enable
+edge, the new State's; otherwise where it was. A packet sampled before the
+disable that preceded that spell is never selected. A packet of a later
+spell than the held State shows (States lost while packets arrive) is, and
+the gateway refuses the requests built from that older State by their
+epoch. A packet with boot id 0 (`send_joystick`), which the boot check
+exempts, is held to this bound like any other. This rests on what every
+controller processor does ([two processors](#two-processors)): a packet is
+sampled at its tick's start, no later than that tick's State and after the
+previous one's; its enable and its packet's mode come from the same flags in
+one tick, except
+that a tick with its socket closed runs the gateway disabled and sends
+nothing (the epoch moves, the generation does not); and the shared
+`hardware::Gateway` starts a new epoch on each enable and disable edge,
+except while a configuration is in progress, when its States show neither
+configured nor enabled and the commit starts one. Each exception only
+refuses more. (`testing::SimHardware` keeps the packet timing and the epoch
+on each edge; a test sets its enable and its packet apart.) A normal enable,
+and a new epoch between consecutive enabled States, add no neutral tick.
+After a State gap holding an edge or a new epoch (a socket reopen is one), a
+gateway boot, or the node's start, the node is neutral until a packet
+sampled no earlier than that State arrives: up to 20 ms plus one gateway
+tick, and 20 ms more for each such packet lost; once the held packet
+expires, `command_timeout_us` after its publication, the node is neutral
+with or without the gate until a newer packet arrives. A mode switch while
+enabled starts no spell and no epoch, and the State does not carry the
+mode: until a packet that shows the switch arrives (20 ms more for each one
+lost), or the held packet expires `command_timeout_us` after its
+publication, the old mode's producers keep stamping the old generation and
+its lanes keep driving.
+
 The generation does not stop a producer from turning a joystick held through
 a disable into a new target of the next generation. A producer of operator
 input therefore opens its lanes with a `talos::OperatorArming` (`target.h`;
@@ -310,7 +355,11 @@ input therefore opens its lanes with a `talos::OperatorArming` (`target.h`;
 evaluates it on every reading of its inputs. An evaluation that finds every input neutral, while the Driver Station shows a mode, arms it;
 until then the lane's `send()` goes out as a release. It disarms at startup;
 when the Driver Station shows no mode, a new generation or a new gateway
-boot (so after a disable, however brief, even one no evaluation sampled);
+boot (so after a disable, however brief, even one no evaluation sampled,
+once a packet of the new generation arrives; until then its lane carries an
+older generation, which no `Target::get` selects once its hardware State
+shows the new enable spell, and the gateway refuses by epoch the requests
+built from an older State);
 when the link recovers from a stale spell (sampled or not); when the
 producer's evaluations stop for `command_timeout_us`; and on `disarm()`. Any
 non-bridge node that explicitly reads the Driver Station (constructs

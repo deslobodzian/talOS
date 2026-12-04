@@ -229,6 +229,16 @@ const void* TargetAccess::target_get(Node& node, std::size_t target,
       HardwareAccess::boot_id(node.extension<HardwareLink>());
   const std::uint64_t ds_boot = state.ds.data().boot_id;
   if (hw_boot != 0 && ds_boot != 0 && hw_boot != ds_boot) return nullptr;
+  // A packet sampled before where the States bound the start of the enable
+  // spell the latest shows may be from before the disable that preceded it,
+  // whose packets were lost: its generation, and every lane stamped with it,
+  // says nothing about this spell (REQ-SAFE-07). A packet of no gateway
+  // boot (send_joystick) is held to the same bound.
+  const std::uint64_t spell_from_us =
+      HardwareAccess::spell_from_us(node.extension<HardwareLink>());
+  if (state.ds.data().sample_time_us < spell_from_us) {
+    return nullptr;
+  }
   const std::vector<std::int32_t>* lanes = nullptr;
   switch (DriverStationAccess::mode(state.ds)) {
     case DsMode::kTeleop:

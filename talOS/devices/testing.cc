@@ -179,6 +179,8 @@ struct SimHardware::Impl {
   // The gateway's epoch: Invalidate() moves it on, and a request built from
   // a State of another epoch never merges.
   std::uint64_t epoch = 1;
+  // The enable the last tick of this boot ran with; none before its first.
+  std::optional<bool> ticked_enabled;
   // As the gateway's healthy_: whether the latest State, as published (masks
   // included), had any valid motor or CAN sensor sample
   // (hardware::AnyFeedbackValid). While it is false the gateway refuses every
@@ -632,6 +634,11 @@ struct SimHardware::Impl {
   }
 
   void Publish() {
+    // As Gateway::Tick: a tick that finds the enable changed since the last
+    // one starts a new epoch before it takes a request, so no request built
+    // from a State before an enable or disable drives after it.
+    if (ticked_enabled && *ticked_enabled != enabled) Invalidate();
+    ticked_enabled = enabled;
     Collect();
     CheckMergedObservation();
     if (ideal) ApplyIdealMotors();
@@ -785,7 +792,7 @@ struct SimHardware::Impl {
       // The RoboRIO samples the Driver Station mode every tick whether or not
       // the packet arrives, so a mode change inside an outage still starts a
       // new generation.
-      if (ds_packet) ds_mode.Observe(ds_packet->fms.flags, GatewayUs());
+      if (ds_packet) ds_mode.Observe(ds_packet->fms.flags, GatewayUs(latency));
       --lost_states;
       return;
     }
@@ -859,8 +866,12 @@ struct SimHardware::Impl {
     sim.publish(::bridge::topics::kStatus, status);
   }
 
+  // The tick's packet, sampled at its State's sample time: a gateway samples
+  // the Driver Station at its tick's start, no later than that tick's State
+  // and after the last one's, which Target's enable-spell gate relies on
+  // (ARCHITECTURE.md "Two processors").
   void PublishDriverStation(driver_station::DriverStationData data) {
-    data.sample_time_us = GatewayUs();
+    data.sample_time_us = GatewayUs(latency);
     data.boot_id = boot_id;
     ds_mode.Stamp(data);
     Packet packet{};
@@ -1089,6 +1100,7 @@ void SimHardware::reboot() {
   // gateway starts neutral at epoch 1.
   impl_->Invalidate();
   impl_->epoch = 1;
+  impl_->ticked_enabled.reset();
   impl_->healthy = false;
   impl_->latest_sample_us = 0;
   ++impl_->boot_id;

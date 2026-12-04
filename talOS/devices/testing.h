@@ -59,7 +59,12 @@
 // output, with or without ideal_motors(): a voltage demand as applied
 // (hardware::IdealAppliedVoltage), 0 in every other mode and while neutral,
 // and a following follower its master's, sign-flipped for oppose_master.
-// Unlike the gateway, enabling or disabling does not start a new epoch, and
+// As on the gateway, a tick that finds enable() changed since the last tick of
+// the boot starts a new epoch with every output neutral, so a request built
+// from a State before an enable or disable never drives after it.
+// Unlike the gateway, enable() is independent of the Driver Station packet
+// set_driver_station() forwards (a test sets both), that packet goes out
+// with every State rather than on the 20 ms cadence and at each new mode,
 // requests are not checked against the config id, motor limits or soft
 // limits. A request also shows one State sooner than through the gateway:
 // each tick collects the requests published before it and applies them in
@@ -176,7 +181,9 @@ class SimHardware {
                 std::uint32_t yaw_rate_age_us = 0);
   // The RoboRIO's clock and link: from now on the gateway clock reads sim
   // time + `gateway_offset` (states and Driver Station packets are stamped
-  // with it), and each state is sampled `latency` before it goes out.
+  // with it), and each state, and the Driver Station packet sent with it, is
+  // sampled `latency` before it goes out (so a packet is never sampled after
+  // its tick's state, as on every gateway).
   // Defaults 0 and 0. sample_time() subtracts latency from publication time
   // using the exact known simulated clock offset. A latency increase of a
   // period or more makes the next states no newer than the last, dropped as
@@ -223,9 +230,10 @@ class SimHardware {
   // reboot has had no frame this boot (set_connected).
   void reboot();
 
-  // The Driver Station packet to forward from now on, stamped with the sim
-  // time as the Rio stamps it, and with its mode generation by one
-  // driver_station::ModeTracker, as the Rio's sampler does.
+  // The Driver Station packet to forward from now on, stamped with its
+  // tick's state sample time on the gateway clock (set_gateway_clock), and
+  // with its mode generation by one driver_station::ModeTracker, as the Rio's
+  // sampler does.
   void set_driver_station(const driver_station::DriverStationData& data);
   // Stops forwarding: the Driver Station goes silent, as when its link
   // drops, while /hw/state keeps coming.

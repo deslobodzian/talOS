@@ -228,6 +228,11 @@ struct HardwareLink::Impl {
 
   hardware::State state{};
   bool have_state = false;
+  // The earliest sample time, on the accepted state's gateway clock, a
+  // Driver Station packet may carry for a Target to select: where the states
+  // accepted bound the start of the enable spell that state shows
+  // (MarkSpell); 0 before any state.
+  std::uint64_t spell_from_us = 0;
   hardware::BootHistory boots;
   Time state_published{};
   std::size_t state_subscription = 0;
@@ -372,11 +377,50 @@ struct HardwareLink::Impl {
     }
     if (!boots.current(next.boot_id)) boots.Enter(next.boot_id);
     if (have_state) ForgetZeros(next);
+    MarkSpell(next);
     state = next;
     have_state = true;
     HoldPositions();
     state_published = node.now() - detail::NodeAccess::subscription_age(
                                        node, state_subscription);
+  }
+
+  // Where the enable spell `next` shows starts, as the earliest gateway-clock
+  // sample time a Driver Station packet may carry for a Target to select
+  // under it (spell_from_us). Runs on each accepted state, with `state` still
+  // the one before it. The gateway takes its enable and the Driver Station
+  // sampler its mode from the same flags in the same tick (except a tick
+  // with its socket closed, which runs disabled and sends nothing), stamps a
+  // packet with its tick's start and a State after that tick's read, and
+  // starts a new epoch on each enable and disable edge (except while a
+  // configuration is in progress, when its States show no enable and the
+  // commit starts one); each exception only refuses more. So a packet
+  // sampled before the disable that preceded this spell is sampled no later
+  // than:
+  //   - the first state, or the first of a new boot: that state's sample
+  //     time (nothing earlier of its boot was seen);
+  //   - an enable edge between consecutive states (sequence + 1): the
+  //     disabled state's sample time, while the enable tick's own packet is
+  //     sampled after it, so the spell starts 1 us later and a normal enable
+  //     adds no neutral tick;
+  //   - a sequence gap holding a new epoch or an enable edge: the new
+  //     state's sample time, since an edge may hide in the gap.
+  // A new epoch between consecutive enabled states (an apply failure, a
+  // command expiry, total loss) leaves room for no disabled tick, and moves
+  // nothing.
+  void MarkSpell(const hardware::State& next) {
+    if (!have_state || next.boot_id != state.boot_id) {
+      spell_from_us = next.sample_time_us;
+      return;
+    }
+    const bool consecutive = next.sequence == state.sequence + 1;
+    const bool enable_edge = (next.flags & hardware::kEnabled) != 0 &&
+                             (state.flags & hardware::kEnabled) == 0;
+    if (consecutive && enable_edge) {
+      spell_from_us = state.sample_time_us + 1;
+    } else if (!consecutive && (enable_edge || next.epoch != state.epoch)) {
+      spell_from_us = next.sample_time_us;
+    }
   }
 
   // A software zero holds only in the hardware frame it was taken in, and a
@@ -588,6 +632,10 @@ void HardwareAccess::note_live_target(HardwareLink& link) {
 std::uint64_t HardwareAccess::boot_id(const HardwareLink& link) {
   const HardwareLink::Impl& impl = *link.impl_;
   return impl.have_state ? impl.state.boot_id : 0;
+}
+
+std::uint64_t HardwareAccess::spell_from_us(const HardwareLink& link) {
+  return link.impl_->spell_from_us;
 }
 
 void RequireInUpdate(const Node& node, std::string_view what) {

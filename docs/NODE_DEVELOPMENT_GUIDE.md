@@ -536,7 +536,7 @@ mode generations and policy defaults. API:
 | C++ | Python |
 |---|---|
 | `talos::Target<M> target_{node}` (constructor) | `talos.Target(node, M)` |
-| `const M* t = target_.get()`: null unless `robot_enabled(node)` and the current Driver Station mode has a lane that is active, fresh and stamped with the current mode generation | `t = target.get()` (`None`) |
+| `const M* t = target_.get()`: null unless `robot_enabled(node)` and the current Driver Station mode has a lane that is active, fresh and stamped with the current mode generation, from a Driver Station packet sampled no earlier than where the node's hardware States bound the start of the enable spell the latest shows (so never one from before the disable that preceded it) | `t = target.get()` (`None`) |
 | `target_.source()`: `"teleop"`, `"auto"`, ... or `""` | `target.source` |
 | `talos::TargetLane<M> lane_{node, "wrist", "auto"}`: `send(M{...})` (stamped with this node's mode generation), `release()` | `talos.TargetLane(node, M, "wrist", "auto")`: `send(field=...)` or `send(message)`, `release()` |
 | `talos::OperatorArming arming_{node}`; `talos::TargetLane<M> lane_{node, "climber", "operator", arming_}`: `send()` goes out as a release (and returns false) while `arming_.armed()` is false | `talos.OperatorArming(node)`; `talos.TargetLane(node, M, "climber", "operator", arming=arming)` |

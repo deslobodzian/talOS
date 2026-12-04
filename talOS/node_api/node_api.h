@@ -641,7 +641,8 @@ int32_t talos_sim_hardware_set_gyro(TalosSimHardware* hw, const char* node,
                                     double yaw_rate, uint32_t yaw_age_us,
                                     uint32_t yaw_rate_age_us);
 // SimHardware::set_gateway_clock: the gateway clock reads sim time +
-// gateway_offset_ns, and each state is sampled latency_ns before it goes out.
+// gateway_offset_ns, and each state, and the Driver Station packet sent with
+// it, is sampled latency_ns before it goes out.
 int32_t talos_sim_hardware_set_gateway_clock(TalosSimHardware* hw,
                                              int64_t gateway_offset_ns,
                                              int64_t latency_ns);
