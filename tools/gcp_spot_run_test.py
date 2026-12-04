@@ -330,6 +330,12 @@ class GcpSpotRunTest(unittest.TestCase):
             self.assertNotIn("pull_request_target", uncommented, rel)
             if "workflow_call:" in uncommented:
                 self.assertNotIn("id-token: write", uncommented, rel)
+            # Every Spot VM boot disk must be at least the 50 GB talos-ci-linux image size.
+            for line in uncommented.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("disk_gb:"):
+                    val = int(stripped.split(":", 1)[1].strip().strip("'\""))
+                    self.assertGreaterEqual(val, 50, f"{rel}: {stripped}")
 
 
 if __name__ == "__main__":

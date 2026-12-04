@@ -767,7 +767,7 @@ jobs:
         service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
         vm_name: talos-rioadapt-${{ github.run_id }}-${{ github.run_attempt }}
         machine_type: ${{ vars.GCP_AUX_MACHINE_TYPE || 'c2d-standard-4' }}
-        disk_gb: '40'
+        disk_gb: '50'
         max_minutes: '25'
         cache_upload: 'false'
         script: |
