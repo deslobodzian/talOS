@@ -68,21 +68,42 @@ def is_unacquired_candidate(job: dict[str, Any]) -> bool:
     return True
 
 
-def _pr_identity(run: dict[str, Any]) -> tuple[Any, ...]:
-    """Stable identity for a pull_request run's concurrency group."""
+def _pr_numbers(run: dict[str, Any]) -> set[int]:
+    """Pull request numbers attached to a workflow run (may be empty on fork PR lists)."""
     prs = run.get("pull_requests")
-    if isinstance(prs, list) and prs:
-        numbers = tuple(
-            sorted(pr["number"] for pr in prs if isinstance(pr, dict) and isinstance(pr.get("number"), int))
-        )
-        if numbers:
-            return ("pr", numbers)
+    if not isinstance(prs, list):
+        return set()
+    return {
+        pr["number"]
+        for pr in prs
+        if isinstance(pr, dict) and isinstance(pr.get("number"), int)
+    }
+
+
+def _pr_head(run: dict[str, Any]) -> tuple[str, str] | None:
+    """Case-folded `(head_repository.full_name, head_branch)` for a PR run."""
     head_repo = run.get("head_repository")
     repo_name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
     head_branch = run.get("head_branch")
-    if repo_name and head_branch:
-        return ("head", repo_name, head_branch)
-    return ()
+    if (
+        isinstance(repo_name, str)
+        and repo_name
+        and isinstance(head_branch, str)
+        and head_branch
+    ):
+        return (repo_name.lower(), head_branch)
+    return None
+
+
+def _same_pr_group(a: dict[str, Any], b: dict[str, Any]) -> bool | None:
+    """Compare two pull_request runs' concurrency groups; None means ambiguous."""
+    nums_a, nums_b = _pr_numbers(a), _pr_numbers(b)
+    if nums_a and nums_b:
+        return bool(nums_a & nums_b)
+    head_a, head_b = _pr_head(a), _pr_head(b)
+    if head_a is not None and head_b is not None:
+        return head_a == head_b
+    return None
 
 
 def _is_per_commit_main_push(run_meta: dict[str, Any]) -> bool:
@@ -119,14 +140,24 @@ def check_run_freshness(
 
     event = run_meta.get("event")
     if event == "pull_request":
-        want_id = _pr_identity(run_meta)
-        if not want_id:
+        if not _pr_numbers(run_meta) and _pr_head(run_meta) is None:
             return False, "refusing to retry: pull_request run lacks PR identity"
-        matching = [
-            r
-            for r in recent_workflow_runs
-            if r.get("event") == "pull_request" and _pr_identity(r) == want_id
-        ]
+        matching: list[dict[str, Any]] = []
+        for r in recent_workflow_runs:
+            if r.get("event") != "pull_request":
+                continue
+            same = _same_pr_group(run_meta, r)
+            if same is None:
+                # Fail closed if a run that could be newer cannot be distinguished
+                # from this PR's concurrency group.
+                if r.get("id") != run_id:
+                    return (
+                        False,
+                        f"refusing to retry: pull_request run {r.get('id')} has ambiguous PR identity",
+                    )
+                continue
+            if same:
+                matching.append(r)
         if not matching:
             return False, f"refusing to retry: run {run_id} not found among recent PR runs"
         newest = matching[0]

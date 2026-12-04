@@ -339,6 +339,53 @@ class RetryUnacquiredTest(unittest.TestCase):
         self.assertTrue(any(f"head_sha={sha_old}" in ep for ep, _ in calls), calls)
         self.assertEqual(len(calls), 4)
 
+    def test_pr_freshness_matches_across_asymmetric_pull_requests_list(self):
+        # Older run carries pull_requests=[42], newer run on same fork PR has
+        # pull_requests=[] (as GitHub's list endpoint sometimes returns for forks).
+        old_with_pr = _run_meta(
+            run_id=400, event="pull_request", head_branch="fix-x",
+            head_repo="fork/repo", pr_numbers=[42],
+        )
+        new_without_pr = _run_meta(
+            run_id=401, event="pull_request", head_branch="fix-x",
+            head_repo="fork/repo", pr_numbers=[],
+        )
+        ok1, reason1 = retry_unacquired.check_run_freshness(
+            400, 1, old_with_pr, [new_without_pr, old_with_pr]
+        )
+        self.assertFalse(ok1)
+        self.assertIn("newer run 401", reason1)
+
+        # Reverse asymmetry: older run lacks pull_requests, newer run carries [42].
+        old_without_pr = _run_meta(
+            run_id=410, event="pull_request", head_branch="fix-y",
+            head_repo="fork/repo", pr_numbers=[],
+        )
+        new_with_pr = _run_meta(
+            run_id=411, event="pull_request", head_branch="fix-y",
+            head_repo="fork/repo", pr_numbers=[42],
+        )
+        ok2, reason2 = retry_unacquired.check_run_freshness(
+            410, 1, old_without_pr, [new_with_pr, old_without_pr]
+        )
+        self.assertFalse(ok2)
+        self.assertIn("newer run 411", reason2)
+
+        # Ambiguous newer PR run (no PR numbers and no comparable head) fails closed.
+        old_only_pr = _run_meta(
+            run_id=420, event="pull_request", head_branch="",
+            head_repo="", pr_numbers=[42],
+        )
+        new_only_head = _run_meta(
+            run_id=421, event="pull_request", head_branch="fix-z",
+            head_repo="fork/repo", pr_numbers=[],
+        )
+        ok3, reason3 = retry_unacquired.check_run_freshness(
+            420, 1, old_only_pr, [new_only_head, old_only_pr]
+        )
+        self.assertFalse(ok3)
+        self.assertIn("ambiguous PR identity", reason3)
+
 
 if __name__ == "__main__":
     unittest.main()
