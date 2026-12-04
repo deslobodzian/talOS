@@ -450,11 +450,11 @@ class Scenario:
             raise RuntimeError(
                 f"The RoboRIO loop watchdog reported a stalled loop; see "
                 f"{self.output / 'gateway.txt'}")
-        # REQ-OPS-29: every clean exit flushes the final partial window, so
-        # every WPILib scenario emits at least one tick phases line (with
-        # ticks > 0) and one latency line. Every scenario pushes the subject
-        # config (two TalonFX and a CANcoder) before it exits, so the last
-        # window's device counts, those of its last tick, are not 0.
+        # Every clean exit flushes the final partial window, so every WPILib
+        # scenario emits at least one tick phases line (with ticks > 0) and
+        # one latency line. Every scenario pushes the subject config (two
+        # TalonFX and a CANcoder) before it exits, so the last window's
+        # device counts, those of its last tick, are not 0.
         phases = [tuple(map(int, groups))
                   for groups in TICK_PHASES.findall(text)]
         if not phases or any(ticks <= 0 for ticks, _m, _s in phases):
@@ -1447,8 +1447,8 @@ def run_driving_scenario(root, wpilib, output_root):
             raise RuntimeError(
                 "The gateway did not neutralize after communication stopped")
         if wpilib:
-            # REQ-RT-25: driving must record both accepted commands and
-            # Driver Station packets across the run's latency windows.
+            # Driving must record both accepted commands and Driver Station
+            # packets across the run's latency windows.
             gateway_text = (output / "gateway.txt").read_text()
             latencies = RIO_LATENCY.findall(gateway_text)
             accepted = sum(int(a) for a, _r, _ds in latencies)
@@ -1704,11 +1704,11 @@ def judge_silence(states, commands, timeout_us, status_hz):
     }
 
 
-# REQ-SAFE-16, REQ-SAFE-17, REQ-SAFE-18: composition evidence that the
-# RoboRIO program's own loop (Robot.cpp, its Endpoint, Gateway and Phoenix
-# backend, on its real clock) stops a driven robot when the main processor
-# dies, the Driver Station still enabled. gateway_test.cc pins the expiry tick
-# and the neutral refresh on a fake clock; nothing below this runs Robot.cpp.
+# Composition evidence that the RoboRIO program's own loop (Robot.cpp, its
+# Endpoint, Gateway and Phoenix backend, on its real clock) stops a driven
+# robot when the main processor dies, the Driver Station still enabled.
+# gateway_test.cc pins the expiry tick and the neutral refresh on a fake clock;
+# nothing below this runs Robot.cpp.
 def run_silent_main_processor_scenario(root, output_root):
     """The main processor dies while the robot drives, enabled.
 
