@@ -262,11 +262,11 @@ while true; do
       break 2
     fi
     last_err="$(cat "$err_file")"
-    if printf '%s' "$last_err" | grep -qiE 'QUOTA_EXCEEDED|ZONE_RESOURCE_POOL_EXHAUSTED|STOCKOUT|RESOURCE_EXHAUSTED|rateLimitExceeded'; then
+    if printf '%s' "$last_err" | grep -qiE 'QUOTA_EXCEEDED|Quota .* exceeded|ZONE_RESOURCE_POOL_EXHAUSTED|STOCKOUT|RESOURCE_EXHAUSTED|rateLimitExceeded'; then
       retryable=1
-      echo "::notice::gcp-spot-run: $z unavailable (${last_err%%$'\n'*})"
+      echo "::notice::gcp-spot-run: $z unavailable ($(printf '%s' "$last_err" | tr '\n' ' ' | cut -c1-200))"
       # If the failure is regional/global quota, no need to hammer remaining zones in the same second.
-      if printf '%s' "$last_err" | grep -qi 'QUOTA_EXCEEDED'; then
+      if printf '%s' "$last_err" | grep -qiE 'QUOTA_EXCEEDED|Quota .* exceeded'; then
         break
       fi
     else

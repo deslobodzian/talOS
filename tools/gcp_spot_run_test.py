@@ -110,7 +110,10 @@ class GcpSpotRunTest(unittest.TestCase):
                             sys.stderr.write("ERROR: ZONE_RESOURCE_POOL_EXHAUSTED in zone\\n")
                             sys.exit(1)
                         if mode == "QUOTA":
-                            sys.stderr.write("ERROR: QUOTA_EXCEEDED CPUS_ALL_REGIONS\\n")
+                            sys.stderr.write(
+                                "ERROR: (gcloud.compute.instances.create) Could not fetch resource:\\n"
+                                " - Quota 'CPUS_ALL_REGIONS' exceeded.  Limit: 32.0 globally.\\n"
+                            )
                             sys.exit(1)
                         if mode == "PERM":
                             sys.stderr.write("ERROR: PERMISSION_DENIED\\n")
