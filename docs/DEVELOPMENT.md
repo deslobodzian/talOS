@@ -178,8 +178,9 @@ the step FAILED. So does a repository whose `MODULE.bazel` has no
 `bazel_dep(name = "talos")`: nothing there would be checked against talOS.
 
 A local macOS run does not exercise the Linux paths (`epoll`, glibc
-allocation counting, `clang-tidy`): say so in `Tests:`; such a change is
-verified at rung 4. A timing result from a busy or sleeping host is not
+allocation counting, Linux-only sources, `tools/run_rio_clang_tidy.py`, and
+`clang-tidy` when no installed macOS SDK is parseable by clang 18): say so
+in `Tests:`; such a change is verified at rung 4. A timing result from a busy or sleeping host is not
 evidence. A failing check is reported with its output.
 
 ## 6. Push and done

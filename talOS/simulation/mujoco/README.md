@@ -181,14 +181,14 @@ The gateway steps the plant to each tick's sample time, at most two steps a
 tick, and drops what it cannot step; the `time dilation` lines and the
 summary's `dropped_s` count it ([above](#the-mujoco-gateway);
 [the plant's clock](../../hardware/README.md#an-external-plant)).
-Measured on one Mac mini (M4 Pro) at 04898326: `examples/mujoco_rig` idle
-drops 5 to 8 % of plant time (2.3 to 2.9 s of a 30 s run, against 0.1 to
+Measured on one Mac mini (M4 Pro): `examples/mujoco_rig` idle
+drops 5 to 9 % of plant time (up to 2.9 s of a 30 s run, against 0.1 to
 0.25 % on a Linux desktop), because macOS runs a thread that sleeps
 between 5 ms ticks on a slow clock, where one step of the 2026 field (all
 506 trees awake, about 590 contacts) costs about 3.1 ms p50 and 4.7 ms p99;
 two such steps overrun the period, and the next tick, an overrun's period
 later, needs two steps again, so the step cap drops one about every fourth
-tick. There, `sleeping = true` dropped 0.005 s of 30.
+tick. There, `sleeping = true` dropped under 0.03 % (0.005 s of 30).
 
 `[simulation.mujoco] sleeping = true` is the remedy: resting FUEL sleeps,
 and a step costs what the awake trees cost. Measured on a Linux desktop
@@ -212,8 +212,7 @@ contacts); during the rig's shots 1.63 then 0.15 ms p50. What it changes:
   below its centre, none deeper than 0.5 mm), and woken with sleeping off
   none moved more than 0.3 mm in 1 s.
 
-The default stays off; whether a new robot's config gets it is open
-(TODO.md SIM-22).
+The default is off.
 
 ### Writing a robot model
 

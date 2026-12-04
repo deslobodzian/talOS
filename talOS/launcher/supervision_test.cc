@@ -1605,7 +1605,7 @@ TEST(Supervision, CriticalCleanExitRestarts) {
   const auto alpha = ManifestEntry(manifest, "alpha");
   EXPECT_NE(alpha.find("\"restart_count\": 1"), std::string::npos) << alpha;
   // The restarted run's pid is printed as the first run's is, so an operator
-  // can find the process without reading the manifest (TODO.md DEPLOY-17).
+  // can find the process without reading the manifest.
   const auto history = ManifestRuns(manifest, "alpha");
   ASSERT_EQ(history.size(), 2u) << manifest;
   const long long restarted_pid = std::strtoll(
@@ -6209,8 +6209,9 @@ TEST(Supervision, StudioBridgeLivenessAloneWakesTheLoop) {
 
 // The launcher passes --schedule-start-file <session>/sim_schedule_start to a
 // launcher-managed sim_gateway and holds off writing that file until every
-// non-observer member's loop has started (not constructing), ignoring an
-// observer (studio_bridge) that has not registered.
+// running or restarting non-quarantined member except studio_bridge (observers
+// included) has started its loop (not constructing), ignoring studio_bridge if
+// it has not registered.
 // REQ-DEV-05, REQ-DEV-10
 TEST(Supervision, SimGatewayScheduleWaitsForEveryNonObserverLoop) {
   const auto gateway_args = TempPath("sim_sched_gw_args");
@@ -6426,7 +6427,7 @@ TEST(Supervision, SimGatewayEarlyExitStopsScheduleStartPolling) {
 
 // When a non-critical member exits cleanly or is quarantined before
 // registering, sim_schedule_start is still written once the remaining active
-// non-observer members have started their loops.
+// members (except studio_bridge, observers included) have started their loops.
 // REQ-DEV-10, REQ-DEV-24
 TEST(Supervision, NonCriticalExitOrQuarantineDoesNotBlockSimGatewaySchedule) {
   const std::string loss_binary = RunfileBinary("TALOS_DELIVERY_LOSS_NODE");
@@ -6845,7 +6846,7 @@ TEST(Supervision, BridgeProtocolMismatchWarnsOncePerRunAndRewarnsOnRestart) {
   ::remove(crash_run1.c_str());
 }
 
-// RT-12(b) / REQ-OPS-20: two-phase shutdown stops `hardware_node` first and
+// Two-phase shutdown (REQ-OPS-06, REQ-OPS-20): stops `hardware_node` first and
 // waits for it to exit (up to kBridgeStopTimeout before SIGKILLing a hung
 // bridge) before signaling the remaining actuator-owning nodes.
 // REQ-OPS-20, REQ-OPS-06
@@ -7432,7 +7433,7 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
   }
 }
 
-// RT-2 (software part): late ring mlock refusal recorded into a live
+// FIELD-5 (software part): late ring mlock refusal recorded into a live
 // registry row via NodeRegistration::note_realtime_refused, and warned/merged
 // by Launcher::NoteRealtime (both after initial full and partial grants, and at
 // reap time via FinalDeliveryCounts) and NodeProcessInfo::RecordRealtime.

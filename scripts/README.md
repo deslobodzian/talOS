@@ -84,7 +84,7 @@ Concurrent Spot jobs share the project's `CPUS_ALL_REGIONS` quota (32 vCPUs
 total, 31 free beside `bazel-remote-cache`): default machine sizing runs
 `c2d-standard-8` (`linux`) and `c2d-standard-4` (`sanitizers`, `soak`,
 `robot-repo`, `rio-*`), and `scripts/gcp-spot-run.sh` fails over across
-`BUILD_ZONES` and waits up to `QUOTA_WAIT_SECONDS` when concurrent jobs contend
+`BUILD_ZONES` and waits up to `--quota-wait-seconds` (default 720 s) when concurrent jobs contend
 for CPU quota or Spot capacity. `soak` takes about four minutes a
 seed. `stress` reports a test that fails
 even once, which is a flake to fix ([docs/TESTING.md §8](../docs/TESTING.md#8-flakes)).
@@ -95,9 +95,9 @@ on every host without that grant, ran.
 `-f max_minutes=40` or `60` gives a lane that does not fit in the default 20
 minutes (a sanitizer build with a cold cache, several soak seeds) a
 longer-lived VM. When a lane fails, the run's artifact holds every test's
-log, and each failed soak seed's. The address in `build:gcp` and
-`scripts/gcp-spot-run.sh` is `CACHE_IP` in `gcp-cicd.env.sh`;
-change them together. It is not reachable from a laptop, whose builds keep
+log, and each failed soak seed's. The address in `build:gcp` (`.bazelrc`)
+matches `CACHE_IP` in `gcp-cicd.env.sh` (`scripts/gcp-spot-run.sh` reads
+`CACHE_IP` directly); change `.bazelrc` and `gcp-cicd.env.sh` together. It is not reachable from a laptop, whose builds keep
 using the local disk cache.
 
 The bucket's lifecycle rule deletes an object 14 days after it was uploaded,

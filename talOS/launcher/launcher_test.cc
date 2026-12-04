@@ -2487,11 +2487,10 @@ TEST(LauncherGraphTest, MissingNonCriticalBinariesWarnAndLaunchProceeds) {
   ::remove(beta_runs.c_str());
 }
 
-// REQ-OPS-30, DEPLOY-4: --start-studio-bridge from a checkout that has not
-// built the bridge runs the session without Studio, with one warning
-// carrying the build command, not a refused graph: the bridge is an
-// observer, critical for no other member. A missing critical node is still
-// a refusal beside it.
+// REQ-OPS-30: --start-studio-bridge from a checkout that has not built the
+// bridge runs the session without Studio, with one warning carrying the build
+// command, not a refused graph: the bridge is an observer, critical for no
+// other member. A missing critical node is still a refusal beside it.
 TEST(LauncherGraphTest, AnUnbuiltStudioBridgeIsAWarningAndLeavesTheSession) {
   GraphFixture fixture{
       "studio_unbuilt",

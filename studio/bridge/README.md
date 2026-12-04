@@ -51,7 +51,6 @@ These named options are removed before positional parsing:
   `--manifest` is read).
 - `--idle-timeout-s S` or `--idle-timeout-s=S`: a client's idle timeout, 8 to
   960 s (default 16; see [WebSocket operating limits](#websocket-operating-limits)).
-  Tests pass 8 to keep their runtime short.
 - `--declared PATH` or `--declared=PATH`: cache the file at startup for
   `/declared.json`.
 - `--manifest PATH` or `--manifest=PATH`: read the file on each
@@ -79,9 +78,9 @@ The manual runtime command still takes its topic positionally.
 | `/declared.json` | Startup copy of the declared graph file | 404 if absent, empty or unreadable |
 | `/manifest.json` | Current manifest file | 404 if absent or unreadable; 413 above 1 MiB (Studio's own manifest limit) |
 | `/telemetry` | WebSocket: binary telemetry and [game pieces](#game-pieces), text system graphs | Excess clients receive 503 |
-| `/drive/layout.json` | The driver dashboard's layout (`DashboardLayoutJson`) | 404 without a layout (unless `--refusal-file`) |
-| `/drive/summary.json` | Latest `talos.drive.summary` JSON | 404 without a layout (unless `--refusal-file`) |
-| `/drive` | WebSocket upgrade: the [driver dashboard feed](#driver-dashboard-feed); any other GET: `drive.html` from the web directory | 404 without a layout (the upgrade, unless `--refusal-file`); 503 without the file (the page) |
+| `/drive/layout.json` | The driver dashboard's layout (`DashboardLayoutJson`) | 404 without a layout (unless `--refusal-file` or `--refusal-reason`) |
+| `/drive/summary.json` | Latest `talos.drive.summary` JSON | 404 without a layout (unless `--refusal-file` or `--refusal-reason`) |
+| `/drive` | WebSocket upgrade: the [driver dashboard feed](#driver-dashboard-feed); any other GET: `drive.html` from the web directory | 404 without a layout (the upgrade, unless `--refusal-file` or `--refusal-reason`); 503 without the file (the page) |
 
 Every 200 carries `Cache-Control` (REQ-OPS-34):
 
@@ -325,7 +324,7 @@ until the bridge's 16 s idle timeout closes it, at most 16 s after the last
 data it sent; a client that only receives keeps its slot by answering the
 bridge's pings, as browsers do (the same Data flow section gives the
 derivation). [`client_timeout_test.py`](client_timeout_test.py) checks both
-at the 8 s timeout. What its send
+at the default 16 s idle timeout (8 s ping margin). What its send
 buffer already holds is stale when it resumes, so reconnect a stalled viewer
 for fresh data.
 The graph's bridge statistics include `clients`, `refused`, `ws_drops`,

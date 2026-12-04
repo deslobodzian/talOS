@@ -1475,7 +1475,7 @@ TEST(HardwareNodeTrustTest, TheHeartbeatIsAFifthOfTheTimeoutAtMost20Ms) {
 // request, which must keep dropping their demands; /hw/status must not
 // report it as an owner timeout. Seen: a timed_out_mask bit for one status
 // at the disabled-to-enabled edge in 3 to 5 of 10 sim runs, which Studio's
-// link-timeout-mask detector warns on (TODO.md RT-12). An owner that does go
+// link-timeout-mask detector warns on (REQ-OPS-20). An owner that does go
 // silent sets its bit one microsecond past its owner timeout, clears it with
 // its next accepted request, and counts one owner-timeout episode however
 // many ticks pass in it.
@@ -2225,7 +2225,7 @@ TEST(HardwareNodeTrustTest, DropsDriverStationPacketsBeforeStateAndDuplicates) {
   EXPECT_EQ(node.driver_station_packets_received(), 3u);
 }
 
-// Guards RT-12: when the gateway link goes stale (state_age_us >=
+// Guards REQ-OPS-20: when the gateway link goes stale (state_age_us >=
 // command_timeout_us), timed_out_mask and alert_warning_owner_timed_out must
 // not raise (link_lost explains the outage), and when fresh States of the same
 // boot return, owner silence restarts from the return so owners get a full
@@ -2405,13 +2405,13 @@ TEST(HardwareNodeTrustTest,
   EXPECT_EQ(Alerts(node.Status(now_us)), Names{});
 }
 
-// Guards RT-12 item (a) (REQ-OPS-20): at a fresh enable edge (epoch bump,
-// before any request is accepted from a subsystem in the new epoch), an
-// in-flight all-neutral request carrying the earlier nonzero epoch is still
-// refused (never merges or refreshes silence), but does not increment
-// identity_rejected_count. Any driving output, wrong device ownership, or
-// stale-epoch neutral arriving after a new-epoch request was already accepted
-// still increments identity_rejected_count.
+// Guards REQ-OPS-20: at a fresh enable edge (epoch bump, before any request is
+// accepted from a subsystem in the new epoch), an in-flight all-neutral request
+// carrying the earlier nonzero epoch is still refused (never merges or
+// refreshes silence), but does not increment identity_rejected_count. Any
+// driving output, wrong device ownership, or stale-epoch neutral arriving after
+// a new-epoch request was already accepted still increments
+// identity_rejected_count.
 TEST(
     HardwareNodeTrustTest,
     SupersededNeutralAtEnableEdgeIsRefusedWithoutIncrementingIdentityRejected) {

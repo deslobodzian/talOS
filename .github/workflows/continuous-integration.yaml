@@ -6,10 +6,11 @@
 # the full-graph timed tests; its sanitizer legs and soak run in nightly.yaml.
 # `gate` needs every job here and is the one check to require.
 #
-# Caches (bazel-contrib/setup-bazel): one disk cache per OS and Bazel
-# configuration (`plain`, `asan`, `tsan`; the action adds the OS to the key).
-# Only runs on main save, and of the jobs sharing a key only the one that
-# builds //... does; every other run restores main's cache.
+# Caches: trusted Linux jobs (`USE_GCP == 'true'`) run on GCP Spot VMs against
+# the private `bazel-remote` gRPC cache with `--disk_cache=` (`scripts/README.md`,
+# uploading only on pushes to `main`). Hosted macOS jobs and hosted Linux
+# fork-PR fallbacks use `bazel-contrib/setup-bazel` disk caches (`plain`, `asan`,
+# `tsan`, `robot-repo`; the action adds the OS to the key), saved on `main` only.
 name: Continuous Integration
 on:
   push:
@@ -495,9 +496,10 @@ jobs:
     name: Repositories depending on talOS (examples/robot_repo, wrist_repo)
     # Each is its own workspace with talOS as @talos (local_path_override),
     # so talOS compiles again under external/talos+ and none of the Linux
-    # job's action keys match: this job keeps its own disk cache. The
-    # config fuzz test is the toml++ parser patch's regression, built as a
-    # dependency (REQ-DEV-29).
+    # job's action keys match (on GCP Spot runs, all workspaces share
+    # `bazel-remote`; the hosted fork-PR fallback keeps its own `robot-repo`
+    # disk cache). The config fuzz test is the toml++ parser patch's
+    # regression, built as a dependency (REQ-DEV-29).
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -1044,7 +1046,7 @@ jobs:
 
     - *diff-base
 
-    - name: Test time, links, TODO citations, requirement trace, node test matrix, deps, commissioning
+    - name: Test time, testing rules, links, TODO citations, requirement trace, node test matrix, deps, layers, wire byte order, commissioning
       # tools/source_lints.sh, which tools/prepush.sh's source-lints step
       # also runs, so the two cannot drift; its header lists each lint. It
       # runs every lint whatever the others find and prints one line per

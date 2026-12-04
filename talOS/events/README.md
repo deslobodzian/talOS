@@ -204,7 +204,7 @@ environment see each other's prompt publications through `next_deadline()`:
 a loop already run to an instant is due there again when another publishes
 to it at that instant (`talos::testing::Sim` runs it again). The node layer
 chooses delivery timing and which watchers are prompt: see
-`NodeAccess::require_immediate_delivery` in `talOS/node/access.h`. A
+`NodeDetail::require_immediate_delivery` in `talOS/node/node_detail.h`. A
 `Node::subscribe` callback opened with `talos::Wake::kAtDrain` is a sequence
 watcher that is not prompt: its messages wait for a timer's drain or another
 watcher's wake, and a backlog over the cap drains again at once, as above.
@@ -499,7 +499,7 @@ replay with their own delivery (`ON_PUBLISH` or `BEFORE_TIMERS`).
   replay runs the handler at `E` and arms for `E + P`, so a live `EXIT` in
   `[E + P, E + latency + P)` is not clamped below `E + P`; and (2) a timer that
   came due between the realtime loop's timer pass and a following backlog drain
-  (`drain_messages(at, at)`) whose handler called `exit()` has its deadline
+  (`drain_messages(at, at, woken)`) whose handler called `exit()` has its deadline
   before that drain's `event_time`, so it escapes the `> last_event` filter.
 - `ReplayInputs` runs the loop on its virtual clock to `loop_end()`, the end
   of the session for a program it did not run (or to a gap, below). Each
@@ -797,8 +797,9 @@ is what a node's and the bridge's exit status say, and the registry row's
 gap bit ([event log state](../introspection/README.md#event-log-state)),
 which the launcher reads in each supervision pass and once more from the row
 a run left when it reaps it, marks the member. A writer given
-`LogWriterOptions::gap_flags` (a node's or the bridge's, pointed at its
-row) ORs its bit into that word as it drops the gap's first record, while
+`LogWriterOptions::gap_flags` (or attached post-construction via
+`LogWriter::set_gap_flags`, as nodes and the bridge do once their registry
+row is claimed) ORs its bit into that word as it drops the gap's first record, while
 the word's owner (the row's generation) is still the one it was given, so
 a run killed at any point after that is marked.
 

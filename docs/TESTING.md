@@ -70,7 +70,7 @@ times the time and adds a source of nondeterminism.
 A test that guards a requirement carries its ID in a comment on the line
 above it: `// REQ-SAFE-09` (C++), `# REQ-SAFE-09` (Python),
 `// REQ-SAFE-09` (TypeScript). The `REQ-` prefix keeps catalogue IDs apart
-from TODO.md item IDs (`REQ-RT-01` is not `RT-1`). The catalogue never lists
+from TODO.md item IDs (`REQ-RT-05` is not `RT-5`). The catalogue never lists
 test names; the tags are the link. A tag line starts with its first ID
 (`// REQ-SAFE-01, REQ-SAFE-02: why` tags both); an ID later in a sentence is
 prose, not a tag. A tag counts only when it is attached to a test case: in
@@ -639,7 +639,7 @@ CI policy:
   repository's GCP variables are set and the ref is trusted (pushes to `main`,
   same-repo pull requests, or `workflow_dispatch`), the heavy Linux jobs
   (`linux`, `sanitizers`, `robot-repo`, `soak`, `rio-adapter`,
-  `rio-in-the-loop`, and nightly Linux `soak`) run on ephemeral Google Cloud
+  `rio-in-the-loop`, and nightly `linux-soak`) run on ephemeral Google Cloud
   Spot VMs booted from the pre-baked `talos-ci-linux` image against the
   private `bazel-remote` cache (`scripts/README.md`, uploading only from
   `main`); external fork pull requests fall back to GitHub's hosted
@@ -667,7 +667,9 @@ CI policy:
 What each job runs, and on which trigger, is in
 [`.github/workflows/`](../.github/workflows/); this file does not restate it.
 
-CI's test steps restore a Bazel disk cache saved by runs on `main` and
+CI's test steps read a shared Bazel cache (the private `bazel-remote` cache
+on trusted Linux GCP Spot VMs, or a GitHub Actions Bazel disk cache on
+hosted Linux fallback and macOS, both populated by runs on `main`) and
 pass no `--nocache_test_results`, so a test not tagged `external` whose
 inputs match a result in that cache reports `(cached) PASSED` without
 running; `tools/prepush.sh` passes the flag and runs every test.
@@ -715,7 +717,9 @@ RoboRIO and the Linux and macOS desktop builds, macOS adding
 `-Wno-unknown-warning-option -Wno-character-conversion`; `/W3 /WX` on Windows),
 and the CI `rio-adapter` job also runs `tools/run_rio_clang_tidy.py`
 against GradleRIO's `setupCompileCommands` desktop database over
-`controller_processor/rio/src/main/cpp` and `src/main/include`, failing on
+`controller_processor/rio/src/main/cpp` (with header filtering covering
+`controller_processor/rio/src/main/include` and included `talOS/` headers),
+failing on
 any clang-tidy finding or setup, tool, or parse error. When each runs,
 and the more-than-20-commits rule for
 `--full`, are in [DEVELOPMENT.md §5](DEVELOPMENT.md#5-verification-ladder).

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Deployment-host qualification in one run: the evidence TODO.md MAC-1 and INC-3
+# Deployment-host qualification in one run: the evidence TODO.md FIELD-5 and INC-3
 # ask for from the Mac mini. Also runs on Linux.
 #
 #   tools/mac_qualify.sh [--log FILE]
@@ -81,7 +81,10 @@ bench/main_processor/configuration/robot_py.toml
 bench/main_processor/configuration/robot_bench.toml
 bench/main_processor/configuration/robot_physics_sim.toml
 examples/superstructure/config/robot.toml
-examples/superstructure/config/robot_py.toml"
+examples/superstructure/config/robot_py.toml
+examples/mujoco_rig/main_processor/configuration/robot.toml
+examples/mujoco_rig/main_processor/configuration/robot_sim.toml
+examples/external_subsystem/robot.toml"
 PHYSICS_SIM=bench/main_processor/configuration/robot_physics_sim.toml
 # The critical node restart_latency SIGKILLs; it sends /hw/request/<node>.
 RESTART_NODE=swerve_module

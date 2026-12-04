@@ -14,7 +14,7 @@
  *   6. Page tabs
  *   7. Workspace layout (splits, panels, chrome)
  *   8. Shared primitives (stat list, chips, badges, tables, toolbar, empty)
- *   9. Channel picker (shared)
+ *   9. Overlays and shared row primitives
  *  10. Timeline footer
  *  11. Responsive
  *
@@ -895,54 +895,14 @@ th.sortable i {
   font-size: 10px;
   color: var(--text-3);
 }
-/* --- 9f. Plot (channel picker shared with any channel-selecting panel) --- */
+/* --- 9. Overlays and shared row primitives -------------------------------- */
 
-.channel-picker {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--border-soft);
-  max-height: 160px;
-  flex-shrink: 0;
-}
-.channel-picker-list {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  overflow: auto;
-  font: 10px var(--font-mono);
-}
-.channel-picker-list label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 2px 4px;
-  border-radius: 3px;
-  cursor: pointer;
-}
-.channel-picker-list label:hover {
-  background: var(--surface-hover);
-}
-.channel-picker-list label.selected {
-  color: var(--accent);
-}
-.channel-picker-list input {
-  accent-color: var(--accent);
-}
+/* Channel names (plot, subsystems). */
+
 .channel-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.channel-picker-list em {
-  font-style: normal;
-  color: #6e839a;
-  margin-left: auto;
-}
-.channel-picker-empty {
-  color: var(--muted);
-  font-size: 10px;
 }
 
 /* Sparkline (ui primitive). */
@@ -950,7 +910,7 @@ th.sortable i {
   display: block;
 }
 
-/* --- 9g. Command palette & shortcuts overlay ------------------------------ */
+/* Command palette & shortcuts overlay. */
 
 .palette-backdrop {
   position: fixed;

@@ -274,11 +274,9 @@ subsystem. A missing optional policy lane remains a warning. With
 subsystem that reads target lanes must, in each nonempty Driver Station mode,
 read at least one of that mode's policy lanes, as its `--describe` reports it,
 that has a writer; missing coverage is a graph error naming the subsystem,
-mode, and lanes. A `Target` lane a `remap` moved to another name under
-`/<subsystem>/target/` that no other source of its policy uses is that
-source's lane, and its writer covers the source's modes; one moved off the
-subsystem, or onto a name another source uses, covers nothing and is itself
-an error there (a warning without coverage; [NAMING.md](talOS/NAMING.md#topics)).
+mode, and lanes. Coverage judges remapped `Target` lanes by their policy source under
+[NAMING.md](talOS/NAMING.md#topics)'s remap-tying rule (an untied remap
+covers no mode and is itself a graph finding).
 `commissioned = true` requires
 target coverage as `require_target_coverage = true` does (the config file's
 `commissioned`, not `--sim`'s in-memory one), and config load refuses it
@@ -314,19 +312,18 @@ until then the lane's `send()` goes out as a release. It disarms at startup;
 when the Driver Station shows no mode, a new generation or a new gateway
 boot (so after a disable, however brief, even one no evaluation sampled);
 when the link recovers from a stale spell (sampled or not); when the
-producer's evaluations stop for `command_timeout_us`; and on `disarm()`. A
+producer's evaluations stop for `command_timeout_us`; and on `disarm()`. Any
 non-bridge node that explicitly reads the Driver Station (constructs
 `talos::DriverStation` / `talos.DriverStation` or directly subscribes to
-`/hw/state/driver_station`) and publishes any target lane in a subsystem's
-`teleop` target policy (one named by a `teleop` source, or the lane a `remap`
-moved a subsystem's `Target` to read a `teleop` source from) must open that
-lane with a `talos::OperatorArming` (marking the endpoint `operator_arming`;
-REQ-SAFE-14). Both node startup
-(live runs, standalone binaries, `testing::Sim`, and `--allow-graph-errors`,
-including lazy `DriverStation` or lane opens in `update()`) and `LintGraph`
-refuse an unarmed `teleop`-policy lane on an explicit Driver Station reader,
-and the launcher's live endpoint check (`EndpointMismatch`) compares both
-`operator_arming` and `internal_driver_station`. Nodes that subscribe to
+`/hw/state/driver_station`) must open every `teleop`-policy target lane it
+publishes with a `talos::OperatorArming` (marking the endpoint
+`operator_arming`; REQ-SAFE-14; lane resolution and graph-lint rules in
+[NAMING.md](talOS/NAMING.md#topics)). Node startup refuses an unarmed
+`teleop`-policy lane on such a node across live runs, standalone binaries,
+`testing::Sim`, and `--allow-graph-errors` (including lazy `DriverStation`
+or lane opens in `update()`), and the launcher's live endpoint check
+(`EndpointMismatch`) compares both `operator_arming` and
+`internal_driver_station`. Nodes that subscribe to
 `/hw/state/driver_station` only through internal `Target`/`TargetLane`/
 `OperatorArming` plumbing (such as coordinators like `Superstructure`, whose
 watcher carries `internal_driver_station`), and explicit Driver Station

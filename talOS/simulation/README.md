@@ -244,8 +244,9 @@ and `supply_voltage` restoration of a configured `[simulation.battery]` model.
 `launcher_ports_test` (integration, about 1 s) has the launcher start the
 bridge and the simulator on a config's non-default ports, with no port argument
 written by hand, and checks that the bridge publishes the simulator's State.
-`sim_gateway_test` (integration, about 1 s) runs the simulator alone:
-`--describe` and its flag checks, a run without a config, the Driver Station
+`sim_gateway_cli_test` (fast lane) checks `--describe`, CLI flag validation,
+and refusal to run without a config. `sim_gateway_test` (integration, about
+1 s) runs the simulator alone: `--describe --physics`, the Driver Station
 packets of a mode and joystick schedule, the home switches `--physics` reads
 from a config, `[simulation]` wheel radius and swerve module geometry, and
 `[simulation.battery]` / `[simulation.chassis]` / `[[simulation.mechanisms]]`

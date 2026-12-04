@@ -51,7 +51,7 @@ file that is not a source file of the repository
 `studio_bridge` (`//studio/bridge:studio_bridge`) and `studio_webroot`
 (`//studio:web_dist`, the built site), both or neither; the build fails when
 `studio_bridge` is not the config's `[studio] bridge` (when it sets one) or
-the site has no `index.html` or `drive.html`. The bench robot and `tools/new_robot`'s robots
+the site has no `index.html` or `drive.html`. The bench robot and `//tools:new_robot`'s robots
 inside talOS set both, which add about 3 MB; a robot repository made by
 `new_robot --standalone` sets neither, so its deployed robot has no driver
 dashboard until someone builds the pages and adds
@@ -398,7 +398,7 @@ socket or registry row, so the warm-up touches no hardware and no network
 and can run beside a running robot. On the Mac mini it took about 11 s for
 the 2026 robot's 14-member bundle, 58 native libraries (about 4.5 s without
 them), and the first `--describe-only` after it 0.4 to 0.5 s idle
-([BENCH_RESULTS.md](BENCH_RESULTS.md#2026-11-13): DEPLOY-10). A
+([BENCH_RESULTS.md](BENCH_RESULTS.md#2026-11-13)). A
 member that exits nonzero, or is still running after 60 s (then its process group is killed),
 is a `deploy: warning: warm-up: <name>: ...` line and the command still
 succeeds: the [graph check](#graph-check) that follows judges the members.
@@ -699,6 +699,7 @@ rejects frames of another protocol version (currently 12; see
 when that happens; the RoboRIO reports it in the Driver Station message log
 (a `talos companion link` error naming both versions,
 [RoboRIO](../talOS/hardware/README.md#roborio)), and the driver dashboard's
-status line shows the RoboRIO link lost.
+status line shows `PROTOCOL MISMATCH` (`RoboRIO and main processor protocol
+versions differ; redeploy both`; [PRE_MATCH.md](PRE_MATCH.md#driver-dashboard-top-to-bottom)).
 Robot bring-up checklist: [BRINGUP.md](BRINGUP.md); before each match:
 [PRE_MATCH.md](PRE_MATCH.md).

@@ -183,7 +183,7 @@ code the table is `talOS/schema/unit_suffix.h`.
 Rules:
 
 - **One quantity, one field.** A struct never carries the same quantity twice
-  in two units (`DrivetrainState` carries the chassis rate once, as
+  in two units (`geometry.Twist2d` carries the chassis angular rate once, as
   `omega_radps`). **[review]**
 - **Conversions happen at a named boundary, once.** The device layer speaks
   shaft units (`_rot`). A node that turns a shaft angle into a field-frame
@@ -217,7 +217,7 @@ Rules:
 - Declare messages with `talos_messages`; see
   [Architecture: Topics and messages](../ARCHITECTURE.md#topics-and-messages).
 - A measurement message carries `sample_time_ns`: when the measurement was
-  taken, in the node clock, not when it was published (`DrivetrainState`,
+  taken, in the node clock, not when it was published (`geometry.OdometrySample`,
   `geometry.PoseObservation`, `geometry.PoseEstimate`). A node reading
   hardware stamps it with `HardwareLink::sample_time()`
   (`talos.hardware_sample_time_ns(node)` in Python), the gateway's sample
@@ -227,7 +227,8 @@ Rules:
   without a known time with its validity flags false. **[review]**
 - A message carries validity next to the value it qualifies (`yaw_valid` next
   to `yaw_rad`), not one flag for the whole struct. **[review]**
-- Enums for states and reasons (`Inhibit`), with the zero value meaning
+- Enums for states and reasons (`bridge.CanBusReadState`,
+  `teleop.BlockingInputKind`), with the zero value meaning
   "unknown/none". **[review]**
 
 ## 8. Parameters
@@ -257,9 +258,9 @@ Rules:
   directory holding `main_processor/configuration/robot.toml`) and the
   framework nodes, `talOS/teleop` and `talOS/telemetry`]**
 - Estimators integrate on measurement sample times (`sample_time_ns`), never
-  on arrival or publish time, and call wpimath's time-taking entry points
-  (`UpdateWithTime`/`updateWithTime`), never `Update()`/`update()`, which read
-  WPILib's own clock. **[review]**
+  on arrival or publish time, and call `robotpy-wpimath`'s time-taking entry
+  points (`updateWithTime`), never `update()`, which reads WPILib's own
+  clock. **[review]**
 - No randomness in decisions. Telemetry stream ids are the one exception.
   **[enforced: `tools/lint_test_time.py` over the node packages under `bench/`,
   `examples/`, `tools/scaffold_testdata/` and an in-tree robot's root and the
@@ -317,7 +318,7 @@ The node test matrix and the rest of the testing method: [TESTING.md](TESTING.md
 
 | Adding | Do | Never |
 |---|---|---|
-| A mechanism | `bazel run @talos//tools:new_subsystem -- <name> --lang cpp\|py` from the robot repository's root ([first mechanism](FIRST_MECHANISM.md#3-add-a-mechanism)); fill in the TOML; write the [node test matrix](TESTING.md#7-the-node-test-matrix) | edit `operator_interface` or `telemetry` code |
+| A mechanism | `bazel run @talos//tools:new_subsystem -- <name> --lang cpp\|py` from the robot repository's root ([first mechanism](FIRST_MECHANISM.md#3-add-a-mechanism)); fill in the TOML; write the [node test matrix](TESTING.md#7-the-node-test-matrix) | edit `teleop` or `telemetry` code |
 | A producer of a target (auto routine, auto-align, operator input) | a `talos::TargetLane` on `/<sub>/target/<source>`, opened with a `talos::OperatorArming` for operator input; list `<source>` in `[robot.targets]` or that subsystem's `[targets]` (the launcher refuses a lane no mode lists) | subscribe to another producer's lane, or write a lane someone else writes |
 | A process without hardware (pose estimator, vision, auto) | a node with no devices; subscribe to `state` topics; publish state with validity while disabled too; [estimator walkthrough](NODE_DEVELOPMENT_GUIDE.md#adding-a-pose-estimator) | duplicate shared geometry or hand-roll a Kalman filter |
 | A message | the owning package's `.fbs` and `talos_messages(topics = ...)`; §6 and §7 | a hand-written C++/Python mirror |

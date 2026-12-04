@@ -3,7 +3,7 @@
 The Studio telemetry feed: one framework node (`//talOS/telemetry:node`)
 observes state and status topics in the declared graph and publishes
 size-prefixed FlatBuffer pages on the byte topic configured by `[studio] topic`
-(default `/talos/telemetry`); the Studio bridge (`//studio/bridge`) assembles
+(default `/talos/telemetry`); the Studio bridge (`//studio/bridge:studio_bridge`) assembles
 them and sends each browser or agent its own change-only updates. This package
 owns the framework node, `telemetry.fbs` (the page schema), `frames.h` (page
 encoding, used by the producer, the bridge and the mock), `wire.h` (slot
@@ -297,8 +297,7 @@ A channel is a dictionary name, `<owner>/<role>/<field path>` with no leading
 A check passes while its channel's value meets every condition: `equals`
 takes a bool (a Bool channel), a number, or a string (an enum channel's
 label). `camera`, `mechanism`, `chooser` and `tunable` are reserved kinds,
-and a `field` widget's `trajectory` a reserved key: each is refused by name
-until its slice lands.
+and a `field` widget's `trajectory` a reserved key: each is refused by name.
 
 Parsing refuses, naming the file, then `[dashboard].<key>` or
 `widgets[<index>].<key>` (index from 0; for example `widgets[3].at`,

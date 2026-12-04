@@ -236,8 +236,8 @@ html, body {
 .w.stale .big, .w.stale .legend b, .w.stale .checks .name, .w.stale .nodes .name {
   text-decoration: line-through;
 }
-/* A drawing error: the grid keeps its last draw, which no longer updates,
- * so every widget reads stale and the status line says DRAWING ERROR. */
+/* A drawing or layout error: the grid keeps its last draw, which no longer
+ * updates, so every widget reads stale while the .draw-error row names the fault. */
 .grid.errored .w .body { opacity: 0.45; }
 .grid.errored .w .big, .grid.errored .w .legend b, .grid.errored .w .checks .name,
 .grid.errored .w .nodes .name { text-decoration: line-through; }

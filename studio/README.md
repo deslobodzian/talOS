@@ -16,7 +16,7 @@ The first-launch pages are defined in [`src/layout/presets.ts`](src/layout/prese
 | System | System, Session, Health, Timing |
 | Signals | Plot, Inspector |
 
-Spatial (Field, 3D pose) and Tools (Agent, Frames) are additional presets.
+Spatial (Field, 3D Viewport) and Tools (Agent, Frames) are additional presets.
 The complete panel list is [`src/panels/registry.ts`](src/panels/registry.ts).
 
 ## Frontend structure
@@ -163,9 +163,10 @@ What it shows (REQ-OPS-36, REQ-OPS-37, REQ-OPS-38):
   has them (`/drive/layout.json` lists both in `"channels"` whatever the
   widgets); a graph without the hardware bridge has no such channels and
   reports none.
-- A drawing error keeps the last grid, marks every widget stale with a
-  dashed red border, and says DRAWING ERROR on the status line until a draw
-  succeeds.
+- A widget drawing error keeps the top status line live, keeps the last grid,
+  marks every widget stale with a dashed red border, and shows a `DRAWING ERROR`
+  row beneath the status line until a draw succeeds (if drawing the status line
+  itself throws, `DRAWING ERROR` replaces the status line).
 - On every WebSocket reconnect (and on a mid-connection session or telemetry
   dictionary/stream change), `/drive/layout.json` is re-fetched with
   `cache: 'no-store'`. An unchanged layout keeps the existing grid elements and
@@ -258,8 +259,8 @@ it launchable). It launches that on ports and a shared-memory namespace of its
 own, opens `/drive` in the host's headless Chromium or Chrome and drives it
 over the DevTools protocol with no dependency beyond Python
 ([`tests/browser/`](tests/browser/): `cdp.py` the client, `probe.js` the
-checks run in the page, `watch.py` the file-change wait for the bridge's
-`listening` line; `//studio:browser_helpers_test` tests `children.py` and
+checks run in the page, `watch.py` the file-change wait for `studio_bridge`'s
+`http_port` in `manifest.json`; `//studio:browser_helpers_test` tests `children.py` and
 `watch.py` on their own, in every lane). Once every subsystems row reads UP and the status line
 reads OK, it asserts from the live DOM:
 
@@ -465,9 +466,11 @@ the commands a student types. A webroot that does not exist or holds no
 feeds, logs each missing page at startup, and answers `/` and `/drive` with
 503 naming the folder, the build command and, for a robot, installing a
 rebuilt bundle and restarting the service. The build command names a
-directory only when the webroot says which: `studio_webroot` writes
-`NOT_BUILT.txt` there with the talOS checkout its `studio_web` `path` lies
-in, and the bridge answers with that line; otherwise it names the checkout
+directory only when the webroot says which: `studio_web` writes
+`NOT_BUILT.txt` with the talOS checkout its `path` lies in (and `STALE.txt`
+when `STUDIO_STAMP.txt` does not match pinned `@talos`, which `studio_webroot`
+fails closed on), `studio_webroot` copies `NOT_BUILT.txt` into the webroot,
+and the bridge answers with that line; otherwise it names the checkout
 the workspace uses, as MODULE.bazel's `talos` override says. The bridge
 serves only files inside its webroot's real tree: a page that links out of
 it (as each file does in a sandboxed Bazel test's runfiles; `bazel run`
