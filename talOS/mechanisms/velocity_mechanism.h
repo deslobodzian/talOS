@@ -82,12 +82,12 @@ class VelocityMechanism {
   // node periods after the last (a stalled node), or
   // HardwareLink::output_interruptions() advances (a gateway neutral or owner
   // timeout), which counts as the first entry tick again. A tick
-  // counts only on a recent velocity sample: Motor::velocity_age(), read
-  // from its State and so known without the bridge's clock mapping, at most
-  // ReadinessAgeBound (four status periods). Any other sample, an unknown age
-  // included, loses at_speed and restarts the entry count, so a velocity
-  // frozen by a CAN gap, which the gateway keeps valid up to
-  // command_timeout_us, does not hold it.
+  // counts only on a recent velocity sample at this tick:
+  // Motor::velocity_age() plus HardwareLink::age() (known without the bridge's
+  // clock mapping) at most ReadinessAgeBound (four status periods). Any other
+  // sample, an unknown age included, loses at_speed and restarts the entry
+  // count, so a velocity frozen by a CAN or link gap, which the gateway keeps
+  // valid up to command_timeout_us, does not hold it.
   bool at_speed() const { return phase_ == VelocityPhase::kAtSpeed; }
   bool driving() const { return driving_; }
   bool connected() const { return connected_; }
@@ -104,7 +104,6 @@ class VelocityMechanism {
  private:
   void readiness(double requested_rps, bool after_gap_or_interruption);
   bool velocity_recent() const;
-  bool ramp_start_recent() const;
 
   Node* node_;
   std::string label_;  // "VelocityMechanism '<name>'", for errors

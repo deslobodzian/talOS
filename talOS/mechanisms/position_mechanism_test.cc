@@ -2451,6 +2451,92 @@ TEST(PositionMechanism, AtGoalToleranceIncludesItsBound) {
   }
 }
 
+// PositionMechanism::at_goal() requires Motor::position_age() plus
+// HardwareLink::age() to be at most ReadinessAgeBound (four status periods,
+// 20 ms at 200 Hz) at that tick: a frozen CAN sample or link gap past the
+// bound drops at_goal() and restarts at_goal_debounce_us while the motor
+// keeps driving, and an unknown age reads not ready. Scales with [robot]
+// status_hz.
+// REQ-DEV-22
+TEST(PositionMechanism, AtGoalDropsWhenPositionAgePlusLinkAgeExceedsBound) {
+  struct Row {
+    int lost_states;
+    std::uint32_t position_age_us;
+    bool at_goal;
+    bool driving;
+  };
+  for (const Row& row : {
+           Row{0, 15'000, true, true},   // 5 ms link + 15 ms sample = 20 ms
+           Row{0, 15'001, false, true},  // 5 ms link + 15.001 ms sample
+           Row{2, 5'000, true, true},    // 15 ms link + 5 ms sample = 20 ms
+           Row{2, 5'001, false, true},   // 15 ms link + 5.001 ms sample
+           Row{3, 0, true, true},        // 20 ms link + 0 ms sample = 20 ms
+           Row{4, 0, false, true},       // 25 ms link + 0 ms sample
+           Row{0, UINT32_MAX, false, false},
+       }) {
+    SCOPED_TRACE(::testing::Message() << "lost=" << row.lost_states
+                                      << " age=" << row.position_age_us);
+    Rig lift{"lift"};  // at_goal_debounce_us = 30 ms, status_hz = 200
+    lift.SetMotor(1.0);
+    lift.Start();
+    lift.Drive(1.0, 50ms);
+    ASSERT_TRUE(lift.mech().at_goal());
+
+    lift.hw.set_motor("lift", "lift", 1.0, 0.0, row.position_age_us, 0);
+    lift.Drive(1.0, 5ms);
+    if (row.lost_states > 0) {
+      lift.hw.lose_states(row.lost_states);
+      lift.Drive(1.0, 5ms * row.lost_states);
+    }
+    lift.Drive(1.0, 5ms);
+    EXPECT_EQ(lift.mech().at_goal(), row.at_goal);
+    EXPECT_EQ(lift.mech().driving(), row.driving);
+    if (row.driving) {
+      EXPECT_EQ(lift.Applied().mode, Mode::kMotionMagic);
+      EXPECT_DOUBLE_EQ(lift.Applied().demand, 1.0);
+    }
+    if (!row.at_goal && row.driving) {
+      // Fresh sample again: at_goal_debounce_us (30 ms) must restart (still
+      // false after 25 ms, true once 30 ms of fresh ticks have elapsed).
+      lift.SetMotor(1.0);
+      lift.Drive(1.0, 25ms);
+      EXPECT_FALSE(lift.mech().at_goal()) << "debounce did not restart";
+      lift.Drive(1.0, 15ms);
+      EXPECT_TRUE(lift.mech().at_goal());
+    }
+  }
+
+  // Scales with [robot] status_hz = 100 (ReadinessAgeBound = 40 ms): with
+  // link_age = 5 ms, position_age = 35'000 us holds at_goal and 35'001 drops.
+  std::string slow_toml = kRobotToml;
+  const std::string anchor = "command_timeout_us = 100000";
+  slow_toml.replace(slow_toml.find(anchor), anchor.size(),
+                    anchor + "\nstatus_hz = 100.0");
+  for (const auto& [age_us, expected] :
+       {std::pair{35'000u, true}, std::pair{35'001u, false}}) {
+    SCOPED_TRACE(age_us);
+    Sim sim = Sim::FromToml(slow_toml);
+    auto& lift = sim.add<PositionNode>("lift");
+    SimHardware hw{sim};
+    hw.enable();
+    hw.set_motor("lift", "lift", 1.0, 0.0);
+    hw.set_driver_station(DsPacket(ds::kEnabled | ds::kTeleop));
+    sim.step(10ms);
+    const auto drive = [&](std::chrono::milliseconds duration) {
+      for (auto t = 0ms; t < duration; t += 5ms) {
+        PublishTarget(sim, "lift", "teleop", control::PositionTarget{1.0, 0.0});
+        sim.step(5ms);
+      }
+    };
+    drive(50ms);
+    ASSERT_TRUE(lift.mech.at_goal());
+    hw.set_motor("lift", "lift", 1.0, 0.0, age_us, 0);
+    drive(10ms);
+    EXPECT_EQ(lift.mech.at_goal(), expected);
+    EXPECT_TRUE(lift.mech.driving());
+  }
+}
+
 // A goal more than tolerance_rot from the goal that started the current move
 // is a new move: the move timer (move_timeout_us, 1 s) and the at-goal
 // debounce (at_goal_debounce_us, 30 ms) start over. A goal that moves within

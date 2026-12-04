@@ -123,10 +123,13 @@ class PositionMechanism {
   // and for a limit switch only once the mechanism has come to rest after
   // the switch set the frame (see settle()).
   bool homed() const;
-  // Within tolerance_rot of this tick's goal_rot() (kAtGoal), not of what
-  // the owner asked for: under hold() that is the latch, so at the
-  // mechanism's own position, a sagged one after a re-latch included. To
-  // act on reaching a particular position, also compare goal_rot() with it.
+  // Within tolerance_rot of this tick's goal_rot() (kAtGoal) on a position
+  // sample whose Motor::position_age() plus HardwareLink::age() is at most
+  // ReadinessAgeBound (an unknown or older age drops at_goal and restarts
+  // at_goal_debounce_us), not of what the owner asked for: under hold() that
+  // is the latch, so at the mechanism's own position, a sagged one after a
+  // re-latch included. To act on reaching a particular position, also compare
+  // goal_rot() with it.
   bool at_goal() const { return phase_ == PositionPhase::kAtGoal; }
   // An output (a goal, or homing) went out this tick.
   bool driving() const { return driving_; }
@@ -196,9 +199,10 @@ class PositionMechanism {
   double homing_stall_current_a_{0};
   Duration homing_min_push_{};
   double homing_min_travel_rot_{0};
-  Duration gap_{};               // ObservationGap: a stalled node past it
-  double max_velocity_rps_{0};   // the motor's, for frame-jump detection
-  Duration rezero_skew_{};       // RezeroAgeBound: homing sample ages
+  Duration gap_{};                  // ObservationGap: a stalled node past it
+  double max_velocity_rps_{0};      // the motor's, for frame-jump detection
+  Duration rezero_skew_{};          // RezeroAgeBound: homing sample ages
+  Duration readiness_age_bound_{};  // ReadinessAgeBound: at_goal sample+link
   Duration frame_jump_slack_{};  // 1 status/gateway period for CAN/UDP jitter
   bool switch_closed_reads_{false};
   int home_samples_{1};

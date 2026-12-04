@@ -121,7 +121,7 @@ void VelocityMechanism::update() {
   // gateway boot/epoch change or owner timeout), also restarts from the
   // measured velocity: outputs may have gone neutral and the wheel slowed, so
   // a ramp from the last command would spin it back up. The start is taken
-  // only from a sample recent at this tick (ramp_start_recent): a CAN gap
+  // only from a sample recent at this tick (velocity_recent): a CAN gap
   // freezes the frame, and a link gap the State, both valid until
   // command_timeout_us, while a braking wheel slows on, and a ramp from the
   // old speed would spin the wheel back up toward it. Without one the wheel's
@@ -152,7 +152,7 @@ void VelocityMechanism::update() {
     } else if (!(spin_down_rps2_ > 0)) {
       commanded = goal_rps;
     } else if (const double measured_rps = motor_.velocity();
-               ramp_start_recent() && std::isfinite(measured_rps)) {
+               velocity_recent() && std::isfinite(measured_rps)) {
       const double step_s =
           last_drive_ ? std::chrono::duration<double>(period_).count() : 0.0;
       commanded = detail::StepSpinDown(goal_rps, measured_rps, max_rps_,
@@ -176,20 +176,12 @@ void VelocityMechanism::update() {
   readiness(goal_rps_, restart);
 }
 
-// The velocity's age at its State against ReadinessAgeBound; an unknown age
-// is never recent.
-bool VelocityMechanism::velocity_recent() const {
-  const std::optional<Duration> age = motor_.velocity_age();
-  return age && *age <= velocity_age_bound_;
-}
-
 // The velocity's age at this tick, its age at its State plus that State's
 // (HardwareLink::age, by the node's clock), against ReadinessAgeBound; an
 // unknown age is never recent.
-bool VelocityMechanism::ramp_start_recent() const {
-  const std::optional<Duration> age = motor_.velocity_age();
-  return age && *age <= velocity_age_bound_ &&
-         link_->age() <= velocity_age_bound_ - *age;
+bool VelocityMechanism::velocity_recent() const {
+  return SampleRecentAtTick(motor_.velocity_age(), link_->age(),
+                            velocity_age_bound_);
 }
 
 // The shooter's readiness rule: consecutive ticks inside the entry band of

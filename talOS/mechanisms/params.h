@@ -138,6 +138,15 @@ inline const hardware::MotorConfig& MotorConfigOf(Node& node,
 // stall then only stops something early.
 inline Duration ObservationGap(const Node& node) { return 2 * node.period(); }
 
+// Whether a feedback sample acquired `sample_age` before its State, which
+// arrived `link_age` before this tick, is at most `bound` old at this tick.
+// An unknown sample age (nullopt) or a link age past `bound` is never recent.
+inline bool SampleRecentAtTick(std::optional<Duration> sample_age,
+                               Duration link_age, Duration bound) {
+  return sample_age.has_value() && *sample_age <= bound &&
+         link_age <= bound - *sample_age;
+}
+
 // True once a condition has held continuously for `delay` (at once for a
 // zero delay); false, and restarted, the moment it does not hold. Each
 // update() adds the time since the previous one, at most `max_step`: a

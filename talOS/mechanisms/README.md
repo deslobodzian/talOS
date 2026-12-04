@@ -168,7 +168,11 @@ driven, and `enabled` (`driving()`) is false whenever nothing is driven, so
 a homing push is `enabled` with `goal_rot` 0.
 
 `at_goal()` (`kAtGoal`) says the mechanism is within `tolerance_rot` of
-this tick's `goal_rot()`, not of what the consumer asked for. Under
+this tick's `goal_rot()`, not of what the consumer asked for, on a recent
+position sample at this tick (`Motor::position_age()` plus
+`HardwareLink::age()` at most `ReadinessAgeBound`, four status periods, 20 ms
+at 200 Hz; an unknown or older sample drops `at_goal()` and restarts
+`at_goal_debounce_us` while continuing to drive, REQ-DEV-22). Under
 `hold()` that goal is the latch, so a hold is at goal where it began, and
 after a re-latch (below) at the sagged position: with the default
 `at_goal_debounce_us = 0` that is the first tick back. A consumer that acts
@@ -416,16 +420,17 @@ that far apart is at speed only with an `at_speed_entry_tick_count` of 1,
 even with the wheel at speed and its demand kept by the bridge (a gap
 within the owner timeout): at speed is a permit, and the time between such
 ticks was not observed. A tick counts
-toward at speed only on a recent velocity sample: `Motor::velocity_age()`,
-its age at the State it arrived in, at most `ReadinessAgeBound` (`devices.h`: four status periods,
+toward at speed only on a recent velocity sample at this tick:
+`Motor::velocity_age()` plus `HardwareLink::age()` at most `ReadinessAgeBound`
+(`devices.h`: four status periods,
 20 ms at 200 Hz, the age at which the RoboRIO reports a signal late; wider
-than `RezeroAgeBound` so one late frame does not flap readiness). That age is
-read from the State, so at speed does not wait for the bridge's clock
-mapping. Any other sample, an unknown age included, loses at speed and
-restarts the entry count.
-During a CAN gap the gateway keeps reporting the last velocity, valid until
-its age reaches `command_timeout_us`; this rule keeps a frozen in-band
-reading from holding at speed. The 2026 robot's shooter (in that robot's
+than `RezeroAgeBound` so one late frame does not flap readiness). That sum uses
+the State's sample age and the node's own clock, so at speed does not wait for
+the bridge's clock mapping. Any other sample, an unknown age included, loses at
+speed and restarts the entry count.
+During a CAN or link gap the gateway or link keeps reporting the last velocity,
+valid until its age reaches `command_timeout_us`; this rule keeps a frozen
+in-band reading from holding at speed. The 2026 robot's shooter (in that robot's
 repository) is one `VelocityMechanism`, keyed by its `[flywheel]` table.
 `VelocityMechanism` drives nothing with a disconnected motor.
 
@@ -494,8 +499,9 @@ homing on the physics simulator's motor and home switch, settling after
 limit-switch homing (no overshoot past a switch with no hard stop on the
 physics simulator, a timeout when it never comes to rest, a disable ending
 the run), gravity for elevator and arm, a hold after a node stall or gateway neutral (re-latched on `HardwareLink::output_interruptions()`, including a gateway command expiry during a short gap or caused by another owner, kept through persistent gaps within the owner timeout, and walking by its error under persistent gaps past it), turret wrap, at-goal and at-speed edges (the at-goal debounce, at speed across a node stall or gateway neutral without a tick gap, and never at speed under persistent gaps with an entry count above 1)
-(including at speed lost on a velocity sample past `ReadinessAgeBound` or
-of unknown age, and reached before the clock mapping converges, REQ-DEV-22), spin-down (including a first goal held neutral until its sample is recent at the tick, and a ramp restarted one step from the wheel after a node stall, or on every tick of a node whose ticks land persistently past two periods), faults, the roller's phases, an invalid piece-sensor sample
+(including `at_goal` and `at_speed` lost when sample age plus `HardwareLink::age()`
+exceeds `ReadinessAgeBound` or sample age is unknown, and reached before the
+clock mapping converges, REQ-DEV-22), spin-down (including a first goal held neutral until its sample is recent at the tick, and a ramp restarted one step from the wheel after a node stall, or on every tick of a node whose ticks land persistently past two periods), faults, the roller's phases, an invalid piece-sensor sample
 (a held piece kept, intaking neutral, a debounce started over), the piece
 debounce across a node stall, a disable
 cancelling a timed run, and a held eject running once while release-then-press runs again. Downward limit-switch homing and the

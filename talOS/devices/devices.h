@@ -195,15 +195,18 @@ void RequireInUpdate(const Node& node, std::string_view what);
 // bound can be tight.
 Duration RezeroAgeBound(const hardware::Config& config);
 
-// How old a motor's velocity may be at its State (Motor::velocity_age) for
-// talos::mechanisms::VelocityMechanism to count a tick toward at_speed: four
-// status periods (20 ms at 200 Hz), the age at which the RoboRIO itself
-// reports a signal LATE (PhoenixBackend.cpp). Wider than RezeroAgeBound
-// because readiness is judged every tick and must not flap: at two periods
-// one late or dropped frame would drop at_speed for several ticks and cut a
-// feed short. Still far below command_timeout_us, so a velocity frozen by a
-// CAN gap stops holding at_speed long before the gateway invalidates it.
-// Like Motor::rezero's use of RezeroAgeBound, it needs no clock mapping.
+// How old a motor's feedback may be at a tick (Motor::position_age() or
+// Motor::velocity_age() plus HardwareLink::age()) for
+// talos::mechanisms::PositionMechanism::at_goal,
+// VelocityMechanism::at_speed, and VelocityMechanism spin-down restarts to
+// treat it as recent: four status periods (20 ms at 200 Hz), the age at
+// which the RoboRIO itself reports a signal LATE (PhoenixBackend.cpp). Wider
+// than RezeroAgeBound because readiness is judged every tick and must not
+// flap: at two periods one late or dropped frame would drop readiness for
+// several ticks and cut an action short. Still far below command_timeout_us,
+// so a reading frozen by a CAN or link gap stops holding readiness long
+// before the gateway invalidates it. Like Motor::rezero's use of
+// RezeroAgeBound, it needs no clock mapping.
 Duration ReadinessAgeBound(const hardware::Config& config);
 
 // Hardware handles: cheap copyable values. Output setters (Motor's set_* and

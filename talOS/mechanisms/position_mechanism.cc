@@ -94,6 +94,7 @@ PositionMechanism::PositionMechanism(Node& node, std::string_view name)
   max_velocity_rps_ = motor.max_velocity_rps;
   gap_ = ObservationGap(node);
   rezero_skew_ = RezeroAgeBound(hw);
+  readiness_age_bound_ = ReadinessAgeBound(hw);
   frame_jump_slack_ = std::max<Duration>(
       rezero_skew_ / 2, std::chrono::microseconds{hw.period_us});
   // One gravity source: the controller's slot g (with its gravity_type) or
@@ -590,8 +591,11 @@ void PositionMechanism::drive_goal(Request request, double request_rot,
     stall_debounce_.reset();
   }
   const bool near = std::abs(position_rot_ - goal) <= tolerance_rot_;
-  phase_ = at_goal_debounce_state_.update(near, now) ? PositionPhase::kAtGoal
-                                                     : PositionPhase::kMoving;
+  const bool position_recent = SampleRecentAtTick(
+      motor_.position_age(), link_->age(), readiness_age_bound_);
+  phase_ = at_goal_debounce_state_.update(near && position_recent, now)
+               ? PositionPhase::kAtGoal
+               : PositionPhase::kMoving;
   if (near) {
     // Refresh the move timer while in tolerance so move_timeout_us measures
     // continuous time spent away from goal, not cumulative time since the goal

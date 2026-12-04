@@ -482,30 +482,46 @@ TEST_F(VelocityMechanismTest, UnchangedClampedGoalKeepsReadiness) {
   EXPECT_TRUE(flywheel().at_speed());
 }
 
-// A CAN gap freezes the flywheel's velocity: the gateway keeps reporting the
-// last value, in band, with a growing age, and keeps it valid until that age
-// reaches command_timeout_us (100 ms). at_speed must not ride on it: a
-// sample at most four status periods old at its State (ReadinessAgeBound,
-// 20 ms at the default 200 Hz) keeps it, one 1 us older drops it on that
-// tick while the goal still drives, an unknown age (UINT32_MAX, which the
-// gateway also marks invalid) drops it, and a fresh sample must then qualify
-// again for the full entry count.
+// A CAN or link gap freezes the flywheel's velocity: the gateway keeps
+// reporting the last value, in band, with a growing age, and keeps it valid
+// until that age reaches command_timeout_us (100 ms). at_speed must not ride
+// on it: velocity_age plus HardwareLink::age() at most four status periods
+// (ReadinessAgeBound, 20 ms at the default 200 Hz; link_age is 5 ms on a
+// steady tick here, and grows 5 ms per lost State) keeps it, 1 us older
+// drops it on that tick while the goal still drives, an unknown age
+// (UINT32_MAX, which the gateway also marks invalid) drops it, and a fresh
+// sample must then qualify again for the full entry count.
 // REQ-DEV-22
 TEST_F(VelocityMechanismTest, AtSpeedDropsOnAVelocitySampleOlderThanTheBound) {
   EXPECT_FALSE(flywheel().at_speed()) << "no velocity sample yet";
   struct Row {
+    int lost_states;
     std::uint32_t velocity_age_us;
     bool at_speed;
     bool driving;
   };
-  for (const Row& row : {Row{20'000, true, true}, Row{20'001, false, true},
-                         Row{UINT32_MAX, false, false}}) {
-    SCOPED_TRACE(row.velocity_age_us);
+  for (const Row& row : {
+           Row{0, 15'000, true, true},   // 5 ms link + 15 ms sample = 20 ms
+           Row{0, 15'001, false, true},  // 5 ms link + 15.001 ms sample
+           Row{2, 5'000, true, true},    // 15 ms link + 5 ms sample = 20 ms
+           Row{2, 5'001, false, true},   // 15 ms link + 5.001 ms sample
+           Row{3, 0, true, true},        // 20 ms link + 0 ms sample = 20 ms
+           Row{4, 0, false, true},       // 25 ms link + 0 ms sample
+           Row{0, UINT32_MAX, false, false},
+       }) {
+    SCOPED_TRACE(::testing::Message() << "lost=" << row.lost_states
+                                      << " age=" << row.velocity_age_us);
     SetVelocity(60.0);
     Drive(60.0, 20ms);
     ASSERT_TRUE(flywheel().at_speed());
     hw.set_motor("shooter", "flywheel", 0.0, 60.0, 0, row.velocity_age_us);
-    Drive(60.0, 10ms);
+    Drive(60.0, 5ms);  // State published with the scripted velocity_age_us
+    if (row.lost_states > 0) {
+      hw.lose_states(row.lost_states);
+      Drive(60.0, 5ms * row.lost_states);
+    }
+    Drive(60.0, 5ms);
+    ASSERT_EQ(shooter.link_age, 5ms * (row.lost_states + 1));
     // The neighbor keeps the robot enabled: the flywheel's gate decides.
     ASSERT_TRUE(robot_enabled(sim.node("shooter")));
     EXPECT_EQ(flywheel().at_speed(), row.at_speed);
@@ -523,8 +539,9 @@ TEST_F(VelocityMechanismTest, AtSpeedDropsOnAVelocitySampleOlderThanTheBound) {
 }
 
 // ReadinessAgeBound scales with [robot] status_hz: at status_hz = 100 (four
-// status periods = 40'000 us), a 40'000 us velocity sample keeps at_speed
-// while 40'001 us drops it while still driving.
+// status periods = 40'000 us, link_age = 5'000 us on a steady tick), a
+// 35'000 us velocity sample keeps at_speed while 35'001 us drops it while
+// still driving.
 // REQ-DEV-22
 TEST(VelocityMechanismStatusRate, ReadinessAgeBoundFollowsConfiguredStatusHz) {
   auto sim = Sim::FromToml(R"(
@@ -564,7 +581,7 @@ can_id = 2
     std::uint32_t velocity_age_us;
     bool at_speed;
   };
-  for (const Row& row : {Row{40'000, true}, Row{40'001, false}}) {
+  for (const Row& row : {Row{35'000, true}, Row{35'001, false}}) {
     SCOPED_TRACE(row.velocity_age_us);
     hw.set_motor("shooter", "flywheel", 0.0, 60.0);
     sim.step(5ms);
