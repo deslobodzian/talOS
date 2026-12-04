@@ -228,7 +228,34 @@ CC_LITERAL_TRUTH = re.compile(
     r"\s*\)")
 CC_SKIP = re.compile(r"\bGTEST_SKIP\s*\(")
 CC_RETURN = re.compile(r"\breturn\b")
-CC_CALL = re.compile(r"(?:\bthis\s*->\s*|(?<![.>]))\b([A-Za-z_]\w*)\s*\(")
+CC_CALL_NAME = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+
+
+def _cpp_calls(body):
+    """Yields `(pos, name)` for each unqualified or `this->` call in `body`,
+    skipping member calls whose preceding non-whitespace token is `.`, `->`,
+    `.*`, or `->*` (except `this->`, including with spaces or newlines)."""
+    for m in CC_CALL_NAME.finditer(body):
+        pos = m.start()
+        i = pos - 1
+        while i >= 0 and body[i].isspace():
+            i -= 1
+        if i >= 0 and body[i] == ".":
+            continue
+        if i >= 1 and body[i - 1:i + 1] == "->":
+            j = i - 2
+            while j >= 0 and body[j].isspace():
+                j -= 1
+            if (j >= 3 and body[j - 3:j + 1] == "this" and
+                    (j == 3 or not (body[j - 4].isalnum() or
+                                    body[j - 4] == "_"))):
+                yield j - 3, m.group(1)
+            continue
+        if i >= 1 and body[i] == "*" and (
+                body[i - 1] == "." or
+                (i >= 2 and body[i - 2:i] == "->")):
+            continue
+        yield pos, m.group(1)
 # A named lambda bound inside a scope or body.
 CC_NAMED_LAMBDA = re.compile(
     r"\b([A-Za-z_]\w*)\s*=\s*\[[^\]]*\]\s*"
@@ -811,8 +838,8 @@ def _skips(body, skips):
         return True
     if not skips:
         return False
-    return any(m.group(1) in skips and _unconditional(body, m.start())
-               for m in CC_CALL.finditer(body))
+    return any(name in skips and _unconditional(body, pos)
+               for pos, name in _cpp_calls(body))
 
 
 @functools.lru_cache(maxsize=16384)
@@ -824,7 +851,7 @@ def _body_assert_summary(body):
     cleaned = CC_LITERAL_TRUTH.sub("", live)
     direct = bool(CC_ASSERTION.search(cleaned))
     calls = frozenset() if direct else frozenset(
-        m.group(1) for m in CC_CALL.finditer(cleaned))
+        name for _, name in _cpp_calls(cleaned))
     return direct, calls
 
 
@@ -846,7 +873,7 @@ def _asserts(body, asserts):
     body = CC_LITERAL_TRUTH.sub("", body)
     return bool(CC_ASSERTION.search(body)) or (
         bool(asserts) and any(
-            m.group(1) in asserts for m in CC_CALL.finditer(body)))
+            name in asserts for _, name in _cpp_calls(body)))
 
 
 def _may_skip(body, may):
@@ -870,8 +897,8 @@ def _may_skip(body, may):
     found = ([(m.start(), "GTEST_SKIP()") for m in CC_SKIP.finditer(body)]
              if "GTEST_SKIP" in body else [])
     if may:
-        found += [(m.start(), f"{m.group(1)}(), which may skip,")
-                  for m in CC_CALL.finditer(body) if m.group(1) in may]
+        found += [(pos, f"{name}(), which may skip,")
+                  for pos, name in _cpp_calls(body) if name in may]
     return min(found) if found else None
 
 

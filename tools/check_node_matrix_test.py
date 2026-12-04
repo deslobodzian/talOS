@@ -996,6 +996,42 @@ class CheckNodeMatrixTest(unittest.TestCase):
                  "pkg/check.cc": "void Check() { if (cond) GTEST_SKIP();\n"
                                  "  EXPECT_TRUE(Published()); }\n"}),
             "missing")
+        # Whitespace or comments between `.` / `->` and a member call must not
+        # match an unrelated free function (or `this->` fixture method), while
+        # `this -> Check()` on the fixture itself still counts.
+        free_check = {"pkg/check.h": "inline void Check() { EXPECT_TRUE(Published()); }\n"}
+        for why, call_stmt in (
+                ("spaced dot member call", "S s; s . Check();"),
+                ("multiline dot member call", "S s; s.\n  Check();"),
+                ("spaced arrow member call", "S* s = nullptr; s -> Check();"),
+                ("multiline arrow member call", "S* s = nullptr; s->\n  Check();"),
+                ("commented dot member call", "S s; s . /* gap */ Check();"),
+                ("identifier ending in this arrow call",
+                 "S* foo_this = nullptr; foo_this -> Check();")):
+            with self.subTest(member_call=why):
+                self.assertEqual(
+                    observer_case(
+                        '#include "pkg/check.h"\n'
+                        "struct S { void Check() {} };\n"
+                        f"TEST(Obs, PublishesFromALiveInput) {{ {call_stmt} }}\n",
+                        free_check),
+                    "missing")
+        for why, call_stmt, expected in (
+                ("spaced this-> fixture call", "this -> Check();", "present"),
+                ("multiline this-> fixture call", "this->\n  Check();", "present"),
+                ("chained this->s-> member call", "this->s -> Check();", "missing")):
+            with self.subTest(this_call=why):
+                self.assertEqual(
+                    observer_case(
+                        "struct S { void Check() {} };\n"
+                        "class ObsF : public ::testing::Test {\n"
+                        " protected:\n"
+                        "  S* s = nullptr;\n"
+                        "  void Check() { EXPECT_TRUE(Published()); }\n"
+                        "};\n"
+                        f"TEST_F(ObsF, PublishesFromALiveInput) {{ {call_stmt} }}\n",
+                        {}),
+                    expected)
 
     # REQ-SAFE-07: a Python case whose assertions are in a function of
     # another module counts only when a module-level import resolves to
