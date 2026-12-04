@@ -349,6 +349,78 @@ class MainFailClosedAndObserveTest(unittest.TestCase):
             self.assertNotIn('--checks=', prod_call)
             self.assertIn(f'--checks={rio_tidy.TEST_CHECKS}', test_call)
 
+    def test_is_test_source_ignores_ancestor_test_directories(self):
+        # An absolute production path sitting under an ancestor directory named
+        # `test` (e.g. `/tmp/test/repo/...`) must never disable production
+        # clang-tidy checks.
+        prod_abs = pathlib.Path(
+            '/tmp/test/repo/controller_processor/rio/src/main/cpp/Foo.cpp'
+        )
+        test_helper_abs = pathlib.Path(
+            '/tmp/test/repo/controller_processor/rio/src/test/cpp/Helper.cpp'
+        )
+        self.assertFalse(rio_tidy.is_test_source(prod_abs))
+        self.assertFalse(
+            rio_tidy.is_test_source(prod_abs, root=pathlib.Path('/tmp/test/repo'))
+        )
+        self.assertTrue(
+            rio_tidy.is_test_source(
+                test_helper_abs, root=pathlib.Path('/tmp/test/repo')
+            )
+        )
+        self.assertFalse(
+            rio_tidy.is_test_source(
+                pathlib.Path('controller_processor/rio/src/main/cpp/Foo.cpp')
+            )
+        )
+        self.assertTrue(
+            rio_tidy.is_test_source(
+                pathlib.Path('controller_processor/rio/src/test/cpp/Helper.cpp')
+            )
+        )
+
+        # End-to-end: main() inside a parent directory named `test` keeps
+        # production checks on src/main/cpp and applies TEST_CHECKS to
+        # src/test/cpp (including a helper without `_test` in its stem).
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / 'test' / 'repo'
+            main_dir = repo / 'controller_processor' / 'rio' / 'src' / 'main' / 'cpp'
+            test_dir = repo / 'controller_processor' / 'rio' / 'src' / 'test' / 'cpp'
+            main_dir.mkdir(parents=True)
+            test_dir.mkdir(parents=True)
+            prod_src = main_dir / 'Robot.cpp'
+            helper_src = test_dir / 'Helper.cpp'
+            prod_src.write_text('int a = 0;\n', encoding='utf-8')
+            helper_src.write_text('int b = 0;\n', encoding='utf-8')
+            db = repo / 'compile_commands.json'
+            entries = [
+                {
+                    'directory': str(repo),
+                    'file': str(src),
+                    'arguments': ['/usr/bin/g++', str(src)],
+                }
+                for src in (prod_src, helper_src)
+            ]
+            db.write_text(json.dumps(entries), encoding='utf-8')
+            log_path = repo / 'calls.txt'
+            fake = _write_fake_tidy(
+                repo,
+                f'printf "%s\\n" "$*" >> "{log_path}"\nexit 0\n',
+            )
+            rc = rio_tidy.main([
+                '--db', str(db),
+                '--src-dir', str(main_dir),
+                '--src-dir', str(test_dir),
+                '--tidy-bin', fake,
+                '--jobs', '1',
+            ])
+            self.assertEqual(rc, 0)
+            calls = log_path.read_text(encoding='utf-8').splitlines()
+            prod_call = next(c for c in calls if 'Robot.cpp' in c)
+            helper_call = next(c for c in calls if 'Helper.cpp' in c)
+            self.assertNotIn('--checks=', prod_call)
+            self.assertIn(f'--checks={rio_tidy.TEST_CHECKS}', helper_call)
+
     def test_missing_or_empty_src_dir_fails_closed_even_under_observe(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)

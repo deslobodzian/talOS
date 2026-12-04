@@ -144,9 +144,22 @@ def sanitize_database(entries, gcc_install_dir=''):
     return cleaned
 
 
-def is_test_source(path):
-    """True when `path` is a test source (matching tools/run_clang_tidy.py)."""
+def is_test_source(path, root=None):
+    """True when `path` is a test source (matching tools/run_clang_tidy.py).
+
+    When `root` is given, only path components below `root` are inspected; for
+    an unrooted absolute path only the filename stem is checked so an ancestor
+    directory named `test` outside the repository never disables production
+    checks.
+    """
     p = pathlib.Path(path)
+    if root is not None:
+        try:
+            p = p.resolve().relative_to(pathlib.Path(root).resolve())
+        except ValueError:
+            p = pathlib.Path(p.name)
+    elif p.is_absolute():
+        p = pathlib.Path(p.name)
     return bool(
         {'test', 'tests', 'testing', 'testdata'}.intersection(p.parts)
         or p.stem in {'test', 'testing'}
@@ -204,11 +217,13 @@ def is_lint_finding_only(returncode, output):
     return bool(TIDY_DIAGNOSTIC_RE.search(output))
 
 
-def run_one(tidy_bin, db_dir, source, header_filter=DEFAULT_HEADER_FILTER):
+def run_one(
+    tidy_bin, db_dir, source, header_filter=DEFAULT_HEADER_FILTER, root=None
+):
     cmd = [tidy_bin, '-p', str(db_dir)]
     if header_filter:
         cmd.append(f'--header-filter={header_filter}')
-    if is_test_source(source):
+    if is_test_source(source, root=root):
         cmd.append(f'--checks={TEST_CHECKS}')
     cmd.append(str(source))
     proc = subprocess.run(
@@ -338,6 +353,18 @@ def main(argv=None):
     findings = 0
     tool_errors = 0
     repo_root = pathlib.Path.cwd().resolve()
+    db_parent = args.db.resolve().parent
+    resolved_src_dirs = tuple(d.resolve() for d in src_dirs)
+
+    def _source_root(src):
+        if src.is_relative_to(repo_root):
+            return repo_root
+        if src.is_relative_to(db_parent):
+            return db_parent
+        for d in resolved_src_dirs:
+            if src.is_relative_to(d):
+                return d
+        return None
 
     with tempfile.TemporaryDirectory(prefix='rio-tidy-') as tmp:
         db_dir = pathlib.Path(tmp)
@@ -354,6 +381,7 @@ def main(argv=None):
                     db_dir,
                     src,
                     args.header_filter,
+                    _source_root(src),
                 )
                 for src in sources
             ]
