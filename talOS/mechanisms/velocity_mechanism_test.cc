@@ -1255,5 +1255,42 @@ can_id = 1
   }
 }
 
+// spin_down_rps2 > 0 requires a recent measured velocity at the first goal
+// (velocity_age + link_age <= ReadinessAgeBound), so construction refuses
+// [robot] period_us >= ReadinessAgeBound instead of silently holding the
+// first goal neutral. At status_hz = 200 (bound 20'000 us) and status_hz =
+// 400 (bound 10'000 us), period_us one microsecond below the bound constructs,
+// period_us at the bound throws naming flywheel.spin_down_rps2, and
+// spin_down_rps2 = 0 at the bound still constructs.
+// REQ-SAFE-37
+TEST(VelocityMechanismConfig, SpinDownRefusesSlowRobotPeriodAtReadinessBound) {
+  const auto build = [](int period_us, double status_hz,
+                        double spin_down_rps2) {
+    const std::string toml =
+        "[robot]\nperiod_us = " + std::to_string(period_us) +
+        "\ncommand_timeout_us = 200000\nstatus_hz = " +
+        std::to_string(status_hz) +
+        "\n[subsystems.shooter.motors.flywheel]\ncan_id = 1\n"
+        "[subsystems.shooter.flywheel]\nspin_down_rps2 = " +
+        std::to_string(spin_down_rps2) + "\n";
+    auto sim = Sim::FromToml(toml);
+    sim.add<Shooter>("shooter");
+  };
+  for (const auto& [status_hz, bound_us] :
+       {std::pair{200.0, 20'000}, std::pair{400.0, 10'000}}) {
+    SCOPED_TRACE(::testing::Message() << "status_hz=" << status_hz);
+    EXPECT_NO_THROW(build(bound_us - 1, status_hz, 100.0));
+    EXPECT_NO_THROW(build(bound_us, status_hz, 0.0));
+    try {
+      build(bound_us, status_hz, 100.0);
+      ADD_FAILURE() << "constructed at period_us == ReadinessAgeBound";
+    } catch (const std::invalid_argument& e) {
+      EXPECT_NE(std::string{e.what()}.find("flywheel.spin_down_rps2"),
+                std::string::npos)
+          << e.what();
+    }
+  }
+}
+
 }  // namespace
 }  // namespace talos::mechanisms

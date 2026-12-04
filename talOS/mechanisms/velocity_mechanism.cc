@@ -71,6 +71,19 @@ VelocityMechanism::VelocityMechanism(Node& node, std::string_view name)
   }
   spin_down_rps2_ = params.number("spin_down_rps2", 0.0);
   if (spin_down_rps2_ < 0) params.fail("spin_down_rps2", "must be >= 0");
+  const Duration robot_period =
+      std::chrono::microseconds{link_->config().hardware.period_us};
+  if (spin_down_rps2_ > 0 && robot_period >= velocity_age_bound_) {
+    params.fail("spin_down_rps2",
+                "requires [robot] period_us (" +
+                    std::to_string(link_->config().hardware.period_us) +
+                    " us) < ReadinessAgeBound (" +
+                    std::to_string(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            velocity_age_bound_)
+                            .count()) +
+                    " us)");
+  }
   slot_ = params.get<int>("slot", 0);
   if (slot_ < 0 || slot_ > 2) params.fail("slot", "must be 0, 1 or 2");
 }
