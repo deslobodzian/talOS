@@ -385,7 +385,11 @@ py_test(
     ],
     legacy_create_init = False,
     main = "check_layers_test.py",
-    deps = [":bazel_query"],
+    shard_count = 4,
+    deps = [
+        ":bazel_query",
+        ":sharded_test_loader",
+    ],
 )
 
 # python3 tools/lint_test_time.py (CI: the lint job)

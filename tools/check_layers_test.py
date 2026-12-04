@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from tools import check_layers
+from tools import sharded_test_loader
 
 # label -> (generator macro or None, [deps]). Every label is a rule.
 # ALLOWLIST is empty and this graph passes with no exceptions.
@@ -3718,4 +3719,4 @@ class PublicLibraryDepsTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(testLoader=sharded_test_loader.bazel_test_loader())
