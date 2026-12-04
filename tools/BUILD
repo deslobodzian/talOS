@@ -928,3 +928,23 @@ py_test(
     legacy_create_init = False,
     deps = ["@rules_python//python/runfiles"],
 )
+
+# scripts/gcp-spot-run.sh and GCP Spot CI workflows: verifies git bundle
+# transport (detached HEAD, shallow clones, submodules), multi-zone/quota
+# retry, guaranteed VM cleanup, artifact retrieval, and fork-PR guards.
+py_test(
+    name = "gcp_spot_run_test",
+    size = "small",
+    srcs = ["gcp_spot_run_test.py"],
+    data = [
+        "//:.github/actions/gcp-spot-run/action.yml",
+        "//:.github/workflows/ci-cd.yml",
+        "//:.github/workflows/continuous-integration.yaml",
+        "//:.github/workflows/nightly.yaml",
+        "//:.github/workflows/soak.yaml",
+        "//:scripts/gcp-cicd.env.sh",
+        "//:scripts/gcp-spot-run.sh",
+    ],
+    legacy_create_init = False,
+    deps = ["@rules_python//python/runfiles"],
+)

@@ -53,6 +53,9 @@ OUTPUT_KEYS = (
 WORKFLOW_SELF = (
     "tools/ci_changes.py",
     ".github/workflows/continuous-integration.yaml",
+    ".github/actions/gcp-spot-run/action.yml",
+    "scripts/gcp-spot-run.sh",
+    "scripts/gcp-cicd.env.sh",
 )
 
 # Kept in sync with tools/prepush.sh's rio_paths (verified by ci_changes_test).

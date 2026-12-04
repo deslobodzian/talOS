@@ -75,15 +75,110 @@ jobs:
 
   linux-soak:
     # Multi-seed Linux soak (CI-3): exercises distinct deterministic fault
-    # orders beyond the single CI seed in continuous-integration.yaml.
+    # orders beyond the single CI seed in continuous-integration.yaml. Runs
+    # directly on GCP Spot VMs when GCP_PROJECT_ID is set (hosted fallback
+    # otherwise), keeping soak.yaml strictly contents: read for macos-soak.
+    name: Soak (Linux, seed ${{ matrix.seed }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
         seed: ['0', '1', '2']
-    uses: ./.github/workflows/soak.yaml
-    with:
-      os: ubuntu-latest
-      seed: ${{ matrix.seed }}
+    env:
+      SOAK_SEED: ${{ matrix.seed }}
+      USE_GCP: ${{ vars.GCP_PROJECT_ID != '' }}
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v7
+
+    - name: Run soak on GCP Spot VM
+      if: ${{ env.USE_GCP == 'true' }}
+      uses: ./.github/actions/gcp-spot-run
+      with:
+        project_id: ${{ vars.GCP_PROJECT_ID }}
+        wif_provider: ${{ vars.GCP_WIF_PROVIDER }}
+        service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
+        vm_name: talos-nightly-soak-s${{ matrix.seed }}-${{ github.run_id }}-${{ github.run_attempt }}
+        machine_type: ${{ vars.GCP_SOAK_MACHINE_TYPE || 'c2d-standard-4' }}
+        disk_gb: '50'
+        max_minutes: '45'
+        cache_upload: 'false'
+        env_lines: |
+          SOAK_SEED=${{ matrix.seed }}
+        artifact_name: soak-ubuntu-latest-seed-${{ matrix.seed }}
+        artifact_remote_dir: /tmp/ci-artifacts
+        script: |
+          bazel build //bench/main_processor/simulation:soak_test --noshow_progress
+          logs=bazel-testlogs/bench/main_processor/simulation/soak_test
+          host="$RUNNER_TEMP/soak-host"
+          mkdir -p "$host"
+          set -m
+          finish() {
+            for job in $(jobs -p); do kill -- "-$job" 2>/dev/null || true; done
+            mkdir -p "$logs"
+            cp -R "$host" "$logs/host" || true
+            cp -RL "$logs/." "$ARTIFACTS_DIR/" || true
+          }
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          trap finish EXIT
+          vmstat -t 1 > "$host/vmstat.log" &
+          top -b -d 1 -w 200 -o %CPU 2>&1 \
+            | awk '/^top -/ { n = 0 } n++ < 47' > "$host/top.log" &
+          bazel test //bench/main_processor/simulation:soak_test \
+            --noshow_progress --test_output=all \
+            --test_env=TALOS_SOAK_SECONDS=180 \
+            --test_env=TALOS_SOAK_SEED="$SOAK_SEED"
+
+    - name: Setup bazel-action (hosted fallback)
+      if: ${{ env.USE_GCP != 'true' }}
+      uses: bazel-contrib/setup-bazel@0.19.0
+      with:
+        bazelisk-cache: true
+        disk-cache: plain
+        repository-cache: true
+        cache-save: false
+
+    - name: Build (hosted fallback)
+      if: ${{ env.USE_GCP != 'true' }}
+      run: >-
+        bazel build //bench/main_processor/simulation:soak_test
+        --noshow_progress
+
+    - name: Soak (hosted fallback)
+      if: ${{ env.USE_GCP != 'true' }}
+      run: |
+        logs=bazel-testlogs/bench/main_processor/simulation/soak_test
+        host="$RUNNER_TEMP/soak-host"
+        mkdir -p "$host"
+        set -m
+        finish() {
+          for job in $(jobs -p); do kill -- "-$job" 2>/dev/null || true; done
+          mkdir -p "$logs"
+          cp -R "$host" "$logs/host" || true
+        }
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        trap finish EXIT
+        vmstat -t 1 > "$host/vmstat.log" &
+        top -b -d 1 -w 200 -o %CPU 2>&1 \
+          | awk '/^top -/ { n = 0 } n++ < 47' > "$host/top.log" &
+        bazel test //bench/main_processor/simulation:soak_test \
+          --noshow_progress --test_output=all \
+          --test_env=TALOS_SOAK_SECONDS=180 \
+          --test_env=TALOS_SOAK_SEED="$SOAK_SEED"
+
+    - name: Keep the failed session (hosted fallback)
+      if: ${{ env.USE_GCP != 'true' && failure() }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: soak-ubuntu-latest-seed-${{ matrix.seed }}
+        path: bazel-testlogs/bench/main_processor/simulation/soak_test/
+        if-no-files-found: ignore
 
   macos-soak:
     # Multi-seed macOS soak (CI-3): exercises distinct deterministic fault

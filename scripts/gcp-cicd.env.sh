@@ -7,7 +7,13 @@
 : "${PROJECT_ID:=<YOUR_TALOS_PROJECT_ID>}"
 : "${REGION:=us-east4}"
 : "${ZONE:=us-east4-a}"
+: "${BUILD_ZONES:=us-east4-a us-east4-b us-east4-c}"
 : "${GITHUB_REPO:=deslobodzian/talOS}"
+# Additional repositories authorized on the same WIF provider (space-separated).
+: "${GITHUB_EXTRA_REPOS:=deslobodzian/2026-robot}"
+
+# Pre-baked Linux CI image family created by scripts/build-ci-image.sh.
+: "${CI_IMAGE_FAMILY:=talos-ci-linux}"
 
 # Bazel cache bucket (globally unique name) and the Docker repository.
 : "${CACHE_BUCKET:=${PROJECT_ID}-bazel-cache}"
@@ -49,21 +55,23 @@
 
 sa_email() { printf '%s@%s.iam.gserviceaccount.com' "$1" "$PROJECT_ID"; }
 
-APPLY=0
-for arg in "$@"; do
-  case "$arg" in
-    --apply) APPLY=1 ;;
-    *) echo "usage: $0 [--apply]" >&2; exit 2 ;;
-  esac
-done
+if [ "${GCP_ENV_NO_CLI:-0}" != 1 ]; then
+  APPLY=0
+  for arg in "$@"; do
+    case "$arg" in
+      --apply) APPLY=1 ;;
+      *) echo "usage: $0 [--apply]" >&2; exit 2 ;;
+    esac
+  done
 
-if [ "$APPLY" = 1 ]; then
-  case "$PROJECT_ID" in
-    *"<"*|"") echo "PROJECT_ID is not set; export PROJECT_ID=<id> first" >&2; exit 2 ;;
-  esac
-  command -v gcloud >/dev/null || { echo "gcloud is not installed" >&2; exit 2; }
-else
-  echo "# Dry run: printing commands only. Re-run with --apply to execute."
+  if [ "$APPLY" = 1 ]; then
+    case "$PROJECT_ID" in
+      *"<"*|"") echo "PROJECT_ID is not set; export PROJECT_ID=<id> first" >&2; exit 2 ;;
+    esac
+    command -v gcloud >/dev/null || { echo "gcloud is not installed" >&2; exit 2; }
+  else
+    echo "# Dry run: printing commands only. Re-run with --apply to execute."
+  fi
 fi
 
 # Prints the command; with --apply also runs it.

@@ -1,0 +1,156 @@
+name: Run job on GCP Spot VM
+description: >-
+  Authenticates to Google Cloud via Workload Identity Federation, boots an
+  ephemeral Spot VM from the pre-baked talos-ci-linux image, executes a bash
+  script against the private bazel-remote cache, downloads failure artifacts,
+  and guarantees VM deletion even on cancellation.
+
+inputs:
+  project_id:
+    description: GCP project id (vars.GCP_PROJECT_ID)
+    required: true
+  wif_provider:
+    description: GCP Workload Identity Provider resource name (vars.GCP_WIF_PROVIDER)
+    required: true
+  service_account:
+    description: GCP service account email (vars.GCP_CI_SERVICE_ACCOUNT)
+    required: true
+  vm_name:
+    description: Unique VM name for this job/run/attempt
+    required: true
+  machine_type:
+    description: GCE machine type (default c2d-standard-8)
+    required: false
+    default: c2d-standard-8
+  disk_gb:
+    description: Boot disk size in GiB
+    required: false
+    default: '60'
+  max_minutes:
+    description: GCP server-side max-run-duration in minutes
+    required: false
+    default: '45'
+  image_family:
+    description: Pre-baked GCP image family
+    required: false
+    default: talos-ci-linux
+  base_sha:
+    description: Optional base commit SHA to export as BASE on the VM
+    required: false
+    default: ''
+  cache_upload:
+    description: Upload local Bazel results to bazel-remote ('true' on main only)
+    required: false
+    default: 'false'
+  include_submodules:
+    description: Bundle initialized git submodules too ('true' for dependent robot repos)
+    required: false
+    default: 'false'
+  env_lines:
+    description: Optional newline-separated KEY=VALUE pairs exported on the VM
+    required: false
+    default: ''
+  script:
+    description: Bash script body to run inside the repo checkout on the Spot VM
+    required: true
+  artifact_name:
+    description: Optional GitHub artifact name to upload on failure
+    required: false
+    default: ''
+  artifact_remote_dir:
+    description: Remote directory containing artifacts to download on failure
+    required: false
+    default: /tmp/ci-artifacts
+  runner_script_path:
+    description: Path to scripts/gcp-spot-run.sh (override for dependent repos, e.g. talos/scripts/gcp-spot-run.sh)
+    required: false
+    default: scripts/gcp-spot-run.sh
+
+runs:
+  using: composite
+  steps:
+    - name: Authenticate to Google Cloud
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ inputs.wif_provider }}
+        service_account: ${{ inputs.service_account }}
+
+    - name: Set up gcloud
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: Run on GCP Spot VM
+      id: run_spot
+      shell: bash
+      env:
+        INPUT_PROJECT_ID: ${{ inputs.project_id }}
+        INPUT_VM_NAME: ${{ inputs.vm_name }}
+        INPUT_MACHINE_TYPE: ${{ inputs.machine_type }}
+        INPUT_DISK_GB: ${{ inputs.disk_gb }}
+        INPUT_MAX_MINUTES: ${{ inputs.max_minutes }}
+        INPUT_IMAGE_FAMILY: ${{ inputs.image_family }}
+        INPUT_BASE_SHA: ${{ inputs.base_sha }}
+        INPUT_CACHE_UPLOAD: ${{ inputs.cache_upload }}
+        INPUT_INCLUDE_SUBMODULES: ${{ inputs.include_submodules }}
+        INPUT_ENV_LINES: ${{ inputs.env_lines }}
+        INPUT_SCRIPT: ${{ inputs.script }}
+        INPUT_ARTIFACT_NAME: ${{ inputs.artifact_name }}
+        INPUT_ARTIFACT_REMOTE_DIR: ${{ inputs.artifact_remote_dir }}
+        INPUT_RUNNER_SCRIPT_PATH: ${{ inputs.runner_script_path }}
+      run: |
+        set -euo pipefail
+        job_script="$RUNNER_TEMP/gcp-spot-job.sh"
+        state_file="$RUNNER_TEMP/gcp-spot-state.env"
+        artifacts_local="$RUNNER_TEMP/gcp-spot-artifacts"
+        printf '%s\n' "$INPUT_SCRIPT" > "$job_script"
+
+        args=(
+          --project "$INPUT_PROJECT_ID"
+          --vm-name "$INPUT_VM_NAME"
+          --machine-type "$INPUT_MACHINE_TYPE"
+          --disk-gb "$INPUT_DISK_GB"
+          --max-minutes "$INPUT_MAX_MINUTES"
+          --image-family "$INPUT_IMAGE_FAMILY"
+          --cache-upload "$INPUT_CACHE_UPLOAD"
+          --script "$job_script"
+          --state-file "$state_file"
+        )
+        if [ -n "$INPUT_BASE_SHA" ]; then
+          args+=(--base-sha "$INPUT_BASE_SHA")
+        fi
+        if [ "$INPUT_INCLUDE_SUBMODULES" = "true" ]; then
+          args+=(--include-submodules)
+        fi
+        if [ -n "$INPUT_ARTIFACT_NAME" ] && [ -n "$INPUT_ARTIFACT_REMOTE_DIR" ]; then
+          args+=(--artifact-remote-dir "$INPUT_ARTIFACT_REMOTE_DIR" --artifact-local-dir "$artifacts_local")
+        fi
+        while IFS= read -r line; do
+          [ -n "$line" ] || continue
+          args+=(--env "$line")
+        done <<< "$INPUT_ENV_LINES"
+
+        bash "$INPUT_RUNNER_SCRIPT_PATH" "${args[@]}"
+
+    - name: Upload Spot VM failure artifacts
+      if: ${{ failure() && inputs.artifact_name != '' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact_name }}
+        path: ${{ runner.temp }}/gcp-spot-artifacts/
+        if-no-files-found: ignore
+
+    - name: Ensure Spot VM is deleted
+      if: always()
+      shell: bash
+      run: |
+        state_file="$RUNNER_TEMP/gcp-spot-state.env"
+        if [ -f "$state_file" ]; then
+          # shellcheck disable=SC1090
+          . "$state_file"
+          if [ -n "${VM_NAME:-}" ] && [ -n "${VM_ZONE:-}" ] && [ -n "${PROJECT_ID:-}" ]; then
+            if gcloud compute instances describe "$VM_NAME" \
+                 --project="$PROJECT_ID" --zone="$VM_ZONE" >/dev/null 2>&1; then
+              gcloud compute instances delete "$VM_NAME" \
+                --project="$PROJECT_ID" --zone="$VM_ZONE" --quiet || true
+            fi
+          fi
+        fi
