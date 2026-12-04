@@ -70,6 +70,14 @@ inline State TrustState(uint64_t config_id, uint64_t boot_id, uint64_t epoch,
   return state;
 }
 
+// `state` as a gateway that has received `node`'s latest clock probe sends
+// it: echoing that probe, which a new boot must do before the bridge enters
+// it (ClockOffsetEstimator::Observe's answers_probe).
+inline State Answering(const HardwareNode& node, State state) {
+  state.clock_probe_time_us = node.last_probe_send_us();
+  return state;
+}
+
 // A command the fake gateway received, with the bridge-clock time it was
 // sent at (the frame header's).
 struct SentCommand {

@@ -55,7 +55,7 @@ shared-memory topics only; its repository documents their rates.
 | hardware_node → RIO: Config chunks (22) | UDP 5803 → 5802 | Whole config push on observed boot/config mismatch or while unacknowledged; retry on State after ≥50000 µs, doubling after rejected ACKs from 100 ms to 2 s. A changed boot ID pushes immediately and resets backoff. Commands continue during backoff; no pushes after successful matching acknowledgment. |
 | RIO → hardware_node: ConfigAck (23) | UDP 5802 → 5803 | On completed assembly and asynchronous reconfiguration, or rejected chunk/config; no per-chunk ACK for incomplete assemblies. An assembly completed while a configure is pending (every boot restore) gets no ACK; the bridge's ≥50000 µs retry pushes again. Per-device degraded configure succeeds, with invalid samples identifying unavailable devices. An ACK whose send fails is sent again at the start of each later gateway tick until a send succeeds or a newer transfer completes: its ACK replaces the old one, and one whose configure is pending drops it, so only the newest completed transfer's ACK goes out. |
 | RIO → hardware_node: DriverStation (24) | UDP 5802 → 5803 | 50 Hz on real RIO and standalone `sim_gateway`, independently of the hardware tick: snapshots are ≥20000 µs apart, except that the tick observing a new mode sends one at once. An enabled mode switch (autonomous to teleop) changes no State; only the new generation retires the old mode's target lanes. |
-| hardware_node → RIO: ClockProbe (25) | UDP 5803 → 5802 | Empty payload; bridge send time in frame header. At most 50 Hz, one outstanding, replaced after 100 ms unanswered (a lost probe or echo), well inside the 1 s exchange lifetime; independent of enable, commissioning and active requests. |
+| hardware_node → RIO: ClockProbe (25) | UDP 5803 → 5802 | Empty payload; bridge send time in frame header. At most 50 Hz, one outstanding, replaced after 100 ms unanswered (a lost probe or echo), well inside the 1 s exchange lifetime, or after 20 ms while a State of an unseen gateway boot has gone unanswered within `command_timeout_us` (still at most 50 Hz); independent of enable, commissioning and active requests. |
 | hardware_node → device-owning nodes / DS consumers / telemetry | Shared-memory `/hw/state`, `/hw/state/driver_station`, `/hw/status`; no port | State/DS when their frame arrives; bridge status first tick then every 20000 µs (50 Hz, `node.h`'s `kStatusPeriodUs`). Consumers run at their own periods. |
 | actuator-owning nodes (`motor`, `swerve_module`) → hardware_node | Shared-memory `/hw/request/<node>` | Devices-layer flush each update, on the node's `period_us`: 5000 µs (200 Hz) for both (20000 µs for the Python motor of `robot_py.toml`). A node that owns only inputs (`gyro`) publishes no request. Bridge neutralizes an owner silent past its [owner timeout](../ARCHITECTURE.md#the-tick) (50 ms for each of these). |
 | target producers (`teleop`) → actuator nodes | Shared-memory target lanes | On the producer's `period_us`, `teleop`'s 5000 µs (200 Hz); mode/freshness policy selects one lane. |
@@ -186,7 +186,10 @@ when the count is 0), an unknown read state and a utilization that is not
 finite. Command prefix is four u64 + three u16 counts = <!-- size: command.prefix_bytes -->38.
 The sixth u64 is `clock_probe_time_us`, echoing a probe received before the
 current gateway tick began. Zero means no probe yet. It does not affect
-command acceptance, ACK sequence, epoch, or actuator watchdogs.
+command acceptance, ACK sequence, epoch, or actuator watchdogs at the
+gateway; the bridge enters a gateway boot other than its first only on a
+State whose echo is one of its recent probes
+([boot admission](../talOS/bridge/README.md#boot-admission)).
 The seventh u64 is `sequence`, the gateway's tick count within its boot,
 incremented at the top of every `Gateway::Tick` whether or not that tick's
 State is sent; the devices layer takes `sequence + 1` as proof that no State

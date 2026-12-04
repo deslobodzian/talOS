@@ -55,6 +55,7 @@
 #include "talOS/hardware/endpoint.h"
 #include "talOS/hardware/gateway.h"
 #include "talOS/hardware/merge.h"
+#include "talOS/hardware/sim_backend.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/node/allocation_probe.h"
 #include "talOS/process/process.h"
@@ -530,7 +531,8 @@ TEST(HardwareNodeTest, ReportsTheBuildOfTheAcceptedGatewayBoot) {
 
   State rollback = TrustState(NodeConfigId(cfg), 43, 1, 50);
   rollback.build = {0x00fedcba98765432ull, GatewayProgram::kRoboRio, false};
-  ASSERT_TRUE(InjectState(node, link.gateway, rollback, 1001000));
+  ASSERT_TRUE(
+      InjectState(node, link.gateway, Answering(node, rollback), 1001000));
   status = node.Status(1001000);
   EXPECT_EQ(status.gateway_program(), bridge::GatewayProgram::ROBORIO);
   EXPECT_FALSE(status.gateway_build_dirty());
@@ -1108,8 +1110,9 @@ TEST(HardwareNodeTest, ConfiguredDropsOnGatewayRebootUntilAcknowledged) {
   ASSERT_TRUE(node.Status(1001000).configured());
 
   // The RoboRIO program restarts; boot 12 names our config before it acks.
-  ASSERT_TRUE(
-      InjectState(node, gateway, TrustState(config_id, 12, 1, 500), 1050000));
+  ASSERT_TRUE(InjectState(node, gateway,
+                          Answering(node, TrustState(config_id, 12, 1, 500)),
+                          1050000));
   EXPECT_FALSE(node.Status(1050000).configured());
   ASSERT_TRUE(acknowledge(1050500));
   ASSERT_TRUE(
@@ -1348,8 +1351,9 @@ TEST(HardwareNodeTest, FailedConfigPushBacksOffWithoutStoppingCommands) {
   // ACK.
   now += 1000;
   uint64_t reboot_sample_us = 1000;
-  ASSERT_TRUE(
-      InjectState(node, gateway, TrustState(id, 12, 1, reboot_sample_us), now));
+  ASSERT_TRUE(InjectState(
+      node, gateway, Answering(node, TrustState(id, 12, 1, reboot_sample_us)),
+      now));
   ASSERT_EQ(ReceiveConfigs(gateway), 1u);
   ASSERT_TRUE(InjectState(node, gateway,
                           TrustState(id, 12, 1, reboot_sample_us + 49'999),
@@ -3232,9 +3236,10 @@ TEST(HardwareNodeTest, FarFutureStateSampleTimeIsIgnoredWithoutLockingOutBoot) {
   // 5. A new boot resets the baseline and accepts an arbitrary starting
   // sample_time_us (far above the prior boot).
   const uint64_t reboot_now = after_outage_now + 5'000;
-  ASSERT_TRUE(InjectState(node, link.gateway,
-                          TrustState(config_id, 12, 1, 900'000'000'000ULL),
-                          reboot_now));
+  ASSERT_TRUE(InjectState(
+      node, link.gateway,
+      Answering(node, TrustState(config_id, 12, 1, 900'000'000'000ULL)),
+      reboot_now));
   const auto rebooted = state_sub.read();
   ASSERT_TRUE(rebooted.has_value());
   ASSERT_TRUE(Decode(rebooted->bytes(), decoded));
@@ -3242,14 +3247,111 @@ TEST(HardwareNodeTest, FarFutureStateSampleTimeIsIgnoredWithoutLockingOutBoot) {
   EXPECT_EQ(decoded.sample_time_us, 900'000'000'000ULL);
 }
 
+// The boot switch against the gateway every controller runs (Endpoint over
+// loopback UDP), not a fixture's echo: the gateway program restarts under a
+// new boot id after its predecessor has been silent past the probe retry, so
+// the bridge has an unanswered probe outstanding. The new boot is entered
+// once a State of it answers a probe, within kProbePeriodUs plus two gateway
+// ticks (it echoes a probe on the tick after the one that drains it) of its
+// first State, and no State of it is published before.
+// REQ-SAFE-11
+TEST(HardwareNodeTest, ARestartedGatewayIsEnteredOnceItAnswersAProbe) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  Link link;
+  ASSERT_TRUE(link.Open(cfg, /*open_gateway=*/false));
+  HardwareNode& node = link.node.value();
+  ipc::Subscriber<Packet> state_sub{kStateTopic};
+  constexpr uint64_t kPeriodUs = 5000;
+  // One bridge millisecond; on a gateway tick, the gateway's State first,
+  // waited for at the bridge's socket. A probe the bridge sends is waited for
+  // at the gateway's socket, so the gateway's next tick drains it whatever
+  // the loopback's delivery latency (until boot B is entered no other frame
+  // is in flight to it: the bridge has no demand to command, and pushes its
+  // configuration only to an entered boot).
+  const auto step = [&](Endpoint* endpoint, uint64_t now_us,
+                        uint64_t gateway_us) {
+    if (endpoint != nullptr && now_us % kPeriodUs == 0) {
+      ASSERT_EQ(endpoint->Tick(gateway_us, false), protocol::UdpStatus::kOk);
+      pollfd readable{node.udp_fd(), POLLIN, 0};
+      ASSERT_EQ(::poll(&readable, 1, 10'000), 1);
+    }
+    node.Tick(now_us);
+    if (endpoint != nullptr && node.last_probe_send_us() == now_us) {
+      pollfd readable{endpoint->NativeFd(), POLLIN, 0};
+      ASSERT_EQ(::poll(&readable, 1, 10'000), 1)
+          << "the probe sent at " << now_us << " never reached the gateway";
+    }
+  };
+  const auto published_boot = [&]() -> uint64_t {
+    uint64_t boot = 0;
+    while (const auto packet = state_sub.read()) {
+      State state{};
+      if (Decode(packet->bytes(), state)) boot = state.boot_id;
+    }
+    return boot;
+  };
+
+  uint64_t now_us = 1'000'000;
+  Release(link.gateway_reservation);
+  {
+    SimBackend backend;
+    Gateway gateway{backend, 0xA};
+    Endpoint endpoint{gateway};
+    ASSERT_EQ(endpoint.Open("127.0.0.1", link.gateway_port, "127.0.0.1",
+                            link.node_port),
+              protocol::UdpStatus::kOk);
+    for (; now_us < 1'200'000; now_us += 1000) {
+      step(&endpoint, now_us, now_us + 5'000'000'000ULL);
+    }
+  }
+  ASSERT_EQ(node.clock().boot_id(), 0xAu);
+  EXPECT_EQ(published_boot(), 0xAu);
+  // Silent past the probe retry; boot B starts 1 ms after a retried probe,
+  // which it never received.
+  const uint64_t retried_from_us = now_us + 200'000;
+  uint64_t probe_us = node.last_probe_send_us();
+  for (; !(now_us > retried_from_us && node.last_probe_send_us() != probe_us);
+       now_us += 1000) {
+    probe_us = now_us > retried_from_us ? probe_us : node.last_probe_send_us();
+    step(nullptr, now_us, 0);
+  }
+  now_us = (now_us / kPeriodUs + 1) * kPeriodUs;
+  const uint64_t restart_us = now_us;
+  SimBackend backend;
+  Gateway gateway{backend, 0xB};
+  Endpoint endpoint{gateway};
+  ASSERT_EQ(endpoint.Open("127.0.0.1", link.gateway_port, "127.0.0.1",
+                          link.node_port),
+            protocol::UdpStatus::kOk);
+  uint64_t entered_us = 0;
+  for (; now_us < restart_us + 200'000 && entered_us == 0; now_us += 1000) {
+    step(&endpoint, now_us, now_us - restart_us + 1000);
+    const uint64_t boot = published_boot();
+    if (node.clock().boot_id() == 0xB) {
+      EXPECT_EQ(boot, 0xBu);
+      entered_us = now_us;
+    } else {
+      EXPECT_EQ(boot, 0u) << "a State of boot B published before it answered";
+    }
+  }
+  ASSERT_NE(entered_us, 0u) << "boot B never entered";
+  // Plus one bridge step: this loop's Tick granularity.
+  EXPECT_LE(entered_us - restart_us, 20'000u + 2 * kPeriodUs + 1000u)
+      << "entered " << entered_us - restart_us << " us after its first State";
+}
+
 // The clock ordering gate over loopback UDP:
 // 1. A delayed buffered State after a >500 s outage never pulls the prompt
 //    anchor backward or locks out the live State immediately behind it.
-// 2. An unseen boot whose initial SO_RCVBUF drain carries only stale frames
-//    after a 3 s stall recovers on two consecutive physically-consistent live
-//    States instead of locking out the boot, while still ignoring an isolated
-//    corrupt jump afterward.
-// REQ-RT-27, REQ-OPS-20
+// 2. An unseen boot whose States reach the bridge first as an SO_RCVBUF
+//    drain of stale frames after a 3 s stall answers no probe with them, so
+//    none of them enters the boot or anchors its clock; its first live State
+//    answering a probe enters it, and the boot is never locked out, while an
+//    isolated corrupt jump afterward is still ignored. (A stale anchor is
+//    reachable only on the first boot after the bridge starts; the two-frame
+//    re-sync that recovers it is ClockOffset's
+//    UnseenBootStallTailDropRecoversOnTwoConsistentLiveFrames.)
+// REQ-RT-27, REQ-OPS-20, REQ-SAFE-11
 TEST(HardwareNodeTest,
      StateOrderingRecoversFromLongOutageDelayedFrameAndUnseenBootStall) {
   auto cfg = config::ParseRobotConfigString(kTrustToml);
@@ -3311,46 +3413,51 @@ TEST(HardwareNodeTest,
   EXPECT_EQ(node.identity_rejected(), 0u);
   EXPECT_DOUBLE_EQ(MotorOf(node.current_command(), roller).demand, 5.0);
 
-  // 2. Unseen boot 12 starting with a 3 s stall + SO_RCVBUF tail-drop (stale
-  // frames 10.000 s .. 11.000 s drained at receipt 13.000 s .. 13.001 s).
+  // 2. Unseen boot 12 starting during a 3 s bridge stall + SO_RCVBUF
+  // tail-drop (stale frames 10.000 s .. 11.000 s drained at receipt
+  // 13.000 s .. 13.001 s). They answer no probe of this bridge's (the boot
+  // began while it was stalled), so none enters boot 12: no stale anchor.
   const uint64_t boot12_receipt_base = live_now + 10'000'000ULL;
-  ASSERT_TRUE(InjectState(node, link.gateway,
-                          TrustState(config_id, 12, 1, 10'000'000),
-                          boot12_receipt_base));
-  ASSERT_TRUE(state_sub.read().has_value());
+  const uint64_t ignored_before_boot12 =
+      node.Status(boot12_receipt_base).clock_ignored_count();
+  for (uint64_t i = 0; i <= 20; ++i) {
+    ASSERT_TRUE(
+        InjectState(node, link.gateway,
+                    TrustState(config_id, 12, 1, 10'000'000 + 50'000 * i),
+                    boot12_receipt_base + (i == 0 ? 0 : 1'000)));
+    EXPECT_FALSE(state_sub.read().has_value());
+  }
+  EXPECT_EQ(node.Status(boot12_receipt_base + 1'000).clock_boot_id(), 11u);
+  EXPECT_EQ(node.Status(boot12_receipt_base + 1'000).clock_ignored_count(),
+            ignored_before_boot12 + 21);
+
+  // The bridge probes; boot 12's first live State answering it enters the
+  // boot at once, its own sample the anchor.
+  const uint64_t live1_now = boot12_receipt_base + 5'000;
+  node.Tick(live1_now - 1'000);
+  ASSERT_GE(node.last_probe_send_us(), boot12_receipt_base);
+  ASSERT_TRUE(InjectState(
+      node, link.gateway,
+      Answering(node, TrustState(config_id, 12, 1, 13'005'000)), live1_now));
+  State decoded12{};
+  const auto entered_pkt = state_sub.read();
+  ASSERT_TRUE(entered_pkt.has_value());
+  ASSERT_TRUE(Decode(entered_pkt->bytes(), decoded12));
+  EXPECT_EQ(decoded12.boot_id, 12u);
   // Re-ACK config for the new boot so the bridge is configured on boot 12.
   ASSERT_EQ(link.gateway.SendFrame(protocol::FrameType::kHardwareConfigAck, 2,
-                                   boot12_receipt_base + 100, ack_bytes.data(),
+                                   live1_now + 100, ack_bytes.data(),
                                    ack_bytes.size()),
             protocol::UdpStatus::kOk);
   while (!node.is_configured()) {
     ASSERT_TRUE(DatagramQueued(node));
-    node.Tick(boot12_receipt_base + 100);
+    node.Tick(live1_now + 100);
   }
-  for (uint64_t i = 1; i <= 20; ++i) {
-    ASSERT_TRUE(
-        InjectState(node, link.gateway,
-                    TrustState(config_id, 12, 1, 10'000'000 + 50'000 * i),
-                    boot12_receipt_base + 1'000));
-    ASSERT_TRUE(state_sub.read().has_value());
-  }
-
-  // Live State 1 (2.005 s ahead of the stale anchor): held as jump candidate
-  // and ignored without publishing.
-  const uint64_t live1_now = boot12_receipt_base + 5'000;
-  ASSERT_TRUE(InjectState(node, link.gateway,
-                          TrustState(config_id, 12, 1, 13'005'000), live1_now));
-  EXPECT_FALSE(state_sub.read().has_value());
-  EXPECT_EQ(node.Status(live1_now).clock_ignored_count(), 1u);
-
-  // Live State 2 (5 ms later, consistent with Live State 1): re-syncs anchor,
-  // publishes on /hw/state, and admits fresh subsystem requests.
   const uint64_t live2_now = boot12_receipt_base + 10'000;
   ASSERT_TRUE(InjectState(node, link.gateway,
                           TrustState(config_id, 12, 1, 13'010'000), live2_now));
   const auto resynced_pkt = state_sub.read();
-  ASSERT_TRUE(resynced_pkt.has_value())
-      << "second consistent live State must re-sync unseen-boot stale anchor";
+  ASSERT_TRUE(resynced_pkt.has_value());
   ASSERT_TRUE(Decode(resynced_pkt->bytes(), decoded));
   EXPECT_EQ(decoded.boot_id, 12u);
   EXPECT_EQ(decoded.sample_time_us, 13'010'000u);
@@ -3371,7 +3478,8 @@ TEST(HardwareNodeTest,
                           TrustState(config_id, 12, 9, 73'010'000),
                           live2_now + 5'000));
   EXPECT_FALSE(state_sub.read().has_value());
-  EXPECT_EQ(node.Status(live2_now + 5'000).clock_ignored_count(), 2u);
+  EXPECT_EQ(node.Status(live2_now + 5'000).clock_ignored_count(),
+            ignored_before_boot12 + 22);
   ASSERT_TRUE(InjectState(node, link.gateway,
                           TrustState(config_id, 12, 1, 13'020'000),
                           live2_now + 10'000));

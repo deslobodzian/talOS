@@ -798,7 +798,9 @@ struct SimHardware::Impl {
 
     // In-process SimHardware knows the exact clock relation. Keep the normal
     // convergence gate, but publish truth rather than a one-way delay guess.
-    if (clock.Observe(state.boot_id, state.sample_time_us, Micros(sim.now()))) {
+    // Its States are its own gateway's, which answers by construction.
+    if (clock.Observe(state.boot_id, state.sample_time_us, Micros(sim.now()),
+                      /*answers_probe=*/true)) {
       latest_sample_us = state.sample_time_us;
     }
     can_buses.Observe(state);

@@ -73,16 +73,77 @@ reasons:
    `talOS/protocol/udp_test_helpers.h`) to prove the socket reaches the same
    frame handler (see [docs/TESTING.md](../../docs/TESTING.md#where-a-behaviour-is-tested)).
 
+## Boot Admission
+
+Every gateway program start picks a new random boot id (`REQ-SAFE-11`). The
+first `State` the bridge receives after it starts enters its boot. From then
+on a `State` of a boot the bridge has left (the last four,
+[`boot_history.h`](../hardware/boot_history.h)) is dropped whatever it
+carries, and a `State` of an unseen boot enters that boot, retiring the
+current one, only when it answers a clock probe: its `clock_probe_time_us` is
+the send time of one of the last 32 probes the bridge sent
+(`HardwareNode::recent_probes_us_`), sent less than `command_timeout_us`
+before the `State` arrived and after the probe the current boot was entered
+on (none for the first boot). Every gateway runs `hardware::Endpoint`, which
+echoes the latest probe it received on every `State`, so only the gateway the
+bridge's datagrams reach now can answer, and a delayed `State` of a gateway
+that stopped before the current one was entered cannot retire it. A `State`
+that does not answer is dropped
+whole and counted in `/hw/status` `clock_ignored_count`, and the boot the
+bridge is in keeps its window, its ordering and its merges: one stray or
+forged datagram, a burst of them, or a second gateway at the address that
+never received a probe cannot cut the bridge off the live boot.
+
+While a `State` of an unseen boot has gone unanswered within
+`command_timeout_us`, an unanswered probe is replaced after 20 ms
+(`kProbePeriodUs`) instead of 100 ms (`kProbeRetryUs`); probes still go out
+at most every 20 ms. A rebooted gateway, whose first `State`s echo no probe
+(0) until it has received one, is therefore entered, absent loss, within
+20 ms plus two gateway periods (it echoes a probe on the tick after the one
+that drains it) plus one round trip of its first `State` reaching the
+bridge. Until then its `State`s and Driver Station packets are not
+forwarded and the nodes' link goes stale, so outputs are neutral (they
+would be anyway: the new boot refuses every command built for the old
+one). The entering `State`'s sample was taken after the probe it echoes was
+sent, so it is less than `command_timeout_us` old: a boot entered this way
+never starts from a stale buffered `State`. The first such `State` of an
+episode (one after none for `command_timeout_us`) prints one line, at most
+one every 10 s, `hardware_node: gateway boot <id> answers none of this
+bridge's recent clock probes; ...`, followed by the usual `gateway boot
+<id>: ... build ...` line once it is entered. A gateway whose `State`s never
+answer (probes lost in one direction only, or a program that does not echo)
+leaves only that line and a `clock_ignored_count` rising at the `State`
+rate; it is entered on the first answer after probes get through. An older
+gateway build of another protocol version is refused before this, with
+`alert_error_protocol_mismatch`.
+
+What this does not cover, on an unauthenticated link
+([trust](../protocol/README.md#trust)):
+
+- the first `State` after `hardware_node` starts is entered unanswered. A
+  stray one that arrives first after a restart of `hardware_node` is
+  entered; the real gateway's next `State` answers a probe and is entered in
+  turn, but nodes that were already in the real boot followed the bridge to
+  the stray and now ignore the real boot as retired: they stay neutral until
+  they restart;
+- a host that sees the probes (on the path) or guesses a recent probe's
+  microsecond send time can answer one, and its boot is entered;
+- two gateways at one address: the bridge enters the one its datagrams
+  reach, at most once per boot; if they then reach the other one, that boot
+  is retired, so the bridge stays on the last and every command is refused
+  (neutral) until `hardware_node` restarts.
+
 ## `State` Ordering and Forward-Jump Gate
 
 Every decoded `kHardwareState` frame with a nonzero `boot_id` passes through
-`ClockOffsetEstimator::Observe(boot_id, sample_time_us, now_us)`
-([`talOS/hardware/clock_offset.h`](../hardware/clock_offset.h)) before
-`HardwareNode::HandleGatewayFrame` updates identity, freshness, active merges,
-configuration pushes, or `/hw/state` (`REQ-RT-27`):
+`ClockOffsetEstimator::Observe(boot_id, sample_time_us, now_us,
+answers_probe)` ([`talOS/hardware/clock_offset.h`](../hardware/clock_offset.h))
+before `HardwareNode::HandleGatewayFrame` updates identity, freshness, active
+merges, configuration pushes, or `/hw/state` (`REQ-RT-27`):
 
-- **Retired boot or non-increasing `sample_time_us`**: dropped whole and counted
-  in `/hw/status` `clock_ignored_count`.
+- **Retired boot, unseen boot that answers no probe
+  ([boot admission](#boot-admission)) or non-increasing `sample_time_us`**:
+  dropped whole and counted in `/hw/status` `clock_ignored_count`.
 - **Forward-jump bound and two-frame re-sync within an active boot**: once a
   boot's first `State` establishes its clock baseline
   `(anchor_sample_us, anchor_receipt_us)`, a subsequent `State` of that boot is
@@ -103,9 +164,12 @@ configuration pushes, or `/hw/state` (`REQ-RT-27`):
   consistent physical clock rate (both `cand_sample_delta` against
   `cand_receipt_delta` and `cand_receipt_delta` against `cand_sample_delta`
   within the same 2000 ppm + 1 s bound) re-syncs the anchor and is accepted,
-  recovering an unseen-boot `SIGSTOP` / `SO_RCVBUF` tail-drop on the second live
-  frame while rejecting isolated far-future timestamps (including `UINT64_MAX`)
-  and inconsistent jump pairs.
+  recovering on the second live frame when the first boot after the bridge
+  starts was entered on a stale buffered `State` (a `SIGSTOP` / `SO_RCVBUF`
+  tail-drop; a later boot is entered only on a `State` less than
+  `command_timeout_us` old, [boot admission](#boot-admission)), while
+  rejecting isolated far-future timestamps (including `UINT64_MAX`) and
+  inconsistent jump pairs.
 - **Residual risk**:
   - A single corrupt `State` *inside* the bound (`<= 1 s + 0.2% * receipt_delta`
     ahead of the prompt anchor — e.g. up to ~1 s while streaming, ~2.2 s on the
@@ -116,8 +180,8 @@ configuration pushes, or `/hw/state` (`REQ-RT-27`):
     within 2000 ppm + 1 s (e.g. `+1 h` followed by `+1 h + 5 ms`, with no normal
     accepted `State` or boot change between them) confirm the jump candidate and
     lock out the boot until real gateway time catches up or the gateway reboots
-    — the accepted trade-off for recovering unseen-boot `SIGSTOP` / `SO_RCVBUF`
-    tail-drop on the second live frame.
+    — the accepted trade-off for recovering a stale first boot on the second
+    live frame.
 - **Prompt-anchor tracking**: on a normal accepted `State`, the anchor advances
   immediately only when the sample is at least as prompt as it
   (`sample_delta >= receipt_delta`), so a delayed buffered frame or drained
@@ -129,11 +193,12 @@ configuration pushes, or `/hw/state` (`REQ-RT-27`):
   `kAnchorRefreshUs` (1 s) of bridge receipt time, keeping the drift allowance
   bounded over long runs. Arbitrarily long link outages recover on the same
   boot because both clocks advance together.
-- **First frame of an unseen boot**: gateway and bridge clocks are independent
-  monotonic clocks with an arbitrary constant offset, so a new boot's first
-  `State` establishes its baseline and resets the guard. Strict monotonicity
-  within a boot never rolls back (`REQ-SAFE-11`), so a corrupt first frame of a
-  brand-new boot fails safe (link goes stale, robot stays neutral) until the
+- **The `State` that enters a boot**: gateway and bridge clocks are
+  independent monotonic clocks with an arbitrary constant offset, so the
+  `State` that enters a boot ([boot admission](#boot-admission)) establishes
+  its baseline and resets the guard, whatever its time. Strict monotonicity
+  within a boot never rolls back (`REQ-SAFE-11`), so a corrupt sample time on
+  that `State` fails safe (link goes stale, robot stays neutral) until the
   gateway reboots.
 
 Driver Station packets pass a gate of the same shape. A decoded

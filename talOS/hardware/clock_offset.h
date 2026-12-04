@@ -43,8 +43,10 @@
 // the estimate lags by at most window duration x drift rate (about 100 us at
 // 100 ppm).
 //
-// A new gateway boot (a boot_id not seen before) restarts the window: the
-// gateway clock restarts with the boot, and its first accepted State sets the
+// Entering a new gateway boot (a boot_id not seen before; once a boot is
+// current, only on a State the caller says answers a probe, Observe())
+// restarts the window: the gateway clock restarts with the boot, and the
+// State that enters it sets the
 // boot's baseline (gateway and bridge clocks are independent monotonic clocks
 // with an arbitrary constant offset, so that first frame's absolute value
 // cannot be bounded without rolling back within a boot, which REQ-SAFE-11
@@ -107,9 +109,22 @@ class ClockOffsetEstimator {
   // One received gateway state: its boot, its gateway-clock sample time and
   // the bridge-clock time it was received. Returns whether it entered the
   // window (false: a duplicate, reordered, far-future or retired-boot sample,
-  // ignored).
+  // or one of an unseen boot that does not answer a probe, ignored).
+  //
+  // A retired boot is never entered again, whatever `answers_probe` says
+  // (checked first). A boot is entered by its first State only while no
+  // boot is current; once one is, a State of an unseen boot enters its boot
+  // only when `answers_probe` (the caller's evidence that this State's
+  // gateway is the one the bridge's datagrams reach now: the bridge's
+  // HardwareNode::AnswersRecentProbe). Without it the State is ignored
+  // before it touches anything, so the current boot keeps its window, anchor
+  // and jump candidate, and a datagram that answers no probe never retires a
+  // live boot. Required, so no caller refuses every later boot by omission.
   bool Observe(std::uint64_t boot_id, std::uint64_t sample_time_us,
-               std::uint64_t receipt_us);
+               std::uint64_t receipt_us, bool answers_probe);
+  // Whether `boot_id` is one of the boots this stream has left
+  // (BootHistory::kRetiredBoots of them), whose States are always ignored.
+  bool retired(std::uint64_t boot_id) const { return boots_.retired(boot_id); }
 
   // Causal two-way interval: probe sent at bridge t1, later gateway sample
   // t2, bridge time t4 sampled AFTER receiving that State. No symmetry
@@ -140,8 +155,9 @@ class ClockOffsetEstimator {
   std::size_t window_count() const { return count_; }
   // Restarts for a new gateway boot after the first.
   std::uint64_t resets_count() const { return resets_; }
-  // Samples ignored as duplicates, reordered, far-future or from a retired
-  // boot.
+  // Samples ignored as duplicates, reordered, far-future, from a retired
+  // boot, or from an unseen boot without `answers_probe` while one is
+  // current.
   std::uint64_t ignored_count() const { return ignored_; }
 
  private:

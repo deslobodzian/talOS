@@ -37,8 +37,9 @@ TEST(ClockOffset, InvalidUntilEnoughSamplesThenTheMinimumDelay) {
   for (std::size_t i = 0; i < std::size(latencies); ++i) {
     EXPECT_FALSE(clock.converged()) << "converged after " << i << " samples";
     const std::uint64_t sample = kGatewayStartUs + 5000 * i;
-    ASSERT_TRUE(
-        clock.Observe(3, sample, kBridgeStartUs + 5000 * i + latencies[i]));
+    ASSERT_TRUE(clock.Observe(3, sample,
+                              kBridgeStartUs + 5000 * i + latencies[i],
+                              /*answers_probe=*/false));
   }
   EXPECT_TRUE(clock.converged());
   EXPECT_EQ(clock.boot_id(), 3u);
@@ -53,7 +54,7 @@ TEST(ClockOffset, AGatewayRebootRestartsTheWindow) {
   Estimator clock;
   for (std::uint64_t i = 0; i < 20; ++i) {
     clock.Observe(3, kGatewayStartUs + 5000 * i,
-                  kBridgeStartUs + 5000 * i + 200);
+                  kBridgeStartUs + 5000 * i + 200, /*answers_probe=*/false);
   }
   ASSERT_TRUE(clock.converged());
   ASSERT_EQ(clock.offset_us(), kTrueOffsetUs + 200);
@@ -61,7 +62,8 @@ TEST(ClockOffset, AGatewayRebootRestartsTheWindow) {
   // Boot 4 restarts the gateway clock at 1000 again, 10 s later in node time,
   // and with a slower link: the old boot's 200 us minimum must not survive.
   const std::uint64_t reboot_us = kBridgeStartUs + 10'000'000;
-  ASSERT_TRUE(clock.Observe(4, kGatewayStartUs, reboot_us + 600));
+  ASSERT_TRUE(clock.Observe(4, kGatewayStartUs, reboot_us + 600,
+                            /*answers_probe=*/true));
   EXPECT_FALSE(clock.converged());
   EXPECT_EQ(clock.boot_id(), 4u);
   EXPECT_EQ(clock.window_count(), 1u);
@@ -70,7 +72,8 @@ TEST(ClockOffset, AGatewayRebootRestartsTheWindow) {
   for (std::uint64_t i = 1; i < Estimator::kConvergedSamples; ++i) {
     EXPECT_FALSE(clock.converged());
     ASSERT_TRUE(clock.Observe(4, kGatewayStartUs + 5000 * i,
-                              reboot_us + 5000 * i + 600));
+                              reboot_us + 5000 * i + 600,
+                              /*answers_probe=*/false));
   }
   EXPECT_TRUE(clock.converged());
   EXPECT_EQ(clock.offset_us(),
@@ -78,34 +81,75 @@ TEST(ClockOffset, AGatewayRebootRestartsTheWindow) {
 }
 
 // A datagram delayed from a boot the gateway has left must not restart the
-// window back onto it: it is ignored, however high its sample time. Only the
-// last BootHistory::kRetiredBoots boots are remembered.
+// window back onto it: it is ignored, however high its sample time and
+// whether or not the caller says it answers a probe (the left boot's gateway
+// answered them until it stopped). Only the last BootHistory::kRetiredBoots
+// boots are remembered.
 // REQ-SAFE-11
 TEST(ClockOffset, ARetiredBootIsIgnored) {
   Estimator clock;
-  ASSERT_TRUE(clock.Observe(3, 900'000'000, kBridgeStartUs));
-  ASSERT_TRUE(clock.Observe(4, 1000, kBridgeStartUs + 5000));
-  EXPECT_FALSE(clock.Observe(3, 900'005'000, kBridgeStartUs + 6000));
+  ASSERT_TRUE(
+      clock.Observe(3, 900'000'000, kBridgeStartUs, /*answers_probe=*/false));
+  ASSERT_TRUE(clock.Observe(4, 1000, kBridgeStartUs + 5000,
+                            /*answers_probe=*/true));
+  EXPECT_FALSE(clock.Observe(3, 900'005'000, kBridgeStartUs + 6000,
+                             /*answers_probe=*/true));
   EXPECT_EQ(clock.boot_id(), 4u);
   EXPECT_EQ(clock.window_count(), 1u);
   EXPECT_EQ(clock.resets_count(), 1u);
   EXPECT_EQ(clock.ignored_count(), 1u);
-  EXPECT_TRUE(clock.Observe(4, 6000, kBridgeStartUs + 10000));
+  EXPECT_TRUE(
+      clock.Observe(4, 6000, kBridgeStartUs + 10000, /*answers_probe=*/false));
 
   // Boots 5..8 push boot 3 out of the retired set; boot 4 is still in it.
   for (std::uint64_t boot = 5; boot <= 8; ++boot) {
-    ASSERT_TRUE(clock.Observe(boot, 1000, kBridgeStartUs + 20000 * boot));
+    ASSERT_TRUE(clock.Observe(boot, 1000, kBridgeStartUs + 20000 * boot,
+                              /*answers_probe=*/true));
   }
-  EXPECT_FALSE(clock.Observe(4, 11000, kBridgeStartUs + 200000));
-  EXPECT_TRUE(clock.Observe(3, 1000, kBridgeStartUs + 210000));
+  EXPECT_FALSE(clock.Observe(4, 11000, kBridgeStartUs + 200000,
+                             /*answers_probe=*/true));
+  EXPECT_TRUE(clock.Observe(3, 1000, kBridgeStartUs + 210000,
+                            /*answers_probe=*/true));
   EXPECT_EQ(clock.boot_id(), 3u);
+}
+
+// One State of an unseen boot while the current boot streams, with no
+// evidence that its gateway answers the bridge, enters nothing: the live
+// boot keeps its window and every later sample. With that evidence (the
+// caller's answers_probe), the unseen boot is entered and the left one is
+// retired. With no boot current, the first State enters its boot.
+// REQ-SAFE-11
+TEST(ClockOffset, AnUnseenBootEntersOnlyOnAnAnsweredProbe) {
+  Estimator clock;
+  for (std::uint64_t i = 0; i < 20; ++i) {
+    ASSERT_TRUE(clock.Observe(3, kGatewayStartUs + 5000 * i,
+                              kBridgeStartUs + 5000 * i,
+                              /*answers_probe=*/false));
+  }
+  EXPECT_FALSE(clock.Observe(99, 7, kBridgeStartUs + 5000 * 19 + 1000,
+                             /*answers_probe=*/false));
+  for (std::uint64_t i = 20; i < 220; ++i) {
+    ASSERT_TRUE(clock.Observe(3, kGatewayStartUs + 5000 * i,
+                              kBridgeStartUs + 5000 * i,
+                              /*answers_probe=*/false))
+        << "sample " << i;
+  }
+  EXPECT_EQ(clock.boot_id(), 3u);
+  EXPECT_EQ(clock.resets_count(), 0u);
+  EXPECT_EQ(clock.window_count(), Estimator::kWindowSamples);
+  const std::uint64_t at_us = kBridgeStartUs + 5000 * 221;
+  EXPECT_TRUE(clock.Observe(99, 8, at_us, /*answers_probe=*/true));
+  EXPECT_EQ(clock.boot_id(), 99u);
+  EXPECT_FALSE(clock.Observe(3, kGatewayStartUs + 5000 * 221, at_us + 1,
+                             /*answers_probe=*/true));
+  EXPECT_EQ(clock.boot_id(), 99u);
 }
 
 TEST(ClockOffset, DuplicateAndReorderedSamplesAreIgnored) {
   Estimator clock;
   for (std::uint64_t i = 0; i < 10; ++i) {
     clock.Observe(3, kGatewayStartUs + 5000 * i,
-                  kBridgeStartUs + 5000 * i + 500);
+                  kBridgeStartUs + 5000 * i + 500, /*answers_probe=*/false);
   }
   const std::uint64_t last_sample = kGatewayStartUs + 5000ULL * 9;
   ASSERT_EQ(clock.offset_us(), kTrueOffsetUs + 500);
@@ -115,8 +159,9 @@ TEST(ClockOffset, DuplicateAndReorderedSamplesAreIgnored) {
   // would widen the spread and keep a sample the gateway's own clock says
   // is not new.
   const std::uint64_t late_us = kBridgeStartUs + 5000ULL * 9 + 3500;
-  EXPECT_FALSE(clock.Observe(3, last_sample, late_us));
-  EXPECT_FALSE(clock.Observe(3, last_sample - 5000, late_us + 10));
+  EXPECT_FALSE(clock.Observe(3, last_sample, late_us, /*answers_probe=*/false));
+  EXPECT_FALSE(clock.Observe(3, last_sample - 5000, late_us + 10,
+                             /*answers_probe=*/false));
   EXPECT_EQ(clock.ignored_count(), 2u);
   EXPECT_EQ(clock.window_count(), 10u);
   EXPECT_EQ(clock.offset_us(), kTrueOffsetUs + 500);
@@ -124,7 +169,8 @@ TEST(ClockOffset, DuplicateAndReorderedSamplesAreIgnored) {
 
   // The next fresh frame is taken.
   EXPECT_TRUE(clock.Observe(3, last_sample + 5000,
-                            kBridgeStartUs + 5000ULL * 10 + 400));
+                            kBridgeStartUs + 5000ULL * 10 + 400,
+                            /*answers_probe=*/false));
   EXPECT_EQ(clock.offset_us(), kTrueOffsetUs + 400);
   EXPECT_EQ(clock.window_count(), 11u);
 }
@@ -137,7 +183,8 @@ TEST(ClockOffset, FollowsBridgeClockDriftInEitherDirection) {
     Estimator clock;
     for (std::uint64_t i = 0; i < n; ++i) {
       clock.Observe(3, kGatewayStartUs + 5000 * i,
-                    kBridgeStartUs + (5000 + drift) * i);
+                    kBridgeStartUs + (5000 + drift) * i,
+                    /*answers_probe=*/false);
     }
     const std::int64_t minimum_index =
         drift > 0 ? n - Estimator::kWindowSamples : n - 1;
@@ -154,7 +201,8 @@ TEST(ClockOffset, ALatencySpikeOnlyWidensTheSpreadUntilItAgesOut) {
   std::uint64_t i = 0;
   auto observe = [&](std::uint64_t latency_us) {
     clock.Observe(3, kGatewayStartUs + 5000 * i,
-                  kBridgeStartUs + 5000 * i + latency_us);
+                  kBridgeStartUs + 5000 * i + latency_us,
+                  /*answers_probe=*/false);
     ++i;
   };
   for (int k = 0; k < 10; ++k) observe(250);
@@ -173,7 +221,8 @@ TEST(ClockOffset, ALatencySpikeOnlyWidensTheSpreadUntilItAgesOut) {
 TEST(ClockOffset, ConstantDelaySpreadIsNotAnAccuracyBound) {
   Estimator estimator;
   for (uint64_t i = 0; i < 8; ++i) {
-    estimator.Observe(1, 1000 + i * 5000, 11000 + i * 5000);
+    estimator.Observe(1, 1000 + i * 5000, 11000 + i * 5000,
+                      /*answers_probe=*/false);
   }
   ASSERT_TRUE(estimator.converged());
   EXPECT_EQ(estimator.spread_us(), 0u);
@@ -194,7 +243,8 @@ TEST(ClockOffset, CausalBoundContainsErrorWithOffsetDelayJitterAndAsymmetry) {
               send + forward + (i * 97 % 1000) + 5000 - offset;
           const uint64_t receive =
               gateway_sample + offset + reverse + (i * 71 % 2000) + 1000;
-          ASSERT_TRUE(estimator.Observe(1, gateway_sample, receive));
+          ASSERT_TRUE(estimator.Observe(1, gateway_sample, receive,
+                                        /*answers_probe=*/false));
           estimator.ObserveExchange(1, send, gateway_sample, receive);
           ASSERT_TRUE(estimator.accuracy_valid());
           const auto error = estimator.bounded_offset_us() - offset;
@@ -209,20 +259,20 @@ TEST(ClockOffset, CausalBoundContainsErrorWithOffsetDelayJitterAndAsymmetry) {
 
 TEST(ClockOffset, ExchangeExpiresAndResetsWithBoot) {
   Estimator estimator;
-  estimator.Observe(1, 1000, 10000);
+  estimator.Observe(1, 1000, 10000, /*answers_probe=*/false);
   estimator.ObserveExchange(1, 8000, 1000, 10000);
   ASSERT_TRUE(estimator.accuracy_valid());
   ASSERT_NE(estimator.bounded_offset_us(), 0);
   ASSERT_GT(estimator.round_trip_us(), 0u);
   ASSERT_GT(estimator.uncertainty_us(), 0u);
-  estimator.Observe(1, 1001001, 1010001);
+  estimator.Observe(1, 1001001, 1010001, /*answers_probe=*/false);
   EXPECT_FALSE(estimator.accuracy_valid());
   EXPECT_EQ(estimator.bounded_offset_us(), 0);
   EXPECT_EQ(estimator.round_trip_us(), 0u);
   EXPECT_EQ(estimator.uncertainty_us(), 0u);
   estimator.ObserveExchange(1, 1008000, 1001001, 1010001);
   ASSERT_TRUE(estimator.accuracy_valid());
-  estimator.Observe(2, 1, 1015000);
+  estimator.Observe(2, 1, 1015000, /*answers_probe=*/true);
   EXPECT_FALSE(estimator.accuracy_valid());
   EXPECT_EQ(estimator.bounded_offset_us(), 0);
   EXPECT_EQ(estimator.round_trip_us(), 0u);
@@ -257,7 +307,7 @@ TEST(ClockOffset, ExpireClearsStaleExchangeWithoutNewObserve) {
     constexpr std::uint64_t kT2 = 1'000;
     constexpr std::uint64_t kT4 = 10'000;
     Estimator estimator;
-    ASSERT_TRUE(estimator.Observe(1, kT2, kT4));
+    ASSERT_TRUE(estimator.Observe(1, kT2, kT4, /*answers_probe=*/false));
     estimator.ObserveExchange(1, kT1, kT2, kT4);
     ASSERT_TRUE(estimator.accuracy_valid());
     const std::int64_t initial_offset = estimator.bounded_offset_us();
@@ -291,9 +341,10 @@ TEST(ClockOffset, ExpireClearsStaleExchangeWithoutNewObserve) {
   // once the older minimum-RTT exchange ages out, then clears once all expire.
   {
     Estimator estimator;
-    ASSERT_TRUE(estimator.Observe(1, 1'000, 10'000));
+    ASSERT_TRUE(estimator.Observe(1, 1'000, 10'000, /*answers_probe=*/false));
     estimator.ObserveExchange(1, 9'800, 1'000, 10'000);
-    ASSERT_TRUE(estimator.Observe(1, 501'000, 510'000));
+    ASSERT_TRUE(
+        estimator.Observe(1, 501'000, 510'000, /*answers_probe=*/false));
     estimator.ObserveExchange(1, 509'000, 501'000, 510'000);
     ASSERT_TRUE(estimator.accuracy_valid());
     ASSERT_EQ(estimator.round_trip_us(), 200u);
@@ -315,12 +366,12 @@ TEST(ClockOffset, ExpireClearsStaleExchangeWithoutNewObserve) {
 TEST(ClockOffset, RetainedMinimumRoundTripBoundPropagatesOscillatorDrift) {
   for (const int64_t drift_per_tick : {-10, 10}) {
     Estimator estimator;
-    estimator.Observe(1, 1000000, 2000000);
+    estimator.Observe(1, 1000000, 2000000, /*answers_probe=*/false);
     estimator.ObserveExchange(1, 2000000, 1000000, 2000000);
     for (uint64_t i = 1; i < 100; ++i) {
       const uint64_t sample = 1000000 + i * 10000;
       const int64_t offset = 1000000 + static_cast<int64_t>(i) * drift_per_tick;
-      estimator.Observe(1, sample, sample + offset);
+      estimator.Observe(1, sample, sample + offset, /*answers_probe=*/false);
       ASSERT_TRUE(estimator.accuracy_valid());
       const auto error = estimator.bounded_offset_us() - offset;
       EXPECT_LE(error, static_cast<int64_t>(estimator.uncertainty_us()));
@@ -406,7 +457,8 @@ TEST(ClockOffset, BridgeCadenceExchangesKeepTheBoundValidWithoutGaps) {
            states.front().arrival_us <= static_cast<double>(now)) {
       const Datagram state = states.front();
       states.pop_front();
-      ASSERT_TRUE(clock.Observe(kBoot, state.time_us, now));
+      ASSERT_TRUE(
+          clock.Observe(kBoot, state.time_us, now, /*answers_probe=*/false));
       ++states_seen;
       if (probe_waiting && !exchange_pending &&
           state.probe_us == last_probe_us) {
@@ -443,11 +495,11 @@ TEST(ClockOffset, ExtremeTimestampsDoNotOverflowSignedArithmetic) {
       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
   // Difference > INT64_MAX between receipt_us and sample_time_us, and spread
   // spanning INT64_MIN..INT64_MAX across samples.
-  EXPECT_TRUE(clock.Observe(1, 0, max_i64));
+  EXPECT_TRUE(clock.Observe(1, 0, max_i64, /*answers_probe=*/false));
   EXPECT_EQ(clock.offset_us(), static_cast<std::int64_t>(max_i64));
-  EXPECT_TRUE(clock.Observe(1, 1, 0));
+  EXPECT_TRUE(clock.Observe(1, 1, 0, /*answers_probe=*/false));
   EXPECT_EQ(clock.offset_us(), -1);
-  EXPECT_TRUE(clock.Observe(1, max_u64 / 2, max_u64));
+  EXPECT_TRUE(clock.Observe(1, max_u64 / 2, max_u64, /*answers_probe=*/false));
   EXPECT_EQ(clock.offset_us(), std::numeric_limits<std::int64_t>::min());
   EXPECT_GT(clock.spread_us(), max_i64);
 
@@ -468,7 +520,8 @@ TEST(ClockOffset, ExtremeTimestampsDoNotOverflowSignedArithmetic) {
 TEST(ClockOffset, FarFutureSampleJumpIsIgnoredWithoutLockingOutLaterSamples) {
   Estimator clock;
   for (std::uint64_t i = 0; i < Estimator::kConvergedSamples; ++i) {
-    ASSERT_TRUE(clock.Observe(11, 1'000 + 5'000 * i, 1'000'000 + 5'000 * i));
+    ASSERT_TRUE(clock.Observe(11, 1'000 + 5'000 * i, 1'000'000 + 5'000 * i,
+                              /*answers_probe=*/false));
   }
   const std::uint64_t last_sample =
       1'000 + 5'000 * (Estimator::kConvergedSamples - 1);
@@ -481,21 +534,23 @@ TEST(ClockOffset, FarFutureSampleJumpIsIgnoredWithoutLockingOutLaterSamples) {
   // zero elapsed bridge time), duplicate UINT64_MAX, and inconsistent jump
   // pairs (+1 h then +5 h, or a frozen corrupt pair separated by >1 s) are all
   // ignored without disturbing state.
-  EXPECT_FALSE(
-      clock.Observe(11, last_sample + 3'600'000'000ULL, last_receipt + 5'000));
+  EXPECT_FALSE(clock.Observe(11, last_sample + 3'600'000'000ULL,
+                             last_receipt + 5'000, /*answers_probe=*/false));
   EXPECT_FALSE(clock.Observe(11, last_sample + 18'000'000'000ULL,
-                             last_receipt + 10'000));
+                             last_receipt + 10'000, /*answers_probe=*/false));
   EXPECT_FALSE(clock.Observe(11, std::numeric_limits<std::uint64_t>::max(),
-                             last_receipt + 15'000));
+                             last_receipt + 15'000, /*answers_probe=*/false));
   EXPECT_FALSE(clock.Observe(11, std::numeric_limits<std::uint64_t>::max(),
-                             last_receipt + 20'000));
-  EXPECT_FALSE(clock.Observe(11, last_sample + 1'000'001ULL, last_receipt));
+                             last_receipt + 20'000, /*answers_probe=*/false));
+  EXPECT_FALSE(clock.Observe(11, last_sample + 1'000'001ULL, last_receipt,
+                             /*answers_probe=*/false));
   // A frozen corrupt timestamp pair separated by >1 s of bridge time fails the
   // symmetric physical-rate check and must not re-sync.
-  EXPECT_FALSE(
-      clock.Observe(11, last_sample + 7'200'000'000ULL, last_receipt + 5'000));
+  EXPECT_FALSE(clock.Observe(11, last_sample + 7'200'000'000ULL,
+                             last_receipt + 5'000, /*answers_probe=*/false));
   EXPECT_FALSE(clock.Observe(11, last_sample + 7'200'000'001ULL,
-                             last_receipt + 2'005'000));
+                             last_receipt + 2'005'000,
+                             /*answers_probe=*/false));
   EXPECT_EQ(clock.ignored_count(), 7u);
   EXPECT_EQ(clock.window_count(), window_before);
   EXPECT_EQ(clock.offset_us(), offset_before);
@@ -504,10 +559,13 @@ TEST(ClockOffset, FarFutureSampleJumpIsIgnoredWithoutLockingOutLaterSamples) {
   // Subsequent normal samples clear any pending jump candidate and continue to
   // be accepted cleanly; a later corrupt frame matching the old candidate's
   // trajectory is therefore still ignored.
-  EXPECT_TRUE(clock.Observe(11, last_sample + 5'000, last_receipt + 5'000));
+  EXPECT_TRUE(clock.Observe(11, last_sample + 5'000, last_receipt + 5'000,
+                            /*answers_probe=*/false));
   EXPECT_FALSE(clock.Observe(11, last_sample + 7'200'005'001ULL,
-                             last_receipt + 2'010'000));
-  EXPECT_TRUE(clock.Observe(11, last_sample + 10'000, last_receipt + 10'000));
+                             last_receipt + 2'010'000,
+                             /*answers_probe=*/false));
+  EXPECT_TRUE(clock.Observe(11, last_sample + 10'000, last_receipt + 10'000,
+                            /*answers_probe=*/false));
   EXPECT_EQ(clock.ignored_count(), 8u);
   EXPECT_EQ(clock.window_count(), window_before + 2);
   EXPECT_EQ(clock.offset_us(), offset_before);
@@ -526,16 +584,20 @@ TEST(ClockOffset, DelayedFrameAfterLongOutageDoesNotLockOutLiveSamples) {
   // ~250 s. Instead, the live frame is accepted on frame 1 (zero frames lost).
   {
     Estimator clock;
-    ASSERT_TRUE(clock.Observe(1, 1'000'000, 1'000'000));
+    ASSERT_TRUE(
+        clock.Observe(1, 1'000'000, 1'000'000, /*answers_probe=*/false));
     ASSERT_TRUE(clock.Observe(1, 1'000'000 + 999'500'000ULL,
-                              1'000'000 + 1'001'000'000ULL));
+                              1'000'000 + 1'001'000'000ULL,
+                              /*answers_probe=*/false));
     EXPECT_TRUE(clock.Observe(1, 1'000'000 + 1'001'005'000ULL,
-                              1'000'000 + 1'001'005'000ULL));
+                              1'000'000 + 1'001'005'000ULL,
+                              /*answers_probe=*/false));
     EXPECT_EQ(clock.ignored_count(), 0u);
     // Anchor advanced to the live frame, so 1 us past the 1 s margin is
     // rejected immediately.
     EXPECT_FALSE(clock.Observe(1, 1'000'000 + 1'002'005'001ULL,
-                               1'000'000 + 1'001'005'000ULL));
+                               1'000'000 + 1'001'005'000ULL,
+                               /*answers_probe=*/false));
     EXPECT_EQ(clock.ignored_count(), 1u);
   }
 
@@ -548,14 +610,16 @@ TEST(ClockOffset, DelayedFrameAfterLongOutageDoesNotLockOutLiveSamples) {
     Estimator clock;
     constexpr std::uint64_t kSteps = 720'000;  // 1 hour at 5 ms
     for (std::uint64_t i = 0; i <= kSteps; ++i) {
-      ASSERT_TRUE(
-          clock.Observe(2, 1'000'000 + 5'000 * i, 10'000'000 + 5'005 * i));
+      ASSERT_TRUE(clock.Observe(2, 1'000'000 + 5'000 * i,
+                                10'000'000 + 5'005 * i,
+                                /*answers_probe=*/false));
     }
     const std::uint64_t last_sample = 1'000'000 + 5'000 * kSteps;
     const std::uint64_t last_receipt = 10'000'000 + 5'005 * kSteps;
-    EXPECT_FALSE(
-        clock.Observe(2, last_sample + 1'500'000, last_receipt + 5'005));
-    EXPECT_TRUE(clock.Observe(2, last_sample + 5'000, last_receipt + 5'005));
+    EXPECT_FALSE(clock.Observe(2, last_sample + 1'500'000, last_receipt + 5'005,
+                               /*answers_probe=*/false));
+    EXPECT_TRUE(clock.Observe(2, last_sample + 5'000, last_receipt + 5'005,
+                              /*answers_probe=*/false));
     EXPECT_EQ(clock.ignored_count(), 1u);
   }
 }
@@ -571,9 +635,11 @@ TEST(ClockOffset, UnseenBootStallTailDropRecoversOnTwoConsistentLiveFrames) {
     Estimator clock;
     // Unseen boot: bridge stalled 3 s while SO_RCVBUF buffered 10.000 s ..
     // 11.000 s and tail-dropped 11.005 s .. 12.995 s.
-    ASSERT_TRUE(clock.Observe(9, 10'000'000, 13'000'000));
+    ASSERT_TRUE(
+        clock.Observe(9, 10'000'000, 13'000'000, /*answers_probe=*/false));
     for (std::uint64_t i = 1; i <= Estimator::kWindowSamples; ++i) {
-      ASSERT_TRUE(clock.Observe(9, 10'000'000 + 5'000 * i, 13'001'000));
+      ASSERT_TRUE(clock.Observe(9, 10'000'000 + 5'000 * i, 13'001'000,
+                                /*answers_probe=*/false));
     }
     ASSERT_TRUE(clock.converged());
     const std::int64_t stale_offset = clock.offset_us();
@@ -581,18 +647,21 @@ TEST(ClockOffset, UnseenBootStallTailDropRecoversOnTwoConsistentLiveFrames) {
 
     // Live frame 1 (2.005 s ahead of the stale anchor): held as jump candidate
     // without disturbing the window or offset.
-    EXPECT_FALSE(clock.Observe(9, 13'005'000, 13'005'000));
+    EXPECT_FALSE(
+        clock.Observe(9, 13'005'000, 13'005'000, /*answers_probe=*/false));
     EXPECT_EQ(clock.ignored_count(), 1u);
     EXPECT_EQ(clock.offset_us(), stale_offset);
 
     // A reordered stale duplicate does not disturb the pending candidate.
-    EXPECT_FALSE(clock.Observe(9, 10'995'000, 13'006'000));
+    EXPECT_FALSE(
+        clock.Observe(9, 10'995'000, 13'006'000, /*answers_probe=*/false));
     EXPECT_EQ(clock.ignored_count(), 2u);
 
     // Live frame 2 (5 ms later, consistent with live frame 1 at physical clock
     // rate): re-syncs the anchor and is accepted immediately, snapping
     // offset_us_ to 0 while stale delays age out of spread_us_.
-    EXPECT_TRUE(clock.Observe(9, 13'010'000, 13'010'000));
+    EXPECT_TRUE(
+        clock.Observe(9, 13'010'000, 13'010'000, /*answers_probe=*/false));
     EXPECT_EQ(clock.ignored_count(), 2u);
     EXPECT_TRUE(clock.converged());
     EXPECT_EQ(clock.offset_us(), 0);
@@ -602,25 +671,33 @@ TEST(ClockOffset, UnseenBootStallTailDropRecoversOnTwoConsistentLiveFrames) {
     // and a single corrupt jump is still rejected without locking out live
     // time.
     for (std::uint64_t i = 1; i <= Estimator::kWindowSamples; ++i) {
-      ASSERT_TRUE(
-          clock.Observe(9, 13'010'000 + 5'000 * i, 13'010'000 + 5'000 * i));
+      ASSERT_TRUE(clock.Observe(9, 13'010'000 + 5'000 * i,
+                                13'010'000 + 5'000 * i,
+                                /*answers_probe=*/false));
     }
     EXPECT_EQ(clock.offset_us(), 0);
     EXPECT_EQ(clock.spread_us(), 0u);
     const std::uint64_t live = 13'010'000 + 5'000 * Estimator::kWindowSamples;
-    EXPECT_FALSE(clock.Observe(9, live + 1'000'001, live));
-    EXPECT_TRUE(clock.Observe(9, live + 5'000, live + 5'000));
+    EXPECT_FALSE(
+        clock.Observe(9, live + 1'000'001, live, /*answers_probe=*/false));
+    EXPECT_TRUE(
+        clock.Observe(9, live + 5'000, live + 5'000, /*answers_probe=*/false));
     EXPECT_EQ(clock.ignored_count(), 3u);
   }
 
   // A backward bridge receipt must not confirm a pending jump candidate.
   {
     Estimator clock;
-    ASSERT_TRUE(clock.Observe(10, 10'000'000, 13'000'000));
-    ASSERT_TRUE(clock.Observe(10, 11'000'000, 13'001'000));
-    EXPECT_FALSE(clock.Observe(10, 13'005'000, 13'005'000));
-    EXPECT_FALSE(clock.Observe(10, 13'010'000, 13'004'000));
-    EXPECT_TRUE(clock.Observe(10, 13'015'000, 13'015'000));
+    ASSERT_TRUE(
+        clock.Observe(10, 10'000'000, 13'000'000, /*answers_probe=*/false));
+    ASSERT_TRUE(
+        clock.Observe(10, 11'000'000, 13'001'000, /*answers_probe=*/false));
+    EXPECT_FALSE(
+        clock.Observe(10, 13'005'000, 13'005'000, /*answers_probe=*/false));
+    EXPECT_FALSE(
+        clock.Observe(10, 13'010'000, 13'004'000, /*answers_probe=*/false));
+    EXPECT_TRUE(
+        clock.Observe(10, 13'015'000, 13'015'000, /*answers_probe=*/false));
     EXPECT_EQ(clock.ignored_count(), 2u);
   }
 }
@@ -636,11 +713,15 @@ TEST(ClockOffset, JumpGuardAcceptsOutagesJitterAndNewBootWhileEnforcingBound) {
   {
     Estimator clock;
     // Frame 0 delayed by 400 ms; Frame 1 arrives promptly in the same Tick.
-    ASSERT_TRUE(clock.Observe(1, 1'000'000, 2'400'000));
-    EXPECT_TRUE(clock.Observe(1, 1'400'000, 2'400'000));
+    ASSERT_TRUE(
+        clock.Observe(1, 1'000'000, 2'400'000, /*answers_probe=*/false));
+    EXPECT_TRUE(
+        clock.Observe(1, 1'400'000, 2'400'000, /*answers_probe=*/false));
     // Exact 1 s margin above the prompt anchor is accepted; 1 us past is not.
-    EXPECT_FALSE(clock.Observe(1, 2'400'001, 2'400'000));
-    EXPECT_TRUE(clock.Observe(1, 2'400'000, 2'400'000));
+    EXPECT_FALSE(
+        clock.Observe(1, 2'400'001, 2'400'000, /*answers_probe=*/false));
+    EXPECT_TRUE(
+        clock.Observe(1, 2'400'000, 2'400'000, /*answers_probe=*/false));
     EXPECT_EQ(clock.ignored_count(), 1u);
   }
 
@@ -649,16 +730,20 @@ TEST(ClockOffset, JumpGuardAcceptsOutagesJitterAndNewBootWhileEnforcingBound) {
   // lock out the live frame behind them.
   {
     Estimator clock;
-    ASSERT_TRUE(clock.Observe(2, 1'000'000, 1'000'000));
+    ASSERT_TRUE(
+        clock.Observe(2, 1'000'000, 1'000'000, /*answers_probe=*/false));
     // 200 delayed frames drained at t = 3.5 s carrying s = 1.005 s .. 2.000 s.
     for (std::uint64_t i = 1; i <= Estimator::kWindowSamples; ++i) {
-      ASSERT_TRUE(clock.Observe(2, 1'000'000 + 5'000 * i, 3'500'000));
+      ASSERT_TRUE(clock.Observe(2, 1'000'000 + 5'000 * i, 3'500'000,
+                                /*answers_probe=*/false));
     }
     // Live frame arrives at t = 3.505 s with s = 3.505 s (+1.505 s ahead of
     // the last buffered frame, but matching the pre-pause anchor).
-    EXPECT_TRUE(clock.Observe(2, 3'505'000, 3'505'000));
+    EXPECT_TRUE(
+        clock.Observe(2, 3'505'000, 3'505'000, /*answers_probe=*/false));
     // Once back at live time, 1 us past the 1 s margin is still rejected.
-    EXPECT_FALSE(clock.Observe(2, 3'505'000 + 1'000'001, 3'505'000));
+    EXPECT_FALSE(clock.Observe(2, 3'505'000 + 1'000'001, 3'505'000,
+                               /*answers_probe=*/false));
     EXPECT_EQ(clock.ignored_count(), 1u);
   }
 
@@ -666,29 +751,36 @@ TEST(ClockOffset, JumpGuardAcceptsOutagesJitterAndNewBootWhileEnforcingBound) {
   // drift in either direction, plus exact bound check at 10 s (drift = 20 ms).
   {
     Estimator clock;
-    ASSERT_TRUE(clock.Observe(3, 1'000'000, 10'000'000));
+    ASSERT_TRUE(
+        clock.Observe(3, 1'000'000, 10'000'000, /*answers_probe=*/false));
     // 10 s outage: max allowed = 10 s + 20 ms (2000 ppm) + 1 s = 11.020 s.
-    EXPECT_FALSE(clock.Observe(3, 1'000'000 + 11'020'001, 20'000'000));
+    EXPECT_FALSE(clock.Observe(3, 1'000'000 + 11'020'001, 20'000'000,
+                               /*answers_probe=*/false));
     // Gateway 1000 ppm fast across 10 s (+10 ms): accepted.
-    EXPECT_TRUE(clock.Observe(3, 1'000'000 + 10'010'000, 20'000'000));
+    EXPECT_TRUE(clock.Observe(3, 1'000'000 + 10'010'000, 20'000'000,
+                              /*answers_probe=*/false));
     // 1-hour outage with gateway 1000 ppm fast (+3.6 s): accepted.
     EXPECT_TRUE(clock.Observe(3, 11'010'000 + 3'603'600'000ULL,
-                              20'000'000 + 3'600'000'000ULL));
+                              20'000'000 + 3'600'000'000ULL,
+                              /*answers_probe=*/false));
     // 1-hour outage with bridge 1000 ppm fast (-3.6 s): accepted without
     // retreating the anchor on one frame (a far-future jump outside the 1-hour
     // drift cone is still rejected immediately, and once 1 s of live frames
     // refreshes the anchor a +1.5 s jump is rejected again).
     const std::uint64_t s2 = 11'010'000 + 3'603'600'000ULL + 3'596'400'000ULL;
     const std::uint64_t r2 = 20'000'000 + 7'200'000'000ULL;
-    EXPECT_TRUE(clock.Observe(3, s2, r2));
-    EXPECT_FALSE(clock.Observe(3, s2 + 15'000'000, r2 + 5'000));
+    EXPECT_TRUE(clock.Observe(3, s2, r2, /*answers_probe=*/false));
+    EXPECT_FALSE(
+        clock.Observe(3, s2 + 15'000'000, r2 + 5'000, /*answers_probe=*/false));
     constexpr std::uint64_t kRefreshSteps = 201;
     for (std::uint64_t i = 1; i <= kRefreshSteps; ++i) {
-      ASSERT_TRUE(clock.Observe(3, s2 + 5'000 * i, r2 + 5'005 * i));
+      ASSERT_TRUE(clock.Observe(3, s2 + 5'000 * i, r2 + 5'005 * i,
+                                /*answers_probe=*/false));
     }
     const std::uint64_t s3 = s2 + 5'000 * kRefreshSteps;
     const std::uint64_t r3 = r2 + 5'005 * kRefreshSteps;
-    EXPECT_FALSE(clock.Observe(3, s3 + 1'500'000, r3 + 5'005));
+    EXPECT_FALSE(
+        clock.Observe(3, s3 + 1'500'000, r3 + 5'005, /*answers_probe=*/false));
     EXPECT_EQ(clock.ignored_count(), 3u);
   }
 
@@ -696,14 +788,17 @@ TEST(ClockOffset, JumpGuardAcceptsOutagesJitterAndNewBootWhileEnforcingBound) {
   // and a new boot resets the baseline for arbitrary starting sample_time_us.
   {
     Estimator clock;
-    ASSERT_TRUE(clock.Observe(4, 5'000, 10'000'000));
-    EXPECT_FALSE(clock.Observe(4, 5'000 + 1'000'001, 1'000'000));
-    EXPECT_TRUE(clock.Observe(4, 10'000, 1'000'000));
+    ASSERT_TRUE(clock.Observe(4, 5'000, 10'000'000, /*answers_probe=*/false));
+    EXPECT_FALSE(clock.Observe(4, 5'000 + 1'000'001, 1'000'000,
+                               /*answers_probe=*/false));
+    EXPECT_TRUE(clock.Observe(4, 10'000, 1'000'000, /*answers_probe=*/false));
     // New boot may jump far higher or far lower than the previous boot.
-    EXPECT_TRUE(clock.Observe(5, 900'000'000'000ULL, 10'005'000));
-    EXPECT_TRUE(clock.Observe(6, 0, 10'010'000));
-    EXPECT_FALSE(clock.Observe(6, 1'000'001, 10'010'000));
-    EXPECT_TRUE(clock.Observe(6, 5'000, 10'015'000));
+    EXPECT_TRUE(clock.Observe(5, 900'000'000'000ULL, 10'005'000,
+                              /*answers_probe=*/true));
+    EXPECT_TRUE(clock.Observe(6, 0, 10'010'000, /*answers_probe=*/true));
+    EXPECT_FALSE(
+        clock.Observe(6, 1'000'001, 10'010'000, /*answers_probe=*/false));
+    EXPECT_TRUE(clock.Observe(6, 5'000, 10'015'000, /*answers_probe=*/false));
   }
 }
 
@@ -809,7 +904,8 @@ TEST(
     const auto deliver = [&](const Frame& frame, std::uint64_t receipt_us) {
       receipt_us = std::max(receipt_us, last_receipt_us + 1);
       last_receipt_us = receipt_us;
-      const bool accepted = est.Observe(boot, frame.sample_us, receipt_us);
+      const bool accepted = est.Observe(boot, frame.sample_us, receipt_us,
+                                        /*answers_probe=*/false);
       if (frame.corrupt) return;
       ++stats.legit;
       if (!inject_corrupt) {

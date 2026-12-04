@@ -52,6 +52,10 @@ class Endpoint {
   // protocol::ReceiveErrorNeedsNewSocket).
   protocol::UdpStatus Reopen() { return peer_.Reopen(); }
   void Close() { peer_.Close(); }
+  // The socket's descriptor, readable while a frame waits for the next
+  // Tick() (RuntimeUdpPeer::NativeFd; -1 while closed): for a caller that
+  // waits on it, such as a test holding a tick until a frame has arrived.
+  int NativeFd() const { return peer_.NativeFd(); }
   const protocol::UdpStats& udp_stats() const { return peer_.stats(); }
   // The last receive-side socket error observed during the most recent Tick()
   // (kOk and 0 when no kSocketError occurred). Callers pass these to
