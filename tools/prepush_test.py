@@ -123,7 +123,10 @@ class PrepushTest(unittest.TestCase):
                          "test_rio_in_the_loop.py"),
             "import os, sys\n"
             "with open(os.environ['STUB_FULL_LOG'], 'a', encoding='utf-8') as f:\n"
-            "    f.write('|'.join([os.getcwd(), 'rio', *sys.argv[1:]]) + '\\n')\n")
+            "    f.write('|'.join([os.getcwd(), 'rio', *sys.argv[1:]]) + '\\n')\n"
+            "if 'STUB_RIO_NS_LOG' in os.environ:\n"
+            "    with open(os.environ['STUB_RIO_NS_LOG'], 'a', encoding='utf-8') as f:\n"
+            "        f.write(os.environ.get('TALOS_SHM_NAMESPACE', '') + '\\n')\n")
         git_env = {k: v for k, v in os.environ.items()
                    if not k.startswith("GIT_")}
         git_env.update(
@@ -159,6 +162,7 @@ class PrepushTest(unittest.TestCase):
         put(os.path.join(self.built, "x.d"), DEPFILE)
         self.pnpm_log = os.path.join(self.tmp, "pnpm_calls")
         self.full_log = os.path.join(self.tmp, "full_calls")
+        self.rio_ns_log = os.path.join(self.tmp, "rio_namespaces")
         self.clang_log = os.path.join(self.tmp, "clang_calls")
         self.host_python_log = os.path.join(self.tmp, "host_python_calls")
 
@@ -174,6 +178,7 @@ class PrepushTest(unittest.TestCase):
             STUB_BAZEL_LOG=self.log, STUB_OUT_PATH=self.out_path,
             STUB_BUILT=self.built, STUB_PNPM_LOG=self.pnpm_log,
             STUB_CLANG_LOG=self.clang_log, STUB_FULL_LOG=self.full_log,
+            STUB_RIO_NS_LOG=self.rio_ns_log,
             STUB_HOST_PYTHON_LOG=self.host_python_log,
             # prepush's Python tools run under the interpreter Bazel gave
             # this test, as source_lints_test's lints do.
@@ -800,6 +805,12 @@ class PrepushTest(unittest.TestCase):
         self.assertEqual(args[1], "--output-dir", out)
         self.assertTrue(args[2].startswith(self.tmpdir + os.sep), args)
         self.assertIn("prepush: rio-in-the-loop ok", out)
+        with open(self.rio_ns_log, encoding="utf-8") as f:
+            namespaces = [line.rstrip("\n") for line in f]
+        self.assertEqual(len(namespaces), 1, namespaces)
+        self.assertTrue(namespaces[0],
+                        "prepush must run rio-in-the-loop in its own "
+                        "TALOS_SHM_NAMESPACE")
 
         self.push_origin("HEAD", "pushed")
         self.commit("docs/x.md", "docs")

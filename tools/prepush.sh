@@ -213,10 +213,12 @@ cleanup() {
   fi
 }
 install_cleanup_traps() {
-  trap cleanup EXIT
+  # Signal traps before EXIT so bash does not record its terminating handler
+  # as TERM's/HUP's original disposition in forked copies (sim.sh).
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
+  trap cleanup EXIT
 }
 
 # One run at a time owns the worktree path.
@@ -603,9 +605,10 @@ fi
 # CI's "RoboRIO program in the loop (WPILib sim)" job: the bench's swerve
 # module node and the bridge, from the build step's bazel-bin, against the
 # RoboRIO program under WPILib desktop simulation (Gradle builds it). It
-# binds UDP ports 5802 and 5803 and holds the launcher session lock of the
-# shared-memory namespace it runs in (so it fails, naming the launcher's
-# pid, beside a launcher session still running there after 30 s), and in
+# binds UDP ports 5802 and 5803 and runs in its own shared-memory namespace
+# (TALOS_SHM_NAMESPACE, whose session lock file it removes on exit), so a
+# launcher session running in the ordinary names does not collide on the
+# session lock or topics, and in
 # the worktree writes only ignored
 # files (Gradle's build/ and .gradle/, the simulation's ctre_sim/ and its
 # saved talos_config.bin), which checkout-unchanged then confirms. Its
@@ -622,7 +625,8 @@ elif [ ! -f "$wt/tools/test_rio_in_the_loop.py" ]; then
 elif [ "$built" = 0 ]; then
   skip rio-in-the-loop "the build failed"
 else
-  run_step rio-in-the-loop "$python" tools/test_rio_in_the_loop.py --wpilib \
+  run_step rio-in-the-loop env "TALOS_SHM_NAMESPACE=prepush-$(basename "$logs")" \
+    "$python" tools/test_rio_in_the_loop.py --wpilib \
     --output-dir "$logs/rio-in-the-loop" || true
 fi
 

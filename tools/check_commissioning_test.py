@@ -1418,6 +1418,46 @@ class CheckCommissioningTest(ScratchRepository):
         finally:
             os.chdir(prev)
 
+    # REQ-DEV-33, RULES.md 4: local `trailer.*` git config (`trailer.<k>.key`,
+    # `trailer.separators`) must not make non-trailer lines pass as
+    # `Commissioned-By:`; a genuine `Commissioned-By: <name>` trailer in the
+    # final trailer block still passes even with `trailer.*` configured.
+    def test_trailer_git_config_overrides_do_not_bypass(self):
+        motor = "bench/main_processor/configuration/subsystems/motor.toml"
+        cases = (
+            ("trailer.cb.key", "Commissioned-By", "bench: edit\n\ncb: A Person"),
+            ("trailer.separators", ":#",
+             "bench: edit\n\nCommissioned-By# A Person"),
+            ("trailer.separators", "=",
+             "bench: edit\n\nCommissioned-By=A Person"),
+        )
+        for key, value, message in cases:
+            with self.subTest(config=f"{key}={value}"):
+                self.restart()
+                self.put(motor, MOTOR.replace("= 1", "= 7"))
+                self.commit(message)
+                self.git("config", key, value)
+                found = check_commissioning.check(self.base)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("from 1 to 7", found[0])
+
+        # Git notes carrying a trailer line do not exempt a commit either.
+        self.restart()
+        self.put(motor, MOTOR.replace("= 1", "= 7"))
+        self.commit("bench: edit with note")
+        self.git("notes", "add", "-m", "Commissioned-By: A Person", "HEAD")
+        found = check_commissioning.check(self.base)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("from 1 to 7", found[0])
+
+        # A real `Commissioned-By: <name>` trailer is still accepted even when
+        # the developer has `trailer.*` configured locally.
+        self.restart()
+        self.git("config", "trailer.separators", "=")
+        self.put(motor, MOTOR.replace("= 1", "= 7"))
+        self.commit("bench: commission at the robot\n\nCommissioned-By: A Person")
+        self.assertEqual(check_commissioning.check(self.base), [])
+
 
 TELEOP = '[subsystem]\nname = "teleop"\nnode = "@talos//talOS/teleop:node"\n'
 INTAKE = '[subsystem]\nname = "intake"\n' + MOTOR.replace("drive", "intake")

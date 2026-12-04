@@ -566,12 +566,9 @@ class SessionLockTest(unittest.TestCase):
         self.assertIn(f"pid {child.pid}", str(raised.exception))
         # The holder ends; the wait ends on its release.
         child.stdin.close()
-        fd = rio.hold_session_lock(bound_s=30)
-        try:
+        with rio.hold_session_lock(bound_s=30):
             child.wait()
             self.assertTrue(self.held_elsewhere())
-        finally:
-            os.close(fd)
         self.assertFalse(self.held_elsewhere())
 
     # REQ-DEV-06: a namespaced launcher unlinks its lock file before it
@@ -581,20 +578,69 @@ class SessionLockTest(unittest.TestCase):
         opened = []
 
         def replaced_after_first_open(path):
-            fd = real_open(path)
+            fd, created = real_open(path)
             if not opened:
                 os.unlink(path)
-                os.close(real_open(path))
+                replacement_fd, _ = real_open(path)
+                os.close(replacement_fd)
             opened.append(fd)
-            return fd
+            return fd, created
 
         with mock.patch.object(rio, "_open_lock_file",
                                side_effect=replaced_after_first_open):
-            fd = rio.hold_session_lock(bound_s=30)
-        self.addCleanup(os.close, fd)
+            lock = rio.hold_session_lock(bound_s=30)
+        self.addCleanup(lock.close)
         self.assertEqual(len(opened), 2)
-        self.assertEqual(os.fstat(fd).st_ino, os.stat(self.path).st_ino)
+        self.assertEqual(os.fstat(lock.fd).st_ino, os.stat(self.path).st_ino)
         self.assertTrue(self.held_elsewhere())
+
+    # REQ-DEV-06, REQ-OPS-03: under TALOS_SHM_NAMESPACE, closing a session
+    # lock removes a lock file this run created (while still holding the
+    # lock), never removes a pre-existing file or a replacement inode, and
+    # leaves non-namespaced lock files in place.
+    def test_removes_lock_file_created_under_shm_namespace(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        namespace = f"rio-lock-cleanup-{os.path.basename(tmp.name)}"
+        with mock.patch.dict(
+            os.environ,
+            {"TEST_TMPDIR": tmp.name, "TALOS_SHM_NAMESPACE": namespace},
+        ):
+            path = rio.session_lock_path()
+            self.addCleanup(path.unlink, missing_ok=True)
+            self.assertFalse(path.exists())
+            with rio.hold_session_lock(bound_s=30) as lock:
+                self.assertTrue(lock.created)
+                self.assertTrue(path.exists())
+            self.assertFalse(
+                path.exists(),
+                "lock file created under TALOS_SHM_NAMESPACE was left behind",
+            )
+
+            # A pre-existing lock file is not removed by a run that did not
+            # create it.
+            path.touch()
+            with rio.hold_session_lock(bound_s=30) as lock:
+                self.assertFalse(lock.created)
+            self.assertTrue(path.exists())
+            path.unlink()
+
+            # A lock file replaced on disk while held must not unlink the
+            # replacement inode.
+            with rio.hold_session_lock(bound_s=30) as lock:
+                self.assertTrue(lock.created)
+                path.unlink()
+                path.write_text("replacement")
+                replacement_ino = os.stat(path).st_ino
+            self.assertTrue(path.exists())
+            self.assertEqual(os.stat(path).st_ino, replacement_ino)
+            path.unlink()
+
+        # Without TALOS_SHM_NAMESPACE, the lock file stays in place on close.
+        self.assertFalse(self.path.exists())
+        with rio.hold_session_lock(bound_s=30) as lock:
+            self.assertTrue(lock.created)
+        self.assertTrue(self.path.exists())
 
 
 class SessionLockLauncherTest(unittest.TestCase):
@@ -618,13 +664,15 @@ class SessionLockLauncherTest(unittest.TestCase):
                     os.environ.pop("TALOS_SHM_NAMESPACE", None)
                 path = rio.session_lock_path()
                 self.addCleanup(path.unlink, missing_ok=True)
-                fd = rio.hold_session_lock(bound_s=30)
-                try:
+                with rio.hold_session_lock(bound_s=30):
                     refused = subprocess.run(
                         [launcher, "--check-session-lock"],
                         capture_output=True, text=True, env=dict(os.environ))
-                finally:
-                    os.close(fd)
+                if "TALOS_SHM_NAMESPACE" in env:
+                    self.assertFalse(
+                        path.exists(),
+                        "namespaced session lock file was not removed on close",
+                    )
                 self.assertEqual(refused.returncode, 1, refused.stderr)
                 self.assertIn(f"pid {os.getpid()}", refused.stderr)
                 self.assertIn(f"({path})", refused.stderr)

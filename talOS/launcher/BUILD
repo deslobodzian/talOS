@@ -807,6 +807,7 @@ py_binary(
     deps = [
         ":tlog_read",
         "//talOS/build:udp_ports",
+        "//talOS/introspection:lock_file_py",
         "//talOS/memory:shm_name",
         "@rules_python//python/runfiles",
     ],
@@ -823,6 +824,7 @@ py_test(
     deps = [
         ":tlog_read",
         "//talOS/build:udp_ports",
+        "//talOS/introspection:lock_file_py",
         "//talOS/memory:shm_name",
         "@rules_python//python/runfiles",
     ],

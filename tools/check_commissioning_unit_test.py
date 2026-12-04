@@ -312,13 +312,13 @@ class CheckCommissioningUnitTest(unittest.TestCase):
         base = "0" * 40
         raw_log = b"\0".join([
             f"COMMIT {c1} {base}".encode(),
-            b"A Person\n",
+            b"bench: commission\n\nCommissioned-By: A Person\n",
             b"",
             f"COMMIT {c2} {c1}".encode(),
-            b"\n",
+            b"bench: blank trailer\n\nCommissioned-By:\n",
             b"",
             f"COMMIT {c3} {c2}".encode(),
-            b"   \n",
+            b"bench: whitespace trailer\n\nCommissioned-By:   \n",
             b"",
         ])
 
@@ -349,7 +349,11 @@ class CheckCommissioningUnitTest(unittest.TestCase):
         # Empty range or a parentless (root/shallow) commit verifies merge-base.
         for label, stream in (
             ("empty", b""),
-            ("root", b"\0".join([f"COMMIT {c1} ".encode(), b"A Person\n", b""])),
+            ("root", b"\0".join([
+                f"COMMIT {c1} ".encode(),
+                b"bench: root\n\nCommissioned-By: A Person\n",
+                b"",
+            ])),
         ):
             with self.subTest(range=label):
                 with mock.patch.object(cc, "pinned_git", return_value=()), \
@@ -357,6 +361,78 @@ class CheckCommissioningUnitTest(unittest.TestCase):
                         mock.patch.object(cc, "git_bytes", return_value=stream):
                     self.assertEqual(cc.check(base), [])
                 mg.assert_called_once_with("merge-base", base, "HEAD")
+
+    # REQ-DEV-33, RULES.md 4: raw commit-message trailer parser accepts only a
+    # strict final trailer block with ASCII `:` separator and printable value,
+    # rejecting aliases, alternate separators, mid-body lines, prose-mixed
+    # blocks, Unicode line breaks, control/zero-width values, and subject-only
+    # commits.
+    def test_has_commissioned_by_trailer_parsing(self):
+        for label, message in (
+            ("standard", "bench: commission\n\nCommissioned-By: A Person\n"),
+            ("crlf", "bench: commission\r\n\r\nCommissioned-By: A Person\r\n"),
+            ("case_insensitive",
+             "bench: commission\n\ncommissioned-by: A Person\n"),
+            ("no_space_after_colon",
+             "bench: commission\n\nCommissioned-By:Alice\n"),
+            ("folded_value",
+             "bench: commission\n\nCommissioned-By:\n  A Person\n"),
+            ("multiple_trailers",
+             "bench: commission\n\nSigned-off-by: Bob <b@b>\n"
+             "Commissioned-By: Alice\n"),
+            ("trailing_blank_lines",
+             "bench: commission\n\nCommissioned-By: Alice\n\n  \t \n"),
+            ("cherry_pick",
+             "bench: commission\n\nCommissioned-By: Alice\n"
+             "(cherry picked from commit 1234567890abcdef)\n"),
+            ("talos_commit_trailer",
+             "bench: commission\n\nProblem: x\nFix: y\n"
+             "Commissioned-By: Alice\n"),
+            ("non_utf8_in_subject",
+             b"bench: \xff\xfe commission\n\nCommissioned-By: Alice\n"),
+        ):
+            with self.subTest(accepted=label):
+                self.assertTrue(cc.has_commissioned_by_trailer(message))
+
+        for label, message in (
+            ("empty", ""),
+            ("subject_only", "Commissioned-By: A Person\n"),
+            ("no_subject_before_blank", "\n\nCommissioned-By: A Person\n"),
+            ("alias_key", "bench: edit\n\ncb: A Person\n"),
+            ("hash_separator", "bench: edit\n\nCommissioned-By# A Person\n"),
+            ("equals_separator", "bench: edit\n\nCommissioned-By=A Person\n"),
+            ("space_before_colon",
+             "bench: edit\n\nCommissioned-By : A Person\n"),
+            ("blank_value", "bench: edit\n\nCommissioned-By:\n"),
+            ("whitespace_value", "bench: edit\n\nCommissioned-By:   \t \n"),
+            ("zero_width_value", "bench: edit\n\nCommissioned-By: \u200b\n"),
+            ("control_char_value", "bench: edit\n\nCommissioned-By: \x07\n"),
+            ("bare_cr_value", "bench: edit\n\nCommissioned-By: \r\n"),
+            ("not_last_block",
+             "bench: edit\n\nCommissioned-By: A Person\n\nmore body\n"),
+            ("prose_mixed_block",
+             "bench: edit\n\nNot a trailer\nCommissioned-By: A Person\n"),
+            ("signed_off_prose_mixed",
+             "bench: edit\n\nSigned-off-by: Bob <b@b>\nNot a trailer\n"
+             "Commissioned-By: A Person\n"),
+            ("indented_trailer",
+             "bench: edit\n\n  Commissioned-By: A Person\n"),
+            ("continuation_of_other_key",
+             "bench: edit\n\nNote: text\n  Commissioned-By: A Person\n"),
+            ("continuation_after_cherry_pick",
+             "bench: edit\n\nCommissioned-By:\n"
+             "(cherry picked from commit 1234567890abcdef)\n  A Person\n"),
+            ("unicode_line_separator",
+             "bench: edit\n\nNote\u2028Commissioned-By: A Person\n"),
+            ("bare_cr_separator",
+             "bench: edit\n\nNote\rCommissioned-By: A Person\n"),
+            ("trailing_comment",
+             "bench: edit\n\nCommissioned-By: A Person\n# comment\n"),
+            ("trailing_divider",
+             "bench: edit\n\nCommissioned-By: A Person\n---\ndiff\n"),
+        ):
+            with self.subTest(rejected=label):
+                self.assertFalse(cc.has_commissioned_by_trailer(message))
 
     # REQ-DEV-33, RULES.md 4: NUL-framed log/diff-tree/cat-file parsers handle
     # adversarial filenames and trailers and fail closed on corrupt streams.
@@ -374,7 +450,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
             b"",
             b"",
             f"COMMIT {c1} {c0}".encode(),
-            b"COMMIT :evil\n",
+            b"bench: evil\n\nCOMMIT :evil\n\nCommissioned-By: A Person\n",
             f"\n:000000 100644 {zero} {b1} A".encode(),
             b":colon.toml",
             f":000000 100644 {zero} {b2} A".encode(),

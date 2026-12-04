@@ -66,21 +66,30 @@ robot_commit="$(git --no-optional-locks -C "$source_repo" rev-parse --short --ve
 # (not `repo_name`) and either quote may delimit it.
 module="$(git --no-optional-locks -C "$source_repo" show 'HEAD:MODULE.bazel' 2>/dev/null)" ||
   die "$source_repo is not a talOS-dependent repository: its commit $robot_commit has no MODULE.bazel"
-"${TALOS_PYTHON:-python3}" -c '
+python="${TALOS_PYTHON:-python3}"
+dep_status=0
+dep_out="$("$python" -c '
 import ast, sys
 try:
     tree = ast.parse(sys.stdin.read(), filename="MODULE.bazel")
 except SyntaxError:
-    sys.exit(1)
+    print("no-talos-dep")
+    sys.exit(10)
 for node in ast.walk(tree):
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "bazel_dep":
         name_node = next((kw.value for kw in node.keywords if kw.arg == "name"),
                          node.args[0] if node.args else None)
         if isinstance(name_node, ast.Constant) and name_node.value == "talos":
+            print("talos-dep-ok")
             sys.exit(0)
-sys.exit(1)
-' <<< "$module" ||
+print("no-talos-dep")
+sys.exit(10)
+' <<< "$module" 2>&1)" || dep_status=$?
+if [ "$dep_status" = 10 ] && [ "$dep_out" = "no-talos-dep" ]; then
   die "$source_repo is not a talOS-dependent repository: the MODULE.bazel of its commit $robot_commit has no bazel_dep(name = \"talos\")"
+elif [ "$dep_status" != 0 ] || [ "$dep_out" != "talos-dep-ok" ]; then
+  die "cannot run Python interpreter ($python) to inspect $source_repo/MODULE.bazel (exit $dep_status${dep_out:+: $dep_out})"
+fi
 talos_commit="$(git -C "$talos" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 [ -n "$(git -C "$talos" status --porcelain 2>/dev/null)" ] && talos_commit="$talos_commit+changes"
 tmp="$(CDPATH='' cd -- "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)" ||
@@ -107,10 +116,10 @@ cleanup() {
   fi
   rm -rf "$lock"
 }
-trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+trap cleanup EXIT
 
 if [ -n "$(git --no-optional-locks -C "$source_repo" status --porcelain)" ]; then
   echo "robot-check: $source_repo has uncommitted changes; checking its commit $robot_commit only"

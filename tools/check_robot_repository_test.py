@@ -143,6 +143,34 @@ class CheckRobotRepositoryTest(unittest.TestCase):
                                   result.stderr)
                     self.assertEqual(self.calls(), [])
 
+    # REQ-DEV-32: a TALOS_PYTHON interpreter that cannot start (missing,
+    # non-executable, failing on startup, or not running Python) must be
+    # reported as an interpreter failure rather than blaming MODULE.bazel.
+    def test_names_python_interpreter_failure_instead_of_blaming_repository(self):
+        missing = os.path.join(self.tmp, "no_such_python")
+        non_exec = os.path.join(self.tmp, "non_exec_python")
+        put(non_exec, "#!/bin/sh\nexit 0\n", 0o644)
+        broken = os.path.join(self.tmp, "broken_python")
+        put(broken, "#!/bin/sh\necho 'libpython missing' >&2\nexit 1\n", 0o755)
+        noop = os.path.join(self.tmp, "noop_python")
+        put(noop, "#!/bin/sh\nexit 0\n", 0o755)
+
+        for label, interp in (
+            ("missing", missing),
+            ("non_executable", non_exec),
+            ("exits_nonzero", broken),
+            ("exits_zero_without_running", noop),
+        ):
+            with self.subTest(case=label):
+                result = self.run_script(self.robot, TALOS_PYTHON=interp)
+                self.assertEqual(result.returncode, 2,
+                                 result.stdout + result.stderr)
+                self.assertIn("Python interpreter", result.stderr)
+                self.assertIn(interp, result.stderr)
+                self.assertNotIn("not a talOS-dependent repository",
+                                 result.stderr)
+                self.assertEqual(self.calls(), [])
+
     # REQ-DEV-32: the check builds a copy of the committed tree and never
     # writes the robot repository it reads.
     def test_builds_a_copy_and_never_writes_the_source(self):

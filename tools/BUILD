@@ -257,10 +257,15 @@ py_library(
     srcs = ["sharded_test_loader.py"],
 )
 
-# ./sim.sh --config: which file a path names, and its refusals (missing,
-# outside the repository, ambiguous, stale manifest), with a stub bazel and
-# resolver so nothing builds or starts. Sharded across 4 actions to stay well
-# under the fast lane's 5 s budget on CI.
+# ./sim.sh on a stub bazel, resolver, gradlew and launcher so nothing real
+# builds or starts: --config path resolution and refusals (missing, outside the
+# repository, ambiguous, stale manifest, resolver errors), failed-build
+# diagnostics, WPILib pre-/post-build session-lock checks (including stale
+# pre-build launcher fallback), CLI flags (--duration-s, --http-port default
+# from [studio] http_port, --mode-schedule, --joystick-schedule, --gateway-arg,
+# default log dir), stop signals during the WPILib wait, clean launcher exit
+# skipping teardown sleep, and Studio wait early exit. Sharded across 4 actions
+# to stay well under the fast lane's 5 s budget on CI.
 py_test(
     name = "sim_sh_test",
     size = "small",
@@ -281,9 +286,10 @@ py_test(
 # ./sim.sh's stop on the real clock, in the same stub workspace: it waits
 # about 2.4 s for a stub launcher's orderly stop after SIGTERM, still waits
 # for it when a second stop signal arrives during its teardown, still stops
-# when its stop reaches a child it is forking (Linux), stops promptly while
-# it waits for the launcher's graph, and times how soon it leaves after
-# gradlew exits early (integration lane).
+# when its stop reaches a child it is forking (Linux), stops promptly during
+# the build, graph wait, Studio wait and before the main loop, times how soon
+# it leaves after gradlew exits early, and kills its sim.sh groups on SIGTERM
+# (integration lane).
 py_test(
     name = "sim_sh_stop_test",
     size = "small",
@@ -598,8 +604,9 @@ py_test(
     main = "check_commissioning_unit_test.py",
 )
 
-# Over 5 s on 4-vCPU CI (6.8 s), integration lane: spawns dozens of real git
-# subprocesses (init, add, commit, diff-tree, merge) on scratch repositories.
+# Over 5 s on 3-vCPU macOS CI (14.0 s after batched git reads; ~2 s on Linux),
+# integration lane: spawns real git subprocesses (init, add, commit,
+# diff-tree, merge) on scratch repositories.
 py_test(
     name = "check_commissioning_test",
     size = "small",
@@ -771,7 +778,7 @@ py_test(
     legacy_create_init = False,
     main = "test_rio_in_the_loop_test.py",
     deps = [
-        "//talOS/memory:shm_name",
+        "//talOS/introspection:lock_file_py",
         "@rules_python//python/runfiles",
     ],
 )
@@ -925,6 +932,18 @@ py_test(
         "clang18.sh",
         "setup.sh",
     ],
+    legacy_create_init = False,
+    deps = ["@rules_python//python/runfiles"],
+)
+
+# Shell scripts in tools/ and sim.sh must install terminating-signal traps
+# (INT, TERM, HUP, QUIT) before EXIT so bash does not record its terminating
+# handler as the signal's original disposition in forked copies.
+py_test(
+    name = "shell_trap_order_test",
+    size = "small",
+    srcs = ["shell_trap_order_test.py"],
+    data = glob(["*.sh"]) + ["//:sim.sh"],
     legacy_create_init = False,
     deps = ["@rules_python//python/runfiles"],
 )
