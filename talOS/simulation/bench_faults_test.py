@@ -1,4 +1,4 @@
-"""Integration: replay observed physical-bench faults through sim_gateway and
+"""e2e: replay observed physical-bench faults through sim_gateway and
 hardware_node in a launched session.
 
 1. RESET-3 (65 ms CAN/feedback silence): a 65 ms motor feedback freeze stays
@@ -18,6 +18,7 @@ hardware_node in a launched session.
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -38,9 +39,17 @@ EXIT_WAIT_S = 3
 LOG_DUMP_TIMEOUT_S = 10
 COMMAND_TIMEOUT_US = 100_000
 PERIOD_US = 5_000
+# talOS/hardware/config.h OwnerTimeoutUs(PERIOD_US, COMMAND_TIMEOUT_US) = 50 ms.
+OWNER_TIMEOUT_MS = (
+    min(max(2 * PERIOD_US, COMMAND_TIMEOUT_US // 2), COMMAND_TIMEOUT_US)
+    / 1000.0
+)
 TARGET_VELOCITY_RPS = 10.0
 NODE_CLOCK = (time.CLOCK_MONOTONIC_RAW if sys.platform == "darwin"
               else time.CLOCK_MONOTONIC)
+DROPPED_TICKS_RE = re.compile(
+    r"dropped_s=([0-9.]+)\s+dropped_ticks=(\d+)"
+)
 
 
 def unlink_registry(namespace):
@@ -57,15 +66,132 @@ def start_schedule(path):
     os.rename(pending, path)
 
 
-def dump_jsonl(log_dump, session, topic, node=None):
-    selection = ["--node", node] if node else []
+def dump_jsonl(log_dump, session, topic=None, node=None):
+    selection = []
+    if node:
+        selection += ["--node", node]
+    if topic:
+        selection += ["--topic", topic]
     dumped = subprocess.run(
-        [log_dump, "--format", "jsonl"] + selection + ["--topic", topic,
-                                                       session],
+        [log_dump, "--format", "jsonl"] + selection + [session],
         capture_output=True, text=True, timeout=LOG_DUMP_TIMEOUT_S,
         check=True)
     return [json.loads(line) for line in dumped.stdout.splitlines()
             if line.startswith("{")]
+
+
+def find_simulator_dropped_ticks(sim_log_text):
+    """Return `(dropped_ticks, dropped_s)` from the last `sim_gateway` clock
+    summary line in `sim_log_text`, or `(0, 0.0)` when none is present.
+
+    In analytic `sim_gateway --physics`, `PhysicsSimBackend::kMaxReadStepUs`
+    is 50 ms (equal to `OWNER_TIMEOUT_MS`), so every dropped tick represents
+    a single simulator step longer than the owner timeout.
+    """
+    matches = DROPPED_TICKS_RE.findall(sim_log_text)
+    if not matches:
+        return 0, 0.0
+    dropped_s, dropped_ticks = matches[-1]
+    return int(dropped_ticks), float(dropped_s)
+
+
+def find_node_timer_gaps(records, owner_timeout_ms=OWNER_TIMEOUT_MS):
+    """Return human-readable descriptions of any node `TIMER` firing whose
+    lateness (`now_ms - event_ms`) or consecutive periodic interval
+    (`now_ms - prev_now_ms` for timers whose scheduled period is at most
+    `owner_timeout_ms`) exceeded `owner_timeout_ms`."""
+    worst = {}  # (process, topic) -> (gap_ms, detail)
+    previous = {}  # (process, topic) -> (event_ms, now_ms, sequence)
+    for row in records:
+        if row.get("kind") != "TIMER":
+            continue
+        key = (row.get("process", "?"), row.get("topic", "?"))
+        event_ms = float(row["event_ms"])
+        now_ms = float(row["now_ms"])
+        seq = max(int(row.get("sequence", 1)), 1)
+        lateness_ms = now_ms - event_ms
+        if lateness_ms > owner_timeout_ms:
+            prev_worst = worst.get(key)
+            if prev_worst is None or lateness_ms > prev_worst[0]:
+                worst[key] = (
+                    lateness_ms,
+                    f"node timer lateness {key[0]} ({key[1]}): "
+                    f"{lateness_ms:.1f} ms > {owner_timeout_ms:.1f} ms "
+                    f"at {now_ms:.1f} ms",
+                )
+        prev = previous.get(key)
+        if prev is not None:
+            prev_event_ms, prev_now_ms, prev_seq = prev
+            period_ms = (event_ms - prev_event_ms) / max(prev_seq, 1)
+            interval_ms = now_ms - prev_now_ms
+            if (0.0 < period_ms <= owner_timeout_ms
+                    and interval_ms > owner_timeout_ms):
+                prev_worst = worst.get(key)
+                if prev_worst is None or interval_ms > prev_worst[0]:
+                    worst[key] = (
+                        interval_ms,
+                        f"node timer gap {key[0]} ({key[1]}): "
+                        f"{interval_ms:.1f} ms > {owner_timeout_ms:.1f} ms "
+                        f"at {now_ms:.1f} ms",
+                    )
+        previous[key] = (event_ms, now_ms, seq)
+    return [worst[k][1] for k in sorted(worst)]
+
+
+def host_unqualified_reasons(session, diagnostics, records=None,
+                             log_dump=None,
+                             owner_timeout_ms=OWNER_TIMEOUT_MS):
+    """Inspect a failed session for host pauses exceeding `owner_timeout_ms`.
+
+    Returns a non-empty list of reasons when `sim_gateway` dropped ticks
+    (> `kMaxReadStepUs` = 50 ms) or any node timer experienced a gap/lateness
+    exceeding `owner_timeout_ms`; returns `[]` on a quiet host.
+    """
+    reasons = []
+    sim_log_text = ""
+    if session:
+        sim_log_path = os.path.join(session, "sim_gateway.log")
+        try:
+            with open(sim_log_path, encoding="utf-8", errors="replace") as f:
+                sim_log_text = f.read()
+        except OSError:
+            pass
+    if not sim_log_text:
+        sim_log_text = diagnostics or ""
+    dropped_ticks, dropped_s = find_simulator_dropped_ticks(sim_log_text)
+    if dropped_ticks > 0:
+        reasons.append(
+            f"sim_gateway dropped_ticks={dropped_ticks} "
+            f"(dropped_s={dropped_s:.3f}, step > {owner_timeout_ms:.1f} ms)"
+        )
+    if records is None and log_dump and session:
+        try:
+            records = dump_jsonl(log_dump, session)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            records = []
+    if records:
+        reasons.extend(find_node_timer_gaps(records, owner_timeout_ms))
+    return reasons
+
+
+def run_check_with_host_diagnosis(check, log_dump, session, diagnostics,
+                                  records=None,
+                                  owner_timeout_ms=OWNER_TIMEOUT_MS):
+    """Run `check(log_dump, session, diagnostics)`; if it fails and the
+    session logs show a host pause past `owner_timeout_ms`, re-raise the
+    failure prefixed with `[HOST_UNQUALIFIED]`. Quiet-host failures are
+    re-raised untouched so product regressions remain unlabelled."""
+    try:
+        check(log_dump, session, diagnostics)
+    except AssertionError as exc:
+        reasons = host_unqualified_reasons(
+            session, diagnostics, records=records, log_dump=log_dump,
+            owner_timeout_ms=owner_timeout_ms)
+        if reasons:
+            raise AssertionError(
+                f"[HOST_UNQUALIFIED] {'; '.join(reasons)}\n{exc}"
+            ) from exc
+        raise
 
 
 def parse_decoded(row):
@@ -201,7 +327,8 @@ class BenchFaultsTest(unittest.TestCase):
                         (run_info["exit_code"], run_info["exit_signal"]),
                         (0, 0), f"{node['name']}: {run_info}\n{diagnostics}")
 
-                check(log_dump, session, diagnostics)
+                run_check_with_host_diagnosis(
+                    check, log_dump, session, diagnostics)
                 failed = False
             finally:
                 if failed:
@@ -488,20 +615,23 @@ class BenchFaultsTest(unittest.TestCase):
             for t, s in post_statuses:
                 self.assertEqual(
                     s["configured"], "true",
-                    f"lost configured after blackout recovery at {t:.1f} ms")
+                    f"lost configured after blackout recovery at {t:.1f} ms: "
+                    f"{s}")
                 self.assertEqual(
                     s["alert_error_link_lost"], "false",
                     f"alert_error_link_lost stayed set after recovery at "
                     f"{t:.1f} ms: {s}")
                 self.assertEqual(
                     s["alert_error_hardware_fault"], "false",
-                    f"hardware fault after blackout recovery at {t:.1f} ms")
+                    f"hardware fault after blackout recovery at {t:.1f} ms: "
+                    f"{s}")
                 self.assertEqual(
                     s["alert_error_motor_fault"], "false",
-                    f"motor fault after blackout recovery at {t:.1f} ms")
+                    f"motor fault after blackout recovery at {t:.1f} ms: {s}")
                 self.assertEqual(
                     s["alert_warning_owner_timed_out"], "false",
-                    f"owner timeout after blackout recovery at {t:.1f} ms")
+                    f"owner timeout after blackout recovery at {t:.1f} ms: "
+                    f"{s}")
                 self.assertLess(
                     int(s["state_age_us"]), COMMAND_TIMEOUT_US,
                     f"state_age_us stayed stale at {t:.1f} ms: {s}")
@@ -566,6 +696,107 @@ class BenchFaultsTest(unittest.TestCase):
             duration_s=2.2,
             check=verify,
         )
+
+
+class HostQualificationTest(unittest.TestCase):
+    """Unit tests for `[HOST_UNQUALIFIED]` failure tagging (docs/TESTING.md §6.7)."""
+
+    def test_quiet_host_failure_stays_unlabelled(self):
+        quiet_records = [
+            {"kind": "TIMER", "process": "bench_motor",
+             "topic": "bench_motor/tick", "event_ms": 5.0 * i,
+             "now_ms": 5.0 * i + 0.3, "sequence": 1}
+            for i in range(1, 20)
+        ] + [
+            {"kind": "TIMER", "process": "teleop", "topic": "teleop/tick",
+             "event_ms": 20.0 * i, "now_ms": 20.0 * i + 0.4, "sequence": 1}
+            for i in range(1, 6)
+        ] + [
+            # A slow 100 ms periodic timer firing on time is not a host pause.
+            {"kind": "TIMER", "process": "slow", "topic": "slow/tick",
+             "event_ms": 100.0 * i, "now_ms": 100.0 * i + 0.2, "sequence": 1}
+            for i in range(1, 4)
+        ]
+        diagnostics = (
+            "sim_gateway: stepped_s=2.200 dropped_s=0.000 dropped_ticks=0\n"
+        )
+
+        def mutant_check(_log_dump, _session, _diag):
+            raise AssertionError(
+                "held stick drove after the link recovered, before its "
+                "release and re-press"
+            )
+
+        with tempfile.TemporaryDirectory() as session:
+            with open(os.path.join(session, "sim_gateway.log"), "w",
+                      encoding="utf-8") as f:
+                f.write(diagnostics)
+            with self.assertRaises(AssertionError) as ctx:
+                run_check_with_host_diagnosis(
+                    mutant_check, None, session, diagnostics,
+                    records=quiet_records)
+        message = str(ctx.exception)
+        self.assertNotIn("[HOST_UNQUALIFIED]", message)
+        self.assertIn("held stick drove", message)
+
+    def test_simulator_dropped_ticks_labels_failure_host_unqualified(self):
+        diagnostics = (
+            "sim_gateway: stepped_s=1.850 dropped_s=0.344 dropped_ticks=3\n"
+        )
+
+        def failing_check(_log_dump, _session, _diag):
+            raise AssertionError("actuation did not recover cleanly")
+
+        with tempfile.TemporaryDirectory() as session:
+            with open(os.path.join(session, "sim_gateway.log"), "w",
+                      encoding="utf-8") as f:
+                f.write(diagnostics)
+            with self.assertRaises(AssertionError) as ctx:
+                run_check_with_host_diagnosis(
+                    failing_check, None, session, diagnostics, records=[])
+        message = str(ctx.exception)
+        self.assertTrue(message.startswith("[HOST_UNQUALIFIED]"), message)
+        self.assertIn("dropped_ticks=3", message)
+        self.assertIn("actuation did not recover cleanly", message)
+
+    def test_node_timer_gap_labels_failure_host_unqualified(self):
+        # Case A: lateness (now_ms - event_ms) > 50 ms.
+        late_records = [
+            {"kind": "TIMER", "process": "bench_motor",
+             "topic": "bench_motor/tick", "event_ms": 100.0,
+             "now_ms": 100.2, "sequence": 1},
+            {"kind": "TIMER", "process": "bench_motor",
+             "topic": "bench_motor/tick", "event_ms": 105.0,
+             "now_ms": 201.6, "sequence": 20},
+        ]
+        # Case B: 20 ms timer paused 65 ms right after firing (interval 65 ms
+        # > 50 ms even though lateness at the next deadline is 45 ms <= 50 ms).
+        interval_records = [
+            {"kind": "TIMER", "process": "teleop", "topic": "teleop/tick",
+             "event_ms": 100.0, "now_ms": 100.1, "sequence": 1},
+            {"kind": "TIMER", "process": "teleop", "topic": "teleop/tick",
+             "event_ms": 120.0, "now_ms": 165.1, "sequence": 3},
+        ]
+
+        def failing_check(_log_dump, _session, _diag):
+            raise AssertionError("owner timeout after blackout recovery")
+
+        quiet_sim = (
+            "sim_gateway: stepped_s=2.200 dropped_s=0.000 dropped_ticks=0\n"
+        )
+        for label, recs, expected_node in (
+            ("lateness", late_records, "bench_motor"),
+            ("interval", interval_records, "teleop"),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(AssertionError) as ctx:
+                    run_check_with_host_diagnosis(
+                        failing_check, None, None, quiet_sim, records=recs)
+                message = str(ctx.exception)
+                self.assertTrue(
+                    message.startswith("[HOST_UNQUALIFIED]"), message)
+                self.assertIn(expected_node, message)
+                self.assertIn("owner timeout after blackout recovery", message)
 
 
 if __name__ == "__main__":
