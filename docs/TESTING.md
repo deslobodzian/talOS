@@ -578,6 +578,20 @@ the host can run it. It is never noise.
    `tools/check_testing_rules.py` (CI lint job and `tools/prepush.sh` via
    `tools/source_lints.sh`)]**
 
+   Under `./gradlew phoenixTest -Ptsan`, CTRE's prebuilt simulator library
+   (`libCTRE_PhoenixTools_Sim.so`) is not built with ThreadSanitizer, and
+   [`tsan_suppressions.txt`](../controller_processor/rio/tsan_suppressions.txt)
+   suppresses races with a frame in that library without hiding its mutexes
+   (`called_from_lib` breaks its condition-variable waits). ThreadSanitizer
+   still models those simulator mutex locks as happens-before synchronization,
+   so a data race on talOS memory can be hidden whenever both threads pass
+   through a Phoenix simulator call sharing a vendor mutex between the two
+   accesses. A `-Ptsan` test guarding a race beside Phoenix calls must hold
+   the racing accesses concurrent with no intervening Phoenix call (as
+   `PhoenixBackendFoc.ARestoreRunsOnItsWorkerBesideTheLoopsTicks` holds the
+   restore worker before its next Phoenix call) and be verified with a mutant
+   that fails red under `-Ptsan`. **[review]**
+
 ## 9. Lanes and CI
 
 A **lane** is a set of tests run together at one cost. Lanes, by tier:
