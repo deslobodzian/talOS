@@ -805,8 +805,16 @@ InputReplayReport ReplayInputs(SimulatedEventLoop<Recorder>& loop,
               after.receipts.empty()) {
             break;
           }
-          if (msg_index < messages.size() && messages[msg_index].drain == 0 &&
-              messages[msg_index].delivered <= after.instant) {
+          // Skip unsubscribed other-node messages (drain == 0, no channel)
+          // while still stopping before any genuinely fed drain == 0 message.
+          std::size_t scan = msg_index;
+          while (scan < messages.size() && messages[scan].drain == 0 &&
+                 channels[messages[scan].topic] == nullptr &&
+                 messages[scan].delivered <= after.instant) {
+            ++scan;
+          }
+          if (scan < messages.size() && messages[scan].drain == 0 &&
+              messages[scan].delivered <= after.instant) {
             break;
           }
           bool fits = true;
@@ -835,6 +843,7 @@ InputReplayReport ReplayInputs(SimulatedEventLoop<Recorder>& loop,
           }
           if (!fits || !saw_any) break;
           ++consumed;
+          msg_index = scan;
           if (after.instant > loop.monotonic_now()) {
             loop.advance_until(after.instant);
           }
@@ -887,10 +896,14 @@ InputReplayReport ReplayInputs(SimulatedEventLoop<Recorder>& loop,
       const RecordedMessage& message = messages[msg_index];
       if (message.delivered > end) break;
       if (message.drain == 0) {
+        if (channels[message.topic] == nullptr) {
+          ++msg_index;
+          continue;
+        }
         run_drains_before(drains.size() + 1, message.delivered);
         fire(message.delivered, /*inclusive=*/false);
         reach(message.delivered);
-        if (channels[message.topic] != nullptr) publish(message);
+        publish(message);
         after_drain = false;
         ++msg_index;
         continue;

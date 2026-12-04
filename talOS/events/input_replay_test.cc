@@ -5145,6 +5145,39 @@ TEST(InputReplay, EachWatcherOfATopicWatchedTwiceTakesWhatItTookLive) {
     ASSERT_EQ(live.at(1).dropped, 4U);
     EXPECT_EQ(ReplayedOf<TwoPrompts>(dir, 2), live);
   }
+  {
+    // A multi-node session also carries logs of topics the replayed program
+    // does not watch (drain == 0, unsubscribed). Messages logged there between
+    // (or at) the folded drains' instants must neither abort folding nor wake
+    // the capped backlog early.
+    SCOPED_TRACE("multi-node session with unsubscribed topic between drains");
+    WriteLiveLog<TwoPrompts>(dir, two_prompt_rows.front().run);
+    {
+      log::LogWriter other{dir + "/other.tlog", "other", ReadBackLogOptions()};
+      other.start(ManifestOf<SensorWriter>(dir + "/unused.tlog"), kOrigin);
+      const std::array<Duration, 2> times = {1402us, 1404us};
+      for (std::size_t idx = 0; idx < times.size(); ++idx) {
+        const Context tick{.kind = EventKind::TIMER,
+                           .source_id = 1,
+                           .dispatch_index = idx + 1,
+                           .event_time = at(times[idx]),
+                           .now = at(times[idx]),
+                           .sequence = 1};
+        other.dispatch(tick, {});
+        const EventsTest::SensorMessage reading{static_cast<int>(idx) + 1, 1.0F,
+                                                1.0F};
+        other.send(tick, 0, std::as_bytes(std::span{&reading, 1}), 0, idx);
+      }
+      other.finish(Context{.kind = EventKind::EXIT,
+                           .dispatch_index = 3,
+                           .event_time = at(2010us),
+                           .now = at(2010us)});
+      other.flush();
+    }
+    const std::vector<ShapedSeen> live = LiveOf<TwoPrompts>(dir);
+    ASSERT_EQ(live.size(), two_prompt_rows.front().run.size());
+    EXPECT_EQ(ReplayedOf<TwoPrompts>(dir, 2), live);
+  }
   std::filesystem::remove_all(dir);
 }
 
