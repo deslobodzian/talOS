@@ -25,8 +25,8 @@ bazel-bin/talOS/vision/evaluation/recording_eval --frames DIR \
 | `--equidistant K1,K2,K3,K4` | rectify an equidistant (Kalibr `pinhole-equi`) fisheye before detection |
 | `--hfov-deg` | assumed intrinsics: every metric number is then meaningless and the summary says so |
 | `--tag-size-m` | tag edge for `--layout` (default 0.1651) |
-| `--aprilgrid` | a Kalibr aprilgrid as the layout; `--grid-variant 0..7` picks row direction and in-plane tag rotation |
-| `--detect-only` | no layout: every tag36h11 id counts as known; only detection, margin, hamming, id and pixel numbers mean anything |
+| `--aprilgrid` | a Kalibr aprilgrid as the layout (off-field mode: no field-rectangle bounds); `--grid-variant 0..7` picks row direction and in-plane tag rotation |
+| `--detect-only` | no layout (off-field mode): every tag36h11 id counts as known; only detection, margin, hamming, id and pixel numbers mean anything |
 | `--mount X,Y,Z,ROLL,PITCH,YAW` | camera mount (metres, radians, node conventions; positive pitch looks down) |
 | `--floor-prior on\|off` | the solver's floor prior (default on with `--layout`, off for a handheld aprilgrid) |
 | `--decimate`, `--threads`, `--sigma`, `--refine-edges on\|off`, `--hamming`, `--min-margin`, `--pixel-std-px` | detector and solver settings |
@@ -37,6 +37,14 @@ It prints a summary (also `summary.txt` in `--out`) and writes
 `detections.csv` (every decode with its single-tag observation and, where a
 multi-tag pose exists, the angle of each planar-ambiguity branch from it) and
 `frames.csv` (the observation the node would publish per frame).
+
+An estimate counts as published under `AcceptPoseEstimate`
+(`talOS/vision/localization.h`: valid, finite translation and rotation,
+reprojection error within the gate, finite positive standard deviations, and
+inside the field rectangle), matching the camera node and frame replay. With
+`--aprilgrid` or `--detect-only`, where there is no field rectangle, the same
+gate runs in off-field mode without the field-rectangle bounds (reported as
+`field bounds off (off-field)` in the summary).
 
 What it measures, and what each number needs:
 

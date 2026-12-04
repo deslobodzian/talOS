@@ -26,7 +26,8 @@ class FrameRecorder {
     double rejected_hz{1.0};             // 0 records nothing "rejected"
     std::uint64_t max_bytes{268435456};  // 256 MiB per camera
     std::size_t queue_slots{8};
-    CameraContext context;  // camera name, size, intrinsics, mounting, detector
+    CameraContext context;  // camera name, size, intrinsics, mounting,
+                            // detector, solver
     // Test-only: the writer thread calls this after taking each pair off the
     // queue and before writing it, outside the queue lock. `stop_requested`
     // reports, under that lock, whether the destructor or a write failure has

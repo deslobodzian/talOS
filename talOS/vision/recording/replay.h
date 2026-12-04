@@ -45,8 +45,10 @@ struct ReplayStats {
 };
 
 // Re-runs detection + localization over every recorded sidecar in `frames_dir`
-// using `layout` and the sidecar detector settings overridden by `overrides`.
-// Returns false with `error` on a malformed sidecar or unreadable image.
+// using `layout`, the sidecar detector settings overridden by `overrides`, and
+// the sidecar `PoseSolverOptions` (defaulting to `PoseSolverOptions{}` when
+// omitted in legacy sidecars). Returns false with `error` on a malformed
+// sidecar or unreadable image.
 bool ReplayFrames(const std::string& frames_dir,
                   const field_sim::FieldLayoutData& layout,
                   const DetectorOverrides& overrides, ReplayStats* stats,
