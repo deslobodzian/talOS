@@ -6866,10 +6866,10 @@ TEST(Supervision, BridgeProtocolMismatchWarnsOncePerRunAndRewarnsOnRestart) {
   ::remove(crash_run1.c_str());
 }
 
-// Two-phase shutdown (REQ-OPS-06, REQ-OPS-20): stops `hardware_node` first and
+// Two-phase shutdown (REQ-OPS-06): stops `hardware_node` first and
 // waits for it to exit (up to kBridgeStopTimeout before SIGKILLing a hung
 // bridge) before signaling the remaining actuator-owning nodes.
-// REQ-OPS-20, REQ-OPS-06
+// REQ-OPS-06
 TEST(Supervision, ShutdownStopsHardwareNodeBeforeActuatorOwners) {
   // Case 1: hardware_node exits cleanly on kStopSignal; actuator owners
   // (alpha, beta) receive kStopSignal only after hardware_node has exited.
@@ -7071,7 +7071,7 @@ TEST(Supervision, ShutdownStopsHardwareNodeBeforeActuatorOwners) {
   }
 }
 
-// REQ-OPS-20, REQ-OPS-06: two-phase shutdown decouples bridge quiescence
+// REQ-OPS-06: two-phase shutdown decouples bridge quiescence
 // (kBridgeStopTimeout, 500 ms) from `.tlog` flush (kStopTimeout, 2 s):
 // (a) a quiesced bridge stalling past 500 ms and exiting 0 at 800 ms lets
 //     actuator owners stop immediately on kFlagQuiesced without a 500 ms
@@ -7839,7 +7839,7 @@ TEST(Supervision, LockRefreshDoesNotHoldTheStop) {
 // members, the exception would leave RunSession with every member running,
 // and their guardians would kill every group at once as the launcher exits:
 // no bridge-first stop, no final manifest.
-// REQ-OPS-07, REQ-OPS-20
+// REQ-OPS-07, REQ-OPS-06
 TEST(Supervision, AFileThreadTheHostRefusesStartsNoMember) {
   const std::string tag = "file_thread_refused";
   const auto runs = TempPath(tag + "_runs");

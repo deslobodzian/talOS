@@ -2605,7 +2605,7 @@ void Launcher::Supervise(SessionManifest& manifest,
       return;
     }
 
-    // Two-phase shutdown (REQ-OPS-20): stop `hardware_node` first so the
+    // Two-phase shutdown (REQ-OPS-06): stop `hardware_node` first so the
     // bridge sends its shutdown neutral, closes its waits and UDP socket, and
     // stops forwarding before actuator owners exit. Bound quiescence at
     // kBridgeStopTimeout (SIGKILL and wait for reap if hung without quiescing);

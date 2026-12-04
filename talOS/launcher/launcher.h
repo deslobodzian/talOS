@@ -107,7 +107,7 @@ inline constexpr int kStopSignal = SIGINT;
 // How long a stopping session gives `hardware_node` after its kStopSignal to
 // quiesce (exit or set introspect::kFlagQuiesced) before SIGKILLing it and
 // waiting for reap before signaling the remaining members (two-phase shutdown,
-// REQ-OPS-20). A quiesced bridge still flushing its `.tlog` shares
+// REQ-OPS-06). A quiesced bridge still flushing its `.tlog` shares
 // kStopTimeout with the remaining members.
 inline constexpr std::chrono::milliseconds kBridgeStopTimeout{500};
 
@@ -133,7 +133,7 @@ inline constexpr std::chrono::milliseconds kSimScheduleStartPoll{20};
 // wakes immediately if the bridge exits).
 inline constexpr std::chrono::milliseconds kBridgeQuiescePoll{5};
 
-// Two-phase shutdown state inside Launcher::Supervise (REQ-OPS-20).
+// Two-phase shutdown state inside Launcher::Supervise (REQ-OPS-06).
 enum class SupervisionStopPhase { kNone, kBridge, kAllSignaled };
 
 // The timed deadlines a single pass of Launcher::Supervise considers when
