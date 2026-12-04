@@ -709,8 +709,12 @@ py_test(
         "trace.py",
     ],
     legacy_create_init = False,
+    shard_count = 4,
     tags = ["integration"],
-    deps = ["@rules_python//python/runfiles"],
+    deps = [
+        ":sharded_test_loader",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 # tools/check_robot_repository.sh PATH [BAZEL_FLAG...] (tools/prepush.sh,

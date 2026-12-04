@@ -214,7 +214,10 @@ jobs:
 
           echo "==> Test"
           test_rc=0
+          # Cap concurrent test actions to physical cores (nproc / 2 on SMT VMs)
+          # so timed fast/integration tests do not contend across hyperthreads.
           bazel test //... --noshow_progress --test_output=errors \
+            --local_test_jobs="$(( ($(nproc) + 1) / 2 ))" \
             --experimental_inmemory_dotd_files=false '--remote_download_regex=.*\.d$' \
             --test_env=TALOS_REQUIRE_NETNS=1 \
             --test_env=TALOS_REQUIRE_BROWSER=1 \
