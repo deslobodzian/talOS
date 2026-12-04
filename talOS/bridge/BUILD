@@ -214,7 +214,7 @@ cc_test(
     srcs = ["run_timing_test.cc"],
     tags = [
         "exclusive",
-        "integration",
+        "perf",
     ],
     deps = [
         ":node_lib",

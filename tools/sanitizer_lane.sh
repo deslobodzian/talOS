@@ -10,8 +10,8 @@
 # From the workspace that holds this script, whatever the working
 # directory, it runs `bazel test --config=<lane> --test_output=errors //...`
 # with any further flags appended. The config's own --test_tag_filters
-# (talos.bazelrc) leaves out the no_asan / no_tsan targets; the soak is
-# `manual`, so //... never runs it.
+# (talos.bazelrc) leaves out the no_asan / no_tsan and host-timing perf
+# targets; the soak is `manual`, so //... never runs it.
 #
 # Exit: bazel's, or 2 for a usage error.
 set -uo pipefail

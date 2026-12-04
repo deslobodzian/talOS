@@ -159,7 +159,7 @@ cc_test(
     srcs = ["log/log_kill_test.cc"],
     tags = [
         "exclusive",
-        "integration",
+        "perf",
     ],
     deps = [
         ":events_log",

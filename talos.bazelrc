@@ -79,10 +79,10 @@ build:asan --copt=-O1 --cxxopt=-O1
 # MuJoCo's two uninitialised flags and its zero-length memcpy are patched too
 # (third_party/mujoco_*.patch, listed in docs/INSTALL.md; root-only, so a dependent
 # builds MuJoCo unpatched).
-test:asan --test_tag_filters=-no_asan
+test:asan --test_tag_filters=-no_asan,-perf
 build:tsan --copt=-fsanitize=thread --linkopt=-fsanitize=thread
 build:tsan --copt=-fno-omit-frame-pointer --copt=-O1 --cxxopt=-O1
-test:tsan --test_tag_filters=-no_tsan
+test:tsan --test_tag_filters=-no_tsan,-perf
 # AprilTag parent accesses are patched to relaxed atomics; its quad-threshold
 # code remains TSan-instrumented, including parallel row-band clustering.
 # OpenCV's pthread worker activity flag is patched to atomic accesses, and its
@@ -116,8 +116,12 @@ test:heavy --test_tag_filters=heavy
 test:integration --test_tag_filters=integration
 test:e2e --test_tag_filters=e2e
 test:perf --test_tag_filters=perf
-# Every lane but e2e: what hosted macOS runs on each CI run, where the
-# full-graph timed tests cannot hold their bounds.
+# Deterministic CI suites: exclude host-timing `perf` tests (run locally on a
+# quiet workstation/bench via `--config=perf` or `bazel test //...`). macOS CI
+# also skips full-graph real-clock `e2e` targets.
+test:ci --test_tag_filters=-perf
+test:ci_macos --test_tag_filters=-e2e,-perf
+# Every lane but e2e.
 test:no_e2e --test_tag_filters=-e2e
 
 # Fast local iteration: lower C++ optimization (-O1 over default -O3) and run

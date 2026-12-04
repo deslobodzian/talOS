@@ -241,13 +241,13 @@ py_test(
     },
     legacy_create_init = False,
     main = "bench_faults_test.py",
-    # Launches five instrumented processes per session; under macOS TSan on a
-    # 3-vCPU hosted runner start-up overruns the ready wait (TODO.md CI-13).
-    # The Linux plain, ASan and TSan lanes run this test exclusively.
+    # Launches five instrumented processes per session; host-timing sensitive
+    # across the 50 ms owner timeout, so it lives in the local `perf` lane
+    # (and keeps no_macos_sanitizer for macOS TSan nightly runs; TODO.md CI-13).
     tags = [
-        "e2e",
         "exclusive",
         "no_macos_sanitizer",
+        "perf",
     ],
     deps = [
         "//talOS/memory:shm_name",
