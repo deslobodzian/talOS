@@ -684,7 +684,7 @@ export const METRICS = {
 // Glyph widths in px, a model the stylesheet cannot state: an average
 // character of a row's name (14 px, semibold, lowercase and `_`) and of a
 // state word (12 px, bold, upper case). Measured system-ui faces are
-// narrower (QUARANTINED, 11 characters, is about 100 px with its padding),
+// narrower (FAILING, 7 characters, is narrower than its modelled width),
 // so the model errs towards a narrower name.
 export const GLYPH_PX = {name: 8, tag: 8} as const;
 
