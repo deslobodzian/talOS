@@ -55,6 +55,7 @@ int DisabledBridgeSession(const std::string& directory) {
   talos::launcher::SessionManifest manifest;
   manifest.session_id = 43;
   manifest.end_wall_ns = 1;
+  manifest.final_version = true;
   RecordBenchBounds(manifest);
   for (const char* name : {"hardware_node", "motor"}) {
     talos::launcher::NodeProcessInfo node;
@@ -214,6 +215,7 @@ int SlowGatewaySession(const std::string& directory) {
   talos::launcher::SessionManifest manifest;
   manifest.session_id = 44;
   manifest.end_wall_ns = 1;
+  manifest.final_version = true;
   manifest.period_us = 10'000;
   manifest.command_timeout_us = 250'000;
   talos::launcher::NodeProcessInfo node;
@@ -295,6 +297,7 @@ int main(int argc, char** argv) {
   manifest.session_id = 42;
   manifest.config_sha256 = "fixture-sha256";
   manifest.end_wall_ns = 1;
+  manifest.final_version = true;
   if (mode != "unrecorded-bounds") RecordBenchBounds(manifest);
   if (foreign) manifest.hardware_protocol_version.reset();
   talos::launcher::NodeProcessInfo node;

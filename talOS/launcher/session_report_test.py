@@ -1676,6 +1676,54 @@ class SessionReportTest(unittest.TestCase):
                 ["hostile: missing log bad\x00.tlog", "hostile: missing log /"],
             )
 
+    # REQ-OPS-08, REQ-OPS-16: --strict refuses a manifest whose final_version is
+    # false (or non-true) because the end-of-session log summary never finished,
+    # while accepting final_version=true and older manifests omitting the key.
+    def test_strict_refuses_non_final_manifest_and_accepts_legacy_omission(self):
+        def record(process, kind, topic, now, age_ms=0, **extra):
+            return dict(process=process, kind=kind, topic=topic, now_ms=now,
+                        event_ms=now, publish_ms=now - age_ms, decoded="", **extra)
+        lane = record("lift", "MESSAGE", "/lift/target/teleop", 50)
+        lane["decoded"] = "{mode_since_us: 1200, active: true, message: {position_rot: 0.5}}"
+        passing = [
+            record("hardware_node", "SEND", "/hw/state/driver_station", 0, ds_enabled=True),
+            lane,
+            record("lift", "READ", "/lift/target/teleop", 51, 1),
+            *[record("hardware_node", "SEND", "/hw/state", t) for t in range(0, 105, 5)],
+        ]
+        legacy = {"end_wall_ns": 1, "nodes": [], **BENCH_BOUNDS}
+        self.assertEqual(
+            session_report.strict_failures(session_report.analyze(legacy, passing)), [])
+        final_true = {**legacy, "final_version": True}
+        self.assertEqual(
+            session_report.strict_failures(session_report.analyze(final_true, passing)), [])
+
+        final_false = {**legacy, "final_version": False}
+        failures = session_report.strict_failures(session_report.analyze(final_false, passing))
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("final_version = false", failures[0])
+
+        for bad in (None, 0, "true"):
+            with self.subTest(final_version=bad):
+                bad_failures = session_report.strict_failures(
+                    session_report.analyze({**legacy, "final_version": bad}, passing))
+                self.assertEqual(len(bad_failures), 1, bad_failures)
+                self.assertIn("expected true", bad_failures[0])
+
+        with tempfile.TemporaryDirectory() as directory:
+            shutil.copytree(self._default_fixture_dir, directory, dirs_exist_ok=True)
+            manifest_path = pathlib.Path(directory) / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["final_version"] = False
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            result = self.run_in_process("--json", "--strict", directory)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertTrue(
+                any("final_version = false" in i for i in report["session_issues"]),
+                report["session_issues"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
