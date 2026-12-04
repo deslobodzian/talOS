@@ -150,6 +150,14 @@ test('parseManifest reads lock flags and member critical/studio_bridge flags', (
   assert.throws(() => parseManifest(JSON.stringify({
     ...doc, nodes: [{...doc.nodes[0], critical: 'yes'}]
   })));
+
+  // studio_bridge_left_out is parsed when present, undefined when
+  // absent, and refused when not a string.
+  assert.equal(m.studio_bridge_left_out, undefined);
+  const reason = 'no binary at /opt/talos/studio_bridge';
+  const leftOut = parseManifest(JSON.stringify({...doc, studio_bridge_left_out: reason}));
+  assert.equal(leftOut.studio_bridge_left_out, reason);
+  assert.throws(() => parseManifest(JSON.stringify({...doc, studio_bridge_left_out: 42})));
 });
 
 test('parseManifest reads run history and code identity; older manifests lack them', () => {
