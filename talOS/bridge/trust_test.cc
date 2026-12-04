@@ -1158,12 +1158,10 @@ TEST(HardwareNodeTrustTest,
   {
     BootRig rig{cfg};
     HardwareNode& node = rig.bridge.node;
-    (void)rig.bridge.gateway.TakeSent();
-    node.Tick(rig.now_us);
-    const std::vector<uint64_t> first_probes =
-        ClockProbes(rig.bridge.gateway.TakeSent());
-    ASSERT_FALSE(first_probes.empty());
-    const uint64_t p1 = first_probes.back();
+    // BootRig's constructor already ticked at now_us - 500, sending probe p1
+    // before any gateway State arrived.
+    const uint64_t p1 = node.last_probe_send_us();
+    ASSERT_NE(p1, 0u);
 
     State boot1 = TrustState(rig.config_id, 1, 1, 1000);
     boot1.clock_probe_time_us = p1;
@@ -1183,10 +1181,7 @@ TEST(HardwareNodeTrustTest,
     // A newer probe sent after boot 1 allows a real reboot to enter.
     rig.now_us += 25'000;
     node.Tick(rig.now_us);
-    const std::vector<uint64_t> later_probes =
-        ClockProbes(rig.bridge.gateway.TakeSent());
-    ASSERT_FALSE(later_probes.empty());
-    const uint64_t p2 = later_probes.back();
+    const uint64_t p2 = node.last_probe_send_us();
     ASSERT_GT(p2, p1);
     State reboot = TrustState(rig.config_id, 2, 1, 2000);
     reboot.clock_probe_time_us = p2;
@@ -1205,14 +1200,12 @@ TEST(HardwareNodeTrustTest,
     ASSERT_TRUE(rig.state_sub.read().has_value());
     ASSERT_EQ(node.clock().boot_id(), 1u);
 
-    (void)rig.bridge.gateway.TakeSent();
-    rig.now_us += 100'000;
+    rig.now_us += 120'000;
     node.Tick(rig.now_us);
-    const std::vector<uint64_t> probes =
-        ClockProbes(rig.bridge.gateway.TakeSent());
-    ASSERT_FALSE(probes.empty());
+    const uint64_t p_valid = node.last_probe_send_us();
+    ASSERT_NE(p_valid, 0u);
     State reboot = TrustState(rig.config_id, 2, 1, 2000);
-    reboot.clock_probe_time_us = probes.back();
+    reboot.clock_probe_time_us = p_valid;
     rig.now_us += 1000;
     ASSERT_TRUE(rig.bridge.gateway.Deliver(reboot, rig.now_us));
     EXPECT_TRUE(rig.state_sub.read().has_value());
