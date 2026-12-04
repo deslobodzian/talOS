@@ -74,7 +74,7 @@ jobs:
         if-no-files-found: ignore
 
   linux-soak:
-    # Multi-seed Linux soak (CI-3): exercises distinct deterministic fault
+    # Multi-seed Linux soak: exercises distinct deterministic fault
     # orders beyond the single CI seed in continuous-integration.yaml. Runs
     # directly on GCP Spot VMs when GCP_PROJECT_ID is set (hosted fallback
     # otherwise), keeping soak.yaml strictly contents: read for macos-soak.
@@ -181,7 +181,7 @@ jobs:
         if-no-files-found: ignore
 
   macos-soak:
-    # Multi-seed macOS soak (CI-3): exercises distinct deterministic fault
+    # Multi-seed macOS soak: exercises distinct deterministic fault
     # orders on macOS nightly.
     strategy:
       fail-fast: false

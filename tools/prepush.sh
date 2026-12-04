@@ -564,8 +564,8 @@ else
 fi
 # A robot repository that consumes talOS (TALOS_ROBOT_REPOSITORY, its
 # checkout), built and tested against this commit's talOS in a copy of its
-# committed tree; only read there. Until such a repository has CI of its
-# own, this is the only check of it against a talOS change.
+# committed tree; only read there. talOS CI itself does not build external
+# robot repositories, so this checks one locally before pushing a talOS change.
 robot_repository="$(robot_repository_decision)"
 case $? in
   0)

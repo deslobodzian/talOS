@@ -82,4 +82,4 @@ for sa in "$CACHE_SA" "$BUILD_SA"; do
     --member="serviceAccount:$(sa_email "$sa")" --role=roles/logging.logWriter
 done
 
-echo "# Next: scripts/create-bazel-cache-vm.sh, then scripts/setup-gcp-wif.sh"
+echo "# Next: scripts/create-bazel-cache-vm.sh, scripts/setup-gcp-wif.sh, then scripts/build-ci-image.sh"

@@ -9,8 +9,10 @@ Reads the NUL-delimited, rename-expanded diff (`git diff --name-only -z
 Classification semantics:
 1. Fail-closed outer guard (all 6 keys): any non-`pull_request` event (`push`
    to `main`, `workflow_dispatch`, etc.), any pull request whose `base_ref` is
-   not `main`, any empty diff, or any change touching `tools/ci_changes.py` or
-   `.github/workflows/continuous-integration.yaml` emits `true` for every key.
+   not `main`, any empty diff, or any change touching `WORKFLOW_SELF`
+   (`tools/ci_changes.py`, `.github/workflows/continuous-integration.yaml`,
+   `.github/actions/gcp-spot-run/action.yml`, `scripts/gcp-spot-run.sh`, or
+   `scripts/gcp-cicd.env.sh`) emits `true` for every key.
    A failed `git diff` exits 1 without writing `--github-output`. The workflow
    runs `$BASE:tools/ci_changes.py` so a PR cannot weaken the classifier
    judging it; while observing (`CI-20`), a missing or nonzero-exiting base

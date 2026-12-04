@@ -784,7 +784,7 @@ py_test(
     ],
 )
 
-# python3 tools/check_host_includes.py DIR (tools/prepush.sh, after the build)
+# python3 tools/check_host_includes.py DIR (CI's Linux job and tools/prepush.sh, after the build)
 # No compile read a header from the host's include tree but the C library's,
 # the kernel's and the C++ standard library's.
 py_test(
@@ -893,7 +893,7 @@ py_test(
     main = "retry_unacquired_test.py",
 )
 
-# python3 tools/check_runfiles_collisions.py (CI: the Linux job, after the build)
+# python3 tools/check_runfiles_collisions.py (CI: the Linux and macOS jobs, after the build)
 # Fails on empty/real runfiles collisions, generated _main/**/__init__.py, or
 # zero manifests found.
 py_test(

@@ -45,7 +45,6 @@ OFF_GRAPH = (
     (
         'talOS/events/os/epoll_poller.cc',
         'talOS/vision/capture/v4l2_source.cc',
-        'talOS/vision/capture/v4l2_source_test.cc',
     )
     if sys.platform == 'darwin'
     else (
