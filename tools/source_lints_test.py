@@ -42,10 +42,6 @@ CLEAN = {
     "tools/lint_test_time_allowlist.txt": "",
     "tools/check_node_matrix_baseline.txt": "",
     "tools/wire_codecs.txt": "",
-    # One pid-derived shared name, baselined: the testing-rules step's
-    # --base case raises it.
-    "tools/pid_name_baseline.txt": "tools/pid_name_test.py 1\n",
-    "tools/pid_name_test.py": 'import os\na = f"/tmp/a_{os.getpid()}"\n',
     "tools/scaffold_testdata/README.md": "# Scaffold\n",
     "examples/README.md": "# Examples\n",
     "bench/main_processor/configuration/robot.toml":
@@ -230,20 +226,21 @@ class SourceLintsTest(unittest.TestCase):
     def test_failing_commissioning(self):
         self._assert_failing_step("commissioning")
 
-    # Under --base the pid-name baseline only shrinks, so a
-    # commit that adds a hit and raises its line together passes the exact
-    # count alone and fails the testing-rules step only with --base.
-    def test_testing_rules_holds_the_pid_name_baseline_to_its_base(self):
+    # Any pid-derived shared name in a test source fails testing-rules
+    # unconditionally (even without --base and even if a baseline file is
+    # added).
+    def test_testing_rules_refuses_pid_derived_shared_names(self):
         self.commit({
-            "tools/pid_name_baseline.txt": "tools/pid_name_test.py 2\n",
+            "tools/pid_name_baseline.txt": "tools/pid_name_test.py 1\n",
             "tools/pid_name_test.py":
-                'import os\na = f"/tmp/a_{os.getpid()}"\n'
-                'b = f"/tmp/b_{os.getpid()}"\n'})
+                'import os\na = f"/tmp/a_{os.getpid()}"\n'})
         code, status, out = self.lints()
-        self.assertEqual(status.get("testing-rules"), "ok", out)
+        self.assertRegex(status.get("testing-rules", ""), r"^FAILED\b", out)
+        self.assertIn("tools/pid_name_test.py:2:", out)
+        self.assertEqual(code, 1, out)
         code, status, out = self.lints("--base", self.base)
         self.assertRegex(status.get("testing-rules", ""), r"^FAILED\b", out)
-        self.assertIn("tools/pid_name_test.py 2`, 1 at the base", out)
+        self.assertIn("tools/pid_name_test.py:2:", out)
         self.assertEqual(
             {s: v for s, v in status.items() if s != "testing-rules"},
             {s: "ok" for s in STEPS if s != "testing-rules"}, out)
