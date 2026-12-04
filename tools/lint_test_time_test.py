@@ -2,6 +2,8 @@
 
 import io
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -1340,6 +1342,188 @@ class LintTestTimeTest(unittest.TestCase):
             ),
         })
         self.assertEqual(failures, 0, out)
+
+    # AGENTS.md "Verification practice" 4: under --base, tools/lint_test_time_frozen.txt
+    # is held against its counts at the merge base so a single commit cannot
+    # grow both the allowlist's baseline: count and the frozen count together.
+    def test_the_frozen_baseline_never_grows_past_its_base(self):
+        path = "talOS/launcher/launcher_test.cc"
+        other = "talOS/launcher/other_test.cc"
+        renamed = "talOS/launcher/renamed_test.cc"
+        base_frozen = {(path, "sleep"): 2}
+        for name, current, renames, expected in (
+                ("unchanged", {(path, "sleep"): 2}, {}, 0),
+                ("lowered", {(path, "sleep"): 1}, {}, 0),
+                ("deleted", {}, {}, 0),
+                ("renamed same count", {(renamed, "sleep"): 2},
+                 {renamed: path}, 0),
+                ("renamed lowered", {(renamed, "sleep"): 1},
+                 {renamed: path}, 0),
+                ("raised count", {(path, "sleep"): 3}, {}, 1),
+                ("added key", {(path, "sleep"): 2, (other, "sleep"): 1},
+                 {}, 1),
+                ("added kind", {(path, "sleep"): 2, (path, "clock"): 1},
+                 {}, 1),
+                ("introduced against empty base", {(path, "sleep"): 1},
+                 {}, 1),
+                ("renamed raised count", {(renamed, "sleep"): 3},
+                 {renamed: path}, 1),
+                ("renamed keeps old key too",
+                 {(path, "sleep"): 1, (renamed, "sleep"): 1},
+                 {renamed: path}, 1),
+                ("copy not rename", {(other, "sleep"): 1}, {}, 1)):
+            with self.subTest(name):
+                base = ({} if name == "introduced against empty base"
+                        else base_frozen)
+                problems = lint_test_time.frozen_growth(
+                    current, base, renames)
+                self.assertEqual(len(problems), expected, problems)
+
+        # Through lint(): growing both allowlist and frozen in one change
+        # passes without base and fails with base.
+        files = {
+            path: SLEEP * 3,
+            lint_test_time.FROZEN: f"{path} sleep 3\n",
+        }
+        allowlist = f"{path} sleep 3 baseline: observed\n"
+        out_no_base = io.StringIO()
+        self.assertEqual(
+            lint_test_time.lint(sorted(files), files.get, allowlist,
+                                out=out_no_base), 0, out_no_base.getvalue())
+        self.assertIn("no --base", out_no_base.getvalue())
+        out_base = io.StringIO()
+        self.assertEqual(
+            lint_test_time.lint(sorted(files), files.get, allowlist,
+                                out=out_base, base=(base_frozen, {})),
+            1, out_base.getvalue())
+        self.assertIn("above 2 at the base", out_base.getvalue())
+
+    # AGENTS.md "Verification practice" 4: end-to-end --base in git catches
+    # raising both allowlist and frozen counts in one commit, introducing a
+    # frozen entry where the merge base had none, merge commits, and fails
+    # closed on bad arguments, unknown revisions, or symlinked frozen files;
+    # --root checks a repository outside cwd.
+    def test_cli_base_and_root_hold_frozen_baseline_to_merge_base(self):
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "lint_test_time.py")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "repo")
+            path = "talOS/launcher/launcher_test.cc"
+            renamed = "talOS/launcher/moved_test.cc"
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", *args], cwd=repo, env=env, check=True,
+                    capture_output=True, text=True).stdout.strip()
+
+            def put(rel, text):
+                full = os.path.join(repo, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as f:
+                    f.write(text)
+
+            def run(*args, cwd=repo):
+                proc = subprocess.run([sys.executable, script, *args],
+                                      cwd=cwd, env=env, capture_output=True,
+                                      text=True)
+                return proc.returncode, proc.stdout + proc.stderr
+
+            os.makedirs(repo)
+            git("init", "-q", "--template=", "-b", "main")
+            put(lint_test_time.ALLOWLIST, "")
+            put(path, "int ok = 0;\n")
+            git("add", ".")
+            git("commit", "-qm", "no frozen file yet")
+            empty_base = git("rev-parse", "HEAD")
+
+            # Introducing a baseline+frozen entry in one commit passes without
+            # --base and fails under --base against a base without the file.
+            put(path, SLEEP * 2)
+            put(lint_test_time.ALLOWLIST,
+                f"{path} sleep 2 baseline: observed\n")
+            put(lint_test_time.FROZEN, f"{path} sleep 2\n")
+            git("add", ".")
+            git("commit", "-qm", "introduce frozen baseline")
+            code, out = run()
+            self.assertEqual(code, 0, out)
+            code, out = run("--base", empty_base)
+            self.assertEqual(code, 1, out)
+            self.assertIn("not in the frozen list at the base", out)
+
+            with_frozen = git("rev-parse", "HEAD")
+
+            # Raising the frozen count alongside allowlist fails under --base,
+            # including through --root from outside the repo.
+            put(path, SLEEP * 3)
+            put(lint_test_time.ALLOWLIST,
+                f"{path} sleep 3 baseline: observed\n")
+            put(lint_test_time.FROZEN, f"{path} sleep 3\n")
+            git("add", ".")
+            git("commit", "-qm", "raise frozen count")
+            code, out = run("--base", with_frozen)
+            self.assertEqual(code, 1, out)
+            self.assertIn("above 2 at the base", out)
+            code, out = run("--root", repo, "--base", with_frozen, cwd=tmp)
+            self.assertEqual(code, 1, out)
+            self.assertIn("above 2 at the base", out)
+
+            # A merge commit bringing in a branch that raised frozen still
+            # fails against main.
+            git("checkout", "-q", "-b", "feature", "HEAD")
+            git("checkout", "-q", "main")
+            git("reset", "--hard", "-q", with_frozen)
+            put("docs/note.md", "main moves on\n")
+            git("add", ".")
+            git("commit", "-qm", "main unrelated")
+            git("checkout", "-q", "feature")
+            git("merge", "-q", "--no-ff", "-m", "merge main", "main")
+            code, out = run("--base", "main")
+            self.assertEqual(code, 1, out)
+            self.assertIn("above 2 at the base", out)
+
+            # Renaming the file and lowering the count passes under --base.
+            git("checkout", "-q", "main")
+            git("mv", path, renamed)
+            put(renamed, SLEEP)
+            put(lint_test_time.ALLOWLIST,
+                f"{renamed} sleep 1 baseline: observed\n")
+            put(lint_test_time.FROZEN, f"{renamed} sleep 1\n")
+            git("add", ".")
+            git("commit", "-qm", "rename and shrink")
+            code, out = run("--base", with_frozen)
+            self.assertEqual(code, 0, out)
+            code, out = run("--root", repo, "--base", with_frozen, cwd=tmp)
+            self.assertEqual(code, 0, out)
+
+            # Symlinked frozen file fails closed.
+            os.unlink(os.path.join(repo, lint_test_time.FROZEN))
+            os.symlink(lint_test_time.ALLOWLIST,
+                       os.path.join(repo, lint_test_time.FROZEN))
+            code, out = run("--base", with_frozen)
+            self.assertEqual(code, 2, out)
+            git("checkout", "-q", "--", lint_test_time.FROZEN)
+
+            # Bad arguments, missing --root dir, and unknown --base fail closed.
+            for bad in (["--base"], ["--base", ""], ["--root", "/no/such/dir"],
+                        ["--unknown"], ["--base", "no-such-rev"]):
+                with self.subTest(bad=bad):
+                    code, out = run(*bad)
+                    self.assertNotEqual(code, 0, out)
+
+    # Standalone robot repositories hold main_processor/configuration/robot.toml
+    # at repo root; node packages under main_processor/ are still scanned.
+    def test_standalone_root_robot_config_scans_main_processor_nodes(self):
+        failures, out = lint({
+            "main_processor/configuration/robot.toml": "[robot]\n",
+            "main_processor/arm/BUILD": NODE_BUILD,
+            "main_processor/arm/arm.cc": "std::cout << 1;\n",
+        })
+        self.assertEqual(failures, 1, out)
+        self.assertIn("main_processor/arm/arm.cc:1: io", out)
 
 
 if __name__ == "__main__":

@@ -6,5 +6,8 @@
 # raising a count here loosens the judge (practice 4). The lint fails a
 # baseline line whose count differs from its line here and a line here with
 # no baseline line, so a baseline line that shrinks or goes takes its line
-# here with it, and cannot later grow back. A tree with no such file (a
-# fixture, another repository) has no baseline.
+# here with it, and cannot later grow back. Under `--base REV` (CI and
+# prepush), each entry is also held to its count at the merge base (a base
+# without this file holds none), so one commit cannot raise both files
+# together. A tree with no such file (a fixture, another repository) has
+# no baseline.

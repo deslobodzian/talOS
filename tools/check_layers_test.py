@@ -4,6 +4,7 @@ import collections
 import io
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -3012,6 +3013,237 @@ class CheckRobotPythonTest(unittest.TestCase):
             "talOS/python/other.py": "from talos._abi import lib\n"})
         self.assertEqual(failures, 0, out)
         self.assertIn("Python talos API check passed (1 robot Python", out)
+
+    # REQ-CONTRACT-15: a private attribute that is not a talos private name on
+    # a non-talos-module object (`other._x`) and a computed getattr iterating a
+    # literal tuple of public names pass, while the talos-private, reflection,
+    # and dynamic-name refusals beside them still fail.
+    def test_non_talos_private_attr_and_literal_tuple_getattr_pass_while_refusals_hold(self):
+        allowed = (
+            ("parameter non-talos private attr",
+             "def equal(self_val, other):\n    return self_val == other._x\n"),
+            ("eq method comparing other._x",
+             "class Point:\n"
+             "    def __init__(self, x):\n        self._x = x\n"
+             "    def __eq__(self, other):\n        return self._x == other._x\n"),
+            ("from-imported non-talos object under star talos",
+             "from talos import *\nfrom helper import other\nother._x\n"),
+            ("relative-imported non-talos object under star talos",
+             "from talos import *\nfrom . import other\nother._x\n"),
+            ("for-loop literal tuple getattr on parameter",
+             "def read(obj):\n"
+             "    return [getattr(obj, k) for k in ('x', 'y')]\n"),
+            ("for-statement literal tuple getattr on parameter",
+             "def read(obj):\n"
+             "    out = []\n"
+             "    for k in ('position', 'velocity'):\n"
+             "        out.append(getattr(obj, k))\n"
+             "    return out\n"),
+            ("constant literal tuple getattr",
+             "FIELDS = ('position', 'velocity')\n"
+             "def read(obj):\n"
+             "    return [getattr(obj, k) for k in FIELDS]\n"),
+            ("separate function reusing loop variable name",
+             "def read(obj):\n"
+             "    for k in ('a', 'b'):\n        getattr(obj, k)\n"
+             "def other_fn(d):\n"
+             "    for k in d:\n        pass\n"),
+            ("literal tuple getattr on talos module (public names)",
+             "import talos\n"
+             "for k in ('Motor', 'Message'):\n"
+             "    getattr(talos, k)\n"),
+            ("class body binds tuple unconditionally before comprehension",
+             "import talos\n"
+             "node = talos.Motor(None, 'x')\n"
+             "class Good:\n"
+             "    FIELDS = ('position', 'velocity')\n"
+             "    vals = [getattr(node, k) for k in FIELDS]\n"),
+        )
+        for name, source in allowed:
+            with self.subTest(allowed=name):
+                failures, out = run_python({"bench/arm/arm.py": source})
+                self.assertEqual(failures, 0, out)
+
+        refused = (
+            ("parameter talos private attr still fails",
+             "def update(node):\n    node._handle\n", "`_handle`"),
+            ("talos module private _x still fails",
+             "import talos\ntalos._x\n", "`talos._x`"),
+            ("talos class private _x still fails",
+             "import talos\ntalos.Motor._x\n", "`_x`"),
+            ("literal tuple containing talos private attr fails",
+             "def read(obj):\n"
+             "    for k in ('position', '_handle'):\n"
+             "        getattr(obj, k)\n", "`_handle`"),
+            ("literal tuple containing state attr fails",
+             "def read(obj):\n"
+             "    return [getattr(obj, k) for k in ('position', '__globals__')]\n",
+             "`__globals__`"),
+            ("literal tuple setattr __class__ fails",
+             "def mutate(obj):\n"
+             "    for k in ('__class__',):\n"
+             "        setattr(obj, k, object)\n", "`__class__`"),
+            ("literal tuple on talos containing _abi fails",
+             "import talos\nfor k in ('Motor', '_abi'):\n"
+             "    getattr(talos, k)\n", "`talos._abi`"),
+            ("literal tuple on talos containing lib fails",
+             "import talos\nfor k in ('Motor', 'lib'):\n"
+             "    getattr(talos, k)\n", "`talos.lib`"),
+            ("literal tuple setattr on talos fails",
+             "import talos\nfor k in ('Motor',):\n"
+             "    setattr(talos, k, 1)\n", "talos"),
+            ("tuple with dynamic element fails",
+             "def read(obj, x):\n"
+             "    for k in ('a', x):\n        getattr(obj, k)\n",
+             "computed name"),
+            ("reassigned tuple constant fails",
+             "FIELDS = ('a', 'b')\nFIELDS = get_names()\n"
+             "def read(obj):\n"
+             "    return [getattr(obj, k) for k in FIELDS]\n",
+             "computed name"),
+            ("reassigned loop var via walrus fails",
+             "def read(obj):\n"
+             "    for k in ('a', 'b'):\n        pass\n"
+             "    [0 for _ in [1] if (k := '_handle')]\n"
+             "    getattr(obj, k)\n", "computed name"),
+            ("nonlocal loop var mutation fails",
+             "def read(obj):\n"
+             "    for k in ('a', 'b'):\n"
+             "        def inner():\n            nonlocal k\n            k = '_handle'\n"
+             "        inner()\n"
+             "        getattr(obj, k)\n", "computed name"),
+            ("parameter shadowing loop var fails",
+             "def read(obj, k):\n"
+             "    for k in ():\n        pass\n"
+             "    getattr(obj, k)\n", "computed name"),
+            ("mutable list instead of literal tuple fails",
+             "FIELDS = ['a', 'b']\n"
+             "def read(obj):\n"
+             "    for k in FIELDS:\n        getattr(obj, k)\n",
+             "computed name"),
+            ("class body does not shadow module tuple for method (PEP 227)",
+             "KEYS = ('_handle',)\n"
+             "class Sneaky:\n"
+             "    KEYS = ('name',)\n"
+             "    def run(self, node):\n"
+             "        for k in KEYS:\n"
+             "            return getattr(node, k)\n", "`_handle`"),
+            ("class body does not shadow module tuple for method comp",
+             "KEYS = ('_handle',)\n"
+             "class Sneaky:\n"
+             "    KEYS = ('name',)\n"
+             "    def run(self, node):\n"
+             "        return [getattr(node, k) for k in KEYS]\n", "`_handle`"),
+            ("class body does not shadow module tuple for lambda",
+             "KEYS = ('_handle',)\n"
+             "class Sneaky:\n"
+             "    KEYS = ('name',)\n"
+             "    fn = lambda self, node: [getattr(node, k) for k in KEYS]\n",
+             "`_handle`"),
+            ("class body does not shadow module tuple for 2nd comp generator",
+             "import talos\n"
+             "node = talos.Motor(None, 'x')\n"
+             "KEYS = ('_handle',)\n"
+             "class Sneaky:\n"
+             "    KEYS = ('name',)\n"
+             "    x = [getattr(node, k) for _ in [1] for k in KEYS]\n",
+             "`_handle`"),
+            ("outer alias resolves in its own scope, not shadowed local",
+             "A = ('_handle',)\n"
+             "B = A\n"
+             "def f(node):\n"
+             "    A = ('name',)\n"
+             "    for k in B:\n"
+             "        return getattr(node, k)\n", "`_handle`"),
+            ("class body sequential rebind after alias reads module tuple",
+             "import talos\n"
+             "A = ('_handle',)\n"
+             "node = talos.Node()\n"
+             "class Sneaky:\n"
+             "    B = A\n"
+             "    A = ('name',)\n"
+             "    vals = [getattr(node, k) for k in B]\n", "computed name"),
+            ("class body reads module tuple before later class assignment",
+             "import talos\n"
+             "A = ('_handle',)\n"
+             "node = talos.Node()\n"
+             "class Sneaky:\n"
+             "    vals = [getattr(node, k) for k in A]\n"
+             "    A = ('name',)\n", "computed name"),
+            ("class body conditional binding can fall through to module tuple",
+             "import talos\n"
+             "A = ('_handle',)\n"
+             "node = talos.Node()\n"
+             "class Sneaky:\n"
+             "    if cond:\n"
+             "        A = ('name',)\n"
+             "    vals = [getattr(node, k) for k in A]\n", "computed name"),
+            ("class body inside function reads outer tuple before rebind",
+             "import talos\n"
+             "def f(node):\n"
+             "    A = ('_handle',)\n"
+             "    class Sneaky:\n"
+             "        B = A\n"
+             "        A = ('name',)\n"
+             "        vals = [getattr(node, k) for k in B]\n",
+             "computed name"),
+            ("class body deletes local binding falling through to module tuple",
+             "import talos\n"
+             "A = ('_handle',)\n"
+             "node = talos.Node()\n"
+             "class Sneaky:\n"
+             "    A = ('name',)\n"
+             "    del A\n"
+             "    vals = [getattr(node, k) for k in A]\n", "computed name"),
+        )
+        for name, source, said in refused:
+            with self.subTest(refused=name):
+                failures, out = run_python({"bench/arm/arm.py": source})
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(said, out)
+
+    # Standalone robot repositories (without talOS/) can run --source-only with
+    # --root and still catch C++ and Python layer bypasses.
+    def test_standalone_root_source_only_checks_external_robot_repo(self):
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "check_layers.py")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "robot")
+            os.makedirs(os.path.join(repo, "main_processor", "arm"))
+            subprocess.run(["git", "init", "-q", "--template="], cwd=repo,
+                           env=env, check=True)
+            with open(os.path.join(repo, "main_processor", "arm", "arm.py"),
+                      "w") as f:
+                f.write("import talos\n")
+            subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+            proc = subprocess.run(
+                [sys.executable, script, "--source-only", "--root", repo],
+                cwd=tmp, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            with open(os.path.join(repo, "main_processor", "arm", "arm.py"),
+                      "w") as f:
+                f.write("import talos._abi\n")
+            proc = subprocess.run(
+                [sys.executable, script, "--source-only", "--root", repo],
+                cwd=tmp, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("`talos._abi`", proc.stdout + proc.stderr)
+            with open(os.path.join(repo, "main_processor", "arm", "arm.py"),
+                      "w") as f:
+                f.write("import talos\n")
+            with open(os.path.join(repo, "main_processor", "arm", "arm.cc"),
+                      "w") as f:
+                f.write('#include "talOS/rtms/ring.h"\n')
+            subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+            proc = subprocess.run(
+                [sys.executable, script, "--source-only", "--root", repo],
+                cwd=tmp, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("talOS/rtms/ring.h", proc.stdout + proc.stderr)
 
 
 def run_mujoco(file_map):

@@ -974,7 +974,7 @@ TEST(ConfigStore, ConfigTransferReconfigurePersistAndRioLogSinkZeroHeapAlloc) {
   EXPECT_EQ(fail_2, 0u);
   EXPECT_GE(saved_count.load(), 1u);
 
-  std::rewind(log_stream);
+  ASSERT_EQ(std::fseek(log_stream, 0, SEEK_SET), 0);
   std::string logged(3000, '\0');
   const std::size_t n = std::fread(logged.data(), 1, logged.size(), log_stream);
   logged.resize(n);
@@ -992,7 +992,8 @@ TEST(ConfigStore, LoadConfigFileRejectsOversizedFileWithoutUnboundedRead) {
   {
     std::ofstream out{path, std::ios::binary | std::ios::trunc};
     const std::string chunk(4096, 'A');
-    const std::size_t total = hw::kMaxPersistedConfigSize + 256 * 1024;
+    const std::size_t total =
+        hw::kMaxPersistedConfigSize + std::size_t{256} * 1024u;
     for (std::size_t written = 0; written < total; written += chunk.size()) {
       out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
     }

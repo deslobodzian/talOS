@@ -46,7 +46,6 @@ def run_pid_ports(file_map):
 
 
 class PerfHostQualificationTest(unittest.TestCase):
-    # REQ-RT-07
     def test_compliant_cpp_perf_target_passes(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -69,7 +68,6 @@ cc_test(
         self.assertEqual(problems, [])
         self.assertEqual(stats["perf"], 1)
 
-    # REQ-RT-07
     def test_perf_target_inside_talos_process_accepts_relative_dep(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -86,7 +84,6 @@ cc_test(
         self.assertEqual(problems, [])
         self.assertEqual(stats["perf"], 1)
 
-    # REQ-RT-07
     def test_perf_target_missing_host_qualification_dep_fails(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -107,7 +104,6 @@ cc_test(
         self.assertIn("//talOS/process:host_qualification", problems[0])
         self.assertIn("//pkg:missing_dep_perf_test", problems[0])
 
-    # REQ-RT-07
     def test_perf_target_select_dep_only_in_one_branch_fails_closed(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -127,7 +123,6 @@ cc_test(
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("//talOS/process:host_qualification", problems[0])
 
-    # REQ-RT-07
     def test_perf_target_select_dep_in_every_branch_or_concat_passes(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -156,7 +151,6 @@ cc_test(
         self.assertEqual(problems, [])
         self.assertEqual(stats["perf"], 2)
 
-    # REQ-RT-07
     def test_perf_tag_hidden_in_select_or_variable_still_checked(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -179,7 +173,6 @@ cc_test(
         self.assertTrue(any("StallMeter" in p for p in problems), problems)
         self.assertTrue(any("[HOST_UNQUALIFIED]" in p for p in problems), problems)
 
-    # REQ-RT-07
     def test_perf_comments_and_strings_cannot_spoof_stall_meter_or_marker(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -202,7 +195,6 @@ int main() { return 0; }
         self.assertTrue(any("[HOST_UNQUALIFIED]" in p for p in problems), problems)
         self.assertTrue(any('"host_unqualified"' in p for p in problems), problems)
 
-    # REQ-RT-07
     def test_non_perf_targets_not_flagged(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -331,7 +323,6 @@ py_test(
         self.assertEqual(len(problems), 2, problems)
         self.assertTrue(all("sim_check.py" in p for p in problems), problems)
 
-    # REQ-RT-07
     def test_perf_tag_added_via_aug_assign_caught(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -352,7 +343,6 @@ cc_test(
         self.assertTrue(any("StallMeter" in p for p in problems), problems)
         self.assertTrue(any("[HOST_UNQUALIFIED]" in p for p in problems), problems)
 
-    # REQ-RT-07
     def test_perf_tag_cleared_after_call_still_checked_in_statement_order(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -373,7 +363,6 @@ LANE_TAGS = []
         self.assertTrue(any("StallMeter" in p for p in problems), problems)
         self.assertTrue(any("[HOST_UNQUALIFIED]" in p for p in problems), problems)
 
-    # REQ-RT-07
     def test_aug_assign_with_non_literal_rhs_fails_closed(self):
         problems, _ = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,
@@ -392,7 +381,6 @@ cc_test(
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("statically resolvable", problems[0])
 
-    # REQ-RT-07
     def test_cpp14_digit_separators_do_not_corrupt_strip_cpp(self):
         # Digit separator before StallMeter must not start a fake char literal.
         code_with_sep = "if (dt > 1'000) { StallMeter m; }\n"
@@ -465,7 +453,6 @@ py_test(
         self.assertTrue(any("cannot parse BUILD file" in p for p in problems))
         self.assertTrue(any("statically resolvable" in p for p in problems))
 
-    # REQ-RT-07
     def test_aliased_test_rules_and_sim_test_tags_fail_closed(self):
         problems, stats = run_check({
             "talOS/build/sim_check.py": VALID_SIM_CHECK,

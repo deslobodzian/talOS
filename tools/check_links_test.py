@@ -1,6 +1,10 @@
 """Unit tests for tools/check_links.py on in-memory files."""
 
 import io
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from tools import check_links
@@ -115,6 +119,48 @@ class CheckLinksTest(unittest.TestCase):
         })
         self.assertEqual(broken, 1, out)
         self.assertIn("missing.md", out)
+
+    def test_targets_and_root_flag_check_repo_outside_cwd(self):
+        # Links into a wider target set (such as a tracked submodule) resolve
+        # while only the outer repository's own markdown files are checked.
+        files = {"README.md": "[guide](sub/GUIDE.md#notes)\n"}
+        all_files = {**files, "sub/GUIDE.md": GUIDE,
+                     "sub/BROKEN.md": "[bad](nowhere.md)\n"}
+        out = io.StringIO()
+        broken = check_links.check(
+            sorted(files), all_files.__getitem__, out=out,
+            targets=sorted(all_files))
+        self.assertEqual(broken, 0, out.getvalue())
+
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "check_links.py")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "repo")
+            os.makedirs(repo)
+            subprocess.run(["git", "init", "-q", "--template="], cwd=repo,
+                           env=env, check=True)
+            with open(os.path.join(repo, "README.md"), "w") as f:
+                f.write("# Root\n[ok](#root)\n")
+            subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+            proc = subprocess.run([sys.executable, script, "--root", repo],
+                                  cwd=tmp, env=env, capture_output=True,
+                                  text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            with open(os.path.join(repo, "README.md"), "w") as f:
+                f.write("[bad](missing.md)\n")
+            proc = subprocess.run([sys.executable, script, "--root", repo],
+                                  cwd=tmp, env=env, capture_output=True,
+                                  text=True)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            proc = subprocess.run([sys.executable, script, "--root",
+                                   os.path.join(tmp, "nope")],
+                                  cwd=tmp, env=env, capture_output=True,
+                                  text=True)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":
