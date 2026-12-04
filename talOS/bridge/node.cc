@@ -1030,7 +1030,11 @@ void HardwareNode::HandleGatewayFrame(const protocol::DecodedFrame& frame,
       // The boot that was waiting for an answer (if this is not it, its next
       // unanswered State starts a new episode).
       unanswered_boot_receipt_us_.reset();
-      entering_probe_us_ = last_boot_id_ != 0 ? state.clock_probe_time_us : 0;
+      entering_probe_us_ =
+          (last_boot_id_ != 0 ||
+           AnswersRecentProbe(state.clock_probe_time_us, now_us))
+              ? state.clock_probe_time_us
+              : 0;
       ReportGatewayBuild(state);
     }
     // Configured means the current gateway boot acknowledged our config.

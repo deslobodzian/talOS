@@ -1146,6 +1146,80 @@ TEST(HardwareNodeTrustTest,
   EXPECT_EQ(node.clock().boot_id(), 6u);
 }
 
+// Even for the very first boot a bridge enters (last_boot_id_ == 0), if that
+// boot's first accepted State echoed one of this bridge's recent probes p1,
+// an unseen boot replaying p1 cannot retire it; only a newer probe p2 can.
+// Conversely, an unvalidated/bogus echo on boot 1's first State (which does
+// not match any recent probe) must not lock out future reboots.
+// REQ-SAFE-11
+TEST(HardwareNodeTrustTest,
+     FirstBootEchoingRecentProbeCannotBeRetiredByReplayingIt) {
+  auto cfg = config::ParseRobotConfigString(kTrustToml);
+  {
+    BootRig rig{cfg};
+    HardwareNode& node = rig.bridge.node;
+    (void)rig.bridge.gateway.TakeSent();
+    node.Tick(rig.now_us);
+    const std::vector<uint64_t> first_probes =
+        ClockProbes(rig.bridge.gateway.TakeSent());
+    ASSERT_FALSE(first_probes.empty());
+    const uint64_t p1 = first_probes.back();
+
+    State boot1 = TrustState(rig.config_id, 1, 1, 1000);
+    boot1.clock_probe_time_us = p1;
+    rig.now_us += 1000;
+    ASSERT_TRUE(rig.bridge.gateway.Deliver(boot1, rig.now_us));
+    ASSERT_TRUE(rig.state_sub.read().has_value());
+    ASSERT_EQ(node.clock().boot_id(), 1u);
+
+    // Replaying p1 under an unseen boot_id must be rejected.
+    State stray = TrustState(rig.config_id, 2, 1, 1000);
+    stray.clock_probe_time_us = p1;
+    rig.now_us += 1000;
+    ASSERT_TRUE(rig.bridge.gateway.Deliver(stray, rig.now_us));
+    EXPECT_FALSE(rig.state_sub.read().has_value());
+    EXPECT_EQ(node.clock().boot_id(), 1u);
+
+    // A newer probe sent after boot 1 allows a real reboot to enter.
+    rig.now_us += 25'000;
+    node.Tick(rig.now_us);
+    const std::vector<uint64_t> later_probes =
+        ClockProbes(rig.bridge.gateway.TakeSent());
+    ASSERT_FALSE(later_probes.empty());
+    const uint64_t p2 = later_probes.back();
+    ASSERT_GT(p2, p1);
+    State reboot = TrustState(rig.config_id, 2, 1, 2000);
+    reboot.clock_probe_time_us = p2;
+    rig.now_us += 1000;
+    ASSERT_TRUE(rig.bridge.gateway.Deliver(reboot, rig.now_us));
+    EXPECT_TRUE(rig.state_sub.read().has_value());
+    EXPECT_EQ(node.clock().boot_id(), 2u);
+  }
+  {
+    BootRig rig{cfg};
+    HardwareNode& node = rig.bridge.node;
+    State bogus_boot1 = TrustState(rig.config_id, 1, 1, 1000);
+    bogus_boot1.clock_probe_time_us = UINT64_MAX;
+    rig.now_us += 1000;
+    ASSERT_TRUE(rig.bridge.gateway.Deliver(bogus_boot1, rig.now_us));
+    ASSERT_TRUE(rig.state_sub.read().has_value());
+    ASSERT_EQ(node.clock().boot_id(), 1u);
+
+    (void)rig.bridge.gateway.TakeSent();
+    rig.now_us += 100'000;
+    node.Tick(rig.now_us);
+    const std::vector<uint64_t> probes =
+        ClockProbes(rig.bridge.gateway.TakeSent());
+    ASSERT_FALSE(probes.empty());
+    State reboot = TrustState(rig.config_id, 2, 1, 2000);
+    reboot.clock_probe_time_us = probes.back();
+    rig.now_us += 1000;
+    ASSERT_TRUE(rig.bridge.gateway.Deliver(reboot, rig.now_us));
+    EXPECT_TRUE(rig.state_sub.read().has_value());
+    EXPECT_EQ(node.clock().boot_id(), 2u);
+  }
+}
+
 // Probes lost on their way to the gateway while its States still arrive
 // (loss in one direction only): a rebooted gateway, which has received no
 // probe, answers none, so its boot is not entered and nothing of it is
