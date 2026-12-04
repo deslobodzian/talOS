@@ -15,10 +15,14 @@ check-run annotations via `gh api` and reruns failed/cancelled jobs
 1. `1 <= attempt < max_attempts` (default 3, capping auto-retries at 2);
 2. the run is still completed at `run_attempt == attempt` (so re-running an
    older retry workflow event cannot bypass the attempt cap);
-3. the run is still the newest run for its workflow, event, and branch/PR (so
-   a rerun cannot re-enter the concurrency group and cancel or displace a newer
-   commit's run; a ~1 s TOCTOU window remains between the freshness query and
-   `gh run rerun`);
+3. the run is still the newest run for its concurrency group: for `push` runs
+   on `main` (where `Continuous Integration` gives each `head_sha` its own
+   concurrency group and never cancels in-progress runs), the newest run for
+   its workflow, event, `main`, and `head_sha`, so earlier `main` commits can
+   still retry safely; for pull requests and non-`main` branches/events, the
+   newest run for its workflow, event, and branch/PR (so a rerun cannot
+   re-enter the concurrency group and cancel or displace a newer commit's run;
+   a ~1 s TOCTOU window remains between the freshness query and `gh run rerun`);
 4. at least one job failed to acquire a runner (zero steps, no runner, and a
    check-run annotation matching "not acquired by runner"); and
 5. every other non-success/non-skipped job in the attempt is either also
@@ -81,6 +85,11 @@ def _pr_identity(run: dict[str, Any]) -> tuple[Any, ...]:
     return ()
 
 
+def _is_per_commit_main_push(run_meta: dict[str, Any]) -> bool:
+    """True when `run_meta` is a push to `main` (each SHA owns its concurrency group)."""
+    return run_meta.get("event") == "push" and run_meta.get("head_branch") == "main"
+
+
 def check_run_freshness(
     run_id: int,
     attempt: int,
@@ -88,7 +97,7 @@ def check_run_freshness(
     recent_workflow_runs: list[dict[str, Any]],
     repo: str | None = None,
 ) -> tuple[bool, str]:
-    """Verify `run_id` is still at `attempt` and is the newest run for its ref."""
+    """Verify `run_id` is still at `attempt` and is the newest run for its group."""
     current_attempt = run_meta.get("run_attempt")
     if current_attempt != attempt:
         return (
@@ -130,6 +139,15 @@ def check_run_freshness(
                 for r in same_event
                 if isinstance(r.get("head_repository"), dict)
                 and str(r["head_repository"].get("full_name") or "").lower() == want_repo
+            ]
+        if _is_per_commit_main_push(run_meta):
+            head_sha = run_meta.get("head_sha")
+            if not isinstance(head_sha, str) or not head_sha:
+                return False, f"refusing to retry: push run {run_id} on main lacks head_sha"
+            same_event = [
+                r
+                for r in same_event
+                if r.get("head_branch") == "main" and r.get("head_sha") == head_sha
             ]
         if not same_event:
             return (
@@ -288,9 +306,15 @@ def evaluate_run(
                 return False, f"refusing to retry: run {run_id} missing head_branch"
             encoded_branch = urllib.parse.quote(branch, safe="")
             encoded_event = urllib.parse.quote(event, safe="")
+            extra_query = ""
+            if _is_per_commit_main_push(run_meta):
+                head_sha = run_meta.get("head_sha")
+                if not isinstance(head_sha, str) or not head_sha:
+                    return False, f"refusing to retry: push run {run_id} on main lacks head_sha"
+                extra_query = f"&head_sha={urllib.parse.quote(head_sha, safe='')}"
             recent_endpoint = (
                 f"/repos/{repo}/actions/workflows/{workflow_id}/runs"
-                f"?branch={encoded_branch}&event={encoded_event}&per_page=10"
+                f"?branch={encoded_branch}&event={encoded_event}{extra_query}&per_page=10"
             )
         recent_payload = json.loads(api_get(recent_endpoint, paginate=False))
         recent_runs = (
