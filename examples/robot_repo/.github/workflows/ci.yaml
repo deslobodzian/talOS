@@ -1,0 +1,87 @@
+# Robot repository CI: runs Bazel tests and talOS's commissioning check
+# (RULES.md 4, REQ-DEV-33) on every push to main and every pull request.
+# Assumes talOS is pinned as the `talos/` git submodule (README.md).
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  commissioning:
+    name: Commissioning lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository with talOS submodule
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Check commissioning trailers (RULES.md 4)
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ ! -f talos/tools/check_commissioning.py ]; then
+            echo "::error::talos/tools/check_commissioning.py not found (pin talOS as the talos/ submodule; see README.md)"
+            exit 2
+          fi
+          if [ "$EVENT" = pull_request ]; then
+            base="$(git merge-base "origin/$BASE_REF" HEAD)"
+          elif [ "$EVENT" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = 0000000000000000000000000000000000000000 ]; then
+              echo "::error::commissioning: cannot verify a push creating main with no prior base commit"
+              exit 1
+            elif git merge-base --is-ancestor "$BEFORE" HEAD 2>/dev/null; then
+              base="$BEFORE"
+            else
+              git cat-file -e "$BEFORE^{commit}" 2>/dev/null ||
+                git fetch -q --no-tags origin "$BEFORE" || true
+              if ! base="$(git merge-base "$BEFORE" HEAD)"; then
+                echo "::error::commissioning: previous main $BEFORE cannot be fetched or shares no history with HEAD"
+                exit 1
+              fi
+            fi
+          else
+            base="$(git merge-base origin/main HEAD)"
+            if [ "$base" = "$(git rev-parse HEAD)" ]; then
+              base="$(git rev-parse HEAD~1)"
+            fi
+          fi
+          python3 talos/tools/check_commissioning.py --base "$base"
+
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository with talOS submodule
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Setup Bazel
+        uses: bazel-contrib/setup-bazel@0.19.0
+        with:
+          bazelisk-cache: true
+          disk-cache: robot
+          repository-cache: true
+          cache-save: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Test
+        run: bazel test --test_output=errors --nocache_test_results //...

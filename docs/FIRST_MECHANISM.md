@@ -100,14 +100,21 @@ write its code. What is in it:
   adds, changes or removes `commissioned`, a `can_id` or `bus`, an
   `include`, or a `[[subsystems]]` `path` or `defaults` without the
   trailer `Commissioned-By: <name>` that the person who made it at the
-  robot adds (`git commit --trailer "Commissioned-By: <name>"`). A commit
-  adding a mechanism's subsystem file is one of those, so its author adds
-  the trailer. It exits 2 while there is no remote `main` (or if an older
+  robot adds (`git commit --trailer "Commissioned-By: <name>"`). The first
+  commit adding a generated robot's configuration files (`robot.toml` and
+  `subsystems/*.toml`, whether standalone or created in-tree with `new_robot`)
+  and any commit adding a mechanism's subsystem file are among those, so their
+  author adds the `Commissioned-By: <name>` trailer (REQ-DEV-33). It exits 2 while there is no remote `main` (or if an older
   hook without `--hook` is still in use). After the first push,
   `bash prepush.sh --install` makes it git's `pre-push` hook (moving any
   existing custom hook to `pre-push.local` beside it and buffering stdin
   once so both hooks receive git's stdin pipe unchanged), so every
   `git push` runs it first.
+- `.github/workflows/ci.yaml` runs `bazel test //...` and
+  `python3 talos/tools/check_commissioning.py --base` on every push to `main`
+  and every pull request once talOS is pinned as the `talos/` submodule,
+  enforcing the commissioning check in CI even if `prepush.sh --install` was
+  skipped or bypassed with `--no-verify`.
 
 ## 3. Add a mechanism
 

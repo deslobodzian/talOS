@@ -270,7 +270,10 @@ bazel run //tools:new_subsystem -- <name> --lang cpp|py --robot @ROBOT@
 
 The walkthrough is [docs/FIRST_MECHANISM.md](@DOCS@/FIRST_MECHANISM.md).
 Device ids in subsystem files are placeholders until a person checks them
-at the robot and sets `commissioned = true`.
+at the robot and sets `commissioned = true`. Because the first commit adds
+`robot.toml` and `subsystems/*.toml`, include the trailer
+`Commissioned-By: <name>` (`git commit --trailer "Commissioned-By: <name>"`)
+for `tools/check_commissioning.py` (REQ-DEV-33).
 """
 
 
@@ -454,6 +457,9 @@ def scope_entry(real_root, robot):
 
 
 def next_steps(robot, mechanism, can_id, kind, lang):
+    commit_note = """
+  First commit (adds robot.toml / subsystems/*.toml; REQ-DEV-33):
+    git commit --trailer "Commissioned-By: <name>" """.rstrip()
     if mechanism is None:
         configuration = f"{robot}/main_processor/configuration"
         return f"""\
@@ -462,12 +468,12 @@ Next:
   bazel build //talOS/launcher //talOS/bridge:hardware_node //talOS/teleop:node //talOS/telemetry:node
   bazel run //talOS/launcher -- --config $PWD/{configuration}/robot.toml --describe-only
   Add a mechanism:
-    bazel run //tools:new_subsystem -- <name> --lang cpp|py --robot {robot}"""
+    bazel run //tools:new_subsystem -- <name> --lang cpp|py --robot {robot}{commit_note}"""
     # A new robot has no config_golden_test.cc (bench has one).
     steps = new_subsystem.next_steps(robot, mechanism, can_id, kind, lang)
     return steps + f"""
   More mechanisms:
-    bazel run //tools:new_subsystem -- <name> --lang cpp|py --robot {robot}"""
+    bazel run //tools:new_subsystem -- <name> --lang cpp|py --robot {robot}{commit_note}"""
 
 
 # --standalone: the fixture a robot repository is copied from, relative to
@@ -488,6 +494,9 @@ TEMPLATE = {
     # --config=release, from talOS's checkout.
     ".bazelrc": SUBSTITUTE,
     ".bazelversion": COPY,
+    # Repository CI: runs bazel test //... and talos/tools/check_commissioning.py
+    # --base on every push and pull request once talOS is pinned as talos/.
+    ".github/workflows/ci.yaml": COPY,
     # .bazelrc's import, .bazelversion and the default Python agree with the
     # talOS @talos is: every robot repository checks its own pin.
     "talos_pin_test.py": COPY,
@@ -544,6 +553,7 @@ you add a mechanism.
 | `.bazelrc` | imports talOS's build flags (`talos.bazelrc`) from the same checkout; add this repository's own flags below the import |
 | `.bazelversion` | the Bazel version, talOS's (`talos_pin_test` checks it, the import and the default Python) |
 | `.bazelignore` | keeps `bazel test //...` out of `talos/`, where a git submodule of talOS goes (below); it does nothing while that directory does not exist |
+| `.github/workflows/ci.yaml` | CI workflow running `bazel test //...` and `python3 talos/tools/check_commissioning.py --base` on every push and pull request once talOS is pinned as `talos/` |
 | `prepush.sh` | talOS's commissioning check on this repository's commits before a push (below) |
 
 ```sh
@@ -586,8 +596,11 @@ any `bash ./prepush.sh` line from your own hook and re-run
 still has that line, and `git push` exits 2 on an older installed hook or a
 custom hook omitting `--hook`). Local hooks do not cover `--no-verify`,
 clones without `--install`, a wrapper dropping stdin, or a pre-upgrade
-`bash ./prepush.sh` line behind a stdin-draining hook. `bazel test //...` does
-not run it: it judges git history, which a fresh copy does not have.
+`bash ./prepush.sh` line behind a stdin-draining hook. `.github/workflows/ci.yaml`
+runs `python3 talos/tools/check_commissioning.py --base` and `bazel test //...`
+in GitHub Actions on every push and pull request once talOS is pinned as the
+`talos/` submodule, closing those local-hook exposures. `bazel test //...` does
+not run commissioning checks: they judge git history, which a fresh copy does not have.
 
 `robot_bundle` is what deployment installs on the robot's main processor. It
 carries no Studio, so a deployed robot has no driver dashboard until its
@@ -919,9 +932,11 @@ Next:
     (cd {talos} && bazel build //studio:web_dist)
     bazel run //:sim -- --start-studio-bridge   # http://localhost:5800, /drive
   Nothing is under version control yet: `git init` when you want it
-  (README.md: talOS as a submodule); after the first push,
-  `bash prepush.sh --install` checks each push for a commissioning
-  change (README.md)."""
+  (README.md: talOS as a submodule). Include `Commissioned-By: <name>` on the
+  first commit adding the generated configs (`git commit --trailer
+  "Commissioned-By: <name>"`; REQ-DEV-33). `.github/workflows/ci.yaml` checks
+  every push and PR in CI once talOS is pinned as `talos/`, and after the first
+  push `bash prepush.sh --install` adds the same check locally (README.md)."""
 
 
 def main_repository(args):
