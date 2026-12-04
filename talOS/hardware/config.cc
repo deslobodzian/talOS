@@ -488,14 +488,25 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
       const auto& g = m.slots[slot];
       for (const auto& [key, x] :
            {std::pair{'p', g.p}, std::pair{'i', g.i}, std::pair{'d', g.d},
-            std::pair{'s', g.s}, std::pair{'v', g.v}, std::pair{'a', g.a},
-            std::pair{'g', g.g}}) {
+            std::pair{'v', g.v}, std::pair{'a', g.a}}) {
         if (std::isfinite(x) && x >= 0) continue;
         if (throw_on_error) {
           std::ostringstream why;
           why << "invalid gain for motor '" << m.name.str() << "': slot" << slot
               << '.' << key << " = " << x
               << " must be a finite number, 0 or more";
+          throw std::invalid_argument(why.str());
+        }
+        return false;
+      }
+      // Phoenix 6 accepts negative static (kS) and gravity (kG) feedforward
+      // gains (e.g., an over-sprung arm), requiring only finiteness.
+      for (const auto& [key, x] : {std::pair{'s', g.s}, std::pair{'g', g.g}}) {
+        if (std::isfinite(x)) continue;
+        if (throw_on_error) {
+          std::ostringstream why;
+          why << "invalid gain for motor '" << m.name.str() << "': slot" << slot
+              << '.' << key << " = " << x << " must be a finite number";
           throw std::invalid_argument(why.str());
         }
         return false;

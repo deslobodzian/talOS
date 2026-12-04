@@ -284,7 +284,7 @@ dio_b = 4
   // A refused gain names its motor, slot, key and value.
   for (const auto& [body, named] :
        {std::pair{"slot0 = { p = -0.5 }\n", "slot0.p = -0.5"},
-        std::pair{"slot2 = { g = -0.25 }\n", "slot2.g = -0.25"}}) {
+        std::pair{"slot2 = { v = -0.25 }\n", "slot2.v = -0.25"}}) {
     const std::string config =
         std::string("[subsystems.test.motors.m2]\ncan_id = 2\n") + body;
     try {
@@ -296,6 +296,10 @@ dio_b = 4
       EXPECT_NE(what.find(named), std::string::npos) << what;
     }
   }
+  // Negative finite s and g are accepted (e.g., over-sprung arms).
+  EXPECT_NO_THROW(
+      static_cast<void>(Parse("[subsystems.test.motors.m2]\ncan_id = 2\n"
+                              "slot2 = { s = -0.1, g = -0.25 }\n")));
   ExpectRejected(R"(
 [subsystems.test.sensors.imu]
 type = "Pigeon2"

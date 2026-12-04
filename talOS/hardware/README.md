@@ -418,6 +418,9 @@ default) in `PhysicsOptions` and binds `swerve_modules` (`SetSwerveModules`), `h
 pushed config.
 
 Each `[subsystems.<sub>.motors.<motor>.slot0]` (also `slot1`, `slot2`) accepts
+gains `p`, `i`, `d`, `v`, and `a` (finite and 0 or more), `s` and `g` (any
+finite number, negative values included, matching Phoenix 6 for e.g. an
+over-sprung arm), and
 `gravity_type = "ElevatorStatic"` (default; alias `"Elevator"`) or
 `gravity_type = "ArmCosine"` (alias `"Arm"`). Gain `g` supplies constant
 elevator compensation or cosine arm compensation, respectively, with the arm
