@@ -365,6 +365,12 @@ class GcpSpotRunTest(unittest.TestCase):
                 i += 1
             self.assertGreater(found, 0, f"expected at least one Bazel test command in {rel}")
 
+    def test_ci_caches_clang18_without_ubuntu_apt_mirror(self) -> None:
+        ci = _repo_file(".github/workflows/continuous-integration.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("apt-get install -y clang-format-18", ci)
+        self.assertNotIn("apt-get install -y clang-tidy-18", ci)
+        self.assertEqual(ci.count("path: ~/.cache/talos/clang-18"), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

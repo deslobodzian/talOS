@@ -401,11 +401,23 @@ jobs:
     # clang-tidy reuses the Bazel server and outputs of the build above, so
     # it adds only the compilation database and the analysis. It runs when
     # the build succeeded, whether or not the tests did.
-    - name: Install clang-tidy
+    - name: Cache clang-18 (tools/clang18.sh)
+      if: ${{ env.USE_GCP != 'true' && !cancelled() && steps.build.outcome == 'success' }}
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/talos/clang-18
+        key: clang18-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/clang18.sh') }}
+
+    - name: Install clang-tidy (tools/clang18.sh)
       if: ${{ env.USE_GCP != 'true' && !cancelled() && steps.build.outcome == 'success' }}
       run: |
-        sudo apt-get update
-        sudo apt-get install -y clang-tidy-18
+        if ! "$HOME/.cache/talos/clang-18/shim/clang-tidy-18" --version >/dev/null 2>&1; then
+          rm -rf "$HOME/.cache/talos/clang-18"
+        fi
+        . tools/clang18.sh
+        clang18_setup
+        echo "$HOME/.cache/talos/clang-18/shim" >> "$GITHUB_PATH"
+        clang-tidy-18 --version
 
     - name: Refresh compilation database
       # Hedron's Compile Commands Extractor (already a dev_dependency in
@@ -827,11 +839,24 @@ jobs:
       # (step "Run clang-tidy on RoboRIO sources") runs clang-tidy-18 against.
       run: ./gradlew setupCompileCommands
 
-    - name: Install clang-tidy
+    - name: Cache clang-18 (tools/clang18.sh)
       if: ${{ env.USE_GCP != 'true' }}
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/talos/clang-18
+        key: clang18-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/clang18.sh') }}
+
+    - name: Install clang-tidy (tools/clang18.sh)
+      if: ${{ env.USE_GCP != 'true' }}
+      working-directory: .
       run: |
-        sudo apt-get update
-        sudo apt-get install -y clang-tidy-18
+        if ! "$HOME/.cache/talos/clang-18/shim/clang-tidy-18" --version >/dev/null 2>&1; then
+          rm -rf "$HOME/.cache/talos/clang-18"
+        fi
+        . tools/clang18.sh
+        clang18_setup
+        echo "$HOME/.cache/talos/clang-18/shim" >> "$GITHUB_PATH"
+        clang-tidy-18 --version
 
     - name: Run clang-tidy on RoboRIO sources
       if: ${{ env.USE_GCP != 'true' }}
@@ -1014,10 +1039,21 @@ jobs:
       with:
         fetch-depth: 0
 
-    - name: Install clang-format
+    - name: Cache clang-18 (tools/clang18.sh)
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/talos/clang-18
+        key: clang18-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/clang18.sh') }}
+
+    - name: Install clang-format (tools/clang18.sh)
       run: |
-        sudo apt-get update
-        sudo apt-get install -y clang-format-18
+        if ! "$HOME/.cache/talos/clang-18/shim/clang-format-18" --version >/dev/null 2>&1; then
+          rm -rf "$HOME/.cache/talos/clang-18"
+        fi
+        . tools/clang18.sh
+        clang18_setup
+        echo "$HOME/.cache/talos/clang-18/shim" >> "$GITHUB_PATH"
+        clang-format-18 --version
 
     - *diff-base
 
