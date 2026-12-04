@@ -326,14 +326,10 @@ CC_RAW_STRING = re.compile(r'(?:u8|[uUL])?R"([^()\\\s"]{0,16})\(')
 CC_SKIP = re.compile(r"\bGTEST_SKIP\b")
 # A node:test or vitest case or suite, and the calls that disable every case
 # inside them: `.skip`, `.todo`, `.skipIf(...)`, `.runIf(...)`, `x`-prefixed.
-TS_TEST_HEAD = re.compile(r"^\s*(it|test|describe)(?:\.only)?\s*\(")
+TS_TEST_HEAD = re.compile(
+    r"^\s*(?:\(\s*)*(it|test|describe)(?:\.only)?\s*\(")
 TS_SHORTCIRCUIT_HEAD = re.compile(
-    r"^\s*[^;{}]*?(?:&&|\|\|)\s*(it|test|describe)(?:\.only)?\s*\(")
-TS_ARROW_CB = re.compile(
-    r"^\s*(?:async\s+)?(?:\(\s*([A-Za-z_$][\w$]*)[^)]*\)|"
-    r"([A-Za-z_$][\w$]*))\s*=>\s*")
-TS_FUNC_CB = re.compile(
-    r"^\s*(?:async\s+)?function\b[^(]*\(\s*([A-Za-z_$][\w$]*)[^)]*\)\s*")
+    r"^\s*[^;{}]*?(?:&&|\|\|)\s*(?:\(\s*)*(it|test|describe)(?:\.only)?\s*\(")
 TS_DISABLED = re.compile(
     r"\b(?:x(?:describe|it|test)\s*\(|(?:describe|it|test|suite)\s*\.\s*"
     r"(skip|todo|skipIf|runIf)\b)")
@@ -570,14 +566,16 @@ def _cc_guarded_lines(masked_lines):
     return guarded
 
 
-def _cc_brace_skip(masked, starts, brace, guarded):
+def _cc_brace_skip(masked, starts, brace, guarded, dead_lines=frozenset()):
     """(always, line) for `GTEST_SKIP` statements inside the `{ ... }` block
     starting at `brace`, or None if none appears."""
     found = None
     for skip in CC_SKIP.finditer(masked, brace + 1,
                                  _match_paren(masked, brace)):
-        before = masked[brace + 1:skip.start()]
         line = bisect.bisect_right(starts, skip.start())
+        if line in dead_lines:
+            continue
+        before = masked[brace + 1:skip.start()]
         statement = before[max(before.rfind(c) for c in ";{}") + 1:]
         # A directive line between statements (`#endif`) is no condition;
         # the branch it closes or opens is in `guarded`.
@@ -590,7 +588,7 @@ def _cc_brace_skip(masked, starts, brace, guarded):
     return found
 
 
-def _cc_body_skip(masked, starts, number, guarded):
+def _cc_body_skip(masked, starts, number, guarded, dead_lines=frozenset()):
     """(always, why) for the `GTEST_SKIP` statements in the body of the
     case whose head starts on line `number`: always when one is a statement
     of the body itself, outside any block, condition or preprocessor
@@ -602,7 +600,7 @@ def _cc_body_skip(masked, starts, number, guarded):
         brace += 1
     if brace >= len(masked) or masked[brace] != "{":
         return None
-    skip = _cc_brace_skip(masked, starts, brace, guarded)
+    skip = _cc_brace_skip(masked, starts, brace, guarded, dead_lines)
     if skip is None:
         return None
     always, line = skip
@@ -647,7 +645,7 @@ def _cc_fixture_skips(masked, starts, dead_lines, guarded):
             kind = setup.group(1)
             s_brace = setup.end() - 1
             s_close = _match_paren(masked, s_brace)
-            skip = _cc_brace_skip(masked, starts, s_brace, guarded)
+            skip = _cc_brace_skip(masked, starts, s_brace, guarded, dead_lines)
             own_bodies.setdefault((name, kind), []).append(
                 (s_brace, masked[s_brace + 1:s_close], skip))
     for setup in CC_OUT_OF_LINE_SETUP.finditer(masked):
@@ -658,7 +656,7 @@ def _cc_fixture_skips(masked, starts, dead_lines, guarded):
         classes.add(name)
         s_brace = setup.end() - 1
         s_close = _match_paren(masked, s_brace)
-        skip = _cc_brace_skip(masked, starts, s_brace, guarded)
+        skip = _cc_brace_skip(masked, starts, s_brace, guarded, dead_lines)
         own_bodies.setdefault((name, kind), []).append(
             (s_brace, masked[s_brace + 1:s_close], skip))
 
@@ -696,31 +694,32 @@ def _cc_fixture_skips(masked, starts, dead_lines, guarded):
                     if own:
                         call_pat = re.compile(
                             rf"\b{re.escape(base)}\s*::\s*{kind}\s*\(")
-                        if not any(call_pat.search(body)
-                                   for _, body, _ in own):
+                        has_live_call = False
+                        uncond = False
+                        for s_brace, body, _ in own:
+                            for m in call_pat.finditer(body):
+                                call_line = bisect.bisect_right(
+                                    starts, s_brace + 1 + m.start())
+                                if call_line in dead_lines:
+                                    continue
+                                has_live_call = True
+                                pre = body[:m.start()]
+                                stmt = pre[max(pre.rfind(c)
+                                               for c in ";{}") + 1:]
+                                code = [s for s in stmt.splitlines()
+                                        if not s.lstrip().startswith("#")]
+                                if (pre.count("{") == pre.count("}") and
+                                        not "".join(code).strip() and
+                                        call_line not in guarded):
+                                    uncond = True
+                                    break
+                            if uncond:
+                                break
+                        if not has_live_call:
                             continue
-                        # Calling Base::SetUp() from Derived::SetUp() propagates
-                        # unconditionally only if Base always skips and the call
-                        # is unconditional; conservatively mark conditional if
-                        # guarded or inside a block.
                         b_always, b_why = b_eff
-                        if b_always:
-                            uncond = False
-                            for _, body, _ in own:
-                                m = call_pat.search(body)
-                                if m:
-                                    pre = body[:m.start()]
-                                    stmt = pre[max(pre.rfind(c)
-                                                   for c in ";{}") + 1:]
-                                    code = [s for s in stmt.splitlines()
-                                            if not s.lstrip().startswith("#")]
-                                    if (pre.count("{") == pre.count("}") and
-                                            not "".join(code).strip()):
-                                        uncond = True
-                                        break
-                            cand = (True, b_why) if uncond else (False, b_why)
-                        else:
-                            cand = (False, b_why)
+                        cand = ((True, b_why) if (b_always and uncond)
+                                else (False, b_why))
                     else:
                         cand = b_eff
                     if cur is None or (cand[0] and not cur[0]):
@@ -764,7 +763,7 @@ def _cc_attachment(text, lines):
         if not match:
             continue
         macro, suite = match.group(1), match.group(2)
-        skip = _cc_body_skip(masked_text, starts, number, guarded)
+        skip = _cc_body_skip(masked_text, starts, number, guarded, dead_lines)
         if number in dead_lines:
             dead[number] = never
         elif any(name.startswith("DISABLED_") for name in match.groups()[1:]):
@@ -988,6 +987,160 @@ def _ts_shortcircuit_reason(text, masked, call_start):
     return None, None
 
 
+def _ts_skip_angle(masked, start, limit):
+    """Index past a balanced `<...>` type argument list starting at `start`,
+    or `start` if none closes before `limit`."""
+    depth = 0
+    i = start
+    while i < limit:
+        if masked[i:i + 2] == "=>":
+            i += 2
+            continue
+        if masked[i] == "<":
+            depth += 1
+        elif masked[i] == ">":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return start
+
+
+def _ts_callback(masked, arg_start, arg_end):
+    """`(first_param, body_start)` for an arrow or `function` callback in
+    `masked[arg_start:arg_end]` (with optional TypeScript parameter and
+    return-type annotations), else `None`."""
+    i = arg_start
+    while i < arg_end and masked[i].isspace():
+        i += 1
+    m_async = re.match(r"async\b\s*", masked[i:arg_end])
+    if m_async:
+        i += m_async.end()
+    m_func = re.match(r"function\b\s*", masked[i:arg_end])
+    if m_func:
+        i += m_func.end()
+        # Optional function name and type parameters before `(`.
+        m_name = re.match(r"[A-Za-z_$][\w$]*\s*", masked[i:arg_end])
+        if m_name:
+            i += m_name.end()
+        if i < arg_end and masked[i] == "<":
+            i = _ts_skip_angle(masked, i, arg_end)
+            while i < arg_end and masked[i].isspace():
+                i += 1
+        if i >= arg_end or masked[i] != "(":
+            return None
+        m_param = re.match(r"\(\s*([A-Za-z_$][\w$]*)", masked[i:arg_end])
+        if not m_param:
+            return None
+        param = m_param.group(1)
+        pos = _match_paren(masked, i) + 1
+        while pos < arg_end and masked[pos].isspace():
+            pos += 1
+        if pos < arg_end and masked[pos] == ":":
+            pos += 1
+            depth, angle = 0, 0
+            while pos < arg_end:
+                if masked[pos:pos + 2] == "=>":
+                    pos += 2
+                    continue
+                ch = masked[pos]
+                if ch in "([":
+                    depth += 1
+                elif ch in ")]":
+                    depth = max(0, depth - 1)
+                elif ch == "<":
+                    angle += 1
+                elif ch == ">":
+                    angle = max(0, angle - 1)
+                elif ch == "{" and depth == 0 and angle == 0:
+                    close_b = _match_paren(masked, pos)
+                    after = close_b + 1
+                    while after < arg_end and masked[after].isspace():
+                        after += 1
+                    if after < arg_end and masked[after] in "{|&":
+                        pos = close_b + 1
+                        continue
+                    return param, pos
+                pos += 1
+            return None
+        if pos < arg_end and masked[pos] == "{":
+            return param, pos
+        return None
+    # Bare-identifier arrow: `t => ...`
+    m_bare = re.match(r"([A-Za-z_$][\w$]*)\s*=>\s*", masked[i:arg_end])
+    if m_bare:
+        return m_bare.group(1), i + m_bare.end()
+    # Parenthesized arrow (optional generic type params and return type).
+    if i < arg_end and masked[i] == "<":
+        i = _ts_skip_angle(masked, i, arg_end)
+        while i < arg_end and masked[i].isspace():
+            i += 1
+    if i >= arg_end or masked[i] != "(":
+        return None
+    m_param = re.match(r"\(\s*([A-Za-z_$][\w$]*)", masked[i:arg_end])
+    if not m_param:
+        return None
+    param = m_param.group(1)
+    pos = _match_paren(masked, i) + 1
+    while pos < arg_end and masked[pos].isspace():
+        pos += 1
+    if pos < arg_end and masked[pos] == ":":
+        pos += 1
+        depth, angle = 0, 0
+        while pos < arg_end:
+            if masked[pos:pos + 2] == "=>" and depth == 0 and angle == 0:
+                pos += 2
+                while pos < arg_end and masked[pos].isspace():
+                    pos += 1
+                return param, pos
+            if masked[pos:pos + 2] == "=>":
+                pos += 2
+                continue
+            ch = masked[pos]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif ch == "<":
+                angle += 1
+            elif ch == ">":
+                angle = max(0, angle - 1)
+            pos += 1
+        return None
+    if masked[pos:pos + 2] == "=>":
+        pos += 2
+        while pos < arg_end and masked[pos].isspace():
+            pos += 1
+        return param, pos
+    return None
+
+
+def _ts_preceded_by_control(before, up_to):
+    """True when the code ending at `up_to` in `before` is the head of a
+    control statement (`if`, `for`, `while`, `else`, `do`) or a conditional
+    operator (`&&`, `||`, `?`, `:`)."""
+    s = before[:up_to].rstrip()
+    if not s:
+        return False
+    if s.endswith(("&&", "||", "?", ":")):
+        return True
+    if re.search(r"\b(?:else|do)\s*$", s):
+        return True
+    if s.endswith(")"):
+        depth = 0
+        for idx in range(len(s) - 1, -1, -1):
+            if s[idx] == ")":
+                depth += 1
+            elif s[idx] == "(":
+                depth -= 1
+                if depth == 0:
+                    head = s[:idx].rstrip()
+                    if re.search(r"\b(?:if|for|while)\s*$", head):
+                        return True
+                    break
+    return False
+
+
 def _ts_body_skip(masked, starts, open_index, close_index):
     """(why a node:test callback's `<ctx>.skip()` always skips, why it may
     skip at run time), each None when none appears."""
@@ -995,15 +1148,10 @@ def _ts_body_skip(masked, starts, open_index, close_index):
     if len(arguments) < 2:
         return None, None
     arg_start, arg_end = arguments[-1]
-    snippet = masked[arg_start:arg_end]
-    cb = TS_ARROW_CB.match(snippet) or TS_FUNC_CB.match(snippet)
+    cb = _ts_callback(masked, arg_start, arg_end)
     if not cb:
         return None, None
-    param = cb.group(1) or (cb.group(2) if cb.lastindex and cb.lastindex >= 2
-                            else None)
-    if not param:
-        return None, None
-    body_start = arg_start + cb.end()
+    param, body_start = cb
     skip_pat = re.compile(rf"\b{re.escape(param)}\s*\.\s*skip\s*\(")
     if body_start < arg_end and masked[body_start] == "{":
         body_end = _match_paren(masked, body_start)
@@ -1019,21 +1167,20 @@ def _ts_body_skip(masked, starts, open_index, close_index):
             before = masked[body_start + 1:m.start()]
             if (before.count("{") == before.count("}") and
                     before.count("(") == before.count(")")):
-                stmt = before[max(before.rfind(c) for c in ";{}") + 1:]
-                non_empty = [ln.strip() for ln in stmt.splitlines()
-                             if ln.strip()]
-                tail = non_empty[-1] if non_empty else ""
-                prev = non_empty[-2] if len(non_empty) >= 2 else ""
+                stmt_start = max(before.rfind(c) for c in ";{}") + 1
+                stmt = before[stmt_start:]
+                kw = re.search(
+                    r"(?:^|\s)(?:return\s+await|return|await)\s*$", stmt)
+                if kw:
+                    prefix_end = (stmt_start + kw.start() +
+                                  (1 if kw.group(0)[0].isspace() else 0))
+                else:
+                    prefix_end = len(before)
+                prefix = before[stmt_start:prefix_end]
                 uncond = (
-                    (not non_empty)
-                    or (len(non_empty) == 1
-                        and tail in ("return", "await", "return await"))
-                    or (tail in ("return", "await", "return await")
-                        and not prev.endswith(("&&", "||", "?", ":", "else"))
-                        and not re.match(r"^(?:if|for|while)\b", prev))
-                    or (stmt.endswith("\n")
-                        and not tail.endswith(("&&", "||", "?", ":", "else"))
-                        and not re.match(r"^(?:if|for|while)\b", tail)))
+                    (not prefix.strip())
+                    or (prefix.rstrip(" \t\r").endswith("\n")
+                        and not _ts_preceded_by_control(before, prefix_end)))
                 if uncond:
                     return (f"its body skips unconditionally: {param}.skip() "
                             f"on line {line}", None)

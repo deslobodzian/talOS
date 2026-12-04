@@ -968,6 +968,16 @@ ATTACHED_CC = {
         "class Derived : public Base {\n"
         "  void SetUp() override {}\n};\n"
         "// REQ-SAFE-01\nTEST_F(Derived, Holds) {}\n"),
+    "derived fixture calls skipping Base::SetUp() under #if 0": (
+        "class Base : public ::testing::Test {\n"
+        "  void SetUp() override { GTEST_SKIP(); }\n};\n"
+        "class Derived : public Base {\n"
+        "  void SetUp() override {\n"
+        "#if 0\n"
+        "    Base::SetUp();\n"
+        "#endif\n"
+        "  }\n};\n"
+        "// REQ-SAFE-01\nTEST_F(Derived, Holds) {}\n"),
 }
 UNATTACHED_PY = {
     "module docstring": ('"""Tests.\n\nREQ-SAFE-01\n"""\n\n\n'
@@ -1246,6 +1256,30 @@ NEVER_RUN = {
         "class Derived : public Base {\n"
         "  void SetUp() override { Base::SetUp(); }\n};\n"
         "// REQ-SAFE-01\nTEST_F(Derived, X) {}\n", "SetUp"),
+    "node:test ASI-preceded indented t.skip()": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('asi', (t) => {\n"
+        "  const x = 1\n  t.skip('always')\n});\n", "t.skip()"),
+    "node:test TS typed arrow return type t.skip()": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('x', (t: TestContext): void => {\n"
+        "  t.skip('later');\n});\n", "t.skip()"),
+    "node:test TS async Promise<void> arrow t.skip()": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('x', async (t: TestContext): Promise<void> => {\n"
+        "  t.skip('later');\n});\n", "t.skip()"),
+    "node:test TS typed function return type t.skip()": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('x', function (t: TestContext): void {\n"
+        "  t.skip('later');\n});\n", "t.skip()"),
+    "TS test inside false && (describe())": (
+        "a/node.test.ts",
+        "false && (describe('dead', () => {\n  // REQ-SAFE-01\n"
+        "  test('dead', () => {});\n}));\n", "disabled case on line 1"),
+    "TS test inside true || (describe())": (
+        "a/node.test.ts",
+        "true || (describe('dead', () => {\n  // REQ-SAFE-01\n"
+        "  test('dead', () => {});\n}));\n", "disabled case on line 1"),
 }
 
 
@@ -1326,6 +1360,27 @@ MAY_SKIP = {
         "a/node.test.ts",
         "process.env.CI && describe('s', () => {\n  // REQ-SAFE-01\n"
         "  test('x', () => {});\n});\n", "case on line 1"),
+    "derived fixture calls skipping Base::SetUp() under #ifdef": (
+        "a/node_test.cc",
+        "class Base : public ::testing::Test {\n"
+        "  void SetUp() override { GTEST_SKIP(); }\n};\n"
+        "class Derived : public Base {\n"
+        "  void SetUp() override {\n"
+        "#ifdef __APPLE__\n"
+        "    Base::SetUp();\n"
+        "#endif\n"
+        "  }\n};\n"
+        "// REQ-SAFE-01\nTEST_F(Derived, X) {}\n", "SetUp"),
+    "node:test t.skip() under multi-line if": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('x', (t) => {\n"
+        "  if (a\n      && b)\n"
+        "    t.skip('cond');\n});\n", "conditional"),
+    "node:test t.skip() under for loop without braces": (
+        "a/node.test.ts",
+        "// REQ-SAFE-01\ntest('x', (t) => {\n"
+        "  for (let i = 0; i < n; i++)\n"
+        "    t.skip('cond');\n});\n", "conditional"),
 }
 
 
