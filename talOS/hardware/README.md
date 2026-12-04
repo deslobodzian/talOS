@@ -389,8 +389,9 @@ inertia/friction, the robot's start pose and the MuJoCo model:
   today `"rebuilt_2026"`; absent or `""` is flat carpet) and `seed`
   (optional, default 1: the seed the MuJoCo gateway gives the field's game
   rules to draw from, an integer from 0 to 2^63 - 1, the non-negative range
-  of a TOML integer) and `sleeping` (optional boolean, default false: true
+  of a TOML integer) and `sleeping` (optional boolean, default true: true
   lets MuJoCo put resting game pieces to sleep, the robot's bodies never;
+  false keeps every resting game piece awake;
   [what it changes](../simulation/mujoco/README.md#when-the-host-cannot-hold-real-time)).
   The file
   that sets `robot_model` sets the whole model: `robot_model_files` comes

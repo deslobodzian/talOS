@@ -2475,7 +2475,7 @@ RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
       if (const auto seed = (*mujoco)["seed"].value_exact<std::int64_t>()) {
         m.seed = static_cast<std::uint64_t>(*seed);
       }
-      m.sleeping = Read<bool>(*mujoco, "sleeping", false);
+      m.sleeping = Read<bool>(*mujoco, "sleeping", m.sleeping);
       RequireRegularFile("config: [simulation.mujoco] robot_model",
                          m.robot_model);
       if (const auto* files = (*mujoco)["robot_model_files"].as_array()) {

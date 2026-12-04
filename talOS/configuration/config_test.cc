@@ -1454,20 +1454,22 @@ TEST_F(ManifestTest, SimulationMujocoSeedDefaultsToOneAndTakesTheFullRange) {
   }
 }
 
-// [simulation.mujoco] sleeping: off when no file sets it, on when one does,
-// an include's value kept unless robot.toml sets its own.
+// [simulation.mujoco] sleeping: on by default when no file sets it, off when
+// a file sets sleeping = false, and an include's value is kept unless
+// robot.toml sets its own.
 // REQ-DEV-37
-TEST_F(ManifestTest, SimulationMujocoSleepingIsOffUnlessAFileSetsIt) {
+TEST_F(ManifestTest, SimulationMujocoSleepingIsOnUnlessAFileSetsIt) {
   Write("robot.xml", "<mujoco/>\n");
   const struct {
     const char* robot_line;  // robot.toml's, after robot_model
     const char* base;        // base.toml, included when set
     bool sleeping;
   } cases[] = {
-      {"", nullptr, false},
+      {"", nullptr, true},
       {"sleeping = true\n", nullptr, true},
       {"sleeping = false\n", nullptr, false},
-      {"", "[simulation.mujoco]\nsleeping = true\n", true},
+      {"", "[simulation.mujoco]\nsleeping = false\n", false},
+      {"sleeping = true\n", "[simulation.mujoco]\nsleeping = false\n", true},
       {"sleeping = false\n", "[simulation.mujoco]\nsleeping = true\n", false},
   };
   for (const auto& c : cases) {
