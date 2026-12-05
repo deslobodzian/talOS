@@ -546,7 +546,9 @@ its floor replaces an included file's whole; config load refuses a `[field]`
 that is not a table, a missing or unknown key and any other value, and, with
 `[field]` set, a `[simulation.start_pose]` whose `x_m` or `y_m` lies off the
 floor (an edge is on it), naming the key and the file that set the table.
-Unset, talOS knows no field size.
+The launcher records it in the session manifest, from which Studio draws the
+field's outline ([field outline](studio/README.md#field-outline)).
+Unset, talOS knows no field size, and Studio draws none.
 Example configs carry placeholder CAN ids; the robot's config carries the
 physical ones and sets `commissioned = true` only after checking them.
 

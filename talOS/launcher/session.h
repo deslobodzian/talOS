@@ -296,6 +296,15 @@ struct SessionManifest {
   // session_report counts as a gap. Not written when empty, as a manifest
   // from before the field reads.
   std::optional<uint32_t> command_timeout_us;
+  // The config's [field] (REQ-DEV-51): the field's floor, metres, from which
+  // Studio draws the field's outline. Not written when the config sets no
+  // [field], and absent in a manifest from before the field, both of which
+  // Studio reads as no field.
+  struct Field {
+    double length_m{0.0};
+    double width_m{0.0};
+  };
+  std::optional<Field> field;
   int64_t start_wall_ns{0};
   int64_t end_wall_ns{0};
   // This is the session end's last version, written once the log summary

@@ -1,29 +1,41 @@
 // Pure field geometry and viewport math for the field panel. No React, no DOM:
 // every function here maps numbers to numbers so it can be unit-tested without
-// a browser. The SVG user space has the blue alliance origin at bottom-left,
-// +X pointing right (away from the blue wall) and +Y pointing up; SVG y grows
-// downward, so `toPy` flips.
+// a browser. The SVG user space has the field origin at bottom-left, +X
+// pointing right and +Y pointing up; SVG y grows downward, so `toPy` flips.
+//
+// The field's size is the robot config's [field] (REQ-DEV-51), carried in
+// the session manifest; there is no default, since any default would be some
+// game's field. With a field, the flip puts its far edge (y = width_m) at
+// SVG y 0, so the field fills [0, length] x [0, width] in user units. With
+// none, the flip is about y = 0 and the view fits the data shown.
 
-// The 2026 field: field-dimensions of the 2026 FRC Rebuilt tag layout
-// (2026-rebuilt-welded.json).
-export const FIELD_WIDTH_M = 16.541;
-export const FIELD_HEIGHT_M = 8.069;
+import type {FieldSize} from '../../data/manifest';
+
+export type {FieldSize};
+
 export const PX_PER_M = 50;
 
-// Field extent in SVG user units.
-export const FIELD_WIDTH_PX = FIELD_WIDTH_M * PX_PER_M;
-export const FIELD_HEIGHT_PX = FIELD_HEIGHT_M * PX_PER_M;
-
-// Padding around the field for the axis arrows and labels.
+// Padding around the field (or the data) for the axis arrows and labels.
 export const FIELD_MARGIN_PX = 25;
+
+// The smallest span, metres, of a view fitted to data: one pose, or none, is
+// shown in a box this wide rather than a degenerate one.
+export const MIN_DATA_SPAN_M = 4;
 
 export type PointM = {x: number; y: number};
 
 // A rectangle in SVG user space, as a viewBox wants it.
 export type Viewport = {x: number; y: number; width: number; height: number};
 
+// The field's extent in SVG user units, or null with no field.
+export function fieldPx(field: FieldSize|null): {width: number; height: number}|null {
+  return field ? {width: field.length_m * PX_PER_M, height: field.width_m * PX_PER_M} :
+                 null;
+}
+
 export const toPx = (x: number) => x * PX_PER_M;
-export const toPy = (y: number) => FIELD_HEIGHT_PX - y * PX_PER_M;
+export const toPy = (y: number, field: FieldSize|null) =>
+    (field ? field.width_m * PX_PER_M : 0) - y * PX_PER_M;
 
 export const clamp = (v: number, lo: number, hi: number) =>
     Math.min(hi, Math.max(lo, v));
@@ -51,22 +63,61 @@ export function stalenessFade(sampleTimeNs: number|string,
   return 1 - age / maxAgeNs;
 }
 
-// The whole-field viewport: the field plus margin for the axis labels.
-export function wholeFieldViewport(): Viewport {
+// The whole view: with a field, the field plus margin for the axis labels;
+// with none, the box around `data` (the poses and trails shown), at least
+// MIN_DATA_SPAN_M on a side, plus the same margin. With no data either it is
+// that square with the origin at its lower-left corner.
+export function wholeFieldViewport(field: FieldSize|null,
+                                   data: readonly PointM[] = []): Viewport {
+  const size = fieldPx(field);
+  if (size) {
+    return {
+      x: -FIELD_MARGIN_PX,
+      y: -FIELD_MARGIN_PX,
+      width: size.width + 2 * FIELD_MARGIN_PX,
+      height: size.height + 2 * FIELD_MARGIN_PX
+    };
+  }
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const p of data) {
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+    minX = Math.min(minX, p.x);
+    maxX = Math.max(maxX, p.x);
+    minY = Math.min(minY, p.y);
+    maxY = Math.max(maxY, p.y);
+  }
+  if (!Number.isFinite(minX)) {
+    minX = 0, maxX = MIN_DATA_SPAN_M, minY = 0, maxY = MIN_DATA_SPAN_M;
+  }
+  const grow = (lo: number, hi: number): [number, number] => {
+    const pad = Math.max(0, MIN_DATA_SPAN_M - (hi - lo)) / 2;
+    return [lo - pad, hi + pad];
+  };
+  [minX, maxX] = grow(minX, maxX);
+  [minY, maxY] = grow(minY, maxY);
   return {
-    x: -FIELD_MARGIN_PX,
-    y: -FIELD_MARGIN_PX,
-    width: FIELD_WIDTH_PX + 2 * FIELD_MARGIN_PX,
-    height: FIELD_HEIGHT_PX + 2 * FIELD_MARGIN_PX
+    x: toPx(minX) - FIELD_MARGIN_PX,
+    y: toPy(maxY, null) - FIELD_MARGIN_PX,
+    width: (maxX - minX) * PX_PER_M + 2 * FIELD_MARGIN_PX,
+    height: (maxY - minY) * PX_PER_M + 2 * FIELD_MARGIN_PX
   };
 }
 
 // Follow mode: a square `windowMeters` viewport centred on the robot, clamped
-// so the window never leaves the field.
-export function followViewport(robot: PointM, windowMeters = 4): Viewport {
+// so the window never leaves the field; in an axis where the field is
+// narrower than the window, centred on the field's middle instead. With no
+// field, never clamped.
+export function followViewport(robot: PointM, field: FieldSize|null,
+                               windowMeters = 4): Viewport {
   const half = (windowMeters * PX_PER_M) / 2;
-  const cx = clamp(toPx(robot.x), half, FIELD_WIDTH_PX - half);
-  const cy = clamp(toPy(robot.y), half, FIELD_HEIGHT_PX - half);
+  const size = fieldPx(field);
+  let cx = toPx(robot.x), cy = toPy(robot.y, field);
+  if (size) {
+    const fit = (c: number, extent: number) =>
+        extent < 2 * half ? extent / 2 : clamp(c, half, extent - half);
+    cx = fit(cx, size.width);
+    cy = fit(cy, size.height);
+  }
   return {x: cx - half, y: cy - half, width: half * 2, height: half * 2};
 }
 

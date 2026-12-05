@@ -1,5 +1,6 @@
 // The driver dashboard page (drive.html, served at /drive): loads the layout
-// from /drive/layout.json, holds one /drive feed socket through DriveModel
+// from /drive/layout.json and the session's field from /manifest.json,
+// holds one /drive feed socket through DriveModel
 // and redraws every RENDER_MS and at each freshness deadline (DrawSchedule).
 // Everything it loads comes from the bridge that served it; it keeps nothing
 // in browser storage.
@@ -8,7 +9,7 @@ import './drive.css';
 
 import {DriveModel, type DriveSocket, RECONNECT_MS, RENDER_MS} from './feed';
 import {type Layout, parseLayout, trackedChannels} from './layout';
-import {fetchAndParseLayout, LayoutReloader} from './reload';
+import {fetchAndParseLayout, LayoutReloader, loadField} from './reload';
 import {DrawSchedule, esc, gridStyle, METRICS, outOfView, outOfViewText, Painter, renderGridWidgets, renderShell, renderStatus, type Surface} from './view';
 
 const root = document.getElementById('drive')!;
@@ -135,7 +136,12 @@ async function run() {
           schedule.frame();
         }
       });
-  model.onLayoutCheck = reason => reloader.trigger(reason);
+  // A reconnect or a new session may be another config's: its field is
+  // read again with its layout.
+  model.onLayoutCheck = reason => {
+    reloader.trigger(reason);
+    if (reason !== 'dictionary') void loadField(model).then(() => schedule.frame());
+  };
   model.onDisconnect = () => reloader.cancelPending();
 
   const schedule = new DrawSchedule(model, t => {
@@ -165,6 +171,7 @@ async function run() {
   document.addEventListener('visibilitychange', () => schedule.frame());
   model.start(now());
   schedule.frame();
+  void loadField(model).then(() => schedule.frame());
   setInterval(() => schedule.frame(), RENDER_MS);
 }
 

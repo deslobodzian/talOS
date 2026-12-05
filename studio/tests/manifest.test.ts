@@ -200,6 +200,35 @@ test('parseManifest reads run history and code identity; older manifests lack th
       {...document, nodes: [{...nodeJson, runs: [{pid: 1}]}]})));
 });
 
+// The launcher writes "field" only when the config sets [field]: read as
+// written, absent as no field, and a malformed one refuses the manifest as
+// any malformed present member does.
+// REQ-DEV-51
+test('parseManifest reads the field; absent is none and a malformed one is refused', () => {
+  const document = {
+    session_id: 1, config_path: '/robot.toml', config_sha256: '', output_dir: '/s',
+    simulation: true, start_wall_ns: 0, end_wall_ns: 0, nodes: []
+  };
+  const raw = JSON.stringify(document).replace(
+      '"simulation":true,', '"simulation":true,"field": {"length_m": 16.5, "width_m": 8.25},');
+  assert.deepEqual(parseManifest(raw).field, {length_m: 16.5, width_m: 8.25});
+  assert.equal('field' in parseManifest(JSON.stringify(document)), false);
+  const malformed: [string, unknown][] = [
+    ['not an object', 16],
+    ['length missing', {width_m: 8}],
+    ['width missing', {length_m: 16}],
+    ['a string', {length_m: '16', width_m: 8}],
+    ['zero', {length_m: 0, width_m: 8}],
+    ['negative', {length_m: 16, width_m: -8}],
+    ['null', {length_m: 16, width_m: null}],
+  ];
+  for (const [what, field] of malformed)
+    assert.throws(() => parseManifest(JSON.stringify({...document, field})), /field/, what);
+  // Infinity and NaN are no JSON numbers; an overflowing literal reads as one.
+  assert.throws(() => parseManifest(
+      raw.replace('"length_m": 16.5', '"length_m": 1e999')), /field\.length_m/);
+});
+
 test('parseManifest rejects malformed documents', () => {
   assert.throws(() => parseManifest('not json'));
   assert.throws(() => parseManifest('{"session_id": "not a number"}'));

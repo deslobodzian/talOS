@@ -1,12 +1,12 @@
 // The driver dashboard as HTML text: a pure function of the layout, the feed
-// model and the time, so a test renders the 2026 layout with no DOM and the
+// model and the time, so a test renders a full layout with no DOM and the
 // page (main.ts) only swaps the text in. Every state that matters is told by
 // a word as well as a colour (STALE, ERROR, LOW, DOWN, ...), and every
 // string from the feed is escaped.
 
 import {channelDisplay, type Snapshot} from '../core';
 import {alertLevelName, type ActiveAlert, type LatchedAlert} from '../data/alerts';
-import {FIELD_HEIGHT_M, FIELD_WIDTH_M} from '../panels/field/geometry';
+import {type PointM, PX_PER_M, wholeFieldViewport} from '../panels/field/geometry';
 import {type DriveModel, type DriveSummary, type Link, STALE_MS, STATE_AGE_CHANNEL, type SummaryNode} from './feed';
 import type {Cell, CheckItem, Layout, Widget} from './layout';
 
@@ -212,7 +212,25 @@ function subsystemsWidget(model: DriveModel, w: Widget&{kind: 'subsystems'}): st
   return `<ul class="nodes">${rows.join('')}</ul>`;
 }
 
+// The grid's spacing, metres, for a view `span` metres across: the finest of
+// 1, 2, 5, 10, 20, 50, ... m that draws at most 40 lines each way.
+function gridStep(span: number): number {
+  if (!Number.isFinite(span)) return 1;
+  for (let decade = 1;; decade *= 10)
+    for (const step of [1, 2, 5].map(m => m * decade))
+      if (span / step <= 40) return step;
+}
+
+// The robot on the field, in WPILib field coordinates on an SVG whose y
+// points down. With the session's field (robot.toml's [field], REQ-DEV-51)
+// the view is that field, its outline the carpet, and the flip puts y =
+// width_m at the top; with none there is no outline, only a metric grid and
+// the origin's axes, the flip is about y = 0, and the view fits the robot
+// and its trail (the Field panel's whole view, in metres).
 function fieldWidget(model: DriveModel, w: Widget&{kind: 'field'}): string {
+  const field = model.field;
+  const top = field ? field.width_m : 0;
+  const shown: PointM[] = [];
   const s = model.latest;
   const x = read(s, w.channels.x), y = read(s, w.channels.y), yaw = read(s, w.channels.yaw);
   const valid = w.channels.valid ? read(s, w.channels.valid) : null;
@@ -224,9 +242,10 @@ function fieldWidget(model: DriveModel, w: Widget&{kind: 'field'}): string {
   const have = x && y && yaw && [x.value, y.value, yaw.value].every(Number.isFinite);
   if (have) {
     const deg = -yaw!.value * 180 / Math.PI;
-    robot = `<g transform="translate(${x!.value.toFixed(3)} ${(FIELD_HEIGHT_M - y!.value).toFixed(3)}) rotate(${deg.toFixed(1)})">` +
+    robot = `<g transform="translate(${x!.value.toFixed(3)} ${(top - y!.value).toFixed(3)}) rotate(${deg.toFixed(1)})">` +
         '<rect class="robot" x="-0.45" y="-0.45" width="0.9" height="0.9"/>' +
         '<path class="heading" d="M0 0 L0.6 0"/></g>';
+    shown.push({x: x!.value, y: y!.value});
     const xs = model.history(w.channels.x), ys = model.history(w.channels.y);
     const newest = xs.length && ys.length ?
         Math.min(xs[xs.length - 1].t_s, ys[ys.length - 1].t_s) : 0;
@@ -243,16 +262,35 @@ function fieldWidget(model: DriveModel, w: Widget&{kind: 'field'}): string {
       const xp = xs[ix++], yp = ys[iy++];
       if (newest - xp.t_s > w.trail_s) continue;
       if (!Number.isFinite(xp.v) || !Number.isFinite(yp.v)) continue;
-      points.push(`${xp.v.toFixed(2)},${(FIELD_HEIGHT_M - yp.v).toFixed(2)}`);
+      points.push(`${xp.v.toFixed(2)},${(top - yp.v).toFixed(2)}`);
+      shown.push({x: xp.v, y: yp.v});
     }
     if (points.length > 1) trail = `<polyline class="trail" points="${points.join(' ')}"/>`;
   } else {
     notes.push(tag('NO POSE', 'neutral'));
   }
-  return `<svg class="field" viewBox="0 0 ${FIELD_WIDTH_M} ${FIELD_HEIGHT_M}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="robot on the field">` +
-      `<rect class="carpet" x="0" y="0" width="${FIELD_WIDTH_M}" height="${FIELD_HEIGHT_M}"/>` +
-      `<line class="mid" x1="${FIELD_WIDTH_M / 2}" y1="0" x2="${FIELD_WIDTH_M / 2}" y2="${FIELD_HEIGHT_M}"/>` +
-      `${trail}${robot}</svg>` +
+  let view: string, floor: string;
+  if (field) {
+    const {length_m: length, width_m: width} = field;
+    view = `0 0 ${length} ${width}`;
+    floor = `<rect class="carpet" x="0" y="0" width="${length}" height="${width}"/>` +
+        `<line class="mid" x1="${length / 2}" y1="0" x2="${length / 2}" y2="${width}"/>`;
+  } else {
+    const px = wholeFieldViewport(null, shown);
+    const [vx, vy, vw, vh] = [px.x, px.y, px.width, px.height].map(v => v / PX_PER_M);
+    const n = (v: number) => +v.toFixed(3);
+    view = [vx, vy, vw, vh].map(n).join(' ');
+    const step = gridStep(Math.max(vw, vh));
+    const lines: string[] = [];
+    for (let gx = Math.ceil(vx / step) * step; gx <= vx + vw; gx += step)
+      lines.push(`M${n(gx)} ${n(vy)}V${n(vy + vh)}`);
+    for (let gy = Math.ceil(vy / step) * step; gy <= vy + vh; gy += step)
+      lines.push(`M${n(vx)} ${n(gy)}H${n(vx + vw)}`);
+    floor = `<path class="grid" d="${lines.join('')}"/>` +
+        '<path class="axis" d="M0 0 H1 M0 0 V-1"/>';
+  }
+  return `<svg class="field" viewBox="${view}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="robot on the field">` +
+      `${floor}${trail}${robot}</svg>` +
       (notes.length ? `<div class="row">${notes.join('')}</div>` : '');
 }
 
