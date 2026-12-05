@@ -314,7 +314,7 @@ int FirstOverlap(const mjModel& m, mjData& d, int own, int body, int robot_root,
 
 // FirstOverlap of the volume geom `own`'s bounding sphere sweeps over
 // `travel` from where d.geom_xpos puts it now: a capsule of the bounding
-// radius whose axis is that path. Exact for a sphere geom (a FUEL), larger
+// radius whose axis is that path. Exact for a sphere geom, larger
 // than the swept geom for any other. The geom is made that capsule for the
 // queries, in the model (type, size, bounding radius) and the data (pose),
 // and put back bit for bit. The axis is also cast as a ray: MuJoCo's

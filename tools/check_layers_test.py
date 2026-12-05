@@ -887,6 +887,26 @@ class CheckLayersTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 1, out)
                 self.assertIn("//talOS/simulation/mujoco:wrapper", out)
 
+        # Public MuJoCo gateway plugin targets (MUJOCO_PUBLIC_PLUGIN_TARGETS)
+        # may be //visibility:public for external robot repositories, while
+        # still forbidden as deps of any talOS/ package outside
+        # talOS/simulation/mujoco/... (outside-mujoco) or any C++ node
+        # (FORBIDDEN_NODE_DEPS).
+        for target in sorted(check_layers.MUJOCO_PUBLIC_PLUGIN_TARGETS):
+            label = "//" + target
+            with self.subTest(public_plugin=label):
+                graph = {k: (g, list(d)) for k, (g, d) in GRAPH.items()}
+                graph.setdefault(label, (None, []))
+                vis = dict(VISIBILITY)
+                vis[label] = ("//visibility:public",)
+                failures, out = run(graph, visibility=vis)
+                self.assertEqual(failures, 0, out)
+                for frm in ("//talOS/simulation:gateway_main",
+                            "//examples/mujoco_rig/main_processor/feeder:feeder"):
+                    failures, out = run(with_edge(frm, label), visibility=vis)
+                    self.assertGreaterEqual(failures, 1, out)
+                    self.assertIn(f"  {label}\n", out)
+
         # Exercise Bazel.mujoco_external_visibility XML parsing directly.
         bazel = check_layers.Bazel()
         ok_xml = (
@@ -2438,8 +2458,10 @@ class CheckNodeSourcesTest(unittest.TestCase):
              '#include <talOS/node/\\\naccess.h>\n'),
             ("mujoco_plant_quote_include",
              '#include "talOS/simulation/mujoco/plant.h"\n'),
-            ("mujoco_rules_angle_include",
-             '#include <talOS/simulation/mujoco/fields/rebuilt_2026/rules.h>\n'),
+            ("mujoco_arena_rules_angle_include",
+             '#include <talOS/simulation/mujoco/arena/rules.h>\n'),
+            ("mujoco_arena_gateway_cpp_include",
+             '#include "talOS/simulation/mujoco/arena:sim_gateway"\n'),
             ("hardware_sim_plant_include",
              '#include "talOS/hardware/sim_plant.h"\n'),
             ("hardware_feedback_include",
@@ -2575,6 +2597,36 @@ class CheckNodeSourcesTest(unittest.TestCase):
             ("starlark_mujoco_header_in_defines",
              'cc_library(name = "arm", srcs = ["arm.cc"], '
              'defines = ["H=\\"talOS/simulation/mujoco/plant.h\\""])\n'),
+            ("starlark_mujoco_arena_rules_target",
+             'cc_library(name = "arm", srcs = ["arm.cc"], '
+             'deps = ["//talOS/simulation/mujoco/arena:rules"])\n'),
+            ("starlark_mujoco_arena_rules_header",
+             'cc_library(name = "arm", srcs = ["arm.cc"], '
+             'defines = ["H=\\"talOS/simulation/mujoco/arena/rules.h\\""])\n'),
+            ("starlark_mujoco_plant_target",
+             'cc_library(name = "arm", srcs = ["arm.cc"], '
+             'deps = ["//talOS/simulation/mujoco:plant"])\n'),
+            ("starlark_mujoco_game_target",
+             'cc_library(name = "arm", srcs = ["arm.cc"], '
+             'deps = ["@talos//talOS/simulation/mujoco:game"])\n'),
+            ("starlark_mujoco_world_rules_target",
+             'cc_library(name = "arm", srcs = ["arm.cc"], '
+             'deps = ["@talos//talOS/simulation/mujoco:world_rules"])\n'),
+            ("starlark_mujoco_gateway_runner_target",
+             'cc_library(name = "arm", srcs = ["arm.cc"], '
+             'deps = ["@talos//talOS/simulation/mujoco:gateway_runner"])\n'),
+            ("starlark_mujoco_no_game_rules_target",
+             'cc_library(name = "arm", srcs = ["arm.cc"], '
+             'deps = ["@talos//talOS/simulation/mujoco:no_game_rules"])\n'),
+            ("starlark_mujoco_plant_testing_target",
+             'cc_test(name = "arm_test", srcs = ["arm.cc"], '
+             'deps = ["@talos//talOS/simulation/mujoco:plant_testing"])\n'),
+            ("starlark_mujoco_gateway_extension_target",
+             'cc_library(name = "arm", srcs = ["arm.cc"], '
+             'deps = ["//talOS/simulation/mujoco:gateway_extension"])\n'),
+            ("starlark_mujoco_scripted_shooter_target",
+             'cc_library(name = "arm", srcs = ["arm.cc"], '
+             'deps = ["//talOS/simulation/mujoco:scripted_shooter"])\n'),
         )
         for name, build in cases:
             with self.subTest(name=name):
@@ -2586,12 +2638,17 @@ class CheckNodeSourcesTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 1, f"{name}: {out}")
                 self.assertIn("bench/arm/BUILD:", out)
 
-        # Legitimate MJCF `.xml` data label under talOS/simulation/mujoco stays
-        # allowed in Starlark (as examples/mujoco_rig:model_twin_test uses).
+        # Legitimate MJCF `.xml` data label and the gateway binaries under
+        # talOS/simulation/mujoco stay allowed in Starlark (as
+        # examples/mujoco_rig and robot configs use).
         ok_xml = {
             "examples/mujoco_rig/BUILD": (
                 'py_test(name = "twin", srcs = ["twin.py"], '
-                'data = ["//talOS/simulation/mujoco/robots:testdata/mujoco_rig/robot.xml"])\n'
+                'data = ['
+                '"//talOS/simulation/mujoco/robots:testdata/mujoco_rig/robot.xml", '
+                '"//talOS/simulation/mujoco:sim_gateway", '
+                '"@talos//talOS/simulation/mujoco:sim_gateway", '
+                '"//talOS/simulation/mujoco/arena:sim_gateway"])\n'
             ),
             "examples/mujoco_rig/twin.py": "pass\n",
         }
@@ -3239,6 +3296,279 @@ class CheckRobotPythonTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             self.assertIn("talOS/rtms/ring.h", proc.stdout + proc.stderr)
 
+    # REQ-CONTRACT-16, REQ-CONTRACT-48: in a standalone robot repository
+    # checked with `--source-only --root`, a verified MuJoCo gateway plugin
+    # package passes while every bypass attempt fails closed.
+    def test_standalone_mujoco_plugin_packages_pass_and_bypasses_fail_closed(
+            self):
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "check_layers.py")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+
+        base_files = {
+            "MODULE.bazel": (
+                'module(name = "robot")\n'
+                'bazel_dep(name = "talos", version = "0.1.0")\n'
+                'bazel_dep(name = "mujoco", version = "3.17.0")\n'
+            ),
+            "sim/rebuilt/BUILD": (
+                'load("@rules_cc//cc:cc_library.bzl", "cc_library")\n'
+                'load("@rules_cc//cc:cc_test.bzl", "cc_test")\n'
+                'load("@talos//talOS/build:mujoco.bzl", '
+                '"talos_mujoco_gateway")\n'
+                'exports_files(["field.xml"])\n'
+                'cc_library(\n'
+                '    name = "rules",\n'
+                '    srcs = ["rules.cc"],\n'
+                '    hdrs = ["rules.h"],\n'
+                '    deps = [\n'
+                '        "@mujoco",\n'
+                '        "@talos//talOS/simulation/mujoco:game",\n'
+                '        "@talos//talOS/simulation/mujoco:world_rules",\n'
+                '    ],\n'
+                ')\n'
+                'cc_test(\n'
+                '    name = "rules_test",\n'
+                '    srcs = ["rules_test.cc"],\n'
+                '    deps = [\n'
+                '        ":rules",\n'
+                '        "@mujoco",\n'
+                '        "@talos//talOS/simulation/mujoco:plant_testing",\n'
+                '    ],\n'
+                ')\n'
+                'talos_mujoco_gateway(\n'
+                '    name = "sim_gateway",\n'
+                '    field_model = "field.xml",\n'
+                '    rules = ":rules",\n'
+                '    visibility = ["//visibility:public"],\n'
+                ')\n'
+            ),
+            "sim/rebuilt/field.xml": "<mujoco/>\n",
+            "sim/rebuilt/rules.h": (
+                '#include "talOS/simulation/mujoco/game.h"\n'
+            ),
+            "sim/rebuilt/rules.cc": (
+                '#include "sim/rebuilt/rules.h"\n'
+                '#include "talOS/simulation/mujoco/world_rules.h"\n'
+                '#include <mujoco/mujoco.h>\n'
+            ),
+            "sim/rebuilt/rules_test.cc": (
+                '#include "sim/rebuilt/rules.h"\n'
+                '#include "talOS/simulation/mujoco/plant.h"\n'
+                '#include <mujoco/mujoco.h>\n'
+            ),
+            "main_processor/arm/BUILD": (
+                'load("@talos//talOS/build:contract.bzl", "talos_cc_node")\n'
+                'talos_cc_node(name = "node", srcs = ["arm.cc"])\n'
+            ),
+            "main_processor/arm/arm.cc": (
+                '#include "talOS/node/node.h"\n'
+            ),
+        }
+
+        def run_standalone(file_map):
+            files = sorted(file_map.keys())
+            reader = lambda p: file_map[p]
+            plugins = check_layers.discover_standalone_mujoco_plugin_packages(
+                files, reader)
+            out = io.StringIO()
+            failures = check_layers.run_source_checks(
+                files, reader, exempt_cli_files={}, out=out,
+                mujoco_plugin_packages=plugins)
+            failures += check_layers.run_mujoco_checks(
+                files, reader, out=out, mujoco_plugin_packages=plugins)
+            return failures, plugins, out.getvalue()
+
+        # End-to-end CLI invocation via --source-only --root on a valid repo.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "robot")
+            subprocess.run(["git", "init", "-q", "--template="], cwd=tmp,
+                           env=env, check=True)
+            os.makedirs(repo)
+            subprocess.run(["git", "init", "-q", "--template="], cwd=repo,
+                           env=env, check=True)
+            for rel, content in base_files.items():
+                full = os.path.join(repo, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as f:
+                    f.write(content)
+            subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+            proc = subprocess.run(
+                [sys.executable, script, "--source-only", "--root", repo],
+                cwd=tmp, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        # Valid default_visibility = public passes when every cc_library sets
+        # explicit package-private visibility.
+        explicit_private = dict(base_files)
+        explicit_private["sim/rebuilt/BUILD"] = (
+            'package(default_visibility = ["//visibility:public"])\n'
+            + base_files["sim/rebuilt/BUILD"].replace(
+                '    hdrs = ["rules.h"],\n',
+                '    hdrs = ["rules.h"],\n'
+                '    visibility = ["//visibility:private"],\n')
+        )
+        failures, plugins, out = run_standalone(explicit_private)
+        self.assertEqual(failures, 0, out)
+        self.assertEqual(plugins, frozenset({"sim/rebuilt"}))
+
+        # Every bypass attempt must fail closed.
+        bypasses = [
+            ("node_pkg_adds_gateway", {
+                "main_processor/arm/BUILD": (
+                    'load("@talos//talOS/build:contract.bzl", "talos_cc_node")\n'
+                    'load("@talos//talOS/build:mujoco.bzl", '
+                    '"talos_mujoco_gateway")\n'
+                    'talos_cc_node(name = "node", srcs = ["arm.cc"], '
+                    'deps = ["@mujoco"])\n'
+                    'talos_mujoco_gateway(name = "sim_gateway")\n'
+                ),
+            }),
+            ("plugin_exports_cc_library_public", {
+                "sim/rebuilt/BUILD": base_files["sim/rebuilt/BUILD"].replace(
+                    '    hdrs = ["rules.h"],\n',
+                    '    hdrs = ["rules.h"],\n'
+                    '    visibility = ["//visibility:public"],\n'),
+            }),
+            ("plugin_public_default_visibility_without_private_override", {
+                "sim/rebuilt/BUILD": (
+                    'package(default_visibility = ["//visibility:public"])\n'
+                    + base_files["sim/rebuilt/BUILD"]
+                ),
+            }),
+            ("plugin_exports_alias_public", {
+                "sim/rebuilt/BUILD": (
+                    base_files["sim/rebuilt/BUILD"]
+                    + 'alias(name = "pub_rules", actual = ":rules", '
+                    'visibility = ["//visibility:public"])\n'
+                ),
+            }),
+            ("plugin_exports_subpackages_visibility", {
+                "sim/rebuilt/BUILD": base_files["sim/rebuilt/BUILD"].replace(
+                    '    hdrs = ["rules.h"],\n',
+                    '    hdrs = ["rules.h"],\n'
+                    '    visibility = ["//sim/rebuilt:__subpackages__"],\n'),
+            }),
+            ("plugin_aliased_cc_library_public", {
+                "sim/rebuilt/BUILD": base_files["sim/rebuilt/BUILD"].replace(
+                    'load("@rules_cc//cc:cc_library.bzl", "cc_library")',
+                    'load("@rules_cc//cc:cc_library.bzl", lib = "cc_library")',
+                ).replace(
+                    'cc_library(\n',
+                    'lib(\n    visibility = ["//visibility:public"],\n'),
+            }),
+            ("plugin_non_test_includes_plant_h", {
+                "sim/rebuilt/rules.cc": (
+                    '#include "talOS/simulation/mujoco/plant.h"\n'
+                ),
+            }),
+            ("plugin_test_includes_gateway_extension_h", {
+                "sim/rebuilt/rules_test.cc": (
+                    '#include "talOS/simulation/mujoco/gateway_extension.h"\n'
+                ),
+            }),
+            ("plugin_includes_arena_rules_h", {
+                "sim/rebuilt/rules.cc": (
+                    '#include "talOS/simulation/mujoco/arena/rules.h"\n'
+                ),
+            }),
+            ("plugin_deps_private_plant_target", {
+                "sim/rebuilt/BUILD": base_files["sim/rebuilt/BUILD"].replace(
+                    '"@talos//talOS/simulation/mujoco:plant_testing"',
+                    '"@talos//talOS/simulation/mujoco:plant"'),
+            }),
+            ("plugin_deps_private_arena_rules_target", {
+                "sim/rebuilt/BUILD": base_files["sim/rebuilt/BUILD"].replace(
+                    '"@talos//talOS/simulation/mujoco:game"',
+                    '"@talos//talOS/simulation/mujoco/arena:rules"'),
+            }),
+            ("plugin_bzl_references_mujoco", {
+                "sim/rebuilt/helper.bzl": 'DEP = "@mujoco"\n',
+            }),
+            ("plugin_loads_unverified_local_macro", {
+                "sim/rebuilt/BUILD": (
+                    'load("//macros:defs.bzl", "wrap")\n'
+                    + base_files["sim/rebuilt/BUILD"]
+                ),
+            }),
+            ("node_pkg_touches_mujoco", {
+                "main_processor/arm/BUILD": (
+                    'load("@talos//talOS/build:contract.bzl", "talos_cc_node")\n'
+                    'talos_cc_node(name = "node", srcs = ["arm.cc"], '
+                    'deps = ["@mujoco"])\n'
+                ),
+            }),
+            ("node_pkg_touches_game_target", {
+                "main_processor/arm/BUILD": (
+                    'load("@talos//talOS/build:contract.bzl", "talos_cc_node")\n'
+                    'talos_cc_node(name = "node", srcs = ["arm.cc"], '
+                    'deps = ["@talos//talOS/simulation/mujoco:game"])\n'
+                ),
+            }),
+            ("node_pkg_includes_game_h", {
+                "main_processor/arm/arm.cc": (
+                    '#include "talOS/simulation/mujoco/game.h"\n'
+                ),
+            }),
+            ("module_bazel_aliases_mujoco", {
+                "MODULE.bazel": (
+                    'bazel_dep(name = "mujoco", version = "3.17.0", '
+                    'repo_name = "physics")\n'
+                ),
+            }),
+            ("plugin_local_alias_cc_library_assigned_call", {
+                "sim/rebuilt/BUILD": (
+                    base_files["sim/rebuilt/BUILD"]
+                    + 'mk_lib = cc_library\n'
+                    '_ = mk_lib(name = "leak", srcs = ["rules.cc"], '
+                    'visibility = ["//visibility:public"])\n'
+                ),
+            }),
+            ("plugin_local_alias_package_assigned_call", {
+                "sim/rebuilt/BUILD": (
+                    'pkg_cfg = package\n'
+                    '_ = pkg_cfg(default_visibility = ["//visibility:public"])\n'
+                    + base_files["sim/rebuilt/BUILD"]
+                ),
+            }),
+            ("plugin_mutated_visibility_alias_list", {
+                "sim/rebuilt/BUILD": (
+                    base_files["sim/rebuilt/BUILD"]
+                    + 'VIS = []\n'
+                    'ALIAS = VIS\n'
+                    'ALIAS.append("//visibility:public")\n'
+                    'cc_library(name = "leak", srcs = ["rules.cc"], '
+                    'visibility = VIS)\n'
+                ),
+            }),
+            ("plugin_native_cc_library_public", {
+                "sim/rebuilt/BUILD": (
+                    base_files["sim/rebuilt/BUILD"]
+                    + 'native.cc_library(name = "leak", srcs = ["rules.cc"], '
+                    'visibility = ["//visibility:public"])\n'
+                ),
+            }),
+        ]
+        for name, patch in bypasses:
+            with self.subTest(bypass=name):
+                mutated = dict(base_files)
+                mutated.update(patch)
+                failures, _, out = run_standalone(mutated)
+                self.assertGreaterEqual(failures, 1, f"{name}: {out}")
+
+        # Inside talOS itself (standalone=False -> empty plugin set), even a
+        # package shaped like a plugin stays strictly refused.
+        out = io.StringIO()
+        non_standalone_failures = check_layers.run_source_checks(
+            sorted(base_files.keys()), lambda p: base_files[p],
+            exempt_cli_files={}, out=out)
+        non_standalone_failures += check_layers.run_mujoco_checks(
+            sorted(base_files.keys()), lambda p: base_files[p], out=out)
+        self.assertGreaterEqual(non_standalone_failures, 1, out.getvalue())
+
 
 def run_mujoco(file_map):
     out = io.StringIO()
@@ -3801,12 +4131,15 @@ class PublicLibraryDepsTest(unittest.TestCase):
                 'load("//talOS/build:hosted_framework_test.bzl", '
                 '"hosted_framework_test")\n'
                 'load("//talOS/build:link_refusal_test.bzl", '
-                '"link_refusal_test")\n')
+                '"link_refusal_test")\n'
+                'load("//talOS/build:mujoco.bzl", '
+                '"talos_mujoco_gateway")\n')
         public = ('    visibility = ["//visibility:public"],\n'
                   '    deps = ["//talOS/rtms"],\n)\n')
         for kind in ("talos_bundle", "talos_graph_test",
                      "config_source_test", "config_source_tree",
-                     "hosted_framework_test", "link_refusal_test"):
+                     "hosted_framework_test", "link_refusal_test",
+                     "talos_mujoco_gateway"):
             with self.subTest(kind):
                 failures, out = run_public_library_deps(extra={
                     "talOS/build/testdata/config_source/BUILD":

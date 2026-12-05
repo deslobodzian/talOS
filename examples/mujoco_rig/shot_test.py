@@ -1,19 +1,19 @@
-"""e2e: the rig's own nodes shoot its preloads into the blue HUB.
+"""e2e: the rig's own nodes shoot its preloads into the arena's blue target bin.
 
 A launcher session of main_processor/configuration/robot_sim.toml against
-the MuJoCo gateway, without --allow-graph-errors: disabled, then TELEOP; the
-sticks neutral first (teleop's OperatorArming arms), then button 3 held (the
-flywheel spins up), then buttons 3 and 4 held (the feeder runs). The match is
-read from the session's own record: telemetry's event log holds
+the arena MuJoCo gateway, without --allow-graph-errors: disabled, then TELEOP;
+the sticks neutral first (teleop's OperatorArming arms), then button 3 held
+(the flywheel spins up), then buttons 3 and 4 held (the feeder runs). The match
+is read from the session's own record: telemetry's event log holds
 /sim/state/match, the hardware bridge's holds /hw/state.
 
 Nothing here assumes the host keeps real time. The gateway drops plant time
 when the host is slow, so the session ends on the record, not the clock:
 once every preload has scored, or the schedule clock (which the match
-periods run on) is far enough past the last launch, or past the end of
-SHIFT 1. The launcher's --duration-s (Bazel's timeout less what the stop
-needs), READY_TIMEOUT_S and LOG_DUMP_TIMEOUT_S are wall-clock backstops
-against a hang only; none of them decides a pass.
+periods run on) is far enough past the last launch, or past LATEST_S. The
+launcher's --duration-s (Bazel's timeout less what the stop needs),
+READY_TIMEOUT_S and LOG_DUMP_TIMEOUT_S are wall-clock backstops against a hang
+only; none of them decides a pass.
 """
 
 import json
@@ -47,8 +47,7 @@ PRELOADS = 8
 # (rig_shot_test).
 MIN_POINTS = 7
 # Schedule-clock seconds: after the last launch, for its flight; and the
-# latest the session runs, inside SHIFT 1 (TELEOP starts at 1 s, TRANSITION
-# lasts 10 s, SHIFT 1 25 s), when seed 1's draw keeps the blue HUB counting.
+# latest the session runs, well inside the 140 s TELEOP period.
 FLIGHT_S = 3.0
 LATEST_S = 30.0
 POLL_S = 0.5
@@ -126,7 +125,7 @@ def finished(match_log):
         return False
     last = match_log[-1]
     now_s = int(last["schedule_time_us"]) * 1e-6
-    if int(last["blue_scored_count"]) >= PRELOADS or now_s >= LATEST_S:
+    if int(last["blue_points_count"]) >= PRELOADS or now_s >= LATEST_S:
         return True
     launched = [m for m in match_log if int(m["shots_count"]) >= PRELOADS]
     return bool(launched) and (

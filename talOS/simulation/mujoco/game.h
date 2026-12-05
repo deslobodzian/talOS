@@ -1,14 +1,14 @@
 #pragma once
 
 // A field's game: the WorldRules that referee it (REQ-DEV-40), what they
-// report, and the random stream their draws come from. A game is a package
-// beside its field model (fields/<game>/rules.h); the gateway's field table
-// names its factory.
+// report, and the random stream their draws come from. A custom gateway built
+// with talos_mujoco_gateway (//talOS/build:mujoco.bzl) links a rules library
+// defining MakeGatewayGameRules; the stock gateway links :no_game_rules.
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
-#include <string_view>
 
 #include "sim/sim_generated.h"
 #include "talOS/simulation/mujoco/world_rules.h"
@@ -43,12 +43,12 @@ class GameRules : public WorldRules {
   virtual bool InPlay(int /*body*/) const { return true; }
 };
 
-struct FieldEntry {
-  std::string_view name;       // [simulation.mujoco] field
-  std::string_view rlocation;  // the field model's runfile
-  // null: a field with no game
-  std::unique_ptr<GameRules> (*make_rules)(const GameOptions&);
-};
+using GameRulesFactory =
+    std::function<std::unique_ptr<GameRules>(const GameOptions&)>;
+
+// Defined by the `rules` cc_library linked into `talos_mujoco_gateway`, or by
+// `//talOS/simulation/mujoco:no_game_rules` (which returns nullptr).
+std::unique_ptr<GameRules> MakeGatewayGameRules(const GameOptions& options);
 
 // A game's random stream: splitmix64 (Steele, Lea and Flood 2014), seeded by
 // GameOptions::seed. Its outputs are fixed by the algorithm, not by a

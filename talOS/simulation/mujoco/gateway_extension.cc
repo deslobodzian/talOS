@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -18,14 +19,12 @@
 #include <utility>
 #include <vector>
 
-#include "rules_cc/cc/runfiles/runfiles.h"
 #include "sim/sim_descriptor.h"
 #include "sim/topics.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/hardware/gateway.h"
 #include "talOS/hardware/sim_plant.h"
 #include "talOS/hardware/sim_rings.h"
-#include "talOS/simulation/mujoco/fields/rebuilt_2026/rules.h"
 #include "talOS/simulation/mujoco/scripted_shooter.h"
 #include "talOS/simulation/plant_clock.h"
 
@@ -34,21 +33,6 @@ namespace talos::simulation::mujoco {
 namespace {
 
 using hardware::sim::PlantMotor;
-using rules_cc::cc::runfiles::Runfiles;
-
-// Each field model's runfiles path, from its package's `data` ($(rlocationpath)
-// in BUILD), so a robot repository that names talOS @talos finds it too, and
-// its game's rules.
-constexpr std::array<FieldEntry, 1> kFields = {{
-    {"rebuilt_2026", TALOS_MUJOCO_FIELD_REBUILT_2026, &MakeRebuilt2026Rules},
-}};
-
-const FieldEntry* FindField(std::string_view name) {
-  for (const FieldEntry& entry : kFields) {
-    if (entry.name == name) return &entry;
-  }
-  return nullptr;
-}
 
 // The game message a packet carries is the game's, whole.
 static_assert(std::tuple_size_v<decltype(FmsReport::game_specific_message)> ==
@@ -83,42 +67,6 @@ struct ScopedHook {
 
 }  // namespace
 
-std::span<const FieldEntry> GatewayFields() { return kFields; }
-
-FieldResolver RunfilesFieldResolver(std::string argv0) {
-  return [argv0 = std::move(argv0)](std::string_view field) -> std::string {
-    const FieldEntry* known = FindField(field);
-    if (known == nullptr) {
-      throw std::invalid_argument(
-          "[simulation.mujoco] field = '" + std::string(field) +
-          "': the MuJoCo gateway has no such field model");
-    }
-    const std::string rlocation(known->rlocation);
-    // The environment's runfiles first (bazel test, talos_sim), then the tree
-    // beside the binary: a launcher started by `bazel run` may export its own
-    // runfiles, which do not hold this program's data.
-    std::array<std::unique_ptr<Runfiles>, 2> candidates = {
-        std::unique_ptr<Runfiles>(
-            Runfiles::Create(argv0, BAZEL_CURRENT_REPOSITORY)),
-        std::unique_ptr<Runfiles>(
-            Runfiles::Create(argv0, "", "", BAZEL_CURRENT_REPOSITORY)),
-    };
-    for (const auto& runfiles : candidates) {
-      if (runfiles == nullptr) continue;
-      const std::string path = runfiles->Rlocation(rlocation);
-      std::error_code ec;
-      if (!path.empty() && std::filesystem::is_regular_file(path, ec)) {
-        return path;
-      }
-    }
-    throw std::invalid_argument(
-        "[simulation.mujoco] field = '" + std::string(field) +
-        "': " + rlocation + " is not in the runfiles of " + argv0 +
-        " (run it with bazel run or bazel test, or from bazel-bin after "
-        "building it)");
-  };
-}
-
 MujocoGatewayExtension::MujocoGatewayExtension(Options options)
     : options_(std::move(options)) {}
 
@@ -144,10 +92,6 @@ void MujocoGatewayExtension::Configure(
         "[simulation.mujoco])");
   }
   const config::SimulationMujocoConfig& model = *config.simulation.mujoco;
-  if (!model.field.empty() && !options_.field) {
-    throw std::invalid_argument("[simulation.mujoco] field = '" + model.field +
-                                "': no field resolver was configured");
-  }
 
   // The motors as the backend will bind them (config.hardware carries the
   // same local motor types the gateway hands SetLocalMotorTypes): one source
@@ -158,7 +102,9 @@ void MujocoGatewayExtension::Configure(
       hardware::sim::PhysicsSimBackend::PlantMotors(config.hardware);
 
   const std::string field_xml =
-      model.field.empty() ? std::string() : options_.field(model.field);
+      !model.field_model.empty()
+          ? model.field_model
+          : (options_.default_field ? options_.default_field() : std::string());
 
   // Build all owned state in locals first (new_plant declared after new_rules
   // and new_game so exception unwind destroys new_plant before the rules it
@@ -174,6 +120,30 @@ void MujocoGatewayExtension::Configure(
                            .start_yaw_rad = options.start_yaw_rad,
                            .sleeping = model.sleeping},
                 motors);
+
+  const mjModel& compiled = *new_plant->model();
+  if (config.simulation.start_pose) {
+    const int centre = mj_name2id(&compiled, mjOBJ_SITE, "field_centre");
+    if (centre >= 0 && compiled.site_bodyid[centre] == 0) {
+      const mjtNum* pos =
+          compiled.site_pos + static_cast<std::ptrdiff_t>(3) * centre;
+      if (std::isfinite(pos[0]) && pos[0] > 0.0 && std::isfinite(pos[1]) &&
+          pos[1] > 0.0) {
+        const auto check_extent = [&](const char* key, double value,
+                                      double extent_m) {
+          if (!(value >= 0.0 && value <= extent_m)) {
+            std::ostringstream message;
+            message << "[simulation.start_pose] " << key << " = " << value
+                    << " is off the field, whose floor spans " << key
+                    << " 0 to " << extent_m;
+            throw std::invalid_argument(message.str());
+          }
+        };
+        check_extent("x_m", config.simulation.start_pose->x_m, 2.0 * pos[0]);
+        check_extent("y_m", config.simulation.start_pose->y_m, 2.0 * pos[1]);
+      }
+    }
+  }
 
   if (new_plant->chassis()) {
     const toml::node_view<const toml::node> simulation =
@@ -199,7 +169,6 @@ void MujocoGatewayExtension::Configure(
   // other bodies hang below it and have no free joint), in body order, at
   // most kMaxGamePieces, all of one bounding radius.
   std::vector<int> new_piece_bodies;
-  const mjModel& compiled = *new_plant->model();
   for (int body = 1; body < compiled.nbody; ++body) {
     if (body == new_plant->robot_root_body() ||
         compiled.body_jntnum[body] < 1) {
@@ -214,8 +183,8 @@ void MujocoGatewayExtension::Configure(
   }
   if (new_piece_bodies.size() > kMaxGamePieces) {
     throw std::invalid_argument(
-        "[simulation.mujoco] field = '" + model.field + "': the model has " +
-        std::to_string(new_piece_bodies.size()) +
+        "[simulation.mujoco] field_model = '" + field_xml +
+        "': the model has " + std::to_string(new_piece_bodies.size()) +
         " game pieces (free bodies besides the robot), more than the " +
         std::to_string(kMaxGamePieces) + " /sim/telemetry/pieces carries");
   }
@@ -231,14 +200,14 @@ void MujocoGatewayExtension::Configure(
     const float radius = radius_of(body);
     if (!std::isfinite(radius) || radius < 0.0F) {
       throw std::invalid_argument(
-          "[simulation.mujoco] field = '" + model.field + "': game piece " +
+          "[simulation.mujoco] field_model = '" + field_xml + "': game piece " +
           BodyName(compiled, body) + " has a non-finite or negative radius");
     }
     if (radius != first_radius) {
       throw std::invalid_argument(
-          "[simulation.mujoco] field = '" + model.field + "': game pieces " +
-          BodyName(compiled, new_piece_bodies.front()) + " and " +
-          BodyName(compiled, body) +
+          "[simulation.mujoco] field_model = '" + field_xml +
+          "': game pieces " + BodyName(compiled, new_piece_bodies.front()) +
+          " and " + BodyName(compiled, body) +
           " differ in radius; /sim/telemetry/pieces carries one");
     }
   }
@@ -256,7 +225,7 @@ void MujocoGatewayExtension::Configure(
                       .closed_reads = input.sim_sensor.closed_reads});
   }
   // World rules, before the plant's first step: the robot's scripted
-  // shooters, then the field's game, so a FUEL a shooter launches in a step
+  // shooters, then the field's game, so a piece a shooter launches in a step
   // is judged at its exit in that step. A bad contract throws
   // std::invalid_argument naming the element: a config refusal.
   std::unique_ptr<WorldRules> shooters =
@@ -267,10 +236,11 @@ void MujocoGatewayExtension::Configure(
     new_rules.push_back(std::move(shooters));
     new_shooters = typed;
   }
-  if (const FieldEntry* field = FindField(model.field);
-      field != nullptr && field->make_rules != nullptr) {
-    new_game = field->make_rules(GameOptions{.seed = model.seed});
-    new_plant->AddRules(*new_game);
+  if (options_.make_rules) {
+    new_game = options_.make_rules(GameOptions{.seed = model.seed});
+    if (new_game != nullptr) {
+      new_plant->AddRules(*new_game);
+    }
   }
   const uint32_t new_pieces_every = PiecesEveryTicks(config.hardware.period_us);
   std::optional<ipc::Publisher<::sim::MatchState>> new_publisher;

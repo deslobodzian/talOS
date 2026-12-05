@@ -15,6 +15,7 @@ NODES = [
 
 # Every file robot_sim.toml reads besides itself.
 CONFIG_FILES = [
+    "//examples/mujoco_rig/main_processor/configuration:mujoco/field.xml",
     "//examples/mujoco_rig/main_processor/configuration:mujoco/robot.xml",
     "//examples/mujoco_rig/main_processor/configuration:robot.toml",
     "//examples/mujoco_rig/main_processor/configuration:subsystems/feeder.toml",

@@ -1,6 +1,6 @@
 // The generated example models (REQ-DEV-41) against the plant's rules and
 // the conventions README.md states: each assembles on the flat carpet and the
-// 2026 field, binds every motor its parameter file names and carries a
+// test arena, binds every motor its parameter file names and carries a
 // scripted-shooter contract MakeScriptedShooters accepts; each motor's joint
 // carries the inertia worked by hand from its parameter file; each exit and
 // each preload site clears the robot's geoms; each beam break closes on a piece
@@ -51,7 +51,7 @@ constexpr double kR = 0.0328;
 constexpr double kKt = 0.01937;
 constexpr double kKe = 0.01899;
 constexpr double kBm = 2e-4;
-constexpr double kPieceRadiusM = 0.07506;  // the parameter files' game piece
+constexpr double kPieceRadiusM = 0.075;  // the parameter files' game piece
 constexpr double kExitCheckM = 0.3;
 constexpr double kStepS = 0.005;
 
@@ -195,7 +195,7 @@ std::string TestField(const std::string& name, const std::string& bodies) {
   std::ofstream(path) << R"(<mujoco><worldbody>
   <geom name="carpet_robot" type="plane" size="20 20 0.1" contype="16"
         conaffinity="0" condim="3" friction="0.8 0.005 0.0001"/>
-  <geom name="carpet_fuel" type="plane" size="20 20 0.1" contype="8"
+  <geom name="carpet_piece" type="plane" size="20 20 0.1" contype="8"
         conaffinity="0" condim="6" friction="0.8 0.001 0.01"/>
 )" << bodies << "</worldbody></mujoco>";
   return path;
@@ -252,7 +252,7 @@ bool IsRobotGeom(const mjModel* m, int geom, int root) {
 
 class RobotModelTest : public ::testing::TestWithParam<Robot> {};
 
-// REQ-DEV-41: one model assembles on the flat carpet and on the 2026 field
+// REQ-DEV-41: one model assembles on the flat carpet and on the test arena
 // (self-contained, the collision contract, names clear of the field's), and
 // every motor its parameter file names binds an actuator that is not light,
 // whose inertia J_act (plant.h's Binding: free flight at the reference pose,
@@ -487,7 +487,7 @@ TEST_P(RobotModelTest, BeamBreaksCloseOnAPieceInTheirPath) {
   }
 }
 
-// The FUEL pieces of a test field, one at each of the robot's preload sites.
+// The game pieces of a test field, one at each of the robot's preload sites.
 std::string PreloadPieces(const Robot& robot) {
   const Alone alone = CompileAlone(robot);
   std::string pieces;
@@ -499,7 +499,7 @@ std::string PreloadPieces(const Robot& robot) {
     mju_copy3(centre.data(), At(alone.data->site_xpos, 3, site));
     pieces += "<body name=\"piece_" + std::to_string(k) + "\" pos=\"" +
               Xyz(centre.data()) +
-              "\"><freejoint/><geom type=\"sphere\" size=\"0.07506\" "
+              "\"><freejoint/><geom type=\"sphere\" size=\"0.075\" "
               "mass=\"0.215\" contype=\"2\" conaffinity=\"15\" "
               "friction=\"0.7 0.005 0.0001\" solref=\"0.02 1\" "
               "solimp=\"0.9 0.95 0.001\"/></body>\n";
@@ -509,10 +509,10 @@ std::string PreloadPieces(const Robot& robot) {
 
 // REQ-DEV-41, REQ-DEV-39: from preloads to launches on a generated model,
 // with the real scripted shooter (MakeScriptedShooters, AddRules). Both
-// examples keep only a single layer of FUEL over the gate (see README.md
+// examples keep only a single layer of pieces over the gate (see README.md
 // "Hopper and feeder", pinned on a strictly single-layer floor hopper in
-// SingleLayerHopperFeedsEveryPiece below). A piece
-// of the field's FUEL at every preload site; the flywheel at kFlywheelVolts
+// SingleLayerHopperFeedsEveryPiece below). A game piece at every preload site;
+// the flywheel at kFlywheelVolts
 // from the start (about 34 rps); 2 s to settle and kHoldS more with the
 // feeder's motor neutral, in which nothing launches; then the feeder at each
 // of kFeedVolts, in which all eight launch within kFeedS. Each launched piece
@@ -625,10 +625,10 @@ TEST_P(RobotModelTest, HopperHoldsThenFeedsEveryPreloadToALaunch) {
 }
 
 // REQ-DEV-41: pins talOS/simulation/mujoco/robots/README.md ("Hopper and
-// feeder"): "Only a single layer of FUEL over the gate is promised to feed:
+// feeder"): "Only a single layer of pieces over the gate is promised to feed:
 // a hopper that stacks pieces above the feeder roller can arch and stop
 // feeding, and the generator does not refuse that layout."
-// Six FUEL placed in a single layer on the sloped floor (the two floor rows
+// Six pieces placed in a single layer on the sloped floor (the two floor rows
 // preload_0..5, with no upper layer pushing down and staggered +/-2 cm in y
 // to break lateral symmetry) all sit below the feeder roller's underside and
 // feed to six launches within kFeedS at each of README.md's feed voltages.
@@ -671,7 +671,7 @@ TEST_P(RobotModelTest, SingleLayerHopperFeedsEveryPiece) {
     centres.push_back(centre);
     pieces += "<body name=\"piece_" + std::to_string(k) + "\" pos=\"" +
               Xyz(centre.data()) +
-              "\"><freejoint/><geom type=\"sphere\" size=\"0.07506\" "
+              "\"><freejoint/><geom type=\"sphere\" size=\"0.075\" "
               "mass=\"0.215\" contype=\"2\" conaffinity=\"15\" "
               "friction=\"0.7 0.005 0.0001\" solref=\"0.02 1\" "
               "solimp=\"0.9 0.95 0.001\"/></body>\n";
@@ -741,7 +741,7 @@ TEST_P(RobotModelTest, HeldPieceStaysInThePocketForHalfASecond) {
   mju_copy3(exit_pos.data(), At(alone.data->site_xpos, 3, exit_site));
   const std::string bodies =
       "<body name=\"piece_0\" pos=\"" + Xyz(start.data()) +
-      "\"><freejoint/><geom type=\"sphere\" size=\"0.07506\" mass=\"0.215\" "
+      "\"><freejoint/><geom type=\"sphere\" size=\"0.075\" mass=\"0.215\" "
       "contype=\"2\" conaffinity=\"15\" friction=\"0.7 0.005 0.0001\" "
       "solref=\"0.02 1\" solimp=\"0.9 0.95 0.001\"/></body>\n"
       "<body name=\"exit_blocker\" mocap=\"true\" pos=\"" +
@@ -981,14 +981,14 @@ TEST(RobotModelSwerveTest, PositiveSteerTurnsTheModuleCounterClockwise) {
   }
 }
 
-// REQ-DEV-41: the swerve example passes under a TRENCH of the 2026 field.
-// Placed 1.4 m before the outpost-side TRENCH's arm, centred in its opening,
-// it drives straight at kDriveVolts and within kDriveS its back bumper is
-// beyond the arm, no robot geom having touched a TRENCH geom.
-TEST(RobotModelFieldTest, SwerveRobotPassesUnderATrench) {
+// REQ-DEV-41: the swerve example passes under the test arena's overhead
+// clearance bar (bottom z = 0.565 m). Placed 1.4 m before the bar, centred in
+// its opening, it drives straight at kDriveVolts and within kDriveS its back
+// bumper is beyond the bar, no robot geom having touched an overhead geom.
+TEST(RobotModelFieldTest, SwerveRobotPassesUnderAnOverheadClearance) {
   constexpr double kDriveVolts = 6.0;
   constexpr double kDriveS = 3.0;
-  constexpr double kArmFarXM = 4.6256 + 0.0762;  // hub x + 3 in
+  constexpr double kBarFarXM = 4.6 + 0.08;
   constexpr double kBackBumperM = 0.34925 + 0.085;
   const Robot& robot = Robots()[0];
   ASSERT_STREQ(robot.name, "swerve_robot");
@@ -1007,7 +1007,7 @@ TEST(RobotModelFieldTest, SwerveRobotPassesUnderATrench) {
     }
   }
   double t = 0.0;
-  for (; t < kDriveS && At(d->xpos, 3, chassis)[0] - kBackBumperM <= kArmFarXM;
+  for (; t < kDriveS && At(d->xpos, 3, chassis)[0] - kBackBumperM <= kBarFarXM;
        t += kStepS) {
     ASSERT_TRUE(plant->Step(1, drives)) << plant->failure();
     for (int c = 0; c < d->ncon; ++c) {
@@ -1016,16 +1016,16 @@ TEST(RobotModelFieldTest, SwerveRobotPassesUnderATrench) {
       for (const auto& [own, other] : {std::pair{g1, g2}, std::pair{g2, g1}}) {
         const char* name = mj_id2name(m, mjOBJ_GEOM, other);
         if (IsRobotGeom(m, own, root) && name != nullptr &&
-            std::string_view(name).starts_with("blue_trench_")) {
+            std::string_view(name).starts_with("overhead_")) {
           ADD_FAILURE() << mj_id2name(m, mjOBJ_GEOM, own) << " touches " << name
                         << " at " << t << " s";
         }
       }
     }
   }
-  EXPECT_GT(At(d->xpos, 3, chassis)[0] - kBackBumperM, kArmFarXM)
+  EXPECT_GT(At(d->xpos, 3, chassis)[0] - kBackBumperM, kBarFarXM)
       << "after " << t << " s";
-  std::cout << "under the TRENCH in " << t << " s\n";
+  std::cout << "under the overhead bar in " << t << " s\n";
 }
 
 // REQ-DEV-41: on the flat carpet with no drive, 2 s from its authored pose

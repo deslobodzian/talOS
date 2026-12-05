@@ -15,8 +15,9 @@ and what is undecided.
 
 **What it gives.** Under the MuJoCo gateway
 ([talOS/simulation/mujoco](talOS/simulation/mujoco/README.md)), a simulated
-camera stops seeing a tag that a HUB, a TOWER, another robot or a pile of
-FUEL hides, and its view tilts when the robot pitches over a BUMP. Pose
+camera stops seeing a tag that a field structure, another robot or a pile of
+game pieces hides, and its view tilts when the robot pitches over a floor
+obstacle. Pose
 estimation is then tested against the dropouts and the tilted views a real
 match produces.
 
@@ -92,36 +93,35 @@ processor NetworkTables client.
 **Undecided.** Wire protocol bump versus NetworkTables dependency on the
 main processor.
 
-## MUJOCO-GEN-1 — Generated robots crossing the 2026 BUMP at low speed
+## MUJOCO-GEN-1 — Generated robots crossing floor ramps and obstacles at low speed
 
-**What it gives.** Generated swerve robots climb the 2026 BUMP cleanly at
-low speed (e.g., 4 V) rather than needing run-up momentum.
+**What it gives.** Generated swerve robots climb field floor obstacles cleanly
+at low speed (e.g., 4 V) rather than needing run-up momentum.
 
 **What exists today.** `talOS/simulation/mujoco/robots/generate_robot.py`
-refuses `bumpers.bottom_m` at or above the FUEL radius (0.07506 m, so a
-bumper cannot ride over a piece), while slow crossing of the 2026 BUMP needs
-about 0.078 m clearance under every geom for the swerve example's wheelbase
-and wheel radius; the example stops at the lip at 4 V and crosses at 12 V
-from ~0.2 m run-up, pitching up to ~50 degrees
+refuses `bumpers.bottom_m` at or above the game-piece radius (so a bumper
+cannot ride over a piece), while slow crossing of a pitched floor obstacle can
+require more under-chassis clearance than the piece radius for a given
+wheelbase and wheel radius
 ([robots README](talOS/simulation/mujoco/robots/README.md)).
 
 **Approach.** Support student-describable geometry (chamfered/tapered bumper
 profiles, larger wheels, or wheelbase options) without relaxing the bumper
 clearance rule.
 
-**Chosen over.** Relaxing `bumpers.bottom_m` above the FUEL radius, which
+**Chosen over.** Relaxing `bumpers.bottom_m` above the game-piece radius, which
 breaks piece interaction.
 
 **First step.** Prototype the geometry parameter in `generate_robot.py` with
-a `rebuilt_2026` 4 V BUMP-crossing component test.
+a low-speed obstacle-crossing component test.
 
 **Undecided.** Which geometry parameters students should specify.
 
 ## MUJOCO-GEN-2 — Single-roller intake-and-feed path in the robot generator
 
 **What it gives.** Generated models can describe a robot whose intake roller
-runs forward to collect FUEL and backward to feed the shooter, matching
-single-roller mechanisms like the 2026 robot.
+runs forward to collect game pieces and backward to feed the shooter, matching
+single-roller intake/feeder mechanisms.
 
 **What exists today.** `talOS/simulation/mujoco/robots/generate_robot.py`
 builds only one feed topology: a separate intake roller plus a dedicated
@@ -134,7 +134,7 @@ and configurable shooter direction in `generate_robot.py`.
 **Chosen over.** Hand-authoring MJCF XML for every single-roller robot.
 
 **First step.** Add the topology option to `generate_robot.py` and a
-component test that collects, holds, and launches FUEL with one motor.
+component test that collects, holds, and launches game pieces with one motor.
 
 **Undecided.** Exact TOML parameter schema and hopper-retention geometry.
 

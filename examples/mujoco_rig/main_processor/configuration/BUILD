@@ -12,6 +12,7 @@ package(default_visibility = ["//visibility:public"])
 # robot_sim.toml, the simulation-only config, includes it and has its own
 # robot_sim_manifest.bzl.
 exports_files([
+    "mujoco/field.xml",
     "mujoco/robot.xml",
     "robot.toml",
     "robot_sim.toml",

@@ -38,8 +38,7 @@ node = "//talOS/telemetry:node"
 
 _MUJOCO = dict(
     simulator='sim_gateway = "//talOS/simulation/mujoco:sim_gateway"\n',
-    simulation='\n[simulation.mujoco]\nrobot_model = "robot.xml"\n'
-               'field = "rebuilt_2026"\n')
+    simulation='\n[simulation.mujoco]\nrobot_model = "robot.xml"\n')
 _PLAIN = dict(simulator="", simulation="")
 
 

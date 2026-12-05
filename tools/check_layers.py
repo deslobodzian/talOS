@@ -22,8 +22,13 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
   program or studio/;
 - talOS/geometry never depends on talOS/trajectory; non-testonly
   talOS/trajectory depends within talOS/ only on talOS/geometry;
-- only talOS/simulation/mujoco/... links or has visibility to C++ libraries
-  under talOS/simulation/mujoco/...;
+- only talOS/simulation/mujoco/... links C++ libraries under
+  talOS/simulation/mujoco/... inside this repository, and only the five
+  public MuJoCo gateway plugin targets (`MUJOCO_PUBLIC_PLUGIN_TARGETS`:
+  `:world_rules`, `:game`, `:no_game_rules`, `:gateway_runner`, and testonly
+  `:plant_testing`) may have visibility outside `talOS/simulation/mujoco/...`
+  (for external robot repositories building custom gateways via
+  `talos_mujoco_gateway`);
 - every tracked `talOS/<pkg>` package and top-level Bazel root is explicitly
   mapped to a layer (unmapped packages/roots fail closed); an in-tree robot,
   a top-level directory holding `main_processor/configuration/robot.toml` as
@@ -47,6 +52,7 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
   `//talOS/telemetry:{telemetry,channels}`, `//talOS/teleop:teleop`,
   `//talOS/node_api:node_api`, `//talOS/bridge:node_lib`,
   `//talOS/introspection:{registry,reporter}`, `//talOS/launcher:launcher_lib`,
+  `//talOS/simulation/mujoco/...` (including `MUJOCO_PUBLIC_PLUGIN_TARGETS`),
   or internal `//talOS/node:*` targets (anything in `//talOS/node:*` other than
   `//talOS/node:node`);
 - structural Bazel visibility enforcement (RULES.md 2): privileged
@@ -61,10 +67,10 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
   `//talOS/introspection:{registry,reporter}`, `//talOS/launcher:launcher_lib`,
   `//talOS/hardware:hardware`, `//talOS/ipc:ipc`, and every `cc_library`,
   `cc_shared_library`, `cc_import`, or `alias` under
-  `//talOS/simulation/mujoco/...`) are never
-  `//visibility:public` or `//:__subpackages__`, MuJoCo confined targets are
-  never visible outside `//talOS/simulation/mujoco/...`, and none are visible
-  to robot/example/bench/scaffold golden node packages (except
+  `//talOS/simulation/mujoco/...` outside `MUJOCO_PUBLIC_PLUGIN_TARGETS`) are
+  never `//visibility:public` or `//:__subpackages__`, confined MuJoCo targets
+  are never visible outside `//talOS/simulation/mujoco/...`, and none are
+  visible to robot/example/bench/scaffold golden node packages (except
   `//talOS/hardware:hardware` and `//talOS/ipc:ipc` for
   `//bench/main_processor/swerve_module` which hosts
   the standalone `:send_target` CLI).
@@ -119,7 +125,15 @@ constant (or constant concatenation, format or join) that is a `@mujoco`
 label (including Bzlmod canonical labels), a `load` from `@mujoco` or
 `//talOS/simulation/mujoco`, and a `repo_name` / `use_repo` alias in any
 `MODULE.bazel` or `*.MODULE.bazel` file: only that package may depend on MuJoCo
-(docs/METHODOLOGY.md §13).
+(docs/METHODOLOGY.md §13). In standalone robot repositories checked with
+`--source-only --root`, a verified MuJoCo gateway plugin package (one whose
+`BUILD`/`BUILD.bazel` loads and calls `talos_mujoco_gateway` from
+`@talos//talOS/build:mujoco.bzl`, contains no node rule, and exports no
+`cc_library`/`cc_import`/`cc_shared_library`/`objc_library`/`alias` outside
+that package) may depend on `@mujoco` and `MUJOCO_PUBLIC_PLUGIN_TARGETS` in its
+`BUILD`/`BUILD.bazel` and include `talOS/simulation/mujoco/{game,world_rules}.h`
+(plus `talOS/simulation/mujoco/plant.h` in `*_test.cc`/`*_test.h` only); every
+other package and `.bzl` file remains strictly confined.
 
 It also reads every tracked `.py` file in the same robot trees, their tests
 included (run_python_checks; robot tests have the public talos.testing and
@@ -379,6 +393,22 @@ MUJOCO_CONFINED_KINDS = (
     "alias",
 )
 
+# Public MuJoCo gateway plugin targets: visible to external robot
+# repositories so they can define GameRules and build custom gateways with
+# talos_mujoco_gateway (//talOS/build:mujoco.bzl), while still forbidden as
+# dependencies of C++ nodes (FORBIDDEN_NODE_DEPS) and of packages outside
+# talOS/simulation/mujoco/... within this repository (outside-mujoco).
+# :plant_testing is testonly so only external rules tests can link it, and
+# run_public_library_deps_checks enforces that none of the non-testonly
+# targets leak confined MuJoCo or framework internals through `deps`.
+MUJOCO_PUBLIC_PLUGIN_TARGETS = frozenset({
+    "talOS/simulation/mujoco:world_rules",
+    "talOS/simulation/mujoco:game",
+    "talOS/simulation/mujoco:no_game_rules",
+    "talOS/simulation/mujoco:gateway_runner",
+    "talOS/simulation/mujoco:plant_testing",
+})
+
 # Privileged framework libraries outside the stack's transport layers: no
 # node depends on one directly, and none is visible to a node package. Both
 # FORBIDDEN_NODE_DEPS and RESTRICTED_INTERNAL_TARGETS list them.
@@ -399,11 +429,9 @@ _PRIVILEGED_FRAMEWORK_LIBRARIES = (
     "talOS/simulation:schedules",
     "talOS/simulation:gateway_main",
     "talOS/simulation/mujoco:gateway_extension",
-    "talOS/simulation/mujoco:game",
     "talOS/simulation/mujoco:plant",
     "talOS/simulation/mujoco:scripted_shooter",
-    "talOS/simulation/mujoco:world_rules",
-    "talOS/simulation/mujoco/fields/rebuilt_2026:rules",
+    "talOS/simulation/mujoco/arena:rules",
 )
 FORBIDDEN_NODE_DEPS = (
     "talOS/rtms/...",
@@ -413,6 +441,7 @@ FORBIDDEN_NODE_DEPS = (
     "talOS/node:*",
     "talOS/devices:access",
     "talOS/devices:access_hdr",
+    "talOS/simulation/mujoco/...",
     *_PRIVILEGED_FRAMEWORK_LIBRARIES,
 )
 FORBIDDEN_NODE_DEPS_EXCLUDE = ("talOS/node:node",)
@@ -625,6 +654,21 @@ FORBIDDEN_INCLUDE_PREFIXES = (
     "talOS/node_api/",
 )
 MUJOCO_INCLUDE_PREFIX_LOWER = "talos/simulation/mujoco/"
+MUJOCO_TARGET_PREFIX_LOWER = "talos/simulation/mujoco:"
+MUJOCO_PUBLIC_PLUGIN_TARGETS_LOWER = frozenset(
+    t.lower() for t in MUJOCO_PUBLIC_PLUGIN_TARGETS)
+MUJOCO_STARLARK_GATEWAY_BINARIES_LOWER = frozenset({
+    "talos/simulation/mujoco:sim_gateway",
+    "talos/simulation/mujoco/arena:sim_gateway",
+})
+MUJOCO_PLUGIN_CPP_HEADERS_LOWER = frozenset({
+    "talos/simulation/mujoco/game.h",
+    "talos/simulation/mujoco/world_rules.h",
+})
+MUJOCO_PLUGIN_TEST_CPP_HEADERS_LOWER = (
+    MUJOCO_PLUGIN_CPP_HEADERS_LOWER | frozenset({
+        "talos/simulation/mujoco/plant.h",
+    }))
 NEVER_EXEMPT_INCLUDES = frozenset({
     "talOS/node/access.h",
     "talOS/node/internal.h",
@@ -957,11 +1001,12 @@ def run(backend, out=sys.stdout, robots=()):
               file=out)
     # Structural Bazel visibility checks (RULES.md 2): none of the
     # restricted targets (including every cc_library under
-    # talOS/simulation/mujoco/...) may be //visibility:public or
-    # //:__subpackages__, and node packages may not see targets restricted to
-    # framework/CLI packages.
+    # talOS/simulation/mujoco/... outside MUJOCO_PUBLIC_PLUGIN_TARGETS) may be
+    # //visibility:public or //:__subpackages__, and node packages may not see
+    # targets restricted to framework/CLI packages.
     mujoco_libs = tuple(
-        label.removeprefix("//") for label in backend.mujoco_cc_libraries())
+        label.removeprefix("//") for label in backend.mujoco_cc_libraries()
+        if label.removeprefix("//") not in MUJOCO_PUBLIC_PLUGIN_TARGETS)
     restricted_internal = tuple(dict.fromkeys(
         RESTRICTED_INTERNAL_TARGETS + mujoco_libs))
     all_restricted = restricted_internal + RESTRICTED_WIRE_TARGETS
@@ -1518,19 +1563,44 @@ def _normalize_include(header):
     return norm
 
 
-def _is_forbidden_include(norm, *, starlark=False):
+def _is_forbidden_include(norm, *, starlark=False, mujoco_plugin=False,
+                          is_test_cpp=False):
     lower = norm.lower()
     if lower in FORBIDDEN_INCLUDE_EXACT_LOWER:
         return True
     if lower.startswith(FORBIDDEN_INCLUDE_PREFIXES_LOWER):
         return True
-    if lower.startswith(MUJOCO_INCLUDE_PREFIX_LOWER):
+    if (lower == "talos/simulation/mujoco" or
+            lower.startswith(MUJOCO_INCLUDE_PREFIX_LOWER) or
+            lower.startswith(MUJOCO_TARGET_PREFIX_LOWER)):
         # C++ code outside talOS/ may never include anything under
-        # talOS/simulation/mujoco/; Starlark data/env labels to MJCF `.xml`
-        # models (e.g. examples/mujoco_rig:model_twin_test) stay allowed.
-        if not starlark or not lower.endswith(".xml"):
+        # talOS/simulation/mujoco/, except inside a verified standalone
+        # MuJoCo gateway plugin package (game.h, world_rules.h, and in
+        # *_test.cc / *_test.h only plant.h). Starlark data/env labels to
+        # MJCF `.xml` models and the gateway binaries stay allowed; verified
+        # standalone plugin BUILD files may also reference
+        # MUJOCO_PUBLIC_PLUGIN_TARGETS.
+        if starlark:
+            if (lower.endswith(".xml") or
+                    lower in MUJOCO_STARLARK_GATEWAY_BINARIES_LOWER):
+                return False
+            if (mujoco_plugin and
+                    lower in MUJOCO_PUBLIC_PLUGIN_TARGETS_LOWER):
+                return False
             return True
+        if mujoco_plugin:
+            allowed = (MUJOCO_PLUGIN_TEST_CPP_HEADERS_LOWER if is_test_cpp
+                       else MUJOCO_PLUGIN_CPP_HEADERS_LOWER)
+            if lower in allowed:
+                return False
+        return True
     return False
+
+
+def _is_plugin_test_cpp(path):
+    """True for `*_test.cc` and `*_test.h` test files."""
+    base = posixpath.basename(path).lower()
+    return base.endswith(("_test.cc", "_test.h"))
 
 
 def _is_non_cpp_include(norm):
@@ -1541,7 +1611,7 @@ def _is_non_cpp_include(norm):
     return posixpath.splitext(base)[1].lower() in FORBIDDEN_INCLUDE_SUFFIXES
 
 
-def scan_cpp_text(path, text):
+def scan_cpp_text(path, text, *, mujoco_plugin=False, is_test_cpp=False):
     """Returns a list of SourceViolation found in one C++ source/header."""
     # GCC and Clang accept a leading UTF-8 BOM before line-1 directives.
     text = text.removeprefix("\ufeff")
@@ -1573,7 +1643,8 @@ def scan_cpp_text(path, text):
             else:
                 raw_header = hm.group(1) if hm.group(1) is not None else hm.group(2)
                 norm = _normalize_include(raw_header)
-                if _is_forbidden_include(norm):
+                if _is_forbidden_include(norm, mujoco_plugin=mujoco_plugin,
+                                         is_test_cpp=is_test_cpp):
                     violations.append(SourceViolation(
                         path, lineno, "forbidden-include",
                         f"#{directive} \"{raw_header}\" (normalized: {norm})",
@@ -2342,7 +2413,7 @@ def _is_empty_starlark_includes(node, bindings, seen=frozenset()):
     return False
 
 
-def scan_starlark_ast(path, tree):
+def scan_starlark_ast(path, tree, *, mujoco_plugin=False):
     """Refuses BUILD / `.bzl` string constants carrying bypass symbols,
     token pasting, C++ trigraphs, forbidden header paths, or forbidden
     `-include`/`-imacros`/`-trigraphs`/`-ftrigraphs`/include-path compiler
@@ -2496,7 +2567,8 @@ def scan_starlark_ast(path, tree):
 
         for cand in _extract_starlark_header_candidates(val):
             norm = _normalize_include(cand)
-            if _is_forbidden_include(norm, starlark=True):
+            if _is_forbidden_include(norm, starlark=True,
+                                     mujoco_plugin=mujoco_plugin):
                 add(lineno, "starlark-forbidden-include",
                     f"Starlark string references forbidden header `{norm}`",
                     header=norm)
@@ -2694,10 +2766,13 @@ def _scan_module_bazel(path, tree):
     return sorted(found.items())
 
 
-def scan_mujoco_labels(path, tree):
+def scan_mujoco_labels(path, tree, *, allow_mujoco_dep=False):
     """Refuses a `@mujoco` label, or a load from `@mujoco` or the MuJoCo
-    package, in a Starlark file outside MUJOCO_PACKAGE. Returns `(line, detail)`
-    pairs."""
+    package, in a Starlark file outside MUJOCO_PACKAGE. When
+    `allow_mujoco_dep` is True (verified standalone MuJoCo plugin BUILD files
+    only), `@mujoco` dependency labels stay allowed while `load` from
+    `@mujoco` or `//talOS/simulation/mujoco` remains refused. Returns
+    `(line, detail)` pairs."""
     bindings = _collect_starlark_bindings(tree)
     found = {}
     for stmt in tree.body:
@@ -2714,6 +2789,8 @@ def scan_mujoco_labels(path, tree):
                         f"load from MuJoCo ({label}) outside "
                         f"{MUJOCO_PACKAGE}"))
                 continue
+            if allow_mujoco_dep:
+                continue
             if not isinstance(node, (ast.Constant, ast.BinOp, ast.Call)):
                 continue
             val = _eval_starlark_str(node, bindings)
@@ -2724,9 +2801,302 @@ def scan_mujoco_labels(path, tree):
     return sorted(found.items())
 
 
-def run_mujoco_checks(files, read, out=sys.stdout, is_symlink=None):
+_STANDALONE_MUJOCO_GATEWAY_BZL_RE = re.compile(
+    r"^@{1,2}talos(?:\+[^/]*)?//talOS/build:mujoco\.bzl$")
+_STANDALONE_NODE_RULE_NAMES = frozenset({
+    "talos_cc_node",
+    "talos_py_node",
+    "talos_cc_shared_node",
+})
+_STANDALONE_PLUGIN_PRIVATE_CPP_KINDS = frozenset({
+    "cc_library",
+    "cc_import",
+    "cc_shared_library",
+    "objc_library",
+    "alias",
+})
+_STANDALONE_PLUGIN_NESTED_CALL_ALLOWLIST = frozenset({
+    "glob",
+    "select",
+    "Label",
+})
+
+
+def _standalone_plugin_rule_sources():
+    """Allowed rule sources (native or approved external `.bzl`) in a verified
+    standalone MuJoCo gateway plugin BUILD file."""
+    return {
+        "alias": (None,),
+        "cc_binary": (None, "@rules_cc//cc:defs.bzl",
+                      "@rules_cc//cc:cc_binary.bzl"),
+        "cc_import": (None, "@rules_cc//cc:defs.bzl",
+                      "@rules_cc//cc:cc_import.bzl"),
+        "cc_library": (None, "@rules_cc//cc:defs.bzl",
+                       "@rules_cc//cc:cc_library.bzl"),
+        "cc_shared_library": (None, "@rules_cc//cc:defs.bzl",
+                              "@rules_cc//cc:cc_shared_library.bzl"),
+        "cc_test": (None, "@rules_cc//cc:defs.bzl",
+                    "@rules_cc//cc:cc_test.bzl"),
+        "config_setting": (None,),
+        "constraint_value": (None, "@platforms//os:os.bzl",
+                             "@platforms//cpu:cpu.bzl"),
+        "copy_to_bin": ("@aspect_bazel_lib//lib:copy_to_bin.bzl",),
+        "exports_files": (None,),
+        "filegroup": (None,),
+        "genrule": (None,),
+        "objc_library": (None, "@rules_cc//cc:defs.bzl",
+                         "@rules_cc//cc:objc_library.bzl"),
+        "package": (None,),
+        "platform": (None,),
+        "py_binary": (None, "@rules_python//python:defs.bzl",
+                      "@rules_python//python:py_binary.bzl"),
+        "py_library": (None, "@rules_python//python:defs.bzl",
+                       "@rules_python//python:py_library.bzl"),
+        "py_test": (None, "@rules_python//python:defs.bzl",
+                    "@rules_python//python:py_test.bzl"),
+        "robot_model_sync_test": ("@talos//talOS/build:robot_model.bzl",),
+        "sh_binary": (None, "@rules_shell//shell:sh_binary.bzl"),
+        "sh_test": (None, "@rules_shell//shell:sh_test.bzl"),
+        "talos_mujoco_gateway": ("@talos//talOS/build:mujoco.bzl",),
+        "test_suite": (None,),
+    }
+
+
+def _normalize_external_bzl_source(label):
+    """Normalizes Bzlmod `@@repo//...` to `@repo//...` for rule-source lookup."""
+    if label.startswith("@@"):
+        return "@" + label[2:]
+    return label
+
+
+def _is_package_private_visibility(vis, pkg):
+    """True iff every visibility label in `vis` admits only package `pkg`
+    (or nothing)."""
+    if vis is None:
+        return False
+    pkg_self = f"//{pkg}:__pkg__" if pkg else "//:__pkg__"
+    allowed = {"//visibility:private", ":__pkg__", pkg_self}
+    return all(entry in allowed for entry in vis)
+
+
+def _is_verified_standalone_mujoco_plugin_build(pkg, tree):
+    """Fail-closed verifier for a standalone robot repo MuJoCo plugin package.
+
+    Returns True ONLY when `tree` (the AST of `pkg`'s BUILD / BUILD.bazel):
+    (a) loads `talos_mujoco_gateway` from `@talos//talOS/build:mujoco.bzl` and
+        invokes it at top level,
+    (b) loads/invokes no node rule (`talos_cc_node`, `talos_py_node`,
+        `talos_cc_shared_node`) and no unverified `.bzl` macro or function, and
+    (c) exports no C++ library or alias (`cc_library`, `cc_import`,
+        `cc_shared_library`, `objc_library`, `alias`) outside `pkg` (refusing
+        external `package(default_visibility = ...)` whenever any such rule
+        lacks explicit package-private visibility, and refusing any explicit
+        external or non-constant visibility on such a rule).
+    """
+    if any(isinstance(n, (ast.FunctionDef, ast.Lambda)) for n in ast.walk(tree)):
+        return False
+    allowed_sources = _standalone_plugin_rule_sources()
+    bindings = _collect_starlark_bindings(tree, container_safe=True)
+    top_level_calls = {
+        stmt.value for stmt in tree.body
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+    }
+
+    loaded = {}  # local_name -> (raw_bzl_src, orig_symbol)
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and
+                node.func.id == "load"):
+            if node not in top_level_calls or not node.args:
+                return False
+            if (any(isinstance(a, ast.Starred) for a in node.args) or
+                    any(k.arg is None for k in node.keywords)):
+                return False
+            bzl_src = _eval_starlark_str(node.args[0], bindings)
+            if bzl_src is None:
+                return False
+            bzl_src = bzl_src.strip()
+            norm_src = _normalize_external_bzl_source(bzl_src)
+            entries = []
+            for arg in node.args[1:]:
+                sym = _eval_starlark_str(arg, bindings)
+                if sym is None:
+                    return False
+                entries.append((sym, sym))
+            for kw in node.keywords:
+                sym = _eval_starlark_str(kw.value, bindings)
+                if sym is None:
+                    return False
+                entries.append((kw.arg, sym))
+            for local_name, orig_sym in entries:
+                if (orig_sym in _STANDALONE_NODE_RULE_NAMES or
+                        local_name in _STANDALONE_PLUGIN_NESTED_CALL_ALLOWLIST or
+                        local_name in ("load", "package", "native")):
+                    return False
+                if orig_sym == "talos_mujoco_gateway":
+                    if not _STANDALONE_MUJOCO_GATEWAY_BZL_RE.match(bzl_src):
+                        return False
+                else:
+                    if orig_sym not in allowed_sources:
+                        return False
+                    if norm_src not in allowed_sources[orig_sym]:
+                        return False
+                loaded[local_name] = (bzl_src, orig_sym)
+
+    # Refuse shadowing any loaded symbol, recognized rule name, or nested
+    # pure-expression builtin, and refuse aliasing rule/macro symbols on the
+    # RHS of any assignment (`mk_lib = cc_library`, `pkg_cfg = package`).
+    reserved = (set(loaded) | set(allowed_sources) |
+                _STANDALONE_NODE_RULE_NAMES |
+                _STANDALONE_PLUGIN_NESTED_CALL_ALLOWLIST |
+                {"load", "package", "native"})
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            if node.id in reserved:
+                return False
+        elif isinstance(node, ast.Assign):
+            for val_node in ast.walk(node.value):
+                if (isinstance(val_node, ast.Name) and
+                        isinstance(val_node.ctx, ast.Load) and
+                        val_node.id in reserved):
+                    return False
+
+    # Top-level statements may only be approved calls, simple assignments,
+    # pass, or string docstrings (no top-level control flow hiding rules).
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Assign, ast.Pass)):
+            continue
+        if (isinstance(stmt, ast.Expr) and
+                isinstance(stmt.value, ast.Constant) and
+                isinstance(stmt.value.value, str)):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            continue
+        return False
+
+    default_visibility = ["//visibility:private"]
+    saw_package = False
+    has_gateway_call = False
+
+    # Inspect EVERY call in the AST (fail closed):
+    # - reject any attribute call (`native.cc_library`, `ALIAS.append`) or
+    #   dynamic call (`funcs[0](...)`);
+    # - top-level calls must be `load` or an approved rule from
+    #   `allowed_sources`;
+    # - non-top-level calls (inside rule args or assignments) must be in
+    #   `_STANDALONE_PLUGIN_NESTED_CALL_ALLOWLIST` (`glob`, `select`, `Label`).
+    for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+        if not isinstance(call.func, ast.Name):
+            return False
+        fname = call.func.id
+        if call not in top_level_calls:
+            if (fname in loaded or
+                    fname not in _STANDALONE_PLUGIN_NESTED_CALL_ALLOWLIST):
+                return False
+            continue
+        if fname == "load":
+            continue
+        if fname in loaded:
+            canonical = loaded[fname][1]
+        else:
+            canonical = fname
+            if (canonical not in allowed_sources or
+                    None not in allowed_sources[canonical]):
+                return False
+        if canonical in _STANDALONE_NODE_RULE_NAMES:
+            return False
+        if canonical == "package":
+            if saw_package:
+                return False
+            if (any(isinstance(a, ast.Starred) for a in call.args) or
+                    any(k.arg is None for k in call.keywords)):
+                return False
+            saw_package = True
+            for kw in call.keywords:
+                if kw.arg == "default_visibility":
+                    dv = _eval_starlark_str_seq(kw.value, bindings)
+                    if dv is None:
+                        return False
+                    default_visibility = dv
+        elif canonical == "talos_mujoco_gateway":
+            if fname in loaded:
+                has_gateway_call = True
+
+    if not has_gateway_call:
+        return False
+
+    for call in top_level_calls:
+        fname = call.func.id
+        if fname == "load":
+            continue
+        canonical = loaded[fname][1] if fname in loaded else fname
+        if canonical not in _STANDALONE_PLUGIN_PRIVATE_CPP_KINDS:
+            continue
+        if (any(isinstance(a, ast.Starred) for a in call.args) or
+                any(k.arg is None for k in call.keywords)):
+            return False
+        vis_node = None
+        for kw in call.keywords:
+            if kw.arg == "visibility":
+                vis_node = kw.value
+                break
+        if vis_node is not None:
+            vis = _eval_starlark_str_seq(vis_node, bindings)
+        else:
+            vis = default_visibility
+        if not _is_package_private_visibility(vis, pkg):
+            return False
+
+    return True
+
+
+def discover_standalone_mujoco_plugin_packages(files, read, is_symlink=None):
+    """Returns frozenset of package directories (e.g. `'sim/rebuilt'` or `''`)
+    in a standalone robot repository whose BUILD/BUILD.bazel passes
+    `_is_verified_standalone_mujoco_plugin_build`. Fails closed on symlinks,
+    duplicate BUILD/BUILD.bazel files, or read/parse errors."""
+    builds_by_pkg = {}
+    for path in sorted(files):
+        if not _is_in_scanned_tree(path):
+            continue
+        if posixpath.basename(path) not in STARLARK_BASENAMES:
+            continue
+        pkg = posixpath.dirname(path)
+        builds_by_pkg.setdefault(pkg, []).append(path)
+
+    verified = set()
+    for pkg, paths in sorted(builds_by_pkg.items()):
+        if len(paths) != 1:
+            continue
+        path = paths[0]
+        if is_symlink is not None and is_symlink(path):
+            continue
+        try:
+            tree = ast.parse(read(path).removeprefix("\ufeff"), filename=path)
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            continue
+        if _is_verified_standalone_mujoco_plugin_build(pkg, tree):
+            verified.add(pkg)
+    return frozenset(verified)
+
+
+def _owning_bazel_package(path, build_pkgs):
+    """Nearest ancestor directory of `path` present in `build_pkgs`, or None."""
+    cur = posixpath.dirname(path)
+    while True:
+        if cur in build_pkgs:
+            return cur
+        if not cur:
+            return None
+        cur = posixpath.dirname(cur)
+
+
+def run_mujoco_checks(files, read, out=sys.stdout, is_symlink=None,
+                      mujoco_plugin_packages=frozenset()):
     """Runs scan_mujoco_labels over every tracked Starlark file outside
     MUJOCO_PACKAGE and checks every `MODULE.bazel` / `*.MODULE.bazel` file.
+    `BUILD` / `BUILD.bazel` files of verified standalone MuJoCo plugin packages
+    (`mujoco_plugin_packages`) may reference `@mujoco` dependency labels while
+    remaining forbidden from loading `@mujoco` or `//talOS/simulation/mujoco`.
     Returns the number of failures; fails closed on symlinks or unreadable /
     unparsable files."""
     failures = 0
@@ -2767,7 +3137,12 @@ def run_mujoco_checks(files, read, out=sys.stdout, is_symlink=None):
             print(f"VIOLATION {path}: cannot scan for @mujoco: {exc} "
                   f"(fail closed)", file=out)
             continue
-        for line, detail in scan_mujoco_labels(path, tree):
+        allow_mujoco_dep = (
+            posixpath.basename(path) in STARLARK_BASENAMES and
+            posixpath.dirname(path) in mujoco_plugin_packages
+        )
+        for line, detail in scan_mujoco_labels(
+                path, tree, allow_mujoco_dep=allow_mujoco_dep):
             failures += 1
             print(f"VIOLATION {path}:{line}: {detail}", file=out)
     if not failures:
@@ -2812,8 +3187,9 @@ def _main_repo_label(pkg, label):
 # returns AnalysisTestResultInfo, and config_source_tree, a fixture rule
 # that writes a directory of empty files and returns only DefaultInfo),
 # hosted_framework_test (an analysis test rule; AnalysisTestResultInfo
-# only), and link_refusal_test (a test rule whose only provider is
-# DefaultInfo: its script and the status and messages of a rerun link). A
+# only), link_refusal_test (a test rule whose only provider is
+# DefaultInfo: its script and the status and messages of a rerun link), and
+# talos_mujoco_gateway (a macro over cc_binary). A
 # kind not listed, or a listed name loaded from another file,
 # fails closed: a macro may make a library.
 def _rules_cc(kind):
@@ -2822,6 +3198,8 @@ def _rules_cc(kind):
 
 _TALOS_CONTRACT = ("//talOS/build:contract.bzl",
                    "@talos//talOS/build:contract.bzl")
+_TALOS_MUJOCO = ("//talOS/build:mujoco.bzl",
+                 "@talos//talOS/build:mujoco.bzl")
 _RULES_PYTHON = (None, "@rules_python//python:defs.bzl")
 RULE_SOURCES = {
     "alias": (None,),
@@ -2848,6 +3226,7 @@ RULE_SOURCES = {
     "talos_cc_shared_node": _TALOS_CONTRACT,
     "talos_graph_test": _TALOS_CONTRACT,
     "talos_messages": _TALOS_CONTRACT,
+    "talos_mujoco_gateway": _TALOS_MUJOCO,
     "talos_py_node": _TALOS_CONTRACT,
     "talos_sim": _TALOS_CONTRACT,
     "talos_sim_test": _TALOS_CONTRACT,
@@ -3636,7 +4015,7 @@ def _is_exempt_cli_violation(violation, exempt_cli_files):
 
 
 def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
-                      is_symlink=None):
+                      is_symlink=None, mujoco_plugin_packages=frozenset()):
     """Scans C++ sources and BUILD/`.bzl` files outside `talOS/` for RULES.md 2
     bypasses. Returns the number of failures."""
     if exempt_cli_files is None:
@@ -3658,8 +4037,17 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
         failures += 1
         print(f"VIOLATION {path}: {detail} (fail closed)", file=out)
 
+    build_pkgs = frozenset(
+        posixpath.dirname(p) for p in non_symlink_files
+        if _is_in_scanned_tree(p) and
+        posixpath.basename(p) in STARLARK_BASENAMES)
+
     for path, tree in starlark_trees:
-        for violation in scan_starlark_ast(path, tree):
+        is_plugin_build = (
+            posixpath.basename(path) in STARLARK_BASENAMES and
+            posixpath.dirname(path) in mujoco_plugin_packages)
+        for violation in scan_starlark_ast(path, tree,
+                                           mujoco_plugin=is_plugin_build):
             failures += 1
             print(f"VIOLATION {violation.path}:{violation.line}: "
                   f"{violation.detail} (RULES.md 2 / REQ-SAFE-27)", file=out)
@@ -3685,7 +4073,13 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
             print(f"VIOLATION {path}: cannot read source file: {exc} "
                   f"(fail closed)", file=out)
             continue
-        for violation in scan_cpp_text(path, text):
+        in_plugin_pkg = (
+            bool(mujoco_plugin_packages) and
+            _owning_bazel_package(path, build_pkgs) in mujoco_plugin_packages)
+        for violation in scan_cpp_text(
+                path, text,
+                mujoco_plugin=in_plugin_pkg,
+                is_test_cpp=_is_plugin_test_cpp(path)):
             if _is_exempt_cli_violation(violation, exempt_cli_files):
                 used_exemptions.add((path, violation.header))
                 continue
@@ -5147,10 +5541,15 @@ def main(argv=None):
     if not standalone:
         failures += run_layer_mapping_checks(files)
         failures += run_public_library_deps_checks(files, reader)
+    plugin_packages = (
+        discover_standalone_mujoco_plugin_packages(
+            files, reader, is_symlink=symlink_check)
+        if standalone else frozenset())
     failures += run_source_checks(
         files, reader,
         exempt_cli_files={} if standalone else None,
-        is_symlink=symlink_check)
+        is_symlink=symlink_check,
+        mujoco_plugin_packages=plugin_packages)
     talos_files, talos_read = None, None
     if standalone:
         if os.path.isdir(os.path.join(talos_root, "talOS", "python", "talos")):
@@ -5165,7 +5564,9 @@ def main(argv=None):
     failures += run_python_checks(
         files, reader, is_symlink=symlink_check,
         talos_files=talos_files, talos_read=talos_read)
-    failures += run_mujoco_checks(files, reader, is_symlink=symlink_check)
+    failures += run_mujoco_checks(
+        files, reader, is_symlink=symlink_check,
+        mujoco_plugin_packages=plugin_packages)
     return 1 if failures else 0
 
 

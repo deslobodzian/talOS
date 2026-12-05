@@ -1,10 +1,10 @@
 // Component tier, REQ-DEV-43: /sim/telemetry/pieces as the MuJoCo gateway's
 // extension builds it, ticked in process as RunSimGateway ticks it, against
-// the model it steps. On the 2026 field, with a robot whose scripted shooter
-// launches a preload that the game scores and parks, every published message
-// carries each FUEL at its body's position in the MuJoCo data (the float of
-// xpos, exactly), the field's 504 FUEL in FUEL order with their radius, a
-// FUEL out of play exactly when the game holds it (scored and parked, or a
+// the model it steps. On the test arena, with a robot whose scripted shooter
+// launches a preload that ArenaRules scores and parks, every published message
+// carries each piece at its body's position in the MuJoCo data (the float of
+// xpos, exactly), the arena's 16 pieces in index order with their radius, a
+// piece out of play exactly when the rules hold it (scored and parked, or a
 // reserve), and goes out on the first tick and every 10th 5 ms tick after;
 // two runs give the same bytes. A free-root robot on the flat carpet is no
 // piece, and a field of more than 640 pieces or of two radii is refused.
@@ -34,6 +34,7 @@
 #include "talOS/hardware/gateway.h"
 #include "talOS/hardware/messages.h"
 #include "talOS/hardware/sim_physics.h"
+#include "talOS/simulation/mujoco/arena/rules.h"
 #include "talOS/simulation/mujoco/gateway_extension.h"
 #include "talOS/simulation/mujoco/plant.h"
 
@@ -52,10 +53,10 @@ static_assert(PiecesEveryTicks(5000) == 10);
 static_assert(PiecesEveryTicks(20000) == 3);
 static_assert(PiecesEveryTicks(100000) == 1);
 
-// A robot welded at the blue HUB, its flywheel's exit inside the HUB's
-// scoring cylinder facing down, one preload on a tray above it (as
-// gateway_bit_identity_test's): the shooter launches the preload once the
-// flywheel turns forward, and the game scores and parks it in that step.
+// A robot welded at the arena's blue target bin, its flywheel's exit inside
+// blue_goal facing down, one preload on a tray above it: the shooter launches
+// the preload once the flywheel turns forward, and ArenaRules scores and parks
+// it in that step.
 constexpr std::string_view kShooterModel = R"(<mujoco><compiler angle="radian"/>
 <default><geom contype="4" conaffinity="21"/></default>
 <worldbody>
@@ -64,7 +65,7 @@ constexpr std::string_view kShooterModel = R"(<mujoco><compiler angle="radian"/>
     <geom name="shooter_tray" type="box" size="0.15 0.15 0.01" pos="0 0 3.9"/>
     <site name="preload_0" pos="0 0 3.99"/>
     <site name="flywheel_inlet" type="box" size="0.12 0.12 0.12" pos="0 0 4"/>
-    <site name="flywheel_exit" pos="0 0 1.3638" xyaxes="0 0 -1 0 1 0"/>
+    <site name="flywheel_exit" pos="0 0 1.36" xyaxes="0 0 -1 0 1 0"/>
     <body name="shooter_wheel" pos="0.5 0 4">
       <joint name="flywheel_joint" type="hinge" axis="0 0 1" armature="0.0005"/>
       <inertial pos="0 0 0" mass="1" diaginertia="0.002 0.002 0.0025"/>
@@ -75,8 +76,9 @@ constexpr std::string_view kShooterModel = R"(<mujoco><compiler angle="radian"/>
 <actuator><motor name="flywheel" joint="flywheel_joint"/></actuator>
 </mujoco>)";
 
-constexpr double kHubX = 4.625594;  // blue_hub_score
-constexpr double kHubY = 4.034536;
+constexpr double kGoalX = 4.6;
+constexpr double kGoalY = 4.0;
+constexpr std::size_t kArenaPieces = 16;
 
 std::string FieldXml() {
   std::string error;
@@ -90,9 +92,10 @@ std::string FieldXml() {
   return runfiles->Rlocation(path);
 }
 
-// A config in its own directory: `robot` as robot.xml, on `field`.
+// A config in its own directory: `robot` as robot.xml, optional field copied as
+// field.xml when `field_source` is non-empty.
 config::RobotConfig WriteConfig(const std::string& name, std::string_view robot,
-                                std::string_view field,
+                                const std::string& field_source,
                                 std::string_view motors) {
   const std::filesystem::path dir =
       std::filesystem::path(::testing::TempDir()) / name;
@@ -105,13 +108,17 @@ config::RobotConfig WriteConfig(const std::string& name, std::string_view robot,
                                (dir / "robot.xml").string());
     }
   }
+  if (!field_source.empty()) {
+    std::filesystem::remove(dir / "field.xml");
+    std::filesystem::copy_file(field_source, dir / "field.xml");
+  }
   {
     std::ofstream toml(dir / "robot.toml");
     toml << "[robot]\nname = \"" << name
          << "\"\nperiod_us = 5000\ncommand_timeout_us = 100000\n\n"
          << (motors.empty() ? std::string_view{"[subsystems]\n"} : motors)
          << "\n[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-         << (field.empty() ? "" : "field = \"" + std::string(field) + "\"\n");
+         << (field_source.empty() ? "" : "field_model = \"field.xml\"\n");
     if (!toml.good()) {
       throw std::runtime_error("failed to write " +
                                (dir / "robot.toml").string());
@@ -132,13 +139,13 @@ constexpr int kTicks = 200;
 // gateway's tick, AfterTick. It writes no topic: two assemblies run in one
 // process, and RTMS gives a topic one writer.
 struct Assembly {
-  explicit Assembly(
-      const config::RobotConfig& config, const std::string& field = FieldXml(),
-      hardware::sim::PhysicsOptions physics = {.start_x_m = kHubX,
-                                               .start_y_m = kHubY})
+  explicit Assembly(const config::RobotConfig& config,
+                    GameRulesFactory make_rules = &MakeArenaRules,
+                    hardware::sim::PhysicsOptions physics =
+                        {.start_x_m = kGoalX, .start_y_m = kGoalY})
       : options(physics),
         backend(options),
-        extension({.field = [field](std::string_view) { return field; },
+        extension({.make_rules = std::move(make_rules),
                    .wall_clock_ns = [] { return int64_t{0}; },
                    .log = &log,
                    .summary = &log,
@@ -200,28 +207,27 @@ Bytes BytesOf(const ::sim::GamePieces& pieces) {
 // REQ-DEV-43
 TEST(MujocoGatewayPieces, MessageIsTheModelsBodiesAndTheGamesPlay) {
   const config::RobotConfig config =
-      WriteConfig("pieces", kShooterModel, "rebuilt_2026", kFlywheel);
+      WriteConfig("pieces", kShooterModel, FieldXml(), kFlywheel);
   Assembly a(config);
   // A second run of the same ticks, for identical bytes.
   Assembly b(config);
   const mjModel& model = *a.extension.plant()->model();
   const mjData& data = *a.extension.plant()->data();
-  // Each FUEL's body, by FUEL index (fields/rebuilt_2026/README.md).
-  std::vector<int> fuel;
+  std::vector<int> piece_bodies;
   for (int k = 0;; ++k) {
-    std::array<char, 16> name{};
-    std::snprintf(name.data(), name.size(), "fuel_%03d", k);
+    std::array<char, 24> name{};
+    std::snprintf(name.data(), name.size(), "piece_%02d", k);
     const int body = mj_name2id(&model, mjOBJ_BODY, name.data());
     if (body < 0) break;
-    fuel.push_back(body);
+    piece_bodies.push_back(body);
   }
-  ASSERT_EQ(fuel.size(), 504u);
+  ASSERT_EQ(piece_bodies.size(), kArenaPieces);
   EXPECT_EQ(PiecesEveryTicks(5000), 10u);
 
   uint64_t published_ns = 0;
   int publications = 0;
   bool scored_seen = false;
-  std::vector<bool> was_in_play(fuel.size(), false);
+  std::vector<bool> was_in_play(piece_bodies.size(), false);
   bool transitioned_out_of_play = false;
   std::vector<float> first_x;
   int moved = 0;
@@ -238,49 +244,47 @@ TEST(MujocoGatewayPieces, MessageIsTheModelsBodiesAndTheGamesPlay) {
     ASSERT_EQ(pieces.sample_time_ns(), published_ns) << "tick " << i;
     if (i % 10 != 0) continue;
     ++publications;
-    ASSERT_EQ(pieces.pieces_count(), 504u);
-    EXPECT_EQ(
-        pieces.radius_m(),
-        static_cast<float>(model.geom_rbound[model.body_geomadr[fuel[0]]]));
+    ASSERT_EQ(pieces.pieces_count(), kArenaPieces);
+    EXPECT_EQ(pieces.radius_m(),
+              static_cast<float>(
+                  model.geom_rbound[model.body_geomadr[piece_bodies[0]]]));
     uint32_t in_play = 0;
-    for (std::size_t k = 0; k < fuel.size(); ++k) {
-      const mjtNum* at = data.xpos + static_cast<std::ptrdiff_t>(3 * fuel[k]);
+    for (std::size_t k = 0; k < piece_bodies.size(); ++k) {
+      const mjtNum* at =
+          data.xpos + static_cast<std::ptrdiff_t>(3 * piece_bodies[k]);
       const auto i_k = static_cast<flatbuffers::uoffset_t>(k);
       ASSERT_EQ(pieces.x_m()->Get(i_k), static_cast<float>(at[0])) << k;
       ASSERT_EQ(pieces.y_m()->Get(i_k), static_cast<float>(at[1])) << k;
       ASSERT_EQ(pieces.z_m()->Get(i_k), static_cast<float>(at[2])) << k;
-      // The rules expose no status but InPlay, which is under test, so the
-      // oracle is where the game puts a FUEL out of play: off the field's
-      // y >= 0, in the reserve row (y -2.0 m) or the parking slots (y -2.5
-      // m and beyond, fields/rebuilt_2026/README.md); every FUEL on the
-      // field is in play.
+      // ArenaRules parks held and reserve pieces at y <= -2.0 m; every piece
+      // on the field (y >= 0) is in play.
       const bool piece_in_play = pieces.in_play()->Get(i_k);
-      EXPECT_EQ(piece_in_play, at[1] > -1.0) << "FUEL " << k;
+      EXPECT_EQ(piece_in_play, at[1] > -1.0) << "piece " << k;
       if (was_in_play[k] && !piece_in_play) transitioned_out_of_play = true;
       if (piece_in_play) was_in_play[k] = true;
       in_play += piece_in_play ? 1 : 0;
     }
-    // The game's own count of FUEL in play, in the same tick.
+    // The rules' own count of pieces in play, in the same tick.
     EXPECT_EQ(in_play, a.extension.match_state().pieces_in_play_count());
-    if (a.extension.match_state().pieces_held_count() > 0) scored_seen = true;
+    if (a.extension.match_state().blue_points_count() > 0) scored_seen = true;
     if (first_x.empty()) {
-      for (std::size_t k = 0; k < fuel.size(); ++k) {
+      for (std::size_t k = 0; k < piece_bodies.size(); ++k) {
         first_x.push_back(
             pieces.x_m()->Get(static_cast<flatbuffers::uoffset_t>(k)));
       }
     }
   }
-  for (std::size_t k = 0; k < fuel.size(); ++k) {
+  for (std::size_t k = 0; k < piece_bodies.size(); ++k) {
     moved += a.extension.game_pieces().x_m()->Get(
                  static_cast<flatbuffers::uoffset_t>(k)) != first_x[k];
   }
   EXPECT_EQ(publications, kTicks / 10);
-  EXPECT_TRUE(scored_seen) << "no FUEL was scored: the case needs a held one";
+  EXPECT_TRUE(scored_seen) << "no piece was scored: the case needs a held one";
   EXPECT_TRUE(transitioned_out_of_play)
-      << "no in-play FUEL transitioned out of play in /sim/telemetry/pieces";
-  EXPECT_GT(moved, 0) << "no FUEL moved: the case needs a moving one";
+      << "no in-play piece transitioned out of play in /sim/telemetry/pieces";
+  EXPECT_GT(moved, 0) << "no piece moved: the case needs a moving one";
   // The reserve the robot did not preload is out of play throughout.
-  EXPECT_FALSE(a.extension.game_pieces().in_play()->Get(503));
+  EXPECT_FALSE(a.extension.game_pieces().in_play()->Get(15));
 }
 
 // REQ-DEV-43: the robot is never a piece, even with a free root; the flat
@@ -290,7 +294,7 @@ TEST(MujocoGatewayPieces, AFreeRobotIsNoPiece) {
   <body name="box" pos="0 0 0.06"><freejoint name="box_root"/>
     <geom type="box" size="0.2 0.2 0.05" mass="10" contype="4" conaffinity="21"/>
   </body></worldbody></mujoco>)";
-  Assembly a(WriteConfig("pieces_free", kBox, "", ""), "",
+  Assembly a(WriteConfig("pieces_free", kBox, "", ""), {},
              {.start_x_m = 2.0, .start_y_m = 2.0});
   a.Tick(0, Assembly::kStartUs);
   EXPECT_EQ(a.extension.game_pieces().pieces_count(), 0u);
@@ -328,36 +332,36 @@ constexpr std::string_view kWelded = R"(<mujoco><worldbody>
 // REQ-DEV-43: Configure refuses a field /sim/telemetry/pieces cannot carry,
 // naming the count, or the two bodies of different radii. 640 is accepted.
 TEST(MujocoGatewayPieces, RefusesMoreThan640OrTwoRadii) {
-  // field = "rebuilt_2026" is the name config load accepts; the resolver
-  // hands Configure the test's own model, whose refusal comes before the
-  // game's rules would refuse it.
-  const config::RobotConfig config =
-      WriteConfig("pieces_refused", kWelded, "rebuilt_2026", "");
   try {
-    Assembly a(config, SphereField("balls_641", 641, 0.05), {});
+    Assembly a(WriteConfig("pieces_641", kWelded,
+                           SphereField("balls_641", 641, 0.05), ""),
+               &MakeArenaRules, {});
     FAIL() << "641 pieces accepted";
   } catch (const std::invalid_argument& e) {
     EXPECT_NE(std::string(e.what()).find("641 game pieces"), std::string::npos)
         << e.what();
   }
   try {
-    Assembly a(config, SphereField("balls_two_radii", 3, 0.06), {});
+    Assembly a(WriteConfig("pieces_two_radii", kWelded,
+                           SphereField("balls_two_radii", 3, 0.06), ""),
+               &MakeArenaRules, {});
     FAIL() << "two radii accepted";
   } catch (const std::invalid_argument& e) {
     EXPECT_NE(std::string(e.what()).find("ball_0 and ball_2"),
               std::string::npos)
         << e.what();
   }
-  // 640 pass the pieces' checks: what refuses them is the 2026 game's
-  // rules, which this model does not meet.
+  // 640 pass the pieces' checks: what refuses them is ArenaRules, which this
+  // model does not meet.
   try {
-    Assembly a(config, SphereField("balls_640", 640, 0.05), {});
-    FAIL() << "640-piece sphere field unexpectedly passed rebuilt_2026 rules";
+    Assembly a(WriteConfig("pieces_640", kWelded,
+                           SphereField("balls_640", 640, 0.05), ""),
+               &MakeArenaRules, {});
+    FAIL() << "640-piece sphere field unexpectedly passed arena rules";
   } catch (const std::invalid_argument& e) {
     EXPECT_EQ(std::string(e.what()).find("game pieces"), std::string::npos)
         << e.what();
-    EXPECT_NE(std::string(e.what()).find("rebuilt_2026 rules:"),
-              std::string::npos)
+    EXPECT_NE(std::string(e.what()).find("arena rules:"), std::string::npos)
         << e.what();
   }
 }

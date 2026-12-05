@@ -102,40 +102,14 @@ TEST(TelemetryChannels, MatchStateFlattensWithUnitsLabelsAndPinnedOffsets) {
       {"sim/state/match/period_remaining_us", "us", 16, BaseType::ULong, 103},
       {"sim/state/match/blue_points_count", "", 24, BaseType::UInt, 4},
       {"sim/state/match/red_points_count", "", 28, BaseType::UInt, 5},
-      {"sim/state/match/blue_auto_points_count", "", 32, BaseType::UInt, 6},
-      {"sim/state/match/red_auto_points_count", "", 36, BaseType::UInt, 7},
-      {"sim/state/match/blue_scored_count", "", 40, BaseType::UInt, 8},
-      {"sim/state/match/red_scored_count", "", 44, BaseType::UInt, 9},
-      {"sim/state/match/shots_count", "", 48, BaseType::UInt, 10},
-      {"sim/state/match/pieces_in_play_count", "", 52, BaseType::UShort, 11},
-      {"sim/state/match/pieces_held_count", "", 54, BaseType::UShort, 12},
-      {"sim/state/match/period", "", 56, BaseType::UByte, 2},
-      {"sim/state/match/stage_index", "", 57, BaseType::UByte, 3},
-      {"sim/state/match/blue_scoring_active", "", 58, BaseType::Bool, 1},
-      {"sim/state/match/red_scoring_active", "", 59, BaseType::Bool, 0},
-      {"sim/state/match/blue_inactive_first", "", 60, BaseType::Bool, 1},
-      {"sim/state/match/tie_drawn", "", 61, BaseType::Bool, 1},
+      {"sim/state/match/shots_count", "", 32, BaseType::UInt, 10},
+      {"sim/state/match/pieces_in_play_count", "", 36, BaseType::UShort, 11},
+      {"sim/state/match/period", "", 38, BaseType::UByte, 2},
   };
   ASSERT_EQ(channels.size(), std::size(expected));
 
-  const sim::MatchState message{101,
-                                102,
-                                103,
-                                4,
-                                5,
-                                6,
-                                7,
-                                8,
-                                9,
-                                10,
-                                11,
-                                12,
-                                sim::MatchPeriod::Teleop,
-                                3,
-                                true,
-                                false,
-                                true,
-                                true};
+  const sim::MatchState message{101, 102, 103, 4,
+                                5,   10,  11,  sim::MatchPeriod::Teleop};
   const std::span<const std::byte> bytes =
       std::as_bytes(std::span{&message, 1});
   for (std::size_t i = 0; i < channels.size(); ++i) {

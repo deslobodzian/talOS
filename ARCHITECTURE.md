@@ -113,8 +113,14 @@ Allowed dependencies:
   `//talOS/node_api:node_api`, `//talOS/bridge:node_lib`,
   `//talOS/introspection:{registry,reporter,lock_file}`,
   `//talOS/launcher:launcher_lib`, `//talOS/simulation:{schedules,gateway_main}`,
-  `//talOS/simulation/mujoco:{gateway_extension,game,plant,scripted_shooter,world_rules}`,
-  `//talOS/simulation/mujoco/fields/rebuilt_2026:rules`) are non-public in Bazel, and internal
+  `//talOS/simulation/mujoco:{gateway_extension,plant,scripted_shooter}`,
+  `//talOS/simulation/mujoco/arena:rules`) are non-public in Bazel
+  (the five MuJoCo gateway plugin targets
+  `//talOS/simulation/mujoco:{world_rules,game,no_game_rules,gateway_runner}`
+  and testonly `//talOS/simulation/mujoco:plant_testing` may be public for
+  external robot repositories building custom gateways via
+  `talos_mujoco_gateway`, while remaining forbidden to robot C++ nodes and to
+  `talOS/` packages outside `talOS/simulation/mujoco/...`), and internal
   transport/wire/access deps of `//talOS/node:node` and
   `//talOS/devices:devices`, and of every other talOS library robot code may
   depend on, live in `implementation_deps`, so robot node code cannot

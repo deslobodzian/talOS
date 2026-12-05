@@ -129,7 +129,7 @@ std::string Field(const std::string& bodies, bool gravity = false) {
   return std::string("<mujoco>") +
          (gravity ? "" : R"(<option gravity="0 0 0"/>)") + R"(<worldbody>
   <geom name="carpet_robot" type="plane" size="5 5 0.1" contype="16" conaffinity="0"/>
-  <geom name="carpet_fuel" type="plane" size="5 5 0.1" contype="8" conaffinity="0"/>
+  <geom name="carpet_piece" type="plane" size="5 5 0.1" contype="8" conaffinity="0"/>
 )" + bodies +
          "</worldbody></mujoco>";
 }
@@ -474,7 +474,7 @@ std::string Num(double value) {
   return text.data();
 }
 
-// A box geom of the field, colliding with the fuel bits as the 2026 field's
+// A box geom of the field, colliding with the game-piece bits as field
 // static geoms do (contype 1), or with nothing (a visual).
 std::string FieldBox(std::string_view name, const Vec3& centre,
                      const Vec3& half, bool collides = true) {
@@ -491,15 +491,15 @@ std::string FieldBox(std::string_view name, const Vec3& centre,
 constexpr Vec3 kExitAt = {0.3, 0.0, 0.7};
 
 // REQ-DEV-39: a launch waits while the body's sphere at the exit overlaps a
-// geom of the world it collides with. A 2026 TRENCH arm (4 in thick, 6 in
-// deep) whose bottom is 48 mm below the exit, as the swerve example's exit
-// (0.613 m) stands inside the arm (0.565 to 0.667 m) when it drives under
-// it: with the flywheel turning, the ball stays in the inlet at rest for 20
-// steps, nothing is launched or ejected, the flywheel keeps its speed, and
-// every step's wait is counted. The query writes nothing: AfterStep on a
-// blocked exit leaves positions, velocities and every geom's pose bit for
-// bit. Once the arm is gone the ball launches at the next step.
-TEST(ScriptedShooter, WaitsWhileTheExitIsInsideATrenchArm) {
+// geom of the world it collides with. An overhead bar (4 in thick, 6 in deep)
+// whose bottom is 48 mm below the exit, as the swerve example's exit
+// (0.613 m) stands inside an overhead clearance bar (0.565 to 0.667 m) when
+// driving under it: with the flywheel turning, the ball stays in the inlet at
+// rest for 20 steps, nothing is launched or ejected, the flywheel keeps its
+// speed, and every step's wait is counted. The query writes nothing: AfterStep
+// on a blocked exit leaves positions, velocities and every geom's pose bit for
+// bit. Once the bar is gone the ball launches at the next step.
+TEST(ScriptedShooter, WaitsWhileTheExitIsInsideAnOverheadBar) {
   constexpr double kArmThickness = 4.0 * 0.0254;
   constexpr double kArmDepth = 6.0 * 0.0254;
   constexpr double kArmBelowExit = 0.613 - 0.565;

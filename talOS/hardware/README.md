@@ -379,43 +379,48 @@ inertia/friction, the robot's start pose and the MuJoCo model:
   in the field frame: `x_m`, `y_m` and `yaw_rad`, each a finite number (an
   integer reads as one). Optional; unset, the robot starts at
   (2, 2, 0). A file that sets it sets all three keys, and its pose replaces
-  an included file's whole. With a `[simulation.mujoco] field`, (`x_m`,
-  `y_m`) must lie on that field's floor, edges included (`rebuilt_2026`:
-  0 to 16.541188 m by 0 to 8.069326 m; config load holds each field's floor
-  in `config::kSimulationMujocoFields`). That checks the floor only: a pose
-  inside a field structure passes config load, and the plant then starts
-  with the robot overlapping it. With a top-level `[field]`, (`x_m`, `y_m`)
-  must also lie on its floor, edges included
-  ([configuration](../../ARCHITECTURE.md#configuration)); when both are
-  set both checks apply. Config load refuses a section that
-  is not a table, an unknown or missing key, a value that is not a finite
-  number and a position off either floor, naming the key and the file
-  that sets the pose. The gateway's `--start-pose` overrides it
-  ([simulator flags](../simulation/README.md)).
+  an included file's whole. With a top-level `[field]`, (`x_m`, `y_m`) must
+  lie on its floor, edges included
+  ([configuration](../../ARCHITECTURE.md#configuration)). Under the MuJoCo
+  gateway, when the compiled field model defines a world-body `field_centre`
+  site with positive `(cx, cy)`, the gateway also checks at start that
+  `[simulation.start_pose]` lies in `[0, 2*cx] × [0, 2*cy]` (edges included);
+  that checks the floor only, so a pose inside a field structure passes and
+  starts with the robot overlapping it. Config load refuses a section that is
+  not a table, an unknown or missing key, a value that is not a finite number
+  and a position off `[field]`'s floor, naming the key and the file that sets
+  the pose. The gateway's `--start-pose` overrides it and is not checked
+  against the field ([simulator flags](../simulation/README.md)).
 - `[simulation.mujoco]`, the MuJoCo model: `robot_model` (required, the
   robot's MJCF file), `robot_model_files` (optional array: every other file
-  the model reads, such as meshes), `field` (optional field model name,
-  today `"rebuilt_2026"`; absent or `""` is flat carpet) and `seed`
-  (optional, default 1: the seed the MuJoCo gateway gives the field's game
-  rules to draw from, an integer from 0 to 2^63 - 1, the non-negative range
-  of a TOML integer) and `sleeping` (optional boolean, default true: true
-  lets MuJoCo put resting game pieces to sleep, the robot's bodies never;
-  false keeps every resting game piece awake;
+  the robot model reads, such as meshes), `field_model` (optional, the
+  field's MJCF file; absent or `""` uses the gateway binary's built-in
+  default field if it has one, else a flat carpet), `field_model_files`
+  (optional array: every other file the field model reads, such as meshes or
+  included MJCFs), `seed` (optional, default 1: the seed the MuJoCo gateway
+  gives the game rules to draw from, an integer from 0 to 2^63 - 1, the
+  non-negative range of a TOML integer) and `sleeping` (optional boolean,
+  default true: true lets MuJoCo put resting game pieces to sleep, the
+  robot's bodies never; false keeps every resting game piece awake;
   [what it changes](../simulation/mujoco/README.md#when-the-host-cannot-hold-real-time)).
-  The file
-  that sets `robot_model` sets the whole model: `robot_model_files` comes
-  only from that file (absent there, none), so a file that includes another
-  and sets `robot_model` discards the included file's list, while `field`,
-  `seed` and `sleeping` each override on their own. Each path is relative to the file that sets it and never
+  The file that sets `robot_model` sets the whole robot model:
+  `robot_model_files` comes only from that file (absent there, none), so a
+  file that includes another and sets `robot_model` discards the included
+  file's list. Likewise, the file that sets `field_model` sets the whole
+  field model: `field_model_files` comes only from that file (absent there,
+  none), and setting `field_model = ""` clears an included file's field model
+  and its `field_model_files`, while `seed` and `sleeping` each override on
+  their own. Each path is relative to the file that sets it and never
   absolute; each file must exist, and the build lists it in the config's
   `CONFIG_FILES`, so `talos_sim` and `talos_bundle` carry it, as
   `[trajectories]` files are. Config load refuses an unknown key, a
-  non-string or empty path, a non-array `robot_model_files`,
-  `robot_model_files` in a file that does not set `robot_model`, an
-  unknown `field`, a `seed` that is not a non-negative integer and a
-  `sleeping` that is not a boolean, naming the key and the file that sets it. It checks only
-  that the files exist and the field name is known: it does not open the
-  model, so a file the model reads but the list omits is not refused at
+  non-string or empty path (except `field_model = ""`), a non-array
+  `robot_model_files` or `field_model_files`, `robot_model_files` in a file
+  that does not set `robot_model`, `field_model_files` in a file that does
+  not set a non-empty `field_model`, a `seed` that is not a non-negative
+  integer and a `sleeping` that is not a boolean, naming the key and the file
+  that sets it. It checks only that the listed files exist: it does not open
+  either model, so a file a model reads but the list omits is not refused at
   load.
 
 Like `motor_type` and `sim_motor`, `[simulation]` stays off the wire and out of

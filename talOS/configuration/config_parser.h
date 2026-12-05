@@ -23,7 +23,8 @@
 // relative to the file that sets it); config load requires each to exist,
 // and the build lists each in the config's CONFIG_FILES (resolve.cc). So
 // do [studio] dashboard, the driver dashboard's layout file, and
-// [simulation.mujoco] robot_model and robot_model_files, the MuJoCo model.
+// [simulation.mujoco] robot_model, robot_model_files, field_model, and
+// field_model_files, the MuJoCo models.
 
 #include <algorithm>
 #include <cstdint>
@@ -139,28 +140,12 @@ struct SimulationMechanismConfig {
   bool operator==(const SimulationMechanismConfig&) const = default;
 };
 
-// A field model `[simulation.mujoco] field` may name, with its floor in the
-// field frame: x from 0 to length_m, y from 0 to width_m (twice the model's
-// `field_centre` site, which //talOS/simulation/mujoco:fields_test holds it
-// to). The configuration layer cannot depend on talOS/simulation, so the
-// list lives here; each name must have its package,
-// //talOS/simulation/mujoco/fields/<name>.
-struct SimulationMujocoField {
-  std::string_view name;
-  double length_m;
-  double width_m;
-};
-inline constexpr SimulationMujocoField kSimulationMujocoFields[] = {
-    // The drawings' 651.22 x 317.69 in.
-    {.name = "rebuilt_2026", .length_m = 16.541188, .width_m = 8.069326},
-};
-
 // Optional `[simulation.start_pose]`: where the simulator places the robot
 // at start, in the field frame (metres, yaw radians CCW+). A file that sets
-// it sets all three keys, each a finite number; with a `[simulation.mujoco]
-// field` or a `[field]`, (x_m, y_m) lies on each one's floor. Unset, the
-// gateway starts the robot at the defaults below; its `--start-pose`
-// overrides either.
+// it sets all three keys, each a finite number; with `[field]`, (x_m, y_m)
+// lies on that floor (the MuJoCo gateway also checks the compiled world's
+// `field_centre` site). Unset, the gateway starts the robot at the defaults
+// below; its `--start-pose` overrides either.
 struct SimulationStartPose {
   double x_m{2.0};
   double y_m{2.0};
@@ -187,7 +172,10 @@ struct FieldConfig {
 struct SimulationMujocoConfig {
   std::string robot_model;                     // resolved
   std::vector<std::string> robot_model_files;  // resolved
-  std::string field;                           // "" = flat carpet
+  // Optional field MJCF path (resolved); "" uses the gateway's default field
+  // (flat carpet on the stock //talOS/simulation/mujoco:sim_gateway).
+  std::string field_model;
+  std::vector<std::string> field_model_files;  // resolved
   // The seed a field's game rules draw from: 0 to 2^63 - 1 (a TOML integer
   // is signed 64-bit; a negative one is refused).
   std::uint64_t seed{1};
@@ -425,7 +413,8 @@ RobotConfig ParseRobotConfigString(std::string_view toml_content);
 // name does not end in `.toml` is refused before `read` sees it.
 // `data(path, label)` sees every non-TOML file the config names (the
 // effective [trajectories] entries, [studio] dashboard and
-// [simulation.mujoco] robot_model and robot_model_files), resolved against
+// [simulation.mujoco] robot_model, robot_model_files, field_model and
+// field_model_files), resolved against
 // the file that names it, with a label naming that file and the key, before
 // config load requires it to exist.
 toml::table ResolveRobotConfig(

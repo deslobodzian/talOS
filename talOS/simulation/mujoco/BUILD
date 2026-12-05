@@ -1,7 +1,14 @@
-load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:defs.bzl", "py_test")
+load("//talOS/build:mujoco.bzl", "talos_mujoco_gateway")
+
+# Compiled in the caller binary of talos_mujoco_gateway so that
+# BAZEL_CURRENT_REPOSITORY resolves the caller's Bzlmod repository.
+exports_files(
+    ["gateway_entry.cc"],
+    visibility = ["//visibility:public"],
+)
 
 # MuJoCo rigid-body physics (README.md). Only this package and its
 # subpackages may depend on @mujoco (tools/check_layers.py --source-only).
@@ -24,24 +31,59 @@ cc_library(
     ],
 )
 
+# Testonly access to plant.h for external GameRules component tests (e.g. a
+# robot repository's game rules test). Non-testonly targets cannot link it.
+cc_library(
+    name = "plant_testing",
+    testonly = True,
+    visibility = ["//visibility:public"],
+    deps = [":plant"],
+)
+
 # What changes the MuJoCo world after a step besides physics (a scripted
 # shot, a game's referee): the interface MujocoPlant::Step runs.
 cc_library(
     name = "world_rules",
     hdrs = ["world_rules.h"],
-    visibility = ["//talOS/simulation/mujoco:__subpackages__"],
+    visibility = ["//visibility:public"],
 )
 
-# A field's game (game.h): the GameRules a field's rules package implements
-# and the gateway's field table names (REQ-DEV-40).
+# A field's game (game.h): the GameRules a rules library implements for
+# talos_mujoco_gateway (REQ-DEV-40).
 cc_library(
     name = "game",
     hdrs = ["game.h"],
-    visibility = ["//talOS/simulation/mujoco:__subpackages__"],
+    visibility = ["//visibility:public"],
     deps = [
         ":world_rules",
         "//talOS/hardware:sim_messages",
     ],
+)
+
+# Default MakeGatewayGameRules (returns nullptr) linked by talos_mujoco_gateway
+# when no custom `rules` library is supplied.
+cc_library(
+    name = "no_game_rules",
+    srcs = ["no_game_rules.cc"],
+    visibility = ["//visibility:public"],
+    deps = [":game"],
+)
+
+# Public entry point for talos_mujoco_gateway binaries. Confined gateway and
+# MuJoCo dependencies stay in implementation_deps so external callers receive
+# only game.h and gateway_runner.h.
+cc_library(
+    name = "gateway_runner",
+    srcs = ["gateway_runner.cc"],
+    hdrs = ["gateway_runner.h"],
+    implementation_deps = [
+        ":gateway_extension",
+        ":plant",
+        "//talOS/simulation:gateway_main",
+        "@rules_cc//cc/runfiles",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [":game"],
 )
 
 # The robot model's scripted shooters (README.md "Scripted shooter";
@@ -90,14 +132,14 @@ cc_test(
     ],
 )
 
-# REQ-DEV-37: [simulation.mujoco] sleeping on the 2026 field: resting FUEL
-# sleeps, the robot never, a struck FUEL wakes and moves.
+# REQ-DEV-37: [simulation.mujoco] sleeping on the test arena: resting pieces
+# sleep, the robot never, a struck piece wakes and moves.
 cc_test(
     name = "sleeping_test",
     size = "small",
     srcs = ["sleeping_test.cc"],
-    data = ["//talOS/simulation/mujoco/fields/rebuilt_2026"],
-    env = {"FIELD_XML": "$(rlocationpath //talOS/simulation/mujoco/fields/rebuilt_2026)"},
+    data = ["//talOS/simulation/mujoco/arena:arena.xml"],
+    env = {"FIELD_XML": "$(rlocationpath //talOS/simulation/mujoco/arena:arena.xml)"},
     deps = [
         ":plant",
         "@googletest//:gtest_main",
@@ -106,35 +148,25 @@ cc_test(
     ],
 )
 
-# The MuJoCo gateway (README.md): sim_gateway --physics with the MuJoCo world
-# as the plant (REQ-DEV-37). A config names it in [robot] sim_gateway, whose
-# roster member is sim_gateway, hence the rule's name (the node label rule,
-# talOS/NAMING.md "Nodes").
-cc_binary(
+# The stock MuJoCo gateway (README.md): sim_gateway --physics with a MuJoCo
+# world as the plant and no game rules (REQ-DEV-37). A config names it in
+# [robot] sim_gateway, whose roster member is sim_gateway, hence the rule's
+# name (the node label rule, talOS/NAMING.md "Nodes").
+talos_mujoco_gateway(
     name = "sim_gateway",
-    srcs = ["mujoco_gateway.cc"],
     visibility = ["//visibility:public"],
-    deps = [
-        ":gateway_extension",
-        ":plant",
-        "//talOS/simulation:gateway_main",
-    ],
 )
 
 # The program's GatewayExtension: assembles the world from the config's
-# [simulation.mujoco] with the robot's scripted shooters and the field's game
-# rules, finds the field models in its runfiles, feeds the rules the match,
-# publishes /sim/state/match and /sim/telemetry/pieces, and reports the
-# plant's clock. A library
-# so the component tests drive it in process.
+# [simulation.mujoco] with the robot's scripted shooters and optional game
+# rules, checks config [simulation.start_pose] against `field_centre`, feeds
+# the rules the match, publishes /sim/state/match and /sim/telemetry/pieces,
+# and reports the plant's clock. A library so the component tests drive it in
+# process.
 cc_library(
     name = "gateway_extension",
     srcs = ["gateway_extension.cc"],
     hdrs = ["gateway_extension.h"],
-    data = ["//talOS/simulation/mujoco/fields/rebuilt_2026"],
-    local_defines = [
-        "TALOS_MUJOCO_FIELD_REBUILT_2026=\\\"$(rlocationpath //talOS/simulation/mujoco/fields/rebuilt_2026)\\\"",
-    ],
     visibility = ["//talOS/simulation/mujoco:__subpackages__"],
     deps = [
         ":game",
@@ -150,9 +182,7 @@ cc_library(
         "//talOS/ipc",
         "//talOS/simulation:gateway_main",
         "//talOS/simulation:plant_clock",
-        "//talOS/simulation/mujoco/fields/rebuilt_2026:rules",
         "@mujoco",
-        "@rules_cc//cc/runfiles",
     ],
 )
 
@@ -183,8 +213,8 @@ cc_test(
     name = "gateway_bit_identity_test",
     size = "small",
     srcs = ["gateway_bit_identity_test.cc"],
-    data = ["//talOS/simulation/mujoco/fields/rebuilt_2026"],
-    env = {"FIELD_XML": "$(rlocationpath //talOS/simulation/mujoco/fields/rebuilt_2026)"},
+    data = ["//talOS/simulation/mujoco/arena:arena.xml"],
+    env = {"FIELD_XML": "$(rlocationpath //talOS/simulation/mujoco/arena:arena.xml)"},
     shard_count = 5,
     deps = [
         ":gateway_extension",
@@ -194,6 +224,7 @@ cc_test(
         "//talOS/hardware",
         "//talOS/hardware:codecs",
         "//talOS/hardware:sim_messages",
+        "//talOS/simulation/mujoco/arena:rules",
         "@googletest//:gtest_main",
         "@mujoco",
         "@rules_cc//cc/runfiles",
@@ -201,15 +232,15 @@ cc_test(
 )
 
 # REQ-DEV-43: /sim/telemetry/pieces against the stepped model's bodies on
-# the 2026 field (positions, count, radius, a scored FUEL out of play), the
+# the test arena (positions, count, radius, a scored piece out of play), the
 # 10th-tick rule, identical bytes across runs, a free robot never a piece,
 # and the refusals of a field the message cannot carry.
 cc_test(
     name = "pieces_test",
     size = "small",
     srcs = ["pieces_test.cc"],
-    data = ["//talOS/simulation/mujoco/fields/rebuilt_2026"],
-    env = {"FIELD_XML": "$(rlocationpath //talOS/simulation/mujoco/fields/rebuilt_2026)"},
+    data = ["//talOS/simulation/mujoco/arena:arena.xml"],
+    env = {"FIELD_XML": "$(rlocationpath //talOS/simulation/mujoco/arena:arena.xml)"},
     deps = [
         ":gateway_extension",
         ":plant",
@@ -217,6 +248,7 @@ cc_test(
         "//talOS/driver_station",
         "//talOS/hardware",
         "//talOS/hardware:sim_messages",
+        "//talOS/simulation/mujoco/arena:rules",
         "@googletest//:gtest_main",
         "@mujoco",
         "@rules_cc//cc/runfiles",
@@ -225,8 +257,8 @@ cc_test(
 
 # REQ-DEV-37: the program as a child process: --describe against
 # sim_gateway --physics, refusals naming the key or flag, a model file
-# robot_model_files omits, a diverging model, and 50 ms on the 2026 field
-# from the config's start pose.
+# robot_model_files omits, a diverging model, a short run on the test arena,
+# and a bundled-default-field gateway via talos_mujoco_gateway.
 # Integration lane: real-time runs over loopback UDP.
 py_test(
     name = "mujoco_gateway_test",
@@ -235,8 +267,10 @@ py_test(
     data = [
         ":sim_gateway",
         "//talOS/simulation:sim_gateway",
+        "//talOS/simulation/mujoco/arena:sim_gateway",
     ] + glob(["testdata/**"]),
     env = {
+        "ARENA_GATEWAY": "$(rlocationpath //talOS/simulation/mujoco/arena:sim_gateway)",
         "ARM_XML": "$(rlocationpath testdata/arm/arm.xml)",
         "MUJOCO_GATEWAY": "$(rlocationpath :sim_gateway)",
         "ROVER_CONFIG": "$(rlocationpath testdata/rover/robot.toml)",
@@ -274,20 +308,25 @@ py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
-# REQ-DEV-37: the field names config load accepts are the ones the gateway
-# finds in its runfiles and loads, and no others.
+# REQ-DEV-37, REQ-DEV-40: field_model loading, default_field fallback, compiled
+# `field_centre` start-pose bounds checking, and custom GameRulesFactory.
 cc_test(
     name = "fields_test",
     size = "small",
     srcs = ["fields_test.cc"],
+    data = ["//talOS/simulation/mujoco/arena:arena.xml"],
+    env = {"ARENA_XML": "$(rlocationpath //talOS/simulation/mujoco/arena:arena.xml)"},
     deps = [
         ":game",
         ":gateway_extension",
         ":plant",
         "//talOS/configuration",
+        "//talOS/hardware",
         "//talOS/hardware:sim_messages",
+        "//talOS/simulation/mujoco/arena:rules",
         "@googletest//:gtest_main",
         "@mujoco",
+        "@rules_cc//cc/runfiles",
     ],
 )
 
@@ -318,23 +357,24 @@ cc_test(
     ],
 )
 
-# REQ-DEV-40: the program referees its mode schedule's match on the 2026
-# field: /sim/state/match's periods in order and counting down, the Driver
+# REQ-DEV-40: the arena gateway referees its mode schedule's match on the test
+# arena: /sim/state/match's periods in order and counting down, the Driver
 # Station's match time and game message, the live registry row against
-# --describe, and (REQ-DEV-43) /sim/telemetry/pieces every 50 ms. Integration lane: fork/exec, loopback UDP, shared memory; one
-# run the test stops once it holds its sample (about 1 s of real time; a
-# 30 s hang bound).
+# --describe, and (REQ-DEV-43) /sim/telemetry/pieces every 50 ms. Integration
+# lane: fork/exec, loopback UDP, shared memory; one run the test stops once it
+# holds its sample (about 1 s of real time; a 30 s hang bound).
 cc_test(
     name = "match_state_test",
     size = "small",
     srcs = ["match_state_test.cc"],
     data = [
+        "testdata/rover/field.xml",
         "testdata/rover/robot.toml",
         "testdata/rover/rover.xml",
-        ":sim_gateway",
+        "//talOS/simulation/mujoco/arena:sim_gateway",
     ],
     env = {
-        "MUJOCO_GATEWAY": "$(rlocationpath :sim_gateway)",
+        "MUJOCO_GATEWAY": "$(rlocationpath //talOS/simulation/mujoco/arena:sim_gateway)",
         "ROVER_CONFIG": "$(rlocationpath testdata/rover/robot.toml)",
     },
     tags = ["integration"],

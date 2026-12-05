@@ -15,8 +15,10 @@ thread and floating-point environment. It is not claimed across hosts: arm64
 compilers contract `a*b+c` into a fused multiply-add, x86-64 ones do not
 without `-mfma`, so a Mac and a Linux machine can produce different bits.
 
-[`fields/rebuilt_2026`](fields/rebuilt_2026/README.md) is the 2026 field as
-a generated MuJoCo model, and as a glTF binary for Studio's 3D viewport.
+`arena/` holds a minimal synthetic 16 × 8 m test arena (`arena.xml`,
+`ArenaRules`, `:sim_gateway`) used by talOS's own framework and example tests;
+season-specific fields and game rules live in robot repositories and link into
+a gateway binary through `talos_mujoco_gateway` (`//talOS/build:mujoco.bzl`).
 
 ## The MuJoCo gateway
 
@@ -37,9 +39,10 @@ publishes `/sim/state/match` and `/sim/telemetry/pieces` (below).
 
 **The match.** Before the plant's first step the program adds the world
 rules: the robot model's scripted shooters (below), if it has any, then the
-field's game, if the field has one (`rebuilt_2026` does:
-[its rules](fields/rebuilt_2026/README.md#rules)), made with
-`[simulation.mujoco] seed`. The shooters come first, so a FUEL a shooter
+gateway's `GameRules` (`game.h`), if the gateway links one (stock
+`//talOS/simulation/mujoco:sim_gateway` links `:no_game_rules`; a robot
+repository builds a custom gateway with `talos_mujoco_gateway`, below), made
+with `[simulation.mujoco] seed`. The shooters come first, so a piece a shooter
 launches is judged by the game at the exit in the same step. A contract the
 model breaks (a shooter's missing exit, a field site the game needs) is a
 config refusal, naming the element. Each tick, before the plant steps, the
@@ -67,36 +70,104 @@ the same States and the same `/sim/state/match`.
 **The game pieces** (REQ-DEV-43). A field model's contract: every free
 body of it is a game piece, and all are of one radius. The pieces are the
 model's free bodies other than the robot's root (the robot's other bodies
-hang below it), in body order: on `rebuilt_2026` its 504 FUEL, `fuel_000` to `fuel_503`, piece *k*
-being `fuel_` and *k* in three zero-padded digits; on the
-flat carpet none. A field of more than 640, or of pieces whose first geoms'
-bounding radii differ, is refused, naming the count or two of the bodies.
-On the first tick and every round(50 ms / `[robot] period_us`)-th after it
-(every 10th, 20 Hz, at 5 ms; 16.7 to 23.3 Hz over the gateway's 1 to 20 ms
-periods; `PiecesEveryTicks`), the program writes `/sim/telemetry/pieces`
+hang below it), in body order: on the test arena its 16 pieces, `piece_00` to
+`piece_15`; on the flat carpet none. A field of more than 640, or of pieces
+whose first geoms' bounding radii differ, is refused, naming the count or two
+of the bodies. On the first tick and every round(50 ms / `[robot] period_us`)-th
+after it (every 10th, 20 Hz, at 5 ms; 16.7 to 23.3 Hz over the gateway's 1 to
+20 ms periods; `PiecesEveryTicks`), the program writes `/sim/telemetry/pieces`
 (`sim.GamePieces`): `sample_time_ns` as `/sim/state/match`'s, the count,
 the radius, each piece's body position (MuJoCo's `xpos`, as `float`) in the
-field frame, and whether it is in play (`GameRules::InPlay`: the 2026 game
-holds a scored FUEL and a reserve out of play; with no game every piece is
+field frame, and whether it is in play (`GameRules::InPlay`: the game rules
+hold scored pieces and unused reserves out of play; with no game every piece is
 in play). Only Studio's bridge reads it
 ([game pieces](../../../studio/bridge/README.md#game-pieces)); the telemetry
 node observes state and status topics only, so the telemetry feed and its
 recording carry no piece positions. It too is declared whatever the
 config.
 
-A config selects it in `[robot] sim_gateway`
-(`"//talOS/simulation/mujoco:sim_gateway"`, or
-`"@talos//talOS/simulation/mujoco:sim_gateway"` from a robot
-repository), and the launcher starts it under `--sim --start-sim-gateway`
+A config selects a gateway in `[robot] sim_gateway`
+(`"//talOS/simulation/mujoco:sim_gateway"`,
+`"@talos//talOS/simulation/mujoco:sim_gateway"`, or a robot repository's own
+`talos_mujoco_gateway` target), and the launcher starts it under
+`--sim --start-sim-gateway`
 ([launcher](../../launcher/README.md#lightweight-simulation-gateway)). The
 model is the config's `[simulation.mujoco]`
 ([keys](../../hardware/README.md#configuration)); a config without it is
 refused, naming `[simulation.mujoco] robot_model`, and `sim_gateway` given a
-config with it prints that it ignores the table. A field name is resolved
-to the generated model in the program's Bazel runfiles: under `bazel run`,
-`bazel test` and `talos_sim` (also from a robot repository, where talOS is
-`@talos`), and from `bazel-bin` after a build. A binary copied without its
-runfiles is refused, naming the field.
+config with it prints that it ignores the table. When `[simulation.mujoco]
+field_model` is set, the gateway loads that MJCF file directly; when it is
+omitted or `""`, the gateway uses its built-in default field (resolved through
+Bazel runfiles if `talos_mujoco_gateway` was given `field_model`), or a flat
+carpet when it has none. A gateway with a default field whose binary is copied
+without its runfiles is refused, naming the field.
+
+### Custom gateways (`talos_mujoco_gateway`)
+
+A robot repository supplies season-specific game rules and an optional default
+field model without putting game code in `talOS/`. In `MODULE.bazel`, declare
+`bazel_dep(name = "mujoco", version = "3.17.0")` (without `repo_name` aliasing
+so `@mujoco` confinement stays verifiable):
+
+```starlark
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@talos//talOS/build:mujoco.bzl", "talos_mujoco_gateway")
+
+cc_library(
+    name = "game_rules",
+    srcs = ["rules.cc"],
+    deps = [
+        "@mujoco",
+        "@talos//talOS/simulation/mujoco:game",
+        "@talos//talOS/simulation/mujoco:world_rules",
+    ],
+)
+
+talos_mujoco_gateway(
+    name = "sim_gateway",
+    rules = ":game_rules",
+    field_model = ":field.xml",  # optional default when config omits field_model
+    visibility = ["//visibility:public"],
+)
+```
+
+The `rules` library defines `talos::simulation::mujoco::MakeGatewayGameRules(
+const GameOptions&)` (declared in `game.h`), returning a `std::unique_ptr<
+GameRules>` (or `nullptr` for no game rules). Unit tests of custom rules may
+depend on the `testonly` target `@talos//talOS/simulation/mujoco:plant_testing`
+to construct a `MujocoPlant` directly. Only those five plugin targets
+(`:world_rules`, `:game`, `:no_game_rules`, `:gateway_runner`, and testonly
+`:plant_testing`) are public; robot C++ nodes remain forbidden from depending
+on them (`tools/check_layers.py`).
+
+Under `tools/check_layers.py --source-only --root`, a standalone robot
+repository package may depend on `@mujoco` and the five public MuJoCo plugin
+targets (and its C++ sources may include `talOS/simulation/mujoco/game.h`,
+`talOS/simulation/mujoco/world_rules.h`, and in `*_test.cc`/`*_test.h` only
+`talOS/simulation/mujoco/plant.h`) **only** when its `BUILD`/`BUILD.bazel`
+loads and invokes `talos_mujoco_gateway` from `@talos//talOS/build:mujoco.bzl`
+at top level, contains no node rule (`talos_cc_node`, `talos_py_node`,
+`talos_cc_shared_node`) or unverified local macro, and exports no C++ library
+or alias (`cc_library`, `cc_import`, `cc_shared_library`, `objc_library`,
+`alias`) outside that package (`talos_mujoco_gateway` and `exports_files` may
+stay externally visible). Every other package and `.bzl` file remains strictly
+forbidden from referencing `@mujoco` or `talOS/simulation/mujoco` targets other
+than `.xml` files and `:sim_gateway`.
+
+### The test arena (`arena/`)
+
+`talOS/simulation/mujoco/arena/` provides a self-contained 16 × 8 m test field
+(`arena.xml`), synthetic `ArenaRules` (`:rules`), and a gateway binary
+(`//talOS/simulation/mujoco/arena:sim_gateway`, built with
+`talos_mujoco_gateway`) used by framework tests and `examples/mujoco_rig`. It
+contains perimeter walls, a `0.565 m` overhead clearance bar (`overhead_bar`),
+a blue target bin with `blue_goal` and `blue_goal_exit`, 8 staged pieces
+(`piece_00..07`), and 8 reserve pieces (`piece_08..15`) parked outside the
+floor for robot preloads (`preload_0..7`). `ArenaRules` walks
+`None → Autonomous (20 s) → Teleop (140 s) → Ended`, scores downward crossings
+of `blue_goal`, holds scored pieces out of play for 0.5 s before releasing them
+at `blue_goal_exit`, and draws a deterministic game message (`"A"` or `"B"`)
+from `SplitMix64(seed)`.
 
 Its flags are `sim_gateway`'s, with these differences:
 
@@ -118,7 +189,7 @@ naming the key, flag, file, element or actuator.
 
 The model compiles before the gateway's socket and registry row exist, so
 it counts against the launcher's start-up grace for a process with no
-registry row; the 2026 field with its FUEL compiles in a small fraction of
+registry row; even a dense 500-piece field compiles in a small fraction of
 it. On start the program prints `sim_gateway: backend=mujoco
 start_pose=X,Y,YAW (SOURCE)`, the pose and where it came from
 (`--start-pose`, `config` or `default`), with ` sleeping=on` after it when
@@ -143,8 +214,8 @@ first; at the end of that tick the program prints the plant's clock and the
 failure, naming the MuJoCo warning, and exits 1 without a summary.
 
 [examples/mujoco_rig](../../../examples/mujoco_rig/README.md) is a robot
-whose own nodes, under the launcher, shoot its preloads into the blue HUB on
-this gateway.
+whose own nodes, under the launcher, shoot its preloads into the test arena's
+target bin on `//talOS/simulation/mujoco/arena:sim_gateway`.
 
 To check a model, run it for ten ticks and read the binding table:
 
@@ -155,10 +226,10 @@ bazel run //talOS/simulation/mujoco:sim_gateway -- \
 ```
 
 A file the model reads (a mesh, an included MJCF) that `robot_model_files`
-does not list is not refused at config load, since MuJoCo opens it; it is
-found from the source tree, and fails only where just the listed files are,
-such as a `talos_sim_test`'s runfiles or a bundle. A robot repository
-therefore gives its simulated config a `talos_sim_test`.
+or `field_model_files` does not list is not refused at config load, since
+MuJoCo opens it; it is found from the source tree, and fails only where just
+the listed files are, such as a `talos_sim_test`'s runfiles or a bundle. A
+robot repository therefore gives its simulated config a `talos_sim_test`.
 
 ### Intended differences from `--physics`
 
@@ -181,39 +252,45 @@ The gateway steps the plant to each tick's sample time, at most two steps a
 tick, and drops what it cannot step; the `time dilation` lines and the
 summary's `dropped_s` count it ([above](#the-mujoco-gateway);
 [the plant's clock](../../hardware/README.md#an-external-plant)).
-Measured on one Mac mini (M4 Pro): `examples/mujoco_rig` idle
-drops 5 to 9 % of plant time (up to 2.9 s of a 30 s run, against 0.1 to
-0.25 % on a Linux desktop), because macOS runs a thread that sleeps
-between 5 ms ticks on a slow clock, where one step of the 2026 field (all
-506 trees awake, about 590 contacts) costs about 3.1 ms p50 and 4.7 ms p99;
-two such steps overrun the period, and the next tick, an overrun's period
-later, needs two steps again, so the step cap drops one about every fourth
-tick. There, `sleeping = true` dropped under 0.03 % (0.005 s of 30).
+On hosts whose per-step wall time approaches half the tick period (for
+example, a dense 500-piece field with every tree awake on macOS, where a
+sleeping thread wakes on a slower clock), two steps overrun one 5 ms tick,
+and the next tick needs two steps again, so the step cap drops ticks
+repeatedly.
 
-`[simulation.mujoco] sleeping = true` is the remedy: resting FUEL sleeps,
-and a step costs what the awake trees cost. Measured on a Linux desktop
-(the rig on the 2026 field, the wall time of one 5 ms tick of one step,
-sleeping off then on): at
-rest 1.54 then 0.17 ms p50 (506 then 10 of 506 trees awake, 563 then 19
-contacts); during the rig's shots 1.63 then 0.15 ms p50. What it changes:
+`[simulation.mujoco] sleeping = true` is the remedy: resting game pieces
+sleep, and a step costs only what the awake trees cost (on a 500-piece field,
+cutting wall time per 5 ms tick by roughly an order of magnitude). What it
+changes:
 
-- impacts, as chaotically as any change: the swerve example, its root
-  held at 2 m/s, driven across the reserve row of resting FUEL (6 runs, 39 struck FUEL),
-  each FUEL's displacement 2 s after the strike differed between sleeping
-  off and on by 3.9 % p50, 14.4 % p90, 18.5 % at most; moving the robot's
-  start by 1 µm with sleeping off changes them as much (3.7 % p50,
-  13.6 % p90). One run is repeatable either way, bit for bit;
-- not the rig's shot: 30 runs with the pose moved up to 2 cm and 0.01 rad,
-  the flywheel speed up to 2 % and the seed drawn launched and scored 240
-  of 240, sleeping on as off;
-- not where FUEL ends: in a 140 s TELEOP after the rig's eight shots, each
-  scored FUEL the HUB released rolled about 2 m before it slept; at the
-  end all 504 FUEL slept, each on the carpet or a structure (a contact
-  below its centre, none deeper than 0.5 mm), and woken with sleeping off
-  none moved more than 0.3 mm in 1 s.
+- impacts remain deterministic per run bit for bit, though as chaotically
+  sensitive to perturbation as moving a start pose by 1 µm;
+- shot arcs and resting piece settlements are unchanged: pieces wake on
+  contact, force, or rule/shooter repositioning, and sleep once at rest.
 
 The default is on (`[simulation.mujoco] sleeping = true`); set
 `sleeping = false` to keep every resting game piece awake.
+
+## Collision contract
+
+MuJoCo collides two geoms when `(contype1 & conaffinity2) ||
+(contype2 & conaffinity1)`. Every field model and robot model used with the
+MuJoCo gateway follows this bit contract:
+
+| What | contype | conaffinity |
+|---|---|---|
+| field structure (walls, obstacles, scoring structures) | 1 | 0 |
+| game pieces | 2 | 15 |
+| robot geoms | 4 | 21 |
+| `carpet_piece` (plane, condim 6, rolling friction 0.01 m) | 8 | 0 |
+| `carpet_robot` (plane, condim 3, group 3) | 16 | 0 |
+| visual only (markers, tags) | 0 | 0 |
+
+Structure geoms typically carry `solmix="1000"` and `solref="0.01 1"` (twice
+the 5 ms timestep) so stiff structure contacts prevent fast game pieces from
+tunnelling, while robot geoms against `carpet_robot` mix equally with the
+carpet's contact parameters. With no field model, the plant builds the two
+carpet planes (`carpet_piece` and `carpet_robot`) with these same bits.
 
 ### Writing a robot model
 
@@ -242,10 +319,11 @@ joint (fix: `align="false"`).
 the config's `[simulation.start_pose]`, else (2, 2, 0);
 [keys](../../hardware/README.md#configuration)) places a frame on the field
 at (x, y) turned by the yaw; the root body's own `pos` and `quat` compose
-after it. Config load refuses a `[simulation.start_pose]` off the floor of
-the config's `field`; `--start-pose` is not checked against the field. A model
-authored at the origin facing +x starts at the start pose, at its authored
-height.
+after it. Config load refuses a `[simulation.start_pose]` off `[field]`'s
+floor when `[field]` is set, and the gateway also checks it against the
+compiled field's `field_centre` site (`[0, 2*cx] × [0, 2*cy]`) when present;
+`--start-pose` is not checked against the field. A model authored at the
+origin facing +x starts at the start pose, at its authored height.
 
 **Units and names.** Each model compiles with its own `<compiler>`, so a
 robot in radians keeps its angles on a field in degrees. The robot is
@@ -256,13 +334,12 @@ Default classes may share names with the field's; each model's classes apply
 to its own elements.
 
 **Collision.** Every robot geom has `contype="4" conaffinity="21"`, or is
-visual (`0`, `0`), per the field's
-[collision contract](fields/rebuilt_2026/README.md#collision-contract): it
-then rests on `carpet_robot` and meets field structure, fuel and other robot
+visual (`0`, `0`), per the [collision contract](#collision-contract): it then
+rests on `carpet_robot` and meets field structure, game pieces and other robot
 geoms. MuJoCo's default (1, 1) never touches `carpet_robot`, so such a geom
 is refused, naming it; the fix is
-`<default><geom contype="4" conaffinity="21"/></default>`. With no `field`,
-the world is the field's two carpets alone, with the same bits.
+`<default><geom contype="4" conaffinity="21"/></default>`. With no field
+model, the world is the two carpets alone, with the same bits.
 
 **Actuators.** Every actuator is a plain `<motor>` whose name is the talOS
 motor it binds; an actuator that names no configured motor is refused. A
@@ -383,13 +460,13 @@ actuator order, bodies in index order:
   its centre to the exit, would overlap (a signed distance below zero,
   MuJoCo's `mj_geomDistance`) a geom it collides with by MuJoCo's
   contype/conaffinity filter that is not on the flywheel's robot: a field
-  element such as a TRENCH arm over a robot driving under it, the floor,
-  another body. MuJoCo would otherwise throw it out of that geom. It waits,
-  too, while its first step from the exit, (v + g·h)·h as MuJoCo
+  element such as an overhead clearance bar over a robot driving under it, the
+  floor, another body. MuJoCo would otherwise throw it out of that geom. It
+  waits, too, while its first step from the exit, (v + g·h)·h as MuJoCo
   integrates a body in flight, would cross such a geom, however thin (a
   plate it would pass through in one step, or end the step inside): each
   of its geoms' bounding sphere swept over that step, a capsule (exact for
-  a sphere such as a FUEL, larger than any other geom), is held to the
+  a sphere, larger than any other geom), is held to the
   same signed distance, and the capsule's axis is cast as a ray
   (`mju_rayGeom`, `mj_rayMesh`, `mj_rayHfield`; not into a plane, which
   the capsule meets as a half-space, nor an SDF) for a thin geom it
@@ -465,7 +542,7 @@ stderr only, never to `MUJOCO_LOG.TXT`.
 match input and failure included. `scripted_shooter_test` (REQ-DEV-39)
 launches from a robot at rest and from one moving and turning, with the
 flywheel's loss; never launches the robot; waits for a forward flywheel, a
-clear exit and an exit clear of the world (inside a TRENCH arm, under the
+clear exit and an exit clear of the world (inside an overhead bar, under the
 floor, a radius from a box or the floor to 1 µm either side, a plate 10
 µm to 2 cm thick anywhere its first step would cross and one 1 µm past
 that step, ignoring the robot's own geoms and visuals) without leaving a
@@ -477,52 +554,49 @@ bound motor against the analytic model, tick for tick through two
 assembles the world twice as the program does and ticks both at the same
 jittered times with the same commands, a tick past the step cap, a device
 reset and a supply fault: their encoded States are identical, and a 1 µs
-change at one tick makes them differ. It does the same with the 2026 field,
-its rules and a robot whose scripted shooter launches a preload into the
-blue HUB (REQ-DEV-39, REQ-DEV-40), comparing `/sim/state/match` too, over
-a disabled, AUTO and TELEOP sequence: the periods come in order, the
+change at one tick makes them differ. It does the same with the test arena,
+`ArenaRules` and a robot whose scripted shooter launches a preload into the
+blue target bin (REQ-DEV-39, REQ-DEV-40), comparing `/sim/state/match` too,
+over a disabled, AUTO and TELEOP sequence: the periods come in order, the
 launch scores in the step that launched it, each tick's Driver Station
 stamp is that tick's match, the tick TELEOP starts on included, and
-another seed draws the other alliance at TELEOP's tie; with sleeping on,
+another seed draws the other game-specific message; with sleeping on,
 two game runs also end in the same world, bit for bit, with the same trees
-asleep. `sleeping_test` (REQ-DEV-37) holds sleeping on the 2026 field:
-after 2 s at rest every FUEL sleeps and a robot with no actuator does not,
-nor a welded robot's passive flap (at rest below `sleep_tolerance`),
-a sleeping FUEL the robot strikes wakes in `tree_asleep` and moves, and with
-`PlantModel::sleeping` left off resting FUEL stay awake. The rules' release
-test and the scripted shooter's launch test also run with sleeping on: a
-parked FUEL is asleep when its release comes and leaves its exit, and a
-sleeping body launched flies on.
-`pieces_test` (REQ-DEV-43) holds `/sim/telemetry/pieces` to the stepped
-model on the 2026 field, with a robot whose shooter launches a preload that
-the game scores and parks: each FUEL at its body's position exactly, the
-count and radius, a FUEL out of play exactly when the game holds it, the
-10th-tick rule and identical bytes from a second run; and a free-root robot
-that is no piece, and the refusals of 641 pieces and of two radii.
+asleep. `sleeping_test` (REQ-DEV-37) holds sleeping on the test arena:
+after 2 s at rest every resting piece sleeps and a robot with no actuator does
+not, nor a welded robot's passive flap (at rest below `sleep_tolerance`),
+a sleeping piece the robot strikes wakes in `tree_asleep` and moves, and with
+`PlantModel::sleeping` left off resting pieces stay awake. `arena:rules_test`
+and `scripted_shooter_test` also run with sleeping on: a parked piece is
+asleep when its release comes and leaves its exit, and a sleeping body
+launched flies on. `pieces_test` (REQ-DEV-43) holds `/sim/telemetry/pieces` to
+the stepped model on the test arena, with a robot whose shooter launches a
+preload that `ArenaRules` scores and parks: each piece at its body's position
+exactly, the count and radius, a piece out of play exactly when the game holds
+it, the 10th-tick rule and identical bytes from a second run; and a free-root
+robot that is no piece, and the refusals of 641 pieces and of two radii.
 `gateway_extension_test` holds the chassis-owner refusals, one per key
 and flag, against a welded root that accepts them, and the match input
-each Driver Station state gives. `fields_test` holds
-the field names config load accepts to the ones the program loads (1-to-1,
-and unknown field names refused), each
-with its FUEL, and attaches each field's game. `match_state_test`
-(integration, REQ-DEV-40) runs the program on the 2026 field, sleeping on,
-through a mode schedule: `/sim/state/match` walks None, AUTO and TELEOP counting down,
-each Driver Station packet carries the time left and game message of its
-own tick's `/sim/state/match`, the first TELEOP packet included,
-`/sim/telemetry/pieces` carries the 504 FUEL on every 10th tick, and the live
-registry row declares what `--describe` declares. `mujoco_gateway_test`
-(integration) runs the program: `--describe` against
+each Driver Station state gives. `fields_test` checks `field_model` loading,
+bundled default field resolution, custom `GameRules` injection, and start-pose
+floor bounds checking against the compiled world's `field_centre` site.
+`match_state_test` (integration, REQ-DEV-40) runs `arena:sim_gateway` on the
+test arena, sleeping on, through a mode schedule: `/sim/state/match` walks
+None, AUTO and TELEOP counting down, each Driver Station packet carries the
+time left and game message of its own tick's `/sim/state/match`, the first
+TELEOP packet included, `/sim/telemetry/pieces` carries the 16 arena pieces on
+every 10th tick, and the live registry row declares what `--describe` declares.
+`mujoco_gateway_test` (integration) runs the program: `--describe` against
 `sim_gateway --physics`'s, `/sim/state/match` and `/sim/telemetry/pieces`
-aside; refusals from the
-extension, from the backend, from the plant's `Bind` and from a scripted
-shooter's broken contract, each named on stderr; a model file
-`robot_model_files` omits, against the same config where the file is; a
-diverging model; and a 10-tick (50 ms) run on the 2026 field.
-`launcher_describe_test`
-(integration) runs the launcher's `--sim --start-sim-gateway
---describe-only` on a config naming the program: the graph is accepted with
-no error diagnostics, with the `sim_gateway` member described and
-`/sim/state`, `/sim/state/match` and `/sim/telemetry/pieces` (8 slots) among
-its endpoints. `testdata/` holds small
-models and configs (an arm on a welded root, a free-root rover with a
-rangefinder input, a model reading an unlisted mesh).
+aside; refusals from the extension, from the backend, from the plant's `Bind`
+and from a scripted shooter's broken contract, each named on stderr; a model
+file `robot_model_files` omits, against the same config where the file is; a
+diverging model; a 10-tick (50 ms) run with `field_model`; and a run of
+`arena:sim_gateway` using its bundled default field with `field_model` omitted.
+`launcher_describe_test` (integration) runs the launcher's `--sim
+--start-sim-gateway --describe-only` on a config naming the program: the graph
+is accepted with no error diagnostics, with the `sim_gateway` member described
+and `/sim/state`, `/sim/state/match` and `/sim/telemetry/pieces` (8 slots)
+among its endpoints. `testdata/` holds small models and configs (an arm on a
+welded root, a free-root rover with a rangefinder input, a model reading an
+unlisted mesh).

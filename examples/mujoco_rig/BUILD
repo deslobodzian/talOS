@@ -9,7 +9,7 @@ load("//talOS/build:contract.bzl", "talos_sim", "talos_sim_test")
 talos_sim(
     name = "sim",
     config = "//examples/mujoco_rig/main_processor/configuration:robot_sim.toml",
-    data = CONFIG_FILES + ["//talOS/simulation/mujoco:sim_gateway"],
+    data = CONFIG_FILES + ["//talOS/simulation/mujoco/arena:sim_gateway"],
     nodes = NODES,
 )
 
@@ -21,11 +21,11 @@ talos_sim_test(
 )
 
 # e2e (REQ-DEV-37, REQ-DEV-39, REQ-DEV-40, REQ-DEV-41): a launcher session
-# of the rig against the MuJoCo gateway, its own nodes driven by a scripted
-# joystick, launches all 8 preloads and scores at least 7 in the blue HUB in
-# TELEOP, each beam break closing and opening, every member exiting 0.
-# Judged from the session's record, on the schedule clock (shot_test.py);
-# 7 to 9 s.
+# of the rig against the arena MuJoCo gateway, its own nodes driven by a
+# scripted joystick, launches all 8 preloads and scores at least 7 in the blue
+# target bin in TELEOP, each beam break closing and opening, every member
+# exiting 0. Judged from the session's record, on the schedule clock
+# (shot_test.py); 7 to 9 s.
 py_test(
     name = "shot_test",
     size = "medium",
@@ -40,7 +40,7 @@ py_test(
         "//talOS/launcher",
         "//talOS/launcher:log_dump",
         "//talOS/launcher:session_report",
-        "//talOS/simulation/mujoco:sim_gateway",
+        "//talOS/simulation/mujoco/arena:sim_gateway",
     ] + CONFIG_FILES + NODES,
     env = {
         "CONFIG": "$(rlocationpath //examples/mujoco_rig/main_processor/configuration:robot_sim.toml)",
@@ -58,18 +58,22 @@ py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
-# REQ-DEV-41: the rig's model is the bytes talOS's rig_shot_test shoots
-# (//talOS/simulation/mujoco/robots:testdata/mujoco_rig/robot.xml).
+# REQ-DEV-41: the rig's robot and arena models are the exact bytes talOS's
+# rig_shot_test and arena package use.
 py_test(
     name = "model_twin_test",
     size = "small",
     srcs = ["model_twin_test.py"],
     data = [
+        "//examples/mujoco_rig/main_processor/configuration:mujoco/field.xml",
         "//examples/mujoco_rig/main_processor/configuration:mujoco/robot.xml",
+        "//talOS/simulation/mujoco/arena:arena.xml",
         "//talOS/simulation/mujoco/robots:testdata/mujoco_rig/robot.xml",
     ],
     env = {
+        "EXAMPLE_FIELD": "$(rlocationpath //examples/mujoco_rig/main_processor/configuration:mujoco/field.xml)",
         "EXAMPLE_MODEL": "$(rlocationpath //examples/mujoco_rig/main_processor/configuration:mujoco/robot.xml)",
+        "TWIN_FIELD": "$(rlocationpath //talOS/simulation/mujoco/arena:arena.xml)",
         "TWIN_MODEL": "$(rlocationpath //talOS/simulation/mujoco/robots:testdata/mujoco_rig/robot.xml)",
     },
     legacy_create_init = False,

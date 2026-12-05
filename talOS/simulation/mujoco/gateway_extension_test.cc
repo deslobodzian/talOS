@@ -114,8 +114,7 @@ TEST(MujocoGatewayExtension, ChassisOwnerRefusesEachAnalyticChassisSetting) {
     const config::RobotConfig config = RowConfig(row, index++);
     std::ostringstream log;
     MujocoGatewayExtension extension(
-        {.field = [](std::string_view) -> std::string { return {}; },
-         .wall_clock_ns = [] { return int64_t{0}; },
+        {.wall_clock_ns = [] { return int64_t{0}; },
          .log = &log,
          .summary = &log});
     hardware::sim::PhysicsSimBackend backend(row.options);
@@ -166,8 +165,7 @@ TEST(MujocoGatewayExtension, RobotStartsAtTheFlagElseTheConfigsPose) {
     EXPECT_EQ(ApplyStartPose(config, c.flag, options), c.source);
     std::ostringstream log;
     MujocoGatewayExtension extension(
-        {.field = [](std::string_view) -> std::string { return {}; },
-         .wall_clock_ns = [] { return int64_t{0}; },
+        {.wall_clock_ns = [] { return int64_t{0}; },
          .log = &log,
          .summary = &log});
     hardware::sim::PhysicsSimBackend backend(options);
@@ -286,12 +284,12 @@ TEST(MujocoGatewayExtension, ConfigureFailureLeavesCleanStateAndAllowsRetry) {
                std::invalid_argument);
   EXPECT_EQ(extension.plant(), nullptr);
 
-  // Missing field resolver throws invalid_argument (not bad_function_call) and
-  // leaves the extension unconfigured.
+  // Missing field_model file throws invalid_argument and leaves the extension
+  // unconfigured.
   config::RobotConfig with_field = good;
   ASSERT_TRUE(with_field.simulation.mujoco.has_value());
   if (with_field.simulation.mujoco.has_value()) {
-    with_field.simulation.mujoco->field = "rebuilt_2026";
+    with_field.simulation.mujoco->field_model = "/nonexistent/field.xml";
   }
   EXPECT_THROW(extension.Configure(with_field, options, backend),
                std::invalid_argument);

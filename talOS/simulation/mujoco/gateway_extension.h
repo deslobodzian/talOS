@@ -34,13 +34,6 @@
 
 namespace talos::simulation::mujoco {
 
-// The path of the field model a `[simulation.mujoco] field` names; throws
-// std::invalid_argument naming the field when it has none.
-using FieldResolver = std::function<std::string(std::string_view field)>;
-
-// The fields this program carries a model for, each with its game's rules.
-std::span<const FieldEntry> GatewayFields();
-
 // The most game pieces /sim/telemetry/pieces carries (sim.GamePieces's
 // arrays); Configure refuses a field with more.
 inline constexpr uint32_t kMaxGamePieces = 640;
@@ -63,17 +56,14 @@ constexpr uint32_t PiecesEveryTicks(uint32_t period_us) {
 // it has started.
 MatchInput MatchInputOf(const TickInput& tick);
 
-// Finds each field model in the Bazel runfiles of the program started as
-// `argv0`: those RUNFILES_DIR or RUNFILES_MANIFEST_FILE name (bazel test, a
-// talos_sim, which sets them for every member it launches), else the
-// `<argv0>.runfiles` tree beside the binary (bazel-bin, as the launcher
-// starts it from a workspace).
-FieldResolver RunfilesFieldResolver(std::string argv0);
-
 class MujocoGatewayExtension final : public GatewayExtension {
  public:
   struct Options {
-    FieldResolver field;
+    // Default field MJCF path when [simulation.mujoco] field_model is empty;
+    // empty or null uses the built-in flat carpet.
+    std::function<std::string()> default_field;
+    // Optional game-rules factory injected by talos_mujoco_gateway.
+    GameRulesFactory make_rules;
     // Monotonic nanoseconds. Only the dilation and overspeed reports read it,
     // to print at most one line of each per second; nothing that steps the
     // world does.

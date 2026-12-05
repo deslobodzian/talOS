@@ -366,7 +366,7 @@ separate.
 | `/<camera>/state`: a robot's camera node → a `new_subsystem --type estimator` node/telemetry | <!-- size: pose_observation.slot_bytes -->72 | <!-- size: pose_observation.bytes -->64 B geometry.PoseObservation, including padding |
 | `/<estimator>/state`: a `new_subsystem --type estimator` node → telemetry | <!-- size: pose_estimate.slot_bytes -->80 | <!-- size: pose_estimate.bytes -->72 B geometry.PoseEstimate (`talOS/msgs/layout_asserts.cc`); `valid` = fresh usable odometry, `localized` = established field-frame trust; `localized` sits in existing payload padding |
 | `/sim/state`: physics sim_gateway → telemetry and a robot's simulated sensors | <!-- size: odometry_sample.slot_bytes -->64 | <!-- size: odometry_sample.bytes -->56 B geometry.OdometrySample: sample_time_ns + Pose2d + Twist2d; 200 Hz, always valid while published; absent with ideal or WPILib/RoboRIO simulation |
-| `/sim/state/match`: the MuJoCo gateway, each tick, from its field's game rules (period None without a game) → telemetry | <!-- size: match_state.slot_bytes -->72 | <!-- size: match_state.bytes -->64 B sim.MatchState (`talOS/hardware/sim.fbs`): sample_time_ns, schedule_time_us, period_remaining_us, seven u32 counts (points, AUTO points and scored per alliance, shots), two u16 piece counts, the period and stage, four flags, 2 B tail padding; declared in `//talOS/hardware:sim_messages` (scripted-shooter exit holds are reported on the gateway console only via `ScriptedShooters::ReportHolds`, intentionally omitted from `sim.MatchState`) |
+| `/sim/state/match`: the MuJoCo gateway, each tick, from its game rules (period None without a game) → telemetry | <!-- size: match_state.slot_bytes -->48 | <!-- size: match_state.bytes -->40 B sim.MatchState (`talOS/hardware/sim.fbs`): sample_time_ns, schedule_time_us, period_remaining_us, three u32 counts (blue_points_count, red_points_count, shots_count), u16 pieces_in_play_count, period, 1 B tail padding; declared in `//talOS/hardware:sim_messages` (scripted-shooter exit holds are reported on the gateway console only via `ScriptedShooters::ReportHolds`, intentionally omitted from `sim.MatchState`) |
 | `/sim/telemetry/pieces`: the MuJoCo gateway, every round(50 ms / period)-th tick → studio_bridge | <!-- size: game_pieces.slot_bytes -->8344 × <!-- size: game_pieces.slot_count -->8 slots | <!-- size: game_pieces.bytes -->8336 B sim.GamePieces (`talOS/hardware/sim.fbs`): sample_time_ns, u32 pieces_count, f32 radius_m, then x_m, y_m and z_m as 640 f32 each and 640 bool in_play; ring = <!-- size: game_pieces.ring_bytes -->66752 B of slot storage: its one reader takes only the newest message, and eight slots take 343 ms to lap at 23.3 Hz, the fastest rate, against a copy of microseconds (`kPiecesSlots`, `talOS/hardware/sim_rings.h`, read by the gateway, `studio_bridge` and both `--describe`s); declared in `//talOS/hardware:sim_messages` |
 | `/talos/telemetry`: telemetry → studio_bridge | <!-- size: telemetry.slot_stride_bytes -->16392 × <!-- size: telemetry.slot_count -->64 slots | <!-- size: telemetry.dictionary_page_bytes -->16384 B byte payload capacity; ring = <!-- size: telemetry.ring_bytes -->1049088 B of slot storage; the writer overwrites, so a reader more than 63 pages behind (about 0.3 s at 100 Hz with the bench's two value pages a tick) is lapped and counts the missed pages, and a stalled reader never stops publication; the bridge never applies a tick it lost a page of |
 
@@ -379,7 +379,7 @@ of the bench's and examples' configs reports. Struct sizes include alignment
 padding: they must not be inferred by simply adding scalar field widths.
 The `/sim/state` payload is pinned by `static_assert(sizeof(geometry::OdometrySample)
 == 56)` in `talOS/simulation/gateway_main.cc` and `/sim/state/match`'s by
-`static_assert(sizeof(sim::MatchState) == 64)` and `/sim/telemetry/pieces`'s
+`static_assert(sizeof(sim::MatchState) == 40)` and `/sim/telemetry/pieces`'s
 by `static_assert(sizeof(sim::GamePieces) == 8336)` in
 `talOS/hardware/sim_layout_asserts.cc`; RTMS adds its 8 B publication timestamp.
 These truth topics are local to the main processor and never cross hardware UDP.
@@ -565,8 +565,8 @@ whose millimetre position or in-play flag changed since that client's last
 one, 24 B plus 16 B a piece; nothing while none changed. The largest, a
 keyframe of 640 pieces, is 10,264 B (10,274 B framed, `static_assert` in
 `pieces.h`), inside the 64,000 B burst: 0.37 s of a 28,000 B/s client share.
-The 2026 field's 504 FUEL at rest cost nothing after the keyframe; ten moving
-FUEL at 20 Hz cost 3,880 B/s framed (194 B a message), and every piece moving at 20 Hz would
+504 pieces at rest cost nothing after the keyframe; ten moving
+pieces at 20 Hz cost 3,880 B/s framed (194 B a message), and every piece moving at 20 Hz would
 want 205 kB/s, more than any share, so the client is sent fewer, larger
 messages that each carry the latest positions. The pieces have an
 allowance per programmer client (`PiecesFeed` in `pieces.h`): it accrues a
@@ -588,9 +588,9 @@ update waits at most one pieces message's bytes / R longer than without
 pieces (a 504-piece delta, 8,098 B framed: 0.29 s at 28,000 B/s, 0.20 s at
 40,000 B/s, and about 4.6 s at `max_clients` = 64 with the default layout,
 R = 1,750 B/s, long enough that Studio marks that client's readings stale
-meanwhile; ten moving FUEL, 194 B: 7 ms and 5 ms); and a message of N
+meanwhile; ten moving pieces, 194 B: 7 ms and 5 ms); and a message of N
 changed pieces goes at min(F, R/4 / its bytes) a second, F the pieces
-rate (20 Hz at a 5 ms period, at most 23.3 Hz): 10 moving FUEL at F at
+rate (20 Hz at a 5 ms period, at most 23.3 Hz): 10 moving pieces at F at
 either share, 100 at 4.3 Hz (28,000 B/s) or 6.1 Hz (40,000 B/s),
 all 504 at 0.86 or 1.2 Hz, each message carrying the latest positions. Once
 motion stops, the client holds the latest positions within one message's

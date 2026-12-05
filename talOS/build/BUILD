@@ -16,6 +16,7 @@ load(":link_refusal_test.bzl", "link_refusal_test")
 
 exports_files([
     "contract.bzl",
+    "mujoco.bzl",
     # The step talos_graph_test and talos_sim run on a generated directory
     # in their data.
     "config_directory_check.sh",

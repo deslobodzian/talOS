@@ -7,7 +7,7 @@ namespace sim;
 // The match period a field's game rules run in.
 enum MatchPeriod : ubyte { None = 0, Autonomous = 1, Teleop = 2, Ended = 3 }
 
-// The match a field's game rules referee, on /sim/state/match (64 B; layout
+// The match a gateway's game rules referee, on /sim/state/match (40 B; layout
 // pinned in sim_layout_asserts.cc and docs/DATA_FLOW.md). Its sample time is
 // the tick's, that of the State sent on it; /sim/state of the same tick
 // carries that less the plant's lag (talOS/simulation/mujoco/README.md).
@@ -17,19 +17,9 @@ struct MatchState {
   period_remaining_us: ulong;  // 0 outside Autonomous and Teleop
   blue_points_count: uint;
   red_points_count: uint;
-  blue_auto_points_count: uint;
-  red_auto_points_count: uint;
-  blue_scored_count: uint;     // through the hub, active or not
-  red_scored_count: uint;      // through the hub, active or not
   shots_count: uint;           // scripted launches
   pieces_in_play_count: ushort;
-  pieces_held_count: ushort;
   period: MatchPeriod;
-  stage_index: ubyte;          // 2026: 0 TRANSITION, 1-4 SHIFT, 5 END GAME
-  blue_scoring_active: bool;
-  red_scoring_active: bool;
-  blue_inactive_first: bool;
-  tie_drawn: bool;
 }
 
 // Where a field's game pieces are, on /sim/telemetry/pieces (8336 B; layout

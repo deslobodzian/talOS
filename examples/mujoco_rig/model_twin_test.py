@@ -32,6 +32,11 @@ class ModelTwinTest(unittest.TestCase):
             "robot_params.toml and talOS/simulation/mujoco/robots/testdata/"
             "mujoco_rig/robot_params.toml generate different models: make "
             "their tables the same and regenerate both")
+        self.assertEqual(
+            read("EXAMPLE_FIELD"), read("TWIN_FIELD"),
+            "examples/mujoco_rig/main_processor/configuration/mujoco/"
+            "field.xml differs from talOS/simulation/mujoco/arena/arena.xml: "
+            "keep the example's field copy identical to the test arena")
 
 
 if __name__ == "__main__":

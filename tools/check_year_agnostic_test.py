@@ -27,7 +27,9 @@ HITS = {
     "talOS/e.py": "LENGTH = 16.541188\nWIDTH = 317.69\n",
     "talOS/f.md": ("On the 2026 field.\n"
                    "Load drive_layout_2026.json.\n"
-                   "The 2026-game rules, a 2026_session.\n"),
+                   "The 2026-game rules, a 2026_session.\n"
+                   "Read layout_2026/01_drive.json, field_2026-1.xml, "
+                   "game_2026.2.xml, and season-2026/27.md.\n"),
     # A hit in the path: line 0, before the file's own lines.
     "talOS/rebuilt_2026/g.md": "A HUB.\n",
 }
@@ -46,6 +48,11 @@ EXPECTED = {
     "talOS/f.md:2: game-year: layout_2026",
     "talOS/f.md:3: game-year: 2026-game",
     "talOS/f.md:3: game-year: 2026_session",
+    "talOS/f.md:4: game-year: layout_2026",
+    "talOS/f.md:4: field-preset: field_2026",
+    "talOS/f.md:4: game-year: field_2026",
+    "talOS/f.md:4: game-year: game_2026",
+    "talOS/f.md:4: game-year: season-2026",
     "talOS/rebuilt_2026/g.md:0: game-name: rebuilt_2026",
     "talOS/rebuilt_2026/g.md:1: game-element: HUB",
 }
@@ -116,7 +123,7 @@ class CheckYearAgnosticTest(unittest.TestCase):
         self.assertEqual(hits, sorted(hits, key=lambda h: (
             h.split(":")[0], int(h.split(":")[1]))), out)
         self.assertEqual(summary,
-                         "year-agnostic: 12 line(s) in 7 file(s)", out)
+                         "year-agnostic: 13 line(s) in 7 file(s)", out)
         self.assertEqual(code, 0, out)
 
     # REQ-CONTRACT-48: a year beside no game or robot word (dates, vendor

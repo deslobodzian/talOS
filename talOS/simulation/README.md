@@ -230,11 +230,13 @@ stalls timeshare work, and the nodes then correctly expire their targets.
 ## MuJoCo gateway
 
 `//talOS/simulation/mujoco:sim_gateway` is this program with a MuJoCo
-world as the physics backend's plant: the robot's model from the config's
-`[simulation.mujoco]` on a field model, refereed by the field's game when
-it has one, whose match it publishes on `/sim/state/match` and stamps into
-the Driver Station packets. A config names it in `[robot] sim_gateway`;
-its flags, output and model rules are in
+world as the physics backend's plant: the robot's model and optional field
+model from the config's `[simulation.mujoco]`, with no game rules. A robot
+repository builds its own season's gateway with `talos_mujoco_gateway`
+(`//talOS/build:mujoco.bzl`) to link custom `GameRules` and an optional
+default field model, publishing match state on `/sim/state/match` and
+stamping Driver Station packets. A config names the gateway target in
+`[robot] sim_gateway`; its flags, plugin API, output and model rules are in
 [its README](mujoco/README.md#the-mujoco-gateway).
 
 ## Tests

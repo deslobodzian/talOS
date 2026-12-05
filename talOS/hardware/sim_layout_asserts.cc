@@ -9,7 +9,7 @@
 namespace talos::hardware {
 
 // REQ-DEV-40: /sim/state/match's shared-memory slot contract.
-static_assert(sizeof(sim::MatchState) == 64,
+static_assert(sizeof(sim::MatchState) == 40,
               "sim.MatchState size changed; update docs/DATA_FLOW.md");
 static_assert(alignof(sim::MatchState) == 8,
               "sim.MatchState alignment changed; update docs/DATA_FLOW.md");
