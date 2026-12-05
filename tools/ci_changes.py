@@ -6,7 +6,7 @@ Reads the NUL-delimited, rename-expanded diff (`git diff --name-only -z
 `rio_adapter`, `rio_in_the_loop`, `robot_repo`, `buildifier`, `cpp`, and
 `sanitizers`.
 
-Classification semantics:
+Classification semantics (REQ-DEV-52):
 1. Fail-closed outer guard (all 6 keys): any non-`pull_request` event (`push`
    to `main`, `workflow_dispatch`, etc.), any pull request whose `base_ref` is
    not `main`, any empty diff, or any change touching `WORKFLOW_SELF`
@@ -20,19 +20,13 @@ Classification semantics:
 2. Rename expansion (`--no-renames`) emits both old and new paths, and `-z`
    avoids quoting issues on paths containing spaces, quotes, or newlines.
 3. `linux`, `macos`, and `lint` are never classified here.
-4. `sanitizers` uses a strict skip-allowlist (markdown docs, exact non-C++
-   dotfiles/workflows, and strict web-asset extensions under `studio/src/` and
-   top-level `studio/`, `studio/tests/`, `studio/agent/`); any unknown path or
-   non-web file under `studio/` emits `sanitizers=true`.
-5. `rio_adapter`, `rio_in_the_loop`, `robot_repo`, `buildifier`, and `cpp` use
-   dependency run-lists matching the file types, tool inputs (`*.bazelrc`,
-   `.clang-format`, `.clang-tidy`, `MODULE.bazel`, etc.), and path prefixes
-   each job consumes (kept as supersets of `tools/prepush.sh`'s path arrays
-   and in parity with the workflow's `buildifier`/`clang-format` globs by
-   `//tools:ci_changes_test`). Because an unrecognized new top-level file
-   outside those run-lists emits `false`, the workflow runs this classifier in
-   observing mode first (`AGENTS.md` Verification practice 9): every job still
-   runs and `CI gate` flags any false negative with a warning.
+4. Every one of the 6 keys uses a strict fail-closed skip-allowlist
+   (`can_skip_<key>`): a key emits `false` ONLY when every changed path is
+   explicitly proved unable to affect that job. Any unknown top-level file,
+   unknown directory, new `.github/workflows/*.yaml`, `sim.sh`, `tools/clang18.sh`,
+   `tools/setup.sh`, `scripts/build-ci-image.sh`, malformed/traversal path, or
+   file under `tools/prepush.sh`'s matching path lists or the workflow's
+   `buildifier`/`clang-format` globs fails closed and emits `true`.
 """
 
 from __future__ import annotations
@@ -41,7 +35,7 @@ import argparse
 import os
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 OUTPUT_KEYS = (
     "rio_adapter",
@@ -52,60 +46,24 @@ OUTPUT_KEYS = (
     "sanitizers",
 )
 
-WORKFLOW_SELF = (
+WORKFLOW_SELF = frozenset({
     "tools/ci_changes.py",
     ".github/workflows/continuous-integration.yaml",
     ".github/actions/gcp-spot-run/action.yml",
     "scripts/gcp-spot-run.sh",
     "scripts/gcp-cicd.env.sh",
-)
+})
 
-# Kept in sync with tools/prepush.sh's rio_paths (verified by ci_changes_test).
-RIO_ADAPTER_PATHS = (
-    "controller_processor/",
-    "talOS/",
-    ".clang-tidy",
-    "tools/run_rio_clang_tidy.py",
-) + WORKFLOW_SELF
-
-# Kept in sync with tools/prepush.sh's rio_loop_paths (verified by ci_changes_test).
-# Any `*.bazelrc` file (`.bazelrc`, `talos.bazelrc`, `user.bazelrc`, etc.) also
-# matches via `is_rio_in_the_loop_path`.
-RIO_IN_THE_LOOP_PATHS = (
-    "tools/test_rio_in_the_loop.py",
-    "bench/",
-    "controller_processor/",
-    "talOS/",
-    "MODULE.bazel",
-    "MODULE.bazel.lock",
-    "REPO.bazel",
-    "third_party/",
-    ".bazelversion",
-    ".bazelrc",
-    "talos.bazelrc",
-) + WORKFLOW_SELF
-
-# Kept in sync with tools/prepush.sh's dependent_paths (verified by ci_changes_test).
-# Any `*.bazelrc` file also matches via `is_robot_repo_path`.
-ROBOT_REPO_PATHS = (
-    "MODULE.bazel",
-    "MODULE.bazel.lock",
-    "BUILD.bazel",
-    "REPO.bazel",
-    ".bazelignore",
-    ".bazelrc",
-    ".gitattributes",
-    "talos.bazelrc",
-    ".bazelversion",
-    "third_party/",
-    "talOS/",
-    "studio/",
-    "tools/",
-    "controller_processor/",
-    "docs/REQUIREMENTS.md",
-    "examples/robot_repo/",
-    "examples/wrist_repo/",
-) + WORKFLOW_SELF
+# Exact non-CI root dotfiles and sibling workflow files that cannot affect any
+# of the 6 path-gated jobs in continuous-integration.yaml. Any new or unknown
+# workflow under `.github/workflows/` is outside this set and fails closed.
+NON_CI_EXACT = frozenset({
+    ".gitignore",
+    ".github/workflows/nightly.yaml",
+    ".github/workflows/retry-unacquired.yaml",
+    ".github/workflows/soak.yaml",
+    ".github/workflows/ci-cd.yml",
+})
 
 # Held in bidirectional parity with the `buildifier` job's `git diff` pathspecs
 # in continuous-integration.yaml (verified by ci_changes_test). `REPO.bazel`
@@ -113,22 +71,16 @@ ROBOT_REPO_PATHS = (
 # filename detection parses them as `.bzl` libraries.
 BUILDIFIER_BASENAMES = frozenset({"BUILD", "BUILD.bazel", "MODULE.bazel"})
 BUILDIFIER_SUFFIXES = (".bzl",)
-BUILDIFIER_EXTRA = ("tools/setup.sh",) + WORKFLOW_SELF
 
 CPP_SUFFIXES = (".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".mm")
 CPP_BASENAMES = frozenset({".clang-format", ".clang-tidy"})
-CPP_EXTRA = (
-    ".bazelignore",
-    "MODULE.bazel",
-    "tools/run_clang_tidy.py",
-    "tools/format.sh",
-    "third_party/",
-) + WORKFLOW_SELF
 
-# Strict skip-allowlist of paths that cannot affect Bazel C++ ASan/TSan targets.
-# Anything outside this set (including unknown files, `.toml`, `.bzl`, `.py`,
-# `.cc`/`.h`, and `BUILD*` files under `studio/`) emits `sanitizers=true`.
-NON_SANITIZER_STUDIO_WEB_SUFFIXES = (
+# Strict web-asset extensions under `studio/src/`, top-level `studio/`,
+# `studio/tests/`, and `studio/agent/` that cannot affect Bazel C++ ASan/TSan
+# targets or clang-format. Nested subdirectories (`studio/tests/browser/`,
+# `studio/tests/faults/`, `studio/agent/examples/`) hold `.toml`, `.bzl`, and
+# `.py` files exercised by Bazel targets and stay excluded here.
+STUDIO_WEB_SUFFIXES = (
     ".ts",
     ".tsx",
     ".js",
@@ -142,7 +94,7 @@ NON_SANITIZER_STUDIO_WEB_SUFFIXES = (
     ".png",
     ".ico",
 )
-NON_SANITIZER_STUDIO_ROOT_SUFFIXES = (
+STUDIO_ROOT_SUFFIXES = (
     ".html",
     ".css",
     ".ts",
@@ -152,13 +104,144 @@ NON_SANITIZER_STUDIO_ROOT_SUFFIXES = (
     ".cjs",
     ".mjs",
 )
-NON_SANITIZER_EXACT = frozenset({
-    ".gitignore",
+
+# Exact root files never read by GradleRIO (`controller_processor/rio`) or
+# `tools/run_rio_clang_tidy.py`.
+RIO_ADAPTER_SKIP_ROOT_FILES = frozenset({
     ".clang-format",
-    ".github/workflows/nightly.yaml",
-    ".github/workflows/retry-unacquired.yaml",
-    ".github/workflows/soak.yaml",
-    ".github/workflows/ci-cd.yml",
+    "BUILD.bazel",
+    "MODULE.bazel",
+    "MODULE.bazel.lock",
+    "REPO.bazel",
+    ".bazelignore",
+    ".bazelversion",
+    ".bazelrc",
+    "talos.bazelrc",
+})
+RIO_ADAPTER_SKIP_PREFIXES = (
+    "bench/",
+    "studio/",
+    "examples/",
+    "tools/scaffold_testdata/",
+)
+
+# Exact root files never read by the RoboRIO-in-the-loop job.
+RIO_IN_THE_LOOP_SKIP_ROOT_FILES = frozenset({
+    ".clang-format",
+    ".clang-tidy",
+})
+RIO_IN_THE_LOOP_SKIP_PREFIXES = (
+    "studio/",
+    "examples/",
+    "tools/scaffold_testdata/",
+)
+
+# Exact root files and sibling subtrees never read by `examples/robot_repo`,
+# `examples/wrist_repo`, or `tools/check_robot_repo_scaffold.sh`. Unknown new
+# directories under `examples/` stay outside this tuple so they fail closed.
+ROBOT_REPO_SKIP_ROOT_FILES = frozenset({
+    ".clang-format",
+    ".clang-tidy",
+})
+ROBOT_REPO_SKIP_PREFIXES = (
+    "bench/",
+    "examples/external_subsystem/",
+    "examples/mujoco_rig/",
+    "examples/superstructure/",
+)
+
+# Known source/config trees where explicitly enumerated non-Starlark or non-C++
+# extensions are safe to skip for `buildifier` / `cpp`. Unknown top-level files,
+# new directories, `scripts/`, `.github/`, `third_party/`, and `.sh` scripts
+# stay outside these allowlists so they fail closed.
+KNOWN_SOURCE_TREES = (
+    "bench/",
+    "controller_processor/",
+    "examples/",
+    "studio/",
+    "talOS/",
+)
+NON_STARLARK_SOURCE_SUFFIXES = (
+    ".c",
+    ".cc",
+    ".cpp",
+    ".h",
+    ".hpp",
+    ".m",
+    ".mm",
+    ".py",
+    ".fbs",
+    ".toml",
+    ".json",
+    ".xml",
+    ".traj",
+    ".stl",
+    ".obj",
+    ".bin",
+    ".txt",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".css",
+    ".html",
+    ".svg",
+    ".png",
+    ".ico",
+    ".gradle",
+    ".properties",
+    ".bat",
+    ".jar",
+)
+BUILDIFIER_SKIP_EXACT = frozenset({
+    ".clang-format",
+    ".clang-tidy",
+    "REPO.bazel",
+    ".bazelignore",
+    ".bazelversion",
+    ".bazelrc",
+    "talos.bazelrc",
+    "MODULE.bazel.lock",
+    "studio/pnpm-lock.yaml",
+    "studio/.gitignore",
+    "studio/bridge/.clang-tidy",
+    "controller_processor/rio/.gitignore",
+    "controller_processor/rio/gradlew",
+    "examples/robot_repo/.bazelrc",
+    "examples/robot_repo/.bazelversion",
+    "examples/wrist_repo/.bazelrc",
+    "examples/wrist_repo/.bazelversion",
+})
+
+NON_CPP_SOURCE_SUFFIXES = (
+    ".py",
+    ".fbs",
+    ".toml",
+    ".json",
+    ".xml",
+    ".traj",
+    ".stl",
+    ".obj",
+    ".bin",
+    ".txt",
+    ".bzl",
+    ".gradle",
+    ".properties",
+    ".bat",
+    ".jar",
+)
+NON_CPP_TREE_BASENAMES = frozenset({"BUILD", "BUILD.bazel"})
+CPP_SKIP_EXACT = frozenset({
+    "REPO.bazel",
+    "studio/.gitignore",
+    "controller_processor/rio/.gitignore",
+    "controller_processor/rio/gradlew",
+    "examples/robot_repo/MODULE.bazel",
+    "examples/robot_repo/.bazelversion",
+    "examples/wrist_repo/MODULE.bazel",
+    "examples/wrist_repo/.bazelversion",
 })
 
 
@@ -168,71 +251,181 @@ def _normalize(path: str) -> str:
     return path
 
 
-def _matches_any(path: str, entries: tuple[str, ...]) -> bool:
-    for entry in entries:
-        if entry.endswith("/"):
-            if path.startswith(entry):
+def _is_clean_relative(path: str) -> bool:
+    if not path or path.startswith("/") or path.endswith("/") or "//" in path:
+        return False
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in path):
+        return False
+    parts = path.split("/")
+    return "." not in parts and ".." not in parts
+
+
+def _is_studio_web_asset(path: str) -> bool:
+    if path.startswith("studio/src/") and path.endswith(STUDIO_WEB_SUFFIXES):
+        return True
+    for prefix in ("studio/tests/", "studio/agent/"):
+        if path.startswith(prefix):
+            rest = path[len(prefix) :]
+            if "/" not in rest and rest.endswith(STUDIO_WEB_SUFFIXES):
                 return True
-        elif path == entry:
+    if path.startswith("studio/"):
+        rest = path[len("studio/") :]
+        if "/" not in rest and rest.endswith(STUDIO_ROOT_SUFFIXES):
             return True
     return False
 
 
-def is_rio_in_the_loop_path(path: str) -> bool:
+def _is_tools_non_runtime_file(path: str) -> bool:
+    """Top-level `tools/*_test.py` and `tools/*.txt` never executed by CI setup steps."""
+    if not path.startswith("tools/"):
+        return False
+    rest = path[len("tools/") :]
+    return "/" not in rest and (rest.endswith("_test.py") or rest.endswith(".txt"))
+
+
+def is_buildifier_target(path: str) -> bool:
+    """True iff `path` matches the `buildifier` job's git-diff Starlark pathspecs."""
     p = _normalize(path)
-    return p.endswith(".bazelrc") or _matches_any(p, RIO_IN_THE_LOOP_PATHS)
+    return os.path.basename(p) in BUILDIFIER_BASENAMES or p.endswith(BUILDIFIER_SUFFIXES)
 
 
-def is_robot_repo_path(path: str) -> bool:
+def is_cpp_target(path: str) -> bool:
+    """True iff `path` is a C/C++/ObjC source or clang-format/clang-tidy config."""
     p = _normalize(path)
-    return p.endswith(".bazelrc") or _matches_any(p, ROBOT_REPO_PATHS)
+    return p.endswith(CPP_SUFFIXES) or os.path.basename(p) in CPP_BASENAMES
 
 
-def is_buildifier_path(path: str) -> bool:
-    p = _normalize(path)
-    base = os.path.basename(p)
-    return (
-        base in BUILDIFIER_BASENAMES
-        or p.endswith(BUILDIFIER_SUFFIXES)
-        or _matches_any(p, BUILDIFIER_EXTRA)
-    )
-
-
-def is_cpp_path(path: str) -> bool:
-    p = _normalize(path)
-    return (
-        p.endswith(CPP_SUFFIXES)
-        or p.endswith(".bazelrc")
-        or os.path.basename(p) in CPP_BASENAMES
-        or _matches_any(p, CPP_EXTRA)
-    )
-
-
-def is_non_sanitizer_only_path(path: str) -> bool:
+def can_skip_sanitizers(path: str) -> bool:
     """True iff `path` is in the strict skip-allowlist for ASan/TSan targets."""
     p = _normalize(path)
-    if not p:
+    if not _is_clean_relative(p) or p in WORKFLOW_SELF:
         return False
     if p.endswith(".md"):
         return True
-    if p in NON_SANITIZER_EXACT:
+    if p in NON_CI_EXACT or p == ".clang-format":
         return True
-    if p.startswith("studio/src/") and p.endswith(NON_SANITIZER_STUDIO_WEB_SUFFIXES):
+    return _is_studio_web_asset(p)
+
+
+def can_skip_rio_adapter(path: str) -> bool:
+    """True iff `path` is in the strict skip-allowlist for `rio-adapter`."""
+    p = _normalize(path)
+    if not _is_clean_relative(p) or p in WORKFLOW_SELF:
+        return False
+    if p in NON_CI_EXACT or p in RIO_ADAPTER_SKIP_ROOT_FILES:
         return True
-    # Top-level studio/tests/ and studio/agent/ hold Node/TypeScript tests and
-    # scripts; nested subdirectories (studio/tests/browser/, studio/tests/faults/,
-    # studio/agent/examples/) hold .toml, .bzl, and .py files exercised by Bazel
-    # targets and stay excluded here so they always emit sanitizers=true.
-    for prefix in ("studio/tests/", "studio/agent/"):
-        if p.startswith(prefix):
-            rest = p[len(prefix):]
-            if "/" not in rest and rest.endswith(NON_SANITIZER_STUDIO_WEB_SUFFIXES):
-                return True
-    if p.startswith("studio/"):
-        rest = p[len("studio/"):]
-        if "/" not in rest and rest.endswith(NON_SANITIZER_STUDIO_ROOT_SUFFIXES):
-            return True
+    if p.endswith(".md") and not p.startswith(("controller_processor/", "talOS/")):
+        return True
+    if p.startswith(RIO_ADAPTER_SKIP_PREFIXES):
+        return True
+    if _is_tools_non_runtime_file(p) or p in ("tools/BUILD", "tools/sync_manifest.bzl"):
+        return True
     return False
+
+
+def can_skip_rio_in_the_loop(path: str) -> bool:
+    """True iff `path` is in the strict skip-allowlist for `rio-in-the-loop`."""
+    p = _normalize(path)
+    if not _is_clean_relative(p) or p in WORKFLOW_SELF:
+        return False
+    if p in NON_CI_EXACT or p in RIO_IN_THE_LOOP_SKIP_ROOT_FILES:
+        return True
+    if p.endswith(".md") and not p.startswith(
+        ("bench/", "controller_processor/", "talOS/", "third_party/")
+    ):
+        return True
+    if p.startswith(RIO_IN_THE_LOOP_SKIP_PREFIXES):
+        return True
+    if _is_tools_non_runtime_file(p):
+        return True
+    return False
+
+
+def can_skip_robot_repo(path: str) -> bool:
+    """True iff `path` is in the strict skip-allowlist for `robot-repo`."""
+    p = _normalize(path)
+    if not _is_clean_relative(p) or p in WORKFLOW_SELF:
+        return False
+    if p in NON_CI_EXACT or p in ROBOT_REPO_SKIP_ROOT_FILES:
+        return True
+    if (
+        p.endswith(".md")
+        and p != "docs/REQUIREMENTS.md"
+        and not p.startswith((
+            "third_party/",
+            "talOS/",
+            "studio/",
+            "tools/",
+            "controller_processor/",
+            "examples/robot_repo/",
+            "examples/wrist_repo/",
+        ))
+    ):
+        return True
+    if p.startswith(ROBOT_REPO_SKIP_PREFIXES):
+        return True
+    return False
+
+
+def can_skip_buildifier(path: str) -> bool:
+    """True iff `path` is in the strict skip-allowlist for `buildifier`."""
+    p = _normalize(path)
+    if (
+        not _is_clean_relative(p)
+        or p in WORKFLOW_SELF
+        or p == "tools/setup.sh"
+        or is_buildifier_target(p)
+    ):
+        return False
+    if p.endswith(".md"):
+        return True
+    if p in NON_CI_EXACT or p in BUILDIFIER_SKIP_EXACT:
+        return True
+    if p.startswith(KNOWN_SOURCE_TREES) and p.endswith(NON_STARLARK_SOURCE_SUFFIXES):
+        return True
+    if p.startswith("tools/scaffold_testdata/") and p.endswith(
+        NON_STARLARK_SOURCE_SUFFIXES
+    ):
+        return True
+    if _is_tools_non_runtime_file(p):
+        return True
+    return False
+
+
+def can_skip_cpp(path: str) -> bool:
+    """True iff `path` is in the strict skip-allowlist for `clang-format` (`cpp`)."""
+    p = _normalize(path)
+    if not _is_clean_relative(p) or p in WORKFLOW_SELF or is_cpp_target(p):
+        return False
+    if p.endswith(".md"):
+        return True
+    if p in NON_CI_EXACT or p in CPP_SKIP_EXACT:
+        return True
+    if _is_studio_web_asset(p):
+        return True
+    if p.startswith(KNOWN_SOURCE_TREES) and (
+        p.endswith(NON_CPP_SOURCE_SUFFIXES)
+        or os.path.basename(p) in NON_CPP_TREE_BASENAMES
+    ):
+        return True
+    if p.startswith("tools/scaffold_testdata/") and (
+        p.endswith(NON_CPP_SOURCE_SUFFIXES)
+        or os.path.basename(p) in NON_CPP_TREE_BASENAMES
+    ):
+        return True
+    if _is_tools_non_runtime_file(p) or p in ("tools/BUILD", "tools/sync_manifest.bzl"):
+        return True
+    return False
+
+
+SKIP_PREDICATES: dict[str, Callable[[str], bool]] = {
+    "rio_adapter": can_skip_rio_adapter,
+    "rio_in_the_loop": can_skip_rio_in_the_loop,
+    "robot_repo": can_skip_robot_repo,
+    "buildifier": can_skip_buildifier,
+    "cpp": can_skip_cpp,
+    "sanitizers": can_skip_sanitizers,
+}
 
 
 def all_true() -> dict[str, bool]:
@@ -254,17 +447,12 @@ def classify_changes(
             f"base_ref={base_ref!r} != 'main' (stacked PR enables every key)",
         )
 
-    paths = [_normalize(p) for p in changed_paths if p]
+    paths = [_normalize(p) for p in changed_paths]
     if not paths:
         return all_true(), "empty diff (fail closed: every key true)"
 
     flags = {
-        "rio_adapter": any(_matches_any(p, RIO_ADAPTER_PATHS) for p in paths),
-        "rio_in_the_loop": any(is_rio_in_the_loop_path(p) for p in paths),
-        "robot_repo": any(is_robot_repo_path(p) for p in paths),
-        "buildifier": any(is_buildifier_path(p) for p in paths),
-        "cpp": any(is_cpp_path(p) for p in paths),
-        "sanitizers": any(not is_non_sanitizer_only_path(p) for p in paths),
+        key: any(not SKIP_PREDICATES[key](p) for p in paths) for key in OUTPUT_KEYS
     }
 
     return flags, f"pull_request -> main ({len(paths)} changed path(s))"

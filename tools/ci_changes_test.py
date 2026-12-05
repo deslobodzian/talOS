@@ -61,6 +61,7 @@ def _workflow_text() -> str:
 
 
 class ClassifyChangesTest(unittest.TestCase):
+    # REQ-DEV-52
     def test_non_pr_events_enable_every_key(self) -> None:
         for event in ("push", "workflow_dispatch", "schedule", "unknown"):
             flags, _ = ci_changes.classify_changes(
@@ -68,22 +69,35 @@ class ClassifyChangesTest(unittest.TestCase):
             )
             self.assertEqual(flags, ci_changes.all_true(), event)
 
+    # REQ-DEV-52
     def test_non_main_pr_base_fails_closed_to_all_true(self) -> None:
-        for base_ref in ("hardening/audit-wave-3", "feature/stacked"):
+        for base_ref in ("hardening/audit-wave-3", "feature/stacked", ""):
             flags, _ = ci_changes.classify_changes(
                 ["docs/BENCH.md"], event="pull_request", base_ref=base_ref
             )
             self.assertEqual(flags, ci_changes.all_true(), base_ref)
 
+    # REQ-DEV-52
     def test_empty_diff_fails_closed_to_all_true(self) -> None:
-        flags, _ = ci_changes.classify_changes(
-            [], event="pull_request", base_ref="main"
-        )
-        self.assertEqual(flags, ci_changes.all_true())
+        for paths in ([], [""], ["./"]):
+            with self.subTest(paths=paths):
+                flags, _ = ci_changes.classify_changes(
+                    paths, event="pull_request", base_ref="main"
+                )
+                self.assertEqual(flags, ci_changes.all_true(), paths)
 
+    # REQ-DEV-52
     def test_pure_docs_pr_recommends_skipping_unrelated_jobs(self) -> None:
         flags, _ = ci_changes.classify_changes(
-            ["docs/BENCH.md", "README.md"], event="pull_request", base_ref="main"
+            [
+                "docs/BENCH.md",
+                "README.md",
+                "TODO.md",
+                ".agents/agents/reviewer.md",
+                "scripts/README.md",
+            ],
+            event="pull_request",
+            base_ref="main",
         )
         self.assertEqual(
             flags,
@@ -97,17 +111,27 @@ class ClassifyChangesTest(unittest.TestCase):
             },
         )
 
-    def test_requirements_doc_triggers_robot_repo_only(self) -> None:
-        flags, _ = ci_changes.classify_changes(
-            ["docs/REQUIREMENTS.md"], event="pull_request", base_ref="main"
-        )
-        self.assertTrue(flags["robot_repo"])
-        self.assertFalse(flags["rio_adapter"])
-        self.assertFalse(flags["rio_in_the_loop"])
-        self.assertFalse(flags["buildifier"])
-        self.assertFalse(flags["cpp"])
-        self.assertFalse(flags["sanitizers"])
+    # REQ-DEV-52
+    def test_requirements_and_robot_repo_docs_trigger_robot_repo_only(self) -> None:
+        for path in ("docs/REQUIREMENTS.md", "examples/robot_repo/README.md"):
+            with self.subTest(path=path):
+                flags, _ = ci_changes.classify_changes(
+                    [path], event="pull_request", base_ref="main"
+                )
+                self.assertEqual(
+                    flags,
+                    {
+                        "rio_adapter": False,
+                        "rio_in_the_loop": False,
+                        "robot_repo": True,
+                        "buildifier": False,
+                        "cpp": False,
+                        "sanitizers": False,
+                    },
+                    path,
+                )
 
+    # REQ-DEV-52
     def test_studio_frontend_web_assets_skip_cpp_rio_and_sanitizers(self) -> None:
         flags, _ = ci_changes.classify_changes(
             [
@@ -129,6 +153,7 @@ class ClassifyChangesTest(unittest.TestCase):
         self.assertFalse(flags["cpp"])
         self.assertFalse(flags["sanitizers"])
 
+    # REQ-DEV-52
     def test_studio_non_web_paths_fail_closed_to_sanitizers(self) -> None:
         non_web_paths = (
             "studio/tests/faults/robot.toml",
@@ -151,18 +176,52 @@ class ClassifyChangesTest(unittest.TestCase):
                 self.assertTrue(flags["sanitizers"], path)
                 self.assertTrue(flags["robot_repo"], path)
 
-    def test_studio_cpp_triggers_cpp_robot_repo_and_sanitizers(self) -> None:
-        flags, _ = ci_changes.classify_changes(
-            ["studio/bridge/main.cc"], event="pull_request", base_ref="main"
+    # REQ-DEV-52
+    def test_studio_bench_and_example_cpp_skip_only_unaffected_jobs(self) -> None:
+        cases = (
+            (
+                "studio/bridge/main.cc",
+                {
+                    "rio_adapter": False,
+                    "rio_in_the_loop": False,
+                    "robot_repo": True,
+                    "buildifier": False,
+                    "cpp": True,
+                    "sanitizers": True,
+                },
+            ),
+            (
+                "bench/main_processor/swerve_module/swerve_module.cc",
+                {
+                    "rio_adapter": False,
+                    "rio_in_the_loop": True,
+                    "robot_repo": False,
+                    "buildifier": False,
+                    "cpp": True,
+                    "sanitizers": True,
+                },
+            ),
+            (
+                "examples/superstructure/cpp/elevator.cc",
+                {
+                    "rio_adapter": False,
+                    "rio_in_the_loop": False,
+                    "robot_repo": False,
+                    "buildifier": False,
+                    "cpp": True,
+                    "sanitizers": True,
+                },
+            ),
         )
-        self.assertTrue(flags["cpp"])
-        self.assertTrue(flags["robot_repo"])
-        self.assertTrue(flags["sanitizers"])
-        self.assertFalse(flags["rio_adapter"])
-        self.assertFalse(flags["rio_in_the_loop"])
-        self.assertFalse(flags["buildifier"])
+        for path, expected in cases:
+            with self.subTest(path=path):
+                flags, _ = ci_changes.classify_changes(
+                    [path], event="pull_request", base_ref="main"
+                )
+                self.assertEqual(flags, expected, path)
 
-    def test_nested_clang_tidy_module_bazel_and_bazelrc_trigger_dependents(self) -> None:
+    # REQ-DEV-52
+    def test_clang_configs_module_bazel_and_bazelrc_trigger_dependents(self) -> None:
         for path in ("studio/bridge/.clang-tidy", "MODULE.bazel", "user.bazelrc"):
             with self.subTest(path=path):
                 flags, _ = ci_changes.classify_changes(
@@ -174,17 +233,83 @@ class ClassifyChangesTest(unittest.TestCase):
         bazelrc_flags, _ = ci_changes.classify_changes(
             ["user.bazelrc"], event="pull_request", base_ref="main"
         )
-        self.assertTrue(bazelrc_flags["rio_in_the_loop"])
-        self.assertTrue(bazelrc_flags["robot_repo"])
+        self.assertEqual(bazelrc_flags, ci_changes.all_true())
 
-    def test_unknown_file_and_sim_sh_trigger_sanitizers(self) -> None:
-        for path in ("unexpected_new_top_level_file.bin", "sim.sh"):
+        root_tidy, _ = ci_changes.classify_changes(
+            [".clang-tidy"], event="pull_request", base_ref="main"
+        )
+        self.assertTrue(root_tidy["rio_adapter"])
+        self.assertTrue(root_tidy["cpp"])
+        self.assertTrue(root_tidy["sanitizers"])
+        self.assertFalse(root_tidy["buildifier"])
+
+        root_fmt, _ = ci_changes.classify_changes(
+            [".clang-format"], event="pull_request", base_ref="main"
+        )
+        self.assertEqual(
+            root_fmt,
+            {
+                "rio_adapter": False,
+                "rio_in_the_loop": False,
+                "robot_repo": False,
+                "buildifier": False,
+                "cpp": True,
+                "sanitizers": False,
+            },
+        )
+
+    # REQ-DEV-52
+    def test_unknown_files_new_workflows_scripts_and_clang18_fail_closed_across_all_keys(
+        self,
+    ) -> None:
+        fail_closed_paths = (
+            "unexpected_new_top_level_file.bin",
+            "WORKSPACE",
+            "Makefile",
+            "new_dir/foo.txt",
+            "new_dir/foo.cc",
+            ".github/workflows/new-check.yaml",
+            ".github/actions/other/action.yml",
+            "sim.sh",
+            "tools/clang18.sh",
+            "tools/setup.sh",
+            "tools/run_rio_clang_tidy.py",
+            "tools/test_rio_in_the_loop.py",
+            "tools/unknown_new_tool.py",
+            "tools/unknown_new_tool.sh",
+            "scripts/build-ci-image.sh",
+            "scripts/cache-vm-cloud-init.yaml",
+            "../talOS/node.cc",
+            "bench/../talOS/node.cc",
+            "bench/./foo.cc",
+            ".",
+            "docs/weird\nname.md",
+            "/talOS/node.cc",
+            "bench//foo.cc",
+        )
+        for path in fail_closed_paths:
             with self.subTest(path=path):
                 flags, _ = ci_changes.classify_changes(
                     [path], event="pull_request", base_ref="main"
                 )
-                self.assertTrue(flags["sanitizers"], path)
+                self.assertEqual(flags, ci_changes.all_true(), path)
+                # Mixing with a safe doc file never masks a fail-closed path.
+                mixed, _ = ci_changes.classify_changes(
+                    ["docs/BENCH.md", path], event="pull_request", base_ref="main"
+                )
+                self.assertEqual(mixed, ci_changes.all_true(), path)
 
+        # An unknown subdirectory under examples/ fails closed on robot_repo.
+        new_ex, _ = ci_changes.classify_changes(
+            ["examples/new_robot_repo/foo.cc"],
+            event="pull_request",
+            base_ref="main",
+        )
+        self.assertTrue(new_ex["robot_repo"])
+        self.assertTrue(new_ex["cpp"])
+        self.assertTrue(new_ex["sanitizers"])
+
+    # REQ-DEV-52
     def test_self_change_triggers_every_key(self) -> None:
         for path in (
             "tools/ci_changes.py",
@@ -198,6 +323,7 @@ class ClassifyChangesTest(unittest.TestCase):
             )
             self.assertEqual(flags, ci_changes.all_true(), path)
 
+    # REQ-DEV-52
     def test_buildifier_and_starlark_detection(self) -> None:
         flags, _ = ci_changes.classify_changes(
             ["bench/main_processor/BUILD"],
@@ -219,6 +345,8 @@ class ClassifyChangesTest(unittest.TestCase):
             base_ref="main",
         )
         self.assertFalse(repo_flags["buildifier"])
+        self.assertFalse(repo_flags["rio_adapter"])
+        self.assertFalse(repo_flags["cpp"])
         self.assertTrue(repo_flags["rio_in_the_loop"])
         self.assertTrue(repo_flags["robot_repo"])
         self.assertTrue(repo_flags["sanitizers"])
@@ -229,10 +357,12 @@ class GitDiffAdversarialTest(unittest.TestCase):
         _git(root, "init", "-b", "main")
         _write(root, "docs/guide.md", "hello\n")
         _write(root, "talOS/core.cc", "int f() { return 0; }\n")
+        _write(root, "talOS/BUILD", "# build\n")
         _git(root, "add", ".")
         _git(root, "commit", "-m", "base")
         return _git(root, "rev-parse", "HEAD")
 
+    # REQ-DEV-52
     def test_rename_from_docs_to_tools_triggers_destination(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = self._init_repo(tmp)
@@ -245,9 +375,9 @@ class GitDiffAdversarialTest(unittest.TestCase):
             flags, _ = ci_changes.classify_changes(
                 paths, event="pull_request", base_ref="main"
             )
-            self.assertTrue(flags["robot_repo"])
-            self.assertTrue(flags["sanitizers"])
+            self.assertEqual(flags, ci_changes.all_true())
 
+    # REQ-DEV-52
     def test_rename_from_cpp_to_docs_triggers_source(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = self._init_repo(tmp)
@@ -265,6 +395,21 @@ class GitDiffAdversarialTest(unittest.TestCase):
             self.assertTrue(flags["robot_repo"])
             self.assertTrue(flags["sanitizers"])
 
+    # REQ-DEV-52
+    def test_deleted_cpp_and_build_files_still_trigger_jobs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self._init_repo(tmp)
+            _git(tmp, "rm", "talOS/core.cc", "talOS/BUILD")
+            _git(tmp, "commit", "-m", "delete cpp and BUILD")
+            paths = ci_changes.git_changed_paths(tmp, base)
+            self.assertIn("talOS/core.cc", paths)
+            self.assertIn("talOS/BUILD", paths)
+            flags, _ = ci_changes.classify_changes(
+                paths, event="pull_request", base_ref="main"
+            )
+            self.assertEqual(flags, ci_changes.all_true())
+
+    # REQ-DEV-52
     def test_spaces_and_quotes_in_filename_not_bypassed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = self._init_repo(tmp)
@@ -280,6 +425,7 @@ class GitDiffAdversarialTest(unittest.TestCase):
             self.assertTrue(flags["cpp"])
             self.assertTrue(flags["sanitizers"])
 
+    # REQ-DEV-52
     def test_merge_commit_sees_all_branch_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = self._init_repo(tmp)
@@ -300,6 +446,7 @@ class GitDiffAdversarialTest(unittest.TestCase):
             self.assertTrue(flags["cpp"])
             self.assertTrue(flags["sanitizers"])
 
+    # REQ-DEV-52
     def test_empty_commit_and_cli_github_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = self._init_repo(tmp)
@@ -317,6 +464,7 @@ class GitDiffAdversarialTest(unittest.TestCase):
                 lines = dict(line.strip().split("=", 1) for line in f if line.strip())
             self.assertEqual(lines, {k: "true" for k in ci_changes.OUTPUT_KEYS})
 
+    # REQ-DEV-52
     def test_main_fails_closed_on_git_error_without_writing_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             self._init_repo(tmp)
@@ -347,22 +495,44 @@ class ContractParityTest(unittest.TestCase):
         self.assertIsNotNone(m, f"array {name} missing from tools/prepush.sh")
         return m.group(1).split()
 
-    def test_prepush_path_lists_are_subsets_of_ci_changes(self) -> None:
+    # REQ-DEV-52
+    def test_prepush_path_lists_are_not_skipped_by_ci_changes(self) -> None:
         with open(_runfile("tools/prepush.sh"), encoding="utf-8") as f:
             prepush = f.read()
         mapping = {
-            "dependent_paths": ci_changes.ROBOT_REPO_PATHS,
-            "rio_paths": ci_changes.RIO_ADAPTER_PATHS,
-            "rio_loop_paths": ci_changes.RIO_IN_THE_LOOP_PATHS,
+            "dependent_paths": "robot_repo",
+            "rio_paths": "rio_adapter",
+            "rio_loop_paths": "rio_in_the_loop",
         }
-        for array_name, ci_tuple in mapping.items():
+        for array_name, key in mapping.items():
+            predicate = ci_changes.SKIP_PREDICATES[key]
             for entry in self._parse_bash_array(prepush, array_name):
-                self.assertIn(
-                    entry,
-                    ci_tuple,
-                    f"tools/prepush.sh {array_name} entry {entry!r} missing from ci_changes.py",
+                samples = (
+                    (
+                        f"{entry}README.md",
+                        f"{entry}sample.txt",
+                        f"{entry}sub/file.cc",
+                    )
+                    if entry.endswith("/")
+                    else (entry,)
                 )
+                for sample in samples:
+                    with self.subTest(array=array_name, key=key, sample=sample):
+                        self.assertFalse(
+                            predicate(sample),
+                            f"tools/prepush.sh {array_name} entry {entry!r} "
+                            f"({sample!r}) was skipped for {key}",
+                        )
+                        flags, _ = ci_changes.classify_changes(
+                            [sample], event="pull_request", base_ref="main"
+                        )
+                        self.assertTrue(
+                            flags[key],
+                            f"tools/prepush.sh {array_name} entry {entry!r} "
+                            f"({sample!r}) emitted {key}=false",
+                        )
 
+    # REQ-DEV-52
     def test_workflow_declares_outputs_observing_mode_and_glob_parity(self) -> None:
         wf = _workflow_text()
         self.assertIn("name: Continuous Integration", wf)
@@ -390,17 +560,21 @@ class ContractParityTest(unittest.TestCase):
         self.assertTrue(bf_globs)
         for glob in bf_globs:
             sample = glob.replace("*", "pkg/sub")
-            self.assertTrue(
-                ci_changes.is_buildifier_path(sample),
-                f"buildifier glob {glob!r} ({sample!r}) not matched by is_buildifier_path",
+            self.assertFalse(
+                ci_changes.can_skip_buildifier(sample),
+                f"buildifier glob {glob!r} ({sample!r}) skipped by can_skip_buildifier",
             )
+            flags, _ = ci_changes.classify_changes(
+                [sample], event="pull_request", base_ref="main"
+            )
+            self.assertTrue(flags["buildifier"], sample)
         for name in ci_changes.BUILDIFIER_BASENAMES:
             self.assertIn(name, bf_globs)
             self.assertIn(f"*/{name}", bf_globs)
         for suffix in ci_changes.BUILDIFIER_SUFFIXES:
             self.assertIn(f"*{suffix}", bf_globs)
 
-        # Every positive extension glob in clang-format's git diff matches is_cpp_path.
+        # Every positive extension glob in clang-format's git diff triggers cpp.
         cf_m = re.search(
             r"Check changed C/C\+\+ files.*?git diff --name-only --diff-filter=d -z \"\$BASE\" HEAD -- \\\n(.*?)\|\s*xargs",
             wf,
@@ -412,10 +586,14 @@ class ContractParityTest(unittest.TestCase):
             if glob.startswith(":!"):
                 continue
             sample = "talOS/" + glob.replace("*", "sample")
-            self.assertTrue(
-                ci_changes.is_cpp_path(sample),
-                f"clang-format glob {glob!r} ({sample!r}) not matched by is_cpp_path",
+            self.assertFalse(
+                ci_changes.can_skip_cpp(sample),
+                f"clang-format glob {glob!r} ({sample!r}) skipped by can_skip_cpp",
             )
+            flags, _ = ci_changes.classify_changes(
+                [sample], event="pull_request", base_ref="main"
+            )
+            self.assertTrue(flags["cpp"], sample)
 
     def test_ci_gate_script_enforces_observing_mode_and_flags_false_negatives(
         self,
@@ -515,6 +693,7 @@ class ContractParityTest(unittest.TestCase):
         )
         self.assertNotEqual(bad_changes.returncode, 0, bad_changes.stdout)
 
+    # REQ-DEV-52
     def test_classify_step_runs_merge_base_copy_not_pr_head(self) -> None:
         wf = _workflow_text()
         m = re.search(
