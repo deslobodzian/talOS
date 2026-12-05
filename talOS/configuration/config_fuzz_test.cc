@@ -907,7 +907,7 @@ TEST(ConfigFuzzTest, ParserUbGuardsRejectMalformedInputsSafely) {
 }
 
 // toml++ 3.4.0's whitespace classifier reached TOML_UNREACHABLE for U+00A1..
-// U+049A and other unfiltered buckets, so these comments (the 2026 robot's
+// U+049A and other unfiltered buckets, so these comments (a competition robot's
 // vision.toml has the first two) were UB on every parse. UBSan
 // (--config=asan) fails this test without third_party/tomlplusplus_parser_
 // ub.patch.

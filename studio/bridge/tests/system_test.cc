@@ -32,7 +32,7 @@ const TopicRow* Row(const std::vector<TopicRow>& rows, std::string_view name) {
 introspect::NodeSnapshot Odometry() {
   introspect::NodeSnapshot node;
   node.name = "odometry";
-  node.target = "//2026-robot/main_processor/odometry:node";
+  node.target = "//robot/main_processor/odometry:node";
   node.pid = 4242;
   node.session_id = 18446744073709551615ull;  // uint64 max
   node.generation = 3;

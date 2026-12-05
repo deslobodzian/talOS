@@ -223,8 +223,9 @@
     failures.push(...listChecks(page));
     // That subsystem rows whose names differ only past the cell's width
     // (front_left_camera, front_right_camera) still read differently is
-    // studio/tests/drive.test.ts's "a 2026 subsystems row keeps a readable
-    // name beside its widest state word": this subject has no such rows.
+    // studio/tests/drive.test.ts's "a competition subsystems row keeps a
+    // readable name beside its widest state word": this subject has no such
+    // rows.
     return failures;
   }
 

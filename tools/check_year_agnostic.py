@@ -6,9 +6,12 @@ REQ-CONTRACT-48: talOS holds no game data or rules and names no robot
 repository's nodes or labels. This lint lists each tracked line that breaks
 it, as `<path>:<line>: <class>: <matched text>`, sorted by path then line,
 then one line `year-agnostic: <N> line(s) in <M> file(s)` (a line with two
-hits prints both and counts once). Each tracked path is itself matched too,
-so a binary file named for a game is listed: a hit in the path prints as
-line 0, before that file's line hits, and counts as one line.
+hits prints both and counts once). A phrase wrapped over a line break
+(prose, a list item, or a comment or quote continued in its own style on
+the next line; _continues) is reported at its first line, its text joined
+by one space (hits_in). Each tracked path is itself
+matched too, so a binary file named for a game is listed: a hit in the path
+prints as line 0, before that file's line hits, and counts as one line.
 
 The classes (CLASSES) match what names a game or a robot, never a bare
 year, so dates, vendor versions (WPILib, GradleRIO, a RoboRIO image),
@@ -92,21 +95,113 @@ class CannotCheck(Exception):
     pass
 
 
+# A line's leading marker after indentation, one named group per kind,
+# followed by a space, a tab or the line's end. `*` is a comment
+# marker only inside a `/*` block (_style); elsewhere it is a bullet. A list
+# number has at most three digits, so a year starting a line is text.
+_MARKER = re.compile(
+    r"[ \t]*(?:(?:(?P<html><!--)|(?P<block>/\*+)"
+    r"|(?:(?P<comment>/{2,}|#+|--|;+)|(?P<quote>>(?:[ \t]*>)*)"
+    r"|(?P<star>\*(?!/))|(?P<bullet>[-+*]|\d{1,3}[.)]))(?=[ \t]|$))"
+    r"[ \t]*)?")
+# A comment after code (`x = 1  # note`): `//` or `#` between blanks.
+_TRAILING = re.compile(r"(?<=[ \t])(/{2,}|#+)(?=[ \t])")
+
+
+def _style(line, in_block):
+    """(style, where the text after the marker starts) of one line.
+
+    style: "plain" (no marker), "item" (a list bullet or number), "html"
+    or "block" (a line opening `<!--` or `/*`), "*" (a `*` line inside a
+    block), or the comment or quote marker itself (`//`, `###`, `>>`)."""
+    match = _MARKER.match(line)
+    kind = match.lastgroup
+    if kind is None:
+        return "plain", match.end()
+    marker = match.group(kind)
+    if kind == "star":
+        return ("*" if in_block else "item"), match.end()
+    if kind == "bullet":
+        return "item", match.end()
+    if kind == "quote":
+        return ">" * marker.count(">"), match.end()
+    if kind == "comment":
+        return marker, match.end()
+    return kind, match.end()
+
+
+def _continues(first, second):
+    """Whether a line of style `second` continues one of style `first`.
+
+    A wrap continues the same prose or the same comment or quote style:
+    prose (a list item's or an opened `<!--` comment's text included) with
+    a plain line, `//` with `//` (`///` with `///`), `#` with `#`, `--`,
+    `;` and `>` runs with the same run, a `/*` or `*` line with a `*` line
+    of its block. A new list item, a new comment, and code then a comment
+    (or a comment then code) start something new, so they never join."""
+    if second == "plain":
+        return first in ("plain", "item", "html")
+    if second == "*":
+        return first in ("block", "*")
+    return second not in ("item", "html", "block") and first == second
+
+
+def _positioned(text):
+    """[(start, end, class, matched text)] in one string, by position."""
+    found = [(match.start(), match.end(), name, match.group(0))
+             for name, pattern in CLASSES for match in pattern.finditer(text)]
+    found.sort()
+    return found
+
+
 def line_hits(line):
     """[(class, matched text)] in one line, by position."""
-    on_line = []
-    for name, pattern in CLASSES:
-        for match in pattern.finditer(line):
-            on_line.append((match.start(), name, match.group(0)))
-    on_line.sort()
-    return [(name, matched) for _, name, matched in on_line]
+    return [(name, matched) for _, _, name, matched in _positioned(line)]
 
 
 def hits_in(text):
-    """[(line, class, matched text)] in line order, then position."""
-    return [(number, name, matched)
-            for number, line in enumerate(text.splitlines(), 1)
-            for name, matched in line_hits(line)]
+    """[(line, class, matched text)] in line order, then position.
+
+    Prose and comments wrap, so a line is also joined by one space to the
+    next line's text (after its marker) when the next line continues it
+    (_continues; `splitlines` drops a CRLF's `\\r`), and a hit that starts
+    in the first line and ends in the second is reported at the first
+    line, after that line's own hits. A hit inside one line is reported
+    only at its own line."""
+    lines = text.splitlines()
+    hits = []
+    in_block = False
+    # Per line: (style it is judged by as a continuation, where its text
+    # starts, style a continuation of it must have). A code line's trailing
+    # comment wraps onto a comment line, so it sets only the last.
+    styles = []
+    for line in lines:
+        style, start = _style(line, in_block)
+        trailing = _TRAILING.search(line) if style == "plain" else None
+        styles.append((style, start,
+                       trailing.group(1) if trailing else style))
+        if style == "block":
+            in_block = "*/" not in line[start:]
+        elif in_block and "*/" in line:
+            in_block = False
+    for number, line in enumerate(lines, 1):
+        hits.extend((number, name, matched)
+                    for name, matched in line_hits(line))
+        if number == len(lines):
+            break
+        following = lines[number]
+        second, start, _ = styles[number]
+        if not _continues(styles[number - 1][2], second):
+            continue
+        head = following[start:]
+        tail = line.rstrip()
+        if not head or not tail:
+            continue
+        hits.extend((number, name, matched)
+                    for begin, end, name, matched
+                    in _positioned(tail + " " + head)
+                    if begin < len(tail) and end > len(tail) + 1)
+    return hits
 
 
 def tracked(root):

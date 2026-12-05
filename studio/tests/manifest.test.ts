@@ -9,7 +9,7 @@ type ManifestNode = SessionManifest['nodes'][number];
 
 const node = (overrides: Partial<ManifestNode> = {}): ManifestNode => ({
   name: 'drivetrain',
-  target: '//2026:drivetrain',
+  target: '//robot:drivetrain',
   binary_path: '/bin/drivetrain',
   log_path: '/logs/drivetrain.tlog',
   log_paths: ['/logs/drivetrain.tlog'],
@@ -58,7 +58,7 @@ test('parseManifest recovers uint64 spelling exactly', () => {
     "start_wall_ns": 1735689600000000456,
     "end_wall_ns": 1735689600000000789,
     "nodes": [
-      {"name":"drivetrain","target":"//2026:drivetrain","binary_path":"/bin/d",
+      {"name":"drivetrain","target":"//robot:drivetrain","binary_path":"/bin/d",
        "log_path":"/l","log_paths":["/l"],"pid":1,"exit_code":-1,"exit_signal":0,
        "restart_count":2,"recorder_failed":false,"described":true,"record_count":5000}
     ]
@@ -126,7 +126,7 @@ test('parseManifest reads lock flags and member critical/studio_bridge flags', (
     directory_lock_retaken: true,
     nodes: [
       {
-        name: 'drivetrain', target: '//2026:drivetrain', critical: true,
+        name: 'drivetrain', target: '//robot:drivetrain', critical: true,
         studio_bridge: false, binary_path: 'b', log_path: 'l', log_paths: ['l'],
         pid: 1, exit_code: 0, restart_count: 0, record_count: 0
       },

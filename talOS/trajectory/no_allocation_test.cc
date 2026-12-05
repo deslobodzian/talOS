@@ -48,7 +48,7 @@ TEST(NoAllocationTest, ControlTickDoesNotAllocate) {
   config.heading.kd = 0.05;
   config.max_step_s = 0.04;  // two of its 20 ms steps
   HolonomicFollower follower(config);
-  const FieldDimensions field{16.54, 8.07};
+  const FieldDimensions field{16.0, 8.0};
 
   double sink = 0;
   std::size_t events = 0;

@@ -32,8 +32,28 @@ HITS = {
                    "game_2026.2.xml, and season-2026/27.md.\n"),
     # A hit in the path: line 0, before the file's own lines.
     "talOS/rebuilt_2026/g.md": "A HUB.\n",
+    # A phrase wrapped over a line break: at the first line, after that
+    # line's own hit, and the line counts once.
+    "docs/h.md": ("On the 2026 field, owned by the 2026\n"
+                  "robot's catalogue.\n"),
+    "talOS/i.cc": "int x;  // built for the 2026\n  // robot only\n",
+    "talOS/j.py": "x = 1  # see the 2026\n# robot's repository\n",
+    # A year that starts the continuation is text, not a list number.
+    "docs/k.md": "In the field\n2026. This breaks it.\n",
+    # A wrap in each comment or quote style, a wrapped Markdown list item,
+    # and a prose wrap in a CRLF file.
+    "talOS/l.cc": ("/// the 2026\n/// field\n"
+                   "/* the 2026\n * robot */\n"
+                   "// the 2026\n// season\n"),
+    "talOS/m.sh": ("# the 2026\n# field\n"
+                   "-- the 2026\n-- game\n"
+                   "; the 2026\n; robot\n"),
+    "docs/n.md": ("> the 2026\n> field\n"
+                  "<!-- the 2026\nrobot -->\n"
+                  "- a list item for the 2026\n  robot repository\n"),
+    "docs/o.md": "intro\r\nthe 2026\r\nrobot\r\n",
 }
-EXPECTED = {
+EXPECTED = [
     "docs/a.md:2: robot-repository: 2026 robot",
     "docs/a.md:3: robot-repository: 2026-robot",
     "talOS/b.cc:3: game-name: rebuilt_2026",
@@ -55,7 +75,22 @@ EXPECTED = {
     "talOS/f.md:4: game-year: season-2026",
     "talOS/rebuilt_2026/g.md:0: game-name: rebuilt_2026",
     "talOS/rebuilt_2026/g.md:1: game-element: HUB",
-}
+    "docs/h.md:1: game-year: 2026 field",
+    "docs/h.md:1: robot-repository: 2026 robot",
+    "talOS/i.cc:1: robot-repository: 2026 robot",
+    "talOS/j.py:1: robot-repository: 2026 robot",
+    "docs/k.md:1: game-year: field 2026",
+    "talOS/l.cc:1: game-year: 2026 field",
+    "talOS/l.cc:3: robot-repository: 2026 robot",
+    "talOS/l.cc:5: game-year: 2026 season",
+    "talOS/m.sh:1: game-year: 2026 field",
+    "talOS/m.sh:3: game-year: 2026 game",
+    "talOS/m.sh:5: robot-repository: 2026 robot",
+    "docs/n.md:1: game-year: 2026 field",
+    "docs/n.md:3: robot-repository: 2026 robot",
+    "docs/n.md:5: robot-repository: 2026 robot",
+    "docs/o.md:2: robot-repository: 2026 robot",
+]
 
 # A year beside no game or robot word: never a hit.
 BARE_YEARS = (
@@ -69,7 +104,22 @@ BARE_YEARS = (
     "The hub was rebuilt in 2026; fuel the robot.\n"
     "A 116.541 m or 8.0691.2 value.\n"
     # A version or date after a game's word.
-    "GradleRIO's season 2026.2.1; the field 2026-03-01; game 2026/27.\n")
+    "GradleRIO's season 2026.2.1; the field 2026-03-01; game 2026/27.\n"
+    # The same across a line break: a year, then a word of no game; a
+    # game's word, then a version.
+    "Built with WPILib 2026\n"
+    "and GradleRIO's season\n"
+    "2026.2.1 release.\n"
+    # Lines that do not continue each other: a code line then a comment, a
+    # line then a new list item, a trailing comment then another style.
+    "WPILIB_YEAR = 2026\n"
+    "# field orientation constants\n"
+    "Supported since WPILib 2026\n"
+    "- robot telemetry checks\n"
+    "x = 1  # WPILib 2026\n"
+    "// field offsets\n"
+    "Released with WPILib 2026\n"
+    "1. field checks\n")
 
 
 class CheckYearAgnosticTest(unittest.TestCase):
@@ -114,21 +164,27 @@ class CheckYearAgnosticTest(unittest.TestCase):
         return proc.returncode, hits, summary, out
 
     # REQ-CONTRACT-48: each class is reported at its path and line, sorted,
-    # a line with two hits prints both and counts once, and a hit in a path
-    # prints as line 0 before that file's lines and counts as one line.
+    # a line with two hits prints both and counts once, a hit in a path
+    # prints as line 0 before that file's lines and counts as one line, a
+    # phrase wrapped over a line break (prose, a list item, each comment or
+    # quote style, CRLF; a year starting the next line is no list number)
+    # is reported at its first line, and a hit inside one line is reported
+    # once although the next line exists.
     def test_each_class_is_reported_at_its_line(self):
         self.put(HITS)
         code, hits, summary, out = self.run_lint()
-        self.assertEqual(set(hits), EXPECTED, out)
+        self.assertEqual(sorted(hits), sorted(EXPECTED), out)
         self.assertEqual(hits, sorted(hits, key=lambda h: (
             h.split(":")[0], int(h.split(":")[1]))), out)
         self.assertEqual(summary,
-                         "year-agnostic: 13 line(s) in 7 file(s)", out)
+                         "year-agnostic: 27 line(s) in 15 file(s)", out)
         self.assertEqual(code, 0, out)
 
     # REQ-CONTRACT-48: a year beside no game or robot word (dates, vendor
     # versions, seeds, topic segments, bundle stamps, lower-case English)
-    # is not reported, so vendor versions are exempt by construction.
+    # is not reported, so vendor versions are exempt by construction, nor
+    # is a phrase across two lines the second of which does not continue
+    # the first (another comment style, a new list item).
     def test_a_bare_year_is_not_reported(self):
         self.put({"docs/years.md": BARE_YEARS})
         code, hits, summary, out = self.run_lint("--check")

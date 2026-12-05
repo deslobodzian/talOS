@@ -699,8 +699,8 @@ this budget.
 
 160,000 B/s is **1.28 Mbit/s**: **18.3 %** of the **7.0 Mbit/s** per-team
 field bandwidth limit for Vivid Hosting VH-109 radios (and **32 %** of the
-**4.0 Mbit/s** limit for OpenMesh radios) in the 2026 FRC Game Manual
-(Section 8, Rule R704); the event's current allocation is authoritative. A full
+**4.0 Mbit/s** limit for OpenMesh radios) in the FRC Game Manual's field
+bandwidth rule; the event's current allocation is authoritative. A full
 keyframe every tick of the bench's
 physics-simulation graph would be its 2120 B worst case (the telemetry
 table above), 212,000 B/s at 100 Hz, more than the whole budget; the

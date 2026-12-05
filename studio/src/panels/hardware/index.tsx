@@ -268,7 +268,7 @@ function HardwarePanel() {
   const protocolMismatch = flag('alert_error_protocol_mismatch') === true ||
       (mismatchedProtocol !== undefined && Number.isFinite(mismatchedProtocol) &&
        mismatchedProtocol !== 0);
-  const timeoutUs = num('command_timeout_us');  // not published by the 2026 bridge
+  const timeoutUs = num('command_timeout_us');  // not published by the bridge
 
   const counterRows: CounterRow[] = useMemo(() => {
     const out: CounterRow[] = [];

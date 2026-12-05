@@ -49,7 +49,7 @@ const source = (over: Json = {}): Json => ({
 });
 const node = (over: Json = {}): Json => ({
   name: 'odometry',
-  target: '//2026-robot/main_processor/odometry:node',
+  target: '//robot/main_processor/odometry:node',
   slot: 0,
   pid: '4242',
   session_id: '18446744073709551615',
@@ -632,7 +632,7 @@ const declaredSource = (over: Json = {}): Json => ({
 });
 const declaredNode = (over: Json = {}): Json => ({
   name: 'odometry',
-  target: '//2026-robot/main_processor/odometry:node',
+  target: '//robot/main_processor/odometry:node',
   sources: [declaredSource()],
   ...over
 });

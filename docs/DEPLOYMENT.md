@@ -396,7 +396,7 @@ first on `PATH`, Bazel's and Python's environment variables unset (as
 stays as installed even under sudo. A `--describe` run opens no topic,
 socket or registry row, so the warm-up touches no hardware and no network
 and can run beside a running robot. On the Mac mini it took about 11 s for
-the 2026 robot's 14-member bundle, 58 native libraries (about 4.5 s without
+a 14-member robot bundle with 58 native libraries (about 4.5 s without
 them), and the first `--describe-only` after it 0.4 to 0.5 s idle
 ([BENCH_RESULTS.md](BENCH_RESULTS.md#2026-11-13)). A
 member that exits nonzero, or is still running after 60 s (then its process group is killed),

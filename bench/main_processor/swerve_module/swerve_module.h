@@ -2,8 +2,8 @@
 
 // The bench swerve module: a drive TalonFX, a steer TalonFX closing on a
 // remote CANcoder, and that CANcoder. A DRIVE target asks a wheel speed and
-// heading; geometry::OptimizeSwerveModule, the setpoint the 2026 drivetrain
-// uses, turns it into the drive velocity and steer position.
+// heading; geometry::OptimizeSwerveModule, the setpoint a competition
+// drivetrain uses, turns it into the drive velocity and steer position.
 
 #include <algorithm>
 #include <cmath>

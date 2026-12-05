@@ -10,7 +10,7 @@
 // `battery_v` (wrong unit) or `beam_broken` (boolean, no unit).
 //
 // Pure over `{name, unit}` records so the panel and its tests call the same
-// function with no worker, no React, and no 2026 channel names hard-coded.
+// function with no worker, no React, and no robot's channel names hard-coded.
 
 import {channelLeaf} from '../../ui/channel';
 

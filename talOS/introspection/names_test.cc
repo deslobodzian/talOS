@@ -279,7 +279,7 @@ TEST(NodeTarget, MatchesThePackageLeafRepositoryOrRule) {
     bool ok;
   };
   for (const auto& [name, target, ok] : std::vector<Case>{
-           {"odometry", "//2026-robot/main_processor/odometry:node", true},
+           {"odometry", "//robot/main_processor/odometry:node", true},
            {"hardware_node", "//talOS/bridge:hardware_node", true},
            {"wrist", "@wrist//:node", true},
            {"node", "@wrist//pkg:node", true},
@@ -298,12 +298,12 @@ TEST(NodeTarget, MatchesThePackageLeafRepositoryOrRule) {
            {"wrist", "@@wrist+bad/seg//:node", false},
            {"wrist", "@@wrist+bad:seg//:node", false},
            {"wrist", "@@@wrist//:node", false},
-           {"shooter", "//2026-robot/main_processor/odometry:node", false},
+           {"shooter", "//robot/main_processor/odometry:node", false},
            {"wrist", "@wrist//pkg:other", false},
            {"odometry", "@talos_odometry//:node", false},
            {"wrist", "wrist//:node", false},
            {"odometry", "odometry/node", false},
-           {"odometry", "//2026-robot/main_processor/odometry", false},
+           {"odometry", "//robot/main_processor/odometry", false},
        }) {
     EXPECT_EQ(!CheckNodeTarget(name, target).has_value(), ok)
         << name << " built by " << target;
@@ -376,7 +376,7 @@ TEST(LintGraph, ACorrectGraphProducesNoFindings) {
         Watcher("/hw/request/drivetrain")},
        /*hardware_bridge=*/true},
       {"drivetrain",
-       "//2026-robot/main_processor/drivetrain:node",
+       "//robot/main_processor/drivetrain:node",
        {{SourceKind::TIMER, "swerve", 0, 0},
         Watcher("/drivetrain/target/teleop", 32, kSourceFlagOptional),
         // Simulation ground truth, absent from a robot session.
@@ -385,11 +385,11 @@ TEST(LintGraph, ACorrectGraphProducesNoFindings) {
         Sender("/hw/request/drivetrain", 32, kSourceFlagHardwareRequest),
         Sender("/drivetrain/state")}},
       {"driver",
-       "//2026-robot/main_processor/driver:node",
+       "//robot/main_processor/driver:node",
        {Watcher("/hw/state/driver_station"),
         Sender("/drivetrain/target/teleop")}},
       {"odometry",
-       "//2026-robot/main_processor/odometry:node",
+       "//robot/main_processor/odometry:node",
        {Watcher("/drivetrain/state"), Sender("/odometry/state")}},
       {"telemetry",
        "//talOS/telemetry:node",
@@ -441,7 +441,7 @@ TEST(LintGraph, ReaderLimitIncludesObserversAndAllowsExactlyTheLimit) {
 TEST(LintGraph, AReadTopicNobodyWritesIsAnError) {
   const std::vector<NodeShape> nodes = {
       {"drivetrain",
-       "//2026-robot/main_processor/drivetrain:node",
+       "//robot/main_processor/drivetrain:node",
        {Sender("/hw/request/drive_train")}},
       {"hardware_node",
        "//talOS/bridge:hardware_node",
@@ -537,13 +537,13 @@ TEST(LintGraph, OnlyTheBridgeAndEachNodesFlushWriteTheHwNamespace) {
 TEST(LintGraph, TwoWritersIsAnErrorNamingBoth) {
   const std::vector<NodeShape> nodes = {
       {"autonomous",
-       "//2026-robot/main_processor/autonomous:node",
+       "//robot/main_processor/autonomous:node",
        {Sender("/drivetrain/target/teleop")}},
       {"driver",
-       "//2026-robot/main_processor/driver:node",
+       "//robot/main_processor/driver:node",
        {Sender("/drivetrain/target/teleop")}},
       {"drivetrain",
-       "//2026-robot/main_processor/drivetrain:node",
+       "//robot/main_processor/drivetrain:node",
        {Watcher("/drivetrain/target/teleop")}},
   };
   const auto diagnostics = LintGraph(nodes);
@@ -582,10 +582,10 @@ TEST(LintGraph, OwnerRolesFlowTheRightWay) {
 TEST(LintGraph, ALaneOutsideTheTargetPolicyIsAnError) {
   const std::vector<NodeShape> nodes = {
       {"aligner",
-       "//2026-robot/main_processor/aligner:node",
+       "//robot/main_processor/aligner:node",
        {Sender("/drivetrain/target/align")}},
       {"drivetrain",
-       "//2026-robot/main_processor/drivetrain:node",
+       "//robot/main_processor/drivetrain:node",
        {Watcher("/drivetrain/target/teleop", 32, kSourceFlagOptional)}},
   };
   const auto diagnostics =
@@ -1559,7 +1559,7 @@ TEST(LintGraph, ErrorsSortAheadOfWarnings) {
   const std::vector<NodeShape> nodes = {
       {"telemetry", "//talOS/telemetry:node", {Sender("/talos/telemetry")}},
       {"drivetrain",
-       "//2026-robot/main_processor/drivetrain:node",
+       "//robot/main_processor/drivetrain:node",
        {Watcher("/drivetrain/target")}},
   };
   const auto diagnostics = LintGraph(nodes);
@@ -1573,7 +1573,7 @@ TEST(LintGraph, ErrorsSortAheadOfWarnings) {
 TEST(LintGraph, RejectsTheTestNamespaceAndDuplicateNodeNames) {
   const std::vector<NodeShape> in_test_namespace = {
       {"drivetrain",
-       "//2026-robot/main_processor/drivetrain:node",
+       "//robot/main_processor/drivetrain:node",
        {Sender("/test/state")}},
   };
   EXPECT_NE(Find(LintGraph(in_test_namespace), Severity::ERROR, "/test/state"),
@@ -1581,10 +1581,10 @@ TEST(LintGraph, RejectsTheTestNamespaceAndDuplicateNodeNames) {
 
   const std::vector<NodeShape> duplicated = {
       {"drivetrain",
-       "//2026-robot/main_processor/drivetrain:node",
+       "//robot/main_processor/drivetrain:node",
        {Sender("/drivetrain/state")}},
       {"drivetrain",
-       "//2026-robot/main_processor/drivetrain:node",
+       "//robot/main_processor/drivetrain:node",
        {Watcher("/drivetrain/state")}},
   };
   const auto diagnostics = LintGraph(duplicated);
@@ -1595,10 +1595,10 @@ TEST(LintGraph, RejectsTheTestNamespaceAndDuplicateNodeNames) {
 TEST(LintGraph, AMalformedNameDoesNotStopTheLint) {
   const std::vector<NodeShape> nodes = {
       {"drivetrain",
-       "//2026-robot/main_processor/drivetrain:node",
+       "//robot/main_processor/drivetrain:node",
        {Sender("/drivetrain/tgt"), Sender("/drivetrain/state")}},
       {"odometry",
-       "//2026-robot/main_processor/odometry:node",
+       "//robot/main_processor/odometry:node",
        {Watcher("/drivetrain/state"), Sender("/odometry/state")}},
   };
   const auto diagnostics = LintGraph(nodes);

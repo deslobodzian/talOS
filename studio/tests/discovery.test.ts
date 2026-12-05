@@ -25,7 +25,7 @@ function graph(nodes: SystemNode[]): SystemGraph {
   };
 }
 
-// A realistic 2026-like dictionary, spelled with the telemetry channel facts
+// A realistic competition-robot dictionary, spelled with the telemetry channel facts
 // from the contract: reserved owners, a mechanism, a camera and an estimator.
 const dictionary: ChannelInfo[] = [
   info('hw/state/driver_station/connected'),

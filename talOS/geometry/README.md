@@ -43,8 +43,7 @@ quarter turn it takes the opposite heading, negates the speed and sets
 `reversed` (exactly a quarter turn keeps the asked heading). The speed is
 then scaled by `max(0, cos(steer_delta_rad))`, so `steer_delta_rad` is in
 `[-pi/2, pi/2]`. A non-finite input returns `{0, 0, false}`. It allocates
-nothing. The 2026 drivetrain (`ToModuleStates`) and the bench
-`swerve_module` node take their module setpoints from it.
+nothing. The bench `swerve_module` node takes its module setpoint from it.
 
 ## Performance notes
 

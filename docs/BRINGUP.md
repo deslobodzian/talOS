@@ -46,9 +46,9 @@ runbook (`deploy/README_ROBOT_DEPLOY.md`).
 ## Camera intrinsics calibration
 
 The camera keys and status fields named below (`camera.device`,
-`frame_timeout_us`, `stall_count`, ...) are those of the 2026 robot's camera
-node (its own repository, built on the standalone `vision` repository);
-another node names its own.
+`frame_timeout_us`, `stall_count`, ...) are not talOS's: a robot's camera
+node, built on the standalone `vision` repository, names its own, and these
+are examples of them.
 
 1. With the robot disabled and the camera at its deployment focus and resolution,
    calibrate intrinsics at the exact deployment mode (e.g. OV9281 1280 × 800)

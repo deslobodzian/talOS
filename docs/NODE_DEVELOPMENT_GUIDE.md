@@ -89,9 +89,8 @@ key, the file that sets it and the nearest declared key
 ([graph lint](../talOS/launcher/README.md#parameter-keys)). Framework keys
 (`config::kFrameworkSubsystemKeys`: `node`, `period_us`, `motors`,
 `targets`, ...) are not parameters. So read every key a config may set in
-the constructor, including those of a branch the config does not select (the
-2026 robot's pose estimator, in its own repository, validates both
-backends' tables); a key read only in
+the constructor, including those of a branch the config does not select; a
+key read only in
 `update()` or a callback is undeclared, and a table read without `param`
 declares nothing.
 
@@ -164,9 +163,9 @@ sees:
   message (an invalid one between valid ones must not hide them) but acts on
   them only at its tick or next packet. A backlog over the 64-per-drain cap
   is drained in further batches at once, as for a waking callback; only more
-  than 1023 unread between two drains are lost (counted as dropped). The
-  2026 robot's `driver` takes `/drivetrain/state` headings this way: the
-  drivetrain's 5 ms ticks never wake it, and an invalid state cannot hide the
+  than 1023 unread between two drains are lost (counted as dropped). An
+  operator node can take a drivetrain's state headings this way: the
+  drivetrain's ticks never wake it, and an invalid state cannot hide the
   valid one before it. A `--type estimator` scaffold queues its camera
   observations this way for `update()` to fuse.
 - A **latest-value read** (`subscribe(topic)`, no callback) keeps only the
@@ -176,8 +175,8 @@ sees:
 In each, `age()` counts from publication, not delivery, also inside a
 callback. A drain delivers in registration order, so a listener sees, in the
 same drain, the messages of the subscriptions opened before it: open those
-first (the 2026 robot's `driver` opens `/drivetrain/state` before its Driver Station
-link, so a packet is mapped with the headings delivered in its drain).
+first (an operator node that opens a drivetrain's state before its Driver
+Station link maps a packet with the headings delivered in its drain).
 
 ### Realtime scheduling
 
@@ -925,11 +924,6 @@ Rules every estimator keeps:
   stale.
 - Name the pose in consumers by config only:
   `[studio] pose_topic = "/localizer/state"`.
-
-The 2026 robot's `pose_estimator`, in that robot's own repository, is a full example: swerve
-odometry plus cameras, with `backend = "kalman"` (wpimath
-`SwerveDrive4PoseEstimator`) or `"factor_graph"` (a GTSAM fixed-lag
-smoother), and tests that run its scenarios against both.
 
 Tune or verify offline with `launcher --replay-inputs <session> --only <node>`.
 The node runs on a simulated loop fed recorded inputs from the session origin,

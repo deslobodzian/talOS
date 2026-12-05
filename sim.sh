@@ -2,8 +2,8 @@
 #
 # One command to run a robot in simulation: talOS's bench robot
 # (bench/main_processor/configuration/) unless --config names another robot
-# in this checkout. A robot in its own repository, such as the 2026 robot,
-# runs there with `bazel run //:sim` (docs/FIRST_MECHANISM.md).
+# in this checkout. A robot in its own repository runs there with
+# `bazel run //:sim` (docs/FIRST_MECHANISM.md).
 #
 # Starts the WPILib simulation (which stands in for the RoboRIO and is the
 # Driver Station), the talOS node graph, and Studio, in dependency order.

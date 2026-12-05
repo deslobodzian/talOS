@@ -1361,7 +1361,7 @@ TEST(HardwareNodeTrustTest,
   EXPECT_DOUBLE_EQ(node.current_command().pwm_outputs[0].output, 0.5);
 }
 
-// The 2026 robot's mix of owner periods: one 5 ms and one 20 ms actuator
+// A competition robot's mix of owner periods: one 5 ms and one 20 ms actuator
 // owner.
 constexpr std::string_view kMixedPeriodsToml = R"(
 [robot]
@@ -2273,7 +2273,7 @@ TEST(HardwareNodeTrustTest, AnOwnerSilentUntilItsFirstRequestRaisesNoTimeout) {
   EXPECT_EQ(node.owner_timeouts("drivetrain"), 0u);
 }
 
-// Two actuator owners at the 2026 robot's periods: a 5 ms drivetrain and a
+// Two actuator owners at a competition robot's periods: a 5 ms drivetrain and a
 // 20 ms intake, each with a 50 ms owner timeout at the default 100 ms
 // command timeout.
 constexpr std::string_view kStartUpToml = R"(

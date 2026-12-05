@@ -30,7 +30,7 @@ type ManifestNode = SessionManifest['nodes'][number];
 
 const mnode = (overrides: Partial<ManifestNode> = {}): ManifestNode => ({
   name: 'drivetrain',
-  target: '//2026:drivetrain',
+  target: '//robot:drivetrain',
   binary_path: '/bin/drivetrain',
   log_path: '/logs/drivetrain.tlog',
   log_paths: ['/logs/drivetrain.tlog'],
@@ -77,7 +77,7 @@ const source = (overrides: Partial<SystemSource> = {}): SystemSource => ({
 
 const snode = (overrides: Partial<SystemNode> = {}): SystemNode => ({
   name: 'drivetrain',
-  target: '//2026:drivetrain',
+  target: '//robot:drivetrain',
   slot: 0,
   pid: '100',
   session_id: '1',
@@ -244,15 +244,15 @@ test('mergeProcesses flags declared-but-never-registered and sorts it first',
        const m = manifest([mnode({name: 'ok'})]);
        const g = graph([snode({name: 'ok'})]);
        const d = declared([
-         dnode('ok', '//2026:ok'),
-         dnode('missing', '//2026:missing')
+         dnode('ok', '//robot:ok'),
+         dnode('missing', '//robot:missing')
        ]);
        const rows = mergeProcesses(m, g, d, {}, false);
        assert.equal(rows.length, 2);
        assert.equal(rows[0].name, 'missing');
        assert.deepEqual(rows[0].problems, ['never_registered']);
        assert.equal(rows[0].alive, null);
-       assert.equal(rows[0].target, '//2026:missing');
+       assert.equal(rows[0].target, '//robot:missing');
        assert.equal(rows[1].name, 'ok');
        assert.deepEqual(rows[1].problems, []);
      });
@@ -260,7 +260,7 @@ test('mergeProcesses flags declared-but-never-registered and sorts it first',
 test('never-registered is not claimed without a live registry', () => {
   // A declared graph with no registry to compare against cannot say "never
   // registered" — that is the same rule `declaredStatus` follows.
-  const d = declared([dnode('missing', '//2026:missing')]);
+  const d = declared([dnode('missing', '//robot:missing')]);
   const rows = mergeProcesses(null, null, d, {}, false);
   assert.equal(rows.length, 1);
   assert.deepEqual(rows[0].problems, []);
