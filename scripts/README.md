@@ -24,7 +24,9 @@ Runtime orchestration lives in `scripts/gcp-spot-run.sh` (invoked by
 `.github/actions/gcp-spot-run/action.yml`), which transfers exact git history
 (and submodules for dependent robot repositories) via `git bundle`, retries
 across `BUILD_ZONES` (`us-east4-a`, `us-east4-b`, `us-east4-c`) on Spot
-exhaustion or `CPUS_ALL_REGIONS` quota contention, points `~/.bazelrc` at
+exhaustion or `CPUS_ALL_REGIONS` quota contention, retries transient
+`gcloud compute scp` failures (up to `SCP_MAX_ATTEMPTS`, default 5, waiting
+`SCP_RETRY_SLEEP_S`, default 5 s), points `~/.bazelrc` at
 `grpc://$CACHE_IP:9092` (uploading only on `main` pushes), downloads failure
 artifacts, and guarantees VM deletion via signal traps, a state-file cleanup
 step, and GCP `--max-run-duration`.

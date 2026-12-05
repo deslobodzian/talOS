@@ -10,7 +10,10 @@
 #     --max-run-duration + --instance-termination-action=DELETE caps lifetime
 #     server-side in GCP.
 #   - Retries across all zones in $BUILD_ZONES (us-east4-{a,b,c}) on Spot
-#     exhaustion or transient CPUS_ALL_REGIONS quota contention.
+#     exhaustion or transient CPUS_ALL_REGIONS quota contention, and retries
+#     transient `gcloud compute scp` failures (such as OS Login key
+#     propagation lag right after IAP SSH readiness) up to $SCP_MAX_ATTEMPTS
+#     times (default 5, $SCP_RETRY_SLEEP_S seconds apart, default 5).
 #   - Transfers exact git history via `git bundle` (plus optional submodule
 #     bundles for dependent repos like 2026-robot) with zero GitHub credentials
 #     on the VM.
@@ -41,6 +44,8 @@ ARTIFACT_REMOTE_DIR=""
 ARTIFACT_LOCAL_DIR=""
 FETCH_ARTIFACTS_ALWAYS="false"
 QUOTA_WAIT_SECONDS="720"
+SCP_MAX_ATTEMPTS="${SCP_MAX_ATTEMPTS:-5}"
+SCP_RETRY_SLEEP_S="${SCP_RETRY_SLEEP_S:-5}"
 STATE_FILE=""
 RUN_LABEL="${GITHUB_RUN_ID:-local}"
 EXTRA_ENVS=()
@@ -110,6 +115,9 @@ case "$CACHE_UPLOAD" in true|false) ;; *) die "--cache-upload must be true or fa
 case "$DISK_GB" in ''|*[!0-9]*) die "--disk-gb must be a whole number" ;; esac
 case "$MAX_MINUTES" in ''|*[!0-9]*) die "--max-minutes must be a whole number" ;; esac
 case "$QUOTA_WAIT_SECONDS" in ''|*[!0-9]*) die "--quota-wait-seconds must be a whole number" ;; esac
+case "$SCP_MAX_ATTEMPTS" in ''|*[!0-9]*) die "SCP_MAX_ATTEMPTS must be a positive whole number" ;; esac
+[ "$SCP_MAX_ATTEMPTS" -ge 1 ] || die "SCP_MAX_ATTEMPTS must be a positive whole number"
+case "$SCP_RETRY_SLEEP_S" in ''|*[!0-9]*) die "SCP_RETRY_SLEEP_S must be a whole number" ;; esac
 
 [ -n "$IMAGE_PROJECT" ] || IMAGE_PROJECT="$PROJECT_ID"
 [ -n "$BUILD_SA_EMAIL" ] || BUILD_SA_EMAIL="$(sa_email "$BUILD_SA")"
@@ -312,9 +320,29 @@ for i in $(seq 1 36); do
 done
 [ "$ssh_ready" = 1 ] || die "Spot VM $VM_NAME never accepted IAP SSH"
 
+scp_with_retry() {
+  local attempt=1 rc=0
+  while [ "$attempt" -le "$SCP_MAX_ATTEMPTS" ]; do
+    if gcloud compute scp "$@"; then
+      return 0
+    else
+      rc=$?
+    fi
+    if [ "$attempt" -lt "$SCP_MAX_ATTEMPTS" ]; then
+      echo "::notice::gcp-spot-run: gcloud compute scp failed (exit $rc, attempt $attempt/$SCP_MAX_ATTEMPTS); retrying in ${SCP_RETRY_SLEEP_S}s..." >&2
+      if [ "$SCP_RETRY_SLEEP_S" -gt 0 ]; then
+        sleep "$SCP_RETRY_SLEEP_S"
+      fi
+    fi
+    attempt=$((attempt + 1))
+  done
+  return "$rc"
+}
+
 # 4. Copy payload and run job script on the Spot VM.
-gcloud compute scp "$WORK_TMP/payload.tar" "$VM_NAME":payload.tar \
-  --project="$PROJECT_ID" --zone="$CREATED_ZONE" --tunnel-through-iap --quiet
+scp_with_retry "$WORK_TMP/payload.tar" "$VM_NAME":payload.tar \
+  --project="$PROJECT_ID" --zone="$CREATED_ZONE" --tunnel-through-iap --quiet \
+  || die "gcloud compute scp upload to Spot VM $VM_NAME failed after $SCP_MAX_ATTEMPTS attempt(s)"
 
 job_rc=0
 gcloud compute ssh "$VM_NAME" --project="$PROJECT_ID" --zone="$CREATED_ZONE" \
@@ -396,9 +424,11 @@ if [ -n "$ARTIFACT_REMOTE_DIR" ] && [ -n "$ARTIFACT_LOCAL_DIR" ] && \
          else
            exit 42
          fi" 2>/dev/null; then
-    if gcloud compute scp "$VM_NAME":ci-artifacts.tar.gz "$WORK_TMP/ci-artifacts.tar.gz" \
+    if scp_with_retry "$VM_NAME":ci-artifacts.tar.gz "$WORK_TMP/ci-artifacts.tar.gz" \
          --project="$PROJECT_ID" --zone="$CREATED_ZONE" --tunnel-through-iap --quiet; then
       tar xzf "$WORK_TMP/ci-artifacts.tar.gz" -C "$ARTIFACT_LOCAL_DIR"
+    else
+      echo "::warning::gcp-spot-run: failed to download remote artifacts after $SCP_MAX_ATTEMPTS attempt(s)" >&2
     fi
   else
     echo "gcp-spot-run: no remote artifacts to download (VM may be gone or directory empty)"

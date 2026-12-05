@@ -4,6 +4,8 @@ Verifies without touching real Google Cloud:
   - detached HEAD, shallow clone, non-ancestor --base-sha, and --include-submodules
     git bundle packaging and remote extraction;
   - multi-zone failover on ZONE_RESOURCE_POOL_EXHAUSTED and retry on QUOTA_EXCEEDED;
+  - bounded retry of transient gcloud compute scp failures on payload upload
+    and artifact download, and fail-closed cleanup on persistent scp failure;
   - fail-closed exit on non-retryable gcloud errors;
   - guaranteed VM deletion on normal exit, script failure, and SIGTERM;
   - failure artifact download and --cache-upload true/false propagation;
@@ -127,9 +129,31 @@ class GcpSpotRunTest(unittest.TestCase):
                 if args[:2] == ["compute", "scp"]:
                     src, dst = args[2], args[3]
                     if ":" in dst:
+                        scp_cnt = remote / "scp_upload_count"
+                        scp_fails = [x for x in os.environ.get("STUB_SCP_UPLOAD_FAILS", "").split(",") if x]
+                        idx = int(scp_cnt.read_text()) if scp_cnt.exists() else 0
+                        scp_cnt.write_text(str(idx + 1))
+                        if idx < len(scp_fails):
+                            code = int(scp_fails[idx])
+                            sys.stderr.write(
+                                f"Permission denied (publickey).\\n"
+                                f"ERROR: (gcloud.compute.scp) [/usr/bin/scp] exited with return code [{code}].\\n"
+                            )
+                            sys.exit(code)
                         rel = dst.split(":", 1)[1]
                         shutil.copyfile(src, remote / rel)
                     else:
+                        scp_cnt = remote / "scp_download_count"
+                        scp_fails = [x for x in os.environ.get("STUB_SCP_DOWNLOAD_FAILS", "").split(",") if x]
+                        idx = int(scp_cnt.read_text()) if scp_cnt.exists() else 0
+                        scp_cnt.write_text(str(idx + 1))
+                        if idx < len(scp_fails):
+                            code = int(scp_fails[idx])
+                            sys.stderr.write(
+                                f"Permission denied (publickey).\\n"
+                                f"ERROR: (gcloud.compute.scp) [/usr/bin/scp] exited with return code [{code}].\\n"
+                            )
+                            sys.exit(code)
                         rel = src.split(":", 1)[1]
                         shutil.copyfile(remote / rel, dst)
                     sys.exit(0)
@@ -175,6 +199,7 @@ class GcpSpotRunTest(unittest.TestCase):
         script_body: str,
         extra_args: list[str] | None = None,
         create_fails: str = "",
+        extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         job = self.tmp / "job.sh"
         job.write_text(script_body, encoding="utf-8")
@@ -183,6 +208,8 @@ class GcpSpotRunTest(unittest.TestCase):
         env["STUB_GCLOUD_LOG"] = str(self.gcloud_log)
         env["STUB_REMOTE_ROOT"] = str(self.remote_root)
         env["STUB_CREATE_FAILS"] = create_fails
+        if extra_env:
+            env.update(extra_env)
         cmd = [
             "bash",
             str(self.scripts / "gcp-spot-run.sh"),
@@ -342,6 +369,60 @@ class GcpSpotRunTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("PERMISSION_DENIED", res.stderr)
         # Only 1 create attempt; did not loop.
+        self.assertEqual((self.remote_root / "create_count").read_text(), "1")
+
+    def test_scp_retries_transient_os_login_failures_on_upload_and_download(self) -> None:
+        repo = self.tmp / "repo_scp_retry"
+        _init_repo(repo)
+        artifacts_out = self.tmp / "scp_retry_artifacts"
+        res = self._run_spot(
+            repo,
+            'echo "artifact ok" > "$ARTIFACTS_DIR/ok.txt"\n',
+            extra_args=[
+                "--artifact-remote-dir",
+                str(self.remote_root / "ci-artifacts"),
+                "--artifact-local-dir",
+                str(artifacts_out),
+                "--fetch-artifacts-always",
+            ],
+            extra_env={
+                "SCP_MAX_ATTEMPTS": "4",
+                "SCP_RETRY_SLEEP_S": "0",
+                "STUB_SCP_UPLOAD_FAILS": "255,255",
+                "STUB_SCP_DOWNLOAD_FAILS": "255",
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((self.remote_root / "scp_upload_count").read_text(), "3")
+        self.assertEqual((self.remote_root / "scp_download_count").read_text(), "2")
+        self.assertEqual((artifacts_out / "ok.txt").read_text(encoding="utf-8").strip(), "artifact ok")
+        self.assertTrue((self.remote_root / "deleted").exists())
+
+    def test_scp_persistent_failure_exhausts_attempts_and_deletes_vm(self) -> None:
+        repo = self.tmp / "repo_scp_fail"
+        _init_repo(repo)
+        res = self._run_spot(
+            repo,
+            "echo should-not-run\n",
+            extra_env={
+                "SCP_MAX_ATTEMPTS": "3",
+                "SCP_RETRY_SLEEP_S": "0",
+                "STUB_SCP_UPLOAD_FAILS": "255,255,255,255",
+            },
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual((self.remote_root / "scp_upload_count").read_text(), "3")
+        self.assertIn("3 attempt", res.stderr)
+        self.assertTrue((self.remote_root / "deleted").exists())
+
+        # Invalid SCP_MAX_ATTEMPTS / SCP_RETRY_SLEEP_S fail closed before provisioning a VM.
+        for bad_env, expected in (
+            ({"SCP_MAX_ATTEMPTS": "0", "SCP_RETRY_SLEEP_S": "0"}, "SCP_MAX_ATTEMPTS"),
+            ({"SCP_MAX_ATTEMPTS": "2", "SCP_RETRY_SLEEP_S": "bad"}, "SCP_RETRY_SLEEP_S"),
+        ):
+            bad = self._run_spot(repo, "echo hi\n", extra_env=bad_env)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(expected, bad.stderr)
         self.assertEqual((self.remote_root / "create_count").read_text(), "1")
 
     def test_workflows_guard_external_fork_prs_from_gcp_access(self) -> None:
