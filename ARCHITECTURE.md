@@ -140,12 +140,11 @@ Allowed dependencies:
   language: cross-cutting robot wiring (target policies, `teleop`, `telemetry`) is driven by TOML configuration.
 - Nodes share only messages and topic names (`talos_messages`), never each
   other's classes.
-- Geometry, trajectory and aiming are reusable libraries beside the
-  node stack: an autonomous routine may depend on `talOS/trajectory`, which
-  depends only on `talOS/geometry`, never the reverse; `talOS/aiming` depends
-  only on `talOS/geometry` and `talOS/msgs`. Camera capture, AprilTag
-  detection, calibration and localization now live in the standalone `vision`
-  repository rather than inside `talOS`.
+- Geometry and trajectory are reusable libraries beside the node stack: an
+  autonomous routine may depend on `talOS/trajectory`, which depends only on
+  `talOS/geometry`, never the reverse. Camera capture, AprilTag detection,
+  calibration and localization now live in the standalone `vision` repository
+  rather than inside `talOS`.
 
 Beside the stack:
 
@@ -167,7 +166,6 @@ Beside the stack:
 | `talOS/build/contract.bzl` | `talos_cc_node`, `talos_py_node`, `talos_cc_shared_node` (C++ nodes for `talos.cpp_node`, linked against `libtalos_node.so`), `talos_messages`, `talos_bundle`, `talos_graph_test` and `talos_sim` (`bazel run` of a config against the simulator; the last three fed by a config's generated `robot_manifest.bzl`, `tools/sync_manifest.py`), `talos_sim_test` (runs a `talos_sim` target and fails unless every member ran once and exited 0 and the bridge received State); each names its own talOS targets by `Label`, so it works with talOS as `@talos` |
 | `talOS/mechanisms` | configured building blocks for robot nodes: `PositionMechanism`, `VelocityMechanism`, `RollerWithSensor`; depends only on `talOS/devices`' public API (handles, `HardwareLink::output_interruptions()`, `robot_enabled`, `RequireInUpdate`), `talOS/node`, `talOS/configuration`, `//talOS/hardware:config` (a motor's own config: limits, frame, gains) and `//talOS/msgs:control`, and is used by robot code; a node still gates on its own `Target`. `talOS/node_api` wraps the classes in its C ABI, so Python nodes compose them as `talos.mechanisms` |
 | `talOS/geometry` | header-only SO2/SE2/SO3/SE3 on Eigen 3.4 (`@eigen3`); C++ drivetrain kinematics and vision transforms |
-| `talOS/aiming` | shooter aiming library (no node): `ShotTable` (distance → flywheel, hood, time of flight; clamped and flagged outside its range), `TargetSolver` (static and shoot-on-the-move aim for a fixed shooter or a turret, bounded time-of-flight iteration) and `ReadinessGate` (ready to fire, first failing reason, tick debounce) |
 | `talOS/trajectory` | time-indexed holonomic trajectories (`sample(t)`, event markers, splits), the Choreo `.traj` loader (`@nlohmann_json`), straight-line moves between two poses (`MakeStraightLine`, trapezoidal, allocation-free into a reserved trajectory), alliance flips (rotate or mirror) and `HolonomicFollower` (feedforward plus PID to a chassis speed); depends only on `talOS/geometry` |
 | `talOS/python/requirements.txt` | Python `robotpy-wpimath` pose estimation and GTSAM factor graphs; `wpilib_lockstep_test` aligns GradleRIO with the RobotPy wheels, not C++ dependencies |
 

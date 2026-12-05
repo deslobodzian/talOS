@@ -162,32 +162,6 @@ value first.
 **Undecided.** Release cadence, artifact hosting, and whether `sim.sh`
 remains talOS-local while robot repositories use `bazel run //:sim`.
 
-## AIM-SOLVER-1 — `shot_solver` node consuming `talOS/aiming`
-
-**What it gives.** Shoot-on-the-move targeting that reads `/pose_estimator/state`,
-extrapolates by estimate age, and publishes `/shooter/target/aim` and
-`/drivetrain/target/aim` using `talOS/aiming` (`ShotTable`, `TargetSolver`,
-`ReadinessGate`; [aiming README](talOS/aiming/README.md)).
-
-**What exists today.** The `talOS/aiming` library is implemented and tested
-(REQ-DEV-16 to REQ-DEV-19), but no robot node calls it yet: the 2026 robot's
-`ShooterTarget` has no hood angle, its `ChassisTarget` has no heading goal,
-and autonomous spins the shooter at a fixed 60 rps.
-
-**Approach.** Add a `shot_solver` producer node once a robot's shooter and
-drivetrain target messages carry the required fields, backed by a measured
-shot table and the producer row of the
-[node test matrix](docs/TESTING.md#7-the-node-test-matrix).
-
-**Chosen over.** Embedding aiming physics directly inside autonomous or
-teleop nodes.
-
-**First step.** Extend the target messages in the consuming robot repository
-and collect a measured shot table.
-
-**Undecided.** Hood/heading target schema and target-policy priority between
-`aim`, `teleop`, and `auto`.
-
 ## CONTROL-EXT-1 — Additional routines, chassis composition, and coupled-mechanism permits
 
 **What it gives.** Multi-routine autonomous libraries, simultaneous chassis

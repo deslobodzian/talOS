@@ -186,9 +186,8 @@ an adjustable hood, an intake that deploys or stows (the ramp is always
 out), drivetrains other than swerve, meshes, and any shooter but one
 flywheel behind a front intake launching backward over the rear: no
 forward shooter and no second flywheel. A robot built from it therefore
-aims its rear at the target: to
-[`talOS/aiming`](../../../aiming/README.md) its shooter is mounted at
-`yaw_rad = pi`. Masses, frame, clearances and contact values are the
+aims its rear at the target (its shooter faces robot `-x`, yaw `pi`).
+Masses, frame, clearances and contact values are the
 parameter file's and the generator's, not measurements of a robot.
 
 On `rebuilt_2026` the swerve example stands 0.525 m tall (its hood; the

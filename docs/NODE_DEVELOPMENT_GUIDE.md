@@ -57,9 +57,6 @@ minus a start includes time the node never observed:
 - `StateMachine::time_in_state()` (`time_in_state` in Python) is `now()`
   minus the time `go()` entered the state: a state entered 30 ms before a
   600 ms stall reads 630 ms on the first tick back.
-- `aiming::ReadinessGate` counts ticks the caller numbers; numbered by
-  `tick()`, a stall is one tick and a settling streak continues across it
-  ([readiness](../talOS/aiming/README.md#readiness)).
 - `trajectory::HolonomicFollower::step` and `EventCursor::advance` use the
   elapsed time the caller passes: from `now()`, the reference jumps along
   the path by the stall and every marker in the skipped span fires on the
