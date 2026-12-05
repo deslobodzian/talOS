@@ -197,20 +197,12 @@ STUDIO_TESTS = {
 # the Studio bridge's golden graph and update, which
 # //studio/bridge:system_test holds the bridge to. telemetry_golden: the
 # telemetry encoder's and node's golden streams, which
-# //talOS/telemetry:golden_test holds them to. field_glb: the 2026 field's glTF binary the field
-# generator builds, read by the path in STUDIO_TEST_ENV.
+# //talOS/telemetry:golden_test holds them to.
 STUDIO_TEST_DATA = {
     "declared_test": ["//talOS/launcher:graph_golden"],
-    "field_glb_test": ["//talOS/simulation/mujoco/fields/rebuilt_2026:rebuilt_2026_glb"],
     "review_golden_test": ["//studio/review:golden"],
     "system_test": ["//studio/bridge:golden"],
     "telemetry_golden_test": ["//talOS/telemetry:golden"],
-}
-
-STUDIO_TEST_ENV = {
-    "field_glb_test": {
-        "FIELD_GLB": "$(rootpath //talOS/simulation/mujoco/fields/rebuilt_2026:rebuilt_2026_glb)",
-    },
 }
 
 # Over 5 s on 4-vCPU CI (5.5 s), integration lane: binds live HTTP, WebSocket,
@@ -225,7 +217,6 @@ STUDIO_TEST_TAGS = {
         chdir = "studio",
         data = [":sources"] + STUDIO_TEST_DATA.get(name, []),
         entry_point = "tests/run.mjs",
-        env = STUDIO_TEST_ENV.get(name, {}),
         fixed_args = [test_file],
         patch_node_fs = False,
         tags = STUDIO_TEST_TAGS.get(name, []),

@@ -50,10 +50,10 @@ then, in the 3D Viewport panel, choose "Load field GLB" and pick
 `bazel-bin/talOS/simulation/mujoco/fields/rebuilt_2026/rebuilt_2026.glb` in
 the workspace. `:field_gltf_test` checks the file is a valid,
 self-contained GLB of closed, outward-facing primitives and compares every
-node with its geom in the compiled model; `//studio:field_glb_test` loads
-it through the viewport's own loader and checks where it lands;
-`:generate_field_test` checks that two generations in one process give
-identical bytes for both files.
+node with its geom in the compiled model; `:generate_field_test` checks
+that two generations in one process give identical bytes for both files.
+The viewport's loader is tested on a model its own test builds
+(`//studio:field_glb_test`), not on this file.
 
 ## Frame
 
