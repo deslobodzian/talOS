@@ -6,9 +6,7 @@ with the real lints it names, against a throwaway git repository built to pass
 every lint; each case then commits a change that breaks exactly one lint, and
 the script must exit 1 naming that lint while every other lint still runs and
 passes. A script that always exits 0, drops a lint or swallows one's status
-fails a case. year-agnostic reports without failing the run (REPORTED), so
-its case checks that a hit leaves the run passing and only its tool's own
-failure fails it.
+fails a case.
 
 The steps, in order, are held here rather than read from the script: a step
 added to or dropped from the script without this list fails.
@@ -29,14 +27,9 @@ STEPS = ("test-time", "testing-rules", "links", "todo-citations", "trace",
          "node-matrix", "deps", "layers-src", "wire-byte-order",
          "year-agnostic", "commissioning")
 
-# The steps that report without failing the run, and the status each prints
-# when its tool runs; every other step prints "ok" when it passes.
-REPORTED = {"year-agnostic": "reported (not enforced: TODO.md ARCH-5)"}
-
-
 def passing(skip=None):
     """{step: status} of a run in which every step but `skip` passed."""
-    return {s: REPORTED.get(s, "ok") for s in STEPS if s != skip}
+    return {s: "ok" for s in STEPS if s != skip}
 
 # The script and the lints it runs, with the modules they import.
 TOOLS = ("source_lints.sh", "bazel_query.py", "check_commissioning.py",
@@ -62,9 +55,7 @@ CLEAN = {
         '#include "talOS/ipc/publisher.h"\n'
         '#include "talOS/ipc/subscriber.h"\n',
     "MODULE.bazel": 'module(name = "fixture")\n',
-    # ARCH-5: the entry year-agnostic's tool and step cite.
-    "TODO.md": "# Backlog\n\n- [ ] **TOOLS" + "-1 — A gap.**\n"
-               "- [ ] **ARCH-5 — Reported, not enforced.**\n",
+    "TODO.md": "# Backlog\n\n- [ ] **TOOLS" + "-1 — A gap.**\n",
     "README.md": "# Fixture\n\n[methodology](docs/METHODOLOGY.md)\n",
     "docs/METHODOLOGY.md":
         "# Methodology\n\n## 13. Dependencies\n\n"
@@ -95,6 +86,8 @@ VIOLATIONS = {
     # files, which the fixture does not have.
     "wire-byte-order": {"controller_processor/rio/codec.cc":
                         "LittleEndianWriter writer{out};\n"},
+    # Built from parts so this file itself holds no hit.
+    "year-agnostic": {"docs/ROBOT.md": "# Robot\n\nThe 20" + "26 robot.\n"},
     "commissioning": {"bench/main_processor/configuration/robot.toml":
                       "[robot]\ncommissioned = true\n"},
 }
@@ -193,24 +186,27 @@ class SourceLintsTest(unittest.TestCase):
         return proc.returncode, status, out
 
     def test_a_clean_repository_passes_every_step(self):
-        self.assertEqual(sorted(VIOLATIONS),
-                         sorted(s for s in STEPS if s not in REPORTED))
+        self.assertEqual(sorted(VIOLATIONS), sorted(STEPS))
         code, status, out = self.lints("--base", self.base)
         self.assertEqual(list(status), list(STEPS), out)
         self.assertEqual(status, passing(), out)
         self.assertEqual(code, 0, out)
 
-    # REQ-CONTRACT-48: year-agnostic prints its counts and does not fail
-    # the run on a hit (TODO.md ARCH-5); only its tool's own failure fails
-    # the step, also when the tool was copied from read-only sources, as
-    # prepush and CI run it. (The hit is built from parts so this file
-    # holds none.)
-    def test_year_agnostic_reports_without_failing(self):
-        self.commit({"docs/ROBOT.md": "# Robot\n\nThe 20" + "26 robot.\n"})
+    # REQ-CONTRACT-48: year-agnostic fails the run on a tracked hit, printing
+    # its path:line diagnostic while every other lint still runs and passes;
+    # its tool's own failure (also when copied from read-only sources, as
+    # prepush and CI run it) fails the step as well.
+    def test_failing_year_agnostic(self):
+        self.commit(VIOLATIONS["year-agnostic"])
         code, status, out = self.lints("--base", self.base)
-        self.assertEqual(status, passing(), out)
-        self.assertIn("year-agnostic: robot-repository: 1 hit(s)", out)
-        self.assertEqual(code, 0, out)
+        self.assertEqual(list(status), list(STEPS), out)
+        self.assertRegex(status["year-agnostic"], r"^FAILED\b", out)
+        self.assertIn("docs/ROBOT.md:3: robot-repository: 20" + "26 robot",
+                      out)
+        self.assertEqual(
+            {s: v for s, v in status.items() if s != "year-agnostic"},
+            passing("year-agnostic"), out)
+        self.assertEqual(code, 1, out)
 
         self.commit({"tools/check_year_agnostic.py": "raise SystemExit(2)\n"})
         code, status, out = self.lints("--base", self.base)

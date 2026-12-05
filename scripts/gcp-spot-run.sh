@@ -15,11 +15,12 @@
 #     propagation lag right after IAP SSH readiness) up to $SCP_MAX_ATTEMPTS
 #     times (default 5, $SCP_RETRY_SLEEP_S seconds apart, default 5).
 #   - Transfers exact git history via `git bundle` (plus optional submodule
-#     bundles for dependent repos like 2026-robot) with zero GitHub credentials
+#     bundles for dependent robot repositories) with zero GitHub credentials
 #     on the VM.
 #   - Writes ~/.bazelrc on the VM to point every Bazel workspace (talOS,
-#     examples/robot_repo, wrist_repo, 2026-robot) at the private remote cache,
-#     controlling upload via --cache-upload true|false (true on main only).
+#     examples/robot_repo, examples/wrist_repo, dependent robot repositories)
+#     at the private remote cache, controlling upload via
+#     --cache-upload true|false (true on main only).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -67,7 +68,7 @@ usage: gcp-spot-run.sh --project ID --vm-name NAME --script FILE [options]
   --repo-dir DIR                Local git checkout to bundle (default: $PWD)
   --base-sha SHA                Base commit SHA to ensure present and export as BASE
   --cache-upload true|false     Upload local Bazel cache results (default: false)
-  --include-submodules          Also bundle initialized git submodules recursively (e.g. 2026-robot's talos/, vision/)
+  --include-submodules          Also bundle initialized git submodules recursively (e.g. a dependent robot repository's talos/, vision/)
   --env KEY=VALUE               Export KEY=VALUE to the remote script (repeatable)
   --artifact-remote-dir DIR     Remote directory to tar & download on failure
   --artifact-local-dir DIR      Local directory to unpack downloaded artifacts into

@@ -220,9 +220,17 @@ class CheckYearAgnosticTest(unittest.TestCase):
         self.assertIn("year-agnostic: robot-repository: 2 hit(s)", out)
         self.assertEqual(summary, "year-agnostic: 2 line(s) in 1 file(s)",
                          out)
+        code, hits, summary, out = self.run_lint("--check", "--summary")
+        self.assertEqual((code, hits), (1, []), out)
+        self.assertEqual(summary, "year-agnostic: 2 line(s) in 1 file(s)",
+                         out)
         self.put({"docs/a.md": "fixed\n"})
         code, _, _, out = self.run_lint("--check")
         self.assertEqual(code, 0, out)
+        code, _, summary, out = self.run_lint("--check", "--summary")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(summary, "year-agnostic: 0 line(s) in 0 file(s)",
+                         out)
         code, _, _, out = self.run_lint("--bogus")
         self.assertEqual(code, 2, out)
         outside = os.path.join(self.tmp, "plain")
@@ -234,25 +242,78 @@ class CheckYearAgnosticTest(unittest.TestCase):
 
     # REQ-CONTRACT-48: it fails closed on names git quotes (a space,
     # non-ASCII), scans only tracked files, reads past a byte that is not
-    # UTF-8, and does not read a binary or a link but matches their paths.
+    # UTF-8, skips binary contents, and scans a link's target as line 1
+    # without dereferencing it (while matching paths at line 0).
     def test_odd_files_neither_evade_nor_crash_it(self):
         line = "the 2026 robot\n"
         blob = b"\0the 2026 robot\n"
         self.put({"docs/with space.md": line, "docs/café.md": line,
                   "docs/blob.bin": blob, "docs/rebuilt_2026/blob.bin": blob,
-                  "docs/latin1.txt": b"caf\xe9\nthe 2026 robot\n"})
+                  "docs/latin1.txt": b"caf\xe9\nthe 2026 robot\n",
+                  "docs/gone.md": "clean\n"})
+        os.unlink(os.path.join(self.repo, "docs/gone.md"))
         self.put({"docs/untracked.md": line}, track=False)
         os.symlink("with space.md",
                    os.path.join(self.repo, "docs/2026_field.md"))
         self.git("add", "--", "docs/2026_field.md")
+        os.symlink("../2026-robot/README.md",
+                   os.path.join(self.repo, "docs/upstream.md"))
+        self.git("add", "--", "docs/upstream.md")
         code, hits, _, out = self.run_lint("--check")
         self.assertEqual(sorted(hits), [
             "docs/2026_field.md:0: game-year: 2026_field",
             "docs/café.md:1: robot-repository: 2026 robot",
             "docs/latin1.txt:2: robot-repository: 2026 robot",
             "docs/rebuilt_2026/blob.bin:0: game-name: rebuilt_2026",
+            "docs/upstream.md:1: robot-repository: 2026-robot",
             "docs/with space.md:1: robot-repository: 2026 robot"], out)
         self.assertEqual(code, 1, out)
+
+    # REQ-CONTRACT-48: game-year matches case-insensitively (Title-Case and
+    # UPPER_CASE in prose, comments, and filenames) while keeping versioned
+    # and dated forms out of hits.
+    def test_game_year_is_case_insensitive(self):
+        self.put({
+            "docs/Field_2026.json": "{}\n",
+            "docs/case.md": (
+                "# 2026 Field\n"
+                "Season 2026 rules.\n"
+                "GAME_2026 and 2026_LAYOUT.\n"
+                "Season 2026.2.1; FIELD 2026-03-01; GAME 2026/27.\n"
+            ),
+        })
+        code, hits, _, out = self.run_lint("--check")
+        self.assertEqual(hits, [
+            "docs/Field_2026.json:0: game-year: Field_2026",
+            "docs/case.md:1: game-year: 2026 Field",
+            "docs/case.md:2: game-year: Season 2026",
+            "docs/case.md:3: game-year: GAME_2026",
+            "docs/case.md:3: game-year: 2026_LAYOUT",
+        ], out)
+        self.assertEqual(code, 1, out)
+
+    # REQ-CONTRACT-48: an unreadable tracked file or parent directory fails
+    # closed with exit 2 rather than being skipped silently.
+    def test_unreadable_tracked_file_and_dir_fail_closed(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root bypasses chmod 000 read checks")
+        self.put({"docs/secret.md": "clean\n"})
+        secret = os.path.join(self.repo, "docs/secret.md")
+        self.addCleanup(os.chmod, secret, 0o600)
+        os.chmod(secret, 0)
+        code, _, _, out = self.run_lint("--check")
+        self.assertEqual(code, 2, out)
+        self.assertIn("cannot check", out)
+        os.chmod(secret, 0o600)
+
+        self.put({"docs/locked/a.md": "clean\n"})
+        locked = os.path.join(self.repo, "docs/locked")
+        self.addCleanup(os.chmod, locked, 0o700)
+        os.chmod(locked, 0)
+        code, _, _, out = self.run_lint("--check")
+        self.assertEqual(code, 2, out)
+        self.assertIn("cannot check", out)
+        os.chmod(locked, 0o700)
 
 
 if __name__ == "__main__":
