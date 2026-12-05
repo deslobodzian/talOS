@@ -269,6 +269,13 @@ py_test(
     tags = [
         "integration",
         "local",
+        # On macOS, /usr/bin/vmmap -wide (15 s timeout) walks every kernel VM
+        # region to verify writable SM=SHM mappings; macOS TSan allocates
+        # ~934k VM regions for shadow memory (~166k under ASan, vs 57 plain),
+        # stalling vmmap past 15 s on hosted macOS runners (TODO.md CI-13).
+        # studio_bridge and studio_mock are single-threaded; Linux ASan/TSan
+        # and per-push macOS plain CI still run this test.
+        "no_macos_sanitizer",
     ],
     deps = [
         ":bridge_client",
@@ -359,6 +366,12 @@ cc_test(
     srcs = ["tests/registration_test.cc"],
     data = [":studio_bridge"],
     env = {"TALOS_STUDIO_BRIDGE": "$(rlocationpath :studio_bridge)"},
+    # Independent cases (each shard gets its own TEST_TMPDIR, which isolates
+    # its registry and topic shm segments, and binds ephemeral port 0). Under
+    # macOS TSan each bridge spawn costs ~1.4 s, so running all 39 spawns
+    # sequentially exceeded the 60 s small limit; four shards keep every shard
+    # under ~25 s without raising the timeout.
+    shard_count = 4,
     tags = [
         "integration",
         "local",

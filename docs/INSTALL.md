@@ -144,13 +144,15 @@ across calls. This is not coverage-guided fuzzing.
 
 Tests loading native libraries into an uninstrumented Python process via ctypes
 carry `no_asan` and `no_tsan`, with the reason beside each BUILD tag.
-18 fork-heavy or session-launching tests across 6 packages (`talOS/launcher`,
-`talOS/build`, `bench/main_processor/simulation`, `talOS/mechanisms`,
-`talOS/simulation`, and `tools`) carry
+20 fork-heavy, session-launching, or `vmmap`-inspecting tests across 7 packages
+(`talOS/launcher`, `talOS/build`, `bench/main_processor/simulation`,
+`talOS/mechanisms`, `talOS/simulation`, `tools`, and `studio/bridge`) carry
 `no_macos_sanitizer`: under macOS ASan/TSan one `fork()` costs about 30/375 ms,
-so their windows cannot hold. The nightly macOS sanitizer legs filter that tag (locally, add
+so their windows cannot hold, and `/usr/bin/vmmap` walks hundreds of thousands
+of sanitizer shadow-memory regions. The nightly macOS sanitizer legs filter that tag (locally, add
 `--test_tag_filters=-no_asan,-no_macos_sanitizer` or the `tsan` equivalent);
-the Linux legs run them. No
+the Linux sanitizer CI legs run the 18 non-`perf` targets (`bench_faults_test`
+is local `perf`, and `session_report_live_test` is `perf`, `no_asan`, `no_tsan`). No
 project-code sanitizer findings are suppressed.
 
 Third-party patches in `third_party/` that sanitizer runs depend on:

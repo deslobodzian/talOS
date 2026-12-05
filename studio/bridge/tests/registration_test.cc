@@ -492,26 +492,17 @@ TEST(BridgeRegistration, SupervisedFailsFastWhenRegistryIsFull) {
   std::filesystem::remove_all(webroot);
 }
 
-// REQ-OPS-34: --config=<val> and --idle-timeout-s=<val> accept the same `=`
-// syntax as the other options, reject empty --config= and out-of-range
-// --idle-timeout-s=, and --describe honors --config=<val>.
-TEST(BridgeRegistration, CliEqualsFlagsAndEmptyConfigValidation) {
+// REQ-OPS-34: --config, --declared and --manifest reject empty or missing
+// values with exit status 2 (both `--flag=` and `--flag ""`), including
+// `--describe --config=`.
+TEST(BridgeRegistration, CliRejectsEmptyConfigDeclaredAndManifestFlags) {
   const std::string binary = BridgeBinary();
-  const std::string topic = "/test/telemetry/cli" + std::to_string(::getpid());
+  const std::string topic =
+      "/test/telemetry/cli1_" + std::to_string(::getpid());
   const std::string dir =
-      ::testing::TempDir() + "/bridge_cli_" + std::to_string(::getpid());
+      ::testing::TempDir() + "/bridge_cli_paths_" + std::to_string(::getpid());
   std::filesystem::create_directories(dir);
-  const std::string config_file = dir + "/robot.toml";
-  {
-    std::ofstream out(config_file);
-    out << "[robot]\n"
-           "name = \"cli_test\"\n"
-           "[studio]\n"
-           "topic = \"/talos/telemetry/custom\"\n"
-           "[subsystems]\n";
-  }
 
-  // Empty value-taking options and invalid --idle-timeout-s= exit 2.
   EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--config="}), 2);
   EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--config", ""}), 2);
   EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--config"}), 2);
@@ -522,17 +513,29 @@ TEST(BridgeRegistration, CliEqualsFlagsAndEmptyConfigValidation) {
   EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--manifest="}), 2);
   EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--manifest", ""}), 2);
   EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--manifest"}), 2);
-  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--refusal-file="}), 2);
-  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--refusal-file", ""}), 2);
-  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--refusal-file"}), 2);
-  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--refusal-reason="}), 2);
-  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--refusal-reason", ""}), 2);
-  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--refusal-reason"}), 2);
-  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--idle-timeout-s="}), 2);
-  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--idle-timeout-s"}), 2);
-  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--idle-timeout-s=7"}), 2);
-  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--idle-timeout-s=961"}), 2);
-  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--idle-timeout-s=abc"}), 2);
+
+  std::filesystem::remove_all(dir);
+}
+
+// REQ-OPS-34: --config=<val> and --idle-timeout-s=<val> accept the `=` syntax
+// on normal startup, and --describe honors --config=<val> when reading
+// [studio] topic.
+TEST(BridgeRegistration, CliEqualsConfigAndIdleTimeoutAccepted) {
+  const std::string binary = BridgeBinary();
+  const std::string topic =
+      "/test/telemetry/cli2_" + std::to_string(::getpid());
+  const std::string dir =
+      ::testing::TempDir() + "/bridge_cli_eq_" + std::to_string(::getpid());
+  std::filesystem::create_directories(dir);
+  const std::string config_file = dir + "/robot.toml";
+  {
+    std::ofstream out(config_file);
+    out << "[robot]\n"
+           "name = \"cli_test\"\n"
+           "[studio]\n"
+           "topic = \"/talos/telemetry/custom\"\n"
+           "[subsystems]\n";
+  }
 
   // --describe --config=<path> reads [studio] topic from the config.
   {
@@ -619,6 +622,31 @@ TEST(BridgeRegistration, CliEqualsFlagsAndEmptyConfigValidation) {
     }
     EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
   }
+
+  std::filesystem::remove_all(dir);
+}
+
+// REQ-OPS-34: --refusal-file, --refusal-reason and --idle-timeout-s reject
+// empty, missing, non-numeric or out-of-range values with exit status 2.
+TEST(BridgeRegistration, CliRejectsEmptyRefusalAndInvalidIdleTimeoutFlags) {
+  const std::string binary = BridgeBinary();
+  const std::string topic =
+      "/test/telemetry/cli3_" + std::to_string(::getpid());
+  const std::string dir =
+      ::testing::TempDir() + "/bridge_cli_ref_" + std::to_string(::getpid());
+  std::filesystem::create_directories(dir);
+
+  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--refusal-file="}), 2);
+  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--refusal-file", ""}), 2);
+  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--refusal-file"}), 2);
+  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--refusal-reason="}), 2);
+  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--refusal-reason", ""}), 2);
+  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--refusal-reason"}), 2);
+  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--idle-timeout-s="}), 2);
+  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--idle-timeout-s"}), 2);
+  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--idle-timeout-s=7"}), 2);
+  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--idle-timeout-s=961"}), 2);
+  EXPECT_EQ(RunToExit({binary, topic, "0", dir, "--idle-timeout-s=abc"}), 2);
 
   std::filesystem::remove_all(dir);
 }
