@@ -197,10 +197,10 @@ class TraceTest(unittest.TestCase):
 
     def test_package_missing_from_scope_table_fails_naming_it(self):
         failures, out = check(tree(**{
-            "talOS/vision/BUILD": "",
-            "talOS/vision/testdata/BUILD": ""}))
+            "talOS/widget/BUILD": "",
+            "talOS/widget/testdata/BUILD": ""}))
         self.assertEqual(failures, 1, out)
-        self.assertIn("package talOS/vision is missing", out)
+        self.assertIn("package talOS/widget is missing", out)
 
     def test_cheapest_tier_is_enforced_against_bazel_lanes(self):
         # Clean tree reports cheapest tier enforced (no stale LANE-1 note).

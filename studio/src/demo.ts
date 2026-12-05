@@ -113,9 +113,9 @@ export function demoPacket(sequence: bigint): Uint8Array {
 //
 // A stand-in for what the bridge reads out of the live node registry, so every
 // system view is explorable with no robot attached. The node and topic set is
-// the real one from the 2026 robot's robot.toml and node headers (in that
-// robot's repository), because a demo that shows a system nobody runs teaches the
-// wrong thing.
+// modelled on a competition robot's real graph (its robot.toml and node
+// headers), because a demo that shows a system nobody runs teaches the wrong
+// thing.
 
 type DemoSource = {
   kind: SourceKind;
@@ -250,7 +250,7 @@ const DEMO_NODES: DemoNode[] = [
   },
   {
     name: 'drivetrain',
-    target: '//2026-robot/main_processor/drivetrain:node',
+    target: '//robot/drivetrain:node',
     pid: 4132,
     periodUs: 5000,
     targets: [{
@@ -293,7 +293,7 @@ const DEMO_NODES: DemoNode[] = [
   },
   {
     name: 'pose_estimator',
-    target: '//2026-robot/main_processor/pose_estimator:node',
+    target: '//robot/pose_estimator:node',
     pid: 4133,
     periodUs: 20000,
     sources: [
@@ -304,7 +304,7 @@ const DEMO_NODES: DemoNode[] = [
   },
   {
     name: 'shooter',
-    target: '//2026-robot/main_processor/shooter:node',
+    target: '//robot/shooter:node',
     pid: 4134,
     periodUs: 5000,
     // Declared by the launcher, never in the registry. This is the case the
@@ -335,7 +335,7 @@ const DEMO_NODES: DemoNode[] = [
   },
   {
     name: 'driver',
-    target: '//2026-robot/main_processor/driver:node',
+    target: '//robot/driver:node',
     pid: 4137,
     periodUs: 20000,
     stopsAfterSeconds: 2,
