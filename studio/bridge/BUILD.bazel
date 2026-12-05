@@ -269,6 +269,13 @@ py_test(
     tags = [
         "integration",
         "local",
+        # On macOS, /usr/bin/vmmap -wide (15 s timeout) walks every kernel VM
+        # region to verify writable SM=SHM mappings; macOS TSan allocates
+        # ~934k VM regions for shadow memory (~166k under ASan, vs 57 plain),
+        # stalling vmmap past 15 s on hosted macOS runners (TODO.md CI-13).
+        # studio_bridge and studio_mock are single-threaded; Linux ASan/TSan
+        # and per-push macOS plain CI still run this test.
+        "no_macos_sanitizer",
     ],
     deps = [
         ":bridge_client",
