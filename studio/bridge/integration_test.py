@@ -388,7 +388,7 @@ class BridgeIntegration(unittest.TestCase):
             declared = Path(outputs, "graph.json")
             declared_bytes = (b'{"session_id":"7","config_path":"robot.toml",'
                               b'"nodes":[{"name":"drivetrain",'
-                              b'"target":"//2026-robot/main_processor/drivetrain:node",'
+                              b'"target":"//robot/drivetrain:node",'
                               b'"sources":[{"kind":"SENDER","name":"/drivetrain/state",'
                               b'"message_bytes":48,"external":false,"optional":false}]}],'
                               b'"diagnostics":[]}')

@@ -1,16 +1,21 @@
-// The field panel: an SVG top-down view of the FRC field with the chassis
+// The field panel: an SVG top-down view of the field with the chassis
 // (estimate) pose, a trail of recent estimated poses, and -- when sim truth is
 // present -- a ghost of the ground-truth pose and the estimate error readout.
 // Layered on top: per-camera latest valid observations with their uncertainty
 // ellipses, and the estimator's velocity vector. Everything optional is a
 // layer with a persisted toggle; the view follows the robot or shows the whole
-// field, with wheel/drag pan-zoom and a reset button. A pose whose frame is no
+// view, with wheel/drag pan-zoom and a reset button. A pose whose frame is no
 // longer current (telemetry stopped) stays on screen dimmed and marked STALE,
 // without its velocity arrow.
 //
 // Data is read only through the hooks: the estimate pose/velocity come from the
 // pose estimator (discovered by shape), the truth from `sim/state/pose/*`, and
 // cameras from `discoverCameras`. Nothing here names a 2026 robot.
+//
+// The field's outline is the session manifest's `field` (robot.toml's
+// [field], REQ-DEV-51), live and from a recording; with none the panel draws
+// no outline, only the metric grid and the origin's axes, and its whole view
+// fits the poses and trails shown.
 
 import {useEffect, useMemo, useRef, useState} from 'react';
 import type {ChangeEvent, PointerEvent as RPointerEvent} from 'react';
@@ -22,6 +27,7 @@ import {
   useChannelValue,
   useChassis,
   useDictionary,
+  useManifest,
   usePlayback,
   useRecorded,
   useSeries,
@@ -31,15 +37,13 @@ import {number} from '../../ui/formatters';
 import {FreshnessNotice} from '../../ui/FreshnessNotice';
 import type {PanelDefinition, PanelProps} from '../types';
 import {
-  FIELD_HEIGHT_PX,
-  FIELD_MARGIN_PX,
-  FIELD_WIDTH_PX,
   PX_PER_M,
   clamp,
+  fieldPx,
   followViewport,
   stalenessFade,
   toPx,
-  toPy,
+  toPy as toPyIn,
   uncertaintyEllipse,
   wholeFieldViewport,
   zoomViewport,
@@ -97,7 +101,8 @@ const colors = {estimate: '#48e1cf', truth: '#ffbd69', velocity: '#ffbd69'};
 const cameraPalette =
     ['#7aa2ff', '#a78bfa', '#4ade80', '#f472b6', '#fbbf24', '#22d3ee', '#fb7185', '#a3e635'];
 
-const MIN_ZOOM = 0.06;  // about 1 m across, the tightest useful zoom
+// Zoom limits as a fraction of the whole view's width.
+const MIN_ZOOM = 0.06;
 const MAX_ZOOM = 2.5;
 
 type TrailPoint = PointM & {tNs: string};
@@ -114,6 +119,10 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
   const playback = usePlayback();
   const actions = useActions();
   const recorded = useRecorded();
+  const {manifest} = useManifest();
+  const field = manifest?.field ?? null;
+  const fieldSize = fieldPx(field);
+  const toPy = (y: number) => toPyIn(y, field);
   const cursorNs = playback.cursor_ns;
 
   const present = useMemo(() => new Set(dictionary.map(c => c.name)), [dictionary]);
@@ -232,11 +241,20 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
   const [manualView, setManualView] = useState<Viewport|null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const dragRef = useRef<{px: number; py: number}|null>(null);
-  const followRef = useRef({follow: config.follow, robot: robotM});
-  followRef.current = {follow: config.follow, robot: robotM};
+  // What the whole view fits when there is no field: the poses and trails
+  // drawn with the layers as set.
+  const shown: PointM[] = [
+    ...(robotM ? [robotM] : []),
+    ...(config.layers.trail ? trailPoints : []),
+    ...(config.layers.truth && truth ? [truth, ...truthTrail] : []),
+    ...(config.layers.cameras ? cameraObs : [])
+  ];
+  const wholeView = wholeFieldViewport(field, shown);
+  const followRef = useRef({follow: config.follow, robot: robotM, field, whole: wholeView});
+  followRef.current = {follow: config.follow, robot: robotM, field, whole: wholeView};
 
   const defaultView = () =>
-      config.follow && robotM ? followViewport(robotM) : wholeFieldViewport();
+      config.follow && robotM ? followViewport(robotM, field) : wholeView;
   const viewBox = manualView ?? defaultView();
 
   // The wheel handler must call preventDefault to stop the page from scrolling,
@@ -251,10 +269,10 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
       const pt = clientToUser(el, e.clientX, e.clientY);
       const factor = Math.exp(-e.deltaY * 0.0015);
       setManualView(prev => {
-        const {follow, robot} = followRef.current;
+        const {follow, robot, field, whole} = followRef.current;
         const base = prev ??
-            (follow && robot ? followViewport(robot) : wholeFieldViewport());
-        const scale = base.width / wholeFieldViewport().width;
+            (follow && robot ? followViewport(robot, field) : whole);
+        const scale = base.width / whole.width;
         const next = clamp(scale * factor, MIN_ZOOM, MAX_ZOOM);
         return zoomViewport(base, next / scale, pt.x, pt.y);
       });
@@ -361,7 +379,7 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
     <svg ref={svgRef} className="field" viewBox={viewBoxStr}
          onPointerDown={onPointerDown} onPointerMove={onPointerMove}
          onPointerUp={endDrag} onPointerLeave={endDrag}
-         aria-label="FRC field, blue alliance origin, X away from blue wall and Y left">
+         aria-label="Field, blue alliance origin at bottom-left, X right and Y up">
       <defs>
         <pattern id="grid" width="50" height="50" patternUnits="userSpaceOnUse">
           <path d="M 50 0 H 0 V 50" fill="none" stroke="#273444"
@@ -372,16 +390,16 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
           <path d="M 0 0 L 10 5 L 0 10 z" fill={colors.velocity}/>
         </marker>
       </defs>
-      <rect width={FIELD_WIDTH_PX} height={FIELD_HEIGHT_PX} rx="4"
-            fill="#101c29" stroke="#637386"/>
-      <rect width={FIELD_WIDTH_PX} height={FIELD_HEIGHT_PX} fill="url(#grid)"/>
-      <path d={`M 0 0 H 85 V ${FIELD_HEIGHT_PX} H 0`} fill="#387bd31a"
-            stroke="#387bd3"/>
-      <path d={`M ${FIELD_WIDTH_PX} 0 H ${FIELD_WIDTH_PX - 85} V ${
-          FIELD_HEIGHT_PX} H ${FIELD_WIDTH_PX}`} fill="#f66a6618"
-            stroke="#f66a66"/>
-      <path d={`M ${FIELD_WIDTH_PX / 2} 0 V ${FIELD_HEIGHT_PX}`}
-            stroke="#7c8998" strokeDasharray="5 9"/>
+      {fieldSize ? <>
+        <rect className="field-outline" width={fieldSize.width}
+              height={fieldSize.height} rx="4" fill="#101c29" stroke="#637386"/>
+        <rect className="field-grid" width={fieldSize.width}
+              height={fieldSize.height} fill="url(#grid)"/>
+        <path d={`M ${fieldSize.width / 2} 0 V ${fieldSize.height}`}
+              stroke="#7c8998" strokeDasharray="5 9"/>
+      </> :
+       <rect className="field-grid" x={viewBox.x} y={viewBox.y}
+             width={viewBox.width} height={viewBox.height} fill="url(#grid)"/>}
       {config.layers.truth && truth && <>
         <polyline points={truthTrail.map(point).join(' ')} fill="none"
                   stroke={colors.truth} strokeOpacity=".35" strokeWidth="2"
@@ -420,10 +438,11 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
              x2={toPx(chassis.x + velocity.x)}
              y2={toPy(chassis.y + velocity.y)} stroke={colors.velocity}
              strokeWidth="2" markerEnd="url(#velocity-arrow)"/>}
-      <path d={`M 5 ${FIELD_HEIGHT_PX - 5} H 60 M 5 ${FIELD_HEIGHT_PX - 5} V ${
-          FIELD_HEIGHT_PX - 60}`} stroke="#d8e7ef" fill="none"/>
-      <text x="66" y={FIELD_HEIGHT_PX - 2} fill="#c2d1df" fontSize="11">+X</text>
-      <text x="1" y={FIELD_HEIGHT_PX - 68} fill="#c2d1df" fontSize="11">+Y</text>
+      <g className="field-axes" transform={`translate(${toPx(0)} ${toPy(0)})`}>
+        <path d="M 5 -5 H 60 M 5 -5 V -60" stroke="#d8e7ef" fill="none"/>
+        <text x="66" y="-2" fill="#c2d1df" fontSize="11">+X</text>
+        <text x="1" y="-68" fill="#c2d1df" fontSize="11">+Y</text>
+      </g>
     </svg>
     <div className="panel-footer">
       BLUE ORIGIN · WPILIB NWU

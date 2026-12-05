@@ -389,7 +389,7 @@ TEST(StraightLineTest, HugeLimitsAvoidDistanceAccelOverflow) {
 // the trajectory.
 // REQ-DEV-14
 TEST(StraightLineTest, FlippedLineIsTheLineBetweenFlippedPoses) {
-  const FieldDimensions field = kField2026.field;
+  const FieldDimensions field{16.0, 8.0};  // test values, no game's field
   const Pose start = MakePose(2, 1, 0.3);
   const Pose end = MakePose(5, 3, 2.0);
   for (const AllianceFlip flip :

@@ -11,11 +11,11 @@ import {Canvas, useThree} from '@react-three/fiber';
 import * as THREE from 'three';
 import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js';
 
-import {useChassis, usePieces} from '../../data/hooks';
+import {useChassis, useManifest, usePieces} from '../../data/hooks';
 import {MAX_PIECES, pieceMatrices} from '../../data/pieces';
-import {FIELD_HEIGHT_M, FIELD_WIDTH_M} from '../field/geometry';
 import type {PanelDefinition} from '../types';
 import {FieldModelLoader, isFinitePose} from './field_model';
+import {floorOf} from './floor';
 import './pose3d.css';
 
 export type Pose3dConfig = Record<string, never>;
@@ -29,11 +29,13 @@ const viewportCamera = {
   fov: 48
 };
 
-function OrbitNavigation() {
+// The orbit turns about (targetX, targetY): the field's centre, or the
+// origin with no field.
+function OrbitNavigation({targetX, targetY}: {targetX: number; targetY: number}) {
   const {camera, gl, invalidate} = useThree();
   useEffect(() => {
     const controls = new OrbitControls(camera, gl.domElement);
-    controls.target.set(8.25, 4.1, 0);
+    controls.target.set(targetX, targetY, 0);
     controls.maxPolarAngle = Math.PI / 2 - .01;
     controls.minDistance = 2;
     controls.maxDistance = 40;
@@ -44,7 +46,7 @@ function OrbitNavigation() {
       controls.removeEventListener('change', redraw);
       controls.dispose();
     };
-  }, [camera, gl, invalidate]);
+  }, [camera, gl, invalidate, targetX, targetY]);
   return null;
 }
 
@@ -81,6 +83,9 @@ function GamePieces() {
 
 function Pose3dPanel() {
   const reading = useChassis();
+  // The floor is the session's [field] (REQ-DEV-51), or with none only a
+  // grid and the axes at the origin (floorOf).
+  const {slab, grid_m: gridM, centre} = floorOf(useManifest().manifest?.field ?? null);
   const validReading = reading && isFinitePose(reading.pose) ? reading : null;
   const [model, setModel] = useState<THREE.Group|null>(null);
   const [error, setError] = useState('');
@@ -112,16 +117,17 @@ function Pose3dPanel() {
     <div className="spatial">
       {isBrowser ?
            <Canvas camera={viewportCamera} frameloop="demand">
-             <OrbitNavigation/>
+             <OrbitNavigation targetX={centre[0]} targetY={centre[1]}/>
              <ambientLight intensity={1.5}/>
              <directionalLight position={[4, 2, 12]} intensity={2}/>
-             <mesh position={[FIELD_WIDTH_M / 2, FIELD_HEIGHT_M / 2, -.04]}>
-               <boxGeometry args={[FIELD_WIDTH_M, FIELD_HEIGHT_M, .08]}/>
+             {slab && <mesh position={[centre[0], centre[1], -.04]}>
+               <boxGeometry args={[slab.length_m, slab.width_m, .08]}/>
                <meshStandardMaterial color="#182d3c"/>
-             </mesh>
-             <gridHelper args={[18, 18, '#486676', '#29424e']}
+             </mesh>}
+             <gridHelper args={[gridM, gridM, '#486676', '#29424e']}
                          rotation={[Math.PI / 2, 0, 0]}
-                         position={[FIELD_WIDTH_M / 2, FIELD_HEIGHT_M / 2, 0]}/>
+                         position={[centre[0], centre[1], 0]}/>
+             {!slab && <axesHelper args={[1]}/>}
              {model && <primitive object={model}/>}
              <GamePieces/>
              {validReading && <group

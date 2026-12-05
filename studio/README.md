@@ -91,6 +91,20 @@ guarantees for a short activation, is in
 [`src/data/alerts.ts`](src/data/alerts.ts). The demo cycles through numbered
 matches with one alert of each level.
 
+### Field outline
+
+The Field panel, the 3D Viewport's floor and the driver dashboard's `field`
+widget draw the field at the size `robot.toml`'s `[field]` gives (`length_m`
+along x, `width_m` along y, origin at the corner; REQ-DEV-51), which reaches
+them as the session manifest's
+[`field`](../talOS/launcher/README.md#session-manifest), live from the bridge's
+`/manifest.json` and from a recording's manifest. With no `[field]` (or no
+manifest) none of them draws an outline: the Field panel and the dashboard
+widget draw a metre grid and the origin's axes, their whole view fitted to the
+poses and trails shown with a 0.5 m margin, at least 4 m on a side, and the 3D
+Viewport a 20 m metre grid around the origin with its axes and no floor slab.
+Studio holds no field size of its own.
+
 ### System view
 
 The System panel's node cards
@@ -128,8 +142,12 @@ the bridge. Light and dark follow the browser's colour scheme.
   and its `Painter` replaces only a widget whose text changed;
   [`src/drive/reload.ts`](src/drive/reload.ts) (`LayoutReloader`) re-fetches
   `/drive/layout.json` on reconnect and mid-connection session/dictionary
-  changes; [`src/drive/main.ts`](src/drive/main.ts) loads the layout and gives
-  the painter the page's elements.
+  changes, and its `loadField` reads the session's field from the bridge's
+  `/manifest.json` for the `field` widget (see [Field outline](#field-outline)),
+  where only the latest request may set it;
+  [`src/drive/main.ts`](src/drive/main.ts) loads the layout, gives the painter
+  the page's elements and calls `loadField` at load and again on each
+  reconnect and new session.
 
 What it shows (REQ-OPS-36, REQ-OPS-37, REQ-OPS-38):
 

@@ -589,7 +589,9 @@ TEST(LauncherTest, RestartSharesByteBudgetAndManifestEnospcDoesNotStopIt) {
 // failing bridge plus long-lived nodes must still end at --duration-s on the
 // supervision clock. A bridge none of whose runs came up by then never served
 // Studio, and its manifest entry says so (recorder_failed), though its restarts
-// were not yet used up. REQ-OPS-30
+// were not yet used up. Its config sets no [field], so its manifest has no
+// "field", which Studio reads as no outline. REQ-OPS-30
+// REQ-DEV-51
 TEST(LauncherTest, DurationDeadlineIsNotDelayedByFailingBridge) {
   const std::string tag = "bridge_deadline";
   const std::string out_dir = TempPath(tag + "_out");
@@ -659,6 +661,7 @@ TEST(LauncherTest, DurationDeadlineIsNotDelayedByFailingBridge) {
       manifest.substr(bridge, manifest.find("\"runs\": [", bridge) - bridge);
   EXPECT_NE(entry.find("\"recorder_failed\": true"), std::string::npos)
       << "a bridge that never came up is not marked failed: " << entry;
+  EXPECT_EQ(manifest.find("\"field\""), std::string::npos) << manifest;
 
   std::filesystem::remove_all(out_dir);
 }
@@ -1022,7 +1025,10 @@ TEST(LauncherTest, ShutdownKillsChildrenIgnoringInterrupt) {
 // supervision clock past the 3 s deadline, a whole settle interval after the
 // spawn: the deadline's pass finds the bridge up that long, so come up.
 // The manifest records the config's [robot] period_us and command_timeout_us,
-// which session_report judges the /hw/state cadence against (REQ-OPS-16).
+// which session_report judges the /hw/state cadence against (REQ-OPS-16), and
+// its [field], from which Studio draws the field's outline, in numbers that
+// read back exactly.
+// REQ-DEV-51
 TEST(LauncherTest, StableBridgeJoinsDeployedSessionUntilDeadline) {
   const std::string tag = "bridge_stable";
   const std::string out_dir = TempPath(tag + "_out");
@@ -1044,6 +1050,7 @@ TEST(LauncherTest, StableBridgeJoinsDeployedSessionUntilDeadline) {
   ASSERT_NE(pos, std::string::npos);
   toml.replace(pos, robot_period.size(),
                "period_us = 4000\ncommand_timeout_us = 120000\nsim_gateway");
+  toml.insert(0, "[field]\nlength_m = 16.5\nwidth_m = 8.25\n");
   options.config_path = TempPath(tag + "_toml") + ".toml";
   std::ofstream{options.config_path} << toml;
   options.binary_overrides["//talOS/bridge:hardware_node"] = WriteStubNode(
@@ -1096,7 +1103,9 @@ TEST(LauncherTest, StableBridgeJoinsDeployedSessionUntilDeadline) {
   const std::string manifest = ReadFile(session + "/manifest.json");
   EXPECT_NE(manifest.find("\"simulation\": false,\n"
                           "  \"period_us\": 4000,\n"
-                          "  \"command_timeout_us\": 120000,\n"),
+                          "  \"command_timeout_us\": 120000,\n"
+                          "  \"field\": {\"length_m\": 16.5, "
+                          "\"width_m\": 8.25},\n"),
             std::string::npos)
       << manifest;
   const std::size_t bridge = manifest.find("\"name\": \"studio_bridge\"");

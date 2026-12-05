@@ -1295,6 +1295,11 @@ ended (when it is written: [session segments and logs](#session-segments-and-log
   `command_timeout_us`, the bounds `session_report` judges the `/hw/state`
   cadence against ([session measurements](#session-measurements)); absent
   in a manifest written before the fields.
+- `field`: the config's `[field]`, as `{"length_m": <m>, "width_m": <m>}` in
+  the shortest decimals that read back exactly, from which Studio draws the
+  field's outline ([field outline](../../studio/README.md#field-outline));
+  absent when the config sets no `[field]` and in a manifest written before
+  the field, which Studio reads as no field.
 - `config_sha256`, `git_revision`, `git_dirty` (and, when a separate robot
   repository was stamped against a talOS git checkout, `talos_git_revision`,
   `talos_git_dirty`, omitted when empty): the bundle's config identity

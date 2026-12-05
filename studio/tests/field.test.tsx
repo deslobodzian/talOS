@@ -1,7 +1,8 @@
 // Field panel tests: the pure geometry helpers (ellipse from stds, staleness
-// fade, follow viewport, zoom), config parsing, the rendered camera layer
-// when a camera's uncertainty or heading is missing, recorded channel
-// filtering, and series window bounds.
+// fade, follow viewport, zoom), config parsing, the field's outline from the
+// session manifest's field and the grid-only view without one, the rendered
+// camera layer when a camera's uncertainty or heading is missing, recorded
+// channel filtering, and series window bounds.
 
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
@@ -11,21 +12,40 @@ import {renderToStaticMarkup} from 'react-dom/server';
 
 import type {Snapshot} from '../src/core';
 import {chassisReading} from '../src/data/freshness';
+import type {FieldSize, SessionManifest} from '../src/data/manifest';
 import {RecordedSource, type ReviewClock} from '../src/data/recorded';
 import type {FetchLike, ReviewBounds} from '../src/data/review';
 import {createStaticStudio, type Studio, StudioProvider} from '../src/data/studio';
 import type {ChannelInfo} from '../src/data/types';
 import {fieldPanel} from '../src/panels/field';
 import {
-  FIELD_HEIGHT_PX,
-  FIELD_WIDTH_PX,
   PX_PER_M,
   followViewport,
   stalenessFade,
   uncertaintyEllipse,
   wholeFieldViewport,
-  zoomViewport
+  zoomViewport,
+  type Viewport
 } from '../src/panels/field/geometry';
+import {floorOf, NO_FIELD_GRID_M} from '../src/panels/pose3d/floor';
+
+// A field no game has, so a size built into the panel cannot pass for it:
+// 500 by 250 px.
+const FIELD: FieldSize = {length_m: 10, width_m: 5};
+const FIELD_W_PX = 500, FIELD_H_PX = 250;
+
+// A session manifest carrying `field`, or none.
+const sessionWith = (field: FieldSize|null): SessionManifest => ({
+  session_id: '1', config_path: '/robot.toml', config_sha256: '', output_dir: '/s',
+  simulation: true, start_wall_ns: '0', end_wall_ns: '0', nodes: [],
+  ...(field ? {field} : {})
+});
+
+// Whether `outer` holds all of `inner`.
+const encloses = (outer: Viewport, inner: Viewport) =>
+    outer.x <= inner.x && outer.y <= inner.y &&
+    outer.x + outer.width >= inner.x + inner.width &&
+    outer.y + outer.height >= inner.y + inner.height;
 
 // --- pure geometry ----------------------------------------------------------
 
@@ -48,23 +68,79 @@ test('stalenessFade is 1 fresh, 0 at max age, clamps future skew', () => {
   assert.equal(stalenessFade('1000000000', '1500000000'), 0.5);
 });
 
-test('followViewport is a 4 m window centred on the robot, clamped', () => {
-  const vp = followViewport({x: 8, y: 4}, 4);
+// REQ-DEV-51
+test('followViewport is a 4 m window centred on the robot, clamped to the field if any', () => {
+  const vp = followViewport({x: 5, y: 2.5}, FIELD, 4);
   assert.equal(vp.width, 4 * PX_PER_M);
   assert.equal(vp.height, 4 * PX_PER_M);
   // Centre maps to the robot: midpoint of the viewport is the robot's pixel.
-  assert.equal(vp.x + vp.width / 2, 8 * PX_PER_M);
-  assert.equal(vp.y + vp.height / 2, FIELD_HEIGHT_PX - 4 * PX_PER_M);
-  // At the blue-origin corner the window is clamped inside the field.
-  const corner = followViewport({x: 0, y: 0}, 4);
+  assert.equal(vp.x + vp.width / 2, 5 * PX_PER_M);
+  assert.equal(vp.y + vp.height / 2, FIELD_H_PX - 2.5 * PX_PER_M);
+  // At the origin corner the window is clamped inside the field.
+  const corner = followViewport({x: 0, y: 0}, FIELD, 4);
   assert.ok(corner.x >= 0);
   assert.ok(corner.y >= 0);
-  assert.ok(corner.x + corner.width <= FIELD_WIDTH_PX);
-  assert.ok(corner.y + corner.height <= FIELD_HEIGHT_PX);
+  assert.ok(corner.x + corner.width <= FIELD_W_PX);
+  assert.ok(corner.y + corner.height <= FIELD_H_PX);
+  // With no field nothing bounds it: centred on the robot wherever it is,
+  // the flip about y = 0.
+  const free = followViewport({x: 30, y: -12}, null, 4);
+  assert.deepEqual([free.x + free.width / 2, free.y + free.height / 2],
+                   [30 * PX_PER_M, 12 * PX_PER_M]);
+});
+
+// REQ-DEV-51
+test('followViewport centres the window in each axis the field is smaller than it', () => {
+  const centre = (vp: {x: number; y: number; width: number; height: number}) =>
+      [vp.x + vp.width / 2, vp.y + vp.height / 2];
+  // A 2 by 2 field inside a 4 m window: centred on the field's middle,
+  // (1, 1), wherever the robot is.
+  const small: FieldSize = {length_m: 2, width_m: 2};
+  for (const robot of [{x: 0, y: 0}, {x: 2, y: 2}, {x: 0.3, y: 1.8}]) {
+    assert.deepEqual(centre(followViewport(robot, small, 4)),
+                     [1 * PX_PER_M, (2 - 1) * PX_PER_M], JSON.stringify(robot));
+  }
+  // A 10 by 3 field: x follows the robot, clamped to the field; y, narrower
+  // than the window, is centred on 1.5 m.
+  const long: FieldSize = {length_m: 10, width_m: 3};
+  assert.deepEqual(centre(followViewport({x: 5, y: 0}, long, 4)),
+                   [5 * PX_PER_M, (3 - 1.5) * PX_PER_M]);
+  assert.deepEqual(centre(followViewport({x: 0.5, y: 3}, long, 4)),
+                   [2 * PX_PER_M, (3 - 1.5) * PX_PER_M]);
+  assert.deepEqual(centre(followViewport({x: 9.9, y: 1}, long, 4)),
+                   [8 * PX_PER_M, (3 - 1.5) * PX_PER_M]);
+});
+
+// REQ-DEV-51
+test('the 3D viewport floor is the field, orbited about its middle, or with none no slab', () => {
+  assert.deepEqual(floorOf(FIELD),
+                   {slab: {length_m: 10, width_m: 5}, grid_m: 10, centre: [5, 2.5]});
+  assert.deepEqual(floorOf(null), {slab: null, grid_m: NO_FIELD_GRID_M, centre: [0, 0]});
+});
+
+// REQ-DEV-51
+test('the whole view is the field and its margin, or with none the data shown', () => {
+  const whole = wholeFieldViewport(FIELD);
+  assert.ok(encloses(whole, {x: 0, y: 0, width: FIELD_W_PX, height: FIELD_H_PX}));
+  assert.ok(whole.width < FIELD_W_PX + 100 && whole.height < FIELD_H_PX + 100,
+            `the field fills its view: ${JSON.stringify(whole)}`);
+  // No field: the box around the data, in canvas units (y flipped about 0).
+  const data = [{x: 30, y: -12}, {x: 41, y: -3}];
+  const fitted = wholeFieldViewport(null, data);
+  assert.ok(encloses(fitted, {x: 1500, y: 150, width: 550, height: 450}),
+            JSON.stringify(fitted));
+  assert.ok(fitted.width < 550 + 100 && fitted.height < 450 + 100, JSON.stringify(fitted));
+  // One pose, or none, still has a box of some metres, not a point.
+  for (const few of [[{x: 30, y: -12}], []]) {
+    const vp = wholeFieldViewport(null, few);
+    assert.ok(vp.width >= 2 * PX_PER_M && vp.height >= 2 * PX_PER_M, JSON.stringify(vp));
+    for (const p of few)
+      assert.ok(encloses(vp, {x: p.x * PX_PER_M, y: -p.y * PX_PER_M, width: 0, height: 0}));
+  }
 });
 
 test('zoomViewport scales the viewport; non-positive factors are a no-op', () => {
-  const whole = wholeFieldViewport();
+  const whole = wholeFieldViewport(FIELD);
   const zoomed = zoomViewport(whole, 2, 0, 0);
   assert.equal(zoomed.width, whole.width * 2);
   assert.equal(zoomed.height, whole.height * 2);
@@ -209,7 +285,8 @@ test('camera position survives missing uncertainty and heading without inventing
 // must point from the drawn position toward canvas(x + cos yaw, y + sin yaw).
 // A yaw sign flip, a lost y flip, a degrees/radians slip or a cos/sin swap
 // each turns it away.
-const canvas = (x: number, y: number) => [x * PX_PER_M, FIELD_HEIGHT_PX - y * PX_PER_M];
+// The tests below draw on FIELD, whose far edge (y = 5 m) is canvas y 0.
+const canvas = (x: number, y: number) => [x * PX_PER_M, FIELD_H_PX - y * PX_PER_M];
 
 // Headings on both sides of zero: the axes, just either side of zero, the
 // +/-pi wrap, and seeded values over two turns each way.
@@ -236,7 +313,7 @@ function assertNear(drawn: number[], expected: number[], what: string) {
             `${what}: drawn ${drawn}, expected ${expected}`);
 }
 
-// A robot at (3.2 m, 4.1 m) is centred at (160, 403.45 - 205) = (160, 198.45)
+// A robot at (3.2 m, 4.1 m) is centred at (160, 250 - 205) = (160, 45)
 // px; its heading arrow's tip, 30 px out along the yaw, is hand-computed for
 // +30 and -120 deg, and for every heading of `headings()` the arrow points
 // along the field's yaw mapped onto the canvas.
@@ -247,7 +324,7 @@ test('the Field panel draws the chassis at its pose, pointing along its yaw', ()
       frames: [{stream_id: 's1', sequence_id: '0', timestamp_ns: tNs, dictionary_id: 1,
                 chassis: {x: 3.2, y: 4.1, z: 0, roll: 0, pitch: 0, yaw},
                 channels: {}, units: {}, labels: {}}],
-      playback: {mode: 'PAUSED', cursor_ns: tNs}
+      playback: {mode: 'PAUSED', cursor_ns: tNs}, manifest: sessionWith(FIELD)
     }));
     const robots = [...html.matchAll(
         /transform="translate\(([^ ]+) ([^)]+)\) rotate\(([^)]+)\)">(.*?)<\/g>/g)];
@@ -260,8 +337,8 @@ test('the Field panel draws the chassis at its pose, pointing along its yaw', ()
     return {centre, tip: [centre[0] + 30 * Math.cos(a), centre[1] + 30 * Math.sin(a)]};
   };
   const cases: [number, number, number][] = [
-    [30, 160 + 25.981, 198.45 - 15],     // up and right
-    [-120, 160 - 15, 198.45 + 25.981],   // down and left
+    [30, 160 + 25.981, 45 - 15],     // up and right
+    [-120, 160 - 15, 45 + 25.981],   // down and left
   ];
   for (const [yawDeg, tipX, tipY] of cases) {
     const {tip} = drawnArrow(yawDeg * Math.PI / 180);
@@ -286,16 +363,17 @@ test('a camera observation\'s heading tick points along its yaw', () => {
       if (name.startsWith('front_right_camera/')) delete sample.channels[name];
     sample.channels['front_left_camera/state/pose/yaw_rad'] = yaw;
     const html = renderField(createStaticStudio({
-      frames: [sample], playback: {mode: 'PAUSED', cursor_ns: sample.timestamp_ns}
+      frames: [sample], playback: {mode: 'PAUSED', cursor_ns: sample.timestamp_ns},
+      manifest: sessionWith(FIELD)
     }));
     const tick = /<path d="M ([^ ]+) ([^ ]+) L ([^ ]+) ([^ "]+)"/.exec(html)!;
     const [x0, y0, x1, y1] = tick.slice(1).map(Number);
     return {from: [x0, y0], to: [x1, y1]};
   };
-  // At (2.1 m, 3.05 m): (105, 403.45 - 152.5) px, the tick 11 px long.
+  // At (2.1 m, 3.05 m): (105, 250 - 152.5) px, the tick 11 px long.
   const up = drawnTick(Math.PI / 2);
-  assertNear(up.from, [105, 250.95], 'tick start');
-  assertNear(up.to, [105, 239.95], 'tick end');
+  assertNear(up.from, [105, 97.5], 'tick start');
+  assertNear(up.to, [105, 86.5], 'tick end');
   for (const yaw of headings()) {
     const {from, to} = drawnTick(yaw);
     assertNear(from, canvas(2.1, 3.05), `yaw ${yaw} rad: tick start`);
@@ -303,6 +381,50 @@ test('a camera observation\'s heading tick points along its yaw', () => {
     const drawn = direction(from, to);
     assert.ok(Math.abs(drawn.length - 11) < 1e-9, `yaw ${yaw} rad: tick ${drawn.length} px`);
     assertNear(drawn.u, direction(from, ahead).u, `yaw ${yaw} rad: tick`);
+  }
+});
+
+// The panel's viewBox and its outline rectangle (class field-outline), if
+// drawn.
+function drawnView(html: string): {view: Viewport; outline: {width: number; height: number}|null;
+                                   grid: boolean; axes: boolean} {
+  const box = /<svg[^>]* viewBox="([^"]+)"/.exec(html);
+  assert.ok(box, 'the panel draws an svg with a viewBox');
+  const [x, y, width, height] = box[1].split(' ').map(Number);
+  const rect = /<rect class="field-outline" width="([^"]+)" height="([^"]+)"/.exec(html);
+  return {
+    view: {x, y, width, height},
+    outline: rect ? {width: Number(rect[1]), height: Number(rect[2])} : null,
+    grid: /class="field-grid"/.test(html),
+    axes: /class="field-axes"/.test(html)
+  };
+}
+
+// A chassis frame at (x, y) metres.
+const poseFrame = (x: number, y: number): Snapshot => ({
+  stream_id: 's1', sequence_id: '0', timestamp_ns: '1000000000', dictionary_id: 1,
+  chassis: {x, y, z: 0, roll: 0, pitch: 0, yaw: 0}, channels: {}, units: {}, labels: {}
+});
+
+// With the manifest's field the panel draws its outline at exactly that size
+// (10 m by 5 m, 500 by 250 px) and its whole view holds it; with no field it
+// draws no outline, the grid and the origin's axes, and its view holds the
+// chassis however far from any field's corner it is.
+// REQ-DEV-51
+test('the Field panel outlines the manifest\'s field, or with none fits the grid to the pose', () => {
+  const withField = drawnView(renderField(createStaticStudio({
+    frames: [poseFrame(3, 2)], manifest: sessionWith(FIELD)
+  })));
+  assert.deepEqual(withField.outline, {width: FIELD_W_PX, height: FIELD_H_PX});
+  assert.ok(encloses(withField.view, {x: 0, y: 0, width: FIELD_W_PX, height: FIELD_H_PX}),
+            JSON.stringify(withField.view));
+
+  for (const manifest of [sessionWith(null), null]) {
+    const far = drawnView(renderField(createStaticStudio({frames: [poseFrame(30, -12)], manifest})));
+    assert.equal(far.outline, null, 'no outline without a field');
+    assert.ok(far.grid && far.axes, 'the grid and the origin axes');
+    assert.ok(encloses(far.view, {x: 30 * PX_PER_M, y: 12 * PX_PER_M, width: 0, height: 0}),
+              `the view ${JSON.stringify(far.view)} holds the pose`);
   }
 });
 
@@ -405,6 +527,24 @@ test('recorded field panel filters absent sim/camera channels and survives minim
     assert.ok(requestedChannels.includes(`${CAM('front_camera')}/pose/x_m`));
     assert.equal(recorded.error, '');
     assert.match(html, /X 2\.000 m/);
+  } finally {
+    studio.closeRecorded();
+  }
+});
+
+// From a recording the outline is the recorded session's manifest's field
+// (the review server's copy of its manifest.json), not the live one's.
+// REQ-DEV-51
+test('a recorded session\'s Field panel outlines the field its manifest gives', () => {
+  const recorded = new RecordedSource(
+      REVIEW_SERVER, 'with-field', [], REVIEW_BOUNDS,
+      async () => new Response('not found', {status: 404}), STATIC_CLOCK, undefined, null,
+      sessionWith(FIELD));
+  const studio = createStaticStudio({manifest: sessionWith(null)});
+  studio.openRecorded(recorded);
+  try {
+    assert.deepEqual(drawnView(renderField(studio)).outline,
+                     {width: FIELD_W_PX, height: FIELD_H_PX});
   } finally {
     studio.closeRecorded();
   }

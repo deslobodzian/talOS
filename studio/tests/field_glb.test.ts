@@ -1,13 +1,9 @@
-// The 2026 field's glTF binary in the 3D viewport (REQ-DEV-42): the GLB the
-// field generator builds (talOS/simulation/mujoco/fields/rebuilt_2026),
-// loaded through the panel's own loadFieldModel, lands in the viewport's
-// Z-up field frame: origin at the blue wall's scoring-table corner, +x to
-// red, +y away from the scoring table. Expected numbers are the field's own
-// (inches, the drawings' unit), not read from the model.
+// The 3D viewport's field model (REQ-DEV-42): a self-contained glTF binary
+// (Y-up, metres) loaded through the panel's own loadFieldModel lands in the
+// viewport's Z-up field frame. The model is built here, so the test needs no
+// game's field and runs under `pnpm test` as under Bazel.
 
 import assert from 'node:assert/strict';
-import {existsSync, readFileSync} from 'node:fs';
-import {resolve} from 'node:path';
 import {test} from 'node:test';
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
@@ -25,26 +21,7 @@ import {
   MAX_FIELD_MODEL_BYTES
 } from '../src/panels/pose3d/field_model';
 
-const IN = 0.0254;
-const FIELD_LENGTH = 651.22 * IN;
-const FIELD_WIDTH = 317.69 * IN;
 const MM = 0.001;
-
-// The GLB is a Bazel output, named by FIELD_GLB (a runfiles path) in
-// //studio:field_glb_test; `pnpm test`, which has no Bazel outputs, skips
-// this file and says so.
-const GLB = process.env.FIELD_GLB;
-
-function fieldGlb(rel: string): ArrayBuffer {
-  const candidates = [
-    process.env.JS_BINARY__RUNFILES &&
-        resolve(process.env.JS_BINARY__RUNFILES, '_main', rel),
-    resolve('..', rel)
-  ].filter((p): p is string => !!p && existsSync(p));
-  assert.ok(candidates.length > 0, `no ${rel} in the runfiles`);
-  const bytes = readFileSync(candidates[0]);
-  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-}
 
 function near(actual: number, expected: number, what: string) {
   assert.ok(Math.abs(actual - expected) <= MM,
@@ -55,53 +32,6 @@ function nearBox(actual: THREE.Box3, min: number[], max: number[], what: string)
   actual.min.toArray().forEach((v, i) => near(v, min[i], `${what} min[${i}]`));
   actual.max.toArray().forEach((v, i) => near(v, max[i], `${what} max[${i}]`));
 }
-
-// REQ-DEV-42
-test('the field GLB loads into the viewport\'s field frame',
-     {skip: GLB ? false : 'FIELD_GLB unset: bazel test //studio:field_glb_test'},
-     async () => {
-  const scene = await loadFieldModel(fieldGlb(GLB ?? ''));
-  scene.updateMatrixWorld(true);
-  // The whole field: from the blue corral's back (0.05 m wall, 37.6 in
-  // corral, 0.1 m backing) to the red one's, the guardrails' 0.2 m backing,
-  // 0.1 m of floor-level structure under the carpet, up to the nets' tops
-  // (120.36 in).
-  const corral = 0.05 + 37.6 * IN + 0.1;
-  nearBox(new THREE.Box3().setFromObject(scene),
-          [-corral, -0.2, -0.1], [FIELD_LENGTH + corral, FIELD_WIDTH + 0.2,
-                                  120.36 * IN],
-          'scene');
-  // Two elements no mirror or turn maps onto themselves: the red tower's
-  // base plate (45.18 x 39.0 in at the red wall, centred 147.47 in from the
-  // far guardrail) and the blue trench's tag panel on the scoring-table side
-  // (on the hub's x, centred on the 50.34 in opening, 26.25 to 40.25 in).
-  const named = (name: string) => {
-    const object = scene.getObjectByName(name);
-    assert.ok(object, `no node ${name}`);
-    return new THREE.Box3().setFromObject(object);
-  };
-  const tower = named('red_tower_base');
-  near(tower.min.x, FIELD_LENGTH - 45.18 * IN, 'red tower base min x');
-  near(tower.max.x, FIELD_LENGTH, 'red tower base max x');
-  near((tower.min.y + tower.max.y) / 2, FIELD_WIDTH - 147.47 * IN,
-       'red tower base centre y');
-  near(tower.max.y - tower.min.y, 39.0 * IN, 'red tower base width');
-  const panel = named('blue_trench_outpost_panel');
-  near((panel.min.x + panel.max.x) / 2, 182.11 * IN, 'trench panel centre x');
-  near((panel.min.y + panel.max.y) / 2, 50.34 / 2 * IN, 'trench panel centre y');
-  near(panel.min.z, 26.25 * IN, 'trench panel bottom');
-  near(panel.max.z, 40.25 * IN, 'trench panel top');
-  // Every drawn element is a mesh with normals (a viewer lights them).
-  let meshes = 0;
-  scene.traverse(object => {
-    if (object instanceof THREE.Mesh) {
-      meshes++;
-      assert.ok(object.geometry.getAttribute('normal'), `${object.name} has no normals`);
-    }
-  });
-  assert.equal(meshes, 192);
-  disposeFieldModel(scene);
-});
 
 function makeGlb(doc: unknown, bin?: Uint8Array): ArrayBuffer {
   const rawJson = new TextEncoder().encode(JSON.stringify(doc));
@@ -159,6 +89,120 @@ function triangleGlb(multiScene = false): ArrayBuffer {
     buffers: [{byteLength: 36}]
   }, bin);
 }
+
+// Two meshes, each one triangle with every normal glTF's up (0, 1, 0). The
+// vertices are asymmetric on all three axes, so no mirror or wrong turn maps
+// the set onto itself. "tab" sits under a node translation, so the turn must
+// apply to the whole scene, node transforms included. Each vertex is listed
+// with where it must land in the field frame: FIELD_MODEL_ROTATION_X, +pi/2
+// about x, takes glTF (x, y, z) to field (x, -z, y), so glTF's up (+y)
+// becomes the field's up (+z) and glTF's +z becomes the field's -y.
+//
+// The wrong implementations this catches: a loader that forgets the turn
+// leaves "wedge" vertex 0 at (0.5, 0.25, 2) instead of (0.5, -2, 0.25); one
+// that turns the wrong way (-pi/2: field (x, z, -y)) puts it at
+// (0.5, 2, -0.25); one that turns each mesh about its own origin rather than
+// the scene's leaves "tab" vertex 0 at its unturned translation
+// (1.25, -0.5, 0.75) instead of (1.25, -0.75, -0.5).
+const TAB_TRANSLATION = [1.25, -0.5, 0.75];
+const MODEL: Array<{name: string; local: number[][]; field: number[][]}> = [
+  {
+    name: 'wedge',
+    local: [[0.5, 0.25, 2.0], [3.0, 0.75, -1.0], [1.0, 1.5, -0.25]],
+    field: [[0.5, -2.0, 0.25], [3.0, 1.0, 0.75], [1.0, 0.25, 1.5]]
+  },
+  {
+    // With TAB_TRANSLATION these are, in glTF's frame, (1.25, -0.5, 0.75),
+    // (1.75, -0.5, 0.75) and (1.25, -0.25, 0.25).
+    name: 'tab',
+    local: [[0, 0, 0], [0.5, 0, 0], [0, 0.25, -0.5]],
+    field: [[1.25, -0.75, -0.5], [1.75, -0.75, -0.5], [1.25, -0.25, -0.25]]
+  }
+];
+const GLTF_UP = [0, 1, 0];
+const FIELD_UP = [0, 0, 1];
+
+function modelGlb(): ArrayBuffer {
+  // Per mesh, two buffer views: POSITION then NORMAL, 3 x VEC3 float each.
+  const VIEW_BYTES = 36;
+  const bin = new Uint8Array(MODEL.length * 2 * VIEW_BYTES);
+  const data = new DataView(bin.buffer);
+  const accessors: unknown[] = [];
+  const bufferViews: unknown[] = [];
+  MODEL.forEach((mesh, m) => {
+    const normals = mesh.local.map(() => GLTF_UP);
+    [mesh.local, normals].forEach((vectors, k) => {
+      const index = 2 * m + k;
+      const at = index * VIEW_BYTES;
+      vectors.flat().forEach((v, i) => data.setFloat32(at + i * 4, v, true));
+      bufferViews.push({buffer: 0, byteOffset: at, byteLength: VIEW_BYTES, target: 34962});
+      const axis = (i: number) => vectors.map(p => p[i]);
+      accessors.push({
+        bufferView: index, componentType: 5126, count: 3, type: 'VEC3',
+        min: [0, 1, 2].map(i => Math.min(...axis(i))),
+        max: [0, 1, 2].map(i => Math.max(...axis(i)))
+      });
+    });
+  });
+  return makeGlb({
+    asset: {version: '2.0'},
+    scene: 0,
+    scenes: [{nodes: [0, 1]}],
+    nodes: [
+      {name: 'wedge', mesh: 0},
+      {name: 'tab', mesh: 1, translation: TAB_TRANSLATION}
+    ],
+    meshes: MODEL.map((_, m) => ({
+      primitives: [{attributes: {POSITION: 2 * m, NORMAL: 2 * m + 1}}]
+    })),
+    accessors,
+    bufferViews,
+    buffers: [{byteLength: bin.length}]
+  }, bin);
+}
+
+// REQ-DEV-42
+test('a field GLB\'s vertices land where the y-up to z-up turn puts them', async () => {
+  const scene = await loadFieldModel(modelGlb());
+  scene.updateMatrixWorld(true);
+  for (const {name, field} of MODEL) {
+    const object = scene.getObjectByName(name);
+    assert.ok(object, `no node ${name}`);
+    const meshes: THREE.Mesh[] = [];
+    object.traverse(o => {
+      if (o instanceof THREE.Mesh) meshes.push(o);
+    });
+    assert.equal(meshes.length, 1, `node ${name}'s meshes`);
+    const mesh = meshes[0];
+    const position = mesh.geometry.getAttribute('position');
+    const normal = mesh.geometry.getAttribute('normal');
+    assert.equal(position.count, field.length, `${name} vertex count`);
+    assert.ok(normal, `${name} has no normals`);
+    field.forEach((expected, v) => {
+      const p = new THREE.Vector3().fromBufferAttribute(position, v)
+                    .applyMatrix4(mesh.matrixWorld);
+      p.toArray().forEach((c, i) => near(c, expected[i], `${name} vertex ${v}[${i}]`));
+      // glTF's up is the field's up.
+      const n = new THREE.Vector3().fromBufferAttribute(normal, v)
+                    .transformDirection(mesh.matrixWorld);
+      n.toArray().forEach((c, i) => near(c, FIELD_UP[i], `${name} normal ${v}[${i}]`));
+    });
+  }
+  // The whole model's extent, from the field-frame vertices listed above.
+  nearBox(new THREE.Box3().setFromObject(scene), [0.5, -2.0, -0.5], [3.0, 1.0, 1.5],
+          'scene');
+  // Every node is drawn, and nothing else, each a mesh with normals (a viewer
+  // lights them).
+  let meshes = 0;
+  scene.traverse(object => {
+    if (object instanceof THREE.Mesh) {
+      meshes++;
+      assert.ok(object.geometry.getAttribute('normal'), `${object.name} has no normals`);
+    }
+  });
+  assert.equal(meshes, MODEL.length);
+  disposeFieldModel(scene);
+});
 
 function trackDispose(target: {dispose(): void}): () => number {
   let count = 0;

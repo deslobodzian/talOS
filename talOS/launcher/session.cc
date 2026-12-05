@@ -5,7 +5,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -337,6 +339,16 @@ namespace {
 // same name.
 std::string Key(std::string_view key) { return Quoted(key) + ": "; }
 
+// The shortest decimal that reads back as exactly `value` (std::to_chars
+// without a precision), so 16.5 is written 16.5. `value` is finite: config
+// load refuses any other [field] value.
+std::string ShortestDouble(double value) {
+  std::array<char, 32> buffer{};
+  const auto result =
+      std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+  return {buffer.data(), result.ptr};
+}
+
 }  // namespace
 
 std::string SessionManifest::ToJson() const {
@@ -359,6 +371,10 @@ std::string SessionManifest::ToJson() const {
   if (period_us) ss << "  \"period_us\": " << *period_us << ",\n";
   if (command_timeout_us) {
     ss << "  \"command_timeout_us\": " << *command_timeout_us << ",\n";
+  }
+  if (field) {
+    ss << "  \"field\": {\"length_m\": " << ShortestDouble(field->length_m)
+       << ", \"width_m\": " << ShortestDouble(field->width_m) << "},\n";
   }
   if (hardware_protocol_version) {
     ss << "  " << Key(keys::kHardwareProtocolVersion)

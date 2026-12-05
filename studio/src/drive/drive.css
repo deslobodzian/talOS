@@ -259,8 +259,9 @@ ul { list-style: none; margin: 0; padding: 0; }
  * name is its tooltip). Its state word never shrinks (flex: none, no
  * ellipsis): a flex item that may shrink takes a share of any overflow,
  * however small its factor. A column narrower than the name's floor, the
- * gaps and the word clips the word at the row's edge, unmarked; the 2026
- * layout's columns hold them (nameCharsShown in view.ts models this). */
+ * gaps and the word clips the word at the row's edge, unmarked, so a layout
+ * needs list cells whose columns hold them (nameCharsShown in
+ * view.ts models how wide that is). */
 .nodes, .checks {
   display: grid;
   column-gap: var(--drive-list-gap);
@@ -299,6 +300,8 @@ ul { list-style: none; margin: 0; padding: 0; }
 .field { flex: 1; min-height: 0; width: 100%; }
 .field .carpet { fill: var(--carpet); }
 .field .mid { stroke: var(--muted); stroke-width: 0.04; stroke-dasharray: 0.2 0.2; }
+.field .grid { fill: none; stroke: var(--muted); stroke-width: 0.02; opacity: 0.5; }
+.field .axis { fill: none; stroke: var(--muted); stroke-width: 0.06; }
 .field .robot { fill: none; stroke: var(--robot); stroke-width: 0.1; }
 .field .heading { stroke: var(--robot); stroke-width: 0.12; }
 .field .trail { fill: none; stroke: var(--series-0); stroke-width: 0.08; }

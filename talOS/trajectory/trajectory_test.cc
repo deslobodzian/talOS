@@ -340,7 +340,8 @@ TEST(TrajectoryTest, AssignReplacesOrLeavesUnchanged) {
   EXPECT_EQ(trajectory.split_count(), 1U);
 }
 
-constexpr FieldDimensions kField = kField2026.field;
+// Test values, no game's field.
+constexpr FieldDimensions kField{16.0, 8.0};
 
 void ExpectSameSample(const TrajectorySample& a, const TrajectorySample& b) {
   EXPECT_NEAR(a.t_s, b.t_s, 1e-12);
@@ -367,15 +368,15 @@ TEST(FlipTest, MapsPosesForEachSymmetry) {
   s.omega_radps = 0.25;
 
   const TrajectorySample rotated = Flip(s, AllianceFlip::kRotate, kField);
-  EXPECT_NEAR(rotated.x_m, 14.541, 1e-12);
-  EXPECT_NEAR(rotated.y_m, 7.0692, 1e-12);
+  EXPECT_NEAR(rotated.x_m, 14.0, 1e-12);
+  EXPECT_NEAR(rotated.y_m, 7.0, 1e-12);
   EXPECT_NEAR(rotated.heading_rad, kPi + kPi / 2, 1e-12);  // not wrapped
   EXPECT_EQ(rotated.vx_mps, -1.0);
   EXPECT_EQ(rotated.vy_mps, -0.5);
   EXPECT_EQ(rotated.omega_radps, 0.25);  // rotation keeps handedness
 
   const TrajectorySample mirrored = Flip(s, AllianceFlip::kMirror, kField);
-  EXPECT_NEAR(mirrored.x_m, 14.541, 1e-12);
+  EXPECT_NEAR(mirrored.x_m, 14.0, 1e-12);
   EXPECT_EQ(mirrored.y_m, 1.0);
   EXPECT_NEAR(mirrored.heading_rad, kPi / 2, 1e-12);
   EXPECT_EQ(mirrored.vx_mps, -1.0);
@@ -393,8 +394,8 @@ TEST(FlipTest, MapsPosesForEachSymmetry) {
 
   const geometry::SE2<double> pose =
       Flip(s.pose(), AllianceFlip::kRotate, kField);
-  EXPECT_NEAR(pose.translation().x(), 14.541, 1e-12);
-  EXPECT_NEAR(pose.translation().y(), 7.0692, 1e-12);
+  EXPECT_NEAR(pose.translation().x(), 14.0, 1e-12);
+  EXPECT_NEAR(pose.translation().y(), 7.0, 1e-12);
 }
 
 // Guards: flipping twice is the identity, and flipping a trajectory commutes

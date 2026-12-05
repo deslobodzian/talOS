@@ -1,7 +1,8 @@
 // Live reloading of /drive/layout.json on WebSocket reconnect or
 // mid-connection session/dictionary changes (REQ-OPS-34, REQ-OPS-36,
-// REQ-OPS-39). No DOM and no timers of its own: tests pass a fake fetcher and
-// injected timers.
+// REQ-OPS-39), and of the session's field from /manifest.json (REQ-DEV-51).
+// No DOM and no timers of its own: tests pass a fake fetcher (for the field,
+// a stubbed global fetch) and injected timers.
 //
 // Fail-closed contract:
 //   - If a reload fetch or layout validation fails, `error` holds a clear
@@ -18,7 +19,9 @@
 //     to DECODE_RETRY_MS after DECODE_RETRIES consecutive failures, and stop
 //     while disconnected or replaced (close 4000).
 
-import {DECODE_RETRIES, DECODE_RETRY_MS, type LayoutReloadReason, RECONNECT_MS} from './feed';
+import {type FieldSize, parseManifest} from '../data/manifest';
+
+import {DECODE_RETRIES, DECODE_RETRY_MS, type DriveModel, type LayoutReloadReason, RECONNECT_MS} from './feed';
 import {type Layout, layoutsEqual, parseLayout} from './layout';
 
 export type LayoutFetchResult =
@@ -194,5 +197,31 @@ export class LayoutReloader {
             }, delay);
           }
         });
+  }
+}
+
+// The session's field (robot.toml's [field], REQ-DEV-51) for the field
+// widget, from the manifest the bridge serves at /manifest.json, which the
+// Studio worker reads too. No manifest (HTTP 404: the bridge was started
+// without --manifest), no field in it or one that does not parse is no
+// field; a failed request keeps what the page had. Only the request started
+// last may set it: one from an earlier connection or session that settles
+// after a later one's is dropped.
+let fieldRequest = 0;
+export async function loadField(model: DriveModel) {
+  const request = ++fieldRequest;
+  try {
+    const response = await fetch('/manifest.json', {cache: 'no-store'});
+    let field: FieldSize|null = null;
+    if (response.ok) {
+      try {
+        field = parseManifest(await response.text()).field ?? null;
+      } catch {
+        field = null;
+      }
+    }
+    if (request === fieldRequest) model.field = field;
+  } catch {
+    // Unreachable for now: the next reconnect asks again.
   }
 }

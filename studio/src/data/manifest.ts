@@ -76,6 +76,9 @@ export type ManifestNode = {
   record_count: string;
 };
 
+// A field's floor, metres; both finite and above 0.
+export type FieldSize = {length_m: number; width_m: number};
+
 export type SessionManifest = {
   session_id: string;
   config_path: string;
@@ -85,6 +88,11 @@ export type SessionManifest = {
   git_dirty?: boolean;
   output_dir: string;
   simulation: boolean;
+  // The config's [field] (REQ-DEV-51): the field's floor in the field frame,
+  // x from 0 to length_m and y from 0 to width_m. Absent when the config sets
+  // no [field] and in manifests written before the launcher recorded it;
+  // Studio then draws no field outline.
+  field?: FieldSize;
   start_wall_ns: string;
   end_wall_ns: string;
   // Lock anomalies recorded during supervision (absent in legacy manifests).
@@ -244,6 +252,20 @@ function wallNs(source: Record<string, unknown>, key: string): number {
   return value as number;
 }
 
+// A present [field] must be an object holding two finite numbers above 0: a
+// manifest whose field is malformed is refused whole, as a present optional
+// member of any other type is.
+function parseField(value: unknown): FieldSize {
+  const source = record(value, 'field');
+  const metres = (key: string): number => {
+    const v = source[key];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0)
+      fail(`field.${key} must be a finite number above 0`);
+    return v as number;
+  };
+  return {length_m: metres('length_m'), width_m: metres('width_m')};
+}
+
 function parseRun(value: unknown, where: string): ManifestRun {
   const source = record(value, where);
   return {
@@ -339,6 +361,7 @@ export function parseManifest(raw: string): SessionManifest {
                git_dirty: flag(source, 'git_dirty')} : {}),
       output_dir: path(source, 'output_dir'),
       simulation: bool(source, 'simulation'),
+      ...('field' in source ? {field: parseField(source['field'])} : {}),
       start_wall_ns: u64Field(integers, source, 'start_wall_ns'),
       end_wall_ns: u64Field(integers, source, 'end_wall_ns'),
       ...('session_lock_lost' in source ?

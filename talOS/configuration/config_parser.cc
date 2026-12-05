@@ -156,7 +156,8 @@ void CheckTopLevelKeys(const toml::table& tbl, const std::string& where = {}) {
             where, "top-level field 'include' must be a non-empty string"));
       }
       CheckNoNulByte(*inc, PrefixWhere(where, "top-level field 'include'"));
-    } else if (key == "robot" || key == "studio" || key == "simulation") {
+    } else if (key == "robot" || key == "studio" || key == "simulation" ||
+               key == "field") {
       if (!v.is_table()) {
         throw std::invalid_argument(
             PrefixWhere(where, "[" + std::string(key) + "] must be a table"));
@@ -459,6 +460,61 @@ void CheckStartPoseOnField(const toml::table& tbl, const std::string& where) {
   };
   check("x_m", field->length_m);
   check("y_m", field->width_m);
+}
+
+constexpr std::array<std::string_view, 2> kFieldKeys = {"length_m", "width_m"};
+
+// [field] in `document`, as set in `where` (the file that sets it, or
+// "config" for a parsed table): refuses an unknown key and a missing length_m
+// or width_m or one that is not a finite number above 0 (a file that sets the
+// floor sets all of it, so a floor never mixes two files' keys), naming the
+// key and `where`. CheckTopLevelKeys has refused a [field] that is not a
+// table. Returns the floor `document` sets, if any.
+std::optional<FieldConfig> CheckField(const toml::table& document,
+                                      const std::string& where) {
+  const auto* field = document["field"].as_table();
+  if (field == nullptr) return std::nullopt;
+  const std::string table = where + ": [field] ";
+  for (auto&& [k, v] : *field) {
+    if (std::ranges::find(kFieldKeys, k.str()) == kFieldKeys.end()) {
+      throw std::invalid_argument(table + "unknown key '" +
+                                  std::string(k.str()) + "'");
+    }
+  }
+  const auto read = [&](std::string_view key) {
+    const auto value = (*field)[key].value<double>();
+    if (!value || !std::isfinite(*value) || !(*value > 0.0)) {
+      throw std::invalid_argument(
+          table + std::string(key) + " must be a finite number above 0" +
+          (field->contains(key) ? std::string()
+                                : " (a file that sets [field] sets length_m "
+                                  "and width_m)"));
+    }
+    return *value;
+  };
+  return FieldConfig{.length_m = read("length_m"), .width_m = read("width_m")};
+}
+
+// The effective [simulation.start_pose] of `tbl` (checked) against its
+// effective [field] (checked): (x_m, y_m) lies on the floor, edges included.
+// `where` names the file that set the pose.
+void CheckStartPoseOnFloor(const toml::table& tbl, const std::string& where) {
+  const auto* pose = tbl["simulation"]["start_pose"].as_table();
+  const std::optional<FieldConfig> field = CheckField(tbl, where);
+  if (pose == nullptr || !field) return;
+  const auto check = [&](const char* key, const char* extent_key,
+                         double extent_m) {
+    const double value = (*pose)[key].value<double>().value_or(0.0);
+    if (!(value >= 0.0 && value <= extent_m)) {
+      std::ostringstream message;
+      message << where << ": [simulation.start_pose] " << key << " = " << value
+              << " is off the [field] floor, which spans " << key << " 0 to "
+              << extent_m << " ([field] " << extent_key << ")";
+      throw std::invalid_argument(message.str());
+    }
+  };
+  check("x_m", "length_m", field->length_m);
+  check("y_m", "width_m", field->width_m);
 }
 
 // [simulation.mujoco] as set in `where` (the file that sets it, or "config"
@@ -2245,6 +2301,10 @@ RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
     }
   }
 
+  // ResolveRobotConfig has checked each file's [field], naming the file; a
+  // parsed table's is checked here.
+  result.field = CheckField(root, "config");
+
   if (root.contains("simulation")) {
     const auto* sim = root["simulation"].as_table();
     if (sim == nullptr) {
@@ -2447,6 +2507,7 @@ RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
     // parsed table's is checked here.
     if (CheckSimulationStartPose(root, "config")) {
       CheckStartPoseOnField(root, "config");
+      CheckStartPoseOnFloor(root, "config");
       const auto& pose = *(*sim)["start_pose"].as_table();
       s.start_pose = SimulationStartPose{
           .x_m = pose["x_m"].value<double>().value_or(0.0),
@@ -2623,6 +2684,9 @@ toml::table ResolveRobotConfig(const std::string& path,
   // [simulation.start_pose]: this file's whole pose wins over its include's.
   std::string start_pose_source =
       CheckSimulationStartPose(tbl, path) ? path : std::string();
+  // [field]: this file's whole floor wins over its include's; each file's is
+  // checked here, naming it.
+  CheckField(tbl, path);
   if (auto* manifest = tbl["subsystems"].as_array()) {
     NormalizeManifestPaths(*manifest, path);
   }
@@ -2643,6 +2707,7 @@ toml::table ResolveRobotConfig(const std::string& path,
     if (CheckSimulationStartPose(base, inc_file) && start_pose_source.empty()) {
       start_pose_source = inc_file;
     }
+    CheckField(base, inc_file);
     if (mujoco_sources.table.empty()) mujoco_sources.table = base_mujoco.table;
     if (mujoco_sources.robot_model.empty()) {
       mujoco_sources.robot_model = base_mujoco.robot_model;
@@ -2730,7 +2795,10 @@ toml::table ResolveRobotConfig(const std::string& path,
     RequireStudioDashboard(dashboard_source, dashboard);
   }
   RequireSimulationMujoco(tbl, mujoco_sources, data);
-  if (!start_pose_source.empty()) CheckStartPoseOnField(tbl, start_pose_source);
+  if (!start_pose_source.empty()) {
+    CheckStartPoseOnField(tbl, start_pose_source);
+    CheckStartPoseOnFloor(tbl, start_pose_source);
+  }
   if (auto* subs = tbl["subsystems"].as_table()) {
     for (const auto& [subsystem, entries] : table_sources) {
       if (const auto* sub = (*subs)[subsystem].as_table()) {

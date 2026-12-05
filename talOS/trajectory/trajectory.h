@@ -57,23 +57,12 @@ struct FieldDimensions {
 
 enum class AllianceFlip {
   // 180-degree rotation about the field centre (a rotationally symmetric
-  // field, such as 2026's): (x, y, heading) -> (L - x, W - y, heading + pi).
+  // field): (x, y, heading) -> (L - x, W - y, heading + pi).
   kRotate,
   // Mirror across the centre line x = L / 2 (a mirror-symmetric field):
   // (x, y, heading) -> (L - x, y, pi - heading).
   kMirror,
 };
-
-// A game's field and the flip its symmetry needs; pass `field` and `flip`
-// to flipped(). Symmetry by year: 2022 rotate, 2023 and 2024 mirror, 2025
-// and 2026 rotate.
-struct FieldPreset {
-  FieldDimensions field;
-  AllianceFlip flip;
-};
-inline constexpr FieldPreset kField2025{{17.548, 8.052}, AllianceFlip::kRotate};
-inline constexpr FieldPreset kField2026{{16.541, 8.0692},
-                                        AllianceFlip::kRotate};
 
 // The flipped state, accelerations and velocities included. Heading is not
 // wrapped. Applying a flip twice returns the original (rotate: heading plus

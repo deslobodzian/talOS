@@ -1383,6 +1383,12 @@ int Launcher::RunSession(StopSignals& stop_signals) {
   // What session_report judges the /hw/state cadence and gaps against.
   manifest.period_us = robot_config.hardware.period_us;
   manifest.command_timeout_us = robot_config.hardware.command_timeout_us;
+  // Studio draws the field's outline from it (REQ-DEV-51).
+  if (robot_config.field) {
+    manifest.field =
+        SessionManifest::Field{.length_m = robot_config.field->length_m,
+                               .width_m = robot_config.field->width_m};
+  }
   manifest.declared_topics = declared_topics;
   manifest.studio_bridge_left_out = studio_bridge_left_out;
   manifest.start_wall_ns = WallClockNanos();

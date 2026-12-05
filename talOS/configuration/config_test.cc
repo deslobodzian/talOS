@@ -1739,6 +1739,134 @@ TEST_F(ManifestTest, SimulationStartPoseRefusalsNameTheKeyAndFile) {
   }
 }
 
+// [field]: unset when no file sets it; a file's whole floor, integers read as
+// metres, over its include's; an include's when the file sets none; in the
+// single-file form too. A start pose on the floor's edges loads.
+// REQ-DEV-51
+TEST_F(ManifestTest, FieldParsesTheFileThatSetsIt) {
+  struct Case {
+    const char* what;
+    std::string robot;  // robot.toml before its subsystem
+    const char* base;   // base.toml, which robot.toml includes when set
+    std::optional<FieldConfig> field;
+  };
+  const std::string pose = "[simulation.start_pose]\n";
+  const std::vector<Case> cases = {
+      {"unset", "", nullptr, std::nullopt},
+      {"set", "[field]\nlength_m = 16.54\nwidth_m = 8.07\n", nullptr,
+       FieldConfig{16.54, 8.07}},
+      {"integers, just above 0", "[field]\nlength_m = 18\nwidth_m = 1e-9\n",
+       nullptr, FieldConfig{18.0, 1e-9}},
+      {"over the include's",
+       "include = \"base.toml\"\n[field]\nlength_m = 10.0\nwidth_m = 5.0\n",
+       "[field]\nlength_m = 20.0\nwidth_m = 9.0\n", FieldConfig{10.0, 5.0}},
+      {"the include's", "include = \"base.toml\"\n",
+       "[field]\nlength_m = 20.0\nwidth_m = 9.0\n", FieldConfig{20.0, 9.0}},
+      {"a pose on the far corner",
+       "[field]\nlength_m = 10.0\nwidth_m = 5.0\n" + pose +
+           "x_m = 10.0\ny_m = 5.0\nyaw_rad = 0.0\n",
+       nullptr, FieldConfig{10.0, 5.0}},
+      {"a pose on the origin",
+       "[field]\nlength_m = 10.0\nwidth_m = 5.0\n" + pose +
+           "x_m = 0.0\ny_m = 0.0\nyaw_rad = 0.0\n",
+       nullptr, FieldConfig{10.0, 5.0}},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.what);
+    Write("robot.toml", c.robot + std::string(kMotor));
+    if (c.base != nullptr) Write("base.toml", c.base);
+    EXPECT_EQ(ParseRobotConfig(Robot()).field, c.field);
+  }
+  EXPECT_EQ(Parse("[field]\nlength_m = 10.0\nwidth_m = 5.0\n").field,
+            (FieldConfig{10.0, 5.0}));
+}
+
+// Each refusal of [field] names the key and the file that set it: not a
+// table, a missing or unknown key, a value that is not a finite number above
+// 0; and a start pose off its floor, naming the pose's file, the key, its
+// value and the bound ("config" for a parsed string).
+// REQ-DEV-51
+TEST_F(ManifestTest, FieldRefusalsNameTheKeyAndFile) {
+  const std::string field = "[field]\nlength_m = 10.0\nwidth_m = 5.0\n";
+  const std::string pose = "[simulation.start_pose]\n";
+  struct Case {
+    std::string robot;  // robot.toml before its subsystem
+    const char* base;   // base.toml, which robot.toml includes when set
+    std::vector<const char*> parts;
+  };
+  const std::vector<Case> cases = {
+      {"field = 16.5\n", nullptr, {"[field]", "table", "robot.toml"}},
+      {"[field]\nlength_m = 10.0\n", nullptr, {"width_m", "robot.toml"}},
+      {"[field]\nwidth_m = 5.0\n", nullptr, {"length_m", "robot.toml"}},
+      {field + "height_m = 1.0\n", nullptr, {"'height_m'", "robot.toml"}},
+      {"[field]\nlength_m = \"10\"\nwidth_m = 5.0\n",
+       nullptr,
+       {"length_m", "robot.toml"}},
+      {"[field]\nlength_m = 10.0\nwidth_m = nan\n",
+       nullptr,
+       {"width_m", "finite", "robot.toml"}},
+      {"[field]\nlength_m = inf\nwidth_m = 5.0\n",
+       nullptr,
+       {"length_m", "finite", "robot.toml"}},
+      {"[field]\nlength_m = 0.0\nwidth_m = 5.0\n",
+       nullptr,
+       {"length_m", "above 0", "robot.toml"}},
+      {"[field]\nlength_m = 10.0\nwidth_m = -1\n",
+       nullptr,
+       {"width_m", "above 0", "robot.toml"}},
+      {"include = \"base.toml\"\n",
+       "[field]\nlength_m = 10.0\nwidth_m = 0\n",
+       {"width_m", "base.toml"}},
+      // Off the floor, just past either axis's edges.
+      {field + pose + "x_m = -0.01\ny_m = 1.0\nyaw_rad = 0.0\n",
+       nullptr,
+       {"x_m", "-0.01", "[field]", "10", "robot.toml"}},
+      {field + pose + "x_m = 10.01\ny_m = 1.0\nyaw_rad = 0.0\n",
+       nullptr,
+       {"x_m", "10.01", "[field]", "10", "robot.toml"}},
+      {field + pose + "x_m = 1.0\ny_m = 5.01\nyaw_rad = 0.0\n",
+       nullptr,
+       {"y_m", "5.01", "[field]", "5", "robot.toml"}},
+      // The include's field and robot.toml's pose: the pose's file.
+      {"include = \"base.toml\"\n" + pose + "x_m = 1.0\ny_m = 6.0\n" +
+           "yaw_rad = 0.0\n",
+       "[field]\nlength_m = 10.0\nwidth_m = 5.0\n",
+       {"y_m", "[field]", "robot.toml"}},
+      // The include's pose and robot.toml's field: the include.
+      {"include = \"base.toml\"\n" + field,
+       "[simulation.start_pose]\nx_m = 11.0\ny_m = 1.0\nyaw_rad = 0.0\n",
+       {"x_m", "[field]", "base.toml"}},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.robot);
+    Write("robot.toml", c.robot + std::string(kMotor));
+    if (c.base != nullptr) Write("base.toml", c.base);
+    try {
+      ParseRobotConfig(Robot());
+      ADD_FAILURE() << "accepted";
+    } catch (const std::invalid_argument& error) {
+      const std::string what = error.what();
+      for (const char* part : c.parts) {
+        EXPECT_NE(what.find(part), std::string::npos) << what;
+      }
+    }
+  }
+  // A parsed string names "config", and its pose check runs too.
+  for (const std::string& body :
+       {std::string("[field]\nlength_m = 10.0\n"),
+        field + pose + "x_m = 1.0\ny_m = 5.5\nyaw_rad = 0.0\n"}) {
+    SCOPED_TRACE(body);
+    try {
+      Parse(body);
+      ADD_FAILURE() << "accepted";
+    } catch (const std::invalid_argument& error) {
+      EXPECT_NE(std::string_view(error.what()).find("config: "),
+                std::string_view::npos)
+          << error.what();
+    }
+  }
+}
+
 TEST_F(ManifestTest, MergesSubsystemFilesAndKeepsTopLevelTables) {
   Write("robot.toml", R"(
 [robot]

@@ -9,15 +9,19 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 
-import {FIELD_HEIGHT_M} from '../src/panels/field/geometry';
+import type {FieldSize} from '../src/data/manifest';
 import {AlertLevel, ChannelKind, type ChannelSpec, dictionaryId, encodeDictionaryPages, encodeValuePages, rawFromDouble} from '../src/encode';
 import {CONNECTING_GRACE_MS, DEAD_AFTER_MS, DECODE_RETRY_MS, DriveModel, type DriveSocket, type Link, RECONNECT_MS, RENDER_MS, REPLACED_CODE, SILENCE_MS, STALE_MS} from '../src/drive/feed';
 import {type CheckItem, type Layout, layoutsEqual, parseLayout, trackedChannels} from '../src/drive/layout';
-import {fetchAndParseLayout, type LayoutFetchResult, LayoutReloader} from '../src/drive/reload';
+import {fetchAndParseLayout, type LayoutFetchResult, LayoutReloader, loadField} from '../src/drive/reload';
 import {checkPasses, DrawSchedule, esc, GLYPH_PX, gridStyle, listColumns, listRowsFit, METRICS, nameCharsShown, NODE_STATE, outOfView, outOfViewText, Painter, renderDashboard, renderGridWidgets, renderStatus, renderWidget, STALE_DRAW_LAG_MS, type Surface, type Timers} from '../src/drive/view';
 
 const LAYOUT = parseLayout(JSON.parse(
     readFileSync(new URL('./drive_layout_2026.json', import.meta.url), 'utf8')));
+
+// The session's field for the field widget: one no game has, so a size built
+// into the widget cannot pass for it.
+const FIELD: FieldSize = {length_m: 10, width_m: 5};
 
 const LINK_LOST = 'hw/status/alert_error_link_lost';
 const PROTOCOL_MISMATCH = 'hw/status/alert_error_protocol_mismatch';
@@ -189,7 +193,8 @@ test('renders every widget of the 2026 layout in its cell', () => {
   assert.match(widgetHtml(html, 'At speed'), /flag bad">NO/);
   assert.match(widgetHtml(html, 'Shooter beam'), /flag good">YES/);
   assert.match(widgetHtml(html, 'Intake inhibit'), /SHOOTER_FULL/);
-  assert.match(widgetHtml(html, 'Field'), /translate\(3\.200 3\.969\)/);
+  // No session field: y flips about 0.
+  assert.match(widgetHtml(html, 'Field'), /translate\(3\.200 -4\.100\)/);
   // Battery 12.61 >= 12.5 passes; commissioned is false and fails.
   const checks = widgetHtml(html, 'Pre-match');
   assert.equal(checks.match(/tag-good">OK/g)?.length, 5, checks);
@@ -1455,6 +1460,34 @@ const okJson = (value: unknown): LayoutFetchResult => ({
   ok: true, status: 200, json: async () => value
 });
 
+// REQ-DEV-51: the dashboard reads the field again on each reconnect or new
+// session; a /manifest.json response from an earlier request that settles
+// after a later one's must not overwrite the later session's field.
+test('a stale manifest response never overwrites a newer session field', async () => {
+  const manifestWith = (field: FieldSize) => JSON.stringify({
+    session_id: 1, config_path: '/robot.toml', config_sha256: 'abc',
+    output_dir: '/tmp/session', simulation: true, field,
+    start_wall_ns: 0, end_wall_ns: 0, nodes: []
+  });
+  const pending: ((response: Response) => void)[] = [];
+  const saved = globalThis.fetch;
+  globalThis.fetch = (() => new Promise<Response>(resolve => pending.push(resolve))) as typeof fetch;
+  try {
+    const model = {field: null as FieldSize|null};
+    const older = loadField(model as unknown as DriveModel);
+    const newer = loadField(model as unknown as DriveModel);
+    assert.equal(pending.length, 2);
+    pending[1](new Response(manifestWith(FIELD)));
+    await newer;
+    assert.deepEqual(model.field, FIELD);
+    pending[0](new Response(manifestWith({length_m: 3, width_m: 2})));
+    await older;
+    assert.deepEqual(model.field, FIELD, 'the older request overwrote the newer field');
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
 // REQ-OPS-34, REQ-OPS-36, REQ-OPS-37, REQ-OPS-39: after a bridge restart with
 // an edited dashboard layout (or transitioning out of refusal mode), /drive
 // re-fetches /drive/layout.json on WebSocket reconnect, updates the title,
@@ -2101,11 +2134,12 @@ test('fieldWidget aligns trail coordinates by matching timestamp after layout re
   assert.equal(model.history(xCh).length, 7);
   assert.equal(model.history(yCh).length, 3);
 
+  model.field = FIELD;
   const html = renderWidget(fieldW, model, now);
   const match = html.match(/<polyline class="trail" points="([^"]+)"\/>/);
   assert.ok(match, `expected trail polyline in ${html}`);
   const expected = [5, 6, 7]
-      .map(v => `${v.toFixed(2)},${(FIELD_HEIGHT_M - v).toFixed(2)}`)
+      .map(v => `${v.toFixed(2)},${(FIELD.width_m - v).toFixed(2)}`)
       .join(' ');
   assert.equal(match[1], expected,
                `trail paired misaligned indices instead of matching timestamps: ${match[1]}`);
@@ -2324,9 +2358,9 @@ test('checkPasses: each condition on both sides of its bound and at it', () => {
 // so SVG's rotate, clockwise on screen, takes minus the yaw in degrees.
 test('the field widget draws the robot heading along its yaw, for either alliance', () => {
   const poses = [
-    {x: 3.2, y: 4.1, yaw: Math.PI / 6, transform: 'translate(3.200 3.969) rotate(-30.0)'},
-    {x: 12.5, y: 1.7, yaw: -2 * Math.PI / 3,
-     transform: 'translate(12.500 6.369) rotate(120.0)'},
+    {x: 3.2, y: 4.1, yaw: Math.PI / 6, transform: 'translate(3.200 0.900) rotate(-30.0)'},
+    {x: 8.5, y: 1.7, yaw: -2 * Math.PI / 3,
+     transform: 'translate(8.500 3.300) rotate(120.0)'},
   ];
   for (const pose of poses) {
     for (const alliance of [1, 2]) {  // red, blue
@@ -2334,6 +2368,7 @@ test('the field widget draws the robot heading along its yaw, for either allianc
         'pose_estimator/state/pose/x_m': pose.x, 'pose_estimator/state/pose/y_m': pose.y,
         'pose_estimator/state/pose/yaw_rad': pose.yaw, [DS('alliance')]: alliance
       });
+      h.model.field = FIELD;
       const html = renderWidget(widgetOf('field'), h.model, h.clock.now);
       const what = `pose ${JSON.stringify(pose)}, alliance ${alliance}`;
       const m = html.match(/<g transform="(translate\(([-\d.]+) ([-\d.]+)\) rotate\(([-\d.]+)\))">/);
@@ -2341,10 +2376,51 @@ test('the field widget draws the robot heading along its yaw, for either allianc
       assert.equal(m[1], pose.transform, what);
       assert.match(html, /<path class="heading" d="M0 0 L0.6 0"\/>/);
       const [tx, ty, rad] = [Number(m[2]), Number(m[3]), Number(m[4]) * Math.PI / 180];
-      const tip = {x: tx + 0.6 * Math.cos(rad), y: FIELD_HEIGHT_M - (ty + 0.6 * Math.sin(rad))};
+      const tip = {x: tx + 0.6 * Math.cos(rad), y: FIELD.width_m - (ty + 0.6 * Math.sin(rad))};
       assert.ok(Math.abs(tip.x - (pose.x + 0.6 * Math.cos(pose.yaw))) < 0.002 &&
                     Math.abs(tip.y - (pose.y + 0.6 * Math.sin(pose.yaw))) < 0.002,
                 `${what}: heading tip drawn at field (${tip.x}, ${tip.y})`);
     }
   }
+});
+
+// The field widget's viewBox, its carpet (the field's outline) if drawn, and
+// whether it drew the grid and the origin's axes.
+function fieldDrawn(html: string) {
+  const box = html.match(/<svg class="field" viewBox="([^"]+)"/);
+  assert.ok(box, `no field svg in ${html}`);
+  const [x, y, width, height] = box[1].split(' ').map(Number);
+  const carpet = html.match(/<rect class="carpet" x="0" y="0" width="([^"]+)" height="([^"]+)"\/>/);
+  return {
+    view: {x, y, width, height},
+    carpet: carpet ? {width: Number(carpet[1]), height: Number(carpet[2])} : null,
+    grid: html.includes('class="grid"'),
+    axes: html.includes('class="axis"')
+  };
+}
+
+// The field widget outlines the session's field at exactly its size (10 m by
+// 5 m, no game's) and its view is that field; with no field it draws no
+// outline, a grid and the origin's axes, and its view holds the robot and its
+// trail however far from any field's corner they are.
+// REQ-DEV-51
+test('the field widget outlines the session\'s field, or with none fits the grid to the pose', () => {
+  const X = 'pose_estimator/state/pose/x_m', Y = 'pose_estimator/state/pose/y_m';
+  const h = connectWith({[X]: 3, [Y]: 2});
+  h.model.field = FIELD;
+  const outlined = fieldDrawn(renderWidget(widgetOf('field'), h.model, h.clock.now));
+  assert.deepEqual(outlined.carpet, {width: 10, height: 5});
+  assert.deepEqual(outlined.view, {x: 0, y: 0, width: 10, height: 5});
+
+  // The trail runs from (30, -12) to (41, -3): SVG (30, 12) to (41, 3).
+  const far = connectWith({[X]: 30, [Y]: -12});
+  far.at(50);
+  far.socket().send(...update(2, {[X]: 41, [Y]: -3}, false));
+  const bare = fieldDrawn(renderWidget(widgetOf('field'), far.model, far.clock.now));
+  assert.equal(bare.carpet, null, 'no outline without a field');
+  assert.ok(bare.grid && bare.axes, 'the grid and the origin axes');
+  const {x, y, width, height} = bare.view;
+  for (const [px, py] of [[30, 12], [41, 3]])
+    assert.ok(x <= px && px <= x + width && y <= py && py <= y + height,
+              `the view ${bare.view} holds (${px}, ${py})`);
 });

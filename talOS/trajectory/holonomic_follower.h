@@ -37,7 +37,7 @@ struct FollowerConfig {
 };
 
 // Planar chassis velocity with the fields of a robot's chassis target
-// message (the 2026 drivetrain::ChassisTarget), so `as<M>()` builds one
+// message (a drivetrain's ChassisTarget, for one), so `as<M>()` builds one
 // without this library depending on the robot.
 struct ChassisSpeeds {
   double vx_mps = 0;

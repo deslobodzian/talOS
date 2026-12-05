@@ -74,6 +74,7 @@
 
 import {type Snapshot, splitPages, TelemetryDecoder} from '../core';
 import {AlertTracker} from '../data/alerts';
+import type {FieldSize} from '../data/manifest';
 
 export const RECONNECT_MS = 1000;
 export const STALE_MS = 300;
@@ -199,6 +200,11 @@ export class DriveModel {
   // values (stale) rather than nothing.
   latest: Snapshot|null = null;
   summary: DriveSummary|null = null;
+  // The session manifest's field (robot.toml's [field], REQ-DEV-51), which
+  // the page reads from the bridge's /manifest.json; null when the config
+  // sets none or the bridge serves no manifest, and the field widget then
+  // draws no outline.
+  field: FieldSize|null = null;
   readonly alerts = new AlertTracker();
   readonly counters: Counters =
       {connects: 0, malformed_binary: 0, malformed_text: 0, ignored_text: 0};
