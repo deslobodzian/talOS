@@ -9,9 +9,12 @@
 # PATH is the robot repository's git checkout, whose committed MODULE.bazel
 # has a `bazel_dep(name = "talos")` (otherwise the check refuses it, exit
 # 2: nothing there would read this checkout). Its committed tree (`git
-# archive HEAD`, which holds no submodule content) is copied to
-# ${TMPDIR:-/tmp}/talos-robot-check-<uid>; PATH itself is only read, never
-# built in or written to (its git commands take no optional locks, so not
+# archive HEAD`, plus each committed non-`talos` submodule archived
+# recursively at its committed gitlink SHA; top-level `talos` is skipped
+# because `--override_module=talos=<this checkout>` supplies it, and an
+# uninitialized or missing committed non-`talos` submodule fails closed) is
+# copied to ${TMPDIR:-/tmp}/talos-robot-check-<uid>; PATH itself is only read,
+# never built in or written to (its git commands take no optional locks, so not
 # even its index is refreshed). Uncommitted changes there are not checked
 # (one line says so). In the copy it runs
 #
@@ -130,6 +133,118 @@ rm -f "$copy".*.log
 mkdir -p "$copy" || die "cannot make $copy"
 git --no-optional-locks -C "$source_repo" archive --format=tar HEAD | tar -xf - -C "$copy" ||
   die "cannot copy $source_repo's HEAD to $copy"
+# Archive committed non-`talos` submodules recursively at their committed
+# gitlink SHAs so dependent repositories with extra submodules (e.g. a vision
+# submodule and its nested third-party submodules) build without reading
+# uncommitted edits or modifying $source_repo. Top-level `talos` is skipped
+# because `--override_module=talos=$talos` supplies this checkout.
+"$python" - "$source_repo" "$copy" <<'PY' || exit $?
+import os
+import subprocess
+import sys
+import tempfile
+
+source_root, copy_root = sys.argv[1], sys.argv[2]
+real_copy_root = os.path.realpath(copy_root)
+
+
+def fail(msg):
+    print(f"robot-check: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def archive_submodules(src_repo, rev, rel_prefix):
+    res = subprocess.run(
+        ["git", "--no-optional-locks", "-C", src_repo, "ls-tree", "-r", "-z", rev],
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", "replace").strip()
+        fail(f"cannot inspect submodules of {src_repo} at {rev}: {err}")
+    for entry in res.stdout.split(b"\0"):
+        if not entry:
+            continue
+        meta, sep, raw_path = entry.partition(b"\t")
+        if not sep:
+            continue
+        parts = meta.split()
+        if len(parts) < 3 or parts[0] != b"160000":
+            continue
+        sha = parts[2].decode("ascii")
+        sub_rel = os.fsdecode(raw_path)
+        full_rel = os.path.join(rel_prefix, sub_rel) if rel_prefix else sub_rel
+        if not rel_prefix and sub_rel == "talos":
+            continue
+        sub_src = os.path.join(src_repo, sub_rel)
+        if (os.path.islink(sub_src) or not os.path.isdir(sub_src)
+                or not os.path.exists(os.path.join(sub_src, ".git"))):
+            fail(
+                f"committed submodule '{full_rel}' (commit {sha[:12]}) is not "
+                f"initialized in {source_root} "
+                f"(run git submodule update --init --recursive)"
+            )
+        top = subprocess.run(
+            ["git", "--no-optional-locks", "-C", sub_src,
+             "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if (top.returncode != 0
+                or os.path.realpath(top.stdout.strip()) != os.path.realpath(sub_src)):
+            fail(
+                f"committed submodule '{full_rel}' (commit {sha[:12]}) is not "
+                f"a valid git checkout in {source_root} "
+                f"(run git submodule update --init --recursive)"
+            )
+        has_commit = subprocess.run(
+            ["git", "--no-optional-locks", "-C", sub_src,
+             "cat-file", "-e", f"{sha}^{{commit}}"],
+            capture_output=True,
+            check=False,
+        )
+        if has_commit.returncode != 0:
+            fail(
+                f"committed submodule '{full_rel}' is missing commit {sha[:12]} "
+                f"in {sub_src} (run git submodule update --init --recursive)"
+            )
+        sub_dst = os.path.join(copy_root, full_rel)
+        cur = copy_root
+        for part in full_rel.split("/"):
+            cur = os.path.join(cur, part)
+            if os.path.islink(cur):
+                fail(f"refusing symlinked submodule destination: {full_rel}")
+        os.makedirs(sub_dst, exist_ok=True)
+        real_sub_dst = os.path.realpath(sub_dst)
+        if (real_sub_dst == real_copy_root
+                or os.path.commonpath([real_copy_root, real_sub_dst]) != real_copy_root):
+            fail(f"refusing submodule destination outside copy root: {full_rel}")
+        with tempfile.TemporaryFile() as arch_err_file:
+            arch = subprocess.Popen(
+                ["git", "--no-optional-locks", "-C", sub_src,
+                 "archive", "--format=tar", sha],
+                stdout=subprocess.PIPE,
+                stderr=arch_err_file,
+            )
+            untar = subprocess.Popen(
+                ["tar", "-xf", "-", "-C", sub_dst],
+                stdin=arch.stdout,
+                stderr=subprocess.PIPE,
+            )
+            arch.stdout.close()
+            _, untar_err = untar.communicate()
+            arch.wait()
+            if arch.returncode != 0 or untar.returncode != 0:
+                arch_err_file.seek(0)
+                arch_err = arch_err_file.read()
+                detail = (arch_err or untar_err).decode("utf-8", "replace").strip()
+                fail(f"cannot archive submodule '{full_rel}' at {sha[:12]}: {detail}")
+        archive_submodules(sub_src, sha, full_rel)
+
+
+archive_submodules(source_root, "HEAD", "")
+PY
 # Its talos.bazelrc import and status script, this checkout's.
 for from in talos ../talos; do
   point_rc_at_talos "$copy/.bazelrc" "$from" "$talos"

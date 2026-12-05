@@ -62,6 +62,11 @@ class CheckRobotRepositoryTest(unittest.TestCase):
             f'echo "$PWD|$*" >> {shlex.quote(self.log)}\n'
             # The flags Bazel would read there.
             f"[ -f .bazelrc ] && cp .bazelrc {shlex.quote(self.tmp)}/seen_rc\n"
+            'if [ -n "${STUB_SNAPSHOT:-}" ] && [ "$1" = "build" ]; then\n'
+            '  find . -maxdepth 8 -type f | sort | while IFS= read -r p; do\n'
+            '    printf "%s=%s\\n" "$p" "$(head -n 1 "$p")"\n'
+            '  done > "$STUB_SNAPSHOT"\n'
+            'fi\n'
             "touch bazel-out MODULE.bazel.lock\n"
             # A failing test: its log, as --test_output=errors prints it,
             # then Bazel's result line.
@@ -318,6 +323,133 @@ class CheckRobotRepositoryTest(unittest.TestCase):
         self.assertTrue(os.path.exists(marker),
                         "concurrent holder's live lock was removed")
         self.assertFalse(os.path.exists(lock + ".retake"))
+
+    def _init_sub_repo(self, path, files):
+        os.makedirs(path, exist_ok=True)
+        git(path, "init", "-q")
+        for rel, text in files.items():
+            put(os.path.join(path, rel), text)
+        git(path, "add", ".")
+        git(path, "-c", "user.name=t", "-c", "user.email=t@t",
+            "commit", "-q", "-m", "init")
+
+    # REQ-DEV-32: non-talos committed submodules (including nested ones) are
+    # archived at their committed gitlink SHAs into the build copy, while
+    # top-level talos/ is skipped (supplied by --override_module) and the
+    # source repository is never modified.
+    def test_archives_nested_non_talos_submodules_at_committed_sha_and_skips_talos(self):
+        # 3-level nested submodule tree: robot -> vision -> third_party/gpu-apriltags -> third_party/apriltag
+        apriltag_origin = os.path.join(self.tmp, "apriltag_origin")
+        self._init_sub_repo(apriltag_origin, {"tag.h": "committed-v1"})
+
+        gpu_origin = os.path.join(self.tmp, "gpu_origin")
+        self._init_sub_repo(gpu_origin, {"gpu.h": "gpu-v1"})
+        git(gpu_origin, "-c", "protocol.file.allow=always",
+            "submodule", "add", "-q", apriltag_origin, "third_party/apriltag")
+        git(gpu_origin, "-c", "user.name=t", "-c", "user.email=t@t",
+            "commit", "-q", "-m", "add apriltag")
+
+        vision_origin = os.path.join(self.tmp, "vision_origin")
+        self._init_sub_repo(vision_origin, {"vision.h": "vision-v1"})
+        git(vision_origin, "-c", "protocol.file.allow=always",
+            "submodule", "add", "-q", gpu_origin, "third_party/gpu-apriltags")
+        git(vision_origin, "-c", "user.name=t", "-c", "user.email=t@t",
+            "commit", "-q", "-m", "add gpu-apriltags")
+
+        talos_origin = os.path.join(self.tmp, "talos_origin")
+        self._init_sub_repo(talos_origin, {"sentinel.txt": "from-submodule"})
+
+        git(self.robot, "-c", "protocol.file.allow=always",
+            "submodule", "add", "-q", talos_origin, "talos")
+        git(self.robot, "-c", "protocol.file.allow=always",
+            "submodule", "add", "-q", vision_origin, "vision")
+        git(self.robot, "-c", "protocol.file.allow=always",
+            "submodule", "update", "--init", "--recursive", "-q")
+        git(self.robot, "-c", "user.name=t", "-c", "user.email=t@t",
+            "commit", "-q", "-m", "add talos and vision submodules")
+
+        # Advance the deepest nested submodule in the working tree to an
+        # unpinned commit and dirty vision.h; the copy must still receive the
+        # committed gitlink SHAs only.
+        nested_dir = os.path.join(
+            self.robot, "vision", "third_party", "gpu-apriltags",
+            "third_party", "apriltag")
+        put(os.path.join(nested_dir, "tag.h"), "unpinned-v2")
+        git(nested_dir, "-c", "user.name=t", "-c", "user.email=t@t",
+            "commit", "-q", "-am", "unpinned commit")
+        put(os.path.join(self.robot, "vision", "vision.h"), "dirty-vision")
+
+        # Deinitialize top-level talos/: skipping it must work even when
+        # uninitialized because --override_module supplies talOS.
+        git(self.robot, "submodule", "deinit", "-f", "-q", "talos")
+
+        before = listing(self.robot)
+        snapshot = os.path.join(self.tmp, "snapshot.txt")
+        result = self.run_script(self.robot, STUB_SNAPSHOT=snapshot)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(listing(self.robot), before)
+
+        seen = {}
+        with open(snapshot, encoding="utf-8") as f:
+            for line in f.read().splitlines():
+                k, _, v = line.partition("=")
+                seen[k] = v
+        self.assertEqual(seen.get("./vision/vision.h"), "vision-v1", seen)
+        self.assertEqual(
+            seen.get("./vision/third_party/gpu-apriltags/gpu.h"),
+            "gpu-v1", seen)
+        self.assertEqual(
+            seen.get("./vision/third_party/gpu-apriltags/third_party/apriltag/tag.h"),
+            "committed-v1", seen)
+        self.assertNotIn("./talos/sentinel.txt", seen)
+
+    # REQ-DEV-32: an uninitialized non-talos submodule (top-level or nested)
+    # or one missing its committed gitlink SHA must fail closed (exit 2)
+    # before invoking bazel.
+    def test_fails_closed_when_non_talos_submodule_is_uninitialized_or_missing_commit(self):
+        nested_origin = os.path.join(self.tmp, "nested_origin")
+        self._init_sub_repo(nested_origin, {"nested.h": "nested-v1"})
+
+        vision_origin = os.path.join(self.tmp, "vision_origin_fail")
+        self._init_sub_repo(vision_origin, {"vision.h": "vision-v1"})
+        git(vision_origin, "-c", "protocol.file.allow=always",
+            "submodule", "add", "-q", nested_origin, "third_party/nested")
+        git(vision_origin, "-c", "user.name=t", "-c", "user.email=t@t",
+            "commit", "-q", "-m", "add nested")
+
+        git(self.robot, "-c", "protocol.file.allow=always",
+            "submodule", "add", "-q", vision_origin, "vision")
+        git(self.robot, "-c", "protocol.file.allow=always",
+            "submodule", "update", "--init", "--recursive", "-q")
+        git(self.robot, "-c", "user.name=t", "-c", "user.email=t@t",
+            "commit", "-q", "-m", "add vision")
+
+        # 1. Nested submodule uninitialized.
+        git(os.path.join(self.robot, "vision"),
+            "submodule", "deinit", "-f", "-q", "third_party/nested")
+        res = self.run_script(self.robot)
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("vision/third_party/nested", res.stderr)
+        self.assertIn("not initialized", res.stderr)
+        self.assertEqual(self.calls(), [])
+
+        # 2. Top-level non-talos submodule uninitialized.
+        git(self.robot, "submodule", "deinit", "-f", "-q", "vision")
+        res = self.run_script(self.robot)
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("vision", res.stderr)
+        self.assertIn("not initialized", res.stderr)
+        self.assertEqual(self.calls(), [])
+
+        # 3. Initialized submodule missing the committed gitlink SHA.
+        unrelated = os.path.join(self.robot, "vision")
+        shutil.rmtree(unrelated)
+        self._init_sub_repo(unrelated, {"other.h": "unrelated"})
+        res = self.run_script(self.robot)
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("vision", res.stderr)
+        self.assertIn("missing commit", res.stderr)
+        self.assertEqual(self.calls(), [])
 
 
 if __name__ == "__main__":
