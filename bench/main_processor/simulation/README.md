@@ -98,8 +98,53 @@ the process that sent it and never by when the harness read its clock:
   component tier (`talOS/devices`, `talOS/bridge`, `talOS/hardware`) and are
   not re-asserted here.
 
-It prints each owner's request-gap p99 and maximum and the mode-handoff active
-request counts. Failure artifacts are retained in the test's undeclared outputs,
+Every one of those span bounds (a request gap, a resume, the restarted
+owner's output gap, the frozen target's age) is judged with the host in view
+([TESTING.md §6.7](../../../docs/TESTING.md#6-time-and-determinism)). A
+hosted VM can stop every process of the session at once for tens of
+milliseconds, and the bridge then rightly times the owners out. A harness
+thread, the host probe, wakes every 1 ms (on macOS in the time-constraint
+band with a 1 ms control loop's parameters, through `ctypes` on libSystem;
+on Linux at the default class, as nodes run under `--sim` there) and records
+each wake more than 10 ms late. Frozen time is where the probe stalled and
+no member's event log holds a record. A span over its limit is a product
+failure, and every owner's request gaps are listed together, unless taking
+the frozen time inside it out brings it back within the limit. Such a span
+is host-explained: once every other check has passed, the run fails with a
+message starting `[HOST_UNQUALIFIED]` that names each such span with its
+probe stalls and graph silences. It never passes. A probe refused its
+scheduling class, or one that took fewer than half its wakes, excuses
+nothing. Neither half alone excuses a span: the probe can be held by the
+harness itself, and a silence of the whole graph with the probe running
+could be a product defect that blocks every process at once.
+
+`[HOST_UNQUALIFIED]` says only that the probe and every member stopped
+together for that time. It does not separate a host freeze from a product
+defect that exhausts the host itself, nor from an owner's own `update()`
+running long through a freeze: the event log records when a handler starts
+and not when it returns, so the hung owner's next tick reads as a frozen
+owner's late one (TESTING.md §6.7 says what telling them apart would take).
+Such a run is red like any other failure.
+
+It prints the probe's scheduling class, wakes, stalls and longest stall, the
+session's graph silences and frozen spans, each owner's request-gap p99 and
+maximum and the mode-handoff active request counts. Beside every request gap
+over its owner's limit, whatever its verdict, it prints what tells a host's
+stall from the product's, through the test-only
+[`host_stalls`](../../../talOS/launcher/README.md#host-stalls-in-a-long-test)
+harness: each member's timers dispatched 10 ms or more late and its silences
+over 10 ms past when it was due, from the event logs (a member is due one
+shortest timer period after its last record, and at once if it has no timer,
+so any silence of the bridge over 10 ms is printed); any fault injected
+across the gap; the sim gateway's tick lateness over it, from the States the
+bridge received (the gateway writes no event log); and each member's CPU
+time, page-ins and, on Linux, run delay across it. A harness thread, the
+process sampler, samples those, asking for one sample every 20 ms (Linux:
+`/proc/<pid>/stat` and `schedstat`; macOS: `proc_pid_rusage`), into
+`process_samples.csv` among the retained artifacts, and the run prints the
+interval and cost it measured: on a Linux workstation 20 ms apart at about
+0.3 % of one core, on the Mac mini about 28 ms apart at 0.2 to 0.5 %.
+Failure artifacts are retained in the test's undeclared outputs,
 and a failure prints the tails of the launcher's and the Studio bridge's logs
 (the bridge's own exit reason is only in its log). The CI job also records the
 host once a second during the test (`vm_stat`/`vmstat`, `top`, and on macOS the
