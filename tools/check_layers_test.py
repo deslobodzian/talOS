@@ -98,8 +98,6 @@ GRAPH = {
                                     "//talOS/teleop:libteleop.so"]),
     "//talOS/geometry:geometry": (None, []),
     "//talOS/trajectory:trajectory": (None, ["//talOS/geometry:geometry"]),
-    "//talOS/aiming:aiming": (None, ["//talOS/geometry:geometry",
-                                     "//talOS/msgs:geometry"]),
     "//talOS/msgs:geometry": (None, []),
     "//talOS/simulation/mujoco:world_rules": (None, []),
     "//talOS/simulation/mujoco:plant": (None, ["//talOS/simulation/mujoco:world_rules",
@@ -823,17 +821,13 @@ class CheckLayersTest(unittest.TestCase):
         self.assertIn("  //talOS/hardware:codecs\n", out)
 
     # REQ-CONTRACT-16, REQ-SAFE-27
-    def test_geometry_trajectory_aiming_and_mujoco_library_confinement(self):
-        # Geometry never depends on trajectory or aiming; non-testonly
-        # trajectory depends only on geometry; non-testonly aiming depends only
-        # on geometry and msgs; mujoco_rig nodes share only messages.
+    def test_geometry_trajectory_and_mujoco_library_confinement(self):
+        # Geometry never depends on trajectory; non-testonly trajectory
+        # depends only on geometry; mujoco_rig nodes share only messages.
         for frm, to in (
                 ("//talOS/geometry:geometry", "//talOS/trajectory:trajectory"),
-                ("//talOS/geometry:geometry", "//talOS/aiming:aiming"),
                 ("//talOS/trajectory:trajectory", "//talOS/node:node"),
                 ("//talOS/trajectory:trajectory", "//talOS/msgs:geometry"),
-                ("//talOS/aiming:aiming", "//talOS/node:node"),
-                ("//talOS/aiming:aiming", "//talOS/devices:devices"),
                 ("//examples/mujoco_rig/main_processor/feeder:feeder",
                  "//examples/mujoco_rig/main_processor/flywheel:flywheel"),
                 # A newly added cc_library wrapper under talOS/simulation/mujoco

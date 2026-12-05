@@ -20,10 +20,8 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
 - nothing under talOS/ depends on a robot, an example, the bench, the
   scaffold goldens (tools/scaffold_testdata), a controller processor's
   program or studio/;
-- talOS/geometry never depends on talOS/trajectory or talOS/aiming;
-  non-testonly talOS/trajectory depends within talOS/ only on
-  talOS/geometry; non-testonly talOS/aiming depends within talOS/ only on
-  talOS/geometry and talOS/msgs;
+- talOS/geometry never depends on talOS/trajectory; non-testonly
+  talOS/trajectory depends within talOS/ only on talOS/geometry;
 - only talOS/simulation/mujoco/... links or has visibility to C++ libraries
   under talOS/simulation/mujoco/...;
 - every tracked `talOS/<pkg>` package and top-level Bazel root is explicitly
@@ -326,7 +324,6 @@ HARDWARE_CONFIG = "talOS/hardware:config"
 
 # Reusable / shared talOS packages beside the stack (ARCHITECTURE.md).
 BESIDE_THE_STACK = (
-    "talOS/aiming",
     "talOS/build",
     "talOS/configuration",
     "talOS/driver_station",
@@ -764,21 +761,14 @@ def checks(node_packages, robots=()):
                         "talOS/...",
                         tuple(recursive(p) for p in outside_talos)))
     result.append(Check(
-        "talOS/geometry below talOS/trajectory and talOS/aiming",
+        "talOS/geometry below talOS/trajectory",
         "talOS/geometry/...",
-        ("talOS/trajectory/...", "talOS/aiming/...")))
+        ("talOS/trajectory/...",)))
     result.append(Check(
         "talOS/trajectory depends within talOS/ only on talOS/geometry",
         "talOS/trajectory/...", ("talOS/...",), kind="direct",
         exclude=("talOS/trajectory/...", "talOS/geometry/..."),
         source=Set(("talOS/trajectory/...",), rules_only=True,
-                   except_testonly=True)))
-    result.append(Check(
-        "talOS/aiming depends within talOS/ only on talOS/geometry and "
-        "talOS/msgs",
-        "talOS/aiming/...", ("talOS/...",), kind="direct",
-        exclude=("talOS/aiming/...", "talOS/geometry/...", "talOS/msgs/..."),
-        source=Set(("talOS/aiming/...",), rules_only=True,
                    except_testonly=True)))
     result.append(Check(
         "only talOS/simulation/mujoco/... links its C++ libraries",
