@@ -31,7 +31,17 @@
 # compile_commands.json and no bazel to make one, or clang 18 cannot parse
 # the host's C++ standard library and no fallback is available).
 set -euo pipefail
-script_dir="$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do
+  dir="$(CDPATH='' cd -- "$(dirname -- "$src")" && pwd -P)"
+  target="$(readlink "$src")"
+  case "$target" in
+    /*) src="$target" ;;
+    *) src="$dir/$target" ;;
+  esac
+done
+script_dir="$(CDPATH='' cd -- "$(dirname -- "$src")" && pwd -P)"
+script_file="$script_dir/$(basename -- "$src")"
 cd "$(git rev-parse --show-toplevel)"
 . "$script_dir/clang18.sh"
 
@@ -51,7 +61,7 @@ while [ $# -gt 0 ]; do
     --all) base_arg=--all ;;
     --base) [ $# -ge 2 ] || clang18_die "--base needs a ref"; base_arg="$2"; shift ;;
     --refresh) refresh=1 ;;
-    -h|--help) sed -n '2,/^set /p' "$script_dir/tidy.sh" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,/^set /p' "$script_file" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
     *) clang18_die "unknown argument: $1" ;;
   esac
   shift
@@ -348,4 +358,4 @@ if [ "$base_arg" = --all ]; then
 else
   clang18_base "$base_arg"
 fi
-"${TALOS_PYTHON:-python3}" tools/run_clang_tidy.py "$BASE"
+"${TALOS_PYTHON:-python3}" "$script_dir/run_clang_tidy.py" "$BASE"
