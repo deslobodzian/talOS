@@ -22,8 +22,13 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
   program or studio/;
 - talOS/geometry never depends on talOS/trajectory; non-testonly
   talOS/trajectory depends within talOS/ only on talOS/geometry;
-- only talOS/simulation/mujoco/... links or has visibility to C++ libraries
-  under talOS/simulation/mujoco/...;
+- only talOS/simulation/mujoco/... links C++ libraries under
+  talOS/simulation/mujoco/... inside this repository, and only the five
+  public MuJoCo gateway plugin targets (`MUJOCO_PUBLIC_PLUGIN_TARGETS`:
+  `:world_rules`, `:game`, `:no_game_rules`, `:gateway_runner`, and testonly
+  `:plant_testing`) may have visibility outside `talOS/simulation/mujoco/...`
+  (for external robot repositories building custom gateways via
+  `talos_mujoco_gateway`);
 - every tracked `talOS/<pkg>` package and top-level Bazel root is explicitly
   mapped to a layer (unmapped packages/roots fail closed); an in-tree robot,
   a top-level directory holding `main_processor/configuration/robot.toml` as
@@ -47,6 +52,7 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
   `//talOS/telemetry:{telemetry,channels}`, `//talOS/teleop:teleop`,
   `//talOS/node_api:node_api`, `//talOS/bridge:node_lib`,
   `//talOS/introspection:{registry,reporter}`, `//talOS/launcher:launcher_lib`,
+  `//talOS/simulation/mujoco/...` (including `MUJOCO_PUBLIC_PLUGIN_TARGETS`),
   or internal `//talOS/node:*` targets (anything in `//talOS/node:*` other than
   `//talOS/node:node`);
 - structural Bazel visibility enforcement (RULES.md 2): privileged
@@ -61,10 +67,10 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
   `//talOS/introspection:{registry,reporter}`, `//talOS/launcher:launcher_lib`,
   `//talOS/hardware:hardware`, `//talOS/ipc:ipc`, and every `cc_library`,
   `cc_shared_library`, `cc_import`, or `alias` under
-  `//talOS/simulation/mujoco/...`) are never
-  `//visibility:public` or `//:__subpackages__`, MuJoCo confined targets are
-  never visible outside `//talOS/simulation/mujoco/...`, and none are visible
-  to robot/example/bench/scaffold golden node packages (except
+  `//talOS/simulation/mujoco/...` outside `MUJOCO_PUBLIC_PLUGIN_TARGETS`) are
+  never `//visibility:public` or `//:__subpackages__`, confined MuJoCo targets
+  are never visible outside `//talOS/simulation/mujoco/...`, and none are
+  visible to robot/example/bench/scaffold golden node packages (except
   `//talOS/hardware:hardware` and `//talOS/ipc:ipc` for
   `//bench/main_processor/swerve_module` which hosts
   the standalone `:send_target` CLI).
@@ -379,6 +385,22 @@ MUJOCO_CONFINED_KINDS = (
     "alias",
 )
 
+# Public MuJoCo gateway plugin targets: visible to external robot
+# repositories so they can define GameRules and build custom gateways with
+# talos_mujoco_gateway (//talOS/build:mujoco.bzl), while still forbidden as
+# dependencies of C++ nodes (FORBIDDEN_NODE_DEPS) and of packages outside
+# talOS/simulation/mujoco/... within this repository (outside-mujoco).
+# :plant_testing is testonly so only external rules tests can link it, and
+# run_public_library_deps_checks enforces that none of the non-testonly
+# targets leak confined MuJoCo or framework internals through `deps`.
+MUJOCO_PUBLIC_PLUGIN_TARGETS = frozenset({
+    "talOS/simulation/mujoco:world_rules",
+    "talOS/simulation/mujoco:game",
+    "talOS/simulation/mujoco:no_game_rules",
+    "talOS/simulation/mujoco:gateway_runner",
+    "talOS/simulation/mujoco:plant_testing",
+})
+
 # Privileged framework libraries outside the stack's transport layers: no
 # node depends on one directly, and none is visible to a node package. Both
 # FORBIDDEN_NODE_DEPS and RESTRICTED_INTERNAL_TARGETS list them.
@@ -399,10 +421,8 @@ _PRIVILEGED_FRAMEWORK_LIBRARIES = (
     "talOS/simulation:schedules",
     "talOS/simulation:gateway_main",
     "talOS/simulation/mujoco:gateway_extension",
-    "talOS/simulation/mujoco:game",
     "talOS/simulation/mujoco:plant",
     "talOS/simulation/mujoco:scripted_shooter",
-    "talOS/simulation/mujoco:world_rules",
     "talOS/simulation/mujoco/fields/rebuilt_2026:rules",
 )
 FORBIDDEN_NODE_DEPS = (
@@ -413,6 +433,7 @@ FORBIDDEN_NODE_DEPS = (
     "talOS/node:*",
     "talOS/devices:access",
     "talOS/devices:access_hdr",
+    "talOS/simulation/mujoco/...",
     *_PRIVILEGED_FRAMEWORK_LIBRARIES,
 )
 FORBIDDEN_NODE_DEPS_EXCLUDE = ("talOS/node:node",)
@@ -957,11 +978,12 @@ def run(backend, out=sys.stdout, robots=()):
               file=out)
     # Structural Bazel visibility checks (RULES.md 2): none of the
     # restricted targets (including every cc_library under
-    # talOS/simulation/mujoco/...) may be //visibility:public or
-    # //:__subpackages__, and node packages may not see targets restricted to
-    # framework/CLI packages.
+    # talOS/simulation/mujoco/... outside MUJOCO_PUBLIC_PLUGIN_TARGETS) may be
+    # //visibility:public or //:__subpackages__, and node packages may not see
+    # targets restricted to framework/CLI packages.
     mujoco_libs = tuple(
-        label.removeprefix("//") for label in backend.mujoco_cc_libraries())
+        label.removeprefix("//") for label in backend.mujoco_cc_libraries()
+        if label.removeprefix("//") not in MUJOCO_PUBLIC_PLUGIN_TARGETS)
     restricted_internal = tuple(dict.fromkeys(
         RESTRICTED_INTERNAL_TARGETS + mujoco_libs))
     all_restricted = restricted_internal + RESTRICTED_WIRE_TARGETS
@@ -2812,8 +2834,9 @@ def _main_repo_label(pkg, label):
 # returns AnalysisTestResultInfo, and config_source_tree, a fixture rule
 # that writes a directory of empty files and returns only DefaultInfo),
 # hosted_framework_test (an analysis test rule; AnalysisTestResultInfo
-# only), and link_refusal_test (a test rule whose only provider is
-# DefaultInfo: its script and the status and messages of a rerun link). A
+# only), link_refusal_test (a test rule whose only provider is
+# DefaultInfo: its script and the status and messages of a rerun link), and
+# talos_mujoco_gateway (a macro over cc_binary). A
 # kind not listed, or a listed name loaded from another file,
 # fails closed: a macro may make a library.
 def _rules_cc(kind):
@@ -2822,6 +2845,8 @@ def _rules_cc(kind):
 
 _TALOS_CONTRACT = ("//talOS/build:contract.bzl",
                    "@talos//talOS/build:contract.bzl")
+_TALOS_MUJOCO = ("//talOS/build:mujoco.bzl",
+                 "@talos//talOS/build:mujoco.bzl")
 _RULES_PYTHON = (None, "@rules_python//python:defs.bzl")
 RULE_SOURCES = {
     "alias": (None,),
@@ -2848,6 +2873,7 @@ RULE_SOURCES = {
     "talos_cc_shared_node": _TALOS_CONTRACT,
     "talos_graph_test": _TALOS_CONTRACT,
     "talos_messages": _TALOS_CONTRACT,
+    "talos_mujoco_gateway": _TALOS_MUJOCO,
     "talos_py_node": _TALOS_CONTRACT,
     "talos_sim": _TALOS_CONTRACT,
     "talos_sim_test": _TALOS_CONTRACT,

@@ -887,6 +887,26 @@ class CheckLayersTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 1, out)
                 self.assertIn("//talOS/simulation/mujoco:wrapper", out)
 
+        # Public MuJoCo gateway plugin targets (MUJOCO_PUBLIC_PLUGIN_TARGETS)
+        # may be //visibility:public for external robot repositories, while
+        # still forbidden as deps of any talOS/ package outside
+        # talOS/simulation/mujoco/... (outside-mujoco) or any C++ node
+        # (FORBIDDEN_NODE_DEPS).
+        for target in sorted(check_layers.MUJOCO_PUBLIC_PLUGIN_TARGETS):
+            label = "//" + target
+            with self.subTest(public_plugin=label):
+                graph = {k: (g, list(d)) for k, (g, d) in GRAPH.items()}
+                graph.setdefault(label, (None, []))
+                vis = dict(VISIBILITY)
+                vis[label] = ("//visibility:public",)
+                failures, out = run(graph, visibility=vis)
+                self.assertEqual(failures, 0, out)
+                for frm in ("//talOS/simulation:gateway_main",
+                            "//examples/mujoco_rig/main_processor/feeder:feeder"):
+                    failures, out = run(with_edge(frm, label), visibility=vis)
+                    self.assertGreaterEqual(failures, 1, out)
+                    self.assertIn(f"  {label}\n", out)
+
         # Exercise Bazel.mujoco_external_visibility XML parsing directly.
         bazel = check_layers.Bazel()
         ok_xml = (
@@ -3801,12 +3821,15 @@ class PublicLibraryDepsTest(unittest.TestCase):
                 'load("//talOS/build:hosted_framework_test.bzl", '
                 '"hosted_framework_test")\n'
                 'load("//talOS/build:link_refusal_test.bzl", '
-                '"link_refusal_test")\n')
+                '"link_refusal_test")\n'
+                'load("//talOS/build:mujoco.bzl", '
+                '"talos_mujoco_gateway")\n')
         public = ('    visibility = ["//visibility:public"],\n'
                   '    deps = ["//talOS/rtms"],\n)\n')
         for kind in ("talos_bundle", "talos_graph_test",
                      "config_source_test", "config_source_tree",
-                     "hosted_framework_test", "link_refusal_test"):
+                     "hosted_framework_test", "link_refusal_test",
+                     "talos_mujoco_gateway"):
             with self.subTest(kind):
                 failures, out = run_public_library_deps(extra={
                     "talOS/build/testdata/config_source/BUILD":
