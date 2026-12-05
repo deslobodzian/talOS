@@ -496,6 +496,7 @@ configuration/robot.toml        [robot] period, timeouts, controller address
                                 [robot.targets] target lanes per Driver Station mode
                                 [studio] viewer bridge; dashboard = "dashboard.toml", the driver
                                 dashboard's layout (talOS/telemetry/README.md)
+                                [field] optional: the field's floor, length_m by width_m
                                 [simulation] optional simulation settings ([simulation.start_pose],
                                 [simulation.mujoco])
                                 [[subsystems]] name + path, one per subsystem
@@ -538,6 +539,14 @@ is not a topic segment, a section that is not a table and a
 `[subsystem.trajectories]` under a subsystem file's header, naming the file
 and `trajectories.<name>`, and a node opens it by name
 (`Node::trajectory_path`, [talOS/trajectory](talOS/trajectory/README.md#using-it-from-a-node)).
+`[field]` gives the field's floor in the field frame (`config::FieldConfig`):
+x from 0 to `length_m`, y from 0 to `width_m`, in metres. A file that sets it
+sets both keys, each a finite number above 0 (an integer reads as one), and
+its floor replaces an included file's whole; config load refuses a `[field]`
+that is not a table, a missing or unknown key and any other value, and, with
+`[field]` set, a `[simulation.start_pose]` whose `x_m` or `y_m` lies off the
+floor (an edge is on it), naming the key and the file that set the table.
+Unset, talOS knows no field size.
 Example configs carry placeholder CAN ids; the robot's config carries the
 physical ones and sets `commissioned = true` only after checking them.
 

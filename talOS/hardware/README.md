@@ -384,9 +384,12 @@ inertia/friction, the robot's start pose and the MuJoCo model:
   0 to 16.541188 m by 0 to 8.069326 m; config load holds each field's floor
   in `config::kSimulationMujocoFields`). That checks the floor only: a pose
   inside a field structure passes config load, and the plant then starts
-  with the robot overlapping it. Config load refuses a section that
+  with the robot overlapping it. With a top-level `[field]`, (`x_m`, `y_m`)
+  must also lie on its floor, edges included
+  ([configuration](../../ARCHITECTURE.md#configuration)); when both are
+  set both checks apply. Config load refuses a section that
   is not a table, an unknown or missing key, a value that is not a finite
-  number and a position off the field's floor, naming the key and the file
+  number and a position off either floor, naming the key and the file
   that sets the pose. The gateway's `--start-pose` overrides it
   ([simulator flags](../simulation/README.md)).
 - `[simulation.mujoco]`, the MuJoCo model: `robot_model` (required, the

@@ -158,13 +158,24 @@ inline constexpr SimulationMujocoField kSimulationMujocoFields[] = {
 // Optional `[simulation.start_pose]`: where the simulator places the robot
 // at start, in the field frame (metres, yaw radians CCW+). A file that sets
 // it sets all three keys, each a finite number; with a `[simulation.mujoco]
-// field`, (x_m, y_m) lies on that field's floor. Unset, the gateway starts
-// the robot at the defaults below; its `--start-pose` overrides either.
+// field` or a `[field]`, (x_m, y_m) lies on each one's floor. Unset, the
+// gateway starts the robot at the defaults below; its `--start-pose`
+// overrides either.
 struct SimulationStartPose {
   double x_m{2.0};
   double y_m{2.0};
   double yaw_rad{0.0};
   bool operator==(const SimulationStartPose&) const = default;
+};
+
+// Optional `[field]`: the field's floor in the field frame, x from 0 to
+// length_m and y from 0 to width_m (metres). A file that sets it sets both
+// keys, each a finite number above 0. Unset, talOS knows no field size.
+struct FieldConfig {
+  double length_m{0.0};
+  double width_m{0.0};
+
+  bool operator==(const FieldConfig&) const = default;
 };
 
 // Optional `[simulation.mujoco]`: the MuJoCo model to simulate. A config file's
@@ -265,6 +276,7 @@ struct RobotConfig {
   };
   StudioConfig studio;
   SimulationConfig simulation;
+  std::optional<FieldConfig> field;  // unset: no [field]
 
   const hardware::Devices* GetDevices(const std::string& subsystem) const {
     auto it = subsystems.find(subsystem);
