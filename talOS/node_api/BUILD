@@ -7,11 +7,18 @@ load("//talOS/build:contract.bzl", "talos_cc_shared_node")
 package(default_visibility = ["//visibility:private"])
 
 exports_files(
-    [
-        "node_api.cc",
-        "node_api.h",
-    ],
+    ["node_api.cc"],
     visibility = ["//talOS/python:__pkg__"],
+)
+
+# Read by //talOS/python:api_parity_test and //tools:check_layers (standalone
+# robot C ABI symbol scan).
+exports_files(
+    ["node_api.h"],
+    visibility = [
+        "//talOS/python:__pkg__",
+        "//tools:__pkg__",
+    ],
 )
 
 cc_library(

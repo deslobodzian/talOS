@@ -378,10 +378,25 @@ py_library(
     srcs = ["bazel_query.py"],
 )
 
+# bazel run //tools:check_layers -- [--source-only] [--root DIR]
 # python3 tools/check_layers.py (CI: the Linux job, after the build) and
 # python3 tools/check_layers.py --source-only (tools/source_lints.sh)
 # Checks the Bazel graph against ARCHITECTURE.md's layers with bazel query,
 # and scans C++ node sources outside talOS/ for RULES.md 2 bypasses.
+py_binary(
+    name = "check_layers",
+    srcs = ["check_layers.py"],
+    data = [
+        "//talOS/node_api:node_api.h",
+        "//talOS/python:talos_py_sources",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":bazel_query",
+        "@rules_python//python/runfiles",
+    ],
+)
+
 py_test(
     name = "check_layers_test",
     size = "small",
@@ -389,18 +404,34 @@ py_test(
         "check_layers.py",
         "check_layers_test.py",
     ],
+    data = [
+        ":check_layers",
+        "//talOS/node_api:node_api.h",
+        "//talOS/python:talos_py_sources",
+    ],
     legacy_create_init = False,
     main = "check_layers_test.py",
     shard_count = 4,
     deps = [
         ":bazel_query",
         ":sharded_test_loader",
+        "@rules_python//python/runfiles",
     ],
 )
 
+# bazel run //tools:lint_test_time -- [--base REV] [--root DIR] [--allowlist PATH]
 # python3 tools/lint_test_time.py (CI: the lint job)
 # No wall clock in tests or node code, no test retries; exceptions with their
 # reasons in lint_test_time_allowlist.txt.
+py_binary(
+    name = "lint_test_time",
+    srcs = [
+        "lint_test_time.py",
+        "trace.py",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 py_test(
     name = "lint_test_time_test",
     size = "small",
@@ -445,8 +476,15 @@ py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
+# bazel run //tools:check_links -- [--root DIR]
 # python3 tools/check_links.py (CI: the lint job)
 # Every relative markdown link and #anchor in the tracked files resolves.
+py_binary(
+    name = "check_links",
+    srcs = ["check_links.py"],
+    visibility = ["//visibility:public"],
+)
+
 py_test(
     name = "check_links_test",
     size = "small",

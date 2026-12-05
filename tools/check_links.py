@@ -181,16 +181,20 @@ def read_file(path, root=None):
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
-    root = None
+    root = os.environ.get("BUILD_WORKSPACE_DIRECTORY") or None
     if args:
         if len(args) != 2 or args[0] != "--root" or not args[1]:
             print("usage: check_links.py [--root DIR]", file=sys.stderr)
             return 2
         root = args[1]
-        if not os.path.isdir(root):
-            print(f"check_links: --root is not a directory: {root}",
-                  file=sys.stderr)
-            return 2
+        if not os.path.isabs(root):
+            working = os.environ.get("BUILD_WORKING_DIRECTORY")
+            if working:
+                root = os.path.join(working, root)
+    if root is not None and not os.path.isdir(root):
+        print(f"check_links: --root is not a directory: {root}",
+              file=sys.stderr)
+        return 2
     files = tracked_files(root)
     targets = tracked_files(root, recurse_submodules=True)
     reader = (lambda p: read_file(p, root=root))

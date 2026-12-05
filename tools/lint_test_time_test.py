@@ -1406,7 +1406,10 @@ class LintTestTimeTest(unittest.TestCase):
     def test_cli_base_and_root_hold_frozen_baseline_to_merge_base(self):
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "lint_test_time.py")
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("GIT_")
+               and k not in ("BUILD_WORKSPACE_DIRECTORY",
+                             "BUILD_WORKING_DIRECTORY")}
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
@@ -1498,6 +1501,30 @@ class LintTestTimeTest(unittest.TestCase):
             self.assertEqual(code, 0, out)
             code, out = run("--root", repo, "--base", with_frozen, cwd=tmp)
             self.assertEqual(code, 0, out)
+            # Without --root, `bazel run @talos//tools:lint_test_time` defaults
+            # to BUILD_WORKSPACE_DIRECTORY and resolves relative --allowlist
+            # against BUILD_WORKING_DIRECTORY; relative --root (`.` or a
+            # relative subdir) also resolves against BUILD_WORKING_DIRECTORY.
+            other = os.path.join(tmp, "other")
+            os.makedirs(other)
+            ws_env = {**env, "BUILD_WORKSPACE_DIRECTORY": repo,
+                      "BUILD_WORKING_DIRECTORY": repo}
+            ws_proc = subprocess.run(
+                [sys.executable, script, "--base", with_frozen,
+                 "--allowlist", lint_test_time.ALLOWLIST],
+                cwd=other, env=ws_env, capture_output=True, text=True)
+            self.assertEqual(ws_proc.returncode, 0,
+                             ws_proc.stdout + ws_proc.stderr)
+            for rel_root, work_dir in ((".", repo), ("repo", tmp)):
+                with self.subTest(rel_root=rel_root):
+                    rel_proc = subprocess.run(
+                        [sys.executable, script, "--root", rel_root,
+                         "--base", with_frozen],
+                        cwd=other,
+                        env={**env, "BUILD_WORKING_DIRECTORY": work_dir},
+                        capture_output=True, text=True)
+                    self.assertEqual(rel_proc.returncode, 0,
+                                     rel_proc.stdout + rel_proc.stderr)
 
             # Symlinked frozen file fails closed.
             os.unlink(os.path.join(repo, lint_test_time.FROZEN))
