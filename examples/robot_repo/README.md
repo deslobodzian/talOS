@@ -288,7 +288,7 @@ A `.bazelrc` belongs to the workspace Bazel runs in, so none of talOS's
 reaches a repository that depends on it. `.bazelrc` therefore imports the
 flags talOS's code needs from talOS's [`talos.bazelrc`](../../talos.bazelrc)
 (C++23 for the target and exec configurations, macOS's libc++ flags, the
-Python runfiles flags, libjpeg-turbo's `noasm`, and the `asan`, `tsan`,
+Python runfiles flags, and the `asan`, `tsan`,
 `release` and test-lane configs), from the checkout `MODULE.bazel`'s
 `local_path_override` names, by the same path: `../..` here,
 `%workspace%/talos/talos.bazelrc` with talOS as the git submodule `talos/`,

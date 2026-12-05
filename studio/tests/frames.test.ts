@@ -6,8 +6,10 @@
 
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import React from 'react';
 import type {KeyboardEvent} from 'react';
-import {FramesKeyScope} from '../src/panels/frames';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {FrameDetails, FramesKeyScope} from '../src/panels/frames';
 
 import {
   filterFrames,
@@ -114,12 +116,140 @@ test('parseFrameMetadata refuses missing fields, wrong types and unknown version
      () => {
        assert.throws(() => parseFrameMetadata(json({camera: undefined})), Error);
        assert.throws(() => parseFrameMetadata(json({width: 'wide'})), Error);
-       assert.throws(() => parseFrameMetadata(json({format_version: 2})), Error);
+       assert.throws(() => parseFrameMetadata(json({format_version: 3})), Error);
+       assert.throws(() => parseFrameMetadata(json({format_version: 0})), Error);
        assert.throws(() => parseFrameMetadata(json({reason: 'other'})), Error);
        assert.throws(() => parseFrameMetadata(json({capture_ns: '123'})), Error);
        assert.throws(() => parseFrameMetadata(json({capture_ns: 1.5})), Error);
+       assert.throws(() => parseFrameMetadata(json({detector: 'apriltag'})), Error);
        assert.throws(() => parseFrameMetadata(json({observation: {...obs(), valid: 'yes'}})), Error);
        assert.throws(() => parseFrameMetadata('not json'), Error);
+     });
+
+test('parseFrameMetadata accepts legacy CPU-AprilTag and gpu-apriltags v2 sidecars',
+     () => {
+       // Legacy v1 CPU AprilTag fixture stays intact.
+       const cpuMeta = parseFrameMetadata(json());
+       assert.equal(cpuMeta.format_version, 1);
+       assert.equal(cpuMeta.detector.backend, 'apriltag');
+       assert.equal(cpuMeta.detector.decimate, 2);
+       assert.equal(cpuMeta.detector.hamming_threshold, 3);
+
+       // gpu-apriltags v2 fixture: opaque GPU detector keys, Kannala-Brandt fisheye
+       // intrinsics (no p1/p2), minimal detector-agnostic detections (no hamming/margin).
+       const gpuMeta = parseFrameMetadata(JSON.stringify({
+         format_version: 2,
+         camera: 'front_left_camera',
+         capture_ns: 9876543210,
+         reason: 'sampled',
+         width: 1280,
+         height: 800,
+         intrinsics: {
+           model: 'kannala_brandt',
+           width: 1280,
+           height: 800,
+           fx: 612.4,
+           fy: 612.1,
+           cx: 640.0,
+           cy: 400.0,
+           k1: -0.04,
+           k2: 0.01,
+           k3: -0.002,
+           k4: 0.0005,
+         },
+         mounting: {
+           x_m: 0.28, y_m: 0.24, z_m: 0.52,
+           roll_rad: 0, pitch_rad: -0.25, yaw_rad: 0.35,
+         },
+         detector: {
+           backend: 'esm',
+           family: 'tag36h11',
+           gpu_pipeline_mode: 'sparse',
+           gpu_roi_mode: 'direct_esm',
+           quad_decimate: 1.0,
+           refine_photometric_interior: true,
+           max_hamming: 1,
+         },
+         detections: [{
+           tag_id: 25,
+           corners_px: [200, 180, 290, 180, 290, 270, 200, 270],
+           valid: true,
+           reject_reason: null,
+         }],
+         observation: obs(),
+         truth: null,
+       }));
+       assert.equal(gpuMeta.format_version, 2);
+       assert.equal(gpuMeta.detector.backend, 'esm');
+       assert.equal(gpuMeta.detector.gpu_pipeline_mode, 'sparse');
+       assert.equal(gpuMeta.detector.refine_photometric_interior, true);
+       assert.equal(gpuMeta.intrinsics.model, 'kannala_brandt');
+       assert.equal(gpuMeta.intrinsics.k4, 0.0005);
+       assert.equal(gpuMeta.intrinsics.p1, undefined);
+       assert.equal(gpuMeta.detections[0].tag_id, 25);
+       assert.equal(gpuMeta.detections[0].hamming, undefined);
+
+       // Detector bounds: reject too many keys or oversized string values.
+       const tooMany: Record<string, number> = {};
+       for (let i = 0; i < 65; ++i) tooMany[`k${i}`] = i;
+       assert.throws(() => parseFrameMetadata(json({detector: tooMany})), Error);
+       assert.throws(
+           () => parseFrameMetadata(json({detector: {note: 'x'.repeat(513)}})),
+           Error);
+     });
+
+test('FrameDetails renders opaque detector keys for both CPU-AprilTag and gpu-apriltags',
+     () => {
+       const cpuMeta = parseFrameMetadata(json());
+       const cpuHtml = renderToStaticMarkup(
+           React.createElement(FrameDetails, {metadata: cpuMeta, position: 1, total: 2}));
+       assert.ok(cpuHtml.includes('Backend'), cpuHtml);
+       assert.ok(cpuHtml.includes('apriltag'), cpuHtml);
+       assert.ok(cpuHtml.includes('Decimate'), cpuHtml);
+       assert.ok(cpuHtml.includes('Min decision margin'), cpuHtml);
+
+       const gpuMeta = parseFrameMetadata(json({
+         format_version: 2,
+         intrinsics: {
+           model: 'kannala_brandt',
+           fx: 612, fy: 612, cx: 640, cy: 400,
+           k1: -0.04, k2: 0.01, k3: -0.002, k4: 0.0005,
+         },
+         detector: {
+           backend: 'metal',
+           gpu_pipeline_mode: 'sparse',
+           gpu_roi_mode: 'direct_esm',
+           refine_photometric_interior: true,
+         },
+       }));
+       const gpuHtml = renderToStaticMarkup(
+           React.createElement(FrameDetails, {metadata: gpuMeta, position: 2, total: 2}));
+       assert.ok(gpuHtml.includes('metal'), gpuHtml);
+       assert.ok(gpuHtml.includes('Gpu pipeline mode'), gpuHtml);
+       assert.ok(gpuHtml.includes('direct_esm'), gpuHtml);
+       assert.ok(gpuHtml.includes('Refine photometric interior'), gpuHtml);
+       assert.ok(gpuHtml.includes('k1 / k2 / k3 / k4'), gpuHtml);
+       assert.ok(!gpuHtml.includes('p1 / p2'), gpuHtml);
+
+       const emptyDet = parseFrameMetadata(json({detector: {}}));
+       const emptyHtml = renderToStaticMarkup(
+           React.createElement(FrameDetails, {metadata: emptyDet, position: 1, total: 1}));
+       assert.ok(emptyHtml.includes('No detector metadata recorded.'), emptyHtml);
+     });
+
+test('loadFrameFiles pairs .bmp frames from vision FrameRecorder alongside .png frames',
+     async () => {
+       const archive = await loadFrameFiles([
+         file(`${stem(100, 'sampled')}.bmp`),
+         file(`${stem(100, 'sampled')}.json`, json({format_version: 2, capture_ns: 100, detector: {backend: 'metal'}})),
+         file(`${stem(200, 'rejected')}.png`),
+         file(`${stem(200, 'rejected')}.json`, json({capture_ns: 200, reason: 'rejected'})),
+       ]);
+       assert.equal(archive.errors.length, 0);
+       assert.equal(archive.unpaired, 0);
+       assert.equal(archive.frames.length, 2);
+       assert.equal(archive.frames[0].metadata.detector.backend, 'metal');
+       assert.equal(archive.frames[1].metadata.detector.backend, 'apriltag');
      });
 
 test('parseFrameMetadata bounds collections and validates detection shapes',

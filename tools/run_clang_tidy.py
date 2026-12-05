@@ -40,17 +40,10 @@ HEADERS = ('.h', '.hpp')
 # outside the graph too and are read from there.
 OFF_GRAPH = (
     'controller_processor/rio/',
-    'talOS/vision/capture/unsupported_source.cc',
 ) + (
-    (
-        'talOS/events/os/epoll_poller.cc',
-        'talOS/vision/capture/v4l2_source.cc',
-    )
+    ('talOS/events/os/epoll_poller.cc',)
     if sys.platform == 'darwin'
-    else (
-        'talOS/events/os/kqueue_poller.cc',
-        'talOS/vision/capture/avfoundation_source.mm',
-    )
+    else ('talOS/events/os/kqueue_poller.cc',)
 )
 # A changed header is analyzed through at most this many translation units
 # that include it, nearest includers first.

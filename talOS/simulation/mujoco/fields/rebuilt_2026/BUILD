@@ -18,10 +18,10 @@ py_binary(
 
 genrule(
     name = "rebuilt_2026_xml",
-    srcs = ["//talOS/vision/testdata:2026-rebuilt-welded.json"],
+    srcs = ["2026-rebuilt-welded.json"],
     outs = ["rebuilt_2026.xml"],
     cmd = "$(execpath :generate_field) " +
-          "--tags $(location //talOS/vision/testdata:2026-rebuilt-welded.json) " +
+          "--tags $(location 2026-rebuilt-welded.json) " +
           "--out $@",
     tools = [":generate_field"],
 )
@@ -31,10 +31,10 @@ genrule(
 # bazel-bin/talOS/simulation/mujoco/fields/rebuilt_2026/rebuilt_2026.glb.
 genrule(
     name = "rebuilt_2026_glb",
-    srcs = ["//talOS/vision/testdata:2026-rebuilt-welded.json"],
+    srcs = ["2026-rebuilt-welded.json"],
     outs = ["rebuilt_2026.glb"],
     cmd = "$(execpath :generate_field) " +
-          "--tags $(location //talOS/vision/testdata:2026-rebuilt-welded.json) " +
+          "--tags $(location 2026-rebuilt-welded.json) " +
           "--glb $@",
     tools = [":generate_field"],
     visibility = ["//studio:__pkg__"],
@@ -61,11 +61,11 @@ cc_test(
     srcs = ["field_test.cc"],
     data = [
         ":rebuilt_2026.xml",
-        "//talOS/vision/testdata:2026-rebuilt-welded.json",
+        "2026-rebuilt-welded.json",
     ],
     env = {
         "FIELD_XML": "$(rlocationpath :rebuilt_2026.xml)",
-        "TAGS_JSON": "$(rlocationpath //talOS/vision/testdata:2026-rebuilt-welded.json)",
+        "TAGS_JSON": "$(rlocationpath 2026-rebuilt-welded.json)",
     },
     shard_count = 5,
     deps = [
@@ -104,9 +104,9 @@ py_test(
     name = "generate_field_test",
     size = "small",
     srcs = ["generate_field_test.py"],
-    data = ["//talOS/vision/testdata:2026-rebuilt-welded.json"],
+    data = ["2026-rebuilt-welded.json"],
     env = {
-        "TAGS_JSON": "$(rlocationpath //talOS/vision/testdata:2026-rebuilt-welded.json)",
+        "TAGS_JSON": "$(rlocationpath 2026-rebuilt-welded.json)",
     },
     deps = [
         ":generate_field_lib",

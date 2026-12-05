@@ -71,6 +71,22 @@ const formatNs = (ns: string) => integer(ns);
 const digits = (value: number, places = 4) =>
     Number.isFinite(value) ? value.toFixed(places) : '—';
 
+function formatDetectorKey(key: string): string {
+  const words = key.replace(/_/g, ' ').trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : key;
+}
+
+function formatDetectorValue(value: unknown): string {
+  if (value === null || value === undefined) return '—';
+  if (typeof value === 'boolean') return value ? 'yes' : 'no';
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return '—';
+    return Number.isInteger(value) ? String(value) : digits(value);
+  }
+  if (typeof value === 'string') return value || '—';
+  return JSON.stringify(value);
+}
+
 function Detection({detection, fontSize}: {
   detection: FrameDetection;
   fontSize: number;
@@ -138,14 +154,22 @@ function Truth({metadata}: {metadata: FrameMetadata}) {
   </>;
 }
 
-function Details({metadata, position, total}: {
+export function FrameDetails({metadata, position, total}: {
   metadata: FrameMetadata;
   position: number;
   total: number;
 }) {
   const d = metadata.detector;
+  const detectorEntries = Object.entries(d).sort(([a], [b]) =>
+    a === 'backend' ? -1 : b === 'backend' ? 1 : 0,
+  );
   const intrinsics = metadata.intrinsics;
   const mounting = metadata.mounting;
+  const hasRadial =
+      intrinsics.k1 !== undefined || intrinsics.k2 !== undefined ||
+      intrinsics.k3 !== undefined || intrinsics.k4 !== undefined;
+  const hasTangential =
+      intrinsics.p1 !== undefined || intrinsics.p2 !== undefined;
   return <div className="frames-details-body">
     <dl className="stat-list">
       <div><dt>Frame</dt><dd>{position} of {total}</dd></div>
@@ -163,26 +187,36 @@ function Details({metadata, position, total}: {
     <Truth metadata={metadata}/>
 
     <h4>Detector</h4>
-    <dl className="stat-list">
-      <div><dt>Backend</dt><dd>{d.backend}</dd></div>
-      <div><dt>Decimate</dt><dd>{digits(d.decimate)}</dd></div>
-      <div><dt>Threads</dt><dd>{d.threads}</dd></div>
-      <div><dt>Sigma</dt><dd>{digits(d.sigma)}</dd></div>
-      <div><dt>Refine edges</dt><dd>{d.refine_edges ? 'yes' : 'no'}</dd></div>
-      <div><dt>Hamming threshold</dt><dd>{d.hamming_threshold}</dd></div>
-      <div><dt>Min decision margin</dt><dd>{digits(d.min_decision_margin)}</dd></div>
-    </dl>
+    {detectorEntries.length > 0 ?
+         <dl className="stat-list">
+           {detectorEntries.map(([key, value]) =>
+             <div key={key}>
+               <dt>{formatDetectorKey(key)}</dt>
+               <dd>{formatDetectorValue(value)}</dd>
+             </div>)}
+         </dl> :
+         <p className="frames-note">No detector metadata recorded.</p>}
 
     <h4>Intrinsics</h4>
     <dl className="stat-list">
+      {intrinsics.model &&
+       <div><dt>Model</dt><dd>{intrinsics.model}</dd></div>}
       <div><dt>fx / fy</dt>
         <dd>{digits(intrinsics.fx)} / {digits(intrinsics.fy)}</dd></div>
       <div><dt>cx / cy</dt>
         <dd>{digits(intrinsics.cx)} / {digits(intrinsics.cy)}</dd></div>
-      <div><dt>k1 / k2 / k3</dt>
-        <dd>{digits(intrinsics.k1)} / {digits(intrinsics.k2)} / {digits(intrinsics.k3)}</dd></div>
-      <div><dt>p1 / p2</dt>
-        <dd>{digits(intrinsics.p1)} / {digits(intrinsics.p2)}</dd></div>
+      {hasRadial &&
+       <div>
+         <dt>{intrinsics.k4 !== undefined ? 'k1 / k2 / k3 / k4' : 'k1 / k2 / k3'}</dt>
+         <dd>
+           {intrinsics.k4 !== undefined
+               ? `${digits(intrinsics.k1 ?? 0)} / ${digits(intrinsics.k2 ?? 0)} / ${digits(intrinsics.k3 ?? 0)} / ${digits(intrinsics.k4)}`
+               : `${digits(intrinsics.k1 ?? 0)} / ${digits(intrinsics.k2 ?? 0)} / ${digits(intrinsics.k3 ?? 0)}`}
+         </dd>
+       </div>}
+      {hasTangential &&
+       <div><dt>p1 / p2</dt>
+         <dd>{digits(intrinsics.p1 ?? 0)} / {digits(intrinsics.p2 ?? 0)}</dd></div>}
     </dl>
 
     <h4>Mounting</h4>
@@ -322,8 +356,8 @@ function FramesPanel() {
       </label>
       <label className="file">
         Choose files…
-        <input type="file" multiple accept=".png,.json" disabled={busy}
-               aria-label="Choose PNG and JSON frame files"
+        <input type="file" multiple accept=".png,.bmp,.json" disabled={busy}
+               aria-label="Choose PNG, BMP, and JSON frame files"
                onChange={e => { fromInput(e.target.files); e.target.value = ''; }}/>
       </label>
       {archive &&
@@ -437,7 +471,7 @@ function FramesPanel() {
                <h2>Frame details</h2><span>{selected ? `${selectedIndex + 1} / ${filtered.length}` : ''}</span>
              </div>
              {selected ?
-                  <Details metadata={selected.metadata} position={selectedIndex + 1}
+                  <FrameDetails metadata={selected.metadata} position={selectedIndex + 1}
                            total={filtered.length}/> :
                   <div className="empty-state">No frame selected.</div>}
            </section>

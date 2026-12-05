@@ -98,10 +98,10 @@ socket by the same rules (`protocol::SendErrorNeedsNewSocket` and
 
 Camera observation timestamps describe exposure, not publication. Measure
 timestamp bias during [camera bring-up](BRINGUP.md#camera-intrinsics-calibration).
-`talOS/vision/frame.h`'s `CaptureMidpoint` maps a frame's stamp to the
-exposure midpoint: the per-kind exposure/readout correction, then the
+The standalone `vision` repository's `CaptureMidpoint` maps a frame's stamp to
+the exposure midpoint: the per-kind exposure/readout correction, then the
 camera's measured stamp bias, `latency_offset_ns`, subtracted from every
-kind (step 6 of [camera calibration](BRINGUP.md#camera-intrinsics-calibration));
+kind (step 3 of [camera calibration](BRINGUP.md#camera-intrinsics-calibration));
 it gives no stamp on overflow or underflow.
 
 Timing sources: `bench/main_processor/configuration/robot.toml`, its

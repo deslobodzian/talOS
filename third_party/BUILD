@@ -4,15 +4,9 @@
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
-    "apriltag_pose_ambiguity.patch",
     "tomlplusplus_parser_ub.patch",
     "uws_security_and_ub.patch",
 ])
-
-alias(
-    name = "apriltag",
-    actual = "@apriltag//:apriltag",
-)
 
 # talOS's patched toml++ (MODULE.bazel), for a repository that depends on
 # talOS and reads TOML itself (`#include "toml.hpp"`): the repository's own

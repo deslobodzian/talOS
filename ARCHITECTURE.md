@@ -114,8 +114,7 @@ Allowed dependencies:
   `//talOS/introspection:{registry,reporter,lock_file}`,
   `//talOS/launcher:launcher_lib`, `//talOS/simulation:{schedules,gateway_main}`,
   `//talOS/simulation/mujoco:{gateway_extension,game,plant,scripted_shooter,world_rules}`,
-  `//talOS/simulation/mujoco/fields/rebuilt_2026:rules`,
-  `//talOS/vision/capture:avfoundation`) are non-public in Bazel, and internal
+  `//talOS/simulation/mujoco/fields/rebuilt_2026:rules`) are non-public in Bazel, and internal
   transport/wire/access deps of `//talOS/node:node` and
   `//talOS/devices:devices`, and of every other talOS library robot code may
   depend on, live in `implementation_deps`, so robot node code cannot
@@ -138,11 +137,12 @@ Allowed dependencies:
   language: cross-cutting robot wiring (target policies, `teleop`, `telemetry`) is driven by TOML configuration.
 - Nodes share only messages and topic names (`talos_messages`), never each
   other's classes.
-- Geometry, vision, trajectory and aiming are reusable libraries beside the
-  node stack: robot camera nodes depend on `talOS/vision`, and an autonomous
-  routine may depend on `talOS/trajectory`; both depend on `talOS/geometry`,
-  never the reverse; `talOS/aiming` depends only on `talOS/geometry` and
-  `talOS/msgs`.
+- Geometry, trajectory and aiming are reusable libraries beside the
+  node stack: an autonomous routine may depend on `talOS/trajectory`, which
+  depends only on `talOS/geometry`, never the reverse; `talOS/aiming` depends
+  only on `talOS/geometry` and `talOS/msgs`. Camera capture, AprilTag
+  detection, calibration and localization now live in the standalone `vision`
+  repository rather than inside `talOS`.
 
 Beside the stack:
 
@@ -166,7 +166,6 @@ Beside the stack:
 | `talOS/geometry` | header-only SO2/SE2/SO3/SE3 on Eigen 3.4 (`@eigen3`); C++ drivetrain kinematics and vision transforms |
 | `talOS/aiming` | shooter aiming library (no node): `ShotTable` (distance → flywheel, hood, time of flight; clamped and flagged outside its range), `TargetSolver` (static and shoot-on-the-move aim for a fixed shooter or a turret, bounded time-of-flight iteration) and `ReadinessGate` (ready to fire, first failing reason, tick debounce) |
 | `talOS/trajectory` | time-indexed holonomic trajectories (`sample(t)`, event markers, splits), the Choreo `.traj` loader (`@nlohmann_json`), straight-line moves between two poses (`MakeStraightLine`, trapezoidal, allocation-free into a reserved trajectory), alliance flips (rotate or mirror) and `HolonomicFollower` (feedforward plus PID to a chassis speed); depends only on `talOS/geometry` |
-| `talOS/vision` | camera/frame/backend contracts, calibration, localization and pipeline; AprilTag 3.4.5 CPU detection, macOS Metal preprocessing/CCL, AVFoundation/V4L2 capture, recorded-footage playback (`playback`, a `camera.device = "recording:<dir>"`) and its hand-run evaluation (`evaluation`), field simulation and fixtures; OpenCV 4.12 image conversion/IO |
 | `talOS/python/requirements.txt` | Python `robotpy-wpimath` pose estimation and GTSAM factor graphs; `wpilib_lockstep_test` aligns GradleRIO with the RobotPy wheels, not C++ dependencies |
 
 Live node identity is registered before user construction, with the
@@ -563,7 +562,7 @@ TOML are `teleop` and `telemetry`.
 |---|---|
 | a mechanism | a node package beside the robot config's other nodes, plus a subsystem file and a `[[subsystems]]` entry, then regenerate the manifest; in a robot repository `bazel run @talos//tools:new_subsystem -- <name> --lang cpp\|py`, from its root, does all of it, putting the package in the directory that holds most of the config's own nodes (the repository root, `<name>/`, in one made from the template; `main_processor/<name>/` where they are `//main_processor/<node>:node`), else beside the config ([examples/robot_repo](examples/robot_repo/README.md#add-a-subsystem)); inside talOS `bazel run //tools:new_subsystem -- <name> --lang cpp\|py --robot <robot>` does it for `<robot>/main_processor/<name>/` (walkthrough in [examples/superstructure](examples/superstructure/README.md)). A node is best a thin wrapper over a [`talOS/mechanisms`](talOS/mechanisms/README.md) building block (`talos.mechanisms` in Python), as `examples/superstructure/cpp/elevator.h` and the generated `--type position` node are |
 | a mechanism in its own repository | `bazel run //tools:new_subsystem -- <name> --lang cpp\|py --standalone DIR` writes a Bzlmod repo (overriding `@talos` with this checkout); the robot adds `bazel_dep` + `local_path_override`, a subsystem file naming `@<name>//:node`, and its `[[subsystems]]` entry |
-| a camera | a camera node of the robot's, built on `talOS/vision`, that opens its camera only once its loop runs ([devices a node opens itself](docs/NODE_DEVELOPMENT_GUIDE.md#devices-a-node-opens-itself)), with its calibrated subsystem file `subsystems/<camera>.toml` beside the robot config ([calibration](docs/BRINGUP.md#camera-intrinsics-calibration)), a `[[subsystems]]` entry and regenerated manifest |
+| a camera | a camera node of the robot's, built on the standalone `vision` repository, that opens its camera only once its loop runs ([devices a node opens itself](docs/NODE_DEVELOPMENT_GUIDE.md#devices-a-node-opens-itself)), with its calibrated subsystem file `subsystems/<camera>.toml` beside the robot config ([calibration](docs/BRINGUP.md#camera-intrinsics-calibration)), a `[[subsystems]]` entry and regenerated manifest |
 | a trajectory | a Choreo `.traj` file (beside its `.chor` project) in a `trajectories/` directory beside the robot config, named in the following node's subsystem file under `[trajectories]` and loaded with `talOS/trajectory`; regenerate the manifest so `CONFIG_FILES`, and the bundle, carry it |
 | a message or topic | the owning package's `.fbs` and `BUILD` declaration via `talos_messages(topics = ...)`, which generates `topics.h` |
 | a producer of an existing target | a `talos::TargetLane` on `/<sub>/target/<source>` (opened with a `talos::OperatorArming` when it maps operator input), and `<source>` in that subsystem's policy (`[robot.targets]` or its `[targets]`); the launcher refuses a lane no mode lists |

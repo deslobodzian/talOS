@@ -7,7 +7,7 @@ names them itself; each must agree with the talOS that MODULE.bazel's
 override makes @talos:
 
 - `.bazelrc` imports that talOS's `talos.bazelrc` (C++23 for target and
-  exec configuration, the Python runfiles flags, libjpeg-turbo's `noasm`,
+  exec configuration, the Python runfiles flags,
   the sanitizer, release and lane configs): `import <talOS>/talos.bazelrc`,
   the same checkout `local_path_override`'s `path` names. Where @talos is
   Bazel's fetched copy (`git_override`), there is no checkout to import from,

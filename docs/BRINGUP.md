@@ -35,154 +35,52 @@ repository, or `talos/` as a submodule; [robot repository](GLOSSARY.md)),
 
 ## Camera capture check
 
-Before calibrating, check what each camera delivers through talOS's own
-capture backend, at the mode its config will ask for:
-
-```sh
-bazel run //talOS/vision/capture:capture_check -- --device /dev/v4l/by-id/... --list
-bazel run //talOS/vision/capture:capture_check -- --device /dev/v4l/by-id/... \
-  --width 1280 --height 800 --fps 120 --seconds 20 --detect --decimate 2 --threads 2
-```
-
-`--list` prints the modes the source can open. A run prints the mode the
-source opened (it fails naming the mode when the device does not offer it),
-delivered and steady frame rate, frame-interval percentiles, frames missing
-from interval gaps and those the source dropped, capture-thread CPU per frame
-with that thread's scheduling, and process CPU; `--detect` adds the CPU
-AprilTag backend's stage times and capture-to-result latency on the newest
-frame, `--save DIR --save-count N` saves one gray PNG per second. Expected:
-the steady rate within 1% of the requested one, no missing or dropped frames
-on an idle host, and the capture thread below the node loops (`nice 10`) when
-run inside a node. Timing from a busy host is not evidence (TESTING.md §6).
+Camera capture, calibration, AprilTag detection, localization and frame
+recording now live in the standalone `vision` repository (`@vision` /
+`@gpu_apriltags`) rather than inside `talOS`. Before calibrating on the
+deployment host, verify each camera's USB uniqueID/path, negotiated mode,
+delivered FPS and manual exposure controls using the `vision` dashboard
+(`//server:vision_server --live`) and its calibration / hardware-check
+runbook (`deploy/README_ROBOT_DEPLOY.md`).
 
 ## Camera intrinsics calibration
 
 The camera keys and status fields named below (`camera.device`,
 `frame_timeout_us`, `stall_count`, ...) are those of the 2026 robot's camera
-node (its own repository), an example of a node built on `talOS/vision`;
+node (its own repository, built on the standalone `vision` repository);
 another node names its own.
 
 1. With the robot disabled and the camera at its deployment focus and resolution,
-   generate a ChArUco board:
-   `bazel run //talOS/vision/calibrate:calibrate_camera -- --board /tmp/charuco.png`.
-   Print at exactly 200 pixels per 40 mm square (280 × 200 mm total), without
-   scaling or cropping; mount it flat on rigid backing. The board uses 7 × 5
-   squares, 40 mm square length, 30 mm markers and `DICT_4X4_50`. The PNG
-   carries no print size: print it at 127 pixels per inch (e.g.
-   `magick charuco.png -units PixelsPerInch -density 127 charuco.pdf`, then
-   "actual size"). 280 mm does not fit US Letter (279.4 mm); use A4, A3 or
-   tabloid. Measure five squares along each axis: both must read the same
-   (200.0 mm); an overall scale error leaves the intrinsics unchanged, an
-   aspect error does not.
-2. Capture sharp, well-lit views at varied distances and tilts, moving the board
-   across all image edges and the center. Keep the camera focus fixed. Use at
-   least 12 distinct views, preferably 20–30; avoid motion blur and reflections.
-   Existing image files must all have the same dimensions.
-3. For an image directory run
-   `bazel run //talOS/vision/calibrate:calibrate_camera -- --images /absolute/path/images`.
-   Alternatively use `--device DEVICE_ID --width W --height H --fps F
-   --seconds 120 --interval 1` (optionally `--exposure-ms MS --gain G`, Linux
-   only) for native AVFoundation (macOS) or V4L2 (Linux) capture, at the mode
-   the camera's config will run (an OV9281: 1280 × 800). On macOS, run
-   `bazel run //talOS/vision/calibrate:calibrate_camera -- --list-devices` to
-   print each camera's `DiscoverCaptureDevices()` uniqueID and name; camera
-   permission is required. On Linux, use `ls -l /dev/v4l/by-id/` to find the
-   stable `/dev/v4l/by-id/...` path. Set each camera's `camera.device` to its
-   own stable id and confirm it matches that camera's physical mount.
-   Live robot vision refuses an empty device (no index fallback), logs one
-   diagnostic, and publishes invalid observations and unhealthy status until
-   configured and restarted. `--sim` does not require device ids.
-   Live capture opens exactly that mode or fails naming it; set the camera
-   file's `width`/`height` to it (`--update` does). Frames are sampled at the
-   interval. The intrinsics hold only at the size they were calibrated at:
-   `talOS/vision`'s `AprilTagPipeline` refuses intrinsics that do not carry
-   that size (`image_width`, `image_height`), and drops every frame of
-   another size, a half or double one included, before detection, counting
-   it in `frame_size_rejected_count()`; it never scales the intrinsics to a
-   frame. A camera run at another mode is calibrated again at that mode.
-   Near-duplicate rejection compares the RMS
-   displacement of corresponding board points when at least eight overlap;
-   the threshold is 2.5% of image width.
-4. Check the reported view count and RMS reprojection error in pixels. The tool
-   refuses fewer than 12 views, coverage below 10 of 12 image grid cells, or RMS
-   above 1 pixel. Inspect coverage, focus and held-out images rather than
-   trusting a low RMS alone.
-5. Re-run with `--update <robot>/configuration/subsystems/<camera>.toml`
-   (the camera's own subsystem file). The tool prints a `[camera]` TOML fragment
-   and updates only fx, fy, cx, cy, k1, k2, k3, p1, p2, width and height within
-   that table, preserving unrelated lines and comments. Unsupported/ambiguous
-   table syntax is refused; keep a backup and review the diff. It never changes
-   commissioning, CAN ids, device selection or mount extrinsics. Measure the
-   robot-frame mount separately and repeat for every camera.
-6. Measure each camera's exposure-to-timestamp bias, separately from mount and
-   intrinsics calibration. Under a safe, supervised constant-speed translation
-   or rotation, align camera observations against independent odometry/gyro
-   history; repeat both directions and several speeds to distinguish a time
-   shift from fixed mounting bias. A timestamped LED/blink exposure test is an
-   alternative. Give the measured nonnegative delay to the camera node as
-   the `latency_offset_ns` that `talOS/vision/frame.h`'s `CaptureMidpoint`
-   subtracts (under the key its node reads). The offset applies to every
-   stamp kind, after the kind's own correction: start of exposure (V4L2 SOE)
-   adds half the exposure; end of frame (EOF) subtracts the readout time
-   plus half the exposure. uvcvideo cameras' SOE-labelled stamps are host
-   arrival times (`V4L2TimestampKind`, `talOS/vision/capture/v4l2_source.h`)
-   and get no exposure correction. Do not subtract processing delay already
-   excluded by a hardware timestamp. Rebuild/redeploy and repeat the motion
-   check: timestamp alignment should improve.
-7. Give the camera node positive manual exposure and gain (or automatic
-   exposure and gain): the `exposure_ms`, `gain`, `auto_exposure` and
-   `auto_gain` of `talOS/vision/camera_source.h`'s `CameraControls`, under
-   the keys its node reads. On Linux a control the camera lacks, refuses or
-   cannot hold fails the open, naming it in the node's log;
-   `v4l2-ctl -d <device> -L` lists what it offers. Check with
-   `v4l2-ctl -d <device> -C auto_exposure,exposure_time_absolute,gain` while
-   the node runs. On macOS confirm that the source's `controls_applied()` is
-   true, as the node reports it; AVFoundation does not expose custom
-   duration/ISO, so manual requests report failure there. Verify with a
-   blink/motion test rather than assuming a configured value reached hardware.
-8. Test a USB stall/unplug while disabled. With a connected source,
-   `frame_timeout_us` of silence (default 500,000 µs) increments `stall_count`
-   and closes/reopens the source. A detected disconnect enters recovery
-   directly, without necessarily counting as a stall. Retries use 100 ms–1 s
-   exponential backoff, and each connection state change logs one line with its
-   reason; `reconnect_count` counts successful recovery, not failed attempts. Confirm frames resume without restarting the node. These
-   recovery/control fields are excluded from the robot's radio telemetry.
-
-The tool uses OpenCV 4.12's ChArUco detector: the BCR module exposes both
-`@opencv//:objdetect` and `@opencv//:calib3d`. Calibration uses the five-coefficient
-Brown–Conrady model (no rational/thin-prism extensions).
+   calibrate intrinsics at the exact deployment mode (e.g. OV9281 1280 × 800)
+   using the standalone `vision` repository's interactive AprilGrid
+   calibration workflow (pinhole Brown–Conrady or Kannala–Brandt fisheye).
+   Intrinsics hold only at the resolution they were calibrated at; a frame of
+   another size is rejected before detection and never scaled.
+2. Bind each camera's `camera.device` to its stable OS identifier (macOS
+   AVFoundation uniqueID or Linux `/dev/v4l/by-id/...`), never a numeric index.
+   Live robot vision refuses an empty device, logs one diagnostic, and
+   publishes invalid observations and unhealthy status until configured and
+   restarted. `--sim` does not require device ids.
+3. Measure each camera's exposure-to-timestamp bias separately from mount and
+   intrinsics calibration (constant-speed motion against odometry/gyro history
+   or a timestamped LED/blink test) and set its nonnegative `latency_offset_us`
+   so frame timestamps reflect exposure midpoint rather than host arrival.
+4. Configure manual exposure and gain (IOKit UVC on macOS / V4L2 on Linux)
+   and verify with a blink/motion test rather than assuming a requested value
+   reached hardware.
+5. Test a USB stall/unplug while disabled: `frame_timeout_us` of silence
+   increments `stall_count` and reopens the source with exponential backoff
+   (`reconnect_count` tracks successful recovery) without restarting the node.
 
 
 ## Vision frame recording and replay
 
-A camera node that records with `talOS/vision/recording`'s `FrameRecorder`
-writes frames as 8-bit grayscale PNGs with detection-context JSON sidecars
-under the directory it gives, `<session>/frames/<camera>/` by convention
-(the node's [`session_dir()`](NODE_DEVELOPMENT_GUIDE.md#node), so nothing is
-recorded without a session). The recorder is rate-limited by its
-`sample_hz` and `rejected_hz` (1 each by default) and capped by `max_bytes`
-(256 MiB per camera by default), deleting the oldest pairs first; whether a
-node records, and the keys that set these, are the node's. Fetch a session with `./tools/deploy.sh fetch` as usual; the
-frames come along. Re-run the detector and localization offline over a camera's
-frames with:
-
-```sh
-bazel run //talOS/vision/recording:frame_replay -- \
-  --frames <session>/frames/<camera> \
-  --layout "$PWD/talOS/vision/testdata/2026-rebuilt-welded.json"
-```
-
-from a talOS checkout's root, with an absolute `<session>` (`bazel run`
-runs the tool in its runfiles); the layout is the 2026 field's.
-
-The tool prints valid observations and per-reason rejection counts before/after.
-Position/yaw RMS uses only frames carrying truth and valid replay observations;
-physical captures have no truth. With no eligible samples, printed zero RMS
-does not indicate measured zero error.
-Override recorded detector settings with `--decimate`, `--threads`, `--sigma`,
-`--refine-edges`, `--hamming` and `--min-decision-margin`. Backend selection
-defaults to `auto`, not the recorded backend; choose it with `--backend`.
-Pass `--max-range-m` to match a non-default `camera.max_range_m`.
+A camera node using the standalone `vision` repository's `FrameRecorder`
+writes 8-bit grayscale frames with detection-context JSON sidecars under
+`<session>/frames/<camera>/` (from the node's [`session_dir()`](NODE_DEVELOPMENT_GUIDE.md#node)),
+rate-limited by `sample_hz` / `rejected_hz` and bounded by `max_bytes`.
+Fetch a session with `./tools/deploy.sh fetch` as usual; Studio's Frames
+panel inspects recorded frames and detector metadata offline.
 
 ## Uncommissioned, then disabled
 

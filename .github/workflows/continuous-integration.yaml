@@ -573,8 +573,8 @@ jobs:
 
   macos:
     name: macOS (build, test)
-    # macOS is the deployment OS: its kqueue, RTMS process-identity,
-    # F_FULLFSYNC and Metal paths compile only here. A hosted runner (3
+    # macOS is the deployment OS: its kqueue, RTMS process-identity, and
+    # F_FULLFSYNC paths compile only here. A hosted runner (3
     # vCPU, shared) is no timing reference, and the full graph needs about
     # 2.5 of its cores, so the full-graph timed tests (startup,
     # match_rehearsal, accuracy) are left out here and run on Linux; the
@@ -853,8 +853,8 @@ jobs:
     - name: Check changed C/C++ files
       run: |
         # --dry-run --Werror: check only, never reformats. .clang-format at
-        # the repo root is picked up automatically. third_party/ is vendored
-        # upstream source (metal-cpp) and keeps its upstream formatting.
+        # the repo root is picked up automatically. third_party/ holds
+        # third-party build files and patches and is excluded from formatting.
         git diff --name-only --diff-filter=d -z "$BASE" HEAD -- \
           '*.c' '*.cc' '*.cpp' '*.h' '*.hpp' ':!third_party/' \
           | xargs -0 -r clang-format-18 --dry-run --Werror

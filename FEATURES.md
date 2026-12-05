@@ -20,12 +20,11 @@ FUEL hides, and its view tilts when the robot pitches over a BUMP. Pose
 estimation is then tested against the dropouts and the tilted views a real
 match produces.
 
-**What exists today.** A simulated camera
-(`talOS/vision/field_sim/sim_camera.h`, `tag_rasterizer.h`) draws the
-field's tags from the robot's true pose on `/sim/state` and runs the real
-detector on the image. The MuJoCo gateway publishes `/sim/state` from the
+**What exists today.** A simulated camera (in the standalone `vision`
+repository) draws the field's tags from the robot's true pose on `/sim/state`
+and runs the real detector on the image. The MuJoCo gateway publishes `/sim/state` from the
 MuJoCo chassis, so a camera node follows the MuJoCo robot without any
-change. Two limits, both stated in `sim_camera.h`:
+change. Two limits remain:
 
 - nothing occludes a tag: the renderer knows the tag layout, not the field;
 - the pose is flat: `/sim/state` is x, y and yaw, and the camera is placed
@@ -215,7 +214,7 @@ rules.
 **What it gives.** Pose-estimator covariance that varies with viewing angle
 and further GPU tuning of the macOS Metal AprilTag backend.
 
-**What exists today.** `talOS/vision` provides isotropic/range-based
+**What exists today.** The standalone `vision` repository provides isotropic/range-based
 uncertainty and a working Metal backend that already leaves CPU headroom on
 the Mac mini.
 

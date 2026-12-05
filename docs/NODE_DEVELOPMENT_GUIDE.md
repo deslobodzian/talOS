@@ -132,12 +132,11 @@ a node of the session before may still hold the same camera or port, and
 the probe runs the constructor but never the loop. The framework keeps its
 own shared memory, registry and hardware link out of the probe; a camera, a
 socket or a file the node opens itself it keeps out on its own, since
-nothing in `talOS/node` or `talOS/vision` checks it. Open such a device
+nothing in `talOS/node` checks it. Open such a device
 only once the loop runs (from `update()`, or on a worker that waits for
 `update()` to hand it the time), or skip it when `describing()`. A camera
-source opens nothing when it is made
-(`talos::vision::playback::CreateCameraSource`); its `Start()` opens the
-camera, or indexes and decodes a `recording:` directory:
+source in the standalone `vision` repository opens nothing when it is made;
+its `Start()` opens the camera, or indexes and decodes a `recording:` directory:
 
 ```cpp
 state_ = node.publish<geometry::PoseObservation>("state");  // either way
@@ -288,9 +287,7 @@ call: start none whose work is unbounded.
 
 A library may start a thread pool of its own from the thread that first needs
 it, and on Linux the pool's threads take that thread's nice value (and
-`SCHED_OTHER`, by the reset above, when it is a realtime loop). OpenCV does:
-in `talOS/vision` only converting an RGB, BGR or BGRA frame to gray starts
-its pool (gray, YUYV and MJPEG capture never do). So call an
+`SCHED_OTHER`, by the reset above, when it is a realtime loop). So call an
 image-processing library from a worker thread that called
 `ConfigureBackgroundThread()`, never from `update()` (RULES.md 3): on Linux
 a pool created from that worker inherits its background priority, and one

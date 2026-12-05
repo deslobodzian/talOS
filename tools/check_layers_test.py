@@ -101,7 +101,6 @@ GRAPH = {
     "//talOS/aiming:aiming": (None, ["//talOS/geometry:geometry",
                                      "//talOS/msgs:geometry"]),
     "//talOS/msgs:geometry": (None, []),
-    "//talOS/vision:vision": (None, ["//talOS/geometry:geometry"]),
     "//talOS/simulation/mujoco:world_rules": (None, []),
     "//talOS/simulation/mujoco:plant": (None, ["//talOS/simulation/mujoco:world_rules",
                                                "//talOS/hardware:hardware",
@@ -473,7 +472,7 @@ class CheckLayersTest(unittest.TestCase):
                 ("//talOS/launcher:launcher",
                  "//bench/main_processor/motor:motor"),
                 ("//talOS/telemetry:node", "//studio:bridge"),
-                ("//talOS/geometry:geometry", "//talOS/vision:vision"),
+                ("//talOS/geometry:geometry", "//talOS/trajectory:trajectory"),
                 ("//talOS/python:talos", "//talOS/node:node"),
                 ("//bench/main_processor/swerve_module:swerve_module",
                  "//bench/main_processor/motor:motor"),
@@ -555,7 +554,7 @@ class CheckLayersTest(unittest.TestCase):
         gripper = "//tools/scaffold_testdata/gripper:gripper"
         for label, graph, visibility, finding in (
                 ("talOS below them",
-                 with_edge("//talOS/vision:vision", gripper), None,
+                 with_edge("//talOS/geometry:geometry", gripper), None,
                  "talOS/ below robots"),
                 ("a privileged target visible to them", GRAPH,
                  dict(VISIBILITY, **{"//talOS/rtms:rtms": VISIBILITY[
@@ -3666,13 +3665,13 @@ class PublicLibraryDepsTest(unittest.TestCase):
                  "//talOS/mechanisms:mechanisms lists the privileged "
                  "//talOS/rtms in deps"),
                 ("public by the package default",
-                 {"talOS/vision/BUILD.bazel":
+                 {"talOS/geometry/BUILD.bazel":
                   'package(default_visibility = ["//visibility:public"])\n'
                   'cc_library(name = "pipeline", deps = [":inner"])\n'
                   'cc_library(\n    name = "inner",\n'
                   '    visibility = ["//visibility:private"],\n'
                   '    deps = ["//talOS/ipc"],\n)\n'},
-                 "//talOS/vision:pipeline -> //talOS/vision:inner -> "
+                 "//talOS/geometry:pipeline -> //talOS/geometry:inner -> "
                  "//talOS/ipc:ipc"),
                 ("visible to one robot package",
                  {"talOS/teleop/BUILD":
@@ -3926,28 +3925,26 @@ class PublicLibraryDepsTest(unittest.TestCase):
                 self.assertIn(said, out)
 
     # REQ-SAFE-27: a header a privileged target shares with a library of
-    # its package that declares it (the privileged target implements it,
-    # as //talOS/vision/capture:avfoundation does for :capture, or
-    # re-lists it, as //talOS/hardware:codecs does config.h) is that
-    # library's, while the two are joined by a dependency and the source
-    # scan lets robot code include its path.
+    # its package that declares it (as //talOS/hardware:codecs re-lists
+    # :config's config.h) is that library's, while the two are joined by
+    # a dependency and the source scan lets robot code include its path.
     def test_a_header_shared_with_its_declaring_library_passes(self):
-        capture = (
-            'objc_library(\n    name = "avfoundation",\n'
-            '    hdrs = ["source.h"],\n'
-            '    visibility = ["//talOS/vision/capture:__pkg__"],\n)\n'
-            'cc_library(\n    name = "capture",\n    hdrs = ["source.h"],\n'
-            '    implementation_deps = [":avfoundation"],\n'
+        hardware = (
+            'cc_library(\n    name = "codecs",\n'
+            '    hdrs = ["config.h"],\n'
+            '    deps = [":config"],\n'
+            '    visibility = ["//talOS:__subpackages__"],\n)\n'
+            'cc_library(\n    name = "config",\n    hdrs = ["config.h"],\n'
             '    visibility = ["//visibility:public"],\n)\n')
         failures, out = run_public_library_deps(
-            extra={"talOS/vision/capture/BUILD": capture})
+            extra={"talOS/hardware/BUILD": hardware})
         self.assertEqual(failures, 0, out)
         failures, out = run_public_library_deps(extra={
-            "talOS/vision/capture/BUILD": capture.replace(
-                '    implementation_deps = [":avfoundation"],\n', '')})
+            "talOS/hardware/BUILD": hardware.replace(
+                '    deps = [":config"],\n', '')})
         self.assertEqual(failures, 1, out)
         self.assertIn("a file of the privileged "
-                      "//talOS/vision/capture:avfoundation", out)
+                      "//talOS/hardware:codecs", out)
 
 
 if __name__ == "__main__":

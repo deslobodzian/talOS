@@ -20,8 +20,8 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
 - nothing under talOS/ depends on a robot, an example, the bench, the
   scaffold goldens (tools/scaffold_testdata), a controller processor's
   program or studio/;
-- talOS/geometry never depends on talOS/vision, talOS/trajectory, or
-  talOS/aiming; non-testonly talOS/trajectory depends within talOS/ only on
+- talOS/geometry never depends on talOS/trajectory or talOS/aiming;
+  non-testonly talOS/trajectory depends within talOS/ only on
   talOS/geometry; non-testonly talOS/aiming depends within talOS/ only on
   talOS/geometry and talOS/msgs;
 - only talOS/simulation/mujoco/... links or has visibility to C++ libraries
@@ -236,9 +236,8 @@ a file attribute in a package holding a privileged target (fail closed).
 A header a privileged target shares with a library of its package that
 declares it in `hdrs`, joined to it by a dependency either way, is that
 library's unless the source scan forbids robot code to include its path
-(//talOS/vision/capture:capture declares the header its privileged
-:avfoundation implements; //talOS/hardware:codecs re-lists :config's
-config.h). talos_messages is read as its definition in
+(//talOS/hardware:codecs re-lists :config's config.h). talos_messages is read
+as its definition in
 talOS/build/contract.bzl expands it, from that body on every run, and
 flatbuffer_cc_library as handing on its `deps` (its own are @flatbuffers
 targets). It fails closed on a missing or unparsable BUILD file, a talOS
@@ -338,7 +337,6 @@ BESIDE_THE_STACK = (
     "talOS/protocol",
     "talOS/schema",
     "talOS/trajectory",
-    "talOS/vision",
 )
 
 # Robot code and what sits beside talOS; talOS never depends on them. An
@@ -437,7 +435,6 @@ RESTRICTED_INTERNAL_TARGETS = (
     "talOS/memory:residency",
     "talOS/memory:lock_file",
     *_PRIVILEGED_FRAMEWORK_LIBRARIES,
-    "talOS/vision/capture:avfoundation",
 )
 # Hardware wire and raw IPC targets: never //visibility:public, and not visible
 # to any node package except WIRE_CLI_PACKAGES (which host standalone dev CLIs).
@@ -767,9 +764,9 @@ def checks(node_packages, robots=()):
                         "talOS/...",
                         tuple(recursive(p) for p in outside_talos)))
     result.append(Check(
-        "talOS/geometry below talOS/vision, talOS/trajectory and talOS/aiming",
+        "talOS/geometry below talOS/trajectory and talOS/aiming",
         "talOS/geometry/...",
-        ("talOS/vision/...", "talOS/trajectory/...", "talOS/aiming/...")))
+        ("talOS/trajectory/...", "talOS/aiming/...")))
     result.append(Check(
         "talOS/trajectory depends within talOS/ only on talOS/geometry",
         "talOS/trajectory/...", ("talOS/...",), kind="direct",

@@ -151,25 +151,10 @@ carry `no_asan` and `no_tsan`, with the reason beside each BUILD tag.
 so their windows cannot hold. The nightly macOS sanitizer legs filter that tag (locally, add
 `--test_tag_filters=-no_asan,-no_macos_sanitizer` or the `tsan` equivalent);
 the Linux legs run them. No
-project-code sanitizer findings are suppressed. Linux `metal` tests exercise CPU
-fallback, not Apple Metal execution; GPU-only tests are skipped or compiled out.
+project-code sanitizer findings are suppressed.
 
 Third-party patches in `third_party/` that sanitizer runs depend on:
 
-- `third_party/apriltag_unionfind_atomic.patch`: AprilTag 3.4.5's union-find parents use
-  relaxed atomic accesses, so parallel gradient row bands may compress
-  overlapping paths. `//talOS/vision/sanitizer:parallel_detector_test` runs the
-  Linux production CPU settings (two detector workers, decimation 2, sigma 0,
-  edge refinement) under TSan.
-- `third_party/opencv_thread_pool_atomic.patch`: OpenCV 4.12's pthread pool `isActive` flag
-  is atomic. The same test's OpenCV case requests four workers and converts
-  colour through `CpuAprilTagBackend::Execute`'s `cvtColor`; Apple's GCD
-  backend ignores the requested size, so only Linux runs exercise the patch.
-  It is a `single_version_override`, which Bazel applies only in the root
-  module: a repository that depends on talOS builds OpenCV unpatched, and
-  only its `--config=tsan` runs report that flag's race. (talOS fetches
-  toml++ as its own patched archive instead, so its parser patch reaches
-  every repository that depends on talOS.)
 - `third_party/mujoco_mesh_transformed_init.patch`: MuJoCo 3.17.0's
   `mjCMesh_::transformed_` (`src/user/user_objects.h`) is initialised to
   `false`; upstream leaves it uninitialised, and the copy every nested
@@ -188,14 +173,6 @@ Third-party patches in `third_party/` that sanitizer runs depend on:
   welded robot) gives them NULL, empty arrays when it compiles and steps,
   which UBSan reports. A zero-length copy does nothing either way, so
   behaviour is unchanged.
-- `third_party/apriltag_pjpeg_bounds.patch`: bounds, overflow, malformed-header/file,
-  and restart-marker (`RST`) DC-predictor fixes in AprilTag's JPEG decoder (`pjpeg.c`),
-  used only by the offline `DetectImageFile` API; live capture passes raw GREY/YUYV
-  buffers to `Detect`. `//talOS/vision/sanitizer:jpeg_loader_test` runs 64 deterministic
-  corrupt-scan variants of one fixture photograph (memory safety under ASan/UBSan),
-  regression cases for empty/missing-scan inputs, marker lengths < 2, truncated DHT
-  segments, and directory paths, plus a multi-component `RST` decode check; intact
-  photographs are decoded in `//talOS/vision/apriltag:cpu_apriltag_backend_test`.
 - `third_party/uws_security_and_ub.patch`: fixes three null-pointer UBs in
   uWebSockets v20.51.0 (Safari 15 upgrade `memset` without
   `Sec-WebSocket-Extensions`, `>= 16 KiB` `formatMessage` `memcpy`, and
@@ -203,9 +180,11 @@ Third-party patches in `third_party/` that sanitizer runs depend on:
   `--config=asan`, plus RFC 9110/9112 header and chunk-hex hardening. Applied
   to `uWebSockets` via `http_archive` in `MODULE.bazel`.
 
-The three MuJoCo patches are, like OpenCV's, a root-only
+The three MuJoCo patches are a root-only
 `single_version_override`: a repository that depends on talOS builds MuJoCo
-unpatched, and only its `--config=asan` runs report these.
+unpatched, and only its `--config=asan` runs report these. (talOS fetches
+toml++ as its own patched archive instead, so its parser patch reaches every
+repository that depends on talOS.)
 
 ## Building without a network
 

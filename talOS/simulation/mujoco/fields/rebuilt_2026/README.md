@@ -5,7 +5,7 @@
 TOWERs, both DEPOTs, both OUTPOSTs, the 32 AprilTag panels and all 504 FUEL
 (REQ-DEV-38). `generate_field.py` (stdlib only) builds it at build time from
 the dimension table at its top and the official tag poses
-(`//talOS/vision/testdata:2026-rebuilt-welded.json`); nothing generated is
+(`2026-rebuilt-welded.json` beside it); nothing generated is
 checked in. Packages under `//talOS/simulation` take the file as `data`
 through `:rebuilt_2026`. `:rebuilt_2026_glb` writes the same field for
 viewers ([Viewing the field](#viewing-the-field)).
