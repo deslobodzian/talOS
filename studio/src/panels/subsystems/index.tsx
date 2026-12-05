@@ -6,7 +6,7 @@
 // current error.
 //
 // Robot-agnostic: subsystem owners, channels and pairs are all discovered by
-// shape (data/discovery.ts and pairing.ts), never by a hard-coded 2026 name.
+// shape (data/discovery.ts and pairing.ts), never by a hard-coded robot's name.
 
 import {useMemo} from 'react';
 

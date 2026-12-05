@@ -1,5 +1,5 @@
 // Subsystems panel: pairing heuristic, config parsing, and the rendered
-// latency and demand-vs-measured error of a populated (2026-shaped) studio.
+// latency and demand-vs-measured error of a populated (competition-robot-shaped) studio.
 
 import assert from 'node:assert/strict';
 import {test} from 'node:test';

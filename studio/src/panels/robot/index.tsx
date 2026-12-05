@@ -2,7 +2,7 @@
 // now". A dense grid of cards over Driver Station, routine and phase, power,
 // link, pose, alerts, the discovered subsystems and cameras, and the recent
 // event feed. It reads only through the data hooks and discovers
-// owners/channels by shape, so it stays robot-agnostic: no 2026 node names are hard-coded here.
+// owners/channels by shape, so it stays robot-agnostic: no robot's node names are hard-coded here.
 
 import {useMemo} from 'react';
 import type {ReactNode} from 'react';

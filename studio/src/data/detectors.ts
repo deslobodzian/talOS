@@ -5,7 +5,7 @@
 // edge-triggered so it only reports transitions.
 //
 // Detectors are generic by channel-name pattern, so Studio stays
-// robot-agnostic: no 2026 node names appear here. The reserved `hw` owner is
+// robot-agnostic: no robot's node names appear here. The reserved `hw` owner is
 // part of the telemetry schema, not a robot name.
 
 import type {Snapshot} from '../core';
