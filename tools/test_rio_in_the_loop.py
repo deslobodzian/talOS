@@ -748,8 +748,9 @@ def subject_config(config, output):
     subject's [[subsystems]] entry with its paths made absolute, so its
     subsystem file is read in place: the same robot settings, devices, CAN
     ids and buses, with the subject's drive motor first, and nothing copied
-    by hand. [studio] and [simulation] (including [simulation.*] and
-    [[simulation.*]]) are left out (no Studio or physics simulator runs here).
+    by hand. [studio], [field] and [simulation] (including [simulation.*] and
+    [[simulation.*]]) are left out (no Studio, field display or physics
+    simulator runs here).
     It is cut line by
     line, not through tomllib, which the system python3 the sim_gateway mode
     supports (3.8) lacks, and it fails closed: a top-level key, a table it
@@ -777,17 +778,17 @@ def subject_config(config, output):
     for bracket, name, lines in blocks:
         if name == "robot" or name.startswith("robot."):
             kept += lines
-        elif bracket == "[" and name == "studio":
+        elif bracket == "[" and name in ("studio", "field"):
             continue
         elif (bracket == "[" and name == "simulation") or name.startswith(
                 "simulation."):
             continue
         elif bracket != "[[" or name != "subsystems":
             raise RuntimeError(f"{config}: {lines[0].strip()} is not "
-                               f"[robot], [robot.*], [studio], [simulation], "
-                               f"[simulation.*], [[simulation.*]] or "
-                               f"[[subsystems]], so the subject config "
-                               f"would drop it")
+                               f"[robot], [robot.*], [studio], [field], "
+                               f"[simulation], [simulation.*], "
+                               f"[[simulation.*]] or [[subsystems]], so the "
+                               f"subject config would drop it")
         else:
             names = [m.group(1) for m in map(TOML_NAME.match, lines) if m]
             if names != [SUBJECT]:

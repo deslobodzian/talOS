@@ -3,11 +3,14 @@
 import collections
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
+
+from python.runfiles import runfiles
 
 from tools import check_layers
 from tools import sharded_test_loader
@@ -3254,15 +3257,22 @@ class CheckRobotPythonTest(unittest.TestCase):
                 self.assertIn(said, out)
 
     # Standalone robot repositories (without talOS/) can run --source-only with
-    # --root and still catch C++ and Python layer bypasses.
+    # --root (including relative --root under BUILD_WORKING_DIRECTORY and
+    # omitted --root under BUILD_WORKSPACE_DIRECTORY) and still catch C++,
+    # Python private-API, and C ABI symbol bypasses.
     def test_standalone_root_source_only_checks_external_robot_repo(self):
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "check_layers.py")
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("GIT_")
+               and k not in ("BUILD_WORKSPACE_DIRECTORY",
+                             "BUILD_WORKING_DIRECTORY")}
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
         with tempfile.TemporaryDirectory() as tmp:
+            other = os.path.join(tmp, "other")
+            os.makedirs(other)
             repo = os.path.join(tmp, "robot")
             os.makedirs(os.path.join(repo, "main_processor", "arm"))
             subprocess.run(["git", "init", "-q", "--template="], cwd=repo,
@@ -3273,16 +3283,73 @@ class CheckRobotPythonTest(unittest.TestCase):
             subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
             proc = subprocess.run(
                 [sys.executable, script, "--source-only", "--root", repo],
-                cwd=tmp, env=env, capture_output=True, text=True)
+                cwd=other, env=env, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            # Without --root, `bazel run @talos//tools:check_layers` defaults
+            # to BUILD_WORKSPACE_DIRECTORY.
+            proc = subprocess.run(
+                [sys.executable, script, "--source-only"],
+                cwd=other, env={**env, "BUILD_WORKSPACE_DIRECTORY": repo},
+                capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            # Relative --root (`.` or a relative subdir) resolves against
+            # BUILD_WORKING_DIRECTORY instead of os.getcwd().
+            for rel_root, work_dir in ((".", repo), ("robot", tmp)):
+                with self.subTest(rel_root=rel_root):
+                    proc = subprocess.run(
+                        [sys.executable, script, "--source-only",
+                         "--root", rel_root],
+                        cwd=other,
+                        env={**env, "BUILD_WORKING_DIRECTORY": work_dir},
+                        capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 0,
+                                     proc.stdout + proc.stderr)
+            # Empty --root still fails closed even when BUILD_WORKING_DIRECTORY
+            # is set.
+            proc = subprocess.run(
+                [sys.executable, script, "--source-only", "--root", ""],
+                cwd=other, env={**env, "BUILD_WORKING_DIRECTORY": repo},
+                capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
             with open(os.path.join(repo, "main_processor", "arm", "arm.py"),
                       "w") as f:
                 f.write("import talos._abi\n")
             proc = subprocess.run(
                 [sys.executable, script, "--source-only", "--root", repo],
-                cwd=tmp, env=env, capture_output=True, text=True)
+                cwd=other, env=env, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             self.assertIn("`talos._abi`", proc.stdout + proc.stderr)
+            # C ABI symbol strings must also be caught in standalone mode
+            # (proves talOS/node_api/node_api.h was actually loaded), including
+            # through the exported //tools:check_layers py_binary.
+            with open(os.path.join(repo, "main_processor", "arm", "arm.py"),
+                      "w") as f:
+                f.write('SYM = "talos_node_publish"\n')
+            proc = subprocess.run(
+                [sys.executable, script, "--source-only", "--root", repo],
+                cwd=other, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("talos_node_publish", proc.stdout + proc.stderr)
+            rf = runfiles.Create()
+            binary = rf.Rlocation("_main/tools/check_layers")
+            self.assertTrue(binary and os.path.exists(binary), binary)
+            # Clear the test's own runfiles env so //tools:check_layers must
+            # locate talOS API metadata via its own declared `data` runfiles.
+            bin_env = {
+                k: v for k, v in env.items()
+                if not k.startswith("RUNFILES_")
+                and k not in ("JAVA_RUNFILES", "PYTHON_RUNFILES")
+            }
+            bin_env["BUILD_WORKING_DIRECTORY"] = repo
+            bin_proc = subprocess.run(
+                [binary, "--source-only", "--root", "."],
+                cwd=other,
+                env=bin_env,
+                capture_output=True, text=True)
+            self.assertEqual(bin_proc.returncode, 1,
+                             bin_proc.stdout + bin_proc.stderr)
+            self.assertIn("talos_node_publish",
+                          bin_proc.stdout + bin_proc.stderr)
             with open(os.path.join(repo, "main_processor", "arm", "arm.py"),
                       "w") as f:
                 f.write("import talos\n")
@@ -3292,9 +3359,89 @@ class CheckRobotPythonTest(unittest.TestCase):
             subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
             proc = subprocess.run(
                 [sys.executable, script, "--source-only", "--root", repo],
-                cwd=tmp, env=env, capture_output=True, text=True)
+                cwd=other, env=env, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             self.assertIn("talOS/rtms/ring.h", proc.stdout + proc.stderr)
+
+    # REQ-CONTRACT-15: standalone mode fails closed if talOS/node_api/node_api.h
+    # or talOS/python/talos/*.py cannot be located (never silently skipping
+    # C ABI / private API checks), and resolves them from RUNFILES_MANIFEST_FILE
+    # when run outside a checkout (--nobuild_runfile_links / --build_python_zip).
+    def test_standalone_fails_closed_without_talos_api_and_loads_manifest(self):
+        tools_dir = os.path.dirname(os.path.abspath(__file__))
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith(("GIT_", "RUNFILES_"))
+            and k not in ("BUILD_WORKSPACE_DIRECTORY",
+                          "BUILD_WORKING_DIRECTORY",
+                          "JAVA_RUNFILES", "PYTHON_RUNFILES", "PYTHONPATH",
+                          "PYTHONSAFEPATH")
+        }
+        clean_env.update(
+            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+            GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+            GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "robot")
+            os.makedirs(os.path.join(repo, "main_processor", "arm"))
+            subprocess.run(["git", "init", "-q", "--template="], cwd=repo,
+                           env=clean_env, check=True)
+            arm_py = os.path.join(repo, "main_processor", "arm", "arm.py")
+            with open(arm_py, "w", encoding="utf-8") as f:
+                f.write('SYM = "talos_node_publish"\n')
+            subprocess.run(["git", "add", "."], cwd=repo, env=clean_env,
+                           check=True)
+
+            fake_talos = os.path.join(tmp, "fake_talos")
+            fake_tools = os.path.join(fake_talos, "tools")
+            os.makedirs(fake_tools)
+            for name in ("check_layers.py", "bazel_query.py"):
+                shutil.copyfile(os.path.join(tools_dir, name),
+                                os.path.join(fake_tools, name))
+            isolated = os.path.join(fake_tools, "check_layers.py")
+
+            # Missing both talOS/python/talos/*.py and talOS/node_api/node_api.h.
+            proc = subprocess.run(
+                [sys.executable, isolated, "--source-only", "--root", repo],
+                cwd=tmp, env=clean_env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("talOS/node_api/node_api.h", proc.stderr)
+            self.assertIn("talOS/python/talos/*.py", proc.stderr)
+
+            # Present talOS/python/talos/__init__.py, still missing node_api.h.
+            py_dir = os.path.join(fake_talos, "talOS", "python", "talos")
+            os.makedirs(py_dir)
+            py_init = os.path.join(py_dir, "__init__.py")
+            with open(py_init, "w", encoding="utf-8") as f:
+                f.write("__all__ = ['Node']\n")
+            proc = subprocess.run(
+                [sys.executable, isolated, "--source-only", "--root", repo],
+                cwd=tmp, env=clean_env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("talOS/node_api/node_api.h", proc.stderr)
+
+            # Remove fake_talos/talOS so only RUNFILES_MANIFEST_FILE supplies
+            # the API files (as under --nobuild_runfile_links).
+            shutil.rmtree(os.path.join(fake_talos, "talOS"))
+            data_dir = os.path.join(tmp, "rf_data")
+            os.makedirs(data_dir)
+            manifest_py = os.path.join(data_dir, "init.py")
+            manifest_hdr = os.path.join(data_dir, "node_api.h")
+            with open(manifest_py, "w", encoding="utf-8") as f:
+                f.write("__all__ = ['Node']\n")
+            with open(manifest_hdr, "w", encoding="utf-8") as f:
+                f.write("void talos_node_publish(void);\n")
+            manifest = os.path.join(tmp, "runfiles.manifest")
+            with open(manifest, "w", encoding="utf-8") as f:
+                f.write(f"talos/talOS/python/talos/__init__.py {manifest_py}\n")
+                f.write(f"talos/talOS/node_api/node_api.h {manifest_hdr}\n")
+            proc = subprocess.run(
+                [sys.executable, isolated, "--source-only", "--root", repo],
+                cwd=tmp,
+                env={**clean_env, "RUNFILES_MANIFEST_FILE": manifest},
+                capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("talos_node_publish", proc.stdout + proc.stderr)
 
     # REQ-CONTRACT-16, REQ-CONTRACT-48: in a standalone robot repository
     # checked with `--source-only --root`, a verified MuJoCo gateway plugin
@@ -3303,7 +3450,10 @@ class CheckRobotPythonTest(unittest.TestCase):
             self):
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "check_layers.py")
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("GIT_")
+               and k not in ("BUILD_WORKSPACE_DIRECTORY",
+                             "BUILD_WORKING_DIRECTORY")}
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")

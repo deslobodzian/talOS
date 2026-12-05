@@ -1120,8 +1120,9 @@ class Bazel:
     """Answers the checks with `bazel query` in the current workspace, whose
     in-tree robots' roots are `robots` (robot_roots)."""
 
-    def __init__(self, robots=()):
+    def __init__(self, robots=(), cwd=None):
         self.robots = tuple(robots)
+        self.cwd = cwd
 
     def query(self, expr, output="label", allow_external_exit_3=True):
         # --keep_going: some external packages cannot load on every host
@@ -1132,7 +1133,7 @@ class Bazel:
         proc = subprocess.run(
             ["bazel", "query", "--keep_going", "--noimplicit_deps",
              "--noshow_progress", f"--output={output}", expr],
-            capture_output=True, text=True, check=False)
+            cwd=self.cwd, capture_output=True, text=True, check=False)
         if proc.returncode not in (0, 3):
             sys.stderr.write(proc.stderr)
             raise RuntimeError(f"bazel query failed ({proc.returncode}): "
@@ -5505,6 +5506,156 @@ def read_source_file(path, root=None):
         return f.read()
 
 
+def _read_utf8_file(full_path):
+    with open(full_path, "r", encoding="utf-8-sig") as f:
+        return f.read()
+
+
+def _parse_runfiles_manifest(manifest_path):
+    """Maps Bazel runfiles logical path -> target filesystem path."""
+    mapping = {}
+    with open(manifest_path, "rb") as f:
+        for raw in f:
+            line = raw.decode("utf-8", "surrogateescape").rstrip("\n")
+            if not line:
+                continue
+            if line.startswith(" "):
+                rpath, _, target = line[1:].partition(" ")
+                rpath = (rpath.replace("\\s", " ")
+                         .replace("\\n", "\n")
+                         .replace("\\b", "\\"))
+            else:
+                rpath, _, target = line.partition(" ")
+            if target:
+                mapping[rpath] = target
+    return mapping
+
+
+def _collect_talos_api_from_dir(base_dir, follow_symlinks=False):
+    """Collects {logical_path: full_path} for talOS/python/talos/*.py and
+    talOS/node_api/node_api.h under `base_dir`."""
+    found = {}
+    py_dir = os.path.join(base_dir, "talOS", "python", "talos")
+    if os.path.isdir(py_dir):
+        for name in sorted(os.listdir(py_dir)):
+            if not name.endswith(".py"):
+                continue
+            full = os.path.join(py_dir, name)
+            if not follow_symlinks and os.path.islink(full):
+                continue
+            if os.path.isfile(full):
+                found[f"{TALOS_PYTHON_PACKAGE}{name}"] = full
+    hdr = os.path.join(base_dir, NODE_API_HEADER)
+    if (follow_symlinks or not os.path.islink(hdr)) and os.path.isfile(hdr):
+        found[NODE_API_HEADER] = hdr
+    return found
+
+
+def _has_complete_talos_api(found):
+    has_py = any(
+        p.startswith(TALOS_PYTHON_PACKAGE) and p.endswith(".py")
+        and "/" not in p[len(TALOS_PYTHON_PACKAGE):]
+        for p in found
+    )
+    return has_py and NODE_API_HEADER in found
+
+
+def _load_standalone_talos_api(talos_root):
+    """Locates talOS/python/talos/*.py and talOS/node_api/node_api.h for
+    standalone robot repository checks, searching `talos_root` and then
+    Bazel runfiles (manifest or directory, including --build_python_zip and
+    --nobuild_runfile_links). Fails closed if either is missing or unreadable.
+    """
+    found = _collect_talos_api_from_dir(talos_root, follow_symlinks=False)
+    if _has_complete_talos_api(found):
+        reader = (lambda p: read_source_file(p, root=talos_root))
+        try:
+            reader(NODE_API_HEADER)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise RuntimeError(
+                f"cannot read {NODE_API_HEADER} under {talos_root}: {exc} "
+                f"(fail closed)") from exc
+        return sorted(found), reader
+
+    rf_env = dict(os.environ)
+    repo = "_main"
+    try:
+        from python.runfiles import runfiles as bazel_runfiles
+        rf = bazel_runfiles.Create()
+        if rf is not None:
+            rf_env.update(rf.EnvVars())
+            repo = rf.CurrentRepository() or "_main"
+    except ImportError:
+        pass
+
+    manifest = rf_env.get("RUNFILES_MANIFEST_FILE")
+    if manifest and os.path.isfile(manifest):
+        try:
+            entries = _parse_runfiles_manifest(manifest)
+        except OSError:
+            entries = {}
+        prefixes = (f"{repo}/",) if repo != "_main" else ("_main/", "talos/")
+        for prefix in prefixes:
+            rf_found = {}
+            for rpath, target in entries.items():
+                if not rpath.startswith(prefix):
+                    continue
+                rel = rpath[len(prefix):]
+                if rel == NODE_API_HEADER or (
+                    rel.startswith(TALOS_PYTHON_PACKAGE)
+                    and rel.endswith(".py")
+                    and "/" not in rel[len(TALOS_PYTHON_PACKAGE):]
+                ):
+                    if os.path.isfile(target):
+                        rf_found[rel] = target
+            if _has_complete_talos_api(rf_found):
+                try:
+                    _read_utf8_file(rf_found[NODE_API_HEADER])
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise RuntimeError(
+                        f"cannot read {NODE_API_HEADER} from runfiles "
+                        f"manifest: {exc} (fail closed)") from exc
+                return (sorted(rf_found),
+                        lambda p, m=rf_found: _read_utf8_file(m[p]))
+
+    rf_dir = rf_env.get("RUNFILES_DIR")
+    if rf_dir and os.path.isdir(rf_dir):
+        candidates = (repo,) if repo != "_main" else ("_main", "talos")
+        for cand in candidates:
+            base = os.path.join(rf_dir, cand)
+            if os.path.isdir(base):
+                rf_found = _collect_talos_api_from_dir(
+                    base, follow_symlinks=True)
+                if _has_complete_talos_api(rf_found):
+                    try:
+                        _read_utf8_file(rf_found[NODE_API_HEADER])
+                    except (OSError, UnicodeDecodeError) as exc:
+                        raise RuntimeError(
+                            f"cannot read {NODE_API_HEADER} from runfiles: "
+                            f"{exc} (fail closed)") from exc
+                    return (sorted(rf_found),
+                            lambda p, m=rf_found: _read_utf8_file(m[p]))
+
+    missing = []
+    if not any(p.startswith(TALOS_PYTHON_PACKAGE) for p in found):
+        missing.append(f"{TALOS_PYTHON_PACKAGE}*.py")
+    if NODE_API_HEADER not in found:
+        missing.append(NODE_API_HEADER)
+    raise RuntimeError(
+        f"cannot locate talOS API metadata ({', '.join(missing)}) under "
+        f"{talos_root} or Bazel runfiles (fail closed)")
+
+
+def _resolve_root(arg_root):
+    if arg_root is None:
+        return os.environ.get("BUILD_WORKSPACE_DIRECTORY") or None
+    if arg_root and not os.path.isabs(arg_root):
+        base = os.environ.get("BUILD_WORKING_DIRECTORY")
+        if base:
+            return os.path.join(base, arg_root)
+    return arg_root
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Checks Bazel layer dependencies and C++ RULES.md 2 bypasses.")
@@ -5516,7 +5667,7 @@ def main(argv=None):
         help="Check the git repository rooted at DIR (standalone robot repos "
              "without talOS/ run source, Python, and MuJoCo checks).")
     args = parser.parse_args(argv)
-    root = args.root
+    root = _resolve_root(args.root)
     if root is not None and not os.path.isdir(root):
         print(f"check_layers: --root is not a directory: {root}",
               file=sys.stderr)
@@ -5534,7 +5685,7 @@ def main(argv=None):
                   "--source-only", file=sys.stderr)
             return 2
         robots = robot_roots(files)
-        failures += run(Bazel(robots), robots=robots)
+        failures += run(Bazel(robots, cwd=root), robots=robots)
     reader = (lambda p: read_source_file(p, root=root))
     symlink_check = (lambda p: _has_symlink_component(
         os.path.join(root, p) if root is not None else p, root=root))
@@ -5552,15 +5703,11 @@ def main(argv=None):
         mujoco_plugin_packages=plugin_packages)
     talos_files, talos_read = None, None
     if standalone:
-        if os.path.isdir(os.path.join(talos_root, "talOS", "python", "talos")):
-            talos_files = [
-                os.path.relpath(os.path.join(d, f), talos_root).replace(
-                    os.sep, "/")
-                for sub in ("talOS/python/talos", "talOS/node_api")
-                for d, _, fs in os.walk(os.path.join(talos_root, sub))
-                for f in fs
-            ]
-            talos_read = (lambda p: read_source_file(p, root=talos_root))
+        try:
+            talos_files, talos_read = _load_standalone_talos_api(talos_root)
+        except RuntimeError as exc:
+            print(f"check_layers: {exc}", file=sys.stderr)
+            return 2
     failures += run_python_checks(
         files, reader, is_symlink=symlink_check,
         talos_files=talos_files, talos_read=talos_read)

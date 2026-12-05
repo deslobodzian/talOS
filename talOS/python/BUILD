@@ -150,6 +150,13 @@ py_test(
 
 _TALOS_PY_SRCS = glob(["talos/**/*.py"])
 
+# Read by //tools:check_layers when checking standalone robot repositories.
+filegroup(
+    name = "talos_py_sources",
+    srcs = _TALOS_PY_SRCS,
+    visibility = ["//tools:__pkg__"],
+)
+
 py_test(
     name = "api_parity_test",
     size = "small",

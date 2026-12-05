@@ -134,7 +134,10 @@ class CheckLinksTest(unittest.TestCase):
 
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "check_links.py")
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("GIT_")
+               and k not in ("BUILD_WORKSPACE_DIRECTORY",
+                             "BUILD_WORKING_DIRECTORY")}
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
@@ -150,6 +153,25 @@ class CheckLinksTest(unittest.TestCase):
                                   cwd=tmp, env=env, capture_output=True,
                                   text=True)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            # Without --root, `bazel run @talos//tools:check_links` defaults
+            # to BUILD_WORKSPACE_DIRECTORY; relative --root (`.` or a relative
+            # subdir) resolves against BUILD_WORKING_DIRECTORY instead of cwd.
+            other = os.path.join(tmp, "other")
+            os.makedirs(other)
+            proc = subprocess.run(
+                [sys.executable, script], cwd=other,
+                env={**env, "BUILD_WORKSPACE_DIRECTORY": repo},
+                capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            for rel_root, work_dir in ((".", repo), ("repo", tmp)):
+                with self.subTest(rel_root=rel_root):
+                    proc = subprocess.run(
+                        [sys.executable, script, "--root", rel_root],
+                        cwd=other,
+                        env={**env, "BUILD_WORKING_DIRECTORY": work_dir},
+                        capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 0,
+                                     proc.stdout + proc.stderr)
             with open(os.path.join(repo, "README.md"), "w") as f:
                 f.write("[bad](missing.md)\n")
             proc = subprocess.run([sys.executable, script, "--root", repo],

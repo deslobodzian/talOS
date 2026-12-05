@@ -1863,6 +1863,12 @@ def main(argv=None):
                 "usage: lint_test_time.py [--base REV] [--root DIR] "
                 "[--allowlist PATH]", file=sys.stderr)
             return 2
+    workspace = os.environ.get("BUILD_WORKSPACE_DIRECTORY") or None
+    working = os.environ.get("BUILD_WORKING_DIRECTORY") or None
+    if root is None:
+        root = workspace
+    elif root and not os.path.isabs(root) and working is not None:
+        root = os.path.join(working, root)
     if root is not None and not os.path.isdir(root):
         print(f"lint_test_time: --root is not a directory: {root}",
               file=sys.stderr)
@@ -1886,8 +1892,13 @@ def main(argv=None):
             print(f"lint_test_time: {exc}", file=sys.stderr)
             return 2
     if allowlist_path is not None:
+        resolved_allowlist = allowlist_path
+        if not os.path.isabs(allowlist_path):
+            base_dir = os.environ.get("BUILD_WORKING_DIRECTORY") or workspace
+            if base_dir is not None:
+                resolved_allowlist = os.path.join(base_dir, allowlist_path)
         try:
-            with open(allowlist_path, encoding="utf-8-sig",
+            with open(resolved_allowlist, encoding="utf-8-sig",
                       errors="replace") as f:
                 allowlist_text = f.read()
         except OSError as exc:
