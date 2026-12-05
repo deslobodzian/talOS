@@ -1753,8 +1753,8 @@ TEST_F(ManifestTest, FieldParsesTheFileThatSetsIt) {
   const std::string pose = "[simulation.start_pose]\n";
   const std::vector<Case> cases = {
       {"unset", "", nullptr, std::nullopt},
-      {"set", "[field]\nlength_m = 16.54\nwidth_m = 8.07\n", nullptr,
-       FieldConfig{16.54, 8.07}},
+      {"set", "[field]\nlength_m = 16.5\nwidth_m = 8.25\n", nullptr,
+       FieldConfig{16.5, 8.25}},
       {"integers, just above 0", "[field]\nlength_m = 18\nwidth_m = 1e-9\n",
        nullptr, FieldConfig{18.0, 1e-9}},
       {"over the include's",

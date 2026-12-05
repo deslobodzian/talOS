@@ -220,7 +220,7 @@ TEST(Describe, ReadsThroughOutputPrintedAheadOfTheJson) {
   // sloppiness: the alternative is a launch that reports a node as
   // undescribable because a library it links said hello.
   const Description written =
-      DescribeManifest("odometry", "//2026-robot/main_processor/odometry:node",
+      DescribeManifest("odometry", "//robot/main_processor/odometry:node",
                        sample_manifest(), kSlots);
 
   Description read;

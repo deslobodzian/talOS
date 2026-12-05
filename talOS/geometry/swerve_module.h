@@ -1,8 +1,8 @@
 #pragma once
 
 // One swerve module's setpoint: shortest-path steering with the drive
-// reversed past a quarter turn, and cosine compensation. Used by the 2026
-// drivetrain and the bench swerve module node.
+// reversed past a quarter turn, and cosine compensation. Used by the bench
+// swerve module node.
 
 #include <algorithm>
 #include <cmath>
