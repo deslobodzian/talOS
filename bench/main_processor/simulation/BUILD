@@ -87,6 +87,7 @@ py_test(
     ],
     deps = [
         "//talOS/build:udp_ports",
+        "//talOS/launcher:host_stalls",
         "//talOS/launcher:tlog_read",
         "@rules_python//python/runfiles",
     ],
@@ -145,6 +146,7 @@ py_test(
     ],
     deps = [
         "//talOS/build:udp_ports",
+        "//talOS/launcher:host_stalls",
         "//talOS/launcher:tlog_read",
     ],
 )
@@ -165,6 +167,7 @@ py_test(
     tags = ["integration"],
     deps = [
         "//talOS/build:udp_ports",
+        "//talOS/launcher:host_stalls",
         "//talOS/launcher:tlog_read",
     ],
 )
@@ -181,6 +184,7 @@ py_test(
     imports = ["."],
     deps = [
         "//talOS/build:udp_ports",
+        "//talOS/launcher:host_stalls",
         "//talOS/launcher:tlog_read",
     ],
 )

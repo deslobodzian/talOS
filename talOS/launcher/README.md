@@ -2433,6 +2433,20 @@ refresh to its send, are printed on the RoboRIO's console as its
 `[rio] latency` line, on the RoboRIO's clock
 ([RoboRIO](../hardware/README.md#roborio)).
 
+### Host stalls in a long test
+
+`host_stalls.py` (`//talOS/launcher:host_stalls`) is test-only harness
+support, visible only to the bench soak's package
+([bench/main_processor/simulation](../../bench/main_processor/simulation/README.md)),
+for telling a host's stall from the product's in a session's event logs
+([TESTING.md §6.7](../../docs/TESTING.md#6-time-and-determinism)). It reads
+each `.tlog`'s record headers once (`load_logs`), and from them finds each
+member's late timers and silences; and it runs a harness thread, the process
+sampler, that records each member's CPU time and page-ins. Nothing in a
+node, the launcher or a robot uses it. The stalls it finds and the process
+sampler's records are only printed, for a person reading a failure: no
+check reads them.
+
 ## If you change the shape of `graph.json`
 
 Studio parses this document in TypeScript (`studio/src/system.ts`). One

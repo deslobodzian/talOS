@@ -99,7 +99,22 @@ the process that sent it and never by when the harness read its clock:
   not re-asserted here.
 
 It prints each owner's request-gap p99 and maximum and the mode-handoff active
-request counts. Failure artifacts are retained in the test's undeclared outputs,
+request counts. Beside every request gap over its owner's limit, whatever its
+verdict, it prints what tells a host's stall from the product's, through the
+test-only [`host_stalls`](../../../talOS/launcher/README.md#host-stalls-in-a-long-test)
+harness: each member's timers dispatched 10 ms or more late and its silences
+over 10 ms past when it was due, from the event logs (a member is due one
+shortest timer period after its last record, and at once if it has no timer,
+so any silence of the bridge over 10 ms is printed); any fault injected
+across the gap; the sim gateway's tick lateness over it, from the States the
+bridge received (the gateway writes no event log); and each member's CPU
+time, page-ins and, on Linux, run delay across it. A harness thread, the
+process sampler, samples those, asking for one sample every 20 ms (Linux:
+`/proc/<pid>/stat` and `schedstat`; macOS: `proc_pid_rusage`), into
+`process_samples.csv` among the retained artifacts, and the run prints the
+interval and cost it measured: on a Linux workstation 20 ms apart at about
+0.3 % of one core, on the Mac mini about 28 ms apart at 0.2 to 0.5 %.
+Failure artifacts are retained in the test's undeclared outputs,
 and a failure prints the tails of the launcher's and the Studio bridge's logs
 (the bridge's own exit reason is only in its log). The CI job also records the
 host once a second during the test (`vm_stat`/`vmstat`, `top`, and on macOS the

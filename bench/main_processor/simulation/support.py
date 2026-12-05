@@ -7,12 +7,8 @@ import sys
 import tomllib
 
 from talOS.build.udp_ports import udp_ports
-from talOS.launcher.tlog_read import (
-    ENTRY as _TLOG_ENTRY,
-    iter_tlog_records,
-    node_clock_ns,
-    read_tlog_header,
-)
+from talOS.launcher import host_stalls
+from talOS.launcher.tlog_read import node_clock_ns
 
 
 def workspace():
@@ -51,30 +47,11 @@ def log_baseline_ns(logs):
     """Find log_dump's exact origin without assuming a Python/C++ clock epoch.
 
     `logs` is a session directory (every *.tlog in it) or the log files
-    log_dump is given; None when they hold no record. Walk version 7 and 8
-    record headers only (events/log/format.h); payload decoding remains
-    log_dump's job. A GAP record (version 8) counts like any record, as in
-    log_dump's origin: its event time is the earliest a dropped record
-    named. Files with an incomplete header and truncated tail records (as a
-    SIGKILLed node leaves) are skipped, matching log_dump. On macOS Node
-    time is MONOTONIC_RAW, not steady_clock.
+    log_dump is given; None when they hold no record (host_stalls.load_logs
+    and origin_ns say what they read and skip). A caller that reads the
+    logs again loads them once and asks host_stalls.origin_ns itself.
     """
-    if isinstance(logs, Path) and logs.is_dir():
-        logs = logs.glob("*.tlog")
-    baseline = None
-    for path in logs:
-        with path.open("rb") as stream:
-            try:
-                header_bytes, _, count, _, schema_bytes = read_tlog_header(
-                    stream, path)
-            except ValueError:
-                continue
-            stream.seek(header_bytes + _TLOG_ENTRY.size * count + schema_bytes)
-            for _, _, timestamp, _ in iter_tlog_records(
-                    stream, path, allow_truncated=True):
-                baseline = (timestamp if baseline is None
-                            else min(baseline, timestamp))
-    return baseline
+    return host_stalls.origin_ns(host_stalls.load_logs(logs))
 
 
 def run_logs(session, node):
