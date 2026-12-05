@@ -112,6 +112,12 @@ cc_test(
         "TALOS_GOLDEN_BOUNDS": "$(rlocationpath testdata/golden/bounds.json)",
         "TALOS_LOG_DUMP": "$(rlocationpath //talOS/launcher:log_dump)",
     },
+    # Independent cases (each shard writes under its own TEST_TMPDIR). Under
+    # macOS TSan all 58 cases sequentially exceeded the 60 s small limit, and
+    # four shards collide the two heaviest overflow-bitmap cases (indices 41
+    # and 49) plus SessionChannelByteCap (index 45) onto shard 1; six shards
+    # place every multi-second case on a separate shard (~2 to 24 s each).
+    shard_count = 6,
     deps = [
         ":fixture",
         ":review",
