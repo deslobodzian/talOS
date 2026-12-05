@@ -390,6 +390,111 @@ class TidyFallbackTest(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    # Invoking tidy.sh from an external/submodule talos/tools directory against
+    # a standalone robot repository (which has no tools/run_clang_tidy.py at
+    # its own git top-level) resolves sibling clang18.sh and run_clang_tidy.py
+    # via $script_dir while running git diff and compile_commands.json at the
+    # standalone repository root.
+    def test_external_standalone_repo_resolves_sibling_scripts(self):
+        standalone = os.path.join(self.tmp, "standalone_robot")
+        os.makedirs(standalone)
+        talos_tools = os.path.join(standalone, "talos", "tools")
+        os.makedirs(talos_tools)
+        for name in ("tidy.sh", "clang18.sh", "run_clang_tidy.py"):
+            shutil.copy(
+                os.path.join(self.repo, "tools", name),
+                os.path.join(talos_tools, name),
+            )
+
+        def sgit(*args):
+            return subprocess.run(
+                ["git", *args],
+                cwd=standalone,
+                env=self.env,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        sgit("init", "-q", "-b", "main")
+        put(os.path.join(standalone, ".bazelignore"), "talos\n")
+        put(os.path.join(standalone, "foo.cc"), "int f() { return 1; }\n")
+        sgit("add", ".bazelignore", "foo.cc")
+        sgit("commit", "-q", "-m", "base")
+        base = sgit("rev-parse", "HEAD")
+        put(os.path.join(standalone, "foo.cc"), "int f() { return 2; }\n")
+        sgit("add", "foo.cc")
+        sgit("commit", "-q", "-m", "change")
+        put(
+            os.path.join(standalone, "compile_commands.json"),
+            json.dumps([{
+                "directory": standalone,
+                "file": "foo.cc",
+                "command": "g++ -std=c++23 -c foo.cc",
+            }]),
+        )
+
+        # Clean run from repo root, nested subdirectory (with CDPATH), and
+        # via a file symlink (relative and chained with a different name).
+        sub = os.path.join(standalone, "sub")
+        os.makedirs(sub)
+        os.symlink("talos/tools/tidy.sh", os.path.join(standalone, "tidy.sh"))
+        os.symlink("tidy.sh", os.path.join(standalone, "run-tidy"))
+        env = dict(self.env, STUB_NATIVE_FAIL="0", CDPATH=self.tmp)
+        for cwd, script_rel in (
+            (standalone, "talos/tools/tidy.sh"),
+            (sub, "../talos/tools/tidy.sh"),
+            (standalone, "tidy.sh"),
+            (sub, "../tidy.sh"),
+            (standalone, "run-tidy"),
+        ):
+            with self.subTest(script=script_rel):
+                r = subprocess.run(
+                    ["bash", script_rel, "--base", base],
+                    cwd=cwd,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        # --help via a file symlink (including renamed symlink) prints usage.
+        for script_rel in ("tidy.sh", "run-tidy"):
+            with self.subTest(help_via=script_rel):
+                r = subprocess.run(
+                    ["bash", script_rel, "--help"],
+                    cwd=standalone,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("Run clang-tidy 18", r.stdout)
+
+        # Commit a violation in the standalone repo and confirm findings fail
+        # both directly and through the file symlink.
+        put(
+            os.path.join(standalone, "foo.cc"),
+            "int f() { return 3; } // MARKER_BAD\n",
+        )
+        sgit("add", "foo.cc")
+        sgit("commit", "-q", "-m", "bad")
+        for script_rel in ("talos/tools/tidy.sh", "tidy.sh"):
+            with self.subTest(bad_via=script_rel):
+                r = subprocess.run(
+                    ["bash", script_rel, "--base", base],
+                    cwd=standalone,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 1, out)
+                self.assertIn("simulated finding", out)
+
     # SIGTERM to a running tidy.sh triggers cleanup and removes
     # its temporary directory rather than leaking it.
     def test_sigterm_cleans_up_temp_directory(self):
