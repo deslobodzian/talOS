@@ -253,8 +253,29 @@ class GcpSpotRunTest(unittest.TestCase):
         self.assertIn("VM_NAME=talos-test-vm-1", state)
 
     def test_shallow_clone_submodule_and_failure_artifact_download(self) -> None:
+        nested_origin = self.tmp / "nested_origin"
+        nested_sha = _init_repo(nested_origin, "nested init")
+
         sub_origin = self.tmp / "sub_origin"
-        sub_sha = _init_repo(sub_origin, "sub init")
+        _init_repo(sub_origin, "sub init")
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                "--name",
+                "nested lib",
+                str(nested_origin),
+                "third_party/nested lib",
+            ],
+            cwd=sub_origin,
+            check=True,
+        )
+        _git(sub_origin, "commit", "-q", "-m", "add nested submodule")
+        sub_sha = _git(sub_origin, "rev-parse", "HEAD").strip()
 
         main_origin = self.tmp / "main_origin"
         _init_repo(main_origin, "main init")
@@ -265,14 +286,24 @@ class GcpSpotRunTest(unittest.TestCase):
         )
         _git(main_origin, "commit", "-q", "-m", "add submodule")
 
-        # Shallow clone like actions/checkout@v7 default (fetch-depth: 1).
+        # Shallow recursive clone like actions/checkout@v7 with submodules: recursive.
         shallow = self.tmp / "shallow"
         subprocess.run(
             ["git", "clone", "-q", "--depth=1", f"file://{main_origin}", str(shallow)],
             check=True,
         )
         subprocess.run(
-            ["git", "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--depth=1", "-q"],
+            [
+                "git",
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+                "--recursive",
+                "--depth=1",
+                "-q",
+            ],
             cwd=shallow,
             check=True,
         )
@@ -283,7 +314,9 @@ class GcpSpotRunTest(unittest.TestCase):
             textwrap.dedent(
                 f"""\
                 test "$(git -C talos rev-parse HEAD)" = "{sub_sha}"
+                test "$(git -C 'talos/third_party/nested lib' rev-parse HEAD)" = "{nested_sha}"
                 test -z "$(git status --porcelain --untracked-files=all)"
+                test -z "$(git -C talos status --porcelain --untracked-files=all)"
                 echo "failure detail" > "$ARTIFACTS_DIR/fail.log"
                 exit 7
                 """

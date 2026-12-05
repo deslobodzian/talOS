@@ -60,8 +60,8 @@ cc_test(
     size = "small",
     srcs = ["field_test.cc"],
     data = [
-        ":rebuilt_2026.xml",
         "2026-rebuilt-welded.json",
+        ":rebuilt_2026.xml",
     ],
     env = {
         "FIELD_XML": "$(rlocationpath :rebuilt_2026.xml)",
