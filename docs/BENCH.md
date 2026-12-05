@@ -14,8 +14,8 @@ from them:
 | CANcoder, swerve module azimuth | 3 | `swerve_module` | `encoder` |
 | Pigeon 2 | 0 | `gyro` | `pigeon` |
 
-The RIO runs the existing generic gateway; no 2026 robot mechanisms are
-launched. Every checked-in bench config is **uncommissioned**. The bare
+The RIO runs the existing generic gateway, and the main processor launches
+only the bench's own nodes and talOS's framework nodes. Every checked-in bench config is **uncommissioned**. The bare
 motor's `slot0` feedforward is measured on it; the swerve module's
 reductions, gains, limits and CANcoder offset are provisional
 ([its subsystem file](../bench/main_processor/configuration/subsystems/swerve_module.toml)).

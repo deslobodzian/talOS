@@ -52,7 +52,7 @@ bazel run //talOS/launcher -- --config $PWD/bench/main_processor/configuration/r
 ./sim.sh                             # the bench robot on the WPILib RoboRIO sim + Studio
 ```
 
-A robot in its own repository (the 2026 robot) runs there: `bazel run //:sim`.
+A robot in its own repository runs there: `bazel run //:sim`.
 
 ## Agent roles
 

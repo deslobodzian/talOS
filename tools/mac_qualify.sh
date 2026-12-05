@@ -13,8 +13,7 @@
 # restart latency on the bench's physics simulation, idle and under disk
 # load (//talOS/launcher:restart_latency: the C++ swerve_module at 5 ms, and
 # the Python motor and gyro nodes' spawns). A robot in its own repository
-# (the 2026 robot) qualifies its own nodes, such as its pose_estimator
-# benchmark, there. Every step runs even after a failure; a summary lists
+# qualifies its own nodes there. Every step runs even after a failure; a summary lists
 # each step's result, and the exit status is 1 if any failed. All output is
 # also written to the log (default ${TMPDIR:-/tmp}/talos-qualify-<host>-<time>.log).
 #

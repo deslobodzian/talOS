@@ -883,8 +883,7 @@ after `Backend::Read`, the same for every backend, whatever the backend
 judged itself (`hardware::ReplaceNonFinite`, `gateway.h`; `FeedbackFresh`,
 `gate.h`), so a
 gap shorter than that bound does not invalidate the feedback at the gateway;
-a consumer's own, tighter age bound still applies (the 2026 robot's
-drivetrain drops odometry samples older than 50 ms).
+a consumer's own, tighter age bound still applies.
 A motor or CAN sensor sample marked invalid, by the backend, the age bound
 or the gateway's mask of an unavailable device, its follower, or a chain whose
 restore ended in that tick (above), carries zero
