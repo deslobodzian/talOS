@@ -42,7 +42,7 @@
 //     the RoboRIO link is not judged (and names "no hardware bridge" when the
 //     dictionary lacks `/hw/status`). Right after
 //     a socket opens the bridge may still be refilling the slot's bucket
-//     before the dictionary (README: at most about 0.8 s on the 2026 config):
+//     before the dictionary:
 //     for CONNECTING_GRACE_MS that is `connecting`, not a lost link. After
 //     the keyframe, a live producer's next tick follows within the update
 //     interval or the 100 ms heartbeat; until STALE_MS after the keyframe

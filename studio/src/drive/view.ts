@@ -711,7 +711,7 @@ export const METRICS = {
   tag_font: 12,
   min_font: 12,       // no text is smaller
   list_gap: 8,        // between list columns
-  node_column: 140,   // the narrowest subsystems column: two fit the 2026 cell at 1280 px
+  node_column: 140,   // the narrowest subsystems column: two fit the competition layout's cell at 1280 px
   check_column: 220,  // the narrowest checks column: a verdict and a label
   item_gap: 4,        // between a row's name, state word and notes
   tag_pad_x: 5,       // a state word's padding left and right

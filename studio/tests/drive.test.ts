@@ -1,7 +1,7 @@
 // The driver dashboard page (src/drive): its feed model on an injected clock
-// and a fake socket, and its rendering of the 2026 layout. The layout fixture
-// is what the bridge serves at /drive/layout.json for the 2026 robot's
-// dashboard.toml, in that robot's repository (DashboardLayoutJson,
+// and a fake socket, and its rendering of the competition layout. The layout
+// fixture is what the bridge serves at /drive/layout.json for a competition
+// robot's dashboard.toml, in that robot's repository (DashboardLayoutJson,
 // the shape //talOS/telemetry:dashboard_layout_test pins); the telemetry is
 // real TLM3 pages, decoded by the same TelemetryDecoder Studio uses.
 
@@ -17,7 +17,7 @@ import {fetchAndParseLayout, type LayoutFetchResult, LayoutReloader, loadField} 
 import {checkPasses, DrawSchedule, esc, GLYPH_PX, gridStyle, listColumns, listRowsFit, METRICS, nameCharsShown, NODE_STATE, outOfView, outOfViewText, Painter, renderDashboard, renderGridWidgets, renderStatus, renderWidget, STALE_DRAW_LAG_MS, type Surface, type Timers} from '../src/drive/view';
 
 const LAYOUT = parseLayout(JSON.parse(
-    readFileSync(new URL('./drive_layout_2026.json', import.meta.url), 'utf8')));
+    readFileSync(new URL('./drive_layout_competition.json', import.meta.url), 'utf8')));
 
 // The session's field for the field widget: one no game has, so a size built
 // into the widget cannot pass for it.
@@ -29,9 +29,9 @@ const OWNER_TIMED_OUT = 'hw/status/alert_warning_owner_timed_out';
 const TELEOP_DISARMED = 'teleop/status/alert_warning_disarmed';
 const ROUTINES = ['preload', 'none', 'shoot_only', 'taxi'];
 
-// The 2026 dictionary as far as the feed carries it: every layout channel
-// (the link-lost and protocol-mismatch alerts among them: the bridge always
-// lists both) plus the /hw/status alert channels the alerts widget adds.
+// The competition robot's dictionary as far as the feed carries it: every
+// layout channel (the link-lost and protocol-mismatch alerts among them: the
+// bridge always lists both) plus the /hw/status alert channels the alerts widget adds.
 const LABELS: Record<string, string[]> = {
   'hw/state/driver_station/alliance': ['unknown', 'red', 'blue'],
   'hw/state/driver_station/match_type': ['none', 'practice', 'qualification', 'elimination'],
@@ -166,9 +166,9 @@ function widgetHtml(html: string, title: string): string {
   return html.slice(open, html.indexOf('</section>', start));
 }
 
-// REQ-OPS-39: every widget of the 2026 layout is drawn in its own cell of
-// the layout's grid, with the values the feed carries.
-test('renders every widget of the 2026 layout in its cell', () => {
+// REQ-OPS-39: every widget of the competition layout is drawn in its own cell
+// of the layout's grid, with the values the feed carries.
+test('renders every widget of the competition layout in its cell', () => {
   const h = harness();
   h.connect(0);
   h.socket().send(JSON.stringify({kind: 'talos.drive.summary', session: '42', supervised: true,
@@ -183,7 +183,7 @@ test('renders every widget of the 2026 layout in its cell', () => {
   }
   assert.equal(html.match(/<section /g)?.length, LAYOUT.widgets.length,
                'a widget is dropped or drawn twice');
-  assert.ok(!html.includes('Unsupported'), 'a 2026 widget kind is unsupported');
+  assert.ok(!html.includes('Unsupported'), 'a competition layout widget kind is unsupported');
   assert.match(widgetHtml(html, 'Match'), /AUTO/);
   assert.match(widgetHtml(html, 'Match'), /0:12/);
   assert.match(widgetHtml(html, 'Match'), /RED 2/);
@@ -1019,16 +1019,16 @@ test('a subsystems widget with a node filter shows every named node', () => {
   assert.doesNotMatch(html, /more</, '"+N more" counts nodes the filter does not admit');
 });
 
-// REQ-OPS-49: at 1366x768 (a Driver Station laptop) every row of the 2026
-// layout's lists is visible without scrolling: the subsystems cell holds 14
-// nodes (the 13 of a 2026 session and one spare) and the pre-match cell all
-// its checks. At 1280x720 (a smaller laptop) the subsystems cell is 294 px
-// wide: with columns of at least 150 px it fell to one column of 9 rows, so
+// REQ-OPS-49: at 1366x768 (a Driver Station laptop) every row of the
+// competition layout's lists is visible without scrolling: the subsystems cell
+// holds 14 nodes (the 13 of a competition session and one spare) and the
+// pre-match cell all its checks. At 1280x720 (a smaller laptop) the subsystems
+// cell is 294 px wide: with columns of at least 150 px it fell to one column of 9 rows, so
 // the minimum is low enough for two there too, and every row still fits.
 // Computed from the page's box sizes, which the page writes as the custom
 // properties drive.css lays out with; a browser screenshot verifies it.
 // The exact figures are the ones studio/README.md states.
-test('the 2026 lists fit their cells at 1366x768 and 1280x720', () => {
+test('the competition layout lists fit their cells at 1366x768 and 1280x720', () => {
   const subsystems = LAYOUT.widgets.find(w => w.kind === 'subsystems')!;
   const checks = LAYOUT.widgets.find(w => w.kind === 'checks')!;
   assert.equal(checks.kind, 'checks');
@@ -1060,13 +1060,14 @@ test('the 2026 lists fit their cells at 1366x768 and 1280x720', () => {
 });
 
 // REQ-OPS-49: each row keeps its name readable beside its state. At 1366x768
-// and 1280x720 the 2026 subsystems cell gives two columns; the worst-case row
-// (each state word, with its note of restarts and drives) still shows the
-// name's floor (so the row's edge, which clips and does not ellipsize, never
-// reaches the word), and enough of each 2026 node name to tell them apart
-// (front_left_camera from front_right_camera). A model: glyph widths are
-// GLYPH_PX, not a browser's; a browser screenshot verifies it.
-test('a 2026 subsystems row keeps a readable name beside its widest state word', () => {
+// and 1280x720 the competition layout's subsystems cell gives two columns;
+// the worst-case row (each state word, with its note of restarts and drives)
+// still shows the name's floor (so the row's edge, which clips and does not
+// ellipsize, never reaches the word), and enough of each competition session's
+// node name to tell them apart (front_left_camera from front_right_camera).
+// A model: glyph widths are GLYPH_PX, not a browser's; a browser screenshot
+// verifies it.
+test('a competition subsystems row keeps a readable name beside its widest state word', () => {
   const names = ['hardware_node', 'autonomous', 'drivetrain', 'intake', 'driver', 'pose_estimator',
                  'shooter', 'telemetry', 'teleop', 'front_left_camera', 'front_right_camera',
                  'rear_left_camera', 'rear_right_camera'];
@@ -1074,7 +1075,7 @@ test('a 2026 subsystems row keeps a readable name beside its widest state word',
   let distinct = 1;
   while (new Set(names.map(n => n.slice(0, distinct))).size < names.length) distinct++;
   const floor = METRICS.name_min / GLYPH_PX.name;  // the name's floor, in characters
-  assert.ok(floor - 1 >= distinct, 'the name floor cannot tell the 2026 nodes apart');
+  assert.ok(floor - 1 >= distinct, 'the name floor cannot tell the competition nodes apart');
   const subsystems = LAYOUT.widgets.find(w => w.kind === 'subsystems')!;
   for (const page of [{width: 1366, height: 768}, {width: 1280, height: 720}]) {
     const column = listColumns(LAYOUT, subsystems.at, page, METRICS.node_column);
@@ -1085,7 +1086,7 @@ test('a 2026 subsystems row keeps a readable name beside its widest state word',
                 `${at}: the name keeps ${shown} characters, under its floor of ` +
                 `${floor}, so the row cuts the word`);
       assert.ok(shown >= distinct, `${at}: the name shows ${shown} characters, ${distinct} ` +
-                                   'tell the 2026 nodes apart');
+                                   'tell the competition nodes apart');
     }
   }
 });
@@ -1639,7 +1640,7 @@ test('reloads an edited layout on WebSocket reconnect without losing latched ale
 // list element identity and scroll position.
 test('keeps grid elements and list scroll position when reconnect serves an unchanged layout', async () => {
   const rawLayout = JSON.parse(
-      readFileSync(new URL('./drive_layout_2026.json', import.meta.url), 'utf8'));
+      readFileSync(new URL('./drive_layout_competition.json', import.meta.url), 'utf8'));
   // Reverse channel key order on a widget to prove structural equality.
   const reordered = structuredClone(rawLayout);
   const matchWidget = reordered.widgets.find((w: {kind: string}) => w.kind === 'match');
@@ -2145,7 +2146,7 @@ test('fieldWidget aligns trail coordinates by matching timestamp after layout re
                `trail paired misaligned indices instead of matching timestamps: ${match[1]}`);
 });
 
-// One widget of the 2026 layout, by kind.
+// One widget of the competition layout, by kind.
 const widgetOf = (kind: string) => LAYOUT.widgets.find(w => w.kind === kind)!;
 // What a widget's markup tells the driver, as the view writes it: its mode
 // word and each state word with the severity class the view gives it
@@ -2219,8 +2220,8 @@ test('the match widget names each Driver Station state, the most severe first', 
 });
 
 // REQ-OPS-39: the battery figure is red and tagged LOW strictly below the
-// layout's warn_below_v (12 V in the 2026 layout), BROWNOUT is its own tag,
-// and a reading the hardware does not vouch for (health_valid 0) is "no
+// layout's warn_below_v (12 V in the competition layout), BROWNOUT is its own
+// tag, and a reading the hardware does not vouch for (health_valid 0) is "no
 // reading", never a figure or a verdict.
 test('the power widget marks a low battery, a brownout and an invalid reading', () => {
   assert.equal((widgetOf('power') as {warn_below_v: number}).warn_below_v, 12);
@@ -2314,7 +2315,7 @@ test('checkPasses: each condition on both sides of its bound and at it', () => {
   const band = item({at_least: 12.5, at_most: 14});
   const rows: {name: string; over: Record<string, number>; absent?: string[];
                item: CheckItem; pass: boolean|null}[] = [
-    // The 2026 layout's "Battery" check is at_least 12.5.
+    // The competition layout's "Battery" check is at_least 12.5.
     {name: 'at_least, far below', over: {[V]: 11}, item: least, pass: false},
     {name: 'at_least, just below', over: {[V]: 12.49}, item: least, pass: false},
     {name: 'at_least, at', over: {[V]: 12.5}, item: least, pass: true},

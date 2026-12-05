@@ -171,7 +171,8 @@ What it shows (REQ-OPS-36, REQ-OPS-37, REQ-OPS-38):
   tick`), until the next update of a newer tick makes them current. From a
   live producer that update follows the keyframe within one update interval
   when a value changed, else with the bridge's 100 ms heartbeat (which
-  restamps the newest tick): within 100 ms on the 2026 layout (`update_hz`
+  restamps the newest tick): within 100 ms on the competition layout fixture
+  (`tests/drive_layout_competition.json`, `update_hz`
   20). With none 300 ms after the keyframe the status line reads TELEMETRY.
 - One status line names the failed link, upstream first: the dashboard to
   bridge link (no socket, or nothing heard for 500 ms), a refused launch
@@ -232,7 +233,7 @@ What it shows (REQ-OPS-36, REQ-OPS-37, REQ-OPS-38):
   the page after each draw; a heading's session label ellipsizes and the
   heading itself never shrinks. No text is under 12 px. The box sizes are `METRICS` in
   `view.ts`, written on the page as the `--drive-*` properties `drive.css`
-  reads; `listRowsFit` computes from them that the 2026 layout's subsystems
+  reads; `listRowsFit` computes from them that the competition layout fixture's subsystems
   cell holds 20 rows at 1366x768 (two columns of 10) and 18 at 1280x720
   (two of 9), and its pre-match cell 12 and 10. The
   [browser check](#driver-dashboard-in-a-browser) sees every subsystem row
@@ -241,8 +242,8 @@ What it shows (REQ-OPS-36, REQ-OPS-37, REQ-OPS-38):
   its name down to 64 px (ellipsized; the tooltip has the whole name and the
   note); its state word never shrinks or ellipsizes, so a column narrower than
   the name's floor, the gaps and the word cuts the word at the row's edge.
-  With 8 px per character assumed (`GLYPH_PX`, a model), the 2026
-  subsystems columns are 154 px (143 px at 1280x720) and the worst row, `FAILING` with a note, still shows 8
+  With 8 px per character assumed (`GLYPH_PX`, a model), the competition
+  layout's subsystems columns are 154 px (143 px at 1280x720) and the worst row, `FAILING` with a note, still shows 8
   characters of its name (7 at 1280x720), enough to tell
   `front_left_camera` from `front_right_camera`.
 - A widget kind it does not draw is an "Unsupported widget" cell, and one
@@ -298,7 +299,7 @@ reads OK, it asserts from the live DOM:
   wider than its box by even one 1/64 px layout unit; no text is under 12 px;
   the subsystems and checks lists fit without scrolling (that rows whose
   names differ only past the cell's width read differently is
-  `tests/drive.test.ts`'s, on the 2026 layout: the bench has no such rows);
+  `tests/drive.test.ts`'s, on the competition layout: the bench has no such rows);
 - at 1366x500 (subsystems scroll) and 1366x300 (alerts scroll): every visible
   row is whole and the heading's `N above` / `+N below` equals the rows the
   boxes show, after a scroll by script too; scrolled to the bottom and to the

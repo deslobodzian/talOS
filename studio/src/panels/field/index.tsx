@@ -10,7 +10,7 @@
 //
 // Data is read only through the hooks: the estimate pose/velocity come from the
 // pose estimator (discovered by shape), the truth from `sim/state/pose/*`, and
-// cameras from `discoverCameras`. Nothing here names a 2026 robot.
+// cameras from `discoverCameras`. Nothing here names a robot or a game.
 //
 // The field's outline is the session manifest's `field` (robot.toml's
 // [field], REQ-DEV-51), live and from a recording; with none the panel draws
