@@ -27,8 +27,11 @@ makes deploy.sh install refuse the others outside a Bazel test
 TEST_TMPDIR. Install's refusal of a graph its launcher refuses is
 install_check_test's; install's warm-up is warm_up_test's."""
 
+import errno
+import glob
 import os
 import plistlib
+import random
 import re
 import select
 import shutil
@@ -38,6 +41,7 @@ import subprocess
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 import urllib.request
 import uuid
 
@@ -51,6 +55,55 @@ from bench.main_processor.bundle_test_support import (
     enable_boot,
 )
 from bench.main_processor.deploy_test_support import deploy_script
+from talOS.build.udp_ports import udp_ports
+
+# Below Linux/macOS OS ephemeral port ranges (32768..65535) so transient
+# outbound connections or parallel tests on the host do not grab the probed
+# HTTP port while deploy.sh install and node startup run (mirrors
+# talOS/build/udp_ports.py).
+_TCP_PORT_BASE = 20000
+_TCP_PORT_SPAN = 12000
+
+
+def _free_wildcard_tcp_port():
+    """Pick a free TCP port below the OS ephemeral range on wildcard IPv4
+    (and IPv6 when available), matching studio_bridge's exclusive wildcard
+    listener (studio/bridge/main.cc)."""
+    start = random.randrange(_TCP_PORT_SPAN)
+    for offset in range(_TCP_PORT_SPAN):
+        port = _TCP_PORT_BASE + (start + offset) % _TCP_PORT_SPAN
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s4:
+                s4.bind(("0.0.0.0", port))
+                if socket.has_ipv6:
+                    try:
+                        with socket.socket(
+                                socket.AF_INET6, socket.SOCK_STREAM) as s6:
+                            s6.setsockopt(
+                                socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                            s6.bind(("::", port))
+                    except OSError as exc:
+                        if exc.errno not in (
+                                errno.EAFNOSUPPORT,
+                                errno.EPROTONOSUPPORT,
+                                errno.EADDRNOTAVAIL):
+                            continue
+                return port
+        except OSError:
+            continue
+    raise RuntimeError(
+        f"no free TCP port in {_TCP_PORT_BASE}-{_TCP_PORT_BASE + _TCP_PORT_SPAN - 1}")
+
+
+def _studio_bridge_logs(log_dir):
+    parts = []
+    for path in sorted(glob.glob(os.path.join(log_dir, "*", "studio_bridge.log"))):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                parts.append(f"--- {path} ---\n{f.read()}")
+        except OSError:
+            pass
+    return "\n".join(parts)
 
 BUNDLES = (
     "bench/main_processor/bench_bundle",
@@ -88,19 +141,67 @@ class BundleTest(unittest.TestCase):
             with self.subTest(name):
                 assert_bundle_holds_no_symlinks(self, name)
 
+    # REQ-OPS-34: the HTTP port probe stays below the OS ephemeral range and
+    # skips ports held on non-loopback IPv4 (127.0.0.2 on Linux, fallback
+    # 127.0.0.1 on macOS) or IPv6 loopback ([::1] with IPV6_V6ONLY=1).
+    def test_free_wildcard_tcp_port_skips_held_and_stays_below_ephemeral(self):
+        def bind_holder(family, addrs, *, v6only=False):
+            for port in range(_TCP_PORT_BASE, _TCP_PORT_BASE + _TCP_PORT_SPAN):
+                any_addr_available = False
+                for addr in addrs:
+                    sock = None
+                    try:
+                        sock = socket.socket(family, socket.SOCK_STREAM)
+                        sock.setsockopt(
+                            socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        if v6only:
+                            sock.setsockopt(
+                                socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                        sock.bind((addr, port))
+                        sock.listen(1)
+                        return sock, port
+                    except OSError as exc:
+                        if sock is not None:
+                            sock.close()
+                        if exc.errno in (
+                                errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT):
+                            return None, None
+                        if exc.errno == errno.EADDRNOTAVAIL:
+                            continue
+                        any_addr_available = True
+                        break
+                if not any_addr_available:
+                    return None, None
+            return None, None
+
+        holder4, held4 = bind_holder(
+            socket.AF_INET, ("127.0.0.2", "127.0.0.1"))
+        self.assertIsNotNone(holder4, "could not bind IPv4 TCP holder")
+        with holder4:
+            with mock.patch("random.randrange",
+                            return_value=held4 - _TCP_PORT_BASE):
+                chosen4 = _free_wildcard_tcp_port()
+        self.assertNotEqual(chosen4, held4)
+        self.assertGreaterEqual(chosen4, _TCP_PORT_BASE)
+        self.assertLess(chosen4, _TCP_PORT_BASE + _TCP_PORT_SPAN)
+
+        if socket.has_ipv6:
+            holder6, held6 = bind_holder(
+                socket.AF_INET6, ("::1",), v6only=True)
+            if holder6 is not None:
+                with holder6:
+                    with mock.patch("random.randrange",
+                                    return_value=held6 - _TCP_PORT_BASE):
+                        chosen6 = _free_wildcard_tcp_port()
+                self.assertNotEqual(chosen6, held6)
+                self.assertGreaterEqual(chosen6, _TCP_PORT_BASE)
+                self.assertLess(chosen6, _TCP_PORT_BASE + _TCP_PORT_SPAN)
+
     # REQ-OPS-34: an installed Studio bundle started via run.sh serves `/`
     # and `/drive` (200, no-cache, bundled HTML bodies) and content-hashed
     # `/assets/*` (200, public, max-age=31536000, immutable) on the config's
     # non-default `[studio] http_port`.
     def test_installed_studio_bundle_serves_studio_and_drive_over_http(self):
-        def free_port(kind, avoid=()):
-            while True:
-                with socket.socket(socket.AF_INET, kind) as s:
-                    s.bind(("127.0.0.1", 0))
-                    port = s.getsockname()[1]
-                if port not in avoid:
-                    return port
-
         src = runfiles.Create().Rlocation(
             "_main/bench/main_processor/bench_bundle")
         self.assertTrue(src and os.path.isdir(src), src)
@@ -111,9 +212,8 @@ class BundleTest(unittest.TestCase):
             shutil.copytree(src, copy)
             with open(os.path.join(copy, "bundle_manifest.toml"), "rb") as f:
                 manifest = tomllib.load(f)
-            http_port = free_port(socket.SOCK_STREAM, avoid=(5800,))
-            remote_port = free_port(socket.SOCK_DGRAM)
-            local_port = free_port(socket.SOCK_DGRAM, avoid=(remote_port,))
+            http_port = _free_wildcard_tcp_port()
+            remote_port, local_port = udp_ports()
             cfg_path = os.path.join(copy, manifest["config_path"])
             os.chmod(cfg_path, 0o644)
             with open(cfg_path, "a", encoding="utf-8") as f:
@@ -172,10 +272,11 @@ class BundleTest(unittest.TestCase):
                         break
                     output_chunks.append(chunk)
                     buf += chunk
-                self.assertIn(
-                    marker, buf,
-                    f"studio_bridge did not announce http://localhost:{http_port}:\n"
-                    f"{buf.decode(errors='replace')}")
+                if marker not in buf:
+                    bridge_logs = _studio_bridge_logs(log_dir)
+                    self.fail(
+                        f"studio_bridge did not announce http://localhost:{http_port}:\n"
+                        f"{buf.decode(errors='replace')}\n{bridge_logs}")
 
                 for path, expected_cc, expected_body in (
                         ("/", "no-cache", index_body),
