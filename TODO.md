@@ -38,7 +38,6 @@ Entry form: `- [ ] **ID — the problem, in one line.**` then at most about four
 
 Open test-suite, sanitizer, and tooling enforcement items tracked against [docs/TESTING.md](docs/TESTING.md) and [docs/DESIGN.md](docs/DESIGN.md).
 
-- [ ] **TEST-33 — Verify bridge-shutdown and Studio-bridge restart fixes under Cloud Build `stress` load.** Shutdown quiescence fixes (`8b6273d7`, `f0e9710c` for `//talOS/launcher:outputs_held_test`) and deterministic restart sync (`c3fce5e2`, `c3dd7ba4` for `//talOS/launcher:supervision_test`) are merged and pass locally. Close when: `gh workflow run "Cloud Build" -f lane=stress -f count=20` passes both `//talOS/launcher:outputs_held_test` and `//talOS/launcher:supervision_test`.
 - [ ] **TOOLS-24 — Studio's npm `flatbuffers` runtime (`23.5.26`) lags `flatc` (`25.12.19`).** Pinned in `studio/package.json:15` and baselined in `tools/flatbuffers_versions_test.py` (`25.12.19` is not published on npm yet; latest is `25.9.23`). Close when: npm `flatbuffers` matches `25.12.19`, Studio tests pass, and `STUDIO_RUNTIME_BASELINE` is empty.
 
 ## Unresolved incidents — investigate, do not declare fixed by a rerun
