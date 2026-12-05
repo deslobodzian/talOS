@@ -1,7 +1,14 @@
-load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:defs.bzl", "py_test")
+load("//talOS/build:mujoco.bzl", "talos_mujoco_gateway")
+
+# Compiled in the caller binary of talos_mujoco_gateway so that
+# BAZEL_CURRENT_REPOSITORY resolves the caller's Bzlmod repository.
+exports_files(
+    ["gateway_entry.cc"],
+    visibility = ["//visibility:public"],
+)
 
 # MuJoCo rigid-body physics (README.md). Only this package and its
 # subpackages may depend on @mujoco (tools/check_layers.py --source-only).
@@ -24,24 +31,59 @@ cc_library(
     ],
 )
 
+# Testonly access to plant.h for external GameRules component tests (e.g. a
+# robot repository's game rules test). Non-testonly targets cannot link it.
+cc_library(
+    name = "plant_testing",
+    testonly = True,
+    visibility = ["//visibility:public"],
+    deps = [":plant"],
+)
+
 # What changes the MuJoCo world after a step besides physics (a scripted
 # shot, a game's referee): the interface MujocoPlant::Step runs.
 cc_library(
     name = "world_rules",
     hdrs = ["world_rules.h"],
-    visibility = ["//talOS/simulation/mujoco:__subpackages__"],
+    visibility = ["//visibility:public"],
 )
 
-# A field's game (game.h): the GameRules a field's rules package implements
-# and the gateway's field table names (REQ-DEV-40).
+# A field's game (game.h): the GameRules a rules library implements for
+# talos_mujoco_gateway (REQ-DEV-40).
 cc_library(
     name = "game",
     hdrs = ["game.h"],
-    visibility = ["//talOS/simulation/mujoco:__subpackages__"],
+    visibility = ["//visibility:public"],
     deps = [
         ":world_rules",
         "//talOS/hardware:sim_messages",
     ],
+)
+
+# Default MakeGatewayGameRules (returns nullptr) linked by talos_mujoco_gateway
+# when no custom `rules` library is supplied.
+cc_library(
+    name = "no_game_rules",
+    srcs = ["no_game_rules.cc"],
+    visibility = ["//visibility:public"],
+    deps = [":game"],
+)
+
+# Public entry point for talos_mujoco_gateway binaries. Confined gateway and
+# MuJoCo dependencies stay in implementation_deps so external callers receive
+# only game.h and gateway_runner.h.
+cc_library(
+    name = "gateway_runner",
+    srcs = ["gateway_runner.cc"],
+    hdrs = ["gateway_runner.h"],
+    implementation_deps = [
+        ":gateway_extension",
+        ":plant",
+        "//talOS/simulation:gateway_main",
+        "@rules_cc//cc/runfiles",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [":game"],
 )
 
 # The robot model's scripted shooters (README.md "Scripted shooter";
@@ -106,19 +148,13 @@ cc_test(
     ],
 )
 
-# The MuJoCo gateway (README.md): sim_gateway --physics with the MuJoCo world
-# as the plant (REQ-DEV-37). A config names it in [robot] sim_gateway, whose
-# roster member is sim_gateway, hence the rule's name (the node label rule,
-# talOS/NAMING.md "Nodes").
-cc_binary(
+# The stock MuJoCo gateway (README.md): sim_gateway --physics with a MuJoCo
+# world as the plant and no game rules (REQ-DEV-37). A config names it in
+# [robot] sim_gateway, whose roster member is sim_gateway, hence the rule's
+# name (the node label rule, talOS/NAMING.md "Nodes").
+talos_mujoco_gateway(
     name = "sim_gateway",
-    srcs = ["mujoco_gateway.cc"],
     visibility = ["//visibility:public"],
-    deps = [
-        ":gateway_extension",
-        ":plant",
-        "//talOS/simulation:gateway_main",
-    ],
 )
 
 # The program's GatewayExtension: assembles the world from the config's

@@ -158,7 +158,9 @@ void MujocoGatewayExtension::Configure(
       hardware::sim::PhysicsSimBackend::PlantMotors(config.hardware);
 
   const std::string field_xml =
-      model.field.empty() ? std::string() : options_.field(model.field);
+      !model.field.empty()     ? options_.field(model.field)
+      : options_.default_field ? options_.default_field()
+                               : std::string();
 
   // Build all owned state in locals first (new_plant declared after new_rules
   // and new_game so exception unwind destroys new_plant before the rules it
@@ -267,9 +269,16 @@ void MujocoGatewayExtension::Configure(
     new_rules.push_back(std::move(shooters));
     new_shooters = typed;
   }
-  if (const FieldEntry* field = FindField(model.field);
-      field != nullptr && field->make_rules != nullptr) {
-    new_game = field->make_rules(GameOptions{.seed = model.seed});
+  if (options_.make_rules) {
+    new_game = options_.make_rules(GameOptions{.seed = model.seed});
+  }
+  if (new_game == nullptr) {
+    if (const FieldEntry* field = FindField(model.field);
+        field != nullptr && field->make_rules != nullptr) {
+      new_game = field->make_rules(GameOptions{.seed = model.seed});
+    }
+  }
+  if (new_game != nullptr) {
     new_plant->AddRules(*new_game);
   }
   const uint32_t new_pieces_every = PiecesEveryTicks(config.hardware.period_us);

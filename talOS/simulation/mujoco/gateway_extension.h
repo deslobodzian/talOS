@@ -34,6 +34,15 @@
 
 namespace talos::simulation::mujoco {
 
+// Legacy built-in field registry entry; removed once [simulation.mujoco] field
+// is replaced by field_model.
+struct FieldEntry {
+  std::string_view name;       // [simulation.mujoco] field
+  std::string_view rlocation;  // the field model's runfile
+  // null: a field with no game
+  std::unique_ptr<GameRules> (*make_rules)(const GameOptions&);
+};
+
 // The path of the field model a `[simulation.mujoco] field` names; throws
 // std::invalid_argument naming the field when it has none.
 using FieldResolver = std::function<std::string(std::string_view field)>;
@@ -74,6 +83,11 @@ class MujocoGatewayExtension final : public GatewayExtension {
  public:
   struct Options {
     FieldResolver field;
+    // Default field MJCF path when [simulation.mujoco] selects no field model;
+    // empty or null uses the built-in flat carpet.
+    std::function<std::string()> default_field;
+    // Optional game-rules factory injected by talos_mujoco_gateway.
+    GameRulesFactory make_rules;
     // Monotonic nanoseconds. Only the dilation and overspeed reports read it,
     // to print at most one line of each per second; nothing that steps the
     // world does.
