@@ -133,6 +133,7 @@ py_test(
     deps = [
         ":bundle_test_support",
         ":deploy_test_support",
+        "//talOS/build:udp_ports",
         "@rules_python//python/runfiles",
     ],
 )
