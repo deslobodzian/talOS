@@ -146,6 +146,35 @@ class SubjectConfigTest(unittest.TestCase):
             self.narrow(text)
         self.assertFalse(os.path.exists(self.dir / "subject.toml"))
 
+    # REQ-DEV-06, REQ-DEV-51
+    def test_drops_field_table_and_still_refuses_unknown_tables(self):
+        # [field] holds display-only Studio dimensions; the RoboRIO adapter
+        # never reads it, so subject_config drops it like [studio] and
+        # [simulation] while still failing closed on unknown or malformed
+        # tables.
+        base = CONFIG.format(subject=rio.SUBJECT)
+        out = self.narrow(
+            base + "\n[field]\nlength_m = 16.0\nwidth_m = 8.0\n")
+        self.assertIn('[robot]\nname = "bench"\nperiod_us = 5000\n', out)
+        self.assertNotIn("[field]", out)
+        self.assertNotIn("length_m", out)
+        self.assertNotIn("width_m", out)
+
+        for header, body in (
+            ("[mystery]", "\n[mystery]\nfoo = 1\n"),
+            ("[field.extra]", "\n[field.extra]\na = 1\n"),
+            ("[[field]]", "\n[[field]]\nlength_m = 16.0\n"),
+        ):
+            with self.subTest(header=header):
+                subject_file = self.dir / "subject.toml"
+                if subject_file.exists():
+                    subject_file.unlink()
+                with self.assertRaisesRegex(RuntimeError,
+                                            r"\[field\]") as ctx:
+                    self.narrow(base + body)
+                self.assertIn(header, str(ctx.exception))
+                self.assertFalse(subject_file.exists())
+
     def test_refuses_mismatched_toml_header_brackets(self):
         for bad_header in ("[[robot]\nname = \"bench\"\n",
                            "[subsystems]]\nname = \"swerve_module\"\n"):
