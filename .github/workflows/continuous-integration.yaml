@@ -38,7 +38,7 @@ permissions:
 
 jobs:
   changes:
-    name: Classify changed paths (observing)
+    name: Classify changed paths
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -129,8 +129,8 @@ jobs:
       run: |
         # Run the merge base's copy of tools/ci_changes.py so a pull request
         # cannot weaken the classifier judging itself (AGENTS.md Verification
-        # practice 4). While observing, a missing or failing base copy warns
-        # and reports all keys as true rather than blocking merges (CI-20).
+        # practice 4). A missing or failing base copy warns and falls back to
+        # all-true so every gated job runs (fail closed; REQ-DEV-52).
         if git cat-file -e "${BASE:?}:tools/ci_changes.py" 2>/dev/null; then
           git show "${BASE:?}:tools/ci_changes.py" > "$RUNNER_TEMP/ci_changes.py"
           rm -f "$RUNNER_TEMP/ci_changes.out"
@@ -141,13 +141,13 @@ jobs:
             --github-output "$RUNNER_TEMP/ci_changes.out"; then
             cat "$RUNNER_TEMP/ci_changes.out" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::ci_changes (observing): base copy exited nonzero; falling back to all-true"
+            echo "::warning::ci_changes: base copy exited nonzero; falling back to all-true"
             for k in rio_adapter rio_in_the_loop robot_repo buildifier cpp sanitizers; do
               echo "$k=true" >> "$GITHUB_OUTPUT"
             done
           fi
         else
-          echo "ci_changes (observing): tools/ci_changes.py absent at $BASE; running all"
+          echo "ci_changes: tools/ci_changes.py absent at $BASE; running all"
           for k in rio_adapter rio_in_the_loop robot_repo buildifier cpp sanitizers; do
             echo "$k=true" >> "$GITHUB_OUTPUT"
           done
@@ -417,6 +417,8 @@ jobs:
   sanitizers:
     name: Bazel (${{ matrix.sanitizer }}, Linux)
     # The macOS legs run in nightly.yaml.
+    needs: changes
+    if: ${{ needs.changes.result == 'success' && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.changes.outputs.sanitizers == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -495,6 +497,8 @@ jobs:
     # `bazel-remote`; the hosted fork-PR fallback keeps its own `robot-repo`
     # disk cache). The config fuzz test is the toml++ parser patch's
     # regression, built as a dependency (REQ-DEV-29).
+    needs: changes
+    if: ${{ needs.changes.result == 'success' && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.changes.outputs.robot_repo == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -643,6 +647,8 @@ jobs:
     # Lightweight self-contained GradleRIO build/test/clang-tidy job: stays on
     # GitHub ubuntu-latest so GCP Spot vCPU quota stays reserved for intense
     # Bazel C++ jobs (linux, sanitizers, robot-repo).
+    needs: changes
+    if: ${{ needs.changes.result == 'success' && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.changes.outputs.rio_adapter == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -715,6 +721,8 @@ jobs:
     # Lightweight GradleRIO desktop simulation against the bridge and bench
     # swerve node: runs on GitHub ubuntu-latest so GCP Spot vCPU quota stays
     # reserved for intense Bazel C++ jobs.
+    needs: changes
+    if: ${{ needs.changes.result == 'success' && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.changes.outputs.rio_in_the_loop == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -786,6 +794,8 @@ jobs:
 
   buildifier:
     name: Buildifier (changed Starlark files)
+    needs: changes
+    if: ${{ needs.changes.result == 'success' && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.changes.outputs.buildifier == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -821,6 +831,8 @@ jobs:
 
   clang-format:
     name: clang-format (changed C++ files)
+    needs: changes
+    if: ${{ needs.changes.result == 'success' && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.changes.outputs.cpp == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -897,10 +909,8 @@ jobs:
     # unacquired-runner retry allows `CI gate`'s dependent failure; update both
     # together if renamed.
     name: CI gate
-    # The one check to require: it fails unless every job above succeeded.
-    # While `changes` is in observing mode (AGENTS.md Verification practice 9),
-    # no job may skip; `CI gate` logs what `changes` would have skipped and
-    # warns if any such job did not succeed.
+    # The one check to require: it fails unless every job above succeeded, or
+    # was skipped by `changes` on a pull request to `main` (REQ-DEV-52).
     # A cancelled run skips it rather than passing it.
     if: ${{ !cancelled() }}
     needs:
@@ -936,35 +946,30 @@ jobs:
             'rio-adapter': 'rio_adapter',
             'rio-in-the-loop': 'rio_in_the_loop',
             'buildifier': 'buildifier',
-            # Observes clang-format only; linux's clang-tidy steps stay outside
-            # the later skip flip unless linux exposes its tidy outcome (CI-20).
+            # Gates clang-format only; linux's clang-tidy steps stay ungated inside linux.
             'clang-format': 'cpp',
         }
-        observing = (
+        allow_skips = (
             event == 'pull_request'
             and base_ref == 'main'
             and changes.get('result') == 'success'
         )
-        failed = False
+        failed = 'changes' not in needs
         for job, need in sorted(needs.items()):
             result = need['result']
-            ok = result == 'success'
-            failed |= not ok
-            would_skip = (
-                observing
+            allowed_skip = (
+                result == 'skipped'
+                and allow_skips
                 and job in gated_keys
                 and outputs.get(gated_keys[job]) == 'false'
             )
-            if would_skip and not ok:
-                print(
-                    f"::warning::ci_changes false negative: would have skipped "
-                    f"{job}, but it finished with {result}"
-                )
+            ok = result == 'success' or allowed_skip
+            failed |= not ok
             note = ''
             if not ok:
                 note = '  <- not passed'
-            elif would_skip:
-                note = '  (observing: would skip)'
+            elif allowed_skip:
+                note = '  (skipped by changes)'
             print(f"{job}: {result}{note}")
         sys.exit(1 if failed else 0)
         EOF

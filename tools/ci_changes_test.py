@@ -532,22 +532,58 @@ class ContractParityTest(unittest.TestCase):
                             f"({sample!r}) emitted {key}=false",
                         )
 
+    def _split_workflow_jobs(self, wf: str) -> dict[str, str]:
+        jobs_section = wf.split("\njobs:\n", 1)[1]
+        jobs: dict[str, str] = {}
+        current: str | None = None
+        buf: list[str] = []
+        for line in jobs_section.splitlines():
+            if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
+                if current is not None:
+                    jobs[current] = "\n".join(buf)
+                current = line.strip()[:-1]
+                buf = []
+            elif current is not None:
+                buf.append(line)
+        if current is not None:
+            jobs[current] = "\n".join(buf)
+        return jobs
+
     # REQ-DEV-52
-    def test_workflow_declares_outputs_observing_mode_and_glob_parity(self) -> None:
+    def test_workflow_declares_outputs_skip_guards_and_glob_parity(self) -> None:
         wf = _workflow_text()
         self.assertIn("name: Continuous Integration", wf)
+        self.assertIn("name: Classify changed paths\n", wf)
+        self.assertNotIn("(observing)", wf)
         self.assertIn("name: CI gate", wf)
         for key in ci_changes.OUTPUT_KEYS:
             self.assertIn(f"{key}: ${{{{ steps.classify.outputs.{key} }}}}", wf)
-        # Observing mode (AGENTS.md Verification practice 9): no downstream job
-        # skips based on `needs.changes.outputs.*` yet.
-        self.assertNotIn("needs.changes.outputs.", wf)
 
         # CI gate's gated_keys values must cover OUTPUT_KEYS exactly.
         gate_m = re.search(r"gated_keys\s*=\s*\{(.*?)\}", wf, re.S)
         self.assertIsNotNone(gate_m, "gated_keys dict missing from CI gate")
         gated_dict = dict(re.findall(r"'([^']+)'\s*:\s*'([^']+)'", gate_m.group(1)))
         self.assertEqual(set(gated_dict.values()), set(ci_changes.OUTPUT_KEYS))
+
+        # Every gated job depends on `changes` with the exact fail-closed `if:`
+        # guard, while `linux`, `macos`, and `lint` remain ungated.
+        jobs = self._split_workflow_jobs(wf)
+        for ungated in ("linux", "macos", "lint"):
+            self.assertIn(ungated, jobs)
+            body = jobs[ungated]
+            self.assertNotIn("\n    needs:", "\n" + body, ungated)
+            self.assertNotIn("needs.changes.", body, ungated)
+
+        for job, key in gated_dict.items():
+            self.assertIn(job, jobs)
+            body = jobs[job]
+            expected_if = (
+                "    if: ${{ needs.changes.result == 'success' && "
+                "(github.event_name != 'pull_request' || github.base_ref != 'main' || "
+                f"needs.changes.outputs.{key} == 'true') }}}}"
+            )
+            self.assertIn("    needs: changes\n", body, job)
+            self.assertIn(expected_if, body, job)
 
         # Bidirectional parity between buildifier job globs and BUILDIFIER_*.
         bf_m = re.search(
@@ -595,7 +631,8 @@ class ContractParityTest(unittest.TestCase):
             )
             self.assertTrue(flags["cpp"], sample)
 
-    def test_ci_gate_script_enforces_observing_mode_and_flags_false_negatives(
+    # REQ-DEV-52
+    def test_ci_gate_script_enforces_fail_closed_skip_rules(
         self,
     ) -> None:
         wf = _workflow_text()
@@ -609,29 +646,31 @@ class ContractParityTest(unittest.TestCase):
             for line in m.group(1).splitlines()
         )
 
+        gated_jobs = (
+            "sanitizers",
+            "robot-repo",
+            "rio-adapter",
+            "rio-in-the-loop",
+            "buildifier",
+            "clang-format",
+        )
+        ungated_jobs = ("linux", "macos", "lint")
+
+        _UNSET = object()
+
         def base_needs(
-            changes_outputs: dict[str, str] | None = None,
+            changes_outputs: dict[str, str] | None | object = _UNSET,
             overrides: dict[str, str] | None = None,
         ) -> dict[str, dict[str, object]]:
-            jobs = (
-                "changes",
-                "linux",
-                "sanitizers",
-                "robot-repo",
-                "macos",
-                "rio-adapter",
-                "rio-in-the-loop",
-                "buildifier",
-                "clang-format",
-                "lint",
-            )
+            jobs = ("changes",) + ungated_jobs + gated_jobs
             needs: dict[str, dict[str, object]] = {
                 j: {"result": "success"} for j in jobs
             }
             needs["changes"] = {
                 "result": "success",
-                "outputs": changes_outputs
-                or {k: "true" for k in ci_changes.OUTPUT_KEYS},
+                "outputs": {k: "true" for k in ci_changes.OUTPUT_KEYS}
+                if changes_outputs is _UNSET
+                else changes_outputs,
             }
             for job, res in (overrides or {}).items():
                 needs[job]["result"] = res
@@ -654,44 +693,105 @@ class ContractParityTest(unittest.TestCase):
                 check=False,
             )
 
-        # Passing PR where `changes` would have skipped sanitizers: passes and logs.
         all_false = {k: "false" for k in ci_changes.OUTPUT_KEYS}
-        ok = run_gate("pull_request", "main", base_needs(all_false))
-        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-        self.assertIn("sanitizers: success  (observing: would skip)", ok.stdout)
+        all_true = {k: "true" for k in ci_changes.OUTPUT_KEYS}
 
-        # In observing mode, a skipped job STILL fails CI gate even when
-        # `changes` output `'false'`.
-        skipped = run_gate(
-            "pull_request", "main", base_needs(all_false, {"sanitizers": "skipped"})
-        )
-        self.assertNotEqual(skipped.returncode, 0, skipped.stdout)
-        self.assertIn("::warning::ci_changes false negative:", skipped.stdout)
-
-        # A job `changes` would have skipped that fails emits a false-negative
-        # warning AND fails CI gate.
-        false_neg = run_gate(
+        # PR to main: all 6 gated jobs skipped when outputs are 'false' passes.
+        all_gated_skipped = run_gate(
             "pull_request",
             "main",
-            base_needs(all_false, {"rio-adapter": "failure"}),
+            base_needs(all_false, {j: "skipped" for j in gated_jobs}),
         )
-        self.assertNotEqual(false_neg.returncode, 0, false_neg.stdout)
-        self.assertIn(
-            "::warning::ci_changes false negative: would have skipped rio-adapter, "
-            "but it finished with failure",
-            false_neg.stdout,
+        self.assertEqual(
+            all_gated_skipped.returncode,
+            0,
+            all_gated_skipped.stdout + all_gated_skipped.stderr,
+        )
+        self.assertIn("sanitizers: skipped  (skipped by changes)", all_gated_skipped.stdout)
+
+        # PR to main: partial skip (one gated job skipped, others succeeded) passes.
+        partial_outputs = {**all_true, "sanitizers": "false"}
+        partial_ok = run_gate(
+            "pull_request",
+            "main",
+            base_needs(partial_outputs, {"sanitizers": "skipped"}),
+        )
+        self.assertEqual(partial_ok.returncode, 0, partial_ok.stdout + partial_ok.stderr)
+
+        # PR to main: all jobs succeeding passes.
+        all_ok = run_gate("pull_request", "main", base_needs(all_true))
+        self.assertEqual(all_ok.returncode, 0, all_ok.stdout + all_ok.stderr)
+
+        # Skipping any ungated job (linux, macos, lint) ALWAYS fails CI gate.
+        for ungated in ungated_jobs:
+            with self.subTest(ungated_skipped=ungated):
+                res = run_gate(
+                    "pull_request",
+                    "main",
+                    base_needs(all_false, {ungated: "skipped"}),
+                )
+                self.assertNotEqual(res.returncode, 0, res.stdout)
+
+        # Skipping a gated job when its output is 'true', missing, null, empty, or wrong case fails.
+        for bad_outputs in (
+            all_true,
+            None,
+            {k: "false" for k in ci_changes.OUTPUT_KEYS if k != "sanitizers"},
+            {**all_false, "sanitizers": ""},
+            {**all_false, "sanitizers": "False"},
+        ):
+            with self.subTest(bad_outputs=bad_outputs):
+                res = run_gate(
+                    "pull_request",
+                    "main",
+                    base_needs(bad_outputs, {"sanitizers": "skipped"}),
+                )
+                self.assertNotEqual(res.returncode, 0, res.stdout)
+
+        # Any non-success result for `changes` fails CI gate even if outputs are 'false'.
+        for bad_changes_res in ("failure", "cancelled", "skipped"):
+            with self.subTest(changes_result=bad_changes_res):
+                res = run_gate(
+                    "pull_request",
+                    "main",
+                    base_needs(
+                        all_false,
+                        {"changes": bad_changes_res, "sanitizers": "skipped"},
+                    ),
+                )
+                self.assertNotEqual(res.returncode, 0, res.stdout)
+
+        # Missing `changes` job entry in NEEDS fails closed.
+        missing_changes = base_needs(all_true)
+        del missing_changes["changes"]
+        self.assertNotEqual(
+            run_gate("pull_request", "main", missing_changes).returncode, 0
         )
 
-        # Stacked PR (non-main base) never logs observing would-skip notes.
-        stacked = run_gate("pull_request", "hardening/wave", base_needs(all_false))
-        self.assertEqual(stacked.returncode, 0, stacked.stdout + stacked.stderr)
-        self.assertNotIn("would skip", stacked.stdout)
+        # Non-PR events and stacked PRs (base_ref != 'main') NEVER accept skipped jobs.
+        for event, base_ref in (
+            ("push", "main"),
+            ("push", ""),
+            ("workflow_dispatch", ""),
+            ("pull_request", "hardening/wave"),
+        ):
+            with self.subTest(event=event, base_ref=base_ref):
+                res = run_gate(
+                    event,
+                    base_ref,
+                    base_needs(all_false, {"sanitizers": "skipped"}),
+                )
+                self.assertNotEqual(res.returncode, 0, res.stdout)
 
-        # Failure in `changes` itself fails CI gate.
-        bad_changes = run_gate(
-            "pull_request", "main", base_needs(overrides={"changes": "failure"})
-        )
-        self.assertNotEqual(bad_changes.returncode, 0, bad_changes.stdout)
+        # Failure or cancellation of any job fails CI gate even if output is 'false'.
+        for bad_result in ("failure", "cancelled"):
+            with self.subTest(bad_result=bad_result):
+                res = run_gate(
+                    "pull_request",
+                    "main",
+                    base_needs(all_false, {"rio-adapter": bad_result}),
+                )
+                self.assertNotEqual(res.returncode, 0, res.stdout)
 
     # REQ-DEV-52
     def test_classify_step_runs_merge_base_copy_not_pr_head(self) -> None:
@@ -804,7 +904,7 @@ class ContractParityTest(unittest.TestCase):
             outputs, log = run_step(tmp, base)
             self.assertEqual(outputs, {k: "true" for k in ci_changes.OUTPUT_KEYS})
             self.assertIn(
-                "::warning::ci_changes (observing): base copy exited nonzero",
+                "::warning::ci_changes: base copy exited nonzero",
                 log,
             )
 

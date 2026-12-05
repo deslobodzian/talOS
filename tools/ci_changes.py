@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Observing-mode PR path classifier for .github/workflows/continuous-integration.yaml.
+"""Fail-closed PR path classifier for .github/workflows/continuous-integration.yaml.
 
 Reads the NUL-delimited, rename-expanded diff (`git diff --name-only -z
---no-renames <base> HEAD`) and emits boolean job recommendations for
+--no-renames <base> HEAD`) and emits boolean job gates for
 `rio_adapter`, `rio_in_the_loop`, `robot_repo`, `buildifier`, `cpp`, and
 `sanitizers`.
 
@@ -15,8 +15,8 @@ Classification semantics (REQ-DEV-52):
    `scripts/gcp-cicd.env.sh`) emits `true` for every key.
    A failed `git diff` exits 1 without writing `--github-output`. The workflow
    runs `$BASE:tools/ci_changes.py` so a PR cannot weaken the classifier
-   judging it; while observing (`CI-20`), a missing or nonzero-exiting base
-   copy warns and falls back to all-true so an observer bug cannot block merges.
+   judging it; a missing or nonzero-exiting base copy warns and falls back to
+   all-true so every gated job runs.
 2. Rename expansion (`--no-renames`) emits both old and new paths, and `-z`
    avoids quoting issues on paths containing spaces, quotes, or newlines.
 3. `linux`, `macos`, and `lint` are never classified here.
@@ -520,12 +520,12 @@ def main(argv: list[str] | None = None) -> int:
         base_ref=args.base_ref,
     )
 
-    would_skip = [key for key in OUTPUT_KEYS if not flags[key]]
+    skipped = [key for key in OUTPUT_KEYS if not flags[key]]
     print(f"ci_changes: {reason}")
-    if would_skip:
-        print(f"ci_changes (observing): would skip {', '.join(would_skip)}")
+    if skipped:
+        print(f"ci_changes: skipping {', '.join(skipped)}")
     else:
-        print("ci_changes (observing): would run all path-filtered jobs")
+        print("ci_changes: running all path-filtered jobs")
     for key in OUTPUT_KEYS:
         print(f"  {key}={str(flags[key]).lower()}")
 

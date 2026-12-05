@@ -923,8 +923,9 @@ py_test(
 )
 
 # python3 tools/ci_changes.py (.github/workflows/continuous-integration.yaml)
-# Observing-mode PR path classifier for CI jobs, held to tools/prepush.sh's
-# path lists and the workflow's buildifier/clang-format globs and CI gate.
+# Fail-closed PR path classifier for CI jobs (REQ-DEV-52), held to
+# tools/prepush.sh's path lists and the workflow's skip guards,
+# buildifier/clang-format globs, and CI gate.
 py_test(
     name = "ci_changes_test",
     size = "small",
