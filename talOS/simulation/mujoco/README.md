@@ -140,7 +140,8 @@ to construct a `MujocoPlant` directly. Only those five plugin targets
 `:plant_testing`) are public; robot C++ nodes remain forbidden from depending
 on them (`tools/check_layers.py`).
 
-Under `tools/check_layers.py --source-only --root`, a standalone robot
+Under `tools/check_layers.py --root` (both full Bazel-query mode and
+`--source-only`), a standalone robot
 repository package may depend on `@mujoco` and the five public MuJoCo plugin
 targets (and its C++ sources may include `talOS/simulation/mujoco/game.h`,
 `talOS/simulation/mujoco/world_rules.h`, and in `*_test.cc`/`*_test.h` only

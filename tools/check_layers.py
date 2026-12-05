@@ -3,6 +3,7 @@ ARCHITECTURE.md's layers and RULES.md 2.
 
     python3 tools/check_layers.py                # from the workspace root
     python3 tools/check_layers.py --source-only  # C++ bypass scan only (no Bazel)
+    python3 tools/check_layers.py --root DIR     # full Bazel + source checks on a standalone robot repo
 
 The Bazel checks are `bazel query` expressions that must come back empty: a
 `somepath` from a lower set of targets to a higher one, or the direct
@@ -126,7 +127,8 @@ label (including Bzlmod canonical labels), a `load` from `@mujoco` or
 `//talOS/simulation/mujoco`, and a `repo_name` / `use_repo` alias in any
 `MODULE.bazel` or `*.MODULE.bazel` file: only that package may depend on MuJoCo
 (docs/METHODOLOGY.md §13). In standalone robot repositories checked with
-`--source-only --root`, a verified MuJoCo gateway plugin package (one whose
+`--root` (full Bazel-query or `--source-only`), a verified MuJoCo gateway
+plugin package (one whose
 `BUILD`/`BUILD.bazel` loads and calls `talos_mujoco_gateway` from
 `@talos//talOS/build:mujoco.bzl`, contains no node rule, and exports no
 `cc_library`/`cc_import`/`cc_shared_library`/`objc_library`/`alias` outside
@@ -134,6 +136,31 @@ that package) may depend on `@mujoco` and `MUJOCO_PUBLIC_PLUGIN_TARGETS` in its
 `BUILD`/`BUILD.bazel` and include `talOS/simulation/mujoco/{game,world_rules}.h`
 (plus `talOS/simulation/mujoco/plant.h` in `*_test.cc`/`*_test.h` only); every
 other package and `.bzl` file remains strictly confined.
+
+In standalone robot repositories (where `talOS/` is consumed as an external
+Bzlmod repository such as `@talos` rather than living in the main workspace),
+full Bazel-query mode (`--root DIR`, without `--source-only`) also enforces
+the robot-repo Bazel layer invariants over `//...`:
+- node isolation: each node package directly depends on no rule of another
+  node package except `SHARED_GENERATORS` (`talos_messages`,
+  `talos_cc_shared_node`);
+- non-node consumers: outside node packages, only `testonly` targets may link
+  a node package's rules other than `SHARED_GENERATORS + NODE_GENERATORS`;
+- MuJoCo confinement: outside verified standalone MuJoCo gateway plugin
+  packages, no rule (including `cc_binary`, `cc_test`, `cc_shared_library`,
+  `objc_library`, and `alias`) may directly depend on confined MuJoCo C++
+  libraries (`MUJOCO_CONFINED_KINDS`) under `@talos//talOS/simulation/mujoco/...`;
+- direct talOS bypass dependencies: non-`testonly` `cc_library`, `alias`,
+  `talos_cc_node`, and `talos_cc_shared_node` targets never depend directly on
+  `@talos//talOS/...` `FORBIDDEN_NODE_DEPS` (excluding `@talos//talOS/node:node`,
+  and allowing non-`testonly` `MUJOCO_PUBLIC_PLUGIN_TARGETS` inside verified
+  standalone MuJoCo gateway plugin packages only).
+Standalone Bazel-query mode fails closed if `bazel` is missing, if `bazel mod
+dump_repo_mapping` cannot resolve the external `talos` repository, if `bazel
+query` fails or sees no node packages, if the control query sees no direct
+dependency from workspace nodes onto `@talos//talOS/node:node` or
+`@talos//talOS/python:talos`, or if the workspace rules or forbidden `@talos`
+target sets come back empty.
 
 It also reads every tracked `.py` file in the same robot trees, their tests
 included (run_python_checks; robot tests have the public talos.testing and
@@ -296,6 +323,7 @@ Prints each violation; exits 1 on a violation or a stale entry.
 import argparse
 import ast
 import dataclasses
+import json
 import os
 import posixpath
 import re
@@ -408,6 +436,10 @@ MUJOCO_PUBLIC_PLUGIN_TARGETS = frozenset({
     "talOS/simulation/mujoco:gateway_runner",
     "talOS/simulation/mujoco:plant_testing",
 })
+MUJOCO_PLUGIN_NON_TESTONLY_TARGETS = tuple(sorted(
+    t for t in MUJOCO_PUBLIC_PLUGIN_TARGETS
+    if t != "talOS/simulation/mujoco:plant_testing"
+))
 
 # Privileged framework libraries outside the stack's transport layers: no
 # node depends on one directly, and none is visible to a node package. Both
@@ -1050,10 +1082,193 @@ def run(backend, out=sys.stdout, robots=()):
     return failures
 
 
+def standalone_checks(node_packages, talos_repo="@talos",
+                      mujoco_plugin_packages=frozenset()):
+    """Robot-repo Bazel layer checks for a standalone robot repository where
+    `talOS` is consumed as an external repository (`talos_repo`, e.g.
+    `"@talos"` or `"@@talos+"`)."""
+    result = []
+    for package in node_packages:
+        others = tuple(f"//{p}:*" for p in node_packages if p != package)
+        if others:
+            pkg_name = package or "//"
+            result.append(Check(
+                f"node package {pkg_name} shares only messages",
+                f"//{package}:*",
+                others, kind="direct", rules_only=True,
+                except_generators=SHARED_GENERATORS))
+    every_node = tuple(f"//{p}:*" for p in node_packages)
+    if every_node:
+        # Node binaries are executables a bundle carries, not a class.
+        result.append(Check(
+            "only testonly targets outside node packages link a node",
+            "//...", every_node, kind="direct",
+            rules_only=True,
+            except_generators=SHARED_GENERATORS + NODE_GENERATORS,
+            source=Set(("//...",), every_node, rules_only=True,
+                       except_testonly=True)))
+    forbidden_deps = tuple(f"{talos_repo}//{p}" for p in FORBIDDEN_NODE_DEPS)
+    forbidden_exclude = tuple(
+        f"{talos_repo}//{p}" for p in FORBIDDEN_NODE_DEPS_EXCLUDE)
+    plugin_patterns = tuple(
+        f"//{p}:*" for p in sorted(mujoco_plugin_packages))
+    result.append(Check(
+        f"only verified MuJoCo gateway plugin packages link "
+        f"{talos_repo}//talOS/simulation/mujoco/... C++ libraries",
+        "standalone-outside-mujoco",
+        (f"{talos_repo}//talOS/simulation/mujoco/...",),
+        kind="direct",
+        only_kinds=MUJOCO_CONFINED_KINDS,
+        source=Set(
+            ("//...",),
+            exclude=plugin_patterns,
+            rules_only=True,
+        ),
+    ))
+    result.append(Check(
+        "C++ nodes, libraries and aliases never depend directly on "
+        "raw transport, hardware wire or internal node targets (RULES.md 2)",
+        "standalone-cc-nodes",
+        forbidden_deps,
+        kind="direct",
+        exclude=forbidden_exclude,
+        source=Set(
+            ("//...",),
+            exclude=plugin_patterns,
+            only_kinds=("cc_library", "alias"),
+            only_generators=CC_NODE_GENERATORS,
+            except_testonly=True,
+        ),
+    ))
+    if plugin_patterns:
+        plugin_allowed = tuple(
+            f"{talos_repo}//{t}" for t in MUJOCO_PLUGIN_NON_TESTONLY_TARGETS)
+        result.append(Check(
+            "MuJoCo gateway plugin libraries and aliases never depend "
+            "directly on confined MuJoCo internals, raw transport, hardware "
+            "wire or internal node targets (RULES.md 2)",
+            "standalone-mujoco-plugin-libs",
+            forbidden_deps,
+            kind="direct",
+            exclude=forbidden_exclude + plugin_allowed,
+            source=Set(
+                plugin_patterns,
+                only_kinds=("cc_library", "alias"),
+                only_generators=CC_NODE_GENERATORS,
+                except_testonly=True,
+            ),
+        ))
+    return result
+
+
+def standalone_controls(talos_repo="@talos"):
+    """Checks whose result must NOT be empty in a standalone robot
+    repository: workspace node rules must depend directly on
+    `<talos_repo>//talOS/node:node` (C++ nodes) or
+    `<talos_repo>//talOS/python:talos` (Python nodes), asked through the same
+    render() and backend.direct() calls as the checks."""
+    return (
+        Check(
+            f"control: standalone nodes depend directly on "
+            f"{talos_repo}//talOS/node:node or "
+            f"{talos_repo}//talOS/python:talos",
+            "standalone-nodes",
+            (f"{talos_repo}//talOS/node:node",
+             f"{talos_repo}//talOS/python:talos"),
+            kind="direct",
+            source=Set(
+                ("//...",),
+                only_generators=NODE_GENERATORS,
+                except_testonly=True,
+            ),
+        ),
+    )
+
+
+def run_standalone_controls(backend, talos_repo="@talos", out=sys.stdout):
+    """Fails closed when standalone Bazel queries could not see a violation:
+    the node->talos control query comes back empty, workspace rules_only set
+    is empty, or the forbidden `@talos` target set matches nothing. Returns
+    the failure count."""
+    failures = 0
+    for control in standalone_controls(talos_repo):
+        if not control.search(backend, control.to):
+            failures += 1
+            source = control.source or Set((control.frm,))
+            print(f"VIOLATION {control.name} ({render(source)} to "
+                  f"{render(control.target_set(control.to))}): the query "
+                  f"found nothing, so standalone checks would pass vacuously "
+                  f"(fail closed)", file=out)
+    workspace_rules = Set(("//...",), rules_only=True)
+    if not backend.members(workspace_rules):
+        failures += 1
+        print(f"VIOLATION control: no rule target matches "
+              f"{render(workspace_rules)} (fail closed)", file=out)
+    forbidden_set = Set(
+        tuple(f"{talos_repo}//{p}" for p in FORBIDDEN_NODE_DEPS),
+        exclude=tuple(
+            f"{talos_repo}//{p}" for p in FORBIDDEN_NODE_DEPS_EXCLUDE),
+    )
+    if not backend.members(forbidden_set):
+        failures += 1
+        print(f"VIOLATION control: no forbidden target matches "
+              f"{render(forbidden_set)} (fail closed)", file=out)
+    return failures
+
+
+def run_standalone(backend, out=sys.stdout,
+                   mujoco_plugin_packages=frozenset()):
+    """Runs standalone robot-repository Bazel layer checks against `backend`;
+    returns the failure count."""
+    failures = 0
+    talos_repo = backend.talos_repo_prefix()
+    node_samples = backend.node_sample_targets()
+    node_pkgs = sorted(node_samples.keys())
+    if not node_samples:
+        failures += 1
+        print("VIOLATION no node packages discovered in standalone "
+              "repository (//...) (fail closed)", file=out)
+    plugin_overlap = sorted(set(node_pkgs) & set(mujoco_plugin_packages))
+    for pkg in plugin_overlap:
+        failures += 1
+        print(f"VIOLATION package //{pkg} is both a node package and a "
+              f"MuJoCo plugin package (fail closed)", file=out)
+    effective_plugins = frozenset(mujoco_plugin_packages) - set(node_pkgs)
+    all_checks = standalone_checks(
+        node_pkgs, talos_repo=talos_repo,
+        mujoco_plugin_packages=effective_plugins)
+    failures += run_standalone_controls(
+        backend, talos_repo=talos_repo, out=out)
+    for check in all_checks:
+        found = check.search(backend, check.to) if check.to else []
+        if found:
+            failures += 1
+            what = "path" if check.kind == "path" else "direct dependencies"
+            print(f"VIOLATION {check.name} ({check.frm}); {what}:", file=out)
+            for label in found:
+                print(f"  {label}", file=out)
+    if failures:
+        print(f"{failures} standalone layer check(s) failed "
+              f"(docs/DESIGN.md §3)", file=out)
+    else:
+        print(f"{len(all_checks)} standalone layer checks passed "
+              f"({len(node_pkgs)} node package(s)); their queries see the "
+              f"standalone control dependencies and forbidden "
+              f"{talos_repo} targets", file=out)
+    return failures
+
+
+def _format_pattern(pattern):
+    """Formats a Set pattern as a Bazel query target pattern."""
+    if pattern.startswith(("@", "//")):
+        return pattern
+    return f"//{pattern}"
+
+
 def render(target_set):
     """The bazel query expression for a Set."""
     def union(patterns):
-        return " + ".join(f"//{p}" for p in patterns)
+        return " + ".join(_format_pattern(p) for p in patterns)
     expr = union(target_set.include)
     if target_set.exclude:
         expr = f"({expr}) except ({union(target_set.exclude)})"
@@ -1081,22 +1296,45 @@ def render(target_set):
 _ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\r")
 _EXIT3_MAIN_REPO_PKG_RE = re.compile(
     r"^(?:error loading package|no such package|Skipping)\s+"
-    r"'@@?(?:talos|_main)?//")
+    r"'@@?(?:talos(?:[+~][^'/]*)?|_main)?//")
 _EXIT3_WORKSPACE_REF_RE = re.compile(
-    r"referenced by '(?:@@?(?:talos|_main)?)?//")
+    r"referenced by '(?:@@?(?:talos(?:[+~][^'/]*)?|_main)?)?//")
+_EXIT3_EXTERNAL_TALOS_PATH_RE = re.compile(
+    r"[/\\]external[/\\]talos(?:[+~][^/\\:]*)?[/\\]")
 _EXIT3_DOTDOT_RE = re.compile(r"(?:^|[/\\])\.\.(?:[/\\]|$)")
 _EXIT3_FATAL_RE = re.compile(r"^FATAL:")
 
 
-def _exit_3_is_safe_external_only(stderr):
+def _exit_3_is_safe_external_only(stderr, cwd=None, protected_repos=()):
     """Fail-closed wrapper over `bazel_query.exit_3_is_external_only`.
 
-    Also rejects main-repo apparent/canonical names (`@talos//`, `@@_main//`,
-    `@_main//`), single-`@` or main-repo `referenced by` clauses on any line
-    (including multiline error continuations), `..` path traversal inside
+    Also rejects main-repo apparent/canonical names (`@talos//`, `@@talos+//`,
+    `@@_main//`, `@_main//`), single-`@` or main-repo `referenced by` clauses
+    on any line (including multiline error continuations), `/external/talos+/`
+    or `protected_repos` paths, errors under `cwd`, `..` path traversal inside
     `/external/` paths, and `FATAL:` lines."""
     if not bazel_query.exit_3_is_external_only(stderr):
         return False
+    cwd_prefixes = ()
+    if cwd is not None:
+        cwd_prefixes = (
+            os.path.realpath(cwd) + os.sep,
+            os.path.abspath(cwd) + os.sep,
+        )
+    protected_pkg_res = []
+    protected_ref_res = []
+    protected_path_res = []
+    for repo in protected_repos:
+        if not repo:
+            continue
+        esc = re.escape(repo)
+        protected_pkg_res.append(re.compile(
+            rf"^(?:error loading package|no such package|Skipping)\s+"
+            rf"'@@?{esc}//"))
+        protected_ref_res.append(re.compile(
+            rf"referenced by '@@?{esc}//"))
+        protected_path_res.append(re.compile(
+            rf"[/\\]external[/\\]{esc}[/\\]"))
     for raw_line in stderr.splitlines():
         line = _ANSI_STRIP_RE.sub("", raw_line).strip()
         if not line:
@@ -1105,24 +1343,102 @@ def _exit_3_is_safe_external_only(stderr):
             return False
         if _EXIT3_WORKSPACE_REF_RE.search(line):
             return False
+        if any(rx.search(line) for rx in protected_ref_res):
+            return False
         if line.startswith("ERROR:"):
             body = line[len("ERROR:"):].strip()
+            if cwd_prefixes and any(body.startswith(p) for p in cwd_prefixes):
+                return False
             if _EXIT3_MAIN_REPO_PKG_RE.match(body):
                 return False
+            if any(rx.match(body) for rx in protected_pkg_res):
+                return False
             path_part = body.split(":", 1)[0]
+            if _EXIT3_EXTERNAL_TALOS_PATH_RE.search(path_part):
+                return False
+            if any(rx.search(path_part) for rx in protected_path_res):
+                return False
             if ("external/" in path_part or "external\\" in path_part) and (
                     _EXIT3_DOTDOT_RE.search(path_part)):
                 return False
     return True
 
 
+def _workspace_package(label):
+    """Package path of a main-workspace Bazel label (`//pkg:t`, `//:t`,
+    `@@//pkg:t`, `@@_main//pkg:t`), or None for an external repository."""
+    for prefix in ("@@_main//", "@_main//", "@@//", "@//", "//"):
+        if label.startswith(prefix):
+            return label[len(prefix):].split(":", 1)[0]
+    return None
+
+
+def _talos_repo_from_mapping(mapping):
+    """Returns `(apparent_prefix, protected_repos)` for the external `talos`
+    module from `bazel mod dump_repo_mapping ""`, or `(None, ())` if absent.
+    `apparent_prefix` is e.g. `"@talos"` (or `"@<repo_name>"` when aliased)."""
+    if not isinstance(mapping, dict):
+        return None, ()
+    matches = []
+    for apparent, canonical in mapping.items():
+        if not apparent or not isinstance(apparent, str):
+            continue
+        if not isinstance(canonical, str):
+            continue
+        if (canonical == "talos" or
+                canonical.startswith(("talos+", "talos~"))):
+            matches.append((apparent, canonical))
+    if not matches:
+        return None, ()
+    matches.sort()
+    chosen = next((m for m in matches if m[0] == "talos"), matches[0])
+    protected = tuple(sorted({n for pair in matches for n in pair if n}))
+    return f"@{chosen[0]}", protected
+
+
 class Bazel:
     """Answers the checks with `bazel query` in the current workspace, whose
-    in-tree robots' roots are `robots` (robot_roots)."""
+    in-tree robots' roots are `robots` (robot_roots), or in a standalone robot
+    repository when `standalone=True`."""
 
-    def __init__(self, robots=(), cwd=None):
+    def __init__(self, robots=(), cwd=None, standalone=False):
         self.robots = tuple(robots)
         self.cwd = cwd
+        self.standalone = standalone
+        self._talos_repo = None
+        self._protected_repos = ()
+
+    def talos_repo_prefix(self):
+        """Resolves the external `@talos` apparent repository prefix in a
+        standalone Bzlmod workspace via `bazel mod dump_repo_mapping ""`."""
+        if self._talos_repo is not None:
+            return self._talos_repo
+        try:
+            proc = subprocess.run(
+                ["bazel", "mod", "dump_repo_mapping", ""],
+                cwd=self.cwd, capture_output=True, text=True, check=False)
+        except FileNotFoundError as exc:
+            raise RuntimeError(
+                "bazel executable not found on PATH (fail closed)") from exc
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stderr)
+            raise RuntimeError(
+                f"bazel mod dump_repo_mapping failed ({proc.returncode}) "
+                f"(fail closed)")
+        try:
+            mapping = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"cannot parse bazel mod dump_repo_mapping output: {exc} "
+                f"(fail closed)") from exc
+        repo, protected = _talos_repo_from_mapping(mapping)
+        if repo is None:
+            raise RuntimeError(
+                "cannot locate external talos repository in bazel mod "
+                "dump_repo_mapping (fail closed)")
+        self._talos_repo = repo
+        self._protected_repos = protected
+        return self._talos_repo
 
     def query(self, expr, output="label", allow_external_exit_3=True):
         # --keep_going: some external packages cannot load on every host
@@ -1130,17 +1446,23 @@ class Bazel:
         # other edge evaluated (docs/DEVELOPMENT.md §5). Fail closed if any
         # load/eval error occurs outside allowed external `@` repositories,
         # or on any exit 3 for local workspace queries (`allow_external_exit_3=False`).
-        proc = subprocess.run(
-            ["bazel", "query", "--keep_going", "--noimplicit_deps",
-             "--noshow_progress", f"--output={output}", expr],
-            cwd=self.cwd, capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run(
+                ["bazel", "query", "--keep_going", "--noimplicit_deps",
+                 "--noshow_progress", f"--output={output}", expr],
+                cwd=self.cwd, capture_output=True, text=True, check=False)
+        except FileNotFoundError as exc:
+            raise RuntimeError(
+                "bazel executable not found on PATH (fail closed)") from exc
         if proc.returncode not in (0, 3):
             sys.stderr.write(proc.stderr)
             raise RuntimeError(f"bazel query failed ({proc.returncode}): "
                                f"{expr}")
         if proc.returncode == 3 and (
                 not allow_external_exit_3 or
-                not _exit_3_is_safe_external_only(proc.stderr)):
+                not _exit_3_is_safe_external_only(
+                    proc.stderr, cwd=self.cwd,
+                    protected_repos=self._protected_repos)):
             sys.stderr.write(proc.stderr)
             raise RuntimeError(
                 f"bazel query exited 3 with disallowed/non-external error: "
@@ -1148,16 +1470,24 @@ class Bazel:
         return [line for line in proc.stdout.splitlines() if line]
 
     def node_sample_targets(self):
-        """One generated node rule label per node package under NODE_ROOTS."""
-        roots = " + ".join(f"//{r}/..." for r in NODE_ROOTS + tuple(
-            r for r in self.robots if r not in NODE_ROOTS))
+        """One generated node rule label per node package under NODE_ROOTS
+        (or under `//...` in a standalone robot repository)."""
         generators = "|".join(NODE_GENERATORS)
+        if self.standalone:
+            scope = "//..."
+        else:
+            scope = " + ".join(f"//{r}/..." for r in NODE_ROOTS + tuple(
+                r for r in self.robots if r not in NODE_ROOTS))
         labels = sorted(self.query(
-            f"attr(generator_function, \"^({generators})$\", {roots})",
+            f"attr(generator_function, \"^({generators})$\", {scope})",
             output="label", allow_external_exit_3=False))
         samples = {}
         for label in labels:
-            pkg = label.removeprefix("//").split(":", 1)[0]
+            pkg = _workspace_package(label)
+            if pkg is None:
+                raise RuntimeError(
+                    f"unexpected external label from node discovery query: "
+                    f"{label} (fail closed)")
             samples.setdefault(pkg, label)
         return samples
 
@@ -5665,7 +5995,8 @@ def main(argv=None):
     parser.add_argument(
         "--root", metavar="DIR",
         help="Check the git repository rooted at DIR (standalone robot repos "
-             "without talOS/ run source, Python, and MuJoCo checks).")
+             "without talOS/ run standalone Bazel layer checks plus source, "
+             "Python, and MuJoCo checks; pass --source-only to skip Bazel).")
     args = parser.parse_args(argv)
     root = _resolve_root(args.root)
     if root is not None and not os.path.isdir(root):
@@ -5679,28 +6010,13 @@ def main(argv=None):
     target_root = os.path.realpath(root if root is not None else os.getcwd())
     standalone = (target_root != talos_root
                   and not any(p.startswith("talOS/") for p in files))
-    if not args.source_only:
-        if standalone:
-            print("check_layers: standalone robot repository requires "
-                  "--source-only", file=sys.stderr)
-            return 2
-        robots = robot_roots(files)
-        failures += run(Bazel(robots, cwd=root), robots=robots)
     reader = (lambda p: read_source_file(p, root=root))
     symlink_check = (lambda p: _has_symlink_component(
         os.path.join(root, p) if root is not None else p, root=root))
-    if not standalone:
-        failures += run_layer_mapping_checks(files)
-        failures += run_public_library_deps_checks(files, reader)
     plugin_packages = (
         discover_standalone_mujoco_plugin_packages(
             files, reader, is_symlink=symlink_check)
         if standalone else frozenset())
-    failures += run_source_checks(
-        files, reader,
-        exempt_cli_files={} if standalone else None,
-        is_symlink=symlink_check,
-        mujoco_plugin_packages=plugin_packages)
     talos_files, talos_read = None, None
     if standalone:
         try:
@@ -5708,6 +6024,26 @@ def main(argv=None):
         except RuntimeError as exc:
             print(f"check_layers: {exc}", file=sys.stderr)
             return 2
+    if not args.source_only:
+        if standalone:
+            try:
+                failures += run_standalone(
+                    Bazel(cwd=root, standalone=True),
+                    mujoco_plugin_packages=plugin_packages)
+            except RuntimeError as exc:
+                print(f"check_layers: {exc}", file=sys.stderr)
+                return 2
+        else:
+            robots = robot_roots(files)
+            failures += run(Bazel(robots, cwd=root), robots=robots)
+    if not standalone:
+        failures += run_layer_mapping_checks(files)
+        failures += run_public_library_deps_checks(files, reader)
+    failures += run_source_checks(
+        files, reader,
+        exempt_cli_files={} if standalone else None,
+        is_symlink=symlink_check,
+        mujoco_plugin_packages=plugin_packages)
     failures += run_python_checks(
         files, reader, is_symlink=symlink_check,
         talos_files=talos_files, talos_read=talos_read)
