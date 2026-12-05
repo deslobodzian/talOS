@@ -125,7 +125,7 @@ def finished(match_log):
         return False
     last = match_log[-1]
     now_s = int(last["schedule_time_us"]) * 1e-6
-    if int(last["blue_scored_count"]) >= PRELOADS or now_s >= LATEST_S:
+    if int(last["blue_points_count"]) >= PRELOADS or now_s >= LATEST_S:
         return True
     launched = [m for m in match_log if int(m["shots_count"]) >= PRELOADS]
     return bool(launched) and (

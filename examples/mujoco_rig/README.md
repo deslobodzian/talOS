@@ -59,8 +59,8 @@ The gateway's last line (in `sim/launcher.log` under `./sim.sh`) is the
 match, for example `mujoco_gateway: stepped_s=9.920 dropped_s=0.015
 dropped_ticks=3 overspeed_excursions=0 period=Teleop blue_points=8
 red_points=0 shots=8`. Without `--no-studio`, Studio shows the match as the
-`sim/state/match/*` channels (`/sim/state/match`: points, scored and shot
-counts, period, stage), the game pieces in the 3D Viewport, and the nodes'
+`sim/state/match/*` channels (`/sim/state/match`: points, shot and in-play
+piece counts, period), the game pieces in the 3D Viewport, and the nodes'
 `flywheel/state/*` and `feeder/state/*`.
 
 ## The rig

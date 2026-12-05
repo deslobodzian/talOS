@@ -119,9 +119,7 @@ class ArenaRules final : public GameRules {
   double radius_m_{0.0};
   uint64_t delay_steps_{1};
   uint32_t blue_points_{0};
-  uint32_t blue_scored_{0};
   uint32_t in_play_{0};
-  uint32_t held_{0};
 
   Phase phase_{Phase::kBefore};
   uint64_t now_us_{0};
@@ -252,10 +250,8 @@ void ArenaRules::Attach(const mjModel& model, mjData& data) {
   radius_m_ = radius_m;
   delay_steps_ = delay_steps;
   blue_points_ = 0;
-  blue_scored_ = 0;
   in_play_ = static_cast<uint32_t>(
       std::count(status_.begin(), status_.end(), Status::kInPlay));
-  held_ = 0;
   phase_ = Phase::kBefore;
   now_us_ = 0;
   auto_start_us_ = 0;
@@ -325,9 +321,7 @@ void ArenaRules::SetStatus(std::size_t piece, Status next) {
   const Status was = status_[piece];
   if (was == next) return;
   if (was == Status::kInPlay) --in_play_;
-  if (was == Status::kHeld) --held_;
   if (next == Status::kInPlay) ++in_play_;
-  if (next == Status::kHeld) ++held_;
   status_[piece] = next;
 }
 
@@ -390,7 +384,6 @@ bool ArenaRules::AfterStep(mjModel& /*model*/, mjData& data, uint64_t step,
     if (!AllFinite(velocity, 6) || !(velocity[2] < 0.0)) continue;
     const mjtNum* centre = data.qpos + pieces_[k].qpos;
     if (!InGoal(centre)) continue;
-    ++blue_scored_;
     if (phase_ == Phase::kAuto || phase_ == Phase::kTeleop) {
       ++blue_points_;
     }
@@ -430,15 +423,10 @@ void ArenaRules::Report(::sim::MatchState& match) const {
       period = ::sim::MatchPeriod::Ended;
       break;
   }
-  match = ::sim::MatchState(
-      match.sample_time_ns(), now_us_, remaining_us, blue_points_,
-      /*red_points_count=*/0, /*blue_auto_points_count=*/0,
-      /*red_auto_points_count=*/0, blue_scored_, /*red_scored_count=*/0,
-      /*shots_count=*/0, static_cast<uint16_t>(in_play_),
-      static_cast<uint16_t>(held_), period, /*stage_index=*/0,
-      phase_ == Phase::kAuto || phase_ == Phase::kTeleop,
-      /*red_scoring_active=*/false, /*blue_inactive_first=*/false,
-      /*tie_drawn=*/false);
+  match = ::sim::MatchState(match.sample_time_ns(), now_us_, remaining_us,
+                            blue_points_, /*red_points_count=*/0,
+                            /*shots_count=*/0, static_cast<uint16_t>(in_play_),
+                            period);
 }
 
 FmsReport ArenaRules::Fms() const {
