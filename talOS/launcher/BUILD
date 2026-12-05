@@ -819,8 +819,8 @@ py_library(
 
 # Test-only harness support for a long simulation test telling a host's
 # stall from the product's (README "Host stalls in a long test"; docs/
-# TESTING.md §6.7): the bench soak's late timers, silences and process
-# sampler.
+# TESTING.md §6.7): the bench soak's late timers, silences, host probe,
+# process sampler and host attribution.
 py_library(
     name = "host_stalls",
     testonly = True,
@@ -829,8 +829,8 @@ py_library(
     deps = [":tlog_read"],
 )
 
-# What host_stalls reads (REQ-SAFE-31): .tlog files the test writes, no
-# thread or clock.
+# host_stalls' attribution rule and what it reads (REQ-SAFE-31): synthetic
+# spans and .tlog files the test writes, no thread or clock.
 py_test(
     name = "host_stalls_test",
     size = "small",
@@ -839,6 +839,17 @@ py_test(
         ":host_stalls",
         ":tlog_read",
     ],
+)
+
+# host_stalls.HostProbe, a real thread on a clock the test owns, and on
+# macOS its time-constraint class request: the integration lane
+# (docs/TESTING.md §2).
+py_test(
+    name = "host_probe_test",
+    size = "small",
+    srcs = ["host_probe_test.py"],
+    tags = ["integration"],
+    deps = [":host_stalls"],
 )
 
 # bazel run //talOS/launcher:restart_latency -- --config <robot.toml> [...]

@@ -2441,11 +2441,14 @@ support, visible only to the bench soak's package
 for telling a host's stall from the product's in a session's event logs
 ([TESTING.md §6.7](../../docs/TESTING.md#6-time-and-determinism)). It reads
 each `.tlog`'s record headers once (`load_logs`), and from them finds each
-member's late timers and silences; and it runs a harness thread, the process
-sampler, that records each member's CPU time and page-ins. Nothing in a
-node, the launcher or a robot uses it. The stalls it finds and the process
-sampler's records are only printed, for a person reading a failure: no
-check reads them.
+member's late timers and silences and the spans in which no member recorded
+anything; it runs two harness threads, a host probe that measures whether
+the host let a thread run and a process sampler that records each member's
+CPU time and page-ins; and `HostFreezes` holds the rule that judges a span
+over its bound as the host's or the product's. Nothing in a node, the
+launcher or a robot uses it. The stalls it finds and the process sampler's
+records are only printed, for a person reading a failure: no check reads
+them.
 
 ## If you change the shape of `graph.json`
 

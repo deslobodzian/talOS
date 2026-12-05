@@ -344,6 +344,35 @@ Where RULES.md 12 is read too broadly or too narrowly:
    `host_unqualified` and `[HOST_UNQUALIFIED]` (and any non-C++ `perf` target
    to record `[HOST_UNQUALIFIED]`); timed integration/e2e host preconditions
    remain review]**
+   The bench soak
+   ([`bench/main_processor/simulation`](../bench/main_processor/simulation/README.md))
+   qualifies its host per span instead. Frozen time is where its host
+   probe, a harness thread, stalled and no graph member recorded anything. A span over its bound (an owner's request gap,
+   a resume) that is within the bound once the frozen time inside it is
+   taken out fails the run as `[HOST_UNQUALIFIED]`, once every other check
+   has passed; any other span over its bound is a product failure, and an
+   unqualified probe excuses nothing. The label says only that the probe
+   and the whole graph stopped together for that time. It does not separate
+   a host freeze from a product defect that exhausts the host itself (a leak
+   driving the machine into paging, realtime loops overrunning a 3-vCPU VM
+   where the probe shares their band, a restart storm saturating every
+   core): those stall both and carry the same label. Nor does it separate
+   a freeze from an owner's own handler overrunning through one: the event
+   log records when a handler starts and not when it returns, so a hung
+   owner's next tick, started late, reads as a frozen owner's. So a
+   `[HOST_UNQUALIFIED]` run is red, and treating one as green would need a
+   third witness for each frozen span: the graph processes' CPU time did not
+   advance across it, free memory was not low, and the owner's handler had
+   returned before the freeze. It is per span rather
+   than a whole-run stall meter because the hosted macOS VM freezes the
+   whole graph several times in most runs, so a whole-run gate would discard
+   nearly every night's gap evidence. **[enforced:
+   `//talOS/launcher:host_stalls_test` (frozen time is the probe's stalls
+   intersected with the graph's silences, the residual judged against the
+   bound, an unqualified probe excusing nothing, and the overrun through a
+   freeze pinned as host-explained) and `//talOS/launcher:host_probe_test`
+   (the probe's stalls and qualification); that the soak judges each span
+   through them remains review]**
 8. **Statistics over single samples.** A lateness or gap assertion uses the
    quantity the requirement names (the maximum inside a window, or a
    percentile over at least 50 samples), as

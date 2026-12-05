@@ -67,6 +67,23 @@ the restart's spawn.
   proven at component tier (talOS/devices, talOS/bridge, talOS/hardware) and
   are not re-asserted here (RULES.md 12).
 
+Host attribution (docs/TESTING.md §6.7): a hosted VM can stop every process
+of the session at once for tens of milliseconds, after which the bridge
+rightly times the owners out. Each span bound above (a request gap, a
+resume, the restarted owner's output gap, the frozen target's age) is
+judged by host_stalls.HostFreezes: frozen time is where the harness's own
+probe (host_stalls.HostProbe: a 1 ms thread, in the time-constraint band on
+macOS)
+stalled AND no member's event log holds a record. A span over its limit is a
+product failure, every owner's gaps listed together, unless taking the
+frozen time inside it out brings it within the limit. Such host-explained
+spans fail the run only after every other check passed, with a message
+starting [HOST_UNQUALIFIED] naming each span with its probe stalls and graph
+silences; they never pass. A probe refused its scheduling class or that took
+fewer than half its wakes excuses nothing. The probe's wakes, stalls and
+longest stall, and the session's silences and frozen spans, are printed on
+every run.
+
 Printed beside every request gap over its owner's limit, whatever its
 verdict, for telling a host's stall from the product's: each member's timers
 dispatched STALL_MS or more late and silences longer than STALL_MS past when
@@ -112,13 +129,17 @@ RESTARTED_GAP_MS = 30
 # the bench's 100 ms command_timeout_us), requiring at least 4 enabled owner
 # ticks while a retained pre-crash target would still be accepted by age.
 REGIME_TICKS = 4
-# Diagnostics only (docs/TESTING.md §6.7), not a product bound: a member's
-# timer dispatched this late, or a member silent this long past when it was
-# due, is printed beside each request gap over its owner's limit. On the
+# docs/TESTING.md §6.7, not a product bound: a member's timer dispatched this
+# late, or a member silent this long past when it was due, is printed beside
+# each request gap over its owner's limit; the host probe wakes every 1 ms (a
+# 1 ms control loop's time-constraint parameters on macOS), and a wake this
+# late, or a graph-wide silence this long, is a candidate freeze. On the
 # bare-metal Mac mini every node timer's lateness stayed at 0.38 ms or less
 # (telemetry 1.24 ms; docs/BENCH_RESULTS.md, RT-28), so 10 ms is no
-# scheduling jitter.
+# scheduling jitter; a freeze shorter than it is never excused, which errs
+# towards failing the product.
 STALL_MS = 10.0
+PROBE_PERIOD_S = 0.001
 # The process sampler's period: 20 ms puts at least two samples inside a
 # stall that could take an owner past its 50 ms owner timeout. Each run
 # prints its measured interval and cost (talOS/launcher/README.md, "Host
@@ -296,12 +317,17 @@ class Soak(unittest.TestCase):
                 yield json.loads(line)
         self.assertEqual(proc.returncode, 0, "log_dump failed")
 
-    def neutral_by(self, rows, start, deadline, end, motor_ids, gap_ms, what):
-        """rows: sorted (now_ms, motors). Neutral from some row <= deadline to end."""
+    def neutral_by(self, rows, start, deadline, end, motor_ids, gap_ms, what, host):
+        """rows: sorted (now_ms, motors). Neutral from some row <= deadline to
+        end, no two outputs more than gap_ms apart (judged by `host`, a
+        host_stalls.HostFreezes)."""
         window = [r[:2] for r in rows if start <= r[0] < end]
         times = [start] + [t for t, _ in window] + [end]
-        gap = max(b - a for a, b in zip(times, times[1:]))
-        self.assertLessEqual(gap, gap_ms, f"{what}: output gap in [{start:.1f}, {end:.1f})")
+        failed = [g for a, b in zip(times, times[1:])
+                  if (g := host.judge(f"{what}: output gap", a, b, gap_ms))
+                  and not g.host_explained]
+        if failed:
+            self.fail(host.product_failure(failed))
         first = next((t for t, m in window if t <= deadline and
                       all(m[i] == NEUTRAL for i in motor_ids)), None)
         self.assertIsNotNone(first, f"{what}: no neutral output by {deadline:.1f} ms")
@@ -408,6 +434,9 @@ class Soak(unittest.TestCase):
         sampler = None
         stopped = None
         success = False
+        # Runs from before the launch until it exits, so it spans every
+        # judged span (host_stalls.HostProbe; docs/TESTING.md §6.7).
+        probe = host_stalls.HostProbe(period_s=PROBE_PERIOD_S, stall_ms=STALL_MS)
         previous_sigterm = signal.signal(signal.SIGTERM, _sigterm_to_exit)
         try:
             (tmp / "bazel-bin").symlink_to(root, target_is_directory=True)
@@ -430,6 +459,7 @@ class Soak(unittest.TestCase):
             # right after each, to map its run's reaped instant.
             drive_offsets = []
             with (tmp / "launcher.txt").open("w+") as log:
+                probe.start()
                 launcher = subprocess.Popen(args, cwd=tmp, env=env, stdout=log,
                                             stderr=subprocess.STDOUT,
                                             start_new_session=True)
@@ -524,6 +554,8 @@ class Soak(unittest.TestCase):
                 launcher.wait(timeout=duration + 30)
                 sampler.stop()
                 print(sampler.summary(), flush=True)
+                probe.stop()
+                print(probe.summary(), flush=True)
                 log.seek(0)
                 diagnostics = log.read()
             self.assertEqual(launcher.returncode, 0, diagnostics[-20000:])
@@ -549,6 +581,19 @@ class Soak(unittest.TestCase):
             self.assertIsNotNone(baseline, "no recorded events")
             events = [(a, n, (s - baseline) / 1e6, (e - baseline) / 1e6)
                       for a, n, s, e in events]
+            # Every span bound below is judged through `host`: over its
+            # limit it fails the run as the product's, unless the host froze
+            # the whole graph and the probe inside it and that frozen time
+            # brings it back within the limit; then the run still fails, at
+            # the end and distinctly, as [HOST_UNQUALIFIED].
+            silences = host_stalls.graph_silences(logs, baseline, STALL_MS)
+            host = host_stalls.HostFreezes(
+                [((a - baseline) / 1e6, (b - baseline) / 1e6) for a, b in probe.stalls],
+                silences, probe.qualified)
+            longest = max((b - a for a, b in host.frozen), default=0.0)
+            print(f"graph silences over {STALL_MS:g} ms: {len(silences)}; "
+                  f"frozen (probe stall and graph silence): {len(host.frozen)}, "
+                  f"longest {longest:.1f} ms", flush=True)
             # Each owner's records are read run by run, so every row carries
             # the restart number of the process that recorded it, and is
             # judged by that process's own inputs and crash.
@@ -602,18 +647,22 @@ class Soak(unittest.TestCase):
                 self.print_stalls(root, session, logs, baseline,
                                   robot["period_us"] / 1000, over, events,
                                   tmp / "process_samples.csv")
+            # Every owner's gaps are judged before any fails.
+            for name, a, b, excused in over:
+                if not excused:
+                    host.judge(f"{name} request gap", a, b, owner_timeout[name])
+            if host.product:
+                self.fail(host.product_failure(host.product))
             for name in OWNERS:
-                for owner, a, b, excused in over:
-                    if owner == name and not excused:
-                        self.assertLessEqual(b - a, owner_timeout[name],
-                                             f"{name} request gap at {a:.1f} ms")
                 times = [r[0] for r in requests[name]]
                 for action, n, s, e in events:
                     if n == name:
                         index = bisect.bisect_right(times, e)
                         self.assertLess(index, len(times), f"{name} never resumed")
-                        self.assertLessEqual(times[index] - e, RESTART_LIMIT_MS,
-                                             f"{name} slow to resume after {action}")
+                        gap = host.judge(f"{name} resume after {action}", e,
+                                         times[index], RESTART_LIMIT_MS)
+                        if gap and not gap.host_explained:
+                            self.fail(host.product_failure([gap]))
 
             if auto_cycles > 0:
                 # Verify system-level mode-generation handoff across
@@ -788,21 +837,28 @@ class Soak(unittest.TestCase):
                       f"lane's newest target was then {armed - published:.1f} ms old "
                       f"(command_timeout {timeout_ms:.0f} ms)", flush=True)
                 limit = timeout_ms - REGIME_TICKS * period_ms[DRIVE]
-                self.assertLessEqual(
-                    armed - published, limit,
-                    f"{what}: not evidence: the restarted owner's first request "
-                    f"with an enabled Driver Station view came {armed - s:.1f} ms "
-                    f"after the kill, when the frozen target was "
-                    f"{armed - published:.1f} ms old, over the {limit:.0f} ms "
-                    f"(command_timeout less {REGIME_TICKS} ticks) that leaves "
-                    "Target::get accepting it by its age, so neutral requests do "
-                    "not show that it was never delivered")
+                gap = host.judge(f"{what}: frozen target's age", published, armed,
+                                 limit)
+                if gap and not gap.host_explained:
+                    self.fail(
+                        f"{what}: not evidence: the restarted owner's first request "
+                        f"with an enabled Driver Station view came {armed - s:.1f} ms "
+                        f"after the kill, when the frozen target was "
+                        f"{armed - published:.1f} ms old, over the {limit:.0f} ms "
+                        f"(command_timeout less {REGIME_TICKS} ticks) that leaves "
+                        "Target::get accepting it by its age, so neutral requests "
+                        "do not show that it was never delivered; "
+                        + host.product_failure([gap]))
                 self.neutral_by(restarted, first, first, e, motor_ids[DRIVE],
-                                RESTARTED_GAP_MS, what)
+                                RESTARTED_GAP_MS, what, host)
+            host_failure = host.host_failure()
+            if host_failure:
+                self.fail(host_failure)
             success = True
         finally:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             try:
+                probe.stop()
                 if sampler is not None:
                     sampler.stop()
                 if stopped is not None:
