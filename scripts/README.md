@@ -17,7 +17,7 @@ and can be overridden from the environment.
 |---|---|---|---|
 | 1 | `setup-gcp-cicd.sh` | APIs, the `talos-ci` network with Cloud NAT, firewall rules, the cache bucket (objects deleted 14 days after upload), the Artifact Registry Docker repository, two VM service accounts | Cloud NAT, storage |
 | 2 | `create-bazel-cache-vm.sh` | the persistent `e2-medium` Container-Optimized OS VM running `bazel-remote` (`cache-vm-cloud-init.yaml`) | the VM and its disk, until deleted |
-| 3 | `setup-gcp-wif.sh` | the Workload Identity pool and provider for `GITHUB_REPO` and `GITHUB_EXTRA_REPOS` (`deslobodzian/talOS`, `deslobodzian/2026-robot`), and the `github-ci` service account | no |
+| 3 | `setup-gcp-wif.sh` | the Workload Identity pool and provider for `GITHUB_REPO` (`deslobodzian/talOS`) and any repositories passed in `GITHUB_EXTRA_REPOS` (empty by default), and the `github-ci` service account | no |
 | 4 | `build-ci-image.sh` | the pre-baked Ubuntu 24.04 image in family `talos-ci-linux` (Bazelisk + Bazel, buildifier, clang-format-18, clang-tidy-18, Google Chrome, Node 22 + pnpm, JDK 17, pre-warmed GradleRIO RoboRIO toolchain, sysctls) | image storage (~50¢/mo) |
 
 Runtime orchestration lives in `scripts/gcp-spot-run.sh` (invoked by
@@ -56,9 +56,11 @@ while lightweight and GradleRIO jobs (`changes`, `lint`, `buildifier`,
 - SSH to either kind of VM goes through Identity-Aware Proxy with OS Login.
 - Only the cache VM's service account can read or write the bucket.
 - The Workload Identity provider accepts OIDC tokens only from the repositories
-  named in `GITHUB_REPO` and `GITHUB_EXTRA_REPOS` (`deslobodzian/talOS`,
-  `deslobodzian/2026-robot`) and rejects `pull_request_target` events at the
-  provider boundary. External fork pull requests never authenticate to GCP and
+  named in `GITHUB_REPO` (`deslobodzian/talOS`) and `GITHUB_EXTRA_REPOS`
+  (empty by default; pass space-separated `owner/repo` entries via the
+  environment when running `setup-gcp-wif.sh`, e.g.
+  `GITHUB_EXTRA_REPOS="owner/robot-repo"`), and rejects `pull_request_target`
+  events at the provider boundary. External fork pull requests never authenticate to GCP and
   fall back to GitHub's hosted `ubuntu-latest` runners; only pushes to `main`
   (and manual `Cloud Build` runs) upload new entries to `bazel-remote`.
 
@@ -67,8 +69,8 @@ while lightweight and GradleRIO jobs (`changes`, `lint`, `buildifier`,
 Automated Spot CI VMs write `--remote_cache=grpc://$CACHE_IP:9092`,
 `--disk_cache=`, and `--remote_upload_local_results=<true|false>` into
 `~/.bazelrc` via `scripts/gcp-spot-run.sh` so both `talOS` and dependent
-workspaces (`examples/robot_repo`, `examples/wrist_repo`, `2026-robot`) share
-the cache. For manual builds on a VM in the `talos-ci` network, pass
+workspaces (`examples/robot_repo`, `examples/wrist_repo`, and any dependent
+robot repository) share the cache. For manual builds on a VM in the `talos-ci` network, pass
 `bazel build --config=gcp //...` (`.bazelrc`). You can also trigger a single
 16-core Spot lane on demand:
 

@@ -18,24 +18,27 @@ year, so dates, vendor versions (WPILib, GradleRIO, a RoboRIO image),
 seeds, topic segments and bundle stamps are not hits by construction.
 
 It reads the files `git ls-files` lists in the work tree whose `tools/`
-holds this script (the workspace root), except EXEMPT. The contents of a
-symbolic link, a directory (a submodule), a file missing from the work tree
-and a file with a NUL byte (binary) are not read, though their paths are
-matched; a byte that is not UTF-8 is read as U+FFFD, so it hides no hit on
-another line.
+holds this script (the workspace root), except EXEMPT. A symbolic link's
+target path (`os.readlink`) is scanned as line 1 without dereferencing; a
+directory (a submodule), a file missing from the work tree and a file with a
+NUL byte (binary) have no contents read, though their paths are matched; an
+unreadable tracked file or parent directory fails closed with exit 2; a byte
+that is not UTF-8 is read as U+FFFD, so it hides no hit on another line.
 
 Flags:
   (none)     report mode: exit 0 whatever it finds
   --check    exit 1 if any line is reported, 0 if none
   --summary  print only each class's hit count and the summary line
-Exit 2: a usage error, or the workspace root is not a git work tree.
-tools/source_lints.sh runs `--summary` in report mode until the tree holds
-no hit (TODO.md ARCH-5).
+Exit 2: a usage error, the workspace root is not a git work tree, or a
+tracked file or parent directory cannot be read.
+tools/source_lints.sh runs `--check` so any hit outside EXEMPT fails CI and
+prepush.
 """
 
 import argparse
 import os
 import re
+import stat
 import subprocess
 import sys
 
@@ -87,7 +90,8 @@ CLASSES = (
         r"(?<!\d)20\d\d[-_ ]?(?:field|game|season|drivetrain|config|layout"
         r"|cell|session|FRC Game Manual)"
         r"|(?:field|game|season|layout)[-_]20\d\d(?!\d)"
-        r"|(?:field|game|season|layout) 20\d\d(?!(?:\d|[./-]\d))")),
+        r"|(?:field|game|season|layout) 20\d\d(?!(?:\d|[./-]\d))",
+        re.IGNORECASE)),
 )
 
 
@@ -223,18 +227,37 @@ def tracked(root):
 
 
 def read(root, path):
-    """The file's text, or None when it is not a scanned file."""
+    """(is_symlink, text) for a scanned entry, or (False, None) if skipped.
+
+    A tracked path deleted from the work tree returns (False, None). Any
+    other stat/read error (e.g. PermissionError on an unreadable file or
+    parent directory) raises CannotCheck so the check fails closed. A
+    tracked symbolic link returns (True, target_path) via os.readlink
+    without dereferencing.
+    """
     full = os.path.join(root, path)
-    if os.path.islink(full) or not os.path.isfile(full):
-        return None
+    try:
+        st = os.lstat(full)
+    except FileNotFoundError:
+        return False, None
+    except OSError as error:
+        raise CannotCheck(f"{path}: {error}") from error
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target = os.readlink(os.fsencode(full))
+        except OSError as error:
+            raise CannotCheck(f"{path}: {error}") from error
+        return True, target.decode("utf-8", errors="replace")
+    if not stat.S_ISREG(st.st_mode):
+        return False, None
     try:
         with open(full, "rb") as f:
             data = f.read()
-    except OSError:
-        return None
+    except OSError as error:
+        raise CannotCheck(f"{path}: {error}") from error
     if b"\0" in data:
-        return None
-    return data.decode("utf-8", errors="replace")
+        return False, None
+    return False, data.decode("utf-8", errors="replace")
 
 
 def scan(root):
@@ -245,9 +268,13 @@ def scan(root):
             continue
         # Line 0: the path itself.
         hits = [(0, name, matched) for name, matched in line_hits(path)]
-        text = read(root, path)
+        is_link, text = read(root, path)
         if text is not None:
-            hits.extend(hits_in(text))
+            if is_link:
+                hits.extend((1, name, matched)
+                            for name, matched in line_hits(text))
+            else:
+                hits.extend(hits_in(text))
         if hits:
             found[path] = hits
     return found

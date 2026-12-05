@@ -512,8 +512,7 @@ py_test(
     main = "check_todo_citations_test.py",
 )
 
-# python3 tools/check_year_agnostic.py (CI: the lint job, report mode until
-# TODO.md ARCH-5 closes)
+# python3 tools/check_year_agnostic.py --check (CI: the lint job)
 # Every tracked line naming a game, its elements or field, or a robot
 # repository (REQ-CONTRACT-48). The test runs the script on throwaway git
 # repositories (git must be on PATH).

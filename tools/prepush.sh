@@ -30,8 +30,9 @@
 # Steps, in order: read-only, source-lints (tools/source_lints.sh, the
 # lints CI's "Source lints (no Bazel)" job runs, each described in its
 # header: test-time, testing-rules, links, todo-citations, trace,
-# node-matrix, deps, layers-src, wire-byte-order, and commissioning
-# against format's base, not run when format checks every file),
+# node-matrix, deps, layers-src, wire-byte-order, year-agnostic, and
+# commissioning against format's base, not run when format checks every
+# file),
 # commissioning only when format checks every file (tools/check_commissioning.py
 # --unpushed: the commits on no branch of origin; FAILED, naming the cause,
 # when origin has no remote-tracking branch, since nothing then shows which

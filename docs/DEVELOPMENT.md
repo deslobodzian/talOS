@@ -101,8 +101,8 @@ header describes each: `test-time`, `testing-rules`, `links`,
 (requirement trace), `node-matrix`, `deps` (`bazel_dep` listing),
 `layers-src` (`tools/check_layers.py --source-only`), `wire-byte-order`
 (no wire codec copies a host's object representation), `year-agnostic`
-(the lines naming a game or a robot repository, reported without failing
-the run until TODO.md ARCH-5 closes), `commissioning`) and
+(no tracked file outside its exemptions names a game or a robot
+repository), `commissioning`) and
 `tools/format.sh --check`
 on the branch's diff against its merge base with `origin/main`, as CI's
 clang-format job (an upstream counts here and below only when it is a

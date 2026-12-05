@@ -9,8 +9,9 @@
 : "${ZONE:=us-east4-a}"
 : "${BUILD_ZONES:=us-east4-a us-east4-b us-east4-c}"
 : "${GITHUB_REPO:=deslobodzian/talOS}"
-# Additional repositories authorized on the same WIF provider (space-separated).
-: "${GITHUB_EXTRA_REPOS:=deslobodzian/2026-robot}"
+# Additional repositories authorized on the same WIF provider (space-separated;
+# empty by default, pass via environment when running scripts/setup-gcp-wif.sh).
+: "${GITHUB_EXTRA_REPOS:=}"
 
 # Pre-baked Linux CI image family created by scripts/build-ci-image.sh.
 : "${CI_IMAGE_FAMILY:=talos-ci-linux}"

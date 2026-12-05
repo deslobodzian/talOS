@@ -4,7 +4,7 @@
 # other repository, act as the github-ci service account with no stored key.
 #
 #   scripts/setup-gcp-wif.sh            # print the commands
-#   PROJECT_ID=... scripts/setup-gcp-wif.sh --apply
+#   PROJECT_ID=... GITHUB_EXTRA_REPOS="owner/robot-repo" scripts/setup-gcp-wif.sh --apply
 #
 # Run scripts/setup-gcp-cicd.sh first (it creates the build VM's service
 # account). Free of charge; it only changes IAM.
@@ -23,8 +23,21 @@ POOL_PATH="projects/$PROJECT_NUMBER/locations/global/workloadIdentityPools/$WIF_
 
 # Build the exact allowlist of authorized repositories (primary + extra).
 REPOS=("$GITHUB_REPO")
-for extra in $GITHUB_EXTRA_REPOS; do
-  [ -n "$extra" ] && REPOS+=("$extra")
+if [ -n "$GITHUB_EXTRA_REPOS" ]; then
+  # Split on whitespace without pathname expansion (no globbing of e.g. org/*).
+  while IFS= read -r line; do
+    extra_repos=()
+    read -r -a extra_repos <<< "$line"
+    for extra in "${extra_repos[@]+"${extra_repos[@]}"}"; do
+      REPOS+=("$extra")
+    done
+  done <<< "$GITHUB_EXTRA_REPOS"
+fi
+for r in "${REPOS[@]}"; do
+  if [[ ! "$r" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+    echo "setup-gcp-wif: invalid repository slug: '$r' (expected owner/repo)" >&2
+    exit 2
+  fi
 done
 COND_PARTS=()
 for r in "${REPOS[@]}"; do
