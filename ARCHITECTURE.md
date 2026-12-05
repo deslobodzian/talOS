@@ -128,8 +128,8 @@ Allowed dependencies:
   `//bench/main_processor` for `bundle_test`'s `:bundle_test_stop_timeout`.
 - `talOS/` never depends on a robot, an example or `studio/`.
 - `talOS/` holds no game data or rules and names no robot repository's
-  nodes or labels (REQ-CONTRACT-48); what the tree still holds against this
-  is TODO.md ARCH-5.
+  nodes or labels (REQ-CONTRACT-48); `tools/check_year_agnostic.py` lists
+  what the tree still holds against this (TODO.md ARCH-5).
 - Python reaches talOS only through the C ABI in `talOS/node_api`; it does not
   reimplement a wire format, a memory layout, a state machine, or a C++ node
   (C++ nodes exposed to Python use `TALOS_EXPORT_NODE` and `talos.cpp_node`),

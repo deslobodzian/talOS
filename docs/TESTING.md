@@ -721,7 +721,9 @@ id), links, TODO.md citations
 (`tools/check_todo_citations.py`, its baseline held to the diff base), requirement trace, node test
 matrix, METHODOLOGY.md §13's `bazel_dep` table, `layers-src`
 (`tools/check_layers.py --source-only`), the wire codecs' byte order
-(`tools/check_wire_byte_order.py`), and the RULES.md 4
+(`tools/check_wire_byte_order.py`), the lines naming a game or a robot
+repository (`tools/check_year_agnostic.py`, REQ-CONTRACT-48; it reports
+counts without failing the run until TODO.md ARCH-5 closes), and the RULES.md 4
 commissioning check against the diff base) are
 one script, `tools/source_lints.sh`, which CI's lint job and
 prepush's `source-lints` step both run. One doc check needs the compiler

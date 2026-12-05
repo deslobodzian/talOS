@@ -52,6 +52,13 @@
 #                shifts, never as the host's object representation, and
 #                every source using a wire byte helper is listed
 #                (REQ-CONTRACT-03)
+#   year-agnostic  tools/check_year_agnostic.py --summary: counts the tracked
+#                lines that name a game, its elements or field, or a robot
+#                repository (REQ-CONTRACT-48); reported, not enforced
+#                (TODO.md ARCH-5): it prints
+#                `source-lints: year-agnostic reported (not enforced: TODO.md
+#                ARCH-5)` whatever it finds, and FAILED only when the tool
+#                itself fails (a usage error, no work tree, a crash)
 #   commissioning  tools/check_commissioning.py --base <rev>: no commit
 #                since the merge base with <rev> sets `commissioned = true`
 #                or changes a CAN id in a robot or bench config (RULES.md 4)
@@ -61,7 +68,8 @@
 #                does not fail the run
 #
 # Each lint runs whatever the others find and prints its own output, then
-# `source-lints: <lint> ok` or `source-lints: <lint> FAILED`.
+# `source-lints: <lint> ok` (year-agnostic: `reported ...`) or
+# `source-lints: <lint> FAILED`.
 #
 # The lints run under $TALOS_PYTHON when it is set (an interpreter path:
 # //tools:source_lints_test passes the Python Bazel gave it, so the test
@@ -107,6 +115,13 @@ lint node-matrix "$python" tools/check_node_matrix.py \
 lint deps "$python" tools/check_deps_listed.py
 lint layers-src "$python" tools/check_layers.py --source-only
 lint wire-byte-order "$python" tools/check_wire_byte_order.py
+# Reported, not enforced, until the tree holds no hit (TODO.md ARCH-5).
+if "$python" tools/check_year_agnostic.py --summary; then
+  echo "source-lints: year-agnostic reported (not enforced: TODO.md ARCH-5)"
+else
+  echo "source-lints: year-agnostic FAILED ($python tools/check_year_agnostic.py --summary)"
+  failed=1
+fi
 if [ -n "$base" ]; then
   lint commissioning "$python" tools/check_commissioning.py --base "$base"
 else

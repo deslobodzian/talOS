@@ -6,7 +6,9 @@ with the real lints it names, against a throwaway git repository built to pass
 every lint; each case then commits a change that breaks exactly one lint, and
 the script must exit 1 naming that lint while every other lint still runs and
 passes. A script that always exits 0, drops a lint or swallows one's status
-fails a case.
+fails a case. year-agnostic reports without failing the run (REPORTED), so
+its case checks that a hit leaves the run passing and only its tool's own
+failure fails it.
 
 The steps, in order, are held here rather than read from the script: a step
 added to or dropped from the script without this list fails.
@@ -25,14 +27,23 @@ from tools import sharded_test_loader
 
 STEPS = ("test-time", "testing-rules", "links", "todo-citations", "trace",
          "node-matrix", "deps", "layers-src", "wire-byte-order",
-         "commissioning")
+         "year-agnostic", "commissioning")
+
+# The steps that report without failing the run, and the status each prints
+# when its tool runs; every other step prints "ok" when it passes.
+REPORTED = {"year-agnostic": "reported (not enforced: TODO.md ARCH-5)"}
+
+
+def passing(skip=None):
+    """{step: status} of a run in which every step but `skip` passed."""
+    return {s: REPORTED.get(s, "ok") for s in STEPS if s != skip}
 
 # The script and the lints it runs, with the modules they import.
 TOOLS = ("source_lints.sh", "bazel_query.py", "check_commissioning.py",
          "check_deps_listed.py", "check_layers.py", "check_links.py",
          "check_node_matrix.py", "check_testing_rules.py",
          "check_todo_citations.py", "check_wire_byte_order.py",
-         "lint_test_time.py", "trace.py")
+         "check_year_agnostic.py", "lint_test_time.py", "trace.py")
 
 # A repository every lint passes: a bench robot (so the robot roots the
 # node matrix and the layer scan walk exist), the CLI beside its swerve
@@ -51,7 +62,9 @@ CLEAN = {
         '#include "talOS/ipc/publisher.h"\n'
         '#include "talOS/ipc/subscriber.h"\n',
     "MODULE.bazel": 'module(name = "fixture")\n',
-    "TODO.md": "# Backlog\n\n- [ ] **TOOLS" + "-1 — A gap.**\n",
+    # ARCH-5: the entry year-agnostic's tool and step cite.
+    "TODO.md": "# Backlog\n\n- [ ] **TOOLS" + "-1 — A gap.**\n"
+               "- [ ] **ARCH-5 — Reported, not enforced.**\n",
     "README.md": "# Fixture\n\n[methodology](docs/METHODOLOGY.md)\n",
     "docs/METHODOLOGY.md":
         "# Methodology\n\n## 13. Dependencies\n\n"
@@ -90,8 +103,12 @@ STATUS = re.compile(r"^source-lints: (\S+) (.*)$")
 
 
 def put(root, path, text):
+    """Writes `path` anew: a tool copied from read-only sources (as
+    prepush and CI check them out) is replaced, not opened for writing."""
     path = os.path.join(root, path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.lexists(path):
+        os.unlink(path)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
 
@@ -176,11 +193,29 @@ class SourceLintsTest(unittest.TestCase):
         return proc.returncode, status, out
 
     def test_a_clean_repository_passes_every_step(self):
-        self.assertEqual(sorted(VIOLATIONS), sorted(STEPS))
+        self.assertEqual(sorted(VIOLATIONS),
+                         sorted(s for s in STEPS if s not in REPORTED))
         code, status, out = self.lints("--base", self.base)
         self.assertEqual(list(status), list(STEPS), out)
-        self.assertEqual(set(status.values()), {"ok"}, out)
+        self.assertEqual(status, passing(), out)
         self.assertEqual(code, 0, out)
+
+    # REQ-CONTRACT-48: year-agnostic prints its counts and does not fail
+    # the run on a hit (TODO.md ARCH-5); only its tool's own failure fails
+    # the step, also when the tool was copied from read-only sources, as
+    # prepush and CI run it. (The hit is built from parts so this file
+    # holds none.)
+    def test_year_agnostic_reports_without_failing(self):
+        self.commit({"docs/ROBOT.md": "# Robot\n\nThe 20" + "26 robot.\n"})
+        code, status, out = self.lints("--base", self.base)
+        self.assertEqual(status, passing(), out)
+        self.assertIn("year-agnostic: robot-repository: 1 hit(s)", out)
+        self.assertEqual(code, 0, out)
+
+        self.commit({"tools/check_year_agnostic.py": "raise SystemExit(2)\n"})
+        code, status, out = self.lints("--base", self.base)
+        self.assertRegex(status["year-agnostic"], r"^FAILED\b", out)
+        self.assertEqual(code, 1, out)
 
     def _assert_failing_step(self, step):
         self.commit(VIOLATIONS[step])
@@ -189,7 +224,7 @@ class SourceLintsTest(unittest.TestCase):
         self.assertRegex(status[step], r"^FAILED\b", out)
         self.assertEqual(
             {s: v for s, v in status.items() if s != step},
-            {s: "ok" for s in STEPS if s != step}, out)
+            passing(step), out)
         self.assertEqual(code, 1, out)
 
     # REQ-DEV-25 (each lint's own requirement, such as REQ-DEV-33 for
@@ -243,7 +278,7 @@ class SourceLintsTest(unittest.TestCase):
         self.assertIn("tools/pid_name_test.py:2:", out)
         self.assertEqual(
             {s: v for s, v in status.items() if s != "testing-rules"},
-            {s: "ok" for s in STEPS if s != "testing-rules"}, out)
+            passing("testing-rules"), out)
         self.assertEqual(code, 1, out)
 
     # Under --base the TODO-citation baseline only shrinks, so a commit that
@@ -262,7 +297,7 @@ class SourceLintsTest(unittest.TestCase):
         self.assertIn(f"{dead} docs/CITES.md", out)
         self.assertEqual(
             {s: v for s, v in status.items() if s != "todo-citations"},
-            {s: "ok" for s in STEPS if s != "todo-citations"}, out)
+            passing("todo-citations"), out)
         self.assertEqual(code, 1, out)
 
     # Under --base the test-time frozen baseline only shrinks, so a commit
@@ -283,7 +318,7 @@ class SourceLintsTest(unittest.TestCase):
         self.assertIn("not in the frozen list at the base", out)
         self.assertEqual(
             {s: v for s, v in status.items() if s != "test-time"},
-            {s: "ok" for s in STEPS if s != "test-time"}, out)
+            passing("test-time"), out)
         self.assertEqual(code, 1, out)
 
     # Under --base the trace unattached list only shrinks even when the base
@@ -309,7 +344,7 @@ class SourceLintsTest(unittest.TestCase):
         self.assertIn("is not in the list at the base", out)
         self.assertEqual(
             {s: v for s, v in status.items() if s != "trace"},
-            {s: "ok" for s in STEPS if s != "trace"}, out)
+            passing("trace"), out)
         self.assertEqual(code, 1, out)
 
     # REQ-DEV-25: commissioning diffs against --base; without one (prepush
