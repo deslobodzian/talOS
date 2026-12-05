@@ -119,11 +119,11 @@ the line between the flipped poses, so a node may flip the goal
 | `AllianceFlip::kMirror` (across the centre line) | `x -> L - x`, `y` kept | `pi - heading` | `vx, ax, omega, alpha` negated |
 
 Field size is passed in (`FieldDimensions{length_m, width_m}`), never assumed
-by the maths. Symmetry by game: 2022 rotate, 2023 mirror, 2024 mirror, 2025
-rotate, 2026 rotate. Presets carry both: `kField2026` (16.541 m x 8.0692 m,
-rotate) and `kField2025` (17.548 m x 8.052 m, rotate):
-`trajectory.flipped(kField2026.flip, kField2026.field)`. Flipping twice
-returns the original (rotate: heading plus 2 pi).
+by the maths, and talOS holds no game's field: the robot supplies its field's
+dimensions and the flip its symmetry needs (a rotationally symmetric field
+rotates, a mirror-symmetric field mirrors):
+`trajectory.flipped(AllianceFlip::kRotate, field)`. Flipping twice returns
+the original (rotate: heading plus 2 pi).
 
 ## Choreo files
 
@@ -191,7 +191,7 @@ field-frame x and y errors (same gains) and on the heading error taken the
 short way across +-pi. The linear command is scaled down to `max_linear_mps`
 (keeping its direction) and omega clamped to `max_angular_radps`. `kRobot`
 rotates the command into the measured heading's frame, the robot-relative
-`ChassisTarget` the 2026 drivetrain takes; `kField` leaves it in the field
+`ChassisTarget` a robot's drivetrain takes; `kField` leaves it in the field
 frame. `ChassisSpeeds::as<M>()` builds any `{vx_mps, vy_mps, omega_radps}`
 struct (`drivetrain::ChassisTarget`), and
 `step_pose()` takes any pose with `x_m()`, `y_m()`, `yaw_rad()`
@@ -243,8 +243,10 @@ auto loaded = talos::trajectory::LoadChoreoFile(
     node.trajectory_path("two_piece"));
 if (!loaded) throw std::invalid_argument(loaded.error);   // constructor
 if (!loaded.note.empty()) log(loaded.note);
-const auto& game = talos::trajectory::kField2026;
-trajectory_ = red ? loaded.trajectory.flipped(game.flip, game.field)
+// The robot's own field: its size, and the flip its symmetry needs.
+const talos::trajectory::FieldDimensions field{field_length_m, field_width_m};
+const auto flip = talos::trajectory::AllianceFlip::kRotate;
+trajectory_ = red ? loaded.trajectory.flipped(flip, field)
                   : std::move(loaded.trajectory);
 ```
 
