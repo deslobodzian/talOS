@@ -1,8 +1,9 @@
-// MuJoCo's sleeping on the 2026 field through MujocoPlant (REQ-DEV-37), as
-// [simulation.mujoco] sleeping = true asks for it: resting FUEL fall asleep,
-// no robot tree does (a free root's, or a welded root's passive child), and
-// a sleeping FUEL the robot strikes wakes and moves. Asleep is MuJoCo's own
-// state (mjData::tree_asleep), never a wall-clock time.
+// MuJoCo's sleeping on the synthetic test arena through MujocoPlant
+// (REQ-DEV-37), as [simulation.mujoco] sleeping = true asks for it: resting
+// game pieces fall asleep, no robot tree does (a free root's, or a welded
+// root's passive child), and a sleeping piece the robot strikes wakes and
+// moves. Asleep is MuJoCo's own state (mjData::tree_asleep), never a
+// wall-clock time.
 
 #include <gtest/gtest.h>
 #include <mujoco/mujoco.h>
@@ -35,7 +36,7 @@ std::string FieldXml() {
   return runfiles->Rlocation(path);
 }
 
-// A free-root box robot with the field's robot bits and no actuator, so
+// A free-root box robot with the robot collision bits and no actuator, so
 // MuJoCo alone would let it sleep at rest; 30 kg, 0.6 m square.
 constexpr const char* kRobot = R"(<mujoco><compiler angle="radian"/>
 <default><geom contype="4" conaffinity="21"/></default>
@@ -46,19 +47,18 @@ constexpr const char* kRobot = R"(<mujoco><compiler angle="radian"/>
   </body>
 </worldbody></mujoco>)";
 
-// The 2026 field's reserve row (fields/rebuilt_2026/README.md): FUEL 456 to
-// 503 on the carpet outside the field at y = -2.0 m, from x = 1.0 m, 0.2 m
-// apart.
-constexpr int kFirstReserve = 456;
-constexpr int kFuel = 504;
-constexpr int kStruck = 466;  // at x = 3.0 m
+// The arena's reserve row (arena/arena.xml): piece_08 to piece_15 on the
+// carpet outside the field at y = -2.0 m, from x = 1.0 m, 0.2 m apart.
+constexpr int kFirstReserve = 8;
+constexpr int kPieces = 16;
+constexpr int kStruck = 15;  // at x = 2.4 m
 
-int FuelBody(const mjModel* m, int k) {
+int PieceBody(const mjModel* m, int k) {
   std::array<char, 16> name{};
-  std::snprintf(name.data(), name.size(), "fuel_%03d", k);
+  std::snprintf(name.data(), name.size(), "piece_%02d", k);
   const int body = mj_name2id(m, mjOBJ_BODY, name.data());
   if (body < 0)
-    throw std::logic_error("no FUEL body " + std::string(name.data()));
+    throw std::logic_error("no piece body " + std::string(name.data()));
   return body;
 }
 
@@ -75,17 +75,17 @@ bool Asleep(const mjModel* m, const mjData* d, int body) {
   return tree >= 0 && d->tree_asleep[tree] >= 0;
 }
 
-// REQ-DEV-37: with sleeping on, after 2 s at rest every FUEL sleeps and the
-// robot does not; the robot driven at 2 m/s into a sleeping FUEL wakes it
+// REQ-DEV-37: with sleeping on, after 2 s at rest every piece sleeps and the
+// robot does not; the robot driven at 2 m/s into a sleeping piece wakes it
 // and moves it.
-TEST(MujocoSleeping, RestingFuelSleepsTheRobotNeverAndAStruckFuelWakes) {
+TEST(MujocoSleeping, RestingPiecesSleepTheRobotNeverAndAStruckPieceWakes) {
   InstallMujocoProcessHandlers();
   PlantModel model;
   model.field_xml = FieldXml();
   model.robot_xml = ::testing::TempDir() + "/sleeping_robot.xml";
   WriteXml(model.robot_xml, kRobot);
-  // 0.6 m short of the struck FUEL's centre, in -y, facing nothing else.
-  model.start_x_m = 3.0;
+  // 0.6 m short of the struck piece's centre, in -y, facing nothing else.
+  model.start_x_m = 2.4;
   model.start_y_m = -1.4;
   model.sleeping = true;
   auto plant = MakePlant(model, {});
@@ -101,16 +101,16 @@ TEST(MujocoSleeping, RestingFuelSleepsTheRobotNeverAndAStruckFuelWakes) {
   }
   EXPECT_LT(d->tree_asleep[robot_tree], 0) << "the robot fell asleep";
   int awake = 0;
-  for (int k = 0; k < kFuel; ++k) awake += !Asleep(m, d, FuelBody(m, k));
-  EXPECT_EQ(awake, 0) << "FUEL still awake after 2 s at rest";
+  for (int k = 0; k < kPieces; ++k) awake += !Asleep(m, d, PieceBody(m, k));
+  EXPECT_EQ(awake, 0) << "piece still awake after 2 s at rest";
 
-  const int struck = FuelBody(m, kStruck);
+  const int struck = PieceBody(m, kStruck);
   ASSERT_TRUE(Asleep(m, d, struck));
   const mjtNum* position = d->xpos + 3 * static_cast<std::ptrdiff_t>(struck);
   const std::array<double, 2> before = {position[0], position[1]};
   const int dof = m->jnt_dofadr[m->body_jntadr[plant->robot_root_body()]];
   // 0.4 s at 2 m/s in -y: the box's front edge travels 0.8 m, past the
-  // FUEL's centre 0.3 m beyond it.
+  // piece's centre 0.3 m beyond it.
   bool struck_woke = false;
   for (int step = 0; step < 80; ++step) {
     d->qvel[dof + 0] = 0.0;
@@ -118,12 +118,12 @@ TEST(MujocoSleeping, RestingFuelSleepsTheRobotNeverAndAStruckFuelWakes) {
     ASSERT_TRUE(plant->Step(1, {})) << plant->failure();
     if (!Asleep(m, d, struck)) struck_woke = true;
   }
-  EXPECT_TRUE(struck_woke) << "the struck FUEL never woke in tree_asleep";
+  EXPECT_TRUE(struck_woke) << "the struck piece never woke in tree_asleep";
   const double moved =
       std::hypot(position[0] - before[0], position[1] - before[1]);
-  EXPECT_GT(moved, 0.1) << "the struck FUEL stayed where it slept";
+  EXPECT_GT(moved, 0.1) << "the struck piece stayed where it slept";
   // Waking is local: the row's far end (x = 1.0 m), untouched, still sleeps.
-  EXPECT_TRUE(Asleep(m, d, FuelBody(m, kFirstReserve)));
+  EXPECT_TRUE(Asleep(m, d, PieceBody(m, kFirstReserve)));
 }
 
 // A welded robot (its root has no joint, so it is no tree) with a passive
@@ -143,14 +143,14 @@ constexpr const char* kWeldedRobot = R"(<mujoco><compiler angle="radian"/>
 </worldbody></mujoco>)";
 
 // REQ-DEV-37: no robot tree sleeps, not only the root's: with a welded root,
-// a passive flap at rest stays awake for 2 s while a FUEL beside it sleeps.
+// a passive flap at rest stays awake for 2 s while a piece beside it sleeps.
 TEST(MujocoSleeping, AWeldedRobotsPassiveTreeNeverSleeps) {
   InstallMujocoProcessHandlers();
   PlantModel model;
   model.field_xml = FieldXml();
   model.robot_xml = ::testing::TempDir() + "/sleeping_welded_robot.xml";
   WriteXml(model.robot_xml, kWeldedRobot);
-  model.start_x_m = 3.0;  // 0.6 m from the reserve row's FUEL at x = 3.0 m
+  model.start_x_m = 2.4;  // 0.6 m from the reserve row's piece at x = 2.4 m
   model.start_y_m = -1.4;
   model.sleeping = true;
   auto plant = MakePlant(model, {});
@@ -169,20 +169,20 @@ TEST(MujocoSleeping, AWeldedRobotsPassiveTreeNeverSleeps) {
   // proves mjSLEEP_NEVER rather than ongoing motion.
   EXPECT_LT(std::abs(d->qvel[flap_dof]), m->opt.sleep_tolerance);
   EXPECT_FALSE(Asleep(m, d, flap)) << "the robot's passive flap fell asleep";
-  EXPECT_TRUE(Asleep(m, d, FuelBody(m, kStruck)));
+  EXPECT_TRUE(Asleep(m, d, PieceBody(m, kStruck)));
 }
 
 // REQ-DEV-37: with PlantModel::sleeping left at its default (false), sleeping
-// stays disabled in the compiled world and resting FUEL stay awake past
+// stays disabled in the compiled world and resting pieces stay awake past
 // MuJoCo's 10-step sleep window.
-TEST(MujocoSleeping, DefaultSleepingOffKeepsFuelAwake) {
+TEST(MujocoSleeping, DefaultSleepingOffKeepsPiecesAwake) {
   InstallMujocoProcessHandlers();
   PlantModel model;
   ASSERT_FALSE(model.sleeping);
   model.field_xml = FieldXml();
   model.robot_xml = ::testing::TempDir() + "/sleeping_off_robot.xml";
   WriteXml(model.robot_xml, kRobot);
-  model.start_x_m = 3.0;
+  model.start_x_m = 2.4;
   model.start_y_m = -1.4;
   auto plant = MakePlant(model, {});
   const mjModel* m = plant->model();
@@ -193,8 +193,8 @@ TEST(MujocoSleeping, DefaultSleepingOffKeepsFuelAwake) {
     ASSERT_TRUE(plant->Step(1, {})) << plant->failure();
   }
   int asleep = 0;
-  for (int k = 0; k < kFuel; ++k) asleep += Asleep(m, d, FuelBody(m, k));
-  EXPECT_EQ(asleep, 0) << "FUEL fell asleep with sleeping = false";
+  for (int k = 0; k < kPieces; ++k) asleep += Asleep(m, d, PieceBody(m, k));
+  EXPECT_EQ(asleep, 0) << "piece fell asleep with sleeping = false";
 }
 
 }  // namespace

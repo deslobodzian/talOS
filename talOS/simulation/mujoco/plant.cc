@@ -42,8 +42,8 @@ constexpr double kTolerance = 1e-8;
 constexpr double kSleepTolerance = 1e-3;
 constexpr mjtSize kArenaBytes = mjtSize{64} << 20;
 
-// The field's robot-geom collision bits (fields/rebuilt_2026/README.md,
-// "Collision contract"), and a visual geom's.
+// The robot-geom collision bits (README.md, "Collision contract"), and a
+// visual geom's.
 constexpr int kRobotContype = 4;
 constexpr int kRobotConaffinity = 21;
 
@@ -120,17 +120,17 @@ SpecPtr Parse(const std::string& path, std::string_view role) {
   return spec;
 }
 
-// The field's two coincident carpet planes, with its values and collision
-// bits (fields/rebuilt_2026/generate_field.py), and nothing else.
+// Two coincident carpet planes with the collision contract's bits and
+// frictions (README.md "Collision contract"), and nothing else.
 SpecPtr FlatCarpet() {
   SpecPtr spec(mj_makeSpec());
   if (!spec) Refuse("flat carpet: mj_makeSpec failed");
   mjsBody* world = mjs_findBody(spec.get(), "world");
   if (world == nullptr) Refuse("flat carpet: no worldbody");
-  // The field's centre, 651.22 x 317.69 in; a plane collides over its whole
-  // extent, so its position and size are only rendering.
-  constexpr double kCentreX = 651.22 * 0.0254 / 2.0;
-  constexpr double kCentreY = 317.69 * 0.0254 / 2.0;
+  // Generic 16 x 8 m centre; a plane collides over its whole extent, so its
+  // position and size are only rendering.
+  constexpr double kCentreX = 8.0;
+  constexpr double kCentreY = 4.0;
   struct Carpet {
     const char* name;
     int contype;
@@ -139,7 +139,7 @@ SpecPtr FlatCarpet() {
     int group;
   };
   constexpr std::array<Carpet, 2> kCarpets = {{
-      {"carpet_fuel", 8, 6, {0.8, 0.001, 0.01}, 0},
+      {"carpet_piece", 8, 6, {0.8, 0.001, 0.01}, 0},
       {"carpet_robot", 16, 3, {0.8, 0.005, 0.0001}, 3},
   }};
   for (const Carpet& carpet : kCarpets) {

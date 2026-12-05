@@ -934,10 +934,10 @@ TEST(MakePlant, OptionTableWinsOverBothModels) {
   EXPECT_GE(plant->model()->narena, mjtSize{64} << 20);
 }
 
-// With no field the world is the field's two carpets and follows its
-// collision contract: a robot geom (4, 21) rests on carpet_robot (no rolling
-// resistance), a fuel geom (2, 15) on carpet_fuel (rolling resistance slows
-// it), and a visual geom (0, 0) falls through.
+// With no field the world is the two carpets and follows the collision
+// contract: a robot geom (4, 21) rests on carpet_robot (no rolling
+// resistance), a game-piece geom (2, 15) on carpet_piece (rolling resistance
+// slows it), and a visual geom (0, 0) falls through.
 TEST(MakePlant, FlatCarpetFollowsTheCollisionContract) {
   const std::string robot = R"(<mujoco><compiler angle="radian"/><worldbody>
   <body name="ball" pos="0 0 0.3"><freejoint/>
@@ -953,7 +953,7 @@ TEST(MakePlant, FlatCarpetFollowsTheCollisionContract) {
   };
   for (const Case& row :
        {Case{"robot", 4, 21, "carpet_robot"},
-        Case{"fuel", 2, 15, "carpet_fuel"}, Case{"visual", 0, 0, nullptr}}) {
+        Case{"piece", 2, 15, "carpet_piece"}, Case{"visual", 0, 0, nullptr}}) {
     SCOPED_TRACE(row.what);
     const std::unique_ptr<mjModel, MujocoPlant::ModelDeleter> m(
         mj_copyModel(nullptr, plant->model()));

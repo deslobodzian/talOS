@@ -43,7 +43,7 @@ robot_model_sync_test(
 )
 
 # REQ-DEV-37, REQ-DEV-39, REQ-DEV-40, REQ-DEV-41: the rig example's shot
-# without processes: its model on the 2026 field, assembled as the MuJoCo
+# without processes: its model on the test arena, assembled as the MuJoCo
 # gateway assembles it and given its nodes' commands, launches all eight
 # preloads and scores at least seven in TELEOP, the same every run; each
 # launch leaves at efficiency x the flywheel's surface speed and flies the
@@ -54,10 +54,10 @@ cc_test(
     srcs = ["rig_shot_test.cc"],
     data = [
         "testdata/mujoco_rig/robot.xml",
-        "//talOS/simulation/mujoco/fields/rebuilt_2026",
+        "//talOS/simulation/mujoco/arena:arena.xml",
     ],
     env = {
-        "FIELD_XML": "$(rlocationpath //talOS/simulation/mujoco/fields/rebuilt_2026)",
+        "FIELD_XML": "$(rlocationpath //talOS/simulation/mujoco/arena:arena.xml)",
         "RIG_XML": "$(rlocationpath testdata/mujoco_rig/robot.xml)",
     },
     deps = [
@@ -68,6 +68,7 @@ cc_test(
         "//talOS/hardware:sim_messages",
         "//talOS/simulation/mujoco:gateway_extension",
         "//talOS/simulation/mujoco:plant",
+        "//talOS/simulation/mujoco/arena:rules",
         "@googletest//:gtest_main",
         "@mujoco",
         "@rules_cc//cc/runfiles",
@@ -95,8 +96,8 @@ py_test(
     main = "generate_robot_test.py",
 )
 
-# REQ-DEV-41: each example model assembles on the flat carpet and the 2026
-# field, binds every motor its parameters name, gives each motor's joint the
+# REQ-DEV-41: each example model assembles on the flat carpet and the test
+# arena, binds every motor its parameters name, gives each motor's joint the
 # inertia worked by hand from its parameters (its parts about the axis plus
 # gear² × rotor inertia), carries a scripted-shooter
 # contract the shooter accepts, launches clear of itself, steers a swerve
@@ -111,10 +112,10 @@ cc_test(
     data = [
         "examples/shooter_rig.xml",
         "examples/swerve_robot.xml",
-        "//talOS/simulation/mujoco/fields/rebuilt_2026",
+        "//talOS/simulation/mujoco/arena:arena.xml",
     ],
     env = {
-        "FIELD_XML": "$(rlocationpath //talOS/simulation/mujoco/fields/rebuilt_2026)",
+        "FIELD_XML": "$(rlocationpath //talOS/simulation/mujoco/arena:arena.xml)",
         "SHOOTER_RIG_XML": "$(rlocationpath examples/shooter_rig.xml)",
         "SWERVE_ROBOT_XML": "$(rlocationpath examples/swerve_robot.xml)",
     },

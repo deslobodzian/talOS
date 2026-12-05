@@ -3,7 +3,7 @@ process (REQ-DEV-37).
 
 Its --describe against sim_gateway --physics's, its refusals before the
 socket opens, a model reading a file robot_model_files omits, a diverging
-model, and a short run on the 2026 field.
+model, and a short run on the test arena.
 """
 
 import json
@@ -357,15 +357,16 @@ class MujocoGatewayTest(unittest.TestCase):
         self.assertNotIn("active_ticks=", proc.stdout)
         self.assertNotIn("stepped_s=", proc.stdout)
 
-    # REQ-DEV-37: a free-root robot on the 2026 field (504 FUEL) runs for at
-    # least 10 ticks (50 ms) with --physics given and ends normally, having
-    # printed its binding table, the plant's clock with positive stepped time,
-    # and on its backend line the start pose its config's
+    # REQ-DEV-37: a free-root robot on the test arena (field_model = "field.xml")
+    # runs for at least 10 ticks (50 ms) with --physics given and ends normally,
+    # having printed its binding table, the plant's clock with positive stepped
+    # time, and on its backend line the start pose its config's
     # [simulation.start_pose] sets.
     def test_short_run_on_the_field(self):
         source = _path("ROVER_CONFIG")
         with tempfile.TemporaryDirectory() as tmp:
             shutil.copy(source.parent / "rover.xml", Path(tmp) / "rover.xml")
+            shutil.copy(source.parent / "field.xml", Path(tmp) / "field.xml")
             config = Path(tmp) / "robot.toml"
             config.write_text(
                 source.read_text(encoding="utf-8")
@@ -388,6 +389,57 @@ class MujocoGatewayTest(unittest.TestCase):
         self.assertIsNotNone(stepped, stdout)
         self.assertGreater(float(stepped.group(1)), 0.0, stdout)
         self.assertIn("overspeed_excursions=0", stdout)
+
+    # REQ-DEV-37, REQ-DEV-40: a gateway built with talos_mujoco_gateway
+    # (field_model = ..., rules = ...) loads its bundled default field from
+    # runfiles when [simulation.mujoco] omits field_model.
+    def test_bundled_default_field_gateway_runs_without_field_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copy(_path("ARM_XML"), Path(tmp) / "arm.xml")
+            config = Path(tmp) / "robot.toml"
+            config.write_text(
+                _ROBOT + '[subsystems.arm.motors.arm]\ncan_id = 1\n'
+                'sensor_to_mechanism_ratio = 50.0\n\n'
+                '[simulation.mujoco]\nrobot_model = "arm.xml"\n',
+                encoding="utf-8")
+            out_path = Path(tmp) / "gateway.stdout"
+            err_path = Path(tmp) / "gateway.stderr"
+            peer, port, remote = _bind_peer_and_port()
+            state_frames = 0
+            with peer, open(out_path, "w+", encoding="utf-8") as out_f, \
+                    open(err_path, "w+", encoding="utf-8") as err_f:
+                peer.settimeout(_RECV_POLL_S)
+                proc = subprocess.Popen(
+                    [str(_path("ARENA_GATEWAY")), "--config", str(config),
+                     "--port", str(port), "--remote-port", str(remote),
+                     "--duration-s", _HANG_DURATION_S],
+                    env=_isolated_env(self, tmp), stdout=out_f, stderr=err_f)
+                try:
+                    idle = 0
+                    while state_frames < 5 and idle < _MAX_IDLE_POLLS:
+                        try:
+                            packet = peer.recv(4096)
+                        except socket.timeout:
+                            idle += 1
+                            if proc.poll() is not None:
+                                break
+                            continue
+                        idle = 0
+                        if _is_hardware_state_frame(packet):
+                            state_frames += 1
+                    if proc.poll() is None:
+                        proc.send_signal(signal.SIGINT)
+                        proc.wait(timeout=_STOP_TIMEOUT_S)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                out_f.seek(0)
+                err_f.seek(0)
+                stdout, stderr = out_f.read(), err_f.read()
+        self.assertEqual(proc.returncode, 0, stdout + stderr)
+        self.assertGreaterEqual(state_frames, 5, stdout + stderr)
+        self.assertIn("mujoco_gateway:", stdout)
 
 
 if __name__ == "__main__":

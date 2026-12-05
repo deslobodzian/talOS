@@ -8,7 +8,7 @@ root = "welded"
 mass_kg = 40.0
 
 [game_piece]
-radius_m = 0.07506  # the 2026 FUEL (fields/rebuilt_2026/README.md)
+radius_m = 0.075  # spherical game piece radius (metres)
 
 [frame]
 length_m = 0.6985
@@ -57,22 +57,23 @@ exit_elevation_deg = 60.0
 exit_offset_m = 0.15
 efficiency = 0.5
 
-# Across the hopper where a FUEL waits against the feeder, at its centre.
+# Across the hopper where a game piece waits against the feeder, at its centre.
 [[beam_breaks]]
 name = "intake_beam"
 position_m = [-0.06, -0.27, 0.195]
 direction = [0.0, 1.0, 0.0]
 cutoff_m = 0.54
 
-# Across the pocket behind the feeder, at a FUEL centre's height.
+# Across the pocket behind the feeder, at a game piece centre's height.
 [[beam_breaks]]
 name = "beam_break"
 position_m = [-0.21776, -0.27, 0.18]
 direction = [0.0, 1.0, 0.0]
 cutoff_m = 0.54
 
-# Eight FUEL in the hopper: two rows of three on the floor in front of the
-# feeder, two more resting on them, each 5 mm or more clear of what it meets.
+# Eight game pieces in the hopper: two rows of three on the floor in front of
+# the feeder, two more resting on them, each 5 mm or more clear of what it
+# meets.
 [preload]
 positions_m = [
   [-0.015, -0.16, 0.211],

@@ -1,4 +1,4 @@
-# A config for the MuJoCo gateway on the 2026 field: a free-root robot with one
+# A config for the MuJoCo gateway on the test arena: a free-root robot with one
 # bound roller motor and a digital input read from the model's rangefinder.
 [robot]
 name = "mujoco_rover"
@@ -17,4 +17,4 @@ sim_sensor = "floor"
 
 [simulation.mujoco]
 robot_model = "rover.xml"
-field = "rebuilt_2026"
+field_model = "field.xml"

@@ -1,0 +1,72 @@
+<!-- Minimal synthetic test arena for talOS MuJoCo framework tests (16 x 8 m).
+     Follows talOS/simulation/mujoco/README.md's collision contract. -->
+<mujoco model="arena">
+  <compiler angle="radian"/>
+  <option timestep="0.005" solver="CG" iterations="20" tolerance="1e-8"
+          cone="elliptic" integrator="implicitfast"/>
+  <size memory="64M"/>
+  <default>
+    <geom contype="1" conaffinity="0" friction="0.4 0.005 0.0001"
+          solref="0.01 1" solmix="1000"/>
+    <default class="piece">
+      <geom type="sphere" size="0.075" mass="0.215" contype="2"
+            conaffinity="15" friction="0.7 0.005 0.0001" solref="0.02 1"
+            solimp="0.9 0.95 0.001" solmix="1"/>
+    </default>
+  </default>
+  <worldbody>
+    <geom name="carpet_piece" type="plane" pos="8 4 0" size="11 7 0.1"
+          contype="8" conaffinity="0" condim="6" friction="0.8 0.001 0.01"
+          solref="0.02 1" solmix="1" group="0"/>
+    <geom name="carpet_robot" type="plane" pos="8 4 0" size="11 7 0.1"
+          contype="16" conaffinity="0" condim="3" friction="0.8 0.005 0.0001"
+          solref="0.02 1" solmix="1" group="3"/>
+    <site name="field_centre" pos="8 4 0" size="0.05" group="4"/>
+
+    <!-- Perimeter walls bounding [0, 16] x [0, 8] m. -->
+    <geom name="wall_south" type="box" pos="8 -0.1 0.5" size="8.2 0.1 0.5"/>
+    <geom name="wall_north" type="box" pos="8 8.1 0.5" size="8.2 0.1 0.5"/>
+    <geom name="wall_west" type="box" pos="-0.1 4 0.5" size="0.1 4.0 0.5"/>
+    <geom name="wall_east" type="box" pos="16.1 4 0.5" size="0.1 4.0 0.5"/>
+
+    <!-- Overhead clearance bar (bottom z = 0.565 m, lane y in [0, 1.28] m). -->
+    <geom name="overhead_bar" type="box" pos="4.6 0.64 0.615"
+          size="0.08 0.64 0.05"/>
+    <geom name="overhead_post" type="box" pos="4.6 1.36 0.3325"
+          size="0.08 0.08 0.3325"/>
+
+    <!-- Blue target bin around (4.6, 4.0) with scoring cylinder and return exit. -->
+    <geom name="blue_bin_front" type="box" pos="4.12 4.0 0.65"
+          size="0.03 0.45 0.65"/>
+    <geom name="blue_bin_back" type="box" pos="5.08 4.0 1.25"
+          size="0.03 0.51 1.25"/>
+    <geom name="blue_bin_south" type="box" pos="4.6 3.52 1.10"
+          size="0.45 0.03 1.10"/>
+    <geom name="blue_bin_north" type="box" pos="4.6 4.48 1.10"
+          size="0.45 0.03 1.10"/>
+    <site name="blue_goal" type="cylinder" pos="4.6 4.0 1.36" size="0.45 0.08"
+          rgba="0 0.4 1 0.3" group="4"/>
+    <site name="blue_goal_exit" pos="5.35 4.0 0.20" xyaxes="1 0 0 0 1 0"
+          size="0.04" rgba="0 1 0 0.6" group="4"/>
+
+    <!-- 8 staged pieces resting in the arena. -->
+    <body name="piece_00" pos="7.0 6.0 0.0755"><freejoint name="piece_00_joint"/><geom name="piece_00_geom" class="piece"/></body>
+    <body name="piece_01" pos="7.3 6.0 0.0755"><freejoint name="piece_01_joint"/><geom name="piece_01_geom" class="piece"/></body>
+    <body name="piece_02" pos="7.6 6.0 0.0755"><freejoint name="piece_02_joint"/><geom name="piece_02_geom" class="piece"/></body>
+    <body name="piece_03" pos="7.9 6.0 0.0755"><freejoint name="piece_03_joint"/><geom name="piece_03_geom" class="piece"/></body>
+    <body name="piece_04" pos="8.2 6.0 0.0755"><freejoint name="piece_04_joint"/><geom name="piece_04_geom" class="piece"/></body>
+    <body name="piece_05" pos="8.5 6.0 0.0755"><freejoint name="piece_05_joint"/><geom name="piece_05_geom" class="piece"/></body>
+    <body name="piece_06" pos="8.8 6.0 0.0755"><freejoint name="piece_06_joint"/><geom name="piece_06_geom" class="piece"/></body>
+    <body name="piece_07" pos="9.1 6.0 0.0755"><freejoint name="piece_07_joint"/><geom name="piece_07_geom" class="piece"/></body>
+
+    <!-- 8 reserve pieces outside the field at y = -2.0 m (preloads). -->
+    <body name="piece_08" pos="1.0 -2.0 0.075"><freejoint name="piece_08_joint"/><geom name="piece_08_geom" class="piece"/></body>
+    <body name="piece_09" pos="1.2 -2.0 0.075"><freejoint name="piece_09_joint"/><geom name="piece_09_geom" class="piece"/></body>
+    <body name="piece_10" pos="1.4 -2.0 0.075"><freejoint name="piece_10_joint"/><geom name="piece_10_geom" class="piece"/></body>
+    <body name="piece_11" pos="1.6 -2.0 0.075"><freejoint name="piece_11_joint"/><geom name="piece_11_geom" class="piece"/></body>
+    <body name="piece_12" pos="1.8 -2.0 0.075"><freejoint name="piece_12_joint"/><geom name="piece_12_geom" class="piece"/></body>
+    <body name="piece_13" pos="2.0 -2.0 0.075"><freejoint name="piece_13_joint"/><geom name="piece_13_geom" class="piece"/></body>
+    <body name="piece_14" pos="2.2 -2.0 0.075"><freejoint name="piece_14_joint"/><geom name="piece_14_geom" class="piece"/></body>
+    <body name="piece_15" pos="2.4 -2.0 0.075"><freejoint name="piece_15_joint"/><geom name="piece_15_geom" class="piece"/></body>
+  </worldbody>
+</mujoco>

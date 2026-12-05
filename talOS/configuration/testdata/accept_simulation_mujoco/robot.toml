@@ -1,5 +1,6 @@
 include = "base/robot.toml"
 
 [simulation.mujoco]
-field = "rebuilt_2026"
+field_model = "field/arena.xml"
+field_model_files = ["field/asset.stl"]
 seed = 0

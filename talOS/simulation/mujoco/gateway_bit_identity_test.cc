@@ -7,10 +7,9 @@
 // third, whose ticks differ from the first's by 1 us at one tick, must not:
 // the comparison sees the step schedule.
 //
-// The same holds with the 2026 field's rules and a robot's scripted shooter
-// attached, for the State and for /sim/state/match, over a scripted Driver
-// Station sequence that launches and scores; the seed changes the match
-// where the game draws.
+// The same holds with ArenaRules and a robot's scripted shooter attached, for
+// the State and for /sim/state/match, over a scripted Driver Station sequence
+// that launches and scores; the seed changes the match where the rules draw.
 //
 // With [simulation.mujoco] sleeping on, two game runs agree as well, and
 // end in the same world with the same trees asleep.
@@ -41,6 +40,7 @@
 #include "talOS/hardware/gateway.h"
 #include "talOS/hardware/messages.h"
 #include "talOS/hardware/sim_physics.h"
+#include "talOS/simulation/mujoco/arena/rules.h"
 #include "talOS/simulation/mujoco/gateway_extension.h"
 #include "talOS/simulation/mujoco/plant.h"
 
@@ -110,10 +110,7 @@ config::RobotConfig WriteConfig() {
 // Configure, then the gateway's Reconfigure, which binds the plant.
 struct Assembly {
   explicit Assembly(const config::RobotConfig& config)
-      : extension({.field = [](std::string_view) -> std::string {
-                     throw std::invalid_argument("no field in this test");
-                   },
-                   .wall_clock_ns = [] { return int64_t{0}; },
+      : extension({.wall_clock_ns = [] { return int64_t{0}; },
                    .log = &log,
                    .summary = &log,
                    // Two assemblies at once: one writer per topic.
@@ -222,15 +219,14 @@ TEST(MujocoGatewayBitIdentity, SameTicksAndCommandsGiveIdenticalStates) {
       << " left every later State identical: the comparison sees nothing";
 }
 
-// --- With the 2026 game ---
+// --- With ArenaRules ---
 
 namespace ds = driver_station;
 
-// A robot welded at the blue HUB, its flywheel's exit inside the HUB's
-// scoring cylinder (field: blue_hub_score at z 1.3638 m) facing down, and
-// one preload resting on a tray in the inlet, 4 m up, clear of the field.
-// The scripted shooter launches the preload once the flywheel turns forward;
-// the game scores it in the same step.
+// A robot welded at the arena's target bin, its flywheel's exit inside
+// blue_goal facing down, and one preload resting on a tray in the inlet, 4 m
+// up, clear of the field. The scripted shooter launches the preload once the
+// flywheel turns forward; ArenaRules scores it in the same step.
 constexpr std::string_view kShooterModel = R"(<mujoco><compiler angle="radian"/>
 <default><geom contype="4" conaffinity="21"/></default>
 <worldbody>
@@ -239,7 +235,7 @@ constexpr std::string_view kShooterModel = R"(<mujoco><compiler angle="radian"/>
     <geom name="shooter_tray" type="box" size="0.15 0.15 0.01" pos="0 0 3.9"/>
     <site name="preload_0" pos="0 0 3.99"/>
     <site name="flywheel_inlet" type="box" size="0.12 0.12 0.12" pos="0 0 4"/>
-    <site name="flywheel_exit" pos="0 0 1.3638" xyaxes="0 0 -1 0 1 0"/>
+    <site name="flywheel_exit" pos="0 0 1.36" xyaxes="0 0 -1 0 1 0"/>
     <body name="shooter_wheel" pos="0.5 0 4">
       <joint name="flywheel_joint" type="hinge" axis="0 0 1" armature="0.0005"/>
       <inertial pos="0 0 0" mass="1" diaginertia="0.002 0.002 0.0025"/>
@@ -250,8 +246,8 @@ constexpr std::string_view kShooterModel = R"(<mujoco><compiler angle="radian"/>
 <actuator><motor name="flywheel" joint="flywheel_joint"/></actuator>
 </mujoco>)";
 
-constexpr double kHubX = 4.625594;  // blue_hub_score
-constexpr double kHubY = 4.034536;
+constexpr double kGoalX = 4.6;
+constexpr double kGoalY = 4.0;
 
 std::string FieldXml() {
   std::string error;
@@ -270,6 +266,8 @@ config::RobotConfig GameConfig(uint64_t seed, bool sleeping = false) {
       std::filesystem::path(::testing::TempDir()) /
       ("game_" + std::to_string(seed) + (sleeping ? "_sleeping" : ""));
   std::filesystem::create_directories(dir);
+  std::filesystem::remove(dir / "field.xml");
+  std::filesystem::copy_file(FieldXml(), dir / "field.xml");
   std::ofstream(dir / "robot.xml") << kShooterModel;
   std::ofstream(dir / "robot.toml")
       << "[robot]\nname = \"game_identity\"\nperiod_us = 5000\n"
@@ -280,7 +278,7 @@ config::RobotConfig GameConfig(uint64_t seed, bool sleeping = false) {
          "[subsystems.shooter.motors.flywheel]\ncan_id = 1\n"
          "supply_limit_a = 60.0\nstator_limit_a = 100.0\n\n"
          "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-         "field = \"rebuilt_2026\"\nseed = "
+         "field_model = \"field.xml\"\nseed = "
       << seed << "\n"
       << (sleeping ? "" : "sleeping = false\n");
   return config::ParseRobotConfig((dir / "robot.toml").string());
@@ -289,19 +287,15 @@ config::RobotConfig GameConfig(uint64_t seed, bool sleeping = false) {
 // The Driver Station a tick shows: disabled, then AUTO, then TELEOP.
 constexpr int kAutoFromTick = 10;
 constexpr int kTeleopFromTick = 110;  // after 0.5 s of AUTO
-constexpr int kGameTicks = 400;       // 2 s; a HUB returns its FUEL after 1 s
+constexpr int kGameTicks = 260;       // 1.3 s; ArenaRules returns after 0.5 s
 constexpr int kGameProbeTick = 150;   // in TELEOP, after the launch
-// The identical-runs comparison runs through the HUB's return of the FUEL
-// it scored (at tick 309, 1 s after the score on the tick TELEOP starts,
-// measured), and asserts that return, so it stops 11 ticks after it rather
-// than at kGameTicks.
-constexpr int kReturnedByTicks = 320;
-// The seed's draw is made on the tick TELEOP starts (a 0-0 tie after AUTO):
-// a run that ends on it has it.
+// The identical-runs comparison runs through ArenaRules's return of the piece
+// it scored (0.5 s = 100 steps after the score on the tick TELEOP starts).
+constexpr int kReturnedByTicks = 230;
+// The seed's draw is made on the tick TELEOP starts: a run that ends on it has
+// it.
 constexpr int kDrawnByTicks = kTeleopFromTick + 1;
-// A 1 us shift at kGameProbeTick shows from the next tick on (measured: tick
-// 151); 49 ticks after the probe leave room and stop long before the HUB's
-// release, which that comparison does not need.
+// A 1 us shift at kGameProbeTick shows from the next tick on.
 constexpr int kShiftedTicks = kGameProbeTick + 50;
 
 uint32_t FlagsAt(int tick) {
@@ -320,11 +314,11 @@ struct GameTick {
   FmsStamp stamp;
 };
 
-// The program's assembly with the game, ticked as RunSimGateway ticks:
+// The program's assembly with ArenaRules, ticked as RunSimGateway ticks:
 // BeforeTick, the gateway's tick, Stamp, AfterTick.
 struct GameAssembly {
   explicit GameAssembly(const config::RobotConfig& config)
-      : extension({.field = [](std::string_view) { return FieldXml(); },
+      : extension({.make_rules = &MakeArenaRules,
                    .wall_clock_ns = [] { return int64_t{0}; },
                    .log = &log,
                    .summary = &log}) {
@@ -377,7 +371,8 @@ struct GameAssembly {
   }
 
   std::ostringstream log;
-  hardware::sim::PhysicsOptions options{.start_x_m = kHubX, .start_y_m = kHubY};
+  hardware::sim::PhysicsOptions options{.start_x_m = kGoalX,
+                                        .start_y_m = kGoalY};
   hardware::sim::PhysicsSimBackend backend{options};
   MujocoGatewayExtension extension;
   std::unique_ptr<hardware::Gateway> gateway;
@@ -456,47 +451,48 @@ TEST(MujocoGatewayBitIdentity, GameRunsGiveIdenticalStatesAndMatches) {
                                              ::sim::MatchPeriod::Autonomous,
                                              ::sim::MatchPeriod::Teleop}));
   // A launch, scored in the step that launched it (the shooter's rule runs
-  // before the game's, which judges the FUEL at the exit).
+  // before the game's, which judges the piece at the exit).
   const ::sim::MatchState last = MatchOf(a.back());
   ASSERT_GT(last.shots_count(), 0u);
-  ASSERT_GT(last.blue_scored_count(), 0u);
+  ASSERT_GT(last.blue_points_count(), 0u);
   for (const GameTick& tick : a) {
     const ::sim::MatchState match = MatchOf(tick);
     if (match.shots_count() == 0) continue;
-    EXPECT_EQ(match.blue_scored_count(), match.shots_count())
+    EXPECT_EQ(match.blue_points_count(), match.shots_count())
         << "the first launch's tick";
     break;
   }
-  // The HUB held what it scored and returned it to the field.
-  ASSERT_GT(MatchOf(a[kGameProbeTick]).pieces_held_count(), 0u);
-  ASSERT_EQ(last.pieces_held_count(), 0u) << "the HUB returned nothing";
+  // 8 staged + 1 preload = 9 in play before scoring, 8 while parked, 9 again
+  // after return.
+  ASSERT_EQ(MatchOf(a[kGameProbeTick]).pieces_in_play_count(), 8u);
+  ASSERT_EQ(last.pieces_in_play_count(), 9u) << "the bin returned nothing";
   // Each tick's stamp is that tick's match, the ticks a mode changes on
-  // included: the period's time left, and from TELEOP the alliance inactive
-  // first.
+  // included: the period's time left, and from TELEOP the seeded game letter.
+  const char teleop_letter = a[kTeleopFromTick].stamp.game_specific_message[0];
+  EXPECT_TRUE(teleop_letter == 'A' || teleop_letter == 'B');
   for (int i = 0; i < kReturnedByTicks; ++i) {
     const ::sim::MatchState match = MatchOf(a[i]);
     const FmsStamp& stamp = a[i].stamp;
     EXPECT_FLOAT_EQ(stamp.match_time_s,
                     static_cast<float>(match.period_remaining_us() * 1e-6))
         << "tick " << i;
-    const char letter = match.period() != ::sim::MatchPeriod::Teleop ? '\0'
-                        : match.blue_inactive_first()                ? 'B'
-                                                                     : 'R';
+    const char letter =
+        match.period() != ::sim::MatchPeriod::Teleop ? '\0' : teleop_letter;
     EXPECT_EQ(stamp.game_specific_message[0], letter) << "tick " << i;
   }
   EXPECT_FLOAT_EQ(a[kTeleopFromTick].stamp.match_time_s, 140.0F)
       << "the tick TELEOP starts on";
 }
 
-// REQ-DEV-40: the seed decides TELEOP's tie (0-0 after AUTO), the game's
-// first draw: seed 1 draws 0.567 (red inactive first), seed 3 draws 0.113
-// (blue). Both runs end on the tick that draws it.
-TEST(MujocoGatewayBitIdentity, TheSeedDecidesTeleopsTie) {
-  const ::sim::MatchState last = MatchOf(RunGame(1, 0, kDrawnByTicks).back());
-  ASSERT_TRUE(last.tie_drawn());
-  const std::vector<GameTick> reseeded = RunGame(3, 0, kDrawnByTicks);
-  EXPECT_NE(MatchOf(reseeded.back()).blue_inactive_first(),
-            last.blue_inactive_first());
+// REQ-DEV-40: the seed decides ArenaRules's TELEOP game letter: seed 1 draws
+// 'B' and seed 3 draws 'A'. Both runs end on the tick that draws it.
+TEST(MujocoGatewayBitIdentity, TheSeedDecidesTeleopsGameMessage) {
+  const GameTick first = RunGame(1, 0, kDrawnByTicks).back();
+  const GameTick reseeded = RunGame(3, 0, kDrawnByTicks).back();
+  EXPECT_NE(first.stamp.game_specific_message[0], '\0');
+  EXPECT_NE(reseeded.stamp.game_specific_message[0], '\0');
+  EXPECT_NE(first.stamp.game_specific_message[0],
+            reseeded.stamp.game_specific_message[0]);
 }
 
 // REQ-DEV-37: a 1 us change at one tick changes what follows, so the
@@ -529,7 +525,7 @@ TEST(MujocoGatewayBitIdentity, GameRunsWithSleepingOnGiveIdenticalWorlds) {
     ASSERT_EQ(a[i].state, b[i].state) << "tick " << i;
     ASSERT_EQ(a[i].match, b[i].match) << "tick " << i;
   }
-  ASSERT_GT(MatchOf(a.back()).blue_scored_count(), 0u);
+  ASSERT_GT(MatchOf(a.back()).blue_points_count(), 0u);
   ASSERT_EQ(first_world.qpos.size(), second_world.qpos.size());
   EXPECT_EQ(std::memcmp(first_world.qpos.data(), second_world.qpos.data(),
                         first_world.qpos.size() * sizeof(double)),

@@ -35,7 +35,7 @@ import tomllib
 import xml.etree.ElementTree as ET
 
 # Contact settings, fixed for every generated model (README.md "Contact").
-# Default robot geom: the field's collision bits (fields/rebuilt_2026).
+# Default robot geom: the collision contract bits (../README.md).
 _ROBOT_CONTYPE = "4"
 _ROBOT_CONAFFINITY = "21"
 _DEFAULT_FRICTION = "0.6 0.005 0.0001"

@@ -74,15 +74,17 @@ CLASSES = (
         _NUM_START + r"(?:16\.54\d*|8\.069\d*|17\.548|8\.052|651\.22"
         r"|317\.69)" + _NUM_END)),
     # A year then a game's word, spaced or joined (`2026 field`,
-    # `2026_field`, `2026field`), or one of the words then the year where
-    # no digit, `-`, `/` or `.` and a digit follows it
-    # (`drive_layout_2026.json`), so a date or version after the word
-    # (`season 2026.2.1`, `field 2026-03-01`) is no hit. A `.` alone may
-    # follow: a file name's extension or a sentence's end.
+    # `2026_field`, `2026field`), a word hyphen/underscore-joined to a year
+    # (`drive_layout_2026.json`, `layout_2026/01_drive.json`,
+    # `field_2026-1.xml`, `game_2026.2.xml`, `season-2026/27.md`), or a word
+    # followed by a space and a year where no digit or `.`, `/` or `-` and a
+    # digit follows it, so prose dates/versions (`season 2026.2.1`,
+    # `field 2026-03-01`, `game 2026/27`) stay out of hits.
     ("game-year", re.compile(
         r"(?<!\d)20\d\d[-_ ]?(?:field|game|season|drivetrain|config|layout"
         r"|cell|session|FRC Game Manual)"
-        r"|(?:field|game|season|layout)[-_ ]20\d\d(?![\d/-]|\.\d)")),
+        r"|(?:field|game|season|layout)[-_]20\d\d(?!\d)"
+        r"|(?:field|game|season|layout) 20\d\d(?!(?:\d|[./-]\d))")),
 )
 
 

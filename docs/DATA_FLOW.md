@@ -565,8 +565,8 @@ whose millimetre position or in-play flag changed since that client's last
 one, 24 B plus 16 B a piece; nothing while none changed. The largest, a
 keyframe of 640 pieces, is 10,264 B (10,274 B framed, `static_assert` in
 `pieces.h`), inside the 64,000 B burst: 0.37 s of a 28,000 B/s client share.
-The 2026 field's 504 FUEL at rest cost nothing after the keyframe; ten moving
-FUEL at 20 Hz cost 3,880 B/s framed (194 B a message), and every piece moving at 20 Hz would
+504 pieces at rest cost nothing after the keyframe; ten moving
+pieces at 20 Hz cost 3,880 B/s framed (194 B a message), and every piece moving at 20 Hz would
 want 205 kB/s, more than any share, so the client is sent fewer, larger
 messages that each carry the latest positions. The pieces have an
 allowance per programmer client (`PiecesFeed` in `pieces.h`): it accrues a
@@ -588,9 +588,9 @@ update waits at most one pieces message's bytes / R longer than without
 pieces (a 504-piece delta, 8,098 B framed: 0.29 s at 28,000 B/s, 0.20 s at
 40,000 B/s, and about 4.6 s at `max_clients` = 64 with the default layout,
 R = 1,750 B/s, long enough that Studio marks that client's readings stale
-meanwhile; ten moving FUEL, 194 B: 7 ms and 5 ms); and a message of N
+meanwhile; ten moving pieces, 194 B: 7 ms and 5 ms); and a message of N
 changed pieces goes at min(F, R/4 / its bytes) a second, F the pieces
-rate (20 Hz at a 5 ms period, at most 23.3 Hz): 10 moving FUEL at F at
+rate (20 Hz at a 5 ms period, at most 23.3 Hz): 10 moving pieces at F at
 either share, 100 at 4.3 Hz (28,000 B/s) or 6.1 Hz (40,000 B/s),
 all 504 at 0.86 or 1.2 Hz, each message carrying the latest positions. Once
 motion stops, the client holds the latest positions within one message's

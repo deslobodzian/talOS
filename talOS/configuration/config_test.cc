@@ -1425,11 +1425,23 @@ TEST(ConfigTest, SimulationMujocoResolvesPathsAgainstTheFileThatSetsThem) {
                 .robot_model = root + "/base/mujoco/robot.xml",
                 .robot_model_files = {root + "/base/mujoco/meshes/a.stl",
                                       root + "/base/mujoco/meshes/b.stl"},
-                .field = "rebuilt_2026",
+                .field_model = root + "/field/arena.xml",
+                .field_model_files = {root + "/field/asset.stl"},
                 .seed = 0}));
   const auto& input = config.hardware.digital_inputs.at(0);
   EXPECT_EQ(input.sim_sensor.sensor, "intake_beam");
   EXPECT_TRUE(input.sim_sensor.closed_reads);
+
+  // Child field_model = "" clears base's field_model and field_model_files.
+  const std::string override_root =
+      "talOS/configuration/testdata/accept_simulation_mujoco_override";
+  const auto overridden = ParseRobotConfig(override_root + "/robot.toml");
+  ASSERT_TRUE(overridden.simulation.mujoco.has_value());
+  EXPECT_EQ(*overridden.simulation.mujoco,
+            (SimulationMujocoConfig{
+                .robot_model = override_root + "/mujoco/robot.xml",
+                .field_model = "",
+                .field_model_files = {}}));
 }
 
 // [simulation.mujoco] seed, the draws of a field's game rules: 1 when no file
@@ -1490,6 +1502,7 @@ TEST_F(ManifestTest, SimulationMujocoSleepingIsOnUnlessAFileSetsIt) {
 // REQ-DEV-37, REQ-DEV-40
 TEST_F(ManifestTest, SimulationMujocoRefusalsNameTheKeyAndFile) {
   Write("robot.xml", "<mujoco/>\n");
+  Write("field.xml", "<mujoco/>\n");
   struct Case {
     std::string robot;  // robot.toml before its subsystem
     const char* base;   // base.toml, which robot.toml includes when set
@@ -1499,7 +1512,11 @@ TEST_F(ManifestTest, SimulationMujocoRefusalsNameTheKeyAndFile) {
       {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\nmodel = 1\n",
        nullptr,
        {"'model'", "robot.toml"}},
-      {"[simulation.mujoco]\nfield = \"rebuilt_2026\"\n",
+      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
+       "field = \"arena\"\n",
+       nullptr,
+       {"'field'", "robot.toml"}},
+      {"[simulation.mujoco]\nfield_model = \"field.xml\"\n",
        nullptr,
        {"robot_model", "robot.toml"}},
       {"[simulation.mujoco]\nrobot_model = \"\"\n",
@@ -1528,13 +1545,36 @@ TEST_F(ManifestTest, SimulationMujocoRefusalsNameTheKeyAndFile) {
        "robot_model_files = [\"robot.xml\", \"absent.stl\"]\n",
        nullptr,
        {"robot_model_files[1]", "absent.stl", "robot.toml"}},
-      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\nfield = 3\n",
+      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\nfield_model = 3\n",
        nullptr,
-       {"field", "robot.toml"}},
+       {"field_model", "robot.toml"}},
       {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "field = \"rebuilt_2025\"\n",
+       "field_model = \"" +
+           (dir_ / "field.xml").generic_string() + "\"\n",
        nullptr,
-       {"field", "rebuilt_2025", "robot.toml"}},
+       {"field_model", "robot.toml"}},
+      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
+       "field_model = \"absent_field.xml\"\n",
+       nullptr,
+       {"field_model", "absent_field.xml", "robot.toml"}},
+      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
+       "field_model = \"field.xml\"\nfield_model_files = \"field.xml\"\n",
+       nullptr,
+       {"field_model_files", "robot.toml"}},
+      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
+       "field_model = \"field.xml\"\n"
+       "field_model_files = [\"field.xml\", 2]\n",
+       nullptr,
+       {"field_model_files[1]", "robot.toml"}},
+      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
+       "field_model = \"field.xml\"\n"
+       "field_model_files = [\"field.xml\", \"absent_field.stl\"]\n",
+       nullptr,
+       {"field_model_files[1]", "absent_field.stl", "robot.toml"}},
+      {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
+       "field_model = \"\"\nfield_model_files = [\"field.xml\"]\n",
+       nullptr,
+       {"field_model_files", "robot.toml"}},
       {"[simulation.mujoco]\nrobot_model = \"robot.xml\"\nseed = -1\n",
        nullptr,
        {"seed", "robot.toml"}},
@@ -1566,8 +1606,8 @@ TEST_F(ManifestTest, SimulationMujocoRefusalsNameTheKeyAndFile) {
       {"[simulation]\nmujoco = 1\n",
        nullptr,
        {"[simulation.mujoco]", "robot.toml"}},
-      // robot.toml sets field only; the include's model is missing.
-      {"include = \"base.toml\"\n[simulation.mujoco]\nfield = \"\"\n",
+      // robot.toml sets field_model only; the include's model is missing.
+      {"include = \"base.toml\"\n[simulation.mujoco]\nfield_model = \"\"\n",
        "[simulation.mujoco]\nrobot_model = \"absent.xml\"\n",
        {"robot_model", "absent.xml", "base.toml"}},
       // The file that sets robot_model sets its files: a list without a
@@ -1576,6 +1616,13 @@ TEST_F(ManifestTest, SimulationMujocoRefusalsNameTheKeyAndFile) {
        "robot_model_files = [\"robot.xml\"]\n",
        "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n",
        {"robot_model_files", "robot.toml"}},
+      // Same for field_model_files without a non-empty field_model in the same
+      // file.
+      {"include = \"base.toml\"\n[simulation.mujoco]\n"
+       "field_model_files = [\"field.xml\"]\n",
+       "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
+       "field_model = \"field.xml\"\n",
+       {"field_model_files", "robot.toml"}},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.robot);
@@ -1595,15 +1642,10 @@ TEST_F(ManifestTest, SimulationMujocoRefusalsNameTheKeyAndFile) {
 
 // [simulation.start_pose]: unset when no file sets it (the gateway then
 // starts at SimulationStartPose's 2, 2, 0); a file's whole pose, integers
-// read as metres, over its include's; an include's when the file sets none;
-// on a field, the floor's edges included.
+// read as metres, over its include's; an include's when the file sets none.
 // REQ-DEV-37
 TEST_F(ManifestTest, SimulationStartPoseParsesTheFileThatSetsIt) {
-  Write("robot.xml", "<mujoco/>\n");
   EXPECT_EQ(SimulationStartPose{}, (SimulationStartPose{2.0, 2.0, 0.0}));
-  const std::string field =
-      "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-      "field = \"rebuilt_2026\"\n";
   struct Case {
     const char* what;
     std::string robot;  // robot.toml before its subsystem
@@ -1626,13 +1668,6 @@ TEST_F(ManifestTest, SimulationStartPoseParsesTheFileThatSetsIt) {
       {"the include's", "include = \"base.toml\"\n",
        "[simulation.start_pose]\nx_m = 9.0\ny_m = 3.0\nyaw_rad = 1.0\n",
        SimulationStartPose{9.0, 3.0, 1.0}},
-      {"the field's far corner",
-       field + "[simulation.start_pose]\nx_m = 16.541188\ny_m = 8.069326\n"
-               "yaw_rad = 3.0\n",
-       nullptr, SimulationStartPose{16.541188, 8.069326, 3.0}},
-      {"the field's origin",
-       field + "[simulation.start_pose]\nx_m = 0.0\ny_m = 0.0\nyaw_rad = 0.0\n",
-       nullptr, SimulationStartPose{0.0, 0.0, 0.0}},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.what);
@@ -1644,14 +1679,10 @@ TEST_F(ManifestTest, SimulationStartPoseParsesTheFileThatSetsIt) {
 
 // Each refusal of [simulation.start_pose] names the key and the file that set
 // it (an include's own name when the include set it; "config" for a parsed
-// string): not a table, an unknown or missing key, a value that is not a
-// finite number, and with a field a position off its floor.
+// string): not a table, an unknown or missing key, or a value that is not a
+// finite number.
 // REQ-DEV-37
 TEST_F(ManifestTest, SimulationStartPoseRefusalsNameTheKeyAndFile) {
-  Write("robot.xml", "<mujoco/>\n");
-  const std::string field =
-      "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-      "field = \"rebuilt_2026\"\n";
   const std::string pose = "[simulation.start_pose]\n";
   struct Case {
     std::string robot;  // robot.toml before its subsystem
@@ -1681,30 +1712,6 @@ TEST_F(ManifestTest, SimulationStartPoseRefusalsNameTheKeyAndFile) {
       {"include = \"base.toml\"\n",
        "[simulation.start_pose]\nx_m = 1.0\ny_m = inf\nyaw_rad = 0.0\n",
        {"y_m", "base.toml"}},
-      // Off the floor, on either side of either axis.
-      {field + pose + "x_m = -0.01\ny_m = 1.0\nyaw_rad = 0.0\n",
-       nullptr,
-       {"x_m", "rebuilt_2026", "robot.toml"}},
-      {field + pose + "x_m = 16.6\ny_m = 1.0\nyaw_rad = 0.0\n",
-       nullptr,
-       {"x_m", "rebuilt_2026", "robot.toml"}},
-      {field + pose + "x_m = 1.0\ny_m = -0.01\nyaw_rad = 0.0\n",
-       nullptr,
-       {"y_m", "rebuilt_2026", "robot.toml"}},
-      {field + pose + "x_m = 1.0\ny_m = 8.1\nyaw_rad = 0.0\n",
-       nullptr,
-       {"y_m", "rebuilt_2026", "robot.toml"}},
-      // The include's field and robot.toml's pose: the pose's file.
-      {"include = \"base.toml\"\n" + pose +
-           "x_m = 20.0\ny_m = 1.0\n"
-           "yaw_rad = 0.0\n",
-       "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-       "field = \"rebuilt_2026\"\n",
-       {"x_m", "rebuilt_2026", "robot.toml"}},
-      // The include's pose and robot.toml's field: the include.
-      {"include = \"base.toml\"\n" + field,
-       "[simulation.start_pose]\nx_m = 1.0\ny_m = 9.0\nyaw_rad = 0.0\n",
-       {"y_m", "rebuilt_2026", "base.toml"}},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.robot);
@@ -1720,22 +1727,15 @@ TEST_F(ManifestTest, SimulationStartPoseRefusalsNameTheKeyAndFile) {
       }
     }
   }
-  // A parsed string names "config", and its field check runs too.
-  for (const char* body :
-       {"[simulation.start_pose]\nx_m = 1.0\ny_m = 1.0\n",
-        "[simulation.start_pose]\nx_m = 17.0\ny_m = 1.0\nyaw_rad = 0.0\n"
-        "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
-        "field = \"rebuilt_2026\"\n"}) {
-    SCOPED_TRACE(body);
-    try {
-      Parse(body);
-      ADD_FAILURE() << "accepted";
-    } catch (const std::invalid_argument& error) {
-      EXPECT_NE(std::string_view(error.what())
-                    .find("config: [simulation.start_pose]"),
-                std::string_view::npos)
-          << error.what();
-    }
+  // A parsed string names "config".
+  try {
+    Parse("[simulation.start_pose]\nx_m = 1.0\ny_m = 1.0\n");
+    ADD_FAILURE() << "accepted";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_NE(
+        std::string_view(error.what()).find("config: [simulation.start_pose]"),
+        std::string_view::npos)
+        << error.what();
   }
 }
 
@@ -3321,6 +3321,28 @@ TEST_F(ManifestTest,
        "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
        "robot_model_files = [\"mesh\\u0000.stl\"]\n",
        {"robot_model_files[0]", "NUL"}},
+      {"field_model parent traversal",
+       "sub/robot.toml",
+       "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
+       "field_model = \"../outside.xml\"\n",
+       {"field_model", "sub/robot.toml"}},
+      {"field_model_files parent traversal",
+       "sub/robot.toml",
+       "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
+       "field_model = \"robot.xml\"\n"
+       "field_model_files = [\"../outside.stl\"]\n",
+       {"field_model_files[0]", "sub/robot.toml"}},
+      {"field_model NUL byte",
+       "sub/robot.toml",
+       "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
+       "field_model = \"field\\u0000.xml\"\n",
+       {"field_model", "NUL"}},
+      {"field_model_files NUL byte",
+       "sub/robot.toml",
+       "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
+       "field_model = \"robot.xml\"\n"
+       "field_model_files = [\"asset\\u0000.stl\"]\n",
+       {"field_model_files[0]", "NUL"}},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.name);
@@ -3350,6 +3372,20 @@ TEST_F(ManifestTest,
                                  "robot_model = \"robot.xml\"\n"
                                  "robot_model_files = [\"../outside.stl\"]\n"),
                      "robot_model_files[0]"},
+           std::pair{std::string("[simulation.mujoco]\n"
+                                 "robot_model = \"robot.xml\"\n"
+                                 "field_model = \"" +
+                                 abs_model + "\"\n"),
+                     "field_model"},
+           std::pair{std::string("[simulation.mujoco]\n"
+                                 "robot_model = \"robot.xml\"\n"
+                                 "field_model = \"../outside.xml\"\n"),
+                     "field_model"},
+           std::pair{std::string("[simulation.mujoco]\n"
+                                 "robot_model = \"robot.xml\"\n"
+                                 "field_model = \"robot.xml\"\n"
+                                 "field_model_files = [\"../outside.stl\"]\n"),
+                     "field_model_files[0]"},
        }) {
     SCOPED_TRACE(toml_body);
     try {

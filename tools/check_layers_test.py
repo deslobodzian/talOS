@@ -2458,8 +2458,6 @@ class CheckNodeSourcesTest(unittest.TestCase):
              '#include <talOS/node/\\\naccess.h>\n'),
             ("mujoco_plant_quote_include",
              '#include "talOS/simulation/mujoco/plant.h"\n'),
-            ("mujoco_rules_angle_include",
-             '#include <talOS/simulation/mujoco/fields/rebuilt_2026/rules.h>\n'),
             ("mujoco_arena_rules_angle_include",
              '#include <talOS/simulation/mujoco/arena/rules.h>\n'),
             ("mujoco_arena_gateway_cpp_include",

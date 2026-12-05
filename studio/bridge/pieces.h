@@ -378,7 +378,7 @@ inline std::size_t PiecesRoom(const ClientFeeds& feeds,
 //   than it would without pieces (a 504-piece keyframe, 8,098 B: 0.29 s at
 //   28,000 B/s, 0.20 s at 40,000; ten pieces, 194 B: 7 ms, 5 ms);
 // - pieces go at min(20, kPiecesShare R / bytes) messages a second, the
-//   gateway's 20 Hz at most: 10 moving FUEL at 20 Hz at either share, 100
+//   gateway's 20 Hz at most: 10 moving pieces at 20 Hz at either share, 100
 //   at 4.3 Hz (28,000 B/s) or 6.1 Hz (40,000), all 504 at 0.86 or 1.2 Hz;
 //   after motion stops the client holds the latest positions within one
 //   message's bytes / (kPiecesShare R) plus 50 ms (1.21 s for 504 pieces

@@ -1,5 +1,6 @@
-# robot.toml's robot_model replaces the include's whole model: the include's
-# robot_model_files go with its model, so neither is read or bundled.
+# robot.toml's robot_model replaces the include's whole model, and its empty
+# field_model clears the include's field model: neither model's files are read
+# or bundled.
 accept = true
 nodes = ["//a:node"]
 files = [

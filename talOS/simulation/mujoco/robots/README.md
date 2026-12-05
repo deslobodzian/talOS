@@ -53,7 +53,7 @@ each rule below, naming the key (`flywheel.exit_offset_m`,
 | `[robot]` (required) | `name`, the model's name; `root`, `"free"` (a free joint: the model owns the chassis) or `"welded"` (fixed at the start pose); `mass_kg`, the whole robot: the chassis takes what the moving parts leave, and must get more than zero |
 | `[game_piece]` (required) | `radius_m`, the piece the hopper, rollers, exit and preloads are sized for |
 | `[frame]` (required) | `length_m`, `width_m`; `belly_clearance_m`, the belly pan's underside above the carpet; `rail_height_m`, `rail_width_m`, the perimeter tube |
-| `[bumpers]` (required) | `bottom_m`, below `game_piece.radius_m` (refused otherwise: a bumper whose bottom is at or above a piece's centre, 0.07506 m for FUEL, rides over a piece it meets instead of pushing it); `height_m`; `thickness_m` |
+| `[bumpers]` (required) | `bottom_m`, below `game_piece.radius_m` (refused otherwise: a bumper whose bottom is at or above a piece's centre, e.g. 0.075 m for the example piece, rides over a piece it meets instead of pushing it); `height_m`; `thickness_m` |
 | `[motors.<name>]` | one per motor a part names, and each drives a part: `gear`, the config's `rotor_to_sensor_ratio` × `sensor_to_mechanism_ratio`; `rotor_inertia_kg_m2`, J_rotor |
 | `[swerve]` | `wheel_radius_m`, `wheel_mass_kg`, `module_mass_kg`, and `[[swerve.modules]]`: `name`, `x_m`, `y_m` (inside the frame), `drive_motor`, `steer_motor`; at least three modules, not all on one line. Required with `root = "free"`, refused with `"welded"` |
 | `[intake]` | a ramp from the carpet over the front bumper, rollers above it: `motor`; `roller_count` (1 to 8), `roller_radius_m`, `roller_mass_kg`; `roller_first_fraction`, `roller_last_fraction`, the first and last roller's place along the ramp from its lip; `ramp_angle_deg`, `lip_height_m`, `top_above_bumper_m` (the ramp, and the bridge behind it, top out this far above the bumper); `width_m`, no wider than the hopper; `compression_m`, how much a piece is squeezed between roller and ramp |
@@ -89,8 +89,8 @@ reads open on the empty robot; `robot_model_test` does for the examples.
 - **Belts.** A roller that shares a motor is a joint equality on the
   actuated roller's joint (`polycoef="0 ratio 0 0 0"`, `solref="0.01 1"`):
   the plant binds one actuator per motor.
-- **Contact.** Every geom collides as the field's
-  [robot row](../fields/rebuilt_2026/README.md#collision-contract) (4, 21).
+- **Contact.** Every geom collides as the
+  [collision contract](../README.md#collision-contract)'s robot row (4, 21).
   Each moving body is excluded from colliding with `chassis`, since
   MuJoCo's parent filter covers neither a swerve wheel (a grandchild) nor
   any body of a welded root (whose parent is the world).
@@ -138,7 +138,7 @@ reads open on the empty robot; `robot_model_test` does for the examples.
   1 in roller) all eight preloads enter the pocket in under 1 s at 2.5 to
   6 V and none passes in 5 s while it is stopped, nor while the swerve
   robot drives back and forth at 6 to 9 m/s²; `robot_model_test` holds the
-  first two. Only a single layer of FUEL over the gate is promised to feed:
+  first two. Only a single layer of pieces over the gate is promised to feed:
   a hopper that stacks pieces above the feeder roller can arch and stop
   feeding, and the generator does not refuse that layout. A feeder belted
   to the intake (`ratio`) turns while the intake
@@ -153,8 +153,8 @@ reads open on the empty robot; `robot_model_test` does for the examples.
   front edge is `step_m` below the intake's bridge, and the step's face
   rises from the floor to the bridge: a piece rolling forward, braking or
   nose-down, meets a face it cannot climb (quasi-statically below
-  g·tan(acos((r − h)/r)), 28 m/s² for the example's 5 cm on FUEL). One
-  piece's depth plus 1 cm behind that face a fence hangs from the walls'
+  g·tan(acos((r − h)/r)), 28 m/s² for the example's 5 cm on a 0.075 m piece).
+  One piece's depth plus 1 cm behind that face a fence hangs from the walls'
   top, at least a piece's radius long, to a piece's diameter plus 3 cm
   above the floor: pieces the intake
   drops in roll under it, and a piece riding on others meets it. Measured
@@ -164,10 +164,10 @@ reads open on the empty robot; `robot_model_test` does for the examples.
   a full-reverse stop from 4.0 m/s at 12 V on every drive motor (mean
   9.6 m/s², traction-limited) can lose up to 2 of 8 over the front, onto
   the intake's ramp; tilted 15° nose down, nose up or sideways it loses
-  none. Collecting 8 loose FUEL at 1 m/s it keeps all 8 at most lateral
+  none. Collecting 8 loose pieces at 1 m/s it keeps all 8 at most lateral
   placements and loses the eighth over the 0.52 m wall above the feeder
   at two or three of seven, depending on the layout; with 0.70 m walls,
-  which do not fit under a TRENCH, it loses one at two
+  which do not clear a 0.565 m overhead bar, it loses one at two
   placements as well. No piece passes the gate. Of 10, 12 and 16 pieces
   dropped into it in layers, 9, 9 and 12 come to rest inside, below its
   walls.
@@ -190,28 +190,17 @@ aims its rear at the target (its shooter faces robot `-x`, yaw `pi`).
 Masses, frame, clearances and contact values are the
 parameter file's and the generator's, not measurements of a robot.
 
-On `rebuilt_2026` the swerve example stands 0.525 m tall (its hood; the
+On the test arena the swerve example stands 0.525 m tall (its hood; the
 hopper's walls and the wall above its feeder, `hopper.wall_top_m`, reach
-0.52 m, and `flywheel.axle_z_m` sets the hood), so it passes under a
-TRENCH, whose arm is 22.25 in (0.565 m) above the carpet. Its exit, a
-site at 0.613 m, is then inside the arm (0.565 to 0.667 m), so this robot
-does not shoot under a TRENCH: the scripted shooter holds the piece in the
-inlet while it would overlap the arm at the exit
-([scripted shooter](../README.md#writing-a-robot-model)). It does not cross a BUMP reliably: at rest its
-intake ramp's lowest edge is about 5 mm above the carpet
-(`intake.lip_height_m` less the plate's thickness at
-`intake.ramp_angle_deg`), below the BUMP's 0.61 in (15.5 mm) lip, so the
-ramp meets the lip's face before a wheel does. At 4 V on every drive
-motor it stops there from every run-up; at 12 V it usually crosses from a
-run-up of about 0.2 m or more, pitching up to about 50°, and stops from
-0.1 m or less (one run stopped from 0.35 m).
-`intake.lip_height_m`, `frame.belly_clearance_m`, `bumpers.bottom_m`,
-the wheelbase and the wheel radius decide it. A slow crossing straddles
-the BUMP's apex (6.513 in at about 16° either side) with the wheels on its
-slopes, which needs about 0.078 m under every geom for the example's
-0.6 m wheelbase and 2 in radius wheels, while `bumpers.bottom_m` must stay below
-a FUEL's radius, 0.07506 m: for this wheelbase the two conflict by a few
-millimetres.
+0.52 m, and `flywheel.axle_z_m` sets the hood), so it passes under the
+arena's overhead clearance bar (bottom at 0.565 m above the carpet). Its exit,
+a site at 0.613 m, is then inside the bar (0.565 to 0.665 m), so this robot
+does not shoot under an overhead structure: the scripted shooter holds the
+piece in the inlet while it would overlap the bar at the exit
+([scripted shooter](../README.md#writing-a-robot-model)). Low-clearance floor
+obstacles are governed by `intake.lip_height_m`, `frame.belly_clearance_m`,
+`bumpers.bottom_m`, the wheelbase and the wheel radius; `bumpers.bottom_m`
+must stay below `game_piece.radius_m` (0.075 m in the examples).
 
 ## In a robot repository
 
@@ -259,7 +248,7 @@ its TOML; holds the output to the same bytes under two hash seeds; holds
 reports `--out` in a missing directory in one line.
 `swerve_robot_sync_test` and `shooter_rig_sync_test` are the sync macro on
 the examples. `robot_model_test` assembles each example model on the flat
-carpet and the 2026 field, binds every motor its parameter file names,
+carpet and the test arena, binds every motor its parameter file names,
 none light, and attaches its scripted shooter (`MakeScriptedShooters`);
 checks with MuJoCo's own distances that a piece launched from the exit
 clears the robot for 0.3 m and that each preload site clears it; closes
@@ -267,26 +256,25 @@ each beam break's digital input with a sphere at the middle of the beam
 its parameter file gives; rests each on the flat carpet for 2 s with no
 drive: the chassis still (below 1e-3 m/s and rad/s), every mechanism joint
 below 5e-3 rad/s, no MuJoCo warning, every beam break open, and nothing of
-the robot touching anything but its wheels on `carpet_robot`; with a FUEL
+the robot touching anything but its wheels on `carpet_robot`; with a piece
 at each preload site of either example and the real scripted shooter
 (REQ-DEV-39), its flywheel at 4.3 V, launches nothing in 5 s with the
 feeder stopped, then all eight within 3 s with the feeder at 2.5, 4 and
 6 V, each along the exit's axis and touching no robot geom before the
-carpet; feeds a staggered single-layer hopper of six FUEL on the floor of
+carpet; feeds a staggered single-layer hopper of six pieces on the floor of
 either example to six launches at 2.5, 4 and 6 V (pinning the single-layer
 feed promise above); holds a piece arriving into a spinning feeder in the pocket for
 0.5 s at 2.5, 4, 6 and 12 V with the scripted shooter's exit blocked and
 launches it as soon as the exit clears; stops the swerve example from 4 m/s with each drive's torque
 capped for 8 m/s², and tilts it 15° nose down, with all eight preloads still in its
-hopper; and drives it under the 2026 field's
-TRENCH at 6 V, its back bumper beyond the arm within 3 s, touching no
-TRENCH geom.
+hopper; and drives it under the test arena's overhead clearance bar at 6 V, its
+back bumper beyond the bar within 3 s, touching no overhead geom.
 
 `testdata/mujoco_rig/` is the
 [MuJoCo rig example](../../../../examples/mujoco_rig/README.md)'s parameter
 file and model (`mujoco_rig_sync_test`; the example's `model_twin_test` holds
 its own copy to the same bytes). `rig_shot_test` (REQ-DEV-37, 39 to 41) is
-that example's shot without processes: the model on the 2026 field,
+that example's shot without processes: the model on the test arena,
 sleeping on as the example's config has it, assembled as the MuJoCo gateway assembles it (`MujocoGatewayExtension`) at
 the example's start pose and given its nodes' commands (disabled, then
 TELEOP, the flywheel at 43 rps from 2 s, the feeder at 30 rps from 4 s), launches all

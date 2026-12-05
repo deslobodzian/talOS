@@ -432,7 +432,6 @@ _PRIVILEGED_FRAMEWORK_LIBRARIES = (
     "talOS/simulation/mujoco:plant",
     "talOS/simulation/mujoco:scripted_shooter",
     "talOS/simulation/mujoco/arena:rules",
-    "talOS/simulation/mujoco/fields/rebuilt_2026:rules",
 )
 FORBIDDEN_NODE_DEPS = (
     "talOS/rtms/...",

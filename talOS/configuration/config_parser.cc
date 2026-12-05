@@ -394,13 +394,6 @@ void RequireStudioDashboard(const std::string& where, const std::string& path) {
   RequireRegularFile(where + ": [studio] dashboard", path);
 }
 
-const SimulationMujocoField* FindSimulationField(std::string_view name) {
-  for (const SimulationMujocoField& field : kSimulationMujocoFields) {
-    if (field.name == name) return &field;
-  }
-  return nullptr;
-}
-
 constexpr std::array<std::string_view, 3> kStartPoseKeys = {"x_m", "y_m",
                                                             "yaw_rad"};
 
@@ -437,29 +430,6 @@ bool CheckSimulationStartPose(const toml::table& document,
     }
   }
   return true;
-}
-
-// The effective [simulation.start_pose] of `tbl` (checked) against its
-// effective [simulation.mujoco] field: with a known field, (x_m, y_m) lies
-// on its floor, edges included. `where` names the file that set the pose.
-void CheckStartPoseOnField(const toml::table& tbl, const std::string& where) {
-  const auto* pose = tbl["simulation"]["start_pose"].as_table();
-  const auto name = tbl["simulation"]["mujoco"]["field"].value<std::string>();
-  if (pose == nullptr || !name) return;
-  const SimulationMujocoField* field = FindSimulationField(*name);
-  if (field == nullptr) return;  // CheckSimulationMujoco refuses it
-  const auto check = [&](const char* key, double extent_m) {
-    const double value = (*pose)[key].value<double>().value_or(0.0);
-    if (!(value >= 0.0 && value <= extent_m)) {
-      std::ostringstream message;
-      message << where << ": [simulation.start_pose] " << key << " = " << value
-              << " is off field '" << field->name << "', whose floor spans "
-              << key << " 0 to " << extent_m;
-      throw std::invalid_argument(message.str());
-    }
-  };
-  check("x_m", field->length_m);
-  check("y_m", field->width_m);
 }
 
 constexpr std::array<std::string_view, 2> kFieldKeys = {"length_m", "width_m"};
@@ -518,42 +488,48 @@ void CheckStartPoseOnFloor(const toml::table& tbl, const std::string& where) {
 }
 
 // [simulation.mujoco] as set in `where` (the file that sets it, or "config"
-// for a parsed table): refuses an unknown key, a robot_model or
-// robot_model_files entry that is not a non-empty string (or has a NUL byte),
-// a robot_model_files that is not an array, a field that is not a string or
-// names no known field model, a seed that is not a non-negative integer,
-// a sleeping that is not a boolean, and, when `check_relative` (paths as
-// written before rebasing), an absolute path or `..` parent traversal.
+// for a parsed table): refuses an unknown key, a robot_model,
+// robot_model_files, or field_model_files entry that is not a non-empty string
+// (or has a NUL byte), a robot_model_files or field_model_files that is not an
+// array, a field_model that is not a string (or, when non-empty, has a NUL
+// byte), a seed that is not a non-negative integer, a sleeping that is not a
+// boolean, and, when `check_relative` (paths as written before rebasing), an
+// absolute path or `..` parent traversal.
 void CheckSimulationMujoco(const toml::table& mujoco, const std::string& where,
                            bool check_relative) {
   const std::string table = where + ": [simulation.mujoco] ";
   for (auto&& [k, v] : mujoco) {
     if (k.str() != "robot_model" && k.str() != "robot_model_files" &&
-        k.str() != "field" && k.str() != "seed" && k.str() != "sleeping") {
+        k.str() != "field_model" && k.str() != "field_model_files" &&
+        k.str() != "seed" && k.str() != "sleeping") {
       throw std::invalid_argument(table + "unknown key '" +
                                   std::string(k.str()) + "'");
     }
   }
+  const auto check_rel_path = [&](const std::string& path,
+                                  const std::string& key) {
+    CheckNoNulByte(path, table + key);
+    if (check_relative) {
+      const std::filesystem::path fs_path{path};
+      if (fs_path.is_absolute()) {
+        throw std::invalid_argument(
+            table + key + " must be relative to the file that sets it, not '" +
+            path + "'");
+      }
+      if (HasParentTraversal(fs_path)) {
+        throw std::invalid_argument(table + key +
+                                    " must not contain '..' path traversal: '" +
+                                    path + "'");
+      }
+    }
+  };
   const auto check_path = [&](const toml::node& node, const std::string& key) {
     const auto path = node.value_exact<std::string>();
     if (!path || path->empty()) {
       throw std::invalid_argument(table + key +
                                   " must be a non-empty string path");
     }
-    CheckNoNulByte(*path, table + key);
-    if (check_relative) {
-      const std::filesystem::path fs_path{*path};
-      if (fs_path.is_absolute()) {
-        throw std::invalid_argument(
-            table + key + " must be relative to the file that sets it, not '" +
-            *path + "'");
-      }
-      if (HasParentTraversal(fs_path)) {
-        throw std::invalid_argument(table + key +
-                                    " must not contain '..' path traversal: '" +
-                                    *path + "'");
-      }
-    }
+    check_rel_path(*path, key);
   };
   if (const auto* model = mujoco.get("robot_model")) {
     check_path(*model, "robot_model");
@@ -569,18 +545,24 @@ void CheckSimulationMujoco(const toml::table& mujoco, const std::string& where,
                  "robot_model_files[" + std::to_string(i) + "]");
     }
   }
-  if (const auto* field = mujoco.get("field")) {
+  if (const auto* field = mujoco.get("field_model")) {
     const auto value = field->value_exact<std::string>();
-    if (!value) throw std::invalid_argument(table + "field must be a string");
-    const std::string& name = *value;
-    if (!name.empty() && FindSimulationField(name) == nullptr) {
-      std::string known;
-      for (const auto& known_field : kSimulationMujocoFields) {
-        known += (known.empty() ? "" : ", ") + std::string(known_field.name);
-      }
-      throw std::invalid_argument(table + "field '" + name +
-                                  "' names no field model (known: " + known +
-                                  ")");
+    if (!value) {
+      throw std::invalid_argument(table + "field_model must be a string path");
+    }
+    if (!value->empty()) {
+      check_rel_path(*value, "field_model");
+    }
+  }
+  if (const auto* files = mujoco.get("field_model_files")) {
+    const auto* array = files->as_array();
+    if (array == nullptr) {
+      throw std::invalid_argument(
+          table + "field_model_files must be an array of string paths");
+    }
+    for (std::size_t i = 0; i < array->size(); ++i) {
+      check_path(*array->get(i),
+                 "field_model_files[" + std::to_string(i) + "]");
     }
   }
   if (const auto* seed = mujoco.get("seed")) {
@@ -596,19 +578,22 @@ void CheckSimulationMujoco(const toml::table& mujoco, const std::string& where,
   }
 }
 
-// The files that set [simulation.mujoco] and its model (robot_model with its
-// robot_model_files), for the checks that run once the include is merged
+// The files that set [simulation.mujoco], its robot model (robot_model with its
+// robot_model_files), and its field model (field_model with its
+// field_model_files), for the checks that run once the include is merged
 // (empty: not set).
 struct MujocoSources {
   std::string table;
   std::string robot_model;
+  std::string field_model;
 };
 
 // Checks `document`'s [simulation.mujoco] (read from `file`) and rewrites its
 // paths against `file`'s directory; records in `sources` what `file` sets.
-// The file that sets robot_model sets the whole model, so robot_model_files
-// without robot_model is refused (an include's list would otherwise travel
-// with another file's model).
+// The file that sets robot_model (or a non-empty field_model) sets the whole
+// model, so robot_model_files / field_model_files without it in the same file
+// is refused (an include's list would otherwise travel with another file's
+// model).
 void RebaseSimulationMujoco(toml::table& document, const std::string& file,
                             MujocoSources& sources) {
   namespace fs = std::filesystem;
@@ -632,6 +617,14 @@ void RebaseSimulationMujoco(toml::table& document, const std::string& file,
         ": [simulation.mujoco] robot_model_files needs robot_model in the "
         "same file");
   }
+  const auto field_model = (*mujoco)["field_model"].value_exact<std::string>();
+  if (mujoco->contains("field_model_files") &&
+      (!field_model || field_model->empty())) {
+    throw std::invalid_argument(
+        file +
+        ": [simulation.mujoco] field_model_files needs a non-empty "
+        "field_model in the same file");
+  }
   sources.table = file;
   if (const auto model = (*mujoco)["robot_model"].value_exact<std::string>()) {
     mujoco->insert_or_assign("robot_model", rebase(*model));
@@ -645,10 +638,23 @@ void RebaseSimulationMujoco(toml::table& document, const std::string& file,
     }
     mujoco->insert_or_assign("robot_model_files", std::move(rebased));
   }
+  if (field_model) {
+    sources.field_model = file;
+    if (!field_model->empty()) {
+      mujoco->insert_or_assign("field_model", rebase(*field_model));
+    }
+  }
+  if (const auto* files = (*mujoco)["field_model_files"].as_array()) {
+    toml::array rebased;
+    for (auto&& entry : *files) {
+      rebased.push_back(rebase(entry.value_exact<std::string>().value_or("")));
+    }
+    mujoco->insert_or_assign("field_model_files", std::move(rebased));
+  }
 }
 
 // The effective [simulation.mujoco] of the merged `tbl` (already rebased):
-// robot_model is required, and `data` sees the model and every listed file
+// robot_model is required, and `data` sees the models and every listed file
 // with its label (the file that set it and the key), so a build tool lists
 // each (resolve.cc) before its absence is an error.
 void RequireSimulationMujoco(const toml::table& tbl,
@@ -675,6 +681,24 @@ void RequireSimulationMujoco(const toml::table& tbl,
           files->get(i)->value_exact<std::string>().value_or("");
       data(path, label);
       RequireRegularFile(label, path);
+    }
+  }
+  if (const auto field = (*mujoco)["field_model"].value_exact<std::string>();
+      field && !field->empty()) {
+    const std::string field_label =
+        sources.field_model + ": [simulation.mujoco] field_model";
+    data(*field, field_label);
+    RequireRegularFile(field_label, *field);
+    if (const auto* files = (*mujoco)["field_model_files"].as_array()) {
+      for (std::size_t i = 0; i < files->size(); ++i) {
+        const std::string label = sources.field_model +
+                                  ": [simulation.mujoco] field_model_files[" +
+                                  std::to_string(i) + "]";
+        const std::string path =
+            files->get(i)->value_exact<std::string>().value_or("");
+        data(path, label);
+        RequireRegularFile(label, path);
+      }
     }
   }
 }
@@ -2506,7 +2530,6 @@ RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
     // ResolveRobotConfig has checked a file's pose, naming the file; a
     // parsed table's is checked here.
     if (CheckSimulationStartPose(root, "config")) {
-      CheckStartPoseOnField(root, "config");
       CheckStartPoseOnFloor(root, "config");
       const auto& pose = *(*sim)["start_pose"].as_table();
       s.start_pose = SimulationStartPose{
@@ -2530,7 +2553,12 @@ RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
       }
       SimulationMujocoConfig m{
           .robot_model = Read<std::string>(*mujoco, "robot_model", ""),
-          .field = Read<std::string>(*mujoco, "field", "")};
+          .field_model = Read<std::string>(*mujoco, "field_model", "")};
+      if (mujoco->contains("field_model_files") && m.field_model.empty()) {
+        throw std::invalid_argument(
+            "config: [simulation.mujoco] field_model_files needs a non-empty "
+            "field_model");
+      }
       // CheckSimulationMujoco has refused a seed that is not a non-negative
       // integer.
       if (const auto seed = (*mujoco)["seed"].value_exact<std::int64_t>()) {
@@ -2546,6 +2574,20 @@ RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
           RequireRegularFile("config: [simulation.mujoco] robot_model_files[" +
                                  std::to_string(i) + "]",
                              m.robot_model_files.back());
+        }
+      }
+      if (!m.field_model.empty()) {
+        RequireRegularFile("config: [simulation.mujoco] field_model",
+                           m.field_model);
+        if (const auto* files = (*mujoco)["field_model_files"].as_array()) {
+          for (std::size_t i = 0; i < files->size(); ++i) {
+            m.field_model_files.push_back(
+                files->get(i)->value_exact<std::string>().value_or(""));
+            RequireRegularFile(
+                "config: [simulation.mujoco] field_model_files[" +
+                    std::to_string(i) + "]",
+                m.field_model_files.back());
+          }
         }
       }
       s.mujoco = std::move(m);
@@ -2715,6 +2757,13 @@ toml::table ResolveRobotConfig(const std::string& path,
       // This file's model replaces the include's whole model, its files too.
       base_model->erase("robot_model_files");
     }
+    if (mujoco_sources.field_model.empty()) {
+      mujoco_sources.field_model = base_mujoco.field_model;
+    } else if (auto* base_model = base["simulation"]["mujoco"].as_table()) {
+      // This file's field_model (even "") replaces the include's field model
+      // and its files.
+      base_model->erase("field_model_files");
+    }
     std::map<std::string, TrajectorySources> base_sources;
     RebaseSubsystemTablesTrajectories(base, inc_file, base_sources);
     for (auto& [subsystem, entries] : table_sources) {
@@ -2796,7 +2845,6 @@ toml::table ResolveRobotConfig(const std::string& path,
   }
   RequireSimulationMujoco(tbl, mujoco_sources, data);
   if (!start_pose_source.empty()) {
-    CheckStartPoseOnField(tbl, start_pose_source);
     CheckStartPoseOnFloor(tbl, start_pose_source);
   }
   if (auto* subs = tbl["subsystems"].as_table()) {

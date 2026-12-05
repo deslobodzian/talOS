@@ -1,4 +1,4 @@
-# Simulation only: the rig on the 2026 field under the MuJoCo gateway
+# Simulation only: the rig on the test arena under the arena MuJoCo gateway
 # (examples/mujoco_rig/README.md). robot.toml never reads this file, so
 # nothing here reaches the robot.
 include = "robot.toml"
@@ -6,26 +6,24 @@ include = "robot.toml"
 [robot]
 # The launcher and hardware_node refuse this config without --sim.
 simulation_only = true
-# The program that stands in for the RoboRIO: the MuJoCo gateway, on the
+# The program that stands in for the RoboRIO: the arena MuJoCo gateway, on the
 # world [simulation.mujoco] below names.
-sim_gateway = "//talOS/simulation/mujoco:sim_gateway"
+sim_gateway = "//talOS/simulation/mujoco/arena:sim_gateway"
 
-# The rig's place on the field, where the shot scores (README.md "The
-# shot"): 3.0 m from the blue HUB, its shooter toward it.
+# The rig's place on the arena, where the shot scores (README.md "The shot"):
+# 3.0 m from the blue target bin, its shooter toward it.
 [simulation.start_pose]
 x_m = 1.907
 y_m = 5.302
 yaw_rad = 2.705
 
-# The MuJoCo world: the rig's model on the 2026 field, whose game referees
-# the match and puts the eight preloads in the hopper.
+# The MuJoCo world: the rig's model on the test arena, whose rules referee
+# the match and place the eight preloads in the hopper.
 [simulation.mujoco]
 robot_model = "mujoco/robot.xml"
-field = "rebuilt_2026"
-# Seed 1 draws red inactive first at TELEOP's 0-0 tie, so the blue HUB
-# counts through SHIFT 1 as well as TRANSITION.
+field_model = "mujoco/field.xml"
 seed = 1
-# Resting FUEL sleeps, so the gateway holds real time on a slow host (the
+# Resting pieces sleep, so the gateway holds real time on a slow host (the
 # MuJoCo README's "When the host cannot hold real time").
 sleeping = true
 
@@ -43,7 +41,7 @@ slot0 = { p = 1.0, i = 0.0, d = 0.0, s = 0.0, v = 0.12, a = 0.0, g = 0.0 }
 [subsystems.flywheel.digital_inputs.shooter_beam]
 sim_sensor = "shooter_beam"
 
-# feeder: holding joystick button 4 runs it, rolling the next FUEL under its
+# feeder: holding joystick button 4 runs it, rolling the next piece under its
 # roller into the pocket the flywheel shoots from.
 [[subsystems.feeder.teleop.bindings]]
 button = 4

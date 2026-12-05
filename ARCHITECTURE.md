@@ -114,7 +114,7 @@ Allowed dependencies:
   `//talOS/introspection:{registry,reporter,lock_file}`,
   `//talOS/launcher:launcher_lib`, `//talOS/simulation:{schedules,gateway_main}`,
   `//talOS/simulation/mujoco:{gateway_extension,plant,scripted_shooter}`,
-  `//talOS/simulation/mujoco/fields/rebuilt_2026:rules`) are non-public in Bazel
+  `//talOS/simulation/mujoco/arena:rules`) are non-public in Bazel
   (the five MuJoCo gateway plugin targets
   `//talOS/simulation/mujoco:{world_rules,game,no_game_rules,gateway_runner}`
   and testonly `//talOS/simulation/mujoco:plant_testing` may be public for

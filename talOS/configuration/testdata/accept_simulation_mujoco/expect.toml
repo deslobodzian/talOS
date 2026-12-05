@@ -1,7 +1,7 @@
 # [simulation.mujoco] paths resolve against the file that sets them (here the
-# include), and the model and each listed file are dependencies of the
-# config, so the bundle and talos_sim carry them; robot.toml overrides only
-# `field` and `seed`.
+# include for robot_model and robot.toml for field_model), and the models and
+# each listed file are dependencies of the config, so the bundle and talos_sim
+# carry them; robot.toml overrides `field_model` and `seed`.
 accept = true
 nodes = ["//a:node"]
 files = [
@@ -10,4 +10,6 @@ files = [
     "base/mujoco/meshes/b.stl",
     "base/mujoco/robot.xml",
     "base/robot.toml",
+    "field/arena.xml",
+    "field/asset.stl",
 ]

@@ -70,7 +70,6 @@ int RunMujocoGateway(int argc, char** argv, std::string_view target,
         std::string(default_field_rlocation),
     };
     MujocoGatewayExtension extension{{
-        .field = RunfilesFieldResolver(argv0),
         .default_field =
             default_field_spec.rlocation.empty()
                 ? std::function<std::string()>{}

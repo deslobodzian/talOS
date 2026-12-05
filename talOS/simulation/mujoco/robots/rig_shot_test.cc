@@ -1,6 +1,6 @@
 // The MuJoCo rig example's shot (examples/mujoco_rig) without processes:
 // its model (testdata/mujoco_rig, the example's own, which the example's
-// model_twin_test holds byte for byte equal) on the 2026 field, assembled as
+// model_twin_test holds byte for byte equal) on the test arena, assembled as
 // the MuJoCo gateway assembles it (MujocoGatewayExtension) and ticked as
 // RunSimGateway ticks it, at the example's start pose, with the commands the
 // example's nodes send for its joystick schedule: disabled, then TELEOP; the
@@ -36,6 +36,7 @@
 #include "talOS/hardware/gateway.h"
 #include "talOS/hardware/messages.h"
 #include "talOS/hardware/sim_physics.h"
+#include "talOS/simulation/mujoco/arena/rules.h"
 #include "talOS/simulation/mujoco/gateway_extension.h"
 #include "talOS/simulation/mujoco/plant.h"
 
@@ -72,8 +73,8 @@ std::string Runfile(const char* env) {
 }
 
 // The example's simulated config as the gateway reads it: the two motors
-// with robot_sim.toml's simulated gains, the field and its seed.
-config::RobotConfig RigConfig(const std::string& field) {
+// with robot_sim.toml's simulated gains, the arena field model and its seed.
+config::RobotConfig RigConfig() {
   const std::filesystem::path dir =
       std::filesystem::path(::testing::TempDir()) / "rig_shot";
   std::filesystem::create_directories(dir);
@@ -81,6 +82,8 @@ config::RobotConfig RigConfig(const std::string& field) {
   // checkout (CI, prepush) a second case could not overwrite the first's.
   std::filesystem::remove(dir / "robot.xml");
   std::filesystem::copy_file(Runfile("RIG_XML"), dir / "robot.xml");
+  std::filesystem::remove(dir / "field.xml");
+  std::filesystem::copy_file(Runfile("FIELD_XML"), dir / "field.xml");
   std::ofstream(dir / "robot.toml")
       << "[robot]\nname = \"rig_shot\"\nperiod_us = 5000\n"
          "command_timeout_us = 100000\n\n"
@@ -90,8 +93,8 @@ config::RobotConfig RigConfig(const std::string& field) {
          "[subsystems.feeder.motors.feeder_motor]\ncan_id = 2\n"
          "supply_limit_a = 40.0\nstator_limit_a = 80.0\n"
          "slot0 = { v = 0.12 }\n\n"
-         "[simulation.mujoco]\nrobot_model = \"robot.xml\"\nfield = \""
-      << field << "\"\nseed = 1\nsleeping = true\n";
+         "[simulation.mujoco]\nrobot_model = \"robot.xml\"\n"
+         "field_model = \"field.xml\"\nseed = 1\nsleeping = true\n";
   return config::ParseRobotConfig((dir / "robot.toml").string());
 }
 
@@ -100,13 +103,12 @@ config::RobotConfig RigConfig(const std::string& field) {
 // tick, Stamp, AfterTick.
 struct Rig {
   explicit Rig(const config::RobotConfig& config)
-      : extension(
-            {.field = [](std::string_view) { return Runfile("FIELD_XML"); },
-             .wall_clock_ns = [] { return int64_t{0}; },
-             .log = &log,
-             .summary = &log,
-             // Two rigs in one process: one writer per topic.
-             .tests_only_skip_writes = true}) {
+      : extension({.make_rules = &MakeArenaRules,
+                   .wall_clock_ns = [] { return int64_t{0}; },
+                   .log = &log,
+                   .summary = &log,
+                   // Two rigs in one process: one writer per topic.
+                   .tests_only_skip_writes = true}) {
     hardware::Config hw = config.hardware;
     hw.commissioned = true;
     InstallMujocoProcessHandlers();
@@ -180,11 +182,11 @@ struct Rig {
 }
 
 // REQ-DEV-37, REQ-DEV-39, REQ-DEV-40, REQ-DEV-41: the rig's generated model
-// on the 2026 field launches all eight preloads the game placed in its
-// chute, and at least seven score in the blue HUB in TELEOP; two runs give
-// the same /sim/state/match every tick.
+// on the test arena launches all eight preloads ArenaRules placed in its
+// chute, and at least seven score in the blue target bin in TELEOP; two runs
+// give the same /sim/state/match every tick.
 TEST(RigShot, ScoresItsPreloadsTheSameEveryRun) {
-  const config::RobotConfig config = RigConfig("rebuilt_2026");
+  const config::RobotConfig config = RigConfig();
   Rig first(config);
   Rig second(config);
   ::sim::MatchState last{};
@@ -196,7 +198,7 @@ TEST(RigShot, ScoresItsPreloadsTheSameEveryRun) {
   EXPECT_EQ(last.period(), ::sim::MatchPeriod::Teleop);
   EXPECT_EQ(last.shots_count(), kPreloads);
   EXPECT_GE(last.blue_points_count(), kPreloads - 1)
-      << "scored " << last.blue_scored_count() << " of " << last.shots_count()
+      << "points " << last.blue_points_count() << " of " << last.shots_count()
       << " launched";
 }
 
@@ -207,9 +209,9 @@ TEST(RigShot, ScoresItsPreloadsTheSameEveryRun) {
 // flywheel.efficiency and radius_m, by hand), and then flies as a body under
 // gravity alone: the world's air is still (density, viscosity and wind 0),
 // its gravity is 9.81 m/s² down, and for kWatchS (well before it reaches the
-// HUB, about 0.9 s out, where the referee may move it) it touches nothing and
-// its centre after n steps of h is, as the integrator steps a free body
-// (velocity first, then position from it), p0 + v0 · n·h + g · h² ·
+// target bin, about 0.9 s out, where the referee may move it) it touches
+// nothing and its centre after n steps of h is, as the integrator steps a free
+// body (velocity first, then position from it), p0 + v0 · n·h + g · h² ·
 // n(n+1)/2, within kFlightToleranceM (measured: 6e-14 m). A 3 % error in
 // gravity moves the centre 37 mm by 0.5 s, and one in the launch speed
 // 0.1 m. Measured: the first launch
@@ -222,7 +224,7 @@ TEST(RigShot, LaunchesAtTheShootersSpeedAndFliesUnderGravityAlone) {
   constexpr double kFlightToleranceM = 1e-3;
   constexpr double kWatchS = 0.5;
   constexpr unsigned kChecked = 3;
-  const config::RobotConfig config = RigConfig("rebuilt_2026");
+  const config::RobotConfig config = RigConfig();
   Rig rig(config);
   const mjModel* m = rig.extension.plant()->model();
   const mjData* d = rig.extension.plant()->data();

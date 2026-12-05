@@ -1,6 +1,8 @@
 [simulation.mujoco]
 robot_model = "mujoco/old.xml"
 robot_model_files = ["mujoco/old.stl"]
+field_model = "mujoco/old_field.xml"
+field_model_files = ["mujoco/old_field.stl"]
 
 [[subsystems]]
 name = "a"

@@ -12,7 +12,7 @@ root = "welded"
 mass_kg = 40.0
 
 [game_piece]
-radius_m = 0.07506  # the 2026 FUEL
+radius_m = 0.075  # spherical game piece radius (metres)
 
 # A 27.5 in square frame, as shooter_rig's.
 [frame]
@@ -36,7 +36,7 @@ rotor_inertia_kg_m2 = 1.0e-4
 gear = 1.0
 rotor_inertia_kg_m2 = 1.0e-4
 
-# shooter_rig's hopper: three FUEL abreast in the pocket behind the feeder.
+# shooter_rig's hopper: three pieces abreast in the pocket behind the feeder.
 [hopper]
 width_m = 0.56
 floor_front_m = 0.20
@@ -67,22 +67,22 @@ exit_elevation_deg = 60.0
 exit_offset_m = 0.15
 efficiency = 0.5
 
-# Across the hopper where a FUEL waits against the feeder, at its centre.
+# Across the hopper where a piece waits against the feeder, at its centre.
 [[beam_breaks]]
 name = "feeder_beam"
 position_m = [-0.06, -0.27, 0.195]
 direction = [0.0, 1.0, 0.0]
 cutoff_m = 0.54
 
-# Across the hopper under the feeder's roller, at a FUEL centre's height:
-# closed while a FUEL rolls under the roller into the pocket.
+# Across the hopper under the feeder's roller, at a piece centre's height:
+# closed while a piece rolls under the roller into the pocket.
 [[beam_breaks]]
 name = "shooter_beam"
 position_m = [-0.12, -0.27, 0.1796]
 direction = [0.0, 1.0, 0.0]
 cutoff_m = 0.54
 
-# shooter_rig's eight FUEL: two rows of three on the floor in front of the
+# shooter_rig's eight pieces: two rows of three on the floor in front of the
 # feeder, two more resting on them, each 5 mm or more clear of what it meets.
 [preload]
 positions_m = [

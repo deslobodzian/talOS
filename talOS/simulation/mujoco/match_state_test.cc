@@ -1,10 +1,11 @@
 // Integration tier (fork/exec, loopback UDP, shared memory, the live
-// registry), REQ-DEV-40: the MuJoCo gateway on the 2026 field referees the
-// match its mode schedule plays. /sim/state/match reports the periods in order
-// and a countdown, the Driver Station packets carry the match time and game
-// message, and the live registry row declares what --describe declares, as
-// the launcher's live-endpoint check requires. REQ-DEV-43: the same run
-// publishes /sim/telemetry/pieces, the field's 504 FUEL every 50 ms.
+// registry), REQ-DEV-40: the MuJoCo gateway (//talOS/simulation/mujoco/arena:
+// sim_gateway) referees the match its mode schedule plays on the test arena.
+// /sim/state/match reports the periods in order and a countdown, the Driver
+// Station packets carry the match time and game message, and the live registry
+// row declares what --describe declares, as the launcher's live-endpoint check
+// requires. REQ-DEV-43: the same run publishes /sim/telemetry/pieces, the
+// arena's 16 pieces every 50 ms.
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -215,7 +216,7 @@ int RunDescribe(const std::string& binary, const std::string& out_path) {
   return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-// One run on the 2026 field. It starts with no schedule start; the first
+// One run on the test arena. It starts with no schedule start; the first
 // Driver Station packet received attaches the /sim/state/match and
 // /sim/telemetry/pieces subscribers, and the first drained /sim/state/match
 // tick sets the schedules' time zero 100 ms past that tick.
@@ -229,19 +230,22 @@ struct MatchRun {
   std::string log;
 };
 
-// The rover's config with `[simulation.mujoco] sleeping = true`, beside a
-// copy of its model, so resting FUEL sleeps and a tick costs what the awake
-// trees cost: the run then holds real time on a slow host (a sanitizer
-// build), as a user's config does (README.md "When the host cannot hold real
-// time"). Nothing judged here reads a FUEL's motion: the periods and their
-// countdown, the Driver Station packets against their tick's match, the
-// pieces message's count and cadence and the live row are the same asleep.
+// The rover's config with `[simulation.mujoco] sleeping = true`, beside copies
+// of its robot and field models, so resting pieces sleep and a tick costs what
+// the awake trees cost: the run then holds real time on a slow host (a
+// sanitizer build), as a user's config does (README.md "When the host cannot
+// hold real time"). Nothing judged here reads a piece's motion: the periods
+// and their countdown, the Driver Station packets against their tick's match,
+// the pieces message's count and cadence and the live row are the same asleep.
 std::string SleepingRoverConfig() {
   const std::filesystem::path source{Runfile("ROVER_CONFIG")};
   const std::filesystem::path dir{TempPath("rover")};
   std::filesystem::create_directories(dir);
   std::filesystem::copy_file(source.parent_path() / "rover.xml",
                              dir / "rover.xml",
+                             std::filesystem::copy_options::overwrite_existing);
+  std::filesystem::copy_file(source.parent_path() / "field.xml",
+                             dir / "field.xml",
                              std::filesystem::copy_options::overwrite_existing);
   const std::string toml = ReadFile(source.string());
   // [simulation.mujoco] is the file's last table; the key goes into it.
@@ -479,8 +483,9 @@ TEST_F(MujocoGatewayMatch, PublishesThePeriodsInOrderCountingDown) {
 
 // Every Driver Station packet carries the match of the tick it went out on
 // (the /sim/state/match message of the same node-clock time): its period's
-// time left and, in TELEOP, the alliance inactive first. The first TELEOP
-// packet, sent on the tick the mode changes, already carries TELEOP's.
+// time left and, in TELEOP, ArenaRules's deterministic seeded game message.
+// The first TELEOP packet, sent on the tick the mode changes, already carries
+// TELEOP's.
 TEST_F(MujocoGatewayMatch, DriverStationPacketsCarryTheirTicksMatch) {
   ASSERT_EQ(run_->status, 0) << run_->log;
   std::map<uint64_t, ::sim::MatchState> by_time;
@@ -489,19 +494,25 @@ TEST_F(MujocoGatewayMatch, DriverStationPacketsCarryTheirTicksMatch) {
   }
   bool first_teleop = true;
   int teleop = 0;
+  std::string teleop_message;
   for (const auto& packet : run_->packets) {
     const auto it = by_time.find(packet.sample_time_us * 1000);
     ASSERT_NE(it, by_time.end())
         << "no /sim/state/match at " << packet.sample_time_us << " us";
     const ::sim::MatchState& match = it->second;
-    // As the game converts it (fields/rebuilt_2026/rules.cc Fms).
+    // As ArenaRules converts it (arena/rules.cc Fms).
     EXPECT_EQ(packet.fms.match_time_s,
               static_cast<float>(
                   static_cast<double>(match.period_remaining_us()) / 1e6))
         << packet.sample_time_us << " us";
     const std::string message = packet.fms.game_specific_message;
     if (match.period() == ::sim::MatchPeriod::Teleop) {
-      EXPECT_EQ(message, match.blue_inactive_first() ? "B" : "R");
+      EXPECT_TRUE(message == "A" || message == "B") << message;
+      if (teleop_message.empty()) {
+        teleop_message = message;
+      } else {
+        EXPECT_EQ(message, teleop_message);
+      }
     } else {
       EXPECT_EQ(message, "");
     }
@@ -519,7 +530,7 @@ TEST_F(MujocoGatewayMatch, DriverStationPacketsCarryTheirTicksMatch) {
   EXPECT_GT(teleop, 0) << run_->log;
 }
 
-// REQ-DEV-43: /sim/telemetry/pieces carries the field's 504 FUEL on every
+// REQ-DEV-43: /sim/telemetry/pieces carries the arena's 16 pieces on every
 // 10th tick: each message is stamped with a tick's /sim/state/match time,
 // and nine ticks' matches lie between two messages (50 ms at 5 ms ticks;
 // the run's real-time jitter moves the stamps, not the count).
@@ -532,7 +543,7 @@ TEST_F(MujocoGatewayMatch, PublishesThePiecesEveryTenthTick) {
     ticks.push_back(match.sample_time_ns());
   int checked = 0;
   for (std::size_t i = 0; i < run_->pieces.size(); ++i) {
-    EXPECT_EQ(run_->pieces[i].pieces_count(), 504u) << "message " << i;
+    EXPECT_EQ(run_->pieces[i].pieces_count(), 16u) << "message " << i;
     if (i == 0) continue;
     const uint64_t from = run_->pieces[i - 1].sample_time_ns();
     const uint64_t to = run_->pieces[i].sample_time_ns();
