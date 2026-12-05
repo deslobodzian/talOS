@@ -62,7 +62,7 @@ usage: gcp-spot-run.sh --project ID --vm-name NAME --script FILE [options]
   --repo-dir DIR                Local git checkout to bundle (default: $PWD)
   --base-sha SHA                Base commit SHA to ensure present and export as BASE
   --cache-upload true|false     Upload local Bazel cache results (default: false)
-  --include-submodules          Also bundle initialized git submodules (e.g. 2026-robot's talos/)
+  --include-submodules          Also bundle initialized git submodules recursively (e.g. 2026-robot's talos/, vision/)
   --env KEY=VALUE               Export KEY=VALUE to the remote script (repeatable)
   --artifact-remote-dir DIR     Remote directory to tar & download on failure
   --artifact-local-dir DIR      Local directory to unpack downloaded artifacts into
@@ -185,17 +185,29 @@ REPO_PACK_MODE="$(pack_git_repo "$REPO_DIR" "$WORK_TMP/payload/repo" "$BASE_SHA"
 
 SUBMODULE_MANIFEST="$WORK_TMP/payload/submodules.txt"
 : > "$SUBMODULE_MANIFEST"
-if [ "$INCLUDE_SUBMODULES" = "true" ] && [ -f "$REPO_DIR/.gitmodules" ]; then
-  idx=0
-  while IFS= read -r sub_path; do
-    [ -n "$sub_path" ] || continue
-    if [ -d "$REPO_DIR/$sub_path/.git" ] || [ -f "$REPO_DIR/$sub_path/.git" ]; then
-      sub_sha="$(git -C "$REPO_DIR/$sub_path" rev-parse HEAD)"
-      sub_mode="$(pack_git_repo "$REPO_DIR/$sub_path" "$WORK_TMP/payload/sub_${idx}")"
-      printf '%s %s %s sub_%d\n' "$sub_path" "$sub_sha" "$sub_mode" "$idx" >> "$SUBMODULE_MANIFEST"
+idx=0
+pack_submodules() {
+  local base_dir="$1"
+  local rel_prefix="$2"
+  local entry sub_rel
+  [ -f "$base_dir/.gitmodules" ] || return 0
+  while IFS= read -r -d '' entry; do
+    sub_rel="${entry#*$'\n'}"
+    [ -n "$sub_rel" ] || continue
+    local full_rel="${rel_prefix:+${rel_prefix}/}${sub_rel}"
+    local sub_dir="$REPO_DIR/$full_rel"
+    if [ -d "$sub_dir/.git" ] || [ -f "$sub_dir/.git" ]; then
+      local sub_sha sub_mode
+      sub_sha="$(git -C "$sub_dir" rev-parse HEAD)"
+      sub_mode="$(pack_git_repo "$sub_dir" "$WORK_TMP/payload/sub_${idx}")"
+      printf '%s\0%s\0%s\0sub_%d\0' "$full_rel" "$sub_sha" "$sub_mode" "$idx" >> "$SUBMODULE_MANIFEST"
       idx=$((idx + 1))
+      pack_submodules "$sub_dir" "$full_rel"
     fi
-  done < <(git -C "$REPO_DIR" config --file .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}')
+  done < <(git -C "$base_dir" config --file .gitmodules --null --get-regexp '^submodule\..*\.path$' || true)
+}
+if [ "$INCLUDE_SUBMODULES" = "true" ]; then
+  pack_submodules "$REPO_DIR" ""
 fi
 
 cp "$JOB_SCRIPT" "$WORK_TMP/payload/job.sh"
@@ -343,7 +355,7 @@ EOF
 # Unpack exact git history into ~/work (supports both full bundles and shallow clones).
 unpack_git_repo() {
   local dst="$1" sha="$2" mode="$3" prefix="$4"
-  git init -q "$dst"
+  git init -q -- "$dst"
   if [ "$mode" = "bundle" ]; then
     git -C "$dst" fetch -q "${prefix}.bundle" HEAD
     if git -C "$dst" ls-remote "${prefix}.bundle" 'refs/talos-ci/*' | grep -q .; then
@@ -359,9 +371,12 @@ unpack_git_repo() {
 unpack_git_repo ~/work "$HEAD_SHA" "$REPO_PACK_MODE" ~/ci-payload/repo
 cd ~/work
 if [ -s ~/ci-payload/submodules.txt ]; then
-  while read -r sub_path sub_sha sub_mode sub_name; do
+  while IFS= read -r -d '' sub_path \
+     && IFS= read -r -d '' sub_sha \
+     && IFS= read -r -d '' sub_mode \
+     && IFS= read -r -d '' sub_name; do
     [ -n "$sub_path" ] || continue
-    rm -rf "$sub_path"
+    rm -rf -- "$sub_path"
     unpack_git_repo "$sub_path" "$sub_sha" "$sub_mode" "$HOME/ci-payload/$sub_name"
   done < ~/ci-payload/submodules.txt
 fi
