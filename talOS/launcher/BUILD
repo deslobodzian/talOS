@@ -1506,7 +1506,14 @@ cc_test(
     srcs = ["launcher_adversarial_process_test.cc"],
     data = [":launcher"],
     env = {"TALOS_LAUNCHER": "$(rlocationpath :launcher)"},
-    tags = ["integration"],
+    # Every case spawns real processes, and each spawn is two fork()s; see
+    # launcher_test. SpawnGuardianClosesInheritedFdsBeforeReturn alone took
+    # 51.8 s of this small (60 s) test under macOS TSan on a hosted runner
+    # (TODO.md CI-13). The Linux sanitizer legs still run this test.
+    tags = [
+        "integration",
+        "no_macos_sanitizer",
+    ],
     deps = [
         ":describe_graph",
         ":launcher_adversarial_test_support",

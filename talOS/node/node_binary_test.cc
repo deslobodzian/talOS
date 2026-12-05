@@ -1418,6 +1418,9 @@ TEST(Binary, LiveRegistryRowCarriesUntargetedOutputsIffAllowed) {
     SCOPED_TRACE(opt_out ? "with AllowUntargetedOutputs"
                          : "without AllowUntargetedOutputs");
     std::optional<std::uint32_t> observed_flags;
+    // The Reporter publishes the row's endpoints from its own thread once it
+    // sees the loop running, so the first ticks may precede them: tick until
+    // the row carries the request. --duration-s only bounds a hang.
     const CapturedRun run = RunInProcess(
         "--sim --duration-s 5 --log '" + log + "' " + ConfigFlag(),
         [opt_out, &observed_flags,
@@ -1428,7 +1431,9 @@ TEST(Binary, LiveRegistryRowCarriesUntargetedOutputsIffAllowed) {
           detail::NodeAccess::set_update(
               node, [&observed_flags, &read_live_request_flags] {
                 observed_flags = read_live_request_flags();
-                process::stop_requested.store(true);
+                if (observed_flags.has_value()) {
+                  process::stop_requested.store(true);
+                }
               });
           return std::make_shared<int>(0);
         });
@@ -1644,9 +1649,12 @@ TEST(Binary, OperatorArmingFlagsInDescribeRegistryAndLiveEnforcement) {
       SCOPED_TRACE(explicit_ds ? "explicit armed operator"
                                : "internal-DS coordinator");
       std::vector<introspect::naming::SourceShape> observed;
+      // Tick until the Reporter's thread has published the row's endpoints
+      // (it does so after the loop starts, unordered with the first tick);
+      // --duration-s only bounds a hang.
       const CapturedRun run = RunInProcess(
           "--sim --duration-s 5 --log '" + log + "' " + ConfigFlag(),
-          [explicit_ds, &observed,
+          [explicit_ds, &observed, &find_source,
            &read_live_sources](Node& node) -> detail::Instance {
             detail::NodeAccess::add_internal_driver_station_subscription(
                 node, introspect::naming::kDriverStationTopic, sizeof(Count),
@@ -1659,9 +1667,15 @@ TEST(Binary, OperatorArmingFlagsInDescribeRegistryAndLiveEnforcement) {
                 kMessageAlignment, schema::Of<Count>(),
                 /*operator_arming=*/explicit_ds);
             detail::NodeAccess::set_update(
-                node, [&observed, &read_live_sources] {
+                node, [&observed, &find_source, &read_live_sources] {
                   observed = read_live_sources();
-                  process::stop_requested.store(true);
+                  if (find_source(observed,
+                                  introspect::naming::kDriverStationTopic) !=
+                          nullptr &&
+                      find_source(observed, "/mechanism/target/teleop") !=
+                          nullptr) {
+                    process::stop_requested.store(true);
+                  }
                 });
             return std::make_shared<int>(0);
           });
