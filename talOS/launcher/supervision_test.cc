@@ -6035,9 +6035,44 @@ TEST(Supervision, RepeatedlyHangingStudioBridgeExhaustsRestartsAndIsLeft) {
   const uint64_t session = options.session_id;
   testing::SupervisionPasses passes;
   bool left = false;
+  std::string failure_detail;
   std::jthread driver{[&](const std::stop_token& stop) {
     const testing::SteppedClock::ReleaseOnExit release{clock};
     SupervisionTime now = start;
+    const auto describe_state = [&](std::string_view stage, std::size_t run,
+                                    int64_t retry_at) {
+      std::ostringstream out;
+      out << "stage=" << stage << " run=" << run << " now_ms="
+          << std::chrono::duration_cast<std::chrono::milliseconds>(now - start)
+                 .count()
+          << " passes=" << passes.Started() << " retry_at=" << retry_at
+          << " bridge_runs=[";
+      const auto lines = ReadLines(bridge_runs);
+      for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (i > 0) out << ',';
+        out << lines[i];
+      }
+      out << "] registry=[";
+      if (const auto reader = introspect::RegistryReader::open()) {
+        bool first = true;
+        for (const auto& row : reader->nodes()) {
+          if (row.session_id != session) continue;
+          if (!first) out << "; ";
+          first = false;
+          out << row.name << "(pid=" << row.pid
+              << ",dispatch=" << row.dispatch_count
+              << ",hb=" << row.heartbeat_monotonic_ns << ",flags=" << row.flags
+              << ",alive=" << row.alive << ")";
+        }
+      } else {
+        out << "unopened";
+      }
+      const std::string manifest = ReadFile(live);
+      out << "] manifest_runs="
+          << ManifestRuns(manifest, "studio_bridge").size()
+          << " manifest_entry=" << ManifestEntry(manifest, "studio_bridge");
+      return out.str();
+    };
     const auto run_stalled = [&](std::size_t count, int64_t& retry_at) {
       const std::string manifest = ReadFile(live);
       retry_at = EntryInteger(ManifestEntry(manifest, "studio_bridge"),
@@ -6058,6 +6093,7 @@ TEST(Supervision, RepeatedlyHangingStudioBridgeExhaustsRestartsAndIsLeft) {
       return Registered("hardware_node", session) &&
              Registered("alpha", session) && Registered("beta", session);
     });
+    if (!nodes_up) failure_detail = describe_state("nodes_up", 0, 0);
     for (std::size_t run = 1; nodes_up && run <= 3; ++run) {
       if (!WaitFor(stop, [&] {
             const auto lines = ReadLines(bridge_runs);
@@ -6065,23 +6101,33 @@ TEST(Supervision, RepeatedlyHangingStudioBridgeExhaustsRestartsAndIsLeft) {
             return RegisteredPid("studio_bridge", session,
                                  ParsePidLine(lines[run - 1]));
           })) {
+        failure_detail = describe_state("run_registered", run, 0);
         break;
       }
       // Let one pass observe the registered bridge row at `now`.
-      if (!observe_pass()) break;
-      if (!AdvanceClockWithHealthyNodes(stop, clock, passes, session, now,
-                                        now + 1000ms))
+      if (!observe_pass()) {
+        failure_detail = describe_state("observe_pass", run, 0);
         break;
+      }
+      if (!AdvanceClockWithHealthyNodes(stop, clock, passes, session, now,
+                                        now + 1000ms)) {
+        failure_detail = describe_state("advance_stall", run, 0);
+        break;
+      }
       int64_t retry_at = 0;
       if (run <= 2) {
         if (!WaitFor(stop, [&] {
               return run_stalled(run, retry_at) && retry_at > 0;
-            }))
+            })) {
+          failure_detail = describe_state("run_stalled", run, retry_at);
           break;
+        }
         if (!AdvanceClockWithHealthyNodes(
                 stop, clock, passes, session, now,
-                SupervisionTime{std::chrono::nanoseconds{retry_at}}))
+                SupervisionTime{std::chrono::nanoseconds{retry_at}})) {
+          failure_detail = describe_state("advance_retry", run, retry_at);
           break;
+        }
       } else {
         left = WaitFor(stop, [&] {
           return run_stalled(run, retry_at) && retry_at == 0 &&
@@ -6089,6 +6135,7 @@ TEST(Supervision, RepeatedlyHangingStudioBridgeExhaustsRestartsAndIsLeft) {
                          .find("\"recorder_failed\": true") !=
                      std::string::npos;
         });
+        if (!left) failure_detail = describe_state("left", run, retry_at);
       }
     }
     ::kill(::getpid(), SIGTERM);
@@ -6096,7 +6143,8 @@ TEST(Supervision, RepeatedlyHangingStudioBridgeExhaustsRestartsAndIsLeft) {
   const int status = RunSession(options);
   driver.join();
   ASSERT_TRUE(left)
-      << "repeatedly hanging bridge was not left after exhaustion";
+      << "repeatedly hanging bridge was not left after exhaustion ("
+      << failure_detail << ")";
   EXPECT_EQ(status, 0);
   EXPECT_EQ(ReadLines(bridge_runs).size(), 3u);
   const std::string manifest = ReadFile(options.output_dir + "/manifest.json");
