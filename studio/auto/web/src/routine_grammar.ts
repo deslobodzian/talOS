@@ -135,9 +135,9 @@ export function formatRoutineTomlSnippet(
 ): string {
   const lines: string[] = [`[subsystem.routine.${name}]`];
   if (startPose) {
-    lines.push(
-      `start_pose = { x_m = ${startPose.x_m.toFixed(3)}, y_m = ${startPose.y_m.toFixed(3)}, yaw_rad = ${startPose.yaw_rad.toFixed(4)} }`,
-    );
+    lines.push(`start_x_m = ${startPose.x_m.toFixed(3)}`);
+    lines.push(`start_y_m = ${startPose.y_m.toFixed(3)}`);
+    lines.push(`start_yaw_rad = ${startPose.yaw_rad.toFixed(4)}`);
   }
   lines.push('steps = [');
   for (const step of steps) {

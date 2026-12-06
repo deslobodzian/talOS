@@ -628,12 +628,12 @@ textarea {
 /* TOML Snippet & Unified Diff */
 .code-block {
   margin: 0;
-  padding: var(--space-3);
+  padding: var(--space-2) var(--space-3);
   border: var(--border-width) solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--surface-subtle);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 11px;
   line-height: 1.45;
   overflow-x: auto;
   white-space: pre;

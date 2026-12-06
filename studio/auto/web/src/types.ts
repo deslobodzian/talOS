@@ -111,6 +111,7 @@ export interface ProjectResponse {
   mode: 'workspace' | 'demo';
   robot_dir: string;
   config_path: string;
+  config_sha256: string;
   field: FieldDimensions;
   dynamics: DynamicsSummary;
   paths: ProjectPathEntry[];
@@ -228,9 +229,14 @@ export interface RoutineValidateResponse {
   unified_diff: string;
 }
 
+export type RobotConfigStatus = 'matches' | 'differs' | 'unknown';
+
 export interface RobotManifestSuccessResponse {
   ok: true;
   target: string;
+  config_sha256: string;
+  config_status: RobotConfigStatus;
+  reason?: string;
   autonomous_sha256?: string;
   path_hashes?: Record<string, string>;
   declared_subsystems?: string[];

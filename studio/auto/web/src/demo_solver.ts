@@ -118,7 +118,9 @@ default_routine = "center_two_cycle"
 
 # Primary match routine: leave start wall, collect, return, launch.
 [subsystem.routine.center_two_cycle]
-start_pose = { x_m = 1.800, y_m = 4.100, yaw_rad = 0.0000 }
+start_x_m = 1.800
+start_y_m = 4.100
+start_yaw_rad = 0.0000
 steps = [
   "start intake_on",
   "mpcc center_cycle",
@@ -128,7 +130,9 @@ steps = [
 
 # Fast lane routine for tight cycle time budgets.
 [subsystem.routine.side_fast_lane]
-start_pose = { x_m = 1.700, y_m = 6.600, yaw_rad = 0.0000 }
+start_x_m = 1.700
+start_y_m = 6.600
+start_yaw_rad = 0.0000
 steps = [
   "mpcc side_sprint",
   "wait 0.25",
@@ -143,6 +147,7 @@ export function createDemoProject(): ProjectResponse {
     mode: 'demo',
     robot_dir: 'demo://offline-workspace',
     config_path: 'demo://configuration/robot.toml',
+    config_sha256: '',
     field: {...DEMO_FIELD},
     dynamics: {...DEMO_DYNAMICS},
     paths: [
@@ -582,9 +587,6 @@ export class DemoAutoClient {
     if (!target.trim()) {
       return {ok: false, error: 'Robot target address is empty.'};
     }
-    // Demo mode produces a deterministic simulated robot manifest whose hash
-    // matches the initial unmodified demo path so pit comparison UI can be
-    // inspected cleanly.
     const hashes: Record<string, string> = {};
     for (const p of this.project.paths) {
       hashes[p.file_path] = p.sha256;
@@ -592,6 +594,10 @@ export class DemoAutoClient {
     return {
       ok: true,
       target: target.trim(),
+      config_sha256: '',
+      config_status: 'unknown',
+      reason:
+        'Demo mode has no local robot bundle config_sha256; attach the local C++ auto_builder server and a deployed bundle to compare.',
       autonomous_sha256: this.project.autonomous_toml_sha256,
       path_hashes: hashes,
       declared_subsystems: ['drivetrain', 'intake', 'arm', 'launcher'],

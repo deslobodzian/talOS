@@ -12,7 +12,10 @@ import {
   HttpAutoClient,
   type FetchLike,
 } from '../web/src/api_client';
-import {HeaderBar} from '../web/src/components/HeaderBar';
+import {
+  HeaderBar,
+  resolveRobotConfigComparison,
+} from '../web/src/components/HeaderBar';
 import {LeftRail} from '../web/src/components/LeftRail';
 import {RightInspector} from '../web/src/components/RightInspector';
 import {
@@ -216,7 +219,11 @@ test('routine grammar validation and comment-preserving autonomous.toml diff', (
     ctx,
   );
   assert.equal(updated.ok, true);
-  assert.ok(updated.unified_diff.includes('+"  \\"wait 0.4\\","') || updated.unified_diff.includes('+"  "wait 0.4","') || updated.unified_diff.includes('+  "wait 0.4",'));
+  assert.ok(updated.toml_snippet.includes('start_x_m = 1.800'));
+  assert.ok(updated.toml_snippet.includes('start_y_m = 4.100'));
+  assert.ok(updated.toml_snippet.includes('start_yaw_rad = 0.0000'));
+  assert.ok(!updated.toml_snippet.includes('start_pose = {'));
+  assert.ok(updated.unified_diff.includes('+  "wait 0.4",'));
 
   const patched = patchAutonomousTomlPreservingComments(
     project.autonomous_toml_text,
@@ -326,6 +333,66 @@ test('SSR renders header trust states, single-item inspector with provenance, an
   assert.equal(evaluation.ok, true);
   if (!evaluation.ok) return;
 
+  // Three-state whole-config hash comparison (matches / differs / unknown).
+  assert.equal(
+    resolveRobotConfigComparison(
+      {
+        ok: true,
+        target: '10.0.0.2:5800',
+        config_sha256: 'a'.repeat(64),
+        config_status: 'matches',
+        fetched_at_ms: 1000,
+      },
+      'a'.repeat(64),
+    )?.label,
+    'Config matches robot',
+  );
+  const differsRes = resolveRobotConfigComparison(
+    {
+      ok: true,
+      target: '10.0.0.2:5800',
+      config_sha256: 'b'.repeat(64),
+      config_status: 'differs',
+      fetched_at_ms: 1000,
+    },
+    'a'.repeat(64),
+  );
+  assert.equal(differsRes?.label, 'Config differs from robot');
+  assert.equal(differsRes?.tone, 'warn');
+  assert.ok(differsRes?.detail.includes('full bundle config_sha256'));
+
+  // Empty robot config_sha256 (//:sim or source launch) or failed fetch MUST be unknown.
+  for (const unknownCase of [
+    resolveRobotConfigComparison(
+      {
+        ok: true,
+        target: '127.0.0.1:5800',
+        config_sha256: '',
+        config_status: 'matches', // even if server misreports, empty hash is unknown!
+        fetched_at_ms: 1000,
+      },
+      'a'.repeat(64),
+    ),
+    resolveRobotConfigComparison(
+      {
+        ok: true,
+        target: '10.0.0.2:5800',
+        config_sha256: 'a'.repeat(64),
+        config_status: 'matches',
+        fetched_at_ms: 1000,
+      },
+      '',
+    ),
+    resolveRobotConfigComparison(
+      {ok: false, error: 'HTTP 504 timeout'},
+      'a'.repeat(64),
+    ),
+  ]) {
+    assert.equal(unknownCase?.status, 'unknown');
+    assert.equal(unknownCase?.label, 'Config hash unknown');
+    assert.equal(unknownCase?.tone, 'neutral');
+  }
+
   const headerHtml = renderToStaticMarkup(
     React.createElement(HeaderBar, {
       routineName: 'center_two_cycle',
@@ -348,10 +415,11 @@ test('SSR renders header trust states, single-item inspector with provenance, an
       robotManifest: {
         ok: true,
         target: '10.0.0.2:5800',
-        path_hashes: {'paths/center_cycle.path.json': 'deadbeef'},
+        config_sha256: 'deadbeef'.repeat(8),
+        config_status: 'differs',
         fetched_at_ms: 1000,
       },
-      activePathSha256: 'cafebabe',
+      localConfigSha256: 'cafebabe'.repeat(8),
       alliance: 'blue',
       theme: 'light',
       onSave: () => {},
@@ -364,7 +432,71 @@ test('SSR renders header trust states, single-item inspector with provenance, an
   assert.ok(headerHtml.includes('of 15.00 s'));
   assert.ok(headerHtml.includes('Unsaved'));
   assert.ok(headerHtml.includes('Stale (650 ms)'));
-  assert.ok(headerHtml.includes('Differs from robot'));
+  assert.ok(headerHtml.includes('Config differs from robot'));
+
+  // Demo mode must never imply the buffer is saved to disk.
+  const demoCleanHtml = renderToStaticMarkup(
+    React.createElement(HeaderBar, {
+      routineName: 'center_two_cycle',
+      pathName: 'center_cycle',
+      filePath: 'paths/center_cycle.path.json',
+      mode: 'demo',
+      hasProject: true,
+      hasBackendError: false,
+      isDirty: false,
+      isSaving: false,
+      cycleDurationS: 11.12,
+      telemetry: {
+        status: 'offline',
+        target: '',
+        age_ms: null,
+        latest_pose: null,
+        error: null,
+        mode: 'live',
+      },
+      robotManifest: null,
+      localConfigSha256: '',
+      alliance: 'blue',
+      theme: 'light',
+      onSave: () => {},
+      onAllianceChange: () => {},
+      onThemeToggle: () => {},
+      onOpenPitDialog: () => {},
+    }),
+  );
+  assert.ok(demoCleanHtml.includes('Demo (read-only)'));
+  assert.ok(!demoCleanHtml.includes('>Saved<'));
+
+  const demoDirtyHtml = renderToStaticMarkup(
+    React.createElement(HeaderBar, {
+      routineName: 'center_two_cycle',
+      pathName: 'center_cycle',
+      filePath: 'paths/center_cycle.path.json',
+      mode: 'demo',
+      hasProject: true,
+      hasBackendError: false,
+      isDirty: true,
+      isSaving: false,
+      cycleDurationS: 11.12,
+      telemetry: {
+        status: 'offline',
+        target: '',
+        age_ms: null,
+        latest_pose: null,
+        error: null,
+        mode: 'live',
+      },
+      robotManifest: null,
+      localConfigSha256: '',
+      alliance: 'blue',
+      theme: 'light',
+      onSave: () => {},
+      onAllianceChange: () => {},
+      onThemeToggle: () => {},
+      onOpenPitDialog: () => {},
+    }),
+  );
+  assert.ok(demoDirtyHtml.includes('Demo (unsaved locally)'));
 
   // Backend-offline header must never show a healthy "Saved" badge.
   const offlineHeaderHtml = renderToStaticMarkup(
@@ -387,7 +519,7 @@ test('SSR renders header trust states, single-item inspector with provenance, an
         mode: 'live',
       },
       robotManifest: null,
-      activePathSha256: '',
+      localConfigSha256: '',
       alliance: 'blue',
       theme: 'light',
       onSave: () => {},

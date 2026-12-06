@@ -7,7 +7,8 @@
 import React from 'react';
 import type {
   Alliance,
-  RobotManifestSuccessResponse,
+  RobotConfigStatus,
+  RobotManifestResponse,
   TelemetryConnectionState,
   ThemeMode,
 } from '../types';
@@ -24,8 +25,8 @@ export interface HeaderBarProps {
   isSaving: boolean;
   cycleDurationS: number | null;
   telemetry: TelemetryConnectionState;
-  robotManifest: RobotManifestSuccessResponse | null;
-  activePathSha256: string;
+  robotManifest: RobotManifestResponse | null;
+  localConfigSha256: string;
   alliance: Alliance;
   theme: ThemeMode;
   onSave: () => void;
@@ -34,22 +35,64 @@ export interface HeaderBarProps {
   onOpenPitDialog: () => void;
 }
 
+export interface RobotConfigComparison {
+  status: RobotConfigStatus;
+  label: string;
+  tone: 'ok' | 'warn' | 'neutral';
+  detail: string;
+}
+
+export function resolveRobotConfigComparison(
+  manifest: RobotManifestResponse | null,
+  localConfigSha256: string,
+  isDirty = false,
+): RobotConfigComparison | null {
+  if (!manifest) return null;
+  if (!manifest.ok) {
+    return {
+      status: 'unknown',
+      label: 'Config hash unknown',
+      tone: 'neutral',
+      detail: `Manifest fetch failed (${manifest.error}); cannot compare whole-config hash.`,
+    };
+  }
+  const robotSha = (manifest.config_sha256 ?? '').trim();
+  const localSha = (localConfigSha256 ?? '').trim();
+  if (manifest.config_status === 'unknown' || !robotSha || !localSha) {
+    return {
+      status: 'unknown',
+      label: 'Config hash unknown',
+      tone: 'neutral',
+      detail:
+        manifest.reason ??
+        'Robot or workspace config_sha256 is empty (e.g. //:sim or source launch); full bundle comparison is unavailable.',
+    };
+  }
+  if (manifest.config_status === 'matches' && robotSha === localSha) {
+    return {
+      status: 'matches',
+      label: 'Config matches robot',
+      tone: 'ok',
+      detail: isDirty
+        ? `Full bundle config_sha256 (${robotSha.slice(0, 12)}) matches robot on disk; unsaved editor edits are not yet saved or deployed.`
+        : `Full bundle config_sha256 (${robotSha.slice(0, 12)}) matches robot.`,
+    };
+  }
+  return {
+    status: 'differs',
+    label: 'Config differs from robot',
+    tone: 'warn',
+    detail:
+      manifest.reason ??
+      `Compares the full bundle config_sha256 (not just one path file). Local ${localSha.slice(0, 12)} vs robot ${robotSha.slice(0, 12)}.`,
+  };
+}
+
 export function cycleTimeTone(durationS: number | null): 'normal' | 'warn' | 'error' {
   if (durationS === null || !Number.isFinite(durationS)) return 'normal';
   if (durationS > 15.0) return 'error';
   if (durationS > 14.5) return 'warn';
   return 'normal';
-}
-
-export function robotMatchStatus(
-  manifest: RobotManifestSuccessResponse | null,
-  filePath: string,
-  activeSha: string,
-): 'unknown' | 'matches' | 'differs' {
-  if (!manifest || !manifest.path_hashes) return 'unknown';
-  const robotHash = manifest.path_hashes[filePath];
-  if (!robotHash) return 'differs';
-  return robotHash === activeSha ? 'matches' : 'differs';
 }
 
 export const HeaderBar: React.FC<HeaderBarProps> = ({
@@ -64,7 +107,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   cycleDurationS,
   telemetry,
   robotManifest,
-  activePathSha256,
+  localConfigSha256,
   alliance,
   theme,
   onSave,
@@ -78,20 +121,29 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
       ? cycleDurationS.toFixed(2)
       : '--.--';
 
-  const saveTone: 'ok' | 'warn' | 'error' = !hasProject
+  const isDemo = hasProject && mode === 'demo';
+  const saveTone: 'neutral' | 'ok' | 'warn' | 'error' = !hasProject
     ? hasBackendError
       ? 'error'
       : 'warn'
-    : isDirty
-      ? 'warn'
-      : 'ok';
+    : isDemo
+      ? isDirty
+        ? 'warn'
+        : 'neutral'
+      : isDirty
+        ? 'warn'
+        : 'ok';
   const saveLabel = !hasProject
     ? hasBackendError
       ? 'Backend offline'
       : 'Loading'
-    : isDirty
-      ? 'Unsaved'
-      : 'Saved';
+    : isDemo
+      ? isDirty
+        ? 'Demo (unsaved locally)'
+        : 'Demo (read-only)'
+      : isDirty
+        ? 'Unsaved'
+        : 'Saved';
 
   let linkLabel = 'Offline';
   let linkTone: 'neutral' | 'ok' | 'warn' | 'error' = 'neutral';
@@ -110,7 +162,15 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
     linkTone = 'error';
   }
 
-  const deployMatch = robotMatchStatus(robotManifest, filePath, activePathSha256);
+  const configComparison = resolveRobotConfigComparison(
+    robotManifest,
+    localConfigSha256,
+    isDirty,
+  );
+  const saveDisabled = isSaving || !hasProject || isDemo;
+  const saveTitle = isDemo
+    ? 'Demo mode is read-only — attach local auto_builder to save to disk, or use Export JSON in Paths.'
+    : 'Save active path to disk (Ctrl+S)';
 
   return (
     <header className="app-header">
@@ -139,9 +199,10 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
 
         <button
           type="button"
-          className={`btn ${isDirty && hasProject ? 'btn-primary' : ''}`}
+          className={`btn ${isDirty && hasProject && !isDemo ? 'btn-primary' : ''}`}
           onClick={onSave}
-          disabled={isSaving || !hasProject}
+          disabled={saveDisabled}
+          title={saveTitle}
           aria-label="Save path to disk"
           data-testid="save-button"
         >
@@ -172,13 +233,15 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           <span className="status-dot" aria-hidden="true" />
           {linkLabel}
         </span>
-        {deployMatch !== 'unknown' && (
+        {configComparison && (
           <span
             className="status-tag"
-            data-tone={deployMatch === 'matches' ? 'ok' : 'warn'}
+            data-tone={configComparison.tone}
+            data-status={configComparison.status}
             data-testid="robot-match-status"
+            title={configComparison.detail}
           >
-            {deployMatch === 'matches' ? 'Matches robot' : 'Differs from robot'}
+            {configComparison.label}
           </span>
         )}
       </div>

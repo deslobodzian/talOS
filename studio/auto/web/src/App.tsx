@@ -47,7 +47,6 @@ import type {
   ProjectPathEntry,
   ProjectResponse,
   RobotManifestResponse,
-  RobotManifestSuccessResponse,
   RoutineSpec,
   RoutineValidateResponse,
   Selection,
@@ -270,7 +269,6 @@ export const App: React.FC<AppProps> = ({
     return dirty;
   }, [currentHashes, savedHashes]);
 
-  const activePathHash = currentHashes[activePathIndex] ?? '';
   const isActiveDirty = dirtyPathIndices.has(activePathIndex);
 
   // Evaluate active path whenever spec or alliance changes (abort stale calls).
@@ -791,9 +789,6 @@ export const App: React.FC<AppProps> = ({
     }
   };
 
-  const verifiedManifest: RobotManifestSuccessResponse | null =
-    manifestResult && manifestResult.ok ? manifestResult : null;
-
   return (
     <div className="app-shell">
       <HeaderBar
@@ -807,8 +802,8 @@ export const App: React.FC<AppProps> = ({
         isSaving={isSaving}
         cycleDurationS={evaluation ? evaluation.duration_s : null}
         telemetry={telemetry}
-        robotManifest={verifiedManifest}
-        activePathSha256={activePathHash}
+        robotManifest={manifestResult}
+        localConfigSha256={project?.config_sha256 ?? ''}
         alliance={alliance}
         theme={theme}
         onSave={() => void handleSave()}

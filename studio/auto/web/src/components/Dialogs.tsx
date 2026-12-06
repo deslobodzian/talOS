@@ -323,15 +323,32 @@ export const PitOverlayDialog: React.FC<PitOverlayDialogProps> = ({
               <dl className="kv-list">
                 <dt>Target</dt>
                 <dd>{manifestResult.target}</dd>
-                <dt>Autonomous SHA</dt>
-                <dd>{manifestResult.autonomous_sha256?.slice(0, 12) ?? '—'}</dd>
+                <dt>Config status</dt>
+                <dd>
+                  {manifestResult.config_status === 'matches'
+                    ? 'Config matches robot'
+                    : manifestResult.config_status === 'differs'
+                      ? 'Config differs from robot (full bundle config_sha256)'
+                      : 'Config hash unknown'}
+                </dd>
+                <dt>Robot config SHA</dt>
+                <dd>
+                  {manifestResult.config_sha256
+                    ? manifestResult.config_sha256.slice(0, 16)
+                    : '(empty — source or //:sim launch)'}
+                </dd>
                 <dt>Subsystems</dt>
                 <dd>{manifestResult.declared_subsystems?.join(', ') ?? '—'}</dd>
               </dl>
+              {manifestResult.reason && (
+                <p style={{margin: '8px 0 0 0', fontSize: 12}}>
+                  {manifestResult.reason}
+                </p>
+              )}
             </div>
           ) : (
             <div className="notice-box" data-tone="error" role="alert">
-              Manifest check failed: {manifestResult.error}
+              Manifest check failed (Config hash unknown): {manifestResult.error}
             </div>
           ))}
       </div>

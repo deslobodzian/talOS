@@ -7,11 +7,14 @@ cycle-time, dynamic speed limit, and per-wheel grip (`FL/FR/RL/RR`) feasibility.
 ## Layout & Operational States
 
 - **Header:** displays active routine/path, `Saved`/`Unsaved` state with exact
-  disk path (or `Demo mode`), the sole large display reading for cycle time
-  (`XX.XX s of 15.00 s`), telemetry link freshness (`Offline`, `Connected to
-  <addr>`, `Stale (<age> ms)`), robot manifest hash match (`Matches robot` /
-  `Differs from robot`), Blue/Red alliance perspective, Light (bright gym) and
-  Dark (dim pit) theme toggle, and the Pit Overlay dialog.
+  disk path (or neutral `Demo (read-only)` / `Demo (unsaved locally)` in demo
+  mode), the sole large display reading for cycle time (`XX.XX s of 15.00 s`),
+  telemetry link freshness (`Offline`, `Connected to <addr>`, `Stale (<age>
+  ms)`), three-state whole-config hash comparison (`Config matches robot`,
+  `Config differs from robot`, or `Config hash unknown` when `config_sha256` is
+  empty on source/`//:sim` launches or manifest fetch fails), Blue/Red alliance
+  perspective, Light (bright gym) and Dark (dim pit) theme toggle, and the Pit
+  Overlay dialog.
 - **Center stage:** true-scale high-DPI `<canvas>` field editor (Blue-origin
   storage; Red flips rendering and prompts with both Red field and Blue-origin
   poses before live stamping) anchored directly above the shared-width
