@@ -22,6 +22,56 @@ Hosts named below: the **bench** is BENCH.md's RoboRIO (image
 FRC_roboRIO_2026_v1.2, two cores) and CAN devices; the **Linux workstation**
 has 8 cores; the **Mac mini** is the deployment host (M4 Pro, 12 cores).
 
+## 2026-12-05
+
+Mac mini (M4 Pro, 12 cores, macOS 26.3 / Darwin 25.3.0 arm64), commit
+`3161b88d`, no hardware attached (`robot_physics_sim.toml` + `sim_gateway
+--physics`, disabled/simulated; timing study for `TODO.md` `INC-3`, **not
+robot acceptance evidence**):
+
+- **INC-3: `//talOS/launcher:restart_latency` 100-kill sub-stage breakdown on
+  `swerve_module` (`--python-kills 0`, `RLIMIT_NOFILE = 92160` inherited from
+  `bazel run` unless noted).**
+  - **APFS SSD, `--disk-load 8` (8 × 256 MiB `fsync` writers), 100/100 kills:**
+    total median **12.0 ms** (range **10.4–891.3 ms**, p99 **594.1 ms**;
+    **31/100 >100 ms**, **11/100 >300 ms**). Sub-stages:
+    - `SIGKILL → reaped`: median **0.8 ms**, p99 **560.1 ms**, max **876.6 ms**
+      (all 11 >300 ms and 28/31 >100 ms spikes).
+    - `reaped → fork`: median **0.1 ms**, max **102.3 ms** (kills 59, 61, 72 =
+      101.1, 102.3, 102.3 ms — each followed a >500 ms reap spike on kills 58,
+      60, 71 that pushed that restart inside `--restart-window-ms 1500`
+      intentional backoff; all other kills <= 1.5 ms).
+    - `fork → event-loop origin`: median **4.9 ms**, p99 **31.9 ms**, max
+      **32.3 ms** (`fork → spawn returned` median **1.5 ms**, max **23.7 ms**).
+    - `origin → run()`: median **0.9 ms** (0.7–2.5 ms); `run() → first tick`:
+      max **5.7 ms**.
+  - **512 MiB APFS RAM disk (`TMPDIR=/Volumes/TalosInc3Ram`), idle, 100/100
+    kills:** total median **25.1 ms** (range **21.5–26.6 ms**, p99 **26.3 ms**;
+    **0/100 >100 ms**). `SIGKILL → reaped` median 2.0 / max **2.8 ms**;
+    `reaped → fork` max **0.3 ms**; `fork → event-loop origin` median 15.3 /
+    max **16.7 ms** (`fork → spawn returned` median **3.5 ms**, max 4.1 ms).
+  - **Differential control — session on 512 MiB APFS RAM disk + same 8 ×
+    256 MiB APFS SSD `fsync` writers, 100/100 kills:** total median **10.8 ms**
+    (range **10.0–35.7 ms**, p99 **32.6 ms**; **0/100 >100 ms**).
+    `SIGKILL → reaped` median 0.5 / p99 **5.1 ms** / max **6.7 ms**;
+    `reaped → fork` max **0.4 ms**; `fork → event-loop origin` median 4.3 / p99
+    **18.6 ms** / max **23.2 ms** (`fork → spawn returned` median **1.1 ms**,
+    max 11.1 ms). Isolates the 876.6 ms `SIGKILL → reaped` tail strictly to
+    APFS volume-level `fsync`/teardown contention on the session directory's
+    own volume rather than global macOS process-exit or CPU starvation.
+  - **`RLIMIT_NOFILE` table (idle, 10/10 kills each, `spawn.cc:47-83`
+    `PROC_PIDLISTFDS`):**
+
+    | `ulimit -n` | `fork → spawn returned` median (range) | `fork → origin` median (max) | total median (range) |
+    |---|---|---|---|
+    | `256` | 3.5 ms (2.1–3.5) | 15.4 ms (16.3) | 25.1 ms (23.2–26.3) |
+    | `10240` | 3.4 ms (3.1–3.5) | 15.6 ms (16.1) | 25.3 ms (23.6–26.6) |
+    | `92160` | 3.4 ms (3.4–3.5) | 15.3 ms (16.6) | 25.0 ms (23.9–26.5) |
+
+  - **LaunchDaemon limit check:** `launchctl limit maxfiles` = `256` soft /
+    `unlimited` hard; no talOS LaunchDaemon is installed on this Mini yet (the
+    loaded LaunchDaemon limit remains part of `FIELD-5`).
+
 ## 2026-11-22
 
 Mac mini (M4 Pro, 12 cores, macOS 26.3 / Darwin 25.3.0 arm64), commit
