@@ -6914,6 +6914,34 @@ TEST(Supervision, BridgeProtocolMismatchWarnsOncePerRunAndRewarnsOnRestart) {
   ::remove(crash_run1.c_str());
 }
 
+// A stub body that installs a SIGINT trap, pre-forks a background sleep,
+// appends `ready_line` to `ready_file`, waits via POSIX `wait` (zero forks
+// after ready) until SIGINT sets `got_int=1`, and then runs `after_int`.
+// Foreground child loops (`while [ "$got_int" -eq 0 ]; do sleep 0.01; done`)
+// can silently drop SIGINT in macOS `/bin/sh` (bash 3.2) when SIGINT lands in
+// the child fork/wait window.
+std::string WaitForIntThen(std::string_view ready_line,
+                           const std::string& ready_file,
+                           std::string_view after_int) {
+  return "got_int=0\n"
+         "trap 'got_int=1; p=${_sleep_pid:-$!}; [ -n \"$p\" ] && kill \"$p\" "
+         "2>/dev/null' INT\n"
+         "sleep 86400 </dev/null >/dev/null 2>&1 &\n"
+         "_sleep_pid=$!\n"
+         "echo " +
+         std::string{ready_line} + " >> '" + ready_file +
+         "'\n"
+         "while [ \"$got_int\" -eq 0 ]; do\n"
+         "  wait \"$_sleep_pid\"\n"
+         "  if [ \"$got_int\" -eq 0 ] && ! kill -0 \"$_sleep_pid\" "
+         "2>/dev/null; then\n"
+         "    sleep 86400 </dev/null >/dev/null 2>&1 &\n"
+         "    _sleep_pid=$!\n"
+         "  fi\n"
+         "done\n" +
+         std::string{after_int};
+}
+
 // Two-phase shutdown (REQ-OPS-06): stops `hardware_node` first and
 // waits for it to exit (up to kBridgeStopTimeout before SIGKILLing a hung
 // bridge) before signaling the remaining actuator-owning nodes.
@@ -6938,34 +6966,21 @@ TEST(Supervision, ShutdownStopsHardwareNodeBeforeActuatorOwners) {
     options.supervision_clock = clock.clock();
     options.binary_overrides["//talOS/bridge:hardware_node"] =
         WriteStub("twophase_clean_hw",
-                  "got_int=0\n"
-                  "trap 'got_int=1' INT\n"
-                  "echo hw >> '" +
-                      ready +
-                      "'\n"
-                      "while [ \"$got_int\" -eq 0 ]; do sleep 0.01; done\n"
-                      "echo hw_int >> '" +
-                      events +
-                      "'\n"
-                      "while [ ! -e '" +
-                      release_hw +
-                      "' ]; do sleep 0.01; done\n"
-                      "echo hw_exit >> '" +
-                      events +
-                      "'\n"
-                      "exit 0\n",
+                  WaitForIntThen("hw", ready,
+                                 "echo hw_int >> '" + events +
+                                     "'\n"
+                                     "while [ ! -e '" +
+                                     release_hw +
+                                     "' ]; do sleep 0.01; done\n"
+                                     "echo hw_exit >> '" +
+                                     events +
+                                     "'\n"
+                                     "exit 0\n"),
                   "hardware_node");
     const auto owner_body = [&](std::string_view name) {
-      return "got_int=0\n"
-             "trap 'got_int=1' INT\n"
-             "echo " +
-             std::string{name} + " >> '" + ready +
-             "'\n"
-             "while [ \"$got_int\" -eq 0 ]; do sleep 0.01; done\n"
-             "echo " +
-             std::string{name} + "_int >> '" + events +
-             "'\n"
-             "exit 0\n";
+      return WaitForIntThen(
+          name, ready,
+          "echo " + std::string{name} + "_int >> '" + events + "'\nexit 0\n");
     };
     options.binary_overrides["//example/alpha:node"] =
         WriteStub("twophase_clean_alpha", owner_body("alpha"), "alpha");
@@ -7141,16 +7156,9 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
                              const std::string& ready,
                              const std::string& events) {
     return WriteStub(tag,
-                     "got_int=0\n"
-                     "trap 'got_int=1' INT\n"
-                     "echo " +
-                         std::string{name} + " >> '" + ready +
-                         "'\n"
-                         "while [ \"$got_int\" -eq 0 ]; do sleep 0.01; done\n"
-                         "echo " +
-                         std::string{name} + "_int >> '" + events +
-                         "'\n"
-                         "exit 0\n",
+                     WaitForIntThen(name, ready,
+                                    "echo " + std::string{name} + "_int >> '" +
+                                        events + "'\nexit 0\n"),
                      name);
   };
 
