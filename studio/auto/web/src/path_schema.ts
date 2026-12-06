@@ -126,10 +126,14 @@ function parseProvenance(
 function parseWaypoint(value: unknown, index: number): SpatialWaypoint {
   const label = `waypoints[${index}]`;
   const obj = asObject(value, label);
+  const headingVal =
+    obj.heading_rad !== undefined
+      ? reqFinite(obj, 'heading_rad', label)
+      : reqFinite(obj, 'yaw_rad', label);
   const wp: SpatialWaypoint = {
     x_m: reqFinite(obj, 'x_m', label),
     y_m: reqFinite(obj, 'y_m', label),
-    heading_rad: reqFinite(obj, 'heading_rad', label),
+    heading_rad: headingVal,
   };
   const tangentRad = optFinite(obj, 'tangent_rad', label);
   if (tangentRad !== undefined) wp.tangent_rad = tangentRad;
@@ -160,9 +164,13 @@ function parseZone(value: unknown, index: number): SpatialZone {
     s_start_m: sStart,
     s_end_m: sEnd,
   };
-  const maxSpeed = optPositive(obj, 'max_speed_mps', label);
+  const maxSpeed =
+    optPositive(obj, 'max_speed_mps', label) ??
+    optPositive(obj, 'max_linear_mps', label);
   if (maxSpeed !== undefined) zone.max_speed_mps = maxSpeed;
-  const maxAccel = optPositive(obj, 'max_accel_mps2', label);
+  const maxAccel =
+    optPositive(obj, 'max_accel_mps2', label) ??
+    optPositive(obj, 'max_linear_accel_mps2', label);
   if (maxAccel !== undefined) zone.max_accel_mps2 = maxAccel;
   const corridor = optPositive(obj, 'corridor_m', label);
   if (corridor !== undefined) zone.corridor_m = corridor;

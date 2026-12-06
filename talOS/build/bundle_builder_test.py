@@ -251,6 +251,39 @@ class BundleBuilderTest(unittest.TestCase):
             with self.subTest(changed):
                 self.assertNotEqual(sha(base), sha(changed))
 
+    def test_config_sha256_cli_matches_built_bundle_manifest(self):
+        builder = runfiles.Create().Rlocation("_main/talOS/build/bundle_builder.py")
+        spec = importlib.util.spec_from_file_location("bundle_builder", builder)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for files in (
+            {
+                "bot/config/robot.toml": "[robot]\nname = \"a\"\n",
+                "bot/config/subsystems/autonomous.toml": "[subsystem]\nname = \"autonomous\"\n",
+                "bot/config/trajectories/path.path.json": "{\"version\": 1}\n",
+            },
+            {
+                "bot/config/robot.toml": "[robot]\nname = \"b\"\n",
+                "bot/config/subsystems/arm.toml": "arm\n",
+                "bot/shared/defaults.toml": "defaults\n",
+            },
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                _, manifest = self.build(tmp, files)
+                expected = tomllib.loads(manifest)["config_sha256"]
+                paths = [os.path.join(tmp, "src", rel) for rel in files]
+                # Library helper matches byte-for-byte.
+                self.assertEqual(
+                    mod.compute_config_sha256(paths[0], paths[1:]), expected)
+                # CLI --config-sha256 matches byte-for-byte.
+                cmd = [sys.executable, builder, "--config-sha256",
+                       "--config", paths[0]]
+                for extra_file in paths[1:]:
+                    cmd += ["--config-file", extra_file]
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), expected)
+
     # REQ-OPS-25
     def test_manifest_records_binary_digests_and_the_stamped_revision(self):
         empty_sha256 = ("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b"

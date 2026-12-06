@@ -605,12 +605,52 @@ def source_revision(path):
     return lines
 
 
+def hash_staged_config_bytes(staged_bytes):
+    """Canonical config_sha256 over {rel_path: bytes}, matching bundle_manifest.toml.
+
+    Each entry is hashed as `rel\\0len\\0bytes` sorted by POSIX relative path.
+    """
+    config_hash = hashlib.sha256()
+    for rel in sorted(staged_bytes):
+        content = staged_bytes[rel]
+        config_hash.update(f"{rel}\0{len(content)}\0".encode("utf-8"))
+        config_hash.update(content)
+    return config_hash.hexdigest()
+
+
+def compute_config_sha256(config_path, config_files=()):
+    """Computes the exact bundle config_sha256 for `config_path` and
+    `config_files` on disk without assembling a bundle."""
+    paths = [os.path.normpath(os.path.abspath(config_path))]
+    seen = {paths[0]}
+    for path in config_files:
+        norm = os.path.normpath(os.path.abspath(path))
+        if norm not in seen:
+            seen.add(norm)
+            paths.append(norm)
+    common = os.path.commonpath([os.path.dirname(p) or "." for p in paths]) or "."
+    staged_bytes = {}
+    for path in paths:
+        rel = os.path.relpath(path, common).replace(os.sep, "/")
+        with open(path, "rb") as f:
+            staged_bytes[rel] = f.read()
+    return hash_staged_config_bytes(staged_bytes)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Assemble a Talos robot bundle.")
-    parser.add_argument("--spec", required=True, help="Path to JSON specification")
-    parser.add_argument("--resolved", required=True,
+    parser.add_argument("--config-sha256", action="store_true",
+                        help="Compute and print canonical config_sha256 and exit")
+    parser.add_argument("--config",
+                        help="Root robot.toml path (for --config-sha256)")
+    parser.add_argument("--config-file", action="append", default=[],
+                        help="Additional config/data file (for --config-sha256)")
+    parser.add_argument("--config-dir",
+                        help="Optional directory whose regular files join --config-sha256")
+    parser.add_argument("--spec", help="Path to JSON specification")
+    parser.add_argument("--resolved",
                         help="The configuration resolver's JSON for the config")
-    parser.add_argument("--out", required=True, help="Output bundle directory")
+    parser.add_argument("--out", help="Output bundle directory")
     parser.add_argument("--stable-status",
                         help="Bazel's stable status file, in a --stamp build")
     parser.add_argument("--repo-mapping", action="append", default=[],
@@ -618,6 +658,28 @@ def main():
     parser.add_argument("--apparent-repo", action="append", default=[],
                         help="Caller apparent=canonical repo mapping (may repeat)")
     args = parser.parse_args()
+
+    if args.config_sha256:
+        if not args.config:
+            sys.exit("bundle: --config-sha256 requires --config PATH")
+        files = list(args.config_file)
+        if args.config_dir:
+            for root_dir, dirnames, filenames in os.walk(args.config_dir):
+                dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+                for name in sorted(filenames):
+                    if name.startswith("."):
+                        continue
+                    full = os.path.join(root_dir, name)
+                    if os.path.isfile(full):
+                        files.append(full)
+        try:
+            print(compute_config_sha256(args.config, files))
+        except OSError as exc:
+            sys.exit(f"bundle: cannot hash config files: {exc}")
+        return
+
+    if not args.spec or not args.resolved or not args.out:
+        parser.error("--spec, --resolved, and --out are required unless --config-sha256 is set")
 
     with open(args.spec, "r") as f:
         spec = json.load(f)
@@ -675,12 +737,7 @@ def main():
         with open(dest, "rb") as f:
             staged_bytes[rel] = f.read()
     config_rel = "config/" + staged(config)
-    config_hash = hashlib.sha256()
-    for rel in sorted(staged_bytes):
-        content = staged_bytes[rel]
-        config_hash.update(f"{rel}\0{len(content)}\0".encode("utf-8"))
-        config_hash.update(content)
-    config_sha256 = config_hash.hexdigest()
+    config_sha256 = hash_staged_config_bytes(staged_bytes)
 
     # 4. Nodes. A Python node's runfiles carry libtalos_node.so (a data
     # dependency of //talOS/python:talos), which talos._abi finds beside itself.

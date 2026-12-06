@@ -125,6 +125,62 @@ stamped_web_dist(
     stamp = ":_web_dist_stamp",
 )
 
+# Standalone Autonomous & Spatial Path Builder web bundle, typecheck, and
+# unit tests. Separate from :sources / :web_dist / STUDIO_STAMP.txt so
+# studio_bridge's webroot and stamp stay untouched.
+js_library(
+    name = "auto_sources",
+    srcs = [
+        "package.json",
+        "src/core.ts",
+        "src/encode.ts",
+        "tests/css_hooks.mjs",
+        "tests/css_loader.mjs",
+        "vite.auto.config.mjs",
+        ":telemetry_ts",
+        "//studio/auto:web_sources",
+    ],
+    deps = [":node_modules"],
+)
+
+js_run_binary(
+    name = "auto_web_dist",
+    srcs = [":auto_sources"],
+    args = [
+        "build",
+        "--config",
+        "vite.auto.config.mjs",
+        "--outDir",
+        "../../auto_dist",
+    ],
+    chdir = "studio",
+    out_dirs = ["auto_dist"],
+    tool = ":vite",
+    visibility = ["//studio/auto:__pkg__"],
+)
+
+tsc_bin.tsc_test(
+    name = "auto_typecheck",
+    size = "small",
+    args = [
+        "--noEmit",
+        "--project",
+        "auto/web/tsconfig.json",
+    ],
+    chdir = "studio",
+    data = [":auto_sources"],
+)
+
+js_test(
+    name = "auto_ui_test",
+    size = "small",
+    chdir = "studio",
+    data = [":auto_sources"],
+    entry_point = "//studio/auto:test_runner",
+    fixed_args = ["auto_ui.test.tsx"],
+    patch_node_fs = False,
+)
+
 vite_bin.vite_binary(
     name = "dev",
     chdir = "studio",

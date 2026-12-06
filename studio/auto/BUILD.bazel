@@ -1,0 +1,83 @@
+load("@aspect_bazel_lib//lib:copy_to_bin.bzl", "copy_to_bin")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+# Frontend sources copied to bin for //studio:auto_web_dist,
+# //studio:auto_typecheck, and //studio:auto_ui_test. Uses copy_to_bin (not
+# aspect_rules_js) matching //studio/review:golden so this package stays free
+# of dev-only JS rules and //studio:web_dist / STUDIO_STAMP.txt stay untouched.
+copy_to_bin(
+    name = "web_sources",
+    srcs = glob([
+        "web/**/*",
+        "tests/**/*",
+    ]),
+    visibility = ["//studio:__pkg__"],
+)
+
+copy_to_bin(
+    name = "test_runner",
+    srcs = ["tests/run.mjs"],
+    visibility = ["//studio:__pkg__"],
+)
+
+# Autonomous builder API, workspace/demo loader, canonical .path.json save
+# confinement, routine validation/diff, and bounded POSIX /manifest.json fetch:
+# everything except the listening socket. Zero RTMS, IPC, or UDP hardware deps.
+cc_library(
+    name = "auto_api",
+    srcs = ["auto_api.cc"],
+    hdrs = ["auto_api.h"],
+    deps = [
+        "//studio/bridge:static_files",
+        "//talOS/configuration",
+        "//talOS/trajectory",
+        "@nlohmann_json//:json",
+    ],
+)
+
+# auto_builder (--robot-dir DIR | --config PATH | --demo) [--port 5806] [--webroot DIR]
+# Loopback-only offline server serving //studio:auto_web_dist and /api/*.
+cc_binary(
+    name = "auto_builder",
+    srcs = ["main.cc"],
+    data = [
+        "//studio:auto_web_dist",
+        "//talOS/build:bundle_builder",
+    ],
+    local_defines = [
+        "TALOS_AUTO_WEB_DIST=\\\"$(rlocationpath //studio:auto_web_dist)\\\"",
+        "TALOS_BUNDLE_BUILDER=\\\"$(rlocationpath //talOS/build:bundle_builder)\\\"",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":auto_api",
+        "@rules_cc//cc/runfiles",
+        "@studio_usockets//:usockets",
+        "@studio_uws//:uws",
+    ],
+)
+
+# Unit + loopback HTTP tests covering all 5 endpoints, canonical round-trip,
+# path-traversal / symlink refusal, demo readonly, permission denied, manifest
+# redirect refusal & 1 MiB cap, 3-state config_sha256, and Host/CORS guards.
+cc_test(
+    name = "auto_api_test",
+    size = "small",
+    srcs = ["auto_api_test.cc"],
+    data = [
+        ":auto_builder",
+        "//talOS/build:bundle_builder",
+    ],
+    env = {
+        "TALOS_AUTO_BUILDER": "$(rlocationpath :auto_builder)",
+        "TALOS_BUNDLE_BUILDER": "$(rlocationpath //talOS/build:bundle_builder)",
+    },
+    deps = [
+        ":auto_api",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+        "@rules_cc//cc/runfiles",
+    ],
+)

@@ -196,6 +196,7 @@ export interface PathSaveSuccessResponse {
   file_path: string;
   canonical_json: string;
   sha256: string;
+  config_sha256?: string;
 }
 
 export type PathSaveErrorCode =

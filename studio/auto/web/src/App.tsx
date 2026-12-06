@@ -447,6 +447,11 @@ export const App: React.FC<AppProps> = ({
           }
           return next;
         });
+        if (typeof res.config_sha256 === 'string') {
+          setProject(prev =>
+            prev ? {...prev, config_sha256: res.config_sha256!} : prev,
+          );
+        }
         setBackendError(null);
       } else {
         setSaveError(res.error);
@@ -689,7 +694,7 @@ export const App: React.FC<AppProps> = ({
     const nextIdx = paths.length;
     setPaths(prev => [
       ...prev,
-      {name, file_path: `paths/${name}.path.json`, sha256: hash, spec: newSpec},
+      {name, file_path: `trajectories/${name}.path.json`, sha256: hash, spec: newSpec},
     ]);
     // New path starts Unsaved (savedHash = '') until persisted.
     setSavedHashes(prev => [...prev, '']);
@@ -710,8 +715,8 @@ export const App: React.FC<AppProps> = ({
         {
           name: spec.name,
           file_path: fileName.endsWith('.path.json')
-            ? `paths/${fileName}`
-            : `paths/${spec.name}.path.json`,
+            ? `trajectories/${fileName}`
+            : `trajectories/${spec.name}.path.json`,
           sha256: hash,
           spec,
         },
@@ -904,13 +909,28 @@ export const App: React.FC<AppProps> = ({
         )}
       </div>
 
-      {!project || !activeSpec ? (
+      {!project ? (
         <main className="stage-main" style={{padding: 24}}>
           <p className="inspector-empty" data-testid="loading-state">
             {backendError
               ? 'Waiting for local auto_builder backend to become reachable…'
               : 'Loading autonomous workspace…'}
           </p>
+        </main>
+      ) : !activeSpec ? (
+        <main className="stage-main" style={{padding: 24}}>
+          <p className="inspector-empty">
+            No spatial paths (.path.json) exist in this workspace yet.
+          </p>
+          <div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleCreatePath}
+            >
+              Create starter path
+            </button>
+          </div>
         </main>
       ) : (
         <div className="workspace">

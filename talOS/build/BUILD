@@ -194,6 +194,7 @@ py_test(
 py_binary(
     name = "bundle_builder",
     srcs = ["bundle_builder.py"],
+    visibility = ["//visibility:public"],
 )
 
 # Over 5 s on 4-vCPU CI (6.5 s), integration lane: executes bundle_builder.py,
