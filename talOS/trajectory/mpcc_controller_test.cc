@@ -459,12 +459,19 @@ TEST(MpccControllerTest, FallbackTriggersOnNonFiniteInputOrEmptyPath) {
   EXPECT_DOUBLE_EQ(bad_pose.vx_mps, 0.0);
   EXPECT_DOUBLE_EQ(bad_pose.vy_mps, 0.0);
   EXPECT_DOUBLE_EQ(bad_pose.omega_radps, 0.0);
+  EXPECT_TRUE(std::isinf(bad_pose.primal_residual) &&
+              bad_pose.primal_residual > 0.0);
+  EXPECT_TRUE(std::isinf(bad_pose.dual_residual) &&
+              bad_pose.dual_residual > 0.0);
 
   const MpccOutput bad_vel =
       ctrl.step(path, geometry::SE2<double>::Identity(), nan, 0.0, 0.0, 0.02,
                 SpeedsFrame::kField);
   EXPECT_TRUE(bad_vel.used_fallback);
   EXPECT_DOUBLE_EQ(bad_vel.vx_mps, 0.0);
+  EXPECT_TRUE(std::isinf(bad_vel.primal_residual) &&
+              bad_vel.primal_residual > 0.0);
+  EXPECT_TRUE(std::isinf(bad_vel.dual_residual) && bad_vel.dual_residual > 0.0);
 
   const SpatialPath empty_path;
   const MpccOutput empty_out =
@@ -472,8 +479,38 @@ TEST(MpccControllerTest, FallbackTriggersOnNonFiniteInputOrEmptyPath) {
                 0.02, SpeedsFrame::kField);
   EXPECT_TRUE(empty_out.used_fallback);
   EXPECT_DOUBLE_EQ(empty_out.vx_mps, 0.0);
+  EXPECT_TRUE(std::isinf(empty_out.primal_residual) &&
+              empty_out.primal_residual > 0.0);
+  EXPECT_TRUE(std::isinf(empty_out.dual_residual) &&
+              empty_out.dual_residual > 0.0);
+
+  // Extreme finite cmd_dt_s values (1e308, 1e-308) must never overflow or
+  // produce NaN speeds in either scalar or dynamic RTI mode.
+  for (const double extreme_dt : {1e308, 1e-308}) {
+    const MpccOutput out_scalar =
+        ctrl.step(path, geometry::SE2<double>::Identity(), 0.0, 0.0, 0.0,
+                  extreme_dt, SpeedsFrame::kField);
+    EXPECT_TRUE(std::isfinite(out_scalar.vx_mps));
+    EXPECT_TRUE(std::isfinite(out_scalar.vy_mps));
+    EXPECT_TRUE(std::isfinite(out_scalar.omega_radps));
+    EXPECT_LE(std::hypot(out_scalar.vx_mps, out_scalar.vy_mps), 3.0 + 1e-6);
+
+    MpccConfig dyn_cfg;
+    SwerveDynamicModel dyn;
+    dyn.Validate();
+    dyn_cfg.dynamics = dyn;
+    MpccController dyn_ctrl(dyn_cfg);
+    const MpccOutput out_dyn =
+        dyn_ctrl.step(path, geometry::SE2<double>::Identity(), 0.0, 0.0, 0.0,
+                      extreme_dt, SpeedsFrame::kField);
+    EXPECT_TRUE(std::isfinite(out_dyn.vx_mps));
+    EXPECT_TRUE(std::isfinite(out_dyn.vy_mps));
+    EXPECT_TRUE(std::isfinite(out_dyn.omega_radps));
+    EXPECT_LE(std::hypot(out_dyn.vx_mps, out_dyn.vy_mps), 3.0 + 1e-6);
+  }
 
   // Subsequent valid step still solves cleanly.
+  ctrl.reset();
   const MpccOutput ok = ctrl.step(path, geometry::SE2<double>::Identity(), 0.0,
                                   0.0, 0.0, 0.02, SpeedsFrame::kField);
   EXPECT_FALSE(ok.used_fallback);
@@ -683,6 +720,36 @@ TEST(MpccControllerTest,
                                   10.0, 1.0, 0.0, 100.0, -50.0, 50.0);
     EXPECT_DOUBLE_EQ(p_nan.fx_n, 0.0);
     EXPECT_DOUBLE_EQ(p_nan.fy_n, 0.0);
+
+    // Non-finite bounds/radius/direction fail closed to (0, 0), and huge
+    // finite inputs stay overflow-free and exact.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    for (const WheelForce2D& bad_p : {
+             ProjectDiskIntersectStrip(10.0, 10.0, 1.0, 0.0, 100.0, nan, 50.0),
+             ProjectDiskIntersectStrip(10.0, 10.0, 1.0, 0.0, 100.0, -50.0, nan),
+             ProjectDiskIntersectStrip(10.0, 10.0, 1.0, 0.0, nan, -50.0, 50.0),
+             ProjectDiskIntersectStrip(10.0, 10.0, nan, 0.0, 100.0, -50.0,
+                                       50.0),
+             ProjectDiskIntersectStrip(10.0, 10.0, 1.0, 0.0, 100.0, inf, inf),
+             ProjectDiskIntersectStrip(10.0, 10.0, 1.0, 0.0, 100.0, -inf, -inf),
+         }) {
+      EXPECT_DOUBLE_EQ(bad_p.fx_n, 0.0);
+      EXPECT_DOUBLE_EQ(bad_p.fy_n, 0.0);
+    }
+
+    const WheelForce2D p_huge =
+        ProjectDiskIntersectStrip(1e306, 1e306, 1.0, 0.0, 100.0, -1e308, 1e308);
+    EXPECT_TRUE(std::isfinite(p_huge.fx_n));
+    EXPECT_TRUE(std::isfinite(p_huge.fy_n));
+    EXPECT_NEAR(std::hypot(p_huge.fx_n, p_huge.fy_n), 100.0, 1e-6);
+
+    const WheelForce2D p_big_r =
+        ProjectDiskIntersectStrip(3e200, 4e200, 1.0, 0.0, 1e200, -1e200, 1e200);
+    EXPECT_TRUE(std::isfinite(p_big_r.fx_n));
+    EXPECT_TRUE(std::isfinite(p_big_r.fy_n));
+    EXPECT_NEAR(p_big_r.fx_n, 0.6e200, 1e194);
+    EXPECT_NEAR(p_big_r.fy_n, 0.8e200, 1e194);
   }
 }
 

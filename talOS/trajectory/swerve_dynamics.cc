@@ -414,89 +414,115 @@ WheelForce2D ProjectDiskIntersectStrip(double fx_n, double fy_n, double ux,
                                        double uy, double max_radius_n,
                                        double min_long_n,
                                        double max_long_n) noexcept {
-  if (!(std::isfinite(fx_n) && std::isfinite(fy_n))) return {};
+  // Fail closed on any NaN input, non-finite direction, non-positive radius,
+  // or impossible infinite strip side (min == +inf or max == -inf).
+  if (!(std::isfinite(fx_n) && std::isfinite(fy_n) && std::isfinite(ux) &&
+        std::isfinite(uy)) ||
+      std::isnan(max_radius_n) || max_radius_n <= 0.0 ||
+      std::isnan(min_long_n) || std::isnan(max_long_n) ||
+      (!std::isfinite(min_long_n) && min_long_n > 0.0) ||
+      (!std::isfinite(max_long_n) && max_long_n < 0.0)) {
+    return {};
+  }
 
-  // Normalize wheel rolling direction u = (ux, uy); fallback to (1, 0).
-  double u_norm =
-      (std::isfinite(ux) && std::isfinite(uy)) ? std::hypot(ux, uy) : 0.0;
+  // Overflow-safe unit rolling direction u = (ux, uy); zero vector defaults to
+  // (1, 0).
   double u_x = 1.0;
   double u_y = 0.0;
-  if (u_norm > 1e-12) {
-    u_x = ux / u_norm;
-    u_y = uy / u_norm;
+  const double u_max = std::max(std::abs(ux), std::abs(uy));
+  if (u_max > 0.0) {
+    const double sux = ux / u_max;
+    const double suy = uy / u_max;
+    const double sn = std::hypot(sux, suy);
+    u_x = sux / sn;
+    u_y = suy / sn;
   }
   const double v_x = -u_y;
   const double v_y = u_x;
 
-  // Rotate into wheel frame: a = u^T f (longitudinal), b = v^T f (lateral).
-  const double a = u_x * fx_n + u_y * fy_n;
-  const double b = v_x * fx_n + v_y * fy_n;
-
-  double lo = std::isfinite(min_long_n)
-                  ? min_long_n
-                  : -std::numeric_limits<double>::infinity();
-  double hi = std::isfinite(max_long_n)
-                  ? max_long_n
-                  : std::numeric_limits<double>::infinity();
-  if (lo > hi) {
-    const double mid = 0.5 * (lo + hi);
-    lo = mid;
-    hi = mid;
+  // Overflow-safe direction & magnitude scaling of (fx_n, fy_n) in (u, v).
+  const double f_scale = std::max(std::abs(fx_n), std::abs(fy_n));
+  double sa = 0.0;
+  double sb = 0.0;
+  double unit_a = 1.0;
+  double unit_b = 0.0;
+  if (f_scale > 0.0) {
+    const double sfx = fx_n / f_scale;
+    const double sfy = fy_n / f_scale;
+    sa = u_x * sfx + u_y * sfy;
+    sb = v_x * sfx + v_y * sfy;
+    const double sr = std::hypot(sa, sb);
+    if (sr > 0.0) {
+      unit_a = sa / sr;
+      unit_b = sb / sr;
+    }
   }
 
   double a_p = 0.0;
   double b_p = 0.0;
 
-  if (std::isnan(max_radius_n)) {
-    return {};
-  }
   if (!std::isfinite(max_radius_n)) {
-    // Infinite traction disk -> pure strip projection.
-    if (max_radius_n < 0.0) return {};
+    // Infinite traction disk (+inf) -> pure strip projection.
+    double lo = min_long_n;
+    double hi = max_long_n;
+    if (lo > hi) {
+      const double mid = std::isfinite(hi - lo) ? (lo + 0.5 * (hi - lo))
+                                                : (0.5 * lo + 0.5 * hi);
+      lo = mid;
+      hi = mid;
+    }
+    const double a = sa * f_scale;
+    const double b = sb * f_scale;
+    if (!std::isfinite(a) || !std::isfinite(b)) return {};
     a_p = std::clamp(a, lo, hi);
     b_p = b;
   } else {
-    const double r_max = std::max(0.0, max_radius_n);
-    if (r_max <= 0.0) {
-      return {};
-    }
-    if (lo >= r_max) {
-      // Strip lies wholly to the right of (or tangent to) disk.
+    // Finite disk: normalize by r_max so no intermediate product (r_max^2,
+    // r_max * a, a^2 + b^2) can ever overflow even at 1e308 inputs.
+    const double r_max = max_radius_n;
+    if (min_long_n >= r_max && max_long_n >= r_max) {
       a_p = r_max;
       b_p = 0.0;
-    } else if (hi <= -r_max) {
-      // Strip lies wholly to the left of (or tangent to) disk.
+    } else if (max_long_n <= -r_max && min_long_n <= -r_max) {
       a_p = -r_max;
       b_p = 0.0;
     } else {
-      const double lo_eff = std::max(lo, -r_max);
-      const double hi_eff = std::min(hi, r_max);
-      const double a_s = std::clamp(a, lo_eff, hi_eff);
-      const double b_s = b;
-      const double r2 = r_max * r_max;
-      if (a_s * a_s + b_s * b_s <= r2) {
-        // Strip projection already lies inside the disk -> global optimum.
-        a_p = a_s;
-        b_p = b_s;
+      double lo = std::clamp(min_long_n, -r_max, r_max);
+      double hi = std::clamp(max_long_n, -r_max, r_max);
+      if (lo > hi) {
+        const double mid = std::isfinite(hi - lo) ? (lo + 0.5 * (hi - lo))
+                                                  : (0.5 * lo + 0.5 * hi);
+        lo = mid;
+        hi = mid;
+      }
+      const double lo_n = std::clamp(lo / r_max, -1.0, 1.0);
+      const double hi_n = std::clamp(hi / r_max, -1.0, 1.0);
+      const double ratio = f_scale / r_max;
+      const double a_n = sa * ratio;
+      const double b_n = sb * ratio;
+      const double a_sn = std::clamp(a_n, lo_n, hi_n);
+
+      if (std::isfinite(b_n) && std::abs(b_n) <= 1.0 &&
+          a_sn * a_sn + b_n * b_n <= 1.0) {
+        a_p = a_sn * r_max;
+        b_p = b_n * r_max;
+      } else if (unit_a >= lo_n && unit_a <= hi_n) {
+        a_p = unit_a * r_max;
+        b_p = unit_b * r_max;
       } else {
-        // Optimum lies on the circular arc a_p^2 + b_p^2 = r_max^2 with
-        // lo_eff <= a_p <= hi_eff. Maximize a*a_p + b*b_p over that arc.
-        const double r = std::hypot(a, b);
-        const double a_d = (r > 0.0) ? (r_max * a / r) : 0.0;
-        const double b_d = (r > 0.0) ? (r_max * b / r) : 0.0;
-        if (a_d >= lo_eff && a_d <= hi_eff) {
-          a_p = a_d;
-          b_p = b_d;
-        } else {
-          a_p = (a_d < lo_eff) ? lo_eff : hi_eff;
-          const double b_corner = std::sqrt(std::max(0.0, r2 - a_p * a_p));
-          b_p = (b >= 0.0) ? b_corner : -b_corner;
-        }
+        const double a_pn = (unit_a < lo_n) ? lo_n : hi_n;
+        double b_pn = std::sqrt(std::max(0.0, 1.0 - a_pn * a_pn));
+        if (sb < 0.0) b_pn = -b_pn;
+        a_p = a_pn * r_max;
+        b_p = b_pn * r_max;
       }
     }
   }
 
-  return {a_p * u_x + b_p * v_x, a_p * u_y + b_p * v_y};
+  const double out_x = a_p * u_x + b_p * v_x;
+  const double out_y = a_p * u_y + b_p * v_y;
+  if (!std::isfinite(out_x) || !std::isfinite(out_y)) return {};
+  return {out_x, out_y};
 }
 
 BatteryVoltageEstimator::BatteryVoltageEstimator(const BatterySpec& spec,
@@ -684,9 +710,35 @@ double SwerveDynamicModel::max_tire_force_per_module_n() const noexcept {
   if (!(traction_coefficient > 0.0) || module_count == 0) {
     return std::numeric_limits<double>::infinity();
   }
-  return traction_margin * traction_coefficient *
-         dynamics::QuasiStaticNormalForce(mass_kg, 0.0, 0.0, 0.0, 0.0, 0.0,
-                                          module_count, 0.0, 0.0);
+  return traction_margin * traction_coefficient * mass_kg *
+         dynamics::kGravityMps2 / static_cast<double>(module_count);
+}
+
+std::array<double, SwerveDynamicModel::kMaxModules>
+SwerveDynamicModel::max_tire_forces_n(double ax_body_mps2, double ay_body_mps2,
+                                      double extra_margin) const noexcept {
+  std::array<double, kMaxModules> out{};
+  const std::size_t n = std::min(module_count, kMaxModules);
+  if (!(traction_coefficient > 0.0) || n == 0) {
+    out.fill(std::numeric_limits<double>::infinity());
+    return out;
+  }
+  std::array<double, kMaxModules> xs{};
+  std::array<double, kMaxModules> ys{};
+  std::array<double, kMaxModules> normals{};
+  for (std::size_t i = 0; i < n; ++i) {
+    xs[i] = modules[i].x_m;
+    ys[i] = modules[i].y_m;
+  }
+  dynamics::QuasiStaticNormalForces(mass_kg, cg_height_m, xs.data(), ys.data(),
+                                    n, ax_body_mps2, ay_body_mps2,
+                                    normals.data());
+  const double eff_margin = std::clamp(extra_margin, 0.0, 1.0) *
+                            std::clamp(traction_margin, 0.0, 1.0);
+  for (std::size_t i = 0; i < n; ++i) {
+    out[i] = eff_margin * traction_coefficient * normals[i];
+  }
+  return out;
 }
 
 double SwerveDynamicModel::max_tire_force_for_module_n(
@@ -696,15 +748,8 @@ double SwerveDynamicModel::max_tire_force_for_module_n(
     return std::numeric_limits<double>::infinity();
   }
   if (module_idx >= module_count || module_idx >= kMaxModules) return 0.0;
-  double sx2 = 0.0;
-  double sy2 = 0.0;
-  ModuleSecondMoments(sx2, sy2);
-  const double normal_n = dynamics::QuasiStaticNormalForce(
-      mass_kg, cg_height_m, modules[module_idx].x_m, modules[module_idx].y_m,
-      sx2, sy2, module_count, ax_body_mps2, ay_body_mps2);
-  const double eff_margin = std::clamp(extra_margin, 0.0, 1.0) *
-                            std::clamp(traction_margin, 0.0, 1.0);
-  return eff_margin * traction_coefficient * normal_n;
+  return max_tire_forces_n(ax_body_mps2, ay_body_mps2,
+                           extra_margin)[module_idx];
 }
 
 double SwerveDynamicModel::max_linear_speed_mps(
@@ -872,10 +917,10 @@ bool SwerveDynamicModel::IsAccelerationFeasibleBody(
     return false;
   }
 
+  const std::array<double, kMaxModules> f_trac = max_tire_forces_n(ax_b, ay_b);
   for (std::size_t i = 0; i < module_count; ++i) {
-    const double f_trac_i = max_tire_force_for_module_n(i, ax_b, ay_b);
-    if (std::isfinite(f_trac_i) &&
-        std::hypot(kin[i].f_long_req, kin[i].f_lat_req) > f_trac_i + 1e-6) {
+    if (std::isfinite(f_trac[i]) &&
+        std::hypot(kin[i].f_long_req, kin[i].f_lat_req) > f_trac[i] + 1e-6) {
       return false;
     }
   }
@@ -943,9 +988,7 @@ ChassisAccel SwerveDynamicModel::ProjectAccelerationField(
   std::array<double, kMaxModules> f_lat{};
 
   for (int pass = 0; pass < max_cg_passes; ++pass) {
-    for (std::size_t i = 0; i < module_count; ++i) {
-      f_trac[i] = max_tire_force_for_module_n(i, ax_eff, ay_eff);
-    }
+    f_trac = max_tire_forces_n(ax_eff, ay_eff);
     v_bus = SolveBusVoltageForClamped(*this, kin, f_trac, measured_supply_v,
                                       f_long, f_lat);
 

@@ -203,6 +203,15 @@ struct SwerveDynamicModel {
   // +inf when traction_coefficient <= 0.
   double max_tire_force_per_module_n() const noexcept;
 
+  // Per-module quasi-static tire friction circle radii in Newtons under body
+  // acceleration `(ax_body_mps2, ay_body_mps2)`, scaled by `traction_margin *
+  // extra_margin`, conserving exact total weight `sum(N_i) == mass * g` across
+  // liftoff and asymmetric layouts. Returns +inf entries when
+  // `traction_coefficient <= 0`.
+  std::array<double, kMaxModules> max_tire_forces_n(
+      double ax_body_mps2 = 0.0, double ay_body_mps2 = 0.0,
+      double extra_margin = 1.0) const noexcept;
+
   // Per-module quasi-static tire friction circle radius in Newtons under body
   // acceleration `(ax_body_mps2, ay_body_mps2)`, scaled by `traction_margin *
   // extra_margin`. Returns +inf when `traction_coefficient <= 0`.

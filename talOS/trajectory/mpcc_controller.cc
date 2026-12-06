@@ -41,12 +41,44 @@ void RequireNonNegative(double value, const char* name) {
 }
 
 void ClampDisk2D(double& x, double& y, double radius) noexcept {
-  const double norm = std::hypot(x, y);
-  if (norm > radius && norm > 0.0) {
-    const double scale = radius / norm;
-    x *= scale;
-    y *= scale;
+  if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(radius) ||
+      radius <= 0.0) {
+    x = 0.0;
+    y = 0.0;
+    return;
   }
+  const double max_abs = std::max(std::abs(x), std::abs(y));
+  if (max_abs == 0.0) return;
+  const double sx = x / max_abs;
+  const double sy = y / max_abs;
+  const double unit_norm = std::hypot(sx, sy);  // in [1, sqrt(2)]
+  const double norm = max_abs * unit_norm;
+  if (!std::isfinite(norm) || norm > radius) {
+    const double inv_u = 1.0 / unit_norm;
+    x = (sx * inv_u) * radius;
+    y = (sy * inv_u) * radius;
+  }
+}
+
+inline void AccumulateMaxResidual(double& acc, double val,
+                                  bool& nonfinite) noexcept {
+  if (!std::isfinite(val)) {
+    nonfinite = true;
+    return;
+  }
+  if (val > acc) acc = val;
+}
+
+template <typename Derived>
+void AccumulateInfNormResidual(double& acc,
+                               const Eigen::MatrixBase<Derived>& vec,
+                               double scale, bool& nonfinite) noexcept {
+  if (!vec.allFinite() || !std::isfinite(scale)) {
+    nonfinite = true;
+    return;
+  }
+  const double val = scale * vec.template lpNorm<Eigen::Infinity>();
+  AccumulateMaxResidual(acc, val, nonfinite);
 }
 
 void RotateToField(double vx_r, double vy_r, double yaw_rad, double& vx_f,
@@ -380,8 +412,13 @@ MpccOutput MpccController::step(const SpatialPath& path,
       !std::isfinite(supply_voltage_v)) {
     has_predicted_horizon_ = false;
     out.used_fallback = true;
+    out.primal_residual = std::numeric_limits<double>::infinity();
+    out.dual_residual = std::numeric_limits<double>::infinity();
     return out;
   }
+  // Cap effective integration horizon to prevent overflow on extreme cmd_dt_s
+  // (e.g. 1e308) while preserving exact sub-microsecond behavior.
+  const double step_dt_s = std::min(cmd_dt_s, 10.0);
 
   double vx_f = measured_vx_mps;
   double vy_f = measured_vy_mps;
@@ -485,7 +522,7 @@ MpccOutput MpccController::step(const SpatialPath& path,
       std::abs(s0 - warm_x_[0](6)) <= 0.50;
 
   if (warm_close) {
-    const double shift_steps = std::clamp(cmd_dt_s / dt, 0.0, 1.0);
+    const double shift_steps = std::clamp(step_dt_s / dt, 0.0, 1.0);
     ws_.s_bar[0] = s0;
     ws_.ws_px[0] = mx;
     ws_.ws_py[0] = my;
@@ -910,14 +947,16 @@ MpccOutput MpccController::step(const SpatialPath& path,
       // capped by measured supply voltage if supplied).
       ds.supply_v = dyn.PredictSupplyVoltageFromWheelForces(warm_f_long, v_long,
                                                             supply_voltage_v);
+      const std::array<double, SwerveDynamicModel::kMaxModules> r_tires =
+          dyn.max_tire_forces_n(ds.ax_b_lin, ds.ay_b_lin,
+                                config_.dynamics_margin);
 
       for (std::size_t i = 0; i < SwerveDynamicModel::kMaxModules; ++i) {
         if (i >= n_mod) {
           ds.wheels[i] = {1.0, 0.0, 0.0, 0.0, false, 0.0, 0.0, 0.0};
           continue;
         }
-        const double r_tire = dyn.max_tire_force_for_module_n(
-            i, ds.ax_b_lin, ds.ay_b_lin, config_.dynamics_margin);
+        const double r_tire = r_tires[i];
         ds.wheels[i].v_long_mps = v_long[i];
         ds.wheels[i].r_tire_n = r_tire;
         ds.wheels[i].is_omni = is_omni[i];
@@ -1006,6 +1045,7 @@ MpccOutput MpccController::step(const SpatialPath& path,
 
         double r_prim = 0.0;
         double r_dual = 0.0;
+        bool nonfinite = false;
 
         // Control consensus projection: exact per-wheel Disk ∩ Strip + v_s box.
         for (int k = 0; k < kN; ++k) {
@@ -1013,6 +1053,10 @@ MpccOutput MpccController::step(const SpatialPath& path,
           const DynControlVec u_hat = kAdmmRelax * ws_.dyn_u[k] +
                                       (1.0 - kAdmmRelax) * ws_.dyn_z_u_prev[k];
           const DynControlVec u_tilde = u_hat + ws_.dyn_y_u[k];
+          if (!u_tilde.allFinite()) {
+            nonfinite = true;
+            break;
+          }
           const DynStageConstraint& ds = ws_.dyn_stage[k];
 
           DynControlVec z_new = DynControlVec::Zero();
@@ -1033,27 +1077,36 @@ MpccOutput MpccController::step(const SpatialPath& path,
           // Metric-consistent primal/dual residuals (forces scaled by 1/s_f to
           // m/s^2 so tolerances match the scalar solver).
           for (int j = 0; j < kDynNu - 1; ++j) {
-            r_prim =
-                std::max(r_prim, std::abs(ws_.dyn_u[k](j) - z_new(j)) * inv_sf);
-            r_dual = std::max(
+            AccumulateMaxResidual(r_prim,
+                                  std::abs(ws_.dyn_u[k](j) - z_new(j)) * inv_sf,
+                                  nonfinite);
+            AccumulateMaxResidual(
                 r_dual,
-                rho_u * std::abs(z_new(j) - ws_.dyn_z_u_prev[k](j)) * inv_sf);
+                rho_u * std::abs(z_new(j) - ws_.dyn_z_u_prev[k](j)) * inv_sf,
+                nonfinite);
           }
-          r_prim = std::max(
-              r_prim, std::abs(ws_.dyn_u[k](kDynNu - 1) - z_new(kDynNu - 1)));
-          r_dual = std::max(r_dual,
-                            rho_u * std::abs(z_new(kDynNu - 1) -
-                                             ws_.dyn_z_u_prev[k](kDynNu - 1)));
+          AccumulateMaxResidual(
+              r_prim, std::abs(ws_.dyn_u[k](kDynNu - 1) - z_new(kDynNu - 1)),
+              nonfinite);
+          AccumulateMaxResidual(
+              r_dual,
+              rho_u *
+                  std::abs(z_new(kDynNu - 1) - ws_.dyn_z_u_prev[k](kDynNu - 1)),
+              nonfinite);
         }
 
         // State consensus projection (corridor, obstacles, velocity, progress).
         ws_.z_x[0] = x0;
         ws_.y_x[0].setZero();
-        for (int k = 1; k <= kN; ++k) {
+        for (int k = 1; k <= kN && !nonfinite; ++k) {
           ws_.z_x_prev[k] = ws_.z_x[k];
           const StateVec x_hat =
               kAdmmRelax * ws_.x[k] + (1.0 - kAdmmRelax) * ws_.z_x_prev[k];
           const StateVec x_tilde = x_hat + ws_.y_x[k];
+          if (!x_tilde.allFinite()) {
+            nonfinite = true;
+            break;
+          }
           const StageConstraint& st = ws_.stage[k];
 
           double zx = x_tilde(0);
@@ -1080,19 +1133,20 @@ MpccOutput MpccController::step(const SpatialPath& path,
           ws_.z_x[k] << zx, zy, x_tilde(2), zvx, zvy, zomega, zs;
 
           ws_.y_x[k] += x_hat - ws_.z_x[k];
-          r_prim = std::max(r_prim,
-                            (ws_.x[k] - ws_.z_x[k]).lpNorm<Eigen::Infinity>());
-          r_dual = std::max(
-              r_dual,
-              rho_x * (ws_.z_x[k] - ws_.z_x_prev[k]).lpNorm<Eigen::Infinity>());
+          AccumulateInfNormResidual(r_prim, ws_.x[k] - ws_.z_x[k], 1.0,
+                                    nonfinite);
+          AccumulateInfNormResidual(r_dual, ws_.z_x[k] - ws_.z_x_prev[k], rho_x,
+                                    nonfinite);
         }
 
-        last_r_prim = r_prim;
-        last_r_dual = r_dual;
-        if (!std::isfinite(r_prim) || !std::isfinite(r_dual)) {
+        if (nonfinite || !std::isfinite(r_prim) || !std::isfinite(r_dual)) {
+          last_r_prim = std::numeric_limits<double>::infinity();
+          last_r_dual = std::numeric_limits<double>::infinity();
           solve_ok = false;
           break;
         }
+        last_r_prim = r_prim;
+        last_r_dual = r_dual;
         if (r_prim <= config_.primal_tolerance &&
             r_dual <= config_.dual_tolerance) {
           converged = true;
@@ -1102,80 +1156,92 @@ MpccOutput MpccController::step(const SpatialPath& path,
     }
 
     if (solve_ok) {
-      if (!ws_.dyn_z_u[0].allFinite() || !ws_.x[1].allFinite()) {
-        solve_ok = false;
-      } else {
-        // Self-consistent battery-sag tightening: if the solved wheel forces
-        // draw more current than the warm-start voltage assumed (e.g. sudden
-        // throttle step at high speed), bracket the exact sagged bus voltage
-        // and tighten `ws_.dyn_z_u[k]` onto the true sagged Disk ∩ Strip set.
-        const SwerveDynamicModel& dyn = *config_.dynamics;
-        const std::size_t n_mod = dyn.module_count;
-        for (int k = 0; k < kN; ++k) {
-          DynStageConstraint& ds = ws_.dyn_stage[k];
-          std::array<double, SwerveDynamicModel::kMaxModules> v_long{};
-          std::array<double, SwerveDynamicModel::kMaxModules> f_long{};
-          const auto eval_sag = [&](const DynControlVec& z_cand) noexcept {
-            for (std::size_t i = 0; i < n_mod; ++i) {
-              const WheelStageBound& wb = ds.wheels[i];
-              v_long[i] = wb.v_long_mps;
-              const double fx = z_cand(static_cast<int>(2 * i));
-              const double fy = z_cand(static_cast<int>(2 * i + 1));
-              f_long[i] =
-                  wb.is_omni ? std::hypot(fx, fy) : (wb.ux * fx + wb.uy * fy);
-            }
-            return dyn.PredictSupplyVoltageFromWheelForces(f_long, v_long,
-                                                           supply_voltage_v);
-          };
-          const double v_act0 = eval_sag(ws_.dyn_z_u[k]);
-          if (v_act0 < ds.supply_v - 5e-3) {
-            const DynControlVec z_orig = ws_.dyn_z_u[k];
-            double lo = v_act0;
-            double hi = ds.supply_v;
-            auto project_at_v = [&](double v_bus,
-                                    DynControlVec& z_out) noexcept {
-              z_out = z_orig;
-              for (std::size_t i = 0; i < n_mod; ++i) {
-                WheelStageBound& wb = ds.wheels[i];
-                const WheelForceBounds bounds =
-                    dyn.WheelLongitudinalForceBounds(i, wb.v_long_mps, v_bus);
-                if (wb.is_omni) {
-                  const double f_stall = std::max(
-                      0.0,
-                      std::min(std::abs(bounds.min_n), std::abs(bounds.max_n)));
-                  const double r_omni = std::isfinite(wb.r_tire_n)
-                                            ? std::min(wb.r_tire_n, f_stall)
-                                            : f_stall;
-                  wb.max_radius_n = r_omni;
-                  wb.min_long_n = -r_omni;
-                  wb.max_long_n = r_omni;
-                } else {
-                  wb.max_radius_n = wb.r_tire_n;
-                  wb.min_long_n = bounds.min_n;
-                  wb.max_long_n = bounds.max_n;
-                }
-                const WheelForce2D p = ProjectDiskIntersectStrip(
-                    z_orig(static_cast<int>(2 * i)),
-                    z_orig(static_cast<int>(2 * i + 1)), wb.ux, wb.uy,
-                    wb.max_radius_n, wb.min_long_n, wb.max_long_n);
-                z_out(static_cast<int>(2 * i)) = p.fx_n;
-                z_out(static_cast<int>(2 * i + 1)) = p.fy_n;
-              }
-            };
-            DynControlVec z_mid = z_orig;
-            for (int b_it = 0; b_it < 6; ++b_it) {
-              const double mid = 0.5 * (lo + hi);
-              project_at_v(mid, z_mid);
-              const double v_mid = eval_sag(z_mid);
-              if (v_mid >= mid) {
-                lo = mid;
-              } else {
-                hi = mid;
-              }
-            }
-            project_at_v(lo, ws_.dyn_z_u[k]);
-            ds.supply_v = lo;
+      for (int k = 0; k <= kN && solve_ok; ++k) {
+        if (!ws_.x[k].allFinite() || !ws_.z_x[k].allFinite() ||
+            !ws_.y_x[k].allFinite()) {
+          solve_ok = false;
+        }
+      }
+      for (int k = 0; k < kN && solve_ok; ++k) {
+        if (!ws_.dyn_z_u[k].allFinite() || !ws_.dyn_y_u[k].allFinite()) {
+          solve_ok = false;
+        }
+      }
+    }
+    if (solve_ok) {
+      // Self-consistent battery-sag tightening: if the solved wheel forces
+      // draw more current than the warm-start voltage assumed (e.g. sudden
+      // throttle step at high speed), bracket the exact sagged bus voltage
+      // and tighten `ws_.dyn_z_u[k]` onto the true sagged Disk ∩ Strip set.
+      const SwerveDynamicModel& dyn = *config_.dynamics;
+      const std::size_t n_mod = dyn.module_count;
+      for (int k = 0; k < kN; ++k) {
+        DynStageConstraint& ds = ws_.dyn_stage[k];
+        std::array<double, SwerveDynamicModel::kMaxModules> v_long{};
+        std::array<double, SwerveDynamicModel::kMaxModules> f_long{};
+        const auto eval_sag = [&](const DynControlVec& z_cand) noexcept {
+          for (std::size_t i = 0; i < n_mod; ++i) {
+            const WheelStageBound& wb = ds.wheels[i];
+            v_long[i] = wb.v_long_mps;
+            const double fx = z_cand(static_cast<int>(2 * i));
+            const double fy = z_cand(static_cast<int>(2 * i + 1));
+            f_long[i] =
+                wb.is_omni ? std::hypot(fx, fy) : (wb.ux * fx + wb.uy * fy);
           }
+          return dyn.PredictSupplyVoltageFromWheelForces(f_long, v_long,
+                                                         supply_voltage_v);
+        };
+        const double v_act0 = eval_sag(ws_.dyn_z_u[k]);
+        if (v_act0 < ds.supply_v - 5e-3) {
+          const DynControlVec z_orig = ws_.dyn_z_u[k];
+          double lo = v_act0;
+          double hi = ds.supply_v;
+          auto project_at_v = [&](double v_bus, DynControlVec& z_out) noexcept {
+            z_out = z_orig;
+            for (std::size_t i = 0; i < n_mod; ++i) {
+              WheelStageBound& wb = ds.wheels[i];
+              const WheelForceBounds bounds =
+                  dyn.WheelLongitudinalForceBounds(i, wb.v_long_mps, v_bus);
+              if (wb.is_omni) {
+                const double f_stall = std::max(
+                    0.0,
+                    std::min(std::abs(bounds.min_n), std::abs(bounds.max_n)));
+                const double r_omni = std::isfinite(wb.r_tire_n)
+                                          ? std::min(wb.r_tire_n, f_stall)
+                                          : f_stall;
+                wb.max_radius_n = r_omni;
+                wb.min_long_n = -r_omni;
+                wb.max_long_n = r_omni;
+              } else {
+                wb.max_radius_n = wb.r_tire_n;
+                wb.min_long_n = bounds.min_n;
+                wb.max_long_n = bounds.max_n;
+              }
+              const WheelForce2D p = ProjectDiskIntersectStrip(
+                  z_orig(static_cast<int>(2 * i)),
+                  z_orig(static_cast<int>(2 * i + 1)), wb.ux, wb.uy,
+                  wb.max_radius_n, wb.min_long_n, wb.max_long_n);
+              z_out(static_cast<int>(2 * i)) = p.fx_n;
+              z_out(static_cast<int>(2 * i + 1)) = p.fy_n;
+            }
+          };
+          DynControlVec z_mid = z_orig;
+          for (int b_it = 0; b_it < 6; ++b_it) {
+            const double mid = 0.5 * (lo + hi);
+            project_at_v(mid, z_mid);
+            const double v_mid = eval_sag(z_mid);
+            if (v_mid >= mid) {
+              lo = mid;
+            } else {
+              hi = mid;
+            }
+          }
+          project_at_v(lo, ws_.dyn_z_u[k]);
+          ds.supply_v = lo;
+        }
+        if (!ws_.dyn_z_u[k].allFinite()) {
+          solve_ok = false;
+          break;
         }
       }
     }
@@ -1239,12 +1305,17 @@ MpccOutput MpccController::step(const SpatialPath& path,
 
         double r_prim = 0.0;
         double r_dual = 0.0;
+        bool nonfinite = false;
 
         for (int k = 0; k < kN; ++k) {
           ws_.z_u_prev[k] = ws_.z_u[k];
           const ControlVec u_hat =
               kAdmmRelax * ws_.u[k] + (1.0 - kAdmmRelax) * ws_.z_u_prev[k];
           const ControlVec u_tilde = u_hat + ws_.y_u[k];
+          if (!u_tilde.allFinite()) {
+            nonfinite = true;
+            break;
+          }
           double ax = u_tilde(0);
           double ay = u_tilde(1);
           double alpha = u_tilde(2);
@@ -1255,20 +1326,23 @@ MpccOutput MpccController::step(const SpatialPath& path,
           ws_.z_u[k] << ax, ay, alpha, vs;
 
           ws_.y_u[k] += u_hat - ws_.z_u[k];
-          r_prim = std::max(r_prim,
-                            (ws_.u[k] - ws_.z_u[k]).lpNorm<Eigen::Infinity>());
-          r_dual = std::max(
-              r_dual,
-              rho_u * (ws_.z_u[k] - ws_.z_u_prev[k]).lpNorm<Eigen::Infinity>());
+          AccumulateInfNormResidual(r_prim, ws_.u[k] - ws_.z_u[k], 1.0,
+                                    nonfinite);
+          AccumulateInfNormResidual(r_dual, ws_.z_u[k] - ws_.z_u_prev[k], rho_u,
+                                    nonfinite);
         }
 
         ws_.z_x[0] = x0;
         ws_.y_x[0].setZero();
-        for (int k = 1; k <= kN; ++k) {
+        for (int k = 1; k <= kN && !nonfinite; ++k) {
           ws_.z_x_prev[k] = ws_.z_x[k];
           const StateVec x_hat =
               kAdmmRelax * ws_.x[k] + (1.0 - kAdmmRelax) * ws_.z_x_prev[k];
           const StateVec x_tilde = x_hat + ws_.y_x[k];
+          if (!x_tilde.allFinite()) {
+            nonfinite = true;
+            break;
+          }
           const StageConstraint& st = ws_.stage[k];
 
           double zx = x_tilde(0);
@@ -1295,19 +1369,20 @@ MpccOutput MpccController::step(const SpatialPath& path,
           ws_.z_x[k] << zx, zy, x_tilde(2), zvx, zvy, zomega, zs;
 
           ws_.y_x[k] += x_hat - ws_.z_x[k];
-          r_prim = std::max(r_prim,
-                            (ws_.x[k] - ws_.z_x[k]).lpNorm<Eigen::Infinity>());
-          r_dual = std::max(
-              r_dual,
-              rho_x * (ws_.z_x[k] - ws_.z_x_prev[k]).lpNorm<Eigen::Infinity>());
+          AccumulateInfNormResidual(r_prim, ws_.x[k] - ws_.z_x[k], 1.0,
+                                    nonfinite);
+          AccumulateInfNormResidual(r_dual, ws_.z_x[k] - ws_.z_x_prev[k], rho_x,
+                                    nonfinite);
         }
 
-        last_r_prim = r_prim;
-        last_r_dual = r_dual;
-        if (!std::isfinite(r_prim) || !std::isfinite(r_dual)) {
+        if (nonfinite || !std::isfinite(r_prim) || !std::isfinite(r_dual)) {
+          last_r_prim = std::numeric_limits<double>::infinity();
+          last_r_dual = std::numeric_limits<double>::infinity();
           solve_ok = false;
           break;
         }
+        last_r_prim = r_prim;
+        last_r_dual = r_dual;
         if (r_prim <= config_.primal_tolerance &&
             r_dual <= config_.dual_tolerance) {
           converged = true;
@@ -1317,14 +1392,24 @@ MpccOutput MpccController::step(const SpatialPath& path,
     }
 
     if (solve_ok) {
-      if (!ws_.z_u[0].allFinite() || !ws_.x[1].allFinite()) {
-        solve_ok = false;
+      for (int k = 0; k <= kN && solve_ok; ++k) {
+        if (!ws_.x[k].allFinite() || !ws_.z_x[k].allFinite() ||
+            !ws_.y_x[k].allFinite()) {
+          solve_ok = false;
+        }
+      }
+      for (int k = 0; k < kN && solve_ok; ++k) {
+        if (!ws_.z_u[k].allFinite() || !ws_.y_u[k].allFinite()) {
+          solve_ok = false;
+        }
       }
     }
   }
 
-  out.primal_residual = std::isfinite(last_r_prim) ? last_r_prim : 0.0;
-  out.dual_residual = std::isfinite(last_r_dual) ? last_r_dual : 0.0;
+  out.primal_residual =
+      solve_ok ? last_r_prim : std::numeric_limits<double>::infinity();
+  out.dual_residual =
+      solve_ok ? last_r_dual : std::numeric_limits<double>::infinity();
   out.iteration_cap_hit =
       solve_ok && !converged && (iters_done >= config_.max_iterations);
 
@@ -1389,9 +1474,9 @@ MpccOutput MpccController::step(const SpatialPath& path,
     const double ax0 = predicted_horizon_[0].ax_field_mps2;
     const double ay0 = predicted_horizon_[0].ay_field_mps2;
     const double alpha0 = predicted_horizon_[0].alpha_radps2;
-    vx_cmd_f = vx_f + ax0 * cmd_dt_s;
-    vy_cmd_f = vy_f + ay0 * cmd_dt_s;
-    omega_cmd = measured_omega_radps + alpha0 * cmd_dt_s;
+    vx_cmd_f = vx_f + ax0 * step_dt_s;
+    vy_cmd_f = vy_f + ay0 * step_dt_s;
+    omega_cmd = measured_omega_radps + alpha0 * step_dt_s;
     ClampDisk2D(vx_cmd_f, vy_cmd_f, v_max_0);
     omega_cmd = std::clamp(omega_cmd, -w_max_global, w_max_global);
 
@@ -1427,30 +1512,58 @@ MpccOutput MpccController::step(const SpatialPath& path,
         std::clamp(config_.fallback_heading_gain * heading_err0, -w_max_global,
                    w_max_global);
 
-    double ax0 = (vx_des - vx_f) / cmd_dt_s;
-    double ay0 = (vy_des - vy_f) / cmd_dt_s;
-    double alpha0 = (omega_des - measured_omega_radps) / cmd_dt_s;
-    if (config_.dynamics) {
-      const ChassisAccel proj = config_.dynamics->ProjectAccelerationField(
-          myaw, vx_f, vy_f, measured_omega_radps, ax0, ay0, alpha0,
-          supply_voltage_v);
-      ax0 = proj.ax_mps2;
-      ay0 = proj.ay_mps2;
-      alpha0 = proj.alpha_radps2;
+    if (step_dt_s < 1e-6) {
+      // Sub-microsecond tick: avoid overflow in (v_des - v) / dt by clamping
+      // velocity delta directly.
+      double dvx = vx_des - vx_f;
+      double dvy = vy_des - vy_f;
+      ClampDisk2D(dvx, dvy, a_max_0 * step_dt_s);
+      const double domega =
+          std::clamp(omega_des - measured_omega_radps,
+                     -config_.max_angular_accel_radps2 * step_dt_s,
+                     config_.max_angular_accel_radps2 * step_dt_s);
+      vx_cmd_f = vx_f + dvx;
+      vy_cmd_f = vy_f + dvy;
+      omega_cmd = measured_omega_radps + domega;
     } else {
-      ClampDisk2D(ax0, ay0, a_max_0);
-      alpha0 = std::clamp(alpha0, -config_.max_angular_accel_radps2,
-                          config_.max_angular_accel_radps2);
+      double ax0 = (vx_des - vx_f) / step_dt_s;
+      double ay0 = (vy_des - vy_f) / step_dt_s;
+      double alpha0 = (omega_des - measured_omega_radps) / step_dt_s;
+      if (config_.dynamics) {
+        const ChassisAccel proj = config_.dynamics->ProjectAccelerationField(
+            myaw, vx_f, vy_f, measured_omega_radps, ax0, ay0, alpha0,
+            supply_voltage_v);
+        ax0 = proj.ax_mps2;
+        ay0 = proj.ay_mps2;
+        alpha0 = proj.alpha_radps2;
+      } else {
+        ClampDisk2D(ax0, ay0, a_max_0);
+        alpha0 = std::clamp(alpha0, -config_.max_angular_accel_radps2,
+                            config_.max_angular_accel_radps2);
+      }
+      vx_cmd_f = vx_f + ax0 * step_dt_s;
+      vy_cmd_f = vy_f + ay0 * step_dt_s;
+      omega_cmd = measured_omega_radps + alpha0 * step_dt_s;
     }
-    vx_cmd_f = vx_f + ax0 * cmd_dt_s;
-    vy_cmd_f = vy_f + ay0 * cmd_dt_s;
-    omega_cmd = measured_omega_radps + alpha0 * cmd_dt_s;
     ClampDisk2D(vx_cmd_f, vy_cmd_f, v_max_0);
     omega_cmd = std::clamp(omega_cmd, -w_max_global, w_max_global);
     has_warm_start_ = false;
     has_predicted_horizon_ = false;
     out.used_fallback = true;
     out.iterations = iters_done;
+  }
+
+  // Final fail-closed finiteness guard before publishing velocities.
+  if (!std::isfinite(vx_cmd_f) || !std::isfinite(vy_cmd_f) ||
+      !std::isfinite(omega_cmd)) {
+    vx_cmd_f = 0.0;
+    vy_cmd_f = 0.0;
+    omega_cmd = 0.0;
+    has_warm_start_ = false;
+    has_predicted_horizon_ = false;
+    out.used_fallback = true;
+    out.primal_residual = std::numeric_limits<double>::infinity();
+    out.dual_residual = std::numeric_limits<double>::infinity();
   }
 
   if (frame == SpeedsFrame::kRobot) {
@@ -1460,6 +1573,17 @@ MpccOutput MpccController::step(const SpatialPath& path,
     out.vy_mps = vy_cmd_f;
   }
   out.omega_radps = omega_cmd;
+  if (!std::isfinite(out.vx_mps) || !std::isfinite(out.vy_mps) ||
+      !std::isfinite(out.omega_radps)) {
+    out.vx_mps = 0.0;
+    out.vy_mps = 0.0;
+    out.omega_radps = 0.0;
+    has_warm_start_ = false;
+    has_predicted_horizon_ = false;
+    out.used_fallback = true;
+    out.primal_residual = std::numeric_limits<double>::infinity();
+    out.dual_residual = std::numeric_limits<double>::infinity();
+  }
   s_hint_ = s0;
   return out;
 }

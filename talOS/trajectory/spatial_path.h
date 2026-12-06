@@ -285,7 +285,7 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(
     std::string_view json, std::string_view source = "<memory>");
 
 // Serializes a `SpatialPathSpec` into deterministic, canonical v1 `.path.json`
-// with fixed key ordering, trimmed `%.4f` numeric formatting, and one item per
+// with fixed key ordering, trimmed `%.6f` numeric formatting, and one item per
 // line so single-waypoint edits produce minimal 1-line git diffs. Throws
 // std::invalid_argument on non-finite values.
 std::string SerializeSpatialPathSpec(const SpatialPathSpec& spec);
