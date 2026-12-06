@@ -305,8 +305,9 @@ fast defense-in-depth in `tools/source_lints.sh` without requiring Bazel.
 
 A well-formed query that sees nothing would pass every check it judges, so
 the Bazel checks also fail closed on their own blindness (run_controls):
-two dependencies ARCHITECTURE.md requires (talOS/devices reaches talOS/node;
-non-testonly talOS/trajectory depends directly on talOS/geometry) must come
+three dependencies ARCHITECTURE.md requires (talOS/devices reaches talOS/node;
+non-testonly talOS/trajectory depends directly on talOS/geometry and on
+talOS/dynamics) must come
 back through the same queries, each shape of set the checks render (its
 filters) must match a target in at least one check, and the visibility
 queries must report the public `//talOS/node:node`.
@@ -942,6 +943,11 @@ def controls():
         Check("control: non-testonly talOS/trajectory depends directly on "
               "talOS/geometry",
               "talOS/trajectory/...", ("talOS/geometry/...",), kind="direct",
+              source=Set(("talOS/trajectory/...",), rules_only=True,
+                         except_testonly=True)),
+        Check("control: non-testonly talOS/trajectory depends directly on "
+              "talOS/dynamics",
+              "talOS/trajectory/...", ("talOS/dynamics/...",), kind="direct",
               source=Set(("talOS/trajectory/...",), rules_only=True,
                          except_testonly=True)),
     )

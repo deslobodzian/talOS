@@ -5,8 +5,8 @@ for [Choreo](https://choreo.autos) `.traj` files and version-1 `.path.json`
 spatial paths, a straight-line generator, alliance flips, `SwerveDynamicModel`,
 `HolonomicFollower`, and `MpccController` (online Model Predictive Contouring
 Control). A library beside the node stack: it depends on
-[`talOS/geometry`](../geometry/README.md), `@eigen3` and `@nlohmann_json` only,
-never on `talOS/node` or a robot. REQ-DEV-13 (loading), REQ-DEV-14 (markers,
+[`talOS/geometry`](../geometry/README.md), `//talOS/dynamics:dc_motor_model`,
+`@eigen3` and `@nlohmann_json` only, never on `talOS/node` or a robot. REQ-DEV-13 (loading), REQ-DEV-14 (markers,
 flip), REQ-DEV-15 (followers) and REQ-DEV-20 (straight lines) state what it
 does; REQ-RT-06 covers the per-tick calls.
 
@@ -295,7 +295,7 @@ runaway clock.
 Version-1 JSON schema (`kSpatialPathSchemaVersion = 1`). `ParseSpatialPathSpec`
 and `ParseSpatialPath` never throw; error messages start with `<source>: ` and
 cap what follows at 200 bytes. `SerializeSpatialPathSpec` writes canonical JSON
-with fixed key order, trimmed `%.4f` formatting, and one waypoint/zone/obstacle/
+with fixed key order, trimmed `%.6f` formatting, and one waypoint/zone/obstacle/
 event per line so editing a single waypoint produces a 1-line diff and
 `Serialize(Parse(Serialize(s))) == Serialize(s)` holds byte-for-byte.
 
@@ -341,8 +341,10 @@ event per line so editing a single waypoint produces a 1-line diff and
 - `events` (or `markers`, never both; optional): non-empty `name`, optional
   `action`, and exactly one of `s_m`, `at_s_m`, `at_frac` (`[0, 1]`), or
   `at_distance_before_end_m` (`[0, L]`).
-- Unknown versions, unknown keys, non-finite values, or conflicting aliases /
-  position keys are refused.
+- Unknown versions, duplicate JSON keys, unknown keys, non-finite or
+  out-of-range values (positive scalars outside `[1e-5, 1e6]`, non-negative
+  scalars outside `[0, 1e6]`, angles outside `[-1e6, 1e6]`), or conflicting
+  aliases / position keys are refused.
 
 ## `SwerveDynamicModel` and `BatteryVoltageEstimator`
 
@@ -357,7 +359,7 @@ depending on `talOS/hardware` or `talOS/node`.
   (backed by `talos::dynamics::DcMotorSpec`) plus gear ratio, stator/supply
   current limits, voltage ceiling, and optional `max_wheel_rps`.
 - `cg_height_m` (`>= 0`, default `0.0`): center-of-gravity height for
-  quasi-static load transfer (`talos::dynamics::QuasiStaticNormalForce`),
+  quasi-static load transfer (`talos::dynamics::QuasiStaticNormalForces`),
   unloading the front axle during forward launch and loading it during braking.
 - `BatterySpec`: `nominal_voltage_v`, `internal_resistance_ohm`,
   `base_current_a`, `brownout_voltage_v`, and `non_drive_current_a` (`>= 0`,
@@ -431,8 +433,9 @@ const auto out = mpcc.step(path, measured_pose, vx_mps, vy_mps, omega_radps,
 formatter (`FormatRoutineStep`) for autonomous routine step strings shared
 between runtime autonomous nodes and Studio tooling: `mpcc <path>`,
 `follow <traj> [split <index>]`, `drive_to <pose>`, `wait <seconds>`,
-`do <action>`, `start <action>`, and `stop <subsystem>[:<source>]`. Floating-
-point wait durations are parsed strictly with `std::strtod` (no floating-point
+`do <action>`, `start <action>`, and `stop <subsystem>[:<source>]`. Wait
+durations must be strictly positive (`(0, kMaxTime_s]`, no sign prefix or
+hex floats) and are parsed strictly with `std::strtod` (no floating-point
 `std::from_chars`, preserving macOS 13.4+ portability).
 
 ## Tests

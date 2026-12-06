@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "talOS/trajectory/choreo.h"
+
 namespace talos::trajectory {
 namespace {
 
@@ -30,9 +32,10 @@ TEST(RoutineGrammarTest, ParsesFormatsAndRoundTripsAllVerbs) {
                    .split_index = 12U}},
       {"drive_to pose_a-1.0",
        RoutineStep{.kind = RoutineStepKind::kDriveTo, .target = "pose_a-1.0"}},
-      {"wait 0", RoutineStep{.kind = RoutineStepKind::kWait, .wait_s = 0.0}},
       {"wait 0.75",
        RoutineStep{.kind = RoutineStepKind::kWait, .wait_s = 0.75}},
+      {"wait 3600",
+       RoutineStep{.kind = RoutineStepKind::kWait, .wait_s = 3600.0}},
       {"do score_high",
        RoutineStep{.kind = RoutineStepKind::kDo, .target = "score_high"}},
       {"start intake_run",
@@ -59,8 +62,9 @@ TEST(RoutineGrammarTest, ParsesFormatsAndRoundTripsAllVerbs) {
 }
 
 // Guards: malformed routine steps, unknown verbs, invalid identifiers,
-// non-finite/negative/hex/trailing-junk wait durations, invalid split indices,
-// and malformed stop targets are rejected without throwing.
+// leading '+', zero/negative/excessive/hex/trailing-junk wait durations,
+// invalid split indices, and malformed stop targets are rejected without
+// throwing, and FormatRoutineStep refuses invalid wait bounds.
 // REQ-DEV-13
 TEST(RoutineGrammarTest, RejectsMalformedStepsAndInvalidFormatting) {
   const std::vector<std::string> bad_lines{
@@ -87,7 +91,12 @@ TEST(RoutineGrammarTest, RejectsMalformedStepsAndInvalidFormatting) {
       "follow traj split 999999999999999999999999999",
       "follow traj split 1 extra",
       "wait",
+      "wait 0",
+      "wait -0",
+      "wait 0.0",
+      "wait +1.5",
       "wait -0.1",
+      "wait 3600.1",
       "wait nan",
       "wait NaN",
       "wait inf",
@@ -115,11 +124,27 @@ TEST(RoutineGrammarTest, RejectsMalformedStepsAndInvalidFormatting) {
       (void)FormatRoutineStep({.kind = RoutineStepKind::kMpcc, .target = ""}),
       std::invalid_argument);
   EXPECT_THROW(
+      (void)FormatRoutineStep({.kind = RoutineStepKind::kWait, .wait_s = 0.0}),
+      std::invalid_argument);
+  EXPECT_THROW(
+      (void)FormatRoutineStep({.kind = RoutineStepKind::kWait, .wait_s = -0.0}),
+      std::invalid_argument);
+  EXPECT_THROW(
       (void)FormatRoutineStep({.kind = RoutineStepKind::kWait, .wait_s = -1.0}),
+      std::invalid_argument);
+  EXPECT_THROW((void)FormatRoutineStep({.kind = RoutineStepKind::kWait,
+                                        .wait_s = kMaxTime_s + 1.0}),
+               std::invalid_argument);
+  EXPECT_THROW(
+      (void)FormatRoutineStep({.kind = RoutineStepKind::kWait, .wait_s = 1e-9}),
       std::invalid_argument);
   EXPECT_THROW((void)FormatRoutineStep(
                    {.kind = RoutineStepKind::kWait,
                     .wait_s = std::numeric_limits<double>::quiet_NaN()}),
+               std::invalid_argument);
+  EXPECT_THROW((void)FormatRoutineStep(
+                   {.kind = RoutineStepKind::kWait,
+                    .wait_s = std::numeric_limits<double>::infinity()}),
                std::invalid_argument);
   EXPECT_THROW((void)FormatRoutineStep({.kind = RoutineStepKind::kStop,
                                         .target = "intake",

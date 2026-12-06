@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <limits>
 
@@ -18,8 +19,6 @@ TEST(DcMotorModel, MotorConstantsAndSteadyStateBalance) {
     const double kt = spec.torque_constant_nm_per_a();
     const double b = spec.no_load_damping_nm_per_radps();
     EXPECT_NEAR(12.0 / r, spec.stall_current_a_at_12v, 1e-9);
-    // At 12 V unloaded free speed, stator current equals free_current_a_at_12v
-    // and electromagnetic torque exactly balances no-load viscous damping.
     const double i_free = (12.0 - ke * spec.free_speed_rps_at_12v) / r;
     EXPECT_NEAR(i_free, spec.free_current_a_at_12v, 1e-9);
     constexpr double kTau = 6.28318530717958647692;
@@ -30,15 +29,12 @@ TEST(DcMotorModel, MotorConstantsAndSteadyStateBalance) {
 // REQ-DEV-10
 TEST(DcMotorModel, LimitWindingVoltageEnforcesStatorSupplyAndLeavesRegenFree) {
   const auto motor = DcMotorSpec::KrakenX60();
-  // Stator cap at stall.
   bool supply_limited = false;
   const double v_stall = LimitWindingVoltage(motor, 12.0, 12.6, 0.0, 12.0, 80.0,
                                              40.0, &supply_limited);
   EXPECT_NEAR(v_stall / motor.resistance_ohm(), 80.0, 1e-9);
   EXPECT_FALSE(supply_limited);
 
-  // Supply cap at high speed (50 rps -> V_bemf ~ 5.97 V, supply_limit 20 A at
-  // 12 V limits power to 240 W, tighter than 80 A stator).
   supply_limited = false;
   const double v_high = LimitWindingVoltage(motor, 12.0, 12.0, 50.0, 12.0, 80.0,
                                             20.0, &supply_limited);
@@ -47,16 +43,12 @@ TEST(DcMotorModel, LimitWindingVoltageEnforcesStatorSupplyAndLeavesRegenFree) {
   const double p_draw = v_high * (v_high - bemf) / motor.resistance_ohm();
   EXPECT_NEAR(p_draw, 20.0 * 12.0, 1e-6);
 
-  // Regenerative braking (V opposite to V - bemf) is not throttled by
-  // supply_limit_a.
   supply_limited = false;
   const double v_regen = LimitWindingVoltage(motor, 0.0, 12.0, 50.0, 12.0, 80.0,
                                              5.0, &supply_limited);
   EXPECT_FALSE(supply_limited);
-  // Bounded only by stator_limit_a (80 A * R below bemf).
   EXPECT_NEAR(v_regen, bemf - 80.0 * motor.resistance_ohm(), 1e-9);
 
-  // Non-finite inputs return 0 safely.
   EXPECT_DOUBLE_EQ(
       LimitWindingVoltage(motor, std::numeric_limits<double>::quiet_NaN(), 12.0,
                           0.0, 12.0, 80.0, 40.0),
@@ -64,33 +56,79 @@ TEST(DcMotorModel, LimitWindingVoltageEnforcesStatorSupplyAndLeavesRegenFree) {
 }
 
 // REQ-DEV-10
-TEST(DcMotorModel, QuasiStaticNormalForceUnloadsFrontAndConservesWeight) {
-  // 60 kg robot, CG height 0.25 m, 4 symmetric wheels at (+-0.30, +-0.30).
+TEST(DcMotorModel,
+     QuasiStaticNormalForcesConservesWeightOnLiftoffAndAsymmetricLayouts) {
   const double mass = 60.0;
   const double h = 0.25;
-  const double sum_x2 = 4.0 * 0.30 * 0.30;
-  const double sum_y2 = 4.0 * 0.30 * 0.30;
-  const double n_static = mass * kGravityMps2 / 4.0;
+  const double mg = mass * kGravityMps2;
+  const std::array<double, 4> xs{0.30, 0.30, -0.30, -0.30};
+  const std::array<double, 4> ys{0.30, -0.30, 0.30, -0.30};
+  std::array<double, 4> n{};
 
-  // cg_height_m == 0 reduces to uniform static load regardless of accel.
-  EXPECT_DOUBLE_EQ(QuasiStaticNormalForce(mass, 0.0, 0.30, 0.30, sum_x2, sum_y2,
-                                          4, 8.0, 4.0),
-                   n_static);
+  // 1. cg_height_m == 0 reduces to uniform static load mg / 4.
+  QuasiStaticNormalForces(mass, 0.0, xs.data(), ys.data(), 4, 8.0, 4.0,
+                          n.data());
+  for (double ni : n) EXPECT_DOUBLE_EQ(ni, mg / 4.0);
 
-  // Forward acceleration ax = 8 m/s^2 unloads front by m*h*x/sum_x2 * ax =
-  // 60 * 0.25 * 0.30 / 0.36 * 8 = 100 N (~68% drop from 147.1 N to 47.1 N).
-  const double n_fl =
-      QuasiStaticNormalForce(mass, h, 0.30, 0.30, sum_x2, sum_y2, 4, 8.0, 0.0);
-  const double n_rl =
-      QuasiStaticNormalForce(mass, h, -0.30, 0.30, sum_x2, sum_y2, 4, 8.0, 0.0);
-  EXPECT_NEAR(n_fl, n_static - 100.0, 1e-9);
-  EXPECT_NEAR(n_rl, n_static + 100.0, 1e-9);
-  EXPECT_NEAR(2.0 * n_fl + 2.0 * n_rl, mass * kGravityMps2, 1e-9);
+  // 2. Moderate forward launch ax = 8 m/s^2 (all 4 grounded): front unloads
+  // by 100 N (~68% drop), rear gains 100 N, sum == mg.
+  QuasiStaticNormalForces(mass, h, xs.data(), ys.data(), 4, 8.0, 0.0, n.data());
+  EXPECT_NEAR(n[0], mg / 4.0 - 100.0, 1e-9);
+  EXPECT_NEAR(n[1], mg / 4.0 - 100.0, 1e-9);
+  EXPECT_NEAR(n[2], mg / 4.0 + 100.0, 1e-9);
+  EXPECT_NEAR(n[3], mg / 4.0 + 100.0, 1e-9);
+  EXPECT_NEAR(n[0] + n[1] + n[2] + n[3], mg, 1e-6);
 
-  // Extreme acceleration floors unloaded normal force at 0 (no negative grip).
-  EXPECT_DOUBLE_EQ(
-      QuasiStaticNormalForce(mass, h, 0.30, 0.30, sum_x2, sum_y2, 4, 20.0, 0.0),
-      0.0);
+  // 3. Hard launch ax = 20 m/s^2 (past pitch liftoff threshold 11.77 m/s^2):
+  // front wheels lift off (N_front == 0), rear wheels share mg exactly (ZERO
+  // phantom traction > mg).
+  QuasiStaticNormalForces(mass, h, xs.data(), ys.data(), 4, 20.0, 0.0,
+                          n.data());
+  EXPECT_DOUBLE_EQ(n[0], 0.0);
+  EXPECT_DOUBLE_EQ(n[1], 0.0);
+  EXPECT_NEAR(n[2], 0.5 * mg, 1e-6);
+  EXPECT_NEAR(n[3], 0.5 * mg, 1e-6);
+  EXPECT_NEAR(n[0] + n[1] + n[2] + n[3], mg, 1e-6);
+
+  // 4. Diagonal decel ax = 7.7, ay = 7.7 m/s^2: FL lifts off (0), remaining 3
+  // wheels satisfy exact vertical + pitch + roll equilibrium with sum == mg.
+  QuasiStaticNormalForces(mass, h, xs.data(), ys.data(), 4, 7.7, 7.7, n.data());
+  EXPECT_DOUBLE_EQ(n[0], 0.0);
+  EXPECT_GT(n[1], 0.0);
+  EXPECT_GT(n[2], 0.0);
+  EXPECT_GT(n[3], 0.0);
+  EXPECT_NEAR(n[0] + n[1] + n[2] + n[3], mg, 1e-6);
+  double pitch_m = 0.0;
+  double roll_m = 0.0;
+  for (std::size_t i = 0; i < 4; ++i) {
+    pitch_m += xs[i] * n[i];
+    roll_m += ys[i] * n[i];
+  }
+  EXPECT_NEAR(pitch_m, -mass * h * 7.7, 1e-6);
+  EXPECT_NEAR(roll_m, -mass * h * 7.7, 1e-6);
+
+  // 5. Extreme diagonal ax = 20, ay = 20 m/s^2: single loaded corner carries
+  // mg exactly (no negative loads, sum == mg).
+  QuasiStaticNormalForces(mass, h, xs.data(), ys.data(), 4, 20.0, 20.0,
+                          n.data());
+  EXPECT_DOUBLE_EQ(n[0], 0.0);
+  EXPECT_DOUBLE_EQ(n[1], 0.0);
+  EXPECT_DOUBLE_EQ(n[2], 0.0);
+  EXPECT_NEAR(n[3], mg, 1e-6);
+
+  // 6. Asymmetric 3-wheel delta (0.35, 0), (-0.25, +0.30), (-0.25, -0.30) at
+  // ax = 8.0 m/s^2: exact weight conservation sum == mg and exact pitch moment.
+  const std::array<double, 3> tri_x{0.35, -0.25, -0.25};
+  const std::array<double, 3> tri_y{0.0, 0.30, -0.30};
+  std::array<double, 3> tri_n{};
+  QuasiStaticNormalForces(mass, h, tri_x.data(), tri_y.data(), 3, 8.0, 0.0,
+                          tri_n.data());
+  for (double ni : tri_n) EXPECT_GE(ni, 0.0);
+  EXPECT_NEAR(tri_n[0] + tri_n[1] + tri_n[2], mg, 1e-6);
+  EXPECT_NEAR(tri_x[0] * tri_n[0] + tri_x[1] * tri_n[1] + tri_x[2] * tri_n[2],
+              -mass * h * 8.0, 1e-6);
+  EXPECT_NEAR(tri_y[0] * tri_n[0] + tri_y[1] * tri_n[1] + tri_y[2] * tri_n[2],
+              0.0, 1e-6);
 }
 
 }  // namespace

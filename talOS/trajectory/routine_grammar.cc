@@ -11,6 +11,8 @@
 #include <string_view>
 #include <vector>
 
+#include "talOS/trajectory/choreo.h"
+
 namespace talos::trajectory {
 namespace {
 
@@ -37,28 +39,25 @@ std::vector<std::string_view> SplitTokens(std::string_view text) {
   return out;
 }
 
-bool ParseStrictDouble(std::string_view token, double& out) noexcept {
+// Strict positive wait-duration parser matching autonomous ParseStrictSeconds:
+// rejects leading '+', '-', whitespace, hex floats (0x...), non-finite values,
+// zero, negative durations, and values > kMaxTime_s.
+bool ParseStrictPositiveSeconds(std::string_view token, double& out) noexcept {
   if (token.empty()) return false;
-  // Reject leading whitespace, hex floats (0x...), or non-numeric words
-  // ("nan", "inf") explicitly for cross-platform determinism.
   const char first = token.front();
-  if (!(first == '+' || first == '-' || first == '.' ||
-        (first >= '0' && first <= '9'))) {
+  if (!(first == '.' || (first >= '0' && first <= '9'))) {
     return false;
   }
   if (token.size() >= 2 && token[0] == '0' &&
       (token[1] == 'x' || token[1] == 'X')) {
     return false;
   }
-  if (token.size() >= 3 && (token[0] == '+' || token[0] == '-') &&
-      token[1] == '0' && (token[2] == 'x' || token[2] == 'X')) {
-    return false;
-  }
   const std::string buf(token);
   errno = 0;
   char* end = nullptr;
   const double v = std::strtod(buf.c_str(), &end);
-  if (errno == ERANGE || end != buf.c_str() + buf.size() || !std::isfinite(v)) {
+  if (errno == ERANGE || end != buf.c_str() + buf.size() || !std::isfinite(v) ||
+      !(v > 0.0) || v > kMaxTime_s) {
     return false;
   }
   out = v;
@@ -80,19 +79,25 @@ bool ParseStrictSizeT(std::string_view token, std::size_t& out) noexcept {
   return true;
 }
 
-std::string FormatTrimmedFixed(double v) {
-  if (std::abs(v) < 5e-5) v = 0.0;
+std::string FormatPositiveSeconds(double v) {
+  if (!(std::isfinite(v) && v > 0.0 && v <= kMaxTime_s)) {
+    throw std::invalid_argument(
+        "FormatRoutineStep: wait_s must be finite in (0, kMaxTime_s]");
+  }
   char buf[64];
-  const int n = std::snprintf(buf, sizeof(buf), "%.4f", v);
+  const int n = std::snprintf(buf, sizeof(buf), "%.6f", v);
   if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(buf)) {
-    return "0";
+    throw std::invalid_argument("FormatRoutineStep: wait_s formatting error");
   }
   std::string s(buf, static_cast<std::size_t>(n));
   if (const auto dot = s.find('.'); dot != std::string::npos) {
     while (!s.empty() && s.back() == '0') s.pop_back();
     if (!s.empty() && s.back() == '.') s.pop_back();
   }
-  if (s == "-0") s = "0";
+  if (s.empty() || s == "0" || s == "-0") {
+    throw std::invalid_argument(
+        "FormatRoutineStep: wait_s underflows formatting precision");
+  }
   return s;
 }
 
@@ -177,8 +182,9 @@ RoutineStepParseResult ParseRoutineStep(std::string_view text) {
       return FailStep("'wait' expects exactly 1 duration argument in seconds");
     }
     double seconds = 0.0;
-    if (!ParseStrictDouble(tokens[1], seconds) || !(seconds >= 0.0)) {
-      return FailStep("'wait' duration must be a finite non-negative number");
+    if (!ParseStrictPositiveSeconds(tokens[1], seconds)) {
+      return FailStep(
+          "'wait' duration must be a finite positive number <= 3600 s");
     }
     RoutineStep step;
     step.kind = RoutineStepKind::kWait;
@@ -247,11 +253,7 @@ std::string FormatRoutineStep(const RoutineStep& step) {
       }
       return "drive_to " + step.target;
     case RoutineStepKind::kWait:
-      if (!(std::isfinite(step.wait_s) && step.wait_s >= 0.0)) {
-        throw std::invalid_argument(
-            "FormatRoutineStep: wait_s must be finite and non-negative");
-      }
-      return "wait " + FormatTrimmedFixed(step.wait_s);
+      return "wait " + FormatPositiveSeconds(step.wait_s);
     case RoutineStepKind::kDo:
       if (!IsValidRoutineIdentifier(step.target)) {
         throw std::invalid_argument("FormatRoutineStep: invalid do action");

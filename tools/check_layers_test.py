@@ -608,7 +608,8 @@ class CheckLayersTest(unittest.TestCase):
 
         for blind, finding in (
                 ("path", "control: talOS/devices depends on talOS/node"),
-                ("direct", "control: non-testonly talOS/trajectory"),
+                ("direct", "control: non-testonly talOS/trajectory depends directly on talOS/geometry"),
+                ("direct", "control: non-testonly talOS/trajectory depends directly on talOS/dynamics"),
                 ("testonly", "except attr(testonly, 1,"),
                 ("public", "public-visibility query does not report"),
                 ("visible", "visibility query does not see")):

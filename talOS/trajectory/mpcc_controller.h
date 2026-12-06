@@ -107,9 +107,10 @@ struct MpccInput {
 //   bounds.
 // - `used_fallback` is true only on invalid/non-finite inputs, an empty path,
 //   or numerical breakdown (Cholesky failure / non-finite iterate), in which
-//   case the controller falls back deterministically to the closed-form
-//   contouring law projected into the dynamic envelope (or zero speeds on
-//   invalid inputs).
+//   case `primal_residual` and `dual_residual` are set to `+inf` (never `0.0`,
+//   so a breakdown is never indistinguishable from zero residual) and the
+//   controller falls back deterministically to the closed-form contouring law
+//   projected into the dynamic envelope (or zero speeds on invalid inputs).
 struct MpccOutput {
   double vx_mps = 0.0;
   double vy_mps = 0.0;

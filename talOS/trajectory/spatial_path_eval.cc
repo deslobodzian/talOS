@@ -13,6 +13,7 @@ namespace talos::trajectory {
 namespace {
 
 constexpr double kMinEvalSpeedMps = 0.15;
+constexpr double kMaxHeadingCurvRadpm2 = 50.0;
 
 // Exact minimum-norm wrench distribution f = A^+ w for evaluation.
 bool DistributeWrenchEval(
@@ -46,6 +47,77 @@ bool DistributeWrenchEval(
   return true;
 }
 
+// Checks exact dynamic feasibility of field-frame state & acceleration under
+// `model` (including cg_height_m weight transfer with exact weight
+// conservation, traction_margin, motor voltage/stator/supply limits, and
+// sagged bus voltage >= brownout).
+bool IsFieldAccelFeasible(const SwerveDynamicModel& model, double heading_rad,
+                          double vx_f, double vy_f, double omega, double ax_f,
+                          double ay_f, double alpha,
+                          double supply_voltage_v) noexcept {
+  const double c = std::cos(heading_rad);
+  const double s = std::sin(heading_rad);
+  const double vx_b = c * vx_f + s * vy_f;
+  const double vy_b = -s * vx_f + c * vy_f;
+  const double ax_b = c * ax_f + s * ay_f;
+  const double ay_b = -s * ax_f + c * ay_f;
+  return model.IsAccelerationFeasibleBody(vx_b, vy_b, omega, ax_b, ay_b, alpha,
+                                          supply_voltage_v);
+}
+
+// Binary-searches the largest tangential acceleration magnitude `a` in
+// [0, a_req] along the interval from `(sp_from, v_from)` to `sp_to` (with
+// `v_to = sqrt(v_from^2 + 2 * a * ds)`) such that `a_tan = sign * a` is
+// dynamically feasible at BOTH endpoints holding centripetal acceleration
+// `a_cent = v^2 * kappa` and coupled yaw acceleration
+// `alpha = a_tan * dpsi_ds + v^2 * d2psi_ds2` fixed.
+double MaxFeasibleSegmentAccel(const SwerveDynamicModel& model,
+                               const SpatialSample& sp_from, double d2psi_from,
+                               const SpatialSample& sp_to, double d2psi_to,
+                               double v_from, double ds, double sign,
+                               double a_req, double supply_voltage_v) noexcept {
+  if (!(a_req > 0.0)) return 0.0;
+
+  const auto feasible_at_sample = [&](const SpatialSample& sp, double d2psi,
+                                      double v, double a_tan) noexcept {
+    const double tx = std::cos(sp.tangent_rad);
+    const double ty = std::sin(sp.tangent_rad);
+    const double nx = -ty;
+    const double ny = tx;
+    const double vx_f = v * tx;
+    const double vy_f = v * ty;
+    const double omega = v * sp.dheading_ds;
+    const double a_cent = v * v * sp.curvature_radpm;
+    const double ax_f = a_tan * tx + a_cent * nx;
+    const double ay_f = a_tan * ty + a_cent * ny;
+    const double alpha = a_tan * sp.dheading_ds + v * v * d2psi;
+    return IsFieldAccelFeasible(model, sp.heading_rad, vx_f, vy_f, omega, ax_f,
+                                ay_f, alpha, supply_voltage_v);
+  };
+
+  const auto both_feasible = [&](double a_mag) noexcept {
+    const double a_tan = sign * a_mag;
+    const double v_to = std::sqrt(v_from * v_from + 2.0 * a_mag * ds);
+    return feasible_at_sample(sp_from, d2psi_from, v_from, a_tan) &&
+           feasible_at_sample(sp_to, d2psi_to, v_to, a_tan);
+  };
+
+  if (both_feasible(a_req)) return a_req;
+  if (!both_feasible(0.0)) return 0.0;
+
+  double lo = 0.0;
+  double hi = a_req;
+  for (int iter = 0; iter < 12; ++iter) {
+    const double mid = 0.5 * (lo + hi);
+    if (both_feasible(mid)) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 }  // namespace
 
 SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
@@ -58,49 +130,67 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
   const std::size_t n = raw.size();
   eval.total_length_m = path.total_length_m();
 
-  const double v_dyn_max = model.max_linear_speed_mps(supply_voltage_v);
-  const bool has_mu = std::isfinite(model.traction_coefficient) &&
-                      model.traction_coefficient > 0.0;
-
-  // Compute maximum lateral centripetal acceleration respecting tire friction
-  // and quasi-static rollover threshold when cg_height_m > 0.
-  double a_lat_cap = std::numeric_limits<double>::infinity();
-  if (has_mu) {
-    a_lat_cap = model.traction_margin * model.traction_coefficient *
-                dynamics::kGravityMps2;
-    if (std::isfinite(model.cg_height_m) && model.cg_height_m > 0.0 &&
-        model.module_count > 0) {
-      double min_half_span = std::numeric_limits<double>::infinity();
-      for (std::size_t i = 0; i < model.module_count; ++i) {
-        const double r = std::max(std::abs(model.modules[i].x_m),
-                                  std::abs(model.modules[i].y_m));
-        if (r > 1e-6) min_half_span = std::min(min_half_span, r);
-      }
-      if (std::isfinite(min_half_span)) {
-        // Static tipping limit g * half_span / cg_height_m (with 0.90 margin).
-        a_lat_cap = std::min(a_lat_cap, 0.90 * dynamics::kGravityMps2 *
-                                            min_half_span / model.cg_height_m);
-      }
+  // Precompute clamped d^2(heading)/ds^2 for coupled yaw acceleration
+  // alpha = a_tan * dpsi_ds + v^2 * d2psi_ds2.
+  std::vector<double> d2heading_ds2(n, 0.0);
+  if (n >= 2) {
+    for (std::size_t k = 0; k < n; ++k) {
+      const std::size_t i0 = (k == 0) ? 0 : k - 1;
+      const std::size_t i1 = (k + 1 < n) ? k + 1 : n - 1;
+      const double ds = std::max(1e-9, raw[i1].s_m - raw[i0].s_m);
+      d2heading_ds2[k] =
+          std::clamp((raw[i1].dheading_ds - raw[i0].dheading_ds) / ds,
+                     -kMaxHeadingCurvRadpm2, kMaxHeadingCurvRadpm2);
     }
   }
 
+  const double v_dyn_max = model.max_linear_speed_mps(supply_voltage_v);
+  const double w_max = model.max_angular_speed_radps(supply_voltage_v);
+  const bool has_mu = std::isfinite(model.traction_coefficient) &&
+                      model.traction_coefficient > 0.0;
+
+  // Stage 1: exact steady-speed (a_tan = 0) feasibility ceiling at each sample,
+  // accounting for curvature, cg_height_m lateral load transfer, yaw rate &
+  // angular acceleration, motor limits, and battery sag.
   std::vector<double> speed_limit(n, 0.0);
   std::vector<double> speed(n, 0.0);
   for (std::size_t k = 0; k < n; ++k) {
     eval.max_requested_speed_mps =
         std::max(eval.max_requested_speed_mps, raw[k].max_linear_mps);
-    double v_lim = std::min(raw[k].max_linear_mps, v_dyn_max);
-    const double abs_k = std::abs(raw[k].curvature_radpm);
-    if (abs_k > 1e-9 && std::isfinite(a_lat_cap)) {
-      v_lim = std::min(v_lim, std::sqrt(a_lat_cap / abs_k));
-    }
-    // Also honor omega limit when rotating along the path.
+    double v_hi = std::min(raw[k].max_linear_mps, v_dyn_max);
     const double abs_dpsi = std::abs(raw[k].dheading_ds);
-    const double w_max = model.max_angular_speed_radps(supply_voltage_v);
     if (abs_dpsi > 1e-6 && w_max > 0.0) {
-      v_lim = std::min(v_lim, w_max / abs_dpsi);
+      v_hi = std::min(v_hi, w_max / abs_dpsi);
     }
-    v_lim = std::max(0.0, v_lim);
+    v_hi = std::max(0.0, v_hi);
+
+    const double tx = std::cos(raw[k].tangent_rad);
+    const double ty = std::sin(raw[k].tangent_rad);
+    const double nx = -ty;
+    const double ny = tx;
+    auto steady_ok = [&](double v) noexcept {
+      const double a_cent = v * v * raw[k].curvature_radpm;
+      const double omega = v * raw[k].dheading_ds;
+      const double alpha = v * v * d2heading_ds2[k];
+      return IsFieldAccelFeasible(model, raw[k].heading_rad, v * tx, v * ty,
+                                  omega, a_cent * nx, a_cent * ny, alpha,
+                                  supply_voltage_v);
+    };
+
+    double v_lim = v_hi;
+    if (v_hi > 0.0 && !steady_ok(v_hi)) {
+      double lo = 0.0;
+      double hi = v_hi;
+      for (int iter = 0; iter < 12; ++iter) {
+        const double mid = 0.5 * (lo + hi);
+        if (steady_ok(mid)) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      v_lim = lo;
+    }
     speed_limit[k] = v_lim;
     speed[k] = v_lim;
   }
@@ -118,54 +208,55 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
     }
   }
 
-  // Forward acceleration pass using exact SwerveDynamicModel projection.
+  // Stage 2: Forward acceleration pass ensuring both ends of each interval are
+  // dynamically feasible with centripetal & coupled yaw acceleration held
+  // fixed.
   for (std::size_t k = 1; k < n; ++k) {
-    const double ds = std::max(1e-9, raw[k].s_m - raw[k - 1].s_m);
     const double v_prev = speed[k - 1];
-    const double tx = std::cos(raw[k - 1].tangent_rad);
-    const double ty = std::sin(raw[k - 1].tangent_rad);
-    const double nx = -ty;
-    const double ny = tx;
-    const double a_cent = v_prev * v_prev * raw[k - 1].curvature_radpm;
-    const double a_req = std::min(raw[k - 1].max_linear_accel_mps2,
-                                  raw[k].max_linear_accel_mps2);
-    const double probe = std::max(a_req, 15.0);
-    const ChassisAccel feas = model.ProjectAccelerationField(
-        raw[k - 1].heading_rad, v_prev * tx, v_prev * ty,
-        v_prev * raw[k - 1].dheading_ds, probe * tx + a_cent * nx,
-        probe * ty + a_cent * ny, 0.0, supply_voltage_v);
-    const double a_tan_dyn = feas.ax_mps2 * tx + feas.ay_mps2 * ty;
-    const double a_fwd = std::clamp(a_tan_dyn, 0.0, a_req);
+    if (speed[k] <= v_prev) continue;
+    const double ds = std::max(1e-9, raw[k].s_m - raw[k - 1].s_m);
+    const double a_needed =
+        (speed[k] * speed[k] - v_prev * v_prev) / (2.0 * ds);
+    const double a_req = std::min({raw[k - 1].max_linear_accel_mps2,
+                                   raw[k].max_linear_accel_mps2, a_needed});
+    const double a_fwd = MaxFeasibleSegmentAccel(
+        model, raw[k - 1], d2heading_ds2[k - 1], raw[k], d2heading_ds2[k],
+        v_prev, ds, +1.0, a_req, supply_voltage_v);
     const double v_next = std::sqrt(v_prev * v_prev + 2.0 * a_fwd * ds);
     speed[k] = std::min(speed[k], v_next);
   }
 
-  // Backward braking pass using exact SwerveDynamicModel projection.
+  // Stage 3: Backward braking pass ensuring both ends of each interval are
+  // dynamically feasible with centripetal & coupled yaw acceleration held
+  // fixed.
   for (std::size_t k = n - 1; k > 0; --k) {
-    const double ds = std::max(1e-9, raw[k].s_m - raw[k - 1].s_m);
     const double v_next = speed[k];
-    const double tx = std::cos(raw[k].tangent_rad);
-    const double ty = std::sin(raw[k].tangent_rad);
-    const double nx = -ty;
-    const double ny = tx;
-    const double a_cent = v_next * v_next * raw[k].curvature_radpm;
-    const double a_req = std::min(raw[k - 1].max_linear_accel_mps2,
-                                  raw[k].max_linear_accel_mps2);
-    const double probe = std::max(a_req, 15.0);
-    const ChassisAccel feas = model.ProjectAccelerationField(
-        raw[k].heading_rad, v_next * tx, v_next * ty,
-        v_next * raw[k].dheading_ds, -probe * tx + a_cent * nx,
-        -probe * ty + a_cent * ny, 0.0, supply_voltage_v);
-    const double a_brake_dyn = -(feas.ax_mps2 * tx + feas.ay_mps2 * ty);
-    const double a_brake = std::clamp(a_brake_dyn, 0.0, a_req);
+    if (speed[k - 1] <= v_next) continue;
+    const double ds = std::max(1e-9, raw[k].s_m - raw[k - 1].s_m);
+    const double a_needed =
+        (speed[k - 1] * speed[k - 1] - v_next * v_next) / (2.0 * ds);
+    const double a_req = std::min({raw[k - 1].max_linear_accel_mps2,
+                                   raw[k].max_linear_accel_mps2, a_needed});
+    const double a_brake = MaxFeasibleSegmentAccel(
+        model, raw[k], d2heading_ds2[k], raw[k - 1], d2heading_ds2[k - 1],
+        v_next, ds, -1.0, a_req, supply_voltage_v);
     const double v_prev = std::sqrt(v_next * v_next + 2.0 * a_brake * ds);
     speed[k - 1] = std::min(speed[k - 1], v_prev);
   }
 
-  // Evaluate per-sample wheel grip, sagged bus voltage, and total duration.
+  // Stage 4: Evaluate per-sample physical tire grip ||f_i|| / (mu * N_i),
+  // sagged bus voltage, and total cycle time.
   eval.samples.resize(n);
   double duration = 0.0;
   const double moi = model.effective_moi_kg_m2();
+  std::array<double, SwerveDynamicModel::kMaxModules> mod_xs{};
+  std::array<double, SwerveDynamicModel::kMaxModules> mod_ys{};
+  const std::size_t n_mod =
+      std::min(model.module_count, SwerveDynamicModel::kMaxModules);
+  for (std::size_t i = 0; i < n_mod; ++i) {
+    mod_xs[i] = model.modules[i].x_m;
+    mod_ys[i] = model.modules[i].y_m;
+  }
 
   for (std::size_t k = 0; k < n; ++k) {
     const SpatialSample& rk = raw[k];
@@ -179,16 +270,11 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
     }
 
     double a_tan = 0.0;
-    double alpha = 0.0;
     if (n >= 2) {
       const std::size_t i0 = (k == 0) ? 0 : k - 1;
       const std::size_t i1 = (k + 1 < n) ? k + 1 : n - 1;
       const double ds = std::max(1e-9, raw[i1].s_m - raw[i0].s_m);
       a_tan = (speed[i1] * speed[i1] - speed[i0] * speed[i0]) / (2.0 * ds);
-      const double w0 = speed[i0] * raw[i0].dheading_ds;
-      const double w1 = speed[i1] * raw[i1].dheading_ds;
-      const double v_avg = 0.5 * (speed[i0] + speed[i1]);
-      alpha = v_avg * (w1 - w0) / ds;
     }
 
     const double tx = std::cos(rk.tangent_rad);
@@ -201,6 +287,7 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
     const double vx_f = vk * tx;
     const double vy_f = vk * ty;
     const double omega = vk * rk.dheading_ds;
+    const double alpha = a_tan * rk.dheading_ds + vk * vk * d2heading_ds2[k];
 
     const double c = std::cos(rk.heading_rad);
     const double s = std::sin(rk.heading_rad);
@@ -222,14 +309,20 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
 
     std::array<double, SwerveDynamicModel::kMaxModules> fx_i{};
     std::array<double, SwerveDynamicModel::kMaxModules> fy_i{};
+    std::array<double, SwerveDynamicModel::kMaxModules> normals{};
     double sample_max_grip = 0.0;
     if (has_mu &&
         DistributeWrenchEval(model, model.mass_kg * ax_b, model.mass_kg * ay_b,
                              moi * alpha, fx_i, fy_i)) {
-      for (std::size_t i = 0; i < model.module_count; ++i) {
+      // Exact physical tire grip utilization ||f_i|| / (mu * N_i) using
+      // weight-conserving quasi-static normal loads (without dividing by
+      // traction_margin, matching SpatialEvalSample::wheel_grip).
+      dynamics::QuasiStaticNormalForces(model.mass_kg, model.cg_height_m,
+                                        mod_xs.data(), mod_ys.data(), n_mod,
+                                        ax_b, ay_b, normals.data());
+      for (std::size_t i = 0; i < n_mod; ++i) {
         const double f_mag = std::hypot(fx_i[i], fy_i[i]);
-        const double f_cap = model.max_tire_force_for_module_n(
-            i, ax_b, ay_b, /*extra_margin=*/1.0);
+        const double f_cap = model.traction_coefficient * normals[i];
         double grip = 0.0;
         if (f_cap > 1e-6) {
           grip = f_mag / f_cap;

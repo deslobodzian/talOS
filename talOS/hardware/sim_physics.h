@@ -2820,11 +2820,11 @@ class PhysicsSimBackend final : public SimBackendBase {
 
     const bool has_traction_limit =
         chassis_dynamics_.traction_coefficient > 0.0;
-    double sum_x2 = 0.0;
-    double sum_y2 = 0.0;
-    for (const auto& mod : modules_) {
-      sum_x2 += mod.x_m * mod.x_m;
-      sum_y2 += mod.y_m * mod.y_m;
+    std::array<double, kMaxMotors> mod_xs{};
+    std::array<double, kMaxMotors> mod_ys{};
+    for (std::size_t idx = 0; idx < n_mod; ++idx) {
+      mod_xs[idx] = modules_[idx].x_m;
+      mod_ys[idx] = modules_[idx].y_m;
     }
 
     const double h = dt_s / static_cast<double>(kSubSteps);
@@ -2856,6 +2856,12 @@ class PhysicsSimBackend final : public SimBackendBase {
       std::array<double, kMaxMotors> w_ceil_wheel_arr{};
       std::array<double, kMaxMotors> ux_arr{};
       std::array<double, kMaxMotors> uy_arr{};
+      std::array<double, kMaxMotors> normal_n{};
+      if (has_traction_limit) {
+        dynamics::QuasiStaticNormalForces(
+            mass, chassis_dynamics_.cg_height_m, mod_xs.data(), mod_ys.data(),
+            n_mod, ax_b_prev, ay_b_prev, normal_n.data());
+      }
 
       for (std::size_t idx = 0; idx < n_mod; ++idx) {
         const auto& mod = modules_[idx];
@@ -2981,10 +2987,7 @@ class PhysicsSimBackend final : public SimBackendBase {
         bool is_slip = false;
         if (has_traction_limit) {
           const double f_max_i =
-              chassis_dynamics_.traction_coefficient *
-              dynamics::QuasiStaticNormalForce(
-                  mass, chassis_dynamics_.cg_height_m, mod.x_m, mod.y_m, sum_x2,
-                  sum_y2, n_mod, ax_b_prev, ay_b_prev);
+              chassis_dynamics_.traction_coefficient * normal_n[idx];
           const double f_mag = std::hypot(f_long_des, f_lat_des);
           if (f_mag > f_max_i && f_mag > 0.0) {
             const double scale = f_max_i / f_mag;

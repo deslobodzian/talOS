@@ -1638,8 +1638,10 @@ registered swerve wheel's surface velocity and steer azimuth into ground
 velocity, solves the rigid-body least-squares chassis motion, and integrates
 the field pose; when `SetChassisDynamics` (`[simulation.chassis]`) configures
 a positive chassis mass, each step instead integrates coupled 2D rigid-body
-mass, rotational inertia, per-wheel friction-circle traction clamping, lateral
-scrub resistance, and slipping drive wheel spin-up. Conventional
+mass, rotational inertia, per-wheel friction-circle traction clamping (with
+optional quasi-static `cg_height_m` weight transfer via
+`talOS/dynamics/dc_motor_model.h`, conserving total normal load across wheel
+liftoff), lateral scrub resistance, and slipping drive wheel spin-up. Conventional
 `front`/`back` (`rear`), `left`/`right` drive/steer names infer module
 coordinates at ±0.30 m when no explicit modules are set; `SetSwerveModules`
 binds explicit drive/steer pairs by motor name (surviving every later

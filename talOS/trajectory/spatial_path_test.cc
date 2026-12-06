@@ -231,6 +231,18 @@ TEST(SpatialPathTest, JsonLoaderValidAndFailClosedErrors) {
        R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"bogus":1},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
       {"non-positive obstacle radius",
        R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"obstacles":[{"x_m":1,"y_m":0,"radius_m":0}]})"},
+      {"duplicate top-level key",
+       R"({"version":1,"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
+      {"duplicate nested waypoint key",
+       R"({"version":1,"waypoints":[{"x_m":0,"x_m":1,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
+      {"corridor below minimum bound",
+       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"corridor_m":1e-6},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
+      {"speed above maximum bound",
+       R"({"version":1,"default_max_speed_mps":1e7,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
+      {"angle above maximum bound",
+       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":1e7},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
+      {"radius below minimum bound",
+       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"obstacles":[{"x_m":1,"y_m":0,"radius_m":1e-6}]})"},
   };
   for (const auto& [label, doc] : bad_cases) {
     SCOPED_TRACE(label);
@@ -534,6 +546,40 @@ TEST(SpatialPathTest, CanonicalJsonSerializationRoundTripsByteForByte) {
     ]
   })";
   EXPECT_FALSE(ParseSpatialPathSpec(conflict_yaw, "conflict.path.json"));
+
+  // Boundary values (tiny positive 1e-5, large 1e5, and fractional/end markers
+  // on non-exact diagonal waypoint coordinates) survive Parse -> Serialize ->
+  // Parse -> Serialize byte-for-byte with %.6f formatting.
+  const std::string edge_json = R"({
+    "version": 1,
+    "name": "edge_roundtrip",
+    "sample_spacing_m": 0.01,
+    "default_corridor_m": 0.00001,
+    "default_max_speed_mps": 100000,
+    "default_max_accel_mps2": 0.0001,
+    "waypoints": [
+      {"x_m": 0, "y_m": 0, "yaw_rad": 0, "corridor_m": 0.00001},
+      {"x_m": 1.1234567, "y_m": 1.1234567, "yaw_rad": 0.5}
+    ],
+    "zones": [
+      {"s_start_frac": 0.0, "s_end_frac": 1.0, "corridor_m": 0.00001}
+    ],
+    "obstacles": [
+      {"x_m": 0.5, "y_m": 0.5, "radius_m": 0.00001}
+    ],
+    "markers": [
+      {"name": "end_frac", "at_frac": 1.0},
+      {"name": "end_dist", "at_distance_before_end_m": 0.0}
+    ]
+  })";
+  const SpatialPathSpecLoadResult edge1 =
+      ParseSpatialPathSpec(edge_json, "edge.path.json");
+  ASSERT_TRUE(edge1) << edge1.error;
+  const std::string edge_ser1 = SerializeSpatialPathSpec(edge1.spec);
+  const SpatialPathSpecLoadResult edge2 =
+      ParseSpatialPathSpec(edge_ser1, "edge_ser1.path.json");
+  ASSERT_TRUE(edge2) << edge2.error;
+  EXPECT_EQ(edge_ser1, SerializeSpatialPathSpec(edge2.spec));
 }
 
 // Guards: EvaluateSpatialPath computes dynamic speed profile, asymmetric
@@ -581,6 +627,19 @@ TEST(SpatialPathTest, EvaluateSpatialPathComputesWheelGripVoltageAndClearance) {
   EXPECT_DOUBLE_EQ(eval.samples.back().speed_mps, 0.0);
   EXPECT_GT(eval.max_actual_speed_mps, 2.5);
   EXPECT_GT(eval.max_wheel_grip, 0.5);
+  // Exact dynamic feasibility search keeps every wheel within physical traction
+  // even across curves and weight transfer.
+  EXPECT_LE(eval.max_wheel_grip, 1.0 + 1e-3);
+
+  // With traction_margin = 0.90, physical wheel_grip (||f_i|| / (mu * N_i))
+  // stays within the 0.90 margin without double-dividing by traction_margin.
+  SwerveDynamicModel margin_model = model;
+  margin_model.traction_margin = 0.90;
+  margin_model.Validate();
+  const SpatialPathEvaluation margin_eval =
+      EvaluateSpatialPath(path, margin_model);
+  EXPECT_LE(margin_eval.max_wheel_grip, 0.90 + 1e-3);
+  EXPECT_GT(margin_eval.max_wheel_grip, 0.70);
 
   // During initial forward acceleration (sample ~3), front wheels unload under
   // cg_height_m = 0.25 so front grip utilization strictly exceeds rear grip.

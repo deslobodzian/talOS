@@ -40,7 +40,8 @@ struct RoutineStep {
   std::optional<std::size_t> split_index;
   // Optional target source for `stop <subsystem>:<source>`.
   std::optional<std::string> source;
-  // Wait duration in seconds for `wait <seconds>` (finite, >= 0.0).
+  // Wait duration in seconds for `wait <seconds>` (finite, strictly positive,
+  // <= kMaxTime_s).
   double wait_s = 0.0;
 
   bool operator==(const RoutineStep& other) const = default;

@@ -8,12 +8,14 @@
 // Zero external dependencies (pure C++ standard library, no Eigen).
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 
 namespace talos::dynamics {
 
 inline constexpr double kGravityMps2 = 9.80665;
+inline constexpr std::size_t kMaxChassisModules = 8;
 
 // Published 12 V DC motor ratings (free speed, stall current, free current,
 // stall torque) and derived winding / viscous-drag constants.
@@ -112,34 +114,159 @@ inline double LimitWindingVoltage(const DcMotorSpec& motor,
   return rotor_volts;
 }
 
-// Quasi-static per-wheel normal force (Newtons) under body-frame linear
-// acceleration (ax_body_mps2, ay_body_mps2) for a chassis of mass `mass_kg`
-// and center-of-gravity height `cg_height_m` above ground, at wheel offset
-// `(x_m, y_m)` with layout second moments `sum_x2 = sum(x_j^2)` and
-// `sum_y2 = sum(y_j^2)`. Forward acceleration (+x) unloads front wheels
-// (x_m > 0) and loads rear wheels (x_m < 0); cg_height_m <= 0 reduces to
-// uniform static load mass_kg * g / module_count.
-inline double QuasiStaticNormalForce(double mass_kg, double cg_height_m,
-                                     double x_m, double y_m, double sum_x2,
-                                     double sum_y2, std::size_t module_count,
-                                     double ax_body_mps2,
-                                     double ay_body_mps2) noexcept {
-  if (!(std::isfinite(mass_kg) && mass_kg > 0.0) || module_count == 0) {
-    return 0.0;
+// Exact quasi-static per-wheel normal forces (Newtons) under body-frame linear
+// acceleration `(ax_body_mps2, ay_body_mps2)` for a chassis of mass `mass_kg`
+// and CG height `cg_height_m` above ground over `module_count` wheels at body
+// offsets `(xs[i], ys[i])`.
+//
+// Invariants (0 heap allocations, noexcept):
+// - When `cg_height_m <= 0`, writes uniform static load `mass_kg * g / N`.
+// - When `cg_height_m > 0`, solves exact centroid-centered static pitch/roll
+//   equilibrium with active-set liftoff clipping (at most `module_count`
+//   iterations): any wheel that would pull tension (`N_i < 0`) is pinned to
+//   `0.0` and the remaining grounded wheels carry the exact total weight
+//   (`sum(N_i) == mass_kg * g`, never creating phantom traction `sum(N_i) >
+//   mg`, including on asymmetric 3-wheel layouts and during wheel liftoff).
+inline void QuasiStaticNormalForces(double mass_kg, double cg_height_m,
+                                    const double* xs, const double* ys,
+                                    std::size_t module_count,
+                                    double ax_body_mps2, double ay_body_mps2,
+                                    double* out_normals) noexcept {
+  if (out_normals == nullptr || module_count == 0) return;
+  if (!(std::isfinite(mass_kg) && mass_kg > 0.0)) {
+    for (std::size_t i = 0; i < module_count; ++i) out_normals[i] = 0.0;
+    return;
   }
-  double normal_n =
-      (mass_kg * kGravityMps2) / static_cast<double>(module_count);
-  if (std::isfinite(cg_height_m) && cg_height_m > 0.0) {
-    if (std::isfinite(sum_x2) && sum_x2 > 1e-9 && std::isfinite(x_m) &&
-        std::isfinite(ax_body_mps2)) {
-      normal_n -= (mass_kg * cg_height_m * x_m / sum_x2) * ax_body_mps2;
-    }
-    if (std::isfinite(sum_y2) && sum_y2 > 1e-9 && std::isfinite(y_m) &&
-        std::isfinite(ay_body_mps2)) {
-      normal_n -= (mass_kg * cg_height_m * y_m / sum_y2) * ay_body_mps2;
+  const double total_weight = mass_kg * kGravityMps2;
+  const double uniform_n = total_weight / static_cast<double>(module_count);
+  if (!(std::isfinite(cg_height_m) && cg_height_m > 0.0) || xs == nullptr ||
+      ys == nullptr || !std::isfinite(ax_body_mps2) ||
+      !std::isfinite(ay_body_mps2) || module_count > kMaxChassisModules) {
+    for (std::size_t i = 0; i < module_count; ++i) out_normals[i] = uniform_n;
+    return;
+  }
+  for (std::size_t i = 0; i < module_count; ++i) {
+    if (!std::isfinite(xs[i]) || !std::isfinite(ys[i])) {
+      for (std::size_t j = 0; j < module_count; ++j) out_normals[j] = uniform_n;
+      return;
     }
   }
-  return std::max(0.0, normal_n);
+
+  // Bound extreme non-physical accelerations before forming moments to prevent
+  // overflow while preserving exact single-axle / single-corner liftoff.
+  const double ax_eff = std::clamp(ax_body_mps2, -1e6, 1e6);
+  const double ay_eff = std::clamp(ay_body_mps2, -1e6, 1e6);
+
+  std::array<bool, kMaxChassisModules> active{};
+  for (std::size_t i = 0; i < module_count; ++i) active[i] = true;
+
+  for (std::size_t iter = 0; iter < module_count; ++iter) {
+    std::size_t k = 0;
+    double cx = 0.0;
+    double cy = 0.0;
+    for (std::size_t i = 0; i < module_count; ++i) {
+      if (active[i]) {
+        cx += xs[i];
+        cy += ys[i];
+        ++k;
+      }
+    }
+    if (k == 0) {
+      for (std::size_t i = 0; i < module_count; ++i) out_normals[i] = 0.0;
+      return;
+    }
+    if (k == 1) {
+      for (std::size_t i = 0; i < module_count; ++i) {
+        out_normals[i] = active[i] ? total_weight : 0.0;
+      }
+      return;
+    }
+
+    const double inv_k = 1.0 / static_cast<double>(k);
+    cx *= inv_k;
+    cy *= inv_k;
+
+    double s_xx = 0.0;
+    double s_xy = 0.0;
+    double s_yy = 0.0;
+    for (std::size_t i = 0; i < module_count; ++i) {
+      if (!active[i]) continue;
+      const double dx = xs[i] - cx;
+      const double dy = ys[i] - cy;
+      s_xx += dx * dx;
+      s_xy += dx * dy;
+      s_yy += dy * dy;
+    }
+
+    // Target moments about grounded centroid (cx, cy):
+    //   sum((x_i - cx) * N_i) = -m * h * ax - cx * m * g
+    //   sum((y_i - cy) * N_i) = -m * h * ay - cy * m * g
+    const double mx = -mass_kg * cg_height_m * ax_eff - cx * total_weight;
+    const double my = -mass_kg * cg_height_m * ay_eff - cy * total_weight;
+    const double base_n = total_weight * inv_k;
+    const double det = s_xx * s_yy - s_xy * s_xy;
+    const double trace = s_xx + s_yy;
+
+    double alpha = 0.0;
+    double beta = 0.0;
+    if (det > 1e-12 * trace * trace && det > 1e-12) {
+      const double inv_det = 1.0 / det;
+      alpha = (s_yy * mx - s_xy * my) * inv_det;
+      beta = (-s_xy * mx + s_xx * my) * inv_det;
+    } else if (trace > 1e-12) {
+      // Collinear grounded support (e.g. 2-wheel axle during pitch liftoff):
+      // balance moment along the grounded line while conserving total weight.
+      double dir_x = (s_xx >= s_yy) ? s_xx : s_xy;
+      double dir_y = (s_xx >= s_yy) ? s_xy : s_yy;
+      const double d_norm = std::hypot(dir_x, dir_y);
+      if (d_norm > 1e-12) {
+        dir_x /= d_norm;
+        dir_y /= d_norm;
+        const double m_d = dir_x * mx + dir_y * my;
+        const double slope = m_d / trace;
+        alpha = slope * dir_x;
+        beta = slope * dir_y;
+      }
+    }
+
+    double min_val = 0.0;
+    for (std::size_t i = 0; i < module_count; ++i) {
+      if (!active[i]) {
+        out_normals[i] = 0.0;
+        continue;
+      }
+      const double n_i = base_n + alpha * (xs[i] - cx) + beta * (ys[i] - cy);
+      out_normals[i] = n_i;
+      if (n_i < min_val) min_val = n_i;
+    }
+
+    if (min_val >= -1e-9) {
+      double sum = 0.0;
+      for (std::size_t i = 0; i < module_count; ++i) {
+        if (out_normals[i] < 0.0) out_normals[i] = 0.0;
+        sum += out_normals[i];
+      }
+      if (sum > 0.0) {
+        const double scale = total_weight / sum;
+        for (std::size_t i = 0; i < module_count; ++i) out_normals[i] *= scale;
+      }
+      return;
+    }
+
+    // Pin the most-negative wheel(s) (symmetric ties pinned together).
+    const double pin_thresh = min_val + 1e-9 * std::max(1.0, std::abs(min_val));
+    std::size_t remaining = 0;
+    for (std::size_t i = 0; i < module_count; ++i) {
+      if (active[i] && out_normals[i] <= pin_thresh) {
+        active[i] = false;
+      }
+      if (active[i]) ++remaining;
+    }
+    if (remaining == 0) {
+      for (std::size_t i = 0; i < module_count; ++i) out_normals[i] = 0.0;
+      return;
+    }
+  }
 }
 
 }  // namespace talos::dynamics
