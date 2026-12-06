@@ -133,6 +133,7 @@ warm_up() {
   # member before exiting: bash would otherwise die alone and leave the
   # member running.
   hold_stops "the warm-up"
+  save_bg
   python3 - "$bundle" "${TALOS_DEPLOY_WARM_UP_TIMEOUT_S:-60}" <<'EOF' &
 import json
 import os
@@ -285,8 +286,18 @@ class Interrupted(Exception):
     pass
 
 
+interrupted_by = None
+defer_interrupt = False
+
+
 def interrupted(signum, frame):
-    raise Interrupted(signum)
+    global interrupted_by, defer_interrupt
+    interrupted_by = signum
+    if not defer_interrupt:
+        # Once raising, keep deferring so a second signal cannot abort
+        # finally: kill_group(proc).
+        defer_interrupt = True
+        raise Interrupted(signum)
 
 
 # deploy.sh forwards SIGTERM on its own SIGTERM, SIGINT or SIGHUP; the member
@@ -298,12 +309,18 @@ for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
 def kill_group(proc):
     """Kills a member's whole process group while its leader is unreaped,
     so the group id cannot have been reused, and reaps it."""
-    if proc.poll() is None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    proc.wait()
+    global defer_interrupt
+    was_deferred = defer_interrupt
+    defer_interrupt = True
+    try:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.wait()
+    finally:
+        defer_interrupt = was_deferred
 
 
 def ended(code):
@@ -319,27 +336,50 @@ def warm(label, binary, args, err, marks=None):
     """Runs one member; returns None when it exited 0, else how it ended.
     With `marks`, a file, the member gets its descriptor as its last
     argument."""
+    global defer_interrupt
+    if interrupted_by is not None:
+        raise Interrupted(interrupted_by)
     proc = None
     passed = (marks.fileno(),) if marks else ()
+    why = None
+    code = None
+    # Defer raising everywhere except inside proc.wait() (without masking
+    # signals, so children keep an unblocked mask): an interrupt during Popen,
+    # TimeoutExpired handling, or teardown always reaches kill_group(proc).
+    defer_interrupt = True
     try:
-        # Its own process group, so a hung member is killed whole.
-        proc = subprocess.Popen(
-            [os.path.join(bundle, binary)] + args
-            + [str(fd) for fd in passed], cwd=bundle, env=env,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
-            pass_fds=passed, start_new_session=True)
-    except OSError as e:
-        warn(f"{label}: cannot run {binary}: {e}")
-        return "could not run"
-    try:
-        code = proc.wait(timeout=bound)
-    except subprocess.TimeoutExpired:
-        warn(f"{label}: still running after {bound:g} s; killed")
-        return f"killed at the {bound:g} s bound"
+        try:
+            # Its own process group, so a hung member is killed whole.
+            proc = subprocess.Popen(
+                [os.path.join(bundle, binary)] + args
+                + [str(fd) for fd in passed], cwd=bundle, env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
+                pass_fds=passed, start_new_session=True)
+        except OSError as e:
+            warn(f"{label}: cannot run {binary}: {e}")
+            why = "could not run"
+        else:
+            try:
+                defer_interrupt = False
+                try:
+                    if interrupted_by is not None:
+                        raise Interrupted(interrupted_by)
+                    code = proc.wait(timeout=bound)
+                finally:
+                    defer_interrupt = True
+            except subprocess.TimeoutExpired:
+                warn(f"{label}: still running after {bound:g} s; killed")
+                why = f"killed at the {bound:g} s bound"
     finally:
         # Whatever ends the wait (the bound, an interrupt), the member and
         # its group go with it.
-        kill_group(proc)
+        if proc is not None:
+            kill_group(proc)
+        defer_interrupt = False
+    if interrupted_by is not None:
+        raise Interrupted(interrupted_by)
+    if why is not None:
+        return why
     if code == 0:
         return None
     err.seek(0)
@@ -388,6 +428,7 @@ if missed:
 print(summary, flush=True)
 EOF
   STOP_CHILD=$!
+  STOP_PREV_BG="$STOP_CHILD"
   local status=0
   wait "$STOP_CHILD" || status=$?
   STOP_CHILD=""
@@ -450,18 +491,22 @@ check_graph() {
   # In the background, as the warm-up, so that a stop reaches the launcher.
   hold_stops "the graph check"
   STOP_SCRATCH="$scratch"
+  save_bg
   PYTHONDONTWRITEBYTECODE=1 "$bundle/run.sh" --describe-only \
     --output-dir "$scratch" "$AS_LAUNCH" </dev/null >"$scratch/output" 2>&1 &
   STOP_CHILD=$!
+  STOP_PREV_BG="$STOP_CHILD"
   wait "$STOP_CHILD" || status=$?
   STOP_CHILD=""
   if [ "$status" = "1" ] && [ "$(cat "$scratch/output")" = \
       "launcher error: unknown argument: $AS_LAUNCH" ]; then
     printf "deploy: warning: this bundle's launcher predates %s: checked with --describe-only alone, so a config that sets [robot] simulation_only = true is not refused\n" "$AS_LAUNCH" >&2
     status=0
+    save_bg
     PYTHONDONTWRITEBYTECODE=1 "$bundle/run.sh" --describe-only \
       --output-dir "$scratch" </dev/null >"$scratch/output" 2>&1 &
     STOP_CHILD=$!
+    STOP_PREV_BG="$STOP_CHILD"
     wait "$STOP_CHILD" || status=$?
     STOP_CHILD=""
   fi
@@ -729,12 +774,26 @@ kept_selection() {
 # exits 128 + the signal. Bash runs a background job with SIGINT ignored, so
 # every stop is forwarded as SIGTERM. A stop during a foreground command
 # (install's chmod and sync) is handled once that command ends.
-STOP_PHASE="" STOP_CHILD="" STOP_SCRATCH="" STOP_DISCARD=""
+STOP_PHASE="" STOP_CHILD="" STOP_PREV_BG="" STOP_SCRATCH="" STOP_DISCARD=""
+# Snapshot bash's `$!` safely under `set -u` (bash 3.2 treats `$!` as unbound
+# before the first background job).
+save_bg() {
+  set +u
+  STOP_PREV_BG="$!"
+  set -u
+}
 on_stop() {
   trap - TERM INT HUP
-  if [ -n "$STOP_CHILD" ]; then
-    kill -TERM "$STOP_CHILD" 2>/dev/null || true
-    wait "$STOP_CHILD" 2>/dev/null || true
+  local child="$STOP_CHILD" bg=""
+  set +u
+  bg="$!"
+  set -u
+  if [ -z "$child" ] && [ -n "$bg" ] && [ "$bg" != "$STOP_PREV_BG" ]; then
+    child="$bg"
+  fi
+  if [ -n "$child" ]; then
+    kill -TERM "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
   fi
   [ -z "$STOP_SCRATCH" ] || rm -rf "$STOP_SCRATCH"
   if [ -n "$STOP_DISCARD" ]; then
@@ -759,6 +818,7 @@ hold_stops() {
 release_stops() {
   trap - TERM INT HUP
   STOP_PHASE="" STOP_CHILD="" STOP_SCRATCH="" STOP_DISCARD=""
+  save_bg
 }
 
 # --- test-only bundles -------------------------------------------------------
@@ -827,8 +887,10 @@ cmd_install() {
     local status=0
     STOP_DISCARD="$dest"
     hold_stops "the copy"
+    save_bg
     copy_bundle "$bundle" "$dest" &
     STOP_CHILD=$!
+    STOP_PREV_BG="$STOP_CHILD"
     wait "$STOP_CHILD" || status=$?
     STOP_CHILD=""
     if [ "$status" != "0" ]; then
