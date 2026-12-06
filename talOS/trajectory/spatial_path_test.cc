@@ -15,6 +15,8 @@
 #include <vector>
 
 #include "talOS/trajectory/choreo.h"
+#include "talOS/trajectory/spatial_path_eval.h"
+#include "talOS/trajectory/swerve_dynamics.h"
 #include "talOS/trajectory/test_fixtures.h"
 #include "talOS/trajectory/trajectory.h"
 
@@ -418,6 +420,198 @@ TEST(SpatialPathTest, EventCursorFiresStartMidAndEndExactlyOnce) {
   cursor.reset(path);
   cursor.advance(path.total_length_m(), collect);
   EXPECT_EQ(fired.size(), 4U);
+}
+
+// Guards: canonical `.path.json` v1 serialization is byte-for-byte idempotent
+// under Serialize(Parse(Serialize(s))) == Serialize(s), keeps 1-waypoint edits
+// to a 1-line diff, and accepts Studio v1 schema aliases while rejecting
+// duplicate conflicting aliases.
+// REQ-DEV-13
+TEST(SpatialPathTest, CanonicalJsonSerializationRoundTripsByteForByte) {
+  SpatialPathSpec spec;
+  spec.name = "canonical_auto_path";
+  spec.sample_spacing_m = 0.025;
+  spec.default_corridor_m = 0.22;
+  spec.default_max_speed_mps = 3.8;
+  spec.default_max_accel_mps2 = 4.5;
+  spec.waypoints = {
+      {.x_m = 1.25,
+       .y_m = 2.5,
+       .yaw_rad = 0.0,
+       .corridor_m = 0.2,
+       .tangent_rad = 0.0,
+       .tangent_strength = 1.15,
+       .stop = false,
+       .provenance = WaypointProvenance{.source = "live_pose",
+                                        .timestamp_iso = "2026-04-01T12:00:00Z",
+                                        .pose_std_m = 0.015}},
+      {.x_m = 3.5,
+       .y_m = 3.125,
+       .yaw_rad = 0.7854,
+       .stop = true,
+       .stop_dwell_s = 0.25},
+      {.x_m = 5.0, .y_m = 2.0, .yaw_rad = -0.5, .tangent_rad = -0.35},
+  };
+  spec.zones = {
+      {.name = "precision_zone",
+       .s_start_m = 0.5,
+       .s_end_m = 2.0,
+       .max_linear_mps = 1.75,
+       .max_linear_accel_mps2 = 2.5,
+       .corridor_m = 0.12},
+  };
+  spec.obstacles = {
+      {.x_m = 2.5, .y_m = 4.0, .radius_m = 0.45, .name = "pillar"},
+  };
+  spec.events = {
+      {.name = "intake_down", .s_m = 0.4, .action = "start intake"},
+      {.name = "prep_score", .s_m = 2.2, .action = "do aim"},
+  };
+
+  const std::string json1 = SerializeSpatialPathSpec(spec);
+  const SpatialPathSpecLoadResult parsed =
+      ParseSpatialPathSpec(json1, "canonical.path.json");
+  ASSERT_TRUE(parsed) << parsed.error;
+  const std::string json2 = SerializeSpatialPathSpec(parsed.spec);
+  EXPECT_EQ(json1, json2);
+
+  // Editing one waypoint changes exactly one line in the canonical output.
+  SpatialPathSpec edited = parsed.spec;
+  edited.waypoints[1].y_m += 0.25;
+  const std::string json_edited = SerializeSpatialPathSpec(edited);
+  auto split_lines = [](const std::string& s) {
+    std::vector<std::string> lines;
+    std::size_t start = 0;
+    while (start < s.size()) {
+      const std::size_t end = s.find('\n', start);
+      if (end == std::string::npos) {
+        lines.push_back(s.substr(start));
+        break;
+      }
+      lines.push_back(s.substr(start, end - start));
+      start = end + 1;
+    }
+    return lines;
+  };
+  const auto lines_a = split_lines(json1);
+  const auto lines_b = split_lines(json_edited);
+  ASSERT_EQ(lines_a.size(), lines_b.size());
+  int diff_lines = 0;
+  for (std::size_t i = 0; i < lines_a.size(); ++i) {
+    if (lines_a[i] != lines_b[i]) ++diff_lines;
+  }
+  EXPECT_EQ(diff_lines, 1);
+
+  // Studio-style alias keys parse cleanly into the same canonical structure.
+  const std::string studio_json = R"({
+    "version": 1,
+    "name": "studio_alias",
+    "waypoints": [
+      {"x_m": 0.0, "y_m": 0.0, "heading_rad": 0.0},
+      {"x_m": 3.0, "y_m": 0.0, "heading_rad": 1.0}
+    ],
+    "zones": [
+      {"name": "slow", "s_start_m": 0.5, "s_end_m": 2.0,
+       "max_speed_mps": 1.5, "max_accel_mps2": 2.0, "corridor_m": 0.15}
+    ],
+    "obstacles": [{"name": "post", "x_m": 1.5, "y_m": 1.0, "radius_m": 0.3}],
+    "events": [{"name": "shoot", "s_m": 1.5, "action": "do fire"}]
+  })";
+  const SpatialPathSpecLoadResult studio_parsed =
+      ParseSpatialPathSpec(studio_json, "studio.path.json");
+  ASSERT_TRUE(studio_parsed) << studio_parsed.error;
+  EXPECT_EQ(studio_parsed.spec.events.size(), 1U);
+  EXPECT_EQ(studio_parsed.spec.events[0].action, "do fire");
+  EXPECT_DOUBLE_EQ(*studio_parsed.spec.zones[0].max_linear_mps, 1.5);
+  EXPECT_EQ(studio_parsed.spec.obstacles[0].name, "post");
+
+  // Conflicting aliases on the same object are rejected.
+  const std::string conflict_yaw = R"({
+    "version": 1,
+    "waypoints": [
+      {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0, "heading_rad": 0.0},
+      {"x_m": 2.0, "y_m": 0.0, "yaw_rad": 0.0}
+    ]
+  })";
+  EXPECT_FALSE(ParseSpatialPathSpec(conflict_yaw, "conflict.path.json"));
+}
+
+// Guards: EvaluateSpatialPath computes dynamic speed profile, asymmetric
+// FL/FR vs RL/RR wheel grip under cg_height_m weight transfer, sagged bus
+// voltage, obstacle clearances/collisions, and event marker field poses.
+// REQ-DEV-15
+TEST(SpatialPathTest, EvaluateSpatialPathComputesWheelGripVoltageAndClearance) {
+  const std::vector<SpatialWaypoint> wps{
+      {.x_m = 0.0,
+       .y_m = 0.0,
+       .yaw_rad = 0.0,
+       .tangent_rad = 0.0,
+       .stop = true},
+      {.x_m = 2.5, .y_m = 0.0, .yaw_rad = 0.0},
+      {.x_m = 4.5, .y_m = 1.5, .yaw_rad = 0.5, .tangent_rad = 0.0},
+  };
+  const std::vector<SpatialObstacle> obstacles{
+      {.x_m = 2.0, .y_m = 0.8, .radius_m = 0.30, .name = "clear_obs"},
+      {.x_m = 1.0, .y_m = 0.05, .radius_m = 0.25, .name = "hit_obs"},
+  };
+  const std::vector<SpatialEventMarker> markers{
+      {.name = "launch", .s_m = 0.0},
+      {.name = "mid", .s_m = 2.0},
+  };
+  const SpatialPath path =
+      SpatialPath::FromWaypoints(wps, {}, obstacles, markers,
+                                 {.max_linear_mps = 5.0,
+                                  .max_linear_accel_mps2 = 9.0,
+                                  .max_centripetal_accel_mps2 = 9.0});
+
+  SwerveDynamicModel model;
+  model.mass_kg = 60.0;
+  model.moment_of_inertia_kg_m2 = 6.0;
+  model.traction_coefficient = 1.1;
+  model.cg_height_m = 0.25;
+  model.drive_motor = DriveMotorSpec::KrakenX60(6.75, 80.0, 40.0, 12.0, 0.0);
+  model.battery = {12.6, 0.018, 4.0, 6.75, 0.0};
+  model.Validate();
+
+  const SpatialPathEvaluation eval = EvaluateSpatialPath(path, model);
+  EXPECT_GT(eval.duration_s, 1.0);
+  EXPECT_NEAR(eval.total_length_m, path.total_length_m(), 1e-9);
+  ASSERT_EQ(eval.samples.size(), path.samples().size());
+  EXPECT_DOUBLE_EQ(eval.samples.front().speed_mps, 0.0);
+  EXPECT_DOUBLE_EQ(eval.samples.back().speed_mps, 0.0);
+  EXPECT_GT(eval.max_actual_speed_mps, 2.5);
+  EXPECT_GT(eval.max_wheel_grip, 0.5);
+
+  // During initial forward acceleration (sample ~3), front wheels unload under
+  // cg_height_m = 0.25 so front grip utilization strictly exceeds rear grip.
+  ASSERT_GT(eval.samples.size(), 10U);
+  const SpatialEvalSample& launch_sample = eval.samples[3];
+  EXPECT_GT(launch_sample.wheel_grip[0], launch_sample.wheel_grip[2] * 1.3);
+  EXPECT_GT(launch_sample.wheel_grip[1], launch_sample.wheel_grip[3] * 1.3);
+  // Bus voltage sags below resting voltage during acceleration.
+  double min_voltage = 16.0;
+  for (const SpatialEvalSample& s : eval.samples) {
+    min_voltage = std::min(min_voltage, s.voltage_v);
+  }
+  EXPECT_LT(min_voltage, model.resting_supply_voltage_v() - 0.3);
+
+  // Obstacles: clear_obs does not collide, hit_obs collides with negative
+  // clearance.
+  ASSERT_EQ(eval.obstacles.size(), 2U);
+  EXPECT_EQ(eval.obstacles[0].name, "clear_obs");
+  EXPECT_FALSE(eval.obstacles[0].collided);
+  EXPECT_GT(eval.obstacles[0].min_clearance_m, 0.2);
+  EXPECT_EQ(eval.obstacles[1].name, "hit_obs");
+  EXPECT_TRUE(eval.obstacles[1].collided);
+  EXPECT_LT(eval.obstacles[1].min_clearance_m, 0.0);
+
+  // Markers match path.sample(s_m) poses.
+  ASSERT_EQ(eval.markers.size(), 2U);
+  EXPECT_EQ(eval.markers[0].name, "launch");
+  EXPECT_NEAR(eval.markers[0].x_m, 0.0, 1e-6);
+  EXPECT_EQ(eval.markers[1].name, "mid");
+  EXPECT_NEAR(eval.markers[1].x_m, path.sample(2.0).x_m, 1e-9);
+  EXPECT_NEAR(eval.markers[1].y_m, path.sample(2.0).y_m, 1e-9);
 }
 
 }  // namespace

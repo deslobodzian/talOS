@@ -2703,12 +2703,18 @@ TEST(ConfigTest, SimulationChassisParsesDefaultsStaysOffWireAndValidates) {
 mass_kg = 54.5
 moment_of_inertia_kg_m2 = 6.2
 traction_coefficient = 1.15
+cg_height_m = 0.25
 )");
   ASSERT_TRUE(full.simulation.chassis.has_value());
   EXPECT_EQ(*full.simulation.chassis,
-            (SimulationChassisConfig{54.5, 6.2, 1.15}));
+            (SimulationChassisConfig{54.5, 6.2, 1.15, 0.25}));
   EXPECT_EQ(hardware::ConfigurationId(full.hardware),
             hardware::ConfigurationId(plain.hardware));
+
+  const auto zero_cg =
+      Parse("[simulation.chassis]\nmass_kg = 52.0\ncg_height_m = 0.0\n");
+  ASSERT_TRUE(zero_cg.simulation.chassis.has_value());
+  EXPECT_EQ(zero_cg.simulation.chassis->cg_height_m, 0.0);
 
   for (const std::string_view bad : {
            "[simulation]\nchassis = 1\n",
@@ -2751,6 +2757,18 @@ traction_coefficient = 1.15
            "traction_coefficient = \"1.1\"\n",
            "[simulation.chassis]\nmass_kg = 50.0\n"
            "traction_coefficient = true\n",
+           "[simulation.chassis]\nmass_kg = 50.0\n"
+           "cg_height_m = -0.1\n",
+           "[simulation.chassis]\nmass_kg = 50.0\n"
+           "cg_height_m = nan\n",
+           "[simulation.chassis]\nmass_kg = 50.0\n"
+           "cg_height_m = inf\n",
+           "[simulation.chassis]\nmass_kg = 50.0\n"
+           "cg_height_m = -inf\n",
+           "[simulation.chassis]\nmass_kg = 50.0\n"
+           "cg_height_m = \"0.25\"\n",
+           "[simulation.chassis]\nmass_kg = 50.0\n"
+           "cg_height_m = true\n",
        }) {
     SCOPED_TRACE(bad);
     ExpectRejected(bad);

@@ -3309,6 +3309,132 @@ TEST(SimChassisDynamics, MassMoiTractionSlipAndBackwardCompat) {
   }
 }
 
+// REQ-DEV-10: Quasi-static weight transfer (cg_height_m > 0) unloads the front
+// axle under forward acceleration (~68% drop at 8 m/s^2 on +-0.30 m stance),
+// causing front wheels to slip above ~5.63 m/s^2 under equal-effort launch
+// while rear wheels remain gripped; cg_height_m == 0 matches flat behavior
+// bit-for-bit.
+TEST(SimChassisDynamics, QuasiStaticWeightTransferUnloadsFrontAxleOnLaunch) {
+  constexpr double kGear = 6.75;
+  constexpr double kWheelRadius = sim::PhysicsOptions::kDefaultWheelRadiusM;
+  constexpr double kMass = 60.0;
+  constexpr double kMu = 1.1;
+  constexpr double kCgHeight = 0.25;
+
+  // 1. cg_height_m == 0 matches default-omitted chassis dynamics bit-for-bit.
+  {
+    const Config cfg = FourCornerSwerveConfig(kGear, 55.0, 400.0);
+    PhysicsSimBackend b_default;
+    PhysicsSimBackend b_zero;
+    b_default.SetChassisDynamics(
+        {.mass_kg = kMass, .traction_coefficient = kMu});
+    b_zero.SetChassisDynamics(
+        {.mass_kg = kMass, .traction_coefficient = kMu, .cg_height_m = 0.0});
+    ASSERT_TRUE(b_default.Configure(cfg));
+    ASSERT_TRUE(b_zero.Configure(cfg));
+    std::array<MotorRequest, kMaxMotors> cmd{};
+    for (std::size_t i = 0; i < 4; ++i) {
+      cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 12.0,
+                    0.0};
+    }
+    ASSERT_TRUE(b_default.Apply(cmd));
+    ASSERT_TRUE(b_zero.Apply(cmd));
+    State sd{}, sz{};
+    uint64_t td = 0, tz = 0;
+    StepBackend(b_default, sd, td, 5000, 12);
+    StepBackend(b_zero, sz, tz, 5000, 12);
+    EXPECT_DOUBLE_EQ(b_default.truth().vx_mps, b_zero.truth().vx_mps);
+    EXPECT_DOUBLE_EQ(sd.motors[0].velocity_rps, sz.motors[0].velocity_rps);
+  }
+
+  // 2. Equal-effort launch at 55 A stator limit (~141.6 N/wheel -> 9.44 m/s^2
+  // demand, below flat static limit 161.8 N/wheel):
+  //   - cg_height_m = 0.0: all 4 wheels grip with zero slip.
+  //   - cg_height_m = 0.25: front axle unloads and slips heavily while rear
+  //     axle gains normal force and remains completely gripped.
+  {
+    const Config cfg = FourCornerSwerveConfig(kGear, 55.0, 400.0);
+    PhysicsSimBackend flat;
+    PhysicsSimBackend tall;
+    flat.SetChassisDynamics(
+        {.mass_kg = kMass, .traction_coefficient = kMu, .cg_height_m = 0.0});
+    tall.SetChassisDynamics({.mass_kg = kMass,
+                             .traction_coefficient = kMu,
+                             .cg_height_m = kCgHeight});
+    ASSERT_TRUE(flat.Configure(cfg));
+    ASSERT_TRUE(tall.Configure(cfg));
+    std::array<MotorRequest, kMaxMotors> cmd{};
+    for (std::size_t i = 0; i < 4; ++i) {
+      cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 12.0,
+                    0.0};
+    }
+    ASSERT_TRUE(flat.Apply(cmd));
+    ASSERT_TRUE(tall.Apply(cmd));
+    State sf{}, st{};
+    uint64_t tf = 0, tt = 0;
+    StepBackend(flat, sf, tf, 5000, 1);   // dt = 0
+    StepBackend(tall, st, tt, 5000, 1);   // dt = 0
+    StepBackend(flat, sf, tf, 5000, 10);  // 50 ms
+    StepBackend(tall, st, tt, 5000, 10);  // 50 ms
+
+    const double flat_vx = flat.truth().vx_mps;
+    const double flat_enc_fl =
+        sf.motors[0].velocity_rps * kTestTau * kWheelRadius;
+    const double flat_enc_rl =
+        sf.motors[4].velocity_rps * kTestTau * kWheelRadius;
+    EXPECT_NEAR(flat_enc_fl, flat_vx, 1e-4);
+    EXPECT_NEAR(flat_enc_rl, flat_vx, 1e-4);
+
+    const double tall_vx = tall.truth().vx_mps;
+    const double tall_enc_fl =
+        st.motors[0].velocity_rps * kTestTau * kWheelRadius;
+    const double tall_enc_fr =
+        st.motors[2].velocity_rps * kTestTau * kWheelRadius;
+    const double tall_enc_rl =
+        st.motors[4].velocity_rps * kTestTau * kWheelRadius;
+    const double tall_enc_rr =
+        st.motors[6].velocity_rps * kTestTau * kWheelRadius;
+    // Front wheels unload and spin faster than ground speed; rear wheels grip.
+    EXPECT_GT(tall_enc_fl, tall_vx * 1.4);
+    EXPECT_GT(tall_enc_fr, tall_vx * 1.4);
+    EXPECT_NEAR(tall_enc_rl, tall_vx, 1e-3);
+    EXPECT_NEAR(tall_enc_rr, tall_vx, 1e-3);
+    // Net forward speed is lower because front wheels shed traction.
+    EXPECT_LT(tall_vx, flat_vx * 0.85);
+    // Steady-state equal-effort accel ~6.94 m/s^2 over 50 ms -> ~0.35 m/s.
+    EXPECT_NEAR(tall_vx, 6.94 * 0.05, 0.04);
+  }
+
+  // 3. Equal-effort launch across the ~5.63 m/s^2 front-axle slip threshold:
+  // 30 A stator (~5.15 m/s^2) grips cleanly; 36 A (~6.18 m/s^2) slips front.
+  {
+    auto run_stator = [&](double stator_a) {
+      const Config cfg = FourCornerSwerveConfig(kGear, stator_a, 400.0);
+      PhysicsSimBackend b;
+      b.SetChassisDynamics({.mass_kg = kMass,
+                            .traction_coefficient = kMu,
+                            .cg_height_m = kCgHeight});
+      EXPECT_TRUE(b.Configure(cfg));
+      std::array<MotorRequest, kMaxMotors> cmd{};
+      for (std::size_t i = 0; i < 4; ++i) {
+        cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 12.0,
+                      0.0};
+      }
+      EXPECT_TRUE(b.Apply(cmd));
+      State s{};
+      uint64_t t = 0;
+      StepBackend(b, s, t, 5000, 1);
+      StepBackend(b, s, t, 5000, 12);  // 60 ms
+      const double enc_fl = s.motors[0].velocity_rps * kTestTau * kWheelRadius;
+      return std::pair{b.truth().vx_mps, enc_fl};
+    };
+    const auto [vx_below, enc_below] = run_stator(30.0);
+    const auto [vx_above, enc_above] = run_stator(36.0);
+    EXPECT_NEAR(enc_below, vx_below, 1e-3);
+    EXPECT_GT(enc_above - vx_above, 0.05);
+  }
+}
+
 // An external plant (sim_plant.h) that integrates nothing: each bound
 // motor's rotor stays where the test puts it, so a Read's drive and its
 // reports are at that tick-start speed. It records what the backend hands it.

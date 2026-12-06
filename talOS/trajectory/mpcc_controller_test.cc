@@ -10,9 +10,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <numbers>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -113,14 +117,71 @@ SimResult SimulateClosedLoop(const SpatialPath& path, const MpccConfig& config,
         std::max(res.max_angular_accel_radps2, std::abs(alpha));
 
     if (config.dynamics) {
-      // Every commanded acceleration must be a fixed point of the dynamic
-      // projection (exact dynamic envelope compliance, zero motor/traction
-      // overshoot).
-      const ChassisAccel re_proj = config.dynamics->ProjectAccelerationField(
-          yaw, vx, vy, omega, ax, ay, alpha);
-      if (std::hypot(re_proj.ax_mps2 - ax, re_proj.ay_mps2 - ay) > 0.15 ||
-          std::abs(re_proj.alpha_radps2 - alpha) > 0.25) {
+      // Every tick's per-wheel forces in predicted_horizon()[0] must satisfy
+      // exact Disk ∩ Strip at the actual sagged bus voltage (no motor,
+      // battery, or tire friction-circle overshoot) and sum to the commanded
+      // acceleration (up to velocity-ceiling clamping).
+      const SwerveDynamicModel& dyn = *config.dynamics;
+      const auto horizon = ctrl.predicted_horizon();
+      if (horizon.size() != static_cast<std::size_t>(kMpccHorizon) + 1U) {
         res.any_infeasible_dynamic = true;
+      } else {
+        const MpccPredictedStep& h0 = horizon[0];
+        const double c = std::cos(yaw);
+        const double s = std::sin(yaw);
+        const double vx_b = c * vx + s * vy;
+        const double vy_b = -s * vx + c * vy;
+        std::array<double, SwerveDynamicModel::kMaxModules> f_long{};
+        std::array<double, SwerveDynamicModel::kMaxModules> v_long{};
+        double fx_sum = 0.0;
+        double fy_sum = 0.0;
+        double tau_sum = 0.0;
+        for (std::size_t i = 0; i < dyn.module_count; ++i) {
+          const double fx_i = h0.wheel_forces[i].fx_n;
+          const double fy_i = h0.wheel_forces[i].fy_n;
+          fx_sum += fx_i;
+          fy_sum += fy_i;
+          tau_sum += dyn.modules[i].x_m * fy_i - dyn.modules[i].y_m * fx_i;
+          const double v_px = vx_b - omega * dyn.modules[i].y_m;
+          const double v_py = vy_b + omega * dyn.modules[i].x_m;
+          const double v_p = std::hypot(v_px, v_py);
+          if (v_p >= 0.05) {
+            v_long[i] = v_p;
+            f_long[i] = (v_px * fx_i + v_py * fy_i) / v_p;
+          } else {
+            v_long[i] = 0.0;
+            f_long[i] = std::hypot(fx_i, fy_i);
+          }
+        }
+        const double v_bus_act =
+            dyn.PredictSupplyVoltageFromWheelForces(f_long, v_long);
+        if (v_bus_act < dyn.battery.brownout_voltage_v - 1e-6) {
+          res.any_infeasible_dynamic = true;
+        }
+        const double ax_b_h0 = fx_sum / dyn.mass_kg;
+        const double ay_b_h0 = fy_sum / dyn.mass_kg;
+        for (std::size_t i = 0; i < dyn.module_count; ++i) {
+          const double fx_i = h0.wheel_forces[i].fx_n;
+          const double fy_i = h0.wheel_forces[i].fy_n;
+          const double r_tire = dyn.max_tire_force_for_module_n(
+              i, ax_b_h0, ay_b_h0, /*extra_margin=*/1.0);
+          if (std::isfinite(r_tire) && std::hypot(fx_i, fy_i) > r_tire + 1e-3) {
+            res.any_infeasible_dynamic = true;
+          }
+          const WheelForceBounds wb =
+              dyn.WheelLongitudinalForceBounds(i, v_long[i], v_bus_act);
+          if (f_long[i] < wb.min_n - 1e-2 || f_long[i] > wb.max_n + 1e-2) {
+            res.any_infeasible_dynamic = true;
+          }
+        }
+        const double ax_f_h0 = c * ax_b_h0 - s * ay_b_h0;
+        const double ay_f_h0 = s * ax_b_h0 + c * ay_b_h0;
+        const double alpha_h0 = tau_sum / dyn.effective_moi_kg_m2();
+        if (std::hypot(ax_f_h0 - h0.ax_field_mps2, ay_f_h0 - h0.ay_field_mps2) >
+                1e-6 ||
+            std::abs(alpha_h0 - h0.alpha_radps2) > 1e-6) {
+          res.any_infeasible_dynamic = true;
+        }
       }
     }
 
@@ -180,6 +241,34 @@ TEST(MpccControllerTest, ValidatesConfigFields) {
     MpccConfig cfg;
     cfg.max_iterations = 0;
     EXPECT_THROW(MpccController{cfg}, std::invalid_argument);
+  }
+  {
+    MpccConfig cfg;
+    cfg.dynamics_margin = 0.0;
+    EXPECT_THROW(MpccController{cfg}, std::invalid_argument);
+    cfg.dynamics_margin = 1.05;
+    EXPECT_THROW(MpccController{cfg}, std::invalid_argument);
+    cfg.dynamics_margin = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW(MpccController{cfg}, std::invalid_argument);
+  }
+  {
+    MpccConfig cfg;
+    cfg.wheel_force_balance_weight = -0.1;
+    EXPECT_THROW(MpccController{cfg}, std::invalid_argument);
+    cfg.wheel_force_balance_weight = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW(MpccController{cfg}, std::invalid_argument);
+  }
+  {
+    SwerveDynamicModel dyn;
+    dyn.cg_height_m = -0.05;
+    EXPECT_THROW(dyn.Validate(), std::invalid_argument);
+    dyn.cg_height_m = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW(dyn.Validate(), std::invalid_argument);
+    dyn.cg_height_m = 0.25;
+    dyn.battery.non_drive_current_a = -1.0;
+    EXPECT_THROW(dyn.Validate(), std::invalid_argument);
+    dyn.battery.non_drive_current_a = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW(dyn.Validate(), std::invalid_argument);
   }
 }
 
@@ -500,6 +589,303 @@ TEST(MpccControllerTest, DynamicModelFeasibilityAndClosedLoopParity) {
   EXPECT_FALSE(r.any_infeasible_dynamic);
   EXPECT_LT(r.final_pos_err_m, 0.03);
   EXPECT_LT(r.final_yaw_err_rad, 0.03);
+}
+
+// Guards: ProjectDiskIntersectStrip computes the exact Euclidean projection
+// onto Disk(0, R) ∩ Strip(u, [L, U]) verified via the convex variational
+// inequality <x - p, q - p> <= 0 across 2000 randomized inputs plus edge cases
+// (empty intersection, infinite disk, zero radius, NaN).
+// REQ-DEV-15
+TEST(MpccControllerTest,
+     ProjectDiskIntersectStripSatisfiesVariationalInequality) {
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<double> angle_dist(-std::numbers::pi,
+                                                    std::numbers::pi);
+  std::uniform_real_distribution<double> radius_dist(10.0, 250.0);
+  std::uniform_real_distribution<double> force_dist(-400.0, 400.0);
+  std::uniform_real_distribution<double> frac_dist(-1.3, 1.3);
+
+  for (int trial = 0; trial < 2000; ++trial) {
+    const double theta = angle_dist(rng);
+    const double ux = std::cos(theta);
+    const double uy = std::sin(theta);
+    const double R = radius_dist(rng);
+    double L = frac_dist(rng) * R;
+    double U = frac_dist(rng) * R;
+    if (L > U) std::swap(L, U);
+    if (L >= R) L = 0.8 * R;
+    if (U <= -R) U = -0.8 * R;
+    if (L > U) std::swap(L, U);
+
+    const double fx = force_dist(rng);
+    const double fy = force_dist(rng);
+    const WheelForce2D p = ProjectDiskIntersectStrip(fx, fy, ux, uy, R, L, U);
+
+    EXPECT_LE(std::hypot(p.fx_n, p.fy_n), R + 1e-9) << "trial=" << trial;
+    const double p_long = ux * p.fx_n + uy * p.fy_n;
+    EXPECT_GE(p_long, L - 1e-9) << "trial=" << trial;
+    EXPECT_LE(p_long, U + 1e-9) << "trial=" << trial;
+
+    const double lo_eff = std::max(L, -R);
+    const double hi_eff = std::min(U, R);
+    const double vx = -uy;
+    const double vy = ux;
+    const auto check_q = [&](double a_q, double b_q) {
+      const double qx = a_q * ux + b_q * vx;
+      const double qy = a_q * uy + b_q * vy;
+      const double dot =
+          (fx - p.fx_n) * (qx - p.fx_n) + (fy - p.fy_n) * (qy - p.fy_n);
+      EXPECT_LE(dot, 1e-7) << "trial=" << trial;
+    };
+    const double b_lo = std::sqrt(std::max(0.0, R * R - lo_eff * lo_eff));
+    const double b_hi = std::sqrt(std::max(0.0, R * R - hi_eff * hi_eff));
+    check_q(lo_eff, b_lo);
+    check_q(lo_eff, -b_lo);
+    check_q(hi_eff, b_hi);
+    check_q(hi_eff, -b_hi);
+    check_q(0.5 * (lo_eff + hi_eff), 0.0);
+    const double rx = std::hypot(fx, fy);
+    if (rx > 1e-9) {
+      const double a_r =
+          std::clamp((fx * ux + fy * uy) * R / rx, lo_eff, hi_eff);
+      const double b_lim = std::sqrt(std::max(0.0, R * R - a_r * a_r));
+      const double b_r =
+          std::clamp((fx * vx + fy * vy) * R / rx, -b_lim, b_lim);
+      check_q(a_r, b_r);
+    }
+  }
+
+  // Edge cases: empty intersections, infinite radius, zero radius, NaN.
+  {
+    const WheelForce2D p_right =
+        ProjectDiskIntersectStrip(0.0, 50.0, 1.0, 0.0, 100.0, 150.0, 200.0);
+    EXPECT_NEAR(p_right.fx_n, 100.0, 1e-12);
+    EXPECT_NEAR(p_right.fy_n, 0.0, 1e-12);
+
+    const WheelForce2D p_left =
+        ProjectDiskIntersectStrip(0.0, -50.0, 1.0, 0.0, 100.0, -250.0, -150.0);
+    EXPECT_NEAR(p_left.fx_n, -100.0, 1e-12);
+    EXPECT_NEAR(p_left.fy_n, 0.0, 1e-12);
+
+    const WheelForce2D p_inf = ProjectDiskIntersectStrip(
+        300.0, 500.0, 1.0, 0.0, std::numeric_limits<double>::infinity(), -100.0,
+        120.0);
+    EXPECT_NEAR(p_inf.fx_n, 120.0, 1e-12);
+    EXPECT_NEAR(p_inf.fy_n, 500.0, 1e-12);
+
+    const WheelForce2D p_zero =
+        ProjectDiskIntersectStrip(50.0, 50.0, 1.0, 0.0, 0.0, -100.0, 100.0);
+    EXPECT_DOUBLE_EQ(p_zero.fx_n, 0.0);
+    EXPECT_DOUBLE_EQ(p_zero.fy_n, 0.0);
+
+    const WheelForce2D p_nan =
+        ProjectDiskIntersectStrip(std::numeric_limits<double>::quiet_NaN(),
+                                  10.0, 1.0, 0.0, 100.0, -50.0, 50.0);
+    EXPECT_DOUBLE_EQ(p_nan.fx_n, 0.0);
+    EXPECT_DOUBLE_EQ(p_nan.fy_n, 0.0);
+  }
+}
+
+// Guards: BatteryVoltageEstimator filters open-circuit voltage smoothly across
+// sharp load-sag steps and measurement noise without chatter/oscillation,
+// clamps to [brownout + 0.5, nominal + 1.0], and
+// BatterySpec::non_drive_current_a reserves bus headroom for concurrent
+// mechanisms.
+// REQ-DEV-15
+TEST(MpccControllerTest, BatteryVoltageEstimatorRejectsSagStepAndNoise) {
+  BatterySpec bat;
+  bat.nominal_voltage_v = 12.6;
+  bat.internal_resistance_ohm = 0.018;
+  bat.base_current_a = 4.0;
+  bat.brownout_voltage_v = 6.75;
+  bat.non_drive_current_a = 0.0;
+
+  BatteryVoltageEstimator est(bat, /*tau_s=*/2.0);
+  EXPECT_DOUBLE_EQ(est.estimated_open_circuit_v(), 12.6);
+
+  const double true_voc = 12.1;
+  double prev = est.estimated_open_circuit_v();
+  double max_step_delta = 0.0;
+  for (int tick = 0; tick < 500; ++tick) {
+    const double load_a = (tick >= 50 && tick < 200) ? 150.0 : 10.0;
+    const double noise_v = (tick % 2 == 0) ? 0.35 : -0.35;
+    const double v_meas =
+        true_voc - load_a * bat.internal_resistance_ohm + noise_v;
+    const double reported_i = (tick == 50) ? 10.0 : load_a;
+    const double cur = est.update(v_meas, reported_i, 0.02);
+    max_step_delta = std::max(max_step_delta, std::abs(cur - prev));
+    prev = cur;
+  }
+  EXPECT_NEAR(est.estimated_open_circuit_v(), true_voc, 0.05);
+  EXPECT_LT(max_step_delta, 0.04);
+
+  est.reset(1.0);
+  EXPECT_DOUBLE_EQ(est.estimated_open_circuit_v(), 7.25);
+  est.reset(20.0);
+  EXPECT_DOUBLE_EQ(est.estimated_open_circuit_v(), 13.6);
+  EXPECT_DOUBLE_EQ(
+      est.update(std::numeric_limits<double>::quiet_NaN(), 50.0, 0.02), 13.6);
+
+  SwerveDynamicModel m_base;
+  m_base.battery = bat;
+  m_base.Validate();
+  SwerveDynamicModel m_mech = m_base;
+  m_mech.battery.non_drive_current_a = 60.0;
+  m_mech.Validate();
+  EXPECT_NEAR(
+      m_base.resting_supply_voltage_v() - m_mech.resting_supply_voltage_v(),
+      60.0 * bat.internal_resistance_ohm, 1e-9);
+  EXPECT_LT(
+      m_mech.PredictSupplyVoltageBody(3.0, 0.0, 0.0, 5.0, 0.0, 0.0),
+      m_base.PredictSupplyVoltageBody(3.0, 0.0, 0.0, 5.0, 0.0, 0.0) - 0.5);
+}
+
+// Guards: exact convex per-wheel RTI-ADMM satisfies discrete dynamics
+// x_{k+1} = A x_k + B_k u_k (< 1e-9) and every wheel's Disk ∩ Strip (< 1e-6),
+// shifts launch force onto loaded rear wheels under cg_height_m = 0.25 to
+// exceed the equal-load ~5.63 m/s^2 front-slip limit without slipping front
+// wheels, and exposes residual + iteration_cap_hit diagnostics accurately.
+// REQ-DEV-15
+TEST(MpccControllerTest,
+     DynamicRtiAdmmExactDynamicsDiskStripAndWeightTransfer) {
+  SwerveDynamicModel dyn;
+  dyn.mass_kg = 60.0;
+  dyn.moment_of_inertia_kg_m2 = 6.0;
+  dyn.traction_coefficient = 1.1;
+  dyn.traction_margin = 1.0;
+  dyn.cg_height_m = 0.25;
+  dyn.drive_motor = DriveMotorSpec::KrakenX60(6.75, 80.0, 40.0, 12.0, 0.0);
+  dyn.battery = {12.6, 0.018, 4.0, 6.75, 0.0};
+  dyn.Validate();
+
+  MpccConfig cfg;
+  cfg.max_linear_mps = 4.5;
+  cfg.max_angular_radps = 5.0;
+  cfg.dynamics_margin = 1.0;
+  cfg.wheel_force_balance_weight = 0.0;
+  cfg.dynamics = dyn;
+
+  const std::vector<SpatialWaypoint> wps{
+      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0, .tangent_rad = 0.0},
+      {.x_m = 4.0, .y_m = 0.0, .yaw_rad = 0.0, .tangent_rad = 0.0},
+  };
+  const SpatialPath straight =
+      SpatialPath::FromWaypoints(wps, {}, {}, {},
+                                 {.max_linear_mps = 4.5,
+                                  .max_linear_accel_mps2 = 9.5,
+                                  .max_centripetal_accel_mps2 = 9.5});
+
+  MpccController ctrl(cfg);
+  double x = 0.0;
+  double y = 0.0;
+  double yaw = 0.0;
+  double vx = 0.0;
+  double vy = 0.0;
+  double omega = 0.0;
+  double max_launch_ax = 0.0;
+  bool observed_rear_shift = false;
+
+  for (int tick = 0; tick < 18; ++tick) {
+    const geometry::SE2<double> pose(yaw, geometry::SE2<double>::Vector2(x, y));
+    const MpccOutput out =
+        ctrl.step(straight, pose, vx, vy, omega, 0.02, SpeedsFrame::kField);
+    ASSERT_FALSE(out.used_fallback);
+    EXPECT_TRUE(std::isfinite(out.primal_residual));
+    EXPECT_TRUE(std::isfinite(out.dual_residual));
+    EXPECT_GE(out.primal_residual, 0.0);
+    EXPECT_GE(out.dual_residual, 0.0);
+
+    const auto horizon = ctrl.predicted_horizon();
+    ASSERT_EQ(horizon.size(), static_cast<std::size_t>(kMpccHorizon) + 1U);
+
+    const double dt = cfg.dt_s;
+    const double half_dt2 = 0.5 * dt * dt;
+    for (int k = 0; k < kMpccHorizon; ++k) {
+      const MpccPredictedStep& cur = horizon[k];
+      const MpccPredictedStep& nxt = horizon[k + 1];
+      EXPECT_NEAR(nxt.x_m,
+                  cur.x_m + dt * cur.vx_mps + half_dt2 * cur.ax_field_mps2,
+                  1e-9);
+      EXPECT_NEAR(nxt.y_m,
+                  cur.y_m + dt * cur.vy_mps + half_dt2 * cur.ay_field_mps2,
+                  1e-9);
+      EXPECT_NEAR(
+          nxt.heading_rad,
+          cur.heading_rad + dt * cur.omega_radps + half_dt2 * cur.alpha_radps2,
+          1e-9);
+      EXPECT_NEAR(nxt.vx_mps, cur.vx_mps + dt * cur.ax_field_mps2, 1e-9);
+      EXPECT_NEAR(nxt.vy_mps, cur.vy_mps + dt * cur.ay_field_mps2, 1e-9);
+      EXPECT_NEAR(nxt.omega_radps, cur.omega_radps + dt * cur.alpha_radps2,
+                  1e-9);
+      EXPECT_NEAR(nxt.s_m, cur.s_m + dt * cur.vs_mps, 1e-9);
+
+      for (std::size_t i = 0; i < dyn.module_count; ++i) {
+        const double fx = cur.wheel_forces[i].fx_n;
+        const double fy = cur.wheel_forces[i].fy_n;
+        if (std::isfinite(cur.wheel_max_radius_n[i])) {
+          EXPECT_LE(std::hypot(fx, fy), cur.wheel_max_radius_n[i] + 1e-6)
+              << "tick=" << tick << " k=" << k << " mod=" << i;
+        }
+        const double f_long = cur.wheel_dir_x[i] * fx + cur.wheel_dir_y[i] * fy;
+        EXPECT_GE(f_long, cur.wheel_min_long_n[i] - 1e-6)
+            << "tick=" << tick << " k=" << k << " mod=" << i;
+        EXPECT_LE(f_long, cur.wheel_max_long_n[i] + 1e-6)
+            << "tick=" << tick << " k=" << k << " mod=" << i;
+      }
+    }
+
+    const MpccPredictedStep& h0 = horizon[0];
+    if (tick >= 4 && tick <= 12) {
+      max_launch_ax = std::max(max_launch_ax, h0.ax_field_mps2);
+      const double f_front =
+          0.5 * (h0.wheel_forces[0].fx_n + h0.wheel_forces[1].fx_n);
+      const double f_rear =
+          0.5 * (h0.wheel_forces[2].fx_n + h0.wheel_forces[3].fx_n);
+      if (f_rear > 1.5 * f_front && h0.ax_field_mps2 > 6.2) {
+        observed_rear_shift = true;
+      }
+      const double true_front_cap =
+          dyn.max_tire_force_for_module_n(0, h0.ax_field_mps2, 0.0, 1.0);
+      EXPECT_LE(std::hypot(h0.wheel_forces[0].fx_n, h0.wheel_forces[0].fy_n),
+                true_front_cap + 2.0)
+          << "tick=" << tick;
+    }
+
+    x += 0.5 * (vx + out.vx_mps) * 0.02;
+    y += 0.5 * (vy + out.vy_mps) * 0.02;
+    yaw = WrapAngle(yaw + 0.5 * (omega + out.omega_radps) * 0.02);
+    vx = out.vx_mps;
+    vy = out.vy_mps;
+    omega = out.omega_radps;
+  }
+
+  EXPECT_GT(max_launch_ax, 6.5);
+  EXPECT_TRUE(observed_rear_shift);
+
+  // Verify iteration_cap_hit diagnostic: tiny cap hits cap yet still returns
+  // a feasible non-fallback iterate; generous cap converges cleanly.
+  MpccConfig cap_cfg = cfg;
+  cap_cfg.max_iterations = 2;
+  MpccController cap_ctrl(cap_cfg);
+  const MpccOutput cap_out =
+      cap_ctrl.step(straight, geometry::SE2<double>(0.0, {0.0, 0.4}), 0.0, 0.0,
+                    0.0, 0.02, SpeedsFrame::kField);
+  EXPECT_FALSE(cap_out.used_fallback);
+  EXPECT_TRUE(cap_out.iteration_cap_hit);
+  EXPECT_EQ(cap_out.iterations, 2);
+
+  MpccConfig conv_cfg;
+  conv_cfg.max_iterations = 80;
+  conv_cfg.primal_tolerance = 1e-2;
+  conv_cfg.dual_tolerance = 1e-2;
+  MpccController conv_ctrl(conv_cfg);
+  const MpccOutput conv_out =
+      conv_ctrl.step(straight, geometry::SE2<double>(0.0, {0.0, 0.0}), 0.0, 0.0,
+                     0.0, 0.02, SpeedsFrame::kField);
+  EXPECT_FALSE(conv_out.used_fallback);
+  EXPECT_FALSE(conv_out.iteration_cap_hit);
+  EXPECT_LE(conv_out.primal_residual, conv_cfg.primal_tolerance);
+  EXPECT_LE(conv_out.dual_residual, conv_cfg.dual_tolerance);
 }
 
 }  // namespace

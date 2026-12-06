@@ -325,10 +325,11 @@ serves none is listed as such with the TODO.md item that settles it
 | `talOS/process` | REQ-RT-08 to REQ-RT-10, REQ-RT-21, REQ-OPS-06, REQ-OPS-12 |
 | `talOS/node_api`, `talOS/python` | REQ-SAFE-06, REQ-SAFE-42, REQ-CONTRACT-13 to REQ-CONTRACT-15, REQ-DEV-09, REQ-RT-23, REQ-SAFE-43, REQ-OPS-55 |
 | `talOS/schema`, `talOS/build` | REQ-CONTRACT-07, REQ-CONTRACT-08, REQ-CONTRACT-19, REQ-DEV-09, REQ-DEV-30, REQ-OPS-48, REQ-OPS-53 |
+| `talOS/dynamics` | REQ-DEV-10, REQ-DEV-15, REQ-RT-06 |
 | `talOS/msgs`, `talOS/geometry` | REQ-CONTRACT-25, REQ-DEV-26 |
 | `talOS/telemetry` | REQ-CONTRACT-28, REQ-OPS-22, REQ-OPS-35, REQ-OPS-37, REQ-OPS-38, REQ-OPS-39 |
 | `talOS/teleop` | REQ-SAFE-13, REQ-SAFE-14, REQ-SAFE-31, REQ-CONTRACT-24, REQ-OPS-55 |
-| `talOS/trajectory` | REQ-DEV-13 to REQ-DEV-15, REQ-DEV-20; REQ-RT-06 for the calls an `update()` makes (`sample`, `EventCursor::advance`, `HolonomicFollower::step`, `assign` within `reserve`, `MakeStraightLine`) |
+| `talOS/trajectory` | REQ-DEV-13 to REQ-DEV-15, REQ-DEV-20; REQ-RT-06 for the calls an `update()` makes (`sample`, `EventCursor::advance`, `HolonomicFollower::step`, `assign` within `reserve`, `MakeStraightLine`, `SpatialPath::sample`/`project`, `SpatialEventCursor::advance`, `SwerveDynamicModel`, `BatteryVoltageEstimator::update`, `MpccController::step`/`reset`) |
 | `talOS/mechanisms` | REQ-SAFE-36 to REQ-SAFE-38; REQ-SAFE-01, REQ-SAFE-04, REQ-SAFE-05 (the neutral half of the matrix's disabled, stale and released cases is the flush's: REQ-SAFE-02, REQ-SAFE-41), REQ-RT-06, REQ-DEV-22, REQ-DEV-48 |
 | `bench` | REQ-CONTRACT-19, REQ-CONTRACT-41; bench procedures for REQ-RT-14, REQ-RT-15; composition evidence for REQ-SAFE-31 (the soak, `bench/main_processor/simulation`); the bench nodes: the node test matrix proves the node drives through its `Target` (REQ-SAFE-07, case 1) and reports its state (REQ-CONTRACT-25); the neutral half of REQ-SAFE-02, REQ-SAFE-07 and REQ-SAFE-09 is the flush's (REQ-SAFE-41); REQ-SAFE-04, REQ-CONTRACT-14 (motor), REQ-CONTRACT-18, REQ-RT-06, REQ-DEV-26 (swerve module) |
 | `controller_processor/rio` | REQ-SAFE-10, REQ-SAFE-17 to REQ-SAFE-25, REQ-CONTRACT-06, REQ-OPS-24, REQ-OPS-27 to REQ-OPS-29, REQ-RT-24, REQ-CONTRACT-39, REQ-CONTRACT-40, REQ-SAFE-43, REQ-SAFE-44, REQ-SAFE-48, REQ-CONTRACT-45, REQ-RT-25, REQ-DEV-47 |

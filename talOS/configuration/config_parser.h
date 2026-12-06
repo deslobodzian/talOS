@@ -124,6 +124,7 @@ struct SimulationChassisConfig {
   double mass_kg{0.0};                            // required > 0 when present
   std::optional<double> moment_of_inertia_kg_m2;  // optional > 0
   std::optional<double> traction_coefficient;     // optional > 0
+  double cg_height_m{0.0};                        // optional >= 0
 
   bool operator==(const SimulationChassisConfig&) const = default;
 };

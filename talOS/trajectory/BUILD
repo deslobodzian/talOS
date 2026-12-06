@@ -13,7 +13,9 @@ cc_library(
         "choreo.cc",
         "holonomic_follower.cc",
         "mpcc_controller.cc",
+        "routine_grammar.cc",
         "spatial_path.cc",
+        "spatial_path_eval.cc",
         "straight_line.cc",
         "swerve_dynamics.cc",
         "trajectory.cc",
@@ -22,12 +24,15 @@ cc_library(
         "choreo.h",
         "holonomic_follower.h",
         "mpcc_controller.h",
+        "routine_grammar.h",
         "spatial_path.h",
+        "spatial_path_eval.h",
         "straight_line.h",
         "swerve_dynamics.h",
         "trajectory.h",
     ],
     deps = [
+        "//talOS/dynamics:dc_motor_model",
         "//talOS/geometry",
         "@eigen3//:eigen",
         "@nlohmann_json//:json",
@@ -121,6 +126,16 @@ cc_test(
     name = "mpcc_controller_test",
     size = "small",
     srcs = ["mpcc_controller_test.cc"],
+    deps = [
+        ":trajectory",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "routine_grammar_test",
+    size = "small",
+    srcs = ["routine_grammar_test.cc"],
     deps = [
         ":trajectory",
         "@googletest//:gtest_main",

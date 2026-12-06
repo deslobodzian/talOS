@@ -290,59 +290,92 @@ runaway clock.
 | `flipped(flip, field)` | flips poses, tangents, headings, curvatures (`kMirror` negates curvature and `dheading_ds`; `kRotate` preserves both), and circular obstacles while preserving arc lengths and spatial markers |
 | `SpatialEventCursor::advance(s_m, on_event)` | fires every `SpatialEventMarker` with `marker.s_m <= s_m` at most once in `s_m` order (including `s_m == 0.0` on the first tick); holds a non-owning span into the path passed to construction or `reset()`; 0 allocations |
 
-### `.path.json` schema (`ParseSpatialPath` / `LoadSpatialPathFile`)
+### `.path.json` schema (`SpatialPathSpec`, `ParseSpatialPathSpec`, `SerializeSpatialPathSpec`)
 
-Version-1 JSON schema (`kSpatialPathSchemaVersion = 1`). Never throws; error
-messages start with `<source>: ` and cap what follows at 200 bytes.
+Version-1 JSON schema (`kSpatialPathSchemaVersion = 1`). `ParseSpatialPathSpec`
+and `ParseSpatialPath` never throw; error messages start with `<source>: ` and
+cap what follows at 200 bytes. `SerializeSpatialPathSpec` writes canonical JSON
+with fixed key order, trimmed `%.4f` formatting, and one waypoint/zone/obstacle/
+event per line so editing a single waypoint produces a 1-line diff and
+`Serialize(Parse(Serialize(s))) == Serialize(s)` holds byte-for-byte.
 
 ```json
 {
   "version": 1,
   "name": "example_path",
+  "sample_spacing_m": 0.02,
+  "default_corridor_m": 0.25,
+  "default_max_speed_mps": 4,
+  "default_max_accel_mps2": 4,
   "waypoints": [
-    {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0, "corridor_m": 0.25, "tangent_rad": 0.0, "stop": false},
-    {"x_m": 4.0, "y_m": 1.0, "yaw_rad": 1.57, "corridor_m": 0.20, "stop": true}
+    {"x_m": 0, "y_m": 0, "yaw_rad": 0, "corridor_m": 0.25, "tangent_rad": 0},
+    {"x_m": 4, "y_m": 1, "yaw_rad": 1.57, "corridor_m": 0.2, "stop": true}
   ],
   "zones": [
-    {"s_start_frac": 0.25, "s_end_m": 3.0, "max_linear_mps": 1.8, "max_linear_accel_mps2": 2.5, "corridor_m": 0.12}
+    {"name": "approach", "s_start_m": 1.0, "s_end_m": 3.0, "max_linear_mps": 1.8, "max_linear_accel_mps2": 2.5, "corridor_m": 0.12}
   ],
   "obstacles": [
-    {"x_m": 2.0, "y_m": 0.5, "radius_m": 0.35}
+    {"name": "pillar", "x_m": 2, "y_m": 0.5, "radius_m": 0.35}
   ],
-  "markers": [
-    {"name": "start", "at_s_m": 0.0},
-    {"name": "mid", "at_frac": 0.5},
-    {"name": "prep", "at_distance_before_end_m": 0.5}
+  "events": [
+    {"name": "start", "s_m": 0},
+    {"name": "prep", "s_m": 3.5, "action": "do prep"}
   ]
 }
 ```
 
-- `waypoints` (required, `>= 2`): `x_m`, `y_m` (within `kMaxCoordinate_m`), `yaw_rad` required; `corridor_m` (`> 0`, default `0.25`), `tangent_rad`, `stop` (`bool`, default `false`) optional.
-- `zones` (optional): each specifies exactly one of `s_start_m` / `s_start_frac` and one of `s_end_m` / `s_end_frac`, plus optional positive `max_linear_mps`, `max_linear_accel_mps2`, `corridor_m`.
-- `obstacles` (optional): `{x_m, y_m, radius_m}` with `radius_m > 0` and coordinates within `kMaxCoordinate_m`.
-- `markers` (optional): non-empty `name` and exactly one of `at_s_m`, `at_frac` (`[0, 1]`), or `at_distance_before_end_m` (`[0, L]`).
-- Unknown versions, unknown keys, non-finite values, or conflicting position keys are refused.
+- Top-level optional defaults: `name`, `sample_spacing_m` (default `0.02`),
+  `default_corridor_m` (`0.25`), `default_max_speed_mps` (`4.0`),
+  `default_max_accel_mps2` (`4.0`).
+- `waypoints` (required, `>= 2`): `x_m`, `y_m` (within `kMaxCoordinate_m`), and
+  one of `yaw_rad` or `heading_rad` required; `corridor_m` (`> 0`),
+  `tangent_rad`, `tangent_strength` (`> 0`), `stop` (`bool`, default `false`),
+  `stop_dwell_s` (`>= 0`), and `provenance` (`{source, timestamp_iso,
+  pose_std_m}`) optional.
+- `zones` (optional): optional `name`, exactly one of `s_start_m` /
+  `s_start_frac` and one of `s_end_m` / `s_end_frac`, plus optional positive
+  `max_linear_mps` (or `max_speed_mps`), `max_linear_accel_mps2` (or
+  `max_accel_mps2`), and `corridor_m`.
+- `obstacles` (optional): optional `name`, `x_m`, `y_m` (within
+  `kMaxCoordinate_m`), `radius_m > 0`.
+- `events` (or `markers`, never both; optional): non-empty `name`, optional
+  `action`, and exactly one of `s_m`, `at_s_m`, `at_frac` (`[0, 1]`), or
+  `at_distance_before_end_m` (`[0, L]`).
+- Unknown versions, unknown keys, non-finite values, or conflicting aliases /
+  position keys are refused.
 
-## `SwerveDynamicModel`
+## `SwerveDynamicModel` and `BatteryVoltageEstimator`
 
-`SwerveDynamicModel` (`swerve_dynamics.h`) mirrors `PhysicsSimBackend`'s
-coupled 2D rigid-body chassis, motor electrical/current limits, tire friction
-circles, and battery internal-resistance sag (`talOS/hardware/sim_physics.h`)
-equation-for-equation without depending on `talOS/hardware` or `talOS/node`.
+`SwerveDynamicModel` (`swerve_dynamics.h`) shares its electrical motor
+constants, winding voltage limiter, and quasi-static weight-transfer equations
+directly with `talOS/hardware/sim_physics.h` through the zero-dependency leaf
+header [`talOS/dynamics/dc_motor_model.h`](../dynamics/dc_motor_model.h), so
+simulation and trajectory/MPCC planning share one single source of truth without
+depending on `talOS/hardware` or `talOS/node`.
 
-- `DriveMotorSpec`: factory helpers `KrakenX60`, `KrakenX44`, `Falcon500` plus
-  gear ratio, stator/supply current limits, voltage ceiling, and optional
-  `max_wheel_rps`.
-- `Validate()`: checks finite/in-range fields and non-singular 3- or 4-module
-  geometry, precomputing `(A * A^T)^-1` for exact minimum-norm wrench
-  distribution `A * A^+ = I`.
-- Runtime queries (`noexcept`, 0 heap allocations): `effective_moi_kg_m2()`,
-  `max_tire_force_per_module_n()`, `max_linear_speed_mps(supply_v)`,
-  `max_angular_speed_radps(supply_v)`, `WheelLongitudinalForceBounds(...)`,
-  `IsAccelerationFeasibleBody(...)`, `ProjectAccelerationField(...)` (clamps
-  longitudinal motor force before the tire friction circle so full lateral
-  cornering grip is preserved at high forward speed, with battery sag
-  equilibrium), and `PredictSupplyVoltageBody(...)`.
+- `DriveMotorSpec`: factory helpers `KrakenX60`, `KrakenX44`, `Falcon500`
+  (backed by `talos::dynamics::DcMotorSpec`) plus gear ratio, stator/supply
+  current limits, voltage ceiling, and optional `max_wheel_rps`.
+- `cg_height_m` (`>= 0`, default `0.0`): center-of-gravity height for
+  quasi-static load transfer (`talos::dynamics::QuasiStaticNormalForce`),
+  unloading the front axle during forward launch and loading it during braking.
+- `BatterySpec`: `nominal_voltage_v`, `internal_resistance_ohm`,
+  `base_current_a`, `brownout_voltage_v`, and `non_drive_current_a` (`>= 0`,
+  default `0.0`) reserving bus-voltage headroom for concurrent superstructure
+  mechanisms (e.g. shooter/intake spinup).
+- `BatteryVoltageEstimator`: zero-allocation first-order low-pass filter
+  (default `tau_s = 2.0 s`) reconstructing open-circuit battery voltage
+  `V_oc = V_meas + I_total * R_int` clamped to `[brownout_voltage_v + 0.5,
+  nominal_voltage_v + 1.0]` so instantaneous drive-current sag never creates a
+  positive feedback loop in MPCC.
+- `ProjectDiskIntersectStrip`: exact closed-form Euclidean projection of a 2D
+  wheel force onto `Disk(0, R) ∩ Strip(u, [f_min, f_max])`, `noexcept` and 0
+  allocations.
+- `EvaluateSpatialPath` (`spatial_path_eval.h`): evaluates a `SpatialPath`
+  against a `SwerveDynamicModel` to report predicted `duration_s`, dynamically
+  feasible speed profile, per-wheel grip utilization (`wheel_grip[4]` FL/FR/RL/
+  RR including `cg_height_m`), sagged bus voltage, obstacle clearances /
+  collisions, and event marker field poses.
 
 ## `MpccController`
 
@@ -352,7 +385,7 @@ solver with fixed-size Eigen matrices and zero external QP dependencies.
 
 ```cpp
 talos::trajectory::MpccConfig cfg;
-cfg.dynamics = swerve_model;  // optional 1:1 dynamic feasibility envelope
+cfg.dynamics = swerve_model;  // optional exact per-wheel RTI-ADMM dynamics
 talos::trajectory::MpccController mpcc{cfg};
 
 const auto out = mpcc.step(path, measured_pose, vx_mps, vy_mps, omega_radps,
@@ -366,40 +399,65 @@ const auto out = mpcc.step(path, measured_pose, vx_mps, vy_mps, omega_radps,
 - **Unconditional feasibility & zero allocations:** Soft corridor bounds and
   soft circular-obstacle half-spaces use exact closed-form 2D L1 proximal
   operators, so the solver stays feasible even after large mid-path shoves or
-  when obstacles intrude into the corridor. `step()` and `reset()` perform zero
-  heap allocations (`no_allocation_test`).
-- **Dynamic model integration:** When `config.dynamics` is set, ADMM projects
-  every horizon stage's `(ax, ay, alpha)` through
-  `SwerveDynamicModel::ProjectAccelerationField` (with optional live
-  `supply_voltage_v`) and caps speeds to the tighter of config and dynamic
-  limits. Without `config.dynamics`, it uses the scalar Euclidean acceleration
-  and velocity disks.
+  when obstacles intrude into the corridor. `step()`, `reset()`, and
+  `predicted_horizon()` perform zero heap allocations (`no_allocation_test`).
+- **Exact convex per-wheel RTI-ADMM (`config.dynamics`):** When
+  `config.dynamics` is set, the controller solves a 7-state, 9-input
+  (`u = [f_0x, f_0y, ..., f_3x, f_3y, v_s]`) time-varying LQR Riccati-ADMM with
+  a single per-tick Cholesky factorization, frozen per-stage `B_k(yaw_k)`,
+  `cg_height_m` quasi-static load transfer scaled by `dynamics_margin` (default
+  `0.90`), optional `wheel_force_balance_weight` (default `0.0`), self-consistent
+  battery-sag voltage tightening, and exact per-wheel `ProjectDiskIntersectStrip`
+  projection (omnidirectional disk near rest, `v_p < 0.05 m/s`). Under
+  `cg_height_m > 0`, the optimizer shifts launch force onto loaded rear wheels
+  and braking force onto loaded front wheels automatically. Without
+  `config.dynamics`, it runs the fast 4-input scalar-disk solver.
+- **Diagnostics and fallback contract:** `MpccOutput` reports `iterations`,
+  `primal_residual`, `dual_residual`, and `iteration_cap_hit`. Hitting
+  `max_iterations` sets `iteration_cap_hit = true` while still returning the
+  feasible projected iterate (`used_fallback = false`). `used_fallback = true`
+  is reserved for invalid/non-finite inputs, an empty path, or numerical
+  breakdown, falling back deterministically to the closed-form contouring law
+  projected into the dynamic envelope (or zero velocity on invalid inputs).
 - **Stop waypoints and completion:** Interior `stop = true` waypoints latch as
   temporary horizon caps until reached at low speed (preventing shortcutting on
   self-intersecting out-and-back paths). `finished` becomes true once within
   `position_tolerance_m`, `yaw_tolerance_rad`, `end_speed_tolerance_mps`, and
   `end_omega_tolerance_radps` of `final_pose()`.
-- **Fail-closed fallback:** Non-finite inputs or an empty path return zero
-  velocities with `used_fallback = true`; any internal numerical failure falls
-  back to a deterministic closed-form spatial contouring controller clamped to
-  the same velocity/acceleration envelope.
+
+## `RoutineGrammar`
+
+`routine_grammar.h` provides the canonical parser (`ParseRoutineStep`) and
+formatter (`FormatRoutineStep`) for autonomous routine step strings shared
+between runtime autonomous nodes and Studio tooling: `mpcc <path>`,
+`follow <traj> [split <index>]`, `drive_to <pose>`, `wait <seconds>`,
+`do <action>`, `start <action>`, and `stop <subsystem>[:<source>]`. Floating-
+point wait durations are parsed strictly with `std::strtod` (no floating-point
+`std::from_chars`, preserving macOS 13.4+ portability).
 
 ## Tests
 
-`bazel test //talOS/trajectory:all` and
-`bazel test //talOS/simulation:swerve_dynamics_parity_test`.
+`bazel test //talOS/dynamics:all //talOS/trajectory:all //talOS/simulation:swerve_dynamics_parity_test`.
+`dc_motor_model_test` checks shared DC motor constants, winding voltage
+limiting, and quasi-static normal-force transfer.
 `straight_line_test` checks generated lines against trapezoids worked by hand.
 `spatial_path_test` covers spline arc-length accuracy, `FromTrajectory`,
-`.path.json` parsing/rejection, alliance flip double-flip identity, monotone
-projection on out-and-back and figure-8 paths, and `SpatialEventCursor`.
+`.path.json` parsing/rejection, canonical JSON round-trip idempotence and
+1-line waypoint diff stability, `EvaluateSpatialPath`, alliance flip
+double-flip identity, monotone projection on out-and-back and figure-8 paths,
+and `SpatialEventCursor`.
+`routine_grammar_test` covers parsing, canonical formatting, round-trips, and
+rejection across all seven routine step verbs.
 `mpcc_controller_test` runs closed-loop simulations across straight, square,
 S-curve, out-and-back, corner-cutting corridors, 0.8 m mid-path shoves,
-circular obstacle avoidance, alliance flip symmetry, non-finite fallbacks, and
-`SwerveDynamicModel` feasibility. `no_allocation_test` proves zero heap
-allocations across all per-tick calls of both `Trajectory`/`HolonomicFollower`
-and `SpatialPath`/`SpatialEventCursor`/`SwerveDynamicModel`/`MpccController`.
-`swerve_dynamics_parity_test` checks 1:1 agreement (`< 5%`) against
-`PhysicsSimBackend::StepChassisDynamic`.
+circular obstacle avoidance, alliance flip symmetry, non-finite fallbacks,
+`ProjectDiskIntersectStrip` variational inequality on 2000 randomized cases,
+`BatteryVoltageEstimator` load-sag + noise stability, and exact per-wheel
+RTI-ADMM dynamics, `Disk ∩ Strip`, `cg_height_m` weight-transfer load shifting,
+and residual/iteration-cap diagnostics. `no_allocation_test` proves zero heap
+allocations across all per-tick calls. `swerve_dynamics_parity_test` checks 1:1
+agreement (`< 5%`) against `PhysicsSimBackend::StepChassisDynamic` including
+`cg_height_m = 0.25` weight transfer.
 `testdata/choreo_v3_swerve.traj` is Choreo's own output (trimmed); the rest are
 generated: `curve.traj` (version 3) a half circle sampled from an analytic path
 with a continuous heading past pi (the follower's path), `splits_events.traj`

@@ -170,9 +170,11 @@ TEST(NoAllocationTest, SpatialMpccAndDynamicModelDoNotAllocate) {
   dyn.mass_kg = 60.0;
   dyn.moment_of_inertia_kg_m2 = 6.0;
   dyn.traction_coefficient = 1.1;
+  dyn.cg_height_m = 0.25;
   dyn.drive_motor = DriveMotorSpec::KrakenX60(6.75, 80.0, 40.0, 12.0, 0.0);
-  dyn.battery = {12.6, 0.018, 4.0, 6.75};
+  dyn.battery = {12.6, 0.018, 4.0, 6.75, 15.0};
   dyn.Validate();
+  BatteryVoltageEstimator voltage_est(dyn.battery, 2.0);
 
   MpccConfig scalar_cfg;
   MpccController scalar_ctrl(scalar_cfg);
@@ -224,8 +226,13 @@ TEST(NoAllocationTest, SpatialMpccAndDynamicModelDoNotAllocate) {
 
     const ChassisAccel proj =
         dyn.ProjectAccelerationField(yaw, vx, vy, omega, 6.0, 4.0, 2.0, 11.8);
+    const WheelForce2D wf =
+        ProjectDiskIntersectStrip(180.0, 90.0, 0.8, 0.6, 150.0, -200.0, 110.0);
+    const double v_oc = voltage_est.update(11.4, 75.0, 0.02);
+    const auto horizon = dyn_ctrl.predicted_horizon();
     sink +=
-        proj.ax_mps2 +
+        proj.ax_mps2 + wf.fx_n + wf.fy_n + v_oc +
+        (horizon.empty() ? 0.0 : horizon[0].wheel_forces[0].fx_n) +
         (dyn.IsAccelerationFeasibleBody(vx, vy, omega, 1.0, 0.5, 0.2) ? 1.0
                                                                       : 0.0);
 

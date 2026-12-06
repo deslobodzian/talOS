@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 
@@ -23,11 +24,19 @@ constexpr double kEndSnapEps_m = 0.02;
 constexpr double kStopReleaseRadius_m = 0.06;
 constexpr double kStopReleaseSpeed_mps = 0.35;
 constexpr double kObstacleInfluencePad_m = 0.70;
+constexpr double kOmniPatchSpeedThresholdMps = 0.05;
 
 void RequirePositive(double value, const char* name) {
   if (!(std::isfinite(value) && value > 0.0)) {
     throw std::invalid_argument(std::string("MpccController: ") + name +
                                 " must be finite and positive");
+  }
+}
+
+void RequireNonNegative(double value, const char* name) {
+  if (!(std::isfinite(value) && value >= 0.0)) {
+    throw std::invalid_argument(std::string("MpccController: ") + name +
+                                " must be finite and non-negative");
   }
 }
 
@@ -40,8 +49,6 @@ void ClampDisk2D(double& x, double& y, double radius) noexcept {
   }
 }
 
-// Rotates a 2D vector from robot frame to field frame (by +yaw) or from field
-// frame to robot frame (by -yaw).
 void RotateToField(double vx_r, double vy_r, double yaw_rad, double& vx_f,
                    double& vy_f) noexcept {
   const double c = std::cos(yaw_rad);
@@ -65,8 +72,6 @@ struct HalfSpace2D {
   double weight = 0.0;
 };
 
-// Evaluates exact 2D proximal objective:
-//   0.5 * rho * ||p - p_tilde||^2 + sum_i weight_i * max(0, rhs_i - a_i^T p).
 double ProxObjective2D(double x, double y, double px, double py, double rho,
                        const std::array<HalfSpace2D, 4>& hs,
                        int count) noexcept {
@@ -89,8 +94,7 @@ void ProjectOntoLine(double qx, double qy, const HalfSpace2D& line, double& ox,
 
 // Exact closed-form 2D proximal operator for soft corridor band + up to 2 soft
 // obstacle half-spaces. Strictly convex, unconditionally feasible, 0 heap
-// allocations, exact to machine precision even when obstacle normal is
-// collinear/opposing the corridor normal.
+// allocations.
 void ProjectPositionSoft2D(double px, double py, double rho, double ref_x,
                            double ref_y, double nx, double ny,
                            double corridor_m, double w_corr,
@@ -99,7 +103,6 @@ void ProjectPositionSoft2D(double px, double py, double rho, double ref_x,
                            const std::array<double, 2>& obs_rhs, int obs_count,
                            double w_obs, double& out_x,
                            double& out_y) noexcept {
-  // Fast path (no active obstacle): exact 1D soft-thresholding along normal.
   if (obs_count == 0) {
     const double e = nx * (px - ref_x) + ny * (py - ref_y);
     const double tau = w_corr / rho;
@@ -115,10 +118,6 @@ void ProjectPositionSoft2D(double px, double py, double rho, double ref_x,
     return;
   }
 
-  // Express corridor band |n^T(p - ref)| <= corridor_m as two unit half-spaces:
-  //   0: (-n)^T p >= -(n^T ref + corridor_m)   (upper wall: e <= +corridor_m)
-  //   1: (+n)^T p >=  (n^T ref - corridor_m)   (lower wall: e >= -corridor_m)
-  // and obstacles as half-spaces 2..(2 + obs_count - 1).
   const double n_dot_ref = nx * ref_x + ny * ref_y;
   std::array<HalfSpace2D, 4> hs{};
   hs[0] = {-nx, -ny, -(n_dot_ref + corridor_m), w_corr};
@@ -160,7 +159,7 @@ void ProjectPositionSoft2D(double px, double py, double rho, double ref_x,
     }
   }
 
-  // 2. Single active kink line: corridor walls (hs[0], hs[1]).
+  // 2. Single active kink line: corridor walls.
   for (int ci = 0; ci < 2; ++ci) {
     for (int mask = 0; mask < obs_combos; ++mask) {
       double gx = 0.0;
@@ -178,7 +177,7 @@ void ProjectPositionSoft2D(double px, double py, double rho, double ref_x,
     }
   }
 
-  // 3. Single active kink line: obstacle lines (hs[2], hs[3]).
+  // 3. Single active kink line: obstacle lines.
   for (int j = 0; j < obs_count; ++j) {
     const int other_obs = 1 - j;
     const int other_combos = (obs_count == 2) ? 2 : 1;
@@ -202,7 +201,7 @@ void ProjectPositionSoft2D(double px, double py, double rho, double ref_x,
   // 4. Pairwise intersections of non-parallel lines.
   for (int i = 0; i < total_hs; ++i) {
     for (int j = i + 1; j < total_hs; ++j) {
-      if (i == 0 && j == 1) continue;  // parallel corridor walls
+      if (i == 0 && j == 1) continue;
       const double det = hs[i].ax * hs[j].ay - hs[i].ay * hs[j].ax;
       if (std::abs(det) <= 1e-9) continue;
       const double ix = (hs[i].rhs * hs[j].ay - hs[i].ay * hs[j].rhs) / det;
@@ -250,13 +249,19 @@ MpccController::MpccController(const MpccConfig& config) : config_(config) {
   RequirePositive(config_.dual_tolerance, "dual_tolerance");
   RequirePositive(config_.fallback_contour_gain, "fallback_contour_gain");
   RequirePositive(config_.fallback_heading_gain, "fallback_heading_gain");
+  if (!(std::isfinite(config_.dynamics_margin) &&
+        config_.dynamics_margin > 0.0 && config_.dynamics_margin <= 1.0)) {
+    throw std::invalid_argument(
+        "MpccController: dynamics_margin must be finite in (0, 1]");
+  }
+  RequireNonNegative(config_.wheel_force_balance_weight,
+                     "wheel_force_balance_weight");
 
   if (config_.dynamics) {
     config_.dynamics->Validate();
   }
 
-  // Exact Zero-Order Hold discrete double-integrator + arc-length integrator:
-  // x = [px, py, psi, vx, vy, omega, s], u = [ax, ay, alpha, v_s].
+  // Exact Zero-Order Hold discrete double-integrator + arc-length integrator.
   const double dt = config_.dt_s;
   const double half_dt2 = 0.5 * dt * dt;
   a_dyn_.setIdentity();
@@ -273,6 +278,61 @@ MpccController::MpccController(const MpccConfig& config) : config_(config) {
   b_dyn_(5, 2) = dt;
   b_dyn_(6, 3) = dt;
 
+  // Precompute constant body-frame wrench-to-acceleration map and wheel-force
+  // cost matrix for the exact per-wheel RTI-ADMM mode.
+  w_body_.setZero();
+  dyn_r_mat_.setZero();
+  if (config_.dynamics) {
+    const SwerveDynamicModel& dyn = *config_.dynamics;
+    const std::size_t n_mod = dyn.module_count;
+    const double inv_m = 1.0 / dyn.mass_kg;
+    const double inv_moi = 1.0 / dyn.effective_moi_kg_m2();
+    force_scale_kg_ = std::max(1.0, dyn.mass_kg / static_cast<double>(n_mod));
+    const double inv_sf2 = 1.0 / (force_scale_kg_ * force_scale_kg_);
+
+    for (std::size_t i = 0; i < n_mod; ++i) {
+      const int c0 = static_cast<int>(2 * i);
+      w_body_(0, c0) = inv_m;
+      w_body_(1, c0 + 1) = inv_m;
+      w_body_(2, c0) = -dyn.modules[i].y_m * inv_moi;
+      w_body_(2, c0 + 1) = dyn.modules[i].x_m * inv_moi;
+    }
+
+    Eigen::Matrix3d acc_w = Eigen::Matrix3d::Zero();
+    acc_w(0, 0) = config_.accel_weight;
+    acc_w(1, 1) = config_.accel_weight;
+    acc_w(2, 2) = config_.angular_accel_weight;
+
+    dyn_r_mat_.topLeftCorner<kDynNu - 1, kDynNu - 1>() =
+        w_body_.transpose() * acc_w * w_body_;
+
+    // Optional wheel-force balance penalty sum_{i<M} ||f_i - f_mean||^2.
+    if (config_.wheel_force_balance_weight > 0.0) {
+      const double w_bal = config_.wheel_force_balance_weight * inv_sf2;
+      const double inv_n = 1.0 / static_cast<double>(n_mod);
+      for (std::size_t i = 0; i < n_mod; ++i) {
+        for (std::size_t j = 0; j < n_mod; ++j) {
+          const double coeff = (i == j ? (1.0 - inv_n) : -inv_n) * w_bal;
+          dyn_r_mat_(static_cast<int>(2 * i), static_cast<int>(2 * j)) += coeff;
+          dyn_r_mat_(static_cast<int>(2 * i + 1),
+                     static_cast<int>(2 * j + 1)) += coeff;
+        }
+      }
+    }
+
+    // Small SPD Tikhonov ridge on active wheel force nullspace + unit ridge on
+    // unused module slots (for 3-module layouts) so Cholesky is always SPD.
+    const double ridge = 1e-3 * config_.accel_weight * inv_sf2;
+    for (std::size_t i = 0; i < SwerveDynamicModel::kMaxModules; ++i) {
+      const double diag = (i < n_mod) ? ridge : 1.0;
+      dyn_r_mat_(static_cast<int>(2 * i), static_cast<int>(2 * i)) += diag;
+      dyn_r_mat_(static_cast<int>(2 * i + 1), static_cast<int>(2 * i + 1)) +=
+          diag;
+    }
+    dyn_r_mat_(kDynNu - 1, kDynNu - 1) = config_.progress_rate_weight;
+    dyn_r_mat_ = 0.5 * (dyn_r_mat_ + dyn_r_mat_.transpose());
+  }
+
   reset();
 }
 
@@ -280,6 +340,7 @@ void MpccController::reset() noexcept {
   s_hint_ = 0.0;
   stop_index_ = 0;
   has_warm_start_ = false;
+  has_predicted_horizon_ = false;
   last_path_data_ = nullptr;
   last_path_size_ = 0;
   last_path_length_ = 0.0;
@@ -287,6 +348,10 @@ void MpccController::reset() noexcept {
   for (auto& v : warm_u_) v.setZero();
   for (auto& v : warm_y_x_) v.setZero();
   for (auto& v : warm_y_u_) v.setZero();
+  for (auto& v : warm_dyn_u_) v.setZero();
+  for (auto& v : warm_dyn_y_u_) v.setZero();
+  warm_ax_b_.fill(0.0);
+  warm_ay_b_.fill(0.0);
 }
 
 MpccOutput MpccController::step(const SpatialPath& path,
@@ -313,12 +378,11 @@ MpccOutput MpccController::step(const SpatialPath& path,
       !std::isfinite(measured_vy_mps) || !std::isfinite(measured_omega_radps) ||
       !(std::isfinite(cmd_dt_s) && cmd_dt_s > 0.0) ||
       !std::isfinite(supply_voltage_v)) {
+    has_predicted_horizon_ = false;
     out.used_fallback = true;
     return out;
   }
 
-  // Convert measured linear velocity into field frame if caller supplied it in
-  // robot frame.
   double vx_f = measured_vx_mps;
   double vy_f = measured_vy_mps;
   if (measured_frame == SpeedsFrame::kRobot) {
@@ -375,16 +439,14 @@ MpccOutput MpccController::step(const SpatialPath& path,
       linear_speed <= config_.end_speed_tolerance_mps &&
       std::abs(measured_omega_radps) <= config_.end_omega_tolerance_radps) {
     s_hint_ = s0;
+    has_predicted_horizon_ = false;
     out.finished = true;
     out.used_fallback = false;
     out.iterations = 0;
     return out;
   }
 
-  // Respect the next unvisited interior `stop = true` waypoint as a latched
-  // horizon cap (prevents shortcutting reversal apexes such as out-and-back).
-  // Once the robot arrives at `s_stop` at low speed, latch it passed and step
-  // s0 / s_hint_ cleanly onto the outgoing leg so it never chatters back.
+  // Latch interior `stop = true` waypoints until visited at low speed.
   const std::span<const double> stops = path.stop_arc_lengths();
   bool just_released_stop = false;
   while (stop_index_ < stops.size()) {
@@ -410,16 +472,12 @@ MpccOutput MpccController::step(const SpatialPath& path,
   const double cos_t0 = std::cos(ref0.tangent_rad);
   const double sin_t0 = std::sin(ref0.tangent_rad);
 
-  // Align initial continuous heading to ref0.heading_rad so heading across the
-  // horizon never hits a +-pi wrap jump.
   const double psi0_unwrapped =
       ref0.heading_rad + WrapAngle(myaw - ref0.heading_rad);
   StateVec x0;
   x0 << mx, my, psi0_unwrapped, vx_f, vy_f, measured_omega_radps, s0;
 
-  // 4. Build warm-started linearization arc-lengths s_bar[0..N] and warm
-  // positions/velocities (used for obstacle half-spaces and dynamic
-  // projection).
+  // 4. Build warm-started linearization arc-lengths and trajectories.
   const double dt = config_.dt_s;
   const bool warm_close =
       has_warm_start_ && !just_released_stop &&
@@ -427,7 +485,6 @@ MpccOutput MpccController::step(const SpatialPath& path,
       std::abs(s0 - warm_x_[0](6)) <= 0.50;
 
   if (warm_close) {
-    // Shift previous horizon forward by cmd_dt_s.
     const double shift_steps = std::clamp(cmd_dt_s / dt, 0.0, 1.0);
     ws_.s_bar[0] = s0;
     ws_.ws_px[0] = mx;
@@ -464,18 +521,36 @@ MpccOutput MpccController::step(const SpatialPath& path,
       const int idx0 = std::min(static_cast<int>(src), kN - 1);
       const int idx1 = std::min(idx0 + 1, kN - 1);
       const double frac = src - static_cast<double>(idx0);
-      ws_.z_u[k] = (1.0 - frac) * warm_u_[idx0] + frac * warm_u_[idx1];
-      ws_.y_u[k] = (1.0 - frac) * warm_y_u_[idx0] + frac * warm_y_u_[idx1];
+      if (config_.dynamics) {
+        ws_.dyn_z_u[k] =
+            (1.0 - frac) * warm_dyn_u_[idx0] + frac * warm_dyn_u_[idx1];
+        ws_.dyn_y_u[k] =
+            (1.0 - frac) * warm_dyn_y_u_[idx0] + frac * warm_dyn_y_u_[idx1];
+        ws_.dyn_stage[k].ax_b_lin =
+            (1.0 - frac) * warm_ax_b_[idx0] + frac * warm_ax_b_[idx1];
+        ws_.dyn_stage[k].ay_b_lin =
+            (1.0 - frac) * warm_ay_b_[idx0] + frac * warm_ay_b_[idx1];
+      } else {
+        ws_.z_u[k] = (1.0 - frac) * warm_u_[idx0] + frac * warm_u_[idx1];
+        ws_.y_u[k] = (1.0 - frac) * warm_y_u_[idx0] + frac * warm_y_u_[idx1];
+      }
     }
   } else {
-    // Cold start (first tick, path change, or large shove/vision jump): roll
-    // s_bar forward along speed_hint_mps and clear duals.
     ws_.s_bar[0] = s0;
     ws_.ws_px[0] = mx;
     ws_.ws_py[0] = my;
     ws_.z_x[0] = x0;
     ws_.y_x[0].setZero();
     double v_roll = std::max(0.0, cos_t0 * vx_f + sin_t0 * vy_f);
+    double a_roll = config_.max_linear_accel_mps2;
+    if (config_.dynamics) {
+      const double mu = config_.dynamics->traction_coefficient;
+      if (mu > 0.0) {
+        a_roll = std::max(a_roll, 0.75 * mu * dynamics::kGravityMps2 *
+                                      config_.dynamics->traction_margin *
+                                      config_.dynamics_margin);
+      }
+    }
     for (int k = 0; k < kN; ++k) {
       const SpatialSample rk = path.sample(ws_.s_bar[k]);
       const double v_cap = std::min(v_max_global, rk.max_linear_mps);
@@ -484,7 +559,7 @@ MpccOutput MpccController::step(const SpatialPath& path,
       if (rem > config_.position_tolerance_m) {
         v_target = std::max(v_target, std::min(0.6, rem / dt));
       }
-      const double a_roll = config_.max_linear_accel_mps2;
+      const double v_prev = v_roll;
       if (v_roll < v_target) {
         v_roll = std::min(v_target, v_roll + a_roll * dt);
       } else {
@@ -495,16 +570,33 @@ MpccOutput MpccController::step(const SpatialPath& path,
       const SpatialSample rnext = path.sample(s_next);
       ws_.ws_px[k + 1] = rnext.x_m;
       ws_.ws_py[k + 1] = rnext.y_m;
-      ws_.z_x[k + 1] << rnext.x_m, rnext.y_m, rnext.heading_rad,
-          v_roll * std::cos(rnext.tangent_rad),
-          v_roll * std::sin(rnext.tangent_rad), 0.0, s_next;
+      const double vx_next = v_roll * std::cos(rnext.tangent_rad);
+      const double vy_next = v_roll * std::sin(rnext.tangent_rad);
+      ws_.z_x[k + 1] << rnext.x_m, rnext.y_m, rnext.heading_rad, vx_next,
+          vy_next, 0.0, s_next;
       ws_.y_x[k + 1].setZero();
-      ws_.z_u[k] << 0.0, 0.0, 0.0, (s_next - ws_.s_bar[k]) / dt;
-      ws_.y_u[k].setZero();
+
+      if (config_.dynamics) {
+        ws_.dyn_z_u[k].setZero();
+        ws_.dyn_z_u[k](kDynNu - 1) = (s_next - ws_.s_bar[k]) / dt;
+        ws_.dyn_y_u[k].setZero();
+        const double ax_f_est =
+            (vx_next - v_prev * std::cos(rk.tangent_rad)) / dt;
+        const double ay_f_est =
+            (vy_next - v_prev * std::sin(rk.tangent_rad)) / dt;
+        double ax_b_est = 0.0;
+        double ay_b_est = 0.0;
+        RotateToRobot(ax_f_est, ay_f_est, (k == 0) ? myaw : ws_.z_x[k](2),
+                      ax_b_est, ay_b_est);
+        ws_.dyn_stage[k].ax_b_lin = ax_b_est;
+        ws_.dyn_stage[k].ay_b_lin = ay_b_est;
+      } else {
+        ws_.z_u[k] << 0.0, 0.0, 0.0, (s_next - ws_.s_bar[k]) / dt;
+        ws_.y_u[k].setZero();
+      }
     }
   }
 
-  // Sample path references along s_bar[0..N].
   for (int k = 0; k <= kN; ++k) {
     ws_.refs[k] = path.sample(ws_.s_bar[k]);
   }
@@ -519,8 +611,6 @@ MpccOutput MpccController::step(const SpatialPath& path,
     sc.ref_y = rk.y_m;
     sc.nx = -std::sin(rk.tangent_rad);
     sc.ny = std::cos(rk.tangent_rad);
-    // Account for tangent-linearization sagitta on high-curvature corners so
-    // the continuous curve-projected contour error stays inside rk.corridor_m.
     const double curv_margin =
         std::min(0.15 * rk.corridor_m, 0.04 * std::abs(rk.curvature_radpm));
     sc.corridor_m = std::max(0.01, rk.corridor_m - curv_margin);
@@ -530,13 +620,18 @@ MpccOutput MpccController::step(const SpatialPath& path,
     sc.obs_count = 0;
   }
 
-  // Cap terminal stage speed when close to the active stop/end so the robot
-  // cannot enter an unstoppable state even if v_max / a_max > horizon.
+  // Terminal braking speed cap so robot never enters an unstoppable state.
   {
     const double rem_n = std::max(0.0, active_end_s - ws_.s_bar[kN]);
-    const double a_brake_est =
-        config_.dynamics ? std::max(config_.max_linear_accel_mps2, 6.0)
-                         : config_.max_linear_accel_mps2;
+    double a_brake_est = config_.max_linear_accel_mps2;
+    if (config_.dynamics) {
+      const double mu = config_.dynamics->traction_coefficient;
+      a_brake_est = (mu > 0.0)
+                        ? std::max(4.0, 0.75 * mu * dynamics::kGravityMps2 *
+                                            config_.dynamics->traction_margin *
+                                            config_.dynamics_margin)
+                        : std::max(config_.max_linear_accel_mps2, 6.0);
+    }
     const double v_brake_n = std::sqrt(2.0 * 0.9 * a_brake_est * rem_n);
     ws_.stage[kN].v_max = std::min(ws_.stage[kN].v_max, v_brake_n);
   }
@@ -546,8 +641,6 @@ MpccOutput MpccController::step(const SpatialPath& path,
       const double r_eff = obs.radius_m + config_.obstacle_margin_m;
       const double infl = r_eff + kObstacleInfluencePad_m;
 
-      // Determine one consistent bypass side (+1 left / -1 right of path) for
-      // this obstacle across the whole horizon.
       double best_d2 = std::numeric_limits<double>::infinity();
       int closest_k = 0;
       for (int k = 0; k <= kN; ++k) {
@@ -591,9 +684,6 @@ MpccOutput MpccController::step(const SpatialPath& path,
         if (d_ws > infl && d_ref > infl) continue;
 
         StageConstraint& sc_k = ws_.stage[k];
-        // When an obstacle intrudes into the corridor at stage k, relax the
-        // corridor bound locally so the corridor wall never opposes the
-        // obstacle bypass half-space.
         if (d_ref < r_eff + sc_k.corridor_m + 0.15) {
           const double obs_lat = std::abs(sc_k.nx * (obs.x_m - sc_k.ref_x) +
                                           sc_k.ny * (obs.y_m - sc_k.ref_y));
@@ -601,10 +691,6 @@ MpccOutput MpccController::step(const SpatialPath& path,
         }
 
         const double r_lat = sc_k.nx * rx + sc_k.ny * ry;
-        // Bias radial vector decisively toward chosen bypass side whenever the
-        // linearization point lies inside the obstacle's shadow, eliminating
-        // dead-center brick-wall stalls while transitioning to the exact
-        // radial tangent once clear laterally.
         const double bias = std::max(0.0, 1.10 * r_eff - side * r_lat);
         const double bx = rx + side * bias * sc_k.nx;
         const double by = ry + side * bias * sc_k.ny;
@@ -640,7 +726,7 @@ MpccOutput MpccController::step(const SpatialPath& path,
     }
   }
 
-  // 6. Assemble stage quadratic costs Q_k, q_k, R_k, r_k.
+  // 6. Assemble stage state quadratic costs Q_k, q_k and control linear costs.
   const double qc = config_.contour_weight;
   const double ql = config_.lag_weight;
   const double qpsi = config_.heading_weight;
@@ -670,8 +756,6 @@ MpccOutput MpccController::step(const SpatialPath& path,
                         (is_terminal && active_end_s - s0 <= 0.35);
 
     if (at_end) {
-      // Exact goal pose anchoring at end of path (or active stop waypoint):
-      // (px, py, psi, s) -> active_end_ref and (vx, vy, omega) -> 0.
       const double wp = is_terminal ? q_term_p : std::max(qc, ql);
       const double wh = is_terminal ? q_term_psi : qpsi;
       const double wv = is_terminal ? q_term_v : 0.4 * q_term_v;
@@ -691,7 +775,6 @@ MpccOutput MpccController::step(const SpatialPath& path,
       const double wp_l = is_terminal ? std::max(ql, q_term_p) : ql;
       const double wh = is_terminal ? std::max(qpsi, q_term_psi) : qpsi;
 
-      // Contour error: c^T x + dc
       StateVec c_vec = StateVec::Zero();
       c_vec(0) = nx;
       c_vec(1) = ny;
@@ -699,7 +782,6 @@ MpccOutput MpccController::step(const SpatialPath& path,
       Q.noalias() += wp_c * (c_vec * c_vec.transpose());
       q.noalias() += (wp_c * dc) * c_vec;
 
-      // Lag error: l^T x + dl
       StateVec l_vec = StateVec::Zero();
       l_vec(0) = tx;
       l_vec(1) = ty;
@@ -708,7 +790,6 @@ MpccOutput MpccController::step(const SpatialPath& path,
       Q.noalias() += wp_l * (l_vec * l_vec.transpose());
       q.noalias() += (wp_l * dl) * l_vec;
 
-      // Heading error: h^T x + dh
       StateVec h_vec = StateVec::Zero();
       h_vec(2) = 1.0;
       h_vec(6) = -dpsi_ds;
@@ -721,200 +802,531 @@ MpccOutput MpccController::step(const SpatialPath& path,
     ws_.q_vec[k] = q;
 
     if (k < kN) {
-      ControlMat R = ControlMat::Zero();
-      R(0, 0) = ra;
-      R(1, 1) = ra;
-      R(2, 2) = ralpha;
-      R(3, 3) = rvs;
-      ws_.r_mat[k] = R;
+      if (config_.dynamics) {
+        ws_.dyn_r_vec[k].setZero();
+        if (!at_end) {
+          ws_.dyn_r_vec[k](kDynNu - 1) = -qs;
+        }
+      } else {
+        ControlMat R = ControlMat::Zero();
+        R(0, 0) = ra;
+        R(1, 1) = ra;
+        R(2, 2) = ralpha;
+        R(3, 3) = rvs;
+        ws_.r_mat[k] = R;
 
-      ControlVec r = ControlVec::Zero();
-      // Linear progress reward while not yet at active stop/end.
-      if (!at_end) {
-        r(3) = -qs;
+        ControlVec r = ControlVec::Zero();
+        if (!at_end) {
+          r(3) = -qs;
+        }
+        ws_.r_vec[k] = r;
       }
-      ws_.r_vec[k] = r;
     }
   }
 
-  // 7. Single-Factorization Riccati matrix backward pass (ONCE per tick).
-  // Scale control ADMM penalty rho_u relative to state penalty rho_x so R_tilde
-  // is not dominated by rho_x when accel_weight << contour_weight.
   const double rho_x = config_.admm_rho;
   const double rho_u = 0.1 * config_.admm_rho;
   constexpr double kAdmmRelax = 1.5;
   const StateMat rho_i_x = rho_x * StateMat::Identity();
-  const ControlMat rho_i_u = rho_u * ControlMat::Identity();
 
-  StateMat P = ws_.q_mat[kN] + rho_i_x;
-  bool factor_ok = true;
-  for (int k = kN - 1; k >= 0; --k) {
-    const StateMat Q_tilde = (k == 0) ? ws_.q_mat[0] : (ws_.q_mat[k] + rho_i_x);
-    const ControlMat R_tilde = ws_.r_mat[k] + rho_i_u;
-    const Eigen::Matrix<double, kNu, kNx> BtP = b_dyn_.transpose() * P;
-    ControlMat H = R_tilde + BtP * b_dyn_;
-    H = 0.5 * (H + H.transpose());
-
-    const Eigen::LLT<ControlMat> llt(H);
-    if (llt.info() != Eigen::Success) {
-      factor_ok = false;
-      break;
-    }
-    const ControlMat H_inv = llt.solve(ControlMat::Identity());
-    const GainMat M = BtP * a_dyn_;
-    const GainMat K = H_inv * M;
-    const StateMat A_cl = a_dyn_ - b_dyn_ * K;
-
-    ws_.h_inv[k] = H_inv;
-    ws_.k_gain[k] = K;
-    ws_.a_cl_t[k] = A_cl.transpose();
-
-    P = Q_tilde + A_cl.transpose() * P * A_cl + K.transpose() * R_tilde * K;
-    P = 0.5 * (P + P.transpose());
-  }
-
-  // Freeze per-stage kinematics snapshot for dynamic-model projection inside
-  // the ADMM loop so the projection set is fixed across iterations (stage 0
-  // uses exact measured state).
-  std::array<double, kN> dyn_yaw{};
-  std::array<double, kN> dyn_vx{};
-  std::array<double, kN> dyn_vy{};
-  std::array<double, kN> dyn_omega{};
-  if (config_.dynamics) {
-    dyn_yaw[0] = myaw;
-    dyn_vx[0] = vx_f;
-    dyn_vy[0] = vy_f;
-    dyn_omega[0] = measured_omega_radps;
-    for (int k = 1; k < kN; ++k) {
-      dyn_yaw[k] = ws_.z_x[k](2);
-      dyn_vx[k] = ws_.z_x[k](3);
-      dyn_vy[k] = ws_.z_x[k](4);
-      dyn_omega[k] = ws_.z_x[k](5);
-    }
-  }
-
-  // 8. ADMM loop using pre-factored Riccati gains (pure vector ops).
   int iters_done = 0;
-  bool solve_ok = factor_ok;
-  if (solve_ok) {
-    for (int iter = 0; iter < config_.max_iterations; ++iter) {
-      iters_done = iter + 1;
+  double last_r_prim = 0.0;
+  double last_r_dual = 0.0;
+  bool converged = false;
+  bool solve_ok = true;
 
-      // Backward vector sweep for affine LQR terms d_ff[k].
-      StateVec p = ws_.q_vec[kN] - rho_x * (ws_.z_x[kN] - ws_.y_x[kN]);
-      for (int k = kN - 1; k >= 0; --k) {
-        const ControlVec r_tilde =
-            ws_.r_vec[k] - rho_u * (ws_.z_u[k] - ws_.y_u[k]);
-        const ControlVec g = r_tilde + b_dyn_.transpose() * p;
-        ws_.d_ff[k].noalias() = ws_.h_inv[k] * g;
-        if (k > 0) {
-          const StateVec q_tilde =
-              ws_.q_vec[k] - rho_x * (ws_.z_x[k] - ws_.y_x[k]);
-          const StateVec p_next = p;
-          p = q_tilde + ws_.a_cl_t[k] * p_next -
-              ws_.k_gain[k].transpose() * r_tilde;
-        }
-      }
+  if (config_.dynamics) {
+    // =========================================================================
+    // 7D/8D. Exact Convex Per-Wheel-Force RTI-ADMM (`Disk ∩ Strip`).
+    // =========================================================================
+    const SwerveDynamicModel& dyn = *config_.dynamics;
+    const std::size_t n_mod = dyn.module_count;
+    const double half_dt2 = 0.5 * dt * dt;
+    const double inv_sf = 1.0 / force_scale_kg_;
+    const double rho_f = rho_u * inv_sf * inv_sf;
 
-      // Forward rollout.
-      ws_.x[0] = x0;
-      for (int k = 0; k < kN; ++k) {
-        ws_.u[k].noalias() = -ws_.k_gain[k] * ws_.x[k] - ws_.d_ff[k];
-        ws_.x[k + 1].noalias() = a_dyn_ * ws_.x[k] + b_dyn_ * ws_.u[k];
-      }
+    DynControlMat rho_mat_u = DynControlMat::Zero();
+    for (int j = 0; j < kDynNu - 1; ++j) {
+      rho_mat_u(j, j) = rho_f;
+    }
+    rho_mat_u(kDynNu - 1, kDynNu - 1) = rho_u;
+    const DynControlMat dyn_r_tilde = dyn_r_mat_ + rho_mat_u;
 
-      // Over-relaxed z-projection and dual update.
-      double r_prim = 0.0;
-      double r_dual = 0.0;
+    // 7D. Freeze per-stage kinematics, time-varying B_k(yaw_k), sagged bus
+    // voltage, and exact per-wheel Disk ∩ Strip sets ONCE per tick.
+    for (int k = 0; k < kN; ++k) {
+      DynStageConstraint& ds = ws_.dyn_stage[k];
+      const double yaw_k = (k == 0) ? myaw : ws_.z_x[k](2);
+      const double vx_k = (k == 0) ? vx_f : ws_.z_x[k](3);
+      const double vy_k = (k == 0) ? vy_f : ws_.z_x[k](4);
+      const double omega_k = (k == 0) ? measured_omega_radps : ws_.z_x[k](5);
+      ds.yaw_rad = yaw_k;
 
-      for (int k = 0; k < kN; ++k) {
-        ws_.z_u_prev[k] = ws_.z_u[k];
-        const ControlVec u_hat =
-            kAdmmRelax * ws_.u[k] + (1.0 - kAdmmRelax) * ws_.z_u_prev[k];
-        const ControlVec u_tilde = u_hat + ws_.y_u[k];
-        double ax = u_tilde(0);
-        double ay = u_tilde(1);
-        double alpha = u_tilde(2);
-        if (config_.dynamics) {
-          const ChassisAccel proj = config_.dynamics->ProjectAccelerationField(
-              dyn_yaw[k], dyn_vx[k], dyn_vy[k], dyn_omega[k], ax, ay, alpha,
-              supply_voltage_v);
-          ax = proj.ax_mps2;
-          ay = proj.ay_mps2;
-          alpha = proj.alpha_radps2;
+      // Build exact time-varying B_k(yaw_k) in R^(7x9).
+      const double c = std::cos(yaw_k);
+      const double s = std::sin(yaw_k);
+      WrenchToAccelMat w_field;
+      w_field.row(0) = c * w_body_.row(0) - s * w_body_.row(1);
+      w_field.row(1) = s * w_body_.row(0) + c * w_body_.row(1);
+      w_field.row(2) = w_body_.row(2);
+
+      DynInputMat& bk = ws_.dyn_b[k];
+      bk.setZero();
+      bk.block<3, kDynNu - 1>(0, 0) = half_dt2 * w_field;
+      bk.block<3, kDynNu - 1>(3, 0) = dt * w_field;
+      bk(6, kDynNu - 1) = dt;
+
+      // Wheel patch velocities and rolling directions in body frame.
+      double vx_b = 0.0;
+      double vy_b = 0.0;
+      RotateToRobot(vx_k, vy_k, yaw_k, vx_b, vy_b);
+
+      std::array<double, SwerveDynamicModel::kMaxModules> v_long{};
+      std::array<double, SwerveDynamicModel::kMaxModules> warm_f_long{};
+      std::array<bool, SwerveDynamicModel::kMaxModules> is_omni{};
+      for (std::size_t i = 0; i < n_mod; ++i) {
+        const SwerveModuleLayout& mod = dyn.modules[i];
+        const double v_px = vx_b - omega_k * mod.y_m;
+        const double v_py = vy_b + omega_k * mod.x_m;
+        const double v_p = std::hypot(v_px, v_py);
+        const double fx_w = ws_.dyn_z_u[k](static_cast<int>(2 * i));
+        const double fy_w = ws_.dyn_z_u[k](static_cast<int>(2 * i + 1));
+        if (v_p >= kOmniPatchSpeedThresholdMps) {
+          ds.wheels[i].ux = v_px / v_p;
+          ds.wheels[i].uy = v_py / v_p;
+          v_long[i] = v_p;
+          warm_f_long[i] = ds.wheels[i].ux * fx_w + ds.wheels[i].uy * fy_w;
+          is_omni[i] = false;
         } else {
-          ClampDisk2D(ax, ay, ws_.stage[k].a_max);
-          alpha = std::clamp(alpha, -config_.max_angular_accel_radps2,
-                             config_.max_angular_accel_radps2);
+          ds.wheels[i].ux = 1.0;
+          ds.wheels[i].uy = 0.0;
+          v_long[i] = 0.0;
+          warm_f_long[i] = std::hypot(fx_w, fy_w);
+          is_omni[i] = true;
         }
-        const double vs = std::clamp(u_tilde(3), 0.0, ws_.stage[k].v_max);
-        ws_.z_u[k] << ax, ay, alpha, vs;
-
-        ws_.y_u[k] += u_hat - ws_.z_u[k];
-        r_prim =
-            std::max(r_prim, (ws_.u[k] - ws_.z_u[k]).lpNorm<Eigen::Infinity>());
-        r_dual = std::max(
-            r_dual,
-            rho_u * (ws_.z_u[k] - ws_.z_u_prev[k]).lpNorm<Eigen::Infinity>());
       }
 
-      ws_.z_x[0] = x0;
-      ws_.y_x[0].setZero();
-      for (int k = 1; k <= kN; ++k) {
-        ws_.z_x_prev[k] = ws_.z_x[k];
-        const StateVec x_hat =
-            kAdmmRelax * ws_.x[k] + (1.0 - kAdmmRelax) * ws_.z_x_prev[k];
-        const StateVec x_tilde = x_hat + ws_.y_x[k];
-        const StageConstraint& st = ws_.stage[k];
+      // Stage bus voltage (sagged by warm-start drive + non-drive current,
+      // capped by measured supply voltage if supplied).
+      ds.supply_v = dyn.PredictSupplyVoltageFromWheelForces(warm_f_long, v_long,
+                                                            supply_voltage_v);
 
-        double zx = x_tilde(0);
-        double zy = x_tilde(1);
-        std::array<double, 2> obs_ax{};
-        std::array<double, 2> obs_ay{};
-        std::array<double, 2> obs_rhs{};
-        for (int j = 0; j < st.obs_count; ++j) {
-          obs_ax[j] = st.obs[j].ax;
-          obs_ay[j] = st.obs[j].ay;
-          obs_rhs[j] = st.obs[j].rhs;
+      for (std::size_t i = 0; i < SwerveDynamicModel::kMaxModules; ++i) {
+        if (i >= n_mod) {
+          ds.wheels[i] = {1.0, 0.0, 0.0, 0.0, false, 0.0, 0.0, 0.0};
+          continue;
         }
-        ProjectPositionSoft2D(
-            x_tilde(0), x_tilde(1), rho_x, st.ref_x, st.ref_y, st.nx, st.ny,
-            st.corridor_m, config_.corridor_slack_weight, obs_ax, obs_ay,
-            obs_rhs, st.obs_count, config_.obstacle_slack_weight, zx, zy);
-
-        double zvx = x_tilde(3);
-        double zvy = x_tilde(4);
-        ClampDisk2D(zvx, zvy, st.v_max);
-        const double zomega =
-            std::clamp(x_tilde(5), -w_max_global, w_max_global);
-        const double zs = std::clamp(x_tilde(6), 0.0, active_end_s);
-        ws_.z_x[k] << zx, zy, x_tilde(2), zvx, zvy, zomega, zs;
-
-        ws_.y_x[k] += x_hat - ws_.z_x[k];
-        r_prim =
-            std::max(r_prim, (ws_.x[k] - ws_.z_x[k]).lpNorm<Eigen::Infinity>());
-        r_dual = std::max(
-            r_dual,
-            rho_x * (ws_.z_x[k] - ws_.z_x_prev[k]).lpNorm<Eigen::Infinity>());
+        const double r_tire = dyn.max_tire_force_for_module_n(
+            i, ds.ax_b_lin, ds.ay_b_lin, config_.dynamics_margin);
+        ds.wheels[i].v_long_mps = v_long[i];
+        ds.wheels[i].r_tire_n = r_tire;
+        ds.wheels[i].is_omni = is_omni[i];
+        const WheelForceBounds bounds =
+            dyn.WheelLongitudinalForceBounds(i, v_long[i], ds.supply_v);
+        if (is_omni[i]) {
+          // Near rest: swerve module can point in any direction -> exact
+          // omnidirectional disk capped by tire friction and stall force.
+          const double f_stall = std::max(
+              0.0, std::min(std::abs(bounds.min_n), std::abs(bounds.max_n)));
+          const double r_omni =
+              std::isfinite(r_tire) ? std::min(r_tire, f_stall) : f_stall;
+          ds.wheels[i].max_radius_n = r_omni;
+          ds.wheels[i].min_long_n = -r_omni;
+          ds.wheels[i].max_long_n = r_omni;
+        } else {
+          ds.wheels[i].max_radius_n = r_tire;
+          ds.wheels[i].min_long_n = bounds.min_n;
+          ds.wheels[i].max_long_n = bounds.max_n;
+        }
       }
+    }
 
-      if (!std::isfinite(r_prim) || !std::isfinite(r_dual)) {
+    // Single TV-LQR Riccati matrix backward pass (ONCE per tick).
+    StateMat P = ws_.q_mat[kN] + rho_i_x;
+    for (int k = kN - 1; k >= 0; --k) {
+      const StateMat Q_tilde =
+          (k == 0) ? ws_.q_mat[0] : (ws_.q_mat[k] + rho_i_x);
+      const DynInputMat& bk = ws_.dyn_b[k];
+      const Eigen::Matrix<double, kDynNu, kNx> BtP = bk.transpose() * P;
+      DynControlMat H = dyn_r_tilde + BtP * bk;
+      H = 0.5 * (H + H.transpose());
+
+      const Eigen::LLT<DynControlMat> llt(H);
+      if (llt.info() != Eigen::Success) {
         solve_ok = false;
         break;
       }
-      if (r_prim <= config_.primal_tolerance &&
-          r_dual <= config_.dual_tolerance) {
+      const DynControlMat H_inv = llt.solve(DynControlMat::Identity());
+      const DynGainMat K = H_inv * (BtP * a_dyn_);
+      const StateMat A_cl = a_dyn_ - bk * K;
+
+      ws_.dyn_h_inv[k] = H_inv;
+      ws_.dyn_k_gain[k] = K;
+      ws_.a_cl_t[k] = A_cl.transpose();
+
+      P = Q_tilde + A_cl.transpose() * P * A_cl +
+          K.transpose() * dyn_r_tilde * K;
+      P = 0.5 * (P + P.transpose());
+    }
+
+    // 8D. ADMM loop using pre-factored TV-LQR Riccati gains.
+    if (solve_ok) {
+      for (int iter = 0; iter < config_.max_iterations; ++iter) {
+        iters_done = iter + 1;
+
+        // Backward vector sweep.
+        StateVec p = ws_.q_vec[kN] - rho_x * (ws_.z_x[kN] - ws_.y_x[kN]);
+        for (int k = kN - 1; k >= 0; --k) {
+          DynControlVec r_tilde = ws_.dyn_r_vec[k];
+          for (int j = 0; j < kDynNu - 1; ++j) {
+            r_tilde(j) -= rho_f * (ws_.dyn_z_u[k](j) - ws_.dyn_y_u[k](j));
+          }
+          r_tilde(kDynNu - 1) -=
+              rho_u * (ws_.dyn_z_u[k](kDynNu - 1) - ws_.dyn_y_u[k](kDynNu - 1));
+
+          const DynControlVec g = r_tilde + ws_.dyn_b[k].transpose() * p;
+          ws_.dyn_d_ff[k].noalias() = ws_.dyn_h_inv[k] * g;
+          if (k > 0) {
+            const StateVec q_tilde =
+                ws_.q_vec[k] - rho_x * (ws_.z_x[k] - ws_.y_x[k]);
+            const StateVec p_next = p;
+            p = q_tilde + ws_.a_cl_t[k] * p_next -
+                ws_.dyn_k_gain[k].transpose() * r_tilde;
+          }
+        }
+
+        // Forward rollout.
+        ws_.x[0] = x0;
+        for (int k = 0; k < kN; ++k) {
+          ws_.dyn_u[k].noalias() =
+              -ws_.dyn_k_gain[k] * ws_.x[k] - ws_.dyn_d_ff[k];
+          ws_.x[k + 1].noalias() =
+              a_dyn_ * ws_.x[k] + ws_.dyn_b[k] * ws_.dyn_u[k];
+        }
+
+        double r_prim = 0.0;
+        double r_dual = 0.0;
+
+        // Control consensus projection: exact per-wheel Disk ∩ Strip + v_s box.
+        for (int k = 0; k < kN; ++k) {
+          ws_.dyn_z_u_prev[k] = ws_.dyn_z_u[k];
+          const DynControlVec u_hat = kAdmmRelax * ws_.dyn_u[k] +
+                                      (1.0 - kAdmmRelax) * ws_.dyn_z_u_prev[k];
+          const DynControlVec u_tilde = u_hat + ws_.dyn_y_u[k];
+          const DynStageConstraint& ds = ws_.dyn_stage[k];
+
+          DynControlVec z_new = DynControlVec::Zero();
+          for (std::size_t i = 0; i < n_mod; ++i) {
+            const WheelStageBound& wb = ds.wheels[i];
+            const WheelForce2D proj = ProjectDiskIntersectStrip(
+                u_tilde(static_cast<int>(2 * i)),
+                u_tilde(static_cast<int>(2 * i + 1)), wb.ux, wb.uy,
+                wb.max_radius_n, wb.min_long_n, wb.max_long_n);
+            z_new(static_cast<int>(2 * i)) = proj.fx_n;
+            z_new(static_cast<int>(2 * i + 1)) = proj.fy_n;
+          }
+          z_new(kDynNu - 1) =
+              std::clamp(u_tilde(kDynNu - 1), 0.0, ws_.stage[k].v_max);
+          ws_.dyn_z_u[k] = z_new;
+          ws_.dyn_y_u[k] += u_hat - z_new;
+
+          // Metric-consistent primal/dual residuals (forces scaled by 1/s_f to
+          // m/s^2 so tolerances match the scalar solver).
+          for (int j = 0; j < kDynNu - 1; ++j) {
+            r_prim =
+                std::max(r_prim, std::abs(ws_.dyn_u[k](j) - z_new(j)) * inv_sf);
+            r_dual = std::max(
+                r_dual,
+                rho_u * std::abs(z_new(j) - ws_.dyn_z_u_prev[k](j)) * inv_sf);
+          }
+          r_prim = std::max(
+              r_prim, std::abs(ws_.dyn_u[k](kDynNu - 1) - z_new(kDynNu - 1)));
+          r_dual = std::max(r_dual,
+                            rho_u * std::abs(z_new(kDynNu - 1) -
+                                             ws_.dyn_z_u_prev[k](kDynNu - 1)));
+        }
+
+        // State consensus projection (corridor, obstacles, velocity, progress).
+        ws_.z_x[0] = x0;
+        ws_.y_x[0].setZero();
+        for (int k = 1; k <= kN; ++k) {
+          ws_.z_x_prev[k] = ws_.z_x[k];
+          const StateVec x_hat =
+              kAdmmRelax * ws_.x[k] + (1.0 - kAdmmRelax) * ws_.z_x_prev[k];
+          const StateVec x_tilde = x_hat + ws_.y_x[k];
+          const StageConstraint& st = ws_.stage[k];
+
+          double zx = x_tilde(0);
+          double zy = x_tilde(1);
+          std::array<double, 2> obs_ax{};
+          std::array<double, 2> obs_ay{};
+          std::array<double, 2> obs_rhs{};
+          for (int j = 0; j < st.obs_count; ++j) {
+            obs_ax[j] = st.obs[j].ax;
+            obs_ay[j] = st.obs[j].ay;
+            obs_rhs[j] = st.obs[j].rhs;
+          }
+          ProjectPositionSoft2D(
+              x_tilde(0), x_tilde(1), rho_x, st.ref_x, st.ref_y, st.nx, st.ny,
+              st.corridor_m, config_.corridor_slack_weight, obs_ax, obs_ay,
+              obs_rhs, st.obs_count, config_.obstacle_slack_weight, zx, zy);
+
+          double zvx = x_tilde(3);
+          double zvy = x_tilde(4);
+          ClampDisk2D(zvx, zvy, st.v_max);
+          const double zomega =
+              std::clamp(x_tilde(5), -w_max_global, w_max_global);
+          const double zs = std::clamp(x_tilde(6), 0.0, active_end_s);
+          ws_.z_x[k] << zx, zy, x_tilde(2), zvx, zvy, zomega, zs;
+
+          ws_.y_x[k] += x_hat - ws_.z_x[k];
+          r_prim = std::max(r_prim,
+                            (ws_.x[k] - ws_.z_x[k]).lpNorm<Eigen::Infinity>());
+          r_dual = std::max(
+              r_dual,
+              rho_x * (ws_.z_x[k] - ws_.z_x_prev[k]).lpNorm<Eigen::Infinity>());
+        }
+
+        last_r_prim = r_prim;
+        last_r_dual = r_dual;
+        if (!std::isfinite(r_prim) || !std::isfinite(r_dual)) {
+          solve_ok = false;
+          break;
+        }
+        if (r_prim <= config_.primal_tolerance &&
+            r_dual <= config_.dual_tolerance) {
+          converged = true;
+          break;
+        }
+      }
+    }
+
+    if (solve_ok) {
+      if (!ws_.dyn_z_u[0].allFinite() || !ws_.x[1].allFinite()) {
+        solve_ok = false;
+      } else {
+        // Self-consistent battery-sag tightening: if the solved wheel forces
+        // draw more current than the warm-start voltage assumed (e.g. sudden
+        // throttle step at high speed), bracket the exact sagged bus voltage
+        // and tighten `ws_.dyn_z_u[k]` onto the true sagged Disk ∩ Strip set.
+        const SwerveDynamicModel& dyn = *config_.dynamics;
+        const std::size_t n_mod = dyn.module_count;
+        for (int k = 0; k < kN; ++k) {
+          DynStageConstraint& ds = ws_.dyn_stage[k];
+          std::array<double, SwerveDynamicModel::kMaxModules> v_long{};
+          std::array<double, SwerveDynamicModel::kMaxModules> f_long{};
+          const auto eval_sag = [&](const DynControlVec& z_cand) noexcept {
+            for (std::size_t i = 0; i < n_mod; ++i) {
+              const WheelStageBound& wb = ds.wheels[i];
+              v_long[i] = wb.v_long_mps;
+              const double fx = z_cand(static_cast<int>(2 * i));
+              const double fy = z_cand(static_cast<int>(2 * i + 1));
+              f_long[i] =
+                  wb.is_omni ? std::hypot(fx, fy) : (wb.ux * fx + wb.uy * fy);
+            }
+            return dyn.PredictSupplyVoltageFromWheelForces(f_long, v_long,
+                                                           supply_voltage_v);
+          };
+          const double v_act0 = eval_sag(ws_.dyn_z_u[k]);
+          if (v_act0 < ds.supply_v - 5e-3) {
+            const DynControlVec z_orig = ws_.dyn_z_u[k];
+            double lo = v_act0;
+            double hi = ds.supply_v;
+            auto project_at_v = [&](double v_bus,
+                                    DynControlVec& z_out) noexcept {
+              z_out = z_orig;
+              for (std::size_t i = 0; i < n_mod; ++i) {
+                WheelStageBound& wb = ds.wheels[i];
+                const WheelForceBounds bounds =
+                    dyn.WheelLongitudinalForceBounds(i, wb.v_long_mps, v_bus);
+                if (wb.is_omni) {
+                  const double f_stall = std::max(
+                      0.0,
+                      std::min(std::abs(bounds.min_n), std::abs(bounds.max_n)));
+                  const double r_omni = std::isfinite(wb.r_tire_n)
+                                            ? std::min(wb.r_tire_n, f_stall)
+                                            : f_stall;
+                  wb.max_radius_n = r_omni;
+                  wb.min_long_n = -r_omni;
+                  wb.max_long_n = r_omni;
+                } else {
+                  wb.max_radius_n = wb.r_tire_n;
+                  wb.min_long_n = bounds.min_n;
+                  wb.max_long_n = bounds.max_n;
+                }
+                const WheelForce2D p = ProjectDiskIntersectStrip(
+                    z_orig(static_cast<int>(2 * i)),
+                    z_orig(static_cast<int>(2 * i + 1)), wb.ux, wb.uy,
+                    wb.max_radius_n, wb.min_long_n, wb.max_long_n);
+                z_out(static_cast<int>(2 * i)) = p.fx_n;
+                z_out(static_cast<int>(2 * i + 1)) = p.fy_n;
+              }
+            };
+            DynControlVec z_mid = z_orig;
+            for (int b_it = 0; b_it < 6; ++b_it) {
+              const double mid = 0.5 * (lo + hi);
+              project_at_v(mid, z_mid);
+              const double v_mid = eval_sag(z_mid);
+              if (v_mid >= mid) {
+                lo = mid;
+              } else {
+                hi = mid;
+              }
+            }
+            project_at_v(lo, ws_.dyn_z_u[k]);
+            ds.supply_v = lo;
+          }
+        }
+      }
+    }
+  } else {
+    // =========================================================================
+    // 7S/8S. Fast Scalar 4-Input Single-Factorization Riccati-ADMM.
+    // =========================================================================
+    const ControlMat rho_i_u = rho_u * ControlMat::Identity();
+
+    StateMat P = ws_.q_mat[kN] + rho_i_x;
+    for (int k = kN - 1; k >= 0; --k) {
+      const StateMat Q_tilde =
+          (k == 0) ? ws_.q_mat[0] : (ws_.q_mat[k] + rho_i_x);
+      const ControlMat R_tilde = ws_.r_mat[k] + rho_i_u;
+      const Eigen::Matrix<double, kNu, kNx> BtP = b_dyn_.transpose() * P;
+      ControlMat H = R_tilde + BtP * b_dyn_;
+      H = 0.5 * (H + H.transpose());
+
+      const Eigen::LLT<ControlMat> llt(H);
+      if (llt.info() != Eigen::Success) {
+        solve_ok = false;
         break;
+      }
+      const ControlMat H_inv = llt.solve(ControlMat::Identity());
+      const GainMat M = BtP * a_dyn_;
+      const GainMat K = H_inv * M;
+      const StateMat A_cl = a_dyn_ - b_dyn_ * K;
+
+      ws_.h_inv[k] = H_inv;
+      ws_.k_gain[k] = K;
+      ws_.a_cl_t[k] = A_cl.transpose();
+
+      P = Q_tilde + A_cl.transpose() * P * A_cl + K.transpose() * R_tilde * K;
+      P = 0.5 * (P + P.transpose());
+    }
+
+    if (solve_ok) {
+      for (int iter = 0; iter < config_.max_iterations; ++iter) {
+        iters_done = iter + 1;
+
+        StateVec p = ws_.q_vec[kN] - rho_x * (ws_.z_x[kN] - ws_.y_x[kN]);
+        for (int k = kN - 1; k >= 0; --k) {
+          const ControlVec r_tilde =
+              ws_.r_vec[k] - rho_u * (ws_.z_u[k] - ws_.y_u[k]);
+          const ControlVec g = r_tilde + b_dyn_.transpose() * p;
+          ws_.d_ff[k].noalias() = ws_.h_inv[k] * g;
+          if (k > 0) {
+            const StateVec q_tilde =
+                ws_.q_vec[k] - rho_x * (ws_.z_x[k] - ws_.y_x[k]);
+            const StateVec p_next = p;
+            p = q_tilde + ws_.a_cl_t[k] * p_next -
+                ws_.k_gain[k].transpose() * r_tilde;
+          }
+        }
+
+        ws_.x[0] = x0;
+        for (int k = 0; k < kN; ++k) {
+          ws_.u[k].noalias() = -ws_.k_gain[k] * ws_.x[k] - ws_.d_ff[k];
+          ws_.x[k + 1].noalias() = a_dyn_ * ws_.x[k] + b_dyn_ * ws_.u[k];
+        }
+
+        double r_prim = 0.0;
+        double r_dual = 0.0;
+
+        for (int k = 0; k < kN; ++k) {
+          ws_.z_u_prev[k] = ws_.z_u[k];
+          const ControlVec u_hat =
+              kAdmmRelax * ws_.u[k] + (1.0 - kAdmmRelax) * ws_.z_u_prev[k];
+          const ControlVec u_tilde = u_hat + ws_.y_u[k];
+          double ax = u_tilde(0);
+          double ay = u_tilde(1);
+          double alpha = u_tilde(2);
+          ClampDisk2D(ax, ay, ws_.stage[k].a_max);
+          alpha = std::clamp(alpha, -config_.max_angular_accel_radps2,
+                             config_.max_angular_accel_radps2);
+          const double vs = std::clamp(u_tilde(3), 0.0, ws_.stage[k].v_max);
+          ws_.z_u[k] << ax, ay, alpha, vs;
+
+          ws_.y_u[k] += u_hat - ws_.z_u[k];
+          r_prim = std::max(r_prim,
+                            (ws_.u[k] - ws_.z_u[k]).lpNorm<Eigen::Infinity>());
+          r_dual = std::max(
+              r_dual,
+              rho_u * (ws_.z_u[k] - ws_.z_u_prev[k]).lpNorm<Eigen::Infinity>());
+        }
+
+        ws_.z_x[0] = x0;
+        ws_.y_x[0].setZero();
+        for (int k = 1; k <= kN; ++k) {
+          ws_.z_x_prev[k] = ws_.z_x[k];
+          const StateVec x_hat =
+              kAdmmRelax * ws_.x[k] + (1.0 - kAdmmRelax) * ws_.z_x_prev[k];
+          const StateVec x_tilde = x_hat + ws_.y_x[k];
+          const StageConstraint& st = ws_.stage[k];
+
+          double zx = x_tilde(0);
+          double zy = x_tilde(1);
+          std::array<double, 2> obs_ax{};
+          std::array<double, 2> obs_ay{};
+          std::array<double, 2> obs_rhs{};
+          for (int j = 0; j < st.obs_count; ++j) {
+            obs_ax[j] = st.obs[j].ax;
+            obs_ay[j] = st.obs[j].ay;
+            obs_rhs[j] = st.obs[j].rhs;
+          }
+          ProjectPositionSoft2D(
+              x_tilde(0), x_tilde(1), rho_x, st.ref_x, st.ref_y, st.nx, st.ny,
+              st.corridor_m, config_.corridor_slack_weight, obs_ax, obs_ay,
+              obs_rhs, st.obs_count, config_.obstacle_slack_weight, zx, zy);
+
+          double zvx = x_tilde(3);
+          double zvy = x_tilde(4);
+          ClampDisk2D(zvx, zvy, st.v_max);
+          const double zomega =
+              std::clamp(x_tilde(5), -w_max_global, w_max_global);
+          const double zs = std::clamp(x_tilde(6), 0.0, active_end_s);
+          ws_.z_x[k] << zx, zy, x_tilde(2), zvx, zvy, zomega, zs;
+
+          ws_.y_x[k] += x_hat - ws_.z_x[k];
+          r_prim = std::max(r_prim,
+                            (ws_.x[k] - ws_.z_x[k]).lpNorm<Eigen::Infinity>());
+          r_dual = std::max(
+              r_dual,
+              rho_x * (ws_.z_x[k] - ws_.z_x_prev[k]).lpNorm<Eigen::Infinity>());
+        }
+
+        last_r_prim = r_prim;
+        last_r_dual = r_dual;
+        if (!std::isfinite(r_prim) || !std::isfinite(r_dual)) {
+          solve_ok = false;
+          break;
+        }
+        if (r_prim <= config_.primal_tolerance &&
+            r_dual <= config_.dual_tolerance) {
+          converged = true;
+          break;
+        }
+      }
+    }
+
+    if (solve_ok) {
+      if (!ws_.z_u[0].allFinite() || !ws_.x[1].allFinite()) {
+        solve_ok = false;
       }
     }
   }
 
-  // Verify solution finiteness.
-  if (solve_ok) {
-    if (!ws_.z_u[0].allFinite() || !ws_.x[1].allFinite()) {
-      solve_ok = false;
-    }
-  }
+  out.primal_residual = std::isfinite(last_r_prim) ? last_r_prim : 0.0;
+  out.dual_residual = std::isfinite(last_r_dual) ? last_r_dual : 0.0;
+  out.iteration_cap_hit =
+      solve_ok && !converged && (iters_done >= config_.max_iterations);
 
   const double v_max_0 = ws_.stage[0].v_max;
   const double a_max_0 = ws_.stage[0].a_max;
@@ -923,37 +1335,65 @@ MpccOutput MpccController::step(const SpatialPath& path,
   double omega_cmd = 0.0;
 
   if (solve_ok) {
-    // 9. Extract exact feasible first acceleration and integrate over cmd_dt_s.
-    double ax0 = ws_.z_u[0](0);
-    double ay0 = ws_.z_u[0](1);
-    double alpha0 = ws_.z_u[0](2);
-    if (config_.dynamics) {
-      const ChassisAccel proj = config_.dynamics->ProjectAccelerationField(
-          myaw, vx_f, vy_f, measured_omega_radps, ax0, ay0, alpha0,
-          supply_voltage_v);
-      ax0 = proj.ax_mps2;
-      ay0 = proj.ay_mps2;
-      alpha0 = proj.alpha_radps2;
-    } else {
-      ClampDisk2D(ax0, ay0, a_max_0);
-      alpha0 = std::clamp(alpha0, -config_.max_angular_accel_radps2,
-                          config_.max_angular_accel_radps2);
+    // 9. Roll out exact feasible predicted horizon and extract stage-0 command.
+    StateVec x_roll = x0;
+    for (int k = 0; k <= kN; ++k) {
+      MpccPredictedStep& ps = predicted_horizon_[k];
+      ps = {};
+      ps.x_m = x_roll(0);
+      ps.y_m = x_roll(1);
+      ps.heading_rad = x_roll(2);
+      ps.vx_mps = x_roll(3);
+      ps.vy_mps = x_roll(4);
+      ps.omega_radps = x_roll(5);
+      ps.s_m = x_roll(6);
+      if (k < kN) {
+        if (config_.dynamics) {
+          const DynControlVec& zk = ws_.dyn_z_u[k];
+          const DynStageConstraint& ds = ws_.dyn_stage[k];
+          const Eigen::Vector3d acc_b = w_body_ * zk.head<kDynNu - 1>();
+          double ax_f = 0.0;
+          double ay_f = 0.0;
+          RotateToField(acc_b(0), acc_b(1), ds.yaw_rad, ax_f, ay_f);
+          ps.ax_field_mps2 = ax_f;
+          ps.ay_field_mps2 = ay_f;
+          ps.alpha_radps2 = acc_b(2);
+          ps.vs_mps = zk(kDynNu - 1);
+          ps.supply_voltage_v = ds.supply_v;
+          for (std::size_t i = 0; i < SwerveDynamicModel::kMaxModules; ++i) {
+            ps.wheel_forces[i] = {zk(static_cast<int>(2 * i)),
+                                  zk(static_cast<int>(2 * i + 1))};
+            ps.wheel_max_radius_n[i] = ds.wheels[i].max_radius_n;
+            ps.wheel_min_long_n[i] = ds.wheels[i].min_long_n;
+            ps.wheel_max_long_n[i] = ds.wheels[i].max_long_n;
+            ps.wheel_dir_x[i] = ds.wheels[i].ux;
+            ps.wheel_dir_y[i] = ds.wheels[i].uy;
+          }
+          // Save damped achieved body accelerations for next tick's quasi-
+          // static load-transfer linearization.
+          warm_ax_b_[k] = 0.5 * ds.ax_b_lin + 0.5 * acc_b(0);
+          warm_ay_b_[k] = 0.5 * ds.ay_b_lin + 0.5 * acc_b(1);
+          x_roll = a_dyn_ * x_roll + ws_.dyn_b[k] * zk;
+        } else {
+          const ControlVec& zk = ws_.z_u[k];
+          ps.ax_field_mps2 = zk(0);
+          ps.ay_field_mps2 = zk(1);
+          ps.alpha_radps2 = zk(2);
+          ps.vs_mps = zk(3);
+          x_roll = a_dyn_ * x_roll + b_dyn_ * zk;
+        }
+      }
     }
+    has_predicted_horizon_ = true;
+
+    const double ax0 = predicted_horizon_[0].ax_field_mps2;
+    const double ay0 = predicted_horizon_[0].ay_field_mps2;
+    const double alpha0 = predicted_horizon_[0].alpha_radps2;
     vx_cmd_f = vx_f + ax0 * cmd_dt_s;
     vy_cmd_f = vy_f + ay0 * cmd_dt_s;
     omega_cmd = measured_omega_radps + alpha0 * cmd_dt_s;
     ClampDisk2D(vx_cmd_f, vy_cmd_f, v_max_0);
     omega_cmd = std::clamp(omega_cmd, -w_max_global, w_max_global);
-    if (config_.dynamics) {
-      const ChassisAccel final_proj =
-          config_.dynamics->ProjectAccelerationField(
-              myaw, vx_f, vy_f, measured_omega_radps,
-              (vx_cmd_f - vx_f) / cmd_dt_s, (vy_cmd_f - vy_f) / cmd_dt_s,
-              (omega_cmd - measured_omega_radps) / cmd_dt_s, supply_voltage_v);
-      vx_cmd_f = vx_f + final_proj.ax_mps2 * cmd_dt_s;
-      vy_cmd_f = vy_f + final_proj.ay_mps2 * cmd_dt_s;
-      omega_cmd = measured_omega_radps + final_proj.alpha_radps2 * cmd_dt_s;
-    }
 
     // 10. Save horizon for next tick's warm-start.
     for (int k = 0; k <= kN; ++k) {
@@ -961,8 +1401,13 @@ MpccOutput MpccController::step(const SpatialPath& path,
       warm_y_x_[k] = ws_.y_x[k];
     }
     for (int k = 0; k < kN; ++k) {
-      warm_u_[k] = ws_.z_u[k];
-      warm_y_u_[k] = ws_.y_u[k];
+      if (config_.dynamics) {
+        warm_dyn_u_[k] = ws_.dyn_z_u[k];
+        warm_dyn_y_u_[k] = ws_.dyn_y_u[k];
+      } else {
+        warm_u_[k] = ws_.z_u[k];
+        warm_y_u_[k] = ws_.y_u[k];
+      }
     }
     has_warm_start_ = true;
     out.used_fallback = false;
@@ -1002,17 +1447,8 @@ MpccOutput MpccController::step(const SpatialPath& path,
     omega_cmd = measured_omega_radps + alpha0 * cmd_dt_s;
     ClampDisk2D(vx_cmd_f, vy_cmd_f, v_max_0);
     omega_cmd = std::clamp(omega_cmd, -w_max_global, w_max_global);
-    if (config_.dynamics) {
-      const ChassisAccel final_proj =
-          config_.dynamics->ProjectAccelerationField(
-              myaw, vx_f, vy_f, measured_omega_radps,
-              (vx_cmd_f - vx_f) / cmd_dt_s, (vy_cmd_f - vy_f) / cmd_dt_s,
-              (omega_cmd - measured_omega_radps) / cmd_dt_s, supply_voltage_v);
-      vx_cmd_f = vx_f + final_proj.ax_mps2 * cmd_dt_s;
-      vy_cmd_f = vy_f + final_proj.ay_mps2 * cmd_dt_s;
-      omega_cmd = measured_omega_radps + final_proj.alpha_radps2 * cmd_dt_s;
-    }
     has_warm_start_ = false;
+    has_predicted_horizon_ = false;
     out.used_fallback = true;
     out.iterations = iters_done;
   }

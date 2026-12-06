@@ -592,6 +592,7 @@ int Run(int argc, char** argv,
             .mass_kg = c.mass_kg,
             .moment_of_inertia_kg_m2 = c.moment_of_inertia_kg_m2.value_or(0.0),
             .traction_coefficient = c.traction_coefficient.value_or(0.0),
+            .cg_height_m = c.cg_height_m,
         };
       }
       mechanisms.reserve(robot_config.simulation.mechanisms.size());

@@ -103,6 +103,7 @@
 #include "gateway.h"
 #include "sim_backend.h"
 #include "sim_plant.h"
+#include "talOS/dynamics/dc_motor_model.h"
 
 namespace talos::hardware::sim {
 
@@ -133,55 +134,49 @@ struct MotorModel {
   // below this. Kept at 0 by default so small signals stay observable.
   double static_friction_v{0.0};
 
-  double resistance_ohm() const { return 12.0 / stall_current_a_at_12v; }
-  double back_emf_v_per_rps() const {
-    return (12.0 - free_current_a_at_12v * resistance_ohm()) /
-           free_speed_rps_at_12v;
+  dynamics::DcMotorSpec dc_spec() const {
+    return {free_speed_rps_at_12v, stall_current_a_at_12v,
+            free_current_a_at_12v, stall_torque_nm_at_12v};
   }
+  double resistance_ohm() const { return dc_spec().resistance_ohm(); }
+  double back_emf_v_per_rps() const { return dc_spec().back_emf_v_per_rps(); }
   double back_emf_v_per_radps() const {
-    constexpr double kTau = 6.28318530717958647692;
-    return back_emf_v_per_rps() / kTau;
+    return dc_spec().back_emf_v_per_radps();
   }
   double torque_constant_nm_per_a() const {
-    return stall_torque_nm_at_12v / stall_current_a_at_12v;
+    return dc_spec().torque_constant_nm_per_a();
   }
   // No-load internal viscous damping on the rotor shaft (N*m / (rad/s)),
   // chosen so 12 V unloaded steady state matches free_speed_rps_at_12v and
   // free_current_a_at_12v exactly.
   double no_load_damping_nm_per_radps() const {
-    constexpr double kTau = 6.28318530717958647692;
-    return torque_constant_nm_per_a() * free_current_a_at_12v /
-           (kTau * free_speed_rps_at_12v);
+    return dc_spec().no_load_damping_nm_per_radps();
   }
 };
 
 // The published 12 V free speed, stall current, free current, and stall torque
-// of each motor type (CTRE manufacturer specifications / ReCalc, reca.lc):
+// of each motor type (shared via talOS/dynamics/dc_motor_model.h):
 //   Kraken X60: 6000 rpm, 366 A stall, 2.0 A free, 7.09 N*m stall
 //   Kraken X44: 7530 rpm, 275 A stall, 2.0 A free, 4.05 N*m stall
 //   Falcon 500: 6380 rpm, 257 A stall, 1.5 A free, 4.69 N*m stall
 inline MotorModel MotorModelFor(MotorType type) {
-  MotorModel model;
+  dynamics::DcMotorSpec spec = dynamics::DcMotorSpec::KrakenX60();
   switch (type) {
     case MotorType::kKrakenX60:
-      model.free_speed_rps_at_12v = 6000.0 / 60.0;
-      model.stall_current_a_at_12v = 366.0;
-      model.free_current_a_at_12v = 2.0;
-      model.stall_torque_nm_at_12v = 7.09;
+      spec = dynamics::DcMotorSpec::KrakenX60();
       break;
     case MotorType::kKrakenX44:
-      model.free_speed_rps_at_12v = 7530.0 / 60.0;
-      model.stall_current_a_at_12v = 275.0;
-      model.free_current_a_at_12v = 2.0;
-      model.stall_torque_nm_at_12v = 4.05;
+      spec = dynamics::DcMotorSpec::KrakenX44();
       break;
     case MotorType::kFalcon500:
-      model.free_speed_rps_at_12v = 6380.0 / 60.0;
-      model.stall_current_a_at_12v = 257.0;
-      model.free_current_a_at_12v = 1.5;
-      model.stall_torque_nm_at_12v = 4.69;
+      spec = dynamics::DcMotorSpec::Falcon500();
       break;
   }
+  MotorModel model;
+  model.free_speed_rps_at_12v = spec.free_speed_rps_at_12v;
+  model.stall_current_a_at_12v = spec.stall_current_a_at_12v;
+  model.free_current_a_at_12v = spec.free_current_a_at_12v;
+  model.stall_torque_nm_at_12v = spec.stall_torque_nm_at_12v;
   return model;
 }
 
@@ -420,6 +415,8 @@ struct ChassisDynamics {
       0.0};  // <= 0 defaults to mass_kg * mean(x_i^2 + y_i^2)
   double traction_coefficient{
       0.0};  // <= 0 means infinite traction (mass-only limit)
+  double cg_height_m{
+      0.0};  // > 0 activates quasi-static weight transfer under acceleration
 };
 
 // Mechanism inertia and friction parameters for rigid-body rotor ODE on a
@@ -554,6 +551,10 @@ class PhysicsSimBackend final : public SimBackendBase {
                 dynamics.traction_coefficient > 0.0
             ? dynamics.traction_coefficient
             : 0.0;
+    chassis_dynamics_.cg_height_m =
+        std::isfinite(dynamics.cg_height_m) && dynamics.cg_height_m > 0.0
+            ? dynamics.cg_height_m
+            : 0.0;
   }
 
   // Rigid-body mechanism specs (MechanismSpec), replacing any set before.
@@ -639,6 +640,8 @@ class PhysicsSimBackend final : public SimBackendBase {
     chassis_vx_body_mps_ = 0.0;
     chassis_vy_body_mps_ = 0.0;
     chassis_omega_radps_ = 0.0;
+    chassis_ax_body_mps2_ = 0.0;
+    chassis_ay_body_mps2_ = 0.0;
     gyro_zero_yaw_rad_ = truth_.yaw_rad;
     elapsed_s_ = 0.0;
     for (std::size_t i = 0; i < config.motors.size(); ++i) {
@@ -987,6 +990,8 @@ class PhysicsSimBackend final : public SimBackendBase {
     chassis_vx_body_mps_ = 0.0;
     chassis_vy_body_mps_ = 0.0;
     chassis_omega_radps_ = 0.0;
+    chassis_ax_body_mps2_ = 0.0;
+    chassis_ay_body_mps2_ = 0.0;
     for (auto& module : modules_) module.previous_surface_speed_mps = 0.0;
     if (plant_bound_) {
       SyncFromPlant();
@@ -2061,12 +2066,7 @@ class PhysicsSimBackend final : public SimBackendBase {
   }
 
   static double VoltageCeiling(const MotorConfig& m, double supply_v) {
-    const double supply =
-        std::isfinite(supply_v) && supply_v > 0.0 ? supply_v : 0.0;
-    const double max_v = std::isfinite(m.max_voltage) && m.max_voltage > 0.0
-                             ? m.max_voltage
-                             : 12.0;
-    return std::min(max_v, supply);
+    return dynamics::VoltageCeiling(m.max_voltage, supply_v);
   }
 
   static double PeakTorqueCurrent(const MotorConfig& m) {
@@ -2090,31 +2090,9 @@ class PhysicsSimBackend final : public SimBackendBase {
     if (!std::isfinite(volts) || !std::isfinite(rotor_velocity_rps)) return 0.0;
     const MotorModel motor = MotorModelFor(m.motor_type.value);
     const double dir = Direction(i);
-    const double supply =
-        std::isfinite(supply_v) && supply_v > 0.0 ? supply_v : 0.0;
-    const double ceiling = VoltageCeiling(m, supply);
-    double rotor_volts = std::clamp(dir * volts, -ceiling, ceiling);
-    const double back_emf_v = motor.back_emf_v_per_rps() * rotor_velocity_rps;
-    const double resistance_ohm = motor.resistance_ohm();
-    if (std::isfinite(m.stator_limit_a) && m.stator_limit_a > 0.0) {
-      const double max_drop_v = m.stator_limit_a * resistance_ohm;
-      rotor_volts = std::clamp(rotor_volts, back_emf_v - max_drop_v,
-                               back_emf_v + max_drop_v);
-      rotor_volts = std::clamp(rotor_volts, -ceiling, ceiling);
-    }
-    if (std::isfinite(m.supply_limit_a) && m.supply_limit_a > 0.0 &&
-        supply > 0.0) {
-      const double max_power_drop = m.supply_limit_a * supply * resistance_ohm;
-      const double draw_drop = rotor_volts * (rotor_volts - back_emf_v);
-      if (draw_drop > max_power_drop) {
-        const double root =
-            std::sqrt(back_emf_v * back_emf_v + 4.0 * max_power_drop);
-        rotor_volts = rotor_volts > back_emf_v ? 0.5 * (back_emf_v + root)
-                                               : 0.5 * (back_emf_v - root);
-        rotor_volts = std::clamp(rotor_volts, -ceiling, ceiling);
-        if (supply_limited != nullptr) *supply_limited = true;
-      }
-    }
+    const double rotor_volts = dynamics::LimitWindingVoltage(
+        motor.dc_spec(), dir * volts, supply_v, rotor_velocity_rps,
+        m.max_voltage, m.stator_limit_a, m.supply_limit_a, supply_limited);
     return dir * rotor_volts;
   }
 
@@ -2820,7 +2798,6 @@ class PhysicsSimBackend final : public SimBackendBase {
   void StepChassisDynamic(const std::array<double, kMaxMotors>& raw_volts,
                           double dt_s) {
     if (!std::isfinite(dt_s) || dt_s <= 0.0 || modules_.empty()) return;
-    constexpr double kGravityMps2 = 9.80665;
     constexpr double kDefaultWheelInertiaKgM2 = 0.004;
     constexpr int kSubSteps = 10;
 
@@ -2843,10 +2820,12 @@ class PhysicsSimBackend final : public SimBackendBase {
 
     const bool has_traction_limit =
         chassis_dynamics_.traction_coefficient > 0.0;
-    const double f_max = has_traction_limit
-                             ? chassis_dynamics_.traction_coefficient * mass *
-                                   kGravityMps2 / n_mod_d
-                             : std::numeric_limits<double>::infinity();
+    double sum_x2 = 0.0;
+    double sum_y2 = 0.0;
+    for (const auto& mod : modules_) {
+      sum_x2 += mod.x_m * mod.x_m;
+      sum_y2 += mod.y_m * mod.y_m;
+    }
 
     const double h = dt_s / static_cast<double>(kSubSteps);
     const double supply = std::max(0.0, supply_v_);
@@ -2854,6 +2833,8 @@ class PhysicsSimBackend final : public SimBackendBase {
     double vx = chassis_vx_body_mps_;
     double vy = chassis_vy_body_mps_;
     double omega = chassis_omega_radps_;
+    double ax_b_prev = chassis_ax_body_mps2_;
+    double ay_b_prev = chassis_ay_body_mps2_;
 
     for (int sub = 0; sub < kSubSteps; ++sub) {
       double fx_total = 0.0;
@@ -2999,9 +2980,14 @@ class PhysicsSimBackend final : public SimBackendBase {
         double f_lat = f_lat_des;
         bool is_slip = false;
         if (has_traction_limit) {
+          const double f_max_i =
+              chassis_dynamics_.traction_coefficient *
+              dynamics::QuasiStaticNormalForce(
+                  mass, chassis_dynamics_.cg_height_m, mod.x_m, mod.y_m, sum_x2,
+                  sum_y2, n_mod, ax_b_prev, ay_b_prev);
           const double f_mag = std::hypot(f_long_des, f_lat_des);
-          if (f_mag > f_max) {
-            const double scale = f_max / f_mag;
+          if (f_mag > f_max_i && f_mag > 0.0) {
+            const double scale = f_max_i / f_mag;
             f_long = f_long_des * scale;
             f_lat = f_lat_des * scale;
             is_slip = true;
@@ -3034,6 +3020,14 @@ class PhysicsSimBackend final : public SimBackendBase {
       const double vx_step = vx + (fx_total * h) / (mass + d_xx * h);
       const double vy_step = vy + (fy_total * h) / (mass + d_yy * h);
       const double omega_new = omega + (tau_z_total * h) / (moi + d_ww * h);
+
+      // Update damped quasi-static body linear acceleration for next substep's
+      // normal-force weight transfer (converges monotonically without
+      // substep-to-substep oscillation even at tall CG heights).
+      const double ax_sub = (vx_step - vx_old) / h;
+      const double ay_sub = (vy_step - vy_old) / h;
+      ax_b_prev = 0.5 * ax_b_prev + 0.5 * ax_sub;
+      ay_b_prev = 0.5 * ay_b_prev + 0.5 * ay_sub;
 
       // Exact constant-twist SE(2) pose step using midpoint twist over h.
       const double vx_avg = 0.5 * (vx_old + vx_step);
@@ -3108,6 +3102,8 @@ class PhysicsSimBackend final : public SimBackendBase {
     chassis_vx_body_mps_ = vx;
     chassis_vy_body_mps_ = vy;
     chassis_omega_radps_ = omega;
+    chassis_ax_body_mps2_ = ax_b_prev;
+    chassis_ay_body_mps2_ = ay_b_prev;
     const double c_end = std::cos(truth_.yaw_rad);
     const double s_end = std::sin(truth_.yaw_rad);
     truth_.vx_mps = c_end * vx - s_end * vy;
@@ -3267,6 +3263,8 @@ class PhysicsSimBackend final : public SimBackendBase {
   double chassis_vx_body_mps_{0.0};
   double chassis_vy_body_mps_{0.0};
   double chassis_omega_radps_{0.0};
+  double chassis_ax_body_mps2_{0.0};
+  double chassis_ay_body_mps2_{0.0};
   std::vector<SwerveModuleSpec> configured_modules_;
   double supply_v_{kSimRestingSupplyV};
   double yaw_rot_{0.0};

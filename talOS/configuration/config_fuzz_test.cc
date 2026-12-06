@@ -267,6 +267,7 @@ brownout_voltage_v = 6.75
 mass_kg = 54.0
 moment_of_inertia_kg_m2 = 6.0
 traction_coefficient = 1.1
+cg_height_m = 0.25
 
 [[simulation.swerve_modules]]
 drive = "fl_drive"

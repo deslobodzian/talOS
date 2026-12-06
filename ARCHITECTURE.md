@@ -146,9 +146,11 @@ Allowed dependencies:
   language: cross-cutting robot wiring (target policies, `teleop`, `telemetry`) is driven by TOML configuration.
 - Nodes share only messages and topic names (`talos_messages`), never each
   other's classes.
-- Geometry and trajectory are reusable libraries beside the node stack: an
-  autonomous routine may depend on `talOS/trajectory`, which depends only on
-  `talOS/geometry`, never the reverse. Camera capture, AprilTag detection,
+- Geometry, dynamics and trajectory are reusable libraries beside the node
+  stack: `talOS/dynamics` is a zero-dependency leaf holding shared electrical
+  motor and quasi-static chassis load-transfer equations; an autonomous routine
+  may depend on `talOS/trajectory`, which depends only on `talOS/geometry` and
+  `talOS/dynamics`, never the reverse. Camera capture, AprilTag detection,
   calibration and localization now live in the standalone `vision` repository
   rather than inside `talOS`.
 
@@ -171,8 +173,9 @@ Beside the stack:
 | `talOS/schema` | `talos::Descriptor<M>` (`.bfbs` bytes, name, schema hash), `talos::schema::struct_hash`, the unit-suffix table, field paths (`:field_path`: a struct's scalar by `a/b` path, encoded from TOML by `teleop` and `DynamicActions`, read per tick by `telemetry` and `DynamicActions`); Python `talos_schema` and upstream `reflection` classes |
 | `talOS/build/contract.bzl` | `talos_cc_node`, `talos_py_node`, `talos_cc_shared_node` (C++ nodes for `talos.cpp_node`, linked against `libtalos_node.so`), `talos_messages`, `talos_bundle`, `talos_graph_test` and `talos_sim` (`bazel run` of a config against the simulator; the last three fed by a config's generated `robot_manifest.bzl`, `tools/sync_manifest.py`), `talos_sim_test` (runs a `talos_sim` target and fails unless every member ran once and exited 0 and the bridge received State); each names its own talOS targets by `Label`, so it works with talOS as `@talos` |
 | `talOS/mechanisms` | configured building blocks for robot nodes: `PositionMechanism`, `VelocityMechanism`, `RollerWithSensor`; depends only on `talOS/devices`' public API (handles, `HardwareLink::output_interruptions()`, `robot_enabled`, `RequireInUpdate`), `talOS/node`, `talOS/configuration`, `//talOS/hardware:config` (a motor's own config: limits, frame, gains) and `//talOS/msgs:control`, and is used by robot code; a node still gates on its own `Target`. `talOS/node_api` wraps the classes in its C ABI, so Python nodes compose them as `talos.mechanisms` |
+| `talOS/dynamics` | zero-dependency header-only leaf for shared electrical DC motor models (`DcMotorSpec`, `VoltageCeiling`, `LimitWindingVoltage`) and quasi-static chassis weight-transfer equations (`QuasiStaticNormalForce`) shared between `talOS/hardware` and `talOS/trajectory` |
 | `talOS/geometry` | header-only SO2/SE2/SO3/SE3 on Eigen 3.4 (`@eigen3`); C++ drivetrain kinematics and vision transforms |
-| `talOS/trajectory` | time-indexed holonomic trajectories (`sample(t)`, event markers, splits), the Choreo `.traj` loader (`@nlohmann_json`), straight-line moves between two poses (`MakeStraightLine`, trapezoidal, allocation-free into a reserved trajectory), alliance flips (rotate or mirror) and `HolonomicFollower` (feedforward plus PID to a chassis speed); depends only on `talOS/geometry` |
+| `talOS/trajectory` | time-indexed holonomic trajectories (`sample(t)`, event markers, splits), Choreo `.traj` loader (`@nlohmann_json`), straight-line moves (`MakeStraightLine`), alliance flips, `HolonomicFollower`, arc-length `SpatialPath` + canonical `.path.json` v1 spec/evaluator, 1:1 `SwerveDynamicModel` + `BatteryVoltageEstimator`, online holonomic `MpccController` (exact per-wheel `Disk ∩ Strip` RTI-ADMM), and `RoutineGrammar`; depends only on `talOS/geometry` and `talOS/dynamics` |
 | `talOS/python/requirements.txt` | Python `robotpy-wpimath` pose estimation and GTSAM factor graphs; `wpilib_lockstep_test` aligns GradleRIO with the RobotPy wheels, not C++ dependencies |
 
 Live node identity is registered before user construction, with the

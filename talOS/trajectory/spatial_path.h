@@ -2,9 +2,9 @@
 
 // Position-based (arc-length s) holonomic spatial paths (README.md).
 // Field frame: x downfield, y left, headings CCW+ in radians, all SI.
-// Construction (FromWaypoints, FromTrajectory, ParseSpatialPath,
-// LoadSpatialPathFile, flipped) allocates and belongs in a node's constructor
-// or mode transition; per-tick calls (sample, project,
+// Construction (FromWaypoints, FromSpec, FromTrajectory, ParseSpatialPath,
+// ParseSpatialPathSpec, LoadSpatialPathFile, flipped) allocates and belongs in
+// a node's constructor or mode transition; per-tick calls (sample, project,
 // SpatialEventCursor::advance) are bounded O(1) and allocate nothing.
 
 #include <cmath>
@@ -33,6 +33,8 @@ struct SpatialWaypoint {
   double corridor_m = 0.25;
   std::optional<double> tangent_rad;
   bool stop = false;
+  // Optional positive Hermite handle scale (default 1.0 when unset).
+  std::optional<double> tangent_strength;
 };
 
 // Arc-length interval tightening speed, acceleration, or corridor bounds.
@@ -49,12 +51,64 @@ struct SpatialObstacle {
   double x_m = 0;
   double y_m = 0;
   double radius_m = 0;
+  std::string name;
 };
 
 // Named trigger along a spatial path, at arc length `s_m` from the start.
 struct SpatialEventMarker {
   std::string name;
   double s_m = 0;
+};
+
+// Optional live-stamp provenance recorded when authoring a waypoint from robot
+// pose telemetry.
+struct WaypointProvenance {
+  std::string source;
+  std::string timestamp_iso;
+  double pose_std_m = 0.0;
+};
+
+// Authored waypoint inside a canonical v1 `.path.json` specification.
+struct SpatialWaypointSpec {
+  double x_m = 0.0;
+  double y_m = 0.0;
+  double yaw_rad = 0.0;
+  std::optional<double> corridor_m;
+  std::optional<double> tangent_rad;
+  std::optional<double> tangent_strength;
+  bool stop = false;
+  std::optional<double> stop_dwell_s;
+  std::optional<WaypointProvenance> provenance;
+};
+
+// Authored speed/corridor zone inside a canonical v1 `.path.json` spec.
+struct SpatialZoneSpec {
+  std::string name;
+  double s_start_m = 0.0;
+  double s_end_m = 0.0;
+  std::optional<double> max_linear_mps;
+  std::optional<double> max_linear_accel_mps2;
+  std::optional<double> corridor_m;
+};
+
+// Authored spatial event marker inside a canonical v1 `.path.json` spec.
+struct SpatialEventSpec {
+  std::string name;
+  double s_m = 0.0;
+  std::string action;
+};
+
+// Editable, canonical v1 `.path.json` specification.
+struct SpatialPathSpec {
+  std::string name;
+  double sample_spacing_m = 0.02;
+  double default_corridor_m = 0.25;
+  double default_max_speed_mps = 4.0;
+  double default_max_accel_mps2 = 4.0;
+  std::vector<SpatialWaypointSpec> waypoints;
+  std::vector<SpatialZoneSpec> zones;
+  std::vector<SpatialObstacle> obstacles;
+  std::vector<SpatialEventSpec> events;
 };
 
 // Geometry, local constraints, and warm-start speed hint at arc length `s_m`.
@@ -88,12 +142,12 @@ class SpatialPath {
   SpatialPath() = default;
 
   // Fits a smooth cubic Hermite / centripetal Catmull-Rom spline through
-  // `waypoints` (respecting explicit `tangent_rad` and splitting tangent
-  // continuity at `stop = true` waypoints without an explicit tangent),
-  // resamples uniformly in arc length at <= `sample_step_m`, unwraps headings
-  // smoothly, applies `zones`, and computes `speed_hint_mps` via a 1D
-  // forward-backward curvature/acceleration pass stopping at `stop = true`
-  // waypoints and always at the final waypoint.
+  // `waypoints` (respecting explicit `tangent_rad`, `tangent_strength`, and
+  // splitting tangent continuity at `stop = true` waypoints without an
+  // explicit tangent), resamples uniformly in arc length at <=
+  // `sample_step_m`, unwraps headings smoothly, applies `zones`, and computes
+  // `speed_hint_mps` via a 1D forward-backward curvature/acceleration pass
+  // stopping at `stop = true` waypoints and always at the final waypoint.
   // Throws std::invalid_argument on invalid inputs.
   static SpatialPath FromWaypoints(
       std::span<const SpatialWaypoint> waypoints,
@@ -101,6 +155,10 @@ class SpatialPath {
       std::span<const SpatialObstacle> obstacles = {},
       std::span<const SpatialEventMarker> markers = {},
       SpatialSpeedLimits hint_limits = {}, double sample_step_m = 0.02);
+
+  // Builds a SpatialPath directly from a validated `SpatialPathSpec`.
+  // Throws std::invalid_argument on invalid fields.
+  static SpatialPath FromSpec(const SpatialPathSpec& spec);
 
   // Extracts arc-length geometry (x(s), y(s), heading(s)) from a time-indexed
   // `Trajectory` and maps its timed `EventMarker`s to exact arc lengths.
@@ -210,7 +268,29 @@ struct SpatialPathLoadResult {
   explicit operator bool() const { return ok(); }
 };
 
-// Parses a version-1 spatial path JSON document. `source` names it in errors.
+// Result of ParseSpatialPathSpec: a validated SpatialPathSpec on success, or
+// an error message on failure.
+struct SpatialPathSpecLoadResult {
+  SpatialPathSpec spec;
+  std::string error;
+
+  bool ok() const { return error.empty(); }
+  explicit operator bool() const { return ok(); }
+};
+
+// Parses a version-1 spatial path JSON document into a validated
+// `SpatialPathSpec`. `source` names it in errors. Never throws; error length
+// after "<source>: " is capped at 200 bytes.
+SpatialPathSpecLoadResult ParseSpatialPathSpec(
+    std::string_view json, std::string_view source = "<memory>");
+
+// Serializes a `SpatialPathSpec` into deterministic, canonical v1 `.path.json`
+// with fixed key ordering, trimmed `%.4f` numeric formatting, and one item per
+// line so single-waypoint edits produce minimal 1-line git diffs. Throws
+// std::invalid_argument on non-finite values.
+std::string SerializeSpatialPathSpec(const SpatialPathSpec& spec);
+
+// Parses a version-1 spatial path JSON document directly into a `SpatialPath`.
 // Never throws; error length after "<source>: " is capped at 200 bytes.
 SpatialPathLoadResult ParseSpatialPath(std::string_view json,
                                        std::string_view source);

@@ -405,5 +405,85 @@ TEST(SwerveDynamicsParityTest, MatchesPhysicsSimBackendAcrossAllRegimes) {
   }
 }
 
+// REQ-DEV-15
+// Guards: With quasi-static weight transfer (`cg_height_m = 0.25` on 60 kg,
+// +-0.30 m stance, mu = 1.1), SwerveDynamicModel matches PhysicsSimBackend's
+// ~68% front-axle unloading at 8 m/s^2, early front-wheel slip threshold around
+// ~5.63 m/s^2, and equal-effort launch acceleration within 5%.
+TEST(SwerveDynamicsParityTest,
+     QuasiStaticWeightTransferMatchesPhysicsSimBackend) {
+  constexpr double kCgHeight = 0.25;
+  constexpr double kStepS = 0.005;
+  constexpr uint64_t kStepUs = 5000;
+
+  SwerveDynamicModel model = MakeParityDynamicModel();
+  model.cg_height_m = kCgHeight;
+  model.drive_motor =
+      DriveMotorSpec::KrakenX60(kGearRatio, 55.0, 400.0, 12.0, 0.0);
+  model.battery.internal_resistance_ohm = 0.0;
+  model.Validate();
+
+  // 1. Front normal-force unloading at 8 m/s^2 is ~68% (147.1 N -> 47.1 N).
+  const double static_f = model.max_tire_force_per_module_n();
+  const double front_at_8 = model.max_tire_force_for_module_n(0, 8.0, 0.0);
+  const double rear_at_8 = model.max_tire_force_for_module_n(2, 8.0, 0.0);
+  EXPECT_NEAR(1.0 - front_at_8 / static_f, 0.680, 0.005);
+  EXPECT_NEAR(rear_at_8 / static_f - 1.0, 0.680, 0.005);
+
+  // 2. Equal-effort A^+ feasibility crosses the ~5.63 m/s^2 front slip onset.
+  EXPECT_TRUE(model.IsAccelerationFeasibleBody(0.0, 0.0, 0.0, 5.4, 0.0, 0.0));
+  EXPECT_FALSE(model.IsAccelerationFeasibleBody(0.0, 0.0, 0.0, 5.8, 0.0, 0.0));
+
+  // 3. Equal-effort 55 A launch matches PhysicsSimBackend within 5%, strictly
+  // below flat (cg_height_m = 0) launch acceleration.
+  Config cfg = MakeParityHardwareConfig();
+  for (std::size_t i = 0; i < 4; ++i) {
+    cfg.motors[2 * i].stator_limit_a = 55.0;
+    cfg.motors[2 * i].supply_limit_a = 400.0;
+  }
+
+  PhysicsSimBackend tall;
+  tall.SetChassisDynamics({.mass_kg = kMassKg,
+                           .moment_of_inertia_kg_m2 = kMoiKgM2,
+                           .traction_coefficient = kTractionMu,
+                           .cg_height_m = kCgHeight});
+  tall.SetBatteryModel({.nominal_voltage_v = kNominalV,
+                        .internal_resistance_ohm = 0.0,
+                        .base_current_a = kBaseCurrentA,
+                        .brownout_voltage_v = kBrownoutV});
+  ASSERT_TRUE(tall.Configure(cfg));
+
+  State s{};
+  uint64_t now_us = 0;
+  StepBackend(tall, s, now_us, kStepUs, 1);  // dt = 0
+  std::array<MotorRequest, 8> cmd{};
+  for (std::size_t i = 0; i < 4; ++i) {
+    cmd[2 * i] = {static_cast<uint16_t>(2 * i + 1), Mode::kVoltage, 0, 12.0,
+                  0.0};
+    cmd[2 * i + 1] = {static_cast<uint16_t>(2 * i + 2), Mode::kPosition, 0, 0.0,
+                      0.0};
+  }
+  ASSERT_TRUE(tall.Apply(cmd));
+  StepBackend(tall, s, now_us, kStepUs, 4);  // settle damped weight transfer
+  const double v0 = tall.truth().vx_mps;
+  StepBackend(tall, s, now_us, kStepUs, 4);  // measure steady launch accel
+  const double sim_accel = (tall.truth().vx_mps - v0) / (4.0 * kStepS);
+  const double v_mid = 0.5 * (v0 + tall.truth().vx_mps);
+
+  // Model predicts equal-effort projected acceleration at 55 A stator (~9.44
+  // m/s^2 requested).
+  const ChassisAccel pred =
+      model.ProjectAccelerationField(0.0, v_mid, 0.0, 0.0, 9.44, 0.0, 0.0);
+  EXPECT_NEAR(sim_accel, pred.ax_mps2, 0.05 * pred.ax_mps2);
+  EXPECT_LT(sim_accel, 7.6);
+  EXPECT_GT(sim_accel, 6.2);
+
+  // Front wheels slip (encoder > ground), rear wheels grip (encoder == ground).
+  const double enc_fl = s.motors[0].velocity_rps * kTau * kWheelRadiusM;
+  const double enc_rl = s.motors[4].velocity_rps * kTau * kWheelRadiusM;
+  EXPECT_GT(enc_fl, tall.truth().vx_mps * 1.3);
+  EXPECT_NEAR(enc_rl, tall.truth().vx_mps, 1e-3);
+}
+
 }  // namespace
 }  // namespace talos::simulation

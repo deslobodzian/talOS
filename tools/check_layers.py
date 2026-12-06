@@ -21,8 +21,10 @@ The table below is ARCHITECTURE.md "Layers" and "Allowed dependencies"
 - nothing under talOS/ depends on a robot, an example, the bench, the
   scaffold goldens (tools/scaffold_testdata), a controller processor's
   program or studio/;
-- talOS/geometry never depends on talOS/trajectory; non-testonly
-  talOS/trajectory depends within talOS/ only on talOS/geometry;
+- talOS/dynamics is a zero-dependency leaf (depends on no other talOS/ package);
+  talOS/geometry never depends on talOS/trajectory; non-testonly
+  talOS/trajectory depends within talOS/ only on talOS/geometry and
+  talOS/dynamics;
 - only talOS/simulation/mujoco/... links C++ libraries under
   talOS/simulation/mujoco/... inside this repository, and only the five
   public MuJoCo gateway plugin targets (`MUJOCO_PUBLIC_PLUGIN_TARGETS`:
@@ -369,6 +371,7 @@ BESIDE_THE_STACK = (
     "talOS/build",
     "talOS/configuration",
     "talOS/driver_station",
+    "talOS/dynamics",
     "talOS/geometry",
     "talOS/introspection",
     "talOS/msgs",
@@ -837,13 +840,20 @@ def checks(node_packages, robots=()):
                         "talOS/...",
                         tuple(recursive(p) for p in outside_talos)))
     result.append(Check(
+        "talOS/dynamics depends on no other talOS/ package",
+        "talOS/dynamics/...", ("talOS/...",), kind="direct",
+        exclude=("talOS/dynamics/...",),
+        source=Set(("talOS/dynamics/...",), rules_only=True,
+                   except_testonly=True)))
+    result.append(Check(
         "talOS/geometry below talOS/trajectory",
         "talOS/geometry/...",
         ("talOS/trajectory/...",)))
     result.append(Check(
-        "talOS/trajectory depends within talOS/ only on talOS/geometry",
+        "talOS/trajectory depends within talOS/ only on talOS/geometry and talOS/dynamics",
         "talOS/trajectory/...", ("talOS/...",), kind="direct",
-        exclude=("talOS/trajectory/...", "talOS/geometry/..."),
+        exclude=("talOS/trajectory/...", "talOS/geometry/...",
+                 "talOS/dynamics/..."),
         source=Set(("talOS/trajectory/...",), rules_only=True,
                    except_testonly=True)))
     result.append(Check(

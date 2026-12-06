@@ -166,6 +166,7 @@ cc_library(
     deps = [
         ":codecs",
         ":config",
+        "//talOS/dynamics:dc_motor_model",
         "//talOS/protocol",
         "//talOS/schema:identity",
     ],

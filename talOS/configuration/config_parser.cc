@@ -1664,7 +1664,7 @@ SimulationChassisConfig ParseSimulationChassis(const toml::table& tbl) {
   for (auto&& [k, v] : tbl) {
     const std::string_view ks = k.str();
     if (ks != "mass_kg" && ks != "moment_of_inertia_kg_m2" &&
-        ks != "traction_coefficient") {
+        ks != "traction_coefficient" && ks != "cg_height_m") {
       throw std::invalid_argument("[simulation.chassis] unknown key '" +
                                   std::string(ks) + "'");
     }
@@ -1693,6 +1693,15 @@ SimulationChassisConfig ParseSimulationChassis(const toml::table& tbl) {
           "and positive");
     }
     chassis.traction_coefficient = mu;
+  }
+  if (tbl.contains("cg_height_m")) {
+    const double cg = Read<double>(tbl, "cg_height_m", 0.0);
+    if (!std::isfinite(cg) || cg < 0.0) {
+      throw std::invalid_argument(
+          "[simulation.chassis] field 'cg_height_m' must be finite and "
+          "non-negative");
+    }
+    chassis.cg_height_m = cg;
   }
   return chassis;
 }
