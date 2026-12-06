@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define TALOS_NODE_ABI_VERSION 42u
+#define TALOS_NODE_ABI_VERSION 43u
 
 enum {
   TALOS_OK = 0,
@@ -436,6 +436,64 @@ int32_t talos_operator_arming_blocker(TalosNode* node, int64_t handle,
                                       uint8_t* out_kind, int8_t* out_port,
                                       int16_t* out_index);
 int32_t talos_operator_arming_disarm(TalosNode* node, int64_t arming);
+
+// --- dynamic actions (talos::DynamicActions) -------------------------------
+//
+// Declarative target-lane actions and `until` watches, configured from a JSON
+// array of action objects and bound against DeclaredGraph at construction.
+// Opened while the factory runs; lives as long as the node.
+
+enum {  // talos::DynamicCompareOp
+  TALOS_DYNAMIC_COMPARE_EQUALS = 0,
+  TALOS_DYNAMIC_COMPARE_NOT_EQUALS = 1,
+  TALOS_DYNAMIC_COMPARE_AT_LEAST = 2,
+  TALOS_DYNAMIC_COMPARE_AT_MOST = 3,
+};
+
+// Opens a DynamicActions set on `node` from a JSON array of action specs:
+// [{"name", "subsystem", "source"?, "target": {...}, "defaults"?: {...},
+//   "until"?: {"topic"?, "field", "op"?, "value"}}].
+// Returns its handle index (>= 0), or -1 on error (with talos_last_error()).
+int64_t talos_dynamic_actions_open(TalosNode* node, const char* specs_json);
+// 1 once bound against a non-null DeclaredGraph, 0 in Pass 1 or empty,
+// TALOS_ERR on error.
+int32_t talos_dynamic_actions_bound(const TalosNode* node, int64_t index);
+// Action / lane counts (>= 0), or -1 on error.
+int64_t talos_dynamic_actions_action_count(const TalosNode* node,
+                                           int64_t index);
+int64_t talos_dynamic_actions_lane_count(const TalosNode* node, int64_t index);
+// Lane index (>= 0) for `action_index`, or -1 on invalid handle or
+// out-of-range action_index.
+int64_t talos_dynamic_actions_lane_of(const TalosNode* node, int64_t index,
+                                      int64_t action_index);
+// Finds an action by name: returns 1 with *out_action_index set, 0 if absent,
+// TALOS_ERR on error.
+int32_t talos_dynamic_actions_find_action(const TalosNode* node, int64_t index,
+                                          const char* name,
+                                          int64_t* out_action_index);
+// Finds a lane by (subsystem, source): returns 1 with *out_lane_index set,
+// 0 if absent, TALOS_ERR on error.
+int32_t talos_dynamic_actions_find_lane(const TalosNode* node, int64_t index,
+                                        const char* subsystem,
+                                        const char* source,
+                                        int64_t* out_lane_index);
+// Per-tick operations (allocation-free in steady state): return 1 on
+// sent/released/true, 0 when unbound, out of range, dropped or false, and
+// TALOS_ERR on invalid handle or negative index.
+int32_t talos_dynamic_actions_send(TalosNode* node, int64_t index,
+                                   int64_t action_index);
+int32_t talos_dynamic_actions_release_lane(TalosNode* node, int64_t index,
+                                           int64_t lane_index);
+int32_t talos_dynamic_actions_release_action(TalosNode* node, int64_t index,
+                                             int64_t action_index);
+int32_t talos_dynamic_actions_release_all(TalosNode* node, int64_t index);
+int32_t talos_dynamic_actions_has_until(const TalosNode* node, int64_t index,
+                                        int64_t action_index);
+int32_t talos_dynamic_actions_until_fresh(const TalosNode* node, int64_t index,
+                                          int64_t action_index);
+int32_t talos_dynamic_actions_until_satisfied(const TalosNode* node,
+                                              int64_t index,
+                                              int64_t action_index);
 
 // --- mechanisms (talOS/mechanisms) -----------------------------------------
 //

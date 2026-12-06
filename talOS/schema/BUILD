@@ -178,6 +178,7 @@ talos_messages(
     srcs = ["testdata/shapes.fbs"],
     include_prefix = "schema_test",
     visibility = [
+        "//talOS/devices:__pkg__",
         "//talOS/introspection:__pkg__",
         "//talOS/launcher:__pkg__",
         "//talOS/python:__pkg__",

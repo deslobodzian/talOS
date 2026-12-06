@@ -103,6 +103,23 @@ py_test(
     ],
 )
 
+py_test(
+    name = "dynamic_action_test",
+    size = "small",
+    srcs = ["dynamic_action_test.py"],
+    legacy_create_init = False,
+    # ctypes cannot initialize sanitizer runtimes inside the Python host.
+    tags = [
+        "no_asan",
+        "no_tsan",
+    ],
+    deps = [
+        ":testing",
+        "//talOS/msgs:control_py",
+        "//talOS/schema:test_messages_py",
+    ],
+)
+
 talos_messages(
     name = "test_messages",
     srcs = ["testdata/talos_test_message.fbs"],

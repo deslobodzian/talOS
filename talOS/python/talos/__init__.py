@@ -49,18 +49,21 @@ from talos._abi import TalosError, lib
 from talos._messages import Message, enum_names, message_type
 from talos.devices import (Alliance, AnalogInput, ArmingBlocker,
                            ArmingInputKind, CANcoder, DigitalInput,
-                           DigitalOutput, DriverStation, Encoder, Gyro,
-                           HardwareLink, Joystick, Mode, Motor, OperatorArming,
-                           PwmOutput, Target, TargetLane, _INT64_MAX, _OnNode,
-                           _max_age_ns, allow_untargeted_outputs,
-                           hardware_sample_time_ns, robot_enabled)
+                           DigitalOutput, DriverStation, DynamicActionSpec,
+                           DynamicActions, DynamicCompareOp, DynamicUntilSpec,
+                           Encoder, Gyro, HardwareLink, Joystick, Mode, Motor,
+                           OperatorArming, PwmOutput, Target, TargetLane,
+                           _INT64_MAX, _OnNode, _max_age_ns,
+                           allow_untargeted_outputs, hardware_sample_time_ns,
+                           robot_enabled)
 
 __all__ = [
     "Alliance", "AnalogInput", "ArmingBlocker", "ArmingInputKind",
     "BytePublisher", "CANcoder", "DigitalInput",
-    "DigitalOutput", "DriverStation", "Encoder", "Gyro", "HardwareLink", "Joystick", "Message",
-    "Mode", "Motor", "Node", "OperatorArming", "Publisher", "PwmOutput",
-    "StateMachine",
+    "DigitalOutput", "DriverStation", "DynamicActionSpec", "DynamicActions",
+    "DynamicCompareOp", "DynamicUntilSpec", "Encoder", "Gyro", "HardwareLink",
+    "Joystick", "Message", "Mode", "Motor", "Node", "OperatorArming",
+    "Publisher", "PwmOutput", "StateMachine",
     "Subscription", "TalosError", "Target", "TargetLane", "Wake",
     "allow_untargeted_outputs", "cpp_node",
     "load", "hardware_sample_time_ns", "robot_enabled", "run",

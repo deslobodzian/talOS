@@ -42,6 +42,7 @@ cc_library(
 cc_library(
     name = "node_api",
     srcs = [
+        "dynamic_actions_api.cc",
         "mechanisms_api.cc",
         "node_api.cc",
     ],
@@ -57,6 +58,7 @@ cc_library(
         "//talOS/msgs:control",
         "//talOS/node",
         "//talOS/node:access",
+        "@nlohmann_json//:json",
     ],
     # Every exported symbol must reach the shared objects below, even though
     # nothing in them references them.
@@ -126,6 +128,7 @@ cc_shared_library(
         "//talOS/protocol",
         "//talOS/rtms",
         "//talOS/rtms:process_liveness",
+        "//talOS/schema:field_path",
         "//talOS/schema:schema_hash",
     ],
 )
@@ -158,7 +161,9 @@ cc_test(
     srcs = ["allocation_test.cc"],
     deps = [
         ":node_api_testing",
+        "//talOS/msgs:control",
         "//talOS/node:allocation_probe",
+        "//talOS/schema:descriptor",
         "@googletest//:gtest_main",
     ],
 )

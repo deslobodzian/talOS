@@ -585,6 +585,7 @@ mode generations and policy defaults. API:
 | `talos::TargetLane<M> lane_{node, "wrist", "auto"}`: `send(M{...})` (stamped with this node's mode generation), `release()` | `talos.TargetLane(node, M, "wrist", "auto")`: `send(field=...)` or `send(message)`, `release()` |
 | `talos::OperatorArming arming_{node}`; `talos::TargetLane<M> lane_{node, "climber", "operator", arming_}`: `send()` goes out as a release (and returns false) while `arming_.armed()` is false | `talos.OperatorArming(node)`; `talos.TargetLane(node, M, "climber", "operator", arming=arming)` |
 | `arming_.evaluate(neutral)` (or `arming_.evaluate(neutral, ArmingBlocker{kind, port, index})`) on every reading of the inputs: true when this reading may publish; otherwise a neutral reading arms it at once (a send on that neutral reading is active). `arming_.blocker()` returns the recorded `ArmingBlocker` while disarmed and `{kNone, -1, -1}` once armed or neutral (zero allocation). `disarm()` for producer-specific reasons (a joystick reconnecting) | `arming.evaluate(neutral, blocker=None)`, `arming.armed`, `arming.blocker`, `arming.disarm()` (`talos.ArmingBlocker`, `talos.ArmingInputKind`) |
+| `talos::DynamicActions actions_{node, specs}` (`talOS/devices/dynamic_action.h`, included via `devices.h`): `bound()`, `action_count()`, `lane_count()`, `lane_of(i)`, `find_action(name)`, `find_lane(sub, src)`, `send(i)`, `release_lane(l)`, `release_action(i)`, `release_all()`, `has_until(i)`, `until_fresh(i)`, `until_satisfied(i)` | `talos.DynamicActions(node, specs)` with `DynamicActionSpec` / `DynamicUntilSpec` / `DynamicCompareOp` or dicts; same properties and methods |
 
 A producer that maps operator input (joysticks, a button board) opens its
 lanes with an `OperatorArming`, so a control held through a disable, reboot,
@@ -670,6 +671,37 @@ Republish a lane every period; use `release()` when the producer has no target.
 In tests, `PublishTarget` / `sim.publish_target` stamp the newest Driver Station
 generation; pass `mode_since_us` (C++: the last argument) to model a producer
 that has not seen it.
+
+### Declarative actions across subsystems (`DynamicActions`)
+
+A coordinator or autonomous node can command arbitrary C++ or Python subsystems
+from configuration without compiling against each subsystem's message headers
+using `talos::DynamicActions` (`talOS/devices/dynamic_action.h`, also included
+by `talOS/devices/devices.h`; `talos.DynamicActions` in Python):
+
+- **Empty specs** leave the node off the launcher's Pass-2 graph-reader path
+  (`bound() == false`, no `declared_graph` read).
+- **Non-empty specs** validate every action's syntax immediately in Pass 1
+  (unique non-empty names, valid subsystem/source segments, non-empty `target`,
+  valid slash-separated field paths, finite doubles, valid `until` topic, field
+  and comparator) while reporting `bound() == false` and keeping `find_action`,
+  `find_lane`, `lane_of`, `action_count`, `lane_count` and `has_until` usable.
+- **Pass 2, runtime and `testing::Sim`** (`bound() == true`): resolves every
+  `/<subsystem>/target/<source>` reader's `.bfbs` schema in `DeclaredGraph`,
+  checks `[targets]` policy (`source` in at least one mode, `"auto"` in
+  `autonomous` when `source == "auto"`, and refuses `teleop`-policy lanes
+  without `OperatorArming`, matching REQ-SAFE-14), validates and pre-encodes
+  `defaults` then `target` into a fixed buffer (failing closed if any scalar
+  field of the target struct is left unassigned), opens one `TargetLane` per
+  unique `(subsystem, source)`, and opens one latest-only subscription per
+  unique `until` topic (default `"/<subsystem>/state"`, freshness
+  `[robot] command_timeout_us`).
+- **Per-tick operations** (`send`, `release_lane`, `release_action`,
+  `release_all`, `until_fresh`, `until_satisfied`, `lane_of`) are O(1),
+  `noexcept`, and perform zero heap allocations in `update()`. `until_satisfied`
+  returns `false` whenever the watched topic is absent, stale, or carries a
+  non-finite floating-point reading; ordering comparators (`at_least`,
+  `at_most`) are refused on `bool` and enum fields.
 
 ## BUILD
 

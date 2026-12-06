@@ -68,6 +68,7 @@
 #include <optional>
 #include <string_view>
 
+#include "talOS/devices/dynamic_action.h"
 #include "talOS/devices/target.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/node/node.h"

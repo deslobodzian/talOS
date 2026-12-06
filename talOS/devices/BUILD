@@ -27,8 +27,9 @@ cc_library(
 
 # Robot hardware for talos::Node: Motor, CANcoder, Gyro, digital/analog I/O,
 # encoders and PWM through the bridge, attached as a Node extension, the
-# Driver Station the bridge forwards, and target lanes (Target, TargetLane)
-# resolved by that Driver Station's mode.
+# Driver Station the bridge forwards, target lanes (Target, TargetLane,
+# OperatorArming) resolved by that Driver Station's mode, and declarative
+# reflection-backed actions (DynamicActions).
 # Hardware wire/packet/access deps stay in implementation_deps so their
 # headers are excluded from downstream robot-node compile sandboxes
 # (RULES.md 2).
@@ -36,10 +37,12 @@ cc_library(
     name = "devices",
     srcs = [
         "devices.cc",
+        "dynamic_action.cc",
         "target.cc",
     ],
     hdrs = [
         "devices.h",
+        "dynamic_action.h",
         "target.h",
     ],
     implementation_deps = [
@@ -50,8 +53,13 @@ cc_library(
         "//talOS/hardware:boot_history",
         "//talOS/hardware:bridge_messages",
         "//talOS/hardware:merge",
+        "//talOS/introspection:describe",
         "//talOS/introspection:names",
         "//talOS/node:access",
+        "//talOS/schema:field_path",
+        "//talOS/schema:schema_hash",
+        "//talOS/schema:verify",
+        "@flatbuffers//:runtime_cc",
     ],
     visibility = ["//visibility:public"],
     deps = [
@@ -189,6 +197,25 @@ cc_test(
         "//talOS/hardware",
         "//talOS/node:access",
         "//talOS/node:testing",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "dynamic_action_test",
+    size = "small",
+    srcs = ["dynamic_action_test.cc"],
+    deps = [
+        ":devices",
+        ":testing",
+        "//talOS/driver_station",
+        "//talOS/introspection:describe",
+        "//talOS/introspection:names",
+        "//talOS/msgs:control",
+        "//talOS/node:access",
+        "//talOS/node:allocation_probe",
+        "//talOS/node:testing",
+        "//talOS/schema:test_messages",
         "@googletest//:gtest_main",
     ],
 )

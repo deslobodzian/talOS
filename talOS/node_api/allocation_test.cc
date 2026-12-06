@@ -9,8 +9,10 @@
 #include <cmath>
 #include <cstdint>
 
+#include "control/control_generated.h"
 #include "talOS/node/allocation_probe.h"
 #include "talOS/node_api/node_api.h"
+#include "talOS/schema/descriptor.h"
 
 namespace {
 
@@ -184,6 +186,160 @@ TEST(NodeApiAllocation, OperatorArmingProducerAndConsumerTicksDoNotAllocate) {
 
   EXPECT_EQ(op.errors, 0);
   EXPECT_EQ(roller.errors, 0);
+  talos_sim_hardware_destroy(hw);
+  talos_sim_destroy(sim);
+}
+
+// REQ-RT-06, REQ-CONTRACT-14: C ABI DynamicActions per-tick calls allocate
+// nothing in steady state.
+TEST(NodeApiAllocation, DynamicActionsTicksDoNotAllocate) {
+  if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {
+    GTEST_SKIP() << why;
+  }
+  constexpr const char* kDynamicToml = R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+
+[subsystems.roller.motors.wheel]
+can_id = 1
+
+[subsystems.planner]
+)";
+  struct VelocityRoller {
+    TalosNode* node = nullptr;
+    int64_t target = -1;
+    int64_t state_pub = -1;
+    int32_t errors = 0;
+  };
+  struct DynamicPlanner {
+    TalosNode* node = nullptr;
+    int64_t actions = -1;
+    int32_t phase = 0;
+    int32_t fresh = 0;
+    int32_t satisfied = 0;
+    int32_t errors = 0;
+  };
+
+  auto schema_of = [](auto tag) {
+    using M = decltype(tag);
+    return TalosSchema{
+        talos::Descriptor<M>::kName.data(),
+        talos::Descriptor<M>::kHash,
+        talos::Descriptor<M>::kBfbs.data(),
+        static_cast<uint32_t>(talos::Descriptor<M>::kBfbs.size()),
+    };
+  };
+  const TalosSchema target_schema = schema_of(control::VelocityTarget{});
+  const TalosSchema state_schema = schema_of(control::VelocityState{});
+
+  auto roller_update = [](void* user) -> int32_t {
+    auto& r = *static_cast<VelocityRoller*>(user);
+    control::VelocityTarget tgt{};
+    int32_t src = -1;
+    if (talos_target_get(r.node, r.target, &tgt, &src) == TALOS_ERR) ++r.errors;
+    const control::VelocityState st{50.0, 50.0, 4.0, true, true};
+    if (talos_publisher_send(r.node, r.state_pub, &st, sizeof st) ==
+        TALOS_ERR) {
+      ++r.errors;
+    }
+    return 0;
+  };
+  struct RollerBuildCtx {
+    VelocityRoller* roller;
+    TalosSchema target_schema;
+    TalosSchema state_schema;
+    TalosCallback update;
+  } rctx{nullptr, target_schema, state_schema, roller_update};
+
+  auto planner_update = [](void* user) -> int32_t {
+    auto& p = *static_cast<DynamicPlanner*>(user);
+    p.fresh = talos_dynamic_actions_until_fresh(p.node, p.actions, 0);
+    p.satisfied = talos_dynamic_actions_until_satisfied(p.node, p.actions, 0);
+    if (p.fresh == TALOS_ERR || p.satisfied == TALOS_ERR) ++p.errors;
+    if (p.phase % 3 == 0) {
+      if (talos_dynamic_actions_send(p.node, p.actions, 0) == TALOS_ERR) {
+        ++p.errors;
+      }
+    } else if (p.phase % 3 == 1) {
+      if (talos_dynamic_actions_release_action(p.node, p.actions, 0) ==
+          TALOS_ERR) {
+        ++p.errors;
+      }
+    } else {
+      if (talos_dynamic_actions_release_all(p.node, p.actions) == TALOS_ERR) {
+        ++p.errors;
+      }
+    }
+    ++p.phase;
+    return 0;
+  };
+
+  TalosSim* sim = talos_sim_from_toml(kDynamicToml);
+  ASSERT_NE(sim, nullptr) << talos_last_error();
+  VelocityRoller roller;
+  rctx.roller = &roller;
+  ASSERT_NE(talos_sim_add(
+                sim, "roller",
+                [](TalosNode* node, void* user) -> int32_t {
+                  auto& c = *static_cast<RollerBuildCtx*>(user);
+                  c.roller->node = node;
+                  c.roller->target = talos_target_open(
+                      node, sizeof(control::VelocityTarget),
+                      alignof(control::VelocityTarget), &c.target_schema);
+                  c.roller->state_pub = talos_node_publish(
+                      node, "state", sizeof(control::VelocityState),
+                      &c.state_schema);
+                  if (c.roller->target < 0 || c.roller->state_pub < 0) return 1;
+                  return talos_node_set_update(node, c.update, c.roller);
+                },
+                &rctx),
+            nullptr)
+      << talos_last_error();
+
+  DynamicPlanner planner;
+  struct PlannerBuildCtx {
+    DynamicPlanner* planner;
+    TalosCallback update;
+  } pctx{&planner, planner_update};
+  ASSERT_NE(
+      talos_sim_add(
+          sim, "planner",
+          [](TalosNode* node, void* user) -> int32_t {
+            auto& c = *static_cast<PlannerBuildCtx*>(user);
+            c.planner->node = node;
+            c.planner->actions = talos_dynamic_actions_open(
+                node,
+                R"([{"name":"spin","subsystem":"roller",)"
+                R"("defaults":{"feedforward_v":0.0},)"
+                R"("target":{"velocity_rps":50.0},)"
+                R"("until":{"field":"velocity_rps","op":"at_least","value":45.0}}])");
+            if (c.planner->actions < 0) return 1;
+            return talos_node_set_update(node, c.update, c.planner);
+          },
+          &pctx),
+      nullptr)
+      << talos_last_error();
+
+  TalosSimHardware* hw = talos_sim_hardware_create(sim);
+  ASSERT_NE(hw, nullptr) << talos_last_error();
+  ASSERT_EQ(talos_sim_hardware_enable(hw, 1), TALOS_OK);
+  TalosDriverStationPacket auto_pkt{};
+  auto_pkt.flags = TALOS_DS_ATTACHED | TALOS_DS_ENABLED | TALOS_DS_AUTONOMOUS;
+  ASSERT_EQ(talos_sim_hardware_set_driver_station(hw, &auto_pkt), TALOS_OK);
+
+  ASSERT_EQ(talos_sim_step(sim, 60 * kMs), TALOS_OK) << talos_last_error();
+  ASSERT_EQ(planner.fresh, 1);
+  ASSERT_EQ(planner.satisfied, 1);
+  {
+    AllocationProbe probe;
+    probe.start();
+    const int32_t stepped = talos_sim_step(sim, 100 * kMs);
+    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+    ASSERT_EQ(stepped, TALOS_OK) << talos_last_error();
+  }
+  EXPECT_EQ(roller.errors, 0);
+  EXPECT_EQ(planner.errors, 0);
   talos_sim_hardware_destroy(hw);
   talos_sim_destroy(sim);
 }
