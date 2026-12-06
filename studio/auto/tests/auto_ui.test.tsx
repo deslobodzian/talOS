@@ -41,6 +41,7 @@ import {
 } from '../web/src/path_schema';
 import {
   buildUnifiedDiff,
+  parseRoutineStep,
   patchAutonomousTomlPreservingComments,
   validateAndDiffRoutine,
 } from '../web/src/routine_grammar';
@@ -201,14 +202,62 @@ test('routine grammar validation and comment-preserving autonomous.toml diff', (
 
   const bad = validateAndDiffRoutine(
     'center_two_cycle',
-    ['mpcc nonexistent_path', 'wait 99', 'fly_away now'],
+    [
+      'mpcc nonexistent_path',
+      'wait 99',
+      'wait +1.5',
+      'wait 0',
+      'wait -0',
+      'follow center_cycle split -1',
+      'fly_away now',
+    ],
     undefined,
     project.autonomous_toml_path,
     project.autonomous_toml_text,
     ctx,
   );
   assert.equal(bad.ok, false);
-  assert.equal(bad.errors.length, 3);
+  assert.equal(bad.errors.length, 7);
+
+  // Empty routines, follow ... split <n>, and stop <subsystem>[:<source>] match
+  // C++ RoutineGrammar parity.
+  const emptyRes = validateAndDiffRoutine(
+    'none',
+    [],
+    undefined,
+    project.autonomous_toml_path,
+    project.autonomous_toml_text,
+    ctx,
+  );
+  assert.equal(emptyRes.ok, true);
+
+  const grammarParity = validateAndDiffRoutine(
+    'center_two_cycle',
+    [
+      'start intake_on',
+      'follow center_cycle split 0',
+      'wait 0.4',
+      'do launch_piece',
+      'stop drivetrain:auto',
+    ],
+    {x_m: 1.8, y_m: 4.1, yaw_rad: 0},
+    project.autonomous_toml_path,
+    project.autonomous_toml_text,
+    ctx,
+  );
+  assert.equal(grammarParity.ok, true);
+  assert.deepEqual(parseRoutineStep('follow center_cycle split 0'), {
+    verb: 'follow',
+    arg: 'center_cycle split 0',
+    target: 'center_cycle',
+    split_index: 0,
+  });
+  assert.deepEqual(parseRoutineStep('stop drivetrain:auto'), {
+    verb: 'stop',
+    arg: 'drivetrain:auto',
+    target: 'drivetrain',
+    source: 'auto',
+  });
 
   const updated = validateAndDiffRoutine(
     'center_two_cycle',
@@ -266,6 +315,7 @@ test('HttpAutoClient distinguishes static 404 from unreachable 503 backend', asy
   );
 });
 
+// REQ-SAFE-35
 test('PitTelemetryClient enforces 500 ms freshness threshold and bounded ring buffer', () => {
   const ring = new PoseRingBuffer(4);
   for (let i = 0; i < 7; i++) ring.push(i, i * 2, 0, i * 10);
@@ -321,6 +371,7 @@ test('PitTelemetryClient enforces 500 ms freshness threshold and bounded ring bu
   client.dispose();
 });
 
+// REQ-SAFE-35
 test('SSR renders header trust states, single-item inspector with provenance, and left rail tabs', () => {
   const project = createDemoProject();
   const spec = structuredClone(project.paths[0].spec);
@@ -360,6 +411,35 @@ test('SSR renders header trust states, single-item inspector with provenance, an
   assert.equal(differsRes?.label, 'Config differs from robot');
   assert.equal(differsRes?.tone, 'warn');
   assert.ok(differsRes?.detail.includes('full bundle config_sha256'));
+
+  // Live recomputation: local saves updating localConfigSha256 immediately flip
+  // matches <-> differs regardless of any stale manifest.config_status field.
+  assert.equal(
+    resolveRobotConfigComparison(
+      {
+        ok: true,
+        target: '10.0.0.2:5800',
+        config_sha256: 'a'.repeat(64),
+        config_status: 'matches',
+        fetched_at_ms: 1000,
+      },
+      'c'.repeat(64),
+    )?.status,
+    'differs',
+  );
+  assert.equal(
+    resolveRobotConfigComparison(
+      {
+        ok: true,
+        target: '10.0.0.2:5800',
+        config_sha256: 'a'.repeat(64),
+        config_status: 'differs',
+        fetched_at_ms: 1000,
+      },
+      'a'.repeat(64),
+    )?.status,
+    'matches',
+  );
 
   // Empty robot config_sha256 (//:sim or source launch) or failed fetch MUST be unknown.
   for (const unknownCase of [

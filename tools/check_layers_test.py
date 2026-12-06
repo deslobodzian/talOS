@@ -57,6 +57,8 @@ GRAPH = {
                                       "//talOS/launcher:session_retention",
                                       "//talOS/telemetry:channels"]),
     "//studio/review:studio_review": (None, ["//studio/review:review"]),
+    "//studio/auto:auto_api": (None, ["//talOS/configuration:configuration"]),
+    "//studio/auto:auto_builder": (None, ["//studio/auto:auto_api"]),
     "//talOS/introspection:names": (None, []),
     "//talOS/introspection:registry": (None, ["//talOS/memory:shared_memory",
                                               "//talOS/rtms:process_liveness"]),
@@ -183,6 +185,7 @@ GRAPH = {
 KINDS = {
     "//bench/main_processor/swerve_module:send_target": "cc_binary",
     "//studio/review:studio_review": "cc_binary",
+    "//studio/auto:auto_builder": "cc_binary",
     "//bench/main_processor/swerve_module:node": "talos_node",
     "//bench/main_processor/motor:node": "talos_node",
     "//bench/main_processor/motor:node_test": "cc_test",
@@ -720,6 +723,24 @@ class CheckLayersTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 1, out)
                 if to not in ("//studio/bridge:system",):
                     self.assertIn(f"  {to}\n", out)
+
+    # REQ-SAFE-35
+    def test_studio_auto_cannot_depend_on_rtms_ipc_protocol_or_bridge(self):
+        for frm, to in (
+                ("//studio/auto:auto_api", "//talOS/rtms:rtms"),
+                ("//studio/auto:auto_api", "//talOS/ipc:ipc"),
+                ("//studio/auto:auto_api", "//talOS/protocol:protocol"),
+                ("//studio/auto:auto_api", "//talOS/bridge:node_lib"),
+                ("//studio/auto:auto_builder", "//talOS/rtms:wake"),
+                ("//studio/auto:auto_builder", "//talOS/hardware:hardware"),
+                ("//studio/auto:auto_builder", "//talOS/memory:shared_memory"),
+                ("//studio/auto:auto_builder", "//talOS/node:node"),
+                ("//studio/auto:auto_builder", "//talOS/devices:devices"),
+        ):
+            with self.subTest(frm=frm, to=to):
+                failures, out = run(with_edge(frm, to))
+                self.assertGreaterEqual(failures, 1, out)
+                self.assertIn(f"  {to}\n", out)
 
     # REQ-CONTRACT-16, REQ-SAFE-27, REQ-SAFE-35
     def test_bazel_query_exit_3_fails_closed_on_workspace_errors(self):

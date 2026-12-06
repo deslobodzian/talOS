@@ -927,6 +927,26 @@ def checks(node_packages, robots=()):
         source=Set(("studio/review/...",), rules_only=True,
                    except_testonly=True),
     ))
+    # REQ-SAFE-35: studio/auto is an offline path/routine builder.
+    result.append(Check(
+        "studio/auto has no direct dependency on talOS/rtms, talOS/ipc, "
+        "talOS/protocol or talOS/bridge (REQ-SAFE-35)",
+        "studio/auto/...",
+        REVIEW_FORBIDDEN_DIRECT_DEPS,
+        kind="direct",
+        source=Set(("studio/auto/...",), rules_only=True,
+                   except_testonly=True),
+    ))
+    result.append(Check(
+        "studio/auto has no transitive dependency on RTMS, IPC, UDP "
+        "protocol, hardware UDP endpoint, shared_memory, bridge runtime or "
+        "node/devices (REQ-SAFE-35)",
+        "studio/auto/...",
+        REVIEW_FORBIDDEN_TRANSITIVE_DEPS,
+        kind="path",
+        source=Set(("studio/auto/...",), rules_only=True,
+                   except_testonly=True),
+    ))
     return result
 
 

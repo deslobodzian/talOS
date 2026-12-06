@@ -591,6 +591,26 @@ std::string AllowedOrigin(std::string_view origin) {
                                                          : std::string{};
 }
 
+bool IsJsonContentType(std::string_view content_type) {
+  const std::size_t semi = content_type.find(';');
+  const std::string media =
+      TrimCopy(semi == std::string_view::npos ? content_type
+                                              : content_type.substr(0, semi));
+  if (media.size() != std::string_view("application/json").size()) return false;
+  static constexpr std::string_view kExpected = "application/json";
+  for (std::size_t i = 0; i < kExpected.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(media[i])) != kExpected[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string ExtractManifestTargetQuery(std::string_view query) {
+  const auto target = QueryParam(query, "target");
+  return target ? *target : std::string{};
+}
+
 Response StaticFile(const fs::path& root, std::string_view url) {
   const std::string_view mapped =
       (url == "/" || url == "/auto" || url == "/auto/") ? "/auto.html" : url;
@@ -796,13 +816,16 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
       break;
     }
     if (errno == EINPROGRESS) {
-      const int rem = RemainingMs(deadline);
-      if (rem <= 0) {
-        last_connect_err = "timed out connecting to " + std::string(target);
-        break;
-      }
-      pollfd pfd{candidate.fd, POLLOUT, 0};
-      const int prc = ::poll(&pfd, 1, rem);
+      int prc = 0;
+      do {
+        const int rem = RemainingMs(deadline);
+        if (rem <= 0) {
+          prc = 0;
+          break;
+        }
+        pollfd pfd{candidate.fd, POLLOUT, 0};
+        prc = ::poll(&pfd, 1, rem);
+      } while (prc < 0 && errno == EINTR);
       if (prc > 0) {
         int so_err = 0;
         socklen_t len = sizeof(so_err);
@@ -816,6 +839,8 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
             std::string("connect failed: ") + std::strerror(so_err);
       } else if (prc == 0) {
         last_connect_err = "timed out connecting to " + std::string(target);
+      } else {
+        last_connect_err = std::string("poll error: ") + std::strerror(errno);
       }
     } else {
       last_connect_err = std::string("connect failed: ") + std::strerror(errno);
@@ -833,15 +858,20 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
       "\r\nConnection: close\r\n\r\n";
   std::size_t sent = 0;
   while (sent < request.size()) {
-    const int rem = RemainingMs(deadline);
-    if (rem <= 0) {
-      out.error = "timed out sending request to " + std::string(target);
-      return out;
-    }
-    pollfd pfd{sock.fd, POLLOUT, 0};
-    const int prc = ::poll(&pfd, 1, rem);
+    int prc = 0;
+    do {
+      const int rem = RemainingMs(deadline);
+      if (rem <= 0) {
+        prc = 0;
+        break;
+      }
+      pollfd pfd{sock.fd, POLLOUT, 0};
+      prc = ::poll(&pfd, 1, rem);
+    } while (prc < 0 && errno == EINTR);
     if (prc <= 0) {
-      out.error = "timed out sending request to " + std::string(target);
+      out.error = prc == 0
+                      ? ("timed out sending request to " + std::string(target))
+                      : (std::string("poll error: ") + std::strerror(errno));
       return out;
     }
     const ssize_t n =
@@ -1039,29 +1069,36 @@ void AutoApi::InitDemo() {
 
 void AutoApi::LoadWorkspace() {
   std::error_code ec;
-  robot_dir_ =
-      options_.robot_dir.empty()
-          ? fs::weakly_canonical(options_.config_path.parent_path(), ec)
-          : fs::weakly_canonical(options_.robot_dir, ec);
-  config_path_ = fs::weakly_canonical(
-      DiscoverConfigPath(robot_dir_, options_.config_path), ec);
+  const fs::path abs_explicit_config =
+      options_.config_path.empty()
+          ? fs::path{}
+          : fs::absolute(options_.config_path, ec).lexically_normal();
+  robot_dir_ = options_.robot_dir.empty()
+                   ? abs_explicit_config.parent_path()
+                   : fs::absolute(options_.robot_dir, ec).lexically_normal();
+  config_path_ =
+      fs::absolute(DiscoverConfigPath(robot_dir_, abs_explicit_config), ec)
+          .lexically_normal();
   config_dir_ = config_path_.parent_path();
   trajectories_dir_ = config_dir_ / "trajectories";
 
+  // Keep symlink-preserving lexically_normal() paths matching resolve.cc /
+  // talos_bundle so bundle_builder.py --config-sha256 computes identical
+  // relative paths even when config files are symlinks.
   std::set<fs::path> tracked_files;
   std::map<std::string, fs::path> subsystem_files;
   auto read_cb = [&](const std::string& path) {
-    const fs::path abs = fs::weakly_canonical(path, ec);
-    if (!ec && abs != config_path_) tracked_files.insert(abs);
+    const fs::path norm = fs::absolute(path, ec).lexically_normal();
+    if (!ec && norm != config_path_) tracked_files.insert(norm);
     auto doc = talos::config::detail::ParseTomlFile(path);
     if (auto sub = doc["subsystem"]["name"].value<std::string>()) {
-      subsystem_files.try_emplace(*sub, abs);
+      subsystem_files.try_emplace(*sub, norm);
     }
     return doc;
   };
   auto data_cb = [&](const std::string& path, const std::string& /*label*/) {
-    const fs::path abs = fs::weakly_canonical(path, ec);
-    if (!ec && fs::is_regular_file(abs, ec)) tracked_files.insert(abs);
+    const fs::path norm = fs::absolute(path, ec).lexically_normal();
+    if (!ec && fs::is_regular_file(norm, ec)) tracked_files.insert(norm);
   };
 
   toml::table resolved = talos::config::ResolveRobotConfig(
@@ -1415,7 +1452,18 @@ bool AutoApi::ResolveSafeSaveTarget(std::string_view rel_path,
   }
 
   std::error_code ec;
-  fs::path traj_canon = fs::weakly_canonical(trajectories_dir_, ec);
+  const fs::path config_canon = fs::weakly_canonical(config_dir_, ec);
+  if (ec) {
+    out_error = "cannot resolve configuration directory";
+    return false;
+  }
+  // Refuse a symlink `trajectories` directory itself so it cannot redirect
+  // saves outside config_dir_.
+  if (!PathStaysInsideDir(config_canon, config_canon / "trajectories")) {
+    out_error = "trajectories directory escapes configuration root";
+    return false;
+  }
+  const fs::path traj_canon = fs::weakly_canonical(trajectories_dir_, ec);
   if (ec) {
     out_error = "cannot resolve trajectories directory";
     return false;
@@ -1761,9 +1809,15 @@ Response AutoApi::PostPathSave(std::string_view body) {
                                        ": " + ec.message()}});
   }
 
-  // Re-verify canonical containment after parent directory exists.
-  const fs::path traj_canon = fs::weakly_canonical(trajectories_dir_, ec);
-  if (ec || !PathStaysInsideDir(traj_canon, abs_target)) {
+  // Re-verify canonical containment of both trajectories_dir_ and target
+  // after parent directories exist.
+  std::error_code ec_cfg;
+  std::error_code ec_traj;
+  const fs::path config_canon = fs::weakly_canonical(config_dir_, ec_cfg);
+  const fs::path traj_canon = fs::weakly_canonical(trajectories_dir_, ec_traj);
+  if (ec_cfg || ec_traj ||
+      !PathStaysInsideDir(config_canon, config_canon / "trajectories") ||
+      !PathStaysInsideDir(traj_canon, abs_target)) {
     return JsonResponse(400, {{"ok", false},
                               {"code", "invalid_path"},
                               {"error", "target escapes trajectories/"}});
@@ -1956,9 +2010,12 @@ Response AutoApi::GetRobotManifest(std::string_view query) {
     return JsonResponse(
         400, {{"ok", false}, {"error", "missing 'target' query parameter"}});
   }
-  const std::string& target = *target_opt;
+  const RawManifestFetch fetched = FetchRobotManifestRaw(*target_opt);
+  return FormatRobotManifest(*target_opt, fetched);
+}
 
-  const RawManifestFetch fetched = FetchRobotManifestRaw(target);
+Response AutoApi::FormatRobotManifest(std::string_view target,
+                                      const RawManifestFetch& fetched) const {
   if (!fetched.ok) {
     return JsonResponse(200, {{"ok", false}, {"error", fetched.error}});
   }

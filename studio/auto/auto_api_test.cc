@@ -14,12 +14,14 @@
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -236,6 +238,91 @@ class OneShotTcpServer {
   std::thread thread_;
 };
 
+// Mock TCP server that accepts a single request, signals readiness, and holds
+// the response until Release() is called so tests can verify async handling
+// without relying on sleeps.
+class HoldableTcpServer {
+ public:
+  explicit HoldableTcpServer(std::string raw_response)
+      : response_(std::move(raw_response)) {
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_GE(listen_fd_, 0);
+    int yes = 1;
+    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    EXPECT_EQ(
+        ::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+        0);
+    socklen_t len = sizeof(addr);
+    EXPECT_EQ(
+        ::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len), 0);
+    port_ = ntohs(addr.sin_port);
+    EXPECT_EQ(::listen(listen_fd_, 4), 0);
+    thread_ = std::thread([this]() { Serve(); });
+  }
+
+  ~HoldableTcpServer() {
+    Release();
+    if (listen_fd_ >= 0) {
+      ::shutdown(listen_fd_, SHUT_RDWR);
+      ::close(listen_fd_);
+    }
+    if (thread_.joinable()) thread_.join();
+  }
+
+  void WaitUntilAccepted() {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_.wait(lock, [this]() { return accepted_; });
+  }
+
+  void Release() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      released_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  std::string target() const { return "127.0.0.1:" + std::to_string(port_); }
+
+ private:
+  void Serve() {
+    const int client = ::accept(listen_fd_, nullptr, nullptr);
+    if (client < 0) return;
+    char req_buf[2048];
+    (void)::recv(client, req_buf, sizeof(req_buf), 0);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      accepted_ = true;
+    }
+    cv_.notify_all();
+    {
+      std::unique_lock<std::mutex> lock(mu_);
+      cv_.wait(lock, [this]() { return released_; });
+    }
+    std::size_t off = 0;
+    while (off < response_.size()) {
+      const ssize_t n =
+          ::send(client, response_.data() + off, response_.size() - off, 0);
+      if (n <= 0) break;
+      off += static_cast<std::size_t>(n);
+    }
+    ::close(client);
+  }
+
+  int listen_fd_ = -1;
+  std::uint16_t port_ = 0;
+  std::string response_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool accepted_ = false;
+  bool released_ = false;
+  std::thread thread_;
+};
+
 struct HttpReply {
   int status = 0;
   std::string headers;
@@ -245,7 +332,8 @@ struct HttpReply {
 HttpReply SendHttp(std::uint16_t port, const std::string& method,
                    const std::string& target, const std::string& body = "",
                    const std::string& host_override = "",
-                   const std::string& extra_headers = "") {
+                   const std::string& extra_headers = "",
+                   const std::string& content_type = "application/json") {
   HttpReply reply;
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) return reply;
@@ -263,8 +351,10 @@ HttpReply SendHttp(std::uint16_t port, const std::string& method,
   std::string req = method + " " + target + " HTTP/1.1\r\nHost: " + host +
                     "\r\nConnection: close\r\n" + extra_headers;
   if (!body.empty()) {
-    req += "Content-Type: application/json\r\nContent-Length: " +
-           std::to_string(body.size()) + "\r\n";
+    if (!content_type.empty()) {
+      req += "Content-Type: " + content_type + "\r\n";
+    }
+    req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
   }
   req += "\r\n" + body;
   std::size_t sent = 0;
@@ -290,7 +380,8 @@ HttpReply SendHttp(std::uint16_t port, const std::string& method,
   return reply;
 }
 
-TEST(AutoApiSecurityTest, AllowedHostAndOriginRejectDnsRebinding) {
+// REQ-SAFE-35
+TEST(AutoApiSecurityTest, AllowedHostOriginAndContentTypeGuardLoopback) {
   EXPECT_TRUE(AllowedHost("127.0.0.1:5806", 5806));
   EXPECT_TRUE(AllowedHost("localhost:5806", 5806));
   EXPECT_TRUE(AllowedHost("[::1]:5806", 5806));
@@ -307,6 +398,15 @@ TEST(AutoApiSecurityTest, AllowedHostAndOriginRejectDnsRebinding) {
   EXPECT_TRUE(AllowedOrigin("https://127.0.0.1:5806").empty());
   EXPECT_TRUE(AllowedOrigin("http://evil.example:5806").empty());
   EXPECT_TRUE(AllowedOrigin("*").empty());
+  EXPECT_TRUE(AllowedOrigin("null").empty());
+
+  EXPECT_TRUE(IsJsonContentType("application/json"));
+  EXPECT_TRUE(IsJsonContentType("APPLICATION/JSON; charset=utf-8"));
+  EXPECT_TRUE(IsJsonContentType(" application/json ; charset=utf-8 "));
+  EXPECT_FALSE(IsJsonContentType(""));
+  EXPECT_FALSE(IsJsonContentType("text/plain"));
+  EXPECT_FALSE(IsJsonContentType("application/x-www-form-urlencoded"));
+  EXPECT_FALSE(IsJsonContentType("application/json+extra"));
 }
 
 TEST(AutoApiWorkspaceTest, ProjectEvaluateSaveAndValidateRoundTrip) {
@@ -420,6 +520,32 @@ TEST(AutoApiWorkspaceTest, ProjectEvaluateSaveAndValidateRoundTrip) {
   fs::remove_all(root);
 }
 
+TEST(AutoApiWorkspaceTest, RelativeConfigPathResolvesAndHashesConfig) {
+  const fs::path root = CreateTempWorkspace("relative_cfg");
+  const fs::path orig_cwd = fs::current_path();
+  struct RestoreCwd {
+    fs::path prev;
+    ~RestoreCwd() {
+      std::error_code ec;
+      fs::current_path(prev, ec);
+    }
+  } guard{orig_cwd};
+
+  fs::current_path(root / "main_processor" / "configuration");
+  Options opts;
+  opts.config_path = fs::path("robot.toml");
+  opts.bundle_builder_path = ResolveRunfile("TALOS_BUNDLE_BUILDER");
+  AutoApi api(opts);
+
+  const json proj = json::parse(api.GetProject().body);
+  EXPECT_EQ(proj["mode"], "workspace");
+  EXPECT_FALSE(proj["robot_dir"].get<std::string>().empty());
+  EXPECT_EQ(proj["config_sha256"].get<std::string>().size(), 64u);
+
+  fs::current_path(orig_cwd);
+  fs::remove_all(root);
+}
+
 TEST(AutoApiSaveSafetyTest, RefusesDemoTraversalSymlinkAndPermissionDenied) {
   // Demo mode strictly refuses writes with 403 demo_readonly.
   {
@@ -479,6 +605,19 @@ TEST(AutoApiSaveSafetyTest, RefusesDemoTraversalSymlinkAndPermissionDenied) {
     EXPECT_EQ(r.status, 403) << r.body;
     EXPECT_EQ(json::parse(r.body)["code"], "permission_denied");
     ASSERT_EQ(::chmod(api.trajectories_dir().c_str(), 0755), 0);
+  }
+
+  // Symlinked trajectories/ directory itself pointing outside config_dir_ must
+  // be refused so saves cannot redirect out of configuration root.
+  fs::remove_all(api.trajectories_dir());
+  fs::create_symlink(outside, api.trajectories_dir());
+  {
+    const Response r = api.PostPathSave(json{
+        {"file_path", "trajectories/redirected.path.json"},
+        {"spec", spec}}.dump());
+    EXPECT_EQ(r.status, 400) << r.body;
+    EXPECT_EQ(json::parse(r.body)["code"], "invalid_path");
+    EXPECT_FALSE(fs::exists(outside / "redirected.path.json"));
   }
 
   fs::remove_all(root);
@@ -573,7 +712,8 @@ TEST(AutoApiManifestTest, ThreeStateComparisonRedirectRefusalAndOneMiBCap) {
   fs::remove_all(root);
 }
 
-TEST(AutoBuilderLoopbackBinaryTest, ServesBuiltUiEndpointsAndEnforcesHost) {
+// REQ-SAFE-35
+TEST(AutoBuilderLoopbackBinaryTest, ServesBuiltUiEnforcesCsrfAndAsyncManifest) {
   const fs::path root = CreateTempWorkspace("binary");
   const fs::path bin = ResolveRunfile("TALOS_AUTO_BUILDER");
   ASSERT_FALSE(bin.empty());
@@ -624,17 +764,92 @@ TEST(AutoBuilderLoopbackBinaryTest, ServesBuiltUiEndpointsAndEnforcesHost) {
   EXPECT_EQ(alias.status, 200);
   EXPECT_EQ(alias.body, index.body);
 
-  // DNS-rebinding Host check rejects non-loopback Host.
+  // DNS-rebinding Host check rejects non-loopback Host and duplicate Host.
   const HttpReply bad_host = SendHttp(port, "GET", "/api/project", "",
                                       "evil.example:" + std::to_string(port));
   EXPECT_EQ(bad_host.status, 403);
+
+  const HttpReply dup_host =
+      SendHttp(port, "GET", "/api/project", "", "",
+               "Host: 127.0.0.1:" + std::to_string(port) + "\r\n");
+  EXPECT_EQ(dup_host.status, 400);
+
+  // Cross-origin CSRF checks refuse non-loopback or duplicate Origin on
+  // GET /api/project, POST /api/path/save, and GET /api/robot/manifest.
+  const HttpReply bad_origin_get = SendHttp(port, "GET", "/api/project", "", "",
+                                            "Origin: http://evil.example\r\n");
+  EXPECT_EQ(bad_origin_get.status, 403);
+
+  const HttpReply dup_origin =
+      SendHttp(port, "GET", "/api/project", "", "",
+               "Origin: http://127.0.0.1:5174\r\nOrigin: "
+               "http://127.0.0.1:5174\r\n");
+  EXPECT_EQ(dup_origin.status, 403);
+
+  const HttpReply bad_origin_manifest =
+      SendHttp(port, "GET", "/api/robot/manifest?target=127.0.0.1:1", "", "",
+               "Origin: http://evil.example\r\n");
+  EXPECT_EQ(bad_origin_manifest.status, 403);
 
   // Loopback /api/project + /api/evaluate round-trip over HTTP.
   const HttpReply proj_rep = SendHttp(port, "GET", "/api/project");
   ASSERT_EQ(proj_rep.status, 200);
   const json proj = json::parse(proj_rep.body);
   EXPECT_EQ(proj["mode"], "workspace");
-  EXPECT_EQ(proj["config_sha256"].get<std::string>().size(), 64u);
+  const std::string local_sha = proj["config_sha256"].get<std::string>();
+  EXPECT_EQ(local_sha.size(), 64u);
+
+  const std::string save_payload = json{
+      {"file_path", "trajectories/csrf_probe.path.json"},
+      {"spec",
+       proj["paths"][0]["spec"]}}.dump();
+  const fs::path probe_path = root / "main_processor" / "configuration" /
+                              "trajectories" / "csrf_probe.path.json";
+
+  // Non-loopback Origin on POST /api/path/save -> 403, nothing written.
+  const HttpReply csrf_save =
+      SendHttp(port, "POST", "/api/path/save", save_payload, "",
+               "Origin: https://evil.example\r\n");
+  EXPECT_EQ(csrf_save.status, 403);
+  EXPECT_FALSE(fs::exists(probe_path));
+
+  // Simple-request Content-Type: text/plain on POST -> 415, nothing written.
+  const HttpReply text_save = SendHttp(port, "POST", "/api/path/save",
+                                       save_payload, "", "", "text/plain");
+  EXPECT_EQ(text_save.status, 415);
+  EXPECT_FALSE(fs::exists(probe_path));
+
+  // Loopback Origin + application/json; charset=utf-8 -> 200 + CORS echo.
+  const HttpReply ok_save = SendHttp(
+      port, "POST", "/api/path/save", save_payload, "",
+      "Origin: http://127.0.0.1:5174\r\n", "application/json; charset=utf-8");
+  ASSERT_EQ(ok_save.status, 200) << ok_save.body;
+  EXPECT_NE(ok_save.headers.find(
+                "Access-Control-Allow-Origin: http://127.0.0.1:5174"),
+            std::string::npos);
+  EXPECT_TRUE(fs::exists(probe_path));
+
+  // Re-fetch local config_sha256 after save for manifest comparison below.
+  const json proj_after_save =
+      json::parse(SendHttp(port, "GET", "/api/project").body);
+  const std::string updated_sha =
+      proj_after_save["config_sha256"].get<std::string>();
+  ASSERT_EQ(updated_sha.size(), 64u);
+
+  // Offloaded /api/robot/manifest must not block the uWS event loop while
+  // waiting on a slow/hung target: hold the mock server open and prove
+  // POST /api/evaluate answers 200 before the mock server releases.
+  const std::string manifest_body = json{{"config_sha256", updated_sha}}.dump();
+  HoldableTcpServer hold_srv(
+      "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n"
+      "Content-Length: " +
+      std::to_string(manifest_body.size()) + "\r\n\r\n" + manifest_body);
+  HttpReply manifest_rep;
+  std::thread manifest_client([&]() {
+    manifest_rep = SendHttp(port, "GET",
+                            "/api/robot/manifest?target=" + hold_srv.target());
+  });
+  hold_srv.WaitUntilAccepted();
 
   const HttpReply eval_rep = SendHttp(
       port, "POST", "/api/evaluate",
@@ -643,6 +858,13 @@ TEST(AutoBuilderLoopbackBinaryTest, ServesBuiltUiEndpointsAndEnforcesHost) {
   const json eval = json::parse(eval_rep.body);
   ASSERT_TRUE(eval["ok"].get<bool>());
   EXPECT_EQ(eval["solver_source"], "cpp");
+
+  hold_srv.Release();
+  manifest_client.join();
+  ASSERT_EQ(manifest_rep.status, 200) << manifest_rep.body;
+  const json manifest_json = json::parse(manifest_rep.body);
+  ASSERT_TRUE(manifest_json["ok"].get<bool>()) << manifest_json.dump();
+  EXPECT_EQ(manifest_json["config_status"], "matches");
 
   // Unsupported method returns 405.
   const HttpReply del_rep = SendHttp(port, "DELETE", "/api/project");

@@ -76,6 +76,22 @@ function detectViewerMode(): boolean {
   return window.innerWidth < VIEWER_BREAKPOINT_PX;
 }
 
+function uniqueTrajectoryFilePath(
+  baseStem: string,
+  existing: readonly ProjectPathEntry[],
+): {name: string; filePath: string} {
+  const taken = new Set(existing.map(p => p.file_path));
+  const cleanStem = baseStem.replace(/\.path\.json$/i, '') || 'custom_path';
+  let candidateName = cleanStem;
+  let candidatePath = `trajectories/${candidateName}.path.json`;
+  let suffix = 2;
+  while (taken.has(candidatePath)) {
+    candidateName = `${cleanStem}_${suffix++}`;
+    candidatePath = `trajectories/${candidateName}.path.json`;
+  }
+  return {name: candidateName, filePath: candidatePath};
+}
+
 export const App: React.FC<AppProps> = ({
   apiClient: injectedClient,
   telemetryClient: injectedTelemetry,
@@ -673,8 +689,10 @@ export const App: React.FC<AppProps> = ({
   };
 
   const handleCreatePath = () => {
-    const num = paths.length + 1;
-    const name = `custom_path_${num}`;
+    const {name, filePath} = uniqueTrajectoryFilePath(
+      `custom_path_${paths.length + 1}`,
+      paths,
+    );
     const newSpec: SpatialPathSpec = {
       version: 1,
       name,
@@ -694,7 +712,7 @@ export const App: React.FC<AppProps> = ({
     const nextIdx = paths.length;
     setPaths(prev => [
       ...prev,
-      {name, file_path: `trajectories/${name}.path.json`, sha256: hash, spec: newSpec},
+      {name, file_path: filePath, sha256: hash, spec: newSpec},
     ]);
     // New path starts Unsaved (savedHash = '') until persisted.
     setSavedHashes(prev => [...prev, '']);
@@ -708,15 +726,17 @@ export const App: React.FC<AppProps> = ({
     setImportError(null);
     try {
       const spec = parsePathJson(text);
+      const rawStem = fileName.endsWith('.path.json')
+        ? fileName.slice(0, -'.path.json'.length)
+        : spec.name;
+      const {filePath} = uniqueTrajectoryFilePath(rawStem, paths);
       const hash = pathSpecHash(spec);
       const nextIdx = paths.length;
       setPaths(prev => [
         ...prev,
         {
           name: spec.name,
-          file_path: fileName.endsWith('.path.json')
-            ? `trajectories/${fileName}`
-            : `trajectories/${spec.name}.path.json`,
+          file_path: filePath,
           sha256: hash,
           spec,
         },
@@ -1057,6 +1077,7 @@ export const App: React.FC<AppProps> = ({
         telemetry={telemetry}
         showLiveTrail={showLiveTrail}
         manifestResult={manifestResult}
+        localConfigSha256={project?.config_sha256 ?? ''}
         manifestLoading={manifestLoading}
         onConnect={target => telemetryClient.connect(target)}
         onDisconnect={() => telemetryClient.disconnect()}

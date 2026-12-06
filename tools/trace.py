@@ -54,7 +54,7 @@ and an early `return`.
   `integration`, `e2e`, `perf`, or `soak` when `manual`; non-literal `tags`
   or `srcs`, unwired files, and BUILD syntax errors fail closed as `unknown`).
   GradleRIO `controller_processor/rio/src/test/cpp/*` and Studio node:test
-  (`tsx --test`) `studio/tests/*.test.ts*` map to `fast`. Higher-tier composition tags remain
+  (`tsx --test`) `studio/tests/*.test.ts*` and `studio/auto/tests/*.test.ts*` map to `fast`. Higher-tier composition tags remain
   allowed as additional evidence;
 - a target tagged `quarantine` in a BUILD file without an open TODO.md item
   naming its label (`//pkg:name`), or whose latest date (YYYY-MM-DD) is past
@@ -2267,7 +2267,7 @@ def test_source_lanes(files, read):
                         lanes.setdefault(joined, set()).add(lane)
         elif path.startswith("controller_processor/rio/src/test/cpp/"):
             lanes.setdefault(path, set()).add("fast")
-        elif (path.startswith("studio/tests/") and
+        elif (path.startswith(("studio/tests/", "studio/auto/tests/")) and
               re.search(r"\.test\.tsx?$", path)):
             lanes.setdefault(path, set()).add("fast")
     return lanes

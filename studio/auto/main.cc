@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+#include <atomic>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,8 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
+#include <utility>
 
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "studio/auto/auto_api.h"
@@ -49,6 +52,10 @@ const char* StatusLine(int status) {
       return "405 Method Not Allowed";
     case 413:
       return "413 Content Too Large";
+    case 415:
+      return "415 Unsupported Media Type";
+    case 503:
+      return "503 Service Unavailable";
     default:
       return "500 Internal Server Error";
   }
@@ -98,20 +105,59 @@ std::filesystem::path FromInvocation(std::string_view path) {
   return std::filesystem::path{invoked} / given;
 }
 
-std::string SingleLoopbackOrigin(uWS::HttpRequest* req) {
-  std::string origin;
+struct HeaderCheck {
+  bool ok = false;
+  int error_status = 403;
+  std::string error_body;
+  std::string allowed_origin;
+};
+
+// Enforces single loopback Host (DNS-rebinding guard) and strict loopback
+// Origin when any Origin header is present (CSRF guard across
+// GET/POST/OPTIONS).
+HeaderCheck ValidateRequestHeaders(uWS::HttpRequest* req,
+                                   std::uint16_t bound_port) {
+  HeaderCheck out;
+  std::string_view host;
+  int host_count = 0;
+  std::string_view origin;
   int origin_count = 0;
   for (const auto& [key, value] : *req) {
-    if (key == "origin") {
+    if (key == "host") {
+      ++host_count;
+      host = value;
+    } else if (key == "origin") {
       ++origin_count;
-      if (origin_count == 1) {
-        origin = studio::auto_builder::AllowedOrigin(value);
-      } else {
-        origin.clear();
-      }
+      origin = value;
     }
   }
-  return origin;
+  if (host_count != 1) {
+    out.error_status = 400;
+    out.error_body = "missing or duplicate Host header\n";
+    return out;
+  }
+  if (!studio::auto_builder::AllowedHost(host, bound_port)) {
+    out.error_status = 403;
+    out.error_body =
+        "auto_builder answers only 127.0.0.1, localhost or [::1] with its "
+        "port\n";
+    return out;
+  }
+  if (origin_count > 1) {
+    out.error_status = 403;
+    out.error_body = "duplicate Origin header refused\n";
+    return out;
+  }
+  if (origin_count == 1) {
+    out.allowed_origin = studio::auto_builder::AllowedOrigin(origin);
+    if (out.allowed_origin.empty()) {
+      out.error_status = 403;
+      out.error_body = "cross-origin request refused\n";
+      return out;
+    }
+  }
+  out.ok = true;
+  return out;
 }
 
 void SendResponse(uWS::HttpResponse<false>* res, const std::string& origin,
@@ -193,48 +239,97 @@ int Run(int argc, char** argv) {
 
   studio::auto_builder::AutoApi api{std::move(opts)};
   std::uint16_t bound_port = 0;
+  auto in_flight_manifests = std::make_shared<std::atomic<int>>(0);
 
   uWS::App app;
 
   app.get("/*", [&](auto* res, auto* req) {
-    const std::string origin = SingleLoopbackOrigin(req);
-    if (!studio::auto_builder::AllowedHost(req->getHeader("host"),
-                                           bound_port)) {
-      SendResponse(res, origin,
-                   {403, "text/plain; charset=utf-8",
-                    "auto_builder answers only 127.0.0.1, localhost or [::1] "
-                    "with its port\n"});
+    const HeaderCheck check = ValidateRequestHeaders(req, bound_port);
+    if (!check.ok) {
+      SendResponse(
+          res, "",
+          {check.error_status, "text/plain; charset=utf-8", check.error_body});
       return;
     }
     const std::string_view url = req->getUrl();
+    if (url == "/api/robot/manifest") {
+      std::string target =
+          studio::auto_builder::ExtractManifestTargetQuery(req->getQuery());
+      if (target.empty()) {
+        SendResponse(res, check.allowed_origin,
+                     {400, "application/json; charset=utf-8",
+                      "{\"ok\":false,\"error\":\"missing 'target' query "
+                      "parameter\"}"});
+        return;
+      }
+      const int prev =
+          in_flight_manifests->fetch_add(1, std::memory_order_acq_rel);
+      if (prev >= studio::auto_builder::kMaxInFlightManifests) {
+        in_flight_manifests->fetch_sub(1, std::memory_order_acq_rel);
+        SendResponse(res, check.allowed_origin,
+                     {503, "application/json; charset=utf-8",
+                      "{\"ok\":false,\"error\":\"too many concurrent manifest "
+                      "requests\"}"});
+        return;
+      }
+
+      // Offload blocking POSIX DNS/TCP fetch off the uWS event loop so hung
+      // targets never stall /api/evaluate or /api/path/save.
+      auto aborted = std::make_shared<std::atomic<bool>>(false);
+      res->onAborted(
+          [aborted]() { aborted->store(true, std::memory_order_relaxed); });
+      uWS::Loop* loop = uWS::Loop::get();
+      std::string origin = check.allowed_origin;
+      std::thread([res, aborted, loop, &api, in_flight_manifests,
+                   origin = std::move(origin),
+                   target = std::move(target)]() mutable {
+        studio::auto_builder::RawManifestFetch fetched =
+            studio::auto_builder::FetchRobotManifestRaw(target);
+        loop->defer([res, aborted, &api, in_flight_manifests,
+                     origin = std::move(origin), target = std::move(target),
+                     fetched = std::move(fetched)]() {
+          in_flight_manifests->fetch_sub(1, std::memory_order_acq_rel);
+          if (aborted->load(std::memory_order_relaxed)) return;
+          SendResponse(res, origin, api.FormatRobotManifest(target, fetched));
+        });
+      }).detach();
+      return;
+    }
     if (url.starts_with("/api/")) {
-      SendResponse(res, origin,
+      SendResponse(res, check.allowed_origin,
                    api.HandleRequest("GET", url, req->getQuery(), ""));
     } else {
-      SendResponse(res, origin, studio::auto_builder::StaticFile(webroot, url));
+      SendResponse(res, check.allowed_origin,
+                   studio::auto_builder::StaticFile(webroot, url));
     }
   });
 
   app.post("/*", [&](auto* res, auto* req) {
-    const std::string origin = SingleLoopbackOrigin(req);
-    const std::string host(req->getHeader("host"));
-    const std::string url(req->getUrl());
-    const std::string query(req->getQuery());
-
-    if (!studio::auto_builder::AllowedHost(host, bound_port)) {
-      SendResponse(res, origin,
-                   {403, "text/plain; charset=utf-8",
-                    "auto_builder answers only 127.0.0.1, localhost or [::1] "
-                    "with its port\n"});
+    const HeaderCheck check = ValidateRequestHeaders(req, bound_port);
+    if (!check.ok) {
+      SendResponse(
+          res, "",
+          {check.error_status, "text/plain; charset=utf-8", check.error_body});
       return;
     }
+    const std::string url(req->getUrl());
+    const std::string query(req->getQuery());
     if (!url.starts_with("/api/")) {
-      SendResponse(res, origin,
+      SendResponse(res, check.allowed_origin,
                    {405, "text/plain; charset=utf-8", "method not allowed\n"},
                    /*allow_methods_header=*/true);
       return;
     }
+    if (!studio::auto_builder::IsJsonContentType(
+            req->getHeader("content-type"))) {
+      SendResponse(res, check.allowed_origin,
+                   {415, "application/json; charset=utf-8",
+                    "{\"ok\":false,\"error\":\"Content-Type must be "
+                    "application/json\"}"});
+      return;
+    }
 
+    const std::string origin = check.allowed_origin;
     auto state = std::make_shared<std::pair<std::string, bool>>("", false);
     res->onAborted([state]() { state->second = true; });
     res->onData([res, &api, origin, url, query, state](std::string_view chunk,
@@ -258,27 +353,28 @@ int Run(int argc, char** argv) {
   });
 
   app.options("/*", [&](auto* res, auto* req) {
-    const std::string origin = SingleLoopbackOrigin(req);
-    if (!studio::auto_builder::AllowedHost(req->getHeader("host"),
-                                           bound_port)) {
-      SendResponse(res, origin,
-                   {403, "text/plain; charset=utf-8", "forbidden host\n"});
+    const HeaderCheck check = ValidateRequestHeaders(req, bound_port);
+    if (!check.ok) {
+      SendResponse(
+          res, "",
+          {check.error_status, "text/plain; charset=utf-8", check.error_body});
       return;
     }
-    SendResponse(res, origin, {204, "text/plain; charset=utf-8", ""},
+    SendResponse(res, check.allowed_origin,
+                 {204, "text/plain; charset=utf-8", ""},
                  /*allow_methods_header=*/true);
   });
 
   app.any("/*", nullptr);
   app.any("/*", [&](auto* res, auto* req) {
-    const std::string origin = SingleLoopbackOrigin(req);
-    if (!studio::auto_builder::AllowedHost(req->getHeader("host"),
-                                           bound_port)) {
-      SendResponse(res, origin,
-                   {403, "text/plain; charset=utf-8", "forbidden host\n"});
+    const HeaderCheck check = ValidateRequestHeaders(req, bound_port);
+    if (!check.ok) {
+      SendResponse(
+          res, "",
+          {check.error_status, "text/plain; charset=utf-8", check.error_body});
       return;
     }
-    SendResponse(res, origin,
+    SendResponse(res, check.allowed_origin,
                  {405, "text/plain; charset=utf-8", "method not allowed\n"},
                  /*allow_methods_header=*/true);
   });

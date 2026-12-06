@@ -192,6 +192,7 @@ export interface PitOverlayDialogProps {
   telemetry: TelemetryConnectionState;
   showLiveTrail: boolean;
   manifestResult: RobotManifestResponse | null;
+  localConfigSha256: string;
   manifestLoading: boolean;
   onConnect: (target: string) => void;
   onDisconnect: () => void;
@@ -206,6 +207,7 @@ export const PitOverlayDialog: React.FC<PitOverlayDialogProps> = ({
   telemetry,
   showLiveTrail,
   manifestResult,
+  localConfigSha256,
   manifestLoading,
   onConnect,
   onDisconnect,
@@ -318,35 +320,45 @@ export const PitOverlayDialog: React.FC<PitOverlayDialogProps> = ({
         )}
 
         {manifestResult &&
-          (manifestResult.ok ? (
+          (manifestResult.ok ? (() => {
+            const rSha = (manifestResult.config_sha256 ?? '').trim();
+            const lSha = localConfigSha256.trim();
+            const liveStatus =
+              rSha && lSha
+                ? rSha === lSha
+                  ? 'matches'
+                  : 'differs'
+                : 'unknown';
+            return (
             <div className="notice-box" data-testid="manifest-summary">
               <dl className="kv-list">
                 <dt>Target</dt>
                 <dd>{manifestResult.target}</dd>
                 <dt>Config status</dt>
                 <dd>
-                  {manifestResult.config_status === 'matches'
+                  {liveStatus === 'matches'
                     ? 'Config matches robot'
-                    : manifestResult.config_status === 'differs'
+                    : liveStatus === 'differs'
                       ? 'Config differs from robot (full bundle config_sha256)'
                       : 'Config hash unknown'}
                 </dd>
                 <dt>Robot config SHA</dt>
                 <dd>
-                  {manifestResult.config_sha256
-                    ? manifestResult.config_sha256.slice(0, 16)
+                  {rSha
+                    ? rSha.slice(0, 16)
                     : '(empty — source or //:sim launch)'}
                 </dd>
                 <dt>Subsystems</dt>
                 <dd>{manifestResult.declared_subsystems?.join(', ') ?? '—'}</dd>
               </dl>
-              {manifestResult.reason && (
+              {manifestResult.reason && liveStatus !== 'matches' && (
                 <p style={{margin: '8px 0 0 0', fontSize: 12}}>
                   {manifestResult.reason}
                 </p>
               )}
             </div>
-          ) : (
+            );
+          })() : (
             <div className="notice-box" data-tone="error" role="alert">
               Manifest check failed (Config hash unknown): {manifestResult.error}
             </div>

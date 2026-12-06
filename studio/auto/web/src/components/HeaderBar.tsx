@@ -58,7 +58,7 @@ export function resolveRobotConfigComparison(
   }
   const robotSha = (manifest.config_sha256 ?? '').trim();
   const localSha = (localConfigSha256 ?? '').trim();
-  if (manifest.config_status === 'unknown' || !robotSha || !localSha) {
+  if (!robotSha || !localSha) {
     return {
       status: 'unknown',
       label: 'Config hash unknown',
@@ -68,7 +68,7 @@ export function resolveRobotConfigComparison(
         'Robot or workspace config_sha256 is empty (e.g. //:sim or source launch); full bundle comparison is unavailable.',
     };
   }
-  if (manifest.config_status === 'matches' && robotSha === localSha) {
+  if (robotSha === localSha) {
     return {
       status: 'matches',
       label: 'Config matches robot',

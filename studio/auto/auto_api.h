@@ -48,6 +48,18 @@ inline constexpr std::size_t kMaxManifestResponseBytes = std::size_t{1} << 20;
 // Timeout for GET /manifest.json over POSIX sockets (1.5 s).
 inline constexpr int kManifestTimeoutMs = 1500;
 
+// Maximum concurrent outbound `/api/robot/manifest` fetches allowed before
+// shedding load with HTTP 503.
+inline constexpr int kMaxInFlightManifests = 4;
+
+// Whether `content_type` has media type `application/json` (ignoring optional
+// `; charset=...` parameters and ASCII case).
+bool IsJsonContentType(std::string_view content_type);
+
+// Extracts the decoded `target` query parameter from `query`, or empty string
+// if absent.
+std::string ExtractManifestTargetQuery(std::string_view query);
+
 // Whether `host` (a request's Host header) names this loopback server:
 // 127.0.0.1, localhost, or [::1] with `port` (or bare name on port 80).
 bool AllowedHost(std::string_view host, std::uint16_t port);
@@ -108,6 +120,11 @@ class AutoApi {
   Response PostPathSave(std::string_view body);
   Response PostRoutineValidate(std::string_view body);
   Response GetRobotManifest(std::string_view query);
+  // Formats a pre-fetched raw `/manifest.json` result against the workspace's
+  // current `config_sha256` (called on the event loop thread after async
+  // fetch).
+  Response FormatRobotManifest(std::string_view target,
+                               const RawManifestFetch& fetched) const;
 
  private:
   struct LoadedPath {

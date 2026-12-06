@@ -1,14 +1,14 @@
 // `autonomous.toml` routine step grammar validator, TOML snippet generator,
 // and comment-preserving unified diff builder.
 //
-// Supported step verbs (locked with talOS RoutineGrammar):
+// Supported step verbs (locked with C++ talOS RoutineGrammar):
 //   mpcc <path_name>
-//   follow <path_name>
+//   follow <traj_name> [split <index>]
 //   drive_to <pose_name>
 //   wait <seconds>
 //   do <action_name>
 //   start <action_name>
-//   stop <action_name>
+//   stop <subsystem>[:<source>]
 
 import type {
   Pose2D,
@@ -31,18 +31,44 @@ export type RoutineVerb = (typeof ROUTINE_VERBS)[number];
 export interface ParsedRoutineStep {
   verb: RoutineVerb;
   arg: string;
+  target: string;
+  split_index?: number;
+  source?: string;
 }
 
-const IDENT_RE = /^[a-z][a-z0-9_]*$/;
+const IDENT_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+const STRICT_POS_NUM_RE = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 export function parseRoutineStep(raw: string): ParsedRoutineStep | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const parts = trimmed.split(/\s+/);
-  if (parts.length !== 2) return null;
-  const [verb, arg] = parts;
+  const verb = parts[0];
   if (!(ROUTINE_VERBS as readonly string[]).includes(verb)) return null;
-  return {verb: verb as RoutineVerb, arg};
+  const rest = parts.slice(1).join(' ');
+
+  if (verb === 'follow' && parts.length === 4 && parts[2] === 'split') {
+    if (!/^\d+$/.test(parts[3])) return null;
+    return {
+      verb: 'follow',
+      arg: rest,
+      target: parts[1],
+      split_index: Number(parts[3]),
+    };
+  }
+  if (parts.length !== 2) return null;
+  if (verb === 'stop') {
+    const colon = parts[1].indexOf(':');
+    if (colon >= 0) {
+      return {
+        verb: 'stop',
+        arg: rest,
+        target: parts[1].slice(0, colon),
+        source: parts[1].slice(colon + 1),
+      };
+    }
+  }
+  return {verb: verb as RoutineVerb, arg: rest, target: parts[1]};
 }
 
 export interface RoutineValidationContext {
@@ -56,10 +82,6 @@ export function validateRoutineSteps(
   ctx: RoutineValidationContext,
 ): RoutineStepError[] {
   const errors: RoutineStepError[] = [];
-  if (steps.length === 0) {
-    errors.push({step_index: -1, message: 'Routine must contain at least one step'});
-    return errors;
-  }
 
   steps.forEach((raw, index) => {
     const trimmed = raw.trim();
@@ -68,14 +90,7 @@ export function validateRoutineSteps(
       return;
     }
     const parts = trimmed.split(/\s+/);
-    if (parts.length !== 2) {
-      errors.push({
-        step_index: index,
-        message: `Expected "<verb> <arg>" (verbs: ${ROUTINE_VERBS.join(', ')})`,
-      });
-      return;
-    }
-    const [verb, arg] = parts;
+    const verb = parts[0];
     if (!(ROUTINE_VERBS as readonly string[]).includes(verb)) {
       errors.push({
         step_index: index,
@@ -83,35 +98,104 @@ export function validateRoutineSteps(
       });
       return;
     }
-    if (verb === 'wait') {
-      const secs = Number(arg);
-      if (!Number.isFinite(secs) || secs <= 0 || secs > 15) {
+
+    if (verb === 'follow' && parts.length === 4) {
+      if (parts[2] !== 'split' || !/^\d+$/.test(parts[3])) {
         errors.push({
           step_index: index,
-          message: `wait duration "${arg}" must be a number in (0, 15] s`,
+          message: 'Expected "follow <traj> [split <non-negative index>]"',
+        });
+        return;
+      }
+      if (!IDENT_RE.test(parts[1])) {
+        errors.push({
+          step_index: index,
+          message: `Invalid trajectory identifier "${parts[1]}"`,
+        });
+        return;
+      }
+      if (ctx.knownPaths.size > 0 && !ctx.knownPaths.has(parts[1])) {
+        errors.push({
+          step_index: index,
+          message: `Unknown path "${parts[1]}" (available: ${Array.from(ctx.knownPaths).join(', ')})`,
         });
       }
       return;
     }
-    if (!IDENT_RE.test(arg)) {
+
+    if (parts.length !== 2) {
       errors.push({
         step_index: index,
-        message: `Identifier "${arg}" must be snake_case starting with a letter`,
+        message: `Expected "<verb> <arg>" (verbs: ${ROUTINE_VERBS.join(', ')})`,
       });
       return;
     }
-    if ((verb === 'mpcc' || verb === 'follow') && ctx.knownPaths.size > 0 && !ctx.knownPaths.has(arg)) {
+
+    const arg = parts[1];
+    if (verb === 'wait') {
+      // Strictly reject leading '+', '-', zero, non-finite, or > 15 s (matches C++ RoutineGrammar).
+      const secs = Number(arg);
+      if (
+        !STRICT_POS_NUM_RE.test(arg) ||
+        !Number.isFinite(secs) ||
+        secs <= 0 ||
+        secs > 15
+      ) {
+        errors.push({
+          step_index: index,
+          message: `wait duration "${arg}" must be a positive unsigned number in (0, 15] s`,
+        });
+      }
+      return;
+    }
+
+    if (verb === 'stop') {
+      const colon = arg.indexOf(':');
+      if (colon >= 0) {
+        const subsys = arg.slice(0, colon);
+        const source = arg.slice(colon + 1);
+        if (!IDENT_RE.test(subsys) || !IDENT_RE.test(source)) {
+          errors.push({
+            step_index: index,
+            message: `Invalid stop target "${arg}" (expected "<subsystem>[:<source>]")`,
+          });
+        }
+      } else if (!IDENT_RE.test(arg)) {
+        errors.push({
+          step_index: index,
+          message: `Invalid stop subsystem "${arg}"`,
+        });
+      }
+      return;
+    }
+
+    if (!IDENT_RE.test(arg)) {
+      errors.push({
+        step_index: index,
+        message: `Invalid identifier "${arg}"`,
+      });
+      return;
+    }
+    if (
+      (verb === 'mpcc' || verb === 'follow') &&
+      ctx.knownPaths.size > 0 &&
+      !ctx.knownPaths.has(arg)
+    ) {
       errors.push({
         step_index: index,
         message: `Unknown path "${arg}" (available: ${Array.from(ctx.knownPaths).join(', ')})`,
       });
-    } else if (verb === 'drive_to' && ctx.knownPoses.size > 0 && !ctx.knownPoses.has(arg)) {
+    } else if (
+      verb === 'drive_to' &&
+      ctx.knownPoses.size > 0 &&
+      !ctx.knownPoses.has(arg)
+    ) {
       errors.push({
         step_index: index,
         message: `Unknown pose "${arg}" (available: ${Array.from(ctx.knownPoses).join(', ')})`,
       });
     } else if (
-      (verb === 'do' || verb === 'start' || verb === 'stop') &&
+      (verb === 'do' || verb === 'start') &&
       ctx.knownActions.size > 0 &&
       !ctx.knownActions.has(arg)
     ) {
