@@ -1018,6 +1018,20 @@ py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
+# scripts/setup-gcp-wif.sh against a stubbed gcloud: a rerun that would drop
+# a repository the live provider admits is refused unless given --narrow.
+py_test(
+    name = "setup_gcp_wif_test",
+    size = "small",
+    srcs = ["setup_gcp_wif_test.py"],
+    data = [
+        "//:scripts/gcp-cicd.env.sh",
+        "//:scripts/setup-gcp-wif.sh",
+    ],
+    legacy_create_init = False,
+    deps = ["@rules_python//python/runfiles"],
+)
+
 # Shell scripts in tools/ and sim.sh must install terminating-signal traps
 # (INT, TERM, HUP, QUIT) before EXIT so bash does not record its terminating
 # handler as the signal's original disposition in forked copies.

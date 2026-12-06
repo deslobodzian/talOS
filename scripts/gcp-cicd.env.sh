@@ -61,7 +61,7 @@ if [ "${GCP_ENV_NO_CLI:-0}" != 1 ]; then
   for arg in "$@"; do
     case "$arg" in
       --apply) APPLY=1 ;;
-      *) echo "usage: $0 [--apply]" >&2; exit 2 ;;
+      *) echo "usage: $0 ${GCP_ENV_USAGE:-[--apply]}" >&2; exit 2 ;;
     esac
   done
 

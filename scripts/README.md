@@ -17,7 +17,7 @@ and can be overridden from the environment.
 |---|---|---|---|
 | 1 | `setup-gcp-cicd.sh` | APIs, the `talos-ci` network with Cloud NAT, firewall rules, the cache bucket (objects deleted 14 days after upload), the Artifact Registry Docker repository, two VM service accounts | Cloud NAT, storage |
 | 2 | `create-bazel-cache-vm.sh` | the persistent `e2-medium` Container-Optimized OS VM running `bazel-remote` (`cache-vm-cloud-init.yaml`) | the VM and its disk, until deleted |
-| 3 | `setup-gcp-wif.sh` | the Workload Identity pool and provider for `GITHUB_REPO` (`deslobodzian/talOS`) and any repositories passed in `GITHUB_EXTRA_REPOS` (empty by default), and the `github-ci` service account | no |
+| 3 | `setup-gcp-wif.sh` | the Workload Identity pool and provider for `GITHUB_REPO` (`deslobodzian/talOS`) and any repositories passed in `GITHUB_EXTRA_REPOS` (empty by default; a rerun replaces the list, see [Access](#access)), and the `github-ci` service account | no |
 | 4 | `build-ci-image.sh` | the pre-baked Ubuntu 24.04 image in family `talos-ci-linux` (Bazelisk + Bazel, buildifier, clang-format-18, clang-tidy-18, Google Chrome, Node 22 + pnpm, JDK 17, pre-warmed GradleRIO RoboRIO toolchain, sysctls) | image storage (~50¢/mo) |
 
 Runtime orchestration lives in `scripts/gcp-spot-run.sh` (invoked by
@@ -60,9 +60,19 @@ while lightweight and GradleRIO jobs (`changes`, `lint`, `buildifier`,
   (empty by default; pass space-separated `owner/repo` entries via the
   environment when running `setup-gcp-wif.sh`, e.g.
   `GITHUB_EXTRA_REPOS="owner/robot-repo"`), and rejects `pull_request_target`
-  events at the provider boundary. External fork pull requests never authenticate to GCP and
-  fall back to GitHub's hosted `ubuntu-latest` runners; only pushes to `main`
-  (and manual `Cloud Build` runs) upload new entries to `bazel-remote`.
+  events at the provider boundary. Each `setup-gcp-wif.sh --apply` run sets
+  the provider to exactly the repositories given on that run. A rerun that
+  would drop a repository the provider admits, or replace a condition the
+  script did not write, is refused unless it is given `--narrow`. Dropping
+  repositories from a condition the script wrote also removes each one's
+  `roles/iam.workloadIdentityUser` binding on the `github-ci` service account;
+  replacing a condition it did not write leaves that account's bindings as
+  they are. A provider `gcloud` cannot read, for any reason but its absence,
+  stops the run before anything changes. To add a repository, pass every
+  repository already admitted plus the new one in `GITHUB_EXTRA_REPOS`.
+- External fork pull requests never authenticate to GCP and fall back to
+  GitHub's hosted `ubuntu-latest` runners; only pushes to `main` (and manual
+  `Cloud Build` runs) upload new entries to `bazel-remote`.
 
 ## Using the cache
 
