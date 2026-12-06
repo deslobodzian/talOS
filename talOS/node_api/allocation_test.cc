@@ -254,22 +254,49 @@ can_id = 1
 
   auto planner_update = [](void* user) -> int32_t {
     auto& p = *static_cast<DynamicPlanner*>(user);
+    if (talos_dynamic_actions_bound(p.node, p.actions) != 1) ++p.errors;
+    if (talos_dynamic_actions_action_count(p.node, p.actions) != 1) ++p.errors;
+    if (talos_dynamic_actions_lane_count(p.node, p.actions) != 1) ++p.errors;
+    if (talos_dynamic_actions_lane_of(p.node, p.actions, 0) != 0) ++p.errors;
+    int64_t found_action = -1;
+    if (talos_dynamic_actions_find_action(p.node, p.actions, "spin",
+                                          &found_action) != 1 ||
+        found_action != 0) {
+      ++p.errors;
+    }
+    int64_t found_lane = -1;
+    if (talos_dynamic_actions_find_lane(p.node, p.actions, "roller", "auto",
+                                        &found_lane) != 1 ||
+        found_lane != 0) {
+      ++p.errors;
+    }
+    if (talos_dynamic_actions_has_until(p.node, p.actions, 0) != 1) ++p.errors;
     p.fresh = talos_dynamic_actions_until_fresh(p.node, p.actions, 0);
     p.satisfied = talos_dynamic_actions_until_satisfied(p.node, p.actions, 0);
     if (p.fresh == TALOS_ERR || p.satisfied == TALOS_ERR) ++p.errors;
-    if (p.phase % 3 == 0) {
-      if (talos_dynamic_actions_send(p.node, p.actions, 0) == TALOS_ERR) {
-        ++p.errors;
-      }
-    } else if (p.phase % 3 == 1) {
-      if (talos_dynamic_actions_release_action(p.node, p.actions, 0) ==
-          TALOS_ERR) {
-        ++p.errors;
-      }
-    } else {
-      if (talos_dynamic_actions_release_all(p.node, p.actions) == TALOS_ERR) {
-        ++p.errors;
-      }
+    switch (p.phase % 4) {
+      case 0:
+        if (talos_dynamic_actions_send(p.node, p.actions, 0) == TALOS_ERR) {
+          ++p.errors;
+        }
+        break;
+      case 1:
+        if (talos_dynamic_actions_release_lane(p.node, p.actions, 0) ==
+            TALOS_ERR) {
+          ++p.errors;
+        }
+        break;
+      case 2:
+        if (talos_dynamic_actions_release_action(p.node, p.actions, 0) ==
+            TALOS_ERR) {
+          ++p.errors;
+        }
+        break;
+      default:
+        if (talos_dynamic_actions_release_all(p.node, p.actions) == TALOS_ERR) {
+          ++p.errors;
+        }
+        break;
     }
     ++p.phase;
     return 0;
@@ -331,6 +358,7 @@ can_id = 1
   ASSERT_EQ(talos_sim_step(sim, 60 * kMs), TALOS_OK) << talos_last_error();
   ASSERT_EQ(planner.fresh, 1);
   ASSERT_EQ(planner.satisfied, 1);
+  planner.phase = 0;
   {
     AllocationProbe probe;
     probe.start();
@@ -338,6 +366,7 @@ can_id = 1
     EXPECT_EQ(probe.stop(), 0u) << probe.sites();
     ASSERT_EQ(stepped, TALOS_OK) << talos_last_error();
   }
+  EXPECT_GE(planner.phase, 6);
   EXPECT_EQ(roller.errors, 0);
   EXPECT_EQ(planner.errors, 0);
   talos_sim_hardware_destroy(hw);

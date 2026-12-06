@@ -637,6 +637,16 @@ bool NodeAccess::reads_graph(const Node& node) {
   return node.impl_->reads_graph;
 }
 
+void NodeAccess::check_open(const Node& node, const char* what) {
+  node.impl_->CheckOpen(what);
+}
+
+std::size_t NodeAccess::endpoint_count(const Node& node) {
+  const Node::Impl& impl = *node.impl_;
+  return impl.publishers.size() + impl.subscriptions.size() +
+         impl.byte_publishers.size();
+}
+
 const std::vector<introspect::ParamRead>& NodeAccess::params_read(
     const Node& node) {
   return node.impl_->params_read;

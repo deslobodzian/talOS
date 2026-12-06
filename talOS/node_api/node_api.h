@@ -453,6 +453,9 @@ enum {  // talos::DynamicCompareOp
 // Opens a DynamicActions set on `node` from a JSON array of action specs:
 // [{"name", "subsystem", "source"?, "target": {...}, "defaults"?: {...},
 //   "until"?: {"topic"?, "field", "op"?, "value"}}].
+// Duplicate keys in any JSON object are refused. Validation errors before
+// endpoint registration leave the node usable; a failure after registration
+// has already added endpoints fails the node's start, naming DynamicActions.
 // Returns its handle index (>= 0), or -1 on error (with talos_last_error()).
 int64_t talos_dynamic_actions_open(TalosNode* node, const char* specs_json);
 // 1 once bound against a non-null DeclaredGraph, 0 in Pass 1 or empty,

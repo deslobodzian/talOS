@@ -8,6 +8,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -75,8 +76,7 @@ DynamicFieldValue ParseFieldValue(const nlohmann::json& value,
     const auto u = value.get<std::uint64_t>();
     if (u >
         static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-      throw std::invalid_argument(std::string{where} +
-                                  ": integer exceeds signed 64-bit range");
+      return DynamicFieldValue{u};
     }
     return DynamicFieldValue{static_cast<std::int64_t>(u)};
   }
@@ -173,9 +173,64 @@ DynamicUntilSpec ParseUntilSpec(const nlohmann::json& obj,
   return out;
 }
 
+class DuplicateKeyChecker final : public nlohmann::json_sax<nlohmann::json> {
+ public:
+  bool null() override { return true; }
+  bool boolean(bool /*val*/) override { return true; }
+  bool number_integer(number_integer_t /*val*/) override { return true; }
+  bool number_unsigned(number_unsigned_t /*val*/) override { return true; }
+  bool number_float(number_float_t /*val*/, const string_t& /*s*/) override {
+    return true;
+  }
+  bool string(string_t& /*val*/) override { return true; }
+  bool binary(binary_t& /*val*/) override { return true; }
+  bool start_object(std::size_t /*elements*/) override {
+    seen_keys_.emplace_back();
+    return true;
+  }
+  bool key(string_t& val) override {
+    if (!seen_keys_.empty() && !seen_keys_.back().insert(val).second) {
+      duplicate_key_ = val;
+      return false;
+    }
+    return true;
+  }
+  bool end_object() override {
+    if (!seen_keys_.empty()) seen_keys_.pop_back();
+    return true;
+  }
+  bool start_array(std::size_t /*elements*/) override { return true; }
+  bool end_array() override { return true; }
+  bool parse_error(std::size_t /*position*/, const std::string& /*last_token*/,
+                   const nlohmann::json::exception& ex) override {
+    parse_error_ = ex.what();
+    return false;
+  }
+
+  const std::optional<std::string>& duplicate_key() const {
+    return duplicate_key_;
+  }
+  const std::string& parse_error() const { return parse_error_; }
+
+ private:
+  std::vector<std::set<std::string>> seen_keys_;
+  std::optional<std::string> duplicate_key_;
+  std::string parse_error_;
+};
+
 std::vector<DynamicActionSpec> ParseSpecsJson(const char* specs_json) {
-  const nlohmann::json root =
-      nlohmann::json::parse(NonNull(specs_json, "specs_json"));
+  const std::string_view input{NonNull(specs_json, "specs_json")};
+  DuplicateKeyChecker checker;
+  if (!nlohmann::json::sax_parse(input.begin(), input.end(), &checker)) {
+    if (const auto& dup = checker.duplicate_key(); dup.has_value()) {
+      throw std::invalid_argument("specs_json: duplicate key '" + *dup + "'");
+    }
+    throw std::invalid_argument("specs_json: " +
+                                (checker.parse_error().empty()
+                                     ? std::string{"invalid JSON"}
+                                     : checker.parse_error()));
+  }
+  const nlohmann::json root = nlohmann::json::parse(input);
   if (!root.is_array()) {
     throw std::invalid_argument("specs_json must be a JSON array");
   }
@@ -246,10 +301,24 @@ int64_t talos_dynamic_actions_open(TalosNode* node, const char* specs_json) {
     talos::Node& n = AsNode(node);
     const std::vector<talos::DynamicActionSpec> specs =
         ParseSpecsJson(specs_json);
-    auto actions = std::make_unique<talos::DynamicActions>(n, specs);
-    auto& sets = n.extension<DynamicActionsStore>().sets;
-    sets.push_back(std::move(actions));
-    return static_cast<int64_t>(sets.size() - 1);
+    const std::size_t endpoints_before =
+        talos::detail::NodeAccess::endpoint_count(n);
+    try {
+      auto actions = std::make_unique<talos::DynamicActions>(n, specs);
+      auto& sets = n.extension<DynamicActionsStore>().sets;
+      sets.push_back(std::move(actions));
+      return static_cast<int64_t>(sets.size() - 1);
+    } catch (const std::exception& e) {
+      if (talos::detail::NodeAccess::endpoint_count(n) != endpoints_before) {
+        talos::detail::FailHostedNode(n, "DynamicActions", e.what());
+      }
+      throw;
+    } catch (...) {
+      if (talos::detail::NodeAccess::endpoint_count(n) != endpoints_before) {
+        talos::detail::FailHostedNode(n, "DynamicActions", "unknown error");
+      }
+      throw;
+    }
   });
 }
 

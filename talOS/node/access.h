@@ -134,6 +134,13 @@ struct NodeAccess : NodeDetail {
   // graph.
   static const DeclaredGraph* declared_graph(Node& node);
   static bool reads_graph(const Node& node);
+  // Throws std::logic_error naming the node and `what` once start() has run,
+  // without mutating node state (unlike declared_graph, which sets
+  // reads_graph).
+  static void check_open(const Node& node, const char* what);
+  // Total publishers, byte publishers, and subscriptions registered on `node`
+  // so far (used by C ABI openers to detect partial registration on throw).
+  static std::size_t endpoint_count(const Node& node);
   // Every (subsystem, key) the constructor read with param or param_of, in
   // first-read order: what --describe reports as the node's parameters.
   static const std::vector<introspect::ParamRead>& params_read(

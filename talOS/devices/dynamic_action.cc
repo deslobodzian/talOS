@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <map>
@@ -33,8 +34,6 @@
 #include "talOS/schema/verify.h"
 
 namespace talos {
-
-static_assert(std::is_same_v<DynamicFieldValue, schema::FieldValue>);
 
 namespace {
 
@@ -110,6 +109,52 @@ void ValidateValueSyntax(const DynamicFieldValue& value,
       d != nullptr && !std::isfinite(*d)) {
     throw std::invalid_argument(std::string{where} + ": value must be finite");
   }
+}
+
+void EncodeDynamicField(std::byte* message, const schema::ResolvedField& field,
+                        const DynamicFieldValue& value,
+                        std::string_view where) {
+  if (const auto* u = std::get_if<std::uint64_t>(&value)) {
+    const std::string at{where};
+    if (field.base_type == reflection::BaseType::Bool) {
+      throw std::invalid_argument(at + ": field '" + field.leaf_name +
+                                  "' is bool but value is not a boolean");
+    }
+    if (field.enum_def != nullptr) {
+      throw std::invalid_argument(at + ": field '" + field.leaf_name +
+                                  "' is enum but value is not a string");
+    }
+    if (field.base_type == reflection::BaseType::ULong) {
+      std::memcpy(message + field.offset, u, sizeof(*u));
+      return;
+    }
+    if (field.base_type == reflection::BaseType::Float ||
+        field.base_type == reflection::BaseType::Double) {
+      schema::EncodeNumber(message + field.offset, field.base_type,
+                           static_cast<double>(*u), where);
+      return;
+    }
+    if (*u >
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      throw std::invalid_argument(at + ": value " + std::to_string(*u) +
+                                  " does not fit integer field");
+    }
+    schema::EncodeField(message, field,
+                        schema::FieldValue{static_cast<std::int64_t>(*u)},
+                        where);
+    return;
+  }
+  const schema::FieldValue fv = std::visit(
+      [](const auto& v) -> schema::FieldValue {
+        using T = std::decay_t<decltype(v)>;
+        if constexpr (std::is_same_v<T, std::uint64_t>) {
+          return std::int64_t{0};  // unreachable; handled above
+        } else {
+          return schema::FieldValue{v};
+        }
+      },
+      value);
+  schema::EncodeField(message, field, fv, where);
 }
 
 bool ContainsSource(const std::vector<std::string>& sources,
@@ -280,6 +325,7 @@ DynamicActions::DynamicActions(Node& node,
   using detail::TargetAccess;
 
   NodeAccess::require_loop_thread(node, "DynamicActions");
+  NodeAccess::check_open(node, "DynamicActions");
   impl_->node = &node;
   impl_->timeout = NodeAccess::freshness_timeout(node);
 
@@ -296,7 +342,6 @@ DynamicActions::DynamicActions(Node& node,
   actions.reserve(specs.size());
   std::map<std::string, std::size_t, std::less<>> action_by_name;
   std::map<std::pair<std::string, std::string>, std::size_t> lane_by_key;
-  std::vector<std::string> effective_until_topics(specs.size());
 
   for (std::size_t i = 0; i < specs.size(); ++i) {
     const DynamicActionSpec& spec = specs[i];
@@ -350,7 +395,6 @@ DynamicActions::DynamicActions(Node& node,
             ".until: ordering comparator is not allowed on bool or "
             "enum values");
       }
-      effective_until_topics[i] = topic;
     }
 
     auto [lane_it, inserted] =
@@ -385,6 +429,7 @@ DynamicActions::DynamicActions(Node& node,
   // Stage 1: validate every unique target lane's policy and resolve its reader
   // schema in DeclaredGraph before mutating the node.
   struct PendingLane {
+    std::string effective_source;
     std::string resolved_topic;
     std::size_t inner_bytes{0};
     std::size_t inner_alignment{0};
@@ -394,6 +439,7 @@ DynamicActions::DynamicActions(Node& node,
     std::vector<std::string> scalar_paths;
   };
   std::vector<PendingLane> pending_lanes(lanes.size());
+  std::set<std::string, std::less<>> seen_published_topics;
 
   for (std::size_t li = 0; li < lanes.size(); ++li) {
     const LaneEntry& lane = lanes[li];
@@ -401,17 +447,61 @@ DynamicActions::DynamicActions(Node& node,
         "DynamicActions[" + lane.subsystem + "/" + lane.source + "]";
     const std::string raw_topic =
         introspect::naming::TargetLaneTopic(lane.subsystem, lane.source);
-    const std::string resolved_topic =
-        config::ResolveNodeTopic(config, node.name(), raw_topic);
+    const std::string target_topic = config::ResolveNodeTopic(
+        config, lane.subsystem, "target/" + lane.source);
 
-    ValidateLanePolicy(config, lane.subsystem, lane.source, resolved_topic,
+    ValidateLanePolicy(config, lane.subsystem, lane.source, raw_topic,
                        lane_where);
+    if (target_topic != raw_topic) {
+      RefuseIfTeleopLane(config, lane.subsystem, lane.source, target_topic,
+                         lane_where);
+    }
+
+    const auto target_parts =
+        introspect::naming::IsTargetLane(target_topic)
+            ? introspect::naming::TargetLaneCollisionParts(target_topic)
+            : std::nullopt;
+    if (!target_parts.has_value() ||
+        target_parts->subsystem != lane.subsystem) {
+      throw std::invalid_argument(
+          lane_where + ": [subsystems." + lane.subsystem +
+          ".remap] moves 'target/" + lane.source + "' to '" + target_topic +
+          "', which is not a target lane of '" + lane.subsystem + "'");
+    }
+    const std::string effective_source{target_parts->source};
+
+    // TargetAccess::open_lane publishes TargetLaneTopic(subsystem,
+    // effective_source) == target_topic, which Node::Impl::AddPublisher then
+    // resolves through this node's own remap table. Verify what will actually
+    // be published matches a reader in DeclaredGraph and is neither a teleop
+    // lane nor moved off the target subsystem.
+    const std::string published_topic =
+        config::ResolveNodeTopic(config, node.name(), target_topic);
+    if (published_topic != target_topic) {
+      RefuseIfTeleopLane(config, lane.subsystem, lane.source, published_topic,
+                         lane_where);
+      const auto pub_parts =
+          introspect::naming::IsTargetLane(published_topic)
+              ? introspect::naming::TargetLaneCollisionParts(published_topic)
+              : std::nullopt;
+      if (!pub_parts.has_value() || pub_parts->subsystem != lane.subsystem) {
+        throw std::invalid_argument(
+            lane_where + ": [subsystems." + std::string{node.name()} +
+            ".remap] moves '" + target_topic + "' to '" + published_topic +
+            "', which is not a target lane of '" + lane.subsystem + "'");
+      }
+    }
+    if (!seen_published_topics.insert(published_topic).second) {
+      throw std::invalid_argument(lane_where +
+                                  ": multiple target lanes resolve to '" +
+                                  published_topic + "'");
+    }
 
     const introspect::naming::SourceShape* reader =
-        FindTargetLaneReader(*graph, resolved_topic);
+        FindTargetLaneReader(*graph, published_topic);
     if (reader == nullptr) {
       throw std::invalid_argument(lane_where + ": no reader of '" +
-                                  resolved_topic + "' in the graph");
+                                  published_topic + "' in the graph");
     }
 
     const reflection::Schema* schema = schema::VerifySchema(reader->bfbs);
@@ -419,7 +509,7 @@ DynamicActions::DynamicActions(Node& node,
       throw std::invalid_argument(lane_where +
                                   ": invalid reflection schema "
                                   "on '" +
-                                  resolved_topic + "'");
+                                  published_topic + "'");
     }
     const std::string_view inner_name = schema::EnvelopeInner(reader->schema);
     if (inner_name.empty()) {
@@ -460,7 +550,8 @@ DynamicActions::DynamicActions(Node& node,
     }
 
     pending_lanes[li] = PendingLane{
-        .resolved_topic = resolved_topic,
+        .effective_source = effective_source,
+        .resolved_topic = published_topic,
         .inner_bytes = inner_bytes,
         .inner_alignment = inner_alignment,
         .inner_identity = std::move(inner_identity),
@@ -484,14 +575,14 @@ DynamicActions::DynamicActions(Node& node,
       const std::string field_where = where + ".defaults." + path;
       const schema::ResolvedField rf =
           schema::ResolveField(*pl.schema, *pl.object, path, field_where);
-      schema::EncodeField(payload.data(), rf, value, field_where);
+      EncodeDynamicField(payload.data(), rf, value, field_where);
       assigned.insert(path);
     }
     for (const auto& [path, value] : spec.target) {
       const std::string field_where = where + ".target." + path;
       const schema::ResolvedField rf =
           schema::ResolveField(*pl.schema, *pl.object, path, field_where);
-      schema::EncodeField(payload.data(), rf, value, field_where);
+      EncodeDynamicField(payload.data(), rf, value, field_where);
       assigned.insert(path);
     }
     for (const std::string& path : pl.scalar_paths) {
@@ -524,8 +615,15 @@ DynamicActions::DynamicActions(Node& node,
     const DynamicActionSpec& spec = specs[i];
     const DynamicUntilSpec& until = *spec.until;
     const std::string where = "DynamicActions['" + spec.name + "'].until";
-    const std::string resolved_topic = config::ResolveNodeTopic(
-        config, node.name(), effective_until_topics[i]);
+    const std::string subscribe_topic =
+        until.topic.empty()
+            ? config::ResolveNodeTopic(config, spec.subsystem, "state")
+            : until.topic;
+    if (auto problem = introspect::naming::CheckTopicName(subscribe_topic)) {
+      throw std::invalid_argument(where + ".topic: " + *problem);
+    }
+    const std::string resolved_topic =
+        config::ResolveNodeTopic(config, node.name(), subscribe_topic);
 
     auto [watch_it, inserted] =
         watch_by_topic.try_emplace(resolved_topic, pending_watches.size());
@@ -569,7 +667,7 @@ DynamicActions::DynamicActions(Node& node,
             publisher->schema + "'");
       }
       pending_watches.push_back(PendingWatch{
-          .subscribe_topic = effective_until_topics[i],
+          .subscribe_topic = subscribe_topic,
           .resolved_topic = resolved_topic,
           .message_bytes = publisher->message_bytes,
           .alignment = publisher->alignment != 0 ? publisher->alignment
@@ -598,7 +696,7 @@ DynamicActions::DynamicActions(Node& node,
     schema::ResolvedField zero_rf = rf;
     zero_rf.offset = 0;
     std::array<std::byte, 8> encoded{};
-    schema::EncodeField(encoded.data(), zero_rf, until.value, where);
+    EncodeDynamicField(encoded.data(), zero_rf, until.value, where);
 
     UntilPlan plan;
     plan.watch_index = watch_index;
@@ -628,7 +726,7 @@ DynamicActions::DynamicActions(Node& node,
   for (std::size_t li = 0; li < lanes.size(); ++li) {
     const PendingLane& pl = pending_lanes[li];
     lanes[li].lane_handle = TargetAccess::open_lane(
-        node, lanes[li].subsystem, lanes[li].source, pl.inner_bytes,
+        node, lanes[li].subsystem, pl.effective_source, pl.inner_bytes,
         pl.inner_alignment, pl.inner_identity);
   }
 

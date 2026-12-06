@@ -4,6 +4,7 @@ import unittest
 
 from control.VelocityState import VelocityState
 from control.VelocityTarget import VelocityTarget
+from geometry.OdometrySample import OdometrySample
 from schema_test.Level import Level
 from schema_test.Mixed import Mixed
 from schema_test.Mode import Mode
@@ -294,6 +295,135 @@ class DynamicActionsPythonTest(unittest.TestCase):
                 "defaults": {"feedforward_v": 0.0},
                 "target": {"velocity_rps": float("nan")},
             }]), "planner")
+
+    # REQ-DEV-03, REQ-CONTRACT-14: DynamicActions(node, []) inside update() is
+    # refused (construction-only registration).
+    def test_empty_specs_refused_inside_update(self):
+        class LateEmptyPlanner:
+            def __init__(self, node):
+                self.node = node
+                self.caught = None
+
+            def update(self):
+                if self.caught is not None:
+                    return
+                try:
+                    talos.DynamicActions(self.node, [])
+                except talos.TalosError as exc:
+                    self.caught = str(exc)
+
+        sim = Sim.from_toml(ROBOT_TOML)
+        planner = sim.add(LateEmptyPlanner, "planner")
+        sim.step(0.02)
+        self.assertIsNotNone(planner.caught)
+        self.assertIn("constructor", planner.caught)
+
+    # REQ-DEV-03, REQ-CONTRACT-14: Python DynamicActions assigns and watches
+    # ulong fields with values above INT64_MAX without precision loss or
+    # rejection, and refuses out-of-range uint64 values.
+    def test_ulong_above_int64_max(self):
+        odom_toml = ROBOT_TOML + "\n[subsystems.odometry]\nperiod_us = 10000\n"
+        high_stamp = (1 << 63) + 7  # 9223372036854775815
+
+        class OdometrySubsystem:
+            def __init__(self, node):
+                self.target = talos.Target(node, OdometrySample)
+                self.state = node.publish(OdometrySample, "state")
+                self.seen = None
+                self.stamp = high_stamp - 1
+
+            def update(self):
+                self.seen = self.target.get()
+                self.state.send(
+                    sample_time_ns=self.stamp,
+                    pose_x_m=0.0,
+                    pose_y_m=0.0,
+                    pose_yaw_rad=0.0,
+                    velocity_vx_mps=0.0,
+                    velocity_vy_mps=0.0,
+                    velocity_omega_radps=0.0,
+                )
+
+        defaults = {
+            "pose/x_m": 0.0,
+            "pose/y_m": 0.0,
+            "pose/yaw_rad": 0.0,
+            "velocity/vx_mps": 0.0,
+            "velocity/vy_mps": 0.0,
+            "velocity/omega_radps": 0.0,
+        }
+        specs = [
+            {
+                "name": f"op_{idx}",
+                "subsystem": "odometry",
+                "defaults": defaults,
+                "target": {"sample_time_ns": high_stamp},
+                "until": {
+                    "field": "sample_time_ns",
+                    "op": op,
+                    "value": high_stamp,
+                },
+            }
+            for idx, op in enumerate((
+                talos.DynamicCompareOp.EQUALS,
+                talos.DynamicCompareOp.NOT_EQUALS,
+                talos.DynamicCompareOp.AT_LEAST,
+                talos.DynamicCompareOp.AT_MOST,
+            ))
+        ]
+
+        class Planner:
+            def __init__(self, node):
+                self.actions = talos.DynamicActions(node, specs)
+
+            def update(self):
+                self.actions.send(0)
+
+        sim = Sim.from_toml(odom_toml)
+        odom = sim.add(OdometrySubsystem, "odometry")
+        planner = sim.add(Planner, "planner")
+        hw = SimHardware(sim)
+        hw.enable()
+        hw.set_driver_station(enabled=True, autonomous=True)
+
+        sim.step(0.05)
+        self.assertIsNotNone(odom.seen)
+        self.assertEqual(odom.seen.sample_time_ns, high_stamp)
+        self.assertTrue(planner.actions.until_fresh(0))
+        self.assertFalse(planner.actions.until_satisfied(0))  # ==
+        self.assertTrue(planner.actions.until_satisfied(1))   # !=
+        self.assertFalse(planner.actions.until_satisfied(2))  # >=
+        self.assertTrue(planner.actions.until_satisfied(3))   # <=
+
+        odom.stamp = high_stamp
+        sim.step(0.03)
+        self.assertTrue(planner.actions.until_satisfied(0))   # ==
+        self.assertFalse(planner.actions.until_satisfied(1))  # !=
+        self.assertTrue(planner.actions.until_satisfied(2))   # >=
+        self.assertTrue(planner.actions.until_satisfied(3))   # <=
+
+        odom.stamp = high_stamp + 1
+        sim.step(0.03)
+        self.assertFalse(planner.actions.until_satisfied(0))  # ==
+        self.assertTrue(planner.actions.until_satisfied(1))   # !=
+        self.assertTrue(planner.actions.until_satisfied(2))   # >=
+        self.assertFalse(planner.actions.until_satisfied(3))  # <=
+
+        # Overflow (> UINT64_MAX) and negative values refused for ulong.
+        for bad_val in (1 << 64, -1):
+            with self.subTest(bad_val=bad_val):
+                bad_sim = Sim.from_toml(odom_toml)
+                bad_sim.add(OdometrySubsystem, "odometry")
+                with self.assertRaises(talos.TalosError):
+                    bad_sim.add(
+                        lambda node, v=bad_val: talos.DynamicActions(node, [{
+                            "name": "bad_u64",
+                            "subsystem": "odometry",
+                            "defaults": defaults,
+                            "target": {"sample_time_ns": v},
+                        }]),
+                        "planner",
+                    )
 
 
 if __name__ == "__main__":

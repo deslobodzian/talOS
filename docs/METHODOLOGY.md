@@ -381,7 +381,7 @@ or to the recorded known pair (`//tools:flatbuffers_versions_test`).
 | `flatbuffers` | message schemas, `flatc`, the C++ and Python runtimes |
 | `aspect_bazel_lib` | `copy_to_bin` and build stamping |
 | `rules_python` | Python rules, the 3.11 toolchain and the pinned pip lock |
-| `nlohmann_json` | Choreo `.traj` and session manifest reading |
+| `nlohmann_json` | Choreo `.traj`, session manifest reading, and `talOS/node_api` JSON spec parsing |
 | `mujoco` | rigid-body physics under `//talOS/simulation/mujoco` |
 | `wrist` | `examples/wrist_repo`, the standalone-subsystem example (dev only) |
 | `hedron_compile_commands` | `compile_commands.json` for clang-tidy (dev only) |

@@ -679,23 +679,27 @@ from configuration without compiling against each subsystem's message headers
 using `talos::DynamicActions` (`talOS/devices/dynamic_action.h`, also included
 by `talOS/devices/devices.h`; `talos.DynamicActions` in Python):
 
-- **Empty specs** leave the node off the launcher's Pass-2 graph-reader path
+- **Empty specs** still require construction-time registration (refused in
+  `update()`), and leave the node off the launcher's Pass-2 graph-reader path
   (`bound() == false`, no `declared_graph` read).
 - **Non-empty specs** validate every action's syntax immediately in Pass 1
   (unique non-empty names, valid subsystem/source segments, non-empty `target`,
   valid slash-separated field paths, finite doubles, valid `until` topic, field
   and comparator) while reporting `bound() == false` and keeping `find_action`,
   `find_lane`, `lane_of`, `action_count`, `lane_count` and `has_until` usable.
-- **Pass 2, runtime and `testing::Sim`** (`bound() == true`): resolves every
-  `/<subsystem>/target/<source>` reader's `.bfbs` schema in `DeclaredGraph`,
-  checks `[targets]` policy (`source` in at least one mode, `"auto"` in
-  `autonomous` when `source == "auto"`, and refuses `teleop`-policy lanes
-  without `OperatorArming`, matching REQ-SAFE-14), validates and pre-encodes
-  `defaults` then `target` into a fixed buffer (failing closed if any scalar
+- **Pass 2, runtime and `testing::Sim`** (`bound() == true`): resolves
+  `target/<source>` through `[subsystems.<subsystem>.remap]` (failing closed if
+  a remap moves the lane off `<subsystem>` or to a non-target-lane topic) and
+  the caller's own remap table, looks up the published topic's `.bfbs` reader
+  in `DeclaredGraph`, checks `[targets]` policy (`source` in at least one mode,
+  `"auto"` in `autonomous` when `source == "auto"`, and refuses `teleop`-policy
+  lanes—original or remapped—without `OperatorArming`, matching REQ-SAFE-14),
+  validates and pre-encodes `defaults` then `target` into a fixed buffer
+  (including full 64-bit unsigned `ulong` values; failing closed if any scalar
   field of the target struct is left unassigned), opens one `TargetLane` per
   unique `(subsystem, source)`, and opens one latest-only subscription per
-  unique `until` topic (default `"/<subsystem>/state"`, freshness
-  `[robot] command_timeout_us`).
+  unique `until` topic (omitted `topic` resolves `"state"` through
+  `[subsystems.<subsystem>.remap]`; freshness `[robot] command_timeout_us`).
 - **Per-tick operations** (`send`, `release_lane`, `release_action`,
   `release_all`, `until_fresh`, `until_satisfied`, `lane_of`) are O(1),
   `noexcept`, and perform zero heap allocations in `update()`. `until_satisfied`

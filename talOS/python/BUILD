@@ -116,6 +116,7 @@ py_test(
     deps = [
         ":testing",
         "//talOS/msgs:control_py",
+        "//talOS/msgs:geometry_py",
         "//talOS/schema:test_messages_py",
     ],
 )

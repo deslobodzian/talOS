@@ -212,6 +212,7 @@ cc_test(
         "//talOS/introspection:describe",
         "//talOS/introspection:names",
         "//talOS/msgs:control",
+        "//talOS/msgs:geometry",
         "//talOS/node:access",
         "//talOS/node:allocation_probe",
         "//talOS/node:testing",

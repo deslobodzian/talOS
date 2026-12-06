@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "control/control_generated.h"
+#include "geometry/geometry_generated.h"
 #include "schema_test/shapes_generated.h"
 #include "talOS/devices/devices.h"
 #include "talOS/devices/target.h"
@@ -1199,6 +1200,421 @@ TEST(DynamicActionsTest, PerTickOperationsAllocateNothing) {
     EXPECT_EQ(probe.stop(), 0u) << probe.sites();
   }
   EXPECT_GE(phase, 10);
+}
+
+// REQ-DEV-03, REQ-SAFE-14: target-subsystem remaps on both target lanes and
+// default `until` state topics bind, publish, trigger `until_satisfied`, and
+// release cleanly; remaps moving a lane off its subsystem or onto a teleop
+// lane fail closed, and caller remaps are validated against DeclaredGraph.
+TEST(DynamicActionsTest, RemappedTargetLaneAndDefaultStateUntil) {
+  constexpr const char* kRemapToml = R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+
+[subsystems.dummy.motors.unused]
+can_id = 1
+
+[subsystems.lift]
+period_us = 10000
+
+[subsystems.lift.remap]
+"/lift/target/auto" = "/lift/target/routine"
+"/lift/state" = "/lift/state/actual"
+
+[subsystems.planner]
+period_us = 10000
+)";
+
+  Sim sim = Sim::FromToml(kRemapToml);
+  auto& lift =
+      sim.add<SubsystemNode<control::PositionTarget, control::PositionState>>(
+          "lift");
+  lift.state_to_publish =
+      control::PositionState{0.5, 0.0, 0.0, true, false, true};
+
+  DynamicActionSpec raise;
+  raise.name = "raise";
+  raise.subsystem = "lift";
+  raise.source = "auto";
+  raise.defaults = {{"feedforward_v", 0.25}};
+  raise.target = {{"position_rot", 2.5}};
+  raise.until = DynamicUntilSpec{
+      .field = "position_rot",
+      .op = DynamicCompareOp::kAtLeast,
+      .value = 2.0,
+  };
+  SpecDrivenPlanner::next_specs = {raise};
+  auto& planner = sim.add<SpecDrivenPlanner>("planner");
+
+  EXPECT_TRUE(planner.actions.bound());
+  EXPECT_EQ(planner.actions.find_lane("lift", "auto"),
+            std::optional<std::size_t>{0});
+
+  SimHardware hw{sim};
+  hw.enable();
+  hw.set_driver_station(DsWithFlags(kAutoEnabled));
+
+  planner.step_fn = [](DynamicActions& a) { EXPECT_TRUE(a.send(0)); };
+  sim.step(60ms);
+
+  ASSERT_TRUE(lift.seen.has_value());
+  EXPECT_EQ(lift.source, "auto");
+  EXPECT_DOUBLE_EQ(lift.seen->position_rot(), 2.5);
+  EXPECT_DOUBLE_EQ(lift.seen->feedforward_v(), 0.25);
+  EXPECT_TRUE(planner.actions.until_fresh(0));
+  EXPECT_FALSE(planner.actions.until_satisfied(0));
+
+  lift.state_to_publish =
+      control::PositionState{2.2, 0.0, 2.5, true, true, true};
+  sim.step(30ms);
+  EXPECT_TRUE(planner.actions.until_satisfied(0));
+
+  planner.step_fn = [](DynamicActions& a) { EXPECT_TRUE(a.release_action(0)); };
+  sim.step(30ms);
+  EXPECT_FALSE(lift.seen.has_value());
+
+  // Caller remap redirecting `/lift/target/auto` to another autonomous source
+  // `/lift/target/routine` that `lift` reads also binds and publishes cleanly.
+  {
+    constexpr const char* kCallerRemapToml = R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+
+[subsystems.dummy.motors.unused]
+can_id = 1
+
+[subsystems.lift]
+period_us = 10000
+[subsystems.lift.targets]
+autonomous = ["auto", "routine"]
+
+[subsystems.planner]
+period_us = 10000
+[subsystems.planner.remap]
+"/lift/target/auto" = "/lift/target/routine"
+)";
+    Sim caller_sim = Sim::FromToml(kCallerRemapToml);
+    auto& caller_lift = caller_sim.add<
+        SubsystemNode<control::PositionTarget, control::PositionState>>("lift");
+    SpecDrivenPlanner::next_specs = {raise};
+    auto& caller_planner = caller_sim.add<SpecDrivenPlanner>("planner");
+    SimHardware caller_hw{caller_sim};
+    caller_hw.enable();
+    caller_hw.set_driver_station(DsWithFlags(kAutoEnabled));
+    caller_planner.step_fn = [](DynamicActions& a) { EXPECT_TRUE(a.send(0)); };
+    caller_sim.step(60ms);
+    ASSERT_TRUE(caller_lift.seen.has_value());
+    EXPECT_EQ(caller_lift.source, "routine");
+    EXPECT_DOUBLE_EQ(caller_lift.seen->position_rot(), 2.5);
+  }
+
+  auto expect_remap_refused = [&](std::string_view toml,
+                                  std::vector<DynamicActionSpec> specs,
+                                  std::string_view expected_substr) {
+    Sim bad_sim = Sim::FromToml(toml);
+    bad_sim.add<SubsystemNode<control::PositionTarget, control::PositionState>>(
+        "lift");
+    SpecDrivenPlanner::next_specs = std::move(specs);
+    try {
+      bad_sim.add<SpecDrivenPlanner>("planner");
+      FAIL() << "Expected std::invalid_argument containing '" << expected_substr
+             << "'";
+    } catch (const std::invalid_argument& e) {
+      EXPECT_NE(std::string_view{e.what()}.find(expected_substr),
+                std::string_view::npos)
+          << "Actual error: " << e.what();
+    }
+  };
+
+  // Target-subsystem remap moving lane off its subsystem fails closed.
+  expect_remap_refused(R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+[subsystems.dummy.motors.unused]
+can_id = 1
+[subsystems.lift.remap]
+"/lift/target/auto" = "/other/target/auto"
+[subsystems.planner]
+)",
+                       {raise}, "remap");
+
+  // Target-subsystem remap moving lane to a non-target-lane topic fails closed.
+  expect_remap_refused(R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+[subsystems.dummy.motors.unused]
+can_id = 1
+[subsystems.lift.remap]
+"/lift/target/auto" = "/lift/command/auto"
+[subsystems.planner]
+)",
+                       {raise}, "remap");
+
+  // Target-subsystem remap redirecting `auto` onto `teleop` refused
+  // (REQ-SAFE-14).
+  expect_remap_refused(R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+[subsystems.dummy.motors.unused]
+can_id = 1
+[subsystems.lift.remap]
+"/lift/target/auto" = "/lift/target/teleop"
+[subsystems.planner]
+)",
+                       {raise}, "OperatorArming");
+
+  // Target-subsystem remap colliding `auto` and `teleop` onto a shared lane
+  // name refused (REQ-SAFE-14).
+  expect_remap_refused(R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+[subsystems.dummy.motors.unused]
+can_id = 1
+[subsystems.lift.remap]
+"/lift/target/auto" = "/lift/target/routine"
+"/lift/target/teleop" = "/lift/target/routine"
+[subsystems.planner]
+)",
+                       {raise}, "OperatorArming");
+
+  // Caller remap redirecting lane to teleop refused (REQ-SAFE-14).
+  expect_remap_refused(R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+[subsystems.dummy.motors.unused]
+can_id = 1
+[subsystems.lift]
+[subsystems.planner.remap]
+"/lift/target/auto" = "/lift/target/teleop"
+)",
+                       {raise}, "OperatorArming");
+
+  // Caller remap moving lane off target subsystem refused.
+  expect_remap_refused(R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+[subsystems.dummy.motors.unused]
+can_id = 1
+[subsystems.lift]
+[subsystems.planner.remap]
+"/lift/target/auto" = "/other/target/auto"
+)",
+                       {raise}, "remap");
+
+  // Caller remap redirecting remapped lane to a topic with no reader fails
+  // closed.
+  expect_remap_refused(R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+[subsystems.dummy.motors.unused]
+can_id = 1
+[subsystems.lift.remap]
+"/lift/target/auto" = "/lift/target/routine"
+[subsystems.planner.remap]
+"/lift/target/routine" = "/lift/target/missing"
+)",
+                       {raise}, "no reader");
+
+  // Two distinct spec sources colliding onto the same resolved lane fails
+  // closed in Stage 1.
+  DynamicActionSpec raise_routine = raise;
+  raise_routine.name = "raise_routine";
+  raise_routine.source = "routine";
+  expect_remap_refused(R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+[subsystems.dummy.motors.unused]
+can_id = 1
+[subsystems.lift.targets]
+autonomous = ["auto", "routine"]
+[subsystems.lift.remap]
+"/lift/target/auto" = "/lift/target/routine"
+[subsystems.planner]
+)",
+                       {raise, raise_routine}, "multiple target lanes");
+}
+
+// REQ-DEV-03: constructing DynamicActions even with empty specs inside update()
+// throws std::logic_error and keeps reads_graph false.
+TEST(DynamicActionsTest, EmptySpecsRefusedInsideUpdate) {
+  struct LateOpener {
+    explicit LateOpener(Node& node) : node_{node} {}
+    void update() {
+      if (attempted) return;
+      attempted = true;
+      try {
+        DynamicActions late{node_, {}};
+      } catch (const std::logic_error& e) {
+        caught_logic_error = true;
+        error = e.what();
+      }
+    }
+    Node& node_;
+    bool attempted{false};
+    bool caught_logic_error{false};
+    std::string error;
+  };
+
+  Sim sim = Sim::FromToml(kBaseToml);
+  auto& planner = sim.add<LateOpener>("planner");
+  sim.step(20ms);
+
+  EXPECT_TRUE(planner.attempted);
+  EXPECT_TRUE(planner.caught_logic_error);
+  EXPECT_NE(planner.error.find("constructor"), std::string::npos)
+      << planner.error;
+  EXPECT_FALSE(detail::NodeAccess::reads_graph(sim.node("planner")));
+}
+
+// REQ-DEV-03: std::uint64_t values above INT64_MAX encode verbatim into ULong
+// fields, evaluate all CompareKind::kUint64 `until` operators accurately, and
+// range-check cleanly against smaller integer, bool, and enum fields.
+TEST(DynamicActionsTest, Uint64ValuesAboveInt64MaxEncodeAndWatch) {
+  constexpr const char* kOdomToml = R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+
+[subsystems.dummy.motors.unused]
+can_id = 1
+
+[subsystems.odometry]
+period_us = 10000
+
+[subsystems.mechanism]
+period_us = 10000
+
+[subsystems.planner]
+period_us = 10000
+)";
+
+  constexpr std::uint64_t kHighStamp = (std::uint64_t{1} << 63) + 7;
+  auto make_odom_action = [&](std::string name, DynamicCompareOp op) {
+    DynamicActionSpec spec;
+    spec.name = std::move(name);
+    spec.subsystem = "odometry";
+    spec.source = "auto";
+    spec.defaults = {
+        {"pose/x_m", 0.0},        {"pose/y_m", 0.0},
+        {"pose/yaw_rad", 0.0},    {"velocity/vx_mps", 0.0},
+        {"velocity/vy_mps", 0.0}, {"velocity/omega_radps", 0.0},
+    };
+    spec.target = {{"sample_time_ns", DynamicFieldValue{kHighStamp}}};
+    spec.until = DynamicUntilSpec{
+        .field = "sample_time_ns",
+        .op = op,
+        .value = DynamicFieldValue{kHighStamp},
+    };
+    return spec;
+  };
+
+  Sim sim = Sim::FromToml(kOdomToml);
+  auto& odom = sim.add<
+      SubsystemNode<geometry::OdometrySample, geometry::OdometrySample>>(
+      "odometry");
+  auto& mech = sim.add<SubsystemNode<schema_test::Mixed, schema_test::Mixed>>(
+      "mechanism");
+  odom.state_to_publish =
+      geometry::OdometrySample{kHighStamp - 1, geometry::Pose2d{0.0, 0.0, 0.0},
+                               geometry::Twist2d{0.0, 0.0, 0.0}};
+
+  // In-range std::uint64_t also encodes into smaller uint fields.
+  DynamicActionSpec small_u64 =
+      MakeMixedAction("small_u64", true, 1.0, "TOP", 0, "HIGH", 0.0, 0.0);
+  small_u64.target["sample_count"] = DynamicFieldValue{std::uint64_t{99}};
+
+  SpecDrivenPlanner::next_specs = {
+      make_odom_action("eq", DynamicCompareOp::kEquals),
+      make_odom_action("ne", DynamicCompareOp::kNotEquals),
+      make_odom_action("ge", DynamicCompareOp::kAtLeast),
+      make_odom_action("le", DynamicCompareOp::kAtMost),
+      small_u64,
+  };
+  auto& planner = sim.add<SpecDrivenPlanner>("planner");
+
+  SimHardware hw{sim};
+  hw.enable();
+  hw.set_driver_station(DsWithFlags(kAutoEnabled));
+  planner.step_fn = [](DynamicActions& a) {
+    EXPECT_TRUE(a.send(0));
+    EXPECT_TRUE(a.send(4));
+  };
+  sim.step(60ms);
+
+  ASSERT_TRUE(odom.seen.has_value());
+  EXPECT_EQ(odom.seen->sample_time_ns(), kHighStamp);
+  ASSERT_TRUE(mech.seen.has_value());
+  EXPECT_EQ(mech.seen->sample_count(), 99u);
+
+  // State is kHighStamp - 1.
+  EXPECT_TRUE(planner.actions.until_fresh(0));
+  EXPECT_FALSE(planner.actions.until_satisfied(0));  // ==
+  EXPECT_TRUE(planner.actions.until_satisfied(1));   // !=
+  EXPECT_FALSE(planner.actions.until_satisfied(2));  // >=
+  EXPECT_TRUE(planner.actions.until_satisfied(3));   // <=
+
+  // State equals kHighStamp.
+  odom.state_to_publish =
+      geometry::OdometrySample{kHighStamp, geometry::Pose2d{0.0, 0.0, 0.0},
+                               geometry::Twist2d{0.0, 0.0, 0.0}};
+  sim.step(30ms);
+  EXPECT_TRUE(planner.actions.until_satisfied(0));   // ==
+  EXPECT_FALSE(planner.actions.until_satisfied(1));  // !=
+  EXPECT_TRUE(planner.actions.until_satisfied(2));   // >=
+  EXPECT_TRUE(planner.actions.until_satisfied(3));   // <=
+
+  // State is kHighStamp + 1.
+  odom.state_to_publish =
+      geometry::OdometrySample{kHighStamp + 1, geometry::Pose2d{0.0, 0.0, 0.0},
+                               geometry::Twist2d{0.0, 0.0, 0.0}};
+  sim.step(30ms);
+  EXPECT_FALSE(planner.actions.until_satisfied(0));  // ==
+  EXPECT_TRUE(planner.actions.until_satisfied(1));   // !=
+  EXPECT_TRUE(planner.actions.until_satisfied(2));   // >=
+  EXPECT_FALSE(planner.actions.until_satisfied(3));  // <=
+
+  // std::uint64_t > INT64_MAX refused for narrower integer, bool, and enum.
+  auto expect_bad_u64 = [&](DynamicActionSpec bad, std::string_view substr) {
+    Sim bad_sim = Sim::FromToml(kOdomToml);
+    bad_sim.add<SubsystemNode<schema_test::Mixed, schema_test::Mixed>>(
+        "mechanism");
+    SpecDrivenPlanner::next_specs = {std::move(bad)};
+    try {
+      bad_sim.add<SpecDrivenPlanner>("planner");
+      FAIL() << "Expected std::invalid_argument containing '" << substr << "'";
+    } catch (const std::invalid_argument& e) {
+      EXPECT_NE(std::string_view{e.what()}.find(substr), std::string_view::npos)
+          << "Actual error: " << e.what();
+    }
+  };
+  {
+    auto bad =
+        MakeMixedAction("overflow_u32", true, 1.0, "TOP", 0, "HIGH", 0.0, 0.0);
+    bad.target["sample_count"] = DynamicFieldValue{kHighStamp};
+    expect_bad_u64(std::move(bad), "fit");
+  }
+  {
+    auto bad =
+        MakeMixedAction("u64_for_bool", true, 1.0, "TOP", 0, "HIGH", 0.0, 0.0);
+    bad.target["flag"] = DynamicFieldValue{std::uint64_t{1}};
+    expect_bad_u64(std::move(bad), "bool");
+  }
+  {
+    auto bad =
+        MakeMixedAction("u64_for_enum", true, 1.0, "TOP", 0, "HIGH", 0.0, 0.0);
+    bad.target["level"] = DynamicFieldValue{std::uint64_t{1}};
+    expect_bad_u64(std::move(bad), "enum");
+  }
 }
 
 }  // namespace

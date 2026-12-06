@@ -27,7 +27,8 @@ namespace talos {
 class Node;
 
 // Scalar value for target field assignment or `until` comparison.
-using DynamicFieldValue = std::variant<bool, std::int64_t, double, std::string>;
+using DynamicFieldValue =
+    std::variant<bool, std::int64_t, std::uint64_t, double, std::string>;
 
 enum class DynamicCompareOp : std::uint8_t {
   kEquals = 0,
@@ -37,7 +38,8 @@ enum class DynamicCompareOp : std::uint8_t {
 };
 
 struct DynamicUntilSpec {
-  // Topic to observe; if empty, defaults to "/<subsystem>/state".
+  // Topic to observe; if empty, resolves "state" through the target
+  // subsystem's remap table (typically "/<subsystem>/state").
   std::string topic;
   // Slash-separated FlatBuffers field path (talOS/schema/field_path.h).
   std::string field;
@@ -59,8 +61,9 @@ struct DynamicActionSpec {
 
 class DynamicActions {
  public:
-  // If `specs` is empty, does NOT touch declared_graph (node does not become a
-  // Pass-2 graph reader). If `specs` is non-empty:
+  // Construction-only (throws std::logic_error once the node has started, even
+  // when `specs` is empty). If `specs` is empty, does NOT touch declared_graph
+  // (node does not become a Pass-2 graph reader). If `specs` is non-empty:
   // - Validates every spec's syntax immediately (even in Pass 1 when
   //   declared_graph is null), including non-empty unique names, valid segment
   //   names for subsystem/source, non-empty target map, valid until
@@ -69,21 +72,24 @@ class DynamicActions {
   // - When declared_graph is non-null (Pass 2, runtime, testing::Sim):
   //   1. Checks `config.TargetsFor(subsystem)` includes `source` in at least
   //      one mode (and specifically in `autonomous` mode when source == "auto";
-  //      and refuses `teleop`-policy lanes without OperatorArming, matching
-  //      REQ-SAFE-14!).
-  //   2. Resolves /<subsystem>/target/<source> reader in DeclaredGraph,
-  //   verifies
-  //      .bfbs schema & TargetEnvelope inner struct, validates & pre-encodes
-  //      `defaults` + `target` into a fixed byte buffer (refusing unknown
-  //      fields, type/range/enum errors, and any struct field left unassigned
-  //      by both `defaults` and `target`!).
+  //      and refuses `teleop`-policy lanes, original or remapped, without
+  //      OperatorArming, matching REQ-SAFE-14!).
+  //   2. Resolves `target/<source>` through `[subsystems.<subsystem>.remap]`
+  //      (failing closed if a remap moves the lane off `<subsystem>` or onto a
+  //      non-target-lane topic) and this node's own remap table, looks up the
+  //      published topic's reader in DeclaredGraph, verifies its .bfbs schema &
+  //      TargetEnvelope inner struct, and validates & pre-encodes `defaults` +
+  //      `target` into a fixed byte buffer (refusing unknown fields,
+  //      type/range/enum errors, and any struct field left unassigned by both
+  //      `defaults` and `target`!).
   //   3. Opens ONE TargetLane per unique (subsystem, source) pair so multiple
   //      actions on the same subsystem share one lane (never two writers!).
-  //   4. For each action with `until`: finds the publisher of `until.topic`
-  //      (default "/<subsystem>/state") in DeclaredGraph, verifies .bfbs,
-  //      resolves `until.field`, validates comparator & value type/enum/range
-  //      (refusing kAtLeast/kAtMost on bool or enum!), and opens ONE byte
-  //      subscription per unique topic with freshness = command_timeout_us.
+  //   4. For each action with `until`: resolves `until.topic` (when empty,
+  //      `"state"` through `[subsystems.<subsystem>.remap]`), finds its
+  //      publisher in DeclaredGraph, verifies .bfbs, resolves `until.field`,
+  //      validates comparator & value type/enum/range (refusing
+  //      kAtLeast/kAtMost on bool or enum!), and opens ONE byte subscription
+  //      per unique topic with freshness = command_timeout_us.
   DynamicActions(Node& node, std::span<const DynamicActionSpec> specs);
   ~DynamicActions();
   DynamicActions(DynamicActions&&) noexcept;
@@ -101,7 +107,8 @@ class DynamicActions {
       std::string_view subsystem,
       std::string_view source = "auto") const noexcept;
 
-  // Allocation-free per-tick operations (assert/no-op safely when !bound()):
+  // Allocation-free per-tick operations (noexcept; safely no-op / return false
+  // when !bound()):
   bool send(std::size_t action_index) noexcept;
   bool release_lane(std::size_t lane_index) noexcept;
   bool release_action(std::size_t action_index) noexcept;

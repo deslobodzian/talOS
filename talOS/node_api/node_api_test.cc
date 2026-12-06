@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "control/control_generated.h"
+#include "talOS/schema/identity.h"
 
 namespace {
 
@@ -2509,6 +2510,243 @@ can_id = 3
   // Every motor slot in this 3-motor config is in {0, 1, 2}.
   EXPECT_EQ((1u << first_idx) | (1u << second_idx) | (1u << third_idx), 0x7u);
 
+  talos_sim_destroy(sim);
+}
+
+// REQ-DEV-03, REQ-CONTRACT-14: talos_dynamic_actions_open poisons the hosted
+// node via FailHostedNode when Stage-4 registration throws after mutating the
+// node, while pre-Stage-4 validation errors leave the node usable.
+TEST(NodeApiDynamicActions,
+     CaughtStage4FailurePoisonsNodeWhileValidationLeavesItUsable) {
+  constexpr const char* kToml = R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+
+[subsystems.dummy.motors.unused]
+can_id = 1
+
+[subsystems.roller]
+[subsystems.planner]
+)";
+  constexpr const char* kValidRollerSpec =
+      R"([{"name":"spin","subsystem":"roller","defaults":{"feedforward_v":0.0},"target":{"velocity_rps":50.0}}])";
+
+  const talos::schema::Identity env =
+      talos::schema::Envelope(talos::schema::Of<control::VelocityTarget>());
+  const TalosSchema env_schema{env.name.c_str(), env.hash, env.bfbs.data(),
+                               static_cast<uint32_t>(env.bfbs.size())};
+  const uint32_t env_bytes = static_cast<uint32_t>(
+      talos::schema::kEnvelopeHeaderBytes + sizeof(control::VelocityTarget));
+
+  struct StubCtx {
+    const TalosSchema* schema;
+    uint32_t bytes;
+  } stub_ctx{&env_schema, env_bytes};
+
+  auto build_stub_roller = [](TalosNode* node, void* user) -> int32_t {
+    const auto& ctx = *static_cast<const StubCtx*>(user);
+    // Subscribe directly to the target lane without opening DriverStation, so
+    // the test can trigger a Stage-4 throw inside TargetAccess::open_lane
+    // after add_target_lane_publisher has already mutated `planner`.
+    return talos_node_subscribe(node, "/roller/target/auto", ctx.bytes,
+                                ctx.schema, 1, TALOS_WAKE_ON_PUBLISH, nullptr,
+                                nullptr) >= 0
+               ? 0
+               : 1;
+  };
+
+  struct CatchingActionsOpener {
+    const char* specs_json = nullptr;
+    int64_t rc = 0;
+    std::string error;
+  };
+  auto build_catching = [](TalosNode* node, void* user) -> int32_t {
+    auto& c = *static_cast<CatchingActionsOpener*>(user);
+    c.rc = talos_dynamic_actions_open(node, c.specs_json);
+    c.error = talos_last_error();
+    return 0;  // Caller ignores the error and lets the node try to start.
+  };
+
+  // Stage-4 mid-registration throw: /hw/state/driver_station has a mismatched
+  // channel size, so TargetAccess::open_lane registers the /roller/target/auto
+  // publisher first and then throws when attaching the internal DriverStation.
+  {
+    TalosSim* sim = talos_sim_from_toml(kToml);
+    ASSERT_NE(sim, nullptr) << talos_last_error();
+    ASSERT_NE(talos_sim_add(sim, "roller", build_stub_roller, &stub_ctx),
+              nullptr)
+        << talos_last_error();
+    const uint32_t bad_ds_payload = 0;
+    ASSERT_EQ(talos_sim_publish_raw(sim, "/hw/state/driver_station",
+                                    &bad_ds_payload, sizeof bad_ds_payload),
+              TALOS_OK);
+
+    CatchingActionsOpener opener{kValidRollerSpec};
+    EXPECT_EQ(talos_sim_add(sim, "planner", build_catching, &opener), nullptr);
+    const std::string start_err = talos_last_error();
+    EXPECT_EQ(opener.rc, -1);
+    EXPECT_NE(opener.error.find("two different message sizes"),
+              std::string::npos)
+        << opener.error;
+    EXPECT_NE(start_err.find("DynamicActions"), std::string::npos) << start_err;
+    EXPECT_NE(start_err.find("two different message sizes"), std::string::npos)
+        << start_err;
+    talos_sim_destroy(sim);
+  }
+
+  // Pre-Stage-4 validation errors never register endpoints, so catching them
+  // leaves the node usable and able to start and step.
+  const char* const kPreStage4BadSpecs[] = {
+      "{",
+      R"([{"name":"dup","subsystem":"roller","source":"teleop","source":"auto","defaults":{"feedforward_v":0.0},"target":{"velocity_rps":10.0}}])",
+      R"([{"name":"missing_ff","subsystem":"roller","target":{"velocity_rps":10.0}}])",
+      R"([{"name":"teleop","subsystem":"roller","source":"teleop","defaults":{"feedforward_v":0.0},"target":{"velocity_rps":10.0}}])",
+      R"([{"name":"ghost","subsystem":"ghost","defaults":{"feedforward_v":0.0},"target":{"velocity_rps":10.0}}])",
+  };
+  for (const char* bad_json : kPreStage4BadSpecs) {
+    SCOPED_TRACE(bad_json);
+    TalosSim* usable = talos_sim_from_toml(kToml);
+    ASSERT_NE(usable, nullptr) << talos_last_error();
+    ASSERT_NE(talos_sim_add(usable, "roller", build_stub_roller, &stub_ctx),
+              nullptr)
+        << talos_last_error();
+    CatchingActionsOpener opener{bad_json};
+    EXPECT_NE(talos_sim_add(usable, "planner", build_catching, &opener),
+              nullptr)
+        << talos_last_error();
+    EXPECT_EQ(opener.rc, -1);
+    EXPECT_FALSE(opener.error.empty());
+    EXPECT_EQ(talos_sim_step(usable, 10 * kMs), TALOS_OK) << talos_last_error();
+    talos_sim_destroy(usable);
+  }
+}
+
+// REQ-DEV-03, REQ-SAFE-14: duplicate keys in any JSON object of specs_json
+// fail closed rather than silently taking the last value (e.g. overwriting
+// "source":"teleop" with "source":"auto").
+TEST(NodeApiDynamicActions, RejectsDuplicateJsonKeys) {
+  constexpr const char* kToml = R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+
+[subsystems.dummy.motors.unused]
+can_id = 1
+
+[subsystems.roller]
+[subsystems.planner]
+)";
+  const talos::schema::Identity tgt =
+      talos::schema::Of<control::VelocityTarget>();
+  const TalosSchema tgt_schema{tgt.name.c_str(), tgt.hash, tgt.bfbs.data(),
+                               static_cast<uint32_t>(tgt.bfbs.size())};
+  const talos::schema::Identity st =
+      talos::schema::Of<control::VelocityState>();
+  const TalosSchema st_schema{st.name.c_str(), st.hash, st.bfbs.data(),
+                              static_cast<uint32_t>(st.bfbs.size())};
+  struct RollerSchemas {
+    const TalosSchema* tgt;
+    const TalosSchema* st;
+  } schemas{&tgt_schema, &st_schema};
+
+  auto build_roller = [](TalosNode* node, void* user) -> int32_t {
+    const auto& s = *static_cast<const RollerSchemas*>(user);
+    if (talos_target_open(node, sizeof(control::VelocityTarget),
+                          alignof(control::VelocityTarget), s.tgt) < 0) {
+      return 1;
+    }
+    return talos_node_publish(node, "state", sizeof(control::VelocityState),
+                              s.st) >= 0
+               ? 0
+               : 1;
+  };
+
+  const std::pair<const char*, const char*> kDuplicateCases[] = {
+      {"source",
+       R"([{"name":"spin","subsystem":"roller","source":"teleop","source":"auto","defaults":{"feedforward_v":0.0},"target":{"velocity_rps":50.0}}])"},
+      {"velocity_rps",
+       R"([{"name":"spin","subsystem":"roller","defaults":{"feedforward_v":0.0},"target":{"velocity_rps":10.0,"velocity_rps":50.0}}])"},
+      {"feedforward_v",
+       R"([{"name":"spin","subsystem":"roller","defaults":{"feedforward_v":0.0,"feedforward_v":1.0},"target":{"velocity_rps":50.0}}])"},
+      {"op",
+       R"([{"name":"spin","subsystem":"roller","defaults":{"feedforward_v":0.0},"target":{"velocity_rps":50.0},"until":{"field":"velocity_rps","op":"equals","op":"at_least","value":40.0}}])"},
+      {"",
+       R"([{"name":"spin","subsystem":"roller","defaults":{"feedforward_v":0.0},"target":{"":1.0,"":2.0}}])"},
+  };
+
+  struct JsonPayload {
+    const char* json;
+  };
+  auto open_payload = [](TalosNode* node, void* user) -> int32_t {
+    return talos_dynamic_actions_open(
+               node, static_cast<const JsonPayload*>(user)->json) >= 0
+               ? 0
+               : 1;
+  };
+
+  for (const auto& [dup_key, json] : kDuplicateCases) {
+    SCOPED_TRACE(json);
+    TalosSim* sim = talos_sim_from_toml(kToml);
+    ASSERT_NE(sim, nullptr) << talos_last_error();
+    ASSERT_NE(talos_sim_add(sim, "roller", build_roller, &schemas), nullptr)
+        << talos_last_error();
+    JsonPayload payload{json};
+    EXPECT_EQ(talos_sim_add(sim, "planner", open_payload, &payload), nullptr);
+    const std::string err = talos_last_error();
+    EXPECT_NE(err.find("duplicate key"), std::string::npos) << err;
+    EXPECT_NE(err.find(std::string{"'"} + dup_key + "'"), std::string::npos)
+        << err;
+    talos_sim_destroy(sim);
+  }
+
+  // Distinct sibling objects repeating the same keys remain accepted.
+  TalosSim* ok_sim = talos_sim_from_toml(kToml);
+  ASSERT_NE(ok_sim, nullptr) << talos_last_error();
+  ASSERT_NE(talos_sim_add(ok_sim, "roller", build_roller, &schemas), nullptr)
+      << talos_last_error();
+  JsonPayload valid_two{
+      R"([{"name":"fast","subsystem":"roller","defaults":{"feedforward_v":0.0,"velocity_rps":0.0},"target":{"velocity_rps":50.0}},)"
+      R"({"name":"slow","subsystem":"roller","defaults":{"feedforward_v":0.0,"velocity_rps":0.0},"target":{"velocity_rps":20.0}}])"};
+  EXPECT_NE(talos_sim_add(ok_sim, "planner", open_payload, &valid_two), nullptr)
+      << talos_last_error();
+  talos_sim_destroy(ok_sim);
+}
+
+// REQ-DEV-03, REQ-CONTRACT-14: talos_dynamic_actions_open refuses empty specs
+// inside update() (construction-only registration).
+TEST(NodeApiDynamicActions, EmptySpecsRefusedInsideUpdate) {
+  struct LateCtx {
+    TalosNode* node = nullptr;
+    bool ran = false;
+    int64_t rc = 0;
+    std::string error;
+  } ctx;
+
+  auto build = [](TalosNode* node, void* user) -> int32_t {
+    auto& c = *static_cast<LateCtx*>(user);
+    c.node = node;
+    return talos_node_set_update(
+        node,
+        [](void* u) -> int32_t {
+          auto& self = *static_cast<LateCtx*>(u);
+          if (self.ran) return 0;
+          self.ran = true;
+          self.rc = talos_dynamic_actions_open(self.node, "[]");
+          self.error = talos_last_error();
+          return 0;
+        },
+        user);
+  };
+
+  TalosSim* sim = talos_sim_from_toml(kRobotToml);
+  ASSERT_NE(sim, nullptr) << talos_last_error();
+  ASSERT_NE(talos_sim_add(sim, "relay", build, &ctx), nullptr)
+      << talos_last_error();
+  ASSERT_EQ(talos_sim_step(sim, 20 * kMs), TALOS_OK) << talos_last_error();
+  EXPECT_TRUE(ctx.ran);
+  EXPECT_EQ(ctx.rc, -1);
+  EXPECT_NE(ctx.error.find("constructor"), std::string::npos) << ctx.error;
   talos_sim_destroy(sim);
 }
 

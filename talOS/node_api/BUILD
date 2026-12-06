@@ -150,6 +150,7 @@ cc_test(
     deps = [
         ":node_api_testing",
         "//talOS/msgs:control",
+        "//talOS/schema:identity",
         "@googletest//:gtest_main",
     ],
 )
