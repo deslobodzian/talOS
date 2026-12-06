@@ -45,6 +45,11 @@ struct SimResult {
   double min_obstacle_dist_m = std::numeric_limits<double>::infinity();
   bool any_fallback = false;
   bool any_infeasible_dynamic = false;
+  int cap_hit_ticks = 0;
+  int solved_ticks = 0;
+  int total_iterations = 0;
+  double max_primal_residual = 0.0;
+  double max_dual_residual = 0.0;
   std::vector<geometry::SE2<double>> poses;
 };
 
@@ -93,6 +98,17 @@ SimResult SimulateClosedLoop(const SpatialPath& path, const MpccConfig& config,
     if (out.finished) {
       res.finished = true;
       break;
+    }
+    ++res.solved_ticks;
+    res.total_iterations += out.iterations;
+    if (out.iteration_cap_hit) ++res.cap_hit_ticks;
+    if (std::isfinite(out.primal_residual)) {
+      res.max_primal_residual =
+          std::max(res.max_primal_residual, out.primal_residual);
+    }
+    if (std::isfinite(out.dual_residual)) {
+      res.max_dual_residual =
+          std::max(res.max_dual_residual, out.dual_residual);
     }
 
     double cmd_vx_f = out.vx_mps;
@@ -240,7 +256,53 @@ TEST(MpccControllerTest, ValidatesConfigFields) {
   {
     MpccConfig cfg;
     cfg.max_iterations = 0;
-    EXPECT_THROW(MpccController{cfg}, std::invalid_argument);
+    EXPECT_THROW(
+        {
+          try {
+            MpccController ctrl(cfg);
+          } catch (const std::invalid_argument& e) {
+            EXPECT_NE(std::string(e.what()).find("max_iterations"),
+                      std::string::npos);
+            throw;
+          }
+        },
+        std::invalid_argument);
+    cfg.max_iterations = kMaxMpccIterations + 1;
+    EXPECT_THROW(
+        {
+          try {
+            MpccController ctrl(cfg);
+          } catch (const std::invalid_argument& e) {
+            EXPECT_NE(std::string(e.what()).find("max_iterations"),
+                      std::string::npos);
+            throw;
+          }
+        },
+        std::invalid_argument);
+    cfg.max_iterations = kMaxMpccIterations;
+    EXPECT_NO_THROW(MpccController{cfg});
+  }
+  {
+    for (const double bad_step :
+         {0.0, -0.05, 1.01, std::numeric_limits<double>::quiet_NaN(),
+          std::numeric_limits<double>::infinity()}) {
+      MpccConfig cfg;
+      cfg.max_step_s = bad_step;
+      EXPECT_THROW(
+          {
+            try {
+              MpccController ctrl(cfg);
+            } catch (const std::invalid_argument& e) {
+              EXPECT_NE(std::string(e.what()).find("max_step_s"),
+                        std::string::npos);
+              throw;
+            }
+          },
+          std::invalid_argument);
+    }
+    MpccConfig ok_cfg;
+    ok_cfg.max_step_s = 1.0;
+    EXPECT_NO_THROW(MpccController{ok_cfg});
   }
   {
     MpccConfig cfg;
@@ -953,6 +1015,222 @@ TEST(MpccControllerTest,
   EXPECT_FALSE(conv_out.iteration_cap_hit);
   EXPECT_LE(conv_out.primal_residual, conv_cfg.primal_tolerance);
   EXPECT_LE(conv_out.dual_residual, conv_cfg.dual_tolerance);
+}
+
+// Guards: default MpccConfig (max_iterations = 30) converges cleanly on the
+// vast majority of ticks in closed loop across both dynamic mode (with
+// cg_height_m = 0.25) and scalar mode on a ~100-tick curved path both without
+// obstacles and with 2 active obstacles, maintaining tight tracking error and
+// bounded normalized residuals.
+// REQ-DEV-15
+TEST(MpccControllerTest, NominalClosedLoopConvergenceAtDefaultIterations) {
+  // Tight-corridor (0.04 m) S-curve testing exact tracking (< 0.05 m) plus
+  // default-corridor (0.25 m) S-curve with 2 active obstacles.
+  const std::vector<SpatialWaypoint> tight_wps{
+      {.x_m = 0.0,
+       .y_m = 0.0,
+       .yaw_rad = 0.0,
+       .corridor_m = 0.04,
+       .tangent_rad = 0.0},
+      {.x_m = 1.8, .y_m = 0.2, .yaw_rad = 0.35, .corridor_m = 0.04},
+      {.x_m = 3.4, .y_m = 1.4, .yaw_rad = 0.70, .corridor_m = 0.04},
+      {.x_m = 5.0,
+       .y_m = 1.6,
+       .yaw_rad = 0.0,
+       .corridor_m = 0.04,
+       .tangent_rad = 0.0},
+  };
+  const SpatialPath tight_clear = SpatialPath::FromWaypoints(tight_wps);
+  const std::vector<SpatialObstacle> two_obs{
+      {.x_m = 1.6, .y_m = 0.82, .radius_m = 0.35, .name = "obs_left"},
+      {.x_m = 3.5, .y_m = 0.62, .radius_m = 0.35, .name = "obs_right"},
+  };
+  const SpatialPath tight_obstacles =
+      SpatialPath::FromWaypoints(tight_wps, {}, two_obs);
+
+  const std::vector<SpatialWaypoint> default_wps{
+      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0, .tangent_rad = 0.0},
+      {.x_m = 1.8, .y_m = 0.2, .yaw_rad = 0.35},
+      {.x_m = 3.4, .y_m = 1.4, .yaw_rad = 0.70},
+      {.x_m = 5.0, .y_m = 1.6, .yaw_rad = 0.0, .tangent_rad = 0.0},
+  };
+  const SpatialPath default_clear = SpatialPath::FromWaypoints(default_wps);
+  const SpatialPath default_obstacles =
+      SpatialPath::FromWaypoints(default_wps, {}, two_obs);
+
+  SwerveDynamicModel dyn;
+  dyn.mass_kg = 60.0;
+  dyn.moment_of_inertia_kg_m2 = 6.0;
+  dyn.traction_coefficient = 1.1;
+  dyn.cg_height_m = 0.25;
+  dyn.drive_motor = DriveMotorSpec::KrakenX60(6.75, 80.0, 40.0, 12.0, 0.0);
+  dyn.battery = {12.6, 0.018, 4.0, 6.75, 0.0};
+  dyn.Validate();
+
+  const MpccConfig scalar_cfg;  // Default MpccConfig (max_iterations = 30)
+  MpccConfig dyn_cfg;           // Default MpccConfig + dynamics
+  dyn_cfg.dynamics = dyn;
+
+  struct Case {
+    const char* name;
+    const SpatialPath* path;
+    const MpccConfig* cfg;
+    double max_cap_hit_frac;
+    double max_contour_m;
+  };
+  const std::array<Case, 8> cases{{
+      {"scalar_tight_clear", &tight_clear, &scalar_cfg, 0.05, 0.05},
+      {"dynamic_tight_clear", &tight_clear, &dyn_cfg, 0.05, 0.05},
+      {"scalar_tight_two_obstacles", &tight_obstacles, &scalar_cfg, 0.10, 0.05},
+      {"dynamic_tight_two_obstacles", &tight_obstacles, &dyn_cfg, 0.10, 0.05},
+      {"scalar_default_clear", &default_clear, &scalar_cfg, 0.05, 0.25},
+      {"dynamic_default_clear", &default_clear, &dyn_cfg, 0.05, 0.25},
+      {"scalar_default_two_obstacles", &default_obstacles, &scalar_cfg, 0.10,
+       0.25},
+      {"dynamic_default_two_obstacles", &default_obstacles, &dyn_cfg, 0.10,
+       0.25},
+  }};
+
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    const SimResult r = SimulateClosedLoop(*c.path, *c.cfg, 0.02, 500);
+    ASSERT_TRUE(r.finished)
+        << "ticks=" << r.ticks << " pos_err=" << r.final_pos_err_m;
+    EXPECT_FALSE(r.any_fallback);
+    EXPECT_FALSE(r.any_infeasible_dynamic);
+    ASSERT_GT(r.solved_ticks, 80);
+    const double cap_hit_frac = static_cast<double>(r.cap_hit_ticks) /
+                                static_cast<double>(r.solved_ticks);
+    const double mean_iters = static_cast<double>(r.total_iterations) /
+                              static_cast<double>(r.solved_ticks);
+    EXPECT_LE(cap_hit_frac, c.max_cap_hit_frac)
+        << c.name << ": cap_hits=" << r.cap_hit_ticks << "/" << r.solved_ticks
+        << " (" << cap_hit_frac << "), mean_iters=" << mean_iters
+        << ", max_r_prim=" << r.max_primal_residual
+        << ", max_r_dual=" << r.max_dual_residual
+        << ", max_contour=" << r.max_abs_contour_m;
+    EXPECT_LT(r.max_abs_contour_m, c.max_contour_m) << c.name;
+    EXPECT_LT(r.max_primal_residual, 0.05) << c.name;
+    EXPECT_LT(r.max_dual_residual, 0.05) << c.name;
+  }
+}
+
+// Guards: a stalled caller passing cmd_dt_s = 0.5 s integrates at most
+// MpccConfig::max_step_s (default 0.1 s), matching an identical controller
+// stepped with cmd_dt_s = max_step_s rather than integrating 0.5 s of velocity.
+// REQ-DEV-15
+TEST(MpccControllerTest, ClampsStalledCallerStepToMaxStepS) {
+  const std::vector<SpatialWaypoint> wps{
+      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0, .tangent_rad = 0.0},
+      {.x_m = 4.0, .y_m = 0.0, .yaw_rad = 0.0, .tangent_rad = 0.0},
+  };
+  const SpatialPath straight = SpatialPath::FromWaypoints(wps);
+
+  auto verify_mode = [&](const MpccConfig& cfg) {
+    MpccController stalled_ctrl(cfg);
+    MpccController clamped_ctrl(cfg);
+    const geometry::SE2<double> start = straight.initial_pose();
+
+    const MpccOutput stalled_out =
+        stalled_ctrl.step(straight, start, 0.0, 0.0, 0.0,
+                          /*cmd_dt_s=*/0.5, SpeedsFrame::kField);
+    const MpccOutput clamped_out =
+        clamped_ctrl.step(straight, start, 0.0, 0.0, 0.0,
+                          /*cmd_dt_s=*/cfg.max_step_s, SpeedsFrame::kField);
+
+    ASSERT_FALSE(stalled_out.used_fallback);
+    ASSERT_FALSE(clamped_out.used_fallback);
+    const auto horizon = stalled_ctrl.predicted_horizon();
+    ASSERT_FALSE(horizon.empty());
+    const double a0 =
+        std::hypot(horizon[0].ax_field_mps2, horizon[0].ay_field_mps2);
+    ASSERT_GT(a0, 2.0);
+
+    const double v_stalled = std::hypot(stalled_out.vx_mps, stalled_out.vy_mps);
+    EXPECT_NEAR(stalled_out.vx_mps, clamped_out.vx_mps, 1e-12);
+    EXPECT_NEAR(stalled_out.vy_mps, clamped_out.vy_mps, 1e-12);
+    EXPECT_NEAR(stalled_out.omega_radps, clamped_out.omega_radps, 1e-12);
+    EXPECT_LE(v_stalled, a0 * cfg.max_step_s + 1e-9);
+    // Without the max_step_s clamp, 0.5 s * a0 would exceed 1.0 m/s.
+    EXPECT_LT(v_stalled, 0.5 * a0 * 0.5);
+  };
+
+  MpccConfig scalar_cfg;
+  EXPECT_DOUBLE_EQ(scalar_cfg.max_step_s, 0.1);
+  verify_mode(scalar_cfg);
+
+  MpccConfig dyn_cfg;
+  SwerveDynamicModel dyn;
+  dyn.cg_height_m = 0.25;
+  dyn.Validate();
+  dyn_cfg.dynamics = dyn;
+  verify_mode(dyn_cfg);
+}
+
+// Guards: MpccController detects path identity via monotonic SpatialPath::id()
+// and immediately resets s_hint_ and warm-start when a SpatialPath is flipped
+// or rebuilt in-place with the exact same sample buffer address, size, and
+// total length.
+// REQ-DEV-14, REQ-DEV-15
+TEST(MpccControllerTest, ResetsStateOnInPlacePathFlipWithSameBufferAndLength) {
+  const FieldDimensions field{.length_m = 16.0, .width_m = 8.0};
+  const std::vector<SpatialWaypoint> wps{
+      {.x_m = 1.0, .y_m = 2.0, .yaw_rad = 0.0, .tangent_rad = 0.0},
+      {.x_m = 5.0, .y_m = 2.0, .yaw_rad = 0.0, .tangent_rad = 0.0},
+  };
+  SpatialPath path = SpatialPath::FromWaypoints(wps);
+  ASSERT_GT(path.id(), 0U);
+
+  MpccController ctrl;
+  // Walk controller forward to s ~= 2.5 m so s_hint_ is far past the 0.5 m
+  // backward projection window from s = 0.
+  double x = 1.0;
+  double vx = 0.0;
+  MpccOutput mid_out;
+  for (int tick = 0; tick < 60; ++tick) {
+    mid_out = ctrl.step(path, geometry::SE2<double>(0.0, {x, 2.0}), vx, 0.0,
+                        0.0, 0.02, SpeedsFrame::kField);
+    x += 0.5 * (vx + mid_out.vx_mps) * 0.02;
+    vx = mid_out.vx_mps;
+    if (mid_out.progress_s_m > 2.2) break;
+  }
+  ASSERT_GT(mid_out.progress_s_m, 2.0);
+
+  const SpatialSample* old_data = path.samples().data();
+  const std::size_t old_size = path.samples().size();
+  const double old_length = path.total_length_m();
+  const std::uint64_t old_id = path.id();
+
+  // Copy-assign an in-place alliance flip into the same SpatialPath object so
+  // std::vector reuses the existing sample buffer address with identical count
+  // and total length.
+  const SpatialPath flipped = path.flipped(AllianceFlip::kRotate, field);
+  path = flipped;
+  EXPECT_EQ(path.samples().data(), old_data);
+  EXPECT_EQ(path.samples().size(), old_size);
+  EXPECT_DOUBLE_EQ(path.total_length_m(), old_length);
+  EXPECT_GT(path.id(), old_id);
+
+  // First step at the flipped path's start (s = 0) must reset s_hint_ and
+  // warm-start immediately rather than projecting near stale s_hint_ >= 2.0 m.
+  const MpccOutput after_flip = ctrl.step(path, path.initial_pose(), 0.0, 0.0,
+                                          0.0, 0.02, SpeedsFrame::kField);
+  EXPECT_FALSE(after_flip.used_fallback);
+  EXPECT_LT(after_flip.progress_s_m, 0.05);
+  EXPECT_LT(after_flip.vx_mps, 0.0);
+
+  // Same guarantee for an in-place rebuild via FromWaypoints.
+  const std::uint64_t flipped_id = path.id();
+  const SpatialPath rebuilt = SpatialPath::FromWaypoints(wps);
+  path = rebuilt;
+  EXPECT_EQ(path.samples().data(), old_data);
+  EXPECT_EQ(path.samples().size(), old_size);
+  EXPECT_GT(path.id(), flipped_id);
+  const MpccOutput after_rebuild = ctrl.step(
+      path, path.initial_pose(), 0.0, 0.0, 0.0, 0.02, SpeedsFrame::kField);
+  EXPECT_FALSE(after_rebuild.used_fallback);
+  EXPECT_LT(after_rebuild.progress_s_m, 0.05);
+  EXPECT_GT(after_rebuild.vx_mps, 0.0);
 }
 
 }  // namespace

@@ -25,10 +25,14 @@ struct DcMotorSpec {
   double free_current_a_at_12v{2.0};
   double stall_torque_nm_at_12v{7.09};
 
-  // Published manufacturer specifications (CTRE / ReCalc):
-  //   Kraken X60: 6000 rpm, 366 A stall, 2.0 A free, 7.09 N*m stall
-  //   Kraken X44: 7530 rpm, 275 A stall, 2.0 A free, 4.05 N*m stall
-  //   Falcon 500: 6380 rpm, 257 A stall, 1.5 A free, 4.69 N*m stall
+  // Published manufacturer specifications (CTRE / WestCoast Products datasheets
+  // and ReCalc FRC motor database, 12.0 V nominal):
+  //   Kraken X60 (CTRE/WCP, non-FOC): 6000 rpm free, 366 A stall, 2.0 A free,
+  //     7.09 N*m stall (ReCalc / CTRE Kraken X60 datasheet).
+  //   Kraken X44 (CTRE/WCP, non-FOC): 7530 rpm free, 275 A stall, 2.0 A free,
+  //     4.05 N*m stall (ReCalc / CTRE Kraken X44 datasheet).
+  //   Falcon 500 (CTRE/VEXpro, non-FOC): 6380 rpm free, 257 A stall, 1.5 A
+  //     free, 4.69 N*m stall (ReCalc / CTRE Falcon 500 datasheet).
   static constexpr DcMotorSpec KrakenX60() noexcept {
     return {6000.0 / 60.0, 366.0, 2.0, 7.09};
   }
@@ -118,6 +122,11 @@ inline double LimitWindingVoltage(const DcMotorSpec& motor,
 // acceleration `(ax_body_mps2, ay_body_mps2)` for a chassis of mass `mass_kg`
 // and CG height `cg_height_m` above ground over `module_count` wheels at body
 // offsets `(xs[i], ys[i])`.
+//
+// Geometry assumption: the horizontal center of gravity is assumed directly
+// over the module-coordinate origin (`cg_x_m = cg_y_m = 0`; only vertical CG
+// height `cg_height_m` is modeled). Express `(xs[i], ys[i])` relative to the
+// CG if a robot has a significant horizontal CG offset.
 //
 // Invariants (0 heap allocations, noexcept):
 // - When `cg_height_m <= 0`, writes uniform static load `mass_kg * g / N`.

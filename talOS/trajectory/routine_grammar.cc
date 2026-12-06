@@ -39,9 +39,10 @@ std::vector<std::string_view> SplitTokens(std::string_view text) {
   return out;
 }
 
-// Strict positive wait-duration parser matching autonomous ParseStrictSeconds:
+// Strict wait-duration parser matching autonomous ParseStrictSeconds:
 // rejects leading '+', '-', whitespace, hex floats (0x...), non-finite values,
-// zero, negative durations, and values > kMaxTime_s.
+// zero, negative durations, sub-precision values < kMinRoutineWait_s (1e-5 s),
+// and values > kMaxTime_s.
 bool ParseStrictPositiveSeconds(std::string_view token, double& out) noexcept {
   if (token.empty()) return false;
   const char first = token.front();
@@ -57,7 +58,7 @@ bool ParseStrictPositiveSeconds(std::string_view token, double& out) noexcept {
   char* end = nullptr;
   const double v = std::strtod(buf.c_str(), &end);
   if (errno == ERANGE || end != buf.c_str() + buf.size() || !std::isfinite(v) ||
-      !(v > 0.0) || v > kMaxTime_s) {
+      !(v >= kMinRoutineWait_s) || v > kMaxTime_s) {
     return false;
   }
   out = v;
@@ -80,9 +81,9 @@ bool ParseStrictSizeT(std::string_view token, std::size_t& out) noexcept {
 }
 
 std::string FormatPositiveSeconds(double v) {
-  if (!(std::isfinite(v) && v > 0.0 && v <= kMaxTime_s)) {
+  if (!(std::isfinite(v) && v >= kMinRoutineWait_s && v <= kMaxTime_s)) {
     throw std::invalid_argument(
-        "FormatRoutineStep: wait_s must be finite in (0, kMaxTime_s]");
+        "FormatRoutineStep: wait_s must be finite in [1e-5, kMaxTime_s]");
   }
   char buf[64];
   const int n = std::snprintf(buf, sizeof(buf), "%.6f", v);
@@ -115,6 +116,32 @@ bool IsValidRoutineIdentifier(std::string_view token) noexcept {
     if (!IsAsciiAlphaNumOrUnderscore(c) && c != '-' && c != '.') {
       return false;
     }
+  }
+  return true;
+}
+
+bool IsValidRoutineSegment(std::string_view token) noexcept {
+  constexpr std::size_t kMaxSegmentBytes = 24;
+  if (token.empty() || token.size() > kMaxSegmentBytes) {
+    return false;
+  }
+  if (token.front() < 'a' || token.front() > 'z') {
+    return false;
+  }
+  if (token.back() == '_') {
+    return false;
+  }
+  bool prev_underscore = false;
+  for (const char c : token) {
+    const bool valid =
+        (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+    if (!valid) {
+      return false;
+    }
+    if (c == '_' && prev_underscore) {
+      return false;
+    }
+    prev_underscore = (c == '_');
   }
   return true;
 }
@@ -184,7 +211,7 @@ RoutineStepParseResult ParseRoutineStep(std::string_view text) {
     double seconds = 0.0;
     if (!ParseStrictPositiveSeconds(tokens[1], seconds)) {
       return FailStep(
-          "'wait' duration must be a finite positive number <= 3600 s");
+          "'wait' duration must be a finite number in [1e-5, 3600] s");
     }
     RoutineStep step;
     step.kind = RoutineStepKind::kWait;
@@ -201,8 +228,8 @@ RoutineStepParseResult ParseRoutineStep(std::string_view text) {
     RoutineStep step;
     step.kind = RoutineStepKind::kStop;
     if (colon == std::string_view::npos) {
-      if (!IsValidRoutineIdentifier(arg)) {
-        return FailStep("'stop' has invalid subsystem identifier '" +
+      if (!IsValidRoutineSegment(arg)) {
+        return FailStep("'stop' has invalid subsystem segment '" +
                         std::string(arg) + "'");
       }
       step.target = std::string(arg);
@@ -213,12 +240,12 @@ RoutineStepParseResult ParseRoutineStep(std::string_view text) {
         return FailStep(
             "'stop' expects at most one ':' in '<subsystem>:<source>'");
       }
-      if (!IsValidRoutineIdentifier(sub)) {
-        return FailStep("'stop' has invalid subsystem identifier '" +
+      if (!IsValidRoutineSegment(sub)) {
+        return FailStep("'stop' has invalid subsystem segment '" +
                         std::string(sub) + "'");
       }
-      if (!IsValidRoutineIdentifier(src)) {
-        return FailStep("'stop' has invalid source identifier '" +
+      if (!IsValidRoutineSegment(src)) {
+        return FailStep("'stop' has invalid source segment '" +
                         std::string(src) + "'");
       }
       step.target = std::string(sub);
@@ -265,12 +292,12 @@ std::string FormatRoutineStep(const RoutineStep& step) {
       }
       return "start " + step.target;
     case RoutineStepKind::kStop:
-      if (!IsValidRoutineIdentifier(step.target)) {
+      if (!IsValidRoutineSegment(step.target)) {
         throw std::invalid_argument(
             "FormatRoutineStep: invalid stop subsystem");
       }
       if (step.source) {
-        if (!IsValidRoutineIdentifier(*step.source)) {
+        if (!IsValidRoutineSegment(*step.source)) {
           throw std::invalid_argument("FormatRoutineStep: invalid stop source");
         }
         return "stop " + step.target + ":" + *step.source;

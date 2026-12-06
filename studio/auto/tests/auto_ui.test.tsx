@@ -208,6 +208,10 @@ test('routine grammar validation and comment-preserving autonomous.toml diff', (
       'wait +1.5',
       'wait 0',
       'wait -0',
+      'wait 1e-7',
+      'stop Arm-1:teleop',
+      'stop arm__1',
+      'stop arm_',
       'follow center_cycle split -1',
       'fly_away now',
     ],
@@ -217,7 +221,7 @@ test('routine grammar validation and comment-preserving autonomous.toml diff', (
     ctx,
   );
   assert.equal(bad.ok, false);
-  assert.equal(bad.errors.length, 7);
+  assert.equal(bad.errors.length, 11);
 
   // Empty routines, follow ... split <n>, and stop <subsystem>[:<source>] match
   // C++ RoutineGrammar parity.
@@ -646,6 +650,24 @@ test('SSR renders header trust states, single-item inspector with provenance, an
   assert.ok(wpInspectorHtml.includes('Waypoint W1'));
   assert.ok(wpInspectorHtml.includes('Live-stamp provenance'));
   assert.ok(wpInspectorHtml.includes('10.0.0.2:5800'));
+
+  const obsInspectorHtml = renderToStaticMarkup(
+    React.createElement(RightInspector, {
+      spec,
+      evaluation,
+      routine: project.routines[0],
+      routineValidation: null,
+      actions: project.actions,
+      alliance: 'blue',
+      selection: {kind: 'obstacle', index: 0},
+      isViewerMode: false,
+      onMutateSpec: () => {},
+      onUpdateStep: () => {},
+      onRequestDeleteSelection: () => {},
+    }),
+  );
+  assert.ok(obsInspectorHtml.includes('Soft MPCC avoidance preference'));
+  assert.ok(obsInspectorHtml.includes('max_path_error_m'));
 
   const railHtml = renderToStaticMarkup(
     React.createElement(LeftRail, {

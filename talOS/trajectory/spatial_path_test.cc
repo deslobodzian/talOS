@@ -7,11 +7,16 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <numbers>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "talOS/trajectory/choreo.h"
@@ -243,6 +248,10 @@ TEST(SpatialPathTest, JsonLoaderValidAndFailClosedErrors) {
        R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":1e7},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
       {"radius below minimum bound",
        R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"obstacles":[{"x_m":1,"y_m":0,"radius_m":1e-6}]})"},
+      {"sample_spacing_m below 5 mm floor",
+       R"({"version":1,"sample_spacing_m":0.00002,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
+      {"sample_spacing_m just below 5 mm floor",
+       R"({"version":1,"sample_spacing_m":0.0049,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
   };
   for (const auto& [label, doc] : bad_cases) {
     SCOPED_TRACE(label);
@@ -258,6 +267,34 @@ TEST(SpatialPathTest, JsonLoaderValidAndFailClosedErrors) {
       LoadSpatialPathFile("/nonexistent/talos_spatial_path_missing.path.json");
   EXPECT_FALSE(missing);
   EXPECT_FALSE(missing.error.empty());
+
+  // Enforce kMinSampleSpacing_m (0.005 m) in FromWaypoints, FromSpec, and
+  // ParseSpatialPathSpec so project()'s 2 m window stays bounded <= 400
+  // segments (RULES.md 3).
+  const std::vector<SpatialWaypoint> two_wps{
+      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0},
+      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0},
+  };
+  EXPECT_THROW(
+      (void)SpatialPath::FromWaypoints(two_wps, {}, {}, {}, {}, 0.00002),
+      std::invalid_argument);
+  EXPECT_THROW(
+      (void)SpatialPath::FromWaypoints(two_wps, {}, {}, {}, {}, 0.0049),
+      std::invalid_argument);
+  EXPECT_NO_THROW((void)SpatialPath::FromWaypoints(two_wps, {}, {}, {}, {},
+                                                   kMinSampleSpacing_m));
+  SpatialPathSpec fine_spec;
+  fine_spec.sample_spacing_m = 0.00002;
+  fine_spec.waypoints = {
+      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0},
+      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0},
+  };
+  EXPECT_THROW((void)SpatialPath::FromSpec(fine_spec), std::invalid_argument);
+  fine_spec.sample_spacing_m = kMinSampleSpacing_m;
+  EXPECT_NO_THROW((void)SpatialPath::FromSpec(fine_spec));
+  EXPECT_TRUE(ParseSpatialPathSpec(
+      R"({"version":1,"sample_spacing_m":0.005,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      "min_spacing.path.json"));
 }
 
 // Guards: AllianceFlip::kRotate preserves curvature and double-flips to the
@@ -671,6 +708,286 @@ TEST(SpatialPathTest, EvaluateSpatialPathComputesWheelGripVoltageAndClearance) {
   EXPECT_EQ(eval.markers[1].name, "mid");
   EXPECT_NEAR(eval.markers[1].x_m, path.sample(2.0).x_m, 1e-9);
   EXPECT_NEAR(eval.markers[1].y_m, path.sample(2.0).y_m, 1e-9);
+}
+
+// Guards: SpatialPath::id() is 0 for an empty path and strictly monotonically
+// increasing across every non-empty construction (FromWaypoints, FromSpec,
+// FromTrajectory, flipped), even for identical inputs.
+// REQ-DEV-13, REQ-DEV-14
+TEST(SpatialPathTest, MonotonicGenerationIdAcrossAllConstructors) {
+  const SpatialPath empty;
+  EXPECT_EQ(empty.id(), 0U);
+
+  const std::vector<SpatialWaypoint> wps{
+      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0},
+      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0},
+  };
+  const SpatialPath p1 = SpatialPath::FromWaypoints(wps);
+  const SpatialPath p2 = SpatialPath::FromWaypoints(wps);
+  EXPECT_GT(p1.id(), 0U);
+  EXPECT_GT(p2.id(), p1.id());
+
+  SpatialPathSpec spec;
+  spec.waypoints = {
+      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0},
+      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0},
+  };
+  const SpatialPath p3 = SpatialPath::FromSpec(spec);
+  EXPECT_GT(p3.id(), p2.id());
+
+  const LoadResult loaded =
+      LoadChoreoFile(FixturePath("TALOS_TRAJECTORY_CURVE"));
+  ASSERT_TRUE(loaded) << loaded.error;
+  const SpatialPath p4 = SpatialPath::FromTrajectory(loaded.trajectory, 0.25);
+  EXPECT_GT(p4.id(), p3.id());
+
+  const FieldDimensions field{.length_m = 16.0, .width_m = 8.0};
+  const SpatialPath p5 = p4.flipped(AllianceFlip::kRotate, field);
+  EXPECT_GT(p5.id(), p4.id());
+  const SpatialPath empty_flipped = empty.flipped(AllianceFlip::kRotate, field);
+  EXPECT_EQ(empty_flipped.id(), 0U);
+}
+
+// Guards: ParseSpatialPathSpec and ParseSpatialPath never crash, never throw
+// uncaught exceptions, always bound error strings to <= 256 bytes, and never
+// accept malformed schemas across 600+ seeded mutated, truncated, deeply
+// nested, unicode/control-char, duplicate-key, extreme-number, and random
+// JSON inputs.
+// REQ-DEV-13
+TEST(SpatialPathTest,
+     JsonParserFuzzAndMalformedInputsNeverCrashOrAcceptBadSchema) {
+  constexpr std::string_view kSource = "fuzz.path.json";
+  constexpr std::size_t kMaxErrorBytes = 256U;
+  const std::string valid_seed = R"({
+    "version": 1,
+    "name": "seed_path",
+    "sample_spacing_m": 0.05,
+    "default_corridor_m": 0.25,
+    "default_max_speed_mps": 4.0,
+    "default_max_accel_mps2": 4.0,
+    "waypoints": [
+      {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0, "corridor_m": 0.25, "tangent_rad": 0.0, "tangent_strength": 1.0, "provenance": {"source": "live", "timestamp_iso": "2026-04-01T00:00:00Z", "pose_std_m": 0.01}},
+      {"x_m": 3.0, "y_m": 1.0, "yaw_rad": 0.5, "stop": true, "stop_dwell_s": 0.1}
+    ],
+    "zones": [
+      {"name": "z1", "s_start_m": 0.5, "s_end_m": 2.0, "max_linear_mps": 2.0, "max_linear_accel_mps2": 2.5, "corridor_m": 0.15}
+    ],
+    "obstacles": [
+      {"name": "o1", "x_m": 1.5, "y_m": 1.0, "radius_m": 0.3}
+    ],
+    "events": [
+      {"name": "e1", "s_m": 1.0, "action": "do aim"}
+    ]
+  })";
+  ASSERT_TRUE(ParseSpatialPathSpec(valid_seed, kSource));
+  ASSERT_TRUE(ParseSpatialPath(valid_seed, kSource));
+
+  std::size_t total_inputs = 0;
+  auto check_input = [&](std::string_view doc, bool must_reject,
+                         std::string_view label) {
+    ++total_inputs;
+    SpatialPathSpecLoadResult spec_res;
+    SpatialPathLoadResult path_res;
+    EXPECT_NO_THROW(spec_res = ParseSpatialPathSpec(doc, kSource)) << label;
+    EXPECT_NO_THROW(path_res = ParseSpatialPath(doc, kSource)) << label;
+    if (must_reject) {
+      EXPECT_FALSE(spec_res) << label;
+      EXPECT_FALSE(path_res) << label;
+    }
+    if (!spec_res) {
+      EXPECT_TRUE(spec_res.error.starts_with("fuzz.path.json: ")) << label;
+      EXPECT_LE(spec_res.error.size(), kMaxErrorBytes) << label;
+    } else {
+      // Any input accepted by ParseSpatialPathSpec must build a valid
+      // SpatialPath and round-trip cleanly through canonical serialization.
+      ASSERT_TRUE(path_res) << label << ": " << path_res.error;
+      std::string ser;
+      EXPECT_NO_THROW(ser = SerializeSpatialPathSpec(spec_res.spec)) << label;
+      const SpatialPathSpecLoadResult reparsed =
+          ParseSpatialPathSpec(ser, kSource);
+      EXPECT_TRUE(reparsed) << label << ": " << reparsed.error;
+    }
+    if (!path_res) {
+      EXPECT_TRUE(path_res.path.empty()) << label;
+      EXPECT_TRUE(path_res.error.starts_with("fuzz.path.json: ")) << label;
+      EXPECT_LE(path_res.error.size(), kMaxErrorBytes) << label;
+    }
+  };
+
+  // 1. Deeply nested containers (objects and arrays beyond
+  // kMaxJsonNestingDepth).
+  for (const std::size_t depth : {32U, 64U, 65U, 128U, 512U, 2000U}) {
+    std::string nested_arr(depth, '[');
+    nested_arr.append("0");
+    nested_arr.append(depth, ']');
+    check_input(nested_arr, /*must_reject=*/true, "nested_array");
+
+    std::string nested_obj;
+    nested_obj.reserve(depth * 6U + 4U);
+    for (std::size_t i = 0; i < depth; ++i) nested_obj += "{\"a\":";
+    nested_obj += "1";
+    nested_obj.append(depth, '}');
+    check_input(nested_obj, /*must_reject=*/true, "nested_object");
+  }
+
+  // 2. Duplicate keys across all object levels (including Unicode-escaped
+  // keys).
+  const std::vector<std::string> duplicate_key_docs{
+      R"({"version":1,"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":1,"ver\u0073ion":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"x\u005fm":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"zones":[{"s_start_m":0,"s_start_m":0.1,"s_end_m":1}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"obstacles":[{"x_m":1,"y_m":0,"radius_m":0.3,"radius_m":0.4}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"a","name":"b","s_m":0.5}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"provenance":{"source":"a","source":"b","timestamp_iso":"","pose_std_m":0}},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+  };
+  for (const std::string& doc : duplicate_key_docs) {
+    check_input(doc, /*must_reject=*/true, "duplicate_key");
+  }
+
+  // 3. Extreme, non-standard, and out-of-range numeric tokens.
+  const std::vector<std::string> extreme_nums{
+      "1e308",
+      "1e309",
+      "-1e309",
+      "1e-324",
+      "99999999999999999999999999999",
+      "18446744073709551615",
+      "-9223372036854775808",
+      "NaN",
+      "Infinity",
+      "-Infinity",
+      "01",
+      ".5",
+      "1.",
+      "1e+",
+      "0x10",
+      "9.99e-6",
+      "1.000001e6",
+      "-1e6",
+      "1e7",
+      "null",
+      "true",
+      "\"1\"",
+      "[]",
+      "{}",
+  };
+  for (const std::string& num : extreme_nums) {
+    check_input(
+        R"({"version":1,"default_max_speed_mps":)" + num +
+            R"(,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+        /*must_reject=*/true, "extreme_speed_" + num);
+    check_input(
+        R"({"version":1,"waypoints":[{"x_m":)" + num +
+            R"(,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+        // Note: 1e-324 and 9.99e-6 are valid coordinates near 0, so only
+        // require rejection when not one of those two tiny finite coordinates.
+        /*must_reject=*/(num != "1e-324" && num != "9.99e-6"),
+        "extreme_coord_" + num);
+    check_input(
+        R"({"version":)" + num +
+            R"(,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+        /*must_reject=*/true, "extreme_version_" + num);
+  }
+
+  // 4. Unicode, control characters, NUL bytes, lone surrogates, and long keys.
+  const std::string long_key(500U, 'k');
+  const std::string kTwoWpsTail =
+      R"(,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})";
+  const std::vector<std::string> unicode_and_schema_docs{
+      std::string("\0", 1),
+      std::string("{\"version\":1,\0\"waypoints\":[]}", 29),
+      std::string("{\"version\":1,\"name\":\"\x01\x02\x1f\"") + kTwoWpsTail,
+      std::string("{\"version\":1,\"name\":\"\\uD800\"") + kTwoWpsTail,
+      std::string("{\"version\":1,\"name\":\"\xff\xfe\xfd\"") + kTwoWpsTail,
+      "{\"version\":1,\"" + long_key + "\":1" + kTwoWpsTail,
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":0,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"markers":[],"events":[]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"zones":[{"s_start_m":1.0,"s_end_m":1.0}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"zones":[{"s_start_m":0.5,"s_end_m":5.0}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"","s_m":0.5}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"bad","s_m":5.0}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"stop":"true"},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"provenance":{"source":"","timestamp_iso":"t","pose_std_m":0}},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"provenance":{"source":"s","timestamp_iso":123,"pose_std_m":0}},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"provenance":{"source":"s","timestamp_iso":"t","pose_std_m":-0.1}},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"([1, 2, 3])",
+      R"("just a string")",
+      R"(42)",
+      R"(null)",
+      "",
+  };
+  for (const std::string& doc : unicode_and_schema_docs) {
+    check_input(doc, /*must_reject=*/true, "unicode_or_schema");
+  }
+
+  // 5. Truncations of valid_seed across every 10-byte stride.
+  for (std::size_t len = 0; len < valid_seed.size(); len += 10U) {
+    check_input(std::string_view(valid_seed).substr(0, len),
+                /*must_reject=*/true, "truncate_" + std::to_string(len));
+  }
+
+  // 6. 300 deterministic seeded byte-level mutations of valid_seed.
+  std::mt19937 rng(0x5A17F00DU);
+  for (int i = 0; i < 300; ++i) {
+    std::string mutated = valid_seed;
+    const int ops = 1 + static_cast<int>(rng() % 5U);
+    for (int op = 0; op < ops && !mutated.empty(); ++op) {
+      const std::size_t pos = rng() % mutated.size();
+      switch (rng() % 6U) {
+        case 0:  // bit flip
+        {
+          const auto cur = static_cast<unsigned char>(mutated[pos]);
+          const auto mask = static_cast<unsigned char>(1U << (rng() % 8U));
+          mutated[pos] = static_cast<char>(cur ^ mask);
+          break;
+        }
+        case 1:  // byte delete
+          mutated.erase(pos, 1U);
+          break;
+        case 2:  // inject control / NUL / high UTF-8 / quote / brace
+        {
+          static constexpr std::array<char, 10> kSpecial = {
+              '\0', '\x07', '\x1f', '"', '\\', '{', '}', '[', ']', '\xff'};
+          mutated.insert(pos, 1U, kSpecial[rng() % kSpecial.size()]);
+          break;
+        }
+        case 3:  // truncate
+          mutated.resize(pos);
+          break;
+        case 4:  // duplicate slice
+        {
+          const std::size_t span =
+              std::min<std::size_t>(1U + (rng() % 32U), mutated.size() - pos);
+          mutated.insert(pos, mutated.substr(pos, span));
+          break;
+        }
+        default:  // replace with random byte
+          mutated[pos] = static_cast<char>(rng() & 0xFFU);
+          break;
+      }
+    }
+    check_input(mutated, /*must_reject=*/false, "mutated_" + std::to_string(i));
+  }
+
+  // 7. 200 deterministic seeded pure random binary / JSON-alphabet strings.
+  static constexpr std::string_view kJsonAlphabet =
+      "{}[]:,\"'0123456789.-+eEtruefalsn\\u\n\t \0\x01\xff";
+  for (int i = 0; i < 200; ++i) {
+    const std::size_t len = rng() % 300U;
+    std::string garbage;
+    garbage.reserve(len);
+    for (std::size_t j = 0; j < len; ++j) {
+      if (i % 2 == 0) {
+        garbage.push_back(kJsonAlphabet[rng() % kJsonAlphabet.size()]);
+      } else {
+        garbage.push_back(static_cast<char>(rng() & 0xFFU));
+      }
+    }
+    check_input(garbage, /*must_reject=*/true, "garbage_" + std::to_string(i));
+  }
+
+  EXPECT_GE(total_inputs, 600U);
 }
 
 }  // namespace

@@ -27,7 +27,10 @@ cycle-time, dynamic speed limit, and per-wheel grip (`FL/FR/RL/RR`) feasibility.
   comment-preserving unified diff against `autonomous.toml`).
 - **Right inspector:** renders only the single selected entity (waypoint, zone,
   obstacle, event marker, or routine step) with explicit units, `Requested vs.
-  Actual` clamping notices, and live-stamp provenance.
+  Actual` clamping notices, and live-stamp provenance. Obstacles and spatial
+  corridors are **soft MPCC constraints** (preferred avoidance, not a hard
+  clearance guarantee; the autonomous node's `max_path_error_m` enforces the
+  hard safety bound).
 - **Narrow viewports (`< 768px`):** switches cleanly into read-only Viewer mode
   with geometry dragging disabled and an explicit banner notice.
 

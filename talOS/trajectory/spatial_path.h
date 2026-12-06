@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <span>
@@ -24,6 +25,11 @@ namespace talos::trajectory {
 
 // Supported `.path.json` schema version.
 inline constexpr int kSpatialPathSchemaVersion = 1;
+
+// Minimum arc-length sample spacing (m): 5 mm bounds SpatialPath::project()'s
+// default 2.0 m local window to at most 400 segments, enforcing true O(1)
+// per-tick runtime (RULES.md 3).
+inline constexpr double kMinSampleSpacing_m = 0.005;
 
 // One control point of a spatial path, in the field frame.
 struct SpatialWaypoint {
@@ -170,6 +176,11 @@ class SpatialPath {
                                     double sample_step_m = 0.02);
 
   bool empty() const noexcept { return samples_.empty(); }
+  // Monotonic non-zero generation identifier assigned on every non-empty
+  // construction (FromWaypoints, FromSpec, FromTrajectory, flipped); 0 for an
+  // empty path. Allows controllers to detect in-place path replacement or
+  // alliance flips regardless of buffer address reuse.
+  std::uint64_t id() const noexcept { return id_; }
   double total_length_m() const noexcept { return total_length_m_; }
 
   // Integral of ds / max(speed_hint_mps, v_min) over [0, total_length_m()].
@@ -226,6 +237,7 @@ class SpatialPath {
   double total_length_m_ = 0;
   double step_m_ = 0;
   double estimated_duration_s_ = 0;
+  std::uint64_t id_ = 0;
 };
 
 // Fires each SpatialEventMarker of a SpatialPath at most once, in s_m order,

@@ -3,6 +3,7 @@
 #include <Eigen/Dense>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -53,6 +54,11 @@ constexpr std::size_t kMaxJsonNestingDepth = 64;
 
 // Minimum non-zero chord or tangent length.
 constexpr double kMinChord_m = 1e-6;
+
+std::uint64_t NextSpatialPathId() noexcept {
+  static std::atomic<std::uint64_t> next_id{1};
+  return next_id.fetch_add(1, std::memory_order_relaxed);
+}
 
 struct Vec2 {
   double x = 0;
@@ -189,9 +195,9 @@ void ValidateLimitsAndStep(const SpatialSpeedLimits& limits,
         "SpatialPath: hint_limits.max_centripetal_accel_mps2 must be finite "
         "and positive");
   }
-  if (!(std::isfinite(sample_step_m) && sample_step_m > 0.0)) {
+  if (!(std::isfinite(sample_step_m) && sample_step_m >= kMinSampleSpacing_m)) {
     throw std::invalid_argument(
-        "SpatialPath: sample_step_m must be finite and positive");
+        "SpatialPath: sample_step_m must be finite and >= 0.005 m");
   }
 }
 
@@ -718,7 +724,8 @@ SpatialPath::SpatialPath(std::vector<SpatialSample> samples,
       stop_arc_lengths_(std::move(stop_arc_lengths)),
       total_length_m_(total_length_m),
       step_m_(step_m),
-      estimated_duration_s_(estimated_duration_s) {}
+      estimated_duration_s_(estimated_duration_s),
+      id_(samples_.empty() ? 0U : NextSpatialPathId()) {}
 
 SpatialPath SpatialPath::FromWaypoints(
     std::span<const SpatialWaypoint> waypoints,
@@ -1383,7 +1390,9 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
       spec.name = it->get<std::string>();
     }
     if (const auto v = OptionalFiniteNumber(root, "sample_spacing_m", "file")) {
-      ValidateSpecPositive(*v, "file", "sample_spacing_m");
+      if (!(*v >= kMinSampleSpacing_m && *v <= kMaxSpecScalarValue)) {
+        throw FieldError("file", "sample_spacing_m", "must be in [0.005, 1e6]");
+      }
       spec.sample_spacing_m = *v;
     }
     if (const auto v =

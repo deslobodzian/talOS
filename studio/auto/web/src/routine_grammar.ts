@@ -37,7 +37,17 @@ export interface ParsedRoutineStep {
 }
 
 const IDENT_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+const NAMING_SEGMENT_RE = /^[a-z](?:[a-z0-9]|_(?=[a-z0-9]))*$/;
+const MAX_NAMING_SEGMENT_LEN = 24;
 const STRICT_POS_NUM_RE = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function isValidNamingSegment(token: string): boolean {
+  return (
+    token.length > 0 &&
+    token.length <= MAX_NAMING_SEGMENT_LEN &&
+    NAMING_SEGMENT_RE.test(token)
+  );
+}
 
 export function parseRoutineStep(raw: string): ParsedRoutineStep | null {
   const trimmed = raw.trim();
@@ -133,17 +143,17 @@ export function validateRoutineSteps(
 
     const arg = parts[1];
     if (verb === 'wait') {
-      // Strictly reject leading '+', '-', zero, non-finite, or > 15 s (matches C++ RoutineGrammar).
+      // Strictly reject leading '+', '-', zero, sub-1e-5, non-finite, or > 15 s (matches C++ RoutineGrammar).
       const secs = Number(arg);
       if (
         !STRICT_POS_NUM_RE.test(arg) ||
         !Number.isFinite(secs) ||
-        secs <= 0 ||
+        secs < 1e-5 ||
         secs > 15
       ) {
         errors.push({
           step_index: index,
-          message: `wait duration "${arg}" must be a positive unsigned number in (0, 15] s`,
+          message: `wait duration "${arg}" must be a positive unsigned number in [1e-5, 15] s`,
         });
       }
       return;
@@ -154,16 +164,20 @@ export function validateRoutineSteps(
       if (colon >= 0) {
         const subsys = arg.slice(0, colon);
         const source = arg.slice(colon + 1);
-        if (!IDENT_RE.test(subsys) || !IDENT_RE.test(source)) {
+        if (
+          source.includes(':') ||
+          !isValidNamingSegment(subsys) ||
+          !isValidNamingSegment(source)
+        ) {
           errors.push({
             step_index: index,
-            message: `Invalid stop target "${arg}" (expected "<subsystem>[:<source>]")`,
+            message: `Invalid stop target "${arg}" (expected NAMING.md "<subsystem>[:<source>]")`,
           });
         }
-      } else if (!IDENT_RE.test(arg)) {
+      } else if (!isValidNamingSegment(arg)) {
         errors.push({
           step_index: index,
-          message: `Invalid stop subsystem "${arg}"`,
+          message: `Invalid stop subsystem "${arg}" (must match NAMING.md segment: [a-z][a-z0-9_]*, <= 24 chars, no "__" or trailing "_")`,
         });
       }
       return;

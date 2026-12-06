@@ -21,6 +21,12 @@
 
 namespace talos::trajectory {
 
+// Minimum wait duration (s) accepted by ParseRoutineStep and formatted by
+// FormatRoutineStep; matches FormatRoutineStep's `%.6f` rounding floor so
+// `FormatRoutineStep(*ParseRoutineStep(s).step)` is total on every accepted
+// wait step.
+inline constexpr double kMinRoutineWait_s = 1e-5;
+
 enum class RoutineStepKind {
   kMpcc,
   kFollow,
@@ -40,8 +46,8 @@ struct RoutineStep {
   std::optional<std::size_t> split_index;
   // Optional target source for `stop <subsystem>:<source>`.
   std::optional<std::string> source;
-  // Wait duration in seconds for `wait <seconds>` (finite, strictly positive,
-  // <= kMaxTime_s).
+  // Wait duration in seconds for `wait <seconds>` (finite, in
+  // [kMinRoutineWait_s, kMaxTime_s]).
   double wait_s = 0.0;
 
   bool operator==(const RoutineStep& other) const = default;
@@ -59,6 +65,11 @@ struct RoutineStepParseResult {
 // (starts with ASCII letter, digit, or `_`; remaining characters in
 // `[A-Za-z0-9_.-]`).
 bool IsValidRoutineIdentifier(std::string_view token) noexcept;
+
+// Returns true iff `token` satisfies talOS NAMING.md segment rules for
+// `stop <subsystem>[:<source>]`: 1..24 bytes, starts with lowercase `[a-z]`,
+// contains only `[a-z0-9_]`, with no doubled `__` or trailing `_`.
+bool IsValidRoutineSegment(std::string_view token) noexcept;
 
 // Parses one autonomous routine step line (trimming leading/trailing ASCII
 // whitespace). Never throws; returns a descriptive error string on failure.

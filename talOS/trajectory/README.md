@@ -285,6 +285,7 @@ runaway clock.
 | `SpatialPath::FromWaypoints(waypoints, zones, obstacles, markers, hint_limits, sample_step_m)` | fits a smooth cubic Hermite / centripetal Catmull-Rom spline (honoring explicit `tangent_rad` and splitting tangents cleanly at `stop = true` waypoints without an explicit tangent), resamples uniformly in arc length at `<= sample_step_m`, unwraps headings continuously, applies zone corridor/speed/accel tightening, and computes `speed_hint_mps` via a 1D forward-backward curvature and acceleration pass stopping at `stop = true` waypoints and always at the final waypoint |
 | `SpatialPath::FromTrajectory(trajectory, corridor_m, hint_limits, sample_step_m)` | extracts arc-length geometry `(x(s), y(s), heading(s))`, tangent, curvature and `dheading_ds` from any time-indexed `Trajectory` (such as a Choreo file) and maps its timed `EventMarker`s to exact arc lengths `s(t_marker)` |
 | `sample(s_m)` | O(1) uniform-grid interpolation clamped to `[0, L]` (NaN clamps to 0); 0 allocations |
+| `id()` | monotonic non-zero atomic generation counter assigned on every non-empty construction (`FromWaypoints`, `FromSpec`, `FromTrajectory`, `flipped`); `0` for an empty path, so controllers detect in-place flips/rebuilds regardless of buffer address reuse |
 | `project(x_m, y_m, s_hint_m, backward_window_m, forward_window_m)` | O(1) continuous piecewise-segment local search in `[max(0, s_hint - back), min(L, s_hint + fwd)]` + golden-section refinement to `< 0.5 mm`, staying on the active branch of self-intersecting paths (figure-8, out-and-back); 0 allocations |
 | `estimated_duration_s()` | integral of `ds / max(speed_hint_mps, 0.25)` for finite autonomous step deadlines |
 | `flipped(flip, field)` | flips poses, tangents, headings, curvatures (`kMirror` negates curvature and `dheading_ds`; `kRotate` preserves both), and circular obstacles while preserving arc lengths and spatial markers |
@@ -324,9 +325,11 @@ event per line so editing a single waypoint produces a 1-line diff and
 }
 ```
 
-- Top-level optional defaults: `name`, `sample_spacing_m` (default `0.02`),
-  `default_corridor_m` (`0.25`), `default_max_speed_mps` (`4.0`),
-  `default_max_accel_mps2` (`4.0`).
+- Top-level optional defaults: `name`, `sample_spacing_m` (default `0.02`,
+  minimum `kMinSampleSpacing_m = 0.005 m` so `SpatialPath::project()`'s 2 m
+  default window spans at most 400 segments, enforcing bounded O(1) work per
+  `RULES.md 3`), `default_corridor_m` (`0.25`), `default_max_speed_mps`
+  (`4.0`), `default_max_accel_mps2` (`4.0`).
 - `waypoints` (required, `>= 2`): `x_m`, `y_m` (within `kMaxCoordinate_m`), and
   one of `yaw_rad` or `heading_rad` required; `corridor_m` (`> 0`),
   `tangent_rad`, `tangent_strength` (`> 0`), `stop` (`bool`, default `false`),
@@ -398,29 +401,51 @@ const auto out = mpcc.step(path, measured_pose, vx_mps, vy_mps, omega_radps,
   to `SpeedsFrame::kField` (matching `TrajectorySample` and simulation truth);
   pass `SpeedsFrame::kRobot` as `measured_frame` (or via `MpccInput`) when
   supplying robot-relative chassis velocity.
-- **Unconditional feasibility & zero allocations:** Soft corridor bounds and
-  soft circular-obstacle half-spaces use exact closed-form 2D L1 proximal
-  operators, so the solver stays feasible even after large mid-path shoves or
-  when obstacles intrude into the corridor. `step()`, `reset()`, and
-  `predicted_horizon()` perform zero heap allocations (`no_allocation_test`).
-- **Exact convex per-wheel RTI-ADMM (`config.dynamics`):** When
+- **Unconditional feasibility, soft constraints, & zero allocations:**
+  Circular obstacles and spatial corridors in `MpccController` are **soft L1
+  constraints** solved via exact closed-form 2D proximal operators — they
+  express preferred avoidance and lateral tracking rather than a hard geometric
+  clearance guarantee. Under large disturbances, conflicting geometry, or
+  actuator/traction limits, the solver stays unconditionally feasible by
+  allowing slack instead of failing; the autonomous node's `max_path_error_m`
+  enforces the hard safety bound. `step()`, `reset()`, and `predicted_horizon()`
+  perform zero heap allocations (`no_allocation_test`).
+- **Bounded-iteration convex per-wheel RTI-ADMM (`config.dynamics`):** When
   `config.dynamics` is set, the controller solves a 7-state, 9-input
-  (`u = [f_0x, f_0y, ..., f_3x, f_3y, v_s]`) time-varying LQR Riccati-ADMM with
-  a single per-tick Cholesky factorization, frozen per-stage `B_k(yaw_k)`,
-  `cg_height_m` quasi-static load transfer scaled by `dynamics_margin` (default
-  `0.90`), optional `wheel_force_balance_weight` (default `0.0`), self-consistent
-  battery-sag voltage tightening, and exact per-wheel `ProjectDiskIntersectStrip`
-  projection (omnidirectional disk near rest, `v_p < 0.05 m/s`). Under
-  `cg_height_m > 0`, the optimizer shifts launch force onto loaded rear wheels
-  and braking force onto loaded front wheels automatically. Without
-  `config.dynamics`, it runs the fast 4-input scalar-disk solver.
+  (`u = [f_0x, f_0y, ..., f_3x, f_3y, v_s]`, with wheel forces internally
+  normalized by `mass_kg * g / module_count` to `O(1)` dimensionless units)
+  time-varying LQR Riccati-ADMM with a single per-tick Cholesky factorization,
+  frozen per-stage `B_k(yaw_k)`, `cg_height_m` quasi-static load transfer scaled
+  by `dynamics_margin` (default `0.90`), optional `wheel_force_balance_weight`
+  (default `0.0`), self-consistent load-transfer and battery-sag tightening, and
+  exact per-wheel `ProjectDiskIntersectStrip` projection (omnidirectional disk
+  near rest, `v_p < 0.05 m/s`). Under `cg_height_m > 0`, the optimizer shifts
+  launch force onto loaded rear wheels and braking force onto loaded front
+  wheels automatically. Without `config.dynamics`, it runs the fast 4-input
+  scalar-disk solver.
+- **Bounded compute, stalled-caller clamp, and path identity:**
+  `MpccConfig::max_iterations` (default `30`) is capped at
+  `kMaxMpccIterations = 100` in the constructor (`RULES.md 3`).
+  `MpccConfig::max_step_s` (default `0.1 s`, validated in `(0, 1.0]`) clamps
+  `cmd_dt_s` inside `step()` so a stalled caller cannot integrate an unbounded
+  velocity jump. Path changes (including in-place alliance flips with the same
+  sample buffer and length) are detected via `SpatialPath::id()`, resetting
+  `s_hint_` and warm-start state immediately.
 - **Diagnostics and fallback contract:** `MpccOutput` reports `iterations`,
-  `primal_residual`, `dual_residual`, and `iteration_cap_hit`. Hitting
-  `max_iterations` sets `iteration_cap_hit = true` while still returning the
-  feasible projected iterate (`used_fallback = false`). `used_fallback = true`
-  is reserved for invalid/non-finite inputs, an empty path, or numerical
-  breakdown, falling back deterministically to the closed-form contouring law
-  projected into the dynamic envelope (or zero velocity on invalid inputs).
+  dimensionless Boyd/OSQP-normalized infinity-norm residuals `primal_residual =
+  r_prim / (1 + norm_prim)` and `dual_residual = r_dual / (1 + norm_dual)`
+  (computed over O(1) solver coordinates — local position/progress error in m,
+  velocity/progress rate in m/s, yaw rate in rad/s, scalar accelerations in
+  m/s^2 and rad/s^2, and dynamic wheel forces as dimensionless g-fractions
+  `f / (m*g/M)` — in the exact same dimensionless units as `primal_tolerance` /
+  `dual_tolerance`, default `3e-3`), and `iteration_cap_hit`. Hitting `max_iterations` sets `iteration_cap_hit = true`
+  while still returning the feasible projected stage-0 iterate (`used_fallback =
+  false`), which satisfies the linearized stage-0 dynamics/force bounds even
+  though a truncated iterate may be suboptimal relative to the converged QP
+  solution. `used_fallback = true` is reserved for invalid/non-finite inputs, an
+  empty path, or numerical breakdown, falling back deterministically to the
+  closed-form contouring law projected into the dynamic envelope (or zero
+  velocity on invalid inputs).
 - **Stop waypoints and completion:** Interior `stop = true` waypoints latch as
   temporary horizon caps until reached at low speed (preventing shortcutting on
   self-intersecting out-and-back paths). `finished` becomes true once within
@@ -434,9 +459,14 @@ formatter (`FormatRoutineStep`) for autonomous routine step strings shared
 between runtime autonomous nodes and Studio tooling: `mpcc <path>`,
 `follow <traj> [split <index>]`, `drive_to <pose>`, `wait <seconds>`,
 `do <action>`, `start <action>`, and `stop <subsystem>[:<source>]`. Wait
-durations must be strictly positive (`(0, kMaxTime_s]`, no sign prefix or
+durations must be finite in `[kMinRoutineWait_s, kMaxTime_s]` (`[1e-5, 3600] s`,
+matching `FormatRoutineStep`'s `%.6f` rounding floor so
+`FormatRoutineStep(*ParseRoutineStep(s).step)` is total, with no sign prefix or
 hex floats) and are parsed strictly with `std::strtod` (no floating-point
-`std::from_chars`, preserving macOS 13.4+ portability).
+`std::from_chars`, preserving macOS 13.4+ portability). For `stop`, both
+`<subsystem>` and optional `<source>` must satisfy `NAMING.md` segment rules
+(`IsValidRoutineSegment`: 1..24 bytes, starts with `[a-z]`, only `[a-z0-9_]`,
+no `__` or trailing `_`).
 
 ## Tests
 
@@ -445,19 +475,23 @@ hex floats) and are parsed strictly with `std::strtod` (no floating-point
 limiting, and quasi-static normal-force transfer.
 `straight_line_test` checks generated lines against trapezoids worked by hand.
 `spatial_path_test` covers spline arc-length accuracy, `FromTrajectory`,
-`.path.json` parsing/rejection, canonical JSON round-trip idempotence and
-1-line waypoint diff stability, `EvaluateSpatialPath`, alliance flip
+`.path.json` parsing/rejection and 600+ seeded fuzz/malformed inputs, canonical
+JSON round-trip idempotence and 1-line waypoint diff stability,
+`SpatialPath::id()` monotonicity, `EvaluateSpatialPath`, alliance flip
 double-flip identity, monotone projection on out-and-back and figure-8 paths,
 and `SpatialEventCursor`.
-`routine_grammar_test` covers parsing, canonical formatting, round-trips, and
-rejection across all seven routine step verbs.
+`routine_grammar_test` covers parsing, canonical formatting, round-trips,
+totality across the `1e-5 s` floor, and rejection across all seven routine step
+verbs.
 `mpcc_controller_test` runs closed-loop simulations across straight, square,
 S-curve, out-and-back, corner-cutting corridors, 0.8 m mid-path shoves,
 circular obstacle avoidance, alliance flip symmetry, non-finite fallbacks,
-`ProjectDiskIntersectStrip` variational inequality on 2000 randomized cases,
-`BatteryVoltageEstimator` load-sag + noise stability, and exact per-wheel
-RTI-ADMM dynamics, `Disk ∩ Strip`, `cg_height_m` weight-transfer load shifting,
-and residual/iteration-cap diagnostics. `no_allocation_test` proves zero heap
+`max_iterations` and `max_step_s` bounds, in-place path flip reset via
+`SpatialPath::id()`, `ProjectDiskIntersectStrip` variational inequality on 2000
+randomized cases, `BatteryVoltageEstimator` load-sag + noise stability,
+bounded-iteration per-wheel RTI-ADMM dynamics, `Disk ∩ Strip`, `cg_height_m`
+weight-transfer load shifting, and default-config (`max_iterations = 30`)
+nominal closed-loop convergence across dynamic and scalar modes. `no_allocation_test` proves zero heap
 allocations across all per-tick calls. `swerve_dynamics_parity_test` checks 1:1
 agreement (`< 5%`) against `PhysicsSimBackend::StepChassisDynamic` including
 `cg_height_m = 0.25` weight transfer.

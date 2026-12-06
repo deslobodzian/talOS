@@ -599,6 +599,15 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     ({evalObs.collided ? 'COLLISION' : 'Clear'})
                   </div>
                 )}
+                <div
+                  className="notice-box"
+                  data-testid="obstacle-soft-constraint-note"
+                >
+                  Soft MPCC avoidance preference (not a hard clearance
+                  guarantee; autonomous{' '}
+                  <span className="mono">max_path_error_m</span> enforces the
+                  hard safety bound).
+                </div>
               </>
             );
           })()}

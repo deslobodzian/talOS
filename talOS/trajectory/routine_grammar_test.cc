@@ -34,6 +34,10 @@ TEST(RoutineGrammarTest, ParsesFormatsAndRoundTripsAllVerbs) {
        RoutineStep{.kind = RoutineStepKind::kDriveTo, .target = "pose_a-1.0"}},
       {"wait 0.75",
        RoutineStep{.kind = RoutineStepKind::kWait, .wait_s = 0.75}},
+      {"wait 1e-5",
+       RoutineStep{.kind = RoutineStepKind::kWait, .wait_s = 1e-5}},
+      {"wait 0.00001",
+       RoutineStep{.kind = RoutineStepKind::kWait, .wait_s = 1e-5}},
       {"wait 3600",
        RoutineStep{.kind = RoutineStepKind::kWait, .wait_s = 3600.0}},
       {"do score_high",
@@ -42,6 +46,12 @@ TEST(RoutineGrammarTest, ParsesFormatsAndRoundTripsAllVerbs) {
        RoutineStep{.kind = RoutineStepKind::kStart, .target = "intake_run"}},
       {"stop intake",
        RoutineStep{.kind = RoutineStepKind::kStop, .target = "intake"}},
+      {"stop arm_1:teleop", RoutineStep{.kind = RoutineStepKind::kStop,
+                                        .target = "arm_1",
+                                        .source = "teleop"}},
+      {"stop abcdefghijklmnopqrstuvwx",
+       RoutineStep{.kind = RoutineStepKind::kStop,
+                   .target = "abcdefghijklmnopqrstuvwx"}},
       {"stop intake:auto", RoutineStep{.kind = RoutineStepKind::kStop,
                                        .target = "intake",
                                        .source = "auto"}},
@@ -94,6 +104,12 @@ TEST(RoutineGrammarTest, RejectsMalformedStepsAndInvalidFormatting) {
       "wait 0",
       "wait -0",
       "wait 0.0",
+      "wait 1e-300",
+      "wait 1e-9",
+      "wait 1e-7",
+      "wait 1e-6",
+      "wait 9.99e-6",
+      "wait 0.000009",
       "wait +1.5",
       "wait -0.1",
       "wait 3600.1",
@@ -112,6 +128,19 @@ TEST(RoutineGrammarTest, RejectsMalformedStepsAndInvalidFormatting) {
       "stop intake extra",
       "stop -bad:auto",
       "stop intake:-bad",
+      "stop Arm-1:teleop",
+      "stop Arm",
+      "stop arm-1",
+      "stop arm__1",
+      "stop arm_",
+      "stop _arm",
+      "stop 1arm",
+      "stop intake:Teleop",
+      "stop intake:bad-src",
+      "stop intake:a__b",
+      "stop intake:a_",
+      "stop abcdefghijklmnopqrstuvwxy",
+      "stop intake:abcdefghijklmnopqrstuvwxy",
   };
   for (const std::string& line : bad_lines) {
     SCOPED_TRACE(line);
@@ -138,6 +167,33 @@ TEST(RoutineGrammarTest, RejectsMalformedStepsAndInvalidFormatting) {
   EXPECT_THROW(
       (void)FormatRoutineStep({.kind = RoutineStepKind::kWait, .wait_s = 1e-9}),
       std::invalid_argument);
+  EXPECT_THROW(
+      (void)FormatRoutineStep({.kind = RoutineStepKind::kWait, .wait_s = 1e-7}),
+      std::invalid_argument);
+  EXPECT_THROW(
+      (void)FormatRoutineStep({.kind = RoutineStepKind::kWait, .wait_s = 1e-6}),
+      std::invalid_argument);
+  EXPECT_EQ(FormatRoutineStep({.kind = RoutineStepKind::kWait, .wait_s = 1e-5}),
+            "wait 0.00001");
+
+  // Totality property: every wait string accepted by ParseRoutineStep must
+  // format cleanly without throwing and re-parse to an accepted wait step.
+  const std::vector<std::string> wait_probe{
+      "wait 1e-12",     "wait 1e-7",      "wait 5e-7", "wait 1e-6",
+      "wait 9e-6",      "wait 9.99e-6",   "wait 1e-5", "wait 1.000001e-5",
+      "wait 0.001",     "wait 0.1234567", "wait 15.0", "wait 3600",
+      "wait 3600.0001",
+  };
+  for (const std::string& raw : wait_probe) {
+    SCOPED_TRACE(raw);
+    const RoutineStepParseResult parsed = ParseRoutineStep(raw);
+    if (!parsed) continue;
+    std::string formatted;
+    EXPECT_NO_THROW(formatted = FormatRoutineStep(*parsed.step));
+    const RoutineStepParseResult reparsed = ParseRoutineStep(formatted);
+    ASSERT_TRUE(reparsed) << reparsed.error;
+    EXPECT_EQ(FormatRoutineStep(*reparsed.step), formatted);
+  }
   EXPECT_THROW((void)FormatRoutineStep(
                    {.kind = RoutineStepKind::kWait,
                     .wait_s = std::numeric_limits<double>::quiet_NaN()}),
@@ -149,6 +205,16 @@ TEST(RoutineGrammarTest, RejectsMalformedStepsAndInvalidFormatting) {
   EXPECT_THROW((void)FormatRoutineStep({.kind = RoutineStepKind::kStop,
                                         .target = "intake",
                                         .source = "bad:src"}),
+               std::invalid_argument);
+  EXPECT_THROW((void)FormatRoutineStep({.kind = RoutineStepKind::kStop,
+                                        .target = "Arm-1",
+                                        .source = "teleop"}),
+               std::invalid_argument);
+  EXPECT_THROW((void)FormatRoutineStep(
+                   {.kind = RoutineStepKind::kStop, .target = "arm__1"}),
+               std::invalid_argument);
+  EXPECT_THROW((void)FormatRoutineStep(
+                   {.kind = RoutineStepKind::kStop, .target = "arm_"}),
                std::invalid_argument);
 }
 

@@ -4,19 +4,21 @@
 // Single-Factorization Riccati-ADMM (README.md).
 //
 // Strictly fixed-size (Eigen fixed matrices, zero heap allocations per tick),
-// unconditionally feasible via exact proximal operators for soft corridor and
-// soft circular-obstacle half-spaces:
+// unconditionally feasible via exact closed-form proximal operators for soft
+// corridor and soft circular-obstacle half-spaces:
 // - When `config.dynamics` is unset: fast 4-input field-acceleration
-//   Riccati-ADMM (`u = [ax, ay, alpha, v_s]`).
-// - When `config.dynamics` is set: exact convex per-wheel-force Real-Time
-//   Iteration (RTI) TV-LQR Riccati-ADMM (`u = [f_0x, f_0y, ..., f_3x, f_3y,
-//   v_s]`) with per-stage frozen `Disk ∩ Strip` projection
-//   (`ProjectDiskIntersectStrip`), quasi-static `cg_height_m` weight transfer,
-//   and battery sag modeling.
+//   bounded-iteration Riccati-ADMM (`u = [ax, ay, alpha, v_s]`).
+// - When `config.dynamics` is set: bounded-iteration convex per-wheel-force
+//   Real-Time Iteration (RTI) TV-LQR Riccati-ADMM (`u = [f_0x, f_0y, ...,
+//   f_3x, f_3y, v_s]`, internally normalized by static wheel normal force
+//   `mass_kg * g / module_count`) with per-stage frozen `Disk ∩ Strip`
+//   projection (`ProjectDiskIntersectStrip`), quasi-static `cg_height_m` weight
+//   transfer, and battery sag modeling.
 
 #include <Eigen/Dense>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 
@@ -29,6 +31,10 @@ namespace talos::trajectory {
 
 // Prediction horizon steps (N * dt_s lookahead; default 20 * 0.05 = 1.0 s).
 inline constexpr int kMpccHorizon = 20;
+
+// Hard upper bound on MpccConfig::max_iterations to guarantee bounded per-tick
+// worst-case compute time inside control loops (RULES.md 3).
+inline constexpr int kMaxMpccIterations = 100;
 
 // Configuration for MpccController. Validated by the constructor, which throws
 // std::invalid_argument naming any invalid field.
@@ -56,9 +62,14 @@ struct MpccConfig {
   double obstacle_slack_weight = 400.0;
   double obstacle_margin_m = 0.05;
   double admm_rho = 10.0;
-  int max_iterations = 30;
-  double primal_tolerance = 1e-3;
-  double dual_tolerance = 1e-3;
+  int max_iterations = 30;  // validated in [1, kMaxMpccIterations]
+  double primal_tolerance = 3e-3;
+  double dual_tolerance = 3e-3;
+  // Maximum integration step (s) applied to `cmd_dt_s` inside `step()`. A
+  // stalled caller passing `cmd_dt_s > max_step_s` is clamped to `max_step_s`
+  // so one delayed tick never integrates an unbounded velocity jump. Validated
+  // finite in (0, 1.0].
+  double max_step_s = 0.1;
   double fallback_contour_gain = 2.0;
   double fallback_heading_gain = 2.0;
 
@@ -73,9 +84,9 @@ struct MpccConfig {
   // the solver shift force freely to loaded wheels under weight transfer.
   double wheel_force_balance_weight = 0.0;
 
-  // Optional 1:1 swerve dynamic model. When set, solves the exact convex
-  // per-wheel-force RTI-ADMM (`Disk ∩ Strip`) across the horizon and caps
-  // speeds to the tighter of config and dynamic limits.
+  // Optional 1:1 swerve dynamic model. When set, solves the bounded-iteration
+  // convex per-wheel-force RTI-ADMM (`Disk ∩ Strip`) across the horizon and
+  // caps speeds to the tighter of config and dynamic limits.
   std::optional<SwerveDynamicModel> dynamics;
 };
 
@@ -98,13 +109,25 @@ struct MpccInput {
 
 // Result of one MpccController::step() call.
 //
-// Fallback contract:
-// - If ADMM reaches `max_iterations` before both residuals drop below
-//   `(primal_tolerance, dual_tolerance)`, `iteration_cap_hit` is true and
-//   `primal_residual`/`dual_residual` record the final residuals; the returned
-//   command still uses the projected feasible iterate `z_u[0]` (`used_fallback
-//   = false`) because every ADMM iterate satisfies the exact dynamics/force
-//   bounds.
+// Convergence and fallback contract:
+// - `primal_residual` and `dual_residual` are dimensionless normalized
+//   infinity-norm ADMM ratios:
+//     `primal_residual = r_prim / (1 + norm_prim)`
+//     `dual_residual   = r_dual / (1 + norm_dual)`
+//   evaluated in O(1) solver coordinates (local position/progress error in m,
+//   velocity/progress rate in m/s, yaw rate in rad/s, scalar accelerations in
+//   m/s^2 and rad/s^2, and dynamic wheel forces as dimensionless g-fractions
+//   `f / (mass_kg * g / module_count)`), with dual scale `norm_dual =
+//   max(||M y||_inf, ||Q x + q||_inf, ||R u + r||_inf)`. Both residuals are in
+//   the exact same dimensionless units as `primal_tolerance` and
+//   `dual_tolerance`, so convergence is directly
+//   `primal_residual <= primal_tolerance && dual_residual <= dual_tolerance`.
+// - If bounded-iteration ADMM reaches `max_iterations` first,
+//   `iteration_cap_hit` is true and `primal_residual`/`dual_residual` record
+//   the final normalized residuals; the returned command still uses the
+//   projected feasible iterate `z_u[0]` (`used_fallback = false`), which
+//   satisfies the linearized stage-0 dynamics/force bounds even though the
+//   truncated iterate may be suboptimal relative to the converged QP solution.
 // - `used_fallback` is true only on invalid/non-finite inputs, an empty path,
 //   or numerical breakdown (Cholesky failure / non-finite iterate), in which
 //   case `primal_residual` and `dual_residual` are set to `+inf` (never `0.0`,
@@ -300,18 +323,17 @@ class MpccController {
   StateMat a_dyn_ = StateMat::Identity();
   InputMat b_dyn_ = InputMat::Zero();
 
-  // Precomputed constant dynamic-mode matrices (populated in constructor).
-  WrenchToAccelMat w_body_ = WrenchToAccelMat::Zero();
+  // Precomputed constant dynamic-mode matrices in normalized wheel-force
+  // coordinates (`u_scaled = f / force_scale_n_`, populated in constructor).
+  WrenchToAccelMat w_body_scaled_ = WrenchToAccelMat::Zero();
   DynControlMat dyn_r_mat_ = DynControlMat::Zero();
-  double force_scale_kg_ = 15.0;
+  double force_scale_n_ = 147.09975;
 
   double s_hint_ = 0.0;
   std::size_t stop_index_ = 0;
   bool has_warm_start_ = false;
   bool has_predicted_horizon_ = false;
-  const SpatialSample* last_path_data_ = nullptr;
-  std::size_t last_path_size_ = 0;
-  double last_path_length_ = 0.0;
+  std::uint64_t last_path_id_ = 0;
   std::array<StateVec, kN + 1> warm_x_{};
   std::array<ControlVec, kN> warm_u_{};
   std::array<StateVec, kN + 1> warm_y_x_{};
