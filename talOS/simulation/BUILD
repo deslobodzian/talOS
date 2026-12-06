@@ -253,3 +253,15 @@ py_test(
         "@rules_python//python/runfiles",
     ],
 )
+
+# 1:1 differential parity between SwerveDynamicModel and PhysicsSimBackend.
+cc_test(
+    name = "swerve_dynamics_parity_test",
+    size = "small",
+    srcs = ["swerve_dynamics_parity_test.cc"],
+    deps = [
+        "//talOS/hardware",
+        "//talOS/trajectory",
+        "@googletest//:gtest_main",
+    ],
+)

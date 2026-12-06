@@ -15,7 +15,10 @@
 #include "talOS/node/allocation_probe.h"
 #include "talOS/trajectory/choreo.h"
 #include "talOS/trajectory/holonomic_follower.h"
+#include "talOS/trajectory/mpcc_controller.h"
+#include "talOS/trajectory/spatial_path.h"
 #include "talOS/trajectory/straight_line.h"
+#include "talOS/trajectory/swerve_dynamics.h"
 #include "talOS/trajectory/test_fixtures.h"
 #include "talOS/trajectory/trajectory.h"
 
@@ -130,6 +133,118 @@ TEST(NoAllocationTest, ControlTickDoesNotAllocate) {
   EXPECT_EQ(refused_limits, 300U);
   EXPECT_EQ(refused_capacity, 300U);
   EXPECT_EQ(refused_unrepresentable, 300U);
+  EXPECT_TRUE(std::isfinite(sink));
+}
+
+// REQ-RT-06, REQ-DEV-14, REQ-DEV-15
+// Guards: per-tick SpatialPath::sample, project, SpatialEventCursor::advance,
+// SwerveDynamicModel queries, MpccController::reset, and MpccController::step
+// (both scalar-disk and SwerveDynamicModel modes, with corridor, circular
+// obstacles, and a mid-path lateral shove) perform zero heap allocations.
+TEST(NoAllocationTest, SpatialMpccAndDynamicModelDoNotAllocate) {
+  if (const auto why = AllocationProbe::Unsupported(); !why.empty()) {
+    GTEST_SKIP() << why;
+  }
+
+  const std::vector<SpatialWaypoint> wps{
+      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0, .corridor_m = 0.25},
+      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.3, .corridor_m = 0.20},
+      {.x_m = 4.5, .y_m = 0.5, .yaw_rad = 0.0, .corridor_m = 0.25},
+  };
+  const std::vector<SpatialZone> zones{
+      {.s_start_m = 1.0, .s_end_m = 3.0, .corridor_m = 0.15},
+  };
+  const std::vector<SpatialObstacle> obstacles{
+      {.x_m = 2.2, .y_m = 0.0, .radius_m = 0.40},
+      {.x_m = 3.2, .y_m = 0.4, .radius_m = 0.30},
+  };
+  const std::vector<SpatialEventMarker> markers{
+      {.name = "start", .s_m = 0.0},
+      {.name = "mid", .s_m = 2.0},
+      {.name = "end", .s_m = 4.0},
+  };
+  const SpatialPath path =
+      SpatialPath::FromWaypoints(wps, zones, obstacles, markers);
+
+  SwerveDynamicModel dyn;
+  dyn.mass_kg = 60.0;
+  dyn.moment_of_inertia_kg_m2 = 6.0;
+  dyn.traction_coefficient = 1.1;
+  dyn.drive_motor = DriveMotorSpec::KrakenX60(6.75, 80.0, 40.0, 12.0, 0.0);
+  dyn.battery = {12.6, 0.018, 4.0, 6.75};
+  dyn.Validate();
+
+  MpccConfig scalar_cfg;
+  MpccController scalar_ctrl(scalar_cfg);
+
+  MpccConfig dyn_cfg;
+  dyn_cfg.max_linear_mps = 4.5;
+  dyn_cfg.dynamics = dyn;
+  MpccController dyn_ctrl(dyn_cfg);
+
+  SpatialEventCursor cursor(path);
+  std::size_t fired_events = 0;
+  double sink = 0.0;
+
+  double x = 0.0;
+  double y = 0.0;
+  double yaw = 0.0;
+  double vx = 0.0;
+  double vy = 0.0;
+  double omega = 0.0;
+  double s_hint = 0.0;
+
+  AllocationProbe probe;
+  probe.start();
+  for (int tick = 0; tick < 120; ++tick) {
+    if (tick == 40) {
+      y += 0.80;  // mid-path lateral shove
+    }
+    const double s_proj = path.project(x, y, s_hint);
+    s_hint = s_proj;
+    const SpatialSample sp = path.sample(s_proj);
+    sink += sp.x_m + sp.curvature_radpm;
+    cursor.advance(s_proj,
+                   [&](const SpatialEventMarker& /*m*/) { ++fired_events; });
+
+    const geometry::SE2<double> pose(yaw, geometry::SE2<double>::Vector2(x, y));
+    const MpccOutput out_scalar = scalar_ctrl.step(
+        path, pose, vx, vy, omega, 0.02,
+        tick % 2 == 0 ? SpeedsFrame::kField : SpeedsFrame::kRobot);
+    const MpccOutput out_dyn =
+        dyn_ctrl.step(path, {.measured_pose = pose,
+                             .measured_vx_mps = vx,
+                             .measured_vy_mps = vy,
+                             .measured_omega_radps = omega,
+                             .cmd_dt_s = 0.02,
+                             .output_frame = SpeedsFrame::kField,
+                             .measured_frame = SpeedsFrame::kField,
+                             .supply_voltage_v = 12.0});
+    sink += out_scalar.vx_mps + out_dyn.vy_mps;
+
+    const ChassisAccel proj =
+        dyn.ProjectAccelerationField(yaw, vx, vy, omega, 6.0, 4.0, 2.0, 11.8);
+    sink +=
+        proj.ax_mps2 +
+        (dyn.IsAccelerationFeasibleBody(vx, vy, omega, 1.0, 0.5, 0.2) ? 1.0
+                                                                      : 0.0);
+
+    x += 0.5 * (vx + out_dyn.vx_mps) * 0.02;
+    y += 0.5 * (vy + out_dyn.vy_mps) * 0.02;
+    yaw = WrapAngle(yaw + 0.5 * (omega + out_dyn.omega_radps) * 0.02);
+    vx = out_dyn.vx_mps;
+    vy = out_dyn.vy_mps;
+    omega = out_dyn.omega_radps;
+
+    if (tick == 90) {
+      scalar_ctrl.reset();
+      dyn_ctrl.reset();
+      cursor.reset(path);
+    }
+  }
+  const std::uint64_t allocations = probe.stop();
+  EXPECT_EQ(allocations, 0U) << probe.sites();
+  EXPECT_GT(fired_events, 0U);
   EXPECT_TRUE(std::isfinite(sink));
 }
 

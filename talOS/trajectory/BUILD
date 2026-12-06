@@ -3,25 +3,33 @@ load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
 package(default_visibility = ["//visibility:public"])
 
-# Time-indexed holonomic trajectories, the Choreo .traj loader, straight
-# lines, alliance flips and HolonomicFollower (README.md). Beside the node stack: no
-# dependency on talOS/node or any robot.
+# Time-indexed and spatial (arc-length) holonomic trajectories, the Choreo
+# .traj and spatial .path.json loaders, straight lines, alliance flips,
+# SwerveDynamicModel, HolonomicFollower, and MpccController (README.md).
+# Beside the node stack: no dependency on talOS/node or any robot.
 cc_library(
     name = "trajectory",
     srcs = [
         "choreo.cc",
         "holonomic_follower.cc",
+        "mpcc_controller.cc",
+        "spatial_path.cc",
         "straight_line.cc",
+        "swerve_dynamics.cc",
         "trajectory.cc",
     ],
     hdrs = [
         "choreo.h",
         "holonomic_follower.h",
+        "mpcc_controller.h",
+        "spatial_path.h",
         "straight_line.h",
+        "swerve_dynamics.h",
         "trajectory.h",
     ],
     deps = [
         "//talOS/geometry",
+        "@eigen3//:eigen",
         "@nlohmann_json//:json",
     ],
 )
@@ -86,6 +94,36 @@ cc_test(
         ":trajectory",
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",
+    ],
+)
+
+cc_test(
+    name = "spatial_path_test",
+    size = "small",
+    srcs = ["spatial_path_test.cc"],
+    data = [
+        "testdata/curve.traj",
+        "testdata/splits_events.traj",
+    ],
+    env = {
+        "TALOS_TRAJECTORY_CURVE": "$(rlocationpath testdata/curve.traj)",
+        "TALOS_TRAJECTORY_SPLITS_EVENTS": "$(rlocationpath testdata/splits_events.traj)",
+    },
+    deps = [
+        ":test_fixtures",
+        ":trajectory",
+        "@googletest//:gtest_main",
+        "@rules_cc//cc/runfiles",
+    ],
+)
+
+cc_test(
+    name = "mpcc_controller_test",
+    size = "small",
+    srcs = ["mpcc_controller_test.cc"],
+    deps = [
+        ":trajectory",
+        "@googletest//:gtest_main",
     ],
 )
 

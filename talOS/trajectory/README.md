@@ -1,17 +1,22 @@
 # talOS trajectory
 
-Time-indexed holonomic trajectories, a loader for [Choreo](https://choreo.autos)
-`.traj` files, a straight-line generator, alliance flips, and
-`HolonomicFollower`, which turns a trajectory and a measured pose into a
-chassis speed. A library beside the node
-stack: it depends on [`talOS/geometry`](../geometry/README.md) and `@nlohmann_json` only, never on
-`talOS/node` or a robot. REQ-DEV-13 (loading), REQ-DEV-14 (markers, flip), REQ-DEV-15 (follower) and
-REQ-DEV-20 (straight lines) state what it does; REQ-RT-06 covers the per-tick calls.
+Time-indexed and position-based (arc-length) holonomic trajectories, loaders
+for [Choreo](https://choreo.autos) `.traj` files and version-1 `.path.json`
+spatial paths, a straight-line generator, alliance flips, `SwerveDynamicModel`,
+`HolonomicFollower`, and `MpccController` (online Model Predictive Contouring
+Control). A library beside the node stack: it depends on
+[`talOS/geometry`](../geometry/README.md), `@eigen3` and `@nlohmann_json` only,
+never on `talOS/node` or a robot. REQ-DEV-13 (loading), REQ-DEV-14 (markers,
+flip), REQ-DEV-15 (followers) and REQ-DEV-20 (straight lines) state what it
+does; REQ-RT-06 covers the per-tick calls.
 
 ```cpp
 #include "talOS/trajectory/choreo.h"
 #include "talOS/trajectory/holonomic_follower.h"
+#include "talOS/trajectory/mpcc_controller.h"
+#include "talOS/trajectory/spatial_path.h"
 #include "talOS/trajectory/straight_line.h"
+#include "talOS/trajectory/swerve_dynamics.h"
 ```
 
 `//talOS/trajectory` (`cc_library`, public).
@@ -268,12 +273,135 @@ counts only observed time and the reference waits where the robot stopped
 The trajectory library does no actuation gating: the
 drivetrain's `Target` and `robot_enabled` still decide whether anything moves.
 
+## Spatial paths (`SpatialPath`, `.path.json`, `SpatialEventCursor`)
+
+`SpatialPath` parameterizes a holonomic path by arc length `s_m` in `[0, L]`
+rather than wall-clock time, so shoves, wheel slip, or vision pose corrections
+re-project onto the nearest point on the active leg instead of fighting a
+runaway clock.
+
+| Call | Does |
+|---|---|
+| `SpatialPath::FromWaypoints(waypoints, zones, obstacles, markers, hint_limits, sample_step_m)` | fits a smooth cubic Hermite / centripetal Catmull-Rom spline (honoring explicit `tangent_rad` and splitting tangents cleanly at `stop = true` waypoints without an explicit tangent), resamples uniformly in arc length at `<= sample_step_m`, unwraps headings continuously, applies zone corridor/speed/accel tightening, and computes `speed_hint_mps` via a 1D forward-backward curvature and acceleration pass stopping at `stop = true` waypoints and always at the final waypoint |
+| `SpatialPath::FromTrajectory(trajectory, corridor_m, hint_limits, sample_step_m)` | extracts arc-length geometry `(x(s), y(s), heading(s))`, tangent, curvature and `dheading_ds` from any time-indexed `Trajectory` (such as a Choreo file) and maps its timed `EventMarker`s to exact arc lengths `s(t_marker)` |
+| `sample(s_m)` | O(1) uniform-grid interpolation clamped to `[0, L]` (NaN clamps to 0); 0 allocations |
+| `project(x_m, y_m, s_hint_m, backward_window_m, forward_window_m)` | O(1) continuous piecewise-segment local search in `[max(0, s_hint - back), min(L, s_hint + fwd)]` + golden-section refinement to `< 0.5 mm`, staying on the active branch of self-intersecting paths (figure-8, out-and-back); 0 allocations |
+| `estimated_duration_s()` | integral of `ds / max(speed_hint_mps, 0.25)` for finite autonomous step deadlines |
+| `flipped(flip, field)` | flips poses, tangents, headings, curvatures (`kMirror` negates curvature and `dheading_ds`; `kRotate` preserves both), and circular obstacles while preserving arc lengths and spatial markers |
+| `SpatialEventCursor::advance(s_m, on_event)` | fires every `SpatialEventMarker` with `marker.s_m <= s_m` at most once in `s_m` order (including `s_m == 0.0` on the first tick); holds a non-owning span into the path passed to construction or `reset()`; 0 allocations |
+
+### `.path.json` schema (`ParseSpatialPath` / `LoadSpatialPathFile`)
+
+Version-1 JSON schema (`kSpatialPathSchemaVersion = 1`). Never throws; error
+messages start with `<source>: ` and cap what follows at 200 bytes.
+
+```json
+{
+  "version": 1,
+  "name": "example_path",
+  "waypoints": [
+    {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0, "corridor_m": 0.25, "tangent_rad": 0.0, "stop": false},
+    {"x_m": 4.0, "y_m": 1.0, "yaw_rad": 1.57, "corridor_m": 0.20, "stop": true}
+  ],
+  "zones": [
+    {"s_start_frac": 0.25, "s_end_m": 3.0, "max_linear_mps": 1.8, "max_linear_accel_mps2": 2.5, "corridor_m": 0.12}
+  ],
+  "obstacles": [
+    {"x_m": 2.0, "y_m": 0.5, "radius_m": 0.35}
+  ],
+  "markers": [
+    {"name": "start", "at_s_m": 0.0},
+    {"name": "mid", "at_frac": 0.5},
+    {"name": "prep", "at_distance_before_end_m": 0.5}
+  ]
+}
+```
+
+- `waypoints` (required, `>= 2`): `x_m`, `y_m` (within `kMaxCoordinate_m`), `yaw_rad` required; `corridor_m` (`> 0`, default `0.25`), `tangent_rad`, `stop` (`bool`, default `false`) optional.
+- `zones` (optional): each specifies exactly one of `s_start_m` / `s_start_frac` and one of `s_end_m` / `s_end_frac`, plus optional positive `max_linear_mps`, `max_linear_accel_mps2`, `corridor_m`.
+- `obstacles` (optional): `{x_m, y_m, radius_m}` with `radius_m > 0` and coordinates within `kMaxCoordinate_m`.
+- `markers` (optional): non-empty `name` and exactly one of `at_s_m`, `at_frac` (`[0, 1]`), or `at_distance_before_end_m` (`[0, L]`).
+- Unknown versions, unknown keys, non-finite values, or conflicting position keys are refused.
+
+## `SwerveDynamicModel`
+
+`SwerveDynamicModel` (`swerve_dynamics.h`) mirrors `PhysicsSimBackend`'s
+coupled 2D rigid-body chassis, motor electrical/current limits, tire friction
+circles, and battery internal-resistance sag (`talOS/hardware/sim_physics.h`)
+equation-for-equation without depending on `talOS/hardware` or `talOS/node`.
+
+- `DriveMotorSpec`: factory helpers `KrakenX60`, `KrakenX44`, `Falcon500` plus
+  gear ratio, stator/supply current limits, voltage ceiling, and optional
+  `max_wheel_rps`.
+- `Validate()`: checks finite/in-range fields and non-singular 3- or 4-module
+  geometry, precomputing `(A * A^T)^-1` for exact minimum-norm wrench
+  distribution `A * A^+ = I`.
+- Runtime queries (`noexcept`, 0 heap allocations): `effective_moi_kg_m2()`,
+  `max_tire_force_per_module_n()`, `max_linear_speed_mps(supply_v)`,
+  `max_angular_speed_radps(supply_v)`, `WheelLongitudinalForceBounds(...)`,
+  `IsAccelerationFeasibleBody(...)`, `ProjectAccelerationField(...)` (clamps
+  longitudinal motor force before the tire friction circle so full lateral
+  cornering grip is preserved at high forward speed, with battery sag
+  equilibrium), and `PredictSupplyVoltageBody(...)`.
+
+## `MpccController`
+
+`MpccController` (`mpcc_controller.h`) tracks a `SpatialPath` online using a
+fixed-horizon (`kMpccHorizon = 20`) **Single-Factorization Riccati-ADMM**
+solver with fixed-size Eigen matrices and zero external QP dependencies.
+
+```cpp
+talos::trajectory::MpccConfig cfg;
+cfg.dynamics = swerve_model;  // optional 1:1 dynamic feasibility envelope
+talos::trajectory::MpccController mpcc{cfg};
+
+const auto out = mpcc.step(path, measured_pose, vx_mps, vy_mps, omega_radps,
+                           cmd_dt_s, talos::trajectory::SpeedsFrame::kRobot);
+```
+
+- **Measured velocity frame:** `measured_vx_mps` and `measured_vy_mps` default
+  to `SpeedsFrame::kField` (matching `TrajectorySample` and simulation truth);
+  pass `SpeedsFrame::kRobot` as `measured_frame` (or via `MpccInput`) when
+  supplying robot-relative chassis velocity.
+- **Unconditional feasibility & zero allocations:** Soft corridor bounds and
+  soft circular-obstacle half-spaces use exact closed-form 2D L1 proximal
+  operators, so the solver stays feasible even after large mid-path shoves or
+  when obstacles intrude into the corridor. `step()` and `reset()` perform zero
+  heap allocations (`no_allocation_test`).
+- **Dynamic model integration:** When `config.dynamics` is set, ADMM projects
+  every horizon stage's `(ax, ay, alpha)` through
+  `SwerveDynamicModel::ProjectAccelerationField` (with optional live
+  `supply_voltage_v`) and caps speeds to the tighter of config and dynamic
+  limits. Without `config.dynamics`, it uses the scalar Euclidean acceleration
+  and velocity disks.
+- **Stop waypoints and completion:** Interior `stop = true` waypoints latch as
+  temporary horizon caps until reached at low speed (preventing shortcutting on
+  self-intersecting out-and-back paths). `finished` becomes true once within
+  `position_tolerance_m`, `yaw_tolerance_rad`, `end_speed_tolerance_mps`, and
+  `end_omega_tolerance_radps` of `final_pose()`.
+- **Fail-closed fallback:** Non-finite inputs or an empty path return zero
+  velocities with `used_fallback = true`; any internal numerical failure falls
+  back to a deterministic closed-form spatial contouring controller clamped to
+  the same velocity/acceleration envelope.
+
 ## Tests
 
-`bazel test //talOS/trajectory:all`. `straight_line_test` checks generated
-lines against trapezoids worked by hand. `testdata/choreo_v3_swerve.traj` is
-Choreo's own output (trimmed); the rest are generated: `curve.traj` (version
-3) a half circle sampled from an analytic path with a continuous heading
-past pi (the follower's path), `splits_events.traj` (version 2) two
-constant-acceleration segments with a split and waypoint-anchored events
-(the allocation test's).
+`bazel test //talOS/trajectory:all` and
+`bazel test //talOS/simulation:swerve_dynamics_parity_test`.
+`straight_line_test` checks generated lines against trapezoids worked by hand.
+`spatial_path_test` covers spline arc-length accuracy, `FromTrajectory`,
+`.path.json` parsing/rejection, alliance flip double-flip identity, monotone
+projection on out-and-back and figure-8 paths, and `SpatialEventCursor`.
+`mpcc_controller_test` runs closed-loop simulations across straight, square,
+S-curve, out-and-back, corner-cutting corridors, 0.8 m mid-path shoves,
+circular obstacle avoidance, alliance flip symmetry, non-finite fallbacks, and
+`SwerveDynamicModel` feasibility. `no_allocation_test` proves zero heap
+allocations across all per-tick calls of both `Trajectory`/`HolonomicFollower`
+and `SpatialPath`/`SpatialEventCursor`/`SwerveDynamicModel`/`MpccController`.
+`swerve_dynamics_parity_test` checks 1:1 agreement (`< 5%`) against
+`PhysicsSimBackend::StepChassisDynamic`.
+`testdata/choreo_v3_swerve.traj` is Choreo's own output (trimmed); the rest are
+generated: `curve.traj` (version 3) a half circle sampled from an analytic path
+with a continuous heading past pi (the follower's path), `splits_events.traj`
+(version 2) two constant-acceleration segments with a split and
+waypoint-anchored events (the allocation test's).
