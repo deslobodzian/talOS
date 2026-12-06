@@ -26,9 +26,18 @@ void LogFileSink::configure_segments(std::vector<std::byte> prefix,
 
 int LogFileSink::sys_open(const char* path, int flags,
                           mode_t mode) const noexcept {
-  if (ops_.open) return ops_.open(path, flags, mode);
-  if ((flags & O_CREAT) != 0) return ::open(path, flags, mode);
-  return ::open(path, flags);
+  int fd = -1;
+  do {
+    errno = 0;
+    if (ops_.open) {
+      fd = ops_.open(path, flags, mode);
+    } else if ((flags & O_CREAT) != 0) {
+      fd = ::open(path, flags, mode);
+    } else {
+      fd = ::open(path, flags);
+    }
+  } while (fd < 0 && errno == EINTR);
+  return fd;
 }
 
 int LogFileSink::sys_close(int fd) const noexcept {

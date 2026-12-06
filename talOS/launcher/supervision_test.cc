@@ -6035,9 +6035,44 @@ TEST(Supervision, RepeatedlyHangingStudioBridgeExhaustsRestartsAndIsLeft) {
   const uint64_t session = options.session_id;
   testing::SupervisionPasses passes;
   bool left = false;
+  std::string failure_detail;
   std::jthread driver{[&](const std::stop_token& stop) {
     const testing::SteppedClock::ReleaseOnExit release{clock};
     SupervisionTime now = start;
+    const auto describe_state = [&](std::string_view stage, std::size_t run,
+                                    int64_t retry_at) {
+      std::ostringstream out;
+      out << "stage=" << stage << " run=" << run << " now_ms="
+          << std::chrono::duration_cast<std::chrono::milliseconds>(now - start)
+                 .count()
+          << " passes=" << passes.Started() << " retry_at=" << retry_at
+          << " bridge_runs=[";
+      const auto lines = ReadLines(bridge_runs);
+      for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (i > 0) out << ',';
+        out << lines[i];
+      }
+      out << "] registry=[";
+      if (const auto reader = introspect::RegistryReader::open()) {
+        bool first = true;
+        for (const auto& row : reader->nodes()) {
+          if (row.session_id != session) continue;
+          if (!first) out << "; ";
+          first = false;
+          out << row.name << "(pid=" << row.pid
+              << ",dispatch=" << row.dispatch_count
+              << ",hb=" << row.heartbeat_monotonic_ns << ",flags=" << row.flags
+              << ",alive=" << row.alive << ")";
+        }
+      } else {
+        out << "unopened";
+      }
+      const std::string manifest = ReadFile(live);
+      out << "] manifest_runs="
+          << ManifestRuns(manifest, "studio_bridge").size()
+          << " manifest_entry=" << ManifestEntry(manifest, "studio_bridge");
+      return out.str();
+    };
     const auto run_stalled = [&](std::size_t count, int64_t& retry_at) {
       const std::string manifest = ReadFile(live);
       retry_at = EntryInteger(ManifestEntry(manifest, "studio_bridge"),
@@ -6058,6 +6093,7 @@ TEST(Supervision, RepeatedlyHangingStudioBridgeExhaustsRestartsAndIsLeft) {
       return Registered("hardware_node", session) &&
              Registered("alpha", session) && Registered("beta", session);
     });
+    if (!nodes_up) failure_detail = describe_state("nodes_up", 0, 0);
     for (std::size_t run = 1; nodes_up && run <= 3; ++run) {
       if (!WaitFor(stop, [&] {
             const auto lines = ReadLines(bridge_runs);
@@ -6065,23 +6101,33 @@ TEST(Supervision, RepeatedlyHangingStudioBridgeExhaustsRestartsAndIsLeft) {
             return RegisteredPid("studio_bridge", session,
                                  ParsePidLine(lines[run - 1]));
           })) {
+        failure_detail = describe_state("run_registered", run, 0);
         break;
       }
       // Let one pass observe the registered bridge row at `now`.
-      if (!observe_pass()) break;
-      if (!AdvanceClockWithHealthyNodes(stop, clock, passes, session, now,
-                                        now + 1000ms))
+      if (!observe_pass()) {
+        failure_detail = describe_state("observe_pass", run, 0);
         break;
+      }
+      if (!AdvanceClockWithHealthyNodes(stop, clock, passes, session, now,
+                                        now + 1000ms)) {
+        failure_detail = describe_state("advance_stall", run, 0);
+        break;
+      }
       int64_t retry_at = 0;
       if (run <= 2) {
         if (!WaitFor(stop, [&] {
               return run_stalled(run, retry_at) && retry_at > 0;
-            }))
+            })) {
+          failure_detail = describe_state("run_stalled", run, retry_at);
           break;
+        }
         if (!AdvanceClockWithHealthyNodes(
                 stop, clock, passes, session, now,
-                SupervisionTime{std::chrono::nanoseconds{retry_at}}))
+                SupervisionTime{std::chrono::nanoseconds{retry_at}})) {
+          failure_detail = describe_state("advance_retry", run, retry_at);
           break;
+        }
       } else {
         left = WaitFor(stop, [&] {
           return run_stalled(run, retry_at) && retry_at == 0 &&
@@ -6089,6 +6135,7 @@ TEST(Supervision, RepeatedlyHangingStudioBridgeExhaustsRestartsAndIsLeft) {
                          .find("\"recorder_failed\": true") !=
                      std::string::npos;
         });
+        if (!left) failure_detail = describe_state("left", run, retry_at);
       }
     }
     ::kill(::getpid(), SIGTERM);
@@ -6096,7 +6143,8 @@ TEST(Supervision, RepeatedlyHangingStudioBridgeExhaustsRestartsAndIsLeft) {
   const int status = RunSession(options);
   driver.join();
   ASSERT_TRUE(left)
-      << "repeatedly hanging bridge was not left after exhaustion";
+      << "repeatedly hanging bridge was not left after exhaustion ("
+      << failure_detail << ")";
   EXPECT_EQ(status, 0);
   EXPECT_EQ(ReadLines(bridge_runs).size(), 3u);
   const std::string manifest = ReadFile(options.output_dir + "/manifest.json");
@@ -6866,6 +6914,34 @@ TEST(Supervision, BridgeProtocolMismatchWarnsOncePerRunAndRewarnsOnRestart) {
   ::remove(crash_run1.c_str());
 }
 
+// A stub body that installs a SIGINT trap, pre-forks a background sleep,
+// appends `ready_line` to `ready_file`, waits via POSIX `wait` (zero forks
+// after ready) until SIGINT sets `got_int=1`, and then runs `after_int`.
+// Foreground child loops (`while [ "$got_int" -eq 0 ]; do sleep 0.01; done`)
+// can silently drop SIGINT in macOS `/bin/sh` (bash 3.2) when SIGINT lands in
+// the child fork/wait window.
+std::string WaitForIntThen(std::string_view ready_line,
+                           const std::string& ready_file,
+                           std::string_view after_int) {
+  return "got_int=0\n"
+         "trap 'got_int=1; p=${_sleep_pid:-$!}; [ -n \"$p\" ] && kill \"$p\" "
+         "2>/dev/null' INT\n"
+         "sleep 86400 </dev/null >/dev/null 2>&1 &\n"
+         "_sleep_pid=$!\n"
+         "echo " +
+         std::string{ready_line} + " >> '" + ready_file +
+         "'\n"
+         "while [ \"$got_int\" -eq 0 ]; do\n"
+         "  wait \"$_sleep_pid\"\n"
+         "  if [ \"$got_int\" -eq 0 ] && ! kill -0 \"$_sleep_pid\" "
+         "2>/dev/null; then\n"
+         "    sleep 86400 </dev/null >/dev/null 2>&1 &\n"
+         "    _sleep_pid=$!\n"
+         "  fi\n"
+         "done\n" +
+         std::string{after_int};
+}
+
 // Two-phase shutdown (REQ-OPS-06): stops `hardware_node` first and
 // waits for it to exit (up to kBridgeStopTimeout before SIGKILLing a hung
 // bridge) before signaling the remaining actuator-owning nodes.
@@ -6890,34 +6966,21 @@ TEST(Supervision, ShutdownStopsHardwareNodeBeforeActuatorOwners) {
     options.supervision_clock = clock.clock();
     options.binary_overrides["//talOS/bridge:hardware_node"] =
         WriteStub("twophase_clean_hw",
-                  "got_int=0\n"
-                  "trap 'got_int=1' INT\n"
-                  "echo hw >> '" +
-                      ready +
-                      "'\n"
-                      "while [ \"$got_int\" -eq 0 ]; do sleep 0.01; done\n"
-                      "echo hw_int >> '" +
-                      events +
-                      "'\n"
-                      "while [ ! -e '" +
-                      release_hw +
-                      "' ]; do sleep 0.01; done\n"
-                      "echo hw_exit >> '" +
-                      events +
-                      "'\n"
-                      "exit 0\n",
+                  WaitForIntThen("hw", ready,
+                                 "echo hw_int >> '" + events +
+                                     "'\n"
+                                     "while [ ! -e '" +
+                                     release_hw +
+                                     "' ]; do sleep 0.01; done\n"
+                                     "echo hw_exit >> '" +
+                                     events +
+                                     "'\n"
+                                     "exit 0\n"),
                   "hardware_node");
     const auto owner_body = [&](std::string_view name) {
-      return "got_int=0\n"
-             "trap 'got_int=1' INT\n"
-             "echo " +
-             std::string{name} + " >> '" + ready +
-             "'\n"
-             "while [ \"$got_int\" -eq 0 ]; do sleep 0.01; done\n"
-             "echo " +
-             std::string{name} + "_int >> '" + events +
-             "'\n"
-             "exit 0\n";
+      return WaitForIntThen(
+          name, ready,
+          "echo " + std::string{name} + "_int >> '" + events + "'\nexit 0\n");
     };
     options.binary_overrides["//example/alpha:node"] =
         WriteStub("twophase_clean_alpha", owner_body("alpha"), "alpha");
@@ -7093,16 +7156,9 @@ TEST(Supervision, QuiescedBridgeDecouplesActuatorStopFromLogFlushTimeout) {
                              const std::string& ready,
                              const std::string& events) {
     return WriteStub(tag,
-                     "got_int=0\n"
-                     "trap 'got_int=1' INT\n"
-                     "echo " +
-                         std::string{name} + " >> '" + ready +
-                         "'\n"
-                         "while [ \"$got_int\" -eq 0 ]; do sleep 0.01; done\n"
-                         "echo " +
-                         std::string{name} + "_int >> '" + events +
-                         "'\n"
-                         "exit 0\n",
+                     WaitForIntThen(name, ready,
+                                    "echo " + std::string{name} + "_int >> '" +
+                                        events + "'\nexit 0\n"),
                      name);
   };
 

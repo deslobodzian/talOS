@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -1855,13 +1856,37 @@ TEST(LogBackgroundWriter, ProducerNeverWaitsForTheLogFile) {
       std::future_status::ready;
   // The reader lets the open finish, whichever thread is blocked in it.
   std::vector<std::byte> bytes;
+  int consumer_open_errno = 0;
+  int consumer_read_errno = 0;
+  std::atomic<bool> stop_consumer{false};
+  std::atomic<bool> consumer_done{false};
   std::thread consumer{[&] {
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) return;
+    struct DoneGuard {
+      std::atomic<bool>& done;
+      ~DoneGuard() { done.store(true, std::memory_order_release); }
+    } done_guard{consumer_done};
+    if (stop_consumer.load(std::memory_order_acquire)) return;
+    int fd = -1;
+    do {
+      fd = ::open(path.c_str(), O_RDONLY);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+      consumer_open_errno = errno;
+      std::fprintf(stderr,
+                   "ProducerNeverWaitsForTheLogFile: consumer open: %s\n",
+                   std::strerror(consumer_open_errno));
+      std::fflush(stderr);
+      return;
+    }
     std::byte buffer[4096];
     for (;;) {
       const auto n = ::read(fd, buffer, sizeof(buffer));
-      if (n <= 0) break;
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        consumer_read_errno = errno;
+        break;
+      }
+      if (n == 0) break;
       bytes.insert(bytes.end(), buffer, buffer + n);
     }
     ::close(fd);
@@ -1871,9 +1896,27 @@ TEST(LogBackgroundWriter, ProducerNeverWaitsForTheLogFile) {
   // No failed() check: Linux's fsync() refuses a FIFO (EINVAL), so the
   // durable flush reports an error there. The bytes below are the invariant.
   writer->flush();
+  const std::string writer_error = writer->error();
   writer.reset();  // Closes the FIFO: the reader sees its end.
+  stop_consumer.store(true, std::memory_order_release);
+  while (!consumer_done.load(std::memory_order_acquire)) {
+    // If open_file() failed without opening the FIFO, consumer may still be
+    // entering or blocked inside O_RDONLY open; open non-blockingly until
+    // consumer exits so consumer.join() cannot hang until test timeout.
+    const int wake_fd = ::open(path.c_str(), O_WRONLY | O_NONBLOCK);
+    if (wake_fd >= 0) ::close(wake_fd);
+    std::this_thread::yield();
+  }
   consumer.join();
   ::unlink(path.c_str());
+  EXPECT_EQ(consumer_open_errno, 0)
+      << "consumer open failed: " << std::strerror(consumer_open_errno)
+      << "; writer error: " << writer_error;
+  EXPECT_EQ(consumer_read_errno, 0)
+      << "consumer read failed: " << std::strerror(consumer_read_errno)
+      << "; writer error: " << writer_error;
+  ASSERT_FALSE(bytes.empty())
+      << "no bytes read from FIFO; writer error: " << writer_error;
 
   const auto copy = TempPath("unopened_copy");
   {
@@ -1893,6 +1936,40 @@ TEST(LogBackgroundWriter, ProducerNeverWaitsForTheLogFile) {
   EXPECT_FALSE(reader.next(record));
   EXPECT_FALSE(reader.truncated());
   ::unlink(copy.c_str());
+}
+
+// A signal arriving during open() must not fail the background writer's log:
+// LogFileSink::sys_open retries EINTR, just as write and fsync do.
+// REQ-RT-11 REQ-OPS-44
+TEST(LogBackgroundWriter, OpenRetriesEintr) {
+  const auto path = TempPath("open_retries_eintr");
+  ::unlink(path.c_str());
+  std::atomic<int> open_calls{0};
+  {
+    LogWriter::Options options{4096, 2, /*background=*/true};
+    options.sink_ops.open = [&](const char* p, int flags, mode_t mode) {
+      if (open_calls.fetch_add(1, std::memory_order_relaxed) == 0) {
+        errno = EINTR;
+        return -1;
+      }
+      return (flags & O_CREAT) != 0 ? ::open(p, flags, mode) : ::open(p, flags);
+    };
+    LogWriter writer{path, "open_eintr", std::move(options), 11};
+    writer.start(MakeManifest(), MonotonicTime::from_nanos(77));
+    Context context{};
+    context.dispatch_index = 1;
+    writer.dispatch(context, MakePayload(16, 1));
+    writer.flush();
+    EXPECT_FALSE(writer.failed()) << writer.error();
+  }
+  EXPECT_EQ(open_calls.load(), 2);
+  LogReader reader{path};
+  EXPECT_EQ(reader.session_id(), 11u);
+  LogReader::Record record{};
+  ASSERT_TRUE(reader.next(record));
+  EXPECT_EQ(record.header.dispatch_index, 1u);
+  EXPECT_FALSE(reader.next(record));
+  ::unlink(path.c_str());
 }
 
 // One record of a gap test: its kind, dispatch and payload size.
