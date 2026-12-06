@@ -1,0 +1,266 @@
+/* talOS Autonomous Path Builder — Design Tokens.
+ *
+ * Two dedicated palettes (NOT inversions):
+ *   - Light (bright gym daylight): high-legibility matte paper surfaces
+ *   - Dark  (dim pit / low glare): restrained slate surfaces
+ *
+ * Every <canvas> reads these exact custom properties through
+ * `getComputedStyle(document.documentElement)` so DOM chrome and rendered
+ * geometry share one single source of color truth.
+ */
+
+:root {
+  /* Typography */
+  --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial,
+    sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas,
+    'Liberation Mono', monospace;
+
+  /* Spacing scale (4px grid) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+
+  /* Radii & borders */
+  --radius-sm: 4px;
+  --radius: 6px;
+  --border-width: 1px;
+  --focus-width: 2px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --dur-fast: 150ms;
+  --dur-mid: 200ms;
+
+  /* Light palette (default — bright gym daylight) */
+  color-scheme: light;
+  --bg: #eef1f5;
+  --surface: #ffffff;
+  --surface-subtle: #f6f8fa;
+  --surface-hover: #edf2f7;
+  --surface-active: #e2ecf9;
+  --border: #c5ced9;
+  --border-strong: #8d9bb0;
+
+  --text: #131820;
+  --text-secondary: #344050;
+  --text-muted: #505e70;
+
+  --accent: #1456b8;
+  --accent-solid: #1456b8;
+  --accent-solid-hover: #0f4596;
+  --accent-ink: #ffffff;
+  --accent-subtle: #e5effc;
+  --focus-ring: #1456b8;
+
+  --ok: #0f6e3d;
+  --ok-bg: #e7f5ed;
+  --ok-border: #8ec9a8;
+
+  --warn: #8a4b00;
+  --warn-bg: #fdf2e0;
+  --warn-border: #d9a45b;
+
+  --error: #b31e24;
+  --error-bg: #fdebec;
+  --error-border: #e0969a;
+
+  --alliance-blue: #1456b8;
+  --alliance-blue-subtle: #e5effc;
+  --alliance-red: #b32420;
+  --alliance-red-subtle: #fdebec;
+
+  /* Canvas tokens (Light) */
+  --canvas-bg: #e6ebf1;
+  --canvas-field: #f9fafb;
+  --canvas-grid: #d6dde6;
+  --canvas-grid-major: #b8c3d1;
+  --canvas-border: #68778a;
+  --canvas-axis-label: #344050;
+  --canvas-corridor: rgba(20, 86, 184, 0.14);
+  --canvas-corridor-stroke: rgba(20, 86, 184, 0.4);
+  --canvas-path: #1456b8;
+  --canvas-path-clamped: #8a4b00;
+  --canvas-waypoint: #ffffff;
+  --canvas-waypoint-stroke: #1456b8;
+  --canvas-waypoint-selected: #131820;
+  --canvas-stop-fill: #8a4b00;
+  --canvas-handle: #505e70;
+  --canvas-obstacle-fill: rgba(179, 30, 36, 0.14);
+  --canvas-obstacle-stroke: #b31e24;
+  --canvas-obstacle-clear: #505e70;
+  --canvas-event: #0f6e3d;
+  --canvas-ghost-fill: rgba(20, 86, 184, 0.18);
+  --canvas-ghost-stroke: #131820;
+  --canvas-live-trail: #0f6e3d;
+  --canvas-live-pose: #0f6e3d;
+  --canvas-live-stale: #8a4b00;
+
+  /* Traction strip tokens (Light) */
+  --strip-speed-actual: #1456b8;
+  --strip-speed-limit: #68778a;
+  --strip-grip-calm: #9aa6b5;
+  --strip-grip-warn: #c47400;
+  --strip-grip-over: #c2252b;
+  --strip-grip-track: #e6ebf1;
+  --strip-scrub: #131820;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --bg: #0c1118;
+    --surface: #121a24;
+    --surface-subtle: #182230;
+    --surface-hover: #1e2a3a;
+    --surface-active: #1c2e45;
+    --border: #2b394a;
+    --border-strong: #495d74;
+
+    --text: #e6edf5;
+    --text-secondary: #b4c4d6;
+    --text-muted: #8699ae;
+
+    --accent: #63aeff;
+    --accent-solid: #1e64c4;
+    --accent-solid-hover: #2975dc;
+    --accent-ink: #ffffff;
+    --accent-subtle: #182c47;
+    --focus-ring: #63aeff;
+
+    --ok: #48cf8e;
+    --ok-bg: #102a1e;
+    --ok-border: #286a4b;
+
+    --warn: #f0ad4e;
+    --warn-bg: #2c2010;
+    --warn-border: #7a551e;
+
+    --error: #ff7b82;
+    --error-bg: #32161a;
+    --error-border: #82343b;
+
+    --alliance-blue: #1e64c4;
+    --alliance-blue-subtle: #182c47;
+    --alliance-red: #b8322c;
+    --alliance-red-subtle: #341819;
+
+    /* Canvas tokens (Dark) */
+    --canvas-bg: #090d13;
+    --canvas-field: #111923;
+    --canvas-grid: #1d2836;
+    --canvas-grid-major: #2c3b4e;
+    --canvas-border: #5a6f87;
+    --canvas-axis-label: #b4c4d6;
+    --canvas-corridor: rgba(99, 174, 255, 0.16);
+    --canvas-corridor-stroke: rgba(99, 174, 255, 0.45);
+    --canvas-path: #63aeff;
+    --canvas-path-clamped: #f0ad4e;
+    --canvas-waypoint: #121a24;
+    --canvas-waypoint-stroke: #63aeff;
+    --canvas-waypoint-selected: #ffffff;
+    --canvas-stop-fill: #f0ad4e;
+    --canvas-handle: #8699ae;
+    --canvas-obstacle-fill: rgba(255, 123, 130, 0.16);
+    --canvas-obstacle-stroke: #ff7b82;
+    --canvas-obstacle-clear: #8699ae;
+    --canvas-event: #48cf8e;
+    --canvas-ghost-fill: rgba(99, 174, 255, 0.22);
+    --canvas-ghost-stroke: #e6edf5;
+    --canvas-live-trail: #48cf8e;
+    --canvas-live-pose: #48cf8e;
+    --canvas-live-stale: #f0ad4e;
+
+    /* Traction strip tokens (Dark) */
+    --strip-speed-actual: #63aeff;
+    --strip-speed-limit: #8699ae;
+    --strip-grip-calm: #4b5d72;
+    --strip-grip-warn: #e09a34;
+    --strip-grip-over: #ef5b62;
+    --strip-grip-track: #182230;
+    --strip-scrub: #e6edf5;
+  }
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0c1118;
+  --surface: #121a24;
+  --surface-subtle: #182230;
+  --surface-hover: #1e2a3a;
+  --surface-active: #1c2e45;
+  --border: #2b394a;
+  --border-strong: #495d74;
+
+  --text: #e6edf5;
+  --text-secondary: #b4c4d6;
+  --text-muted: #8699ae;
+
+  --accent: #63aeff;
+  --accent-solid: #1e64c4;
+  --accent-solid-hover: #2975dc;
+  --accent-ink: #ffffff;
+  --accent-subtle: #182c47;
+  --focus-ring: #63aeff;
+
+  --ok: #48cf8e;
+  --ok-bg: #102a1e;
+  --ok-border: #286a4b;
+
+  --warn: #f0ad4e;
+  --warn-bg: #2c2010;
+  --warn-border: #7a551e;
+
+  --error: #ff7b82;
+  --error-bg: #32161a;
+  --error-border: #82343b;
+
+  --alliance-blue: #1e64c4;
+  --alliance-blue-subtle: #182c47;
+  --alliance-red: #b8322c;
+  --alliance-red-subtle: #341819;
+
+  /* Canvas tokens (Dark) */
+  --canvas-bg: #090d13;
+  --canvas-field: #111923;
+  --canvas-grid: #1d2836;
+  --canvas-grid-major: #2c3b4e;
+  --canvas-border: #5a6f87;
+  --canvas-axis-label: #b4c4d6;
+  --canvas-corridor: rgba(99, 174, 255, 0.16);
+  --canvas-corridor-stroke: rgba(99, 174, 255, 0.45);
+  --canvas-path: #63aeff;
+  --canvas-path-clamped: #f0ad4e;
+  --canvas-waypoint: #121a24;
+  --canvas-waypoint-stroke: #63aeff;
+  --canvas-waypoint-selected: #ffffff;
+  --canvas-stop-fill: #f0ad4e;
+  --canvas-handle: #8699ae;
+  --canvas-obstacle-fill: rgba(255, 123, 130, 0.16);
+  --canvas-obstacle-stroke: #ff7b82;
+  --canvas-obstacle-clear: #8699ae;
+  --canvas-event: #48cf8e;
+  --canvas-ghost-fill: rgba(99, 174, 255, 0.22);
+  --canvas-ghost-stroke: #e6edf5;
+  --canvas-live-trail: #48cf8e;
+  --canvas-live-pose: #48cf8e;
+  --canvas-live-stale: #f0ad4e;
+
+  /* Traction strip tokens (Dark) */
+  --strip-speed-actual: #63aeff;
+  --strip-speed-limit: #8699ae;
+  --strip-grip-calm: #4b5d72;
+  --strip-grip-warn: #e09a34;
+  --strip-grip-over: #ef5b62;
+  --strip-grip-track: #182230;
+  --strip-scrub: #e6edf5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0ms;
+    --dur-mid: 0ms;
+  }
+}

@@ -1,0 +1,190 @@
+// Decoupled HTTP transport for `//studio/auto:auto_builder` with clean abort
+// handling, structured error classification, and explicit distinction between
+// "no backend mounted (static preview -> Demo mode)" vs "backend unreachable".
+
+import {DemoAutoClient} from './demo_solver';
+import type {
+  EvaluateRequest,
+  EvaluateResponse,
+  PathSaveRequest,
+  PathSaveResponse,
+  ProjectResponse,
+  RobotManifestResponse,
+  RoutineValidateRequest,
+  RoutineValidateResponse,
+} from './types';
+
+export interface AutoApiClient {
+  getProject(signal?: AbortSignal): Promise<ProjectResponse>;
+  evaluate(req: EvaluateRequest, signal?: AbortSignal): Promise<EvaluateResponse>;
+  savePath(req: PathSaveRequest, signal?: AbortSignal): Promise<PathSaveResponse>;
+  validateRoutine(
+    req: RoutineValidateRequest,
+    signal?: AbortSignal,
+  ): Promise<RoutineValidateResponse>;
+  getRobotManifest(
+    target: string,
+    signal?: AbortSignal,
+  ): Promise<RobotManifestResponse>;
+}
+
+export class BackendUnavailableError extends Error {
+  readonly status: number | null;
+  readonly endpoint: string;
+  readonly isStaticNotFound: boolean;
+
+  constructor(
+    endpoint: string,
+    message: string,
+    status: number | null = null,
+    isStaticNotFound = false,
+  ) {
+    super(message);
+    this.name = 'BackendUnavailableError';
+    this.endpoint = endpoint;
+    this.status = status;
+    this.isStaticNotFound = isStaticNotFound;
+  }
+}
+
+export type FetchLike = (
+  input: string,
+  init?: RequestInit,
+) => Promise<{
+  ok: boolean;
+  status: number;
+  headers: {get(name: string): string | null};
+  json(): Promise<unknown>;
+  text(): Promise<string>;
+}>;
+
+export class HttpAutoClient implements AutoApiClient {
+  private readonly baseUrl: string;
+  private readonly fetchImpl: FetchLike;
+
+  constructor(baseUrl = '', fetchImpl?: FetchLike) {
+    this.baseUrl = baseUrl.replace(/\/$/, '');
+    this.fetchImpl =
+      fetchImpl ??
+      ((input, init) => fetch(input, init));
+  }
+
+  private async requestJson<T>(
+    endpoint: string,
+    init?: RequestInit,
+  ): Promise<T> {
+    const url = `${this.baseUrl}${endpoint}`;
+    let res;
+    try {
+      res = await this.fetchImpl(url, {
+        ...init,
+        headers: {
+          Accept: 'application/json',
+          ...(init?.body ? {'Content-Type': 'application/json'} : {}),
+          ...(init?.headers ?? {}),
+        },
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new BackendUnavailableError(
+        endpoint,
+        `Backend unreachable at ${endpoint}: ${detail}`,
+        null,
+        false,
+      );
+    }
+
+    const contentType = res.headers.get('content-type') ?? '';
+    const isJson = contentType.toLowerCase().includes('application/json');
+
+    // Static file server without C++ backend returns 404 HTML/plain text.
+    if (res.status === 404 && !isJson) {
+      throw new BackendUnavailableError(
+        endpoint,
+        `No local auto_builder API found at ${endpoint} (HTTP 404)`,
+        404,
+        true,
+      );
+    }
+
+    if (res.status >= 500 || (res.status === 404 && endpoint === '/api/project')) {
+      let bodyMsg = '';
+      try {
+        bodyMsg = (await res.text()).slice(0, 180);
+      } catch {
+        // ignore read error
+      }
+      throw new BackendUnavailableError(
+        endpoint,
+        `Backend returned HTTP ${res.status} for ${endpoint}${bodyMsg ? `: ${bodyMsg}` : ''}`,
+        res.status,
+        res.status === 404,
+      );
+    }
+
+    if (!isJson) {
+      throw new BackendUnavailableError(
+        endpoint,
+        `Unexpected non-JSON response (${res.status}) from ${endpoint}`,
+        res.status,
+        res.status === 200 || res.status === 404,
+      );
+    }
+
+    return (await res.json()) as T;
+  }
+
+  getProject(signal?: AbortSignal): Promise<ProjectResponse> {
+    return this.requestJson<ProjectResponse>('/api/project', {method: 'GET', signal});
+  }
+
+  evaluate(req: EvaluateRequest, signal?: AbortSignal): Promise<EvaluateResponse> {
+    return this.requestJson<EvaluateResponse>('/api/evaluate', {
+      method: 'POST',
+      body: JSON.stringify(req),
+      signal,
+    });
+  }
+
+  savePath(req: PathSaveRequest, signal?: AbortSignal): Promise<PathSaveResponse> {
+    return this.requestJson<PathSaveResponse>('/api/path/save', {
+      method: 'POST',
+      body: JSON.stringify(req),
+      signal,
+    });
+  }
+
+  validateRoutine(
+    req: RoutineValidateRequest,
+    signal?: AbortSignal,
+  ): Promise<RoutineValidateResponse> {
+    return this.requestJson<RoutineValidateResponse>('/api/routine/validate', {
+      method: 'POST',
+      body: JSON.stringify(req),
+      signal,
+    });
+  }
+
+  getRobotManifest(
+    target: string,
+    signal?: AbortSignal,
+  ): Promise<RobotManifestResponse> {
+    return this.requestJson<RobotManifestResponse>(
+      `/api/robot/manifest?target=${encodeURIComponent(target)}`,
+      {method: 'GET', signal},
+    );
+  }
+}
+
+export function createDefaultClients(baseUrl = ''): {
+  http: HttpAutoClient;
+  demo: DemoAutoClient;
+} {
+  return {
+    http: new HttpAutoClient(baseUrl),
+    demo: new DemoAutoClient(),
+  };
+}
