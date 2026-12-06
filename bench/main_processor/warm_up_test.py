@@ -342,10 +342,42 @@ class WarmUpTest(unittest.TestCase):
             env=dict(self.env, **{fifo_var: fifo}), stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True)
         self.addCleanup(deploy.kill)
-        ready, _, _ = select.select([reader], [], [], 60)
-        self.assertTrue(ready, "the stub never started")
+
+        def _text(value):
+            if isinstance(value, bytes):
+                return value.decode(errors="replace")
+            return value or ""
+
+        def _kill_and_drain():
+            deploy.kill()
+            try:
+                return deploy.communicate(timeout=5)
+            except subprocess.TimeoutExpired as drain_exc:
+                return _text(drain_exc.output), _text(drain_exc.stderr)
+
+        # Stay well under Bazel's 60 s `small` timeout so any stall names its
+        # stage, deploy's exit status and output, and STUB_LOG before SIGALRM.
+        ready, _, _ = select.select([reader], [], [], 25)
+        if not ready:
+            polled = deploy.poll()
+            out, err = _kill_and_drain()
+            self.fail(
+                f"the stub never started within 25 s ({fifo_var}, "
+                f"poll={polled!r}); records={self.records()!r}\n{out}{err}")
         deploy.send_signal(number)
-        out, err = deploy.communicate(timeout=60)
+        try:
+            out, err = deploy.communicate(timeout=20)
+        except subprocess.TimeoutExpired as exc:
+            polled = deploy.poll()
+            tail_out, tail_err = _kill_and_drain()
+            bundles_dir = os.path.join(self.prefix, "bundles")
+            bundles = (os.listdir(bundles_dir)
+                       if os.path.isdir(bundles_dir) else None)
+            self.fail(
+                f"deploy did not exit within 20 s after signal {number} "
+                f"(poll={polled!r}); bundles={bundles!r}; "
+                f"records={self.records()!r}\n"
+                f"{_text(exc.output)}{tail_out}{_text(exc.stderr)}{tail_err}")
         self.assertEqual(os.listdir(os.path.join(self.prefix, "bundles")), [],
                          out + err)
         self.assertFalse(os.path.lexists(os.path.join(self.prefix, "current")),
