@@ -2598,6 +2598,88 @@ TEST_F(ReviewTest, ManifestServesManifestJsonOr404WhenAbsentOrUnsafe) {
   EXPECT_EQ(review.Get("/review/../manifest.json", "").status, 400);
 }
 
+// Guards GET /review/<id>/sim/scene.json: serves sim_scene.json verbatim up to
+// kMaxSimSceneBytes (256 KiB), 404 when absent/empty/symlinked, 413 when over
+// limit, and 400 on path traversal.
+// REQ-DEV-56, REQ-SAFE-35
+TEST_F(ReviewTest, SimSceneServesSceneJsonOr404Or413) {
+  Review review{Library(), 1u << 20};
+
+  // Absent sim_scene.json -> 404 plain text.
+  {
+    const Response absent = review.Get("/review/s1/sim/scene.json", "");
+    EXPECT_EQ(absent.status, 404);
+    EXPECT_EQ(absent.content_type, "text/plain; charset=utf-8");
+  }
+
+  // Valid sim_scene.json -> 200 application/json; charset=utf-8 verbatim.
+  {
+    const std::string dir = Library() + "/with_scene";
+    testing::WriteFixtureSession(dir);
+    const std::string scene =
+        R"({"version":1,"field":{"length_m":12.0,"width_m":6.0,"geoms":[]}})";
+    std::ofstream{dir + "/sim_scene.json", std::ios::binary} << scene;
+    const Response ok = review.Get("/review/with_scene/sim/scene.json", "");
+    std::filesystem::remove_all(dir);
+    ASSERT_EQ(ok.status, 200) << ok.body;
+    EXPECT_EQ(ok.content_type, "application/json; charset=utf-8");
+    EXPECT_EQ(ok.body, scene);
+  }
+
+  // Exact kMaxSimSceneBytes boundary -> 200; +1 byte -> 413.
+  {
+    const std::string dir = Library() + "/scene_cap";
+    testing::WriteFixtureSession(dir);
+    const std::string prefix = R"({"version":1,"pad":")";
+    const std::string suffix = R"("})";
+    const std::size_t pad = kMaxSimSceneBytes - prefix.size() - suffix.size();
+    const std::string exact = prefix + std::string(pad, 'a') + suffix;
+    ASSERT_EQ(exact.size(), kMaxSimSceneBytes);
+    std::ofstream{dir + "/sim_scene.json", std::ios::binary} << exact;
+    const Response at_cap = review.Get("/review/scene_cap/sim/scene.json", "");
+    ASSERT_EQ(at_cap.status, 200);
+    EXPECT_EQ(at_cap.body, exact);
+
+    const std::string over = prefix + std::string(pad + 1, 'a') + suffix;
+    ASSERT_EQ(over.size(), kMaxSimSceneBytes + 1);
+    std::ofstream{dir + "/sim_scene.json", std::ios::binary} << over;
+    const Response too_large =
+        review.Get("/review/scene_cap/sim/scene.json", "");
+    std::filesystem::remove_all(dir);
+    EXPECT_EQ(too_large.status, 413);
+    EXPECT_EQ(too_large.content_type, "text/plain; charset=utf-8");
+  }
+
+  // Symlink pointing outside library -> 404 without leaking target contents.
+  {
+    const std::filesystem::path outside = Directory() + "/outside_scene.json";
+    std::ofstream{outside} << R"({"secret":true})";
+    const std::string dir = Library() + "/symlink_scene";
+    testing::WriteFixtureSession(dir);
+    std::filesystem::create_symlink(outside, dir + "/sim_scene.json");
+    const Response sym = review.Get("/review/symlink_scene/sim/scene.json", "");
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove(outside);
+    EXPECT_EQ(sym.status, 404);
+    EXPECT_EQ(sym.content_type, "text/plain; charset=utf-8");
+    EXPECT_EQ(sym.body.find("secret"), std::string::npos) << sym.body;
+  }
+
+  // Empty file -> 404; path traversal session id -> 400.
+  {
+    const std::string dir = Library() + "/empty_scene";
+    testing::WriteFixtureSession(dir);
+    {
+      std::ofstream empty_file{dir + "/sim_scene.json", std::ios::binary};
+      empty_file.close();
+    }
+    const Response empty = review.Get("/review/empty_scene/sim/scene.json", "");
+    std::filesystem::remove_all(dir);
+    EXPECT_EQ(empty.status, 404);
+  }
+  EXPECT_EQ(review.Get("/review/../sim/scene.json", "").status, 400);
+}
+
 // Guards REQ-OPS-41 version-7 compatibility: a session whose `.tlog` files
 // carry FileHeader::version == 7 opens with no conversion and serves HTTP 200
 // with identical decoded bounds, channels, timeline, snapshot and series as

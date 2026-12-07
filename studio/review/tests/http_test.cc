@@ -218,6 +218,65 @@ TEST_F(HttpTest, ServesTheReviewShapes) {
       << studio.body;
 }
 
+// Guards GET /review/<id>/sim/scene.json over loopback HTTP: 200/404/413 with
+// Cache-Control: no-store and read-only non-GET 405 rejection.
+// REQ-DEV-56, REQ-SAFE-35
+TEST_F(HttpTest, ServesSimSceneAndRejectsOversizedOrNonGet) {
+  // Absent in s1 and s2 -> 404 + no-store.
+  const Reply absent = Get(port_, "/review/s1/sim/scene.json");
+  EXPECT_EQ(absent.status, 404);
+  EXPECT_NE(absent.headers.find("Cache-Control: no-store"), std::string::npos);
+
+  // Present valid scene -> 200 + application/json; charset=utf-8 + no-store.
+  const std::string scene =
+      R"({"version":1,"field":{"length_m":12.0,"width_m":6.0,"geoms":[]}})";
+  std::ofstream{directory_ + "/s1/sim_scene.json", std::ios::binary} << scene;
+  const Reply ok = Get(port_, "/review/s1/sim/scene.json");
+  ASSERT_EQ(ok.status, 200) << ok.headers;
+  EXPECT_NE(ok.headers.find("Content-Type: application/json; charset=utf-8"),
+            std::string::npos);
+  EXPECT_NE(ok.headers.find("Cache-Control: no-store"), std::string::npos);
+  EXPECT_EQ(ok.body, scene);
+
+  // Oversized (> 256 KiB) -> 413 + no-store.
+  {
+    std::ofstream out{directory_ + "/s2/sim_scene.json", std::ios::binary};
+    out << std::string(262145, 'x');
+  }
+  const Reply oversized = Get(port_, "/review/s2/sim/scene.json");
+  EXPECT_EQ(oversized.status, 413);
+  EXPECT_NE(oversized.headers.find("Cache-Control: no-store"),
+            std::string::npos);
+
+  // Non-GET rejected with 405 Method Not Allowed and Allow: GET.
+  const int fd = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(fd, 0);
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_port = htons(port_);
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address),
+            0);
+  const std::string post =
+      "POST /review/s1/sim/scene.json HTTP/1.1\r\nHost: 127.0.0.1:" +
+      std::to_string(port_) + "\r\nConnection: close\r\n\r\n";
+  ASSERT_EQ(write(fd, post.data(), post.size()),
+            static_cast<ssize_t>(post.size()));
+  std::string reply;
+  char buffer[4096];
+  for (;;) {
+    const ssize_t n = read(fd, buffer, sizeof buffer);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    reply.append(buffer, static_cast<std::size_t>(n));
+  }
+  close(fd);
+  EXPECT_EQ(reply.rfind("HTTP/1.1 405 ", 0), 0u) << reply;
+  EXPECT_NE(reply.find("Allow: GET\r\n"), std::string::npos) << reply;
+  EXPECT_NE(reply.find("Cache-Control: no-store\r\n"), std::string::npos)
+      << reply;
+}
+
 // Guards the DNS-rebinding defence: a request whose Host is not a loopback
 // name with this server's port (a page that resolved its own name to
 // 127.0.0.1) is refused before it reaches a session or a file.

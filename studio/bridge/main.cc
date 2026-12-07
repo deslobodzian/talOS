@@ -74,6 +74,8 @@ struct Client {
 // so it is capped at Studio's own MAX_MANIFEST_BYTES
 // (studio/src/data/manifest.ts), which rejects anything larger anyway.
 constexpr std::uintmax_t kMaxManifestBytes = std::uintmax_t{1024} * 1024;
+// Static 3D simulation scene JSON cap (REQ-DEV-56): 256 KiB.
+constexpr std::uintmax_t kMaxSimSceneBytes = std::uintmax_t{256} * 1024;
 
 enum class BoundedReadStatus { kOk, kNotFound, kTooLarge };
 
@@ -1108,6 +1110,7 @@ int main(int argc, char** argv) try {
   args.push_back(argc > 0 ? argv[0] : "studio_bridge");
   std::string declared_path;
   std::string manifest_path;
+  std::string sim_scene_path;
   std::string config_path;
   std::string refusal_file;
   std::string refusal_reason;
@@ -1151,6 +1154,7 @@ int main(int argc, char** argv) try {
     static constexpr std::string_view kConfig = "--config";
     static constexpr std::string_view kDeclared = "--declared";
     static constexpr std::string_view kManifest = "--manifest";
+    static constexpr std::string_view kSimScene = "--sim-scene";
     static constexpr std::string_view kSessionId = "--session-id";
     static constexpr std::string_view kRefusalFile = "--refusal-file";
     static constexpr std::string_view kRefusalReason = "--refusal-reason";
@@ -1237,6 +1241,15 @@ int main(int argc, char** argv) try {
       parse_nonempty(argument.substr(kManifest.size() + 1), manifest_path);
       continue;
     }
+    if (argument == kSimScene && i + 1 < argc) {
+      parse_nonempty(argv[++i], sim_scene_path);
+      continue;
+    }
+    if (argument.starts_with(kSimScene) && argument.size() > kSimScene.size() &&
+        argument[kSimScene.size()] == '=') {
+      parse_nonempty(argument.substr(kSimScene.size() + 1), sim_scene_path);
+      continue;
+    }
     args.push_back(argv[i]);
   }
   const std::size_t count = args.size();
@@ -1258,6 +1271,8 @@ int main(int argc, char** argv) try {
            "/declared.json\n"
            "       [--manifest PATH]   the launcher's manifest.json, served at "
            "/manifest.json\n"
+           "       [--sim-scene PATH]  static 3D sim scene JSON, served at "
+           "/sim/scene.json\n"
            "       [--config PATH]     reads [studio] max_clients and "
            "dashboard\n"
            "       [--refusal-file PATH]  serve a launcher phase-1 refusal on "
@@ -1623,6 +1638,34 @@ int main(int argc, char** argv) try {
       return;
     }
     res->writeHeader("Content-Type", "application/json")
+        ->writeHeader("X-Content-Type-Options", "nosniff")
+        ->writeHeader("Cache-Control", kLiveCacheControl)
+        ->end(body);
+  });
+  app.get("/sim/scene.json", [&](auto* res, auto*) {
+    // Read-only static 3D scene exported once by the simulator (REQ-DEV-56,
+    // REQ-SAFE-35). Served over HTTP only (0 B/s WebSocket budget), capped at
+    // 256 KiB via ReadBoundedFile, and never cached by browsers.
+    std::string body;
+    const BoundedReadStatus status =
+        ReadBoundedFile(sim_scene_path, kMaxSimSceneBytes, body);
+    if (status == BoundedReadStatus::kNotFound) {
+      res->writeStatus("404 Not Found")
+          ->writeHeader("Content-Type", "text/plain; charset=utf-8")
+          ->writeHeader("X-Content-Type-Options", "nosniff")
+          ->writeHeader("Cache-Control", kLiveCacheControl)
+          ->end("sim scene not found\n");
+      return;
+    }
+    if (status == BoundedReadStatus::kTooLarge) {
+      res->writeStatus("413 Payload Too Large")
+          ->writeHeader("Content-Type", "text/plain; charset=utf-8")
+          ->writeHeader("X-Content-Type-Options", "nosniff")
+          ->writeHeader("Cache-Control", kLiveCacheControl)
+          ->end("sim scene exceeds 256 KiB limit\n");
+      return;
+    }
+    res->writeHeader("Content-Type", "application/json; charset=utf-8")
         ->writeHeader("X-Content-Type-Options", "nosniff")
         ->writeHeader("Cache-Control", kLiveCacheControl)
         ->end(body);

@@ -1,0 +1,583 @@
+// Unit and SSR tests for Studio's 3D Viewport scene, 6-DoF pose, swerve wheel
+// contacts, vision FOV/AprilTag overlays, and recorded `/sim/scene.json`
+// loading (REQ-DEV-56, REQ-SAFE-35).
+
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {createElement} from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
+import * as THREE from 'three';
+
+import type {Snapshot} from '../src/core';
+import {EMPTY_TIMELINE, RecordedSource} from '../src/data/recorded';
+import {fetchSimScene, type FetchLike, type ReviewBounds} from '../src/data/review';
+import {
+  countVisibleTags,
+  decodeTagMask,
+  isTagVisibleInMask,
+  MAX_SIM_SCENE_BYTES,
+  normalForceHeightM,
+  parseSimScene,
+  readVisionVisibility,
+  readWheelContacts,
+  resolveViewportPoses,
+  simChassisPose,
+  simSceneUrl,
+  tagVisibleCameraIds,
+  wheelSlipColor,
+  wheelSlipSeverity,
+  type SimScene
+} from '../src/data/sim_scene';
+import {createStaticStudio, StudioProvider} from '../src/data/studio';
+import {ChannelKind} from '../src/generated/talos/telemetry/channel-kind';
+import {parsePose3dConfig, pose3dPanel} from '../src/panels/pose3d';
+import {disposeFieldModel} from '../src/panels/pose3d/field_model';
+import {
+  buildFieldSceneGroup,
+  buildGeomGeometry,
+  cameraPresetView,
+  quatFromWxyz
+} from '../src/panels/pose3d/scene_geometry';
+import {
+  advanceWheelSpins,
+  buildPoseGhostGroup,
+  buildRobotBodyGroup,
+  buildSwerveModulesGroup,
+  resolveRobotGeometry,
+  updateSwerveModulesGroup
+} from '../src/panels/pose3d/swerve_robot';
+import {
+  buildCameraFrustumGeometry,
+  buildCamerasGroup,
+  buildTagsGroup,
+  TAG_TONE_COLORS,
+  tagVisualTone,
+  updateCamerasVisibility,
+  updateTagsVisibility
+} from '../src/panels/pose3d/vision_overlay';
+
+const SAMPLE_SCENE_JSON = JSON.stringify({
+  version: 1,
+  field: {
+    length_m: 12.0,
+    width_m: 6.0,
+    geoms: [
+      {
+        name: 'wall_north',
+        kind: 'box',
+        pos_m: [6.0, 6.0, 0.5],
+        quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+        size_m: [6.0, 0.05, 0.5],
+        rgba: [0.35, 0.42, 0.48, 0.85]
+      },
+      {
+        name: 'post_cyl',
+        kind: 'cylinder',
+        pos_m: [4.0, 4.0, 0.6],
+        quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+        size_m: [0.15, 0.6, 0.0],
+        rgba: [0.5, 0.5, 0.5, 1.0]
+      },
+      {
+        name: 'bumper_cap',
+        kind: 'capsule',
+        pos_m: [5.0, 2.0, 0.5],
+        quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+        size_m: [0.1, 0.4, 0.0],
+        rgba: [0.6, 0.4, 0.3, 1.0]
+      },
+      {
+        name: 'marker_ball',
+        kind: 'sphere',
+        pos_m: [6.0, 3.0, 0.2],
+        quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+        size_m: [0.2, 0.0, 0.0],
+        rgba: [0.9, 0.7, 0.2, 1.0]
+      }
+    ]
+  },
+  robot: {
+    frame_m: [0.6858, 0.6858, 0.12],
+    bumper_m: [0.85, 0.85, 0.14],
+    bumper_z_m: 0.10,
+    wheel_radius_m: 0.0508,
+    wheel_width_m: 0.038,
+    modules: [
+      {name: 'fl', pos_m: [0.273, 0.273, 0.0508]},
+      {name: 'fr', pos_m: [0.273, -0.273, 0.0508]},
+      {name: 'bl', pos_m: [-0.273, 0.273, 0.0508]},
+      {name: 'br', pos_m: [-0.273, -0.273, 0.0508]}
+    ]
+  },
+  cameras: [
+    {
+      name: 'front_left_camera',
+      camera_id: 0,
+      pos_m: [0.30, 0.25, 0.28],
+      rpy_rad: [0.0, -0.26, 0.0],
+      hfov_rad: 1.35,
+      vfov_rad: 0.90,
+      max_range_m: 5.5
+    }
+  ],
+  tags: [
+    {
+      id: 1,
+      pos_m: [11.95, 3.0, 1.3],
+      quat_wxyz: [0.0, 0.0, 0.0, 1.0],
+      size_m: 0.1651
+    },
+    {
+      id: 54,
+      pos_m: [0.04, 3.0, 1.3],
+      quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+      size_m: 0.1651
+    },
+    {
+      id: 64,
+      pos_m: [6.0, 0.04, 1.3],
+      quat_wxyz: [0.7071068, 0.0, 0.0, 0.7071068],
+      size_m: 0.1651
+    }
+  ]
+});
+
+function makeSnapshot(
+    channels: Record<string, number>,
+    exact: Record<string, string> = {},
+    chassis = {x: 4, y: 3, z: 0.05, roll: 0.04, pitch: -0.06, yaw: 0.5}): Snapshot {
+  const kinds: Record<string, ChannelKind> = {};
+  for (const k of Object.keys(exact)) kinds[k] = ChannelKind.UInt;
+  return {
+    stream_id: '1',
+    sequence_id: '10',
+    timestamp_ns: '2000000000',
+    dictionary_id: 1,
+    chassis,
+    channels,
+    exact,
+    kinds,
+    units: {},
+    labels: {}
+  };
+}
+
+// REQ-DEV-56
+test('parseSimScene parses valid full and partial scenes and rejects malformed/oversized input', () => {
+  const scene = parseSimScene(SAMPLE_SCENE_JSON);
+  assert.equal(scene.version, 1);
+  assert.equal(scene.field.length_m, 12.0);
+  assert.equal(scene.field.geoms.length, 4);
+  assert.equal(scene.robot?.modules.length, 4);
+  assert.equal(scene.cameras.length, 1);
+  assert.equal(scene.tags.length, 3);
+
+  // Partial scene with optional robot/cameras/tags/geoms omitted succeeds cleanly.
+  const minimal = parseSimScene(JSON.stringify({
+    version: 1,
+    field: {length_m: 12, width_m: 6}
+  }));
+  assert.equal(minimal.robot, null);
+  assert.deepEqual(minimal.field.geoms, []);
+  assert.deepEqual(minimal.cameras, []);
+  assert.deepEqual(minimal.tags, []);
+
+  // Oversized (> 256 KiB) rejected before JSON parse.
+  assert.throws(
+      () => parseSimScene(' '.repeat(MAX_SIM_SCENE_BYTES + 1)),
+      /document too large/);
+
+  // Malformed payloads fail cleanly with descriptive errors.
+  for (const bad of [
+    '{not json',
+    JSON.stringify({version: 2, field: {length_m: 10, width_m: 5}}),
+    JSON.stringify({version: 1, field: {length_m: 0, width_m: 5}}),
+    JSON.stringify({
+      version: 1,
+      field: {
+        length_m: 10, width_m: 5,
+        geoms: [{name: 'x', kind: 'cone', pos_m: [0, 0, 0], quat_wxyz: [1, 0, 0, 0], size_m: [1, 1, 1], rgba: [1, 1, 1, 1]}]
+      }
+    }),
+    JSON.stringify({
+      version: 1,
+      field: {
+        length_m: 10, width_m: 5,
+        geoms: [{name: 'x', kind: 'box', pos_m: [0, 0, 0], quat_wxyz: [0, 0, 0, 0], size_m: [1, 1, 1], rgba: [1, 1, 1, 1]}]
+      }
+    }),
+    JSON.stringify({
+      version: 1,
+      field: {length_m: 10, width_m: 5},
+      cameras: [{name: 'c', camera_id: 0, pos_m: [0, 0, 0], rpy_rad: [0, 0, 0], hfov_rad: 3.5, vfov_rad: 1, max_range_m: 4}]
+    }),
+    JSON.stringify({
+      version: 1,
+      field: {length_m: 10, width_m: 5},
+      tags: [{id: 0, pos_m: [1, 1, 1], quat_wxyz: [1, 0, 0, 0], size_m: 0.16}]
+    })
+  ]) {
+    assert.throws(() => parseSimScene(bad), /Invalid sim scene/);
+  }
+
+  assert.equal(simSceneUrl('ws://127.0.0.1:5800/telemetry'), 'http://127.0.0.1:5800/sim/scene.json');
+  assert.equal(simSceneUrl('wss://robot.local:5800/telemetry'), 'https://robot.local:5800/sim/scene.json');
+  assert.equal(simSceneUrl('http://127.0.0.1:5800'), null);
+});
+
+// REQ-DEV-56
+test('scene geometry transforms MuJoCo Z-up primitives and wxyz quaternions accurately and disposes cleanly', () => {
+  const scene = parseSimScene(SAMPLE_SCENE_JSON);
+  // 90 deg CCW about +Z: w = cos(45), z = sin(45) -> rotates +X to +Y.
+  const qz90 = quatFromWxyz([Math.SQRT1_2, 0, 0, Math.SQRT1_2]);
+  const rotated = new THREE.Vector3(1, 0, 0).applyQuaternion(qz90);
+  assert.ok(Math.abs(rotated.x) < 1e-6);
+  assert.ok(Math.abs(rotated.y - 1) < 1e-6);
+  assert.ok(Math.abs(rotated.z) < 1e-6);
+
+  // MuJoCo cylinder [radius=0.15, half_len=0.6] aligns its long axis with +Z, not +Y.
+  const cylGeo = buildGeomGeometry(scene.field.geoms[1]);
+  cylGeo.computeBoundingBox();
+  const cylSize = new THREE.Vector3();
+  cylGeo.boundingBox!.getSize(cylSize);
+  assert.ok(Math.abs(cylSize.z - 1.2) < 1e-4, `cylinder Z extent=${cylSize.z}`);
+  assert.ok(Math.abs(cylSize.x - 0.3) < 1e-4, `cylinder X extent=${cylSize.x}`);
+  assert.ok(Math.abs(cylSize.y - 0.3) < 1e-4, `cylinder Y extent=${cylSize.y}`);
+  cylGeo.dispose();
+
+  // MuJoCo capsule [radius=0.1, half_len=0.4] aligns total 1.0 m height along +Z.
+  const capGeo = buildGeomGeometry(scene.field.geoms[2]);
+  capGeo.computeBoundingBox();
+  const capSize = new THREE.Vector3();
+  capGeo.boundingBox!.getSize(capSize);
+  assert.ok(Math.abs(capSize.z - 1.0) < 1e-3, `capsule Z extent=${capSize.z}`);
+  assert.ok(Math.abs(capSize.x - 0.2) < 1e-3, `capsule X extent=${capSize.x}`);
+  capGeo.dispose();
+
+  // Field scene group disposes every mesh/line geometry and material once.
+  const group = buildFieldSceneGroup(scene.field);
+  assert.equal(group.children.length, 4);
+  let disposedGeos = 0;
+  let disposedMats = 0;
+  group.traverse(o => {
+    if (o instanceof THREE.Mesh || o instanceof THREE.LineSegments) {
+      const g = o.geometry;
+      const origG = g.dispose.bind(g);
+      g.dispose = () => { disposedGeos++; origG(); };
+      const m = o.material as THREE.Material;
+      const origM = m.dispose.bind(m);
+      m.dispose = () => { disposedMats++; origM(); };
+    }
+  });
+  disposeFieldModel(group);
+  assert.equal(disposedGeos, 5);  // 4 geoms + 1 box EdgesGeometry
+  assert.equal(disposedMats, 5);
+
+  // Camera presets place Chase behind robot heading +X.
+  const chase = cameraPresetView('chase', [8, 4], 16, {x: 5, y: 2, z: 0.1, roll: 0, pitch: 0, yaw: 0});
+  assert.ok(chase.position[0] < 5 && chase.target[0] > 5);
+  assert.ok(chase.position[2] > 1.5);
+});
+
+// REQ-DEV-56
+test('wheel contact telemetry decodes slash-flattened channels, slip severity, spin integration, and load bars', () => {
+  assert.equal(readWheelContacts(null).available, false);
+  assert.equal(readWheelContacts(makeSnapshot({})).available, false);
+
+  const snap = makeSnapshot({
+    'sim/state/wheels/wheel_count': 4,
+    'sim/state/wheels/steer_rad/0': 0.5,
+    'sim/state/wheels/wheel_speed_rps/0': 2.0,
+    'sim/state/wheels/normal_force_n/0': 160,
+    'sim/state/wheels/slip_mps/0': 0.1,
+    'sim/state/wheels/steer_rad/1': -0.5,
+    'sim/state/wheels/wheel_speed_rps/1': 2.0,
+    'sim/state/wheels/normal_force_n/1': 260,
+    'sim/state/wheels/slip_mps/1': 0.45,
+    'sim/state/wheels/steer_rad/2': 0.25,
+    'sim/state/wheels/wheel_speed_rps/2': -1.0,
+    'sim/state/wheels/normal_force_n/2': 2.0,
+    'sim/state/wheels/slip_mps/2': -1.1,
+    'sim/state/wheels/steer_rad/3': 0.0,
+    'sim/state/wheels/wheel_speed_rps/3': 0.0,
+    'sim/state/wheels/normal_force_n/3': 140,
+    'sim/state/wheels/slip_mps/3': 0.0
+  });
+  const wheels = readWheelContacts(snap);
+  assert.equal(wheels.available, true);
+  assert.equal(wheels.wheel_count, 4);
+  assert.equal(wheels.wheels[0].severity, 'neutral');
+  assert.equal(wheels.wheels[1].severity, 'warn');
+  assert.equal(wheels.wheels[2].severity, 'slip');
+  assert.equal(wheelSlipSeverity(0.24), 'neutral');
+  assert.equal(wheelSlipSeverity(0.25), 'warn');
+  assert.equal(wheelSlipSeverity(0.75), 'slip');
+  assert.ok(normalForceHeightM(150) > 0.2);
+  assert.equal(normalForceHeightM(0), 0);
+
+  // Spin integration advances smoothly and clamps huge timeline jumps.
+  const spins = advanceWheelSpins([0, 0, 0, 0], wheels.wheels, 0.1);
+  assert.ok(Math.abs(spins[0] - 2.0 * 2 * Math.PI * 0.1) < 1e-6);
+
+  // Swerve Three.js group mutates in place and disposes cleanly.
+  const scene = parseSimScene(SAMPLE_SCENE_JSON);
+  const robotGeom = resolveRobotGeometry(scene.robot);
+  const modGroup = buildSwerveModulesGroup(robotGeom);
+  updateSwerveModulesGroup(modGroup, wheels, spins, false, true);
+  const flSteer = modGroup.getObjectByName('steer-fl')!;
+  const flWheel = modGroup.getObjectByName('wheel-fl')!;
+  assert.ok(Math.abs(flSteer.rotation.z - 0.5) < 1e-6);
+  assert.ok(Math.abs(flWheel.rotation.y - spins[0]) < 1e-6);
+  const blForce = modGroup.getObjectByName('force-bl') as THREE.Mesh;
+  assert.equal(blForce.visible, true);
+  assert.equal('#' + (blForce.material as THREE.MeshStandardMaterial).color.getHexString(), '#ff778b');
+  assert.equal(wheelSlipColor('slip'), '#ff5c72');
+
+  disposeFieldModel(modGroup);
+  const body = buildRobotBodyGroup(robotGeom, false);
+  const ghost = buildPoseGhostGroup(robotGeom, 'estimate');
+  disposeFieldModel(body);
+  disposeFieldModel(ghost);
+});
+
+// REQ-DEV-56
+test('vision visibility decodes full 64-bit u64 bitmasks (tag IDs 1..64) losslessly and colors frustums/tags', () => {
+  // Bit 0 (tag 1), bit 52 (tag 53), bit 53 (tag 54, past 2^53!), bit 63 (tag 64).
+  const highMask = (1n << 0n) | (1n << 52n) | (1n << 53n) | (1n << 63n);
+  const snap = makeSnapshot(
+      {
+        'sim/state/vision/camera_count': 2,
+        'sim/state/vision/tag_count': 64,
+        'sim/state/vision/camera_id/0': 0,
+        'sim/state/vision/visible_tag_mask/0': Number(highMask),
+        'sim/state/vision/camera_id/1': 1,
+        'sim/state/vision/visible_tag_mask/1': 2  // bit 1 -> tag 2 (safe integer fallback, no exact)
+      },
+      {
+        'sim/state/vision/visible_tag_mask/0': highMask.toString()
+      });
+
+  assert.equal(decodeTagMask(snap, 'sim/state/vision/visible_tag_mask/0'), highMask);
+  assert.equal(decodeTagMask(snap, 'sim/state/vision/visible_tag_mask/1'), 2n);
+
+  const vision = readVisionVisibility(snap);
+  assert.equal(vision.available, true);
+  assert.equal(vision.camera_count, 2);
+  assert.equal(isTagVisibleInMask(vision.any_visible_mask, 1), true);
+  assert.equal(isTagVisibleInMask(vision.any_visible_mask, 2), true);
+  assert.equal(isTagVisibleInMask(vision.any_visible_mask, 3), false);
+  assert.equal(isTagVisibleInMask(vision.any_visible_mask, 53), true);
+  assert.equal(isTagVisibleInMask(vision.any_visible_mask, 54), true);
+  assert.equal(isTagVisibleInMask(vision.any_visible_mask, 64), true);
+  assert.equal(isTagVisibleInMask(vision.any_visible_mask, 0), false);
+  assert.equal(isTagVisibleInMask(vision.any_visible_mask, 65), false);
+  assert.deepEqual(tagVisibleCameraIds(vision, 54), [0]);
+  assert.deepEqual(tagVisibleCameraIds(vision, 2), [1]);
+
+  const scene = parseSimScene(SAMPLE_SCENE_JSON);
+  assert.equal(countVisibleTags(vision, scene.tags), 3);  // tags 1, 54, 64
+  assert.equal(tagVisualTone(1, vision), 'visible');
+  assert.equal(tagVisualTone(7, vision), 'occluded');
+  assert.equal(tagVisualTone(1, readVisionVisibility(null)), 'unknown');
+
+  // Camera frustum geometry places far plane at +max_range_m with expected tan(fov/2).
+  const frustum = buildCameraFrustumGeometry(scene.cameras[0]);
+  frustum.computeBoundingBox();
+  assert.ok(Math.abs(frustum.boundingBox!.max.x - 5.5) < 1e-4);
+  assert.ok(Math.abs(frustum.boundingBox!.max.y - 5.5 * Math.tan(1.35 / 2)) < 1e-4);
+  assert.ok(Math.abs(frustum.boundingBox!.max.z - 5.5 * Math.tan(0.90 / 2)) < 1e-4);
+  frustum.dispose();
+
+  // Cameras and tags update materials in place without rebuilding geometry.
+  const camGroup = buildCamerasGroup(scene.cameras, readVisionVisibility(null));
+  const tagGroup = buildTagsGroup(scene.tags, readVisionVisibility(null));
+  updateCamerasVisibility(camGroup, vision);
+  updateTagsVisibility(tagGroup, vision);
+  const tag1 = tagGroup.getObjectByName('tag-1')!;
+  const plate1 = tag1.children[0] as THREE.Mesh;
+  assert.equal('#' + (plate1.material as THREE.MeshStandardMaterial).color.getHexString(),
+               TAG_TONE_COLORS.visible.face);
+  disposeFieldModel(camGroup);
+  disposeFieldModel(tagGroup);
+});
+
+// REQ-DEV-56
+test('resolveViewportPoses resolves 6-DoF /sim/state/chassis + 2D estimator ghost and computes pose delta', () => {
+  const snap = makeSnapshot({
+    'sim/state/chassis/x_m': 5.0,
+    'sim/state/chassis/y_m': 3.0,
+    'sim/state/chassis/z_m': 0.18,
+    'sim/state/chassis/roll_rad': 0.08,
+    'sim/state/chassis/pitch_rad': -0.12,
+    'sim/state/chassis/yaw_rad': 0.5,
+    'pose_estimator/state/pose/x_m': 5.3,
+    'pose_estimator/state/pose/y_m': 3.4,
+    'pose_estimator/state/pose/yaw_rad': 0.55,
+    'pose_estimator/state/valid': 1
+  });
+  const truth = simChassisPose(snap);
+  assert.ok(truth && truth.has3d);
+  assert.equal(truth.pose.z, 0.18);
+
+  const poses = resolveViewportPoses(
+      {pose: {x: 5.3, y: 3.4, z: 0, roll: 0, pitch: 0, yaw: 0.55}, stale: false},
+      snap);
+  assert.equal(poses.primary?.source, 'truth');
+  assert.equal(poses.primary?.pose.z, 0.18);
+  assert.equal(poses.ghost?.kind, 'estimate');
+  assert.ok(poses.delta && Math.abs(poses.delta.position_m - 0.5) < 1e-6);
+});
+
+// REQ-DEV-56, REQ-SAFE-35
+test('fetchSimScene and RecordedSource load /review/<id>/sim/scene.json and 6-DoF recorded chassis pose', async () => {
+  const bounds: ReviewBounds = {
+    start_ns: '1000000000',
+    end_ns: '5000000000',
+    origin_wall_ns: '0',
+    max_series_values: 262144,
+    max_series_channels: 256,
+    gaps: [],
+    pose_topic: '/sim/state/chassis'
+  };
+
+  // Check 200, 404, 413, and malformed JSON status transitions in fetchSimScene.
+  const okFetch: FetchLike = async () => new Response(SAMPLE_SCENE_JSON, {status: 200});
+  const okRes = await fetchSimScene('http://127.0.0.1:5805', 's1', okFetch);
+  assert.equal(okRes.status, 'ready');
+  assert.equal(okRes.scene?.tags.length, 3);
+
+  const absentRes = await fetchSimScene('http://127.0.0.1:5805', 's1', async () => new Response('', {status: 404}));
+  assert.equal(absentRes.status, 'absent');
+
+  const bigRes = await fetchSimScene('http://127.0.0.1:5805', 's1', async () => new Response('', {status: 413}));
+  assert.equal(bigRes.status, 'too_large');
+
+  const badRes = await fetchSimScene('http://127.0.0.1:5805', 's1', async () => new Response('{bad', {status: 200}));
+  assert.equal(badRes.status, 'error');
+  assert.match(badRes.error, /Invalid sim scene/);
+
+  // RecordedSource.open loads sim/scene.json asynchronously and extracts 6-DoF chassis pose.
+  const serverFetch: FetchLike = async (url) => {
+    const p = new URL(url).pathname;
+    if (p.endsWith('/channels.json')) {
+      return new Response(JSON.stringify({
+        channels: [
+          {name: 'sim/state/chassis/x_m', unit: 'm'},
+          {name: 'sim/state/chassis/y_m', unit: 'm'},
+          {name: 'sim/state/chassis/z_m', unit: 'm'},
+          {name: 'sim/state/chassis/roll_rad', unit: 'rad'},
+          {name: 'sim/state/chassis/pitch_rad', unit: 'rad'},
+          {name: 'sim/state/chassis/yaw_rad', unit: 'rad'}
+        ]
+      }), {status: 200});
+    }
+    if (p.endsWith('/bounds.json')) return new Response(JSON.stringify(bounds), {status: 200});
+    if (p.endsWith('/timeline.json')) return new Response(JSON.stringify(EMPTY_TIMELINE), {status: 200});
+    if (p.endsWith('/declared.json') || p.endsWith('/manifest.json')) return new Response('', {status: 404});
+    if (p.endsWith('/sim/scene.json')) return new Response(SAMPLE_SCENE_JSON, {status: 200});
+    if (p.endsWith('/snapshot')) {
+      return new Response(JSON.stringify({
+        t_ns: '1000000000',
+        channels: {
+          'sim/state/chassis/x_m': {value: 3.25, sample_ns: '1000000000'},
+          'sim/state/chassis/y_m': {value: 2.5, sample_ns: '1000000000'},
+          'sim/state/chassis/z_m': {value: 0.14, sample_ns: '1000000000'},
+          'sim/state/chassis/roll_rad': {value: 0.05, sample_ns: '1000000000'},
+          'sim/state/chassis/pitch_rad': {value: -0.09, sample_ns: '1000000000'},
+          'sim/state/chassis/yaw_rad': {value: 1.2, sample_ns: '1000000000'}
+        }
+      }), {status: 200});
+    }
+    return new Response('', {status: 404});
+  };
+  const rec = await RecordedSource.open('http://127.0.0.1:5805', 's1', {fetch: serverFetch});
+  // Wait deterministically on source updates (no wall-clock sleep).
+  await new Promise<void>(resolve => {
+    const check = () => {
+      if (rec.simScene.status === 'ready' && rec.chassis() !== null) {
+        unsub();
+        resolve();
+      }
+    };
+    const unsub = rec.subscribe(check);
+    check();
+  });
+  assert.equal(rec.simScene.status, 'ready');
+  assert.equal(rec.simScene.scene?.field.length_m, 12.0);
+  const chassis = rec.chassis();
+  assert.ok(chassis);
+  assert.equal(chassis.pose.x, 3.25);
+  assert.equal(chassis.pose.z, 0.14);
+  assert.equal(chassis.pose.roll, 0.05);
+  assert.equal(chassis.pose.pitch, -0.09);
+  assert.equal(chassis.pose.yaw, 1.2);
+  rec.close();
+});
+
+// REQ-DEV-56
+test('Pose3dPanel renders SSR-safely with honest HUD readouts and failure states', () => {
+  const scene: SimScene = parseSimScene(SAMPLE_SCENE_JSON);
+  assert.deepEqual(parsePose3dConfig({}), pose3dPanel.defaultConfig);
+  assert.equal(parsePose3dConfig({camera: 'invalid'}).camera, 'iso');
+
+  const renderPanel = (input: Parameters<typeof createStaticStudio>[0]) =>
+      renderToStaticMarkup(createElement(StudioProvider, {
+        studio: createStaticStudio(input),
+        children: createElement(pose3dPanel.component, {
+          config: pose3dPanel.defaultConfig,
+          setConfig: () => {},
+          instanceId: 'p3d-test'
+        })
+      }));
+
+  // Healthy 6-DoF + wheels + vision + ready scene.
+  const mask1And54 = ((1n << 0n) | (1n << 53n)).toString();
+  const okHtml = renderPanel({
+    frames: [makeSnapshot(
+        {
+          'sim/state/chassis/x_m': 4.12,
+          'sim/state/chassis/y_m': 2.34,
+          'sim/state/chassis/z_m': 0.11,
+          'sim/state/chassis/roll_rad': 0.05,
+          'sim/state/chassis/pitch_rad': -0.10,
+          'sim/state/chassis/yaw_rad': 0.50,
+          'pose_estimator/state/pose/x_m': 4.32,
+          'pose_estimator/state/pose/y_m': 2.34,
+          'pose_estimator/state/pose/yaw_rad': 0.55,
+          'pose_estimator/state/valid': 1,
+          'sim/state/wheels/wheel_count': 4,
+          'sim/state/wheels/slip_mps/0': 0.82,
+          'sim/state/vision/camera_count': 1,
+          'sim/state/vision/camera_id/0': 0,
+          'sim/state/vision/visible_tag_mask/0': Number(mask1And54)
+        },
+        {'sim/state/vision/visible_tag_mask/0': mask1And54})],
+    playback: {cursor_ns: '2000000000', clock_ns: '2000000000', connection: 'live'},
+    simScene: {scene, status: 'ready', error: ''}
+  });
+  assert.match(okHtml, /3D viewport needs a browser/);
+  assert.match(okHtml, /4\.12, 2\.34, \+0\.11 m/);
+  assert.match(okHtml, /0\.20 m/);
+  assert.match(okHtml, /0\.82 m\/s/);
+  assert.match(okHtml, /2\/3/);
+  assert.match(okHtml, /Scene 4g · 1c · 3t/);
+
+  // 404 absent scene + stale pose never looks healthy.
+  const absentStaleHtml = renderPanel({
+    frames: [makeSnapshot({})],
+    playback: {cursor_ns: '2000000000', clock_ns: '6000000000', connection: 'live'},
+    simScene: {scene: null, status: 'absent', error: ''}
+  });
+  assert.match(absentStaleHtml, /Pose STALE/);
+  assert.match(absentStaleHtml, /No sim scene \(404\)/);
+  assert.match(absentStaleHtml, /Retry scene/);
+
+  // 413 oversized scene reports explicit alert.
+  const bigHtml = renderPanel({
+    frames: [],
+    playback: {connection: 'live'},
+    simScene: {scene: null, status: 'too_large', error: 'Sim scene exceeds 256 KiB limit'}
+  });
+  assert.match(bigHtml, /Pose unavailable/);
+  assert.match(bigHtml, /role="alert"[^>]*>Sim scene exceeds 256 KiB limit/);
+});

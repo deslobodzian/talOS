@@ -7,6 +7,14 @@ import {AlertTracker} from './data/alerts';
 import {graphStale} from './data/freshness';
 import {MAX_MANIFEST_BYTES, manifestUrl, parseManifest, type SessionManifest} from './data/manifest';
 import {isPiecesMessage, PiecesDecoder, PiecesHistory} from './data/pieces';
+import {
+  EMPTY_SIM_SCENE_STATE,
+  hasSimTelemetry,
+  MAX_SIM_SCENE_BYTES,
+  parseSimScene,
+  simSceneUrl,
+  type SimSceneState
+} from './data/sim_scene';
 import {type Connection, type PlaybackState} from './data/types';
 import {WorkerUpdateStream} from './data/worker-stream';
 import {demoDeclaredGraph, demoPacket, demoSystemGraph} from './demo';
@@ -147,6 +155,16 @@ let lastManifestRaw: string|null = null;
 let manifestInFlight = false;
 let fetchAbort: AbortController|null = null;
 
+// Static 3D simulation scene, fetched over HTTP GET /sim/scene.json once per
+// connection open (0 B/s WebSocket traffic, REQ-DEV-56). Retried briefly when
+// absent (404) only if sim telemetry channels appear (startup race between
+// gateway configure and bridge connect).
+let simScene: SimSceneState = EMPTY_SIM_SCENE_STATE;
+let simSceneInFlight = false;
+let simSceneRetries = 0;
+let nextSimSceneRetry = 0;
+let sawSimTelemetry = false;
+
 // Posted only when the graph changes or goes stale/fresh, not on every
 // telemetry tick: it is a few tens of kilobytes and structure changes at 4 Hz,
 // not at the 100 Hz frame rate.
@@ -171,6 +189,10 @@ function postSystem() {
 // an unchanged document would re-render the Session panel for nothing.
 function postManifest() {
   updates.push({type: 'manifest', manifest, error: manifestError});
+}
+
+function postSimScene() {
+  updates.push({type: 'sim_scene', state: simScene});
 }
 
 // Every frame appended to the timeline since the previous post, in order,
@@ -325,6 +347,86 @@ async function fetchManifest(url: string, openGen: number, signal?: AbortSignal)
   postManifest();
 }
 
+// GET /sim/scene.json from the bridge's HTTP origin (REQ-DEV-56).
+// 404 -> 'absent', 413 -> 'too_large', malformed/HTTP error -> 'error',
+// valid 200 -> 'ready'. Never fabricates a healthy state on failure.
+async function fetchSimScene(url: string, openGen: number, signal?: AbortSignal) {
+  const target = simSceneUrl(url);
+  if (!target || simSceneInFlight) return;
+  simSceneInFlight = true;
+  if (simScene.status !== 'ready') {
+    simScene = {scene: null, status: 'loading', error: ''};
+    postSimScene();
+  }
+  let text: string;
+  try {
+    const response = await fetch(target, {cache: 'no-store', signal});
+    if (openGen !== openGeneration) return;
+    if (response.status === 404) {
+      simScene = {scene: null, status: 'absent', error: ''};
+      postSimScene();
+      return;
+    }
+    if (response.status === 413) {
+      simScene = {
+        scene: null,
+        status: 'too_large',
+        error: 'Sim scene exceeds 256 KiB limit'
+      };
+      postSimScene();
+      return;
+    }
+    if (!response.ok) {
+      simScene = {
+        scene: null,
+        status: 'error',
+        error: `Sim scene unavailable: HTTP ${response.status}`
+      };
+      postSimScene();
+      return;
+    }
+    const size = Number(response.headers?.get?.('content-length') ?? 0);
+    if (size > MAX_SIM_SCENE_BYTES) {
+      simScene = {
+        scene: null,
+        status: 'too_large',
+        error: 'Sim scene exceeds 256 KiB limit'
+      };
+      postSimScene();
+      return;
+    }
+    text = await response.text();
+  } catch (e) {
+    if (openGen !== openGeneration) return;
+    if (e && typeof e === 'object' && (e as {name?: unknown}).name === 'AbortError') return;
+    simScene = {scene: null, status: 'error', error: 'Sim scene request failed'};
+    postSimScene();
+    return;
+  } finally {
+    if (openGen === openGeneration) simSceneInFlight = false;
+  }
+  if (openGen !== openGeneration) return;
+  if (text.length > MAX_SIM_SCENE_BYTES) {
+    simScene = {
+      scene: null,
+      status: 'too_large',
+      error: 'Sim scene exceeds 256 KiB limit'
+    };
+    postSimScene();
+    return;
+  }
+  try {
+    simScene = {scene: parseSimScene(text), status: 'ready', error: ''};
+  } catch (e) {
+    simScene = {
+      scene: null,
+      status: 'error',
+      error: e instanceof Error ? e.message : String(e)
+    };
+  }
+  postSimScene();
+}
+
 function ingestSystem(text: string) {
   try {
     const graph = graphStream.ingest(text, performance.now());
@@ -382,9 +484,15 @@ function reset() {
   manifestBase = null;
   nextManifestPoll = 0;
   lastManifestRaw = null;
+  simScene = EMPTY_SIM_SCENE_STATE;
+  simSceneInFlight = false;
+  simSceneRetries = 0;
+  nextSimSceneRetry = 0;
+  sawSimTelemetry = false;
   postAlerts();
   postSystem();
   postManifest();
+  postSimScene();
 }
 function close() {
   generation++;
@@ -393,6 +501,7 @@ function close() {
   fetchAbort?.abort();
   fetchAbort = null;
   manifestInFlight = false;
+  simSceneInFlight = false;
   if (socket) {
     socket.onopen = null;
     socket.onmessage = null;
@@ -420,6 +529,12 @@ function ingest(bytes: Uint8Array, now: number) {
   try {
     for (const frame of decoder.decodeAll(bytes)) {
       if (!history.push(frame, decoder.currentDictionary(), now)) continue;
+      if (!sawSimTelemetry && hasSimTelemetry(frame)) {
+        sawSimTelemetry = true;
+        if (simScene.status === 'absent' && simSceneRetries < 3) {
+          nextSimSceneRetry = now + 1000;
+        }
+      }
       if (firstUpdate) unknownAge.add(ageKey(frame));
       firstUpdate = false;
     }
@@ -456,9 +571,14 @@ function connect(url: string, gen: number) {
       fetchAbort?.abort();
       fetchAbort = typeof AbortController === 'function' ? new AbortController() : null;
       manifestInFlight = false;
+      simSceneInFlight = false;
+      simSceneRetries = 0;
+      nextSimSceneRetry = 0;
+      sawSimTelemetry = false;
       nextManifestPoll = performance.now() + 1000;
       void fetchDeclared(url, openGen, fetchAbort?.signal);
       void fetchManifest(url, openGen, fetchAbort?.signal);
+      void fetchSimScene(url, openGen, fetchAbort?.signal);
     };
     socket.onmessage = e => {
       if (gen !== generation) return;
@@ -520,8 +640,16 @@ ctx.onmessage = ({data}) => {
         // launcher attached.
         ingestDeclared(demoDeclaredGraph());
         ingestSystem(demoSystemGraph(sequence));
+        simScene = {scene: null, status: 'absent', error: ''};
+        postSimScene();
         status = 'Deterministic demo · 50 Hz';
         connection = 'demo';
+        break;
+      case 'reload_sim_scene':
+        if (manifestBase !== null && connection === 'live') {
+          simSceneRetries = 0;
+          void fetchSimScene(manifestBase, openGeneration, fetchAbort?.signal);
+        }
         break;
       case 'rpc': {
         // The same query surface the headless JSON-RPC server exposes, run
@@ -624,6 +752,13 @@ setInterval(() => {
   if (manifestBase !== null && connection === 'live' && now >= nextManifestPoll) {
     nextManifestPoll = now + 1000;
     void fetchManifest(manifestBase, openGeneration, fetchAbort?.signal);
+  }
+  if (manifestBase !== null && connection === 'live' && sawSimTelemetry &&
+      simScene.status === 'absent' && !simSceneInFlight &&
+      simSceneRetries < 3 && nextSimSceneRetry > 0 && now >= nextSimSceneRetry) {
+    simSceneRetries++;
+    nextSimSceneRetry = simSceneRetries < 3 ? now + 1000 : 0;
+    void fetchSimScene(manifestBase, openGeneration, fetchAbort?.signal);
   }
   const tickDt = Number.isFinite(now - lastTick) ?
       Math.max(0, Math.round((now - lastTick) * 1e6)) : 0;

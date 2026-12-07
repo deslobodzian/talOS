@@ -11,6 +11,7 @@
 import {AlertLevel} from '../generated/talos/telemetry/alert-level';
 import {parseDeclaredGraph, type DeclaredGraph} from '../system';
 import {parseManifest, type SessionManifest} from './manifest';
+import {MAX_SIM_SCENE_BYTES, parseSimScene, type SimSceneState} from './sim_scene';
 import type {ChannelInfo} from './types';
 import {bool as checkBool, nonNegInt as checkNonNegInt, record as checkRecord} from './validate';
 
@@ -479,6 +480,44 @@ export async function fetchManifest(
     return {manifest: parseManifest(await response.text()), error: ''};
   } catch (e) {
     return {manifest: null, error: errorMessage(e)};
+  }
+}
+
+// Fetches /review/<id>/sim/scene.json (the session's sim_scene.json verbatim,
+// REQ-DEV-56). Distinguishes 404 (absent), 413 (> 256 KiB), and HTTP/parse
+// errors honestly without throwing so RecordedSource stays inspectable.
+export async function fetchSimScene(
+    server: string, id: string, fetchFn: FetchLike,
+    signal?: AbortSignal): Promise<SimSceneState> {
+  const url = reviewUrl(server, id, 'sim', 'scene.json');
+  let response: Response;
+  try {
+    response = await fetchFn(url, signal ? {signal} : undefined);
+  } catch (e) {
+    if (isAbort(e)) throw e;
+    return {scene: null, status: 'error', error: `${url}: ${errorMessage(e)}`};
+  }
+  if (response.status === 404) {
+    return {scene: null, status: 'absent', error: ''};
+  }
+  if (response.status === 413) {
+    return {scene: null, status: 'too_large', error: 'Sim scene exceeds 256 KiB limit'};
+  }
+  if (!response.ok) {
+    return {scene: null, status: 'error', error: `${url}: HTTP ${response.status}`};
+  }
+  const declaredSize = Number(response.headers?.get?.('content-length') ?? 0);
+  if (declaredSize > MAX_SIM_SCENE_BYTES) {
+    return {scene: null, status: 'too_large', error: 'Sim scene exceeds 256 KiB limit'};
+  }
+  try {
+    const text = await response.text();
+    if (text.length > MAX_SIM_SCENE_BYTES) {
+      return {scene: null, status: 'too_large', error: 'Sim scene exceeds 256 KiB limit'};
+    }
+    return {scene: parseSimScene(text), status: 'ready', error: ''};
+  } catch (e) {
+    return {scene: null, status: 'error', error: errorMessage(e)};
   }
 }
 

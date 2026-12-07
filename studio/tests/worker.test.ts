@@ -14,6 +14,7 @@ import {TelemetryStore} from '../src/data/store';
 import type {PlaybackState, Snapshot, SystemState} from '../src/data/types';
 import {UPDATE_CAPACITY} from '../src/data/worker-stream';
 import type {PiecesSnapshot} from '../src/data/pieces';
+import type {SimSceneState} from '../src/data/sim_scene';
 import {graphVersionMismatch, SYSTEM_GRAPH_VERSION} from '../src/system';
 import {piecesMessage} from './pieces_message';
 
@@ -37,6 +38,7 @@ let playback: PlaybackState|null = null;
 let playbackAt = 0;
 let system: SystemState|null = null;
 let lastManifest: SessionManifest|null = null;
+let lastSimScene: SimSceneState|null = null;
 let frames: Snapshot[] = [];
 let pieces: PiecesSnapshot|null = null;
 let piecesPosts = 0;
@@ -62,6 +64,8 @@ function apply(m: Record<string, unknown>) {
   } else if (m.type === 'pieces') {
     pieces = m.pieces as PiecesSnapshot|null;
     piecesPosts++;
+  } else if (m.type === 'sim_scene') {
+    lastSimScene = m.state as SimSceneState;
   }
 }
 let exported: ArrayBuffer|null = null;
@@ -841,5 +845,60 @@ test('replay import leaves get_latest arrival age null independent of wall clock
     assert.equal(answer.result.age_ns, null);
   } finally {
     Date.now = realDateNow;
+  }
+});
+
+// REQ-DEV-56: worker fetches GET /sim/scene.json on connect, distinguishes 404,
+// 413, and 200 ready, retries when sim telemetry appears after an initial 404,
+// and reloads on demand via reload_sim_scene.
+test('worker fetches /sim/scene.json, retries when sim telemetry arrives after 404, and handles 413', async () => {
+  let sceneResponse = () => new Response('', {status: 404});
+  let sceneRequests = 0;
+  const sceneBody = JSON.stringify({
+    version: 1,
+    field: {length_m: 12.0, width_m: 6.0, geoms: []}
+  });
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith('/sim/scene.json')) {
+      sceneRequests++;
+      return sceneResponse();
+    }
+    return new Response('', {status: 404});
+  };
+  try {
+    const socket = connect();
+    await settle();
+    advance(8);
+    assert.equal(sceneRequests, 1);
+    assert.equal(lastSimScene?.status, 'absent');
+
+    // Sim telemetry arrives after initial 404 -> worker schedules one retry after 1 s.
+    sceneResponse = () => new Response(sceneBody, {status: 200});
+    const specs = [{name: 'sim/state/chassis/x_m', unit: 'm', kind: ChannelKind.Double}];
+    const hdr = {
+      streamId: 500n, sequenceId: 1n, timestampNs: 1_000_000_000n,
+      dictionaryId: dictionaryId(specs), channelCount: 1
+    };
+    binary(socket, concatPages([
+      ...encodeDictionaryPages(hdr, specs),
+      ...encodeValuePages(hdr, {x: 1, y: 2, z: 0.1, roll: 0, pitch: 0, yaw: 0}, true,
+                          [[0, rawFromDouble(1)]])
+    ]));
+    advance(1100);
+    await settle();
+    advance(8);
+    assert.equal(sceneRequests, 2);
+    assert.equal(lastSimScene?.status, 'ready');
+    assert.equal(lastSimScene?.scene?.field.length_m, 12.0);
+
+    // Explicit reload_sim_scene reporting HTTP 413 -> too_large.
+    sceneResponse = () => new Response('', {status: 413});
+    send({type: 'reload_sim_scene'});
+    await settle();
+    advance(8);
+    assert.equal(lastSimScene?.status, 'too_large');
+  } finally {
+    globalThis.fetch = async () => new Response('', {status: 404});
   }
 });

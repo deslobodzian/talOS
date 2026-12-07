@@ -13,6 +13,7 @@ import type {Snapshot} from '../core';
 import type {SessionManifest} from './manifest';
 import type {PiecesSnapshot} from './pieces';
 import type {RecordedSource} from './recorded';
+import {EMPTY_SIM_SCENE_STATE, type SimSceneState} from './sim_scene';
 import {LiveSource, type DataSource} from './source';
 import {TelemetryStore} from './store';
 import {WorkerClient} from './worker-client';
@@ -33,6 +34,9 @@ export type Studio = {
   system: SystemState;
   manifest: SessionManifest|null;
   manifestError: string;
+  // Static 3D simulation scene fetched over HTTP GET /sim/scene.json (live) or
+  // GET /review/<id>/sim/scene.json (recorded) (REQ-DEV-56).
+  simScene: SimSceneState;
   // The running session's game pieces as of the playhead (data/pieces.ts),
   // null without any; never part of a recording.
   pieces: PiecesSnapshot|null;
@@ -104,6 +108,7 @@ class StudioImpl implements Studio {
   system: SystemState;
   manifest: SessionManifest|null;
   manifestError: string;
+  simScene: SimSceneState;
   pieces: PiecesSnapshot|null = null;
   actions: StudioActions;
   recorded: RecordedSource|null = null;
@@ -116,7 +121,8 @@ class StudioImpl implements Studio {
   constructor(store: TelemetryStore, actions: StudioActions,
               scheduler: (cb: () => void) => void, playback: PlaybackState,
               system: SystemState, manifest: SessionManifest|null = null,
-              manifestError = '') {
+              manifestError = '',
+              simScene: SimSceneState = EMPTY_SIM_SCENE_STATE) {
     this.store = store;
     this.actions = actions;
     this.scheduler = scheduler;
@@ -124,6 +130,7 @@ class StudioImpl implements Studio {
     this.system = system;
     this.manifest = manifest;
     this.manifestError = manifestError;
+    this.simScene = simScene;
     this.live = new LiveSource(store, () => this.playback);
   }
 
@@ -234,6 +241,9 @@ export function createWorkerStudio(
     exportLog() {
       post({type: 'export'});
     },
+    reloadSimScene() {
+      post({type: 'reload_sim_scene'});
+    },
     rpc(method: string, params: unknown) {
       return client.rpc(method, params);
     }
@@ -280,6 +290,9 @@ export function createWorkerStudio(
       studio.manifestError = data.error ?? '';
       if (manifest) store.pushManifest(manifest);
       studio.notify();
+    } else if (data.type === 'sim_scene') {
+      studio.simScene = data.state;
+      studio.notify();
     } else if (data.type === 'pieces') {
       studio.pieces = data.pieces ?? null;
       studio.notify();
@@ -303,6 +316,7 @@ export function createStaticStudio(input: {
   events?: RobotEvent[];
   manifest?: SessionManifest|null;
   manifestError?: string;
+  simScene?: SimSceneState;
 } = {}): Studio {
   const scheduler = (cb: () => void) => queueMicrotask(cb);
   const store = new TelemetryStore(scheduler);
@@ -343,13 +357,15 @@ export function createStaticStudio(input: {
     step() {},
     async importLog() {},
     exportLog() {},
+    reloadSimScene() {},
     rpc() {
       return Promise.reject(new Error('No worker: RPC is unavailable in a static studio'));
     }
   };
 
   return new StudioImpl(store, actions, scheduler, playback, system,
-                        input.manifest ?? null, input.manifestError ?? '');
+                        input.manifest ?? null, input.manifestError ?? '',
+                        input.simScene ?? EMPTY_SIM_SCENE_STATE);
 }
 
 const StudioContext = createContext<Studio|null>(null);

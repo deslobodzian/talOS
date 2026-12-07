@@ -61,6 +61,12 @@
 //       to kMaxManifestBytes), or 404 plain text when absent; validated
 //       against ValidSessionId and session directory existence without opening
 //       logs
+//   GET /review/<id>/sim/scene.json
+//       the session directory's sim_scene.json verbatim
+//       (application/json; charset=utf-8, up to kMaxSimSceneBytes = 256 KiB,
+//       REQ-DEV-56), 404 plain text when absent/symlink/non-regular/empty, or
+//       413 plain text when over limit; validated against ValidSessionId and
+//       session directory existence without opening logs
 //   GET /review/<id>/snapshot?t_ns=
 //       {"t_ns","channels":{name:{"value","sample_ns"}}}
 //       value as the bridge's /telemetry.json writes a sample, or null for
@@ -135,6 +141,10 @@ inline constexpr std::uintmax_t kMaxDeclaredBytes = std::uintmax_t{1} << 20;
 // /review/<id>/manifest.json.
 inline constexpr std::uintmax_t kMaxManifestBytes = std::uintmax_t{4} << 20;
 
+// The largest sim_scene.json served at /review/<id>/sim/scene.json
+// (REQ-DEV-56): 256 KiB.
+inline constexpr std::uintmax_t kMaxSimSceneBytes = std::uintmax_t{256} << 10;
+
 struct Response {
   int status{200};
   std::string content_type{"application/json"};
@@ -179,6 +189,7 @@ class Review {
   Response Timeline(const Session& session) const;
   Response Declared(std::string_view id) const;
   Response Manifest(std::string_view id) const;
+  Response SimScene(std::string_view id) const;
   Response Snapshot(const Session& session, std::string_view query);
   Response Series(std::string_view id, const Session& session,
                   std::string_view query);

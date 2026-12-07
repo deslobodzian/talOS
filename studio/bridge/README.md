@@ -61,6 +61,9 @@ These named options are removed before positional parsing:
   `/declared.json`.
 - `--manifest PATH` or `--manifest=PATH`: read the file on each
   `/manifest.json` request.
+- `--sim-scene PATH` or `--sim-scene=PATH`: read the static 3D simulation scene
+  JSON on each `GET /sim/scene.json` request (optional, read-only, capped at
+  256 KiB; REQ-DEV-56, REQ-SAFE-35). Ignored in `--describe`.
 - `--refusal-file PATH` or `--refusal-file=PATH`: serve a launcher phase-1
   refusal on `/drive` without opening shared memory or the registry (see
   [Driver dashboard feed](#driver-dashboard-feed)).
@@ -83,6 +86,7 @@ The manual runtime command still takes its topic positionally.
 | `/system.json` | Node registry and bridge statistics | Reports `registry.available: false` when the registry cannot be opened |
 | `/declared.json` | Startup copy of the declared graph file | 404 if absent, empty or unreadable |
 | `/manifest.json` | Current manifest file | 404 if absent or unreadable; 413 above 1 MiB (Studio's own manifest limit) |
+| `/sim/scene.json` | Static 3D simulation scene JSON (field, robot, cameras, tags; REQ-DEV-56, 0 B/s WebSocket cost) | 404 when `--sim-scene` is unset or file is absent/unreadable; 413 above 256 KiB (`262144` B); 405 on non-GET (REQ-SAFE-35) |
 | `/telemetry` | WebSocket: binary telemetry and [game pieces](#game-pieces), text system graphs | 403 on cross-origin browser upgrades; excess clients receive 503 |
 | `/drive/layout.json` | The driver dashboard's layout (`DashboardLayoutJson`) | 404 without a layout (unless `--refusal-file` or `--refusal-reason`) |
 | `/drive/summary.json` | Latest `talos.drive.summary` JSON | 404 without a layout (unless `--refusal-file` or `--refusal-reason`) |
@@ -94,7 +98,7 @@ Every 200 carries `Cache-Control` (REQ-OPS-34):
 |---|---|---|
 | A content-hashed asset: a file directly under `assets/` named `<name>-<hash>.<ext>`, the hash 8 characters of `A-Za-z0-9_-` (what Studio's Vite build emits; the form is all the bridge checks, so a hand-placed `assets/icon-settings.svg` is cached as one) | `public, max-age=31536000, immutable` | its bytes never change under that name |
 | Every other static file: `index.html` and `drive.html` however reached (`/`, `/index.html`, `/drive`, `/drive.html`), a favicon, a file under `assets/` whose name does not have that form | `no-cache` | revalidated on every load, so a deploy's new page, and the asset names it carries, is seen at once |
-| The JSON endpoints (`/channels.json`, `/telemetry.json`, `/system.json`, `/declared.json`, `/manifest.json`, `/drive/layout.json`, `/drive/summary.json`) | `no-store` | live snapshots with no validator to revalidate against, so never stored |
+| The JSON endpoints (`/channels.json`, `/telemetry.json`, `/system.json`, `/declared.json`, `/manifest.json`, `/sim/scene.json`, `/drive/layout.json`, `/drive/summary.json`) | `no-store` | live snapshots with no validator to revalidate against, so never stored (including 404 and 413 on `/sim/scene.json`) |
 
 For example:
 

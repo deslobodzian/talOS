@@ -236,13 +236,17 @@ Response Review::Get(std::string_view path, std::string_view query) {
   const std::string_view route = path.substr(slash + 1);
   if (route != "channels.json" && route != "bounds.json" &&
       route != "timeline.json" && route != "declared.json" &&
-      route != "manifest.json" && route != "snapshot" && route != "series") {
+      route != "manifest.json" && route != "sim/scene.json" &&
+      route != "snapshot" && route != "series") {
     return Error(404, "not found");
   }
   Response error;
-  if (route == "declared.json" || route == "manifest.json") {
+  if (route == "declared.json" || route == "manifest.json" ||
+      route == "sim/scene.json") {
     if (!ValidateSessionDir(id, error)) return error;
-    return route == "declared.json" ? Declared(id) : Manifest(id);
+    if (route == "declared.json") return Declared(id);
+    if (route == "manifest.json") return Manifest(id);
+    return SimScene(id);
   }
   const Session* session = Open(id, error);
   if (session == nullptr) return error;
@@ -476,6 +480,18 @@ Response Review::Declared(std::string_view id) const {
 Response Review::Manifest(std::string_view id) const {
   return ReadSessionJsonFile(library_ / std::string{id} / "manifest.json",
                              kMaxManifestBytes, "no manifest");
+}
+
+Response Review::SimScene(std::string_view id) const {
+  BoundedFileResult result = ReadBoundedRegularFileWithStatus(
+      library_ / std::string{id} / "sim_scene.json", kMaxSimSceneBytes);
+  if (result.status == BoundedFileStatus::kTooLarge) {
+    return Error(413, "sim scene too large");
+  }
+  if (result.status != BoundedFileStatus::kOk) {
+    return Error(404, "no sim scene");
+  }
+  return {200, "application/json; charset=utf-8", std::move(result.body)};
 }
 
 Response Review::Snapshot(const Session& session, std::string_view query) {

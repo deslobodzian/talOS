@@ -321,6 +321,40 @@ TEST(StaticFilesTest, EnforcesContainmentFifoNonBlockingAndSizeCap) {
   EXPECT_EQ(ReadStaticFile(root, "/..\\secret.txt").status, 400);
 }
 
+// REQ-DEV-56, REQ-SAFE-35
+// ReadBoundedRegularFileWithStatus distinguishes oversized (> max_bytes ->
+// kTooLarge) from absent, empty, symlink, and FIFO paths so GET /sim/scene.json
+// returns 413 vs 404 deterministically.
+TEST(StaticFilesTest,
+     ReadBoundedRegularFileWithStatusDistinguishesOkNotFoundAndTooLarge) {
+  ScopedTempDir tmp("sf_scene");
+  const fs::path root = tmp.path / "scene";
+  fs::create_directories(root);
+  std::ofstream(root / "exact.json", std::ios::binary) << std::string(64, 'x');
+  std::ofstream(root / "over.json", std::ios::binary) << std::string(65, 'y');
+  {
+    std::ofstream empty_file(root / "empty.json", std::ios::binary);
+    empty_file.close();
+  }
+  std::ofstream(tmp.path / "secret.json") << R"({"secret":true})";
+  fs::create_symlink(tmp.path / "secret.json", root / "escape.json");
+  ASSERT_EQ(::mkfifo((root / "pipe.json").c_str(), 0600), 0);
+
+  const auto exact = ReadBoundedRegularFileWithStatus(root / "exact.json", 64);
+  EXPECT_EQ(exact.status, BoundedFileStatus::kOk);
+  EXPECT_EQ(exact.body.size(), 64u);
+  EXPECT_EQ(ReadBoundedRegularFileWithStatus(root / "over.json", 64).status,
+            BoundedFileStatus::kTooLarge);
+  EXPECT_EQ(ReadBoundedRegularFileWithStatus(root / "empty.json", 64).status,
+            BoundedFileStatus::kNotFound);
+  EXPECT_EQ(ReadBoundedRegularFileWithStatus(root / "missing.json", 64).status,
+            BoundedFileStatus::kNotFound);
+  EXPECT_EQ(ReadBoundedRegularFileWithStatus(root / "escape.json", 64).status,
+            BoundedFileStatus::kNotFound);
+  EXPECT_EQ(ReadBoundedRegularFileWithStatus(root / "pipe.json", 64).status,
+            BoundedFileStatus::kNotFound);
+}
+
 // REQ-OPS-35
 // DriveSummaryJson refusal truncation runs in O(max_bytes) rather than O(N^2)
 // so a large refusal file (up to 1 MiB) does not stall the bridge loop, and

@@ -137,5 +137,6 @@ export type StudioActions = {
   step(dt_ns: string): void;
   importLog(file: File): void;
   exportLog(): void;
+  reloadSimScene?: () => void;
   rpc(method: string, params: unknown): Promise<unknown>;
 };

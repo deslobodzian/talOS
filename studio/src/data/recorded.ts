@@ -31,11 +31,13 @@ import {
 } from './alerts';
 import {discoverEstimate} from './discovery';
 import type {SessionManifest} from './manifest';
+import type {SimSceneState} from './sim_scene';
 import {
   decodeSeries,
   errorMessage,
   fetchDeclared,
   fetchManifest,
+  fetchSimScene,
   fetchTimeline,
   getBytes,
   getJson,
@@ -140,15 +142,30 @@ export type RecordedOptions = {fetch?: FetchLike; clock?: ReviewClock};
 
 const defaultFetch: FetchLike = (url, init) => fetch(url, init);
 
-type PoseChannels = {x: string; y: string; yaw: string; valid: string};
+type PoseChannels = {
+  x: string;
+  y: string;
+  yaw: string;
+  z: string|null;
+  roll: string|null;
+  pitch: string|null;
+  valid: string;
+};
 
 // Resolves chassis pose channels, preferring `[studio] pose_topic` from the
 // session's config (bounds.pose_topic) over estimator discovery so recorded
-// sessions match live telemetry's SetupPoseExtraction.
+// sessions match live telemetry's SetupPoseExtraction (including optional
+// 6-DoF z_m, roll_rad, pitch_rad fields per REQ-DEV-56).
 function resolvePoseChannels(channels: ChannelInfo[],
                              poseTopic?: string): PoseChannels|null {
   const est = discoverEstimate(channels, poseTopic);
-  return est ? {x: est.x, y: est.y, yaw: est.yaw, valid: est.valid} : null;
+  if (!est) return null;
+  const names = new Set(channels.map(c => c.name));
+  const stem = est.x.endsWith('x_m') ? est.x.slice(0, -'x_m'.length) : '';
+  const z = stem && names.has(`${stem}z_m`) ? `${stem}z_m` : null;
+  const roll = stem && names.has(`${stem}roll_rad`) ? `${stem}roll_rad` : null;
+  const pitch = stem && names.has(`${stem}pitch_rad`) ? `${stem}pitch_rad` : null;
+  return {x: est.x, y: est.y, yaw: est.yaw, z, roll, pitch, valid: est.valid};
 }
 
 export class RecordedSource implements DataSource {
@@ -175,6 +192,8 @@ export class RecordedSource implements DataSource {
   private chassisReading: {pose: Pose; sample_ns: string}|null = null;
   private snapshotWanted: string;
   private snapshotRequest: {t: string; controller: AbortController}|null = null;
+  private simSceneAbort: AbortController|null = null;
+  simScene: SimSceneState;
 
   private readonly cache = new Map<string, SeriesBuckets>();
   private readonly inFlight = new Map<string, Request>();
@@ -200,9 +219,12 @@ export class RecordedSource implements DataSource {
       fetchDeclared(server, id, fetchFn),
       fetchManifest(server, id, fetchFn)
     ]);
-    return new RecordedSource(server, id, channels, bounds, fetchFn,
-                              options.clock ?? browserClock, timeline, declared,
-                              manifestResult.manifest, manifestResult.error);
+    const recorded = new RecordedSource(
+        server, id, channels, bounds, fetchFn,
+        options.clock ?? browserClock, timeline, declared,
+        manifestResult.manifest, manifestResult.error);
+    void recorded.loadSimScene();
+    return recorded;
   }
 
   constructor(readonly server: string, readonly id: string,
@@ -211,7 +233,8 @@ export class RecordedSource implements DataSource {
               readonly timeline: ReviewTimeline = EMPTY_TIMELINE,
               readonly declared: DeclaredGraph|null = null,
               readonly manifest: SessionManifest|null = null,
-              readonly manifestError: string = '') {
+              readonly manifestError: string = '',
+              simScene: SimSceneState = {scene: null, status: 'absent', error: ''}) {
     this.infos = new Map(channels.map(c => [c.name, c]));
     this.poseChannels = resolvePoseChannels(channels, bounds.pose_topic);
     this.fetchFn = fetchFn;
@@ -220,10 +243,42 @@ export class RecordedSource implements DataSource {
     this.end = BigInt(bounds.end_ns);
     this.playhead = this.start;
     this.snapshotWanted = bounds.start_ns;
+    this.simScene = simScene;
     this.recordedEvents = timelineEvents(bounds, timeline);
     this.recordedModeBands = timelineModeBands(timeline);
     this.playback = this.makePlayback('PAUSED');
     this.requestSnapshot(bounds.start_ns, true);
+  }
+
+  // Loads GET /review/<id>/sim/scene.json asynchronously without blocking
+  // opening the recording; aborted cleanly in close().
+  loadSimScene(): Promise<SimSceneState> {
+    if (this.closed) return Promise.resolve(this.simScene);
+    this.simSceneAbort?.abort();
+    const controller = new AbortController();
+    this.simSceneAbort = controller;
+    this.simScene = {scene: null, status: 'loading', error: ''};
+    this.changed();
+    return fetchSimScene(this.server, this.id, this.fetchFn, controller.signal)
+        .then(state => {
+          if (this.closed || this.simSceneAbort !== controller) return this.simScene;
+          this.simSceneAbort = null;
+          this.simScene = state;
+          this.changed();
+          return state;
+        }, e => {
+          if (this.closed || this.simSceneAbort !== controller) return this.simScene;
+          this.simSceneAbort = null;
+          if (isAbort(e)) return this.simScene;
+          const failed: SimSceneState = {
+            scene: null,
+            status: 'error',
+            error: errorMessage(e)
+          };
+          this.simScene = failed;
+          this.changed();
+          return failed;
+        });
   }
 
   subscribe = (listener: () => void): () => void => {
@@ -280,6 +335,8 @@ export class RecordedSource implements DataSource {
     this.pause();
     this.snapshotRequest?.controller.abort();
     this.snapshotRequest = null;
+    this.simSceneAbort?.abort();
+    this.simSceneAbort = null;
     for (const request of this.inFlight.values()) request.controller.abort();
     this.inFlight.clear();
     this.closed = true;
@@ -423,12 +480,22 @@ export class RecordedSource implements DataSource {
     const x = this.samples.get(pose.x), y = this.samples.get(pose.y),
           yaw = this.samples.get(pose.yaw);
     if (!x || !y || !yaw) return null;
-    if (![x.value, y.value, yaw.value].every(Number.isFinite)) return null;
+    const zSample = pose.z ? this.samples.get(pose.z) : undefined;
+    const rollSample = pose.roll ? this.samples.get(pose.roll) : undefined;
+    const pitchSample = pose.pitch ? this.samples.get(pose.pitch) : undefined;
+    const z = zSample ? zSample.value : 0;
+    const roll = rollSample ? rollSample.value : 0;
+    const pitch = pitchSample ? pitchSample.value : 0;
+    if (![x.value, y.value, z, roll, pitch, yaw.value].every(Number.isFinite)) return null;
     const valid = this.samples.get(pose.valid);
     if (valid && valid.value !== 1) return null;
-    const oldest = [x, y, yaw].map(s => BigInt(s.timestamp_ns))
+    const contributing = [x, y, yaw];
+    if (zSample) contributing.push(zSample);
+    if (rollSample) contributing.push(rollSample);
+    if (pitchSample) contributing.push(pitchSample);
+    const oldest = contributing.map(s => BigInt(s.timestamp_ns))
                        .reduce((a, b) => a < b ? a : b);
-    return {pose: {...ZERO_POSE, x: x.value, y: y.value, yaw: yaw.value},
+    return {pose: {x: x.value, y: y.value, z, roll, pitch, yaw: yaw.value},
             sample_ns: oldest.toString()};
   }
 

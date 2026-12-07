@@ -334,11 +334,14 @@ export class TelemetryStore {
       const value = column[slot];
       channels[name] = value;
       // Integer kinds carry their exact decimal, as the decoded frame did.
+      const storedExact = this.exacts.get(name)?.get(slot);
       const kind = dictionary.kinds?.[name];
-      if (kind !== undefined && kind !== ChannelKind.Double &&
-          kind !== ChannelKind.Bool)
-        exact[name] = this.exacts.get(name)?.get(slot) ??
-            (Number.isInteger(value) ? BigInt(value).toString() : String(value));
+      if (storedExact !== undefined) {
+        exact[name] = storedExact;
+      } else if (kind !== undefined && kind !== ChannelKind.Double &&
+                 kind !== ChannelKind.Bool) {
+        exact[name] = Number.isInteger(value) ? BigInt(value).toString() : String(value);
+      }
     }
     const units: Record<string, string> = Object.create(null);
     const labels: Record<string, string[]> = Object.create(null);
@@ -346,6 +349,7 @@ export class TelemetryStore {
       units[name] = info.unit;
       if (info.labels.length) labels[name] = info.labels;
     }
+    const hasExact = dictionary.kinds !== undefined || Object.keys(exact).length > 0;
     return {
       stream_id: this.streamIds[slot]!,
       sequence_id: this.sequenceIds[slot]!,
@@ -357,7 +361,8 @@ export class TelemetryStore {
         yaw: this.chassisYaw[slot]
       },
       channels,
-      ...(dictionary.kinds ? {exact, kinds: dictionary.kinds} : {}),
+      ...(hasExact ? {exact} : {}),
+      ...(dictionary.kinds ? {kinds: dictionary.kinds} : {}),
       units,
       labels,
       ...(dictionary.alerts ? {alerts: dictionary.alerts} : {})

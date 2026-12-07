@@ -398,6 +398,16 @@ py_test(
     ],
 )
 
+# REQ-DEV-56, REQ-SAFE-35: read-only GET /sim/scene.json (200/404/413,
+# Cache-Control: no-store, non-GET 405, --sim-scene option validation).
+py_test(
+    name = "sim_scene_test",
+    size = "small",
+    srcs = ["sim_scene_test.py"],
+    data = [":studio_bridge"],
+    deps = [":bridge_client"],
+)
+
 # REQ-DEV-43: the launcher's --describe-only with --start-studio-bridge, on
 # the MuJoCo gateway (which writes /sim/telemetry/pieces) and on sim_gateway
 # (which does not), exits 0 with no finding about the topic. Integration

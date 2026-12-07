@@ -84,12 +84,27 @@ StaticFileResult ReadStaticFile(const std::filesystem::path& root,
                                 std::string_view url,
                                 StaticFileOptions options = {});
 
+enum class BoundedFileStatus {
+  kOk,
+  kNotFound,
+  kTooLarge,
+};
+
+struct BoundedFileResult {
+  BoundedFileStatus status = BoundedFileStatus::kNotFound;
+  std::string body;
+};
+
 // Reads one regular non-symlink file up to `max_bytes` using O_NOFOLLOW +
 // O_NONBLOCK + fstat + bounded chunked reads, so symlinks, FIFOs, device nodes,
 // and growing files never escape confinement, hang, or allocate unbounded
-// memory (REQ-OPS-42, REQ-SAFE-35). Empty when the path is a symlink, not a
-// regular file, empty, larger than `max_bytes` (at open or while read), or
-// unreadable.
+// memory (REQ-OPS-42, REQ-SAFE-35, REQ-DEV-56). Distinguishes kTooLarge (>
+// max_bytes, HTTP 413) from kNotFound (absent, symlink, non-regular, empty, or
+// unreadable, HTTP 404).
+BoundedFileResult ReadBoundedRegularFileWithStatus(
+    const std::filesystem::path& path, std::uintmax_t max_bytes);
+
+// Convenience wrapper returning the body on kOk and std::nullopt otherwise.
 std::optional<std::string> ReadBoundedRegularFile(
     const std::filesystem::path& path, std::uintmax_t max_bytes);
 

@@ -19,6 +19,7 @@ import {robotStatus} from './robot';
 import {readingClock, sampleStale} from './freshness';
 import type {SessionManifest} from './manifest';
 import type {PiecesSnapshot} from './pieces';
+import type {SimSceneState} from './sim_scene';
 import type {
   ChannelInfo,
   ModeBand,
@@ -87,7 +88,8 @@ export function useActions(): StudioActions {
     setMode: mode => recorded.setMode(mode),
     live: () => studio.closeRecorded(),
     seek: t => recorded.seek(t),
-    step: dt => recorded.step(dt)
+    step: dt => recorded.step(dt),
+    reloadSimScene: () => { void recorded.loadSimScene(); }
   } : studio.actions, [studio, studio.actions, recorded]);
 }
 
@@ -161,6 +163,14 @@ export function useManifest(): {manifest: SessionManifest|null; error: string} {
       () => studio.recorded ? studio.recorded.manifestError : studio.manifestError,
       () => studio.recorded ? studio.recorded.manifestError : studio.manifestError);
   return useMemo(() => ({manifest, error}), [manifest, error]);
+}
+
+// Static 3D simulation scene state: live GET /sim/scene.json or recorded
+// GET /review/<id>/sim/scene.json (REQ-DEV-56).
+export function useSimScene(): SimSceneState {
+  const studio = useStudio();
+  const get = () => studio.recorded ? studio.recorded.simScene : studio.simScene;
+  return useSyncExternalStore(studio.subscribe, get, get);
 }
 
 export function useRobotStatus(): RobotStatus {
