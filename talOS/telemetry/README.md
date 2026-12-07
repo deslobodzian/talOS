@@ -211,10 +211,14 @@ to 8 are the node's own.
    from every camera without hiding its other status fields. Automatic
    channels such as `pose/valid` can also be excluded. Only retained channels
    enter the dictionary and the pages.
-7. **Pose extraction**: `[studio] pose_topic` selects a topic containing a
-   `geometry.Pose2d` struct. Telemetry extracts `x_m`, `y_m`, and `yaw_rad` via
-   reflection. Missing, stale, invalid or nonfinite pose data makes `pose/valid`
-   and `chassis` zero.
+7. **Pose extraction**: `[studio] pose_topic` selects a topic containing either
+   a nested `geometry.Pose2d` struct or top-level `double` fields `x_m`, `y_m`,
+   and `yaw_rad` (such as `/sim/state/chassis`). Telemetry extracts those three
+   required fields plus optional top-level `double` fields `z_m`, `roll_rad`,
+   and `pitch_rad` via reflection (defaulting absent 3D axes to 0, and refusing
+   non-double or out-of-bounds definitions at construction). Missing, stale,
+   invalid or nonfinite data on any extracted axis makes `pose/valid` and all
+   six fields of `chassis` zero.
 8. **Labels from configuration**: an integer channel whose values index
    another subsystem's string-array parameter is named by it, at
    construction, with one `[[subsystem.labels]]` table per channel in

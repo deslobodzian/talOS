@@ -22,9 +22,10 @@
 // A subsystem's [trajectories] table names data files (name = "path",
 // relative to the file that sets it); config load requires each to exist,
 // and the build lists each in the config's CONFIG_FILES (resolve.cc). So
-// do [studio] dashboard, the driver dashboard's layout file, and
+// do [studio] dashboard, the driver dashboard's layout file,
 // [simulation.mujoco] robot_model, robot_model_files, field_model, and
-// field_model_files, the MuJoCo models.
+// field_model_files, the MuJoCo models, and [simulation.mujoco.vision]
+// field_layout, the AprilTag field layout JSON.
 
 #include <algorithm>
 #include <cstdint>
@@ -116,8 +117,21 @@ struct SimulationBatteryConfig {
   double internal_resistance_ohm{0.0};
   double base_current_a{0.0};
   double brownout_voltage_v{6.75};
+  bool brownout_disables_outputs{false};
+  double brownout_recovery_voltage_v{7.5};
 
   bool operator==(const SimulationBatteryConfig&) const = default;
+};
+
+struct SimulationNoiseConfig {
+  std::uint64_t seed{0};
+  std::uint32_t can_status_jitter_us{0};
+  double gyro_rate_noise_radps{0.0};
+  double gyro_bias_walk_radps_per_sqrt_s{0.0};
+  double encoder_position_noise_rot{0.0};
+  double encoder_velocity_noise_rps{0.0};
+
+  bool operator==(const SimulationNoiseConfig&) const = default;
 };
 
 struct SimulationChassisConfig {
@@ -164,6 +178,16 @@ struct FieldConfig {
   bool operator==(const FieldConfig&) const = default;
 };
 
+// Optional `[simulation.mujoco.vision]`: deterministic AprilTag visibility
+// evaluation against a field layout JSON file and configured camera subsystems.
+struct SimulationMujocoVisionConfig {
+  std::string field_layout;  // resolved relative .json path
+  double tag_size_m{0.1651};
+  std::vector<std::string> cameras;  // subsystem names
+
+  bool operator==(const SimulationMujocoVisionConfig&) const = default;
+};
+
 // Optional `[simulation.mujoco]`: the MuJoCo model to simulate. A config file's
 // paths are relative to the file that sets them, never absolute
 // (ResolveRobotConfig refuses one), and resolved here; a config parsed from a
@@ -183,18 +207,21 @@ struct SimulationMujocoConfig {
   // Whether MuJoCo puts resting free bodies to sleep (the robot's never
   // sleep): on by default unless a file sets sleeping = false.
   bool sleeping{true};
+  std::optional<SimulationMujocoVisionConfig> vision;
   bool operator==(const SimulationMujocoConfig&) const = default;
 };
 
-// Optional `[simulation]` table: physics simulator geometry, battery, chassis,
-// mechanisms, end-of-travel hard stops, the start pose and the MuJoCo model,
-// all off the hardware wire and never affecting hardware::ConfigurationId.
+// Optional `[simulation]` table: physics simulator geometry, battery, noise,
+// chassis, mechanisms, end-of-travel hard stops, the start pose and the MuJoCo
+// model, all off the hardware wire and never affecting
+// hardware::ConfigurationId.
 struct SimulationConfig {
   static constexpr double kDefaultWheelRadiusM = 0.0508;
   double wheel_radius_m{kDefaultWheelRadiusM};
   std::vector<SimulationSwerveModule> swerve_modules;
   std::vector<SimulationHardStop> hard_stops;
   std::optional<SimulationBatteryConfig> battery;
+  std::optional<SimulationNoiseConfig> noise;
   std::optional<SimulationChassisConfig> chassis;
   std::vector<SimulationMechanismConfig> mechanisms;
   std::optional<SimulationStartPose> start_pose;  // unset: the defaults
@@ -413,11 +440,11 @@ RobotConfig ParseRobotConfigString(std::string_view toml_content);
 // A config file (`path`, its include, subsystem and defaults files) whose
 // name does not end in `.toml` is refused before `read` sees it.
 // `data(path, label)` sees every non-TOML file the config names (the
-// effective [trajectories] entries, [studio] dashboard and
-// [simulation.mujoco] robot_model, robot_model_files, field_model and
-// field_model_files), resolved against
-// the file that names it, with a label naming that file and the key, before
-// config load requires it to exist.
+// effective [trajectories] entries, [studio] dashboard,
+// [simulation.mujoco] robot_model, robot_model_files, field_model,
+// field_model_files, and [simulation.mujoco.vision] field_layout), resolved
+// against the file that names it, with a label naming that file and the key,
+// before config load requires it to exist.
 toml::table ResolveRobotConfig(
     const std::string& path,
     const std::function<toml::table(const std::string&)>& read =

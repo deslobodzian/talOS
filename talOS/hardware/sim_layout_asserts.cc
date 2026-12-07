@@ -22,4 +22,26 @@ static_assert(alignof(sim::GamePieces) == 8,
               "sim.GamePieces alignment changed; update docs/DATA_FLOW.md");
 static_assert(Message<sim::GamePieces>);
 
+// REQ-DEV-53, REQ-DEV-54: /sim/state/chassis's shared-memory slot contract.
+static_assert(sizeof(sim::ChassisPose) == 104,
+              "sim.ChassisPose size changed; update docs/DATA_FLOW.md");
+static_assert(alignof(sim::ChassisPose) == 8,
+              "sim.ChassisPose alignment changed; update docs/DATA_FLOW.md");
+static_assert(Message<sim::ChassisPose>);
+
+// REQ-DEV-54: /sim/state/vision's shared-memory slot contract.
+static_assert(sizeof(sim::VisionVisibility) == 112,
+              "sim.VisionVisibility size changed; update docs/DATA_FLOW.md");
+static_assert(
+    alignof(sim::VisionVisibility) == 8,
+    "sim.VisionVisibility alignment changed; update docs/DATA_FLOW.md");
+static_assert(Message<sim::VisionVisibility>);
+
+// REQ-DEV-53: /sim/state/wheels's shared-memory slot contract.
+static_assert(sizeof(sim::WheelContacts) == 144,
+              "sim.WheelContacts size changed; update docs/DATA_FLOW.md");
+static_assert(alignof(sim::WheelContacts) == 8,
+              "sim.WheelContacts alignment changed; update docs/DATA_FLOW.md");
+static_assert(Message<sim::WheelContacts>);
+
 }  // namespace talos::hardware

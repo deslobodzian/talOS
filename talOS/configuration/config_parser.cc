@@ -231,11 +231,17 @@ void CheckDocumentStructure(const toml::table& tbl,
   }
   if (const auto* sim = tbl["simulation"].as_table()) {
     for (const char* table_key :
-         {"battery", "chassis", "start_pose", "mujoco"}) {
+         {"battery", "noise", "chassis", "start_pose", "mujoco"}) {
       if (sim->contains(table_key) && !(*sim)[table_key].is_table()) {
         throw std::invalid_argument(PrefixWhere(
             where,
             std::string("[simulation.") + table_key + "] must be a table"));
+      }
+    }
+    if (const auto* mujoco = (*sim)["mujoco"].as_table()) {
+      if (mujoco->contains("vision") && !(*mujoco)["vision"].is_table()) {
+        throw std::invalid_argument(
+            PrefixWhere(where, "[simulation.mujoco.vision] must be a table"));
       }
     }
     for (const char* array_key :
@@ -501,23 +507,24 @@ void CheckSimulationMujoco(const toml::table& mujoco, const std::string& where,
   for (auto&& [k, v] : mujoco) {
     if (k.str() != "robot_model" && k.str() != "robot_model_files" &&
         k.str() != "field_model" && k.str() != "field_model_files" &&
-        k.str() != "seed" && k.str() != "sleeping") {
+        k.str() != "seed" && k.str() != "sleeping" && k.str() != "vision") {
       throw std::invalid_argument(table + "unknown key '" +
                                   std::string(k.str()) + "'");
     }
   }
   const auto check_rel_path = [&](const std::string& path,
-                                  const std::string& key) {
-    CheckNoNulByte(path, table + key);
+                                  const std::string& key,
+                                  const std::string& prefix) {
+    CheckNoNulByte(path, prefix + key);
     if (check_relative) {
       const std::filesystem::path fs_path{path};
       if (fs_path.is_absolute()) {
         throw std::invalid_argument(
-            table + key + " must be relative to the file that sets it, not '" +
+            prefix + key + " must be relative to the file that sets it, not '" +
             path + "'");
       }
       if (HasParentTraversal(fs_path)) {
-        throw std::invalid_argument(table + key +
+        throw std::invalid_argument(prefix + key +
                                     " must not contain '..' path traversal: '" +
                                     path + "'");
       }
@@ -529,7 +536,7 @@ void CheckSimulationMujoco(const toml::table& mujoco, const std::string& where,
       throw std::invalid_argument(table + key +
                                   " must be a non-empty string path");
     }
-    check_rel_path(*path, key);
+    check_rel_path(*path, key, table);
   };
   if (const auto* model = mujoco.get("robot_model")) {
     check_path(*model, "robot_model");
@@ -551,7 +558,7 @@ void CheckSimulationMujoco(const toml::table& mujoco, const std::string& where,
       throw std::invalid_argument(table + "field_model must be a string path");
     }
     if (!value->empty()) {
-      check_rel_path(*value, "field_model");
+      check_rel_path(*value, "field_model", table);
     }
   }
   if (const auto* files = mujoco.get("field_model_files")) {
@@ -576,16 +583,78 @@ void CheckSimulationMujoco(const toml::table& mujoco, const std::string& where,
       sleeping != nullptr && !sleeping->is_boolean()) {
     throw std::invalid_argument(table + "sleeping must be true or false");
   }
+  if (const auto* vision_node = mujoco.get("vision")) {
+    const std::string vision_table = where + ": [simulation.mujoco.vision] ";
+    const auto* vision = vision_node->as_table();
+    if (vision == nullptr) {
+      throw std::invalid_argument(where +
+                                  ": [simulation.mujoco.vision] must be a "
+                                  "table");
+    }
+    for (auto&& [k, v] : *vision) {
+      if (k.str() != "field_layout" && k.str() != "tag_size_m" &&
+          k.str() != "cameras") {
+        throw std::invalid_argument(vision_table + "unknown key '" +
+                                    std::string(k.str()) + "'");
+      }
+    }
+    if (const auto* layout_node = vision->get("field_layout")) {
+      const auto layout = layout_node->value_exact<std::string>();
+      if (!layout || layout->empty()) {
+        throw std::invalid_argument(
+            vision_table + "field_layout must be a non-empty string path");
+      }
+      check_rel_path(*layout, "field_layout", vision_table);
+      if (!layout->ends_with(".json")) {
+        throw std::invalid_argument(vision_table +
+                                    "field_layout must end in '.json', not '" +
+                                    *layout + "'");
+      }
+    }
+    if (const auto* tag_size = vision->get("tag_size_m")) {
+      const auto value = tag_size->value<double>();
+      if (!value || !std::isfinite(*value) || !(*value > 0.0)) {
+        throw std::invalid_argument(
+            vision_table + "tag_size_m must be a finite number above 0");
+      }
+    }
+    if (const auto* cameras_node = vision->get("cameras")) {
+      const auto* cameras = cameras_node->as_array();
+      if (cameras == nullptr) {
+        throw std::invalid_argument(
+            vision_table + "cameras must be an array of subsystem names");
+      }
+      std::unordered_set<std::string> seen;
+      for (std::size_t i = 0; i < cameras->size(); ++i) {
+        const auto name = cameras->get(i)->value_exact<std::string>();
+        if (!name || name->empty()) {
+          throw std::invalid_argument(vision_table + "cameras[" +
+                                      std::to_string(i) +
+                                      "] must be a non-empty subsystem name");
+        }
+        if (auto problem = introspect::naming::CheckNodeName(*name)) {
+          throw std::invalid_argument(vision_table + "cameras[" +
+                                      std::to_string(i) + "]: " + *problem);
+        }
+        if (!seen.insert(*name).second) {
+          throw std::invalid_argument(vision_table + "cameras lists '" + *name +
+                                      "' twice");
+        }
+      }
+    }
+  }
 }
 
 // The files that set [simulation.mujoco], its robot model (robot_model with its
-// robot_model_files), and its field model (field_model with its
-// field_model_files), for the checks that run once the include is merged
-// (empty: not set).
+// robot_model_files), its field model (field_model with its
+// field_model_files), and its vision layout ([simulation.mujoco.vision]), for
+// the checks that run once the include is merged (empty: not set).
 struct MujocoSources {
   std::string table;
   std::string robot_model;
   std::string field_model;
+  std::string vision_table;
+  std::string vision_field_layout;
 };
 
 // Checks `document`'s [simulation.mujoco] (read from `file`) and rewrites its
@@ -651,6 +720,14 @@ void RebaseSimulationMujoco(toml::table& document, const std::string& file,
     }
     mujoco->insert_or_assign("field_model_files", std::move(rebased));
   }
+  if (auto* vision = (*mujoco)["vision"].as_table()) {
+    sources.vision_table = file;
+    if (const auto layout =
+            (*vision)["field_layout"].value_exact<std::string>()) {
+      vision->insert_or_assign("field_layout", rebase(*layout));
+      sources.vision_field_layout = file;
+    }
+  }
 }
 
 // The effective [simulation.mujoco] of the merged `tbl` (already rebased):
@@ -700,6 +777,19 @@ void RequireSimulationMujoco(const toml::table& tbl,
         RequireRegularFile(label, path);
       }
     }
+  }
+  if (const auto* vision = (*mujoco)["vision"].as_table()) {
+    const auto layout = (*vision)["field_layout"].value_exact<std::string>();
+    if (!layout || layout->empty()) {
+      throw std::invalid_argument(
+          sources.vision_table +
+          ": [simulation.mujoco.vision] field_layout is required");
+    }
+    const std::string layout_label =
+        sources.vision_field_layout +
+        ": [simulation.mujoco.vision] field_layout";
+    data(*layout, layout_label);
+    RequireRegularFile(layout_label, *layout);
   }
 }
 
@@ -1619,7 +1709,9 @@ SimulationBatteryConfig ParseSimulationBattery(const toml::table& tbl) {
   for (auto&& [k, v] : tbl) {
     const std::string_view ks = k.str();
     if (ks != "nominal_voltage_v" && ks != "internal_resistance_ohm" &&
-        ks != "base_current_a" && ks != "brownout_voltage_v") {
+        ks != "base_current_a" && ks != "brownout_voltage_v" &&
+        ks != "brownout_disables_outputs" &&
+        ks != "brownout_recovery_voltage_v") {
       throw std::invalid_argument("[simulation.battery] unknown key '" +
                                   std::string(ks) + "'");
     }
@@ -1657,7 +1749,68 @@ SimulationBatteryConfig ParseSimulationBattery(const toml::table& tbl) {
         "[simulation.battery] field 'brownout_voltage_v' must be finite and in "
         "[0, nominal_voltage_v)");
   }
+  battery.brownout_disables_outputs = Read<bool>(
+      tbl, "brownout_disables_outputs", battery.brownout_disables_outputs);
+  battery.brownout_recovery_voltage_v =
+      tbl.contains("brownout_recovery_voltage_v")
+          ? Read<double>(tbl, "brownout_recovery_voltage_v", 0.0)
+          : battery.brownout_voltage_v + 0.75;
+  if (!std::isfinite(battery.brownout_recovery_voltage_v) ||
+      !(battery.brownout_recovery_voltage_v > battery.brownout_voltage_v)) {
+    throw std::invalid_argument(
+        "[simulation.battery] field 'brownout_recovery_voltage_v' must be "
+        "finite and greater than brownout_voltage_v");
+  }
   return battery;
+}
+
+SimulationNoiseConfig ParseSimulationNoise(const toml::table& tbl) {
+  for (auto&& [k, v] : tbl) {
+    const std::string_view ks = k.str();
+    if (ks != "seed" && ks != "can_status_jitter_us" &&
+        ks != "gyro_rate_noise_radps" &&
+        ks != "gyro_bias_walk_radps_per_sqrt_s" &&
+        ks != "encoder_position_noise_rot" &&
+        ks != "encoder_velocity_noise_rps") {
+      throw std::invalid_argument("[simulation.noise] unknown key '" +
+                                  std::string(ks) + "'");
+    }
+  }
+  SimulationNoiseConfig noise;
+  if (const auto* seed = tbl.get("seed")) {
+    const auto value = seed->value_exact<std::int64_t>();
+    if (!value || *value < 0) {
+      throw std::invalid_argument(
+          "[simulation.noise] field 'seed' must be an integer from 0 to "
+          "9223372036854775807");
+    }
+    noise.seed = static_cast<std::uint64_t>(*value);
+  }
+  if (const auto* jitter = tbl.get("can_status_jitter_us")) {
+    const auto value = jitter->value_exact<std::int64_t>();
+    if (!value || *value < 0 ||
+        *value > static_cast<std::int64_t>(
+                     std::numeric_limits<std::uint32_t>::max())) {
+      throw std::invalid_argument(
+          "[simulation.noise] field 'can_status_jitter_us' must be an integer "
+          "in [0, 4294967295]");
+    }
+    noise.can_status_jitter_us = static_cast<std::uint32_t>(*value);
+  }
+  const auto read_nonneg = [&](const char* key) {
+    const double v = Read<double>(tbl, key, 0.0);
+    if (!std::isfinite(v) || v < 0.0) {
+      throw std::invalid_argument(std::string("[simulation.noise] field '") +
+                                  key + "' must be finite and non-negative");
+    }
+    return v;
+  };
+  noise.gyro_rate_noise_radps = read_nonneg("gyro_rate_noise_radps");
+  noise.gyro_bias_walk_radps_per_sqrt_s =
+      read_nonneg("gyro_bias_walk_radps_per_sqrt_s");
+  noise.encoder_position_noise_rot = read_nonneg("encoder_position_noise_rot");
+  noise.encoder_velocity_noise_rps = read_nonneg("encoder_velocity_noise_rps");
+  return noise;
 }
 
 SimulationChassisConfig ParseSimulationChassis(const toml::table& tbl) {
@@ -2346,8 +2499,9 @@ RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
     for (auto&& [k, v] : *sim) {
       if (k.str() != "wheel_radius_m" && k.str() != "swerve_modules" &&
           k.str() != "hard_stops" && k.str() != "battery" &&
-          k.str() != "chassis" && k.str() != "mechanisms" &&
-          k.str() != "start_pose" && k.str() != "mujoco") {
+          k.str() != "noise" && k.str() != "chassis" &&
+          k.str() != "mechanisms" && k.str() != "start_pose" &&
+          k.str() != "mujoco") {
         throw std::invalid_argument("[simulation] unknown key '" +
                                     std::string(k.str()) + "'");
       }
@@ -2521,6 +2675,13 @@ RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
       }
       s.battery = ParseSimulationBattery(*battery);
     }
+    if (sim->contains("noise")) {
+      const auto* noise = (*sim)["noise"].as_table();
+      if (noise == nullptr) {
+        throw std::invalid_argument("[simulation.noise] must be a table");
+      }
+      s.noise = ParseSimulationNoise(*noise);
+    }
     if (sim->contains("chassis")) {
       const auto* chassis = (*sim)["chassis"].as_table();
       if (chassis == nullptr) {
@@ -2598,6 +2759,25 @@ RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
                 m.field_model_files.back());
           }
         }
+      }
+      if (const auto* vision = (*mujoco)["vision"].as_table()) {
+        if (!vision->contains("field_layout")) {
+          throw std::invalid_argument(
+              "config: [simulation.mujoco.vision] field_layout is required");
+        }
+        SimulationMujocoVisionConfig v;
+        v.field_layout = Read<std::string>(*vision, "field_layout", "");
+        RequireRegularFile("config: [simulation.mujoco.vision] field_layout",
+                           v.field_layout);
+        v.tag_size_m = Read<double>(*vision, "tag_size_m", v.tag_size_m);
+        if (const auto* cameras = (*vision)["cameras"].as_array()) {
+          v.cameras.reserve(cameras->size());
+          for (std::size_t i = 0; i < cameras->size(); ++i) {
+            v.cameras.push_back(
+                cameras->get(i)->value_exact<std::string>().value_or(""));
+          }
+        }
+        m.vision = std::move(v);
       }
       s.mujoco = std::move(m);
     }
@@ -2772,6 +2952,12 @@ toml::table ResolveRobotConfig(const std::string& path,
       // This file's field_model (even "") replaces the include's field model
       // and its files.
       base_model->erase("field_model_files");
+    }
+    if (mujoco_sources.vision_table.empty()) {
+      mujoco_sources.vision_table = base_mujoco.vision_table;
+    }
+    if (mujoco_sources.vision_field_layout.empty()) {
+      mujoco_sources.vision_field_layout = base_mujoco.vision_field_layout;
     }
     std::map<std::string, TrajectorySources> base_sources;
     RebaseSubsystemTablesTrajectories(base, inc_file, base_sources);

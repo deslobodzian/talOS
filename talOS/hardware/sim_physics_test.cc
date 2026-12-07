@@ -4864,5 +4864,370 @@ TEST(SimPlant, HugeTimestampJumpAndLargePeriodDoNotOverflow) {
   }
 }
 
+// REQ-DEV-53: 6-DoF PlantChassis fields propagate through PhysicsSimBackend's
+// truth() without loss, a legacy 2D PlantChassis defaults wz_radps to
+// omega_radps, and the 2D analytic chassis zeroes the out-of-plane axes.
+TEST(SimPlant, Syncs6DofPlantChassisAndDefaults2DLegacyWz) {
+  {
+    FakePlant plant;
+    plant.binds = {"roller"};
+    plant.chassis_state = sim::PlantChassis{
+        .x_m = 3.5,
+        .y_m = 2.25,
+        .yaw_rad = 0.75,
+        .vx_mps = 1.2,
+        .vy_mps = -0.4,
+        .omega_radps = 0.9,
+        .z_m = 0.14,
+        .roll_rad = 0.08,
+        .pitch_rad = -0.11,
+        .vz_mps = -0.25,
+        .wx_radps = 0.3,
+        .wy_radps = -0.2,
+        .wz_radps = 0.95,
+    };
+    PhysicsSimBackend backend;
+    backend.SetPlant(&plant);
+    ASSERT_TRUE(backend.Configure(SingleMotorConfig()));
+    EXPECT_DOUBLE_EQ(backend.truth().x_m, 3.5);
+    EXPECT_DOUBLE_EQ(backend.truth().y_m, 2.25);
+    EXPECT_DOUBLE_EQ(backend.truth().z_m, 0.14);
+    EXPECT_DOUBLE_EQ(backend.truth().roll_rad, 0.08);
+    EXPECT_DOUBLE_EQ(backend.truth().pitch_rad, -0.11);
+    EXPECT_DOUBLE_EQ(backend.truth().yaw_rad, 0.75);
+    EXPECT_DOUBLE_EQ(backend.truth().vx_mps, 1.2);
+    EXPECT_DOUBLE_EQ(backend.truth().vy_mps, -0.4);
+    EXPECT_DOUBLE_EQ(backend.truth().vz_mps, -0.25);
+    EXPECT_DOUBLE_EQ(backend.truth().wx_radps, 0.3);
+    EXPECT_DOUBLE_EQ(backend.truth().wy_radps, -0.2);
+    EXPECT_DOUBLE_EQ(backend.truth().wz_radps, 0.95);
+    EXPECT_DOUBLE_EQ(backend.truth().omega_radps, 0.9);
+  }
+  {
+    // Legacy 2D plant leaves all 7 3D fields at 0; wz_radps falls back to
+    // omega_radps.
+    FakePlant plant;
+    plant.binds = {"roller"};
+    plant.chassis_state = sim::PlantChassis{
+        .x_m = 1.0,
+        .y_m = 2.0,
+        .yaw_rad = 0.5,
+        .vx_mps = 0.6,
+        .vy_mps = -0.3,
+        .omega_radps = 1.4,
+    };
+    PhysicsSimBackend backend;
+    backend.SetPlant(&plant);
+    ASSERT_TRUE(backend.Configure(SingleMotorConfig()));
+    EXPECT_DOUBLE_EQ(backend.truth().z_m, 0.0);
+    EXPECT_DOUBLE_EQ(backend.truth().roll_rad, 0.0);
+    EXPECT_DOUBLE_EQ(backend.truth().pitch_rad, 0.0);
+    EXPECT_DOUBLE_EQ(backend.truth().vz_mps, 0.0);
+    EXPECT_DOUBLE_EQ(backend.truth().wx_radps, 0.0);
+    EXPECT_DOUBLE_EQ(backend.truth().wy_radps, 0.0);
+    EXPECT_DOUBLE_EQ(backend.truth().wz_radps, 1.4);
+  }
+  {
+    // 2D analytic chassis zeroes out-of-plane axes and sets wz_radps = omega.
+    Config cfg;
+    cfg.commissioned = true;
+    cfg.command_timeout_us = 100000;
+    cfg.motors.push_back(TestMotor(1, "front_left_drive", 1));
+    cfg.motors.push_back(TestMotor(2, "front_left_steer", 2));
+    cfg.motors.push_back(TestMotor(3, "back_right_drive", 3));
+    cfg.motors.push_back(TestMotor(4, "back_right_steer", 4));
+    PhysicsSimBackend backend;
+    ASSERT_TRUE(backend.Configure(cfg));
+    std::array<MotorRequest, 4> cmds{};
+    for (std::size_t i = 0; i < cfg.motors.size(); ++i) {
+      cmds[i].id = cfg.motors[i].id;
+      if (cfg.motors[i].name.view().ends_with("_drive")) {
+        cmds[i].mode = Mode::kVoltage;
+        cmds[i].demand = 6.0;
+      }
+    }
+    ASSERT_TRUE(backend.Apply(cmds));
+    State s{};
+    uint64_t now_us = 0;
+    StepBackend(backend, s, now_us, 5000, 10);
+    EXPECT_GT(backend.truth().vx_mps, 0.0);
+    EXPECT_DOUBLE_EQ(backend.truth().z_m, 0.0);
+    EXPECT_DOUBLE_EQ(backend.truth().roll_rad, 0.0);
+    EXPECT_DOUBLE_EQ(backend.truth().pitch_rad, 0.0);
+    EXPECT_DOUBLE_EQ(backend.truth().vz_mps, 0.0);
+    EXPECT_DOUBLE_EQ(backend.truth().wx_radps, 0.0);
+    EXPECT_DOUBLE_EQ(backend.truth().wy_radps, 0.0);
+    EXPECT_DOUBLE_EQ(backend.truth().wz_radps, backend.truth().omega_radps);
+  }
+}
+
+// REQ-DEV-55: With brownout_disables_outputs = true, dropping below
+// brownout_voltage_v latches brownout and neutralizes motors, DIO, and PWM
+// until supply recovers to >= brownout_recovery_voltage_v; with the default
+// false, existing REQ-DEV-10 non-disabling behavior is preserved.
+TEST(SimPhysics, BrownoutDisablesOutputsWithRecoveryHysteresis) {
+  auto make_cfg = [] {
+    Config cfg = SingleMotorConfig();
+    cfg.motors[0].stator_limit_a = 0.0;
+    cfg.motors[0].supply_limit_a = 0.0;
+    cfg.digital_outputs.push_back(
+        DigitalOutputConfig{.id = 10, .name = "solenoid", .dio = 1});
+    cfg.pwm_outputs.push_back(
+        PwmConfig{.id = 20, .name = "servo", .channel = 2});
+    return cfg;
+  };
+  const std::array<MotorRequest, 1> drive{{{1, Mode::kVoltage, 0, 6.0, 0.0}}};
+  const std::array<DigitalOutputRequest, 1> dio{{{10, true}}};
+  const std::array<PwmRequest, 1> pwm{{{20, PwmMode::kPulse, 0.75}}};
+
+  // Part A: Explicit supply override exercises exact hysteresis thresholds.
+  {
+    PhysicsSimBackend backend;
+    backend.SetBatteryModel({.nominal_voltage_v = 12.8,
+                             .brownout_voltage_v = 6.75,
+                             .brownout_disables_outputs = true,
+                             .brownout_recovery_voltage_v = 7.5});
+    ASSERT_TRUE(backend.Configure(make_cfg()));
+    ASSERT_TRUE(backend.Apply(drive));
+    ASSERT_TRUE(backend.ApplyOutputs(dio, pwm));
+
+    State s{};
+    uint64_t now_us = 0;
+    StepBackend(backend, s, now_us, 5000, 1);
+    EXPECT_FALSE(s.health.brownout);
+    EXPECT_NEAR(s.motors[0].voltage, 6.0, 1e-6);
+    EXPECT_TRUE(s.digital_outputs[0].value);
+    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.75);
+
+    // Drop below 6.75 V: brownout latches, all outputs neutralize.
+    backend.SetSupplyVoltage(6.5);
+    StepBackend(backend, s, now_us, 5000, 1);
+    EXPECT_TRUE(s.health.brownout);
+    EXPECT_DOUBLE_EQ(s.motors[0].voltage, 0.0);
+    EXPECT_FALSE(s.digital_outputs[0].value);
+    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.0);
+    EXPECT_FALSE(backend.GetDigitalOutput(10));
+    EXPECT_EQ(backend.GetPwm(20).mode, PwmMode::kOff);
+
+    // Recover above brownout_voltage_v (6.75 V) but still below recovery
+    // (7.5 V): hysteresis holds brownout latched and outputs neutralized.
+    backend.SetSupplyVoltage(7.2);
+    StepBackend(backend, s, now_us, 5000, 1);
+    EXPECT_TRUE(s.health.brownout);
+    EXPECT_DOUBLE_EQ(s.motors[0].voltage, 0.0);
+    EXPECT_FALSE(s.digital_outputs[0].value);
+    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.0);
+
+    // Reach recovery threshold (7.5 V): unlatches and outputs resume.
+    backend.SetSupplyVoltage(7.5);
+    StepBackend(backend, s, now_us, 5000, 1);
+    EXPECT_FALSE(s.health.brownout);
+    EXPECT_NEAR(s.motors[0].voltage, 6.0, 1e-6);
+    EXPECT_TRUE(s.digital_outputs[0].value);
+    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.75);
+  }
+
+  // Part B: Load-induced voltage sag latches brownout, drops load next tick,
+  // and stays latched when base load holds bus below recovery voltage.
+  {
+    PhysicsSimBackend backend;
+    // Resting voltage = 9.0 - 0.1 * 20 = 7.0 V (in [6.75, 7.5)).
+    backend.SetBatteryModel({.nominal_voltage_v = 9.0,
+                             .internal_resistance_ohm = 0.1,
+                             .base_current_a = 20.0,
+                             .brownout_voltage_v = 6.75,
+                             .brownout_disables_outputs = true});
+    ASSERT_TRUE(backend.Configure(make_cfg()));
+    ASSERT_TRUE(backend.Apply(drive));
+    ASSERT_TRUE(backend.ApplyOutputs(dio, pwm));
+
+    State s{};
+    uint64_t now_us = 0;
+    // Tick 1: motor load sags bus below 6.75 V -> trips brownout & neutralizes.
+    StepBackend(backend, s, now_us, 5000, 1);
+    EXPECT_TRUE(s.health.brownout);
+    EXPECT_LT(s.health.battery_v, 6.75);
+    EXPECT_DOUBLE_EQ(s.motors[0].voltage, 0.0);
+    EXPECT_FALSE(s.digital_outputs[0].value);
+    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.0);
+
+    // Tick 2: unloaded bus rises to resting 7.0 V, still < default 7.5 V
+    // recovery -> stays latched browned-out and neutral.
+    StepBackend(backend, s, now_us, 5000, 1);
+    EXPECT_NEAR(s.health.battery_v, 7.0, 1e-6);
+    EXPECT_TRUE(s.health.brownout);
+    EXPECT_DOUBLE_EQ(s.motors[0].voltage, 0.0);
+    EXPECT_FALSE(s.digital_outputs[0].value);
+    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.0);
+  }
+
+  // Part C: Default brownout_disables_outputs = false keeps legacy behavior.
+  {
+    PhysicsSimBackend backend;
+    backend.SetBatteryModel({.nominal_voltage_v = 12.8,
+                             .brownout_voltage_v = 6.75,
+                             .brownout_disables_outputs = false});
+    ASSERT_TRUE(backend.Configure(make_cfg()));
+    ASSERT_TRUE(backend.Apply(drive));
+    ASSERT_TRUE(backend.ApplyOutputs(dio, pwm));
+    backend.SetSupplyVoltage(6.0);
+    State s{};
+    uint64_t now_us = 0;
+    StepBackend(backend, s, now_us, 5000, 1);
+    EXPECT_TRUE(s.health.brownout);
+    EXPECT_NEAR(s.motors[0].voltage, 6.0, 1e-6);
+    EXPECT_TRUE(s.digital_outputs[0].value);
+    EXPECT_DOUBLE_EQ(s.pwm_outputs[0].output, 0.75);
+  }
+}
+
+// REQ-DEV-55: Opt-in [simulation.noise] uses deterministic SplitMix64 +
+// Box-Muller sampling (same seed -> bit-identical readings, different seed ->
+// distinct readings), injects gyro rate noise and bias walk without altering
+// truth(), adds encoder position/velocity noise across motors/CANcoders/RIO
+// encoders, and holds CAN status frames with growing position_age_us and
+// velocity_age_us when can_status_jitter_us > 0.
+TEST(SimPhysics, NoiseModelDeterministicSeedGyroEncoderAndCanJitter) {
+  auto make_cfg = [] {
+    Config cfg = SingleMotorConfig();
+    cfg.status_hz = 200.0;  // 5000 us nominal CAN frame period.
+    SensorConfig pigeon;
+    pigeon.id = 10;
+    pigeon.name = "gyro";
+    pigeon.kind = SensorKind::kPigeon2;
+    pigeon.can_id = 10;
+    cfg.sensors.push_back(pigeon);
+    SensorConfig cancoder;
+    cancoder.id = 11;
+    cancoder.name = "steer_encoder";
+    cancoder.kind = SensorKind::kCANcoder;
+    cancoder.can_id = 11;
+    cfg.sensors.push_back(cancoder);
+    cfg.encoders.push_back(EncoderConfig{.id = 20,
+                                         .name = "rio_enc",
+                                         .kind = EncoderKind::kQuadrature,
+                                         .dio_a = 1,
+                                         .dio_b = 2});
+    return cfg;
+  };
+
+  const sim::NoiseModel noise{
+      .seed = 42,
+      .can_status_jitter_us = 3500,
+      .gyro_rate_noise_radps = 0.05,
+      .gyro_bias_walk_radps_per_sqrt_s = 0.02,
+      .encoder_position_noise_rot = 0.005,
+      .encoder_velocity_noise_rps = 0.05,
+  };
+
+  auto run_trace = [&](const sim::NoiseModel& model) {
+    PhysicsSimBackend backend;
+    backend.SetNoiseModel(model);
+    EXPECT_TRUE(backend.Configure(make_cfg()));
+    backend.SetEncoder(20, 1.25, 3.5);
+    EXPECT_TRUE(backend.Apply(
+        std::array{MotorRequest{1, Mode::kVoltage, 0, 4.0, 0.0}}));
+    std::vector<State> trace;
+    State s{};
+    uint64_t now_us = 0;
+    for (int i = 0; i < 40; ++i) {
+      StepBackend(backend, s, now_us, 2500, 1);
+      trace.push_back(s);
+    }
+    return std::pair{trace, backend.truth()};
+  };
+
+  const auto [trace_a, truth_a] = run_trace(noise);
+  const auto [trace_b, truth_b] = run_trace(noise);
+  sim::NoiseModel other_seed = noise;
+  other_seed.seed = 99;
+  const auto [trace_c, truth_c] = run_trace(other_seed);
+
+  // Bit-identical across runs with identical seed.
+  ASSERT_EQ(trace_a.size(), trace_b.size());
+  for (std::size_t i = 0; i < trace_a.size(); ++i) {
+    EXPECT_DOUBLE_EQ(trace_a[i].motors[0].position_rot,
+                     trace_b[i].motors[0].position_rot);
+    EXPECT_DOUBLE_EQ(trace_a[i].motors[0].velocity_rps,
+                     trace_b[i].motors[0].velocity_rps);
+    EXPECT_EQ(trace_a[i].motors[0].position_age_us,
+              trace_b[i].motors[0].position_age_us);
+    EXPECT_EQ(trace_a[i].motors[0].velocity_age_us,
+              trace_b[i].motors[0].velocity_age_us);
+    EXPECT_DOUBLE_EQ(trace_a[i].sensors[0].position_rot,
+                     trace_b[i].sensors[0].position_rot);
+    EXPECT_DOUBLE_EQ(trace_a[i].sensors[0].velocity_rps,
+                     trace_b[i].sensors[0].velocity_rps);
+    EXPECT_EQ(trace_a[i].sensors[0].position_age_us,
+              trace_b[i].sensors[0].position_age_us);
+    EXPECT_DOUBLE_EQ(trace_a[i].sensors[1].position_rot,
+                     trace_b[i].sensors[1].position_rot);
+    EXPECT_DOUBLE_EQ(trace_a[i].encoders[0].position_rot,
+                     trace_b[i].encoders[0].position_rot);
+    EXPECT_DOUBLE_EQ(trace_a[i].encoders[0].velocity_rps,
+                     trace_b[i].encoders[0].velocity_rps);
+  }
+
+  // Noise never alters physical ground truth.
+  EXPECT_DOUBLE_EQ(truth_a.yaw_rad, 0.0);
+  EXPECT_DOUBLE_EQ(truth_a.omega_radps, 0.0);
+  EXPECT_DOUBLE_EQ(truth_c.yaw_rad, 0.0);
+
+  // Different seed produces distinct samples; noise & CAN jitter are active.
+  bool saw_gyro_noise = false;
+  bool saw_seed_diff = false;
+  bool saw_motor_held = false;
+  bool saw_sensor_held = false;
+  bool saw_rio_enc_noise = false;
+  for (std::size_t i = 1; i < trace_a.size(); ++i) {
+    if (trace_a[i].sensors[0].velocity_rps != 0.0) saw_gyro_noise = true;
+    if (trace_a[i].motors[0].position_rot !=
+        trace_c[i].motors[0].position_rot) {
+      saw_seed_diff = true;
+    }
+    if (trace_a[i].motors[0].position_rot ==
+            trace_a[i - 1].motors[0].position_rot &&
+        trace_a[i].motors[0].position_age_us >
+            trace_a[i - 1].motors[0].position_age_us) {
+      saw_motor_held = true;
+      EXPECT_EQ(trace_a[i].motors[0].position_age_us,
+                trace_a[i].motors[0].velocity_age_us);
+    }
+    if (trace_a[i].sensors[0].position_rot ==
+            trace_a[i - 1].sensors[0].position_rot &&
+        trace_a[i].sensors[0].position_age_us >
+            trace_a[i - 1].sensors[0].position_age_us) {
+      saw_sensor_held = true;
+      EXPECT_EQ(trace_a[i].sensors[0].position_age_us,
+                trace_a[i].sensors[0].velocity_age_us);
+    }
+    // CANcoder absolute position stays wrapped inside [-0.5, 0.5).
+    EXPECT_GE(trace_a[i].sensors[1].position_rot, -0.5);
+    EXPECT_LT(trace_a[i].sensors[1].position_rot, 0.5);
+    if (trace_a[i].encoders[0].position_rot != 1.25 ||
+        trace_a[i].encoders[0].velocity_rps != 3.5) {
+      saw_rio_enc_noise = true;
+    }
+  }
+  EXPECT_TRUE(saw_gyro_noise);
+  EXPECT_TRUE(saw_seed_diff);
+  EXPECT_TRUE(saw_motor_held);
+  EXPECT_TRUE(saw_sensor_held);
+  EXPECT_TRUE(saw_rio_enc_noise);
+
+  // Default zero noise produces zero CAN ages and exact unperturbed readings.
+  const auto [clean, clean_truth] = run_trace(sim::NoiseModel{});
+  EXPECT_DOUBLE_EQ(clean_truth.yaw_rad, 0.0);
+  for (const auto& st : clean) {
+    EXPECT_EQ(st.motors[0].position_age_us, 0u);
+    EXPECT_EQ(st.motors[0].velocity_age_us, 0u);
+    EXPECT_EQ(st.sensors[0].position_age_us, 0u);
+    EXPECT_DOUBLE_EQ(st.sensors[0].position_rot, 0.0);
+    EXPECT_DOUBLE_EQ(st.sensors[0].velocity_rps, 0.0);
+    EXPECT_DOUBLE_EQ(st.encoders[0].position_rot, 1.25);
+    EXPECT_DOUBLE_EQ(st.encoders[0].velocity_rps, 3.5);
+  }
+}
+
 }  // namespace
 }  // namespace talos::hardware

@@ -29,6 +29,8 @@
 
 #include "geometry/geometry_descriptor.h"
 #include "geometry/geometry_generated.h"
+#include "sim/sim_descriptor.h"
+#include "sim/sim_generated.h"
 #include "sim/topics.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/driver_station/driver_station.h"
@@ -56,15 +58,19 @@ constexpr const char* kNodeName = "sim_gateway";
 constexpr const char* kUsage =
     "usage: sim_gateway --config PATH [--physics "
     "[--start-pose X_M,Y_M,YAW_RAD] [--wheel-radius-error FRAC] "
-    "[--wheel-slip-gain G] [--gyro-drift-radps R]] [--duration-s N] "
+    "[--wheel-slip-gain G] [--gyro-drift-radps R] "
+    "[--friction-scale S] [--mass-scale S] [--cg-offset-m DX,DY,DZ] "
+    "[--wheel-radius-scale S] [--battery-voltage-offset-v V] "
+    "[--battery-resistance-scale S]] [--sim-scene-out PATH] [--duration-s N] "
     "[--mode-schedule mode:seconds,...] [--alliance blue|red] "
     "[--joystick-schedule 'time:axes=...;buttons=MASK;pov=DEG|...'] "
     "[--fault-schedule 'start:end:kind:target[:volts]|...'] "
     "[--schedule-start-file PATH] [--port N] [--remote-port N] [--session-id "
     "N]";
 
-// Shared-memory slot contract: docs/DATA_FLOW.md.
+// Shared-memory slot contracts: docs/DATA_FLOW.md.
 static_assert(sizeof(geometry::OdometrySample) == 56);
+static_assert(sizeof(sim::ChassisPose) == 104);
 
 // Next loop deadline on the node clock after a tick finishes at `end`, with
 // `deadline` the previous deadline and `period` the configured tick period.
@@ -138,6 +144,29 @@ talos::config::SimulationStartPose StartPose(const std::string& text) {
       .x_m = FiniteNumber(kFlag, text.substr(0, first)),
       .y_m = FiniteNumber(kFlag, text.substr(first + 1, second - first - 1)),
       .yaw_rad = FiniteNumber(kFlag, text.substr(second + 1))};
+}
+
+double PositiveScale(std::string_view flag, const std::string& text) {
+  const double value = FiniteNumber(flag, text);
+  if (!(value > 0.0)) {
+    throw std::invalid_argument(std::string{flag} +
+                                " must be finite and positive: " + text);
+  }
+  return value;
+}
+
+std::array<double, 3> CgOffset(const std::string& text) {
+  constexpr std::string_view kFlag = "--cg-offset-m";
+  const auto first = text.find(',');
+  const auto second =
+      first == std::string::npos ? first : text.find(',', first + 1);
+  if (first == std::string::npos || second == std::string::npos ||
+      text.find(',', second + 1) != std::string::npos) {
+    throw std::invalid_argument("--cg-offset-m needs DX,DY,DZ");
+  }
+  return {FiniteNumber(kFlag, text.substr(0, first)),
+          FiniteNumber(kFlag, text.substr(first + 1, second - first - 1)),
+          FiniteNumber(kFlag, text.substr(second + 1))};
 }
 
 std::string Shortest(double value) {
@@ -242,10 +271,11 @@ uint64_t SessionId(const std::string& text) {
   return value;
 }
 
-// /sim/state under --physics, then the extension's own topics (Topics(),
-// asked once per program), numbered after it. Refuses empty or overlong names,
-// non-SENDER entries, a topic declared twice (the gateway's own included), and
-// more sources than a registry row holds, which the row would otherwise drop.
+// /sim/state and /sim/state/chassis under --physics, then the extension's own
+// topics (Topics(), asked once per program), numbered after them. Refuses empty
+// or overlong names, non-SENDER entries, a topic declared twice (the gateway's
+// own included), and more sources than a registry row holds, which the row
+// would otherwise drop.
 talos::event::Manifest Manifest(bool physics,
                                 const talos::event::Manifest& extension) {
   talos::event::Manifest manifest;
@@ -257,6 +287,14 @@ talos::event::Manifest Manifest(bool physics,
         .message_bytes = sizeof(geometry::OdometrySample),
         .alignment = alignof(geometry::OdometrySample),
         .schema = talos::schema::Of<geometry::OdometrySample>(),
+    });
+    manifest.push_back({
+        .id = 1,
+        .kind = talos::event::SourceKind::SENDER,
+        .name = sim::topics::kChassis,
+        .message_bytes = sizeof(sim::ChassisPose),
+        .alignment = alignof(sim::ChassisPose),
+        .schema = talos::schema::Of<sim::ChassisPose>(),
     });
   }
   if (manifest.size() + extension.size() >
@@ -399,6 +437,8 @@ int Run(int argc, char** argv,
     // unset, they count from the loop's start.
     std::optional<std::string> schedule_start_file;
     talos::hardware::sim::PhysicsOptions options;
+    talos::hardware::sim::PlantPerturbations perturbations;
+    std::optional<std::string> sim_scene_out;
     // --start-pose's pose; unset, the config's or the default applies.
     std::optional<talos::config::SimulationStartPose> start_pose_flag;
     const char* config_path = nullptr;
@@ -468,6 +508,36 @@ int Run(int argc, char** argv,
         physics_options = true;
         options.gyro_drift_radps = FiniteNumber(
             "--gyro-drift-radps", require_value(i, "--gyro-drift-radps"));
+      } else if (arg == "--friction-scale") {
+        physics_options = true;
+        perturbations.friction_scale = PositiveScale(
+            "--friction-scale", require_value(i, "--friction-scale"));
+      } else if (arg == "--mass-scale") {
+        physics_options = true;
+        perturbations.mass_scale =
+            PositiveScale("--mass-scale", require_value(i, "--mass-scale"));
+      } else if (arg == "--cg-offset-m") {
+        physics_options = true;
+        const auto cg = CgOffset(require_value(i, "--cg-offset-m"));
+        perturbations.cg_offset_x_m = cg[0];
+        perturbations.cg_offset_y_m = cg[1];
+        perturbations.cg_offset_z_m = cg[2];
+      } else if (arg == "--wheel-radius-scale") {
+        physics_options = true;
+        perturbations.wheel_radius_scale = PositiveScale(
+            "--wheel-radius-scale", require_value(i, "--wheel-radius-scale"));
+      } else if (arg == "--battery-voltage-offset-v") {
+        physics_options = true;
+        perturbations.battery_voltage_offset_v =
+            FiniteNumber("--battery-voltage-offset-v",
+                         require_value(i, "--battery-voltage-offset-v"));
+      } else if (arg == "--battery-resistance-scale") {
+        physics_options = true;
+        perturbations.battery_resistance_scale =
+            PositiveScale("--battery-resistance-scale",
+                          require_value(i, "--battery-resistance-scale"));
+      } else if (arg == "--sim-scene-out") {
+        sim_scene_out = require_value(i, "--sim-scene-out");
       } else if (arg == "--session-id") {
         session_id = SessionId(require_value(i, "--session-id"));
       } else if (arg == "--schedule-start-file") {
@@ -539,6 +609,7 @@ int Run(int argc, char** argv,
     std::vector<talos::hardware::sim::SwerveModuleSpec> swerve_modules;
     std::vector<talos::hardware::sim::HardStop> hard_stops;
     std::optional<talos::hardware::sim::BatteryModel> battery_model;
+    std::optional<talos::hardware::sim::NoiseModel> noise_model;
     std::optional<talos::hardware::sim::ChassisDynamics> chassis_dynamics;
     std::vector<talos::hardware::sim::MechanismSpec> mechanisms;
     const auto robot_config = talos::config::ParseRobotConfig(config_path);
@@ -551,7 +622,8 @@ int Run(int argc, char** argv,
     {
       ports = talos::simulation::ResolveGatewayPorts(robot_config, port_flag,
                                                      remote_port_flag);
-      options.wheel_radius_m = robot_config.simulation.wheel_radius_m;
+      options.wheel_radius_m = robot_config.simulation.wheel_radius_m *
+                               perturbations.wheel_radius_scale;
       start_pose_source = talos::simulation::ApplyStartPose(
           robot_config, start_pose_flag, options);
       hw_config = robot_config.hardware;
@@ -584,6 +656,32 @@ int Run(int argc, char** argv,
             .internal_resistance_ohm = b.internal_resistance_ohm,
             .base_current_a = b.base_current_a,
             .brownout_voltage_v = b.brownout_voltage_v,
+            .brownout_disables_outputs = b.brownout_disables_outputs,
+            .brownout_recovery_voltage_v = b.brownout_recovery_voltage_v,
+        };
+      }
+      if (perturbations.battery_voltage_offset_v != 0.0 ||
+          perturbations.battery_resistance_scale != 1.0) {
+        if (!battery_model) {
+          battery_model.emplace();
+        }
+        battery_model->nominal_voltage_v =
+            std::clamp(battery_model->nominal_voltage_v +
+                           perturbations.battery_voltage_offset_v,
+                       0.0, 16.0);
+        battery_model->internal_resistance_ohm *=
+            perturbations.battery_resistance_scale;
+      }
+      if (robot_config.simulation.noise) {
+        const auto& n = *robot_config.simulation.noise;
+        noise_model = talos::hardware::sim::NoiseModel{
+            .seed = n.seed,
+            .can_status_jitter_us = n.can_status_jitter_us,
+            .gyro_rate_noise_radps = n.gyro_rate_noise_radps,
+            .gyro_bias_walk_radps_per_sqrt_s =
+                n.gyro_bias_walk_radps_per_sqrt_s,
+            .encoder_position_noise_rot = n.encoder_position_noise_rot,
+            .encoder_velocity_noise_rps = n.encoder_velocity_noise_rps,
         };
       }
       if (robot_config.simulation.chassis) {
@@ -665,6 +763,9 @@ int Run(int argc, char** argv,
       if (battery_model) {
         physics_backend.SetBatteryModel(*battery_model);
       }
+      if (noise_model) {
+        physics_backend.SetNoiseModel(*noise_model);
+      }
       if (chassis_dynamics) {
         physics_backend.SetChassisDynamics(*chassis_dynamics);
       }
@@ -673,6 +774,10 @@ int Run(int argc, char** argv,
       }
     }
     if (extension != nullptr) {
+      extension->SetPerturbations(perturbations);
+      if (sim_scene_out) {
+        extension->SetSimSceneOut(*sim_scene_out);
+      }
       extension->Configure(robot_config, options, physics_backend);
     }
     if (!gateway.Reconfigure(hw_config)) {
@@ -709,7 +814,11 @@ int Run(int argc, char** argv,
     }
     CleanupGuard cleanup{&backend, &endpoint};
     std::optional<ipc::Publisher<geometry::OdometrySample>> truth_publisher;
-    if (physics) truth_publisher.emplace(sim::topics::kState);
+    std::optional<ipc::Publisher<sim::ChassisPose>> pose_publisher;
+    if (physics) {
+      truth_publisher.emplace(sim::topics::kState);
+      pose_publisher.emplace(sim::topics::kChassis);
+    }
     std::optional<talos::introspect::NodeRegistration> registration;
     try {
       registration.emplace(talos::introspect::NodeRegistration::Identity{
@@ -775,6 +884,10 @@ int Run(int argc, char** argv,
     uint64_t truth_dropped = 0;
     uint64_t truth_sequence = 0;
     int64_t last_truth_ns = 0;
+    uint64_t pose_samples = 0;
+    uint64_t pose_dropped = 0;
+    uint64_t pose_sequence = 0;
+    int64_t last_pose_ns = 0;
     // What the extension stamps into the Driver Station packets (FmsStamp),
     // kept across ticks; and its topics' counts, sized once.
     talos::simulation::FmsStamp fms_stamp;
@@ -913,6 +1026,19 @@ int Run(int argc, char** argv,
         } else {
           ++truth_dropped;
         }
+        if (pose_publisher) {
+          const auto pose_status = pose_publisher->write(sim::ChassisPose{
+              truth_ns, truth.x_m, truth.y_m, truth.z_m, truth.roll_rad,
+              truth.pitch_rad, truth.yaw_rad, truth.vx_mps, truth.vy_mps,
+              truth.vz_mps, truth.wx_radps, truth.wy_radps, truth.wz_radps});
+          if (pose_status == WriteResult::SUCCESS) {
+            ++pose_samples;
+            pose_sequence = pose_status.sequence;
+            last_pose_ns = static_cast<int64_t>(truth_ns);
+          } else {
+            ++pose_dropped;
+          }
+        }
       }
       // As the RoboRIO: a DS snapshot every 20 ms, independently of the
       // hardware/physics tick rate, and one at once on the tick that observes
@@ -965,6 +1091,8 @@ int Run(int argc, char** argv,
         if (physics) {
           registration->set_source(0, truth_samples, truth_dropped,
                                    truth_sequence, last_truth_ns, 0, 0);
+          registration->set_source(1, pose_samples, pose_dropped, pose_sequence,
+                                   last_pose_ns, 0, 0);
         }
         if (!topic_counts.empty()) {
           std::fill(topic_counts.begin(), topic_counts.end(),

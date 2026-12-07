@@ -5,6 +5,7 @@
 //   --topics=N         Topics() declares N topics /test/state/t<i> instead;
 //   --topics=twice     Topics() declares kTopic twice;
 //   --topics=state     Topics() declares /sim/state;
+//   --topics=chassis   Topics() declares /sim/state/chassis;
 //   --topics=empty     Topics() declares a topic with an empty name;
 //   --topics=timer     Topics() declares a TIMER entry instead of SENDER;
 //   --topics=long      Topics() declares a name longer than MAX_SOURCE_NAME;
@@ -76,6 +77,15 @@ class HooksExtension : public PlainExtension {
         nonfinite_stamp_(variant.nonfinite_stamp),
         throw_after_tick_(variant.throw_after_tick) {}
 
+  void SetPerturbations(
+      const talos::hardware::sim::PlantPerturbations& perturbations) override {
+    perturbations_ = perturbations;
+  }
+
+  void SetSimSceneOut(std::string_view path) override {
+    sim_scene_out_ = std::string{path};
+  }
+
   void Configure(
       const talos::config::RobotConfig& /*config*/,
       const talos::hardware::sim::PhysicsOptions& /*options*/,
@@ -128,6 +138,17 @@ class HooksExtension : public PlainExtension {
         static_cast<unsigned long long>(before_tick_calls_),
         static_cast<unsigned long long>(stamp_calls_),
         static_cast<unsigned long long>(after_tick_calls_));
+    if (!sim_scene_out_.empty() ||
+        !(perturbations_ == talos::hardware::sim::PlantPerturbations{})) {
+      std::printf(
+          "hooks_extra: friction=%.3f mass=%.3f cg=%.3f,%.3f,%.3f "
+          "wheel=%.3f voff=%.3f rscale=%.3f scene=%s\n",
+          perturbations_.friction_scale, perturbations_.mass_scale,
+          perturbations_.cg_offset_x_m, perturbations_.cg_offset_y_m,
+          perturbations_.cg_offset_z_m, perturbations_.wheel_radius_scale,
+          perturbations_.battery_voltage_offset_v,
+          perturbations_.battery_resistance_scale, sim_scene_out_.c_str());
+    }
   }
 
   talos::event::Manifest Topics() const override { return topics_; }
@@ -153,11 +174,14 @@ class HooksExtension : public PlainExtension {
   uint64_t stamp_calls_{0};
   uint64_t after_tick_calls_{0};
   talos::simulation::TopicCount count_;
+  talos::hardware::sim::PlantPerturbations perturbations_;
+  std::string sim_scene_out_;
 };
 
 talos::event::Manifest Topics(std::string_view variant) {
   if (variant == "twice") return {Topic(kTopic), Topic(kTopic)};
   if (variant == "state") return {Topic("/sim/state")};
+  if (variant == "chassis") return {Topic("/sim/state/chassis")};
   if (variant == "empty") return {Topic("")};
   if (variant == "timer") {
     talos::event::Registration entry = Topic(kTopic);

@@ -35,6 +35,8 @@ REFUSED = (
     (("--describe", "--duration-s"), "--duration-s"),
     (("--describe", "--physics", "--start-pose"), "--start-pose"),
     (("--describe", "--schedule-start-file"), "--schedule-start-file"),
+    (("--describe", "--sim-scene-out"), "--sim-scene-out"),
+    (("--describe", "--sim-scene-out", ""), "--sim-scene-out"),
     (("--describe", "--bogus"), "--bogus"),
     (("--describe", "--schedule-start-file", ""), "--schedule-start-file"),
     # Without a config the gateway would stamp config_id 0, which every
@@ -74,6 +76,12 @@ REFUSED = (
     (("--describe", "--wheel-radius-error", "0.1"), "--physics"),
     (("--describe", "--wheel-slip-gain", "0.2"), "--physics"),
     (("--describe", "--gyro-drift-radps", "0.01"), "--physics"),
+    (("--describe", "--friction-scale", "0.8"), "--physics"),
+    (("--describe", "--mass-scale", "1.1"), "--physics"),
+    (("--describe", "--cg-offset-m", "0.01,0.02,0.03"), "--physics"),
+    (("--describe", "--wheel-radius-scale", "1.02"), "--physics"),
+    (("--describe", "--battery-voltage-offset-v", "-0.5"), "--physics"),
+    (("--describe", "--battery-resistance-scale", "1.2"), "--physics"),
     # Physics option values.
     (("--describe", "--physics", "--start-pose", "1,2"), "--start-pose"),
     (("--describe", "--physics", "--start-pose", "1,2,3,4"), "--start-pose"),
@@ -104,11 +112,58 @@ REFUSED = (
      "--gyro-drift-radps"),
     (("--describe", "--physics", "--gyro-drift-radps", "not_a_number"),
      "--gyro-drift-radps"),
+    # Perturbation flags fail closed on missing/invalid bounds.
+    (("--describe", "--physics", "--friction-scale"), "--friction-scale"),
+    (("--describe", "--physics", "--friction-scale", "0"), "--friction-scale"),
+    (("--describe", "--physics", "--friction-scale", "-0.5"),
+     "--friction-scale"),
+    (("--describe", "--physics", "--friction-scale", "nan"),
+     "--friction-scale"),
+    (("--describe", "--physics", "--friction-scale", "inf"),
+     "--friction-scale"),
+    (("--describe", "--physics", "--friction-scale", "0x1p0"),
+     "--friction-scale"),
+    (("--describe", "--physics", "--mass-scale"), "--mass-scale"),
+    (("--describe", "--physics", "--mass-scale", "0"), "--mass-scale"),
+    (("--describe", "--physics", "--mass-scale", "-1"), "--mass-scale"),
+    (("--describe", "--physics", "--mass-scale", "nan"), "--mass-scale"),
+    (("--describe", "--physics", "--cg-offset-m"), "--cg-offset-m"),
+    (("--describe", "--physics", "--cg-offset-m", "0.1,0.2"), "--cg-offset-m"),
+    (("--describe", "--physics", "--cg-offset-m", "0.1,0.2,0.3,0.4"),
+     "--cg-offset-m"),
+    (("--describe", "--physics", "--cg-offset-m", "nan,0,0"), "--cg-offset-m"),
+    (("--describe", "--physics", "--cg-offset-m", "0,inf,0"), "--cg-offset-m"),
+    (("--describe", "--physics", "--cg-offset-m", "0,0,0x1p0"),
+     "--cg-offset-m"),
+    (("--describe", "--physics", "--wheel-radius-scale"),
+     "--wheel-radius-scale"),
+    (("--describe", "--physics", "--wheel-radius-scale", "0"),
+     "--wheel-radius-scale"),
+    (("--describe", "--physics", "--wheel-radius-scale", "-0.1"),
+     "--wheel-radius-scale"),
+    (("--describe", "--physics", "--wheel-radius-scale", "inf"),
+     "--wheel-radius-scale"),
+    (("--describe", "--physics", "--battery-voltage-offset-v"),
+     "--battery-voltage-offset-v"),
+    (("--describe", "--physics", "--battery-voltage-offset-v", "nan"),
+     "--battery-voltage-offset-v"),
+    (("--describe", "--physics", "--battery-voltage-offset-v", "inf"),
+     "--battery-voltage-offset-v"),
+    (("--describe", "--physics", "--battery-voltage-offset-v", "0x1p0"),
+     "--battery-voltage-offset-v"),
+    (("--describe", "--physics", "--battery-resistance-scale"),
+     "--battery-resistance-scale"),
+    (("--describe", "--physics", "--battery-resistance-scale", "0"),
+     "--battery-resistance-scale"),
+    (("--describe", "--physics", "--battery-resistance-scale", "-1"),
+     "--battery-resistance-scale"),
+    (("--describe", "--physics", "--battery-resistance-scale", "nan"),
+     "--battery-resistance-scale"),
 )
 
 
 class SimGatewayCliTest(unittest.TestCase):
-    # REQ-DEV-05, REQ-DEV-31
+    # REQ-DEV-05, REQ-DEV-31, REQ-DEV-53, REQ-DEV-56
     def test_refuses_each_bad_flag_naming_it(self):
         for args, flag in REFUSED:
             with self.subTest(args=args):
@@ -119,13 +174,27 @@ class SimGatewayCliTest(unittest.TestCase):
                 self.assertFalse(refusal.startswith("usage:"), proc.stderr)
                 self.assertIn(flag, refusal)
 
-    # REQ-DEV-05, REQ-DEV-31: "0" and "0.0" are the unbounded duration, and
-    # --describe given as --config's value is a path, not describe mode.
+    # REQ-DEV-05, REQ-DEV-31, REQ-DEV-53, REQ-DEV-56: "0" and "0.0" are the
+    # unbounded duration, --describe given as --config's value is a path, and
+    # valid perturbation flags and --sim-scene-out are accepted.
     def test_accepts_zero_duration_and_reads_describe_as_a_value(self):
         for zero in ("0", "0.0"):
             with self.subTest(duration=zero):
                 proc = run(("--describe", "--duration-s", zero))
                 self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = run((
+            "--describe", "--physics",
+            "--friction-scale", "0.85",
+            "--mass-scale", "1.1",
+            "--cg-offset-m", "0.01,-0.02,0.03",
+            "--wheel-radius-scale", "0.98",
+            "--battery-voltage-offset-v", "-0.75",
+            "--battery-resistance-scale", "1.25",
+            "--sim-scene-out", "/tmp/sim_scene.json",
+        ))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = run(("--describe", "--sim-scene-out", "/tmp/sim_scene.json"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = run(("--config", "--describe"))
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertEqual(proc.stdout, "")

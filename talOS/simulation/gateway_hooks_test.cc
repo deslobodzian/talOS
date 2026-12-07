@@ -438,10 +438,11 @@ TEST(GatewayHooksTopics, RefusesTopicsTheRowCannotHoldOrThatRepeat) {
     std::size_t sources;  // described, when accepted
   };
   const std::vector<Row> rows{
-      {"--topics=63", 0, "", introspect::kMaxSourcesPerNode},
-      {"--topics=64", 1, "65", 0},
+      {"--topics=62", 0, "", introspect::kMaxSourcesPerNode},
+      {"--topics=63", 1, "65", 0},
       {"--topics=twice", 1, kTopic, 0},
       {"--topics=state", 1, "/sim/state", 0},
+      {"--topics=chassis", 1, "/sim/state/chassis", 0},
   };
   for (const auto& row : rows) {
     SCOPED_TRACE(row.variant);
@@ -718,6 +719,46 @@ TEST(GatewayRuntimeHardening, FailsClosedOnInvalidScheduleStartFile) {
     EXPECT_EQ(output.status, 1) << output.out << output.err;
     EXPECT_NE(output.err.find(path), std::string::npos) << output.err;
   }
+}
+
+// REQ-DEV-53, REQ-DEV-56: CLI perturbation flags and --sim-scene-out are
+// validated and forwarded to GatewayExtension::SetPerturbations and
+// SetSimSceneOut before Configure.
+TEST(GatewayHooksTopics, PerturbationFlagsAndSimSceneOutReachExtension) {
+  const std::string config = WriteMinimalConfig("perturb_robot.toml");
+  const std::string scene_out = TempPath("sim_scene.json");
+  uint16_t receive_port = 0;
+  const int receiver = BoundUdpSocket(&receive_port);
+  const Output output = RunProcess("GATEWAY_HOOKS_FIXTURE",
+                                   {"--config",
+                                    config,
+                                    "--port",
+                                    std::to_string(FreePortBelowEphemeral()),
+                                    "--remote-port",
+                                    std::to_string(receive_port),
+                                    "--friction-scale",
+                                    "0.85",
+                                    "--mass-scale",
+                                    "1.15",
+                                    "--cg-offset-m",
+                                    "0.02,-0.03,0.04",
+                                    "--wheel-radius-scale",
+                                    "0.97",
+                                    "--battery-voltage-offset-v",
+                                    "-0.60",
+                                    "--battery-resistance-scale",
+                                    "1.40",
+                                    "--sim-scene-out",
+                                    scene_out,
+                                    "--duration-s",
+                                    "0.05"});
+  ::close(receiver);
+  ASSERT_EQ(output.status, 0) << output.out << output.err;
+  const std::string expected =
+      "hooks_extra: friction=0.850 mass=1.150 cg=0.020,-0.030,0.040 "
+      "wheel=0.970 voff=-0.600 rscale=1.400 scene=" +
+      scene_out;
+  EXPECT_NE(output.out.find(expected), std::string::npos) << output.out;
 }
 
 }  // namespace

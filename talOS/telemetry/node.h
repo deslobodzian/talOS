@@ -123,14 +123,27 @@ class Telemetry {
         }
         double x_m = 0.0;
         double y_m = 0.0;
+        double z_m = 0.0;
+        double roll_rad = 0.0;
+        double pitch_rad = 0.0;
         double yaw_rad = 0.0;
         std::memcpy(&x_m, raw + pose_x_offset_, sizeof(double));
         std::memcpy(&y_m, raw + pose_y_offset_, sizeof(double));
+        if (pose_has_z_) {
+          std::memcpy(&z_m, raw + pose_z_offset_, sizeof(double));
+        }
+        if (pose_has_roll_) {
+          std::memcpy(&roll_rad, raw + pose_roll_offset_, sizeof(double));
+        }
+        if (pose_has_pitch_) {
+          std::memcpy(&pitch_rad, raw + pose_pitch_offset_, sizeof(double));
+        }
         std::memcpy(&yaw_rad, raw + pose_yaw_offset_, sizeof(double));
         if (valid && std::isfinite(x_m) && std::isfinite(y_m) &&
-            std::isfinite(yaw_rad)) {
+            std::isfinite(z_m) && std::isfinite(roll_rad) &&
+            std::isfinite(pitch_rad) && std::isfinite(yaw_rad)) {
           pose_ok = true;
-          chassis = {x_m, y_m, 0.0, 0.0, 0.0, yaw_rad};
+          chassis = {x_m, y_m, z_m, roll_rad, pitch_rad, yaw_rad};
         }
       }
     }
@@ -414,22 +427,22 @@ class Telemetry {
                                   "' is missing or not a struct");
     }
 
-    auto read_double_offset = [&](const reflection::Field& sub_field,
-                                  std::size_t pose_offset,
-                                  std::size_t& out) -> void {
+    auto read_double_offset =
+        [&](const reflection::Field& sub_field, std::size_t base_offset,
+            std::string_view prefix, std::size_t& out) -> void {
       const std::string field_name =
           sub_field.name() != nullptr ? sub_field.name()->str() : "";
       if (sub_field.type() == nullptr ||
           sub_field.type()->base_type() != reflection::BaseType::Double) {
         throw std::invalid_argument("telemetry: pose topic '" + source.name +
-                                    "' geometry.Pose2d." + field_name +
+                                    "' " + std::string{prefix} + field_name +
                                     " must be a double");
       }
-      const std::size_t offset = pose_offset + sub_field.offset();
+      const std::size_t offset = base_offset + sub_field.offset();
       if (offset > source.message_bytes ||
           sizeof(double) > source.message_bytes - offset) {
         throw std::invalid_argument("telemetry: pose topic '" + source.name +
-                                    "' geometry.Pose2d." + field_name +
+                                    "' " + std::string{prefix} + field_name +
                                     " exceeds message_bytes");
       }
       out = offset;
@@ -457,13 +470,16 @@ class Telemetry {
             if (sub_field == nullptr || sub_field->name() == nullptr) continue;
             const std::string_view sub_name = sub_field->name()->string_view();
             if (sub_name == "x_m") {
-              read_double_offset(*sub_field, pose_offset, x_offset);
+              read_double_offset(*sub_field, pose_offset, "geometry.Pose2d.",
+                                 x_offset);
               found_x = true;
             } else if (sub_name == "y_m") {
-              read_double_offset(*sub_field, pose_offset, y_offset);
+              read_double_offset(*sub_field, pose_offset, "geometry.Pose2d.",
+                                 y_offset);
               found_y = true;
             } else if (sub_name == "yaw_rad") {
-              read_double_offset(*sub_field, pose_offset, yaw_offset);
+              read_double_offset(*sub_field, pose_offset, "geometry.Pose2d.",
+                                 yaw_offset);
               found_yaw = true;
             }
           }
@@ -476,10 +492,36 @@ class Telemetry {
     }
 
     if (!found_pose) {
-      throw std::invalid_argument("telemetry: pose topic '" + source.name +
-                                  "' has no geometry.Pose2d field");
+      const reflection::Field* flat_x = nullptr;
+      const reflection::Field* flat_y = nullptr;
+      const reflection::Field* flat_yaw = nullptr;
+      for (const auto* field : *object->fields()) {
+        if (field == nullptr || field->name() == nullptr) continue;
+        const std::string_view name = field->name()->string_view();
+        if (name == "x_m") flat_x = field;
+        if (name == "y_m") flat_y = field;
+        if (name == "yaw_rad") flat_yaw = field;
+      }
+      if (flat_x != nullptr && flat_y != nullptr && flat_yaw != nullptr) {
+        read_double_offset(*flat_x, 0, "", x_offset);
+        read_double_offset(*flat_y, 0, "", y_offset);
+        read_double_offset(*flat_yaw, 0, "", yaw_offset);
+        found_pose = true;
+      }
     }
 
+    if (!found_pose) {
+      throw std::invalid_argument(
+          "telemetry: pose topic '" + source.name +
+          "' has no geometry.Pose2d or top-level (x_m, y_m, yaw_rad) fields");
+    }
+
+    bool has_z = false;
+    std::size_t z_offset = 0;
+    bool has_roll = false;
+    std::size_t roll_offset = 0;
+    bool has_pitch = false;
+    std::size_t pitch_offset = 0;
     bool has_valid_field = false;
     std::size_t valid_offset = 0;
     for (const auto* field : *object->fields()) {
@@ -487,8 +529,18 @@ class Telemetry {
           field->name() == nullptr) {
         continue;
       }
-      if (field->name()->string_view() == "valid" &&
-          field->type()->base_type() == reflection::BaseType::Bool) {
+      const std::string_view field_name = field->name()->string_view();
+      if (field_name == "z_m") {
+        read_double_offset(*field, 0, "", z_offset);
+        has_z = true;
+      } else if (field_name == "roll_rad") {
+        read_double_offset(*field, 0, "", roll_offset);
+        has_roll = true;
+      } else if (field_name == "pitch_rad") {
+        read_double_offset(*field, 0, "", pitch_offset);
+        has_pitch = true;
+      } else if (field_name == "valid" &&
+                 field->type()->base_type() == reflection::BaseType::Bool) {
         const std::size_t offset = field->offset();
         if (offset > source.message_bytes ||
             sizeof(bool) > source.message_bytes - offset) {
@@ -497,7 +549,6 @@ class Telemetry {
         }
         has_valid_field = true;
         valid_offset = offset;
-        break;
       }
     }
 
@@ -506,6 +557,12 @@ class Telemetry {
         {source.schema, source.schema_hash, source.bfbs});
     pose_x_offset_ = x_offset;
     pose_y_offset_ = y_offset;
+    pose_has_z_ = has_z;
+    pose_z_offset_ = z_offset;
+    pose_has_roll_ = has_roll;
+    pose_roll_offset_ = roll_offset;
+    pose_has_pitch_ = has_pitch;
+    pose_pitch_offset_ = pitch_offset;
     pose_yaw_offset_ = yaw_offset;
     pose_has_valid_field_ = has_valid_field;
     pose_valid_offset_ = valid_offset;
@@ -606,6 +663,12 @@ class Telemetry {
   std::size_t pose_sub_index_{0};
   std::size_t pose_x_offset_{0};
   std::size_t pose_y_offset_{0};
+  bool pose_has_z_{false};
+  std::size_t pose_z_offset_{0};
+  bool pose_has_roll_{false};
+  std::size_t pose_roll_offset_{0};
+  bool pose_has_pitch_{false};
+  std::size_t pose_pitch_offset_{0};
   std::size_t pose_yaw_offset_{0};
   bool pose_has_valid_field_{false};
   std::size_t pose_valid_offset_{0};

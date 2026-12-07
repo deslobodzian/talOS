@@ -368,7 +368,15 @@ inertia/friction, the robot's start pose and the MuJoCo model:
 - `[simulation.battery]` (`nominal_voltage_v` finite in `(0, 16]`, default
   `12.8`; `internal_resistance_ohm` finite `>= 0`, default `0.0`;
   `base_current_a` finite `>= 0`, default `0.0`; `brownout_voltage_v` finite in
-  `[0, nominal_voltage_v)`, default `6.75`),
+  `[0, nominal_voltage_v)`, default `6.75`; optional `brownout_disables_outputs`
+  bool, default `false`; optional `brownout_recovery_voltage_v` finite
+  `> brownout_voltage_v`, default `brownout_voltage_v + 0.75`),
+- `[simulation.noise]` (all optional, default 0 / disabled: `seed` integer in
+  `[0, 2^63 - 1]`, `can_status_jitter_us` integer in `[0, 2^32 - 1]`, and
+  non-negative finite `gyro_rate_noise_radps`,
+  `gyro_bias_walk_radps_per_sqrt_s`, `encoder_position_noise_rot`,
+  `encoder_velocity_noise_rps`; driven by a portable deterministic `SplitMix64`
+  + Box-Muller PRNG so results are identical across standard libraries),
 - `[simulation.chassis]` (`mass_kg` required positive finite; optional positive
   finite `moment_of_inertia_kg_m2` and `traction_coefficient`; optional
   non-negative finite `cg_height_m`, default `0.0`, assuming horizontal CG over
@@ -423,14 +431,18 @@ inertia/friction, the robot's start pose and the MuJoCo model:
   integer and a `sleeping` that is not a boolean, naming the key and the file
   that sets it. It checks only that the listed files exist: it does not open
   either model, so a file a model reads but the list omits is not refused at
-  load.
+  load. An optional nested `[simulation.mujoco.vision]` table configures
+  simulated AprilTag visibility: `field_layout` (required relative `.json`
+  path, resolved against the setting file and tracked in `CONFIG_FILES`),
+  `tag_size_m` (optional positive finite number, default `0.1651`), and
+  `cameras` (optional array of unique valid subsystem names).
 
 Like `motor_type` and `sim_motor`, `[simulation]` stays off the wire and out of
 `ConfigurationId`; `sim_gateway --physics` passes `wheel_radius_m` and the
 start pose (`ApplyStartPose`: `--start-pose`, else `start_pose`, else the
 default) in `PhysicsOptions` and binds `swerve_modules` (`SetSwerveModules`), `hard_stops`
-(`SetHardStops`), `battery` (`SetBatteryModel`), `chassis`
-(`SetChassisDynamics`), and `mechanisms` (`SetMechanisms`) on
+(`SetHardStops`), `battery` (`SetBatteryModel`), `noise` (`SetNoiseModel`),
+`chassis` (`SetChassisDynamics`), and `mechanisms` (`SetMechanisms`) on
 `PhysicsSimBackend` before `Reconfigure` so all of them survive any later
 pushed config.
 
@@ -1462,17 +1474,16 @@ dropped and counted in `PhysicsSimBackend::plant_time()`, as a plant's is
 Both publish valid, no-brownout, zero-CAN-load health resting at a charged
 battery's 12.8 V (`kSimRestingSupplyV`, `sim_backend.h`) by default, so a
 healthy simulated robot passes the pre-match battery check;
-`SetPowerHealth(volts, brownout)` injects low-power telemetry. Each reports
-brownout while its flag is set or the supply is below the brownout voltage
-(`SimBrownout`: 6.75 V, `kSimBrownoutVoltageV`, by default, or the physics
-battery model's `brownout_voltage_v`), whatever set the supply. It is a
-plain threshold with no hysteresis: the flag clears as soon as the supply is
-back at or above it. The roboRIO's own brownout (`IsBrownedOut()`, its
-threshold `SetBrownoutVoltage` on a roboRIO 2, "the voltage the roboRIO will
-brownout and disable all outputs") is not modelled beyond the flag: its
-default threshold is not checked against 6.75 V, and neither its exit
-condition nor its disabling of outputs is simulated; neither backend
-changes an output for brownout. Physics also uses
+`SetPowerHealth(volts, brownout)` injects low-power telemetry. Each reports brownout while its flag is set or the supply is below the brownout
+voltage (`SimBrownout`: 6.75 V, `kSimBrownoutVoltageV`, by default, or the
+physics battery model's `brownout_voltage_v`), whatever set the supply. By
+default (`brownout_disables_outputs = false`) it is a plain threshold with no
+hysteresis and neither backend changes an output for brownout. When
+`[simulation.battery]` sets `brownout_disables_outputs = true`,
+`PhysicsSimBackend` latches brownout once supply falls below
+`brownout_voltage_v` and neutralizes motors, digital outputs, and PWM outputs
+until supply recovers to at least `brownout_recovery_voltage_v` (default
+`brownout_voltage_v + 0.75`). Physics also uses
 the reported voltage as its motor supply: a duty-cycle demand applies that
 fraction of it (0.5 is 6.4 V at 12.8 V rest), clamped to `max_voltage` (12 V
 when unset) along with voltage, closed-loop and torque-current modes, and the
@@ -1500,8 +1511,9 @@ pulse as 0, as the RoboRIO's `PWM::GetSpeed()` does after `SetDisabled`.
 | Soft limits | Ignored | As the TalonFX applies them: output toward a limit the motor's position has reached is neutral (torque current judged by its demand's sign), and the axis is not stopped, so a mechanism arriving fast passes the limit by its momentum and an unpowered one passes it freely; only a hard stop (next row) stops an axis. A motor reporting a CANcoder its own rotor does not turn (a follower on a remote CANcoder) is judged by that reading and by its root master's output in the reading's direction (how the TalonFX gates an opposed follower is unmeasured: TODO.md SIM-27) |
 | Hard stops | Ignored | `SetHardStops` (`sim::HardStop`): physical end-of-travel bounds `[min_rot, max_rot]` per named motor (mechanism rotations in its hardware frame), enforced even when `soft_limits = false` (rezero-frame mechanisms); clamps position and zeroes velocity when driven into a stop so back-EMF drops to 0 and stator current rises to the stall/limited current while allowing motion away from the stop; bound by name, survives a pushed config. `sim_gateway --physics` binds `[[simulation.hard_stops]]` |
 | CANcoder position | One reading per CANcoder, taken from the motor that turns it (`CANcoderDriver`, `feedback.h`: the first motor reading it that follows no motor, else the first reading it): that motor's position × its `sensor_to_mechanism_ratio` (it starts at `offset_rot / sensor_to_mechanism_ratio`); for a CANcoder only followers read, their master's travel from its feedback's zero, in its physical direction (its `inverted`, or its CANcoder's), × the follower's ratio, in the CANcoder's direction, plus its `offset_rot`. Every motor reading it, a follower included, neutral or not, reports it over its own `sensor_to_mechanism_ratio`. Position wrapped to [-0.5, 0.5) rotations as the RoboRIO reports it | The same one reading on the sensor shaft of the motor that turns it (`rotor / rotor_to_sensor_ratio = mechanism × sensor_to_mechanism_ratio`; for a CANcoder only followers read, their master's mechanism × the follower's ratio, so a follower's own rotor turns no CANcoder), in the CANcoder's direction plus `offset_rot`, position wrapped the same way; every motor reading it reports it over its own `sensor_to_mechanism_ratio`, so `offset_rot` is divided by that ratio, matching Phoenix 6 |
-| Pigeon yaw | Zero raw yaw, then mounting offset/inversion | True chassis yaw relative to boot, plus optional drift; explicit gyro overrides remain available |
-| Supply voltage | Ignored | Scales free speed; `SetBatteryModel` (`[simulation.battery]`, survives `Configure`) models internal-resistance sag and automatic brownout via 28-step bisection, overridden by `SetSupplyVoltage` / `SetPowerHealth` until `ClearSupplyVoltageOverride()` resumes the battery model |
+| Pigeon yaw | Zero raw yaw, then mounting offset/inversion | True chassis yaw relative to boot, plus optional drift and opt-in `[simulation.noise]` gyro rate noise and bias walk (never altering `truth()`); explicit gyro overrides remain available |
+| Supply voltage | Ignored | Scales free speed; `SetBatteryModel` (`[simulation.battery]`, survives `Configure`) models internal-resistance sag, automatic brownout via 28-step bisection, and optional `brownout_disables_outputs` output neutralization with `brownout_recovery_voltage_v` hysteresis, overridden by `SetSupplyVoltage` / `SetPowerHealth` until `ClearSupplyVoltageOverride()` resumes the battery model |
+| Sensor noise & CAN jitter | None | Opt-in `SetNoiseModel` (`[simulation.noise]`, survives `Configure`): portable deterministic `SplitMix64` + Box-Muller gyro rate noise, bias walk, encoder position/velocity noise (motors, wrapped CANcoders, RIO encoders), and per-device asynchronous CAN status-frame jitter holding frames and stamping real `position_age_us`/`velocity_age_us`; all-zero defaults keep bit-identical noise-free behaviour |
 | Torque current | Not modelled: velocity and voltage read 0, as for duty cycle | The volts that pass the demand through the winding at the rotor's speed, I R + back-EMF in the motor's direction (`TorqueCurrentVolts`, using the same `R` and `k_e` as `StatorCurrent`), the current clamped to `max_torque_current_a` and `stator_limit_a`, the volts to `max_voltage` and the supply; powered at 0 A, modelled as zero stator current (slowly coasting only under the motor's no-load drag rather than braking; hardware unmeasured: [Supported Hardware Requests](#supported-hardware-requests)). FOC is not modelled |
 | Stator and supply current | Stator zero; supply placeholder `|voltage| / 12 × supply_limit_a` | Winding model with free current and stall torque: `R = 12 V / stall_current`, `k_e = (12 V − free_current × R) / free_speed`, `k_t = stall_torque / stall_current`, `back_emf = k_e × rotor_rps` (`MotorModelFor`: Kraken X60 6000 rpm, 366 A stall, 2.0 A free, 7.09 N·m stall, default; Kraken X44 7530 rpm, 275 A stall, 2.0 A free, 4.05 N·m stall; Falcon 500 6380 rpm, 257 A stall, 1.5 A free, 4.69 N·m stall). Stator current is `|applied_volts − back_emf| / R` (equals `free_current` at 12 V free speed and `stall_current` at 12 V stall), 0 while unpowered. `stator_limit_a` and `supply_limit_a` clamp effective winding voltage before rotor integration and are reflected in `applied_volts_` and reported currents. Supply current follows signed power conservation `(rotor_volts × signed_stator_current) / supply_v` (positive battery draw clamped to `supply_limit_a`, negative regenerative braking kept signed, 0 when unpowered or `supply_v <= 0`). A motor held at a hard stop is stalled; one at a soft limit is neutral and draws none. The type is the motor's `motor_type` key (above) |
 | Home switch | None: a digital input reads what `SetDigitalInput` set, false if unset | `SetHomeSwitches` (`sim::HomeSwitch`): a named digital input reads closed exactly while a named motor's reported position is at or beyond a point (below or above it), with no hysteresis, and reads `closed_reads` while closed (default false: normally open); bound by name, it survives a pushed config. `sim_gateway` binds each input's `sim_motor` keys (above); an input without them reads false at every position |
@@ -1633,8 +1645,12 @@ output (total loss), and world inputs hold their last reading.
 
 ### Ground truth and odometry error
 
-`PhysicsSimBackend::truth()` exposes true planar field pose (meters/radians)
-and field-frame velocity (m/s, rad/s). By default, each step converts every
+`PhysicsSimBackend::truth()` exposes true 6-DoF field pose (`x_m`, `y_m`,
+`z_m`, `roll_rad`, `pitch_rad`, `yaw_rad`) and field-frame velocity (`vx_mps`,
+`vy_mps`, `vz_mps`, `wx_radps`, `wy_radps`, `wz_radps`, keeping planar
+`omega_radps`); the 2D analytic chassis zeroes the out-of-plane axes and sets
+`wz_radps = omega_radps`, while an external plant can supply full 6-DoF motion
+through `PlantChassis`. By default, each step converts every
 registered swerve wheel's surface velocity and steer azimuth into ground
 velocity, solves the rigid-body least-squares chassis motion, and integrates
 the field pose; when `SetChassisDynamics` (`[simulation.chassis]`) configures
@@ -1675,7 +1691,8 @@ teleporting the robot or changing its module-derived ground motion.
 
 `sim_gateway --physics` and the MuJoCo gateway (`//talOS/simulation/mujoco:sim_gateway`,
 which runs with physics enabled) publish truth on `/sim/state`
-(`geometry.OdometrySample`) each hardware tick. It uses the main-processor node
+(`geometry.OdometrySample`) and `/sim/state/chassis` (`sim.ChassisPose`) each
+hardware tick. Both use the main-processor node
 clock, blue-alliance field coordinates (x downfield, y left, yaw CCW+), and
 field-frame velocity. Its default start pose is `2,2,0`; the backend's default
 start pose for tests is `0,0,0`. Ideal simulation and WPILib/RoboRIO simulation

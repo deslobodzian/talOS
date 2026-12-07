@@ -161,7 +161,10 @@ with the session ID.
 
 ## True world and injected odometry error
 
-Only `--physics` publishes `/sim/state` (`geometry.OdometrySample`), every
+Only `--physics` publishes `/sim/state` (`geometry.OdometrySample`) and
+`/sim/state/chassis` (`sim.ChassisPose`, 6-DoF chassis pose and velocity;
+out-of-plane axes zero on the 2D analytic simulator, full 6-DoF when an
+external plant provides them), every
 physics tick (200 Hz in the robot config). Its timestamp,
 `sample_time_ns`, is the instant the pose describes on the main-processor
 node clock: the `sample_time_us` of the same tick's State (under the MuJoCo
@@ -172,6 +175,10 @@ rad/s. Cameras render from this physical pose, not drivetrain odometry.
 The estimator retains its own independent initial pose; a seed mismatch is
 corrected by vision like on a real robot.
 
+`--sim-scene-out PATH` (accepted in both ideal and `--physics` modes) forwards
+an output path to a `GatewayExtension::SetSimSceneOut` hook for exporting a
+scene descriptor JSON (no-op on stock `sim_gateway`).
+
 Physics-only flags (all values must be finite; supplying any without
 `--physics` is a usage error):
 
@@ -181,16 +188,24 @@ Physics-only flags (all values must be finite; supplying any without
 | `--wheel-radius-error FRAC` | `0` | True radius `wheel_radius_m × (1 + FRAC)` m (`wheel_radius_m` defaults to `0.0508`); strictly `-0.5 < FRAC < 0.5` |
 | `--wheel-slip-gain G` | `0` | Nonnegative acceleration-dependent traction loss |
 | `--gyro-drift-radps R` | `0` | Reported yaw bias grows by `R × elapsed_seconds`, yaw rate gains `R` |
+| `--friction-scale S` | `1` | Positive friction multiplier passed to `GatewayExtension::SetPerturbations` |
+| `--mass-scale S` | `1` | Positive chassis mass multiplier passed to `GatewayExtension::SetPerturbations` |
+| `--cg-offset-m DX,DY,DZ` | `0,0,0` | Chassis centre-of-gravity offset (metres) passed to `GatewayExtension::SetPerturbations` |
+| `--wheel-radius-scale S` | `1` | Positive wheel-radius multiplier (scales `wheel_radius_m` on analytic physics and passed to `GatewayExtension::SetPerturbations`) |
+| `--battery-voltage-offset-v V` | `0` | Added to `[simulation.battery]` `nominal_voltage_v` (clamped to `[0, 16]` V) and passed to `GatewayExtension::SetPerturbations` |
+| `--battery-resistance-scale S` | `1` | Positive multiplier on `[simulation.battery]` `internal_resistance_ohm` and passed to `GatewayExtension::SetPerturbations` |
 
 Nominal wheel radius, swerve module coordinates, mechanical end-of-travel hard
-stops, battery sag, chassis mass/traction dynamics, per-mechanism inertia and
+stops, battery sag and brownout hysteresis, opt-in sensor noise and CAN jitter,
+chassis mass/traction dynamics, per-mechanism inertia and
 the start pose come from the optional top-level `[simulation]` table of the
 robot config (config load refuses one in a subsystem)
 (`wheel_radius_m`, `[[simulation.swerve_modules]]`, `[[simulation.hard_stops]]`,
-`[simulation.battery]`, `[simulation.chassis]`, `[[simulation.mechanisms]]`
-and `[simulation.start_pose]`), falling back to `0.0508` m, ±0.30 m name
-inference, no hard stops, a constant `12.8` V bus, kinematic chassis
-integration, the legacy first-order motor lag and (2, 2, 0) when omitted. Hard stops are
+`[simulation.battery]`, `[simulation.noise]`, `[simulation.chassis]`,
+`[[simulation.mechanisms]]` and `[simulation.start_pose]`), falling back to
+`0.0508` m, ±0.30 m name inference, no hard stops, a constant `12.8` V bus, no
+noise/jitter, kinematic chassis integration, the legacy first-order motor lag
+and (2, 2, 0) when omitted. Hard stops are
 enforced in `--physics` even when `soft_limits = false` (as required for
 rezero-frame mechanisms), stopping the rotor so back-EMF drops to zero and
 stator current rises for stall homing. `[simulation]` never enters the hardware

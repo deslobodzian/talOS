@@ -60,6 +60,15 @@ struct TopicCount {
 class GatewayExtension {
  public:
   virtual ~GatewayExtension() = default;
+  // Domain-randomization perturbations from CLI flags (REQ-DEV-53). Called
+  // before Configure with the effective perturbations (identity when no
+  // perturbation flags were supplied). Throw: exit 1.
+  virtual void SetPerturbations(
+      const hardware::sim::PlantPerturbations& /*perturbations*/) {}
+  // Output path from `--sim-scene-out` for exporting a scene descriptor JSON
+  // (REQ-DEV-56). Called before Configure only when `--sim-scene-out` is set.
+  // Throw: exit 1.
+  virtual void SetSimSceneOut(std::string_view /*path*/) {}
   // After [simulation] is applied to `backend`, before Reconfigure; throw
   // std::invalid_argument to refuse (exit 1 with the message).
   virtual void Configure(const config::RobotConfig& config,
@@ -84,9 +93,10 @@ class GatewayExtension {
   // launcher refuses a run whose endpoints differ from its --describe probe.
   // --describe calls no other hook. The program exits 1, --describe included,
   // when an entry's name is empty, exceeds event::MAX_SOURCE_NAME, repeats
-  // /sim/state's or another entry's, has a kind other than SENDER, or when
-  // /sim/state and the entries exceed a registry row's
-  // introspect::kMaxSourcesPerNode (64), so at most 63 entries. Throw: exit 1.
+  // /sim/state's, /sim/state/chassis's or another entry's, has a kind other
+  // than SENDER, or when the gateway's topics and the entries exceed a
+  // registry row's introspect::kMaxSourcesPerNode (64), so at most 62 entries.
+  // Throw: exit 1.
   virtual event::Manifest Topics() const { return {}; }
   // The ring, in slots, of Topics()' entry `index`, which --describe
   // declares and the extension's own publisher must open: a power of two in

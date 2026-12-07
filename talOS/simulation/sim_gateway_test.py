@@ -39,7 +39,14 @@ RTMS_WRITER_SEQ_OFFSET = 256
 ODOMETRY_SAMPLE_FORMAT = "<Qdddddd"
 ODOMETRY_SAMPLE_BYTES = struct.calcsize(ODOMETRY_SAMPLE_FORMAT)
 
+# sim::ChassisPose (talOS/hardware/sim.fbs): u64 sample_time_ns,
+# x_m, y_m, z_m, roll_rad, pitch_rad, yaw_rad,
+# vx_mps, vy_mps, vz_mps, wx_radps, wy_radps, wz_radps.
+CHASSIS_POSE_FORMAT = "<Q12d"
+CHASSIS_POSE_BYTES = struct.calcsize(CHASSIS_POSE_FORMAT)
+
 SIM_STATE_TOPIC = "/sim/state"
+SIM_CHASSIS_TOPIC = "/sim/state/chassis"
 REGISTRY_TOPIC = "/talos_registry.6"
 
 
@@ -56,6 +63,7 @@ def _unlink_shm(topic, namespace):
 
 def _isolated_env(test_case, namespace):
     test_case.addCleanup(_unlink_shm, SIM_STATE_TOPIC, namespace)
+    test_case.addCleanup(_unlink_shm, SIM_CHASSIS_TOPIC, namespace)
     test_case.addCleanup(_unlink_shm, REGISTRY_TOPIC, namespace)
     env = os.environ.copy()
     env["TALOS_SHM_NAMESPACE"] = namespace
@@ -86,6 +94,11 @@ class _RtmsRingView:
         offset = self.data_offset + slot_index * self.slot_stride
         return struct.unpack_from(ODOMETRY_SAMPLE_FORMAT, self._mm, offset)
 
+    def read_chassis_pose(self, seq):
+        slot_index = seq & (self.slots - 1)
+        offset = self.data_offset + slot_index * self.slot_stride
+        return struct.unpack_from(CHASSIS_POSE_FORMAT, self._mm, offset)
+
     def close(self):
         self._mm.close()
 
@@ -115,12 +128,18 @@ def _try_open_rtms_readonly(topic, namespace):
 
 
 class SimGatewayStartup(unittest.TestCase):
+    # REQ-DEV-53
     def test_physics_truth_message_preserves_wire_size(self):
         proc = subprocess.run(
             [str(binary()), "--describe", "--physics"], capture_output=True,
             text=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(json.loads(proc.stdout)["sources"][0]["message_bytes"], 56)
+        sources = json.loads(proc.stdout)["sources"]
+        self.assertEqual(sources[0]["name"], SIM_STATE_TOPIC)
+        self.assertEqual(sources[0]["message_bytes"], 56)
+        self.assertEqual(sources[1]["name"], SIM_CHASSIS_TOPIC)
+        self.assertEqual(sources[1]["message_bytes"], CHASSIS_POSE_BYTES)
+        self.assertEqual(sources[1]["schema"], "sim.ChassisPose")
 
     # REQ-DEV-31
     def test_config_alone_sets_ports_and_devices(self):
@@ -783,7 +802,7 @@ class SimGatewayStartup(unittest.TestCase):
                 f"catch-up burst in post-pause pair: gaps = {post_pause_gaps[:15]}",
             )
 
-    # REQ-DEV-10, REQ-CONTRACT-30
+    # REQ-DEV-10, REQ-CONTRACT-30, REQ-DEV-53
     def test_physics_sim_state_publishes_start_pose_and_modelled_errors(self):
         """`sim_gateway --physics` publishes `geometry.OdometrySample` truth on
         `/sim/state` starting at `--start-pose`, applies `--wheel-radius-error`,
@@ -843,6 +862,7 @@ class SimGatewayStartup(unittest.TestCase):
                 (7, 1, 0.25), (8, 0, 0.0),
             ]
             ring = None
+            chassis_ring = None
             state_builds = set()
             states_by_seq = {}
             try:
@@ -875,6 +895,9 @@ class SimGatewayStartup(unittest.TestCase):
                             if ring is None:
                                 ring = _try_open_rtms_readonly(
                                     SIM_STATE_TOPIC, tmp)
+                            if chassis_ring is None:
+                                chassis_ring = _try_open_rtms_readonly(
+                                    SIM_CHASSIS_TOPIC, tmp)
                             state_builds.add(_decode_state_build(packet))
                             (config_id, boot_id, epoch, sample_time_us,
                              last_cmd_seq, _, state_seq) = struct.unpack_from(
@@ -937,9 +960,41 @@ class SimGatewayStartup(unittest.TestCase):
                 self.assertGreaterEqual(truth_count, 20)
                 self.assertLess(truth_count, ring.slots)
                 truth = [ring.read_odometry(i) for i in range(truth_count)]
+                # /sim/state/chassis publishes 6-DoF sim.ChassisPose in
+                # lockstep with /sim/state (out-of-plane axes 0 on 2D sim).
+                self.assertIsNotNone(
+                    chassis_ring,
+                    "/sim/state/chassis RTMS segment was never published")
+                self.assertEqual(chassis_ring.message_bytes, CHASSIS_POSE_BYTES)
+                self.assertEqual(chassis_ring.schema_name, "sim.ChassisPose")
+                self.assertEqual(chassis_ring.writer_sequence(), truth_count)
+                chassis = [
+                    chassis_ring.read_chassis_pose(i)
+                    for i in range(truth_count)
+                ]
             finally:
                 if ring is not None:
                     ring.close()
+                if chassis_ring is not None:
+                    chassis_ring.close()
+
+            for odom_row, pose_row in zip(truth, chassis):
+                (ot_ns, ox, oy, oyaw, ovx, ovy, oomega) = odom_row
+                (pt_ns, px, py, pz, proll, ppitch, pyaw,
+                 pvx, pvy, pvz, pwx, pwy, pwz) = pose_row
+                self.assertEqual(pt_ns, ot_ns)
+                self.assertAlmostEqual(px, ox, places=9)
+                self.assertAlmostEqual(py, oy, places=9)
+                self.assertAlmostEqual(pz, 0.0, places=9)
+                self.assertAlmostEqual(proll, 0.0, places=9)
+                self.assertAlmostEqual(ppitch, 0.0, places=9)
+                self.assertAlmostEqual(pyaw, oyaw, places=9)
+                self.assertAlmostEqual(pvx, ovx, places=9)
+                self.assertAlmostEqual(pvy, ovy, places=9)
+                self.assertAlmostEqual(pvz, 0.0, places=9)
+                self.assertAlmostEqual(pwx, 0.0, places=9)
+                self.assertAlmostEqual(pwy, 0.0, places=9)
+                self.assertAlmostEqual(pwz, oomega, places=9)
 
             # Initial /sim/state sample (tick 1, before any command arrived)
             # carries the exact --start-pose with zero velocity.
@@ -1106,6 +1161,86 @@ class SimGatewayStartup(unittest.TestCase):
                 self.assertTrue(normal_voltages)
                 for volts in normal_voltages:
                     self.assertGreater(volts, 12.0)
+
+    # REQ-DEV-53, REQ-DEV-55
+    def test_physics_battery_perturbations_and_noise_apply_end_to_end(self):
+        """`--battery-voltage-offset-v`, `--battery-resistance-scale`, and
+        `[simulation.noise]` take effect in `sim_gateway --physics` UDP State.
+        """
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(
+                socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            config = Path(tmp) / "robot.toml"
+            config.write_text(
+                '[robot]\nname = "battery_noise_test"\nperiod_us = 5000\n'
+                'controller_address = "127.0.0.1"\n'
+                '[simulation.battery]\n'
+                'nominal_voltage_v = 12.6\n'
+                'internal_resistance_ohm = 0.05\n'
+                'base_current_a = 10.0\n'
+                '[simulation.noise]\n'
+                'seed = 7\n'
+                'can_status_jitter_us = 4000\n'
+                'gyro_rate_noise_radps = 0.05\n'
+                '[subsystems.test.motors.lift]\ncan_id = 1\n'
+                '[subsystems.test.sensors.imu]\ntype = "Pigeon2"\ncan_id = 2\n',
+                encoding="utf-8")
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(0.1)
+            gateway_port, _ = udp_ports()
+            # Nominal 12.6 - 1.6 = 11.0 V, R = 0.05 * 2.0 = 0.10 ohm,
+            # base = 10 A -> resting bus = 11.0 - 1.0 = 10.0 V.
+            with subprocess.Popen(
+                    [str(binary()), "--config", str(config), "--physics",
+                     "--battery-voltage-offset-v", "-1.6",
+                     "--battery-resistance-scale", "2.0",
+                     "--port", str(gateway_port),
+                     "--remote-port", str(receiver.getsockname()[1]),
+                     "--duration-s", "0.25"],
+                    env=_isolated_env(self, tmp),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True) as proc:
+                voltages = []
+                motor_ages = []
+                gyro_rates = []
+                try:
+                    for _ in range(200):
+                        try:
+                            packet = receiver.recv(4096)
+                        except socket.timeout:
+                            if proc.poll() is not None:
+                                break
+                            continue
+                        if struct.unpack_from("<H", packet, 12)[0] != 20:
+                            continue
+                        motors, sensors = struct.unpack_from(
+                            "<HH", packet, 40 + 70)
+                        self.assertEqual((motors, sensors), (1, 1))
+                        # MotorSample wire layout: 45 B; position_age_us at +29.
+                        pos_age_us, vel_age_us = struct.unpack_from(
+                            "<II", packet, 40 + 84 + 29)
+                        motor_ages.append((pos_age_us, vel_age_us))
+                        s_off = 40 + 84 + 45 * motors
+                        _, _, _, gyro_rps = struct.unpack_from(
+                            "<HBdd", packet, s_off)
+                        gyro_rates.append(gyro_rps)
+                        health_off = s_off + 27 * sensors
+                        health_valid, battery_v = struct.unpack_from(
+                            "<?d", packet, health_off)
+                        self.assertTrue(health_valid)
+                        voltages.append(battery_v)
+                    stdout, stderr = proc.communicate(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+                self.assertEqual(proc.returncode, 0, stdout + stderr)
+                self.assertGreaterEqual(len(voltages), 10)
+                for volts in voltages:
+                    self.assertAlmostEqual(volts, 10.0, places=5)
+                self.assertTrue(any(p > 0 and p == v for p, v in motor_ages),
+                                f"expected nonzero CAN age: {motor_ages[:10]}")
+                self.assertTrue(any(r != 0.0 for r in gyro_rates),
+                                f"expected nonzero gyro noise: {gyro_rates[:10]}")
 
 
 if __name__ == "__main__":

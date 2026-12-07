@@ -226,6 +226,14 @@ struct WorldState {
   double vx_mps{};
   double vy_mps{};
   double omega_radps{};
+  // 3D pose & twist (0 on 2D analytic sim; populated from 6-DoF ExternalPlant).
+  double z_m{};
+  double roll_rad{};
+  double pitch_rad{};
+  double vz_mps{};
+  double wx_radps{};
+  double wy_radps{};
+  double wz_radps{};
 };
 
 // Single deterministic integration step (rotor side). Returns the new state.
@@ -397,13 +405,91 @@ struct HardStop {
 };
 
 // Battery internal-resistance sag and automatic brownout model.
-// Default values (internal_resistance_ohm == 0, nominal_voltage_v == 12.8)
-// preserve bit-for-bit legacy resting supply behavior.
+// Default values (internal_resistance_ohm == 0, nominal_voltage_v == 12.8,
+// brownout_disables_outputs == false) preserve bit-for-bit legacy resting
+// supply behavior.
 struct BatteryModel {
   double nominal_voltage_v{12.8};
   double internal_resistance_ohm{0.0};
   double base_current_a{0.0};
   double brownout_voltage_v{kSimBrownoutVoltageV};
+  // When true, latches brownout once supply_v < brownout_voltage_v and
+  // neutralizes motors, DIO, and PWM until supply_v >=
+  // brownout_recovery_voltage_v (REQ-DEV-55).
+  bool brownout_disables_outputs{false};
+  // <= brownout_voltage_v or non-finite defaults to brownout_voltage_v + 0.75
+  // in SetBatteryModel.
+  double brownout_recovery_voltage_v{0.0};
+};
+
+// Explicit portable PRNG (SplitMix64 + Box-Muller): zero dependence on
+// std::normal_distribution, whose algorithm varies across standard libraries,
+// guaranteeing bit-identical outputs for a given seed across hosts
+// (REQ-DEV-55).
+struct SplitMix64 {
+  uint64_t state{0};
+  bool has_spare{false};
+  double spare{0.0};
+
+  static constexpr uint64_t Mix(uint64_t a, uint64_t b) {
+    uint64_t z = a ^ (b * 0x9E3779B97F4A7C15ULL + 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+  }
+
+  uint64_t NextU64() {
+    uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+  }
+
+  // Uniform integer in [0, max_inclusive].
+  uint32_t NextBoundedU32(uint32_t max_inclusive) {
+    if (max_inclusive == 0) return 0;
+    const uint64_t r = NextU64() >> 32;
+    if (max_inclusive == std::numeric_limits<uint32_t>::max()) {
+      return static_cast<uint32_t>(r);
+    }
+    return static_cast<uint32_t>(
+        (r * (static_cast<uint64_t>(max_inclusive) + 1ULL)) >> 32);
+  }
+
+  // Uniform double in (0, 1], strictly positive so log(u1) is always finite.
+  double NextUniformOpen0Closed1() {
+    constexpr double kInv2Pow53 = 1.0 / 9007199254740992.0;
+    return static_cast<double>((NextU64() >> 11) + 1ULL) * kInv2Pow53;
+  }
+
+  // Standard normal N(0, 1) via Box-Muller transform.
+  double NextNormal() {
+    if (has_spare) {
+      has_spare = false;
+      return spare;
+    }
+    constexpr double kTwoPi = 6.28318530717958647692;
+    const double u1 = NextUniformOpen0Closed1();
+    const double u2 = NextUniformOpen0Closed1();
+    const double r = std::sqrt(-2.0 * std::log(u1));
+    const double theta = kTwoPi * u2;
+    spare = r * std::sin(theta);
+    has_spare = true;
+    return r * std::cos(theta);
+  }
+};
+
+// Opt-in deterministic sensor noise and CAN status-frame jitter (REQ-DEV-55).
+// All-zero defaults preserve bit-for-bit legacy behavior.
+struct NoiseModel {
+  uint64_t seed{0};
+  uint32_t can_status_jitter_us{0};
+  double gyro_rate_noise_radps{0.0};
+  double gyro_bias_walk_radps_per_sqrt_s{0.0};
+  double encoder_position_noise_rot{0.0};
+  double encoder_velocity_noise_rps{0.0};
+
+  bool operator==(const NoiseModel&) const = default;
 };
 
 // Coupled 2D rigid-body chassis mass and wheel traction model for swerve.
@@ -522,8 +608,21 @@ class PhysicsSimBackend final : public SimBackendBase {
                 model.brownout_voltage_v >= 0.0
             ? model.brownout_voltage_v
             : 0.0;
+    battery_model_.brownout_disables_outputs = model.brownout_disables_outputs;
+    battery_model_.brownout_recovery_voltage_v =
+        std::isfinite(model.brownout_recovery_voltage_v) &&
+                model.brownout_recovery_voltage_v >
+                    battery_model_.brownout_voltage_v
+            ? model.brownout_recovery_voltage_v
+            : battery_model_.brownout_voltage_v + 0.75;
+    if (!battery_model_.brownout_disables_outputs) {
+      brownout_latched_ = false;
+      brownout_neutral_tick_ = false;
+    }
     if (!supply_voltage_override_) {
       ApplyRestingBattery();
+    } else {
+      UpdateBrownout();
     }
   }
 
@@ -531,7 +630,37 @@ class PhysicsSimBackend final : public SimBackendBase {
   // BatteryModel.
   void ClearSupplyVoltageOverride() {
     supply_voltage_override_.reset();
+    brownout_neutral_tick_ = false;
     ApplyRestingBattery();
+  }
+
+  // Opt-in deterministic sensor noise and CAN status-frame jitter (REQ-DEV-55).
+  // Survives every later Configure(). Negative or non-finite noise scales
+  // sanitize to 0.
+  void SetNoiseModel(const NoiseModel& model) {
+    const auto nonneg = [](double v) {
+      return std::isfinite(v) && v > 0.0 ? v : 0.0;
+    };
+    noise_model_.seed = model.seed;
+    noise_model_.can_status_jitter_us = model.can_status_jitter_us;
+    noise_model_.gyro_rate_noise_radps = nonneg(model.gyro_rate_noise_radps);
+    noise_model_.gyro_bias_walk_radps_per_sqrt_s =
+        nonneg(model.gyro_bias_walk_radps_per_sqrt_s);
+    noise_model_.encoder_position_noise_rot =
+        nonneg(model.encoder_position_noise_rot);
+    noise_model_.encoder_velocity_noise_rps =
+        nonneg(model.encoder_velocity_noise_rps);
+    ResetNoiseState();
+  }
+  const NoiseModel& noise_model() const { return noise_model_; }
+
+  bool GetDigitalOutput(uint16_t id) const {
+    if (OutputsNeutralizedByBrownout()) return false;
+    return SimBackendBase::GetDigitalOutput(id);
+  }
+  PwmRequest GetPwm(uint16_t id) const {
+    if (OutputsNeutralizedByBrownout()) return PwmRequest{.id = id};
+    return SimBackendBase::GetPwm(id);
   }
 
   // Coupled 2D swerve chassis mass, rotational inertia, and tire traction
@@ -614,6 +743,7 @@ class PhysicsSimBackend final : public SimBackendBase {
     frozen_.fill(false);
     held_.fill(MotorSample{});
     held_at_us_.fill(0);
+    held_sensor_.fill(SensorSample{});
     motor_connected_.fill(true);
     sensor_connected_.fill(true);
     sensor_read_at_us_.fill(0);
@@ -633,10 +763,14 @@ class PhysicsSimBackend final : public SimBackendBase {
     restoring_.fill(false);
     supply_voltage_override_.reset();
     explicit_brownout_ = false;
+    brownout_latched_ = false;
+    brownout_neutral_tick_ = false;
     ApplyRestingBattery();
     yaw_rot_ = 0.0;
     yaw_rate_rps_ = 0.0;
-    truth_ = {options_.start_x_m, options_.start_y_m, options_.start_yaw_rad};
+    truth_ = {.x_m = options_.start_x_m,
+              .y_m = options_.start_y_m,
+              .yaw_rad = options_.start_yaw_rad};
     chassis_vx_body_mps_ = 0.0;
     chassis_vy_body_mps_ = 0.0;
     chassis_omega_radps_ = 0.0;
@@ -644,6 +778,7 @@ class PhysicsSimBackend final : public SimBackendBase {
     chassis_ay_body_mps2_ = 0.0;
     gyro_zero_yaw_rad_ = truth_.yaw_rad;
     elapsed_s_ = 0.0;
+    ResetNoiseState();
     for (std::size_t i = 0; i < config.motors.size(); ++i) {
       const auto& m = config.motors[i];
       held_[i].id = m.id;
@@ -714,11 +849,13 @@ class PhysicsSimBackend final : public SimBackendBase {
       out.position_age_us = sample_age_us;
       out.velocity_age_us = sample_age_us;
       if (!motor_connected_[i]) {
+        motor_can_schedule_[i].initialized = false;
         out = HeldSample(i, state.sample_time_us);
         MarkInvalid(out);
         continue;
       }
       if (restoring_[i]) {
+        motor_can_schedule_[i].initialized = false;
         MarkInvalid(out);
         out.temperature_c = 25.0;
         out.fault_flags = 0;
@@ -726,13 +863,29 @@ class PhysicsSimBackend final : public SimBackendBase {
       }
       healthy = true;
       if (frozen_[i]) {
+        motor_can_schedule_[i].initialized = false;
         // Stale, as a Phoenix signal that stops updating, but still valid.
         out = HeldSample(i, state.sample_time_us);
         continue;
       }
+      if (noise_model_.can_status_jitter_us > 0) {
+        if (!AdvanceCanSchedule(motor_can_schedule_[i], motor_rng_[i],
+                                state.sample_time_us)) {
+          out = HeldSample(i, state.sample_time_us, sample_age_us);
+          continue;
+        }
+      }
       out.valid = true;
       out.position_rot = FramePosition(i);
       out.velocity_rps = MechVelocity(i);
+      if (noise_model_.encoder_position_noise_rot > 0.0) {
+        out.position_rot += motor_rng_[i].NextNormal() *
+                            noise_model_.encoder_position_noise_rot;
+      }
+      if (noise_model_.encoder_velocity_noise_rps > 0.0) {
+        out.velocity_rps += motor_rng_[i].NextNormal() *
+                            noise_model_.encoder_velocity_noise_rps;
+      }
       out.voltage = powered_[i] ? applied_volts_[i] : 0.0;
       out.temperature_c = 25.0;
       out.fault_flags = HardLimitFlags(i);
@@ -740,8 +893,18 @@ class PhysicsSimBackend final : public SimBackendBase {
       // and never move an axis; a motor a hard stop holds is stalled.
       out.stator_current_a = StatorCurrent(i, m);
       out.supply_current_a = SupplyCurrent(i, m);
-      held_[i] = out;
-      held_at_us_[i] = state.sample_time_us;
+      if (noise_model_.can_status_jitter_us > 0) {
+        const uint32_t can_age_us = SaturateAgeUs(
+            AgeUs(state.sample_time_us, motor_can_schedule_[i].sample_time_us),
+            sample_age_us);
+        out.position_age_us = can_age_us;
+        out.velocity_age_us = can_age_us;
+        held_[i] = out;
+        held_at_us_[i] = motor_can_schedule_[i].sample_time_us;
+      } else {
+        held_[i] = out;
+        held_at_us_[i] = state.sample_time_us;
+      }
     }
     for (std::size_t i = 0; i < config_.sensors.size(); ++i) {
       const auto& s = config_.sensors[i];
@@ -750,6 +913,7 @@ class PhysicsSimBackend final : public SimBackendBase {
       out.position_age_us = sample_age_us;
       out.velocity_age_us = sample_age_us;
       if (!sensor_connected_[i]) {
+        sensor_can_schedule_[i].initialized = false;
         // Its frames stopped: its ages grow from its last sample.
         const uint32_t age_us =
             AgeUs(state.sample_time_us, sensor_read_at_us_[i]);
@@ -758,8 +922,20 @@ class PhysicsSimBackend final : public SimBackendBase {
         MarkInvalid(out);
         continue;
       }
-      sensor_read_at_us_[i] = state.sample_time_us;
       healthy = true;
+      if (noise_model_.can_status_jitter_us > 0) {
+        if (!AdvanceCanSchedule(sensor_can_schedule_[i], sensor_rng_[i],
+                                state.sample_time_us)) {
+          out = held_sensor_[i];
+          const uint32_t can_age_us =
+              SaturateAgeUs(AgeUs(state.sample_time_us,
+                                  sensor_can_schedule_[i].sample_time_us),
+                            sample_age_us);
+          out.position_age_us = can_age_us;
+          out.velocity_age_us = can_age_us;
+          continue;
+        }
+      }
       if (s.kind == SensorKind::kPigeon2) {
         // Pigeon yaw comes from simulated chassis motion, never
         // from a motor demand directly.
@@ -773,8 +949,29 @@ class PhysicsSimBackend final : public SimBackendBase {
         // motor reading it is connected or frozen.
         out.valid = true;
         const SensorReading reading = CANcoderReading(i);
-        out.position_rot = CANcoderAbsoluteRot(reading.position_rot);
-        out.velocity_rps = reading.velocity_rps;
+        double pos = reading.position_rot;
+        double vel = reading.velocity_rps;
+        if (noise_model_.encoder_position_noise_rot > 0.0) {
+          pos += sensor_rng_[i].NextNormal() *
+                 noise_model_.encoder_position_noise_rot;
+        }
+        if (noise_model_.encoder_velocity_noise_rps > 0.0) {
+          vel += sensor_rng_[i].NextNormal() *
+                 noise_model_.encoder_velocity_noise_rps;
+        }
+        out.position_rot = CANcoderAbsoluteRot(pos);
+        out.velocity_rps = vel;
+      }
+      if (noise_model_.can_status_jitter_us > 0) {
+        const uint32_t can_age_us = SaturateAgeUs(
+            AgeUs(state.sample_time_us, sensor_can_schedule_[i].sample_time_us),
+            sample_age_us);
+        out.position_age_us = can_age_us;
+        out.velocity_age_us = can_age_us;
+        held_sensor_[i] = out;
+        sensor_read_at_us_[i] = sensor_can_schedule_[i].sample_time_us;
+      } else {
+        sensor_read_at_us_[i] = state.sample_time_us;
       }
     }
     for (std::size_t i = 0; i < config_.digital_inputs.size(); ++i) {
@@ -799,9 +996,7 @@ class PhysicsSimBackend final : public SimBackendBase {
     }
     for (std::size_t i = 0; i < config_.digital_outputs.size(); ++i) {
       const auto id = config_.digital_outputs[i].id;
-      const auto it = digital_outputs_.find(id);
-      state.digital_outputs[i] = {
-          id, true, it != digital_outputs_.end() ? it->second : false};
+      state.digital_outputs[i] = {id, true, GetDigitalOutput(id)};
     }
     for (std::size_t i = 0; i < config_.analog_inputs.size(); ++i) {
       const auto id = config_.analog_inputs[i].id;
@@ -812,8 +1007,16 @@ class PhysicsSimBackend final : public SimBackendBase {
     for (std::size_t i = 0; i < config_.encoders.size(); ++i) {
       const auto id = config_.encoders[i].id;
       const auto it = encoders_.find(id);
-      const double pos = it != encoders_.end() ? it->second.position_rot : 0.0;
-      const double vel = it != encoders_.end() ? it->second.velocity_rps : 0.0;
+      double pos = it != encoders_.end() ? it->second.position_rot : 0.0;
+      double vel = it != encoders_.end() ? it->second.velocity_rps : 0.0;
+      if (noise_model_.encoder_position_noise_rot > 0.0) {
+        pos += encoder_rng_[i].NextNormal() *
+               noise_model_.encoder_position_noise_rot;
+      }
+      if (noise_model_.encoder_velocity_noise_rps > 0.0) {
+        vel += encoder_rng_[i].NextNormal() *
+               noise_model_.encoder_velocity_noise_rps;
+      }
       state.encoders[i] = {id, true, pos, vel, 0};
     }
     for (std::size_t i = 0; i < config_.pwm_outputs.size(); ++i) {
@@ -842,6 +1045,7 @@ class PhysicsSimBackend final : public SimBackendBase {
     powered_.fill(false);
     digital_outputs_.clear();
     pwm_outputs_.clear();
+    brownout_neutral_tick_ = false;
     if (!supply_voltage_override_) {
       ApplyRestingBattery();
     }
@@ -949,6 +1153,7 @@ class PhysicsSimBackend final : public SimBackendBase {
         std::isfinite(volts) ? std::clamp(volts, 0.0, 16.0) : 0.0;
     supply_voltage_override_ = clamped;
     supply_v_ = clamped;
+    brownout_neutral_tick_ = false;
     UpdateBrownout();
   }
   double supply_voltage() const { return supply_v_; }
@@ -977,6 +1182,8 @@ class PhysicsSimBackend final : public SimBackendBase {
     motor_connected_.fill(true);
     sensor_connected_.fill(true);
     explicit_brownout_ = false;
+    brownout_latched_ = false;
+    brownout_neutral_tick_ = false;
     if (supply_voltage_override_) {
       UpdateBrownout();
     } else {
@@ -986,7 +1193,10 @@ class PhysicsSimBackend final : public SimBackendBase {
     yaw_rate_rps_ = 0.0;
     gyro_zero_yaw_rad_ = truth_.yaw_rad;
     elapsed_s_ = 0.0;
-    truth_.vx_mps = truth_.vy_mps = truth_.omega_radps = 0.0;
+    ResetNoiseState();
+    truth_.vx_mps = truth_.vy_mps = truth_.vz_mps = 0.0;
+    truth_.omega_radps = truth_.wx_radps = truth_.wy_radps = truth_.wz_radps =
+        0.0;
     chassis_vx_body_mps_ = 0.0;
     chassis_vy_body_mps_ = 0.0;
     chassis_omega_radps_ = 0.0;
@@ -1118,6 +1328,12 @@ class PhysicsSimBackend final : public SimBackendBase {
     double profile_pos_rot{};
     double profile_vel_rps{};
     bool active{};
+  };
+  struct CanFrameSchedule {
+    bool initialized{false};
+    uint64_t sample_time_us{0};
+    uint64_t nominal_next_us{0};
+    uint64_t next_arrival_us{0};
   };
   struct Module {
     std::size_t drive;
@@ -1587,8 +1803,25 @@ class PhysicsSimBackend final : public SimBackendBase {
       axes_[i] = {rotor.position_rot, rotor.velocity_rps};
     }
     if (const std::optional<PlantChassis> chassis = plant_->chassis()) {
-      truth_ = {chassis->x_m,    chassis->y_m,    chassis->yaw_rad,
-                chassis->vx_mps, chassis->vy_mps, chassis->omega_radps};
+      const bool has_3d = chassis->z_m != 0.0 || chassis->roll_rad != 0.0 ||
+                          chassis->pitch_rad != 0.0 || chassis->vz_mps != 0.0 ||
+                          chassis->wx_radps != 0.0 ||
+                          chassis->wy_radps != 0.0 || chassis->wz_radps != 0.0;
+      truth_ = {
+          .x_m = chassis->x_m,
+          .y_m = chassis->y_m,
+          .yaw_rad = chassis->yaw_rad,
+          .vx_mps = chassis->vx_mps,
+          .vy_mps = chassis->vy_mps,
+          .omega_radps = chassis->omega_radps,
+          .z_m = chassis->z_m,
+          .roll_rad = chassis->roll_rad,
+          .pitch_rad = chassis->pitch_rad,
+          .vz_mps = chassis->vz_mps,
+          .wx_radps = chassis->wx_radps,
+          .wy_radps = chassis->wy_radps,
+          .wz_radps = has_3d ? chassis->wz_radps : chassis->omega_radps,
+      };
     }
   }
 
@@ -1983,15 +2216,106 @@ class PhysicsSimBackend final : public SimBackendBase {
                            std::numeric_limits<uint32_t>::max() - 1));
   }
 
+  static uint32_t SaturateAgeUs(uint32_t a, uint32_t b) {
+    constexpr uint32_t kMaxKnownAgeUs =
+        std::numeric_limits<uint32_t>::max() - 1;
+    return b > kMaxKnownAgeUs - a ? kMaxKnownAgeUs : a + b;
+  }
+
+  uint64_t CanStatusPeriodUs() const {
+    const double hz =
+        std::isfinite(config_.status_hz) && config_.status_hz > 0.0
+            ? config_.status_hz
+            : 200.0;
+    return std::max<uint64_t>(1ULL,
+                              static_cast<uint64_t>(std::llround(1e6 / hz)));
+  }
+
+  void ResetNoiseState() {
+    gyro_rng_ = SplitMix64{SplitMix64::Mix(noise_model_.seed, 0x100000001ULL)};
+    gyro_bias_radps_ = 0.0;
+    gyro_bias_integrated_rad_ = 0.0;
+    gyro_rate_noise_sample_radps_ = 0.0;
+    gyro_noise_integrated_rad_ = 0.0;
+    motor_can_schedule_.fill(CanFrameSchedule{});
+    sensor_can_schedule_.fill(CanFrameSchedule{});
+    for (std::size_t i = 0; i < config_.motors.size() && i < kMaxMotors; ++i) {
+      motor_rng_[i] = SplitMix64{SplitMix64::Mix(
+          noise_model_.seed, 0x200000000ULL | config_.motors[i].id)};
+    }
+    for (std::size_t i = 0; i < config_.sensors.size() && i < kMaxSensors;
+         ++i) {
+      sensor_rng_[i] = SplitMix64{SplitMix64::Mix(
+          noise_model_.seed, 0x300000000ULL | config_.sensors[i].id)};
+    }
+    for (std::size_t i = 0; i < config_.encoders.size() && i < kMaxEncoders;
+         ++i) {
+      encoder_rng_[i] = SplitMix64{SplitMix64::Mix(
+          noise_model_.seed, 0x400000000ULL | config_.encoders[i].id)};
+    }
+  }
+
+  // Deterministic per-device asynchronous CAN status-frame arrival schedule
+  // (REQ-DEV-55). Returns true when a fresh frame arrived by `now_us`, updating
+  // `sched.sample_time_us` to that frame's arrival timestamp; returns false
+  // when the previous frame is still held.
+  bool AdvanceCanSchedule(CanFrameSchedule& sched, SplitMix64& rng,
+                          uint64_t now_us) const {
+    const uint64_t period_us = CanStatusPeriodUs();
+    if (!sched.initialized) {
+      sched.initialized = true;
+      sched.sample_time_us = now_us;
+      const uint32_t phase_span = static_cast<uint32_t>(
+          std::min<uint64_t>(period_us > 0 ? period_us - 1 : 0,
+                             std::numeric_limits<uint32_t>::max()));
+      const uint64_t phase_us = 1ULL + rng.NextBoundedU32(phase_span);
+      const uint64_t jitter_us =
+          rng.NextBoundedU32(noise_model_.can_status_jitter_us);
+      sched.nominal_next_us = now_us + phase_us;
+      sched.next_arrival_us = sched.nominal_next_us + jitter_us;
+      return true;
+    }
+    if (now_us < sched.next_arrival_us) return false;
+    uint64_t last_arrival_us = sched.next_arrival_us;
+    if (now_us > sched.nominal_next_us &&
+        (now_us - sched.nominal_next_us) / period_us > 16) {
+      const uint64_t skip = (now_us - sched.nominal_next_us) / period_us - 1;
+      sched.nominal_next_us += skip * period_us;
+      const uint64_t jitter_us =
+          rng.NextBoundedU32(noise_model_.can_status_jitter_us);
+      sched.next_arrival_us =
+          std::max(last_arrival_us + 1, sched.nominal_next_us + jitter_us);
+    }
+    for (int step = 0; step < 32 && sched.next_arrival_us <= now_us; ++step) {
+      last_arrival_us = sched.next_arrival_us;
+      sched.nominal_next_us += period_us;
+      const uint64_t jitter_us =
+          rng.NextBoundedU32(noise_model_.can_status_jitter_us);
+      sched.next_arrival_us =
+          std::max(last_arrival_us + 1, sched.nominal_next_us + jitter_us);
+    }
+    if (sched.next_arrival_us <= now_us) {
+      last_arrival_us = now_us;
+      sched.nominal_next_us = now_us + period_us;
+      sched.next_arrival_us =
+          sched.nominal_next_us +
+          rng.NextBoundedU32(noise_model_.can_status_jitter_us);
+    }
+    sched.sample_time_us = last_arrival_us;
+    return true;
+  }
+
   // Motor i's last connected sample as PhoenixBackend reads a device whose
   // frames stopped then: its ages grow from it, its FaultField's limit and
   // limiter bits clear and its effort fields (voltage, stator current, supply
   // current) zero at DiagnosticMaxAgeUs(config_.status_hz) (its fault bits
   // stay; none is modelled here), and its temperature reads 0 at
   // kTemperatureMaxAgeUs.
-  MotorSample HeldSample(std::size_t i, uint64_t now_us) const {
+  MotorSample HeldSample(std::size_t i, uint64_t now_us,
+                         uint32_t extra_age_us = 0) const {
     MotorSample out = held_[i];
-    const uint32_t age_us = AgeUs(now_us, held_at_us_[i]);
+    const uint32_t age_us =
+        SaturateAgeUs(AgeUs(now_us, held_at_us_[i]), extra_age_us);
     out.position_age_us = age_us;
     out.velocity_age_us = age_us;
     if (age_us >= DiagnosticMaxAgeUs(config_.status_hz)) {
@@ -2055,10 +2379,29 @@ class PhysicsSimBackend final : public SimBackendBase {
   }
   // The one brownout rule, whatever set the supply: the battery model's
   // sag, a SetSupplyVoltage override (the supply_voltage fault) or
-  // SetPowerHealth.
+  // SetPowerHealth. When brownout_disables_outputs is true, latches brownout
+  // below brownout_voltage_v until supply recovers to >=
+  // brownout_recovery_voltage_v (REQ-DEV-55).
   void UpdateBrownout() {
-    brownout_ = SimBrownout(explicit_brownout_, supply_v_,
-                            battery_model_.brownout_voltage_v);
+    if (!battery_model_.brownout_disables_outputs) {
+      brownout_latched_ = false;
+      brownout_neutral_tick_ = false;
+      brownout_ = SimBrownout(explicit_brownout_, supply_v_,
+                              battery_model_.brownout_voltage_v);
+      return;
+    }
+    if (explicit_brownout_ || supply_v_ < battery_model_.brownout_voltage_v) {
+      brownout_latched_ = true;
+    } else if (brownout_latched_ &&
+               supply_v_ >= battery_model_.brownout_recovery_voltage_v) {
+      brownout_latched_ = false;
+    }
+    brownout_ = brownout_latched_;
+  }
+
+  bool OutputsNeutralizedByBrownout() const {
+    return battery_model_.brownout_disables_outputs &&
+           (brownout_latched_ || brownout_neutral_tick_);
   }
 
   bool DynamicChassisActive() const {
@@ -2684,12 +3027,19 @@ class PhysicsSimBackend final : public SimBackendBase {
     // Solve battery sag & auto-brownout when no explicit supply override is
     // active. Bisection on [0, V_oc] converges deterministically in 28 steps
     // with zero oscillation even when equivalent load resistance < R_int.
+    const bool brownout_gate_before =
+        battery_model_.brownout_disables_outputs && brownout_latched_;
+    brownout_neutral_tick_ = false;
     std::array<double, kMaxMotors> raw_volts{};
     if (!supply_voltage_override_) {
       const double v_oc = battery_model_.nominal_voltage_v;
       const double r_int = battery_model_.internal_resistance_ohm;
       const double base_a = battery_model_.base_current_a;
-      if (r_int > 0.0) {
+      if (brownout_gate_before) {
+        // Outputs are disabled while latched browned-out, so only base load
+        // draws from the battery.
+        supply_v_ = std::clamp(v_oc - r_int * base_a, 0.0, 16.0);
+      } else if (r_int > 0.0) {
         std::array<bool, kMaxMotors> tmp_powered{};
         std::array<double, kMaxMotors> tmp_raw{};
         std::array<double, kMaxMotors> tmp_applied{};
@@ -2724,8 +3074,17 @@ class PhysicsSimBackend final : public SimBackendBase {
       }
       UpdateBrownout();
     }
-    ResolveCommandsAtSupply(supply_v_, profile_accel, profiled, powered_,
-                            raw_volts, applied_volts_);
+    if (battery_model_.brownout_disables_outputs &&
+        (brownout_gate_before || brownout_latched_)) {
+      brownout_neutral_tick_ = true;
+      powered_.fill(false);
+      raw_volts.fill(0.0);
+      applied_volts_.fill(0.0);
+      profiles_.fill(Profile{});
+    } else {
+      ResolveCommandsAtSupply(supply_v_, profile_accel, profiled, powered_,
+                              raw_volts, applied_volts_);
+    }
 
     std::array<bool, kMaxMotors> stepped{};
     bool plant_chassis = false;
@@ -2787,10 +3146,30 @@ class PhysicsSimBackend final : public SimBackendBase {
     if (gyro_override_) {
       yaw_rot_ += yaw_rate_rps_ * dt_s;
     } else {
+      if (dt_s > 0.0 && noise_model_.gyro_bias_walk_radps_per_sqrt_s > 0.0) {
+        const double prev_bias = gyro_bias_radps_;
+        gyro_bias_radps_ += gyro_rng_.NextNormal() *
+                            noise_model_.gyro_bias_walk_radps_per_sqrt_s *
+                            std::sqrt(dt_s);
+        gyro_bias_integrated_rad_ +=
+            0.5 * (prev_bias + gyro_bias_radps_) * dt_s;
+      }
+      if (noise_model_.gyro_rate_noise_radps > 0.0) {
+        gyro_rate_noise_sample_radps_ =
+            gyro_rng_.NextNormal() * noise_model_.gyro_rate_noise_radps;
+        if (dt_s > 0.0) {
+          gyro_noise_integrated_rad_ += gyro_rate_noise_sample_radps_ * dt_s;
+        }
+      } else {
+        gyro_rate_noise_sample_radps_ = 0.0;
+      }
       yaw_rot_ = (truth_.yaw_rad - gyro_zero_yaw_rad_ +
-                  options_.gyro_drift_radps * elapsed_s_) /
+                  options_.gyro_drift_radps * elapsed_s_ +
+                  gyro_bias_integrated_rad_ + gyro_noise_integrated_rad_) /
                  kTau;
-      yaw_rate_rps_ = (truth_.omega_radps + options_.gyro_drift_radps) / kTau;
+      yaw_rate_rps_ = (truth_.omega_radps + options_.gyro_drift_radps +
+                       gyro_bias_radps_ + gyro_rate_noise_sample_radps_) /
+                      kTau;
     }
   }
 
@@ -3112,6 +3491,13 @@ class PhysicsSimBackend final : public SimBackendBase {
     truth_.vx_mps = c_end * vx - s_end * vy;
     truth_.vy_mps = s_end * vx + c_end * vy;
     truth_.omega_radps = omega;
+    truth_.z_m = 0.0;
+    truth_.roll_rad = 0.0;
+    truth_.pitch_rad = 0.0;
+    truth_.vz_mps = 0.0;
+    truth_.wx_radps = 0.0;
+    truth_.wy_radps = 0.0;
+    truth_.wz_radps = omega;
 
     // Update final applied_volts_ on each dynamic drive motor for consistent
     // voltage/current reporting.
@@ -3198,6 +3584,13 @@ class PhysicsSimBackend final : public SimBackendBase {
     truth_.vy_mps =
         std::sin(truth_.yaw_rad) * vx + std::cos(truth_.yaw_rad) * vy;
     truth_.omega_radps = omega;
+    truth_.z_m = 0.0;
+    truth_.roll_rad = 0.0;
+    truth_.pitch_rad = 0.0;
+    truth_.vz_mps = 0.0;
+    truth_.wx_radps = 0.0;
+    truth_.wy_radps = 0.0;
+    truth_.wz_radps = omega;
   }
 
   Config config_;
@@ -3262,6 +3655,20 @@ class PhysicsSimBackend final : public SimBackendBase {
   BatteryModel battery_model_{};
   std::optional<double> supply_voltage_override_;
   bool explicit_brownout_{false};
+  bool brownout_latched_{false};
+  bool brownout_neutral_tick_{false};
+  NoiseModel noise_model_{};
+  SplitMix64 gyro_rng_{};
+  double gyro_bias_radps_{0.0};
+  double gyro_bias_integrated_rad_{0.0};
+  double gyro_rate_noise_sample_radps_{0.0};
+  double gyro_noise_integrated_rad_{0.0};
+  std::array<SplitMix64, kMaxMotors> motor_rng_{};
+  std::array<SplitMix64, kMaxSensors> sensor_rng_{};
+  std::array<SplitMix64, kMaxEncoders> encoder_rng_{};
+  std::array<CanFrameSchedule, kMaxMotors> motor_can_schedule_{};
+  std::array<CanFrameSchedule, kMaxSensors> sensor_can_schedule_{};
+  std::array<SensorSample, kMaxSensors> held_sensor_{};
   ChassisDynamics chassis_dynamics_{};
   double chassis_vx_body_mps_{0.0};
   double chassis_vy_body_mps_{0.0};

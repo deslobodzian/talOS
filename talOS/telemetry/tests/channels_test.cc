@@ -803,5 +803,139 @@ TEST(TelemetryChannels, EmptyOrMalformedTopicAndFieldNamesAreRefused) {
   }
 }
 
+// REQ-DEV-53, REQ-DEV-54: /sim/state/chassis, /sim/state/vision, and
+// /sim/state/wheels flatten with pinned channel names, display units, byte
+// offsets, and values read back through ReadChannel.
+TEST(TelemetryChannels, SimChassisVisionAndWheelsFlattenWithPinnedOffsets) {
+  using reflection::BaseType;
+
+  // 1. sim::ChassisPose on /sim/state/chassis (13 channels, 104 B).
+  {
+    const schema::Identity identity = schema::Of<sim::ChassisPose>();
+    const std::vector<Channel> channels =
+        FlattenTopic(sim::topics::kChassis, identity.name, identity.bfbs);
+    const struct {
+      const char* name;
+      const char* unit;
+      std::size_t offset;
+      BaseType base;
+      double expected;
+    } kExpected[] = {
+        {"sim/state/chassis/sample_time_ns", "ns", 0, BaseType::ULong, 777.0},
+        {"sim/state/chassis/x_m", "m", 8, BaseType::Double, 1.5},
+        {"sim/state/chassis/y_m", "m", 16, BaseType::Double, -2.25},
+        {"sim/state/chassis/z_m", "m", 24, BaseType::Double, 0.15},
+        {"sim/state/chassis/roll_rad", "rad", 32, BaseType::Double, 0.05},
+        {"sim/state/chassis/pitch_rad", "rad", 40, BaseType::Double, -0.08},
+        {"sim/state/chassis/yaw_rad", "rad", 48, BaseType::Double, 1.2},
+        {"sim/state/chassis/vx_mps", "m/s", 56, BaseType::Double, 2.0},
+        {"sim/state/chassis/vy_mps", "m/s", 64, BaseType::Double, -0.5},
+        {"sim/state/chassis/vz_mps", "m/s", 72, BaseType::Double, 0.25},
+        {"sim/state/chassis/wx_radps", "rad/s", 80, BaseType::Double, 0.1},
+        {"sim/state/chassis/wy_radps", "rad/s", 88, BaseType::Double, -0.2},
+        {"sim/state/chassis/wz_radps", "rad/s", 96, BaseType::Double, 0.6},
+    };
+    ASSERT_EQ(channels.size(), std::size(kExpected));
+    const sim::ChassisPose msg{777, 1.5,  -2.25, 0.15, 0.05, -0.08, 1.2,
+                               2.0, -0.5, 0.25,  0.1,  -0.2, 0.6};
+    const std::span<const std::byte> bytes = std::as_bytes(std::span{&msg, 1});
+    for (std::size_t i = 0; i < channels.size(); ++i) {
+      SCOPED_TRACE(kExpected[i].name);
+      EXPECT_EQ(channels[i].name, kExpected[i].name);
+      EXPECT_EQ(channels[i].unit, kExpected[i].unit);
+      EXPECT_EQ(channels[i].offset, kExpected[i].offset);
+      EXPECT_EQ(channels[i].base, kExpected[i].base);
+      std::uint64_t raw = 0;
+      ASSERT_TRUE(ReadChannel(channels[i], bytes, raw));
+      if (kExpected[i].base == BaseType::ULong) {
+        EXPECT_EQ(raw, 777u);
+      } else {
+        EXPECT_DOUBLE_EQ(DoubleFromRaw(raw), kExpected[i].expected);
+      }
+    }
+  }
+
+  // 2. sim::VisionVisibility on /sim/state/vision (19 channels, 112 B).
+  {
+    const schema::Identity identity = schema::Of<sim::VisionVisibility>();
+    const std::vector<Channel> channels =
+        FlattenTopic(sim::topics::kVision, identity.name, identity.bfbs);
+    ASSERT_EQ(channels.size(), 19u);
+    sim::VisionVisibility msg{};
+    msg.mutate_sample_time_ns(999);
+    msg.mutate_camera_count(2);
+    msg.mutate_tag_count(16);
+    msg.mutable_camera_id()->Mutate(0, 10);
+    msg.mutable_camera_id()->Mutate(1, 20);
+    msg.mutable_visible_tag_mask()->Mutate(0, 0xA5ULL);
+    msg.mutable_visible_tag_mask()->Mutate(7, 0xFF00ULL);
+    const std::span<const std::byte> bytes = std::as_bytes(std::span{&msg, 1});
+    EXPECT_EQ(channels[0].name, "sim/state/vision/sample_time_ns");
+    EXPECT_EQ(channels[0].unit, "ns");
+    EXPECT_EQ(channels[0].offset, 0u);
+    EXPECT_EQ(channels[1].name, "sim/state/vision/camera_count");
+    EXPECT_EQ(channels[1].offset, 8u);
+    EXPECT_EQ(channels[2].name, "sim/state/vision/tag_count");
+    EXPECT_EQ(channels[2].offset, 12u);
+    EXPECT_EQ(channels[3].name, "sim/state/vision/camera_id/0");
+    EXPECT_EQ(channels[3].offset, 16u);
+    EXPECT_EQ(channels[11].name, "sim/state/vision/visible_tag_mask/0");
+    EXPECT_EQ(channels[11].offset, 48u);
+    EXPECT_EQ(channels[18].name, "sim/state/vision/visible_tag_mask/7");
+    EXPECT_EQ(channels[18].offset, 104u);
+    std::uint64_t raw = 0;
+    ASSERT_TRUE(ReadChannel(channels[0], bytes, raw));
+    EXPECT_EQ(raw, 999u);
+    ASSERT_TRUE(ReadChannel(channels[3], bytes, raw));
+    EXPECT_EQ(raw, 10u);
+    ASSERT_TRUE(ReadChannel(channels[11], bytes, raw));
+    EXPECT_EQ(raw, 0xA5u);
+    ASSERT_TRUE(ReadChannel(channels[18], bytes, raw));
+    EXPECT_EQ(raw, 0xFF00u);
+  }
+
+  // 3. sim::WheelContacts on /sim/state/wheels (34 channels, 144 B).
+  {
+    const schema::Identity identity = schema::Of<sim::WheelContacts>();
+    const std::vector<Channel> channels =
+        FlattenTopic(sim::topics::kWheels, identity.name, identity.bfbs);
+    ASSERT_EQ(channels.size(), 34u);
+    sim::WheelContacts msg{};
+    msg.mutate_sample_time_ns(12345);
+    msg.mutate_wheel_count(4);
+    msg.mutable_steer_rad()->Mutate(0, 0.5f);
+    msg.mutable_wheel_speed_rps()->Mutate(1, 12.25f);
+    msg.mutable_normal_force_n()->Mutate(2, 135.5f);
+    msg.mutable_slip_mps()->Mutate(3, 0.75f);
+    const std::span<const std::byte> bytes = std::as_bytes(std::span{&msg, 1});
+    EXPECT_EQ(channels[0].name, "sim/state/wheels/sample_time_ns");
+    EXPECT_EQ(channels[0].unit, "ns");
+    EXPECT_EQ(channels[0].offset, 0u);
+    EXPECT_EQ(channels[1].name, "sim/state/wheels/wheel_count");
+    EXPECT_EQ(channels[1].offset, 8u);
+    EXPECT_EQ(channels[2].name, "sim/state/wheels/steer_rad/0");
+    EXPECT_EQ(channels[2].unit, "rad");
+    EXPECT_EQ(channels[2].offset, 12u);
+    EXPECT_EQ(channels[10].name, "sim/state/wheels/wheel_speed_rps/0");
+    EXPECT_EQ(channels[10].unit, "rot/s");
+    EXPECT_EQ(channels[10].offset, 44u);
+    EXPECT_EQ(channels[18].name, "sim/state/wheels/normal_force_n/0");
+    EXPECT_EQ(channels[18].unit, "N");
+    EXPECT_EQ(channels[18].offset, 76u);
+    EXPECT_EQ(channels[26].name, "sim/state/wheels/slip_mps/0");
+    EXPECT_EQ(channels[26].unit, "m/s");
+    EXPECT_EQ(channels[26].offset, 108u);
+    std::uint64_t raw = 0;
+    ASSERT_TRUE(ReadChannel(channels[2], bytes, raw));
+    EXPECT_DOUBLE_EQ(DoubleFromRaw(raw), 0.5);
+    ASSERT_TRUE(ReadChannel(channels[11], bytes, raw));
+    EXPECT_DOUBLE_EQ(DoubleFromRaw(raw), 12.25);
+    ASSERT_TRUE(ReadChannel(channels[20], bytes, raw));
+    EXPECT_DOUBLE_EQ(DoubleFromRaw(raw), 135.5);
+    ASSERT_TRUE(ReadChannel(channels[29], bytes, raw));
+    EXPECT_DOUBLE_EQ(DoubleFromRaw(raw), 0.75);
+  }
+}
+
 }  // namespace
 }  // namespace talos::telemetry

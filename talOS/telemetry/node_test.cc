@@ -2942,5 +2942,184 @@ TEST(TelemetryTest, FlattenTopicTagsAlertsOnSlashlessStatusTopic) {
   }
 }
 
+class ChassisPoseNode {
+ public:
+  explicit ChassisPoseNode(talos::Node& node)
+      : pose_{node.publish<::sim::ChassisPose>(::sim::topics::kChassis)} {}
+
+  talos::Publisher<::sim::ChassisPose> pose_;
+};
+
+// REQ-DEV-56: Telemetry extracts full 6-DoF chassis pose from top-level
+// (x_m, y_m, z_m, roll_rad, pitch_rad, yaw_rad) fields on `/sim/state/chassis`,
+// guards finiteness across all 6 axes, and performs zero heap allocations in
+// update().
+TEST(TelemetryTest, SixDofChassisPoseExtractsAllAxesGuardsFinitenessNoAlloc) {
+  const std::string kConfig = R"(
+[robot]
+period_us = 10000
+
+[studio]
+topic = "/talos/telemetry"
+pose_topic = "/sim/state/chassis"
+
+[subsystems.sim_node]
+node = "//sim_node:node"
+
+[subsystems.telemetry]
+node = "//talOS/telemetry:node"
+)";
+
+  Sim sim = Sim::FromToml(kConfig);
+  auto& pub = sim.add<ChassisPoseNode>("sim_node");
+  auto& telemetry = sim.add<Telemetry>("telemetry");
+
+  const ::sim::ChassisPose sample{100'000, 4.25, 2.5,  0.18, 0.09, -0.12, 1.35,
+                                  1.1,     -0.2, 0.05, 0.3,  -0.4, 0.7};
+  pub.pose_.send(sample);
+  sim.step(20ms);
+
+  const auto frame = LatestFrame(sim, "/talos/telemetry");
+  ASSERT_NE(frame, nullptr);
+  ASSERT_NE(frame->chassis(), nullptr);
+  EXPECT_DOUBLE_EQ(frame->chassis()->x(), 4.25);
+  EXPECT_DOUBLE_EQ(frame->chassis()->y(), 2.5);
+  EXPECT_DOUBLE_EQ(frame->chassis()->z(), 0.18);
+  EXPECT_DOUBLE_EQ(frame->chassis()->roll(), 0.09);
+  EXPECT_DOUBLE_EQ(frame->chassis()->pitch(), -0.12);
+  EXPECT_DOUBLE_EQ(frame->chassis()->yaw(), 1.35);
+  EXPECT_DOUBLE_EQ(DecodeChannels(telemetry, frame).at("pose/valid"), 1.0);
+
+  // Non-finite z_m, roll_rad, or pitch_rad invalidates pose/valid and zeroes
+  // every axis of Frame.chassis.
+  for (int axis = 0; axis < 3; ++axis) {
+    SCOPED_TRACE(axis);
+    ::sim::ChassisPose bad{
+        200'000,
+        4.25,
+        2.5,
+        axis == 0 ? std::numeric_limits<double>::quiet_NaN() : 0.18,
+        axis == 1 ? std::numeric_limits<double>::infinity() : 0.09,
+        axis == 2 ? -std::numeric_limits<double>::infinity() : -0.12,
+        1.35,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0};
+    pub.pose_.send(bad);
+    sim.step(20ms);
+    const auto bad_frame = LatestFrame(sim, "/talos/telemetry");
+    ASSERT_NE(bad_frame, nullptr);
+    ASSERT_NE(bad_frame->chassis(), nullptr);
+    EXPECT_DOUBLE_EQ(DecodeChannels(telemetry, bad_frame).at("pose/valid"),
+                     0.0);
+    EXPECT_DOUBLE_EQ(bad_frame->chassis()->x(), 0.0);
+    EXPECT_DOUBLE_EQ(bad_frame->chassis()->y(), 0.0);
+    EXPECT_DOUBLE_EQ(bad_frame->chassis()->z(), 0.0);
+    EXPECT_DOUBLE_EQ(bad_frame->chassis()->roll(), 0.0);
+    EXPECT_DOUBLE_EQ(bad_frame->chassis()->pitch(), 0.0);
+    EXPECT_DOUBLE_EQ(bad_frame->chassis()->yaw(), 0.0);
+  }
+
+  // Zero allocation in steady-state update() with 6-DoF pose extraction.
+  if (talos::testing::AllocationProbe::Unsupported().empty()) {
+    pub.pose_.send(sample);
+    sim.step(1050ms);  // warm through sequence 100 dictionary resend
+    talos::testing::AllocationProbe probe;
+    probe.start();
+    for (int i = 0; i < 20; ++i) {
+      pub.pose_.send(sample);
+      sim.step(10ms);
+    }
+    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+  }
+}
+
+std::string CraftHybridPoseSchema(reflection::BaseType z_type,
+                                  std::uint16_t z_offset,
+                                  std::int32_t est_bytes) {
+  flatbuffers::FlatBufferBuilder fbb;
+  auto make_field = [&](const char* name, reflection::BaseType base,
+                        std::int32_t obj_index, std::uint16_t id,
+                        std::uint16_t offset) {
+    const auto type = reflection::CreateType(
+        fbb, base, reflection::BaseType::None, obj_index, 0, 1, 1);
+    return reflection::CreateFieldDirect(fbb, name, type, id, offset);
+  };
+  std::vector<flatbuffers::Offset<reflection::Field>> pose_fields{
+      make_field("x_m", reflection::BaseType::Double, -1, 0, 0),
+      make_field("y_m", reflection::BaseType::Double, -1, 1, 8),
+      make_field("yaw_rad", reflection::BaseType::Double, -1, 2, 16),
+  };
+  const auto pose_obj = reflection::CreateObjectDirect(
+      fbb, "geometry.Pose2d", &pose_fields, true, 8, 24);
+  std::vector<flatbuffers::Offset<reflection::Field>> est_fields{
+      make_field("pose", reflection::BaseType::Obj, 0, 0, 0),
+      make_field("z_m", z_type, -1, 1, z_offset),
+  };
+  const auto est_obj = reflection::CreateObjectDirect(
+      fbb, "pose_test.Hybrid", &est_fields, true, 8, est_bytes);
+  std::vector<flatbuffers::Offset<reflection::Object>> objects{pose_obj,
+                                                               est_obj};
+  std::vector<flatbuffers::Offset<reflection::Enum>> enums;
+  reflection::FinishSchemaBuffer(
+      fbb, reflection::CreateSchemaDirect(fbb, &objects, &enums));
+  return std::string{reinterpret_cast<const char*>(fbb.GetBufferPointer()),
+                     fbb.GetSize()};
+}
+
+template <reflection::BaseType ZType, std::uint16_t ZOffset>
+class HybridPoseNode {
+ public:
+  explicit HybridPoseNode(talos::Node& node)
+      : bfbs_{CraftHybridPoseSchema(ZType, ZOffset, 32)} {
+    talos::detail::NodeAccess::add_publisher(
+        node, "/crafted/state", 32, 8,
+        talos::schema::Identity{"pose_test.Hybrid", 4242, bfbs_});
+  }
+
+ private:
+  std::string bfbs_;
+};
+
+// REQ-DEV-56: SetupPoseExtraction accepts optional 3D double fields (z_m,
+// roll_rad, pitch_rad) alongside a nested geometry.Pose2d, defaults absent 3D
+// axes to 0, and fails closed when an optional 3D field has the wrong type or
+// exceeds message_bytes.
+TEST(TelemetryTest, SixDofOptionalFieldsValidateTypeAndBounds) {
+  const std::string kConfig = R"(
+[robot]
+period_us = 10000
+[studio]
+topic = "/talos/telemetry"
+pose_topic = "/crafted/state"
+[subsystems.crafted]
+node = "//crafted:node"
+[subsystems.telemetry]
+node = "//talOS/telemetry:node"
+)";
+
+  // Wrong type (float instead of double) for z_m is refused.
+  {
+    Sim sim = Sim::FromToml(kConfig);
+    sim.add<HybridPoseNode<reflection::BaseType::Float, 24>>("crafted");
+    EXPECT_THROW(sim.add<Telemetry>("telemetry"), std::invalid_argument);
+  }
+  // Out-of-bounds offset for z_m is refused.
+  {
+    Sim sim = Sim::FromToml(kConfig);
+    sim.add<HybridPoseNode<reflection::BaseType::Double, 28>>("crafted");
+    EXPECT_THROW(sim.add<Telemetry>("telemetry"), std::invalid_argument);
+  }
+  // Valid hybrid schema (Pose2d + z_m, without roll_rad/pitch_rad) constructs.
+  {
+    Sim sim = Sim::FromToml(kConfig);
+    sim.add<HybridPoseNode<reflection::BaseType::Double, 24>>("crafted");
+    EXPECT_NO_THROW(sim.add<Telemetry>("telemetry"));
+  }
+}
+
 }  // namespace
 }  // namespace talos::telemetry

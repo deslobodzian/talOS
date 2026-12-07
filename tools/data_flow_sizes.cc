@@ -152,6 +152,12 @@ int main() {
   Print("game_pieces.ring_bytes",
         rtms_slot_stride(sizeof(sim::GamePieces), alignof(sim::GamePieces)) *
             talos::hardware::sim::kPiecesSlots);
+  PrintMessage<sim::ChassisPose>("chassis_pose.bytes",
+                                 "chassis_pose.slot_bytes");
+  PrintMessage<sim::VisionVisibility>("vision_visibility.bytes",
+                                      "vision_visibility.slot_bytes");
+  PrintMessage<sim::WheelContacts>("wheel_contacts.bytes",
+                                   "wheel_contacts.slot_bytes");
   const std::size_t telemetry_slot =
       rtms_slot_stride(tw::slot_bytes, kByteTopicAlignment);
   Print("telemetry.slot_stride_bytes", telemetry_slot);

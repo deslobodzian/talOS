@@ -65,19 +65,25 @@ cc_library(
 )
 
 # Simulation ground truth (reserved owner `sim`), written only by a simulator,
-# never on a robot: the simulated robot's true field pose and field-frame
-# velocity as geometry.OdometrySample on /sim/state (a physics-backed
-# simulator), the match a field's game rules referee as sim.MatchState
-# (sim.fbs) on /sim/state/match, and where the field's game pieces are as
-# sim.GamePieces on /sim/telemetry/pieces (the MuJoCo gateway's, for Studio).
+# never on a robot: the simulated robot's true 2D field pose and field-frame
+# velocity as geometry.OdometrySample on /sim/state and 6-DoF pose/twist as
+# sim.ChassisPose on /sim/state/chassis (a physics-backed simulator), the match
+# a field's game rules referee as sim.MatchState (sim.fbs) on /sim/state/match,
+# per-camera tag visibility as sim.VisionVisibility on /sim/state/vision,
+# per-wheel contact telemetry as sim.WheelContacts on /sim/state/wheels, and
+# where the field's game pieces are as sim.GamePieces on /sim/telemetry/pieces
+# (the MuJoCo gateway's, for Studio).
 talos_messages(
     name = "sim_messages",
     srcs = ["sim.fbs"],
     include_prefix = "sim",
     topics = {
+        "chassis": "/sim/state/chassis",
         "match_state": "/sim/state/match",
         "pieces": "/sim/telemetry/pieces",
         "state": "/sim/state",
+        "vision": "/sim/state/vision",
+        "wheels": "/sim/state/wheels",
     },
     visibility = ["//visibility:public"],
     deps = ["//talOS/msgs:geometry"],

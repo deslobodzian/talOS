@@ -2599,10 +2599,10 @@ max_rot = 1.5
   }
 }
 
-// REQ-CONTRACT-17, REQ-DEV-10: [simulation.battery] defaults to unset when
-// omitted, applies default battery parameters when present, stays off the
-// hardware wire (ConfigurationId unchanged), and rejects invalid shapes, keys,
-// types, and voltage/resistance/current bounds.
+// REQ-CONTRACT-17, REQ-DEV-10, REQ-DEV-55: [simulation.battery] defaults to
+// unset when omitted, applies default battery parameters when present, stays
+// off the hardware wire (ConfigurationId unchanged), and rejects invalid
+// shapes, keys, types, and voltage/resistance/current/hysteresis bounds.
 TEST(ConfigTest, SimulationBatteryParsesDefaultsStaysOffWireAndValidates) {
   const auto plain = Parse("");
   EXPECT_EQ(plain.simulation.battery, std::nullopt);
@@ -2610,7 +2610,7 @@ TEST(ConfigTest, SimulationBatteryParsesDefaultsStaysOffWireAndValidates) {
   const auto empty_table = Parse("[simulation.battery]\n");
   ASSERT_TRUE(empty_table.simulation.battery.has_value());
   EXPECT_EQ(*empty_table.simulation.battery,
-            (SimulationBatteryConfig{12.8, 0.0, 0.0, 6.75}));
+            (SimulationBatteryConfig{12.8, 0.0, 0.0, 6.75, false, 7.5}));
   EXPECT_EQ(hardware::ConfigurationId(empty_table.hardware),
             hardware::ConfigurationId(plain.hardware));
 
@@ -2623,7 +2623,7 @@ brownout_voltage_v = 6.5
 )");
   ASSERT_TRUE(custom.simulation.battery.has_value());
   EXPECT_EQ(*custom.simulation.battery,
-            (SimulationBatteryConfig{12.6, 0.018, 2.5, 6.5}));
+            (SimulationBatteryConfig{12.6, 0.018, 2.5, 6.5, false, 7.25}));
   EXPECT_EQ(hardware::ConfigurationId(custom.hardware),
             hardware::ConfigurationId(plain.hardware));
 
@@ -2638,7 +2638,21 @@ brownout_voltage_v = 0.0
 )");
   ASSERT_TRUE(bounds.simulation.battery.has_value());
   EXPECT_EQ(*bounds.simulation.battery,
-            (SimulationBatteryConfig{16.0, 0.0, 0.0, 0.0}));
+            (SimulationBatteryConfig{16.0, 0.0, 0.0, 0.0, false, 0.75}));
+
+  // Opt-in brownout_disables_outputs and explicit brownout_recovery_voltage_v
+  // stay off the hardware wire.
+  const auto hysteresis = Parse(R"(
+[simulation.battery]
+brownout_voltage_v = 6.5
+brownout_disables_outputs = true
+brownout_recovery_voltage_v = 7.8
+)");
+  ASSERT_TRUE(hysteresis.simulation.battery.has_value());
+  EXPECT_EQ(*hysteresis.simulation.battery,
+            (SimulationBatteryConfig{12.8, 0.0, 0.0, 6.5, true, 7.8}));
+  EXPECT_EQ(hardware::ConfigurationId(hysteresis.hardware),
+            hardware::ConfigurationId(plain.hardware));
 
   for (const std::string_view bad : {
            "[simulation]\nbattery = 1\n",
@@ -2674,6 +2688,15 @@ brownout_voltage_v = 0.0
            "[simulation.battery]\nbrownout_voltage_v = -inf\n",
            "[simulation.battery]\nbrownout_voltage_v = \"6.75\"\n",
            "[simulation.battery]\nbrownout_voltage_v = true\n",
+           "[simulation.battery]\nbrownout_disables_outputs = \"true\"\n",
+           "[simulation.battery]\nbrownout_disables_outputs = 1\n",
+           "[simulation.battery]\nbrownout_recovery_voltage_v = 6.75\n",
+           "[simulation.battery]\nbrownout_recovery_voltage_v = 6.5\n",
+           "[simulation.battery]\nbrownout_recovery_voltage_v = nan\n",
+           "[simulation.battery]\nbrownout_recovery_voltage_v = inf\n",
+           "[simulation.battery]\nbrownout_recovery_voltage_v = -inf\n",
+           "[simulation.battery]\nbrownout_recovery_voltage_v = \"7.5\"\n",
+           "[simulation.battery]\nbrownout_recovery_voltage_v = true\n",
        }) {
     SCOPED_TRACE(bad);
     ExpectRejected(bad);
@@ -2952,7 +2975,7 @@ traction_coefficient = 0.9
       ParseRobotConfig((dir_ / "override_tables.toml").string());
   ASSERT_TRUE(tables_only.simulation.battery.has_value());
   EXPECT_EQ(*tables_only.simulation.battery,
-            (SimulationBatteryConfig{12.0, 0.02, 1.5, 6.5}));
+            (SimulationBatteryConfig{12.0, 0.02, 1.5, 6.5, false, 7.25}));
   ASSERT_TRUE(tables_only.simulation.chassis.has_value());
   EXPECT_EQ(*tables_only.simulation.chassis,
             (SimulationChassisConfig{54.0, 6.0, 0.9}));
@@ -2975,7 +2998,7 @@ static_friction_nm = 0.02
       ParseRobotConfig((dir_ / "override_mechanisms.toml").string());
   ASSERT_TRUE(mechs_only.simulation.battery.has_value());
   EXPECT_EQ(*mechs_only.simulation.battery,
-            (SimulationBatteryConfig{12.6, 0.02, 1.5, 6.5}));
+            (SimulationBatteryConfig{12.6, 0.02, 1.5, 6.5, false, 7.25}));
   ASSERT_TRUE(mechs_only.simulation.chassis.has_value());
   EXPECT_EQ(*mechs_only.simulation.chassis,
             (SimulationChassisConfig{54.0, 6.0, 1.1}));
@@ -3593,6 +3616,181 @@ can_id = 1
                      toml::parse(std::string(bad_robot) + std::string(kMotor)),
                      /*validate_hardware=*/false),
                  std::invalid_argument);
+  }
+}
+
+// REQ-DEV-55: [simulation.noise] defaults to unset when omitted, parses all
+// zeroed defaults when empty, stays off the hardware wire (ConfigurationId
+// unchanged), and fails closed on unknown keys, negative/non-finite/overflow
+// values, and wrong types.
+TEST(ConfigTest, SimulationNoiseParsesDefaultsStaysOffWireAndValidates) {
+  const auto plain = Parse("");
+  EXPECT_EQ(plain.simulation.noise, std::nullopt);
+
+  const auto empty_table = Parse("[simulation.noise]\n");
+  ASSERT_TRUE(empty_table.simulation.noise.has_value());
+  EXPECT_EQ(*empty_table.simulation.noise,
+            (SimulationNoiseConfig{0, 0, 0.0, 0.0, 0.0, 0.0}));
+  EXPECT_EQ(hardware::ConfigurationId(empty_table.hardware),
+            hardware::ConfigurationId(plain.hardware));
+
+  const auto custom = Parse(R"(
+[simulation.noise]
+seed = 123456789
+can_status_jitter_us = 1500
+gyro_rate_noise_radps = 0.004
+gyro_bias_walk_radps_per_sqrt_s = 0.0005
+encoder_position_noise_rot = 0.0002
+encoder_velocity_noise_rps = 0.01
+)");
+  ASSERT_TRUE(custom.simulation.noise.has_value());
+  EXPECT_EQ(
+      *custom.simulation.noise,
+      (SimulationNoiseConfig{123456789u, 1500u, 0.004, 0.0005, 0.0002, 0.01}));
+  EXPECT_EQ(hardware::ConfigurationId(custom.hardware),
+            hardware::ConfigurationId(plain.hardware));
+
+  for (const std::string_view bad : {
+           "[simulation]\nnoise = 1\n",
+           "[simulation.noise]\nunknown = 1\n",
+           "[simulation.noise]\nseed = -1\n",
+           "[simulation.noise]\nseed = 1.5\n",
+           "[simulation.noise]\nseed = \"1\"\n",
+           "[simulation.noise]\ncan_status_jitter_us = -1\n",
+           "[simulation.noise]\ncan_status_jitter_us = 4294967296\n",
+           "[simulation.noise]\ncan_status_jitter_us = 1.5\n",
+           "[simulation.noise]\ncan_status_jitter_us = \"100\"\n",
+           "[simulation.noise]\ngyro_rate_noise_radps = -0.01\n",
+           "[simulation.noise]\ngyro_rate_noise_radps = nan\n",
+           "[simulation.noise]\ngyro_rate_noise_radps = inf\n",
+           "[simulation.noise]\ngyro_rate_noise_radps = \"0.1\"\n",
+           "[simulation.noise]\ngyro_bias_walk_radps_per_sqrt_s = -0.01\n",
+           "[simulation.noise]\ngyro_bias_walk_radps_per_sqrt_s = nan\n",
+           "[simulation.noise]\ngyro_bias_walk_radps_per_sqrt_s = inf\n",
+           "[simulation.noise]\nencoder_position_noise_rot = -0.001\n",
+           "[simulation.noise]\nencoder_position_noise_rot = nan\n",
+           "[simulation.noise]\nencoder_position_noise_rot = inf\n",
+           "[simulation.noise]\nencoder_velocity_noise_rps = -0.001\n",
+           "[simulation.noise]\nencoder_velocity_noise_rps = nan\n",
+           "[simulation.noise]\nencoder_velocity_noise_rps = inf\n",
+       }) {
+    SCOPED_TRACE(bad);
+    ExpectRejected(bad);
+  }
+}
+
+// REQ-DEV-54: [simulation.mujoco.vision] resolves field_layout relative to the
+// setting config file, registers it with ResolveRobotConfig's data callback
+// (CONFIG_FILES manifest tracking), merges cleanly across include overlays,
+// defaults tag_size_m to 0.1651, and fails closed on invalid paths, sizes, or
+// camera subsystem names.
+TEST_F(ManifestTest, SimulationMujocoVisionResolvesTracksAndValidates) {
+  std::filesystem::create_directories(dir_ / "models");
+  std::filesystem::create_directories(dir_ / "vision");
+  Write("models/robot.xml", "<mujoco/>");
+  Write("vision/field_tags.json", "{\"tags\":[]}");
+
+  Write("base.toml", R"(
+[simulation.mujoco]
+robot_model = "models/robot.xml"
+
+[simulation.mujoco.vision]
+field_layout = "vision/field_tags.json"
+cameras = ["front_camera", "rear_camera"]
+
+[subsystems.arm.motors.m]
+can_id = 1
+)");
+
+  std::vector<std::pair<std::string, std::string>> tracked_files;
+  const toml::table resolved = ResolveRobotConfig(
+      (dir_ / "base.toml").string(), detail::ParseTomlFile,
+      [&](const std::string& path, const std::string& label) {
+        tracked_files.emplace_back(path, label);
+      });
+  const RobotConfig base_cfg = ParseRobotConfigTable(resolved);
+  ASSERT_TRUE(base_cfg.simulation.mujoco.has_value());
+  ASSERT_TRUE(base_cfg.simulation.mujoco->vision.has_value());
+  const auto& v = *base_cfg.simulation.mujoco->vision;
+  const std::string expected_layout =
+      (dir_ / "vision/field_tags.json").lexically_normal().string();
+  EXPECT_EQ(v.field_layout, expected_layout);
+  EXPECT_DOUBLE_EQ(v.tag_size_m, 0.1651);
+  EXPECT_EQ(v.cameras,
+            (std::vector<std::string>{"front_camera", "rear_camera"}));
+  bool saw_layout = false;
+  for (const auto& [path, label] : tracked_files) {
+    if (path == expected_layout &&
+        label.find("[simulation.mujoco.vision] field_layout") !=
+            std::string::npos) {
+      saw_layout = true;
+    }
+  }
+  EXPECT_TRUE(saw_layout);
+
+  // Overlay inherits field_layout from base and overrides tag_size_m.
+  Write("overlay.toml", R"(
+include = "base.toml"
+
+[simulation.mujoco.vision]
+tag_size_m = 0.2
+)");
+  const RobotConfig overlay_cfg =
+      ParseRobotConfig((dir_ / "overlay.toml").string());
+  ASSERT_TRUE(overlay_cfg.simulation.mujoco.has_value());
+  ASSERT_TRUE(overlay_cfg.simulation.mujoco->vision.has_value());
+  EXPECT_EQ(overlay_cfg.simulation.mujoco->vision->field_layout,
+            expected_layout);
+  EXPECT_DOUBLE_EQ(overlay_cfg.simulation.mujoco->vision->tag_size_m, 0.2);
+  EXPECT_EQ(overlay_cfg.simulation.mujoco->vision->cameras,
+            (std::vector<std::string>{"front_camera", "rear_camera"}));
+
+  // Fail-closed validation cases.
+  for (const std::string_view bad_vision : {
+           "vision = 1\n",
+           "[simulation.mujoco.vision]\n",  // missing field_layout
+           "[simulation.mujoco.vision]\nfield_layout = \"\"\n",
+           "[simulation.mujoco.vision]\nfield_layout = \"vision/tags.toml\"\n",
+           "[simulation.mujoco.vision]\nfield_layout = \"/abs/tags.json\"\n",
+           "[simulation.mujoco.vision]\nfield_layout = \"../tags.json\"\n",
+           "[simulation.mujoco.vision]\nfield_layout = "
+           "\"vision/missing.json\"\n",
+           "[simulation.mujoco.vision]\nfield_layout = "
+           "\"vision/field_tags.json\"\n"
+           "unknown = 1\n",
+           "[simulation.mujoco.vision]\nfield_layout = "
+           "\"vision/field_tags.json\"\n"
+           "tag_size_m = 0.0\n",
+           "[simulation.mujoco.vision]\nfield_layout = "
+           "\"vision/field_tags.json\"\n"
+           "tag_size_m = -0.1\n",
+           "[simulation.mujoco.vision]\nfield_layout = "
+           "\"vision/field_tags.json\"\n"
+           "tag_size_m = nan\n",
+           "[simulation.mujoco.vision]\nfield_layout = "
+           "\"vision/field_tags.json\"\n"
+           "cameras = \"front_camera\"\n",
+           "[simulation.mujoco.vision]\nfield_layout = "
+           "\"vision/field_tags.json\"\n"
+           "cameras = [\"\"]\n",
+           "[simulation.mujoco.vision]\nfield_layout = "
+           "\"vision/field_tags.json\"\n"
+           "cameras = [\"Bad-Camera\"]\n",
+           "[simulation.mujoco.vision]\nfield_layout = "
+           "\"vision/field_tags.json\"\n"
+           "cameras = [\"sim\"]\n",
+           "[simulation.mujoco.vision]\nfield_layout = "
+           "\"vision/field_tags.json\"\n"
+           "cameras = [\"front_camera\", \"front_camera\"]\n",
+       }) {
+    SCOPED_TRACE(bad_vision);
+    Write("bad.toml",
+          "[simulation.mujoco]\nrobot_model = \"models/robot.xml\"\n" +
+              std::string(bad_vision) +
+              "\n[subsystems.arm.motors.m]\ncan_id = 1\n");
+    EXPECT_THROW(
+        static_cast<void>(ParseRobotConfig((dir_ / "bad.toml").string())),
+        std::invalid_argument);
   }
 }
 

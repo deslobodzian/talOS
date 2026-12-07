@@ -35,3 +35,46 @@ struct GamePieces {
   z_m: [float:640];
   in_play: [bool:640];     // false: the game holds it out of play
 }
+
+// 6-DoF simulated robot chassis pose and twist in the field frame, on
+// /sim/state/chassis (104 B; layout pinned in sim_layout_asserts.cc and
+// docs/DATA_FLOW.md), published alongside /sim/state by physics-backed
+// gateways (REQ-DEV-53, REQ-DEV-54).
+struct ChassisPose {
+  sample_time_ns: ulong;
+  x_m: double;
+  y_m: double;
+  z_m: double;
+  roll_rad: double;
+  pitch_rad: double;
+  yaw_rad: double;
+  vx_mps: double;
+  vy_mps: double;
+  vz_mps: double;
+  wx_radps: double;
+  wy_radps: double;
+  wz_radps: double;
+}
+
+// Per-camera AprilTag visibility bitmasks from MuJoCo ray occlusion queries,
+// on /sim/state/vision (112 B; layout pinned in sim_layout_asserts.cc and
+// docs/DATA_FLOW.md; REQ-DEV-54). Entries at and past camera_count are zero.
+struct VisionVisibility {
+  sample_time_ns: ulong;
+  camera_count: uint;
+  tag_count: uint;
+  camera_id: [uint:8];
+  visible_tag_mask: [ulong:8];
+}
+
+// Per-wheel contact kinematics, normal load, and slip from MuJoCo contacts,
+// on /sim/state/wheels (144 B; layout pinned in sim_layout_asserts.cc and
+// docs/DATA_FLOW.md; REQ-DEV-53). Entries at and past wheel_count are zero.
+struct WheelContacts {
+  sample_time_ns: ulong;
+  wheel_count: uint;
+  steer_rad: [float:8];
+  wheel_speed_rps: [float:8];
+  normal_force_n: [float:8];
+  slip_mps: [float:8];
+}

@@ -47,6 +47,31 @@ struct PlantRotor {
 struct PlantChassis {
   double x_m{}, y_m{}, yaw_rad{};            // yaw: heading, continuous
   double vx_mps{}, vy_mps{}, omega_radps{};  // field frame, about field z
+  // Optional 3D pose & twist extensions (default 0 for 2D plants; REQ-DEV-53,
+  // REQ-DEV-54).
+  double z_m{};
+  double roll_rad{};
+  double pitch_rad{};
+  double vz_mps{};
+  double wx_radps{};
+  double wy_radps{};
+  double wz_radps{};
+};
+
+// Deterministic pre-compile physical and electrical perturbation overrides for
+// sim-to-real transfer testing (REQ-DEV-53). Default values are the unperturbed
+// identity (scales = 1.0, offsets = 0.0).
+struct PlantPerturbations {
+  double friction_scale{1.0};            // > 0
+  double mass_scale{1.0};                // > 0
+  double cg_offset_x_m{0.0};             // finite
+  double cg_offset_y_m{0.0};             // finite
+  double cg_offset_z_m{0.0};             // finite
+  double wheel_radius_scale{1.0};        // > 0
+  double battery_voltage_offset_v{0.0};  // finite
+  double battery_resistance_scale{1.0};  // > 0
+
+  bool operator==(const PlantPerturbations&) const = default;
 };
 
 class ExternalPlant {
