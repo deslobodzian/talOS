@@ -78,14 +78,248 @@ T* At(T* array, int stride, int index) {
   return array + static_cast<std::ptrdiff_t>(stride) * index;
 }
 
-// Heading of a body quaternion (w, x, y, z): its ZYX yaw.
+// Heading, roll, and pitch of a body quaternion (w, x, y, z): intrinsic ZYX
+// Euler angles (Rz(yaw) * Ry(pitch) * Rx(roll)).
 double Yaw(const mjtNum* q) {
   return std::atan2(2.0 * (q[0] * q[3] + q[1] * q[2]),
                     1.0 - 2.0 * (q[2] * q[2] + q[3] * q[3]));
 }
 
+double Roll(const mjtNum* q) {
+  return std::atan2(2.0 * (q[0] * q[1] + q[2] * q[3]),
+                    1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]));
+}
+
+double Pitch(const mjtNum* q) {
+  const double sinp = 2.0 * (q[0] * q[2] - q[3] * q[1]);
+  return std::asin(std::clamp(sinp, -1.0, 1.0));
+}
+
+double Dot3(const mjtNum* a, const mjtNum* b) {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+void Cross3(const mjtNum* a, const mjtNum* b, mjtNum out[3]) {
+  out[0] = a[1] * b[2] - a[2] * b[1];
+  out[1] = a[2] * b[0] - a[0] * b[2];
+  out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+bool IsUnitZAxis(const double axis[3]) {
+  const double norm =
+      std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+  return std::isfinite(norm) && norm > 1e-9 && std::fabs(axis[2]) / norm > 0.9;
+}
+
+bool IsHorizontalAxis(const double axis[3]) {
+  const double norm =
+      std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+  return std::isfinite(norm) && norm > 1e-9 && std::fabs(axis[2]) / norm < 0.1;
+}
+
 [[noreturn]] void Refuse(const std::string& message) {
   throw std::invalid_argument(message);
+}
+
+void ValidatePerturbations(const hardware::sim::PlantPerturbations& p,
+                           const std::string& file) {
+  if (!std::isfinite(p.friction_scale) || !(p.friction_scale > 0.0)) {
+    Refuse(file + ": friction_scale must be finite and positive");
+  }
+  if (!std::isfinite(p.mass_scale) || !(p.mass_scale > 0.0)) {
+    Refuse(file + ": mass_scale must be finite and positive");
+  }
+  if (!std::isfinite(p.cg_offset_x_m) || !std::isfinite(p.cg_offset_y_m) ||
+      !std::isfinite(p.cg_offset_z_m)) {
+    Refuse(file + ": cg_offset_m coordinates must be finite");
+  }
+  if (!std::isfinite(p.wheel_radius_scale) || !(p.wheel_radius_scale > 0.0)) {
+    Refuse(file + ": wheel_radius_scale must be finite and positive");
+  }
+  if (!std::isfinite(p.battery_voltage_offset_v)) {
+    Refuse(file + ": battery_voltage_offset_v must be finite");
+  }
+  if (!std::isfinite(p.battery_resistance_scale) ||
+      !(p.battery_resistance_scale > 0.0)) {
+    Refuse(file + ": battery_resistance_scale must be finite and positive");
+  }
+}
+
+struct SpecSwerveWheel {
+  mjsBody* steer_body{nullptr};
+  mjsBody* wheel_body{nullptr};
+  mjsGeom* wheel_geom{nullptr};
+};
+
+// Finds swerve modules on `robot_root` in declaration order: a child steer body
+// with a single vertical Z hinge, a child wheel body with a single horizontal
+// hinge, and a colliding sphere wheel geom.
+std::vector<SpecSwerveWheel> FindSpecSwerveWheels(mjsBody* robot_root) {
+  std::vector<SpecSwerveWheel> wheels;
+  if (robot_root == nullptr) return wheels;
+  for (mjsElement* steer_el = mjs_firstChild(robot_root, mjOBJ_BODY, 0);
+       steer_el != nullptr; steer_el = mjs_nextChild(robot_root, steer_el, 0)) {
+    mjsBody* steer = mjs_asBody(steer_el);
+    if (steer == nullptr) continue;
+    mjsElement* steer_jnt_el = mjs_firstChild(steer, mjOBJ_JOINT, 0);
+    if (steer_jnt_el == nullptr ||
+        mjs_nextChild(steer, steer_jnt_el, 0) != nullptr) {
+      continue;
+    }
+    const mjsJoint* steer_jnt = mjs_asJoint(steer_jnt_el);
+    if (steer_jnt == nullptr || steer_jnt->type != mjJNT_HINGE ||
+        !IsUnitZAxis(steer_jnt->axis)) {
+      continue;
+    }
+    for (mjsElement* wheel_el = mjs_firstChild(steer, mjOBJ_BODY, 0);
+         wheel_el != nullptr; wheel_el = mjs_nextChild(steer, wheel_el, 0)) {
+      mjsBody* wheel = mjs_asBody(wheel_el);
+      if (wheel == nullptr) continue;
+      mjsElement* drive_jnt_el = mjs_firstChild(wheel, mjOBJ_JOINT, 0);
+      if (drive_jnt_el == nullptr ||
+          mjs_nextChild(wheel, drive_jnt_el, 0) != nullptr) {
+        continue;
+      }
+      const mjsJoint* drive_jnt = mjs_asJoint(drive_jnt_el);
+      if (drive_jnt == nullptr || drive_jnt->type != mjJNT_HINGE ||
+          !IsHorizontalAxis(drive_jnt->axis)) {
+        continue;
+      }
+      for (mjsElement* geom_el = mjs_firstChild(wheel, mjOBJ_GEOM, 0);
+           geom_el != nullptr; geom_el = mjs_nextChild(wheel, geom_el, 0)) {
+        mjsGeom* geom = mjs_asGeom(geom_el);
+        if (geom == nullptr || geom->type != mjGEOM_SPHERE ||
+            geom->contype == 0 || !std::isfinite(geom->size[0]) ||
+            !(geom->size[0] > 0.0)) {
+          continue;
+        }
+        wheels.push_back(SpecSwerveWheel{steer, wheel, geom});
+        break;
+      }
+    }
+  }
+  return wheels;
+}
+
+// Applies pre-compile physical perturbations directly to `robot` before attach
+// and mj_compile so mj_setConst recomputes all derived mjModel quantities
+// cleanly (REQ-DEV-53). Identity perturbations make zero mutations so
+// unperturbed compiles stay bit-for-bit unchanged.
+void ApplyPerturbations(mjSpec* robot, mjsBody* robot_root,
+                        const mjModel* alone_compiled, int alone_root_id,
+                        const hardware::sim::PlantPerturbations& p,
+                        const std::string& file) {
+  const bool has_cg = p.cg_offset_x_m != 0.0 || p.cg_offset_y_m != 0.0 ||
+                      p.cg_offset_z_m != 0.0;
+  const bool has_mass = p.mass_scale != 1.0;
+  const bool has_friction = p.friction_scale != 1.0;
+  const bool has_wheel_radius = p.wheel_radius_scale != 1.0;
+  if (!has_cg && !has_mass && !has_friction && !has_wheel_radius) return;
+
+  // 1. Shift robot root inertial ipos by cg_offset (adopting the standalone
+  // compiled inertial first if the root inferred its inertial from geoms, so
+  // mj_compile does not overwrite ipos).
+  if (has_cg) {
+    if (!std::isfinite(robot_root->ipos[0])) {
+      if (alone_compiled == nullptr || alone_root_id <= 0 ||
+          alone_root_id >= alone_compiled->nbody) {
+        Refuse(file +
+               ": cannot apply cg_offset_m: robot root inertial unavailable");
+      }
+      robot_root->explicitinertial = 1;
+      robot_root->mass = alone_compiled->body_mass[alone_root_id];
+      const mjtNum* ipos = At(alone_compiled->body_ipos, 3, alone_root_id);
+      const mjtNum* iquat = At(alone_compiled->body_iquat, 4, alone_root_id);
+      const mjtNum* inertia =
+          At(alone_compiled->body_inertia, 3, alone_root_id);
+      for (int k = 0; k < 3; ++k) {
+        robot_root->ipos[k] = ipos[k];
+        robot_root->inertia[k] = inertia[k];
+      }
+      for (int k = 0; k < 4; ++k) robot_root->iquat[k] = iquat[k];
+      robot_root->fullinertia[0] = std::numeric_limits<double>::quiet_NaN();
+      mjs_defaultOrientation(&robot_root->ialt);
+      if (robot->compiler.inertiafromgeom == mjINERTIAFROMGEOM_TRUE) {
+        robot->compiler.inertiafromgeom = mjINERTIAFROMGEOM_AUTO;
+      }
+    }
+    robot_root->ipos[0] += p.cg_offset_x_m;
+    robot_root->ipos[1] += p.cg_offset_y_m;
+    robot_root->ipos[2] += p.cg_offset_z_m;
+  }
+
+  // 2. Scale robot subtree body masses and inertia tensors proportionally.
+  if (has_mass) {
+    mjsBody* world = mjs_findBody(robot, "world");
+    for (mjsElement* el = mjs_firstElement(robot, mjOBJ_BODY); el != nullptr;
+         el = mjs_nextElement(robot, el)) {
+      mjsBody* body = mjs_asBody(el);
+      if (body == nullptr || body == world) continue;
+      if (body->explicitinertial || std::isfinite(body->ipos[0])) {
+        body->mass *= p.mass_scale;
+        if (std::isfinite(body->fullinertia[0])) {
+          for (double& entry : body->fullinertia) entry *= p.mass_scale;
+        } else {
+          for (double& entry : body->inertia) entry *= p.mass_scale;
+        }
+      } else {
+        for (mjsElement* g_el = mjs_firstChild(body, mjOBJ_GEOM, 0);
+             g_el != nullptr; g_el = mjs_nextChild(body, g_el, 0)) {
+          mjsGeom* geom = mjs_asGeom(g_el);
+          if (geom == nullptr) continue;
+          if (std::isfinite(geom->mass) && geom->mass > 0.0) {
+            geom->mass *= p.mass_scale;
+          } else if (!std::isfinite(geom->mass) &&
+                     std::isfinite(geom->density) && geom->density > 0.0) {
+            geom->density *= p.mass_scale;
+          }
+        }
+      }
+    }
+  }
+
+  const std::vector<SpecSwerveWheel> swerve_wheels =
+      (has_friction || has_wheel_radius) ? FindSpecSwerveWheels(robot_root)
+                                         : std::vector<SpecSwerveWheel>{};
+
+  // 3. Scale sliding friction on high-priority wheel geoms (MuJoCo 3.17.0
+  // mj_contactParam takes friction exclusively from the higher-priority geom).
+  if (has_friction) {
+    if (!swerve_wheels.empty()) {
+      for (const SpecSwerveWheel& wheel : swerve_wheels) {
+        wheel.wheel_geom->friction[0] *= p.friction_scale;
+        if (wheel.wheel_geom->priority <= 0) {
+          wheel.wheel_geom->priority = 1;
+        }
+      }
+    } else {
+      for (mjsElement* g_el = mjs_firstElement(robot, mjOBJ_GEOM);
+           g_el != nullptr; g_el = mjs_nextElement(robot, g_el)) {
+        mjsGeom* geom = mjs_asGeom(g_el);
+        if (geom == nullptr || geom->contype == 0 || geom->priority <= 0) {
+          continue;
+        }
+        geom->friction[0] *= p.friction_scale;
+      }
+    }
+  }
+
+  // 4. Scale swerve wheel sphere radius and shift each module mount pos[2] by
+  // delta_r so wheel bottoms remain grounded on the carpet.
+  if (has_wheel_radius) {
+    for (const SpecSwerveWheel& wheel : swerve_wheels) {
+      const double old_r = wheel.wheel_geom->size[0];
+      const double new_r = old_r * p.wheel_radius_scale;
+      if (!std::isfinite(new_r) || !(new_r > 0.0)) {
+        Refuse(file +
+               ": wheel_radius_scale produces a non-finite or non-positive "
+               "wheel radius");
+      }
+      const double delta_r = new_r - old_r;
+      wheel.wheel_geom->size[0] = new_r;
+      wheel.steer_body->pos[2] += delta_r;
+    }
+  }
 }
 
 std::string NameOf(mjsElement* element) {
@@ -509,6 +743,7 @@ std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
       !std::isfinite(model.start_yaw_rad)) {
     Refuse(robot_file + ": start_pose coordinates and yaw must be finite");
   }
+  ValidatePerturbations(model.perturbations, robot_file);
   SpecPtr world =
       model.field_xml.empty() ? FlatCarpet() : Parse(model.field_xml, "field");
   SpecPtr robot = Parse(robot_file, "robot");
@@ -527,18 +762,27 @@ std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
   // drops such an element too.) Its compile warnings print here; some (a
   // deprecated <compiler> or <statistic> attribute) only here, since attach
   // drops those settings, so they are not silenced.
+  std::unique_ptr<mjModel, MujocoPlant::ModelDeleter> alone_compiled;
+  int alone_root_id = -1;
   {
     SpecPtr alone = Parse(robot_file, "robot");
-    const std::unique_ptr<mjModel, MujocoPlant::ModelDeleter> compiled(
-        mj_compile(alone.get(), nullptr));
-    if (!compiled) {
+    mjsBody* alone_world = mjs_findBody(alone.get(), "world");
+    mjsElement* alone_root = alone_world != nullptr
+                                 ? mjs_firstChild(alone_world, mjOBJ_BODY, 0)
+                                 : nullptr;
+    alone_compiled.reset(mj_compile(alone.get(), nullptr));
+    if (!alone_compiled) {
       Refuse(robot_file +
              ": a robot model is self-contained (it compiles on its own and "
              "names no field element, so it runs on every field and on the "
              "flat carpet), and this one does not compile alone: " +
              mjs_getError(alone.get()));
     }
+    if (alone_root != nullptr) alone_root_id = mjs_getId(alone_root);
   }
+  ApplyPerturbations(robot.get(), robot_root, alone_compiled.get(),
+                     alone_root_id, model.perturbations, robot_file);
+  alone_compiled.reset();
   std::array<int, kNamedTypes.size()> expected{};
   for (std::size_t t = 0; t < kNamedTypes.size(); ++t) {
     expected[t] = CountElements(world.get(), kNamedTypes[t]) +
@@ -708,6 +952,85 @@ std::unique_ptr<MujocoPlant> MakePlant(const PlantModel& model,
   }
   for (std::size_t w = 0; w < plant->warnings_.size(); ++w) {
     plant->warnings_[w] = d->warning[w].number;
+  }
+  // Discover swerve modules in deterministic body order (up to
+  // kMaxWheelModules), recording their chassis-local wheel center at the
+  // initial reference pose.
+  {
+    const mjtNum* root_pos = At(d->xpos, 3, root);
+    const mjtNum* root_mat = At(d->xmat, 9, root);
+    for (int b = 1; b < m->nbody && plant->wheels_.size() < kMaxWheelModules;
+         ++b) {
+      if (m->body_parentid[b] != root || m->body_jntnum[b] != 1) continue;
+      const int steer_jnt = m->body_jntadr[b];
+      if (steer_jnt < 0 || steer_jnt >= m->njnt ||
+          m->jnt_type[steer_jnt] != mjJNT_HINGE) {
+        continue;
+      }
+      const mjtNum* steer_axis = At(m->jnt_axis, 3, steer_jnt);
+      if (!IsUnitZAxis(steer_axis)) continue;
+      for (int wb = 1;
+           wb < m->nbody && plant->wheels_.size() < kMaxWheelModules; ++wb) {
+        if (m->body_parentid[wb] != b || m->body_jntnum[wb] != 1) continue;
+        const int drive_jnt = m->body_jntadr[wb];
+        if (drive_jnt < 0 || drive_jnt >= m->njnt ||
+            m->jnt_type[drive_jnt] != mjJNT_HINGE) {
+          continue;
+        }
+        const mjtNum* drive_axis = At(m->jnt_axis, 3, drive_jnt);
+        if (!IsHorizontalAxis(drive_axis)) continue;
+        int wheel_geom = -1;
+        const int g_start = m->body_geomadr[wb];
+        const int g_end = g_start + m->body_geomnum[wb];
+        for (int g = g_start; g < g_end && g < m->ngeom; ++g) {
+          if (g < 0) continue;
+          if (m->geom_type[g] == mjGEOM_SPHERE && m->geom_contype[g] != 0 &&
+              At(m->geom_size, 3, g)[0] > 0.0) {
+            wheel_geom = g;
+            break;
+          }
+        }
+        if (wheel_geom < 0) continue;
+        const int steer_qpos = m->jnt_qposadr[steer_jnt];
+        const int drive_dof = m->jnt_dofadr[drive_jnt];
+        if (steer_qpos < 0 || steer_qpos >= m->nq || drive_dof < 0 ||
+            drive_dof >= m->nv) {
+          continue;
+        }
+        MujocoPlant::SwerveWheel sw;
+        const char* raw_name = mj_id2name(m, mjOBJ_BODY, b);
+        if (raw_name != nullptr && raw_name[0] != '\0') {
+          sw.name = raw_name;
+          constexpr std::string_view kSuffix = "_module";
+          if (sw.name.size() > kSuffix.size() && sw.name.ends_with(kSuffix)) {
+            sw.name.resize(sw.name.size() - kSuffix.size());
+          }
+        } else {
+          sw.name = "wheel_" + std::to_string(plant->wheels_.size());
+        }
+        sw.steer_body = b;
+        sw.steer_qpos_adr = steer_qpos;
+        sw.wheel_body = wb;
+        sw.drive_dof_adr = drive_dof;
+        sw.wheel_geom = wheel_geom;
+        sw.radius_m = At(m->geom_size, 3, wheel_geom)[0];
+        const mjtNum* wpos = At(d->geom_xpos, 3, wheel_geom);
+        const std::array<mjtNum, 3> delta = {wpos[0] - root_pos[0],
+                                             wpos[1] - root_pos[1],
+                                             wpos[2] - root_pos[2]};
+        // Transform world delta into root_body local frame: R^T * delta.
+        sw.mount_pos_m = {
+            root_mat[0] * delta[0] + root_mat[3] * delta[1] +
+                root_mat[6] * delta[2],
+            root_mat[1] * delta[0] + root_mat[4] * delta[1] +
+                root_mat[7] * delta[2],
+            root_mat[2] * delta[0] + root_mat[5] * delta[1] +
+                root_mat[8] * delta[2],
+        };
+        plant->wheels_.push_back(std::move(sw));
+        break;
+      }
+    }
   }
   // The heading starts at the start pose's turn, not at atan2's branch.
   plant->raw_yaw_rad_ = Yaw(At(d->xquat, 4, root));
@@ -1018,8 +1341,11 @@ bool MujocoPlant::Step(int steps,
   }
   if (root_free_ &&
       (!std::isfinite(chassis_.x_m) || !std::isfinite(chassis_.y_m) ||
-       !std::isfinite(chassis_.yaw_rad) || !std::isfinite(chassis_.vx_mps) ||
-       !std::isfinite(chassis_.vy_mps) ||
+       !std::isfinite(chassis_.z_m) || !std::isfinite(chassis_.roll_rad) ||
+       !std::isfinite(chassis_.pitch_rad) || !std::isfinite(chassis_.yaw_rad) ||
+       !std::isfinite(chassis_.vx_mps) || !std::isfinite(chassis_.vy_mps) ||
+       !std::isfinite(chassis_.vz_mps) || !std::isfinite(chassis_.wx_radps) ||
+       !std::isfinite(chassis_.wy_radps) || !std::isfinite(chassis_.wz_radps) ||
        !std::isfinite(chassis_.omega_radps))) {
     std::snprintf(failure_.data(), failure_.size(),
                   "mujoco plant: non-finite chassis state at plant time %.4f s",
@@ -1190,21 +1516,359 @@ void MujocoPlant::Refresh() {
     rotor.velocity_rps = entry.gear * velocity / kTwoPi;
   }
 
+  if (root_free_ || !wheels_.empty()) {
+    mj_comVel(m, d);
+  }
   if (root_free_) {
     const int root = root_body_;
-    mj_comVel(m, d);
     std::array<mjtNum, 6> velocity{};
     mj_objectVelocity(m, d, mjOBJ_XBODY, root, velocity.data(), 0);
-    const double raw = Yaw(At(d->xquat, 4, root));
+    const mjtNum* quat = At(d->xquat, 4, root);
+    const double raw = Yaw(quat);
     chassis_.yaw_rad += std::remainder(raw - raw_yaw_rad_, kTwoPi);
     raw_yaw_rad_ = raw;
+    chassis_.roll_rad = Roll(quat);
+    chassis_.pitch_rad = Pitch(quat);
     const mjtNum* position = At(d->xpos, 3, root);
     chassis_.x_m = position[0];
     chassis_.y_m = position[1];
+    chassis_.z_m = position[2];
     chassis_.vx_mps = velocity[3];
     chassis_.vy_mps = velocity[4];
+    chassis_.vz_mps = velocity[5];
+    chassis_.wx_radps = velocity[0];
+    chassis_.wy_radps = velocity[1];
+    chassis_.wz_radps = velocity[2];
     chassis_.omega_radps = velocity[2];
   }
+}
+
+std::size_t MujocoPlant::QueryWheelContacts(
+    std::span<WheelContactSample> out) const {
+  if (!model_ || !data_ || failed_ || wheels_.empty() || out.empty()) {
+    return 0;
+  }
+  const mjModel* m = model_.get();
+  const mjData* d = data_.get();
+  const std::size_t count = std::min(out.size(), wheels_.size());
+  for (std::size_t i = 0; i < count; ++i) {
+    const SwerveWheel& wheel = wheels_[i];
+    WheelContactSample sample{};
+    sample.steer_rad = static_cast<float>(d->qpos[wheel.steer_qpos_adr]);
+    sample.wheel_speed_rps =
+        static_cast<float>(d->qvel[wheel.drive_dof_adr] / kTwoPi);
+    double total_normal_n = 0.0;
+    double weighted_slip = 0.0;
+    bool wheel_vel_loaded = false;
+    std::array<mjtNum, 6> wheel_vel{};
+    for (int c = 0; c < d->ncon; ++c) {
+      const mjContact& con = d->contact[c];
+      if (con.exclude != 0 || con.efc_address < 0) continue;
+      const bool is_g0 = con.geom[0] == wheel.wheel_geom;
+      const bool is_g1 = con.geom[1] == wheel.wheel_geom;
+      if (!is_g0 && !is_g1) continue;
+      std::array<mjtNum, 6> force6{};
+      mj_contactForce(m, d, c, force6.data());
+      if (!std::isfinite(force6[0]) || !(force6[0] > 0.0)) continue;
+      const double fn = force6[0];
+      if (!wheel_vel_loaded) {
+        mj_objectVelocity(m, d, mjOBJ_XBODY, wheel.wheel_body, wheel_vel.data(),
+                          /*flg_local=*/0);
+        wheel_vel_loaded = true;
+      }
+      // Contact normal points from geom[0] toward geom[1], so the lever arm
+      // from the sphere wheel center to the contact patch on the wheel surface
+      // is +R*n when wheel is geom[0] and -R*n when wheel is geom[1].
+      const double sign = is_g0 ? 1.0 : -1.0;
+      const std::array<mjtNum, 3> r_wheel = {
+          sign * wheel.radius_m * con.frame[0],
+          sign * wheel.radius_m * con.frame[1],
+          sign * wheel.radius_m * con.frame[2],
+      };
+      std::array<mjtNum, 3> omega_x_r{};
+      Cross3(wheel_vel.data(), r_wheel.data(), omega_x_r.data());
+      std::array<mjtNum, 3> v_rel = {
+          wheel_vel[3] + omega_x_r[0],
+          wheel_vel[4] + omega_x_r[1],
+          wheel_vel[5] + omega_x_r[2],
+      };
+      const int other_geom = is_g0 ? con.geom[1] : con.geom[0];
+      const int other_body = (other_geom >= 0 && other_geom < m->ngeom)
+                                 ? m->geom_bodyid[other_geom]
+                                 : 0;
+      if (other_body > 0 && other_body < m->nbody) {
+        std::array<mjtNum, 6> other_vel{};
+        mj_objectVelocity(m, d, mjOBJ_XBODY, other_body, other_vel.data(),
+                          /*flg_local=*/0);
+        const mjtNum* other_pos = At(d->xpos, 3, other_body);
+        const std::array<mjtNum, 3> r_other = {
+            con.pos[0] - other_pos[0],
+            con.pos[1] - other_pos[1],
+            con.pos[2] - other_pos[2],
+        };
+        std::array<mjtNum, 3> other_cross{};
+        Cross3(other_vel.data(), r_other.data(), other_cross.data());
+        for (int k = 0; k < 3; ++k) {
+          v_rel[k] -= (other_vel[3 + k] + other_cross[k]);
+        }
+      }
+      const double vt1 = Dot3(v_rel.data(), con.frame + 3);
+      const double vt2 = Dot3(v_rel.data(), con.frame + 6);
+      const double slip = std::hypot(vt1, vt2);
+      total_normal_n += fn;
+      if (std::isfinite(slip)) weighted_slip += fn * slip;
+    }
+    sample.normal_force_n = static_cast<float>(total_normal_n);
+    sample.slip_mps = total_normal_n > 0.0
+                          ? static_cast<float>(weighted_slip / total_normal_n)
+                          : 0.0F;
+    out[i] = sample;
+  }
+  return count;
+}
+
+bool MujocoPlant::IsRayClear(const double origin[3], const double target[3],
+                             double backing_clearance_m,
+                             int ignore_body_id) const {
+  if (!model_ || !data_ || failed_ || origin == nullptr || target == nullptr) {
+    return false;
+  }
+  if (!std::isfinite(backing_clearance_m) || backing_clearance_m < 0.0) {
+    return false;
+  }
+  for (int k = 0; k < 3; ++k) {
+    if (!std::isfinite(origin[k]) || !std::isfinite(target[k])) return false;
+  }
+  const double dx = target[0] - origin[0];
+  const double dy = target[1] - origin[1];
+  const double dz = target[2] - origin[2];
+  const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+  if (!std::isfinite(dist)) return false;
+  if (dist <= 1e-9 || dist <= backing_clearance_m) return true;
+  const std::array<mjtNum, 3> pnt = {origin[0], origin[1], origin[2]};
+  const std::array<mjtNum, 3> unit_dir = {dx / dist, dy / dist, dz / dist};
+  // Include groups 0..2 (field structures, pieces, robot); exclude group 3
+  // (carpet_robot) and visual groups 4..5.
+  constexpr std::array<mjtByte, mjNGROUP> kGeomGroup = {1, 1, 1, 0, 0, 0};
+  int geomid = -1;
+  const mjtNum hit = mj_ray(model_.get(), data_.get(), pnt.data(),
+                            unit_dir.data(), kGeomGroup.data(),
+                            /*flg_static=*/1, ignore_body_id, &geomid, nullptr);
+  return !(hit >= 0.0 && hit < dist - backing_clearance_m);
+}
+
+StaticScene MujocoPlant::ExtractStaticScene() const {
+  StaticScene scene;
+  if (!model_ || !data_) return scene;
+  const mjModel* m = model_.get();
+  const mjData* d = data_.get();
+
+  const int centre = mj_name2id(m, mjOBJ_SITE, "field_centre");
+  if (centre >= 0 && centre < m->nsite && m->site_bodyid[centre] == 0) {
+    const mjtNum* pos = At(m->site_pos, 3, centre);
+    if (std::isfinite(pos[0]) && pos[0] > 0.0 && std::isfinite(pos[1]) &&
+        pos[1] > 0.0) {
+      scene.field_length_m = 2.0 * pos[0];
+      scene.field_width_m = 2.0 * pos[1];
+      scene.has_field_dimensions = true;
+    }
+  }
+
+  constexpr std::size_t kMaxSceneGeoms = 1024;
+  constexpr std::size_t kMaxNameChars = 256;
+  const auto clamp01 = [](double v) {
+    if (!std::isfinite(v)) return 0.5;
+    return std::clamp(v, 0.0, 1.0);
+  };
+  for (int g = 0; g < m->ngeom && scene.field_geoms.size() < kMaxSceneGeoms;
+       ++g) {
+    const int body = m->geom_bodyid[g];
+    if (body < 0 || body >= m->nbody) continue;
+    if (m->body_rootid[body] == root_body_) continue;
+    if (m->body_weldid[body] != 0) continue;
+    if ((m->geom_contype[g] & 1) == 0) continue;
+
+    SceneGeom::Kind kind = SceneGeom::Kind::kBox;
+    std::array<double, 3> size_m{};
+    const mjtNum* gsize = At(m->geom_size, 3, g);
+    switch (m->geom_type[g]) {
+      case mjGEOM_BOX:
+        if (!std::isfinite(gsize[0]) || !std::isfinite(gsize[1]) ||
+            !std::isfinite(gsize[2]) || !(gsize[0] > 0.0) ||
+            !(gsize[1] > 0.0) || !(gsize[2] > 0.0)) {
+          continue;
+        }
+        kind = SceneGeom::Kind::kBox;
+        size_m = {gsize[0], gsize[1], gsize[2]};
+        break;
+      case mjGEOM_CYLINDER:
+        if (!std::isfinite(gsize[0]) || !std::isfinite(gsize[1]) ||
+            !(gsize[0] > 0.0) || !(gsize[1] > 0.0)) {
+          continue;
+        }
+        kind = SceneGeom::Kind::kCylinder;
+        size_m = {gsize[0], gsize[1], 0.0};
+        break;
+      case mjGEOM_CAPSULE:
+        if (!std::isfinite(gsize[0]) || !std::isfinite(gsize[1]) ||
+            !(gsize[0] > 0.0) || !(gsize[1] > 0.0)) {
+          continue;
+        }
+        kind = SceneGeom::Kind::kCapsule;
+        size_m = {gsize[0], gsize[1], 0.0};
+        break;
+      case mjGEOM_SPHERE:
+        if (!std::isfinite(gsize[0]) || !(gsize[0] > 0.0)) continue;
+        kind = SceneGeom::Kind::kSphere;
+        size_m = {gsize[0], 0.0, 0.0};
+        break;
+      default:
+        continue;
+    }
+
+    const mjtNum* xpos = At(d->geom_xpos, 3, g);
+    const mjtNum* xmat = At(d->geom_xmat, 9, g);
+    if (!std::isfinite(xpos[0]) || !std::isfinite(xpos[1]) ||
+        !std::isfinite(xpos[2])) {
+      continue;
+    }
+    std::array<mjtNum, 4> quat{1.0, 0.0, 0.0, 0.0};
+    mju_mat2Quat(quat.data(), xmat);
+    const double qnorm = std::sqrt(quat[0] * quat[0] + quat[1] * quat[1] +
+                                   quat[2] * quat[2] + quat[3] * quat[3]);
+    if (!std::isfinite(qnorm) || !(qnorm > 1e-9)) {
+      quat = {1.0, 0.0, 0.0, 0.0};
+    } else {
+      for (mjtNum& qv : quat) qv /= qnorm;
+    }
+
+    SceneGeom out;
+    const char* raw_name = mj_id2name(m, mjOBJ_GEOM, g);
+    out.name = (raw_name != nullptr && raw_name[0] != '\0')
+                   ? std::string(raw_name)
+                   : "geom_" + std::to_string(g);
+    if (out.name.size() > kMaxNameChars) out.name.resize(kMaxNameChars);
+    out.kind = kind;
+    out.pos_m = {xpos[0], xpos[1], xpos[2]};
+    out.quat_wxyz = {quat[0], quat[1], quat[2], quat[3]};
+    out.size_m = size_m;
+    const int matid = m->geom_matid[g];
+    if (matid >= 0 && matid < m->nmat) {
+      const float* rgba = At(m->mat_rgba, 4, matid);
+      out.rgba = {clamp01(rgba[0]), clamp01(rgba[1]), clamp01(rgba[2]),
+                  clamp01(rgba[3])};
+    } else {
+      const float* rgba = At(m->geom_rgba, 4, g);
+      out.rgba = {clamp01(rgba[0]), clamp01(rgba[1]), clamp01(rgba[2]),
+                  clamp01(rgba[3])};
+    }
+    scene.field_geoms.push_back(std::move(out));
+  }
+
+  // Extract robot frame/bumper/wheel/module anchors from root_body_ local
+  // geoms and discovered swerve wheels.
+  struct Aabb {
+    bool valid{false};
+    std::array<double, 3> lo{};
+    std::array<double, 3> hi{};
+    void Include(const std::array<double, 3>& center,
+                 const std::array<double, 3>& half) {
+      for (int k = 0; k < 3; ++k) {
+        if (!std::isfinite(center[k]) || !std::isfinite(half[k])) return;
+      }
+      if (!valid) {
+        for (int k = 0; k < 3; ++k) {
+          lo[k] = center[k] - half[k];
+          hi[k] = center[k] + half[k];
+        }
+        valid = true;
+        return;
+      }
+      for (int k = 0; k < 3; ++k) {
+        lo[k] = std::min(lo[k], center[k] - half[k]);
+        hi[k] = std::max(hi[k], center[k] + half[k]);
+      }
+    }
+    std::array<double, 3> Extent() const {
+      return {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
+    }
+  };
+  Aabb frame_box;
+  Aabb bumper_box;
+  Aabb all_box;
+  if (root_body_ > 0 && root_body_ < m->nbody) {
+    const int g_start = m->body_geomadr[root_body_];
+    const int g_end = g_start + m->body_geomnum[root_body_];
+    for (int g = g_start; g < g_end && g < m->ngeom; ++g) {
+      if (g < 0 || m->geom_contype[g] == 0) continue;
+      const mjtNum* gpos = At(m->geom_pos, 3, g);
+      const mjtNum* gquat = At(m->geom_quat, 4, g);
+      const mjtNum* gsize = At(m->geom_size, 3, g);
+      std::array<double, 3> half{};
+      if (m->geom_type[g] == mjGEOM_BOX) {
+        std::array<mjtNum, 9> rmat{};
+        mju_quat2Mat(rmat.data(), gquat);
+        for (int r = 0; r < 3; ++r) {
+          half[r] = std::fabs(rmat[3 * r + 0]) * gsize[0] +
+                    std::fabs(rmat[3 * r + 1]) * gsize[1] +
+                    std::fabs(rmat[3 * r + 2]) * gsize[2];
+        }
+      } else {
+        const double rb = m->geom_rbound[g];
+        if (!std::isfinite(rb) || !(rb > 0.0)) continue;
+        half = {rb, rb, rb};
+      }
+      const std::array<double, 3> center = {gpos[0], gpos[1], gpos[2]};
+      all_box.Include(center, half);
+      const char* raw_name = mj_id2name(m, mjOBJ_GEOM, g);
+      const std::string_view name = raw_name != nullptr ? raw_name : "";
+      if (name.starts_with("bumper_")) {
+        bumper_box.Include(center, half);
+      } else if (name.starts_with("rail_") || name == "belly") {
+        frame_box.Include(center, half);
+      }
+    }
+  }
+
+  if (all_box.valid || !wheels_.empty()) {
+    SceneRobot robot;
+    const auto ensure_pos = [](std::array<double, 3> v, double min_v) {
+      for (double& c : v) {
+        if (!std::isfinite(c) || c < min_v) c = min_v;
+      }
+      return v;
+    };
+    if (frame_box.valid) {
+      robot.frame_m = ensure_pos(frame_box.Extent(), 0.05);
+    } else if (all_box.valid) {
+      robot.frame_m = ensure_pos(all_box.Extent(), 0.05);
+    } else {
+      robot.frame_m = {0.6858, 0.6858, 0.12};
+    }
+    if (bumper_box.valid) {
+      robot.bumper_m = ensure_pos(bumper_box.Extent(), 0.05);
+      robot.bumper_z_m = 0.5 * (bumper_box.lo[2] + bumper_box.hi[2]);
+    } else if (all_box.valid) {
+      robot.bumper_m = robot.frame_m;
+      robot.bumper_z_m = 0.5 * (all_box.lo[2] + all_box.hi[2]);
+    } else {
+      robot.bumper_m = {0.85, 0.85, 0.14};
+      robot.bumper_z_m = 0.10;
+    }
+    if (!wheels_.empty()) {
+      robot.wheel_radius_m = wheels_.front().radius_m;
+      robot.wheel_width_m = 0.038;
+      robot.modules.reserve(wheels_.size());
+      for (const SwerveWheel& wheel : wheels_) {
+        std::string name = wheel.name;
+        if (name.size() > kMaxNameChars) name.resize(kMaxNameChars);
+        robot.modules.push_back(
+            SceneModule{std::move(name), wheel.mount_pos_m});
+      }
+    }
+    scene.robot = std::move(robot);
+  }
+  return scene;
 }
 
 hardware::sim::PlantRotor MujocoPlant::rotor(std::size_t motor) const {

@@ -537,6 +537,12 @@ bool HasSimulatorScheduleStartArg(const std::vector<std::string>& args) {
   });
 }
 
+bool HasSimulatorSimSceneOutArg(const std::vector<std::string>& args) {
+  return std::any_of(args.begin(), args.end(), [](const std::string& arg) {
+    return arg == "--sim-scene-out" || arg.starts_with("--sim-scene-out=");
+  });
+}
+
 uint16_t EffectiveStudioHttpPort(const config::RobotConfig& config,
                                  const LauncherOptions& options) {
   return options.studio_http_port.value_or(config.studio.http_port);

@@ -2,14 +2,18 @@
 
 // The GatewayExtension that makes RunSimGateway the MuJoCo gateway
 // (README.md): at Configure it assembles the MuJoCo world from the robot
-// config's [simulation.mujoco] and attaches it to the physics backend as its
-// external plant; after each tick it ends the program when the plant has
-// failed, reports time dilation and held scripted launches and publishes
-// /sim/state/match and (every PiecesEveryTicks ticks) /sim/telemetry/pieces;
-// at the end it prints the plant's clock.
+// config's [simulation.mujoco] with any pre-compile perturbations, exports
+// bounded sim_scene.json when requested, and attaches the plant to the physics
+// backend; after each tick it ends the program when the plant has failed,
+// reports time dilation and held scripted launches, and publishes
+// /sim/state/match, /sim/state/vision (when [simulation.mujoco.vision] is
+// configured), and (every PiecesEveryTicks ticks) /sim/telemetry/pieces and
+// /sim/state/wheels (when the robot has swerve wheels); at the end it prints
+// the plant's clock.
 // A library so a component test drives the program's assembly without a
 // process.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -25,6 +29,7 @@
 #include "talOS/configuration/config_parser.h"
 #include "talOS/events/manifest.h"
 #include "talOS/hardware/sim_physics.h"
+#include "talOS/hardware/sim_plant.h"
 #include "talOS/ipc/publisher.h"
 #include "talOS/simulation/gateway_main.h"
 #include "talOS/simulation/mujoco/game.h"
@@ -37,6 +42,24 @@ namespace talos::simulation::mujoco {
 // The most game pieces /sim/telemetry/pieces carries (sim.GamePieces's
 // arrays); Configure refuses a field with more.
 inline constexpr uint32_t kMaxGamePieces = 640;
+
+// The most cameras /sim/state/vision carries (sim.VisionVisibility's arrays).
+inline constexpr std::size_t kMaxVisionCameras = 8;
+
+// Maximum byte size of an exported sim_scene.json document (256 KiB; matches
+// studio/bridge/main.cc kMaxSimSceneBytes and studio/src/data/sim_scene.ts).
+inline constexpr std::size_t kMaxSimSceneBytes = std::size_t{256} * 1024;
+
+// Deterministic FNV-1a 32-bit camera ID derived from a camera subsystem's
+// talOS node name (shared contract with simulated camera nodes; REQ-DEV-54).
+constexpr uint32_t VisionCameraId(std::string_view name) noexcept {
+  uint32_t hash = 2166136261u;
+  for (const unsigned char c : name) {
+    hash ^= c;
+    hash *= 16777619u;
+  }
+  return hash;
+}
 
 // How many gateway ticks of `period_us` apart /sim/telemetry/pieces is
 // written: round(50 ms / period), at least 1, so 10 at a 5 ms tick (20 Hz)
@@ -85,6 +108,15 @@ class MujocoGatewayExtension final : public GatewayExtension {
   MujocoGatewayExtension(MujocoGatewayExtension&&) = delete;
   MujocoGatewayExtension& operator=(MujocoGatewayExtension&&) = delete;
 
+  // Pre-compile physical perturbations applied to the robot mjSpec before
+  // mj_compile in Configure (REQ-DEV-53). Throws std::invalid_argument on
+  // invalid bounds, std::logic_error if called after Configure.
+  void SetPerturbations(
+      const hardware::sim::PlantPerturbations& perturbations) override;
+  // Path for exporting the bounded (<= kMaxSimSceneBytes) static scene JSON
+  // once at Configure (REQ-DEV-56). Throws std::invalid_argument if empty or
+  // containing NUL, std::logic_error if called after Configure.
+  void SetSimSceneOut(std::string_view path) override;
   // Assembles the world (README.md "The MuJoCo gateway") and attaches it to
   // `backend`, which binds it at the gateway's Reconfigure. The game pieces
   // are the model's free bodies but the robot's root, in body order. Throws
@@ -108,14 +140,16 @@ class MujocoGatewayExtension final : public GatewayExtension {
   // shots_count the scripted shooters' launches; then logs the scripted
   // shooters' held launches (ScriptedShooters::ReportHolds). On the first
   // tick and every PiecesEveryTicks(period) after it, writes
-  // /sim/telemetry/pieces: each piece's body position (xpos, as float) and
-  // the game's InPlay, stamped with the tick's node-clock time; pieces_count
-  // 0 on a field with none.
+  // /sim/telemetry/pieces (and /sim/state/wheels when the robot has swerve
+  // wheels). When [simulation.mujoco.vision] is configured, evaluates 5-ray
+  // CPU occlusion per tag and writes /sim/state/vision on every tick.
   void AfterTick(uint64_t now_us) override;
-  // /sim/state/match and /sim/telemetry/pieces, whatever the config, so
-  // --describe's probe and the run declare the same endpoints.
+  // /sim/state/match, /sim/telemetry/pieces, /sim/state/wheels, and
+  // /sim/state/vision, whatever the config, so --describe's probe and the run
+  // declare the same endpoints.
   event::Manifest Topics() const override;
-  // /sim/telemetry/pieces's ring: hardware::sim::kPiecesSlots.
+  // /sim/telemetry/pieces's ring: hardware::sim::kPiecesSlots; all others 0
+  // (MAX_SLOTS).
   uint32_t TopicSlots(std::size_t index) const override;
   void Counts(std::span<TopicCount> out) const override;
   void Finish() override;
@@ -127,14 +161,42 @@ class MujocoGatewayExtension final : public GatewayExtension {
   // The last /sim/telemetry/pieces message AfterTick built, and the AfterTick
   // calls so far (the first is tick 0).
   const ::sim::GamePieces& game_pieces() const { return pieces_; }
+  // The last /sim/state/wheels message AfterTick built (valid when the robot
+  // has swerve wheels).
+  const ::sim::WheelContacts& wheel_contacts() const { return wheels_; }
+  // The last /sim/state/vision message AfterTick built (valid when
+  // [simulation.mujoco.vision] is configured).
+  const ::sim::VisionVisibility& vision_visibility() const { return vision_; }
   uint64_t ticks() const { return ticks_; }
 
  private:
+  struct VisionCamera {
+    std::string name;
+    uint32_t camera_id{0};
+    std::array<double, 3> pos_m{};
+    std::array<double, 3> rpy_rad{};
+    double hfov_rad{0.0};
+    double vfov_rad{0.0};
+    double max_range_m{8.0};
+  };
+  struct VisionTag {
+    int id{0};
+    double size_m{0.1651};
+    std::array<double, 3> pos_m{};
+    std::array<double, 4> quat_wxyz{1.0, 0.0, 0.0, 0.0};
+    std::array<double, 3> normal{};
+    std::array<std::array<double, 3>, 5> points{};
+  };
+
   void ReportClock(std::string_view why);
   void PublishMatch(uint64_t now_us);
   void PublishPieces(uint64_t now_us);
+  void PublishWheels(uint64_t now_us);
+  void PublishVision(uint64_t now_us);
 
   Options options_;
+  hardware::sim::PlantPerturbations perturbations_{};
+  std::string sim_scene_out_;
   // The rules the plant runs, which outlive its steps.
   std::vector<std::unique_ptr<WorldRules>> rules_;
   std::unique_ptr<GameRules> game_;
@@ -147,6 +209,15 @@ class MujocoGatewayExtension final : public GatewayExtension {
   std::optional<ipc::Publisher<::sim::GamePieces>> pieces_publisher_;
   ::sim::GamePieces pieces_{};
   TopicCount pieces_count_;
+  std::optional<ipc::Publisher<::sim::WheelContacts>> wheels_publisher_;
+  ::sim::WheelContacts wheels_{};
+  TopicCount wheels_count_;
+  bool vision_enabled_{false};
+  std::vector<VisionCamera> vision_cameras_;
+  std::vector<VisionTag> vision_tags_;
+  std::optional<ipc::Publisher<::sim::VisionVisibility>> vision_publisher_;
+  ::sim::VisionVisibility vision_{};
+  TopicCount vision_count_;
   uint32_t pieces_every_{1};
   uint64_t ticks_{0};
   const hardware::sim::PhysicsSimBackend* backend_{nullptr};

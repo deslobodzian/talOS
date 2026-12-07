@@ -6959,5 +6959,127 @@ TEST(LauncherTest, StudioBridgeReceivesSimFlagIffSessionIsSimulation) {
   }
 }
 
+// REQ-DEV-56: the launcher passes `--sim-scene-out
+// <session_dir>/sim_scene.json` to `sim_gateway` (unless already supplied in
+// `sim_gateway_args`) and
+// `--sim-scene <session_dir>/sim_scene.json` to `studio_bridge` in simulation
+// sessions, while omitting `--sim-scene` on real-robot launches.
+TEST(LauncherTest, SimSceneFlagsWireGatewayAndStudioBridge) {
+  EXPECT_FALSE(HasSimulatorSimSceneOutArg({}));
+  EXPECT_FALSE(HasSimulatorSimSceneOutArg({"--physics", "--duration-s", "5"}));
+  EXPECT_TRUE(HasSimulatorSimSceneOutArg({"--sim-scene-out", "/tmp/s.json"}));
+  EXPECT_TRUE(HasSimulatorSimSceneOutArg({"--sim-scene-out=/tmp/s.json"}));
+
+  auto run_case = [](const std::string& tag, bool simulation,
+                     bool start_gateway,
+                     std::vector<std::string> custom_gw_args) {
+    auto options = SessionFixture(tag);
+    std::filesystem::remove_all(options.output_dir);
+    // Use a valid sim_gateway label matching the node-label rule so the graph
+    // lint passes without --allow-graph-errors.
+    const std::string cfg_path = TempPath(tag + "_robot.toml");
+    {
+      std::string toml = ReadFile(options.config_path);
+      const auto pos = toml.find("//example/sim:gateway");
+      if (pos != std::string::npos) {
+        toml.replace(pos, std::string_view{"//example/sim:gateway"}.size(),
+                     "//talOS/simulation:sim_gateway");
+      }
+      std::ofstream(cfg_path) << toml;
+    }
+    options.config_path = cfg_path;
+    options.simulation = simulation;
+    if (simulation) options.remote = "127.0.0.1";
+    options.start_sim_gateway = start_gateway;
+    options.sim_gateway_args = std::move(custom_gw_args);
+    options.start_studio_bridge = true;
+    options.max_restarts = 0;
+
+    const std::string invoked = TempPath(tag + "_invoked");
+    const std::string done_fifo = TempPath(tag + "_fifo");
+    std::filesystem::remove(invoked);
+    std::filesystem::remove(done_fifo);
+    EXPECT_EQ(::mkfifo(done_fifo.c_str(), 0600), 0);
+
+    options.binary_overrides["//example/alpha:node"] =
+        WriteStubNode(tag + "_alpha",
+                      "#!/bin/sh\n"
+                      "for arg in \"$@\"; do\n"
+                      "  if [ \"$arg\" = \"--describe\" ]; then\n"
+                      "    printf '%s\\n' '" +
+                          DescribeJson("alpha", "//example/alpha:node",
+                                       {Sender("/alpha/state")}) +
+                          "'\n"
+                          "    exit 0\n"
+                          "  fi\n"
+                          "done\n"
+                          "read _ < '" +
+                          done_fifo +
+                          "'\n"
+                          "exit 0\n");
+    options.binary_overrides["//talOS/simulation:sim_gateway"] = WriteStubNode(
+        tag + "_gw", RecordingStub("sim_gateway",
+                                   "//talOS/simulation:sim_gateway", invoked));
+    options.binary_overrides["//studio/bridge:studio_bridge"] = WriteStubNode(
+        tag + "_bridge",
+        BridgeDescribeThen("echo \"studio_bridge $*\" >> '" + invoked +
+                           "'\necho ok > '" + done_fifo + "'\nexit 0\n"));
+
+    const int rc = Launcher{options}.Run();
+    const std::string session_dir =
+        options.output_dir + "/" + std::to_string(options.session_id);
+    const std::string launched = ReadFile(invoked);
+    std::filesystem::remove_all(options.output_dir);
+    std::filesystem::remove(cfg_path);
+    std::filesystem::remove(invoked);
+    std::filesystem::remove(done_fifo);
+    return std::tuple{rc, session_dir, launched};
+  };
+
+  // 1. Default simulation launch with both sim_gateway and studio_bridge.
+  {
+    const auto [rc, session_dir, launched] =
+        run_case("sim_scene_default", /*simulation=*/true,
+                 /*start_gateway=*/true, {});
+    ASSERT_EQ(rc, 0) << launched;
+    const std::string expected_scene =
+        session_dir + "/" + std::string{kSimSceneFile};
+    EXPECT_NE(launched.find("--sim-scene-out " + expected_scene),
+              std::string::npos)
+        << launched;
+    EXPECT_NE(launched.find("--sim-scene " + expected_scene), std::string::npos)
+        << launched;
+  }
+
+  // 2. Caller-supplied --sim-scene-out is preserved and launcher does not
+  // inject a second default path into sim_gateway.
+  {
+    const std::string custom_path = TempPath("custom_sim_scene.json");
+    const auto [rc, session_dir, launched] =
+        run_case("sim_scene_custom", /*simulation=*/true,
+                 /*start_gateway=*/true, {"--sim-scene-out", custom_path});
+    ASSERT_EQ(rc, 0) << launched;
+    const std::string default_scene =
+        session_dir + "/" + std::string{kSimSceneFile};
+    EXPECT_NE(launched.find("--sim-scene-out " + custom_path),
+              std::string::npos)
+        << launched;
+    EXPECT_EQ(launched.find("--sim-scene-out " + default_scene),
+              std::string::npos)
+        << launched;
+    EXPECT_NE(launched.find("--sim-scene " + default_scene), std::string::npos)
+        << launched;
+  }
+
+  // 3. Non-simulation launch omits --sim-scene from studio_bridge.
+  {
+    const auto [rc, session_dir, launched] =
+        run_case("sim_scene_robot", /*simulation=*/false,
+                 /*start_gateway=*/false, {});
+    ASSERT_EQ(rc, 0) << launched;
+    EXPECT_EQ(launched.find("--sim-scene"), std::string::npos) << launched;
+  }
+}
+
 }  // namespace
 }  // namespace talos::launcher

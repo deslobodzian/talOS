@@ -452,7 +452,12 @@ is not quarantined is pending. Until then `sim_gateway` holds its
 schedules' time-zero state, so a slow-starting node never misses its opening
 mode or joystick window, and a restarted gateway rejoins the same schedule
 partway; passing `--sim-gateway-arg --schedule-start-file` leaves coordination
-to the caller. Repeat `--sim-gateway-arg ARG` to
+to the caller. Likewise, unless `--sim-gateway-arg` already supplies
+`--sim-scene-out`, the launcher passes
+`--sim-scene-out <output_dir>/<session_id>/sim_scene.json` at runtime so a
+MuJoCo gateway exports its bounded static scene descriptor beside the session
+manifest (an analytic `sim_gateway` accepts and ignores it; REQ-DEV-56). Repeat
+`--sim-gateway-arg ARG` to
 forward further arguments verbatim, in order, after those, to **both** its
 `--describe` probe and runtime. The forwarding flag requires
 `--start-sim-gateway`, and a `--port` or `--remote-port` among its values is
@@ -548,7 +553,10 @@ no bridge: the flag adds none to the roster and the launcher says the bundle
 carries no Studio. The bridge answers `--describe`
 like any other node, and the launcher starts it with `--session-id`, the
 session's `graph.json` as `--declared`, the session's `manifest.json` as
-`--manifest`, and `--sim` in simulation; its stdout and stderr land in
+`--manifest`, and `--sim` plus
+`--sim-scene <output_dir>/<session_id>/sim_scene.json` in simulation
+(`studio_bridge` serves `GET /sim/scene.json` when present and returns 404 when
+absent; REQ-DEV-56); its stdout and stderr land in
 `<output_dir>/<session_id>/studio_bridge.log` (plaintext, not a `.tlog`) beside
 the manifest, like every member's [output](#node-output), but are not echoed to
 the launcher's stdout.

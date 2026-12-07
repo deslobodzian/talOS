@@ -1670,6 +1670,12 @@ void Launcher::PrepareLaunch(const NodeSpec& spec,
                                options_.output_dir + "/" +
                                    std::string{kSimScheduleStartFile}});
     }
+    if (!options_.output_dir.empty() &&
+        !HasSimulatorSimSceneOutArg(options_.sim_gateway_args)) {
+      args.insert(args.end(),
+                  {"--sim-scene-out",
+                   options_.output_dir + "/" + std::string{kSimSceneFile}});
+    }
   } else {
     args.insert(args.end(),
                 {"--session-id", std::to_string(options_.session_id), "--log"});

@@ -35,10 +35,12 @@ robot_model = "arm.xml"
 
 class LauncherDescribeTest(unittest.TestCase):
 
-    # REQ-DEV-37, REQ-DEV-40, REQ-DEV-43: `launcher --sim --start-sim-gateway
-    # --describe-only` on a config selecting the MuJoCo gateway exits 0 with
-    # the sim_gateway member described, /sim/state, /sim/state/match, and
-    # /sim/telemetry/pieces (8 slots) among its endpoints, and no graph errors.
+    # REQ-DEV-37, REQ-DEV-40, REQ-DEV-43, REQ-DEV-53, REQ-DEV-54:
+    # `launcher --sim --start-sim-gateway --describe-only` on a config
+    # selecting the MuJoCo gateway exits 0 with the sim_gateway member
+    # described, /sim/state, /sim/state/chassis, /sim/state/match,
+    # /sim/state/wheels, /sim/state/vision, and /sim/telemetry/pieces (8 slots)
+    # among its endpoints, and no graph errors.
     def test_launcher_accepts_the_mujoco_gateway(self):
         r = runfiles.Create()
         launcher = r.Rlocation(os.environ["LAUNCHER"])
@@ -78,7 +80,10 @@ class LauncherDescribeTest(unittest.TestCase):
                          "//talOS/simulation/mujoco:sim_gateway", gateway)
         sources = {source["name"]: source for source in gateway["sources"]}
         self.assertIn("/sim/state", sources, gateway)
+        self.assertIn("/sim/state/chassis", sources, gateway)
         self.assertIn("/sim/state/match", sources, gateway)
+        self.assertIn("/sim/state/wheels", sources, gateway)
+        self.assertIn("/sim/state/vision", sources, gateway)
         self.assertIn("/sim/telemetry/pieces", sources, gateway)
         self.assertEqual(sources["/sim/telemetry/pieces"].get("slots"),
                          PIECES_SLOTS, gateway)

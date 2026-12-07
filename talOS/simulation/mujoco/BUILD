@@ -159,10 +159,11 @@ talos_mujoco_gateway(
 
 # The program's GatewayExtension: assembles the world from the config's
 # [simulation.mujoco] with the robot's scripted shooters and optional game
-# rules, checks config [simulation.start_pose] against `field_centre`, feeds
-# the rules the match, publishes /sim/state/match and /sim/telemetry/pieces,
-# and reports the plant's clock. A library so the component tests drive it in
-# process.
+# rules, applies pre-compile perturbations, checks config [simulation.start_pose]
+# against `field_centre`, exports bounded sim_scene.json when requested, feeds
+# the rules the match, publishes /sim/state/match, /sim/telemetry/pieces,
+# /sim/state/wheels, and /sim/state/vision, and reports the plant's clock.
+# A library so the component tests drive it in process.
 cc_library(
     name = "gateway_extension",
     srcs = ["gateway_extension.cc"],
@@ -183,6 +184,7 @@ cc_library(
         "//talOS/simulation:gateway_main",
         "//talOS/simulation:plant_clock",
         "@mujoco",
+        "@nlohmann_json//:json",
     ],
 )
 
@@ -330,9 +332,12 @@ cc_test(
     ],
 )
 
-# REQ-DEV-37: Configure refuses each analytic chassis key and flag when the
-# model owns the chassis, and accepts them with a welded root; the robot
-# starts at --start-pose, else the config's start pose, else the default.
+# REQ-DEV-37, REQ-DEV-40, REQ-DEV-43, REQ-DEV-53, REQ-DEV-54, REQ-DEV-56:
+# Configure refuses each analytic chassis key and flag when the model owns the
+# chassis, and accepts them with a welded root; the robot starts at
+# --start-pose, else the config's start pose, else the default; pre-compile
+# perturbations, 20 Hz /sim/state/wheels, FNV-1a /sim/state/vision occlusion
+# bitmasks, and bounded atomic sim_scene.json export.
 cc_test(
     name = "gateway_extension_test",
     size = "small",
@@ -351,8 +356,13 @@ cc_test(
         "//talOS/configuration",
         "//talOS/driver_station",
         "//talOS/hardware",
+        "//talOS/hardware:sim_messages",
+        "//talOS/hardware:sim_rings",
+        "//talOS/node:allocation_probe",
         "//talOS/simulation:gateway_main",
         "@googletest//:gtest_main",
+        "@mujoco",
+        "@nlohmann_json//:json",
         "@rules_cc//cc/runfiles",
     ],
 )

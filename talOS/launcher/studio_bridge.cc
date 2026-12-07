@@ -94,7 +94,13 @@ StudioBridge::StudioBridge(std::size_t index, const NodeSpec& spec,
               options.heartbeat_periods),
           std::chrono::milliseconds{options.heartbeat_startup_grace_ms},
           options.construction_timeout} {
-  if (options.simulation) args_.push_back("--sim");
+  if (options.simulation) {
+    args_.push_back("--sim");
+    if (!options.output_dir.empty()) {
+      args_.push_back("--sim-scene");
+      args_.push_back(options.output_dir + "/" + std::string{kSimSceneFile});
+    }
+  }
   proc.log_path.clear();
 }
 

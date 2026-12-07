@@ -185,8 +185,11 @@ class ScopedChild {
 void UnlinkTestShm() {
   if (!ShmObjectName(introspect::kRegistryPath).starts_with("/~")) return;
   ::shm_unlink(ShmObjectName(::sim::topics::kState).c_str());
+  ::shm_unlink(ShmObjectName(::sim::topics::kChassis).c_str());
   ::shm_unlink(ShmObjectName(::sim::topics::kMatchState).c_str());
   ::shm_unlink(ShmObjectName(::sim::topics::kPieces).c_str());
+  ::shm_unlink(ShmObjectName(::sim::topics::kWheels).c_str());
+  ::shm_unlink(ShmObjectName(::sim::topics::kVision).c_str());
   introspect::RegistryMapping::unlink();
 }
 
@@ -585,6 +588,10 @@ TEST_F(MujocoGatewayMatch, LiveRowDeclaresWhatDescribeDeclares) {
                sizeof(::sim::MatchState));
   expect_topic(::sim::topics::kPieces, schema::Of<::sim::GamePieces>(),
                sizeof(::sim::GamePieces));
+  expect_topic(::sim::topics::kWheels, schema::Of<::sim::WheelContacts>(),
+               sizeof(::sim::WheelContacts));
+  expect_topic(::sim::topics::kVision, schema::Of<::sim::VisionVisibility>(),
+               sizeof(::sim::VisionVisibility));
   ASSERT_TRUE(run_->row.has_value()) << run_->log;
   EXPECT_EQ(introspect::naming::LiveEndpointMismatch(described.sources,
                                                      run_->row->sources),

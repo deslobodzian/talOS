@@ -33,9 +33,10 @@ stays analytic, and a digital input with `sim_sensor` reads the model's
 sensor. It runs the simulator's own program (`RunSimGateway`,
 `talOS/simulation/gateway_main.h`) with `MujocoGatewayExtension`
 (`gateway_extension.h`), so it describes and registers as the roster member
-`sim_gateway` with the same `/sim/state` publication and reports the
-`sim_gateway` program in its State; its target label differs, and it also
-publishes `/sim/state/match` and `/sim/telemetry/pieces` (below).
+`sim_gateway` with the same `/sim/state` and `/sim/state/chassis` publications
+and reports the `sim_gateway` program in its State; its target label differs,
+and it also publishes `/sim/state/match`, `/sim/telemetry/pieces`,
+`/sim/state/wheels`, and `/sim/state/vision` (below).
 
 **The match.** Before the plant's first step the program adds the world
 rules: the robot model's scripted shooters (below), if it has any, then the
@@ -85,6 +86,51 @@ in play). Only Studio's bridge reads it
 node observes state and status topics only, so the telemetry feed and its
 recording carry no piece positions. It too is declared whatever the
 config.
+
+**Pre-compile perturbations, 6-DoF chassis, and wheel contacts** (REQ-DEV-53).
+Before `mj_compile`, `MujocoPlant` applies CLI perturbation flags forwarded via
+`SetPerturbations`: `--friction-scale` scales sliding friction (`friction[0]`)
+on swerve wheel geoms (or high-priority colliding robot geoms when no swerve
+modules exist, elevating wheel `priority` to at least 1 so MuJoCo 3.17.0
+`mj_contactParam` takes friction exclusively from the wheel geom over
+`carpet_robot`), `--mass-scale` scales robot subtree body masses and inertia
+tensors proportionally, `--cg-offset-m` shifts the robot root's inertial
+`ipos` (adopting the standalone compiled inertial first if the root inferred
+inertia from geoms), and `--wheel-radius-scale` scales swerve wheel sphere
+radii together with each module mount's `pos[2]` so wheel bottoms stay grounded
+on the carpet. Every field is validated fail-closed before compiling; identity
+perturbations make zero edits to the spec. On every step, `PlantChassis`
+extracts full 6-DoF pose and twist (`x_m`, `y_m`, `z_m`, intrinsic ZYX
+`roll_rad`, `pitch_rad`, continuous unwrapped `yaw_rad`, linear `vx/vy/vz_mps`,
+and angular `wx/wy/wz_radps` with `omega_radps = wz_radps`), which the gateway
+publishes on `/sim/state/chassis` (`sim.ChassisPose`). When the robot has
+swerve modules (up to 8, discovered in deterministic body order),
+`MujocoGatewayExtension` publishes `/sim/state/wheels` (`sim.WheelContacts`:
+`steer_rad`, `wheel_speed_rps`, summed `mj_contactForce` `normal_force_n`, and
+contact-plane tangential `slip_mps`, 0 when airborne) at the same 20 Hz cadence
+as `/sim/telemetry/pieces` (`PiecesEveryTicks`).
+
+**Vision ray occlusion** (REQ-DEV-54). When `[simulation.mujoco.vision]` is
+configured (`field_layout` WPILib AprilTag JSON, `tag_size_m`, and up to 8
+`cameras` subsystem names whose mount extrinsics live in
+`[subsystems.<name>.camera]` with `[subsystems.<name>.mount]` fallback),
+`MujocoGatewayExtension` hashes each camera node name with deterministic 32-bit
+FNV-1a (`VisionCameraId`), transforms each camera origin through the full 6-DoF
+chassis pose on every tick, and evaluates front-facing plus 5 deterministic CPU
+`mj_ray` queries per tag (tag center and 4 corners in the tag's local YZ plane,
+`geomgroup = {1, 1, 1, 0, 0, 0}` excluding `carpet_robot` group 3 and visual
+sites group 4, `bodyexclude = robot_root_body`, `backing_clearance_m = 0.02` m).
+Tags whose 5 rays are clear set bit `(id - 1)` in `/sim/state/vision`
+(`sim.VisionVisibility`). Both `/sim/state/wheels` and `/sim/state/vision` are
+declared in `Topics()` whatever the config so `--describe` and live runs agree.
+
+**Static 3D scene export** (REQ-DEV-56). When `--sim-scene-out PATH` is passed,
+`MujocoGatewayExtension::Configure` extracts static field structure primitives
+(`contype & 1`, non-robot, non-plane `box`/`cylinder`/`sphere`/`capsule` geoms),
+robot frame/bumper/wheel/module anchors, configured cameras, and field tags and
+writes `PATH` atomically (`<PATH>.tmp` -> rename) matching
+`studio/src/data/sim_scene.ts` (`version: 1`), trimming trailing field geoms if
+needed so the file never exceeds 256 KiB (`kMaxSimSceneBytes`).
 
 A config selects a gateway in `[robot] sim_gateway`
 (`"//talOS/simulation/mujoco:sim_gateway"`,
@@ -597,7 +643,8 @@ diverging model; a 10-tick (50 ms) run with `field_model`; and a run of
 `launcher_describe_test` (integration) runs the launcher's `--sim
 --start-sim-gateway --describe-only` on a config naming the program: the graph
 is accepted with no error diagnostics, with the `sim_gateway` member described
-and `/sim/state`, `/sim/state/match` and `/sim/telemetry/pieces` (8 slots)
+and `/sim/state`, `/sim/state/chassis`, `/sim/state/match`,
+`/sim/state/wheels`, `/sim/state/vision`, and `/sim/telemetry/pieces` (8 slots)
 among its endpoints. `testdata/` holds small models and configs (an arm on a
 welded root, a free-root rover with a rangefinder input, a model reading an
 unlisted mesh).

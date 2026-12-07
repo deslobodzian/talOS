@@ -50,6 +50,55 @@ struct PlantModel {
   // tree, an applied force or a written qpos or qvel wakes it. Never a
   // robot tree: MakePlant sets each to mjSLEEP_NEVER.
   bool sleeping{false};
+  // Deterministic pre-compile physical perturbation overrides applied to the
+  // robot mjSpec before mj_compile (REQ-DEV-53). Default is identity.
+  hardware::sim::PlantPerturbations perturbations{};
+};
+
+// Maximum swerve wheel modules reported per robot (matches sim.WheelContacts).
+inline constexpr std::size_t kMaxWheelModules = 8;
+
+// Per-wheel contact kinematics and load snapshot from MuJoCo contacts
+// (REQ-DEV-53).
+struct WheelContactSample {
+  float steer_rad{0.0F};
+  float wheel_speed_rps{0.0F};
+  float normal_force_n{0.0F};
+  float slip_mps{0.0F};
+};
+
+// Static primitive geom extracted from the compiled field model for
+// sim_scene.json export (REQ-DEV-56).
+struct SceneGeom {
+  enum class Kind { kBox, kCylinder, kSphere, kCapsule };
+  std::string name;
+  Kind kind{Kind::kBox};
+  std::array<double, 3> pos_m{};
+  std::array<double, 4> quat_wxyz{1.0, 0.0, 0.0, 0.0};
+  std::array<double, 3> size_m{};
+  std::array<double, 4> rgba{0.5, 0.5, 0.5, 1.0};
+};
+
+struct SceneModule {
+  std::string name;
+  std::array<double, 3> pos_m{};
+};
+
+struct SceneRobot {
+  std::array<double, 3> frame_m{};
+  std::array<double, 3> bumper_m{};
+  double bumper_z_m{0.0};
+  double wheel_radius_m{0.0508};
+  double wheel_width_m{0.038};
+  std::vector<SceneModule> modules;
+};
+
+struct StaticScene {
+  double field_length_m{16.0};
+  double field_width_m{8.0};
+  bool has_field_dimensions{false};
+  std::vector<SceneGeom> field_geoms;
+  std::optional<SceneRobot> robot;
 };
 
 class MujocoPlant final : public hardware::sim::ExternalPlant {
@@ -111,6 +160,25 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   // The robot model's root body in model(): every robot body is in its
   // subtree (body_rootid), and no other body is.
   int robot_root_body() const { return root_body_; }
+  // Swerve wheel modules discovered on the robot in deterministic body order
+  // (up to kMaxWheelModules; 0 for non-swerve models).
+  std::size_t wheel_count() const { return wheels_.size(); }
+  // Fills `out` with per-wheel steer angle, wheel spin speed, contact normal
+  // force, and contact-plane tangential slip (0 when airborne) in module
+  // order. Zero allocation. Returns the number of entries written.
+  std::size_t QueryWheelContacts(std::span<WheelContactSample> out) const;
+  // Deterministic CPU ray occlusion query (REQ-DEV-54): casts a ray from
+  // `origin` to `target` against geom groups {0, 1, 2} (excluding carpet_robot
+  // group 3 and visual sites group 4) with `flg_static = 1` and `bodyexclude =
+  // ignore_body_id`. Returns false on invalid input or when any geom is struck
+  // strictly nearer than `dist(origin, target) - backing_clearance_m`.
+  bool IsRayClear(const double origin[3], const double target[3],
+                  double backing_clearance_m = 0.02,
+                  int ignore_body_id = -1) const;
+  // Extracts static field obstacles (`contype & 1`, non-robot, non-plane
+  // primitive geoms) and robot frame/bumper/wheel/module anchors from the
+  // compiled model for sim_scene.json export (REQ-DEV-56).
+  StaticScene ExtractStaticScene() const;
 
   // World rules (world_rules.h). Before the first Step; not owned; run in the
   // order added. Calls Attach, then mj_forward and mj_step's position,
@@ -165,6 +233,17 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
     bool rangefinder{false};
     double cutoff{};
   };
+  // One swerve module discovered at MakePlant in deterministic body order.
+  struct SwerveWheel {
+    std::string name;
+    int steer_body{-1};
+    int steer_qpos_adr{-1};
+    int wheel_body{-1};
+    int drive_dof_adr{-1};
+    int wheel_geom{-1};
+    double radius_m{0.0};
+    std::array<double, 3> mount_pos_m{};  // wheel center in root_body_ frame
+  };
 
   MujocoPlant() = default;
   // Brings positions, tendons, transmissions and (for a free root) body
@@ -182,6 +261,7 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   std::vector<hardware::sim::PlantRotor> rotors_;  // by motor of the last Bind
   std::vector<bool> overspeed_;                    // by entry of bound_
   std::vector<Input> inputs_;
+  std::vector<SwerveWheel> wheels_;
   std::vector<Binding> bindings_;
   std::string binding_table_;
   uint64_t overspeed_excursions_{};

@@ -273,6 +273,10 @@ inline constexpr std::string_view kStudioBridgeName = "studio_bridge";
 // (PrepareLaunch, Supervise), stamped and written by the session file thread
 // (SessionFileJob::kScheduleStart).
 inline constexpr std::string_view kSimScheduleStartFile = "sim_schedule_start";
+// Static 3D scene descriptor exported once at configure by a MuJoCo
+// simulation gateway (`--sim-scene-out`) and served read-only by
+// `studio_bridge` (`--sim-scene`) (REQ-DEV-56).
+inline constexpr std::string_view kSimSceneFile = "sim_scene.json";
 
 // Resolves a node target to an executable path: an override (bundle manifest
 // or test) wins, then the target's bazel-bin output relative to the
@@ -337,6 +341,11 @@ bool IsSimulatorPortArg(std::string_view arg);
 // schedule coordination to that caller instead of passing and writing
 // kSimScheduleStartFile.
 bool HasSimulatorScheduleStartArg(const std::vector<std::string>& args);
+
+// Whether `args` (--sim-gateway-arg values) already passes --sim-scene-out:
+// when a caller supplies its own path, the launcher leaves it untouched
+// instead of passing <session_dir>/sim_scene.json (REQ-DEV-56).
+bool HasSimulatorSimSceneOutArg(const std::vector<std::string>& args);
 
 // The roster: the hardware bridge (with ControllerArgs), the subsystems, the
 // sim gateway under --sim-gateway (with SimulatorArgs), and the Studio bridge

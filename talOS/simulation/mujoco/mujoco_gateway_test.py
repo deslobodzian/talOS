@@ -36,7 +36,10 @@ _DEFAULT_SLOTS = 1024
 # Shared-memory segments //talOS/simulation/mujoco:sim_gateway can create.
 _GATEWAY_SHM_TOPICS = (
     "/sim/state",
+    "/sim/state/chassis",
     "/sim/state/match",
+    "/sim/state/wheels",
+    "/sim/state/vision",
     "/sim/telemetry/pieces",
     "/talos_registry.6",
 )
@@ -223,10 +226,11 @@ _DIVERGING = """<mujoco><compiler angle="radian"/><worldbody>
 
 class MujocoGatewayTest(unittest.TestCase):
 
-    # REQ-DEV-37, REQ-DEV-40, REQ-DEV-43: the same roster member as
-    # sim_gateway --physics (name, /sim/state, schema) plus /sim/state/match
-    # and /sim/telemetry/pieces, so the launcher and the graph lint see the
-    # program's label, the match and the game pieces.
+    # REQ-DEV-37, REQ-DEV-40, REQ-DEV-43, REQ-DEV-53, REQ-DEV-54: the same
+    # roster member as sim_gateway --physics (name, /sim/state,
+    # /sim/state/chassis, schemas) plus /sim/state/match,
+    # /sim/telemetry/pieces, /sim/state/wheels, and /sim/state/vision, so the
+    # launcher and the graph lint see all of the program's endpoints.
     def test_describes_as_sim_gateway_physics_with_the_match(self):
         mujoco = _run("--describe")
         self.assertEqual(mujoco.returncode, 0, mujoco.stderr)
@@ -239,20 +243,20 @@ class MujocoGatewayTest(unittest.TestCase):
         self.assertEqual(mujoco_json.pop("target"),
                          "//talOS/simulation/mujoco:sim_gateway")
         plain_json.pop("target")
-        match = [source for source in mujoco_json["sources"]
-                 if source["name"] == "/sim/state/match"]
-        self.assertEqual(len(match), 1, mujoco_json["sources"])
-        self.assertEqual(match[0]["schema"], "sim.MatchState")
-        self.assertEqual(match[0]["kind"], "SENDER")
-        self.assertEqual(match[0]["slots"], _DEFAULT_SLOTS)
-        mujoco_json["sources"].remove(match[0])
-        pieces = [source for source in mujoco_json["sources"]
-                  if source["name"] == "/sim/telemetry/pieces"]
-        self.assertEqual(len(pieces), 1, mujoco_json["sources"])
-        self.assertEqual(pieces[0]["schema"], "sim.GamePieces")
-        self.assertEqual(pieces[0]["kind"], "SENDER")
-        self.assertEqual(pieces[0]["slots"], _PIECES_SLOTS)
-        mujoco_json["sources"].remove(pieces[0])
+        expected_extra = (
+            ("/sim/state/match", "sim.MatchState", _DEFAULT_SLOTS),
+            ("/sim/telemetry/pieces", "sim.GamePieces", _PIECES_SLOTS),
+            ("/sim/state/wheels", "sim.WheelContacts", _DEFAULT_SLOTS),
+            ("/sim/state/vision", "sim.VisionVisibility", _DEFAULT_SLOTS),
+        )
+        for topic_name, schema_name, slots in expected_extra:
+            found = [source for source in mujoco_json["sources"]
+                     if source["name"] == topic_name]
+            self.assertEqual(len(found), 1, (topic_name, mujoco_json["sources"]))
+            self.assertEqual(found[0]["schema"], schema_name)
+            self.assertEqual(found[0]["kind"], "SENDER")
+            self.assertEqual(found[0]["slots"], slots)
+            mujoco_json["sources"].remove(found[0])
         self.assertEqual(mujoco_json, plain_json)
 
     # REQ-DEV-37: refused before the socket opens, exit 1, naming the key or
