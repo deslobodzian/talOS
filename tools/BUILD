@@ -8,6 +8,8 @@ load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 # (examples/robot_repo/BUILD.bazel).
 exports_files([
     "deploy.sh",
+    "deploy_remote.sh",
+    "mac_mini_setup.sh",
     "sync_manifest.bzl",
     "sync_manifest.py",
     "trace.py",
@@ -997,6 +999,46 @@ py_test(
     ],
     legacy_create_init = False,
     deps = ["@rules_python//python/runfiles"],
+)
+
+# tools/mac_mini_setup.sh: macOS competition coprocessor hardening and audit
+# (delegates boot-check and enable-boot to tools/deploy.sh, and optional build
+# host setup to tools/setup.sh) against stubbed macOS system tools.
+py_test(
+    name = "mac_mini_setup_test",
+    size = "small",
+    srcs = ["mac_mini_setup_test.py"],
+    data = [
+        "deploy.sh",
+        "mac_mini_setup.sh",
+        "setup.sh",
+    ],
+    legacy_create_init = False,
+    shard_count = 2,
+    deps = [
+        ":sharded_test_loader",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# tools/deploy_remote.sh: pit-laptop to Mac mini remote deploy wrapper
+# (remote-build + push modes, Mach-O arm64 check, enabled-robot refusal,
+# post-restart live manifest verification, status/rollback/logs/fetch/check).
+py_test(
+    name = "deploy_remote_test",
+    size = "small",
+    srcs = ["deploy_remote_test.py"],
+    data = [
+        "deploy.sh",
+        "deploy_remote.sh",
+        "mac_mini_setup.sh",
+    ],
+    legacy_create_init = False,
+    shard_count = 4,
+    deps = [
+        ":sharded_test_loader",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 # scripts/gcp-spot-run.sh and GCP Spot CI workflows: verifies git bundle
