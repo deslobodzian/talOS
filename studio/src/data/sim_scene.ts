@@ -395,35 +395,38 @@ export function resolveViewportPoses(
     chassisReading: {pose: Pose; stale: boolean}|null,
     snapshot: Snapshot|null|undefined,
     dictionary: readonly ChannelInfo[] = [],
-    poseTopic?: string): ViewportPoses {
+    poseTopic?: string,
+    truthStale?: boolean): ViewportPoses {
   const validChassis = chassisReading && isFinitePoseValue(chassisReading.pose) ?
       chassisReading : null;
   const truth = simChassisPose(snapshot);
   const estimate = estimatedPose2d(snapshot, dictionary, poseTopic);
 
-  if (!validChassis) {
-    return {primary: null, ghost: null, delta: null};
-  }
-
   // Case A: Full 6-DoF sim truth channel is present -> render it as the 6-DoF
-  // primary robot and overlay the 2D estimate (from estimator channels or from
-  // chassisReading if pose_topic points to the estimator).
+  // primary robot even if [studio] pose_topic (e.g. /pose_estimator/state) is
+  // currently invalid or absent, and overlay the 2D estimate when available.
   if (truth && truth.has3d) {
-    const est = estimate ??
-        (poseTopic && poseTopic.replace(/^\/+/, '').startsWith('sim/') ?
-             null :
-             {x: validChassis.pose.x, y: validChassis.pose.y, yaw: validChassis.pose.yaw});
+    const estFromChassis = validChassis &&
+            !(poseTopic && poseTopic.replace(/^\/+/, '').startsWith('sim/')) ?
+        {x: validChassis.pose.x, y: validChassis.pose.y, yaw: validChassis.pose.yaw} :
+        null;
+    const est = estimate ?? estFromChassis;
     // Avoid duplicating identical pose as a ghost if pose_topic was already
     // `/sim/state/chassis` and no separate estimator exists.
     const distinctEstimate = est && (estimate !== null ||
         Math.hypot(est.x - truth.pose.x, est.y - truth.pose.y) > 1e-6 ||
         Math.abs(est.yaw - truth.pose.yaw) > 1e-6);
     const ghostPose = distinctEstimate ? est : null;
+    const isTruthStale = truthStale ?? (validChassis ? validChassis.stale : false);
     return {
-      primary: {pose: truth.pose, stale: validChassis.stale, source: 'truth'},
+      primary: {pose: truth.pose, stale: isTruthStale, source: 'truth'},
       ghost: ghostPose ? {pose: ghostPose, kind: 'estimate'} : null,
       delta: ghostPose ? poseError(ghostPose, truth.pose) : null
     };
+  }
+
+  if (!validChassis) {
+    return {primary: null, ghost: null, delta: null};
   }
 
   // Case B: 2D sim truth is present alongside a chassis pose (e.g. demo or 2D sim).

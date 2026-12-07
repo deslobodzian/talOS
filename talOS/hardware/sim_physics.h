@@ -71,9 +71,10 @@
 // Explicit sim clock, deterministic stepping. Read() derives dt from
 // state.sample_time_us deltas, so Gateway ticks with explicit timestamps are
 // exactly reproducible; Step() advances the models without a Gateway. No
-// wall-clock or randomness is consulted anywhere here. Scheduling and UDP
-// timing (period_us pacing, link latency) stay endpoint concerns and are
-// tested separately.
+// wall-clock or non-deterministic randomness is consulted anywhere here
+// (opt-in noise/jitter uses an explicit seeded SplitMix64 PRNG). Scheduling
+// and UDP timing (period_us pacing, link latency) stay endpoint concerns and
+// are tested separately.
 //
 // External plant (SetPlant, sim_plant.h). A plant such as the MuJoCo world
 // integrates the motors it binds at Configure and, when its model owns it,

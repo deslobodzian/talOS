@@ -148,6 +148,22 @@ class SimSceneEndpointTest(unittest.TestCase):
                 self.assertEqual(status, 413)
                 self.assertEqual(headers.get("cache-control"), "no-store")
 
+                # 5b. Empty 0-byte scene file is rejected with 404 (not empty 200 JSON).
+                scene_path.write_bytes(b"")
+                status, headers, _ = http_request(port, "/sim/scene.json")
+                self.assertEqual(status, 404)
+                self.assertEqual(headers.get("cache-control"), "no-store")
+
+                # 5c. Symlinked scene file is refused with 404 via O_NOFOLLOW (REQ-SAFE-35).
+                outside = scene_path.parent / "outside_secret.json"
+                outside.write_bytes(scene_bytes)
+                scene_path.unlink()
+                scene_path.symlink_to(outside)
+                status, headers, _ = http_request(port, "/sim/scene.json")
+                self.assertEqual(status, 404)
+                self.assertEqual(headers.get("cache-control"), "no-store")
+                scene_path.unlink()
+
                 # Restore valid scene and verify non-GET methods are refused (REQ-SAFE-35).
                 scene_path.write_bytes(scene_bytes)
                 for method in ("POST", "PUT", "DELETE"):

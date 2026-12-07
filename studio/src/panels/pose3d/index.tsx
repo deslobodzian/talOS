@@ -17,6 +17,7 @@ import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js';
 import type {Pose} from '../../core';
 import {
   useActions,
+  useChannelStale,
   useChassis,
   useDictionary,
   useManifest,
@@ -479,21 +480,21 @@ function Pose3dPanel({config: rawConfig, setConfig}: PanelProps<Pose3dConfig>) {
   const actions = useActions();
   const {manifest} = useManifest();
   const simScene = useSimScene();
+  const simChassisStale = useChannelStale('sim/state/chassis/x_m');
 
-  const fieldDims = manifest?.field ??
-      (simScene.scene ?
-           {length_m: simScene.scene.field.length_m,
-            width_m: simScene.scene.field.width_m} :
-           null);
-  const {slab, grid_m: gridM, centre} = floorOf(fieldDims);
+  // REQ-DEV-51: floor slab comes strictly from [field] in robot.toml; with no
+  // [field], show only the metric grid and origin axes (plus any scene geoms).
+  const {slab, grid_m: gridM, centre} = floorOf(manifest?.field ?? null);
   const robotGeom = useMemo(
       () => resolveRobotGeometry(simScene.scene?.robot ?? null),
       [simScene.scene?.robot]);
 
   const poses = useMemo(
       () => resolveViewportPoses(
-          reading, snapshot, dictionary, recorded?.bounds.pose_topic),
-      [reading, snapshot, dictionary, recorded?.bounds.pose_topic]);
+          reading, snapshot, dictionary, recorded?.bounds.pose_topic,
+          simChassisStale),
+      [reading, snapshot, dictionary, recorded?.bounds.pose_topic,
+       simChassisStale]);
   const validReading = poses.primary;
 
   const wheels = useMemo(() => readWheelContacts(snapshot), [snapshot]);

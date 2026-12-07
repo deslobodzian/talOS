@@ -1645,11 +1645,15 @@ int main(int argc, char** argv) try {
   app.get("/sim/scene.json", [&](auto* res, auto*) {
     // Read-only static 3D scene exported once by the simulator (REQ-DEV-56,
     // REQ-SAFE-35). Served over HTTP only (0 B/s WebSocket budget), capped at
-    // 256 KiB via ReadBoundedFile, and never cached by browsers.
-    std::string body;
-    const BoundedReadStatus status =
-        ReadBoundedFile(sim_scene_path, kMaxSimSceneBytes, body);
-    if (status == BoundedReadStatus::kNotFound) {
+    // 256 KiB via ReadBoundedRegularFileWithStatus (rejects symlinks and empty
+    // files with 404), and never cached by browsers.
+    const studio::BoundedFileResult read =
+        sim_scene_path.empty()
+            ? studio::BoundedFileResult{studio::BoundedFileStatus::kNotFound,
+                                        {}}
+            : studio::ReadBoundedRegularFileWithStatus(sim_scene_path,
+                                                       kMaxSimSceneBytes);
+    if (read.status == studio::BoundedFileStatus::kNotFound) {
       res->writeStatus("404 Not Found")
           ->writeHeader("Content-Type", "text/plain; charset=utf-8")
           ->writeHeader("X-Content-Type-Options", "nosniff")
@@ -1657,7 +1661,7 @@ int main(int argc, char** argv) try {
           ->end("sim scene not found\n");
       return;
     }
-    if (status == BoundedReadStatus::kTooLarge) {
+    if (read.status == studio::BoundedFileStatus::kTooLarge) {
       res->writeStatus("413 Payload Too Large")
           ->writeHeader("Content-Type", "text/plain; charset=utf-8")
           ->writeHeader("X-Content-Type-Options", "nosniff")
@@ -1668,7 +1672,7 @@ int main(int argc, char** argv) try {
     res->writeHeader("Content-Type", "application/json; charset=utf-8")
         ->writeHeader("X-Content-Type-Options", "nosniff")
         ->writeHeader("Cache-Control", kLiveCacheControl)
-        ->end(body);
+        ->end(read.body);
   });
   app.get("/*", [&](auto* res, auto* req) {
     const std::string_view url = req->getUrl();

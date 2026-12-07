@@ -580,4 +580,28 @@ test('Pose3dPanel renders SSR-safely with honest HUD readouts and failure states
   });
   assert.match(bigHtml, /Pose unavailable/);
   assert.match(bigHtml, /role="alert"[^>]*>Sim scene exceeds 256 KiB limit/);
+
+  // 6-DoF /sim/state/chassis truth stays live when chassisReading (e.g.
+  // /pose_estimator/state) is null/unlocalized or stale.
+  const truthOnlySnap = makeSnapshot({
+    'sim/state/chassis/x_m': 3.5,
+    'sim/state/chassis/y_m': 2.0,
+    'sim/state/chassis/z_m': 0.08,
+    'sim/state/chassis/roll_rad': 0.04,
+    'sim/state/chassis/pitch_rad': -0.05,
+    'sim/state/chassis/yaw_rad': 0.25
+  });
+  const unlocalized = resolveViewportPoses(null, truthOnlySnap, [], '/pose_estimator/state', false);
+  assert.ok(unlocalized.primary);
+  assert.equal(unlocalized.primary.source, 'truth');
+  assert.equal(unlocalized.primary.stale, false);
+  assert.equal(unlocalized.primary.pose.z, 0.08);
+  assert.equal(unlocalized.ghost, null);
+
+  const staleEst = resolveViewportPoses(
+      {pose: {x: 3.4, y: 2.0, z: 0, roll: 0, pitch: 0, yaw: 0.2}, stale: true},
+      truthOnlySnap, [], '/pose_estimator/state', false);
+  assert.ok(staleEst.primary);
+  assert.equal(staleEst.primary.stale, false);
+  assert.ok(staleEst.ghost);
 });
