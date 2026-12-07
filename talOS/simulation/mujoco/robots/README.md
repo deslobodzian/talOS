@@ -5,7 +5,7 @@ model (MJCF) for [the MuJoCo gateway](../README.md#the-mujoco-gateway) from a
 parameter file that describes the robot by parts: a frame and bumpers, swerve
 modules, an intake ramp with rollers, a hopper whose floor falls to a feeder
 roller that gates a pocket, a flywheel with its hood, beam breaks and preload
-sites (REQ-DEV-41). Every part is built
+sites (REQ-DEV-41, REQ-DEV-53). Every part is built
 from primitives (boxes, cylinders, spheres) placed by the file's numbers; no
 CAD or mesh is read. `generate_robot.py` is stdlib Python 3.11.
 
@@ -50,12 +50,12 @@ each rule below, naming the key (`flywheel.exit_offset_m`,
 
 | Table | Keys |
 |---|---|
-| `[robot]` (required) | `name`, the model's name; `root`, `"free"` (a free joint: the model owns the chassis) or `"welded"` (fixed at the start pose); `mass_kg`, the whole robot: the chassis takes what the moving parts leave, and must get more than zero |
+| `[robot]` (required) | `name`, the model's name; `root`, `"free"` (a free joint: the model owns the chassis) or `"welded"` (fixed at the start pose); `mass_kg`, the whole robot: the chassis takes what the moving parts leave, and must get more than zero; optional `cg_height_m` (`> 0`), `cg_offset_x_m`, `cg_offset_y_m` (default `0.0` when `cg_height_m` is set): desired total robot CG in the robot frame, solved by composite mass-moment balance onto `chassis`; optional `moment_of_inertia_kg_m2` (`> 0`): desired total robot yaw $I_{zz}$ about that total CG, solved by parallel-axis subtraction of moving bodies and chassis CG offset (refused if residual inertia is `<= 0` or chassis `diaginertia` violates the rigid-body triangle inequality) |
 | `[game_piece]` (required) | `radius_m`, the piece the hopper, rollers, exit and preloads are sized for |
 | `[frame]` (required) | `length_m`, `width_m`; `belly_clearance_m`, the belly pan's underside above the carpet; `rail_height_m`, `rail_width_m`, the perimeter tube |
 | `[bumpers]` (required) | `bottom_m`, below `game_piece.radius_m` (refused otherwise: a bumper whose bottom is at or above a piece's centre, e.g. 0.075 m for the example piece, rides over a piece it meets instead of pushing it); `height_m`; `thickness_m` |
 | `[motors.<name>]` | one per motor a part names, and each drives a part: `gear`, the config's `rotor_to_sensor_ratio` × `sensor_to_mechanism_ratio`; `rotor_inertia_kg_m2`, J_rotor |
-| `[swerve]` | `wheel_radius_m`, `wheel_mass_kg`, `module_mass_kg`, and `[[swerve.modules]]`: `name`, `x_m`, `y_m` (inside the frame), `drive_motor`, `steer_motor`; at least three modules, not all on one line. Required with `root = "free"`, refused with `"welded"` |
+| `[swerve]` | `wheel_radius_m`, `wheel_mass_kg`, `module_mass_kg`, and `[[swerve.modules]]`: `name`, `x_m`, `y_m` (inside the frame), `drive_motor`, `steer_motor`; at least three modules, not all on one line. Optional wheel contact overrides applied directly on each `priority="1"` sphere wheel geom: `friction` (`> 0`, default `1.1`), `torsional_friction` (`>= 0`, default `0.005`), `rolling_friction` (`>= 0`, default `0.0001`), `condim` (`3`, `4` or `6`, default `3`). Optional `couple_ratio` (finite, default `0.0`): bevel steer-to-drive coupling (wheel rotations per steer rotation with the drive motor held fixed); when non-zero, emits `<tendon><fixed name="<module>_drive_coupled">` combining `<drive_motor>_joint` (`1`) and `<steer_motor>_joint` (`-couple_ratio`) and binds the drive actuator to that tendon. Required with `root = "free"`, refused with `"welded"` |
 | `[intake]` | a ramp from the carpet over the front bumper, rollers above it: `motor`; `roller_count` (1 to 8), `roller_radius_m`, `roller_mass_kg`; `roller_first_fraction`, `roller_last_fraction`, the first and last roller's place along the ramp from its lip; `ramp_angle_deg`, `lip_height_m`, `top_above_bumper_m` (the ramp, and the bridge behind it, top out this far above the bumper); `width_m`, no wider than the hopper; `compression_m`, how much a piece is squeezed between roller and ramp |
 | `[hopper]` | needs `[flywheel]` and `[feeder]`: `width_m`, its width across the robot; `step_m`, with an `[intake]` (and only then): how far the floor's front edge is below the intake's bridge, less than a piece's radius; `floor_front_m`, without an intake (and only then): the floor's height at the frame's front; `floor_slope_deg`, how steeply the floor falls toward the rear, down to the feeder, which must leave it above the belly pan; `wall_top_m`, above the feeder |
 | `[feeder]` | the hopper's gate, one roller across it; needs `[hopper]`: `motor`; `ratio`, required when `motor` is the intake's (the feeder is then belted to it at this ratio) and refused otherwise; `x_m`, its axle, with the hopper's floor in front of it and room behind it, inside the frame, for the pocket; `roller_radius_m`, `roller_mass_kg`; `compression_m`, how far its underside is below a piece's diameter above the floor |
@@ -77,7 +77,9 @@ reads open on the empty robot; `robot_model_test` does for the examples.
 ## The model
 
 - **Names.** The root body is `chassis` (with `chassis_joint` when free). A
-  motor's actuator is `<motor>` on the joint `<motor>_joint`; a swerve
+  motor's actuator is `<motor>` on the joint `<motor>_joint` (or on the fixed
+  tendon `<module>_drive_coupled` for a swerve drive when
+  `swerve.couple_ratio != 0`); a swerve
   module is the bodies `<module>_module` and `<module>_wheel`; rollers are
   `intake_roller_N` and `feeder_roller`, the flywheel `shooter_flywheel`.
   Positive rotation of a motor's joint is its part's forward action (drive:
@@ -85,7 +87,10 @@ reads open on the empty robot; `robot_model_test` does for the examples.
   the rear; flywheel: shoot).
 - **Rotor inertia.** Each actuated joint's `armature` is gear² ×
   `rotor_inertia_kg_m2`, the rotor's inertia as the plant
-  [expects it](../README.md#writing-a-robot-model).
+  [expects it](../README.md#writing-a-robot-model) (for a bevel-coupled swerve
+  drive with `swerve.couple_ratio != 0`, that armature sits on
+  `<module>_drive_coupled` rather than `<drive_motor>_joint`, matching the
+  drive rotor's coupled coordinate).
 - **Belts.** A roller that shares a motor is a joint equality on the
   actuated roller's joint (`polycoef="0 ratio 0 0 0"`, `solref="0.01 1"`):
   the plant binds one actuator per motor.
@@ -94,11 +99,14 @@ reads open on the empty robot; `robot_model_test` does for the examples.
   Each moving body is excluded from colliding with `chassis`, since
   MuJoCo's parent filter covers neither a swerve wheel (a grandchild) nor
   any body of a welded root (whose parent is the world).
-  - Wheels are spheres (condim 3, friction 1.1, MuJoCo's default `solref`
+  - Wheels are spheres (default `condim="3"`, `friction="1.1 0.005 0.0001"`,
+    overridable through `[swerve]`'s `condim`, `friction`,
+    `torsional_friction` and `rolling_friction`, with MuJoCo's default `solref`
     and `solimp`): a sphere touches the carpet at one point under its
-    centre whatever the steer angle. `priority="1"` keeps the wheel's own
-    contact on field structure, whose `solmix` would otherwise impose its
-    stiff `solref`.
+    centre whatever the steer angle. `priority="1"` ensures the wheel geom's
+    own `condim`, `friction`, `solref` and `solimp` govern contact on both
+    `carpet_robot` (`priority="0"`) and field structure, whose `solmix` would
+    otherwise impose its stiff `solref`.
   - Rollers, the flywheel and the hood are friction 1.2, `solref="0.01 1"`,
     `priority="2"`, so their own contact governs a piece's.
   - Bumpers are flat boxes (friction 0.8) whose bottom is below the
@@ -178,8 +186,10 @@ wide, the pocket's depth, back wall and roof and the hopper's fence above, the
 feeder's roller 1 cm
 shorter than the hopper is wide, the intake's side plates from 0.08 to
 0.32 m, each swerve module's steering body 0.004 kg·m² about every
-axis, and the chassis's inertia that of a uniform box over the bumpers'
-outline from the belly to 0.30 m; `generate_robot.py` gives the rest.
+axis, and (when `[robot]` omits `cg_height_m`, `cg_offset_x_m`,
+`cg_offset_y_m` and `moment_of_inertia_kg_m2`) the chassis's inertia that of a
+uniform box over the bumpers' outline from the belly to 0.30 m;
+`generate_robot.py` gives the rest.
 
 What a parameter file cannot describe: arms, elevators, climbers, turrets,
 an adjustable hood, an intake that deploys or stows (the ramp is always
@@ -241,7 +251,11 @@ config for 50 ms and read the binding table
 ## Tests
 
 `generate_robot_test` refuses a table of bad parameter files, each by the
-key it names; accepts names a hardware config accepts; reads each
+key it names; accepts names a hardware config accepts; verifies composite CG
+and yaw moment-of-inertia balance and its residual/triangle-inequality
+refusals, wheel contact overrides (`condim` 3, 4, 6 and sliding/torsional/
+rolling friction on `priority="1"` spheres), and bevel `couple_ratio` fixed
+tendon generation (REQ-DEV-53); reads each
 example's scripted-shooter values and exit elevation from its XML against
 its TOML; holds the output to the same bytes under two hash seeds; holds
 `--check` to 0 on a current model and 1 after a parameter changes; and

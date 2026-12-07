@@ -337,5 +337,304 @@ class OutputTest(unittest.TestCase):
             self.assertIn("generate_robot -- --parameters", err.getvalue())
 
 
+def _xml_composite_properties(model):
+    """Independently computes total mass, chassis-frame composite CG and
+    composite yaw I_zz about that CG directly from an MJCF tree."""
+    chassis = next(b for b in model.iter("body") if b.get("name") == "chassis")
+    bodies = []  # (mass, (x, y, z) in chassis frame, local I_zz)
+
+    def walk(body, parent_pos):
+        if body is chassis:
+            body_pos = (0.0, 0.0, 0.0)
+        else:
+            local = tuple(map(float, body.get("pos", "0 0 0").split()))
+            body_pos = tuple(parent_pos[i] + local[i] for i in range(3))
+        inertial = body.find("inertial")
+        if inertial is not None:
+            ipos = tuple(map(float, inertial.get("pos", "0 0 0").split()))
+            com = tuple(body_pos[i] + ipos[i] for i in range(3))
+            mass = float(inertial.get("mass"))
+            diag = tuple(map(float, inertial.get("diaginertia").split()))
+            bodies.append((mass, com, diag[2]))
+        else:
+            for geom in body.findall("geom"):
+                if geom.get("mass") is None:
+                    continue
+                gpos = tuple(map(float, geom.get("pos", "0 0 0").split()))
+                com = tuple(body_pos[i] + gpos[i] for i in range(3))
+                mass = float(geom.get("mass"))
+                size = tuple(map(float, geom.get("size").split()))
+                if geom.get("type") == "sphere":
+                    iz = 0.4 * mass * size[0] ** 2
+                elif geom.get("type") == "cylinder":
+                    # Cylinder rotated by Rx(pi/2) has axis along chassis y.
+                    iz = mass * (size[0] ** 2 / 4.0 + size[1] ** 2 / 3.0)
+                else:
+                    raise AssertionError(f"unexpected geom type {geom.get('type')}")
+                bodies.append((mass, com, iz))
+        for child in body.findall("body"):
+            walk(child, body_pos)
+
+    walk(chassis, (0.0, 0.0, 0.0))
+    total_mass = sum(m for m, _, _ in bodies)
+    cg = tuple(sum(m * pos[i] for m, pos, _ in bodies) / total_mass
+               for i in range(3))
+    total_izz = sum(
+        iz + m * ((pos[0] - cg[0]) ** 2 + (pos[1] - cg[1]) ** 2)
+        for m, pos, iz in bodies
+    )
+    return total_mass, cg, total_izz, chassis.find("inertial")
+
+
+class PhysicsParametersTest(unittest.TestCase):
+
+    # REQ-DEV-53: composite CG and moment_of_inertia_kg_m2 produce an assembled
+    # model with the requested total mass, total CG and total yaw I_zz about
+    # that CG, and a chassis diaginertia meeting the triangle inequality.
+    def test_composite_cg_and_yaw_inertia_match_assembled_model(self):
+        cases = [
+            (
+                "swerve full CG + MOI",
+                "swerve_robot",
+                {"cg_height_m": 0.25, "cg_offset_x_m": 0.04,
+                 "cg_offset_y_m": -0.02, "moment_of_inertia_kg_m2": 6.2},
+                60.0, (0.04, -0.02, 0.25), 6.2,
+            ),
+            (
+                "swerve cg_height_m defaults x/y offset to zero",
+                "swerve_robot",
+                {"cg_height_m": 0.22},
+                60.0, (0.0, 0.0, 0.22), None,
+            ),
+            (
+                "swerve moment_of_inertia_kg_m2 alone",
+                "swerve_robot",
+                {"moment_of_inertia_kg_m2": 5.5},
+                60.0, None, 5.5,
+            ),
+            (
+                "welded rig CG + MOI",
+                "shooter_rig",
+                {"cg_height_m": 0.28, "cg_offset_x_m": -0.03,
+                 "moment_of_inertia_kg_m2": 4.5},
+                40.0, (-0.03, 0.0, 0.28), 4.5,
+            ),
+        ]
+        for what, name, updates, exp_mass, exp_cg, exp_izz in cases:
+            with self.subTest(what):
+                params = copy.deepcopy(example(name))
+                params["robot"].update(updates)
+                model = ET.fromstring(generate_robot.generate(params, name + ".toml"))
+                total_mass, cg, total_izz, chassis_inertial = (
+                    _xml_composite_properties(model))
+                self.assertAlmostEqual(total_mass, exp_mass, places=5)
+                if exp_cg is not None:
+                    for i in range(3):
+                        self.assertAlmostEqual(cg[i], exp_cg[i], places=5)
+                else:
+                    # Omitting CG keys keeps chassis inertial pos at default.
+                    self.assertEqual(chassis_inertial.get("pos"), "0 0 0.1675")
+                if exp_izz is not None:
+                    self.assertAlmostEqual(total_izz, exp_izz, places=4)
+                ix, iy, iz = map(
+                    float, chassis_inertial.get("diaginertia").split())
+                self.assertGreater(ix, 0.0)
+                self.assertGreater(iy, 0.0)
+                self.assertGreater(iz, 0.0)
+                self.assertGreaterEqual(ix + iy, iz)
+                self.assertGreaterEqual(iy + iz, ix)
+                self.assertGreaterEqual(iz + ix, iy)
+
+    # REQ-DEV-53: invalid CG/MOI values, non-positive residual chassis inertia,
+    # and triangle-inequality violations fail closed with ParameterError
+    # (a ValueError) naming the offending key.
+    def test_invalid_cg_and_inertia_parameters_are_refused(self):
+        def make_narrow_rig_cyclic_violation(p):
+            p.pop("preload", None)
+            p["frame"]["length_m"] = 1.10
+            p["frame"]["width_m"] = 0.50
+            p["hopper"]["width_m"] = 0.40
+            # Chassis box has I_yy - I_xx > 3.5 kg*m^2; residual I_zz is
+            # positive (~0.9) yet I_xx + I_zz < I_yy.
+            p["robot"]["moment_of_inertia_kg_m2"] = 1.0
+
+        cases = [
+            ("zero cg_height_m", "swerve_robot",
+             _set(["robot", "cg_height_m"], 0.0), "robot.cg_height_m"),
+            ("negative cg_height_m", "swerve_robot",
+             _set(["robot", "cg_height_m"], -0.1), "robot.cg_height_m"),
+            ("nan cg_height_m", "swerve_robot",
+             _set(["robot", "cg_height_m"], math.nan), "robot.cg_height_m"),
+            ("inf cg_offset_x_m", "swerve_robot",
+             _set(["robot", "cg_offset_x_m"], math.inf), "robot.cg_offset_x_m"),
+            ("bool cg_offset_x_m", "swerve_robot",
+             _set(["robot", "cg_offset_x_m"], True), "robot.cg_offset_x_m"),
+            ("nan cg_offset_y_m", "swerve_robot",
+             _set(["robot", "cg_offset_y_m"], math.nan), "robot.cg_offset_y_m"),
+            ("overflow cg_offset_x_m", "swerve_robot",
+             _set(["robot", "cg_offset_x_m"], 1e308), "robot.cg_offset_x_m"),
+            ("zero moment_of_inertia_kg_m2", "swerve_robot",
+             _set(["robot", "moment_of_inertia_kg_m2"], 0.0),
+             "robot.moment_of_inertia_kg_m2"),
+            ("negative moment_of_inertia_kg_m2", "swerve_robot",
+             _set(["robot", "moment_of_inertia_kg_m2"], -2.0),
+             "robot.moment_of_inertia_kg_m2"),
+            ("non-finite moment_of_inertia_kg_m2", "swerve_robot",
+             _set(["robot", "moment_of_inertia_kg_m2"], math.inf),
+             "robot.moment_of_inertia_kg_m2"),
+            ("negative residual chassis yaw inertia", "swerve_robot",
+             _set(["robot", "moment_of_inertia_kg_m2"], 1.5),
+             "robot.moment_of_inertia_kg_m2"),
+            ("triangle inequality ix + iy < iz", "swerve_robot",
+             _set(["robot", "moment_of_inertia_kg_m2"], 12.0),
+             "robot.moment_of_inertia_kg_m2"),
+            ("cyclic triangle inequality ix + iz < iy", "shooter_rig",
+             make_narrow_rig_cyclic_violation,
+             "robot.moment_of_inertia_kg_m2"),
+        ]
+        for what, name, edit, key in cases:
+            with self.subTest(what):
+                params = copy.deepcopy(example(name))
+                edit(params)
+                with self.assertRaises(generate_robot.ParameterError) as err:
+                    generate_robot.generate(params, name + ".toml")
+                self.assertIsInstance(err.exception, ValueError)
+                self.assertEqual(err.exception.key, key, str(err.exception))
+
+    # REQ-DEV-53: wheel friction and condim (3, 4, 6) are emitted directly on
+    # the priority="1" sphere wheel geoms without altering other geoms.
+    def test_wheel_contact_parameters_apply_on_priority_one_sphere_geoms(self):
+        cases = [
+            (
+                "condim 4 with torsional scrub",
+                {"friction": 1.25, "torsional_friction": 0.02, "condim": 4},
+                "1.25 0.02 0.0001", "4",
+            ),
+            (
+                "condim 6 with zero torsional and custom rolling",
+                {"friction": 0.95, "torsional_friction": 0.0,
+                 "rolling_friction": 0.002, "condim": 6},
+                "0.95 0 0.002", "6",
+            ),
+        ]
+        for what, updates, exp_friction, exp_condim in cases:
+            with self.subTest(what):
+                params = copy.deepcopy(example("swerve_robot"))
+                params["swerve"].update(updates)
+                model = ET.fromstring(
+                    generate_robot.generate(params, "swerve_robot.toml"))
+                geoms = {g.get("name"): g for g in model.iter("geom")
+                         if g.get("name")}
+                for mod in ("front_left", "front_right",
+                            "back_left", "back_right"):
+                    wheel = geoms[mod + "_wheel_geom"]
+                    self.assertEqual(wheel.get("type"), "sphere")
+                    self.assertEqual(wheel.get("priority"), "1")
+                    self.assertEqual(wheel.get("friction"), exp_friction)
+                    self.assertEqual(wheel.get("condim"), exp_condim)
+                    self.assertEqual(wheel.get("solref"), "0.02 1")
+                    self.assertEqual(wheel.get("solimp"), "0.9 0.95 0.001")
+                self.assertEqual(
+                    geoms["bumper_front"].get("friction"), "0.8 0.005 0.0001")
+                self.assertEqual(
+                    geoms["intake_roller_0_geom"].get("condim"), "3")
+
+    # REQ-DEV-53: invalid wheel contact parameters and non-finite couple_ratio
+    # fail closed naming their key.
+    def test_invalid_wheel_contact_and_couple_ratio_are_refused(self):
+        cases = [
+            ("condim 1", _set(["swerve", "condim"], 1), "swerve.condim"),
+            ("condim 2", _set(["swerve", "condim"], 2), "swerve.condim"),
+            ("condim 5", _set(["swerve", "condim"], 5), "swerve.condim"),
+            ("condim float", _set(["swerve", "condim"], 4.0), "swerve.condim"),
+            ("condim bool", _set(["swerve", "condim"], True), "swerve.condim"),
+            ("condim string", _set(["swerve", "condim"], "4"), "swerve.condim"),
+            ("zero friction", _set(["swerve", "friction"], 0.0),
+             "swerve.friction"),
+            ("negative friction", _set(["swerve", "friction"], -0.5),
+             "swerve.friction"),
+            ("nan friction", _set(["swerve", "friction"], math.nan),
+             "swerve.friction"),
+            ("negative torsional_friction",
+             _set(["swerve", "torsional_friction"], -0.001),
+             "swerve.torsional_friction"),
+            ("inf torsional_friction",
+             _set(["swerve", "torsional_friction"], math.inf),
+             "swerve.torsional_friction"),
+            ("negative rolling_friction",
+             _set(["swerve", "rolling_friction"], -1e-5),
+             "swerve.rolling_friction"),
+            ("nan rolling_friction",
+             _set(["swerve", "rolling_friction"], math.nan),
+             "swerve.rolling_friction"),
+            ("nan couple_ratio", _set(["swerve", "couple_ratio"], math.nan),
+             "swerve.couple_ratio"),
+            ("inf couple_ratio", _set(["swerve", "couple_ratio"], math.inf),
+             "swerve.couple_ratio"),
+            ("bool couple_ratio", _set(["swerve", "couple_ratio"], False),
+             "swerve.couple_ratio"),
+        ]
+        for what, edit, key in cases:
+            with self.subTest(what):
+                params = copy.deepcopy(example("swerve_robot"))
+                edit(params)
+                with self.assertRaises(generate_robot.ParameterError) as err:
+                    generate_robot.generate(params, "swerve_robot.toml")
+                self.assertIsInstance(err.exception, ValueError)
+                self.assertEqual(err.exception.key, key, str(err.exception))
+
+    # REQ-DEV-53: couple_ratio == 0 keeps joint-backed XML byte-identical,
+    # while couple_ratio != 0 emits <tendon><fixed> coupling drive (+1) and
+    # steer (-couple_ratio) with tendon-backed drive actuators.
+    def test_swerve_couple_ratio_emits_tendon_and_preserves_zero_default(self):
+        with open(os.path.join(EXAMPLES, "swerve_robot.xml"),
+                  encoding="utf-8") as f:
+            checked_in = f.read()
+        for zero in (0.0, -0.0):
+            with self.subTest(couple_ratio=zero):
+                params = copy.deepcopy(example("swerve_robot"))
+                params["swerve"]["couple_ratio"] = zero
+                text = generate_robot.generate(params, "swerve_robot.toml")
+                self.assertEqual(text, checked_in)
+
+        for ratio, exp_steer_coef in ((0.529, "-0.529"), (-0.529, "0.529")):
+            with self.subTest(couple_ratio=ratio):
+                params = copy.deepcopy(example("swerve_robot"))
+                params["swerve"]["couple_ratio"] = ratio
+                model = ET.fromstring(
+                    generate_robot.generate(params, "swerve_robot.toml"))
+                tendons = {
+                    f.get("name"): f
+                    for f in model.findall("./tendon/fixed")
+                }
+                motors = {m.get("name"): m for m in model.iter("motor")}
+                joints = {j.get("name"): j for j in model.iter("joint")}
+                self.assertEqual(len(tendons), 4)
+                for mod in ("front_left", "front_right",
+                            "back_left", "back_right"):
+                    tname = mod + "_drive_coupled"
+                    self.assertIn(tname, tendons)
+                    fixed = tendons[tname]
+                    self.assertEqual(fixed.get("armature"), "0.00455625")
+                    wraps = [(j.get("joint"), j.get("coef"))
+                             for j in fixed.findall("joint")]
+                    self.assertEqual(wraps, [
+                        (mod + "_drive_joint", "1"),
+                        (mod + "_steer_joint", exp_steer_coef),
+                    ])
+                    drive_motor = motors[mod + "_drive"]
+                    self.assertEqual(drive_motor.get("tendon"), tname)
+                    self.assertIsNone(drive_motor.get("joint"))
+                    self.assertIsNone(joints[mod + "_drive_joint"].get("armature"))
+                    steer_motor = motors[mod + "_steer"]
+                    self.assertEqual(
+                        steer_motor.get("joint"), mod + "_steer_joint")
+                    self.assertEqual(
+                        joints[mod + "_steer_joint"].get("armature"), "0.016384")
+                for other in ("roller", "feeder", "flywheel"):
+                    self.assertIsNotNone(motors[other].get("joint"))
+                    self.assertIsNone(motors[other].get("tendon"))
+
+
 if __name__ == "__main__":
     unittest.main()

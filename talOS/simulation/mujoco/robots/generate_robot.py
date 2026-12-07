@@ -5,7 +5,8 @@
     generate_robot.py --check --parameters <...> --out <...>
 
 Stdlib only (Python 3.11, `tomllib`). README.md gives every parameter, the
-conventions the model follows and what it does not model. REQ-DEV-41.
+conventions the model follows and what it does not model. REQ-DEV-41,
+REQ-DEV-53.
 
 The parameter file describes a robot by parts (frame, bumpers, swerve
 modules, an intake ramp with rollers, a hopper whose floor falls to a
@@ -40,6 +41,11 @@ _ROBOT_CONTYPE = "4"
 _ROBOT_CONAFFINITY = "21"
 _DEFAULT_FRICTION = "0.6 0.005 0.0001"
 _BUMPER_FRICTION = "0.8 0.005 0.0001"
+_DEFAULT_WHEEL_FRICTION = 1.1
+_DEFAULT_WHEEL_TORSIONAL_FRICTION = 0.005
+_DEFAULT_WHEEL_ROLLING_FRICTION = 0.0001
+_DEFAULT_WHEEL_CONDIM = 3
+_WHEEL_CONDIM_OPTIONS = (3, 4, 6)
 _WHEEL_CONTACT = {
     "friction": "1.1 0.005 0.0001",
     "condim": "3",
@@ -69,7 +75,7 @@ _MAX_NAME_BYTES = 63  # talOS/hardware/config.h kMaxConfigNameLength
 _TOLERANCE_M = 1e-6
 
 
-class ParameterError(Exception):
+class ParameterError(ValueError):
     """A parameter is missing, unknown or impossible; `key` names it."""
 
     def __init__(self, key, why):
@@ -130,6 +136,18 @@ class _Table:
         if value not in options:
             raise ParameterError(self.key(name),
                                  "must be one of " + ", ".join(options))
+        return value
+
+    def choice_int(self, name, options, *, optional=False):
+        value = self._get(name, optional)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ParameterError(self.key(name), "is not an integer")
+        if value not in options:
+            raise ParameterError(
+                self.key(name),
+                "must be one of " + ", ".join(str(o) for o in options))
         return value
 
     def vector(self, name):
@@ -226,6 +244,11 @@ def read_parameters(data):
         "name": t.name("name"),
         "root": t.choice("root", ("free", "welded")),
         "mass_kg": t.number("mass_kg", above=0),
+        "cg_height_m": t.number("cg_height_m", above=0, optional=True),
+        "cg_offset_x_m": t.number("cg_offset_x_m", optional=True),
+        "cg_offset_y_m": t.number("cg_offset_y_m", optional=True),
+        "moment_of_inertia_kg_m2": t.number(
+            "moment_of_inertia_kg_m2", above=0, optional=True),
     }
     t.close()
 
@@ -294,10 +317,23 @@ def read_parameters(data):
         if all(area(a, b, c) < 1e-6 for i, a in enumerate(modules)
                for j, b in enumerate(modules[:i]) for c in modules[:j]):
             raise ParameterError(t.key("modules"), "are all on one line")
+        friction = t.number("friction", above=0, optional=True)
+        torsional = t.number("torsional_friction", minimum=0, optional=True)
+        rolling = t.number("rolling_friction", minimum=0, optional=True)
+        condim = t.choice_int("condim", _WHEEL_CONDIM_OPTIONS, optional=True)
+        couple_ratio = t.number("couple_ratio", optional=True)
         p["swerve"] = {
             "wheel_radius_m": t.number("wheel_radius_m", above=0),
             "wheel_mass_kg": t.number("wheel_mass_kg", above=0),
             "module_mass_kg": t.number("module_mass_kg", above=0),
+            "friction": (_DEFAULT_WHEEL_FRICTION if friction is None
+                         else friction),
+            "torsional_friction": (_DEFAULT_WHEEL_TORSIONAL_FRICTION
+                                   if torsional is None else torsional),
+            "rolling_friction": (_DEFAULT_WHEEL_ROLLING_FRICTION
+                                 if rolling is None else rolling),
+            "condim": (_DEFAULT_WHEEL_CONDIM if condim is None else condim),
+            "couple_ratio": 0.0 if couple_ratio is None else couple_ratio,
             "modules": modules,
         }
         t.close()
@@ -541,6 +577,21 @@ def _pos_num(x, key):
     return "%.6g" % x
 
 
+def _nonneg_num(x, key):
+    """Formats a non-negative finite value without snapping tiny positives
+    (< 1e-12) to zero, and formats -0.0 as 0."""
+    if not (math.isfinite(x) and x >= 0.0):
+        raise ParameterError(key, "produces a negative or non-finite value")
+    if x == 0.0:
+        return "0"
+    return "%.6g" % x
+
+
+def _satisfies_triangle_inequality(ix, iy, iz):
+    """Rigid-body principal inertia triangle inequalities."""
+    return ix + iy >= iz and iy + iz >= ix and iz + ix >= iy
+
+
 def _nonzero_num(x, key):
     """Formats a non-zero finite value without snapping tiny values to zero."""
     if not (math.isfinite(x) and x != 0.0):
@@ -586,6 +637,7 @@ class _Builder:
         self.hopper_volume = None
         self.hopper_floor = None  # (gate_x, gate_z, tan_slope)
         self.moving_mass = 0.0
+        self.child_inertias = []  # (mass, (px, py, pz), (ix, iy, iz)) in chassis
         self.actuated = {}  # motor -> actuated joint name
         self.inlets = []    # (centre, half size) of each inlet box
         self.intake_top = None
@@ -600,9 +652,16 @@ class _Builder:
         self.world = ET.SubElement(self.root, "worldbody")
         self.contact = ET.SubElement(self.root, "contact")
         self.equality = ET.SubElement(self.root, "equality")
+        self.tendons = ET.SubElement(self.root, "tendon")
         self.actuators = ET.SubElement(self.root, "actuator")
         self.sensors = ET.SubElement(self.root, "sensor")
         self.custom = ET.SubElement(self.root, "custom")
+
+    def _add_child_inertia(self, mass, pos, diaginertia):
+        """Records a moving child body's mass, chassis-frame COM and
+        chassis-aligned diagonal inertia about its COM."""
+        self.moving_mass += mass
+        self.child_inertias.append((mass, pos, diaginertia))
 
     def claim(self, kind, name, key):
         """Every element name once per MuJoCo type; a clash names the key
@@ -693,11 +752,18 @@ class _Builder:
         self.geom(body, name + "_geom", key, "cylinder", (0.0, 0.0, 0.0),
                   (radius, length / 2), _rx(math.pi / 2), body_pos=pos,
                   part=key, mass=_pos_num(mass, key), **_ROLLER_CONTACT)
-        self.moving_mass += mass
+        # Solid cylinder along chassis y: I_yy = m r^2 / 2;
+        # I_xx = I_zz = m (r^2 / 4 + (length / 2)^2 / 3).
+        roller_iy = 0.5 * mass * radius ** 2
+        roller_ixz = mass * (radius ** 2 / 4.0 + (length / 2.0) ** 2 / 3.0)
+        self._add_child_inertia(mass, pos, (roller_ixz, roller_iy, roller_ixz))
         return joint
 
-    def motor(self, name, joint):
-        ET.SubElement(self.actuators, "motor", name=name, joint=joint)
+    def motor(self, name, joint=None, *, tendon=None):
+        if tendon is not None:
+            ET.SubElement(self.actuators, "motor", name=name, tendon=tendon)
+        else:
+            ET.SubElement(self.actuators, "motor", name=name, joint=joint)
 
     # -- parts ----------------------------------------------------------------
 
@@ -728,8 +794,8 @@ class _Builder:
         self.chassis_inertia(a, b)
         self.check_exit()
         self.preloads()
-        for section in (self.contact, self.equality, self.actuators,
-                        self.sensors, self.custom):
+        for section in (self.contact, self.equality, self.tendons,
+                        self.actuators, self.sensors, self.custom):
             if len(section) == 0:
                 self.root.remove(section)
         ET.indent(self.root, space="  ")
@@ -771,10 +837,14 @@ class _Builder:
         key = m["key"]
         steer_p = self.p["motors"][m["steer_motor"]]
         drive_p = self.p["motors"][m["drive_motor"]]
+        steer_joint = m["steer_motor"] + "_joint"
+        drive_joint = m["drive_motor"] + "_joint"
+        drive_armature = _rotor_armature(drive_p, f"motors.{m['drive_motor']}")
+        couple_ratio = s["couple_ratio"]
         pos = (m["x_m"], m["y_m"], r)
         steer = self.body(self.chassis, m["name"] + "_module", key + ".name",
                           pos)
-        self.hinge(steer, m["steer_motor"] + "_joint", key + ".steer_motor",
+        self.hinge(steer, steer_joint, key + ".steer_motor",
                    (0, 0, 1),
                    _rotor_armature(steer_p, f"motors.{m['steer_motor']}"))
         ET.SubElement(steer, "inertial", pos="0 0 0.05",
@@ -783,16 +853,44 @@ class _Builder:
                       diaginertia="0.004 0.004 0.004")
         wheel = self.body(steer, m["name"] + "_wheel", key + ".name",
                           (0.0, 0.0, 0.0))
-        self.hinge(wheel, m["drive_motor"] + "_joint", key + ".drive_motor",
-                   (0, 1, 0),
-                   _rotor_armature(drive_p, f"motors.{m['drive_motor']}"))
+        self.hinge(wheel, drive_joint, key + ".drive_motor",
+                   (0, 1, 0), 0.0 if couple_ratio != 0.0 else drive_armature)
+        wheel_friction = " ".join((
+            _pos_num(s["friction"], "swerve.friction"),
+            _nonneg_num(s["torsional_friction"], "swerve.torsional_friction"),
+            _nonneg_num(s["rolling_friction"], "swerve.rolling_friction"),
+        ))
+        wheel_contact = {
+            **_WHEEL_CONTACT,
+            "friction": wheel_friction,
+            "condim": str(s["condim"]),
+        }
         self.geom(wheel, m["name"] + "_wheel_geom", key + ".name", "sphere",
                   (0.0, 0.0, 0.0), (r,), body_pos=pos, part=key,
                   mass=_pos_num(s["wheel_mass_kg"], "swerve.wheel_mass_kg"),
-                  **_WHEEL_CONTACT)
-        self.moving_mass += s["module_mass_kg"] + s["wheel_mass_kg"]
-        self.motor(m["drive_motor"], m["drive_motor"] + "_joint")
-        self.motor(m["steer_motor"], m["steer_motor"] + "_joint")
+                  **wheel_contact)
+        self._add_child_inertia(
+            s["module_mass_kg"], (m["x_m"], m["y_m"], r + 0.05),
+            (0.004, 0.004, 0.004))
+        wheel_inertia = 0.4 * s["wheel_mass_kg"] * r ** 2
+        self._add_child_inertia(
+            s["wheel_mass_kg"], pos,
+            (wheel_inertia, wheel_inertia, wheel_inertia))
+        if couple_ratio != 0.0:
+            tendon_name = self.claim(
+                "tendon", m["name"] + "_drive_coupled", key + ".name")
+            fixed = ET.SubElement(
+                self.tendons, "fixed", name=tendon_name,
+                armature=_pos_num(drive_armature,
+                                  f"motors.{m['drive_motor']}"))
+            ET.SubElement(fixed, "joint", joint=drive_joint, coef="1")
+            ET.SubElement(
+                fixed, "joint", joint=steer_joint,
+                coef=_nonzero_num(-couple_ratio, "swerve.couple_ratio"))
+            self.motor(m["drive_motor"], tendon=tendon_name)
+        else:
+            self.motor(m["drive_motor"], drive_joint)
+        self.motor(m["steer_motor"], steer_joint)
 
     def intake(self, a):
         it, bp = self.p["intake"], self.p["bumpers"]
@@ -860,15 +958,16 @@ class _Builder:
                   _rx(math.pi / 2), body_pos=pos, part="flywheel",
                   **_ROLLER_CONTACT)
         inertia = fw["inertia_kg_m2"]
+        fw_diag = (inertia / 2 + 0.001, inertia, inertia / 2 + 0.001)
         ET.SubElement(
             body, "inertial", pos="0 0 0",
             mass=_pos_num(fw["mass_kg"], "flywheel.mass_kg"),
             diaginertia=" ".join((
-                _pos_num(inertia / 2 + 0.001, "flywheel.inertia_kg_m2"),
-                _pos_num(inertia, "flywheel.inertia_kg_m2"),
-                _pos_num(inertia / 2 + 0.001, "flywheel.inertia_kg_m2"),
+                _pos_num(fw_diag[0], "flywheel.inertia_kg_m2"),
+                _pos_num(fw_diag[1], "flywheel.inertia_kg_m2"),
+                _pos_num(fw_diag[2], "flywheel.inertia_kg_m2"),
             )))
-        self.moving_mass += fw["mass_kg"]
+        self._add_child_inertia(fw["mass_kg"], pos, fw_diag)
         self.motor(motor, joint)
         # Hood: an arc about the axle, on the inside of radius `hood`, from
         # hood_start_deg to where the exit tangent has the exit elevation.
@@ -1051,8 +1150,10 @@ class _Builder:
 
     def chassis_inertia(self, a, b):
         p = self.p
-        mass = p["robot"]["mass_kg"] - self.moving_mass
-        if mass <= 0:
+        robot = p["robot"]
+        total_mass = robot["mass_kg"]
+        mass = total_mass - self.moving_mass
+        if not (math.isfinite(mass) and mass > 0.0):
             raise ParameterError(
                 "robot.mass_kg", f"is not above the parts' "
                 f"{self.moving_mass:g} kg; the chassis takes what they leave")
@@ -1060,6 +1161,13 @@ class _Builder:
         t = p["bumpers"]["thickness_m"]
         h0, h1 = p["frame"]["belly_clearance_m"], 0.30
         lx, ly, lz = 2 * a + 2 * t, 2 * b + 2 * t, h1 - h0
+        cg_h = robot["cg_height_m"]
+        cg_x = robot["cg_offset_x_m"]
+        cg_y = robot["cg_offset_y_m"]
+        moi = robot["moment_of_inertia_kg_m2"]
+        has_cg = cg_h is not None or cg_x is not None or cg_y is not None
+        default_cz = (h0 + h1) / 2
+
         try:
             ix = mass * (ly ** 2 + lz ** 2) / 12
             iy = mass * (lx ** 2 + lz ** 2) / 12
@@ -1067,15 +1175,96 @@ class _Builder:
         except OverflowError as err:
             raise ParameterError("robot.mass_kg",
                                  "chassis inertia overflows") from err
+
+        if not has_cg and moi is None:
+            cx, cy, cz = 0.0, 0.0, default_cz
+            pos_key = "frame.belly_clearance_m"
+            moi_key = "robot.mass_kg"
+        else:
+            sx = sum(m * pos[0] for m, pos, _ in self.child_inertias)
+            sy = sum(m * pos[1] for m, pos, _ in self.child_inertias)
+            sz = sum(m * pos[2] for m, pos, _ in self.child_inertias)
+            if has_cg:
+                target_x = 0.0 if cg_x is None else cg_x
+                target_y = 0.0 if cg_y is None else cg_y
+                try:
+                    cx = (total_mass * target_x - sx) / mass
+                    cy = (total_mass * target_y - sy) / mass
+                    if cg_h is not None:
+                        target_z = cg_h
+                        cz = (total_mass * target_z - sz) / mass
+                    else:
+                        cz = default_cz
+                        target_z = (mass * cz + sz) / total_mass
+                except OverflowError as err:
+                    key = ("robot.cg_height_m" if cg_h is not None
+                           else "robot.cg_offset_x_m" if cg_x is not None
+                           else "robot.cg_offset_y_m")
+                    raise ParameterError(
+                        key, "chassis center of gravity overflows") from err
+                for val, key in (
+                        (cx, "robot.cg_offset_x_m" if cg_x is not None
+                         else "robot.cg_height_m"),
+                        (cy, "robot.cg_offset_y_m" if cg_y is not None
+                         else "robot.cg_height_m"),
+                        (cz, "robot.cg_height_m" if cg_h is not None
+                         else "frame.belly_clearance_m"),
+                ):
+                    if not math.isfinite(val):
+                        raise ParameterError(
+                            key, "produces a non-finite chassis center of "
+                            "gravity")
+                total_cg = (target_x, target_y, target_z)
+                pos_key = ("robot.cg_height_m" if cg_h is not None
+                           else "robot.cg_offset_x_m" if cg_x is not None
+                           else "robot.cg_offset_y_m")
+            else:
+                cx, cy, cz = 0.0, 0.0, default_cz
+                total_cg = ((mass * cx + sx) / total_mass,
+                            (mass * cy + sy) / total_mass,
+                            (mass * cz + sz) / total_mass)
+                pos_key = "frame.belly_clearance_m"
+
+            if moi is not None:
+                moi_key = "robot.moment_of_inertia_kg_m2"
+                try:
+                    other_iz = mass * ((cx - total_cg[0]) ** 2 +
+                                       (cy - total_cg[1]) ** 2)
+                    for m_k, pos_k, diag_k in self.child_inertias:
+                        dx = pos_k[0] - total_cg[0]
+                        dy = pos_k[1] - total_cg[1]
+                        other_iz += diag_k[2] + m_k * (dx ** 2 + dy ** 2)
+                    iz = moi - other_iz
+                except OverflowError as err:
+                    raise ParameterError(
+                        moi_key, "chassis inertia overflows") from err
+                if not math.isfinite(iz):
+                    raise ParameterError(
+                        moi_key, "produces a non-finite residual chassis "
+                        "yaw inertia")
+                if iz <= 0.0:
+                    raise ParameterError(
+                        moi_key, f"leaves non-positive residual chassis yaw "
+                        f"inertia ({iz:g} kg*m^2; moving parts and CG offset "
+                        f"contribute {other_iz:g} kg*m^2)")
+            else:
+                moi_key = "robot.mass_kg"
+
+        ix_s = _pos_num(ix, moi_key)
+        iy_s = _pos_num(iy, moi_key)
+        iz_s = _pos_num(iz, moi_key)
+        if (not _satisfies_triangle_inequality(ix, iy, iz) or
+                not _satisfies_triangle_inequality(
+                    float(ix_s), float(iy_s), float(iz_s))):
+            raise ParameterError(
+                moi_key, f"chassis diaginertia ({ix_s}, {iy_s}, {iz_s}) "
+                "violates the rigid-body triangle inequality")
+
         inertial = ET.Element(
             "inertial",
-            pos=_nums(0, 0, (h0 + h1) / 2, key="frame.belly_clearance_m"),
+            pos=_nums(cx, cy, cz, key=pos_key),
             mass=_pos_num(mass, "robot.mass_kg"),
-            diaginertia=" ".join((
-                _pos_num(ix, "robot.mass_kg"),
-                _pos_num(iy, "robot.mass_kg"),
-                _pos_num(iz, "robot.mass_kg"),
-            )))
+            diaginertia=" ".join((ix_s, iy_s, iz_s)))
         # MuJoCo wants a body's inertial before its children.
         position = 1 if self.p["robot"]["root"] == "free" else 0
         self.chassis.insert(position, inertial)

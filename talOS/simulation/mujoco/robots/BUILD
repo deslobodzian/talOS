@@ -75,10 +75,11 @@ cc_test(
     ],
 )
 
-# REQ-DEV-41: bad parameter files are refused naming the key, config names
-# pass through, the examples carry their scripted-shooter parameters, the
-# output is the same bytes from run to run, and --check fails on an edited
-# parameter.
+# REQ-DEV-41, REQ-DEV-53: bad parameter files are refused naming the key,
+# config names pass through, composite CG/MOI balance, wheel contact overrides
+# and bevel couple_ratio fixed tendons are generated and fail closed on invalid
+# inputs, the examples carry their scripted-shooter parameters, the output is
+# the same bytes from run to run, and --check fails on an edited parameter.
 py_test(
     name = "generate_robot_test",
     size = "small",
