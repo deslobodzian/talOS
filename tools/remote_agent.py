@@ -634,14 +634,19 @@ def _mac_probe_account(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, An
 def _probe_boot_check(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
     bc = run_deploy_boot_check(req.get("deploy_sh") or "")
     ctx["boot_check"] = bc
+    is_darwin = (bc.get("platform") == "Darwin") or (host_os() == "Darwin")
     if bc.get("ok"):
-        return _item_res("boot.deploy_sh", "ok", "passed", "FileVault Off, autorestart=1, sleep=0")
+        if is_darwin:
+            return _item_res("boot.deploy_sh", "ok", "passed", "FileVault Off, autorestart=1, sleep=0")
+        note = str(bc.get("note") or "Linux (no macOS boot checks required)")
+        return _item_res("boot.deploy_sh", "ok", note)
     failed = [c for c in bc.get("checks", []) if not c.get("ok")]
     summary = "; ".join(f"{c['id']}={c['actual']}" for c in failed) or bc.get("error") or bc.get("raw", "failed")
     fv_bad = any(c.get("id") == "filevault" and not c.get("ok") for c in failed)
     fix = ("Turn off FileVault: System Settings > Privacy & Security > FileVault > Turn Off, decrypt, reboot"
            if fv_bad else "run: ./robot provision")
-    return _item_res("boot.deploy_sh", "fail", summary, "FileVault Off, autorestart=1, sleep=0",
+    exp = "FileVault Off, autorestart=1, sleep=0" if is_darwin else ""
+    return _item_res("boot.deploy_sh", "fail", summary, exp,
                      "deploy.sh boot-check failed", fix)
 
 
@@ -706,30 +711,40 @@ def _mac_apply_software_update(req: Dict[str, Any], ctx: Dict[str, Any]) -> Opti
 
 def _mac_probe_apfs_bg(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
     notes: List[str] = []
+    fix_parts: List[str] = []
     md = run_cmd(["mdutil", "-s", "/"])
     if "Indexing enabled" in (md.stdout + md.stderr):
         notes.append("Spotlight indexing enabled (INC-3)")
+        fix_parts.append("run: ./robot provision")
     tm_auto = run_cmd(["defaults", "read", "/Library/Preferences/com.apple.TimeMachine", "AutoBackup"])
     if tm_auto.returncode == 0 and tm_auto.stdout.strip() != "0":
         notes.append(f"Time Machine AutoBackup={tm_auto.stdout.strip()}")
+        if "run: ./robot provision" not in fix_parts:
+            fix_parts.append("run: ./robot provision")
     tm_snaps = run_cmd(["tmutil", "listlocalsnapshots", "/"])
     snaps = [ln.strip() for ln in tm_snaps.stdout.splitlines() if ln.strip().startswith("com.apple.")]
     if snaps:
         notes.append(f"{len(snaps)} APFS local snapshot(s)")
+        fix_parts.append("sudo tmutil deletelocalsnapshots /")
     if notes:
         return _item_res("macos.apfs_background", "warn", "; ".join(notes),
                          "Spotlight off, Time Machine off, 0 local snapshots",
                          "background indexing/snapshots can spike APFS latency (INC-3)",
-                         "run: ./robot provision")
+                         "; ".join(fix_parts))
     return _item_res("macos.apfs_background", "ok", "Spotlight off, Time Machine off, 0 snapshots")
 
 
 def _mac_apply_apfs_bg(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
+    errs: List[str] = []
     if shutil.which("mdutil"):
-        run_cmd(["mdutil", "-i", "off", "/"])
+        p = run_cmd(["mdutil", "-i", "off", "/"])
+        if p.returncode != 0:
+            errs.append(f"mdutil -i off / failed: {(p.stderr or p.stdout).strip()}")
     if shutil.which("tmutil"):
-        run_cmd(["tmutil", "disable"])
-    return None
+        p = run_cmd(["tmutil", "disable"])
+        if p.returncode != 0:
+            errs.append(f"tmutil disable failed: {(p.stderr or p.stdout).strip()}")
+    return "; ".join(errs) if errs else None
 
 
 def _mac_probe_user_prefs(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -892,19 +907,21 @@ def _mac_probe_network(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, An
     want_mask = req.get("mask") or "255.255.255.0"
     want_router = req.get("router") or ""
     svc_state = ctx["services"].get(iface, "missing")
+    want_desc = f"manual {want_ip}/{want_mask}" + (f" gw {want_router}" if want_router else "")
     if svc_state != "enabled":
         st = "fail" if want_ip else "warn"
         return _item_res("network.ethernet", st, f"{iface}: {svc_state}",
-                         f"{want_ip}/{want_mask} gw {want_router}" if want_ip else "enabled")
+                         want_desc if want_ip else "enabled")
     info = ctx["eth_info"] or {}
     actual = f"{info.get('mode', '?')} {info.get('ip') or 'none'}/{info.get('mask') or 'none'} gw {info.get('router') or 'none'}"
     if not want_ip:
         return _item_res("network.ethernet", "info", actual)
+    router_ok = (not want_router) or (info.get("router") == want_router)
     if (info.get("mode") == "manual" and info.get("ip") == want_ip
-            and info.get("mask") == want_mask and info.get("router") == want_router):
-        return _item_res("network.ethernet", "ok", actual, f"manual {want_ip}/{want_mask} gw {want_router}")
-    return _item_res("network.ethernet", "fail", actual, f"manual {want_ip}/{want_mask} gw {want_router}",
-                     fix="run: ./robot provision")
+            and info.get("mask") == want_mask and router_ok):
+        return _item_res("network.ethernet", "ok", actual, want_desc)
+    return _item_res("network.ethernet", "fail", actual, want_desc,
+                     fix="run: ./robot provision --network")
 
 
 def _mac_probe_hostname(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -916,7 +933,7 @@ def _mac_probe_hostname(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, A
     if lh == want and hn == want:
         return _item_res("network.hostname", "ok", want, want)
     return _item_res("network.hostname", "fail", f"LocalHostName={lh or 'unset'}, HostName={hn or 'unset'}",
-                     want, fix="run: ./robot provision")
+                     want, fix="run: ./robot provision --network")
 
 
 def _probe_storage(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -955,20 +972,6 @@ def _probe_build_host(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any
         return _item_res("build_host.toolchain", "ok", "toolchain ready", "setup.sh --check ok")
     return _item_res("build_host.toolchain", "fail", "incomplete", "setup.sh --check ok",
                      (p.stdout + p.stderr).strip()[:300], "run: ./robot provision --build-host")
-
-
-def _apply_build_host(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
-    if not req.get("build_host"):
-        return None
-    setup_sh = req.get("setup_sh") or ""
-    if not setup_sh or not os.path.isfile(setup_sh):
-        return f"setup.sh not found at {setup_sh!r}"
-    # Run as non-root robot user so Homebrew / bazelisk install cleanly; --yes
-    # avoids non-interactive confirmation refusal in setup.sh.
-    p = run_as_user(ctx["user"], ["bash", setup_sh, "--yes", "--no-rio", "--no-studio", "--no-lint"], timeout=900.0)
-    if p.returncode != 0:
-        return f"setup.sh failed (exit {p.returncode}): {(p.stdout + p.stderr).strip()[:400]}"
-    return None
 
 
 def _mac_probe_cameras(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -1015,13 +1018,15 @@ def _linux_unmanaged(item_id: str, detail: str) -> Callable[[Dict[str, Any], Dic
     return _fn
 
 
-# Ordered: internet-dependent build_host runs BEFORE SoftwareUpdate off!
+# build_host.toolchain runs in its own user-TTY `setup-build-host` stage BEFORE
+# root `apply` (so Homebrew can use the user's TTY and sudo -v cleanly); `apply`
+# probes it read-only and hardens power/OS/SSH/storage.
 MACOS_ITEMS: List[Item] = [
     Item("platform.os", _mac_probe_platform, None, ""),
     Item("disk.free_gib", _probe_disk, None, ""),
     Item("macos.clt", _mac_probe_clt, None, "Run: xcode-select --install"),
     Item("account.single", _mac_probe_account, None, "Keep one interactive macOS account (FIELD-5)"),
-    Item("build_host.toolchain", _probe_build_host, _apply_build_host, ""),
+    Item("build_host.toolchain", _probe_build_host, None, ""),
     Item("boot.deploy_sh", _probe_boot_check, None, "Turn FileVault off in System Settings > Privacy & Security > FileVault"),
     Item("macos.pmset", _mac_probe_pmset_extra, _mac_apply_pmset, ""),
     Item("macos.software_update", _mac_probe_software_update, _mac_apply_software_update, ""),
@@ -1040,7 +1045,7 @@ LINUX_ITEMS: List[Item] = [
     Item("platform.os", _linux_probe_platform, None, ""),
     Item("disk.free_gib", _probe_disk, None, ""),
     Item("account.single", _linux_probe_account, None, ""),
-    Item("build_host.toolchain", _probe_build_host, _apply_build_host, ""),
+    Item("build_host.toolchain", _probe_build_host, None, ""),
     Item("boot.deploy_sh", _probe_boot_check, None, ""),
     Item("ssh.authorized_keys", _linux_probe_ssh_keys, _apply_authorized_key, ""),
     Item("storage.prefix", _probe_storage, _apply_storage, ""),
@@ -1119,7 +1124,8 @@ def verb_apply(req: Dict[str, Any]) -> Dict[str, Any]:
     if req.get("ip"):
         validate_ipv4_host(req["ip"], "ip")
         validate_netmask(req.get("mask") or "255.255.255.0")
-        validate_ipv4_host(req.get("router") or "", "router")
+        if req.get("router"):
+            validate_ipv4_host(req["router"], "router")
         validate_interface(req.get("interface") or "Ethernet")
     if req.get("hostname"):
         validate_hostname(req["hostname"])
@@ -1158,11 +1164,25 @@ def _net_tx_path(tx_id: str) -> str:
     return os.path.join(NET_TX_DIR, f"talos_net_tx_{tx_id}.pending")
 
 
+def _net_ack_path(tx_id: str) -> str:
+    if not TX_ID_RE.match(tx_id):
+        raise ValueError(f"invalid tx_id {tx_id!r}")
+    return os.path.join(NET_TX_DIR, f"talos_net_tx_{tx_id}.ack")
+
+
+def _setmanual_argv(iface: str, ip: str, mask: str, router: str) -> List[str]:
+    argv = ["networksetup", "-setmanual", iface, ip, mask]
+    if router:
+        argv.append(router)
+    return argv
+
+
 def _restore_network_state(iface: str, prev_net: Dict[str, Any], prev_host: Dict[str, Any],
                            restore_net: bool = True, restore_host: bool = True) -> None:
     if restore_net:
         if prev_net.get("mode") == "manual" and prev_net.get("ip"):
-            run_cmd(["networksetup", "-setmanual", iface, prev_net["ip"], prev_net["mask"], prev_net["router"]])
+            run_cmd(_setmanual_argv(iface, prev_net["ip"], prev_net.get("mask") or "255.255.255.0",
+                                    prev_net.get("router") or ""))
         elif prev_net.get("mode") == "dhcp":
             run_cmd(["networksetup", "-setdhcp", iface])
     if restore_host:
@@ -1171,9 +1191,32 @@ def _restore_network_state(iface: str, prev_net: Dict[str, Any], prev_host: Dict
                 run_cmd(["scutil", "--set", k, prev_host[k]])
 
 
+def _tx_is_confirmed(token_path: str, ack_path: str, tx_id: str) -> bool:
+    if not os.path.exists(token_path):
+        return True
+    if not ack_path or not tx_id or not os.path.lexists(ack_path):
+        return False
+    try:
+        st = os.lstat(ack_path)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        fd = os.open(ack_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            return f.read().strip() == tx_id
+    except OSError:
+        return False
+
+
+def _cleanup_tx_files(token_path: str, ack_path: str = "") -> None:
+    for p in (token_path, ack_path):
+        if p:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
 def _run_rollback_timer(token_path: str, delay_s: int) -> int:
-    if delay_s > 0:
-        time.sleep(delay_s)
     if not os.path.exists(token_path):
         return 0
     try:
@@ -1181,11 +1224,22 @@ def _run_rollback_timer(token_path: str, delay_s: int) -> int:
             st = json.load(f)
     except OSError:
         return 0
+    ack_path = str(st.get("ack_path") or "")
+    tx_id = str(st.get("tx_id") or "")
+    deadline = time.monotonic() + max(0, delay_s)
+    while True:
+        if _tx_is_confirmed(token_path, ack_path, tx_id):
+            _cleanup_tx_files(token_path, ack_path)
+            return 0
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(0.25, rem))
+    if _tx_is_confirmed(token_path, ack_path, tx_id):
+        _cleanup_tx_files(token_path, ack_path)
+        return 0
     _restore_network_state(st["iface"], st.get("prev_net") or {}, st.get("prev_host") or {})
-    try:
-        os.unlink(token_path)
-    except OSError:
-        pass
+    _cleanup_tx_files(token_path, ack_path)
     return 0
 
 
@@ -1205,6 +1259,7 @@ def _run_commit_network(token_path: str, apply_delay_s: int, rollback_timeout_s:
     prev_host = st.get("prev_host") or {}
     want_net = st.get("want_net") or {}
     want_host = str(st.get("want_host") or "")
+    ack_path = str(st.get("ack_path") or "")
 
     host_dirty = False
     if want_host:
@@ -1213,32 +1268,27 @@ def _run_commit_network(token_path: str, apply_delay_s: int, rollback_timeout_s:
             if p.returncode != 0:
                 if host_dirty:
                     _restore_network_state(iface, prev_net, prev_host, restore_net=False, restore_host=True)
-                try:
-                    os.unlink(token_path)
-                except OSError:
-                    pass
+                _cleanup_tx_files(token_path, ack_path)
                 return 1
             host_dirty = True
     if want_net.get("ip"):
-        p = run_cmd(["networksetup", "-setmanual", iface, want_net["ip"], want_net["mask"], want_net["router"]])
+        p = run_cmd(_setmanual_argv(iface, want_net["ip"], want_net["mask"], want_net.get("router") or ""))
         if p.returncode != 0:
             if host_dirty:
                 _restore_network_state(iface, prev_net, prev_host, restore_net=False, restore_host=True)
-            try:
-                os.unlink(token_path)
-            except OSError:
-                pass
+            _cleanup_tx_files(token_path, ack_path)
             return 1
     return _run_rollback_timer(token_path, rollback_timeout_s)
 
 
 def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
-    """Transactional static Ethernet + hostname with detached timed rollback.
+    """Transactional static Ethernet + hostname with detached timed rollback and non-root confirmation.
 
     By default (`apply_delay_s = 2`), spawns a detached `_commit-network` helper
     and returns immediately so the caller finishes downloading the JSON result
     and closing its SSH ControlMaster BEFORE the old Ethernet IP disappears.
-    With `apply_delay_s = 0` (direct/local mode), applies synchronously.
+    Creates a user-owned `.ack` file so `confirm-network` needs no second sudo
+    prompt on the new IP.
     """
     sysname = host_os()
     if sysname != "Darwin":
@@ -1247,7 +1297,7 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
     iface = validate_interface(req.get("interface") or "Ethernet")
     want_ip = validate_ipv4_host(req["ip"], "ip") if req.get("ip") else ""
     want_mask = validate_netmask(req.get("mask") or "255.255.255.0") if want_ip else ""
-    want_router = validate_ipv4_host(req.get("router") or "", "router") if want_ip else ""
+    want_router = validate_ipv4_host(req["router"], "router") if (want_ip and req.get("router")) else ""
     want_host = validate_hostname(req["hostname"]) if req.get("hostname") else ""
     tx_id = str(req.get("tx_id") or "")
     timeout_s = int(req.get("rollback_timeout_s") or 45)
@@ -1258,6 +1308,7 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
     if apply_delay_s < 0 or apply_delay_s > 15:
         raise ValueError(f"invalid apply_delay_s {apply_delay_s}")
     token_path = _net_tx_path(tx_id)
+    ack_path = _net_ack_path(tx_id)
 
     # Check service exists and is enabled.
     svcs = parse_network_services(run_cmd(["networksetup", "-listallnetworkservices"]).stdout)
@@ -1272,11 +1323,12 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
     }
 
     already_ok = True
+    router_ok = (not want_router) or (prev_net["router"] == want_router)
     if want_ip and not (
         prev_net["mode"] == "manual"
         and prev_net["ip"] == want_ip
         and prev_net["mask"] == want_mask
-        and prev_net["router"] == want_router
+        and router_ok
     ):
         already_ok = False
     if want_host and not (prev_host["LocalHostName"] == want_host and prev_host["HostName"] == want_host):
@@ -1284,17 +1336,33 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
     if already_ok:
         return {"ok": True, "changed": False, "tx_id": tx_id, "previous": prev_net}
 
-    # Create exclusive pending token (mode 0600, no symlink follow).
+    # Create exclusive root-owned pending token + user-owned ack file (mode 0600, O_NOFOLLOW).
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(token_path, flags, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({
-            "iface": iface,
-            "prev_net": prev_net,
-            "prev_host": prev_host,
-            "want_net": {"ip": want_ip, "mask": want_mask, "router": want_router},
-            "want_host": want_host,
-        }, f)
+    fd_ack = os.open(ack_path, flags, 0o600)
+    os.close(fd_ack)
+    if current_user_name() == "root":
+        user = resolve_robot_user(req)
+        grp = user_primary_group(user)
+        p_ch = run_cmd(["chown", f"{user}:{grp}", ack_path])
+        if p_ch.returncode != 0:
+            _cleanup_tx_files("", ack_path)
+            return {"ok": False, "error": f"chown {ack_path} failed: {p_ch.stderr.strip()}"}
+
+    try:
+        fd = os.open(token_path, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({
+                "tx_id": tx_id,
+                "ack_path": ack_path,
+                "iface": iface,
+                "prev_net": prev_net,
+                "prev_host": prev_host,
+                "want_net": {"ip": want_ip, "mask": want_mask, "router": want_router},
+                "want_host": want_host,
+            }, f)
+    except Exception:
+        _cleanup_tx_files(token_path, ack_path)
+        raise
 
     if apply_delay_s > 0:
         if not req.get("no_rollback_timer"):
@@ -1334,10 +1402,7 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
         )
 
     def _abort_tx(err_msg: str, host_dirty: bool) -> Dict[str, Any]:
-        try:
-            os.unlink(token_path)
-        except OSError:
-            pass
+        _cleanup_tx_files(token_path, ack_path)
         if timer_proc is not None:
             try:
                 timer_proc.terminate()
@@ -1355,7 +1420,7 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
                 return _abort_tx(f"scutil --set {k} failed: {p.stderr.strip()}", host_dirty)
             host_dirty = True
     if want_ip:
-        p = run_cmd(["networksetup", "-setmanual", iface, want_ip, want_mask, want_router])
+        p = run_cmd(_setmanual_argv(iface, want_ip, want_mask, want_router))
         if p.returncode != 0:
             return _abort_tx(f"networksetup -setmanual failed: {p.stderr.strip()}", host_dirty)
 
@@ -1372,11 +1437,13 @@ def verb_apply_network(req: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def verb_confirm_network(req: Dict[str, Any]) -> Dict[str, Any]:
+    """Confirm a pending network transaction WITHOUT requiring root/sudo."""
     tx_id = str(req.get("tx_id") or "")
     token_path = _net_tx_path(tx_id)
+    ack_path = _net_ack_path(tx_id)
     iface = validate_interface(req.get("interface") or "Ethernet")
     actual = parse_networksetup_getinfo(run_cmd(["networksetup", "-getinfo", iface]).stdout)
-    if not os.path.exists(token_path):
+    if not (os.path.lexists(token_path) and os.path.lexists(ack_path)):
         return {
             "ok": False,
             "confirmed": False,
@@ -1402,9 +1469,16 @@ def verb_confirm_network(req: Dict[str, Any]) -> Dict[str, Any]:
             "actual": actual,
         }
     try:
-        os.unlink(token_path)
+        st = os.lstat(ack_path)
+        if not stat.S_ISREG(st.st_mode):
+            return {"ok": False, "confirmed": False, "error": "ack path is not a regular file", "actual": actual}
+        fd = os.open(ack_path, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(tx_id + "\n")
+            f.flush()
+            os.fsync(f.fileno())
     except OSError as exc:
-        return {"ok": False, "confirmed": False, "error": f"failed to disarm rollback token: {exc}", "actual": actual}
+        return {"ok": False, "confirmed": False, "error": f"failed to write confirmation ack: {exc}", "actual": actual}
     return {"ok": True, "confirmed": True, "actual": actual}
 
 
@@ -1451,10 +1525,12 @@ def evaluate_safety_gate(prefix: str, port: int, hint_bundle: str = "") -> Dict[
         return dict(base, classification="REFUSED", code="STALE", detail=f"age_ms={age_ms!r}")
 
     entry = channels.get("hw/state/driver_station/enabled")
-    if entry is None:
+    val = (entry.get("value") if isinstance(entry, dict) else entry) if entry is not None else None
+    # TelemetryJson emits `"value": null` when a topic is absent or older than stale_timeout_us
+    # (e.g., RoboRIO off or unplugged on the bench) -> treat as UNKNOWN_ENABLED (NO_DS).
+    if entry is None or val is None:
         return dict(base, classification="UNKNOWN_ENABLED", code="NO_DS",
                     detail=f"no Driver Station packet (age_ms={age_ms})")
-    val = entry.get("value") if isinstance(entry, dict) else entry
     if val in (1, True, "1"):
         return dict(base, classification="REFUSED", code="ENABLED", detail=f"age_ms={age_ms}")
     if val in (0, False, "0"):
@@ -1566,6 +1642,11 @@ def verb_verify_session(req: Dict[str, Any]) -> Dict[str, Any]:
             got_sha = str(cand.get("config_sha256") or "")
             got_rev = str(cand.get("git_revision") or "")
             if got_sha == want_sha and (not want_rev or got_rev == want_rev):
+                # Confirm the boot service itself is still running (a manifest on disk
+                # alone could belong to a launcher that already crashed).
+                svc_now = detect_service_state(prefix)
+                if not svc_now.get("running"):
+                    continue
                 cur_link = os.path.join(prefix, "current")
                 bundle_name = os.path.basename(os.readlink(cur_link)) if os.path.islink(cur_link) else "current"
                 return {
@@ -1574,6 +1655,7 @@ def verb_verify_session(req: Dict[str, Any]) -> Dict[str, Any]:
                     "bundle": bundle_name,
                     "config_sha256": got_sha,
                     "git_revision": got_rev,
+                    "service_state": svc_now.get("state", "running"),
                 }
         time.sleep(0.25)
 
@@ -1611,9 +1693,11 @@ def _dir_size_bytes(path: str) -> int:
 
 
 def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
-    """List sizes and optionally prune old bundles (via deploy.sh) & build caches.
+    """List sizes and optionally prune old bundles (via deploy.sh) & talOS build/disk caches.
 
-    Never deletes <prefix>/logs.
+    Always derives cache paths under `$HOME/.cache` (never accepts arbitrary paths
+    from the request), reports what `deploy.sh prune` actually removed, and never
+    deletes `<prefix>/logs`.
     """
     prefix = validate_prefix(req.get("prefix") or "/opt/talos")
     keep = int(req.get("keep") if req.get("keep") is not None else 3)
@@ -1621,30 +1705,37 @@ def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError(f"invalid keep count {keep}")
     apply_clean = bool(req.get("apply"))
     deploy_sh = str(req.get("deploy_sh") or "")
-    build_root = str(req.get("build_root") or os.path.expanduser("~/.cache/talos-remote-build"))
-    cache_dir = os.path.expanduser("~/.cache/talos")
+    home = os.path.realpath(os.path.expanduser("~"))
+    build_root = os.path.join(home, ".cache", "talos-remote-build")
+    disk_cache = os.path.join(home, ".cache", "talos-bazel-disk")
+    cache_dir = os.path.join(home, ".cache", "talos")
     self_path = os.path.realpath(__file__)
 
-    # Compute prunable bundle preview (matching deploy.sh prune rules).
     bundles_dir = os.path.join(prefix, "bundles")
     cur_real = os.path.realpath(os.path.join(prefix, "current")) if os.path.exists(os.path.join(prefix, "current")) else ""
     prev_real = os.path.realpath(os.path.join(prefix, "previous")) if os.path.exists(os.path.join(prefix, "previous")) else ""
-    prunable_bundles: List[Dict[str, Any]] = []
-    if os.path.isdir(bundles_dir):
-        entries = sorted(
+
+    def _list_bundle_dirs() -> List[str]:
+        if not os.path.isdir(bundles_dir):
+            return []
+        return sorted(
             [os.path.join(bundles_dir, e) for e in os.listdir(bundles_dir)
              if os.path.isdir(os.path.join(bundles_dir, e)) and not os.path.islink(os.path.join(bundles_dir, e))],
             reverse=True,
         )
-        for idx, d in enumerate(entries, 1):
-            rp = os.path.realpath(d)
-            if idx <= keep or rp in (cur_real, prev_real):
-                continue
-            prunable_bundles.append({"path": d, "bytes": _dir_size_bytes(d)})
+
+    before_bundles = _list_bundle_dirs()
+    prunable_bundles: List[Dict[str, Any]] = []
+    for idx, d in enumerate(before_bundles, 1):
+        rp = os.path.realpath(d)
+        if idx <= keep or rp in (cur_real, prev_real):
+            continue
+        prunable_bundles.append({"path": d, "bytes": _dir_size_bytes(d)})
 
     cache_targets: List[Dict[str, Any]] = []
-    if os.path.isdir(build_root):
-        cache_targets.append({"path": build_root, "bytes": _dir_size_bytes(build_root)})
+    for cpath in (build_root, disk_cache):
+        if os.path.isdir(cpath) and not os.path.islink(cpath):
+            cache_targets.append({"path": cpath, "bytes": _dir_size_bytes(cpath)})
     if os.path.isdir(cache_dir):
         for fn in sorted(os.listdir(cache_dir)):
             if fn.startswith("agent-") and fn.endswith(".py"):
@@ -1654,13 +1745,14 @@ def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
 
     removed: List[str] = []
     if apply_clean:
-        if prunable_bundles:
-            if not deploy_sh or not os.path.isfile(deploy_sh):
-                return {"ok": False, "error": f"deploy.sh not found at {deploy_sh!r}"}
+        if os.path.isdir(bundles_dir) and deploy_sh and os.path.isfile(deploy_sh):
             p = run_cmd(["bash", deploy_sh, "prune", "--prefix", prefix, "--keep", str(keep)], timeout=120.0)
             if p.returncode != 0:
                 return {"ok": False, "error": f"deploy.sh prune failed: {(p.stdout + p.stderr).strip()}"}
-            removed.extend([b["path"] for b in prunable_bundles])
+            after_set = set(_list_bundle_dirs())
+            removed.extend([d for d in before_bundles if d not in after_set])
+        elif prunable_bundles:
+            return {"ok": False, "error": f"deploy.sh not found at {deploy_sh!r}"}
         for c in cache_targets:
             p = c["path"]
             if os.path.isdir(p) and not os.path.islink(p):
@@ -1680,8 +1772,22 @@ def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def verb_setup_build_host(req: Dict[str, Any]) -> Dict[str, Any]:
+    """Run tools/setup.sh in the invoking user's own session, streaming live output."""
+    setup_sh = str(req.get("setup_sh") or "")
+    if not setup_sh or not os.path.isfile(setup_sh):
+        return {"ok": False, "error": f"setup.sh not found at {setup_sh!r}"}
+    env = _with_brew_path()
+    p = subprocess.run(["bash", setup_sh, "--yes", "--no-rio", "--no-studio", "--no-lint"], env=env)
+    return {
+        "ok": p.returncode == 0,
+        "returncode": p.returncode,
+        "error": "" if p.returncode == 0 else f"setup.sh failed (exit {p.returncode})",
+    }
+
+
 def verb_install(req: Dict[str, Any]) -> Dict[str, Any]:
-    """Re-check enabled-robot safety gate right before install, run deploy.sh install, and clean staging."""
+    """Re-check enabled-robot safety gate right before install, stream deploy.sh install, and clean staging."""
     prefix = validate_prefix(req.get("prefix") or "/opt/talos")
     deploy_sh = str(req.get("deploy_sh") or "")
     if not deploy_sh or not os.path.isfile(deploy_sh):
@@ -1697,7 +1803,7 @@ def verb_install(req: Dict[str, Any]) -> Dict[str, Any]:
     if req.get("no_warm_up"):
         argv.append("--no-warm-up")
     try:
-        # Close post-build TOCTOU: robot could have been enabled while build ran.
+        # Re-check gate right before install (warm-up/graph-check still run before the link flip).
         allowed, gate = _check_gate_allowed(prefix, port, hint_bundle, force, allow_unknown)
         if not allowed:
             return {
@@ -1705,12 +1811,10 @@ def verb_install(req: Dict[str, Any]) -> Dict[str, Any]:
                 "gate": gate,
                 "error": f"REFUSED install (post-build safety gate): {gate['code']} ({gate.get('detail', '')})",
             }
-        p = run_cmd(argv, timeout=600.0)
+        p = subprocess.run(argv, env=_with_brew_path())
         return {
             "ok": p.returncode == 0,
             "returncode": p.returncode,
-            "stdout": p.stdout,
-            "stderr": p.stderr,
             "error": "" if p.returncode == 0 else f"deploy.sh install failed (exit {p.returncode})",
         }
     finally:
@@ -1719,7 +1823,7 @@ def verb_install(req: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def verb_remote_build(req: Dict[str, Any]) -> Dict[str, Any]:
-    """Build a synced workspace natively via Bazel and optionally verify --nofetch or install."""
+    """Build a synced workspace natively via Bazel (streaming live) and optionally verify --nofetch or install."""
     repo_name = validate_repo_name(str(req.get("repo_name") or ""))
     bundle = validate_target(str(req.get("bundle") or ""))
     gc_gb = int(req.get("disk_cache_max_gb") or 20)
@@ -1741,19 +1845,14 @@ def verb_remote_build(req: Dict[str, Any]) -> Dict[str, Any]:
         f"--disk_cache={cache_dir}",
         f"--experimental_disk_cache_gc_max_size={gc_gb}G",
     ]
-    p1 = run_cmd(["bazel", "build"] + base_flags + [bundle], timeout=1200.0, env=env, cwd=work_dir)
-    out_buf = p1.stdout
-    err_buf = p1.stderr
+    p1 = subprocess.run(["bazel", "build"] + base_flags + [bundle], env=env, cwd=work_dir)
     if p1.returncode != 0:
-        return {"ok": False, "returncode": p1.returncode, "stdout": out_buf, "stderr": err_buf,
-                "error": f"bazel build failed (exit {p1.returncode})"}
+        return {"ok": False, "returncode": p1.returncode, "error": f"bazel build failed (exit {p1.returncode})"}
 
     if verify_nofetch:
-        p2 = run_cmd(["bazel", "build", "--nofetch"] + base_flags + [bundle], timeout=1200.0, env=env, cwd=work_dir)
-        out_buf += p2.stdout
-        err_buf += p2.stderr
+        p2 = subprocess.run(["bazel", "build", "--nofetch"] + base_flags + [bundle], env=env, cwd=work_dir)
         if p2.returncode != 0:
-            return {"ok": False, "returncode": p2.returncode, "stdout": out_buf, "stderr": err_buf,
+            return {"ok": False, "returncode": p2.returncode,
                     "error": f"offline --nofetch bazel build failed (exit {p2.returncode})"}
 
     if do_install:
@@ -1761,7 +1860,7 @@ def verb_remote_build(req: Dict[str, Any]) -> Dict[str, Any]:
         deploy_sh = str(req.get("deploy_sh") or "")
         if not deploy_sh or not os.path.isfile(deploy_sh):
             return {"ok": False, "error": f"deploy.sh not found at {deploy_sh!r}"}
-        # Close post-build TOCTOU: re-check enabled-robot gate immediately before warm-up/flip.
+        # Re-check gate right before install (warm-up/graph-check still run before the link flip).
         port = int(req.get("studio_port", 5800))
         hint_bundle = str(req.get("hint_bundle") or "")
         force = bool(req.get("force"))
@@ -1771,8 +1870,6 @@ def verb_remote_build(req: Dict[str, Any]) -> Dict[str, Any]:
             return {
                 "ok": False,
                 "gate": gate,
-                "stdout": out_buf,
-                "stderr": err_buf,
                 "error": f"REFUSED install (post-build safety gate): {gate['code']} ({gate.get('detail', '')})",
             }
         cq = run_cmd(["bazel", "cquery", "--config=release", "--output=files", bundle],
@@ -1781,19 +1878,16 @@ def verb_remote_build(req: Dict[str, Any]) -> Dict[str, Any]:
         bundle_abs = os.path.join(work_dir, rel_out) if rel_out else ""
         if not (bundle_abs and os.path.isfile(os.path.join(bundle_abs, "run.sh"))
                 and os.access(os.path.join(bundle_abs, "run.sh"), os.X_OK)):
-            return {"ok": False, "stdout": out_buf, "stderr": err_buf + cq.stderr,
-                    "error": f"no executable bundle produced at {bundle_abs!r}"}
+            return {"ok": False, "error": f"no executable bundle produced at {bundle_abs!r}"}
         inst_argv = ["bash", deploy_sh, "install", bundle_abs, "--prefix", prefix]
         if req.get("no_warm_up"):
             inst_argv.append("--no-warm-up")
-        ip = run_cmd(inst_argv, timeout=600.0, env=env)
-        out_buf += ip.stdout
-        err_buf += ip.stderr
+        ip = subprocess.run(inst_argv, env=env)
         if ip.returncode != 0:
-            return {"ok": False, "returncode": ip.returncode, "stdout": out_buf, "stderr": err_buf,
+            return {"ok": False, "returncode": ip.returncode,
                     "error": f"deploy.sh install failed (exit {ip.returncode})"}
 
-    return {"ok": True, "returncode": 0, "stdout": out_buf, "stderr": err_buf}
+    return {"ok": True, "returncode": 0}
 
 
 def verb_rollback(req: Dict[str, Any]) -> Dict[str, Any]:
@@ -1804,12 +1898,10 @@ def verb_rollback(req: Dict[str, Any]) -> Dict[str, Any]:
     argv = ["bash", deploy_sh, "rollback", "--prefix", prefix]
     if req.get("no_warm_up"):
         argv.append("--no-warm-up")
-    p = run_cmd(argv, timeout=300.0)
+    p = subprocess.run(argv, env=_with_brew_path())
     return {
         "ok": p.returncode == 0,
         "returncode": p.returncode,
-        "stdout": p.stdout,
-        "stderr": p.stderr,
         "error": "" if p.returncode == 0 else f"deploy.sh rollback failed (exit {p.returncode})",
     }
 
@@ -1819,12 +1911,10 @@ def verb_logs(req: Dict[str, Any]) -> Dict[str, Any]:
     deploy_sh = str(req.get("deploy_sh") or "")
     if not deploy_sh or not os.path.isfile(deploy_sh):
         return {"ok": False, "error": f"deploy.sh not found at {deploy_sh!r}"}
-    p = run_cmd(["bash", deploy_sh, "logs", "--prefix", prefix], timeout=60.0)
+    p = subprocess.run(["bash", deploy_sh, "logs", "--prefix", prefix], env=_with_brew_path())
     return {
         "ok": p.returncode == 0,
         "returncode": p.returncode,
-        "stdout": p.stdout,
-        "stderr": p.stderr,
         "error": "" if p.returncode == 0 else f"deploy.sh logs failed (exit {p.returncode})",
     }
 
@@ -1847,6 +1937,7 @@ def verb_qualify(req: Dict[str, Any]) -> Dict[str, Any]:
 VERBS = {
     "probe": verb_probe,
     "apply": verb_apply,
+    "setup-build-host": verb_setup_build_host,
     "apply-network": verb_apply_network,
     "confirm-network": verb_confirm_network,
     "gate-and-restart": verb_gate_and_restart,

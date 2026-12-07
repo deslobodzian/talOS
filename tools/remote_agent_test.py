@@ -70,7 +70,8 @@ class LoopbackStudio:
         self.server.server_close()
 
 
-# Real captured macOS 26.3 Apple Silicon outputs (fixture for parser tests).
+# Verbatim outputs captured from an Apple Silicon M4 Pro running macOS 26.3
+# (read-only probe), plus one synthetic manual-Ethernet fixture below.
 CAPTURED_PMSET_G = """System-wide power settings:
 Currently in use:
  standby              0
@@ -107,7 +108,8 @@ Ethernet
 Wi-Fi
 """
 
-CAPTURED_ETH_MANUAL = """Manual Configuration
+# Synthetic `networksetup -getinfo` output for a manual static Ethernet layout.
+SYNTHETIC_ETH_MANUAL = """Manual Configuration
 IP address: 10.12.34.11
 Subnet mask: 255.255.255.0
 Router: 10.12.34.1
@@ -160,7 +162,7 @@ class RemoteAgentTest(unittest.TestCase):
         self.assertEqual(svcs["Thunderbolt Bridge"], "disabled")
         self.assertEqual(svcs["Wi-Fi"], "enabled")
 
-        ni = remote_agent.parse_networksetup_getinfo(CAPTURED_ETH_MANUAL)
+        ni = remote_agent.parse_networksetup_getinfo(SYNTHETIC_ETH_MANUAL)
         self.assertEqual(ni, {"mode": "manual", "ip": "10.12.34.11", "mask": "255.255.255.0", "router": "10.12.34.1"})
 
         self.assertEqual(remote_agent.parse_bluetooth_profiler(CAPTURED_BT_ON), "On")
@@ -325,7 +327,10 @@ class RemoteAgentTest(unittest.TestCase):
             self.assertFalse(bad_ip["confirmed"])
             self.assertTrue(os.path.isfile(tok))
 
-            # Matching IP + hostname confirms and disarms rollback token.
+            # Matching IP + hostname confirms via non-root .ack file (no root unlink needed),
+            # and the root rollback timer exits cleanly without restoring when it sees the ack.
+            ack = os.path.join(self.tmp, f"talos_net_tx_{tx_id}.ack")
+            self.assertTrue(os.path.isfile(ack))
             cres = remote_agent.verb_confirm_network({
                 "tx_id": tx_id,
                 "interface": "Ethernet",
@@ -334,7 +339,11 @@ class RemoteAgentTest(unittest.TestCase):
             })
             self.assertTrue(cres["ok"], cres)
             self.assertTrue(cres["confirmed"])
+            self.assertEqual(remote_agent._run_rollback_timer(tok, 0), 0)
+            self.assertEqual(net_state["mode"], "manual")
+            self.assertEqual(net_state["ip"], "10.12.34.11")
             self.assertFalse(os.path.exists(tok))
+            self.assertFalse(os.path.exists(ack))
 
             # Unconfirmed transaction rolled back by _run_rollback_timer restores DHCP & hostname.
             net_state.update({"mode": "dhcp", "ip": "192.168.1.50"})
@@ -357,6 +366,7 @@ class RemoteAgentTest(unittest.TestCase):
             rc = remote_agent._run_rollback_timer(tok_rb, 0)
             self.assertEqual(rc, 0)
             self.assertFalse(os.path.exists(tok_rb))
+            self.assertFalse(os.path.exists(os.path.join(self.tmp, f"talos_net_tx_{tx_rb}.ack")))
             self.assertEqual(net_state["mode"], "dhcp")
             self.assertEqual(host_state["LocalHostName"], "OrigMac")
 
@@ -384,7 +394,7 @@ class RemoteAgentTest(unittest.TestCase):
             self.assertEqual(net_state["mode"], "dhcp")
             self.assertEqual(host_state["LocalHostName"], "OrigMac")
 
-            # Mid-way networksetup failure cleans up pending token and restores hostname.
+            # Mid-way networksetup failure cleans up pending token + ack and restores hostname.
             fail_setmanual[0] = True
             tx_fail = "999988887777"
             res_fail = remote_agent.verb_apply_network({
@@ -400,22 +410,44 @@ class RemoteAgentTest(unittest.TestCase):
             })
             self.assertFalse(res_fail["ok"])
             self.assertFalse(os.path.exists(os.path.join(self.tmp, f"talos_net_tx_{tx_fail}.pending")))
+            self.assertFalse(os.path.exists(os.path.join(self.tmp, f"talos_net_tx_{tx_fail}.ack")))
             self.assertEqual(host_state["LocalHostName"], "OrigMac")
 
     # REQ-OPS-56
-    def test_build_host_passes_yes_and_linux_enable_boot_restarts_service(self):
+    def test_build_host_apfs_errors_and_linux_enable_boot_restarts_service(self):
         setup_sh = os.path.join(self.tmp, "setup.sh")
-        put(setup_sh, "#!/bin/sh\nexit 0\n", 0o755)
-        with mock.patch.object(remote_agent, "run_as_user") as m_as_user:
-            m_as_user.return_value = subprocess.CompletedProcess([], 0, "", "")
-            err = remote_agent._apply_build_host(
-                {"build_host": True, "setup_sh": setup_sh},
-                {"user": "robot"},
-            )
-            self.assertIsNone(err)
-            called_argv = m_as_user.call_args.args[1]
-            self.assertIn("--yes", called_argv)
-            self.assertIn("--no-rio", called_argv)
+        setup_log = os.path.join(self.tmp, "setup.log")
+        put(setup_sh, f'#!/bin/sh\necho "$@" > {shlex.quote(setup_log)}\nexit 0\n', 0o755)
+        bres = remote_agent.verb_setup_build_host({"setup_sh": setup_sh})
+        self.assertTrue(bres["ok"], bres)
+        with open(setup_log, encoding="utf-8") as f:
+            args_seen = f.read().strip().split()
+        self.assertIn("--yes", args_seen)
+        self.assertIn("--no-rio", args_seen)
+
+        # _mac_apply_apfs_bg surfaces mdutil/tmutil failures instead of silently returning None.
+        with mock.patch.object(remote_agent.shutil, "which", return_value="/usr/bin/tool"), \
+             mock.patch.object(remote_agent, "run_cmd", return_value=subprocess.CompletedProcess([], 1, "", "permission denied")):
+            apfs_err = remote_agent._mac_apply_apfs_bg({}, {})
+        self.assertIsNotNone(apfs_err)
+        self.assertIn("mdutil", apfs_err)
+        self.assertIn("tmutil", apfs_err)
+
+        # Local-snapshot-only warning points at tmutil deletelocalsnapshots (not ./robot provision).
+        def fake_apfs_probe(argv, **kwargs):
+            if argv[0] == "mdutil":
+                return subprocess.CompletedProcess(argv, 0, "/:\n\tIndexing disabled.\n", "")
+            if argv[0] == "defaults":
+                return subprocess.CompletedProcess(argv, 0, "0\n", "")
+            if argv[:2] == ["tmutil", "listlocalsnapshots"]:
+                return subprocess.CompletedProcess(argv, 0, "com.apple.TimeMachine.2026-01-01-000000.local\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.object(remote_agent, "run_cmd", side_effect=fake_apfs_probe):
+            snap_item = remote_agent._mac_probe_apfs_bg({}, {})
+        self.assertEqual(snap_item["status"], "warn")
+        self.assertIn("deletelocalsnapshots", snap_item["fix"])
+        self.assertNotIn("robot provision", snap_item["fix"])
 
         # Linux enable-boot must invoke deploy.sh enable-boot AND systemctl restart talos.service.
         prefix = os.path.join(self.tmp, "linux_boot_prefix")
@@ -463,7 +495,7 @@ class RemoteAgentTest(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0, CAPTURED_DF, "")
                 if argv[:2] == ["bash", self.deploy_sh]:
                     return subprocess.CompletedProcess(
-                        argv, 0, json.dumps({"platform": "Linux", "ok": True, "checks": []}), ""
+                        argv, 0, json.dumps({"platform": "Linux", "ok": True, "note": "Linux uses systemd", "checks": []}), ""
                     )
                 if argv[0] == "systemctl":
                     return subprocess.CompletedProcess(argv, 0, "LoadState=not-found\n", "")
@@ -479,6 +511,8 @@ class RemoteAgentTest(unittest.TestCase):
             })
             self.assertTrue(res["ok"], res)
             by_id = {it["id"]: it for it in res["items"]}
+            self.assertEqual(by_id["boot.deploy_sh"]["actual"], "Linux uses systemd")
+            self.assertNotIn("FileVault", by_id["boot.deploy_sh"].get("expected") or "")
             self.assertEqual(by_id["linux.power"]["status"], "unmanaged")
             self.assertEqual(by_id["linux.updates"]["status"], "unmanaged")
             self.assertEqual(by_id["linux.network"]["status"], "unmanaged")
@@ -508,7 +542,9 @@ class RemoteAgentTest(unittest.TestCase):
         cases = [
             ("disabled_fresh", (200, {"age_ms": 15, "channels": {"hw/state/driver_station/enabled": {"value": 0}}}),
              "CONFIRMED_SAFE", "DISABLED"),
-            ("no_ds_unknown", (200, {"age_ms": 15, "channels": {}}),
+            ("no_ds_missing_key", (200, {"age_ms": 15, "channels": {}}),
+             "UNKNOWN_ENABLED", "NO_DS"),
+            ("no_ds_null_value", (200, {"age_ms": 15, "channels": {"hw/state/driver_station/enabled": {"value": None}}}),
              "UNKNOWN_ENABLED", "NO_DS"),
             ("enabled_refused", (200, {"age_ms": 15, "channels": {"hw/state/driver_station/enabled": {"value": 1}}}),
              "REFUSED", "ENABLED"),
@@ -560,6 +596,41 @@ class RemoteAgentTest(unittest.TestCase):
         self.assertFalse(v_ref["ok"])
         self.assertIn("duplicate writer", v_ref["error"])
 
+        # verify-session rejects wrong config_sha256, wrong git_revision, and crashed/stopped service.
+        srv_wrong_sha = LoopbackStudio({
+            "/drive/summary.json": (200, {"launch_refused": False}),
+            "/manifest.json": (200, {
+                "session_id": "s_bad_sha",
+                "start_wall_ns": 1900000000000000000,
+                "config_sha256": "9" * 64,
+                "git_revision": "deadbeef",
+            }),
+        })
+        self.addCleanup(srv_wrong_sha.close)
+        with mock.patch.object(remote_agent, "detect_service_state", return_value=running_svc):
+            v_bad_sha = remote_agent.verb_verify_session({
+                "prefix": prefix, "studio_port": srv_wrong_sha.port, "timeout_s": 0.4,
+                "pre_session_id": "s_old", "pre_start_wall_ns": 1700000000000000000,
+            })
+        self.assertFalse(v_bad_sha["ok"], "verify-session must reject wrong config_sha256")
+
+        srv_wrong_rev = LoopbackStudio({
+            "/drive/summary.json": (200, {"launch_refused": False}),
+            "/manifest.json": (200, {
+                "session_id": "s_bad_rev",
+                "start_wall_ns": 1900000000000000000,
+                "config_sha256": "a" * 64,
+                "git_revision": "00000000",
+            }),
+        })
+        self.addCleanup(srv_wrong_rev.close)
+        with mock.patch.object(remote_agent, "detect_service_state", return_value=running_svc):
+            v_bad_rev = remote_agent.verb_verify_session({
+                "prefix": prefix, "studio_port": srv_wrong_rev.port, "timeout_s": 0.4,
+                "pre_session_id": "s_old", "pre_start_wall_ns": 1700000000000000000,
+            })
+        self.assertFalse(v_bad_rev["ok"], "verify-session must reject wrong git_revision")
+
         srv_ok = LoopbackStudio({
             "/drive/summary.json": (200, {"launch_refused": False}),
             "/manifest.json": (200, {
@@ -570,10 +641,19 @@ class RemoteAgentTest(unittest.TestCase):
             }),
         })
         self.addCleanup(srv_ok.close)
-        v_ok = remote_agent.verb_verify_session({
-            "prefix": prefix, "studio_port": srv_ok.port, "timeout_s": 2,
-            "pre_session_id": "s_old", "pre_start_wall_ns": 1700000000000000000,
-        })
+        stopped_svc = dict(running_svc, running=False, state="stopped")
+        with mock.patch.object(remote_agent, "detect_service_state", return_value=stopped_svc):
+            v_stopped = remote_agent.verb_verify_session({
+                "prefix": prefix, "studio_port": srv_ok.port, "timeout_s": 0.4,
+                "pre_session_id": "s_old", "pre_start_wall_ns": 1700000000000000000,
+            })
+        self.assertFalse(v_stopped["ok"], "verify-session must not claim running when service stopped")
+
+        with mock.patch.object(remote_agent, "detect_service_state", return_value=running_svc):
+            v_ok = remote_agent.verb_verify_session({
+                "prefix": prefix, "studio_port": srv_ok.port, "timeout_s": 2,
+                "pre_session_id": "s_old", "pre_start_wall_ns": 1700000000000000000,
+            })
         self.assertTrue(v_ok["ok"], v_ok)
         self.assertEqual(v_ok["session_id"], "s_new")
 
@@ -587,29 +667,39 @@ class RemoteAgentTest(unittest.TestCase):
         log_file = os.path.join(prefix, "logs", "match_01", "manifest.json")
         put(log_file, "{}\n")
 
-        build_root = os.path.join(self.tmp, "remote_build")
+        fake_home = os.path.join(self.tmp, "clean_home")
+        build_root = os.path.join(fake_home, ".cache", "talos-remote-build")
+        disk_cache = os.path.join(fake_home, ".cache", "talos-bazel-disk")
+        victim_dir = os.path.join(self.tmp, "do_not_delete")
         put(os.path.join(build_root, "scratch.bin"), "x" * 2048)
+        put(os.path.join(disk_cache, "cas", "obj"), "y" * 4096)
+        put(os.path.join(victim_dir, "keep.txt"), "safe\n")
 
-        preview = remote_agent.verb_clean({
-            "prefix": prefix, "keep": 1, "apply": False,
-            "deploy_sh": self.deploy_sh, "build_root": build_root,
-        })
-        self.assertTrue(preview["ok"], preview)
-        self.assertEqual(len(preview["prunable_bundles"]), 1)
-        self.assertIn("20260101_000000_1", preview["prunable_bundles"][0]["path"])
-        self.assertEqual(len(preview["cache_targets"]), 1)
-        self.assertTrue(os.path.isdir(os.path.join(prefix, "bundles", "20260101_000000_1")))
+        with mock.patch.dict(os.environ, {"HOME": fake_home}):
+            preview = remote_agent.verb_clean({
+                "prefix": prefix, "keep": 1, "apply": False,
+                "deploy_sh": self.deploy_sh, "build_root": victim_dir,
+            })
+            self.assertTrue(preview["ok"], preview)
+            self.assertEqual(len(preview["prunable_bundles"]), 1)
+            self.assertIn("20260101_000000_1", preview["prunable_bundles"][0]["path"])
+            cache_paths = {c["path"] for c in preview["cache_targets"]}
+            self.assertEqual(cache_paths, {build_root, disk_cache})
+            self.assertNotIn(victim_dir, cache_paths)
+            self.assertTrue(os.path.isdir(os.path.join(prefix, "bundles", "20260101_000000_1")))
 
-        applied = remote_agent.verb_clean({
-            "prefix": prefix, "keep": 1, "apply": True,
-            "deploy_sh": self.deploy_sh, "build_root": build_root,
-        })
-        self.assertTrue(applied["ok"], applied)
-        self.assertFalse(os.path.exists(os.path.join(prefix, "bundles", "20260101_000000_1")))
-        self.assertTrue(os.path.isdir(os.path.join(prefix, "bundles", "20260102_000000_2")))
-        self.assertTrue(os.path.isdir(os.path.join(prefix, "bundles", "20260103_000000_3")))
-        self.assertFalse(os.path.exists(build_root))
-        self.assertTrue(os.path.isfile(log_file))
+            applied = remote_agent.verb_clean({
+                "prefix": prefix, "keep": 1, "apply": True,
+                "deploy_sh": self.deploy_sh, "build_root": victim_dir,
+            })
+            self.assertTrue(applied["ok"], applied)
+            self.assertFalse(os.path.exists(os.path.join(prefix, "bundles", "20260101_000000_1")))
+            self.assertTrue(os.path.isdir(os.path.join(prefix, "bundles", "20260102_000000_2")))
+            self.assertTrue(os.path.isdir(os.path.join(prefix, "bundles", "20260103_000000_3")))
+            self.assertFalse(os.path.exists(build_root))
+            self.assertFalse(os.path.exists(disk_cache))
+            self.assertTrue(os.path.isfile(os.path.join(victim_dir, "keep.txt")))
+            self.assertTrue(os.path.isfile(log_file))
 
         # _force_writable must never chmod the target of a symlink.
         target_f = os.path.join(self.tmp, "symlink_target.txt")

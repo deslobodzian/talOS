@@ -159,6 +159,7 @@ class RobotCliTest(unittest.TestCase):
         clt_dir = os.path.join(case_dir, "clt")
         kickstart_log = os.path.join(case_dir, "kickstart.log")
         systemctl_log = os.path.join(case_dir, "systemctl.log")
+        sudo_log = os.path.join(case_dir, "sudo.log")
         ssh_targets_log = os.path.join(case_dir, "ssh_targets.log")
         bazel_log = os.path.join(case_dir, "bazel.log")
         net_state_file = os.path.join(case_dir, "net_state.txt")
@@ -271,7 +272,7 @@ exit 0
             f"""#!/usr/bin/env bash
 printf '%s\\n' "$*" >> {shlex.quote(systemctl_log)}
 if [ "$1" = "show" ]; then
-  if [ {shlex.quote(launchd_state)} = "not_loaded" ]; then
+  if [ {shlex.quote(launchd_state)} = "not_loaded" ] && ! grep -q "restart talos.service" {shlex.quote(systemctl_log)} 2>/dev/null; then
     echo "LoadState=not-found"
     echo "ActiveState=inactive"
     echo "MainPID=0"
@@ -286,12 +287,13 @@ exit 0
 """,
             0o755,
         )
-        # Stub sudo strips SSH_CONNECTION (matching real sudoers `Defaults env_reset`).
+        # Stub sudo strips SSH_CONNECTION (matching real sudoers `Defaults env_reset`) and logs calls.
         put(
             os.path.join(remote_bin, "sudo"),
-            '#!/usr/bin/env bash\nunset SSH_CONNECTION\n'
-            'while [ $# -gt 0 ]; do case "$1" in -n|-H) shift ;; -u) shift 2 ;; *) break ;; esac; done\n'
-            'exec "$@"\n',
+            f'#!/usr/bin/env bash\nunset SSH_CONNECTION\n'
+            f'printf "%s\\n" "$*" >> {shlex.quote(sudo_log)}\n'
+            f'while [ $# -gt 0 ]; do case "$1" in -n|-H) shift ;; -u) shift 2 ;; *) break ;; esac; done\n'
+            f'exec "$@"\n',
             0o755,
         )
         put(os.path.join(remote_bin, "id"),
@@ -472,6 +474,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
             "remote_prefix": remote_prefix,
             "kickstart_log": kickstart_log,
             "systemctl_log": systemctl_log,
+            "sudo_log": sudo_log,
             "ssh_targets_log": ssh_targets_log,
             "bazel_log": bazel_log,
         }
@@ -490,31 +493,73 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         )
 
     # REQ-OPS-56
-    def test_deploy_toml_parsing_derivation_and_refusals(self):
-        repo, _ = self._make_repo(
+    def test_deploy_toml_parsing_no_silent_defaults_and_comment_preservation(self):
+        # team alone does NOT invent a .11 companion IP or .1 router.
+        team_only, _ = self._make_repo(
             deploy_toml='[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\n'
                         '[bundles]\ndefault = "//main_processor:robot_bundle_studio"\n'
                         'no_studio = "//main_processor:robot_bundle"\n',
             layout="solo",
         )
+        cfg_t = robot.resolve_config(team_only)
+        self.assertEqual(cfg_t["team"], 1234)
+        self.assertEqual(cfg_t["address"], "")
+        self.assertEqual(cfg_t["static_ip"], "")
+        self.assertEqual(cfg_t["router"], "")
+        self.assertEqual(cfg_t["bundle"], "//main_processor:robot_bundle_studio")
+        self.assertEqual(robot.resolve_config(team_only, no_studio=True)["bundle"], "//main_processor:robot_bundle")
+
+        # `provision --dry-run <host>` without `--network` NEVER schedules Stage 4.
+        h = self._make_harness()
+        p_shop = self.run_cli(h, team_only, "provision", "robot@192.168.1.50", "--dry-run")
+        self.assertEqual(p_shop.returncode, 0, p_shop.stdout + p_shop.stderr)
+        self.assertNotIn("Stage 4", p_shop.stdout)
+
+        # Explicit IPv4 + inline comments parsed deterministically across all Python versions.
+        repo, _ = self._make_repo(
+            deploy_toml='# Header comment\n[robot]\nteam = 1234 # team comment\n'
+                        '[main_processor]\naddress = "10.12.34.11" # explicit static IP\n'
+                        'router = "10.12.34.1"\nssh_user = "robot"\n',
+            layout="solo",
+        )
         cfg = robot.resolve_config(repo)
         self.assertEqual(cfg["address"], "10.12.34.11")
+        self.assertEqual(cfg["static_ip"], "10.12.34.11")
         self.assertEqual(cfg["router"], "10.12.34.1")
-        self.assertEqual(cfg["bundle"], "//main_processor:robot_bundle_studio")
-        cfg_ns = robot.resolve_config(repo, no_studio=True)
-        self.assertEqual(cfg_ns["bundle"], "//main_processor:robot_bundle")
 
-        # Unknown section or unknown key fails closed.
-        bad_repo, _ = self._make_repo(deploy_toml='[robot]\nteam = 1234\nbogus = 1\n', layout="solo")
-        with self.assertRaises(ValueError):
-            robot.resolve_config(bad_repo)
+        # _insert_toml_key inserts one key while preserving all existing comments and formatting.
+        commented = "# Top comment\n\n[main_processor]\n# address = \"10.TE.AM.11\"\nprefix = \"/opt/talos\"\n"
+        updated = robot._insert_toml_key(commented, "main_processor", "address", "10.12.34.11")
+        self.assertIn("# Top comment", updated)
+        self.assertIn('# address = "10.TE.AM.11"', updated)
+        self.assertIn('address = "10.12.34.11"', updated)
+        parsed = robot.parse_deploy_toml(updated)
+        self.assertEqual(parsed["main_processor"]["address"], "10.12.34.11")
+        self.assertEqual(parsed["main_processor"]["prefix"], "/opt/talos")
+
+        # Unknown section, unknown key, or duplicate key fails closed.
+        for bad_toml in (
+            '[robot]\nteam = 1234\nbogus = 1\n',
+            '[robot]\nteam = 1234\nteam = 5678\n',
+            'bare_key = 1\n',
+        ):
+            bad_repo, _ = self._make_repo(deploy_toml=bad_toml, layout="solo")
+            with self.assertRaises(ValueError):
+                robot.resolve_config(bad_repo)
 
         # Missing required fact in non-TTY fails naming the deploy.toml key.
         empty_repo, _ = self._make_repo(deploy_toml="", layout="solo")
-        h = self._make_harness()
         p = self.run_cli(h, empty_repo, "deploy", "--dry-run")
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("main_processor.address", p.stderr)
+
+        # Non-Bazel directory returns exit 1 immediately instead of carrying on.
+        non_ws = tempfile.mkdtemp(dir=self.tmp, prefix="not_ws_")
+        put(os.path.join(non_ws, "deploy.toml"),
+            '[main_processor]\naddress = "10.12.34.11"\n[bundles]\ndefault = "//a:b"\n')
+        p_nws = self.run_cli(h, non_ws, "deploy", "--dry-run")
+        self.assertEqual(p_nws.returncode, 1, p_nws.stdout + p_nws.stderr)
+        self.assertIn("not a Bazel workspace", p_nws.stderr)
 
         # robot.validate_target and remote_agent.validate_target agree on valid/invalid targets.
         for good in ("//main_processor:robot_bundle", "//main_processor", "@//main_processor:c++_node", "@repo//a/b:c"):
@@ -527,17 +572,27 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
                 remote_agent.validate_target(bad)
 
     # REQ-OPS-56
-    def test_deploy_rio_derives_companion_and_team_automatically(self):
-        repo, _ = self._make_repo(
-            deploy_toml='[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\n',
+    def test_deploy_rio_requires_explicit_ipv4_companion_and_team(self):
+        # Hostname address + team refuses --rio instead of silently inventing .11!
+        repo_mdns, _ = self._make_repo(
+            deploy_toml='[robot]\nteam = 1234\n[main_processor]\naddress = "robot-mini.local"\n',
             layout="solo",
         )
         h = self._make_harness()
+        ref = self.run_cli(h, repo_mdns, "deploy", "--rio", "--dry-run")
+        self.assertNotEqual(ref.returncode, 0, ref.stdout + ref.stderr)
+        self.assertIn("explicit IPv4", ref.stderr)
+
+        # Explicit IPv4 in deploy.toml passes -Pcompanion and -PteamNumber cleanly.
+        repo, _ = self._make_repo(
+            deploy_toml='[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.15"\nssh_user = "robot"\n',
+            layout="solo",
+        )
         p = self.run_cli(h, repo, "deploy", "--rio")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         with open(h["bazel_log"], encoding="utf-8") as f:
             logged = f.read()
-        self.assertIn("-Pcompanion=10.12.34.11", logged)
+        self.assertIn("-Pcompanion=10.12.34.15", logged)
         self.assertIn("-PteamNumber=1234", logged)
         self.assertIn("@talos//controller_processor/rio:gradlew", logged)
 
@@ -545,7 +600,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
     def test_stage0_detects_missing_clt_before_invoking_remote_python(self):
         h = self._make_harness(clt_ok=False)
         repo, _ = self._make_repo(
-            deploy_toml=f'[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\nprefix = {json.dumps(h["remote_prefix"])}\n'
+            deploy_toml=f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.11"\nssh_user = "robot"\nprefix = {json.dumps(h["remote_prefix"])}\n'
                         '[bundles]\ndefault = "//main_processor:robot_bundle"\n',
             layout="solo",
         )
@@ -582,7 +637,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
 
         repo, _ = self._make_repo(
             deploy_toml=(
-                f'[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\n'
+                f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.11"\nssh_user = "robot"\n'
                 f'prefix = {json.dumps(h["remote_prefix"])}\nstudio_port = {srv.port}\n'
                 f'disk_cache_max_gb = 15\n[bundles]\ndefault = "//main_processor:robot_bundle"\n'
             ),
@@ -632,7 +687,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
 
         repo, _ = self._make_repo(
             deploy_toml=(
-                f'[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\n'
+                f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.11"\nssh_user = "robot"\n'
                 f'prefix = {json.dumps(h["remote_prefix"])}\nstudio_port = {srv.port}\n'
                 f'[bundles]\ndefault = "//main_processor:robot_bundle"\n'
             ),
@@ -656,7 +711,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         self.addCleanup(srv_en.close)
         repo_en, _ = self._make_repo(
             deploy_toml=(
-                f'[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\n'
+                f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.11"\nssh_user = "robot"\n'
                 f'prefix = {json.dumps(h["remote_prefix"])}\nstudio_port = {srv_en.port}\n'
                 f'[bundles]\ndefault = "//main_processor:robot_bundle"\n'
             ),
@@ -679,7 +734,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         )
         repo_ns, _ = self._make_repo(
             deploy_toml=(
-                f'[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\n'
+                f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.11"\nssh_user = "robot"\n'
                 f'prefix = {json.dumps(h_ns["remote_prefix"])}\nstudio_port = 0\n'
                 f'[bundles]\ndefault = "//main_processor:robot_bundle_studio"\n'
                 f'no_studio = "//main_processor:robot_bundle"\n'
@@ -721,7 +776,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
                 self.addCleanup(srv.close)
                 repo, _ = self._make_repo(
                     deploy_toml=(
-                        f'[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\n'
+                        f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.11"\nssh_user = "robot"\n'
                         f'prefix = {json.dumps(h["remote_prefix"])}\nstudio_port = {srv.port}\n'
                         f'[bundles]\ndefault = "//main_processor:robot_bundle"\n'
                     ),
@@ -757,7 +812,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         self.addCleanup(srv.close)
         repo, _ = self._make_repo(
             deploy_toml=(
-                f'[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\n'
+                f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.11"\nssh_user = "robot"\n'
                 f'prefix = {json.dumps(h["remote_prefix"])}\nstudio_port = {srv.port}\n'
                 f'[bundles]\ndefault = "//main_processor:robot_bundle"\n'
             ),
@@ -781,7 +836,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         )
         repo_w, _ = self._make_repo(
             deploy_toml=(
-                f'[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\n'
+                f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.11"\nssh_user = "robot"\n'
                 f'prefix = {json.dumps(h_wifi["remote_prefix"])}\n'
             ),
             layout="solo",
@@ -790,28 +845,40 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         self.assertNotEqual(pw.returncode, 0, pw.stdout + pw.stderr)
         self.assertIn("SSH session arrived over Wi-Fi", pw.stdout + pw.stderr)
 
-        # 2. Provision with --build-host (runs real setup.sh --yes, builds //studio:web_dist,
-        #    runs Stage 3 --nofetch via verb_remote_build), Stage 4 deferred IP change over
-        #    Ethernet with strict_ip_routing (old IP dies on switch; reconnect preserves user@),
-        #    and --write-ssh-config.
+        # 2. Local subnet check refuses --network up front when workstation is on another subnet.
+        with mock.patch.object(robot, "_local_ipv4_addresses", return_value=["192.168.1.42"]), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TALOS_SKIP_SUBNET_CHECK", None)
+            with self.assertRaises(ValueError) as cm:
+                robot._check_local_subnet_reachable("10.12.34.11", "255.255.255.0")
+            self.assertIn("10.12.34.0/24", str(cm.exception))
+
+        # 3. Provision with --build-host (user-session setup.sh --yes, builds //studio:web_dist,
+        #    Stage 3 --nofetch via verb_remote_build), explicit --network with strict_ip_routing
+        #    (deferred commit, non-root confirm-network — never calls sudo!), and --write-ssh-config.
         h = self._make_harness(eth_mode="dhcp", eth_ip="192.168.1.50", strict_ip_routing=True)
         put(os.path.join(h["local_home"], ".ssh", "id_ed25519.pub"), "ssh-ed25519 AAAATEST pit@laptop\n")
         repo, _ = self._make_repo(
             deploy_toml=(
-                f'[robot]\nteam = 1234\n[main_processor]\nhostname = "robot-mini"\n'
+                f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.11"\n'
+                f'router = "10.12.34.1"\nhostname = "robot-mini"\n'
                 f'prefix = {json.dumps(h["remote_prefix"])}\n'
                 f'[bundles]\ndefault = "//main_processor:robot_bundle_studio"\n'
             ),
             layout="siblings",
         )
         p = self.run_cli(
-            h, repo, "provision", "robot@192.168.1.50", "--build-host", "--write-ssh-config",
-            extra_env={"TALOS_TEST_APPLY_DELAY_S": "1"},
+            h, repo, "provision", "robot@192.168.1.50", "--build-host", "--network", "--write-ssh-config",
+            extra_env={"TALOS_TEST_APPLY_DELAY_S": "1", "TALOS_SKIP_SUBNET_CHECK": "1"},
         )
         out = p.stdout + p.stderr
         self.assertEqual(p.returncode, 0, out)
         self.assertIn("verified offline `--nofetch` bundle build succeeded", out)
         self.assertIn("confirmed static network on robot@10.12.34.11", out)
+        with open(h["sudo_log"], encoding="utf-8") as f:
+            sudo_calls = f.read()
+        self.assertNotIn("confirm-network", sudo_calls, "confirm-network must not require sudo")
+        self.assertNotIn("setup-build-host", sudo_calls, "setup-build-host must run in user session")
         with open(h["bazel_log"], encoding="utf-8") as f:
             blog = f.read()
         self.assertIn("//studio:web_dist", blog)
@@ -828,7 +895,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         self.assertIn("User robot", conf_txt)
         self.assertNotIn("HostName robot@", conf_txt)
 
-        # 3. check --qualify syncs sibling talos checkout and runs mac_qualify.sh inside it
+        # 4. check --qualify syncs sibling talos checkout and runs mac_qualify.sh inside it
         #    (against the new static IP 10.12.34.11 now active on the host).
         q = self.run_cli(h, repo, "check", "--qualify")
         qout = q.stdout + q.stderr
@@ -845,7 +912,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
 
         repo, _ = self._make_repo(
             deploy_toml=(
-                f'[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\n'
+                f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.11"\nssh_user = "robot"\n'
                 f'prefix = {json.dumps(h["remote_prefix"])}\nstudio_port = {srv_en.port}\n'
                 f'[bundles]\ndefault = "//main_processor:robot_bundle"\n'
             ),
@@ -864,7 +931,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         # UNKNOWN_ENABLED (studio_port = 0) refuses without --allow-unknown-enabled.
         repo_unk, _ = self._make_repo(
             deploy_toml=(
-                f'[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\n'
+                f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.11"\nssh_user = "robot"\n'
                 f'prefix = {json.dumps(h["remote_prefix"])}\nstudio_port = 0\n'
                 f'[bundles]\ndefault = "//main_processor:robot_bundle"\n'
             ),
@@ -909,7 +976,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         self.addCleanup(srv_mm.close)
         repo, _ = self._make_repo(
             deploy_toml=(
-                f'[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\n'
+                f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.11"\nssh_user = "robot"\n'
                 f'prefix = {json.dumps(h["remote_prefix"])}\nstudio_port = {srv_mm.port}\n'
             ),
             layout="solo",
@@ -938,7 +1005,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         os.symlink(new_b2, os.path.join(h_nl["remote_prefix"], "current"))
         os.symlink(old_b2, os.path.join(h_nl["remote_prefix"], "previous"))
         repo_nl, _ = self._make_repo(
-            deploy_toml=f'[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\nprefix = {json.dumps(h_nl["remote_prefix"])}\n',
+            deploy_toml=f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.11"\nssh_user = "robot"\nprefix = {json.dumps(h_nl["remote_prefix"])}\n',
             layout="solo",
         )
         rb_nl = self.run_cli(h_nl, repo_nl, "rollback", "--no-warm-up")
@@ -978,7 +1045,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
                         "config_path": "c.toml", "config_sha256": "a" * 64, "nodes": []}))
         put(os.path.join(h["remote_home"], ".cache", "talos-remote-build", "junk.dat"), "x" * 1024)
         repo, _ = self._make_repo(
-            deploy_toml=f'[robot]\nteam = 1234\n[main_processor]\nssh_user = "robot"\nprefix = {json.dumps(h["remote_prefix"])}\n[bundles]\ndefault = "//main_processor:robot_bundle"\n',
+            deploy_toml=f'[robot]\nteam = 1234\n[main_processor]\naddress = "10.12.34.11"\nssh_user = "robot"\nprefix = {json.dumps(h["remote_prefix"])}\n[bundles]\ndefault = "//main_processor:robot_bundle"\n',
             layout="solo",
         )
         dr = self.run_cli(h, repo, "deploy", "--dry-run")

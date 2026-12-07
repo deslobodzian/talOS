@@ -39,11 +39,6 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-try:
-    import tomllib  # Python 3.11+
-except ImportError:  # pragma: no cover — fallback when invoked directly on 3.9/3.10
-    tomllib = None  # type: ignore[assignment]
-
 
 # --- Formatting (minimal ANSI bold/red, plain when non-TTY or NO_COLOR) ------
 
@@ -91,7 +86,7 @@ ALLOWED_DEPLOY_TOML = {
     "robot": {"team"},
     "main_processor": {
         "address", "ssh_user", "hostname", "prefix", "interface", "mask",
-        "router", "host_octet", "studio_port", "build_host", "disk_cache_max_gb",
+        "router", "studio_port", "build_host", "disk_cache_max_gb",
     },
     "bundles": {"default", "no_studio"},
 }
@@ -157,14 +152,6 @@ def validate_team(team: Any) -> int:
     return team
 
 
-def derive_team_ipv4(team: int, host_octet: int = 11) -> Tuple[str, str, str]:
-    validate_team(team)
-    if not (3 <= host_octet <= 254):
-        raise ValueError(f"invalid host_octet {host_octet}: must be in [3, 254]")
-    te, am = team // 100, team % 100
-    return f"10.{te}.{am}.{host_octet}", "255.255.255.0", f"10.{te}.{am}.1"
-
-
 # --- Tool path & deploy.toml resolution --------------------------------------
 
 def find_tool_file(name: str) -> str:
@@ -184,22 +171,50 @@ def find_tool_file(name: str) -> str:
     raise FileNotFoundError(f"could not locate talOS tool '{name}' beside {here}")
 
 
-def _parse_simple_toml(text: str) -> Dict[str, Any]:
-    """Minimal TOML subset parser used only when invoked directly on Python < 3.11."""
+def _strip_toml_comment(raw: str) -> str:
+    in_str = False
+    esc = False
+    for idx, ch in enumerate(raw):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "#":
+                return raw[:idx]
+    return raw
+
+
+def parse_deploy_toml(text: str) -> Dict[str, Any]:
+    """Single deterministic strict TOML subset parser used across all Python 3.9+ versions."""
     root: Dict[str, Any] = {}
-    cur: Dict[str, Any] = root
+    cur: Optional[Dict[str, Any]] = None
+    seen_sections: set = set()
     for lineno, raw in enumerate(text.splitlines(), 1):
-        line = raw.split("#", 1)[0].strip()
+        line = _strip_toml_comment(raw).strip()
         if not line:
             continue
         if line.startswith("[") and line.endswith("]"):
             sec = line[1:-1].strip()
-            cur = root.setdefault(sec, {})
+            if not sec or sec in seen_sections:
+                raise ValueError(f"deploy.toml:{lineno}: invalid or duplicate section [{sec}]")
+            seen_sections.add(sec)
+            cur = {}
+            root[sec] = cur
             continue
         k, sep, v = line.partition("=")
         if not sep:
             raise ValueError(f"deploy.toml:{lineno}: invalid line {raw!r}")
+        if cur is None:
+            raise ValueError(f"deploy.toml:{lineno}: key {k.strip()!r} must be inside a [section]")
         k = k.strip()
+        if not re.match(r"^[A-Za-z0-9_-]+$", k) or k in cur:
+            raise ValueError(f"deploy.toml:{lineno}: invalid or duplicate key {k!r}")
         vs = v.strip()
         if vs in ("true", "false"):
             val: Any = (vs == "true")
@@ -217,12 +232,9 @@ def load_deploy_toml(repo_dir: str) -> Tuple[Dict[str, Any], str]:
     path = os.path.join(repo_dir, "deploy.toml")
     if not os.path.isfile(path):
         return {}, path
-    with open(path, "rb") as f:
-        raw_bytes = f.read()
-    if tomllib is not None:
-        data = tomllib.loads(raw_bytes.decode("utf-8"))
-    else:
-        data = _parse_simple_toml(raw_bytes.decode("utf-8"))
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    data = parse_deploy_toml(text)
     for sec, keys in data.items():
         if sec not in ALLOWED_DEPLOY_TOML:
             raise ValueError(f"{path}: unknown section [{sec}]")
@@ -243,10 +255,8 @@ def resolve_config(repo_dir: str, host_override: Optional[str] = None,
     b_sec = raw.get("bundles", {})
 
     team = validate_team(r_sec["team"]) if "team" in r_sec else None
-    host_octet = int(m_sec.get("host_octet", 11))
-    derived_ip, derived_mask, derived_router = derive_team_ipv4(team, host_octet) if team else ("", "255.255.255.0", "")
-
-    address = host_override or str(m_sec.get("address") or derived_ip)
+    configured_addr = str(m_sec.get("address") or "")
+    address = host_override or configured_addr
     ssh_user = str(m_sec.get("ssh_user") or "")
     if ssh_user:
         validate_user(ssh_user)
@@ -257,11 +267,13 @@ def resolve_config(repo_dir: str, host_override: Optional[str] = None,
     iface = str(m_sec.get("interface") or "Ethernet")
     if not IFACE_RE.match(iface) or iface.startswith("-"):
         raise ValueError(f"{toml_path}: invalid main_processor.interface {iface!r}")
-    mask = str(m_sec.get("mask") or derived_mask)
-    static_ip = str(m_sec.get("address") or derived_ip)
-    if static_ip and not is_ipv4_literal(static_ip):
-        static_ip = derived_ip
-    router = str(m_sec.get("router") or (derived_router if derived_router else (static_ip.rsplit(".", 1)[0] + ".1" if static_ip else "")))
+
+    # No silent talOS IP defaults: static_ip and router come only from deploy.toml.
+    static_ip = configured_addr if (configured_addr and is_ipv4_literal(configured_addr)) else ""
+    mask = str(m_sec.get("mask") or "255.255.255.0")
+    router = str(m_sec.get("router") or "")
+    if router:
+        validate_ipv4_host(router, "router")
     studio_port = int(m_sec.get("studio_port", 5800))
     if not (0 <= studio_port <= 65535):
         raise ValueError(f"{toml_path}: invalid main_processor.studio_port {studio_port}")
@@ -295,30 +307,53 @@ def resolve_config(repo_dir: str, host_override: Optional[str] = None,
     }
 
 
-def _render_deploy_toml(data: Dict[str, Any]) -> str:
-    lines: List[str] = []
-    for sec in ("robot", "main_processor", "bundles"):
-        tbl = data.get(sec)
-        if not tbl:
-            continue
-        if lines:
-            lines.append("")
-        lines.append(f"[{sec}]")
-        for k in sorted(tbl.keys()):
-            v = tbl[k]
-            if isinstance(v, bool):
-                lit = "true" if v else "false"
-            elif isinstance(v, int):
-                lit = str(v)
-            else:
-                lit = json.dumps(str(v))
-            lines.append(f"{k} = {lit}")
+def _format_toml_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    return json.dumps(str(val))
+
+
+def _insert_toml_key(old_text: str, section: str, key: str, val: Any) -> str:
+    """Insert or update a single key in deploy.toml while preserving all comments and order."""
+    assign_line = f"{key} = {_format_toml_value(val)}"
+    if not old_text.strip():
+        return f"[{section}]\n{assign_line}\n"
+
+    lines = old_text.splitlines()
+    sec_start = -1
+    sec_end = len(lines)
+    for idx, raw in enumerate(lines):
+        stripped = _strip_toml_comment(raw).strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            name = stripped[1:-1].strip()
+            if name == section:
+                sec_start = idx
+                continue
+            if sec_start >= 0:
+                sec_end = idx
+                break
+
+    if sec_start < 0:
+        out = old_text.rstrip("\n")
+        return f"{out}\n\n[{section}]\n{assign_line}\n"
+
+    # Replace existing live key in this section if present.
+    for idx in range(sec_start + 1, sec_end):
+        stripped = _strip_toml_comment(lines[idx]).strip()
+        if "=" in stripped and stripped.split("=", 1)[0].strip() == key:
+            lines[idx] = assign_line
+            return "\n".join(lines) + "\n"
+
+    # Otherwise insert right after the [section] header (preserving comments below it).
+    lines.insert(sec_start + 1, assign_line)
     return "\n".join(lines) + "\n"
 
 
 def require_fact(cfg: Dict[str, Any], section: str, key: str, prompt_label: str,
                  override_hint: str, parse_fn: Any = str) -> Any:
-    """Ask once in a TTY for a missing fact and offer to save a diff to deploy.toml."""
+    """Ask once in a TTY for a missing fact and offer to save a minimal diff to deploy.toml."""
     if not sys.stdin.isatty():
         raise ValueError(
             f"missing {section}.{key} in {cfg['toml_path']} (set it in deploy.toml or pass {override_hint})"
@@ -332,9 +367,7 @@ def require_fact(cfg: Dict[str, Any], section: str, key: str, prompt_label: str,
     if os.path.isfile(cfg["toml_path"]):
         with open(cfg["toml_path"], encoding="utf-8") as f:
             old_text = f.read()
-    updated = json.loads(json.dumps(cfg["raw"]))
-    updated.setdefault(section, {})[key] = val
-    new_text = _render_deploy_toml(updated)
+    new_text = _insert_toml_key(old_text, section, key, val)
     diff = "".join(difflib.unified_diff(
         old_text.splitlines(keepends=True),
         new_text.splitlines(keepends=True),
@@ -346,7 +379,7 @@ def require_fact(cfg: Dict[str, Any], section: str, key: str, prompt_label: str,
     if ans in ("y", "yes"):
         with open(cfg["toml_path"], "w", encoding="utf-8") as f:
             f.write(new_text)
-        cfg["raw"] = updated
+        cfg["raw"].setdefault(section, {})[key] = val
         cfg["updated_toml"] = True
         say(f"updated {cfg['toml_path']} (uncommitted)")
     return val
@@ -537,7 +570,7 @@ class SshSession:
         return self._staged_agent, self._staged_tools_dir
 
     def call_agent(self, verb: str, request: Dict[str, Any], use_sudo: bool = False,
-                   need_setup_sh: bool = False, timeout: float = 300.0,
+                   need_setup_sh: bool = False, timeout: Optional[float] = 300.0,
                    tty_if_interactive: bool = False) -> Dict[str, Any]:
         """Run remote_agent.py <verb> with JSON request/result files over fixed argv."""
         agent_path, tools_dir = self.ensure_staged(need_setup_sh=need_setup_sh)
@@ -824,6 +857,45 @@ def _handle_gate_verdict(gate: Dict[str, Any], force: bool, allow_unknown: bool,
     return False
 
 
+def _local_ipv4_addresses() -> List[str]:
+    ips: List[str] = []
+    for cmd in (["ip", "-o", "-4", "addr", "show"], ["ifconfig"]):
+        try:
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            continue
+        if p.returncode != 0:
+            continue
+        for m in re.finditer(r"\binet\s+(\d+\.\d+\.\d+\.\d+)", p.stdout):
+            ip = m.group(1)
+            if not ip.startswith("127.") and ip not in ips:
+                ips.append(ip)
+        if ips:
+            break
+    return ips
+
+
+def _check_local_subnet_reachable(target_ip: str, mask: str) -> None:
+    """Refuse --network before mutating the host if this laptop has no IP in target_ip/mask."""
+    if os.environ.get("TALOS_SKIP_SUBNET_CHECK") == "1":
+        return
+    net = ipaddress.IPv4Network(f"{target_ip}/{mask}", strict=False)
+    local_ips = _local_ipv4_addresses()
+    if not local_ips:
+        return
+    for lip in local_ips:
+        try:
+            if ipaddress.IPv4Address(lip) in net:
+                return
+        except ValueError:
+            continue
+    raise ValueError(
+        f"refusing --network: this workstation has no IPv4 address in {net} "
+        f"(local addresses: {', '.join(local_ips)}); connect to the robot subnet first "
+        "or omit --network while on a shop LAN"
+    )
+
+
 # --- Verbs -------------------------------------------------------------------
 
 def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
@@ -832,23 +904,35 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
         cfg["address"] = require_fact(cfg, "main_processor", "address", "Main processor IP or SSH host",
                                       "<host>", validate_host)
     build_host = bool(args.build_host or cfg["build_host"])
+    do_network = bool(args.network)
+    if do_network and not (cfg["static_ip"] or cfg["hostname"]):
+        fail("--network requires an IPv4 [main_processor].address and/or hostname in deploy.toml")
+        return 1
+    if do_network and cfg["static_ip"]:
+        _check_local_subnet_reachable(cfg["static_ip"], cfg["mask"])
     target = _ssh_target(cfg)
 
     plan = [
         f"Target main processor: {target} (prefix {cfg['prefix']})",
         "Stage 0: constant-command preflight (OS, arch, Xcode CLT, FileVault)",
-        "Stage 1: append existing SSH public key if absent" + (" + write SSH config" if args.write_ssh_config else ""),
-        "Stage 2 [sudo]: " + ("install build toolchain (setup.sh), then " if build_host else "")
-        + "harden power/OS/storage" + (" + disable competition radios" if args.radios_off else ""),
     ]
+    if build_host:
+        plan.append("Stage 1 [user TTY, streaming]: install build toolchain via tools/setup.sh --yes")
+    plan.append(
+        "Stage 2 [sudo]: append SSH public key, harden power/OS/storage"
+        + (" + disable competition radios" if args.radios_off else "")
+    )
     if build_host and cfg["bundle"]:
-        plan.append(f"Stage 3: warm Bazel cache and verify offline `--nofetch` build of {cfg['bundle']}")
-    if cfg["static_ip"] or cfg["hostname"]:
+        plan.append(f"Stage 3 [streaming]: warm Bazel cache and verify offline `--nofetch` build of {cfg['bundle']}")
+    if do_network:
         plan.append(
-            f"Stage 4 [sudo, transactional 45s auto-rollback]: set {cfg['interface']} "
-            f"{cfg['static_ip'] or '(unchanged)'} / {cfg['mask']} gw {cfg['router'] or '(unchanged)'}"
+            f"Stage 4 [sudo apply + non-root confirm, 45s auto-rollback]: set {cfg['interface']} "
+            f"{cfg['static_ip'] or '(unchanged)'} / {cfg['mask']}"
+            + (f" gw {cfg['router']}" if cfg["router"] else "")
             + (f", hostname={cfg['hostname']}" if cfg["hostname"] else "")
         )
+    if args.write_ssh_config:
+        plan.append("Write ~/.ssh/config.d/talos-<hostname>.conf snippet")
     say(_bold("Plan:"))
     for step in plan:
         say(f"  - {step}")
@@ -891,6 +975,22 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
                 for m in manual_items:
                     warn("  * " + m)
 
+        # Stage 1: build-host toolchain in the user's own TTY session (streams live;
+        # Homebrew needs non-root user + own sudo -v, and must run before SoftwareUpdate off).
+        if build_host:
+            say("installing/checking build toolchain via tools/setup.sh (user session)...")
+            bh_res = ssh.call_agent(
+                "setup-build-host",
+                {},
+                use_sudo=False,
+                need_setup_sh=True,
+                timeout=None,
+                tty_if_interactive=True,
+            )
+            if not bh_res.get("ok"):
+                fail(bh_res.get("error") or "tools/setup.sh failed")
+                return 1
+
         key_path, pubkey = _find_local_ssh_pubkey()
         if key_path:
             say(f"using existing SSH public key {key_path}")
@@ -899,11 +999,11 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
         apply_req = {
             "prefix": cfg["prefix"],
             "user": eff_user,
-            "ip": cfg["static_ip"],
+            "ip": cfg["static_ip"] if do_network else "",
             "mask": cfg["mask"],
-            "router": cfg["router"],
+            "router": cfg["router"] if do_network else "",
             "interface": cfg["interface"],
-            "hostname": cfg["hostname"],
+            "hostname": cfg["hostname"] if do_network else "",
             "competition_radios_off": bool(args.radios_off),
             "build_host": build_host,
             "check_cameras": bool(args.cameras),
@@ -911,12 +1011,12 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
             "ssh_public_key": pubkey,
             "ssh_connection": s0.get("ssh_connection", ""),
         }
-        res = ssh.call_agent("apply", apply_req, use_sudo=True, need_setup_sh=build_host, timeout=900.0)
+        res = ssh.call_agent("apply", apply_req, use_sudo=True, need_setup_sh=build_host, timeout=300.0)
         _print_probe_items(res.get("items", []))
         for err in res.get("errors", []):
             fail(err)
 
-        # Stage 3: verify offline pit build if --build-host and bundle known.
+        # Stage 3: verify offline pit build if --build-host and bundle known (streams live).
         if build_host and cfg["bundle"] and not res.get("errors"):
             repo_abs = os.path.realpath(repo_dir)
             siblings = discover_sibling_deps(repo_abs)
@@ -934,21 +1034,18 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
                 "disk_cache_max_gb": cfg["disk_cache_max_gb"],
                 "verify_nofetch": True,
                 "install": False,
-            }, use_sudo=False, timeout=1200.0)
-            if bres.get("stdout"):
-                sys.stdout.write(bres["stdout"])
-            if bres.get("stderr"):
-                sys.stderr.write(bres["stderr"])
+            }, use_sudo=False, timeout=None)
             if not bres.get("ok"):
                 fail(f"offline --nofetch verification build failed: {bres.get('error', 'unknown error')}")
                 return 1
             say("verified offline `--nofetch` bundle build succeeded")
 
-        # Stage 4: transactional static Ethernet + hostname LAST (after downloads!).
-        if s0["os"] == "Darwin" and (cfg["static_ip"] or cfg["hostname"]):
+        # Stage 4: transactional static Ethernet + hostname ONLY when explicitly requested via --network.
+        if do_network and s0["os"] == "Darwin" and (cfg["static_ip"] or cfg["hostname"]):
             tx_id = secrets.token_hex(12)
             apply_delay_s = int(os.environ.get("TALOS_TEST_APPLY_DELAY_S", "2"))
             net_req = {
+                "user": eff_user,
                 "interface": cfg["interface"],
                 "ip": cfg["static_ip"],
                 "mask": cfg["mask"],
@@ -973,8 +1070,9 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
                     new_target = f"{eff_user}@{cfg['static_ip']}" if eff_user else cfg["static_ip"]
                 else:
                     new_target = target
-                say(f"reconnecting to {new_target} to confirm network transaction {tx_id}...")
+                say(f"reconnecting to {new_target} to confirm network transaction {tx_id} (no sudo required)...")
                 confirmed = False
+                last_err = "no response before deadline"
                 deadline = time.monotonic() + 35.0
                 while time.monotonic() < deadline:
                     try:
@@ -984,17 +1082,20 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
                                 "interface": cfg["interface"],
                                 "ip": cfg["static_ip"],
                                 "hostname": cfg["hostname"],
-                            }, use_sudo=True, timeout=15.0)
+                            }, use_sudo=False, timeout=15.0)
                             if cres.get("ok") and cres.get("confirmed"):
                                 confirmed = True
                                 say(f"confirmed static network on {new_target}: {cres.get('actual')}")
                                 break
-                    except Exception:
-                        pass
+                            last_err = str(cres.get("error") or cres)
+                    except Exception as exc:
+                        last_err = str(exc)
                     time.sleep(1.0)
                 if not confirmed:
-                    fail(f"could not reconnect at {new_target}; main processor will auto-revert in <= 45s")
+                    fail(f"could not confirm network at {new_target} ({last_err}); main processor will auto-revert in <= 45s")
                     return 1
+        elif do_network and s0["os"] != "Darwin":
+            warn("--network static Ethernet configuration is not managed on Linux yet")
 
         if cfg["hostname"] and (cfg["static_ip"] or cfg["address"]):
             _write_or_print_ssh_stanza(cfg["hostname"], cfg["static_ip"] or cfg["address"],
@@ -1053,8 +1154,16 @@ def _cmd_deploy_rio(args: argparse.Namespace, repo_dir: str, cfg: Dict[str, Any]
     if team is None:
         team = require_fact(cfg, "robot", "team", "FRC team number (1..25599)",
                             "deploy.toml [robot].team", lambda s: validate_team(int(s)))
-    companion = cfg["static_ip"]
+    # Companion IPv4 must be explicitly stated (either CLI host IPv4 or deploy.toml IPv4), never silently derived.
+    _, bare_override = _split_user_host(args.host or "")
+    companion = bare_override if (bare_override and is_ipv4_literal(bare_override)) else cfg["static_ip"]
     if not companion:
+        if cfg["address"] and not is_ipv4_literal(_split_user_host(cfg["address"])[1]):
+            fail(
+                f"deploy --rio requires an explicit IPv4 companion address (got {cfg['address']!r}); "
+                "set an IPv4 [main_processor].address in deploy.toml or pass an IPv4 host argument"
+            )
+            return 1
         companion = require_fact(cfg, "main_processor", "address", "Main processor IPv4 address for -Pcompanion",
                                  "deploy.toml [main_processor].address", validate_ipv4_host)
     validate_ipv4_host(companion, "companion")
@@ -1094,6 +1203,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
     repo_abs = os.path.realpath(repo_dir)
     if not (os.path.isfile(os.path.join(repo_abs, "MODULE.bazel")) or os.path.isfile(os.path.join(repo_abs, "WORKSPACE"))):
         fail(f"not a Bazel workspace: {repo_abs}")
+        return 1
 
     siblings = discover_sibling_deps(repo_abs)
     ignore_dirty = {"deploy.toml"} if cfg.get("updated_toml") else set()
@@ -1187,11 +1297,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                 "hint_bundle": gate.get("running_bundle", ""),
                 "force": bool(args.force),
                 "allow_unknown_enabled": bool(allow_unknown_confirmed),
-            }, use_sudo=False, timeout=600.0)
-            if ires.get("stdout"):
-                sys.stdout.write(ires["stdout"])
-            if ires.get("stderr"):
-                sys.stderr.write(ires["stderr"])
+            }, use_sudo=False, timeout=None)
             if not ires.get("ok"):
                 fail(ires.get("error") or "remote deploy.sh install failed")
                 return 1
@@ -1211,11 +1317,7 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                 "hint_bundle": gate.get("running_bundle", ""),
                 "force": bool(args.force),
                 "allow_unknown_enabled": bool(allow_unknown_confirmed),
-            }, use_sudo=False, timeout=1200.0)
-            if bres.get("stdout"):
-                sys.stdout.write(bres["stdout"])
-            if bres.get("stderr"):
-                sys.stderr.write(bres["stderr"])
+            }, use_sudo=False, timeout=None)
             if not bres.get("ok"):
                 fail(bres.get("error") or "remote build/install failed")
                 return 1
@@ -1362,7 +1464,7 @@ def cmd_check(args: argparse.Namespace, repo_dir: str) -> int:
                     "qualify",
                     {"talos_rel": talos_rel},
                     use_sudo=False,
-                    timeout=1800.0,
+                    timeout=None,
                     tty_if_interactive=True,
                 )
                 if not qres.get("ok"):
@@ -1408,11 +1510,7 @@ def cmd_rollback(args: argparse.Namespace, repo_dir: str) -> int:
         rb_res = ssh.call_agent("rollback", {
             "prefix": cfg["prefix"],
             "no_warm_up": bool(args.no_warm_up),
-        }, use_sudo=False, timeout=300.0)
-        if rb_res.get("stdout"):
-            sys.stdout.write(rb_res["stdout"])
-        if rb_res.get("stderr"):
-            sys.stderr.write(rb_res["stderr"])
+        }, use_sudo=False, timeout=None)
         if not rb_res.get("ok"):
             fail(rb_res.get("error") or "remote deploy.sh rollback failed")
             return 1
@@ -1465,10 +1563,6 @@ def cmd_logs(args: argparse.Namespace, repo_dir: str) -> int:
             fail("Command Line Tools missing on target; run `./robot provision` first")
             return 1
         lres = ssh.call_agent("logs", {"prefix": cfg["prefix"]}, use_sudo=False, timeout=60.0)
-        if lres.get("stdout"):
-            sys.stdout.write(lres["stdout"])
-        if lres.get("stderr"):
-            sys.stderr.write(lres["stderr"])
         return 0 if lres.get("ok") else int(lres.get("returncode") or 1)
 
 
@@ -1538,10 +1632,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", default="", help="Robot repository root (defaults to BUILD_WORKSPACE_DIRECTORY or cwd)")
     sub = p.add_subparsers(dest="verb", required=True)
 
-    p_prov = sub.add_parser("provision", help="Harden main processor, SSH key, build host, and static network")
+    p_prov = sub.add_parser("provision", help="Harden main processor, SSH key, build host, and optional static network")
     p_prov.add_argument("host", nargs="?", default=None, help="Override main_processor.address")
     p_prov.add_argument("--dry-run", action="store_true")
     p_prov.add_argument("--build-host", action="store_true", help="Install Bazel/C++/Python toolchain via setup.sh")
+    p_prov.add_argument("--network", action="store_true", help="Apply static Ethernet IP/hostname from deploy.toml (45s rollback)")
     p_prov.add_argument("--radios-off", action="store_true", help="Disable competition radios (Wi-Fi/BT)")
     p_prov.add_argument("--cameras", action="store_true", help="Print camera inventory and TCC reminder")
     p_prov.add_argument("--write-ssh-config", action="store_true", help="Write ~/.ssh/config.d/talos-<host>.conf")

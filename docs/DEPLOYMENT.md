@@ -566,29 +566,33 @@ wrapper that runs `tools/robot.py` directly on Python 3.9+ (falling back to
 repeated robot-fact flags:
 
 ```sh
-./robot provision              # Harden main processor, SSH key, build host, static IP
+./robot provision              # Harden main processor, SSH key, build host (add --network for static IP)
 ./robot deploy                 # Build, safety-gate, install, restart, verify main processor
-./robot deploy --rio           # Deploy RoboRIO program (derives -Pcompanion & -PteamNumber)
+./robot deploy --rio           # Deploy RoboRIO program (uses explicit deploy.toml IPv4 & team)
 ./robot status                 # Live service, manifest, enabled state, protocol check, boot-check
 ./robot check [--qualify]      # Read-only audit (--qualify syncs talOS & runs tools/mac_qualify.sh)
 ./robot rollback               # Pre-gated rollback to previous bundle + live verify
 ./robot logs                   # Read-only session log summary via deploy.sh logs
 ./robot fetch ./sessions       # Copy session directories from the main processor
-./robot clean                  # Preview sizes, call deploy.sh prune, clear build caches (never logs)
+./robot clean                  # Preview sizes, call deploy.sh prune, clear build & Bazel disk caches (never logs)
 ```
 
 ### `deploy.toml` (static robot deployment facts)
 
 Commit one small `deploy.toml` at the robot repository root — separate from
 `robot.toml` so changing an SSH user, host address, or bundle label never
-changes `config_sha256` or touches commissioning/CAN files:
+changes `config_sha256` or touches commissioning/CAN files. There is no silent
+talOS default for team number or companion IP; state them explicitly in
+`deploy.toml`:
 
 ```toml
 [robot]
-team = 1234                    # derives 10.TE.AM.11 (mask 255.255.255.0, router 10.TE.AM.1)
+team = 1234                    # used for RoboRIO -PteamNumber (never invents an IP)
 
 [main_processor]
-# address = "10.12.34.11"      # optional override when different from 10.TE.AM.<host_octet>
+address = "10.12.34.11"        # required explicit IPv4 or SSH host (IPv4 required for --rio / --network)
+mask = "255.255.255.0"         # optional netmask for `provision --network`
+router = "10.12.34.1"          # optional gateway for `provision --network`
 ssh_user = "robot"             # non-root single account
 hostname = "robot-mini"        # optional RFC-1123 host name
 prefix = "/opt/talos"          # default /opt/talos
@@ -602,10 +606,11 @@ default = "//main_processor:robot_bundle_studio"
 no_studio = "//main_processor:robot_bundle"
 ```
 
-Unknown sections or keys fail closed. If a required fact is missing in a
-terminal, `./robot` asks once, shows the exact diff to save to `deploy.toml`
-(never auto-committed), and proceeds; non-interactively it exits naming the
-missing key.
+Unknown sections or keys fail closed, and one strict TOML subset parser runs
+identically on every Python 3.9+ version. If a required fact is missing in a
+terminal, `./robot` asks once, inserts only that key (preserving existing
+comments), shows the exact diff to save to `deploy.toml` (never auto-committed),
+and proceeds; non-interactively it exits naming the missing key.
 
 ### Provisioning (`./robot provision`)
 
@@ -632,44 +637,51 @@ after any reboot simply means running `./robot provision` again):
   `/usr/bin/python3` (which is a broken stub on a fresh Mac without Command Line
   Tools). When CLT is missing, offers headless install via `softwareupdate` (or
   prints `xcode-select --install`).
-- **Stage 1 (SSH key bootstrap)**: appends the laptop's existing public key
-  (`~/.ssh/id_ed25519.pub` / `id_rsa.pub`) to `authorized_keys` if absent.
-  Never generates keys silently or deletes `known_hosts` entries; prints a
-  `~/.ssh/config` stanza (or with `--write-ssh-config` writes a tool-owned file
-  under `~/.ssh/config.d/` included by one `Include` line).
-- **Stage 2 (deterministic hardening & build host)**: runs internet-dependent
-  `--build-host` setup (`tools/setup.sh --yes --no-rio --no-studio --no-lint` as
-  the non-root robot account) **before** disabling `SoftwareUpdate` and before
-  static Ethernet. On macOS, applies `pmset -a` (`autorestart 1`, `sleep 0`,
-  `displaysleep 0`, `disksleep 0`, `powernap 0`, `standby 0`, `womp 0`,
-  `tcpkeepalive 0`, `ttyskeepawake 1`, `lowpowermode 0`), disables all
+- **Stage 1 (user-session build host, when `--build-host`)**: runs
+  `tools/setup.sh --yes --no-rio --no-studio --no-lint` directly in the
+  non-root robot user's own SSH TTY session (streaming live output) **before**
+  disabling `SoftwareUpdate` and before any static Ethernet switch so Homebrew
+  and package installs have internet access and a live TTY.
+- **Stage 2 (deterministic hardening & SSH key)**: appends the laptop's
+  existing public key (`~/.ssh/id_ed25519.pub` / `id_rsa.pub`) to
+  `authorized_keys` if absent (never generating keys silently or deleting
+  `known_hosts` entries; prints a `~/.ssh/config` stanza, or with
+  `--write-ssh-config` writes `~/.ssh/config.d/talos-<host>.conf`). On macOS,
+  applies `pmset -a` (`autorestart 1`, `sleep 0`, `displaysleep 0`,
+  `disksleep 0`, `powernap 0`, `standby 0`, `womp 0`, `tcpkeepalive 0`,
+  `ttyskeepawake 1`, `lowpowermode 0`), disables all
   `/Library/Preferences/com.apple.SoftwareUpdate` automatic update keys
   including `SplatEnabled`, disables Spotlight indexing (`mdutil -i off /`) and
   Time Machine (`tmutil disable`) (`INC-3`), disables App Nap and CrashReporter
   modal dialogs via `sudo -H -u`, creates `<prefix>/{bundles,logs}`, and
   delegates boot verification to `tools/deploy.sh boot-check --json`. With
   `--radios-off`, turns Wi-Fi off (refusing if the active `SSH_CONNECTION`
-  arrived over Wi-Fi) and disables Bluetooth via `blueutil` (failing closed
-  until confirmed Off). On Linux main processors, configures SSH keys and
-  `<prefix>` and reports power/updates/network read-only as `unmanaged`
-  (`not managed on Linux yet`).
-- **Stage 3 (offline pit-build proof)**: when `--build-host` and a bundle
-  target are configured, warms the capped Bazel disk cache and runs
+  captured before `sudo` arrived over Wi-Fi) and disables Bluetooth via
+  `blueutil` (failing closed until confirmed Off). On Linux main processors,
+  configures SSH keys and `<prefix>` and reports power/updates/network
+  read-only as `unmanaged` (`not managed on Linux yet`).
+- **Stage 3 (offline pit-build proof, streaming)**: when `--build-host` and a
+  bundle target are configured, warms the capped Bazel disk cache and runs
   `bazel build --nofetch --config=release <bundle>` on the main processor to
   prove offline builds succeed.
-- **Stage 4 (transactional static Ethernet & hostname)**: applies static IPv4
-  and hostname last while arming a detached 45 s rollback timer that restores
-  the previous DHCP/manual network settings unless the laptop reconnects at the
-  new address and confirms.
+- **Stage 4 (opt-in `--network` transactional static Ethernet & hostname)**:
+  runs **only** when `--network` is passed. Refuses up front if this laptop
+  has no local IPv4 address in the target subnet (`address`/`mask`). Applies
+  static IPv4 and hostname via a deferred 2 s commit so the JSON reply and old
+  SSH `ControlMaster` close cleanly before the old IP drops, arms a 45 s
+  detached rollback timer, and reconnects at the new address for a **non-root**
+  confirmation (no second `sudo` prompt).
 
 ### Pit deployment (`./robot deploy`, `status`, `rollback`, `clean`)
 
 - **Transport & privileges**: stages the content-hashed Python 3.9
   `tools/remote_agent.py` to `~/.cache/talos/agent-<sha>.py` and exchanges
-  parameters strictly through JSON `--request` / `--result` files over a fixed
-  remote argv (`ssh -tt sudo` in a TTY, `sudo -n` non-interactively) on one
-  private SSH `ControlMaster` socket closed on exit. No user value is ever
-  interpolated into a remote shell and Python never handles `sudo` passwords.
+  remote-agent parameters through JSON `--request` / `--result` files over
+  OpenSSH-quoted fixed argv (`ssh -tt sudo` in a TTY, `sudo -n`
+  non-interactively) on one private SSH `ControlMaster` socket closed on exit.
+  SSH targets and `rsync` paths are strictly validated before invocation,
+  long-running build/install/setup commands stream output live, and Python
+  never handles `sudo` passwords.
 - **Auto-selected build mode (`--mode auto|push|remote-build`)**: when laptop
   OS and CPU architecture match the target main processor, `push` builds
   locally, checks the `launcher` Mach-O/ELF header matches the target, uploads
@@ -682,28 +694,35 @@ after any reboot simply means running `./robot provision` again):
   `--allow-dirty` is passed.
 - **Three-way enabled-robot safety gate**: runs **before** any remote build or
   `current`/`previous` symlink flip (including `--no-restart` deploys and
-  rollbacks) and **again** inside the privileged `gate-and-restart` call
+  rollbacks), re-runs **after** the build immediately before `deploy.sh
+  install`, and runs **again** inside the privileged `gate-and-restart` call
   immediately before `launchctl kickstart -k`, `systemctl restart`, or
   `deploy.sh enable-boot` (on Linux, followed by `systemctl restart
   talos.service`; `--enable-boot` cannot be combined with `--no-restart`).
+  Residual windows: a remote build is gated at its start and again before
+  `deploy.sh install`, and `deploy.sh install`'s warm-up and `--describe-only`
+  check run between that gate and the symlink flip.
   - `CONFIRMED_SAFE`: service not loaded, stopped, or fresh telemetry
     (`age_ms <= 2000`) reporting `hw/state/driver_station/enabled == 0`.
   - `UNKNOWN_ENABLED`: `NO_STUDIO` (running bundle carries no `[studio]`),
-    `NO_DS`, or `studio_port = 0` — explicitly prints `"enabled state unknown"`
-    and requires confirmation or `--allow-unknown-enabled`.
+    `NO_DS` (missing channel or `"value": null` when RoboRIO/DS is absent), or
+    `studio_port = 0` — explicitly prints `"enabled state unknown"` and
+    requires confirmation or `--allow-unknown-enabled`.
   - `REFUSED`: confirmed `ENABLED`, stale telemetry (`age_ms > 2000`), HTTP
     `503`, or unreachable bridge on a running Studio bundle — overridden only
     with `--force`.
 - **Live post-restart verification & RoboRIO parity**: after restart, polls for
-  a new session matching `config_sha256` and `git_revision` (failing
-  immediately on `/drive/summary.json` `launch_refused: true`) and ends with
-  the live observation (`service running bundle ..., revision ..., config_sha256 ... matches`).
-  `./robot deploy --rio` derives `-Pcompanion` and `-PteamNumber` from
+  a running service AND a new session matching `config_sha256` and
+  `git_revision` (failing immediately on `/drive/summary.json`
+  `launch_refused: true`) and ends with the live observation (`service running
+  bundle ..., revision ..., config_sha256 ... matches`). `./robot deploy --rio`
+  reads the explicit IPv4 `[main_processor].address` and `[robot].team` from
   `deploy.toml`, and `./robot status` flags RoboRIO protocol mismatches with
   the exact `./robot deploy --rio` command.
 - **Clean (`./robot clean`)**: previews byte sizes first, delegates bundle
-  pruning to `tools/deploy.sh prune --keep N`, clears remote build/staging
-  caches, and never deletes `<prefix>/logs`.
+  pruning to `tools/deploy.sh prune --keep N` (reporting what `prune` actually
+  removed), clears `~/.cache/talos-remote-build`, `~/.cache/talos-bazel-disk`,
+  and stale agent copies, and never deletes `<prefix>/logs`.
 
 ## Supervision and service recovery
 
