@@ -8,8 +8,8 @@ load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 # (examples/robot_repo/BUILD.bazel).
 exports_files([
     "deploy.sh",
-    "deploy_remote.sh",
-    "mac_mini_setup.sh",
+    "remote_agent.py",
+    "robot.py",
     "sync_manifest.bzl",
     "sync_manifest.py",
     "trace.py",
@@ -1001,19 +1001,39 @@ py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
-# tools/mac_mini_setup.sh: macOS competition coprocessor hardening and audit
-# (delegates boot-check and enable-boot to tools/deploy.sh, and optional build
-# host setup to tools/setup.sh) against stubbed macOS system tools.
-py_test(
-    name = "mac_mini_setup_test",
-    size = "small",
-    srcs = ["mac_mini_setup_test.py"],
+# Universal talOS robot provisioning, deployment, and operations front door
+# (REQ-OPS-56). Invoked from any robot repository via `./robot <goal>` or
+# `bazel run @talos//tools:robot -- <goal>`.
+py_binary(
+    name = "robot",
+    srcs = ["robot.py"],
     data = [
+        "clang18.sh",
         "deploy.sh",
-        "mac_mini_setup.sh",
+        "remote_agent.py",
         "setup.sh",
     ],
+    visibility = ["//visibility:public"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+# tools/remote_agent.py and tools/deploy.sh boot-check --json (REQ-OPS-56):
+# Python 3.9 AST syntax gate, captured macOS M4 parser fixtures, transactional
+# static Ethernet, Wi-Fi SSH self-lockout guard, Linux report-only table,
+# 3-way enabled-robot safety gate, verify-session, and clean.
+py_test(
+    name = "remote_agent_test",
+    size = "small",
+    srcs = [
+        "remote_agent.py",
+        "remote_agent_test.py",
+    ],
+    data = [
+        "deploy.sh",
+        "remote_agent.py",
+    ],
     legacy_create_init = False,
+    main = "remote_agent_test.py",
     shard_count = 2,
     deps = [
         ":sharded_test_loader",
@@ -1021,20 +1041,28 @@ py_test(
     ],
 )
 
-# tools/deploy_remote.sh: pit-laptop to Mac mini remote deploy wrapper
-# (remote-build + push modes, Mach-O arm64 check, enabled-robot refusal,
-# post-restart live manifest verification, status/rollback/logs/fetch/check).
+# tools/robot.py (REQ-OPS-56): deploy.toml resolution/refusals, RoboRIO
+# -Pcompanion/-PteamNumber derivation, Stage 0 CLT preflight, ControlMaster
+# cleanup, remote-build/push modes, safety gating, rollback, status, logs,
+# fetch, and clean.
 py_test(
-    name = "deploy_remote_test",
+    name = "robot_test",
     size = "small",
-    srcs = ["deploy_remote_test.py"],
+    srcs = [
+        "remote_agent.py",
+        "robot.py",
+        "robot_test.py",
+    ],
     data = [
+        "clang18.sh",
         "deploy.sh",
-        "deploy_remote.sh",
-        "mac_mini_setup.sh",
+        "remote_agent.py",
+        "robot.py",
+        "setup.sh",
     ],
     legacy_create_init = False,
-    shard_count = 4,
+    main = "robot_test.py",
+    shard_count = 2,
     deps = [
         ":sharded_test_loader",
         "@rules_python//python/runfiles",

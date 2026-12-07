@@ -166,7 +166,7 @@ simulation. A launch that changes the ports with `--remote-port` and
 ```sh
 ./tools/deploy.sh install <bundle> [--prefix /opt/talos] [--no-warm-up] [--dry-run]
 ./tools/deploy.sh enable-boot [--prefix /opt/talos] [--user talos] [--dry-run]
-./tools/deploy.sh boot-check
+./tools/deploy.sh boot-check [--json]
 ./tools/deploy.sh run [--prefix /opt/talos] [--dry-run] [--] [run.sh arguments]
 ./tools/deploy.sh logs [--prefix /opt/talos] [LOG_ROOT]
 ./tools/deploy.sh fetch [--prefix /opt/talos] DEST
@@ -259,7 +259,8 @@ A relative `--prefix` is resolved against the working directory.
   `--dry-run` prints these provisioning/check commands and the unit, or the
   `pmset` command, plist and rotation rule (on macOS reporting, not refusing,
   FileVault).
-- **boot-check** (macOS; elsewhere it only says so) checks, read-only and
+- **boot-check** (macOS; elsewhere it only says so; `--json` emits the same
+  verdict as JSON for `tools/remote_agent.py`) checks, read-only and
   without sudo, what a robot that boots with nobody logged in needs: FileVault
   off and `pmset -g` showing `autorestart 1` and `sleep 0`; it exits 1 naming
   each one that does not hold. It also reports the automatic-update settings
@@ -552,136 +553,157 @@ where the account could put a link to a root file in its place.
 `deploy.sh logs` shows the file's tail when it is newer than the newest
 session.
 
-## Mac mini setup
+## Main-processor provisioning and deployment
 
-`tools/mac_mini_setup.sh` audits and idempotently hardens an Apple Silicon Mac
-mini for headless competition operation under `tools/deploy.sh`:
+After bootstrapping a developer workstation once with `tools/setup.sh`
+([INSTALL.md](INSTALL.md)), every provisioning, deployment, and operations
+workflow uses one universal front door: **`@talos//tools:robot`**
+(`tools/robot.py`, paired with the stdlib Python 3.9 host agent
+`tools/remote_agent.py`). Any robot repository can invoke it directly via
+`bazel run @talos//tools:robot -- <verb>`, or commit an optional root `./robot`
+wrapper that runs `tools/robot.py` directly on Python 3.9+ (falling back to
+`bazel run @talos//tools:robot -- --repo "$PWD" "$@"`) so commands need no
+repeated robot-fact flags:
 
 ```sh
-# Read-only audit (no sudo, zero host mutations):
-./tools/mac_mini_setup.sh --check --team <team> --hostname robot-mini
-
-# Preview every command before changing the host:
-./tools/mac_mini_setup.sh --apply --dry-run --team <team> --hostname robot-mini \
-  --dev-build-host --competition-radios-off
-
-# Apply hardening and run the post-apply audit:
-./tools/mac_mini_setup.sh --apply --team <team> --hostname robot-mini \
-  --dev-build-host --competition-radios-off
+./robot provision              # Harden main processor, SSH key, build host, static IP
+./robot deploy                 # Build, safety-gate, install, restart, verify main processor
+./robot deploy --rio           # Deploy RoboRIO program (derives -Pcompanion & -PteamNumber)
+./robot status                 # Live service, manifest, enabled state, protocol check, boot-check
+./robot check [--qualify]      # Read-only audit (--qualify syncs talOS & runs tools/mac_qualify.sh)
+./robot rollback               # Pre-gated rollback to previous bundle + live verify
+./robot logs                   # Read-only session log summary via deploy.sh logs
+./robot fetch ./sessions       # Copy session directories from the main processor
+./robot clean                  # Preview sizes, call deploy.sh prune, clear build caches (never logs)
 ```
 
-One-time prerequisites on a brand-new Mini before running `--apply`:
+### `deploy.toml` (static robot deployment facts)
 
-1. Create a **single** interactive macOS account for the robot (talOS POSIX
-   shared-memory segments use mode `0666`; keep the competition Mini
+Commit one small `deploy.toml` at the robot repository root — separate from
+`robot.toml` so changing an SSH user, host address, or bundle label never
+changes `config_sha256` or touches commissioning/CAN files:
+
+```toml
+[robot]
+team = 1234                    # derives 10.TE.AM.11 (mask 255.255.255.0, router 10.TE.AM.1)
+
+[main_processor]
+# address = "10.12.34.11"      # optional override when different from 10.TE.AM.<host_octet>
+ssh_user = "robot"             # non-root single account
+hostname = "robot-mini"        # optional RFC-1123 host name
+prefix = "/opt/talos"          # default /opt/talos
+interface = "Ethernet"         # macOS network service name (default Ethernet)
+studio_port = 5800             # 0 disables loopback Studio telemetry probe
+build_host = true              # install Bazel/C++/Python tools for remote-build from Linux/WSL2
+disk_cache_max_gb = 20         # Bazel disk cache GC cap on 256 GB main processors
+
+[bundles]
+default = "//main_processor:robot_bundle_studio"
+no_studio = "//main_processor:robot_bundle"
+```
+
+Unknown sections or keys fail closed. If a required fact is missing in a
+terminal, `./robot` asks once, shows the exact diff to save to `deploy.toml`
+(never auto-committed), and proceeds; non-interactively it exits naming the
+missing key.
+
+### Provisioning (`./robot provision`)
+
+One-time prerequisites on a freshly unboxed macOS main processor that Apple
+does not allow unsigned scripts to automate:
+
+1. Complete Setup Assistant with a **single** interactive non-root account
+   (talOS POSIX shared-memory segments use mode `0666`; keep competition hosts
    single-account, `FIELD-5`).
 2. Turn **FileVault off** (`System Settings > Privacy & Security > FileVault >
-   Turn Off`) and wait for decryption to finish, then reboot: a LaunchDaemon
-   cannot start before login while the disk is locked.
+   Turn Off`), wait for decryption, and reboot so the LaunchDaemon can start
+   before login.
 3. Enable **Remote Login (SSH)** (`System Settings > General > Sharing > Remote
-   Login`) and copy your pit laptop's SSH public key (`ssh-copy-id`).
-4. Install Xcode Command Line Tools (`xcode-select --install`) so
-   `/usr/bin/python3` runs on `launchd`'s `PATH` ([host interpreters](#host-interpreters)).
+   Login`).
+4. Verify camera access under the headless LaunchDaemon after reboot
+   ([bring-up](BRINGUP.md#boot-operation), `DEPLOY-1`).
 
-What `--apply` configures (delegating `boot-check` and `--enable-boot` to
-`tools/deploy.sh` and `--dev-build-host` to `tools/setup.sh --no-rio --no-studio
---no-lint`):
+`./robot provision` prints its plan up front (marking `sudo` and network steps)
+and executes stateless, idempotent `probe -> apply -> re-probe` stages (resuming
+after any reboot simply means running `./robot provision` again):
 
-- **Deterministic power (`pmset -a`)**: `autorestart 1`, `sleep 0`,
+- **Stage 0 (constant shell probes before remote Python)**: runs `uname`,
+  `sw_vers`, `xcode-select -p`, and `fdesetup status` before invoking
+  `/usr/bin/python3` (which is a broken stub on a fresh Mac without Command Line
+  Tools). When CLT is missing, offers headless install via `softwareupdate` (or
+  prints `xcode-select --install`).
+- **Stage 1 (SSH key bootstrap)**: appends the laptop's existing public key
+  (`~/.ssh/id_ed25519.pub` / `id_rsa.pub`) to `authorized_keys` if absent.
+  Never generates keys silently or deletes `known_hosts` entries; prints a
+  `~/.ssh/config` stanza (or with `--write-ssh-config` writes a tool-owned file
+  under `~/.ssh/config.d/` included by one `Include` line).
+- **Stage 2 (deterministic hardening & build host)**: runs internet-dependent
+  `--build-host` setup (`tools/setup.sh --yes --no-rio --no-studio --no-lint` as
+  the non-root robot account) **before** disabling `SoftwareUpdate` and before
+  static Ethernet. On macOS, applies `pmset -a` (`autorestart 1`, `sleep 0`,
   `displaysleep 0`, `disksleep 0`, `powernap 0`, `standby 0`, `womp 0`,
-  `tcpkeepalive 0`, `ttyskeepawake 1`, and `lowpowermode 0`.
-- **Background OS and SSD contention suppression**: turns off all automatic
-  update and Rapid Security Response keys in
-  `/Library/Preferences/com.apple.SoftwareUpdate` (`AutomaticCheckEnabled`,
-  `AutomaticDownload`, `AutomaticallyInstallMacOSUpdates`, `ConfigDataInstall`,
-  `CriticalUpdateInstall`, `SplatEnabled`), disables Spotlight indexing on `/`
-  (`mdutil -i off /`) and Time Machine (`tmutil disable`) to avoid APFS write
-  stalls on the 256 GB SSD (`INC-3`), disables App Nap (`NSAppSleepDisabled`),
-  and suppresses CrashReporter modal dialogs (`DialogType none`).
-- **FRC static Ethernet and hostname**: `--team <team>` derives
-  `10.TE.AM.<octet>` (default octet `11`, override with `--host-octet`), mask
-  `255.255.255.0`, router `10.TE.AM.1`, or pass explicit `--ip`/`--mask`/`--router`
-  and `--interface` (default `Ethernet`) plus `--hostname`. Reports macOS
-  Application Firewall state (UDP `5803` and TCP `5800` are needed on the
-  trusted robot VLAN).
-- **Competition radios (`--competition-radios-off`)**: turns Wi-Fi off via its
-  BSD device (`networksetup -setairportpower <dev> off`) and turns Bluetooth off
-  via `blueutil` when installed (otherwise prints the exact System Settings step
-  and fails `--check --competition-radios-off` until Bluetooth is off).
-- **Storage, build host, and cameras**: creates `<prefix>/{bundles,logs}` owned
-  by the robot account, optionally installs the Bazel/C++/Python toolchain
-  (`--dev-build-host`) so Linux/WSL2 pit laptops can build `arm64` bundles on
-  the Mini, optionally delegates `deploy.sh enable-boot` (`--enable-boot`), and
-  with `--cameras` lists detected UVC cameras with the headless LaunchDaemon TCC
-  verification reminder ([bring-up](BRINGUP.md#boot-operation), `DEPLOY-1`).
+  `tcpkeepalive 0`, `ttyskeepawake 1`, `lowpowermode 0`), disables all
+  `/Library/Preferences/com.apple.SoftwareUpdate` automatic update keys
+  including `SplatEnabled`, disables Spotlight indexing (`mdutil -i off /`) and
+  Time Machine (`tmutil disable`) (`INC-3`), disables App Nap and CrashReporter
+  modal dialogs via `sudo -H -u`, creates `<prefix>/{bundles,logs}`, and
+  delegates boot verification to `tools/deploy.sh boot-check --json`. With
+  `--radios-off`, turns Wi-Fi off (refusing if the active `SSH_CONNECTION`
+  arrived over Wi-Fi) and disables Bluetooth via `blueutil` (failing closed
+  until confirmed Off). On Linux main processors, configures SSH keys and
+  `<prefix>` and reports power/updates/network read-only as `unmanaged`
+  (`not managed on Linux yet`).
+- **Stage 3 (offline pit-build proof)**: when `--build-host` and a bundle
+  target are configured, warms the capped Bazel disk cache and runs
+  `bazel build --nofetch --config=release <bundle>` on the main processor to
+  prove offline builds succeed.
+- **Stage 4 (transactional static Ethernet & hostname)**: applies static IPv4
+  and hostname last while arming a detached 45 s rollback timer that restores
+  the previous DHCP/manual network settings unless the laptop reconnects at the
+  new address and confirms.
 
-After setup and first bundle install, run `tools/mac_qualify.sh` to qualify the
-host.
+### Pit deployment (`./robot deploy`, `status`, `rollback`, `clean`)
 
-## Remote pit deployment
-
-`tools/deploy_remote.sh` deploys bundles from a Linux, WSL2, or macOS pit laptop
-to a Mac mini over SSH without requiring a manual git checkout on the Mini
-(mutating commands stage `tools/deploy.sh`, `tools/mac_mini_setup.sh`, and when
-present `tools/setup.sh` and `tools/clang18.sh` into `~/.cache/talos-deploy-tools`
-on the Mini and delegate install, warm-up, graph check, enable-boot, rollback,
-and host checks to them; read-only `status` and `logs` stream `deploy.sh` over
-stdin without writing to the Mini):
-
-```sh
-# Deploy from a robot repository root (auto-selects push on Apple Silicon macOS,
-# or remote-build on Linux/WSL2/Intel macOS):
-../talos/tools/deploy_remote.sh deploy robot-mini //main_processor:robot_bundle
-
-# First-time deploy that also enables the LaunchDaemon:
-../talos/tools/deploy_remote.sh deploy robot-mini //main_processor:robot_bundle_studio \
-  --build-studio --enable-boot
-
-# Inspect service state, live manifest, telemetry enabled state, and boot-check:
-../talos/tools/deploy_remote.sh status robot-mini
-
-# Roll back to previous bundle, restart safely, and verify live manifest:
-../talos/tools/deploy_remote.sh rollback robot-mini
-
-# Inspect or pull session logs to the pit laptop:
-../talos/tools/deploy_remote.sh logs robot-mini
-../talos/tools/deploy_remote.sh fetch robot-mini ./fetched-sessions
-
-# Run a read-only Mac mini audit over SSH:
-../talos/tools/deploy_remote.sh check robot-mini -- --team <team> --competition-radios-off
-```
-
-Key behaviors and safety gates:
-
-- **Build modes (`--mode auto|remote-build|push`)**: Apple Silicon macOS builds
-  `bazel build --config=release <target>` locally, checks that `launcher` is a
-  macOS `arm64` Mach-O executable before uploading, `rsync`s the bundle to a
-  staging directory, installs via remote `deploy.sh install`, and removes the
-  staging directory. Linux, WSL2, and Intel macOS default to `remote-build`:
-  `rsync`s the robot repository and every sibling `local_path_override`
-  repository in `MODULE.bazel` (plus any built `studio_web` static pages, for
-  both sibling and submodule `talos/` layouts) into a persistent remote build
-  cache (`~/.cache/talos-remote-build`), runs `bazel build --config=release`
-  natively on the M4, and installs via remote `deploy.sh install`.
-- **Clean revision guard**: `deploy` refuses uncommitted changes in the robot
-  repository or any synced sibling dependency unless `--allow-dirty` is passed.
-- **Enabled-robot safety gate**: whenever a command will restart or reload
-  `system/org.talos.robot` (`deploy` without `--no-restart`, `deploy
-  --enable-boot`, or `rollback` without `--no-restart`; `--enable-boot` cannot
-  be combined with `--no-restart`), `deploy_remote.sh` probes
-  `http://127.0.0.1:<studio-port>/telemetry.json` over SSH **before** mutating
-  `current`/`previous` and **again** inside the single `sudo` invocation
-  immediately before `launchctl kickstart -k` or `deploy.sh enable-boot`. It
-  refuses when `hw/state/driver_station/enabled` is active, telemetry is stale
-  (`age_ms > 2000`), the bridge returns HTTP `503` (no telemetry tick), or the
-  currently running bundle carries `[studio]` and its bridge is unreachable.
-  Pass `--force` to override a refusal, `--studio-port 0` to disable the HTTP
-  probe, or `--no-restart` to install without restarting.
-- **Post-restart verification**: after `launchctl kickstart -k` (or
-  `deploy.sh enable-boot`), polls for a phase-1 refusal on
-  `/drive/summary.json` and waits up to `--verify-timeout-s` (default 20 s) for
-  a new session's live `/manifest.json` (or newest `<prefix>/logs/*/manifest.json`)
-  to match the installed bundle's `config_sha256` and `git_revision`.
+- **Transport & privileges**: stages the content-hashed Python 3.9
+  `tools/remote_agent.py` to `~/.cache/talos/agent-<sha>.py` and exchanges
+  parameters strictly through JSON `--request` / `--result` files over a fixed
+  remote argv (`ssh -tt sudo` in a TTY, `sudo -n` non-interactively) on one
+  private SSH `ControlMaster` socket closed on exit. No user value is ever
+  interpolated into a remote shell and Python never handles `sudo` passwords.
+- **Auto-selected build mode (`--mode auto|push|remote-build`)**: when laptop
+  OS and CPU architecture match the target main processor, `push` builds
+  locally, checks the `launcher` Mach-O/ELF header matches the target, uploads
+  to staging, and delegates install to remote `tools/deploy.sh install`
+  (warm-up, graph check, atomic flip). Otherwise `remote-build` syncs the robot
+  repository, every `MODULE.bazel` `local_path_override` sibling, and any built
+  `studio_web` static pages to `~/.cache/talos-remote-build`, compiles natively
+  on the main processor with `--experimental_disk_cache_gc_max_size`, and runs
+  `tools/deploy.sh install`. Clean git working trees are required unless
+  `--allow-dirty` is passed.
+- **Three-way enabled-robot safety gate**: runs **before** any remote build or
+  `current`/`previous` symlink flip (including `--no-restart` deploys and
+  rollbacks) and **again** inside the privileged `gate-and-restart` call
+  immediately before `launchctl kickstart -k`, `systemctl restart`, or
+  `deploy.sh enable-boot` (on Linux, followed by `systemctl restart
+  talos.service`; `--enable-boot` cannot be combined with `--no-restart`).
+  - `CONFIRMED_SAFE`: service not loaded, stopped, or fresh telemetry
+    (`age_ms <= 2000`) reporting `hw/state/driver_station/enabled == 0`.
+  - `UNKNOWN_ENABLED`: `NO_STUDIO` (running bundle carries no `[studio]`),
+    `NO_DS`, or `studio_port = 0` — explicitly prints `"enabled state unknown"`
+    and requires confirmation or `--allow-unknown-enabled`.
+  - `REFUSED`: confirmed `ENABLED`, stale telemetry (`age_ms > 2000`), HTTP
+    `503`, or unreachable bridge on a running Studio bundle — overridden only
+    with `--force`.
+- **Live post-restart verification & RoboRIO parity**: after restart, polls for
+  a new session matching `config_sha256` and `git_revision` (failing
+  immediately on `/drive/summary.json` `launch_refused: true`) and ends with
+  the live observation (`service running bundle ..., revision ..., config_sha256 ... matches`).
+  `./robot deploy --rio` derives `-Pcompanion` and `-PteamNumber` from
+  `deploy.toml`, and `./robot status` flags RoboRIO protocol mismatches with
+  the exact `./robot deploy --rio` command.
+- **Clean (`./robot clean`)**: previews byte sizes first, delegates bundle
+  pruning to `tools/deploy.sh prune --keep N`, clears remote build/staging
+  caches, and never deletes `<prefix>/logs`.
 
 ## Supervision and service recovery
 

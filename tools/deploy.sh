@@ -10,7 +10,7 @@
 #
 #   ./tools/deploy.sh install <bundle> [--prefix DIR] [--no-warm-up] [--dry-run]
 #   ./tools/deploy.sh enable-boot [--prefix DIR] [--user NAME] [--dry-run]
-#   ./tools/deploy.sh boot-check
+#   ./tools/deploy.sh boot-check [--json]
 #   ./tools/deploy.sh run [--prefix DIR] [--dry-run] [--] [run.sh arguments]
 #   ./tools/deploy.sh logs [--prefix DIR] [LOG_ROOT]
 #   ./tools/deploy.sh fetch [--prefix DIR] DEST
@@ -944,41 +944,98 @@ filevault_status() { { fdesetup status 2>&1 || true; } | sed -n 1p; }
 # loss; sleep 0: never sleep while idle). Reports automatic updates, which
 # can download and install a macOS update, and restart, on their own.
 cmd_boot_check() {
-  [ $# -eq 0 ] || die "usage: deploy.sh boot-check"
-  if [ "$(uname -s)" != "Darwin" ]; then
-    say "boot-check covers macOS only; on Linux set the firmware to power on after AC loss"
+  local json_out=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json) json_out=1; shift ;;
+      *) die "usage: deploy.sh boot-check [--json]" ;;
+    esac
+  done
+  local os_name
+  os_name="$(uname -s)"
+  if [ "$os_name" != "Darwin" ]; then
+    if [ "$json_out" = "1" ]; then
+      python3 - "$os_name" <<'EOF'
+import json, sys
+print(json.dumps({
+    "platform": sys.argv[1],
+    "ok": True,
+    "checks": [],
+    "software_update": {},
+    "note": "boot-check covers macOS only; on Linux set the firmware to power on after AC loss",
+}))
+EOF
+    else
+      say "boot-check covers macOS only; on Linux set the firmware to power on after AC loss"
+    fi
     return 0
   fi
   local failed=0 status settings key want have
   status="$(filevault_status)"
+  local fv_ok=0
   if [ "$status" = "FileVault is Off." ]; then
-    say "ok    FileVault is off"
+    fv_ok=1
+    [ "$json_out" = "1" ] || say "ok    FileVault is off"
   else
-    say "FAIL  ${status:-fdesetup status gave no answer}: the LaunchDaemon cannot start before a login; turn FileVault off"
+    [ "$json_out" = "1" ] || say "FAIL  ${status:-fdesetup status gave no answer}: the LaunchDaemon cannot start before a login; turn FileVault off"
     failed=1
   fi
   settings="$(pmset -g 2>&1 || true)"
+  local pm_ar="" pm_sleep=""
   local i=0
   while [ "$i" -lt "${#PMSET_BOOT[@]}" ]; do
     key="${PMSET_BOOT[$i]}" want="${PMSET_BOOT[$((i + 1))]}"
     i=$((i + 2))
     have="$(printf '%s\n' "$settings" | awk -v k="$key" '$1 == k { print $2; exit }')"
+    [ "$key" = "autorestart" ] && pm_ar="$have"
+    [ "$key" = "sleep" ] && pm_sleep="$have"
     if [ "$have" = "$want" ]; then
-      say "ok    pmset $key $have"
+      [ "$json_out" = "1" ] || say "ok    pmset $key $have"
     else
-      say "FAIL  pmset $key is ${have:-not reported}, want $want (deploy.sh enable-boot sets it with sudo pmset -a)"
+      [ "$json_out" = "1" ] || say "FAIL  pmset $key is ${have:-not reported}, want $want (deploy.sh enable-boot sets it with sudo pmset -a)"
       failed=1
     fi
   done
   local prefs=/Library/Preferences/com.apple.SoftwareUpdate
+  local su_check="" su_dl="" su_auto="" su_crit=""
   for key in AutomaticCheckEnabled AutomaticDownload \
       AutomaticallyInstallMacOSUpdates CriticalUpdateInstall; do
     have="$(defaults read "$prefs" "$key" 2>/dev/null || echo "not set")"
-    say "info  automatic updates: $key = $have"
-    if [ "$key" = AutomaticallyInstallMacOSUpdates ] && [ "$have" = 1 ]; then
-      say "WARN  macOS updates install (and restart the Mini) on their own; turn off in System Settings > General > Software Update"
+    case "$key" in
+      AutomaticCheckEnabled) su_check="$have" ;;
+      AutomaticDownload) su_dl="$have" ;;
+      AutomaticallyInstallMacOSUpdates) su_auto="$have" ;;
+      CriticalUpdateInstall) su_crit="$have" ;;
+    esac
+    if [ "$json_out" != "1" ]; then
+      say "info  automatic updates: $key = $have"
+      if [ "$key" = AutomaticallyInstallMacOSUpdates ] && [ "$have" = 1 ]; then
+        say "WARN  macOS updates install (and restart the Mini) on their own; turn off in System Settings > General > Software Update"
+      fi
     fi
   done
+  if [ "$json_out" = "1" ]; then
+    python3 - "$os_name" "$failed" "$fv_ok" "$status" "$pm_ar" "$pm_sleep" \
+      "$su_check" "$su_dl" "$su_auto" "$su_crit" <<'EOF'
+import json, sys
+os_name, failed, fv_ok, fv_status, pm_ar, pm_sleep, su_c, su_d, su_a, su_cr = sys.argv[1:11]
+print(json.dumps({
+    "platform": os_name,
+    "ok": failed == "0",
+    "checks": [
+        {"id": "filevault", "ok": fv_ok == "1", "actual": fv_status or "unknown", "expected": "FileVault is Off."},
+        {"id": "pmset.autorestart", "ok": pm_ar == "1", "actual": pm_ar or "not reported", "expected": "1"},
+        {"id": "pmset.sleep", "ok": pm_sleep == "0", "actual": pm_sleep or "not reported", "expected": "0"},
+    ],
+    "software_update": {
+        "AutomaticCheckEnabled": su_c,
+        "AutomaticDownload": su_d,
+        "AutomaticallyInstallMacOSUpdates": su_a,
+        "CriticalUpdateInstall": su_cr,
+    },
+}))
+EOF
+  fi
   return "$failed"
 }
 
