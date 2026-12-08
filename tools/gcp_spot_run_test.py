@@ -571,6 +571,38 @@ class GcpSpotRunTest(unittest.TestCase):
             self.assertNotIn("gcp-spot-run", body, name)
             self.assertNotIn("id-token: write", body, name)
 
+        # All 6 heavy Spot jobs (linux, asan, tsan, robot-repo, rio-adapter,
+        # rio-in-the-loop) plus the persistent 1-vCPU/60-GB cache VM must fit
+        # simultaneously inside GCP's 32-vCPU global CPUS_ALL_REGIONS quota
+        # (with >=2 vCPUs left for lint/buildifier/clang-format) and 500-GB
+        # regional SSD_TOTAL_GB quota (with >=50 GB left for a lint VM).
+        heavy_vcpu = 1  # bazel-remote-cache (e2-medium)
+        heavy_disk = 60  # bazel-remote-cache pd-balanced
+        for name, mult in (
+            ("linux", 1),
+            ("sanitizers", 2),  # asan + tsan matrix
+            ("robot-repo", 1),
+            ("rio-adapter", 1),
+            ("rio-in-the-loop", 1),
+        ):
+            body = uncommented(jobs[name])
+            vcpu = None
+            disk = None
+            for line in body.splitlines():
+                s = line.strip()
+                if s.startswith("machine_type:"):
+                    # Parse default c2d-standard-N fallback inside expression or literal.
+                    m_tail = s.rsplit("-", 1)[-1].strip(" }'\"")
+                    vcpu = int(m_tail)
+                elif s.startswith("disk_gb:"):
+                    disk = int(s.split(":", 1)[1].strip().strip("'\""))
+            self.assertIsNotNone(vcpu, f"missing machine_type in {name}")
+            self.assertIsNotNone(disk, f"missing disk_gb in {name}")
+            heavy_vcpu += vcpu * mult
+            heavy_disk += disk * mult
+        self.assertLessEqual(heavy_vcpu, 30, "heavy Spot jobs + cache leave <2 vCPUs for lint jobs under 32-vCPU quota")
+        self.assertLessEqual(heavy_disk, 450, "heavy Spot jobs + cache leave <50 GB for lint jobs under 500-GB SSD quota")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -181,7 +181,7 @@ jobs:
         wif_provider: ${{ vars.GCP_WIF_PROVIDER }}
         service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
         vm_name: talos-linux-${{ github.run_id }}-${{ github.run_attempt }}
-        machine_type: ${{ vars.GCP_LINUX_MACHINE_TYPE || 'c2d-standard-16' }}
+        machine_type: ${{ vars.GCP_LINUX_MACHINE_TYPE || 'c2d-standard-8' }}
         disk_gb: '80'
         max_minutes: '60'
         base_sha: ${{ env.BASE }}
