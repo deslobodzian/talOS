@@ -1062,7 +1062,7 @@ py_test(
     ],
     legacy_create_init = False,
     main = "robot_test.py",
-    shard_count = 2,
+    shard_count = 7,
     deps = [
         ":sharded_test_loader",
         "@rules_python//python/runfiles",
