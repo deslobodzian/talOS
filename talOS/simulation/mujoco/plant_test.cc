@@ -1647,10 +1647,13 @@ TEST(MujocoPlant, WheelContactsReportLoadTransferSlipAndAirborneZero) {
   ASSERT_TRUE(plant->Step(60, zero_drives));
   std::array<WheelContactSample, 4> rest{};
   {
+    const bool can_probe = testing::AllocationProbe::Unsupported().empty();
     testing::AllocationProbe probe;
-    probe.start();
+    if (can_probe) probe.start();
     const std::size_t count = plant->QueryWheelContacts(rest);
-    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+    if (can_probe) {
+      EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+    }
     ASSERT_EQ(count, 4u);
   }
   const double total_mass =

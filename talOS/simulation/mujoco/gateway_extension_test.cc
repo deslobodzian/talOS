@@ -684,10 +684,13 @@ cameras = ["front_left_camera", "side_camera"]
     ext.Configure(config, options, backend);
     ext.AfterTick(5000);
     // Warmed up: subsequent AfterTick does zero heap allocation.
+    const bool can_probe = testing::AllocationProbe::Unsupported().empty();
     testing::AllocationProbe probe;
-    probe.start();
+    if (can_probe) probe.start();
     ext.AfterTick(10000);
-    EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+    if (can_probe) {
+      EXPECT_EQ(probe.stop(), 0u) << probe.sites();
+    }
 
     const ::sim::VisionVisibility& v = ext.vision_visibility();
     EXPECT_EQ(v.camera_count(), 2u);
