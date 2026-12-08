@@ -664,12 +664,12 @@ TEST(BridgeRegistration, RealtimeSchedulingHonorsEnvironmentAndSim) {
   struct Case {
     const char* label;
     bool simulation;
-    std::optional<const char*> env_realtime;
+    const char* env_realtime;  // nullptr = unset
     bool expect_requested;
   };
   const Case cases[] = {
-      {"default_robot", false, std::nullopt, true},
-      {"sim_default", true, std::nullopt, false},
+      {"default_robot", false, nullptr, true},
+      {"sim_default", true, nullptr, false},
       {"sim_with_env_1", true, "1", true},
       {"robot_with_env_1", false, "1", true},
       {"robot_with_env_0", false, "0", false},
@@ -694,8 +694,8 @@ TEST(BridgeRegistration, RealtimeSchedulingHonorsEnvironmentAndSim) {
     const pid_t pid = ::fork();
     ASSERT_GE(pid, 0);
     if (pid == 0) {
-      if (c.env_realtime.has_value()) {
-        ::setenv("TALOS_REALTIME", *c.env_realtime, 1);
+      if (c.env_realtime != nullptr) {
+        ::setenv("TALOS_REALTIME", c.env_realtime, 1);
       } else {
         ::unsetenv("TALOS_REALTIME");
       }

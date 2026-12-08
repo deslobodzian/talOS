@@ -16,9 +16,15 @@ Checks: >
   -performance-enum-size,
   -performance-inefficient-string-concatenation,
   portability-*,
-  google-explicit-constructor
-# An implicit converting constructor can silently change overload resolution;
-# the other google-* checks enforce style, which clang-format already covers.
+  google-build-explicit-make-pair,
+  google-build-namespaces,
+  google-default-arguments,
+  google-explicit-constructor,
+  google-global-names-in-headers,
+  google-runtime-operator
+# Enable bug-finding Google C++ checks (implicit conversions, header ODR and
+# global namespace pollution, default arguments on virtuals, explicit make_pair,
+# unary operator& overloads); formatting style stays with clang-format.
 # String concatenation in diagnostics/tooling is not a hot-path defect.
 WarningsAsErrors: '*'
 # Our headers, both in the source tree and as a TU sees them through a Bazel
