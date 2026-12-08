@@ -573,6 +573,10 @@ class ContractParityTest(unittest.TestCase):
             body = jobs[ungated]
             self.assertNotIn("\n    needs:", "\n" + body, ungated)
             self.assertNotIn("needs.changes.", body, ungated)
+        self.assertIn(
+            "    if: ${{ github.event_name == 'workflow_dispatch' }}",
+            jobs["macos"],
+        )
 
         for job, key in gated_dict.items():
             self.assertIn(job, jobs)
@@ -722,15 +726,52 @@ class ContractParityTest(unittest.TestCase):
         all_ok = run_gate("pull_request", "main", base_needs(all_true))
         self.assertEqual(all_ok.returncode, 0, all_ok.stdout + all_ok.stderr)
 
-        # Skipping any ungated job (linux, macos, lint) ALWAYS fails CI gate.
-        for ungated in ungated_jobs:
-            with self.subTest(ungated_skipped=ungated):
+        # Skipping linux or lint ALWAYS fails CI gate on every event.
+        for always_required in ("linux", "lint"):
+            for event, base_ref in (
+                ("pull_request", "main"),
+                ("push", ""),
+                ("workflow_dispatch", ""),
+            ):
+                with self.subTest(always_required_skipped=always_required, event=event):
+                    res = run_gate(
+                        event,
+                        base_ref,
+                        base_needs(all_false, {always_required: "skipped"}),
+                    )
+                    self.assertNotEqual(res.returncode, 0, res.stdout)
+
+        # Hosted macos is manual workflow_dispatch only: skipped is allowed on
+        # push/pull_request, fails on workflow_dispatch, and failure/cancelled
+        # ALWAYS fails on every event.
+        for event, base_ref in (("pull_request", "main"), ("push", "")):
+            with self.subTest(macos_manual_skip=event):
                 res = run_gate(
-                    "pull_request",
-                    "main",
-                    base_needs(all_false, {ungated: "skipped"}),
+                    event,
+                    base_ref,
+                    base_needs(all_true, {"macos": "skipped"}),
                 )
-                self.assertNotEqual(res.returncode, 0, res.stdout)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("macos: skipped  (manual dispatch only)", res.stdout)
+        macos_dispatch_skip = run_gate(
+            "workflow_dispatch",
+            "",
+            base_needs(all_true, {"macos": "skipped"}),
+        )
+        self.assertNotEqual(macos_dispatch_skip.returncode, 0, macos_dispatch_skip.stdout)
+        for event, base_ref in (
+            ("pull_request", "main"),
+            ("push", ""),
+            ("workflow_dispatch", ""),
+        ):
+            for bad_result in ("failure", "cancelled"):
+                with self.subTest(macos_event=event, bad_result=bad_result):
+                    res = run_gate(
+                        event,
+                        base_ref,
+                        base_needs(all_false, {"macos": bad_result}),
+                    )
+                    self.assertNotEqual(res.returncode, 0, res.stdout)
 
         # Skipping a gated job when its output is 'true', missing, null, empty, or wrong case fails.
         for bad_outputs in (

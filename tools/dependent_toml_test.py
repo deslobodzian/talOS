@@ -354,7 +354,7 @@ class DependentTomlTest(unittest.TestCase):
     # REQ-DEV-29
     def test_ci_tests_config_fuzz_test_in_dependent_repositories(self):
         # CI's robot-repo job runs @talos//talOS/configuration:config_fuzz_test
-        # in both examples/robot_repo and examples/wrist_repo.
+        # in both examples/robot_repo and examples/wrist_repo on the GCP Spot VM.
         ci_path = os.path.join(
             REPO_ROOT, ".github", "workflows", "continuous-integration.yaml")
         with open(ci_path, encoding="utf-8") as f:
@@ -362,8 +362,8 @@ class DependentTomlTest(unittest.TestCase):
         for repo in ("examples/robot_repo", "examples/wrist_repo"):
             with self.subTest(ci_dependent=repo):
                 pattern = (
-                    rf"working-directory:\s*{re.escape(repo)}\n"
-                    r"(?:[ \t]+.*\n)*?"
+                    rf"(?:working-directory:|cd)\s+{re.escape(repo)}\n"
+                    r"(?:[ \t]+[^)\n]*\n)*?"
                     rf"[ \t]+.*{re.escape(CONFIG_FUZZ_TARGET)}"
                 )
                 self.assertRegex(

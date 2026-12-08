@@ -2,15 +2,13 @@
 # See also: https://github.com/marketplace/actions/bazel-action
 #
 # Pushes to main, pull requests (to main, hardening/**, or feature/**), and
-# manual dispatch. Hosted macOS builds and runs the suite without
-# the full-graph timed tests; its sanitizer legs and soak run in nightly.yaml.
-# `gate` needs every job here and is the one check to require.
-#
-# Caches: trusted Linux jobs (`USE_GCP == 'true'`) run on GCP Spot VMs against
-# the private `bazel-remote` gRPC cache with `--disk_cache=` (`scripts/README.md`,
-# uploading only on pushes to `main`). Hosted macOS jobs and hosted Linux
-# fork-PR fallbacks use `bazel-contrib/setup-bazel` disk caches (`plain`, `asan`,
-# `tsan`, `robot-repo`; the action adds the OS to the key), saved on `main` only.
+# manual dispatch. All Linux CI compute runs on ephemeral Google Cloud Spot VMs
+# (.github/actions/gcp-spot-run, pre-baked `talos-ci-linux` image, private
+# `bazel-remote` gRPC cache with `--disk_cache=`, uploading only on pushes to
+# `main`). Hosted macOS (`macos`) runs only on manual `workflow_dispatch`; its
+# sanitizer legs and soak live in nightly.yaml (likewise gated to
+# `workflow_dispatch`). `gate` needs every job here and is the one check to
+# require.
 name: Continuous Integration
 on:
   push:
@@ -256,163 +254,11 @@ jobs:
             exit 1
           fi
 
-    - name: Setup bazel-action (hosted fork-PR fallback)
+    - name: Require GCP Spot CI (no hosted compute fallback)
       if: ${{ env.USE_GCP != 'true' }}
-      uses: bazel-contrib/setup-bazel@0.19.0
-      with:
-        # Avoid downloading Bazel every time.
-        bazelisk-cache: true
-        disk-cache: plain
-        repository-cache: true
-        # This job saves the Linux plain cache, the repository cache and
-        # the bazelisk cache for every other Linux job.
-        cache-save: ${{ github.ref == 'refs/heads/main' }}
-
-    - name: Build
-      if: ${{ env.USE_GCP != 'true' }}
-      id: build
-      # The two flags write every compile's `.d` file to the output path,
-      # cache hits included, for the host-include step below (as
-      # tools/prepush.sh builds); the Test step repeats them so it keeps
-      # this build's analysis.
-      run: >-
-        bazel build //... --noshow_progress --test_output=errors
-        --experimental_inmemory_dotd_files=false '--remote_download_regex=.*\.d$'
-
-    - name: No compile read a host package header
-      if: ${{ env.USE_GCP != 'true' }}
-      # tools/check_host_includes.py over this build's `.d` files: a header
-      # under /usr/include (or another host prefix) that is not the C
-      # library's, the kernel's or the C++ standard library's compiled here
-      # only because the runner has the package (tools/prepush.sh's
-      # host-includes step).
-      run: >-
-        python3 tools/check_host_includes.py "$(bazel info
-        --experimental_inmemory_dotd_files=false '--remote_download_regex=.*\.d$'
-        output_path)"
-
-    - name: Layer check (ARCHITECTURE.md "Allowed dependencies")
-      if: ${{ env.USE_GCP != 'true' }}
-      # bazel query paths that must be empty; known exceptions are
-      # allowlisted in the script and the list may only shrink.
-      run: python3 tools/check_layers.py
-
-    - name: No runfiles path is both generated-empty and a source file (hosted fallback)
-      if: ${{ env.USE_GCP != 'true' }}
-      run: python3 tools/check_runfiles_collisions.py
-
-    - name: Checked-in Studio bindings match the telemetry_ts genrule
-      if: ${{ env.USE_GCP != 'true' }}
-      # pnpm and tsc read studio/src/generated; Bazel builds Studio from the
-      # //studio:telemetry_ts genrule (the same pinned flatc `pnpm generate`
-      # runs). A schema edit without `pnpm generate` fails here.
-      run: diff -ru bazel-bin/studio/src/generated studio/src/generated
-
-    - name: Make tracked source files read-only (hosted fallback)
-      if: ${{ env.USE_GCP != 'true' }}
-      run: python3 tools/make_sources_read_only.py
-
-    - name: Allow unprivileged user namespaces
-      if: ${{ env.USE_GCP != 'true' }}
-      # Ubuntu 24.04's AppArmor strips capabilities from an unprivileged
-      # user namespace, so //talOS/protocol:udp_address_change_test (REQ-RT-22's
-      # real-stack proof) could not create its tap device and skipped. The
-      # Test step below sets TALOS_REQUIRE_NETNS=1, which fails that skip.
-      # Not in the sanitizer jobs: under ThreadSanitizer, unshare in a forked
-      # child of a multithreaded process is unreliable, so there it may skip.
-      run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-
-    - name: Test
-      if: ${{ env.USE_GCP != 'true' }}
-      id: test
-      # Deterministic CI suite (--config=ci skips host-timing perf tests;
-      # docs/TESTING.md §9). The console is kept for the failed-test step
-      # below. TALOS_REQUIRE_BROWSER=1 fails, rather than skips,
-      # //studio:drive_browser_test if it finds no browser; the runner's
-      # Google Chrome is /usr/bin/google-chrome, on the test's default PATH.
       run: |
-        set -o pipefail
-        bazel test --config=ci //... --noshow_progress --test_output=errors \
-          --nocache_test_results \
-          --experimental_inmemory_dotd_files=false '--remote_download_regex=.*\.d$' \
-          --test_env=TALOS_REQUIRE_NETNS=1 \
-          --test_env=TALOS_REQUIRE_BROWSER=1 2>&1 \
-          | tee "$RUNNER_TEMP/bazel-test.log"
-
-    - name: Checkout unchanged by the build and tests (hosted fallback)
-      if: ${{ env.USE_GCP != 'true' && !cancelled() }}
-      run: |
-        status="$(git status --porcelain --untracked-files=all)"
-        if [ -n "$status" ]; then
-          printf '%s\n' "$status"
-          git diff --stat
-          exit 1
-        fi
-
-    - &collect-failed-tests
-      name: Collect the failed tests' logs and outputs
-      # Copies each failed, timed-out or incomplete test's bazel-testlogs
-      # directory (test.log, test.xml, test.outputs/, every shard), named
-      # in Bazel's summary, beside the console log.
-      if: ${{ failure() && steps.test.outcome == 'failure' }}
-      run: |
-        out="$RUNNER_TEMP/failed-tests"
-        mkdir -p "$out"
-        cp "$RUNNER_TEMP/bazel-test.log" "$out/" || true
-        { grep -oE '^//[^ ]+ +(FAILED|TIMEOUT|INCOMPLETE|NO STATUS)' \
-            "$RUNNER_TEMP/bazel-test.log" || true; } | awk '{ print $1 }' | sort -u \
-          | while read -r label; do
-              rel="${label#//}"
-              rel="${rel/://}"
-              echo "$label -> $rel"
-              if [ -d "bazel-testlogs/$rel" ]; then
-                mkdir -p "$out/$rel"
-                cp -R "bazel-testlogs/$rel/." "$out/$rel/"
-              fi
-            done
-
-    - &upload-failed-tests
-      name: Keep the failed tests' logs and outputs
-      if: ${{ failure() && steps.test.outcome == 'failure' }}
-      uses: actions/upload-artifact@v4
-      with:
-        name: testlogs-${{ env.TESTLOGS }}
-        path: ${{ runner.temp }}/failed-tests/
-        if-no-files-found: ignore
-
-    # clang-tidy reuses the Bazel server and outputs of the build above, so
-    # it adds only the compilation database and the analysis. It runs when
-    # the build succeeded, whether or not the tests did.
-    - name: Cache clang-18 (tools/clang18.sh)
-      if: ${{ env.USE_GCP != 'true' && !cancelled() && steps.build.outcome == 'success' }}
-      uses: actions/cache@v4
-      with:
-        path: ~/.cache/talos/clang-18
-        key: clang18-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/clang18.sh') }}
-
-    - name: Install clang-tidy (tools/clang18.sh)
-      if: ${{ env.USE_GCP != 'true' && !cancelled() && steps.build.outcome == 'success' }}
-      run: |
-        if ! "$HOME/.cache/talos/clang-18/shim/clang-tidy-18" --version >/dev/null 2>&1; then
-          rm -rf "$HOME/.cache/talos/clang-18"
-        fi
-        . tools/clang18.sh
-        clang18_setup
-        echo "$HOME/.cache/talos/clang-18/shim" >> "$GITHUB_PATH"
-        clang-tidy-18 --version
-
-    - name: Refresh compilation database
-      # Hedron's Compile Commands Extractor (already a dev_dependency in
-      # MODULE.bazel) generates compile_commands.json for clang-tidy. It
-      # only extracts commands; clang-tidy resolves headers through
-      # bazel-out/external, including generated ones (e.g. flatbuffers
-      # virtual includes), which the build above materialized.
-      if: ${{ env.USE_GCP != 'true' && !cancelled() && steps.build.outcome == 'success' }}
-      run: bazel run @hedron_compile_commands//:refresh_all --noshow_progress
-
-    - name: Run clang-tidy on changed sources and headers
-      if: ${{ env.USE_GCP != 'true' && !cancelled() && steps.build.outcome == 'success' }}
-      run: python3 tools/run_clang_tidy.py "$BASE"
+        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
+        exit 1
 
   sanitizers:
     name: Bazel (${{ matrix.sanitizer }}, Linux)
@@ -469,33 +315,17 @@ jobs:
                 done
           fi
           exit "$rc"
-    - name: Setup bazel-action (hosted fork-PR fallback)
+    - name: Require GCP Spot CI (no hosted compute fallback)
       if: ${{ env.USE_GCP != 'true' }}
-      uses: bazel-contrib/setup-bazel@0.19.0
-      with:
-        bazelisk-cache: true
-        disk-cache: ${{ matrix.sanitizer }}
-        repository-cache: true
-        cache-save: ${{ github.ref == 'refs/heads/main' }}
-    - name: Test instrumented suite and bounded decoder corpora
-      if: ${{ env.USE_GCP != 'true' }}
-      id: test
       run: |
-        set -o pipefail
-        # tools/sanitizer_lane.sh, which tools/prepush.sh --full also runs,
-        # so the two cannot drift; its header says what it runs.
-        bash tools/sanitizer_lane.sh ${{ matrix.sanitizer }} --nocache_test_results 2>&1 \
-          | tee "$RUNNER_TEMP/bazel-test.log"
-    - *collect-failed-tests
-    - *upload-failed-tests
+        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
+        exit 1
 
   robot-repo:
     name: Repositories depending on talOS (examples/robot_repo, wrist_repo)
     # Each is its own workspace with talOS as @talos (local_path_override),
-    # so talOS compiles again under external/talos+ and none of the Linux
-    # job's action keys match (on GCP Spot runs, all workspaces share
-    # `bazel-remote`; the hosted fork-PR fallback keeps its own `robot-repo`
-    # disk cache). The config fuzz test is the toml++ parser patch's
+    # so talOS compiles again under external/talos+ and shares `bazel-remote`
+    # on GCP Spot VMs. The config fuzz test is the toml++ parser patch's
     # regression, built as a dependency (REQ-DEV-29).
     needs: changes
     if: ${{ needs.changes.result == 'success' && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.changes.outputs.robot_repo == 'true') }}
@@ -540,49 +370,18 @@ jobs:
             bazel test --test_output=errors --nocache_test_results //... \
               @talos//talOS/configuration:config_fuzz_test
           )
-    - name: Setup bazel-action (hosted fork-PR fallback)
+    - name: Require GCP Spot CI (no hosted compute fallback)
       if: ${{ env.USE_GCP != 'true' }}
-      uses: bazel-contrib/setup-bazel@0.19.0
-      with:
-        bazelisk-cache: true
-        disk-cache: robot-repo
-        repository-cache: true
-        cache-save: ${{ github.ref == 'refs/heads/main' }}
-    - name: Build Studio pages for dependent repositories
-      if: ${{ env.USE_GCP != 'true' }}
-      # Writes bazel-bin/studio/dist (with STUDIO_STAMP.txt) so examples/robot_repo
-      # exercises real HTTP 200 /drive serving (TALOS_REQUIRE_STUDIO_PAGES=1).
-      run: bazel build --noshow_progress //studio:web_dist
-    - name: Robot repository (graph, node and sim tests, bundle)
-      if: ${{ env.USE_GCP != 'true' }}
-      working-directory: examples/robot_repo
       run: |
-        bazel test --test_output=errors --nocache_test_results \
-          --test_env=TALOS_REQUIRE_STUDIO_PAGES=1 \
-          //... \
-          @talos//talOS/configuration:config_fuzz_test
-    - name: Scaffolded subsystems in a copy of the robot repository
-      if: ${{ env.USE_GCP != 'true' }}
-      # A robot new_robot writes inside talOS, tested in a copy of this
-      # checkout; new_subsystem's C++ and Python output, built and tested
-      # in a copy of the robot repository with and without target coverage
-      # required, and in the repository new_robot --standalone makes of it.
-      run: tools/check_robot_repo_scaffold.sh
-    - name: Standalone subsystem repository
-      if: ${{ env.USE_GCP != 'true' }}
-      working-directory: examples/wrist_repo
-      run: |
-        bazel test --test_output=errors --nocache_test_results //... \
-          @talos//talOS/configuration:config_fuzz_test
+        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
+        exit 1
 
   macos:
     name: macOS (build, test)
     # macOS is the deployment OS: its kqueue, RTMS process-identity, and
-    # F_FULLFSYNC paths compile only here. A hosted runner (3
-    # vCPU, shared) is no timing reference, and the full graph needs about
-    # 2.5 of its cores, so the full-graph timed tests (startup,
-    # match_rehearsal, accuracy) are left out here and run on Linux; the
-    # macOS sanitizer legs and soak run in nightly.yaml.
+    # F_FULLFSYNC paths compile only here. Gated to manual workflow_dispatch so
+    # routine pushes and PRs run only on Google Cloud Spot VMs.
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: macos-latest
     timeout-minutes: 60
     env:
@@ -638,169 +437,145 @@ jobs:
           exit 1
         fi
 
-    - *collect-failed-tests
+    - name: Collect the failed tests' logs and outputs
+      if: ${{ failure() && steps.test.outcome == 'failure' }}
+      run: |
+        out="$RUNNER_TEMP/failed-tests"
+        mkdir -p "$out"
+        cp "$RUNNER_TEMP/bazel-test.log" "$out/" || true
+        { grep -oE '^//[^ ]+ +(FAILED|TIMEOUT|INCOMPLETE|NO STATUS)' \
+            "$RUNNER_TEMP/bazel-test.log" || true; } | awk '{ print $1 }' | sort -u \
+          | while read -r label; do
+              rel="${label#//}"
+              rel="${rel/://}"
+              echo "$label -> $rel"
+              if [ -d "bazel-testlogs/$rel" ]; then
+                mkdir -p "$out/$rel"
+                cp -R "bazel-testlogs/$rel/." "$out/$rel/"
+              fi
+            done
 
-    - *upload-failed-tests
+    - name: Keep the failed tests' logs and outputs
+      if: ${{ failure() && steps.test.outcome == 'failure' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: testlogs-${{ env.TESTLOGS }}
+        path: ${{ runner.temp }}/failed-tests/
+        if-no-files-found: ignore
 
   rio-adapter:
     name: RIO adapter (GradleRIO)
-    # Lightweight self-contained GradleRIO build/test/clang-tidy job: stays on
-    # GitHub ubuntu-latest so GCP Spot vCPU quota stays reserved for intense
-    # Bazel C++ jobs (linux, sanitizers, robot-repo).
     needs: changes
     if: ${{ needs.changes.result == 'success' && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.changes.outputs.rio_adapter == 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: controller_processor/rio
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
     - name: Checkout Repository
       uses: actions/checkout@v7
 
-    - name: Setup Java (GradleRIO needs a JDK; the wrapper itself is pinned)
-      uses: actions/setup-java@v4
+    - name: Build, test, and clang-tidy RIO adapter on GCP Spot VM
+      if: ${{ env.USE_GCP == 'true' }}
+      uses: ./.github/actions/gcp-spot-run
       with:
-        distribution: temurin
-        java-version: 17
+        project_id: ${{ vars.GCP_PROJECT_ID }}
+        wif_provider: ${{ vars.GCP_WIF_PROVIDER }}
+        service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
+        vm_name: talos-rio-adapter-${{ github.run_id }}-${{ github.run_attempt }}
+        machine_type: ${{ vars.GCP_AUX_MACHINE_TYPE || 'c2d-standard-4' }}
+        disk_gb: '50'
+        max_minutes: '30'
+        cache_upload: 'false'
+        script: |
+          (
+            cd controller_processor/rio
+            echo "==> Install RoboRIO toolchain"
+            ./gradlew installRoboRioToolchain
+            echo "==> Desktop adapter test"
+            ./gradlew phoenixTest
+            echo "==> RoboRIO target build"
+            ./gradlew buildRio -Pcompanion=10.0.0.2
+            echo "==> Generate RoboRIO compilation database"
+            ./gradlew setupCompileCommands
+          )
+          echo "==> Run clang-tidy on RoboRIO sources (pre-baked clang-tidy-18)"
+          python3 tools/run_rio_clang_tidy.py
 
-    - name: Setup Gradle cache
-      uses: gradle/actions/setup-gradle@v4
-
-    - name: Install RoboRIO toolchain
-      # buildRio cross-compiles for linuxathena, and GradleRIO refuses to
-      # configure the project at all until the toolchain is installed.
-      run: ./gradlew installRoboRioToolchain
-
-    - name: Desktop adapter test
-      # PhoenixBackend encoder + sim-honesty regressions in src/test/cpp:
-      # the actual adapter code, compiled and run on desktop through the
-      # WPILib simulation HAL. (phoenixTest is the stable aggregator the
-      # build.gradle registers over the per-variant google-test run tasks
-      # the testSuites block wires up.)
-      run: ./gradlew phoenixTest
-
-    - name: RoboRIO target build
-      # Cross-compile the deployed frcUserProgram for linuxathena. This is
-      # the artifact `deploy` ships; it never runs in CI, it must compile.
-      # talOS has no built-in companion address, so -Pcompanion=<ipv4> is
-      # required for every RoboRIO target build.
-      run: ./gradlew buildRio -Pcompanion=10.0.0.2
-
-    - name: Generate RoboRIO compilation database
-      # Export the desktop compile_commands.json that tools/run_rio_clang_tidy.py
-      # (step "Run clang-tidy on RoboRIO sources") runs clang-tidy-18 against.
-      run: ./gradlew setupCompileCommands
-
-    - name: Cache clang-18 (tools/clang18.sh)
-      uses: actions/cache@v4
-      with:
-        path: ~/.cache/talos/clang-18
-        key: clang18-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/clang18.sh') }}
-
-    - name: Install clang-tidy (tools/clang18.sh)
-      working-directory: .
+    - name: Require GCP Spot CI (no hosted compute fallback)
+      if: ${{ env.USE_GCP != 'true' }}
       run: |
-        if ! "$HOME/.cache/talos/clang-18/shim/clang-tidy-18" --version >/dev/null 2>&1; then
-          rm -rf "$HOME/.cache/talos/clang-18"
-        fi
-        . tools/clang18.sh
-        clang18_setup
-        echo "$HOME/.cache/talos/clang-18/shim" >> "$GITHUB_PATH"
-        clang-tidy-18 --version
-
-    - name: Run clang-tidy on RoboRIO sources
-      # Runs clang-tidy-18 over controller_processor/rio/src/main/cpp and
-      # src/main/include against GradleRIO's desktop compilation database,
-      # failing on any lint finding, missing DB/source, or compiler error.
-      working-directory: .
-      run: python3 tools/run_rio_clang_tidy.py
+        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
+        exit 1
 
   rio-in-the-loop:
     name: RoboRIO program in the loop (WPILib sim)
-    # Lightweight GradleRIO desktop simulation against the bridge and bench
-    # swerve node: runs on GitHub ubuntu-latest so GCP Spot vCPU quota stays
-    # reserved for intense Bazel C++ jobs.
     needs: changes
     if: ${{ needs.changes.result == 'success' && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.changes.outputs.rio_in_the_loop == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
     - name: Checkout Repository
       uses: actions/checkout@v7
 
-    - name: Setup bazel-action
-      uses: bazel-contrib/setup-bazel@0.19.0
+    - name: Run RoboRIO-in-the-loop on GCP Spot VM
+      if: ${{ env.USE_GCP == 'true' }}
+      uses: ./.github/actions/gcp-spot-run
       with:
-        bazelisk-cache: true
-        disk-cache: plain
-        repository-cache: true
-        cache-save: false
+        project_id: ${{ vars.GCP_PROJECT_ID }}
+        wif_provider: ${{ vars.GCP_WIF_PROVIDER }}
+        service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
+        vm_name: talos-rio-loop-${{ github.run_id }}-${{ github.run_attempt }}
+        machine_type: ${{ vars.GCP_AUX_MACHINE_TYPE || 'c2d-standard-4' }}
+        disk_gb: '50'
+        max_minutes: '40'
+        cache_upload: 'false'
+        artifact_name: rio-in-the-loop
+        artifact_remote_dir: /tmp/ci-artifacts
+        script: |
+          echo "==> Build the main-processor side"
+          bazel build --noshow_progress \
+            //bench/main_processor/swerve_module:all \
+            //talOS/bridge:hardware_node
+          (
+            cd controller_processor/rio
+            echo "==> Install RoboRIO toolchain"
+            ./gradlew installRoboRioToolchain
+            echo "==> Keep Phoenix simulation device files in memory"
+            mkdir -p /dev/shm/ctre_sim && ln -sfn /dev/shm/ctre_sim ctre_sim
+            echo "==> Build and start desktop simulation once"
+            TALOS_SIM_DS=0 TALOS_SIM_RUN_MS=2000 timeout 900 ./gradlew -Pheadless simulateNative
+          )
+          echo "==> Swerve module against the RoboRIO program"
+          timeout 600 python3 tools/test_rio_in_the_loop.py --wpilib --output-dir "$ARTIFACTS_DIR"
 
-    - name: Setup Java (GradleRIO needs a JDK; the wrapper itself is pinned)
-      uses: actions/setup-java@v4
-      with:
-        distribution: temurin
-        java-version: 17
-
-    - name: Setup Gradle cache
-      uses: gradle/actions/setup-gradle@v4
-
-    - name: Build the main-processor side
-      run: >-
-        bazel build --noshow_progress
-        //bench/main_processor/swerve_module:all
-        //talOS/bridge:hardware_node
-
-    - name: Install RoboRIO toolchain
-      # GradleRIO refuses to configure the project until it is installed,
-      # even for a desktop-only task.
-      working-directory: controller_processor/rio
-      run: ./gradlew installRoboRioToolchain
-
-    - name: Keep the Phoenix simulation's device files in memory
-      # Phoenix 6 desktop simulation rewrites each simulated device's flash
-      # file (ctre_sim/*.dat, about 1250 rewrites in the 2 s after a
-      # configure) while holding the lock the loop's Phoenix calls take, so
-      # the loop waits as long as the runner's disk does (370 ms in run
-      # 43023451199). The RoboRIO has no such files. The loop's own config
-      # save (talos_config.bin) stays on disk.
-      working-directory: controller_processor/rio
-      run: mkdir -p /dev/shm/ctre_sim && ln -sfn /dev/shm/ctre_sim ctre_sim
-
-    - name: Build and start the desktop simulation once
-      # The test runs Gradle with --offline, so everything simulateNative
-      # resolves (WPILib and Phoenix simulation natives) is fetched here.
-      # The robot, disabled, stops itself after two seconds. No config is
-      # pushed, so no simulated device is created here; the first configure
-      # happens in the test.
-      working-directory: controller_processor/rio
-      env:
-        TALOS_SIM_DS: '0'
-        TALOS_SIM_RUN_MS: '2000'
-      run: timeout 900 ./gradlew -Pheadless simulateNative
-
-    - name: Swerve module against the RoboRIO program
-      timeout-minutes: 10
-      run: python3 tools/test_rio_in_the_loop.py --wpilib --output-dir "$RUNNER_TEMP/rio-in-the-loop"
-
-    - name: Keep the failed run's logs
-      if: ${{ failure() }}
-      uses: actions/upload-artifact@v4
-      with:
-        name: rio-in-the-loop
-        path: ${{ runner.temp }}/rio-in-the-loop/
-        if-no-files-found: ignore
+    - name: Require GCP Spot CI (no hosted compute fallback)
+      if: ${{ env.USE_GCP != 'true' }}
+      run: |
+        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
+        exit 1
 
   buildifier:
     name: Buildifier (changed Starlark files)
     needs: changes
     if: ${{ needs.changes.result == 'success' && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.changes.outputs.buildifier == 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
     env:
       # The diff base step checks the whole branch on a manual dispatch on a topic branch.
       DIFF_SCOPE: branch
+      USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
     - name: Checkout Repository
       uses: actions/checkout@v7
@@ -808,77 +583,97 @@ jobs:
         # Full history is needed to diff against the PR base / push base.
         fetch-depth: 0
 
-    - name: Install buildifier
-      # Version and sha256 are pinned once, in tools/setup.sh.
-      run: |
-        eval "$(grep -E '^BUILDIFIER_(VERSION|SHA256_amd64)=' tools/setup.sh)"
-        curl -fsSL --retry 3 -o "$RUNNER_TEMP/buildifier" \
-          "https://github.com/bazelbuild/buildtools/releases/download/v${BUILDIFIER_VERSION:?}/buildifier-linux-amd64"
-        echo "${BUILDIFIER_SHA256_amd64:?}  $RUNNER_TEMP/buildifier" | sha256sum -c -
-        install -m 0755 "$RUNNER_TEMP/buildifier" /usr/local/bin/buildifier
-        buildifier --version
-
     - *diff-base
 
-    - name: Check changed Starlark files
+    - name: Check changed Starlark files on GCP Spot VM
+      if: ${{ env.USE_GCP == 'true' }}
+      uses: ./.github/actions/gcp-spot-run
+      with:
+        project_id: ${{ vars.GCP_PROJECT_ID }}
+        wif_provider: ${{ vars.GCP_WIF_PROVIDER }}
+        service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
+        vm_name: talos-buildifier-${{ github.run_id }}-${{ github.run_attempt }}
+        machine_type: ${{ vars.GCP_LINT_MACHINE_TYPE || 'c2d-standard-2' }}
+        disk_gb: '50'
+        max_minutes: '15'
+        base_sha: ${{ env.BASE }}
+        cache_upload: 'false'
+        script: |
+          buildifier --version
+          # Check mode only: never rewrites files. Scoped to the files changed
+          # since $BASE so pre-existing tree state stays untouched.
+          git diff --name-only --diff-filter=d -z "$BASE" HEAD -- \
+            'BUILD' 'BUILD.bazel' '*/BUILD' '*/BUILD.bazel' '*.bzl' \
+            'MODULE.bazel' '*/MODULE.bazel' \
+            | xargs -0 -r buildifier --mode=check --lint=warn
+
+    - name: Require GCP Spot CI (no hosted compute fallback)
+      if: ${{ env.USE_GCP != 'true' }}
       run: |
-        # Check mode only: never rewrites files. Scoped to the files changed
-        # since $BASE so pre-existing tree state stays untouched.
-        git diff --name-only --diff-filter=d -z "$BASE" HEAD -- \
-          'BUILD' 'BUILD.bazel' '*/BUILD' '*/BUILD.bazel' '*.bzl' \
-          'MODULE.bazel' '*/MODULE.bazel' \
-          | xargs -0 -r buildifier --mode=check --lint=warn
+        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
+        exit 1
 
   clang-format:
     name: clang-format (changed C++ files)
     needs: changes
     if: ${{ needs.changes.result == 'success' && (github.event_name != 'pull_request' || github.base_ref != 'main' || needs.changes.outputs.cpp == 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
     env:
       # The diff base step checks the whole branch on a manual dispatch on a topic branch.
       DIFF_SCOPE: branch
+      USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
     - name: Checkout Repository
       uses: actions/checkout@v7
       with:
         fetch-depth: 0
 
-    - name: Cache clang-18 (tools/clang18.sh)
-      uses: actions/cache@v4
-      with:
-        path: ~/.cache/talos/clang-18
-        key: clang18-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/clang18.sh') }}
-
-    - name: Install clang-format (tools/clang18.sh)
-      run: |
-        if ! "$HOME/.cache/talos/clang-18/shim/clang-format-18" --version >/dev/null 2>&1; then
-          rm -rf "$HOME/.cache/talos/clang-18"
-        fi
-        . tools/clang18.sh
-        clang18_setup
-        echo "$HOME/.cache/talos/clang-18/shim" >> "$GITHUB_PATH"
-        clang-format-18 --version
-
     - *diff-base
 
-    - name: Check changed C/C++ files
+    - name: Check changed C/C++ files on GCP Spot VM
+      if: ${{ env.USE_GCP == 'true' }}
+      uses: ./.github/actions/gcp-spot-run
+      with:
+        project_id: ${{ vars.GCP_PROJECT_ID }}
+        wif_provider: ${{ vars.GCP_WIF_PROVIDER }}
+        service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
+        vm_name: talos-clangfmt-${{ github.run_id }}-${{ github.run_attempt }}
+        machine_type: ${{ vars.GCP_LINT_MACHINE_TYPE || 'c2d-standard-2' }}
+        disk_gb: '50'
+        max_minutes: '15'
+        base_sha: ${{ env.BASE }}
+        cache_upload: 'false'
+        script: |
+          clang-format-18 --version
+          # --dry-run --Werror: check only, never reformats. .clang-format at
+          # the repo root is picked up automatically. third_party/ holds
+          # third-party build files and patches and is excluded from formatting.
+          git diff --name-only --diff-filter=d -z "$BASE" HEAD -- \
+            '*.c' '*.cc' '*.cpp' '*.h' '*.hpp' ':!third_party/' \
+            | xargs -0 -r clang-format-18 --dry-run --Werror
+
+    - name: Require GCP Spot CI (no hosted compute fallback)
+      if: ${{ env.USE_GCP != 'true' }}
       run: |
-        # --dry-run --Werror: check only, never reformats. .clang-format at
-        # the repo root is picked up automatically. third_party/ holds
-        # third-party build files and patches and is excluded from formatting.
-        git diff --name-only --diff-filter=d -z "$BASE" HEAD -- \
-          '*.c' '*.cc' '*.cpp' '*.h' '*.hpp' ':!third_party/' \
-          | xargs -0 -r clang-format-18 --dry-run --Werror
+        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
+        exit 1
 
   lint:
     name: Source lints (no Bazel)
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
     env:
       # The diff base step checks the whole branch on a manual dispatch on a
       # topic branch, so the commissioning lint checks every commit the branch adds.
       DIFF_SCOPE: branch
+      USE_GCP: ${{ vars.GCP_PROJECT_ID != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
     - name: Checkout Repository
       uses: actions/checkout@v7
@@ -889,20 +684,36 @@ jobs:
 
     - *diff-base
 
-    - name: Test time, testing rules, links, TODO citations, requirement trace, node test matrix, deps, layers, wire byte order, year-agnostic, commissioning
-      # tools/source_lints.sh, which tools/prepush.sh's source-lints step
-      # also runs, so the two cannot drift; its header lists each lint. It
-      # runs every lint whatever the others find and prints one line per
-      # lint. The commissioning lint takes COMMISSIONING_BASE; a
-      # COMMISSIONING_GAP (no base covers every pushed commit) fails the job.
+    - name: Run source lints on GCP Spot VM
+      if: ${{ env.USE_GCP == 'true' }}
+      uses: ./.github/actions/gcp-spot-run
+      with:
+        project_id: ${{ vars.GCP_PROJECT_ID }}
+        wif_provider: ${{ vars.GCP_WIF_PROVIDER }}
+        service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
+        vm_name: talos-lint-${{ github.run_id }}-${{ github.run_attempt }}
+        machine_type: ${{ vars.GCP_LINT_MACHINE_TYPE || 'c2d-standard-2' }}
+        disk_gb: '50'
+        max_minutes: '15'
+        base_sha: ${{ env.COMMISSIONING_BASE }}
+        cache_upload: 'false'
+        env_lines: |
+          COMMISSIONING_BASE=${{ env.COMMISSIONING_BASE }}
+          COMMISSIONING_GAP=${{ env.COMMISSIONING_GAP }}
+        script: |
+          status=0
+          bash tools/source_lints.sh --base "$COMMISSIONING_BASE" || status=1
+          if [ -n "${COMMISSIONING_GAP:-}" ]; then
+            echo "::error::commissioning: not every pushed commit was checked: $COMMISSIONING_GAP"
+            status=1
+          fi
+          exit "$status"
+
+    - name: Require GCP Spot CI (no hosted compute fallback)
+      if: ${{ env.USE_GCP != 'true' }}
       run: |
-        status=0
-        bash tools/source_lints.sh --base "$COMMISSIONING_BASE" || status=1
-        if [ -n "$COMMISSIONING_GAP" ]; then
-          echo "::error::commissioning: not every pushed commit was checked: $COMMISSIONING_GAP"
-          status=1
-        fi
-        exit "$status"
+        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set and the PR originates in this repository."
+        exit 1
 
   gate:
     # Name matched by tools/retry_unacquired.py (AGGREGATOR_JOB_NAMES) so an
@@ -910,7 +721,8 @@ jobs:
     # together if renamed.
     name: CI gate
     # The one check to require: it fails unless every job above succeeded, or
-    # was skipped by `changes` on a pull request to `main` (REQ-DEV-52).
+    # was skipped by `changes` on a pull request to `main` (REQ-DEV-52), or is
+    # `macos` on a non-`workflow_dispatch` event (hosted macOS is manual-only).
     # A cancelled run skips it rather than passing it.
     if: ${{ !cancelled() }}
     needs:
@@ -957,19 +769,26 @@ jobs:
         failed = 'changes' not in needs
         for job, need in sorted(needs.items()):
             result = need['result']
-            allowed_skip = (
+            allowed_change_skip = (
                 result == 'skipped'
                 and allow_skips
                 and job in gated_keys
                 and outputs.get(gated_keys[job]) == 'false'
             )
-            ok = result == 'success' or allowed_skip
+            allowed_manual_skip = (
+                result == 'skipped'
+                and job == 'macos'
+                and event != 'workflow_dispatch'
+            )
+            ok = result == 'success' or allowed_change_skip or allowed_manual_skip
             failed |= not ok
             note = ''
             if not ok:
                 note = '  <- not passed'
-            elif allowed_skip:
+            elif allowed_change_skip:
                 note = '  (skipped by changes)'
+            elif allowed_manual_skip:
+                note = '  (manual dispatch only)'
             print(f"{job}: {result}{note}")
         sys.exit(1 if failed else 0)
         EOF

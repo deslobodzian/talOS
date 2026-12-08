@@ -1,8 +1,7 @@
 # Checks that run nightly on main (and on demand for any branch via Actions >
-# Nightly > Run workflow): hosted macOS sanitizer legs (fork costs about 30 ms
-# under ASan and 375 ms under TSan there), and multi-seed full-graph soaks on
-# both Linux and macOS (seeds 0, 1, 2; on macOS the graph needs about 2.5 of
-# the runner's 3 shared vCPUs). A failure here does not block a merge; it is a
+# Nightly > Run workflow): multi-seed Linux full-graph soaks on GCP Spot VMs
+# (seeds 0, 1, 2). Hosted macOS sanitizer legs and macOS soaks run only on
+# manual `workflow_dispatch`. A failure here does not block a merge; it is a
 # TODO.md entry.
 name: Nightly
 on:
@@ -20,6 +19,7 @@ permissions:
 jobs:
   macos-sanitizers:
     name: Bazel (${{ matrix.sanitizer }}, macOS)
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: macos-latest
     timeout-minutes: 90
     strategy:
@@ -76,9 +76,8 @@ jobs:
 
   linux-soak:
     # Multi-seed Linux soak: exercises distinct deterministic fault orders
-    # nightly (wall-clock soaks run nightly rather than per-PR). Runs
-    # directly on GCP Spot VMs when GCP_PROJECT_ID is set (hosted fallback
-    # otherwise), keeping soak.yaml strictly contents: read for macos-soak.
+    # nightly (wall-clock soaks run nightly rather than per-PR). Runs on GCP
+    # Spot VMs only (keeping soak.yaml strictly contents: read for macos-soak).
     name: Soak (Linux, seed ${{ matrix.seed }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -135,55 +134,16 @@ jobs:
             --test_env=TALOS_SOAK_SECONDS=180 \
             --test_env=TALOS_SOAK_SEED="$SOAK_SEED"
 
-    - name: Setup bazel-action (hosted fallback)
-      if: ${{ env.USE_GCP != 'true' }}
-      uses: bazel-contrib/setup-bazel@0.19.0
-      with:
-        bazelisk-cache: true
-        disk-cache: plain
-        repository-cache: true
-        cache-save: false
-
-    - name: Build (hosted fallback)
-      if: ${{ env.USE_GCP != 'true' }}
-      run: >-
-        bazel build //bench/main_processor/simulation:soak_test
-        --noshow_progress
-
-    - name: Soak (hosted fallback)
+    - name: Require GCP Spot CI (no hosted compute fallback)
       if: ${{ env.USE_GCP != 'true' }}
       run: |
-        logs=bazel-testlogs/bench/main_processor/simulation/soak_test
-        host="$RUNNER_TEMP/soak-host"
-        mkdir -p "$host"
-        set -m
-        finish() {
-          for job in $(jobs -p); do kill -- "-$job" 2>/dev/null || true; done
-          mkdir -p "$logs"
-          cp -R "$host" "$logs/host" || true
-        }
-        trap 'exit 130' INT
-        trap 'exit 143' TERM
-        trap finish EXIT
-        vmstat -t 1 > "$host/vmstat.log" &
-        top -b -d 1 -w 200 -o %CPU 2>&1 \
-          | awk '/^top -/ { n = 0 } n++ < 47' > "$host/top.log" &
-        bazel test //bench/main_processor/simulation:soak_test \
-          --noshow_progress --test_output=all --nocache_test_results \
-          --test_env=TALOS_SOAK_SECONDS=180 \
-          --test_env=TALOS_SOAK_SEED="$SOAK_SEED"
-
-    - name: Keep the failed session (hosted fallback)
-      if: ${{ env.USE_GCP != 'true' && failure() }}
-      uses: actions/upload-artifact@v4
-      with:
-        name: soak-ubuntu-latest-seed-${{ matrix.seed }}
-        path: bazel-testlogs/bench/main_processor/simulation/soak_test/
-        if-no-files-found: ignore
+        echo "::error::GCP Spot CI is required (no GitHub-hosted compute fallback): verify vars.GCP_PROJECT_ID is set."
+        exit 1
 
   macos-soak:
-    # Multi-seed macOS soak: exercises distinct deterministic fault
-    # orders on macOS nightly.
+    # Multi-seed macOS soak: manual workflow_dispatch only so nightly runs stay
+    # exclusively on Google Cloud Spot VMs.
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     strategy:
       fail-fast: false
       matrix:
