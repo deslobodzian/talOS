@@ -1431,6 +1431,24 @@ class TautologyTest(unittest.TestCase):
             self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
             self.assertIn("sample_test.py:3:", bad.stdout)
 
+    def test_bare_assert_in_unittest_testcase_test_method_rejected(self):
+        files = {
+            "pkg/foo_test.py": (
+                "import unittest\n"
+                "class FooTest(unittest.TestCase):\n"
+                "    def _helper(self, x):\n"
+                "        assert x > 0\n"
+                "    def test_bad(self):\n"
+                "        assert 1 == 2\n"
+                "    def test_ok(self):\n"
+                "        self.assertEqual(1, 2)\n"
+            ),
+        }
+        problems = checker.check_tautologies(sorted(files), files.__getitem__, set())
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("pkg/foo_test.py:6:", problems[0])
+        self.assertIn("python -O", problems[0])
+
 
 if __name__ == "__main__":
     unittest.main()

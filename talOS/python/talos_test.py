@@ -777,7 +777,7 @@ can_id = 3
         sim.step(0.02)
         self.assertEqual((signals.encoder.position_age,
                           signals.encoder.velocity_age), (2_000_000, 4_000_000))
-        del hw
+        hw.close()
         sim.step(0.15)
         self.assertIsNone(signals.encoder.position_time)
         self.assertIsNone(signals.encoder.position_age)
@@ -919,7 +919,7 @@ dio = 2
         self.assertAlmostEqual(mech.motor.voltage, 11.5)
         self.assertAlmostEqual(mech.gyro.yaw, 0.25)
 
-        del hw
+        hw.close()
         sim.step(0.15)
         self.assertFalse(mech.motor.connected)
         self.assertFalse(mech.cc.connected)
@@ -949,7 +949,7 @@ dio = 2
         sim.step(0.02)
         self.assertEqual((lift.forward_limit, lift.reverse_limit),
                          (False, True))
-        del hw
+        hw.close()
         sim.step(0.15)  # past [robot] command_timeout_us
         self.assertFalse(lift.connected)
         self.assertFalse(lift.reverse_limit)
@@ -1217,7 +1217,7 @@ channel = 0
         self.assertFalse(link.fresh(link.age))
         self.assertTrue(link.fresh(link.age + 1e-9))
         self.assertTrue(link.fresh(timedelta(seconds=1)))
-        del hw
+        hw.close()
         sim.step(0.15)
         self.assertFalse(link.fresh())
         # A queued final state may drain after the publisher is gone.
@@ -1310,7 +1310,7 @@ class DriverStationTest(unittest.TestCase):
         hw.set_driver_station(enabled=True, teleop=True)
         sim.step(0.02)
         self.assertTrue(ds.enabled)
-        del hw
+        hw.close()
         sim.step(0.15)  # past [robot] command_timeout_us
         self.assertFalse(ds.connected or ds.enabled)
 

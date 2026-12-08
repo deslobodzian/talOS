@@ -1021,6 +1021,16 @@ channel = 0
         del hw2
         self.assertEqual(len(sim2._hardwares), 0)
 
+        sim3 = Sim.from_toml(ROBOT_TOML)
+        with SimHardware(sim3) as hw3:
+            self.assertEqual(len(sim3._hardwares), 1)
+            hw3.enable(True)
+        self.assertEqual(len(sim3._hardwares), 0)
+        # close() is idempotent, and post-close operations fail cleanly.
+        hw3.close()
+        with self.assertRaises(talos.TalosError):
+            hw3.enable(False)
+
 
 if __name__ == "__main__":
     unittest.main()

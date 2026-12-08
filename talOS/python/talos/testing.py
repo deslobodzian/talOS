@@ -434,6 +434,18 @@ class SimHardware:
         drops, while /hw/state keeps coming."""
         _abi.ok(lib.talos_sim_hardware_set_driver_station(self._handle, None))
 
+    def close(self):
+        """Destroy this simulated hardware bridge immediately instead of
+        relying on CPython refcount/GC finalization."""
+        self._finalizer()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
     def motor_request(self, node, device):
         """Last explicitly requested (mode, demand, ff_volts, slot), neutral
         before any request. Expiry, omitted outputs and disable do not alter

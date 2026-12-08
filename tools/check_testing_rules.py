@@ -2588,12 +2588,42 @@ def _py_tautologies(tree):
     return sorted(set(hits))
 
 
+def _is_unittest_testcase(cls):
+    for base in cls.bases:
+        if isinstance(base, ast.Name) and base.id == "TestCase":
+            return True
+        if isinstance(base, ast.Attribute) and base.attr == "TestCase":
+            return True
+    return False
+
+
+def _py_bare_test_asserts(tree):
+    """Returns sorted (lineno, expr) for bare `assert` statements inside
+    unittest.TestCase test_* methods (stripped under `python -O`)."""
+    hits = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.ClassDef) and _is_unittest_testcase(node)):
+            continue
+        for item in node.body:
+            if not (isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and
+                    item.name.startswith("test_")):
+                continue
+            for sub in ast.walk(item):
+                if isinstance(sub, ast.Assert):
+                    # Tautology `assert True` is reported by _py_tautologies.
+                    if isinstance(sub.test, ast.Constant) and sub.test.value is True:
+                        continue
+                    hits.append((sub.lineno, "bare assert in unittest test_*"))
+    return sorted(set(hits))
+
+
 def check_tautologies(files, read, test_build_files=None):
-    """docs/TESTING.md §4: refuses literal tautologies across test sources
-    (C/C++ EXPECT_/ASSERT_TRUE(true), _FALSE(false), and _EQ(X, X) with
-    identical integer or boolean literals; Python assert True,
-    self.assertTrue(True), self.assertFalse(False), and self.assertEqual(lit,
-    lit) with identical ast.Constant literals). Returns list of problems."""
+    """Refuses literal tautologies across test sources (C/C++
+    EXPECT_/ASSERT_TRUE(true), _FALSE(false), and _EQ(X, X) with identical
+    integer or boolean literals; Python assert True, self.assertTrue(True),
+    self.assertFalse(False), self.assertEqual(lit, lit)) and bare `assert`
+    statements inside unittest.TestCase test_* methods (stripped under
+    `python -O`). Returns list of problems."""
     problems = []
     if test_build_files is None:
         test_build_files = _test_build_files(files, read)
@@ -2610,14 +2640,18 @@ def check_tautologies(files, read, test_build_files=None):
             except (SyntaxError, ValueError):
                 continue  # check_pid_ports reports it
             hits = _py_tautologies(tree)
+            for lineno, desc in _py_bare_test_asserts(tree):
+                problems.append(
+                    f"{path}:{lineno}: {desc} is skipped under python -O; "
+                    "use self.assert* instead"
+                )
         elif path.endswith(_C_PREPROCESSED_SUFFIXES):
             hits = _cpp_tautologies(text)
         else:
             continue
         for lineno, expr in hits:
             problems.append(
-                f"{path}:{lineno}: tautological assertion `{expr}` cannot fail "
-                "(docs/TESTING.md §4)"
+                f"{path}:{lineno}: tautological assertion `{expr}` cannot fail"
             )
     return problems
 
