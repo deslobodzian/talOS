@@ -131,7 +131,7 @@ step 6) as well.
 
 The Mini's Wi-Fi is on the same subnet, and the RIO's socket accepts frames
 only from the companion address it was built with
-([RoboRIO](../talOS/hardware/README.md#roborio)). Setting
+(`controller_processor/rio/build.gradle`). Setting
 `[robot] local_address = "10.0.0.37"` or passing `--local-address 10.0.0.37`
 pins `hardware_node`'s gateway UDP socket to `en0` (`10.0.0.37`) on initial
 open and on every reopen (retrying every 100 ms while `en0` is absent rather
@@ -153,7 +153,7 @@ from a `gradle.properties` or the environment, and an empty, hostname or
 unusable address stops the build. Check that the build's
 `RoboRIO companion address built in:` line names it. The address is fixed in the
 binary, never learned from the network
-([RoboRIO](../talOS/hardware/README.md#roborio)); check the console line names
+(`controller_processor/rio/build.gradle`); check the console line names
 it. `deploy` finds the RIO by the supplied team's mDNS name
 (`roboRIO-<team>-FRC.local`, or `.wpilib/wpilib_preferences.json` when
 invoked from a robot repository). The main processor must accept UDP on port
@@ -189,7 +189,7 @@ checkout is `--config $PWD/bench/main_processor/configuration/robot_bench.toml -
 which also takes a commissioning commit's `commissioned = true`. To watch it in Studio, build
 `//studio/bridge:studio_bridge //studio:web_dist` too and add
 `--start-studio-bridge`; the launcher then runs the
-[Studio bridge](../talOS/launcher/README.md#studio-bridge) at
+`studio_bridge` (`talOS/launcher/studio_bridge.h`) at
 `http://<main-processor>:5800`.
 
 ### Bench with the Python motor node
@@ -204,7 +204,7 @@ it cannot refuse a positive `max_bench_torque_current_a` on a motor without
 [`motor_py.toml`](../bench/main_processor/configuration/subsystems/motor_py.toml),
 is `motor.toml` (its `defaults`) at `period_us` 20000, since a Python
 actuator owner runs at 20 ms or slower
-([launcher](../talOS/launcher/README.md#python-actuator-periods)): read
+(`talOS/launcher/describe_graph.cc` `LintPythonActuatorPeriods`): read
 "one motor tick" below as 20 ms. Every other check in this file applies
 unchanged; run it against the RIO with:
 
@@ -604,7 +604,7 @@ sleep precision. Releasing a lane is not a mechanical brake.
   decision is TODO.md RT-5.
 - [ ] Per-device tick cost. With the bench's three motors and two sensors
   configured and the robot disabled, record three consecutive `[rio] tick
-  phases` console lines (one per 10 s; [format](../talOS/hardware/README.md)):
+  phases` console lines (one per 10 s; `controller_processor/rio/` `RioLog.h`):
   each phase's mean and max in µs, and the motor and sensor counts. Then,
   with the bridge running, record `/hw/status` `can_buses/1/utilization_frac`
   (slot 1: on the bench, the `Shooter` CANivore all five devices are on;
@@ -637,7 +637,7 @@ sleep precision. Releasing a lane is not a mechanical brake.
   `talos.log` says were dropped. Keep the
   report with the session. Target age at the tick (from `Target::get` READ
   records) is required to be at most 25 ms on every lane; see
-  [session_report](../talOS/launcher/README.md) for its NOT MEASURED and FAIL
+  `talOS/launcher/session_report.py` for its NOT MEASURED and FAIL
   cases.
 - [ ] In the same report's `/hw/status` section check `configured`, flat
   rejection counters, `state_age_us`, `timed_out_mask`, and the clock fields:
@@ -748,7 +748,7 @@ Each session gets its own output root, `--output-dir "$ROOT/<letter>"`:
 at each launch the launcher's retention deletes the oldest sessions of
 its output root while they hold more than half of `[robot] log_max_bytes`
 (1 GiB at the default;
-[session segments and logs](../talOS/launcher/README.md#session-segments-and-logs)),
+`talOS/launcher/session_retention.h`),
 so in one shared root a later launch would delete session B. For each
 session set `S="$ROOT/<letter>/<id>"` from the launcher's `Starting session
 <id>` line, and note its `[launcher] Event-log window <us> us` line: a
@@ -781,7 +781,7 @@ Mini between sessions.
    person sets those two to `2.0` and updates the golden test
    ([`config_golden_test.cc`](../bench/main_processor/configuration/config_golden_test.cc),
    which asserts uncommissioned and each `max_voltage`), then runs the tests
-   the change affects, [DEVELOPMENT.md §5](DEVELOPMENT.md#5-verification-ladder)'s
+   the change affects (`tools/prepush.sh` rung 3)
    rung 2 for `//bench/main_processor/configuration/...` (other configs
    include `robot.toml`), and `--describe-only` on `robot_bench.toml`.
    These are not an agent's edits (RULES.md 4).
@@ -795,7 +795,7 @@ Mini between sessions.
    then `grep -E '^(git_revision|git_dirty|config_sha256)' bazel-bin/bench/main_processor/bench_bundle/bundle_manifest.toml`.
    Pass: `git_revision` is HEAD and `git_dirty = false`. Without
    `--config=release` every report prints `Source revision: NOT RECORDED`
-   ([deployment](DEPLOYMENT.md#build-a-bundle)).
+   (`talos_bundle`, `tools/deploy.sh`).
 4. **Install it** where no sudo is needed:
    `./tools/deploy.sh install bazel-bin/bench/main_processor/bench_bundle --prefix "$PREFIX"`,
    then `grep -n 'commissioned =\|max_voltage =' "$PREFIX"/current/config/robot.toml "$PREFIX"/current/config/robot_bench.toml "$PREFIX"/current/config/subsystems/motor.toml "$PREFIX"/current/config/subsystems/swerve_module.toml`.
@@ -820,12 +820,12 @@ Mini between sessions.
 7. **Realtime: nothing to grant on macOS, only to check.** The bridge and
    control loops take the Mach time-constraint policy and lock their rings
    and stacks themselves, with no limit to raise first
-   ([realtime scheduling](NODE_DEVELOPMENT_GUIDE.md#realtime-scheduling)).
+   (`talOS/process/process.h`).
    A refusal still shows, and session A checks all three places: the
    launcher's `[launcher] warning: <name> (pid <n>) <tier> loop runs without
    its realtime grant: <grant>` line, a node log's `talos: realtime
    scheduling incomplete` line, and the report's Realtime column
-   ([realtime scheduling](../talOS/introspection/README.md#realtime-scheduling)).
+   (`talOS/introspection/registry.h`).
    Pass now: `env | grep '^TALOS_'` prints nothing (`TALOS_REALTIME=0` is
    never acceptance).
 8. **A quiet host.** No Bazel build or test, no agent, no other heavy work
@@ -911,7 +911,7 @@ last time before the 420 s end. No other fault in this session.
 - [ ] `"$REPORT" --strict "$S" > "$S/session_report.md"; echo $?` prints
   `0`: `/hw/state` enabled median about 5 ms, p99 under twice `period_us`
   (10 ms), no enabled gap of `command_timeout_us` (100 ms), target age at tick at most 25 ms
-  ([session measurements](../talOS/launcher/README.md#session-measurements)),
+  (`talOS/launcher/session_report.py`),
   realtime and revision as in session A. This is REQ-RT-15's session.
   Record the `timer motor:` row's lateness (stop path 2 has no margin for
   it).
@@ -942,18 +942,18 @@ of the [reader](#reading-a-trial).
 
 | # | Action (T2) | Requirement and bound | Pass |
 |---|---|---|---|
-| 1 | (session B) the spotter presses Disable | REQ-SAFE-02, REQ-SAFE-18; no requirement states a time: the gateway neutralizes in the tick that reads the disable ([runtime contract](../talOS/hardware/README.md#runtime-contract)) | the first State with `enabled=False` has `active=False`; record its `sample_us` to the first with `kraken_v` at 0 (TODO.md BENCH-2 (b)) |
+| 1 | (session B) the spotter presses Disable | REQ-SAFE-02, REQ-SAFE-18; no requirement states a time: the gateway neutralizes in the tick that reads the disable (`talOS/hardware/gateway.cc`) | the first State with `enabled=False` has `active=False`; record its `sample_us` to the first with `kraken_v` at 0 (TODO.md BENCH-2 (b)) |
 | 2 | `kill -STOP <teleop pid>; sleep 0.3; kill -CONT <teleop pid>`, stick held throughout, then released and pushed again | REQ-SAFE-07, -08, -41: neutral within `command_timeout_us` (100 ms) plus one motor tick (5 ms); REQ-SAFE-13, -14 after it | 105 ms or less from the start of the teleop lane's `PAUSE` to the first `/hw/request/motor` with `kraken=neutral` (the motor's timer lateness, session B, comes on top: record it beside); no motion after `CONT` until the stick is released and pushed again (the lane reads `active: false` until then) |
-| 3 | `kill -STOP <motor pid>; sleep 0.3; kill -CONT <motor pid>`, stick held | REQ-SAFE-15: neutral at the bridge once the last request it heard is older than the owner timeout, `max(2 × 5 ms, 100 ms / 2)` = 50 ms ([the tick](../ARCHITECTURE.md#the-tick)) | from the start of the `motor` `/hw/request/motor` `PAUSE` to the first `/hw/command` with `kraken=neutral`: just over 50 ms (the bridge expires an owner only strictly past its timeout, counted from when it read the request). Pass at 50 ms plus the max of session B's `bridge request to command hardware_node enabled` row or less; record the excess. After `CONT` the motor drives again at once with the stick held: expected, the motor node has no arming (REQ-SAFE-31) |
+| 3 | `kill -STOP <motor pid>; sleep 0.3; kill -CONT <motor pid>`, stick held | REQ-SAFE-15: neutral at the bridge once the last request it heard is older than the owner timeout, `max(2 × 5 ms, 100 ms / 2)` = 50 ms (`talOS/hardware/merge.h`) | from the start of the `motor` `/hw/request/motor` `PAUSE` to the first `/hw/command` with `kraken=neutral`: just over 50 ms (the bridge expires an owner only strictly past its timeout, counted from when it read the request). Pass at 50 ms plus the max of session B's `bridge request to command hardware_node enabled` row or less; record the excess. After `CONT` the motor drives again at once with the stick held: expected, the motor node has no arming (REQ-SAFE-31) |
 | 4 | `kill -9 <motor pid>`, stick held | REQ-SAFE-29 (a critical member's first crash restarts at once), REQ-SAFE-31; no time stated | record the `PAUSE` in the `motor` request stream (it reads up to about 10 ms long: a killed node's log loses its last write interval, REQ-OPS-31), the new run's first request, and its first `kraken=voltage`; the manifest shows one run ended `crash` and a new one. This trial does not test the owner timeout: the restarted node's first request reaches the bridge within it |
-| 5 | not run on this bench: it drops only the main processor's outgoing datagrams while States keep arriving, which on Linux is `tc netem`; the tree has no tested macOS counterpart | REQ-SAFE-16: the RoboRIO neutralizes within `command_timeout_us` of the State the last command was built from, plus its loop's lateness ([the tick](../ARCHITECTURE.md#the-tick)) | record "not run (macOS main processor)"; paths 6 to 8 read the RoboRIO's own expiry time from its console instead |
+| 5 | not run on this bench: it drops only the main processor's outgoing datagrams while States keep arriving, which on Linux is `tc netem`; the tree has no tested macOS counterpart | REQ-SAFE-16: the RoboRIO neutralizes within `command_timeout_us` of the State the last command was built from, plus its loop's lateness (`talOS/hardware/gateway.cc`) | record "not run (macOS main processor)"; paths 6 to 8 read the RoboRIO's own expiry time from its console instead |
 | 6 | (C2) pull the Ethernet cable at the **Mini's** port (`en0`; the Driver Station's link, workstation to RoboRIO, stays up), stick held; then release the stick, reconnect after about 5 s, robot still enabled | REQ-SAFE-16 (bound as in 5); REQ-SAFE-13 | the motor stops; one RoboRIO console line `hardware gateway command expired: outputs neutral at [<s>.<ms>], <x> ms after its observation, ...`: pass at `<x>` of 105 ms or less (`command_timeout_us` plus one 5 ms loop period), recording `<x>` and any excess (the loop's lateness); the first State after the `/hw/state` `PAUSE` has `active=False` and a higher `epoch` than the last before it; no motion on reconnect; `route -n get "$RIO"` again names `interface: en0`; record the time until control returns (session D) |
 | 7 | `kill -9 <hardware_node pid>`, stick held | REQ-SAFE-16, REQ-SAFE-29 (the bridge restarts at once) | the motor stops; unless the `/hw/state` `PAUSE` is under 100 ms, the restarted bridge's first State has `active=False` and a higher `epoch` (the pause reads up to about 10 ms long, as in 4); when the command expired, the console's expiry line, read and passed as in 6; record whether motion resumed before the stick was released and pushed again (it does only if the Driver Station view never went stale, REQ-SAFE-13) |
 | 8 | Ctrl-C in T1, stick held, then release (the robot stays enabled, with no main processor); this ends C2 | REQ-OPS-06, REQ-SAFE-16 | the motor stops; the console's expiry line, read and passed as in 6; session D's first State has `active=False` and a higher `epoch` than C2's last |
 
 No State reaches the Mini during paths 6 to 8, so the instant the RoboRIO
 went neutral is its console's expiry line
-([RoboRIO](../talOS/hardware/README.md#roborio)): `[<s>.<ms>]` is the tick
+(`controller_processor/rio/` `RioLog.h`): `[<s>.<ms>]` is the tick
 that invalidated the command, on the clock of `sample_us`, and `<x>` its
 delay from the State the command was built from, the bound stop path 5 would
 have measured. The Driver Station log's `companion lost: no frame for
@@ -1119,7 +1119,7 @@ own output root and `S` as there.
    Pass: the same checksum, and the program's start lines read
    `[<s>.<ms>] hardware gateway config=<id> commissioned=1 (waiting for config push)`
    with `<id>` not `0` (`config=0` is a missing or unreadable file:
-   [configuration](../talOS/hardware/README.md)).
+   `talOS/hardware/config.h`).
 2. **The `[<s>.<ms>]` prefix on the Driver Station.** In the Driver
    Station program's message view (not the console), from step 1's session
    and a second launch into `"$ROOT/F2"` stopped with Ctrl-C in T1. Pass:

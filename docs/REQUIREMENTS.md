@@ -1,13 +1,13 @@
 # Requirements
 
 What talos must do, one testable sentence per requirement. Tests, commits
-and design notes cite a requirement by its ID ([TESTING.md §3](TESTING.md#3-requirements-and-traceability));
-a feature or fix names the one it serves ([RULES.md](../RULES.md) 15).
+and design notes cite a requirement by its ID (`tools/trace.py`);
+a feature or fix names the one it serves (`AGENTS.md`).
 
 A requirement restates, as something a test can decide, a contract its
 Source states. The Source is authoritative: a change to either changes the
 other in the same commit, and adding, changing or dropping a requirement is
-the user's decision, in its own commit ([DEVELOPMENT.md §1](DEVELOPMENT.md#1-intake-and-requirement)).
+the user's decision, in its own commit.
 IDs are one numbering across this catalogue and a robot repository's
 (`tools/trace.py --framework-catalogue` fails on an ID in both): REQ-SAFE-32
 to REQ-SAFE-34, REQ-CONTRACT-26, REQ-CONTRACT-27, REQ-CONTRACT-38,
@@ -20,49 +20,48 @@ items.
 Columns: **P** is the priority: **P0** robot safety or match-losing, **P1**
 correctness a developer or drive team relies on, **P2** convenience.
 **Observable** is what a test reads. **Cheapest tier** is the lowest tier
-([TESTING.md §2](TESTING.md#2-tiers-by-what-the-test-may-touch)) at which the
+(`tools/trace.py` `LANE_RANK`) at which the
 observable exists and every input that can violate the requirement can be
 injected; a test above it is composition evidence, not the proof.
 
-Source abbreviations; a quoted name is a heading in that file, `§N` a
+Source abbreviations; a quoted name is a heading or code section, `§N` a
 numbered section, a number in RULES a rule:
 
-| Abbrev | File |
+| Abbrev | File / Package |
 |---|---|
-| ARCH | [ARCHITECTURE.md](../ARCHITECTURE.md) |
+| ARCH | `talOS/` / `tools/check_layers.py` |
 | README | [README.md](../README.md) |
-| RULES | [RULES.md](../RULES.md) |
-| NAMING | [talOS/NAMING.md](../talOS/NAMING.md) |
-| METH | [METHODOLOGY.md](METHODOLOGY.md) |
-| TEST | [TESTING.md](TESTING.md) |
-| DESIGN | [DESIGN.md](DESIGN.md) |
-| DF | [DATA_FLOW.md](DATA_FLOW.md) |
-| NDG | [NODE_DEVELOPMENT_GUIDE.md](NODE_DEVELOPMENT_GUIDE.md) |
-| LR | [talOS/launcher/README.md](../talOS/launcher/README.md) |
-| HR | [talOS/hardware/README.md](../talOS/hardware/README.md) |
-| IR | [talOS/introspection/README.md](../talOS/introspection/README.md) |
-| ER | [talOS/events/README.md](../talOS/events/README.md) |
-| RTMS | [talOS/rtms/README.md](../talOS/rtms/README.md) |
-| SR | [talOS/simulation/README.md](../talOS/simulation/README.md) |
-| DEP | [DEPLOYMENT.md](DEPLOYMENT.md) |
+| RULES | [AGENTS.md](../AGENTS.md) |
+| NAMING | `talOS/introspection/names.h` |
+| METH | `talOS/build/descriptor_gen.cc` / `tools/` |
+| TEST | `tools/check_testing_rules.py` / `tools/lint_test_time.py` |
+| DESIGN | `docs/REQUIREMENTS.md` |
+| DF | `tools/data_flow_sizes_test.cc` |
+| NDG | `talOS/node/node.h` / `talOS/devices/devices.h` |
+| LR | `talOS/launcher/` |
+| HR | `talOS/hardware/` |
+| IR | `talOS/introspection/` |
+| ER | `talOS/events/` |
+| RTMS | `talOS/rtms/` |
+| SR | `talOS/simulation/` |
+| DEP | `tools/deploy.sh` / `tools/robot.py` |
 | BR | [BRINGUP.md](BRINGUP.md) |
-| INSTALL | [INSTALL.md](INSTALL.md) |
-| STU | [studio/README.md](../studio/README.md) |
-| TELR | [talOS/telemetry/README.md](../talOS/telemetry/README.md) |
-| SBR | [studio/bridge/README.md](../studio/bridge/README.md) |
+| INSTALL | `tools/setup.sh` |
+| STU | `studio/` |
+| TELR | `talOS/telemetry/` |
+| SBR | `studio/bridge/` |
 | TODO | [TODO.md](../TODO.md) |
-| MECHR | [talOS/mechanisms/README.md](../talOS/mechanisms/README.md) |
-| TRAJR | [talOS/trajectory/README.md](../talOS/trajectory/README.md) |
+| MECHR | `talOS/mechanisms/` |
+| TRAJR | `talOS/trajectory/` |
 
 ## Trust boundary
 
 The controller UDP link (`talOS/protocol`) is neither authenticated nor
 encrypted and assumes a trusted FRC robot VLAN (the robot's switch, radio, and
-team Driver Station; no shared pit or shop network; see
-[`talOS/protocol/README.md`](../talOS/protocol/README.md#trust)).
+team Driver Station; no shared pit or shop network; `talOS/protocol/`).
 `studio_bridge` serves unauthenticated read-only telemetry on that same trusted
 network, paired with WebSocket `Origin` validation for browsers and an explicit
-`--host` bind option ([`studio/bridge/README.md`](../studio/bridge/README.md)).
+`--host` bind option (`studio/bridge/origin.h`).
 
 ## Catalogue
 
@@ -310,8 +309,7 @@ network, paired with WebSocket `Origin` validation for browsers and an explicit
 ## Package scope
 
 Each package and the requirements it serves. A package or feature that
-serves none is listed as such with the TODO.md item that settles it
-([DESIGN.md §6](DESIGN.md#6-scope-serve-a-requirement-or-go)).
+serves none is listed as such with the TODO.md item that settles it.
 
 | Package | Serves |
 |---|---|

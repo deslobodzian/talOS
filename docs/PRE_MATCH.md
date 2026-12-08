@@ -8,13 +8,12 @@ beyond these, and how the robot's routine is chosen, are in its own
 repository's checklist, beside its `[studio] dashboard` layout.
 
 Open the driver dashboard on the Driver Station laptop:
-`http://10.56.87.11:5800/drive` (`http://<main processor>:5800/drive`; what
-it draws: [Studio README](../studio/README.md#driver-dashboard)). Full screen
+`http://10.56.87.11:5800/drive` (`http://<main processor>:5800/drive`; `studio/src/drive/`). Full screen
 at 1366x768 (or 1280x720) every list fits without scrolling; above a docked
 Driver Station the viewport is shorter and lists scroll (the heading shows
 how many rows are out of view). The boot
 service, or `run.sh`, starts the Studio bridge that serves it
-([DEPLOYMENT.md](DEPLOYMENT.md#build-a-bundle)). The full Studio at `/` is
+(`talos_bundle`). The full Studio at `/` is
 for the pit. A widget dimmed and tagged
 STALE is not current, and "no data" means never received: neither passes a
 check below.
@@ -36,14 +35,14 @@ check below.
   | Status line | Meaning | Do |
   |---|---|---|
   | **CONNECTING** | the page is opening its feed, or waiting for the first telemetry | wait a few seconds |
-  | **LAUNCH REFUSED** `<reason>` | the main processor is powered and on the network, but the launcher refused to start the robot (a bad config, a graph error, `simulation_only = true`, a failed probe, or a full node registry); no robot node is running and the RoboRIO holds every output neutral. Distinct from **BRIDGE LINK**, which means power, network, or the bridge itself | read the refusal reason shown on `/drive` (also saved in `<prefix>/logs/last_refusal.json`); with the robot disabled, fix the config or bundle, install a passing bundle (or roll back with `tools/deploy.sh rollback`), and restart the service ([DEPLOYMENT.md](DEPLOYMENT.md#on-the-main-processor)) |
-  | **BRIDGE LINK** `Dashboard to bridge link down` or `nothing heard` | the laptop does not reach the main processor's port 5800: main processor off, still booting, off the robot network, or started with `--no-studio`; or the Studio bridge that serves the page died or hung. The launcher watches the bridge's live registry row, kills a hung bridge, and restarts a dead or hung bridge up to its restart bound ([Studio bridge](../talOS/launcher/README.md#studio-bridge)), after which the page reconnects by itself; one that keeps failing past that bound stays down for the rest of the session while the robot drives on | wait a few seconds; if it persists, [main processor not reachable](#main-processor-not-reachable) tells which; when only the dashboard is down, [dashboard down for the session](#dashboard-down-for-the-session) |
+  | **LAUNCH REFUSED** `<reason>` | the main processor is powered and on the network, but the launcher refused to start the robot (a bad config, a graph error, `simulation_only = true`, a failed probe, or a full node registry); no robot node is running and the RoboRIO holds every output neutral. Distinct from **BRIDGE LINK**, which means power, network, or the bridge itself | read the refusal reason shown on `/drive` (also saved in `<prefix>/logs/last_refusal.json`); with the robot disabled, fix the config or bundle, install a passing bundle (or roll back with `tools/deploy.sh rollback`), and restart the service (`tools/deploy.sh`) |
+  | **BRIDGE LINK** `Dashboard to bridge link down` or `nothing heard` | the laptop does not reach the main processor's port 5800: main processor off, still booting, off the robot network, or started with `--no-studio`; or the Studio bridge that serves the page died or hung. The launcher watches the bridge's live registry row, kills a hung bridge, and restarts a dead or hung bridge up to its restart bound (`talOS/launcher/studio_bridge.h`), after which the page reconnects by itself; one that keeps failing past that bound stays down for the rest of the session while the robot drives on | wait a few seconds; if it persists, [main processor not reachable](#main-processor-not-reachable) tells which; when only the dashboard is down, [dashboard down for the session](#dashboard-down-for-the-session) |
   | **TELEMETRY** `Telemetry stale` | the bridge is up but the telemetry node publishes nothing new: every value is stale | check the telemetry node in Studio at `/` (the pit); the robot can drive, but the dashboard shows nothing current. With `the page missed time (laptop asleep)`: the laptop slept, wait a second for a new tick |
   | **TELEMETRY** `Telemetry feed could not be decoded: reload the page` | the page could not decode what the bridge sent (a page built for another bridge version, or a corrupt message); it reconnects by itself, every 5 s after 3 failures in a row | reload the page; if it persists, the page and the bridge come from different builds: redeploy the bundle |
-  | **PROTOCOL MISMATCH** `RoboRIO and main processor protocol versions differ; redeploy both` | the main processor received UDP frames from the RoboRIO of another hardware protocol version (checked before **ROBORIO LINK**); every output is neutral | redeploy both the RoboRIO program and the main processor bundle from one checkout ([DEPLOYMENT.md](DEPLOYMENT.md#roborio)) |
+  | **PROTOCOL MISMATCH** `RoboRIO and main processor protocol versions differ; redeploy both` | the main processor received UDP frames from the RoboRIO of another hardware protocol version (checked before **ROBORIO LINK**); every output is neutral | redeploy both the RoboRIO program and the main processor bundle from one checkout (`controller_processor/rio/build.gradle`) |
   | **HARDWARE BRIDGE** `Hardware bridge not publishing` | no hardware status: the hardware bridge (`hardware_node`) on the main processor is not publishing, so the RoboRIO link cannot be judged | check Subsystems below |
   | **ROBORIO LINK** `RoboRIO link lost` | the main processor accepts no hardware state from the RoboRIO: RoboRIO off, its program not running, or a wrong address; every output is neutral | read the Driver Station message log; check RoboRIO power, code, and network |
-  | `/drive` shows `Studio's pages are missing from the installed bundle` (or `are not built`) instead of the dashboard | the bridge runs, but the installed bundle has no dashboard pages | with the robot disabled, install a bundle built from the current checkout and restart the service ([DEPLOYMENT.md](DEPLOYMENT.md#on-the-main-processor)); installing the same bundle again changes nothing |
+  | `/drive` shows `Studio's pages are missing from the installed bundle` (or `are not built`) instead of the dashboard | the bridge runs, but the installed bundle has no dashboard pages | with the robot disabled, install a bundle built from the current checkout and restart the service (`tools/deploy.sh`); installing the same bundle again changes nothing |
   | **REPLACED** | another `/drive` page took this page's slot (the layout's `drive_clients` are held) | close the other page, then press Reconnect, which takes the oldest page's slot |
   | **DRAWING ERROR** `The dashboard is not updating; reload the page` | a widget threw while drawing; the top status line stays live while the grid keeps its last drawn values, dimmed and outlined in red | reload the page |
   | **LAYOUT ERROR** | reloading `/drive/layout.json` after a reconnect or session change failed; the top status line stays live while the previous grid stays frozen and marked errored while retrying automatically | wait for recovery or check the deployed layout config |
@@ -56,7 +55,7 @@ check below.
 - [ ] Auto routine: the intended routine by name. `routine #N` means an
   index outside the routine channel's labels, the list `telemetry.toml`'s
   `[[subsystem.labels]]` names in the deployed config
-  ([automatic channels](../talOS/telemetry/README.md#automatic-channels-and-units)).
+  (`talOS/telemetry/channels.h`).
 - [ ] Alerts: Active reads `none`. Each alert names its owner and its
   condition (`hw link lost`, `hw Protocol mismatch — RoboRIO and main processor builds differ; redeploy both`, `hw not configured`, `hw uncommissioned`,
   `hw motor fault`, `hw hardware fault (total feedback loss or gateway fault)`,
@@ -101,8 +100,7 @@ When the dashboard does not load or stays on **BRIDGE LINK** (as distinct from
 **LAUNCH REFUSED**, where the dashboard loads and names why the launcher
 refused to start), the main
 processor's own view is unavailable, and only the RoboRIO's remains: the
-`SmartDashboard/companion/` values it publishes through NetworkTables (what
-each means: [RoboRIO](../talOS/hardware/README.md#roborio)), read in any
+`SmartDashboard/companion/` values it publishes through NetworkTables (`controller_processor/rio/` `CompanionLink.h`), read in any
 NetworkTables dashboard (Shuffleboard, Elastic, Glass) on the Driver Station
 laptop. They tell whether the RoboRIO hears the main processor at all:
 
@@ -118,7 +116,7 @@ laptop. They tell whether the RoboRIO hears the main processor at all:
 - `companion/protocol_ok` false: the RoboRIO program and the main processor
   bundle come from different builds (`companion/protocol` and
   `companion/peer_protocol` show both versions); redeploy both from one
-  checkout ([DEPLOYMENT.md](DEPLOYMENT.md#roborio)).
+  checkout (`controller_processor/rio/build.gradle`).
 - `companion/configured` or `companion/commissioned` false: the RoboRIO has
   no hardware configuration (neither its saved copy nor a push from the main
   processor) or an uncommissioned one, and holds every output neutral.
@@ -129,12 +127,12 @@ The robot drives on without the dashboard, but the dashboard will not come
 back by itself in this session once the launcher has left the Studio bridge
 after it kept dying or hanging past its restart bound (the launcher watches
 the bridge's live registry row, kills a hung bridge, and restarts it up to
-`max_restarts` times per restart window before giving up:
-[Studio bridge](../talOS/launcher/README.md#studio-bridge)). Play the match
+`max_restarts` times per restart window before giving up
+(`talOS/launcher/studio_bridge.h`). Play the match
 without it; never restart anything during a match. Between matches, with the
 robot disabled, restart the service (`sudo systemctl restart talos` on Linux,
-`sudo launchctl kickstart -k system/org.talos.robot` on macOS:
-[DEPLOYMENT.md](DEPLOYMENT.md#on-the-main-processor)) and reopen `/drive`.
+`sudo launchctl kickstart -k system/org.talos.robot` on macOS;
+`tools/deploy.sh`) and reopen `/drive`.
 That restarts every node, so go through this checklist again.
 
 To find out why, in the pit: the session's `talos.log` on the main processor
