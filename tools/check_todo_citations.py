@@ -13,8 +13,11 @@ tail, `REQ-` then family and number, or a FEATURES.md ID's) is not a
 citation, nor is one in lowercase, nor one split across two lines.
 
 TODO.md holds an ID only as an open entry of its own: a line
-`- [ ] **<ID> `. An ID that TODO.md mentions only inside another entry's
-text, or as an entry ticked `[x]`, is not held: nothing tracks it.
+`- [ ] **<ID> — <summary>**`. An ID that TODO.md mentions only inside another
+entry's text, or as an entry ticked `[x]`, is not held: nothing tracks it.
+Ticked `[x]`/`[X]` entries (closed items must be removed rather than ticked),
+malformed `- [ ]` entries missing the `— <summary>**`, and duplicate open
+`<ID>` entries in TODO.md are refused.
 
 tools/todo_citations_baseline.txt (BASELINE) lists known citations, one
 `<ID> <path>` per line: every citation of that ID in that file passes. A
@@ -60,6 +63,10 @@ FAMILIES = frozenset("""
 """.split())
 
 ENTRY = re.compile(r"^- \[ \] \*\*([A-Z]+)-(\d+) ")
+TICKED_ENTRY = re.compile(r"^\s*-\s*\[[xX]\]")
+OPEN_CHECKBOX = re.compile(r"^\s*-\s*\[ \]")
+OPEN_ENTRY_ID = re.compile(r"^\s*-\s*\[ \]\s*\*\*([A-Z]+-\d+)\b")
+VALID_ENTRY = re.compile(r"^- \[ \] \*\*([A-Z]+)-(\d+) — (.+?)\*\*")
 BASELINE_LINE = re.compile(r"^([A-Z]+-\d+) (\S.*)$")
 
 
@@ -79,6 +86,40 @@ def held_entries(todo_text):
             if match.group(1) not in FAMILIES:
                 unlisted.append((number, entry))
     return held, unlisted
+
+
+def todo_entry_problems(todo_text):
+    """[(line, message)] for ticked [x]/[X] entries, malformed open entries,
+    and duplicate open IDs in TODO.md."""
+    problems, seen = [], {}
+    for number, line in enumerate(todo_text.splitlines(), 1):
+        if TICKED_ENTRY.match(line):
+            problems.append((
+                number,
+                f"ticked entry left in {TODO}; remove closed items instead of "
+                "ticking [x]",
+            ))
+            continue
+        if OPEN_CHECKBOX.match(line):
+            id_match = OPEN_ENTRY_ID.match(line)
+            if id_match:
+                entry = id_match.group(1)
+                if entry in seen:
+                    problems.append((
+                        number,
+                        f"duplicate open entry {entry} (first at line "
+                        f"{seen[entry]})",
+                    ))
+                else:
+                    seen[entry] = number
+            valid_match = VALID_ENTRY.match(line)
+            if not valid_match or not valid_match.group(3).strip():
+                problems.append((
+                    number,
+                    "malformed open entry; expected '- [ ] **<ID> — "
+                    "<summary>**'",
+                ))
+    return problems
 
 
 def citation_pattern(families):
@@ -166,9 +207,13 @@ def check(files, read, out=sys.stdout, base=None):
     answer for `--base`: BASELINE is then held to the list at the merge
     base (`baseline_growth`). CannotCheck when TODO.md or the baseline
     cannot be read."""
-    if TODO not in files or read(TODO) is None:
+    if TODO not in files:
         raise CannotCheck(f"no {TODO} to hold the citations")
-    held, unlisted = held_entries(read(TODO))
+    todo_text = read(TODO)
+    if todo_text is None:
+        raise CannotCheck(f"no {TODO} to hold the citations")
+    held, unlisted = held_entries(todo_text)
+    entry_problems = todo_entry_problems(todo_text)
     families = FAMILIES | {entry.split("-")[0] for entry in held}
     pattern = citation_pattern(families)
     baseline = {}
@@ -179,6 +224,9 @@ def check(files, read, out=sys.stdout, base=None):
         baseline = parse_baseline(baseline_text)
 
     findings, matched = 0, set()
+    for number, message in entry_problems:
+        findings += 1
+        print(f"{TODO}:{number}: {message}", file=out)
     for number, entry in unlisted:
         findings += 1
         print(f"{TODO}:{number}: entry {entry}'s family is not in "

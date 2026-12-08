@@ -1,12 +1,7 @@
-// Prints the sizes docs/DATA_FLOW.md states, one `name value` line each,
-// taken from the headers that define and assert them, so the numbers come
-// from the compiler rather than from reading C++ text.
-// tools/check_data_flow_sizes.py compares them with the doc's
-// `<!-- size: name -->` markers; //tools:check_data_flow_sizes_test runs both.
-//
-// A name printed here must be marked somewhere in the doc, and a marker must
-// name something printed here: adding a line here without a marker, or a
-// marker without a line, fails the check.
+// Prints wire, shared-memory, log, registry, and telemetry size constants,
+// one `name value` line each, taken from the headers that define and assert
+// them. //tools:data_flow_sizes_test (REQ-DEV-35) enforces the pinned values
+// and budgets directly in C++.
 
 #include <cstddef>
 #include <cstdint>

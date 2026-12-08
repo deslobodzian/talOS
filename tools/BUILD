@@ -1,4 +1,5 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 
 # manifest_sync_test (sync_manifest.bzl) runs the script as its main;
@@ -544,8 +545,8 @@ py_test(
 )
 
 # python3 tools/check_deps_listed.py (CI: the lint job)
-# docs/METHODOLOGY.md §13's "Bazel module" table lists exactly MODULE.bazel's
-# bazel_deps.
+# REQ-DEV-34: every bazel_dep in MODULE.bazel has a # rationale comment
+# directly above it.
 py_test(
     name = "check_deps_listed_test",
     size = "small",
@@ -553,8 +554,37 @@ py_test(
         "check_deps_listed.py",
         "check_deps_listed_test.py",
     ],
+    data = ["//:MODULE.bazel"],
+    env = {"MODULE_BAZEL": "$(rootpath //:MODULE.bazel)"},
     legacy_create_init = False,
     main = "check_deps_listed_test.py",
+)
+
+# python3 tools/check_agent_defs.py (CI: the lint job)
+# .agents/agents/*.md and .claude/agents/*.md keep identical role names,
+# descriptions, and prompt bodies.
+py_test(
+    name = "check_agent_defs_test",
+    size = "small",
+    srcs = [
+        "check_agent_defs.py",
+        "check_agent_defs_test.py",
+    ],
+    legacy_create_init = False,
+    main = "check_agent_defs_test.py",
+)
+
+# python3 tools/check_gcp_cache_ip.py (CI: the lint job)
+# .bazelrc's build:gcp remote cache IP matches scripts/gcp-cicd.env.sh CACHE_IP.
+py_test(
+    name = "check_gcp_cache_ip_test",
+    size = "small",
+    srcs = [
+        "check_gcp_cache_ip.py",
+        "check_gcp_cache_ip_test.py",
+    ],
+    legacy_create_init = False,
+    main = "check_gcp_cache_ip_test.py",
 )
 
 # python3 tools/check_wire_byte_order.py (CI: the lint job)
@@ -620,23 +650,27 @@ cc_binary(
     ],
 )
 
-# RULES.md 9: every `<!-- size: name -->` number in docs/DATA_FLOW.md equals
-# what :data_flow_sizes prints, and every printed size has a marker. Reads
-# docs/DATA_FLOW.md from the source tree beside this file (the root package
-# exports no docs), which is not a Bazel input, so it is never cached
-# (`external`); well under a second.
-py_test(
-    name = "check_data_flow_sizes_test",
+# REQ-DEV-35: direct C++ assertions on every wire frame, headroom, config,
+# DriverStation, RTMS slot/ring, live registry, dispatch log, and telemetry
+# page/burst size and budget constant from the defining headers.
+cc_test(
+    name = "data_flow_sizes_test",
     size = "small",
-    srcs = [
-        "check_data_flow_sizes.py",
-        "check_data_flow_sizes_test.py",
+    srcs = ["data_flow_sizes_test.cc"],
+    deps = [
+        "//talOS/bridge:messages",
+        "//talOS/driver_station",
+        "//talOS/events:events_log",
+        "//talOS/hardware",
+        "//talOS/hardware:sim_messages",
+        "//talOS/hardware:sim_rings",
+        "//talOS/introspection:registry",
+        "//talOS/msgs:geometry",
+        "//talOS/protocol",
+        "//talOS/rtms",
+        "//talOS/telemetry:wire",
+        "@googletest//:gtest_main",
     ],
-    data = [":data_flow_sizes"],
-    env = {"DATA_FLOW_SIZES": "$(rootpath :data_flow_sizes)"},
-    legacy_create_init = False,
-    main = "check_data_flow_sizes_test.py",
-    tags = ["external"],
 )
 
 # python3 tools/check_commissioning.py --base <rev> (CI: the lint job)
@@ -758,8 +792,10 @@ py_test(
     srcs = ["source_lints_test.py"],
     data = [
         "bazel_query.py",
+        "check_agent_defs.py",
         "check_commissioning.py",
         "check_deps_listed.py",
+        "check_gcp_cache_ip.py",
         "check_layers.py",
         "check_links.py",
         "check_node_matrix.py",

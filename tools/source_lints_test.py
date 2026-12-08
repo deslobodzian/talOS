@@ -24,16 +24,17 @@ from python.runfiles import runfiles
 from tools import sharded_test_loader
 
 STEPS = ("test-time", "testing-rules", "links", "todo-citations", "trace",
-         "node-matrix", "deps", "layers-src", "wire-byte-order",
-         "year-agnostic", "commissioning")
+         "node-matrix", "deps", "agent-defs", "gcp-cache-ip", "layers-src",
+         "wire-byte-order", "year-agnostic", "commissioning")
 
 def passing(skip=None):
     """{step: status} of a run in which every step but `skip` passed."""
     return {s: "ok" for s in STEPS if s != skip}
 
 # The script and the lints it runs, with the modules they import.
-TOOLS = ("source_lints.sh", "bazel_query.py", "check_commissioning.py",
-         "check_deps_listed.py", "check_layers.py", "check_links.py",
+TOOLS = ("source_lints.sh", "bazel_query.py", "check_agent_defs.py",
+         "check_commissioning.py", "check_deps_listed.py",
+         "check_gcp_cache_ip.py", "check_layers.py", "check_links.py",
          "check_node_matrix.py", "check_testing_rules.py",
          "check_todo_citations.py", "check_wire_byte_order.py",
          "check_year_agnostic.py", "lint_test_time.py", "trace.py")
@@ -55,6 +56,8 @@ CLEAN = {
         '#include "talOS/ipc/publisher.h"\n'
         '#include "talOS/ipc/subscriber.h"\n',
     "MODULE.bazel": 'module(name = "fixture")\n',
+    ".bazelrc": "build:gcp --remote_cache=grpc://10.10.0.10:9092\n",
+    "scripts/gcp-cicd.env.sh": ': "${CACHE_IP:=10.10.0.10}"\n',
     "TODO.md": "# Backlog\n\n- [ ] **TOOLS" + "-1 — A gap.**\n",
     "README.md": "# Fixture\n\n[methodology](docs/METHODOLOGY.md)\n",
     "docs/METHODOLOGY.md":
@@ -80,6 +83,15 @@ VIOLATIONS = {
                     "bench/gone_test.cc 1\n"},
     "deps": {"MODULE.bazel": 'module(name = "fixture")\n'
                              'bazel_dep(name = "unlisted", version = "1")\n'},
+    "agent-defs": {
+        ".agents/agents/scout.md":
+            "---\nname: scout\ndescription: Read-only\nmodel: flash\n---\n\nBody A.\n",
+        ".claude/agents/scout.md":
+            "---\nname: scout\ndescription: Read-only\nmodel: sonnet\n---\n\nBody B.\n",
+    },
+    "gcp-cache-ip": {
+        ".bazelrc": "build:gcp --remote_cache=grpc://10.10.0.99:9092\n",
+    },
     "layers-src": {"bench/main_processor/arm/arm.cc":
                    '#include "talOS/rtms/ring.h"\n'},
     # Not under talOS/: any file there makes layers-src walk talOS's BUILD
@@ -247,6 +259,12 @@ class SourceLintsTest(unittest.TestCase):
 
     def test_failing_deps(self):
         self._assert_failing_step("deps")
+
+    def test_failing_agent_defs(self):
+        self._assert_failing_step("agent-defs")
+
+    def test_failing_gcp_cache_ip(self):
+        self._assert_failing_step("gcp-cache-ip")
 
     def test_failing_layers_src(self):
         self._assert_failing_step("layers-src")

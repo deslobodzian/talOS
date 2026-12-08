@@ -920,5 +920,99 @@ teleop = ["teleop"]
   EXPECT_EQ(armed_err, armed.end());
 }
 
+// METHODOLOGY §6 for parameters: LintParameterUnits skips framework subsystem
+// sections (motors, sensors, etc.) and recursively walks nested user parameter
+// tables, warning with dotted paths on numeric leaves (or non-empty numeric
+// arrays) without a unit suffix while accepting unit-suffixed leaves.
+TEST(DescribeGraphUnitTest, LintParameterUnitsWalksNestedUserTables) {
+  const auto cfg = config::ParseRobotConfigString(R"(
+[robot]
+period_us = 10000
+command_timeout_us = 100000
+
+[subsystems.arm]
+node = "//example/arm:node"
+[subsystems.arm.pid]
+gain = 1.5
+kp_per_rad = 4.0
+gains = [0.1, 0.2]
+offsets_m = [0.0, 0.5]
+mode = "trap"
+enabled = true
+empty_arr = []
+[subsystems.arm.control.nested]
+damping = 0.25
+[subsystems.arm.limits]
+max_speed_mps = 2.0
+[subsystems.arm.motors.shoulder]
+type = "TalonFX"
+bus = "rio"
+can_id = 1
+max_voltage = 12.0
+slot0 = { p = 0.1, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+[subsystems.arm.sensors.encoder]
+type = "CANcoder"
+bus = "rio"
+can_id = 2
+[subsystems.arm.digital_inputs.limit]
+dio = 1
+[subsystems.arm.pwm_outputs.servo]
+channel = 1
+
+[subsystems.wrist]
+node = "//example/wrist:node"
+[subsystems.wrist.pid]
+kp_per_rad = 2.0
+[subsystems.wrist.limits]
+max_speed_mps = 1.5
+[subsystems.wrist.motors.wrist]
+type = "TalonFX"
+bus = "rio"
+can_id = 3
+max_voltage = 12.0
+slot0 = { p = 0.2, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
+)");
+  const auto findings = LintParameterUnits(cfg);
+  ASSERT_EQ(findings.size(), 1u);
+  EXPECT_EQ(findings[0].severity, naming::Severity::WARNING);
+  EXPECT_EQ(findings[0].subject, "arm");
+  EXPECT_NE(findings[0].message.find("control.nested.damping"),
+            std::string::npos)
+      << findings[0].message;
+  EXPECT_NE(findings[0].message.find("pid.gain"), std::string::npos)
+      << findings[0].message;
+  EXPECT_NE(findings[0].message.find("pid.gains"), std::string::npos)
+      << findings[0].message;
+  EXPECT_EQ(findings[0].message.find("kp_per_rad"), std::string::npos)
+      << findings[0].message;
+  EXPECT_EQ(findings[0].message.find("max_speed_mps"), std::string::npos)
+      << findings[0].message;
+  EXPECT_EQ(findings[0].message.find("offsets_m"), std::string::npos)
+      << findings[0].message;
+  EXPECT_EQ(findings[0].message.find("max_voltage"), std::string::npos)
+      << findings[0].message;
+  EXPECT_EQ(findings[0].message.find("slot0"), std::string::npos)
+      << findings[0].message;
+  EXPECT_EQ(findings[0].message.find("dio"), std::string::npos)
+      << findings[0].message;
+  EXPECT_EQ(findings[0].message.find("channel"), std::string::npos)
+      << findings[0].message;
+
+  // Framework sub-tables without unit-suffixed keys (e.g. motors, sensors)
+  // are skipped even when they hold arbitrary unitless numeric keys.
+  config::RobotConfig raw;
+  raw.toml_data = toml::parse(R"(
+[subsystems.s.motors.m]
+can_id = 1
+wobble = 2
+[subsystems.s.sensors.enc]
+can_id = 2
+raw_ticks = 42
+[subsystems.s.pid]
+kp_per_rad = 1.0
+)");
+  EXPECT_TRUE(LintParameterUnits(raw).empty());
+}
+
 }  // namespace
 }  // namespace talos::launcher

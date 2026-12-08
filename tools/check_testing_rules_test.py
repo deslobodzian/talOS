@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -1282,6 +1283,153 @@ class SanitizerReasonTest(unittest.TestCase):
             ["pkg/BUILD"], lambda _: 'tags = ["no_tsan"\n')
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("cannot parse BUILD file", problems[0])
+
+
+class TautologyTest(unittest.TestCase):
+    """docs/TESTING.md §4: literal tautologies in test assertions cannot fail."""
+
+    def test_cpp_literal_tautologies_are_refused(self):
+        cases = {
+            "expect_true": ("pkg/a_test.cc", "TEST(A, B) {\n  EXPECT_TRUE(true);\n}\n", 2),
+            "assert_true_multiline": (
+                "pkg/b_test.cc",
+                "TEST(A, B) {\n  ASSERT_TRUE(\n      true);\n}\n",
+                2,
+            ),
+            "expect_false": ("pkg/c_test.cc", "TEST(A, B) {\n  EXPECT_FALSE(false) << \"x\";\n}\n", 2),
+            "assert_false": ("pkg/d_test.cc", "TEST(A, B) {\n  ASSERT_FALSE(false);\n}\n", 2),
+            "expect_eq_int": ("pkg/e_test.cc", "TEST(A, B) {\n  EXPECT_EQ(0, 0);\n}\n", 2),
+            "assert_eq_int": ("pkg/f_test.cc", "TEST(A, B) {\n  ASSERT_EQ(1, 1);\n}\n", 2),
+            "expect_eq_bool": ("pkg/g_test.cc", "TEST(A, B) {\n  EXPECT_EQ(true, true);\n}\n", 2),
+            "expect_eq_neg_hex_sep": (
+                "pkg/h_test.cc",
+                "TEST(A, B) {\n  EXPECT_EQ(-1, -1);\n  ASSERT_EQ(0x10u, 0x10u);\n  EXPECT_EQ(1'000, 1'000);\n}\n",
+                2,
+            ),
+            "header_testdata": ("pkg/testdata/helper.h", "inline void H() { EXPECT_EQ(42, 42); }\n", 1),
+        }
+        for name, (path, text, line) in cases.items():
+            with self.subTest(name=name):
+                problems = checker.check_tautologies([path], lambda _, t=text: t, set())
+                expected_count = 3 if name == "expect_eq_neg_hex_sep" else 1
+                self.assertEqual(len(problems), expected_count, problems)
+                self.assertTrue(
+                    problems[0].startswith(f"{path}:{line}: "),
+                    problems,
+                )
+
+    def test_cpp_build_declared_helper_is_scanned_and_comments_ignored(self):
+        files = {
+            "pkg/BUILD": 'cc_test(name = "u_test", srcs = ["u_test.cc", "helpers.cc"])\n',
+            "pkg/u_test.cc": (
+                "// EXPECT_TRUE(true)\n"
+                "/* ASSERT_EQ(1, 1) */\n"
+                'const char* kCode = "EXPECT_FALSE(false)";\n'
+                'const char* kRaw = R"(ASSERT_TRUE(true))";\n'
+                "TEST(U, Ok) {\n"
+                "  bool ok = true;\n"
+                "  bool true_flag = false;\n"
+                "  EXPECT_TRUE(ok);\n"
+                "  EXPECT_TRUE(true_flag);\n"
+                "  EXPECT_TRUE(true && ok);\n"
+                "  EXPECT_EQ(1, 1 + 0);\n"
+                "  EXPECT_EQ(1, 2);\n"
+                "  MY_EXPECT_TRUE(true);\n"
+                "}\n"
+            ),
+            "pkg/helpers.cc": "void Helper() {\n  ASSERT_EQ(7, 7);\n}\n",
+            "pkg/lib.cc": "void LibraryHelper() {\n  EXPECT_TRUE(true);\n}\n",
+        }
+        problems = checker.check_tautologies(sorted(files), files.__getitem__)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith("pkg/helpers.cc:2: "), problems)
+
+    def test_python_literal_tautologies_are_refused(self):
+        cases = {
+            "assert_true": ("pkg/a_test.py", "def test_a():\n    assert True\n", 2),
+            "assert_true_msg": ("pkg/b_test.py", "def test_a():\n    assert True, 'msg'\n", 2),
+            "self_assert_true": ("pkg/c_test.py", "class T:\n    def test_a(self):\n        self.assertTrue(True, msg='x')\n", 3),
+            "self_assert_false": ("pkg/d_test.py", "class T:\n    def test_a(self):\n        self.assertFalse(False)\n", 3),
+            "eq_int": ("pkg/e_test.py", "class T:\n    def test_a(self):\n        self.assertEqual(0, 0)\n", 3),
+            "eq_bool": ("pkg/f_test.py", "class T:\n    def test_a(self):\n        self.assertEqual(True, True)\n", 3),
+            "eq_str": ("pkg/g_test.py", "class T:\n    def test_a(self):\n        self.assertEqual('abc', 'abc')\n", 3),
+            "eq_none": ("pkg/h_test.py", "class T:\n    def test_a(self):\n        self.assertEqual(None, None)\n", 3),
+            "eq_kwargs": ("pkg/i_test.py", "class T:\n    def test_a(self):\n        self.assertEqual(first=1, second=1)\n", 3),
+        }
+        for name, (path, text, line) in cases.items():
+            with self.subTest(name=name):
+                problems = checker.check_tautologies([path], lambda _, t=text: t, set())
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith(f"{path}:{line}: "), problems)
+
+    def test_python_non_tautologies_and_type_distinction_pass(self):
+        files = {
+            "pkg/ok_test.py": (
+                '"""assert True\nself.assertTrue(True)"""\n'
+                "# self.assertEqual(1, 1)\n"
+                "CODE = 'self.assertFalse(False)'\n"
+                "class T:\n"
+                "    def test_ok(self, x, *args):\n"
+                "        assert False, 'reachable'\n"
+                "        self.assertTrue(x)\n"
+                "        self.assertFalse(x)\n"
+                "        self.assertEqual(True, 1)\n"
+                "        self.assertEqual(False, 0)\n"
+                "        self.assertEqual(1, 1.0)\n"
+                "        self.assertEqual(1, 2)\n"
+                "        self.assertEqual('a', 'b')\n"
+                "        self.assertEqual(None, x)\n"
+                "        self.assertEqual(*args)\n"
+            ),
+            "pkg/tool.py": "assert True\n",
+        }
+        problems = checker.check_tautologies(sorted(files), files.__getitem__, set())
+        self.assertEqual(problems, [])
+
+    def test_main_runs_tautology_check_and_reports_in_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(
+                GIT_CONFIG_GLOBAL=os.devnull,
+                GIT_CONFIG_NOSYSTEM="1",
+                GIT_AUTHOR_NAME="t",
+                GIT_AUTHOR_EMAIL="t@example.com",
+                GIT_COMMITTER_NAME="t",
+                GIT_COMMITTER_EMAIL="t@example.com",
+            )
+            script = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "check_testing_rules.py",
+            )
+            subprocess.run(["git", "init", "-q", "--template="], cwd=tmp, env=env, check=True)
+            os.makedirs(os.path.join(tmp, "talOS", "build"), exist_ok=True)
+            with open(os.path.join(tmp, "talOS", "build", "sim_check.py"), "w", encoding="utf-8") as f:
+                f.write(VALID_SIM_CHECK)
+            with open(os.path.join(tmp, "sample_test.py"), "w", encoding="utf-8") as f:
+                f.write("class T:\n    def test_ok(self):\n        self.assertEqual(1, 2)\n")
+            subprocess.run(["git", "add", "."], cwd=tmp, env=env, check=True)
+
+            ok = subprocess.run(
+                [sys.executable, script],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertIn("tautology", ok.stdout.lower(), ok.stdout)
+
+            with open(os.path.join(tmp, "sample_test.py"), "w", encoding="utf-8") as f:
+                f.write("class T:\n    def test_bad(self):\n        self.assertTrue(True)\n")
+            bad = subprocess.run(
+                [sys.executable, script],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+            self.assertIn("sample_test.py:3:", bad.stdout)
 
 
 if __name__ == "__main__":

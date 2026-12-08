@@ -276,7 +276,9 @@ class Motor {
   // motor's ForwardHardLimit (ReverseHardLimit) fault bit. Unlike the numeric
   // getters it is false unless connected(), since a stale or invalid sample
   // says nothing about the switch. While connected, the RoboRIO reports it
-  // only from a FaultField signal under 50 ms old (it clears the bit once
+  // only from a FaultField signal within DiagnosticMaxAgeUs(status_hz) (50 ms
+  // at status_hz >= 50 Hz, scaling to 2.5 periods of min(status_hz, 50) Hz for
+  // slower valid rates; see talOS/hardware/feedback.h; it clears the bit once
   // that signal is staler). A normally closed switch whose wire is cut reads
   // asserted.
   bool forward_limit() const;

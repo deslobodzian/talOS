@@ -1,6 +1,7 @@
-"""Static lint for docs/TESTING.md §6.4 (no port from a process id), §6.7
-(perf host qualification), §8.2 (e2e/soak failure artifact preservation)
-and §8.5 (a sanitizer opt-out gives its reason).
+"""Static lint for docs/TESTING.md §4 (no literal tautologies in test
+assertions), §6.4 (no port from a process id), §6.7 (perf host
+qualification), §8.2 (e2e/soak failure artifact preservation) and §8.5 (a
+sanitizer opt-out gives its reason).
 
     python3 tools/check_testing_rules.py   # from the root
 
@@ -2520,6 +2521,107 @@ def check_sanitizer_reasons(files, read):
     return problems, seen
 
 
+_CPP_TAUTOLOGY_RE = re.compile(
+    r"\b(?:EXPECT|ASSERT)_TRUE\s*\(\s*true\s*\)"
+    r"|\b(?:EXPECT|ASSERT)_FALSE\s*\(\s*false\s*\)"
+    r"|\b(?:EXPECT|ASSERT)_EQ\s*\(\s*"
+    r"(?P<lit>true|false|[-+]?(?:0[xX][0-9a-fA-F](?:'?[0-9a-fA-F])*|"
+    r"0[bB][01](?:'?[01])*|[0-9](?:'?[0-9])*)[uUlLzZ]*)"
+    r"\s*,\s*(?P=lit)\s*\)"
+)
+
+
+def _cpp_tautologies(text):
+    """Returns sorted (lineno, matched_text) for C/C++ literal tautologies."""
+    stripped = strip_cpp(text, strip_strings=True)
+    hits = []
+    for match in _CPP_TAUTOLOGY_RE.finditer(stripped):
+        lineno = stripped.count("\n", 0, match.start()) + 1
+        collapsed = " ".join(match.group(0).split())
+        hits.append((lineno, collapsed))
+    return hits
+
+
+def _py_call_arg(node, index, kw_name):
+    if index < len(node.args):
+        return node.args[index]
+    for kw in node.keywords:
+        if kw.arg == kw_name:
+            return kw.value
+    return None
+
+
+def _py_tautologies(tree):
+    """Returns sorted (lineno, description) for Python literal tautologies."""
+    hits = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            if isinstance(node.test, ast.Constant) and node.test.value is True:
+                hits.append((node.lineno, "assert True"))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if not (isinstance(node.func.value, ast.Name) and
+                    node.func.value.id == "self"):
+                continue
+            if (any(isinstance(a, ast.Starred) for a in node.args) or
+                    any(k.arg is None for k in node.keywords)):
+                continue
+            attr = node.func.attr
+            if attr == "assertTrue":
+                arg = _py_call_arg(node, 0, "expr")
+                if isinstance(arg, ast.Constant) and arg.value is True:
+                    hits.append((node.lineno, "self.assertTrue(True)"))
+            elif attr == "assertFalse":
+                arg = _py_call_arg(node, 0, "expr")
+                if isinstance(arg, ast.Constant) and arg.value is False:
+                    hits.append((node.lineno, "self.assertFalse(False)"))
+            elif attr == "assertEqual":
+                a = _py_call_arg(node, 0, "first")
+                b = _py_call_arg(node, 1, "second")
+                if (isinstance(a, ast.Constant) and
+                        isinstance(b, ast.Constant) and
+                        type(a.value) is type(b.value) and
+                        a.value == b.value):
+                    hits.append((
+                        node.lineno,
+                        f"self.assertEqual({a.value!r}, {b.value!r})",
+                    ))
+    return sorted(set(hits))
+
+
+def check_tautologies(files, read, test_build_files=None):
+    """docs/TESTING.md §4: refuses literal tautologies across test sources
+    (C/C++ EXPECT_/ASSERT_TRUE(true), _FALSE(false), and _EQ(X, X) with
+    identical integer or boolean literals; Python assert True,
+    self.assertTrue(True), self.assertFalse(False), and self.assertEqual(lit,
+    lit) with identical ast.Constant literals). Returns list of problems."""
+    problems = []
+    if test_build_files is None:
+        test_build_files = _test_build_files(files, read)
+    for path in sorted(files):
+        if not _is_test_source(path, test_build_files):
+            continue
+        try:
+            text = read(path)
+        except (OSError, UnicodeDecodeError):
+            continue  # check_pid_ports reports it
+        if path.endswith(".py"):
+            try:
+                tree = ast.parse(text, filename=path)
+            except (SyntaxError, ValueError):
+                continue  # check_pid_ports reports it
+            hits = _py_tautologies(tree)
+        elif path.endswith(_C_PREPROCESSED_SUFFIXES):
+            hits = _cpp_tautologies(text)
+        else:
+            continue
+        for lineno, expr in hits:
+            problems.append(
+                f"{path}:{lineno}: tautological assertion `{expr}` cannot fail "
+                "(docs/TESTING.md §4)"
+            )
+    return problems
+
+
 def check(files, read):
     """Returns (problems, stats) across the workspace's tracked files."""
     files_set = set(files)
@@ -2579,6 +2681,8 @@ def main(argv=None):
     problems += pid_port_problems
     problems += check_pid_names(
         files, read, test_build_files=test_build_files)
+    problems += check_tautologies(
+        files, read, test_build_files=test_build_files)
     sanitizer_problems, opt_outs = check_sanitizer_reasons(files, read)
     problems += sanitizer_problems
     for problem in problems:
@@ -2588,8 +2692,8 @@ def main(argv=None):
     print(
         f"testing-rules: {stats['perf']} perf target(s) host-qualified, "
         f"{stats['e2e']} e2e/soak target(s) preserve failure artifacts, "
-        f"{test_sources} test source(s) hold no pid arithmetic or "
-        f"pid-derived shared name of the shapes it reads, "
+        f"{test_sources} test source(s) hold no pid arithmetic, "
+        f"pid-derived shared name or literal tautology of the shapes it reads, "
         f"{opt_outs} sanitizer opt-out(s) give their reason"
     )
     return 0

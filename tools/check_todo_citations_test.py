@@ -45,10 +45,13 @@ class CheckTodoCitationsTest(unittest.TestCase):
                 if name == "ticked entry":
                     todo += f"- [x] **{DEAD} — Done.**\n"
                 found, out = check({"TODO.md": todo, path: text})
-                self.assertEqual(found, 1, out)
+                expected = 2 if name == "ticked entry" else 1
+                self.assertEqual(found, expected, out)
                 cited = RETIRED if name == "retired family" else DEAD
                 self.assertIn(f"{path}:2: cites {cited}, which TODO.md does "
                               f"not hold", out)
+                if name == "ticked entry":
+                    self.assertIn("TODO.md:4:", out)
 
     # REQ-DEV-50: what is not a citation of a missing entry passes.
     def test_held_ids_and_non_citations_pass(self):
@@ -304,6 +307,41 @@ class CheckTodoCitationsTest(unittest.TestCase):
                 with self.subTest(bad=bad):
                     code, out = run(*bad)
                     self.assertEqual(code, 2, out)
+
+
+    # REQ-DEV-50: closed entries must be removed rather than ticked [x]/[X],
+    # open entries carry `<ID> — <summary>` inside bold, and IDs appear once.
+    def test_ticked_malformed_and_duplicate_todo_entries_fail(self):
+        other = "RT" + "-2"
+        cases = (
+            ("ticked lowercase", f"# Backlog\n\n- [x] **{HELD} — Done.**\n", 3, "ticked"),
+            ("ticked uppercase", f"# Backlog\n\n- [X] **{HELD} — Done.**\n", 3, "ticked"),
+            ("ticked bare item", "# Backlog\n\n- [x] Done without ID.\n", 3, "ticked"),
+            ("malformed colon", f"# Backlog\n\n- [ ] **{HELD}: Colon.**\n", 3, "malformed"),
+            ("malformed hyphen", f"# Backlog\n\n- [ ] **{HELD} - Hyphen.**\n", 3, "malformed"),
+            ("malformed empty summary", f"# Backlog\n\n- [ ] **{HELD} — **\n", 3, "malformed"),
+            ("malformed unclosed bold", f"# Backlog\n\n- [ ] **{HELD} — Open\n", 3, "malformed"),
+            ("malformed bold split", f"# Backlog\n\n- [ ] **{HELD}** — Outside.\n", 3, "malformed"),
+            (
+                "duplicate open ID",
+                f"# Backlog\n\n- [ ] **{HELD} — First.**\n- [ ] **{HELD} — Second.**\n",
+                4,
+                HELD,
+            ),
+            (
+                "duplicate open ID with second entry",
+                f"# Backlog\n\n- [ ] **{HELD} — First.**\n- [ ] **{other} — Ok.**\n"
+                f"- [ ] **{HELD} — Third.**\n",
+                5,
+                HELD,
+            ),
+        )
+        for name, todo_text, line, needle in cases:
+            with self.subTest(name=name):
+                found, out = check({"TODO.md": todo_text})
+                self.assertEqual(found, 1, out)
+                self.assertIn(f"TODO.md:{line}:", out)
+                self.assertIn(needle, out)
 
 
 if __name__ == "__main__":

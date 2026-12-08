@@ -193,13 +193,18 @@ def _load_contract_bzl():
     return env, recorded
 
 
-def _lint_fbs(fbs_text):
+def _lint_fbs(fbs_text, extra_files=None):
     """Compiles an inline lint_test/case.fbs schema and runs descriptor_gen lint."""
     with tempfile.TemporaryDirectory() as tmp:
         pkg_dir = os.path.join(tmp, "lint_test")
         out_dir = os.path.join(tmp, "out")
         os.makedirs(pkg_dir)
         os.makedirs(out_dir)
+        for rel, content in (extra_files or {}).items():
+            extra_path = os.path.join(pkg_dir, rel)
+            os.makedirs(os.path.dirname(extra_path), exist_ok=True)
+            with open(extra_path, "w", encoding="utf-8") as f:
+                f.write(content)
         fbs_path = os.path.join(pkg_dir, "case.fbs")
         with open(fbs_path, "w", encoding="utf-8") as f:
             f.write(fbs_text)
@@ -355,6 +360,108 @@ class FieldNameLintTest(unittest.TestCase):
         self.assertIn("one-letter word before its unit suffix", result.stderr)
         self.assertNotIn("end every numeric field with a unit suffix",
                          result.stderr)
+
+    # REQ-CONTRACT-08
+    def test_pascal_case_struct_and_enum_names_pass(self):
+        result = _lint_fbs("""
+            namespace lint_test;
+            enum ControlMode : ubyte { NEUTRAL, VOLTAGE, VELOCITY }
+            struct Pose2d {
+              x_m:double;
+              y_m:double;
+            }
+            struct MotorTarget {
+              mode:ControlMode;
+              pose:Pose2d;
+              velocity_rps:double;
+            }
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+
+    # REQ-CONTRACT-08
+    def test_non_pascal_case_struct_and_enum_names_fail(self):
+        result = _lint_fbs(
+            """
+            include "lint_test/included_enum.fbs";
+            namespace lint_test;
+            enum bad_enum : ubyte { OFF, ON }
+            enum Bad_Enum : ubyte { A, B }
+            enum ControlMode : ubyte { NEUTRAL, VOLTAGE }
+            struct bad_name {
+              x_m:double;
+            }
+            struct Bad_Struct {
+              x_m:double;
+            }
+            struct Pose2d {
+              x_m:double;
+              mode:bad_enum;
+              ext:IncludedBadEnum;
+              ext_bad:included_bad_enum;
+            }
+            struct MotorTarget {
+              mode:ControlMode;
+              pose:Pose2d;
+            }
+            """,
+            extra_files={
+                "included_enum.fbs": """
+                    namespace lint_test;
+                    enum IncludedBadEnum : ubyte { X }
+                    enum included_bad_enum : ubyte { Y }
+                """,
+            },
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(
+            "talos_messages: //lint_test/case.fbs: lint_test.bad_name must be "
+            "PascalCase (talOS/NAMING.md)\n",
+            result.stderr,
+        )
+        self.assertIn(
+            "talos_messages: //lint_test/case.fbs: lint_test.Bad_Struct must "
+            "be PascalCase (talOS/NAMING.md)\n",
+            result.stderr,
+        )
+        self.assertIn(
+            "talos_messages: //lint_test/case.fbs: lint_test.bad_enum must be "
+            "PascalCase (talOS/NAMING.md)\n",
+            result.stderr,
+        )
+        self.assertIn(
+            "talos_messages: //lint_test/case.fbs: lint_test.Bad_Enum must be "
+            "PascalCase (talOS/NAMING.md)\n",
+            result.stderr,
+        )
+        self.assertNotIn("ControlMode", result.stderr)
+        self.assertNotIn("Pose2d", result.stderr)
+        self.assertNotIn("MotorTarget", result.stderr)
+        self.assertNotIn("included_bad_enum", result.stderr)
+
+    # REQ-CONTRACT-08
+    def test_unqualified_struct_and_enum_names(self):
+        good = _lint_fbs("""
+            enum ControlMode : ubyte { OFF, ON }
+            struct Pose2d { x_m:double; mode:ControlMode; }
+        """)
+        self.assertEqual(good.returncode, 0, good.stderr)
+
+        bad = _lint_fbs("""
+            enum bad_enum : ubyte { OFF, ON }
+            struct bad_name { x_m:double; mode:bad_enum; }
+        """)
+        self.assertEqual(bad.returncode, 1, bad.stderr)
+        self.assertIn(
+            "talos_messages: //lint_test/case.fbs: bad_name must be "
+            "PascalCase (talOS/NAMING.md)\n",
+            bad.stderr,
+        )
+        self.assertIn(
+            "talos_messages: //lint_test/case.fbs: bad_enum must be "
+            "PascalCase (talOS/NAMING.md)\n",
+            bad.stderr,
+        )
 
 
 class TalosMessagesMacroContractTest(unittest.TestCase):

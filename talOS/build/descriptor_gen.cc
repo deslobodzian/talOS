@@ -1,10 +1,11 @@
 // talos_messages' schema step: reads one schema's .bfbs and
 //
 //   descriptor_gen lint <bfbs> <file>
-//       fails when a field of a struct declared in <file> violates the
-//       field-naming rules (lower snake_case, no _<digit> segment, no
-//       interior one-letter segment before a unit suffix) or when a numeric
-//       field has no unit suffix (talOS/schema/unit_suffix.h,
+//       fails when a struct or enum declared in <file> is not PascalCase
+//       (talOS/NAMING.md), when a field of a struct declared in <file>
+//       violates the field-naming rules (lower snake_case, no _<digit>
+//       segment, no interior one-letter segment before a unit suffix), or when
+//       a numeric field has no unit suffix (talOS/schema/unit_suffix.h,
 //       docs/METHODOLOGY.md §6);
 //   descriptor_gen cc <bfbs> <file> <out.h> <label>
 //       writes talos::Descriptor<M> for each struct declared in <file>,
@@ -98,6 +99,21 @@ bool is_scalar_number(reflection::BaseType base) {
          base <= reflection::BaseType::Double;
 }
 
+bool is_pascal_case(std::string_view full_name) {
+  const std::size_t dot = full_name.rfind('.');
+  const std::string_view name =
+      dot == std::string_view::npos ? full_name : full_name.substr(dot + 1);
+  if (name.empty()) return false;
+  if (name.front() < 'A' || name.front() > 'Z') return false;
+  for (char c : name) {
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+          (c >= '0' && c <= '9'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool is_lower_snake_case(std::string_view name) {
   if (name.empty()) return false;
   if (name.front() < 'a' || name.front() > 'z') return false;
@@ -153,6 +169,13 @@ int lint(const Input& in, std::string_view file) {
                    static_cast<int>(file.size()), file.data());
       return 1;
     }
+    if (!is_pascal_case(object->name()->string_view())) {
+      ++violations;
+      std::fprintf(
+          stderr,
+          "talos_messages: %.*s: %s must be PascalCase (talOS/NAMING.md)\n",
+          static_cast<int>(file.size()), file.data(), object->name()->c_str());
+    }
     for (const reflection::Field* field : *object->fields()) {
       if (field == nullptr || field->name() == nullptr ||
           field->type() == nullptr) {
@@ -206,6 +229,28 @@ int lint(const Input& in, std::string_view file) {
           stderr, "talos_messages: %.*s: %s.%s (%s) has no unit suffix\n",
           static_cast<int>(file.size()), file.data(), object->name()->c_str(),
           field->name()->c_str(), reflection::EnumNameBaseType(base));
+    }
+  }
+  if (in.schema != nullptr && in.schema->enums() != nullptr) {
+    for (const reflection::Enum* enum_def : *in.schema->enums()) {
+      if (enum_def == nullptr || enum_def->name() == nullptr) {
+        std::fprintf(stderr,
+                     "descriptor_gen: %.*s: malformed enum reflection entry\n",
+                     static_cast<int>(file.size()), file.data());
+        return 1;
+      }
+      if (enum_def->declaration_file() == nullptr ||
+          enum_def->declaration_file()->string_view() != file) {
+        continue;
+      }
+      if (!is_pascal_case(enum_def->name()->string_view())) {
+        ++violations;
+        std::fprintf(
+            stderr,
+            "talos_messages: %.*s: %s must be PascalCase (talOS/NAMING.md)\n",
+            static_cast<int>(file.size()), file.data(),
+            enum_def->name()->c_str());
+      }
     }
   }
   if (violations == 0) return 0;

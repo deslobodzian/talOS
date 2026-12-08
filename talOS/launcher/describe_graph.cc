@@ -78,6 +78,36 @@ void ParameterKeys(const toml::node& value, const std::string& path,
   out.push_back({path, ParameterKey::Kind::kValue});
 }
 
+bool IsNumericParam(const toml::node& value) {
+  const auto number = [](const toml::node& node) {
+    return node.is_integer() || node.is_floating_point();
+  };
+  if (number(value)) return true;
+  const toml::array* array = value.as_array();
+  return array != nullptr && !array->empty() &&
+         std::all_of(array->begin(), array->end(), number);
+}
+
+void CollectUnitlessNumericParams(const toml::table& table,
+                                  const std::string& prefix,
+                                  std::string& unitless) {
+  for (const auto& [key, value] : table) {
+    if (prefix.empty() && config::IsFrameworkSubsystemKey(key.str())) {
+      continue;
+    }
+    const std::string path = prefix.empty()
+                                 ? std::string{key.str()}
+                                 : prefix + "." + std::string{key.str()};
+    if (const toml::table* nested = value.as_table()) {
+      CollectUnitlessNumericParams(*nested, path, unitless);
+      continue;
+    }
+    if (!IsNumericParam(value) || schema::has_unit_suffix(key.str())) continue;
+    if (!unitless.empty()) unitless += ", ";
+    unitless += path;
+  }
+}
+
 // Levenshtein distance, for the nearest declared key a finding suggests.
 std::size_t EditDistance(std::string_view a, std::string_view b) {
   std::vector<std::size_t> row(b.size() + 1);
@@ -376,24 +406,11 @@ std::vector<naming::Diagnostic> LintParameterUnits(
   const toml::table* subsystems =
       robot_config.toml_data["subsystems"].as_table();
   if (subsystems == nullptr) return findings;
-  const auto number = [](const toml::node& value) {
-    return value.is_integer() || value.is_floating_point();
-  };
-  const auto numeric = [&number](const toml::node& value) {
-    if (number(value)) return true;
-    const toml::array* array = value.as_array();
-    return array != nullptr && !array->empty() &&
-           std::all_of(array->begin(), array->end(), number);
-  };
   for (const auto& [subsystem, table] : *subsystems) {
     const toml::table* params = table.as_table();
     if (params == nullptr) continue;
     std::string unitless;
-    for (const auto& [key, value] : *params) {
-      if (!numeric(value) || schema::has_unit_suffix(key.str())) continue;
-      unitless += unitless.empty() ? "" : ", ";
-      unitless += key.str();
-    }
+    CollectUnitlessNumericParams(*params, "", unitless);
     if (unitless.empty()) continue;
     findings.push_back(
         {naming::Severity::WARNING, std::string{subsystem.str()},

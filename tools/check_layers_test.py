@@ -2686,6 +2686,159 @@ class CheckNodeSourcesTest(unittest.TestCase):
         failures, out = run_sources(ok_xml)
         self.assertEqual(failures, 0, out)
 
+    # REQ-SAFE-42, REQ-SAFE-41 (RULES.md 1 & RULES.md 8)
+    def test_is_test_or_fixture_path(self):
+        for path in (
+                "bench/arm/node_test.cc",
+                "bench/arm/node_test.h",
+                "bench/arm/node_test.py",
+                "bench/arm/test_arm.py",
+                "test_arm.py",
+                "bench/arm/arm_test_support.cc",
+                "bench/arm/arm_test_support.h",
+                "bench/main_processor/bundle_test_support.py",
+                "bench/main_processor/simulation/testdata/nodes/auto_producer.cc",
+                "testdata/fixture.cc",
+        ):
+            with self.subTest(expected_true=path):
+                self.assertTrue(check_layers._is_test_or_fixture_path(path))
+
+        for path in (
+                "bench/arm/arm.cc",
+                "bench/arm/arm.h",
+                "bench/arm/arm.py",
+                "bench/main_processor/swerve_module/send_target.cc",
+                "tools/scaffold_testdata/gripper/gripper.cc",
+                "bench/main_processor/bundle_testdata/fixture_library.cc",
+                "bench/arm/testdata_helper.cc",
+                "bench/arm/arm_test_helper.cc",
+        ):
+            with self.subTest(expected_false=path):
+                self.assertFalse(check_layers._is_test_or_fixture_path(path))
+
+    # REQ-SAFE-42, REQ-SAFE-41 (RULES.md 1 & RULES.md 8)
+    def test_robot_cpp_refuses_untargeted_outputs_and_target_envelope(self):
+        for name, path, body, expected in (
+                ("qualified_allow_untargeted_outputs", "bench/arm/arm.cc",
+                 "void f(talos::Node& node) {\n"
+                 "  talos::AllowUntargetedOutputs(node);\n"
+                 "}\n",
+                 "talos::Target"),
+                ("unqualified_allow_untargeted_outputs", "examples/arm/arm.h",
+                 "void f(talos::Node& node) {\n"
+                 "  AllowUntargetedOutputs(node);\n"
+                 "}\n",
+                 "talos::Target"),
+                ("scaffold_allow_untargeted_outputs",
+                 "tools/scaffold_testdata/gripper/gripper.cc",
+                 "void f(talos::Node& node) {\n"
+                 "  talos::AllowUntargetedOutputs(node);\n"
+                 "}\n",
+                 "AllowUntargetedOutputs"),
+                ("external_robot_allow_untargeted_outputs",
+                 "main_processor/arm/arm.cc",
+                 "auto fn = &talos::AllowUntargetedOutputs;\n",
+                 "talos::Target"),
+                ("qualified_target_envelope", "bench/arm/arm.cc",
+                 "using Env = talos::TargetEnvelope<int>;\n",
+                 "talos::TargetLane"),
+                ("unqualified_target_envelope", "bench/arm/arm.h",
+                 "TargetEnvelope<int> env{};\n",
+                 "talos::Target"),
+                ("using_target_envelope", "main_processor/arm/arm.cc",
+                 "using talos::TargetEnvelope;\n",
+                 "TargetEnvelope"),
+        ):
+            with self.subTest(refused=name):
+                files = {
+                    f"{os.path.dirname(path)}/BUILD": self.NODE_BUILD,
+                    path: body,
+                }
+                failures, out = run_sources(files)
+                self.assertGreaterEqual(failures, 1, f"{name}: {out}")
+                self.assertIn(f"{path}:", out)
+                self.assertIn(expected, out)
+
+        # Comments and strings mentioning AllowUntargetedOutputs /
+        # TargetEnvelope pass, and normal Target / TargetLane usage passes.
+        clean = {
+            "bench/arm/BUILD": self.NODE_BUILD,
+            "bench/arm/arm.cc": (
+                '#include "talOS/devices/devices.h"\n'
+                '#include "talOS/node/node.h"\n'
+                '// Never call AllowUntargetedOutputs or TargetEnvelope.\n'
+                '/* AllowUntargetedOutputs TargetEnvelope */\n'
+                'const char* kDoc = "AllowUntargetedOutputs TargetEnvelope";\n'
+                'const char* kRaw = R"(\n'
+                '  talos::AllowUntargetedOutputs(n); TargetEnvelope<int>\n'
+                ')";\n'
+                'talos::Target<int>* g_target = nullptr;\n'
+                'talos::TargetLane<int>* g_lane = nullptr;\n'
+            ),
+        }
+        failures, out = run_sources(clean)
+        self.assertEqual(failures, 0, out)
+
+        # Test files and testdata fixtures may call AllowUntargetedOutputs and
+        # inspect TargetEnvelope, while RULES.md 2 internal bans still hold.
+        for path in (
+                "bench/arm/node_test.cc",
+                "bench/arm/node_test.h",
+                "bench/arm/arm_test_support.cc",
+                "bench/arm/arm_test_support.h",
+                "bench/arm/testdata/fixture.cc",
+                "testdata/fixture.cc",
+        ):
+            with self.subTest(allowed_test=path):
+                files = {
+                    path: (
+                        'void f(talos::Node& node) {\n'
+                        '  talos::AllowUntargetedOutputs(node);\n'
+                        '  talos::TargetEnvelope<int> env{};\n'
+                        '}\n'
+                    ),
+                }
+                failures, out = run_sources(files)
+                self.assertEqual(failures, 0, f"{path}: {out}")
+
+        failures, out = run_sources({
+            "bench/arm/node_test.cc": '#include "talOS/node/access.h"\n',
+        })
+        self.assertEqual(failures, 1, out)
+        self.assertIn("talOS/node/access.h", out)
+
+        # NON_NODE_CLI_FILES entry send_target.cc may use TargetEnvelope in
+        # the main talOS repo, while standalone mode (exempt_cli_files={})
+        # does not grant talOS's CLI exemption to an external robot repo.
+        cli_path = "bench/main_processor/swerve_module/send_target.cc"
+        cli_files = {
+            cli_path: (
+                '#include "talOS/devices/target.h"\n'
+                '#include "talOS/hardware/packet.h"\n'
+                '#include "talOS/ipc/publisher.h"\n'
+                '#include "talOS/ipc/subscriber.h"\n'
+                'using Envelope = talos::TargetEnvelope<int>;\n'
+            ),
+        }
+        failures, out = run_sources(
+            cli_files, exempt_cli_files=check_layers.NON_NODE_CLI_FILES)
+        self.assertEqual(failures, 0, out)
+
+        out_default = io.StringIO()
+        default_failures = check_layers.run_source_checks(
+            sorted(cli_files), cli_files.__getitem__, out=out_default)
+        self.assertEqual(default_failures, 0, out_default.getvalue())
+
+        self.assertEqual(
+            [v for v in check_layers.scan_cpp_text(
+                cli_path, cli_files[cli_path])
+             if v.kind != "forbidden-include"],
+            [])
+
+        standalone_failures, standalone_out = run_sources(cli_files)
+        self.assertGreaterEqual(standalone_failures, 1, standalone_out)
+        self.assertIn("TargetEnvelope", standalone_out)
+
 
 # The talos package as talOS/python/talos writes it: the C ABI binding
 # imported into public modules, and a C ABI header.
@@ -3284,6 +3437,136 @@ class CheckRobotPythonTest(unittest.TestCase):
                 self.assertGreaterEqual(failures, 1, out)
                 self.assertIn(said, out)
 
+    # REQ-SAFE-42, REQ-SAFE-41 (RULES.md 1 & RULES.md 8)
+    def test_robot_python_refuses_allow_untargeted_outputs_and_target_envelope(
+            self):
+        refused = (
+            ("talos.allow_untargeted_outputs call",
+             "bench/arm/arm.py",
+             "import talos\n"
+             "def build(node):\n"
+             "    talos.allow_untargeted_outputs(node)\n",
+             "talos.Target"),
+            ("aliased talos.allow_untargeted_outputs call",
+             "examples/arm/arm.py",
+             "import talos as t\n"
+             "t.allow_untargeted_outputs(node)\n",
+             "allow_untargeted_outputs"),
+            ("from talos import allow_untargeted_outputs",
+             "bench/arm/arm.py",
+             "from talos import allow_untargeted_outputs\n",
+             "talos.Target"),
+            ("from talos import allow_untargeted_outputs as alias",
+             "tools/scaffold_testdata/position_py/position_py.py",
+             "from talos import allow_untargeted_outputs as auo\n"
+             "auo(node)\n",
+             "talos.Target"),
+            ("from talos.devices import allow_untargeted_outputs",
+             "bench/arm/arm.py",
+             "from talos.devices import allow_untargeted_outputs\n",
+             "talos.Target"),
+            ("star import calling allow_untargeted_outputs",
+             "bench/arm/arm.py",
+             "from talos import *\n"
+             "allow_untargeted_outputs(node)\n",
+             "talos.Target"),
+            ("getattr allow_untargeted_outputs on talos",
+             "bench/arm/arm.py",
+             "import talos\n"
+             'getattr(talos, "allow_untargeted_outputs")(node)\n',
+             "talos.Target"),
+            ("attrgetter allow_untargeted_outputs on talos",
+             "bench/arm/arm.py",
+             "import operator\nimport talos\n"
+             'operator.attrgetter("allow_untargeted_outputs")(talos)(node)\n',
+             "talos.Target"),
+            ("TargetEnvelope name",
+             "bench/arm/arm.py",
+             "env = TargetEnvelope()\n",
+             "talos.TargetLane"),
+            ("TargetEnvelope attribute",
+             "main_processor/arm/arm.py",
+             "import talos\nx = talos.TargetEnvelope\n",
+             "talos.Target"),
+            ("from import TargetEnvelope",
+             "bench/arm/arm.py",
+             "from helper import TargetEnvelope\n",
+             "TargetEnvelope"),
+            ("getattr TargetEnvelope",
+             "bench/arm/arm.py",
+             'def f(obj):\n    return getattr(obj, "TargetEnvelope")\n',
+             "talos.TargetLane"),
+            ("_target_envelope name",
+             "bench/arm/arm.py",
+             "_target_envelope(node)\n",
+             "talos.TargetLane"),
+            ("_target_envelope attribute",
+             "bench/arm/arm.py",
+             "def f(obj):\n    return obj._target_envelope\n",
+             "_target_envelope"),
+            ("talos._target_envelope attribute",
+             "bench/arm/arm.py",
+             "import talos\nx = talos._target_envelope\n",
+             "talos.TargetLane"),
+            ("from import _target_envelope",
+             "bench/arm/arm.py",
+             "from helper import _target_envelope\n",
+             "_target_envelope"),
+            ("getattr _target_envelope",
+             "bench/arm/arm.py",
+             'def f(obj):\n    return getattr(obj, "_target_envelope")\n',
+             "_target_envelope"),
+        )
+        for name, path, source, said in refused:
+            with self.subTest(refused=name):
+                failures, out = run_python({path: source})
+                self.assertGreaterEqual(failures, 1, f"{name}: {out}")
+                self.assertIn(f"VIOLATION {path}:", out)
+                self.assertIn(said, out)
+
+        # Comments, docstrings, and normal Target / TargetLane usage pass.
+        clean = (
+            '"""Robot arm using talos.Target (never TargetEnvelope)."""\n'
+            "import talos\n"
+            "# talos.allow_untargeted_outputs(node)\n"
+            "# TargetEnvelope / _target_envelope\n"
+            "class Arm:\n"
+            "    def __init__(self, node):\n"
+            "        self.target = talos.Target(node, object)\n"
+            "        self.lane = talos.TargetLane(\n"
+            '            node, object, "arm", "auto")\n'
+        )
+        failures, out = run_python({"bench/arm/arm.py": clean})
+        self.assertEqual(failures, 0, out)
+
+        # Test files and testdata fixtures may call allow_untargeted_outputs
+        # and reference TargetEnvelope / _target_envelope, while private API
+        # rules (e.g. `from talos._abi import lib`) still hold.
+        test_code = (
+            "import talos\n"
+            "from talos import allow_untargeted_outputs\n"
+            "def setup(node, obj):\n"
+            "    talos.allow_untargeted_outputs(node)\n"
+            "    allow_untargeted_outputs(node)\n"
+            "    return (TargetEnvelope, obj._target_envelope)\n"
+        )
+        for path in (
+                "bench/arm/node_test.py",
+                "bench/arm/test_arm.py",
+                "bench/arm/arm_test_support.py",
+                "bench/arm/testdata/fixture.py",
+                "testdata/fixture.py",
+        ):
+            with self.subTest(allowed_test=path):
+                failures, out = run_python({path: test_code})
+                self.assertEqual(failures, 0, f"{path}: {out}")
+
+        failures, out = run_python({
+            "bench/arm/node_test.py": "from talos._abi import lib\n",
+        })
+        self.assertEqual(failures, 1, out)
+        self.assertIn("`talos._abi`", out)
+
     # Standalone robot repositories (without talOS/) can run --source-only with
     # --root (including relative --root under BUILD_WORKING_DIRECTORY and
     # omitted --root under BUILD_WORKSPACE_DIRECTORY) and still catch C++,
@@ -3390,6 +3673,47 @@ class CheckRobotPythonTest(unittest.TestCase):
                 cwd=other, env=env, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             self.assertIn("talOS/rtms/ring.h", proc.stdout + proc.stderr)
+            # Standalone robot repos also enforce RULES.md 1 & 8 on non-test
+            # C++ and Python sources while allowing them in test files.
+            with open(os.path.join(repo, "main_processor", "arm", "arm.py"),
+                      "w") as f:
+                f.write("import talos\n")
+            with open(os.path.join(repo, "main_processor", "arm", "arm.cc"),
+                      "w") as f:
+                f.write('#include "talOS/node/node.h"\n')
+            with open(os.path.join(repo, "main_processor", "arm",
+                                   "node_test.cc"), "w") as f:
+                f.write("void t(talos::Node& n) { "
+                        "talos::AllowUntargetedOutputs(n); "
+                        "talos::TargetEnvelope<int> e{}; }\n")
+            with open(os.path.join(repo, "main_processor", "arm",
+                                   "node_test.py"), "w") as f:
+                f.write("import talos\n"
+                        "def t(n, o):\n"
+                        "    talos.allow_untargeted_outputs(n)\n"
+                        "    return (TargetEnvelope, o._target_envelope)\n")
+            subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+            proc = subprocess.run(
+                [sys.executable, script, "--source-only", "--root", repo],
+                cwd=other, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+            with open(os.path.join(repo, "main_processor", "arm", "arm.py"),
+                      "w") as f:
+                f.write("import talos\ntalos.allow_untargeted_outputs(n)\n")
+            with open(os.path.join(repo, "main_processor", "arm", "arm.cc"),
+                      "w") as f:
+                f.write("void f(talos::Node& n) { "
+                        "talos::AllowUntargetedOutputs(n); "
+                        "talos::TargetEnvelope<int> e{}; }\n")
+            proc = subprocess.run(
+                [sys.executable, script, "--source-only", "--root", repo],
+                cwd=other, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("AllowUntargetedOutputs", proc.stdout + proc.stderr)
+            self.assertIn("TargetEnvelope", proc.stdout + proc.stderr)
+            self.assertIn("allow_untargeted_outputs",
+                          proc.stdout + proc.stderr)
 
     # REQ-CONTRACT-15: standalone mode fails closed if talOS/node_api/node_api.h
     # or talOS/python/talos/*.py cannot be located (never silently skipping

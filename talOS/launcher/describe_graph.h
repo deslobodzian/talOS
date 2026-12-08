@@ -78,9 +78,10 @@ naming::TargetLanes TargetLanesOf(const config::RobotConfig& robot_config);
 std::vector<std::string> CanBusNamesOf(const config::RobotConfig& robot_config);
 
 // METHODOLOGY §6: every numeric parameter key ends in a unit suffix. One
-// warning per subsystem whose [subsystems.<name>] table has numeric keys (a
-// number, or an array of numbers) without one, listing them. Nested tables
-// (motors, targets) are device and policy config, not parameters.
+// warning per subsystem whose [subsystems.<name>] table (recursing into user
+// parameter sub-tables while skipping framework keys like motors and targets)
+// has numeric keys (a number, or an array of numbers) without one, listing
+// them.
 std::vector<naming::Diagnostic> LintParameterUnits(
     const config::RobotConfig& robot_config);
 

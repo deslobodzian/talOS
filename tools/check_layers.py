@@ -1,5 +1,5 @@
-"""Checks the Bazel dependency graph and C++ node sources against
-ARCHITECTURE.md's layers and RULES.md 2.
+"""Checks the Bazel dependency graph and robot node sources against
+ARCHITECTURE.md's layers and RULES.md 1, 2, 7, and 8.
 
     python3 tools/check_layers.py                # from the workspace root
     python3 tools/check_layers.py --source-only  # C++ bypass scan only (no Bazel)
@@ -101,6 +101,9 @@ roots, and refuses from the start (RULES.md 2):
   (`NON_CPP_BASENAMES`, `NON_CPP_SUFFIXES`, and `.txt`, case-insensitive) that
   could hide headers from source discovery, and computed `#include MACRO`
   directives that cannot be verified statically;
+- non-comment, non-string references to `AllowUntargetedOutputs` (RULES.md 1,
+  non-test, non-`NON_NODE_CLI_FILES` robot C++ sources) and `TargetEnvelope`
+  (RULES.md 8, non-test, non-`NON_NODE_CLI_FILES` robot C++ sources);
 - non-comment, non-string references to `NodeAccess`, `add_hardware_request`,
   `add_target_lane_publisher`, `add_internal_driver_station_subscription`,
   `mark_driver_station_reader`, `HardwareAccess`, or `note_live_target`,
@@ -176,7 +179,10 @@ bytes) naming a private talos module (an `importlib.import_module`,
 `__import__` or `sys.modules` literal); a string naming libtalos_node, or a
 C ABI entry point (`talos_*` from talOS/node_api/node_api.h) by name, which
 a vendored copy of the binding or a symbol lookup would use; a robot module
-named `talos`; and a file that does not parse (fail closed). The C ABI
+named `talos`; and a file that does not parse (fail closed). For non-test,
+non-`NON_NODE_CLI_FILES` Python files in those trees, it also refuses
+`allow_untargeted_outputs` (RULES.md 1) and `TargetEnvelope` /
+`_target_envelope` (RULES.md 8) via AST checks. The C ABI
 itself still refuses `/hw/request` topics, output setters outside
 `update()` and unarmed `teleop` lanes; what a private import adds is a
 forged schema identity (`talos_node_publish` with any name and hash) and
@@ -326,6 +332,7 @@ Prints each violation; exits 1 on a violation or a stale entry.
 import argparse
 import ast
 import dataclasses
+import fnmatch
 import json
 import os
 import posixpath
@@ -727,6 +734,25 @@ FORBIDDEN_SYMBOLS = (
     ("HardwareAccess", re.compile(r"\bHardwareAccess\b")),
     ("note_live_target", re.compile(r"\bnote_live_target\b")),
 )
+# RULES.md 1 & RULES.md 8 symbols enforced on non-test, non-CLI robot C++
+# sources (tests/fixtures may call AllowUntargetedOutputs and inspect
+# TargetEnvelope; NON_NODE_CLI_FILES entries such as send_target.cc may
+# assemble TargetEnvelope directly).
+ROBOT_SAFETY_CPP_SYMBOLS = (
+    ("AllowUntargetedOutputs",
+     re.compile(r"\bAllowUntargetedOutputs\b"),
+     "forbidden-untargeted-outputs",
+     "references `AllowUntargetedOutputs` (robot nodes must gate outputs on a "
+     "live `talos::Target` instead of calling `AllowUntargetedOutputs`)",
+     "RULES.md 1 / REQ-SAFE-42"),
+    ("TargetEnvelope",
+     re.compile(r"\bTargetEnvelope\b"),
+     "forbidden-target-envelope",
+     "references `TargetEnvelope` (target lanes must be read through "
+     "`talos::Target` and written through `talos::TargetLane`, never raw "
+     "`TargetEnvelope`)",
+     "RULES.md 8"),
+)
 
 # Standalone non-node CLI binaries sitting beside a node package (not linked
 # by any talos_cc_node or node library). Each entry names the exact normalized
@@ -798,6 +824,7 @@ class SourceViolation:
     kind: str
     detail: str
     header: str = ""
+    rule: str = ""
 
 
 def robot_roots(files):
@@ -1970,6 +1997,23 @@ def _is_plugin_test_cpp(path):
     return base.endswith(("_test.cc", "_test.h"))
 
 
+def _is_test_or_fixture_path(path):
+    """True for test files (`_test.cc`, `_test.h`, `_test.py`, `test_*.py`),
+    test-support files (`*_test_support.*`), and `/testdata/` fixtures."""
+    norm_lower = path.replace("\\", "/").lower()
+    if "/testdata/" in norm_lower or norm_lower.startswith("testdata/"):
+        return True
+    base = posixpath.basename(norm_lower)
+    if base.endswith(("_test.cc", "_test.h", "_test.py")):
+        return True
+    if base.startswith("test_") and base.endswith(".py"):
+        return True
+    if (fnmatch.fnmatchcase(base, "*_test_support.*") and
+            not base.endswith(".")):
+        return True
+    return False
+
+
 def _is_non_cpp_include(norm):
     """True when an `#include` target has a non-C++ basename or suffix."""
     base = posixpath.basename(norm)
@@ -1978,7 +2022,8 @@ def _is_non_cpp_include(norm):
     return posixpath.splitext(base)[1].lower() in FORBIDDEN_INCLUDE_SUFFIXES
 
 
-def scan_cpp_text(path, text, *, mujoco_plugin=False, is_test_cpp=False):
+def scan_cpp_text(path, text, *, mujoco_plugin=False, is_test_cpp=False,
+                  exempt_cli=None):
     """Returns a list of SourceViolation found in one C++ source/header."""
     # GCC and Clang accept a leading UTF-8 BOM before line-1 directives.
     text = text.removeprefix("\ufeff")
@@ -2030,6 +2075,16 @@ def scan_cpp_text(path, text, *, mujoco_plugin=False, is_test_cpp=False):
             violations.append(SourceViolation(
                 path, lineno, "forbidden-symbol",
                 f"references forbidden framework internal `{symbol}`"))
+
+    # Check non-test, non-CLI robot code for RULES.md 1 & 8 symbols.
+    in_cli = (path in NON_NODE_CLI_FILES) if exempt_cli is None else bool(
+        exempt_cli)
+    if not _is_test_or_fixture_path(path) and not in_cli:
+        for _, pattern, kind, detail, rule in ROBOT_SAFETY_CPP_SYMBOLS:
+            for m in pattern.finditer(no_strings):
+                lineno = line_map[m.start()] if line_map else 1
+                violations.append(SourceViolation(
+                    path, lineno, kind, detail, rule=rule))
 
     # Refuse preprocessor token pasting (## and %:%:) outside comments and
     # strings so macros cannot assemble NodeAccess/HardwareAccess identifiers.
@@ -4446,13 +4501,15 @@ def run_source_checks(files, read, exempt_cli_files=None, out=sys.stdout,
         for violation in scan_cpp_text(
                 path, text,
                 mujoco_plugin=in_plugin_pkg,
-                is_test_cpp=_is_plugin_test_cpp(path)):
+                is_test_cpp=_is_plugin_test_cpp(path),
+                exempt_cli=(path in exempt_cli_files)):
             if _is_exempt_cli_violation(violation, exempt_cli_files):
                 used_exemptions.add((path, violation.header))
                 continue
             failures += 1
+            rule = violation.rule or "RULES.md 2 / REQ-SAFE-27"
             print(f"VIOLATION {violation.path}:{violation.line}: "
-                  f"{violation.detail} (RULES.md 2 / REQ-SAFE-27)", file=out)
+                  f"{violation.detail} ({rule})", file=out)
 
     for path, allowed_headers in sorted(exempt_cli_files.items()):
         for header in sorted(allowed_headers):
@@ -4796,18 +4853,52 @@ def _literal_string_tuple_names(tree, parents, expr):
     return None
 
 
-def scan_python_text(path, text, api, symbols=frozenset(), talos_names=None):
-    """RULES.md 2 / 7 violations in a robot Python file: a reach past the
-    public `talos` API into a private name (a leading underscore, or a
-    module's C ABI binding, `api` from talos_python_api; None: the leading
-    underscore rule alone) or around it to the C ABI (`symbols`), or into
-    talos state through an object (_scan_python_objects; `talos_names` from
-    talos_private_names)."""
-    violations = []
+ROBOT_SAFETY_PYTHON_NAMES = {
+    "allow_untargeted_outputs": (
+        "uses `allow_untargeted_outputs` (robot nodes must gate outputs on a "
+        "live `talos.Target` instead of calling `allow_untargeted_outputs`)",
+        "RULES.md 1 / REQ-SAFE-42",
+    ),
+    "TargetEnvelope": (
+        "uses `TargetEnvelope` (target lanes must be read through "
+        "`talos.Target` and written through `talos.TargetLane`, never raw "
+        "`TargetEnvelope`)",
+        "RULES.md 8",
+    ),
+    "_target_envelope": (
+        "uses `_target_envelope` (target lanes must be read through "
+        "`talos.Target` and written through `talos.TargetLane`, never raw "
+        "target envelopes)",
+        "RULES.md 8",
+    ),
+}
+ROBOT_SAFETY_FORMAT_FIELD_RE = re.compile(
+    r"\{[^{}!:]*\.(?:allow_untargeted_outputs|TargetEnvelope|"
+    r"_target_envelope)\b"
+)
 
-    def refuse(node, detail):
+
+def scan_python_text(path, text, api, symbols=frozenset(), talos_names=None,
+                     *, exempt_cli=None):
+    """RULES.md 1, 2, 7, and 8 violations in a robot Python file: a reach past
+    the public `talos` API into a private name (a leading underscore, or a
+    module's C ABI binding, `api` from talos_python_api; None: the leading
+    underscore rule alone) or around it to the C ABI (`symbols`), into
+    talos state through an object (_scan_python_objects; `talos_names` from
+    talos_private_names), or (for non-test, non-CLI files) uses of
+    `allow_untargeted_outputs`, `TargetEnvelope`, or `_target_envelope`."""
+    violations = []
+    in_cli = (path in NON_NODE_CLI_FILES) if exempt_cli is None else bool(
+        exempt_cli)
+    enforce_node_safety = not _is_test_or_fixture_path(path) and not in_cli
+
+    def refuse(node, detail, rule=""):
         violations.append(SourceViolation(path, getattr(node, "lineno", 1),
-                                          "python", detail))
+                                          "python", detail, rule=rule))
+
+    def refuse_safety(node, name):
+        detail, rule = ROBOT_SAFETY_PYTHON_NAMES[name]
+        refuse(node, detail, rule=rule)
 
     try:
         tree = ast.parse(text.removeprefix("﻿"), filename=path)
@@ -4832,6 +4923,10 @@ def scan_python_text(path, text, api, symbols=frozenset(), talos_names=None):
     def resolve(node, module, segments):
         """Follows `segments` from `module`; refuses a private one."""
         for segment in segments:
+            if enforce_node_safety and segment in ROBOT_SAFETY_PYTHON_NAMES:
+                if not isinstance(node, ast.Attribute):
+                    refuse_safety(node, segment)
+                return None
             if module is None:
                 if segment.startswith("_"):
                     refuse(node, f"reaches `{segment}` of an object of the "
@@ -4857,6 +4952,10 @@ def scan_python_text(path, text, api, symbols=frozenset(), talos_names=None):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 parts = alias.name.split(".")
+                if enforce_node_safety:
+                    for part in parts:
+                        if part in ROBOT_SAFETY_PYTHON_NAMES:
+                            refuse_safety(node, part)
                 if parts[0] != "talos":
                     continue
                 module = resolve(node, "talos", parts[1:])
@@ -4865,9 +4964,18 @@ def scan_python_text(path, text, api, symbols=frozenset(), talos_names=None):
                         bound[alias.asname] = module
                 else:
                     bound["talos"] = "talos"
-        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+        elif isinstance(node, ast.ImportFrom):
             parts = (node.module or "").split(".")
-            if parts[0] != "talos":
+            module_blocked = False
+            if enforce_node_safety:
+                for part in parts:
+                    if part in ROBOT_SAFETY_PYTHON_NAMES:
+                        refuse_safety(node, part)
+                        module_blocked = True
+                for alias in node.names:
+                    if alias.name in ROBOT_SAFETY_PYTHON_NAMES:
+                        refuse_safety(node, alias.name)
+            if node.level != 0 or parts[0] != "talos" or module_blocked:
                 continue
             before = len(violations)
             resolve(node, "talos", parts[1:])
@@ -4883,30 +4991,36 @@ def scan_python_text(path, text, api, symbols=frozenset(), talos_names=None):
                                      f"names it only imports; name what "
                                      f"you use")
                     continue
+                if enforce_node_safety and (
+                        alias.name in ROBOT_SAFETY_PYTHON_NAMES):
+                    continue
                 before = len(violations)
                 resolve(node, module, [alias.name])
                 if len(violations) == before:
                     bound[alias.asname or alias.name] = (
                         f"{module}.{alias.name}")
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
-            chain = []
-            root = node
-            while isinstance(root, ast.Attribute):
-                chain.append(root.attr)
-                root = root.value
-            if node.attr in symbols:
-                refuse(node, f"names the C ABI entry point `{node.attr}`: "
-                             f"robot Python reaches the C ABI only through "
-                             f"the talos API")
-            if isinstance(root, ast.Name) and root.id in bound:
-                # Judge each chain once, from its outermost attribute.
-                parent_chain = getattr(node, "_talos_seen", False)
-                if not parent_chain:
-                    for inner in ast.walk(node):
-                        if isinstance(inner, ast.Attribute):
-                            inner._talos_seen = True
-                    resolve(node, bound[root.id], list(reversed(chain)))
+        if isinstance(node, ast.Attribute):
+            if enforce_node_safety and node.attr in ROBOT_SAFETY_PYTHON_NAMES:
+                refuse_safety(node, node.attr)
+            if isinstance(node.ctx, ast.Load):
+                chain = []
+                root = node
+                while isinstance(root, ast.Attribute):
+                    chain.append(root.attr)
+                    root = root.value
+                if node.attr in symbols:
+                    refuse(node, f"names the C ABI entry point `{node.attr}`: "
+                                 f"robot Python reaches the C ABI only through "
+                                 f"the talos API")
+                if isinstance(root, ast.Name) and root.id in bound:
+                    # Judge each chain once, from its outermost attribute.
+                    parent_chain = getattr(node, "_talos_seen", False)
+                    if not parent_chain:
+                        for inner in ast.walk(node):
+                            if isinstance(inner, ast.Attribute):
+                                inner._talos_seen = True
+                        resolve(node, bound[root.id], list(reversed(chain)))
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in ("getattr", "hasattr", "delattr",
                                 "setattr") and node.args and isinstance(
@@ -4954,12 +5068,20 @@ def scan_python_text(path, text, api, symbols=frozenset(), talos_names=None):
                 if name in symbols:
                     refuse(node, f"names the C ABI entry point `{name}` in "
                                  f"a string (a symbol lookup of it)")
-        elif isinstance(node, ast.Name) and node.id in symbols:
-            refuse(node, f"names the C ABI entry point `{node.id}`")
+        elif isinstance(node, ast.Name):
+            if enforce_node_safety and node.id in ROBOT_SAFETY_PYTHON_NAMES:
+                refuse_safety(node, node.id)
+            elif node.id in symbols:
+                refuse(node, f"names the C ABI entry point `{node.id}`")
+        elif enforce_node_safety and isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name in ROBOT_SAFETY_PYTHON_NAMES:
+                refuse_safety(node, node.name)
     talos_modules = {name for name, module in bound.items()
                      if is_module(module)}
-    violations.extend(_scan_python_objects(path, tree, bound, talos_names,
-                                           talos_modules))
+    violations.extend(_scan_python_objects(
+        path, tree, bound, talos_names, talos_modules,
+        enforce_node_safety=enforce_node_safety))
     return violations
 
 
@@ -5089,7 +5211,8 @@ def talos_private_names(files, read):
 
 
 def _scan_python_objects(path, tree, bound, talos_names=None,
-                         talos_modules=frozenset()):
+                         talos_modules=frozenset(), *,
+                         enforce_node_safety=False):
     """The reaches into talos state that go through an object rather than
     a name bound to a talos module (scan_python_text's second pass). What it
     cannot follow (a name, a module or a call it cannot see through) is
@@ -5097,9 +5220,9 @@ def _scan_python_objects(path, tree, bound, talos_names=None,
     `talos_modules` the names bound to a talos module."""
     violations = []
 
-    def refuse(node, detail):
+    def refuse(node, detail, rule=""):
         violations.append(SourceViolation(path, getattr(node, "lineno", 1),
-                                          "python", detail))
+                                          "python", detail, rule=rule))
 
     parents = {}
     for node in ast.walk(tree):
@@ -5514,6 +5637,11 @@ def _scan_python_objects(path, tree, bound, talos_names=None,
     def judge_attribute(node, receiver, name, store=False, call=None):
         """Judges `receiver.name` (an attribute, or getattr with a literal
         name); `call` is the call `node` is the function of, if any."""
+        if enforce_node_safety and not isinstance(node, ast.Attribute) and (
+                name in ROBOT_SAFETY_PYTHON_NAMES):
+            detail, rule = ROBOT_SAFETY_PYTHON_NAMES[name]
+            refuse(node, detail, rule=rule)
+            return
         if name in PYTHON_STATE_ATTRS:
             refuse(node, f"reads `{name}`, which hands over a module's or "
                          f"frame's variables (talos' private ones included)")
@@ -5575,6 +5703,12 @@ def _scan_python_objects(path, tree, bound, talos_names=None,
         """Refuses a module imported by name at run time that robot Python
         must not reach that way."""
         parts = full.split(".")
+        if enforce_node_safety:
+            for part in parts:
+                if part in ROBOT_SAFETY_PYTHON_NAMES:
+                    detail, rule = ROBOT_SAFETY_PYTHON_NAMES[part]
+                    refuse(node, detail, rule=rule)
+                    return
         if parts[0] == "talos" and any(p.startswith("_") for p in parts):
             refuse(node, f"imports `{full}`, which is private: robot Python "
                          f"uses only the public talos API")
@@ -5645,6 +5779,13 @@ def _scan_python_objects(path, tree, bound, talos_names=None,
                     refuse(node, "a format field reads a private or dunder "
                                  "attribute (`{0._name}`), which the scan "
                                  "cannot follow to its object")
+                elif (enforce_node_safety and
+                      ROBOT_SAFETY_FORMAT_FIELD_RE.search(text)):
+                    refuse(node, "a format field reads "
+                                 "`allow_untargeted_outputs` or "
+                                 "`TargetEnvelope`, which robot nodes must "
+                                 "not use",
+                           rule="RULES.md 1 / RULES.md 8")
             if (node.attr == "modules" and isinstance(node.value, ast.Name)
                     and modules.get(node.value.id) == "sys"):
                 if id(node) not in literal_modules:
@@ -5744,6 +5885,14 @@ def _scan_python_objects(path, tree, bound, talos_names=None,
                                      f"dunder name reaches what the scan "
                                      f"cannot follow")
                         break
+                    if enforce_node_safety:
+                        bad = next((part for part in text.split(".")
+                                    if part in ROBOT_SAFETY_PYTHON_NAMES),
+                                   None)
+                        if bad is not None:
+                            detail, rule = ROBOT_SAFETY_PYTHON_NAMES[bad]
+                            refuse(node, detail, rule=rule)
+                            break
             elif name == "importlib.import_module":
                 package = next((k.value for k in node.keywords
                                 if k.arg == "package"), None)
@@ -5786,15 +5935,19 @@ def _scan_python_objects(path, tree, bound, talos_names=None,
 
 
 def run_python_checks(files, read, out=sys.stdout, is_symlink=None,
-                      talos_files=None, talos_read=None):
+                      talos_files=None, talos_read=None,
+                      exempt_cli_files=None):
     """Scans every tracked `.py` file in the robot trees the C++ scan reads
     (_is_in_scanned_tree; their tests included, which have talos.testing
     and talos.parity) for a reach past the public `talos` API (RULES.md 2
-    and 7). A robot package named `talos` (a vendored copy that
+    and 7) and for RULES.md 1 & 8 safety bypasses in non-test, non-CLI
+    files. A robot package named `talos` (a vendored copy that
     would shadow it) is refused. Symlinks are the C++ scan's to report.
     `talos_files`/`talos_read`, when given, provide the talOS repository's
     API metadata when checking a standalone robot repository. Returns the
     failure count."""
+    if exempt_cli_files is None:
+        exempt_cli_files = NON_NODE_CLI_FILES
     failures = 0
     meta_files = files if talos_files is None else talos_files
     meta_read = read if talos_read is None else talos_read
@@ -5824,12 +5977,13 @@ def run_python_checks(files, read, out=sys.stdout, is_symlink=None,
             print(f"VIOLATION {path}: cannot read Python file: {exc} (fail "
                   f"closed)", file=out)
             continue
-        for violation in scan_python_text(path, text, api, symbols,
-                                          talos_names):
+        for violation in scan_python_text(
+                path, text, api, symbols, talos_names,
+                exempt_cli=(path in exempt_cli_files)):
             failures += 1
+            rule = violation.rule or "RULES.md 2 / REQ-CONTRACT-15"
             print(f"VIOLATION {violation.path}:{violation.line}: "
-                  f"{violation.detail} (RULES.md 2 / REQ-CONTRACT-15)",
-                  file=out)
+                  f"{violation.detail} ({rule})", file=out)
     if not failures:
         print(f"Python talos API check passed ({scanned} robot Python "
               f"file(s))", file=out)
@@ -6082,7 +6236,8 @@ def main(argv=None):
         mujoco_plugin_packages=plugin_packages)
     failures += run_python_checks(
         files, reader, is_symlink=symlink_check,
-        talos_files=talos_files, talos_read=talos_read)
+        talos_files=talos_files, talos_read=talos_read,
+        exempt_cli_files={} if standalone else None)
     failures += run_mujoco_checks(
         files, reader, is_symlink=symlink_check,
         mujoco_plugin_packages=plugin_packages)

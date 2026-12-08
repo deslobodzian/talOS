@@ -40,9 +40,13 @@
 #                tools/check_node_matrix_baseline.txt: every node test has
 #                its matrix cases (docs/TESTING.md §7; the baseline may only
 #                shrink)
-#   deps         tools/check_deps_listed.py: docs/METHODOLOGY.md §13's
-#                "Bazel module" table lists exactly MODULE.bazel's
-#                bazel_deps
+#   deps         tools/check_deps_listed.py: every bazel_dep in MODULE.bazel
+#                carries a # rationale comment directly above it (REQ-DEV-34)
+#   agent-defs   tools/check_agent_defs.py: .agents/agents/*.md and
+#                .claude/agents/*.md keep identical role names, descriptions,
+#                and prompt bodies (passes cleanly when both have 0 files)
+#   gcp-cache-ip tools/check_gcp_cache_ip.py: .bazelrc's build:gcp remote cache
+#                IP matches scripts/gcp-cicd.env.sh CACHE_IP
 #   layers-src   tools/check_layers.py --source-only: no C++ node source
 #                outside talOS/ bypasses the devices layer, and no robot
 #                Python reaches past the public talos API (RULES.md 2,
@@ -108,6 +112,8 @@ lint trace "$python" tools/trace.py --check ${base:+--base "$base"}
 lint node-matrix "$python" tools/check_node_matrix.py \
   --baseline tools/check_node_matrix_baseline.txt
 lint deps "$python" tools/check_deps_listed.py
+lint agent-defs "$python" tools/check_agent_defs.py
+lint gcp-cache-ip "$python" tools/check_gcp_cache_ip.py
 lint layers-src "$python" tools/check_layers.py --source-only
 lint wire-byte-order "$python" tools/check_wire_byte_order.py
 lint year-agnostic "$python" tools/check_year_agnostic.py --check

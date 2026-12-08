@@ -1,30 +1,23 @@
-"""Checks that docs/METHODOLOGY.md §13 lists exactly MODULE.bazel's bazel_deps.
+"""Checks that every bazel_dep in MODULE.bazel has a rationale comment above it.
 
     python3 tools/check_deps_listed.py   # from the workspace root
 
-METHODOLOGY.md §13 rule 5: a dependency is added in one change, with the
-reason, to that section. Its "Bazel module" table has one row per
-`bazel_dep` of the root MODULE.bazel, the module name in backticks in the
-first cell. This prints `MODULE.bazel: bazel_dep <name> is not listed in
-docs/METHODOLOGY.md §13` for a module the table lacks and `docs/METHODOLOGY.md
-§13: <name> is not a bazel_dep of MODULE.bazel` for a row naming one
-MODULE.bazel no longer has, and exits 1 when there is either. CI's lint job
-and tools/prepush.sh run it through tools/source_lints.sh.
+REQ-DEV-34: MODULE.bazel is the single source of truth for Bazel module
+dependencies and their rationales. Every `bazel_dep(...)` call in the root
+MODULE.bazel must have a contiguous `#` rationale comment block of at least 3
+words directly above it (no blank line between the comment block and the call,
+and no sharing one comment across consecutive `bazel_dep` calls).
 
-It reads the root MODULE.bazel only, not a segment it `include()`s.
+Fails closed on syntax errors, `include(...)`, or `bazel_dep(...)` calls whose
+`name` cannot be resolved statically. CI's lint job and tools/prepush.sh run it
+through tools/source_lints.sh.
 """
 
 import ast
-import re
 import sys
 
 MODULE = "MODULE.bazel"
-METHODOLOGY = "docs/METHODOLOGY.md"
-SECTION = re.compile(r"^## 13\.")
-TABLE_HEADER = re.compile(r"^\|\s*Bazel module\s*\|")
-ROW_NAME = re.compile(r"^\|\s*`([^`]+)`\s*\|")
-OPEN_FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
-CLOSE_FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})[ \t]*$")
+MIN_RATIONALE_WORDS = 3
 
 
 def _eval_str(node, bindings, seen=frozenset()):
@@ -42,7 +35,7 @@ def _eval_str(node, bindings, seen=frozenset()):
 
 
 def _parse_module_deps(module_text):
-    """Returns ({dep_name, ...}, [error_lines]) from a MODULE.bazel AST.
+    """Returns ([(lineno, dep_name), ...], [error_lines]) from MODULE.bazel.
 
     Fails closed on syntax errors, `include(...)` calls (segments outside the
     root MODULE.bazel are not scanned), or `bazel_dep(...)` calls whose name
@@ -52,7 +45,7 @@ def _parse_module_deps(module_text):
         tree = ast.parse(module_text, filename=MODULE)
     except SyntaxError as exc:
         loc = f":{exc.lineno}" if exc.lineno else ""
-        return set(), [f"{MODULE}{loc}: cannot parse MODULE.bazel: {exc.msg}"]
+        return [], [f"{MODULE}{loc}: cannot parse {MODULE}: {exc.msg}"]
 
     bindings = {}
     for stmt in tree.body:
@@ -61,7 +54,7 @@ def _parse_module_deps(module_text):
                 if isinstance(target, ast.Name):
                     bindings[target.id] = stmt.value
 
-    names, errors = set(), []
+    deps, errors = [], []
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
             continue
@@ -85,76 +78,73 @@ def _parse_module_deps(module_text):
                 f"literal"
             )
         else:
-            names.add(dep_name)
-    return names, errors
+            deps.append((lineno, dep_name))
+    deps.sort()
+    return deps, errors
+
+
+def _rationale_block(lines, lineno):
+    """Returns contiguous `#` comment lines directly above 1-based `lineno`."""
+    block = []
+    idx = lineno - 2
+    while idx >= 0 and lines[idx].lstrip().startswith("#"):
+        block.append(lines[idx])
+        idx -= 1
+    block.reverse()
+    return block
+
+
+def _rationale_words(comment_lines):
+    """Extracts alphanumeric word tokens from a `#` comment block."""
+    words = []
+    for line in comment_lines:
+        body = line.lstrip().lstrip("#")
+        words.extend(w for w in body.split() if any(ch.isalnum() for ch in w))
+    return words
 
 
 def bazel_deps(module_text):
-    """The `name` argument of every bazel_dep call outside a comment, in any
-    argument position and either quote."""
-    names, errors = _parse_module_deps(module_text)
+    """The `name` argument of every bazel_dep call outside a comment."""
+    deps, errors = _parse_module_deps(module_text)
     if errors:
         raise ValueError("; ".join(errors))
-    return names
+    return {name for _, name in deps}
 
 
-def listed(methodology_text):
-    """The module names the §13 "Bazel module" table lists, or None."""
-    in_section, in_table, names = False, False, None
-    fence_char, fence_len = None, 0
-    for line in methodology_text.splitlines():
-        if fence_char is not None:
-            close = CLOSE_FENCE.match(line)
-            if close and close.group(1)[0] == fence_char and len(close.group(1)) >= fence_len:
-                fence_char, fence_len = None, 0
+def check(module_text):
+    """Returns each problem as a diagnostic line."""
+    deps, problems = _parse_module_deps(module_text)
+    lines = module_text.splitlines()
+    seen_lines = set()
+    for lineno, dep_name in deps:
+        if lineno in seen_lines:
+            problems.append(
+                f"{MODULE}:{lineno}: bazel_dep {dep_name} shares a line with "
+                f"another bazel_dep; put each on its own line with a # rationale "
+                f"comment"
+            )
             continue
-        open_m = OPEN_FENCE.match(line)
-        if open_m:
-            marker, info = open_m.group(1), open_m.group(2)
-            if not (marker[0] == "`" and "`" in info):
-                fence_char, fence_len = marker[0], len(marker)
-                continue
-        if line.startswith("## "):
-            in_section = bool(SECTION.match(line))
-            in_table = False
+        seen_lines.add(lineno)
+        block = _rationale_block(lines, lineno)
+        if not block:
+            problems.append(
+                f"{MODULE}:{lineno}: bazel_dep {dep_name} has no # rationale "
+                f"comment directly above it"
+            )
             continue
-        if not in_section:
-            continue
-        if TABLE_HEADER.match(line):
-            in_table = True
-            if names is None:
-                names = set()
-            continue
-        if in_table:
-            if not line.startswith("|"):
-                in_table = False
-                continue
-            match = ROW_NAME.match(line)
-            if match:
-                names.add(match.group(1))
-    return names
-
-
-def check(module_text, methodology_text):
-    """Each problem, as a line to print."""
-    names = listed(methodology_text)
-    if names is None:
-        return [f"{METHODOLOGY} §13: no \"Bazel module\" table"]
-    deps, parse_errors = _parse_module_deps(module_text)
-    if parse_errors:
-        return parse_errors
-    return ([f"{MODULE}: bazel_dep {d} is not listed in {METHODOLOGY} §13"
-             for d in sorted(deps - names)] +
-            [f"{METHODOLOGY} §13: {n} is not a bazel_dep of {MODULE}"
-             for n in sorted(names - deps)])
+        word_count = len(_rationale_words(block))
+        if word_count < MIN_RATIONALE_WORDS:
+            problems.append(
+                f"{MODULE}:{lineno}: bazel_dep {dep_name} rationale comment has "
+                f"{word_count} words (need at least {MIN_RATIONALE_WORDS})"
+            )
+    return problems
 
 
 def main():
     with open(MODULE, encoding="utf-8") as f:
         module_text = f.read()
-    with open(METHODOLOGY, encoding="utf-8") as f:
-        methodology_text = f.read()
-    problems = check(module_text, methodology_text)
+    problems = check(module_text)
     for problem in problems:
         print(problem)
     return 1 if problems else 0
