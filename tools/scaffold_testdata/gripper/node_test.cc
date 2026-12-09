@@ -10,6 +10,7 @@
 #include <string>
 
 #include "gripper/gripper.h"
+#include "gripper/topics.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "talOS/devices/devices.h"
 #include "talOS/devices/testing.h"

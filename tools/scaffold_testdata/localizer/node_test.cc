@@ -9,6 +9,7 @@
 #include <string>
 
 #include "localizer/localizer.h"
+#include "localizer/topics.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "talOS/devices/testing.h"
 #include "talOS/node/allocation_probe.h"

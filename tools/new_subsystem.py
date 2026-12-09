@@ -143,14 +143,17 @@ from tools.scaffold.starlark_edit import (
 from tools.scaffold.templates_cpp import (
     CC_BUILD,
     CC_HEADER,
+    CC_IMPL,
+    CC_MAIN,
     CC_POSITION_CLASS_DOC,
     CC_POSITION_FIXTURE,
     CC_POSITION_HEADER,
+    CC_POSITION_IMPL,
     CC_POSITION_PARAMETERS,
     CC_POSITION_RAW_HEADER,
+    CC_POSITION_RAW_IMPL,
     CC_POSITION_RAW_TESTS,
     CC_POSITION_TESTS,
-    CC_SOURCE,
     CC_TEST,
     CC_TEST_FIXTURE_END,
     CC_TEST_HEAD,
@@ -159,6 +162,7 @@ from tools.scaffold.templates_cpp import (
 )
 from tools.scaffold.templates_estimator import (
     CC_ESTIMATOR_HEADER,
+    CC_ESTIMATOR_IMPL,
     CC_ESTIMATOR_TEST,
     ESTIMATOR_DOC,
     ESTIMATOR_MESSAGES_BUILD,

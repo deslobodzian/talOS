@@ -18,6 +18,7 @@ talos_messages(
 
 cc_library(
     name = "roller",
+    srcs = ["roller.cc"],
     hdrs = ["roller.h"],
     include_prefix = "roller",
     strip_include_prefix = ".",
@@ -31,7 +32,7 @@ cc_library(
 
 talos_cc_node(
     name = "node",
-    srcs = ["roller.cc"],
+    srcs = ["roller_main.cc"],
     node_name = "roller",
     deps = [":roller"],
 )
@@ -49,6 +50,7 @@ cc_test(
         "TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)",
     },
     deps = [
+        ":messages",
         ":roller",
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",

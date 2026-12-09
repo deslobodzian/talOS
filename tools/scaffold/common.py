@@ -214,6 +214,7 @@ def cc_test_deps(name, talos):
     """node_test's deps in a C++ package of either archetype."""
     return [
         f":{name}",
+        ":messages",
         f"{talos}//talOS/devices:testing",
         f"{talos}//talOS/node:allocation_probe",
         f"{talos}//talOS/node:testing",

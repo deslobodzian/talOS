@@ -14,6 +14,7 @@
 #include "talOS/devices/testing.h"
 #include "talOS/node/allocation_probe.h"
 #include "talOS/node/testing.h"
+#include "wrist/topics.h"
 #include "wrist/wrist.h"
 
 namespace wrist {

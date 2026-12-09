@@ -1,7 +1,6 @@
 #pragma once
 
 #include "position_cpp/position_cpp_message_generated.h"
-#include "position_cpp/topics.h"
 #include "talOS/devices/devices.h"
 #include "talOS/mechanisms/position_mechanism.h"
 #include "talOS/node/node.h"
@@ -30,32 +29,12 @@ class PositionCpp {
   using State = PositionCppState;
   using Homing = PositionCppHoming;
 
-  explicit PositionCpp(talos::Node& node)
-      : mechanism_{node, "position_cpp"},
-        target_{node},
-        state_{node.publish<State>(topics::kState)} {}
+  explicit PositionCpp(talos::Node& node);
 
-  void update() {
-    // The mechanism drives only on this tick's request. Without a live
-    // target (disabled, stale, released, another mode's lane) stop(): the
-    // motor goes neutral rather than holding an old goal.
-    if (const Target* t = target_.get()) {
-      mechanism_.set_goal(t->position_rot());  // homes first; NaN: neutral
-    } else {
-      mechanism_.stop();
-    }
-    mechanism_.update();
-    state_.send(State{mechanism_.driving(), mechanism_.position_rot(),
-                      mechanism_.connected(), mechanism_.at_goal(),
-                      HomingState()});
-  }
+  void update();
 
  private:
-  Homing HomingState() const {
-    using Phase = talos::mechanisms::PositionPhase;
-    if (mechanism_.phase() == Phase::kFaulted) return Homing::FAILED;
-    return mechanism_.homed() ? Homing::HOMED : Homing::HOMING;
-  }
+  Homing HomingState() const;
 
   // A helper, not a requirement: it homes, clamps goals to the travel and
   // latches faults. The node may drive its talos::Motor directly instead

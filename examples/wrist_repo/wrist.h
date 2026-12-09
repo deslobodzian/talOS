@@ -1,10 +1,7 @@
 #pragma once
 
-#include <cmath>
-
 #include "talOS/devices/devices.h"
 #include "talOS/node/node.h"
-#include "wrist/topics.h"
 #include "wrist/wrist_message_generated.h"
 
 namespace wrist {
@@ -23,19 +20,9 @@ class Wrist {
   using Target = WristTarget;
   using State = WristState;
 
-  explicit Wrist(talos::Node& node)
-      : motor_{node, "wrist_motor"},
-        target_{node},
-        state_{node.publish<State>(topics::kState)} {}
+  explicit Wrist(talos::Node& node);
 
-  void update() {
-    const Target* t = target_.get();  // null: disabled, stale or released
-    const bool drive =
-        t != nullptr && motor_.connected() && std::isfinite(t->velocity_rps());
-    // Otherwise nothing is set and the flush sends neutral.
-    if (drive) motor_.set_velocity(t->velocity_rps());
-    state_.send(State{drive, motor_.velocity(), motor_.connected()});
-  }
+  void update();
 
  private:
   talos::Motor motor_;

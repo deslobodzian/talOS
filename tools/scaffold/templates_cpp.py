@@ -8,6 +8,7 @@ load("@TALOS@//talOS/build:contract.bzl", "talos_cc_node", "talos_messages")
 @MESSAGES@
 cc_library(
     name = "@NAME@",
+    srcs = ["@NAME@.cc"],
     hdrs = ["@NAME@.h"],
     include_prefix = "@NAME@",
     strip_include_prefix = ".",
@@ -17,7 +18,7 @@ cc_library(
 
 talos_cc_node(
     name = "node",
-    srcs = ["@NAME@.cc"],
+    srcs = ["@NAME@_main.cc"],
     node_name = "@NAME@",
     deps = [":@NAME@"],
 )
@@ -37,8 +38,6 @@ cc_test(
 CC_HEADER = """\
 #pragma once
 
-#include <cmath>
-
 @INCLUDES@
 
 namespace @NAME@ {
@@ -57,25 +56,41 @@ class @PASCAL@ {
   using Target = @PASCAL@Target;
   using State = @PASCAL@State;
 
-  explicit @PASCAL@(talos::Node& node)
-      : motor_{node, "@NAME@_motor"},
-        target_{node},
-        state_{node.publish<State>(topics::kState)} {}
+  explicit @PASCAL@(talos::Node& node);
 
-  void update() {
-    const Target* t = target_.get();  // null: disabled, stale or released
-    const bool drive =
-        t != nullptr && motor_.connected() && std::isfinite(t->velocity_rps());
-    // Otherwise nothing is set and the flush sends neutral.
-    if (drive) motor_.set_velocity(t->velocity_rps());
-    state_.send(State{drive, motor_.velocity(), motor_.connected()});
-  }
+  void update();
 
  private:
   talos::Motor motor_;
   talos::Target<Target> target_;
   talos::Publisher<State> state_;
 };
+
+}  // namespace @NAME@
+"""
+
+CC_IMPL = """\
+#include "@NAME@/@NAME@.h"
+
+#include <cmath>
+
+@INCLUDES@
+
+namespace @NAME@ {
+
+@PASCAL@::@PASCAL@(talos::Node& node)
+    : motor_{node, "@NAME@_motor"},
+      target_{node},
+      state_{node.publish<State>(topics::kState)} {}
+
+void @PASCAL@::update() {
+  const Target* t = target_.get();  // null: disabled, stale or released
+  const bool drive =
+      t != nullptr && motor_.connected() && std::isfinite(t->velocity_rps());
+  // Otherwise nothing is set and the flush sends neutral.
+  if (drive) motor_.set_velocity(t->velocity_rps());
+  state_.send(State{drive, motor_.velocity(), motor_.connected()});
+}
 
 }  // namespace @NAME@
 """
@@ -113,32 +128,12 @@ class @PASCAL@ {
   using State = @PASCAL@State;
   using Homing = @PASCAL@Homing;
 
-  explicit @PASCAL@(talos::Node& node)
-      : mechanism_{node, "@NAME@"},
-        target_{node},
-        state_{node.publish<State>(topics::kState)} {}
+  explicit @PASCAL@(talos::Node& node);
 
-  void update() {
-    // The mechanism drives only on this tick's request. Without a live
-    // target (disabled, stale, released, another mode's lane) stop(): the
-    // motor goes neutral rather than holding an old goal.
-    if (const Target* t = target_.get()) {
-      mechanism_.set_goal(t->position_rot());  // homes first; NaN: neutral
-    } else {
-      mechanism_.stop();
-    }
-    mechanism_.update();
-    state_.send(State{mechanism_.driving(), mechanism_.position_rot(),
-                      mechanism_.connected(), mechanism_.at_goal(),
-                      HomingState()});
-  }
+  void update();
 
  private:
-  Homing HomingState() const {
-    using Phase = talos::mechanisms::PositionPhase;
-    if (mechanism_.phase() == Phase::kFaulted) return Homing::FAILED;
-    return mechanism_.homed() ? Homing::HOMED : Homing::HOMING;
-  }
+  Homing HomingState() const;
 
   // A helper, not a requirement: it homes, clamps goals to the travel and
   // latches faults. The node may drive its talos::Motor directly instead
@@ -151,21 +146,54 @@ class @PASCAL@ {
 }  // namespace @NAME@
 """
 
+CC_POSITION_IMPL = """\
+#include "@NAME@/@NAME@.h"
+
+@INCLUDES@
+
+namespace @NAME@ {
+
+@PASCAL@::@PASCAL@(talos::Node& node)
+    : mechanism_{node, "@NAME@"},
+      target_{node},
+      state_{node.publish<State>(topics::kState)} {}
+
+void @PASCAL@::update() {
+  // The mechanism drives only on this tick's request. Without a live
+  // target (disabled, stale, released, another mode's lane) stop(): the
+  // motor goes neutral rather than holding an old goal.
+  if (const Target* t = target_.get()) {
+    mechanism_.set_goal(t->position_rot());  // homes first; NaN: neutral
+  } else {
+    mechanism_.stop();
+  }
+  mechanism_.update();
+  state_.send(State{mechanism_.driving(), mechanism_.position_rot(),
+                    mechanism_.connected(), mechanism_.at_goal(),
+                    HomingState()});
+}
+
+@PASCAL@::Homing @PASCAL@::HomingState() const {
+  using Phase = talos::mechanisms::PositionPhase;
+  if (mechanism_.phase() == Phase::kFaulted) return Homing::FAILED;
+  return mechanism_.homed() ? Homing::HOMED : Homing::HOMING;
+}
+
+}  // namespace @NAME@
+"""
+
 # --type position --raw: the same mechanism with every homing and limit rule
 # written out in the student's own file, no talOS/mechanisms. The behaviour
 # is talOS/mechanisms/README.md's "Writing the arm yourself".
 CC_POSITION_RAW_HEADER = """\
 #pragma once
 
-#include <algorithm>
-#include <cmath>
-
 @INCLUDES@
 
 namespace @NAME@ {
 
 """ + CC_POSITION_CLASS_DOC + """\
-// Every line of the control is here, in this file: it homes on the switch
+// Every line of the control is in @NAME@.cc: it homes on the switch
 // @NAME@_home, then runs Motion Magic inside a fixed travel.
 // Positions count from that switch, not from where the motor powered on.
 // Until the switch has zeroed the motor, and again after a motor reset or a
@@ -180,75 +208,6 @@ class @PASCAL@ {
   using State = @PASCAL@State;
   using Homing = @PASCAL@Homing;
 
-  explicit @PASCAL@(talos::Node& node)
-      : motor_{node, "@NAME@"},
-        home_{node, "@NAME@_home"},
-        ds_{node},
-        target_{node},
-        state_{node.publish<State>(topics::kState)} {}
-
-  void update() {
-    // The switch reads false when closed, true when open.
-    const bool on_switch = home_.connected() && !home_.get();
-    const bool off_switch = home_.connected() && home_.get();
-    // Zero on the switch once the motor is at rest, so the first move does
-    // not start at homing speed.
-    if (!motor_.zeroed() && on_switch &&
-        std::abs(motor_.velocity()) < kRestRps) {
-      motor_.rezero(0.0);
-    }
-    if (motor_.zeroed()) {
-      push_ticks_ = 0;  // homed: a later re-home pushes from zero
-      if (off_switch) left_switch_ = true;
-    } else {
-      left_switch_ = false;  // a dropped zero homes and checks again
-    }
-    // Only a Driver Station that reports disabled clears a failure: not a
-    // release, a stale lane or a feedback blip, any of which would otherwise
-    // start another push into the stop.
-    if (ds_.connected() && !ds_.enabled()) {
-      failed_ = false;
-      push_ticks_ = 0;
-    }
-    // Still closed after the first move off it: the switch is stuck, or the
-    // zero is wrong. Stop before the move reaches kHomeMarginRot.
-    if (motor_.zeroed() && !left_switch_ &&
-        motor_.position() > kHomeMarginRot - kToleranceRot) {
-      failed_ = true;
-    }
-    const Target* t = target_.get();  // null: disabled, stale or released
-    const bool live = t != nullptr && motor_.connected() &&
-                      std::isfinite(t->position_rot()) && !failed_;
-    bool drove = false;
-    double goal = 0.0;
-    if (live && motor_.zeroed()) {
-      // Until the switch has opened, no farther than kHomeMarginRot.
-      const double top = left_switch_ ? kMaxRot : kHomeMarginRot;
-      goal = std::clamp(t->position_rot(), 0.0, top);
-      motor_.set_motion_magic(goal);
-      drove = true;
-    } else if (live && !on_switch) {
-      // The push is bounded: a switch that never closes (a cut wire reads
-      // open) would otherwise push into the stop while the button is held.
-      // The bound counts every push since the last zero or disable, so
-      // releasing and pressing again does not start a new one.
-      if (++push_ticks_ > kMaxPushTicks) {
-        failed_ = true;  // pushed long enough to cross the travel: no switch
-      } else {
-        motor_.set_voltage(kHomingVolts);  // toward the switch
-        drove = true;
-      }
-    }
-    // Otherwise nothing is set and the flush sends neutral.
-    const bool at_goal = drove && motor_.zeroed() &&
-                         std::abs(motor_.position() - goal) < kToleranceRot;
-    Homing homing = motor_.zeroed() ? Homing::HOMED : Homing::HOMING;
-    if (failed_) homing = Homing::FAILED;
-    state_.send(
-        State{drove, motor_.position(), motor_.connected(), at_goal, homing});
-  }
-
- private:
   // PLACEHOLDER values, sized for the simulation new_subsystem's `Next:`
   // describes. Set each for your mechanism before the robot drives it.
   //
@@ -272,6 +231,11 @@ class @PASCAL@ {
   // Slower than this the motor is at rest, and the switch may zero it.
   static constexpr double kRestRps = 0.05;
 
+  explicit @PASCAL@(talos::Node& node);
+
+  void update();
+
+ private:
   talos::Motor motor_;
   talos::DigitalInput home_;
   talos::DriverStation ds_;
@@ -285,8 +249,88 @@ class @PASCAL@ {
 }  // namespace @NAME@
 """
 
+CC_POSITION_RAW_IMPL = """\
+#include "@NAME@/@NAME@.h"
 
-CC_SOURCE = """\
+#include <algorithm>
+#include <cmath>
+
+@INCLUDES@
+
+namespace @NAME@ {
+
+@PASCAL@::@PASCAL@(talos::Node& node)
+    : motor_{node, "@NAME@"},
+      home_{node, "@NAME@_home"},
+      ds_{node},
+      target_{node},
+      state_{node.publish<State>(topics::kState)} {}
+
+void @PASCAL@::update() {
+  // The switch reads false when closed, true when open.
+  const bool on_switch = home_.connected() && !home_.get();
+  const bool off_switch = home_.connected() && home_.get();
+  // Zero on the switch once the motor is at rest, so the first move does
+  // not start at homing speed.
+  if (!motor_.zeroed() && on_switch && std::abs(motor_.velocity()) < kRestRps) {
+    motor_.rezero(0.0);
+  }
+  if (motor_.zeroed()) {
+    push_ticks_ = 0;  // homed: a later re-home pushes from zero
+    if (off_switch) left_switch_ = true;
+  } else {
+    left_switch_ = false;  // a dropped zero homes and checks again
+  }
+  // Only a Driver Station that reports disabled clears a failure: not a
+  // release, a stale lane or a feedback blip, any of which would otherwise
+  // start another push into the stop.
+  if (ds_.connected() && !ds_.enabled()) {
+    failed_ = false;
+    push_ticks_ = 0;
+  }
+  // Still closed after the first move off it: the switch is stuck, or the
+  // zero is wrong. Stop before the move reaches kHomeMarginRot.
+  if (motor_.zeroed() && !left_switch_ &&
+      motor_.position() > kHomeMarginRot - kToleranceRot) {
+    failed_ = true;
+  }
+  const Target* t = target_.get();  // null: disabled, stale or released
+  const bool live = t != nullptr && motor_.connected() &&
+                    std::isfinite(t->position_rot()) && !failed_;
+  bool drove = false;
+  double goal = 0.0;
+  if (live && motor_.zeroed()) {
+    // Until the switch has opened, no farther than kHomeMarginRot.
+    const double top = left_switch_ ? kMaxRot : kHomeMarginRot;
+    goal = std::clamp(t->position_rot(), 0.0, top);
+    motor_.set_motion_magic(goal);
+    drove = true;
+  } else if (live && !on_switch) {
+    // The push is bounded: a switch that never closes (a cut wire reads
+    // open) would otherwise push into the stop while the button is held.
+    // The bound counts every push since the last zero or disable, so
+    // releasing and pressing again does not start a new one.
+    if (++push_ticks_ > kMaxPushTicks) {
+      failed_ = true;  // pushed long enough to cross the travel: no switch
+    } else {
+      motor_.set_voltage(kHomingVolts);  // toward the switch
+      drove = true;
+    }
+  }
+  // Otherwise nothing is set and the flush sends neutral.
+  const bool at_goal = drove && motor_.zeroed() &&
+                       std::abs(motor_.position() - goal) < kToleranceRot;
+  Homing homing = motor_.zeroed() ? Homing::HOMED : Homing::HOMING;
+  if (failed_) homing = Homing::FAILED;
+  state_.send(
+      State{drove, motor_.position(), motor_.connected(), at_goal, homing});
+}
+
+}  // namespace @NAME@
+"""
+
+
+CC_MAIN = """\
 #include "@NAME@/@NAME@.h"
 
 TALOS_NODE(@NAME@::@PASCAL@)

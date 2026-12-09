@@ -20,6 +20,7 @@ talos_messages(
 
 cc_library(
     name = "wrist",
+    srcs = ["wrist.cc"],
     hdrs = ["wrist.h"],
     include_prefix = "wrist",
     strip_include_prefix = ".",
@@ -33,7 +34,7 @@ cc_library(
 
 talos_cc_node(
     name = "node",
-    srcs = ["wrist.cc"],
+    srcs = ["wrist_main.cc"],
     node_name = "wrist",
     deps = [":wrist"],
 )
@@ -53,6 +54,7 @@ cc_test(
     # Run from the consuming workspace too (//examples/external_subsystem).
     visibility = ["//visibility:public"],
     deps = [
+        ":messages",
         ":wrist",
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",
@@ -78,6 +80,7 @@ filegroup(
         "testdata/wrist.toml",
         "wrist.cc",
         "wrist.h",
+        "wrist_main.cc",
         "wrist_message.fbs",
     ],
     visibility = ["@talos//tools:__pkg__"],

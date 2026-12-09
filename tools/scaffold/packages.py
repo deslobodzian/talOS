@@ -13,18 +13,22 @@ from .common import (
 from .templates_cpp import (
     CC_BUILD,
     CC_HEADER,
+    CC_IMPL,
+    CC_MAIN,
     CC_POSITION_FIXTURE,
     CC_POSITION_HEADER,
+    CC_POSITION_IMPL,
     CC_POSITION_PARAMETERS,
     CC_POSITION_RAW_HEADER,
+    CC_POSITION_RAW_IMPL,
     CC_POSITION_RAW_TESTS,
     CC_POSITION_TESTS,
-    CC_SOURCE,
     CC_TEST,
     NAMESPACE_END,
 )
 from .templates_estimator import (
     CC_ESTIMATOR_HEADER,
+    CC_ESTIMATOR_IMPL,
     CC_ESTIMATOR_TEST,
     ESTIMATOR_DOC,
     ESTIMATOR_MESSAGES_BUILD,
@@ -82,10 +86,11 @@ def estimator_files(name, lang, talos=""):
     messages = fill(ESTIMATOR_MESSAGES_BUILD, **values)
     files = {"testdata/robot.toml": fill(ESTIMATOR_TESTDATA_ROBOT, **values)}
     if lang == "cpp":
-        node_includes = [f"{name}/topics.h", "geometry/geometry_generated.h",
-                         "talOS/node/node.h"]
+        hdr_includes = ["geometry/geometry_generated.h", "talOS/node/node.h"]
+        impl_includes = [f"{name}/topics.h"]
         test_includes = ["rules_cc/cc/runfiles/runfiles.h",
-                         f"{name}/{name}.h", "talOS/devices/testing.h",
+                         f"{name}/{name}.h", f"{name}/topics.h",
+                         "talOS/devices/testing.h",
                          "talOS/node/allocation_probe.h",
                          "talOS/node/testing.h"]
         # The node reads no devices; only its test drives SimHardware.
@@ -98,10 +103,12 @@ def estimator_files(name, lang, talos=""):
         files.update({
             "BUILD": build,
             f"{name}.h": fill(CC_ESTIMATOR_HEADER,
-                              INCLUDES=includes(node_includes),
+                              INCLUDES=includes(hdr_includes),
                               DOC="\n".join("// " + line for line in
                                             doc.splitlines()), **values),
-            f"{name}.cc": fill(CC_SOURCE, **values),
+            f"{name}.cc": fill(CC_ESTIMATOR_IMPL,
+                               INCLUDES=includes(impl_includes), **values),
+            f"{name}_main.cc": fill(CC_MAIN, **values),
             "node_test.cc": fill(CC_ESTIMATOR_TEST,
                                  INCLUDES=includes(test_includes), **values),
         })
@@ -186,11 +193,12 @@ def mechanism_files(name, lang, kind, raw=False, talos=""):
                     POSITION_FBS if kind == "position" else FBS)
     files = {f"{name}_message.fbs": fill(fbs_template, **values)}
     if lang == "cpp":
-        node_includes = [f"{name}/topics.h",
-                         f"{name}/{name}_message_generated.h",
-                         "talOS/devices/devices.h", "talOS/node/node.h"]
+        hdr_includes = [f"{name}/{name}_message_generated.h",
+                        "talOS/devices/devices.h", "talOS/node/node.h"]
+        impl_includes = [f"{name}/topics.h"]
         test_includes = ["rules_cc/cc/runfiles/runfiles.h",
-                         f"{name}/{name}.h", "talOS/devices/devices.h",
+                         f"{name}/{name}.h", f"{name}/topics.h",
+                         "talOS/devices/devices.h",
                          "talOS/devices/testing.h",
                          "talOS/node/allocation_probe.h",
                          "talOS/node/testing.h"]
@@ -207,6 +215,7 @@ def mechanism_files(name, lang, kind, raw=False, talos=""):
                      TEST_DEPS=bazel_list(cc_test_deps(name, talos)),
                      **values)
         hdr_template = CC_POSITION_HEADER if kind == "position" else CC_HEADER
+        impl_template = CC_POSITION_IMPL if kind == "position" else CC_IMPL
         cc_test = fill(CC_TEST, INCLUDES=includes(test_includes), **values)
         testdata_subsystem = CC_TESTDATA_SUBSYSTEM
         if kind == "position":
@@ -228,6 +237,7 @@ def mechanism_files(name, lang, kind, raw=False, talos=""):
             # The node's own homing and limits on its Motor and home switch:
             # no talOS/mechanisms, no parameter table.
             hdr_template = CC_POSITION_RAW_HEADER
+            impl_template = CC_POSITION_RAW_IMPL
             pascal_name = values["PASCAL"]
             cc_test = edited(cc_test, [
                 # A motor at rest on its home switch zeroes on its first tick.
@@ -262,7 +272,7 @@ def mechanism_files(name, lang, kind, raw=False, talos=""):
         elif kind == "position":
             # A thin node over talos::mechanisms::PositionMechanism, whose
             # name is both its motor and its parameter table.
-            node_includes.append("talOS/mechanisms/position_mechanism.h")
+            hdr_includes.append("talOS/mechanisms/position_mechanism.h")
             cc_test = edited(cc_test, [
                 # A motor on its home switch zeroes after home_samples ticks.
                 ("    sim.step(10ms);  // the mode is current before any lane "
@@ -280,9 +290,11 @@ def mechanism_files(name, lang, kind, raw=False, talos=""):
             testdata_subsystem = CC_POSITION_TESTDATA_SUBSYSTEM
         files.update({
             "BUILD": build,
-            f"{name}.h": fill(hdr_template, INCLUDES=includes(node_includes),
+            f"{name}.h": fill(hdr_template, INCLUDES=includes(hdr_includes),
                               **values),
-            f"{name}.cc": fill(CC_SOURCE, **values),
+            f"{name}.cc": fill(impl_template, INCLUDES=includes(impl_includes),
+                               **values),
+            f"{name}_main.cc": fill(CC_MAIN, **values),
             "node_test.cc": cc_test,
             "testdata/robot.toml": fill(CC_TESTDATA_ROBOT, **values),
             f"testdata/{name}.toml": fill(testdata_subsystem, **values),

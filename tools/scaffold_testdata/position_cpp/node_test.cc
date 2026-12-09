@@ -10,6 +10,7 @@
 #include <string>
 
 #include "position_cpp/position_cpp.h"
+#include "position_cpp/topics.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "talOS/devices/devices.h"
 #include "talOS/devices/testing.h"

@@ -18,6 +18,7 @@ talos_messages(
 
 cc_library(
     name = "localizer",
+    srcs = ["localizer.cc"],
     hdrs = ["localizer.h"],
     include_prefix = "localizer",
     strip_include_prefix = ".",
@@ -30,7 +31,7 @@ cc_library(
 
 talos_cc_node(
     name = "node",
-    srcs = ["localizer.cc"],
+    srcs = ["localizer_main.cc"],
     node_name = "localizer",
     deps = [":localizer"],
 )
@@ -47,6 +48,7 @@ cc_test(
     },
     deps = [
         ":localizer",
+        ":messages",
         "//talOS/devices:testing",
         "//talOS/node:allocation_probe",
         "//talOS/node:testing",

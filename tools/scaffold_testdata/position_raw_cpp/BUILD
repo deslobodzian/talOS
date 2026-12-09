@@ -18,6 +18,7 @@ talos_messages(
 
 cc_library(
     name = "position_raw_cpp",
+    srcs = ["position_raw_cpp.cc"],
     hdrs = ["position_raw_cpp.h"],
     include_prefix = "position_raw_cpp",
     strip_include_prefix = ".",
@@ -31,7 +32,7 @@ cc_library(
 
 talos_cc_node(
     name = "node",
-    srcs = ["position_raw_cpp.cc"],
+    srcs = ["position_raw_cpp_main.cc"],
     node_name = "position_raw_cpp",
     deps = [":position_raw_cpp"],
 )
@@ -49,6 +50,7 @@ cc_test(
         "TALOS_TEST_CONFIG": "$(rlocationpath testdata/robot.toml)",
     },
     deps = [
+        ":messages",
         ":position_raw_cpp",
         "//talOS/devices:testing",
         "//talOS/node:allocation_probe",

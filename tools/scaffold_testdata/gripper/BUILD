@@ -18,6 +18,7 @@ talos_messages(
 
 cc_library(
     name = "gripper",
+    srcs = ["gripper.cc"],
     hdrs = ["gripper.h"],
     include_prefix = "gripper",
     strip_include_prefix = ".",
@@ -31,7 +32,7 @@ cc_library(
 
 talos_cc_node(
     name = "node",
-    srcs = ["gripper.cc"],
+    srcs = ["gripper_main.cc"],
     node_name = "gripper",
     deps = [":gripper"],
 )
@@ -50,6 +51,7 @@ cc_test(
     },
     deps = [
         ":gripper",
+        ":messages",
         "//talOS/devices:testing",
         "//talOS/node:allocation_probe",
         "//talOS/node:testing",

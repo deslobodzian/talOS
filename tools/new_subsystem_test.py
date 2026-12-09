@@ -46,6 +46,7 @@ filegroup(
         "testdata/wrist.toml",
         "wrist.cc",
         "wrist.h",
+        "wrist_main.cc",
         "wrist_message.fbs",
     ],
     visibility = ["@talos//tools:__pkg__"],
@@ -683,7 +684,6 @@ class NewSubsystemTest(unittest.TestCase):
                                     "--raw"])
             self.assertEqual(exit_.exception.code, 2)
             self.assertIn("--raw", err.getvalue())
-
 
     # REQ-DEV-01
     def test_scaffolds_into_a_robot_repository_that_depends_on_talos(self):
