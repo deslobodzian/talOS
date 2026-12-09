@@ -17,6 +17,25 @@ exports_files([
     "workspace_status.sh",
 ])
 
+# Modular implementation of //tools:new_subsystem (templates, workspace layout,
+# Starlark BUILD editing, package assembly, and Next: guidance).
+py_library(
+    name = "scaffold_lib",
+    srcs = [
+        "scaffold/__init__.py",
+        "scaffold/common.py",
+        "scaffold/guidance.py",
+        "scaffold/packages.py",
+        "scaffold/starlark_edit.py",
+        "scaffold/templates_cpp.py",
+        "scaffold/templates_estimator.py",
+        "scaffold/templates_py.py",
+        "scaffold/templates_toml.py",
+        "scaffold/workspace.py",
+    ],
+    deps = [":sync_manifest_lib"],
+)
+
 # bazel run //tools:new_subsystem -- <name> --lang cpp|py [--type T [--raw]] (--robot R | --standalone DIR) [--dry-run]
 # Writes a node package under <robot>/main_processor/<name>/, adds it to that
 # robot's robot.toml and regenerates its manifest, or scaffolds a standalone
@@ -26,7 +45,10 @@ exports_files([
 py_binary(
     name = "new_subsystem",
     srcs = ["new_subsystem.py"],
-    deps = [":sync_manifest_lib"],
+    deps = [
+        ":scaffold_lib",
+        ":sync_manifest_lib",
+    ],
 )
 
 # naming::CheckNodeName's verdict on each name read from stdin, which
@@ -75,6 +97,7 @@ py_test(
     # :config_fuzz_test.
     tags = ["no_tsan"],  # ~70 resolver starts; single-threaded; see above
     deps = [
+        ":scaffold_lib",
         ":sync_manifest_lib",
         "@rules_python//python/runfiles",
     ],
@@ -100,7 +123,10 @@ py_test(
     env = {"DIO_PIN_VERDICTS": "$(rootpath :dio_pin_verdicts)"},
     legacy_create_init = False,
     main = "new_subsystem_pins_test.py",
-    deps = [":sync_manifest_lib"],
+    deps = [
+        ":scaffold_lib",
+        ":sync_manifest_lib",
+    ],
 )
 
 # bazel run //tools:new_robot -- <name> --standalone DIR
@@ -124,6 +150,7 @@ py_binary(
     ],
     deps = [
         ":bazel_query",
+        ":scaffold_lib",
         ":sync_manifest_lib",
     ],
 )
@@ -161,6 +188,7 @@ py_test(
     ],
     deps = [
         ":bazel_query",
+        ":scaffold_lib",
         ":sync_manifest_lib",
         "//talOS/python:talos",
         "@rules_python//python/runfiles",
@@ -212,6 +240,7 @@ py_test(
     ],
     deps = [
         ":bazel_query",
+        ":scaffold_lib",
         ":sync_manifest_lib",
         "//talOS/memory:shm_name",
         "@rules_python//python/runfiles",
@@ -370,6 +399,7 @@ py_test(
     main = "check_node_matrix_test.py",
     deps = [
         ":bazel_query",
+        ":scaffold_lib",
         ":sync_manifest_lib",
     ],
 )
@@ -849,7 +879,10 @@ py_test(
     legacy_create_init = False,
     main = "dependent_toml_test.py",
     tags = ["external"],
-    deps = [":sync_manifest_lib"],
+    deps = [
+        ":scaffold_lib",
+        ":sync_manifest_lib",
+    ],
 )
 
 # tools/prepush.sh sources prepush_robot_repository.sh for whether its
