@@ -5,8 +5,10 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "frc/trajectory/routine_grammar.h"
 #include "frc/trajectory/spatial_path.h"
 #include "frc/trajectory/spatial_path_internal.h"
 #include "frc/trajectory/trajectory.h"
@@ -150,6 +152,15 @@ void ValidateWaypoints(std::span<const SpatialWaypoint> waypoints) {
       throw std::invalid_argument("SpatialPath: waypoint " + std::to_string(i) +
                                   " tangent_strength must be finite positive");
     }
+    if (!(std::isfinite(wp.stop_dwell_s) && wp.stop_dwell_s >= 0.0)) {
+      throw std::invalid_argument(
+          "SpatialPath: waypoint " + std::to_string(i) +
+          " stop_dwell_s must be finite and non-negative");
+    }
+    if (!wp.stop && wp.stop_dwell_s > 0.0) {
+      throw std::invalid_argument("SpatialPath: waypoint " + std::to_string(i) +
+                                  " stop_dwell_s requires stop = true");
+    }
     if (i > 0) {
       const double dist = std::hypot(wp.x_m - waypoints[i - 1].x_m,
                                      wp.y_m - waypoints[i - 1].y_m);
@@ -160,6 +171,16 @@ void ValidateWaypoints(std::span<const SpatialWaypoint> waypoints) {
       }
     }
   }
+}
+
+bool IsValidSpatialEventAction(std::string_view action) {
+  if (action.empty()) return true;
+  if (IsValidRoutineIdentifier(action)) return true;
+  const RoutineStepParseResult parsed = ParseRoutineStep(action);
+  if (!parsed.ok() || !parsed.step.has_value()) return false;
+  const RoutineStepKind kind = parsed.step->kind;
+  return kind == RoutineStepKind::kStart || kind == RoutineStepKind::kStop ||
+         kind == RoutineStepKind::kDo;
 }
 
 BuiltSpline FitSpline(std::span<const SpatialWaypoint> waypoints) {

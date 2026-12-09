@@ -990,5 +990,395 @@ TEST(SpatialPathTest,
   EXPECT_GE(total_inputs, 600U);
 }
 
+// Guards: SpatialEventMarker::action (including empty vs routine identifier vs
+// start/stop/do step) and SpatialWaypoint::stop_dwell_s / SpatialPath::stops()
+// survive FromSpec, FromWaypoints, flipped, and SpatialEventCursor without
+// silent loss, while invalid actions or stop_dwell_s without stop=true fail
+// closed.
+// REQ-DEV-13, REQ-DEV-14
+TEST(SpatialPathTest, PreservesEventActionsAndStopDwellsAcrossFlipAndCursor) {
+  constexpr std::string_view kDoc = R"({
+    "version": 1,
+    "name": "actions_and_dwells",
+    "waypoints": [
+      {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0, "stop": false, "stop_dwell_s": 0.0},
+      {"x_m": 2.0, "y_m": 0.0, "yaw_rad": 0.5, "stop": true, "stop_dwell_s": 0.35},
+      {"x_m": 4.0, "y_m": 0.0, "yaw_rad": 1.0, "stop": true, "stop_dwell_s": 0.20}
+    ],
+    "events": [
+      {"name": "plain", "s_m": 0.0},
+      {"name": "ident", "s_m": 0.5, "action": "intake_on"},
+      {"name": "starter", "s_m": 1.0, "action": "start rollers"},
+      {"name": "timed_do", "s_m": 2.0, "action": "do aim timeout 1.5"},
+      {"name": "stop_id", "s_m": 3.0, "action": "stop SpinFlywheel"},
+      {"name": "stop_src", "s_m": 4.0, "action": "stop arm:auto"}
+    ]
+  })";
+  const SpatialPathSpecLoadResult spec_res =
+      ParseSpatialPathSpec(kDoc, "actions.path.json");
+  ASSERT_TRUE(spec_res) << spec_res.error;
+  const SpatialPath path = SpatialPath::FromSpec(spec_res.spec);
+
+  // Stop dwells are preserved in stops(), while stop_arc_lengths() stays
+  // interior-only for MpccController.
+  ASSERT_EQ(path.stop_arc_lengths().size(), 1U);
+  EXPECT_NEAR(path.stop_arc_lengths()[0], 2.0, 1e-4);
+  ASSERT_EQ(path.stops().size(), 2U);
+  EXPECT_NEAR(path.stops()[0].s_m, 2.0, 1e-4);
+  EXPECT_DOUBLE_EQ(path.stops()[0].dwell_s, 0.35);
+  EXPECT_NEAR(path.stops()[1].s_m, 4.0, 1e-4);
+  EXPECT_DOUBLE_EQ(path.stops()[1].dwell_s, 0.20);
+
+  // Estimated duration includes stop dwells.
+  SpatialPathSpec no_dwell_spec = spec_res.spec;
+  no_dwell_spec.waypoints[1].stop_dwell_s = 0.0;
+  no_dwell_spec.waypoints[2].stop_dwell_s = 0.0;
+  const SpatialPath no_dwell_path = SpatialPath::FromSpec(no_dwell_spec);
+  EXPECT_NEAR(
+      path.estimated_duration_s() - no_dwell_path.estimated_duration_s(), 0.55,
+      1e-9);
+
+  // Actions preserved verbatim (including empty string on "plain").
+  const std::vector<std::string> expected_actions{
+      "",
+      "intake_on",
+      "start rollers",
+      "do aim timeout 1.5",
+      "stop SpinFlywheel",
+      "stop arm:auto",
+  };
+  ASSERT_EQ(path.events().size(), expected_actions.size());
+  for (std::size_t i = 0; i < expected_actions.size(); ++i) {
+    EXPECT_EQ(path.events()[i].action, expected_actions[i]);
+  }
+
+  // SpatialEventCursor delivers actions without loss.
+  SpatialEventCursor cursor(path);
+  std::vector<std::string> cursor_actions;
+  cursor.advance(path.total_length_m(), [&](const SpatialEventMarker& m) {
+    cursor_actions.push_back(m.action);
+  });
+  EXPECT_EQ(cursor_actions, expected_actions);
+
+  // Alliance flips preserve both actions and stop dwells.
+  const FieldDimensions field{.length_m = 16.0, .width_m = 8.0};
+  for (const AllianceFlip flip :
+       {AllianceFlip::kRotate, AllianceFlip::kMirror}) {
+    const SpatialPath flipped = path.flipped(flip, field);
+    ASSERT_EQ(flipped.events().size(), expected_actions.size());
+    for (std::size_t i = 0; i < expected_actions.size(); ++i) {
+      EXPECT_EQ(flipped.events()[i].action, expected_actions[i]);
+    }
+    ASSERT_EQ(flipped.stops().size(), 2U);
+    EXPECT_DOUBLE_EQ(flipped.stops()[0].dwell_s, 0.35);
+    EXPECT_DOUBLE_EQ(flipped.stops()[1].dwell_s, 0.20);
+  }
+
+  // Fail closed on stop_dwell_s > 0 without stop=true and on invalid actions.
+  const std::vector<std::string_view> bad_docs{
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"stop_dwell_s":0.2},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"stop":false,"stop_dwell_s":0.1},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"e","s_m":0.5,"action":"mpcc other"}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"e","s_m":0.5,"action":"wait 0.5"}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"e","s_m":0.5,"action":"parallel do a & do b"}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"e","s_m":0.5,"action":"   "}]})",
+      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}],"events":[{"name":"e","s_m":0.5,"action":"-bad"}]})",
+  };
+  for (const std::string_view bad : bad_docs) {
+    EXPECT_FALSE(ParseSpatialPathSpec(bad, "bad.path.json")) << bad;
+  }
+
+  // Direct C++ FromWaypoints validation matches JSON validation.
+  const std::vector<SpatialWaypoint> dwell_without_stop{
+      {.x_m = 0.0,
+       .y_m = 0.0,
+       .yaw_rad = 0.0,
+       .stop = false,
+       .stop_dwell_s = 0.1},
+      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0},
+  };
+  EXPECT_THROW((void)SpatialPath::FromWaypoints(dwell_without_stop),
+               std::invalid_argument);
+  const std::vector<SpatialWaypoint> neg_dwell{
+      {.x_m = 0.0,
+       .y_m = 0.0,
+       .yaw_rad = 0.0,
+       .stop = true,
+       .stop_dwell_s = -0.1},
+      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0},
+  };
+  EXPECT_THROW((void)SpatialPath::FromWaypoints(neg_dwell),
+               std::invalid_argument);
+  const std::vector<SpatialWaypoint> good_wps{
+      {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0},
+      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0},
+  };
+  const std::vector<SpatialEventMarker> bad_marker{
+      {.name = "bad", .s_m = 1.0, .action = "mpcc other"},
+  };
+  EXPECT_THROW((void)SpatialPath::FromWaypoints(good_wps, {}, {}, bad_marker),
+               std::invalid_argument);
+}
+
+// Guards: EvaluateSpatialPath populates monotonic t_s (including interior and
+// final stop dwells so duration_s == samples.back().t_s), clamped tangential
+// accel_mps2, omega_radps == dheading_ds * speed_mps, and marker t_s & action.
+// REQ-DEV-15
+TEST(SpatialPathTest, EvaluateSpatialPathTimeParameterizationDwellsAndMarkers) {
+  const std::vector<SpatialWaypoint> wps_no_dwell{
+      {.x_m = 0.0,
+       .y_m = 0.0,
+       .yaw_rad = 0.0,
+       .tangent_rad = 0.0,
+       .stop = true},
+      {.x_m = 2.0,
+       .y_m = 0.5,
+       .yaw_rad = 0.6,
+       .stop = true,
+       .stop_dwell_s = 0.0},
+      {.x_m = 4.0,
+       .y_m = 0.0,
+       .yaw_rad = 1.2,
+       .stop = true,
+       .stop_dwell_s = 0.0},
+  };
+  std::vector<SpatialWaypoint> wps_with_dwell = wps_no_dwell;
+  wps_with_dwell[1].stop_dwell_s = 0.40;
+  wps_with_dwell[2].stop_dwell_s = 0.25;
+
+  const std::vector<SpatialEventMarker> markers{
+      {.name = "start_ev", .s_m = 0.0, .action = "intake_on"},
+      {.name = "mid_ev", .s_m = 1.5, .action = "do aim timeout 1.0"},
+      {.name = "end_ev", .s_m = 4.0, .action = ""},
+  };
+  const SpatialPath path_no_dwell =
+      SpatialPath::FromWaypoints(wps_no_dwell, {}, {}, markers);
+  const SpatialPath path_with_dwell =
+      SpatialPath::FromWaypoints(wps_with_dwell, {}, {}, markers);
+
+  SwerveDynamicModel model;
+  model.mass_kg = 55.0;
+  model.moment_of_inertia_kg_m2 = 5.5;
+  model.traction_coefficient = 1.1;
+  model.cg_height_m = 0.22;
+  model.drive_motor = DriveMotorSpec::KrakenX60(6.75, 80.0, 40.0, 12.0, 0.0);
+  model.battery = {12.6, 0.018, 4.0, 6.75, 0.0};
+  model.Validate();
+
+  const SpatialPathEvaluation eval_base =
+      EvaluateSpatialPath(path_no_dwell, model);
+  const SpatialPathEvaluation eval_dwell =
+      EvaluateSpatialPath(path_with_dwell, model);
+
+  ASSERT_FALSE(eval_dwell.samples.empty());
+  EXPECT_DOUBLE_EQ(eval_dwell.samples.front().t_s, 0.0);
+  EXPECT_DOUBLE_EQ(eval_dwell.duration_s, eval_dwell.samples.back().t_s);
+  EXPECT_DOUBLE_EQ(eval_base.duration_s, eval_base.samples.back().t_s);
+  EXPECT_NEAR(eval_dwell.duration_s - eval_base.duration_s, 0.65, 1e-9);
+
+  // Monotonic timestamps, bounded accel_mps2, and exact omega_radps.
+  const std::span<const SpatialSample> raw = path_with_dwell.samples();
+  bool saw_pos_accel = false;
+  bool saw_neg_accel = false;
+  bool saw_nonzero_omega = false;
+  for (std::size_t k = 0; k < eval_dwell.samples.size(); ++k) {
+    const SpatialEvalSample& s = eval_dwell.samples[k];
+    EXPECT_TRUE(std::isfinite(s.t_s));
+    EXPECT_TRUE(std::isfinite(s.accel_mps2));
+    EXPECT_TRUE(std::isfinite(s.omega_radps));
+    if (k > 0) {
+      EXPECT_GT(s.t_s, eval_dwell.samples[k - 1].t_s);
+    }
+    EXPECT_LE(std::abs(s.accel_mps2), raw[k].max_linear_accel_mps2 + 1e-9);
+    EXPECT_NEAR(s.omega_radps, raw[k].dheading_ds * s.speed_mps, 1e-12);
+    if (s.accel_mps2 > 0.5) saw_pos_accel = true;
+    if (s.accel_mps2 < -0.5) saw_neg_accel = true;
+    if (std::abs(s.omega_radps) > 0.1) saw_nonzero_omega = true;
+  }
+  EXPECT_TRUE(saw_pos_accel);
+  EXPECT_TRUE(saw_neg_accel);
+  EXPECT_TRUE(saw_nonzero_omega);
+
+  // Interior and final stop samples include their configured dwell_s.
+  const double step_m = path_with_dwell.total_length_m() /
+                        static_cast<double>(eval_dwell.samples.size() - 1);
+  const auto stop_idx = static_cast<std::size_t>(
+      std::llround(path_with_dwell.stop_arc_lengths()[0] / step_m));
+  ASSERT_GT(stop_idx, 0U);
+  EXPECT_GE(
+      eval_dwell.samples[stop_idx].t_s - eval_dwell.samples[stop_idx - 1].t_s,
+      0.40);
+  EXPECT_GE(eval_dwell.samples.back().t_s -
+                eval_dwell.samples[eval_dwell.samples.size() - 2].t_s,
+            0.25);
+
+  // Markers carry trigger times t_s and actions verbatim.
+  ASSERT_EQ(eval_dwell.markers.size(), 3U);
+  EXPECT_DOUBLE_EQ(eval_dwell.markers[0].t_s, 0.0);
+  EXPECT_EQ(eval_dwell.markers[0].action, "intake_on");
+  EXPECT_GT(eval_dwell.markers[1].t_s, 0.0);
+  EXPECT_LT(eval_dwell.markers[1].t_s, eval_dwell.duration_s);
+  EXPECT_EQ(eval_dwell.markers[1].action, "do aim timeout 1.0");
+  EXPECT_LE(eval_dwell.markers[1].t_s, eval_dwell.markers[2].t_s);
+  EXPECT_LE(eval_dwell.markers[2].t_s, eval_dwell.duration_s);
+  EXPECT_TRUE(eval_dwell.markers[2].action.empty());
+}
+
+// Guards: SpatialPathSpecFromTrajectory converts Choreo trajectories (curved,
+// multi-split with events, v3 swerve, and non-identifier event names) into
+// editable specs that round-trip through JSON, build valid SpatialPaths, keep
+// splits as stop=true, map kinematics & events, and track original geometry.
+// REQ-DEV-13, REQ-DEV-14
+TEST(SpatialPathTest, ConvertsChoreoTrajectoriesToEditableSpatialPathSpec) {
+  // 1. Half-circle curve (~6.28 m): editable waypoint count & tight tracking.
+  {
+    const LoadResult loaded =
+        LoadChoreoFile(FixturePath("TALOS_TRAJECTORY_CURVE"));
+    ASSERT_TRUE(loaded) << loaded.error;
+    const SpatialPathSpec spec = SpatialPathSpecFromTrajectory(
+        loaded.trajectory, "curve_edit", 1.0, 0.25);
+    EXPECT_EQ(spec.name, "curve_edit");
+    EXPECT_DOUBLE_EQ(spec.default_corridor_m, 0.25);
+    EXPECT_GE(spec.waypoints.size(), 4U);
+    EXPECT_LE(spec.waypoints.size(), 16U);
+    EXPECT_GT(spec.default_max_speed_mps, 3.0);
+    EXPECT_GT(spec.default_max_accel_mps2, 5.0);
+    for (const SpatialWaypointSpec& wp : spec.waypoints) {
+      EXPECT_TRUE(wp.tangent_rad.has_value());
+    }
+
+    const SpatialPath path = SpatialPath::FromSpec(spec);
+    ASSERT_FALSE(path.empty());
+    const std::string json = SerializeSpatialPathSpec(spec);
+    ASSERT_TRUE(ParseSpatialPathSpec(json, "curve_edit.path.json"));
+
+    double s_hint = 0.0;
+    const double total_t = loaded.trajectory.total_time_s();
+    for (int i = 0; i <= 40; ++i) {
+      const double t = total_t * static_cast<double>(i) / 40.0;
+      const TrajectorySample ts = loaded.trajectory.sample(t);
+      const double s_proj = path.project(ts.x_m, ts.y_m, s_hint, 0.5, 2.0);
+      s_hint = s_proj;
+      const SpatialSample ss = path.sample(s_proj);
+      EXPECT_LT(std::hypot(ss.x_m - ts.x_m, ss.y_m - ts.y_m), 0.05);
+      EXPECT_LT(std::abs(WrapAngle(ss.heading_rad - ts.heading_rad)), 0.15);
+    }
+  }
+
+  // 2. Multi-split L-path with events: preserves split as stop=true, zero
+  // corner overshoot, and maps EventMarkers with action = name.
+  {
+    const LoadResult loaded =
+        LoadChoreoFile(FixturePath("TALOS_TRAJECTORY_SPLITS_EVENTS"));
+    ASSERT_TRUE(loaded) << loaded.error;
+    const SpatialPathSpec spec = SpatialPathSpecFromTrajectory(
+        loaded.trajectory, "splits_edit", 1.0, 0.20);
+    EXPECT_GE(spec.waypoints.size(), 3U);
+    EXPECT_LE(spec.waypoints.size(), 12U);
+
+    const SpatialPath path = SpatialPath::FromSpec(spec);
+    ASSERT_EQ(path.stop_arc_lengths().size(), 1U);
+    const SpatialSample split_pt = path.sample(path.stop_arc_lengths()[0]);
+    EXPECT_NEAR(split_pt.x_m, 4.0, 1e-3);
+    EXPECT_NEAR(split_pt.y_m, 2.0, 1e-3);
+
+    ASSERT_EQ(spec.events.size(), loaded.trajectory.events().size());
+    for (std::size_t i = 0; i < spec.events.size(); ++i) {
+      const EventMarker& ev = loaded.trajectory.events()[i];
+      EXPECT_EQ(spec.events[i].name, ev.name);
+      EXPECT_EQ(spec.events[i].action, ev.name);
+      const TrajectorySample ts = loaded.trajectory.sample(ev.t_s);
+      const SpatialSample ss = path.sample(spec.events[i].s_m);
+      EXPECT_LT(std::hypot(ss.x_m - ts.x_m, ss.y_m - ts.y_m), 0.03);
+    }
+
+    double s_hint = 0.0;
+    const double total_t = loaded.trajectory.total_time_s();
+    for (int i = 0; i <= 40; ++i) {
+      const double t = total_t * static_cast<double>(i) / 40.0;
+      const TrajectorySample ts = loaded.trajectory.sample(t);
+      const double s_proj = path.project(ts.x_m, ts.y_m, s_hint, 0.5, 2.0);
+      s_hint = s_proj;
+      const SpatialSample ss = path.sample(s_proj);
+      EXPECT_LT(std::hypot(ss.x_m - ts.x_m, ss.y_m - ts.y_m), 0.02);
+    }
+    ASSERT_TRUE(ParseSpatialPathSpec(SerializeSpatialPathSpec(spec),
+                                     "splits_edit.path.json"));
+  }
+
+  // 3. Choreo v3 swerve fixture (3 samples + 2 markers + ~pi heading turn).
+  {
+    const LoadResult loaded =
+        LoadChoreoFile(FixturePath("TALOS_TRAJECTORY_CHOREO_V3_SWERVE"));
+    ASSERT_TRUE(loaded) << loaded.error;
+    const SpatialPathSpec spec =
+        SpatialPathSpecFromTrajectory(loaded.trajectory, "v3_edit");
+    const SpatialPath path = SpatialPath::FromSpec(spec);
+    ASSERT_FALSE(path.empty());
+    ASSERT_EQ(spec.events.size(), 2U);
+    EXPECT_EQ(spec.events[0].action, "Marker");
+    EXPECT_EQ(spec.events[1].action, "Marker");
+    ASSERT_TRUE(ParseSpatialPathSpec(SerializeSpatialPathSpec(spec),
+                                     "v3_edit.path.json"));
+  }
+
+  // 4. Synthetic Hermite trajectory with a non-identifier event name and >pi
+  // heading rotation still round-trips through JSON and SpatialPath::FromSpec.
+  {
+    const Trajectory hermite_traj(
+        {
+            {.t_s = 0.0,
+             .x_m = 0.0,
+             .y_m = 0.0,
+             .heading_rad = 0.0,
+             .vx_mps = 1.5},
+            {.t_s = 1.0,
+             .x_m = 1.5,
+             .y_m = 0.0,
+             .heading_rad = 2.0,
+             .vx_mps = 1.5},
+            {.t_s = 2.0,
+             .x_m = 3.0,
+             .y_m = 0.0,
+             .heading_rad = 4.0,
+             .vx_mps = 1.5},
+        },
+        Interpolation::kHermite,
+        {{.name = "Drop Piece", .t_s = 1.0},
+         {.name = "intake_on", .t_s = 1.5}});
+    const SpatialPathSpec spec =
+        SpatialPathSpecFromTrajectory(hermite_traj, "hermite_edit", 1.0, 0.25);
+    ASSERT_EQ(spec.events.size(), 2U);
+    EXPECT_EQ(spec.events[0].name, "Drop Piece");
+    EXPECT_TRUE(spec.events[0].action.empty());
+    EXPECT_EQ(spec.events[1].action, "intake_on");
+    const SpatialPath path = SpatialPath::FromSpec(spec);
+    EXPECT_NEAR(path.sample(path.total_length_m()).heading_rad, 4.0, 0.05);
+    ASSERT_TRUE(ParseSpatialPathSpec(SerializeSpatialPathSpec(spec),
+                                     "hermite_edit.path.json"));
+  }
+
+  // 5. Invalid inputs throw std::invalid_argument.
+  const Trajectory empty_traj;
+  EXPECT_THROW((void)SpatialPathSpecFromTrajectory(empty_traj, "empty"),
+               std::invalid_argument);
+  const Trajectory zero_len({
+      {.t_s = 0.0, .x_m = 1.0, .y_m = 1.0, .heading_rad = 0.0},
+      {.t_s = 1.0, .x_m = 1.0, .y_m = 1.0, .heading_rad = 0.0},
+  });
+  EXPECT_THROW((void)SpatialPathSpecFromTrajectory(zero_len, "zero"),
+               std::invalid_argument);
+  const Trajectory short_line({
+      {.t_s = 0.0, .x_m = 0.0, .y_m = 0.0, .heading_rad = 0.0, .vx_mps = 1.0},
+      {.t_s = 1.0, .x_m = 1.0, .y_m = 0.0, .heading_rad = 0.0, .vx_mps = 1.0},
+  });
+  EXPECT_THROW((void)SpatialPathSpecFromTrajectory(short_line, "bad", 0.0),
+               std::invalid_argument);
+  EXPECT_THROW(
+      (void)SpatialPathSpecFromTrajectory(
+          short_line, "bad", 1.0, std::numeric_limits<double>::quiet_NaN()),
+      std::invalid_argument);
+}
+
 }  // namespace
 }  // namespace frc::trajectory

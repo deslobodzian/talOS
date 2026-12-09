@@ -150,7 +150,12 @@ TEST(NoAllocationTest, SpatialMpccAndDynamicModelDoNotAllocate) {
   const std::vector<SpatialWaypoint> wps{
       {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0, .corridor_m = 0.25},
       {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.3, .corridor_m = 0.20},
-      {.x_m = 4.5, .y_m = 0.5, .yaw_rad = 0.0, .corridor_m = 0.25},
+      {.x_m = 4.5,
+       .y_m = 0.5,
+       .yaw_rad = 0.0,
+       .corridor_m = 0.25,
+       .stop = true,
+       .stop_dwell_s = 0.25},
   };
   const std::vector<SpatialZone> zones{
       {.s_start_m = 1.0, .s_end_m = 3.0, .corridor_m = 0.15},
@@ -160,9 +165,9 @@ TEST(NoAllocationTest, SpatialMpccAndDynamicModelDoNotAllocate) {
       {.x_m = 3.2, .y_m = 0.4, .radius_m = 0.30},
   };
   const std::vector<SpatialEventMarker> markers{
-      {.name = "start", .s_m = 0.0},
-      {.name = "mid", .s_m = 2.0},
-      {.name = "end", .s_m = 4.0},
+      {.name = "start", .s_m = 0.0, .action = "start intake"},
+      {.name = "mid", .s_m = 2.0, .action = "do aim timeout 1.0"},
+      {.name = "end", .s_m = 4.0, .action = "stop intake"},
   };
   const SpatialPath path =
       SpatialPath::FromWaypoints(wps, zones, obstacles, markers);
@@ -207,8 +212,13 @@ TEST(NoAllocationTest, SpatialMpccAndDynamicModelDoNotAllocate) {
     s_hint = s_proj;
     const SpatialSample sp = path.sample(s_proj);
     sink += sp.x_m + sp.curvature_radpm;
-    cursor.advance(s_proj,
-                   [&](const SpatialEventMarker& /*m*/) { ++fired_events; });
+    for (const SpatialStop& st : path.stops()) {
+      sink += st.s_m + st.dwell_s;
+    }
+    cursor.advance(s_proj, [&](const SpatialEventMarker& m) {
+      ++fired_events;
+      sink += static_cast<double>(m.action.size());
+    });
 
     const talos::geometry::SE2<double> pose(
         yaw, talos::geometry::SE2<double>::Vector2(x, y));

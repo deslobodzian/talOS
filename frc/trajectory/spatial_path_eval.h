@@ -28,6 +28,9 @@ struct SpatialEvalSample {
   // unused module slots are 0.0; 0.0 when traction_coefficient <= 0).
   std::array<double, SwerveDynamicModel::kMaxModules> wheel_grip{};
   double voltage_v = 0.0;
+  double t_s = 0.0;
+  double accel_mps2 = 0.0;
+  double omega_radps = 0.0;
 };
 
 // Evaluated minimum clearance to one circular obstacle along the path.
@@ -37,12 +40,14 @@ struct SpatialEvalObstacle {
   bool collided = false;
 };
 
-// Evaluated field pose of one spatial event marker.
+// Evaluated field pose, trigger time, and action of one spatial event marker.
 struct SpatialEvalMarker {
   std::string name;
   double s_m = 0.0;
   double x_m = 0.0;
   double y_m = 0.0;
+  double t_s = 0.0;
+  std::string action;
 };
 
 // Complete physics evaluation summary for a SpatialPath.

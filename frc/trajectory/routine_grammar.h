@@ -10,22 +10,30 @@
 //   follow <traj> [split <index>]
 //   drive_to <pose>
 //   wait <seconds>
-//   do <action>
+//   do <action> [timeout <seconds>]
 //   start <action>
-//   stop <subsystem>[:<source>]
+//   stop <target> | <subsystem>:<source>
+//   parallel <branch1> & <branch2> [& ...]
+//   deadline <leader> & <branch2> [& ...]
+//   race <branch1> & <branch2> [& ...]
 
 #include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace frc::trajectory {
 
-// Minimum wait duration (s) accepted by ParseRoutineStep and formatted by
-// FormatRoutineStep; matches FormatRoutineStep's `%.6f` rounding floor so
+// Minimum wait/timeout duration (s) accepted by ParseRoutineStep and formatted
+// by FormatRoutineStep; matches FormatRoutineStep's `%.6f` rounding floor so
 // `FormatRoutineStep(*ParseRoutineStep(s).step)` is total on every accepted
-// wait step.
+// step.
 inline constexpr double kMinRoutineWait_s = 1e-5;
+
+// Maximum number of concurrent leaf branches permitted in a compound routine
+// step (`parallel`, `deadline`, `race`).
+inline constexpr std::size_t kMaxCompoundBranches = 4;
 
 enum class RoutineStepKind {
   kMpcc,
@@ -35,12 +43,15 @@ enum class RoutineStepKind {
   kDo,
   kStart,
   kStop,
+  kParallel,
+  kDeadline,
+  kRace,
 };
 
 struct RoutineStep {
   RoutineStepKind kind = RoutineStepKind::kWait;
   // Primary identifier: path (kMpcc), trajectory (kFollow), pose (kDriveTo),
-  // action (kDo / kStart), or subsystem (kStop).
+  // action (kDo / kStart), or action/subsystem (kStop).
   std::string target;
   // Optional zero-based split index for `follow <traj> split <index>`.
   std::optional<std::size_t> split_index;
@@ -49,6 +60,12 @@ struct RoutineStep {
   // Wait duration in seconds for `wait <seconds>` (finite, in
   // [kMinRoutineWait_s, kMaxTime_s]).
   double wait_s = 0.0;
+  // Optional timeout duration in seconds for `do <action> timeout <seconds>`
+  // (finite, in [kMinRoutineWait_s, kMaxTime_s]).
+  std::optional<double> timeout_s;
+  // Concurrent non-compound leaf branches for `parallel`, `deadline`, and
+  // `race` (2..kMaxCompoundBranches entries).
+  std::vector<RoutineStep> branches;
 
   bool operator==(const RoutineStep& other) const = default;
 };

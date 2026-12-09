@@ -5,6 +5,7 @@
 // Not part of the public `//frc/trajectory` header surface.
 
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "frc/trajectory/spatial_path.h"
@@ -17,6 +18,11 @@ inline constexpr double kLengthEps_m = 1e-4;
 
 // Minimum non-zero chord or tangent length.
 inline constexpr double kMinChord_m = 1e-6;
+
+// Schema scalar bounds shared between JSON parsing and trajectory conversion
+// so serialized specs never underflow trimmed `%.6f` formatting or overflow.
+inline constexpr double kMinPositiveSpecValue = 1e-5;
+inline constexpr double kMaxSpecScalarValue = 1e6;
 
 struct Vec2 {
   double x = 0;
@@ -47,6 +53,10 @@ Vec2 EvalDeriv2(const HermiteSegment& seg, double u);
 double InvertArcLength(const HermiteSegment& seg, double target_s);
 
 void ValidateWaypoints(std::span<const SpatialWaypoint> waypoints);
+
+// Returns true iff `action` is empty, a valid routine identifier, or a valid
+// `start`, `stop`, or `do` routine step string.
+bool IsValidSpatialEventAction(std::string_view action);
 
 // Fits cubic Hermite segments using centripetal Catmull-Rom unit tangents
 // (angle bisector of unit chords), honoring explicit `tangent_rad` and

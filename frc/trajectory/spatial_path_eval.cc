@@ -12,8 +12,16 @@
 namespace frc::trajectory {
 namespace {
 
-constexpr double kMinEvalSpeedMps = 0.15;
-constexpr double kMaxHeadingCurvRadpm2 = 50.0;
+constexpr double kMinEvalSpeed_mps = 0.15;
+constexpr double kMaxHeadingCurv_radpm2 = 50.0;
+constexpr double kMinSegmentDs_m = 1e-9;
+constexpr double kMinStopSpeedEps_mps = 1e-6;
+constexpr double kMinHeadingRateEps_radpm = 1e-6;
+constexpr double kMinForceEps_n = 1e-6;
+constexpr double kSaturatedGripCap = 9.99;
+constexpr double kSpeedClampEps_mps = 1e-3;
+constexpr double kGripClampThreshold = 0.99;
+constexpr int kFeasibilityBisectIters = 12;
 
 // Exact minimum-norm wrench distribution f = A^+ w for evaluation.
 bool DistributeWrenchEval(
@@ -107,7 +115,7 @@ double MaxFeasibleSegmentAccel(const SwerveDynamicModel& model,
 
   double lo = 0.0;
   double hi = a_req;
-  for (int iter = 0; iter < 12; ++iter) {
+  for (int iter = 0; iter < kFeasibilityBisectIters; ++iter) {
     const double mid = 0.5 * (lo + hi);
     if (both_feasible(mid)) {
       lo = mid;
@@ -137,10 +145,10 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
     for (std::size_t k = 0; k < n; ++k) {
       const std::size_t i0 = (k == 0) ? 0 : k - 1;
       const std::size_t i1 = (k + 1 < n) ? k + 1 : n - 1;
-      const double ds = std::max(1e-9, raw[i1].s_m - raw[i0].s_m);
+      const double ds = std::max(kMinSegmentDs_m, raw[i1].s_m - raw[i0].s_m);
       d2heading_ds2[k] =
           std::clamp((raw[i1].dheading_ds - raw[i0].dheading_ds) / ds,
-                     -kMaxHeadingCurvRadpm2, kMaxHeadingCurvRadpm2);
+                     -kMaxHeadingCurv_radpm2, kMaxHeadingCurv_radpm2);
     }
   }
 
@@ -159,7 +167,7 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
         std::max(eval.max_requested_speed_mps, raw[k].max_linear_mps);
     double v_hi = std::min(raw[k].max_linear_mps, v_dyn_max);
     const double abs_dpsi = std::abs(raw[k].dheading_ds);
-    if (abs_dpsi > 1e-6 && w_max > 0.0) {
+    if (abs_dpsi > kMinHeadingRateEps_radpm && w_max > 0.0) {
       v_hi = std::min(v_hi, w_max / abs_dpsi);
     }
     v_hi = std::max(0.0, v_hi);
@@ -181,7 +189,7 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
     if (v_hi > 0.0 && !steady_ok(v_hi)) {
       double lo = 0.0;
       double hi = v_hi;
-      for (int iter = 0; iter < 12; ++iter) {
+      for (int iter = 0; iter < kFeasibilityBisectIters; ++iter) {
         const double mid = 0.5 * (lo + hi);
         if (steady_ok(mid)) {
           lo = mid;
@@ -196,7 +204,7 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
   }
 
   // Enforce rest at endpoints and interior stop waypoints.
-  if (raw.front().speed_hint_mps <= 1e-6) speed.front() = 0.0;
+  if (raw.front().speed_hint_mps <= kMinStopSpeedEps_mps) speed.front() = 0.0;
   speed.back() = 0.0;
   const double step_m =
       (n > 1) ? (path.total_length_m() / static_cast<double>(n - 1)) : 0.0;
@@ -214,7 +222,7 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
   for (std::size_t k = 1; k < n; ++k) {
     const double v_prev = speed[k - 1];
     if (speed[k] <= v_prev) continue;
-    const double ds = std::max(1e-9, raw[k].s_m - raw[k - 1].s_m);
+    const double ds = std::max(kMinSegmentDs_m, raw[k].s_m - raw[k - 1].s_m);
     const double a_needed =
         (speed[k] * speed[k] - v_prev * v_prev) / (2.0 * ds);
     const double a_req = std::min({raw[k - 1].max_linear_accel_mps2,
@@ -232,7 +240,7 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
   for (std::size_t k = n - 1; k > 0; --k) {
     const double v_next = speed[k];
     if (speed[k - 1] <= v_next) continue;
-    const double ds = std::max(1e-9, raw[k].s_m - raw[k - 1].s_m);
+    const double ds = std::max(kMinSegmentDs_m, raw[k].s_m - raw[k - 1].s_m);
     const double a_needed =
         (speed[k - 1] * speed[k - 1] - v_next * v_next) / (2.0 * ds);
     const double a_req = std::min({raw[k - 1].max_linear_accel_mps2,
@@ -244,10 +252,30 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
     speed[k - 1] = std::min(speed[k - 1], v_prev);
   }
 
+  // Map configured stop dwells onto their corresponding sample indices so
+  // `t_s` and `duration_s` reflect every stop dwell.
+  std::vector<double> dwell_at_sample(n, 0.0);
+  if (step_m > 0.0) {
+    for (const SpatialStop& stop : path.stops()) {
+      if (std::isfinite(stop.dwell_s) && stop.dwell_s > 0.0) {
+        const auto idx = std::min<std::size_t>(
+            static_cast<std::size_t>(std::llround(stop.s_m / step_m)), n - 1);
+        dwell_at_sample[idx] += stop.dwell_s;
+      }
+    }
+  } else if (n == 1) {
+    for (const SpatialStop& stop : path.stops()) {
+      if (std::isfinite(stop.dwell_s) && stop.dwell_s > 0.0) {
+        dwell_at_sample[0] += stop.dwell_s;
+      }
+    }
+  }
+
   // Stage 4: Evaluate per-sample physical tire grip ||f_i|| / (mu * N_i),
-  // sagged bus voltage, and total cycle time.
+  // sagged bus voltage, monotonic timestamps `t_s`, tangential acceleration,
+  // yaw rate, and total cycle time.
   eval.samples.resize(n);
-  double duration = 0.0;
+  double t_s = 0.0;
   const double moi = model.effective_moi_kg_m2();
   std::array<double, SwerveDynamicModel::kMaxModules> mod_xs{};
   std::array<double, SwerveDynamicModel::kMaxModules> mod_ys{};
@@ -263,19 +291,23 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
     const double vk = speed[k];
     eval.max_actual_speed_mps = std::max(eval.max_actual_speed_mps, vk);
 
-    if (k + 1 < n) {
-      const double ds = std::max(0.0, raw[k + 1].s_m - rk.s_m);
-      const double v_mid = 0.5 * (vk + speed[k + 1]);
-      duration += ds / std::max(v_mid, kMinEvalSpeedMps);
+    if (k > 0) {
+      const double ds = std::max(0.0, rk.s_m - raw[k - 1].s_m);
+      t_s += (2.0 * ds) / std::max(speed[k - 1] + vk, kMinEvalSpeed_mps);
+      t_s += dwell_at_sample[k];
+    } else if (n == 1) {
+      t_s += dwell_at_sample[0];
     }
 
     double a_tan = 0.0;
     if (n >= 2) {
       const std::size_t i0 = (k == 0) ? 0 : k - 1;
       const std::size_t i1 = (k + 1 < n) ? k + 1 : n - 1;
-      const double ds = std::max(1e-9, raw[i1].s_m - raw[i0].s_m);
+      const double ds = std::max(kMinSegmentDs_m, raw[i1].s_m - raw[i0].s_m);
       a_tan = (speed[i1] * speed[i1] - speed[i0] * speed[i0]) / (2.0 * ds);
     }
+    const double a_bound = std::max(0.0, rk.max_linear_accel_mps2);
+    a_tan = std::isfinite(a_tan) ? std::clamp(a_tan, -a_bound, a_bound) : 0.0;
 
     const double tx = std::cos(rk.tangent_rad);
     const double ty = std::sin(rk.tangent_rad);
@@ -306,6 +338,15 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
     out.speed_limit_mps = speed_limit[k];
     out.voltage_v = model.PredictSupplyVoltageBody(
         vx_b, vy_b, omega, ax_b, ay_b, alpha, supply_voltage_v);
+    out.t_s = t_s;
+    out.accel_mps2 = a_tan;
+    out.omega_radps = omega;
+
+    // A start-waypoint dwell delays departure from sample 0 while keeping
+    // sample 0 stamped at t_s = 0.0 and preserving duration_s == back().t_s.
+    if (k == 0 && n > 1) {
+      t_s += dwell_at_sample[0];
+    }
 
     std::array<double, SwerveDynamicModel::kMaxModules> fx_i{};
     std::array<double, SwerveDynamicModel::kMaxModules> fy_i{};
@@ -324,21 +365,22 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
         const double f_mag = std::hypot(fx_i[i], fy_i[i]);
         const double f_cap = model.traction_coefficient * normals[i];
         double grip = 0.0;
-        if (f_cap > 1e-6) {
+        if (f_cap > kMinForceEps_n) {
           grip = f_mag / f_cap;
-        } else if (f_mag > 1e-6) {
-          grip = 9.99;
+        } else if (f_mag > kMinForceEps_n) {
+          grip = kSaturatedGripCap;
         }
         out.wheel_grip[i] = grip;
         sample_max_grip = std::max(sample_max_grip, grip);
       }
     }
     eval.max_wheel_grip = std::max(eval.max_wheel_grip, sample_max_grip);
-    if (speed_limit[k] < rk.max_linear_mps - 1e-3 || sample_max_grip > 0.99) {
+    if (speed_limit[k] < rk.max_linear_mps - kSpeedClampEps_mps ||
+        sample_max_grip > kGripClampThreshold) {
       ++eval.clamped_samples;
     }
   }
-  eval.duration_s = duration;
+  eval.duration_s = t_s;
 
   // Obstacle clearances.
   eval.obstacles.reserve(path.obstacles().size());
@@ -356,11 +398,35 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
          min_clear, min_clear < 0.0});
   }
 
-  // Event marker poses.
+  // Event marker poses, trigger times, and actions.
   eval.markers.reserve(path.events().size());
   for (const SpatialEventMarker& ev : path.events()) {
     const SpatialSample sp = path.sample(ev.s_m);
-    eval.markers.push_back({ev.name, ev.s_m, sp.x_m, sp.y_m});
+    double marker_t_s = 0.0;
+    if (n == 1) {
+      marker_t_s = eval.samples[0].t_s;
+    } else if (ev.s_m <= raw.front().s_m) {
+      marker_t_s = eval.samples.front().t_s;
+    } else if (ev.s_m >= raw.back().s_m) {
+      marker_t_s = eval.samples.back().t_s;
+    } else if (step_m > 0.0) {
+      const double scaled = ev.s_m / step_m;
+      const auto idx =
+          std::min<std::size_t>(static_cast<std::size_t>(scaled), n - 2);
+      const double ds_seg = raw[idx + 1].s_m - raw[idx].s_m;
+      const double alpha =
+          ds_seg > 0.0 ? std::clamp((ev.s_m - raw[idx].s_m) / ds_seg, 0.0, 1.0)
+                       : 0.0;
+      const double t_depart =
+          eval.samples[idx].t_s + (idx == 0 ? dwell_at_sample[0] : 0.0);
+      const double t_arrive =
+          eval.samples[idx + 1].t_s - dwell_at_sample[idx + 1];
+      marker_t_s = (alpha >= 1.0 - kMinSegmentDs_m)
+                       ? eval.samples[idx + 1].t_s
+                       : t_depart + alpha * (t_arrive - t_depart);
+    }
+    eval.markers.push_back(
+        {ev.name, ev.s_m, sp.x_m, sp.y_m, marker_t_s, ev.action});
   }
 
   return eval;

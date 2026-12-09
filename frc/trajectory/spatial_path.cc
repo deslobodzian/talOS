@@ -79,12 +79,13 @@ SpatialPath::SpatialPath(std::vector<SpatialSample> samples,
                          std::vector<SpatialEventMarker> events,
                          std::vector<SpatialObstacle> obstacles,
                          std::vector<double> stop_arc_lengths,
-                         double total_length_m, double step_m,
-                         double estimated_duration_s)
+                         std::vector<SpatialStop> stops, double total_length_m,
+                         double step_m, double estimated_duration_s)
     : samples_(std::move(samples)),
       events_(std::move(events)),
       obstacles_(std::move(obstacles)),
       stop_arc_lengths_(std::move(stop_arc_lengths)),
+      stops_(std::move(stops)),
       total_length_m_(total_length_m),
       step_m_(step_m),
       estimated_duration_s_(estimated_duration_s),
@@ -163,8 +164,13 @@ SpatialPath SpatialPath::FromWaypoints(
       throw std::invalid_argument("SpatialPath: marker '" + mk.name +
                                   "' s_m is outside [0, total_length_m]");
     }
+    if (!detail::IsValidSpatialEventAction(mk.action)) {
+      throw std::invalid_argument(
+          "SpatialPath: marker '" + mk.name +
+          "' action must be a valid routine identifier or start/stop/do step");
+    }
     sorted_markers.push_back(
-        {mk.name, std::clamp(mk.s_m, 0.0, total_length_m)});
+        {mk.name, std::clamp(mk.s_m, 0.0, total_length_m), mk.action});
   }
   std::stable_sort(sorted_markers.begin(), sorted_markers.end(),
                    [](const SpatialEventMarker& a,
@@ -279,20 +285,29 @@ SpatialPath SpatialPath::FromWaypoints(
   }
 
   std::vector<double> interior_stops;
-  for (std::size_t i = 1; i + 1 < m; ++i) {
-    if (waypoints[i].stop) interior_stops.push_back(built.wp_s[i]);
+  std::vector<SpatialStop> stops;
+  for (std::size_t i = 0; i < m; ++i) {
+    if (!waypoints[i].stop) continue;
+    stops.push_back({built.wp_s[i], waypoints[i].stop_dwell_s});
+    if (i > 0 && i + 1 < m) {
+      interior_stops.push_back(built.wp_s[i]);
+    }
   }
 
   double duration_s = 0.0;
   detail::ComputeSpeedHintsAndDuration(samples, step_m, hint_limits,
                                        waypoints.front().stop, interior_stops,
                                        duration_s);
+  for (const SpatialStop& stop : stops) {
+    duration_s += stop.dwell_s;
+  }
 
   return SpatialPath{
       std::move(samples),
       std::move(sorted_markers),
       std::vector<SpatialObstacle>(obstacles.begin(), obstacles.end()),
       std::move(interior_stops),
+      std::move(stops),
       total_length_m,
       step_m,
       duration_s};
@@ -329,6 +344,7 @@ SpatialPath SpatialPath::FromSpec(const SpatialPathSpec& spec) {
     wp.tangent_rad = ws.tangent_rad;
     wp.stop = ws.stop;
     wp.tangent_strength = ws.tangent_strength;
+    wp.stop_dwell_s = ws.stop_dwell_s.value_or(0.0);
     wps.push_back(wp);
   }
 
@@ -342,7 +358,7 @@ SpatialPath SpatialPath::FromSpec(const SpatialPathSpec& spec) {
   std::vector<SpatialEventMarker> markers;
   markers.reserve(spec.events.size());
   for (const SpatialEventSpec& ev : spec.events) {
-    markers.push_back({ev.name, ev.s_m});
+    markers.push_back({ev.name, ev.s_m, ev.action});
   }
 
   SpatialSpeedLimits limits;
@@ -518,7 +534,8 @@ SpatialPath SpatialPath::FromTrajectory(const Trajectory& trajectory,
           dt > 0.0 ? std::clamp((ev.t_s - t_table[lo]) / dt, 0.0, 1.0) : 0.0;
       s_ev = s_table[lo] + alpha * (s_table[hi] - s_table[lo]);
     }
-    spatial_events.push_back({ev.name, std::clamp(s_ev, 0.0, total_length_m)});
+    spatial_events.push_back(
+        {ev.name, std::clamp(s_ev, 0.0, total_length_m), /*action=*/{}});
   }
   std::stable_sort(spatial_events.begin(), spatial_events.end(),
                    [](const SpatialEventMarker& a,
@@ -529,9 +546,13 @@ SpatialPath SpatialPath::FromTrajectory(const Trajectory& trajectory,
                                        /*start_stop=*/false,
                                        /*interior_stops=*/{}, duration_s);
 
-  return SpatialPath{std::move(samples), std::move(spatial_events),
-                     /*obstacles=*/{},   /*stop_arc_lengths=*/{},
-                     total_length_m,     step_m,
+  return SpatialPath{std::move(samples),
+                     std::move(spatial_events),
+                     /*obstacles=*/{},
+                     /*stop_arc_lengths=*/{},
+                     /*stops=*/{},
+                     total_length_m,
+                     step_m,
                      duration_s};
 }
 
@@ -717,9 +738,13 @@ SpatialPath SpatialPath::flipped(AllianceFlip flip,
     }
   }
 
-  return SpatialPath{std::move(out_samples),   events_,
-                     std::move(out_obstacles), stop_arc_lengths_,
-                     total_length_m_,          step_m_,
+  return SpatialPath{std::move(out_samples),
+                     events_,
+                     std::move(out_obstacles),
+                     stop_arc_lengths_,
+                     stops_,
+                     total_length_m_,
+                     step_m_,
                      estimated_duration_s_};
 }
 

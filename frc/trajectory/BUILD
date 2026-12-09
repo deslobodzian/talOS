@@ -17,6 +17,7 @@ cc_library(
         "mpcc_controller_solver.cc",
         "routine_grammar.cc",
         "spatial_path.cc",
+        "spatial_path_convert.cc",
         "spatial_path_eval.cc",
         "spatial_path_internal.h",
         "spatial_path_json.cc",
@@ -113,10 +114,12 @@ cc_test(
     size = "small",
     srcs = ["spatial_path_test.cc"],
     data = [
+        "testdata/choreo_v3_swerve.traj",
         "testdata/curve.traj",
         "testdata/splits_events.traj",
     ],
     env = {
+        "TALOS_TRAJECTORY_CHOREO_V3_SWERVE": "$(rlocationpath testdata/choreo_v3_swerve.traj)",
         "TALOS_TRAJECTORY_CURVE": "$(rlocationpath testdata/curve.traj)",
         "TALOS_TRAJECTORY_SPLITS_EVENTS": "$(rlocationpath testdata/splits_events.traj)",
     },

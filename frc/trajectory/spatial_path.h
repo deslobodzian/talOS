@@ -41,6 +41,9 @@ struct SpatialWaypoint {
   bool stop = false;
   // Optional positive Hermite handle scale (default 1.0 when unset).
   std::optional<double> tangent_strength;
+  // Optional dwell duration (s) while stopped; finite, >= 0, and must be 0
+  // when `stop` is false.
+  double stop_dwell_s = 0.0;
 };
 
 // Arc-length interval tightening speed, acceleration, or corridor bounds.
@@ -64,6 +67,15 @@ struct SpatialObstacle {
 struct SpatialEventMarker {
   std::string name;
   double s_m = 0;
+  // Optional routine identifier or `start`/`stop`/`do` step string (empty when
+  // no action is bound).
+  std::string action;
+};
+
+// Stop waypoint along a spatial path, at arc length `s_m` with optional dwell.
+struct SpatialStop {
+  double s_m = 0.0;
+  double dwell_s = 0.0;
 };
 
 // Optional live-stamp provenance recorded when authoring a waypoint from robot
@@ -183,8 +195,9 @@ class SpatialPath {
   std::uint64_t id() const noexcept { return id_; }
   double total_length_m() const noexcept { return total_length_m_; }
 
-  // Integral of ds / max(speed_hint_mps, v_min) over [0, total_length_m()].
-  // Finite and positive for any non-empty path; 0 for an empty path.
+  // Integral of ds / max(speed_hint_mps, v_min) over [0, total_length_m()] plus
+  // configured stop dwells. Finite and positive for any non-empty path; 0 for
+  // an empty path.
   double estimated_duration_s() const noexcept { return estimated_duration_s_; }
 
   talos::geometry::SE2<double> initial_pose() const noexcept;
@@ -215,6 +228,9 @@ class SpatialPath {
   std::span<const double> stop_arc_lengths() const noexcept {
     return stop_arc_lengths_;
   }
+  // All `stop = true` waypoints (including start/end when marked `stop`),
+  // sorted ascending by `s_m`, preserving each waypoint's `stop_dwell_s`.
+  std::span<const SpatialStop> stops() const noexcept { return stops_; }
 
   // Returns the path transformed for the opposite alliance under `flip` and
   // `field` (poses, tangents, headings, curvatures, and obstacles flipped; arc
@@ -227,13 +243,15 @@ class SpatialPath {
   SpatialPath(std::vector<SpatialSample> samples,
               std::vector<SpatialEventMarker> events,
               std::vector<SpatialObstacle> obstacles,
-              std::vector<double> stop_arc_lengths, double total_length_m,
+              std::vector<double> stop_arc_lengths,
+              std::vector<SpatialStop> stops, double total_length_m,
               double step_m, double estimated_duration_s);
 
   std::vector<SpatialSample> samples_;
   std::vector<SpatialEventMarker> events_;
   std::vector<SpatialObstacle> obstacles_;
   std::vector<double> stop_arc_lengths_;
+  std::vector<SpatialStop> stops_;
   double total_length_m_ = 0;
   double step_m_ = 0;
   double estimated_duration_s_ = 0;
@@ -309,5 +327,15 @@ SpatialPathLoadResult ParseSpatialPath(std::string_view json,
 
 // Reads and parses a `.path.json` file. Never throws.
 SpatialPathLoadResult LoadSpatialPathFile(const std::filesystem::path& path);
+
+// Converts a time-indexed `Trajectory` (e.g. from Choreo `.traj`) into an
+// editable canonical v1 `SpatialPathSpec`, preserving start, end, splits as
+// `stop = true`, high-curvature/heading turns, bounded spacing, peak
+// speed/accel defaults, and timed `EventMarker`s mapped to arc length. Throws
+// std::invalid_argument if `trajectory` is empty, has zero arc length, or any
+// parameter is invalid.
+SpatialPathSpec SpatialPathSpecFromTrajectory(
+    const Trajectory& trajectory, std::string_view name,
+    double max_waypoint_spacing_m = 1.0, double corridor_m = 0.25);
 
 }  // namespace frc::trajectory

@@ -16,6 +16,10 @@
 namespace frc::trajectory {
 namespace {
 
+constexpr std::size_t kMinCompoundBranches = 2;
+constexpr std::size_t kDecimalRadix = 10;
+constexpr std::size_t kSecondsFormatBufBytes = 64;
+
 bool IsAsciiSpace(char c) noexcept {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' ||
          c == '\f';
@@ -24,6 +28,14 @@ bool IsAsciiSpace(char c) noexcept {
 bool IsAsciiAlphaNumOrUnderscore(char c) noexcept {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
          (c >= '0' && c <= '9') || c == '_';
+}
+
+std::string_view TrimAsciiSpace(std::string_view text) noexcept {
+  std::size_t start = 0;
+  while (start < text.size() && IsAsciiSpace(text[start])) ++start;
+  std::size_t end = text.size();
+  while (end > start && IsAsciiSpace(text[end - 1])) --end;
+  return text.substr(start, end - start);
 }
 
 std::vector<std::string_view> SplitTokens(std::string_view text) {
@@ -39,7 +51,33 @@ std::vector<std::string_view> SplitTokens(std::string_view text) {
   return out;
 }
 
-// Strict wait-duration parser matching autonomous ParseStrictSeconds:
+bool IsCompoundStepKind(RoutineStepKind kind) noexcept {
+  return kind == RoutineStepKind::kParallel ||
+         kind == RoutineStepKind::kDeadline || kind == RoutineStepKind::kRace;
+}
+
+std::optional<RoutineStepKind> ParseCompoundVerb(
+    std::string_view verb) noexcept {
+  if (verb == "parallel") return RoutineStepKind::kParallel;
+  if (verb == "deadline") return RoutineStepKind::kDeadline;
+  if (verb == "race") return RoutineStepKind::kRace;
+  return std::nullopt;
+}
+
+std::string_view CompoundVerb(RoutineStepKind kind) noexcept {
+  switch (kind) {
+    case RoutineStepKind::kParallel:
+      return "parallel";
+    case RoutineStepKind::kDeadline:
+      return "deadline";
+    case RoutineStepKind::kRace:
+      return "race";
+    default:
+      return "";
+  }
+}
+
+// Strict wait/timeout duration parser matching autonomous ParseStrictSeconds:
 // rejects leading '+', '-', whitespace, hex floats (0x...), non-finite values,
 // zero, negative durations, sub-precision values < kMinRoutineWait_s (1e-5 s),
 // and values > kMaxTime_s.
@@ -71,24 +109,27 @@ bool ParseStrictSizeT(std::string_view token, std::size_t& out) noexcept {
   for (const char c : token) {
     if (c < '0' || c > '9') return false;
     const auto digit = static_cast<std::size_t>(c - '0');
-    if (value > (std::numeric_limits<std::size_t>::max() - digit) / 10U) {
+    if (value >
+        (std::numeric_limits<std::size_t>::max() - digit) / kDecimalRadix) {
       return false;
     }
-    value = value * 10U + digit;
+    value = value * kDecimalRadix + digit;
   }
   out = value;
   return true;
 }
 
-std::string FormatPositiveSeconds(double v) {
+std::string FormatPositiveSeconds(double v, std::string_view field_name) {
   if (!(std::isfinite(v) && v >= kMinRoutineWait_s && v <= kMaxTime_s)) {
     throw std::invalid_argument(
-        "FormatRoutineStep: wait_s must be finite in [1e-5, kMaxTime_s]");
+        "FormatRoutineStep: " + std::string(field_name) +
+        " must be finite in [1e-5, kMaxTime_s]");
   }
-  char buf[64];
+  char buf[kSecondsFormatBufBytes];
   const int n = std::snprintf(buf, sizeof(buf), "%.6f", v);
   if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(buf)) {
-    throw std::invalid_argument("FormatRoutineStep: wait_s formatting error");
+    throw std::invalid_argument(
+        "FormatRoutineStep: " + std::string(field_name) + " formatting error");
   }
   std::string s(buf, static_cast<std::size_t>(n));
   if (const auto dot = s.find('.'); dot != std::string::npos) {
@@ -97,7 +138,8 @@ std::string FormatPositiveSeconds(double v) {
   }
   if (s.empty() || s == "0" || s == "-0") {
     throw std::invalid_argument(
-        "FormatRoutineStep: wait_s underflows formatting precision");
+        "FormatRoutineStep: " + std::string(field_name) +
+        " underflows formatting precision");
   }
   return s;
 }
@@ -106,55 +148,78 @@ RoutineStepParseResult FailStep(std::string error) {
   return {std::nullopt, std::move(error)};
 }
 
-}  // namespace
+RoutineStepParseResult ParseRoutineStepImpl(std::string_view text,
+                                            bool allow_compound) {
+  const std::string_view trimmed = TrimAsciiSpace(text);
+  if (trimmed.empty()) {
+    return FailStep("empty routine step");
+  }
 
-bool IsValidRoutineIdentifier(std::string_view token) noexcept {
-  if (token.empty() || !IsAsciiAlphaNumOrUnderscore(token.front())) {
-    return false;
+  std::size_t verb_end = 0;
+  while (verb_end < trimmed.size() && !IsAsciiSpace(trimmed[verb_end])) {
+    ++verb_end;
   }
-  for (const char c : token) {
-    if (!IsAsciiAlphaNumOrUnderscore(c) && c != '-' && c != '.') {
-      return false;
-    }
-  }
-  return true;
-}
+  const std::string_view verb = trimmed.substr(0, verb_end);
+  const std::string_view rest = TrimAsciiSpace(trimmed.substr(verb_end));
 
-bool IsValidRoutineSegment(std::string_view token) noexcept {
-  constexpr std::size_t kMaxSegmentBytes = 24;
-  if (token.empty() || token.size() > kMaxSegmentBytes) {
-    return false;
-  }
-  if (token.front() < 'a' || token.front() > 'z') {
-    return false;
-  }
-  if (token.back() == '_') {
-    return false;
-  }
-  bool prev_underscore = false;
-  for (const char c : token) {
-    const bool valid =
-        (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
-    if (!valid) {
-      return false;
+  if (const auto compound_kind = ParseCompoundVerb(verb);
+      compound_kind.has_value()) {
+    const RoutineStepKind kind = *compound_kind;
+    if (!allow_compound) {
+      return FailStep("nested compound step '" + std::string(verb) +
+                      "' is not allowed");
     }
-    if (c == '_' && prev_underscore) {
-      return false;
+    if (rest.empty()) {
+      return FailStep("'" + std::string(verb) + "' requires at least " +
+                      std::to_string(kMinCompoundBranches) +
+                      " branches separated by '&'");
     }
-    prev_underscore = (c == '_');
+    std::vector<std::string_view> raw_branches;
+    std::size_t pos = 0;
+    while (true) {
+      const std::size_t amp = rest.find('&', pos);
+      if (amp == std::string_view::npos) {
+        raw_branches.push_back(rest.substr(pos));
+        break;
+      }
+      raw_branches.push_back(rest.substr(pos, amp - pos));
+      pos = amp + 1;
+    }
+    if (raw_branches.size() < kMinCompoundBranches) {
+      return FailStep("'" + std::string(verb) + "' requires at least " +
+                      std::to_string(kMinCompoundBranches) +
+                      " branches separated by '&'");
+    }
+    if (raw_branches.size() > kMaxCompoundBranches) {
+      return FailStep("'" + std::string(verb) + "' allows at most " +
+                      std::to_string(kMaxCompoundBranches) + " branches");
+    }
+    RoutineStep step;
+    step.kind = kind;
+    step.branches.reserve(raw_branches.size());
+    for (std::size_t i = 0; i < raw_branches.size(); ++i) {
+      const std::string_view branch_text = TrimAsciiSpace(raw_branches[i]);
+      if (branch_text.empty()) {
+        return FailStep("'" + std::string(verb) + "' has empty branch " +
+                        std::to_string(i + 1));
+      }
+      RoutineStepParseResult branch =
+          ParseRoutineStepImpl(branch_text, /*allow_compound=*/false);
+      if (!branch.ok() || !branch.step.has_value()) {
+        return FailStep("'" + std::string(verb) + "' branch " +
+                        std::to_string(i + 1) + ": " + branch.error);
+      }
+      step.branches.push_back(std::move(*branch.step));
+    }
+    return {std::move(step), {}};
   }
-  return true;
-}
 
-RoutineStepParseResult ParseRoutineStep(std::string_view text) {
-  const std::vector<std::string_view> tokens = SplitTokens(text);
+  const std::vector<std::string_view> tokens = SplitTokens(trimmed);
   if (tokens.empty()) {
     return FailStep("empty routine step");
   }
 
-  const std::string_view verb = tokens[0];
-
-  if (verb == "mpcc" || verb == "drive_to" || verb == "do" || verb == "start") {
+  if (verb == "mpcc" || verb == "drive_to" || verb == "start") {
     if (tokens.size() != 2) {
       return FailStep(std::string("'") + std::string(verb) +
                       "' expects exactly 1 argument");
@@ -169,12 +234,37 @@ RoutineStepParseResult ParseRoutineStep(std::string_view text) {
       step.kind = RoutineStepKind::kMpcc;
     } else if (verb == "drive_to") {
       step.kind = RoutineStepKind::kDriveTo;
-    } else if (verb == "do") {
-      step.kind = RoutineStepKind::kDo;
     } else {
       step.kind = RoutineStepKind::kStart;
     }
     step.target = std::string(tokens[1]);
+    return {std::move(step), {}};
+  }
+
+  if (verb == "do") {
+    if (tokens.size() != 2 && tokens.size() != 4) {
+      return FailStep(
+          "'do' expects '<action>' or '<action> timeout <seconds>'");
+    }
+    if (!IsValidRoutineIdentifier(tokens[1])) {
+      return FailStep("'do' has invalid identifier '" + std::string(tokens[1]) +
+                      "'");
+    }
+    RoutineStep step;
+    step.kind = RoutineStepKind::kDo;
+    step.target = std::string(tokens[1]);
+    if (tokens.size() == 4) {
+      if (tokens[2] != "timeout") {
+        return FailStep("'do' expected keyword 'timeout', got '" +
+                        std::string(tokens[2]) + "'");
+      }
+      double timeout_s = 0.0;
+      if (!ParseStrictPositiveSeconds(tokens[3], timeout_s)) {
+        return FailStep(
+            "'do' timeout must be a finite number in [1e-5, 3600] s");
+      }
+      step.timeout_s = timeout_s;
+    }
     return {std::move(step), {}};
   }
 
@@ -221,15 +311,15 @@ RoutineStepParseResult ParseRoutineStep(std::string_view text) {
 
   if (verb == "stop") {
     if (tokens.size() != 2) {
-      return FailStep("'stop' expects '<subsystem>' or '<subsystem>:<source>'");
+      return FailStep("'stop' expects '<target>' or '<subsystem>:<source>'");
     }
     const std::string_view arg = tokens[1];
     const std::size_t colon = arg.find(':');
     RoutineStep step;
     step.kind = RoutineStepKind::kStop;
     if (colon == std::string_view::npos) {
-      if (!IsValidRoutineSegment(arg)) {
-        return FailStep("'stop' has invalid subsystem segment '" +
+      if (!IsValidRoutineIdentifier(arg)) {
+        return FailStep("'stop' has invalid target identifier '" +
                         std::string(arg) + "'");
       }
       step.target = std::string(arg);
@@ -257,6 +347,50 @@ RoutineStepParseResult ParseRoutineStep(std::string_view text) {
   return FailStep("unknown routine step verb '" + std::string(verb) + "'");
 }
 
+}  // namespace
+
+bool IsValidRoutineIdentifier(std::string_view token) noexcept {
+  if (token.empty() || !IsAsciiAlphaNumOrUnderscore(token.front())) {
+    return false;
+  }
+  for (const char c : token) {
+    if (!IsAsciiAlphaNumOrUnderscore(c) && c != '-' && c != '.') {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsValidRoutineSegment(std::string_view token) noexcept {
+  constexpr std::size_t kMaxSegmentBytes = 24;
+  if (token.empty() || token.size() > kMaxSegmentBytes) {
+    return false;
+  }
+  if (token.front() < 'a' || token.front() > 'z') {
+    return false;
+  }
+  if (token.back() == '_') {
+    return false;
+  }
+  bool prev_underscore = false;
+  for (const char c : token) {
+    const bool valid =
+        (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+    if (!valid) {
+      return false;
+    }
+    if (c == '_' && prev_underscore) {
+      return false;
+    }
+    prev_underscore = (c == '_');
+  }
+  return true;
+}
+
+RoutineStepParseResult ParseRoutineStep(std::string_view text) {
+  return ParseRoutineStepImpl(text, /*allow_compound=*/true);
+}
+
 std::string FormatRoutineStep(const RoutineStep& step) {
   switch (step.kind) {
     case RoutineStepKind::kMpcc:
@@ -280,10 +414,14 @@ std::string FormatRoutineStep(const RoutineStep& step) {
       }
       return "drive_to " + step.target;
     case RoutineStepKind::kWait:
-      return "wait " + FormatPositiveSeconds(step.wait_s);
+      return "wait " + FormatPositiveSeconds(step.wait_s, "wait_s");
     case RoutineStepKind::kDo:
       if (!IsValidRoutineIdentifier(step.target)) {
         throw std::invalid_argument("FormatRoutineStep: invalid do action");
+      }
+      if (step.timeout_s) {
+        return "do " + step.target + " timeout " +
+               FormatPositiveSeconds(*step.timeout_s, "timeout_s");
       }
       return "do " + step.target;
     case RoutineStepKind::kStart:
@@ -292,17 +430,39 @@ std::string FormatRoutineStep(const RoutineStep& step) {
       }
       return "start " + step.target;
     case RoutineStepKind::kStop:
-      if (!IsValidRoutineSegment(step.target)) {
-        throw std::invalid_argument(
-            "FormatRoutineStep: invalid stop subsystem");
-      }
       if (step.source) {
+        if (!IsValidRoutineSegment(step.target)) {
+          throw std::invalid_argument(
+              "FormatRoutineStep: invalid stop subsystem");
+        }
         if (!IsValidRoutineSegment(*step.source)) {
           throw std::invalid_argument("FormatRoutineStep: invalid stop source");
         }
         return "stop " + step.target + ":" + *step.source;
       }
+      if (!IsValidRoutineIdentifier(step.target)) {
+        throw std::invalid_argument("FormatRoutineStep: invalid stop target");
+      }
       return "stop " + step.target;
+    case RoutineStepKind::kParallel:
+    case RoutineStepKind::kDeadline:
+    case RoutineStepKind::kRace: {
+      if (step.branches.size() < kMinCompoundBranches ||
+          step.branches.size() > kMaxCompoundBranches) {
+        throw std::invalid_argument(
+            "FormatRoutineStep: compound step requires 2..4 branches");
+      }
+      std::string out(CompoundVerb(step.kind));
+      for (std::size_t i = 0; i < step.branches.size(); ++i) {
+        if (IsCompoundStepKind(step.branches[i].kind)) {
+          throw std::invalid_argument(
+              "FormatRoutineStep: nested compound step is not allowed");
+        }
+        out += (i == 0) ? " " : " & ";
+        out += FormatRoutineStep(step.branches[i]);
+      }
+      return out;
+    }
   }
   throw std::invalid_argument("FormatRoutineStep: unknown RoutineStepKind");
 }

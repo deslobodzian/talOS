@@ -26,11 +26,8 @@ namespace {
 
 using Json = nlohmann::json;
 
-// Bounds enforced by ParseSpatialPathSpec so every parsed spec serializes
-// cleanly with trimmed `%.6f` formatting without underflowing positive fields
-// to 0 or overflowing the formatting buffer.
-constexpr double kMinPositiveSpecValue = 1e-5;
-constexpr double kMaxSpecScalarValue = 1e6;
+using detail::kMaxSpecScalarValue;
+using detail::kMinPositiveSpecValue;
 
 // Maximum JSON container nesting depth accepted by DuplicateKeyChecker.
 constexpr std::size_t kMaxJsonNestingDepth = 64;
@@ -434,6 +431,10 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
       }
       if (const auto dwell = OptionalFiniteNumber(w, "stop_dwell_s", where)) {
         ValidateSpecNonNegative(*dwell, where, "stop_dwell_s");
+        if (*dwell > 0.0 && !wp.stop) {
+          throw FieldError(where, "stop_dwell_s",
+                           "requires \"stop\": true when positive");
+        }
         wp.stop_dwell_s = dwell;
       }
       if (const auto prov_it = w.find("provenance"); prov_it != w.end()) {
@@ -467,6 +468,7 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
       gw.tangent_rad = wp.tangent_rad;
       gw.stop = wp.stop;
       gw.tangent_strength = wp.tangent_strength;
+      gw.stop_dwell_s = wp.stop_dwell_s.value_or(0.0);
       geom_waypoints.push_back(gw);
       spec.waypoints.push_back(std::move(wp));
     }
@@ -640,6 +642,11 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
             throw FieldError(where, "action", "expected a string");
           }
           action = act_it->get<std::string>();
+          if (!detail::IsValidSpatialEventAction(action)) {
+            throw FieldError(
+                where, "action",
+                "must be a valid routine identifier or start/stop/do step");
+          }
         }
         const auto s_m_key = OptionalFiniteNumber(mk, "s_m", where);
         const auto at_s_m = OptionalFiniteNumber(mk, "at_s_m", where);
