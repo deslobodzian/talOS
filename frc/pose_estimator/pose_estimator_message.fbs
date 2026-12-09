@@ -1,0 +1,9 @@
+namespace pose_estimator;
+
+// Published every update on /pose_estimator/status. Alerts follow NAMING.md:
+// active while the condition holds, never latched.
+struct PoseEstimatorStatus {
+  factor_graph_odometry_failure_count:uint64;
+  factor_graph_observation_failure_count:uint64;
+  alert_warning_factor_graph_failure:bool;
+}

@@ -1,0 +1,31 @@
+# Field pose from swerve odometry, corrected by camera pose observations, on
+# /pose_estimator/state (geometry.PoseEstimate). Owns no devices and runs
+# while the robot is disabled.
+[subsystem]
+name = "pose_estimator"
+node = "//frc/pose_estimator:node"
+critical = false
+period_us = 20000
+backend = "factor_graph"
+cameras = ["front_left_camera", "front_right_camera", "rear_left_camera", "rear_right_camera"]
+max_observation_age_us = 1500000
+observation_future_tolerance_us = 20000
+drivetrain_timeout_us = 100000
+initial_x_m = 2.0
+initial_y_m = 2.0
+initial_yaw_rad = 0.0
+max_innovation_m = 3.0
+max_yaw_innovation_rad = 0.2618
+
+[kalman]
+state_std_x_m = 0.1
+state_std_y_m = 0.1
+state_std_yaw_rad = 0.1
+
+[factor_graph]
+odometry_std_x_m = 0.01
+odometry_std_y_m = 0.01
+odometry_std_yaw_rad = 0.005
+prior_std_x_m = 1.0
+prior_std_y_m = 1.0
+prior_std_yaw_rad = 0.5

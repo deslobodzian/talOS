@@ -1,0 +1,17 @@
+# Minimal swerve drivetrain config for update_benchmark.py.
+[subsystem]
+name = "drivetrain"
+period_us = 5000
+
+[motors.front_left_drive]
+type = "TalonFX"
+bus = "test"
+can_id = 1
+
+[geometry]
+modules = [
+  { x_m = -0.30, y_m = 0.30 },
+  { x_m = -0.30, y_m = -0.30 },
+  { x_m = 0.30, y_m = 0.30 },
+  { x_m = 0.30, y_m = -0.30 },
+]
