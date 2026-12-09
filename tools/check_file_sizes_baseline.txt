@@ -18,7 +18,6 @@ studio/tests/drive.test.ts 2427
 studio/tests/recorded.test.tsx 1758
 talOS/bridge/hardware_node_test.cc 3490
 talOS/bridge/trust_test.cc 3556
-talOS/build/bundle_builder.py 1009
 talOS/build/bundle_builder_test.py 2181
 talOS/configuration/config_parser.h 457
 talOS/configuration/config_test.cc 3798
@@ -56,9 +55,7 @@ talOS/python/talos_test.py 2049
 talOS/rtms/ring_registration_test.cc 2513
 talOS/rtms/rtms.cc 1362
 talOS/rtms/rtms.h 505
-talOS/simulation/gateway_main.cc 1176
 talOS/simulation/mujoco/plant_test.cc 1854
-talOS/simulation/mujoco/robots/generate_robot.py 1474
 talOS/telemetry/node.h 679
 talOS/telemetry/node_test.cc 3125
 talOS/teleop/node.h 482

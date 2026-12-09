@@ -1,5 +1,5 @@
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
-load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("//talOS/build:robot_model.bzl", "robot_model_sync_test")
 
 # Robot models for the MuJoCo gateway, generated from a parameter file
@@ -9,6 +9,17 @@ load("//talOS/build:robot_model.bzl", "robot_model_sync_test")
 # its main.
 exports_files(["generate_robot.py"])
 
+# Cohesive parameter validation and MJCF builder modules backing
+# generate_robot and robot_model_sync_test (pure Python stdlib, no @mujoco).
+py_library(
+    name = "generate_robot_lib",
+    srcs = [
+        "robot_builder.py",
+        "robot_params.py",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 # bazel run //talOS/simulation/mujoco/robots:generate_robot -- \
 #   --parameters <robot_params.toml> --out <robot.xml>
 # From a robot repository: @talos//talOS/simulation/mujoco/robots:generate_robot.
@@ -16,6 +27,7 @@ py_binary(
     name = "generate_robot",
     srcs = ["generate_robot.py"],
     visibility = ["//visibility:public"],
+    deps = [":generate_robot_lib"],
 )
 
 # The two example models are checked in beside their parameter files, as a
@@ -95,6 +107,7 @@ py_test(
     ],
     legacy_create_init = False,
     main = "generate_robot_test.py",
+    deps = [":generate_robot_lib"],
 )
 
 # REQ-DEV-41: each example model assembles on the flat carpet and the test

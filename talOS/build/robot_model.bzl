@@ -7,6 +7,7 @@ talOS/simulation/mujoco/robots/README.md.
 load("@rules_python//python:defs.bzl", "py_test")
 
 _GENERATOR_SCRIPT = Label("//talOS/simulation/mujoco/robots:generate_robot.py")
+_GENERATOR_LIB = Label("//talOS/simulation/mujoco/robots:generate_robot_lib")
 
 def _workspace_path(file, caller_repo, attr_name):
     label = native.package_relative_label(file)
@@ -48,5 +49,6 @@ def robot_model_sync_test(name, parameters, model, **kwargs):
         ],
         data = [parameters, model],
         legacy_create_init = False,
+        deps = [_GENERATOR_LIB] + list(kwargs.pop("deps", [])),
         **kwargs
     )

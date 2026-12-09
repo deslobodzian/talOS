@@ -18,7 +18,11 @@ cc_binary(
 # physics backend before the first Reconfigure and run after each tick.
 cc_library(
     name = "gateway_main",
-    srcs = ["gateway_main.cc"],
+    srcs = [
+        "gateway_cli.cc",
+        "gateway_internal.h",
+        "gateway_main.cc",
+    ],
     hdrs = ["gateway_main.h"],
     visibility = ["//talOS/simulation:__subpackages__"],
     deps = [

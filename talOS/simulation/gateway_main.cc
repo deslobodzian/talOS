@@ -5,10 +5,7 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
-#include <cctype>
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -16,7 +13,6 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
-#include <iostream>
 #include <iterator>
 #include <optional>
 #include <random>
@@ -24,28 +20,24 @@
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <utility>
 #include <vector>
 
-#include "geometry/geometry_descriptor.h"
 #include "geometry/geometry_generated.h"
-#include "sim/sim_descriptor.h"
 #include "sim/sim_generated.h"
 #include "sim/topics.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/driver_station/sampler.h"
-#include "talOS/driver_station/schedule.h"
 #include "talOS/events/os/poller.h"
 #include "talOS/hardware/config_error.h"
 #include "talOS/hardware/endpoint.h"
 #include "talOS/hardware/sim_backend.h"
 #include "talOS/hardware/sim_physics.h"
-#include "talOS/introspection/describe.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/ipc/publisher.h"
 #include "talOS/memory/residency.h"
 #include "talOS/process/process.h"
+#include "talOS/simulation/gateway_internal.h"
 #include "talOS/simulation/plant_clock.h"
 #include "talOS/simulation/ports.h"
 #include "talOS/simulation/schedules.h"
@@ -53,24 +45,20 @@
 namespace {
 
 namespace ds = talos::driver_station;
+namespace sim_internal = talos::simulation::internal;
 
-constexpr const char* kNodeName = "sim_gateway";
-constexpr const char* kUsage =
-    "usage: sim_gateway --config PATH [--physics "
-    "[--start-pose X_M,Y_M,YAW_RAD] [--wheel-radius-error FRAC] "
-    "[--wheel-slip-gain G] [--gyro-drift-radps R] "
-    "[--friction-scale S] [--mass-scale S] [--cg-offset-m DX,DY,DZ] "
-    "[--wheel-radius-scale S] [--battery-voltage-offset-v V] "
-    "[--battery-resistance-scale S]] [--sim-scene-out PATH] [--duration-s N] "
-    "[--mode-schedule mode:seconds,...] [--alliance blue|red] "
-    "[--joystick-schedule 'time:axes=...;buttons=MASK;pov=DEG|...'] "
-    "[--fault-schedule 'start:end:kind:target[:volts]|...'] "
-    "[--schedule-start-file PATH] [--port N] [--remote-port N] [--session-id "
-    "N]";
-
-// Shared-memory slot contracts: docs/DATA_FLOW.md.
-static_assert(sizeof(geometry::OdometrySample) == 56);
-static_assert(sizeof(sim::ChassisPose) == 104);
+// A valid schedule start is at most 18 decimal digits and one newline
+// (ParseScheduleStart); reading up to 32 bytes detects oversized input without
+// unbounded memory growth.
+constexpr std::size_t kScheduleStartBufferBytes = 32;
+constexpr std::size_t kPlantClockBufferBytes = 96;
+constexpr unsigned kBootIdHighShiftBits = 32;
+constexpr uint64_t kSocketReopenPeriodUs = 100'000;
+constexpr uint64_t kDroppedReportPeriodUs = 1'000'000;
+constexpr int64_t kNsPerUs = 1'000;
+constexpr double kNsPerMs = 1e6;
+constexpr double kNsPerS = 1e9;
+constexpr uint32_t kDefaultTickPeriodUs = 5'000U;
 
 // Next loop deadline on the node clock after a tick finishes at `end`, with
 // `deadline` the previous deadline and `period` the configured tick period.
@@ -100,90 +88,6 @@ static_assert(
                      std::chrono::milliseconds{5}) ==
     talos::event::MonotonicTime::from_nanos(205'000'000));
 
-// Each value parser takes the flag it parses for, so a refusal names it.
-double FiniteNumber(std::string_view flag, const std::string& text) {
-  const auto refuse = [&] {
-    return std::invalid_argument(std::string{flag} +
-                                 " must be a finite decimal number: " + text);
-  };
-  if (text.empty() ||
-      std::isspace(static_cast<unsigned char>(text.front())) != 0) {
-    throw refuse();
-  }
-  std::string_view digits{text};
-  if (digits.front() == '+' || digits.front() == '-') {
-    digits.remove_prefix(1);
-  }
-  if (digits.size() >= 2 && digits[0] == '0' &&
-      (digits[1] == 'x' || digits[1] == 'X')) {
-    throw refuse();
-  }
-  std::size_t used = 0;
-  double value = 0.0;
-  try {
-    value = std::stod(text, &used);
-  } catch (const std::exception&) {
-    throw refuse();
-  }
-  if (used != text.size() || !std::isfinite(value)) {
-    throw refuse();
-  }
-  return value;
-}
-
-talos::config::SimulationStartPose StartPose(const std::string& text) {
-  constexpr std::string_view kFlag = "--start-pose";
-  const auto first = text.find(',');
-  const auto second =
-      first == std::string::npos ? first : text.find(',', first + 1);
-  if (first == std::string::npos || second == std::string::npos ||
-      text.find(',', second + 1) != std::string::npos) {
-    throw std::invalid_argument("--start-pose needs X_M,Y_M,YAW_RAD");
-  }
-  return {
-      .x_m = FiniteNumber(kFlag, text.substr(0, first)),
-      .y_m = FiniteNumber(kFlag, text.substr(first + 1, second - first - 1)),
-      .yaw_rad = FiniteNumber(kFlag, text.substr(second + 1))};
-}
-
-double PositiveScale(std::string_view flag, const std::string& text) {
-  const double value = FiniteNumber(flag, text);
-  if (!(value > 0.0)) {
-    throw std::invalid_argument(std::string{flag} +
-                                " must be finite and positive: " + text);
-  }
-  return value;
-}
-
-std::array<double, 3> CgOffset(const std::string& text) {
-  constexpr std::string_view kFlag = "--cg-offset-m";
-  const auto first = text.find(',');
-  const auto second =
-      first == std::string::npos ? first : text.find(',', first + 1);
-  if (first == std::string::npos || second == std::string::npos ||
-      text.find(',', second + 1) != std::string::npos) {
-    throw std::invalid_argument("--cg-offset-m needs DX,DY,DZ");
-  }
-  return {FiniteNumber(kFlag, text.substr(0, first)),
-          FiniteNumber(kFlag, text.substr(first + 1, second - first - 1)),
-          FiniteNumber(kFlag, text.substr(second + 1))};
-}
-
-std::string Shortest(double value) {
-  std::array<char, 32> text{};
-  const auto result =
-      std::to_chars(text.data(), text.data() + text.size(), value);
-  return {text.data(), result.ptr};
-}
-
-double DurationSeconds(const std::string& text) {
-  const double value = FiniteNumber("--duration-s", text);
-  if (value < 0.0 || std::signbit(value)) {
-    throw std::invalid_argument("--duration-s must be finite and nonnegative");
-  }
-  return value;
-}
-
 // Reads `--schedule-start-file` atomically written by a harness (rename).
 // Returns nullopt while the file does not exist yet (ENOENT); throws on any
 // other open/read error (e.g. EACCES, EISDIR) or oversized/malformed content
@@ -198,10 +102,7 @@ std::optional<int64_t> ReadScheduleStartFile(const std::string& path) {
     if (err == ENOENT) return std::nullopt;
     throw std::runtime_error(path + ": " + std::strerror(err));
   }
-  // A valid schedule start is at most 18 decimal digits and one newline
-  // (ParseScheduleStart); reading up to 32 bytes detects oversized input
-  // without unbounded memory growth.
-  std::array<char, 32> buf{};
+  std::array<char, kScheduleStartBufferBytes> buf{};
   std::size_t total = 0;
   while (total < buf.size()) {
     const ssize_t got = ::read(fd, buf.data() + total, buf.size() - total);
@@ -227,147 +128,6 @@ std::optional<int64_t> ReadScheduleStartFile(const std::string& path) {
   }
 }
 
-bool AllAsciiDigits(const std::string& text) {
-  return !text.empty() && std::all_of(text.begin(), text.end(), [](char c) {
-    return c >= '0' && c <= '9';
-  });
-}
-
-uint16_t Port(std::string_view flag, const std::string& text) {
-  const auto refuse = [&] {
-    return std::invalid_argument(std::string{flag} +
-                                 " must be between 1 and 65535: " + text);
-  };
-  if (!AllAsciiDigits(text)) {
-    throw refuse();
-  }
-  std::size_t used = 0;
-  int value = 0;
-  try {
-    value = std::stoi(text, &used);
-  } catch (const std::out_of_range&) {
-    throw refuse();
-  }
-  if (used != text.size() || value <= 0 || value > 65535) {
-    throw refuse();
-  }
-  return static_cast<uint16_t>(value);
-}
-
-uint64_t SessionId(const std::string& text) {
-  if (!AllAsciiDigits(text)) {
-    throw std::invalid_argument("--session-id must be an unsigned integer");
-  }
-  std::size_t used = 0;
-  uint64_t value = 0;
-  try {
-    value = std::stoull(text, &used);
-  } catch (const std::out_of_range&) {
-    throw std::invalid_argument("--session-id must be an unsigned integer");
-  }
-  if (used != text.size()) {
-    throw std::invalid_argument("--session-id must be an unsigned integer");
-  }
-  return value;
-}
-
-// /sim/state and /sim/state/chassis under --physics, then the extension's own
-// topics (Topics(), asked once per program), numbered after them. Refuses empty
-// or overlong names, non-SENDER entries, a topic declared twice (the gateway's
-// own included), and more sources than a registry row holds, which the row
-// would otherwise drop.
-talos::event::Manifest Manifest(bool physics,
-                                const talos::event::Manifest& extension) {
-  talos::event::Manifest manifest;
-  if (physics) {
-    manifest.push_back({
-        .id = 0,
-        .kind = talos::event::SourceKind::SENDER,
-        .name = sim::topics::kState,
-        .message_bytes = sizeof(geometry::OdometrySample),
-        .alignment = alignof(geometry::OdometrySample),
-        .schema = talos::schema::Of<geometry::OdometrySample>(),
-    });
-    manifest.push_back({
-        .id = 1,
-        .kind = talos::event::SourceKind::SENDER,
-        .name = sim::topics::kChassis,
-        .message_bytes = sizeof(sim::ChassisPose),
-        .alignment = alignof(sim::ChassisPose),
-        .schema = talos::schema::Of<sim::ChassisPose>(),
-    });
-  }
-  if (manifest.size() + extension.size() >
-      talos::introspect::kMaxSourcesPerNode) {
-    throw std::invalid_argument(
-        "sim_gateway: " + std::to_string(manifest.size() + extension.size()) +
-        " topics, more than the " +
-        std::to_string(talos::introspect::kMaxSourcesPerNode) +
-        " a registry row holds");
-  }
-  for (const auto& topic : extension) {
-    if (topic.name.empty()) {
-      throw std::invalid_argument(
-          "sim_gateway: extension topic name must not be empty");
-    }
-    if (topic.name.size() > talos::event::MAX_SOURCE_NAME) {
-      throw std::invalid_argument(
-          "sim_gateway: extension topic " + topic.name +
-          " exceeds maximum name length " +
-          std::to_string(talos::event::MAX_SOURCE_NAME));
-    }
-    if (topic.kind != talos::event::SourceKind::SENDER) {
-      throw std::invalid_argument("sim_gateway: extension topic " + topic.name +
-                                  " must have kind SENDER");
-    }
-    for (const auto& earlier : manifest) {
-      if (earlier.name == topic.name) {
-        throw std::invalid_argument("sim_gateway: topic " + topic.name +
-                                    " is declared twice");
-      }
-    }
-    manifest.push_back(topic);
-    manifest.back().id = static_cast<uint16_t>(manifest.size() - 1);
-  }
-  return manifest;
-}
-
-// The ring of each extension topic (GatewayExtension::TopicSlots), MAX_SLOTS
-// for 0; refuses one RTMS cannot open.
-std::vector<uint32_t> ExtensionSlots(
-    const talos::simulation::GatewayExtension* extension,
-    const talos::event::Manifest& topics) {
-  if (extension == nullptr) return {};
-  std::vector<uint32_t> slots;
-  for (std::size_t i = 0; i < topics.size(); ++i) {
-    const uint32_t ring = extension->TopicSlots(i);
-    if (ring != 0 &&
-        (ring < 2 || ring > MAX_SLOTS || !std::has_single_bit(ring))) {
-      throw std::invalid_argument(
-          "sim_gateway: topic " + topics[i].name + " declares a ring of " +
-          std::to_string(ring) + " slots; RTMS needs a power of two in [2, " +
-          std::to_string(MAX_SLOTS) + "]");
-    }
-    slots.push_back(ring == 0 ? static_cast<uint32_t>(MAX_SLOTS) : ring);
-  }
-  return slots;
-}
-
-// Use the same manifest for the launcher probe and the live registration;
-// the extension's topics, last in it, on their own rings.
-int Describe(std::string_view target, const talos::event::Manifest& manifest,
-             const std::vector<uint32_t>& extension_slots) {
-  talos::introspect::Description description =
-      talos::introspect::DescribeManifest(kNodeName, std::string{target},
-                                          manifest, MAX_SLOTS);
-  const std::size_t first = description.sources.size() - extension_slots.size();
-  for (std::size_t i = 0; i < extension_slots.size(); ++i) {
-    description.sources[first + i].slots = extension_slots[i];
-  }
-  std::cout << talos::introspect::DescribeToJson(description) << std::flush;
-  return std::cout ? 0 : 1;
-}
-
 void PrintSummary(uint64_t active_ticks,
                   const talos::hardware::State& snapshot) {
   const double first_wheel_rot =
@@ -389,7 +149,7 @@ void PrintSummary(uint64_t active_ticks,
 void ReportPhysicsClock(
     std::FILE* out, const char* prefix,
     const talos::hardware::sim::PhysicsSimBackend& backend) {
-  std::array<char, 96> clock{};
+  std::array<char, kPlantClockBufferBytes> clock{};
   talos::simulation::FormatPlantClock(clock, backend.plant_time());
   std::fprintf(out, "%s%s\n", prefix, clock.data());
   std::fflush(out);
@@ -422,318 +182,65 @@ int Run(int argc, char** argv,
         const talos::simulation::GatewayProgramInfo& program,
         talos::simulation::GatewayExtension* extension) {
   try {
-    bool describe = false;
-    bool saw_sim = false;
-    // An extension configures the physics backend, so it implies --physics.
-    bool physics = program.physics_only || extension != nullptr;
-    double duration_s = 0;
-    std::vector<ds::SchedulePhase> phases;
-    std::vector<ds::JoystickEvent> joysticks;
-    std::vector<talos::simulation::FaultEvent> faults;
-    ds::Alliance alliance = ds::Alliance::kBlue;
-    bool physics_options = false;
-    uint64_t session_id = 0;
-    // Where a harness writes the node-clock time the schedules count from;
-    // unset, they count from the loop's start.
-    std::optional<std::string> schedule_start_file;
-    talos::hardware::sim::PhysicsOptions options;
-    talos::hardware::sim::PlantPerturbations perturbations;
-    std::optional<std::string> sim_scene_out;
-    // --start-pose's pose; unset, the config's or the default applies.
-    std::optional<talos::config::SimulationStartPose> start_pose_flag;
-    const char* config_path = nullptr;
-    // 0 until a flag sets one; unset, the config's port applies.
-    uint16_t port_flag = 0;
-    uint16_t remote_port_flag = 0;
-    if (argc < 0 || (argc > 1 && argv == nullptr)) {
-      throw std::invalid_argument(kUsage);
-    }
-    const auto require_value = [&](int& index, const char* flag) {
-      if (index + 1 >= argc || argv[index + 1] == nullptr) {
-        throw std::invalid_argument(std::string{flag} + " needs a value\n" +
-                                    kUsage);
-      }
-      const std::string value{argv[++index]};
-      if (value.empty()) {
-        throw std::invalid_argument(std::string{flag} + " must not be empty");
-      }
-      return value;
-    };
-    // The schedule parsers are shared with tests and harnesses and do not know
-    // the flag; a refusal names it here.
-    const auto parse_schedule = [&](int& index, const char* flag,
-                                    const auto& parse) {
-      const std::string value = require_value(index, flag);
-      try {
-        return parse(value);
-      } catch (const std::invalid_argument& e) {
-        throw std::invalid_argument(std::string{flag} + ": " + e.what());
-      }
-    };
-    for (int i = 1; i < argc; ++i) {
-      if (argv[i] == nullptr) {
-        throw std::invalid_argument(kUsage);
-      }
-      const std::string arg{argv[i]};
-      if (arg == "--describe") {
-        describe = true;
-        continue;
-      }
-      if (arg == "--sim") {
-        saw_sim = true;
-        continue;
-      }
-      if (arg == "--physics") {
-        physics = true;
-      } else if (arg == "--start-pose") {
-        physics_options = true;
-        start_pose_flag = StartPose(require_value(i, "--start-pose"));
-      } else if (arg == "--wheel-radius-error") {
-        physics_options = true;
-        options.wheel_radius_error_frac = FiniteNumber(
-            "--wheel-radius-error", require_value(i, "--wheel-radius-error"));
-        if (options.wheel_radius_error_frac <= -0.5 ||
-            options.wheel_radius_error_frac >= 0.5) {
-          throw std::invalid_argument(
-              "--wheel-radius-error must be > -0.5 and < 0.5");
-        }
-      } else if (arg == "--wheel-slip-gain") {
-        physics_options = true;
-        options.wheel_slip_gain = FiniteNumber(
-            "--wheel-slip-gain", require_value(i, "--wheel-slip-gain"));
-        if (options.wheel_slip_gain < 0.0) {
-          throw std::invalid_argument("--wheel-slip-gain must be nonnegative");
-        }
-      } else if (arg == "--gyro-drift-radps") {
-        physics_options = true;
-        options.gyro_drift_radps = FiniteNumber(
-            "--gyro-drift-radps", require_value(i, "--gyro-drift-radps"));
-      } else if (arg == "--friction-scale") {
-        physics_options = true;
-        perturbations.friction_scale = PositiveScale(
-            "--friction-scale", require_value(i, "--friction-scale"));
-      } else if (arg == "--mass-scale") {
-        physics_options = true;
-        perturbations.mass_scale =
-            PositiveScale("--mass-scale", require_value(i, "--mass-scale"));
-      } else if (arg == "--cg-offset-m") {
-        physics_options = true;
-        const auto cg = CgOffset(require_value(i, "--cg-offset-m"));
-        perturbations.cg_offset_x_m = cg[0];
-        perturbations.cg_offset_y_m = cg[1];
-        perturbations.cg_offset_z_m = cg[2];
-      } else if (arg == "--wheel-radius-scale") {
-        physics_options = true;
-        perturbations.wheel_radius_scale = PositiveScale(
-            "--wheel-radius-scale", require_value(i, "--wheel-radius-scale"));
-      } else if (arg == "--battery-voltage-offset-v") {
-        physics_options = true;
-        perturbations.battery_voltage_offset_v =
-            FiniteNumber("--battery-voltage-offset-v",
-                         require_value(i, "--battery-voltage-offset-v"));
-      } else if (arg == "--battery-resistance-scale") {
-        physics_options = true;
-        perturbations.battery_resistance_scale =
-            PositiveScale("--battery-resistance-scale",
-                          require_value(i, "--battery-resistance-scale"));
-      } else if (arg == "--sim-scene-out") {
-        sim_scene_out = require_value(i, "--sim-scene-out");
-      } else if (arg == "--session-id") {
-        session_id = SessionId(require_value(i, "--session-id"));
-      } else if (arg == "--schedule-start-file") {
-        schedule_start_file = require_value(i, "--schedule-start-file");
-      } else if (arg == "--port") {
-        port_flag = Port("--port", require_value(i, "--port"));
-      } else if (arg == "--remote-port") {
-        remote_port_flag =
-            Port("--remote-port", require_value(i, "--remote-port"));
-      } else if (arg == "--duration-s") {
-        duration_s = DurationSeconds(require_value(i, "--duration-s"));
-      } else if (arg == "--mode-schedule") {
-        phases = parse_schedule(i, "--mode-schedule", ds::ParseModeSchedule);
-      } else if (arg == "--joystick-schedule") {
-        joysticks =
-            parse_schedule(i, "--joystick-schedule", ds::ParseJoystickSchedule);
-      } else if (arg == "--fault-schedule") {
-        physics_options = true;
-        faults = parse_schedule(i, "--fault-schedule",
-                                talos::simulation::ParseFaults);
-      } else if (arg == "--alliance") {
-        const std::string value = require_value(i, "--alliance");
-        if (value == "blue") {
-          alliance = ds::Alliance::kBlue;
-        } else if (value == "red") {
-          alliance = ds::Alliance::kRed;
-        } else {
-          throw std::invalid_argument("--alliance must be blue or red: " +
-                                      value);
-        }
-      } else if (arg == "--config") {
-        require_value(i, "--config");
-        config_path = argv[i];
-      } else {
-        throw std::invalid_argument("unknown argument " + arg + "\n" + kUsage);
-      }
-    }
-    if (saw_sim && !describe) {
-      throw std::invalid_argument(kUsage);
-    }
-    if (physics_options && !physics) {
-      throw std::invalid_argument(
-          std::string{"physics options require --physics\n"} + kUsage);
-    }
-    if (port_flag != 0 && remote_port_flag != 0 &&
-        port_flag == remote_port_flag) {
-      throw std::invalid_argument(
-          "simulator --port and --remote-port must differ");
-    }
+    sim_internal::GatewayArgs args =
+        sim_internal::ParseGatewayArgs(argc, argv, program, extension);
     // The extension's topics, asked once: the probe and the live row must
     // declare the same endpoints.
     const talos::event::Manifest extension_topics =
         extension != nullptr ? extension->Topics() : talos::event::Manifest{};
-    const talos::event::Manifest manifest = Manifest(physics, extension_topics);
+    const talos::event::Manifest manifest =
+        sim_internal::BuildGatewayManifest(args.physics, extension_topics);
     const std::vector<uint32_t> extension_slots =
-        extension != nullptr ? ExtensionSlots(extension, extension_topics)
-                             : std::vector<uint32_t>{};
-    if (describe) return Describe(program.target, manifest, extension_slots);
-    if (config_path == nullptr) {
+        extension != nullptr
+            ? sim_internal::ValidateExtensionSlots(extension, extension_topics)
+            : std::vector<uint32_t>{};
+    if (args.describe) {
+      return sim_internal::DescribeGateway(program.target, manifest,
+                                           extension_slots);
+    }
+    if (args.config_path == nullptr) {
       throw std::invalid_argument(
           "sim_gateway needs --config PATH: an unconfigured gateway stamps "
           "config_id 0, which every mechanism's AcceptState gate rejects, so "
           "nothing downstream would ever move");
     }
     talos::process::InstallStopHandlers();
-    talos::simulation::GatewayPorts ports{};
-    talos::hardware::Config hw_config;
-    std::vector<talos::hardware::sim::HomeSwitch> home_switches;
-    std::vector<talos::hardware::sim::SwerveModuleSpec> swerve_modules;
-    std::vector<talos::hardware::sim::HardStop> hard_stops;
-    std::optional<talos::hardware::sim::BatteryModel> battery_model;
-    std::optional<talos::hardware::sim::NoiseModel> noise_model;
-    std::optional<talos::hardware::sim::ChassisDynamics> chassis_dynamics;
-    std::vector<talos::hardware::sim::MechanismSpec> mechanisms;
-    const auto robot_config = talos::config::ParseRobotConfig(config_path);
-    std::string_view start_pose_source;
+    const auto robot_config = talos::config::ParseRobotConfig(args.config_path);
     if (extension == nullptr && robot_config.simulation.mujoco) {
       std::fprintf(stderr,
                    "sim_gateway: ignoring [simulation.mujoco]; "
                    "//talOS/simulation/mujoco:sim_gateway simulates it\n");
     }
-    {
-      ports = talos::simulation::ResolveGatewayPorts(robot_config, port_flag,
-                                                     remote_port_flag);
-      options.wheel_radius_m = robot_config.simulation.wheel_radius_m *
-                               perturbations.wheel_radius_scale;
-      start_pose_source = talos::simulation::ApplyStartPose(
-          robot_config, start_pose_flag, options);
-      hw_config = robot_config.hardware;
-      hw_config.commissioned = true;
-      home_switches.reserve(hw_config.digital_inputs.size());
-      for (const auto& input : hw_config.digital_inputs) {
-        const auto& sim = input.sim_home_switch;
-        if (sim.motor.empty()) continue;
-        home_switches.push_back({.input = input.name.str(),
-                                 .motor = sim.motor,
-                                 .closed_at_rot = sim.closed_at_rot,
-                                 .closed_above = sim.closed_above,
-                                 .closed_reads = sim.closed_reads});
-      }
-      swerve_modules.reserve(robot_config.simulation.swerve_modules.size());
-      for (const auto& m : robot_config.simulation.swerve_modules) {
-        swerve_modules.push_back(
-            {.drive = m.drive, .steer = m.steer, .x_m = m.x_m, .y_m = m.y_m});
-      }
-      hard_stops.reserve(robot_config.simulation.hard_stops.size());
-      for (const auto& stop : robot_config.simulation.hard_stops) {
-        hard_stops.push_back({.motor = stop.motor,
-                              .min_rot = stop.min_rot,
-                              .max_rot = stop.max_rot});
-      }
-      if (robot_config.simulation.battery) {
-        const auto& b = *robot_config.simulation.battery;
-        battery_model = talos::hardware::sim::BatteryModel{
-            .nominal_voltage_v = b.nominal_voltage_v,
-            .internal_resistance_ohm = b.internal_resistance_ohm,
-            .base_current_a = b.base_current_a,
-            .brownout_voltage_v = b.brownout_voltage_v,
-            .brownout_disables_outputs = b.brownout_disables_outputs,
-            .brownout_recovery_voltage_v = b.brownout_recovery_voltage_v,
-        };
-      }
-      if (perturbations.battery_voltage_offset_v != 0.0 ||
-          perturbations.battery_resistance_scale != 1.0) {
-        if (!battery_model) {
-          battery_model.emplace();
-        }
-        battery_model->nominal_voltage_v =
-            std::clamp(battery_model->nominal_voltage_v +
-                           perturbations.battery_voltage_offset_v,
-                       0.0, 16.0);
-        battery_model->internal_resistance_ohm *=
-            perturbations.battery_resistance_scale;
-      }
-      if (robot_config.simulation.noise) {
-        const auto& n = *robot_config.simulation.noise;
-        noise_model = talos::hardware::sim::NoiseModel{
-            .seed = n.seed,
-            .can_status_jitter_us = n.can_status_jitter_us,
-            .gyro_rate_noise_radps = n.gyro_rate_noise_radps,
-            .gyro_bias_walk_radps_per_sqrt_s =
-                n.gyro_bias_walk_radps_per_sqrt_s,
-            .encoder_position_noise_rot = n.encoder_position_noise_rot,
-            .encoder_velocity_noise_rps = n.encoder_velocity_noise_rps,
-        };
-      }
-      if (robot_config.simulation.chassis) {
-        const auto& c = *robot_config.simulation.chassis;
-        chassis_dynamics = talos::hardware::sim::ChassisDynamics{
-            .mass_kg = c.mass_kg,
-            .moment_of_inertia_kg_m2 = c.moment_of_inertia_kg_m2.value_or(0.0),
-            .traction_coefficient = c.traction_coefficient.value_or(0.0),
-            .cg_height_m = c.cg_height_m,
-        };
-      }
-      mechanisms.reserve(robot_config.simulation.mechanisms.size());
-      for (const auto& mech : robot_config.simulation.mechanisms) {
-        mechanisms.push_back({
-            .motor = mech.motor,
-            .inertia_kg_m2 = mech.inertia_kg_m2,
-            .load = mech.load == talos::config::SimulationLoadKind::kFlywheel
-                        ? talos::hardware::sim::LoadKind::kFlywheel
-                        : talos::hardware::sim::LoadKind::kRoller,
-            .viscous_damping_nm_per_radps = mech.viscous_damping_nm_per_radps,
-            .static_friction_nm = mech.static_friction_nm,
-        });
-      }
-    }
+    const talos::simulation::GatewayPorts ports =
+        talos::simulation::ResolveGatewayPorts(robot_config, args.port_flag,
+                                               args.remote_port_flag);
+    args.options.wheel_radius_m = robot_config.simulation.wheel_radius_m *
+                                  args.perturbations.wheel_radius_scale;
+    const std::string_view start_pose_source =
+        talos::simulation::ApplyStartPose(robot_config, args.start_pose_flag,
+                                          args.options);
+    talos::hardware::Config hw_config = robot_config.hardware;
+    hw_config.commissioned = true;
+
     talos::hardware::SimBackend ideal;
-    talos::hardware::sim::PhysicsSimBackend physics_backend{options};
+    talos::hardware::sim::PhysicsSimBackend physics_backend{args.options};
     talos::hardware::Backend& backend =
-        physics ? static_cast<talos::hardware::Backend&>(physics_backend)
-                : static_cast<talos::hardware::Backend&>(ideal);
-    const std::string backend_name =
-        physics ? std::string{program.backend_name} : std::string{"ideal"};
+        args.physics ? static_cast<talos::hardware::Backend&>(physics_backend)
+                     : static_cast<talos::hardware::Backend&>(ideal);
+    const std::string_view backend_name =
+        args.physics ? program.backend_name : std::string_view{"ideal"};
     // An extension's plant reports its own clock (GatewayExtension::Finish).
-    const bool analytic_physics = physics && extension == nullptr;
-    if (physics) {
-      // Shortest round-trip text, so the line repeats the pose exactly.
-      const std::string pose = Shortest(options.start_x_m) + "," +
-                               Shortest(options.start_y_m) + "," +
-                               Shortest(options.start_yaw_rad);
-      // A MuJoCo world with sleeping on says so (nothing is added when off).
-      const bool sleeping = extension != nullptr &&
-                            robot_config.simulation.mujoco &&
-                            robot_config.simulation.mujoco->sleeping;
-      std::fprintf(stderr, "sim_gateway: backend=%s start_pose=%s (%.*s)%s\n",
-                   backend_name.c_str(), pose.c_str(),
-                   static_cast<int>(start_pose_source.size()),
-                   start_pose_source.data(), sleeping ? " sleeping=on" : "");
-    } else {
-      std::fprintf(stderr, "sim_gateway: backend=%s\n", backend_name.c_str());
-    }
+    const bool analytic_physics = args.physics && extension == nullptr;
+    // A MuJoCo world with sleeping on says so (nothing is added when off).
+    const bool sleeping = extension != nullptr &&
+                          robot_config.simulation.mujoco &&
+                          robot_config.simulation.mujoco->sleeping;
+    sim_internal::PrintBackendBanner(args.physics, backend_name, args.options,
+                                     start_pose_source, sleeping);
     std::random_device random;
     // One boot id for the State and the Driver Station packets alike.
-    const uint64_t boot_id = (uint64_t{random()} << 32) | random() | 1;
+    const uint64_t boot_id =
+        (uint64_t{random()} << kBootIdHighShiftBits) | random() | 1;
     talos::hardware::Gateway gateway{backend, boot_id};
     // No revision: it builds with the main processor's nodes, from the same
     // Bazel checkout, so it names only the program.
@@ -753,32 +260,16 @@ int Run(int argc, char** argv,
     // sim_motor) or [simulation] swerve geometry, hard stops, battery,
     // chassis, or mechanism inertia: configured before Reconfigure, they apply
     // on the first State and survive any config the bridge pushes later.
-    if (physics) {
-      physics_backend.SetLocalMotorTypes(hw_config);
-      physics_backend.SetHomeSwitches(std::move(home_switches));
-      physics_backend.SetHardStops(std::move(hard_stops));
-      if (!swerve_modules.empty()) {
-        physics_backend.SetSwerveModules(std::move(swerve_modules));
-      }
-      if (battery_model) {
-        physics_backend.SetBatteryModel(*battery_model);
-      }
-      if (noise_model) {
-        physics_backend.SetNoiseModel(*noise_model);
-      }
-      if (chassis_dynamics) {
-        physics_backend.SetChassisDynamics(*chassis_dynamics);
-      }
-      if (!mechanisms.empty()) {
-        physics_backend.SetMechanisms(std::move(mechanisms));
-      }
+    if (args.physics) {
+      sim_internal::ConfigurePhysicsBackend(
+          robot_config, hw_config, args.perturbations, physics_backend);
     }
     if (extension != nullptr) {
-      extension->SetPerturbations(perturbations);
-      if (sim_scene_out) {
-        extension->SetSimSceneOut(*sim_scene_out);
+      extension->SetPerturbations(args.perturbations);
+      if (args.sim_scene_out) {
+        extension->SetSimSceneOut(*args.sim_scene_out);
       }
-      extension->Configure(robot_config, options, physics_backend);
+      extension->Configure(robot_config, args.options, physics_backend);
     }
     if (!gateway.Reconfigure(hw_config)) {
       const std::optional<talos::hardware::ConfigError>& error =
@@ -788,7 +279,7 @@ int Run(int argc, char** argv,
           (error ? ": " + talos::hardware::FormatConfigError(*error)
                  : std::string()));
     }
-    talos::simulation::ResolveFaults(faults, hw_config);
+    talos::simulation::ResolveFaults(args.faults, hw_config);
     if (talos::process::stop_requested.load()) {
       backend.Neutral();
       PrintSummary(0, gateway.snapshot());
@@ -815,16 +306,16 @@ int Run(int argc, char** argv,
     CleanupGuard cleanup{&backend, &endpoint};
     std::optional<ipc::Publisher<geometry::OdometrySample>> truth_publisher;
     std::optional<ipc::Publisher<sim::ChassisPose>> pose_publisher;
-    if (physics) {
+    if (args.physics) {
       truth_publisher.emplace(sim::topics::kState);
       pose_publisher.emplace(sim::topics::kChassis);
     }
     std::optional<talos::introspect::NodeRegistration> registration;
     try {
       registration.emplace(talos::introspect::NodeRegistration::Identity{
-          .name = kNodeName,
+          .name = sim_internal::kNodeName,
           .target = std::string{program.target},
-          .session_id = session_id,
+          .session_id = args.session_id,
           .flags = talos::introspect::kFlagSimulation,
       });
       registration->publish(manifest);
@@ -860,26 +351,24 @@ int Run(int argc, char** argv,
     // from the same instant. Until it is known and reached, the gateway holds
     // the schedules' time-zero state.
     std::optional<int64_t> start_ns;
-    if (!schedule_start_file) start_ns = next.nanos();
+    if (!args.schedule_start_file) start_ns = next.nanos();
     std::size_t phase = 0;
     std::size_t joystick_event = 0;
     // The Driver Station generations and packet cadence (sampler.h).
     ds::Sampler ds_sampler;
     ds::DriverStationData ds_packet;
     ds::DriverStationData driver_station;
-    driver_station.fms.alliance = alliance;
+    driver_station.fms.alliance = args.alliance;
     driver_station.boot_id = boot_id;
     std::array<uint8_t, talos::protocol::kMaxPayloadSize> ds_buffer{};
     uint64_t active_ticks = 0;
     bool socket_open = true;
     uint64_t next_reopen_us = 0;
     bool reopen_error_logged = false;
-    constexpr uint64_t kSocketReopenPeriodUs = 100'000;
     uint64_t ticks = 0;
     uint64_t reported_dropped_us = 0;
     uint64_t dropped_logged_us = 0;
     bool dropped_logged = false;
-    constexpr uint64_t kDroppedReportPeriodUs = 1'000'000;
     uint64_t truth_samples = 0;
     uint64_t truth_dropped = 0;
     uint64_t truth_sequence = 0;
@@ -897,16 +386,17 @@ int Run(int argc, char** argv,
         manifest.size() - extension_topics.size();
     while (!talos::process::stop_requested.load()) {
       const auto tick_time = talos::event::Poller::now();
-      if (!start_ns && schedule_start_file) {
-        if (const auto parsed = ReadScheduleStartFile(*schedule_start_file)) {
+      if (!start_ns && args.schedule_start_file) {
+        if (const auto parsed =
+                ReadScheduleStartFile(*args.schedule_start_file)) {
           start_ns = parsed;
           const int64_t late_ns = tick_time.nanos() - *start_ns;
           if (late_ns > 0) {
             std::fprintf(stderr,
                          "sim_gateway: schedule start is %.1f ms in the past\n",
-                         static_cast<double>(late_ns) / 1e6);
+                         static_cast<double>(late_ns) / kNsPerMs);
             talos::simulation::SkipPastFaults(
-                faults, static_cast<double>(late_ns) / 1e9);
+                args.faults, static_cast<double>(late_ns) / kNsPerS);
           }
         }
       }
@@ -915,22 +405,23 @@ int Run(int argc, char** argv,
       const auto elapsed = std::chrono::floor<std::chrono::microseconds>(
           std::chrono::nanoseconds{since_ns});
       const double elapsed_s = std::chrono::duration<double>(elapsed).count();
-      if (duration_s > 0 && elapsed_s >= duration_s) break;
-      while (phase + 1 < phases.size() && elapsed >= phases[phase].end) {
+      if (args.duration_s > 0 && elapsed_s >= args.duration_s) break;
+      while (phase + 1 < args.phases.size() &&
+             elapsed >= args.phases[phase].end) {
         ++phase;
       }
-      while (joystick_event < joysticks.size() &&
-             elapsed >= joysticks[joystick_event].start) {
-        driver_station.joysticks[0] = joysticks[joystick_event++].joystick;
+      while (joystick_event < args.joysticks.size() &&
+             elapsed >= args.joysticks[joystick_event].start) {
+        driver_station.joysticks[0] = args.joysticks[joystick_event++].joystick;
       }
-      endpoint.SetSendEnabled(
-          !talos::simulation::ApplyFaults(faults, elapsed_s, physics_backend));
-      const uint64_t now =
-          static_cast<uint64_t>(std::max<int64_t>(0, tick_time.nanos()) / 1000);
+      endpoint.SetSendEnabled(!talos::simulation::ApplyFaults(
+          args.faults, elapsed_s, physics_backend));
+      const uint64_t now = static_cast<uint64_t>(
+          std::max<int64_t>(0, tick_time.nanos()) / kNsPerUs);
       driver_station.sample_time_us = now;
       driver_station.fms.flags = ds::ShownFlags(
-          phases.empty() ? ds::kDsAttached | ds::kEnabled | ds::kTeleop
-                         : phases[phase].flags);
+          args.phases.empty() ? ds::kDsAttached | ds::kEnabled | ds::kTeleop
+                              : args.phases[phase].flags);
       // Every tick, socket open or not, so a new mode's generation starts on
       // the tick that first sees it.
       ds_sampler.Observe(driver_station.fms.flags, now);
@@ -1013,8 +504,8 @@ int Run(int argc, char** argv,
         const uint64_t state_us = gateway.snapshot().sample_time_us;
         const uint64_t lag_us = static_cast<uint64_t>(
             std::max<int32_t>(physics_backend.plant_time().lag_us, 0));
-        const uint64_t truth_ns =
-            (state_us - std::min(state_us, lag_us)) * 1000;
+        const uint64_t truth_ns = (state_us - std::min(state_us, lag_us)) *
+                                  static_cast<uint64_t>(kNsPerUs);
         const auto& truth = physics_backend.truth();
         const auto status = truth_publisher->write(geometry::OdometrySample{
             truth_ns, geometry::Pose2d{truth.x_m, truth.y_m, truth.yaw_rad},
@@ -1088,7 +579,7 @@ int Run(int argc, char** argv,
         registration->begin_sample();
         registration->heartbeat();
         registration->set_dispatch_count(ticks);
-        if (physics) {
+        if (args.physics) {
           registration->set_source(0, truth_samples, truth_dropped,
                                    truth_sequence, last_truth_ns, 0, 0);
           registration->set_source(1, pose_samples, pose_dropped, pose_sequence,
@@ -1116,7 +607,7 @@ int Run(int argc, char** argv,
       const uint32_t tick_period_us =
           gateway.configured() && gateway.config().period_us > 0
               ? gateway.config().period_us
-              : 5000U;
+              : kDefaultTickPeriodUs;
       const auto period =
           talos::event::Duration{std::chrono::microseconds{tick_period_us}};
       next = NextTickDeadline(next, talos::event::Poller::now(), period);

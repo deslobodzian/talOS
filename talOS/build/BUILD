@@ -189,12 +189,20 @@ py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
+# Fail-closed ELF inspection and unused libpython stripping for bundle_builder.
+py_library(
+    name = "bundle_elf",
+    srcs = ["bundle_elf.py"],
+    visibility = ["//visibility:private"],
+)
+
 # talos_bundle's assembly step, run in the exec configuration's hermetic
 # Python.
 py_binary(
     name = "bundle_builder",
     srcs = ["bundle_builder.py"],
     visibility = ["//visibility:public"],
+    deps = [":bundle_elf"],
 )
 
 # Over 5 s on 4-vCPU CI (6.5 s), integration lane: executes bundle_builder.py,
@@ -205,6 +213,7 @@ py_test(
     srcs = ["bundle_builder_test.py"],
     data = [
         "bundle_builder.py",
+        "bundle_elf.py",
         "launcher_runner.py",
         "//tools:deploy.sh",
         "//tools:workspace_status.sh",
