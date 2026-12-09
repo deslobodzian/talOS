@@ -340,6 +340,7 @@ serves none is listed as such with the TODO.md item that settles it.
 | `frc/autonomous` | REQ-RT-06, REQ-CONTRACT-48 |
 | `frc/driver` | REQ-SAFE-13, REQ-SAFE-14, REQ-SAFE-31, REQ-CONTRACT-18, REQ-RT-02, REQ-RT-06, REQ-RT-19 |
 | `frc/drivetrain` | REQ-SAFE-02, REQ-SAFE-04, REQ-SAFE-07, REQ-SAFE-09, REQ-SAFE-22, REQ-CONTRACT-18, REQ-CONTRACT-25, REQ-CONTRACT-38, REQ-RT-06 |
+| `frc/fields` | none in the catalogue: static FRC year field images (2022–2026) bundled offline for Studio Auto |
 | `frc/integration` | REQ-SAFE-14, REQ-RT-06 (multi-node teleop chain under `talos::Sim`) |
 | `frc/kinematics` | REQ-DEV-26, REQ-CONTRACT-38 (swerve module setpoint optimization and four-module kinematics) |
 | `frc/pose_estimator` | REQ-CONTRACT-18, REQ-CONTRACT-26, REQ-CONTRACT-48, REQ-RT-06 |

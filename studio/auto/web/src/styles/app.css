@@ -1318,8 +1318,8 @@ dialog.auto-dialog::backdrop {
   }
 
   select.toolbar-select {
-    padding: 0 4px;
-    max-width: 82px;
+    padding: 0 var(--space-2);
+    max-width: 164px;
   }
 }
 

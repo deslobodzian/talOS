@@ -27,6 +27,11 @@ struct SpatialEvalSample {
   // Per-wheel tire grip utilization ||f_i|| / (mu * N_i) (FL, FR, RL, RR;
   // unused module slots are 0.0; 0.0 when traction_coefficient <= 0).
   std::array<double, SwerveDynamicModel::kMaxModules> wheel_grip{};
+  // Per-module robot-frame steering angle (rad, CCW+ from +X forward) and
+  // wheel ground speed (m/s) for FL, FR, RL, RR. At exact rest (start/stop),
+  // steering angle follows the limiting kinematic departure/arrival direction.
+  std::array<double, SwerveDynamicModel::kMaxModules> module_angles_rad{};
+  std::array<double, SwerveDynamicModel::kMaxModules> module_speeds_mps{};
   double voltage_v = 0.0;
   double t_s = 0.0;
   double accel_mps2 = 0.0;

@@ -14,6 +14,7 @@ import {
 } from './demo_routine_eval';
 import {
   clamp,
+  computeModuleKinematics,
   DEFAULT_ROBOT_FOOTPRINT,
   effectiveWaypointTangent,
   lerpAngleRad,
@@ -526,6 +527,17 @@ export function evaluatePathOffline(
 
     let aLong = 0;
     let omegaRadps = 0;
+    let dheadingDs = 0;
+    const iPrev = i > 0 ? i - 1 : 0;
+    const iNext = i + 1 < n ? i + 1 : n - 1;
+    const tangentRad =
+      iNext > iPrev
+        ? Math.atan2(raw[iNext].y_m - raw[iPrev].y_m, raw[iNext].x_m - raw[iPrev].x_m)
+        : p.heading_rad;
+    if (iNext > iPrev) {
+      const dsSpan = Math.max(1e-5, raw[iNext].s_m - raw[iPrev].s_m);
+      dheadingDs = shortestAngleDelta(raw[iPrev].heading_rad, raw[iNext].heading_rad) / dsSpan;
+    }
     if (i > 0) {
       const ds = Math.max(1e-5, p.s_m - raw[i - 1].s_m);
       const travelDt = (2 * ds) / Math.max(speed[i - 1] + v, MIN_EVAL_SPEED_MPS);
@@ -535,6 +547,14 @@ export function evaluatePathOffline(
       const dPsi = shortestAngleDelta(raw[i - 1].heading_rad, p.heading_rad);
       omegaRadps = (dPsi / ds) * v;
     }
+    const modKin = computeModuleKinematics(
+      p.heading_rad,
+      tangentRad,
+      v,
+      omegaRadps,
+      dheadingDs,
+      DEFAULT_ROBOT_FOOTPRINT.modules,
+    );
 
     const vForGrip = Math.min(
       reqSpeed[i],
@@ -605,6 +625,18 @@ export function evaluatePathOffline(
       accel_mps2: Number(aLong.toFixed(3)),
       omega_radps: Number(omegaRadps.toFixed(3)),
       wheel_grip: wheelGrip,
+      module_angles_rad: [
+        Number(modKin.angles_rad[0].toFixed(4)),
+        Number(modKin.angles_rad[1].toFixed(4)),
+        Number(modKin.angles_rad[2].toFixed(4)),
+        Number(modKin.angles_rad[3].toFixed(4)),
+      ],
+      module_speeds_mps: [
+        Number(modKin.speeds_mps[0].toFixed(3)),
+        Number(modKin.speeds_mps[1].toFixed(3)),
+        Number(modKin.speeds_mps[2].toFixed(3)),
+        Number(modKin.speeds_mps[3].toFixed(3)),
+      ],
       voltage_v: voltageV,
     });
 

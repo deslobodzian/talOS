@@ -1416,5 +1416,51 @@ TEST(AutoApiExtendedTest, TrajectoriesTableSyncsAcrossPathCrudAndRoutineSave) {
   fs::remove_all(root2);
 }
 
+TEST(AutoApiExtendedTest, EvaluateExposesSwerveModuleAnglesAndStaticPngMime) {
+  Options opts;
+  opts.demo = true;
+  AutoApi api(opts);
+  const json proj = json::parse(api.GetProject().body);
+  ASSERT_FALSE(proj["paths"].empty());
+
+  // Evaluate a pure left-strafe path: robot heading stays 0 while moving +Y.
+  json spec = proj["paths"][0]["spec"];
+  spec["waypoints"] = json::array({
+      {{"x_m", 2.0}, {"y_m", 1.5}, {"heading_rad", 0.0}},
+      {{"x_m", 2.0}, {"y_m", 4.5}, {"heading_rad", 0.0}},
+  });
+  spec["zones"] = json::array();
+  spec["obstacles"] = json::array();
+  spec["events"] = json::array();
+
+  const Response eval_resp =
+      api.PostEvaluate(json{{"spec", spec}, {"alliance", "blue"}}.dump());
+  ASSERT_EQ(eval_resp.status, 200) << eval_resp.body;
+  const json eval = json::parse(eval_resp.body);
+  ASSERT_TRUE(eval["ok"].get<bool>());
+  const auto& samples = eval["samples"];
+  ASSERT_GT(samples.size(), 5U);
+  const auto& mid = samples[samples.size() / 2];
+  ASSERT_TRUE(mid.contains("module_angles_rad"));
+  ASSERT_TRUE(mid.contains("module_speeds_mps"));
+  ASSERT_EQ(mid["module_angles_rad"].size(), 4U);
+  ASSERT_EQ(mid["module_speeds_mps"].size(), 4U);
+  for (std::size_t i = 0; i < 4; ++i) {
+    EXPECT_NEAR(mid["module_angles_rad"][i].get<double>(),
+                std::numbers::pi * 0.5, 1e-2);
+    EXPECT_GT(mid["module_speeds_mps"][i].get<double>(), 0.5);
+  }
+
+  // StaticFile serves PNG field images with image/png MIME type.
+  const fs::path tmp_root = fs::path(testing::TempDir()) / "auto_api_png_mime";
+  fs::remove_all(tmp_root);
+  fs::create_directories(tmp_root / "fields");
+  WriteTextFile(tmp_root / "fields/2026.png", "\x89PNG\r\n\x1a\n");
+  const Response png_resp = StaticFile(tmp_root, "/fields/2026.png");
+  EXPECT_EQ(png_resp.status, 200);
+  EXPECT_EQ(png_resp.content_type, "image/png");
+  fs::remove_all(tmp_root);
+}
+
 }  // namespace
 }  // namespace studio::auto_builder

@@ -1,0 +1,44 @@
+{
+  "fields": [
+    {
+      "year": 2026,
+      "file": "2026.png",
+      "width_px": 3508,
+      "height_px": 1814,
+      "pixels_per_m": 200.0,
+      "margin_m": 0.5
+    },
+    {
+      "year": 2025,
+      "file": "2025.png",
+      "width_px": 3510,
+      "height_px": 1610,
+      "pixels_per_m": 200.0,
+      "margin_m": 0.0
+    },
+    {
+      "year": 2024,
+      "file": "2024.png",
+      "width_px": 3256,
+      "height_px": 1616,
+      "pixels_per_m": 196.85,
+      "margin_m": 0.0
+    },
+    {
+      "year": 2023,
+      "file": "2023.png",
+      "width_px": 3256,
+      "height_px": 1578,
+      "pixels_per_m": 196.85,
+      "margin_m": 0.0
+    },
+    {
+      "year": 2022,
+      "file": "2022.png",
+      "width_px": 3240,
+      "height_px": 1620,
+      "pixels_per_m": 196.85,
+      "margin_m": 0.0
+    }
+  ]
+}

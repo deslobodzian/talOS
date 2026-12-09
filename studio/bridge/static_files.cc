@@ -37,6 +37,9 @@ std::string_view MimeType(const fs::path& path) {
   if (ext == ".css") return "text/css";
   if (ext == ".json") return "application/json";
   if (ext == ".svg") return "image/svg+xml";
+  if (ext == ".png") return "image/png";
+  if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+  if (ext == ".webp") return "image/webp";
   if (ext == ".wasm") return "application/wasm";
   return "application/octet-stream";
 }

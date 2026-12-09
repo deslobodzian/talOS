@@ -428,6 +428,17 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
                   .join('/')}
                 %)
               </span>
+              {activeSample.module_angles_rad && (
+                <span
+                  title="Robot-frame swerve module steering angles (FL / FR / RL / RR)"
+                  data-testid="strip-module-angles"
+                >
+                  steer{' '}
+                  {activeSample.module_angles_rad
+                    .map(a => `${Math.round(a * RAD_TO_DEG)}°`)
+                    .join('/')}
+                </span>
+              )}
               <span>{activeSample.voltage_v.toFixed(1)} V</span>
             </>
           )}

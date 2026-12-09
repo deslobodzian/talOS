@@ -6,6 +6,21 @@ export type AllianceFlip = 'rotate' | 'mirror';
 export type ThemeMode = 'light' | 'dark';
 export type PlaybackSpeed = 0.25 | 0.5 | 1;
 export type GridSnapM = 0 | 0.1 | 0.25 | 0.5;
+
+export interface FrcFieldPreset {
+  year: number;
+  label: string;
+  url: string;
+  width_px: number;
+  height_px: number;
+  pixels_per_m: number;
+  margin_m: number;
+}
+
+export type FieldBackgroundChoice =
+  | {kind: 'frc'; year: number}
+  | {kind: 'none'}
+  | {kind: 'custom'; label: string; url: string; margin_m: number};
 export type ToolMode =
   | 'select'
   | 'add_waypoint'
@@ -181,6 +196,8 @@ export interface EvaluatedSample {
   accel_mps2: number;
   omega_radps: number;
   wheel_grip: [number, number, number, number]; // [FL, FR, RL, RR]
+  module_angles_rad?: [number, number, number, number]; // robot-frame CCW+ rad
+  module_speeds_mps?: [number, number, number, number]; // wheel ground speed m/s
   voltage_v: number;
   routine_t_s?: number;
 }

@@ -18,6 +18,8 @@ import {
   insertWaypointAfter,
   updateEventSorted,
 } from '../path_helpers';
+import {FRC_FIELD_PRESETS} from '../frc_fields';
+import {useFieldBackground} from '../useFieldBackground';
 import {
   evaluateStampEligibility,
   type PitTelemetryClient,
@@ -172,6 +174,8 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
 }) => {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const customBgInputRef = useRef<HTMLInputElement | null>(null);
+  const fieldBg = useFieldBackground(field);
   const [size, setSize] = useState({width: 760, height: 420});
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({x: 0, y: 0});
@@ -244,6 +248,9 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
       selection,
       scrubS,
       isEvalStale,
+      fieldImage: fieldBg.image,
+      fieldImageMarginM: fieldBg.marginM,
+      theme,
       showLiveTrail,
       telemetry,
       trail: telemetryClient.trail,
@@ -254,6 +261,8 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
     apriltags,
     evaluation,
     field,
+    fieldBg.image,
+    fieldBg.marginM,
     flip,
     gridSnapM,
     isEvalStale,
@@ -701,6 +710,48 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
               </button>
             </>
           )}
+
+          <label className="sr-only" htmlFor="frc-year-select">
+            FRC field image year
+          </label>
+          <select
+            id="frc-year-select"
+            className="select toolbar-select mono"
+            value={fieldBg.selectValue}
+            onChange={e => {
+              const val = e.target.value;
+              if (val === 'upload') {
+                customBgInputRef.current?.click();
+                return;
+              }
+              fieldBg.selectFrcOption(val);
+            }}
+            title="Select FRC season year field background image"
+            data-testid="frc-year-select"
+          >
+            {FRC_FIELD_PRESETS.map(p => (
+              <option key={p.year} value={String(p.year)}>
+                {p.label}
+              </option>
+            ))}
+            <option value="none">Grid only</option>
+            {fieldBg.customLabel && (
+              <option value="custom">Custom: {fieldBg.customLabel}</option>
+            )}
+            <option value="upload">Custom image…</option>
+          </select>
+          <input
+            ref={customBgInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/svg+xml"
+            style={{display: 'none'}}
+            onChange={e => {
+              const file = e.target.files?.[0];
+              if (file) fieldBg.setCustomFile(file);
+              e.target.value = '';
+            }}
+            data-testid="custom-field-image-input"
+          />
 
           {apriltags.length > 0 && (
             <button

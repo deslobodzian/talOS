@@ -8,7 +8,11 @@ import React from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 
 import {
-  buildActionCatalog,
+  FRC_FIELD_PRESETS,
+  fieldPresetDimensionsM,
+  selectMatchingFrcYear,
+} from '../web/src/frc_fields';
+import {buildActionCatalog,
   extractActionFromEvent,
   generateCppActionSnippet,
 } from '../web/src/action_catalog';
@@ -53,6 +57,7 @@ import {
 import {
   canvasToField,
   computeFieldProjection,
+  computeModuleKinematics,
   DEFAULT_ROBOT_FOOTPRINT,
   fieldToCanvas,
   reversePathSpec,
@@ -1368,5 +1373,50 @@ test('manifest normalization, path validation signature, Header Save TOML disabl
   assert.ok(viewerCanvasHtml.includes('aria-label="Fit field to view"'));
   assert.ok(!viewerCanvasHtml.includes('data-testid="insert-waypoint-tool"'));
   assert.ok(!viewerCanvasHtml.includes('data-testid="reverse-path-button"'));
+  assert.ok(viewerCanvasHtml.includes('data-testid="frc-year-select"'));
+  assert.ok(viewerCanvasHtml.includes('FRC 2026'));
+  assert.ok(viewerCanvasHtml.includes('FRC 2022'));
   assert.ok(viewerCanvasHtml.includes('Stale (backend offline)'));
+});
+
+test('swerve module kinematics and FRC year field presets align accurately', () => {
+  // Pure left strafe (heading 0, tangent +pi/2): all 4 wheels steer to +90 deg.
+  const strafe = computeModuleKinematics(0, Math.PI / 2, 2.0, 0, 0);
+  for (let i = 0; i < 4; i++) {
+    assert.ok(Math.abs(strafe.angles_rad[i] - Math.PI / 2) < 1e-6);
+    assert.ok(Math.abs(strafe.speeds_mps[i] - 2.0) < 1e-6);
+  }
+  // Pure CCW spin in place: FL (+x,+y) steers to +3pi/4, FR (+x,-y) to +pi/4.
+  const spin = computeModuleKinematics(0, 0, 0, 2.0, 0);
+  assert.ok(Math.abs(spin.angles_rad[0] - (3 * Math.PI) / 4) < 1e-6);
+  assert.ok(Math.abs(spin.angles_rad[1] - Math.PI / 4) < 1e-6);
+  assert.ok(Math.abs(spin.angles_rad[2] + (3 * Math.PI) / 4) < 1e-6);
+  assert.ok(Math.abs(spin.angles_rad[3] + Math.PI / 4) < 1e-6);
+  // Offline demo solver populates module_angles_rad & TractionStrip displays them.
+  const proj = createDemoProject();
+  const ev = evaluatePathOffline(proj.paths[0].spec, 'blue', DEMO_FIELD, DEMO_DYNAMICS);
+  assert.equal(ev.ok, true);
+  if (ev.ok) {
+    assert.ok(ev.samples[0].module_angles_rad?.length === 4);
+    const stripHtml = renderToStaticMarkup(
+      React.createElement(TractionStrip, {
+        evaluation: ev,
+        events: proj.paths[0].spec.events,
+        scrubS: ev.total_length_m * 0.5,
+        scrubT: ev.duration_s * 0.5,
+        theme: 'light',
+        onScrubSChange: () => {},
+      }),
+    );
+    assert.ok(stripHtml.includes('data-testid="strip-module-angles"'));
+  }
+  // FRC year presets cover 2022-2026 and match field dimensions cleanly.
+  assert.deepEqual(
+    FRC_FIELD_PRESETS.map(p => p.year),
+    [2026, 2025, 2024, 2023, 2022],
+  );
+  for (const preset of FRC_FIELD_PRESETS) {
+    const dims = fieldPresetDimensionsM(preset);
+    assert.equal(selectMatchingFrcYear(dims), preset.year);
+  }
 });

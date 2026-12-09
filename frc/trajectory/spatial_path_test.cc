@@ -1380,5 +1380,65 @@ TEST(SpatialPathTest, ConvertsChoreoTrajectoriesToEditableSpatialPathSpec) {
       std::invalid_argument);
 }
 
+// Guards: EvaluateSpatialPath computes exact robot-frame swerve module
+// steering angles & speeds for forward driving, pure left strafe, rotation
+// while translating, and pre-aligned start-from-rest launch direction.
+// REQ-DEV-15
+TEST(SpatialPathTest, EvaluateSpatialPathComputesSwerveModuleAngles) {
+  const SwerveDynamicModel model{};
+  // 1. Pure left strafe from rest: robot heading stays 0 while moving along +Y.
+  {
+    const std::vector<SpatialWaypoint> wps = {
+        {.x_m = 1.0, .y_m = 1.0, .yaw_rad = 0.0, .stop = true},
+        {.x_m = 1.0, .y_m = 4.0, .yaw_rad = 0.0, .stop = true},
+    };
+    const SpatialPath path = SpatialPath::FromWaypoints(wps);
+    const SpatialPathEvaluation eval = EvaluateSpatialPath(path, model);
+    ASSERT_GT(eval.samples.size(), 10U);
+    // Start sample (speed == 0) pre-aligns to +pi/2 instead of snapping to 0.
+    for (std::size_t i = 0; i < 4; ++i) {
+      EXPECT_NEAR(eval.samples.front().module_angles_rad[i],
+                  std::numbers::pi * 0.5, 1e-3);
+      EXPECT_NEAR(eval.samples.front().module_speeds_mps[i], 0.0, 1e-6);
+    }
+    const SpatialEvalSample& mid = eval.samples[eval.samples.size() / 2];
+    EXPECT_GT(mid.speed_mps, 1.0);
+    for (std::size_t i = 0; i < 4; ++i) {
+      EXPECT_NEAR(mid.module_angles_rad[i], std::numbers::pi * 0.5, 1e-3);
+      EXPECT_NEAR(mid.module_speeds_mps[i], mid.speed_mps, 1e-3);
+    }
+  }
+  // 2. Combined translation + CCW rotation: left & right modules diverge by
+  // exact inverse kinematics v_i = (vx_b - omega * y_i, vy_b + omega * x_i).
+  {
+    const std::vector<SpatialWaypoint> wps = {
+        {.x_m = 0.0, .y_m = 0.0, .yaw_rad = 0.0},
+        {.x_m = 4.0, .y_m = 0.0, .yaw_rad = std::numbers::pi * 0.5},
+    };
+    const SpatialPath path = SpatialPath::FromWaypoints(wps);
+    const SpatialPathEvaluation eval = EvaluateSpatialPath(path, model);
+    const SpatialEvalSample& mid = eval.samples[eval.samples.size() / 2];
+    ASSERT_GT(mid.speed_mps, 0.5);
+    ASSERT_GT(mid.omega_radps, 0.1);
+    const double c = std::cos(mid.heading_rad);
+    const double s = std::sin(mid.heading_rad);
+    const double vx_b = c * mid.speed_mps;
+    const double vy_b = -s * mid.speed_mps;
+    for (std::size_t i = 0; i < 4; ++i) {
+      const double vx_i = vx_b - mid.omega_radps * model.modules[i].y_m;
+      const double vy_i = vy_b + mid.omega_radps * model.modules[i].x_m;
+      EXPECT_NEAR(mid.module_angles_rad[i], std::atan2(vy_i, vx_i), 1e-3);
+      EXPECT_NEAR(mid.module_speeds_mps[i], std::hypot(vx_i, vy_i), 1e-3);
+    }
+    // At heading = 45 deg, FR/RL (transverse diagonal) diverge in steering
+    // angle while FL/RR (velocity diagonal) diverge in wheel speed.
+    EXPECT_GT(std::abs(WrapAngle(mid.module_angles_rad[1] -
+                                 mid.module_angles_rad[2])),
+              0.05);
+    EXPECT_GT(std::abs(mid.module_speeds_mps[0] - mid.module_speeds_mps[3]),
+              0.05);
+  }
+}
+
 }  // namespace
 }  // namespace frc::trajectory

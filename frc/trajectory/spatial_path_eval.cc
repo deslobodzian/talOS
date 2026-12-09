@@ -16,6 +16,8 @@ constexpr double kMinEvalSpeed_mps = 0.15;
 constexpr double kMaxHeadingCurv_radpm2 = 50.0;
 constexpr double kMinSegmentDs_m = 1e-9;
 constexpr double kMinStopSpeedEps_mps = 1e-6;
+constexpr double kMinModuleSpeedEps_mps = 1e-4;
+constexpr double kMinModuleDirEps = 1e-9;
 constexpr double kMinHeadingRateEps_radpm = 1e-6;
 constexpr double kMinForceEps_n = 1e-6;
 constexpr double kSaturatedGripCap = 9.99;
@@ -323,6 +325,8 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
 
     const double c = std::cos(rk.heading_rad);
     const double s = std::sin(rk.heading_rad);
+    const double tx_b = c * tx + s * ty;
+    const double ty_b = -s * tx + c * ty;
     const double vx_b = c * vx_f + s * vy_f;
     const double vy_b = -s * vx_f + c * vy_f;
     const double ax_b = c * ax_f + s * ay_f;
@@ -341,6 +345,25 @@ SpatialPathEvaluation EvaluateSpatialPath(const SpatialPath& path,
     out.t_s = t_s;
     out.accel_mps2 = a_tan;
     out.omega_radps = omega;
+
+    // Exact swerve inverse kinematics in robot body frame (+X fwd, +Y left).
+    // At rest (v ~ 0), factor out v >= 0 to obtain the limiting departure /
+    // arrival wheel steering angle u_i = t_b + dheading_ds * (-y_i, x_i).
+    for (std::size_t i = 0; i < n_mod; ++i) {
+      const double vx_i = vx_b - omega * mod_ys[i];
+      const double vy_i = vy_b + omega * mod_xs[i];
+      const double speed_i = std::hypot(vx_i, vy_i);
+      out.module_speeds_mps[i] = std::isfinite(speed_i) ? speed_i : 0.0;
+      if (speed_i > kMinModuleSpeedEps_mps) {
+        out.module_angles_rad[i] = std::atan2(vy_i, vx_i);
+      } else {
+        const double ux_i = tx_b - rk.dheading_ds * mod_ys[i];
+        const double uy_i = ty_b + rk.dheading_ds * mod_xs[i];
+        const double u_mag = std::hypot(ux_i, uy_i);
+        out.module_angles_rad[i] =
+            (u_mag > kMinModuleDirEps) ? std::atan2(uy_i, ux_i) : 0.0;
+      }
+    }
 
     // A start-waypoint dwell delays departure from sample 0 while keeping
     // sample 0 stamped at t_s = 0.0 and preserving duration_s == back().t_s.

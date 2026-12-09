@@ -24,6 +24,56 @@ export const ANGLE_SNAP_DEG = 15;
 const MIN_EVAL_SPEED_MPS = 0.15;
 const DWELL_DETECT_EPS_S = 1e-3;
 const STOP_SPEED_EPS_MPS = 1e-4;
+const MIN_MODULE_SPEED_EPS_MPS = 1e-4;
+const MIN_MODULE_DIR_EPS = 1e-9;
+
+export interface ModuleKinematicsResult {
+  angles_rad: [number, number, number, number];
+  speeds_mps: [number, number, number, number];
+}
+
+// Exact robot-frame swerve inverse kinematics (matches C++ `spatial_path_eval.cc`):
+// v_i = (vx_b - omega * y_i, vy_b + omega * x_i). At rest, falls back to the
+// limiting departure/arrival direction u_i = (tx_b - dheading_ds * y_i,
+// ty_b + dheading_ds * x_i) so wheels stay aligned rather than snapping to 0.
+export function computeModuleKinematics(
+  headingRad: number,
+  tangentRad: number,
+  speedMps: number,
+  omegaRadps: number,
+  dheadingDs: number,
+  modules: ReadonlyArray<{x_m: number; y_m: number}> = DEFAULT_ROBOT_FOOTPRINT.modules,
+): ModuleKinematicsResult {
+  const c = Math.cos(headingRad);
+  const s = Math.sin(headingRad);
+  const tx = Math.cos(tangentRad);
+  const ty = Math.sin(tangentRad);
+  const txB = c * tx + s * ty;
+  const tyB = -s * tx + c * ty;
+  const vxB = speedMps * txB;
+  const vyB = speedMps * tyB;
+
+  const angles: [number, number, number, number] = [0, 0, 0, 0];
+  const speeds: [number, number, number, number] = [0, 0, 0, 0];
+  const count = Math.min(4, modules.length);
+  for (let i = 0; i < count; i++) {
+    const mx = modules[i].x_m;
+    const my = modules[i].y_m;
+    const vxI = vxB - omegaRadps * my;
+    const vyI = vyB + omegaRadps * mx;
+    const spI = Math.hypot(vxI, vyI);
+    speeds[i] = Number.isFinite(spI) ? spI : 0;
+    if (spI > MIN_MODULE_SPEED_EPS_MPS) {
+      angles[i] = Math.atan2(vyI, vxI);
+    } else {
+      const uxI = txB - dheadingDs * my;
+      const uyI = tyB + dheadingDs * mx;
+      const uMag = Math.hypot(uxI, uyI);
+      angles[i] = uMag > MIN_MODULE_DIR_EPS ? Math.atan2(uyI, uxI) : 0;
+    }
+  }
+  return {angles_rad: angles, speeds_mps: speeds};
+}
 
 export const WHEEL_OFFSETS_M: ReadonlyArray<readonly [number, number, string]> = [
   [0.3, 0.3, 'FL'],
@@ -182,6 +232,28 @@ function interpolateSamples(
       a.wheel_grip[2] + (b.wheel_grip[2] - a.wheel_grip[2]) * t,
       a.wheel_grip[3] + (b.wheel_grip[3] - a.wheel_grip[3]) * t,
     ],
+    module_angles_rad:
+      a.module_angles_rad && b.module_angles_rad
+        ? [
+            lerpAngleRad(a.module_angles_rad[0], b.module_angles_rad[0], t),
+            lerpAngleRad(a.module_angles_rad[1], b.module_angles_rad[1], t),
+            lerpAngleRad(a.module_angles_rad[2], b.module_angles_rad[2], t),
+            lerpAngleRad(a.module_angles_rad[3], b.module_angles_rad[3], t),
+          ]
+        : (a.module_angles_rad ?? b.module_angles_rad),
+    module_speeds_mps:
+      a.module_speeds_mps && b.module_speeds_mps
+        ? [
+            a.module_speeds_mps[0] +
+              (b.module_speeds_mps[0] - a.module_speeds_mps[0]) * t,
+            a.module_speeds_mps[1] +
+              (b.module_speeds_mps[1] - a.module_speeds_mps[1]) * t,
+            a.module_speeds_mps[2] +
+              (b.module_speeds_mps[2] - a.module_speeds_mps[2]) * t,
+            a.module_speeds_mps[3] +
+              (b.module_speeds_mps[3] - a.module_speeds_mps[3]) * t,
+          ]
+        : (a.module_speeds_mps ?? b.module_speeds_mps),
     voltage_v: a.voltage_v + (b.voltage_v - a.voltage_v) * t,
   };
 }

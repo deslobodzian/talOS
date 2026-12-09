@@ -66,6 +66,12 @@ json EvalSampleToJson(const SpatialEvalSample& s,
       {"omega_radps", s.omega_radps},
       {"wheel_grip",
        {s.wheel_grip[0], s.wheel_grip[1], s.wheel_grip[2], s.wheel_grip[3]}},
+      {"module_angles_rad",
+       {s.module_angles_rad[0], s.module_angles_rad[1], s.module_angles_rad[2],
+        s.module_angles_rad[3]}},
+      {"module_speeds_mps",
+       {s.module_speeds_mps[0], s.module_speeds_mps[1], s.module_speeds_mps[2],
+        s.module_speeds_mps[3]}},
       {"voltage_v", s.voltage_v},
   };
   if (routine_t_s) j["routine_t_s"] = *routine_t_s;

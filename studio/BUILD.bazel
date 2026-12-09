@@ -1,3 +1,4 @@
+load("@aspect_bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
 load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_library", "js_run_binary", "js_test")
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
 load("@studio_npm//:defs.bzl", "npm_link_all_packages")
@@ -128,6 +129,14 @@ stamped_web_dist(
 # Standalone Autonomous & Spatial Path Builder web bundle, typecheck, and
 # unit tests. Separate from :sources / :web_dist / STUDIO_STAMP.txt so
 # studio_bridge's webroot and stamp stay untouched.
+copy_to_directory(
+    name = "auto_field_images",
+    srcs = ["//frc/fields:images"],
+    out = "auto/web/public/fields",
+    include_external_repositories = [],
+    replace_prefixes = {"frc/fields": ""},
+)
+
 js_library(
     name = "auto_sources",
     srcs = [
@@ -137,6 +146,7 @@ js_library(
         "tests/css_hooks.mjs",
         "tests/css_loader.mjs",
         "vite.auto.config.mjs",
+        ":auto_field_images",
         ":telemetry_ts",
         "//studio/auto:web_sources",
     ],

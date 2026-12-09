@@ -5,6 +5,7 @@
 import {
   type CanvasProjection,
   clamp,
+  computeModuleKinematics,
   DEFAULT_ROBOT_FOOTPRINT,
   effectiveWaypointTangent,
   fieldToCanvas,
@@ -27,6 +28,7 @@ import type {
   Selection,
   SpatialPathSpec,
   TelemetryConnectionState,
+  ThemeMode,
 } from '../types';
 
 export interface CanvasPalette {
@@ -129,6 +131,9 @@ export interface DrawFieldParams {
   selection: Selection;
   scrubS: number;
   isEvalStale?: boolean;
+  fieldImage?: HTMLImageElement | null;
+  fieldImageMarginM?: number;
+  theme?: ThemeMode;
   showLiveTrail: boolean;
   telemetry: TelemetryConnectionState;
   trail: PoseRingBuffer;
@@ -176,6 +181,9 @@ export function drawFieldScene(params: DrawFieldParams): void {
     selection,
     scrubS,
     isEvalStale = false,
+    fieldImage = null,
+    fieldImageMarginM = 0,
+    theme = 'light',
     showLiveTrail,
     telemetry,
     trail,
@@ -201,7 +209,33 @@ export function drawFieldScene(params: DrawFieldParams): void {
   ctx.fillStyle = pal.field;
   ctx.fillRect(topLeft.x, topLeft.y, fieldW, fieldH);
 
+  // 1b. Official FRC season year (or custom) field image aligned by `margin_m`
+  if (fieldImage && fieldImage.complete && fieldImage.naturalWidth > 0) {
+    const imgTL = fieldToCanvas(
+      -fieldImageMarginM,
+      field.width_m + fieldImageMarginM,
+      proj,
+    );
+    const imgBR = fieldToCanvas(
+      field.length_m + fieldImageMarginM,
+      -fieldImageMarginM,
+      proj,
+    );
+    ctx.save();
+    ctx.globalAlpha = theme === 'dark' ? 0.78 : 0.9;
+    ctx.drawImage(
+      fieldImage,
+      imgTL.x,
+      imgTL.y,
+      imgBR.x - imgTL.x,
+      imgBR.y - imgTL.y,
+    );
+    ctx.restore();
+  }
+
   // 2. Metric grid (1 m minor, 2 m major) + snap grid dots when enabled
+  ctx.save();
+  if (fieldImage) ctx.globalAlpha = 0.38;
   ctx.lineWidth = 1;
   for (let x = 0; x <= Math.floor(field.length_m); x++) {
     const p = fieldToCanvas(x, 0, proj);
@@ -219,6 +253,7 @@ export function drawFieldScene(params: DrawFieldParams): void {
     ctx.lineTo(topLeft.x + fieldW, p.y);
     ctx.stroke();
   }
+  ctx.restore();
 
   if (gridSnapM > 0 && gridSnapM * proj.scale >= 12) {
     ctx.fillStyle = pal.snapDot;
@@ -652,22 +687,85 @@ export function drawFieldScene(params: DrawFieldParams): void {
     ctx.lineTo(hl, 0);
     ctx.stroke();
 
+    // Compute fallback module kinematics if a fixture omitted module_angles_rad.
+    let fallbackKin: {
+      angles_rad: [number, number, number, number];
+      speeds_mps: [number, number, number, number];
+    } | null = null;
+    if (!ghost.module_angles_rad) {
+      const idxNearest = samples.findIndex(s => s.s_m >= ghost.s_m);
+      const i0 = Math.max(0, (idxNearest < 0 ? samples.length - 1 : idxNearest) - 1);
+      const i1 = Math.min(samples.length - 1, i0 + 1);
+      const tangentRad =
+        i1 > i0
+          ? Math.atan2(
+              samples[i1].y_m - samples[i0].y_m,
+              samples[i1].x_m - samples[i0].x_m,
+            )
+          : ghost.heading_rad;
+      const dheadingDs =
+        ghost.speed_mps > 1e-3 ? ghost.omega_radps / ghost.speed_mps : 0;
+      fallbackKin = computeModuleKinematics(
+        ghost.heading_rad,
+        tangentRad,
+        ghost.speed_mps,
+        ghost.omega_radps,
+        dheadingDs,
+        modules,
+      );
+    }
+
+    const podLen = clamp(0.16 * proj.scale, 9, 18);
+    const podWid = clamp(0.08 * proj.scale, 4.5, 9);
     modules.forEach((mod, idx) => {
       const px = mod.x_m * proj.scale;
       const py = -mod.y_m * proj.scale;
       const grip = ghost.wheel_grip[idx] ?? 0;
-      const vecLen = clamp(6 + grip * 14, 6, 22);
-      ctx.strokeStyle =
+      const modAngleRad =
+        ghost.module_angles_rad?.[idx] ?? fallbackKin?.angles_rad[idx] ?? 0;
+      const modSpeedMps =
+        ghost.module_speeds_mps?.[idx] ??
+        fallbackKin?.speeds_mps[idx] ??
+        ghost.speed_mps;
+      const gripColor =
         grip > 1.0 ? pal.gripOver : grip >= 0.85 ? pal.gripWarn : pal.gripCalm;
-      ctx.fillStyle = ctx.strokeStyle;
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.moveTo(px, py);
-      ctx.lineTo(px + vecLen, py);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(px, py, 2.5, 0, Math.PI * 2);
-      ctx.fill();
+      const vecLen =
+        modSpeedMps > 0.05
+          ? clamp(podLen * 0.7 + modSpeedMps * 3.4 + grip * 7, podLen * 0.9, 28)
+          : 0;
+
+      ctx.save();
+      ctx.translate(px, py);
+      // Robot-frame +Y is left, canvas-local +Y is down -> CCW+ angle is -rad.
+      ctx.rotate(-modAngleRad);
+
+      // Steered swerve wheel pod rectangle (high-contrast casing + direction cap)
+      ctx.fillStyle = pal.field;
+      ctx.strokeStyle = gripColor;
+      ctx.lineWidth = 2;
+      ctx.fillRect(-podLen * 0.5, -podWid * 0.5, podLen, podWid);
+      ctx.strokeRect(-podLen * 0.5, -podWid * 0.5, podLen, podWid);
+
+      // Forward-edge cap showing steering direction clearly even at rest
+      ctx.fillStyle = gripColor;
+      ctx.fillRect(podLen * 0.18, -podWid * 0.5, podLen * 0.32, podWid);
+
+      // Directional wheel velocity / grip vector while moving
+      if (vecLen > 0) {
+        ctx.strokeStyle = gripColor;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(podLen * 0.5, 0);
+        ctx.lineTo(vecLen, 0);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(vecLen + 4, 0);
+        ctx.lineTo(vecLen - 1.5, -3.2);
+        ctx.lineTo(vecLen - 1.5, 3.2);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
     });
 
     ctx.restore();
