@@ -58,8 +58,6 @@ talOS/introspection/registry.h 1058
 talOS/introspection/reporter.h 443
 talOS/launcher/closed_output_test.cc 1563
 talOS/launcher/describe_graph.cc 1290
-talOS/launcher/launcher.cc 2745
-talOS/launcher/launcher.h 592
 talOS/launcher/launcher_test.cc 7085
 talOS/launcher/session_lock.h 548
 talOS/launcher/session_report.py 1539

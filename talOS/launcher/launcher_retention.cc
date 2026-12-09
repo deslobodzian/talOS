@@ -27,6 +27,7 @@
 #include "talOS/launcher/child_output.h"
 #include "talOS/launcher/console_line.h"
 #include "talOS/launcher/launcher.h"
+#include "talOS/launcher/launcher_internal.h"
 #include "talOS/launcher/session_retention.h"
 
 namespace talos::launcher {
@@ -195,7 +196,7 @@ bool IsRemoving(const std::filesystem::directory_entry& entry,
 }  // namespace
 
 uint64_t Launcher::ApplyRetention(const config::RobotConfig& config,
-                                  std::size_t roster, Pruning pruning,
+                                  std::size_t roster, internal::Pruning pruning,
                                   std::string& record) {
   namespace fs = std::filesystem;
   // Config load refuses a wrong type or a nonpositive value.
@@ -205,8 +206,8 @@ uint64_t Launcher::ApplyRetention(const config::RobotConfig& config,
   const uint64_t retained_budget =
       static_cast<uint64_t>(budget) - session_budget;
   const uint64_t free_floor = FreeFloor(config, roster);
-  if (pruning == Pruning::kNone) return session_budget;
-  const bool unlocked = pruning == Pruning::kUnlocked;
+  if (pruning == internal::Pruning::kNone) return session_budget;
+  const bool unlocked = pruning == internal::Pruning::kUnlocked;
   const fs::path current{options_.output_dir};
   // `record` holds removals only: a launch that removed nothing leaves no
   // retention.txt, so the directory of one that stopped before its
@@ -540,7 +541,7 @@ bool Launcher::CreateSessionDirectory(const config::RobotConfig& config,
                 << " per roster member and for talos.log)";
     }
     std::cerr << "; nothing was started\n";
-    ReportUnwrittenRetention(record);
+    internal::ReportUnwrittenRetention(record);
     return false;
   }
   if (!session_directory_->held()) {
@@ -562,7 +563,7 @@ bool Launcher::CreateSessionDirectory(const config::RobotConfig& config,
   if (!WriteFileAtomically(path, record, options_.sync_file, write_error)) {
     ConsoleLine(std::cerr) << "[launcher] retention cannot write " << path
                            << " (" << write_error << ")\n";
-    ReportUnwrittenRetention(record);
+    internal::ReportUnwrittenRetention(record);
   }
   return true;
 }
@@ -594,10 +595,14 @@ bool Launcher::LockSharesLogFilesystem() const {
   return lock_dir.st_dev == log_dir.st_dev;
 }
 
-void Launcher::ReportUnwrittenRetention(const std::string& record) {
+namespace internal {
+
+void ReportUnwrittenRetention(const std::string& record) {
   if (record.empty()) return;
   ConsoleLine(std::cerr) << "[launcher] retention record, not written:\n"
                          << record;
 }
+
+}  // namespace internal
 
 }  // namespace talos::launcher
