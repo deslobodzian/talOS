@@ -16,11 +16,12 @@
 #include <exception>
 #include <new>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
-#include <vector>
 
 #include "talOS/events/manifest.h"
 #include "talOS/introspection/lock_file.h"
@@ -36,8 +37,275 @@ namespace {
 // kLivenessTimeout in the registry's heartbeat unit (monotonic_now_ns).
 constexpr std::int64_t kLivenessTimeoutNs =
     std::chrono::nanoseconds{kLivenessTimeout}.count();
+constexpr useconds_t kLockRetryPollUs = 1000;
+constexpr mode_t kPermissionBitsMask = 07777;
+constexpr std::uint64_t kInitializing = 1;
+constexpr std::size_t kNodeRecordSizeBytes = 11136;
+constexpr std::size_t kRegistryHeaderSizeBytes = 356416;
+constexpr std::uint32_t kRealtimeTierMask = 0x3u;
+constexpr std::uint32_t kRealtimeRequestedShift = 2;
+constexpr std::uint32_t kRealtimeRequestedBit = 1u << kRealtimeRequestedShift;
+constexpr std::uint32_t kRealtimeRefusedShift = 3;
+constexpr std::uint32_t kRealtimeRefusedBits = 5;
+
+static_assert((kFlagOutputsHeld & kFlagRealtimeMask) == 0);
+static_assert((kFlagLogGap & (kFlagRealtimeMask | kFlagOutputsHeld)) == 0);
+static_assert((kFlagQuiesced &
+               (kFlagRealtimeMask | kFlagOutputsHeld | kFlagLogGap)) == 0);
+static_assert(process::kAllSteps < (1u << kRealtimeRefusedBits),
+              "refused steps must fit in kFlagRealtimeMask");
+static_assert(static_cast<std::uint32_t>(process::LoopTier::kBridge) + 1u <=
+                  kRealtimeTierMask,
+              "tier + 1 must fit in two bits");
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
+              "the registry is read across processes without a lock");
+static_assert(std::atomic<std::int64_t>::is_always_lock_free);
+static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+static_assert(std::atomic<std::int32_t>::is_always_lock_free);
+static_assert(std::is_standard_layout_v<RegistryHeader>);
+static_assert(std::is_standard_layout_v<SourceRecord>);
+static_assert(offsetof(SourceRecord, flags) ==
+              offsetof(SourceRecord, alignment) + sizeof(std::uint32_t));
+static_assert(sizeof(std::atomic<std::uint32_t>) == sizeof(std::uint32_t));
+static_assert(offsetof(NodeRecord, sample_seq) ==
+              offsetof(NodeRecord, declared_source_count) +
+                  sizeof(std::uint32_t));
+static_assert(offsetof(NodeRecord, start_wall_ns) ==
+              offsetof(NodeRecord, sample_seq) + sizeof(std::uint32_t));
+// Segment sizes pinned to docs/DATA_FLOW.md; changing either bumps
+// kRegistryVersion.
+static_assert(alignof(NodeRecord) == kNodeRecordAlignBytes);
+static_assert(sizeof(NodeRecord) == kNodeRecordSizeBytes);
+static_assert(sizeof(RegistryHeader) == kRegistryHeaderSizeBytes);
+
+void ValidateInitialized(const RegistryHeader* header,
+                         const std::string& path) {
+  if (header->magic.load(std::memory_order_acquire) != kMagic) {
+    throw std::runtime_error("registry " + path +
+                             " has not been initialized by a writer");
+  }
+  if (header->version != kRegistryVersion ||
+      header->node_record_bytes != sizeof(NodeRecord) ||
+      header->source_record_bytes != sizeof(SourceRecord)) {
+    throw std::runtime_error(
+        "registry " + path +
+        " was created by a process with a different record layout");
+  }
+}
+
+void InitializeRegistry(RegistryHeader* header, const std::string& path,
+                        const RegistryTestHooks* test_hooks) {
+  if (header->magic.load(std::memory_order_acquire) != kMagic) {
+    // No committed registry exists, and the file lock excludes any live
+    // initializer. Reset all residue, even if its owner died mid-reset.
+    ::new (header) RegistryHeader{};
+    header->magic.store(kInitializing, std::memory_order_relaxed);
+    header->version = kRegistryVersion;
+    if (test_hooks != nullptr && test_hooks->initializing != nullptr) {
+      test_hooks->initializing(header);
+    }
+    header->node_capacity = static_cast<std::uint32_t>(kMaxNodes);
+    header->source_capacity = static_cast<std::uint32_t>(kMaxSourcesPerNode);
+    header->node_record_bytes = sizeof(NodeRecord);
+    header->source_record_bytes = sizeof(SourceRecord);
+    header->magic.store(kMagic, std::memory_order_release);
+  }
+  ValidateInitialized(header, path);
+}
+
+void ShareRegistrySegment(int fd, const struct stat& status) {
+  if (status.st_uid == ::geteuid() &&
+      (status.st_mode & kPermissionBitsMask) != kRegistryMode) {
+    static_cast<void>(::fchmod(fd, kRegistryMode));
+  }
+}
+
+// Layout version history (kRegistryVersion):
+// - v1 -> v2: NodeRecord added SelectionRecord array (changed sizeof).
+// - v2 -> v3: heartbeat switched from wall clock to host monotonic clock.
+// - v3 -> v4: NodeRecord added pid_start for immediate dead-claimant sweep.
+// - v4 -> v5: pid narrowed to kProcessPidBits with pid namespace in pid_start.
+// - v5 -> v6: added wake_failures/stalled_arms/wake_fallbacks in former tail
+//   padding (older writers did not zero tail padding on claim).
+// - Reused zero-initialized reserved words / previously-clear flag bits did
+//   not bump the version: SourceRecord::flags (former reserved), sample_seq
+//   (former reserved), kFlagRecorderFailed/kFlagLogCapped/kFlagLogGap,
+//   kFlagRealtimeMask, kFlagOutputsHeld, kFlagQuiesced, and new SourceFlagBits.
+
+// Frees every slot whose owner is gone (dead/reused pid or stale heartbeat) or
+// abandoned mid-claim while RegistryLock is held.
+void SweepStaleSlots(RegistryHeader* header) {
+  const std::int64_t now = monotonic_now_ns();
+  for (std::size_t i = 0; i < kMaxNodes; ++i) {
+    NodeRecord& record = header->nodes[i];
+    const std::uint64_t state = record.state.load(std::memory_order_acquire);
+    // A live claimant holds RegistryLock until its state commit. Under that
+    // lock any remaining CLAIMING row is abandoned, even if death preceded its
+    // first pid or heartbeat store. Reclaim immediately.
+    if (state == static_cast<std::uint64_t>(SlotState::CLAIMING)) {
+      record.state.store(static_cast<std::uint64_t>(SlotState::FREE),
+                         std::memory_order_release);
+      continue;
+    }
+    if (state != static_cast<std::uint64_t>(SlotState::ACTIVE)) {
+      continue;
+    }
+    // Evaluate liveness while state remains ACTIVE (never flipping through
+    // CLAIMING) and store FREE directly only when confirmed gone.
+    const std::uint64_t claimant =
+        (record.pid_start << kProcessPidBits) | record.pid;
+    const auto& beat = record.heartbeat_monotonic_ns;
+    if (now - beat.load(std::memory_order_relaxed) < kLivenessTimeoutNs &&
+        talos::ProcessWordAlive(claimant)) {
+      continue;
+    }
+    record.state.store(static_cast<std::uint64_t>(SlotState::FREE),
+                       std::memory_order_release);
+  }
+}
+
+// The FREE slot with the oldest heartbeat, taken (CLAIMING); null when none is
+// free.
+NodeRecord* ClaimOldestFreeSlot(RegistryHeader* header) {
+  for (std::size_t attempt = 0; attempt < kMaxNodes; ++attempt) {
+    NodeRecord* oldest = nullptr;
+    std::int64_t oldest_beat = 0;
+    for (std::size_t i = 0; i < kMaxNodes; ++i) {
+      NodeRecord& record = header->nodes[i];
+      if (record.state.load(std::memory_order_acquire) !=
+          static_cast<std::uint64_t>(SlotState::FREE)) {
+        continue;
+      }
+      const std::int64_t beat =
+          record.heartbeat_monotonic_ns.load(std::memory_order_relaxed);
+      if (oldest == nullptr || beat < oldest_beat) {
+        oldest = &record;
+        oldest_beat = beat;
+      }
+    }
+    if (oldest == nullptr) return nullptr;
+    std::uint64_t expected = static_cast<std::uint64_t>(SlotState::FREE);
+    if (oldest->state.compare_exchange_strong(
+            expected, static_cast<std::uint64_t>(SlotState::CLAIMING),
+            std::memory_order_acq_rel)) {
+      return oldest;
+    }
+  }
+  return nullptr;
+}
+
+NodeRecord* ClaimSlotWhere(RegistryHeader* header, SlotState from,
+                           bool require_stale) {
+  const std::int64_t now = monotonic_now_ns();
+  for (std::size_t i = 0; i < kMaxNodes; ++i) {
+    NodeRecord& record = header->nodes[i];
+    if (require_stale) {
+      const std::int64_t beat =
+          record.heartbeat_monotonic_ns.load(std::memory_order_relaxed);
+      if (now - beat < kLivenessTimeoutNs) continue;
+    }
+    std::uint64_t expected = static_cast<std::uint64_t>(from);
+    if (record.state.compare_exchange_strong(
+            expected, static_cast<std::uint64_t>(SlotState::CLAIMING),
+            std::memory_order_acq_rel)) {
+      return &record;
+    }
+  }
+  return nullptr;
+}
+
+// Takes a stale FREE slot, else the oldest FREE slot (preserving recently
+// released rows so the launcher can read their final counters after reap),
+// else a stale ACTIVE slot that went quiet after SweepStaleSlots.
+NodeRecord* ClaimSlot(RegistryHeader* header,
+                      const NodeRegistration::Identity& identity,
+                      const RegistryTestHooks* test_hooks) {
+  SweepStaleSlots(header);
+  NodeRecord* record = ClaimSlotWhere(header, SlotState::FREE, true);
+  if (record == nullptr) record = ClaimOldestFreeSlot(header);
+  if (record == nullptr) {
+    record = ClaimSlotWhere(header, SlotState::ACTIVE, true);
+  }
+  if (record == nullptr) return nullptr;
+
+  if (test_hooks != nullptr && test_hooks->claiming != nullptr) {
+    test_hooks->claiming(record);
+  }
+
+  const std::uint64_t process = talos::OwnProcessWord();
+  record->pid = process & kProcessPidMask;
+  record->pid_start = process >> kProcessPidBits;
+  record->session_id = identity.session_id;
+  record->start_wall_ns = wall_now_ns();
+  copy_name(record->name, kMaxNameBytes, identity.name);
+  copy_name(record->target, kMaxTargetBytes, identity.target);
+  record->flags.store(identity.flags, std::memory_order_relaxed);
+  record->source_count.store(0, std::memory_order_relaxed);
+  record->declared_source_count.store(0, std::memory_order_relaxed);
+  record->selection_count.store(0, std::memory_order_relaxed);
+  record->declared_selection_count.store(0, std::memory_order_relaxed);
+  record->dispatch_count.store(0, std::memory_order_relaxed);
+  record->wake_failures.store(0, std::memory_order_relaxed);
+  record->stalled_arms.store(0, std::memory_order_relaxed);
+  record->wake_fallbacks.store(0, std::memory_order_relaxed);
+  // A recycled slot may hold an odd sequence from a writer that died
+  // mid-sample; a fresh claim is quiescent by definition.
+  record->sample_seq.store(0, std::memory_order_relaxed);
+  record->heartbeat_monotonic_ns.store(monotonic_now_ns(),
+                                       std::memory_order_relaxed);
+
+  // Bump generation before the slot goes live so readers see the transition.
+  record->generation.fetch_add(1, std::memory_order_acq_rel);
+  record->state.store(static_cast<std::uint64_t>(SlotState::ACTIVE),
+                      std::memory_order_release);
+  return record;
+}
 
 }  // namespace
+
+std::uint32_t RealtimeFlags(const process::RealtimeOutcome& outcome) {
+  const std::uint32_t tier = static_cast<std::uint32_t>(outcome.tier) + 1u;
+  const std::uint32_t requested = outcome.requested ? 1u : 0u;
+  const auto refused =
+      static_cast<std::uint32_t>(outcome.refused & process::kAllSteps);
+  return (tier | (requested << kRealtimeRequestedShift) |
+          (refused << kRealtimeRefusedShift))
+         << kFlagRealtimeShift;
+}
+
+std::optional<process::RealtimeOutcome> RealtimeOf(std::uint32_t flags) {
+  const std::uint32_t bits = (flags & kFlagRealtimeMask) >> kFlagRealtimeShift;
+  if ((bits & kRealtimeTierMask) == 0) return std::nullopt;
+  return process::RealtimeOutcome{
+      .tier = static_cast<process::LoopTier>((bits & kRealtimeTierMask) - 1u),
+      .requested = (bits & kRealtimeRequestedBit) != 0,
+      .refused = static_cast<std::uint8_t>(bits >> kRealtimeRefusedShift)};
+}
+
+std::int64_t wall_now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+std::int64_t monotonic_now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+void copy_name(char* destination, std::size_t capacity,
+               std::string_view value) {
+  const std::size_t n =
+      value.size() < capacity - 1 ? value.size() : capacity - 1;
+  std::memcpy(destination, value.data(), n);
+  std::memset(destination + n, 0, capacity - n);
+}
+
+std::string read_name(const char* value, std::size_t capacity) {
+  const std::size_t n = ::strnlen(value, capacity);
+  return std::string{value, n};
+}
 
 RegistryLock::RegistryLock(const std::string& mapped_path)
     : RegistryLock(mapped_path, std::nullopt) {}
@@ -51,13 +319,11 @@ RegistryLock::RegistryLock(const std::string& mapped_path,
   const auto waited = wait.value_or(std::chrono::milliseconds::zero());
   const auto deadline = std::chrono::steady_clock::now() + waited;
   const int operation = wait ? (LOCK_EX | LOCK_NB) : LOCK_EX;
-  // A lock on a file unlinked meanwhile (a /tmp cleaner) excludes nobody
-  // who opens the path anew, so it is taken again on the file the path
-  // names (LockFileIsCurrent).
+  // A lock on a file unlinked meanwhile (a /tmp cleaner) excludes nobody who
+  // opens the path anew, so verify LockFileIsCurrent after acquiring flock.
   for (;;) {
-    // flock does not require write access, so the file is opened
-    // read-only: any process that may read it can lock it, whichever user
-    // created it.
+    // flock does not require write access, so open read-only: any process that
+    // may read it can lock it, whichever user created it.
     fd_ = OpenLockFile(file_path, O_RDONLY);
     if (fd_ < 0) {
       throw std::runtime_error("registry lock open failed for " + file_path +
@@ -71,7 +337,7 @@ RegistryLock::RegistryLock(const std::string& mapped_path,
       const int error = errno;
       if (error == EINTR) continue;
       if (error == EWOULDBLOCK && std::chrono::steady_clock::now() < deadline) {
-        ::usleep(1000);
+        ::usleep(kLockRetryPollUs);
         continue;
       }
       ::close(fd_);
@@ -94,23 +360,11 @@ RegistryLock::~RegistryLock() {
   if (fd_ >= 0) ::close(fd_);
 }
 
-void ShareRegistrySegment(int fd, const struct stat& status) {
-  if (status.st_uid == ::geteuid() &&
-      (status.st_mode & 07777) != kRegistryMode) {
-    static_cast<void>(::fchmod(fd, kRegistryMode));
-  }
-}
-
 RegistryMapping::RegistryMapping(std::string_view path, bool read_only,
                                  const RegistryTestHooks* test_hooks)
     : path_{ShmObjectName(path)} {
-  // Only a writer creates, sizes or initializes the segment, so only a
-  // writer takes RegistryLock. A reader validates the commit instead: kMagic
-  // is release-stored after every header field and never reset once stored,
-  // so a segment a writer is still creating or initializing opens as absent,
-  // too small or uncommitted, for the reader to retry. No lock holder -- a
-  // node stopped mid-registration, or a descriptor a fork inherited -- can
-  // therefore block a reader, such as the launcher's supervision loop.
+  // Only writers take RegistryLock; readers validate kMagic (release-stored
+  // last) so a stalled writer can never block the launcher or viewers.
   std::optional<RegistryLock> lock;
   if (!read_only) lock.emplace(path_);
   map(read_only, test_hooks);
@@ -153,7 +407,7 @@ void RegistryMapping::map(bool read_only, const RegistryTestHooks* test_hooks) {
   const std::size_t size = sizeof(RegistryHeader);
   const int flags = read_only ? O_RDONLY : (O_CREAT | O_RDWR);
 
-  int fd = ::shm_open(path_.c_str(), flags, kRegistryMode);
+  const int fd = ::shm_open(path_.c_str(), flags, kRegistryMode);
   if (fd < 0) {
     throw std::runtime_error("registry shm_open failed for " + path_ + ": " +
                              std::strerror(errno));
@@ -189,47 +443,14 @@ void RegistryMapping::map(bool read_only, const RegistryTestHooks* test_hooks) {
 
   try {
     if (read_only) {
-      validate_initialized();
+      ValidateInitialized(header_, path_);
     } else {
-      initialize(test_hooks);
+      InitializeRegistry(header_, path_, test_hooks);
     }
   } catch (...) {
     ::munmap(header_, size);
     header_ = nullptr;
     throw;
-  }
-}
-
-void RegistryMapping::initialize(const RegistryTestHooks* test_hooks) {
-  if (header_->magic.load(std::memory_order_acquire) != kMagic) {
-    // No committed registry exists, and the file lock excludes any live
-    // initializer. Reset all residue, even if its owner died mid-reset.
-    ::new (header_) RegistryHeader{};
-    header_->magic.store(kInitializing, std::memory_order_relaxed);
-    header_->version = kRegistryVersion;
-    if (test_hooks != nullptr && test_hooks->initializing != nullptr) {
-      test_hooks->initializing(header_);
-    }
-    header_->node_capacity = static_cast<std::uint32_t>(kMaxNodes);
-    header_->source_capacity = static_cast<std::uint32_t>(kMaxSourcesPerNode);
-    header_->node_record_bytes = sizeof(NodeRecord);
-    header_->source_record_bytes = sizeof(SourceRecord);
-    header_->magic.store(kMagic, std::memory_order_release);
-  }
-  validate_initialized();
-}
-
-void RegistryMapping::validate_initialized() const {
-  if (header_->magic.load(std::memory_order_acquire) != kMagic) {
-    throw std::runtime_error("registry " + path_ +
-                             " has not been initialized by a writer");
-  }
-  if (header_->version != kRegistryVersion ||
-      header_->node_record_bytes != sizeof(NodeRecord) ||
-      header_->source_record_bytes != sizeof(SourceRecord)) {
-    throw std::runtime_error(
-        "registry " + path_ +
-        " was created by a process with a different record layout");
   }
 }
 
@@ -309,9 +530,6 @@ bool RemoveRegistryUnlessHeld(std::uint64_t session_id, std::string_view path) {
     const RegistryLock lock{mapped, std::chrono::milliseconds{0}};
     {
       const RegistryMapping registry{path, /*read_only=*/true};
-      // A row of another session keeps the registry while its claimant runs;
-      // one whose process is gone (a SIGKILLed node of an earlier session,
-      // not yet swept by a claim) is no one's.
       for (const auto& row : registry.header()->nodes) {
         if (row.state.load(std::memory_order_acquire) !=
                 static_cast<std::uint64_t>(SlotState::FREE) &&
@@ -323,9 +541,8 @@ bool RemoveRegistryUnlessHeld(std::uint64_t session_id, std::string_view path) {
       }
     }
     RegistryMapping::unlink(path);
-    // Under the lock: a writer waiting on this file finds it no longer
-    // current once it locks it, and takes the one the path names anew
-    // (RegistryLock).
+    // Under the lock: a writer waiting on this file finds it no longer current
+    // once it locks it, and takes the one the path names anew (RegistryLock).
     ::unlink(LockFilePath(mapped).c_str());
     return true;
   } catch (const std::runtime_error&) {
@@ -346,7 +563,7 @@ NodeRegistration::NodeRegistration(Identity identity, std::string_view path,
   if (test_hooks != nullptr && test_hooks->mapped != nullptr) {
     test_hooks->mapped(mapping_.header());
   }
-  record_ = claim(mapping_.header(), identity_, test_hooks);
+  record_ = ClaimSlot(mapping_.header(), identity_, test_hooks);
   if (record_ == nullptr) {
     throw std::runtime_error("registry is full: " + std::to_string(kMaxNodes) +
                              " nodes are already registered");
@@ -359,9 +576,69 @@ NodeRegistration::NodeRegistration(Identity identity, std::string_view path,
 NodeRegistration::~NodeRegistration() { release(); }
 
 void NodeRegistration::publish(const event::Manifest& manifest) {
-  write_sources(manifest, [](std::size_t, std::uint16_t, std::string_view) {
-    return std::uint32_t{0};
-  });
+  write_sources(manifest, {});
+}
+
+void NodeRegistration::begin_sample() {
+  if (!owns_slot()) return;
+  record_->sample_seq.fetch_add(1, std::memory_order_relaxed);
+  // Release fence: pairs with copy_stable()'s post-copy acquire fence so
+  // counter stores below cannot become visible ahead of turning sample_seq odd
+  // on weakly ordered architectures such as ARM64.
+  std::atomic_thread_fence(std::memory_order_release);
+}
+
+void NodeRegistration::end_sample() {
+  if (!owns_slot()) return;
+  // Release: every counter store above must be visible to a reader that
+  // observes the closing even sequence.
+  record_->sample_seq.fetch_add(1, std::memory_order_release);
+}
+
+void NodeRegistration::heartbeat() {
+  if (!owns_slot()) return;
+  record_->heartbeat_monotonic_ns.store(monotonic_now_ns(),
+                                        std::memory_order_relaxed);
+}
+
+void NodeRegistration::set_dispatch_count(std::uint64_t count) {
+  if (!owns_slot()) return;
+  record_->dispatch_count.store(count, std::memory_order_relaxed);
+}
+
+void NodeRegistration::set_source(std::uint32_t index, std::uint64_t events,
+                                  std::uint64_t dropped, std::uint64_t sequence,
+                                  std::int64_t last_monotonic_ns,
+                                  std::int64_t last_latency_ns,
+                                  std::int64_t max_latency_ns) {
+  if (!owns_slot()) return;
+  if (index >= record_->source_count.load(std::memory_order_relaxed)) return;
+  SourceRecord& source = record_->sources[index];
+  source.events.store(events, std::memory_order_relaxed);
+  source.dropped.store(dropped, std::memory_order_relaxed);
+  source.sequence.store(sequence, std::memory_order_relaxed);
+  source.last_monotonic_ns.store(last_monotonic_ns, std::memory_order_relaxed);
+  source.last_latency_ns.store(last_latency_ns, std::memory_order_relaxed);
+  source.max_latency_ns.store(max_latency_ns, std::memory_order_relaxed);
+}
+
+void NodeRegistration::set_selected(std::uint32_t index,
+                                    std::int32_t selected) {
+  if (!owns_slot()) return;
+  if (index >= record_->selection_count.load(std::memory_order_relaxed)) {
+    return;
+  }
+  record_->selections[index].selected.store(selected,
+                                            std::memory_order_relaxed);
+}
+
+void NodeRegistration::set_wake_loss(std::uint64_t wake_failures,
+                                     std::uint64_t stalled_arms,
+                                     std::uint64_t wake_fallbacks) {
+  if (!owns_slot()) return;
+  record_->wake_failures.store(wake_failures, std::memory_order_relaxed);
+  record_->stalled_arms.store(stalled_arms, std::memory_order_relaxed);
+  record_->wake_fallbacks.store(wake_fallbacks, std::memory_order_relaxed);
 }
 
 void NodeRegistration::set_recording(bool failed, bool capped, bool gap) {
@@ -397,8 +674,12 @@ void NodeRegistration::note_realtime_refused(std::uint8_t steps) {
   const std::uint32_t current = record_->flags.load(std::memory_order_acquire);
   const std::uint32_t rt_bits =
       (current & kFlagRealtimeMask) >> kFlagRealtimeShift;
-  if ((rt_bits & 3u) == 0 || (rt_bits & 4u) == 0) return;
-  const std::uint32_t add = masked << (kFlagRealtimeShift + 3);
+  if ((rt_bits & kRealtimeTierMask) == 0 ||
+      (rt_bits & kRealtimeRequestedBit) == 0) {
+    return;
+  }
+  const std::uint32_t add = masked
+                            << (kFlagRealtimeShift + kRealtimeRefusedShift);
   if ((current & add) == add) return;
   record_->flags.fetch_or(add, std::memory_order_release);
 }
@@ -415,30 +696,90 @@ void NodeRegistration::mark_quiesced() {
   }
 }
 
-// Checks this node's own name and its topic names against the naming
-// protocol, and prints what it finds to stderr. Once, at publish time: the
-// manifest is frozen by then, so there is nothing new to find later, and the
-// reporting thread must not turn a bad name into a message every 250 ms.
-//
-// A warning, never a throw. A node that refused to start because one of its
-// topics is misspelled would be a worse failure than the misspelling -- it
-// takes a subsystem off the robot to fix a report -- and the launcher already
-// checks the same rules from names.h and can refuse before anything spawns.
-// But a misspelling nobody is ever told about is exactly how the two-spelling
-// bug survives: `/hw/req/drive` against `/hw/req/drivetrain` are both valid
-// shared-memory objects, both ends work, and the two never meet. So a node
-// started by hand, outside the launcher, still says so out loud.
-void NodeRegistration::check_names(const event::Manifest& manifest) {
-  if (std::exchange(names_checked_, true)) {
-    return;
+NodeRegistration::FlagsWord NodeRegistration::flags_word() noexcept {
+  if (!owns_slot()) return {};
+  return {&record_->flags, &record_->generation, generation_};
+}
+
+std::size_t NodeRegistration::slot() const {
+  return static_cast<std::size_t>(record_ - mapping_.header()->nodes);
+}
+
+bool NodeRegistration::owns_slot() const noexcept {
+  return record_ != nullptr &&
+         record_->generation.load(std::memory_order_relaxed) == generation_ &&
+         record_->state.load(std::memory_order_relaxed) ==
+             static_cast<std::uint64_t>(SlotState::ACTIVE) &&
+         record_->pid == pid_;
+}
+
+void NodeRegistration::write_sources(
+    const event::Manifest& manifest,
+    std::span<const std::uint32_t> resolved_flags) {
+  if (!owns_slot()) return;
+  check_names(manifest);
+
+  const auto total = static_cast<std::uint32_t>(manifest.size());
+  const std::uint32_t stored =
+      total > kMaxSourcesPerNode
+          ? static_cast<std::uint32_t>(kMaxSourcesPerNode)
+          : total;
+
+  for (std::uint32_t i = 0; i < stored; ++i) {
+    const event::Registration& registration = manifest[i];
+    SourceRecord& source = record_->sources[i];
+    source.id = registration.id;
+    source.kind = static_cast<std::uint16_t>(registration.kind);
+    source.message_bytes = registration.message_bytes;
+    source.alignment = registration.alignment;
+    source.flags = i < resolved_flags.size() ? resolved_flags[i] : 0u;
+    source.period_ns = registration.period_ns;
+    copy_name(source.name, kMaxNameBytes, registration.name);
+    source.events.store(0, std::memory_order_relaxed);
+    source.dropped.store(0, std::memory_order_relaxed);
+    source.sequence.store(0, std::memory_order_relaxed);
+    source.last_monotonic_ns.store(0, std::memory_order_relaxed);
+    source.last_latency_ns.store(0, std::memory_order_relaxed);
+    source.max_latency_ns.store(0, std::memory_order_relaxed);
   }
+
+  record_->declared_source_count.store(total, std::memory_order_relaxed);
+  // Release: the source records above must be visible to any reader that sees
+  // this count.
+  record_->source_count.store(stored, std::memory_order_release);
+  heartbeat();
+}
+
+void NodeRegistration::finish_selection(SelectionRecord& record,
+                                        std::uint32_t declared) {
+  record.declared_source_count = declared;
+  record.source_count = declared < kMaxSelectionSources
+                            ? declared
+                            : static_cast<std::uint32_t>(kMaxSelectionSources);
+  record.selected.store(-1, std::memory_order_relaxed);
+}
+
+void NodeRegistration::commit_selections(std::uint32_t total) {
+  record_->declared_selection_count.store(total, std::memory_order_relaxed);
+  // Release: the records above must be visible to any reader that sees this
+  // count.
+  record_->selection_count.store(
+      total < kMaxSelectionsPerNode
+          ? total
+          : static_cast<std::uint32_t>(kMaxSelectionsPerNode),
+      std::memory_order_release);
+}
+
+// Warns once to stderr on malformed node/topic names without throwing, so a
+// manually started node outside the launcher still surfaces typos.
+void NodeRegistration::check_names(const event::Manifest& manifest) {
+  if (std::exchange(names_checked_, true)) return;
   const char* who = identity_.name.c_str();
   if (const auto problem = naming::CheckNodeName(identity_.name)) {
     std::fprintf(stderr, "%s: naming: %s\n", who, problem->c_str());
   }
   for (const event::Registration& registration : manifest) {
-    // A timer's name is a label, not an address: nothing subscribes to it, so
-    // the topic grammar does not apply.
+    // A timer's name is a label, not an address.
     if (!naming::IsSender(registration.kind) &&
         !naming::IsReader(registration.kind)) {
       continue;
@@ -450,414 +791,21 @@ void NodeRegistration::check_names(const event::Manifest& manifest) {
 }
 
 void NodeRegistration::release() {
-  if (record_ != nullptr) {
-    // Only free what is still ours, under RegistryLock so a concurrent claim
-    // cannot sweep and reclaim a stale slot between owns_slot() and the FREE
-    // store and then have its live ACTIVE slot overwritten. Never throw from
-    // destruction: if the lock cannot be acquired, leave the slot for the next
-    // claim's sweep rather than risking a reclaimed slot. The row keeps its
-    // last sample, sources included, until a claim takes it (claim says which
-    // first): the launcher reads a reaped run's final delivery loss and event
-    // log flags there (DeliveryLossOf).
-    try {
-      const RegistryLock lock{mapping_.path()};
-      if (owns_slot()) {
-        if (releasing_hook_ != nullptr) releasing_hook_(record_);
-        record_->state.store(static_cast<std::uint64_t>(SlotState::FREE),
-                             std::memory_order_release);
-      }
-    } catch (const std::exception&) {  // NOLINT(bugprone-empty-catch)
-    }
-    record_ = nullptr;
-  }
-}
-
-// Frees every slot whose owner is gone: its process no longer runs
-// (process_liveness.h: no process with its pid, a zombie, or a pid reused
-// by a process that started later; never decided for an owner in another
-// pid namespace), or it stopped heartbeating long enough ago to be
-// considered gone. So crash residue from an earlier session never
-// lingers as a permanent "stopped heartbeating" row in the viewer, and
-// SIGKILLed nodes -- a crash-looping roster leaves one row per run -- never
-// fill the registry for the restarts that follow. Runs on every claim -- a
-// fresh session starts one claim per node, which sweeps the previous
-// session's ghosts -- and only touches slots whose owner is gone.
-void NodeRegistration::sweep_stale(RegistryHeader* header) {
-  const std::int64_t now = monotonic_now_ns();
-  for (std::size_t i = 0; i < kMaxNodes; ++i) {
-    NodeRecord& record = header->nodes[i];
-    const std::uint64_t state = record.state.load(std::memory_order_acquire);
-    // A live claimant holds RegistryLock until its state commit.
-    // Under that lock any remaining CLAIMING row is abandoned, even if
-    // death preceded its first pid or heartbeat store. Reclaim immediately.
-    if (state == static_cast<std::uint64_t>(SlotState::CLAIMING)) {
-      record.state.store(static_cast<std::uint64_t>(SlotState::FREE),
-                         std::memory_order_release);
-      continue;
-    }
-    if (state != static_cast<std::uint64_t>(SlotState::ACTIVE)) {
-      continue;
-    }
-    // The claimant's identity is written under this lock before ACTIVE
-    // and never after, so it is stable while the row is ACTIVE.
-    // RegistryLock already serializes every claim, release, and sweep, so
-    // evaluate liveness while state remains ACTIVE (never flipping through
-    // CLAIMING, which would drop a live row from lock-free readers or risk
-    // stranding it if this sweeper were killed) and store FREE directly only
-    // when confirmed gone.
-    const std::uint64_t claimant =
-        (record.pid_start << kProcessPidBits) | record.pid;
-    const auto& beat = record.heartbeat_monotonic_ns;
-    if (now - beat.load(std::memory_order_relaxed) < kLivenessTimeoutNs &&
-        talos::ProcessWordAlive(claimant)) {
-      continue;
-    }
-    record.state.store(static_cast<std::uint64_t>(SlotState::FREE),
-                       std::memory_order_release);
-  }
-}
-
-// Takes a free slot, or -- only when none is free -- one whose owner stopped
-// heartbeating long enough ago to be considered gone. Rows of gone owners
-// are swept first (see sweep_stale), so the fallback below only fires for a
-// slot that went quiet between the sweep and the claim. A released row
-// holds its run's last sample until the launcher reaps the run and reads
-// it (its delivery loss and event log flags), so of the free slots a claim
-// takes the lowest whose heartbeat is at least kLivenessTimeout old (never
-// used, swept, or released long ago); failing that, the free slot whose
-// heartbeat is oldest, the one released longest ago. A row released moments
-// ago is therefore overwritten before its reap only when every other slot
-// is held or was released after it (a restart storm). Two rules, not one
-// oldest-first scan, so a swept slot is reclaimed in place.
-NodeRecord* NodeRegistration::claim(RegistryHeader* header,
-                                    const Identity& identity,
-                                    const RegistryTestHooks* test_hooks) {
-  sweep_stale(header);
-  NodeRecord* record = claim_where(header, SlotState::FREE, true);
-  if (record == nullptr) {
-    record = claim_oldest_free(header);
-  }
-  if (record == nullptr) {
-    record = claim_where(header, SlotState::ACTIVE, true);
-  }
-  if (record == nullptr) {
-    return nullptr;
-  }
-  if (test_hooks != nullptr && test_hooks->claiming != nullptr) {
-    test_hooks->claiming(record);
-  }
-
-  const std::uint64_t process = talos::OwnProcessWord();
-  record->pid = process & kProcessPidMask;
-  record->pid_start = process >> kProcessPidBits;
-  record->session_id = identity.session_id;
-  record->start_wall_ns = wall_now_ns();
-  copy_name(record->name, kMaxNameBytes, identity.name);
-  copy_name(record->target, kMaxTargetBytes, identity.target);
-  record->flags.store(identity.flags, std::memory_order_relaxed);
-  record->source_count.store(0, std::memory_order_relaxed);
-  record->declared_source_count.store(0, std::memory_order_relaxed);
-  record->selection_count.store(0, std::memory_order_relaxed);
-  record->declared_selection_count.store(0, std::memory_order_relaxed);
-  record->dispatch_count.store(0, std::memory_order_relaxed);
-  record->wake_failures.store(0, std::memory_order_relaxed);
-  record->stalled_arms.store(0, std::memory_order_relaxed);
-  record->wake_fallbacks.store(0, std::memory_order_relaxed);
-  // A recycled slot may hold an odd sequence from a writer that died
-  // mid-sample; a fresh claim is quiescent by definition.
-  record->sample_seq.store(0, std::memory_order_relaxed);
-  record->heartbeat_monotonic_ns.store(monotonic_now_ns(),
-                                       std::memory_order_relaxed);
-
-  // A reader that saw the previous occupant must observe a different
-  // generation, so bump it before the slot goes live.
-  record->generation.fetch_add(1, std::memory_order_acq_rel);
-  record->state.store(static_cast<std::uint64_t>(SlotState::ACTIVE),
-                      std::memory_order_release);
-  return record;
-}
-
-// The FREE slot with the oldest heartbeat, taken (CLAIMING); null when
-// none is free. Claims hold RegistryLock, so the slot found stays FREE;
-// a lost exchange (a sweeper's) rescans.
-NodeRecord* NodeRegistration::claim_oldest_free(RegistryHeader* header) {
-  for (std::size_t attempt = 0; attempt < kMaxNodes; ++attempt) {
-    NodeRecord* oldest = nullptr;
-    std::int64_t oldest_beat = 0;
-    for (std::size_t i = 0; i < kMaxNodes; ++i) {
-      NodeRecord& record = header->nodes[i];
-      if (record.state.load(std::memory_order_acquire) !=
-          static_cast<std::uint64_t>(SlotState::FREE)) {
-        continue;
-      }
-      const std::int64_t beat =
-          record.heartbeat_monotonic_ns.load(std::memory_order_relaxed);
-      if (oldest == nullptr || beat < oldest_beat) {
-        oldest = &record;
-        oldest_beat = beat;
-      }
-    }
-    if (oldest == nullptr) return nullptr;
-    std::uint64_t expected = static_cast<std::uint64_t>(SlotState::FREE);
-    if (oldest->state.compare_exchange_strong(
-            expected, static_cast<std::uint64_t>(SlotState::CLAIMING),
-            std::memory_order_acq_rel)) {
-      return oldest;
-    }
-  }
-  return nullptr;
-}
-
-NodeRecord* NodeRegistration::claim_where(RegistryHeader* header,
-                                          SlotState from, bool require_stale) {
-  const std::int64_t now = monotonic_now_ns();
-
-  for (std::size_t i = 0; i < kMaxNodes; ++i) {
-    NodeRecord& record = header->nodes[i];
-    if (require_stale) {
-      const std::int64_t beat =
-          record.heartbeat_monotonic_ns.load(std::memory_order_relaxed);
-      if (now - beat < kLivenessTimeoutNs) {
-        continue;
-      }
-    }
-    std::uint64_t expected = static_cast<std::uint64_t>(from);
-    if (record.state.compare_exchange_strong(
-            expected, static_cast<std::uint64_t>(SlotState::CLAIMING),
-            std::memory_order_acq_rel)) {
-      return &record;
-    }
-  }
-  return nullptr;
-}
-
-bool IsRequestRead(event::SourceKind kind, std::string_view name) {
-  return (kind == event::SourceKind::FETCHER ||
-          kind == event::SourceKind::WATCHER) &&
-         naming::IsHardwareRequest(name);
-}
-
-DeliveryLoss DeliveryLossOf(const NodeRecord& record) {
-  DeliveryLoss loss{
-      .wake_failures = record.wake_failures.load(std::memory_order_relaxed),
-      .stalled_arms = record.stalled_arms.load(std::memory_order_relaxed),
-      .wake_fallbacks = record.wake_fallbacks.load(std::memory_order_relaxed)};
-  const std::uint32_t count =
-      record.source_count.load(std::memory_order_acquire);
-  for (std::uint32_t s = 0; s < count && s < kMaxSourcesPerNode; ++s) {
-    const SourceRecord& source = record.sources[s];
-    if (IsRequestRead(
-            static_cast<event::SourceKind>(source.kind),
-            std::string_view{source.name,
-                             ::strnlen(source.name, kMaxNameBytes)})) {
-      loss.requests_skipped += source.dropped.load(std::memory_order_relaxed);
-    }
-  }
-  return loss;
-}
-
-std::optional<process::RealtimeOutcome> NodeSnapshot::realtime() const {
-  return RealtimeOf(flags);
-}
-
-DeliveryLoss NodeSnapshot::delivery_loss() const {
-  DeliveryLoss loss{.wake_failures = wake_failures,
-                    .stalled_arms = stalled_arms,
-                    .wake_fallbacks = wake_fallbacks};
-  for (const SourceSnapshot& source : sources) {
-    if (IsRequestRead(source.kind, source.name)) {
-      loss.requests_skipped += source.dropped;
-    }
-  }
-  return loss;
-}
-
-RegistryReader::RegistryReader(std::string_view path)
-    : mapping_{path, /*read_only=*/true} {}
-
-std::optional<RegistryReader> RegistryReader::open(std::string_view path) {
+  if (record_ == nullptr) return;
+  // Only free what is still ours, under RegistryLock so a concurrent claim
+  // cannot sweep and reclaim a stale slot between owns_slot() and the FREE
+  // store. Never throw from destruction; keep the last sample intact until a
+  // later claim reuses the slot so the launcher can read final counts on reap.
   try {
-    return RegistryReader{path};
-  } catch (const std::exception&) {
-    return std::nullopt;
-  }
-}
-
-std::vector<NodeSnapshot> RegistryReader::held_rows() const {
-  std::vector<NodeSnapshot> out;
-  const RegistryHeader* header = mapping_.header();
-  const std::int64_t now = monotonic_now_ns();
-  for (std::size_t i = 0; i < kMaxNodes; ++i) {
-    auto row = read_stable_row(header->nodes[i], i);
-    if (!row) continue;
-    if (now - row->node.heartbeat_monotonic_ns >= kLivenessTimeoutNs ||
-        !talos::ProcessWordAlive(row->claimant)) {
-      continue;
+    const RegistryLock lock{mapping_.path()};
+    if (owns_slot()) {
+      if (releasing_hook_ != nullptr) releasing_hook_(record_);
+      record_->state.store(static_cast<std::uint64_t>(SlotState::FREE),
+                           std::memory_order_release);
     }
-    row->node.alive = (row->node.flags & kFlagConstructing) == 0;
-    out.push_back(std::move(row->node));
+  } catch (const std::exception&) {  // NOLINT(bugprone-empty-catch)
   }
-  return out;
-}
-
-std::vector<NodeSnapshot> RegistryReader::nodes() const {
-  std::vector<NodeSnapshot> out;
-  const RegistryHeader* header = mapping_.header();
-  const std::int64_t now = monotonic_now_ns();
-
-  for (std::size_t i = 0; i < kMaxNodes; ++i) {
-    auto row = read_stable_row(header->nodes[i], i);
-    if (!row) continue;
-    // A crashed owner's heartbeat stays fresh for kLivenessTimeout, so
-    // its process is checked too, as the claim sweep checks it.
-    row->node.alive =
-        now - row->node.heartbeat_monotonic_ns < kLivenessTimeoutNs &&
-        (row->node.flags & kFlagConstructing) == 0 &&
-        talos::ProcessWordAlive(row->claimant);
-    out.push_back(std::move(row->node));
-  }
-  return out;
-}
-
-// Generation-verified, seqlock-copied snapshot of one ACTIVE slot together
-// with its claimant process word. Two attempts is enough: claiming happens
-// once per process start, not per read.
-std::optional<RegistryReader::StableRow> RegistryReader::read_stable_row(
-    const NodeRecord& record, std::size_t slot) {
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    const std::uint64_t generation =
-        record.generation.load(std::memory_order_acquire);
-    if (record.state.load(std::memory_order_acquire) !=
-        static_cast<std::uint64_t>(SlotState::ACTIVE)) {
-      return std::nullopt;
-    }
-    auto node = copy_stable(record, slot);
-    const std::uint64_t claimant =
-        (record.pid_start << kProcessPidBits) | record.pid;
-    std::atomic_thread_fence(std::memory_order_acquire);
-    if (!node ||
-        record.state.load(std::memory_order_relaxed) !=
-            static_cast<std::uint64_t>(SlotState::ACTIVE) ||
-        record.generation.load(std::memory_order_relaxed) != generation) {
-      continue;
-    }
-    node->generation = generation;
-    return StableRow{std::move(*node), claimant};
-  }
-  return std::nullopt;
-}
-
-// Seqlock read of one slot: an odd sequence means a refresh is landing, and
-// a sequence that moved across the copy means one landed mid-copy. Either
-// way the copy is retried, bounded so a writer that died mid-sample -- or a
-// refresh that never quiesces -- degrades to one plain copy instead of a
-// wedged viewer. That fallback is exactly what a reader without the guard
-// takes every time, so it is no worse than the status quo ante.
-std::optional<NodeSnapshot> RegistryReader::copy_stable(
-    const NodeRecord& record, std::size_t slot) {
-  const auto generation = record.generation.load(std::memory_order_acquire);
-  if (record.state.load(std::memory_order_acquire) !=
-      static_cast<std::uint64_t>(SlotState::ACTIVE)) {
-    return std::nullopt;
-  }
-  for (int attempt = 0; attempt < 4; ++attempt) {
-    const std::uint32_t before =
-        record.sample_seq.load(std::memory_order_acquire);
-    // Retain the bounded plain-copy fallback for a stalled sample writer.
-    if ((before & 1u) != 0u && attempt < 3) continue;
-    NodeSnapshot node = copy(record, slot);
-    std::atomic_thread_fence(std::memory_order_acquire);
-    if (record.state.load(std::memory_order_relaxed) !=
-            static_cast<std::uint64_t>(SlotState::ACTIVE) ||
-        record.generation.load(std::memory_order_relaxed) != generation) {
-      return std::nullopt;
-    }
-    if (attempt == 3 ||
-        record.sample_seq.load(std::memory_order_relaxed) == before) {
-      return node;
-    }
-  }
-  return std::nullopt;
-}
-
-NodeSnapshot RegistryReader::copy(const NodeRecord& record, std::size_t slot) {
-  NodeSnapshot node;
-  node.slot = slot;
-  node.name = read_name(record.name, kMaxNameBytes);
-  node.target = read_name(record.target, kMaxTargetBytes);
-  node.pid = record.pid;
-  node.session_id = record.session_id;
-  node.start_wall_ns = record.start_wall_ns;
-  // Acquire pairs with activate() (clearing kFlagConstructing after publish()
-  // and publish_selections()) and mark_quiesced(), so readers observing those
-  // transitions also observe the published heartbeat, sources, and selections.
-  node.flags = record.flags.load(std::memory_order_acquire);
-  node.heartbeat_monotonic_ns =
-      record.heartbeat_monotonic_ns.load(std::memory_order_relaxed);
-  node.dispatch_count = record.dispatch_count.load(std::memory_order_relaxed);
-  node.declared_source_count =
-      record.declared_source_count.load(std::memory_order_relaxed);
-  node.wake_failures = record.wake_failures.load(std::memory_order_relaxed);
-  node.stalled_arms = record.stalled_arms.load(std::memory_order_relaxed);
-  node.wake_fallbacks = record.wake_fallbacks.load(std::memory_order_relaxed);
-
-  // Acquire pairs with publish(): a visible count means the records it
-  // describes are visible too.
-  const std::uint32_t count =
-      record.source_count.load(std::memory_order_acquire);
-  const std::uint32_t bounded =
-      count > kMaxSourcesPerNode
-          ? static_cast<std::uint32_t>(kMaxSourcesPerNode)
-          : count;
-
-  node.sources.reserve(bounded);
-  for (std::uint32_t s = 0; s < bounded; ++s) {
-    const SourceRecord& source = record.sources[s];
-    SourceSnapshot out;
-    out.id = source.id;
-    out.kind = static_cast<event::SourceKind>(source.kind);
-    out.name = read_name(source.name, kMaxNameBytes);
-    out.message_bytes = source.message_bytes;
-    out.alignment = source.alignment;
-    out.flags = source.flags;
-    out.period_ns = source.period_ns;
-    out.events = source.events.load(std::memory_order_relaxed);
-    out.dropped = source.dropped.load(std::memory_order_relaxed);
-    out.sequence = source.sequence.load(std::memory_order_relaxed);
-    out.last_monotonic_ns =
-        source.last_monotonic_ns.load(std::memory_order_relaxed);
-    out.last_latency_ns =
-        source.last_latency_ns.load(std::memory_order_relaxed);
-    out.max_latency_ns = source.max_latency_ns.load(std::memory_order_relaxed);
-    node.sources.push_back(std::move(out));
-  }
-
-  // Acquire pairs with publish_selections(), as source_count does above.
-  const std::uint32_t selections =
-      record.selection_count.load(std::memory_order_acquire);
-  const std::uint32_t held =
-      selections > kMaxSelectionsPerNode
-          ? static_cast<std::uint32_t>(kMaxSelectionsPerNode)
-          : selections;
-  node.declared_selection_count =
-      record.declared_selection_count.load(std::memory_order_relaxed);
-  node.selections.reserve(held);
-  for (std::uint32_t t = 0; t < held; ++t) {
-    const SelectionRecord& selection = record.selections[t];
-    SelectionSnapshot out;
-    const std::uint32_t names =
-        selection.source_count > kMaxSelectionSources
-            ? static_cast<std::uint32_t>(kMaxSelectionSources)
-            : selection.source_count;
-    out.sources.reserve(names);
-    for (std::uint32_t s = 0; s < names; ++s) {
-      out.sources.push_back(read_name(selection.sources[s], kMaxNameBytes));
-    }
-    out.declared_source_count = selection.declared_source_count;
-    out.selected = selection.selected.load(std::memory_order_relaxed);
-    node.selections.push_back(std::move(out));
-  }
-  return node;
+  record_ = nullptr;
 }
 
 }  // namespace talos::introspect

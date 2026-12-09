@@ -38,11 +38,7 @@ talOS/hardware/gateway_endpoint_test.cc 1999
 talOS/hardware/gateway_test.cc 6585
 talOS/hardware/sim_backend.h 445
 talOS/hardware/sim_physics_test.cc 5233
-talOS/introspection/describe.h 871
-talOS/introspection/names.h 1415
 talOS/introspection/names_test.cc 2556
-talOS/introspection/registry.h 1058
-talOS/introspection/reporter.h 443
 talOS/launcher/closed_output_test.cc 1563
 talOS/launcher/describe_graph.cc 1290
 talOS/launcher/launcher_test.cc 7085

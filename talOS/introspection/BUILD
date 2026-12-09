@@ -22,14 +22,20 @@ _FRAMEWORK_VISIBILITY = [
 # writer's message schema for the alert-field grammar (names.cc).
 cc_library(
     name = "names",
-    srcs = ["names.cc"],
+    srcs = [
+        "names.cc",
+        "names_internal.h",
+        "names_lint.cc",
+    ],
     hdrs = ["names.h"],
-    visibility = ["//visibility:public"],
-    deps = [
-        "//talOS/events:events_core",
+    implementation_deps = [
         "//talOS/schema:identity",
         "//talOS/schema:verify",
         "@flatbuffers//:runtime_cc",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//talOS/events:events_core",
     ],
 )
 
@@ -50,6 +56,7 @@ cc_library(
 # reads it.
 cc_library(
     name = "describe",
+    srcs = ["describe.cc"],
     hdrs = ["describe.h"],
     visibility = ["//visibility:public"],
     deps = [
@@ -75,16 +82,21 @@ cc_library(
 # bridge, a command-line tool) does not pull in an event loop.
 cc_library(
     name = "registry",
-    srcs = ["registry.cc"],
+    srcs = [
+        "registry.cc",
+        "registry_reader.cc",
+    ],
     hdrs = ["registry.h"],
+    implementation_deps = [
+        ":lock_file",
+        "//talOS/memory:shared_memory",
+        "//talOS/rtms:process_liveness",
+    ],
     visibility = _FRAMEWORK_VISIBILITY,
     deps = [
-        ":lock_file",
         ":names",
         "//talOS/events:events_core",
-        "//talOS/memory:shared_memory",
         "//talOS/process:realtime_outcome",
-        "//talOS/rtms:process_liveness",
     ],
 )
 
@@ -133,13 +145,18 @@ py_test(
 # never needs it.
 cc_library(
     name = "reporter",
+    srcs = ["reporter.cc"],
     hdrs = ["reporter.h"],
+    implementation_deps = [
+        "//talOS/memory:residency",
+        "//talOS/process",
+    ],
     visibility = _FRAMEWORK_VISIBILITY,
     deps = [
         ":describe",
         ":registry",
-        "//talOS/memory:residency",
-        "//talOS/process",
+        "//talOS/events:events_core",
+        "//talOS/process:realtime_outcome",
     ],
 )
 
@@ -188,11 +205,13 @@ cc_test(
     srcs = ["registry_test.cc"],
     deps = [
         ":describe",
+        ":lock_file",
         ":names",
         ":registry",
         ":registry_test_support",
         "//talOS/events",
         "//talOS/events:events_core",
+        "//talOS/memory:shared_memory",
         "//talOS/process",
         "@googletest//:gtest_main",
     ],
@@ -228,6 +247,7 @@ cc_test(
     srcs = ["registry_process_test.cc"],
     tags = ["integration"],
     deps = [
+        ":lock_file",
         ":registry",
         ":registry_test_support",
         ":reporter",

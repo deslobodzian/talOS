@@ -23,8 +23,10 @@
 #include "talOS/events/manifest.h"
 #include "talOS/events/simulated_event_loop.h"
 #include "talOS/introspection/describe.h"
+#include "talOS/introspection/lock_file.h"
 #include "talOS/introspection/names.h"
 #include "talOS/introspection/registry_test_support.h"
+#include "talOS/memory/shared_memory_ptr.h"
 #include "talOS/process/process.h"
 
 namespace talos::introspect {

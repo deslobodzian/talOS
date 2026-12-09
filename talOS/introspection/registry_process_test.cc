@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "talOS/events/realtime_event_loop.h"
+#include "talOS/introspection/lock_file.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/introspection/registry_test_support.h"
 #include "talOS/introspection/reporter.h"
